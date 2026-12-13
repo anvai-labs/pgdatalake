@@ -116,3 +116,61 @@ fact Parquet GETs at the origin, excluding dimension and metadata requests.
 returned `(6, 1566403, 250, 450)`. Each instrumented plan launched two
 workers. Warm reuse still makes one one-byte validation per surviving
 fact file. Neither a warm cache nor a correct result alone proves pruning.
+
+## Completed timing passes and interrupted proxy pass · 2026-12-13
+
+This [supplement](timing-supplement.csv) joins [cohorts.csv](cohorts.csv)
+by ordinal. The analyzed PG input remains the same. SHA-256 of the
+later `duckdb-sf10/queries.jsonl` (331 lines) is
+`aaadc1d2d6f4700bc95edf7f8e430c68e141438b1173d4b6e6197adc2658545b`.
+The `pair2-sf10_fresh/queries.jsonl` SHA-256 is
+`24414f546309267188f133130b00d49d55e808a4a1bebb0dfe44676216d3d2e3`.
+The interrupted DuckDB run lacks a final snapshot recheck. Keep all
+comparisons diagnostic.
+
+* All three timed arms covered 103 ordinals. DuckDB-1 completed 103,
+  with 102 dynamic PG pairs and 69 equal counts and digests. Their
+  matched totals were 614.211 s PG and 676.892 s DuckDB-1 (0.769×
+  geometric mean). DuckDB-4 and DuckDB-16 each had 99 timed PG pairs,
+  68 matching. Including the first samples of the three unstable
+  DuckDB-4 queries gives 69 matches and 33 differences. Exclude those
+  three from comparisons.
+* A sorted multiset digest is invariant to output order. q42 and q43
+  have no LIMIT and use `stddev_samp`. Check aggregate precision first.
+  In a single-thread DuckDB 1.4.4 control, reversing the input changed
+  the standard deviation from 29.72496549322763 to 29.72496549322765.
+  Substitute ASC then DESC in the following SQL. This isolates a possible
+  cause. It does not identify the differing SF10 values. For q69 inspect
+  the tied rows at LIMIT 100 with and without a unique tiebreaker.
+* The fresh PG arms finished 102 dynamic and 100 recorded. Dynamic q82
+  timed out. Recorded q68 and q76 timed out. Recorded q89 exhausted
+  temporary disk. Check the temp volume, set a per-process temp limit
+  and account for concurrent workers before a bounded retry.
+
+```sql
+SELECT stddev_samp(n) FROM (
+  SELECT (CASE WHEN i%10=0 THEN 100 ELSE i%3 END)::int n
+  FROM range(1000) t(i) ORDER BY i ASC
+) s;
+```
+
+Only DuckDB-16 has proxy counts, saved separately after timing for q1–22.
+Missing cells are unknown. The proxy lines contain no completion status or
+digest for the counted execution. PG counts use the analyzed instance ledger.
+DuckDB counts include HEAD, whole GET and range GET. LIST was zero. Aggregate
+bytes are whole and range payloads plus any PG stream payload. Select the
+14-row subset by equal counts and digests on the timed arms.
+
+| q1–22 | PG requests | PG bytes | DuckDB-16 requests | DuckDB-16 bytes |
+|---|---:|---:|---:|---:|
+| All 22 | 20,641 | 6,134,287,650 | 13,505 | 5,950,750,434 |
+| 14 matching timed results | 12,586 | 3,851,140,190 | 6,750 | 3,058,131,458 |
+
+Prioritize q16, q17 and q22 for P2. They have matching timed results and
+PG read 3.49×, 4.63× and 10.67× the observed DuckDB-16 bytes. Resolve q19,
+q21 and q9 result differences first. Use q1, q3, q6, q8 and q11 as
+similar-byte controls. For q15 inspect actual aggregate loops. Similar
+bytes alone cannot establish CPU cost or identify a plan defect. Inspect
+the pinned files' date bounds and retained row groups before attributing
+bytes to layout or runtime pruning. Count a separate four-thread pass
+with the same pins before comparing traffic at that width.

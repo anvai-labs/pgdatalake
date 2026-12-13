@@ -185,6 +185,8 @@ def build_rows(pair, pair_fresh=None, duck=None, diagnostic=None, duck_threads=N
                "dynamic": seconds(dynamic), "recorded": seconds(recorded),
                "dynamic_status": status_word(dynamic), "recorded_status": status_word(recorded),
                "digest_match": result_match(dynamic, recorded),
+               "recorded_sql_match": source_match(dynamic, recorded),
+               "duck_one_thread_sql_match": source_match(dynamic, one),
                "plan_dynamic_catalog": plan_requests(dynamic)[0], "plan_dynamic_object": plan_requests(dynamic)[1],
                "plan_recorded_catalog": plan_requests(recorded)[0], "plan_recorded_object": plan_requests(recorded)[1],
                "requests_dynamic": execution_requests(dynamic), "requests_recorded": execution_requests(recorded),
@@ -242,8 +244,10 @@ def summarize(rows):
     out["duck_threads"] = rows[0]["duck_threads"] if rows else None
     out["duck_timed_pairs"] = len(timed)
     out["duck_matching_pairs"] = len(versus)
-    out["duck_sql_conflicts"] = [r["q"] for r in timed if r["duck_sql_match"] is False]
-    out["duck_sql_unverified"] = [r["q"] for r in timed if r["duck_sql_match"] is None]
+    for key in ("recorded", "duck", "duck_one_thread"):
+        pairs = [r for r in done("dynamic") if r[key] is not None]
+        for suffix, value in (("conflicts", False), ("unverified", None)):
+            out[f"{key}_sql_{suffix}"] = [r["q"] for r in pairs if r[f"{key}_sql_match"] is value]
     out["dynamic_over_duck_geomean"] = geomean(ratio(r["dynamic"], r["duck"]) for r in versus)
     out["dynamic_over_duck_one_thread_geomean"] = geomean(
         ratio(r["dynamic"], r["duck_one_thread"]) for r in rows if r["duck_one_match"])

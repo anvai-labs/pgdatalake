@@ -466,7 +466,9 @@ exercise both independent and dependent inputs.
 The [current SQL contract](../02-sql-surface.md#5-gucs) already enables
 [completed build bounds](../../../src/backend/access/lakehouse/join_bound.c)
 for eligible serial and parallel inner/semi hash joins including int4.
-Start with q22 and q40 inventory, then q44, q21 and q61 after result checks.
+Start with q22 and q40 inventory plus q16 and q17 catalog_sales. Use
+the [partial traffic ledger](fixtures/sf10-gap/diagnostics.md#completed-timing-passes-and-interrupted-proxy-pass--2026-12-13)
+to choose controls. Then test q44, q21 and q61 after result checks.
 The historical 334.4 s estimate includes every fact scan in a query
 listing date_dim. Some may have no applicable predicate.
 
@@ -577,7 +579,9 @@ stays absent. The one-thread comparison has its own eligibility check.
   counts the subset agreeing on results. Historical comparisons without
   both SQL hashes are diagnostic only. `duck_sql_unverified` identifies
   those ordinals and `duck_sql_conflicts` lists incompatible SQL among
-  timed pairs. Continue to check snapshot identity and SQL semantics
+  timed pairs. The recorded PG and single-thread DuckDB comparisons have
+  independent lists under the `recorded_` and `duck_one_thread_` prefixes.
+  Continue to check snapshot identity and SQL semantics
   independently before release claims.
 * Execution requests and bytes are means per execution. Report leader and
   instance separately. The server totals already include the leader and

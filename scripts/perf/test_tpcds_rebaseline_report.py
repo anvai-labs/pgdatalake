@@ -200,6 +200,19 @@ class ReportTests(unittest.TestCase):
         self.assertEqual(out["top_gaps"], [])
         self.assertIsNone(out["dynamic_over_duck_geomean"])
 
+    def test_each_comparison_discloses_missing_and_conflicting_source_hashes(self):
+        pair = {i: {"dynamic": dict(rec(), sql_sha256="source"), "recorded": rec()} for i in (1, 2)}
+        duck = {i: {"duck4": dict(rec(), sql_sha256="source"), "duck1": rec()} for i in pair}
+        pair[2]["recorded"]["sql_sha256"] = "other"
+        duck[1]["duck1"]["sql_sha256"] = "other"
+        summary = summarize(build_rows(pair, duck=duck))
+        self.assertEqual(summary["duck_sql_unverified"], [])
+        self.assertEqual(summary["duck_sql_conflicts"], [])
+        self.assertEqual(summary["recorded_sql_unverified"], [1])
+        self.assertEqual(summary["recorded_sql_conflicts"], [2])
+        self.assertEqual(summary["duck_one_thread_sql_unverified"], [2])
+        self.assertEqual(summary["duck_one_thread_sql_conflicts"], [1])
+
     def test_target_arm_is_fixed_and_must_match_current_dynamic_results(self):
         pair = {q: {"dynamic": rec(seconds=12)} for q in range(1, 7)}
         duck = {q: {"duck4": rec(seconds=3), "duck16": rec(seconds=1),
