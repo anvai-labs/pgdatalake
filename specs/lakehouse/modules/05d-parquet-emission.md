@@ -205,3 +205,10 @@ Compare the binary representation with heap input before publication,
 after publication and independently in Parquet. Include signed zero,
 subnormals and finite extrema. This protects new writes. A previous
 loss of precision cannot be recovered from rounded text alone.
+
+### Capture identity on readback · 2026-12-13
+
+A bound scan and its COUNT path must also check an existing transaction
+capture fence at admission, even if rollback discarded the entire writer.
+Reads only consult that record. Opening a read never creates write state.
+Reject a changed binding with 55000 before fetching any remote object.

@@ -781,11 +781,13 @@ typedef struct CaptureFence
 static HTAB *capture_fences = NULL;
 
 static void
-check_capture_fence(Oid relid, bool bound, const pg_uuid_t *binding_id)
+check_capture_fence(Oid relid, bool bound, const pg_uuid_t *binding_id, bool remember)
 {
 	CaptureFence *fence;
 	bool		found;
 
+	if (!remember && capture_fences == NULL)
+		return;
 	if (capture_fences == NULL)
 	{
 		HASHCTL		ctl;
@@ -795,7 +797,9 @@ check_capture_fence(Oid relid, bool bound, const pg_uuid_t *binding_id)
 		capture_fences = hash_create("lakehouse transaction capture bindings", 8,
 									 &ctl, HASH_ELEM | HASH_BLOBS);
 	}
-	fence = hash_search(capture_fences, &relid, HASH_ENTER, &found);
+	fence = hash_search(capture_fences, &relid, remember ? HASH_ENTER : HASH_FIND, &found);
+	if (!remember && !found)
+		return;
 	if (!found)
 	{
 		fence->bound = bound;
@@ -1820,7 +1824,7 @@ get_write_entry(Relation rel)
 		if (entry->staged_rows == 0)
 		{
 			bound = lookup_capture_binding(relid, &binding_id);
-			check_capture_fence(relid, bound, &binding_id);
+			check_capture_fence(relid, bound, &binding_id, true);
 		}
 		return entry;
 	}
@@ -1924,7 +1928,7 @@ get_write_entry(Relation rel)
 		write_entries = hash_create("lakehouse managed write state", 8, &ctl,
 									HASH_ELEM | HASH_BLOBS);
 	}
-	check_capture_fence(relid, bound, &binding_id);
+	check_capture_fence(relid, bound, &binding_id, true);
 	entry = (LakehouseWriteEntry *) hash_search(write_entries, &relid,
 												HASH_ENTER, &found);
 	if (!found)
@@ -3988,11 +3992,8 @@ lakehouse_admit_managed_cut(LakehouseTableScanDesc scan)
 		ereport(ERROR,
 				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
 				 errmsg("bound managed capture does not support table scans")));
-	if (entry != NULL &&
-		memcmp(&entry->binding_id, &scan->admission.binding, sizeof(pg_uuid_t)) != 0)
-		ereport(ERROR,
-				(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
-				 errmsg("managed capture binding changed within the transaction")));
+	/* The writer can be gone after ROLLBACK TO. The fence survives it. */
+	check_capture_fence(relid, true, &scan->admission.binding, false);
 }
 
 /*

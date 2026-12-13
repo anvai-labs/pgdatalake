@@ -273,3 +273,13 @@ buffer settings passed. The aborted destination received no POST and
 the committed rows used one Zstd group. The full preloaded fork and
 stock direct suites passed, as did the isolated B16 test with ordinary
 extension loading. The managed DDL restriction is unchanged.
+
+### Rebinding after savepoint abort · 2026-12-13 UTC
+
+On 560fe056db0 the preloaded v3 guard returned 10, 20, 20, 30 after
+a rolled-back first INSERT and a concurrent re-enrollment. Admission
+only checked a discarded writer. With transaction fence lookup both
+published v3 anchors refused the row query, COUNT and another INSERT
+with 55000 and zero origin requests. Unchanged bindings still read
+the base after rollback. The v3 local-delete restart and preloaded
+direct-write fixtures also passed on the isolated assertion build.
