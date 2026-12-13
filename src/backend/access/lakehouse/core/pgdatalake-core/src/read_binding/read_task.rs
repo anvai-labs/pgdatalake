@@ -320,7 +320,7 @@ impl PreparedReadPlan {
                 cancellation.check()?;
             }
             let file = &self.plan.tasks[index].entry.data_file;
-            if crate::scan::bounds_keep(file, &self.schema, &hint) {
+            if self.plan.may_match(index, &self.schema, &hint) {
                 rows = rows.checked_add(file.record_count).ok_or_else(|| {
                     StorageError::Config("selected file row count overflow".into())
                 })?;

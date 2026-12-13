@@ -222,13 +222,9 @@ pub struct ScanSession {
 
 impl ScanSession {
     fn join_keeps_task(&self, index: usize) -> bool {
-        self.join_hint.as_ref().is_none_or(|hint| {
-            crate::scan::bounds_keep(
-                &self.read.plan().tasks[index].entry.data_file,
-                self.read.schema(),
-                hint,
-            )
-        })
+        self.join_hint
+            .as_ref()
+            .is_none_or(|hint| self.read.plan().may_match(index, self.read.schema(), hint))
     }
 
     fn from_read_plan(read: PreparedReadPlan) -> Self {

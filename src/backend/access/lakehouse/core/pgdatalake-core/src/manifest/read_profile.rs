@@ -2,8 +2,8 @@
 //! individual writers, including manifests carried forward across upgrades.
 
 use super::{
-    parse_manifest_impl, parse_manifest_list_impl, FormatVersion, ManifestEntry, ManifestListEntry,
-    ManifestScope, PartitionSpec, StorageError,
+    parse_manifest_impl, parse_manifest_list_impl, FormatVersion, ManifestContext, ManifestEntry,
+    ManifestListEntry, PartitionSpec, StorageError,
 };
 
 pub(crate) struct ManifestReadProfile {
@@ -44,19 +44,16 @@ impl ManifestReadProfile {
         list_entry: &ManifestListEntry,
         partition_spec: &PartitionSpec,
     ) -> Result<(Vec<ManifestEntry>, bool), StorageError> {
-        let scope = self.scoped.then_some(ManifestScope {
-            list_entry,
-            partition_spec,
-        });
-        let (entries, bound_by_id) = parse_manifest_impl(
+        parse_manifest_impl(
             bytes,
             Some(self.table_version),
-            scope,
-            Some(list_entry.added_snapshot_id),
-            self.replacement.then_some(list_entry),
-        )?;
-        // Legacy scans consume partition names directly.
-        Ok((entries, !self.scoped || bound_by_id))
+            Some(ManifestContext {
+                list_entry,
+                partition_spec,
+                scoped: self.scoped,
+                replacement: self.replacement,
+            }),
+        )
     }
 }
 

@@ -730,11 +730,13 @@ empty result is possible only after the usual binding and grant checks.
    establish the enrollment and the SQL meaning of its restriction.
 2. Resolve each ID against the selected schema and transport fields. Admit
    only signed Iceberg int and long columns and in-range integer constants.
-   Supported comparisons are equality and the four ordered comparisons.
+   The shared terms cover equality, the four ordered comparisons, inclusive
+   integer intervals and bounded positive membership (1 to 64 input keys).
    Unknown IDs, missing transport fields, ambiguous names, mismatched types
    or a conjunction outside 1 to 64 terms leave the original scan intact. Never extract a
    disjunct, volatile expression, cast or nullable comparison under NOT.
-3. Narrow only the data-file inventory using conservative Iceberg bounds.
+3. Narrow only the data-file inventory using
+   [ID-bound identity partitions and file bounds](02g-predicate-evidence.md#evidence-matrix).
    Preserve task order, delete identity and sequence. Then issue tiles. At
    file open, reuse the existing field-ID mapping and Parquet row-group
    bounds. Retain files and groups when the available evidence cannot prove
@@ -743,8 +745,11 @@ empty result is possible only after the usual binding and grant checks.
    the original expression in the host. Never retry a failed authorization
    by dispatching to another reader. Hits and hints grant no visibility.
 
-The PostgreSQL FDW already sends scan predicates to the common bounds
-evaluator. Managed scans bind strict integer hints from PostgreSQL against
+**2026-12-13 amendment.** The published path formerly evaluated file
+bounds alone after admission. This missed identity partitions when callers
+supplied the same predicate through a recorded assignment. PostgreSQL,
+ProximaDB and embedded callers now share the Rust file decision. A host
+supplies terms through its adapter and retains the exact predicate. Managed scans bind strict integer hints from PostgreSQL against
 the enrolled schema and retain SQL quals over the visible cut, including
 staged rows. The published and recorded Rust routes accept field IDs.
 Managed cut and published hints are pruning-only. An ordinary FDW predicate

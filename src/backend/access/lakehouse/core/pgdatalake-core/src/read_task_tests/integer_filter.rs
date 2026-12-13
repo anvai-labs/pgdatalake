@@ -280,3 +280,37 @@ fn sparse_integer_membership_is_not_a_min_max_envelope() {
         );
     }
 }
+
+#[test]
+fn published_partition_proof_precedes_file_open_but_preserves_deletes() {
+    use crate::published_reader::{IntegerCondition, IntegerSet};
+    // No file metrics. The Avro name differs from the current spec name.
+    for test in [
+        IntegerCondition::Compare(Op::Eq, 1234),
+        IntegerCondition::In(IntegerSet::try_from(vec![1234, 9999]).unwrap()),
+        IntegerCondition::Between(1200, 1234),
+    ] {
+        let fixture = SignedFixture::new(
+            partitioned_equality_objects(false, true),
+            ProviderResponse::Available,
+        );
+        let plan = fixture
+            .published_table()
+            .prepare_pruned(
+                &["ns"],
+                "events",
+                fixture_credentials(),
+                VisibleScanRequest::new(PIN, &[17], 1, BYTE_BUDGET),
+                &[IntegerPredicate { field_id: 17, test }],
+            )
+            .unwrap();
+        assert_ne!(object_requests(&fixture, 0, DELETE), []);
+        let mut stream = plan.open_all(ReadCancellation::default()).unwrap();
+        let mut rows = vec![];
+        while let Some(batch) = stream.next_batch().unwrap() {
+            rows.extend(long_column(batch.record_batch(), 0));
+        }
+        assert_eq!(rows, [Some(1234)]);
+        assert_eq!(object_requests(&fixture, 0, LATER), []);
+    }
+}

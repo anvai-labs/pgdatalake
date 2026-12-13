@@ -332,12 +332,14 @@ fn container_meta_i64(raw: &[u8]) -> Option<i64> {
 /// unknown extra fields are ignored. Legacy callers without a manifest list
 /// may inherit `snapshot_id` from `added-snapshot-id` container metadata.
 pub fn parse_manifest(bytes: &[u8]) -> Result<Vec<ManifestEntry>, StorageError> {
-    parse_manifest_impl(bytes, None, None, None, None).map(|(entries, _)| entries)
+    parse_manifest_impl(bytes, None, None).map(|(entries, _)| entries)
 }
 
-struct ManifestScope<'a> {
+struct ManifestContext<'a> {
     list_entry: &'a ManifestListEntry,
     partition_spec: &'a PartitionSpec,
+    scoped: bool,
+    replacement: bool,
 }
 
 // Check the writer schema before decoding. The ordinary scan maps
@@ -364,9 +366,7 @@ fn check_data_content(
 fn parse_manifest_impl(
     bytes: &[u8],
     table_version: Option<FormatVersion>,
-    scope: Option<ManifestScope<'_>>,
-    list_snapshot: Option<i64>,
-    replacement: Option<&ManifestListEntry>,
+    context: Option<ManifestContext<'_>>,
 ) -> Result<(Vec<ManifestEntry>, bool), StorageError> {
     let reader =
         AvroReader::new(bytes).map_err(|e| StorageError::Decode(format!("manifest avro: {e}")))?;
@@ -376,7 +376,8 @@ fn parse_manifest_impl(
         table_version,
     )?;
     let file_schema = validate_manifest_schema(reader.writer_schema())?;
-    if let Some(manifest) = replacement {
+    if let Some(ctx) = context.as_ref().filter(|ctx| ctx.replacement) {
+        let manifest = ctx.list_entry;
         let spec_id = manifest.partition_spec_id;
         if version == AvroManifestVersion::V1 && manifest.sequence_number.unwrap_or(0) != 0 {
             return Err(StorageError::Conflict(
@@ -402,20 +403,23 @@ fn parse_manifest_impl(
         }
     }
     let v3 = table_version == Some(FormatVersion::V3);
-    let partition_fields = match &scope {
-        Some(scope) if v3 || version != AvroManifestVersion::V1 => {
-            let require_ids = v3 || version == AvroManifestVersion::V2;
-            partition_field_names(file_schema, scope.partition_spec, require_ids)?
+    // A legacy unscoped reader can accept an untagged tuple, but its
+    // physical names alone cannot prove which partition transform ran.
+    let partition_fields = match &context {
+        Some(ctx) if (ctx.scoped && v3) || version != AvroManifestVersion::V1 => {
+            let require_ids = ctx.scoped && (v3 || version == AvroManifestVersion::V2);
+            partition_field_names(file_schema, ctx.partition_spec, require_ids)?
         }
         _ => None,
     };
-    let allow_opaque = table_version == Some(FormatVersion::V2);
-    let added_snapshot = match scope {
-        // V1 manifests require explicit snapshot IDs.
-        Some(_) if version == AvroManifestVersion::V1 => None,
-        Some(scope) => Some(scope.list_entry.added_snapshot_id),
-        None if list_snapshot.is_some() && version != AvroManifestVersion::V1 => list_snapshot,
-        None => metadata
+    // Scoped v3 needs exact tuples to validate deletion-vector references.
+    let allow_opaque = !v3 || context.as_ref().is_some_and(|ctx| !ctx.scoped);
+    let added_snapshot = match context {
+        Some(ctx) if version != AvroManifestVersion::V1 => Some(ctx.list_entry.added_snapshot_id),
+        // Scoped V1 manifests require explicit snapshot IDs. Preserve the
+        // container fallback for standalone and ordinary legacy reads.
+        Some(ctx) if ctx.scoped => None,
+        _ => metadata
             .get("added-snapshot-id")
             .and_then(|b| container_meta_i64(b)),
     };
@@ -572,7 +576,7 @@ fn normalize_partition(
             return Err(invalid());
         }
         let value = if allow_opaque {
-            v2_partition_pruning_value(value)
+            partition_pruning_value(value)
         } else {
             Some(avro_to_json(value).ok_or_else(invalid)?)
         };
@@ -583,13 +587,13 @@ fn normalize_partition(
     Ok(Some(serde_json::Value::Object(canonical)))
 }
 
-/// V2 can read other user fields when a partition member cannot be compared
+/// Ordinary and scoped v2 reads can keep a file when a member cannot be compared
 /// to the JSON predicate. Omit those members from pruning, including values
 /// such as decimals or NaN that would lose information if coerced to JSON.
-fn v2_partition_pruning_value(value: &apache_avro::types::Value) -> Option<serde_json::Value> {
+fn partition_pruning_value(value: &apache_avro::types::Value) -> Option<serde_json::Value> {
     use apache_avro::types::Value as V;
     match value {
-        V::Union(_, inner) => v2_partition_pruning_value(inner),
+        V::Union(_, inner) => partition_pruning_value(inner),
         V::Null | V::Boolean(_) | V::Int(_) | V::Long(_) | V::String(_) => avro_to_json(value),
         _ => None,
     }

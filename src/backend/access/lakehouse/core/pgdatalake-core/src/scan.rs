@@ -8,7 +8,7 @@
 //! metrics pruning are the next slice; the FFI exposes this to the FDW.
 
 use crate::catalog::metadata::{
-    FormatVersion, IcebergType, Schema, Snapshot, SnapshotSelector, TableMetadata,
+    FormatVersion, IcebergType, PartitionSpec, Schema, Snapshot, SnapshotSelector, TableMetadata,
 };
 use crate::manifest::{
     DataContent, DataFile, ManifestEntry, ManifestEntryStatus, ManifestReadProfile,
@@ -29,6 +29,9 @@ pub struct ScanTask {
     pub sequence_number: i64,
     pub(crate) partition_spec_id: i32,
     pub(crate) partitioned: bool,
+    /// This manifest, independently of others using the same spec, proved IDs.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    partition_bound: bool,
 }
 
 /// A planned snapshot scan.
@@ -39,6 +42,9 @@ pub struct ScanPlan {
     pub default_spec_id: i32,
     pub snapshot_id: i64,
     pub tasks: Vec<ScanTask>,
+    /// Retain each used spec once for late predicates and parallel workers.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    partition_specs: BTreeMap<i32, PartitionSpec>,
     /// Delete files and deletion-vector descriptors surviving in the snapshot.
     pub delete_tasks: Vec<ScanTask>,
     /// Sum of `record_count` over surviving DATA files (delete files add rows
@@ -119,6 +125,18 @@ impl<'a> DeletionVectorDescriptor<'a> {
 }
 
 impl ScanPlan {
+    /// The same evidence as the manifest planner, for filters or join keys
+    /// that arrive only after admission. The index always names a data task.
+    pub(crate) fn may_match(&self, index: usize, schema: &Schema, pred: &ScanPredicate) -> bool {
+        let task = &self.tasks[index];
+        let spec = if task.partition_bound {
+            self.partition_specs.get(&task.partition_spec_id)
+        } else {
+            None
+        };
+        file_may_match(&task.entry.data_file, spec, schema, pred)
+    }
+
     /// Validate the complete selected inventory before any delete payload,
     /// rows, or manifest-only count can be consumed.
     pub(crate) fn validate_task_readers(&self, scoped: bool) -> Result<(), ReadError> {
@@ -281,80 +299,83 @@ impl ScanPredicate {
     }
 }
 
-/// Apply identity predicates to a partition tuple keyed by spec field names.
-/// Scoped reads bind those names to Avro field IDs before reaching this step.
-/// The spec source ID also has to match the predicate's schema column ID.
-/// This preserves file eligibility when a name is reused after a schema change.
+/// Only data files can be excluded. Each source needs its own proof.
+fn file_may_match(
+    file: &DataFile,
+    spec: Option<&PartitionSpec>,
+    schema: &Schema,
+    pred: &ScanPredicate,
+) -> bool {
+    spec.zip(file.partition.as_ref())
+        .is_none_or(|(spec, tuple)| partition_matches(spec, schema, tuple, pred))
+        && bounds_keep(file, schema, pred)
+}
+
+/// The tuple was normalized by Avro field ID. Require the spec's identity
+/// source ID to match the selected schema too, even after name reuse.
 fn partition_matches(
-    spec: &crate::catalog::metadata::PartitionSpec,
-    schema: &crate::catalog::metadata::Schema,
+    spec: &PartitionSpec,
+    schema: &Schema,
     partition: &serde_json::Value,
     pred: &ScanPredicate,
 ) -> bool {
-    use crate::catalog::metadata::IcebergType;
+    use ScanPredicate::{And, Eq, Ge, Gt, IntegerIn, Le, Lt, PruningOnly};
 
-    let Some(obj) = partition.as_object() else {
-        return true; // unparseable partition: keep the file
-    };
-    match pred {
-        ScanPredicate::Eq { field, value } => {
-            // prove the partition member belongs to THIS column: resolve
-            // the predicate field to its Iceberg ID, then require a spec
-            // field whose source-id is that ID
-            let Some(sf) = schema.fields.iter().find(|f| &f.name == field) else {
-                return true; // predicate column not in the schema: keep
-            };
-            let Some(pf) = spec.fields.iter().find(|f| f.source_id == sf.id) else {
-                return true; // this column does not feed this spec: keep
-            };
-            // Float literals have no admitted rounding or comparison contract.
-            if pf.transform != "identity"
-                || matches!(sf.r#type, IcebergType::Float | IcebergType::Double)
-                || value.as_number().is_some_and(|number| !number.is_i64())
-            {
-                return true;
-            }
-            let Some(member) = obj.get(&pf.name) else {
-                return true;
-            };
-            if matches!(sf.r#type, IcebergType::Int | IcebergType::Long) {
-                // The Avro field ID proves identity, but its payload must also
-                // represent a value of the enrolled integer type.
-                let (Some(actual), Some(expected)) = (member.as_i64(), value.as_i64()) else {
-                    return true;
-                };
-                return (sf.r#type == IcebergType::Int && i32::try_from(actual).is_err())
-                    || actual == expected;
-            }
-            member == value
-        }
-        ScanPredicate::IntegerIn { field, keys } => {
-            let Some(sf) = schema.fields.iter().find(|f| &f.name == field) else {
-                return true;
-            };
-            let Some(pf) = spec
-                .fields
+    let field = match pred {
+        PruningOnly(inner) => return partition_matches(spec, schema, partition, inner),
+        And(preds) => {
+            return preds
                 .iter()
-                .find(|f| f.source_id == sf.id && f.transform == "identity")
-            else {
-                return true;
-            };
-            let Some(n) = obj.get(&pf.name).and_then(serde_json::Value::as_i64) else {
-                return true;
-            };
-            match sf.r#type {
-                IcebergType::Long => keys.overlaps(n, n),
-                IcebergType::Int if i32::try_from(n).is_ok() => keys.overlaps(n, n),
-                _ => true,
-            }
+                .all(|p| partition_matches(spec, schema, partition, p))
         }
-        ScanPredicate::PruningOnly(inner) => partition_matches(spec, schema, partition, inner),
-        ScanPredicate::And(preds) => preds
-            .iter()
-            .all(|p| partition_matches(spec, schema, partition, p)),
-        // range predicates (Lt/Le/Gt/Ge) are bounds-pruned, not
-        // partition-pruned (slice 8 covers identity-Eq only)
-        _ => true,
+        Eq { field, .. }
+        | IntegerIn { field, .. }
+        | Lt { field, .. }
+        | Le { field, .. }
+        | Gt { field, .. }
+        | Ge { field, .. } => field,
+    };
+    let Some(sf) = schema.fields.iter().find(|f| &f.name == field) else {
+        return true;
+    };
+    let Some(pf) = spec
+        .fields
+        .iter()
+        .find(|f| f.source_id == sf.id && f.transform == "identity")
+    else {
+        return true;
+    };
+    let Some(member) = partition.get(&pf.name) else {
+        return true;
+    };
+    if !matches!(sf.r#type, IcebergType::Int | IcebergType::Long) {
+        // Other encodings lack an admitted partition comparison contract.
+        return match (&sf.r#type, pred) {
+            (IcebergType::String, Eq { value, .. }) if member.is_string() && value.is_string() => {
+                member == value
+            }
+            (IcebergType::Boolean, Eq { value, .. })
+                if member.is_boolean() && value.is_boolean() =>
+            {
+                member == value
+            }
+            _ => true,
+        };
+    }
+    let Some(n) = member.as_i64() else {
+        return true;
+    };
+    if sf.r#type == IcebergType::Int && i32::try_from(n).is_err() {
+        return true;
+    }
+    match pred {
+        IntegerIn { keys, .. } => keys.overlaps(n, n),
+        Eq { value, .. } => value.as_i64().is_none_or(|v| n == v),
+        Lt { value, .. } => value.as_i64().is_none_or(|v| n < v),
+        Le { value, .. } => value.as_i64().is_none_or(|v| n <= v),
+        Gt { value, .. } => value.as_i64().is_none_or(|v| n > v),
+        Ge { value, .. } => value.as_i64().is_none_or(|v| n >= v),
+        And(_) | PruningOnly(_) => true,
     }
 }
 
@@ -408,7 +429,7 @@ fn cmp_bound(bound: Option<&BoundVal>, other: &BoundVal) -> Option<std::cmp::Ord
 
 /// Can this predicate still match, given the file's column bounds?
 /// Conservative by construction: missing bounds/ids/type mismatches keep.
-pub(crate) fn bounds_keep(
+fn bounds_keep(
     data_file: &crate::manifest::DataFile,
     schema: &crate::catalog::metadata::Schema,
     pred: &ScanPredicate,
@@ -515,7 +536,7 @@ pub(crate) fn bounds_keep(
 }
 
 /// The JSON contract for translated C-side quals (slice 15):
-/// `{"op":"eq|lt|le|gt|ge","field":name,"value":any}` and
+/// `{"op":"eq|lt|le|gt|ge|in","field":name,"value":any}` and
 /// `{"and":[...]}`. Anything else is a hard error so the C side keeps the
 /// qual local instead of silently not pruning.
 pub fn predicate_from_json(v: &serde_json::Value) -> Result<ScanPredicate, String> {
@@ -735,6 +756,7 @@ pub(crate) fn plan_observed(
                     files_before_pruning: 0,
                     files_after_pruning: 0,
                     relies_on_legacy_mask: false,
+                    partition_specs: BTreeMap::new(),
                     scoped_v3_data: None,
                 });
             }
@@ -914,14 +936,14 @@ pub(crate) fn plan_snapshot(
     let mut files_after_pruning = 0usize;
     let mut scoped_v3_data = scoped_v3.then(BTreeMap::new);
     let mut spec_ids = BTreeSet::new();
-    if bound_root.is_some()
-        && md
-            .partition_specs
-            .iter()
-            .any(|spec| !spec_ids.insert(spec.spec_id))
+    let mut partition_specs = BTreeMap::new();
+    if md
+        .partition_specs
+        .iter()
+        .any(|spec| !spec_ids.insert(spec.spec_id))
     {
         return Err(StorageError::Decode(
-            "duplicate partition spec ID in scoped table metadata".into(),
+            "duplicate partition spec ID in table metadata".into(),
         ));
     }
     let implicit_spec = crate::catalog::metadata::PartitionSpec {
@@ -963,6 +985,12 @@ pub(crate) fn plan_snapshot(
         if matches!(scope, SnapshotScope::Replacement) {
             check_replacement_sequences(snapshot, mle, &entries)?;
         }
+        let can_prune_by_partition = can_prune_by_partition && !spec.fields.is_empty();
+        if can_prune_by_partition {
+            partition_specs
+                .entry(spec.spec_id)
+                .or_insert_with(|| spec.clone());
+        }
         for e in entries {
             if e.status == ManifestEntryStatus::Deleted {
                 if let Some(paths) = &mut legacy_tombstones {
@@ -1000,35 +1028,26 @@ pub(crate) fn plan_snapshot(
         }
         // A scoped v2 tuple can omit values that cannot drive pruning. The
         // manifest spec still determines if the file is partitioned.
-        let partitioned = (bound_root.is_some() && !spec.fields.is_empty())
-            || partition_tuple(&e.data_file).is_some();
-        if bound_root.is_some()
-            && e.data_file.content == DataContent::EqualityDeletes
-            && partitioned
-        {
+        let partitioned = !spec.fields.is_empty() || partition_tuple(&e.data_file).is_some();
+        // A partition-local equality delete cannot enter the global set,
+        // even if every surviving data file is unpartitioned.
+        if e.data_file.content == DataContent::EqualityDeletes && partitioned {
             return Err(StorageError::Decode(
-                "scoped equality deletes require an unpartitioned delete spec".into(),
+                "equality deletes require an unpartitioned delete spec".into(),
             ));
         }
         files_before_pruning += 1;
-        // Identify deletes before pruning. Data-file bounds apply only to
-        // data tasks. Scoped v3 keeps all live delete descriptors for
-        // snapshot-wide admission, including those targeting pruned data.
-        // The legacy reader recognizes Puffin by format. Scoped validation
-        // also checks that each Puffin entry has position-delete content.
+        // A data predicate is never a proof about a delete descriptor.
         let is_delete = e.data_file.content != DataContent::Data
             || e.data_file.file_format.eq_ignore_ascii_case("puffin");
-        let selected = predicate
-            .filter(|_| !scoped_v3 || !is_delete)
-            .is_none_or(|pred| {
-                let schema = schema.expect("checked that predicates require a schema");
-                let file = &e.data_file;
-                (!can_prune_by_partition
-                    || file
-                        .partition
-                        .as_ref()
-                        .is_none_or(|partition| partition_matches(spec, schema, partition, pred)))
-                    && (is_delete || bounds_keep(file, schema, pred))
+        let selected = is_delete
+            || predicate.is_none_or(|pred| {
+                file_may_match(
+                    &e.data_file,
+                    can_prune_by_partition.then_some(spec),
+                    schema.expect("checked that predicates require a schema"),
+                    pred,
+                )
             });
         let mut sequence_number = e.sequence_number.or(mle.sequence_number).unwrap_or(0);
         if let Some(data_files) = &mut scoped_v3_data {
@@ -1089,6 +1108,7 @@ pub(crate) fn plan_snapshot(
             entry: e,
             partition_spec_id: mle.partition_spec_id,
             partitioned,
+            partition_bound: can_prune_by_partition,
         };
         if is_delete {
             delete_tasks.push(task);
@@ -1112,6 +1132,7 @@ pub(crate) fn plan_snapshot(
         files_before_pruning,
         files_after_pruning,
         scoped_v3_data,
+        partition_specs,
         relies_on_legacy_mask,
     })
 }
@@ -1508,6 +1529,16 @@ mod scoped_v3_delete_tests {
         partition_fields: &serde_json::Value,
         predicate: Option<&ScanPredicate>,
     ) -> Result<ScanPlan, StorageError> {
+        plan_manifest_with_scope(format_version, manifest, partition_fields, predicate, true)
+    }
+
+    fn plan_manifest_with_scope(
+        format_version: FormatVersion,
+        manifest: Vec<u8>,
+        partition_fields: &serde_json::Value,
+        predicate: Option<&ScanPredicate>,
+        scoped: bool,
+    ) -> Result<ScanPlan, StorageError> {
         use std::time::Duration;
         use tiny_http::{Header, Response, Server};
 
@@ -1559,7 +1590,7 @@ mod scoped_v3_delete_tests {
         });
         let mut schema_fields =
             vec![serde_json::json!({"name": "score", "id": 7, "type": "long", "required": false})];
-        if format_version == FormatVersion::V2 {
+        if format_version == FormatVersion::V2 || !scoped {
             schema_fields.push(serde_json::json!({"name": "price", "id": 8, "type": "decimal(9,2)", "required": false}));
         }
         let md: TableMetadata = serde_json::from_value(serde_json::json!({
@@ -1586,9 +1617,13 @@ mod scoped_v3_delete_tests {
             md.current_schema(),
             Some(&s3),
             predicate,
-            SnapshotScope::Bound {
-                root: &root,
-                manifest_sha256: None,
+            if scoped {
+                SnapshotScope::Bound {
+                    root: &root,
+                    manifest_sha256: None,
+                }
+            } else {
+                SnapshotScope::Ordinary
             },
             &crate::reuse::authority::ReadAuthority::PerOpen,
         );
@@ -1688,6 +1723,60 @@ mod scoped_v3_delete_tests {
     }
 
     #[test]
+    fn ordinary_membership_requires_partition_ids_not_avro_names() {
+        let predicate = predicate_from_json(&serde_json::json!({
+            "and":[{"op":"in","field":"score","type":"long","value":[20,30]}]
+        }))
+        .unwrap();
+        for (ids, expected) in [([Some(1000), Some(1001)], 1), ([None, None], 2)] {
+            let plan = plan_manifest_with_scope(
+                FormatVersion::V2,
+                partitioned_manifest(ids, Some(b"2")),
+                &partition_fields(),
+                Some(&predicate),
+                false,
+            )
+            .unwrap();
+            assert_eq!(plan.tasks.len(), expected);
+            assert!(plan.tasks.iter().any(|task| {
+                task.entry.data_file.file_path == format!("{ROOT}/second.parquet")
+            }));
+        }
+    }
+
+    #[test]
+    fn late_filter_keeps_unbound_neighbor_after_worker_export() {
+        let plan = |ids| {
+            plan_manifest_with_scope(
+                FormatVersion::V2,
+                partitioned_manifest(ids, Some(b"2")),
+                &partition_fields(),
+                None,
+                false,
+            )
+            .unwrap()
+        };
+        let mut mixed = plan([Some(1000), Some(1001)]);
+        mixed.tasks.extend(plan([None, None]).tasks);
+        let worker: ScanPlan =
+            serde_json::from_slice(&serde_json::to_vec(&mixed).unwrap()).unwrap();
+        let schema = serde_json::from_value(serde_json::json!({
+            "type":"struct","schema-id":0,"fields":[
+                {"name":"score","id":7,"type":"long","required":false}
+            ]
+        }))
+        .unwrap();
+        let predicate =
+            predicate_from_json(&serde_json::json!({"op":"gt","field":"score","value":10}))
+                .unwrap();
+        // The second manifest still has raw Avro names, including bucket=0.
+        assert_eq!(
+            [0, 1, 2, 3].map(|i| worker.may_match(i, &schema, &predicate)),
+            [false, true, true, true]
+        );
+    }
+
+    #[test]
     fn scoped_partition_pruning_uses_ids_when_identity_and_bucket_names_swap() {
         let predicate = ScanPredicate::Eq {
             field: "score".into(),
@@ -1747,7 +1836,7 @@ mod scoped_v3_delete_tests {
     }
 
     #[test]
-    fn scoped_v2_keeps_data_with_an_opaque_decimal_partition() {
+    fn opaque_decimal_partition_keeps_scoped_v2_and_ordinary_v3_data() {
         use apache_avro::{types::Value, Decimal, Schema as AvroSchema, Writer};
         use serde_json::json;
 
@@ -1804,13 +1893,16 @@ mod scoped_v3_delete_tests {
             field: "price".into(),
             value: json!("12.34"),
         };
-        for filter in [None, Some(&predicate)] {
-            let plan =
-                plan_fixture_manifest(FormatVersion::V2, manifest.clone(), &spec, filter).unwrap();
-            assert_eq!(plan.total_rows, 3);
-            assert_eq!(plan.tasks.len(), 1);
-            assert!(plan.tasks[0].partitioned);
-            assert_eq!(plan.tasks[0].entry.data_file.partition, Some(json!({})));
+        for (version, scoped) in [(FormatVersion::V2, true), (FormatVersion::V3, false)] {
+            for filter in [None, Some(&predicate)] {
+                let plan =
+                    plan_manifest_with_scope(version, manifest.clone(), &spec, filter, scoped)
+                        .unwrap();
+                assert_eq!(plan.total_rows, 3);
+                assert_eq!(plan.tasks.len(), 1);
+                assert!(plan.tasks[0].partitioned);
+                assert_eq!(plan.tasks[0].entry.data_file.partition, Some(json!({})));
+            }
         }
     }
 
@@ -1819,6 +1911,7 @@ mod scoped_v3_delete_tests {
             sequence_number: 2,
             partition_spec_id: 1,
             partitioned: true,
+            partition_bound: false,
             entry: ManifestEntry {
                 status: ManifestEntryStatus::Added,
                 snapshot_id: 42,
@@ -1870,6 +1963,7 @@ mod scoped_v3_delete_tests {
             files_before_pruning: 2,
             files_after_pruning: 1,
             relies_on_legacy_mask: false,
+            partition_specs: BTreeMap::new(),
             scoped_v3_data: Some(BTreeMap::from([(DATA.into(), data)])),
         }
     }
@@ -1997,6 +2091,7 @@ mod scoped_v3_delete_tests {
             sequence_number: 3,
             partition_spec_id: 0,
             partitioned: false,
+            partition_bound: false,
         };
         let descriptor = DeletionVectorDescriptor::read(&active.entry.data_file).unwrap();
         let target = descriptor.target.to_owned();
@@ -2106,6 +2201,7 @@ mod scoped_v3_delete_tests {
             sequence_number: 3,
             partition_spec_id: 0,
             partitioned: false,
+            partition_bound: false,
         });
         scan.scoped_v3_data = Some(BTreeMap::from([(
             target.clone(),
@@ -2950,7 +3046,7 @@ mod tests {
         use crate::manifest::MANIFEST_ENTRY_SCHEMA_V2;
         use crate::scan::ScanPredicate;
 
-        let partition_fields = r#""name": "region", "type": "string""#;
+        let partition_fields = r#""name": "region", "type": "string", "field-id": 1000"#;
         let schema_str = MANIFEST_ENTRY_SCHEMA_V2.replace(
             "\"name\": \"r_part\", \"fields\": []",
             &format!("\"name\": \"r_part\", \"fields\": [{{{partition_fields}}}]"),
@@ -3306,7 +3402,7 @@ mod tests {
         {
             let schema_str = crate::manifest::MANIFEST_ENTRY_SCHEMA_V2.replace(
                 "\"name\": \"r_part\", \"fields\": []",
-                "\"name\": \"r_part\", \"fields\": [{\"name\": \"region\", \"type\": \"string\"}]",
+                "\"name\": \"r_part\", \"fields\": [{\"name\": \"region\", \"type\": \"string\", \"field-id\": 1000}]",
             );
             let schema = AvroSchema::parse_str(&schema_str).unwrap();
             let AvroSchema::Record(top_rec) = &schema else {

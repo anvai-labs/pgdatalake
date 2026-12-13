@@ -50,11 +50,52 @@ no dependency on the host planner. A codec handles one physical encoding.
 A new evidence source must pass the same conservative contract. No dynamic
 plugin registry or runtime dispatch per row is needed.
 
+### 2026-12-13 · One file decision across hosts
+
+    PG quals       ProximaDB Expr       embedded host
+       |                  |                  |
+       +----- checked terms and residual fields -----+
+                             |
+                   shared Rust reader
+      pin + schema + grant + required delete admission
+                             |
+      ID-bound identity partition AND file bounds
+                             |
+         surviving tasks -> groups -> candidate rows
+                             |
+               host rechecks the exact expression
+
+Ordinary scans can evaluate evidence during manifest planning. A recorded
+scan admits the complete snapshot and its deletes first, then restricts the
+private data task list before issuing tiles. PostgreSQL runtime joins use
+the same file decision while retaining task ordinals. The selected spec is
+stored once per spec ID, and the proof of field binding belongs to each
+manifest's tasks. A tagged manifest cannot vouch for an untagged neighbor
+even when they share a spec. A worker receives both facts in its plan.
+No adapter interprets Iceberg partitions, fetches additional metadata or
+uses a hint to elide delete admission. Exact semantics stay with the host.
+
 ## Evidence matrix
+
+**2026-12-13 · Partition identity.** Ordinary and scoped scans bind each
+Avro partition field ID through the manifest's own partition spec before
+using equality or membership to skip files. Names can move between an
+identity field and a bucket field. A name alone proves neither identity
+nor value. Without IDs on a legacy manifest, retain candidates for other
+evidence and local evaluation. Preserve strict scoped validation where
+IDs are required. This supersedes name-based pruning on ordinary scans
+because a residual predicate cannot recover a discarded file.
+
+Ordinary reads and scoped v2 reads can omit an opaque partition member
+from pruning. Scoped v3 still requires complete tuples to validate deletion
+vectors. Refuse partition-specific equality deletes during planning on
+both routes. Treating one as global can erase an older unpartitioned
+file's matching rows, even with no predicate. This supersedes the
+ordinary path's reliance on the partition status of the data file alone.
 
 | Statistic or structure | Safe negative proof | Required fallback |
 | --- | --- | --- |
-| Identity partition | Equality or admitted membership misses a typed value bound by spec and source ID | Unknown tuple, evolution ambiguity or unsupported transform retains the file |
+| Identity partition | Equality, signed integer interval or admitted membership misses a typed value bound by spec and source ID | Unknown tuple, evolution ambiguity or unsupported transform retains the file |
 | Manifest lower and upper bounds | Disjoint signed interval or no set member in range | Unreadable, inverted or incompatible bounds retain the file. A single valid endpoint can suffice |
 | Exact group min and max | Same exclusion rule after mapping physical leaves to logical fields | Missing, inexact, repeated, unprojected or incompatible leaves keep the group |
 | Null and value counts | Future IS NULL when exact null count is zero, IS NOT NULL when all logical rows are null | Missing counts, nested values and absent-column defaults need a separate proof |
