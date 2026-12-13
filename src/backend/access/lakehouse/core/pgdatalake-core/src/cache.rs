@@ -20,7 +20,6 @@ struct Entry {
 /// entries pass through uncached.
 pub struct BlockCache {
     inner: Arc<Mutex<CacheInner>>,
-    max_bytes: u64,
 }
 
 /// Runtime pass-through switch (spec 15 §6.3a measurement gate). Both
@@ -59,6 +58,7 @@ struct CacheKey {
 }
 
 struct CacheInner {
+    max_bytes: u64,
     map: HashMap<CacheKey, Entry>,
     used: u64,
     tick: u64,
@@ -74,6 +74,7 @@ impl BlockCache {
     pub fn new(max_bytes: u64) -> Self {
         BlockCache {
             inner: Arc::new(Mutex::new(CacheInner {
+                max_bytes,
                 map: HashMap::new(),
                 used: 0,
                 tick: 0,
@@ -81,7 +82,30 @@ impl BlockCache {
                 misses: 0,
                 fetched: 0,
             })),
-            max_bytes,
+        }
+    }
+
+    /// Change the payload budget without replacing the cache that live
+    /// scope guards registered. Bulk shrink orders victims once, avoiding
+    /// a full hash-table walk per eviction on a large SET LOCAL or RESET.
+    pub fn set_max_bytes(&self, max_bytes: u64) {
+        let mut inner = self.inner.lock().unwrap();
+        inner.max_bytes = max_bytes;
+        if inner.used <= max_bytes {
+            return;
+        }
+        let mut order: Vec<_> = inner
+            .map
+            .values()
+            .map(|entry| (entry.tick, entry.bytes.len() as u64))
+            .collect();
+        order.sort_unstable_by_key(|&(tick, _)| tick);
+        for (tick, cost) in order {
+            inner.used -= cost;
+            if inner.used <= max_bytes {
+                inner.map.retain(|_, entry| entry.tick > tick);
+                break;
+            }
         }
     }
 
@@ -224,15 +248,15 @@ impl BlockCache {
     /// Fill an absent entry, evicting by capacity.
     fn fill(&self, io: &StorageIo, sk: CacheKey, bytes: &[u8]) {
         let cost = bytes.len() as u64;
-        if cost == 0 || cost > self.max_bytes {
+        let mut inner = self.inner.lock().unwrap();
+        if cost == 0 || cost > inner.max_bytes {
             return;
         }
-        let mut inner = self.inner.lock().unwrap();
         // Another miss can fill this key while the store request is in flight.
         if inner.map.contains_key(&sk) {
             return;
         }
-        while cost > self.max_bytes - inner.used {
+        while cost > inner.max_bytes - inner.used {
             let victim = inner
                 .map
                 .iter()
@@ -313,12 +337,11 @@ impl BlockCache {
 use std::sync::OnceLock;
 
 /// The per-backend global cache (spec 15 §2a C1: per-backend LRU at the
-/// I/O layer; capacity fixed by the first `global_init` — _`PG_init` does
-/// it from `lakehouse.cache_max_bytes` before any scan can run).
+/// I/O layer). The object lives for the process, its capacity follows the GUC.
 static GLOBAL: OnceLock<BlockCache> = OnceLock::new();
 
 pub fn global_init(max_bytes: u64) {
-    let _ = GLOBAL.set(BlockCache::new(max_bytes));
+    global().set_max_bytes(max_bytes);
 }
 
 /// The global cache, or a lazily-created default (256 MB) when
@@ -749,6 +772,27 @@ mod tests {
         assert_eq!(state.used, 8);
         assert_eq!(state.map.len(), 2);
         assert!(state.map.contains_key(&first));
+    }
+
+    #[test]
+    fn capacity_change_preserves_recency_counters_and_inflight_bounds() {
+        let (_dir, io) = fixture();
+        let cache = BlockCache::new(8);
+        let key = |name| BlockCache::scoped_key(&io, "", name, None);
+        cache.fill(&io, key("first"), b"abcd");
+        cache.fill(&io, key("second"), b"efgh");
+        assert!(cache.lookup(&key("first")).is_some());
+        assert!(cache.lookup(&key("pending")).is_none());
+        cache.set_max_bytes(4);
+        assert_eq!(cache.stats(), (1, 1, 0, 1, 4));
+        cache.fill(&io, key("pending"), b"large");
+        assert_eq!(cache.lookup(&key("first")).unwrap(), b"abcd");
+        cache.set_max_bytes(8);
+        assert!(cache.lookup(&key("second")).is_none());
+        cache.fill(&io, key("second"), b"efgh");
+        assert_eq!(cache.stats(), (2, 2, 0, 2, 8));
+        cache.set_max_bytes(0);
+        assert_eq!(cache.stats(), (2, 2, 0, 0, 0));
     }
 
     /// Capacity law: inserting past the cap evicts LRU entries; the cap

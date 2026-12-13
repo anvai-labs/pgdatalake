@@ -3169,9 +3169,8 @@ pub unsafe extern "C" fn pg_datalake_write_verify_marker(
     }
 }
 
-/// Initialize the global per-backend block cache capacity (spec 15
-/// §6.2/P0): called once from _`PG_init` with `lakehouse.cache_max_bytes`.
-/// First call wins (the cache is process-lifetime; no re-cap).
+/// Initialize or resize the per-backend cache on each assignment of
+/// `lakehouse.cache_max_bytes`, including reset and transaction rollback.
 ///
 /// # Safety
 /// No pointers; always safe.

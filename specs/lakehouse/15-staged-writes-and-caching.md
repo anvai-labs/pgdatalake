@@ -775,6 +775,17 @@ The lakehouse layer adds:
 
 ### 6.2 Layer 1: immutable-bytes block cache (the big win, and the safe one)
 
+**2026-12-13 · Effective capacity.** Fork and stock FDW register
+`lakehouse.cache_max_bytes` in the shared reader settings. A PostgreSQL
+assignment changes the Rust payload limit in that backend, including
+`SET LOCAL`, rollback, reset and worker startup. The default remains
+256 MiB, with a range of 32 MiB to 4 GiB. A decrease releases the least
+recently used entries immediately. Increasing the limit cannot resurrect
+them. An outstanding fill must observe the limit when it inserts.
+Keep existing counters, live readers, handle identities and scope-drop
+registrations intact. No resize grants access beyond §6.2.
+
+
 **Decision D3.** Keep immutable bytes in a capacity-bounded process-local
 cache. Network keys include the open storage handle, object key and byte
 range. Clones share the handle identity. A fresh handle re-establishes
@@ -1107,6 +1118,11 @@ written and failing (RULES §8).
 
 
 ## Superseded
+
+2026-12-13 · The fork initialized the block cache only at extension load.
+Later assignments could change SHOW while the process kept the first limit.
+The shared assignment hook supersedes that behavior after a 32 MiB
+two-scan test reproduced the mismatch.
 
 **2026-12-13.** Original §4.2 and P1 inventory superseded because commit batching did not implement file coalescing and the two direct paths sized different representations.
 

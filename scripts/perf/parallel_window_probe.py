@@ -17,8 +17,33 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'src/test/lakehouse
 fixture = import_module("fdw-parallel-check")
 
 
-def probe(db, directory):
-    files, rows = 12, 40000
+def check_capacity(cur, traffic, size):
+    """Two identical scans under one live handle. The second must miss under pressure."""
+    cur.execute("SET max_parallel_workers_per_gather = 0")
+    cur.execute("SET lakehouse.read_window_growth = 'bulk'")
+    small, large = 32 * 1024**2, 256 * 1024**2
+    for action, limit in [("BEGIN", large), ("SET LOCAL lakehouse.cache_max_bytes='32MB'", small),
+                          ("ROLLBACK", large)]:
+        cur.execute(action)
+        cur.execute("SELECT pg_size_bytes(current_setting('lakehouse.cache_max_bytes'))")
+        assert cur.fetchone() == (limit,)
+        traffic.clear()
+        cur.execute("SELECT sum(score) FROM events UNION ALL SELECT sum(score) FROM events")
+        assert cur.fetchall() == [(size * (size-1) // 2,)] * 2
+        fetched = sum(n for path, part, n in traffic if part and path.endswith(".parquet"))
+        print(json.dumps(dict(limit=limit, range_bytes=fetched)), flush=True)
+        if action == "BEGIN":
+            baseline = fetched
+            assert small < baseline < large
+        elif action == "ROLLBACK":
+            assert fetched == baseline
+        else:
+            assert fetched > baseline, "SET LOCAL did not reduce the effective cache capacity"
+
+
+
+def probe(db, directory, capacity):
+    files, rows = (16, 500_000) if capacity else (12, 40_000)
     size = files * rows
     location = f"s3://warehouse/{db}"
     fixture.analyze.materialize(directory, location, uuid4(), files=files, rows_per_file=rows)
@@ -49,6 +74,8 @@ def probe(db, directory):
                     "ORDER BY name")
         print(json.dumps(dict(settings=cur.fetchall(), data_bytes=sum(
             len(body) for path, body in objects.items() if path.endswith('.parquet')))))
+        if capacity:
+            return check_capacity(cur, traffic, size)
         cur.execute("SET lakehouse.scan_parallelism = 4")
         cur.execute("SET parallel_setup_cost = 0")
         cur.execute("SET parallel_tuple_cost = 0")
@@ -99,10 +126,12 @@ def probe(db, directory):
 if __name__ == "__main__":
     if not __debug__ or not os.environ.get("PGHOST", "").startswith("/"):
         raise SystemExit("Use assertions and a disposable PostgreSQL fork on a local socket.")
+    if sys.argv[1:] not in ([], ["--capacity"]):
+        raise SystemExit("Use no arguments or --capacity")
     name = "bulk_" + uuid4().hex
     subprocess.run(["createdb", name], check=True)
     try:
         with TemporaryDirectory() as tmp:
-            probe(name, Path(tmp))
+            probe(name, Path(tmp), bool(sys.argv[1:]))
     finally:
         subprocess.run(["dropdb", name], check=True)

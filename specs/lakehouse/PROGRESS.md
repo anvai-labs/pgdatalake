@@ -15,6 +15,8 @@ ordered results agree with DuckDB. SF10 timing remains open.
 
 2026-12-13 UTC · [Shared bulk windows](modules/02e-read-window-policy.md#explicit-bulk-consumption-2026-12-13) and [same-session Gather probes](modules/fixtures/parallel-window-20261213.md) with repeated HTTP and cache measurements.
 
+2026-12-13 UTC · [Shared bulk windows](modules/02e-read-window-policy.md#explicit-bulk-consumption-2026-12-13) and [same-session Gather probes](modules/fixtures/parallel-window-20261213.md) with repeated HTTP and cache measurements, including the [live capacity and rollback check](modules/fixtures/parallel-window-20261213.md#cache-capacity-and-small-decoder-controls).
+
 2026-12-13 UTC · [Lakehouse scan budget](06-execution.md#lakehouse-scan-budget--2026-12-13) and [worker launch matrix](modules/fixtures/scan-parallelism-20261213.md) on the fork and stock extension.
 
 The dynamic planner statistics provider landed (module 06d). Under

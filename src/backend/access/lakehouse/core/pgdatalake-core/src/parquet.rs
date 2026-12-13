@@ -514,8 +514,47 @@ impl RangedReader {
     }
 
     fn fetch_small_ranges(&self, ranges: &[Range<u64>]) -> Result<Vec<Bytes>, StorageError> {
-        self.fetch_ranges_concurrent(ranges, ParquetRangePath::Coalesced)
-            .map(|parts| parts.into_iter().map(Bytes::from).collect())
+        // The push decoder owns this one batch exclusively. Transfer any
+        // charged suffix for an exact matching run before issuing the wave.
+        let pairs = self
+            .ahead
+            .touching_pairs
+            .get()
+            .map_or(&[][..], Vec::as_slice);
+        let mut missing = Vec::new();
+        let mut parts = Vec::with_capacity(ranges.len());
+        for range in ranges {
+            let suffix = pairs
+                .iter()
+                .find(|pair| pair.range == *range)
+                .map_or_else(Box::default, |pair| {
+                    std::mem::take(&mut *pair.bytes.lock().unwrap())
+                });
+            let end = range.end - suffix.len() as u64;
+            if range.start < end {
+                missing.push(range.start..end);
+            }
+            parts.push(suffix);
+        }
+        let path = ParquetRangePath::Coalesced;
+        let mut fetched = match missing.as_slice() {
+            [] => Vec::new(),
+            [one] => vec![self.fetch(one.clone(), path)?],
+            many => self.fetch_ranges_concurrent(many, path)?,
+        }
+        .into_iter();
+        Ok(ranges
+            .iter()
+            .zip(parts)
+            .map(|(range, suffix)| {
+                if suffix.len() as u64 == range.end - range.start {
+                    return Bytes::from(suffix);
+                }
+                let mut prefix = fetched.next().expect("one result per missing prefix");
+                prefix.extend_from_slice(&suffix);
+                Bytes::from(prefix)
+            })
+            .collect())
     }
 
     pub(super) fn fetch_ranges_concurrent(
@@ -10518,6 +10557,82 @@ mod pos_delete_applicability_tests {
                 "expected <= 4 GETs (1 footer + 3 chunks) on continued 3-col file, got {total_gets}: {:?}",
                 cont_fix.ranges()
             );
+        }
+    }
+
+    #[test]
+    fn small_and_regular_batches_consume_the_footer_overlap() {
+        use arrow::array::{ArrayRef, Int64Array, StringArray};
+        use arrow::record_batch::RecordBatch;
+        use parquet::arrow::ArrowWriter;
+        use parquet::basic::Compression;
+        use parquet::file::properties::WriterProperties;
+        let cache = Box::leak(Box::new(BlockCache::new(0)));
+
+        for n in [512i64, 1024, 1025] {
+            let text = "z".repeat(400);
+            let batch = RecordBatch::try_from_iter([
+                (
+                    "payload",
+                    Arc::new(StringArray::from_iter_values((0..n).map(|_| text.as_str())))
+                        as ArrayRef,
+                ),
+                (
+                    "x",
+                    Arc::new(Int64Array::from_iter_values(0..n)) as ArrayRef,
+                ),
+                (
+                    "y",
+                    Arc::new(Int64Array::from_iter_values(n..2 * n)) as ArrayRef,
+                ),
+            ])
+            .unwrap();
+            let props = WriterProperties::builder()
+                .set_compression(Compression::UNCOMPRESSED)
+                .set_dictionary_enabled(false)
+                .build();
+            let mut writer = ArrowWriter::try_new(Vec::new(), batch.schema(), Some(props)).unwrap();
+            writer.write(&batch).unwrap();
+            let data = writer.into_inner().unwrap();
+            let len = data.len() as u64;
+            assert!(len >= crate::read_parallel::FOOTER_PREFETCH_MIN_FILE_LEN);
+            for mode in [ReadWindowGrowth::Bulk, ReadWindowGrowth::Budgeted] {
+                let fixture = RangeFixture::new(data.clone());
+                let mut io = fixture
+                    .io
+                    .clone()
+                    .with_declared_len(len)
+                    .with_read_window_growth(mode);
+                io.read_coalescing = true;
+                io.continued_file = mode == ReadWindowGrowth::Budgeted;
+                let mut rows = ParquetRows::open_internal(
+                    &io,
+                    "data",
+                    &["x", "y"],
+                    RowDeletes::default(),
+                    None,
+                    cache,
+                    None,
+                )
+                .unwrap();
+                let mut total = 0;
+                while let Some(batch) = rows.next_batch().unwrap() {
+                    for &idx in &batch.live_idx {
+                        assert_eq!(batch.cols[0].i64s[idx as usize], total);
+                        assert_eq!(batch.cols[1].i64s[idx as usize], n + total);
+                        total += 1;
+                    }
+                }
+                assert_eq!(total, n);
+                let ranges = fixture.ranges();
+
+                assert_eq!(
+                    ranges.len(),
+                    if n == 512 { 1 } else { 2 },
+                    "{n} {mode:?} {ranges:?}"
+                );
+                assert!(ranges.iter().skip(1).all(|r| r.end <= ranges[0].start));
+            }
         }
     }
 

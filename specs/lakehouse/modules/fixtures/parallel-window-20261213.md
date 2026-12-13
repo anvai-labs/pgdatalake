@@ -51,3 +51,20 @@ These local controls establish a mechanism. They do not isolate the cause
 of q9 across builds, measure service latency, or imply a production cost
 saving. Repeat the same-build worker matrix on pinned SF10 with matched
 settings, including early close and byte counts, before changing defaults.
+
+## Cache capacity and small decoder controls
+
+The same script with `--capacity` runs two scans inside one statement on
+16 files (36,491,978 bytes) with the same aggregate checked twice. On the
+original hook the baseline and 32 MiB assignment both fetched 36,747,914
+range bytes despite different SHOW values. After connecting the shared
+assignment hook, 256 MiB, 32 MiB inside SET LOCAL and 256 MiB after rollback
+fetched 36,747,914, 73,495,828 and 36,747,914 range bytes respectively.
+This demonstrates eviction and reuse in one statement. No process-shared
+or persistent Parquet storage took part.
+
+The independent small-batch probe at 512 rows observed [199813,216197)
+followed by a redundant [206874,215106). The push decoder now consumes
+the fully covered pair in one GET. At 1024 and 1025 rows the second GET
+ends before the tail. Both bulk first opens and budgeted later opens
+check all values against the generator.
