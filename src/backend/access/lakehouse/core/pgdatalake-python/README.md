@@ -35,6 +35,20 @@ The directory grant covers an immutable Iceberg graph. The host obtains its meta
 
 `GlueTable(client, catalog_id, database, name).describe()` returns the regional Glue definition. `scan_glue` accepts an exact catalog assignment with a `manifest_list_sha256` witness, the enrolled S3 root and endpoint, and explicit signing credentials. Glue selects the metadata pointer. The reader confines object access to that root and verifies UUID, schema, pin and manifest witness. The current direct profile covers external Iceberg tables with whole-table access and explicit S3 access-key/secret credentials. Session credentials, Lake Formation grants and hosted IAM require separate qualification.
 
+To reuse Parquet data across opens, create a cache per authorized principal in the worker and pass it to each call. A separate budget limits retained Arrow output.
+
+```python
+from pgdatalake_embedded import ReaderCache
+from pgdatalake_embedded.glue import scan_glue
+
+cache = ReaderCache(memory_bytes=64 * 1024 * 1024, disk_bytes=0)
+for run in assigned_runs:
+    scan_glue(host, run, **storage_options, table=table, reader_cache=cache,
+              authorize=current_grant_generation, on_batch=consume_arrow_batch)
+```
+
+Each open repeats the Glue lookup, checks the manifest witness and loads deletes. Before serving a cached file the reader issues a signed one-byte conditional S3 request and checks the object length. A denial or changed object fails that read. Omitting `reader_cache` leaves cross-open reuse disabled. Local scans use the operating system page cache.
+
 On Linux amd64, fetch the version used in CI into a fresh temporary directory. All accounts, credentials, buckets and requests used by the smoke belong to a disposable emulator process.
 
 ```sh

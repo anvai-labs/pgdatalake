@@ -375,6 +375,9 @@ pub struct StorageIo {
     /// when the scan trusts it (spec 23 §5). A Parquet footer is then read
     /// without a HEAD, and a response to a footer range must name it.
     declared_len: Option<u64>,
+    /// Kept separate from metadata admission. Only static scoped S3 can
+    /// use the direct recorded-run cache after host enrollment checks.
+    pub(crate) scoped_data_authority: Option<crate::reuse::store::Authority>,
     pub(crate) data_lease: Option<std::sync::Arc<crate::reuse::ranges::Lease>>,
     /// The principal an unbound S3 handle was opened for (spec 23 §6): what
     /// the metadata store's entries are keyed by. A bound read's handles
@@ -538,6 +541,7 @@ impl StorageIo {
         reuse_transport: bool,
         meter: Option<&S3RequestMeter>,
     ) -> Result<Self, StorageError> {
+        let static_grant = credentials.is_none();
         let mut file_sink = None;
         let store: Box<dyn ObjectStore> = match loc {
             Location::Local { root } => {
@@ -631,6 +635,11 @@ impl StorageIo {
             ))),
         };
         let mut io = Self::from_store(store, &scope_id, authority, scope_guard);
+        if let (true, Location::S3 { bucket, .. }, Some(options)) =
+            (scoped && static_grant, loc, s3)
+        {
+            io.scoped_data_authority = Some(crate::reuse::store::Authority::s3(bucket, options));
+        }
         io.file_sink = file_sink.map(std::sync::Arc::new);
         Ok(io)
     }
@@ -655,6 +664,7 @@ impl StorageIo {
             read_window_growth: ReadWindowGrowth::Off,
             declared_len: None,
             data_lease: None,
+            scoped_data_authority: None,
             authority,
         }
     }
@@ -1270,6 +1280,7 @@ mod tests {
             read_window_growth: ReadWindowGrowth::Off,
             declared_len: None,
             data_lease: None,
+            scoped_data_authority: None,
             authority: None,
         };
         std::fs::write(dir.path().join("o.bin"), b"0123456789abcdef").unwrap();

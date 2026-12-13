@@ -53,7 +53,7 @@ typedef struct ReaderScope
 	SubTransactionId subxact;
 } ReaderScope;
 
-static int	lakehouse_reuse_scope = PG_DATALAKE_REUSE_SCOPE_STATEMENT;
+int			lakehouse_reuse_scope = PG_DATALAKE_REUSE_SCOPE_STATEMENT;
 
 static ExecutorStart_hook_type prev_scope_start_hook = NULL;
 static ExecutorRun_hook_type prev_scope_run_hook = NULL;

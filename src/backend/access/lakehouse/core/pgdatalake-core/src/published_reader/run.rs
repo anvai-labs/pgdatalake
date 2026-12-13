@@ -4,6 +4,8 @@ use super::{
 };
 use crate::catalog::run_input::{RunInput, RunRecord, RunRequest, SnapshotPin};
 use crate::read_binding::BoundReadObservation;
+use crate::ReaderCache;
+use ring::digest::{Context, SHA256};
 
 /// The host recovered this record from its trusted run store. For a new named
 /// release it verifies the publisher manifest before committing the first winner.
@@ -28,9 +30,20 @@ pub struct RunReadOptions {
     hints: Vec<super::IntegerPredicate>,
     expected_schema: Option<super::SchemaRef>,
     growth: ReadWindowGrowth,
+    reader_cache: Option<ReaderCache>,
 }
 
 impl RunReadOptions {
+    /// Reuse validated Parquet data ranges across recorded direct S3 opens.
+    /// Share a handle only within one host authorization domain. Each open
+    /// still checks the assignment, grant, snapshot, deletes and object.
+    /// Local directory reads use the operating system page cache.
+    #[must_use]
+    pub fn with_reader_cache(mut self, cache: &ReaderCache) -> Self {
+        self.reader_cache = Some(cache.clone());
+        self
+    }
+
     /// Set the per-attempt IO policy without changing enrollment or evidence.
     #[must_use]
     pub fn with_read_window_growth(mut self, growth: ReadWindowGrowth) -> Self {
@@ -56,6 +69,7 @@ impl RunReadLimits {
             hints,
             expected_schema: None,
             growth: ReadWindowGrowth::Off,
+            reader_cache: None,
         }
     }
 }
@@ -112,6 +126,59 @@ impl<'a> RecordedRun<'a> {
     }
 }
 
+/// Directory runs have no catalog witness and cannot authorize a data lease.
+pub(super) struct CatalogReplay<'a> {
+    pub installation: &'a str,
+    pub witness: &'a str,
+    pub route: CatalogRoute<'a>,
+}
+
+pub(super) enum CatalogRoute<'a> {
+    Native(Option<[u8; 32]>),
+    Rest(&'a super::catalog_run::CatalogRunBinding<'a>),
+}
+
+// Length prefixes distinguish arbitrary host strings, including embedded NULs.
+pub(super) fn hash_fields(hash: &mut Context, fields: &[&str]) {
+    for field in fields {
+        hash.update(&field.len().to_be_bytes());
+        hash.update(field.as_bytes());
+    }
+}
+
+impl CatalogReplay<'_> {
+    fn cache_domain(&self, input: &RunInput, root: &str) -> Option<[u8; 32]> {
+        let mut hash = Context::new(&SHA256);
+        hash.update(b"recorded-s3");
+        hash.update(&input.generation.to_be_bytes());
+        hash_fields(
+            &mut hash,
+            &[
+                self.installation,
+                &input.authority,
+                &input.profile,
+                &input.binding_id,
+                &input.reference,
+                root,
+                self.witness,
+            ],
+        );
+        match &self.route {
+            CatalogRoute::Native(identity) => {
+                hash.update(b"native");
+                hash.update(identity.as_ref()?);
+            }
+            CatalogRoute::Rest(binding) => {
+                hash.update(b"rest");
+                hash.update(&binding.table.catalog_identity);
+                hash_fields(&mut hash, binding.namespace);
+                hash_fields(&mut hash, &[binding.table_name]);
+            }
+        }
+        Some(hash.finish().as_ref().try_into().unwrap())
+    }
+}
+
 pub(super) fn open_recorded<'a>(
     input: &RunInput,
     options: RunReadOptions,
@@ -121,13 +188,14 @@ pub(super) fn open_recorded<'a>(
         &ReadCancellation,
         &mut dyn FnMut() -> Result<(), VisibleReadError>,
     ) -> Result<BoundReadObservation, VisibleReadError>,
-    list_digest: Option<&str>,
+    catalog: Option<CatalogReplay<'_>>,
 ) -> Result<RunStream<'a>, VisibleReadError> {
     let RunReadOptions {
         limits,
         hints,
         expected_schema,
         growth,
+        reader_cache,
     } = options;
     let ("main", SnapshotPin::Id(pin), Some(schema_id)) =
         (input.reference.as_str(), input.snapshot_id, input.schema_id)
@@ -163,10 +231,16 @@ pub(super) fn open_recorded<'a>(
     io_token.check()?;
     let observed = observed?;
     check()?;
-    let plan = observed.plan_recorded(pin, schema_id, list_digest);
+    let cache = reader_cache
+        .zip(catalog.as_ref())
+        .and_then(|(cache, replay)| {
+            let domain = replay.cache_domain(input, &observed.metadata().location)?;
+            Some((cache, domain))
+        });
+    let plan = observed.plan_recorded(pin, schema_id, catalog.map(|replay| replay.witness));
     check()?;
     let fields: Vec<i64> = input.field_ids.iter().copied().map(i64::from).collect();
-    let prepared = plan?.prepare_visible(
+    let mut prepared = plan?.prepare_visible(
         &fields,
         limits.max_outstanding_batches,
         limits.max_retained_bytes,
@@ -180,6 +254,13 @@ pub(super) fn open_recorded<'a>(
             return Err(VisibleReadError::BindingChanged(
                 "published projection changed".into(),
             ));
+        }
+    }
+    // Install only on the newly admitted private plan, before the first
+    // data task and after ordinary delete loading and projection checks.
+    if let Some((cache, domain)) = cache {
+        if let Some(plan) = std::sync::Arc::get_mut(&mut prepared.plan) {
+            plan.set_recorded_cache(cache, domain);
         }
     }
     let scan = prepared.open_all(io_token)?;

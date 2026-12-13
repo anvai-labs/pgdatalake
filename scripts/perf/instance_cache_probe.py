@@ -1,0 +1,331 @@
+"""Check instance ownership, parallel worker fills, authorization and cost.
+
+Use an isolated Linux server with at least three available worker slots.
+"""
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+from tempfile import TemporaryDirectory
+from time import perf_counter_ns
+from uuid import uuid4
+
+import psycopg2
+import parallel_window_probe as fixture
+
+QUERY = "SELECT count(*) AS n, sum(score), count(DISTINCT label) AS labels FROM "
+
+
+def configure(cur, shared):
+    cur.execute("SELECT lakehouse.version()")
+    cur.execute("SET lakehouse.stats_source=recorded; SET max_parallel_workers_per_gather=0")
+    if not shared:
+        cur.execute("SET lakehouse.instance_cache=off")
+
+
+def one_file(directory, location, table_id, files, rows_per_file):
+    """One claimed file must retain its generation as the cursor advances."""
+    origin = fixture.fixture.analyze
+    rows = files * rows_per_file
+    path = directory / "f0.parquet"
+    data = origin.pa.Table.from_arrays(
+        [origin.pa.array(range(rows), type=origin.pa.int64()), origin.pa.array(["g0"]*rows)],
+        schema=origin.parquet_schema(origin.FIELDS))
+    origin.pq.write_table(data, path, row_group_size=rows_per_file, store_schema=False)
+    origin.write_snapshot(directory, location, table_id, origin.FIELDS, [path], rows)
+
+
+def cursor_control(cur, traffic, size, files, denied, objects, route, preconditions):
+    configure(cur, True)
+
+    def reads():
+        return [n for p, part, n in traffic if part and p.endswith(".parquet")]
+
+    def drain(setting):
+        cur.execute("BEGIN; DECLARE stream CURSOR FOR SELECT * FROM events")
+        cur.execute("FETCH 1 FROM stream")
+        assert cur.fetchone() == (0, "g0")
+        traffic.clear()
+        cur.execute("SET LOCAL lakehouse." + setting)
+        cur.execute("MOVE ALL FROM stream")
+        assert cur.rowcount == size - 1
+        after = reads()
+        cur.execute("ROLLBACK")
+        assert after and min(after) > 1, (setting, after)
+        print(json.dumps(dict(cursor_bypass=setting, data_bytes=sum(after))))
+
+    def scan():
+        traffic.clear()
+        cur.execute(QUERY + "events")
+        assert tuple(map(int, cur.fetchone())) == (size, size*(size-1)//2, 1)
+        return reads()
+
+    if "--no-owner" in sys.argv:
+        cur.execute("BEGIN; SET LOCAL lakehouse.cross_execution_cache=0; "
+                    "DECLARE c CURSOR FOR SELECT * FROM events; "
+                    "RESET lakehouse.cross_execution_cache; MOVE ALL FROM c; ROLLBACK")
+        cur.execute("SET lakehouse.instance_cache=off")
+        assert min(scan()) > 1
+        return
+    drain("cross_execution_cache=0")
+    assert sum(scan()) > 1, "a disabled cursor published new data"
+    assert scan() == [1]
+    for setting in ("cross_execution_cache=0", "instance_cache=off", "disk_cache_max_bytes=0"):
+        drain(setting)
+        assert scan() == [1], "session bypass purged owner data"
+
+
+def identity_control(cur, traffic, size, files, denied, objects, route, preconditions):
+    """Same mapping, snapshot, schema, object names and bytes. Change only the catalog path."""
+    configure(cur, True)
+    db = cur.connection.info.dbname
+    objects[route.removesuffix("events") + "events_other"] = objects[route]
+    objects[route.replace("/" + db + "/", "/sibling/")] = objects[route]
+    for local, remote in (
+        ("other_name", db + ".events_other"),
+        ("other_ns", "sibling.events"),
+        ("same", db + ".events"),
+        ("missing", db + ".absent"),
+    ):
+        cur.execute(f"""CREATE FOREIGN TABLE {local} (score bigint,label text)
+                        SERVER catalog OPTIONS (table '{remote}')""")
+
+    def owners():
+        cur.execute("SELECT pid FROM pg_stat_activity WHERE backend_type='lakehouse instance cache'")
+        return cur.fetchall()
+
+    def read(table, warm):
+        cur.execute("SHOW lakehouse.instance_cache")
+        policy = cur.fetchone()[0]
+        traffic.clear()
+        cur.execute(QUERY + table)
+        assert tuple(map(int, cur.fetchone())) == (size, size * (size - 1) // 2, 3)
+        data = [n for p, part, n in traffic if part and p.endswith(".parquet")]
+        print(
+            json.dumps(
+                dict(
+                    instance=policy,
+                    table=table,
+                    expected_warm=warm,
+                    requests=len(data),
+                    data_bytes=sum(data),
+                )
+            ),
+            flush=True,
+        )
+        assert data == [1] * files if warm else data and min(data) > 1, (table, warm, data)
+        assert len({p for p, part, _ in traffic if part and p.endswith(".parquet")}) == files
+
+    before = owners()
+    try:
+        cur.execute(QUERY + "missing")
+    except psycopg2.Error as error:
+        assert "404" in str(error) or "not found" in str(error).lower(), error
+    else:
+        raise AssertionError("missing catalog object accepted")
+    assert owners() == before, "missing table started a cache process"
+    traffic.clear()
+    cur.execute("SELECT count(*) FROM events")
+    assert cur.fetchone() == (size,)
+    assert not any(p.endswith(".parquet") for p, _, _ in traffic)
+    assert owners() == before, "manifest count started a cache process"
+
+    print(json.dumps(dict(started_for_missing_or_count=False)))
+    for shared in (True, False):
+        cur.execute("SET lakehouse.instance_cache=%s", ("on" if shared else "off",))
+        for table, warm in (
+            ("events", False),
+            ("same", True),
+            ("other_name", False),
+            ("other_ns", False),
+            ("events", True),
+            ("other_name", True),
+            ("other_ns", True),
+        ):
+            read(table, warm)
+    # No open may inherit another open’s validator after a replacement.
+    path = next(p for p, _, _ in traffic if p.endswith(".parquet"))
+    previous = objects[path]
+    objects[path] = previous[:-1] + bytes([previous[-1] ^ 1])
+    try:
+        for mode in ("on", "off"):
+            cur.execute("SET lakehouse.instance_cache=%s", (mode,))
+            traffic.clear()
+            preconditions.clear()
+            try:
+                cur.execute(QUERY + "other_ns")
+            except psycopg2.Error as error:
+                assert preconditions == [(path, "bytes=0-0")], (mode, preconditions, error)
+                assert not any(p == path for p, _, _ in traffic), mode
+                assert any(t in str(error).lower() for t in ("changed", "precondition", "412")), error
+                print(
+                    json.dumps(
+                        dict(instance=mode, replacement=412, probe=preconditions[0][1], payload_bytes=0)
+                    )
+                )
+            else:
+                raise AssertionError("same-length replacement accepted")
+    finally:
+        objects[path] = previous
+    cur.execute("RESET lakehouse.instance_cache")
+    read("events", True)
+    # An HTTP error quarantines the private pool only. The server must
+    # remain available to this same backend on the next execution.
+    cur.execute("SET lakehouse.instance_cache=off")
+    objects[path] = None
+    try:
+        cur.execute(QUERY + "events")
+    except psycopg2.Error as error:
+        assert "400" in str(error), error
+        print(json.dumps(dict(private_failure=400)))
+    else:
+        raise AssertionError("private validation error ignored")
+    finally:
+        objects[path] = previous
+    cur.execute("RESET lakehouse.instance_cache")
+    read("events", True)
+
+
+def control(cur, traffic, size, files, denied, objects, route, preconditions):
+    db = cur.connection.info.dbname
+    expected = (size, size * (size-1) // 2, 3)
+    configure(cur, True)
+    cur.execute("SHOW lakehouse.instance_cache")
+    assert cur.fetchone() == ("on",)
+    cur.execute("SET parallel_setup_cost=0; SET parallel_tuple_cost=0; SET min_parallel_table_scan_size=0; "
+                "SET parallel_leader_participation=off; SET max_parallel_workers_per_gather=2")
+    if "--managed" in sys.argv:
+        cur.execute(f"""CREATE TABLE managed (score bigint,label text) USING lakehouse WITH (write_mode='cow');
+                        SELECT lakehouse.attach_table('managed','{db}.events','catalog')""")
+
+    def record(step, warm):
+        data = [(path,n) for path, part, n in traffic if part and path.endswith(".parquet")]
+        probes = sum(n == 1 for _, n in data)
+        total = sum(n for _, n in data)
+        print(json.dumps(dict(step=step, ranges=len(data), probes=probes, data_bytes=total)), flush=True)
+        assert len(set(p for p, _ in data)) == files
+        if warm and "--pressure-no-disk" in sys.argv:
+            assert total > files
+        elif warm:
+            assert len(data) == probes == total == files
+        else:
+            assert probes == 0 and total > files
+        return data[0][0]
+
+    def run(cursor, step, table="events", warm=True, parallel=False):
+        traffic.clear()
+        if parallel:
+            cursor.execute("EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF) "
+                           "CREATE TEMP TABLE answer AS " + QUERY + table)
+            plan = "\n".join(row[0] for row in cursor)
+            assert "Workers Launched: 2" in plan, plan
+            cursor.execute("SELECT * FROM answer")
+        else:
+            cursor.execute(QUERY + table)
+        assert tuple(map(int,cursor.fetchone())) == expected
+        if parallel:
+            cursor.execute("DROP TABLE answer")
+        return record(step, warm)
+
+    if "--no-owner" in sys.argv:
+        cur.execute("SET max_parallel_workers_per_gather=0")
+        run(cur, "no_owner", warm=False)
+        run(cur, "no_private_fallback", warm=False)
+        cur.execute("SELECT count(*) FROM pg_stat_activity WHERE backend_type='lakehouse instance cache'")
+        assert cur.fetchone() == (0,)
+        return
+    if "--race" in sys.argv:
+        # Independent connections race on a previously untouched inventory.
+        # No claim of single-flight across distinct grants.
+        def fill(_):
+            with closing(psycopg2.connect(dbname=db)) as conn:
+                conn.autocommit=True
+                with conn.cursor() as client:
+                    configure(client,True)
+                    client.execute(QUERY+"events")
+                    assert tuple(map(int,client.fetchone())) == expected
+        traffic.clear()
+        with ThreadPoolExecutor(max_workers=4) as group:
+            list(group.map(fill,range(4)))
+        data=[n for p,part,n in traffic if part and p.endswith(".parquet")]
+        print(json.dumps(dict(step="cold_race", clients=4, requests=len(data),data_bytes=sum(data))))
+        path = run(cur, "workers_after_race", parallel=True)
+    else:
+        path = run(cur, "workers_fill", warm=False, parallel=True)
+    run(cur, "new_workers", parallel=True)
+    with closing(psycopg2.connect(dbname=db)) as other:
+        other.autocommit = True
+        with other.cursor() as second:
+            configure(second, True)
+            run(second, "second_connection")
+            if "--managed" in sys.argv:
+                run(second, "managed_from_fdw", "managed")
+            denied.add(path)
+            try:
+                second.execute(QUERY + "events")
+            except psycopg2.Error as e:
+                assert "denied" in str(e).lower(), e
+            else:
+                raise AssertionError("warm read ignored revocation")
+            finally:
+                denied.clear()
+            second.execute("SET lakehouse.cross_execution_cache=0")
+            run(second, "session_bypass", warm=False)
+            run(cur, "owner_survives_bypass", parallel=True)
+    cur.execute("SET max_parallel_workers_per_gather=0")
+    cur.execute("DROP USER MAPPING FOR CURRENT_USER SERVER catalog")
+    cur.execute("CREATE USER MAPPING FOR CURRENT_USER SERVER catalog OPTIONS "
+                "(s3_access_key 'fixture', s3_secret_key 'fixture-secret')")
+    run(cur, "mapping_recreated", warm=False)
+    run(cur, "mapping_repeat")
+    cur.execute("SELECT count(*) FROM pg_stat_activity WHERE backend_type='lakehouse instance cache'")
+    assert cur.fetchone() == (1,)
+    if "--cost" in sys.argv:
+        benchmark(db, traffic, expected)
+
+
+def benchmark(db, traffic, expected):
+    def execute(conn):
+        with conn.cursor() as cur:
+            cur.execute(QUERY + "events")
+            assert tuple(map(int,cur.fetchone())) == expected
+    for clients in (1,4):
+        for shared in (False, True, True, False):
+            pool = [psycopg2.connect(dbname=db) for _ in range(clients)]
+            try:
+                for conn in pool:
+                    conn.autocommit=True
+                    with conn.cursor() as cur:
+                        configure(cur,shared)
+                with ThreadPoolExecutor(max_workers=clients) as threads:
+                    for i in range(4):
+                        traffic.clear()
+                        start=perf_counter_ns()
+                        list(threads.map(execute,pool))
+                        ms=(perf_counter_ns()-start)/1e6
+                        data=[n for p,part,n in traffic if part and p.endswith(".parquet")]
+                        print(json.dumps(dict(clients=clients,shared=shared,repeat=i,ms=round(ms,2),
+                                              requests=len(data),data_bytes=sum(data))),flush=True)
+            finally:
+                for conn in pool:
+                    conn.close()
+
+
+if __name__ == "__main__":
+    if not __debug__ or not os.environ.get("PGHOST","").startswith("/"):
+        raise SystemExit("Use an isolated Linux cluster on a local socket with assertions enabled.")
+    name="reuse_"+uuid4().hex
+    subprocess.run(["createdb",name],check=True)
+    try:
+        with TemporaryDirectory() as tmp:
+            if "--identity" in sys.argv:
+                fixture.probe(name,Path(tmp),False,False,control=identity_control)
+            elif "--cursor" in sys.argv:
+                fixture.probe(name,Path(tmp),False,False,control=cursor_control,materialize=one_file)
+            else:
+                fixture.probe(name,Path(tmp),"--large" in sys.argv,False,control=control)
+    finally:
+        subprocess.run(["dropdb",name],check=True)

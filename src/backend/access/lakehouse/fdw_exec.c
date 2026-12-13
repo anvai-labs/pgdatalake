@@ -323,6 +323,7 @@ lakehouse_BeginForeignScan(ForeignScanState *node, int eflags)
 	state->session = lakehouse_OpenSessionWithProbe(&state->opts, state->rte_selector,
 													lakehouse_read_interrupted);
 	CHECK_FOR_INTERRUPTS();
+	lakehouse_instance_configure(state->session, &state->opts);
 	state->task_count = pg_datalake_scan_task_count(state->session);
 	pg_datalake_scan_file_open_configure(state->session,
 										 state->file_open.requested);
@@ -420,7 +421,8 @@ lakehouse_count_pinned_rows(ScanSession *session, uint64 tasks,
 
 /* Borrow the caller's exact authorized scan. Only the caller owns its session. */
 int64
-lakehouse_count_pinned_scan(ScanSession *session, bool *from_manifest, LakehouseFileOpen *file_open)
+lakehouse_count_pinned_scan(ScanSession *session, bool *from_manifest,
+							LakehouseFileOpen *file_open, const LakehouseOptions *opts)
 {
 	int64		total = 0;
 	uint64		tasks = pg_datalake_scan_task_count(session);
@@ -439,8 +441,13 @@ lakehouse_count_pinned_scan(ScanSession *session, bool *from_manifest, Lakehouse
 	}
 	if (from_manifest != NULL)
 		*from_manifest = proved;
-	return proved ? total : lakehouse_count_pinned_rows(session, tasks, file_open,
-														tasks, 0);
+	if (proved)
+		return total;
+
+	/* Only the fallback opens data files. Managed cuts have no mapping here. */
+	if (opts)
+		lakehouse_instance_configure(session, opts);
+	return lakehouse_count_pinned_rows(session, tasks, file_open, tasks, 0);
 }
 
 /* Local deletes require checking the absolute position in the live batch. */
@@ -467,7 +474,8 @@ lakehouse_count_exec_resolve(ForeignScanState *node, LakehouseExecState *state)
 											 lakehouse_read_interrupted);
 	PG_TRY();
 	{
-		state->count_value = lakehouse_count_pinned_scan(session, &state->count_from_manifest, &state->file_open);
+		state->count_value = lakehouse_count_pinned_scan(session, &state->count_from_manifest,
+														 &state->file_open, &state->opts);
 	}
 	PG_FINALLY();
 	{
@@ -878,6 +886,7 @@ lakehouse_ReScanForeignScan(ForeignScanState *node)
 	if (state->session == NULL)
 	{
 		state->session = lakehouse_OpenSession(&state->opts, state->rte_selector);
+		lakehouse_instance_configure(state->session, &state->opts);
 		state->task_count = pg_datalake_scan_task_count(state->session);
 		pg_datalake_scan_file_open_configure(state->session,
 											 state->file_open.requested);
@@ -988,10 +997,7 @@ lakehouse_InitializeWorkerForeignScan(ForeignScanState *node, shm_toc *toc,
 		 * process supplies its own, resolved above from the checked role's
 		 * USER MAPPING exactly as the leader resolved its own.
 		 */
-		session = pg_datalake_scan_import_plan(shared->plan,
-											   state->opts.s3_access_key,
-											   state->opts.s3_secret_key,
-											   errbuf, sizeof(errbuf));
+		session = lakehouse_import_session(shared->plan, &state->opts, errbuf, sizeof(errbuf));
 
 		if (session == NULL)
 			ereport(ERROR,

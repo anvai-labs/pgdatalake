@@ -15,6 +15,8 @@ use crate::storage::{ReadCancellation, ReadInterruptProbe, S3Options, StorageErr
 use std::collections::BTreeMap;
 
 struct TaskScope {
+    /// Only the recorded-run reader sets this. Never exported to SQL workers.
+    recorded_cache: Option<(crate::ReaderCache, [u8; 32])>,
     root: ScopedReadRoot,
     field_mode: ScopedFieldMode,
     fields: IcebergFields,
@@ -48,6 +50,8 @@ pub(crate) struct PreparedReadPlan {
     skip_file_head: bool,
     // Local only. Never serialized for parallel workers.
     static_data_grant: bool,
+    // Capture the host's client at admission, before any asynchronous opens.
+    instance: Option<crate::reuse::ranges::Client>,
 }
 
 /// Serializable form of a prepared read: everything a parallel worker needs
@@ -76,6 +80,10 @@ pub(crate) struct PlanExport {
     /// worker opens the files exactly as the leader planned them, instead of
     /// re-reading the setting in its own process.
     skip_file_head: bool,
+    /// The leader's static unbound S3 bucket is a routing hint only.
+    /// Workers must obtain their own mapping, handle and admission.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    worker_bucket: Option<String>,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -112,6 +120,7 @@ impl PreparedReadPlan {
             s3,
             predicate,
             Some(TaskScope {
+                recorded_cache: None,
                 root,
                 field_mode,
                 fields,
@@ -130,6 +139,12 @@ impl PreparedReadPlan {
             scope.root.interrupt = None;
         }
         Ok(prepared)
+    }
+
+    pub(crate) fn set_recorded_cache(&mut self, cache: crate::ReaderCache, domain: [u8; 32]) {
+        if let Some(scope) = &mut self.scope {
+            scope.recorded_cache = Some((cache, domain));
+        }
     }
 
     /// Whether a file open carries the table's per-column schema (spec 05
@@ -158,7 +173,32 @@ impl PreparedReadPlan {
         self.static_data_grant = explicit
             && self.scope.is_none()
             && matches!(self.authority, ReadAuthority::Shared { .. });
+        self.set_instance();
         self
+    }
+
+    pub(crate) fn instance_eligible(&self) -> bool {
+        use crate::storage::{parse_location, Location};
+        let ReadAuthority::Shared { bucket, .. } = &self.authority else {
+            return false;
+        };
+        self.static_data_grant
+            && self.skip_file_head
+            && self.plan.tasks.iter().any(|task| {
+                let file = &task.entry.data_file;
+                file.file_size_in_bytes >= 8
+                    && file.file_format.eq_ignore_ascii_case("parquet")
+                    && matches!(parse_location(&file.file_path),
+                    Ok(Location::S3 {bucket: seen,key}) if seen == *bucket && !key.is_empty())
+            })
+    }
+
+    pub(crate) fn set_instance(&mut self) {
+        self.instance = if self.static_data_grant {
+            crate::reuse::ranges::current_client()
+        } else {
+            None
+        };
     }
 
     /// Serialize this prepared read for parallel workers.  The object-store
@@ -183,6 +223,12 @@ impl PreparedReadPlan {
                 .map_or_else(Default::default, |s| s.dropped.clone()),
             deletes: self.deletes.clone(),
             skip_file_head: self.skip_file_head,
+            worker_bucket: match &self.authority {
+                ReadAuthority::Shared { bucket, .. } if self.static_data_grant => {
+                    Some(bucket.clone())
+                }
+                _ => None,
+            },
         }
     }
 
@@ -197,13 +243,58 @@ impl PreparedReadPlan {
         self.s3.secret_access_key = secret_access_key;
     }
 
-    /// Reassemble a prepared read from a leader's export.  No I/O: the delete
-    /// membership the leader already loaded (and admitted) is reused.  The
-    /// read opens per object (`ReadAuthority::PerOpen`): a parallel worker
-    /// is not the statement that planned the read, so it joins no statement
-    /// scope and inherits no provider handle — the export carries none, and
-    /// each open is admitted on its own (spec 23 §4 R1).  Workers claim whole
-    /// tasks, so nothing they read repeats across processes anyway.
+    /// Only the `PostgreSQL` worker entry point supplies fresh credentials.
+    /// A hint cannot confer a grant or override local policy. The ordinary
+    /// per-object open remains the fallback for all ineligible imports.
+    pub(crate) fn from_worker_export(
+        mut export: PlanExport,
+        access_key_id: Option<String>,
+        secret_access_key: Option<String>,
+    ) -> Result<Self, String> {
+        let bucket = export.worker_bucket.take();
+        let mut read = Self::from_export(export)?;
+        read.set_s3_credentials(access_key_id, secret_access_key);
+        if let Some(bucket) = bucket.filter(|_| crate::reuse::ranges::instance_enabled()) {
+            if let Some(authority) = read.worker_authority(&bucket) {
+                read.authority = authority;
+                read = read.with_static_data_grant(true);
+            }
+        }
+        Ok(read)
+    }
+
+    fn worker_authority(&self, bucket: &str) -> Option<ReadAuthority> {
+        use crate::reuse::scope;
+        use crate::storage::{parse_location, Location};
+        if self.scope.is_some()
+            || !scope::sharing_now()
+            || bucket.is_empty()
+            || self.s3.endpoint.as_deref().is_none_or(str::is_empty)
+            || self.s3.access_key_id.as_deref().is_none_or(str::is_empty)
+            || self
+                .s3
+                .secret_access_key
+                .as_deref()
+                .is_none_or(str::is_empty)
+        {
+            return None;
+        }
+        let first = &self.plan.tasks.first()?.entry.data_file.file_path;
+        if !self.plan.tasks.iter().all(|task| {
+            matches!(parse_location(&task.entry.data_file.file_path),
+                Ok(Location::S3 { bucket: seen, key }) if seen == bucket && !key.is_empty())
+        }) {
+            return None;
+        }
+        // Reuse only the worker's own statement handle for this identity.
+        // Without an executor scope, sharing ends with this imported scan.
+        let _scope = scope::implicit();
+        let (_, _, authority) = scope::storage_handle(first, &self.s3).ok()?;
+        Some(authority)
+    }
+
+    /// Reassemble the admitted inventory and delete membership without I/O.
+    /// All imports begin with per-object opens and no inherited authority.
     pub(crate) fn from_export(e: PlanExport) -> Result<Self, String> {
         // A scoped export must rebuild its scope exactly: dropping it would
         // turn a corrupted plan into an unscoped read in the importing
@@ -216,6 +307,7 @@ impl PreparedReadPlan {
                     "plan import: the exported storage root is not a valid scope".to_string()
                 })?;
                 Some(TaskScope {
+                    recorded_cache: None,
                     root,
                     field_mode: mode,
                     fields: scoped_fields(&e.schema, &dropped),
@@ -238,6 +330,7 @@ impl PreparedReadPlan {
             deletes: e.deletes,
             authority: ReadAuthority::PerOpen,
             static_data_grant: false,
+            instance: None,
             skip_file_head: e.skip_file_head,
         })
     }
@@ -271,6 +364,7 @@ impl PreparedReadPlan {
             predicate,
             deletes,
             static_data_grant: false,
+            instance: None,
             authority,
             skip_file_head,
         })
@@ -491,7 +585,11 @@ impl PreparedReadPlan {
             .map_err(StorageError::Decode)?
         {
             RowFileReader::Parquet => {
-                if let Some((queue, end)) = lookahead.filter(|_| scope.is_some()) {
+                // Speculative footers would bypass the recorded data lease.
+                // Start its pin at the first demanded read of each file.
+                if let Some((queue, end)) =
+                    lookahead.filter(|_| scope.is_some_and(|s| s.recorded_cache.is_none()))
+                {
                     // The queue reads Parquet footers. Stop a speculative wave at
                     // the first task with a different physical encoding.
                     let same_format = |next| self.same_file_format(index, next);
@@ -505,7 +603,20 @@ impl PreparedReadPlan {
                     }
                 }
                 let (mut io, key) = open(index)?;
-                if self.static_data_grant && self.authority.owns_statement_handle(&io) {
+                if let Some((cache, domain)) = scope.and_then(|s| s.recorded_cache.as_ref()) {
+                    crate::reuse::ranges::bind_embedded(
+                        &mut io,
+                        &self.s3,
+                        &key,
+                        (
+                            self.plan.table_uuid,
+                            self.plan.snapshot_id,
+                            self.plan.schema_id,
+                        ),
+                        cache,
+                        domain,
+                    )?;
+                } else if self.static_data_grant && self.authority.owns_statement_handle(&io) {
                     crate::reuse::ranges::bind(
                         &mut io,
                         &self.s3,
@@ -513,6 +624,7 @@ impl PreparedReadPlan {
                         self.plan.table_uuid,
                         self.plan.snapshot_id,
                         self.plan.schema_id,
+                        self.instance.clone(),
                     )?;
                 }
                 Ok(ParquetRows::open_with_field_ids(
@@ -768,6 +880,7 @@ mod v3_position_tests {
             deletes,
             authority: ReadAuthority::PerOpen,
             static_data_grant: false,
+            instance: None,
             skip_file_head: false,
         }
     }
@@ -775,6 +888,7 @@ mod v3_position_tests {
     fn scoped_plan(absent: AbsentFields) -> PreparedReadPlan {
         let mut prepared = plan();
         prepared.scope = Some(TaskScope {
+            recorded_cache: None,
             root: ScopedReadRoot::parse_s3("s3://warehouse/ns/events".into()).unwrap(),
             field_mode: ScopedFieldMode::Evolved,
             fields: BTreeMap::from([(
@@ -785,6 +899,113 @@ mod v3_position_tests {
             dropped: BTreeMap::new(),
         });
         prepared
+    }
+
+    fn worker_range_leader() -> PreparedReadPlan {
+        let mut leader = plan();
+        leader.deletes = LoadedDeletes::default();
+        leader.s3 = S3Options {
+            endpoint: Some("http://127.0.0.1:9000".into()),
+            access_key_id: Some("leader-key".into()),
+            secret_access_key: Some("leader-secret".into()),
+            ..Default::default()
+        };
+        let _scope = crate::reuse::scope::implicit();
+        leader.authority = crate::reuse::scope::storage_handle(PLAIN, &leader.s3)
+            .unwrap()
+            .2;
+        leader.with_static_data_grant(true)
+    }
+
+    #[test]
+    fn worker_range_hint_exports_only_the_eligible_bucket() {
+        let leader = worker_range_leader();
+        let wire = serde_json::to_string(&leader.to_export()).unwrap();
+        assert!(!wire.contains("leader-key") && !wire.contains("leader-secret"));
+        let value: serde_json::Value = serde_json::from_str(&wire).unwrap();
+        assert_eq!(value["worker_bucket"], "warehouse");
+        let normal = PreparedReadPlan::from_export(serde_json::from_str(&wire).unwrap()).unwrap();
+        assert!(matches!(normal.authority, ReadAuthority::PerOpen));
+        assert!(!normal.static_data_grant);
+        for other in [
+            leader.with_static_data_grant(false),
+            scoped_plan(AbsentFields::default()),
+            plan().with_static_data_grant(true),
+        ] {
+            let value = serde_json::to_value(other.to_export()).unwrap();
+            assert!(value.get("worker_bucket").is_none());
+        }
+    }
+
+    #[test]
+    fn worker_range_admission_requires_local_identity_and_statement_sharing() {
+        use crate::reuse::scope::{self, ReuseScope};
+        let leader = worker_range_leader();
+        let export = || {
+            let wire = serde_json::to_vec(&leader.to_export()).unwrap();
+            serde_json::from_slice::<PlanExport>(&wire).unwrap()
+        };
+        let key = || Some("worker-key".into());
+        let secret = || Some("worker-secret".into());
+        let import = |export, key, secret| {
+            PreparedReadPlan::from_worker_export(export, key, secret).unwrap()
+        };
+        let detached = import(export(), key(), secret());
+        crate::reuse::ranges::instance::attach_catalog(
+            Some("worker-test".into()),
+            [1, 2, 3, 4],
+            [b"route"; 4],
+        );
+        scope::enter(1);
+        let worker = import(export(), key(), secret());
+        assert!(worker.static_data_grant);
+        let (io, _) = worker
+            .authority
+            .open(PLAIN, Some(&worker.s3), None)
+            .unwrap();
+        assert!(worker.authority.owns_statement_handle(&io));
+        assert!(!leader.authority.owns_statement_handle(&io));
+        assert_eq!(worker.s3.access_key_id, key());
+        assert_eq!(worker.s3.secret_access_key, secret());
+        let same = import(export(), key(), secret());
+        assert!(same.authority.owns_statement_handle(&io));
+        let rotated = import(export(), key(), Some("rotated".into()));
+        assert!(!rotated.authority.owns_statement_handle(&io));
+        scope::leave(1);
+
+        let mut mixed = export();
+        mixed.plan.tasks[1].entry.data_file.file_path = "s3://warehouse2/b.parquet".into();
+        let mut bound = scoped_plan(AbsentFields::default()).to_export();
+        bound.worker_bucket = Some("warehouse".into());
+        bound.s3 = leader.s3.clone();
+        let mut legacy = export();
+        legacy.worker_bucket = None;
+        let mut ambient = export();
+        ambient.s3.endpoint = None;
+        scope::set_mode(ReuseScope::Off);
+        scope::enter(2);
+        scope::set_mode(ReuseScope::Statement);
+        let disabled = import(export(), key(), secret());
+        scope::leave(2);
+        for other in [
+            disabled,
+            detached,
+            import(legacy, key(), secret()),
+            import(mixed, key(), secret()),
+            import(bound, key(), secret()),
+            import(ambient, key(), secret()),
+            import(leader.to_export(), None, secret()),
+            import(leader.to_export(), key(), Some(String::new())),
+        ] {
+            assert!(matches!(other.authority, ReadAuthority::PerOpen));
+            assert!(!other.static_data_grant);
+            assert!(other.instance.is_none());
+        }
+        crate::reuse::ranges::instance::attach_catalog(None, [0; 4], [b""; 4]);
+        assert!(
+            worker.instance.is_some(),
+            "scan retained its admitted client"
+        );
     }
 
     /// A file missing a dropped field reads NULL for that component of
@@ -861,6 +1082,7 @@ mod v3_position_tests {
         let long = IcebergType::Long;
         let mut prepared = plan();
         prepared.scope = Some(TaskScope {
+            recorded_cache: None,
             root: ScopedReadRoot::parse_s3("s3://warehouse/ns/events".into()).unwrap(),
             field_mode: ScopedFieldMode::Evolved,
             fields: BTreeMap::from([

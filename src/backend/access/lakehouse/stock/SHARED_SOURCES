@@ -4,6 +4,7 @@ fdw_stats.c
 fdw_exec.c
 join_bound.c
 reader_admission.c
+instance_cache.c
 batch_fill.c
 lakehouse_sql.c
 file_inventory.c

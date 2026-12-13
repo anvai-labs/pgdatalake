@@ -908,12 +908,18 @@ impl BoundReadObservation {
             && crate::reuse::scope::scan_shares()
         {
             crate::reuse::authority::ReadAuthority::Scan {
-                handle: self.root.scan_handle(
-                    &snapshot.manifest_list,
-                    md.table_uuid,
-                    snapshot.snapshot_id,
-                    &self.s3,
-                )?,
+                // Each recorded host open is a new grant and must validate
+                // its own data pins, even inside an active SQL statement.
+                handle: if recorded.is_some() {
+                    self.root.open_handle(&snapshot.manifest_list, &self.s3)?
+                } else {
+                    self.root.scan_handle(
+                        &snapshot.manifest_list,
+                        md.table_uuid,
+                        snapshot.snapshot_id,
+                        &self.s3,
+                    )?
+                },
             }
         } else {
             crate::reuse::authority::ReadAuthority::PerOpen

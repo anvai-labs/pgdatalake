@@ -1,0 +1,41 @@
+{"settings": [["lakehouse.cache_enabled", "on", null], ["lakehouse.cache_max_bytes", "262144", "kB"], ["lakehouse.cross_execution_cache", "65536", "kB"], ["lakehouse.disk_cache_max_bytes", "4194304", "kB"], ["lakehouse.instance_cache", "on", null], ["lakehouse.instance_cache_disk", "4194304", "kB"], ["lakehouse.instance_cache_memory", "65536", "kB"], ["lakehouse.reuse_max_bytes", "67108864", "B"], ["lakehouse.reuse_metadata", "auto", null], ["lakehouse.reuse_scope", "statement", null], ["lakehouse.skip_file_head", "on", null]], "data_bytes": 36491978}
+{"step": "workers_fill", "ranges": 74, "probes": 0, "data_bytes": 36715914}
+{"step": "new_workers", "ranges": 16, "probes": 16, "data_bytes": 16}
+{"step": "second_connection", "ranges": 16, "probes": 16, "data_bytes": 16}
+{"step": "managed_from_fdw", "ranges": 16, "probes": 16, "data_bytes": 16}
+{"step": "session_bypass", "ranges": 84, "probes": 0, "data_bytes": 36732814}
+{"step": "owner_survives_bypass", "ranges": 16, "probes": 16, "data_bytes": 16}
+{"step": "mapping_recreated", "ranges": 69, "probes": 0, "data_bytes": 36731914}
+{"step": "mapping_repeat", "ranges": 16, "probes": 16, "data_bytes": 16}
+{"clients": 1, "shared": false, "repeat": 0, "ms": 3948.24, "requests": 69, "data_bytes": 36731914}
+{"clients": 1, "shared": false, "repeat": 1, "ms": 3821.56, "requests": 16, "data_bytes": 16}
+{"clients": 1, "shared": false, "repeat": 2, "ms": 3804.66, "requests": 16, "data_bytes": 16}
+{"clients": 1, "shared": false, "repeat": 3, "ms": 3782.06, "requests": 16, "data_bytes": 16}
+{"clients": 1, "shared": true, "repeat": 0, "ms": 3745.9, "requests": 16, "data_bytes": 16}
+{"clients": 1, "shared": true, "repeat": 1, "ms": 3795.75, "requests": 16, "data_bytes": 16}
+{"clients": 1, "shared": true, "repeat": 2, "ms": 3804.03, "requests": 16, "data_bytes": 16}
+{"clients": 1, "shared": true, "repeat": 3, "ms": 3813.01, "requests": 16, "data_bytes": 16}
+{"clients": 1, "shared": true, "repeat": 0, "ms": 3711.82, "requests": 16, "data_bytes": 16}
+{"clients": 1, "shared": true, "repeat": 1, "ms": 3738.35, "requests": 16, "data_bytes": 16}
+{"clients": 1, "shared": true, "repeat": 2, "ms": 3631.1, "requests": 16, "data_bytes": 16}
+{"clients": 1, "shared": true, "repeat": 3, "ms": 3679.89, "requests": 16, "data_bytes": 16}
+{"clients": 1, "shared": false, "repeat": 0, "ms": 3883.77, "requests": 69, "data_bytes": 36731914}
+{"clients": 1, "shared": false, "repeat": 1, "ms": 3716.5, "requests": 16, "data_bytes": 16}
+{"clients": 1, "shared": false, "repeat": 2, "ms": 3898.17, "requests": 16, "data_bytes": 16}
+{"clients": 1, "shared": false, "repeat": 3, "ms": 3877.15, "requests": 16, "data_bytes": 16}
+{"clients": 4, "shared": false, "repeat": 0, "ms": 4239.39, "requests": 276, "data_bytes": 146927656}
+{"clients": 4, "shared": false, "repeat": 1, "ms": 3956.0, "requests": 64, "data_bytes": 64}
+{"clients": 4, "shared": false, "repeat": 2, "ms": 3924.37, "requests": 64, "data_bytes": 64}
+{"clients": 4, "shared": false, "repeat": 3, "ms": 6026.72, "requests": 64, "data_bytes": 64}
+{"clients": 4, "shared": true, "repeat": 0, "ms": 3946.14, "requests": 64, "data_bytes": 64}
+{"clients": 4, "shared": true, "repeat": 1, "ms": 3892.1, "requests": 64, "data_bytes": 64}
+{"clients": 4, "shared": true, "repeat": 2, "ms": 3838.44, "requests": 64, "data_bytes": 64}
+{"clients": 4, "shared": true, "repeat": 3, "ms": 3943.73, "requests": 64, "data_bytes": 64}
+{"clients": 4, "shared": true, "repeat": 0, "ms": 4204.35, "requests": 64, "data_bytes": 64}
+{"clients": 4, "shared": true, "repeat": 1, "ms": 4029.43, "requests": 64, "data_bytes": 64}
+{"clients": 4, "shared": true, "repeat": 2, "ms": 4302.16, "requests": 64, "data_bytes": 64}
+{"clients": 4, "shared": true, "repeat": 3, "ms": 4109.15, "requests": 64, "data_bytes": 64}
+{"clients": 4, "shared": false, "repeat": 0, "ms": 4208.7, "requests": 276, "data_bytes": 146927656}
+{"clients": 4, "shared": false, "repeat": 1, "ms": 3949.81, "requests": 64, "data_bytes": 64}
+{"clients": 4, "shared": false, "repeat": 2, "ms": 3947.92, "requests": 64, "data_bytes": 64}
+{"clients": 4, "shared": false, "repeat": 3, "ms": 4025.31, "requests": 64, "data_bytes": 64}

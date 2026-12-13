@@ -352,3 +352,27 @@ original wording is retained above. The writer controls now have their
 own grammar and precedence on both SQL surfaces. Staged publication uses
 a fixed v1 fallback because the publishing backend can differ from the one
 that collected the rows.
+
+## Server-managed Parquet ranges · 2026-12-13
+
+[21a](modules/21a-instance-ranges.md) revises the automatic read policy
+for eligible Linux installations. A server with available worker capacity
+starts one cache owner on demand. Preload the module and restart to
+change server budgets. A module loaded later uses fixed defaults.
+
+| Setting in lakehouse | Default | Meaning |
+|---|---|---|
+| instance_cache | on | Use the instance policy. Superusers can opt out to the private policy. |
+| instance_cache_memory | 64 MiB | Resident range ceiling for the instance. Zero disables retention on the instance path. |
+| instance_cache_disk | 4 GiB | Instance spill ceiling. Zero leaves shared memory caching active. |
+| cross_execution_cache | 64 MiB | Private policy memory. Zero purges private data and bypasses both policies for this backend. |
+| disk_cache_max_bytes | 4 GiB | Private spill ceiling. Zero selects private memory only for this backend. |
+
+The ordinary handle cache and metadata limits remain per backend.
+A session bypass leaves other readers warm.
+
+## Superseded · 2026-12-13
+
+The earlier table assigned all retained data to individual backends.
+It describes private operation. Instance ownership avoids reloading
+the same projected data after a new connection or parallel worker starts.

@@ -4,6 +4,7 @@ from hashlib import sha256
 import json
 
 from . import _native
+from ._native import ReaderCache as ReaderCache
 
 
 @dataclass(frozen=True)
@@ -63,8 +64,8 @@ def scan_local(enrollment, run, *, directory, published_root, metadata_uri, meta
 
 
 def _worker(enrollment, run, published_root, authorize, on_batch, max_batches, max_bytes,
-            read_window_growth):
+            read_window_growth, reader_cache=None, native_catalog=None):
     config = dict(asdict(enrollment), run_id=run.run_id, alias=run.alias,
                   published_root=published_root, max_batches=max_batches, max_bytes=max_bytes,
-                  read_window_growth=read_window_growth)
-    return _native.Worker(json.dumps(config), run.request, run.record, authorize, on_batch)
+                  read_window_growth=read_window_growth, native_catalog=native_catalog)
+    return _native.Worker(json.dumps(config), run.request, run.record, authorize, on_batch, reader_cache)

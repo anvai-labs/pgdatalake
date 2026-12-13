@@ -1,0 +1,215 @@
+# Instance-owned immutable Parquet ranges · 2026-12-13
+
+## Decision and evidence
+
+[21 §6.5](../21-cache-performance-plan.md) introduced validated range reuse.
+[23 §automatic policy](../23-reader-reuse.md#automatic-policy-2026-12-13)
+limited it to one backend. A second session with identical mapping and
+snapshot fetched all the data again. A Gather without participating leader
+also started cold on each execution. A PostgreSQL backend exits after a
+parallel assignment. A process-local singleton has the same limitation.
+Retain authorization, cancellation, exact snapshot, delete membership
+and a generation pin per open. Move ownership of retained immutable bytes
+and replacement policy into one bounded cache per instance.
+
+```text
+  PostgreSQL leader / parallel workers        Embedded Rust hosts
+    SQL grants + snapshot + local mapping    host grants + pinned plan
+                  |                                    |
+                  +---- authorized range lease --------+
+                          |             |
+                      provider       cache client
+                    current grant       |
+                                +-------+---------+
+                                |                 |
+                         private local IPC    cloned handle
+                                |                 |
+                                +--- ReaderCache -+
+                                       |
+                               hot LRU by file
+                             eviction | ^ verified read
+                                      v |
+                            checksummed disk ranges
+```
+
+A PostgreSQL owner serves all databases in the instance. Partition by
+database, effective mapping role, foreign server, user mapping, provider
+authority, object, table UUID, snapshot and schema. Never transmit a
+credential or share a lease. Export only eligible bucket information from
+a static, unbound plan. Reconstruct a worker-local handle with its own
+mapping before permitting a lease. Missing evidence takes the ordinary
+read path. Keep bound, catalog-vended, different-bucket, delete, and local
+reads outside this change. A cache candidate never grants access. Require
+the same one-byte response against the strong validator and exact length
+as in §6.5 before lookup. Denial fails the read. Pin all later misses even
+when the owner disappears. Every lookup includes the validated generation.
+Treat unavailable storage or transport as a miss. A client cannot purge
+another client's entries or adjust instance capacity.
+
+Hosts own scheduling. A PostgreSQL background worker serializes policy
+changes. The cache has no PostgreSQL dependencies and an embedded host
+can own it directly. Only immutable completed ranges are admitted.
+Do not run SQL callbacks on Rust helper threads. Budget CPU separately
+from async range overlap. Future row-group tasks must preserve absolute
+delete positions, avoid duplicate footer requests and count against the
+same process and thread budget. SQL still owns joins and aggregation.
+
+## Qualification
+
+Use two live connections, fresh parallel workers with leader participation
+disabled, revocation, changed generations, reduced memory, promotion after
+spill, reset and an unavailable owner. Run the same pinned aggregate on
+fork and stock. Check actual workers, result and provider bytes. A new
+process must be able to publish a miss even if the leader never scans.
+An early stop cannot seed a hit for holes. Keep IPC overhead and SF10
+service claims separate from object-store traffic.
+
+## Workload decision
+
+Use one owner for installations with session turnover and frequently
+repeated, immutable data. Size retained data for the projected working set.
+For one long-running worker looping over a small hot data set, prefer
+a direct Rust handle or the existing private PostgreSQL policy if local
+IPC is material. Local files already benefit from the OS page cache.
+Keep the active decoder, authorized storage handle, transport, metadata,
+delete plan and in-flight batches outside the shared retained-data budget.
+
+| Approach | Reuse after worker exits | Principal tradeoff |
+|---|---|---|
+| Private LRU or a process singleton | No | Avoids IPC. At 100 backends the former defaults permit 6.25 GiB of hot range storage and 400 GiB of cold files. These are ceilings, not reservations. |
+| Replace SQL workers with threads | Only inside one backend | Decoding can run on host threads. It cannot move PostgreSQL executor callbacks there or eliminate duplication across sessions. |
+| Read-only workers consuming a leader cache | Partial | With leader participation off, no participant would fill the cache. |
+| Shared mutable map with mmap data | Yes, with process-safe synchronization | Can remove IPC copies. Requires leases on offsets, recovery from dead writers, prevention of reuse during reads and safe versioning for independent binaries. |
+| One policy owner with local IPC | Yes | One budget and one eviction order. Costs a worker slot, local copies and queueing. Each backend may contribute a completed fill. |
+| Fleet service | Across hosts | Adds network traffic, deployment dependencies and a new authorization boundary. Outside this experiment. |
+
+The instance implementation starts one Linux PostgreSQL background worker
+on first eligible execution. A named DSM segment coordinates election
+and advertises the socket under the private server directory. A random
+socket name and generation separate owners. The serving process alone
+opens the anonymous disk file, publishes completed ranges, promotes
+verified disk hits, evicts by least recently used file and rotates the
+append-only cold file when full. Hot accounting includes the existing
+1 KiB charge per file and extent. Cold metadata has an independent
+32,768 extent ceiling. Disk promotion retains the old copy until rotation.
+Use a protected temporary volume. Payload space, allocator overhead,
+cold metadata, active reads and IPC buffers are distinct costs.
+
+A disconnected client loses its pending request. The socket uses a
+nonblocking connect, 200 ms read/write timeouts, a 512-byte metadata cap
+and an 8 MiB body cap. A miss leaves the provider precondition intact.
+The owner never performs provider IO. A failed launch, unavailable slot or
+zero instance memory leaves reads uncached at the shared tier. A session
+cannot resize or purge another session's retained data. A later execution
+can elect a replacement. No durability across owner exit. Only cache
+transport failures can fall back. A denied, short, changed or otherwise
+invalid provider response still follows the reader error contract.
+
+## Host contracts
+
+* Both PostgreSQL packages share eligible unbound static S3 objects across
+  statements and sessions. A managed table and a foreign table can share
+  published bytes under the same identity. Keep unpublished staged rows,
+  tombstones and per-cut decisions private. Bound SQL profiles, including
+  the commercial pinned route, retain their existing isolation.
+* For Rust recorded direct S3 and REST/S3 catalog reads, create a
+  `ReaderCache::new(memory_bytes, disk_bytes)` per host authorization
+  domain. Clone it across threads through
+  `RunReadOptions::with_reader_cache(&cache)`. In Python pass
+  `reader_cache=cache` to `scan_glue`. Recheck the host assignment,
+  enrollment, root, generation, manifest witness, grant and provider
+  identity on every open. Even an enclosing SQL statement must not supply
+  a previous recorded open's lease. Keep the per-batch grant check.
+  Never put delete or metadata reads in this cache. The recorded path
+  declines speculative opens that would skip the data lease.
+* A ProximaDB adapter can pass the same Rust handle to its blocking
+  scan threads. A private adapter trial is separate from changing that
+  repository's dependency pin. No Python process shares a PostgreSQL
+  socket. Reuse across independent embedded processes needs another
+  authorized host adapter.
+
+## Scale and limits
+
+See the [controlled measurements](fixtures/instance-cache/README.md).
+Four clients accessing an already populated instance avoided four copies
+of the remote data on their first scans. Already-warm private backends
+made the same validation requests and sometimes completed faster.
+Do not extrapolate these timings to remote service. Under a simultaneous
+cold start multiple clients can fetch overlapping data before the first
+publish. The next experiment should compare a short, bounded per-range
+reservation against duplicate fetches with the same grants, exact ranges
+and pins. Require timeout and abandonment behavior. Do not coalesce
+authorization decisions. Before replacing the socket data path with
+shared read-only extents, measure owner CPU, queue delay and copy bytes
+under increasing concurrency on the target deployment.
+
+### Paused scans and concurrent spill
+
+Recheck session permission at each candidate, hit and publish. Opting out
+after a cursor's first batch bypasses the instance for remaining reads,
+including physically separate row groups in that file. Preserve If-Match
+on misses. A cursor admitted without an available owner must not switch
+to private retention after RESET. A later scan may obtain a fresh client.
+With manifest length trust disabled, avoid launching an idle owner.
+
+Charge retired resident bytes until disk IO releases them. Never allocate
+the replacement while the victim is in flight. Concurrent fills that find
+a pending spill deliver their verified data and decline admission. Hit
+checks continue to use the ordinary index. An embedded HTTP failure
+discards the affected identity. Independent files remain reusable.
+A fresh open can repopulate the failed file. Keep the legacy whole-pool
+quarantine for the explicitly private PostgreSQL policy.
+
+## Object and block identity · 2026-12-13
+
+A block offset is meaningful only inside an admitted file generation.
+The same filename, byte range, size and ETag may occur in two unrelated
+catalogs. Use a hierarchy for hot storage, disk and promotion alike.
+
+```text
+owner budget
+  |-- PG     database + role + foreign server + mapping + catalog path
+  |-- native installation + enrollment + witness + native catalog path
+  |-- REST   installation + enrollment + witness + REST catalog path
+        |
+        +-- storage authority and bucket
+             +-- table UUID / snapshot ID / schema ID
+                  +-- full object key
+                       +-- declared length and strong validator
+                            +-- [start, end) with complete coverage
+```
+
+The two top-level host types have separate digest tags. Within recorded
+runs, distinguish native from REST. Hash fixed-width fields and frame
+variable-length components individually. Use raw PostgreSQL bytes to
+avoid loss through text conversion. Neither joining path components with
+a delimiter nor taking the basename preserves this identity. No raw
+credentials go to the owner. The versioned SHA-256 ID indexes a candidate.
+Length and validator are evidence checked on each new lease, outside the
+ID, so a replacement cannot masquerade as a compulsory miss. A changed
+object under a new authorized snapshot gets its own ID. An existing
+lease cannot splice a new generation into a partially cached file.
+
+| Host | Catalog coordinates and lifetime |
+|---|---|
+| PostgreSQL | Endpoint, warehouse, namespace and remote table, plus the four local OIDs above. A local relation alias and eligible FDW/managed reads of the same published cut can reuse bytes. A different mapping or remote name starts cold. The IPC address and the SQL alias do not identify the data. |
+| Embedded native | Bind installation, authority, profile, binding, generation, reference, root and manifest witness. A host supplies ordered resolver components via `S3PublishedTable::with_catalog_identity`. Glue supplies endpoint, catalog ID, database and table. Missing or empty native components bypass cross-open reuse. |
+| Embedded REST and ProximaDB adapter | The same recorded enrollment checks precede the REST catalog identity, namespace components and remote table. Share one handle only within a host authorization domain. A new operator must perform its own grant and storage checks. |
+
+A failed instance probe cannot evict the backend's private copy. An HTTP
+error that disables a private pool must leave the independent owner usable.
+An embedded failure forgets only the affected object. An instance client
+cannot invalidate server entries, even after a denial. Each subsequent
+open still needs successful provider validation. Start the PostgreSQL
+owner only after a leader has an eligible data plan. A failed lookup or
+manifest-only count needs no owner. Workers may join an existing owner.
+
+## Superseded · 2026-12-13
+
+The first owner prototype treated PostgreSQL mapping, UUID, snapshot,
+schema and storage key as sufficient. Native S3 relied on enrollment
+alone to distinguish resolvers. Two remote names could point to the same
+underlying table and unwittingly share validation state. The hierarchy
+above adds the catalog path and preserves intentional local aliases.
+[Regression evidence](fixtures/instance-cache/README.md#catalog-and-object-isolation)
+covers both policies and recorded hosts.

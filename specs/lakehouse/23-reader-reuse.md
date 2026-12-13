@@ -1153,3 +1153,27 @@ These are proposed qualification criteria. They change no current setting.
    tenant-specific visibility checks and a new qualification gate. Changing
    a manifest, schema, delete set or row policy invalidates derived
    results even when source bytes are unchanged.
+
+## Retained ranges across independent handles · 2026-12-13
+
+[Instance ranges](modules/21a-instance-ranges.md) extends the automatic
+policy for explicit static S3. A worker reconstructs an independent
+handle from its checked mapping and validates the retained candidate
+under that handle. Recorded direct S3 uses a separate opted-in host
+budget and an independent lease on each open. Preserve §4 statement
+scope and the per-handle block cache lifetime.
+
+## Superseded · 2026-12-13
+
+The earlier blanket exclusion of worker imports from retained ranges
+left each new worker cold. The exclusion continues when admission
+evidence is incomplete. A worker never inherits a leader grant.
+
+## Catalog isolation · 2026-12-13
+
+[21a object and block identity](modules/21a-instance-ranges.md#object-and-block-identity--2026-12-13)
+defines the retained namespace for both PostgreSQL policies and recorded
+hosts. A shared budget does not merge catalog names. Each admission
+validates the object before serving any range. Scope errors and recovery
+to the owning pool. Keep storage-handle lifetime and statement reuse
+unchanged.

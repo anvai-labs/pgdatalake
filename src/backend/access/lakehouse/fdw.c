@@ -865,6 +865,9 @@ ExtractOptionsForPolicy(Oid foreigntableid, Oid checkAsUser, LakehouseOptions *o
 	/* Core supplies the view owner where its privileges apply. */
 	um = GetUserMapping(OidIsValid(checkAsUser) ? checkAsUser : GetUserId(),
 						server->serverid);
+	opts->mapping_role = um->userid;
+	opts->mapping_server = um->serverid;
+	opts->mapping_oid = um->umid;
 	foreach(lc, um->options)
 	{
 		DefElem    *def = (DefElem *) lfirst(lc);

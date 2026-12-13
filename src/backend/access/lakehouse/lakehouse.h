@@ -30,6 +30,9 @@ typedef struct LakehouseOptions
 	char	   *s3_endpoint;
 	char	   *s3_access_key;
 	char	   *s3_secret_key;
+	Oid			mapping_role;	/* checked role, including PUBLIC fallback */
+	Oid			mapping_server;
+	Oid			mapping_oid;
 	char	   *predicate_json; /* translated quals (slice 15) */
 	int			write_mode;		/* 0 = unset (GUC wins), 1 = cow, 2 = staged
 								 * (R2: CREATE/WITH-time sticky mode) */
@@ -58,6 +61,10 @@ typedef struct LakehouseFileOpen
 extern int	lakehouse_file_open_concurrency;
 extern int	lakehouse_file_open_server_limit;
 extern void lakehouse_file_open_guc_init(void);
+extern void lakehouse_instance_cache_guc_init(void);
+extern void lakehouse_instance_configure(ScanSession *session, const LakehouseOptions *opts);
+extern ScanSession *lakehouse_import_session(const char *plan, const LakehouseOptions *opts,
+											 char *errbuf, size_t errlen);
 extern bool lakehouse_read_interrupted(void);
 extern void lakehouse_origin_stats_prepare(void);
 extern void lakehouse_origin_stats_flush(void);
@@ -109,6 +116,7 @@ extern void lakehouse_stage_guc_init(void);
  * gives it the statement's scope only while that statement is running it,
  * and a scope of its own otherwise.
  */
+extern int	lakehouse_reuse_scope;
 extern void lakehouse_reader_scope_init(void);
 
 /* Detect read-only binding options on a foreign server. */
@@ -141,7 +149,8 @@ extern ScanSession *lakehouse_OpenSessionWithProbe(LakehouseOptions *opts,
 extern ScanSession *lakehouse_TryOpenEstimateSession(LakehouseOptions *opts,
 													 const char *rte_selector);
 
-extern int64 lakehouse_count_pinned_scan(ScanSession *session, bool *from_manifest, LakehouseFileOpen *file_open);
+extern int64 lakehouse_count_pinned_scan(ScanSession *session, bool *from_manifest,
+										 LakehouseFileOpen *file_open, const LakehouseOptions *opts);
 
 /*
  * Local v3 tombstone (spec 18, "Experimental local DELETE at a v3 anchor"):

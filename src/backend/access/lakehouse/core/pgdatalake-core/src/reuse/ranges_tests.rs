@@ -26,7 +26,16 @@ fn open(origin: &Origin, key: &str, snapshot: i64) -> StorageIo {
     let mut io = StorageIo::open(&loc, Some(&s3))
         .unwrap()
         .with_declared_len(origin.object(DATA).unwrap().len() as u64);
-    bind(&mut io, &s3, KEY, uuid::Uuid::from_u128(1), snapshot, 1).unwrap();
+    bind(
+        &mut io,
+        &s3,
+        KEY,
+        uuid::Uuid::from_u128(1),
+        snapshot,
+        1,
+        None,
+    )
+    .unwrap();
     io
 }
 
@@ -243,4 +252,223 @@ fn automatic_validator_requires_a_quoted_s3_digest() {
     assert!(store::s3_validator(
         "\"dd123456789012345678901234567890-12\""
     ));
+}
+
+#[test]
+fn shared_owner_promotes_only_complete_verified_ranges() {
+    let cache = ReaderCache::new(4096, 16384);
+    let tag: Arc<str> = Arc::from("\"12345678901234567890123456789012\"");
+    let a = [1; 32];
+    let b = [2; 32];
+    cache.publish(a, 8192, &tag, 12, &[7; 1800]);
+    let other = cache.clone();
+    let second_tag = tag.clone();
+    std::thread::spawn(move || {
+        other.publish(b, 8192, &second_tag, 12, &[8; 1800]);
+    })
+    .join()
+    .unwrap();
+    assert!(!locked(&cache.pool).files.contains_key(&a));
+    if !spill::can_write(&tempfile::tempfile().unwrap(), 1800) {
+        return;
+    }
+    assert!(cache.lookup(&a, 8192, &tag, 11, 2).is_none());
+    assert!(cache.lookup(&a, 8192, "other", 12, 2).is_none());
+    assert!(cache.lookup(&a, 8191, &tag, 12, 2).is_none());
+    assert_eq!(
+        cache.lookup(&a, 8192, &tag, 12, 1800).unwrap(),
+        vec![7; 1800]
+    );
+    assert!(locked(&cache.pool).files.contains_key(&a));
+    assert_eq!(cache.lookup(&b, 8192, &tag, 12, 2).unwrap(), vec![8; 2]);
+}
+
+#[test]
+fn embedded_threads_share_data_but_each_open_checks_provider_access() {
+    let origin = source();
+    let cache = ReaderCache::new(65536, 0);
+    let s3 = S3Options {
+        endpoint: Some(origin.endpoint.clone()),
+        region: Some("us-east-1".into()),
+        access_key_id: Some("fixture-id".into()),
+        secret_access_key: Some("fixture".into()),
+        path_style: true,
+    };
+    let len = origin.object(DATA).unwrap().len() as u64;
+    let read = |owner: &ReaderCache, domain: &Id| {
+        let loc = Location::S3 {
+            bucket: "fixture".into(),
+            key: KEY.into(),
+        };
+        let mut io = StorageIo::open_bound_s3(&loc, &s3)
+            .unwrap()
+            .with_declared_len(len);
+        assert!(io.reuse_authority().is_none());
+        bind_embedded(
+            &mut io,
+            &s3,
+            KEY,
+            (uuid::Uuid::from_u128(41), 42, 1),
+            owner,
+            domain,
+        )
+        .unwrap();
+        io.get_range(KEY, 0, 16).unwrap()
+    };
+    let bytes = read(&cache, &[0; 32]);
+    let mark = origin.mark();
+    let other = cache.clone();
+    let next =
+        std::thread::scope(|threads| threads.spawn(|| read(&other, &[0; 32])).join().unwrap());
+    assert_eq!(next, bytes);
+    let repeat = origin.since(mark);
+    assert_eq!(repeat.len(), 1);
+    assert!(repeat[0].if_match.is_some());
+    let mark = origin.mark();
+    assert_eq!(read(&cache, &[1; 32]), bytes);
+    assert!(origin.since(mark)[0].if_match.is_none());
+}
+
+#[test]
+fn rotation_discards_old_extents_and_respects_both_ceilings() {
+    let cache = ReaderCache::new(4096, 1800);
+    let tag = Arc::<str>::from("stable");
+    for id in 0..6 {
+        cache.publish([id; 32], 1800, &tag, 0, &[id; 1800]);
+        let state = locked(&cache.pool);
+        assert!(state.used <= 4096);
+        assert_eq!(state.files.len(), 1);
+    }
+    assert!(cache.candidate(&[0; 32]).is_none());
+    assert!(cache.candidate(&[3; 32]).is_none());
+    if spill::can_write(&tempfile::tempfile().unwrap(), 1800) {
+        assert_eq!(
+            cache.lookup(&[4; 32], 1800, &tag, 0, 1800).unwrap(),
+            vec![4; 1800]
+        );
+    }
+    let cache = ReaderCache::new(4096, 0);
+    for id in 0..4 {
+        cache.publish([id; 32], 1800, &tag, 0, &[id; 1800]);
+    }
+    assert!(cache.candidate(&[2; 32]).is_none());
+}
+
+#[test]
+fn pending_spill_stays_charged_and_concurrent_admissions_decline() {
+    let budget = 4096;
+    let cache = ReaderCache::new(budget, 16384);
+    let tag = Arc::<str>::from("stable");
+    cache.publish([0; 32], 2048, &tag, 0, &[0; 2048]);
+    let disk = locked(&cache.pool).disk.clone();
+    let stopped = cold(&disk);
+    let publisher = cache.clone();
+    let first_tag = tag.clone();
+    let writer =
+        std::thread::spawn(move || publisher.publish([1; 32], 2048, &first_tag, 0, &[1; 2048]));
+    let limit = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while locked(&cache.pool).pending_spill == 0 {
+        assert!(std::time::Instant::now() < limit);
+        std::thread::yield_now();
+    }
+    let (done, completed) = std::sync::mpsc::channel();
+    let mut racers = Vec::new();
+    for id in 2..=16 {
+        let cache = cache.clone();
+        let tag = tag.clone();
+        let done = done.clone();
+        racers.push(std::thread::spawn(move || {
+            cache.publish([id; 32], 2048, &tag, 0, &[id; 2048]);
+            let _ = done.send(());
+        }));
+    }
+    drop(done);
+    let all_declined = (0..racers.len()).all(|_| {
+        completed
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .is_ok()
+    });
+    let charges = {
+        let index = locked(&cache.pool);
+        (index.pending_spill, index.used)
+    };
+    drop(stopped);
+    for racer in racers {
+        racer.join().unwrap();
+    }
+    assert!(all_declined);
+    assert_eq!(charges, (budget, 0));
+    writer.join().unwrap();
+    assert_eq!(locked(&cache.pool).pending_spill, 0);
+    assert_eq!(cache.lookup(&[1; 32], 2048, &tag, 0, 1).unwrap(), vec![1]);
+}
+
+#[test]
+fn catalog_fields_are_framed_and_independent_of_owner_location() {
+    let ids = [1, 2, 3, 4];
+    let route: [&[u8]; 4] = [b"a", b"b", b"cd", b"e"];
+    let key = |address: Option<&str>, ids, route| {
+        instance::attach_catalog(address.map(String::from), ids, route);
+        current_client().unwrap().partition
+    };
+    let original = key(None, ids, route);
+    assert_eq!(original, key(Some("first.sock"), ids, route));
+    assert_eq!(original, key(Some("second.sock"), ids, route));
+    assert_ne!(original, key(None, ids, [b"a", b"b", b"c", b"de"]));
+    for i in 0..4 {
+        let mut other = ids;
+        other[i] += 10;
+        assert_ne!(original, key(None, other, route));
+        let mut changed = route;
+        changed[i] = b"other";
+        assert_ne!(original, key(None, ids, changed));
+    }
+    instance::attach_catalog(None, [0; 4], [b""; 4]);
+    assert!(current_client().is_none());
+}
+
+#[test]
+fn identical_block_coordinates_do_not_alias_across_hierarchies() {
+    use RangeDomain::{Embedded, Postgres, Unscoped};
+    let table = uuid::Uuid::from_u128(1);
+    let parent = (table, 10, 11);
+    let pg = Postgres([1; 32]);
+    let key = |domain, storage, identity, path: &str| {
+        range_id(domain, storage, identity, scope::fingerprint(&[path]))
+    };
+    let storage = [2; 32];
+    let ids = [
+        key(pg, storage, parent, KEY),
+        key(Postgres([9; 32]), storage, parent, KEY),
+        key(Embedded([1; 32]), storage, parent, KEY),
+        key(Embedded([9; 32]), storage, parent, KEY),
+        key(Unscoped, storage, parent, KEY),
+        key(pg, [3; 32], parent, KEY),
+        key(pg, storage, (uuid::Uuid::from_u128(2), 10, 11), KEY),
+        key(pg, storage, (table, 12, 11), KEY),
+        key(pg, storage, (table, 10, 12), KEY),
+        key(pg, storage, parent, "other/data/a1.parquet"),
+        key(pg, storage, parent, "table/data/a2.parquet"),
+    ];
+    assert_eq!(ids.into_iter().collect::<BTreeSet<_>>().len(), ids.len());
+    let tag: Arc<str> = Arc::from("\"0123456789abcdef0123456789abcdef\"");
+    // Force the same tag, length and offsets with deliberately different payloads.
+    // A single resident slot forces demotion and re-promotion on a real volume.
+    let spill = tempfile::tempfile().is_ok_and(|file| spill::can_write(&file, 16));
+    for bytes in [1024 * 1024, 2 * OVERHEAD + 16] {
+        if !spill && bytes < 1024 * 1024 {
+            continue;
+        }
+        let cache = ReaderCache::new(bytes, 1024 * 1024);
+        for (i, id) in ids.iter().enumerate() {
+            assert!(cache.candidate(id).is_none());
+            cache.publish(*id, 64, &tag, 12, &[i as u8; 16]);
+        }
+        for (i, id) in ids.iter().enumerate() {
+            assert_eq!(cache.lookup(id, 64, &tag, 14, 5), Some(vec![i as u8; 5]));
+            assert_eq!(cache.lookup(id, 64, &tag, 11, 5), None);
+            assert_eq!(cache.lookup(id, 65, &tag, 14, 5), None);
+            assert_eq!(cache.lookup(id, 64, "changed", 14, 5), None);
+        }
+    }
 }

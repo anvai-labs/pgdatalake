@@ -1814,3 +1814,16 @@ budget purges both data tiers. Bypass both with cache_enabled off.
 Require coverage of selective projections, changed objects, denial,
 revocation, disjoint spans, cold-tier pressure, corruption, exhausted
 space, exact budgets, and a default-versus-disabled SQL comparison.
+
+## Instance ownership amendment · 2026-12-13
+
+[21a](modules/21a-instance-ranges.md) owns sharing, memory and disk
+budgets, host integration and qualification. It supersedes the backend-only
+placement in §6.5 for eligible instance reads. Preserve the §6.5 provider
+and immutable generation checks.
+
+## Superseded · placement only
+
+The backend-only proposal above excluded cross-process data reuse.
+Fresh Gather workers and repeated sessions had to fetch identical
+immutable bytes. The same policy remains available for private operation.
