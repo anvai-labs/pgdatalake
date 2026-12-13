@@ -513,11 +513,11 @@ mod tests {
         let cache = BlockCache::new(1 << 20);
         let (_dir, io) = fixture();
         let bytes = vec![7u8; 1000];
-        cache.fill(
-            &io,
-            BlockCache::scoped_key(&io, "", "a", Some((0, 1000))),
-            &bytes,
-        );
+        let first = cache.get_range(&io, "", "data/blob.bin", 0, 1000).unwrap();
+        let again = cache.get_range(&io, "", "data/blob.bin", 0, 1000).unwrap();
+        assert_eq!(first, again);
+        assert_eq!(cache.counters(), (1, 1));
+        assert_eq!(cache.fetched_bytes(), 1000);
         cache.fill(
             &io,
             BlockCache::scoped_key(&io, "", "b", Some((0, 1000))),

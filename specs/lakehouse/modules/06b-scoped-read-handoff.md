@@ -248,4 +248,10 @@ connection count and remains a provider receipt to take.
 
 ## Superseded
 
+- 2026-12-12. A closed remote handle previously left its entries in the
+  block cache until capacity eviction. A new handle cannot reuse that
+  identity, so those bytes displaced useful entries. Each participating
+  cache now releases the scope at the last clone's drop. Local root
+  entries keep their existing lifetime. See [spec 15 §6.2](../15-staged-writes-and-caching.md#62-layer-1-immutable-bytes-block-cache-the-big-win-and-the-safe-one).
+
 - 2026-11-30. The stable-schema pilot refused every observation with multiple schemas. The explicit FDW pin profile now admits compatible rename and reorder history with Parquet footer validation, including on delete-free COUNT.
