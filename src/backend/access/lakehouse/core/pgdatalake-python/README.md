@@ -1,0 +1,50 @@
+# Embedded Iceberg reader for Python on Linux
+
+A job can reopen a committed input as PyArrow record batches using its own directory grant or a regional Glue client and S3 grant. The wheel wraps the public Rust reader. The same planner resolves Iceberg field IDs, applies deletes, and accounts for retained output in both profiles. The fixture uses Python 3.12, PyArrow 20 and Linux with openat2 support.
+
+## Build and exercise
+
+From the repository root, with the workspace Rust toolchain, Python 3.12, a C linker and cbindgen available:
+
+```sh
+python3.12 -m venv .venv-reader
+. .venv-reader/bin/activate
+python -m pip install maturin==1.16.0 pyarrow==20.0.0 avro-python3==1.10.2
+core=src/backend/access/lakehouse/core
+(cd "$core" && maturin build --release --locked -m pgdatalake-python/Cargo.toml)
+python -m pip install "$core"/target/wheels/pgdatalake_embedded-*.whl
+python src/test/lakehouse/fixtures/embedded-package-check.py
+```
+
+The supervisor supplies the approved binding, original request bytes, winning record bytes, assigned run ID and alias. It obtains the effective principal's current grant independently. Restoring a run must reuse the original bytes. The host can use `RecordedRun.exact` to construct a new single-input assignment from publisher-approved values. Persist that assignment before dispatch when retries must retain the winner.
+
+```python
+from pgdatalake_embedded import Enrollment, RecordedRun, scan_local
+
+host = Enrollment(**enrolled_binding)
+run = RecordedRun(run_id, "orders", original_request_bytes, committed_record_bytes)
+scan_local(host, run, directory=directory_granted_to_worker,
+           published_root="file:///published/orders", metadata_uri=approved_metadata_uri,
+           metadata_sha256=approved_metadata_digest, authorize=current_grant_generation,
+           on_batch=consume_arrow_batch)
+```
+
+The directory grant covers an immutable Iceberg graph. The host obtains its metadata SHA-256 from the publisher before the job. A generation callback returns the currently authorized integer or `None`. Each pull checks the grant. A callback exception stops delivery. The worker owns its sink policy if a later pull fails after a successful batch.
+
+## Glue and S3 on the official AWS Emulator
+
+`GlueTable(client, catalog_id, database, name).describe()` returns the regional Glue definition. `scan_glue` accepts an exact catalog assignment with a `manifest_list_sha256` witness, the enrolled S3 root and endpoint, and explicit signing credentials. Glue selects the metadata pointer. The reader confines object access to that root and verifies UUID, schema, pin and manifest witness. The current direct profile covers external Iceberg tables with whole-table access and explicit S3 access-key/secret credentials. Session credentials, Lake Formation grants and hosted IAM require separate qualification.
+
+On Linux amd64, fetch the version used in CI into a fresh temporary directory. All accounts, credentials, buckets and requests used by the smoke belong to a disposable emulator process.
+
+```sh
+python -m pip install boto3==1.41.5
+work=$(mktemp -d)
+pkg=aws-emulator_1.0.580-1_amd64.deb
+curl -fsSL "https://downloads.aws.com/aws-emulator/packages/aws-emulator/LTS/$pkg" -o "$work/$pkg"
+(cd "$work" && echo "2c9d084856f689cf69bfcbee0972c6927da24da91a1a4fe9a8312e0e9c4daa97  $pkg" | sha256sum -c -)
+dpkg-deb -x "$work/$pkg" "$work/root"
+python src/test/lakehouse/fixtures/glue-emulator-read-check.py "$work/root/opt/aws-emulator/bin/aws-emulator"
+```
+
+The worker uses the emulator's generated CA for SDK and native S3 calls. The successful receipt includes snapshot `9007199254740993`, field 7 and six rows. The same run exercises a missing table, a regular external table, an out-of-scope metadata pointer and grants revoked before lookup and between Glue and S3. [Glue smoke and full call example](../../../../../test/lakehouse/fixtures/glue-emulator-read-check.py) · [AWS Emulator](https://docs.aws.amazon.com/emulator/latest/userguide/)

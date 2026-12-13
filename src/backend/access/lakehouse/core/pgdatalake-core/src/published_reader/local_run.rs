@@ -34,8 +34,34 @@ impl LocalRunBinding<'_> {
         limits: RunReadLimits,
         mut authorize: impl FnMut(&Self) -> Result<RunAccess, VisibleReadError> + 'a,
     ) -> Result<RunStream<'a>, VisibleReadError> {
+        Self::open_with_table(
+            &self.enrollment,
+            run,
+            self.metadata_uri,
+            self.metadata_sha256,
+            limits,
+            move || authorize(self),
+            || {
+                Ok(LocalPublishedTable {
+                    root: self.table.root.clone(),
+                })
+            },
+        )
+    }
+
+    /// A path-based host must defer directory acquisition until the assignment
+    /// and current direct grant have passed the same checks as a bound handle.
+    pub fn open_with_table<'a>(
+        enrollment: &RunEnrollment<'_>,
+        run: RecordedRun<'_>,
+        metadata_uri: &str,
+        metadata_sha256: &str,
+        limits: RunReadLimits,
+        authorize: impl FnMut() -> Result<RunAccess, VisibleReadError> + 'a,
+        acquire: impl FnOnce() -> Result<LocalPublishedTable, VisibleReadError>,
+    ) -> Result<RunStream<'a>, VisibleReadError> {
         super::require_blocking_thread()?;
-        let input = run.assigned(&self.enrollment)?;
+        let input = run.assigned(enrollment)?;
         let (ResolutionSource::StaticMetadata, Some(MetadataIdentity::Sha256(hash))) =
             (input.resolved_by, input.metadata_identity.as_ref())
         else {
@@ -43,7 +69,7 @@ impl LocalRunBinding<'_> {
                 "local replay requires an exact main snapshot and stored metadata digest".into(),
             ));
         };
-        if hash != self.metadata_sha256 {
+        if hash != metadata_sha256 {
             return Err(VisibleReadError::BindingChanged(
                 "record differs from enrolled metadata digest".into(),
             ));
@@ -51,13 +77,15 @@ impl LocalRunBinding<'_> {
         open_recorded(
             input,
             limits,
-            self.enrollment.generation,
-            move || authorize(self),
-            |token| {
+            enrollment.generation,
+            authorize,
+            |token, check_grant| {
+                let table = acquire()?;
+                check_grant()?;
                 Ok(BoundReadObservation::observe_local(
-                    self.table.root.clone(),
-                    self.metadata_uri,
-                    self.enrollment.table_uuid,
+                    table.root,
+                    metadata_uri,
+                    enrollment.table_uuid,
                     hash,
                     token,
                 )?)

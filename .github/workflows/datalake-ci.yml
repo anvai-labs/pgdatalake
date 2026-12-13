@@ -104,9 +104,9 @@ jobs:
       - name: Rust checks (pgdatalake-core)
         working-directory: src/backend/access/lakehouse/core
         run: |
-          cargo fmt --check
-          cargo clippy --all-targets -- -D warnings
-          cargo test --release
+          cargo fmt --all --check
+          cargo clippy --locked --workspace --all-targets -- -D warnings
+          cargo test --locked --workspace --release
 
       - name: Install cargo-audit
         uses: taiki-e/install-action@v2
@@ -388,6 +388,25 @@ jobs:
           )
           make -j4 -C src/backend/access/lakehouse/stock PG_CONFIG="$prefix/bin/pg_config" CARGO_TARGET_DIR="$PWD/build/src/backend/access/lakehouse/rust-target"
           make -C src/backend/access/lakehouse/stock PG_CONFIG="$prefix/bin/pg_config" check-shared-sources install
+
+      - name: Embedded reader wheel, AWS Emulator and Airflow single-user PostgreSQL
+        run: |
+          python3.12 -m venv "$RUNNER_TEMP/airflow"
+          source "$RUNNER_TEMP/airflow/bin/activate"
+          python -m pip install apache-airflow==3.1.8 --constraint https://raw.githubusercontent.com/apache/airflow/constraints-3.1.8/constraints-3.12.txt
+          python -m pip install maturin==1.16.0 pyarrow==20.0.0 avro-python3==1.10.2 boto3==1.41.5
+          export CARGO_TARGET_DIR="$PWD/build/src/backend/access/lakehouse/rust-target"
+          (cd src/backend/access/lakehouse/core && maturin build --release --locked -m pgdatalake-python/Cargo.toml -o "$RUNNER_TEMP/wheels")
+          python -m pip install "$RUNNER_TEMP"/wheels/pgdatalake_embedded-*.whl
+          python src/test/lakehouse/fixtures/embedded-package-check.py
+          pkg=aws-emulator_1.0.580-1_amd64.deb
+          curl -fsSL --retry 2 "https://downloads.aws.com/aws-emulator/packages/aws-emulator/LTS/$pkg" -o "$RUNNER_TEMP/$pkg"
+          (cd "$RUNNER_TEMP" && echo "2c9d084856f689cf69bfcbee0972c6927da24da91a1a4fe9a8312e0e9c4daa97  $pkg" | sha256sum -c -)
+          dpkg-deb -x "$RUNNER_TEMP/$pkg" "$RUNNER_TEMP/aws-emulator"
+          python src/test/lakehouse/fixtures/glue-emulator-read-check.py "$RUNNER_TEMP/aws-emulator/opt/aws-emulator/bin/aws-emulator"
+          export PG_BINDIR="$RUNNER_TEMP/stock-pg19/bin"
+          make -s -C build/stock-pg19-src/contrib/file_fdw install
+          python src/test/lakehouse/examples/airflow/run_demo.py --lakekeeper
 
       - name: Stock FDW pins, external position deletes and dump/restore
         run: |

@@ -2,7 +2,16 @@
 
 **Proposed read-only profile.** A job with an approved exact metadata file and snapshot can open an Iceberg table in process. Put the table metadata, manifests, delete files and data on an existing filesystem or object store. Use a publisher's versioned index for shared release names. For a request for the source's current head or its live policy, consult the enrolled authority. An existing provider catalog can serve this path. The [workload experiments](01c-embedded-workload-experiments.md) give the selection rules, counterexamples and release gates.
 
-The public Rust reader has two entry points. `CatalogRunBinding` reopens a recorded pin through the enrolled REST and S3 endpoints. On Linux, `LocalRunBinding` reopens a recorded static pin through a directory supplied by the host. Both use the same visible-row planner and grant checks. Packaged Python, static S3, Azure and GCS each have separate qualification gates. [Local run binding](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/published_reader/local_run.rs) · [Catalog replay](01d-run-input-foundation.md#direct-catalog-replay-on-the-reference-installation)
+The public Rust reader supports three replay routes. Each uses the same
+visible-row planner and grant checks.
+
+- `CatalogRunBinding::open` reopens a recorded pin through enrolled REST and S3 endpoints.
+- On Linux, `LocalRunBinding::open` reopens a recorded static pin through a host-supplied directory handle. A path-based host such as the Python wheel uses `LocalRunBinding::open_with_table` to check the assignment, enrolled digest and current direct grant before opening the directory. It rechecks the grant before reading metadata. A denied or stale grant must fail even when the directory is missing. An authorized open preserves the filesystem error.
+- [`S3PublishedTable::open`](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/published_reader/s3_run.rs) asks the host’s native catalog resolver for the metadata URI after checking the assignment and grant. Recheck the grant before storage access. The enrolled S3 endpoint, region and root govern the read. The manifest-list digest identifies the recorded pin.
+
+The Linux Python wheel exercises static directory and native Glue/S3
+catalog assignments. Static S3, Azure and GCS require their own
+qualification gates. [Local run binding](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/published_reader/local_run.rs) · [Catalog replay](01d-run-input-foundation.md#direct-catalog-replay-on-the-reference-installation)
 
 ## Choose by the state the caller needs
 
@@ -92,7 +101,7 @@ Linux `openat2` resolves each descendant beneath the enrolled handle and refuses
 
 The stock FDW, Trino and local reader share the module 02d v2 fixture with a renamed field, position deletes and equality deletes. The producer wrote references under `file:///published/orders` and exited. A fresh Python worker loaded the compiled Rust fixture in process and attached those references to the temporary export directory. Its seccomp filter terminated attempted network connects or message sends. The worker imported nullable Arrow field 7, closed the Rust reader, then recovered the row bag `[10,12,20,20,30,null]`. The 21 cases cover grant rotation, revocation, cancellation during the first grant check and the final check before delivery, cancellation after output, compressed metadata identity and size, out-of-scope objects, linked data and delete files, and loss of the next data file after output. One additional Rust test replaces both the enrolled directory name and an opened file name. [Native fixture](../../../src/test/lakehouse/fixtures/local-run-arrow-check.py) · [FDW and Trino oracle](../../../src/test/lakehouse/fixtures/embedded-reader-fdw-check.py)
 
-Run on Linux with procfs, `libseccomp.so.2`, PyArrow 20 and avro-python3 1.10.2. The C Data callback is a qualification host. The public embedding API exercised here is Rust. Empty tables, alternate refs, a distributable Python wheel and hosted tenant grants each require their own evidence.
+Run on Linux with procfs, `libseccomp.so.2`, PyArrow 20 and avro-python3 1.10.2. The C Data callback is a qualification host. The public embedding API exercised here is Rust. A separate installed-wheel smoke exercises the public Python API, retained batch limits and callback errors. Empty tables, alternate refs and hosted tenant grants each require their own evidence. [Wheel usage and tests](../../../src/backend/access/lakehouse/core/pgdatalake-python/README.md)
 
 ```sh
 core=src/backend/access/lakehouse/core

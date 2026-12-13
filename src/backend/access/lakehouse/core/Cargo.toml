@@ -1,6 +1,7 @@
 [workspace]
 resolver = "2"
-members = ["pgdatalake-core"]
+members = ["pgdatalake-core", "pgdatalake-python"]
+default-members = ["pgdatalake-core"]
 
 [workspace.package]
 version = "0.1.0"

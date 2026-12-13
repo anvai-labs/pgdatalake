@@ -2,6 +2,7 @@
 """Materialize portable Iceberg reader fixtures."""
 
 import argparse
+from collections import Counter
 from copy import deepcopy
 import json
 from pathlib import Path
@@ -100,6 +101,25 @@ V3_PARTITION_SPEC = [
     {"source-id": 7, "field-id": 1000, "name": "score_value", "transform": "identity"},
     {"source-id": 7, "field-id": 1001, "name": "score_bucket", "transform": "bucket[1]"},
 ]
+
+
+def exact_score_receipt(run, batches):
+    """Describe the assignment verified by the worker and the actual Arrow output."""
+    item = json.loads(run.record)["inputs"][run.alias]
+    assert item["field_ids"] == [7]
+    rows = []
+    for batch in batches:
+        assert batch.num_columns == 1, batch.schema
+        field = batch.schema.field(0)
+        assert field.metadata[b"PARQUET:field_id"] == b"7", field
+        assert field.type == pa.int64() and field.nullable, field
+        rows.extend(batch.column(0).to_pylist())
+    assert Counter(rows) == Counter([10, 12, 20, 20, 30, None]), rows
+    field = batches[0].schema.field(0)
+    return {"profile": item["profile"], "table_uuid": item["table_uuid"],
+            "schema_id": item["schema_id"], "snapshot": item["snapshot_id"],
+            "metadata_identity": item["metadata_identity"], "field_ids": item["field_ids"],
+            "type": str(field.type), "nullable": field.nullable, "rows": rows}
 
 
 def write_avro(path, schema, metadata, records):

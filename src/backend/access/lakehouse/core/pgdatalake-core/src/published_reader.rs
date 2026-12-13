@@ -9,6 +9,7 @@ pub use join_build::{IntegerBuildEvent, PartitionedIntegerBuild};
 #[cfg(target_os = "linux")]
 pub mod local_run;
 pub mod run;
+pub mod s3_run;
 
 use std::{
     collections::{BTreeMap, HashMap},

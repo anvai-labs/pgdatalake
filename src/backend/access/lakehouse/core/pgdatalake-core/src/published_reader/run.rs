@@ -72,7 +72,10 @@ pub(super) fn open_recorded<'a>(
     limits: RunReadLimits,
     generation: i64,
     mut authorize: impl FnMut() -> Result<RunAccess, VisibleReadError> + 'a,
-    observe: impl FnOnce(&ReadCancellation) -> Result<BoundReadObservation, VisibleReadError>,
+    observe: impl FnOnce(
+        &ReadCancellation,
+        &mut dyn FnMut() -> Result<(), VisibleReadError>,
+    ) -> Result<BoundReadObservation, VisibleReadError>,
     list_digest: Option<&str>,
 ) -> Result<RunStream<'a>, VisibleReadError> {
     let ("main", SnapshotPin::Id(pin), Some(schema_id)) =
@@ -104,7 +107,7 @@ pub(super) fn open_recorded<'a>(
         }
     };
     check()?;
-    let observed = observe(&io_token);
+    let observed = observe(&io_token, &mut check);
     // A local observation can wrap an interrupted storage read in a generic error.
     io_token.check()?;
     let observed = observed?;
