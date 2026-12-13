@@ -1168,3 +1168,12 @@ scope and the per-handle block cache lifetime.
 The earlier blanket exclusion of worker imports from retained ranges
 left each new worker cold. The exclusion continues when admission
 evidence is incomplete. A worker never inherits a leader grant.
+
+## Catalog isolation · 2026-12-13
+
+[21a object and block identity](modules/21a-instance-ranges.md#object-and-block-identity--2026-12-13)
+defines the retained namespace for both PostgreSQL policies and recorded
+hosts. A shared budget does not merge catalog names. Each admission
+validates the object before serving any range. Scope errors and recovery
+to the owning pool. Keep storage-handle lifetime and statement reuse
+unchanged.

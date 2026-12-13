@@ -291,6 +291,42 @@ pub(crate) fn bind_embedded(
     )
 }
 
+#[derive(Clone, Copy)]
+enum RangeDomain {
+    Postgres(Id),
+    Embedded(Id),
+    Unscoped,
+}
+
+// A file is a child of its catalog and storage authority. Generation
+// (length and strong validator) is checked before any block may be used.
+fn range_id(
+    domain: RangeDomain,
+    storage: Id,
+    (table, snapshot, schema): (uuid::Uuid, i64, i64),
+    object: Id,
+) -> Id {
+    let mut hash = ring::digest::Context::new(&ring::digest::SHA256);
+    hash.update(b"pgdatalake/parquet/range/v1");
+    match domain {
+        RangeDomain::Postgres(partition) => {
+            hash.update(b"pg");
+            hash.update(&partition);
+        }
+        RangeDomain::Embedded(partition) => {
+            hash.update(b"embedded");
+            hash.update(&partition);
+        }
+        RangeDomain::Unscoped => hash.update(b"unscoped"),
+    }
+    hash.update(&storage);
+    hash.update(table.as_bytes());
+    hash.update(&snapshot.to_be_bytes());
+    hash.update(&schema.to_be_bytes());
+    hash.update(&object);
+    hash.finish().as_ref().try_into().unwrap()
+}
+
 fn bind_in(
     io: &mut StorageIo,
     s3: &S3Options,
@@ -300,9 +336,10 @@ fn bind_in(
     instance: Option<Client>,
     domain: Option<&Id>,
 ) -> Result<(), StorageError> {
+    let private_backend = domain.is_none() && instance.as_ref().is_none_or(Client::private);
     let eligible = {
         let index = locked(&pool);
-        index.capacity > 0 && !index.disqualified
+        index.capacity > 0 && (!private_backend || !index.disqualified)
     };
     let authority = match domain {
         Some(_) => io.scoped_data_authority.as_ref(),
@@ -332,20 +369,18 @@ fn bind_in(
     {
         return Ok(());
     }
-    let mut hash = ring::digest::Context::new(&ring::digest::SHA256);
-    if let Some(client) = &instance {
-        hash.update(&client.partition);
-    }
-    if let Some(scope) = domain {
-        hash.update(scope);
-    }
-    hash.update(&scope::handle_key(&authority.bucket, s3));
-    hash.update(table.as_bytes());
-    hash.update(&snapshot.to_be_bytes());
-    hash.update(&schema.to_be_bytes());
+    let partition = match (domain, &instance) {
+        (Some(scope), _) => RangeDomain::Embedded(*scope),
+        (None, Some(client)) => RangeDomain::Postgres(client.partition),
+        (None, None) => RangeDomain::Unscoped,
+    };
     let object = scope::fingerprint(&[key]);
-    hash.update(&object);
-    let id: Id = hash.finish().as_ref().try_into().unwrap();
+    let id = range_id(
+        partition,
+        scope::handle_key(&authority.bucket, s3),
+        (table, snapshot, schema),
+        object,
+    );
     let mut admissions = guard
         .admissions
         .0
@@ -357,8 +392,8 @@ fn bind_in(
     let lease = admissions.entry(id).or_insert_with(|| {
         let disk = locked(&pool).disk.clone();
         Arc::new(Lease {
-            private_backend: domain.is_none() && instance.is_none(),
-            instance,
+            private_backend,
+            instance: instance.filter(|c| !c.private()),
             disk,
             pool,
             id,
@@ -429,7 +464,7 @@ impl Lease {
             return false;
         }
         let index = locked(&self.pool);
-        index.capacity > 0 && !index.disqualified
+        index.capacity > 0 && (!self.private_backend || !index.disqualified)
     }
 
     pub(crate) async fn read(
@@ -442,7 +477,9 @@ impl Lease {
         self.read_pinned(io, key, start, size)
             .await
             .inspect_err(|error| {
-                if matches!(error, StorageError::ReadInterrupted) {
+                // An instance lease borrows the local policy gate only. Its
+                // failure must not evict a private copy with the same ID.
+                if self.instance.is_some() || matches!(error, StorageError::ReadInterrupted) {
                     return;
                 }
                 let mut index = locked(&self.pool);

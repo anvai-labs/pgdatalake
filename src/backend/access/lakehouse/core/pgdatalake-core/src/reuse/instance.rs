@@ -6,8 +6,8 @@ use std::sync::Arc;
 
 #[derive(Clone, Debug)]
 pub(crate) struct Client {
-    path: Arc<str>,
-    pub(super) partition: [u8; 16],
+    path: Option<Arc<str>>,
+    pub(super) partition: Id,
 }
 
 thread_local! {
@@ -23,10 +23,23 @@ pub(crate) fn current_client() -> Option<Client> {
     CURRENT.with_borrow(Clone::clone)
 }
 
-pub(crate) fn attach(path: Option<String>, ids: [u32; 4]) {
-    CURRENT.set(path.map(|path| Client {
-        path: path.into(),
-        partition: ids.map(u32::to_be_bytes).as_flattened().try_into().unwrap(),
+/// The transport is not part of the catalog identity. A local alias of the
+/// same remote table can reuse its bytes even after an owner restart.
+pub(crate) fn attach_catalog(path: Option<String>, ids: [u32; 4], route: [&[u8]; 4]) {
+    CURRENT.set((ids != [0; 4]).then(|| {
+        let mut hash = ring::digest::Context::new(&ring::digest::SHA256);
+        hash.update(b"pgdatalake/pg-catalog/v1");
+        for id in ids {
+            hash.update(&id.to_be_bytes());
+        }
+        for field in route {
+            hash.update(&(field.len() as u64).to_be_bytes());
+            hash.update(field);
+        }
+        Client {
+            path: path.map(Into::into),
+            partition: hash.finish().as_ref().try_into().unwrap(),
+        }
     }));
 }
 
@@ -50,10 +63,14 @@ struct Request {
 }
 
 impl Client {
+    pub(super) fn private(&self) -> bool {
+        self.path.is_none()
+    }
+
     // An empty address means the host selected the server budget but no
     // owner is available. Never multiply its limits by the session count.
     pub(super) fn available(&self) -> bool {
-        !self.path.is_empty()
+        self.path.as_deref().is_some_and(|p| !p.is_empty())
     }
 
     pub(super) fn candidate(&self, id: Id) -> Option<(u64, Arc<str>)> {
@@ -116,7 +133,7 @@ impl Client {
         }
         #[cfg(target_os = "linux")]
         {
-            local::exchange(&self.path, request, body).ok()
+            local::exchange(self.path.as_deref()?, request, body).ok()
         }
         #[cfg(not(target_os = "linux"))]
         {

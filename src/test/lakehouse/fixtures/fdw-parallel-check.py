@@ -52,7 +52,7 @@ SERIAL = "SET max_parallel_workers_per_gather = 0; "
 
 
 @contextmanager
-def revocable_origins(objects, *, traffic=None):
+def revocable_origins(objects, *, traffic=None, preconditions=None):
     """Fake catalog + object store whose paths can be dynamically denied (403)
     to exercise #100 per-handle authorization under parallel fan-out."""
     calls = []
@@ -71,11 +71,16 @@ def revocable_origins(objects, *, traffic=None):
                 self.send_error(404)
                 return
             data = objects[self.path]
+            if data is None:  # Inject a malformed-request response for one object.
+                self.send_error(400)
+                return
             size = len(data)
             byte_range = self.headers.get("Range")
             tag = ('"' + hashlib.md5(data, usedforsecurity=False).hexdigest() + '"'
                    if traffic is not None else '"fixture"')
             if self.headers.get("If-Match", tag) != tag:
+                if preconditions is not None:
+                    preconditions.append((self.path, byte_range))
                 self.send_error(412)
                 return
             if byte_range:

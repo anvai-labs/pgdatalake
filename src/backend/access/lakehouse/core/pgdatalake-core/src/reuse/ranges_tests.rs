@@ -402,3 +402,73 @@ fn pending_spill_stays_charged_and_concurrent_admissions_decline() {
     assert_eq!(locked(&cache.pool).pending_spill, 0);
     assert_eq!(cache.lookup(&[1; 32], 2048, &tag, 0, 1).unwrap(), vec![1]);
 }
+
+#[test]
+fn catalog_fields_are_framed_and_independent_of_owner_location() {
+    let ids = [1, 2, 3, 4];
+    let route: [&[u8]; 4] = [b"a", b"b", b"cd", b"e"];
+    let key = |address: Option<&str>, ids, route| {
+        instance::attach_catalog(address.map(String::from), ids, route);
+        current_client().unwrap().partition
+    };
+    let original = key(None, ids, route);
+    assert_eq!(original, key(Some("first.sock"), ids, route));
+    assert_eq!(original, key(Some("second.sock"), ids, route));
+    assert_ne!(original, key(None, ids, [b"a", b"b", b"c", b"de"]));
+    for i in 0..4 {
+        let mut other = ids;
+        other[i] += 10;
+        assert_ne!(original, key(None, other, route));
+        let mut changed = route;
+        changed[i] = b"other";
+        assert_ne!(original, key(None, ids, changed));
+    }
+    instance::attach_catalog(None, [0; 4], [b""; 4]);
+    assert!(current_client().is_none());
+}
+
+#[test]
+fn identical_block_coordinates_do_not_alias_across_hierarchies() {
+    use RangeDomain::{Embedded, Postgres, Unscoped};
+    let table = uuid::Uuid::from_u128(1);
+    let parent = (table, 10, 11);
+    let pg = Postgres([1; 32]);
+    let key = |domain, storage, identity, path: &str| {
+        range_id(domain, storage, identity, scope::fingerprint(&[path]))
+    };
+    let storage = [2; 32];
+    let ids = [
+        key(pg, storage, parent, KEY),
+        key(Postgres([9; 32]), storage, parent, KEY),
+        key(Embedded([1; 32]), storage, parent, KEY),
+        key(Embedded([9; 32]), storage, parent, KEY),
+        key(Unscoped, storage, parent, KEY),
+        key(pg, [3; 32], parent, KEY),
+        key(pg, storage, (uuid::Uuid::from_u128(2), 10, 11), KEY),
+        key(pg, storage, (table, 12, 11), KEY),
+        key(pg, storage, (table, 10, 12), KEY),
+        key(pg, storage, parent, "other/data/a1.parquet"),
+        key(pg, storage, parent, "table/data/a2.parquet"),
+    ];
+    assert_eq!(ids.into_iter().collect::<BTreeSet<_>>().len(), ids.len());
+    let tag: Arc<str> = Arc::from("\"0123456789abcdef0123456789abcdef\"");
+    // Force the same tag, length and offsets with deliberately different payloads.
+    // A single resident slot forces demotion and re-promotion on a real volume.
+    let spill = tempfile::tempfile().is_ok_and(|file| spill::can_write(&file, 16));
+    for bytes in [1024 * 1024, 2 * OVERHEAD + 16] {
+        if !spill && bytes < 1024 * 1024 {
+            continue;
+        }
+        let cache = ReaderCache::new(bytes, 1024 * 1024);
+        for (i, id) in ids.iter().enumerate() {
+            assert!(cache.candidate(id).is_none());
+            cache.publish(*id, 64, &tag, 12, &[i as u8; 16]);
+        }
+        for (i, id) in ids.iter().enumerate() {
+            assert_eq!(cache.lookup(id, 64, &tag, 14, 5), Some(vec![i as u8; 5]));
+            assert_eq!(cache.lookup(id, 64, &tag, 11, 5), None);
+            assert_eq!(cache.lookup(id, 65, &tag, 14, 5), None);
+            assert_eq!(cache.lookup(id, 64, "changed", 14, 5), None);
+        }
+    }
+}

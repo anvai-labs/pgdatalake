@@ -52,7 +52,10 @@ def scan_glue(enrollment, run, *, table, published_root, storage_endpoint, regio
         raise ValueError("Glue client region differs from the enrolled MVP region")
     if not access_key_id or not secret_access_key:
         raise ValueError("explicit S3 credentials are required")
+    identity = None
+    if reader_cache is not None:
+        identity = (table.client.meta.endpoint_url, table.catalog_id, table.database, table.name)
     worker = _worker(enrollment, run, published_root, authorize, on_batch, max_batches, max_bytes,
-                     read_window_growth, reader_cache)
+                     read_window_growth, reader_cache, native_catalog=identity)
     worker.scan_s3(storage_endpoint, region, access_key_id, secret_access_key,
                    lambda: table.metadata_uri(published_root))

@@ -173,12 +173,32 @@ impl PreparedReadPlan {
         self.static_data_grant = explicit
             && self.scope.is_none()
             && matches!(self.authority, ReadAuthority::Shared { .. });
+        self.set_instance();
+        self
+    }
+
+    pub(crate) fn instance_eligible(&self) -> bool {
+        use crate::storage::{parse_location, Location};
+        let ReadAuthority::Shared { bucket, .. } = &self.authority else {
+            return false;
+        };
+        self.static_data_grant
+            && self.skip_file_head
+            && self.plan.tasks.iter().any(|task| {
+                let file = &task.entry.data_file;
+                file.file_size_in_bytes >= 8
+                    && file.file_format.eq_ignore_ascii_case("parquet")
+                    && matches!(parse_location(&file.file_path),
+                    Ok(Location::S3 {bucket: seen,key}) if seen == *bucket && !key.is_empty())
+            })
+    }
+
+    pub(crate) fn set_instance(&mut self) {
         self.instance = if self.static_data_grant {
             crate::reuse::ranges::current_client()
         } else {
             None
         };
-        self
     }
 
     /// Serialize this prepared read for parallel workers.  The object-store
@@ -931,7 +951,11 @@ mod v3_position_tests {
             PreparedReadPlan::from_worker_export(export, key, secret).unwrap()
         };
         let detached = import(export(), key(), secret());
-        crate::reuse::ranges::instance::attach(Some("worker-test".into()), [1, 2, 3, 4]);
+        crate::reuse::ranges::instance::attach_catalog(
+            Some("worker-test".into()),
+            [1, 2, 3, 4],
+            [b"route"; 4],
+        );
         scope::enter(1);
         let worker = import(export(), key(), secret());
         assert!(worker.static_data_grant);
@@ -977,7 +1001,7 @@ mod v3_position_tests {
             assert!(!other.static_data_grant);
             assert!(other.instance.is_none());
         }
-        crate::reuse::ranges::instance::attach(None, [0; 4]);
+        crate::reuse::ranges::instance::attach_catalog(None, [0; 4], [b""; 4]);
         assert!(
             worker.instance.is_some(),
             "scan retained its admitted client"

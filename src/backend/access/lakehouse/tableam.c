@@ -2586,6 +2586,7 @@ lakehouse_scan_common_setup(LakehouseTableScanDesc scan, Relation rel,
 		}
 	}
 	scan->session = lakehouse_OpenSession(&scan->opts, rte_selector);
+	lakehouse_instance_configure(scan->session, &scan->opts);
 	scan->task_count = pg_datalake_scan_task_count(scan->session);
 	pg_datalake_scan_file_open_configure(scan->session, scan->file_open.requested);
 	scan->rows = NULL;
@@ -2921,12 +2922,7 @@ lakehouse_begin_managed_worker_scan(Relation rel, Snapshot snapshot,
 	 * worker cannot refuse this itself: it has no catalog or ledger access,
 	 * and the exported plan carries no marker.
 	 */
-	lakehouse_instance_attach(&scan->opts);
-	session = pg_datalake_scan_import_plan(plan_json,
-										   scan->opts.s3_access_key,
-										   scan->opts.s3_secret_key,
-										   errbuf, sizeof(errbuf));
-	lakehouse_instance_attach(NULL);
+	session = lakehouse_import_session(plan_json, &scan->opts, errbuf, sizeof(errbuf));
 	if (session == NULL)
 		ereport(ERROR,
 				(errcode(ERRCODE_IO_ERROR),
@@ -3791,6 +3787,7 @@ install_staged_read(LakehouseTableScanDesc scan, TupleDesc tupdesc)
 	}
 
 	scan->session = lakehouse_OpenSession(&scan->opts, NULL);
+	lakehouse_instance_configure(scan->session, &scan->opts);
 	scan->task_count = pg_datalake_scan_task_count(scan->session);
 	pg_datalake_scan_file_open_configure(scan->session, scan->file_open.requested);
 	scan->rows = NULL;
@@ -5008,7 +5005,7 @@ install_managed_cut(LakehouseTableScanDesc scan, TupleDesc tupdesc)
 														  scan->v3_tombstone_task,
 														  scan->v3_tombstone_position);
 		else
-			total = lakehouse_count_pinned_scan(scan->session, NULL, &scan->file_open);
+			total = lakehouse_count_pinned_scan(scan->session, NULL, &scan->file_open, NULL);
 
 		/*
 		 * Only the cut's overlay members count: a segment outside the

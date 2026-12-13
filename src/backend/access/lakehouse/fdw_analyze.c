@@ -440,6 +440,7 @@ lakehouse_AcquireSampleRows(Relation rel, int elevel,
 	int			nrows = 0;
 	PgDatalakeRowBatch batch;
 	bool		batch_valid = false;
+	bool		cache_configured = false;
 	uint32		batch_cursor = 0;
 
 	/*
@@ -510,6 +511,11 @@ lakehouse_AcquireSampleRows(Relation rel, int elevel,
 
 			CHECK_FOR_INTERRUPTS();
 			errbuf[0] = '\0';
+			if (!cache_configured)
+			{
+				lakehouse_instance_configure(session, &opts);
+				cache_configured = true;
+			}
 			rh = lakehouse_open_admitted_file(session, task,
 											  projection_json, NULL, errbuf, sizeof(errbuf));
 			CHECK_FOR_INTERRUPTS();

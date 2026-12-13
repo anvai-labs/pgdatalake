@@ -954,7 +954,6 @@ open_scan_session(LakehouseOptions *opts, const char *rte_selector,
 	sel_json = lakehouse_SelectorJson(opts, rte_selector);
 
 	errbuf[0] = '\0';
-	lakehouse_instance_attach(optional_estimate ? NULL : opts);
 	session = pg_datalake_scan_new_bound_interruptible(opts->endpoint,
 													   opts->warehouse,
 													   opts->token ? opts->token : "",
@@ -970,7 +969,6 @@ open_scan_session(LakehouseOptions *opts, const char *rte_selector,
 													   &status,
 													   errbuf,
 													   sizeof(errbuf));
-	lakehouse_instance_attach(NULL);
 	if (session == NULL)
 	{
 		/* A cancelled read returned without a native handle to release. */

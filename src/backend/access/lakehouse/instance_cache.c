@@ -251,7 +251,7 @@ launch_cache(uint32 generation)
  * a failed attempt this scan can continue with ordinary reads.
  */
 static bool
-cache_address(char *path)
+cache_address(char *path, bool may_launch)
 {
 	uint32		generation;
 	bool		launch = false;
@@ -264,7 +264,7 @@ cache_address(char *path)
 		SpinLockRelease(&cache->mutex);
 		return true;
 	}
-	if (!AmRegularBackendProcess())
+	if (!may_launch || !AmRegularBackendProcess())
 	{
 		SpinLockRelease(&cache->mutex);
 		return false;
@@ -307,36 +307,73 @@ cache_address(char *path)
 #endif
 
 /*
- * Scope the client identity to construction or import of one ScanSession.
- * The core checks the resulting plan's storage authority before reuse.
+ * A NULL path with an identity selects private retention. An empty path
+ * retains the server policy while bypassing storage (including when no slot
+ * is available). Capture both decisions even for a paused cursor.
+ *
+ * Only a leader with an eligible data plan may start the worker. Imports
+ * reconstruct the grant in Rust and may join an existing owner.
  */
-void
-lakehouse_instance_attach(const LakehouseOptions *opts)
+static void
+attach_client(const LakehouseOptions *opts, const ScanSession *leader)
 {
+	const char *address = NULL;
 #ifdef __linux__
 	char		path[CACHE_PATH_SIZE];
-
-	if (opts && instance_cache && disk_cache_kb > 0 &&
-		IsUnderPostmaster && (AmRegularBackendProcess() || IsParallelWorker()) &&
-		!lakehouse_OptionsBindOrigin(opts) &&
-		OidIsValid(opts->mapping_oid) &&
-		opts->s3_endpoint && opts->s3_endpoint[0] &&
-		opts->s3_access_key && opts->s3_access_key[0] &&
-		opts->s3_secret_key && opts->s3_secret_key[0])
-	{
-		/*
-		 * No owner means no retention. Do not silently allocate one private
-		 * cache per backend when the server is out of slots. A NULL path
-		 * selects the explicit legacy policy instead.
-		 */
-		if (!lakehouse_cache_enabled || !lakehouse_skip_file_head ||
-			lakehouse_reuse_scope != PG_DATALAKE_REUSE_SCOPE_STATEMENT ||
-			data_cache_kb == 0 || instance_memory_kb == 0 || !cache_address(path))
-			path[0] = '\0';
-		pg_datalake_instance_attach(path, MyDatabaseId, opts->mapping_role,
-									opts->mapping_server, opts->mapping_oid);
-		return;
-	}
-	pg_datalake_instance_attach(NULL, 0, 0, 0, 0);
 #endif
+
+	if (lakehouse_OptionsBindOrigin(opts) || !OidIsValid(opts->mapping_oid) ||
+		!opts->s3_endpoint || !opts->s3_endpoint[0] ||
+		!opts->s3_access_key || !opts->s3_access_key[0] ||
+		!opts->s3_secret_key || !opts->s3_secret_key[0])
+		return;
+#ifdef __linux__
+	if (instance_cache && disk_cache_kb > 0 && IsUnderPostmaster &&
+		(AmRegularBackendProcess() || IsParallelWorker()))
+	{
+		address = "";
+		if (lakehouse_cache_enabled && lakehouse_skip_file_head &&
+			lakehouse_reuse_scope == PG_DATALAKE_REUSE_SCOPE_STATEMENT &&
+			data_cache_kb > 0 && instance_memory_kb > 0 &&
+			(!leader || pg_datalake_instance_eligible(leader)) &&
+			cache_address(path, leader != NULL))
+			address = path;
+	}
+#endif
+	pg_datalake_instance_attach(address, MyDatabaseId, opts->mapping_role,
+								opts->mapping_server, opts->mapping_oid,
+								opts->endpoint, opts->warehouse, opts->namespace, opts->table);
+}
+
+static void
+detach_client(void)
+{
+	pg_datalake_instance_attach(NULL, 0, 0, 0, 0, NULL, NULL, NULL, NULL);
+}
+
+/*
+ * The caller owns the session via a scan cleanup callback or PG_FINALLY
+ * before the interruptible wait. No PostgreSQL calls between attach and
+ * detach, so an error cannot leave a client installed for another scan.
+ */
+void
+lakehouse_instance_configure(ScanSession *session, const LakehouseOptions *opts)
+{
+	attach_client(opts, session);
+	pg_datalake_instance_configure(session);
+	detach_client();
+}
+
+ScanSession *
+lakehouse_import_session(const char *plan, const LakehouseOptions *opts,
+						 char *errbuf, size_t errlen)
+{
+	ScanSession *session;
+
+	Assert(IsParallelWorker());
+	attach_client(opts, NULL);
+	session = pg_datalake_scan_import_plan(plan, opts->s3_access_key,
+										   opts->s3_secret_key, errbuf, errlen);
+	detach_client();
+	return session;
 }

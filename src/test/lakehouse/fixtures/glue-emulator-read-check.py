@@ -1,5 +1,6 @@
 """Read the shared Iceberg v2 fixture using native Glue and S3 on AWS Emulator."""
 import configparser
+from dataclasses import replace
 from hashlib import sha256
 import json
 import os
@@ -19,7 +20,8 @@ def exercise(ready, directory):
     import boto3
     from botocore.config import Config
     from botocore.exceptions import ClientError
-    from embedded_reader_fixture import VECTOR_PATH, exact_score_receipt, materialize
+    from botocore.stub import Stubber
+    from embedded_reader_fixture import VECTOR_PATH, exact_score_receipt, materialize, write_parquet
     from pgdatalake_embedded import Enrollment, ReaderCache, RecordedRun
     from pgdatalake_embedded.glue import GlueTable, scan_glue
 
@@ -60,8 +62,13 @@ def exercise(ready, directory):
     table = GlueTable(glue, account, "sales", "orders")
     assert table.describe()["StorageDescriptor"]["Columns"][0]["Type"] == "bigint"
     host = Enrollment("trial", "glue-sales", "emulator-glue-s3", "orders", 1, pin["table_uuid"])
-    run = RecordedRun.exact(host, run_id="mvp", alias="orders", source="catalog", snapshot_id=pin["snapshot_id"],
-                            schema_id=pin["schema_id"], field_ids=[7], witness_kind="manifest_list_sha256", witness=evidence)
+
+    def assignment(enrollment, witness=evidence):
+        return RecordedRun.exact(enrollment, run_id="mvp", alias="orders", source="catalog",
+                                 snapshot_id=pin["snapshot_id"], schema_id=pin["schema_id"], field_ids=[7],
+                                 witness_kind="manifest_list_sha256", witness=witness)
+
+    run = assignment(host)
     options = dict(table=table, published_root=ROOT, storage_endpoint=endpoint, region=REGION,
                    access_key_id=key, secret_access_key=secret)
 
@@ -100,18 +107,84 @@ def exercise(ready, directory):
         else:
             raise AssertionError(label)
 
-    # Change only the Parquet writer label. The same-length replacement
-    # remains readable without a pin but must fail a warm conditional GET.
-    first = "data/" + vector["data_files"][0]["id"]
+    refused("stale_grant_generation", ValueError, lambda: 2)
+
+    # The routes deliberately share every enrollment field, object, range,
+    # pin and manifest. Only the catalog designation changes. Mutate one
+    # score at a fixed file length so crossing a namespace fails If-Match.
+    file = vector["data_files"][0]
+    first = "data/" + file["id"]
     original = (directory / first).read_bytes()
-    changed = original.replace(b"parquet-cpp-arrow", b"parquet-cpp-Arrow")
-    assert changed != original
-    s3.put_object(Bucket=BUCKET, Key="orders/" + first, Body=changed)
-    uncached = []
-    scan_glue(host, run, **dict(options, reader_cache=None), authorize=lambda: 1, on_batch=uncached.append)
-    assert exact_score_receipt(run, uncached) == receipt
-    refused("replaced_cached_object", RuntimeError)
+    schema = {field["id"]: field for field in vector["schema"]}
+    fields = [schema[field["id"]] | field for field in file["physical_fields"]]
+
+    def publish(score):
+        path = directory / "replacement.parquet"
+        write_parquet(path, fields, [["keep", score], *file["rows"][1:]])
+        body = path.read_bytes()
+        assert len(body) == len(original)
+        s3.put_object(Bucket=BUCKET, Key="orders/" + first, Body=body)
+
+    observed = {}
+
+    def scores(label, expected, target=table, enrollment=host, witness=evidence):
+        out = []
+        scan_glue(enrollment, assignment(enrollment, witness), **dict(options, table=target),
+                  authorize=lambda: enrollment.generation, on_batch=out.append)
+        rows = [value for batch in out for value in batch.column(0).to_pylist()]
+        assert rows == [expected, 20, None, 12, 20, 30], rows
+        observed[label] = rows[0]
+
+    sibling = replace(table, name="orders_archive")
+    other_db = replace(table, database="archive")
+    glue.create_database(CatalogId=account, DatabaseInput={"Name": other_db.database})
+    for target in (sibling, other_db):
+        glue.create_table(CatalogId=account, DatabaseName=target.database,
+                          TableInput=dict(definition, Name=target.name))
+    publish(13)
+    scores("same_object_other_table", 13, sibling)
+    publish(14)
+    scores("same_object_other_database", 14, other_db)
+    # Stub only the alternate Glue catalog ID and endpoint lookups.
+    # The signed object reads still reach the same emulator S3 objects.
+    alt = session.client("glue", endpoint_url=endpoint + "/alternate", verify=ready["ca_file"])
+    for label, score, target in (
+        ("stubbed_catalog_id", 15, replace(table, catalog_id="000000000001")),
+        ("stubbed_catalog_endpoint", 16, replace(table, client=alt)),
+    ):
+        publish(score)
+        with Stubber(target.client) as stub:
+            lookup = dict(CatalogId=target.catalog_id, DatabaseName=target.database, Name=target.name)
+            stub.add_response("get_table", {"Table": dict(definition, **lookup)}, lookup)
+            scores(label, score, target)
+            stub.assert_no_pending_responses()
+    publish(17)
+    scores("new_grant_generation", 17, enrollment=replace(host, generation=2))
+
+    # Publish another metadata pointer and an independently encoded Avro
+    # manifest list at the same numeric pin. A stale witness must fail.
+    fresh = materialize(vector, directory.parent / "refreshed", ROOT)
+    graph = json.loads(fresh.read_bytes())
+    new_list = (fresh.parent / Path(graph["snapshots"][0]["manifest-list"]).name).read_bytes()
+    new_evidence = sha256(new_list).hexdigest()
+    assert new_evidence != evidence
+    graph["snapshots"][0]["manifest-list"] = ROOT + "/metadata/fresh.avro"
+    s3.put_object(Bucket=BUCKET, Key="orders/metadata/fresh.avro", Body=new_list)
+    s3.put_object(Bucket=BUCKET, Key="orders/metadata/fresh.json", Body=json.dumps(graph).encode())
+    refreshed = dict(definition, Parameters=dict(definition["Parameters"], metadata_location=ROOT + "/metadata/fresh.json"))
+    glue.update_table(CatalogId=account, DatabaseName="sales", TableInput=refreshed)
+    refused("stale_manifest_witness", ValueError)
+    publish(18)
+    scores("new_manifest_witness", 18, witness=new_evidence)
+    glue.update_table(CatalogId=account, DatabaseName="sales", TableInput=definition)
     s3.put_object(Bucket=BUCKET, Key="orders/" + first, Body=original)
+    scores("original_route", 10)
+    publish(13)
+    refused("replaced_cached_object", RuntimeError)
+    scores("unaffected_sibling", 13, sibling)
+    s3.put_object(Bucket=BUCKET, Key="orders/" + first, Body=original)
+    scores("recovered_after_replacement", 10)
+    cases.extend(observed)
 
     # Lose access while GetTable is in flight. The missing object makes any
     # attempted storage read observable via the provider's NotFound error.
@@ -142,7 +215,8 @@ def exercise(ready, directory):
         cases.append("absent_table")
     else:
         raise AssertionError("missing Glue table visible")
-    print(json.dumps({**receipt, "account": account, "region": REGION, "cases": cases}))
+    print(json.dumps({**receipt, "account": account, "region": REGION, "cases": cases,
+                      "first_scores": observed, "data_file_bytes": len(original)}))
 
 
 def main(binary):

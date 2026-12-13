@@ -64,7 +64,7 @@ impl CatalogRunBinding<'_> {
             Some(super::run::CatalogReplay {
                 installation: self.installation,
                 witness,
-                rest: Some(self),
+                route: super::run::CatalogRoute::Rest(self),
             }),
         )
     }

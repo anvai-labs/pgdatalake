@@ -159,7 +159,8 @@ def probe(db, directory, capacity, validated, split_bucket=False, control=None, 
         objects[f"/other/{db}/metadata.json"] = objects.pop(f"/warehouse/{db}/metadata.json")
         objects[route] = objects[route].replace(b"s3://warehouse/", b"s3://other/", 1)
     traffic = []
-    with (fixture.revocable_origins(objects, traffic=traffic) as (endpoint, calls, denied),
+    preconditions = []
+    with (fixture.revocable_origins(objects, traffic=traffic, preconditions=preconditions) as (endpoint, calls, denied),
           closing(psycopg2.connect(dbname=db)) as conn, conn.cursor() as cur):
         conn.autocommit = True
         fixture.sql(db, f"""
@@ -181,7 +182,7 @@ def probe(db, directory, capacity, validated, split_bucket=False, control=None, 
         print(json.dumps(dict(settings=cur.fetchall(), data_bytes=sum(
             len(body) for path, body in objects.items() if path.endswith('.parquet')))))
         if control:
-            return control(cur, traffic, size, files, denied)
+            return control(cur, traffic, size, files, denied, objects, route, preconditions)
         if split_bucket:
             return check_projection(cur, traffic, size, files, split_bucket=True)
         if validated:

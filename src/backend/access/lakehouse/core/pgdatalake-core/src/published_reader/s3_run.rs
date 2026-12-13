@@ -10,6 +10,7 @@ pub struct S3PublishedTable {
     root: ScopedReadRoot,
     endpoint: String,
     region: String,
+    catalog_identity: Option<[u8; 32]>,
 }
 
 impl S3PublishedTable {
@@ -27,7 +28,23 @@ impl S3PublishedTable {
             root: ScopedReadRoot::parse_s3(published_root)?,
             endpoint: checked_endpoint(endpoint, true)?,
             region,
+            catalog_identity: None,
         })
+    }
+
+    /// Partition cached data by the host's enrolled native catalog path
+    /// (for example, endpoint, catalog ID, database and table). Without
+    /// a resolver identity, native reads bypass cross-open range retention.
+    #[must_use]
+    pub fn with_catalog_identity(mut self, components: &[&str]) -> Self {
+        if components.is_empty() || components.iter().any(|field| field.is_empty()) {
+            self.catalog_identity = None;
+            return self;
+        }
+        let mut identity = ring::digest::Context::new(&ring::digest::SHA256);
+        super::run::hash_fields(&mut identity, components);
+        self.catalog_identity = Some(identity.finish().as_ref().try_into().unwrap());
+        self
     }
 
     /// Verify a committed run first, then call the host's enrolled resolver
@@ -77,7 +94,7 @@ impl S3PublishedTable {
             Some(super::run::CatalogReplay {
                 installation: enrollment.installation,
                 witness,
-                rest: None,
+                route: super::run::CatalogRoute::Native(self.catalog_identity),
             }),
         )
     }

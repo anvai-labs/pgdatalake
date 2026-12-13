@@ -130,7 +130,12 @@ impl<'a> RecordedRun<'a> {
 pub(super) struct CatalogReplay<'a> {
     pub installation: &'a str,
     pub witness: &'a str,
-    pub rest: Option<&'a super::catalog_run::CatalogRunBinding<'a>>,
+    pub route: CatalogRoute<'a>,
+}
+
+pub(super) enum CatalogRoute<'a> {
+    Native(Option<[u8; 32]>),
+    Rest(&'a super::catalog_run::CatalogRunBinding<'a>),
 }
 
 // Length prefixes distinguish arbitrary host strings, including embedded NULs.
@@ -142,7 +147,7 @@ pub(super) fn hash_fields(hash: &mut Context, fields: &[&str]) {
 }
 
 impl CatalogReplay<'_> {
-    fn cache_domain(&self, input: &RunInput, root: &str) -> [u8; 32] {
+    fn cache_domain(&self, input: &RunInput, root: &str) -> Option<[u8; 32]> {
         let mut hash = Context::new(&SHA256);
         hash.update(b"recorded-s3");
         hash.update(&input.generation.to_be_bytes());
@@ -158,12 +163,19 @@ impl CatalogReplay<'_> {
                 self.witness,
             ],
         );
-        if let Some(binding) = self.rest {
-            hash.update(&binding.table.catalog_identity);
-            hash_fields(&mut hash, binding.namespace);
-            hash_fields(&mut hash, &[binding.table_name]);
+        match &self.route {
+            CatalogRoute::Native(identity) => {
+                hash.update(b"native");
+                hash.update(identity.as_ref()?);
+            }
+            CatalogRoute::Rest(binding) => {
+                hash.update(b"rest");
+                hash.update(&binding.table.catalog_identity);
+                hash_fields(&mut hash, binding.namespace);
+                hash_fields(&mut hash, &[binding.table_name]);
+            }
         }
-        hash.finish().as_ref().try_into().unwrap()
+        Some(hash.finish().as_ref().try_into().unwrap())
     }
 }
 
@@ -219,12 +231,12 @@ pub(super) fn open_recorded<'a>(
     io_token.check()?;
     let observed = observed?;
     check()?;
-    let cache = reader_cache.zip(catalog.as_ref()).map(|(cache, replay)| {
-        (
-            cache,
-            replay.cache_domain(input, &observed.metadata().location),
-        )
-    });
+    let cache = reader_cache
+        .zip(catalog.as_ref())
+        .and_then(|(cache, replay)| {
+            let domain = replay.cache_domain(input, &observed.metadata().location)?;
+            Some((cache, domain))
+        });
     let plan = observed.plan_recorded(pin, schema_id, catalog.map(|replay| replay.witness));
     check()?;
     let fields: Vec<i64> = input.field_ids.iter().copied().map(i64::from).collect();

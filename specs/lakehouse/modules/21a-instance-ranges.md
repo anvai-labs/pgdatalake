@@ -159,3 +159,57 @@ checks continue to use the ordinary index. An embedded HTTP failure
 discards the affected identity. Independent files remain reusable.
 A fresh open can repopulate the failed file. Keep the legacy whole-pool
 quarantine for the explicitly private PostgreSQL policy.
+
+## Object and block identity · 2026-12-13
+
+A block offset is meaningful only inside an admitted file generation.
+The same filename, byte range, size and ETag may occur in two unrelated
+catalogs. Use a hierarchy for hot storage, disk and promotion alike.
+
+```text
+owner budget
+  |-- PG     database + role + foreign server + mapping + catalog path
+  |-- native installation + enrollment + witness + native catalog path
+  |-- REST   installation + enrollment + witness + REST catalog path
+        |
+        +-- storage authority and bucket
+             +-- table UUID / snapshot ID / schema ID
+                  +-- full object key
+                       +-- declared length and strong validator
+                            +-- [start, end) with complete coverage
+```
+
+The two top-level host types have separate digest tags. Within recorded
+runs, distinguish native from REST. Hash fixed-width fields and frame
+variable-length components individually. Use raw PostgreSQL bytes to
+avoid loss through text conversion. Neither joining path components with
+a delimiter nor taking the basename preserves this identity. No raw
+credentials go to the owner. The versioned SHA-256 ID indexes a candidate.
+Length and validator are evidence checked on each new lease, outside the
+ID, so a replacement cannot masquerade as a compulsory miss. A changed
+object under a new authorized snapshot gets its own ID. An existing
+lease cannot splice a new generation into a partially cached file.
+
+| Host | Catalog coordinates and lifetime |
+|---|---|
+| PostgreSQL | Endpoint, warehouse, namespace and remote table, plus the four local OIDs above. A local relation alias and eligible FDW/managed reads of the same published cut can reuse bytes. A different mapping or remote name starts cold. The IPC address and the SQL alias do not identify the data. |
+| Embedded native | Bind installation, authority, profile, binding, generation, reference, root and manifest witness. A host supplies ordered resolver components via `S3PublishedTable::with_catalog_identity`. Glue supplies endpoint, catalog ID, database and table. Missing or empty native components bypass cross-open reuse. |
+| Embedded REST and ProximaDB adapter | The same recorded enrollment checks precede the REST catalog identity, namespace components and remote table. Share one handle only within a host authorization domain. A new operator must perform its own grant and storage checks. |
+
+A failed instance probe cannot evict the backend's private copy. An HTTP
+error that disables a private pool must leave the independent owner usable.
+An embedded failure forgets only the affected object. An instance client
+cannot invalidate server entries, even after a denial. Each subsequent
+open still needs successful provider validation. Start the PostgreSQL
+owner only after a leader has an eligible data plan. A failed lookup or
+manifest-only count needs no owner. Workers may join an existing owner.
+
+## Superseded · 2026-12-13
+
+The first owner prototype treated PostgreSQL mapping, UUID, snapshot,
+schema and storage key as sufficient. Native S3 relied on enrollment
+alone to distinguish resolvers. Two remote names could point to the same
+underlying table and unwittingly share validation state. The hierarchy
+above adds the catalog path and preserves intentional local aliases.
+[Regression evidence](fixtures/instance-cache/README.md#catalog-and-object-isolation)
+covers both policies and recorded hosts.

@@ -3187,7 +3187,7 @@ pub extern "C" fn pg_datalake_instance_permit(enabled: bool) {
 /// Capture a host partition for one constructor. No grant is exported.
 ///
 /// # Safety
-/// A non-null path must be a NUL-terminated string for the duration of this call.
+/// Non-null pointers must name NUL-terminated strings for this call.
 #[no_mangle]
 pub unsafe extern "C" fn pg_datalake_instance_attach(
     path: *const c_char,
@@ -3195,9 +3195,40 @@ pub unsafe extern "C" fn pg_datalake_instance_attach(
     role: u32,
     server: u32,
     mapping: u32,
+    endpoint: *const c_char,
+    warehouse: *const c_char,
+    ns: *const c_char,
+    table: *const c_char,
 ) {
     let name = (!path.is_null()).then(|| unsafe { borrow_string(path) });
-    crate::reuse::ranges::instance::attach(name, [db, role, server, mapping]);
+    let route = [endpoint, warehouse, ns, table].map(|p| {
+        if p.is_null() {
+            &[][..]
+        } else {
+            unsafe { std::ffi::CStr::from_ptr(p) }.to_bytes()
+        }
+    });
+    crate::reuse::ranges::instance::attach_catalog(name, [db, role, server, mapping], route);
+}
+
+/// Check the completed plan before electing a cache owner.
+///
+/// # Safety
+/// A non-null session must be live and not mutably borrowed.
+#[no_mangle]
+pub unsafe extern "C" fn pg_datalake_instance_eligible(session: *const ScanSession) -> bool {
+    unsafe { session.as_ref() }.is_some_and(|s| s.read.instance_eligible())
+}
+
+/// Capture the backend's current catalog partition and cache address.
+///
+/// # Safety
+/// A non-null session must be exclusively held, before any scan work starts.
+#[no_mangle]
+pub unsafe extern "C" fn pg_datalake_instance_configure(session: *mut ScanSession) {
+    if let Some(session) = unsafe { session.as_mut() } {
+        session.read.set_instance();
+    }
 }
 
 /// Start the cache owner in a PostgreSQL background process.

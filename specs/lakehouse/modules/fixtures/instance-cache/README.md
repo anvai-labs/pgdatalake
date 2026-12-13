@@ -93,3 +93,48 @@ fifteen fills finish without admission. The embedded test injects HTTP
 400 into the first object. Before the fix three ranges reached the second
 object on retry. It now needs one validation probe and the first file
 can recover without replacing the cache handle.
+
+## Catalog and object isolation
+
+Run `python3 scripts/perf/instance_cache_probe.py --identity` on each
+isolated Linux server. Compare [fork](fork-identity.jsonl) and
+[stock](stock-identity.jsonl) under both instance and private policies.
+The catalog returns identical metadata, UUID, object paths and bytes.
+Only the remote table or namespace changes. The first sibling used
+twelve one-byte probes on 611d7e07058. Each now starts with 29 ranges
+and 2,887,776 body bytes and validates twelve files on repeat. A second
+SQL alias of the same remote table is warm immediately. The checked
+aggregate covers 480,000 rows.
+
+* The missing table triggered owner startup before the fix. On a fresh
+  cluster neither a missing table nor a manifest-only count starts one.
+* Changing the last byte at fixed length rejects the one-byte condition
+  in **both** policies. The intermediate implementation evicted the
+  private copy on instance failure. The second read then fetched a bad
+  footer. The fixture now requires a 412 at bytes=0-0 and no payload
+  from the changed file in each arm.
+* A private HTTP 400 formerly forced 2,887,776 provider bytes on return
+  to the instance policy. It now leaves twelve validation bytes.
+* Rust `identical_block_coordinates_do_not_alias_across_hierarchies`
+  forces the same tag, length and offsets for eleven distinct parents
+  with different bytes. It checks subranges and holes with ample memory
+  and again with one resident slot on an eligible temporary disk.
+  `catalog_fields_are_framed_and_independent_of_owner_location` changes
+  each SQL coordinate and tries ambiguous concatenations.
+
+[Glue results](glue-identity.json) come from a local development wheel
+against AWS Emulator 1.0.580. Two GetTable lookups use a stub for alternate
+catalog ID and endpoint. Storage uses the emulator throughout. Before the
+fix the sibling table failed a condition on the original table's entry.
+The fixture keeps each replacement at 530 bytes and verifies distinct
+first scores, refusal on the original route and recovery. The native
+Rust route without resolver identity previously warmed on its second
+open. Both opens now bypass retention. For the optional ProximaDB adapter,
+run its own loopback checks against the exact pinned public dependency.
+These receipts establish no server deployment or live cloud performance.
+
+| Local artifact | SHA-256 |
+|---|---|
+| Fork lakehouse.so | `b2316da341a44552ba3bde04e7c99eb85d10e9e75a16f9a7cb7e794f25e82bf7` |
+| Stock anvai_lake_fdw.so | `2f2933a180afb135c37dd961437f120c1db52bea60006081c2e08d5dfd753efb` |
+| Python 0.1.0 abi3 wheel | `ca76768169d3e4ec9cd26d46a34a0f9894ee8b33ee3c12acbc6d3e0320e9c9f7` |

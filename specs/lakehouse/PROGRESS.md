@@ -9,6 +9,10 @@
 
 ## Reader and planner performance
 
+2026-12-13 UTC · [Catalog and object isolation](modules/fixtures/instance-cache/README.md#catalog-and-object-isolation)
+checks PostgreSQL private and instance ownership, same-length replacement,
+independent recovery and native Glue resolver identity on AWS Emulator.
+
 2026-12-13 UTC · [Instance range owner](modules/21a-instance-ranges.md)
 on fork and stock PG19, plus explicit recorded-run handles. [Local receipts](modules/fixtures/instance-cache/README.md)
 cover new workers, sessions, FDW to managed reuse, mapping rotation,

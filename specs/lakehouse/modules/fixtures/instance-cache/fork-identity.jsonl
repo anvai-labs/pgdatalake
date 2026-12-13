@@ -1,0 +1,21 @@
+{"settings": [["lakehouse.cache_enabled", "on", null], ["lakehouse.cache_max_bytes", "262144", "kB"], ["lakehouse.cross_execution_cache", "65536", "kB"], ["lakehouse.disk_cache_max_bytes", "4194304", "kB"], ["lakehouse.instance_cache", "on", null], ["lakehouse.instance_cache_disk", "4194304", "kB"], ["lakehouse.instance_cache_memory", "65536", "kB"], ["lakehouse.reuse_max_bytes", "67108864", "B"], ["lakehouse.reuse_metadata", "auto", null], ["lakehouse.reuse_scope", "statement", null], ["lakehouse.skip_file_head", "on", null]], "data_bytes": 2887824}
+{"started_for_missing_or_count": false}
+{"instance": "on", "table": "events", "expected_warm": false, "requests": 29, "data_bytes": 2887776}
+{"instance": "on", "table": "same", "expected_warm": true, "requests": 12, "data_bytes": 12}
+{"instance": "on", "table": "other_name", "expected_warm": false, "requests": 29, "data_bytes": 2887776}
+{"instance": "on", "table": "other_ns", "expected_warm": false, "requests": 29, "data_bytes": 2887776}
+{"instance": "on", "table": "events", "expected_warm": true, "requests": 12, "data_bytes": 12}
+{"instance": "on", "table": "other_name", "expected_warm": true, "requests": 12, "data_bytes": 12}
+{"instance": "on", "table": "other_ns", "expected_warm": true, "requests": 12, "data_bytes": 12}
+{"instance": "off", "table": "events", "expected_warm": false, "requests": 29, "data_bytes": 2887776}
+{"instance": "off", "table": "same", "expected_warm": true, "requests": 12, "data_bytes": 12}
+{"instance": "off", "table": "other_name", "expected_warm": false, "requests": 29, "data_bytes": 2887776}
+{"instance": "off", "table": "other_ns", "expected_warm": false, "requests": 29, "data_bytes": 2887776}
+{"instance": "off", "table": "events", "expected_warm": true, "requests": 12, "data_bytes": 12}
+{"instance": "off", "table": "other_name", "expected_warm": true, "requests": 12, "data_bytes": 12}
+{"instance": "off", "table": "other_ns", "expected_warm": true, "requests": 12, "data_bytes": 12}
+{"instance": "on", "replacement": 412, "probe": "bytes=0-0", "payload_bytes": 0}
+{"instance": "off", "replacement": 412, "probe": "bytes=0-0", "payload_bytes": 0}
+{"instance": "on", "table": "events", "expected_warm": true, "requests": 12, "data_bytes": 12}
+{"private_failure": 400}
+{"instance": "on", "table": "events", "expected_warm": true, "requests": 12, "data_bytes": 12}

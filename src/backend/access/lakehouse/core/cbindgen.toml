@@ -10,6 +10,8 @@ include_guard = "PGDATALAKE_CORE_H"
 include = [
     "pg_datalake_instance_permit",
     "pg_datalake_instance_attach",
+    "pg_datalake_instance_eligible",
+    "pg_datalake_instance_configure",
     "pg_datalake_instance_start",
     "pg_datalake_instance_socket",
     "pg_datalake_instance_tick",

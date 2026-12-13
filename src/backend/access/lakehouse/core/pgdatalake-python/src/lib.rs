@@ -37,6 +37,7 @@ struct Host {
     run_id: String,
     alias: String,
     published_root: String,
+    native_catalog: Option<[String; 4]>,
     max_batches: usize,
     max_bytes: usize,
     #[serde(default)]
@@ -236,10 +237,14 @@ impl Worker {
         resolve: Py<PyAny>,
     ) -> PyResult<()> {
         py.detach(|| {
-            let table = S3PublishedTable::new(self.host.published_root.clone(), endpoint, region)
-                .map_err(|e| scan_error(&e))?;
+            let mut table =
+                S3PublishedTable::new(self.host.published_root.clone(), endpoint, region)
+                    .map_err(|e| scan_error(&e))?;
             let errors = RefCell::new(None);
             let mut options = self.options();
+            if let Some(identity) = &self.host.native_catalog {
+                table = table.with_catalog_identity(&identity.each_ref().map(String::as_str));
+            }
             if let Some(cache) = &self.reader_cache {
                 options = options.with_reader_cache(cache);
             }

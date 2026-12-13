@@ -38,7 +38,7 @@ def one_file(directory, location, table_id, files, rows_per_file):
     origin.write_snapshot(directory, location, table_id, origin.FIELDS, [path], rows)
 
 
-def cursor_control(cur, traffic, size, files, denied):
+def cursor_control(cur, traffic, size, files, denied, objects, route, preconditions):
     configure(cur, True)
 
     def reads():
@@ -78,7 +78,118 @@ def cursor_control(cur, traffic, size, files, denied):
         assert scan() == [1], "session bypass purged owner data"
 
 
-def control(cur, traffic, size, files, denied):
+def identity_control(cur, traffic, size, files, denied, objects, route, preconditions):
+    """Same mapping, snapshot, schema, object names and bytes. Change only the catalog path."""
+    configure(cur, True)
+    db = cur.connection.info.dbname
+    objects[route.removesuffix("events") + "events_other"] = objects[route]
+    objects[route.replace("/" + db + "/", "/sibling/")] = objects[route]
+    for local, remote in (
+        ("other_name", db + ".events_other"),
+        ("other_ns", "sibling.events"),
+        ("same", db + ".events"),
+        ("missing", db + ".absent"),
+    ):
+        cur.execute(f"""CREATE FOREIGN TABLE {local} (score bigint,label text)
+                        SERVER catalog OPTIONS (table '{remote}')""")
+
+    def owners():
+        cur.execute("SELECT pid FROM pg_stat_activity WHERE backend_type='lakehouse instance cache'")
+        return cur.fetchall()
+
+    def read(table, warm):
+        cur.execute("SHOW lakehouse.instance_cache")
+        policy = cur.fetchone()[0]
+        traffic.clear()
+        cur.execute(QUERY + table)
+        assert tuple(map(int, cur.fetchone())) == (size, size * (size - 1) // 2, 3)
+        data = [n for p, part, n in traffic if part and p.endswith(".parquet")]
+        print(
+            json.dumps(
+                dict(
+                    instance=policy,
+                    table=table,
+                    expected_warm=warm,
+                    requests=len(data),
+                    data_bytes=sum(data),
+                )
+            ),
+            flush=True,
+        )
+        assert data == [1] * files if warm else data and min(data) > 1, (table, warm, data)
+        assert len({p for p, part, _ in traffic if part and p.endswith(".parquet")}) == files
+
+    before = owners()
+    try:
+        cur.execute(QUERY + "missing")
+    except psycopg2.Error as error:
+        assert "404" in str(error) or "not found" in str(error).lower(), error
+    else:
+        raise AssertionError("missing catalog object accepted")
+    assert owners() == before, "missing table started a cache process"
+    traffic.clear()
+    cur.execute("SELECT count(*) FROM events")
+    assert cur.fetchone() == (size,)
+    assert not any(p.endswith(".parquet") for p, _, _ in traffic)
+    assert owners() == before, "manifest count started a cache process"
+
+    print(json.dumps(dict(started_for_missing_or_count=False)))
+    for shared in (True, False):
+        cur.execute("SET lakehouse.instance_cache=%s", ("on" if shared else "off",))
+        for table, warm in (
+            ("events", False),
+            ("same", True),
+            ("other_name", False),
+            ("other_ns", False),
+            ("events", True),
+            ("other_name", True),
+            ("other_ns", True),
+        ):
+            read(table, warm)
+    # No open may inherit another open’s validator after a replacement.
+    path = next(p for p, _, _ in traffic if p.endswith(".parquet"))
+    previous = objects[path]
+    objects[path] = previous[:-1] + bytes([previous[-1] ^ 1])
+    try:
+        for mode in ("on", "off"):
+            cur.execute("SET lakehouse.instance_cache=%s", (mode,))
+            traffic.clear()
+            preconditions.clear()
+            try:
+                cur.execute(QUERY + "other_ns")
+            except psycopg2.Error as error:
+                assert preconditions == [(path, "bytes=0-0")], (mode, preconditions, error)
+                assert not any(p == path for p, _, _ in traffic), mode
+                assert any(t in str(error).lower() for t in ("changed", "precondition", "412")), error
+                print(
+                    json.dumps(
+                        dict(instance=mode, replacement=412, probe=preconditions[0][1], payload_bytes=0)
+                    )
+                )
+            else:
+                raise AssertionError("same-length replacement accepted")
+    finally:
+        objects[path] = previous
+    cur.execute("RESET lakehouse.instance_cache")
+    read("events", True)
+    # An HTTP error quarantines the private pool only. The server must
+    # remain available to this same backend on the next execution.
+    cur.execute("SET lakehouse.instance_cache=off")
+    objects[path] = None
+    try:
+        cur.execute(QUERY + "events")
+    except psycopg2.Error as error:
+        assert "400" in str(error), error
+        print(json.dumps(dict(private_failure=400)))
+    else:
+        raise AssertionError("private validation error ignored")
+    finally:
+        objects[path] = previous
+    cur.execute("RESET lakehouse.instance_cache")
+    read("events", True)
+
+
+def control(cur, traffic, size, files, denied, objects, route, preconditions):
     db = cur.connection.info.dbname
     expected = (size, size * (size-1) // 2, 3)
     configure(cur, True)
@@ -210,7 +321,9 @@ if __name__ == "__main__":
     subprocess.run(["createdb",name],check=True)
     try:
         with TemporaryDirectory() as tmp:
-            if "--cursor" in sys.argv:
+            if "--identity" in sys.argv:
+                fixture.probe(name,Path(tmp),False,False,control=identity_control)
+            elif "--cursor" in sys.argv:
                 fixture.probe(name,Path(tmp),False,False,control=cursor_control,materialize=one_file)
             else:
                 fixture.probe(name,Path(tmp),"--large" in sys.argv,False,control=control)

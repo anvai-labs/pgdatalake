@@ -62,7 +62,9 @@ extern int	lakehouse_file_open_concurrency;
 extern int	lakehouse_file_open_server_limit;
 extern void lakehouse_file_open_guc_init(void);
 extern void lakehouse_instance_cache_guc_init(void);
-extern void lakehouse_instance_attach(const LakehouseOptions *opts);
+extern void lakehouse_instance_configure(ScanSession *session, const LakehouseOptions *opts);
+extern ScanSession *lakehouse_import_session(const char *plan, const LakehouseOptions *opts,
+											 char *errbuf, size_t errlen);
 extern bool lakehouse_read_interrupted(void);
 extern void lakehouse_origin_stats_prepare(void);
 extern void lakehouse_origin_stats_flush(void);
@@ -147,7 +149,8 @@ extern ScanSession *lakehouse_OpenSessionWithProbe(LakehouseOptions *opts,
 extern ScanSession *lakehouse_TryOpenEstimateSession(LakehouseOptions *opts,
 													 const char *rte_selector);
 
-extern int64 lakehouse_count_pinned_scan(ScanSession *session, bool *from_manifest, LakehouseFileOpen *file_open);
+extern int64 lakehouse_count_pinned_scan(ScanSession *session, bool *from_manifest,
+										 LakehouseFileOpen *file_open, const LakehouseOptions *opts);
 
 /*
  * Local v3 tombstone (spec 18, "Experimental local DELETE at a v3 anchor"):
