@@ -62,6 +62,7 @@ jobs:
             workflow:
               - '.github/workflows/datalake-ci.yml'
               - '.github/workflows/postgres-drift.yml'
+              - '.github/workflows/docs-sentinel.yml'
               - '.github/postgres-base'
               - 'scripts/*_postgres_sync.sh'
 
@@ -188,7 +189,8 @@ jobs:
             up --no-deps --wait --wait-timeout 240 trino
           pg_bin="$PWD/build/tmp_install/usr/local/pgsql/bin"
           export PATH="$pg_bin:$PATH"
-          export LD_LIBRARY_PATH="$("$pg_bin/pg_config" --libdir)${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+          pg_libdir=$("$pg_bin/pg_config" --libdir)
+          export LD_LIBRARY_PATH="$pg_libdir${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
           export PGHOST="$RUNNER_TEMP/cow-smoke" PGPORT=52592 PGUSER=postgres PGDATABASE=postgres
           mkdir -m 700 "$PGHOST"
           initdb -D "$PGHOST/data" -A trust -U "$PGUSER" --no-locale

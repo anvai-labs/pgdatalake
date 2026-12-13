@@ -29,12 +29,15 @@ Binding rules for all work in this repository.
 *(Born from an incident: work on feature branch `cf5631-port` was pushed for
 days while only upstream's no-op CI ran, because `datalake-ci` triggered on
 `lakehouse-dev`/`main` only — and edits were nearly cross-pasted between
-branches. The graph below shows content flow. Each landing uses a squash PR.)*
+branches. The graph below shows content flow.
+Each landing uses a squash PR.)*
 
 ```mermaid
 gitGraph
-    commit id: "upstream/master"
-    branch main
+    commit id: "fork point"
+    branch upstream/master
+    commit id: "PostgreSQL changes"
+    checkout main
     commit id: "released fork"
     branch lakehouse-dev
     commit id: "integration"
@@ -45,7 +48,6 @@ gitGraph
     merge feature/x tag: "pull request, squash, datalake-ci GREEN"
     checkout main
     merge lakehouse-dev tag: "milestone PR"
-    checkout main
     merge upstream/master tag: "weekly sync PR"
     checkout lakehouse-dev
     merge main tag: "integration PR"
@@ -61,14 +63,15 @@ gitGraph
 | B6 | Before landing an upstream sync on `main`, verify the latest integrated PR on `lakehouse-dev` passed `datalake-ci` and its post-merge contract smoke passed. Resolve outstanding failures first. |
 
 **GitHub enforcement (2026-12-13).** Both protected branches require PRs.
-This rule also binds admins. No force pushes or deletions. Keep squash-only
+Admins follow this project rule even though GitHub allows them to bypass
+it. No force pushes or deletions. Keep squash-only
 merges and linear history on `lakehouse-dev`. A target-branch rule cannot
 reserve merge commits for sync sources alone. The independent review in
 §5 applies even with zero required GitHub approvals.
 
-**CI validity.** Require `sentinel` and all three `datalake-ci` jobs on the current
-PR head for both branches (doc 10 §1a). Verify the PR run, including the
-actual build for syncs, with `gh run list --workflow datalake-ci`. Upstream's
+**CI validity.** Require `sentinel` and all three `datalake-ci` jobs on
+the current PR head for both branches (doc 10 §1a). Verify the PR run,
+including the actual build for syncs, with `gh run list --workflow datalake-ci`. Upstream's
 `CI for PostgreSQL` and push smoke tests cannot certify the integration.
 
 ## 2. Upstream sync cadence
@@ -95,10 +98,12 @@ ancestry alone misses squash imports. The initial baseline comes from
    check §3 and add regression coverage for local adaptations. Never apply
    the whole historical diff from the graph merge base.
 3. Land through a PR into `main`. Record both pins, the tested tree,
-   compatibility checks and any catalog-version implications. Then prepare
-   a PR from `lakehouse-dev` using the same explicit-base calculation with
+   compatibility checks and any catalog-version implications. The companion
+   PR from `lakehouse-dev` uses the same explicit-base calculation with
    the parent of the landed sync as base and the landed sync as input.
-   This carries only that sync. Verify the pin and local changes again.
+   A draft may test the projected tree in parallel. After the main squash,
+   verify the actual parent, landed tree, pin and conflict resolutions
+   against that projection before marking the companion ready.
    Complete this pair before another sync or promotion. Rebase open feature
    branches onto updated `lakehouse-dev`, never rewrite published tiers.
 4. On failure stop promotion. If a landed sync must be undone, revert the
