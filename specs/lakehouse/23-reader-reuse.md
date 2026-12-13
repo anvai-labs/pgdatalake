@@ -296,6 +296,16 @@ What this establishes:
 6. **A single-scan statement is unchanged.** There is nothing for it to
    share, and every HEAD remains: that is slice 2.
 
+### Scoped PostgreSQL reads · proposed 2026-12-13
+
+Keep R1 for the handle cache. A fresh scoped handle cannot read another
+handle's blocks. Under the proposed [scoped admission contract](#scoped-range-admission),
+only the independent instance tier may satisfy a previously unseen data
+range, after the provider authorizes this open of this object. R2 still
+ends the handle and the authorization at statement exit. R3 applies to
+each data object as well as the existing metadata checks. A table-level
+check alone cannot authorize all its paths.
+
 ## 5. Slice 2 — manifest-length open (implemented)
 
 GUC `lakehouse.skip_file_head`, bool, `PGC_USERSET`, `on` by default since
@@ -764,6 +774,107 @@ names are then served without requests. This is the mode that cuts request
 count for a repeated single-scan statement. The store and the validator
 above are its base.
 
+### Scoped range admission
+
+**Design only · 2026-12-13.** Today bound SQL reads stay isolated.
+[Module 06b](modules/06b-scoped-read-handoff.md) owns admission and
+[21a](modules/21a-instance-ranges.md) owns retained ranges. Extend the
+existing Rust lease and owner protocol. Keep PostgreSQL role, mapping,
+catalog and statement lifetimes in the adapter. No new cache service,
+cross-profile reuse or change to the embedded host API.
+
+```text
+current SQL role + mapping + scoped grant
+           |
+           v
+ resolve pin, UUID, root, schema, manifest and deletes   (every open)
+           |
+           v
+ eligible data object? ---- no ---> existing authorized scoped read
+           |
+           v
+ provider check under this handle ---- denial/change ---> stop
+           |
+           v
+ verified lease -> instance ranges -> conditional origin for missing spans
+           |             |
+           +-------------+---> decode with this scan's projection and deletes
+```
+
+1. Start with an explicitly qualified static S3 mapping, exact positive
+   snapshot, approved root, matching table UUID, manifest length and a
+   provider profile where the grant covers the whole object. Validate the
+   current binding, expiry, storage scope and all paths before consulting
+   retained data. Metered, range-restricted, vended and unknown profiles
+   remain on their ordinary authorized path. Denied or expired admission
+   stops before cache access. Never populate this tier with metadata,
+   delete objects, unpublished rows or decoded results.
+2. Add a distinct, versioned scoped domain to the framed PostgreSQL identity
+   in 21a. Bind effective principal, grant generation, storage profile,
+   approved root and pin evidence as well as the existing mapping, catalog,
+   schema, snapshot and full object coordinates. No credentials or reusable
+   grants in IPC, DSM or telemetry. Keep length and strong validator as
+   independent checks against the candidate. A block offset alone is
+   meaningless. Do not let an alias, role change or same-size replacement
+   relax the checks.
+3. At first demand for the object on each independent handle, use a signed
+   conditional one-byte range against the expected strong validator before
+   serving retained bytes. Require an exact 206, matching validator,
+   representation, total length and one-byte body. For a cold open, establish
+   the generation from trusted pin evidence and a checked first response.
+   Require a trusted version or digest-to-validator binding, or an enforced
+   immutable object namespace for the life of the pin. A snapshot ID and
+   manifest length alone cannot detect a replacement after eviction. When
+   that proof is absent leave cross-open reuse disabled. Never accept a
+   changed generation as a fresh cache miss under the same pin.
+4. Condition every subsequent provider miss on the verified generation.
+   Refusal, precondition failure, malformed or incomplete validation, wrong
+   length and changed identity fail closed. No retry under a different
+   mapping. Distinguish cache failure from provider failure. A missing or
+   damaged cache entry permits a conditional origin read under the same
+   lease. Never use stale bytes on a provider error. A lost owner cannot
+   release the pin. Publish complete validated spans only.
+5. Recheck grant lifetime on batch boundaries and stop on revocation or
+   cancellation. A provider probe establishes access at the instant of the
+   probe. If a profile requires a fresh provider decision for every range,
+   keep it outside this policy. Independent workers and subsequent statements
+   repeat admission. A handle clone may use its still-live lease. Close or
+   abort drops the lease. Disable speculative footer opens unless they go
+   through the same admission before touching the object.
+
+**Cost and release gates.** Expect one validation GET per retained object
+per independently admitted handle, plus metadata, deletes, uncovered spans
+and retries. Count physical attempts separately from successful operations.
+No validation for a pruned data file. Test signed loopback cold, warm and
+partial reads, a second statement under the same identity, grant revocation
+with unchanged credentials, grant rotation, same-length replacement before
+and after eviction, malformed responses, owner loss and cancellation.
+Check hot and promoted disk blocks, overlapping ranges, worker reconstruction,
+and bound versus unbound collisions. Run the PostgreSQL scoped fixture in
+both packages. Keep existing embedded and ProximaDB adapter isolation tests.
+
+W5 must add a separately versioned validation-aware q35 receipt before
+using this gate. Keep the original serial
+[`valid_io`](../../scripts/perf/q35_layouts.py) checks for the original
+statement-local profile. They require payload transfer and count every
+range as a block-cache miss. Select the new mode explicitly before the
+run. Record the owner identity without credentials, tier transitions,
+demanded spans, covered bytes delivered, misses, opened objects and
+successful probes. Reconcile per-object attempts and bytes with a separate
+provider trace. A warm positive control must serve nonzero retained payload
+with exactly the expected probes, even if a query also fetches other data.
+Reject a missing probe, a fabricated hit, a double-counted promotion or
+a receipt from the wrong profile. Keep denial attempts separate from
+successful response counters.
+
+At the same pinned q35 layout, compare a cold owner, a prewarmed owner and
+reuse disabled. Freeze the build, catalog, effective settings, statistics,
+worker count and SQL. Require equal result bags, recorded provider checks,
+no repeated covered payload beyond validation and an independently reconciled
+byte ledger. Target a warm median within 10% of the comparable unbound arm.
+Meeting that time target alone cannot demonstrate a cache hit. Retain the
+current default until denial, replacement and provider evidence pass.
+
 ## 7. Original exclusions, superseded for private spill on 2026-12-13
 
 Data-byte reuse across statements (spec 21 Slice D; the store and validator in
@@ -1164,6 +1275,11 @@ budget and an independent lease on each open. Preserve §4 statement
 scope and the per-handle block cache lifetime.
 
 ## Superseded · 2026-12-13
+
+The original R1 language applied to every new range. It remains binding
+for the handle cache and current scoped implementation. The proposed
+scoped exception permits a validated instance hit only after independent
+object admission. This preserves the provider decision on every new open.
 
 The earlier blanket exclusion of worker imports from retained ranges
 left each new worker cold. The exclusion continues when admission

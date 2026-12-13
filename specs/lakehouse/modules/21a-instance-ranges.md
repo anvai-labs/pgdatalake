@@ -110,6 +110,14 @@ can elect a replacement. No durability across owner exit. Only cache
 transport failures can fall back. A denied, short, changed or otherwise
 invalid provider response still follows the reader error contract.
 
+## Proposed bound PostgreSQL domain · 2026-12-13
+
+The isolation below describes the shipped policy. [Scoped admission](../23-reader-reuse.md#scoped-range-admission)
+proposes a distinct domain within the same budget. Reuse the owner and
+promotion checks. Never translate an exact pin into an unbound static
+grant. The owner receives only the versioned opaque identity and verified
+generation information. The host retains authorization and expiry checks.
+
 ## Host contracts
 
 * Both PostgreSQL packages share eligible unbound static S3 objects across
@@ -210,6 +218,11 @@ owner only after a leader has an eligible data plan. A failed lookup or
 manifest-only count needs no owner. Workers may join an existing owner.
 
 ## Superseded · 2026-12-13
+
+The original exclusion of all bound SQL profiles remains in force today.
+The proposed scoped domain narrows it only after independent validation
+and the denial and replacement gates. Shared capacity remains separate
+from permission to reuse an object.
 
 The first owner prototype treated PostgreSQL mapping, UUID, snapshot,
 schema and storage key as sufficient. Native S3 relied on enrollment
