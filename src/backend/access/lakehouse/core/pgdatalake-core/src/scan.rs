@@ -147,7 +147,14 @@ impl<'a> DeletionVectorDescriptor<'a> {
             .and_then(|n| u64::try_from(n).ok())
             .ok_or_else(invalid)?;
         let cardinality = u64::try_from(file.record_count).map_err(|_| invalid())?;
-        if offset < 4 || length == 0 || offset.checked_add(length).is_none_or(|end| end > file_size)
+        // Reserve the footer magic and fixed trailer even before we know the
+        // variable JSON length. The container reader checks the exact end.
+        if offset < 4
+            || !(crate::puffin::MIN_DV_BLOB_BYTES..=crate::puffin::MAX_DV_BLOB_BYTES)
+                .contains(&length)
+            || offset
+                .checked_add(length)
+                .is_none_or(|end| end > file_size.saturating_sub(16))
         {
             return Err(invalid());
         }
@@ -158,6 +165,52 @@ impl<'a> DeletionVectorDescriptor<'a> {
             length,
             cardinality,
         })
+    }
+}
+
+/// Validate the live manifest ranges before target selection. A pruned or
+/// stale sibling can still contradict a descriptor we are about to use.
+#[derive(Default)]
+struct LiveVectorRanges<'a> {
+    sizes: BTreeMap<&'a str, u64>,
+    spans: Vec<(&'a str, u64, u64)>,
+}
+
+impl<'a> LiveVectorRanges<'a> {
+    fn record(
+        &mut self,
+        path: &'a str,
+        dv: &DeletionVectorDescriptor<'_>,
+    ) -> Result<(), StorageError> {
+        if self
+            .sizes
+            .insert(path, dv.file_size)
+            .is_some_and(|prior| prior != dv.file_size)
+        {
+            return Err(StorageError::Decode(
+                "manifest entries disagree on Puffin file size".into(),
+            ));
+        }
+        // The descriptor constructor checked this addition.
+        self.spans.push((path, dv.offset, dv.offset + dv.length));
+        Ok(())
+    }
+
+    fn validate(&mut self) -> Result<(), StorageError> {
+        if self.spans.len() == self.sizes.len() {
+            return Ok(());
+        }
+        self.spans.sort_unstable();
+        if self
+            .spans
+            .windows(2)
+            .any(|pair| pair[0].0 == pair[1].0 && pair[0].2 > pair[1].1)
+        {
+            return Err(StorageError::Decode(
+                "overlapping live deletion vector ranges".into(),
+            ));
+        }
+        Ok(())
     }
 }
 
@@ -229,7 +282,7 @@ impl ScanPlan {
         }
 
         let mut referenced = BTreeSet::new();
-        let mut container_sizes = BTreeMap::new();
+        let mut ranges = LiveVectorRanges::default();
         for task in &self.delete_tasks {
             let file = &task.entry.data_file;
             if !file.file_format.eq_ignore_ascii_case("puffin") {
@@ -263,15 +316,7 @@ impl ScanPlan {
                 )
                 .into());
             }
-            let size = container_sizes
-                .entry(&file.file_path)
-                .or_insert(descriptor.file_size);
-            if *size != descriptor.file_size {
-                return Err(StorageError::Decode(
-                    "manifest entries disagree on Puffin file size".into(),
-                )
-                .into());
-            }
+            ranges.record(&file.file_path, &descriptor)?;
             let target = data_files.get(descriptor.target).ok_or_else(|| {
                 StorageError::Decode("live deletion vector references no live data file".into())
             })?;
@@ -290,6 +335,7 @@ impl ScanPlan {
                 .into());
             }
         }
+        ranges.validate()?;
         Ok(())
     }
 }
@@ -1003,9 +1049,9 @@ pub(crate) fn plan_snapshot(
     // never the data sequence, which a replacement can inherit. Without
     // ordering evidence keep the legacy exclusion for old COW snapshots.
     let mut legacy_tombstones = bound_root.is_none().then(std::collections::HashMap::new);
-    // Track only manifest-named ordinary DV targets. A filtered scan must
-    // distinguish a live, pruned file from a dangling manifest reference.
-    let mut ordinary_targets = BTreeSet::new();
+    // A referenced snapshot needs unique live data paths regardless of
+    // which data files survive its predicate.
+    let mut has_named_vectors = false;
     let mut pruned_targets = Vec::new();
     let mut needs_legacy_inventory = false;
     let mut has_position_rows = false;
@@ -1059,8 +1105,8 @@ pub(crate) fn plan_snapshot(
             // 13-review #6: data/delete file paths stay inside the root too
             check_read_object(&e.data_file.file_path, &md.location, bound_root)?;
             if !scoped_v3 && e.data_file.file_format.eq_ignore_ascii_case("puffin") {
-                if let Some(target) = &e.data_file.referenced_data_file {
-                    ordinary_targets.insert(target.clone());
+                if e.data_file.referenced_data_file.is_some() {
+                    has_named_vectors = true;
                 } else {
                     // A legacy vector names its target only inside the
                     // object. Keep all data tasks until delete admission.
@@ -1179,7 +1225,7 @@ pub(crate) fn plan_snapshot(
             partition_bound: can_prune_by_partition,
         };
         if !selected {
-            if has_position_rows || ordinary_targets.contains(&task.entry.data_file.file_path) {
+            if has_position_rows || has_named_vectors {
                 pruned_targets.push(task);
             }
             continue;
@@ -1195,16 +1241,14 @@ pub(crate) fn plan_snapshot(
         tasks.push(task);
     }
 
-    if needs_legacy_inventory || has_position_rows || !ordinary_targets.is_empty() {
+    if needs_legacy_inventory || has_position_rows || has_named_vectors {
         // This index exists only during planning. Never open pruned files.
         let mut targets = BTreeMap::new();
         for data in tasks.iter().chain(&pruned_targets) {
             let path = data.entry.data_file.file_path.as_str();
             // The blob is the first place a historical target is named.
             // No live path can safely overwrite an earlier candidate.
-            if (needs_legacy_inventory || has_position_rows || ordinary_targets.contains(path))
-                && targets.insert(path, data).is_some()
-            {
+            if targets.insert(path, data).is_some() {
                 return Err(StorageError::Decode(
                     "duplicate live deletion vector target".into(),
                 ));
@@ -1571,7 +1615,7 @@ fn load_manifest_deletion_vectors(
 ) -> Result<(), StorageError> {
     let mut containers: BTreeMap<&str, Vec<_>> = BTreeMap::new();
     let mut legacy = BTreeMap::new();
-    let mut sizes = BTreeMap::new();
+    let mut ranges = LiveVectorRanges::default();
     let mut referenced = BTreeSet::new();
     // Ordinary plans retain only selected data tasks. Build this index lazily
     // so scans without Puffin descriptors pay no per-data-file allocation.
@@ -1636,14 +1680,7 @@ fn load_manifest_deletion_vectors(
                 "invalid or duplicate live deletion vector".into(),
             ));
         }
-        if sizes
-            .insert(file.file_path.as_str(), descriptor.file_size)
-            .is_some_and(|size| size != descriptor.file_size)
-        {
-            return Err(StorageError::Decode(
-                "manifest entries disagree on Puffin file size".into(),
-            ));
-        }
+        ranges.record(&file.file_path, &descriptor)?;
         let Some((sequence, rows)) = selected_target(descriptor.target, task)? else {
             continue;
         };
@@ -1655,12 +1692,13 @@ fn load_manifest_deletion_vectors(
             ));
         }
     }
+    ranges.validate()?;
     // Historical local fixtures predate range descriptors. Only an
     // unambiguous, descriptor-free single-vector container can use this path.
     let mut legacy_targets = BTreeSet::new();
     for (path, task) in legacy {
         let delete_sequence = task.sequence_number;
-        if sizes.contains_key(path) {
+        if ranges.sizes.contains_key(path) {
             return Err(StorageError::Decode(
                 "mixed legacy and selected Puffin entries".into(),
             ));
@@ -2350,6 +2388,39 @@ mod scoped_v3_delete_tests {
         )
         .unwrap();
         assert!(loaded.deletion_vectors.is_empty());
+    }
+
+    #[test]
+    fn pruned_vector_descriptors_must_be_disjoint_and_framed() {
+        let mut plan = plan(vector());
+        let other = format!("{ROOT}/other.parquet");
+        let target = plan.scoped_v3_data.as_ref().unwrap()[DATA].clone();
+        plan.scoped_v3_data
+            .as_mut()
+            .unwrap()
+            .insert(other.clone(), target);
+        let mut sibling = vector();
+        sibling.entry.data_file.referenced_data_file = Some(other);
+        plan.delete_tasks.push(sibling);
+        for (offset, length, valid) in [
+            (4, 32, false),
+            (35, 32, false),
+            (36, 1, false),
+            (36, 32, true),
+        ] {
+            plan.delete_tasks[1].entry.data_file.content_offset = Some(offset);
+            plan.delete_tasks[1].entry.data_file.content_size_in_bytes = Some(length);
+            for _ in 0..2 {
+                let result = load_manifest_deletion_vectors(
+                    &plan,
+                    |_| panic!("opened pruned object"),
+                    &mut crate::parquet::LoadedDeletes::default(),
+                    false,
+                );
+                assert_eq!(result.is_ok(), valid, "{offset} {length}: {result:?}");
+                plan.delete_tasks.reverse();
+            }
+        }
     }
 
     #[test]
@@ -3385,6 +3456,8 @@ mod tests {
             (Some(2), true, 0, 0, None),
             (Some(3), true, 0, 0, None),
             (None, true, 0, 0, None),
+            (Some(1), false, 1, 0, Some(0)),
+            (Some(2), true, 1, 0, Some(0)),
             (Some(3), true, 1, 9, Some(9)),
             (Some(1), false, 1, 9, None),
         ] {
@@ -3439,6 +3512,26 @@ mod tests {
                 &std::fs::read(dir.path().join("mn-list.avro")).unwrap(),
             )
             .unwrap();
+            if status == 1 {
+                // The manifest-list writer substitutes zero for None, so
+                // exercise a missing field at the Avro admission boundary.
+                list[0].sequence_number = None;
+                let spec = crate::catalog::metadata::PartitionSpec {
+                    spec_id: 0,
+                    fields: Vec::new(),
+                };
+                for scoped in [false, true] {
+                    let profile = crate::manifest::ManifestReadProfile::new(
+                        crate::catalog::metadata::FormatVersion::V3,
+                        scoped,
+                    );
+                    assert_eq!(
+                        profile.entries(&bytes, &list[0], &spec).is_ok(),
+                        !has_sequence,
+                        "missing source in header {version:?}, scoped={scoped}"
+                    );
+                }
+            }
             list[0].sequence_number = Some(manifest_seq);
             list[0].min_sequence_number = Some(0);
             list[0].manifest_length = bytes.len() as i64;

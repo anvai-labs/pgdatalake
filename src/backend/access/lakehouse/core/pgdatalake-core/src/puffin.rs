@@ -21,8 +21,8 @@ use serde::Deserialize;
 const MAGIC: &[u8; 4] = b"PFA1";
 const DV_MAGIC: [u8; 4] = [0xd1, 0xd3, 0x39, 0x64];
 const MAX_FOOTER_PAYLOAD_BYTES: u64 = 4 * 1024 * 1024;
-const MAX_DV_BLOB_BYTES: u64 = 16 * 1024 * 1024;
-const MIN_DV_BLOB_BYTES: u64 = 20; // length, magic, bitmap count, CRC
+pub(crate) const MAX_DV_BLOB_BYTES: u64 = 16 * 1024 * 1024;
+pub(crate) const MIN_DV_BLOB_BYTES: u64 = 20; // length, magic, bitmap count, CRC
 
 fn crc32(bytes: &[u8]) -> u32 {
     let mut crc = flate2::Crc::new();

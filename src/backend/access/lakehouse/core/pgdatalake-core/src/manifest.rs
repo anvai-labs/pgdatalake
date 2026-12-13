@@ -427,6 +427,9 @@ fn parse_manifest_impl(
     };
     // Scoped v3 needs exact tuples to validate deletion-vector references.
     let allow_opaque = !v3 || context.as_ref().is_some_and(|ctx| !ctx.scoped);
+    let list_sequence = context
+        .as_ref()
+        .and_then(|ctx| ctx.list_entry.sequence_number);
     let added_snapshot = match context {
         Some(ctx) if version != AvroManifestVersion::V1 => Some(ctx.list_entry.added_snapshot_id),
         // Scoped V1 manifests require explicit snapshot IDs. Preserve the
@@ -443,14 +446,20 @@ fn parse_manifest_impl(
     for value in reader {
         let v = value.map_err(|e| StorageError::Decode(format!("manifest entry: {e}")))?;
         let entry = manifest_entry_from_value(&v, added_snapshot, partition_mapping)?;
-        if v3
-            && !v1_layout
-            && entry.status == ManifestEntryStatus::Existing
-            && entry.sequence_number.is_none()
-        {
-            return Err(StorageError::Decode(
-                "existing manifest entry has no data sequence number".into(),
-            ));
+        if v3 && !v1_layout && entry.sequence_number.is_none() {
+            match entry.status {
+                ManifestEntryStatus::Existing => {
+                    return Err(StorageError::Decode(
+                        "existing manifest entry has no data sequence number".into(),
+                    ))
+                }
+                ManifestEntryStatus::Added if list_sequence.is_none() => {
+                    return Err(StorageError::Decode(
+                        "added manifest entry has no data sequence number to inherit".into(),
+                    ))
+                }
+                _ => {}
+            }
         }
         out.push(entry);
     }

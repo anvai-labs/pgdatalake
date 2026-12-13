@@ -47,6 +47,12 @@ Check named targets against the live inventory even when a predicate
 excludes the target. Missing targets, differing spec IDs and contradictory
 ID-bound partition values fail the scan. An omitted opaque field cannot
 establish a conflict. Scoped v3 still requires the complete tuple.
+Where a vector exists, require unique live data paths across the entire
+snapshot, including files with no vector. Validate every live descriptor's
+supported frame length, container size and disjoint byte ranges before
+opening any container, including stale and pruned targets. Adjacent ranges
+are valid. These checks use manifest metadata alone. Footer and checksum
+validation still require reading the selected object.
 Limit the historical copy-on-write path mask to actual data files. An
 Iceberg DELETED entry for one blob leaves an EXISTING sibling live at the
 same object path. Resolve visibility at the manifest entry before opening
@@ -80,7 +86,9 @@ file, check path uniqueness across selected and pruned data before
 applying its rows. Both v3 readers require nonnegative data sequences.
 An added entry may inherit from its manifest. An existing v2/v3 entry
 must carry its own sequence. Inherited v1 data uses sequence zero.
-A zero manifest sequence alone cannot establish that exception.
+A zero manifest sequence alone cannot establish that exception. An ADDED
+entry with no data sequence needs a nonnegative manifest sequence to
+inherit, unless the entry has the v1 layout. Absence differs from zero.
 For existing entries check both the Avro header (v1 or missing) and
 the absence of a sequence column before accepting the v1 default.
 A present column with a null value is not an absent column. Reject a
