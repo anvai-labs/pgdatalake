@@ -376,14 +376,27 @@ fn parse_manifest_impl(
         table_version,
     )?;
     let file_schema = validate_manifest_schema(reader.writer_schema())?;
+    // A zero manifest sequence is not evidence of a v1 writer. Check the
+    // header and writer schema before decoding erases absent vs null.
+    let v1_layout = matches!(
+        version,
+        AvroManifestVersion::V1 | AvroManifestVersion::Unspecified
+    ) && matches!(reader.writer_schema(), AvroSchema::Record(top)
+        if !top.fields.iter().any(|field| field.name == "sequence_number"));
+    if let Some(ctx) = &context {
+        if version == AvroManifestVersion::V1 && ctx.list_entry.sequence_number.unwrap_or(0) != 0 {
+            let message = "nonzero sequence for v1 manifest".into();
+            if ctx.replacement {
+                return Err(StorageError::Conflict(message));
+            }
+            if table_version == Some(FormatVersion::V3) {
+                return Err(StorageError::Decode(message));
+            }
+        }
+    }
     if let Some(ctx) = context.as_ref().filter(|ctx| ctx.replacement) {
         let manifest = ctx.list_entry;
         let spec_id = manifest.partition_spec_id;
-        if version == AvroManifestVersion::V1 && manifest.sequence_number.unwrap_or(0) != 0 {
-            return Err(StorageError::Conflict(
-                "nonzero sequence for v1 manifest".into(),
-            ));
-        }
         check_data_content(file_schema, version)?;
         let declared_v2 = version == AvroManifestVersion::V2;
         let data = metadata
@@ -429,11 +442,17 @@ fn parse_manifest_impl(
     let mut out = Vec::new();
     for value in reader {
         let v = value.map_err(|e| StorageError::Decode(format!("manifest entry: {e}")))?;
-        out.push(manifest_entry_from_value(
-            &v,
-            added_snapshot,
-            partition_mapping,
-        )?);
+        let entry = manifest_entry_from_value(&v, added_snapshot, partition_mapping)?;
+        if v3
+            && !v1_layout
+            && entry.status == ManifestEntryStatus::Existing
+            && entry.sequence_number.is_none()
+        {
+            return Err(StorageError::Decode(
+                "existing manifest entry has no data sequence number".into(),
+            ));
+        }
+        out.push(entry);
     }
     Ok((out, partition_fields.is_some()))
 }
@@ -1365,8 +1384,14 @@ mod tests {
             matches!(err, StorageError::Decode(_)),
             "null snapshot_id with no added-snapshot-id metadata must be a loud decode error: {err}"
         );
+        // Isolate the missing snapshot ID from the v1 sequence check.
+        let v1_list_entry = ManifestListEntry {
+            sequence_number: Some(0),
+            min_sequence_number: Some(0),
+            ..list_entry
+        };
         let err = ManifestReadProfile::new(FormatVersion::V3, true)
-            .entries(&avro_bytes, &list_entry, &partition_spec)
+            .entries(&avro_bytes, &v1_list_entry, &partition_spec)
             .unwrap_err();
         assert!(
             matches!(err, StorageError::Decode(message) if message.contains("snapshot_id is null"))

@@ -80,6 +80,12 @@ file, check path uniqueness across selected and pruned data before
 applying its rows. Both v3 readers require nonnegative data sequences.
 An added entry may inherit from its manifest. An existing v2/v3 entry
 must carry its own sequence. Inherited v1 data uses sequence zero.
+A zero manifest sequence alone cannot establish that exception.
+For existing entries check both the Avro header (v1 or missing) and
+the absence of a sequence column before accepting the v1 default.
+A present column with a null value is not an absent column. Reject a
+nonzero list sequence on a declared v1 manifest, including added entries. See
+[Iceberg sequence number inheritance](https://iceberg.apache.org/spec/#sequence-number-inheritance).
 The Trino regression remaps the original v3 Avro schema including
 the referenced file, preserving the selection coordinates. The shared-file
 fixture must retain both occurrences of score 10 for equality and membership

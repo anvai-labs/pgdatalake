@@ -3240,6 +3240,98 @@ mod tests {
     }
 
     #[test]
+    fn data_sequence_inheritance_respects_manifest_version() {
+        use serde_json::json;
+        // A null in a real sequence column is different from a v1 omission.
+        for (version, has_sequence, status, manifest_seq, expected) in [
+            (Some(1), false, 0, 0, Some(0)),
+            (None, false, 0, 0, Some(0)),
+            (Some(2), true, 0, 0, None),
+            (Some(3), true, 0, 0, None),
+            (None, true, 0, 0, None),
+            (Some(3), true, 1, 9, Some(9)),
+            (Some(1), false, 1, 9, None),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = format!("file://{}", dir.path().display());
+            let mut avro = json!({"type":"record","name":"entry","fields":[
+                {"name":"status","type":"int"},{"name":"snapshot_id","type":"long"},
+                {"name":"data_file","type":{"type":"record","name":"file","fields":[
+                    {"name":"file_path","type":"string"},{"name":"file_format","type":"string"},
+                    {"name":"record_count","type":"long"},{"name":"file_size_in_bytes","type":"long"}
+                ]}}
+            ]});
+            let mut file = vec![
+                (
+                    "file_path".into(),
+                    Value::String(format!("{root}/data.parquet")),
+                ),
+                ("file_format".into(), Value::String("PARQUET".into())),
+                ("record_count".into(), Value::Long(10)),
+                ("file_size_in_bytes".into(), Value::Long(512)),
+            ];
+            if has_sequence {
+                avro["fields"][2]["type"]["fields"]
+                    .as_array_mut()
+                    .unwrap()
+                    .push(json!({"name":"content","type":"int"}));
+                file.push(("content".into(), Value::Int(0)));
+                avro["fields"]
+                    .as_array_mut()
+                    .unwrap()
+                    .push(json!({"name":"sequence_number","type":["null","long"]}));
+            }
+            let schema = AvroSchema::parse(&avro).unwrap();
+            let mut entry = Record::new(&schema).unwrap();
+            entry.put("status", Value::Int(status));
+            entry.put("snapshot_id", Value::Long(42));
+            entry.put("data_file", Value::Record(file));
+            if has_sequence {
+                entry.put("sequence_number", Value::Union(0, Box::new(Value::Null)));
+            }
+            let mut writer = Writer::new(&schema, Vec::new());
+            if let Some(version) = version {
+                writer
+                    .add_user_metadata("format-version".into(), version.to_string())
+                    .unwrap();
+            }
+            writer.append(entry).unwrap();
+            let bytes = writer.into_inner().unwrap();
+            std::fs::write(dir.path().join("data.avro"), &bytes).unwrap();
+            build_manifest_list(dir.path(), &[("data.avro", 0, 1, 0)]).unwrap();
+            let mut list = crate::manifest::parse_manifest_list(
+                &std::fs::read(dir.path().join("mn-list.avro")).unwrap(),
+            )
+            .unwrap();
+            list[0].sequence_number = Some(manifest_seq);
+            list[0].min_sequence_number = Some(0);
+            list[0].manifest_length = bytes.len() as i64;
+            std::fs::write(
+                dir.path().join("sequence-list.avro"),
+                crate::snapshot_write::build_manifest_list_bytes(&list).unwrap(),
+            )
+            .unwrap();
+            let md: TableMetadata = serde_json::from_value(json!({
+                "format-version":3, "table-uuid":"9c12d441-03fe-11ed-8122-d358e75d12eb",
+                "location":root, "schemas":[{"type":"struct","schema-id":0,"fields":[]}],
+                "current-schema-id":0, "current-snapshot-id":42,
+                "snapshots":[{"snapshot-id":42, "timestamp-ms":1_712_345_678_000_i64,
+                    "manifest-list":format!("{root}/sequence-list.avro"), "summary":{"operation":"append"}}]
+            }))
+            .unwrap();
+            let actual = match plan_scan(&md, None, None, None) {
+                Ok(plan) => Some(plan.tasks[0].sequence_number),
+                Err(StorageError::Decode(_)) => None,
+                Err(error) => panic!("unexpected planning error: {error}"),
+            };
+            assert_eq!(
+                actual, expected,
+                "header {version:?}, status {status}, sequence {manifest_seq}"
+            );
+        }
+    }
+
+    #[test]
     fn deleted_puffin_entry_keeps_live_sibling_in_the_same_container() {
         let dir = tempfile::tempdir().unwrap();
         let schema = AvroSchema::parse_str(
