@@ -1,2 +1,4 @@
 .pgdatalake-build/
 lakehouse--1.0-fdw--1.1-fdw.sql
+lakehouse--1.1-fdw--1.2-fdw.sql
+lakehouse--1.2-fdw--1.3-fdw.sql

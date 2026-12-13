@@ -13,6 +13,10 @@
 use std::ffi::{c_char, CStr, CString};
 
 mod managed_read;
+mod rewrite;
+#[cfg(test)]
+mod rewrite_tests;
+pub use rewrite::*;
 #[cfg(test)]
 mod managed_read_tests;
 #[cfg(test)]
@@ -2103,6 +2107,7 @@ pub struct WriteSession {
     /// A child can trigger a destructive flush of its parent's last group.
     /// Keep that owner's liability until the owner itself rolls back.
     failed_flush_rows: Option<usize>,
+    repair: Option<rewrite::Prepared>,
     file_seq: usize,
     publishing: bool,
     /// snapshot id of the LAST successful commit (P4 ledger)
@@ -2278,10 +2283,11 @@ pub unsafe extern "C" fn pg_datalake_write_new(
             ty,
         })
         .collect();
-    let writer = match crate::writer::emission::Emission::new(columns.clone()) {
+    let mut writer = match crate::writer::emission::Emission::new(columns.clone()) {
         Ok(w) => w,
         Err(e) => return fail(format!("lakehouse write open: {e}"), err_buf, err_len),
     };
+    writer.required_ids.clone_from(&state.required_ids);
     let io = match crate::storage::StorageIo::open(
         &crate::storage::parse_location(&state.location)
             .unwrap_or_else(|_| crate::storage::parse_location("file:///nonexistent").unwrap()),
@@ -2307,6 +2313,7 @@ pub unsafe extern "C" fn pg_datalake_write_new(
         flushed_subids: Vec::new(),
         buffer_subid: 0,
         failed_flush_rows: None,
+        repair: None,
         file_seq: 0,
         publishing: false,
         last_snapshot_id: 0,

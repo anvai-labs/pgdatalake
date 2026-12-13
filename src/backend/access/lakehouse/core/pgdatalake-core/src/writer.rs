@@ -599,15 +599,20 @@ impl BatchWriter {
 
     fn take_batch(
         &mut self,
+        required_ids: &std::collections::BTreeSet<i64>,
     ) -> Result<(arrow::record_batch::RecordBatch, ColumnStats), StorageError> {
         let mut fields = Vec::with_capacity(self.columns.len());
         for c in &self.columns {
-            let mut f = Field::new(&c.name, arrow_type(&c.ty)?, true);
+            let required = c.field_id.is_some_and(|id| required_ids.contains(&id));
+            let mut f = Field::new(&c.name, arrow_type(&c.ty)?, !required);
             if let Some(id) = c.field_id {
                 f = f.with_metadata(std::collections::HashMap::from([(
                     "PARQUET:field_id".to_string(),
                     id.to_string(),
                 )]));
+            }
+            if c.ty == IcebergType::Uuid {
+                f = f.with_extension_type(arrow_schema::extension::Uuid);
             }
             fields.push(f);
         }
@@ -656,7 +661,7 @@ impl BatchWriter {
     /// `column_sizes` from the parquet footer (compressed bytes per
     /// column chunk, summed over row groups).
     pub fn flush_bytes_with_stats(&mut self) -> Result<(Vec<u8>, ColumnStats), StorageError> {
-        let (batch, mut stats) = self.take_batch()?;
+        let (batch, mut stats) = self.take_batch(&std::collections::BTreeSet::new())?;
         let schema = batch.schema();
         let mut out = Vec::with_capacity(64 * 1024);
         {
@@ -1225,6 +1230,13 @@ mod tests {
         .unwrap();
         let wf = w.write_file(&io, "t/data", 0).unwrap();
 
+        let bytes = bytes::Bytes::from(io.get_bytes(&wf.key).unwrap());
+        let reader =
+            parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder::try_new(bytes).unwrap();
+        assert_eq!(
+            reader.parquet_schema().column(7).logical_type_ref(),
+            Some(&parquet::basic::LogicalType::Uuid)
+        );
         let mut rows = crate::parquet::ParquetRows::open(
             &io,
             &wf.key,

@@ -182,6 +182,38 @@ fn field_schema(schema: &AvroSchema, name: &str) -> Option<AvroSchema> {
         })
 }
 
+/// All table writers currently admit only unpartitioned v2 data.
+/// Standalone fixture encoders have no table definition to advertise.
+#[derive(Clone, Copy)]
+struct ManifestHeader<'a> {
+    schema: &'a crate::catalog::metadata::Schema,
+    spec_id: i32,
+}
+
+fn manifest_writer<'a>(
+    avro: &'a AvroSchema,
+    header: Option<ManifestHeader<'_>>,
+) -> Result<Writer<'a, Vec<u8>>, StorageError> {
+    let mut writer = Writer::new(avro, Vec::new());
+    if let Some(header) = header {
+        let schema = serde_json::to_string(header.schema)
+            .map_err(|e| StorageError::Config(e.to_string()))?;
+        for (key, value) in [
+            ("schema", schema),
+            ("schema-id", header.schema.schema_id.to_string()),
+            ("partition-spec", "[]".into()),
+            ("partition-spec-id", header.spec_id.to_string()),
+            ("format-version", "2".into()),
+            ("content", "data".into()),
+        ] {
+            writer
+                .add_user_metadata(key.into(), value)
+                .map_err(|e| StorageError::Config(e.to_string()))?;
+        }
+    }
+    Ok(writer)
+}
+
 /// Serialize one manifest: ADDED entries for `files` plus DELETED entries
 /// for `deleted` (v2 shape, unpartitioned).
 pub fn build_manifest_bytes(
@@ -190,6 +222,16 @@ pub fn build_manifest_bytes(
     snapshot_id: i64,
     sequence: i64,
 ) -> Result<Vec<u8>, StorageError> {
+    build_manifest_bytes_with_header(files, deleted, snapshot_id, sequence, None)
+}
+
+fn build_manifest_bytes_with_header(
+    files: &[NewDataFile],
+    deleted: &[DeletedDataFile],
+    snapshot_id: i64,
+    sequence: i64,
+    header: Option<ManifestHeader<'_>>,
+) -> Result<Vec<u8>, StorageError> {
     let schema = AvroSchema::parse_str(MANIFEST_ENTRY_WRITE_SCHEMA_V2)
         .map_err(|e| StorageError::Config(format!("manifest write schema: {e}")))?;
     let col_sizes = field_schema(&schema, "column_sizes")
@@ -197,7 +239,7 @@ pub fn build_manifest_bytes(
     let lower = field_schema(&schema, "lower_bounds")
         .ok_or_else(|| StorageError::Config("manifest write schema: no lower_bounds".into()))?;
 
-    let mut writer = Writer::new(&schema, Vec::new());
+    let mut writer = manifest_writer(&schema, header)?;
     for f in files {
         let data_file = V::Record(vec![
             ("content".into(), V::Int(DataContent::Data as i32)),
@@ -312,6 +354,13 @@ pub fn build_manifest_bytes(
 pub fn build_manifest_bytes_entries(
     entries: &[crate::manifest::ManifestEntry],
 ) -> Result<Vec<u8>, StorageError> {
+    build_manifest_bytes_entries_with_header(entries, None)
+}
+
+fn build_manifest_bytes_entries_with_header(
+    entries: &[crate::manifest::ManifestEntry],
+    header: Option<ManifestHeader<'_>>,
+) -> Result<Vec<u8>, StorageError> {
     let schema = AvroSchema::parse_str(MANIFEST_ENTRY_WRITE_SCHEMA_V2)
         .map_err(|e| StorageError::Config(format!("manifest write schema: {e}")))?;
     let col_sizes = field_schema(&schema, "column_sizes")
@@ -319,7 +368,7 @@ pub fn build_manifest_bytes_entries(
     let lower = field_schema(&schema, "lower_bounds")
         .ok_or_else(|| StorageError::Config("manifest write schema: no lower_bounds".into()))?;
 
-    let mut writer = Writer::new(&schema, Vec::new());
+    let mut writer = manifest_writer(&schema, header)?;
     for e in entries {
         let df = &e.data_file;
         if df.partition.as_ref().is_some_and(|p| match p {
@@ -459,6 +508,23 @@ fn materialize_sequences(e: &mut crate::manifest::ManifestEntry, sequence: Optio
     }
 }
 
+/// Original v1 counts may be unknown. A v2 list must report exact counts
+/// for an untouched manifest, including any tombstones it still carries.
+fn manifest_counts(
+    entries: &[crate::manifest::ManifestEntry],
+) -> Result<[(i64, i64); 3], StorageError> {
+    let mut counts = [(0_i64, 0_i64); 3];
+    for entry in entries {
+        let (files, rows) = &mut counts[entry.status as usize];
+        *files += 1;
+        *rows = rows
+            .checked_add(entry.data_file.record_count)
+            .filter(|_| entry.data_file.record_count >= 0 && *files <= i64::from(i32::MAX))
+            .ok_or_else(|| StorageError::Config("invalid retained manifest counts".into()))?;
+    }
+    Ok(counts)
+}
+
 /// Old tombstones belong to their original snapshot. Only live entries can
 /// become EXISTING or be newly deleted. The standalone transformer lacks
 /// commit context, so only the snapshot writer stamps the deletion ID.
@@ -593,23 +659,34 @@ pub fn write_snapshot(
     new_files: &[NewDataFile],
     params: SnapshotParams,
 ) -> Result<WrittenSnapshot, StorageError> {
-    write_snapshot_impl(io, location, new_files, params, None)
+    write_snapshot_impl(io, location, new_files, params, None, None)
 }
 
-pub(crate) fn write_bounded_snapshot(
+pub(crate) fn write_table_snapshot(
     io: &StorageIo,
     location: &str,
     new_files: &[NewDataFile],
     params: SnapshotParams,
-    manifest_list_max_bytes: u64,
+    base: &crate::catalog::metadata::TableMetadata,
+    limit: Option<u64>,
 ) -> Result<WrittenSnapshot, StorageError> {
-    write_snapshot_impl(
-        io,
-        location,
-        new_files,
-        params,
-        Some(manifest_list_max_bytes),
-    )
+    let schema = base
+        .current_schema()
+        .ok_or_else(|| StorageError::Config("missing writer schema".into()))?;
+    if params.schema_id != Some(schema.schema_id)
+        || base
+            .partition_spec(params.partition_spec_id)
+            .is_some_and(|s| !s.fields.is_empty())
+    {
+        return Err(StorageError::Conflict(
+            "writer schema or partition spec changed".into(),
+        ));
+    }
+    let header = ManifestHeader {
+        schema,
+        spec_id: params.partition_spec_id,
+    };
+    write_snapshot_impl(io, location, new_files, params, limit, Some(header))
 }
 
 fn write_snapshot_impl(
@@ -618,6 +695,7 @@ fn write_snapshot_impl(
     new_files: &[NewDataFile],
     params: SnapshotParams,
     manifest_list_max_bytes: Option<u64>,
+    header: Option<ManifestHeader<'_>>,
 ) -> Result<WrittenSnapshot, StorageError> {
     use crate::catalog::metadata::{FormatVersion, PartitionSpec};
     use crate::manifest::{ManifestEntryStatus as Status, ManifestReadProfile};
@@ -673,7 +751,7 @@ fn write_snapshot_impl(
         let loc_prefix = format!("{loc}/");
         let del_paths: Vec<String> = deleted_files.iter().map(|d| d.file_path.clone()).collect();
         let mut rewritten = Vec::with_capacity(carried.len());
-        for mle in carried {
+        for mut mle in carried {
             let rel = mle.manifest_path.strip_prefix(&loc_prefix).ok_or_else(|| {
                 StorageError::Config(format!(
                     "overwrite commit: carried manifest {} is outside the table location",
@@ -689,16 +767,29 @@ fn write_snapshot_impl(
                     fields: Vec::new(),
                 },
             )?;
+            let [existing, added, deleted] = manifest_counts(&entries)?;
             for e in &mut entries {
                 materialize_sequences(e, mle.sequence_number);
             }
             let deleted_count =
                 mark_manifest_deletions(&mut entries, &del_paths, Some(snapshot_id));
             if deleted_count == 0 {
+                mle.existing_files_count = Some(existing.0);
+                mle.existing_rows_count = Some(existing.1);
+                mle.added_files_count = Some(added.0);
+                mle.added_rows_count = Some(added.1);
+                mle.deleted_files_count = Some(deleted.0);
+                mle.deleted_rows_count = Some(deleted.1);
                 rewritten.push(mle);
                 continue;
             }
-            let new_bytes = build_manifest_bytes_entries(&entries)?;
+            let new_bytes = build_manifest_bytes_entries_with_header(
+                &entries,
+                header.map(|h| ManifestHeader {
+                    spec_id: mle.partition_spec_id,
+                    ..h
+                }),
+            )?;
             rewritten_manifests += 1;
             let live_count = entries.len() - deleted_count;
             let mut live_rows = 0;
@@ -742,7 +833,8 @@ fn write_snapshot_impl(
     let new_manifest = if new_files.is_empty() {
         None
     } else {
-        let manifest_bytes = build_manifest_bytes(new_files, &[], snapshot_id, sequence)?;
+        let manifest_bytes =
+            build_manifest_bytes_with_header(new_files, &[], snapshot_id, sequence, header)?;
         let manifest_key = keyed(format!(
             "metadata/{}-{}-m0.avro",
             snapshot_id,
@@ -857,6 +949,7 @@ mod tests {
             last_sequence_number: Some(3),
             schemas: vec![Schema {
                 struct_type: IcebergTypeMarker::Struct,
+                identifier_field_ids: Vec::new(),
                 schema_id: 0,
                 fields: vec![crate::catalog::metadata::Field {
                     id: 1,
@@ -865,6 +958,7 @@ mod tests {
                     r#type: IcebergType::Long,
                     doc: None,
                     initial_default: None,
+                    write_default: None,
                 }],
             }],
             current_schema_id: 0,
@@ -1086,6 +1180,7 @@ mod carry_tests {
             last_sequence_number: Some(0),
             schemas: vec![Schema {
                 struct_type: IcebergTypeMarker::Struct,
+                identifier_field_ids: Vec::new(),
                 schema_id: 0,
                 fields: vec![crate::catalog::metadata::Field {
                     id: 1,
@@ -1094,6 +1189,7 @@ mod carry_tests {
                     r#type: IcebergType::Long,
                     doc: None,
                     initial_default: None,
+                    write_default: None,
                 }],
             }],
             current_schema_id: 0,
@@ -1357,6 +1453,33 @@ mod carry_tests {
                 assert_eq!(entry.file_sequence_number, Some(0));
             }
         }
+    }
+
+    #[test]
+    fn retained_manifest_counts_include_old_tombstones_and_original_status() {
+        use crate::manifest::ManifestEntryStatus::{Added, Deleted, Existing};
+        let bytes = build_manifest_bytes(
+            &[NewDataFile {
+                file_path: "file://w/t/data/retained.parquet".into(),
+                record_count: 7,
+                file_size_in_bytes: 100,
+                ..Default::default()
+            }],
+            &[],
+            42,
+            1,
+        )
+        .unwrap();
+        let entries = crate::manifest::parse_manifest(&bytes).unwrap();
+        let mixed = [Added, Added, Deleted, Existing].map(|status| {
+            let mut e = entries[0].clone();
+            e.status = status;
+            e
+        });
+        assert_eq!(manifest_counts(&mixed).unwrap(), [(1, 7), (2, 14), (1, 7)]);
+        let mut invalid = mixed;
+        invalid[1].data_file.record_count = i64::MAX;
+        assert!(manifest_counts(&invalid).is_err());
     }
 
     /// COW overwrite (M2 slice 28): snapshot B DELETES A's data file and

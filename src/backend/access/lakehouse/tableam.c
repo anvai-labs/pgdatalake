@@ -3508,7 +3508,7 @@ void
 lakehouse_configure_writer(LakehouseWriteEntry *entry, bool publishing)
 {
 	char		errbuf[1024] = {0};
-	char	   *policy = lakehouse_write_policy_json(entry->relid, false, publishing);
+	char	   *policy = lakehouse_write_policy_json(entry->relid, false, publishing, 0);
 
 	if (!pg_datalake_write_set_policy(entry->ws, policy, lakehouse_read_interrupted, errbuf, sizeof(errbuf)))
 	{
@@ -5681,6 +5681,14 @@ lakehouse_ledger_exec(Relation rel, const char *sql, bool read_only, bool legacy
 int
 lakehouse_internal_exec(const char *table, const char *sql, bool read_only)
 {
+	return lakehouse_internal_exec_count(table, sql, read_only, NULL);
+}
+
+/* Return the statement cardinality before SPI_finish restores outer SPI state. */
+int
+lakehouse_internal_exec_count(const char *table, const char *sql, bool read_only,
+							  uint64 *processed)
+{
 	Oid			save_userid;
 	int			save_sec_context;
 	volatile int ret_v = -1;
@@ -5703,6 +5711,8 @@ lakehouse_internal_exec(const char *table, const char *sql, bool read_only)
 							table)));
 		ret_v = SPI_execute_snapshot(plan, NULL, NULL, snap, InvalidSnapshot,
 									 read_only, true, 0);
+		if (processed != NULL)
+			*processed = SPI_processed;
 		SPI_finish();
 	}
 	PG_FINALLY();
@@ -6268,12 +6278,12 @@ lakehouse_relation_vacuum(Relation rel, const VacuumParams *params,
 {
 	/*
 	 * autovacuum skips zero-page relations; a manual VACUUM is a no-op
-	 * pointer to the real maintenance path (doc 08, lakehouse.optimize M4)
+	 * pointer to explicit file maintenance (doc 08 section 2)
 	 */
 	ereport(NOTICE,
 			(errmsg("lakehouse: VACUUM is not applicable to managed tables"),
-			 errdetail("Physical reorganization is lakehouse.optimize's job "
-					   "(M4; doc 08 §2).")));
+			 errhint("Use lakehouse.data_files to find the published snapshot, "
+					 "then preview lakehouse.rewrite_data_files with that snapshot.")));
 }
 
 /* ---------------- index callbacks ---------------- */

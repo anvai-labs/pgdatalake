@@ -212,3 +212,17 @@ A bound scan and its COUNT path must also check an existing transaction
 capture fence at admission, even if rollback discarded the entire writer.
 Reads only consult that record. Opening a read never creates write state.
 Reject a changed binding with 55000 before fetching any remote object.
+
+### Interoperable v2 files · 2026-12-13 UTC
+
+Preserve the [Iceberg Parquet UUID annotation](https://iceberg.apache.org/spec/#parquet)
+through the canonical Arrow UUID extension on the 16-byte field. Keep
+its Iceberg field ID. A reader without table metadata can then distinguish
+UUIDs from generic binary values.
+
+The table commit paths supply the current schema and unpartitioned spec
+ID to the shared [v2 manifest serializer](https://iceberg.apache.org/spec/#manifest-file-format).
+For both added and rewritten data manifests, record schema, schema-id,
+the empty partition-spec array, partition-spec-id, format-version 2 and
+content data. A rewritten manifest retains its own spec ID. Standalone
+encoders for fixtures lacking a table definition do not synthesize one.

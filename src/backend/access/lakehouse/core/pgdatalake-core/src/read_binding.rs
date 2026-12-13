@@ -913,10 +913,10 @@ impl BoundReadObservation {
                 Some(schema),
                 Some(&self.s3),
                 predicate,
-                Some(crate::scan::SnapshotScope {
+                crate::scan::SnapshotScope::Bound {
                     root: &self.root,
                     manifest_sha256: recorded.and_then(|(_, hash)| hash),
-                }),
+                },
                 &authority,
             ),
         }

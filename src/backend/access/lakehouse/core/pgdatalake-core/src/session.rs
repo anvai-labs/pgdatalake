@@ -72,6 +72,7 @@ pub struct TableWriteState {
     pub partition_spec_id: i32,
     pub s3: S3Options,
     pub field_ids: std::collections::BTreeMap<String, i64>,
+    pub required_ids: std::collections::BTreeSet<i64>,
 }
 
 impl TableWriteState {
@@ -104,6 +105,22 @@ pub struct MarkedCommit<'a> {
     pub retries: u32,
     pub marker: Option<&'a crate::catalog::publication::LegacyMarker>,
 }
+
+/// Only the dedicated maintenance path can request a replace summary.
+#[derive(Clone, Copy)]
+pub(crate) enum CommitIntent<'a> {
+    Write(MarkedCommit<'a>),
+    Replace {
+        base: &'a crate::catalog::metadata::TableMetadata,
+        operation: &'a str,
+        input_bytes: i64,
+        output_digest: &'a str,
+    },
+}
+
+pub(crate) const REWRITE_LIST: &str = "pgdatalake.rewrite-manifest-list-sha256";
+pub(crate) const REWRITE_OUTPUTS: &str = "pgdatalake.rewrite-outputs-sha256";
+pub(crate) const REWRITE_KEY: &str = "pgdatalake.rewrite-id";
 
 /// How a marked append ended (spec 15 §4.3.1). `AlreadyCommitted` and
 /// `Overlap` are only produced when a marker was supplied.
@@ -248,6 +265,12 @@ impl CatalogClient {
             partition_spec_id: md.default_partition_spec_id.unwrap_or(0),
             s3,
             field_ids,
+            required_ids: schema
+                .fields
+                .iter()
+                .filter(|f| f.required)
+                .map(|f| f.id)
+                .collect(),
         })
     }
 
@@ -265,7 +288,7 @@ impl CatalogClient {
         use crate::catalog::commit::validate_staged_base;
         use crate::catalog::publication::{scoped_manifest_location, scoped_object_location};
         use crate::catalog::rest::RestError;
-        use crate::snapshot_write::{write_bounded_snapshot, SnapshotParams};
+        use crate::snapshot_write::{write_table_snapshot, SnapshotParams};
         use crate::storage::{StorageError, StorageIo};
 
         let (max_bytes, timeout) = manifest_budget;
@@ -346,7 +369,7 @@ impl CatalogClient {
         let location = crate::storage::parse_location(&st.location)?;
         let io = StorageIo::open(&location, Some(&st.s3))?;
         let snapshot_id = ((uuid::Uuid::new_v4().as_u128() >> 64) as i64) & i64::MAX;
-        let written = write_bounded_snapshot(
+        let written = write_table_snapshot(
             &io,
             &st.location,
             new_files,
@@ -362,7 +385,8 @@ impl CatalogClient {
                 carried_manifests,
                 deleted_files: Vec::new(),
             },
-            max_bytes,
+            &base,
+            Some(max_bytes),
         )?;
         let prepared = self
             .rest
@@ -484,11 +508,46 @@ impl CatalogClient {
 
     /// One table load with the metadata.json fallback, as the commit's own
     /// closure resolves it.
-    fn resolve_metadata(
+    pub(crate) fn resolve_metadata(
         &self,
         st: &TableWriteState,
         namespace: &[&str],
         table: &str,
+    ) -> Result<crate::catalog::metadata::TableMetadata, crate::storage::StorageError> {
+        self.resolve_write_view(st, namespace, table, false)
+    }
+
+    // Use the pointer and inline metadata from one catalog observation.
+    // A second load could see a different source than the CAS assertion.
+    fn stored_write_view(
+        st: &TableWriteState,
+        lt: &crate::catalog::types::LoadTableResult,
+    ) -> Result<crate::catalog::metadata::TableMetadata, crate::storage::StorageError> {
+        let (io, key) = crate::scan::open_for(&lt.metadata_location, Some(&st.s3))?;
+        let mut stored = crate::storage::fetch_metadata(&io, &key)?;
+        if let Some(inline) = &lt.metadata {
+            // Lakekeeper can enumerate identical history in different orders.
+            // Keep duplicates so write_head still rejects ambiguous histories.
+            let mut view = inline.clone();
+            stored.snapshots.sort_unstable_by_key(|s| s.snapshot_id);
+            view.snapshots.sort_unstable_by_key(|s| s.snapshot_id);
+            if view != stored {
+                return Err(crate::storage::StorageError::Conflict(
+                    "catalog and stored replacement metadata disagree".into(),
+                ));
+            }
+        }
+        Ok(stored)
+    }
+
+    /// Replacement must verify the immutable object ordinary scans open
+    /// before advancing a local pointer based on inline catalog metadata.
+    pub(crate) fn resolve_write_view(
+        &self,
+        st: &TableWriteState,
+        namespace: &[&str],
+        table: &str,
+        verify_object: bool,
     ) -> Result<crate::catalog::metadata::TableMetadata, crate::storage::StorageError> {
         use crate::catalog::rest::RestError;
         let map = |e: RestError| match e {
@@ -498,11 +557,9 @@ impl CatalogClient {
             other => crate::storage::StorageError::Config(other.to_string()),
         };
         let lt = self.rest.load_table(namespace, table).map_err(map)?;
-        let md = if let Some(m) = lt.metadata {
-            m
-        } else {
-            let (mio, mkey) = crate::scan::open_for(&lt.metadata_location, Some(&st.s3))?;
-            crate::storage::fetch_metadata(&mio, &mkey)?
+        let md = match lt.metadata {
+            Some(inline) if !verify_object => inline,
+            _ => Self::stored_write_view(st, &lt)?,
         };
         // Reconciliation can flip a ledger without entering commit_files.
         // Validate each fresh view before any marker or ancestry lookup.
@@ -526,11 +583,40 @@ impl CatalogClient {
         deleted: &[crate::snapshot_write::DeletedDataFile],
         commit: MarkedCommit<'_>,
     ) -> Result<AppendOutcome, crate::storage::StorageError> {
+        self.commit_files(
+            st,
+            namespace,
+            table,
+            new_files,
+            deleted,
+            CommitIntent::Write(commit),
+        )
+    }
+
+    pub(crate) fn commit_files(
+        &self,
+        st: &TableWriteState,
+        namespace: &[&str],
+        table: &str,
+        new_files: &[crate::snapshot_write::NewDataFile],
+        deleted: &[crate::snapshot_write::DeletedDataFile],
+        intent: CommitIntent<'_>,
+    ) -> Result<AppendOutcome, crate::storage::StorageError> {
         use crate::catalog::commit::{TableRequirement, TableUpdate};
         use crate::catalog::rest::RestError;
         use crate::storage::StorageError;
 
-        let MarkedCommit { retries, marker } = commit;
+        let (retries, marker) = match intent {
+            CommitIntent::Write(c) => (c.retries, c.marker),
+            CommitIntent::Replace { .. } => {
+                if deleted.len() <= new_files.len() || new_files.is_empty() {
+                    return Err(StorageError::Config(
+                        "binpack must reduce the file count".into(),
+                    ));
+                }
+                (0, None)
+            }
+        };
         let loc = crate::storage::parse_location(&st.location)?;
         let io = crate::storage::StorageIo::open(&loc, Some(&st.s3))?;
 
@@ -544,23 +630,26 @@ impl CatalogClient {
                     // the FRESH base is authoritative per attempt; a
                     // table replaced under us has a different uuid and
                     // the requirement fails server-side (never adopted)
-                    // verified current metadata per attempt: in-band when
-                    // the catalog serves it, else fetch the referenced
-                    // metadata file (13-review blocker #2)
                     let md_owned;
-                    let md = if let Some(m) = lt.metadata.as_ref() { m } else {
-                        let (mio, mkey) =
-                            crate::scan::open_for(&lt.metadata_location, Some(&st.s3))
-                                .map_err(|e| {
-                                    RestError::Http(e.to_string())
-                                })?;
-                        md_owned =
-                            crate::storage::fetch_metadata(&mio, &mkey).map_err(|e| {
-                                RestError::Http(e.to_string())
+                    let md = match lt.metadata.as_ref() {
+                        Some(inline) if !matches!(intent, CommitIntent::Replace { .. }) => inline,
+                        _ => {
+                            md_owned = Self::stored_write_view(st, lt).map_err(|e| match e {
+                                StorageError::Conflict(m) => RestError::Conflict(m),
+                                other => RestError::Http(other.to_string()),
                             })?;
-                        &md_owned
+                            &md_owned
+                        }
                     };
                     let parent = st.refreshed_head(md).map_err(|e| RestError::Conflict(e.into()))?;
+                    // Never reinterpret a prepared selection. Even a catalog
+                    // reusing a schema, spec or snapshot ID must not change
+                    // the definition behind it between selection and POST.
+                    if let CommitIntent::Replace { base, .. } = intent {
+                        if md != base {
+                            return Err(RestError::Conflict("replacement base changed".into()));
+                        }
+                    }
                     // spec 15 §4.3.1 rule 3: EVERY attempt inspects the base
                     // its assertion is derived from — the first included. A
                     // lost-reply attempt can land between this publisher's
@@ -615,10 +704,20 @@ impl CatalogClient {
                     // applies the cross-manifest DELETED exclusion, so a
                     // path another writer already removed is absent here)
                     if !deleted.is_empty() {
-                        let plan = crate::scan::plan_scan(md, None, Some(&st.s3), None)
-                            .map_err(|e| {
-                                RestError::Http(e.to_string())
-                            })?;
+                        let plan = if matches!(intent, CommitIntent::Replace { .. }) {
+                            let snapshot = md.current_snapshot().ok_or_else(||
+                                RestError::Conflict("replacement head missing".into()))?;
+                            crate::scan::plan_snapshot(
+                                md, snapshot, md.current_schema(), Some(&st.s3), None,
+                                crate::scan::SnapshotScope::Replacement,
+                                &ReadAuthority::PerOpen,
+                            )
+                        } else {
+                            crate::scan::plan_scan(md, None, Some(&st.s3), None)
+                        }.map_err(|e| match e {
+                            StorageError::Conflict(m) => RestError::Conflict(m),
+                            other => RestError::Http(other.to_string()),
+                        })?;
                         if plan.relies_on_legacy_mask {
                             return Err(RestError::Conflict(
                                 "copy-on-write cannot replace a legacy cross-manifest deletion".into()
@@ -654,7 +753,7 @@ impl CatalogClient {
                         ((ms << 20) | ((u >> 44) as i64 & 0xF_FFFF)) & i64::MAX
                     };
 
-                    let mut written = crate::snapshot_write::write_snapshot(
+                    let mut written = crate::snapshot_write::write_table_snapshot(
                         &io,
                         &st.location,
                         new_files,
@@ -670,10 +769,20 @@ impl CatalogClient {
                             carried_manifests: carried,
                             deleted_files: deleted.to_vec(),
                         },
+                        md, None,
                     )
                     .map_err(|e| RestError::Http(e.to_string()))?;
                     if let Some(marker) = marker {
                         marker.stamp(&mut written.snapshot);
+                    }
+                    if let CommitIntent::Replace {operation, input_bytes, output_digest, ..} = intent {
+                        let summary = &mut written.snapshot.summary;
+                        summary.insert("operation".into(), "replace".into());
+                        summary.insert(REWRITE_KEY.into(), operation.into());
+                        summary.insert(REWRITE_OUTPUTS.into(), output_digest.into());
+                        summary.insert(REWRITE_LIST.into(),
+                            crate::catalog::publication::hex_digest(written.manifest_list_digest));
+                        summary.insert("removed-files-size".into(),input_bytes.to_string());
                     }
                     last_generated_snapshot_id = snapshot_id;
 
@@ -681,13 +790,7 @@ impl CatalogClient {
                         TableUpdate::AddSnapshot {
                             snapshot: written.snapshot.clone(),
                         },
-                        TableUpdate::SetSnapshotRef {
-                            ref_name: "main".into(),
-                            kind: crate::catalog::commit::RefKind::Branch,
-                            snapshot_id,
-                            min_snapshots_to_keep: None,
-                            max_snapshot_age_ms: None,
-                        },
+                        TableUpdate::advance_main(md, snapshot_id),
                     ];
                     let mut requirements = vec![
                         TableRequirement::AssertTableUUID { uuid: st.table_uuid },
@@ -769,10 +872,12 @@ impl CatalogClient {
                 r#type: ty.clone(),
                 doc: None,
                 initial_default: None,
+                write_default: None,
             })
             .collect();
         let schema = Schema {
             struct_type: IcebergTypeMarker::Struct,
+            identifier_field_ids: Vec::new(),
             schema_id: 0,
             fields,
         };
@@ -1045,6 +1150,7 @@ mod tests {
             partition_spec_id: 0,
             s3: S3Options::default(),
             field_ids: std::collections::BTreeMap::new(),
+            required_ids: std::collections::BTreeSet::new(),
         };
         let identity = PublicationIdentity {
             operation_id: uuid::Uuid::from_u128(2),

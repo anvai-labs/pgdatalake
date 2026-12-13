@@ -131,7 +131,7 @@ def query(sql, error=None, db=DATABASE):
 def check(url, requests):
     default = query("SELECT default_version FROM pg_available_extensions WHERE name='lakehouse'")
     fork = not default.endswith("-fdw")
-    prior, version = ("1.43", "1.44") if fork else ("1.1-fdw", "1.2-fdw")
+    prior, version = ("1.43", "1.45") if fork else ("1.1-fdw", "1.3-fdw")
     assert query("CREATE EXTENSION lakehouse; SELECT extversion FROM pg_extension "
                  "WHERE extname='lakehouse'") == version
     query(f"DROP EXTENSION lakehouse; CREATE EXTENSION lakehouse VERSION '{prior}'; "

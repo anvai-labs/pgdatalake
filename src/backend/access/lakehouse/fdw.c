@@ -235,11 +235,12 @@ lakehouse_write_option(const char *key, const char *value, StringInfo policy)
 
 /*
  * Caller holds the relation lock and has checked the access path. Read
- * only table options. The writer resolves Iceberg properties against this
+ * table options and apply a validated rewrite target (zero if omitted)
+ * before resolving properties or clamping groups. The writer uses this
  * same policy at open, so an omitted field must remain absent.
  */
 char *
-lakehouse_write_policy_json(Oid relid, bool foreign_table, bool publishing)
+lakehouse_write_policy_json(Oid relid, bool foreign_table, bool publishing, int64 target_override)
 {
 	StringInfoData policy;
 	List	   *options = NIL;
@@ -271,10 +272,14 @@ lakehouse_write_policy_json(Oid relid, bool foreign_table, bool publishing)
 					 (int64) (publishing ? WRITER_GROUP_KB : writer_group_kb) * 1024,
 					 publishing ? WRITER_GROUP_ROWS : writer_group_rows,
 					 writer_codecs[publishing ? 0 : writer_compression].name);
+	if (target_override > 0)
+		appendStringInfo(&policy, ",\"target_file_size\":" INT64_FORMAT, target_override);
 	foreach(lc, options)
 	{
 		DefElem    *def = lfirst_node(DefElem, lc);
 
+		if (target_override > 0 && strcmp(def->defname, "target_file_size") == 0)
+			continue;
 		lakehouse_write_option(def->defname, defGetString(def), &policy);
 	}
 	appendStringInfoChar(&policy, '}');
@@ -792,6 +797,14 @@ lakehouse_ImportForeignSchema(ImportForeignSchemaStmt *stmt, Oid serverOid)
 void
 ExtractOptions(Oid foreigntableid, Oid checkAsUser, LakehouseOptions *opts)
 {
+	ExtractOptionsForPolicy(foreigntableid, checkAsUser, opts, false);
+}
+
+/* Only explicit repair can override the relation's file size. */
+void
+ExtractOptionsForPolicy(Oid foreigntableid, Oid checkAsUser, LakehouseOptions *opts,
+						bool target_overridden)
+{
 	ForeignServer *server;
 	ForeignTable *table;
 	UserMapping *um;
@@ -842,6 +855,8 @@ ExtractOptions(Oid foreigntableid, Oid checkAsUser, LakehouseOptions *opts)
 						(errcode(ERRCODE_FDW_INVALID_ATTRIBUTE_VALUE),
 						 errmsg("option \"writable\" requires a Boolean value")));
 		}
+		else if (target_overridden && strcmp(def->defname, "target_file_size") == 0)
+			continue;
 		else if (!lakehouse_write_option(def->defname, defGetString(def), NULL))
 			reject_misplaced_option(def->defname, "foreign tables",
 									LOPT_TABLE);

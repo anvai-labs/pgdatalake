@@ -262,6 +262,9 @@ pub struct Field {
     /// Value supplied by the Iceberg reader when older files lack this ID.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub initial_default: Option<serde_json::Value>,
+    /// Retained for writer identity even when every column is supplied.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub write_default: Option<serde_json::Value>,
 }
 
 /// A schema (ordered field list with an id).
@@ -270,6 +273,8 @@ pub struct Field {
 pub struct Schema {
     #[serde(rename = "type")]
     pub struct_type: IcebergTypeMarker,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub identifier_field_ids: Vec<i64>,
     pub schema_id: i64,
     pub fields: Vec<Field>,
 }
@@ -413,6 +418,19 @@ impl TableMetadata {
     pub(crate) fn scan_head(&self) -> Option<i64> {
         self.current_snapshot_id
             .filter(|&id| id != -1 || !self.snapshots.is_empty())
+    }
+
+    /// A replacement cannot reuse a sequence already consumed by any
+    /// branch. Legacy v1 snapshots share sequence zero after an upgrade.
+    pub(crate) fn replacement_sequences_valid(&self) -> bool {
+        let Some(last) = self.last_sequence_number else {
+            return false;
+        };
+        let mut seen = std::collections::HashSet::new();
+        self.snapshots.iter().all(|s| {
+            let seq = s.sequence_number.unwrap_or(0);
+            (0..=last).contains(&seq) && (seq == 0 || seen.insert(seq))
+        })
     }
 
     /// Writers and ancestry lookups must agree on the identity of every

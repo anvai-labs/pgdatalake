@@ -2230,7 +2230,9 @@ fn logical_parquet_names<'a>(
     let mut names = Vec::with_capacity(physical.len());
     for (field, arrow_field) in physical.iter().zip(arrow.fields()) {
         let info = field.get_basic_info();
-        if !info.has_id() {
+        // As in root_field_ids, zero and negative IDs mean unbound.
+        // Even an unprojected root can change ordinary name resolution.
+        if !info.has_id() || info.id() <= 0 {
             if exact {
                 return Err(StorageError::Decode(
                     "evolved reads require Parquet root field IDs".into(),
@@ -2374,26 +2376,35 @@ fn absent_column(name: &str, logical_names: &[&str]) -> StorageError {
     ))
 }
 
+// Offset width and display zone do not change the logical primitive or
+// the stored instant. Time units and timestamp zone presence must agree.
+fn compatible_arrow_type(
+    expected: &arrow::datatypes::DataType,
+    actual: &arrow::datatypes::DataType,
+) -> bool {
+    use arrow::datatypes::DataType as DT;
+    match (expected, actual) {
+        (DT::Utf8, DT::LargeUtf8) | (DT::Binary, DT::LargeBinary) => true,
+        (DT::Timestamp(left, Some(_)), DT::Timestamp(right, Some(_))) => left == right,
+        _ => expected == actual,
+    }
+}
+
 fn validate_iceberg_type(
     name: &str,
     physical: &arrow::datatypes::DataType,
     fields: &IcebergFields,
 ) -> Result<(), StorageError> {
-    use arrow::datatypes::DataType as DT;
     let (_, logical) = fields.get(name).ok_or_else(|| {
         StorageError::Decode(format!(
             "field {name:?} is absent from the admitted Iceberg schema"
         ))
     })?;
     let expected = crate::writer::arrow_type(logical).ok();
-    let compatible = match (expected.as_ref(), physical) {
-        (Some(DT::Utf8), DT::LargeUtf8) | (Some(DT::Binary), DT::LargeBinary) => true,
-        (Some(DT::Timestamp(expected_unit, Some(_))), DT::Timestamp(unit, Some(_))) => {
-            expected_unit == unit
-        }
-        _ => expected.as_ref() == Some(physical),
-    };
-    if compatible {
+    if expected
+        .as_ref()
+        .is_some_and(|ty| compatible_arrow_type(ty, physical))
+    {
         Ok(())
     } else {
         Err(StorageError::Decode(format!(
@@ -2554,6 +2565,56 @@ impl ParquetRows {
             crate::cache::global(),
             binding,
             columns,
+        )
+    }
+
+    /// Ordinary SQL interprets embedded Arrow type hints. Rewriting from
+    /// physical IDs is safe only if the same footer yields the same SQL
+    /// column names and types. Field metadata alone need not be identical.
+    pub(crate) fn open_for_rewrite(
+        io: &StorageIo,
+        key: &str,
+        file_len: u64,
+        projection: &[&str],
+        binding: ScopedFields<'_>,
+    ) -> Result<Self, StorageError> {
+        let ranged = RangedReader::new(io, crate::cache::global(), key, file_len);
+        let options = ArrowReaderOptions::new().with_skip_arrow_metadata(true);
+        let builder = ranged.finish_read(
+            ParquetRecordBatchReaderBuilder::try_new_with_options(ranged.clone(), options),
+            "parquet rewrite open",
+        )?;
+        let physical = builder.schema();
+        let hinted = parquet::arrow::parquet_to_arrow_schema(
+            builder.parquet_schema(),
+            builder.metadata().file_metadata().key_value_metadata(),
+        )
+        .map_err(|e| StorageError::Decode(e.to_string()))?;
+        let names = logical_parquet_names(builder.parquet_schema(), physical, Some(binding))?;
+        if hinted.fields().len() != physical.fields().len()
+            || physical
+                .fields()
+                .iter()
+                .zip(hinted.fields())
+                .zip(names)
+                .any(|((field, hint), name)| {
+                    field.name() != hint.name()
+                        || !compatible_arrow_type(field.data_type(), hint.data_type())
+                        || (!name.is_empty() && name != field.name())
+                })
+        {
+            return Err(StorageError::Decode(
+                "ambiguous Parquet rewrite schema".into(),
+            ));
+        }
+        Self::open_projected(
+            ranged,
+            builder,
+            projection,
+            RowDeletes::default(),
+            None,
+            Some(binding),
+            None,
         )
     }
 
@@ -3742,6 +3803,36 @@ impl ParquetRows {
                 start_abs: self.batch_start_abs,
                 cols,
             }));
+        }
+    }
+
+    /// A validated replacement writes directly to Arrow. PostgreSQL's
+    /// bytea text rendering belongs only to the SQL reader.
+    pub(crate) fn rewrite_value(&self, col_idx: usize) -> Result<CellValue, StorageError> {
+        use arrow::array::{Array as _, BinaryArray};
+        let column = self
+            .current
+            .as_ref()
+            .and_then(|batch| {
+                self.column_indices
+                    .get(col_idx)
+                    .and_then(|&i| batch.columns().get(i))
+            })
+            .ok_or_else(|| StorageError::Decode("missing rewrite column".into()))?;
+        if self.row >= column.len() {
+            return Err(StorageError::Decode("missing rewrite row".into()));
+        }
+        if column.is_null(self.row) {
+            return Ok(CellValue::Null);
+        }
+        if let Some(bytes) = column.as_any().downcast_ref::<BinaryArray>() {
+            return Ok(CellValue::Bytes(bytes.value(self.row).to_vec()));
+        }
+        match cell_from_arrow(column, self.row) {
+            CellValue::Null => Err(StorageError::Decode(
+                "unsupported non-null rewrite value".into(),
+            )),
+            value => Ok(value),
         }
     }
 

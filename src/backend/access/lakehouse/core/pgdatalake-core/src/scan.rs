@@ -697,14 +697,91 @@ pub(crate) fn plan_observed(
         md.current_schema(),
         s3,
         predicate,
-        None,
+        SnapshotScope::Ordinary,
         authority,
     )
 }
 
-pub(crate) struct SnapshotScope<'a> {
-    pub root: &'a ScopedReadRoot,
-    pub manifest_sha256: Option<&'a str>,
+#[derive(Clone, Copy)]
+pub(crate) enum SnapshotScope<'a> {
+    Ordinary,
+    Replacement,
+    Bound {
+        root: &'a ScopedReadRoot,
+        manifest_sha256: Option<&'a str>,
+    },
+}
+
+// Inheritance from a plausible but incorrect list sequence would
+// silently change file history when the writer materializes tombstones.
+// A carried manifest can outlive the snapshot that originally added it.
+fn check_manifest_history(
+    md: &TableMetadata,
+    manifests: &[crate::manifest::ManifestListEntry],
+) -> Result<(), StorageError> {
+    let mut history = BTreeMap::new();
+    for s in &md.snapshots {
+        if history
+            .insert(s.snapshot_id, s.sequence_number.unwrap_or(0))
+            .is_some()
+        {
+            return Err(StorageError::Conflict(
+                "duplicate snapshot in replacement history".into(),
+            ));
+        }
+    }
+    for manifest in manifests {
+        if let Some(&sequence) = history.get(&manifest.added_snapshot_id) {
+            if sequence != manifest.sequence_number.unwrap_or(0) {
+                return Err(StorageError::Conflict(
+                    "manifest sequence differs from adding snapshot".into(),
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn check_replacement_sequences(
+    snapshot: &Snapshot,
+    manifest: &crate::manifest::ManifestListEntry,
+    entries: &[ManifestEntry],
+) -> Result<(), StorageError> {
+    let seq = manifest.sequence_number.unwrap_or(0);
+    let invalid = || StorageError::Conflict("inconsistent replacement manifest sequences".into());
+    // A replacement carries data manifests only. V1 omitted content.
+    if manifest.content.unwrap_or(0) != 0
+        || entries
+            .iter()
+            .any(|e| e.data_file.content != DataContent::Data)
+        || !(0..=snapshot.sequence_number.unwrap_or(0)).contains(&seq)
+        || !(0..=seq).contains(&manifest.min_sequence_number.unwrap_or(0))
+    {
+        return Err(invalid());
+    }
+    for e in entries {
+        // ADDED inherits the adding manifest's file sequence. Older writers
+        // stored a file ordinal in that slot. V1 entries inherit zero.
+        let added = e.status == ManifestEntryStatus::Added;
+        let file = if added {
+            seq
+        } else {
+            e.file_sequence_number.unwrap_or(0)
+        };
+        let data = e.sequence_number.unwrap_or(if added { seq } else { 0 });
+        if !(0..=seq).contains(&file)
+            || !(0..=file).contains(&data)
+            || (added && e.snapshot_id != manifest.added_snapshot_id)
+            || (e.status != ManifestEntryStatus::Deleted
+                && data < manifest.min_sequence_number.unwrap_or(0))
+            || (!added
+                && seq != 0
+                && (e.sequence_number.is_none() || e.file_sequence_number.is_none()))
+        {
+            return Err(invalid());
+        }
+    }
+    Ok(())
 }
 
 pub(crate) fn plan_snapshot(
@@ -713,11 +790,17 @@ pub(crate) fn plan_snapshot(
     schema: Option<&Schema>,
     s3: Option<&S3Options>,
     predicate: Option<&ScanPredicate>,
-    scope: Option<SnapshotScope<'_>>,
+    scope: SnapshotScope<'_>,
     authority: &crate::reuse::authority::ReadAuthority,
 ) -> Result<ScanPlan, StorageError> {
     let _profile = crate::read_profile::Timer::new(|p| &mut p.manifest_plan_ns);
-    let bound_root = scope.as_ref().map(|s| s.root);
+    let (bound_root, manifest_sha256) = match scope {
+        SnapshotScope::Bound {
+            root,
+            manifest_sha256,
+        } => (Some(root), manifest_sha256),
+        _ => (None, None),
+    };
     // 13-review #6: scope every hop to the table's own location root
     check_read_object(&snapshot.manifest_list, &md.location, bound_root)?;
     let (list_io, list_key) = authority.open(&snapshot.manifest_list, s3, bound_root)?;
@@ -726,7 +809,7 @@ pub(crate) fn plan_snapshot(
     // validate` a one-byte conditional GET of bytes an earlier statement
     // stored. A bound read's handles carry no storage authority and always
     // fetch.
-    let list_bytes = if let Some(expected) = scope.and_then(|s| s.manifest_sha256) {
+    let list_bytes = if let Some(expected) = manifest_sha256 {
         use crate::catalog::publication::{hex_digest, sha256};
         use crate::read_binding::{SCOPED_METADATA_BYTES, SCOPED_METADATA_DEADLINE};
         let bytes = list_io.get_bytes_bounded_with_errors(
@@ -744,9 +827,27 @@ pub(crate) fn plan_snapshot(
     } else {
         crate::reuse::validate::read(&list_io, &list_key)?
     };
+    if matches!(scope, SnapshotScope::Replacement)
+        && snapshot.summary.contains_key(crate::session::REWRITE_KEY)
+    {
+        use crate::catalog::publication::{hex_digest, sha256};
+        if snapshot.summary.get(crate::session::REWRITE_LIST)
+            != Some(&hex_digest(sha256(&list_bytes)))
+        {
+            return Err(StorageError::Conflict(
+                "replacement manifest list differs".into(),
+            ));
+        }
+    }
     let scoped_v3 = bound_root.is_some() && md.format_version == FormatVersion::V3;
-    let manifests = ManifestReadProfile::new(md.format_version, bound_root.is_some());
+    let manifests = match scope {
+        SnapshotScope::Replacement => ManifestReadProfile::replacement(md.format_version),
+        _ => ManifestReadProfile::new(md.format_version, bound_root.is_some()),
+    };
     let list_entries = manifests.list(&list_bytes)?;
+    if matches!(scope, SnapshotScope::Replacement) {
+        check_manifest_history(md, &list_entries)?;
+    }
 
     // 13-review #4: with a predicate and no current schema (corrupt
     // metadata), planning errors loudly — a per-file `continue` here would
@@ -810,6 +911,9 @@ pub(crate) fn plan_snapshot(
         let (io, key) = authority.open(&mle.manifest_path, s3, bound_root)?;
         let bytes = crate::reuse::validate::read(&io, &key)?;
         let (entries, can_prune_by_partition) = manifests.entries(&bytes, mle, spec)?;
+        if matches!(scope, SnapshotScope::Replacement) {
+            check_replacement_sequences(snapshot, mle, &entries)?;
+        }
         for e in entries {
             if e.status == ManifestEntryStatus::Deleted {
                 if let Some(paths) = &mut legacy_tombstones {
@@ -1433,10 +1537,10 @@ mod scoped_v3_delete_tests {
             md.current_schema(),
             Some(&s3),
             predicate,
-            Some(SnapshotScope {
+            SnapshotScope::Bound {
                 root: &root,
                 manifest_sha256: None,
-            }),
+            },
             &crate::reuse::authority::ReadAuthority::PerOpen,
         );
         worker.join().unwrap();
@@ -2034,6 +2138,7 @@ mod scoped_v3_delete_tests {
         });
         let schema = Schema {
             struct_type: IcebergTypeMarker::Struct,
+            identifier_field_ids: Vec::new(),
             schema_id: 0,
             fields: Vec::new(),
         };
@@ -3349,6 +3454,7 @@ mod tests {
         };
         let schema_fn = |fields: Vec<crate::catalog::metadata::Field>| Schema {
             struct_type: crate::catalog::metadata::IcebergTypeMarker::Struct,
+            identifier_field_ids: Vec::new(),
             schema_id: 0,
             fields,
         };
@@ -3359,6 +3465,7 @@ mod tests {
             r#type: IcebergType::Long,
             doc: None,
             initial_default: None,
+            write_default: None,
         }]);
 
         let md = TableMetadata {
@@ -3512,6 +3619,7 @@ mod tests {
             last_sequence_number: None,
             schemas: vec![Schema {
                 struct_type: crate::catalog::metadata::IcebergTypeMarker::Struct,
+                identifier_field_ids: Vec::new(),
                 schema_id: 0,
                 fields: vec![Field {
                     id: 1,
@@ -3520,6 +3628,7 @@ mod tests {
                     r#type: IcebergType::Long,
                     doc: None,
                     initial_default: None,
+                    write_default: None,
                 }],
             }],
             current_schema_id: 0,
@@ -3750,6 +3859,7 @@ mod prune_i64_tests {
             last_sequence_number: Some(1),
             schemas: vec![Schema {
                 struct_type: IcebergTypeMarker::Struct,
+                identifier_field_ids: Vec::new(),
                 schema_id: 0,
                 fields: vec![Field {
                     id: 1,
@@ -3758,6 +3868,7 @@ mod prune_i64_tests {
                     r#type: IcebergType::Long,
                     doc: None,
                     initial_default: None,
+                    write_default: None,
                 }],
             }],
             current_schema_id: 0,
@@ -3927,6 +4038,7 @@ mod eq_delete_binding_tests {
 
         let schema = Schema {
             struct_type: IcebergTypeMarker::Struct,
+            identifier_field_ids: Vec::new(),
             schema_id: 0,
             fields: vec![
                 Field {
@@ -3936,6 +4048,7 @@ mod eq_delete_binding_tests {
                     r#type: IcebergType::Long,
                     doc: None,
                     initial_default: None,
+                    write_default: None,
                 },
                 Field {
                     id: 2,
@@ -3944,6 +4057,7 @@ mod eq_delete_binding_tests {
                     r#type: IcebergType::String,
                     doc: None,
                     initial_default: None,
+                    write_default: None,
                 },
             ],
         };

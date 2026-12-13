@@ -208,6 +208,8 @@ extern int64 lakehouse_managed_base_pointer(Oid relid, bool *present);
  */
 extern int	lakehouse_internal_exec(const char *table, const char *sql,
 									bool read_only);
+extern int	lakehouse_internal_exec_count(const char *table, const char *sql,
+										  bool read_only, uint64 *processed);
 extern void open_write_session(LakehouseWriteEntry *entry, TupleDesc tupdesc);
 extern void lakehouse_configure_writer(LakehouseWriteEntry *entry, bool publishing);
 extern void open_publish_session(LakehouseWriteEntry *entry, TupleDesc tupdesc);

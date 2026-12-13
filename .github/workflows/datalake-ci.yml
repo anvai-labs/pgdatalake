@@ -240,6 +240,7 @@ jobs:
           # from SeaweedFS with pyarrow
           python3 src/test/lakehouse/fixtures/timestamptz-footer-check.py
           python3 src/test/lakehouse/fixtures/writer-emission-check.py
+          python3 src/test/lakehouse/fixtures/rewrite-data-files-check.py
           # the batch fast path keeps a timestamp inside PostgreSQL's range
           # and rounds it like timestamp_in does, on the PostgreSQL-epoch
           # value (#186): lower-precision columns over files written at full
