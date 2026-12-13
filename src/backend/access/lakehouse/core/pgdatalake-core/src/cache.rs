@@ -7,7 +7,7 @@
 
 use crate::storage::{ObjectMetadata, StorageError, StorageIo};
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 
 /// One cached entry: bytes + position in the LRU order.
 struct Entry {
@@ -19,7 +19,7 @@ struct Entry {
 /// scope, caller namespace, object key and range. Oversized and empty
 /// entries pass through uncached.
 pub struct BlockCache {
-    inner: Mutex<CacheInner>,
+    inner: Arc<Mutex<CacheInner>>,
     max_bytes: u64,
 }
 
@@ -73,14 +73,14 @@ impl BlockCache {
     #[must_use]
     pub fn new(max_bytes: u64) -> Self {
         BlockCache {
-            inner: Mutex::new(CacheInner {
+            inner: Arc::new(Mutex::new(CacheInner {
                 map: HashMap::new(),
                 used: 0,
                 tick: 0,
                 hits: 0,
                 misses: 0,
                 fetched: 0,
-            }),
+            })),
             max_bytes,
         }
     }
@@ -114,7 +114,7 @@ impl BlockCache {
             return Ok(bytes);
         }
         let bytes = io.get_range(key, offset, len)?;
-        Ok(self.fill_read(sk, bytes))
+        Ok(self.fill_read(io, sk, bytes))
     }
 
     pub(crate) async fn get_range_async(
@@ -133,7 +133,7 @@ impl BlockCache {
             return Ok(bytes);
         }
         let bytes = io.get_range_async(key, offset, len).await?;
-        Ok(self.fill_read(sk, bytes))
+        Ok(self.fill_read(io, sk, bytes))
     }
 
     /// `get_range_async` for a reader that also takes what the store said
@@ -159,7 +159,7 @@ impl BlockCache {
             return Ok((bytes, None));
         }
         let (bytes, meta) = io.get_range_with_meta_async(key, offset, len).await?;
-        Ok((self.fill_read(sk, bytes), Some(meta)))
+        Ok((self.fill_read(io, sk, bytes), Some(meta)))
     }
 
     /// Whole-object variant (metadata.json, manifests, manifest lists —
@@ -178,7 +178,7 @@ impl BlockCache {
             return Ok(bytes);
         }
         let bytes = io.get_bytes(key)?;
-        Ok(self.fill_read(sk, bytes))
+        Ok(self.fill_read(io, sk, bytes))
     }
 
     /// The whole object `key` as this handle read it, when it did: what it
@@ -196,7 +196,7 @@ impl BlockCache {
         if fetched {
             self.inner.lock().unwrap().fetched += bytes.len() as u64;
         }
-        self.fill(Self::scoped_key(io, "", key, None), bytes);
+        self.fill(io, Self::scoped_key(io, "", key, None), bytes);
     }
 
     fn lookup(&self, key: &CacheKey) -> Option<Vec<u8>> {
@@ -215,14 +215,14 @@ impl BlockCache {
         hit
     }
 
-    fn fill_read(&self, key: CacheKey, bytes: Vec<u8>) -> Vec<u8> {
+    fn fill_read(&self, io: &StorageIo, key: CacheKey, bytes: Vec<u8>) -> Vec<u8> {
         self.inner.lock().unwrap().fetched += bytes.len() as u64;
-        self.fill(key, &bytes);
+        self.fill(io, key, &bytes);
         bytes
     }
 
     /// Fill an absent entry, evicting by capacity.
-    fn fill(&self, sk: CacheKey, bytes: &[u8]) {
+    fn fill(&self, io: &StorageIo, sk: CacheKey, bytes: &[u8]) {
         let cost = bytes.len() as u64;
         if cost == 0 || cost > self.max_bytes {
             return;
@@ -255,9 +255,16 @@ impl BlockCache {
             },
         );
         inner.used += cost;
+        // The borrow of io keeps the guard alive through registration.
+        // Never hold the cache and registration locks at the same time.
+        drop(inner);
+        if let Some(guard) = &io.scope_guard {
+            guard.record(&self.inner);
+        }
     }
 
     /// (hits, misses) — test/diagnostics only.
+    #[must_use]
     pub fn counters(&self) -> (u64, u64) {
         let inner = self.inner.lock().unwrap();
         (inner.hits, inner.misses)
@@ -271,6 +278,7 @@ impl BlockCache {
     /// miss counts, cumulative miss-fill bytes, live entry count, used
     /// bytes. Diagnostics only — never a policy input and never a store
     /// (§6.3a: the block cache IS the reader's stats surface).
+    #[must_use]
     pub fn stats(&self) -> (u64, u64, u64, usize, u64) {
         let inner = self.inner.lock().unwrap();
         (
@@ -282,30 +290,10 @@ impl BlockCache {
         )
     }
 
+    #[must_use]
     pub fn fetched_bytes(&self) -> u64 {
         let inner = self.inner.lock().unwrap();
         inner.fetched
-    }
-
-    /// Remove every entry kept under the storage handle `scope`. The hit,
-    /// miss and fetched counters stay as they are: a closed handle's bytes
-    /// are unreachable, so dropping them is no read. Returns the entry
-    /// count and the bytes released.
-    pub(crate) fn forget_scope(&self, scope: &str) -> (usize, u64) {
-        let mut inner = self.inner.lock().unwrap();
-        let mut removed = 0usize;
-        let mut freed = 0u64;
-        inner.map.retain(|key, entry| {
-            if key.storage.as_ref() == scope {
-                removed += 1;
-                freed += entry.bytes.len() as u64;
-                false
-            } else {
-                true
-            }
-        });
-        inner.used = inner.used.saturating_sub(freed);
-        (removed, freed)
     }
 
     /// The entry count and the bytes kept under the storage handle `scope`.
@@ -340,10 +328,70 @@ pub fn global() -> &'static BlockCache {
     GLOBAL.get_or_init(|| BlockCache::new(256 * 1024 * 1024))
 }
 
-/// Drop every entry the storage handle `scope` filled in the global cache.
-/// Runs when the last clone of a remote handle goes.
-pub(crate) fn forget_scope(scope: &str) -> (usize, u64) {
-    global().forget_scope(scope)
+impl CacheInner {
+    /// Remove every entry kept under the storage handle `scope`. The hit,
+    /// miss and fetched counters stay as they are: a closed handle's bytes
+    /// are unreachable, so dropping them is no read. Returns the entry
+    /// count and the bytes released.
+    fn forget_scope(&mut self, scope: &str) -> (usize, u64) {
+        let mut removed = 0usize;
+        let mut freed = 0u64;
+        self.map.retain(|key, entry| {
+            if key.storage.as_ref() == scope {
+                removed += 1;
+                freed += entry.bytes.len() as u64;
+                false
+            } else {
+                true
+            }
+        });
+        self.used = self.used.saturating_sub(freed);
+        (removed, freed)
+    }
+}
+
+/// Track only caches that accepted a fill for this remote handle. A cache
+/// may disappear before the last handle, and an unused handle has no effect
+/// on global initialization.
+pub(crate) struct ScopeGuard {
+    scope: Arc<str>,
+    caches: Mutex<Vec<Weak<Mutex<CacheInner>>>>,
+}
+
+impl ScopeGuard {
+    pub(crate) fn new(scope: Arc<str>) -> Self {
+        Self {
+            scope,
+            caches: Mutex::default(),
+        }
+    }
+
+    fn record(&self, cache: &Arc<Mutex<CacheInner>>) {
+        let mut caches = self
+            .caches
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let weak = Arc::downgrade(cache);
+        if !caches.iter().any(|existing| existing.ptr_eq(&weak)) {
+            caches.retain(|entry| entry.strong_count() != 0);
+            caches.push(weak);
+        }
+    }
+}
+
+impl Drop for ScopeGuard {
+    fn drop(&mut self) {
+        let caches = self
+            .caches
+            .get_mut()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for cache in caches.iter().filter_map(Weak::upgrade) {
+            cache
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .forget_scope(&self.scope);
+        }
+    }
 }
 
 /// Whole-object GET through the global cache. Iceberg metadata.json /
@@ -382,8 +430,6 @@ mod tests {
         (dir, io)
     }
 
-    /// Byte-identity: cached ranged reads return EXACTLY the same bytes
-    /// as slicing `get_bytes` — the whole point of the cache.
     /// A remote handle's entries go with the handle (spec 15 §6.2): the
     /// last clone's drop removes what the handle filled and nothing else.
     /// A clone keeps them, and a local handle's entries, keyed by root,
@@ -404,14 +450,17 @@ mod tests {
         // filled under each handle's own identity, as its reads would, with
         // sizes that tell the three handles apart
         cache.fill(
+            &one,
             BlockCache::scoped_key(&one, "", "data/blob.bin", Some((0, 400))),
             &vec![7u8; 400],
         );
         cache.fill(
+            &two,
             BlockCache::scoped_key(&two, "", "data/blob.bin", Some((0, 500))),
             &vec![7u8; 500],
         );
         cache.fill(
+            &plain,
             BlockCache::scoped_key(&plain, "", "data/blob.bin", Some((0, 300))),
             &vec![7u8; 300],
         );
@@ -433,6 +482,30 @@ mod tests {
         assert_eq!(cache.scoped_entries(&local_scope), local);
     }
 
+    #[test]
+    fn one_handle_releases_each_live_cache_without_owning_transient_caches() {
+        let (dir, _local) = fixture();
+        let remote = StorageIo::test_remote_handle(
+            Box::new(object_store::local::LocalFileSystem::new_with_prefix(dir.path()).unwrap()),
+            "remote:test-many-caches",
+        );
+        let first = BlockCache::new(2048);
+        let second = BlockCache::new(2048);
+        let transient = BlockCache::new(2048);
+        let weak = Arc::downgrade(&transient.inner);
+        for cache in [&first, &second, &transient] {
+            cache.keep_bytes(&remote, "one", b"rows", true);
+            cache.keep_bytes(&remote, "two", b"rows", false);
+        }
+        drop(transient);
+        assert!(weak.upgrade().is_none());
+        drop(remote);
+        for cache in [&first, &second] {
+            assert_eq!((cache.stats().3, cache.stats().4), (0, 0));
+            assert_eq!(cache.fetched_bytes(), 4);
+        }
+    }
+
     /// Forgetting a scope is no read: the hit, miss and fetched counters
     /// stay, and the capacity is given back.
     #[test]
@@ -441,24 +514,34 @@ mod tests {
         let (_dir, io) = fixture();
         let bytes = vec![7u8; 1000];
         cache.fill(
+            &io,
             BlockCache::scoped_key(&io, "", "a", Some((0, 1000))),
             &bytes,
         );
         cache.fill(
+            &io,
             BlockCache::scoped_key(&io, "", "b", Some((0, 1000))),
             &bytes,
         );
-        cache.fill(BlockCache::scoped_key(&io, "", "c", None), &bytes);
+        cache.fill(&io, BlockCache::scoped_key(&io, "", "c", None), &bytes);
         assert_eq!((cache.stats().3, cache.stats().4), (3, 3000));
         let counters = cache.counters();
         let fetched = cache.fetched_bytes();
-        assert_eq!(cache.forget_scope(&io.scope_id), (3, 3000));
+        assert_eq!(
+            cache.inner.lock().unwrap().forget_scope(&io.scope_id),
+            (3, 3000)
+        );
         assert_eq!(cache.counters(), counters);
         assert_eq!(cache.fetched_bytes(), fetched);
         assert_eq!((cache.stats().3, cache.stats().4), (0, 0));
-        assert_eq!(cache.forget_scope(&io.scope_id), (0, 0));
+        assert_eq!(
+            cache.inner.lock().unwrap().forget_scope(&io.scope_id),
+            (0, 0)
+        );
     }
 
+    /// Byte-identity: cached ranged reads return EXACTLY the same bytes
+    /// as slicing `get_bytes` — the whole point of the cache.
     #[test]
     fn cached_range_is_byte_identical() {
         let (_dir, io) = fixture();
@@ -594,6 +677,12 @@ mod tests {
         responder.join().unwrap();
         assert_eq!(cache.counters(), (2, 4));
         assert_eq!(cache.fetched_bytes(), 7);
+        drop(authorized);
+        assert_eq!((cache.stats().3, cache.stats().4), (2, 7));
+        drop(same_handle);
+        assert_eq!((cache.stats().3, cache.stats().4), (0, 0));
+        assert_eq!(cache.counters(), (2, 4));
+        assert_eq!(cache.fetched_bytes(), 7);
     }
 
     #[test]
@@ -604,9 +693,9 @@ mod tests {
         let second = BlockCache::scoped_key(&io, "", "second", None);
 
         // Two misses can finish reading the same key before either fill.
-        cache.fill(first.clone(), b"rows");
-        cache.fill(first.clone(), b"rows");
-        cache.fill(second, b"more");
+        cache.fill(&io, first.clone(), b"rows");
+        cache.fill(&io, first.clone(), b"rows");
+        cache.fill(&io, second, b"more");
 
         let state = cache.inner.lock().unwrap();
         assert_eq!(state.used, 8);

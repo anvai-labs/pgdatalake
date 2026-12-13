@@ -823,9 +823,17 @@ statement on ([matrix record](modules/fixtures/q35-request-geometry-matrix.json)
 the baseline cells' `cache.used_bytes_after`). The hit, miss and fetched counters
 do not change when they are dropped: nothing is read. A local profile's
 entries, keyed by its configured root, are shared by every handle opened on
-it and stay. The cache-counters fixture holds the second of two identical
-statements to the resident set the first left
+it and stay. The cache-counters fixture checks that both statements return to the
+initial resident byte and entry counts
 ([receipt](modules/fixtures/cache-closed-handle.json)).
+
+The same lifetime applies to independently constructed Rust block caches.
+A remote scope tracks only caches that accepted its entries, through weak
+references. Dropping a handle must neither create the global cache nor
+choose its capacity. A cache can disappear before the handle. A handle
+can outlive any number of transient caches without retaining their data.
+[Scoped cache tests](../../src/backend/access/lakehouse/core/pgdatalake-core/src/cache.rs) ·
+[Initialization order](../../src/backend/access/lakehouse/core/pgdatalake-core/tests/cache_init.rs)
 
 ### 6.3 Layer 2: metadata cache
 
