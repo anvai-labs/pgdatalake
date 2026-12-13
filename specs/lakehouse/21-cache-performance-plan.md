@@ -1032,21 +1032,13 @@ gates in §6.
 
 ## 6. Slice D (step 3): cross-execution reuse — P0 redesign from review
 
-Two concerns that the v1 design conflated are now SEPARATE, and the
-feature stays OFF until every P0 test is green.
-
-*Implemented in part (2026-12-06, [spec 23](23-reader-reuse.md) §6).*
-The validator of this slice is implemented for metadata objects
-(`metadata.json`, manifest lists, manifests), behind
-`lakehouse.reuse_metadata = validate` (default `off`,
-`lakehouse.reuse_max_bytes` the store's cap): the one-byte conditional
-GET of §6.1, the entry lifecycle of §6.2.2 and the four ordered tests of
-§6.3, with the counters of §6.4 in `lakehouse.request_stats()`. It cuts
-bytes and parse time and no request. Not implemented: the Parquet
-data-file index of §6.2 (`lakehouse.cross_execution_cache`), its
-execution-permission binding, and `If-Match` on later range misses; a
-metadata object is read whole, so its only read behind a validation is
-the refetch a 206 names, which carries the `If-Match`.
+The existing [metadata policy](23-reader-reuse.md) validates whole
+metadata objects with a conditional range read when
+`lakehouse.reuse_metadata = validate`. Its default is off and
+`lakehouse.reuse_max_bytes` caps that store. It can refetch changed
+metadata. Sections 6.2 through 6.5 specify a separate proposed policy
+for immutable Parquet data. No data-file reuse across executions ships
+with this proposal.
 
 ### 6.1 P0-a: qualify what a conditional read proves
 
@@ -1104,7 +1096,7 @@ sequenceDiagram
     participant IDX as byte-identity index
     participant OS as storage handle B
     participant P as provider (S3/Garage)
-    Note over PG: query arrives; warm ranges exist in the index
+    Note over PG: query arrives with warm ranges in the index
     PG->>IDX: lookup (authority, bucket, key, isolation domain)
     IDX-->>PG: candidate (etag, length, cached ranges)
     PG->>OS: bind execution permission (role+grant, UUID, snapshot, plan)
@@ -1112,12 +1104,15 @@ sequenceDiagram
     alt 304 Not Modified
         P-->>OS: access re-decided, object unchanged
         OS-->>PG: serve cached ranges for this execution
-    else 200 / 206
-        P-->>OS: fresh bytes (tag changed)
-        OS-->>PG: replace entry, serve fresh
-    else 403 / 404
-        P-->>OS: denied
-        OS-->>PG: ZERO rows (authorization boundary holds)
+    else 206 changed validator or 412 precondition failed
+        OS->>IDX: invalidate candidate
+        OS-->>PG: fail the pinned read
+    else 200 full body or malformed response
+        OS->>IDX: discard candidate and disqualify this profile
+        OS-->>PG: fail validation
+    else 401, 403 or 404
+        OS->>IDX: discard candidate
+        OS-->>PG: propagate refusal or missing object
     end
 ```
 
@@ -1128,12 +1123,9 @@ stateDiagram-v2
     [*] --> Absent
     Absent --> Cached: authorized fetch completes (etag recorded)
     Cached --> Validated: conditional GET 304 (fresh handle, same etag)
-    Validated --> Cached: ranges bound to this execution
-    Validated --> Refreshed: 200 / 206 (tag changed)
-    Refreshed --> Cached: new etag recorded
-    Cached --> Denied: conditional GET 403 (revoked / wrong isolation)
-    Denied --> [*]: zero rows; entry discarded
-    Refreshed --> Error: If-Match fails on later miss (object replaced)
+    Validated --> Cached: release handle and retain eligible index bytes
+    Cached --> Error: 206 change, refusal, missing object or invalid response
+    Validated --> Error: later miss fails If-Match or identity checks
     Error --> [*]: statement error (generations never mix)
 ```
 
@@ -1157,12 +1149,97 @@ stateDiagram-v2
 
 ### 6.4 Metrics and acceptance
 
-New storage-operation counters: `validate_gets`, `validated_reuses`,
-`invalidated_discards`, `auth_failures`. Acceptance on ds3 (after all
-6.3 tests): warm repeat with valid credentials — `range_gets` for
-repeat statements collapses toward 0, `validate_gets` = distinct
-objects, p50 approaching the pre-#100 warm numbers; gate off
-reproduces today's numbers exactly.
+Use `lakehouse.request_stats()` for logical validation requests and
+outcomes. Use `lakehouse.origin_stats()` for completed operations. Count
+wire attempts and retries separately. Each successful 304 adds one
+`range_gets` and zero bytes. A valid one-byte 206 adds one ranged read
+and one byte, even if the candidate is then discarded.
+
+With every demanded range resident, all probes returning 304, metadata
+validation off and no other range traffic, N distinct warm (handle, file)
+pairs yield N validation calls, N validated reuses, N ranged reads and zero
+range bytes. Only the extra data fetches approach zero. Partial hits add
+range reads. Compare the same pins, output bag, settings and coverage,
+including a gate-off control with identical request sequence and bytes.
+Measure elapsed time, first row, memory and spill after §6.3 passes.
+
+### 6.5 Proposed reuse of Parquet data ranges
+
+**Measured baseline.** The [q35 matrix](modules/fixtures/q35-request-geometry-matrix.json)
+records the following SF10 X0 cells with aggregate pullup on and metadata
+validation off. The warmup and all five samples in each cell have the same
+origin counts and bytes. These are completed operations, with each byte
+column reporting only its named class. Compare a reuse candidate to the
+control from the same build and profile.
+
+| Pass | Read path | Range GETs | Range bytes | Whole GETs | Whole bytes | Stream GETs | Stream bytes |
+|---|---|---:|---:|---:|---:|---:|---:|
+| A | Bound | 2,016 | 189,276,616 | 22 | 200,775 | 5 | 5,924 |
+| A | Unbound | 1,014 | 94,858,651 | 15 | 107,668 | 0 | 0 |
+| D | Bound | 496 | 189,370,852 | 22 | 200,775 | 5 | 5,924 |
+| D | Unbound | 253 | 94,905,769 | 15 | 107,668 | 0 | 0 |
+
+The [planner-pair receipts](modules/fixtures/q35-pullup-host.json) have
+the pass A bound request counts in their SF10 pullup-on arm. The five-sample
+median was 35.7 seconds on the LAN host and 72.1 seconds on dataserver3.
+Neither run used cross-statement data reuse. Metadata, PostgreSQL execution,
+decoding, validation latency, uncovered ranges and evictions all affect the
+remaining time. Measure them before forecasting a speedup.
+
+**Scope and dependencies.** The candidate starts with unbound S3 Parquet
+reads using static user mappings. Keep the proposed
+`lakehouse.cross_execution_cache` setting off by default. Give the range
+index its own hard byte cap including metadata and allocation overhead.
+Bound scans, encrypted objects and catalog-issued credentials each require
+a separate admission decision and provider receipt. Keep credentials out
+of entries. Disk and cross-backend storage are outside this proposal.
+
+| Owner | Responsibility |
+|---|---|
+| Host | Recheck effective role, grant, exact table and snapshot, file membership and delete plan on every execution. |
+| Rust reader | Select only demanded ranges. Keep per-handle entries under [spec 15 §6.2](15-staged-writes-and-caching.md). Release of a handle ends its permission to reuse bytes. |
+| Storage adapter | Qualify conditional responses and pin each fetch to the same representation and generation. Count provider attempts and retries. |
+| Bounded range index | Own reusable bytes and the §6.2 identity independently of execution permission. Charge overlapping retained bytes once and reserve space before filling. |
+
+All participating reads must use one validation decision for the handle,
+file and execution binding in §6.2. The [footer](../../src/backend/access/lakehouse/core/pgdatalake-core/src/read_parallel.rs)
+can arrive first via `get_range_with_meta_async`. Direct lookahead can
+bypass the block cache. The [body](../../src/backend/access/lakehouse/core/pgdatalake-core/src/parquet.rs)
+uses both `get_range` and `get_range_async`. If any enabled path cannot
+honor the shared decision, decline data reuse for that file before its
+first read. A 304 supplies no new file length. For a manifest-length open,
+compare the stored verified length with this manifest before supplying
+even a cached footer. Fail on disagreement. Never combine a prefetched
+footer with bytes validated for a different generation.
+
+**Qualification order**
+
+1. Reuse the validator and accounting contracts from [spec 23 §6](23-reader-reuse.md).
+   Keep metadata and data policies separate. The metadata refetch on change
+   cannot authorize a new generation of a pinned immutable data file.
+2. On first demand for a warm candidate, perform the §6.1 conditional
+   range check under this handle's grant. Coalesce simultaneous first
+   demands for that file. No waiter can consume candidate bytes until the
+   execution binding and validation both succeed. A cold file follows
+   ordinary authorized reads. Store only completed bytes with a qualified
+   strong validator, exact representation and verified length.
+3. Apply §6.2.1 to the entire file. An invalidated generation cannot be
+   silently substituted. Issue every later miss with the validated identity,
+   including after index eviction. Keep that identity until the execution
+   ends. Preserve cancellation and errors for every waiter.
+4. Exercise all four §6.3 cases, concurrent misses, short and incorrect
+   ranges, unexpected full bodies, cancellation, budget exhaustion and
+   eviction before a later miss. [Module 06b](modules/06b-scoped-read-handoff.md#conditional-ranges-for-a-future-cache)
+   already records a Garage 1.1.0 conditional probe. Repeat with the actual
+   reader, deployment and credentials, including SQL revocation, before
+   enabling a profile.
+5. Run the §6.4 comparison with metadata validation off and identical
+   demanded coverage. Record the number of distinct handle and file pairs
+   that reached validation. Confirm reduced total attempts and bytes on
+   selective warm reads. Report cold and partial-coverage overhead too.
+   Keep within-statement handle sharing fixed across the pair. A later
+   scan using the same live handle is a different case from validation
+   under a new handle.
 
 ## 7. Integration order and open decisions
 
