@@ -1045,7 +1045,8 @@ emulated latency of the requests removed and is not a provider claim.
 The remote handle is the reuse boundary for the current in-memory
 `BlockCache`. The invariant in [spec 21 §2](21-cache-performance-plan.md)
 applies to every new handle, including one opening an object another
-handle holds. The implementation does not pool remote data across tenants.
+handle holds. Independently opened remote handles do not share these
+`BlockCache` entries, even when their credentials match.
 Neither a cached plan nor an object name conveys storage access.
 
 The core tests pin two properties.
