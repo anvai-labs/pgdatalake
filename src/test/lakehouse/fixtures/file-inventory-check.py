@@ -109,6 +109,10 @@ def objects_for(root, version):
     objects["/v1/namespaces/demo/tables/unresolved"] = json.dumps({
         "metadata-location": f"{ROOT}/unresolved.json", "metadata": unresolved}).encode()
     objects["/warehouse/inventory/unresolved.json"] = json.dumps(unresolved).encode()
+    disagreement = dict(metadata, refs={"main": {"type": "branch", "snapshot-id": 2}})
+    objects["/v1/namespaces/demo/tables/disagreement"] = json.dumps({
+        "metadata-location": f"{ROOT}/disagreement.json", "metadata": disagreement}).encode()
+    objects["/warehouse/inventory/disagreement.json"] = json.dumps(disagreement).encode()
     return objects
 
 
@@ -190,6 +194,11 @@ def check(url, requests):
     for stmt in (files, health):
         query(owner + stmt.replace("inv_fact", "inv_unknown"), "22023")
     assert query(owner + "SELECT * FROM lakehouse.data_files('inv_unknown',8)") == restored
+    query("""CREATE FOREIGN TABLE inv_disagreement(id bigint) SERVER inv OPTIONS (table 'demo.disagreement');
+             ALTER FOREIGN TABLE inv_disagreement OWNER TO inv_owner;""")
+    for stmt in (files, health):
+        query(owner + stmt.replace("inv_fact", "inv_disagreement"), "22023")
+    assert query(owner + "SELECT file_count FROM lakehouse.table_health('inv_disagreement',2)") == "1"
     query("ALTER FOREIGN TABLE inv_fact OPTIONS (ADD target_file_size '64MB');")
     assert query(owner + health).split("|")[1::3] == [str(2 * TARGET), "4"]
     query("ALTER FOREIGN TABLE inv_fact OPTIONS (ADD snapshot_id '2');")

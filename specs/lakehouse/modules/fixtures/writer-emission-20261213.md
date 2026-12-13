@@ -242,3 +242,22 @@ Float infinity previously committed a row that failed staged SELECT
 and publication. Decimal NaN also entered the ledger. The local staged
 fixture now refuses both signs of infinity at both float widths and
 numeric(8,2) NaN with no new segment.
+
+### Exact float storage and default inventory · 2026-12-13 UTC
+
+The previous staged writer rendered the largest finite float8 as
+1.79769313486232e+308 at extra_float_digits=0. The next read failed
+with 55000. A default-precision control on 1,000 sine values changed
+180 float8 bit patterns. The corrected float fixture writes 1,003
+float4/float8 pairs including finite maxima, subnormals and negative
+zero at display precision zero. PostgreSQL float4send and float8send
+matched the heap before and after publication. PyArrow returned the
+same bits independently. The workspace passed 531 tests with one
+manual ignore, formatting and strict Clippy.
+
+Inventory previously accepted a default whose main branch named snapshot
+2 while the current ID was 3. The fork now refuses both owner functions
+with 22023 while an explicit pin to 2 still reports one file. Each of
+the two inventory fixture runs issued 140 metadata requests. The
+managed capture restart and local version and file_inventory SQL
+regressions passed.

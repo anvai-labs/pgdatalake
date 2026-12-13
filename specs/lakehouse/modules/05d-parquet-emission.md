@@ -194,3 +194,14 @@ The shared JSON codec refuses non-finite floats and decimals with 0A000.
 Reject them before committing staged data. Infinity is not a JSON number
 and a decimal NaN has no unscaled integer representation. This applies
 to new rows and leaves existing segments unchanged.
+
+### Float fidelity · 2026-12-13
+
+Render finite float4 and float8 cells with PostgreSQL's shortest
+round-trip routines at their own width. Use round-trip JSON number
+parsing for the staged reader and writer. Display precision is a
+session preference and must never determine a persisted value.
+Compare the binary representation with heap input before publication,
+after publication and independently in Parquet. Include signed zero,
+subnormals and finite extrema. This protects new writes. A previous
+loss of precision cannot be recovered from rounded text alone.

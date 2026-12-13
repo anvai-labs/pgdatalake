@@ -1104,6 +1104,33 @@ def encoded_rows(c, stock):
     c.report(case="b15-latin1", sizes=sizes)
 
 
+def float_roundtrip(c):
+    """The session display precision cannot change heap bits on either side of publish."""
+    import struct
+
+    c.sql(f"""CREATE TABLE floats(score bigint, f float8, r float4) USING lakehouse
+             WITH(write_mode='staged');
+             SELECT lakehouse.attach_table('floats', '{c.db}.float_bits', 'fdwcat');
+             CREATE TABLE oracle(score bigint, f float8, r float4);
+             INSERT INTO oracle SELECT g, sin(g::float8), sin(g::float8)::float4
+             FROM generate_series(1,1000) g;
+             INSERT INTO oracle VALUES (1001,'1.7976931348623157e308','3.4028235e38'),
+                (1002,'-0','-0'),(1003,'5e-324','1e-45');
+             SET extra_float_digits=0;
+             INSERT INTO floats SELECT * FROM oracle;""")
+    bits = "SELECT score,encode(float8send(f),'hex'),encode(float4send(r),'hex') FROM {} ORDER BY score"
+    expected = c.sql(bits.format("oracle"))
+    assert c.sql(bits.format("floats")) == expected
+    assert c.sql("SELECT lakehouse.publish_staged('floats')") == "1"
+    assert c.sql(bits.format("floats")) == expected
+    [path] = referenced_data_files(c.origin, "float_bits")
+    rows = pq.read_table(io.BytesIO(c.origin["objects"][path])).to_pylist()
+    actual = [f"{row['score']}|{struct.pack('>d', row['f']).hex()}|{struct.pack('>f', row['r']).hex()}"
+              for row in sorted(rows, key=lambda r: r["score"])]
+    assert actual == expected.splitlines()
+    c.report(case="float-bits", rows=len(actual))
+
+
 def nonfinite_staged(c):
     # A local commit must never persist a token that cannot be published.
     c.resets()
@@ -1238,6 +1265,7 @@ def exercise(db, directory, stock, latin=False):
     ns_uuid = {"cow_repeat": uuid4(), "events": uuid4(), "eventsb": uuid4(), "events_dates": uuid4(),
                "events_nan": uuid4(), "events_wide": uuid4()}
     ns_uuid["restored"] = uuid4()
+    ns_uuid["float_bits"] = uuid4()
     locations = {name: f"s3://warehouse/{db}{name}" for name in ns_uuid}
     objects = {"/v1/config?warehouse=smoke":
                b'{"defaults": {}, "overrides": {"prefix": "enrolled"}}'}
@@ -1245,7 +1273,7 @@ def exercise(db, directory, stock, latin=False):
     for name, uid in ns_uuid.items():
         d = directory / name
         d.mkdir()
-        rows = {"restored": 0, "cow_repeat": 0, "events": BASE_ROWS, "eventsb": 0, "events_dates": 0, "events_nan": 0,
+        rows = {"float_bits": 0, "restored": 0, "cow_repeat": 0, "events": BASE_ROWS, "eventsb": 0, "events_dates": 0, "events_nan": 0,
                 "events_wide": 0}[name]
         if rows:
             materialize(d, locations[name], uid, 1, rows)
@@ -1253,7 +1281,11 @@ def exercise(db, directory, stock, latin=False):
                 objects[f"/{locations[name].split('://', 1)[1]}/{path.name}"] = path.read_bytes()
         else:
             # an empty table: metadata with no snapshot, created by the fixture
-            fields = {"events_dates": [
+            fields = {"float_bits": [
+                        {"id": 1, "name": "score", "type": "long", "required": False},
+                        {"id": 2, "name": "f", "type": "double", "required": False},
+                        {"id": 3, "name": "r", "type": "float", "required": False}],
+                      "events_dates": [
                         {"id": 1, "name": "score", "type": "long", "required": False},
                         {"id": 2, "name": "d", "type": "date", "required": False}],
                      "events_nan": [
@@ -1321,6 +1353,7 @@ def exercise(db, directory, stock, latin=False):
             cow_repeat(c)
             cow_restored_sibling(c)
             nonfinite_staged(c)
+            float_roundtrip(c)
         ambiguous_write_head(c)
     print("fdw-direct-write: all cases green", flush=True)
 

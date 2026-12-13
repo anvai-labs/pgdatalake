@@ -7895,12 +7895,16 @@ unsafe fn inventory_plan(
         });
         // A history with no resolved head cannot justify reporting zero
         // physical files. An explicit pin is independent of the default.
-        let selected = selector
-            .as_ref()
-            .map_or_else(|| md.scan_head(), |_| Some(input.snapshot_id));
-        let valid = match selected {
-            Some(id) => id > 0 && md.snapshots.iter().filter(|s| s.snapshot_id == id).count() == 1,
-            None => md.snapshots.is_empty() && !md.refs.contains_key("main"),
+        let valid = if input.snapshot_id == 0 {
+            md.write_head().is_ok()
+        } else {
+            input.snapshot_id > 0
+                && md
+                    .snapshots
+                    .iter()
+                    .filter(|s| s.snapshot_id == input.snapshot_id)
+                    .count()
+                    == 1
         };
         if !valid {
             return Err(ReadError(

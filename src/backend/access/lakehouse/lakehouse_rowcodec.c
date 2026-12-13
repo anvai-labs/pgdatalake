@@ -21,6 +21,7 @@
 
 #include "access/htup_details.h"
 #include "catalog/pg_type.h"
+#include "common/shortest_dec.h"
 #include "fmgr.h"
 #include "lib/stringinfo.h"
 #include "miscadmin.h"
@@ -156,7 +157,7 @@ lakehouse_append_cell_json(StringInfoData *buf, Form_pg_attribute attr, Datum v,
 		case FLOAT8OID:
 			{
 				double		value = attr->atttypid == FLOAT4OID ? DatumGetFloat4(v) : DatumGetFloat8(v);
-				char	   *out;
+				char		out[DOUBLE_SHORTEST_DECIMAL_LEN];
 
 				if (isnan(value))
 					ereport(ERROR,
@@ -166,9 +167,11 @@ lakehouse_append_cell_json(StringInfoData *buf, Form_pg_attribute attr, Datum v,
 					ereport(ERROR,
 							(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
 							 errmsg("lakehouse: floats must be finite")));
-				out = DatumGetCString(attr->atttypid == FLOAT4OID
-									  ? DirectFunctionCall1(float4out, v)
-									  : DirectFunctionCall1(float8out, v));
+				/* Stored values must not depend on extra_float_digits. */
+				if (attr->atttypid == FLOAT4OID)
+					float_to_shortest_decimal_buf(DatumGetFloat4(v), out);
+				else
+					double_to_shortest_decimal_buf(value, out);
 				appendStringInfoString(buf, out);
 				break;
 			}

@@ -16,7 +16,8 @@ crate-type = ["staticlib", "rlib"]
 [dependencies]
 tempfile = "3"
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+# The staged row codec must round-trip every finite float bit pattern.
+serde_json = { version = "1", features = ["float_roundtrip"] }
 urlencoding = "2"
 uuid = { version = "1", features = ["v4", "serde"] }
 async-trait = "0.1"

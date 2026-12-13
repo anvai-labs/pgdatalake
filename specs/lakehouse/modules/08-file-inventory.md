@@ -118,3 +118,11 @@ as evidence of restoration. An unbound scan records when it needs the
 legacy mask. Reject overwrites that depend on the mask, since removing a
 tombstone from one manifest could revive rows from another. A historical
 source stays readable. Inventory never repairs the source implicitly.
+
+### Resolving a default snapshot · 2026-12-13
+
+For an unpinned default use the same history check as [05d](05d-parquet-emission.md#snapshot-and-capture-identity--2026-12-13).
+A supplied main must be a branch that agrees with current-snapshot-id.
+Refuse a conflict for both data_files and table_health. A permitted
+explicit snapshot still resolves independently by its unique ID. Keep
+the existing managed and bound pin checks in front of that lookup.
