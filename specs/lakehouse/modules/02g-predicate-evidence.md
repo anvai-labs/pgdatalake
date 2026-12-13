@@ -152,6 +152,13 @@ complete ordered definitions match, including source IDs, field IDs,
 names and transforms. This keeps committed rows readable when repair
 replay refuses redundant metadata. A conflicting definition always fails.
 Bound scans and replacement planning still require unique spec IDs.
+Before interpreting a tuple for deletes or pruning, compare any declared
+Avro partition spec ID with the list and table spec IDs. If the header has
+a partition definition, verify each field ID, source ID and transform.
+Reject malformed or contradictory headers before opening data files even
+when the predicate is disabled. Physical names and older field names may
+differ. An entirely untagged v1 header is checked in spec order and provides
+no new proof of physical field identity. This requires no extra object reads.
 No adapter interprets Iceberg partitions, fetches additional metadata or
 uses a hint to elide delete admission. Exact semantics stay with the host.
 

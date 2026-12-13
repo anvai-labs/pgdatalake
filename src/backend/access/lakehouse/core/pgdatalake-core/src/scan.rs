@@ -1978,6 +1978,14 @@ mod scoped_v3_delete_tests {
     }
 
     fn partitioned_manifest(ids: [Option<i32>; 2], version: Option<&[u8]>) -> Vec<u8> {
+        manifest_with_headers(ids, version, &[])
+    }
+
+    fn manifest_with_headers(
+        ids: [Option<i32>; 2],
+        version: Option<&[u8]>,
+        headers: &[(&str, String)],
+    ) -> Vec<u8> {
         use apache_avro::{types::Value, Schema as AvroSchema, Writer};
         use serde_json::json;
 
@@ -2010,6 +2018,11 @@ mod scoped_v3_delete_tests {
         }
         let schema = AvroSchema::parse(&layout).unwrap();
         let mut writer = Writer::new(&schema, Vec::new());
+        for (name, value) in headers {
+            writer
+                .add_user_metadata((*name).into(), value.as_bytes())
+                .unwrap();
+        }
         if let Some(version) = version {
             writer
                 .add_user_metadata("format-version".into(), version)
@@ -2053,6 +2066,59 @@ mod scoped_v3_delete_tests {
             {"source-id":7,"field-id":1000,"name":"score_value","transform":"identity"},
             {"source-id":7,"field-id":1001,"name":"score_bucket","transform":"bucket[1]"},
         ])
+    }
+
+    #[test]
+    fn declared_partition_evidence_must_agree_before_pruning() {
+        let mut renamed = partition_fields();
+        renamed[0]["name"] = serde_json::json!("previous_name");
+        let mut swapped = renamed.clone();
+        swapped[0]["field-id"] = serde_json::json!(1001);
+        swapped[1]["field-id"] = serde_json::json!(1000);
+        let mut wrong_source = renamed.clone();
+        wrong_source[0]["source-id"] = serde_json::json!(8);
+        let mut wrong_transform = renamed.clone();
+        wrong_transform[0]["transform"] = serde_json::json!("bucket[1]");
+        let mut duplicate = renamed.clone();
+        duplicate[1]["field-id"] = serde_json::json!(1000);
+        let predicate = predicate_from_json(&serde_json::json!({
+            "and":[{"op":"in","field":"score","type":"long","value":[20,30]}]
+        }))
+        .unwrap();
+        for (name, value, valid) in [
+            ("partition-spec", renamed.to_string(), true),
+            ("partition-spec-id", "0".to_owned(), true),
+            ("partition-spec-id", "42".to_owned(), false),
+            ("partition-spec", swapped.to_string(), false),
+            ("partition-spec", wrong_source.to_string(), false),
+            ("partition-spec", wrong_transform.to_string(), false),
+            ("partition-spec", duplicate.to_string(), false),
+            ("partition-spec", "[]".to_owned(), false),
+            ("partition-spec", "{".to_owned(), false),
+        ] {
+            let bytes = manifest_with_headers(
+                [Some(1000), Some(1001)],
+                Some(b"2"),
+                &[(name, value.clone())],
+            );
+            for scoped in [false, true] {
+                let result = plan_manifest_with_scope(
+                    FormatVersion::V3,
+                    bytes.clone(),
+                    &partition_fields(),
+                    Some(&predicate),
+                    scoped,
+                );
+                if valid {
+                    assert_eq!(result.unwrap().tasks.len(), 1);
+                } else {
+                    assert!(
+                        matches!(result, Err(StorageError::Decode(_))),
+                        "{name}={value}, scoped={scoped}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]

@@ -363,6 +363,59 @@ fn check_data_content(
     }
 }
 
+/// Verify evidence already present in the manifest. Physical Avro names and
+/// historical field names may differ. A field ID cannot change its source
+/// or transform within one spec.
+fn check_partition_header(
+    ctx: &ManifestContext<'_>,
+    declared_id: Option<&[u8]>,
+    declared_fields: Option<&[u8]>,
+    v1_layout: bool,
+) -> Result<(), StorageError> {
+    #[derive(serde::Deserialize)]
+    #[serde(rename_all = "kebab-case")]
+    struct HeaderBinding {
+        source_id: i64,
+        field_id: Option<i64>,
+        transform: String,
+    }
+    let invalid =
+        || StorageError::Decode("manifest partition header conflicts with table or list".into());
+    let spec = ctx.partition_spec;
+    if spec.spec_id != ctx.list_entry.partition_spec_id
+        || declared_id.is_some_and(|id| id != spec.spec_id.to_string().as_bytes())
+    {
+        return Err(invalid());
+    }
+    let Some(bytes) = declared_fields else {
+        return Ok(());
+    };
+    let fields: Vec<HeaderBinding> = serde_json::from_slice(bytes).map_err(|_| invalid())?;
+    if fields.len() != spec.fields.len() {
+        return Err(invalid());
+    }
+    // Older v1 partition headers may lack IDs altogether. Compare those
+    // definitions in spec order, without creating a new binding by name.
+    let untagged = v1_layout && fields.iter().all(|field| field.field_id.is_none());
+    let mut remaining = spec
+        .fields
+        .iter()
+        .map(|f| (f.field_id, f))
+        .collect::<BTreeMap<_, _>>();
+    for (field, ordered) in fields.iter().zip(&spec.fields) {
+        let id = if untagged {
+            ordered.field_id
+        } else {
+            field.field_id.ok_or_else(invalid)?
+        };
+        let expected = remaining.remove(&id).ok_or_else(invalid)?;
+        if field.source_id != expected.source_id || field.transform != expected.transform {
+            return Err(invalid());
+        }
+    }
+    Ok(())
+}
+
 fn parse_manifest_impl(
     bytes: &[u8],
     table_version: Option<FormatVersion>,
@@ -420,6 +473,14 @@ fn parse_manifest_impl(
     // An inherited v1 manifest may carry partition IDs. Bind those just as
     // for newer writers. A bare physical name never proves the transform.
     let partition_fields = if let Some(ctx) = &context {
+        if !ctx.replacement {
+            check_partition_header(
+                ctx,
+                metadata.get("partition-spec-id").map(Vec::as_slice),
+                metadata.get("partition-spec").map(Vec::as_slice),
+                v1_layout,
+            )?;
+        }
         let require_ids = ctx.scoped && (v3 || version == AvroManifestVersion::V2);
         partition_field_names(file_schema, ctx.partition_spec, require_ids)?
     } else {
