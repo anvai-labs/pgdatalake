@@ -88,6 +88,26 @@ fn partition_tuple(file: &DataFile) -> Option<&serde_json::Value> {
         .filter(|value| !value.is_null() && value.as_object().is_none_or(|obj| !obj.is_empty()))
 }
 
+// Ordinary planning retains only comparable field-ID-bound values.
+// Opaque fields and historical name-only tuples provide no comparison.
+fn conflicting_partition(data: &ScanTask, delete: &ScanTask) -> bool {
+    fn members(task: &ScanTask) -> Option<&serde_json::Map<String, serde_json::Value>> {
+        partition_tuple(&task.entry.data_file)?.as_object()
+    }
+    if data.partition_spec_id != delete.partition_spec_id {
+        return true;
+    }
+    if !data.partition_bound || !delete.partition_bound {
+        return false;
+    }
+    match (members(data), members(delete)) {
+        (Some(a), Some(b)) => a
+            .iter()
+            .any(|(key, v)| b.get(key).is_some_and(|other| other != v)),
+        _ => false,
+    }
+}
+
 pub(crate) struct DeletionVectorDescriptor<'a> {
     pub(crate) target: &'a str,
     pub(crate) file_size: u64,
@@ -125,6 +145,13 @@ impl<'a> DeletionVectorDescriptor<'a> {
 }
 
 impl ScanPlan {
+    fn selected_data_by_path(&self) -> BTreeMap<&str, &ScanTask> {
+        self.tasks
+            .iter()
+            .map(|t| (t.entry.data_file.file_path.as_str(), t))
+            .collect()
+    }
+
     /// The same evidence as the manifest planner, for filters or join keys
     /// that arrive only after admission. The index always names a data task.
     pub(crate) fn may_match(&self, index: usize, schema: &Schema, pred: &ScanPredicate) -> bool {
@@ -958,6 +985,10 @@ pub(crate) fn plan_snapshot(
     // never the data sequence, which a replacement can inherit. Without
     // ordering evidence keep the legacy exclusion for old COW snapshots.
     let mut legacy_tombstones = bound_root.is_none().then(std::collections::HashMap::new);
+    // Track only manifest-named ordinary DV targets. A filtered scan must
+    // distinguish a live, pruned file from a dangling manifest reference.
+    let mut ordinary_targets = BTreeSet::new();
+    let mut pruned_targets = Vec::new();
     // A COW tombstone identifies a data file by path. Delete entries may
     // share a path, even when one Puffin blob is removed and another lives.
     let is_data = |file: &DataFile| {
@@ -1007,6 +1038,11 @@ pub(crate) fn plan_snapshot(
             }
             // 13-review #6: data/delete file paths stay inside the root too
             check_read_object(&e.data_file.file_path, &md.location, bound_root)?;
+            if !scoped_v3 && e.data_file.file_format.eq_ignore_ascii_case("puffin") {
+                if let Some(target) = &e.data_file.referenced_data_file {
+                    ordinary_targets.insert(target.clone());
+                }
+            }
             live.push((mle, spec, can_prune_by_partition, e));
         }
     }
@@ -1104,10 +1140,6 @@ pub(crate) fn plan_snapshot(
                 }
             }
         }
-        if !selected {
-            continue;
-        }
-        files_after_pruning += 1;
         let task = ScanTask {
             sequence_number,
             entry: e,
@@ -1115,6 +1147,13 @@ pub(crate) fn plan_snapshot(
             partitioned,
             partition_bound: can_prune_by_partition,
         };
+        if !selected {
+            if ordinary_targets.contains(&task.entry.data_file.file_path) {
+                pruned_targets.push(task);
+            }
+            continue;
+        }
+        files_after_pruning += 1;
         if is_delete {
             delete_tasks.push(task);
             continue;
@@ -1123,6 +1162,45 @@ pub(crate) fn plan_snapshot(
             .ok_or_else(|| StorageError::Decode("snapshot row count exceeds i64".into()))?;
         data_files += 1;
         tasks.push(task);
+    }
+
+    if !ordinary_targets.is_empty() {
+        // This index exists only during planning. Never open pruned files.
+        let mut targets = BTreeMap::new();
+        for data in tasks.iter().chain(&pruned_targets) {
+            let path = data.entry.data_file.file_path.as_str();
+            if ordinary_targets.contains(path) && targets.insert(path, data).is_some() {
+                return Err(StorageError::Decode(
+                    "duplicate live deletion vector target".into(),
+                ));
+            }
+        }
+        for delete in &delete_tasks {
+            let file = &delete.entry.data_file;
+            if !file.file_format.eq_ignore_ascii_case("puffin")
+                || file.referenced_data_file.is_none()
+            {
+                continue;
+            }
+            let dv = DeletionVectorDescriptor::read(file)?;
+            let data = targets.get(dv.target).ok_or_else(|| {
+                StorageError::Decode("live deletion vector references no live data file".into())
+            })?;
+            if conflicting_partition(data, delete) {
+                return Err(StorageError::Decode(
+                    "deletion vector partition differs from its referenced data file".into(),
+                ));
+            }
+            if delete.sequence_number >= data.sequence_number
+                && u64::try_from(data.entry.data_file.record_count)
+                    .ok()
+                    .is_none_or(|rows| dv.cardinality > rows)
+            {
+                return Err(StorageError::Decode(
+                    "deletion vector cardinality exceeds the referenced data file row count".into(),
+                ));
+            }
+        }
     }
 
     Ok(ScanPlan {
@@ -1200,6 +1278,7 @@ fn load_row_deletes_from_files(
         ..Default::default()
     };
     load_manifest_deletion_vectors(plan, &open, &mut loaded, skip_file_head)?;
+    let mut position_targets = None;
     for t in &plan.delete_tasks {
         let file = &t.entry.data_file;
         if file.file_format.eq_ignore_ascii_case("puffin") {
@@ -1260,25 +1339,41 @@ fn load_row_deletes_from_files(
                             )))
                         }
                     };
-                    if let Some(data_files) = &plan.scoped_v3_data {
+                    if file
+                        .referenced_data_file
+                        .as_ref()
+                        .is_some_and(|path| *path != fp)
+                        || loaded.deletion_vectors.contains_key(&fp)
+                    {
+                        continue;
+                    }
+                    let rows = if let Some(data_files) = &plan.scoped_v3_data {
                         let Some(target) = data_files.get(&fp) else {
                             continue;
                         };
-                        if file
-                            .referenced_data_file
-                            .as_ref()
-                            .is_some_and(|path| *path != fp)
-                            || t.sequence_number < target.sequence_number
-                            || !target.same_partition(t)
-                            || loaded.deletion_vectors.contains_key(&fp)
+                        if t.sequence_number < target.sequence_number || !target.same_partition(t) {
+                            continue;
+                        }
+                        target.record_count
+                    } else {
+                        let targets =
+                            position_targets.get_or_insert_with(|| plan.selected_data_by_path());
+                        let Some(target) = targets.get(fp.as_str()) else {
+                            continue;
+                        };
+                        if t.sequence_number < target.sequence_number
+                            || conflicting_partition(target, t)
                         {
                             continue;
                         }
-                        if pos >= target.record_count {
-                            return Err(StorageError::Decode(
-                                "position delete exceeds the referenced data file row count".into(),
-                            ));
-                        }
+                        u64::try_from(target.entry.data_file.record_count).map_err(|_| {
+                            StorageError::Decode("negative position delete target row count".into())
+                        })?
+                    };
+                    if pos >= rows {
+                        return Err(StorageError::Decode(
+                            "position delete exceeds the referenced data file row count".into(),
+                        ));
                     }
                     loaded
                         .positions_by_file
@@ -1391,29 +1486,30 @@ fn load_manifest_deletion_vectors(
     // Ordinary plans retain only selected data tasks. Build this index lazily
     // so scans without Puffin descriptors pay no per-data-file allocation.
     let mut ordinary = None;
-    let mut selected_target = |path: &str| -> Result<Option<(i64, u64)>, StorageError> {
-        if let Some(data_files) = &plan.scoped_v3_data {
-            let target = data_files.get(path).ok_or_else(|| {
-                StorageError::Decode("live deletion vector references no live data file".into())
+    let mut selected_target =
+        |path: &str, delete: &ScanTask| -> Result<Option<(i64, u64)>, StorageError> {
+            if let Some(data_files) = &plan.scoped_v3_data {
+                let target = data_files.get(path).ok_or_else(|| {
+                    StorageError::Decode("live deletion vector references no live data file".into())
+                })?;
+                return Ok(target
+                    .selected
+                    .then_some((target.sequence_number, target.record_count)));
+            }
+            let selected = ordinary.get_or_insert_with(|| plan.selected_data_by_path());
+            let Some(target) = selected.get(path) else {
+                return Ok(None);
+            };
+            if conflicting_partition(target, delete) {
+                return Err(StorageError::Decode(
+                    "deletion vector partition differs from its referenced data file".into(),
+                ));
+            }
+            let rows = u64::try_from(target.entry.data_file.record_count).map_err(|_| {
+                StorageError::Decode("negative deletion vector target row count".into())
             })?;
-            return Ok(target
-                .selected
-                .then_some((target.sequence_number, target.record_count)));
-        }
-        let selected = ordinary.get_or_insert_with(|| {
-            plan.tasks
-                .iter()
-                .map(|t| (t.entry.data_file.file_path.as_str(), t))
-                .collect::<BTreeMap<_, _>>()
-        });
-        let Some(target) = selected.get(path) else {
-            return Ok(None);
+            Ok(Some((target.sequence_number, rows)))
         };
-        let rows = u64::try_from(target.entry.data_file.record_count).map_err(|_| {
-            StorageError::Decode("negative deletion vector target row count".into())
-        })?;
-        Ok(Some((target.sequence_number, rows)))
-    };
     for task in &plan.delete_tasks {
         let file = &task.entry.data_file;
         if !file.file_format.eq_ignore_ascii_case("puffin") {
@@ -1432,10 +1528,7 @@ fn load_manifest_deletion_vectors(
                 || (file.record_count == 0
                     && file.content_size_in_bytes == Some(file.file_size_in_bytes)))
         {
-            if legacy
-                .insert(file.file_path.as_str(), task.sequence_number)
-                .is_some()
-            {
+            if legacy.insert(file.file_path.as_str(), task).is_some() {
                 return Err(StorageError::Decode(
                     "ambiguous legacy Puffin entries".into(),
                 ));
@@ -1456,7 +1549,7 @@ fn load_manifest_deletion_vectors(
                 "manifest entries disagree on Puffin file size".into(),
             ));
         }
-        let Some((sequence, rows)) = selected_target(descriptor.target)? else {
+        let Some((sequence, rows)) = selected_target(descriptor.target, task)? else {
             continue;
         };
         if task.sequence_number >= sequence {
@@ -1469,7 +1562,8 @@ fn load_manifest_deletion_vectors(
     }
     // Historical local fixtures predate range descriptors. Only an
     // unambiguous, descriptor-free single-vector container can use this path.
-    for (path, delete_sequence) in legacy {
+    for (path, task) in legacy {
+        let delete_sequence = task.sequence_number;
         if sizes.contains_key(path) {
             return Err(StorageError::Decode(
                 "mixed legacy and selected Puffin entries".into(),
@@ -1477,13 +1571,18 @@ fn load_manifest_deletion_vectors(
         }
         let (io, key) = open(path)?;
         let bytes = crate::cache::cached_get_bytes(&io, &key)?;
+        if usize::try_from(task.entry.data_file.file_size_in_bytes) != Ok(bytes.len()) {
+            return Err(StorageError::Decode(
+                "legacy Puffin size differs from manifest".into(),
+            ));
+        }
         let vectors = crate::puffin::decode_dv_container(&bytes)?;
         let [dv] = vectors.as_slice() else {
             return Err(StorageError::Decode(
                 "ambiguous legacy Puffin container".into(),
             ));
         };
-        let Some((sequence, rows)) = selected_target(&dv.referenced_data_file)? else {
+        let Some((sequence, rows)) = selected_target(&dv.referenced_data_file, task)? else {
             continue;
         };
         if delete_sequence < sequence {
@@ -2168,6 +2267,84 @@ mod scoped_v3_delete_tests {
     }
 
     #[test]
+    fn position_rows_apply_only_to_the_target_partition() {
+        use arrow::array::{Int64Array, RecordBatch, StringArray};
+        use arrow::datatypes::{DataType, Field, Schema as ArrowSchema};
+        use std::sync::Arc;
+        let field = |name: &str, ty, id: i32| {
+            Field::new(name, ty, false).with_metadata(std::collections::HashMap::from([(
+                "PARQUET:field_id".into(),
+                id.to_string(),
+            )]))
+        };
+        let schema = Arc::new(ArrowSchema::new(vec![
+            field("file_path", DataType::Utf8, 2_147_483_546),
+            field("pos", DataType::Int64, 2_147_483_545),
+        ]));
+        let batch = RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(StringArray::from(vec![DATA])),
+                Arc::new(Int64Array::from(vec![1])),
+            ],
+        )
+        .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("positions.parquet");
+        let mut writer = parquet::arrow::ArrowWriter::try_new(
+            std::fs::File::create(&path).unwrap(),
+            batch.schema(),
+            None,
+        )
+        .unwrap();
+        writer.write(&batch).unwrap();
+        writer.close().unwrap();
+        crate::storage::test_allow_local_stores();
+        let mut delete = vector();
+        delete.partition_bound = true;
+        let file = &mut delete.entry.data_file;
+        file.file_format = "PARQUET".into();
+        file.file_path = format!("file://{}", path.display());
+        file.file_size_in_bytes = i64::try_from(path.metadata().unwrap().len()).unwrap();
+        file.content_offset = None;
+        file.content_size_in_bytes = None;
+        file.referenced_data_file = None;
+        let mut data = delete.clone();
+        data.entry.data_file.file_path = DATA.into();
+        data.entry.data_file.content = DataContent::Data;
+        data.entry.data_file.record_count = 2;
+        let mut plan = plan(delete);
+        plan.scoped_v3_data = None;
+        plan.tasks.push(data);
+        let table = Schema {
+            struct_type: crate::catalog::metadata::IcebergTypeMarker::Struct,
+            schema_id: 0,
+            identifier_field_ids: vec![],
+            fields: vec![],
+        };
+        for mode in [None, Some(ScopedFieldMode::Stable)] {
+            for (spec, region, applies) in
+                [(1, "east", false), (2, "west", false), (1, "west", true)]
+            {
+                plan.delete_tasks[0].partition_spec_id = spec;
+                plan.delete_tasks[0].entry.data_file.partition =
+                    Some(serde_json::json!({"region":region}));
+                let loaded =
+                    load_row_deletes_from_files(&plan, &table, mode, |p| open_for(p, None), false)
+                        .unwrap();
+                assert_eq!(
+                    loaded
+                        .for_task(DATA, 2, true)
+                        .unwrap()
+                        .positions
+                        .contains(&1),
+                    applies
+                );
+            }
+        }
+    }
+
+    #[test]
     fn ordinary_shared_puffin_applies_only_the_manifest_range() {
         use crate::puffin::encode_deletion_vector;
         let other = format!("{ROOT}/data/other.parquet");
@@ -2264,6 +2441,18 @@ mod scoped_v3_delete_tests {
         assert_eq!(openings.get(), 1);
         assert_eq!(both.deletion_vectors.len(), 2);
         assert!(both.deletion_vectors[&other].1.contains(0));
+        let mut conflict = plan.clone();
+        conflict.tasks[0].partition_bound = true;
+        conflict.delete_tasks[0].partition_bound = true;
+        conflict.delete_tasks[0].entry.data_file.partition =
+            Some(serde_json::json!({"region": "east"}));
+        assert!(matches!(read(&conflict), Err(StorageError::Decode(_))));
+        // An opaque member is absent from the ordinary partition map.
+        // Missing evidence cannot prove the tuples contradictory.
+        conflict.delete_tasks[0].entry.data_file.partition = Some(serde_json::json!({}));
+        assert_eq!(read(&conflict).unwrap().deletion_vectors.len(), 1);
+        conflict.delete_tasks[0].partition_spec_id += 1;
+        assert!(matches!(read(&conflict), Err(StorageError::Decode(_))));
         let mut legacy = plan.clone();
         let file = &mut legacy.delete_tasks[0].entry.data_file;
         file.content_size_in_bytes = None;
@@ -3066,7 +3255,9 @@ mod tests {
             writer.append(entry).unwrap();
         }
         std::fs::write(dir.path().join("dv.avro"), writer.into_inner().unwrap()).unwrap();
-        build_manifest_list(dir.path(), &[("dv.avro", 0, 1, 1)]).unwrap();
+        let data = format!("{root}/b.parquet");
+        build_manifest(dir.path(), "b.avro", &[(0, &data, 4)]).unwrap();
+        build_manifest_list(dir.path(), &[("dv.avro", 0, 1, 1), ("b.avro", 0, 1, 0)]).unwrap();
         let md: TableMetadata = serde_json::from_value(serde_json::json!({
             "format-version":3, "table-uuid":"9c12d441-03fe-11ed-8122-d358e75d12eb",
             "location":root, "schemas":[{"type":"struct","schema-id":0,"fields":[]}],
@@ -3082,6 +3273,15 @@ mod tests {
             Some(36)
         );
         assert!(!plan.relies_on_legacy_mask);
+        // The same reference without a live target must never be treated
+        // as a file skipped by the predicate.
+        build_manifest_list_named(dir.path(), "dangling.avro", &[("dv.avro", 0, 1, 1)]).unwrap();
+        let mut md = md;
+        md.snapshots[0].manifest_list = format!("{root}/dangling.avro");
+        assert!(matches!(
+            plan_scan(&md, None, None, None),
+            Err(StorageError::Decode(_))
+        ));
     }
 
     /// A table with no snapshots (freshly created) plans to zero tasks with
@@ -4905,6 +5105,14 @@ mod dv_fixture_tests {
             "positions 2,4 deleted => ids 3,5 gone"
         );
         let mut older = plan.clone();
+        let mut wrong_size = plan.clone();
+        let f = &mut wrong_size.delete_tasks[0].entry.data_file;
+        f.file_size_in_bytes += 20;
+        f.content_size_in_bytes = Some(f.file_size_in_bytes);
+        assert!(matches!(
+            load_row_deletes(&wrong_size, None, schema),
+            Err(StorageError::Decode(_))
+        ));
         older.tasks[0].sequence_number = 1;
         older.delete_tasks[0].sequence_number = 0;
         assert!(load_row_deletes(&older, None, schema)

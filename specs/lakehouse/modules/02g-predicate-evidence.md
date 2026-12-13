@@ -43,6 +43,10 @@ the selected data file. Ignore unreferenced siblings, even when an older
 blob names another selected file. A pruned or newer target needs no blob
 read. Scoped admission still checks the complete snapshot inventory.
 Ordinary scans cannot infer scoped eligibility from the presence of a DV.
+Check named targets against the live inventory even when a predicate
+excludes the target. Missing targets, differing spec IDs and contradictory
+ID-bound partition values fail the scan. An omitted opaque field cannot
+establish a conflict. Scoped v3 still requires the complete tuple.
 Limit the historical copy-on-write path mask to actual data files. An
 Iceberg DELETED entry for one blob leaves an EXISTING sibling live at the
 same object path. Resolve visibility at the manifest entry before opening
@@ -53,6 +57,7 @@ legacy containers fail the scan. The historical ordinary fixture has no
 target or offset and uses the entire object size with a zero record count.
 Only ordinary descriptor-free, single-vector objects can use the older
 decoder. Accept historical data or position-delete content on this path.
+Verify the actual byte length against the declared file size.
 The target comes from the blob. Skip a pruned target or one with a newer
 data sequence, check positions against the selected target's row count
 and retain the actual delete sequence for the task-level recheck.
