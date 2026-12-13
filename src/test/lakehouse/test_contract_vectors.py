@@ -16,6 +16,13 @@ class ContractVectors(unittest.TestCase):
         if cls.vectors["version"] != 1:
             raise ValueError("expected contract version 1")
 
+    def test_stock_receipt_matches_install_default(self):
+        receipt = json.loads(FIXTURE.with_name("stock-reader-v1.json").read_text())["receipt"]
+        control = Path(__file__).resolve().parents[3] / "src/backend/access/lakehouse/stock/lakehouse.control"
+        defaults = [line.partition("=")[2].strip() for line in control.read_text().splitlines()
+                    if line.partition("=")[0].strip() == "default_version"]
+        self.assertEqual(defaults, [f"'{receipt['extension_version']}'"])
+
     def test_catalog_to_embedded_reader_handoff(self):
         catalog = json.loads(FIXTURE.with_name("catalog-contract-v1.json").read_text())
         reader = json.loads(FIXTURE.with_name("embedded-reader-v1.json").read_text())
