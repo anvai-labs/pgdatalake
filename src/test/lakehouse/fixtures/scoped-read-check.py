@@ -356,6 +356,40 @@ def exercise(db, parent, child, prefix, route, enrolled):
                 assert object_requests.count(("GET", metadata_path)) == 1, object_requests
                 print(f"{name}: {len(object_requests)} scoped storage requests", flush=True)
 
+            # Two bound scans of one pinned table in one statement share the
+            # statement's handle (spec 23 §4; module 06b, 2026-12-12). A
+            # self-join admits each scan (two catalog requests and the
+            # metadata objects of each) and reads every data file once: its
+            # data requests are one scan's. With the setting off it reads them
+            # twice. A bare count(*) answers from the manifest, so both
+            # statements sum: the scans read.
+            parquet = lambda requests: sorted(request for request in requests
+                                              if request[1].endswith(".parquet"))
+            catalog_requests.clear()
+            object_requests.clear()
+            joined = sql(db, "SELECT sum(a.id) FROM parent_rows a JOIN parent_rows b ON a.id = b.id")
+            # ids 10, 20, 20 and 30: 1 + 2 x 2 + 1 equal pairs, 10 + 4 x 20 + 30
+            assert joined == "120", joined
+            assert catalog_requests == [("GET", route)] * 2, catalog_requests
+            assert object_requests.count(("GET", metadata_path)) == 2, object_requests
+            join_parquet = parquet(object_requests)
+            catalog_requests.clear()
+            object_requests.clear()
+            single = sql(db, "SELECT sum(id) FROM parent_rows")
+            assert single == "80", single
+            single_parquet = parquet(object_requests)
+            catalog_requests.clear()
+            object_requests.clear()
+            off = sql(db, "SET lakehouse.reuse_scope = off; "
+                      "SELECT sum(a.id) FROM parent_rows a JOIN parent_rows b ON a.id = b.id; "
+                      "RESET lakehouse.reuse_scope")
+            assert off == joined, off
+            off_parquet = parquet(object_requests)
+            assert single_parquet and join_parquet == single_parquet, (join_parquet, single_parquet)
+            assert off_parquet == sorted(single_parquet * 2), (off_parquet, single_parquet)
+            print(f"two bound scans of one table: {len(join_parquet)} data requests in one "
+                  f"statement, {len(off_parquet)} with the setting off", flush=True)
+
             check_catalog_cancel(db, "headers", "SELECT array_agg(id ORDER BY id) FROM parent_rows",
                                  "{10,20,20,30}", state, catalog_requests, object_requests, route)
             explain = sql(db, "EXPLAIN (FORMAT JSON) SELECT count(*) FROM parent_rows")

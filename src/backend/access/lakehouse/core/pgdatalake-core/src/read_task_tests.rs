@@ -2282,10 +2282,71 @@ fn a_bound_scan_follows_the_statement_taken_up_last() {
         "the cursor's scan follows the cursor's start, not the later statement's"
     );
     scope::set_running(1, false);
-    assert_eq!(handles(), sharing, "the later statement shares again");
+    // The later statement shares again, and more: its second scan of the
+    // pinned table takes the handle its first one opened (2026-12-12), so
+    // only the observation is fetched.
+    assert_eq!(
+        handles(),
+        (1, sharing.1),
+        "the later statement shares again"
+    );
 
     scope::leave(2);
     scope::leave(1);
+}
+
+/// Spec 23 §4 and module 06b (2026-12-12): two bound scans of one pinned
+/// table inside one statement share the statement's storage handle. The first
+/// opens it; the second reads through a clone and costs the observation only.
+/// A later statement and a statement with the setting off open one each.
+#[test]
+fn two_bound_scans_of_one_pinned_table_share_the_statement_handle() {
+    use crate::reuse::scope::{self, ReuseScope};
+
+    let fixture = SignedFixture::ordinary();
+    let handles = || {
+        let before = crate::storage::test_remote_opens();
+        let read = fixture.plan(None).prepare().unwrap();
+        let mut rows_seen = 0;
+        for task in 0..2 {
+            let mut rows = read
+                .open_task(task, &["score"], ReadTaskOptions::default())
+                .unwrap();
+            while rows.next().unwrap() {
+                rows_seen += 1;
+            }
+        }
+        (crate::storage::test_remote_opens() - before, rows_seen)
+    };
+
+    scope::set_mode(ReuseScope::Statement);
+    scope::enter(1);
+    let first = handles();
+    assert_eq!(first.0, 2, "the observation, then the scan's one handle");
+    assert_eq!(
+        handles(),
+        (1, first.1),
+        "the statement's second scan of the table reads through its first one's handle"
+    );
+    scope::leave(1);
+
+    // Nothing survives the statement (R2).
+    scope::enter(2);
+    assert_eq!(
+        handles().0,
+        2,
+        "a later statement opens its own handle for the table"
+    );
+    scope::leave(2);
+
+    // With the setting off nothing is shared: the observation, then a handle
+    // for each metadata object and each data file, in both scans.
+    scope::set_mode(ReuseScope::Off);
+    scope::enter(3);
+    assert_eq!(handles().0, 7);
+    assert_eq!(handles().0, 7);
+    scope::leave(3);
+    scope::set_mode(ReuseScope::Statement);
 }
 
 /// Spec 23 §4, seam: a published reader's footer lookahead opens its wave of

@@ -1,0 +1,3574 @@
+{
+  "record": "Before and after of the statement-shared bound handle (spec 23 section 4; module 06b): the shipped q35 with lakehouse.agg_pullup on, the server's own settings besides lakehouse.stats_source = recorded and max_parallel_workers_per_gather = 0",
+  "date_utc": "2026-12-12",
+  "protocol": {
+    "runner": "experiments.py: one backend per runner invocation, one warmup and five recorded attempts per cell, the result digest checked on every attempt, lakehouse.origin_stats() read since its reset before each attempt and lakehouse.cache_stats() from just before it to just after it",
+    "cells": "X0 is the server's defaults; X2p1 sets lakehouse.range_prefetch_concurrency = 1, so the pair is read at two prefetch widths",
+    "cluster": "both arms of a host ran on one cluster, initialized by the before build's binaries; the after build's install tree replaced the before's between the arms (stop, install, start, ALTER EXTENSION UPDATE), over the same attachments and the same recorded statistics",
+    "bound": "three foreign tables on bound servers at exact pins; the plan scans catalog_sales and date_dim twice, each scan through its own handle before the change and through one shared handle after it",
+    "unb": "the same remote tables with three columns each on one ordinary server; they already shared the statement's handle, so this pair measures the noise of the method"
+  },
+  "evidence": {
+    "class": "Local runtime (RULES section 10): PostgreSQL and the extension on the host each entry names under `where`, with the catalog and object store its topology names",
+    "request_counts": "the server's own origin ledger per attempt: logical operations, not a wire capture",
+    "latency": "medians of five after a warmup, each cell begun only with the host's one-minute load average below 3; not a provider claim, and not comparable between hosts"
+  },
+  "hosts": {
+    "lan": {
+      "profile_id": "wsl2-dev",
+      "server_host": {
+        "kernel": "6.18.33.2-microsoft-standard-WSL2",
+        "os": "Ubuntu 24.04.4 LTS",
+        "wsl": "WSL2",
+        "cpu_model": "AMD Ryzen 9 7950X 16-Core Processor",
+        "cpus_allowed": 16,
+        "mem_total_kib": 131905072,
+        "storage_class": "sda..sde Virtual Disk, ROTA 1 (as WSL2 reports its virtual disks; the physical device class is not visible from inside WSL2)"
+      },
+      "topology": {
+        "postgresql": "this WSL2 host, unix socket",
+        "catalog": "Lakekeeper on ds3 over the LAN, warehouse 'smoke'",
+        "object_store": "Garage on ds3 over the LAN, bucket 'warehouse'",
+        "route": "loopback TCP forwarders on the server host, 127.0.0.1:18181 to ds3:8181 for the catalog and 127.0.0.1:19000 to ds3:19000 for S3, as the bound read profile requires cleartext only on https or a numeric loopback host. The object-store credentials are the rig's own; they are in no record."
+      },
+      "before": {
+        "build": {
+          "source_sha": "37d80308cc08830050075efa6d5e4a8a37043c2a",
+          "package_sha256": "ee24827fa2514219e2b02b01deb5dc977a4536708499d6dab38500a4b721c6b7",
+          "package": "lakehouse.so of the kept install tree build/ba/tip-install, as the setup suite wrote it",
+          "buildtype": "release",
+          "cc": "gcc 14.2.0",
+          "extension_version": "1.43",
+          "note": "lakehouse-dev tip: the build before the change"
+        },
+        "cells": [
+          {
+            "cell": "X0",
+            "settings": {},
+            "n": 5,
+            "median_seconds": 2.043378,
+            "min_seconds": 1.930723,
+            "max_seconds": 2.06605,
+            "all_digests_ok": true,
+            "sha256": "2de8c7c8f1e046e22cc4dd295fb46c25804e78f50969eb49d05023cac90811de",
+            "origin": {
+              "head_gets": 0,
+              "range_gets": 100,
+              "whole_gets": 10,
+              "stream_gets": 5,
+              "range_bytes": 17778251,
+              "whole_bytes": 49388,
+              "stream_bytes": 4246
+            },
+            "requests_same_on_every_attempt": true,
+            "range_gets_on_every_attempt": [
+              100
+            ],
+            "cache": {
+              "hits": 0,
+              "misses": 110,
+              "fetched_bytes": 17827639,
+              "used_bytes_after": 35655278,
+              "entries_after": 220
+            },
+            "cache_hits_on_every_attempt": [
+              0
+            ],
+            "cache_misses_on_every_attempt": [
+              110
+            ],
+            "plan": {
+              "gather": false,
+              "foreign_scans": 5,
+              "node_list_sha256": "a139f32f447f148691b4001ea06cad67a1f7db5282d9bc19d68e8298cd4ef48d"
+            },
+            "backend_pid": 1761074,
+            "loadavg_at_start": [
+              "2.49",
+              "3.84",
+              "6.61"
+            ],
+            "loadavg_at_end": [
+              "2.69",
+              "3.81",
+              "6.56"
+            ],
+            "started_utc": "2026-12-12T16:08:05Z",
+            "finished_utc": "2026-12-12T16:08:19Z"
+          },
+          {
+            "cell": "X2p1",
+            "settings": {
+              "lakehouse.range_prefetch_concurrency": "1"
+            },
+            "n": 5,
+            "median_seconds": 2.496042,
+            "min_seconds": 2.264442,
+            "max_seconds": 3.533604,
+            "all_digests_ok": true,
+            "sha256": "2de8c7c8f1e046e22cc4dd295fb46c25804e78f50969eb49d05023cac90811de",
+            "origin": {
+              "head_gets": 0,
+              "range_gets": 100,
+              "whole_gets": 10,
+              "stream_gets": 5,
+              "range_bytes": 17778251,
+              "whole_bytes": 49388,
+              "stream_bytes": 4246
+            },
+            "requests_same_on_every_attempt": true,
+            "range_gets_on_every_attempt": [
+              100
+            ],
+            "cache": {
+              "hits": 0,
+              "misses": 110,
+              "fetched_bytes": 17827639,
+              "used_bytes_after": 160448751,
+              "entries_after": 990
+            },
+            "cache_hits_on_every_attempt": [
+              0
+            ],
+            "cache_misses_on_every_attempt": [
+              110
+            ],
+            "plan": {
+              "gather": false,
+              "foreign_scans": 5,
+              "node_list_sha256": "a139f32f447f148691b4001ea06cad67a1f7db5282d9bc19d68e8298cd4ef48d"
+            },
+            "backend_pid": 1761074,
+            "loadavg_at_start": [
+              "2.69",
+              "3.81",
+              "6.56"
+            ],
+            "loadavg_at_end": [
+              "3.74",
+              "3.99",
+              "6.57"
+            ],
+            "started_utc": "2026-12-12T16:08:19Z",
+            "finished_utc": "2026-12-12T16:08:37Z"
+          },
+          {
+            "cell": "X0",
+            "settings": {},
+            "n": 5,
+            "median_seconds": 1.42552,
+            "min_seconds": 1.421913,
+            "max_seconds": 1.465355,
+            "all_digests_ok": true,
+            "sha256": "2de8c7c8f1e046e22cc4dd295fb46c25804e78f50969eb49d05023cac90811de",
+            "origin": {
+              "head_gets": 0,
+              "range_gets": 54,
+              "whole_gets": 9,
+              "stream_gets": 0,
+              "range_bytes": 8930577,
+              "whole_bytes": 31120,
+              "stream_bytes": 0
+            },
+            "requests_same_on_every_attempt": true,
+            "range_gets_on_every_attempt": [
+              54
+            ],
+            "cache": {
+              "hits": 50,
+              "misses": 60,
+              "fetched_bytes": 8959168,
+              "used_bytes_after": 267505282,
+              "entries_after": 1660
+            },
+            "cache_hits_on_every_attempt": [
+              50
+            ],
+            "cache_misses_on_every_attempt": [
+              60
+            ],
+            "plan": {
+              "gather": false,
+              "foreign_scans": 5,
+              "node_list_sha256": "a139f32f447f148691b4001ea06cad67a1f7db5282d9bc19d68e8298cd4ef48d"
+            },
+            "backend_pid": 1761074,
+            "loadavg_at_start": [
+              "2.32",
+              "3.67",
+              "5.90"
+            ],
+            "loadavg_at_end": [
+              "2.59",
+              "3.68",
+              "5.88"
+            ],
+            "started_utc": "2026-12-12T16:12:37Z",
+            "finished_utc": "2026-12-12T16:12:48Z"
+          },
+          {
+            "cell": "X2p1",
+            "settings": {
+              "lakehouse.range_prefetch_concurrency": "1"
+            },
+            "n": 5,
+            "median_seconds": 1.573344,
+            "min_seconds": 1.556133,
+            "max_seconds": 2.462757,
+            "all_digests_ok": true,
+            "sha256": "2de8c7c8f1e046e22cc4dd295fb46c25804e78f50969eb49d05023cac90811de",
+            "origin": {
+              "head_gets": 0,
+              "range_gets": 54,
+              "whole_gets": 9,
+              "stream_gets": 0,
+              "range_bytes": 8930577,
+              "whole_bytes": 31120,
+              "stream_bytes": 0
+            },
+            "requests_same_on_every_attempt": true,
+            "range_gets_on_every_attempt": [
+              54
+            ],
+            "cache": {
+              "hits": 50,
+              "misses": 60,
+              "fetched_bytes": 8959168,
+              "used_bytes_after": 268217455,
+              "entries_after": 1668
+            },
+            "cache_hits_on_every_attempt": [
+              50
+            ],
+            "cache_misses_on_every_attempt": [
+              60
+            ],
+            "plan": {
+              "gather": false,
+              "foreign_scans": 5,
+              "node_list_sha256": "a139f32f447f148691b4001ea06cad67a1f7db5282d9bc19d68e8298cd4ef48d"
+            },
+            "backend_pid": 1761074,
+            "loadavg_at_start": [
+              "2.59",
+              "3.68",
+              "5.88"
+            ],
+            "loadavg_at_end": [
+              "2.24",
+              "3.55",
+              "5.80"
+            ],
+            "started_utc": "2026-12-12T16:12:48Z",
+            "finished_utc": "2026-12-12T16:12:59Z"
+          },
+          {
+            "cell": "X0",
+            "settings": {},
+            "n": 5,
+            "median_seconds": 15.377325,
+            "min_seconds": 14.599715,
+            "max_seconds": 15.707868,
+            "all_digests_ok": true,
+            "sha256": "9cf7764f9d5a2dfe6b7e1c8ac0ab869f4ffd69bc74b1a378c7c7d735cfaed781",
+            "origin": {
+              "head_gets": 0,
+              "range_gets": 496,
+              "whole_gets": 22,
+              "stream_gets": 5,
+              "range_bytes": 189370852,
+              "whole_bytes": 200775,
+              "stream_bytes": 5924
+            },
+            "requests_same_on_every_attempt": true,
+            "range_gets_on_every_attempt": [
+              496
+            ],
+            "cache": {
+              "hits": 0,
+              "misses": 518,
+              "fetched_bytes": 189571627,
+              "used_bytes_after": 268355271,
+              "entries_after": 702
+            },
+            "cache_hits_on_every_attempt": [
+              0
+            ],
+            "cache_misses_on_every_attempt": [
+              518
+            ],
+            "plan": {
+              "gather": false,
+              "foreign_scans": 5,
+              "node_list_sha256": "e0c086cff0f362e9c099c23aed137eec9cd02f8c15ca32c695371eebbcd3842b"
+            },
+            "backend_pid": 1761074,
+            "loadavg_at_start": [
+              "2.24",
+              "3.55",
+              "5.80"
+            ],
+            "loadavg_at_end": [
+              "4.26",
+              "3.91",
+              "5.68"
+            ],
+            "started_utc": "2026-12-12T16:12:59Z",
+            "finished_utc": "2026-12-12T16:14:47Z"
+          }
+        ],
+        "sha256": "f3557ee5f5df2bc9fa7b269d4009531570090a408d607b9924855728612ca72c",
+        "cells_missing": [
+          "sf10/bound/X2p1",
+          "sf10/unb/X0",
+          "sf10/unb/X2p1"
+        ]
+      },
+      "after": {
+        "build": {
+          "source_sha": "301b6b1a2affa44c059effebcf124f8a7edd5087",
+          "package_sha256": "4e2bb7a7dbb3eed461a822c855de0b6b2e4e42b0e8a20596b7eeac23b315402f",
+          "package": "lakehouse.so of the kept install tree build/ba/step5-install, as the setup suite wrote it",
+          "buildtype": "release",
+          "cc": "gcc 14.2.0",
+          "extension_version": "1.43",
+          "note": "the branch's code commit: two bound scans of one pinned table share the statement's handle"
+        },
+        "cells": [
+          {
+            "cell": "X0",
+            "settings": {},
+            "n": 5,
+            "median_seconds": 1.53979,
+            "min_seconds": 1.523594,
+            "max_seconds": 1.58903,
+            "all_digests_ok": true,
+            "sha256": "2de8c7c8f1e046e22cc4dd295fb46c25804e78f50969eb49d05023cac90811de",
+            "origin": {
+              "head_gets": 0,
+              "range_gets": 54,
+              "whole_gets": 6,
+              "stream_gets": 5,
+              "range_bytes": 8930577,
+              "whole_bytes": 28591,
+              "stream_bytes": 4246
+            },
+            "requests_same_on_every_attempt": true,
+            "range_gets_on_every_attempt": [
+              54
+            ],
+            "cache": {
+              "hits": 50,
+              "misses": 60,
+              "fetched_bytes": 8959168,
+              "used_bytes_after": 17918336,
+              "entries_after": 120
+            },
+            "cache_hits_on_every_attempt": [
+              50
+            ],
+            "cache_misses_on_every_attempt": [
+              60
+            ],
+            "plan": {
+              "gather": false,
+              "foreign_scans": 5,
+              "node_list_sha256": "a139f32f447f148691b4001ea06cad67a1f7db5282d9bc19d68e8298cd4ef48d"
+            },
+            "backend_pid": 2124763,
+            "loadavg_at_start": [
+              "2.67",
+              "3.81",
+              "4.83"
+            ],
+            "loadavg_at_end": [
+              "2.73",
+              "3.78",
+              "4.81"
+            ],
+            "started_utc": "2026-12-12T17:03:51Z",
+            "finished_utc": "2026-12-12T17:04:01Z"
+          },
+          {
+            "cell": "X2p1",
+            "settings": {
+              "lakehouse.range_prefetch_concurrency": "1"
+            },
+            "n": 5,
+            "median_seconds": 1.761415,
+            "min_seconds": 1.716289,
+            "max_seconds": 2.695916,
+            "all_digests_ok": true,
+            "sha256": "2de8c7c8f1e046e22cc4dd295fb46c25804e78f50969eb49d05023cac90811de",
+            "origin": {
+              "head_gets": 0,
+              "range_gets": 54,
+              "whole_gets": 6,
+              "stream_gets": 5,
+              "range_bytes": 8930577,
+              "whole_bytes": 28591,
+              "stream_bytes": 4246
+            },
+            "requests_same_on_every_attempt": true,
+            "range_gets_on_every_attempt": [
+              54
+            ],
+            "cache": {
+              "hits": 50,
+              "misses": 60,
+              "fetched_bytes": 8959168,
+              "used_bytes_after": 80632512,
+              "entries_after": 540
+            },
+            "cache_hits_on_every_attempt": [
+              50
+            ],
+            "cache_misses_on_every_attempt": [
+              60
+            ],
+            "plan": {
+              "gather": false,
+              "foreign_scans": 5,
+              "node_list_sha256": "a139f32f447f148691b4001ea06cad67a1f7db5282d9bc19d68e8298cd4ef48d"
+            },
+            "backend_pid": 2124763,
+            "loadavg_at_start": [
+              "2.73",
+              "3.78",
+              "4.81"
+            ],
+            "loadavg_at_end": [
+              "2.86",
+              "3.76",
+              "4.79"
+            ],
+            "started_utc": "2026-12-12T17:04:01Z",
+            "finished_utc": "2026-12-12T17:04:15Z"
+          },
+          {
+            "cell": "X0",
+            "settings": {},
+            "n": 5,
+            "median_seconds": 1.45957,
+            "min_seconds": 1.44943,
+            "max_seconds": 1.463813,
+            "all_digests_ok": true,
+            "sha256": "2de8c7c8f1e046e22cc4dd295fb46c25804e78f50969eb49d05023cac90811de",
+            "origin": {
+              "head_gets": 0,
+              "range_gets": 54,
+              "whole_gets": 9,
+              "stream_gets": 0,
+              "range_bytes": 8930577,
+              "whole_bytes": 31120,
+              "stream_bytes": 0
+            },
+            "requests_same_on_every_attempt": true,
+            "range_gets_on_every_attempt": [
+              54
+            ],
+            "cache": {
+              "hits": 50,
+              "misses": 60,
+              "fetched_bytes": 8959168,
+              "used_bytes_after": 143346688,
+              "entries_after": 960
+            },
+            "cache_hits_on_every_attempt": [
+              50
+            ],
+            "cache_misses_on_every_attempt": [
+              60
+            ],
+            "plan": {
+              "gather": false,
+              "foreign_scans": 5,
+              "node_list_sha256": "a139f32f447f148691b4001ea06cad67a1f7db5282d9bc19d68e8298cd4ef48d"
+            },
+            "backend_pid": 2124763,
+            "loadavg_at_start": [
+              "2.86",
+              "3.76",
+              "4.79"
+            ],
+            "loadavg_at_end": [
+              "3.17",
+              "3.80",
+              "4.79"
+            ],
+            "started_utc": "2026-12-12T17:04:15Z",
+            "finished_utc": "2026-12-12T17:04:25Z"
+          },
+          {
+            "cell": "X2p1",
+            "settings": {
+              "lakehouse.range_prefetch_concurrency": "1"
+            },
+            "n": 5,
+            "median_seconds": 1.558804,
+            "min_seconds": 1.527462,
+            "max_seconds": 2.616877,
+            "all_digests_ok": true,
+            "sha256": "2de8c7c8f1e046e22cc4dd295fb46c25804e78f50969eb49d05023cac90811de",
+            "origin": {
+              "head_gets": 0,
+              "range_gets": 54,
+              "whole_gets": 9,
+              "stream_gets": 0,
+              "range_bytes": 8930577,
+              "whole_bytes": 31120,
+              "stream_bytes": 0
+            },
+            "requests_same_on_every_attempt": true,
+            "range_gets_on_every_attempt": [
+              54
+            ],
+            "cache": {
+              "hits": 50,
+              "misses": 60,
+              "fetched_bytes": 8959168,
+              "used_bytes_after": 206060864,
+              "entries_after": 1380
+            },
+            "cache_hits_on_every_attempt": [
+              50
+            ],
+            "cache_misses_on_every_attempt": [
+              60
+            ],
+            "plan": {
+              "gather": false,
+              "foreign_scans": 5,
+              "node_list_sha256": "a139f32f447f148691b4001ea06cad67a1f7db5282d9bc19d68e8298cd4ef48d"
+            },
+            "backend_pid": 2124763,
+            "loadavg_at_start": [
+              "2.77",
+              "3.66",
+              "4.72"
+            ],
+            "loadavg_at_end": [
+              "2.66",
+              "3.60",
+              "4.69"
+            ],
+            "started_utc": "2026-12-12T17:04:45Z",
+            "finished_utc": "2026-12-12T17:04:57Z"
+          },
+          {
+            "cell": "X0",
+            "settings": {},
+            "n": 5,
+            "median_seconds": 12.002607,
+            "min_seconds": 11.744663,
+            "max_seconds": 12.780807,
+            "all_digests_ok": true,
+            "sha256": "9cf7764f9d5a2dfe6b7e1c8ac0ab869f4ffd69bc74b1a378c7c7d735cfaed781",
+            "origin": {
+              "head_gets": 0,
+              "range_gets": 253,
+              "whole_gets": 12,
+              "stream_gets": 5,
+              "range_bytes": 94905769,
+              "whole_bytes": 104298,
+              "stream_bytes": 5924
+            },
+            "requests_same_on_every_attempt": true,
+            "range_gets_on_every_attempt": [
+              253
+            ],
+            "cache": {
+              "hits": 253,
+              "misses": 265,
+              "fetched_bytes": 95010067,
+              "used_bytes_after": 268171623,
+              "entries_after": 1030
+            },
+            "cache_hits_on_every_attempt": [
+              253
+            ],
+            "cache_misses_on_every_attempt": [
+              265
+            ],
+            "plan": {
+              "gather": false,
+              "foreign_scans": 5,
+              "node_list_sha256": "e0c086cff0f362e9c099c23aed137eec9cd02f8c15ca32c695371eebbcd3842b"
+            },
+            "backend_pid": 2124763,
+            "loadavg_at_start": [
+              "2.66",
+              "3.60",
+              "4.69"
+            ],
+            "loadavg_at_end": [
+              "2.06",
+              "3.18",
+              "4.44"
+            ],
+            "started_utc": "2026-12-12T17:04:57Z",
+            "finished_utc": "2026-12-12T17:06:22Z"
+          },
+          {
+            "cell": "X2p1",
+            "settings": {
+              "lakehouse.range_prefetch_concurrency": "1"
+            },
+            "n": 5,
+            "median_seconds": 13.837097,
+            "min_seconds": 13.216645,
+            "max_seconds": 14.51715,
+            "all_digests_ok": true,
+            "sha256": "9cf7764f9d5a2dfe6b7e1c8ac0ab869f4ffd69bc74b1a378c7c7d735cfaed781",
+            "origin": {
+              "head_gets": 0,
+              "range_gets": 255,
+              "whole_gets": 12,
+              "stream_gets": 5,
+              "range_bytes": 94905769,
+              "whole_bytes": 104298,
+              "stream_bytes": 5924
+            },
+            "requests_same_on_every_attempt": true,
+            "range_gets_on_every_attempt": [
+              255
+            ],
+            "cache": {
+              "hits": 253,
+              "misses": 267,
+              "fetched_bytes": 95010067,
+              "used_bytes_after": 268133719,
+              "entries_after": 715
+            },
+            "cache_hits_on_every_attempt": [
+              253
+            ],
+            "cache_misses_on_every_attempt": [
+              267
+            ],
+            "plan": {
+              "gather": false,
+              "foreign_scans": 5,
+              "node_list_sha256": "e0c086cff0f362e9c099c23aed137eec9cd02f8c15ca32c695371eebbcd3842b"
+            },
+            "backend_pid": 2124763,
+            "loadavg_at_start": [
+              "2.06",
+              "3.18",
+              "4.44"
+            ],
+            "loadavg_at_end": [
+              "4.89",
+              "3.56",
+              "4.44"
+            ],
+            "started_utc": "2026-12-12T17:06:22Z",
+            "finished_utc": "2026-12-12T17:07:59Z"
+          },
+          {
+            "cell": "X0",
+            "settings": {},
+            "n": 5,
+            "median_seconds": 10.352904,
+            "min_seconds": 10.132105,
+            "max_seconds": 10.753411,
+            "all_digests_ok": true,
+            "sha256": "9cf7764f9d5a2dfe6b7e1c8ac0ab869f4ffd69bc74b1a378c7c7d735cfaed781",
+            "origin": {
+              "head_gets": 0,
+              "range_gets": 253,
+              "whole_gets": 15,
+              "stream_gets": 0,
+              "range_bytes": 94905769,
+              "whole_bytes": 107668,
+              "stream_bytes": 0
+            },
+            "requests_same_on_every_attempt": true,
+            "range_gets_on_every_attempt": [
+              253
+            ],
+            "cache": {
+              "hits": 253,
+              "misses": 265,
+              "fetched_bytes": 95010067,
+              "used_bytes_after": 268133719,
+              "entries_after": 711
+            },
+            "cache_hits_on_every_attempt": [
+              253
+            ],
+            "cache_misses_on_every_attempt": [
+              265
+            ],
+            "plan": {
+              "gather": false,
+              "foreign_scans": 5,
+              "node_list_sha256": "e0c086cff0f362e9c099c23aed137eec9cd02f8c15ca32c695371eebbcd3842b"
+            },
+            "backend_pid": 2124763,
+            "loadavg_at_start": [
+              "2.72",
+              "3.39",
+              "4.25"
+            ],
+            "loadavg_at_end": [
+              "2.67",
+              "3.25",
+              "4.14"
+            ],
+            "started_utc": "2026-12-12T17:10:39Z",
+            "finished_utc": "2026-12-12T17:11:52Z"
+          },
+          {
+            "cell": "X2p1",
+            "settings": {
+              "lakehouse.range_prefetch_concurrency": "1"
+            },
+            "n": 5,
+            "median_seconds": 12.783853,
+            "min_seconds": 12.283249,
+            "max_seconds": 15.766389,
+            "all_digests_ok": true,
+            "sha256": "9cf7764f9d5a2dfe6b7e1c8ac0ab869f4ffd69bc74b1a378c7c7d735cfaed781",
+            "origin": {
+              "head_gets": 0,
+              "range_gets": 255,
+              "whole_gets": 15,
+              "stream_gets": 0,
+              "range_bytes": 94905769,
+              "whole_bytes": 107668,
+              "stream_bytes": 0
+            },
+            "requests_same_on_every_attempt": true,
+            "range_gets_on_every_attempt": [
+              255
+            ],
+            "cache": {
+              "hits": 253,
+              "misses": 267,
+              "fetched_bytes": 95010067,
+              "used_bytes_after": 268133719,
+              "entries_after": 715
+            },
+            "cache_hits_on_every_attempt": [
+              253
+            ],
+            "cache_misses_on_every_attempt": [
+              267
+            ],
+            "plan": {
+              "gather": false,
+              "foreign_scans": 5,
+              "node_list_sha256": "e0c086cff0f362e9c099c23aed137eec9cd02f8c15ca32c695371eebbcd3842b"
+            },
+            "backend_pid": 2124763,
+            "loadavg_at_start": [
+              "2.67",
+              "3.25",
+              "4.14"
+            ],
+            "loadavg_at_end": [
+              "7.31",
+              "5.14",
+              "4.76"
+            ],
+            "started_utc": "2026-12-12T17:11:52Z",
+            "finished_utc": "2026-12-12T17:13:29Z"
+          }
+        ],
+        "sha256": "18cd95c839f3f546d92bc835e7974f6a836243f67f947cb804b486c7f1931c02"
+      },
+      "pairs": [
+        {
+          "profile": "sf1",
+          "path": "bound",
+          "cell": "X0",
+          "before": {
+            "cell": "X0",
+            "settings": {},
+            "n": 5,
+            "median_seconds": 2.043378,
+            "min_seconds": 1.930723,
+            "max_seconds": 2.06605,
+            "all_digests_ok": true,
+            "sha256": "2de8c7c8f1e046e22cc4dd295fb46c25804e78f50969eb49d05023cac90811de",
+            "origin": {
+              "head_gets": 0,
+              "range_gets": 100,
+              "whole_gets": 10,
+              "stream_gets": 5,
+              "range_bytes": 17778251,
+              "whole_bytes": 49388,
+              "stream_bytes": 4246
+            },
+            "requests_same_on_every_attempt": true,
+            "range_gets_on_every_attempt": [
+              100
+            ],
+            "cache": {
+              "hits": 0,
+              "misses": 110,
+              "fetched_bytes": 17827639,
+              "used_bytes_after": 35655278,
+              "entries_after": 220
+            },
+            "cache_hits_on_every_attempt": [
+              0
+            ],
+            "cache_misses_on_every_attempt": [
+              110
+            ],
+            "plan": {
+              "gather": false,
+              "foreign_scans": 5,
+              "node_list_sha256": "a139f32f447f148691b4001ea06cad67a1f7db5282d9bc19d68e8298cd4ef48d"
+            },
+            "backend_pid": 1761074,
+            "loadavg_at_start": [
+              "2.49",
+              "3.84",
+              "6.61"
+            ],
+            "loadavg_at_end": [
+              "2.69",
+              "3.81",
+              "6.56"
+            ],
+            "started_utc": "2026-12-12T16:08:05Z",
+            "finished_utc": "2026-12-12T16:08:19Z"
+          },
+          "after": {
+            "cell": "X0",
+            "settings": {},
+            "n": 5,
+            "median_seconds": 1.53979,
+            "min_seconds": 1.523594,
+            "max_seconds": 1.58903,
+            "all_digests_ok": true,
+            "sha256": "2de8c7c8f1e046e22cc4dd295fb46c25804e78f50969eb49d05023cac90811de",
+            "origin": {
+              "head_gets": 0,
+              "range_gets": 54,
+              "whole_gets": 6,
+              "stream_gets": 5,
+              "range_bytes": 8930577,
+              "whole_bytes": 28591,
+              "stream_bytes": 4246
+            },
+            "requests_same_on_every_attempt": true,
+            "range_gets_on_every_attempt": [
+              54
+            ],
+            "cache": {
+              "hits": 50,
+              "misses": 60,
+              "fetched_bytes": 8959168,
+              "used_bytes_after": 17918336,
+              "entries_after": 120
+            },
+            "cache_hits_on_every_attempt": [
+              50
+            ],
+            "cache_misses_on_every_attempt": [
+              60
+            ],
+            "plan": {
+              "gather": false,
+              "foreign_scans": 5,
+              "node_list_sha256": "a139f32f447f148691b4001ea06cad67a1f7db5282d9bc19d68e8298cd4ef48d"
+            },
+            "backend_pid": 2124763,
+            "loadavg_at_start": [
+              "2.67",
+              "3.81",
+              "4.83"
+            ],
+            "loadavg_at_end": [
+              "2.73",
+              "3.78",
+              "4.81"
+            ],
+            "started_utc": "2026-12-12T17:03:51Z",
+            "finished_utc": "2026-12-12T17:04:01Z"
+          },
+          "change": {
+            "range_gets_before": 100,
+            "range_gets_after": 54,
+            "range_gets_change_pct": -46.0,
+            "whole_gets_before": 10,
+            "whole_gets_after": 6,
+            "stream_gets_before": 5,
+            "stream_gets_after": 5,
+            "range_bytes_before": 17778251,
+            "range_bytes_after": 8930577,
+            "median_seconds_before": 2.043378,
+            "median_seconds_after": 1.53979,
+            "median_change_pct": -24.644877257169263,
+            "faster_without_overlap": true,
+            "slower_without_overlap": false,
+            "same_digest": true,
+            "cache_hits_before": 0,
+            "cache_hits_after": 50,
+            "cache_misses_before": 110,
+            "cache_misses_after": 60,
+            "plan_shape_same": true
+          }
+        },
+        {
+          "profile": "sf1",
+          "path": "bound",
+          "cell": "X2p1",
+          "before": {
+            "cell": "X2p1",
+            "settings": {
+              "lakehouse.range_prefetch_concurrency": "1"
+            },
+            "n": 5,
+            "median_seconds": 2.496042,
+            "min_seconds": 2.264442,
+            "max_seconds": 3.533604,
+            "all_digests_ok": true,
+            "sha256": "2de8c7c8f1e046e22cc4dd295fb46c25804e78f50969eb49d05023cac90811de",
+            "origin": {
+              "head_gets": 0,
+              "range_gets": 100,
+              "whole_gets": 10,
+              "stream_gets": 5,
+              "range_bytes": 17778251,
+              "whole_bytes": 49388,
+              "stream_bytes": 4246
+            },
+            "requests_same_on_every_attempt": true,
+            "range_gets_on_every_attempt": [
+              100
+            ],
+            "cache": {
+              "hits": 0,
+              "misses": 110,
+              "fetched_bytes": 17827639,
+              "used_bytes_after": 160448751,
+              "entries_after": 990
+            },
+            "cache_hits_on_every_attempt": [
+              0
+            ],
+            "cache_misses_on_every_attempt": [
+              110
+            ],
+            "plan": {
+              "gather": false,
+              "foreign_scans": 5,
+              "node_list_sha256": "a139f32f447f148691b4001ea06cad67a1f7db5282d9bc19d68e8298cd4ef48d"
+            },
+            "backend_pid": 1761074,
+            "loadavg_at_start": [
+              "2.69",
+              "3.81",
+              "6.56"
+            ],
+            "loadavg_at_end": [
+              "3.74",
+              "3.99",
+              "6.57"
+            ],
+            "started_utc": "2026-12-12T16:08:19Z",
+            "finished_utc": "2026-12-12T16:08:37Z"
+          },
+          "after": {
+            "cell": "X2p1",
+            "settings": {
+              "lakehouse.range_prefetch_concurrency": "1"
+            },
+            "n": 5,
+            "median_seconds": 1.761415,
+            "min_seconds": 1.716289,
+            "max_seconds": 2.695916,
+            "all_digests_ok": true,
+            "sha256": "2de8c7c8f1e046e22cc4dd295fb46c25804e78f50969eb49d05023cac90811de",
+            "origin": {
+              "head_gets": 0,
+              "range_gets": 54,
+              "whole_gets": 6,
+              "stream_gets": 5,
+              "range_bytes": 8930577,
+              "whole_bytes": 28591,
+              "stream_bytes": 4246
+            },
+            "requests_same_on_every_attempt": true,
+            "range_gets_on_every_attempt": [
+              54
+            ],
+            "cache": {
+              "hits": 50,
+              "misses": 60,
+              "fetched_bytes": 8959168,
+              "used_bytes_after": 80632512,
+              "entries_after": 540
+            },
+            "cache_hits_on_every_attempt": [
+              50
+            ],
+            "cache_misses_on_every_attempt": [
+              60
+            ],
+            "plan": {
+              "gather": false,
+              "foreign_scans": 5,
+              "node_list_sha256": "a139f32f447f148691b4001ea06cad67a1f7db5282d9bc19d68e8298cd4ef48d"
+            },
+            "backend_pid": 2124763,
+            "loadavg_at_start": [
+              "2.73",
+              "3.78",
+              "4.81"
+            ],
+            "loadavg_at_end": [
+              "2.86",
+              "3.76",
+              "4.79"
+            ],
+            "started_utc": "2026-12-12T17:04:01Z",
+            "finished_utc": "2026-12-12T17:04:15Z"
+          },
+          "change": {
+            "range_gets_before": 100,
+            "range_gets_after": 54,
+            "range_gets_change_pct": -46.0,
+            "whole_gets_before": 10,
+            "whole_gets_after": 6,
+            "stream_gets_before": 5,
+            "stream_gets_after": 5,
+            "range_bytes_before": 17778251,
+            "range_bytes_after": 8930577,
+            "median_seconds_before": 2.496042,
+            "median_seconds_after": 1.761415,
+            "median_change_pct": -29.431676229807035,
+            "faster_without_overlap": false,
+            "slower_without_overlap": false,
+            "same_digest": true,
+            "cache_hits_before": 0,
+            "cache_hits_after": 50,
+            "cache_misses_before": 110,
+            "cache_misses_after": 60,
+            "plan_shape_same": true
+          }
+        },
+        {
+          "profile": "sf1",
+          "path": "unb",
+          "cell": "X0",
+          "before": {
+            "cell": "X0",
+            "settings": {},
+            "n": 5,
+            "median_seconds": 1.42552,
+            "min_seconds": 1.421913,
+            "max_seconds": 1.465355,
+            "all_digests_ok": true,
+            "sha256": "2de8c7c8f1e046e22cc4dd295fb46c25804e78f50969eb49d05023cac90811de",
+            "origin": {
+              "head_gets": 0,
+              "range_gets": 54,
+              "whole_gets": 9,
+              "stream_gets": 0,
+              "range_bytes": 8930577,
+              "whole_bytes": 31120,
+              "stream_bytes": 0
+            },
+            "requests_same_on_every_attempt": true,
+            "range_gets_on_every_attempt": [
+              54
+            ],
+            "cache": {
+              "hits": 50,
+              "misses": 60,
+              "fetched_bytes": 8959168,
+              "used_bytes_after": 267505282,
+              "entries_after": 1660
+            },
+            "cache_hits_on_every_attempt": [
+              50
+            ],
+            "cache_misses_on_every_attempt": [
+              60
+            ],
+            "plan": {
+              "gather": false,
+              "foreign_scans": 5,
+              "node_list_sha256": "a139f32f447f148691b4001ea06cad67a1f7db5282d9bc19d68e8298cd4ef48d"
+            },
+            "backend_pid": 1761074,
+            "loadavg_at_start": [
+              "2.32",
+              "3.67",
+              "5.90"
+            ],
+            "loadavg_at_end": [
+              "2.59",
+              "3.68",
+              "5.88"
+            ],
+            "started_utc": "2026-12-12T16:12:37Z",
+            "finished_utc": "2026-12-12T16:12:48Z"
+          },
+          "after": {
+            "cell": "X0",
+            "settings": {},
+            "n": 5,
+            "median_seconds": 1.45957,
+            "min_seconds": 1.44943,
+            "max_seconds": 1.463813,
+            "all_digests_ok": true,
+            "sha256": "2de8c7c8f1e046e22cc4dd295fb46c25804e78f50969eb49d05023cac90811de",
+            "origin": {
+              "head_gets": 0,
+              "range_gets": 54,
+              "whole_gets": 9,
+              "stream_gets": 0,
+              "range_bytes": 8930577,
+              "whole_bytes": 31120,
+              "stream_bytes": 0
+            },
+            "requests_same_on_every_attempt": true,
+            "range_gets_on_every_attempt": [
+              54
+            ],
+            "cache": {
+              "hits": 50,
+              "misses": 60,
+              "fetched_bytes": 8959168,
+              "used_bytes_after": 143346688,
+              "entries_after": 960
+            },
+            "cache_hits_on_every_attempt": [
+              50
+            ],
+            "cache_misses_on_every_attempt": [
+              60
+            ],
+            "plan": {
+              "gather": false,
+              "foreign_scans": 5,
+              "node_list_sha256": "a139f32f447f148691b4001ea06cad67a1f7db5282d9bc19d68e8298cd4ef48d"
+            },
+            "backend_pid": 2124763,
+            "loadavg_at_start": [
+              "2.86",
+              "3.76",
+              "4.79"
+            ],
+            "loadavg_at_end": [
+              "3.17",
+              "3.80",
+              "4.79"
+            ],
+            "started_utc": "2026-12-12T17:04:15Z",
+            "finished_utc": "2026-12-12T17:04:25Z"
+          },
+          "change": {
+            "range_gets_before": 54,
+            "range_gets_after": 54,
+            "range_gets_change_pct": 0.0,
+            "whole_gets_before": 9,
+            "whole_gets_after": 9,
+            "stream_gets_before": 0,
+            "stream_gets_after": 0,
+            "range_bytes_before": 8930577,
+            "range_bytes_after": 8930577,
+            "median_seconds_before": 1.42552,
+            "median_seconds_after": 1.45957,
+            "median_change_pct": 2.3886020539873267,
+            "faster_without_overlap": false,
+            "slower_without_overlap": false,
+            "same_digest": true,
+            "cache_hits_before": 50,
+            "cache_hits_after": 50,
+            "cache_misses_before": 60,
+            "cache_misses_after": 60,
+            "plan_shape_same": true
+          }
+        },
+        {
+          "profile": "sf1",
+          "path": "unb",
+          "cell": "X2p1",
+          "before": {
+            "cell": "X2p1",
+            "settings": {
+              "lakehouse.range_prefetch_concurrency": "1"
+            },
+            "n": 5,
+            "median_seconds": 1.573344,
+            "min_seconds": 1.556133,
+            "max_seconds": 2.462757,
+            "all_digests_ok": true,
+            "sha256": "2de8c7c8f1e046e22cc4dd295fb46c25804e78f50969eb49d05023cac90811de",
+            "origin": {
+              "head_gets": 0,
+              "range_gets": 54,
+              "whole_gets": 9,
+              "stream_gets": 0,
+              "range_bytes": 8930577,
+              "whole_bytes": 31120,
+              "stream_bytes": 0
+            },
+            "requests_same_on_every_attempt": true,
+            "range_gets_on_every_attempt": [
+              54
+            ],
+            "cache": {
+              "hits": 50,
+              "misses": 60,
+              "fetched_bytes": 8959168,
+              "used_bytes_after": 268217455,
+              "entries_after": 1668
+            },
+            "cache_hits_on_every_attempt": [
+              50
+            ],
+            "cache_misses_on_every_attempt": [
+              60
+            ],
+            "plan": {
+              "gather": false,
+              "foreign_scans": 5,
+              "node_list_sha256": "a139f32f447f148691b4001ea06cad67a1f7db5282d9bc19d68e8298cd4ef48d"
+            },
+            "backend_pid": 1761074,
+            "loadavg_at_start": [
+              "2.59",
+              "3.68",
+              "5.88"
+            ],
+            "loadavg_at_end": [
+              "2.24",
+              "3.55",
+              "5.80"
+            ],
+            "started_utc": "2026-12-12T16:12:48Z",
+            "finished_utc": "2026-12-12T16:12:59Z"
+          },
+          "after": {
+            "cell": "X2p1",
+            "settings": {
+              "lakehouse.range_prefetch_concurrency": "1"
+            },
+            "n": 5,
+            "median_seconds": 1.558804,
+            "min_seconds": 1.527462,
+            "max_seconds": 2.616877,
+            "all_digests_ok": true,
+            "sha256": "2de8c7c8f1e046e22cc4dd295fb46c25804e78f50969eb49d05023cac90811de",
+            "origin": {
+              "head_gets": 0,
+              "range_gets": 54,
+              "whole_gets": 9,
+              "stream_gets": 0,
+              "range_bytes": 8930577,
+              "whole_bytes": 31120,
+              "stream_bytes": 0
+            },
+            "requests_same_on_every_attempt": true,
+            "range_gets_on_every_attempt": [
+              54
+            ],
+            "cache": {
+              "hits": 50,
+              "misses": 60,
+              "fetched_bytes": 8959168,
+              "used_bytes_after": 206060864,
+              "entries_after": 1380
+            },
+            "cache_hits_on_every_attempt": [
+              50
+            ],
+            "cache_misses_on_every_attempt": [
+              60
+            ],
+            "plan": {
+              "gather": false,
+              "foreign_scans": 5,
+              "node_list_sha256": "a139f32f447f148691b4001ea06cad67a1f7db5282d9bc19d68e8298cd4ef48d"
+            },
+            "backend_pid": 2124763,
+            "loadavg_at_start": [
+              "2.77",
+              "3.66",
+              "4.72"
+            ],
+            "loadavg_at_end": [
+              "2.66",
+              "3.60",
+              "4.69"
+            ],
+            "started_utc": "2026-12-12T17:04:45Z",
+            "finished_utc": "2026-12-12T17:04:57Z"
+          },
+          "change": {
+            "range_gets_before": 54,
+            "range_gets_after": 54,
+            "range_gets_change_pct": 0.0,
+            "whole_gets_before": 9,
+            "whole_gets_after": 9,
+            "stream_gets_before": 0,
+            "stream_gets_after": 0,
+            "range_bytes_before": 8930577,
+            "range_bytes_after": 8930577,
+            "median_seconds_before": 1.573344,
+            "median_seconds_after": 1.558804,
+            "median_change_pct": -0.9241462769743932,
+            "faster_without_overlap": false,
+            "slower_without_overlap": false,
+            "same_digest": true,
+            "cache_hits_before": 50,
+            "cache_hits_after": 50,
+            "cache_misses_before": 60,
+            "cache_misses_after": 60,
+            "plan_shape_same": true
+          }
+        },
+        {
+          "profile": "sf10",
+          "path": "bound",
+          "cell": "X0",
+          "before": {
+            "cell": "X0",
+            "settings": {},
+            "n": 5,
+            "median_seconds": 15.377325,
+            "min_seconds": 14.599715,
+            "max_seconds": 15.707868,
+            "all_digests_ok": true,
+            "sha256": "9cf7764f9d5a2dfe6b7e1c8ac0ab869f4ffd69bc74b1a378c7c7d735cfaed781",
+            "origin": {
+              "head_gets": 0,
+              "range_gets": 496,
+              "whole_gets": 22,
+              "stream_gets": 5,
+              "range_bytes": 189370852,
+              "whole_bytes": 200775,
+              "stream_bytes": 5924
+            },
+            "requests_same_on_every_attempt": true,
+            "range_gets_on_every_attempt": [
+              496
+            ],
+            "cache": {
+              "hits": 0,
+              "misses": 518,
+              "fetched_bytes": 189571627,
+              "used_bytes_after": 268355271,
+              "entries_after": 702
+            },
+            "cache_hits_on_every_attempt": [
+              0
+            ],
+            "cache_misses_on_every_attempt": [
+              518
+            ],
+            "plan": {
+              "gather": false,
+              "foreign_scans": 5,
+              "node_list_sha256": "e0c086cff0f362e9c099c23aed137eec9cd02f8c15ca32c695371eebbcd3842b"
+            },
+            "backend_pid": 1761074,
+            "loadavg_at_start": [
+              "2.24",
+              "3.55",
+              "5.80"
+            ],
+            "loadavg_at_end": [
+              "4.26",
+              "3.91",
+              "5.68"
+            ],
+            "started_utc": "2026-12-12T16:12:59Z",
+            "finished_utc": "2026-12-12T16:14:47Z"
+          },
+          "after": {
+            "cell": "X0",
+            "settings": {},
+            "n": 5,
+            "median_seconds": 12.002607,
+            "min_seconds": 11.744663,
+            "max_seconds": 12.780807,
+            "all_digests_ok": true,
+            "sha256": "9cf7764f9d5a2dfe6b7e1c8ac0ab869f4ffd69bc74b1a378c7c7d735cfaed781",
+            "origin": {
+              "head_gets": 0,
+              "range_gets": 253,
+              "whole_gets": 12,
+              "stream_gets": 5,
+              "range_bytes": 94905769,
+              "whole_bytes": 104298,
+              "stream_bytes": 5924
+            },
+            "requests_same_on_every_attempt": true,
+            "range_gets_on_every_attempt": [
+              253
+            ],
+            "cache": {
+              "hits": 253,
+              "misses": 265,
+              "fetched_bytes": 95010067,
+              "used_bytes_after": 268171623,
+              "entries_after": 1030
+            },
+            "cache_hits_on_every_attempt": [
+              253
+            ],
+            "cache_misses_on_every_attempt": [
+              265
+            ],
+            "plan": {
+              "gather": false,
+              "foreign_scans": 5,
+              "node_list_sha256": "e0c086cff0f362e9c099c23aed137eec9cd02f8c15ca32c695371eebbcd3842b"
+            },
+            "backend_pid": 2124763,
+            "loadavg_at_start": [
+              "2.66",
+              "3.60",
+              "4.69"
+            ],
+            "loadavg_at_end": [
+              "2.06",
+              "3.18",
+              "4.44"
+            ],
+            "started_utc": "2026-12-12T17:04:57Z",
+            "finished_utc": "2026-12-12T17:06:22Z"
+          },
+          "change": {
+            "range_gets_before": 496,
+            "range_gets_after": 253,
+            "range_gets_change_pct": -48.99193548387097,
+            "whole_gets_before": 22,
+            "whole_gets_after": 12,
+            "stream_gets_before": 5,
+            "stream_gets_after": 5,
+            "range_bytes_before": 189370852,
+            "range_bytes_after": 94905769,
+            "median_seconds_before": 15.377325,
+            "median_seconds_after": 12.002607,
+            "median_change_pct": -21.94606669235385,
+            "faster_without_overlap": true,
+            "slower_without_overlap": false,
+            "same_digest": true,
+            "cache_hits_before": 0,
+            "cache_hits_after": 253,
+            "cache_misses_before": 518,
+            "cache_misses_after": 265,
+            "plan_shape_same": true
+          }
+        }
+      ]
+    },
+    "dataserver3": {
+      "profile_id": "dataserver3",
+      "server_host": {
+        "kernel": "7.0.0-30-generic",
+        "os": "Ubuntu 26.04 LTS",
+        "cpu_model": "Intel(R) Xeon(R) CPU E5-2630L v3 @ 1.80GHz",
+        "cpus_visible": 32,
+        "mem_total_kib": 32194488,
+        "block_devices": [
+          {
+            "name": "sda",
+            "rota": 1,
+            "size": "419.2G",
+            "type": "disk",
+            "model": "LOGICAL VOLUME"
+          },
+          {
+            "name": "sdb",
+            "rota": 1,
+            "size": "419.2G",
+            "type": "disk",
+            "model": "LOGICAL VOLUME"
+          },
+          {
+            "name": "sdc",
+            "rota": 1,
+            "size": "419.2G",
+            "type": "disk",
+            "model": "LOGICAL VOLUME"
+          },
+          {
+            "name": "sdd",
+            "rota": 1,
+            "size": "419.2G",
+            "type": "disk",
+            "model": "LOGICAL VOLUME"
+          },
+          {
+            "name": "sde",
+            "rota": 1,
+            "size": "419.2G",
+            "type": "disk",
+            "model": "LOGICAL VOLUME"
+          },
+          {
+            "name": "sdf",
+            "rota": 1,
+            "size": "419.2G",
+            "type": "disk",
+            "model": "LOGICAL VOLUME"
+          },
+          {
+            "name": "sdg",
+            "rota": 1,
+            "size": "419.2G",
+            "type": "disk",
+            "model": "LOGICAL VOLUME"
+          },
+          {
+            "name": "sdh",
+            "rota": 1,
+            "size": "419.2G",
+            "type": "disk",
+            "model": "LOGICAL VOLUME"
+          },
+          {
+            "name": "sdi",
+            "rota": 1,
+            "size": "419.2G",
+            "type": "disk",
+            "model": "LOGICAL VOLUME"
+          },
+          {
+            "name": "sdj",
+            "rota": 1,
+            "size": "419.2G",
+            "type": "disk",
+            "model": "LOGICAL VOLUME"
+          },
+          {
+            "name": "sdk",
+            "rota": 1,
+            "size": "419.2G",
+            "type": "disk",
+            "model": "LOGICAL VOLUME"
+          }
+        ],
+        "storage_layout_observed": {
+          "object_store_data": "Garage's data directory is a bind mount from the operator's home on the root filesystem: an LVM logical volume of 100G on the system disk, ROTA 1",
+          "raid": "md0, RAID10 over ten 419.2G devices (sdb to sdk), 2T, ROTA 1; the system disk sda holds the root filesystem, so the store's data is on the system volume and not on the RAID",
+          "block_devices": "eleven 419.2G rotational devices, sda to sdk, all ROTA 1"
+        }
+      },
+      "topology": {
+        "postgresql": "dataserver3, loopback",
+        "catalog": "Lakekeeper on the same host (container image quay.io/lakekeeper/catalog:latest-main), warehouse 'smoke'",
+        "object_store": "Garage on the same host (container image dxflrs/garage:v1.1.0), bucket 'warehouse'",
+        "route": "both reached on the host's own loopback, 127.0.0.1:8181 for the catalog and 127.0.0.1:19000 for S3; no forwarders. The object-store credentials are the rig's own; they are in no record."
+      },
+      "before": {
+        "build": {
+          "source_sha": "37d80308cc08830050075efa6d5e4a8a37043c2a",
+          "package_sha256": "0436d716af780f963be6fa1d3357fc4cb53d3fc1df4ea8d42a872372c6185cda",
+          "package": "lakehouse.so of the session's install tree on dataserver3, as meson install wrote it (stripped)",
+          "buildtype": "release",
+          "cc": "gcc 15.2.0",
+          "extension_version": "1.43",
+          "note": "lakehouse-dev tip: the build before the change"
+        },
+        "cells": [
+          {
+            "cell": "X0",
+            "settings": {},
+            "n": 5,
+            "median_seconds": 5.629194,
+            "min_seconds": 5.219533,
+            "max_seconds": 5.816789,
+            "all_digests_ok": true,
+            "sha256": "2de8c7c8f1e046e22cc4dd295fb46c25804e78f50969eb49d05023cac90811de",
+            "origin": {
+              "head_gets": 0,
+              "range_gets": 100,
+              "whole_gets": 10,
+              "stream_gets": 5,
+              "range_bytes": 17778251,
+              "whole_bytes": 49388,
+              "stream_bytes": 4246
+            },
+            "requests_same_on_every_attempt": true,
+            "range_gets_on_every_attempt": [
+              100
+            ],
+            "cache": {
+              "hits": 0,
+              "misses": 110,
+              "fetched_bytes": 17827639,
+              "used_bytes_after": 35655278,
+              "entries_after": 220
+            },
+            "cache_hits_on_every_attempt": [
+              0
+            ],
+            "cache_misses_on_every_attempt": [
+              110
+            ],
+            "plan": {
+              "gather": false,
+              "foreign_scans": 5,
+              "node_list_sha256": "a139f32f447f148691b4001ea06cad67a1f7db5282d9bc19d68e8298cd4ef48d"
+            },
+            "backend_pid": 3388708,
+            "loadavg_at_start": [
+              "1.38",
+              "5.83",
+              "4.84"
+            ],
+            "loadavg_at_end": [
+              "1.70",
+              "5.36",
+              "4.72"
+            ],
+            "started_utc": "2026-12-12T15:27:47Z",
+            "finished_utc": "2026-12-12T15:28:27Z"
+          },
+          {
+            "cell": "X2p1",
+            "settings": {
+              "lakehouse.range_prefetch_concurrency": "1"
+            },
+            "n": 5,
+            "median_seconds": 5.780637,
+            "min_seconds": 5.664949,
+            "max_seconds": 5.866719,
+            "all_digests_ok": true,
+            "sha256": "2de8c7c8f1e046e22cc4dd295fb46c25804e78f50969eb49d05023cac90811de",
+            "origin": {
+              "head_gets": 0,
+              "range_gets": 100,
+              "whole_gets": 10,
+              "stream_gets": 5,
+              "range_bytes": 17778251,
+              "whole_bytes": 49388,
+              "stream_bytes": 4246
+            },
+            "requests_same_on_every_attempt": true,
+            "range_gets_on_every_attempt": [
+              100
+            ],
+            "cache": {
+              "hits": 0,
+              "misses": 110,
+              "fetched_bytes": 17827639,
+              "used_bytes_after": 160448751,
+              "entries_after": 990
+            },
+            "cache_hits_on_every_attempt": [
+              0
+            ],
+            "cache_misses_on_every_attempt": [
+              110
+            ],
+            "plan": {
+              "gather": false,
+              "foreign_scans": 5,
+              "node_list_sha256": "a139f32f447f148691b4001ea06cad67a1f7db5282d9bc19d68e8298cd4ef48d"
+            },
+            "backend_pid": 3388708,
+            "loadavg_at_start": [
+              "1.70",
+              "5.36",
+              "4.72"
+            ],
+            "loadavg_at_end": [
+              "1.68",
+              "4.89",
+              "4.59"
+            ],
+            "started_utc": "2026-12-12T15:28:27Z",
+            "finished_utc": "2026-12-12T15:29:07Z"
+          },
+          {
+            "cell": "X0",
+            "settings": {},
+            "n": 5,
+            "median_seconds": 3.772968,
+            "min_seconds": 3.751508,
+            "max_seconds": 3.817152,
+            "all_digests_ok": true,
+            "sha256": "2de8c7c8f1e046e22cc4dd295fb46c25804e78f50969eb49d05023cac90811de",
+            "origin": {
+              "head_gets": 0,
+              "range_gets": 54,
+              "whole_gets": 9,
+              "stream_gets": 0,
+              "range_bytes": 8930577,
+              "whole_bytes": 31120,
+              "stream_bytes": 0
+            },
+            "requests_same_on_every_attempt": true,
+            "range_gets_on_every_attempt": [
+              54
+            ],
+            "cache": {
+              "hits": 50,
+              "misses": 60,
+              "fetched_bytes": 8959168,
+              "used_bytes_after": 267505282,
+              "entries_after": 1660
+            },
+            "cache_hits_on_every_attempt": [
+              50
+            ],
+            "cache_misses_on_every_attempt": [
+              60
+            ],
+            "plan": {
+              "gather": false,
+              "foreign_scans": 5,
+              "node_list_sha256": "a139f32f447f148691b4001ea06cad67a1f7db5282d9bc19d68e8298cd4ef48d"
+            },
+            "backend_pid": 3388708,
+            "loadavg_at_start": [
+              "1.68",
+              "4.89",
+              "4.59"
+            ],
+            "loadavg_at_end": [
+              "1.51",
+              "4.60",
+              "4.50"
+            ],
+            "started_utc": "2026-12-12T15:29:07Z",
+            "finished_utc": "2026-12-12T15:29:34Z"
+          },
+          {
+            "cell": "X2p1",
+            "settings": {
+              "lakehouse.range_prefetch_concurrency": "1"
+            },
+            "n": 5,
+            "median_seconds": 4.014886,
+            "min_seconds": 3.954988,
+            "max_seconds": 4.170531,
+            "all_digests_ok": true,
+            "sha256": "2de8c7c8f1e046e22cc4dd295fb46c25804e78f50969eb49d05023cac90811de",
+            "origin": {
+              "head_gets": 0,
+              "range_gets": 54,
+              "whole_gets": 9,
+              "stream_gets": 0,
+              "range_bytes": 8930577,
+              "whole_bytes": 31120,
+              "stream_bytes": 0
+            },
+            "requests_same_on_every_attempt": true,
+            "range_gets_on_every_attempt": [
+              54
+            ],
+            "cache": {
+              "hits": 50,
+              "misses": 60,
+              "fetched_bytes": 8959168,
+              "used_bytes_after": 268217455,
+              "entries_after": 1668
+            },
+            "cache_hits_on_every_attempt": [
+              50
+            ],
+            "cache_misses_on_every_attempt": [
+              60
+            ],
+            "plan": {
+              "gather": false,
+              "foreign_scans": 5,
+              "node_list_sha256": "a139f32f447f148691b4001ea06cad67a1f7db5282d9bc19d68e8298cd4ef48d"
+            },
+            "backend_pid": 3388708,
+            "loadavg_at_start": [
+              "1.51",
+              "4.60",
+              "4.50"
+            ],
+            "loadavg_at_end": [
+              "1.63",
+              "4.32",
+              "4.41"
+            ],
+            "started_utc": "2026-12-12T15:29:34Z",
+            "finished_utc": "2026-12-12T15:30:02Z"
+          },
+          {
+            "cell": "X0",
+            "settings": {},
+            "n": 5,
+            "median_seconds": 47.586355,
+            "min_seconds": 46.328353,
+            "max_seconds": 48.825598,
+            "all_digests_ok": true,
+            "sha256": "9cf7764f9d5a2dfe6b7e1c8ac0ab869f4ffd69bc74b1a378c7c7d735cfaed781",
+            "origin": {
+              "head_gets": 0,
+              "range_gets": 496,
+              "whole_gets": 22,
+              "stream_gets": 5,
+              "range_bytes": 189370852,
+              "whole_bytes": 200775,
+              "stream_bytes": 5924
+            },
+            "requests_same_on_every_attempt": true,
+            "range_gets_on_every_attempt": [
+              496
+            ],
+            "cache": {
+              "hits": 0,
+              "misses": 518,
+              "fetched_bytes": 189571627,
+              "used_bytes_after": 268355271,
+              "entries_after": 702
+            },
+            "cache_hits_on_every_attempt": [
+              0
+            ],
+            "cache_misses_on_every_attempt": [
+              518
+            ],
+            "plan": {
+              "gather": false,
+              "foreign_scans": 5,
+              "node_list_sha256": "e0c086cff0f362e9c099c23aed137eec9cd02f8c15ca32c695371eebbcd3842b"
+            },
+            "backend_pid": 3388708,
+            "loadavg_at_start": [
+              "1.63",
+              "4.32",
+              "4.41"
+            ],
+            "loadavg_at_end": [
+              "1.53",
+              "2.57",
+              "3.59"
+            ],
+            "started_utc": "2026-12-12T15:30:02Z",
+            "finished_utc": "2026-12-12T15:35:34Z"
+          },
+          {
+            "cell": "X2p1",
+            "settings": {
+              "lakehouse.range_prefetch_concurrency": "1"
+            },
+            "n": 5,
+            "median_seconds": 50.488125,
+            "min_seconds": 49.614013,
+            "max_seconds": 51.003248,
+            "all_digests_ok": true,
+            "sha256": "9cf7764f9d5a2dfe6b7e1c8ac0ab869f4ffd69bc74b1a378c7c7d735cfaed781",
+            "origin": {
+              "head_gets": 0,
+              "range_gets": 498,
+              "whole_gets": 22,
+              "stream_gets": 5,
+              "range_bytes": 189370852,
+              "whole_bytes": 200775,
+              "stream_bytes": 5924
+            },
+            "requests_same_on_every_attempt": true,
+            "range_gets_on_every_attempt": [
+              498
+            ],
+            "cache": {
+              "hits": 0,
+              "misses": 520,
+              "fetched_bytes": 189571627,
+              "used_bytes_after": 268355271,
+              "entries_after": 704
+            },
+            "cache_hits_on_every_attempt": [
+              0
+            ],
+            "cache_misses_on_every_attempt": [
+              520
+            ],
+            "plan": {
+              "gather": false,
+              "foreign_scans": 5,
+              "node_list_sha256": "e0c086cff0f362e9c099c23aed137eec9cd02f8c15ca32c695371eebbcd3842b"
+            },
+            "backend_pid": 3388708,
+            "loadavg_at_start": [
+              "1.53",
+              "2.57",
+              "3.59"
+            ],
+            "loadavg_at_end": [
+              "1.57",
+              "1.91",
+              "2.96"
+            ],
+            "started_utc": "2026-12-12T15:35:34Z",
+            "finished_utc": "2026-12-12T15:41:29Z"
+          },
+          {
+            "cell": "X0",
+            "settings": {},
+            "n": 5,
+            "median_seconds": 30.319163,
+            "min_seconds": 30.001252,
+            "max_seconds": 30.96561,
+            "all_digests_ok": true,
+            "sha256": "9cf7764f9d5a2dfe6b7e1c8ac0ab869f4ffd69bc74b1a378c7c7d735cfaed781",
+            "origin": {
+              "head_gets": 0,
+              "range_gets": 253,
+              "whole_gets": 15,
+              "stream_gets": 0,
+              "range_bytes": 94905769,
+              "whole_bytes": 107668,
+              "stream_bytes": 0
+            },
+            "requests_same_on_every_attempt": true,
+            "range_gets_on_every_attempt": [
+              253
+            ],
+            "cache": {
+              "hits": 253,
+              "misses": 265,
+              "fetched_bytes": 95010067,
+              "used_bytes_after": 268133719,
+              "entries_after": 711
+            },
+            "cache_hits_on_every_attempt": [
+              253
+            ],
+            "cache_misses_on_every_attempt": [
+              265
+            ],
+            "plan": {
+              "gather": false,
+              "foreign_scans": 5,
+              "node_list_sha256": "e0c086cff0f362e9c099c23aed137eec9cd02f8c15ca32c695371eebbcd3842b"
+            },
+            "backend_pid": 3388708,
+            "loadavg_at_start": [
+              "1.57",
+              "1.91",
+              "2.96"
+            ],
+            "loadavg_at_end": [
+              "2.74",
+              "2.12",
+              "2.81"
+            ],
+            "started_utc": "2026-12-12T15:41:29Z",
+            "finished_utc": "2026-12-12T15:45:04Z"
+          },
+          {
+            "cell": "X2p1",
+            "settings": {
+              "lakehouse.range_prefetch_concurrency": "1"
+            },
+            "n": 5,
+            "median_seconds": 31.999635,
+            "min_seconds": 31.347707,
+            "max_seconds": 33.689549,
+            "all_digests_ok": true,
+            "sha256": "9cf7764f9d5a2dfe6b7e1c8ac0ab869f4ffd69bc74b1a378c7c7d735cfaed781",
+            "origin": {
+              "head_gets": 0,
+              "range_gets": 255,
+              "whole_gets": 15,
+              "stream_gets": 0,
+              "range_bytes": 94905769,
+              "whole_bytes": 107668,
+              "stream_bytes": 0
+            },
+            "requests_same_on_every_attempt": true,
+            "range_gets_on_every_attempt": [
+              255
+            ],
+            "cache": {
+              "hits": 253,
+              "misses": 267,
+              "fetched_bytes": 95010067,
+              "used_bytes_after": 268133719,
+              "entries_after": 715
+            },
+            "cache_hits_on_every_attempt": [
+              253
+            ],
+            "cache_misses_on_every_attempt": [
+              267
+            ],
+            "plan": {
+              "gather": false,
+              "foreign_scans": 5,
+              "node_list_sha256": "e0c086cff0f362e9c099c23aed137eec9cd02f8c15ca32c695371eebbcd3842b"
+            },
+            "backend_pid": 3388708,
+            "loadavg_at_start": [
+              "2.74",
+              "2.12",
+              "2.81"
+            ],
+            "loadavg_at_end": [
+              "2.74",
+              "2.41",
+              "2.78"
+            ],
+            "started_utc": "2026-12-12T15:45:04Z",
+            "finished_utc": "2026-12-12T15:48:49Z"
+          }
+        ],
+        "sha256": "8ef609dd3eed1db4aa1eaaa8d82383b8bf833fbd381452a2532f5cd6d829fdac"
+      },
+      "after": {
+        "build": {
+          "source_sha": "301b6b1a2affa44c059effebcf124f8a7edd5087",
+          "package_sha256": "71eb8058f36a037e2d0ea0cad99ece863bfe79c1708bbb0e255ae5c1538b2bd4",
+          "package": "lakehouse.so of the session's install tree on dataserver3, as meson install wrote it (stripped)",
+          "buildtype": "release",
+          "cc": "gcc 15.2.0",
+          "extension_version": "1.43",
+          "note": "the branch's code commit: two bound scans of one pinned table share the statement's handle"
+        },
+        "cells": [
+          {
+            "cell": "X0",
+            "settings": {},
+            "n": 5,
+            "median_seconds": 4.375738,
+            "min_seconds": 4.096335,
+            "max_seconds": 4.680014,
+            "all_digests_ok": true,
+            "sha256": "2de8c7c8f1e046e22cc4dd295fb46c25804e78f50969eb49d05023cac90811de",
+            "origin": {
+              "head_gets": 0,
+              "range_gets": 54,
+              "whole_gets": 6,
+              "stream_gets": 5,
+              "range_bytes": 8930577,
+              "whole_bytes": 28591,
+              "stream_bytes": 4246
+            },
+            "requests_same_on_every_attempt": true,
+            "range_gets_on_every_attempt": [
+              54
+            ],
+            "cache": {
+              "hits": 50,
+              "misses": 60,
+              "fetched_bytes": 8959168,
+              "used_bytes_after": 17918336,
+              "entries_after": 120
+            },
+            "cache_hits_on_every_attempt": [
+              50
+            ],
+            "cache_misses_on_every_attempt": [
+              60
+            ],
+            "plan": {
+              "gather": false,
+              "foreign_scans": 5,
+              "node_list_sha256": "a139f32f447f148691b4001ea06cad67a1f7db5282d9bc19d68e8298cd4ef48d"
+            },
+            "backend_pid": 3431537,
+            "loadavg_at_start": [
+              "2.93",
+              "2.46",
+              "2.79"
+            ],
+            "loadavg_at_end": [
+              "2.74",
+              "2.46",
+              "2.79"
+            ],
+            "started_utc": "2026-12-12T15:48:59Z",
+            "finished_utc": "2026-12-12T15:49:30Z"
+          },
+          {
+            "cell": "X2p1",
+            "settings": {
+              "lakehouse.range_prefetch_concurrency": "1"
+            },
+            "n": 5,
+            "median_seconds": 4.39985,
+            "min_seconds": 4.368249,
+            "max_seconds": 4.683438,
+            "all_digests_ok": true,
+            "sha256": "2de8c7c8f1e046e22cc4dd295fb46c25804e78f50969eb49d05023cac90811de",
+            "origin": {
+              "head_gets": 0,
+              "range_gets": 54,
+              "whole_gets": 6,
+              "stream_gets": 5,
+              "range_bytes": 8930577,
+              "whole_bytes": 28591,
+              "stream_bytes": 4246
+            },
+            "requests_same_on_every_attempt": true,
+            "range_gets_on_every_attempt": [
+              54
+            ],
+            "cache": {
+              "hits": 50,
+              "misses": 60,
+              "fetched_bytes": 8959168,
+              "used_bytes_after": 80632512,
+              "entries_after": 540
+            },
+            "cache_hits_on_every_attempt": [
+              50
+            ],
+            "cache_misses_on_every_attempt": [
+              60
+            ],
+            "plan": {
+              "gather": false,
+              "foreign_scans": 5,
+              "node_list_sha256": "a139f32f447f148691b4001ea06cad67a1f7db5282d9bc19d68e8298cd4ef48d"
+            },
+            "backend_pid": 3431537,
+            "loadavg_at_start": [
+              "2.74",
+              "2.46",
+              "2.79"
+            ],
+            "loadavg_at_end": [
+              "2.66",
+              "2.47",
+              "2.78"
+            ],
+            "started_utc": "2026-12-12T15:49:30Z",
+            "finished_utc": "2026-12-12T15:50:02Z"
+          },
+          {
+            "cell": "X0",
+            "settings": {},
+            "n": 5,
+            "median_seconds": 3.823229,
+            "min_seconds": 3.719489,
+            "max_seconds": 4.034849,
+            "all_digests_ok": true,
+            "sha256": "2de8c7c8f1e046e22cc4dd295fb46c25804e78f50969eb49d05023cac90811de",
+            "origin": {
+              "head_gets": 0,
+              "range_gets": 54,
+              "whole_gets": 9,
+              "stream_gets": 0,
+              "range_bytes": 8930577,
+              "whole_bytes": 31120,
+              "stream_bytes": 0
+            },
+            "requests_same_on_every_attempt": true,
+            "range_gets_on_every_attempt": [
+              54
+            ],
+            "cache": {
+              "hits": 50,
+              "misses": 60,
+              "fetched_bytes": 8959168,
+              "used_bytes_after": 143346688,
+              "entries_after": 960
+            },
+            "cache_hits_on_every_attempt": [
+              50
+            ],
+            "cache_misses_on_every_attempt": [
+              60
+            ],
+            "plan": {
+              "gather": false,
+              "foreign_scans": 5,
+              "node_list_sha256": "a139f32f447f148691b4001ea06cad67a1f7db5282d9bc19d68e8298cd4ef48d"
+            },
+            "backend_pid": 3431537,
+            "loadavg_at_start": [
+              "2.66",
+              "2.47",
+              "2.78"
+            ],
+            "loadavg_at_end": [
+              "2.56",
+              "2.47",
+              "2.77"
+            ],
+            "started_utc": "2026-12-12T15:50:02Z",
+            "finished_utc": "2026-12-12T15:50:29Z"
+          },
+          {
+            "cell": "X2p1",
+            "settings": {
+              "lakehouse.range_prefetch_concurrency": "1"
+            },
+            "n": 5,
+            "median_seconds": 4.054729,
+            "min_seconds": 2.935014,
+            "max_seconds": 4.428407,
+            "all_digests_ok": true,
+            "sha256": "2de8c7c8f1e046e22cc4dd295fb46c25804e78f50969eb49d05023cac90811de",
+            "origin": {
+              "head_gets": 0,
+              "range_gets": 54,
+              "whole_gets": 9,
+              "stream_gets": 0,
+              "range_bytes": 8930577,
+              "whole_bytes": 31120,
+              "stream_bytes": 0
+            },
+            "requests_same_on_every_attempt": true,
+            "range_gets_on_every_attempt": [
+              54
+            ],
+            "cache": {
+              "hits": 50,
+              "misses": 60,
+              "fetched_bytes": 8959168,
+              "used_bytes_after": 206060864,
+              "entries_after": 1380
+            },
+            "cache_hits_on_every_attempt": [
+              50
+            ],
+            "cache_misses_on_every_attempt": [
+              60
+            ],
+            "plan": {
+              "gather": false,
+              "foreign_scans": 5,
+              "node_list_sha256": "a139f32f447f148691b4001ea06cad67a1f7db5282d9bc19d68e8298cd4ef48d"
+            },
+            "backend_pid": 3431537,
+            "loadavg_at_start": [
+              "2.56",
+              "2.47",
+              "2.77"
+            ],
+            "loadavg_at_end": [
+              "2.43",
+              "2.45",
+              "2.75"
+            ],
+            "started_utc": "2026-12-12T15:50:29Z",
+            "finished_utc": "2026-12-12T15:50:56Z"
+          },
+          {
+            "cell": "X0",
+            "settings": {},
+            "n": 5,
+            "median_seconds": 36.058721,
+            "min_seconds": 35.176662,
+            "max_seconds": 36.69332,
+            "all_digests_ok": true,
+            "sha256": "9cf7764f9d5a2dfe6b7e1c8ac0ab869f4ffd69bc74b1a378c7c7d735cfaed781",
+            "origin": {
+              "head_gets": 0,
+              "range_gets": 253,
+              "whole_gets": 12,
+              "stream_gets": 5,
+              "range_bytes": 94905769,
+              "whole_bytes": 104298,
+              "stream_bytes": 5924
+            },
+            "requests_same_on_every_attempt": true,
+            "range_gets_on_every_attempt": [
+              253
+            ],
+            "cache": {
+              "hits": 253,
+              "misses": 265,
+              "fetched_bytes": 95010067,
+              "used_bytes_after": 268171623,
+              "entries_after": 1030
+            },
+            "cache_hits_on_every_attempt": [
+              253
+            ],
+            "cache_misses_on_every_attempt": [
+              265
+            ],
+            "plan": {
+              "gather": false,
+              "foreign_scans": 5,
+              "node_list_sha256": "e0c086cff0f362e9c099c23aed137eec9cd02f8c15ca32c695371eebbcd3842b"
+            },
+            "backend_pid": 3431537,
+            "loadavg_at_start": [
+              "2.43",
+              "2.45",
+              "2.75"
+            ],
+            "loadavg_at_end": [
+              "3.01",
+              "2.72",
+              "2.79"
+            ],
+            "started_utc": "2026-12-12T15:50:56Z",
+            "finished_utc": "2026-12-12T15:55:08Z"
+          },
+          {
+            "cell": "X2p1",
+            "settings": {
+              "lakehouse.range_prefetch_concurrency": "1"
+            },
+            "n": 5,
+            "median_seconds": 37.515672,
+            "min_seconds": 36.745109,
+            "max_seconds": 38.637317,
+            "all_digests_ok": true,
+            "sha256": "9cf7764f9d5a2dfe6b7e1c8ac0ab869f4ffd69bc74b1a378c7c7d735cfaed781",
+            "origin": {
+              "head_gets": 0,
+              "range_gets": 255,
+              "whole_gets": 12,
+              "stream_gets": 5,
+              "range_bytes": 94905769,
+              "whole_bytes": 104298,
+              "stream_bytes": 5924
+            },
+            "requests_same_on_every_attempt": true,
+            "range_gets_on_every_attempt": [
+              255
+            ],
+            "cache": {
+              "hits": 253,
+              "misses": 267,
+              "fetched_bytes": 95010067,
+              "used_bytes_after": 268133719,
+              "entries_after": 715
+            },
+            "cache_hits_on_every_attempt": [
+              253
+            ],
+            "cache_misses_on_every_attempt": [
+              267
+            ],
+            "plan": {
+              "gather": false,
+              "foreign_scans": 5,
+              "node_list_sha256": "e0c086cff0f362e9c099c23aed137eec9cd02f8c15ca32c695371eebbcd3842b"
+            },
+            "backend_pid": 3431537,
+            "loadavg_at_start": [
+              "2.65",
+              "2.65",
+              "2.76"
+            ],
+            "loadavg_at_end": [
+              "2.51",
+              "2.62",
+              "2.72"
+            ],
+            "started_utc": "2026-12-12T15:55:28Z",
+            "finished_utc": "2026-12-12T15:59:52Z"
+          },
+          {
+            "cell": "X0",
+            "settings": {},
+            "n": 5,
+            "median_seconds": 30.583741,
+            "min_seconds": 29.47627,
+            "max_seconds": 32.917523,
+            "all_digests_ok": true,
+            "sha256": "9cf7764f9d5a2dfe6b7e1c8ac0ab869f4ffd69bc74b1a378c7c7d735cfaed781",
+            "origin": {
+              "head_gets": 0,
+              "range_gets": 253,
+              "whole_gets": 15,
+              "stream_gets": 0,
+              "range_bytes": 94905769,
+              "whole_bytes": 107668,
+              "stream_bytes": 0
+            },
+            "requests_same_on_every_attempt": true,
+            "range_gets_on_every_attempt": [
+              253
+            ],
+            "cache": {
+              "hits": 253,
+              "misses": 265,
+              "fetched_bytes": 95010067,
+              "used_bytes_after": 268133719,
+              "entries_after": 711
+            },
+            "cache_hits_on_every_attempt": [
+              253
+            ],
+            "cache_misses_on_every_attempt": [
+              265
+            ],
+            "plan": {
+              "gather": false,
+              "foreign_scans": 5,
+              "node_list_sha256": "e0c086cff0f362e9c099c23aed137eec9cd02f8c15ca32c695371eebbcd3842b"
+            },
+            "backend_pid": 3431537,
+            "loadavg_at_start": [
+              "2.51",
+              "2.62",
+              "2.72"
+            ],
+            "loadavg_at_end": [
+              "2.81",
+              "2.68",
+              "2.72"
+            ],
+            "started_utc": "2026-12-12T15:59:52Z",
+            "finished_utc": "2026-12-12T16:03:26Z"
+          },
+          {
+            "cell": "X2p1",
+            "settings": {
+              "lakehouse.range_prefetch_concurrency": "1"
+            },
+            "n": 5,
+            "median_seconds": 31.803847,
+            "min_seconds": 31.682396,
+            "max_seconds": 34.56578,
+            "all_digests_ok": true,
+            "sha256": "9cf7764f9d5a2dfe6b7e1c8ac0ab869f4ffd69bc74b1a378c7c7d735cfaed781",
+            "origin": {
+              "head_gets": 0,
+              "range_gets": 255,
+              "whole_gets": 15,
+              "stream_gets": 0,
+              "range_bytes": 94905769,
+              "whole_bytes": 107668,
+              "stream_bytes": 0
+            },
+            "requests_same_on_every_attempt": true,
+            "range_gets_on_every_attempt": [
+              255
+            ],
+            "cache": {
+              "hits": 253,
+              "misses": 267,
+              "fetched_bytes": 95010067,
+              "used_bytes_after": 268133719,
+              "entries_after": 715
+            },
+            "cache_hits_on_every_attempt": [
+              253
+            ],
+            "cache_misses_on_every_attempt": [
+              267
+            ],
+            "plan": {
+              "gather": false,
+              "foreign_scans": 5,
+              "node_list_sha256": "e0c086cff0f362e9c099c23aed137eec9cd02f8c15ca32c695371eebbcd3842b"
+            },
+            "backend_pid": 3431537,
+            "loadavg_at_start": [
+              "2.81",
+              "2.68",
+              "2.72"
+            ],
+            "loadavg_at_end": [
+              "2.63",
+              "2.70",
+              "2.72"
+            ],
+            "started_utc": "2026-12-12T16:03:26Z",
+            "finished_utc": "2026-12-12T16:07:13Z"
+          }
+        ],
+        "sha256": "1b0f50ff529808b9fe01e792a7aeb362b567f902e827f58b8192cd5d7e192985"
+      },
+      "pairs": [
+        {
+          "profile": "sf1",
+          "path": "bound",
+          "cell": "X0",
+          "before": {
+            "cell": "X0",
+            "settings": {},
+            "n": 5,
+            "median_seconds": 5.629194,
+            "min_seconds": 5.219533,
+            "max_seconds": 5.816789,
+            "all_digests_ok": true,
+            "sha256": "2de8c7c8f1e046e22cc4dd295fb46c25804e78f50969eb49d05023cac90811de",
+            "origin": {
+              "head_gets": 0,
+              "range_gets": 100,
+              "whole_gets": 10,
+              "stream_gets": 5,
+              "range_bytes": 17778251,
+              "whole_bytes": 49388,
+              "stream_bytes": 4246
+            },
+            "requests_same_on_every_attempt": true,
+            "range_gets_on_every_attempt": [
+              100
+            ],
+            "cache": {
+              "hits": 0,
+              "misses": 110,
+              "fetched_bytes": 17827639,
+              "used_bytes_after": 35655278,
+              "entries_after": 220
+            },
+            "cache_hits_on_every_attempt": [
+              0
+            ],
+            "cache_misses_on_every_attempt": [
+              110
+            ],
+            "plan": {
+              "gather": false,
+              "foreign_scans": 5,
+              "node_list_sha256": "a139f32f447f148691b4001ea06cad67a1f7db5282d9bc19d68e8298cd4ef48d"
+            },
+            "backend_pid": 3388708,
+            "loadavg_at_start": [
+              "1.38",
+              "5.83",
+              "4.84"
+            ],
+            "loadavg_at_end": [
+              "1.70",
+              "5.36",
+              "4.72"
+            ],
+            "started_utc": "2026-12-12T15:27:47Z",
+            "finished_utc": "2026-12-12T15:28:27Z"
+          },
+          "after": {
+            "cell": "X0",
+            "settings": {},
+            "n": 5,
+            "median_seconds": 4.375738,
+            "min_seconds": 4.096335,
+            "max_seconds": 4.680014,
+            "all_digests_ok": true,
+            "sha256": "2de8c7c8f1e046e22cc4dd295fb46c25804e78f50969eb49d05023cac90811de",
+            "origin": {
+              "head_gets": 0,
+              "range_gets": 54,
+              "whole_gets": 6,
+              "stream_gets": 5,
+              "range_bytes": 8930577,
+              "whole_bytes": 28591,
+              "stream_bytes": 4246
+            },
+            "requests_same_on_every_attempt": true,
+            "range_gets_on_every_attempt": [
+              54
+            ],
+            "cache": {
+              "hits": 50,
+              "misses": 60,
+              "fetched_bytes": 8959168,
+              "used_bytes_after": 17918336,
+              "entries_after": 120
+            },
+            "cache_hits_on_every_attempt": [
+              50
+            ],
+            "cache_misses_on_every_attempt": [
+              60
+            ],
+            "plan": {
+              "gather": false,
+              "foreign_scans": 5,
+              "node_list_sha256": "a139f32f447f148691b4001ea06cad67a1f7db5282d9bc19d68e8298cd4ef48d"
+            },
+            "backend_pid": 3431537,
+            "loadavg_at_start": [
+              "2.93",
+              "2.46",
+              "2.79"
+            ],
+            "loadavg_at_end": [
+              "2.74",
+              "2.46",
+              "2.79"
+            ],
+            "started_utc": "2026-12-12T15:48:59Z",
+            "finished_utc": "2026-12-12T15:49:30Z"
+          },
+          "change": {
+            "range_gets_before": 100,
+            "range_gets_after": 54,
+            "range_gets_change_pct": -46.0,
+            "whole_gets_before": 10,
+            "whole_gets_after": 6,
+            "stream_gets_before": 5,
+            "stream_gets_after": 5,
+            "range_bytes_before": 17778251,
+            "range_bytes_after": 8930577,
+            "median_seconds_before": 5.629194,
+            "median_seconds_after": 4.375738,
+            "median_change_pct": -22.267059902359023,
+            "faster_without_overlap": true,
+            "slower_without_overlap": false,
+            "same_digest": true,
+            "cache_hits_before": 0,
+            "cache_hits_after": 50,
+            "cache_misses_before": 110,
+            "cache_misses_after": 60,
+            "plan_shape_same": true
+          }
+        },
+        {
+          "profile": "sf1",
+          "path": "bound",
+          "cell": "X2p1",
+          "before": {
+            "cell": "X2p1",
+            "settings": {
+              "lakehouse.range_prefetch_concurrency": "1"
+            },
+            "n": 5,
+            "median_seconds": 5.780637,
+            "min_seconds": 5.664949,
+            "max_seconds": 5.866719,
+            "all_digests_ok": true,
+            "sha256": "2de8c7c8f1e046e22cc4dd295fb46c25804e78f50969eb49d05023cac90811de",
+            "origin": {
+              "head_gets": 0,
+              "range_gets": 100,
+              "whole_gets": 10,
+              "stream_gets": 5,
+              "range_bytes": 17778251,
+              "whole_bytes": 49388,
+              "stream_bytes": 4246
+            },
+            "requests_same_on_every_attempt": true,
+            "range_gets_on_every_attempt": [
+              100
+            ],
+            "cache": {
+              "hits": 0,
+              "misses": 110,
+              "fetched_bytes": 17827639,
+              "used_bytes_after": 160448751,
+              "entries_after": 990
+            },
+            "cache_hits_on_every_attempt": [
+              0
+            ],
+            "cache_misses_on_every_attempt": [
+              110
+            ],
+            "plan": {
+              "gather": false,
+              "foreign_scans": 5,
+              "node_list_sha256": "a139f32f447f148691b4001ea06cad67a1f7db5282d9bc19d68e8298cd4ef48d"
+            },
+            "backend_pid": 3388708,
+            "loadavg_at_start": [
+              "1.70",
+              "5.36",
+              "4.72"
+            ],
+            "loadavg_at_end": [
+              "1.68",
+              "4.89",
+              "4.59"
+            ],
+            "started_utc": "2026-12-12T15:28:27Z",
+            "finished_utc": "2026-12-12T15:29:07Z"
+          },
+          "after": {
+            "cell": "X2p1",
+            "settings": {
+              "lakehouse.range_prefetch_concurrency": "1"
+            },
+            "n": 5,
+            "median_seconds": 4.39985,
+            "min_seconds": 4.368249,
+            "max_seconds": 4.683438,
+            "all_digests_ok": true,
+            "sha256": "2de8c7c8f1e046e22cc4dd295fb46c25804e78f50969eb49d05023cac90811de",
+            "origin": {
+              "head_gets": 0,
+              "range_gets": 54,
+              "whole_gets": 6,
+              "stream_gets": 5,
+              "range_bytes": 8930577,
+              "whole_bytes": 28591,
+              "stream_bytes": 4246
+            },
+            "requests_same_on_every_attempt": true,
+            "range_gets_on_every_attempt": [
+              54
+            ],
+            "cache": {
+              "hits": 50,
+              "misses": 60,
+              "fetched_bytes": 8959168,
+              "used_bytes_after": 80632512,
+              "entries_after": 540
+            },
+            "cache_hits_on_every_attempt": [
+              50
+            ],
+            "cache_misses_on_every_attempt": [
+              60
+            ],
+            "plan": {
+              "gather": false,
+              "foreign_scans": 5,
+              "node_list_sha256": "a139f32f447f148691b4001ea06cad67a1f7db5282d9bc19d68e8298cd4ef48d"
+            },
+            "backend_pid": 3431537,
+            "loadavg_at_start": [
+              "2.74",
+              "2.46",
+              "2.79"
+            ],
+            "loadavg_at_end": [
+              "2.66",
+              "2.47",
+              "2.78"
+            ],
+            "started_utc": "2026-12-12T15:49:30Z",
+            "finished_utc": "2026-12-12T15:50:02Z"
+          },
+          "change": {
+            "range_gets_before": 100,
+            "range_gets_after": 54,
+            "range_gets_change_pct": -46.0,
+            "whole_gets_before": 10,
+            "whole_gets_after": 6,
+            "stream_gets_before": 5,
+            "stream_gets_after": 5,
+            "range_bytes_before": 17778251,
+            "range_bytes_after": 8930577,
+            "median_seconds_before": 5.780637,
+            "median_seconds_after": 4.39985,
+            "median_change_pct": -23.886415978031483,
+            "faster_without_overlap": true,
+            "slower_without_overlap": false,
+            "same_digest": true,
+            "cache_hits_before": 0,
+            "cache_hits_after": 50,
+            "cache_misses_before": 110,
+            "cache_misses_after": 60,
+            "plan_shape_same": true
+          }
+        },
+        {
+          "profile": "sf1",
+          "path": "unb",
+          "cell": "X0",
+          "before": {
+            "cell": "X0",
+            "settings": {},
+            "n": 5,
+            "median_seconds": 3.772968,
+            "min_seconds": 3.751508,
+            "max_seconds": 3.817152,
+            "all_digests_ok": true,
+            "sha256": "2de8c7c8f1e046e22cc4dd295fb46c25804e78f50969eb49d05023cac90811de",
+            "origin": {
+              "head_gets": 0,
+              "range_gets": 54,
+              "whole_gets": 9,
+              "stream_gets": 0,
+              "range_bytes": 8930577,
+              "whole_bytes": 31120,
+              "stream_bytes": 0
+            },
+            "requests_same_on_every_attempt": true,
+            "range_gets_on_every_attempt": [
+              54
+            ],
+            "cache": {
+              "hits": 50,
+              "misses": 60,
+              "fetched_bytes": 8959168,
+              "used_bytes_after": 267505282,
+              "entries_after": 1660
+            },
+            "cache_hits_on_every_attempt": [
+              50
+            ],
+            "cache_misses_on_every_attempt": [
+              60
+            ],
+            "plan": {
+              "gather": false,
+              "foreign_scans": 5,
+              "node_list_sha256": "a139f32f447f148691b4001ea06cad67a1f7db5282d9bc19d68e8298cd4ef48d"
+            },
+            "backend_pid": 3388708,
+            "loadavg_at_start": [
+              "1.68",
+              "4.89",
+              "4.59"
+            ],
+            "loadavg_at_end": [
+              "1.51",
+              "4.60",
+              "4.50"
+            ],
+            "started_utc": "2026-12-12T15:29:07Z",
+            "finished_utc": "2026-12-12T15:29:34Z"
+          },
+          "after": {
+            "cell": "X0",
+            "settings": {},
+            "n": 5,
+            "median_seconds": 3.823229,
+            "min_seconds": 3.719489,
+            "max_seconds": 4.034849,
+            "all_digests_ok": true,
+            "sha256": "2de8c7c8f1e046e22cc4dd295fb46c25804e78f50969eb49d05023cac90811de",
+            "origin": {
+              "head_gets": 0,
+              "range_gets": 54,
+              "whole_gets": 9,
+              "stream_gets": 0,
+              "range_bytes": 8930577,
+              "whole_bytes": 31120,
+              "stream_bytes": 0
+            },
+            "requests_same_on_every_attempt": true,
+            "range_gets_on_every_attempt": [
+              54
+            ],
+            "cache": {
+              "hits": 50,
+              "misses": 60,
+              "fetched_bytes": 8959168,
+              "used_bytes_after": 143346688,
+              "entries_after": 960
+            },
+            "cache_hits_on_every_attempt": [
+              50
+            ],
+            "cache_misses_on_every_attempt": [
+              60
+            ],
+            "plan": {
+              "gather": false,
+              "foreign_scans": 5,
+              "node_list_sha256": "a139f32f447f148691b4001ea06cad67a1f7db5282d9bc19d68e8298cd4ef48d"
+            },
+            "backend_pid": 3431537,
+            "loadavg_at_start": [
+              "2.66",
+              "2.47",
+              "2.78"
+            ],
+            "loadavg_at_end": [
+              "2.56",
+              "2.47",
+              "2.77"
+            ],
+            "started_utc": "2026-12-12T15:50:02Z",
+            "finished_utc": "2026-12-12T15:50:29Z"
+          },
+          "change": {
+            "range_gets_before": 54,
+            "range_gets_after": 54,
+            "range_gets_change_pct": 0.0,
+            "whole_gets_before": 9,
+            "whole_gets_after": 9,
+            "stream_gets_before": 0,
+            "stream_gets_after": 0,
+            "range_bytes_before": 8930577,
+            "range_bytes_after": 8930577,
+            "median_seconds_before": 3.772968,
+            "median_seconds_after": 3.823229,
+            "median_change_pct": 1.332134277311652,
+            "faster_without_overlap": false,
+            "slower_without_overlap": false,
+            "same_digest": true,
+            "cache_hits_before": 50,
+            "cache_hits_after": 50,
+            "cache_misses_before": 60,
+            "cache_misses_after": 60,
+            "plan_shape_same": true
+          }
+        },
+        {
+          "profile": "sf1",
+          "path": "unb",
+          "cell": "X2p1",
+          "before": {
+            "cell": "X2p1",
+            "settings": {
+              "lakehouse.range_prefetch_concurrency": "1"
+            },
+            "n": 5,
+            "median_seconds": 4.014886,
+            "min_seconds": 3.954988,
+            "max_seconds": 4.170531,
+            "all_digests_ok": true,
+            "sha256": "2de8c7c8f1e046e22cc4dd295fb46c25804e78f50969eb49d05023cac90811de",
+            "origin": {
+              "head_gets": 0,
+              "range_gets": 54,
+              "whole_gets": 9,
+              "stream_gets": 0,
+              "range_bytes": 8930577,
+              "whole_bytes": 31120,
+              "stream_bytes": 0
+            },
+            "requests_same_on_every_attempt": true,
+            "range_gets_on_every_attempt": [
+              54
+            ],
+            "cache": {
+              "hits": 50,
+              "misses": 60,
+              "fetched_bytes": 8959168,
+              "used_bytes_after": 268217455,
+              "entries_after": 1668
+            },
+            "cache_hits_on_every_attempt": [
+              50
+            ],
+            "cache_misses_on_every_attempt": [
+              60
+            ],
+            "plan": {
+              "gather": false,
+              "foreign_scans": 5,
+              "node_list_sha256": "a139f32f447f148691b4001ea06cad67a1f7db5282d9bc19d68e8298cd4ef48d"
+            },
+            "backend_pid": 3388708,
+            "loadavg_at_start": [
+              "1.51",
+              "4.60",
+              "4.50"
+            ],
+            "loadavg_at_end": [
+              "1.63",
+              "4.32",
+              "4.41"
+            ],
+            "started_utc": "2026-12-12T15:29:34Z",
+            "finished_utc": "2026-12-12T15:30:02Z"
+          },
+          "after": {
+            "cell": "X2p1",
+            "settings": {
+              "lakehouse.range_prefetch_concurrency": "1"
+            },
+            "n": 5,
+            "median_seconds": 4.054729,
+            "min_seconds": 2.935014,
+            "max_seconds": 4.428407,
+            "all_digests_ok": true,
+            "sha256": "2de8c7c8f1e046e22cc4dd295fb46c25804e78f50969eb49d05023cac90811de",
+            "origin": {
+              "head_gets": 0,
+              "range_gets": 54,
+              "whole_gets": 9,
+              "stream_gets": 0,
+              "range_bytes": 8930577,
+              "whole_bytes": 31120,
+              "stream_bytes": 0
+            },
+            "requests_same_on_every_attempt": true,
+            "range_gets_on_every_attempt": [
+              54
+            ],
+            "cache": {
+              "hits": 50,
+              "misses": 60,
+              "fetched_bytes": 8959168,
+              "used_bytes_after": 206060864,
+              "entries_after": 1380
+            },
+            "cache_hits_on_every_attempt": [
+              50
+            ],
+            "cache_misses_on_every_attempt": [
+              60
+            ],
+            "plan": {
+              "gather": false,
+              "foreign_scans": 5,
+              "node_list_sha256": "a139f32f447f148691b4001ea06cad67a1f7db5282d9bc19d68e8298cd4ef48d"
+            },
+            "backend_pid": 3431537,
+            "loadavg_at_start": [
+              "2.56",
+              "2.47",
+              "2.77"
+            ],
+            "loadavg_at_end": [
+              "2.43",
+              "2.45",
+              "2.75"
+            ],
+            "started_utc": "2026-12-12T15:50:29Z",
+            "finished_utc": "2026-12-12T15:50:56Z"
+          },
+          "change": {
+            "range_gets_before": 54,
+            "range_gets_after": 54,
+            "range_gets_change_pct": 0.0,
+            "whole_gets_before": 9,
+            "whole_gets_after": 9,
+            "stream_gets_before": 0,
+            "stream_gets_after": 0,
+            "range_bytes_before": 8930577,
+            "range_bytes_after": 8930577,
+            "median_seconds_before": 4.014886,
+            "median_seconds_after": 4.054729,
+            "median_change_pct": 0.9923818509417278,
+            "faster_without_overlap": false,
+            "slower_without_overlap": false,
+            "same_digest": true,
+            "cache_hits_before": 50,
+            "cache_hits_after": 50,
+            "cache_misses_before": 60,
+            "cache_misses_after": 60,
+            "plan_shape_same": true
+          }
+        },
+        {
+          "profile": "sf10",
+          "path": "bound",
+          "cell": "X0",
+          "before": {
+            "cell": "X0",
+            "settings": {},
+            "n": 5,
+            "median_seconds": 47.586355,
+            "min_seconds": 46.328353,
+            "max_seconds": 48.825598,
+            "all_digests_ok": true,
+            "sha256": "9cf7764f9d5a2dfe6b7e1c8ac0ab869f4ffd69bc74b1a378c7c7d735cfaed781",
+            "origin": {
+              "head_gets": 0,
+              "range_gets": 496,
+              "whole_gets": 22,
+              "stream_gets": 5,
+              "range_bytes": 189370852,
+              "whole_bytes": 200775,
+              "stream_bytes": 5924
+            },
+            "requests_same_on_every_attempt": true,
+            "range_gets_on_every_attempt": [
+              496
+            ],
+            "cache": {
+              "hits": 0,
+              "misses": 518,
+              "fetched_bytes": 189571627,
+              "used_bytes_after": 268355271,
+              "entries_after": 702
+            },
+            "cache_hits_on_every_attempt": [
+              0
+            ],
+            "cache_misses_on_every_attempt": [
+              518
+            ],
+            "plan": {
+              "gather": false,
+              "foreign_scans": 5,
+              "node_list_sha256": "e0c086cff0f362e9c099c23aed137eec9cd02f8c15ca32c695371eebbcd3842b"
+            },
+            "backend_pid": 3388708,
+            "loadavg_at_start": [
+              "1.63",
+              "4.32",
+              "4.41"
+            ],
+            "loadavg_at_end": [
+              "1.53",
+              "2.57",
+              "3.59"
+            ],
+            "started_utc": "2026-12-12T15:30:02Z",
+            "finished_utc": "2026-12-12T15:35:34Z"
+          },
+          "after": {
+            "cell": "X0",
+            "settings": {},
+            "n": 5,
+            "median_seconds": 36.058721,
+            "min_seconds": 35.176662,
+            "max_seconds": 36.69332,
+            "all_digests_ok": true,
+            "sha256": "9cf7764f9d5a2dfe6b7e1c8ac0ab869f4ffd69bc74b1a378c7c7d735cfaed781",
+            "origin": {
+              "head_gets": 0,
+              "range_gets": 253,
+              "whole_gets": 12,
+              "stream_gets": 5,
+              "range_bytes": 94905769,
+              "whole_bytes": 104298,
+              "stream_bytes": 5924
+            },
+            "requests_same_on_every_attempt": true,
+            "range_gets_on_every_attempt": [
+              253
+            ],
+            "cache": {
+              "hits": 253,
+              "misses": 265,
+              "fetched_bytes": 95010067,
+              "used_bytes_after": 268171623,
+              "entries_after": 1030
+            },
+            "cache_hits_on_every_attempt": [
+              253
+            ],
+            "cache_misses_on_every_attempt": [
+              265
+            ],
+            "plan": {
+              "gather": false,
+              "foreign_scans": 5,
+              "node_list_sha256": "e0c086cff0f362e9c099c23aed137eec9cd02f8c15ca32c695371eebbcd3842b"
+            },
+            "backend_pid": 3431537,
+            "loadavg_at_start": [
+              "2.43",
+              "2.45",
+              "2.75"
+            ],
+            "loadavg_at_end": [
+              "3.01",
+              "2.72",
+              "2.79"
+            ],
+            "started_utc": "2026-12-12T15:50:56Z",
+            "finished_utc": "2026-12-12T15:55:08Z"
+          },
+          "change": {
+            "range_gets_before": 496,
+            "range_gets_after": 253,
+            "range_gets_change_pct": -48.99193548387097,
+            "whole_gets_before": 22,
+            "whole_gets_after": 12,
+            "stream_gets_before": 5,
+            "stream_gets_after": 5,
+            "range_bytes_before": 189370852,
+            "range_bytes_after": 94905769,
+            "median_seconds_before": 47.586355,
+            "median_seconds_after": 36.058721,
+            "median_change_pct": -24.224662721067833,
+            "faster_without_overlap": true,
+            "slower_without_overlap": false,
+            "same_digest": true,
+            "cache_hits_before": 0,
+            "cache_hits_after": 253,
+            "cache_misses_before": 518,
+            "cache_misses_after": 265,
+            "plan_shape_same": true
+          }
+        },
+        {
+          "profile": "sf10",
+          "path": "bound",
+          "cell": "X2p1",
+          "before": {
+            "cell": "X2p1",
+            "settings": {
+              "lakehouse.range_prefetch_concurrency": "1"
+            },
+            "n": 5,
+            "median_seconds": 50.488125,
+            "min_seconds": 49.614013,
+            "max_seconds": 51.003248,
+            "all_digests_ok": true,
+            "sha256": "9cf7764f9d5a2dfe6b7e1c8ac0ab869f4ffd69bc74b1a378c7c7d735cfaed781",
+            "origin": {
+              "head_gets": 0,
+              "range_gets": 498,
+              "whole_gets": 22,
+              "stream_gets": 5,
+              "range_bytes": 189370852,
+              "whole_bytes": 200775,
+              "stream_bytes": 5924
+            },
+            "requests_same_on_every_attempt": true,
+            "range_gets_on_every_attempt": [
+              498
+            ],
+            "cache": {
+              "hits": 0,
+              "misses": 520,
+              "fetched_bytes": 189571627,
+              "used_bytes_after": 268355271,
+              "entries_after": 704
+            },
+            "cache_hits_on_every_attempt": [
+              0
+            ],
+            "cache_misses_on_every_attempt": [
+              520
+            ],
+            "plan": {
+              "gather": false,
+              "foreign_scans": 5,
+              "node_list_sha256": "e0c086cff0f362e9c099c23aed137eec9cd02f8c15ca32c695371eebbcd3842b"
+            },
+            "backend_pid": 3388708,
+            "loadavg_at_start": [
+              "1.53",
+              "2.57",
+              "3.59"
+            ],
+            "loadavg_at_end": [
+              "1.57",
+              "1.91",
+              "2.96"
+            ],
+            "started_utc": "2026-12-12T15:35:34Z",
+            "finished_utc": "2026-12-12T15:41:29Z"
+          },
+          "after": {
+            "cell": "X2p1",
+            "settings": {
+              "lakehouse.range_prefetch_concurrency": "1"
+            },
+            "n": 5,
+            "median_seconds": 37.515672,
+            "min_seconds": 36.745109,
+            "max_seconds": 38.637317,
+            "all_digests_ok": true,
+            "sha256": "9cf7764f9d5a2dfe6b7e1c8ac0ab869f4ffd69bc74b1a378c7c7d735cfaed781",
+            "origin": {
+              "head_gets": 0,
+              "range_gets": 255,
+              "whole_gets": 12,
+              "stream_gets": 5,
+              "range_bytes": 94905769,
+              "whole_bytes": 104298,
+              "stream_bytes": 5924
+            },
+            "requests_same_on_every_attempt": true,
+            "range_gets_on_every_attempt": [
+              255
+            ],
+            "cache": {
+              "hits": 253,
+              "misses": 267,
+              "fetched_bytes": 95010067,
+              "used_bytes_after": 268133719,
+              "entries_after": 715
+            },
+            "cache_hits_on_every_attempt": [
+              253
+            ],
+            "cache_misses_on_every_attempt": [
+              267
+            ],
+            "plan": {
+              "gather": false,
+              "foreign_scans": 5,
+              "node_list_sha256": "e0c086cff0f362e9c099c23aed137eec9cd02f8c15ca32c695371eebbcd3842b"
+            },
+            "backend_pid": 3431537,
+            "loadavg_at_start": [
+              "2.65",
+              "2.65",
+              "2.76"
+            ],
+            "loadavg_at_end": [
+              "2.51",
+              "2.62",
+              "2.72"
+            ],
+            "started_utc": "2026-12-12T15:55:28Z",
+            "finished_utc": "2026-12-12T15:59:52Z"
+          },
+          "change": {
+            "range_gets_before": 498,
+            "range_gets_after": 255,
+            "range_gets_change_pct": -48.795180722891565,
+            "whole_gets_before": 22,
+            "whole_gets_after": 12,
+            "stream_gets_before": 5,
+            "stream_gets_after": 5,
+            "range_bytes_before": 189370852,
+            "range_bytes_after": 94905769,
+            "median_seconds_before": 50.488125,
+            "median_seconds_after": 37.515672,
+            "median_change_pct": -25.69406766442603,
+            "faster_without_overlap": true,
+            "slower_without_overlap": false,
+            "same_digest": true,
+            "cache_hits_before": 0,
+            "cache_hits_after": 253,
+            "cache_misses_before": 520,
+            "cache_misses_after": 267,
+            "plan_shape_same": true
+          }
+        },
+        {
+          "profile": "sf10",
+          "path": "unb",
+          "cell": "X0",
+          "before": {
+            "cell": "X0",
+            "settings": {},
+            "n": 5,
+            "median_seconds": 30.319163,
+            "min_seconds": 30.001252,
+            "max_seconds": 30.96561,
+            "all_digests_ok": true,
+            "sha256": "9cf7764f9d5a2dfe6b7e1c8ac0ab869f4ffd69bc74b1a378c7c7d735cfaed781",
+            "origin": {
+              "head_gets": 0,
+              "range_gets": 253,
+              "whole_gets": 15,
+              "stream_gets": 0,
+              "range_bytes": 94905769,
+              "whole_bytes": 107668,
+              "stream_bytes": 0
+            },
+            "requests_same_on_every_attempt": true,
+            "range_gets_on_every_attempt": [
+              253
+            ],
+            "cache": {
+              "hits": 253,
+              "misses": 265,
+              "fetched_bytes": 95010067,
+              "used_bytes_after": 268133719,
+              "entries_after": 711
+            },
+            "cache_hits_on_every_attempt": [
+              253
+            ],
+            "cache_misses_on_every_attempt": [
+              265
+            ],
+            "plan": {
+              "gather": false,
+              "foreign_scans": 5,
+              "node_list_sha256": "e0c086cff0f362e9c099c23aed137eec9cd02f8c15ca32c695371eebbcd3842b"
+            },
+            "backend_pid": 3388708,
+            "loadavg_at_start": [
+              "1.57",
+              "1.91",
+              "2.96"
+            ],
+            "loadavg_at_end": [
+              "2.74",
+              "2.12",
+              "2.81"
+            ],
+            "started_utc": "2026-12-12T15:41:29Z",
+            "finished_utc": "2026-12-12T15:45:04Z"
+          },
+          "after": {
+            "cell": "X0",
+            "settings": {},
+            "n": 5,
+            "median_seconds": 30.583741,
+            "min_seconds": 29.47627,
+            "max_seconds": 32.917523,
+            "all_digests_ok": true,
+            "sha256": "9cf7764f9d5a2dfe6b7e1c8ac0ab869f4ffd69bc74b1a378c7c7d735cfaed781",
+            "origin": {
+              "head_gets": 0,
+              "range_gets": 253,
+              "whole_gets": 15,
+              "stream_gets": 0,
+              "range_bytes": 94905769,
+              "whole_bytes": 107668,
+              "stream_bytes": 0
+            },
+            "requests_same_on_every_attempt": true,
+            "range_gets_on_every_attempt": [
+              253
+            ],
+            "cache": {
+              "hits": 253,
+              "misses": 265,
+              "fetched_bytes": 95010067,
+              "used_bytes_after": 268133719,
+              "entries_after": 711
+            },
+            "cache_hits_on_every_attempt": [
+              253
+            ],
+            "cache_misses_on_every_attempt": [
+              265
+            ],
+            "plan": {
+              "gather": false,
+              "foreign_scans": 5,
+              "node_list_sha256": "e0c086cff0f362e9c099c23aed137eec9cd02f8c15ca32c695371eebbcd3842b"
+            },
+            "backend_pid": 3431537,
+            "loadavg_at_start": [
+              "2.51",
+              "2.62",
+              "2.72"
+            ],
+            "loadavg_at_end": [
+              "2.81",
+              "2.68",
+              "2.72"
+            ],
+            "started_utc": "2026-12-12T15:59:52Z",
+            "finished_utc": "2026-12-12T16:03:26Z"
+          },
+          "change": {
+            "range_gets_before": 253,
+            "range_gets_after": 253,
+            "range_gets_change_pct": 0.0,
+            "whole_gets_before": 15,
+            "whole_gets_after": 15,
+            "stream_gets_before": 0,
+            "stream_gets_after": 0,
+            "range_bytes_before": 94905769,
+            "range_bytes_after": 94905769,
+            "median_seconds_before": 30.319163,
+            "median_seconds_after": 30.583741,
+            "median_change_pct": 0.8726428232863823,
+            "faster_without_overlap": false,
+            "slower_without_overlap": false,
+            "same_digest": true,
+            "cache_hits_before": 253,
+            "cache_hits_after": 253,
+            "cache_misses_before": 265,
+            "cache_misses_after": 265,
+            "plan_shape_same": true
+          }
+        },
+        {
+          "profile": "sf10",
+          "path": "unb",
+          "cell": "X2p1",
+          "before": {
+            "cell": "X2p1",
+            "settings": {
+              "lakehouse.range_prefetch_concurrency": "1"
+            },
+            "n": 5,
+            "median_seconds": 31.999635,
+            "min_seconds": 31.347707,
+            "max_seconds": 33.689549,
+            "all_digests_ok": true,
+            "sha256": "9cf7764f9d5a2dfe6b7e1c8ac0ab869f4ffd69bc74b1a378c7c7d735cfaed781",
+            "origin": {
+              "head_gets": 0,
+              "range_gets": 255,
+              "whole_gets": 15,
+              "stream_gets": 0,
+              "range_bytes": 94905769,
+              "whole_bytes": 107668,
+              "stream_bytes": 0
+            },
+            "requests_same_on_every_attempt": true,
+            "range_gets_on_every_attempt": [
+              255
+            ],
+            "cache": {
+              "hits": 253,
+              "misses": 267,
+              "fetched_bytes": 95010067,
+              "used_bytes_after": 268133719,
+              "entries_after": 715
+            },
+            "cache_hits_on_every_attempt": [
+              253
+            ],
+            "cache_misses_on_every_attempt": [
+              267
+            ],
+            "plan": {
+              "gather": false,
+              "foreign_scans": 5,
+              "node_list_sha256": "e0c086cff0f362e9c099c23aed137eec9cd02f8c15ca32c695371eebbcd3842b"
+            },
+            "backend_pid": 3388708,
+            "loadavg_at_start": [
+              "2.74",
+              "2.12",
+              "2.81"
+            ],
+            "loadavg_at_end": [
+              "2.74",
+              "2.41",
+              "2.78"
+            ],
+            "started_utc": "2026-12-12T15:45:04Z",
+            "finished_utc": "2026-12-12T15:48:49Z"
+          },
+          "after": {
+            "cell": "X2p1",
+            "settings": {
+              "lakehouse.range_prefetch_concurrency": "1"
+            },
+            "n": 5,
+            "median_seconds": 31.803847,
+            "min_seconds": 31.682396,
+            "max_seconds": 34.56578,
+            "all_digests_ok": true,
+            "sha256": "9cf7764f9d5a2dfe6b7e1c8ac0ab869f4ffd69bc74b1a378c7c7d735cfaed781",
+            "origin": {
+              "head_gets": 0,
+              "range_gets": 255,
+              "whole_gets": 15,
+              "stream_gets": 0,
+              "range_bytes": 94905769,
+              "whole_bytes": 107668,
+              "stream_bytes": 0
+            },
+            "requests_same_on_every_attempt": true,
+            "range_gets_on_every_attempt": [
+              255
+            ],
+            "cache": {
+              "hits": 253,
+              "misses": 267,
+              "fetched_bytes": 95010067,
+              "used_bytes_after": 268133719,
+              "entries_after": 715
+            },
+            "cache_hits_on_every_attempt": [
+              253
+            ],
+            "cache_misses_on_every_attempt": [
+              267
+            ],
+            "plan": {
+              "gather": false,
+              "foreign_scans": 5,
+              "node_list_sha256": "e0c086cff0f362e9c099c23aed137eec9cd02f8c15ca32c695371eebbcd3842b"
+            },
+            "backend_pid": 3431537,
+            "loadavg_at_start": [
+              "2.81",
+              "2.68",
+              "2.72"
+            ],
+            "loadavg_at_end": [
+              "2.63",
+              "2.70",
+              "2.72"
+            ],
+            "started_utc": "2026-12-12T16:03:26Z",
+            "finished_utc": "2026-12-12T16:07:13Z"
+          },
+          "change": {
+            "range_gets_before": 255,
+            "range_gets_after": 255,
+            "range_gets_change_pct": 0.0,
+            "whole_gets_before": 15,
+            "whole_gets_after": 15,
+            "stream_gets_before": 0,
+            "stream_gets_after": 0,
+            "range_bytes_before": 94905769,
+            "range_bytes_after": 94905769,
+            "median_seconds_before": 31.999635,
+            "median_seconds_after": 31.803847,
+            "median_change_pct": -0.6118444788510878,
+            "faster_without_overlap": false,
+            "slower_without_overlap": false,
+            "same_digest": true,
+            "cache_hits_before": 253,
+            "cache_hits_after": 253,
+            "cache_misses_before": 267,
+            "cache_misses_after": 267,
+            "plan_shape_same": true
+          }
+        }
+      ]
+    }
+  }
+}
