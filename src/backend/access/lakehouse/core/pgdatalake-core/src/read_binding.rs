@@ -230,8 +230,10 @@ impl ScopedReadRoot {
         }
         // Only an S3 root scans through a shared handle (see `scoped`); a
         // directory root never reaches this through a plan.
-        let ReadBackend::S3 { bucket, .. } = &self.backend else {
-            return open();
+        let bucket = match &self.backend {
+            ReadBackend::S3 { bucket, .. } => bucket,
+            #[cfg(target_os = "linux")]
+            ReadBackend::Directory(_) => return open(),
         };
         self.check_object(uri)?;
         crate::reuse::scope::statement_handle(
