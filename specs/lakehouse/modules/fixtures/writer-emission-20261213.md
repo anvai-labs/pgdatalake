@@ -220,3 +220,25 @@ key 76 under generation 3 in the next transaction and preserved its
 ledger through restart. The direct suite still passed its policy rollback
 cases. Local version and file_inventory regressions passed. The inventory
 fixture counted 129 requests per fork run and 118 per stock run.
+
+### Recovery and upgraded manifest controls · 2026-12-13 UTC
+
+An initial 40003 left the applied staged append pending. With a duplicate
+carrier in the next catalog response, the old publisher flipped that
+segment although the original manifest lacked the row. The old adopt
+call accepted the ambiguity too. The corrected fixture refuses both
+operations and a changed table UUID. After restoring valid metadata,
+one segment reconciles, exactly one matching row is visible and the
+retry issued no PUT or POST.
+
+On an upgraded v1 manifest, PyIceberg 0.10 read two EXISTING entries
+with data and file sequences 0. The old rewrite turned both into null.
+The new DELETE leaves key 2 and returns DELETED and EXISTING entries
+with both sequences still 0 in a sequence-1 manifest. The unit control
+also covers a missing v1 list sequence. The Rust workspace passed 531
+tests with one manual ignore, formatting and strict Clippy.
+
+Float infinity previously committed a row that failed staged SELECT
+and publication. Decimal NaN also entered the ledger. The local staged
+fixture now refuses both signs of infinity at both float widths and
+numeric(8,2) NaN with no new segment.

@@ -443,6 +443,22 @@ pub fn rewrite_manifest_with_deletes(
     Ok((bytes, entries.len() - deleted, deleted))
 }
 
+/// Resolve inheritance before changing status and manifest sequence.
+/// V1 lists omit the sequence. V1 manifests in a V2 list use zero.
+/// Both carry zero for missing data and file sequences, even on EXISTING.
+fn materialize_sequences(e: &mut crate::manifest::ManifestEntry, sequence: Option<i64>) {
+    let sequence = sequence.unwrap_or(0);
+    if e.status == crate::manifest::ManifestEntryStatus::Added {
+        e.sequence_number.get_or_insert(sequence);
+        // The adding manifest establishes file order. A legacy file
+        // ordinal could otherwise hide a restored sibling on the next scan.
+        e.file_sequence_number = Some(sequence);
+    } else if sequence == 0 {
+        e.sequence_number.get_or_insert(0);
+        e.file_sequence_number.get_or_insert(0);
+    }
+}
+
 /// Old tombstones belong to their original snapshot. Only live entries can
 /// become EXISTING or be newly deleted. The standalone transformer lacks
 /// commit context, so only the snapshot writer stamps the deletion ID.
@@ -673,16 +689,8 @@ fn write_snapshot_impl(
                     fields: Vec::new(),
                 },
             )?;
-            // Resolve inherited sequence numbers before changing ADDED to
-            // EXISTING or DELETED and assigning the new manifest sequence.
             for e in &mut entries {
-                if e.status == Status::Added {
-                    e.sequence_number = e.sequence_number.or(mle.sequence_number);
-                    // As in the scan planner, the adding manifest proves
-                    // when this path was added. Legacy file ordinals would
-                    // otherwise hide a restored sibling on the next scan.
-                    e.file_sequence_number = mle.sequence_number.or(e.file_sequence_number);
-                }
+                materialize_sequences(e, mle.sequence_number);
             }
             let deleted_count =
                 mark_manifest_deletions(&mut entries, &del_paths, Some(snapshot_id));
@@ -1325,6 +1333,30 @@ mod carry_tests {
             entries[0].status,
             crate::manifest::ManifestEntryStatus::Deleted
         );
+    }
+
+    #[test]
+    fn upgraded_v1_entries_keep_zero_when_rewritten_into_v2() {
+        use crate::manifest::ManifestEntryStatus::{Added, Existing};
+        let file = NewDataFile {
+            file_path: "file://w/t/data/v1.parquet".into(),
+            record_count: 1,
+            file_size_in_bytes: 1024,
+            ..Default::default()
+        };
+        let bytes = build_manifest_bytes(&[file], &[], 42, 1).unwrap();
+        let mut entries = crate::manifest::parse_manifest(&bytes).unwrap();
+        let entry = &mut entries[0];
+        for seq in [None, Some(0)] {
+            for status in [Added, Existing] {
+                entry.status = status;
+                entry.sequence_number = None;
+                entry.file_sequence_number = None;
+                materialize_sequences(entry, seq);
+                assert_eq!(entry.sequence_number, Some(0));
+                assert_eq!(entry.file_sequence_number, Some(0));
+            }
+        }
     }
 
     /// COW overwrite (M2 slice 28): snapshot B DELETES A's data file and

@@ -4373,12 +4373,12 @@ pub unsafe extern "C" fn pg_datalake_write_adoptable_head(
             let Some(md) = loaded.metadata.as_ref() else {
                 return Ok(1);
             };
+            let head = md.write_head()?.unwrap_or(0);
             if !ledger.is_empty()
                 && crate::catalog::publication::carriers_ahead(md, &ledger, ledger_max_segment) > 0
             {
                 return Ok(2);
             }
-            let head = crate::catalog::publication::main_head(md);
             if head == 0 {
                 return Ok(1);
             }

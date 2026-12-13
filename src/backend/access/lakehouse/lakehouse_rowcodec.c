@@ -8,14 +8,16 @@
  *		module 05b) — so both stage byte-identical rows into the same Rust
  *		writer (pg_datalake_write_push / pg_datalake_write_new).
  *
- *		Everything here was moved verbatim from tableam.c (module 05b): the
- *		function bodies, their order and their messages are unchanged.
+ *		Reject values the shared JSON transport cannot round-trip before
+ *		either face can persist an unreadable entry.
  *
  * Portions Copyright (c) 2026, Anvai Labs
  *
  *-------------------------------------------------------------------------
  */
 #include "postgres.h"
+
+#include <math.h>
 
 #include "access/htup_details.h"
 #include "catalog/pg_type.h"
@@ -153,14 +155,20 @@ lakehouse_append_cell_json(StringInfoData *buf, Form_pg_attribute attr, Datum v,
 		case FLOAT4OID:
 		case FLOAT8OID:
 			{
-				char	   *out = DatumGetCString(attr->atttypid == FLOAT4OID
-												  ? DirectFunctionCall1(float4out, v)
-												  : DirectFunctionCall1(float8out, v));
+				double		value = attr->atttypid == FLOAT4OID ? DatumGetFloat4(v) : DatumGetFloat8(v);
+				char	   *out;
 
-				if (strstr(out, "NaN") != NULL)
+				if (isnan(value))
 					ereport(ERROR,
 							(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
 							 errmsg("lakehouse: NaN is not supported in managed-table floats yet")));
+				if (isinf(value))
+					ereport(ERROR,
+							(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+							 errmsg("lakehouse: floats must be finite")));
+				out = DatumGetCString(attr->atttypid == FLOAT4OID
+									  ? DirectFunctionCall1(float4out, v)
+									  : DirectFunctionCall1(float8out, v));
 				appendStringInfoString(buf, out);
 				break;
 			}
@@ -247,10 +255,18 @@ lakehouse_append_cell_json(StringInfoData *buf, Form_pg_attribute attr, Datum v,
 				break;
 			}
 		case NUMERICOID:
-			appendStringInfoString(buf, "{\"dec\": ");
-			escape_json(buf, DatumGetCString(DirectFunctionCall1(numeric_out, v)));
-			appendStringInfoChar(buf, '}');
-			break;
+			{
+				Numeric		num = DatumGetNumeric(v);
+
+				if (numeric_is_nan(num) || numeric_is_inf(num))
+					ereport(ERROR,
+							(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+							 errmsg("lakehouse: decimals must be finite")));
+				appendStringInfoString(buf, "{\"dec\": ");
+				escape_json(buf, DatumGetCString(DirectFunctionCall1(numeric_out, NumericGetDatum(num))));
+				appendStringInfoChar(buf, '}');
+				break;
+			}
 		case UUIDOID:
 			appendStringInfoString(buf, "{\"u\": ");
 			escape_json(buf, DatumGetCString(DirectFunctionCall1(uuid_out, v)));

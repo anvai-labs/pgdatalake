@@ -375,6 +375,31 @@ def b13_commit_cancellation(c, stock):
         assert f"113:{name}" in committed_rows(c.db, "ev_b")
     c.report(case="b13-cancel-preserves-unknown")
     if not stock:
+        # Replay the lost staged reply. Open sees the original object.
+        # A later lookup sees two definitions of the same carrier.
+        state = c.origin["state"]["eventsb"]
+        original = state["metadata"]
+        md = json.loads(original)
+        md["snapshots"].insert(0, dict(md["snapshots"][0],
+                                      **{"snapshot-id": md["current-snapshot-id"]}))
+        pending = ("SELECT count(*) FROM lakehouse.lakehouse_delta_segments "
+                   "WHERE relid='cancel_staged'::regclass AND NOT published")
+        assert c.sql(pending) == "1"
+        c.resets()
+        c.sql(f"CREATE TABLE adopt_staged(score bigint, label text) USING lakehouse "
+              f"WITH(write_mode='staged'); SELECT lakehouse.attach_table("
+              f"'adopt_staged', '{c.db}.eventsb', 'fdwcat')")
+        state["metadata"] = json.dumps(md).encode()
+        expect_error(c.db, "SELECT lakehouse.adopt_base('adopt_staged')", "08000", "duplicate snapshot ID")
+        expect_error(c.db, command, "58030", "duplicate snapshot ID")
+        state["metadata"] = json.dumps(dict(json.loads(original), **{"table-uuid": str(uuid4())})).encode()
+        expect_error(c.db, command, "58030", "table identity changed")
+        assert c.sql(pending) == "1"
+        state["metadata"] = original
+        assert c.sql(command) == "1" and c.sql(pending) == "0"
+        assert c.sql("SELECT count(*) FROM cancel_staged WHERE label='cancel_staged'") == "1"
+        assert not c.origin["puts"] and not c.origin["posts"]
+        c.report(case="staged-recovery-ambiguous-carrier")
         # TRUNCATE defers until PRE_COMMIT, when the relation can be gone.
         assert int(c.sql("SELECT count(*) FROM ev_b")) > 0
         c.sql("BEGIN; TRUNCATE cancel_cow; DROP TABLE cancel_cow; COMMIT")
@@ -1079,6 +1104,23 @@ def encoded_rows(c, stock):
     c.report(case="b15-latin1", sizes=sizes)
 
 
+def nonfinite_staged(c):
+    # A local commit must never persist a token that cannot be published.
+    c.resets()
+    for typ, vals in (("numeric(8,2)", ["NaN"]), ("float4", ["Infinity", "-Infinity"]),
+                      ("float8", ["Infinity", "-Infinity"])):
+        name = "nf_" + typ.split("(")[0]
+        c.sql(f"CREATE TABLE {name}(score bigint, f {typ}) USING lakehouse "
+              f"WITH(write_mode='staged'); SELECT lakehouse.attach_table("
+              f"'{name}', '{c.db}.events_nan', 'fdwcat')")
+        for value in vals:
+            expect_error(c.db, f"INSERT INTO {name} VALUES (1,'{value}')", "0A000", "finite")
+        assert c.sql("SELECT count(*) FROM lakehouse.lakehouse_delta_segments "
+                     f"WHERE relid='{name}'::regclass") == "0"
+    assert not c.origin["puts"] and not c.origin["posts"]
+    c.report(case="staged-nonfinite")
+
+
 def ambiguous_write_head(c):
     # A last-wins history and a first-match lookup disagree on this input.
     state = c.origin["state"]["events"]
@@ -1278,6 +1320,7 @@ def exercise(db, directory, stock, latin=False):
         if not stock:
             cow_repeat(c)
             cow_restored_sibling(c)
+            nonfinite_staged(c)
         ambiguous_write_head(c)
     print("fdw-direct-write: all cases green", flush=True)
 

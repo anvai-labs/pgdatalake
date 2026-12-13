@@ -176,3 +176,21 @@ its options and descriptor. Retain the original capture status and
 binding UUID per relation for the transaction. If a concurrent
 re-enrollment changed that identity, refuse the retry with 55000.
 Otherwise rebuild the writer using the current table settings.
+
+### Reconciliation and legacy input · 2026-12-13
+
+Check each refreshed catalog view, including an inline response or a
+metadata object, against the open table UUID and location. Require an
+unambiguous history before looking for carriers, verifying a marker or
+adopting a published base. A failed check leaves the ledger unchanged.
+A consistent retry may reconcile an existing carrier without uploading.
+
+When a v2 rewrite carries a v1 manifest, missing data and file sequences
+inherit zero even on EXISTING entries. Preserve those values explicitly
+when writing a manifest at a higher sequence. An omitted v1 list sequence
+has the same effect as sequence zero on an upgraded list.
+
+The shared JSON codec refuses non-finite floats and decimals with 0A000.
+Reject them before committing staged data. Infinity is not a JSON number
+and a decimal NaN has no unscaled integer representation. This applies
+to new rows and leaves existing segments unchanged.

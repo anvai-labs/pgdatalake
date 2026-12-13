@@ -74,6 +74,18 @@ pub struct TableWriteState {
     pub field_ids: std::collections::BTreeMap<String, i64>,
 }
 
+impl TableWriteState {
+    fn refreshed_head(
+        &self,
+        md: &crate::catalog::metadata::TableMetadata,
+    ) -> Result<Option<i64>, &'static str> {
+        if md.table_uuid != self.table_uuid || md.location != self.location {
+            return Err("write table identity changed");
+        }
+        md.write_head()
+    }
+}
+
 pub struct CatalogClient {
     rest: RestCatalog,
     warehouse: String,
@@ -486,15 +498,17 @@ impl CatalogClient {
             other => crate::storage::StorageError::Config(other.to_string()),
         };
         let lt = self.rest.load_table(namespace, table).map_err(map)?;
-        if let Some(m) = lt.metadata.as_ref() {
-            return Ok(m.clone());
-        }
-        let (mio, mkey) = crate::scan::open_for(&lt.metadata_location, Some(&st.s3))
-            .map_err(|e| RestError::Http(e.to_string()))
-            .map_err(map)?;
-        crate::storage::fetch_metadata(&mio, &mkey)
-            .map_err(|e| RestError::Http(e.to_string()))
-            .map_err(map)
+        let md = if let Some(m) = lt.metadata {
+            m
+        } else {
+            let (mio, mkey) = crate::scan::open_for(&lt.metadata_location, Some(&st.s3))?;
+            crate::storage::fetch_metadata(&mio, &mkey)?
+        };
+        // Reconciliation can flip a ledger without entering commit_files.
+        // Validate each fresh view before any marker or ancestry lookup.
+        st.refreshed_head(&md)
+            .map_err(|e| crate::storage::StorageError::Conflict(e.into()))?;
+        Ok(md)
     }
 
     /// `commit_append` with an operation marker (spec 15 §4.3.1): the
@@ -546,7 +560,7 @@ impl CatalogClient {
                             })?;
                         &md_owned
                     };
-                    let parent = md.write_head().map_err(|e| RestError::Conflict(e.into()))?;
+                    let parent = st.refreshed_head(md).map_err(|e| RestError::Conflict(e.into()))?;
                     // spec 15 §4.3.1 rule 3: EVERY attempt inspects the base
                     // its assertion is derived from — the first included. A
                     // lost-reply attempt can land between this publisher's
@@ -571,7 +585,6 @@ impl CatalogClient {
                     let base_seq = md.last_sequence_number;
                     if !deleted.is_empty()
                         && (parent != st.base_snapshot_id
-                            || md.table_uuid != st.table_uuid
                             || md.format_version != crate::catalog::metadata::FormatVersion::V2
                             || Some(md.current_schema_id) != st.schema_id
                             || md.default_partition_spec_id.unwrap_or(0) != st.partition_spec_id)
