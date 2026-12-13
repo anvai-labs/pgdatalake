@@ -169,6 +169,214 @@ def exercise(db, directory):
         """
         assert sql(db, serial + lat_q) == "5"
 
+        # 4b. P1 (module 08c): grouped RTE_SUBQUERY hiding lakehouse ForeignScan
+        #     (q15 shape: both outer and inner are grouped subqueries over remote
+        #     dim whose correlated 3-key joins underestimate both sides to 1 row).
+        #     Guard off -> Nested Loop with repeated inner Aggregate loops (> 1);
+        #     Guard on  -> Hash/Merge Join with 0 Nested Loops, Actual Loops = 1,
+        #     and exact result parity.
+        q15_sub = """
+            SELECT count(*), sum(a.tot + b.tot)
+            FROM (
+                SELECT d.score, sum(fa.k1) AS tot
+                FROM fact_a fa
+                JOIN fact_b fb ON fa.k1 = fb.k1 AND fa.k2 = fb.k2 AND fa.k3 = fb.k3
+                JOIN dim d ON fa.dim_sk = d.score
+                WHERE fa.k1 <= 40
+                GROUP BY d.score
+                HAVING sum(fa.k1) > 0
+            ) a
+            JOIN (
+                SELECT d.score, sum(fa.k1) AS tot
+                FROM fact_a fa
+                JOIN fact_b fb ON fa.k1 = fb.k1 AND fa.k2 = fb.k2 AND fa.k3 = fb.k3
+                JOIN dim d ON fa.dim_sk = d.score
+                WHERE fa.k1 <= 40
+                GROUP BY d.score
+                HAVING sum(fa.k1) > 0
+            ) b ON a.score = b.score
+        """
+        ex_an = "EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, FORMAT JSON) "
+        q15_plan_off = json.loads(sql(db, serial + "SET lakehouse.nestloop_guard = off; "
+                                      + ex_an + q15_sub))[0]["Plan"]
+        q15_nodes_off = list(plan_nodes(q15_plan_off))
+        assert any(n["Node Type"] == "Nested Loop" for n in q15_nodes_off), (
+            "expected Nested Loop over grouped RTE_SUBQUERY with guard off (reproduces q15)", q15_plan_off)
+        assert max((n.get("Actual Loops", 0) for n in q15_nodes_off
+                    if n["Node Type"] == "Aggregate"), default=0) > 1, q15_plan_off
+
+        n0 = len(calls)
+        q15_res_off = sql(db, serial + "SET lakehouse.nestloop_guard = off; " + q15_sub)
+        q15_gets_off = [p for (m, p) in calls[n0:] if m == "GET" and p.endswith(".parquet")]
+
+        q15_plan_on = json.loads(sql(db, serial + "SET lakehouse.nestloop_guard = on; "
+                                     + ex_an + q15_sub))[0]["Plan"]
+        q15_nodes_on = list(plan_nodes(q15_plan_on))
+        assert not any(n["Node Type"] == "Nested Loop" for n in q15_nodes_on), (
+            "guard on must eliminate Nested Loop over grouped lakehouse RTE_SUBQUERY", q15_plan_on)
+        assert max((n.get("Actual Loops", 0) for n in q15_nodes_on
+                    if n["Node Type"] == "Aggregate"), default=0) == 1, q15_plan_on
+
+        # With Merge Join disabled (unsorted HashAggregate / non-sorted subquery
+        # output), Rule 2's underlying lakehouse row threshold must pick Hash Join
+        # rather than falling back to quadratic Nested Loop + Materialize.
+        q15_nomerge_on = json.loads(sql(db, serial + "SET enable_mergejoin = off; "
+                                        "SET lakehouse.nestloop_guard = on; "
+                                        + ex_an + q15_sub))[0]["Plan"]
+        q15_nm_nodes = list(plan_nodes(q15_nomerge_on))
+        assert not any(n["Node Type"] == "Nested Loop" for n in q15_nm_nodes), (
+            "guard on must clear PGS_NESTLOOP_ANY on unsorted lakehouse subquery equijoin", q15_nomerge_on)
+        assert any(n["Node Type"] == "Hash Join" for n in q15_nm_nodes), q15_nomerge_on
+
+        n0 = len(calls)
+        q15_res_on = sql(db, serial + "SET lakehouse.nestloop_guard = on; " + q15_sub)
+        q15_gets_on = [p for (m, p) in calls[n0:] if m == "GET" and p.endswith(".parquet")]
+        assert q15_res_on == q15_res_off and q15_res_on == "40|1640", (q15_res_on, q15_res_off)
+        assert len(q15_gets_on) < len(q15_gets_off), (len(q15_gets_on), len(q15_gets_off))
+
+        # 4c. P1 (q82 shape): LEFT JOIN of grouped lakehouse RTE_SUBQUERY (inlined
+        #     non-materialized CTE) onto underestimated 1-row outer -> no Nested Loop,
+        #     Actual Loops = 1, and outer NULL-extended rows preserved bit-for-bit.
+        q82_left = """
+            WITH cs AS (
+                SELECT d.score, count(*) AS cnt
+                FROM dim d
+                WHERE d.score < 20
+                GROUP BY d.score
+            )
+            SELECT count(*), count(cs.cnt), coalesce(sum(cs.cnt), 0)
+            FROM (
+                SELECT fa.dim_sk
+                FROM fact_a fa
+                JOIN fact_b fb ON fa.k1 = fb.k1 AND fa.k2 = fb.k2 AND fa.k3 = fb.k3
+                WHERE fa.k1 <= 35
+            ) o
+            LEFT JOIN cs ON o.dim_sk = cs.score
+        """
+        q82_off_plan = json.loads(sql(db, serial + "SET lakehouse.nestloop_guard = off; "
+                                      + ex_an + q82_left))[0]["Plan"]
+        assert any(n["Node Type"] == "Nested Loop" for n in plan_nodes(q82_off_plan)), q82_off_plan
+        q82_on_plan = json.loads(sql(db, serial + "SET lakehouse.nestloop_guard = on; "
+                                     + ex_an + q82_left))[0]["Plan"]
+        q82_on_nodes = list(plan_nodes(q82_on_plan))
+        assert not any(n["Node Type"] == "Nested Loop" for n in q82_on_nodes), q82_on_plan
+        assert max((n.get("Actual Loops", 0) for n in q82_on_nodes
+                    if n["Node Type"] == "Aggregate"), default=0) == 1, q82_on_plan
+        q82_res_off = sql(db, serial + "SET lakehouse.nestloop_guard = off; " + q82_left)
+        q82_res_on = sql(db, serial + "SET lakehouse.nestloop_guard = on; " + q82_left)
+        assert q82_res_on == q82_res_off and q82_res_on == "35|19|19", (q82_res_on, q82_res_off)
+
+        # 4d. Non-equijoin over grouped lakehouse RTE_SUBQUERY -> Materialize
+        #     wraps the inner Aggregate so Actual Loops = 1.
+        neq_sub = """
+            SELECT count(*)
+            FROM (
+                SELECT fa.dim_sk
+                FROM fact_a fa
+                JOIN fact_b fb ON fa.k1 = fb.k1 AND fa.k2 = fb.k2 AND fa.k3 = fb.k3
+                WHERE fa.k1 <= 15
+            ) o
+            JOIN (
+                SELECT d.score, count(*) AS cnt FROM dim d WHERE d.score < 10 GROUP BY d.score
+            ) s ON o.dim_sk < s.score
+        """
+        neq_sub_plan = json.loads(sql(db, serial + "SET lakehouse.nestloop_guard = on; "
+                                      + ex_an + neq_sub))[0]["Plan"]
+        neq_sub_nodes = list(plan_nodes(neq_sub_plan))
+        assert any(n["Node Type"] == "Materialize" for n in neq_sub_nodes), neq_sub_plan
+        assert max((n.get("Actual Loops", 0) for n in neq_sub_nodes
+                    if n["Node Type"] == "Aggregate"), default=0) == 1, neq_sub_plan
+        assert sql(db, serial + "SET lakehouse.nestloop_guard = on; " + neq_sub) == \
+            sql(db, serial + "SET lakehouse.nestloop_guard = off; " + neq_sub)
+
+        # 4e. Enclosing correlated changing parameter rescanning a guarded
+        #     subquery join across passes -> exact parity per parameter value.
+        param_sub = """
+            SELECT p.lim, (
+                SELECT count(*)
+                FROM (
+                    SELECT fa.dim_sk FROM fact_a fa
+                    JOIN fact_b fb ON fa.k1 = fb.k1 AND fa.k2 = fb.k2 AND fa.k3 = fb.k3
+                    WHERE fa.k1 <= p.lim
+                ) o
+                JOIN (
+                    SELECT d.score FROM dim d WHERE d.score <= p.lim GROUP BY d.score
+                ) s ON o.dim_sk = s.score
+            )
+            FROM (VALUES (10), (25)) p(lim) ORDER BY p.lim
+        """
+        assert sql(db, serial + "SET lakehouse.nestloop_guard = on; " + param_sub) == \
+            sql(db, serial + "SET lakehouse.nestloop_guard = off; " + param_sub) == "10|10\n25|25"
+
+        # 4f. Volatile function inside an RTE_SUBQUERY -> guard declines cleanly
+        #     and preserves both Nested Loop and exact volatile evaluation count.
+        sql(db, "CREATE SEQUENCE nlg_vol_seq;")
+        vol_sub = """
+            SELECT count(*), sum(s.v)
+            FROM (
+                SELECT fa.dim_sk FROM fact_a fa
+                JOIN fact_b fb ON fa.k1 = fb.k1 AND fa.k2 = fb.k2 AND fa.k3 = fb.k3
+                WHERE fa.k1 <= 5
+                OFFSET 0
+            ) o
+            JOIN (
+                SELECT d.score, nextval('nlg_vol_seq') AS v
+                FROM dim d WHERE d.score < 5 GROUP BY d.score
+            ) s ON o.dim_sk = s.score;
+            SELECT last_value FROM nlg_vol_seq;
+        """
+        vol_off_plan = json.loads(sql(db, serial + "SET enable_mergejoin = off; "
+                                      "SET lakehouse.nestloop_guard = off; "
+                                      "EXPLAIN (FORMAT JSON) " + vol_sub.split(";")[0]))[0]["Plan"]
+        assert any(n["Node Type"] == "Nested Loop" for n in plan_nodes(vol_off_plan)), vol_off_plan
+        vol_off = sql(db, serial + "SET enable_mergejoin = off; SET lakehouse.nestloop_guard = off; "
+                      "ALTER SEQUENCE nlg_vol_seq RESTART WITH 1; " + vol_sub)
+        vol_on = sql(db, serial + "SET enable_mergejoin = off; SET lakehouse.nestloop_guard = on; "
+                     "ALTER SEQUENCE nlg_vol_seq RESTART WITH 1; " + vol_sub)
+        assert vol_on == vol_off and int(vol_on.splitlines()[-1]) > 5, (vol_on, vol_off)
+
+        # 4g. Volatile function inside a correlated SubPlan of an RTE_SUBQUERY ->
+        #     guard descends into glob->subroots and preserves exact call count.
+        vol_subplan = """
+            SELECT count(*), sum(s.v)
+            FROM (
+                SELECT fa.dim_sk FROM fact_a fa
+                JOIN fact_b fb ON fa.k1 = fb.k1 AND fa.k2 = fb.k2 AND fa.k3 = fb.k3
+                WHERE fa.k1 <= 5
+                OFFSET 0
+            ) o
+            JOIN (
+                SELECT d.score, (SELECT nextval('nlg_vol_seq') + d.score) AS v
+                FROM dim d WHERE d.score < 5 GROUP BY d.score
+            ) s ON o.dim_sk = s.score;
+            SELECT last_value FROM nlg_vol_seq;
+        """
+        vsp_off = sql(db, serial + "SET enable_mergejoin = off; SET lakehouse.nestloop_guard = off; "
+                      "ALTER SEQUENCE nlg_vol_seq RESTART WITH 1; " + vol_subplan)
+        vsp_on = sql(db, serial + "SET enable_mergejoin = off; SET lakehouse.nestloop_guard = on; "
+                     "ALTER SEQUENCE nlg_vol_seq RESTART WITH 1; " + vol_subplan)
+        assert vsp_on == vsp_off and int(vsp_on.splitlines()[-1]) > 5, (vsp_on, vsp_off)
+
+        # 4h. Hybrid OLTP lookup preservation: 1-row lakehouse scalar aggregate
+        #     joined to a large local PostgreSQL table with a B-tree PK index
+        #     must keep its parameterized Index Scan under Nested Loop.
+        sql(db, """
+            CREATE TABLE local_idx (id bigint PRIMARY KEY, payload text);
+            INSERT INTO local_idx SELECT g, repeat('z', 200) FROM generate_series(0, 19999) g;
+            ANALYZE local_idx;
+        """)
+        idx_q = """
+            SELECT s.mx, l.id
+            FROM (SELECT max(score) AS mx FROM dim) s
+            JOIN local_idx l ON l.id = s.mx
+        """
+        idx_plan = json.loads(sql(db, serial + "SET lakehouse.nestloop_guard = on; "
+                                  "EXPLAIN (FORMAT JSON) " + idx_q))[0]["Plan"]
+        idx_types = {n["Node Type"] for n in plan_nodes(idx_plan)}
+        assert "Index Scan" in idx_types or "Index Only Scan" in idx_types, (
+            "guard must preserve parameterized B-tree index lookup on local inner", idx_plan)
+        assert sql(db, serial + "SET lakehouse.nestloop_guard = on; " + idx_q) == "499|499"
+
         # 5. Fork managed table face + no-extension DB hook safety.
         managed_checked = False
         if not stock:

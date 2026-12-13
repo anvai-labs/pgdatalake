@@ -461,6 +461,16 @@ LIMIT, cancellation and rescans. Retain ordinary paths when uncertain.
 The [local controls](fixtures/sf10-gap/README.md#local-runtime-controls)
 exercise both independent and dependent inputs.
 
+*Subquery visibility fix:* `fdw_join_guard.c` previously inspected only bare
+`RELOPT_BASEREL` / `RELOPT_JOINREL` lakehouse scans, so grouped `RTE_SUBQUERY`
+nodes (`this_year`/`last_year` `GroupAggregate` in `q15`, inlined `cs`
+`GroupAggregate` in `q82`, and `q68`) hid their underlying `store_sales` /
+`catalog_sales` scans from the guard. `rel_lakehouse_info` now descends into
+`RTE_SUBQUERY` `subroot`s (depth-capped, declining subqueries with volatile
+functions and skipping `RTE_CTE` since `CteScan` already materializes), so
+Rule 1 and Rule 2 apply uniformly to unmaterialized lakehouse subqueries on
+both fork and stock PG19 (`fdw-nestloop-guard-check.py`).
+
 ### P2 · qualify the shipped path across hosts
 
 The [current SQL contract](../02-sql-surface.md#5-gucs) already enables
