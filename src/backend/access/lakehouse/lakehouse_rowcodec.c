@@ -22,6 +22,7 @@
 #include "fmgr.h"
 #include "lib/stringinfo.h"
 #include "miscadmin.h"
+#include "mb/pg_wchar.h"
 #include "port.h"
 #include "utils/builtins.h"
 #include "utils/date.h"
@@ -276,5 +277,26 @@ lakehouse_append_cell_json(StringInfoData *buf, Form_pg_attribute attr, Datum v,
 		default:
 			/* Schema validation already rejected this type. */
 			elog(ERROR, "lakehouse: unexpected column type in managed insert");
+	}
+}
+
+/*
+ * Convert a completed server-encoded JSON row before measuring or handing
+ * it to Rust. Only the final bytes are consumed, never appended to again.
+ */
+void
+lakehouse_row_to_utf8(StringInfo row)
+{
+	char	   *utf8;
+
+	if (GetDatabaseEncoding() == PG_UTF8)
+		return;
+	utf8 = pg_server_to_any(row->data, row->len, PG_UTF8);
+	if (utf8 != row->data)
+	{
+		pfree(row->data);
+		row->data = utf8;
+		row->len = strlen(utf8);
+		row->maxlen = row->len + 1;
 	}
 }

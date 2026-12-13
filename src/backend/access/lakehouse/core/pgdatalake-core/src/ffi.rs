@@ -2059,6 +2059,8 @@ pub enum PgDatalakeCommitFailure {
     /// Spec 15 §4.3.1 rule 3: the base carried some of this set's segments
     /// under another operation. Restart the publish with a fresh selection.
     Overlap,
+    /// The final data file failed before any catalog commit request.
+    Flush,
 }
 
 /// An open managed-append write session (M2 slice 27b): accumulates rows
@@ -2070,7 +2072,7 @@ pub struct WriteSession {
     table: String,
     state: crate::session::TableWriteState,
     columns: Vec<crate::writer::WriteColumn>,
-    writer: crate::writer::BatchWriter,
+    writer: crate::writer::emission::Emission,
     io: crate::storage::StorageIo,
     /// S3 keys are bucket-relative: the location's path prefix must ride
     /// on every data-file put (`write_snapshot` handles its own metadata
@@ -2084,17 +2086,11 @@ pub struct WriteSession {
     /// The subtransaction id of the rows currently in the buffer (0 = none
     /// or untracked); a file never mixes ids.
     buffer_subid: u32,
-    /// JSON bytes of the rows currently in the buffer — the measured
-    /// rollover of the id-carrying push (the plain push keeps its estimate).
-    buffered_json_bytes: i64,
+    /// A child can trigger a destructive flush of its parent's last group.
+    /// Keep that owner's liability until the owner itself rolls back.
+    failed_flush_rows: Option<usize>,
     file_seq: usize,
-    staged_rows: usize,
-    /// P1 rollover threshold in bytes (0 = no rollover: single file per
-    /// session, legacy behavior). The C side passes
-    /// `lakehouse.target_file_size` * 1024 (GUC is kB).
-    target_file_size_bytes: i64,
-    /// measured bytes/row from the last flush — the rollover estimate
-    last_avg_row_bytes: usize,
+    publishing: bool,
     /// snapshot id of the LAST successful commit (P4 ledger)
     last_snapshot_id: i64,
     last_commit_failure: PgDatalakeCommitFailure,
@@ -2268,7 +2264,7 @@ pub unsafe extern "C" fn pg_datalake_write_new(
             ty,
         })
         .collect();
-    let writer = match crate::writer::BatchWriter::new(columns.clone()) {
+    let writer = match crate::writer::emission::Emission::new(columns.clone()) {
         Ok(w) => w,
         Err(e) => return fail(format!("lakehouse write open: {e}"), err_buf, err_len),
     };
@@ -2296,11 +2292,9 @@ pub unsafe extern "C" fn pg_datalake_write_new(
         flushed: Vec::new(),
         flushed_subids: Vec::new(),
         buffer_subid: 0,
-        buffered_json_bytes: 0,
+        failed_flush_rows: None,
         file_seq: 0,
-        staged_rows: 0,
-        target_file_size_bytes: 0,
-        last_avg_row_bytes: 64,
+        publishing: false,
         last_snapshot_id: 0,
         last_commit_failure: PgDatalakeCommitFailure::Other,
         marker: None,
@@ -2349,45 +2343,43 @@ pub unsafe extern "C" fn pg_datalake_write_push(
             return false;
         }
     };
-    // 13-review #8: consistent panic boundary — a Rust-side panic must
-    // surface as a loud error, never unwind into C.
-    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| ws.writer.push(&cells))) {
-        Ok(Ok(())) => {
-            ws.staged_rows += 1;
-            // P1 rollover (spec 15 G3): estimated buffered bytes reached
-            // the threshold -> roll a file NOW, inside the same snapshot
-            if ws.target_file_size_bytes > 0 {
-                let est = ws.writer.num_rows() as i64 * ws.last_avg_row_bytes as i64;
-                if est >= ws.target_file_size_bytes {
-                    if let Err(e) = flush_writer_buffer(ws) {
-                        unsafe { set_err(err_buf, err_len, &format!("write push: rollover: {e}")) };
-                        return false;
-                    }
-                }
-            }
-            true
-        }
-        Ok(Err(e)) => {
-            unsafe { set_err(err_buf, err_len, &e.to_string()) };
-            false
-        }
-        Err(panic) => {
-            let m = panic_message(&panic);
-            unsafe { set_err(err_buf, err_len, &format!("write push: {m}")) };
-            false
-        }
-    }
+    unsafe { push_cells(ws, &cells, 0, err_buf, err_len) }
 }
 
-/// Push one row tagged with the subtransaction id that staged it (module
-/// 05c, the FDW band's streamed mode). The buffer never mixes ids: a row
-/// whose id differs flushes the buffer first, so every file belongs to one
-/// subtransaction and can be discarded by id. In this mode the rollover is
-/// by MEASURED bytes — the buffered rows' JSON lengths — and flushes BEFORE
-/// accepting a row that would carry the sum past the target (an empty
-/// buffer always takes the row), so a file's JSON bytes are at most the
-/// target, except a single row larger than the target, which has a file of
-/// its own. Returns false + err message like the plain push.
+fn accept_row(ws: &mut WriteSession, cells: &[crate::parquet::CellValue]) -> Result<(), String> {
+    if let Some(file) = ws.writer.push(cells)? {
+        store_encoded(ws, file)?;
+    }
+    Ok(())
+}
+
+unsafe fn push_cells(
+    ws: &mut WriteSession,
+    cells: &[crate::parquet::CellValue],
+    id: u32,
+    err_buf: *mut c_char,
+    err_len: usize,
+) -> bool {
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if ws.failed_flush_rows.is_some() {
+            return Err("earlier file flush failed, roll back its owner".into());
+        }
+        if id != ws.buffer_subid {
+            flush_writer_buffer(ws)?;
+            ws.buffer_subid = id;
+        }
+        accept_row(ws, cells)
+    }))
+    .unwrap_or_else(|p| Err(panic_message(&p)));
+    if let Err(e) = result {
+        unsafe { set_err(err_buf, err_len, &format!("write push: {e}")) };
+        return false;
+    }
+    true
+}
+
+/// Streamed push preserves single-owner files across savepoint changes.
+/// The output-byte rule is identical to the plain path (05d).
 ///
 /// # Safety
 /// `ws` must be a live handle; `row_json` a valid NUL-terminated string.
@@ -2411,57 +2403,7 @@ pub unsafe extern "C" fn pg_datalake_write_push_sub(
             return false;
         }
     };
-    let row_bytes = unsafe { std::ffi::CStr::from_ptr(row_json) }
-        .to_bytes()
-        .len() as i64;
-    // a file never mixes subtransactions
-    if ws.buffer_subid != 0 && ws.buffer_subid != subid {
-        if let Err(e) = flush_writer_buffer(ws) {
-            unsafe {
-                set_err(
-                    err_buf,
-                    err_len,
-                    &format!("write push: subtransaction rollover: {e}"),
-                );
-            }
-            return false;
-        }
-    }
-    ws.buffer_subid = subid;
-    // measured rollover: flush before the row that would cross the target
-    if ws.target_file_size_bytes > 0
-        && ws.writer.num_rows() > 0
-        && ws.buffered_json_bytes + row_bytes > ws.target_file_size_bytes
-    {
-        if let Err(e) = flush_writer_buffer(ws) {
-            unsafe {
-                set_err(
-                    err_buf,
-                    err_len,
-                    &format!("write push: measured rollover: {e}"),
-                );
-            }
-            return false;
-        }
-    }
-    // 13-review #8: consistent panic boundary — a Rust-side panic must
-    // surface as a loud error, never unwind into C.
-    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| ws.writer.push(&cells))) {
-        Ok(Ok(())) => {
-            ws.staged_rows += 1;
-            ws.buffered_json_bytes += row_bytes;
-            true
-        }
-        Ok(Err(e)) => {
-            unsafe { set_err(err_buf, err_len, &e.to_string()) };
-            false
-        }
-        Err(panic) => {
-            let m = panic_message(&panic);
-            unsafe { set_err(err_buf, err_len, &format!("write push: {m}")) };
-            false
-        }
-    }
+    unsafe { push_cells(ws, &cells, subid, err_buf, err_len) }
 }
 
 /// Discard every row staged for subtransactions with id `>= from_subid`
@@ -2502,17 +2444,13 @@ pub unsafe extern "C" fn pg_datalake_write_discard_from(
     ws.flushed = kept;
     ws.flushed_subids = kept_ids;
     if ws.buffer_subid != 0 && ws.buffer_subid >= from_subid {
-        discarded += ws.writer.num_rows() as i64;
-        match crate::writer::BatchWriter::new(ws.columns.clone()) {
-            Ok(fresh) => ws.writer = fresh,
-            Err(e) => {
-                unsafe { set_err(err_buf, err_len, &format!("write discard: {e}")) };
-                return -1;
-            }
+        discarded += ws.failed_flush_rows.unwrap_or_else(|| ws.writer.num_rows()) as i64;
+        if let Err(e) = ws.writer.discard() {
+            unsafe { set_err(err_buf, err_len, &format!("write discard: {e}")) };
+            return -1;
         }
+        ws.failed_flush_rows = None;
         ws.buffer_subid = 0;
-        ws.buffered_json_bytes = 0;
-        ws.staged_rows = 0;
     }
     discarded
 }
@@ -2529,7 +2467,8 @@ pub unsafe extern "C" fn pg_datalake_write_pending_rows(ws: *const WriteSession)
     match unsafe { ws.as_ref() } {
         None => 0,
         Some(ws) => {
-            ws.flushed.iter().map(|f| f.record_count).sum::<i64>() + ws.writer.num_rows() as i64
+            ws.flushed.iter().map(|f| f.record_count).sum::<i64>()
+                + ws.failed_flush_rows.unwrap_or_else(|| ws.writer.num_rows()) as i64
         }
     }
 }
@@ -2736,19 +2675,73 @@ pub unsafe extern "C" fn pg_datalake_delta_rows_col_text(
         .map_or(std::ptr::null(), |(t, _)| t.as_ptr())
 }
 
-/// Publisher emission core (P4, spec 15 §4): push ONE delta segment's
-/// rows (payload = the typed row-JSON document) through the write
-/// session's accumulator and flush it as a data file. The C publisher
-/// calls this per unpublished segment on ONE write session, then
-/// `pg_datalake_write_commit` once — one snapshot, size-bounded files
-/// (rollover active), the M3-R2 stats carried. Idempotency note (spec
-/// 15 §4.4): the caller flips the segment's ledger columns only after
-/// the commit result returns; the crash window between commitTable and
-/// the ledger UPDATE is documented for the v1 single-segment-per-commit
-/// discipline.
+/// Deserialize a legacy payload incrementally. Never retain the outer
+/// JSON array, and pad columns appended after the segment was captured.
+struct SegmentRows<'a>(&'a mut WriteSession);
+
+impl<'de> serde::de::Visitor<'de> for SegmentRows<'_> {
+    type Value = ();
+    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("an array of staged rows")
+    }
+    fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<(), A::Error> {
+        use serde::de::Error;
+        let mut index = 0;
+        while let Some(row) = seq.next_element::<serde_json::Value>()? {
+            if index % 1024 == 0 {
+                if let Some(probe) = self.0.io.read_interrupt() {
+                    probe.check().map_err(A::Error::custom)?;
+                }
+            }
+            let cells = crate::writer::parse_row_json_padded(&self.0.columns, &row)
+                .map_err(|e| A::Error::custom(format!("row {index}: {e}")))?;
+            accept_row(self.0, &cells).map_err(A::Error::custom)?;
+            index += 1;
+        }
+        Ok(())
+    }
+}
+
+/// An ordered member of a marker. Only commit drains the final tail.
 ///
 /// # Safety
-/// `ws` from `pg_datalake_write_new`; `payload_json` a valid C string.
+/// `ws` is live and the payload is readable for exactly `len` bytes.
+#[no_mangle]
+pub unsafe extern "C" fn pg_datalake_publish_segment_bytes(
+    ws: *mut WriteSession,
+    payload: *const u8,
+    len: usize,
+    err_buf: *mut c_char,
+    err_len: usize,
+) -> bool {
+    use serde::Deserializer;
+    let Some(ws) = (unsafe { ws.as_mut() }) else {
+        return false;
+    };
+    if payload.is_null() {
+        return false;
+    }
+    let bytes = unsafe { std::slice::from_raw_parts(payload, len) };
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        ws.publishing = true;
+        let mut parser = serde_json::Deserializer::from_slice(bytes);
+        parser
+            .deserialize_seq(SegmentRows(ws))
+            .and_then(|()| parser.end())
+            .map_err(|e| e.to_string())
+    }))
+    .unwrap_or_else(|p| Err(panic_message(&p)));
+    if let Err(e) = result {
+        unsafe { set_err(err_buf, err_len, &format!("publish segment: {e}")) };
+        return false;
+    }
+    true
+}
+
+/// Compatibility entry point for NUL-terminated callers.
+///
+/// # Safety
+/// `ws` is live and `payload_json` is a valid C string.
 #[no_mangle]
 pub unsafe extern "C" fn pg_datalake_publish_segment(
     ws: *mut WriteSession,
@@ -2756,53 +2749,11 @@ pub unsafe extern "C" fn pg_datalake_publish_segment(
     err_buf: *mut c_char,
     err_len: usize,
 ) -> bool {
-    let Some(ws) = (unsafe { ws.as_mut() }) else {
-        unsafe { set_err(err_buf, err_len, "publish segment: NULL session") };
+    if payload_json.is_null() {
         return false;
-    };
-    let payload = unsafe { CStr::from_ptr(payload_json) }.to_string_lossy();
-    let doc: serde_json::Value = match serde_json::from_str(&payload) {
-        Ok(v) => v,
-        Err(e) => {
-            unsafe { set_err(err_buf, err_len, &format!("publish segment: payload: {e}")) };
-            return false;
-        }
-    };
-    let rows = if let Some(r) = doc.as_array() {
-        r.clone()
-    } else {
-        unsafe { set_err(err_buf, err_len, "publish segment: payload is not an array") };
-        return false;
-    };
-    for (ri, rj) in rows.iter().enumerate() {
-        // a segment may predate appended columns: the columns it lacks are NULL
-        let cells = match crate::writer::parse_row_json_padded(&ws.columns, rj) {
-            Ok(c) => c,
-            Err(e) => {
-                unsafe { set_err(err_buf, err_len, &format!("publish segment: row {ri}: {e}")) };
-                return false;
-            }
-        };
-        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| ws.writer.push(&cells))) {
-            Ok(Ok(())) => {}
-            Ok(Err(e)) => {
-                unsafe { set_err(err_buf, err_len, &format!("publish segment: row {ri}: {e}")) };
-                return false;
-            }
-            Err(panic) => {
-                let m = panic_message(&panic);
-                unsafe { set_err(err_buf, err_len, &format!("publish segment: {m}")) };
-                return false;
-            }
-        }
     }
-    match flush_writer_buffer(ws) {
-        Ok(()) => true,
-        Err(e) => {
-            unsafe { set_err(err_buf, err_len, &format!("publish segment: flush: {e}")) };
-            false
-        }
-    }
+    let bytes = unsafe { CStr::from_ptr(payload_json) }.to_bytes();
+    unsafe { pg_datalake_publish_segment_bytes(ws, bytes.as_ptr(), bytes.len(), err_buf, err_len) }
 }
 
 /// Snapshot id of the LAST successful commit on this session (P4
@@ -3484,12 +3435,43 @@ pub unsafe extern "C" fn pg_datalake_core_cache_clear() {
     crate::cache::clear();
 }
 
-/// Set the rollover threshold (P1, spec 15 §7.2): when the buffered
-/// rows' estimated bytes reach this size, `push()` rolls a file — one
-/// transaction then emits MANY size-bounded files in ONE snapshot
-/// (small-file prevention, G3). bytes <= 0 disables rollover (legacy
-/// single-file behavior). The C side passes
-/// `lakehouse.target_file_size` * 1024 (the GUC is kB).
+/// Freeze the resolved table policy before the first row.
+///
+/// # Safety
+/// `ws` is a live writer. The options are a NUL-terminated JSON object.
+#[no_mangle]
+pub unsafe extern "C" fn pg_datalake_write_set_policy(
+    ws: *mut WriteSession,
+    policy_json: *const c_char,
+    interrupt: Option<extern "C" fn() -> bool>,
+    err_buf: *mut c_char,
+    err_len: usize,
+) -> bool {
+    let Some(ws) = (unsafe { ws.as_mut() }) else {
+        return false;
+    };
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if ws.file_seq > 0 || ws.writer.num_rows() > 0 {
+            return Err("cannot change policy after writing".to_owned());
+        }
+        let json = unsafe { read_c_str(policy_json) }.ok_or("missing writer policy")?;
+        crate::writer::emission::WritePolicy::resolve(&json, &ws.state.properties)
+    }))
+    .unwrap_or_else(|p| Err(panic_message(&p)));
+    match result {
+        Ok(policy) => {
+            ws.io = ws.io.clone().with_read_interrupt(interrupt);
+            ws.writer.policy = policy;
+            true
+        }
+        Err(e) => {
+            unsafe { set_err(err_buf, err_len, &e) };
+            false
+        }
+    }
+}
+
+/// Compatibility entry point for older callers using a byte threshold.
 ///
 /// # Safety
 /// Same pointer rules as `pg_datalake_write_push`.
@@ -3504,71 +3486,71 @@ pub unsafe extern "C" fn pg_datalake_write_set_target_file_size(
         unsafe { set_err(err_buf, err_len, "set target file size: NULL session") };
         return false;
     };
-    ws.target_file_size_bytes = bytes.max(0);
+    if ws.file_seq > 0 || ws.writer.num_rows() > 0 {
+        unsafe { set_err(err_buf, err_len, "cannot change policy after writing") };
+        return false;
+    }
+    ws.writer.policy.set_target(bytes);
     true
 }
 
-/// Flush the writer's buffered rows as one data file + record its
-/// manifest entry (with M3-R2 stats). Shared by `pg_datalake_write_flush`
-/// and the P1 rollover in push.
 fn flush_writer_buffer(ws: &mut WriteSession) -> Result<(), String> {
-    if ws.writer.num_rows() == 0 {
-        return Ok(());
+    if ws.failed_flush_rows.is_some() {
+        return Err("earlier file flush failed, roll back its owner".into());
+    }
+    let rows = ws.writer.num_rows();
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if let Some(file) = ws.writer.finish()? {
+            store_encoded(ws, file)?;
+        }
+        Ok(())
+    }))
+    .unwrap_or_else(|p| Err(panic_message(&p)));
+    if result.is_err() && rows > 0 {
+        ws.failed_flush_rows = Some(rows);
+    }
+    result
+}
+
+fn store_encoded(
+    ws: &mut WriteSession,
+    encoded: crate::writer::emission::Encoded,
+) -> Result<(), String> {
+    if ws.publishing && (ws.flushed.len() >= 256 || ws.file_seq >= 4096) {
+        return Err("publication file limit exceeded before marker commit".into());
     }
     let data_dir = if ws.key_prefix.is_empty() {
-        "data".to_string()
+        "data".to_owned()
     } else {
         format!("{}/data", ws.key_prefix)
     };
-    let rows_before = ws.writer.num_rows();
-    let wf = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        ws.writer.write_file(&ws.io, &data_dir, ws.file_seq)
-    })) {
-        Ok(Ok(w)) => w,
-        Ok(Err(e)) => return Err(e.to_string()),
-        Err(panic) => return Err(panic_message(&panic)),
-    };
+    let key = format!(
+        "{data_dir}/{}-{}-{}.parquet",
+        encoded.rows,
+        uuid::Uuid::new_v4(),
+        ws.file_seq
+    );
     ws.file_seq += 1;
-    if let Some(avg) = (rows_before > 0)
-        .then_some(wf.file_size_in_bytes as usize / rows_before)
-        .map(|v| v.max(1))
-    {
-        ws.last_avg_row_bytes = avg;
-    }
-    // the manifest stores the LOCATION URI; the put key may carry the S3
-    // bucket-root prefix, which the location already includes
-    let rel_key = if ws.key_prefix.is_empty() {
-        wf.key.as_str()
+    ws.io
+        .put_file_new(&key, encoded.spool)
+        .map_err(|e| e.to_string())?;
+    let wf = encoded.stats;
+    let relative = if ws.key_prefix.is_empty() {
+        key.as_str()
     } else {
-        wf.key
-            .strip_prefix(&format!("{}/", ws.key_prefix))
-            .unwrap_or(&wf.key)
+        &key[ws.key_prefix.len() + 1..]
     };
-    // metric maps keyed by the TABLE's field ids, IN COLUMN ORDER
-    // (writer stats arrays are parallel to ws.columns)
-    let mut file = crate::snapshot_write::NewDataFile {
-        file_path: format!("{}/{rel_key}", ws.state.location.trim_end_matches('/')),
-        record_count: wf.record_count,
-        file_size_in_bytes: wf.file_size_in_bytes,
-        // M3-R2: real manifest metrics from write_file — prunable bounds,
-        // footer column sizes, exact counts. Empty maps for columns whose
-        // name never resolved a field id (conservative: absent bounds
-        // never prune, never misprune).
+    ws.flushed.push(crate::snapshot_write::NewDataFile {
+        file_path: format!("{}/{relative}", ws.state.location.trim_end_matches('/')),
+        record_count: encoded.rows as i64,
+        file_size_in_bytes: encoded.bytes as i64,
         column_sizes: wf.column_sizes,
         value_counts: wf.value_counts,
         null_value_counts: wf.null_value_counts,
         lower_bounds: wf.lower_bounds,
         upper_bounds: wf.upper_bounds,
-    };
-    for (c, _) in ws.columns.iter().enumerate() {
-        if let Some(id) = ws.state.field_ids.get(&ws.columns[c].name) {
-            file.value_counts.entry(*id).or_insert(file.record_count);
-        }
-    }
-    ws.flushed.push(file);
+    });
     ws.flushed_subids.push(ws.buffer_subid);
-    ws.staged_rows = 0;
-    ws.buffered_json_bytes = 0;
     Ok(())
 }
 
@@ -3626,6 +3608,7 @@ unsafe fn commit_internal(
         }
     }
     if !unsafe { pg_datalake_write_flush(ws, err_buf, err_len) } {
+        ws.last_commit_failure = PgDatalakeCommitFailure::Flush;
         return std::ptr::null_mut();
     }
     if ws.flushed.is_empty() && deleted.is_empty() {
@@ -5125,44 +5108,103 @@ mod tests {
         unsafe { pg_datalake_write_free(ws) };
     }
 
-    /// Module 05c: the id-carrying push rolls by MEASURED JSON bytes and
-    /// flushes BEFORE the row that would carry the sum past the target, so
-    /// 150-byte rows against a 200-byte target make one-row files — where
-    /// the plain push's estimate (64 bytes a row) would put three rows in
-    /// each.
     #[test]
-    fn ffi_write_push_sub_rolls_by_measured_bytes() {
+    fn emission_cancelled_member_cannot_upload_a_partial_file() {
+        extern "C" fn cancel() -> bool {
+            true
+        }
         let dir = tempfile::tempdir().unwrap();
         let ws = open_session_for_session_tests(
             dir.path(),
-            r#"{"id": 1, "name": "id", "required": false, "type": "long"},
-               {"id": 2, "name": "label", "required": false, "type": "string"}"#,
-            r#"[{"name": "id", "type": "long"}, {"name": "label", "type": "string"}]"#,
+            r#"{"id": 1, "name": "id", "required": false, "type": "long"}"#,
+            r#"[{"name": "id", "type": "long"}]"#,
         );
         let mut err = [0 as c_char; 1024];
+        let policy = CString::new("{}").unwrap();
         assert!(unsafe {
-            pg_datalake_write_set_target_file_size(ws, 200, err.as_mut_ptr(), err.len())
+            pg_datalake_write_set_policy(
+                ws,
+                policy.as_ptr(),
+                Some(cancel),
+                err.as_mut_ptr(),
+                err.len(),
+            )
         });
-        let row = |i: i64| CString::new(format!("[{i},\"{}\"]", "a".repeat(145))).unwrap();
-        assert!(
-            row(1).as_bytes().len() > 100,
-            "two rows must exceed the 200-byte target"
-        );
-        assert!(row(1).as_bytes().len() < 200, "one row must fit the target");
-        for i in 1..=5 {
-            let r = row(i);
-            assert!(unsafe {
-                pg_datalake_write_push_sub(ws, r.as_ptr(), 1, err.as_mut_ptr(), err.len())
-            });
-        }
-        // four one-row files, the fifth row in the buffer
-        assert_eq!(session(ws).flushed.len(), 4);
-        for file in &session(ws).flushed {
-            assert_eq!(file.record_count, 1);
-        }
-        assert_eq!(session(ws).writer.num_rows(), 1);
-        assert_eq!(unsafe { pg_datalake_write_pending_rows(ws) }, 5);
+        let member = CString::new("[[1],[2]]").unwrap();
+        assert!(!unsafe {
+            pg_datalake_publish_segment(ws, member.as_ptr(), err.as_mut_ptr(), err.len())
+        });
+        assert_eq!(unsafe { pg_datalake_write_pending_rows(ws) }, 0);
         unsafe { pg_datalake_write_free(ws) };
+    }
+
+    #[test]
+    fn emission_geometry_is_independent_of_call_shape() {
+        use parquet::file::reader::{FileReader, SerializedFileReader};
+        let mut expected = None;
+        for shape in ["plain", "sub", "segments", "one-segment"] {
+            let dir = tempfile::tempdir().unwrap();
+            let ws = open_session_for_session_tests(
+                dir.path(),
+                r#"{"id": 1, "name": "id", "required": false, "type": "long"}"#,
+                r#"[{"name": "id", "type": "long"}]"#,
+            );
+            let mut err = [0 as c_char; 1024];
+            let rows: Vec<_> = (-100..100).map(|i| format!("[{i}]")).collect();
+            for row in &rows {
+                let r = CString::new(row.as_str()).unwrap();
+                let seg = CString::new(format!("[{row}]")).unwrap();
+                assert!(
+                    unsafe {
+                        match shape {
+                            "plain" => {
+                                pg_datalake_write_push(ws, r.as_ptr(), err.as_mut_ptr(), err.len())
+                            }
+                            "sub" => pg_datalake_write_push_sub(
+                                ws,
+                                r.as_ptr(),
+                                3,
+                                err.as_mut_ptr(),
+                                err.len(),
+                            ),
+                            "segments" => pg_datalake_publish_segment(
+                                ws,
+                                seg.as_ptr(),
+                                err.as_mut_ptr(),
+                                err.len(),
+                            ),
+                            _ => true,
+                        }
+                    },
+                    "{}",
+                    session_test_err(&err)
+                );
+            }
+            if shape == "one-segment" {
+                let seg = CString::new(format!("[{}]", rows.join(","))).unwrap();
+                assert!(unsafe {
+                    pg_datalake_publish_segment(ws, seg.as_ptr(), err.as_mut_ptr(), err.len())
+                });
+            }
+            assert!(unsafe { pg_datalake_write_flush(ws, err.as_mut_ptr(), err.len()) });
+            let files = &session(ws).flushed;
+            assert_eq!(files.len(), 1, "{shape}");
+            let file = &files[0];
+            assert_eq!(file.record_count, 200);
+            assert_eq!(file.lower_bounds[&1], (-100i64).to_le_bytes());
+            assert_eq!(file.upper_bounds[&1], 99i64.to_le_bytes());
+            assert_eq!(
+                *expected.get_or_insert(file.file_size_in_bytes),
+                file.file_size_in_bytes
+            );
+            let f = std::fs::File::open(file.file_path.strip_prefix("file://").unwrap()).unwrap();
+            let reader = SerializedFileReader::new(f).unwrap();
+            assert!(matches!(
+                reader.metadata().row_group(0).column(0).compression(),
+                parquet::basic::Compression::ZSTD(_)
+            ));
+            unsafe { pg_datalake_write_free(ws) };
+        }
     }
 
     /// The session behind a live pointer, for the tests' field checks.
@@ -7749,5 +7791,229 @@ mod scan_advance_tests {
     #[test]
     fn batch_panic_releases_reader_payload() {
         check_terminal_advance_releases_payload(AdvanceFailure::BatchPanic);
+    }
+}
+
+// Manifest-only inventory (module 08-file-inventory). Do not prepare a
+// readable session: that would fetch delete bodies before returning metadata.
+#[repr(C)]
+pub struct PgDatalakeInventoryOptions {
+    pub endpoint: *const c_char,
+    pub warehouse: *const c_char,
+    pub token: *const c_char,
+    pub table_namespace: *const c_char,
+    pub table: *const c_char,
+    pub s3_endpoint: *const c_char,
+    pub s3_access_key: *const c_char,
+    pub s3_secret_key: *const c_char,
+    pub snapshot_id: i64,
+    pub binding: *const PgDatalakeReadBinding,
+    pub policy: *const c_char,
+}
+
+#[repr(C)]
+pub struct PgDatalakeInventorySummary {
+    pub snapshot_id: i64,
+    pub target_bytes: i64,
+    pub file_count: i64,
+    pub small_files: i64,
+    pub total_bytes: *const c_char,
+}
+
+#[repr(C)]
+pub struct PgDatalakeInventoryRow {
+    pub path: *const c_char,
+    pub rows: i64,
+    pub bytes: i64,
+}
+
+pub struct FileInventory {
+    entries: Vec<(CString, i64, i64)>,
+    _total: CString,
+}
+
+fn inventory_target(
+    policy: Option<&str>,
+    md: Option<&crate::catalog::metadata::TableMetadata>,
+) -> Result<i64, ReadError> {
+    let Some(json) = policy else { return Ok(0) };
+    let empty = std::collections::BTreeMap::new();
+    let properties = md.map_or(&empty, |m| &m.properties);
+    let target = crate::writer::emission::inventory_target(json, properties)
+        .map_err(ReadError::unsupported)?;
+    i64::try_from(target).map_err(|_| ReadError::unsupported("file target exceeds i64"))
+}
+
+unsafe fn inventory_plan(
+    input: &PgDatalakeInventoryOptions,
+    policy: Option<&str>,
+    interrupt: Option<extern "C" fn() -> bool>,
+) -> Result<(crate::scan::ScanPlan, i64), ReadError> {
+    use crate::catalog::metadata::SnapshotSelector;
+    let text = |p| unsafe { borrow_string(p) };
+    let optional = |p| Some(text(p)).filter(|s| !s.is_empty());
+    let endpoint = text(input.endpoint);
+    let warehouse = text(input.warehouse);
+    let token = text(input.token);
+    let namespace = text(input.table_namespace);
+    let levels: Vec<_> = namespace.split('.').collect();
+    let table = text(input.table);
+    let s3 = S3ClientOptions {
+        endpoint: optional(input.s3_endpoint),
+        region: None,
+        access_key_id: optional(input.s3_access_key),
+        secret_access_key: optional(input.s3_secret_key),
+        path_style: true,
+    };
+    if let Some(binding) = unsafe { input.binding.as_ref() } {
+        if warehouse.is_empty() || binding.catalog_prefix.is_null() || input.snapshot_id <= 0 {
+            return Err(ReadError::unsupported(
+                "bound inventory requires a warehouse, catalog prefix and exact snapshot",
+            ));
+        }
+        let read = ReadBinding::new(
+            &text(binding.expected_table_uuid),
+            text(binding.storage_root),
+            text(binding.catalog_prefix),
+            text(binding.s3_region),
+            &endpoint,
+            token,
+        )?
+        .observe(&levels, &table, s3, interrupt)?;
+        let target = inventory_target(policy, Some(read.metadata()))?;
+        let plan = read
+            .plan_snapshot(input.snapshot_id, None)?
+            .into_inventory();
+        Ok((plan, target))
+    } else {
+        let _scope = crate::reuse::scope::implicit();
+        let client = CatalogClient::new(&endpoint, &warehouse, &token, &s3)?;
+        let read = client.observe(&levels, &table)?;
+        let md = read.metadata();
+        let selector = (input.snapshot_id != 0).then_some(SnapshotSelector::Id {
+            value: input.snapshot_id,
+        });
+        if let Some(id) = selector
+            .as_ref()
+            .map(|_| input.snapshot_id)
+            .or(md.current_snapshot_id)
+        {
+            if md.snapshots.iter().filter(|s| s.snapshot_id == id).count() != 1 {
+                return Err(ReadError(
+                    PgDatalakeReadStatus::ReadPinUnavailable,
+                    "inventory pin is absent or ambiguous".into(),
+                ));
+            }
+        }
+        let plan = read.plan(selector.as_ref(), None)?;
+        let root = crate::read_binding::ScopedReadRoot::parse_s3(
+            md.location.trim_end_matches('/').to_owned(),
+        )?;
+        for task in plan.tasks.iter().chain(&plan.delete_tasks) {
+            root.check_object(&task.entry.data_file.file_path)?;
+        }
+        Ok((plan, inventory_target(policy, Some(md))?))
+    }
+}
+
+/// Obtain a physical inventory. A null endpoint means no staged base.
+/// A non-null policy asks for aggregate health instead of individual rows.
+/// All strings in output records borrow the returned handle.
+///
+/// # Safety
+/// Input and all populated C strings and binding pointers must be valid for
+/// the call. Output arguments must point to writable storage. Release success
+/// exactly once with `pg_datalake_inventory_free`.
+#[no_mangle]
+pub unsafe extern "C" fn pg_datalake_inventory_open(
+    input: *const PgDatalakeInventoryOptions,
+    interrupt: Option<extern "C" fn() -> bool>,
+    summary: *mut PgDatalakeInventorySummary,
+    status: *mut PgDatalakeReadStatus,
+) -> *mut FileInventory {
+    let result = std::panic::catch_unwind(|| -> Result<FileInventory, ReadError> {
+        let input = unsafe { input.as_ref() }
+            .ok_or_else(|| ReadError::unsupported("missing inventory input"))?;
+        let policy = (!input.policy.is_null()).then(|| unsafe { borrow_string(input.policy) });
+        let (snapshot_id, tasks, target_bytes) = if input.endpoint.is_null() {
+            (0, Vec::new(), inventory_target(policy.as_deref(), None)?)
+        } else {
+            let (plan, target) = unsafe { inventory_plan(input, policy.as_deref(), interrupt) }?;
+            (plan.snapshot_id, plan.tasks, target)
+        };
+        let file_count = i64::try_from(tasks.len())
+            .map_err(|_| ReadError::unsupported("file count overflow"))?;
+        let mut entries = Vec::new();
+        let mut total = 0_i128;
+        let mut small_files = 0;
+        for task in tasks {
+            let f = task.entry.data_file;
+            if f.file_size_in_bytes < 0 || f.record_count < 0 {
+                return Err(ReadError::unsupported("negative file metric"));
+            }
+            // At most i64::MAX entries of at most i64::MAX bytes fit in i128.
+            let bytes = i128::from(f.file_size_in_bytes);
+            total += bytes;
+            small_files += i64::from(bytes * 4 < i128::from(target_bytes));
+            if policy.is_none() {
+                let path = CString::new(f.file_path)
+                    .map_err(|_| ReadError::unsupported("invalid path"))?;
+                entries.push((path, f.record_count, f.file_size_in_bytes));
+            }
+        }
+        let total =
+            CString::new(total.to_string()).map_err(|_| ReadError::unsupported("invalid total"))?;
+        unsafe {
+            summary.write(PgDatalakeInventorySummary {
+                snapshot_id,
+                target_bytes,
+                file_count,
+                small_files,
+                total_bytes: total.as_ptr(),
+            });
+        };
+        Ok(FileInventory {
+            entries,
+            _total: total,
+        })
+    })
+    .unwrap_or_else(|_| Err(ReadError::unsupported("inventory failure")));
+    // Do not propagate provider text, which can contain signed object URIs.
+    unsafe { return_read_handle(result, status, std::ptr::null_mut(), 0) }
+}
+
+/// # Safety
+/// The inventory must be live and output must be writable for one row.
+#[no_mangle]
+pub unsafe extern "C" fn pg_datalake_inventory_row(
+    inventory: *const FileInventory,
+    index: i64,
+    out: *mut PgDatalakeInventoryRow,
+) -> bool {
+    let Some(inventory) = (unsafe { inventory.as_ref() }) else {
+        return false;
+    };
+    let Ok(index) = usize::try_from(index) else {
+        return false;
+    };
+    let Some((path, rows, bytes)) = inventory.entries.get(index) else {
+        return false;
+    };
+    unsafe {
+        out.write(PgDatalakeInventoryRow {
+            path: path.as_ptr(),
+            rows: *rows,
+            bytes: *bytes,
+        });
+    };
+    true
+}
+
+/// # Safety
+/// The pointer must be NULL or a live inventory handle, freed only once.
+#[no_mangle]
+pub unsafe extern "C" fn pg_datalake_inventory_free(inventory: *mut FileInventory) {
+    if !inventory.is_null() {
+        drop(unsafe { Box::from_raw(inventory) });
     }
 }

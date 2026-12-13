@@ -116,6 +116,10 @@ impl TableObservation {
         &self.authority
     }
 
+    pub(crate) fn metadata(&self) -> &TableMetadata {
+        &self.metadata
+    }
+
     /// The table the observed metadata names.
     pub(crate) fn table_uuid(&self) -> Uuid {
         self.metadata.table_uuid

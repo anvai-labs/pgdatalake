@@ -1,0 +1,130 @@
+# 05d · Parquet file emission
+
+2026-12-13 UTC · Delivery contract for 05b, 05c, 07, 08, 15 and 22.
+Qualification belongs to the receipts in PROGRESS. Unqualified limits below
+are design choices. This contract adds no new write authority.
+
+```text
+ legacy locked segments       COW       FDW survivors / streamed subxact
+          |                    |                     |
+          +--------------------+---------------------+
+                               v
+   table + local options -> frozen policy -> ordered typed rows
+                                                    |
+                                     bounded Arrow row groups
+                                                    |
+                                        one Parquet encoder
+                                             /           \
+                                  count only          private spool
+                                                           |
+                                                 create-only upload
+                                                           |
+                                        file metrics + descriptors
+                                                           |
+                              caller owns marker, CAS, ledger and cleanup
+```
+
+## Policy
+
+Resolve at open, field by field. Explicit repair target wins over relation
+options, then Iceberg table properties, then local defaults. Invalid selected
+values fail before upload. See [02](../02-sql-surface.md) for the SQL grammar.
+A staged table may be published by a different backend. Both manual and worker
+publication use the same versioned defaults below when neither table source
+supplies a field. A session SET affects direct writes only. No remote I/O at
+staged capture and no credentials in options, dumps or diagnostics.
+
+| Local name | Iceberg property | v1 fallback | Domain |
+|---|---|---|---|
+| target_file_size | write.target-file-size-bytes | 128 MiB | 32 MiB through 4 GiB |
+| parquet_compression | write.parquet.compression-codec | zstd | zstd, snappy, uncompressed |
+| parquet_row_group_size | write.parquet.row-group-size-bytes | 32 MiB | 1 KiB through 128 MiB |
+| parquet_row_group_rows | local only | 262144 | 1 through 1048576 |
+
+Keep matching [Iceberg properties](https://iceberg.apache.org/docs/latest/configuration/#write-properties)
+in decimal bytes. Local overrides never rewrite a remote table's properties.
+The proposed group sizes require narrow and wide measurements before tuning.
+
+## Group and file boundaries
+
+Pack in input order to preserve clustering and require one open file. Cut a
+group at its row or uncompressed buffer limit. Account for variable-length
+data, fixed-width values, offsets and validity. Reject a row larger than the
+hard input limit. Cap the group budget at the target for small files.
+
+Use the first **real** row group as the probe. Flush it to the private spool
+and observe encoded bytes without replaying rows, encoding twice or making
+a tiny probe file. Each completed group gives a measured output and row
+count. Estimate another group at that rate, using the last completed file's
+encoded bytes per row as at most one group of prior observations. Include a
+closing metadata allowance of 256 bytes plus 128 bytes per column chunk.
+Close before another whole group would exceed 32,768 column chunks, even if the file remains small. Close when the target has been reached or the
+next predicted group would leave a larger absolute error. Close a nonempty
+tail at commit, mandatory ownership change or explicit flush. No empty files.
+Clear learning on aborted ownership. The target is soft because dictionaries,
+footer lengths and group compression vary. Exact ceiling counts are meaningful
+on aligned fixtures only. The authoritative size comes from the closed file.
+
+Preserve field IDs, null and value counts, compressed column sizes and typed
+extrema across every group. Equal ordered input, writer version, schema,
+policy and hard boundaries yield the same size vector through every adapter.
+A savepoint boundary can force an extra file. Discard all provisional files
+and buffered rows of an aborted owner, including a caught publication failure.
+
+### Failure boundaries · 2026-12-13
+
+A cross-owner flush may consume the earlier owner's spool before upload
+completes. Keep the accepted row count and block further writes, PREPARE
+and COMMIT until that owner rolls back. A younger rollback cannot clear
+the failure. Propagate a pending PostgreSQL cancellation before classifying
+a failed upload as a data error. Once a catalog request might have landed,
+preserve SQLSTATE 40003 even when cancellation arrives at the same time.
+A deferred TRUNCATE needs no encoder or live relation options. A failed switch from staging can discard
+the entire attempted switch because the original input still exists.
+
+Check a legacy staged row **before** local ledger commit. Reserve its JSON
+length plus 17 bytes per PostgreSQL attribute against the 128 MiB Arrow
+row limit. This conservative bound covers escaped variable data and fixed
+slots with validity. Bound capture uses its own transport. An older oversized
+member remains visible and blocks publication. Preserve its ledger. The worker retries every eligible cycle.
+Operators should disable the worker for this relation with
+`ALTER TABLE sales.orders SET (auto_publish=off)` until a compatible
+writer or a verified migration can publish it. Never delete, acknowledge or skip the member to unblock the queue.
+
+Resolve codec and geometry only when an unreconciled member remains.
+A flip-only recovery after a lost response must succeed even if the catalog
+now requests an unsupported codec. Freeze the resolved policy through any
+subsequent chunks and restarts of the same session.
+
+## Publication and resources
+
+Keep [15 §4.3.1](../15-staged-writes-and-caching.md) unchanged. One marker
+covers at most 256 whole legacy segments. Carry rows across members and split
+a large member only across files of that same marker. For 1,000 tiny segments
+that fit, expect four snapshots and four files. Budget 256 data files per
+marker and 4,096 attempted data files per relation per invocation. Refuse
+overflow before committing a partial marker. Reconcile prior successes on
+retry. Limit new captures and implement safe resegmentation before admitting
+larger legacy workloads. Never reuse the certified transport's identity or
+weaken its append-only ancestry rule.
+
+Bound incremental live memory by the sum of staging, member and manifest
+working sets, plus per active writer the input window, maximum row, Arrow
+buffers, Parquet scratch and dictionaries, footer and metrics, descriptors
+and in-flight upload buffers. Charge actual capacities. A private spool
+consumes local disk, with a hard 5 GiB single-upload cap including footer. A spill or upload error
+aborts the attempt. Create new UUID objects conditionally. On cancellation
+release native state and local files, retaining uncertain remote outcomes
+for reconciliation. No raw credential material in receipts.
+
+An encoder bound alone cannot establish process RSS. Measure SPI, legacy
+detoast and hashing, capture, COW and manifest allocation separately. Do not
+claim an end-to-end bound until each is controlled. No retention or
+destructive orphan cleanup is enabled here.
+
+### Encoding boundary · 2026-12-13
+
+Convert complete server-encoded JSON rows to UTF-8 before sizing a legacy
+capture or pushing a new COW or FDW row. Conversion can expand the row.
+Keep the bound ledger conversion unchanged. Deferred TRUNCATE uses the
+saved descriptor and requires no lookup of the relation at PRE_COMMIT.

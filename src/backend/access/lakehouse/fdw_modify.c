@@ -92,15 +92,15 @@ lakehouse_commit_guc_init(void)
 /*
  * lakehouse.direct_stage_max_size (module 05c): how much a direct append
  * stages in the transaction's memory before it streams the rows into the
- * writer (which bounds them by lakehouse.target_file_size, one file per
- * subtransaction run). kB; 0 streams from the first row.
+ * writer. File rollover is independent of this budget. kB; 0 streams from
+ * the first row.
  */
 void
 lakehouse_stage_guc_init(void)
 {
 	DefineCustomIntVariable("lakehouse.direct_stage_max_size",
 							"Memory a direct append may stage in the transaction before streaming rows into the writer.",
-							"Zero streams from the first row. Streamed appends write one file per subtransaction run.",
+							"Zero streams from the first row. Each subtransaction run can emit multiple files.",
 							&lakehouse_direct_stage_max_size,
 							256 * 1024, 0, 1024 * 1024,
 							PGC_USERSET, GUC_UNIT_KB, NULL, NULL, NULL);
@@ -108,17 +108,6 @@ lakehouse_stage_guc_init(void)
 
 /* Rows per ExecForeignBatchInsert call from COPY and batched INSERT. */
 #define LAKEHOUSE_FDW_INSERT_BATCH 1000
-
-#ifndef LAKEHOUSE_STOCK_FDW
-/*
- * The managed path's file-rollover knob (kB): lakehouse.target_file_size,
- * defined in tableam.c.  The stock package has no managed path and no such
- * GUC; there the writer rolls files at the GUC's default.
- */
-extern int	lakehouse_target_file_size;
-#else
-#define lakehouse_target_file_size (128 * 1024)
-#endif
 
 /*
  * One foreign table's pending append in this transaction. relid is the
@@ -213,6 +202,20 @@ lakehouse_fdw_write_register_callbacks(void)
 }
 
 /*
+ * Rendering, rollover and cancellation can also raise ERROR after earlier
+ * tables committed. Cover the whole commit loop without changing SQLSTATE.
+ */
+static void
+lakehouse_fdw_committed_context(void *arg)
+{
+	StringInfo	committed = (StringInfo) arg;
+
+	if (committed->len > 0)
+		errcontext("Direct appends to foreign table(s) %s were already committed to their Iceberg tables in this transaction and stay committed.",
+				   committed->data);
+}
+
+/*
  * The commit boundary: one append snapshot per table, at PRE_COMMIT.
  *
  * A failing commit is an ERROR, which aborts the transaction — the ABORT
@@ -264,6 +267,7 @@ lakehouse_fdw_write_xact_callback(XactEvent event, void *arg)
 	if (event == XACT_EVENT_PRE_COMMIT || event == XACT_EVENT_PARALLEL_PRE_COMMIT)
 	{
 		StringInfoData committed;
+		ErrorContextCallback context;
 		LakehouseFdwWriteEntry **entries;
 		int			nentries;
 		int			e;
@@ -295,14 +299,18 @@ lakehouse_fdw_write_xact_callback(XactEvent event, void *arg)
 		}
 
 		initStringInfo(&committed);
+		context.callback = lakehouse_fdw_committed_context;
+		context.arg = &committed;
+		context.previous = error_context_stack;
+		error_context_stack = &context;
 		for (e = 0; e < nentries; e++)
 		{
 			char		errbuf[1024];
 			char	   *loc;
 			int			i;
+			int64		nrows;
 
 			entry = entries[e];
-			int64		nrows;
 
 			if (entry->streamed)
 			{
@@ -332,10 +340,13 @@ lakehouse_fdw_write_xact_callback(XactEvent event, void *arg)
 					errbuf[0] = '\0';
 					if (!pg_datalake_write_push(entry->ws, row, errbuf,
 												sizeof(errbuf)))
+					{
+						CHECK_FOR_INTERRUPTS();
 						ereport(ERROR,
 								(errcode(ERRCODE_DATA_EXCEPTION),
 								 errmsg("lakehouse: could not stage row for foreign table \"%s\": %s",
 										entry->relname, errbuf)));
+					}
 					pfree(row);
 					MemoryContextSwitchTo(old);
 				}
@@ -348,14 +359,14 @@ lakehouse_fdw_write_xact_callback(XactEvent event, void *arg)
 			{
 				int			sqlstate = lakehouse_fdw_commit_errcode(entry->ws);
 
+				if (pg_datalake_write_last_commit_failure(entry->ws) == PgDatalakeCommitFailure_Flush)
+					CHECK_FOR_INTERRUPTS();
+
 				ereport(ERROR,
 						(errcode(sqlstate),
 						 errmsg("lakehouse: direct append to foreign table \"%s\" failed: %s",
 								entry->relname,
 								errbuf[0] != '\0' ? errbuf : "unknown error"),
-						 committed.len > 0 ?
-						 errdetail("Direct appends to foreign table(s) %s were already committed to their Iceberg tables in this transaction and stay committed.",
-								   committed.data) : 0,
 						 sqlstate == ERRCODE_T_R_SERIALIZATION_FAILURE ?
 						 errhint("Another writer moved the table faster than the retries allowed; retry the transaction.") :
 						 sqlstate == ERRCODE_T_R_STATEMENT_COMPLETION_UNKNOWN ?
@@ -370,6 +381,7 @@ lakehouse_fdw_write_xact_callback(XactEvent event, void *arg)
 				appendStringInfoString(&committed, ", ");
 			appendStringInfoString(&committed, entry->relname);
 		}
+		error_context_stack = context.previous;
 		pfree(committed.data);
 		pfree(entries);
 	}
@@ -420,11 +432,11 @@ lakehouse_fdw_write_subxact_callback(SubXactEvent event, SubTransactionId mySubi
 		if (entry->streamed)
 		{
 			/*
-			 * Module 05c: the rows are in the writer, one file per
-			 * subtransaction run; the aborted subtree's files leave the
-			 * session as orphans and its buffer is dropped. No ERROR may be
-			 * raised from an abort callback: a failure (only a buffer that
-			 * cannot be re-created) is reported and left to the commit.
+			 * Module 05c: the rows are in the writer, one owner per file; the
+			 * aborted subtree's files leave the session as orphans and its
+			 * buffer is dropped. No ERROR may be raised from an abort
+			 * callback: a failure (only a buffer that cannot be re-created)
+			 * is reported and left to the commit.
 			 */
 			if (entry->ws != NULL)
 			{
@@ -843,11 +855,12 @@ static void
 lakehouse_fdw_open_write_session(LakehouseFdwWriteEntry *entry)
 {
 	char		errbuf[1024];
-	MemoryContext old;
+	char	   *policy;
 
 	if (entry->ws != NULL)
 		return;
 
+	policy = lakehouse_write_policy_json(entry->relid, true, false);
 	errbuf[0] = '\0';
 	entry->ws = pg_datalake_write_new(entry->opts.endpoint,
 									  entry->opts.warehouse ? entry->opts.warehouse : "",
@@ -866,18 +879,17 @@ lakehouse_fdw_open_write_session(LakehouseFdwWriteEntry *entry)
 						entry->relname, errbuf[0] != '\0' ? errbuf : "unknown error"),
 				 errdetail("The Iceberg table must exist, be unpartitioned and format version 2, and carry every column of the foreign table with the same type.")));
 
-	old = MemoryContextSwitchTo(entry->mcxt);
-	if (!pg_datalake_write_set_target_file_size(entry->ws,
-												(int64) lakehouse_target_file_size * 1024,
-												errbuf, sizeof(errbuf)))
+	if (!pg_datalake_write_set_policy(entry->ws, policy, lakehouse_read_interrupted, errbuf, sizeof(errbuf)))
 	{
-		MemoryContextSwitchTo(old);
+		/* The transaction entry can survive a savepoint rollback. */
+		pg_datalake_write_free(entry->ws);
+		entry->ws = NULL;
 		ereport(ERROR,
-				(errcode(ERRCODE_IO_ERROR),
-				 errmsg("lakehouse: could not set the target file size for foreign table \"%s\": %s",
+				(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+				 errmsg("lakehouse: could not set writer policy for foreign table \"%s\": %s",
 						entry->relname, errbuf)));
 	}
-	MemoryContextSwitchTo(old);
+	pfree(policy);
 }
 
 /*
@@ -918,6 +930,7 @@ lakehouse_fdw_render_row(LakehouseFdwWriteEntry *entry, Datum *values, bool *isn
 		first_col = false;
 	}
 	appendStringInfoChar(&row, ']');
+	lakehouse_row_to_utf8(&row);
 	return row.data;
 }
 
@@ -935,10 +948,13 @@ lakehouse_fdw_stream_row(LakehouseFdwWriteEntry *entry, Datum *values, bool *isn
 	if (!pg_datalake_write_push_sub(entry->ws, row,
 									(uint32) GetCurrentSubTransactionId(),
 									errbuf, sizeof(errbuf)))
+	{
+		CHECK_FOR_INTERRUPTS();
 		ereport(ERROR,
 				(errcode(ERRCODE_DATA_EXCEPTION),
 				 errmsg("lakehouse: could not stage row for foreign table \"%s\": %s",
 						entry->relname, errbuf)));
+	}
 	pfree(row);
 }
 
@@ -981,10 +997,13 @@ lakehouse_fdw_switch_to_streamed(LakehouseFdwWriteEntry *entry)
 			errbuf[0] = '\0';
 			if (!pg_datalake_write_push_sub(entry->ws, row, (uint32) entry->subids[i],
 											errbuf, sizeof(errbuf)))
+			{
+				CHECK_FOR_INTERRUPTS();
 				ereport(ERROR,
 						(errcode(ERRCODE_DATA_EXCEPTION),
 						 errmsg("lakehouse: could not stage row for foreign table \"%s\": %s",
 								entry->relname, errbuf)));
+			}
 			pfree(row);
 		}
 	}

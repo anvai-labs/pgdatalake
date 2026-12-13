@@ -16,6 +16,11 @@
 #include "pg_datalake_core.h"
 #include "lakehouse.h"
 #include "batch_fill.h"
+#include "lib/stringinfo.h"
+
+extern void lakehouse_writer_guc_init(void);
+extern bool lakehouse_write_option(const char *key, const char *value, StringInfo policy);
+extern char *lakehouse_write_policy_json(Oid relid, bool foreign_table, bool publishing);
 
 /*
  * parallel-scan coordination state (slice 17, 13-review #7): the DSM
@@ -142,6 +147,10 @@ extern void lakehouse_join_guard_init(void);
 
 extern bool lakehouse_trivial_count_shape(Query *parse);
 extern double lakehouse_parallel_divisor(Path *path);
+
+/* file_inventory.c */
+extern void lakehouse_inventory_check_server(Oid serverid);
+extern bool lakehouse_inventory_options(Relation rel, int64 snapshot_id, LakehouseOptions *opts);
 
 /* fdw.c */
 extern bool lakehouse_is_fdw_relation(Oid relid, Oid extid);

@@ -61,6 +61,67 @@ Options (all optional):
 
 ## 3. Managed tables
 
+### Writer options on managed and foreign tables
+
+The fork and the stock PostgreSQL 19 FDW accept the same four table options.
+The managed syntax applies to the fork. These examples set the physical
+layout only. A managed table still needs its attachment. A foreign table
+still requires a separate `writable 'true'` opt-in, the checked role's
+mapping and an eligible unpinned table. A read binding grants no writes.
+
+```sql
+CREATE TABLE public.sessions (id bigint, payload text)
+USING lakehouse WITH (write_mode = staged, target_file_size = '128MB',
+    parquet_compression = zstd, parquet_row_group_size = '32MB',
+    parquet_row_group_rows = 262144);
+
+ALTER TABLE public.sessions SET (target_file_size = '64MB');
+ALTER TABLE public.sessions RESET (parquet_row_group_rows);
+ALTER FOREIGN TABLE analytics.events OPTIONS (ADD target_file_size '64MB');
+ALTER FOREIGN TABLE analytics.events OPTIONS (SET target_file_size '128MB');
+ALTER FOREIGN TABLE analytics.events OPTIONS (DROP target_file_size);
+```
+
+| Table option and matching `lakehouse.` setting | Default | Range or choices |
+|---|---|---|
+| `target_file_size` | 128 MiB | 32 MiB through 4 GiB |
+| `parquet_compression` | `zstd` | `zstd`, `snappy`, `uncompressed` |
+| `parquet_row_group_size` | 32 MiB | 1 KiB through 128 MiB of uncompressed data |
+| `parquet_row_group_rows` | 262144 | 1 through 1048576 rows |
+
+Specify each option once. A table size without a unit denotes **bytes**.
+Use PostgreSQL size units such as `kB`, `MB` or `GB` for clarity. Table
+sizes start with a digit and use `pg_size_bytes` for conversion. Row counts
+contain decimal digits only.
+The size GUCs retain PostgreSQL's **kB** base unit. Both packages register
+all four user-settable GUCs when the extension library loads. For example,
+`SET LOCAL lakehouse.target_file_size = '64MB'` supplies a fallback within
+the current transaction. `lakehouse.direct_stage_max_size` controls buffering
+before a direct append starts streaming.
+
+The writer resolves each field once at open. A table option wins over the
+corresponding Iceberg property, which wins over the fallback. Row counts
+are local. Direct FDW writes and managed copy-on-write take their fallback
+from the session. Manual and background publication of staged rows use the
+same fixed v1 defaults in the table above, regardless of either session's
+settings. Change table options explicitly to affect the next publication.
+Capture of staged rows requires no remote lookup. See the
+[writer policy](modules/05d-parquet-emission.md#policy) for Iceberg property
+names, group boundaries and file sizing.
+
+Only the relation owner or a role with equivalent authority can change
+these options. They belong to the table, so a server or a user mapping
+cannot supply them. Schema dumps carry the explicit values, including
+when the managed identity must be reattached after restore. They do not
+write Iceberg table properties or include session fallbacks. The
+[offline check](../../src/test/lakehouse/fixtures/writer-options-check.py)
+verifies settings and read-only behavior after schema restore.
+
+### Proposed managed syntax and historical implementation notes
+
+The following example combines planned syntax and features. Use the
+writer options above for the supported local form.
+
 ```sql
 CREATE TABLE public.sessions (
     sid     bigint,
@@ -213,6 +274,8 @@ a lakehouse relation when `Hash Join` is available and either side has
 
 ## 5. GUCs
 
+The [writer settings](#writer-options-on-managed-and-foreign-tables) apply on both packages. The larger configuration block below includes proposals.
+
 ```ini
 lakehouse.default_catalog = 'prod'          -- unset = error on unqualified USING
 lakehouse.enable = on
@@ -250,3 +313,12 @@ All GUCs are `PGC_SUSET`-or-lower with per-role overrides; storage credentials a
 | `pg_lakehouse.maintenance_log` | local | per-table runs of rewrite/expire/orphan |
 
 All views are permission-filtered to tables the user can `SELECT`.
+
+## Superseded
+
+**2026-12-13.** The earlier §3 examples combined proposed partition,
+format and write-mode syntax with the file target and Parquet codec. Their
+original wording is retained above. The writer controls now have their
+own grammar and precedence on both SQL surfaces. Staged publication uses
+a fixed v1 fallback because the publishing backend can differ from the one
+that collected the rows.

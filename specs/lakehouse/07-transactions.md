@@ -14,6 +14,14 @@ capabilities require the tests in doc 18.
 
 ## Superseded
 
+**2026-12-13.** File cuts must preserve subtransaction rollback even with rollover.
+
+     *(amended 2026-12-10: a direct append stages at most
+     `lakehouse.direct_stage_max_size` (256 MB) in the transaction and streams
+     the rest into the writer, one file per subtransaction run, discarding by
+     subtransaction id on abort — module 05c)*
+
+
 2026-11-21. The original COW replan in sections 2 and 4 could resurrect a row when a new delete file left the data path intact. For the first write profile a source snapshot with Iceberg delete work raises `0A000`. A moved source or rejected overwrite precondition raises `40001`. An ambiguous remote commit raises `40003` and requires reconciliation. The legacy staged worker still needs durable send intent and restart lookup before it can safely recover from that outcome. [Mutation guard](modules/05-iceberg-mutations.md) · [Staged recovery](modules/04a-publisher-recovery.md)
 
 ## 1. Visibility model
@@ -37,10 +45,9 @@ default 64MB, in `pg_tmp`), deleted at commit/abort.
 ```
 PRE-COMMIT (at CommitTransaction):
   1. flush staged batches → Parquet data files / DV blobs in <location>/data
-     *(amended 2026-12-10: a direct append stages at most
-     `lakehouse.direct_stage_max_size` (256 MB) in the transaction and streams
-     the rest into the writer, one file per subtransaction run, discarding by
-     subtransaction id on abort — module 05c)*
+     *(amended 2026-12-13: direct append may switch from buffered staging
+     to streaming per relation. Each streamed file has exactly one owner,
+     and an owner may span many files. See modules 05c and 05d.)*
   2. build Iceberg commit: AppendFiles / OverwriteFiles / (Eq)DeleteFiles
      + requirements [AssertRefSnapshotId(main, base_snapshot)]
   3. commitTable via catalog, retry ≤ lakehouse.commit_retries w/ backoff

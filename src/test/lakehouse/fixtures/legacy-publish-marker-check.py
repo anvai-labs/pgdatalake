@@ -300,6 +300,18 @@ def main():
         carrier = md["snapshots"][0]
         assert carrier["summary"]["pgdatalake.segment-ids"] == before[0].split(":")[0]
         snap_a = carrier["snapshot-id"]
+        def change_codec(codec):
+            conn = http.client.HTTPConnection(*CATALOG, timeout=20)
+            conn.request("POST", f"/catalog/v1/{prefix}{table_path}",
+                         json.dumps({"requirements": [], "updates": [
+                             {"action": "set-properties", "updates": {
+                                 "write.parquet.compression-codec": codec}}]}),
+                         {"Content-Type": "application/json"})
+            assert 200 <= conn.getresponse().status < 300
+            conn.close()
+
+        # A metadata-only change can prevent encoding, never reconciliation.
+        change_codec("gzip")
         # the next publish reconciles by marker: flips, commits nothing
         published, snap, outcome = publish_table_receipt(f"{ns}_t")
         assert (published, snap, outcome) == ("1", str(snap_a), "published"), (published, snap, outcome)
@@ -309,6 +321,7 @@ def main():
         assert rows == "1,2", rows
         results.append("A: lost reply -> 40003, next publish reconciled by marker, no second commit")
 
+        change_codec("zstd")
         # B: a new segment arrives; only it is committed
         stage(ns, [(3, "three")])
         published, snap_b, outcome = publish_table_receipt(f"{ns}_t")
@@ -542,6 +555,7 @@ def main():
         snaps = {s["snapshot-id"]: s for s in remote_table(prefix, ns, "events")["metadata"]["snapshots"]}
         assert sorted(snaps) == sorted(int(k) for k in by_snap), (sorted(snaps), list(by_snap))
         for snap, seg_ids in by_snap.items():
+            assert int(snaps[int(snap)]["summary"]["added-data-files"]) == 1, snaps[int(snap)]
             stamped = snaps[int(snap)]["summary"]["pgdatalake.segment-ids"]
             assert [int(x) for x in stamped.split(",")] == sorted(seg_ids), (snap, stamped)
         assert snaps[max(snaps)]["parent-snapshot-id"] == min(snaps)
@@ -554,8 +568,8 @@ def main():
 
     # ------------------------------------------------------------ H
     # a publish that fails with its marker armed must leave no marker behind.
-    # Caught in a subtransaction, the write session survives and the
-    # transaction's own direct-mode commit runs through it: stamped with the
+    # Caught in a subtransaction, a partial publication must leave the
+    # transaction's own direct-mode commit isolated. Stamped with the
     # dead marker, that snapshot would make the next publish reconcile the
     # still-unpublished segment as published and never emit its rows (found
     # by the review of #196)
@@ -569,36 +583,39 @@ def main():
         assert (published, outcome) == ("1", "published"), (published, s_h1, outcome)
         seg1 = ledger(ns)[0].split(":")[0]
         stage(ns, [(2, "two")])
+        stage(ns, [(3, "three")])
         led = ledger(ns)
-        assert len(led) == 2 and led[1].endswith(":false:-"), led
+        assert len(led) == 3 and led[1].endswith(":false:-"), led
         seg2 = led[1].split(":")[0]
+        seg3 = led[2].split(":")[0]
         payload = psql(f"SELECT encode(payload, 'hex') FROM lakehouse.lakehouse_delta_segments "
-                       f"WHERE relid = '{ns}_t'::regclass AND seg_id = {seg2};").stdout.strip()
+                       f"WHERE relid = '{ns}_t'::regclass AND seg_id = {seg3};").stdout.strip()
         # one transaction: a direct-mode row, a ledger row made unparsable so
         # the publish fails AT EMISSION (marker armed), the failure caught
         psql(f"""BEGIN;
 SET LOCAL lakehouse.write_mode = 'cow';
 INSERT INTO {ns}_t VALUES (99, 'ninety-nine');
 UPDATE lakehouse.lakehouse_delta_segments SET payload = '\\x00'
- WHERE relid = '{ns}_t'::regclass AND seg_id = {seg2};
+ WHERE relid = '{ns}_t'::regclass AND seg_id = {seg3};
 DO $do$ BEGIN PERFORM lakehouse.publish_table('{ns}_t'::regclass);
               EXCEPTION WHEN OTHERS THEN RAISE NOTICE 'caught: %', SQLERRM; END $do$;
 COMMIT;""")
         snaps = {s["snapshot-id"]: s for s in remote_table(prefix, ns, "events")["metadata"]["snapshots"]}
         assert len(snaps) == 2, sorted(snaps)          # the direct-mode row landed
         cow = snaps[max(snaps)]
+        assert int(cow["summary"]["added-records"]) == 1, cow["summary"]
         assert "pgdatalake.segment-ids" not in cow["summary"], cow["summary"]
-        assert ledger(ns) == [f"{seg1}:true:{s_h1}", f"{seg2}:false:-"], ledger(ns)
+        assert ledger(ns) == [f"{seg1}:true:{s_h1}", f"{seg2}:false:-", f"{seg3}:false:-"], ledger(ns)
         # the segment still publishes, under its own marker
         psql(f"UPDATE lakehouse.lakehouse_delta_segments SET payload = decode('{payload}', 'hex')"
-             f" WHERE relid = '{ns}_t'::regclass AND seg_id = {seg2};")
+             f" WHERE relid = '{ns}_t'::regclass AND seg_id = {seg3};")
         published, s_h3, outcome = publish_table_receipt(f"{ns}_t")
-        assert (published, outcome) == ("1", "published"), (published, s_h3, outcome)
+        assert (published, outcome) == ("2", "published"), (published, s_h3, outcome)
         snaps = {s["snapshot-id"]: s for s in remote_table(prefix, ns, "events")["metadata"]["snapshots"]}
-        assert len(snaps) == 3 and snaps[int(s_h3)]["summary"]["pgdatalake.segment-ids"] == seg2, sorted(snaps)
-        assert ledger(ns) == [f"{seg1}:true:{s_h1}", f"{seg2}:true:{s_h3}"], ledger(ns)
+        assert len(snaps) == 3 and snaps[int(s_h3)]["summary"]["pgdatalake.segment-ids"] == f"{seg2},{seg3}", sorted(snaps)
+        assert ledger(ns) == [f"{seg1}:true:{s_h1}", f"{seg2}:true:{s_h3}", f"{seg3}:true:{s_h3}"], ledger(ns)
         rows = psql(f"SELECT string_agg(id::text, ',' ORDER BY id) FROM {ns}_t;").stdout.strip()
-        assert rows == "1,2,99", rows
+        assert rows == "1,2,3,99", rows
         results.append("H: a publish failing with its marker armed (caught in a subtransaction) -> the transaction's own commit carries no marker, the segment still publishes")
     finally:
         drop_local(ns)

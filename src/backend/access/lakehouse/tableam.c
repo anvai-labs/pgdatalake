@@ -84,6 +84,7 @@
 
 #include "batch_fill.h"
 #include "lakehouse_tableam.h"
+#include "lakehouse_fdw.h"
 #include "lakehouse_tid.h"
 #include "managed_credentials.h"
 
@@ -304,7 +305,7 @@ get_managed_tables_relid(void)
  * table is un-attached (the caller reports a clean feature error).
  */
 static bool
-ExtractManagedIdentity(Oid relid, LakehouseOptions *opts)
+ExtractManagedIdentity(Oid relid, LakehouseOptions *opts, bool inventory)
 {
 	/*
 	 * merge mode: caller's opts (possibly from WITH-options) keeps its
@@ -396,6 +397,14 @@ ExtractManagedIdentity(Oid relid, LakehouseOptions *opts)
 	if (owned_snap)
 		PopActiveSnapshot();
 
+	if (inventory)
+	{
+		if (!found || !OidIsValid(serverid) || identity == NULL)
+			ereport(ERROR,
+					(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+					 errmsg("lakehouse inventory requires an attached managed table")));
+		lakehouse_inventory_check_server(serverid);
+	}
 	if (found && serverid != InvalidOid)
 	{
 		/*
@@ -426,7 +435,7 @@ ExtractManagedIdentity(Oid relid, LakehouseOptions *opts)
 				opts->s3_endpoint = defGetString(def);
 		}
 		{
-			UserMapping *um = GetUserMapping(lakehouse_effective_role(relid), serverid);
+			UserMapping *um = GetUserMapping(inventory ? GetUserId() : lakehouse_effective_role(relid), serverid);
 
 			foreach(lc, um->options)
 			{
@@ -572,7 +581,6 @@ static void finish_scan_origins(void);
 
 /* lakehouse GUCs (defined + registered in _PG_init, spec 15 P2) */
 extern int	lakehouse_write_mode;	/* enum: 1 = cow, 2 = staged */
-extern int	lakehouse_target_file_size;
 extern int	lakehouse_publish_max_lag;
 extern int	lakehouse_cache_max_bytes;
 
@@ -589,7 +597,7 @@ static void staged_capture_segment(LakehouseWriteEntry *entry);
 static void lakehouse_stage_truncate(Relation rel);
 static void lakehouse_repoint_published_base(Oid relid, Relation ledger, int64 from_base, int64 to_base);
 static void lakehouse_delete_unpublished_segments(LakehouseWriteEntry *entry, Relation rel);
-static int64 lakehouse_published_base(Relation rel);
+static int64 lakehouse_published_base(Relation rel, bool fresh);
 static bool lakehouse_remote_table_exists(LakehouseWriteEntry *entry);
 
 /*
@@ -610,6 +618,8 @@ typedef struct LakehouseTruncatePrepared
 	StringInfoData del;			/* deleted-file list JSON */
 } LakehouseTruncatePrepared;
 
+static void open_session(LakehouseWriteEntry *entry, TupleDesc tupdesc);
+
 static void
 lakehouse_truncate_prepare(LakehouseTruncatePrepared *prep,
 						   LakehouseWriteEntry *entry)
@@ -621,7 +631,9 @@ lakehouse_truncate_prepare(LakehouseTruncatePrepared *prep,
 	prep->expected_base = entry->truncate_base;
 	initStringInfo(&prep->del);
 
-	open_write_session(entry, entry->tupdesc);
+	/* No data files to encode. The relation may already be dropped. */
+	if (entry->ws == NULL)
+		open_session(entry, entry->tupdesc);
 
 	/*
 	 * Enumerate the base snapshot's live files.  cow: the scan resolves to
@@ -975,10 +987,13 @@ lakehouse_xact_callback(XactEvent event, void *arg)
 									errbuf[0] = '\0';
 									if (!pg_datalake_write_push(entry->ws, row.data,
 																errbuf, sizeof(errbuf)))
+									{
+										CHECK_FOR_INTERRUPTS();
 										ereport(ERROR,
 												(errcode(ERRCODE_DATA_EXCEPTION),
 												 errmsg("lakehouse: COW rewrite could not re-stage surviving row of %s: %s",
 														tf->path, errbuf)));
+									}
 									pfree(row.data);
 									survivors++;
 								}
@@ -1022,14 +1037,18 @@ lakehouse_xact_callback(XactEvent event, void *arg)
 													   entry->staged_isnull[(size_t) i * entry->natts + k]);
 						}
 						appendStringInfoChar(&row, ']');
+						lakehouse_row_to_utf8(&row);
 
 						errbuf[0] = '\0';
 						if (!pg_datalake_write_push(entry->ws, row.data,
 													errbuf, sizeof(errbuf)))
+						{
+							CHECK_FOR_INTERRUPTS();
 							ereport(ERROR,
 									(errcode(ERRCODE_DATA_EXCEPTION),
 									 errmsg("lakehouse: could not stage row: %s",
 											errbuf)));
+						}
 						pfree(row.data);
 					}
 
@@ -1068,11 +1087,15 @@ lakehouse_xact_callback(XactEvent event, void *arg)
 													   lakehouse_commit_retries,
 													   errbuf, sizeof(errbuf));
 					if (loc == NULL)
+					{
+						if (pg_datalake_write_last_commit_failure(entry->ws) == PgDatalakeCommitFailure_Flush)
+							CHECK_FOR_INTERRUPTS();
 						ereport(ERROR,
 								(errcode(lakehouse_commit_errcode(entry)),
 								 errmsg("lakehouse: managed commit failed for %s: %s",
 										get_rel_name(entry->relid) ? get_rel_name(entry->relid) : "?",
 										errbuf)));
+					}
 					pg_datalake_write_commit_result_free(loc);
 				}
 			}
@@ -1256,18 +1279,19 @@ typedef struct LakehouseRelOptions
 	/*
 	 * NUL-terminated slots in lakehouse_relopt_keys order, one slot per key
 	 * (empty slot = unset): "table\0endpoint\0warehouse\0s3_endpoint\0"
-	 * "write_mode\0auto_publish\0". Never persisted as this blob — rebuilt
-	 * from the pg_class.reloptions text[] at every relcache load, so a
-	 * shorter blob only exists inside a pre-1.30 binary.
+	 * "write_mode\0auto_publish\0" followed by writer options. Rebuilt from
+	 * the pg_class.reloptions text[] at every relcache load, so a shorter
+	 * blob only exists inside a pre-1.30 binary.
 	 */
 	char		blob[FLEXIBLE_ARRAY_MEMBER];
 } LakehouseRelOptions;
 
 static const char *lakehouse_relopt_keys[] = {
 	"table", "endpoint", "warehouse", "s3_endpoint", "write_mode",
-	"auto_publish",
+	"auto_publish", "target_file_size", "parquet_compression",
+	"parquet_row_group_size", "parquet_row_group_rows",
 };
-#define LAKEHOUSE_NUM_RELOPTS 6
+#define LAKEHOUSE_NUM_RELOPTS lengthof(lakehouse_relopt_keys)
 
 /*
  * credentials (token, s3_access_key, s3_secret_key) are deliberately NOT
@@ -1318,6 +1342,11 @@ lakehouse_relation_reloptions(Datum reloptions, bool validate)
 			{
 				if (strcmp(key, lakehouse_relopt_keys[k]) == 0)
 				{
+					if (validate && lakehouse_write_option(key, val, NULL) &&
+						values[k] != NULL)
+						ereport(ERROR,
+								(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+								 errmsg("duplicate lakehouse option \"%s\"", key)));
 					values[k] = val;
 					known = true;
 					break;
@@ -1328,7 +1357,9 @@ lakehouse_relation_reloptions(Datum reloptions, bool validate)
 						(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
 						 errmsg("lakehouse: unrecognized option \"%s\"", key),
 						 errhint("Known options: table, endpoint, warehouse, "
-								 "s3_endpoint, write_mode, auto_publish "
+								 "s3_endpoint, write_mode, auto_publish, "
+								 "target_file_size, parquet_compression, "
+								 "parquet_row_group_size, parquet_row_group_rows "
 								 "(credentials come from the attach row or "
 								 "secure settings, never table options).")));
 
@@ -1799,7 +1830,7 @@ get_write_entry(Relation rel)
 	}
 	if (bound)
 		write_mode = LAKEHOUSE_WRITE_MODE_STAGED;
-	else if (ExtractManagedIdentity(relid, &opts))
+	else if (ExtractManagedIdentity(relid, &opts, false))
 		have_identity = true;
 	if (!bound && !have_identity)
 		ereport(ERROR,
@@ -2696,7 +2727,7 @@ lakehouse_scan_begin_common(Relation rel, Snapshot snapshot, int nkeys,
 	{
 		bool		with_identity = decode_lakehouse_reloptions(rel, &scan->opts);
 		bool		attach_identity =
-			ExtractManagedIdentity(RelationGetRelid(rel), &scan->opts);
+			ExtractManagedIdentity(RelationGetRelid(rel), &scan->opts, false);
 
 		if (!with_identity && !attach_identity)
 		{
@@ -3393,8 +3424,8 @@ lakehouse_scan_getnextslot(TableScanDesc bscan, ScanDirection direction,
  * Open the FFI write session lazily (first insert or first tombstone):
  * validates identity/credentials early, fail-fast per doc 03 §5.
  */
-void
-open_write_session(LakehouseWriteEntry *entry, TupleDesc tupdesc)
+static void
+open_session(LakehouseWriteEntry *entry, TupleDesc tupdesc)
 {
 	char		errbuf[1024];
 
@@ -3402,8 +3433,7 @@ open_write_session(LakehouseWriteEntry *entry, TupleDesc tupdesc)
 		ereport(ERROR,
 				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
 				 errmsg("bound managed capture only supports staged inserts")));
-	if (entry->ws != NULL)
-		return;
+	Assert(entry->ws == NULL);
 	errbuf[0] = '\0';
 	entry->ws = pg_datalake_write_new(entry->opts.endpoint,
 									  entry->opts.warehouse
@@ -3421,15 +3451,41 @@ open_write_session(LakehouseWriteEntry *entry, TupleDesc tupdesc)
 				(errcode(ERRCODE_CONNECTION_EXCEPTION),
 				 errmsg("lakehouse: could not open write session: %s",
 						errbuf)));
-	if (!pg_datalake_write_set_target_file_size(
-												entry->ws,
-												(int64) lakehouse_target_file_size * 1024,
-												errbuf,
-												sizeof(errbuf)))
+}
+
+/* Rule 1 must work even when a later table policy prevents new writes. */
+void
+lakehouse_configure_writer(LakehouseWriteEntry *entry, bool publishing)
+{
+	char		errbuf[1024] = {0};
+	char	   *policy = lakehouse_write_policy_json(entry->relid, false, publishing);
+
+	if (!pg_datalake_write_set_policy(entry->ws, policy, lakehouse_read_interrupted, errbuf, sizeof(errbuf)))
+	{
+		/* A caught error must never leave an unconfigured session reusable. */
+		pg_datalake_write_free(entry->ws);
+		entry->ws = NULL;
 		ereport(ERROR,
-				(errcode(ERRCODE_IO_ERROR),
-				 errmsg("lakehouse: could not set target file size: %s",
-						errbuf)));
+				(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+				 errmsg("lakehouse: could not set writer policy: %s", errbuf)));
+	}
+	pfree(policy);
+}
+
+void
+open_write_session(LakehouseWriteEntry *entry, TupleDesc tupdesc)
+{
+	if (entry->ws != NULL)
+		return;
+	open_session(entry, tupdesc);
+	lakehouse_configure_writer(entry, false);
+}
+
+/* A publisher supplies an independent session for each attempt. */
+void
+open_publish_session(LakehouseWriteEntry *entry, TupleDesc tupdesc)
+{
+	open_session(entry, tupdesc);
 }
 
 /*
@@ -5461,6 +5517,20 @@ staged_capture_segment(LakehouseWriteEntry *entry)
 			first_col = false;
 		}
 		appendStringInfoChar(&row, ']');
+
+		if (!entry->bound_capture)
+			lakehouse_row_to_utf8(&row);
+
+		/*
+		 * A legacy member must be publishable after COMMIT. JSON bounds
+		 * variable-width content. Allow another 17 bytes per slot for the
+		 * widest fixed value and validity, even for dropped columns.
+		 */
+		if (!entry->bound_capture &&
+			row.len + 17 * tupdesc->natts > 128 * 1024 * 1024)
+			ereport(ERROR,
+					(errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED),
+					 errmsg("lakehouse: staged row exceeds 128 MiB writer admission limit")));
 		appendBinaryStringInfo(&payload, row.data, row.len);
 		pfree(row.data);
 		first_row = false;
@@ -5493,7 +5563,7 @@ staged_capture_segment(LakehouseWriteEntry *entry)
 		Datum		values[2];
 		char		nulls[3] = {' ', ' ', '\0'};
 
-		values[0] = staged_payload_bytes(&payload);
+		values[0] = PointerGetDatum(cstring_to_text_with_len(payload.data, payload.len));
 		values[1] = Int32GetDatum((int32) entry->staged_rows);
 		ret = SPI_execute_with_args(psprintf("INSERT INTO"
 											 " lakehouse.lakehouse_delta_segments"
@@ -5619,7 +5689,7 @@ lakehouse_delete_unpublished_segments(LakehouseWriteEntry *entry, Relation rel)
  * largest published snapshot id).  0 = nothing published.
  */
 static int64
-lakehouse_published_base(Relation rel)
+lakehouse_published_base(Relation rel, bool fresh)
 {
 	Oid			save_userid;
 	int			save_sec_context;
@@ -5628,6 +5698,7 @@ lakehouse_published_base(Relation rel)
 	volatile int ret_v = -1;
 	SPIPlanPtr	plan;
 	StringInfoData sql;
+	int			guc_level;
 
 	base = lakehouse_managed_base_pointer(RelationGetRelid(rel), &present);
 	if (present && base > 0)
@@ -5645,16 +5716,18 @@ lakehouse_published_base(Relation rel)
 	 * datum must be read while SPI is still connected — the tuple table is
 	 * gone after SPI_finish.
 	 */
+	guc_level = NewGUCNestLevel();
 	GetUserIdAndSecContext(&save_userid, &save_sec_context);
 	SetUserIdAndSecContext(capture_table_owner("lakehouse_delta_segments", false),
 						   save_sec_context | SECURITY_LOCAL_USERID_CHANGE |
 						   SECURITY_RESTRICTED_OPERATION);
 	PG_TRY();
 	{
-		Snapshot	snap = GetLatestSnapshot();
+		Snapshot	snap = fresh ? GetLatestSnapshot() : GetActiveSnapshot();
 
+		RestrictSearchPath();
 		SPI_connect();
-		/* Same fresh-snapshot discipline as lakehouse_ledger_exec. */
+		/* TRUNCATE uses a fresh ledger. Inventory uses statement visibility. */
 		plan = SPI_prepare(sql.data, 0, NULL);
 		if (plan == NULL)
 			ereport(ERROR,
@@ -5676,6 +5749,7 @@ lakehouse_published_base(Relation rel)
 	PG_FINALLY();
 	{
 		SetUserIdAndSecContext(save_userid, save_sec_context);
+		AtEOXact_GUC(false, guc_level);
 	}
 	PG_END_TRY();
 	pfree(sql.data);
@@ -6027,7 +6101,7 @@ lakehouse_stage_truncate(Relation rel)
 	 * waited for the table lock.
 	 */
 	lakehouse_delete_unpublished_segments(entry, rel);
-	entry->truncate_base = lakehouse_published_base(rel);
+	entry->truncate_base = lakehouse_published_base(rel, true);
 
 	/*
 	 * Even with nothing to overwrite, the intent is recorded: it makes the
@@ -6111,7 +6185,7 @@ lakehouse_same_transaction_truncate(Relation rel)
 	 * there is no published base AND the catalog says the table does not
 	 * exist; an unreachable catalog is loud, as everywhere else.
 	 */
-	entry->truncate_base = lakehouse_published_base(rel);
+	entry->truncate_base = lakehouse_published_base(rel, true);
 	entry->truncate_pending = true;
 	entry->truncate_subid = GetCurrentSubTransactionId();
 }
@@ -6959,13 +7033,12 @@ lakehouse_subxact_callback(SubXactEvent event, SubTransactionId mySubid,
 int			lakehouse_write_mode = 1;	/* enum: 1 = cow, 2 = staged */
 
 /*
- * kB size-knob bounds (spec 15 P2): min 32MB, max 4GB; defaults 128MB
- * (target_file_size) / 256MB (cache)
+ * Cache size bounds in kB (spec 15 P2). The shared writer settings are
+ * registered by lakehouse_writer_guc_init in both packages.
  */
 #define LAKEHOUSE_MIN_SIZE_KB (32 * 1024)
 #define LAKEHOUSE_MAX_SIZE_KB (4 * 1024 * 1024)
 
-int			lakehouse_target_file_size = 128 * 1024;	/* kB; SHOWs as 128MB */
 int			lakehouse_publish_max_lag = 30; /* s */
 int			lakehouse_cache_max_bytes = 256 * 1024; /* kB; SHOWs as 256MB */
 bool		lakehouse_publisher_enabled = true;
@@ -6995,15 +7068,7 @@ _PG_init(void)
 							 NULL, &experimental_v3_delete, false, PGC_SUSET, 0,
 							 NULL, NULL, NULL);
 
-	DefineCustomIntVariable("lakehouse.target_file_size",
-							"Target size of one written data file; the writer rolls files at this threshold.",
-							NULL,
-							&lakehouse_target_file_size,
-							128 * 1024, LAKEHOUSE_MIN_SIZE_KB,
-							LAKEHOUSE_MAX_SIZE_KB,
-							PGC_USERSET,
-							GUC_UNIT_KB,
-							NULL, NULL, NULL);
+	lakehouse_writer_guc_init();
 
 	DefineCustomIntVariable("lakehouse.publish_max_lag",
 							"Maximum age of unpublished staged deltas before the publisher must flush (spec 15 G5).",
@@ -7259,4 +7324,26 @@ Datum
 lakehouse_tableam_handler(PG_FUNCTION_ARGS)
 {
 	PG_RETURN_POINTER(&lakehouse_tableam_methods);
+}
+
+/* Inventory names a regclass, independently of view RTEs in this statement. */
+void
+lakehouse_inventory_managed_options(Relation rel, LakehouseOptions *opts)
+{
+	if (lakehouse_rel_is_capture_bound(RelationGetRelid(rel)))
+		ereport(ERROR,
+				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+				 errmsg("lakehouse inventory does not support capture-bound tables")));
+	decode_lakehouse_reloptions(rel, opts);
+	if (opts->table || opts->endpoint || opts->warehouse || opts->s3_endpoint)
+		ereport(ERROR,
+				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+				 errmsg("lakehouse inventory requires a server attachment without inline overrides")));
+	ExtractManagedIdentity(RelationGetRelid(rel), opts, true);
+}
+
+int64
+lakehouse_inventory_staged_base(Relation rel)
+{
+	return lakehouse_published_base(rel, false);
 }

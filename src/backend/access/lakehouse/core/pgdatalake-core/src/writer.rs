@@ -8,6 +8,8 @@
 //! forms (dates, times, decimals, uuids) are the same ones the reader
 //! produces — round-trip stability by construction.
 
+pub(crate) mod emission;
+
 use crate::catalog::metadata::IcebergType;
 use crate::parquet::CellValue;
 use crate::storage::{StorageError, StorageIo};
@@ -595,12 +597,9 @@ impl BatchWriter {
         Ok(())
     }
 
-    /// Drain accumulated rows into one parquet byte buffer.
-    /// `flush_bytes` + per-column manifest stats (M3-R2): value/null
-    /// counts and spec-serialized bounds from the finished arrays;
-    /// `column_sizes` from the parquet footer (compressed bytes per
-    /// column chunk, summed over row groups).
-    pub fn flush_bytes_with_stats(&mut self) -> Result<(Vec<u8>, ColumnStats), StorageError> {
+    fn take_batch(
+        &mut self,
+    ) -> Result<(arrow::record_batch::RecordBatch, ColumnStats), StorageError> {
         let mut fields = Vec::with_capacity(self.columns.len());
         for c in &self.columns {
             let mut f = Field::new(&c.name, arrow_type(&c.ty)?, true);
@@ -648,6 +647,17 @@ impl BatchWriter {
             }
         }
 
+        Ok((batch, stats))
+    }
+
+    /// Drain accumulated rows into one parquet byte buffer.
+    /// `flush_bytes` + per-column manifest stats (M3-R2): value/null
+    /// counts and spec-serialized bounds from the finished arrays;
+    /// `column_sizes` from the parquet footer (compressed bytes per
+    /// column chunk, summed over row groups).
+    pub fn flush_bytes_with_stats(&mut self) -> Result<(Vec<u8>, ColumnStats), StorageError> {
+        let (batch, mut stats) = self.take_batch()?;
+        let schema = batch.schema();
         let mut out = Vec::with_capacity(64 * 1024);
         {
             use parquet::arrow::ArrowWriter;

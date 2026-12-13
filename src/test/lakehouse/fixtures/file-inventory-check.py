@@ -1,0 +1,234 @@
+#!/usr/bin/env python3
+"""Run with PG* pointing at a disposable cluster, using a loopback catalog and S3."""
+import json
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+import subprocess
+from tempfile import TemporaryDirectory
+from threading import Thread
+from urllib.parse import urlsplit
+from uuid import uuid4
+
+from embedded_reader_fixture import MANIFEST_LIST_SCHEMA, MANIFEST_SCHEMA, write_avro
+
+ROOT = "s3://warehouse/inventory"
+UUID = "98961aa2-d093-4f4a-810a-598a906471dc"
+TARGET = 32 * 1024**2
+QUARTER = TARGET // 4
+HUGE = 2**62
+DATABASE = "inventory_" + uuid4().hex
+
+
+def objects_for(root):
+    """The files deliberately exist only in manifests. A file read must fail."""
+    schema = {"type": "struct", "schema-id": 0,
+              "fields": [{"id": 1, "name": "id", "type": "long", "required": False}]}
+    metadata = {"format-version": 2, "table-uuid": UUID, "location": ROOT,
+                "schemas": [schema], "current-schema-id": 0, "last-sequence-number": 5,
+                "partition-specs": [{"spec-id": 0, "fields": []}], "default-spec-id": 0,
+                "properties": {"write.target-file-size-bytes": str(TARGET),
+                               "write.parquet.compression-codec": "gzip"},
+                "current-snapshot-id": 3, "snapshots": []}
+    for pin, sizes in [(1, []), (2, [1]), (3, [QUARTER - 1, 2, QUARTER, HUGE, HUGE, 3]),
+                       (4, [1]), (5, [1])]:
+        manifests = []
+        for content in ([0, 1] if pin in (3, 5) else [0] if sizes else []):
+            entries = []
+            for i, size in enumerate([17] if content else sizes):
+                path = f"{ROOT}/data/{pin}-{content}-{i}.parquet"
+                if pin == 4 or (pin == 5 and content):
+                    path += "?signature=private"
+                entries.append({"status": 1, "snapshot_id": pin, "sequence_number": pin,
+                                "file_sequence_number": pin,
+                                "data_file": {"content": content, "file_path": path,
+                                              "file_format": "PARQUET", "partition": {},
+                                              "record_count": 10 + i, "file_size_in_bytes": size,
+                                              "equality_ids": None}})
+            deleted = int(pin == 3 and not content)
+            if deleted:
+                entries.append({**entries[0], "status": 2, "data_file": {
+                    **entries[0]["data_file"], "file_path": f"{ROOT}/data/gone.parquet"}})
+            name = f"manifest-{pin}-{content}.avro"
+            write_avro(root / name, MANIFEST_SCHEMA,
+                       {"format-version": "2", "schema": json.dumps(schema),
+                        "partition-spec": "[]", "partition-spec-id": "0",
+                        "content": "deletes" if content else "data"}, entries)
+            manifests.append({"manifest_path": f"{ROOT}/{name}",
+                              "manifest_length": (root / name).stat().st_size,
+                              "partition_spec_id": 0, "content": content, "sequence_number": pin,
+                              "min_sequence_number": pin, "added_snapshot_id": pin,
+                              "added_files_count": len(entries) - deleted,
+                              "existing_files_count": 0, "deleted_files_count": deleted,
+                              "added_rows_count": sum(e["data_file"]["record_count"]
+                                                      for e in entries if e["status"] == 1),
+                              "existing_rows_count": 0, "deleted_rows_count": deleted * 10})
+        name = f"snap-{pin}.avro"
+        write_avro(root / name, MANIFEST_LIST_SCHEMA, {"format-version": "2"}, manifests)
+        metadata["snapshots"].append({"snapshot-id": pin, "sequence-number": pin,
+                                      "timestamp-ms": 1600000000000 + pin, "schema-id": 0,
+                                      "manifest-list": f"{ROOT}/{name}", "summary": {"operation": "append"}})
+    objects = {f"/warehouse/inventory/{p.name}": p.read_bytes() for p in root.iterdir()}
+    objects["/warehouse/inventory/metadata.json"] = json.dumps(metadata).encode()
+    objects["/v1/config"] = b'{"defaults": {}, "overrides": {}}'
+    objects["/v1/namespaces/demo/tables/t"] = json.dumps({
+        "metadata-location": f"{ROOT}/metadata.json", "metadata": metadata}).encode()
+    return objects
+
+
+def query(sql, error=None, db=DATABASE):
+    sql = sql.replace("inv_owner", DATABASE + "_owner").replace("inv_reader", DATABASE + "_reader")
+    result = subprocess.run(["psql", "-XqAt", "-d", db, "-v", "ON_ERROR_STOP=1", "-v", "VERBOSITY=verbose"],
+                            input=sql, capture_output=True, text=True, timeout=20)
+    if error:
+        assert result.returncode and error in result.stderr, (sql, result)
+        assert "signature=private" not in result.stderr
+    else:
+        assert result.returncode == 0, (sql, result.stderr)
+    return result.stdout.strip()
+
+
+def check(url, requests):
+    default = query("SELECT default_version FROM pg_available_extensions WHERE name='lakehouse'")
+    fork = not default.endswith("-fdw")
+    prior, version = ("1.43", "1.44") if fork else ("1.1-fdw", "1.2-fdw")
+    assert query("CREATE EXTENSION lakehouse; SELECT extversion FROM pg_extension "
+                 "WHERE extname='lakehouse'") == version
+    query(f"DROP EXTENSION lakehouse; CREATE EXTENSION lakehouse VERSION '{prior}'; "
+          "ALTER EXTENSION lakehouse UPDATE;")
+    query(f"""
+        CREATE ROLE inv_owner;
+        CREATE ROLE inv_reader;
+        CREATE SERVER inv FOREIGN DATA WRAPPER lakehouse_fdw
+            OPTIONS (endpoint '{url}', warehouse 'test', s3_endpoint '{url}');
+        CREATE USER MAPPING FOR CURRENT_USER SERVER inv OPTIONS (token 'different');
+        CREATE USER MAPPING FOR PUBLIC SERVER inv OPTIONS (token 'different');
+        GRANT USAGE ON SCHEMA lakehouse TO inv_owner, inv_reader;
+        GRANT USAGE ON FOREIGN SERVER inv TO inv_owner, inv_reader;
+        CREATE FOREIGN TABLE inv_fact(id bigint) SERVER inv OPTIONS (table 'demo.t');
+        ALTER FOREIGN TABLE inv_fact OWNER TO inv_owner;
+        GRANT SELECT ON inv_fact TO inv_reader;
+    """)
+    files = "SELECT * FROM lakehouse.data_files('inv_fact') ORDER BY file_path"
+    health = "SELECT * FROM lakehouse.table_health('inv_fact')"
+    owner = "SET ROLE inv_owner; "
+    for stmt in [files, health]:
+        query(owner + stmt, "42501")
+    query("GRANT EXECUTE ON FUNCTION lakehouse.table_health(regclass,bigint), "
+          "lakehouse.data_files(regclass,bigint) TO inv_owner,inv_reader;")
+    for stmt in [files, health]:
+        query("SET ROLE inv_reader; " + stmt, "42501")
+        query(owner + stmt, "42704")
+    query("""CREATE USER MAPPING FOR inv_owner SERVER inv OPTIONS
+          (token 'owner', s3_access_key 'fixture', s3_secret_key 'fixture');
+          REVOKE USAGE ON FOREIGN SERVER inv FROM inv_owner;""")
+    query(owner + files, "42501")
+    query("GRANT USAGE ON FOREIGN SERVER inv TO inv_owner;")
+    assert not requests, requests
+    expected = [f"3|{ROOT}/data/3-0-{i}.parquet|{10+i}|{size}"
+                for i, size in enumerate([QUARTER - 1, 2, QUARTER, HUGE, HUGE, 3])]
+    assert query(owner + files).splitlines() == expected
+    assert requests.count(("GET", "/v1/namespaces/demo/tables/t")) == 1
+    query(owner + """SET plan_cache_mode = force_generic_plan;
+        PREPARE inv_plan AS SELECT count(*) FROM lakehouse.data_files('inv_fact');
+        EXECUTE inv_plan;
+        RESET ROLE;
+        SET ROLE inv_reader;
+        EXECUTE inv_plan;""", "42501")
+    assert query(owner + health).rstrip("0") == f"3|{TARGET}|6|{2 * HUGE + 2 * QUARTER + 4}|3|0.5"
+    assert query(owner + "SELECT * FROM lakehouse.table_health('inv_fact',1)") == f"1|{TARGET}|0|0|0|"
+    query(owner + "SELECT * FROM lakehouse.data_files('inv_fact',99)", "22023")
+    for pin in (4, 5):
+        query(owner + f"SELECT * FROM lakehouse.data_files('inv_fact',{pin})", "42501")
+    query("ALTER FOREIGN TABLE inv_fact OPTIONS (ADD target_file_size '64MB');")
+    assert query(owner + health).split("|")[1::3] == [str(2 * TARGET), "4"]
+    query("ALTER FOREIGN TABLE inv_fact OPTIONS (ADD snapshot_id '2');")
+    assert query(owner + files) == f"2|{ROOT}/data/2-0-0.parquet|10|1"
+    query(owner + "SELECT * FROM lakehouse.data_files('inv_fact',3)", "22023")
+    query("SELECT * FROM lakehouse.data_files('pg_class')", "42809")
+    query(f"""
+        CREATE SERVER inv_bound FOREIGN DATA WRAPPER lakehouse_fdw
+            OPTIONS (endpoint '{url}', warehouse 'test', s3_endpoint '{url}',
+                     expected_table_uuid '{UUID}', storage_root '{ROOT}',
+                     catalog_prefix '', s3_region 'us-east-1');
+        CREATE USER MAPPING FOR inv_owner SERVER inv_bound OPTIONS
+            (token 'owner', s3_access_key 'fixture', s3_secret_key 'fixture');
+        GRANT USAGE ON FOREIGN SERVER inv_bound TO inv_owner;
+        CREATE FOREIGN TABLE inv_pin(id bigint) SERVER inv_bound
+            OPTIONS (table 'demo.t', snapshot_id '2');
+        ALTER FOREIGN TABLE inv_pin OWNER TO inv_owner;
+    """)
+    assert query(owner + files.replace("inv_fact", "inv_pin")) == f"2|{ROOT}/data/2-0-0.parquet|10|1"
+    query(owner + "SELECT * FROM lakehouse.data_files('inv_pin',3)", "22023")
+    query("ALTER SERVER inv_bound OPTIONS (SET expected_table_uuid '98961aa2-d093-4f4a-810a-598a906471dd')")
+    query(owner + files.replace("inv_fact", "inv_pin"), "55000")
+    if fork:
+        query("""CREATE TABLE inv_staged(id bigint) USING lakehouse WITH (write_mode='staged');
+                 SELECT lakehouse.attach_table('inv_staged','demo.t','inv');
+                 ALTER TABLE inv_staged OWNER TO inv_owner;
+                 UPDATE lakehouse.managed_tables SET base_snapshot_id=2
+                   WHERE relid='inv_staged'::regclass;""")
+        assert query(owner + files.replace("inv_fact", "inv_staged")) == f"2|{ROOT}/data/2-0-0.parquet|10|1"
+        query(owner + "SELECT * FROM lakehouse.data_files('inv_staged',3)", "22023")
+        query("""CREATE TABLE inv_cow(id bigint) USING lakehouse WITH (write_mode='cow');
+                 SELECT lakehouse.attach_table('inv_cow','demo.t','inv');
+                 ALTER TABLE inv_cow OWNER TO inv_owner;""")
+        assert query(owner + files.replace("inv_fact", "inv_cow")).splitlines() == expected
+        query("ALTER TABLE inv_staged ENABLE ROW LEVEL SECURITY;")
+        query(owner + files.replace("inv_fact", "inv_staged"), "42501")
+    assert requests and all(method == "GET" and "/data/" not in path for method, path in requests), requests
+    print(f"PASS {version} owner, mapping, snapshot, health, manifest-only requests ({len(requests)})")
+
+
+def main():
+    requests = []
+    with TemporaryDirectory() as tmp:
+        objects = objects_for(Path(tmp))
+
+    class Origin(BaseHTTPRequestHandler):
+        def respond(self):
+            path = urlsplit(self.path).path
+            requests.append((self.command, path))
+            if path.startswith("/v1/") and self.headers.get("Authorization") != "Bearer owner":
+                self.send_error(403)
+                return
+            if path not in objects:
+                self.send_error(404)
+                return
+            data = objects[path]
+            if self.headers.get("Range"):
+                start, end = self.headers["Range"].removeprefix("bytes=").split("-")
+                start, end = int(start), min(len(data), int(end) + 1 if end else len(data))
+                self.send_response(206)
+                self.send_header("Content-Range", f"bytes {start}-{end - 1}/{len(data)}")
+                data = data[start:end]
+            else:
+                self.send_response(200)
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+
+        do_GET = do_HEAD = respond
+
+        def log_message(self, *args):
+            pass
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), Origin) as server:
+        thread = Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            query(f"CREATE DATABASE {DATABASE}", db="postgres")
+            try:
+                check(f"http://127.0.0.1:{server.server_port}", requests)
+            finally:
+                query(f"DROP DATABASE {DATABASE}", db="postgres")
+                query("DROP ROLE IF EXISTS inv_owner, inv_reader", db="postgres")
+        except Exception:
+            print(requests)
+            raise
+        finally:
+            server.shutdown()
+            thread.join()
+
+
+if __name__ == "__main__":
+    main()

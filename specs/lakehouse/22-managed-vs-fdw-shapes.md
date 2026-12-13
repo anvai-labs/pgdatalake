@@ -1,5 +1,13 @@
 # 22. Managed Cut (TableAM) vs. FDW (`lakehouse_fdw`) Shapes & Best-Practice Alignment
 
+**2026-12-13 · Shared emission.** [05d](modules/05d-parquet-emission.md)
+owns physical output for legacy managed publication, managed COW and
+opt-in direct foreign writes. Publication owns the ledger, COW owns source
+identity, and the FDW owns role selection and savepoints. Bound reads and
+historical pins confer no maintenance privileges. Certified publication
+keeps its separate proof and file contract. See [08](08-maintenance.md).
+
+
 ## Purpose
 
 `pgdatalake` exposes two PostgreSQL SQL faces over one format-generic Rust/Iceberg core (`src/backend/access/lakehouse/core`):

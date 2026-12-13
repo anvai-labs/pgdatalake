@@ -12,6 +12,9 @@ use crate::catalog::metadata::TableMetadata;
 use crate::parquet::{GroupReadPolicy, ReadWindowGrowth};
 use crate::read_profile::{measure, Timer};
 
+mod immutable;
+#[cfg(test)]
+mod immutable_tests;
 #[cfg(target_os = "linux")]
 pub(crate) mod local_file;
 mod request_meter;
@@ -204,17 +207,18 @@ fn local_stores_allowed() -> bool {
 
 /// Construct the local object store with an explicit opt-in decision —
 /// used by the generic path-based storage opener.
-fn open_local_store(root: &str, allowed: bool) -> Result<Box<dyn ObjectStore>, StorageError> {
+fn open_local_store(
+    root: &str,
+    allowed: bool,
+) -> Result<object_store::local::LocalFileSystem, StorageError> {
     if !allowed {
         return Err(StorageError::Config(format!(
             "file:// object store refused: local paths from catalogs/manifests \
              require explicit opt-in (path: {root})"
         )));
     }
-    Ok(Box::new(
-        object_store::local::LocalFileSystem::new_with_prefix(root)
-            .map_err(|e| StorageError::Config(e.to_string()))?,
-    ))
+    object_store::local::LocalFileSystem::new_with_prefix(root)
+        .map_err(|e| StorageError::Config(e.to_string()))
 }
 
 /// Fixture opt-in (13-review #6): test code ONLY — cfg(test), monotonic
@@ -359,6 +363,7 @@ pub struct StorageIo {
     /// Present for a remote handle: its last clone drops its cache entries.
     pub(crate) scope_guard: Option<std::sync::Arc<crate::cache::ScopeGuard>>,
     store: std::sync::Arc<dyn ObjectStore>,
+    file_sink: Option<std::sync::Arc<immutable::FileSink>>,
     read_interrupt: Option<ReadInterrupt>,
     pub(crate) read_coalescing: bool,
     pub(crate) continued_file: bool,
@@ -532,8 +537,13 @@ impl StorageIo {
         reuse_transport: bool,
         meter: Option<&S3RequestMeter>,
     ) -> Result<Self, StorageError> {
+        let mut file_sink = None;
         let store: Box<dyn ObjectStore> = match loc {
-            Location::Local { root } => open_local_store(root, local_stores_allowed())?,
+            Location::Local { root } => {
+                let local = open_local_store(root, local_stores_allowed())?;
+                file_sink = Some(immutable::FileSink::Local(local.clone()));
+                Box::new(local)
+            }
             Location::S3 { bucket, .. } => {
                 let opts = s3.ok_or_else(|| {
                     StorageError::Config("s3 location requires S3Options".to_string())
@@ -572,7 +582,15 @@ impl StorageIo {
                 } else if scoped {
                     b = b.with_http_connector(ScopedS3Connector(meter.cloned()));
                 }
-                Box::new(b.build().map_err(|e| StorageError::Config(e.to_string()))?)
+                let s3 = b.build().map_err(|e| StorageError::Config(e.to_string()))?;
+                if !scoped {
+                    file_sink = Some(immutable::FileSink::s3(
+                        s3.credentials().clone(),
+                        bucket,
+                        opts,
+                    ));
+                }
+                Box::new(s3)
             }
             // https(s) metadata locations are rare (signed URLs); wire-up
             // lands with remote-profile slices
@@ -611,7 +629,9 @@ impl StorageIo {
                 scope_id.clone().into(),
             ))),
         };
-        Ok(Self::from_store(store, &scope_id, authority, scope_guard))
+        let mut io = Self::from_store(store, &scope_id, authority, scope_guard);
+        io.file_sink = file_sink.map(std::sync::Arc::new);
+        Ok(io)
     }
 
     fn from_store(
@@ -624,6 +644,7 @@ impl StorageIo {
             scope_id: scope.into(),
             scope_guard,
             store: std::sync::Arc::from(store),
+            file_sink: None,
             read_interrupt: None,
             group_read_policy: GroupReadPolicy::default(),
             read_coalescing: false,
@@ -1214,7 +1235,8 @@ mod tests {
         let io = StorageIo {
             scope_id: std::sync::Arc::from("test-origin".to_string()),
             scope_guard: None,
-            store: store.into(),
+            store: std::sync::Arc::new(store),
+            file_sink: None,
             read_interrupt: None,
             group_read_policy: GroupReadPolicy::default(),
             read_coalescing: false,

@@ -60,6 +60,7 @@ impl S3ClientOptions {
 /// open time (doc 07 §2: requirements come from THIS base; conflict =>
 /// retry re-pins).
 pub struct TableWriteState {
+    pub properties: std::collections::BTreeMap<String, String>,
     pub table_uuid: uuid::Uuid,
     pub base_snapshot_id: Option<i64>,
     pub last_sequence_number: Option<i64>,
@@ -222,6 +223,7 @@ impl CatalogClient {
         }
         let base_manifest_list = md.current_snapshot().map(|snap| snap.manifest_list.clone());
         Ok(TableWriteState {
+            properties: md.properties.clone(),
             table_uuid: md.table_uuid,
             base_snapshot_id: md.current_snapshot_id,
             last_sequence_number: md.last_sequence_number,
@@ -864,7 +866,7 @@ impl CatalogClient {
 
     /// The table as this statement observed it: from the scope when an
     /// earlier scan left it there, else from a walk that leaves it there.
-    fn observe(
+    pub(crate) fn observe(
         &self,
         namespace: &[&str],
         table: &str,
@@ -1012,6 +1014,7 @@ mod tests {
         );
         metadata.snapshots.push(base.clone());
         let mut st = TableWriteState {
+            properties: std::collections::BTreeMap::new(),
             table_uuid: metadata.table_uuid,
             base_snapshot_id: Some(100),
             last_sequence_number: Some(1),

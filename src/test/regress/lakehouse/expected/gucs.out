@@ -422,3 +422,84 @@ SHOW lakehouse.nestloop_guard;
  on
 (1 row)
 
+-- Writer layout belongs to the table, independent of its write authority.
+DO $$
+BEGIN
+    IF current_setting('lakehouse.target_file_size') <> '128MB'
+       OR current_setting('lakehouse.parquet_row_group_size') <> '32MB'
+       OR current_setting('lakehouse.parquet_row_group_rows') <> '262144'
+       OR current_setting('lakehouse.parquet_compression') <> 'zstd' THEN
+        RAISE EXCEPTION 'unexpected writer defaults';
+    END IF;
+END $$;
+SET lakehouse.parquet_compression = 'snappy';
+SET lakehouse.parquet_row_group_size = '128MB';
+SET lakehouse.parquet_row_group_rows = 1048576;
+RESET lakehouse.parquet_compression;
+RESET lakehouse.parquet_row_group_size;
+RESET lakehouse.parquet_row_group_rows;
+CREATE SERVER writer_srv FOREIGN DATA WRAPPER lakehouse_fdw;
+CREATE FOREIGN TABLE writer_ft (n bigint) SERVER writer_srv
+    OPTIONS (table 'ns.ft', target_file_size '4GB', parquet_row_group_size '1kB',
+             parquet_row_group_rows '1', parquet_compression 'uncompressed');
+ALTER FOREIGN TABLE writer_ft OPTIONS (SET parquet_compression 'snappy');
+DO $$
+BEGIN
+    IF NOT (SELECT ftoptions @> ARRAY['target_file_size=4GB', 'parquet_row_group_size=1kB',
+                                      'parquet_row_group_rows=1', 'parquet_compression=snappy']
+            FROM pg_foreign_table WHERE ftrelid = 'writer_ft'::regclass) THEN
+        RAISE EXCEPTION 'foreign layout missing';
+    END IF;
+    BEGIN
+        ALTER SERVER writer_srv OPTIONS (ADD target_file_size '128MB');
+        RAISE EXCEPTION 'server supplied a table layout';
+    EXCEPTION WHEN SQLSTATE 'HV00D' THEN NULL;
+    END;
+    BEGIN
+        ALTER FOREIGN TABLE writer_ft OPTIONS (SET parquet_compression 'gzip');
+        RAISE EXCEPTION 'invalid codec accepted';
+    EXCEPTION WHEN invalid_parameter_value THEN NULL;
+    END;
+    BEGIN
+        ALTER FOREIGN TABLE writer_ft OPTIONS (SET target_file_size '4294967297');
+        RAISE EXCEPTION 'overlarge target accepted';
+    EXCEPTION WHEN invalid_parameter_value THEN NULL;
+    END;
+END $$;
+CREATE TABLE writer_mt (n bigint) USING lakehouse
+    WITH (write_mode = staged, target_file_size = '32MB', parquet_row_group_size = '1024',
+          parquet_row_group_rows = 1, parquet_compression = zstd);
+ALTER TABLE writer_mt SET (target_file_size = '4294967296');
+ALTER TABLE writer_mt RESET (parquet_compression);
+DO $$
+BEGIN
+    IF NOT (SELECT reloptions @> ARRAY['target_file_size=4294967296', 'parquet_row_group_size=1024',
+                                       'parquet_row_group_rows=1', 'write_mode=staged']
+            AND NOT reloptions && ARRAY['parquet_compression=zstd']
+            FROM pg_class WHERE oid = 'writer_mt'::regclass) THEN
+        RAISE EXCEPTION 'managed layout missing';
+    END IF;
+    BEGIN
+        ALTER TABLE writer_mt SET (target_file_size = '32MB', target_file_size = '64MB');
+        RAISE EXCEPTION 'duplicate target accepted';
+    EXCEPTION WHEN invalid_parameter_value THEN NULL;
+    END;
+    BEGIN
+        ALTER TABLE writer_mt SET (target_file_size = '-32MB');
+        RAISE EXCEPTION 'negative target accepted';
+    EXCEPTION WHEN invalid_parameter_value THEN NULL;
+    END;
+    BEGIN
+        ALTER TABLE writer_mt SET (parquet_row_group_size = '1023');
+        RAISE EXCEPTION 'undersized group accepted';
+    EXCEPTION WHEN invalid_parameter_value THEN NULL;
+    END;
+    BEGIN
+        ALTER TABLE writer_mt SET (parquet_row_group_rows = 1048577);
+        RAISE EXCEPTION 'excess row limit accepted';
+    EXCEPTION WHEN invalid_parameter_value THEN NULL;
+    END;
+END $$;
+DROP TABLE writer_mt;
+DROP FOREIGN TABLE writer_ft;
+DROP SERVER writer_srv;

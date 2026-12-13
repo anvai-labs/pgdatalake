@@ -6,6 +6,7 @@ join_bound.c
 reader_admission.c
 batch_fill.c
 lakehouse_sql.c
+file_inventory.c
 fdw_analyze.c
 agg_pullup.c
 q4_pivot.c

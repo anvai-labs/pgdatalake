@@ -116,7 +116,7 @@ install_data(
    'lakehouse--1.36--1.37.sql', 'lakehouse--1.37--1.38.sql',
    'lakehouse--1.38--1.39.sql', 'lakehouse--1.39--1.40.sql',
    'lakehouse--1.40--1.41.sql', 'lakehouse--1.41--1.42.sql',
-   'lakehouse--1.42--1.43.sql'],
+   'lakehouse--1.42--1.43.sql', 'lakehouse--1.43--1.44.sql'],
   install_dir: dir_data_extension,
 )
 
@@ -129,7 +129,7 @@ tests += {
   'sd': meson.project_source_root() / 'src/test/regress/lakehouse',
   'bd': meson.current_build_dir(),
   'regress': {
-    'sql': ['version', 'scan_files', 'fdw', 'fdw_auth', 'fdw_writes', 'time_travel', 'tableam', 'gucs', 'telemetry_policy', 'delta_table', 'staged_insert', 'count_elision', 'publisher', 'managed_fdw_parity', 'managed_identity', 'managed_count_grantee', 'managed_ddl', 'managed_adopt_base', 'managed_reattach', 'request_stats'],
+    'sql': ['version', 'scan_files', 'file_inventory', 'fdw', 'fdw_auth', 'fdw_writes', 'time_travel', 'tableam', 'gucs', 'telemetry_policy', 'delta_table', 'staged_insert', 'count_elision', 'publisher', 'managed_fdw_parity', 'managed_identity', 'managed_count_grantee', 'managed_ddl', 'managed_adopt_base', 'managed_reattach', 'request_stats'],
     'test_kwargs': {'timeout': 120},
     'deps': [lakehouse],
   },
