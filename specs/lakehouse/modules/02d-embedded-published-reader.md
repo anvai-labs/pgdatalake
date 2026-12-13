@@ -722,6 +722,12 @@ empty result is possible only after the usual binding and grant checks.
    storage authority and live direct grant. Check the transport projection.
    Load delete membership for the complete admitted snapshot. Never use a
    hint to skip a grant check or make an unadmitted snapshot readable.
+   Recorded workers can supply the enrolled Arrow projection through
+   `RunReadOptions::with_expected_schema`. Compare the entire schema,
+   including order, names, nullability, types and metadata, against the
+   admitted transport schema before opening any data tasks. A mismatch
+   fails the binding even if every group is excluded. The host must still
+   establish the enrollment and the SQL meaning of its restriction.
 2. Resolve each ID against the selected schema and transport fields. Admit
    only signed Iceberg int and long columns and in-range integer constants.
    Supported comparisons are equality and the four ordered comparisons.

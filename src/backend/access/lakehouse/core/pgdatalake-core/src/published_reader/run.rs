@@ -26,6 +26,16 @@ pub struct RunReadLimits {
 pub struct RunReadOptions {
     limits: RunReadLimits,
     hints: Vec<super::IntegerPredicate>,
+    expected_schema: Option<super::SchemaRef>,
+}
+
+impl RunReadOptions {
+    /// Require the verified host projection even when pruning yields no batches.
+    #[must_use]
+    pub fn with_expected_schema(mut self, schema: super::SchemaRef) -> Self {
+        self.expected_schema = Some(schema);
+        self
+    }
 }
 
 impl RunReadLimits {
@@ -36,6 +46,7 @@ impl RunReadLimits {
         RunReadOptions {
             limits: self,
             hints,
+            expected_schema: None,
         }
     }
 }
@@ -103,7 +114,11 @@ pub(super) fn open_recorded<'a>(
     ) -> Result<BoundReadObservation, VisibleReadError>,
     list_digest: Option<&str>,
 ) -> Result<RunStream<'a>, VisibleReadError> {
-    let RunReadOptions { limits, hints } = options;
+    let RunReadOptions {
+        limits,
+        hints,
+        expected_schema,
+    } = options;
     let ("main", SnapshotPin::Id(pin), Some(schema_id)) =
         (input.reference.as_str(), input.snapshot_id, input.schema_id)
     else {
@@ -141,16 +156,23 @@ pub(super) fn open_recorded<'a>(
     let plan = observed.plan_recorded(pin, schema_id, list_digest);
     check()?;
     let fields: Vec<i64> = input.field_ids.iter().copied().map(i64::from).collect();
-    let scan = plan?
-        .prepare_visible(
-            &fields,
-            limits.max_outstanding_batches,
-            limits.max_retained_bytes,
-            &io_token,
-            ReadWindowGrowth::Off,
-            Some(super::pruning::Coverage::Filter(&hints)),
-        )?
-        .open_all(io_token)?;
+    let prepared = plan?.prepare_visible(
+        &fields,
+        limits.max_outstanding_batches,
+        limits.max_retained_bytes,
+        &io_token,
+        ReadWindowGrowth::Off,
+        Some(super::pruning::Coverage::Filter(&hints)),
+    )?;
+    if let Some(expected) = expected_schema {
+        check()?;
+        if prepared.schema() != &expected {
+            return Err(VisibleReadError::BindingChanged(
+                "published projection changed".into(),
+            ));
+        }
+    }
+    let scan = prepared.open_all(io_token)?;
     check()?;
     Ok(RunStream {
         stream: Some(scan),

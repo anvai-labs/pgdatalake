@@ -167,7 +167,7 @@ fn recorded_filter_keeps_grant_checks_and_does_not_fetch_impossible_data() {
         reference: "main",
     };
     let allowed = std::cell::Cell::new(false);
-    let open = || {
+    let open = |limit, expected: Option<arrow::datatypes::SchemaRef>| {
         binding.open(
             RecordedRun {
                 request: &request,
@@ -176,12 +176,18 @@ fn recorded_filter_keeps_grant_checks_and_does_not_fetch_impossible_data() {
                 alias: "events",
             },
             fixture_credentials(),
-            RunReadLimits {
-                max_outstanding_batches: 1,
-                max_retained_bytes: BYTE_BUDGET,
-                cancellation: ReadCancellation::default(),
-            }
-            .with_integer_pruning(vec![bound(Op::Gt, 20)]),
+            {
+                let options = RunReadLimits {
+                    max_outstanding_batches: 1,
+                    max_retained_bytes: BYTE_BUDGET,
+                    cancellation: ReadCancellation::default(),
+                }
+                .with_integer_pruning(vec![bound(Op::Gt, limit)]);
+                match expected {
+                    Some(schema) => options.with_expected_schema(schema),
+                    None => options,
+                }
+            },
             |_| {
                 if allowed.get() {
                     Ok(RunAccess::Direct { generation: 1 })
@@ -191,10 +197,20 @@ fn recorded_filter_keeps_grant_checks_and_does_not_fetch_impossible_data() {
             },
         )
     };
-    assert!(matches!(open(), Err(VisibleReadError::PermissionDenied(_))));
+    assert!(matches!(
+        open(i64::MAX, None),
+        Err(VisibleReadError::PermissionDenied(_))
+    ));
     assert_eq!(fixture.requests(), []);
     allowed.set(true);
-    let mut stream = open().unwrap();
+    let stale = std::sync::Arc::new(arrow::datatypes::Schema::empty());
+    assert!(matches!(
+        open(i64::MAX, Some(stale)),
+        Err(VisibleReadError::BindingChanged(_))
+    ));
+    assert_eq!(object_requests(&fixture, 0, FIRST), []);
+    assert_eq!(object_requests(&fixture, 0, LATER), []);
+    let mut stream = open(20, None).unwrap();
     let batch = stream.next_batch().unwrap().unwrap();
     assert_eq!(
         long_column(batch.record_batch(), 0).values().as_ref(),
