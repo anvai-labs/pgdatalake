@@ -19,9 +19,14 @@ struct TaskScope {
     field_mode: ScopedFieldMode,
     fields: IcebergFields,
     /// The expected field IDs a file may lack: those the table's admission
-    /// found a retained schema without (module 06b). Empty for a table that
-    /// did not evolve by adding fields.
+    /// found a retained schema without (module 06b), and those the
+    /// snapshot's schema dropped. Empty for a table that did not evolve by
+    /// adding or dropping fields.
     absent: AbsentFields,
+    /// The fields the snapshot's schema dropped (module 06b): in `fields`,
+    /// so that an equality delete keyed on one resolves by ID in the files
+    /// written before the drop, and never projected.
+    dropped: IcebergFields,
 }
 
 /// The file inventory and delete membership for one authorized scan.
@@ -61,6 +66,9 @@ pub(crate) struct PlanExport {
     /// The scope's may-be-absent field IDs, empty without a scope.
     #[serde(default)]
     absent: AbsentFields,
+    /// The fields the snapshot's schema dropped, empty without a scope.
+    #[serde(default)]
+    dropped: IcebergFields,
     deletes: LoadedDeletes,
     /// The leader's plan-time `lakehouse.skip_file_head` (spec 23 §5): a
     /// worker opens the files exactly as the leader planned them, instead of
@@ -92,13 +100,10 @@ impl PreparedReadPlan {
             authority,
             field_mode,
             absent,
+            dropped,
             format_version: _,
         } = bound;
-        let fields = schema
-            .fields
-            .iter()
-            .map(|field| (field.name.clone(), (field.id, field.r#type.clone())))
-            .collect();
+        let fields = scoped_fields(&schema, &dropped);
         Self::prepare(
             plan,
             schema,
@@ -109,6 +114,7 @@ impl PreparedReadPlan {
                 field_mode,
                 fields,
                 absent,
+                dropped,
             }),
             authority,
         )
@@ -161,6 +167,10 @@ impl PreparedReadPlan {
                 .scope
                 .as_ref()
                 .map_or_else(Default::default, |s| s.absent.clone()),
+            dropped: self
+                .scope
+                .as_ref()
+                .map_or_else(Default::default, |s| s.dropped.clone()),
             deletes: self.deletes.clone(),
             skip_file_head: self.skip_file_head,
         }
@@ -189,6 +199,7 @@ impl PreparedReadPlan {
         // turn a corrupted plan into an unscoped read in the importing
         // process, and an incomplete pair is not a scope anyone authorized.
         let absent = e.absent;
+        let dropped = e.dropped;
         let scope = match (e.root_uri.as_deref(), e.field_mode) {
             (Some(uri), Some(mode)) => {
                 let root = ScopedReadRoot::parse_s3(uri.to_string()).map_err(|_| {
@@ -197,13 +208,9 @@ impl PreparedReadPlan {
                 Some(TaskScope {
                     root,
                     field_mode: mode,
-                    fields: e
-                        .schema
-                        .fields
-                        .iter()
-                        .map(|field| (field.name.clone(), (field.id, field.r#type.clone())))
-                        .collect(),
+                    fields: scoped_fields(&e.schema, &dropped),
                     absent,
+                    dropped,
                 })
             }
             (None, None) => None,
@@ -233,10 +240,14 @@ impl PreparedReadPlan {
         authority: ReadAuthority,
     ) -> Result<Self, StorageError> {
         let skip_file_head = skip_file_head();
+        let delete_schema = scope
+            .as_ref()
+            .filter(|scope| !scope.dropped.is_empty())
+            .map(|scope| delete_key_schema(&schema, &scope.dropped));
         let deletes = load_row_deletes_with_root(
             &plan,
             Some(&s3),
-            &schema,
+            delete_schema.as_ref().unwrap_or(&schema),
             scope.as_ref().map(|scope| (&scope.root, scope.field_mode)),
             &authority,
             skip_file_head,
@@ -402,6 +413,19 @@ impl PreparedReadPlan {
         if let Some(token) = options.cancellation {
             token.check()?;
         }
+        // Historical key fields are private to the delete evaluator. A
+        // caller can supply its own column names, even on a worker.
+        if let Some(scope) = scope.filter(|scope| !scope.dropped.is_empty()) {
+            if let Some(name) = projection
+                .iter()
+                .find(|name| scope.dropped.contains_key(**name))
+            {
+                return Err(StorageError::Decode(format!(
+                    "column {name:?} is absent from the pinned schema"
+                ))
+                .into());
+            }
+        }
         let deletes =
             self.deletes
                 .for_task(&file.file_path, task.sequence_number, task.partitioned)?;
@@ -432,7 +456,10 @@ impl PreparedReadPlan {
         // column by column -- what a file lacking the column reads for it.
         let schema_columns: BTreeMap<String, SchemaColumn>;
         let columns = if self.reads_column_schema() {
-            schema_columns = column_schema_map(&self.schema);
+            schema_columns = match scope {
+                Some(scope) => scoped_column_schema(&self.schema, &scope.dropped),
+                None => column_schema_map(&self.schema),
+            };
             Some(&schema_columns)
         } else {
             None
@@ -461,6 +488,65 @@ impl PreparedReadPlan {
             }
         }
     }
+}
+
+/// The leader and workers bind the same physical IDs, including private
+/// keys that the selected schema omits.
+fn scoped_fields(schema: &Schema, dropped: &IcebergFields) -> IcebergFields {
+    schema
+        .fields
+        .iter()
+        .map(|field| (field.name.clone(), (field.id, field.r#type.clone())))
+        .chain(
+            dropped
+                .iter()
+                .map(|(name, field)| (name.clone(), field.clone())),
+        )
+        .collect()
+}
+
+/// The column map of a scoped read: the snapshot's schema, and the fields
+/// it dropped as columns a file may lack (module 06b) — never projected,
+/// they meet an equality delete keyed on them with NULL where a file lacks
+/// them. Only a NULL key matches that component.
+fn scoped_column_schema(
+    schema: &Schema,
+    dropped: &IcebergFields,
+) -> BTreeMap<String, SchemaColumn> {
+    let mut columns = column_schema_map(schema);
+    columns.extend(dropped.iter().map(|(name, (id, ty))| {
+        (
+            name.clone(),
+            SchemaColumn {
+                id: *id,
+                absent: crate::writer::arrow_type(ty).ok().map(Absence::Null),
+            },
+        )
+    }));
+    columns
+}
+
+/// The schema the delete loader names an equality delete's key columns
+/// by: the snapshot's schema, and the fields it dropped as optional fields
+/// without a default (module 06b) — a key on a dropped field resolves by
+/// its ID in a file that carries it and reads NULL in one that lacks it.
+fn delete_key_schema(schema: &Schema, dropped: &IcebergFields) -> Schema {
+    let mut extended = schema.clone();
+    extended
+        .fields
+        .extend(
+            dropped
+                .iter()
+                .map(|(name, (id, ty))| crate::catalog::metadata::Field {
+                    id: *id,
+                    name: name.clone(),
+                    required: false,
+                    r#type: ty.clone(),
+                    doc: None,
+                    initial_default: None,
+                }),
+        );
+    extended
 }
 
 /// The table's schema as a read needs it per column (spec 05 §4): the
@@ -661,8 +747,115 @@ mod v3_position_tests {
                 (1, crate::catalog::metadata::IcebergType::Long),
             )]),
             absent,
+            dropped: BTreeMap::new(),
         });
         prepared
+    }
+
+    /// A file missing a dropped field reads NULL for that component of
+    /// an equality delete. Only a NULL key matches that component.
+    #[test]
+    fn a_dropped_field_is_a_column_a_file_may_lack() {
+        use crate::catalog::metadata::{Field, IcebergType, Schema};
+        let schema = Schema {
+            struct_type: crate::catalog::metadata::IcebergTypeMarker::Struct,
+            schema_id: 2,
+            fields: vec![Field {
+                id: 1,
+                name: "id".into(),
+                required: true,
+                r#type: IcebergType::Long,
+                doc: None,
+                initial_default: None,
+            }],
+        };
+        let dropped = BTreeMap::from([
+            ("grade".to_owned(), (3, IcebergType::Long)),
+            ("tag".to_owned(), (4, IcebergType::String)),
+        ]);
+        let columns = scoped_column_schema(&schema, &dropped);
+        assert_eq!(columns.len(), 3);
+        for (name, id, ty) in [
+            ("grade", 3, arrow::datatypes::DataType::Int64),
+            ("tag", 4, arrow::datatypes::DataType::Utf8),
+        ] {
+            assert_eq!(columns[name].id, id, "{name}");
+            assert_eq!(
+                columns[name].absent,
+                Some(Absence::Null(ty)),
+                "{name}: NULL where a file lacks it"
+            );
+        }
+        assert_eq!(
+            columns["id"].absent, None,
+            "a required column stays the error"
+        );
+        assert_eq!(
+            column_schema_map(&schema).len(),
+            1,
+            "the snapshot's own map names no dropped field"
+        );
+
+        // and it is by that name that the delete loader finds the key
+        let keys = delete_key_schema(&schema, &dropped);
+        assert_eq!(keys.fields.len(), 3);
+        for (id, name, ty) in [
+            (3, "grade", IcebergType::Long),
+            (4, "tag", IcebergType::String),
+        ] {
+            let field = keys
+                .fields
+                .iter()
+                .find(|field| field.id == id)
+                .expect("the dropped field");
+            assert_eq!(field.name, name);
+            assert_eq!(field.r#type, ty);
+            assert!(!field.required && field.initial_default.is_none());
+        }
+    }
+
+    /// Module 06b: the scope carries the dropped fields — by name, in the
+    /// expected set, and among the IDs a file may lack — and an export hands
+    /// the same three to a parallel worker; an export written before the
+    /// slice carries none.
+    #[test]
+    fn a_scope_carries_the_dropped_fields_through_an_export() {
+        use crate::catalog::metadata::IcebergType;
+        let long = IcebergType::Long;
+        let mut prepared = plan();
+        prepared.scope = Some(TaskScope {
+            root: ScopedReadRoot::parse_s3("s3://warehouse/ns/events".into()).unwrap(),
+            field_mode: ScopedFieldMode::Evolved,
+            fields: BTreeMap::from([
+                ("id".to_owned(), (1, long.clone())),
+                ("grade".to_owned(), (3, long.clone())),
+            ]),
+            absent: std::collections::BTreeSet::from([3]),
+            dropped: BTreeMap::from([("grade".to_owned(), (3, long.clone()))]),
+        });
+        let exported = serde_json::to_value(prepared.to_export()).unwrap();
+
+        let mut older = exported.clone();
+        assert_eq!(
+            older.as_object_mut().unwrap().remove("dropped"),
+            Some(serde_json::json!({"grade": [3, "long"]})),
+            "the export names the dropped field"
+        );
+        let imported =
+            PreparedReadPlan::from_export(serde_json::from_value(older).unwrap()).unwrap();
+        let scope = imported.scope.as_ref().unwrap();
+        assert!(
+            scope.dropped.is_empty(),
+            "an older export carries no dropped field"
+        );
+        assert!(!scope.fields.contains_key("grade"));
+
+        let imported =
+            PreparedReadPlan::from_export(serde_json::from_value(exported).unwrap()).unwrap();
+        let scope = imported.scope.as_ref().unwrap();
+        assert_eq!(scope.dropped["grade"], (3, long.clone()));
+        assert_eq!(scope.fields["grade"], (3, long));
+        assert!(scope.absent.contains(&3));
     }
 
     /// Spec 05 §4: an Iceberg `initial-default` becomes the value the rows
