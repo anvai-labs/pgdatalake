@@ -141,6 +141,22 @@ def main():
         trino(f"CREATE TABLE {skew} (id bigint, v integer) WITH (format_version = 2)")
         trino(f"INSERT INTO {skew} SELECT x, CASE WHEN x % 5 = 0 THEN 10 + (x % 1000) "
               f"ELSE 1 + (x % 4) END FROM UNNEST(sequence(1, 10000)) u(x)")
+        # Slice 3 (occupancy + sparse recorded stadistinct + stale-ANALYZE growth):
+        occ_sales = f"iceberg.{ns}.occ_sales"
+        occ_ret = f"iceberg.{ns}.occ_ret"
+        sparse_k = f"iceberg.{ns}.sparse_k"
+        trino(f"CREATE TABLE {occ_sales} (k bigint) WITH (format_version = 2)")
+        trino(f"INSERT INTO {occ_sales} SELECT x "
+              f"FROM UNNEST(sequence(1, 2000)) u(x) CROSS JOIN UNNEST(sequence(1, 10)) v(y)")
+        # N = 2,401 > S = 2,000 (span 1..2000, N/S = 1.20): Pigeonhole-proven non-unique.
+        trino(f"CREATE TABLE {occ_ret} (k bigint) WITH (format_version = 2)")
+        trino(f"INSERT INTO {occ_ret} "
+              f"SELECT (x % 1200) + 1 FROM UNNEST(sequence(1, 2400)) u(x) "
+              f"UNION ALL SELECT BIGINT '2000'")
+        # Sparse integer column: 50 distinct codes spread across 1000..50000.
+        trino(f"CREATE TABLE {sparse_k} (id bigint, brand_id integer) WITH (format_version = 2)")
+        trino(f"INSERT INTO {sparse_k} SELECT x, CAST(((x % 50) + 1) * 1000 AS integer) "
+              f"FROM UNNEST(sequence(1, 10000)) u(x)")
         sql("postgres", f"CREATE ROLE {role} LOGIN")
         sql("postgres", f"DROP DATABASE IF EXISTS {name} WITH (FORCE); "
                         f"CREATE DATABASE {name} TEMPLATE template0 ENCODING 'UTF8' LOCALE 'C'")
@@ -166,6 +182,12 @@ def main():
                         d numeric(10,2)) SERVER s OPTIONS (table '{ns}.kinds');
                     CREATE FOREIGN TABLE skew (id bigint, v integer)
                         SERVER s OPTIONS (table '{ns}.skew');
+                    CREATE FOREIGN TABLE occ_sales (k bigint)
+                        SERVER s OPTIONS (table '{ns}.occ_sales');
+                    CREATE FOREIGN TABLE occ_ret (k bigint)
+                        SERVER s OPTIONS (table '{ns}.occ_ret');
+                    CREATE FOREIGN TABLE sparse_k (id bigint, brand_id integer)
+                        SERVER s OPTIONS (table '{ns}.sparse_k');
                     CREATE FOREIGN TABLE dim (item_sk bigint, label varchar)
                         SERVER s OPTIONS (table '{ns}.dim');
                     CREATE FOREIGN TABLE fact (k bigint, item_sk bigint, qty integer)
@@ -476,12 +498,50 @@ def main():
                     "recorded": scan_rows(name, RECORDED, "SELECT k FROM wide"),
                     "dynamic": scan_rows(name, DYNAMIC, "SELECT k FROM wide")}
 
+                # Slice 3a: never-analyzed Pigeonhole-non-unique (N > S) Anti-Join
+                # uses Cardenas occupancy instead of claiming 100% bucket saturation
+                # (prevents q82 anti_selec = 0 -> 1-row collapse on sf10_fresh).
+                occ_anti_q = ("SELECT count(*) FROM occ_sales s WHERE NOT EXISTS "
+                              "(SELECT 1 FROM occ_ret r WHERE r.k = s.k)")
+                occ_anti = join_node(name, DYNAMIC, occ_anti_q, "Anti")
+                assert occ_anti[1] >= 5000, ("Cardenas occupancy must avoid 1-row Anti-Join collapse", occ_anti)
+                assert sql(name, DYNAMIC + occ_anti_q) == "7990"
+                receipt["occ_anti_rows"] = occ_anti[1]
+
+                # Slice 3b: analyzed negative-fraction stadistinct (-0.50 on occ_ret,
+                # where 1,201/2,401 > 10% of rows) stays below upper_cap (2,000)
+                # and gives accurate Anti-Join selectivity (~8,000 vs truth 7,990).
+                sql(name, "ANALYZE occ_ret")
+                occ_anti_an = join_node(name, DYNAMIC, occ_anti_q, "Anti")
+                within(occ_anti_an[1], 7990, 0.25, "analyzed negative-fraction stadistinct Anti-Join")
+                receipt["occ_anti_analyzed_rows"] = occ_anti_an[1]
+
+                # Slice 3c: fresh ANALYZE recorded positive stadistinct (50) stands
+                # below manifest span_cap (10,000) on a sparse integer key (brand_id).
+                sql(name, "ANALYZE sparse_k")
+                sp_plan = sql(name, DYNAMIC + "SET max_parallel_workers_per_gather = 0; "
+                              "EXPLAIN (FORMAT JSON) SELECT brand_id, count(*) FROM sparse_k GROUP BY brand_id")
+                sp_est = json.loads(sp_plan)[0]["Plan"]["Plan Rows"]
+                within(sp_est, 50, 0.30, "fresh ANALYZE sparse integer stadistinct")
+                receipt["sparse_fresh_groups"] = sp_est
+
+                # Slice 3d: after >2x growth without re-ANALYZE, stale positive
+                # stadistinct falls back to manifest occupancy (no stale 50 cap).
+                trino(f"INSERT INTO {sparse_k} "
+                      f"SELECT 10000 + (y - 1) * 5000 + x, CAST((y - 1) * 5000 + x AS integer) "
+                      f"FROM UNNEST(sequence(1, 5000)) u(x) CROSS JOIN UNNEST(sequence(1, 5)) v(y)")
+                sp_grown_plan = sql(name, DYNAMIC + "SET max_parallel_workers_per_gather = 0; "
+                                    "EXPLAIN (FORMAT JSON) SELECT brand_id, count(*) FROM sparse_k GROUP BY brand_id")
+                sp_grown_est = json.loads(sp_grown_plan)[0]["Plan"]["Plan Rows"]
+                assert sp_grown_est >= 5000, ("stale ANALYZE after >2x growth must fall back to manifest", sp_grown_est)
+                receipt["sparse_stale_grown_groups"] = sp_grown_est
+
             print(json.dumps(receipt), flush=True)
         finally:
             sql("postgres", f"DROP DATABASE {name} WITH (FORCE)")
             sql("postgres", f"DROP ROLE {role}")
     finally:
-        for table in (skew, kinds, widen, nan, fact, dim, wide):
+        for table in (sparse_k, occ_ret, occ_sales, skew, kinds, widen, nan, fact, dim, wide):
             trino(f"DROP TABLE IF EXISTS {table}")
         trino(f"DROP SCHEMA iceberg.{ns}")
 

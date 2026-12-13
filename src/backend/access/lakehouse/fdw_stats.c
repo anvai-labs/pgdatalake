@@ -48,6 +48,7 @@
 
 #include "access/htup_details.h"
 #include "access/table.h"
+#include "catalog/pg_class.h"
 #include "catalog/pg_statistic.h"
 #include "catalog/pg_type.h"
 #include "fmgr.h"
@@ -637,11 +638,19 @@ stats_form_tuple(Oid relid, AttrNumber attnum, Form_pg_attribute attr,
 	}
 
 	/*
-	 * The distinct count: the bounds bound it exactly for a dense integer or
-	 * date column (every value of the range present), so it is the smaller of
-	 * the range and the number of values; any other single-valued column has
-	 * one. The rest keep the recorded count, if any: boolean bounds are not
-	 * decoded, so a boolean column is among them.
+	 * Distinct count for integer/date columns with complete manifest bounds:
+	 * - upper_cap = Min(span + 1, nvalues) is an exact upper bound. -
+	 * single_valued (span == 0) is exactly 1. - When nvalues <= span + 1, the
+	 * column may be a dense/unique key, so manifest_nd = upper_cap. - When
+	 * nvalues > span + 1 (Pigeonhole-proven non-unique), Cardenas's occupancy
+	 * estimator S * (1 - exp(-N / S)) avoids falsely claiming 100% bucket
+	 * saturation at N/S ~ 1..2 (which otherwise collapses Anti-Join
+	 * selectivity to 1 - 1 = 0 -> 1 row on un-analyzed tables), while
+	 * converging cleanly to S when N >> S. - When ANALYZE recorded a smaller
+	 * stadistinct, prefer it while still valid (negative fractions scale with
+	 * live rows; positive counts are kept while live record_count <= 2 *
+	 * pg_class.reltuples, falling back to manifest_nd if the table grew >2x
+	 * since ANALYZE), always clamped below upper_cap.
 	 */
 	if (have_bounds)
 	{
@@ -656,14 +665,64 @@ stats_form_tuple(Oid relid, AttrNumber attnum, Form_pg_attribute attr,
 						(StatUint) lower.int_value;
 					StatUint	nvalues =
 						(StatUint) (value_count > 1 ? value_count : 1);
+					double		upper_cap =
+						(double) (span < nvalues ? span + 1 : nvalues);
+					double		manifest_nd;
 
-					/*
-					 * The range is span + 1 values; form it only where it
-					 * stays below the cap, since span + 1 overflows for a
-					 * full-width int8 and would read as "unknown".
-					 */
-					ndistinct = (double) (span < nvalues ? span + 1 : nvalues);
-					have_ndistinct = true;
+					if (span == 0)
+						manifest_nd = 1.0;
+					else if (span < nvalues && span + 1 < nvalues)
+					{
+						double		s = (double) (span + 1);
+						double		occ = s * (-expm1(-(double) nvalues / s));
+
+						manifest_nd = Max(1.0, Min(occ, s));
+					}
+					else
+						manifest_nd = upper_cap;
+
+					if (!single_valued && recorded != NULL)
+					{
+						double		rec_d =
+							((Form_pg_statistic) GETSTRUCT(recorded))->stadistinct;
+
+						if (rec_d < 0.0)
+						{
+							double		total = (double) (c->record_count > 1 ?
+														  c->record_count : 1);
+							double		scaled = fabs(rec_d) * total;
+
+							if (scaled >= 1.0 && scaled < upper_cap)
+							{
+								ndistinct = rec_d;
+								have_ndistinct = true;
+							}
+						}
+						else if (rec_d > 0.0 && rec_d < upper_cap)
+						{
+							HeapTuple	ctup = SearchSysCache1(RELOID,
+															   ObjectIdGetDatum(relid));
+							float4		reltuples = -1.0f;
+
+							if (HeapTupleIsValid(ctup))
+							{
+								reltuples = ((Form_pg_class) GETSTRUCT(ctup))->reltuples;
+								ReleaseSysCache(ctup);
+							}
+							if (reltuples > 0.0f &&
+								(double) c->record_count <= (double) reltuples * 2.0)
+							{
+								ndistinct = rec_d;
+								have_ndistinct = true;
+							}
+						}
+					}
+
+					if (!have_ndistinct)
+					{
+						ndistinct = manifest_nd;
+						have_ndistinct = true;
+					}
 				}
 				break;
 			default:
