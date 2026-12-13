@@ -261,3 +261,15 @@ with 22023 while an explicit pin to 2 still reports one file. Each of
 the two inventory fixture runs issued 140 metadata requests. The
 managed capture restart and local version and file_inventory SQL
 regressions passed.
+
+### Rollback with the preloaded DDL guard · 2026-12-13 UTC
+
+With shared_preload_libraries=lakehouse, the original B16 fixture
+failed with 0A000 before staging. It tried to redirect an attached
+managed relation. The fixture now makes the first attachment inside
+the rolled-back savepoint, releases a nested writer, rolls back and
+attaches the intended destination. Both managed modes and both FDW
+buffer settings passed. The aborted destination received no POST and
+the committed rows used one Zstd group. The full preloaded fork and
+stock direct suites passed, as did the isolated B16 test with ordinary
+extension loading. The managed DDL restriction is unchanged.

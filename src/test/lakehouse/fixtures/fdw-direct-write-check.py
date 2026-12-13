@@ -1235,19 +1235,25 @@ def b16_policy_rollback(c, stock):
         for mode in ("cow", "staged"):
             name = f"rollback_{mode}"
             c.sql(f"CREATE TABLE {name}(score bigint,label text) USING lakehouse "
-                  f"WITH(write_mode='{mode}'); "
-                  f"SELECT lakehouse.attach_table('{name}', '{c.db}.eventsb', 'fdwcat')")
+                  f"WITH(write_mode='{mode}')")
             cases.append((name, 0))
     for name, limit in cases:
         c.resets()
-        ddl = (f"""ALTER FOREIGN TABLE ev_b OPTIONS (SET "table" '{c.db}.events',
-                   ADD parquet_compression 'uncompressed', ADD parquet_row_group_rows '1')"""
-               if name == "ev_b" else
-               f"ALTER TABLE {name} SET (table='{c.db}.events', "
-               "parquet_compression=uncompressed, parquet_row_group_rows=1)")
+        if name == "ev_b":
+            ddl = f"""ALTER FOREIGN TABLE ev_b OPTIONS (SET "table" '{c.db}.events',
+                      ADD parquet_compression 'uncompressed', ADD parquet_row_group_rows '1')"""
+            attach = ""
+        else:
+            # A preloaded DDL guard forbids changing a fixed identity.
+            # Roll back the first attachment along with its policy, then
+            # attach the previously unattached relation to the real target.
+            ddl = (f"ALTER TABLE {name} SET (parquet_compression=uncompressed, "
+                   f"parquet_row_group_rows=1); SELECT lakehouse.attach_table("
+                   f"'{name}', '{c.db}.events', 'fdwcat')")
+            attach = f"SELECT lakehouse.attach_table('{name}', '{c.db}.eventsb', 'fdwcat'); "
         c.sql(f"SET lakehouse.direct_stage_max_size = {limit}; BEGIN; SAVEPOINT s; "
               f"{ddl}; SAVEPOINT child; INSERT INTO {name} VALUES (15,'one'); "
-              f"RELEASE child; ROLLBACK TO s; RELEASE s; INSERT INTO {name} "
+              f"RELEASE child; ROLLBACK TO s; RELEASE s; {attach}INSERT INTO {name} "
               "VALUES (16,'two'),(17,'three'); COMMIT; RESET lakehouse.direct_stage_max_size")
         if name == "rollback_staged":
             assert c.sql(f"SELECT lakehouse.publish_staged('{name}')") == "1"
