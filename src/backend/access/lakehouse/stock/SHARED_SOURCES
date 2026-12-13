@@ -7,6 +7,7 @@ reader_admission.c
 batch_fill.c
 lakehouse_sql.c
 file_inventory.c
+rewrite_data_files.c
 fdw_analyze.c
 agg_pullup.c
 q4_pivot.c

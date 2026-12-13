@@ -4,6 +4,7 @@
 
 | Date UTC | Scope | Evidence |
 |---|---|---|
+| 2026-12-13 | [08 pinned binpack](modules/08-pinned-binpack.md) on fork 1.45 and stock 1.3-fdw | [Replacement receipts](modules/fixtures/pinned-binpack-20261213.md). Explicit owner action only. |
 | 2026-12-13 | [05d](modules/05d-parquet-emission.md) shared emission, marker isolation and [owner inventory](modules/08-file-inventory.md) on fork 1.44 and stock 1.2-fdw | [Local qualification](modules/fixtures/writer-emission-20261213.md). Repair and destructive retention actions remain separate milestones. |
 
 ## Reader and planner performance

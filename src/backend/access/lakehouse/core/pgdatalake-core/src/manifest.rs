@@ -68,17 +68,18 @@ pub struct ManifestListEntry {
 /// schema; we validate it against the spec shape rather than trusting the
 /// embedded schema blindly (metadata fuzz target, doc 10 §4).
 pub fn parse_manifest_list(bytes: &[u8]) -> Result<Vec<ManifestListEntry>, StorageError> {
-    parse_manifest_list_impl(bytes, None, false)
+    parse_manifest_list_impl(bytes, None, false, false)
 }
 
 fn parse_manifest_list_impl(
     bytes: &[u8],
     table_version: Option<FormatVersion>,
     reject_key_metadata: bool,
+    replacement: bool,
 ) -> Result<Vec<ManifestListEntry>, StorageError> {
     let reader = AvroReader::new(bytes)
         .map_err(|e| StorageError::Decode(format!("manifest-list avro: {e}")))?;
-    AvroManifestVersion::read(
+    let version = AvroManifestVersion::read(
         reader
             .user_metadata()
             .get("format-version")
@@ -86,10 +87,27 @@ fn parse_manifest_list_impl(
         table_version,
     )?;
     validate_schema(reader.writer_schema())?;
+    if replacement {
+        let AvroSchema::Record(list) = reader.writer_schema() else {
+            return Err(StorageError::Conflict(
+                "invalid replacement list schema".into(),
+            ));
+        };
+        check_data_content(list, version)?;
+    }
     let mut out = Vec::new();
     for value in reader {
         let v = value.map_err(|e| StorageError::Decode(format!("manifest-list entry: {e}")))?;
-        out.push(entry_from_value(&v, reject_key_metadata)?);
+        let entry = entry_from_value(&v, reject_key_metadata)?;
+        if replacement
+            && version == AvroManifestVersion::V2
+            && (entry.sequence_number.is_none() || entry.min_sequence_number.is_none())
+        {
+            return Err(StorageError::Conflict(
+                "missing v2 manifest sequence".into(),
+            ));
+        }
+        out.push(entry);
     }
     Ok(out)
 }
@@ -314,7 +332,7 @@ fn container_meta_i64(raw: &[u8]) -> Option<i64> {
 /// unknown extra fields are ignored. Legacy callers without a manifest list
 /// may inherit `snapshot_id` from `added-snapshot-id` container metadata.
 pub fn parse_manifest(bytes: &[u8]) -> Result<Vec<ManifestEntry>, StorageError> {
-    parse_manifest_impl(bytes, None, None, None).map(|(entries, _)| entries)
+    parse_manifest_impl(bytes, None, None, None, None).map(|(entries, _)| entries)
 }
 
 struct ManifestScope<'a> {
@@ -322,11 +340,33 @@ struct ManifestScope<'a> {
     partition_spec: &'a PartitionSpec,
 }
 
+// Check the writer schema before decoding. The ordinary scan maps
+// missing or unrecognised list fields to their historical defaults.
+fn check_data_content(
+    record: &apache_avro::schema::RecordSchema,
+    version: AvroManifestVersion,
+) -> Result<(), StorageError> {
+    match record.fields.iter().find(|f| f.name == "content") {
+        Some(field) if matches!(field.schema, AvroSchema::Int) => Ok(()),
+        None if matches!(
+            version,
+            AvroManifestVersion::V1 | AvroManifestVersion::Unspecified
+        ) =>
+        {
+            Ok(())
+        }
+        _ => Err(StorageError::Conflict(
+            "invalid replacement content field".into(),
+        )),
+    }
+}
+
 fn parse_manifest_impl(
     bytes: &[u8],
     table_version: Option<FormatVersion>,
     scope: Option<ManifestScope<'_>>,
     list_snapshot: Option<i64>,
+    replacement: Option<&ManifestListEntry>,
 ) -> Result<(Vec<ManifestEntry>, bool), StorageError> {
     let reader =
         AvroReader::new(bytes).map_err(|e| StorageError::Decode(format!("manifest avro: {e}")))?;
@@ -336,6 +376,31 @@ fn parse_manifest_impl(
         table_version,
     )?;
     let file_schema = validate_manifest_schema(reader.writer_schema())?;
+    if let Some(manifest) = replacement {
+        let spec_id = manifest.partition_spec_id;
+        if version == AvroManifestVersion::V1 && manifest.sequence_number.unwrap_or(0) != 0 {
+            return Err(StorageError::Conflict(
+                "nonzero sequence for v1 manifest".into(),
+            ));
+        }
+        check_data_content(file_schema, version)?;
+        let declared_v2 = version == AvroManifestVersion::V2;
+        let data = metadata
+            .get("content")
+            .map_or(!declared_v2, |v| v == b"data");
+        let same_id = metadata.get("partition-spec-id").map_or(!declared_v2, |v| {
+            v.as_slice() == spec_id.to_string().as_bytes()
+        });
+        let empty = metadata.get("partition-spec").map_or(!declared_v2, |v| {
+            serde_json::from_slice::<Vec<serde_json::Value>>(v)
+                .is_ok_and(|fields| fields.is_empty())
+        });
+        if !data || !same_id || !empty {
+            return Err(StorageError::Conflict(
+                "inconsistent replacement manifest header".into(),
+            ));
+        }
+    }
     let v3 = table_version == Some(FormatVersion::V3);
     let partition_fields = match &scope {
         Some(scope) if v3 || version != AvroManifestVersion::V1 => {

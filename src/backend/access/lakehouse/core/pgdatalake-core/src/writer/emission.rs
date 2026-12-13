@@ -67,6 +67,15 @@ pub(crate) fn inventory_target(
 }
 
 impl WritePolicy {
+    pub(crate) fn identity(&self) -> (usize, usize, usize, String) {
+        (
+            self.target_bytes,
+            self.group_bytes,
+            self.group_rows,
+            self.codec.to_string(),
+        )
+    }
+
     pub(crate) fn set_target(&mut self, bytes: i64) {
         self.target_bytes = if bytes <= 0 {
             usize::MAX
@@ -160,6 +169,7 @@ pub(crate) struct Encoded {
 
 pub(crate) struct Emission {
     batch: BatchWriter,
+    pub(crate) required_ids: std::collections::BTreeSet<i64>,
     raw: usize,
     open: Option<OpenFile>,
     previous: Option<(usize, usize)>,
@@ -214,6 +224,7 @@ impl Emission {
     pub(crate) fn new(columns: Vec<WriteColumn>) -> Result<Self, StorageError> {
         Ok(Self {
             batch: BatchWriter::new(columns)?,
+            required_ids: std::collections::BTreeSet::new(),
             raw: 0,
             open: None,
             previous: None,
@@ -267,7 +278,10 @@ impl Emission {
     }
 
     fn group(&mut self) -> Result<Option<Encoded>, String> {
-        let (batch, stats) = self.batch.take_batch().map_err(|e| e.to_string())?;
+        let (batch, stats) = self
+            .batch
+            .take_batch(&self.required_ids)
+            .map_err(|e| e.to_string())?;
         self.raw = 0;
         if self.open.is_none() {
             let props = WriterProperties::builder()

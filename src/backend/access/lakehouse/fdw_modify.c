@@ -860,6 +860,14 @@ lakehouse_fdw_write_entry(Relation rel, Oid checked_role)
 	return entry;
 }
 
+/* A repair session must never share a target with a pending direct append. */
+bool
+lakehouse_fdw_has_write_entry(Oid relid)
+{
+	return fdw_write_entries != NULL &&
+		hash_search(fdw_write_entries, &relid, HASH_FIND, NULL) != NULL;
+}
+
 static LakehouseFdwWriteEntry *
 lakehouse_fdw_find_entry(Relation rel)
 {
@@ -890,7 +898,7 @@ lakehouse_fdw_open_write_session(LakehouseFdwWriteEntry *entry)
 	if (entry->ws != NULL)
 		return;
 
-	policy = lakehouse_write_policy_json(entry->relid, true, false);
+	policy = lakehouse_write_policy_json(entry->relid, true, false, 0);
 	errbuf[0] = '\0';
 	entry->ws = pg_datalake_write_new(entry->opts.endpoint,
 									  entry->opts.warehouse ? entry->opts.warehouse : "",

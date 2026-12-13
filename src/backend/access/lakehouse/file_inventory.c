@@ -43,12 +43,12 @@ lakehouse_inventory_check_server(Oid serverid)
 }
 
 /*
- * The caller holds the relation lock. A zero snapshot requests the default.
- * False means a staged relation with no published base. This is read
- * authority only. An inventory pin never confers permission to write.
+ * Resolve only the caller's authorized attachment and its own pin. Callers
+ * hold the relation lock. A repair must distinguish a time-travel pin from
+ * the staged base, so only inventory supplies the default snapshot below.
  */
-bool
-lakehouse_inventory_options(Relation rel, int64 snapshot_id, LakehouseOptions *opts)
+void
+lakehouse_inventory_options(Relation rel, LakehouseOptions *opts, bool target_overridden)
 {
 	Oid			relid = RelationGetRelid(rel);
 	Oid			caller = GetUserId();
@@ -65,7 +65,7 @@ lakehouse_inventory_options(Relation rel, int64 snapshot_id, LakehouseOptions *o
 		lakehouse_is_fdw_relation(relid, extid))
 	{
 		lakehouse_inventory_check_server(GetForeignTable(relid)->serverid);
-		ExtractOptions(relid, caller, opts);
+		ExtractOptionsForPolicy(relid, caller, opts, target_overridden);
 	}
 #ifndef LAKEHOUSE_STOCK_FDW
 	else if (rel->rd_rel->relkind == RELKIND_RELATION &&
@@ -73,20 +73,6 @@ lakehouse_inventory_options(Relation rel, int64 snapshot_id, LakehouseOptions *o
 			 getExtensionOfObject(AccessMethodRelationId, rel->rd_rel->relam) == extid)
 	{
 		lakehouse_inventory_managed_options(rel, opts);
-		if (lakehouse_rel_is_staged_write_mode(rel) && opts->snapshot_id == NULL)
-		{
-			int64		base = lakehouse_inventory_staged_base(rel);
-
-			if (base == 0)
-			{
-				if (snapshot_id != 0)
-					ereport(ERROR,
-							(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
-							 errmsg("lakehouse staged table has no published base")));
-				return false;
-			}
-			opts->snapshot_id = psprintf(INT64_FORMAT, base);
-		}
 	}
 #endif
 	else
@@ -98,6 +84,29 @@ lakehouse_inventory_options(Relation rel, int64 snapshot_id, LakehouseOptions *o
 		ereport(ERROR,
 				(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
 				 errmsg("lakehouse inventory requires a complete server attachment")));
+}
+
+/* A zero snapshot requests the default. False means no published base. */
+static bool
+inventory_snapshot(Relation rel, int64 snapshot_id, LakehouseOptions *opts)
+{
+#ifndef LAKEHOUSE_STOCK_FDW
+	if (rel->rd_rel->relkind == RELKIND_RELATION &&
+		lakehouse_rel_is_staged_write_mode(rel) && opts->snapshot_id == NULL)
+	{
+		int64		base = lakehouse_inventory_staged_base(rel);
+
+		if (base == 0)
+		{
+			if (snapshot_id != 0)
+				ereport(ERROR,
+						(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+						 errmsg("lakehouse staged table has no published base")));
+			return false;
+		}
+		opts->snapshot_id = psprintf(INT64_FORMAT, base);
+	}
+#endif
 	if (opts->snapshot_id != NULL)
 	{
 		int64		pin = pg_strtoint64(opts->snapshot_id);
@@ -141,7 +150,8 @@ file_inventory(FunctionCallInfo fcinfo, bool health)
 
 	InitMaterializedSRF(fcinfo, MAT_SRF_USE_EXPECTED_DESC);
 	rel = relation_open(PG_GETARG_OID(0), AccessShareLock);
-	have_base = lakehouse_inventory_options(rel, requested, &opts);
+	lakehouse_inventory_options(rel, &opts, false);
+	have_base = inventory_snapshot(rel, requested, &opts);
 	foreign_table = rel->rd_rel->relkind == RELKIND_FOREIGN_TABLE;
 	if (health)
 	{
@@ -150,7 +160,7 @@ file_inventory(FunctionCallInfo fcinfo, bool health)
 #ifndef LAKEHOUSE_STOCK_FDW
 		publishing = !foreign_table && lakehouse_rel_is_staged_write_mode(rel);
 #endif
-		input.policy = lakehouse_write_policy_json(RelationGetRelid(rel), foreign_table, publishing);
+		input.policy = lakehouse_write_policy_json(RelationGetRelid(rel), foreign_table, publishing, 0);
 	}
 	if (have_base)
 	{

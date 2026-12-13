@@ -18,7 +18,7 @@ use crate::publication_worker::{
     MAX_PUBLICATION_MEMBERS,
 };
 use crate::read_binding::{checked_endpoint, valid_component, valid_path, ScopedReadRoot};
-use crate::snapshot_write::{write_bounded_snapshot, NewDataFile, SnapshotParams};
+use crate::snapshot_write::{write_table_snapshot, NewDataFile, SnapshotParams};
 use crate::storage::{parse_location, Location, S3Options, StorageError, StorageIo};
 use crate::writer::{parse_row_json, BatchWriter, WriteColumn};
 
@@ -437,7 +437,7 @@ impl PublicationCatalog for ScopedPublisher {
         let io = self.open_object(&location)?;
         let file = writer.write_file(&io, &format!("{key}/data"), 0)?;
         let snapshot_id = ((Uuid::new_v4().as_u128() >> 64) as i64) & i64::MAX;
-        let written = write_bounded_snapshot(
+        let written = write_table_snapshot(
             &io,
             &self.target.table_root,
             &[NewDataFile {
@@ -462,7 +462,8 @@ impl PublicationCatalog for ScopedPublisher {
                 carried_manifests,
                 deleted_files: Vec::new(),
             },
-            self.limits.manifest_bytes,
+            &base,
+            Some(self.limits.manifest_bytes),
         )?;
         self.check_send_lease()?;
         self.catalog

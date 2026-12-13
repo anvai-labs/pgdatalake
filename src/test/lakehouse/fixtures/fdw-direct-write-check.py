@@ -129,6 +129,8 @@ def write_origin(objects, tables, hooks):
                 base, _, ext = st["pointer"].rpartition(".")
                 st["pointer"] = f"{base}-v{st['generation']}.{ext}"
                 objects["/" + st["pointer"].split("://", 1)[1]] = st["metadata"]
+            if callback := hooks.pop("before_success", None):
+                callback(st)
             if cancel := hooks.pop("cancel_after_post", None):
                 cancel()
                 return self.reply(504, b"")
@@ -1064,6 +1066,465 @@ def b11_switch_first_push(c):
     c.report(case="b11-switch-first-push-refusal")
 
 
+EVOLVED = ("old_field", "old_empty", "invalid_root", "invalid_schema", "stale_type", "physical_field", "large_text")
+
+
+def evolved_files(directory, location, uid, name):
+    """A dropped field and its same-name replacement must never alias."""
+    import base64
+    import pyarrow as pa
+    from embedded_reader_fixture import parquet_schema
+
+    fields = [dict(analyze.FIELDS[0], id=3), analyze.FIELDS[1]]
+    old_id = name not in ("physical_field", "stale_type", "large_text")
+    empty = name == "old_empty"
+    physical = parquet_schema(analyze.FIELDS if old_id else fields)
+    hint = parquet_schema(fields)
+    if name == "invalid_root":
+        physical = hint = parquet_schema([*analyze.FIELDS, dict(fields[0], name="newscore"),
+                                          dict(fields[0], id=0, name="extra")])
+    if name == "stale_type":
+        hint = pa.schema([pa.field("score", pa.timestamp("ms")), hint.field("label")])
+    elif name == "large_text":
+        hint = pa.schema([hint.field("score"), hint.field("label").with_type(pa.large_string())])
+    elif not old_id:
+        hint = pa.schema([f.remove_metadata() for f in hint])
+    paths = []
+    for i in range(3):
+        path = directory / f"input{i}.parquet"
+        with pq.ParquetWriter(path, physical, store_schema=False) as writer:
+            writer.add_key_value_metadata({"ARROW:schema": base64.b64encode(hint.serialize())})
+            if not empty:
+                values = [pa.array([41+i]), pa.array([f"row{i}"])]
+                if name == "invalid_root":
+                    values.extend([pa.array([90+i]), pa.array([0])])
+                writer.write_table(pa.Table.from_arrays(values, schema=physical))
+        paths.append(path)
+    analyze.write_snapshot(directory, location, uid, fields, paths, int(not empty))
+    path = directory / "metadata.json"
+    md = json.loads(path.read_bytes())
+    md["schemas"] = [{"type": "struct", "schema-id": 0, "fields": analyze.FIELDS},
+                     {"type": "struct", "schema-id": 1, "fields": fields}]
+    md["current-schema-id"] = 1
+    if name == "invalid_schema":
+        fields[0]["id"] = fields[1]["id"]
+    path.write_text(json.dumps(md))
+
+
+def repair_field_ids(c):
+    for name in EVOLVED:
+        c.sql(f"CREATE FOREIGN TABLE {name}(score bigint,label text) SERVER fdwcat "
+              f"OPTIONS (table '{c.db}.{name}', writable 'true')")
+        if name in ("invalid_schema", "stale_type"):
+            c.resets()
+            options = ("",) if name == "invalid_schema" else (",exact=>true", ",dry_run=>false")
+            for option in options:
+                expect_error(c.db, f"SELECT * FROM lakehouse.rewrite_data_files('{name}',{HEAD}{option})", "0A000")
+            assert not c.origin["puts"] and not c.origin["posts"]
+            continue
+        query = f"SELECT array_agg(score ORDER BY label) FROM {name}"
+        before = c.sql(query)
+        c.resets()
+        for option in ("exact => true", "dry_run => false"):
+            call = f"SELECT status FROM lakehouse.rewrite_data_files('{name}',{HEAD},{option})"
+            if name not in ("physical_field", "large_text"):
+                assert before == {"old_field": "{NULL,NULL,NULL}", "old_empty": "",
+                                  "invalid_root": "{41,42,43}"}[name]
+                expect_error(c.db, call, "0A000")
+                assert not c.origin["puts"] and not c.origin["posts"]
+            else:
+                assert before == "{41,42,43}"
+                if option.startswith("exact"):
+                    assert c.sql(call) == "exact"
+                else:
+                    app = "repair_cancel_" + c.db
+                    def cancel(_):
+                        assert c.sql(f"SELECT pg_cancel_backend(pid) FROM pg_stat_activity "
+                                     f"WHERE datname=current_database() AND application_name='{app}'") == "t"
+                    c.origin["hooks"]["before_success"] = cancel
+                    expect_error(c.db, f"SET application_name='{app}'; " + call, "40003", "reconcile")
+                    [(path, _)] = data_files(c.origin, c.locations[name])
+                    schema = pq.read_schema(io.BytesIO(c.origin["objects"][path]))
+                    assert schema.field("score").nullable and not schema.field("label").nullable, schema
+                    c.resets()
+                    assert c.sql(call) == "replayed"
+                    assert not c.origin["posts"] and not c.origin["puts"]
+            assert c.sql(query) == before
+    c.report(case="repair-physical-field-ids")
+
+
+def repair_binary(c):
+    c.sql("CREATE FOREIGN TABLE repair_bytes(score bigint, label bytea) SERVER fdwcat "
+          f"OPTIONS (table '{c.db}.repair_binary', writable 'true')")
+    for i in range(3):
+        c.sql(f"INSERT INTO repair_bytes VALUES ({i},decode('ff0001','hex')), "
+              f"({i},decode('','hex')), ({i},NULL)")
+    pin = current_snapshot(c.origin, "repair_binary")
+    before = c.sql("SELECT score, coalesce(encode(label,'hex'),'NULL') FROM repair_bytes ORDER BY 1,2")
+    c.resets()
+    def call(option):
+        return json.loads(c.sql("SELECT row_to_json(r) FROM lakehouse.rewrite_data_files("
+                                f"'repair_bytes', {pin}, {option}) r"))
+    plan = call("exact => true")
+    assert not c.origin["puts"] and not c.origin["posts"]
+    def diverge(state):
+        md = json.loads(state["metadata"])
+        md["snapshots"][-1]["manifest-list"] = md["snapshots"][0]["manifest-list"]
+        c.origin["objects"]["/" + state["pointer"].split("://", 1)[1]] = json.dumps(md).encode()
+
+    c.origin["hooks"]["before_success"] = diverge
+    stmt = f"SELECT * FROM lakehouse.rewrite_data_files('repair_bytes', {pin}, dry_run => false)"
+    expect_error(c.db, stmt, "40003", "reconcile")
+    state = c.origin["state"]["repair_binary"]
+    state["pointer"] = f"{c.locations['repair_binary']}/{uuid4().hex}.json"
+    c.origin["objects"]["/" + state["pointer"].split("://", 1)[1]] = state["metadata"]
+    result = call("dry_run => false")
+    assert result["status"] == "replayed" and len(c.snapshot_posts("repair_binary")) == 1
+    assert plan["bytes_out"] == result["bytes_out"]
+    assert c.sql("SELECT score, coalesce(encode(label,'hex'),'NULL') FROM repair_bytes ORDER BY 1,2") == before
+    [(_, rows)] = data_files(c.origin, c.locations["repair_binary"])
+    assert sorted(rows, key=repr) == sorted(
+        [(i, b) for i in range(3) for b in (bytes.fromhex("ff0001"), b"", None)], key=repr)
+    c.report(case="repair-binary")
+
+
+def repair_commit_fences(c, stock=False):
+    """Reuse the fault origin for replacement conflicts and dropped replies."""
+    c.sql(f"CREATE FOREIGN TABLE repair_input(score bigint, label text) SERVER fdwcat "
+          f"OPTIONS (table '{c.db}.repair', writable 'true')")
+    for i in range(3):
+        c.sql(f"INSERT INTO repair_input VALUES ({i}, 'same')")
+    c.sql("INSERT INTO repair_input SELECT g, md5(g::text) FROM generate_series(4, 1000) g")
+    before = committed_rows(c.db, "repair_input")
+    inventory = "SELECT file_path FROM lakehouse.data_files('repair_input') WHERE file_size_in_bytes > 4096"
+    keep = c.sql(inventory)
+    assert keep and "\n" not in keep
+    source = c.sql("SELECT max(snapshot_id_resolved) FROM lakehouse.data_files('repair_input')")
+
+    def replace(pin):
+        return ("SELECT row_to_json(r) FROM lakehouse.rewrite_data_files("
+                f"'repair_input', {pin}, target_size => '128MB', max_input_file_bytes => 4096, dry_run => false) r")
+
+    state = c.origin["state"]["repair"]
+
+    def duplicate_inline_head(pin):
+        # Keep the metadata object read at open intact. Only the fresh
+        # inline view has a second, inconsistent definition of the head.
+        original = state["metadata"]
+        md = json.loads(original)
+        md["snapshots"].append(dict(md["snapshots"][-1],
+                                    **{"manifest-list": md["snapshots"][0]["manifest-list"]}))
+        state["metadata"] = json.dumps(md).encode()
+        c.resets()
+        expect_error(c.db, replace(pin), "40001")
+        assert not c.origin["posts"] and not c.origin["puts"]
+        state["metadata"] = original
+
+    def catalog_target(mib):
+        md = json.loads(state["metadata"])
+        md.setdefault("properties", {}).update({
+            "write.target-file-size-bytes": str(mib << 20),
+            "write.parquet.row-group-size-bytes": str(64 << 20)})
+        state["metadata"] = json.dumps(md).encode()
+        state["pointer"] = f"{c.locations['repair']}/{uuid4().hex}.json"
+        c.origin["objects"]["/" + state["pointer"].split("://", 1)[1]] = state["metadata"]
+
+    duplicate_inline_head(source)
+    original = state.copy()
+    broken = json.loads(state["metadata"])
+    broken["last-sequence-number"] = 1
+    state["metadata"] = json.dumps(broken).encode()
+    catalog_target(128)
+    c.resets()
+    expect_error(c.db, replace(source), "40001")
+    assert not c.origin["puts"] and not c.origin["posts"]
+    state.update(original)
+    # A damaged sequence must not propagate to a carried or deleted
+    # entry. Give each test input a fresh immutable manifest and list.
+    from avro.datafile import DataFileReader, DataFileWriter
+    from avro.io import DatumReader, DatumWriter
+    import avro.schema
+    from io import BytesIO
+
+    def alter_avro(uri, mutate, headers=None, defect=None):
+        blob = c.origin["objects"]["/" + uri.split("://", 1)[1]]
+        with DataFileReader(BytesIO(blob), DatumReader()) as reader:
+            definition = json.loads(reader.GetMeta("avro.schema"))
+            if defect:
+                fields = definition["fields"]
+                if defect == "missing_file_content":
+                    fields = next(f for f in fields if f["name"] == "data_file")["type"]["fields"]
+                name = defect if defect in ("sequence_number", "min_sequence_number") else "content"
+                content = next(f for f in fields if f["name"] == name)
+                if defect == "long_content":
+                    content["type"] = "long"
+                else:
+                    fields.remove(content)
+            schema = avro.schema.parse(json.dumps(definition))
+            meta = reader.meta.copy()
+            rows = list(reader)
+        if defect == "missing_file_content":
+            rows[0]["data_file"].pop("content")
+        elif defect in ("missing_list_content", "sequence_number", "min_sequence_number"):
+            for row in rows:
+                row.pop("content" if defect == "missing_list_content" else defect)
+        mutate(rows)
+        out = BytesIO()
+        with DataFileWriter(out, DatumWriter(), schema) as writer:
+            for key, value in (meta | (headers or {})).items():
+                if not key.startswith("avro.") and value is not None:
+                    writer.SetMeta(key, value)
+            for row in rows:
+                writer.append(row)
+            writer.flush()
+            data = out.getvalue()
+        path = f"{c.locations['repair']}/{uuid4().hex}.avro"
+        c.origin["objects"]["/" + path.split("://", 1)[1]] = data
+        return path, len(data)
+
+    bad_headers = {
+        "v1_positive": {"format-version": b"1"},
+        "delete_header": {"content": b"deletes"},
+        "unknown_header": {"content": b"unknown"},
+        "missing_header": {"content": None},
+        "wrong_spec": {"partition-spec-id": b"42"},
+        "nonempty_spec": {"partition-spec": b'[{"source-id":1,"field-id":1000,"name":"score","transform":"identity"}]'},
+    }
+    list_defects = ("missing_list_content", "long_content", "min_sequence_number", "sequence_number")
+    for damage in (*list_defects, "inherited", "missing_file_content", "manifest", "data", "retained",
+                   "delete_content", "unknown_content",
+                   "minimum", "added_id", *bad_headers):
+        def mutate(rows, damage=damage):
+            if damage == "inherited":
+                # Every entry inherits sequence numbers from its manifest.
+                # The list is internally plausible but disagrees with history.
+                def inherit(records):
+                    records[0].update(sequence_number=None, file_sequence_number=None)
+                for row in rows:
+                    row.update(sequence_number=1, min_sequence_number=1)
+                    row["manifest_path"], row["manifest_length"] = alter_avro(row["manifest_path"], inherit)
+                return
+            if damage in list_defects:
+                if damage == "sequence_number":
+                    for row in rows:
+                        row["min_sequence_number"] = 0
+                if damage == "long_content":
+                    rows[0]["content"] = 1
+                return
+            if damage in ("delete_content", "unknown_content"):
+                rows[0]["content"] = 1 if damage == "delete_content" else 4
+                return
+            if damage == "manifest":
+                rows[0]["sequence_number"] = 8888
+                return
+            entry = rows[-1] if damage == "retained" else rows[0]
+            edits = {"minimum": {"sequence_number": 0}, "added_id": {"snapshot_id": 99999},
+                     "data": {"sequence_number": 9999}, "retained": {"sequence_number": 9999}}
+            entry["manifest_path"], entry["manifest_length"] = alter_avro(
+                entry["manifest_path"], lambda records: records[0].update(edits.get(damage, {})),
+                bad_headers.get(damage), damage if damage == "missing_file_content" else None)
+
+        md = json.loads(original["metadata"])
+        head = md["snapshots"][-1]
+        head["manifest-list"], _ = alter_avro(
+            head["manifest-list"], mutate, {"format-version": b"2"},
+            damage if damage in list_defects else None)
+        state["metadata"] = json.dumps(md).encode()
+        catalog_target(128)
+        c.resets()
+        for mode in ("dry_run => true", "exact => true", "dry_run => false"):
+            expect_error(c.db, replace(source).replace("dry_run => false", mode), "40001")
+        assert not c.origin["posts"] and not c.origin["puts"]
+        state.update(original)
+
+    # The final catalog load can disagree with its stored object, or
+    # agree with a new object that silently redefines an existing ID.
+    for mutation in ("manifest-list", "sequence", "field", "partition"):
+        damaged = json.loads(state["metadata"])
+        if mutation == "manifest-list":
+            damaged["snapshots"][-1]["manifest-list"] = damaged["snapshots"][0]["manifest-list"]
+        elif mutation == "sequence":
+            damaged["snapshots"][-1]["sequence-number"] = 0
+        elif mutation == "field":
+            damaged["schemas"][0]["fields"][0]["id"] = 3
+        else:
+            damaged["partition-specs"][0]["fields"] = [
+                {"source-id": 1, "field-id": 1000, "name": "score", "transform": "identity"}]
+        alternate = f"{c.locations['repair']}/{uuid4().hex}.json"
+        changed = json.dumps(damaged).encode()
+        c.origin["objects"]["/" + alternate.split("://", 1)[1]] = changed
+
+        class FinalRefresh(dict):
+            def __getitem__(self, key):
+                if c.origin["loads"] == ["repair"] * 3:
+                    if key == "pointer":
+                        return alternate
+                    if key == "metadata" and mutation != "manifest-list":
+                        return changed
+                return super().__getitem__(key)
+
+        c.resets()
+        c.origin["state"]["repair"] = FinalRefresh(state)
+        try:
+            expect_error(c.db, replace(source), "40001")
+            assert c.origin["loads"] == ["repair"] * 3 and not c.origin["posts"]
+        finally:
+            c.origin["state"]["repair"] = state
+
+    c.resets()
+    hooks = c.origin["hooks"]
+    hooks["move_main_before"] = {"repair": 987654}
+    expect_error(c.db, replace(source), "40001")
+    assert len(c.snapshot_posts("repair")) == 1
+    assert committed_rows(c.db, "repair_input") == before
+    c.resets()
+    # The conflict hook only advances inline metadata. Publish its new
+    # metadata object as well before starting a fresh writer session.
+    catalog_target(128)
+    if not stock:
+        c.sql(f"CREATE TABLE repair_stage(score bigint, label text) USING lakehouse "
+              f"WITH(write_mode='staged'); SELECT lakehouse.attach_table("
+              f"'repair_stage','{c.db}.repair','fdwcat'); SELECT lakehouse.adopt_base('repair_stage')")
+        base = ("SELECT base_snapshot_id FROM lakehouse.managed_tables "
+                "WHERE relid='repair_stage'::regclass")
+        staged_replay = replace(987654).replace("'repair_input'", "'repair_stage'")
+        assert c.sql(base) == "987654"
+        assert committed_rows(c.db, "repair_stage") == before
+    # Simulate a metadata-only policy change on the fresh base.
+    retention = {"min-snapshots-to-keep": 250, "max-snapshot-age-ms": 2592000000}
+    fresh = json.loads(state["metadata"])
+    fresh["refs"]["main"].update(retention)
+    state["metadata"] = json.dumps(fresh).encode()
+    catalog_target(128)
+    hooks["drop_reply"] = {"repair"}
+    expect_error(c.db, replace(987654), "40003")
+    del hooks["drop_reply"]
+    [request] = c.snapshot_posts("repair")
+    [ref] = [u for u in request["updates"] if u["action"] == "set-snapshot-ref"]
+    assert ref["ref-name"] == "main" and retention.items() <= ref.items(), ref
+    kinds = {r["type"] for r in request["requirements"]}
+    assert {"assert-table-uuid", "assert-ref-snapshot-id", "assert-current-schema-id",
+            "assert-default-spec-id"} <= kinds, kinds
+    c.resets()
+    duplicate_inline_head(987654)
+    # Reconciliation must check the actual manifests and metrics even
+    # when inline metadata and its object agree about the damaged child.
+    original = state["metadata"]
+    # After validating the first child view, do not accept the same ID
+    # with different contents on the final lookup.
+    md = json.loads(original)
+    md["snapshots"][-1]["timestamp-ms"] += 1
+    alternate = f"{c.locations['repair']}/{uuid4().hex}.json"
+    changed = json.dumps(md).encode()
+    c.origin["objects"]["/" + alternate.split("://", 1)[1]] = changed
+    mutation = "timestamp"
+    c.resets()
+    c.origin["state"]["repair"] = FinalRefresh(state)
+    try:
+        expect_error(c.db, replace(987654), "40001")
+        assert c.origin["loads"] == ["repair"] * 3 and not c.origin["posts"]
+    finally:
+        c.origin["state"]["repair"] = state
+
+    for field in ("manifest-list", "sequence-number", "schema-id", "last-sequence-number",
+                  "deleted-data-files", "added-files-size", "duplicate-schema", "duplicate-spec",
+                  "content", "added_files_count", "added_snapshot_id", "identifier-field-ids", "write-default",
+                  "pgdatalake.rewrite-outputs-sha256"):
+        md = json.loads(original)
+        child = md["snapshots"][-1]
+        if field == "manifest-list":
+            child[field] = md["snapshots"][0][field]
+        elif field in ("content", "added_files_count", "added_snapshot_id"):
+            def corrupt_list(rows, field=field):
+                added = next(row for row in rows if row["added_files_count"])
+                added[field] = {"content": 1, "added_files_count": 0, "added_snapshot_id": 987654}[field]
+            child["manifest-list"], _ = alter_avro(child["manifest-list"], corrupt_list)
+        elif field == "identifier-field-ids":
+            md["schemas"][0][field] = []
+        elif field == "write-default":
+            md["schemas"][0]["fields"][1][field] = "different"
+        elif field == "duplicate-schema":
+            md["schemas"].append(md["schemas"][0])
+        elif field == "duplicate-spec":
+            md["partition-specs"].append(md["partition-specs"][0])
+        elif field == "sequence-number":
+            child[field] = 0
+        elif field == "schema-id":
+            child[field] += 1
+        elif field == "last-sequence-number":
+            md[field] = 1
+        else:
+            child["summary"][field] = "500"
+        state["metadata"] = json.dumps(md).encode()
+        catalog_target(128)
+        expect_error(c.db, replace(987654), "40001")
+        if not stock:
+            expect_error(c.db, staged_replay, "40001")
+            assert c.sql(base) == "987654"
+            assert committed_rows(c.db, "repair_stage") == before
+        assert not c.origin["posts"] and not c.origin["puts"]
+    state["metadata"] = original
+    # An explicit target wins before clamping the 64 MiB group, even
+    # when a lower-priority property changes across lost-reply recovery.
+    catalog_target(32)
+    receipt = json.loads(c.sql(replace(987654)))
+    assert (receipt["status"], receipt["files_in"], receipt["files_out"]) == ("replayed", 3, 1)
+    if not stock:
+        assert json.loads(c.sql(staged_replay)) == receipt
+        assert c.sql(base) == str(receipt["new_snapshot"])
+        assert committed_rows(c.db, "repair_stage") == before
+    assert not c.origin["posts"] and not c.origin["puts"]
+    catalog_target(1)
+    assert json.loads(c.sql(replace(987654))) == receipt
+    c.sql("ALTER FOREIGN TABLE repair_input OPTIONS (ADD target_file_size '32MB')")
+    assert json.loads(c.sql(replace(987654))) == receipt
+    assert not c.origin["posts"] and not c.origin["puts"]
+    # Model a legacy relation with an invalid lower-priority target.
+    c.sql("""ALTER FOREIGN DATA WRAPPER lakehouse_fdw NO VALIDATOR;
+             ALTER FOREIGN TABLE repair_input OPTIONS (SET target_file_size '1MB');
+             ALTER FOREIGN DATA WRAPPER lakehouse_fdw VALIDATOR lakehouse.lakehouse_fdw_validator;""")
+    assert json.loads(c.sql(replace(987654))) == receipt
+    expect_error(c.db, replace(987654).replace("target_size => '128MB', ", ""), "22023")
+    assert not c.origin["posts"] and not c.origin["puts"]
+    c.sql("ALTER FOREIGN TABLE repair_input OPTIONS (SET target_file_size '32MB')")
+    assert c.sql(inventory) == keep
+    assert committed_rows(c.db, "repair_input") == before
+    # Each input was a one-row append. The new list must report the
+    # deletion locally, without charging the whole repair to each manifest.
+    md = json.loads(c.origin["state"]["repair"]["metadata"])
+    child = next(s for s in md["snapshots"] if s["snapshot-id"] == receipt["new_snapshot"])
+    objects = c.origin["objects"]
+    listing = avro_records(objects["/" + child["manifest-list"].split("://", 1)[1]])
+    [added] = [m for m in listing if m["added_snapshot_id"] == child["snapshot-id"]
+               and m["added_files_count"]]
+    [new] = avro_records(objects["/" + added["manifest_path"].split("://", 1)[1]])
+    assert new["file_sequence_number"] == child["sequence-number"], new
+    changed = [m for m in listing if m["deleted_files_count"]]
+    assert len(changed) == 3, changed
+    for manifest in [added, *changed]:
+        blob = objects["/" + manifest["manifest_path"].split("://", 1)[1]]
+        with DataFileReader(BytesIO(blob), DatumReader()) as reader:
+            meta = reader.meta
+            assert meta["format-version"] == b"2" and meta["content"] == b"data"
+            assert json.loads(meta["partition-spec"]) == []
+            assert int(meta["partition-spec-id"]) == manifest["partition_spec_id"]
+            schema = json.loads(meta["schema"])
+            assert schema["schema-id"] == int(meta["schema-id"]) == child["schema-id"]
+            assert schema["identifier-field-ids"] == [2]
+            assert schema["fields"][1]["write-default"] == "initial"
+            actual = [(f["id"], f["name"], f["type"], f["required"]) for f in schema["fields"]]
+            assert actual == [(f["id"], f["name"], f["type"], f["required"])
+                              for f in md["schemas"][0]["fields"]]
+    for m in changed:
+        assert m["added_snapshot_id"] == child["snapshot-id"], m
+        assert m["sequence_number"] == child["sequence-number"], m
+        assert m["deleted_rows_count"] == m["deleted_files_count"] == 1, m
+        [removed] = avro_records(objects["/" + m["manifest_path"].split("://", 1)[1]])
+        assert removed["status"] == 2 and removed["snapshot_id"] == child["snapshot-id"], removed
+        assert removed["file_sequence_number"] < m["sequence_number"], removed
+    c.report(case="repair-conflict-and-unknown-replay")
+
+
 def encoded_rows(c, stock):
     """UTF8 bytes determine admission and output even on a LATIN1 server."""
     paths = ["ev_b"]
@@ -1268,10 +1729,11 @@ def b16_policy_rollback(c, stock):
 
 
 def exercise(db, directory, stock, latin=False):
-    ns_uuid = {"cow_repeat": uuid4(), "events": uuid4(), "eventsb": uuid4(), "events_dates": uuid4(),
+    ns_uuid = {"cow_repeat": uuid4(), "repair_binary": uuid4(), "repair": uuid4(), "events": uuid4(), "eventsb": uuid4(), "events_dates": uuid4(),
                "events_nan": uuid4(), "events_wide": uuid4()}
     ns_uuid["restored"] = uuid4()
     ns_uuid["float_bits"] = uuid4()
+    ns_uuid.update({name: uuid4() for name in EVOLVED})
     locations = {name: f"s3://warehouse/{db}{name}" for name in ns_uuid}
     objects = {"/v1/config?warehouse=smoke":
                b'{"defaults": {}, "overrides": {"prefix": "enrolled"}}'}
@@ -1279,10 +1741,12 @@ def exercise(db, directory, stock, latin=False):
     for name, uid in ns_uuid.items():
         d = directory / name
         d.mkdir()
-        rows = {"float_bits": 0, "restored": 0, "cow_repeat": 0, "events": BASE_ROWS, "eventsb": 0, "events_dates": 0, "events_nan": 0,
-                "events_wide": 0}[name]
-        if rows:
-            materialize(d, locations[name], uid, 1, rows)
+        rows = BASE_ROWS if name == "events" else 0
+        if rows or name in EVOLVED:
+            if rows:
+                materialize(d, locations[name], uid, 1, rows)
+            else:
+                evolved_files(d, locations[name], uid, name)
             for path in d.iterdir():
                 objects[f"/{locations[name].split('://', 1)[1]}/{path.name}"] = path.read_bytes()
         else:
@@ -1291,7 +1755,10 @@ def exercise(db, directory, stock, latin=False):
                         {"id": 1, "name": "score", "type": "long", "required": False},
                         {"id": 2, "name": "f", "type": "double", "required": False},
                         {"id": 3, "name": "r", "type": "float", "required": False}],
-                      "events_dates": [
+                     "repair_binary": [
+                        {"id": 1, "name": "score", "type": "long", "required": False},
+                        {"id": 2, "name": "label", "type": "binary", "required": False}],
+                     "events_dates": [
                         {"id": 1, "name": "score", "type": "long", "required": False},
                         {"id": 2, "name": "d", "type": "date", "required": False}],
                      "events_nan": [
@@ -1302,10 +1769,14 @@ def exercise(db, directory, stock, latin=False):
                         {"id": 2, "name": "label", "type": "string", "required": False},
                         {"id": 3, "name": "f", "type": "double", "required": False}]}.get(
                             name, analyze.FIELDS)
+            schema = {"type": "struct", "schema-id": 0, "fields": fields}
+            if name == "repair":
+                schema["identifier-field-ids"] = [2]
+                schema["fields"] = [fields[0], dict(fields[1], **{"write-default": "initial"})]
             (d / "metadata.json").write_text(json.dumps({
                 "format-version": 2, "table-uuid": str(uid), "location": locations[name],
                 "last-sequence-number": 0, "last-updated-ms": 1, "last-column-id": 2,
-                "schemas": [{"type": "struct", "schema-id": 0, "fields": fields}],
+                "schemas": [schema],
                 "current-schema-id": 0,
                 "partition-specs": [{"spec-id": 0, "fields": []}], "default-spec-id": 0,
                 "last-partition-id": 999, "sort-orders": [{"order-id": 0, "fields": []}],
@@ -1361,6 +1832,9 @@ def exercise(db, directory, stock, latin=False):
             nonfinite_staged(c)
             float_roundtrip(c)
         ambiguous_write_head(c)
+        repair_commit_fences(c, stock)
+        repair_binary(c)
+        repair_field_ids(c)
     print("fdw-direct-write: all cases green", flush=True)
 
 

@@ -1,6 +1,6 @@
 # Stock PostgreSQL 19 FDW
 
-This source-build preview targets Linux and an unmodified PostgreSQL 19 installation with PGXS and server headers. It registers the `lakehouse` extension (version `1.2-fdw`), the `lakehouse_fdw` wrapper and `lakehouse.version()`. It uses the same Iceberg reader as the fork. Use a separate PostgreSQL installation prefix for the managed distribution, which has its own `lakehouse.control` and extension upgrade graph.
+This source-build preview targets Linux and an unmodified PostgreSQL 19 installation with PGXS and server headers. It registers the `lakehouse` extension (version `1.3-fdw`), the `lakehouse_fdw` wrapper and `lakehouse.version()`. It uses the same Iceberg reader as the fork. Use a separate PostgreSQL installation prefix for the managed distribution, which has its own `lakehouse.control` and extension upgrade graph.
 
 From this directory, with GNU Make 4.3+, a C compiler, Python 3, rustup and cbindgen on PATH:
 
@@ -24,6 +24,8 @@ SELECT id FROM events_at_snapshot ORDER BY id;
 ```
 
 Direct appends are opt-in per foreign table (`OPTIONS (writable 'true')`) and append-only: `INSERT` and `COPY FROM` stage their rows for the transaction and commit one Iceberg append snapshot per table at PostgreSQL's pre-commit, through the same writer the managed distribution uses. `UPDATE`, `DELETE`, `TRUNCATE` and `MERGE` stay refused, as does every write to a table without the option. The commit unit is the transaction, so `ROLLBACK` and `ROLLBACK TO SAVEPOINT` leave no snapshot; every transaction pays its own object-store round trips and produces its own files ([module 05b](../../../../../specs/lakehouse/modules/05b-fdw-direct-writes.md)). The `fdw-direct-write-check.py --stock` fixture qualifies the band on this package; the [writer options](../../../../../specs/lakehouse/modules/05d-parquet-emission.md) include `lakehouse.target_file_size`; `lakehouse.commit_retries` (default 3) bounds the attempts an append commit makes after a requirement conflict, and `lakehouse.direct_stage_max_size` (default 256 MB) the memory a direct append stages before streaming rows into the writer, as on the managed distribution.
+
+Version 1.3-fdw adds [pinned file repair](../../../../../specs/lakehouse/08-maintenance.md#21-pinned-replacement) for writable foreign tables. Grant EXECUTE explicitly to the owner. Use a standalone SELECT with an explicit snapshot. The default is a dry run.
 
 Version 1.2-fdw adds [owner file inventory and health](../../../../../specs/lakehouse/modules/08-file-inventory.md). The administrator grants EXECUTE explicitly. Each call checks ownership and uses the caller's mapping.
 

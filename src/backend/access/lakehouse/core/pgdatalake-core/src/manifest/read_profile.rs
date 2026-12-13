@@ -9,6 +9,7 @@ use super::{
 pub(crate) struct ManifestReadProfile {
     table_version: FormatVersion,
     scoped: bool,
+    replacement: bool,
 }
 
 impl ManifestReadProfile {
@@ -16,6 +17,15 @@ impl ManifestReadProfile {
         Self {
             table_version,
             scoped,
+            replacement: false,
+        }
+    }
+
+    pub(crate) fn replacement(table_version: FormatVersion) -> Self {
+        Self {
+            table_version,
+            scoped: false,
+            replacement: true,
         }
     }
 
@@ -24,6 +34,7 @@ impl ManifestReadProfile {
             bytes,
             Some(self.table_version),
             self.scoped && self.table_version == FormatVersion::V3,
+            self.replacement,
         )
     }
 
@@ -42,6 +53,7 @@ impl ManifestReadProfile {
             Some(self.table_version),
             scope,
             Some(list_entry.added_snapshot_id),
+            self.replacement.then_some(list_entry),
         )?;
         // Legacy scans consume partition names directly.
         Ok((entries, !self.scoped || bound_by_id))

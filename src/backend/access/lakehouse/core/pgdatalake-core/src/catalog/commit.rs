@@ -284,6 +284,21 @@ pub(crate) fn validate_staged_base(
     Ok(spec.spec_id)
 }
 
+impl TableUpdate {
+    /// Moving main must preserve its retention policy from this attempt's
+    /// refreshed metadata, even if no new snapshot accompanied the change.
+    pub(crate) fn advance_main(base: &TableMetadata, snapshot_id: i64) -> Self {
+        let main = base.refs.get("main");
+        Self::SetSnapshotRef {
+            ref_name: "main".into(),
+            kind: RefKind::Branch,
+            snapshot_id,
+            min_snapshots_to_keep: main.and_then(|r| r.min_snapshots_to_keep).map(i64::from),
+            max_snapshot_age_ms: main.and_then(|r| r.max_snapshot_age_ms),
+        }
+    }
+}
+
 impl RestCatalog {
     /// Package the writer's immutable append snapshot for a bound v2 table
     /// on main. Preparation performs no network calls or catalog mutations.
@@ -297,7 +312,6 @@ impl RestCatalog {
         manifest_list_digest: [u8; 32],
     ) -> Result<PreparedPublication, RestError> {
         let spec_id = validate_staged_base(base, identity.table_uuid)?;
-        let main = base.refs.get("main");
         let expected_parent = base.scan_head();
         if !scoped_manifest_location(&base.location, &snapshot.manifest_list) {
             return Err(RestError::Decode(
@@ -347,15 +361,7 @@ impl RestCatalog {
         ];
         let updates = [
             TableUpdate::AddSnapshot { snapshot },
-            TableUpdate::SetSnapshotRef {
-                ref_name: "main".into(),
-                kind: RefKind::Branch,
-                snapshot_id,
-                min_snapshots_to_keep: main
-                    .and_then(|reference| reference.min_snapshots_to_keep)
-                    .map(i64::from),
-                max_snapshot_age_ms: main.and_then(|reference| reference.max_snapshot_age_ms),
-            },
+            TableUpdate::advance_main(base, snapshot_id),
         ];
         let payload = serialize_commit(&requirements, &updates)?;
         if payload.len() > MAX_STAGED_REQUEST_BYTES {
@@ -526,6 +532,7 @@ mod tests {
                 last_sequence_number: Some(1),
                 schemas: vec![Schema {
                     struct_type: IcebergTypeMarker::Struct,
+                    identifier_field_ids: Vec::new(),
                     schema_id: 0,
                     fields: vec![],
                 }],

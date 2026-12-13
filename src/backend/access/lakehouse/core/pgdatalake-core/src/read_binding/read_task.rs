@@ -544,6 +544,7 @@ fn delete_key_schema(schema: &Schema, dropped: &IcebergFields) -> Schema {
                     r#type: ty.clone(),
                     doc: None,
                     initial_default: None,
+                    write_default: None,
                 }),
         );
     extended
@@ -759,6 +760,7 @@ mod v3_position_tests {
         use crate::catalog::metadata::{Field, IcebergType, Schema};
         let schema = Schema {
             struct_type: crate::catalog::metadata::IcebergTypeMarker::Struct,
+            identifier_field_ids: Vec::new(),
             schema_id: 2,
             fields: vec![Field {
                 id: 1,
@@ -767,6 +769,7 @@ mod v3_position_tests {
                 r#type: IcebergType::Long,
                 doc: None,
                 initial_default: None,
+                write_default: None,
             }],
         };
         let dropped = BTreeMap::from([
