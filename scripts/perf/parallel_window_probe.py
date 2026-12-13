@@ -42,7 +42,76 @@ def check_capacity(cur, traffic, size):
 
 
 
-def probe(db, directory, capacity):
+def check_validated(cur, traffic, size, files, denied):
+    """Reopen the same files under fresh statement handles, then revoke one."""
+    cur.execute("SET max_parallel_workers_per_gather = 0")
+    cur.execute("SET lakehouse.read_window_growth = 'bulk'")
+    cur.execute("SELECT pg_size_bytes(current_setting('lakehouse.cross_execution_cache'))")
+    assert cur.fetchone() == (0,)
+    query = "SELECT count(*), sum(score), count(DISTINCT label) FROM events"
+    for step in ("off", "cold", "warm", "bypass", "denied", "purge", "refill"):
+        if step in ("cold", "refill"):
+            cur.execute("SET lakehouse.cross_execution_cache='16MB'")
+        if step == "purge":
+            cur.execute("RESET lakehouse.cross_execution_cache")
+        if step in ("bypass", "denied"):
+            cur.execute("SET lakehouse.cache_enabled = %s", ("off" if step == "bypass" else "on",))
+        if step == "denied":
+            denied.add(denied_path)
+            try:
+                cur.execute(query)
+            except psycopg2.Error as error:
+                assert "denied" in str(error).lower(), error
+                print(json.dumps(dict(step=step, rejected=True)), flush=True)
+            else:
+                raise AssertionError("warm data survived revocation")
+            finally:
+                denied.clear()
+            continue
+        traffic.clear()
+        cur.execute(query)
+        result = tuple(map(int, cur.fetchone()))
+        assert result == (size, size * (size - 1) // 2, 3)
+        data = [(p, n) for p, part, n in traffic if part and p.endswith(".parquet")]
+        denied_path = data[0][0]
+        probes = sum(n == 0 for _, n in data)
+        fetched = sum(n for _, n in data)
+        print(json.dumps(dict(step=step, ranges=len(data), validated=probes, data_bytes=fetched,
+                              other=len(traffic)-len(data), result=result)), flush=True)
+        assert len(set(path for path, _ in data)) == files
+        if step == "off":
+            baseline = fetched
+            assert baseline > 0
+        if step == "warm":
+            assert probes == len(data) == files and fetched == 0
+        else:
+            assert probes == 0 and fetched == baseline
+
+    # A single projected column overlaps the already cached footer.
+    cur.execute("RESET lakehouse.cross_execution_cache")
+    check_projection(cur, traffic, size, files, split_bucket=False)
+
+
+def check_projection(cur, traffic, size, files, split_bucket):
+    """Only data files sharing the actual statement handle can reuse ranges."""
+    cur.execute("SET max_parallel_workers_per_gather = 0")
+    cur.execute("SET lakehouse.read_window_growth = 'bulk'")
+    cur.execute("SET lakehouse.cross_execution_cache='16MB'")
+    control = "split" if split_bucket else "one_column"
+    for attempt in ("cold", "repeat"):
+        traffic.clear()
+        cur.execute("SELECT sum(score) FROM events")
+        assert cur.fetchone() == (size * (size - 1) // 2,)
+        data = [n for p, part, n in traffic if part and p.endswith(".parquet")]
+        print(json.dumps(dict(step=f"{control}_{attempt}", ranges=len(data),
+                              validated=data.count(0), data_bytes=sum(data))), flush=True)
+        if not split_bucket and attempt == "repeat":
+            assert len(data) == data.count(0) == files
+        else:
+            assert data and all(data)
+
+
+def probe(db, directory, capacity, validated, split_bucket=False):
     files, rows = (16, 500_000) if capacity else (12, 40_000)
     size = files * rows
     location = f"s3://warehouse/{db}"
@@ -53,8 +122,11 @@ def probe(db, directory, capacity):
     objects[config] = b'{"defaults": {}, "overrides": {"prefix": "enrolled"}}'
     objects[route] = json.dumps({"metadata-location": f"{location}/metadata.json",
                                  "metadata": json.loads((directory / "metadata.json").read_bytes())}).encode()
+    if split_bucket:
+        objects[f"/other/{db}/metadata.json"] = objects.pop(f"/warehouse/{db}/metadata.json")
+        objects[route] = objects[route].replace(b"s3://warehouse/", b"s3://other/", 1)
     traffic = []
-    with (fixture.revocable_origins(objects, traffic=traffic) as (endpoint, calls, _),
+    with (fixture.revocable_origins(objects, traffic=traffic) as (endpoint, calls, denied),
           closing(psycopg2.connect(dbname=db)) as conn, conn.cursor() as cur):
         conn.autocommit = True
         fixture.sql(db, f"""
@@ -74,6 +146,10 @@ def probe(db, directory, capacity):
                     "ORDER BY name")
         print(json.dumps(dict(settings=cur.fetchall(), data_bytes=sum(
             len(body) for path, body in objects.items() if path.endswith('.parquet')))))
+        if split_bucket:
+            return check_projection(cur, traffic, size, files, split_bucket=True)
+        if validated:
+            return check_validated(cur, traffic, size, files, denied)
         if capacity:
             return check_capacity(cur, traffic, size)
         cur.execute("SET lakehouse.scan_parallelism = 4")
@@ -126,12 +202,14 @@ def probe(db, directory, capacity):
 if __name__ == "__main__":
     if not __debug__ or not os.environ.get("PGHOST", "").startswith("/"):
         raise SystemExit("Use assertions and a disposable PostgreSQL fork on a local socket.")
-    if sys.argv[1:] not in ([], ["--capacity"]):
-        raise SystemExit("Use no arguments or --capacity")
-    name = "bulk_" + uuid4().hex
-    subprocess.run(["createdb", name], check=True)
-    try:
-        with TemporaryDirectory() as tmp:
-            probe(name, Path(tmp), bool(sys.argv[1:]))
-    finally:
-        subprocess.run(["dropdb", name], check=True)
+    if sys.argv[1:] not in ([], ["--capacity"], ["--validated"]):
+        raise SystemExit("Use no arguments, --validated or --capacity")
+    validated = "--validated" in sys.argv
+    for split in ([False, True] if validated else [False]):
+        name = "bulk_" + uuid4().hex
+        subprocess.run(["createdb", name], check=True)
+        try:
+            with TemporaryDirectory() as tmp:
+                probe(name, Path(tmp), "--capacity" in sys.argv, validated, split_bucket=split)
+        finally:
+            subprocess.run(["dropdb", name], check=True)

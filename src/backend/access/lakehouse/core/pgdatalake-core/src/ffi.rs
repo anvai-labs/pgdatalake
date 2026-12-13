@@ -606,6 +606,9 @@ pub unsafe extern "C" fn pg_datalake_scan_new_bound_interruptible(
                 .prepare()?
         } else {
             let client = CatalogClient::new(&endpoint, &warehouse, &token, &s3)?;
+            let explicit = s3.endpoint.is_some()
+                && s3.access_key_id.is_some()
+                && s3.secret_access_key.is_some();
             let (plan, s3, schema, authority) = client.scan_table_observed(
                 &ns_levels,
                 &table,
@@ -613,6 +616,7 @@ pub unsafe extern "C" fn pg_datalake_scan_new_bound_interruptible(
                 selector.as_ref(),
             )?;
             PreparedReadPlan::legacy_under(plan, schema, s3, predicate, authority)?
+                .with_static_data_grant(explicit)
         };
         Ok(ScanSession::from_read_plan(read))
     });
@@ -3167,6 +3171,12 @@ pub unsafe extern "C" fn pg_datalake_write_verify_marker(
             0
         }
     }
+}
+
+/// PostgreSQL backend budget for validated Parquet ranges. Zero purges.
+#[no_mangle]
+pub extern "C" fn pg_datalake_core_data_cache_set_kb(kb: i32) {
+    crate::reuse::ranges::set_capacity(u64::try_from(kb).unwrap_or_default() * 1024);
 }
 
 /// Initialize or resize the per-backend cache on each assignment of

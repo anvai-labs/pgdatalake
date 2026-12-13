@@ -41,6 +41,7 @@ pub fn enabled() -> bool {
 /// cold-warm A/B in one backend). Safe by §6.2 — a cleared entry is a
 /// miss, never a wrong answer.
 pub fn clear() {
+    crate::reuse::ranges::clear();
     let mut inner = global().inner.lock().unwrap();
     inner.map.clear();
     inner.used = 0;
@@ -130,7 +131,7 @@ impl BlockCache {
         offset: u64,
         len: u64,
     ) -> Result<Vec<u8>, StorageError> {
-        if !enabled() {
+        if !enabled() || io.data_lease.is_some() {
             return io.get_range(key, offset, len);
         }
         let sk = Self::scoped_key(io, scope, key, Some((offset, len)));
@@ -149,7 +150,7 @@ impl BlockCache {
         offset: u64,
         len: u64,
     ) -> Result<Vec<u8>, StorageError> {
-        if !enabled() {
+        if !enabled() || io.data_lease.is_some() {
             return io.get_range_async(key, offset, len).await;
         }
         let sk = Self::scoped_key(io, scope, key, Some((offset, len)));
@@ -172,7 +173,7 @@ impl BlockCache {
         offset: u64,
         len: u64,
     ) -> Result<(Vec<u8>, Option<ObjectMetadata>), StorageError> {
-        if !enabled() {
+        if !enabled() || io.data_lease.is_some() {
             return io
                 .get_range_with_meta_async(key, offset, len)
                 .await
@@ -377,6 +378,7 @@ impl CacheInner {
 /// may disappear before the last handle, and an unused handle has no effect
 /// on global initialization.
 pub(crate) struct ScopeGuard {
+    pub(crate) admissions: crate::reuse::ranges::Admissions,
     scope: Arc<str>,
     caches: Mutex<Vec<Weak<Mutex<CacheInner>>>>,
 }
@@ -385,6 +387,7 @@ impl ScopeGuard {
     pub(crate) fn new(scope: Arc<str>) -> Self {
         Self {
             scope,
+            admissions: crate::reuse::ranges::Admissions::default(),
             caches: Mutex::default(),
         }
     }

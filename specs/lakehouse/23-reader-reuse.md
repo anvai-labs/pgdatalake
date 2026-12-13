@@ -1076,6 +1076,18 @@ See [spec 21 §6.5](21-cache-performance-plan.md#65-proposed-reuse-of-parquet-da
 for the independent validation gate. The planned cache directory in spec
 15 P2 has no runtime setting in this release.
 
+**Trial, 2026-12-13.** The separate validated range pool is owned by
+[spec 21 §6.5](21-cache-performance-plan.md#65-proposed-reuse-of-parquet-data-ranges).
+Its default budget is zero. When admitted, Parquet ranges bypass the
+handle block cache to avoid duplicate fills. Its one-byte probes share
+§6 request counters with metadata validation. A 304 counts one
+validated file, even if a subsequent range missed. An authorization
+failure counts once under auth failures. Read data bytes and requests
+from origin counters, not block-cache hits. The measurements below
+use a loopback origin and a serial leader. Workers that import a plan
+keep the existing per-open path.
+[Probe results](modules/fixtures/validated-ranges-20261213.jsonl)
+
 ### Design constraints for a future file tier
 
 These are proposed qualification criteria. They change no current setting.

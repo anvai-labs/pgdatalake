@@ -1036,9 +1036,10 @@ The existing [metadata policy](23-reader-reuse.md) validates whole
 metadata objects with a conditional range read when
 `lakehouse.reuse_metadata = validate`. Its default is off and
 `lakehouse.reuse_max_bytes` caps that store. It can refetch changed
-metadata. Sections 6.2 through 6.5 specify a separate proposed policy
-for immutable Parquet data. No data-file reuse across executions ships
-with this proposal.
+metadata. Sections 6.2 through 6.5 govern immutable Parquet data.
+The original design deferred implementation. The 2026-12-13 amendment
+adds a disabled qualification path so deployment owners can measure it
+without changing the default authorization boundary.
 
 ### 6.1 P0-a: qualify what a conditional read proves
 
@@ -1241,6 +1242,84 @@ footer with bytes validated for a different generation.
    scan using the same live handle is a different case from validation
    under a new handle.
 
+#### Backend-local qualification of §6.5
+
+Amended 2026-12-13. For operator qualification only, `lakehouse.cross_execution_cache` is a
+separate per-backend KiB budget. Zero disables and clears it. The default
+is zero. A nonzero setting requires a qualified direct static S3 deployment
+under §6.1. No provider is promoted by a loopback receipt. Admit only
+unbound Parquet data tasks with a declared file length and explicit static
+connection identity. Bound readers, delete objects and metadata retain
+their own authorization paths. No persistent files, shared-process storage,
+background warming or task export of bytes or grants.
+
+After normal snapshot and delete admission, key reusable ranges by the
+digest of the storage identity, bucket, key, table UUID, snapshot and schema.
+A live handle owns the permission to use a generation. On its first range,
+consume an ordinary exact response when cold or require a one-byte
+conditional probe returning 304 for a warm candidate. Check stored length
+before serving. Fail on a missing or weak tag, changed object, denied probe,
+incorrect range or failed precondition. Pin later misses with If-Match even
+after eviction. Retain only uncovered pieces of a completed response. Serve a spanning
+hit only when the disjoint pieces cover the complete request. Skip
+oversized fills. Do no IO under the index lock. Concurrent initial requests
+share one decision. Active reader buffers and handle bindings are separate
+from resident cached ranges. Report provider operations separately from
+legacy block-cache counters.
+
+Use only for a backend restricted to qualified, unencrypted endpoints.
+The operator must establish that contract for every eligible mapping.
+Require a caller-supplied endpoint, access key and secret, a shared
+statement authority and a manifest length. Check the data handle itself.
+A separate bucket opening a fresh handle bypasses the pool even when
+metadata used a shared handle. An imported plan carries no
+grant. The first 4,096 distinct bindings per live handle can participate.
+Additional bindings follow the ordinary path. The pool charges 1 KiB per
+file and per retained range in addition to payload. Evict least recently
+used files before copying. A first response supplies its own bytes, so
+a cold read pays no extra probe. A warm, partially covered file may pay
+one probe plus conditional fetches. Discard the candidate on failure.
+A transport error, including an unexpected full body, stops new admissions
+in this backend until the administrator resets the budget to zero. Pins
+on live handles survive that reset. Setting `lakehouse.cache_enabled` off
+bypasses reuse. Leave metadata validation unchanged.
+
+Reproduce on a disposable preloaded fork with a private Unix socket using
+[`python scripts/perf/parallel_window_probe.py --validated`](../../scripts/perf/parallel_window_probe.py)
+and the dependencies of the [parallel probe](modules/fixtures/parallel-window-20261213.md).
+The [local receipt](modules/fixtures/validated-ranges-20261213.jsonl) uses
+one backend, twelve files, 480,000 rows, bulk windows and a 16 MiB trial
+budget. Off and cold each read 2,887,776 Parquet bytes in 24 requests.
+The repeat validated twelve files, reading zero Parquet bytes. All three
+made five other requests. Bypass, purge and refill each transferred the
+cold data again. Denying one file failed the query. These are transfer
+counts. No SF10 latency, shared-worker hit rate, storage deployment
+qualification or disk-cache claim follows from this test.
+
+Regression checks in `reuse::ranges::ranges_tests` distinguish a 403
+from a discard, require one probe for simultaneous demands, require a
+fresh fetch after denial and check If-Match on a miss after eviction.
+Without discard the next request incorrectly probed the denied entry.
+Counting both events for one denial produced (1 probe, 1 denial, 1
+discard) where the test requires (1, 1, 0).
+
+The split-bucket control relocates only the metadata pointer. Both
+scans must issue ordinary reads. Checking only the plan admitted twelve
+conditional probes on the second execution. Checking the actual handle
+removed all twelve. The exact-fit test budgets one file and two disjoint
+ranges. Reserving a second file charge evicted both resident ranges
+during alternating reads, turning one validation into three requests.
+Recheck file residency after evicting for the range and reserve a new
+file charge only if needed.
+
+The single-column control exercises partial overlap of the projected
+chunk with the cached footer. Skipping the entire overlapping fill cost
+2,883,324 bytes on a warm repeat. Retaining only uncovered extents
+lets that same repeat use twelve probes and zero data bytes. The cold
+query still fetched 3,079,932 bytes. This trial addresses retention
+across requests. A separate reader change would be needed to remove
+the cold overlap.
+
 ## 7. Integration order and open decisions
 
 Merged #106 supplies required-column projection, completed-operation
@@ -1269,7 +1348,7 @@ flowchart LR
 |---|---|
 | C.2 GUC and defaults | Confirmed `lakehouse.read_coalescing` defaults off, with zero gap and a 64 KiB compressed union cap in this slice. |
 | Planned read sets | Confirmed internal Rust demand handling and existing scan ABI, with a Boolean setting hook. Any planned read-set FFI needs its own review. |
-| Slice D index | Decide before implementation. A bounded in-memory, per-backend candidate index fits the first experiment. A catalog table adds durability and new cross-backend authorization and lifecycle requirements. Both require fresh provider proof per execution. |
+| Slice D index | Decided 2026-12-13. The disabled trial uses a bounded, per-backend memory index with one range map per file and whole-file LRU eviction. A catalog table adds durability and new cross-backend authorization and lifecycle requirements. Both require fresh provider proof per execution. |
 | SF10 generation | Approve after the SF1 C.2 receipt. Use exact pins and a recorded file and row-group layout. Hold SF100 spend for the shaped SF10 result. |
 
 ## 8. Review questions (for Codex, v1 — dispositioned)

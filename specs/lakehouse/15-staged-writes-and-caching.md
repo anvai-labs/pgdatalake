@@ -820,6 +820,14 @@ Measure live request counts, resident memory and exact result digests before
 enabling wider reuse. Treat cache files as table data and restrict their
 directory to the service identity.
 
+**Qualification amendment (2026-12-13).** D3 still governs the block cache.
+[Spec 21 §6.5](21-cache-performance-plan.md#65-proposed-reuse-of-parquet-data-ranges)
+adds an independently budgeted, administrator-only trial for direct S3
+Parquet reads. Retain immutable bytes in backend memory at most until
+eviction, explicit purge or backend exit. A new handle must prove access
+again even for an exact range hit. Keep it disabled on unqualified stores.
+No file tier or sharing between backends is enabled by this amendment.
+
 **Closed handles (2026-12-12).** A remote handle's entries are dropped when
 the last clone of the handle goes. Until then they stayed until capacity
 evicted them, although no later statement could read them: in the matrix
