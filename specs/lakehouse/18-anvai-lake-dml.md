@@ -88,7 +88,7 @@ A file path and row ordinal identify an immutable physical row only for a specif
 
 Extension 1.34 adds a WAL-logged ledger for one pending DELETE per
 managed relation. A superuser can enable capture with
-`lakehouse.experimental_v3_delete` in a disposable session. It defaults
+`lakehouse.managed_v3_tombstone` in a disposable session. It defaults
 to off. The setting exists whatever the extension's version; in a
 database whose extension is still below 1.34 the ledger does not, and a
 matched DELETE is refused with `0A000` naming that version. The writer

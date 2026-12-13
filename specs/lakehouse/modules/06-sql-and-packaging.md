@@ -67,3 +67,10 @@ Even a successful `SHOW` of that placeholder does not enable the rewrite.
 The fork defaults to on. Reserving the prefix at load warns and removes
 legacy placeholders, so an old opt-out can silently lose effect if the
 warning is missed. A later `SET` of the old name fails with SQLSTATE 42602.
+
+Settings renamed cleanly (no deprecated alias; extension SQL version unchanged):
+
+| Previous name | Current name | Extension version |
+|---|---|---|
+| `lakehouse.telemetry_retention` | `lakehouse.telemetry_max_rows` | `1.43` |
+| `lakehouse.experimental_v3_delete` | `lakehouse.managed_v3_tombstone` | `1.43` |

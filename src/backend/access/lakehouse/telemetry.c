@@ -6,7 +6,7 @@
  * EXTENSION-INTERNAL table (REVOKE ALL FROM PUBLIC; inserts run as the
  * table owner via the RI-trigger user-context switch, so capture works
  * for every invoker without granting anything to anyone). Retention is
- * bounded by lakehouse.telemetry_retention (0 disables pruning, i.e.
+ * bounded by lakehouse.telemetry_max_rows (0 disables pruning, i.e.
  * unbounded retention).
  *
  * The admin-only exports (flush_query_stats,
@@ -62,10 +62,10 @@
 #include "portability/instr_time.h"
 
 extern bool lakehouse_telemetry_enabled;
-extern int	lakehouse_telemetry_retention;
+extern int	lakehouse_telemetry_max_rows;
 
 bool		lakehouse_telemetry_enabled = true;
-int			lakehouse_telemetry_retention = 100000;
+int			lakehouse_telemetry_max_rows = 100000;
 static bool lakehouse_telemetry_plan_rows = false;
 static bool lakehouse_telemetry_storage_attempts = false;
 
@@ -1013,8 +1013,8 @@ telemetry_flush(void)
 		 * the cap (a top-N sort on every commit is not acceptable on the
 		 * commit path); retention = 0 disables pruning entirely (unbounded)
 		 */
-		if (lakehouse_telemetry_retention > 0 &&
-			inserts_since_prune >= lakehouse_telemetry_retention)
+		if (lakehouse_telemetry_max_rows > 0 &&
+			inserts_since_prune >= lakehouse_telemetry_max_rows)
 		{
 			char		prune[512];
 
@@ -1022,7 +1022,7 @@ telemetry_flush(void)
 					 "DELETE FROM lakehouse.query_stats WHERE ctid IN "
 					 "(SELECT ctid FROM lakehouse.query_stats "
 					 "ORDER BY captured_at DESC OFFSET %d)",
-					 lakehouse_telemetry_retention);
+					 lakehouse_telemetry_max_rows);
 			if (SPI_execute(prune, false, 0) != SPI_OK_DELETE)
 				elog(ERROR, "telemetry flush: prune failed");
 			inserts_since_prune = 0;
@@ -1114,10 +1114,10 @@ lakehouse_telemetry_guc_init(void)
 							 "Include scoped S3 HTTP attempts in lakehouse query telemetry.",
 							 NULL, &lakehouse_telemetry_storage_attempts, false,
 							 PGC_SUSET, 0, NULL, NULL, NULL);
-	DefineCustomIntVariable("lakehouse.telemetry_retention",
+	DefineCustomIntVariable("lakehouse.telemetry_max_rows",
 							"Rows retained in the lakehouse.query_stats internal table (0 disables pruning).",
 							NULL,
-							&lakehouse_telemetry_retention,
+							&lakehouse_telemetry_max_rows,
 							100000, 0, INT_MAX,
 							PGC_SUSET, 0, NULL, NULL, NULL);
 }

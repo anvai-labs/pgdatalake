@@ -11,4 +11,4 @@ SET lakehouse.telemetry = off;
 SHOW lakehouse.telemetry;
 RESET lakehouse.telemetry;
 SHOW lakehouse.telemetry;
-SHOW lakehouse.telemetry_retention;
+SHOW lakehouse.telemetry_max_rows;

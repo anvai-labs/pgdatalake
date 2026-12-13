@@ -2198,7 +2198,7 @@ typedef struct ManagedReadAdmission
 	char	   *mapping_fingerprint;
 } ManagedReadAdmission;
 
-static bool experimental_v3_delete = false;
+static bool managed_v3_tombstone = false;
 
 typedef struct LakehouseTableScanDescData
 {
@@ -5944,7 +5944,7 @@ lakehouse_multi_insert(Relation rel, TupleTableSlot **slots, int nslots,
 
 /*
  * DELETE.  Two kinds of tombstone meet here.  A capture-bound relation at an
- * enrolled v3 anchor (lakehouse.experimental_v3_delete) captures one row
+ * enrolled v3 anchor (lakehouse.managed_v3_tombstone) captures one row
  * into the WAL-logged ledger lakehouse.managed_v3_tombstones
  * (capture_managed_v3_delete); later scans hide it through the ledger read
  * in load_managed_v3_tombstone and the v3_ filter in scan_getnextslot.
@@ -5962,7 +5962,7 @@ lakehouse_tuple_delete(Relation rel, ItemPointer tid, CommandId cid,
 					   uint32 options, Snapshot snapshot, Snapshot crosscheck,
 					   bool wait, TM_FailureData *tmfd)
 {
-	if (experimental_v3_delete)
+	if (managed_v3_tombstone)
 	{
 		LakehouseTableScanDesc scan = lookup_scan_for_dml(RelationGetRelid(rel));
 
@@ -7136,9 +7136,9 @@ _PG_init(void)
 							 0,
 							 NULL, NULL, NULL);
 
-	DefineCustomBoolVariable("lakehouse.experimental_v3_delete",
+	DefineCustomBoolVariable("lakehouse.managed_v3_tombstone",
 							 "Permit one local tombstone at a certified managed v3 anchor.",
-							 NULL, &experimental_v3_delete, false, PGC_SUSET, 0,
+							 NULL, &managed_v3_tombstone, false, PGC_SUSET, 0,
 							 NULL, NULL, NULL);
 
 	lakehouse_writer_guc_init();

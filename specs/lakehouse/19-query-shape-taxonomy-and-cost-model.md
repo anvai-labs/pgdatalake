@@ -247,7 +247,7 @@ INTERNAL tables + Iceberg archive), implement them as a custom pgstat
 kind there rather than a new bespoke collector.
 
 New GUC-gated capture — `lakehouse.telemetry` (bool, default on) gates capture;
-`lakehouse.telemetry_retention` bounds the heap table:
+`lakehouse.telemetry_max_rows` bounds the heap table:
 
 - **Fingerprint**: `shape_hash` = a canonical walk of the parse tree emitting
   node-class tags only (sublink type, join kind, aggregate oid, operator oids —
@@ -289,7 +289,7 @@ Telemetry persists in **extension-internal, tenant-owned** tables — same postu
   TABLE (not a view — RULES §4 reserves `pg_lakehouse` for views; the
   capture-side naming is extension-internal), fields captured_at, dbid,
   userid, queryid, rows, total_ms, foreign_scans, retention-bounded by
-  `lakehouse.telemetry_retention` (default 100k rows). Capture runs as the
+  `lakehouse.telemetry_max_rows` (default 100k rows). Capture runs as the
   table owner (RI-trigger user-context switch) so unprivileged invokers are
   captured without grants. The v1 reader event stores bounded per-scan detail. Additional proposed child streams land with the physical collector
   (§4c item 3): `lakehouse.query_stats_scans` (one row per foreign scan,
