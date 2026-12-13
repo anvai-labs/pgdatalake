@@ -12,6 +12,17 @@ ProximaDB and Python adapter qualification depends on the owned-stream
 contract and can proceed independently of planner policy. [Dependency order
 and acceptance evidence](modules/README.md#reader-performance-and-planner-dependencies)
 
+**SF10 performance qualification · 2026-12-13**
+
+Use the [SF10 release sequence](modules/08c-tpcds-hotspots.md#sf10-release-sequence)
+for the next reader and planner comparison. Reconcile results and rerun
+on current builds first. Prioritize q15 plan selection and verifying
+shipped runtime pruning independently of range reuse. Measure actual
+worker availability before widening scans. Keep catalog freshness and
+spill diagnosis in the host. The [thread experiment](modules/21a-instance-ranges.md#factor-the-comparison)
+follows these controls. This work neither blocks packaging nor changes
+runtime defaults.
+
 The [current milestone status and estimates](20-foundation-audit.md) reconcile this roadmap with the merged runtime and qualification receipts.
 
 Each milestone has its own acceptance gate. Work can proceed concurrently once its prerequisites hold. The current schedule states its staffing and access assumptions.
