@@ -2,9 +2,9 @@
 
 Captures per-statement lakehouse telemetry into the INTERNAL
 lakehouse.query_stats table (admin-owned, PUBLIC revoked) with
-owner-context inserts working for unprivileged invokers; retention
-bounded; drain into the tenant's managed Iceberg archive + publish;
-operator share fails closed without explicit audited consent and works
+inserts under the owner's privileges for unprivileged callers. Tests
+draining into the tenant's managed Iceberg archive and publishing it.
+Operator sharing fails closed without explicit audited consent and works
 after grant_operator_telemetry.
 """
 
