@@ -221,11 +221,14 @@ impl CatalogClient {
             }
             field_ids.insert(name.clone(), field.id);
         }
+        let base_snapshot_id = md
+            .write_head()
+            .map_err(|e| crate::storage::StorageError::Config(e.into()))?;
         let base_manifest_list = md.current_snapshot().map(|snap| snap.manifest_list.clone());
         Ok(TableWriteState {
             properties: md.properties.clone(),
             table_uuid: md.table_uuid,
-            base_snapshot_id: md.current_snapshot_id,
+            base_snapshot_id,
             last_sequence_number: md.last_sequence_number,
             base_manifest_list,
             location: md.location.clone(),
@@ -296,7 +299,7 @@ impl CatalogClient {
             .map(|snapshot| snapshot.manifest_list.as_str());
         if st.table_uuid != base.table_uuid
             || st.location.trim_end_matches('/') != base.location.trim_end_matches('/')
-            || st.base_snapshot_id != base.current_snapshot_id
+            || st.base_snapshot_id != base.scan_head()
             || st.last_sequence_number != base.last_sequence_number
             || st.base_manifest_list.as_deref() != base_list
             || st.schema_id != Some(base.current_schema_id)
@@ -543,6 +546,7 @@ impl CatalogClient {
                             })?;
                         &md_owned
                     };
+                    let parent = md.write_head().map_err(|e| RestError::Conflict(e.into()))?;
                     // spec 15 §4.3.1 rule 3: EVERY attempt inspects the base
                     // its assertion is derived from — the first included. A
                     // lost-reply attempt can land between this publisher's
@@ -565,7 +569,6 @@ impl CatalogClient {
                         crate::catalog::publication::check_marker_on_base(md, marker)?;
                     }
                     let base_seq = md.last_sequence_number;
-                    let parent = md.current_snapshot_id;
                     if !deleted.is_empty()
                         && (parent != st.base_snapshot_id
                             || md.table_uuid != st.table_uuid

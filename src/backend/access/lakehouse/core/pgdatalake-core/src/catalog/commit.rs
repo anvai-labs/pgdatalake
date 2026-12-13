@@ -257,7 +257,9 @@ pub(crate) fn validate_staged_base(
         ));
     }
     let main = base.refs.get("main");
-    let expected_parent = base.current_snapshot_id;
+    let expected_parent = base
+        .write_head()
+        .map_err(|e| RestError::Conflict(e.into()))?;
     if main.map(|reference| reference.snapshot_id) != expected_parent
         || main.is_some_and(|reference| reference.kind != "branch")
         || expected_parent.is_some_and(|parent| parent <= 0 || base.snapshot(parent).is_none())
@@ -296,7 +298,7 @@ impl RestCatalog {
     ) -> Result<PreparedPublication, RestError> {
         let spec_id = validate_staged_base(base, identity.table_uuid)?;
         let main = base.refs.get("main");
-        let expected_parent = base.current_snapshot_id;
+        let expected_parent = base.scan_head();
         if !scoped_manifest_location(&base.location, &snapshot.manifest_list) {
             return Err(RestError::Decode(
                 "staged append manifest list is outside a valid table metadata location".into(),

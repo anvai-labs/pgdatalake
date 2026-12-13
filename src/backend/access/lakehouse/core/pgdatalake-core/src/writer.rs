@@ -91,10 +91,10 @@ fn column_bounds(
                         hi = Some(v);
                     }
                     Some(l) => {
-                        if v < l {
+                        if v.total_cmp(&l).is_lt() {
                             lo = Some(v);
                         }
-                        if v > hi.unwrap() {
+                        if v.total_cmp(&hi.unwrap()).is_gt() {
                             hi = Some(v);
                         }
                     }
@@ -865,6 +865,32 @@ pub fn parse_row_json(
 mod tests {
     use super::*;
     use crate::storage::parse_location;
+
+    #[test]
+    fn float_bounds_order_signed_zero_inside_one_group() {
+        use arrow::array::{ArrayRef, Float32Array, Float64Array};
+        for pair in [[0.0_f32, -0.0], [-0.0, 0.0]] {
+            let f: ArrayRef = Arc::new(Float32Array::from(vec![pair[0], f32::NAN, pair[1]]));
+            let d: ArrayRef = Arc::new(Float64Array::from(vec![
+                f64::from(pair[0]),
+                f64::from(pair[1]),
+            ]));
+            assert_eq!(
+                column_bounds(&IcebergType::Float, &f),
+                Some((
+                    (-0.0_f32).to_le_bytes().to_vec(),
+                    0.0_f32.to_le_bytes().to_vec()
+                ))
+            );
+            assert_eq!(
+                column_bounds(&IcebergType::Double, &d),
+                Some((
+                    (-0.0_f64).to_le_bytes().to_vec(),
+                    0.0_f64.to_le_bytes().to_vec()
+                ))
+            );
+        }
+    }
 
     fn cols() -> Vec<WriteColumn> {
         vec![

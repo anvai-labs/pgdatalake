@@ -160,3 +160,19 @@ when the legacy entry carries an explicit ordinal. This is the same
 ordering rule used to recognize a restore during a scan. Keep the data
 sequence independent. Otherwise a rewrite of a sibling could make a
 restored path appear older than its original deletion.
+
+### Snapshot and capture identity · 2026-12-13
+
+At open and on every fresh commit base, require unique snapshot IDs
+throughout the history. Require a resolvable current snapshot when the
+history is nonempty and agreement with the main branch when supplied.
+On an empty legacy table, translate the sentinel -1 to no parent and
+assert a null main snapshot. Check the history before using a marker or
+choosing a manifest. For floating-point metrics ignore NaNs and order
+negative zero below positive zero both within and across groups.
+
+A savepoint abort discards a newly created managed writer, including
+its options and descriptor. Retain the original capture status and
+binding UUID per relation for the transaction. If a concurrent
+re-enrollment changed that identity, refuse the retry with 55000.
+Otherwise rebuild the writer using the current table settings.

@@ -415,6 +415,26 @@ impl TableMetadata {
             .filter(|&id| id != -1 || !self.snapshots.is_empty())
     }
 
+    /// Writers and ancestry lookups must agree on the identity of every
+    /// snapshot, including a prior source during lost-reply recovery.
+    pub(crate) fn write_head(&self) -> Result<Option<i64>, &'static str> {
+        let mut seen = std::collections::HashSet::with_capacity(self.snapshots.len());
+        if self.snapshots.iter().any(|s| !seen.insert(s.snapshot_id)) {
+            return Err("duplicate snapshot ID in write history");
+        }
+        let head = self.scan_head();
+        if head.map_or(!self.snapshots.is_empty(), |id| {
+            id <= 0 || !seen.contains(&id)
+        }) || self
+            .refs
+            .get("main")
+            .is_some_and(|r| r.kind != "branch" || Some(r.snapshot_id) != head)
+        {
+            return Err("unresolved Iceberg write head");
+        }
+        Ok(head)
+    }
+
     /// The current snapshot, if the table has one (empty tables have none).
     #[must_use]
     pub fn current_snapshot(&self) -> Option<&Snapshot> {

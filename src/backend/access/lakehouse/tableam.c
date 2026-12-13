@@ -765,6 +765,50 @@ static void lakehouse_same_transaction_truncate(Relation rel);
 
 static HTAB *write_entries = NULL;
 
+/*
+ * Capture identity is a transaction invariant even if ROLLBACK TO frees
+ * the entire writer.  Remember only the binding, never its rolled-back
+ * descriptor, reloptions or session.  Allocate before staging, not during
+ * subtransaction abort.
+ */
+typedef struct CaptureFence
+{
+	Oid			relid;
+	bool		bound;
+	pg_uuid_t	binding_id;
+} CaptureFence;
+
+static HTAB *capture_fences = NULL;
+
+static void
+check_capture_fence(Oid relid, bool bound, const pg_uuid_t *binding_id)
+{
+	CaptureFence *fence;
+	bool		found;
+
+	if (capture_fences == NULL)
+	{
+		HASHCTL		ctl;
+
+		ctl.keysize = sizeof(Oid);
+		ctl.entrysize = sizeof(CaptureFence);
+		capture_fences = hash_create("lakehouse transaction capture bindings", 8,
+									 &ctl, HASH_ELEM | HASH_BLOBS);
+	}
+	fence = hash_search(capture_fences, &relid, HASH_ENTER, &found);
+	if (!found)
+	{
+		fence->bound = bound;
+		if (bound)
+			fence->binding_id = *binding_id;
+	}
+	else if (fence->bound != bound ||
+			 (bound && memcmp(&fence->binding_id, binding_id, sizeof(*binding_id)) != 0))
+		ereport(ERROR,
+				(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
+				 errmsg("managed capture binding changed within the transaction")));
+}
+
 static LakehouseTombFile *tomb_file_get(LakehouseWriteEntry *entry,
 										const char *path, bool create);
 static void tomb_file_add_row(LakehouseWriteEntry *entry,
@@ -1192,6 +1236,11 @@ lakehouse_xact_callback(XactEvent event, void *arg)
 			if (entry->ws != NULL)
 				pg_datalake_write_free(entry->ws);
 			MemoryContextDelete(entry->mcxt);
+		}
+		if (capture_fences != NULL)
+		{
+			hash_destroy(capture_fences);
+			capture_fences = NULL;
 		}
 		hash_destroy(write_entries);
 		write_entries = NULL;
@@ -1768,18 +1817,10 @@ get_write_entry(Relation rel)
 	entry = lakehouse_find_write_entry(relid);
 	if (entry != NULL)
 	{
-		/*
-		 * An aborted savepoint can release the original relation lock and
-		 * discard its rows. Recheck before reusing the empty entry.
-		 */
 		if (entry->staged_rows == 0)
 		{
 			bound = lookup_capture_binding(relid, &binding_id);
-			if (entry->bound_capture != bound ||
-				(bound && memcmp(&entry->binding_id, &binding_id, sizeof(binding_id)) != 0))
-				ereport(ERROR,
-						(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
-						 errmsg("managed capture binding changed within the transaction")));
+			check_capture_fence(relid, bound, &binding_id);
 		}
 		return entry;
 	}
@@ -1883,6 +1924,7 @@ get_write_entry(Relation rel)
 		write_entries = hash_create("lakehouse managed write state", 8, &ctl,
 									HASH_ELEM | HASH_BLOBS);
 	}
+	check_capture_fence(relid, bound, &binding_id);
 	entry = (LakehouseWriteEntry *) hash_search(write_entries, &relid,
 												HASH_ENTER, &found);
 	if (!found)

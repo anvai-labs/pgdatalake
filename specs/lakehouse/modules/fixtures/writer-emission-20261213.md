@@ -203,3 +203,20 @@ second file silently changed the scan from keys 1 and 2 to no keys and
 inventory from two files to zero. Normalizing the file sequence at the
 ADDED to EXISTING transition left just key 1 and one live file. The
 fixture checks both SQL and inventory before and after the delete.
+
+### Initial append, metrics and savepoints · 2026-12-13 UTC
+
+The old writer sent -1 as the parent of an initial append, accepted
+duplicate snapshot IDs and lost the sign of a zero lower bound. On fork
+and stock the direct-write fixture now checks the null main assertion
+and absent parent, and refuses duplicate history before any PUT or POST.
+The signed-zero test passes for both float widths. Workspace tests
+passed 530 with one manual ignore. Formatting and strict Clippy passed.
+
+The managed capture race reproduced the CI failure locally when a
+savepoint rollback dropped the original binding. With the transaction
+binding retained, the preloaded fork refused the stale retry, captured
+key 76 under generation 3 in the next transaction and preserved its
+ledger through restart. The direct suite still passed its policy rollback
+cases. Local version and file_inventory regressions passed. The inventory
+fixture counted 129 requests per fork run and 118 per stock run.

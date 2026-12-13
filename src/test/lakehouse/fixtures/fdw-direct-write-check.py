@@ -1056,6 +1056,13 @@ def encoded_rows(c, stock):
         c.sql(f"INSERT INTO {name} VALUES ({key},chr(233))")
         assert c.sql(f"SELECT count(*) FROM {name} WHERE score={key} "
                      "AND label=chr(233) AND length(label)=1") == "1", name
+        if name == "ev_b":
+            # This empty table started with Iceberg's legacy -1 sentinel.
+            [request] = c.snapshot_posts("eventsb")
+            [ref] = [r for r in request["requirements"] if r["type"] == "assert-ref-snapshot-id"]
+            assert ref["ref"] == "main" and ref["snapshot-id"] is None, ref
+            [snap] = [u["snapshot"] for u in request["updates"] if u["action"] == "add-snapshot"]
+            assert snap.get("parent-snapshot-id") is None, snap
         if name == "enc_staged":
             assert c.sql("SELECT lakehouse.publish_staged('enc_staged')") == "1"
         [(path, rows)] = data_files(c.origin, c.locations["eventsb"])
@@ -1070,6 +1077,19 @@ def encoded_rows(c, stock):
         files = data_files(c.origin, c.locations["eventsb"])
         assert [row for _, rows in files for row in rows] == [(114, "é")], files
     c.report(case="b15-latin1", sizes=sizes)
+
+
+def ambiguous_write_head(c):
+    # A last-wins history and a first-match lookup disagree on this input.
+    state = c.origin["state"]["events"]
+    md = json.loads(state["metadata"])
+    md["snapshots"].append(dict(md["snapshots"][0], **{"manifest-list": "unused.avro"}))
+    state["metadata"] = json.dumps(md).encode()
+    c.origin["objects"]["/" + state["pointer"].split("://", 1)[1]] = state["metadata"]
+    c.resets()
+    expect_error(c.db, "INSERT INTO ev VALUES (1, 'ambiguous')", "08000")
+    assert not c.origin["puts"] and not c.origin["posts"]
+    c.report(case="ambiguous-write-head")
 
 
 def cow_restored_sibling(c):
@@ -1209,7 +1229,8 @@ def exercise(db, directory, stock, latin=False):
                 "current-schema-id": 0,
                 "partition-specs": [{"spec-id": 0, "fields": []}], "default-spec-id": 0,
                 "last-partition-id": 999, "sort-orders": [{"order-id": 0, "fields": []}],
-                "default-sort-order-id": 0, "current-snapshot-id": None, "refs": {},
+                "default-sort-order-id": 0, "current-snapshot-id": -1 if latin and name == "eventsb" else None,
+                "refs": {},
                 "snapshots": [], "snapshot-log": []}))
         pointer = f"{locations[name]}/metadata.json"
         objects["/" + pointer.split("://", 1)[1]] = (d / "metadata.json").read_bytes()
@@ -1257,6 +1278,7 @@ def exercise(db, directory, stock, latin=False):
         if not stock:
             cow_repeat(c)
             cow_restored_sibling(c)
+        ambiguous_write_head(c)
     print("fdw-direct-write: all cases green", flush=True)
 
 
