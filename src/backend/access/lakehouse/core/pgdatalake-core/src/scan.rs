@@ -946,6 +946,27 @@ fn check_replacement_sequences(
     Ok(())
 }
 
+fn index_partition_specs<'a>(
+    specs: &'a [PartitionSpec],
+    scope: SnapshotScope<'_>,
+) -> Result<BTreeMap<i32, &'a PartitionSpec>, StorageError> {
+    let mut by_id = BTreeMap::new();
+    for spec in specs {
+        // Repair replay must refuse duplicate IDs, but an ordinary read
+        // must still see the previously committed rows when both definitions
+        // agree. Compare the complete ordered fields before using the index.
+        if by_id
+            .insert(spec.spec_id, spec)
+            .is_some_and(|previous| !matches!(scope, SnapshotScope::Ordinary) || previous != spec)
+        {
+            return Err(StorageError::Decode(
+                "duplicate partition spec ID in table metadata".into(),
+            ));
+        }
+    }
+    Ok(by_id)
+}
+
 pub(crate) fn plan_snapshot(
     md: &TableMetadata,
     snapshot: &Snapshot,
@@ -1026,17 +1047,8 @@ pub(crate) fn plan_snapshot(
     let mut files_before_pruning = 0usize;
     let mut files_after_pruning = 0usize;
     let mut scoped_v3_data = scoped_v3.then(BTreeMap::new);
-    let mut spec_ids = BTreeSet::new();
+    let spec_index = index_partition_specs(&md.partition_specs, scope)?;
     let mut partition_specs = BTreeMap::new();
-    if md
-        .partition_specs
-        .iter()
-        .any(|spec| !spec_ids.insert(spec.spec_id))
-    {
-        return Err(StorageError::Decode(
-            "duplicate partition spec ID in table metadata".into(),
-        ));
-    }
     let implicit_spec = crate::catalog::metadata::PartitionSpec {
         spec_id: 0,
         fields: Vec::new(),
@@ -1070,7 +1082,7 @@ pub(crate) fn plan_snapshot(
         // partition specs at all is unpartitioned — its manifests' spec-0
         // references resolve to the implicit empty spec (provably cannot
         // mis-prune; older writers omit partition-specs entirely).
-        let spec = match md.partition_spec(mle.partition_spec_id) {
+        let spec = match spec_index.get(&mle.partition_spec_id).copied() {
             Some(spec) => spec,
             None if md.partition_specs.is_empty() => &implicit_spec,
             None => {
@@ -2041,6 +2053,44 @@ mod scoped_v3_delete_tests {
             {"source-id":7,"field-id":1000,"name":"score_value","transform":"identity"},
             {"source-id":7,"field-id":1001,"name":"score_bucket","transform":"bucket[1]"},
         ])
+    }
+
+    #[test]
+    fn ordinary_read_collapses_only_identical_partition_specs() {
+        let original: PartitionSpec = serde_json::from_value(serde_json::json!({
+            "spec-id":0, "fields":partition_fields()
+        }))
+        .unwrap();
+        let mut changed = original.clone();
+        changed.fields[0].transform = "bucket[4]".into();
+        let repeated = [original.clone(), original.clone()];
+        let root = ScopedReadRoot::parse_s3(ROOT.into()).unwrap();
+        for scope in [
+            SnapshotScope::Ordinary,
+            SnapshotScope::Replacement,
+            SnapshotScope::Bound {
+                root: &root,
+                manifest_sha256: None,
+            },
+        ] {
+            let result = index_partition_specs(&repeated, scope);
+            if matches!(scope, SnapshotScope::Ordinary) {
+                let index = result.unwrap();
+                assert_eq!(index.len(), 1);
+                assert_eq!(index[&0], &original);
+            } else {
+                assert!(matches!(result, Err(StorageError::Decode(_))));
+            }
+            for pair in [
+                [original.clone(), changed.clone()],
+                [changed.clone(), original.clone()],
+            ] {
+                assert!(matches!(
+                    index_partition_specs(&pair, scope),
+                    Err(StorageError::Decode(_))
+                ));
+            }
+        }
     }
 
     #[test]

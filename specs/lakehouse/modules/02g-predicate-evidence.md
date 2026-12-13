@@ -147,6 +147,11 @@ pruning and delete applicability even if a physical name changed. Ordinary
 and scoped v2 reads retain untagged v1 data for rechecking. Scoped v3
 continues to require IDs on partitioned data. A partial or contradictory
 ID map fails admission in every mode.
+An ordinary read can collapse repeated partition spec IDs only if the
+complete ordered definitions match, including source IDs, field IDs,
+names and transforms. This keeps committed rows readable when repair
+replay refuses redundant metadata. A conflicting definition always fails.
+Bound scans and replacement planning still require unique spec IDs.
 No adapter interprets Iceberg partitions, fetches additional metadata or
 uses a hint to elide delete admission. Exact semantics stay with the host.
 
