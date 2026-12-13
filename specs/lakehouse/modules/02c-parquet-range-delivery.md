@@ -327,6 +327,15 @@ and the existing retained-window cap. This experiment used an opt-in server buil
 
 ### Touching columns in a later file
 
+**2026-12-13 amendment.** [Bulk](02e-read-window-policy.md#explicit-bulk-consumption-2026-12-13)
+can use these runs on the first demanded file. For any eligible touching run,
+intersect its validated span with the data prefix of this open's footer tail.
+Only bytes inside that run survive admission. Fetch its missing prefix once,
+or skip the GET when fully covered. Charge the entire run to the existing
+window budget. A queued tail occupies its original footer slot until parsing.
+Never take bytes from a different open, bridge gaps or retain unrelated
+payloads. A cold default first pull still gets the exact footer.
+
 The initial batch of a wide scan already reads prefixes of the projected
 chunks. Joining their full spans after that batch can download the prefixes
 again. Qualify the exact merge at the opening of a later requested file,

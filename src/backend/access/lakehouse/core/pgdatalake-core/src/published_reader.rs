@@ -597,6 +597,9 @@ struct Scan {
     range_prefetch_concurrency: usize,
     group_read_policy: GroupReadPolicy,
     opened_task: bool,
+    // Consulted only at the next open, which requires EOF of the current
+    // file. An empty file can enable lookahead but never proves consumption.
+    delivered_batch: bool,
     file: Option<ParquetRows>,
 }
 
@@ -643,6 +646,7 @@ impl VisibleBatchStream {
                 range_prefetch_concurrency: 1,
                 group_read_policy: read.group_read_policy,
                 opened_task: false,
+                delivered_batch: false,
             }),
             terminal_error: None,
             budget: read.budget,
@@ -756,7 +760,9 @@ impl VisibleBatchStream {
                 match file.next_visible_batch(schema)? {
                     Some(batch) if batch.num_rows() > 0 => {
                         token.check()?;
-                        return Ok(Some(budget.retain(batch)?));
+                        let retained = budget.retain(batch)?;
+                        scan.delivered_batch = true;
+                        return Ok(Some(retained));
                     }
                     Some(_) => continue,
                     None => scan.file = None,
@@ -774,6 +780,8 @@ impl VisibleBatchStream {
                     ReadTaskOptions {
                         cancellation: Some(token),
                         window_growth: scan.growth,
+                        continued_file: scan.delivered_batch,
+                        coalescing: scan.growth == ReadWindowGrowth::Bulk,
                         parallel_small_ranges: scan.parallel_small_ranges,
                         range_prefetch_concurrency: scan.range_prefetch_concurrency,
                         group_read_policy: scan.group_read_policy,

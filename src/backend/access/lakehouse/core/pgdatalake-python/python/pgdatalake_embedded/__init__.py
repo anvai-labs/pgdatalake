@@ -48,18 +48,23 @@ class RecordedRun:
 
 
 def scan_local(enrollment, run, *, directory, published_root, metadata_uri, metadata_sha256,
-               authorize, on_batch, max_batches=16, max_bytes=64 * 1024 * 1024):
+               authorize, on_batch, max_batches=16, max_bytes=64 * 1024 * 1024,
+               read_window_growth="off"):
     """Deliver owned PyArrow batches. authorize() returns the current generation or None.
 
     Both callbacks run synchronously on the calling thread. Raising from either
     stops the scan. An on_batch callback can retain arrays up to the chosen limits.
     The host selects the directory and metadata digest under a direct read grant.
+    Use read_window_growth="bulk" only when you expect to consume the full input.
     """
-    worker = _worker(enrollment, run, published_root, authorize, on_batch, max_batches, max_bytes)
+    worker = _worker(enrollment, run, published_root, authorize, on_batch, max_batches, max_bytes,
+                     read_window_growth)
     worker.scan_local(directory, metadata_uri, metadata_sha256)
 
 
-def _worker(enrollment, run, published_root, authorize, on_batch, max_batches, max_bytes):
+def _worker(enrollment, run, published_root, authorize, on_batch, max_batches, max_bytes,
+            read_window_growth):
     config = dict(asdict(enrollment), run_id=run.run_id, alias=run.alias,
-                  published_root=published_root, max_batches=max_batches, max_bytes=max_bytes)
+                  published_root=published_root, max_batches=max_batches, max_bytes=max_bytes,
+                  read_window_growth=read_window_growth)
     return _native.Worker(json.dumps(config), run.request, run.record, authorize, on_batch)

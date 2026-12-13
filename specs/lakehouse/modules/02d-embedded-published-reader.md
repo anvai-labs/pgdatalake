@@ -255,7 +255,7 @@ Tokio runtime. Scheduling and multi-tenant admission belong to the host.
   error ends the stream, drops the active reader and prepared plan, and all
   later pulls repeat the error without I/O. Previously delivered output keeps
   its owner. Clean EOF is sticky. To retry, establish a new authorized open.
-  The embedded request defaults to `Off`. A host can also select `Auto`, `On` or `Budgeted`. Owned-output storage accounting is independent of
+  The embedded request defaults to `Off`. A host can also select `Auto`, `On`, `Budgeted` or [`Bulk` for full scans](02e-read-window-policy.md#explicit-bulk-consumption-2026-12-13). Recorded runs accept the same policy through `RunReadOptions::with_read_window_growth`. Owned-output storage accounting is independent of
   Parquet read-ahead and PostgreSQL `work_mem`.
 
 The optional `VisibleBatchStream::with_parallel_small_ranges(true)` policy
@@ -352,26 +352,57 @@ NULLs, duplicates and exact equality. File stats on the plan and group stats
 on each stream can be consumed without PostgreSQL. Python and ProximaDB
 remain separate adapter qualification targets.
 
-The stock and fork PG adapters observe an existing serial inner hash build
-under the admin option `lakehouse.join_key_pruning` (default off). A scoped
-scan accepts the hint for subsequent file opens. PostgreSQL may prefetch an
-outer row, so the already-open file can miss the hint. A rescan returns to
-ordinary pinned coverage. Managed join pruning needs proof over the complete
-base-plus-overlay cut. Its backend I/O is already measurable. A planner cost
-comparison and an enforced build-before-probe alternative remain design work.
+#### PostgreSQL runtime join pruning · 2026-12-13
+
+The stock and fork PostgreSQL adapters observe existing inner and semi hash
+builds. The administrator switch `lakehouse.join_key_pruning` defaults to
+`on`. Either that switch or `lakehouse.rowgroup_pruning` set to `off`
+disables attachment. The adapter does no extra scan to produce keys.
+Managed base-plus-overlay cuts still require a separate proof.
 [Event scope and training features](../19-query-shape-taxonomy-and-cost-model.md#reader-event-and-training-columns)
 
-A join bound can cross native inner hash joins whose output passes through
-the same probe key. Skipping an entire probe can change whether PostgreSQL
-executes a sibling hash build. For an enrolled, independent grouped sibling,
-the adapter allows this crossing only directly above the qual-free probe. If
-the hint excluded files or groups and no visible tuple reached the executor,
-the adapter retries the same pinned probe once without that hint before
-signaling EOF. The kernel reapplies the original deletes. EXPLAIN and the
-per-scan event report the retry. Exclusions on the first pass can be read on
-the retry and must not be counted as net savings. Other opaque siblings,
-custom column input types, correlated parameters and unsafe predicates
-keep the ordinary scan. [Measured coverage](08c-tpcds-hotspots.md#qualified-planner-and-reader-improvements)
+- **Admission.** Require SELECT with no modifying CTE, row marks or role
+  dependency. Both ends are lakehouse foreign scans, enrolled or unscoped,
+  without row security or `checkAsUser`. The build can use an external or
+  InitPlan parameter. Only a Gather's generated rescan dependency is allowed
+  on a parallel probe. Require native probe input types, plain column or
+  constant projections and safe built-in comparisons. A skipped expression
+  can hide an exception even when immutable. Custom hash operators, computed
+  keys, preserved outer inputs, anti joins and unproved edges keep ordinary
+  coverage. The host retains the ordinary exact join and local residuals.
+- **Keys.** Bind up to eight slots per probe. Each slot accepts native integer
+  equality across int2, int4 and int8, or date equality with date. Convert
+  PostgreSQL dates to Unix days. A non-finite date disables its slot. A
+  participant records non-NULL key extrema after build qualifications.
+  Combine independent completed ranges by intersection. A file or row group
+  is skipped only on proof of disjointness. An empty or all-NULL build
+  contributes no range. Keys never go into a provider request.
+- **Parallel.** The leader publishes each slot's probe attribute, build node,
+  build attribute, type and date interpretation in the probe's DSM. Workers
+  verify agreement before participating. Disagreement disables narrowing.
+  Participants merge extrema and counts atomically at build EOF before the
+  parallel hash build barrier. The probe reads the union after the barrier,
+  before claiming files. A cached parallel plan executing without DSM keeps
+  ordinary coverage because the executor can now peek before building a
+  sibling. Each new Gather epoch resets slots and reinstalls only the new
+  pass's evidence. A rescan without a fresh epoch retires narrowing.
+- **Serial.** A row fetched before build completion and its already-open file
+  can miss the hint. A rescan permanently retires pruning. A join bound can
+  cross native pass-through inner or semi hash joins of the same parallel
+  mode. Serial crossing is limited to one intervening join above a probe
+  without local qualifiers. An empty probe can suppress a sibling build.
+  If pruning excluded files or groups and no visible tuple reached the
+  executor, retry the same pinned scan once without the hint, including its
+  deletes. Count excluded work on the first pass separately from savings.
+- **Measurement.** EXPLAIN ANALYZE reports `Iceberg completed join bound`,
+  `Iceberg observed join keys`, `Iceberg files skipped by join` and
+  `Iceberg retried empty bound probe`. The last two counters describe
+  skipped claims and retry behavior, not bytes. Each installed slot counts
+  its non-NULL observations once per pass, including worker-only builds.
+  [The loopback fixture](../../../src/test/lakehouse/fixtures/fdw-join-pruning-check.py)
+  checks actual launches, delayed producers, worker-only builds, two hash
+  clauses, a two-level star, DATE, changing-parameter Gather rescans,
+  volatile side effects, arithmetic errors and zero-worker fallback.
 
 The unit of assignment is still a disjoint file tile. Within
 each assigned file, the Anvai Lake kernel chooses which row groups survive
@@ -472,14 +503,21 @@ receive a bound after the first file opens. An extension-owned plan that
 promises build-before-probe must expose the build child and delay probe task
 selection until the build succeeds. A base scan callback cannot establish
 that dependency alone. PostgreSQL proves legality and costs the whole plan.
-A future parallel adapter must prove a direct inner edge with the same key, execution and authorized
-bindings at every participant. Before any shared exclusion, establish a
-single outcome for all participants. Disagreement retains ordinary coverage
-for everyone. Propagate demanded failures. Keep existing sibling, first-slot,
-qual and rescan safeguards. A delayed producer, a leader outside the build
-and changing parameters need separate fork and stock tests with observed
-worker participation. Keep parallel pruning disabled pending that evidence.
-[SQL control](../02-sql-surface.md#reader-execution-telemetry) ·
+The parallel adapter uses the observer's rules and adds its own. Each
+participant derives the same inner edge, key and slot binding from the same
+plan tree and checks that binding against the leader's per-slot signature in
+shared memory before it probes. Disagreement is one outcome for every
+participant and retains ordinary coverage for all of them. Each participant
+merges its own range before the shared hash barrier, so no participant
+chooses a probe file before every range is visible. Demanded failures
+propagate through PostgreSQL's parallel machinery. The qual and rescan
+safeguards carry over, and a `Gather` rescan re-arms only on a fresh
+shared-memory pass. The sibling and first-slot safeguards are serial-plan
+properties: in a parallel plan every participant helps build each shared
+hash table before it probes, so an emptied probe share cannot skip a build.
+A delayed producer, a leader outside the build and changing parameters are
+exercised on the fork and the stock package with observed worker
+participation. [SQL control](../02-sql-surface.md#reader-execution-telemetry) ·
 [Planning](08e-iceberg-join-tiles.md#host-and-kernel-contract)
 
 PostgreSQL owns DDL, privileges, row security, MVCC, admin limits, slots,
@@ -830,3 +868,32 @@ independently without changing results.
 
 The [predicate design and evidence matrix](02g-predicate-evidence.md)
 defines admission, data structures, extension points and verification.
+
+## Superseded
+
+**2026-12-13.** The earlier serial enrolled-only opt-in below is superseded
+by the completed-build checks in [physical tile selection](#physical-tile-selection).
+The old switch predated the parallel barrier, per-pass reset, supported key
+contracts and the no-DSM and expression guards. The user requested automatic
+operation for eligible queries. Administrators retain an explicit opt-out.
+
+The stock and fork PG adapters observe an existing serial inner hash build
+under the admin option `lakehouse.join_key_pruning` (default off). A scoped
+scan accepts the hint for subsequent file opens. PostgreSQL may prefetch an
+outer row, so the already-open file can miss the hint. A rescan returns to
+ordinary pinned coverage. Managed join pruning needs proof over the complete
+base-plus-overlay cut. Its backend I/O is already measurable. A planner cost
+comparison and an enforced build-before-probe alternative remain design work.
+[Event scope and training features](../19-query-shape-taxonomy-and-cost-model.md#reader-event-and-training-columns)
+
+A join bound can cross native inner hash joins whose output passes through
+the same probe key. Skipping an entire probe can change whether PostgreSQL
+executes a sibling hash build. For an enrolled, independent grouped sibling,
+the adapter allows this crossing only directly above the qual-free probe. If
+the hint excluded files or groups and no visible tuple reached the executor,
+the adapter retries the same pinned probe once without that hint before
+signaling EOF. The kernel reapplies the original deletes. EXPLAIN and the
+per-scan event report the retry. Exclusions on the first pass can be read on
+the retry and must not be counted as net savings. Other opaque siblings,
+custom column input types, correlated parameters and unsafe predicates
+keep the ordinary scan. [Measured coverage](08c-tpcds-hotspots.md#qualified-planner-and-reader-improvements)

@@ -72,6 +72,10 @@ def exercise(ready, directory):
     read(lambda: 1, batches.append)
     receipt = exact_score_receipt(run, batches)
 
+    bulk = []
+    scan_glue(host, run, **options, authorize=lambda: 1, on_batch=bulk.append,
+              read_window_growth="bulk")
+    assert exact_score_receipt(run, bulk) == receipt
     cases = ["exact_rows"]
     def refused(label, expected, permit=lambda: 1):
         delivered = []

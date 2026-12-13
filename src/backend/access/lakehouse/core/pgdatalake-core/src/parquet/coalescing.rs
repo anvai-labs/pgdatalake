@@ -4,7 +4,6 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use arrow::record_batch::RecordBatch;
-use bytes::Bytes;
 use parquet::arrow::arrow_reader::ArrowReaderOptions;
 use parquet::arrow::push_decoder::{ParquetPushDecoder, ParquetPushDecoderBuilder};
 use parquet::arrow::ProjectionMask;
@@ -131,12 +130,7 @@ impl CoalescedRead {
     pub(super) fn read(mut self, reader: &RangedReader) -> Result<RecordBatch, StorageError> {
         // The chosen union costs at most 64 KiB per active reader. Every
         // column slice borrows the same allocation until the decoder drops it.
-        let data = match self.windows.as_slice() {
-            [window] => vec![Bytes::from(
-                reader.fetch(window.clone(), super::ParquetRangePath::Coalesced)?,
-            )],
-            windows => reader.fetch_small_ranges(windows)?,
-        };
+        let data = reader.fetch_small_ranges(&self.windows)?;
         let mut parts = Vec::with_capacity(self.ranges.len());
         let mut ranges = self.ranges.iter().peekable();
         for (window, bytes) in self.windows.iter().zip(data) {

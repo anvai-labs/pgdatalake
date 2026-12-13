@@ -20,6 +20,16 @@ pub(crate) enum ReadAuthority {
 }
 
 impl ReadAuthority {
+    /// A different bucket can fall back to an independent open even when
+    /// the plan was prepared with a shared metadata handle.
+    pub(crate) fn owns_statement_handle(&self, io: &StorageIo) -> bool {
+        let Self::Shared { handle, .. } = self else {
+            return false;
+        };
+        matches!((&handle.scope_guard, &io.scope_guard),
+            (Some(a), Some(b)) if std::sync::Arc::ptr_eq(a,b))
+    }
+
     /// Open `uri` for reading. Returns the handle and the key to read from it.
     pub(crate) fn open(
         &self,

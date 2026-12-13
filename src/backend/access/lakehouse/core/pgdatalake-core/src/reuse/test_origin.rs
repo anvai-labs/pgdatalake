@@ -105,8 +105,8 @@ pub(crate) struct Origin {
 /// The `ETag` of an object's content: strong, and never another content's.
 pub(crate) fn etag(bytes: &[u8]) -> String {
     let digest = ring::digest::digest(&ring::digest::SHA256, bytes);
-    let mut hex = String::with_capacity(24);
-    for byte in &digest.as_ref()[..12] {
+    let mut hex = String::with_capacity(32);
+    for byte in &digest.as_ref()[..16] {
         write!(hex, "{byte:02x}").expect("writing to a String cannot fail");
     }
     format!("\"{hex}\"")

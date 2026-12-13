@@ -104,7 +104,7 @@ SETTINGS_ROWS = ("SELECT name, setting, source FROM pg_settings WHERE name = "
 # settings, so none may come from a role, a database or the configuration
 # file. The way back (w13) leaves `lakehouse.reuse_metadata` as its arm set
 # it, so it keeps the two of DEFAULTS.
-ARM_DEFAULTS = dict(DEFAULTS, **{"lakehouse.reuse_metadata": "off"})
+ARM_DEFAULTS = dict(DEFAULTS, **{"lakehouse.reuse_metadata": "auto"})
 ARM_SETTINGS_ROWS = ("SELECT name, setting, source FROM pg_settings WHERE name = "
                      "ANY(ARRAY[" + ", ".join(f"'{name}'" for name in sorted(ARM_DEFAULTS)) +
                      "]) ORDER BY name;")

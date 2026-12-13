@@ -4,9 +4,9 @@
 //! under a name it never uses again; only the catalog pointer moves. The
 //! store keeps the bytes of such an object with the `ETag` the provider sent
 //! them with, so a later statement can ask the provider, for one byte,
-//! whether they are still the object's. Nothing here decides that: the
-//! validator (`reuse::validate`) asks, and serves what it holds only after
-//! the provider's 304 (R3).
+//! whether they are still the object's. The validator requires a matching
+//! one-byte response in automatic mode, or a qualified 304 in explicit
+//! validate mode (R3).
 //!
 //! An entry belongs to one principal, the storage authority a handle was
 //! opened for (endpoint, region, access key and secret, as a digest), its
@@ -31,6 +31,8 @@ pub(crate) enum ReuseMetadata {
     Off,
     /// A handle's first read of a stored object asks the provider first.
     Validate,
+    /// Verify actual one-byte body access and the returned identity.
+    Auto,
 }
 
 thread_local! {
@@ -44,7 +46,29 @@ pub(crate) fn set_mode(mode: ReuseMetadata) {
 }
 
 pub(crate) fn enabled() -> bool {
-    MODE.with(Cell::get) == ReuseMetadata::Validate
+    MODE.with(Cell::get) != ReuseMetadata::Off
+}
+
+pub(crate) fn automatic() -> bool {
+    MODE.with(Cell::get) == ReuseMetadata::Auto
+}
+
+/// Eligibility filter, never a replacement for provider access or version checks.
+pub(crate) fn s3_validator(tag: &str) -> bool {
+    let Some(inner) = tag.strip_prefix('"').and_then(|v| v.strip_suffix('"')) else {
+        return false;
+    };
+    let (digest, parts) = inner
+        .split_once('-')
+        .map_or((inner, None), |(d, p)| (d, Some(p)));
+    digest.len() == 32
+        && digest.bytes().all(|b| b.is_ascii_hexdigit())
+        && parts.is_none_or(|p| {
+            (1..=5).contains(&p.len())
+                && !p.starts_with('0')
+                && p.bytes().all(|b| b.is_ascii_digit())
+                && p.parse::<u32>().is_ok_and(|n| (1..=10_000).contains(&n))
+        })
 }
 
 /// Tests share one process and run in parallel, so a test forces the mode
@@ -308,9 +332,9 @@ pub(crate) fn global() -> &'static Store {
 /// probe and the plain fetch alike.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Counters {
-    /// One-byte conditional GETs sent to validate a stored object.
+    /// One-byte GETs sent to validate retained metadata or Parquet data.
     pub validate_gets: u64,
-    /// Probes answered 304, whose stored bytes were then served.
+    /// Matching 206 responses in automatic mode or 304 in validate mode.
     pub validated_reuses: u64,
     /// Entries dropped because the provider showed them changed, gone,
     /// replaced after validation or unqualified.

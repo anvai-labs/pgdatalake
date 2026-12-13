@@ -9,9 +9,22 @@
 
 ## Reader and planner performance
 
+2026-12-13 UTC · [Automatic reader policy](23-reader-reuse.md#automatic-policy-2026-12-13)
+supersedes the disabled trial. [Identical serial cache controls on fork and stock](modules/fixtures/automatic-reader-20261213.jsonl)
+and [parallel join control on both packages](modules/fixtures/automatic-joins-20261213.jsonl).
+Synthetic loopback only. Distributed and SF10 receipts remain open.
+
 2026-12-13 UTC · [Integer membership in grouped CTEs](modules/fixtures/cte-integer-membership-20261213.md).
 The shipped query78 folds on the fork and opted-in PG19 FDW. Synthetic
 ordered results agree with DuckDB. SF10 timing remains open.
+
+2026-12-13 UTC · [Shared bulk windows](modules/02e-read-window-policy.md#explicit-bulk-consumption-2026-12-13) and [same-session Gather probes](modules/fixtures/parallel-window-20261213.md) with repeated HTTP and cache measurements.
+
+2026-12-13 UTC · [Validated data ranges](21-cache-performance-plan.md#backend-local-qualification-of-65)
+and [serial PostgreSQL receipt](modules/fixtures/validated-ranges-20261213.jsonl).
+Historical loopback trial with the then-disabled default.
+
+2026-12-13 UTC · [Shared bulk windows](modules/02e-read-window-policy.md#explicit-bulk-consumption-2026-12-13) and [same-session Gather probes](modules/fixtures/parallel-window-20261213.md) with repeated HTTP and cache measurements, including the [live capacity and rollback check](modules/fixtures/parallel-window-20261213.md#cache-capacity-and-small-decoder-controls).
 
 2026-12-13 UTC · [Lakehouse scan budget](06-execution.md#lakehouse-scan-budget--2026-12-13) and [worker launch matrix](modules/fixtures/scan-parallelism-20261213.md) on the fork and stock extension.
 

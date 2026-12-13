@@ -335,7 +335,7 @@ def checked_parquet_ranges(requests):
 def check_window_growth_setting(db):
     setting = "lakehouse.read_window_growth"
     gap = "lakehouse.parquet_range_gap_bytes"
-    aliases = {"on": ["1", "T", "tr", "tru", "true", "y", "ye", "yes"],
+    aliases = {"bulk": ["bulk"], "on": ["1", "T", "tr", "tru", "true", "y", "ye", "yes"],
                "off": ["0", "f", "fa", "fal", "fals", "false", "n", "no", "of"]}
     statements = ["DO $$ BEGIN PERFORM lakehouse.version(); END $$",
                   f"SHOW {setting}", "SHOW lakehouse.read_coalescing", f"SHOW {gap}", "BEGIN",

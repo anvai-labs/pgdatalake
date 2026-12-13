@@ -484,6 +484,7 @@ fn decode_bound(bytes: &[u8], ty: &crate::catalog::metadata::IcebergType) -> Opt
     use crate::catalog::metadata::IcebergType as IT;
     Some(match ty {
         IT::Int | IT::Long => BoundVal::Int(crate::stat_bounds::decode_integer_bound(bytes, ty)?),
+        IT::Date => BoundVal::Int(i64::from(i32::from_le_bytes(bytes.try_into().ok()?))),
         IT::Timestamp | IT::Timestamptz => {
             BoundVal::Int(i64::from_le_bytes(bytes.try_into().ok()?))
         }
@@ -494,7 +495,8 @@ fn decode_bound(bytes: &[u8], ty: &crate::catalog::metadata::IcebergType) -> Opt
 
 /// Coerce a JSON predicate literal into the bound-comparable form for
 /// the field's type. Integer fields take exact i64 literals (a float
-/// literal on an integer field is incomparable -> conservative keep).
+/// literal on an integer field is incomparable -> conservative keep);
+/// date fields take exact i32 Unix-epoch days.
 fn coerce_value(
     v: &serde_json::Value,
     ty: &crate::catalog::metadata::IcebergType,
@@ -504,6 +506,9 @@ fn coerce_value(
         (IT::String, serde_json::Value::String(s)) => BoundVal::Str(s.clone()),
         (IT::Int | IT::Long | IT::Timestamp | IT::Timestamptz, serde_json::Value::Number(n)) => {
             BoundVal::Int(n.as_i64()?)
+        }
+        (IT::Date, serde_json::Value::Number(n)) => {
+            BoundVal::Int(i64::from(i32::try_from(n.as_i64()?).ok()?))
         }
         _ => return None,
     })
@@ -544,7 +549,7 @@ fn bounds_keep(
     // Finite float bounds omit NaNs and cannot prove that a host's predicate fails.
     if !matches!(
         f.r#type,
-        IT::Int | IT::Long | IT::String | IT::Timestamp | IT::Timestamptz
+        IT::Int | IT::Long | IT::Date | IT::String | IT::Timestamp | IT::Timestamptz
     ) {
         return true;
     }
@@ -623,6 +628,57 @@ fn bounds_keep(
             unreachable!("handled above")
         }
     }
+}
+
+/// Narrow a scan to the rows whose `field` may equal a key of a completed
+/// join build: nothing below the build's smallest or above its largest
+/// non-NULL key can match a strict equality. Integer ranges (`is_date = false`)
+/// apply only to `int` and `long` columns; date ranges (`is_date = true`, Unix
+/// epoch days) apply only to `date` columns and require both endpoints to fit
+/// in `i32`. An unknown field, another type or an inverted range (`lo > hi`)
+/// returns `None`, and the caller keeps the hint it had. A second range ANDs
+/// with the first. The result prunes files and row groups by their statistics
+/// and compiles to no row filter: the host's join stays exact.
+pub(crate) fn join_range_narrowed(
+    schema: &crate::catalog::metadata::Schema,
+    hint: Option<ScanPredicate>,
+    field: &str,
+    lo: i64,
+    hi: i64,
+    is_date: bool,
+) -> Option<ScanPredicate> {
+    use crate::catalog::metadata::IcebergType as IT;
+    use ScanPredicate::{And, Ge, Le, PruningOnly};
+
+    if lo > hi {
+        return None;
+    }
+    let f = schema.fields.iter().find(|f| f.name == field)?;
+    if is_date {
+        if f.r#type != IT::Date || i32::try_from(lo).is_err() || i32::try_from(hi).is_err() {
+            return None;
+        }
+    } else if !matches!(f.r#type, IT::Int | IT::Long) {
+        return None;
+    }
+    let range = PruningOnly(Box::new(And(vec![
+        Ge {
+            field: field.to_owned(),
+            value: lo.into(),
+        },
+        Le {
+            field: field.to_owned(),
+            value: hi.into(),
+        },
+    ])));
+    Some(match hint {
+        None => range,
+        Some(And(mut parts)) => {
+            parts.push(range);
+            And(parts)
+        }
+        Some(other) => And(vec![other, range]),
+    })
 }
 
 /// The JSON contract for translated C-side quals (slice 15):
@@ -5177,6 +5233,102 @@ mod prune_i64_tests {
                 "identity float rounding must stay with the host"
             );
         }
+    }
+
+    #[test]
+    fn join_range_narrows_int_long_and_date_columns_and_composes() {
+        use crate::catalog::metadata::IcebergType as IT;
+
+        let mut metadata = md();
+        for (id, name, r#type) in [
+            (2, "day", IT::Int),
+            (3, "label", IT::String),
+            (4, "sale_date", IT::Date),
+        ] {
+            metadata.schemas[0].fields.push(Field {
+                id,
+                name: name.into(),
+                required: false,
+                r#type,
+                doc: None,
+                initial_default: None,
+                write_default: None,
+            });
+        }
+        let schema = metadata.current_schema().unwrap();
+        let files = [data_file(-500, 9), data_file(10, 19), data_file(20, 4_000)];
+
+        let hint = join_range_narrowed(schema, None, "id", 10, 24, false).unwrap();
+        assert!(hint.is_pruning_only());
+        assert_eq!(
+            files
+                .iter()
+                .filter(|f| bounds_keep(f, schema, &hint))
+                .count(),
+            2,
+            "the file below the smallest key is pruned"
+        );
+        assert!(!bounds_keep(&files[0], schema, &hint));
+        assert!(bounds_keep(&files[1], schema, &hint));
+        assert!(bounds_keep(&files[2], schema, &hint));
+
+        let mut day_file = data_file(0, 100);
+        day_file
+            .lower_bounds
+            .insert(2, 11_i32.to_le_bytes().to_vec());
+        day_file
+            .upper_bounds
+            .insert(2, 14_i32.to_le_bytes().to_vec());
+        let both = join_range_narrowed(schema, Some(hint), "day", 12, 13, false).unwrap();
+        assert!(both.is_pruning_only());
+        assert!(bounds_keep(&day_file, schema, &both));
+        day_file
+            .upper_bounds
+            .insert(2, 11_i32.to_le_bytes().to_vec());
+        assert!(
+            !bounds_keep(&day_file, schema, &both),
+            "an int column disjoint from its range is pruned"
+        );
+
+        assert!(join_range_narrowed(schema, None, "missing", 1, 2, false).is_none());
+        assert!(join_range_narrowed(schema, None, "label", 1, 2, false).is_none());
+        assert!(join_range_narrowed(schema, None, "id", 5, 4, false).is_none());
+        assert!(join_range_narrowed(schema, None, "id", 1, 2, true).is_none());
+        assert!(join_range_narrowed(schema, None, "sale_date", 1, 2, false).is_none());
+        assert!(join_range_narrowed(
+            schema,
+            None,
+            "sale_date",
+            i64::from(i32::MAX) + 1,
+            i64::MAX,
+            true
+        )
+        .is_none());
+
+        let wide = join_range_narrowed(schema, None, "id", i64::MIN, i64::MAX, false).unwrap();
+        assert!(bounds_keep(&data_file(i64::MIN, i64::MAX), schema, &wide));
+        let negative = join_range_narrowed(schema, None, "id", -20, -10, false).unwrap();
+        assert!(bounds_keep(&data_file(-15, -11), schema, &negative));
+        assert!(!bounds_keep(&data_file(10, 19), schema, &negative));
+
+        // Iceberg Date bounds (4-byte LE i32 days since 1970-01-01, incl. pre-1970 negatives)
+        let date_hint = join_range_narrowed(schema, None, "sale_date", -30, -1, true).unwrap();
+        assert!(date_hint.is_pruning_only());
+        let mut d_hit = data_file(0, 100);
+        d_hit
+            .lower_bounds
+            .insert(4, (-60_i32).to_le_bytes().to_vec());
+        d_hit
+            .upper_bounds
+            .insert(4, (-10_i32).to_le_bytes().to_vec());
+        assert!(bounds_keep(&d_hit, schema, &date_hint));
+        let mut d_miss = data_file(0, 100);
+        d_miss.lower_bounds.insert(4, 0_i32.to_le_bytes().to_vec());
+        d_miss
+            .upper_bounds
+            .insert(4, 100_i32.to_le_bytes().to_vec());
+        assert!(!bounds_keep(&d_miss, schema, &date_hint));
+        assert!(bounds_keep(&data_file(0, 100), schema, &date_hint));
     }
 
     /// Float literal vs integer bound beyond 2^53: incomparable -> keep.

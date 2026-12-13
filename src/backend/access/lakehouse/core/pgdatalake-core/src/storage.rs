@@ -375,6 +375,7 @@ pub struct StorageIo {
     /// when the scan trusts it (spec 23 §5). A Parquet footer is then read
     /// without a HEAD, and a response to a footer range must name it.
     declared_len: Option<u64>,
+    pub(crate) data_lease: Option<std::sync::Arc<crate::reuse::ranges::Lease>>,
     /// The principal an unbound S3 handle was opened for (spec 23 §6): what
     /// the metadata store's entries are keyed by. A bound read's handles
     /// carry none: its objects are admitted by the read's root and never
@@ -653,6 +654,7 @@ impl StorageIo {
             range_prefetch_concurrency: 1,
             read_window_growth: ReadWindowGrowth::Off,
             declared_len: None,
+            data_lease: None,
             authority,
         }
     }
@@ -799,6 +801,14 @@ impl StorageIo {
     /// or 206 counts as a ranged read of its body's length; no other probe
     /// counts.
     pub(crate) fn validate(&self, key: &str, e_tag: &str) -> Result<Validation, StorageError> {
+        self.read(self.validate_async(key, e_tag))
+    }
+
+    pub(crate) async fn validate_async(
+        &self,
+        key: &str,
+        e_tag: &str,
+    ) -> Result<Validation, StorageError> {
         use object_store::{GetOptions, GetRange};
         let path = Self::full_path(key);
         let opts = GetOptions {
@@ -806,32 +816,29 @@ impl StorageIo {
             if_none_match: Some(e_tag.to_string()),
             ..Default::default()
         };
-        let request = async {
-            let response = {
-                let _timer = Timer::new(|p| &mut p.range_headers_ns);
-                match self.store.get_opts(&path, opts).await {
-                    Err(object_store::Error::NotModified { .. }) => {
-                        origin_record(|o| o.range_gets += 1);
-                        return Ok(Validation::NotModified);
-                    }
-                    other => other.map_err(StorageError::from_provider_read)?,
+        let response = {
+            let _timer = Timer::new(|p| &mut p.range_headers_ns);
+            match self.store.get_opts(&path, opts).await {
+                Err(object_store::Error::NotModified { .. }) => {
+                    origin_record(|o| o.range_gets += 1);
+                    return Ok(Validation::NotModified);
                 }
-            };
-            let meta = ObjectMetadata {
-                size: response.meta.size,
-                e_tag: response.meta.e_tag.clone(),
-            };
-            let bytes = {
-                let _timer = Timer::new(|p| &mut p.range_body_ns);
-                collect_range_body(response).await?
-            };
-            origin_record(|o| {
-                o.range_gets += 1;
-                o.range_bytes += bytes.len() as u64;
-            });
-            Ok(Validation::Changed(meta))
+                other => other.map_err(StorageError::from_provider_read)?,
+            }
         };
-        self.read(request)
+        let meta = ObjectMetadata {
+            size: response.meta.size,
+            e_tag: response.meta.e_tag.clone(),
+        };
+        let bytes = {
+            let _timer = Timer::new(|p| &mut p.range_body_ns);
+            collect_range_body(response).await?
+        };
+        origin_record(|o| {
+            o.range_gets += 1;
+            o.range_bytes += bytes.len() as u64;
+        });
+        Ok(Validation::Changed(meta))
     }
 
     /// Object length via HEAD (P0b): the parquet `ChunkReader` needs the
@@ -896,10 +903,24 @@ impl StorageIo {
         offset: u64,
         len: u64,
     ) -> Result<(Vec<u8>, ObjectMetadata), StorageError> {
+        if let Some(lease) = &self.data_lease {
+            return lease.read(self, key, offset, len).await;
+        }
+        self.fetch_range(key, offset, len, None).await
+    }
+
+    pub(crate) async fn fetch_range(
+        &self,
+        key: &str,
+        offset: u64,
+        len: u64,
+        if_match: Option<&str>,
+    ) -> Result<(Vec<u8>, ObjectMetadata), StorageError> {
         use object_store::{GetOptions, GetRange};
         let path = Self::full_path(key);
         let opts = GetOptions {
             range: Some(GetRange::Bounded(offset..offset.saturating_add(len))),
+            if_match: if_match.map(str::to_owned),
             ..Default::default()
         };
         let response = {
@@ -909,6 +930,9 @@ impl StorageIo {
                 .await
                 .map_err(StorageError::from_provider_read)?
         };
+        if self.data_lease.is_some() && response.range != (offset..offset.saturating_add(len)) {
+            return Err(StorageError::Precondition("unexpected data range".into()));
+        }
         let meta = ObjectMetadata {
             size: response.meta.size,
             e_tag: response.meta.e_tag.clone(),
@@ -1245,6 +1269,7 @@ mod tests {
             range_prefetch_concurrency: 1,
             read_window_growth: ReadWindowGrowth::Off,
             declared_len: None,
+            data_lease: None,
             authority: None,
         };
         std::fs::write(dir.path().join("o.bin"), b"0123456789abcdef").unwrap();

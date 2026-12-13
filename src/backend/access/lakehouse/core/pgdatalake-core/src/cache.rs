@@ -20,7 +20,6 @@ struct Entry {
 /// entries pass through uncached.
 pub struct BlockCache {
     inner: Arc<Mutex<CacheInner>>,
-    max_bytes: u64,
 }
 
 /// Runtime pass-through switch (spec 15 §6.3a measurement gate). Both
@@ -42,6 +41,7 @@ pub fn enabled() -> bool {
 /// cold-warm A/B in one backend). Safe by §6.2 — a cleared entry is a
 /// miss, never a wrong answer.
 pub fn clear() {
+    crate::reuse::ranges::clear();
     let mut inner = global().inner.lock().unwrap();
     inner.map.clear();
     inner.used = 0;
@@ -59,6 +59,7 @@ struct CacheKey {
 }
 
 struct CacheInner {
+    max_bytes: u64,
     map: HashMap<CacheKey, Entry>,
     used: u64,
     tick: u64,
@@ -74,6 +75,7 @@ impl BlockCache {
     pub fn new(max_bytes: u64) -> Self {
         BlockCache {
             inner: Arc::new(Mutex::new(CacheInner {
+                max_bytes,
                 map: HashMap::new(),
                 used: 0,
                 tick: 0,
@@ -81,7 +83,30 @@ impl BlockCache {
                 misses: 0,
                 fetched: 0,
             })),
-            max_bytes,
+        }
+    }
+
+    /// Change the payload budget without replacing the cache that live
+    /// scope guards registered. Bulk shrink orders victims once, avoiding
+    /// a full hash-table walk per eviction on a large SET LOCAL or RESET.
+    pub fn set_max_bytes(&self, max_bytes: u64) {
+        let mut inner = self.inner.lock().unwrap();
+        inner.max_bytes = max_bytes;
+        if inner.used <= max_bytes {
+            return;
+        }
+        let mut order: Vec<_> = inner
+            .map
+            .values()
+            .map(|entry| (entry.tick, entry.bytes.len() as u64))
+            .collect();
+        order.sort_unstable_by_key(|&(tick, _)| tick);
+        for (tick, cost) in order {
+            inner.used -= cost;
+            if inner.used <= max_bytes {
+                inner.map.retain(|_, entry| entry.tick > tick);
+                break;
+            }
         }
     }
 
@@ -92,6 +117,12 @@ impl BlockCache {
             key: key.to_owned(),
             range,
         }
+    }
+
+    fn handle_only(io: &StorageIo) -> bool {
+        io.data_lease
+            .as_ref()
+            .is_none_or(|lease| lease.handle_only())
     }
 
     /// Ranged GET through the cache: hit = bytes served without I/O,
@@ -109,12 +140,16 @@ impl BlockCache {
         if !enabled() {
             return io.get_range(key, offset, len);
         }
-        let sk = Self::scoped_key(io, scope, key, Some((offset, len)));
-        if let Some(bytes) = self.lookup(&sk) {
+        let sk = || Self::scoped_key(io, scope, key, Some((offset, len)));
+        if let Some(bytes) = Self::handle_only(io).then(|| self.lookup(&sk())).flatten() {
             return Ok(bytes);
         }
         let bytes = io.get_range(key, offset, len)?;
-        Ok(self.fill_read(io, sk, bytes))
+        Ok(if Self::handle_only(io) {
+            self.fill_read(io, sk(), bytes)
+        } else {
+            bytes
+        })
     }
 
     pub(crate) async fn get_range_async(
@@ -128,12 +163,16 @@ impl BlockCache {
         if !enabled() {
             return io.get_range_async(key, offset, len).await;
         }
-        let sk = Self::scoped_key(io, scope, key, Some((offset, len)));
-        if let Some(bytes) = self.lookup(&sk) {
+        let sk = || Self::scoped_key(io, scope, key, Some((offset, len)));
+        if let Some(bytes) = Self::handle_only(io).then(|| self.lookup(&sk())).flatten() {
             return Ok(bytes);
         }
         let bytes = io.get_range_async(key, offset, len).await?;
-        Ok(self.fill_read(io, sk, bytes))
+        Ok(if Self::handle_only(io) {
+            self.fill_read(io, sk(), bytes)
+        } else {
+            bytes
+        })
     }
 
     /// `get_range_async` for a reader that also takes what the store said
@@ -154,12 +193,19 @@ impl BlockCache {
                 .await
                 .map(|(bytes, meta)| (bytes, Some(meta)));
         }
-        let sk = Self::scoped_key(io, scope, key, Some((offset, len)));
-        if let Some(bytes) = self.lookup(&sk) {
+        let sk = || Self::scoped_key(io, scope, key, Some((offset, len)));
+        if let Some(bytes) = Self::handle_only(io).then(|| self.lookup(&sk())).flatten() {
             return Ok((bytes, None));
         }
         let (bytes, meta) = io.get_range_with_meta_async(key, offset, len).await?;
-        Ok((self.fill_read(io, sk, bytes), Some(meta)))
+        Ok((
+            if Self::handle_only(io) {
+                self.fill_read(io, sk(), bytes)
+            } else {
+                bytes
+            },
+            Some(meta),
+        ))
     }
 
     /// Whole-object variant (metadata.json, manifests, manifest lists —
@@ -224,15 +270,15 @@ impl BlockCache {
     /// Fill an absent entry, evicting by capacity.
     fn fill(&self, io: &StorageIo, sk: CacheKey, bytes: &[u8]) {
         let cost = bytes.len() as u64;
-        if cost == 0 || cost > self.max_bytes {
+        let mut inner = self.inner.lock().unwrap();
+        if cost == 0 || cost > inner.max_bytes {
             return;
         }
-        let mut inner = self.inner.lock().unwrap();
         // Another miss can fill this key while the store request is in flight.
         if inner.map.contains_key(&sk) {
             return;
         }
-        while cost > self.max_bytes - inner.used {
+        while cost > inner.max_bytes - inner.used {
             let victim = inner
                 .map
                 .iter()
@@ -313,12 +359,11 @@ impl BlockCache {
 use std::sync::OnceLock;
 
 /// The per-backend global cache (spec 15 §2a C1: per-backend LRU at the
-/// I/O layer; capacity fixed by the first `global_init` — _`PG_init` does
-/// it from `lakehouse.cache_max_bytes` before any scan can run).
+/// I/O layer). The object lives for the process, its capacity follows the GUC.
 static GLOBAL: OnceLock<BlockCache> = OnceLock::new();
 
 pub fn global_init(max_bytes: u64) {
-    let _ = GLOBAL.set(BlockCache::new(max_bytes));
+    global().set_max_bytes(max_bytes);
 }
 
 /// The global cache, or a lazily-created default (256 MB) when
@@ -354,6 +399,7 @@ impl CacheInner {
 /// may disappear before the last handle, and an unused handle has no effect
 /// on global initialization.
 pub(crate) struct ScopeGuard {
+    pub(crate) admissions: crate::reuse::ranges::Admissions,
     scope: Arc<str>,
     caches: Mutex<Vec<Weak<Mutex<CacheInner>>>>,
 }
@@ -362,6 +408,7 @@ impl ScopeGuard {
     pub(crate) fn new(scope: Arc<str>) -> Self {
         Self {
             scope,
+            admissions: crate::reuse::ranges::Admissions::default(),
             caches: Mutex::default(),
         }
     }
@@ -749,6 +796,27 @@ mod tests {
         assert_eq!(state.used, 8);
         assert_eq!(state.map.len(), 2);
         assert!(state.map.contains_key(&first));
+    }
+
+    #[test]
+    fn capacity_change_preserves_recency_counters_and_inflight_bounds() {
+        let (_dir, io) = fixture();
+        let cache = BlockCache::new(8);
+        let key = |name| BlockCache::scoped_key(&io, "", name, None);
+        cache.fill(&io, key("first"), b"abcd");
+        cache.fill(&io, key("second"), b"efgh");
+        assert!(cache.lookup(&key("first")).is_some());
+        assert!(cache.lookup(&key("pending")).is_none());
+        cache.set_max_bytes(4);
+        assert_eq!(cache.stats(), (1, 1, 0, 1, 4));
+        cache.fill(&io, key("pending"), b"large");
+        assert_eq!(cache.lookup(&key("first")).unwrap(), b"abcd");
+        cache.set_max_bytes(8);
+        assert!(cache.lookup(&key("second")).is_none());
+        cache.fill(&io, key("second"), b"efgh");
+        assert_eq!(cache.stats(), (2, 2, 0, 2, 8));
+        cache.set_max_bytes(0);
+        assert_eq!(cache.stats(), (2, 2, 0, 0, 0));
     }
 
     /// Capacity law: inserting past the cap evicts LRU entries; the cap

@@ -582,7 +582,6 @@ static void finish_scan_origins(void);
 /* lakehouse GUCs (defined + registered in _PG_init, spec 15 P2) */
 extern int	lakehouse_write_mode;	/* enum: 1 = cow, 2 = staged */
 extern int	lakehouse_publish_max_lag;
-extern int	lakehouse_cache_max_bytes;
 
 /* P4c publisher worker knobs (defined + registered in _PG_init) */
 extern bool lakehouse_publisher_enabled;
@@ -7105,15 +7104,7 @@ lakehouse_subxact_callback(SubXactEvent event, SubTransactionId mySubid,
  */
 int			lakehouse_write_mode = 1;	/* enum: 1 = cow, 2 = staged */
 
-/*
- * Cache size bounds in kB (spec 15 P2). The shared writer settings are
- * registered by lakehouse_writer_guc_init in both packages.
- */
-#define LAKEHOUSE_MIN_SIZE_KB (32 * 1024)
-#define LAKEHOUSE_MAX_SIZE_KB (4 * 1024 * 1024)
-
 int			lakehouse_publish_max_lag = 30; /* s */
-int			lakehouse_cache_max_bytes = 256 * 1024; /* kB; SHOWs as 256MB */
 bool		lakehouse_publisher_enabled = true;
 char	   *lakehouse_publish_database = NULL;	/* default: "postgres" */
 
@@ -7150,16 +7141,6 @@ _PG_init(void)
 							30, 0, PG_INT32_MAX / 2,
 							PGC_SUSET,
 							GUC_UNIT_S,
-							NULL, NULL, NULL);
-
-	DefineCustomIntVariable("lakehouse.cache_max_bytes",
-							"Byte cap of the per-backend immutable-object read cache (spec 15 §6.2).",
-							NULL,
-							&lakehouse_cache_max_bytes,
-							256 * 1024, LAKEHOUSE_MIN_SIZE_KB,
-							LAKEHOUSE_MAX_SIZE_KB,
-							PGC_USERSET,
-							GUC_UNIT_KB,
 							NULL, NULL, NULL);
 
 	/*
@@ -7209,12 +7190,6 @@ _PG_init(void)
 
 
 	MarkGUCPrefixReserved("lakehouse");
-
-	/*
-	 * per-backend immutable-object block cache, capped by GUC (spec 15 §6.2;
-	 * first call wins — process-lifetime capacity)
-	 */
-	pg_datalake_core_cache_init((int64) lakehouse_cache_max_bytes * 1024);
 
 	/*
 	 * P4c: the publisher worker registers STATICALLY under preload

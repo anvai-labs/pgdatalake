@@ -9,9 +9,9 @@ use pgdatalake_core::{
     catalog::run_input::{RunRecord, RunRequest},
     published_reader::{
         local_run::{LocalPublishedTable, LocalRunBinding},
-        run::{RecordedRun, RunAccess, RunEnrollment, RunReadLimits, RunStream},
+        run::{RecordedRun, RunAccess, RunEnrollment, RunReadLimits, RunReadOptions, RunStream},
         s3_run::S3PublishedTable,
-        ReadCancellation, RetainedBatch, StorageCredentials, VisibleReadError,
+        ReadCancellation, ReadWindowGrowth, RetainedBatch, StorageCredentials, VisibleReadError,
     },
     storage::StorageError,
 };
@@ -39,6 +39,8 @@ struct Host {
     published_root: String,
     max_batches: usize,
     max_bytes: usize,
+    #[serde(default)]
+    read_window_growth: ReadWindowGrowth,
 }
 
 impl Host {
@@ -107,12 +109,13 @@ impl Worker {
         }
     }
 
-    fn limits(&self) -> RunReadLimits {
-        RunReadLimits {
+    fn options(&self) -> RunReadOptions {
+        RunReadOptions::from(RunReadLimits {
             max_outstanding_batches: self.host.max_batches,
             max_retained_bytes: self.host.max_bytes,
             cancellation: ReadCancellation::default(),
-        }
+        })
+        .with_read_window_growth(self.host.read_window_growth)
     }
 
     fn grant(&self, error: &RefCell<Option<PyErr>>) -> Result<RunAccess, VisibleReadError> {
@@ -192,7 +195,7 @@ impl Worker {
                 self.assignment(),
                 metadata_uri,
                 metadata_sha256,
-                self.limits(),
+                self.options(),
                 || self.grant(&errors),
                 || {
                     let directory = File::open(directory).map_err(|error| {
@@ -226,7 +229,7 @@ impl Worker {
                     access_key_id,
                     secret_access_key,
                 },
-                self.limits(),
+                self.options(),
                 || self.grant(&errors),
                 || {
                     Python::attach(|py| resolve.into_bound(py).call0()?.extract::<String>())

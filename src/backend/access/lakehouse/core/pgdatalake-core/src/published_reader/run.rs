@@ -27,9 +27,17 @@ pub struct RunReadOptions {
     limits: RunReadLimits,
     hints: Vec<super::IntegerPredicate>,
     expected_schema: Option<super::SchemaRef>,
+    growth: ReadWindowGrowth,
 }
 
 impl RunReadOptions {
+    /// Set the per-attempt IO policy without changing enrollment or evidence.
+    #[must_use]
+    pub fn with_read_window_growth(mut self, growth: ReadWindowGrowth) -> Self {
+        self.growth = growth;
+        self
+    }
+
     /// Require the verified host projection even when pruning yields no batches.
     #[must_use]
     pub fn with_expected_schema(mut self, schema: super::SchemaRef) -> Self {
@@ -47,6 +55,7 @@ impl RunReadLimits {
             limits: self,
             hints,
             expected_schema: None,
+            growth: ReadWindowGrowth::Off,
         }
     }
 }
@@ -118,6 +127,7 @@ pub(super) fn open_recorded<'a>(
         limits,
         hints,
         expected_schema,
+        growth,
     } = options;
     let ("main", SnapshotPin::Id(pin), Some(schema_id)) =
         (input.reference.as_str(), input.snapshot_id, input.schema_id)
@@ -161,7 +171,7 @@ pub(super) fn open_recorded<'a>(
         limits.max_outstanding_batches,
         limits.max_retained_bytes,
         &io_token,
-        ReadWindowGrowth::Off,
+        growth,
         Some(super::pruning::Coverage::Filter(&hints)),
     )?;
     if let Some(expected) = expected_schema {

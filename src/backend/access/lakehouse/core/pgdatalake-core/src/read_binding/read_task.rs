@@ -46,6 +46,8 @@ pub(crate) struct PreparedReadPlan {
     /// HEAD (spec 23 §5). Read from `lakehouse.skip_file_head` once, here,
     /// before any file is opened.
     skip_file_head: bool,
+    // Local only. Never serialized for parallel workers.
+    static_data_grant: bool,
 }
 
 /// Serializable form of a prepared read: everything a parallel worker needs
@@ -151,6 +153,14 @@ impl PreparedReadPlan {
         Ok(Self::prepare(plan, schema, s3, predicate, None, authority)?)
     }
 
+    /// Only the caller with the original connection options can opt in.
+    pub(crate) fn with_static_data_grant(mut self, explicit: bool) -> Self {
+        self.static_data_grant = explicit
+            && self.scope.is_none()
+            && matches!(self.authority, ReadAuthority::Shared { .. });
+        self
+    }
+
     /// Serialize this prepared read for parallel workers.  The object-store
     /// credentials in `s3` are NOT part of it (`S3Options` skips them): an
     /// export lives in shared memory, so each importing process supplies its
@@ -227,6 +237,7 @@ impl PreparedReadPlan {
             predicate: e.predicate,
             deletes: e.deletes,
             authority: ReadAuthority::PerOpen,
+            static_data_grant: false,
             skip_file_head: e.skip_file_head,
         })
     }
@@ -259,6 +270,7 @@ impl PreparedReadPlan {
             s3,
             predicate,
             deletes,
+            static_data_grant: false,
             authority,
             skip_file_head,
         })
@@ -492,7 +504,17 @@ impl PreparedReadPlan {
                         )?);
                     }
                 }
-                let (io, key) = open(index)?;
+                let (mut io, key) = open(index)?;
+                if self.static_data_grant && self.authority.owns_statement_handle(&io) {
+                    crate::reuse::ranges::bind(
+                        &mut io,
+                        &self.s3,
+                        &key,
+                        self.plan.table_uuid,
+                        self.plan.snapshot_id,
+                        self.plan.schema_id,
+                    )?;
+                }
                 Ok(ParquetRows::open_with_field_ids(
                     &io, &key, projection, deletes, predicate, fields, columns,
                 )?)
@@ -745,6 +767,7 @@ mod v3_position_tests {
             predicate: None,
             deletes,
             authority: ReadAuthority::PerOpen,
+            static_data_grant: false,
             skip_file_head: false,
         }
     }

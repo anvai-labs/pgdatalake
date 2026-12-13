@@ -1,0 +1,13 @@
+{"settings": [["lakehouse.cache_enabled", "on", null], ["lakehouse.cache_max_bytes", "262144", "kB"], ["lakehouse.cross_execution_cache", "0", "kB"], ["lakehouse.reuse_max_bytes", "67108864", "B"], ["lakehouse.reuse_metadata", "off", null], ["lakehouse.reuse_scope", "statement", null], ["lakehouse.skip_file_head", "on", null]], "data_bytes": 2887824}
+{"step": "off", "ranges": 24, "validated": 0, "data_bytes": 2887776, "other": 5, "result": [480000, 115199760000, 3]}
+{"step": "cold", "ranges": 24, "validated": 0, "data_bytes": 2887776, "other": 5, "result": [480000, 115199760000, 3]}
+{"step": "warm", "ranges": 12, "validated": 12, "data_bytes": 0, "other": 5, "result": [480000, 115199760000, 3]}
+{"step": "bypass", "ranges": 24, "validated": 0, "data_bytes": 2887776, "other": 5, "result": [480000, 115199760000, 3]}
+{"step": "denied", "rejected": true}
+{"step": "purge", "ranges": 24, "validated": 0, "data_bytes": 2887776, "other": 5, "result": [480000, 115199760000, 3]}
+{"step": "refill", "ranges": 24, "validated": 0, "data_bytes": 2887776, "other": 5, "result": [480000, 115199760000, 3]}
+{"step": "one_column_cold", "ranges": 24, "validated": 0, "data_bytes": 3079932}
+{"step": "one_column_repeat", "ranges": 12, "validated": 12, "data_bytes": 0}
+{"settings": [["lakehouse.cache_enabled", "on", null], ["lakehouse.cache_max_bytes", "262144", "kB"], ["lakehouse.cross_execution_cache", "0", "kB"], ["lakehouse.reuse_max_bytes", "67108864", "B"], ["lakehouse.reuse_metadata", "off", null], ["lakehouse.reuse_scope", "statement", null], ["lakehouse.skip_file_head", "on", null]], "data_bytes": 2887824}
+{"step": "split_cold", "ranges": 24, "validated": 0, "data_bytes": 3079932}
+{"step": "split_repeat", "ranges": 24, "validated": 0, "data_bytes": 3079932}

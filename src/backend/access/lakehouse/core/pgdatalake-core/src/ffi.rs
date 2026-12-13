@@ -148,6 +148,7 @@ pub const PG_DATALAKE_WINDOW_OFF: i32 = 0;
 pub const PG_DATALAKE_WINDOW_ON: i32 = 1;
 pub const PG_DATALAKE_WINDOW_AUTO: i32 = 2;
 pub const PG_DATALAKE_WINDOW_BUDGETED: i32 = 3;
+pub const PG_DATALAKE_WINDOW_BULK: i32 = 4;
 
 // Backend-local GUC, snapshotted once for each PostgreSQL scan.
 static READ_WINDOW_GROWTH: std::sync::atomic::AtomicI32 =
@@ -158,6 +159,7 @@ fn read_window_growth_mode(code: i32) -> ReadWindowGrowth {
         PG_DATALAKE_WINDOW_ON => ReadWindowGrowth::On,
         PG_DATALAKE_WINDOW_AUTO => ReadWindowGrowth::Auto,
         PG_DATALAKE_WINDOW_BUDGETED => ReadWindowGrowth::Budgeted,
+        PG_DATALAKE_WINDOW_BULK => ReadWindowGrowth::Bulk,
         _ => ReadWindowGrowth::Off,
     }
 }
@@ -604,6 +606,9 @@ pub unsafe extern "C" fn pg_datalake_scan_new_bound_interruptible(
                 .prepare()?
         } else {
             let client = CatalogClient::new(&endpoint, &warehouse, &token, &s3)?;
+            let explicit = s3.endpoint.is_some()
+                && s3.access_key_id.is_some()
+                && s3.secret_access_key.is_some();
             let (plan, s3, schema, authority) = client.scan_table_observed(
                 &ns_levels,
                 &table,
@@ -611,6 +616,7 @@ pub unsafe extern "C" fn pg_datalake_scan_new_bound_interruptible(
                 selector.as_ref(),
             )?;
             PreparedReadPlan::legacy_under(plan, schema, s3, predicate, authority)?
+                .with_static_data_grant(explicit)
         };
         Ok(ScanSession::from_read_plan(read))
     });
@@ -774,6 +780,79 @@ pub unsafe extern "C" fn pg_datalake_join_next_task_before(
     let start = usize::try_from(start).unwrap_or(len).min(len);
     let end = usize::try_from(end).unwrap_or(len).clamp(start, len);
     (start..end).find(|&i| s.join_keeps_task(i)).unwrap_or(end) as u64
+}
+
+/// Narrow this scan to the files and row groups whose `field` can equal a
+/// key of a completed join build (`lo <= field <= hi`), AND-composed with
+/// the ranges installed by earlier calls. When `is_date` is false, `field`
+/// must be an Iceberg `int` or `long`; when `is_date` is true, `field` must
+/// be an Iceberg `date` and `lo`/`hi` are Unix-epoch days fitting in `i32`.
+/// Only subsequent file opens see the range, as do
+/// `pg_datalake_join_next_task_before` and `pg_datalake_join_keeps_task`;
+/// `pg_datalake_join_clear` and `pg_datalake_scan_file_open_rewind` remove it.
+/// Returns false (leaving the session unchanged) when `field` does not match
+/// or `lo > hi`.
+///
+/// # Safety
+/// The session is exclusive and the name is a valid NUL-terminated string.
+#[no_mangle]
+pub unsafe extern "C" fn pg_datalake_join_add_range(
+    session: *mut ScanSession,
+    field: *const c_char,
+    lo: i64,
+    hi: i64,
+    is_date: bool,
+) -> bool {
+    let Some(s) = (unsafe { session.as_mut() }) else {
+        return false;
+    };
+    let name = borrow_string(field);
+    match crate::scan::join_range_narrowed(
+        s.read.schema(),
+        s.join_hint.clone(),
+        &name,
+        lo,
+        hi,
+        is_date,
+    ) {
+        Some(hint) => {
+            s.join_hint = Some(hint);
+            true
+        }
+        None => false,
+    }
+}
+
+/// Remove any runtime join ranges installed on `session` so subsequent opens
+/// and task checks read the full pinned inventory.
+///
+/// # Safety
+/// The session is exclusive or NULL.
+#[no_mangle]
+pub unsafe extern "C" fn pg_datalake_join_clear(session: *mut ScanSession) {
+    if let Some(s) = unsafe { session.as_mut() } {
+        s.join_hint = None;
+    }
+}
+
+/// Whether data task `index` can hold a row that matches under the installed
+/// join ranges: true when none is installed or the file's bounds intersect
+/// every range. A file the ranges exclude holds no match and is skipped whole.
+///
+/// # Safety
+/// The caller owns a live session.
+#[no_mangle]
+pub unsafe extern "C" fn pg_datalake_join_keeps_task(
+    session: *const ScanSession,
+    index: u64,
+) -> bool {
+    let Some(s) = (unsafe { session.as_ref() }) else {
+        return true;
+    };
+    match usize::try_from(index) {
+        Ok(i) if i < s.read.plan().tasks.len() => s.join_keeps_task(i),
+        _ => true,
+    }
 }
 
 /// Configure file-open concurrency for a serial tile cursor before its first pull.
@@ -3094,9 +3173,20 @@ pub unsafe extern "C" fn pg_datalake_write_verify_marker(
     }
 }
 
-/// Initialize the global per-backend block cache capacity (spec 15
-/// §6.2/P0): called once from _`PG_init` with `lakehouse.cache_max_bytes`.
-/// First call wins (the cache is process-lifetime; no re-cap).
+/// Per-backend limit for private Parquet spill. Zero closes the descriptor.
+#[no_mangle]
+pub extern "C" fn pg_datalake_core_disk_cache_set_kb(kb: i32) {
+    crate::reuse::ranges::set_disk_capacity(u64::try_from(kb).unwrap_or_default() * 1024);
+}
+
+/// PostgreSQL backend budget for validated Parquet ranges. Zero purges.
+#[no_mangle]
+pub extern "C" fn pg_datalake_core_data_cache_set_kb(kb: i32) {
+    crate::reuse::ranges::set_capacity(u64::try_from(kb).unwrap_or_default() * 1024);
+}
+
+/// Initialize or resize the per-backend cache on each assignment of
+/// `lakehouse.cache_max_bytes`, including reset and transaction rollback.
 ///
 /// # Safety
 /// No pointers; always safe.
@@ -3210,10 +3300,10 @@ pub struct PgDatalakeRequestStats {
     /// transaction holds open; anything else is a scope that outlived its
     /// statement.
     pub read_scopes: u64,
-    /// One-byte conditional GETs the validator sent for stored metadata
+    /// One-byte probes for retained metadata and Parquet data
     /// (spec 23 §6), counted when each is sent, whatever comes back.
     pub validate_gets: u64,
-    /// Probes answered 304, whose stored bytes were then served.
+    /// Matching 206 responses in automatic mode or 304 in validate mode.
     pub validated_reuses: u64,
     /// Stored entries dropped because the provider showed them changed,
     /// gone, replaced after validation or unqualified.
@@ -3330,6 +3420,7 @@ pub extern "C" fn pg_datalake_core_read_scope_clear() {
 /// Metadata reuse policy codes (spec 23 §6). `root`, which would serve the
 /// objects a validated metadata names without a request of their own, has
 /// no code: it amends invariant I1 and is not implemented.
+pub const PG_DATALAKE_REUSE_METADATA_AUTO: i32 = 2;
 pub const PG_DATALAKE_REUSE_METADATA_OFF: i32 = 0;
 pub const PG_DATALAKE_REUSE_METADATA_VALIDATE: i32 = 1;
 
@@ -3343,7 +3434,9 @@ pub const PG_DATALAKE_REUSE_MAX_BYTES_DEFAULT: i32 = 64 * 1024 * 1024;
 /// No pointers; always safe.
 #[no_mangle]
 pub extern "C" fn pg_datalake_core_reuse_metadata_set_mode(code: i32) {
-    crate::reuse::store::set_mode(if code == PG_DATALAKE_REUSE_METADATA_VALIDATE {
+    crate::reuse::store::set_mode(if code == PG_DATALAKE_REUSE_METADATA_AUTO {
+        crate::reuse::store::ReuseMetadata::Auto
+    } else if code == PG_DATALAKE_REUSE_METADATA_VALIDATE {
         crate::reuse::store::ReuseMetadata::Validate
     } else {
         crate::reuse::store::ReuseMetadata::Off
@@ -4457,7 +4550,8 @@ mod tests {
         assert_eq!(read_window_growth_mode(1), ReadWindowGrowth::On);
         assert_eq!(read_window_growth_mode(2), ReadWindowGrowth::Auto);
         assert_eq!(read_window_growth_mode(3), ReadWindowGrowth::Budgeted);
-        for unknown in [-1, 4, i32::MAX] {
+        assert_eq!(read_window_growth_mode(4), ReadWindowGrowth::Bulk);
+        for unknown in [-1, 5, i32::MAX] {
             assert_eq!(read_window_growth_mode(unknown), ReadWindowGrowth::Off);
         }
     }

@@ -49,6 +49,15 @@ def read(root, published_root, pointer):
 
     scan(lambda: 7, batches.append)
     receipt = exact_score_receipt(run, batches)
+    full = []
+    scan(lambda: 7, full.append, read_window_growth="bulk")
+    assert exact_score_receipt(run, full) == receipt
+    try:
+        scan(lambda: 7, full.append, read_window_growth="unknown")
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("unknown read window mode accepted")
     cases.append("exact_rows")
     revoked = []
     try:
