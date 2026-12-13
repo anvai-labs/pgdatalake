@@ -416,14 +416,13 @@ fn parse_manifest_impl(
         }
     }
     let v3 = table_version == Some(FormatVersion::V3);
-    // A legacy unscoped reader can accept an untagged tuple, but its
-    // physical names alone cannot prove which partition transform ran.
-    let partition_fields = match &context {
-        Some(ctx) if (ctx.scoped && v3) || version != AvroManifestVersion::V1 => {
-            let require_ids = ctx.scoped && (v3 || version == AvroManifestVersion::V2);
-            partition_field_names(file_schema, ctx.partition_spec, require_ids)?
-        }
-        _ => None,
+    // An inherited v1 manifest may carry partition IDs. Bind those just as
+    // for newer writers. A bare physical name never proves the transform.
+    let partition_fields = if let Some(ctx) = &context {
+        let require_ids = ctx.scoped && (v3 || version == AvroManifestVersion::V2);
+        partition_field_names(file_schema, ctx.partition_spec, require_ids)?
+    } else {
+        None
     };
     // Scoped v3 needs exact tuples to validate deletion-vector references.
     let allow_opaque = !v3 || context.as_ref().is_some_and(|ctx| !ctx.scoped);

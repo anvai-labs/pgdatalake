@@ -1978,7 +1978,7 @@ mod scoped_v3_delete_tests {
                 field["field-id"] = json!(id);
             }
         }
-        let schema = AvroSchema::parse(&json!({
+        let mut layout = json!({
             "type":"record", "name":"manifest_entry", "fields":[
                 {"name":"status","type":"int"},
                 {"name":"snapshot_id","type":"long"},
@@ -1991,8 +1991,12 @@ mod scoped_v3_delete_tests {
                     {"name":"partition","type":{"type":"record","name":"r102","fields":fields}}
                 ]}}
             ]
-        }))
-        .unwrap();
+        });
+        let v1 = version == Some(b"1".as_slice());
+        if v1 {
+            layout["fields"].as_array_mut().unwrap().remove(2);
+        }
+        let schema = AvroSchema::parse(&layout).unwrap();
         let mut writer = Writer::new(&schema, Vec::new());
         if let Some(version) = version {
             writer
@@ -2000,32 +2004,34 @@ mod scoped_v3_delete_tests {
                 .unwrap();
         }
         for (name, score) in [("first", 10), ("second", 20)] {
-            writer
-                .append(Value::Record(vec![
-                    ("status".into(), Value::Int(1)),
-                    ("snapshot_id".into(), Value::Long(11)),
-                    ("sequence_number".into(), Value::Long(2)),
-                    (
-                        "data_file".into(),
-                        Value::Record(vec![
-                            (
-                                "file_path".into(),
-                                Value::String(format!("{ROOT}/{name}.parquet")),
-                            ),
-                            ("file_format".into(), Value::String("PARQUET".into())),
-                            ("record_count".into(), Value::Long(1)),
-                            ("file_size_in_bytes".into(), Value::Long(1)),
-                            (
-                                "partition".into(),
-                                Value::Record(vec![
-                                    ("score_bucket".into(), Value::Long(score)),
-                                    ("score_value".into(), Value::Int(0)),
-                                ]),
-                            ),
-                        ]),
-                    ),
-                ]))
-                .unwrap();
+            let mut record = vec![
+                ("status".into(), Value::Int(1)),
+                ("snapshot_id".into(), Value::Long(11)),
+                ("sequence_number".into(), Value::Long(2)),
+                (
+                    "data_file".into(),
+                    Value::Record(vec![
+                        (
+                            "file_path".into(),
+                            Value::String(format!("{ROOT}/{name}.parquet")),
+                        ),
+                        ("file_format".into(), Value::String("PARQUET".into())),
+                        ("record_count".into(), Value::Long(1)),
+                        ("file_size_in_bytes".into(), Value::Long(1)),
+                        (
+                            "partition".into(),
+                            Value::Record(vec![
+                                ("score_bucket".into(), Value::Long(score)),
+                                ("score_value".into(), Value::Int(0)),
+                            ]),
+                        ),
+                    ]),
+                ),
+            ];
+            if v1 {
+                record.remove(2);
+            }
+            writer.append(Value::Record(record)).unwrap();
         }
         writer.into_inner().unwrap()
     }
@@ -2035,6 +2041,51 @@ mod scoped_v3_delete_tests {
             {"source-id":7,"field-id":1000,"name":"score_value","transform":"identity"},
             {"source-id":7,"field-id":1001,"name":"score_bucket","transform":"bucket[1]"},
         ])
+    }
+
+    #[test]
+    fn inherited_v1_partition_ids_bind_in_both_reader_modes() {
+        let spec = serde_json::from_value(serde_json::json!({
+            "spec-id":0, "fields":partition_fields()
+        }))
+        .unwrap();
+        for tagged in [false, true] {
+            let bytes =
+                partitioned_manifest([tagged.then_some(1000), tagged.then_some(1001)], Some(b"1"));
+            let list = crate::manifest::ManifestListEntry {
+                manifest_path: format!("{ROOT}/manifest.avro"),
+                manifest_length: bytes.len() as i64,
+                partition_spec_id: 0,
+                content: Some(0),
+                added_snapshot_id: 11,
+                added_files_count: Some(2),
+                existing_files_count: Some(0),
+                deleted_files_count: Some(0),
+                added_rows_count: Some(2),
+                existing_rows_count: Some(0),
+                deleted_rows_count: Some(0),
+                sequence_number: Some(0),
+                min_sequence_number: Some(0),
+            };
+            for version in [FormatVersion::V2, FormatVersion::V3] {
+                for scoped in [false, true] {
+                    let result = crate::manifest::ManifestReadProfile::new(version, scoped)
+                        .entries(&bytes, &list, &spec);
+                    if scoped && version == FormatVersion::V3 && !tagged {
+                        assert!(matches!(result, Err(StorageError::Decode(_))));
+                        continue;
+                    }
+                    let (entries, bound) = result.unwrap();
+                    assert_eq!(bound, tagged, "{version:?}, scoped={scoped}");
+                    if tagged {
+                        assert_eq!(
+                            entries[1].data_file.partition,
+                            Some(serde_json::json!({"score_value":20,"score_bucket":0}))
+                        );
+                    }
+                }
+            }
+        }
     }
 
     #[test]

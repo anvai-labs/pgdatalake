@@ -139,6 +139,11 @@ the same file decision while retaining task ordinals. The selected spec is
 stored once per spec ID, and the proof of field binding belongs to each
 manifest's tasks. A tagged manifest cannot vouch for an untagged neighbor
 even when they share a spec. A worker receives both facts in its plan.
+This includes inherited v1 manifests. Bind their tagged fields by ID for
+pruning and delete applicability even if a physical name changed. Ordinary
+and scoped v2 reads retain untagged v1 data for rechecking. Scoped v3
+continues to require IDs on partitioned data. A partial or contradictory
+ID map fails admission in every mode.
 No adapter interprets Iceberg partitions, fetches additional metadata or
 uses a hint to elide delete admission. Exact semantics stay with the host.
 
