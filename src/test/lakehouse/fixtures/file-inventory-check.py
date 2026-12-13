@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Run with PG* pointing at a disposable cluster, using a loopback catalog and S3."""
+from copy import deepcopy
 import json
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -9,7 +10,7 @@ from threading import Thread
 from urllib.parse import urlsplit
 from uuid import uuid4
 
-from embedded_reader_fixture import MANIFEST_LIST_SCHEMA, MANIFEST_SCHEMA, write_avro
+from embedded_reader_fixture import MANIFEST_LIST_SCHEMA, MANIFEST_SCHEMA, avro_field, write_avro
 
 ROOT = "s3://warehouse/inventory"
 UUID = "98961aa2-d093-4f4a-810a-598a906471dc"
@@ -19,20 +20,20 @@ HUGE = 2**62
 DATABASE = "inventory_" + uuid4().hex
 
 
-def objects_for(root):
+def objects_for(root, version):
     """The files deliberately exist only in manifests. A file read must fail."""
     schema = {"type": "struct", "schema-id": 0,
               "fields": [{"id": 1, "name": "id", "type": "long", "required": False}]}
-    metadata = {"format-version": 2, "table-uuid": UUID, "location": ROOT,
-                "schemas": [schema], "current-schema-id": 0, "last-sequence-number": 5,
+    metadata = {"format-version": version, "table-uuid": UUID, "location": ROOT,
+                "schemas": [schema], "current-schema-id": 0, "last-sequence-number": 6,
                 "partition-specs": [{"spec-id": 0, "fields": []}], "default-spec-id": 0,
                 "properties": {"write.target-file-size-bytes": str(TARGET),
                                "write.parquet.compression-codec": "gzip"},
                 "current-snapshot-id": 3, "snapshots": []}
     for pin, sizes in [(1, []), (2, [1]), (3, [QUARTER - 1, 2, QUARTER, HUGE, HUGE, 3]),
-                       (4, [1]), (5, [1])]:
+                       (4, [1]), (5, [1]), (6, [1])]:
         manifests = []
-        for content in ([0, 1] if pin in (3, 5) else [0] if sizes else []):
+        for content in ([0, 1] if pin in (3, 5, 6) else [0] if sizes else []):
             entries = []
             for i, size in enumerate([17] if content else sizes):
                 path = f"{ROOT}/data/{pin}-{content}-{i}.parquet"
@@ -49,8 +50,14 @@ def objects_for(root):
                 entries.append({**entries[0], "status": 2, "data_file": {
                     **entries[0]["data_file"], "file_path": f"{ROOT}/data/gone.parquet"}})
             name = f"manifest-{pin}-{content}.avro"
-            write_avro(root / name, MANIFEST_SCHEMA,
-                       {"format-version": "2", "schema": json.dumps(schema),
+            manifest_schema = MANIFEST_SCHEMA
+            if pin == 6 and content:
+                manifest_schema = deepcopy(MANIFEST_SCHEMA)
+                manifest_schema["fields"][-1]["type"]["fields"].append(
+                    avro_field("referenced_data_file", 143, "string", optional=True))
+                entries[0]["data_file"]["referenced_data_file"] = f"{ROOT}/data/6-0-0.parquet?signature=private"
+            write_avro(root / name, manifest_schema,
+                       {"format-version": str(version) if pin == 6 else "2", "schema": json.dumps(schema),
                         "partition-spec": "[]", "partition-spec-id": "0",
                         "content": "deletes" if content else "data"}, entries)
             manifests.append({"manifest_path": f"{ROOT}/{name}",
@@ -137,7 +144,7 @@ def check(url, requests):
     assert query(owner + health).rstrip("0") == f"3|{TARGET}|6|{2 * HUGE + 2 * QUARTER + 4}|3|0.5"
     assert query(owner + "SELECT * FROM lakehouse.table_health('inv_fact',1)") == f"1|{TARGET}|0|0|0|"
     query(owner + "SELECT * FROM lakehouse.data_files('inv_fact',99)", "22023")
-    for pin in (4, 5):
+    for pin in (4, 5, 6):
         query(owner + f"SELECT * FROM lakehouse.data_files('inv_fact',{pin})", "42501")
     query("ALTER FOREIGN TABLE inv_fact OPTIONS (ADD target_file_size '64MB');")
     assert query(owner + health).split("|")[1::3] == [str(2 * TARGET), "4"]
@@ -159,6 +166,10 @@ def check(url, requests):
     """)
     assert query(owner + files.replace("inv_fact", "inv_pin")) == f"2|{ROOT}/data/2-0-0.parquet|10|1"
     query(owner + "SELECT * FROM lakehouse.data_files('inv_pin',3)", "22023")
+    query("ALTER FOREIGN TABLE inv_pin OPTIONS (SET snapshot_id '6')")
+    for fn in ("data_files", "table_health"):
+        query(owner + f"SELECT * FROM lakehouse.{fn}('inv_pin')", "42501")
+    query("ALTER FOREIGN TABLE inv_pin OPTIONS (SET snapshot_id '2')")
     query("ALTER SERVER inv_bound OPTIONS (SET expected_table_uuid '98961aa2-d093-4f4a-810a-598a906471dd')")
     query(owner + files.replace("inv_fact", "inv_pin"), "55000")
     if fork:
@@ -179,10 +190,10 @@ def check(url, requests):
     print(f"PASS {version} owner, mapping, snapshot, health, manifest-only requests ({len(requests)})")
 
 
-def main():
+def main(version):
     requests = []
     with TemporaryDirectory() as tmp:
-        objects = objects_for(Path(tmp))
+        objects = objects_for(Path(tmp), version)
 
     class Origin(BaseHTTPRequestHandler):
         def respond(self):
@@ -231,4 +242,5 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    for version in (2, 3):
+        main(version)

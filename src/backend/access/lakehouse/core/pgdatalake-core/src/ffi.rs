@@ -7910,7 +7910,11 @@ unsafe fn inventory_plan(
             md.location.trim_end_matches('/').to_owned(),
         )?;
         for task in plan.tasks.iter().chain(&plan.delete_tasks) {
-            root.check_object(&task.entry.data_file.file_path)?;
+            let file = &task.entry.data_file;
+            root.check_object(&file.file_path)?;
+            if let Some(target) = file.referenced_data_file.as_deref() {
+                root.check_object(target)?;
+            }
         }
         Ok((plan, inventory_target(policy, Some(md))?))
     }

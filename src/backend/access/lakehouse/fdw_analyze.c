@@ -381,14 +381,10 @@ analyze_form_tuple(TupleDesc tupdesc, const PgDatalakeRowBatch *batch,
 								(unsigned long long) task,
 								cell_err[0] != '\0' ? cell_err : "unknown error")));
 			row_values[i] =
-				InputFunctionCall(&in_funcs[i],
-#if PG_VERSION_NUM < 200000
-								  pstrdup(text),
-#else
-								  text,
-#endif
-								  typioparams[i],
-								  attr->atttypmod);
+				lakehouse_input_utf8(&in_funcs[i],
+									 text,
+									 typioparams[i],
+									 attr->atttypmod);
 			row_nulls[i] = false;
 		}
 	}

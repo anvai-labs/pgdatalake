@@ -261,3 +261,8 @@ What the writer cannot do today is take a row back.
 [05d failure boundaries](05d-parquet-emission.md#failure-boundaries--2026-12-13)
 govern owner changes during streaming. A failed parent flush remains
 pending through child rollback. See B12 in the direct-write fixture.
+
+A successful rollback that removes all buffered or streamed rows releases
+the native writer. The next row resolves the surviving relation options.
+B16 checks an aborted codec and group-size change in both modes. Retain
+the session if a parent still owns rows or discard failed.

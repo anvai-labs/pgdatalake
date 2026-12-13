@@ -677,14 +677,10 @@ lakehouse_IterateForeignScan(ForeignScanState *node)
 						}
 						/* PG19 input functions take writable strings. */
 						slot->tts_values[i] =
-							InputFunctionCall(&state->in_funcs[i],
-#if PG_VERSION_NUM < 200000
-											  pstrdup(text),
-#else
-											  text,
-#endif
-											  state->typioparams[i],
-											  TupleDescAttr(tupdesc, i)->atttypmod);
+							lakehouse_input_utf8(&state->in_funcs[i],
+												 text,
+												 state->typioparams[i],
+												 TupleDescAttr(tupdesc, i)->atttypmod);
 						slot->tts_isnull[i] = false;
 					}
 				}

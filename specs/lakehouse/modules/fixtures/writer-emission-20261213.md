@@ -117,3 +117,34 @@ with exactly one POST to the first table and none to the second.
 
 After realignment to 16a59e05f44 the workspace passed 529 Rust tests with
 one manual ignore, warnings-as-errors Clippy, fmt and 21 fork regressions.
+
+## Readback and referenced paths · 2026-12-13 UTC
+
+The original B15 inspected physical writes only. Extending it to check
+SQL equality and character length exposed incorrect LATIN1 reads. A COW
+update could then re-encode unchanged text. The extended fork check
+now reads the single character via all three adapters, changes only a
+numeric key, and verifies the original character in SQL and Parquet.
+It also drops the first physical column before attaching the managed
+tables. That case previously emitted a leading comma on COW insertion.
+
+The inventory probe now includes a v3 position delete with a noncanonical
+referenced path. Before the fix the unbound inventory accepted it. The
+fork rejects it with 42501 and issued 70 metadata-only requests across
+the whole fixture. Earlier request counts above describe smaller fixtures.
+
+## Empty savepoint and bound inventory · 2026-12-13 UTC
+
+B16 changed group rows to one and compression to uncompressed inside
+a savepoint, inserted a row and rolled back. Before the correction
+the later two rows landed in two uncompressed groups. After releasing
+the empty native writer, PyArrow sees just the two surviving rows in
+one Zstd group under both staging thresholds. B12 still exercises
+a parent whose upload failed during a child write.
+
+With v2 table and manifest headers the bound inventory initially
+accepted the invalid position-delete reference at pin 6. Both v2 and
+v3 now check the reference before reader selection. The inventory
+fixture exercised both SQL functions with an exact binding. Each
+version issued 80 metadata requests on the fork and 69 on stock,
+with no data reads. These are fixture counts, not workload estimates.

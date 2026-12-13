@@ -447,6 +447,12 @@ lakehouse_fdw_write_subxact_callback(SubXactEvent event, SubTransactionId mySubi
 												   sizeof(errbuf)) < 0)
 					elog(WARNING, "lakehouse: could not discard the rows of foreign table \"%s\" for an aborted subtransaction: %s",
 						 entry->relname, errbuf);
+				else if (pg_datalake_write_pending_rows(entry->ws) == 0)
+				{
+					/* No parent rows own the possibly rolled-back policy. */
+					pg_datalake_write_free(entry->ws);
+					entry->ws = NULL;
+				}
 			}
 
 			continue;
@@ -468,6 +474,12 @@ lakehouse_fdw_write_subxact_callback(SubXactEvent event, SubTransactionId mySubi
 			w++;
 		}
 		entry->nrows = w;
+		if (w == 0 && entry->ws != NULL)
+		{
+			/* Reopen with the surviving relation options on the next row. */
+			pg_datalake_write_free(entry->ws);
+			entry->ws = NULL;
+		}
 	}
 }
 

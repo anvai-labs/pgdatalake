@@ -149,6 +149,12 @@ impl ScanPlan {
         format: FormatVersion,
         root: &ScopedReadRoot,
     ) -> Result<(), ReadError> {
+        // Readers can expose the optional reference even on a v2 manifest.
+        for task in &self.delete_tasks {
+            if let Some(target) = task.entry.data_file.referenced_data_file.as_deref() {
+                root.check_object(target)?;
+            }
+        }
         let Some(data_files) = &self.scoped_v3_data else {
             return self.validate_task_readers(true);
         };
@@ -161,9 +167,6 @@ impl ScanPlan {
         let mut container_sizes = BTreeMap::new();
         for task in &self.delete_tasks {
             let file = &task.entry.data_file;
-            if let Some(target) = file.referenced_data_file.as_deref() {
-                root.check_object(target)?;
-            }
             if !file.file_format.eq_ignore_ascii_case("puffin") {
                 RowFileReader::resolve(&file.file_format, file.content)
                     .map_err(ReadError::unsupported)?;

@@ -128,3 +128,12 @@ Convert complete server-encoded JSON rows to UTF-8 before sizing a legacy
 capture or pushing a new COW or FDW row. Conversion can expand the row.
 Keep the bound ledger conversion unchanged. Deferred TRUNCATE uses the
 saved descriptor and requires no lookup of the relation at PRE_COMMIT.
+
+### Readback safety · 2026-12-13
+
+On a non-UTF8 database, convert incoming UTF-8 rows to server encoding
+before SQL input functions, including unpublished staged rows, COW survivors
+and ANALYZE. Keep text predicates local and bypass the raw UTF-8 text slot
+path there. This avoids comparing encoded bytes under the wrong ordering
+and re-encoding an untouched value on UPDATE. Build JSON separators from
+the visible column sequence, even after the first physical column drops.

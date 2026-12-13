@@ -972,10 +972,10 @@ lakehouse_xact_callback(XactEvent event, void *arg)
 										}
 										else
 										{
-											Datum		v = InputFunctionCall(&entry->in_funcs[k],
-																			  pg_datalake_rows_col_text(rows, pcol),
-																			  entry->typioparams[k],
-																			  attr->atttypmod);
+											Datum		v = lakehouse_input_utf8(&entry->in_funcs[k],
+																				 pg_datalake_rows_col_text(rows, pcol),
+																				 entry->typioparams[k],
+																				 attr->atttypmod);
 
 											if (!first_col)
 												appendStringInfoChar(&row, ',');
@@ -984,6 +984,7 @@ lakehouse_xact_callback(XactEvent event, void *arg)
 										first_col = false;
 									}
 									appendStringInfoChar(&row, ']');
+									lakehouse_row_to_utf8(&row);
 									errbuf[0] = '\0';
 									if (!pg_datalake_write_push(entry->ws, row.data,
 																errbuf, sizeof(errbuf)))
@@ -1017,6 +1018,7 @@ lakehouse_xact_callback(XactEvent event, void *arg)
 					for (i = 0; i < entry->staged_rows; i++)
 					{
 						int			k;
+						bool		first_col = true;
 
 						initStringInfo(&row);
 						appendStringInfoChar(&row, '[');
@@ -1029,8 +1031,9 @@ lakehouse_xact_callback(XactEvent event, void *arg)
 							 */
 							if (TupleDescAttr(tupdesc, k)->attisdropped)
 								continue;
-							if (k > 0)
+							if (!first_col)
 								appendStringInfoChar(&row, ',');
+							first_col = false;
 							lakehouse_append_cell_json(&row,
 													   TupleDescAttr(tupdesc, k),
 													   entry->staged_values[(size_t) i * entry->natts + k],
@@ -3226,10 +3229,10 @@ lakehouse_scan_getnextslot(TableScanDesc bscan, ScanDirection direction,
 									continue;
 								}
 								slot->tts_values[k2] =
-									InputFunctionCall(&scan->in_funcs[k2],
-													  pg_datalake_delta_rows_col_text(h, cur_dcol),
-													  scan->typioparams[k2],
-													  TupleDescAttr(tupdesc, k2)->atttypmod);
+									lakehouse_input_utf8(&scan->in_funcs[k2],
+														 pg_datalake_delta_rows_col_text(h, cur_dcol),
+														 scan->typioparams[k2],
+														 TupleDescAttr(tupdesc, k2)->atttypmod);
 								slot->tts_isnull[k2] = false;
 							}
 							lakehouse_store_slot(slot, rel);
@@ -3391,9 +3394,9 @@ lakehouse_scan_getnextslot(TableScanDesc bscan, ScanDirection direction,
 											(unsigned long long) scan->current_task,
 											cell_err[0] != '\0' ? cell_err : "unknown error")));
 						slot->tts_values[i] =
-							InputFunctionCall(&scan->in_funcs[i], text,
-											  scan->typioparams[i],
-											  TupleDescAttr(tupdesc, i)->atttypmod);
+							lakehouse_input_utf8(&scan->in_funcs[i], text,
+												 scan->typioparams[i],
+												 TupleDescAttr(tupdesc, i)->atttypmod);
 					}
 					slot->tts_isnull[i] = false;
 				}
@@ -6342,10 +6345,10 @@ lakehouse_tuple_fetch_row_version(Relation rel, ItemPointer tid,
 					slot->tts_isnull[k] = true;
 					continue;
 				}
-				slot->tts_values[k] = InputFunctionCall(&scan->in_funcs[k],
-														pg_datalake_rows_col_text(rows, pcol),
-														scan->typioparams[k],
-														TupleDescAttr(tupdesc, k)->atttypmod);
+				slot->tts_values[k] = lakehouse_input_utf8(&scan->in_funcs[k],
+														   pg_datalake_rows_col_text(rows, pcol),
+														   scan->typioparams[k],
+														   TupleDescAttr(tupdesc, k)->atttypmod);
 				slot->tts_isnull[k] = false;
 			}
 			lakehouse_store_slot(slot, rel);

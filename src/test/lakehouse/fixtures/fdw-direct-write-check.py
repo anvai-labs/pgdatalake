@@ -1044,23 +1044,49 @@ def encoded_rows(c, stock):
     paths = ["ev_b"]
     if not stock:
         for mode in ("staged", "cow"):
-            c.sql(f"CREATE TABLE enc_{mode}(score bigint, label text) USING lakehouse "
-                  f"WITH(write_mode='{mode}'); SELECT lakehouse.attach_table("
-                  f"'enc_{mode}', '{c.db}.eventsb', 'fdwcat')")
+            c.sql(f"CREATE TABLE enc_{mode}(obsolete text, score bigint, label text) USING lakehouse "
+                  f"WITH(write_mode='{mode}'); ALTER TABLE enc_{mode} DROP COLUMN obsolete; "
+                  f"SELECT lakehouse.attach_table('enc_{mode}', '{c.db}.eventsb', 'fdwcat')")
             paths.append("enc_" + mode)
         expect_error(c.db, "INSERT INTO enc_staged VALUES (111,repeat(chr(233),67108864))",
                      "54000", "writer admission limit")
     sizes = []
-    for name in paths:
+    for key, name in enumerate(paths, 111):
         c.resets()
-        c.sql(f"INSERT INTO {name} VALUES (111,chr(233))")
+        c.sql(f"INSERT INTO {name} VALUES ({key},chr(233))")
+        assert c.sql(f"SELECT count(*) FROM {name} WHERE score={key} "
+                     "AND label=chr(233) AND length(label)=1") == "1", name
         if name == "enc_staged":
             assert c.sql("SELECT lakehouse.publish_staged('enc_staged')") == "1"
         [(path, rows)] = data_files(c.origin, c.locations["eventsb"])
-        assert rows == [(111, "é")], rows
+        assert rows == [(key, "é")], rows
         sizes.append(len(c.origin["objects"][path]))
     assert len(set(sizes)) == 1, sizes
+    if not stock:
+        c.resets()
+        c.sql("UPDATE enc_cow SET score=114 WHERE score=113")
+        assert c.sql("SELECT count(*) FROM enc_cow WHERE label=chr(233)") == "3"
+        assert c.sql("SELECT count(*) FROM ev_b WHERE label=chr(233)") == "3"
+        files = data_files(c.origin, c.locations["eventsb"])
+        assert [row for _, rows in files for row in rows] == [(114, "é")], files
     c.report(case="b15-latin1", sizes=sizes)
+
+
+def b16_policy_rollback(c):
+    # The first row opened the session using options that no longer exist.
+    for limit in (0, 262144):
+        c.resets()
+        c.sql(f"SET lakehouse.direct_stage_max_size = {limit}; BEGIN; SAVEPOINT s; "
+              "ALTER FOREIGN TABLE ev_b OPTIONS (ADD parquet_compression 'uncompressed', "
+              "ADD parquet_row_group_rows '1'); INSERT INTO ev_b VALUES (15,'one'); "
+              "ROLLBACK TO s; RELEASE s; INSERT INTO ev_b VALUES (16,'two'),(17,'three'); "
+              "COMMIT; RESET lakehouse.direct_stage_max_size")
+        [(path, rows)] = data_files(c.origin, c.locations["eventsb"])
+        assert rows == [(16, "two"), (17, "three")], rows
+        footer = pq.read_metadata(io.BytesIO(c.origin["objects"][path]))
+        actual = footer.num_row_groups, footer.row_group(0).column(0).compression
+        assert actual == (1, "ZSTD"), (limit, actual)
+    c.report(case="b16-policy-rollback")
 
 
 def exercise(db, directory, stock, latin=False):
@@ -1143,6 +1169,7 @@ def exercise(db, directory, stock, latin=False):
         b11_switch_first_push(c)
         b12_parent_upload(c)
         b13_commit_cancellation(c, stock)
+        b16_policy_rollback(c)
     print("fdw-direct-write: all cases green", flush=True)
 
 
