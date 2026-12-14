@@ -19,7 +19,7 @@ pub(crate) fn instance_enabled() -> bool {
 mod owner;
 pub use owner::ReaderCache;
 
-/// Body access proof before using a retained Parquet data range.
+/// Body access proof for a retained Parquet range or published inventory.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ValidationProbe {
     /// Minimal signed conditional range, including on short objects.
@@ -41,7 +41,7 @@ impl ValidationProbe {
         }
     }
 
-    fn bytes(self, len: u64) -> u64 {
+    pub(super) fn bytes(self, len: u64) -> u64 {
         match self {
             Self::Prefix2KiB if len > 2048 => 2048,
             _ => 1,

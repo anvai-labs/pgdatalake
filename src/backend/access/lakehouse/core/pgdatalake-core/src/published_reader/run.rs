@@ -4,7 +4,7 @@ use super::{
 };
 use crate::catalog::run_input::{RunInput, RunRecord, RunRequest, SnapshotPin};
 use crate::read_binding::BoundReadObservation;
-use crate::ReaderCache;
+use crate::{InventoryCache, ReaderCache};
 use ring::digest::{Context, SHA256};
 
 /// The host recovered this record from its trusted run store. For a new named
@@ -31,9 +31,18 @@ pub struct RunReadOptions {
     expected_schema: Option<super::SchemaRef>,
     growth: ReadWindowGrowth,
     reader_cache: Option<ReaderCache>,
+    pub(super) inventory_cache: Option<InventoryCache>,
 }
 
 impl RunReadOptions {
+    /// Allow validated reuse of the unpruned inventory on recorded S3
+    /// opens. Each open still proves the grant, metadata and every object.
+    #[must_use]
+    pub fn with_inventory_cache(mut self, cache: &InventoryCache) -> Self {
+        self.inventory_cache = cache.enabled().then(|| cache.clone());
+        self
+    }
+
     /// Reuse validated Parquet data ranges across recorded direct S3 opens.
     /// Share a handle only within one host authorization domain. Each open
     /// still checks the assignment, grant, snapshot, deletes and object.
@@ -70,6 +79,7 @@ impl RunReadLimits {
             expected_schema: None,
             growth: ReadWindowGrowth::Off,
             reader_cache: None,
+            inventory_cache: None,
         }
     }
 }
@@ -196,6 +206,7 @@ pub(super) fn open_recorded<'a>(
         expected_schema,
         growth,
         reader_cache,
+        inventory_cache,
     } = options;
     let ("main", SnapshotPin::Id(pin), Some(schema_id)) =
         (input.reference.as_str(), input.snapshot_id, input.schema_id)
@@ -231,13 +242,20 @@ pub(super) fn open_recorded<'a>(
     io_token.check()?;
     let observed = observed?;
     check()?;
-    let cache = reader_cache
-        .zip(catalog.as_ref())
-        .and_then(|(cache, replay)| {
-            let domain = replay.cache_domain(input, &observed.metadata().location)?;
-            Some((cache, domain))
-        });
-    let plan = observed.plan_recorded(pin, schema_id, catalog.map(|replay| replay.witness));
+    let domain = catalog
+        .as_ref()
+        .filter(|_| reader_cache.is_some() || inventory_cache.is_some())
+        .and_then(|replay| replay.cache_domain(input, &observed.metadata().location));
+    let cache = reader_cache.zip(domain);
+    let attempt = inventory_cache
+        .zip(domain)
+        .and_then(|(owner, domain)| observed.inventory(&owner, domain, pin, schema_id));
+    let plan = observed.plan_recorded(
+        pin,
+        schema_id,
+        catalog.map(|replay| replay.witness),
+        attempt.as_ref(),
+    );
     check()?;
     let fields: Vec<i64> = input.field_ids.iter().copied().map(i64::from).collect();
     let mut prepared = plan?.prepare_visible(
@@ -265,6 +283,9 @@ pub(super) fn open_recorded<'a>(
     }
     let scan = prepared.open_all(io_token)?;
     check()?;
+    if let Some(attempt) = attempt {
+        attempt.commit();
+    }
     Ok(RunStream {
         stream: Some(scan),
         check: Box::new(check),

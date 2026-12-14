@@ -13,6 +13,7 @@
 #![warn(clippy::all)]
 
 pub mod cache;
+pub use reuse::inventory::{InventoryCache, InventoryStats};
 pub use reuse::ranges::{ReaderCache, ValidationProbe};
 pub mod catalog;
 pub mod ffi;

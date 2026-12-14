@@ -7,6 +7,7 @@
 //! today's behavior, and each file here arrives with the slice that needs it.
 
 pub(crate) mod authority;
+pub(crate) mod inventory;
 pub(crate) mod meter;
 pub(crate) mod scope;
 pub(crate) mod store;
