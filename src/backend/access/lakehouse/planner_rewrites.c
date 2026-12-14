@@ -8,6 +8,7 @@
 #include "catalog/pg_class.h"
 #include "catalog/pg_inherits.h"
 #include "commands/extension.h"
+#include "nodes/nodeFuncs.h"
 #include "optimizer/planner.h"
 #include "utils/fmgroids.h"
 #include "utils/guc.h"
@@ -15,11 +16,14 @@
 
 #include "lakehouse_fdw.h"
 #include "cte_pivot.h"
+#include "cte_pred_pushdown.h"
 
 #ifdef LAKEHOUSE_STOCK_FDW
 static bool lakehouse_cte_pivot_enabled = false;
+static bool lakehouse_cte_pred_pushdown_enabled = false;
 #else
 static bool lakehouse_cte_pivot_enabled = true;
+static bool lakehouse_cte_pred_pushdown_enabled = true;
 #endif
 
 void
@@ -30,6 +34,13 @@ lakehouse_cte_pivot_guc_init(void)
 							 NULL,
 							 &lakehouse_cte_pivot_enabled,
 							 lakehouse_cte_pivot_enabled,
+							 PGC_USERSET, 0,
+							 NULL, NULL, NULL);
+	DefineCustomBoolVariable("lakehouse.cte_predicate_pushdown",
+							 "Push disjunctive single-column predicates shared across all references into a multiply-referenced CTE (spec 02).",
+							 NULL,
+							 &lakehouse_cte_pred_pushdown_enabled,
+							 lakehouse_cte_pred_pushdown_enabled,
 							 PGC_USERSET, 0,
 							 NULL, NULL, NULL);
 }
@@ -119,6 +130,10 @@ lakehouse_plan_with_pivot(planner_hook_type previous, Query *parse,
 	if (lakehouse_cte_pivot_enabled &&
 		lakehouse_cte_pivot_apply(parse, in_scope, &checked_any_value))
 		elog(DEBUG1, "lakehouse count_exec: cte-pivot fold applied");
+
+	if (lakehouse_cte_pred_pushdown_enabled &&
+		lakehouse_cte_pred_pushdown_apply(parse))
+		elog(DEBUG1, "lakehouse count_exec: cte-pred-pushdown applied");
 
 	if (!previous)
 		previous = standard_planner;

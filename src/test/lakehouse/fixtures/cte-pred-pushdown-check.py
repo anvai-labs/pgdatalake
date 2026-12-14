@@ -1,0 +1,1077 @@
+#!/usr/bin/env python3
+"""Generic disjunctive predicate pushdown into multiply-referenced CTEs
+(`lakehouse.cte_predicate_pushdown`, spec 02).
+
+Data-model- and statistics-agnostic: exercises plain SQL tables (and runs
+with zero external containers) across:
+  1. q42 / q43 shape: CTE wrapping a grouped subquery (`Subquery Scan on foo`
+     with post-agg filter `cov > 1`), self-joined with `inv1.d_moy = 1` and
+     `inv2.d_moy = 1 + 1` (plus asymmetric `inv1.cov > 1.5` on q43) -> pushes
+     `(d_moy = 1) OR (d_moy = 2)` straight through `foo`'s GROUP BY into the
+     base `date_dim` scan filter; A/B parity exact.
+  2. Direct GROUP BY CTE with range (`>=` / `<`) and `IN (...)` predicates
+     across two references -> pushes disjunctive range / membership into the
+     leaf scan; A/B parity exact.
+  3. UNION ALL CTE -> PostgreSQL's own appendrel pushdown delivers the
+     disjunction to every branch; A/B parity exact.
+  4. LIMIT CTE -> wrapper keeps the filter AFTER LIMIT (PostgreSQL's
+     `qual_is_pushdown_safe` stops at LIMIT), preserving exact LIMIT rows!
+  5. WINDOW CTE -> `PARTITION BY` column pushes before WindowAgg; non-partition
+     column stays after WindowAgg; A/B parity exact.
+  6. Decline boundaries (exact A/B parity + no pushdown receipt):
+     - unconditioned reference (only one ref filters `d_moy`)
+     - `LEFT JOIN` with filter in `ON` clause rather than top-level `WHERE`
+     - reference inside a `SubLink` (`direct_refs < cterefcount`)
+     - sibling CTE reference inside CTE body (`ctelevelsup` protection)
+     - explicit `AS MATERIALIZED` / `AS NOT MATERIALIZED`
+     - volatile function inside CTE body
+     - bare single-table pass-through CTE (no join/agg/subquery/setop)
+     - `numeric` distinct scales (`1.0` vs `1.00`) and non-deterministic ICU
+       collation preserve exact representations.
+"""
+import json
+import os
+import subprocess
+import sys
+from importlib import import_module
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from uuid import uuid4
+
+sys.path.insert(0, os.path.dirname(__file__))
+from publication_fixture import sql  # noqa: E402
+
+PSQL = [os.getenv("PSQL", "psql"), "-XqAt", "-v", "ON_ERROR_STOP=1", "-v", "VERBOSITY=verbose"]
+
+
+def psql_both(db, statements):
+    r = subprocess.run(PSQL + ["-d", db], input=statements,
+                       capture_output=True, text=True, timeout=35,
+                       env=dict(os.environ, PGCONNECT_TIMEOUT="5"))
+    if r.returncode:
+        raise RuntimeError(r.stderr)
+    return r.stdout.strip(), r.stderr
+
+
+SETUP = """
+CREATE TABLE dd (d_date_sk int, d_year int, d_moy int);
+INSERT INTO dd SELECT m * 10 + d, 2000, m
+FROM generate_series(1, 12) m, generate_series(1, 5) d;
+
+CREATE TABLE wh (w_warehouse_sk int, w_warehouse_name text);
+INSERT INTO wh VALUES (1, 'East'), (2, 'West');
+
+CREATE TABLE it (i_item_sk int);
+INSERT INTO it SELECT g FROM generate_series(1, 10) g;
+
+CREATE TABLE inv_fact (inv_date_sk int, inv_warehouse_sk int, inv_item_sk int, qty int);
+INSERT INTO inv_fact
+SELECT d.d_date_sk, w.w_warehouse_sk, i.i_item_sk,
+       CASE WHEN (d.d_date_sk % 5) = 0 THEN 100 ELSE 1 END
+FROM dd d, wh w, it i;
+
+CREATE TABLE sales_a (region text, dt date, amt int);
+CREATE TABLE sales_b (region text, dt date, amt int);
+INSERT INTO sales_a VALUES
+    ('US', '2025-01-10', 10), ('US', '2025-01-20', 20),
+    ('US', '2025-03-10', 30), ('EU', '2025-02-15', 40),
+    ('APAC', '2025-04-01', 50);
+INSERT INTO sales_b VALUES
+    ('US', '2025-01-15', 5), ('EU', '2025-03-12', 15),
+    ('APAC', '2025-05-01', 25);
+
+CREATE SEQUENCE pd_seq;
+"""
+
+
+def psql_run(db, statements):
+    return subprocess.run(PSQL + ["-d", db], input=statements,
+                          capture_output=True, text=True, timeout=35,
+                          env=dict(os.environ, PGCONNECT_TIMEOUT="5"))
+
+
+def ab_error_check(db, label, query, expected_err, expected_sqlstate=None, *, expect_filter=False):
+    prefix_off = "SET lakehouse.cte_pivot = off; SET lakehouse.cte_predicate_pushdown = off;\n"
+    prefix_on = ("SET client_min_messages = debug1;\n"
+                 "SET lakehouse.cte_pivot = off; SET lakehouse.cte_predicate_pushdown = on;\n")
+    r_off = psql_run(db, prefix_off + query)
+    r_on = psql_run(db, prefix_on + query)
+    assert r_off.returncode != 0 and expected_err in r_off.stderr, (
+        f"{label}: expected off error {expected_err!r}, got rc={r_off.returncode} err={r_off.stderr!r}")
+    assert r_on.returncode != 0 and expected_err in r_on.stderr, (
+        f"{label}: pushdown suppressed error {expected_err!r}! rc={r_on.returncode} out={r_on.stdout!r} err={r_on.stderr!r}")
+    if expected_sqlstate:
+        needle = f"ERROR:  {expected_sqlstate}:"
+        assert needle in r_off.stderr and needle in r_on.stderr, (
+            f"{label}: expected SQLSTATE {expected_sqlstate!r}, off={r_off.stderr!r} on={r_on.stderr!r}")
+    applied = "cte-pred-pushdown: pushed" in r_on.stderr
+    assert applied == expect_filter, (
+        f"{label}: expected filter={expect_filter} before error, got: {r_on.stderr!r}")
+
+
+def ab_check(db, label, query, expect_push, explain_must_contain=None):
+    prefix_off = "SET lakehouse.cte_pivot = off; SET lakehouse.cte_predicate_pushdown = off;\n"
+    prefix_on = ("SET client_min_messages = debug1;\n"
+                 "SET lakehouse.cte_pivot = off; SET lakehouse.cte_predicate_pushdown = on;\n")
+    out_off, _ = psql_both(db, prefix_off + query)
+    out_on, err_on = psql_both(db, prefix_on + query)
+    assert out_on == out_off, f"{label}: A/B mismatch ({out_on!r} vs {out_off!r})"
+    pushed = "cte-pred-pushdown: pushed" in err_on
+    if expect_push:
+        assert pushed, f"{label}: expected pushdown receipt, got: {err_on!r}"
+        if explain_must_contain:
+            plan, _ = psql_both(db, prefix_on + "EXPLAIN (COSTS OFF) " + query)
+            for needle in explain_must_contain:
+                assert needle in plan, f"{label}: missing {needle!r} in plan:\n{plan}"
+    else:
+        assert not pushed, f"{label}: expected decline, got: {err_on!r}"
+    return out_on
+
+
+def check_lakehouse_scan_boundary(db):
+    decimal = import_module("fdw-decimal-virtual-slot-check")
+    location = f"s3://warehouse/{db}"
+    with TemporaryDirectory() as tmp:
+        directory = Path(tmp)
+        # The overflow sits in a separate row group. A foreign-side filter
+        # can prune it before PostgreSQL converts the narrower numeric.
+        decimal.build_decimal_table(directory, location, uuid4(), rows=4, row_group_size=3)
+        objects = {f"/warehouse/{db}/{p.name}": p.read_bytes() for p in directory.iterdir()}
+        objects["/v1/config?warehouse=smoke"] = b'{"defaults": {}, "overrides": {"prefix": "enrolled"}}'
+        objects[f"/v1/enrolled/namespaces/{db}/tables/dec"] = json.dumps({
+            "metadata-location": f"{location}/metadata.json",
+            "metadata": json.loads((directory / "metadata.json").read_bytes()),
+        }).encode()
+        with decimal.revocable_origins(objects) as (endpoint, _, _):
+            sql(db, f"""
+                CREATE SERVER decimal_catalog FOREIGN DATA WRAPPER lakehouse_fdw
+                    OPTIONS (endpoint '{endpoint}', warehouse 'smoke', s3_endpoint '{endpoint}');
+                CREATE USER MAPPING FOR CURRENT_USER SERVER decimal_catalog
+                    OPTIONS (s3_access_key 'fixture', s3_secret_key 'fixture-secret');
+                CREATE FOREIGN TABLE dec_overflow(id int, price7 numeric(5,2))
+                    SERVER decimal_catalog OPTIONS (table '{db}.dec');
+                CREATE FOREIGN TABLE dec_exact(id int, price7 numeric(7,2))
+                    SERVER decimal_catalog OPTIONS (table '{db}.dec');
+            """)
+            settings = "SET lakehouse.stats_source=recorded; SET max_parallel_workers_per_gather=0;"
+            query = """
+                WITH c AS (SELECT id, price7 FROM (SELECT id, price7 FROM dec_overflow) s)
+                SELECT a.price7, b.price7 FROM c a, c b WHERE a.id=1 AND b.id=2;
+            """
+            ab_error_check(db, "lakehouse row conversion", settings + query, "numeric field overflow",
+                           "22003", expect_filter=True)
+            # The same producer can answer a count from the manifest without
+            # converting any values. A filter above it must preserve that path.
+            count_query = """
+                WITH c AS (SELECT count(*) AS n FROM dec_overflow)
+                SELECT a.n,b.n FROM c a,c b WHERE a.n=4 AND b.n=4;
+            """
+            assert ab_check(db, "native count across conversion boundary", settings + count_query,
+                            expect_push=True) == "4|4"
+            count_plan, _ = psql_both(db, settings + """
+                SET lakehouse.cte_pivot=off;
+                SET lakehouse.cte_predicate_pushdown=on;
+                EXPLAIN (COSTS OFF)
+            """ + count_query)
+            assert "Lakehouse count: resolved on demand" in count_plan, count_plan
+            plan, _ = psql_both(db, settings + """
+                SET lakehouse.cte_pivot=off;
+                SET lakehouse.cte_predicate_pushdown=on;
+                EXPLAIN (COSTS OFF)
+            """ + query.replace("dec_overflow", "dec_exact"))
+            assert "Subquery Scan on lh_cte_f" in plan and "Filter: (lh_cte_f.id = ANY" in plan, plan
+
+
+def check_remote_error(db):
+    # A local postgres_fdw server can expose a remote view whose expression
+    # the local planner cannot see. The ordinary scan must preserve its error.
+    host = os.getenv("PGHOST") or sql(db, "SHOW unix_socket_directories").split(",")[0].strip()
+    host = host.replace("'", "''")
+    port = int(os.getenv("PGPORT") or sql(db, "SHOW port"))
+    sql(db, f"""
+        CREATE EXTENSION postgres_fdw;
+        CREATE SERVER local_mirror FOREIGN DATA WRAPPER postgres_fdw
+            OPTIONS (host '{host}', port '{port}', dbname '{db}');
+        CREATE USER MAPPING FOR CURRENT_USER SERVER local_mirror;
+        CREATE TABLE denominators(k int, d int);
+        INSERT INTO denominators VALUES (1,2),(2,4),(3,0);
+        CREATE VIEW divides AS SELECT k, 20 / d AS q FROM denominators;
+        CREATE FOREIGN TABLE mirror(k int, q int) SERVER local_mirror
+            OPTIONS (table_name 'divides');
+    """)
+    ab_error_check(db, "remote expression", """
+        WITH c AS (SELECT * FROM (SELECT * FROM mirror) m)
+        SELECT a.q, b.q FROM c a, c b WHERE a.k=1 AND b.k=2;
+    """, "division by zero", "22012")
+
+
+def check_minmax_comparator(db, *, stock):
+    # varchar normally uses text_ops. A local default opclass changes the
+    # function called by both MinMaxExpr variants without an explicit FuncExpr.
+    extra = " UNION ALL SELECT k, NULL::varchar FROM events WHERE false" if stock else ""
+    sql(db, """
+        CREATE TABLE cmp_case(k int, x varchar, y varchar);
+        INSERT INTO cmp_case VALUES (1,'a','b'),(2,'b','a'),(3,'x','c');
+    """)
+    query = f"""
+        WITH c AS (SELECT k, greatest(x,y) AS g FROM (SELECT * FROM cmp_case) t{extra})
+        SELECT a.g, b.g FROM c a, c b WHERE a.k=1 AND b.k=2;
+    """
+    assert ab_check(db, "built-in varchar comparator", query, expect_push=True) == "b|b"
+    sql(db, """
+        CREATE FUNCTION cmp_varchar(varchar,varchar) RETURNS int IMMUTABLE STRICT
+        LANGUAGE plpgsql AS $$
+        BEGIN
+            IF $1::text='x' OR $2::text='x' THEN
+                RAISE EXCEPTION 'cannot compare x';
+            END IF;
+            RETURN bttextcmp($1::text,$2::text);
+        END $$;
+        CREATE OPERATOR CLASS cmp_ops DEFAULT FOR TYPE varchar USING btree AS
+            FUNCTION 1 cmp_varchar(varchar,varchar);
+    """)
+    for func in ("greatest", "least"):
+        ab_error_check(db, "custom comparator " + func, query.replace("greatest", func),
+                       "cannot compare x", "P0001")
+    sql(db, "DROP OPERATOR CLASS cmp_ops USING btree;")
+
+
+def check_group_boundaries(db, *, stock):
+    # An empty UNION ALL arm gives stock a real lakehouse reference without
+    # touching remote data or introducing an EXISTS into the grouping tests.
+    extra = " UNION ALL SELECT k, 0::bigint FROM events WHERE false" if stock else ""
+    sql(db, """
+        CREATE TABLE num_t (k numeric, v int);
+        INSERT INTO num_t VALUES (1.0, 10), (1.00, 20), (2.0, 30);
+    """)
+    derived = "(SELECT scale(k) AS s, count(*) AS n FROM num_t GROUP BY k) g"
+    for label, producer in (
+        ("nested grouping", f"SELECT s, max(n) AS n FROM {derived} GROUP BY s"),
+        ("join equality", f"SELECT t.s, g.n FROM (VALUES (1),(2)) t(s) JOIN {derived} ON g.s=t.s"),
+        ("implicit join", f"SELECT t.s, g.n FROM (VALUES (1),(2)) t(s), {derived} WHERE g.s=t.s"),
+    ):
+        # Compare against the unmodified plan. The representative of the
+        # numeric group can have scale 1 or 2, but its count must stay intact.
+        ab_check(db, label, f"""
+            WITH c AS ({producer}{extra})
+            SELECT sum(a.n), sum(b.n) FROM c a, c b WHERE a.s=1 AND b.s=1;
+        """, expect_push=False)
+
+    # The only group has two rows regardless of which scale represents it.
+    # A wrapper equality cannot turn that count into one.
+    sql(db, "CREATE TABLE alias_t(k numeric); INSERT INTO alias_t VALUES (1.00),(1.0);")
+    if stock:
+        sql(db, "CREATE FOREIGN TABLE events_big (k bigint) SERVER lh_srv OPTIONS (table 'ns.events');")
+    extra_key = " UNION ALL SELECT k FROM events_big WHERE false" if stock else ""
+    grouped = "(SELECT count(*) AS p, scale(k) AS s FROM alias_t GROUP BY k) g"
+    for label, producer in (
+        ("wrapper equality", f"SELECT p FROM {grouped} WHERE p=s"),
+        ("nested alias equality", f"SELECT p FROM (SELECT p, s FROM {grouped}) m WHERE p=s"),
+    ):
+        assert ab_check(db, label, f"""
+            WITH c AS ({producer}{extra_key})
+            SELECT count(*) FROM c a, c b WHERE a.p=1 AND b.p=1;
+        """, expect_push=False) == "0"
+
+    # A pulled-up EXISTS can carry t.s=1 to g.s through a semi-join.
+    sql(db, "CREATE TABLE keys_t(s int); INSERT INTO keys_t VALUES (1),(2),(3);")
+    source = " UNION ALL SELECT k FROM events WHERE false" if stock else ""
+    ab_check(db, "semi-join inference", f"""
+        WITH c AS (
+            SELECT s FROM (SELECT s FROM keys_t) t
+            WHERE EXISTS (SELECT 1 FROM {derived} WHERE g.n=2 AND g.s=t.s){source}
+        )
+        SELECT count(*) FROM c a, c b WHERE a.s=1 AND b.s=1;
+    """, expect_push=False)
+
+
+def check_later_stages(db):
+    # INTERSECT compares under nd_ci even when the enclosing UNION ALL
+    # and the consumer compare under different collations.
+    sql(db, """CREATE TABLE icu_aux (k text COLLATE "C");
+               INSERT INTO icu_aux VALUES ('zz');""")
+    ab_check(db, "internal set-operation equality", """
+        WITH c AS (
+            (SELECT min(k) AS k FROM icu_t WHERE v=10
+             INTERSECT SELECT min(k) AS k FROM icu_t WHERE v=20)
+            UNION ALL SELECT k FROM icu_aux
+        )
+        SELECT a.k, b.k FROM c a, c b
+        WHERE a.k COLLATE "C"='Ab' AND b.k COLLATE "C"='Ab';
+    """, expect_push=False)
+
+    # Only the late result is ineligible. A separate, direct partition
+    # key can still be pushed when every reference constrains it.
+    win = """
+        WITH c AS (
+            SELECT DISTINCT ON (v) v, row_number() OVER (PARTITION BY v ORDER BY k) AS rn
+            FROM num_t ORDER BY v, k
+        )
+        SELECT count(*) FROM c a, c b WHERE a.rn=1 AND b.rn=1
+    """
+    assert ab_check(db, "window before DISTINCT ON", win, expect_push=False) == "9"
+    assert ab_check(db, "independent partition key", win + " AND a.v=10 AND b.v=20",
+                    expect_push=True, explain_must_contain=["v = ANY"]) == "1"
+
+    # Keep the different second-column types. This exercises UNION ALL with
+    # coercion, where the planner can move a filter into a branch's HAVING.
+    for label, producer, expected in (
+        ("aggregate before window", """
+            SELECT min(k) AS k, sum(v) OVER (PARTITION BY min(k)) AS sv
+            FROM icu_t GROUP BY v
+            UNION ALL SELECT min(k), v FROM icu_t WHERE false GROUP BY v
+        """, "30|30"),
+        ("aggregate before DISTINCT ON", """
+            (SELECT DISTINCT ON (min(k)) min(k) AS k, v AS sv
+             FROM icu_t GROUP BY v ORDER BY min(k), v DESC)
+            UNION ALL SELECT min(k), sum(v) FROM icu_t WHERE false GROUP BY v
+        """, ""),
+    ):
+        assert ab_check(db, label, f"""
+            WITH c AS ({producer})
+            SELECT a.sv, b.sv FROM c a, c b
+            WHERE a.k COLLATE "C"='Ab' AND b.k COLLATE "C"='Xy';
+        """, expect_push=False) == expected
+
+
+def main():
+    if not __debug__:
+        raise RuntimeError("cte-pred-pushdown-check requires Python assertions")
+    name = "ctepd_" + os.urandom(4).hex()
+    sql("postgres", f"CREATE DATABASE {name} TEMPLATE template0 ENCODING 'UTF8' LOCALE 'C'")
+    try:
+        sql(name, "CREATE EXTENSION lakehouse;\n" + SETUP)
+        default_guc = sql(name, "SHOW lakehouse.cte_predicate_pushdown")
+        if default_guc == "off":
+            # Stock PG19 package: default is off and enabling requires a
+            # lakehouse foreign table with no other FDW across all nested
+            # subqueries and EXISTS sublinks.
+            sql(name, """
+                CREATE FUNCTION public.other_fdw_handler() RETURNS fdw_handler
+                    AS '$libdir/anvai_lake_fdw', 'lakehouse_fdw_handler' LANGUAGE C STRICT;
+                CREATE FOREIGN DATA WRAPPER other_fdw HANDLER public.other_fdw_handler;
+                CREATE SERVER lh_srv FOREIGN DATA WRAPPER lakehouse_fdw
+                    OPTIONS (endpoint 'http://127.0.0.1:9', warehouse 'w');
+                CREATE SERVER other_srv FOREIGN DATA WRAPPER other_fdw
+                    OPTIONS (endpoint 'http://127.0.0.1:9', warehouse 'w');
+                CREATE FOREIGN TABLE events (k int) SERVER lh_srv OPTIONS (table 'ns.events');
+                CREATE FOREIGN TABLE other (k int) SERVER other_srv OPTIONS (table 'ns.other');
+            """)
+            pre = ("SET lakehouse.stats_source = recorded; "
+                   "SET lakehouse.cte_predicate_pushdown = on; "
+                   "SET client_min_messages = debug1;\n")
+            _, err_mix = psql_both(name, pre + """
+                EXPLAIN (COSTS OFF)
+                WITH c AS (SELECT k FROM (SELECT k FROM events) t
+                           WHERE EXISTS (SELECT 1 FROM other WHERE other.k = t.k))
+                SELECT count(*) FROM c a, c b WHERE a.k = 1 AND b.k = 2;
+            """)
+            assert "cte-pred-pushdown: pushed" not in err_mix, (
+                "stock scope must decline non-lakehouse FDW inside EXISTS", err_mix)
+            _, err_lh = psql_both(name, pre + """
+                EXPLAIN (COSTS OFF)
+                WITH c AS (SELECT k FROM (SELECT k FROM events) t
+                           WHERE EXISTS (SELECT 1 FROM events e2 WHERE e2.k = t.k))
+                SELECT count(*) FROM c a, c b WHERE a.k = 1 AND b.k = 2;
+            """)
+            assert "cte-pred-pushdown: pushed" in err_lh, (
+                "stock scope must admit lakehouse-only EXISTS", err_lh)
+            ab_check(name, "stock local-only decline", """
+                WITH c AS (SELECT d_moy FROM (SELECT d_moy FROM dd) t)
+                SELECT count(*) FROM c a, c b WHERE a.d_moy=1 AND b.d_moy=2;
+            """, expect_push=False)
+            check_lakehouse_scan_boundary(name)
+            check_minmax_comparator(name, stock=True)
+            check_group_boundaries(name, stock=True)
+            print("cte-pred-pushdown-check: ok (stock PG19 EXISTS scope: mixed-FDW decline + lakehouse-only push)")
+            return 0
+        assert default_guc == "on", default_guc
+
+        # 1a. q42 shape: nested grouped subquery inside CTE + `1 + 1` RHS.
+        q42 = """
+            WITH inv AS (
+                SELECT w_warehouse_name, w_warehouse_sk, i_item_sk, d_moy,
+                       stdev, mean, CASE mean WHEN 0 THEN NULL ELSE stdev / mean END AS cov
+                FROM (
+                    SELECT w.w_warehouse_name, w.w_warehouse_sk, i.i_item_sk, d.d_moy,
+                           stddev_samp(f.qty) AS stdev, avg(f.qty) AS mean
+                    FROM inv_fact f, it i, wh w, dd d
+                    WHERE f.inv_item_sk = i.i_item_sk
+                      AND f.inv_warehouse_sk = w.w_warehouse_sk
+                      AND f.inv_date_sk = d.d_date_sk
+                      AND d.d_year = 2000
+                    GROUP BY w.w_warehouse_name, w.w_warehouse_sk, i.i_item_sk, d.d_moy
+                ) foo
+                WHERE CASE mean WHEN 0 THEN 0 ELSE stdev / mean END > 1
+            )
+            SELECT inv1.w_warehouse_sk, inv1.i_item_sk, inv1.d_moy, inv2.d_moy
+            FROM inv inv1, inv inv2
+            WHERE inv1.i_item_sk = inv2.i_item_sk
+              AND inv1.w_warehouse_sk = inv2.w_warehouse_sk
+              AND inv1.d_moy = 1
+              AND inv2.d_moy = 1 + 1
+            ORDER BY 1, 2;
+        """
+        r42 = ab_check(name, "q42", q42, expect_push=True,
+                       explain_must_contain=["d_moy = ANY ('{1,2}'::integer[])"])
+        assert len(r42.splitlines()) == 20, r42
+
+        # 1c. Decline pin: an UNGUARDED division of aggregate outputs in the CTE
+        # body. Filtering unused rows out of the CTE could skip that error, so
+        # the wrapper must decline and keep the ordinary plan (the shipped q42
+        # text guards it with `CASE mean WHEN 0 ...`, which is admitted above).
+        q42_unguarded = q42.replace("CASE mean WHEN 0 THEN NULL ELSE stdev / mean END AS cov",
+                                     "stdev / mean AS cov").replace(
+            "WHERE CASE mean WHEN 0 THEN 0 ELSE stdev / mean END > 1",
+            "WHERE stdev / mean > 1")
+        ab_check(name, "unguarded aggregate division", q42_unguarded, expect_push=False)
+
+        # 1b. q43 shape: asymmetric extra qual (`inv1.cov > 1.5`) still pushes shared `d_moy`.
+        q43 = q42.replace("AND inv2.d_moy = 1 + 1",
+                          "AND inv2.d_moy = 1 + 1 AND inv1.cov > 1.5")
+        ab_check(name, "q43", q43, expect_push=True,
+                 explain_must_contain=["d_moy = ANY ('{1,2}'::integer[])"])
+
+        # 2. Range predicates + IN (...) over direct GROUP BY CTE.
+        q_range = """
+            WITH s AS (
+                SELECT region, dt, sum(amt) AS tot
+                FROM sales_a GROUP BY region, dt
+            )
+            SELECT a.region, a.tot, b.tot
+            FROM s a, s b
+            WHERE a.region = b.region
+              AND a.dt >= DATE '2025-01-01' AND a.dt < DATE '2025-02-01'
+              AND b.dt >= DATE '2025-03-01' AND b.dt < DATE '2025-04-01'
+              AND a.region IN ('US', 'EU') AND b.region IN ('US')
+            ORDER BY 1, 2, 3;
+        """
+        r_rng = ab_check(name, "range+in", q_range, expect_push=True,
+                         explain_must_contain=["2025-01-01", "2025-03-01"])
+        assert len(r_rng.splitlines()) == 2, r_rng
+
+        # 3. UNION ALL CTE: pushdown reaches every branch.
+        q_union = """
+            WITH u AS (
+                SELECT region, dt, sum(amt) AS tot FROM sales_a GROUP BY region, dt
+                UNION ALL
+                SELECT region, dt, sum(amt) AS tot FROM sales_b GROUP BY region, dt
+            )
+            SELECT a.region, sum(a.tot), sum(b.tot)
+            FROM u a, u b
+            WHERE a.region = b.region AND a.region = 'US' AND b.region = 'US'
+            GROUP BY a.region;
+        """
+        ab_check(name, "union_all", q_union, expect_push=True,
+                 explain_must_contain=["Filter: (region = 'US'::text)"])
+
+        # 4. LIMIT CTE: wrapper runs filter AFTER LIMIT (exact parity!).
+        q_limit = """
+            WITH lim AS (
+                SELECT region, dt, sum(amt) AS tot
+                FROM sales_a GROUP BY region, dt
+                ORDER BY dt LIMIT 2
+            )
+            SELECT a.region, b.region
+            FROM lim a, lim b
+            WHERE a.region = 'US' AND b.region = 'APAC'
+            ORDER BY 1, 2;
+        """
+        assert ab_check(name, "limit_safe", q_limit, expect_push=True) == ""
+
+        # 5. WINDOW CTE: PARTITION BY pushes safely; row_number stays post-window.
+        q_win = """
+            WITH w AS (
+                SELECT region, dt, row_number() OVER (PARTITION BY region ORDER BY dt) AS rn
+                FROM sales_a
+            )
+            SELECT a.region, a.rn, b.rn
+            FROM w a, w b
+            WHERE a.region = 'US' AND b.region = 'EU' AND a.rn = 1 AND b.rn = 1
+            ORDER BY 1;
+        """
+        ab_check(name, "window_partition", q_win, expect_push=True,
+                 explain_must_contain=["region = ANY ('{US,EU}'::text[])"])
+
+        # 6. Decline pins (must NOT push, exact A/B parity).
+        declines = {
+            "unconditioned ref": """
+                WITH s AS (SELECT region, dt, sum(amt) AS tot FROM sales_a GROUP BY region, dt)
+                SELECT count(*) FROM s a, s b WHERE a.region = b.region AND a.region = 'US';
+            """,
+            "LEFT JOIN filter in ON": """
+                WITH s AS (SELECT region, dt, sum(amt) AS tot FROM sales_a GROUP BY region, dt)
+                SELECT count(*) FROM s a LEFT JOIN s b ON a.region = b.region AND b.region = 'EU'
+                WHERE a.region = 'US';
+            """,
+            "SubLink CTE ref": """
+                WITH s AS (SELECT region, dt, sum(amt) AS tot FROM sales_a GROUP BY region, dt)
+                SELECT count(*) FROM s a, s b
+                WHERE a.region = 'US' AND b.region = 'EU'
+                  AND EXISTS (SELECT 1 FROM s c WHERE c.region = 'APAC');
+            """,
+            "sibling CTE ref": """
+                WITH base AS (SELECT region, dt, amt FROM sales_a),
+                     s AS (SELECT region, dt, sum(amt) AS tot FROM base GROUP BY region, dt)
+                SELECT count(*) FROM s a, s b
+                WHERE a.region = 'US' AND b.region = 'EU';
+            """,
+            "explicit AS MATERIALIZED": """
+                WITH s AS MATERIALIZED (SELECT region, dt, sum(amt) AS tot FROM sales_a GROUP BY region, dt)
+                SELECT count(*) FROM s a, s b
+                WHERE a.region = 'US' AND b.region = 'EU';
+            """,
+            "volatile CTE body": """
+                WITH s AS (SELECT region, nextval('pd_seq') AS v, sum(amt) AS tot
+                           FROM sales_a GROUP BY region)
+                SELECT count(*) FROM s a, s b
+                WHERE a.region = 'US' AND b.region = 'EU';
+            """,
+            "bare single-table passthrough": """
+                WITH s AS (SELECT region, dt, amt FROM sales_a)
+                SELECT count(*) FROM s a, s b
+                WHERE a.region = 'US' AND b.region = 'EU';
+            """,
+        }
+        for label, q in declines.items():
+            ab_check(name, label, q, expect_push=False)
+
+        # 7. Numeric scale preservation (1.0 vs 1.00) and non-deterministic ICU collation.
+        check_lakehouse_scan_boundary(name)
+        check_remote_error(name)
+        check_minmax_comparator(name, stock=False)
+        check_group_boundaries(name, stock=False)
+        q_num = """
+            WITH n AS (SELECT k, sum(v) AS sv FROM num_t GROUP BY k)
+            SELECT a.k::text, scale(a.k), b.k::text, scale(b.k)
+            FROM n a, n b WHERE a.k = 1.0 AND b.k = 1.00 ORDER BY 1, 3;
+        """
+        ab_check(name, "numeric_scale", q_num, expect_push=True)
+
+        sql(name, """
+            CREATE COLLATION nd_ci (provider = icu, locale = 'und-u-ks-level2', deterministic = false);
+            CREATE TABLE icu_t (k text COLLATE nd_ci, v int);
+            INSERT INTO icu_t VALUES ('Ab', 10), ('aB', 20), ('Xy', 30);
+        """)
+        check_later_stages(name)
+        q_icu = """
+            WITH c AS (SELECT k, sum(v) AS sv FROM icu_t GROUP BY k)
+            SELECT a.k::text, b.k::text
+            FROM c a, c b WHERE a.k = 'ab' AND b.k = 'AB' ORDER BY 1, 2;
+        """
+        ab_check(name, "nondet_icu_collation", q_icu, expect_push=True)
+
+        # 8. Outer joins (LEFT / RIGHT / FULL + non-foldable OR) with strict
+        #    top-level WHERE predicates on both CTE references: rebound Vars
+        #    must clear outer-query varnullingrels (no Assert / lateral ERROR).
+        sql(name, """
+            CREATE TABLE oj_t (k int, v int);
+            INSERT INTO oj_t VALUES (1, 10), (2, 20), (3, 30), (4, 40), (5, 50);
+        """)
+        for label, join_sql, where_sql in (
+            ("LEFT JOIN SAOP", "s a LEFT JOIN s b ON TRUE", "a.k = 2 AND b.k = 4"),
+            ("LEFT JOIN matched", "s a LEFT JOIN s b ON a.sv = b.sv", "a.k = 2 AND b.k = 4"),
+            ("RIGHT JOIN SAOP", "s a RIGHT JOIN s b ON TRUE", "a.k = 2 AND b.k = 4"),
+            ("FULL JOIN SAOP", "s a FULL JOIN s b ON TRUE", "a.k = 2 AND b.k = 4"),
+            ("LEFT JOIN OR", "s a LEFT JOIN s b ON TRUE", "a.k >= 2 AND b.k <= 4"),
+        ):
+            q_oj = f"""
+                WITH s AS (SELECT k, sum(v) AS sv FROM oj_t GROUP BY k)
+                SELECT a.k, b.k FROM {join_sql} WHERE {where_sql} ORDER BY 1, 2;
+            """
+            ab_check(name, label, q_oj, expect_push=True)
+
+        # Same LEFT JOIN shape in a preloaded database without CREATE EXTENSION.
+        noext = "ctepd_noext_" + os.urandom(4).hex()
+        sql("postgres", f"CREATE DATABASE {noext} TEMPLATE template0 ENCODING 'UTF8' LOCALE 'C'")
+        try:
+            sql(noext, "CREATE TABLE t1 (k int, v int); INSERT INTO t1 VALUES (2, 20), (4, 40);")
+            ab_check(noext, "noext LEFT JOIN", """
+                WITH s AS (SELECT k, sum(v) AS sv FROM t1 GROUP BY k)
+                SELECT a.k, b.k FROM s a LEFT JOIN s b ON TRUE WHERE a.k = 2 AND b.k = 4;
+            """, expect_push=True)
+        finally:
+            sql("postgres", f"DROP DATABASE IF EXISTS {noext} WITH (FORCE)")
+
+        # 9. Throwing-expression error preservation (strict body allowlist):
+        #    filtered-out rows holding bad values must still raise identical
+        #    errors when pushdown is enabled.
+        sql(name, """
+            CREATE TABLE err_t (k int, v int, v8 bigint, v2 smallint, vn numeric, s text);
+            INSERT INTO err_t VALUES
+                (1, 10, 10, 10, 4, 'hello'),
+                (2, 20, 20, 20, 9, 'world'),
+                (3, 2000000000, 9000000000000000000, 30000, -1, 'boom');
+            CREATE TABLE err_num (k int, vn numeric);
+            INSERT INTO err_num VALUES (1, 1), (2, 2), (3, '1e100000'::numeric);
+        """)
+        for label, q_err, msg in (
+            ("int4 add overflow",
+             "WITH s AS (SELECT k, v, v + v AS bad FROM err_t GROUP BY k, v) "
+             "SELECT count(*) FROM s a, s b WHERE a.k = 1 AND b.k = 2;",
+             "integer out of range"),
+            ("int4 mul overflow",
+             "WITH s AS (SELECT k, v, v * v AS bad FROM err_t GROUP BY k, v) "
+             "SELECT count(*) FROM s a, s b WHERE a.k = 1 AND b.k = 2;",
+             "integer out of range"),
+            ("int8 mul overflow",
+             "WITH s AS (SELECT k, v8, v8 * v8 AS bad FROM err_t GROUP BY k, v8) "
+             "SELECT count(*) FROM s a, s b WHERE a.k = 1 AND b.k = 2;",
+             "bigint out of range"),
+            ("int2 add overflow",
+             "WITH s AS (SELECT k, v2, v2 + 30000::smallint AS bad FROM err_t GROUP BY k, v2) "
+             "SELECT count(*) FROM s a, s b WHERE a.k = 1 AND b.k = 2;",
+             "smallint out of range"),
+            ("numeric sqrt negative",
+             "WITH s AS (SELECT k, vn, sqrt(vn) AS bad FROM err_t GROUP BY k, vn) "
+             "SELECT count(*) FROM s a, s b WHERE a.k = 1 AND b.k = 2;",
+             "cannot take square root of a negative number"),
+            ("numeric ln negative",
+             "WITH s AS (SELECT k, vn, ln(vn) AS bad FROM err_t GROUP BY k, vn) "
+             "SELECT count(*) FROM s a, s b WHERE a.k = 1 AND b.k = 2;",
+             "cannot take logarithm of a negative number"),
+            ("numeric power negative",
+             "WITH s AS (SELECT k, vn, power(vn, 0.5) AS bad FROM err_t GROUP BY k, vn) "
+             "SELECT count(*) FROM s a, s b WHERE a.k = 1 AND b.k = 2;",
+             "negative number raised to a non-integer power"),
+            ("substr negative length",
+             "WITH s AS (SELECT k, s, substr(s, 1, vn::int) AS bad FROM err_t GROUP BY k, s, vn) "
+             "SELECT count(*) FROM s a, s b WHERE a.k = 1 AND b.k = 2;",
+             "negative substring length not allowed"),
+            ("unconstrained numeric mul overflow",
+             "WITH s AS (SELECT k, vn, vn * vn AS bad FROM err_num GROUP BY k, vn) "
+             "SELECT count(*) FROM s a, s b WHERE a.k = 1 AND b.k = 2;",
+             "value overflows numeric format"),
+        ):
+            ab_error_check(name, label, q_err, msg)
+
+        # 10. Round-2 review pins: nested row marks (two-session lock parity),
+        #     scalar SubLink (21000), data-dependent LIKE (22025), unbounded
+        #     CASE numeric quotient overflow (22003), multidimensional
+        #     ArrayExpr (2202E), plus positive controls for each.
+        sql(name, """
+            CREATE TABLE r2_t (k int, s text, a numeric, b numeric, u int[], v int[]);
+            INSERT INTO r2_t VALUES
+                (1, 'ab', 1, 1, '{1}', '{1}'),
+                (2, 'xy', 2, 2, '{2}', '{2}'),
+                (3, 'a' || chr(92), 1e130000, 1e-16000, '{1}', '{2,3}');
+            CREATE TABLE r2_z (k int, x int);
+            INSERT INTO r2_z VALUES (3, 1), (3, 2);
+            CREATE TABLE r2_bnd (k int, a numeric(10,2), b numeric(10,2));
+            INSERT INTO r2_bnd VALUES (1, 10.00, 2.00), (2, 20.00, 4.00), (3, 30.00, 0.00);
+        """)
+        for label, expr, msg, code in (
+            ("scalar SubLink 21000",
+             "(SELECT x FROM r2_z WHERE r2_z.k = t.k)",
+             "more than one row returned by a subquery used as an expression", "21000"),
+            ("data-dependent LIKE 22025",
+             "'abc' LIKE s",
+             "LIKE pattern must not end with escape character", "22025"),
+            ("unbounded CASE numeric div 22003",
+             "CASE b WHEN 0 THEN 0 ELSE a / b END",
+             "value overflows numeric format", "22003"),
+            ("multidimensional ArrayExpr 2202E",
+             "ARRAY[u, v]",
+             "multidimensional arrays must have array expressions with matching dimensions", "2202E"),
+        ):
+            q_r2 = (f"WITH c AS (SELECT k, {expr} AS bad FROM (SELECT * FROM r2_t) t) "
+                    "SELECT count(*) FROM c a, c b WHERE a.k = 1 AND b.k = 2;")
+            ab_error_check(name, label, q_r2, msg, code)
+
+        # Positive controls: safe constant LIKE/ILIKE under deterministic collation,
+        # bounded numeric(10,2) CASE div, and 1-D scalar ArrayExpr still push cleanly.
+        ab_check(name, "constant-pattern LIKE positive",
+                 "WITH c AS (SELECT k, s LIKE 'a%' AS m FROM (SELECT * FROM r2_t) t) "
+                 "SELECT count(*) FROM c a, c b WHERE a.k = 1 AND b.k = 2;",
+                 expect_push=True)
+        ab_check(name, "deterministic ILIKE positive",
+                 "WITH c AS (SELECT k, s ILIKE 'A%' AS m FROM (SELECT * FROM r2_t) t) "
+                 "SELECT count(*) FROM c a, c b WHERE a.k = 1 AND b.k = 2;",
+                 expect_push=True)
+        # Round-3 review pin: ILIKE / NOT ILIKE on nondeterministic collation
+        # raises 0A000 on every row evaluation; pushdown must decline when
+        # rows are filtered out, and indeterminate collation 42P22 must also
+        # be preserved.
+        sql(name, """
+            CREATE TABLE r3_nd (k int, v text COLLATE nd_ci, c1 text COLLATE "C", c2 text COLLATE "POSIX");
+            INSERT INTO r3_nd VALUES (5, 'Ab', 'a', 'a'), (6, 'aB', 'b', 'b');
+        """)
+        for label, expr, msg, code in (
+            ("nondet collation ILIKE 0A000",
+             "v ILIKE 'a%'",
+             "nondeterministic collations are not supported for ILIKE", "0A000"),
+            ("nondet collation NOT ILIKE 0A000",
+             "v NOT ILIKE 'a%'",
+             "nondeterministic collations are not supported for ILIKE", "0A000"),
+            ("indeterminate collation 42P22",
+             "c1 = c2",
+             "could not determine which collation to use", "42P22"),
+        ):
+            q_r3 = (f"WITH c AS (SELECT k, {expr} AS m FROM (SELECT k, v, c1, c2 FROM r3_nd) t) "
+                    "SELECT count(*) FROM c a, c b WHERE a.k = 1 AND b.k = 2;")
+            ab_error_check(name, label, q_r3, msg, code)
+        # Round-3 review pins (GitHub): volatile consumer, nd-collation ILIKE
+        # behind CASE, ceil/floor overflow, unresolved collations, implicit
+        # composite comparisons (DISTINCT ROW / window ORDER BY / ORDER BY).
+        sql(name, """
+            CREATE SEQUENCE r3_counter;
+            CREATE TABLE vt (k int);
+            INSERT INTO vt VALUES (3), (1), (2);
+            CREATE FUNCTION tick(n int) RETURNS boolean LANGUAGE plpgsql VOLATILE
+                COST 0.0001 AS $$ BEGIN RETURN nextval('r3_counter') = 1; END $$;
+            CREATE TABLE nums (k int, x numeric);
+            INSERT INTO nums VALUES (1, 1), (2, 3), (3, (repeat('9', 131072) || '.5')::numeric);
+            CREATE TABLE cmp (k int, j json, a text COLLATE "C", b text COLLATE "POSIX");
+            INSERT INTO cmp VALUES (1, NULL, NULL, NULL), (2, NULL, NULL, NULL),
+                                   (3, '1', 'xx', 'yy'), (3, '2', 'zz', 'tt');
+            CREATE TABLE r3_ilike (k int, s text COLLATE nd_ci);
+            INSERT INTO r3_ilike VALUES (1, 'foo'), (2, 'bar'), (3, 'foo');
+        """)
+        for mode in ("off", "on"):
+            prefix = ("SET lakehouse.cte_pivot = off; "
+                      "SET lakehouse.cte_predicate_pushdown = %s;\n" % mode)
+            out, _ = psql_both(name, prefix + "ALTER SEQUENCE r3_counter RESTART;\n"
+                               + "WITH c AS (SELECT * FROM (SELECT k FROM vt) t)\n"
+                               + "SELECT count(*) FROM c a, c b WHERE tick(a.k) AND a.k = 1 AND b.k = 2;\n"
+                               + "SELECT last_value FROM r3_counter;")
+            assert out == "0\n3", ("volatile consumer must keep result and call count", mode, out)
+
+        ab_error_check(name, "nd-collation ILIKE behind CASE 0A000",
+                       "WITH c AS (SELECT k, CASE WHEN k = 3 THEN s ILIKE 'f%' ELSE true END AS z "
+                       "FROM (SELECT * FROM r3_ilike) t) "
+                       "SELECT count(*) FROM c a, c b WHERE a.k = 1 AND b.k = 2;",
+                       "nondeterministic collations are not supported for ILIKE")
+        ab_check(name, "nd-collation plain LIKE positive",
+                 "WITH c AS (SELECT k, CASE WHEN k = 3 THEN s LIKE 'f%' ELSE true END AS z "
+                 "FROM (SELECT * FROM r3_ilike) t) "
+                 "SELECT count(*) FROM c a, c b WHERE a.k = 1 AND b.k = 2;",
+                 expect_push=True)
+        for label, expr in (
+            ("unresolved collation eq 42P22", "a = b"),
+            ("unresolved collation lower(coalesce) 42P22", "lower(coalesce(a, b))"),
+            ("unresolved collation greatest 42P22", "greatest(a, b)"),
+        ):
+            ab_error_check(name, label,
+                           f"WITH c AS (SELECT k, {expr} AS z FROM (SELECT k, a, b FROM cmp) t) "
+                           "SELECT count(*) FROM c a, c b WHERE a.k = 1 AND b.k = 2;",
+                           "could not determine which collation to use")
+        ab_error_check(name, "unresolved collation min(coalesce) 42P22",
+                       "WITH c AS (SELECT k, min(coalesce(a, b)) AS z FROM cmp GROUP BY k) "
+                       "SELECT count(*) FROM c a, c b WHERE a.k = 1 AND b.k = 2;",
+                       "could not determine which collation to use")
+        for fn in ("ceil", "floor"):
+            expr = f"{fn}(x)" if fn == "ceil" else "floor(-x)"
+            ab_error_check(name, f"{fn} overflow 22003",
+                           f"WITH c AS (SELECT k, {expr} AS z FROM (SELECT k, x FROM nums) t) "
+                           "SELECT count(*) FROM c a, c b WHERE a.k = 1 AND b.k = 2;",
+                           "value overflows numeric format")
+        for label, body in (
+            ("count(DISTINCT ROW(j)) 42883", "SELECT k, count(DISTINCT ROW(j)) AS z FROM cmp GROUP BY k"),
+            ("window ORDER BY ROW(j) 42883",
+             "SELECT k, row_number() OVER (PARTITION BY k ORDER BY ROW(j)) AS z FROM cmp"),
+            ("ORDER BY ROW(j) 42883",
+             "SELECT k, ROW(j) AS z FROM (SELECT * FROM cmp) t ORDER BY k, ROW(j)"),
+        ):
+            ab_error_check(name, label,
+                           f"WITH c AS ({body}) "
+                           "SELECT count(*) FROM c a, c b WHERE a.k = 1 AND b.k = 2;",
+                           "could not identify a comparison function for type json")
+        # Positive controls: deterministic collation, safe scalars, bounded rounding.
+        ab_check(name, "bounded ceil positive",
+                 "WITH c AS (SELECT k, ceil(x) AS z FROM (SELECT k, a AS x FROM r2_bnd) t) "
+                 "SELECT count(*) FROM c a, c b WHERE a.k = 1 AND b.k = 2;",
+                 expect_push=True)
+        ab_check(name, "ORDER BY scalar positive",
+                 "WITH c AS (SELECT k, a AS z FROM (SELECT k, a FROM r2_t) t ORDER BY k, a) "
+                 "SELECT count(*) FROM c a, c b WHERE a.k = 1 AND b.k = 2;",
+                 expect_push=True)
+
+        # Round-5 review pins: omitted volatile DEFAULT arg (positional +
+        # named), implicit UNION ALL date->timestamp conversion (22008),
+        # INTERSECT ALL / EXCEPT ALL on ROW(j) (42883), and bit_length decline.
+        sql(name, """
+            CREATE FUNCTION tick0() RETURNS boolean LANGUAGE plpgsql VOLATILE COST 0.0001
+                AS $$ BEGIN RETURN nextval('r3_counter') = 1; END $$;
+            CREATE FUNCTION via_default(n int, v boolean DEFAULT tick0()) RETURNS boolean
+                LANGUAGE plpgsql STABLE COST 0.0001 AS $$ BEGIN RETURN v; END $$;
+            CREATE TABLE r5_dates (k int, d date);
+            INSERT INTO r5_dates VALUES
+                (1, '2025-01-01'), (2, '2025-01-01'),
+                (3, '500000-01-01'), (3, '2025-01-01');
+            CREATE TABLE r5_items (k int, j json);
+            INSERT INTO r5_items VALUES (3, '1'), (3, '2');
+        """)
+        for label, call in (("positional omitted default", "via_default(a.k)"),
+                            ("named omitted default", "via_default(n => a.k)")):
+            for mode in ("off", "on"):
+                prefix = ("SET client_min_messages = debug1; "
+                          "SET lakehouse.cte_pivot = off; "
+                          "SET lakehouse.cte_predicate_pushdown = %s;\n" % mode)
+                out, err = psql_both(name, prefix + "ALTER SEQUENCE r3_counter RESTART;\n"
+                                     + f"WITH c AS (SELECT * FROM (SELECT k FROM vt) t)\n"
+                                     + f"SELECT count(*) FROM c a, c b WHERE {call} AND a.k = 1 AND b.k = 2;\n"
+                                     + "SELECT last_value FROM r3_counter;")
+                assert out == "0\n3", ("omitted volatile default must keep result and call count", label, mode, out)
+                if mode == "on":
+                    assert "cte-pred-pushdown: pushed" not in err, (label, err)
+
+        ab_error_check(name, "UNION ALL date->timestamp 22008",
+                       "WITH c AS (SELECT k, d AS z FROM r5_dates "
+                       "UNION ALL SELECT k, TIMESTAMP '2000-01-01' FROM r5_dates) "
+                       "SELECT count(*) FROM c a, c b WHERE a.k = 1 AND b.k = 2;",
+                       "date out of range for timestamp", "22008")
+        assert ab_check(name, "UNION ALL matching DATE positive",
+                        "WITH c AS (SELECT k, d AS z FROM r5_dates "
+                        "UNION ALL SELECT k, DATE '2000-01-01' FROM r5_dates) "
+                        "SELECT count(*) FROM c a, c b WHERE a.k = 1 AND b.k = 2;",
+                        expect_push=True) == "4"
+        for setop in ("INTERSECT ALL", "EXCEPT ALL"):
+            ab_error_check(name, f"{setop} ROW(j) 42883",
+                           f"WITH c AS (SELECT k, ROW(j) AS z FROM r5_items "
+                           f"{setop} SELECT k, ROW(j) FROM r5_items) "
+                           "SELECT count(*) FROM c a, c b WHERE a.k = 1 AND b.k = 2;",
+                           "could not identify a comparison function for type json", "42883")
+        sql(name, "CREATE TABLE r5_bytes (k int, b bytea); INSERT INTO r5_bytes VALUES (1, E'\\\\x0102'), (2, E'\\\\x0304');")
+        ab_check(name, "bit_length(text) decline",
+                 "WITH c AS (SELECT k, bit_length(s) AS z FROM (SELECT k, s FROM r2_t) t) "
+                 "SELECT count(*) FROM c a, c b WHERE a.k = 1 AND b.k = 2;",
+                 expect_push=False)
+        ab_check(name, "bit_length(bytea) decline",
+                 "WITH c AS (SELECT k, bit_length(b) AS z FROM (SELECT k, b FROM r5_bytes) t) "
+                 "SELECT count(*) FROM c a, c b WHERE a.k = 1 AND b.k = 2;",
+                 expect_push=False)
+
+        # Round-6 review pins: inherited table GROUP BY (2|1 vs 1|1) + ONLY
+        # control; domain CHECK side effect + 23514 + throwing consumer div/0;
+        # polymorphic dynamic cast (to_json / JSON_ARRAY); custom ORDER BY USING @<.
+        sql(name, """
+            CREATE TABLE r6_par (id int PRIMARY KEY, k int);
+            CREATE TABLE r6_child () INHERITS (r6_par);
+            INSERT INTO r6_par VALUES (1, 1), (2, 2);
+            INSERT INTO r6_child VALUES (1, 3);
+
+            CREATE SEQUENCE r6_ctr;
+            CREATE DOMAIN r6_chk AS int CHECK (nextval('r6_ctr') > 0);
+            CREATE DOMAIN r6_nz AS int CHECK (VALUE <> 3);
+            CREATE TYPE r6_tok AS ENUM ('one');
+            CREATE FUNCTION r6_tok_json(r6_tok) RETURNS json VOLATILE LANGUAGE plpgsql
+                AS $$ BEGIN RETURN (nextval('r6_ctr') = 1)::int::text::json; END $$;
+            CREATE CAST (r6_tok AS json) WITH FUNCTION r6_tok_json(r6_tok);
+            CREATE TABLE r6_t (k int, v int, token r6_tok DEFAULT 'one');
+            INSERT INTO r6_t VALUES (3, 0, 'one'), (1, 10, 'one'), (2, 20, 'one');
+
+            CREATE TABLE r6_ord (k int);
+            INSERT INTO r6_ord VALUES (3), (1), (2);
+            CREATE FUNCTION r6_cmp(int, int) RETURNS int LANGUAGE plpgsql IMMUTABLE STRICT
+                AS $$ BEGIN IF $1 = 3 OR $2 = 3 THEN RAISE EXCEPTION 'cannot compare 3'; END IF;
+                            RETURN btint4cmp($1, $2); END $$;
+            CREATE FUNCTION r6_lt(int, int) RETURNS boolean LANGUAGE SQL IMMUTABLE STRICT
+                AS 'SELECT r6_cmp($1, $2) < 0';
+            CREATE FUNCTION r6_eq(int, int) RETURNS boolean LANGUAGE SQL IMMUTABLE STRICT
+                AS 'SELECT r6_cmp($1, $2) = 0';
+            CREATE OPERATOR @< (PROCEDURE = r6_lt, LEFTARG = int, RIGHTARG = int);
+            CREATE OPERATOR @= (PROCEDURE = r6_eq, LEFTARG = int, RIGHTARG = int);
+            CREATE OPERATOR CLASS r6_ops FOR TYPE int USING btree AS
+                OPERATOR 1 @<, OPERATOR 3 @=, FUNCTION 1 r6_cmp(int, int);
+        """)
+        assert ab_check(name, "inherited table GROUP BY decline",
+                        "WITH c AS (SELECT id, k, count(*) AS n FROM r6_par GROUP BY id) "
+                        "SELECT a.n, b.n FROM c a, c b WHERE a.k = 1 AND b.k = 2;",
+                        expect_push=False) == "2|1"
+        assert ab_check(name, "ONLY parent GROUP BY positive",
+                        "WITH c AS (SELECT id, k, count(*) AS n FROM ONLY r6_par GROUP BY id) "
+                        "SELECT a.n, b.n FROM c a, c b WHERE a.k = 1 AND b.k = 2;",
+                        expect_push=True) == "1|1"
+
+        for mode in ("off", "on"):
+            pre = ("SET client_min_messages = debug1; SET lakehouse.cte_pivot = off; "
+                   f"SET lakehouse.cte_predicate_pushdown = {mode};\n")
+            out, err = psql_both(name, pre + "ALTER SEQUENCE r6_ctr RESTART;\n"
+                                 "WITH c AS (SELECT * FROM (SELECT k, v FROM r6_t) s)\n"
+                                 "SELECT count(*) FROM c a, c b WHERE a.k::r6_chk IS NOT NULL AND a.k = 1 AND b.k = 2;\n"
+                                 "SELECT last_value FROM r6_ctr;")
+            assert out == "1\n3", ("domain CHECK side effect must be preserved", mode, out)
+            if mode == "on":
+                assert "cte-pred-pushdown: pushed" not in err, err
+
+            out, err = psql_both(name, pre + "ALTER SEQUENCE r6_ctr RESTART;\n"
+                                 "WITH c AS (SELECT * FROM (SELECT k, token FROM r6_t) s)\n"
+                                 "SELECT count(*) FROM c a, c b "
+                                 "WHERE (to_json(a.token)#>>'{}') = '1' "
+                                 "  AND a.k IN (1,4,5,6,7,8,9,10) AND b.k = 2;\n"
+                                 "SELECT last_value FROM r6_ctr;")
+            assert out == "0\n3", ("polymorphic to_json consumer cast must be preserved", mode, out)
+            if mode == "on":
+                assert "cte-pred-pushdown: pushed" not in err, err
+
+            out, err = psql_both(name, pre + "ALTER SEQUENCE r6_ctr RESTART;\n"
+                                 "WITH c AS (SELECT * FROM (SELECT k, token FROM r6_t) s)\n"
+                                 "SELECT count(*) FROM c a, c b "
+                                 "WHERE (JSON_ARRAY(a.token)->>0) = '1' "
+                                 "  AND a.k IN (1,4,5,6,7,8,9,10) AND b.k = 2;\n"
+                                 "SELECT last_value FROM r6_ctr;")
+            assert out == "0\n3", ("polymorphic JSON_ARRAY consumer cast must be preserved", mode, out)
+            if mode == "on":
+                assert "cte-pred-pushdown: pushed" not in err, err
+
+        ab_error_check(name, "domain CHECK nz 23514",
+                       "WITH c AS (SELECT * FROM (SELECT k, v FROM r6_t) s) "
+                       "SELECT count(*) FROM c a, c b WHERE a.k::r6_nz IS NOT NULL AND a.k = 1 AND b.k = 2;",
+                       "violates check constraint", "23514")
+        ab_error_check(name, "throwing consumer div/0 22012",
+                       "WITH c AS (SELECT * FROM (SELECT k, v FROM r6_t) s) "
+                       "SELECT count(*) FROM c a, c b "
+                       "WHERE 20 / a.v >= 1 AND a.k IN (1,4,5,6,7,8,9,10) AND b.k = 2;",
+                       "division by zero", "22012")
+        ab_error_check(name, "custom ORDER BY USING @< P0001",
+                       "WITH c AS (SELECT k FROM (SELECT * FROM r6_ord) s ORDER BY k USING @<) "
+                       "SELECT count(*) FROM c a, c b WHERE a.k = 1 AND b.k = 2;",
+                       "cannot compare 3", "P0001")
+
+        # Round-7 review pins: materialized sibling CTEs (and nested WITH CTEs)
+        # must be checked by the consumer allowlist so pushdown neither
+        # introduces nor suppresses sibling division-by-zero errors, while a
+        # safe materialized sibling still allows pushdown into c.
+        sql(name, """
+            CREATE TABLE r7_src (k int, v int);
+            INSERT INTO r7_src VALUES (3, 0), (1, 10), (2, 20);
+            CREATE TABLE r7_t (k int);
+            INSERT INTO r7_t SELECT g FROM generate_series(1, 500) g;
+            CREATE TABLE r7_u (k int, v int);
+            INSERT INTO r7_u VALUES (1, 0);
+            ANALYZE r7_t;
+            ANALYZE r7_u;
+        """)
+        assert ab_check(name, "unsafe materialized sibling introduces 22012",
+                        "WITH c AS (SELECT * FROM (SELECT k, v FROM r7_src) t), "
+                        "     aux AS MATERIALIZED (SELECT 20 / v AS d FROM r7_src) "
+                        "SELECT count(*) FROM c a, c b, aux "
+                        "WHERE a.k = 6 AND b.k = 7 AND aux.d > 0;",
+                        expect_push=False) == "0"
+        ab_error_check(name, "unsafe materialized sibling suppresses 22012",
+                       "WITH c AS (SELECT * FROM (SELECT k FROM r7_t) s), "
+                       "     d AS MATERIALIZED (SELECT k, 20 / v AS val FROM r7_u) "
+                       "SELECT count(d.val) FROM c a, c b, d WHERE a.k = 0 AND b.k = 1;",
+                       "division by zero", "22012")
+        assert ab_check(name, "unsafe nested WITH sibling decline",
+                        "WITH c AS (SELECT * FROM (SELECT k, v FROM r7_src) t) "
+                        "SELECT count(*) FROM c a, c b, "
+                        "(WITH aux AS MATERIALIZED (SELECT 20 / v AS d FROM r7_src) "
+                        " SELECT d FROM aux) sub "
+                        "WHERE a.k = 6 AND b.k = 7 AND sub.d > 0;",
+                        expect_push=False) == "0"
+        assert ab_check(name, "safe materialized sibling positive",
+                        "WITH c AS (SELECT k, sum(v) AS sv FROM r7_src GROUP BY k), "
+                        "     aux AS MATERIALIZED (SELECT k FROM r7_src WHERE k <= 2) "
+                        "SELECT count(*) FROM c a, c b, aux "
+                        "WHERE a.k = 1 AND b.k = 2 AND aux.k = a.k;",
+                        expect_push=True) == "1"
+
+        # Round-8 review pins: equality-preservation proof across UNION ALL
+        # collations (WindowAgg + DISTINCT ON, plus explicit consumer COLLATE),
+        # derived grouping outputs (scale(numeric), octet_length(bpchar),
+        # bpchar LIKE / NOT LIKE), and unsupported window IGNORE/RESPECT NULLS.
+        assert ab_check(name, "UNION ALL window sum across collations",
+                        "WITH c AS ("
+                        "  SELECT k, sum(v) OVER (PARTITION BY k) AS sv FROM icu_t "
+                        "  UNION ALL SELECT k COLLATE \"C\", v FROM icu_t WHERE false"
+                        ") SELECT a.sv, b.sv FROM c a, c b WHERE a.k = 'Ab' AND b.k = 'Xy';",
+                        expect_push=False) == "30|30"
+        assert ab_check(name, "UNION ALL window sum explicit consumer COLLATE C",
+                        "WITH c AS ("
+                        "  SELECT k, sum(v) OVER (PARTITION BY k) AS sv FROM icu_t "
+                        "  UNION ALL SELECT k, v FROM icu_t WHERE false"
+                        ") SELECT a.sv, b.sv FROM c a, c b "
+                        "WHERE a.k COLLATE \"C\" = 'Ab' AND b.k COLLATE \"C\" = 'Xy';",
+                        expect_push=False) == "30|30"
+        assert ab_check(name, "UNION ALL DISTINCT ON across collations",
+                        "WITH c AS ("
+                        "  (SELECT DISTINCT ON (k) k, v AS sv FROM icu_t ORDER BY k, v DESC) "
+                        "  UNION ALL SELECT k COLLATE \"C\", v FROM icu_t WHERE false"
+                        ") SELECT count(*) FROM c a, c b WHERE a.k = 'Ab' AND b.k = 'Xy';",
+                        expect_push=False) == "0"
+
+        assert ab_check(name, "GROUP BY numeric scale(k) derived output",
+                        "WITH c AS (SELECT scale(k) AS s, count(*) AS n FROM num_t GROUP BY k) "
+                        "SELECT sum(a.n), sum(b.n) FROM c a, c b WHERE a.s = 1 AND b.s = 1;",
+                        expect_push=False) == "6|6"
+        sql(name, "CREATE TABLE r8_bp (k bpchar); INSERT INTO r8_bp VALUES ('x'), ('x '), ('y');")
+        assert ab_check(name, "GROUP BY bpchar octet_length(k) derived output",
+                        "WITH c AS (SELECT octet_length(k) AS s, count(*) AS n FROM r8_bp GROUP BY k) "
+                        "SELECT sum(a.n), sum(b.n) FROM c a, c b WHERE a.s = 1 AND b.s = 1;",
+                        expect_push=False) == "6|6"
+        assert ab_check(name, "GROUP BY bpchar LIKE derived output",
+                        "WITH c AS (SELECT (k LIKE 'x') AS s, count(*) AS n FROM r8_bp GROUP BY k) "
+                        "SELECT sum(a.n), sum(b.n) FROM c a, c b WHERE a.s = true AND b.s = true;",
+                        expect_push=False) == "2|2"
+        assert ab_check(name, "GROUP BY bpchar NOT LIKE derived output",
+                        "WITH c AS (SELECT (k NOT LIKE 'x ') AS s, count(*) AS n FROM r8_bp GROUP BY k) "
+                        "SELECT sum(a.n), sum(b.n) FROM c a, c b WHERE a.s = true AND b.s = true;",
+                        expect_push=False) == "6|6"
+
+        sql(name, "CREATE TABLE r8_wsrc (k int, v int); INSERT INTO r8_wsrc VALUES (1, 2), (2, 3), (3, 4);")
+        for treat in ("IGNORE NULLS", "RESPECT NULLS"):
+            ab_error_check(name, f"row_number {treat} 0A000",
+                           f"WITH c AS (SELECT k, row_number() {treat} OVER (PARTITION BY k ORDER BY v) AS r "
+                           "FROM r8_wsrc) "
+                           "SELECT count(a.r) FROM c a, c b WHERE a.k = 6 AND b.k = 7;",
+                           "does not allow RESPECT/IGNORE NULLS", "0A000")
+        assert ab_check(name, "unqualified row_number positive",
+                        "WITH c AS (SELECT k, row_number() OVER (PARTITION BY k ORDER BY v) AS r "
+                        "FROM r8_wsrc) "
+                        "SELECT count(a.r) FROM c a, c b WHERE a.k = 1 AND b.k = 2;",
+                        expect_push=True) == "1"
+
+        ab_check(name, "bounded numeric(10,2) CASE div positive",
+                 "WITH c AS (SELECT k, CASE b WHEN 0 THEN 0 ELSE a / b END AS q "
+                 "FROM (SELECT * FROM r2_bnd) t) "
+                 "SELECT a.q, b.q FROM c a, c b WHERE a.k = 1 AND b.k = 2;",
+                 expect_push=True)
+        ab_check(name, "1-D scalar ArrayExpr positive",
+                 "WITH c AS (SELECT k, ARRAY[k, 1] AS arr FROM (SELECT * FROM r2_t) t) "
+                 "SELECT a.arr, b.arr FROM c a, c b WHERE a.k = 1 AND b.k = 2;",
+                 expect_push=True)
+
+        # Two-session nested row-mark regression: FOR UPDATE and FOR SHARE
+        # inside an RTE_SUBQUERY must decline pushdown so row 3 stays locked;
+        # without row marks, session B still sees all rows 1, 2, 3.
+        for lock_clause, expect_unlocked in (
+            ("FOR UPDATE", ""),
+            ("FOR SHARE", ""),
+            ("", "1\n2\n3"),
+        ):
+            for mode in ("off", "on"):
+                sess_a = subprocess.Popen(
+                    PSQL + ["-d", name],
+                    stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                    text=True, env=dict(os.environ, PGCONNECT_TIMEOUT="5"))
+                try:
+                    sess_a.stdin.write(
+                        f"BEGIN;\n"
+                        f"SET LOCAL lakehouse.cte_pivot = off;\n"
+                        f"SET LOCAL lakehouse.cte_predicate_pushdown = {mode};\n"
+                        f"WITH c AS (SELECT k FROM (SELECT * FROM r2_t {lock_clause}) t)\n"
+                        f"SELECT count(*) FROM c a, c b WHERE a.k = 1 AND b.k = 2;\n"
+                        f"SELECT 'LOCKED_READY';\n"
+                    )
+                    sess_a.stdin.flush()
+                    cnt_line = sess_a.stdout.readline().strip()
+                    ready_line = sess_a.stdout.readline().strip()
+                    assert cnt_line == "1" and ready_line == "LOCKED_READY", (
+                        lock_clause, mode, cnt_line, ready_line)
+                    seen_b, _ = psql_both(name, "SELECT k FROM r2_t ORDER BY k FOR UPDATE SKIP LOCKED;")
+                    assert seen_b == expect_unlocked, (
+                        f"nested row mark ({lock_clause or 'none'}, {mode}): "
+                        f"session B saw {seen_b!r}, expected {expect_unlocked!r}")
+                finally:
+                    sess_a.stdin.write("ROLLBACK;\n\\q\n")
+                    sess_a.stdin.flush()
+                    sess_a.communicate(timeout=10)
+
+        print("cte-pred-pushdown-check: ok (q42/q43, range+IN, UNION ALL, LIMIT, WINDOW, declines, numeric, ICU, outer-joins, throwing-allowlist, r2-locks+errors)")
+    finally:
+        sql("postgres", f"DROP DATABASE IF EXISTS {name} WITH (FORCE)")
+
+
+if __name__ == "__main__":
+    sys.exit(main())

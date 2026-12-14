@@ -323,6 +323,94 @@ threshold on its estimated rows). This prevents remote Parquet rescan storms,
 repeated inner `GroupAggregate` loops (the `q15`/`q82`/`q68` shapes), and
 quadratic `Materialize` loops when correlated multi-key joins underestimate
 one side.
+
+`lakehouse.cte_predicate_pushdown` (`PGC_USERSET`, default `on` on the fork,
+`off` on stock PG19) wraps a multiply-referenced, non-recursive, volatile-free
+CTE (`CTEMaterializeDefault`, all references direct in a volatile-free outer
+`FROM`) with
+the per-column disjunction of strict built-in single-column top-level `WHERE`
+predicates shared across every reference (`P_1 OR ... OR P_k`; equalities on one
+column fold to `= ANY`), delegating
+pushdown legality through subqueries, `GROUP BY`, `UNION ALL`, `WINDOW`, and
+`LIMIT` to PostgreSQL's own `pull_up_subqueries` and `qual_is_pushdown_safe`,
+subject to a separate equality check for every proposed output column
+and every set-operation arm. The predicate must preserve each grouping,
+partition and `DISTINCT ON` class it can reach. A directly traced key
+must agree on equality with the predicate under its collation. Derived
+outputs such as `scale(numeric)` and `octet_length(bpchar)` can separate
+equal keys and are ineligible.
+
+**Filter placement (2026-12-14).** A producer with a lakehouse FDW or
+non-heap table access method keeps the shared filter above its original
+result. When the producer has no limit or offset, a separate projection
+with a zero offset provides the planner boundary. The original producer
+keeps its native plans, such as manifest-backed `COUNT(*)`. The filter
+reduces rows delivered to the shared CTE without advancing SQL datum
+conversion. A valid Iceberg decimal can
+overflow a narrower PostgreSQL type. Checking the handler alone cannot
+prove that all projected values convert successfully. Heap-only producers
+retain eligible storage-side predicate pushdown, including the q42/q43
+SQL fixture. File and row-group pruning from this rewrite on lakehouse
+tables requires a separate proof of conversion safety for the pinned
+source and projection.
+
+**Producer boundaries (2026-12-14).** A query reading a subquery may
+forward its columns through one ungrouped, single-source wrapper at a
+time. The wrapper's filter must also avoid merge-joinable equalities and
+their negations between two column expressions. Such a comparison can imply a restriction on an output
+whose equality was never checked. Grouping again can obscure the original
+expression. An explicit or
+implicit join can infer a restriction on another input. Both shapes keep
+the original plan when they read a subquery. Joins of base tables inside
+the grouped source remain eligible, as in q42/q43.
+
+The producer admits only `UNION ALL` at every set-operation node.
+An inner `INTERSECT`, for example, can compare values under a different
+collation from the outer append. A producer containing `EXISTS` stays
+eligible only if the entire producer is free of grouping, aggregates,
+windows, `DISTINCT` and set operations. Pulling a subquery up into a
+semi-join can carry a filter into a different query level. These limits
+apply per candidate CTE, independently of its consumers.
+
+An aggregate output cannot supply a pushed predicate at a level that
+also has windows or `DISTINCT`, since a `HAVING` filter can run first.
+A window output is likewise ineligible
+before `DISTINCT`. Other proven columns can still supply a filter.
+
+A CTE whose body or containing consumer query (including sibling and nested
+`WITH` CTE definitions, declining recursive sibling CTEs) contains any
+expression outside a strict positive non-throwing allowlist (total scalar
+B-tree comparisons with resolved collations, validated constant-pattern `LIKE`
+and deterministic-collation `ILIKE`, `GREATEST` and `LEAST` with
+a built-in default B-tree family and comparator, total non-throwing widening casts — note
+PostgreSQL integer-to-float widenings are total and round identically on both
+arms — non-throwing text/numeric helpers, bounded `numeric(p,s)`
+arithmetic/rounding (`ceil`/`floor`) or bounded-operand zero-guarded
+`CASE x WHEN 0 ... ELSE a / x END` division, non-overflowing constant `int4`
+addition/subtraction and `numeric::text` formatting in consumer queries, 1-D
+scalar `ArrayExpr`, `EXISTS` sublinks, safe scalar
+sort/group/distinct/window/setop keys with resolved collations and standard
+`pg_catalog` B-tree operators (including `INTERSECT ALL` and `EXCEPT ALL`),
+total non-throwing set-operation branch coercions, and safe
+integer/bounded-numeric aggregates and unqualified window functions — without
+explicit `IGNORE NULLS`/`RESPECT NULLS`, and `sum(int4)` accumulates in `int8`,
+overflowing only beyond ~4.3×10⁹ near-`INT4_MAX` rows in one group — while excluding inherited/partitioned scans (`ONLY`
+stays eligible), volatile or throwing consumers, calls omitting defaulted
+arguments, domain `CHECK` coercions, polymorphic dynamic-cast functions
+(`to_json`, `JSON_ARRAY`), custom sort/equality operators (`ORDER BY ... USING`),
+nested row locks, scalar sublinks, data-dependent `LIKE` patterns,
+nondeterministic-collation `ILIKE`, unresolved collations, composite
+sort/group/distinct/setop keys, non-total set-operation coercions (such as
+`date` to `timestamp`), unbounded numeric quotients or rounding, `bit_length`,
+multidimensional array construction, fixed-width integer/float overflow,
+unguarded division, domain-restricted math/string functions,
+narrowing/domain/I-O casts, `TABLESAMPLE`, SRFs, negative `LIMIT`/frame
+offsets, and virtual generated columns) keeps its ordinary plan. On stock
+PG19, enabling the GUC also requires the candidate CTE to contain at
+least one lakehouse foreign table. Both builds decline every other foreign
+data wrapper across producer and consumer subqueries, including `EXISTS`
+and sibling CTEs. A different wrapper can evaluate remote expressions whose
+errors are absent from the local query tree.
 [Field definitions, units, scope and archive requirements](19-query-shape-taxonomy-and-cost-model.md#reader-event-and-training-columns)
 
 ## 5. GUCs
@@ -396,6 +484,21 @@ All GUCs are `PGC_SUSET`-or-lower with per-role overrides; storage credentials a
 All views are permission-filtered to tables the user can `SELECT`.
 
 ## Superseded
+
+**2026-12-14.** Handler identity established which FDW the planner was
+using. It did not establish whether a projected value could overflow its
+SQL column. A two-row-group fixture reproduced SQLSTATE 22003 disappearing
+when a filter removed the overflowing group. The filter placement above
+keeps conversion before the shared restriction.
+
+**2026-12-14.** The initial CTE rule accepted a direct `Var` traced
+through subqueries or a post-aggregate/post-window output. It missed
+grouping aliases and restrictions inferred through join equalities.
+A post-aggregate predicate may also split a later window partition or
+change which row survives `DISTINCT ON`. Checks of only the output
+branches also missed equality inside set operations and joins inferred
+from `EXISTS`. The producer boundaries above restrict those paths until
+their equality semantics can be proved.
 
 **2026-12-13.** The earlier §3 examples combined proposed partition,
 format and write-mode syntax with the file target and Parquet codec. Their
