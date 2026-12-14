@@ -294,11 +294,13 @@ summaries are indexed directly by range table position once per planner root
 (and a root without a lakehouse relation returns immediately), while
 transient join-relation views are derived from their current members on each
 call so GEQO trials never see stale joinrel state. Expressions are walked
-only once a lakehouse input is in the join: a volatile function in the inner
-side's subqueries, append members, `TABLESAMPLE` clauses, values/function/CTE
-RTEs, retained restrictions, internal join clauses, referenced `SubPlan` /
-`PARAM_EXEC` `InitPlan` producers, or the join's own clauses declines the
-guard. Parameterized index lookups on non-lakehouse inner tables are
+only once a lakehouse input is in the join: a volatile function or explicit
+locking row mark (`FOR [KEY] UPDATE/SHARE`) in either side's subqueries,
+append members, `TABLESAMPLE` clauses, values/function/CTE RTEs, retained
+restrictions, internal join clauses, referenced `SubPlan` / `PARAM_EXEC`
+`InitPlan` producers, or the join's own clauses declines the guard.
+Single-key and partially-supplied multi-key parameterized index lookups on
+local inner tables (including joinrels carrying them under a small outer) are
 preserved. It clears `PGS_NESTLOOP_PLAIN` on unmaterialized lakehouse inner
 inputs whenever `Hash Join` or `Materialize` is available, and clears
 `PGS_NESTLOOP_ANY` on both orientations of hashable equijoins involving a

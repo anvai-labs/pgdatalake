@@ -21,6 +21,7 @@ Runs on both fork and stock PG19 clusters using an in-process HTTP origin.
 """
 import json
 import os
+import subprocess
 import sys
 from importlib import import_module
 from pathlib import Path
@@ -867,6 +868,119 @@ def exercise(db, directory):
         assert node_loops(on, "Subquery Scan") == [1], (
             "non-volatile ancestor CTE behind InitPlan must remain guarded", on)
         assert not any(n["Node Type"] == "Nested Loop" for n in plan_nodes(on)), on
+
+        # 4x. Volatile outer input under LIMIT 1: suppressing one orientation
+        #     can move the volatile outer behind Materialize or Hash, consuming
+        #     all 5 rows instead of stopping at row 1.  Declining when EITHER
+        #     side carries volatility preserves both output values and sequence
+        #     state.
+        vol_outer_lim = """
+            SELECT o.dim_sk, o.v, d.score, currval('nlg_guard_seq')
+            FROM (SELECT fa.dim_sk, nextval('nlg_guard_seq') AS v FROM fact_a fa
+                  JOIN fact_b fb USING(k1,k2,k3) WHERE fa.k1<=5 OFFSET 0) o
+            JOIN (SELECT score FROM dim OFFSET 0) d ON o.dim_sk=d.score
+            LIMIT 1;
+        """
+        outs = {}
+        for mode in ("off", "on"):
+            pre = serial + "SET lakehouse.nestloop_guard = %s; " % mode
+            outs[mode] = sql(db, pre + "ALTER SEQUENCE nlg_guard_seq RESTART WITH 1; "
+                             + vol_outer_lim + "SELECT last_value FROM nlg_guard_seq;")
+        assert outs["off"] == "1|1|1|1\n1", outs["off"]
+        assert outs["on"] == outs["off"], (
+            "volatile outer subquery under LIMIT 1 must keep its result and evaluation count", outs)
+
+        # 4y. Explicit locking row marks (FOR UPDATE [NOWAIT]) inside an inner
+        #     subquery under LIMIT 1: two-session regression verifying that
+        #     guard=on declines instead of eagerly hashing all rows and tripping
+        #     NOWAIT (55P03) or expanding the lock footprint.
+        sql(db, "CREATE TABLE nlg_lock AS SELECT g AS id FROM generate_series(1,5) g; ANALYZE nlg_lock;")
+        lock_nowait_q = """
+            SELECT o.dim_sk, d.id
+            FROM (SELECT fa.dim_sk FROM fact_a fa JOIN fact_b fb USING(k1,k2,k3)
+                  JOIN dim x ON fa.dim_sk=x.score WHERE fa.k1<=5 OFFSET 0) o
+            LEFT JOIN (SELECT id FROM nlg_lock FOR UPDATE NOWAIT OFFSET 0) d
+              ON o.dim_sk=d.id
+            LIMIT 1;
+        """
+        lock_hold_q = lock_nowait_q.replace("FOR UPDATE NOWAIT", "FOR UPDATE")
+        for mode in ("off", "on"):
+            # Contention check: session B locks id=5; session A with LIMIT 1
+            # must return 1|1 without raising 55P03.
+            holder = subprocess.Popen(
+                PSQL + ["-d", db],
+                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                text=True, env=dict(os.environ, PGCONNECT_TIMEOUT="5"))
+            try:
+                holder.stdin.write("BEGIN; SELECT id FROM nlg_lock WHERE id=5 FOR UPDATE; SELECT 'HELD';\n")
+                holder.stdin.flush()
+                assert holder.stdout.readline().strip() == "5"
+                assert holder.stdout.readline().strip() == "HELD"
+                got = sql(db, serial + no_merge + ("SET lakehouse.nestloop_guard = %s; " % mode)
+                          + lock_nowait_q)
+                assert got == "1|1", ("FOR UPDATE NOWAIT under LIMIT 1 must not lock row 5", mode, got)
+            finally:
+                holder.stdin.write("ROLLBACK;\n\\q\n")
+                holder.stdin.flush()
+                holder.communicate(timeout=10)
+
+            # Lock-footprint check without contention: session A keeps tx open;
+            # session B SKIP LOCKED must still see rows 2..5 in both modes.
+            sess_a = subprocess.Popen(
+                PSQL + ["-d", db],
+                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                text=True, env=dict(os.environ, PGCONNECT_TIMEOUT="5"))
+            try:
+                sess_a.stdin.write(
+                    "BEGIN;\n"
+                    + serial + no_merge
+                    + ("SET LOCAL lakehouse.nestloop_guard = %s;\n" % mode)
+                    + lock_hold_q
+                    + "SELECT 'LOCK_READY';\n"
+                )
+                sess_a.stdin.flush()
+                assert sess_a.stdout.readline().strip() == "1|1"
+                assert sess_a.stdout.readline().strip() == "LOCK_READY"
+                unlocked = sql(db, "SELECT id FROM nlg_lock ORDER BY id FOR UPDATE SKIP LOCKED;")
+                assert unlocked == "2\n3\n4\n5", (
+                    "FOR UPDATE under LIMIT 1 must not expand lock footprint", mode, unlocked)
+            finally:
+                sess_a.stdin.write("ROLLBACK;\n\\q\n")
+                sess_a.stdin.flush()
+                sess_a.communicate(timeout=10)
+
+        # 4z. Partially-supplied multi-key parameterized index lookup on a
+        #     local table (star-schema join): s supplies loc.b and upper join
+        #     z supplies loc.a.  The guard must preserve Index Scan on loc_a_b
+        #     with BOTH index conditions rather than regressing to a 50k Seq Scan.
+        sql(db, """
+            CREATE TABLE nlg_loc AS
+            SELECT g / 2 AS a, g % 2 AS b, repeat('x', 100) AS c
+            FROM generate_series(1, 50000) g;
+            CREATE UNIQUE INDEX nlg_loc_a_b ON nlg_loc (a, b);
+            ANALYZE nlg_loc;
+            CREATE TABLE nlg_lookup AS SELECT 338 AS id;
+            ANALYZE nlg_lookup;
+        """)
+        star_idx_q = """
+            SELECT count(nlg_loc.c)
+            FROM ((SELECT min(score) AS mx FROM dim) s
+                  JOIN nlg_loc ON nlg_loc.b = s.mx)
+            JOIN nlg_lookup z ON nlg_loc.a = z.id;
+        """
+        star_pre = serial + no_merge + "SET join_collapse_limit = 1; "
+        star_on = json.loads(sql(db, star_pre + "SET lakehouse.nestloop_guard = on; "
+                                 + ex_an + star_idx_q))[0]["Plan"]
+        idx_nodes = [n for n in plan_nodes(star_on)
+                     if n["Node Type"] in ("Index Scan", "Index Only Scan")
+                     and n.get("Index Name") == "nlg_loc_a_b"]
+        assert idx_nodes, (
+            "guard must preserve partially-supplied multi-key local index lookup", star_on)
+        cond = idx_nodes[0].get("Index Cond", "")
+        assert "a =" in cond and "b =" in cond and idx_nodes[0]["Actual Rows"] == 1.0, (
+            "two-key index scan must apply both index conditions and read 1 row", idx_nodes[0])
+        assert sql(db, star_pre + "SET lakehouse.nestloop_guard = on; " + star_idx_q) == \
+            sql(db, star_pre + "SET lakehouse.nestloop_guard = off; " + star_idx_q) == "1"
 
         # 5. Fork managed table face + no-extension DB hook safety.
         managed_checked = False

@@ -271,10 +271,31 @@ guard_cte_subroot(PlannerInfo *root, RangeTblEntry *rte)
 	return (PlannerInfo *) list_nth(root->glob->subroots, plan_id - 1);
 }
 
+static bool
+guard_root_has_locking_rowmarks(PlannerInfo *root)
+{
+	ListCell   *lc;
+
+	if (root == NULL)
+		return false;
+	if (root->parse != NULL && root->parse->rowMarks != NIL)
+		return true;
+	foreach(lc, root->rowMarks)
+	{
+		PlanRowMark *prm = lfirst_node(PlanRowMark, lc);
+
+		if (RowMarkRequiresRowShareLock(prm->markType))
+			return true;
+	}
+	return false;
+}
+
 /*
- * Shared planned-dependency volatility traversal for subqueries, CTEs,
- * SubPlans, and InitPlans.  Walks:
- *  - `subroot->parse` (preprocessed expressions at this planner level),
+ * Shared planned-dependency side-effect traversal for subqueries, CTEs,
+ * SubPlans, and InitPlans.  Returns true if `subroot` or any dependency holds
+ * a volatile function or an explicit locking row mark (`FOR [KEY] UPDATE/SHARE`),
+ * walking:
+ *  - `subroot->parse` (preprocessed expressions and rowMarks at this level),
  *  - ancestor/local `RTE_CTE` references in `subroot->parse->rtable`
  *    (which `query_tree_walker` skips),
  *  - actual planned child relations in `subroot->simple_rel_array` (so
@@ -305,8 +326,9 @@ subroot_has_volatile(PlannerInfo *subroot, int depth)
 		rc->subroot_vol_active = true;
 	}
 
-	if (subroot->parse != NULL &&
-		contain_volatile_functions((Node *) subroot->parse))
+	if (guard_root_has_locking_rowmarks(subroot) ||
+		(subroot->parse != NULL &&
+		 contain_volatile_functions((Node *) subroot->parse)))
 		found = true;
 
 	/*
@@ -963,10 +985,11 @@ guard_view(PlannerInfo *root, RelOptInfo *rel, GuardJoinView *v)
 }
 
 /*
- * Does a non-lakehouse innerrel have a parameterized lookup path (e.g. a
- * B-tree IndexScan / IndexOnlyScan / BitmapHeapScan) driven by outerrel?
- * Preserving Nested Loop on that orientation keeps fast hybrid point lookups
- * (1-row lakehouse aggregate -> indexed local PostgreSQL table) intact.
+ * Does innerrel have a parameterized lookup path (e.g. a B-tree IndexScan /
+ * IndexOnlyScan / BitmapHeapScan) driven at least in part by outerrel?
+ * Checking bms_overlap (not bms_is_subset) preserves both single-key lookups
+ * and multi-key star-schema index paths where outerrel supplies one key and
+ * a higher join supplies the remaining key(s).
  */
 static bool
 inner_has_outer_param_path(RelOptInfo *innerrel, RelOptInfo *outerrel)
@@ -978,8 +1001,7 @@ inner_has_outer_param_path(RelOptInfo *innerrel, RelOptInfo *outerrel)
 		Path	   *p = (Path *) lfirst(lc);
 
 		if (p->param_info != NULL &&
-			bms_overlap(PATH_REQ_OUTER(p), outerrel->relids) &&
-			bms_is_subset(PATH_REQ_OUTER(p), outerrel->relids))
+			bms_overlap(PATH_REQ_OUTER(p), outerrel->relids))
 			return true;
 	}
 	return false;
@@ -1047,9 +1069,13 @@ lakehouse_join_path_setup(PlannerInfo *root,
 
 	/*
 	 * Relations only, and once per root: a join with no lakehouse relation on
-	 * either side costs one lookup here and no expression walk.
+	 * either side costs one lookup here and no expression walk.  Explicit
+	 * locking row marks at this root decline the guard so lock order and
+	 * NOWAIT behavior stay unchanged.
 	 */
 	if (!guard_root_has_lakehouse(root))
+		return;
+	if (guard_root_has_locking_rowmarks(root))
 		return;
 
 	guard_view(root, innerrel, &inner_v);
@@ -1073,20 +1099,27 @@ lakehouse_join_path_setup(PlannerInfo *root,
 		return;
 
 	/*
-	 * A rescan changes how often the inner's own volatile functions and the
-	 * join clauses run: decline while any is volatile.
+	 * Suppressing one orientation can move the other side behind Materialize
+	 * or Hash (eagerly consuming rows under LIMIT or expanding lock scope):
+	 * decline if EITHER side or any join clause carries volatility or
+	 * explicit locking row marks.
 	 */
-	if (inner_v.walk && guard_rel_volatile(root, innerrel))
+	if ((inner_v.walk && guard_rel_volatile(root, innerrel)) ||
+		(outer_v.walk && guard_rel_volatile(root, outerrel)))
 		return;
 	if (guard_clauses_volatile(root, extra->restrictlist))
 		return;
 
 	/*
 	 * Preserve fast parameterized index lookups on a non-lakehouse inner
-	 * (e.g. 1-row lakehouse scalar aggregate joined to a large local table
-	 * with a B-tree index on the join key).
+	 * (single-key or partially-supplied multi-key star-schema lookups), as
+	 * well as joinrels carrying such a parameterized lookup under a small
+	 * outer side so the upper join can supply the remaining key(s).
 	 */
-	if (!inner_v.lh && inner_has_outer_param_path(innerrel, outerrel))
+	if ((!inner_v.lh ||
+		 (IS_JOIN_REL(innerrel) &&
+		  outerrel->rows <= LAKEHOUSE_NL_MATERIALIZE_MAX_ROWS)) &&
+		inner_has_outer_param_path(innerrel, outerrel))
 		return;
 
 	eff_jointype = (jointype == JOIN_UNIQUE_OUTER ||
