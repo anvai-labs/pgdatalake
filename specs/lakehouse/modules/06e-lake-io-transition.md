@@ -216,6 +216,14 @@ the actual host graph separately before relying on the smaller profile.
 | Mutation | Omit table creation, commits, staged publication and object writes | Existing host mutation paths |
 | Verification | Strict lint, external assignment tests, compile-fail API checks and native Arrow smoke | Workspace checks, SQL and stock package gates |
 
+**2026-12-14 · Python package boundary.** The Linux wheel selects the
+Reader profile directly. The PostgreSQL default remains combined. Check
+the [resolved wheel graph and installed module](reader-conformance.md#python-wheel-boundary--2026-12-14)
+in the same build that runs the embedded fixture. Keep authorization,
+credential lookup and callback delivery in the Python host. This gate
+covers the compiled dependency boundary. Stage C still needs independent
+host evidence, cancellation and recovery trials before a route switch.
+
 Retain the preceding dependency directions. No PostgreSQL fallback,
 listener, external service, new cache namespace or write grant is needed
 for the Reader build. The Cargo feature selects code. It provides no
