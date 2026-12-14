@@ -302,9 +302,13 @@ restrictions, internal join clauses, referenced `SubPlan` / `PARAM_EXEC`
 Single-key and partially-supplied multi-key parameterized index lookups on
 non-lakehouse inner tables are preserved; for a mixed lakehouse+local joinrel
 on the inner side, a parameterized `NestPath` is preserved only when a
-single-row base outer input completes a multi-key non-lakehouse index lookup
-combining both inputs, preventing underestimated multi-row outers from
-rescanning a sibling remote scan. It clears `PGS_NESTLOOP_PLAIN` on unmaterialized lakehouse inner
+semantically proven `<= 1`-row base outer input (one-row `VALUES` without
+SRFs, `RESULT`, `LIMIT_OPTION_COUNT` `<= 1` subquery, ungrouped SRF-free
+scalar aggregate subquery, or immediate non-partial `UNIQUE`/`PRIMARY KEY`
+equality) completes a multi-key non-lakehouse index lookup combining both
+inputs. Unbounded tables with low `reltuples` are not exempted based on
+statistics alone, preventing stale stats or multi-row outers from rescanning
+a sibling remote scan. It clears `PGS_NESTLOOP_PLAIN` on unmaterialized lakehouse inner
 inputs whenever `Hash Join` or `Materialize` is available, and clears
 `PGS_NESTLOOP_ANY` on both orientations of hashable equijoins involving a
 lakehouse relation when `Hash Join` is available and either side has

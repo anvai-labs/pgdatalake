@@ -483,9 +483,14 @@ planner, referenced `SubPlan` and `PARAM_EXEC` `InitPlan` producers, and the
 join's own clauses), and any volatile function or explicit locking row mark
 declines the guard. Single-key and partially-supplied multi-key parameterized index lookups on
 non-lakehouse inner tables are preserved; mixed lakehouse+local inner
-joinrels are exempted only when a single-row base outer input completes a
-multi-key non-lakehouse index lookup combining both inputs, preventing
-underestimated multi-row outers from rescanning a sibling remote scan. Rule 2
+joinrels are exempted only when a semantically proven `<= 1`-row base outer
+input (one-row `VALUES` without SRFs, `RESULT`, `LIMIT_OPTION_COUNT` `<= 1`
+subquery, ungrouped SRF-free scalar aggregate subquery, or immediate
+non-partial `UNIQUE`/`PRIMARY KEY` equality — never `reltuples <= 1`
+statistics, `WITH TIES`, or target-list SRFs) completes a multi-key
+non-lakehouse index lookup combining both inputs. This keeps genuine
+semantic-singleton multi-key lookups intact while refusing to exempt
+unbounded tables whose stale stats could trigger remote rescans. Rule 2
 fires on either side's estimated `rows > 100` or on the largest lakehouse row
 estimate behind a subquery or append member; a direct bare input keeps the
 threshold on its estimated rows. Rule 1 and Rule 2 therefore apply to

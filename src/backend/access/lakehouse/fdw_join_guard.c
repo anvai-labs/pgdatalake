@@ -52,9 +52,13 @@
  *	  index path driven at least in part by the outer side (covering single-key
  *	  and partially-supplied multi-key lookups), or (b) a mixed joinrel whose
  *	  parameterized NestPath completes a multi-key non-lakehouse index lookup
- *	  combining outerrel with the sibling inside innerrel, AND outerrel is a
- *	  single-row base input (never an underestimated join, arbitrary subquery,
- *	  or multi-row table).
+ *	  combining outerrel with the sibling inside innerrel, AND outerrel has a
+ *	  semantic <= 1-row cardinality proof (one-row VALUES without SRFs,
+ *	  RESULT, LIMIT_OPTION_COUNT <= 1 subquery, ungrouped SRF-free scalar
+ *	  aggregate subquery, or immediate non-partial UNIQUE index equality).
+ *	  Statistics alone (such as reltuples <= 1 on a single page) are never
+ *	  trusted to exempt a mixed joinrel, because stale stats can hide many
+ *	  rows and trigger remote rescan storms.
  * 5. Rule 1: clear PGS_NESTLOOP_PLAIN when the inner holds an unmaterialized
  *	  lakehouse scan or subquery and Hash Join or Materialize is legal and
  *	  enabled.
@@ -66,6 +70,7 @@
  */
 #include "postgres.h"
 
+#include "access/stratnum.h"
 #include "catalog/pg_type_d.h"
 #include "executor/executor.h"
 #include "nodes/bitmapset.h"
@@ -1047,11 +1052,101 @@ guard_limit_at_most_one(Node *limit_count)
 }
 
 /*
- * Is `outerrel` a single-row base input (as opposed to an underestimated
- * join, arbitrary subquery, filtered non-unique table, or multi-row table)?
- * Used to gate the mixed-joinrel multi-key index exception so underestimated
- * multi-row outers can never trigger repeated remote rescans of a sibling
- * lakehouse scan inside `innerrel`.
+ * Does a non-inherited base relation have an immediate, non-partial UNIQUE /
+ * PRIMARY KEY index whose every key column is matched by a strict non-volatile
+ * `Var = <var-free>` equality in `rel->baserestrictinfo`?  Portable across
+ * PG19 and PG20 and strictly semantic (independent of pg_class.reltuples).
+ */
+static bool
+guard_rel_has_unique_const_filter(RelOptInfo *rel)
+{
+	ListCell   *ic;
+
+	if (rel->indexlist == NIL || rel->baserestrictinfo == NIL)
+		return false;
+	foreach(ic, rel->indexlist)
+	{
+		IndexOptInfo *ind = (IndexOptInfo *) lfirst(ic);
+		bool		all_matched = true;
+
+		if (!ind->unique || !ind->immediate || ind->indpred != NIL ||
+			ind->nkeycolumns <= 0)
+			continue;
+		for (int k = 0; k < ind->nkeycolumns; k++)
+		{
+			AttrNumber	attno = ind->indexkeys[k];
+			bool		col_matched = false;
+			ListCell   *rc;
+
+			if (attno <= 0)
+			{
+				all_matched = false;
+				break;
+			}
+			foreach(rc, rel->baserestrictinfo)
+			{
+				RestrictInfo *rinfo = lfirst_node(RestrictInfo, rc);
+				OpExpr	   *op;
+				Node	   *lhs,
+						   *rhs;
+				Var		   *v = NULL;
+				Node	   *other = NULL;
+
+				if (!IsA(rinfo->clause, OpExpr))
+					continue;
+				op = (OpExpr *) rinfo->clause;
+				if (list_length(op->args) != 2)
+					continue;
+				if (get_op_opfamily_strategy(op->opno, ind->opfamily[k]) !=
+					BTEqualStrategyNumber)
+					continue;
+				set_opfuncid(op);
+				if (!OidIsValid(op->opfuncid) || !func_strict(op->opfuncid))
+					continue;
+				lhs = linitial(op->args);
+				rhs = lsecond(op->args);
+				if (IsA(lhs, RelabelType))
+					lhs = (Node *) ((RelabelType *) lhs)->arg;
+				if (IsA(rhs, RelabelType))
+					rhs = (Node *) ((RelabelType *) rhs)->arg;
+				if (IsA(lhs, Var) && ((Var *) lhs)->varno == rel->relid &&
+					((Var *) lhs)->varattno == attno &&
+					bms_is_empty(rinfo->right_relids))
+				{
+					v = (Var *) lhs;
+					other = rhs;
+				}
+				else if (IsA(rhs, Var) && ((Var *) rhs)->varno == rel->relid &&
+						 ((Var *) rhs)->varattno == attno &&
+						 bms_is_empty(rinfo->left_relids))
+				{
+					v = (Var *) rhs;
+					other = lhs;
+				}
+				if (v != NULL && !contain_volatile_functions(other))
+				{
+					col_matched = true;
+					break;
+				}
+			}
+			if (!col_matched)
+			{
+				all_matched = false;
+				break;
+			}
+		}
+		if (all_matched)
+			return true;
+	}
+	return false;
+}
+
+/*
+ * Does `outerrel` have a purely SEMANTIC <= 1-row upper bound, independent of
+ * table statistics?  Never relies on pg_class.reltuples or page counts (stale
+ * stats on a 1-page heap table can hide dozens of rows and trigger remote
+ * rescan storms).  Rejects FETCH FIRST 1 ROW WITH TIES and target-list SRFs
+ * (ProjectSet above an ungrouped aggregate).
  */
 static bool
 guard_rel_single_row_outer(PlannerInfo *root, RelOptInfo *rel)
@@ -1066,24 +1161,25 @@ guard_rel_single_row_outer(PlannerInfo *root, RelOptInfo *rel)
 	if (rte->rtekind == RTE_RESULT)
 		return true;
 	if (rte->rtekind == RTE_VALUES)
-		return list_length(rte->values_lists) <= 1;
+		return list_length(rte->values_lists) <= 1 &&
+			!expression_returns_set((Node *) rte->values_lists);
 	if (rte->rtekind == RTE_SUBQUERY && rel->subroot != NULL &&
 		rel->subroot->parse != NULL)
 	{
 		Query	   *q = rel->subroot->parse;
 
-		if (q->setOperations == NULL && q->hasAggs &&
-			q->groupClause == NIL && q->groupingSets == NIL)
+		if (q->limitOption == LIMIT_OPTION_COUNT &&
+			guard_limit_at_most_one(q->limitCount))
 			return true;
-		if (guard_limit_at_most_one(q->limitCount))
+		if (!q->hasTargetSRFs && !q->hasWindowFuncs &&
+			q->setOperations == NULL && q->hasAggs &&
+			q->groupClause == NIL && q->groupingSets == NIL)
 			return true;
 		return false;
 	}
 	if (rte->rtekind == RTE_RELATION && !rte->inh &&
-		!rel_is_lakehouse(rel, rte) &&
-		rel->pages >= 0 && rel->pages <= 1 &&
-		rel->tuples >= 0 && rel->tuples <= 1.0 && rel->rows <= 1.0)
-		return true;
+		!rel_is_lakehouse(rel, rte))
+		return guard_rel_has_unique_const_filter(rel);
 	return false;
 }
 

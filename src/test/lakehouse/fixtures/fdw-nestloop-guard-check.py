@@ -951,8 +951,13 @@ def exercise(db, directory):
 
         # 4z. Partially-supplied multi-key parameterized index lookup on a
         #     local table (star-schema join): s supplies loc.b and upper join
-        #     z supplies loc.a.  The guard must preserve Index Scan on loc_a_b
-        #     with BOTH index conditions rather than regressing to a 50k Seq Scan.
+        #     z supplies loc.a.  For a mixed inner joinrel under forced
+        #     join_collapse_limit = 1, only a SEMANTICALLY proven <= 1-row
+        #     outer (LIMIT 1 count, UNIQUE/PK equality, or SRF-free scalar agg)
+        #     exempts the join; stale 1-page stats, FETCH FIRST 1 ROW WITH TIES,
+        #     and scalar-agg + ProjectSet (SRF) must stay guarded at 1 dim loop
+        #     and 3 Parquet GETs.  Without join_collapse_limit = 1, an unbounded
+        #     table still keeps the 2-key index path via the non-lakehouse inner.
         sql(db, """
             CREATE TABLE nlg_loc AS
             SELECT g / 2 AS a, g % 2 AS b, repeat('x', 100) AS c
@@ -961,26 +966,95 @@ def exercise(db, directory):
             ANALYZE nlg_loc;
             CREATE TABLE nlg_lookup AS SELECT 338 AS id;
             ANALYZE nlg_lookup;
+            CREATE TABLE nlg_lookup_pk (pk int PRIMARY KEY, id int);
+            INSERT INTO nlg_lookup_pk SELECT g, 337 + g FROM generate_series(1, 25) g;
+            ANALYZE nlg_lookup_pk;
         """)
-        star_idx_q = """
+        star_pre = serial + no_merge + "SET join_collapse_limit = 1; "
+
+        # Genuine semantic singleton positive controls (LIMIT 1 + PK equality)
+        # preserve nlg_loc_a_b with BOTH index conditions and 1 dim loop / 3 GETs.
+        for label, outer_sql in (
+            ("LIMIT 1 singleton", "(SELECT id FROM nlg_lookup ORDER BY id LIMIT 1) z"),
+            ("PK equality singleton", "nlg_lookup_pk z"),
+        ):
+            extra_w = " WHERE z.pk = 1" if "PK" in label else ""
+            q_star = f"""
+                SELECT count(nlg_loc.c)
+                FROM ((SELECT min(score) AS mx FROM dim) s
+                      JOIN nlg_loc ON nlg_loc.b = s.mx)
+                JOIN {outer_sql} ON nlg_loc.a = z.id{extra_w};
+            """
+            n0 = len(calls)
+            res = sql(db, star_pre + "SET lakehouse.nestloop_guard = on; " + q_star)
+            gets = [p for (m, p) in calls[n0:] if m == "GET" and p.endswith(".parquet")]
+            star_on = json.loads(sql(db, star_pre + "SET lakehouse.nestloop_guard = on; "
+                                     + ex_an + q_star))[0]["Plan"]
+            idx_nodes = [n for n in plan_nodes(star_on)
+                         if n["Node Type"] in ("Index Scan", "Index Only Scan")
+                         and n.get("Index Name") == "nlg_loc_a_b"]
+            assert idx_nodes, (
+                "guard must preserve partially-supplied multi-key local index lookup", label, star_on)
+            cond = idx_nodes[0].get("Index Cond", "")
+            assert "a =" in cond and "b =" in cond and idx_nodes[0]["Actual Rows"] == 1.0, (
+                "two-key index scan must apply both index conditions and read 1 row", label, idx_nodes[0])
+            assert res == "1" and len(gets) == 3, (label, res, len(gets))
+
+        # Unbounded nlg_lookup without join_collapse_limit=1 still gets nlg_loc_a_b
+        # via the non-lakehouse inner path (loc on inner, s on outer -> 3 GETs).
+        unbounded_free = """
             SELECT count(nlg_loc.c)
-            FROM ((SELECT min(score) AS mx FROM dim) s
-                  JOIN nlg_loc ON nlg_loc.b = s.mx)
+            FROM (SELECT min(score) AS mx FROM dim) s
+            JOIN nlg_loc ON nlg_loc.b = s.mx
             JOIN nlg_lookup z ON nlg_loc.a = z.id;
         """
-        star_pre = serial + no_merge + "SET join_collapse_limit = 1; "
-        star_on = json.loads(sql(db, star_pre + "SET lakehouse.nestloop_guard = on; "
-                                 + ex_an + star_idx_q))[0]["Plan"]
-        idx_nodes = [n for n in plan_nodes(star_on)
-                     if n["Node Type"] in ("Index Scan", "Index Only Scan")
-                     and n.get("Index Name") == "nlg_loc_a_b"]
-        assert idx_nodes, (
-            "guard must preserve partially-supplied multi-key local index lookup", star_on)
-        cond = idx_nodes[0].get("Index Cond", "")
-        assert "a =" in cond and "b =" in cond and idx_nodes[0]["Actual Rows"] == 1.0, (
-            "two-key index scan must apply both index conditions and read 1 row", idx_nodes[0])
-        assert sql(db, star_pre + "SET lakehouse.nestloop_guard = on; " + star_idx_q) == \
-            sql(db, star_pre + "SET lakehouse.nestloop_guard = off; " + star_idx_q) == "1"
+        free_on = json.loads(sql(db, serial + no_merge + "SET lakehouse.nestloop_guard = on; "
+                                 + ex_an + unbounded_free))[0]["Plan"]
+        assert any(n.get("Index Name") == "nlg_loc_a_b" for n in plan_nodes(free_on)), free_on
+        assert node_loops(free_on, "Foreign Scan", "dim") == [1], free_on
+
+        # Stale 1-page statistics negative control: insert 24 rows into the
+        # 1-row analyzed nlg_lookup without re-analyzing (reltuples stays 1 on
+        # 1 heap page while actual rows = 25).  Must stay at 1 dim loop / 3 GETs.
+        sql(db, "INSERT INTO nlg_lookup SELECT generate_series(339, 362);")
+        stale_q = """
+            SELECT count(nlg_loc.c)
+            FROM (dim s JOIN nlg_loc ON nlg_loc.b = s.score)
+            JOIN nlg_lookup z ON nlg_loc.a = z.id
+            WHERE s.score < 1;
+        """
+        n0 = len(calls)
+        stale_res = sql(db, star_pre + "SET lakehouse.nestloop_guard = on; " + stale_q)
+        stale_gets = [p for (m, p) in calls[n0:] if m == "GET" and p.endswith(".parquet")]
+        stale_plan = json.loads(sql(db, star_pre + "SET lakehouse.nestloop_guard = on; "
+                                    + ex_an + stale_q))[0]["Plan"]
+        assert stale_res == "25", stale_res
+        assert node_loops(stale_plan, "Foreign Scan", "dim") == [1] and len(stale_gets) == 3, (
+            "stale 1-page reltuples=1 must not rescan dim per outer row", len(stale_gets), stale_plan)
+
+        # Now ANALYZE nlg_lookup (25 rows) and pin two more semantic-proof
+        # traps: FETCH FIRST 1 ROW WITH TIES and scalar aggregate + ProjectSet (SRF).
+        sql(db, "ANALYZE nlg_lookup;")
+        ties_q = stale_q.replace(
+            "JOIN nlg_lookup z",
+            "JOIN (SELECT id FROM nlg_lookup ORDER BY id / 100 FETCH FIRST 1 ROW WITH TIES) z")
+        srf_q = stale_q.replace(
+            "JOIN nlg_lookup z",
+            "JOIN (SELECT generate_series(338, 362) AS id, max(id) FROM nlg_lookup) z")
+        for label, q_trap, msg in (
+            ("FETCH FIRST 1 ROW WITH TIES", ties_q,
+             "FETCH FIRST 1 ROW WITH TIES must not be treated as a 1-row outer"),
+            ("scalar agg with target SRF", srf_q,
+             "scalar aggregate with ProjectSet SRF must not be treated as a 1-row outer"),
+        ):
+            n0 = len(calls)
+            res = sql(db, star_pre + "SET lakehouse.nestloop_guard = on; " + q_trap)
+            gets = [p for (m, p) in calls[n0:] if m == "GET" and p.endswith(".parquet")]
+            plan = json.loads(sql(db, star_pre + "SET lakehouse.nestloop_guard = on; "
+                                  + ex_an + q_trap))[0]["Plan"]
+            assert res == "25", (label, res)
+            assert node_loops(plan, "Foreign Scan", "dim") == [1] and len(gets) == 3, (
+                msg, len(gets), plan)
 
         # 4aa. Mixed remote+indexed-local joinrel under an underestimated
         #      multi-row outer (PK lookup benefits loc alone, not dim): the
