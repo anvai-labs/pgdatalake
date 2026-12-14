@@ -84,7 +84,13 @@ fn recorded_data_pin_survives_owner_loss_and_bypass() {
     for rest in [false, true] {
         let mut f = Fixture::new(1 << 20);
         f.rest = rest;
-        f.validators = Some(trusted_data(&f));
+        let policy = S3DataValidatorLimits {
+            max_files: 2,
+            max_string_bytes: 4096,
+        };
+        let (bytes, pin) = trusted_data(&f).encode_sidecar(policy).unwrap();
+        f.required = Some(policy);
+        f.validators = Some(S3DataValidators::recover_sidecar(&bytes, pin, policy).unwrap());
         f.ranges = Some(ReaderCache::new(1 << 20, 0));
         let original = f.origin.object(FIRST_PATH).unwrap();
         let replacement = f.origin.object(SECOND_PATH).unwrap();

@@ -1,4 +1,6 @@
 //! Assignment, grant checks and batch delivery shared by published-run resolvers.
+mod sidecar;
+
 use super::{
     ReadCancellation, ReadWindowGrowth, RetainedBatch, VisibleBatchStream, VisibleReadError,
 };
@@ -75,30 +77,52 @@ impl S3DataValidatorLimits {
         let proof = evidence.ok_or_else(|| {
             VisibleReadError::BindingChanged("required published data validators are absent".into())
         })?;
-        if proof.files.len() > self.max_files {
+        self.check_map(proof)
+    }
+
+    fn check_files(self, count: usize) -> Result<(), VisibleReadError> {
+        if count > self.max_files {
             return Err(VisibleReadError::Unsupported(
                 "published data validators exceed the file limit".into(),
             ));
         }
-        let identity = [
-            &proof.installation,
-            &proof.authority,
-            &proof.profile,
-            &proof.binding_id,
-            &proof.storage_endpoint,
-            &proof.signing_region,
-            &proof.manifest_list_sha256,
-        ];
-        let entries = proof.files.iter().flat_map(|(uri, tag)| [uri, tag]);
+        Ok(())
+    }
+
+    fn check_map(self, proof: &S3DataValidators) -> Result<(), VisibleReadError> {
+        self.check_files(proof.files.len())?;
         let mut remaining = self.max_string_bytes;
-        for field in identity.into_iter().chain(entries) {
-            remaining = remaining.checked_sub(field.capacity()).ok_or_else(|| {
-                VisibleReadError::Unsupported(
-                    "published data validators exceed the string budget".into(),
-                )
-            })?;
+        for field in proof.strings() {
+            remaining = remaining
+                .checked_sub(field.capacity())
+                .ok_or_else(string_limit)?;
         }
         Ok(())
+    }
+}
+
+fn string_limit() -> VisibleReadError {
+    VisibleReadError::Unsupported("published data validators exceed the string budget".into())
+}
+
+impl S3DataValidators {
+    // The order here is part of the v1 persistence contract.
+    fn identity(&self) -> [&String; 7] {
+        [
+            &self.installation,
+            &self.authority,
+            &self.profile,
+            &self.binding_id,
+            &self.storage_endpoint,
+            &self.signing_region,
+            &self.manifest_list_sha256,
+        ]
+    }
+
+    fn strings(&self) -> impl Iterator<Item = &String> {
+        self.identity()
+            .into_iter()
+            .chain(self.files.iter().flat_map(|(uri, tag)| [uri, tag]))
     }
 }
 

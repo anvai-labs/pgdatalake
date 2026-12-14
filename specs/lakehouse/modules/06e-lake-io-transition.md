@@ -190,6 +190,12 @@ provider IO. Stage C still requires each host to bound evidence acquisition
 and prove it restores both the policy and the authenticated map after
 restart. Keep this outside v1 assignment bytes.
 
+**2026-12-14 · Stage A recovery.** [Sidecar v1](../23-reader-reuse.md#recovering-recorded-s3-evidence--2026-12-14)
+provides a common Rust codec. In Stage C, each adapter must demonstrate
+durable winner selection, refusal on stale or absent references and
+restart with its actual trust store. A local codec test cannot qualify a
+host, change an installed package or authorize a release switch.
+
 ### In-tree dependency check
 
 **2026-12-14 · Stage B build contract.** Build one package in two
