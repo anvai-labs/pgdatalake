@@ -474,16 +474,18 @@ planner root by direct range-table index, and a root with no lakehouse
 relation is decided once and returns immediately; transient join-relation
 views are derived from their current members (skipping `outer_join_rels`) so
 GEQO trials never reuse stale joinrel state. Expression walks run only once a
-lakehouse input is in the join; they cover the inner side's subqueries,
-append members, `TABLESAMPLE` clauses, function/values/CTE RTEs, restrictions
-and internal join clauses retained by the parent planner, referenced `SubPlan`
-and `PARAM_EXEC` `InitPlan` producers, and the join's own clauses, and a
-volatile function in any of them declines the guard. Rule 2 fires on either
-side's estimated `rows > 100` or on the largest lakehouse row estimate behind
-a subquery or append member; a direct bare input keeps the threshold on its
-estimated rows. Rule 1 and Rule 2 therefore apply to unmaterialized lakehouse
-subqueries and append parents on both fork and stock PG19
-(`fdw-nestloop-guard-check.py`, cases `4b`–`4u`). The repeated inner loops
+lakehouse input is in the join; they follow actual planned dependencies
+(subqueries and nested child subroots with expanded defaults, append members,
+`TABLESAMPLE` clauses, function/values/CTE RTEs including ancestor CTEs via
+`ctelevelsup`/`cte_plan_ids`, restrictions and internal join clauses retained
+by the parent planner, referenced `SubPlan` and `PARAM_EXEC` `InitPlan`
+producers, and the join's own clauses), and a volatile function in any of
+them declines the guard. Rule 2 fires on either side's estimated `rows > 100`
+or on the largest lakehouse row estimate behind a subquery or append member;
+a direct bare input keeps the threshold on its estimated rows. Rule 1 and
+Rule 2 therefore apply to unmaterialized lakehouse subqueries and append
+parents on both fork and stock PG19 (`fdw-nestloop-guard-check.py`, cases
+`4b`–`4w`). The repeated inner loops
 are demonstrated on that fixture; that the SF10 `q15` and `q82` statements
 rescan an inner the same way remains a hypothesis pending the instrumented
 plans this section asks for.

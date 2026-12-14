@@ -193,35 +193,201 @@ subplan_volatile_walker(Node *node, void *context)
 	return expression_tree_walker(node, subplan_volatile_walker, context);
 }
 
+typedef enum
+{
+	GUARD_VOL_UNKNOWN = 0,
+	GUARD_VOL_CLEAN,
+	GUARD_VOL_VOLATILE
+} GuardVolState;
+
+typedef struct GuardRelSummary
+{
+	RelOptInfo *rel;
+	Index		relid;
+	bool		lh;				/* holds a lakehouse relation */
+	bool		bare_lh;		/* is a lakehouse relation itself */
+	bool		walk;			/* has expressions to check for volatility */
+	bool		truncated;		/* the depth cap was reached below it */
+	GuardVolState vol;
+	GuardVolState joininfo_vol; /* any clause in rel->joininfo is volatile */
+	double		inner_lh_rows;	/* largest lakehouse row estimate behind a
+								 * subquery or append member */
+} GuardRelSummary;
+
+typedef struct GuardRootCache
+{
+	PlannerInfo *root;
+	GuardRelSummary **base;		/* by range table position, NULL until
+								 * computed */
+	bool		any_lh_valid;
+	bool		any_lh;			/* some base relation holds a lakehouse one */
+	GuardVolState phv_vol;		/* any PlaceHolderVar in root is volatile */
+	GuardVolState subroot_vol;	/* cached volatility of this planned root */
+	bool		subroot_vol_active; /* cycle guard while descending */
+	struct GuardRootCache *next;
+} GuardRootCache;
+
+static MemoryContext guard_cache_cxt = NULL;
+static GuardRootCache *guard_roots = NULL;
+
+static GuardRootCache *guard_root(PlannerInfo *root);
+static bool guard_base_volatile(PlannerInfo *root, Index relid, int depth);
+static bool guard_base_has_volatile_joininfo(PlannerInfo *root, Index relid);
+
+/*
+ * Resolve a non-self-referencing RTE_CTE in `root` to its planned subroot via
+ * ctelevelsup and cteroot->cte_plan_ids / glob->subroots.  Returns NULL if
+ * the producer cannot be found so callers fail closed.
+ */
+static PlannerInfo *
+guard_cte_subroot(PlannerInfo *root, RangeTblEntry *rte)
+{
+	PlannerInfo *cteroot = root;
+	Index		levels = rte->ctelevelsup;
+	int			ndx = 0;
+	ListCell   *clc;
+	int			plan_id;
+
+	while (levels > 0 && cteroot != NULL)
+	{
+		cteroot = cteroot->parent_root;
+		levels--;
+	}
+	if (cteroot == NULL || cteroot->parse == NULL || root->glob == NULL)
+		return NULL;
+	foreach(clc, cteroot->parse->cteList)
+	{
+		CommonTableExpr *cte = (CommonTableExpr *) lfirst(clc);
+
+		if (strcmp(cte->ctename, rte->ctename) == 0)
+			break;
+		ndx++;
+	}
+	if (clc == NULL || ndx >= list_length(cteroot->cte_plan_ids))
+		return NULL;
+	plan_id = list_nth_int(cteroot->cte_plan_ids, ndx);
+	if (plan_id <= 0 || plan_id > list_length(root->glob->subroots))
+		return NULL;
+	return (PlannerInfo *) list_nth(root->glob->subroots, plan_id - 1);
+}
+
+/*
+ * Shared planned-dependency volatility traversal for subqueries, CTEs,
+ * SubPlans, and InitPlans.  Walks:
+ *  - `subroot->parse` (preprocessed expressions at this planner level),
+ *  - ancestor/local `RTE_CTE` references in `subroot->parse->rtable`
+ *    (which `query_tree_walker` skips),
+ *  - actual planned child relations in `subroot->simple_rel_array` (so
+ *    nested subqueries with expanded DEFAULT arguments and child joininfo
+ *    clauses are inspected on their preprocessed subroots), and
+ *  - `SubPlan` / `PARAM_EXEC` references and `subroot->init_plans`.
+ */
 static bool
 subroot_has_volatile(PlannerInfo *subroot, int depth)
 {
 	SubplanVolCtx ctx;
+	GuardRootCache *rc = NULL;
 	ListCell   *lc;
+	bool		found = false;
 
 	if (subroot == NULL)
 		return false;
 	if (depth > LAKEHOUSE_GUARD_MAX_DEPTH)
 		return true;			/* fail-safe: decline when uncertain */
+
+	if (subroot->planner_cxt == guard_cache_cxt)
+	{
+		rc = guard_root(subroot);
+		if (rc->subroot_vol != GUARD_VOL_UNKNOWN)
+			return rc->subroot_vol == GUARD_VOL_VOLATILE;
+		if (rc->subroot_vol_active)
+			return true;		/* cycle guard: fail-safe */
+		rc->subroot_vol_active = true;
+	}
+
 	if (subroot->parse != NULL &&
 		contain_volatile_functions((Node *) subroot->parse))
-		return true;
+		found = true;
 
-	if (subroot->glob == NULL ||
-		(subroot->glob->subroots == NIL && subroot->glob->paramExecTypes == NIL))
-		return false;			/* no SubPlan or PARAM_EXEC in this statement */
-	ctx.root = subroot;
-	ctx.glob = subroot->glob;
-	ctx.depth = depth;
-	if (subroot->parse != NULL &&
-		query_tree_walker(subroot->parse, subplan_volatile_walker, &ctx, 0))
-		return true;
-	foreach(lc, subroot->init_plans)
+	/*
+	 * query_tree_walker skips RTE_CTE entries (nodeFuncs.c).  Resolve every
+	 * non-recursive CTE reference in this root's rtable to its planned
+	 * producer via ctelevelsup and cte_plan_ids.
+	 */
+	if (!found && subroot->parse != NULL)
 	{
-		if (subplan_volatile_walker((Node *) lfirst(lc), &ctx))
-			return true;
+		foreach(lc, subroot->parse->rtable)
+		{
+			RangeTblEntry *rte = lfirst_node(RangeTblEntry, lc);
+
+			if (rte->rtekind == RTE_CTE && !rte->self_reference)
+			{
+				PlannerInfo *csr = guard_cte_subroot(subroot, rte);
+
+				if (csr == NULL || subroot_has_volatile(csr, depth + 1))
+				{
+					found = true;
+					break;
+				}
+			}
+		}
 	}
-	return false;
+
+	/*
+	 * Walk actual planned base/other relations of `subroot` so nested
+	 * RTE_SUBQUERY subroots (whose function DEFAULT arguments were expanded
+	 * only when that child subroot was planned), append children, and child
+	 * join clauses are all inspected on their planned forms.
+	 */
+	if (!found && subroot->simple_rel_array != NULL)
+	{
+		Index		i;
+
+		for (i = 1; i < subroot->simple_rel_array_size; i++)
+		{
+			RelOptInfo *rel = subroot->simple_rel_array[i];
+
+			if (rel == NULL ||
+				(rel->reloptkind != RELOPT_BASEREL &&
+				 rel->reloptkind != RELOPT_OTHER_MEMBER_REL))
+				continue;
+			if (guard_base_volatile(subroot, i, depth + 1) ||
+				guard_base_has_volatile_joininfo(subroot, i))
+			{
+				found = true;
+				break;
+			}
+		}
+	}
+
+	if (!found && subroot->glob != NULL &&
+		(subroot->glob->subroots != NIL || subroot->glob->paramExecTypes != NIL))
+	{
+		ctx.root = subroot;
+		ctx.glob = subroot->glob;
+		ctx.depth = depth;
+		if (subroot->parse != NULL &&
+			query_tree_walker(subroot->parse, subplan_volatile_walker, &ctx, 0))
+			found = true;
+		if (!found)
+		{
+			foreach(lc, subroot->init_plans)
+			{
+				if (subplan_volatile_walker((Node *) lfirst(lc), &ctx))
+				{
+					found = true;
+					break;
+				}
+			}
+		}
+	}
+
+	if (rc != NULL)
+	{
+		rc->subroot_vol_active = false;
+		rc->subroot_vol = found ? GUARD_VOL_VOLATILE : GUARD_VOL_CLEAN;
+	}
+	return found;
 }
 
 /*
@@ -270,46 +436,10 @@ guard_clauses_volatile(PlannerInfo *root, List *clauses)
 /* ----------------------------------------------------------------
  * Base relation summaries: one per planner root and range table position
  * ----------------------------------------------------------------
- */
-typedef enum
-{
-	GUARD_VOL_UNKNOWN = 0,
-	GUARD_VOL_CLEAN,
-	GUARD_VOL_VOLATILE
-} GuardVolState;
-
-typedef struct GuardRelSummary
-{
-	RelOptInfo *rel;
-	Index		relid;
-	bool		lh;				/* holds a lakehouse relation */
-	bool		bare_lh;		/* is a lakehouse relation itself */
-	bool		walk;			/* has expressions to check for volatility */
-	bool		truncated;		/* the depth cap was reached below it */
-	GuardVolState vol;
-	GuardVolState joininfo_vol; /* any clause in rel->joininfo is volatile */
-	double		inner_lh_rows;	/* largest lakehouse row estimate behind a
-								 * subquery or append member */
-} GuardRelSummary;
-
-typedef struct GuardRootCache
-{
-	PlannerInfo *root;
-	GuardRelSummary **base;		/* by range table position, NULL until
-								 * computed */
-	bool		any_lh_valid;
-	bool		any_lh;			/* some base relation holds a lakehouse one */
-	GuardVolState phv_vol;		/* any PlaceHolderVar in root is volatile */
-	struct GuardRootCache *next;
-} GuardRootCache;
-
-/*
  * The summaries live in the planner's memory context and die with it: the
  * reset callback clears the list head, so nothing here can outlive the
  * planner invocation it describes.
  */
-static MemoryContext guard_cache_cxt = NULL;
-static GuardRootCache *guard_roots = NULL;
 
 static void
 guard_cache_reset_cb(void *arg)
@@ -640,48 +770,9 @@ guard_base_volatile(PlannerInfo *root, Index relid, int depth)
 				found = guard_clause_volatile(root, (Node *) rte->tablefunc);
 			else if (rte->rtekind == RTE_CTE && !rte->self_reference)
 			{
-				PlannerInfo *cteroot = root;
-				Index		levels = rte->ctelevelsup;
+				PlannerInfo *sr = guard_cte_subroot(root, rte);
 
-				while (levels > 0 && cteroot != NULL)
-				{
-					cteroot = cteroot->parent_root;
-					levels--;
-				}
-				if (cteroot == NULL || cteroot->parse == NULL)
-					found = true;
-				else
-				{
-					int			ndx = 0;
-					ListCell   *clc;
-
-					foreach(clc, cteroot->parse->cteList)
-					{
-						CommonTableExpr *cte = (CommonTableExpr *) lfirst(clc);
-
-						if (strcmp(cte->ctename, rte->ctename) == 0)
-							break;
-						ndx++;
-					}
-					if (clc == NULL || ndx >= list_length(cteroot->cte_plan_ids))
-						found = true;
-					else
-					{
-						int			plan_id = list_nth_int(cteroot->cte_plan_ids, ndx);
-
-						if (root->glob == NULL ||
-							plan_id <= 0 ||
-							plan_id > list_length(root->glob->subroots))
-							found = true;
-						else
-						{
-							PlannerInfo *sr = (PlannerInfo *)
-								list_nth(root->glob->subroots, plan_id - 1);
-
-							found = subroot_has_volatile(sr, depth + 1);
-						}
-					}
-				}
+				found = (sr == NULL || subroot_has_volatile(sr, depth + 1));
 			}
 		}
 	}
@@ -698,7 +789,7 @@ guard_base_volatile(PlannerInfo *root, Index relid, int depth)
 	}
 	if (!found && rte != NULL && rte->rtekind == RTE_SUBQUERY &&
 		rel->subroot != NULL)
-		found = subroot_has_volatile(rel->subroot, 0);
+		found = subroot_has_volatile(rel->subroot, depth + 1);
 
 	if (rc->base[relid] == s)
 		s->vol = found ? GUARD_VOL_VOLATILE : GUARD_VOL_CLEAN;

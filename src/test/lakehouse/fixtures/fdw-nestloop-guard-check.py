@@ -760,6 +760,114 @@ def exercise(db, directory):
             assert any(n["Node Type"] == "Hash Join" for n in plan_nodes(on)), (label, on)
             assert sql(db, serial + no_merge + "SET lakehouse.nestloop_guard = on; " + q) == "9|20", label
 
+        # 4v. Nested subqueries hiding volatile function DEFAULT arguments:
+        #     the default expression is expanded only when PostgreSQL plans
+        #     the inner child subroot, so subroot_has_volatile must descend
+        #     into actual planned child subroots.  Pin both nested and direct
+        #     forms plus a non-volatile DEFAULT control.
+        sql(db, """
+            CREATE FUNCTION nlg_default(x bigint DEFAULT nextval('nlg_guard_seq'))
+            RETURNS bigint AS 'SELECT $1' LANGUAGE SQL STABLE;
+            CREATE FUNCTION nlg_const_default(x bigint DEFAULT 42)
+            RETURNS bigint AS 'SELECT $1' LANGUAGE SQL IMMUTABLE;
+        """)
+        nested_default = """
+            SELECT count(*), sum(x.v)
+            FROM (SELECT fa.dim_sk FROM fact_a fa JOIN fact_b fb USING(k1,k2,k3)
+                  WHERE fa.k1<=5 OFFSET 0) o
+            LEFT JOIN (SELECT * FROM (
+              SELECT score, nlg_default() AS v FROM dim WHERE score<5 OFFSET 0
+            ) xx OFFSET 0) x ON o.dim_sk=x.score;
+        """
+        direct_default = """
+            SELECT count(*), sum(x.v)
+            FROM (SELECT fa.dim_sk FROM fact_a fa JOIN fact_b fb USING(k1,k2,k3)
+                  WHERE fa.k1<=5 OFFSET 0) o
+            LEFT JOIN (
+              SELECT score, nlg_default() AS v FROM dim WHERE score<5 OFFSET 0
+            ) x ON o.dim_sk=x.score;
+        """
+        for label, q in (("nested default arg", nested_default), ("direct default arg", direct_default)):
+            outs = {}
+            for mode in ("off", "on"):
+                pre = serial + no_merge + "SET lakehouse.nestloop_guard = %s; " % mode
+                outs[mode] = sql(db, pre + "ALTER SEQUENCE nlg_guard_seq RESTART WITH 1; "
+                                 + q + "SELECT last_value FROM nlg_guard_seq;")
+            assert outs["off"] == "5|44\n25", (label, outs["off"])
+            assert outs["on"] == outs["off"], (
+                "volatile DEFAULT argument in nested subquery must keep its evaluation count", label, outs)
+
+        nonvol_nested_default = nested_default.replace("nlg_default()", "nlg_const_default()")
+        off, on = ab_plan(nonvol_nested_default, no_merge)
+        assert min(node_loops(off, "Foreign Scan", "dim")) == 5, off
+        assert node_loops(on, "Foreign Scan", "dim") == [1], (
+            "non-volatile DEFAULT argument in nested subquery must remain guarded", on)
+        assert not any(n["Node Type"] == "Nested Loop" for n in plan_nodes(on)), on
+
+        # 4w. Ancestor materialized CTE referenced behind a subquery, a second
+        #     materialized CTE layer, or an InitPlan under LIMIT 1: walking
+        #     actual planned CTE producers via ctelevelsup + cte_plan_ids must
+        #     catch volatile CTEs at every level while keeping non-volatile
+        #     materialized CTEs guarded.
+        cte_behind_sub = """
+            WITH leaf AS MATERIALIZED
+              (SELECT i, nextval('nlg_guard_seq') AS v FROM generate_series(1,5) i)
+            SELECT o.dim_sk, d.v, currval('nlg_guard_seq')
+            FROM (SELECT fa.dim_sk FROM fact_a fa JOIN fact_b fb USING(k1,k2,k3)
+                  JOIN dim x ON fa.dim_sk=x.score WHERE fa.k1<=5 OFFSET 0) o
+            LEFT JOIN (SELECT * FROM leaf OFFSET 0) d ON o.dim_sk=d.i
+            LIMIT 1;
+        """
+        cte_two_layers = """
+            WITH leaf AS MATERIALIZED
+              (SELECT i, nextval('nlg_guard_seq') AS v FROM generate_series(1,5) i),
+            mid AS MATERIALIZED (SELECT * FROM leaf)
+            SELECT o.dim_sk, d.v, currval('nlg_guard_seq')
+            FROM (SELECT fa.dim_sk FROM fact_a fa JOIN fact_b fb USING(k1,k2,k3)
+                  JOIN dim x ON fa.dim_sk=x.score WHERE fa.k1<=5 OFFSET 0) o
+            LEFT JOIN (SELECT * FROM mid OFFSET 0) d ON o.dim_sk=d.i
+            LIMIT 1;
+        """
+        cte_behind_initplan = """
+            WITH leaf AS MATERIALIZED
+              (SELECT i, nextval('nlg_guard_seq') AS v FROM generate_series(1,5) i)
+            SELECT d.score
+            FROM (SELECT fa.dim_sk FROM fact_a fa JOIN fact_b fb USING(k1,k2,k3)
+                  WHERE fa.k1<=5 OFFSET 0) o
+            LEFT JOIN (SELECT score FROM dim WHERE score<5 ORDER BY score OFFSET 0) d
+              ON o.dim_sk=d.score
+             AND CASE WHEN d.score=4 THEN (SELECT max(v) FROM leaf) < 10 ELSE true END
+            LIMIT 1;
+        """
+        for label, q, expect in (
+            ("CTE behind subquery", cte_behind_sub, "1|1|1\n1|t"),
+            ("two-layer CTE behind subquery", cte_two_layers, "1|1|1\n1|t"),
+            ("CTE behind InitPlan", cte_behind_initplan, "1\n1|f"),
+        ):
+            outs = {}
+            for mode in ("off", "on"):
+                pre = serial + no_merge + "SET lakehouse.nestloop_guard = %s; " % mode
+                outs[mode] = sql(db, pre + "ALTER SEQUENCE nlg_guard_seq RESTART WITH 1; "
+                                 + q + "SELECT last_value, is_called FROM nlg_guard_seq;")
+            assert outs["off"] == expect, (label, outs["off"])
+            assert outs["on"] == outs["off"], (
+                "volatile ancestor CTE behind subquery/InitPlan must keep its evaluation state", label, outs)
+
+        nonvol_cte_behind_initplan = """
+            WITH leaf AS MATERIALIZED (SELECT i, i AS v FROM generate_series(1,5) i)
+            SELECT count(*), sum(d.score)
+            FROM (SELECT fa.dim_sk FROM fact_a fa JOIN fact_b fb USING(k1,k2,k3)
+                  WHERE fa.k1<=15 OFFSET 0) o
+            LEFT JOIN (SELECT score FROM dim WHERE score<5 ORDER BY score OFFSET 0) d
+              ON o.dim_sk=d.score
+             AND CASE WHEN d.score=4 THEN (SELECT max(v) FROM leaf) < 10 ELSE true END;
+        """
+        off, on = ab_plan(nonvol_cte_behind_initplan, no_merge)
+        assert node_loops(off, "Subquery Scan") == [15], off
+        assert node_loops(on, "Subquery Scan") == [1], (
+            "non-volatile ancestor CTE behind InitPlan must remain guarded", on)
+        assert not any(n["Node Type"] == "Nested Loop" for n in plan_nodes(on)), on
+
         # 5. Fork managed table face + no-extension DB hook safety.
         managed_checked = False
         if not stock:
