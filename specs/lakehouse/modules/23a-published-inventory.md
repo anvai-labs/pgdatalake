@@ -184,3 +184,5 @@ arm order. Every accepted observation must have a complete set of successful
 GET responses and match the independent count and projected digest. The
 experiment uses separate synthetic snapshots for the publication choices.
 It cannot establish a target width for partitioned or delete-heavy tables.
+See the [490-open results](fixtures/published-inventory-20261214/README.md)
+for the observed cold cost, repeated medians and negative controls.
