@@ -219,6 +219,7 @@ impl PublishedTable {
             credentials,
             token,
             BoundedReadErrors::Transport,
+            false,
         )
     }
 
@@ -229,6 +230,7 @@ impl PublishedTable {
         credentials: StorageCredentials,
         token: &ReadCancellation,
         errors: BoundedReadErrors,
+        retain_identity: bool,
     ) -> Result<crate::read_binding::BoundReadObservation, VisibleReadError> {
         require_blocking_thread()?;
         token.check()?;
@@ -244,6 +246,7 @@ impl PublishedTable {
             storage,
             Some(ReadInterrupt::Token(token.clone())),
             errors,
+            retain_identity,
         );
         token.check()?;
         Ok(observed?)

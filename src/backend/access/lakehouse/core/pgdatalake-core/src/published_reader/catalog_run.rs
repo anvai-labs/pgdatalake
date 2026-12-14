@@ -47,9 +47,11 @@ impl CatalogRunBinding<'_> {
                 "catalog replay requires a main snapshot and its manifest list digest".into(),
             ));
         };
+        let options = limits.into();
+        let retain_identity = options.inventory_cache.is_some();
         open_recorded(
             input,
-            limits.into(),
+            options,
             self.generation,
             move || authorize(self),
             |token, _| {
@@ -59,6 +61,7 @@ impl CatalogRunBinding<'_> {
                     credentials,
                     token,
                     crate::storage::BoundedReadErrors::Provider,
+                    retain_identity,
                 )
             },
             Some(super::run::CatalogReplay {

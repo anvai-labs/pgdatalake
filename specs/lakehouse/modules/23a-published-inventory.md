@@ -1,0 +1,170 @@
+# Validated inventory for published S3 reads
+
+**Opt-in reader implementation, 2026-12-14.** Follow [the reader reuse invariants](../23-reader-reuse.md)
+and [the published reader contract](02d-embedded-published-reader.md).
+This experiment changes neither SQL semantics nor the default cache policy.
+
+## Work backwards from the read
+
+A client opens an exact published snapshot in successive statements. It may
+change its projection, filter, principal or budget each time. Re-reading a
+tree of small Avro files can dominate the cost of a query that selects one
+Parquet row group. Three quantities have different causes.
+
+| Quantity | Mechanism to measure | Invariant |
+| --- | --- | --- |
+| Signed origin requests | Pack more live file entries per standard Iceberg manifest at publication. Compare equivalent, separately pinned layouts. | Keep data files, metrics, file identities and visibility fixed. |
+| Metadata transfer | Fetch a small conditional range for each previously observed manifest under the new handle. | Preserve one provider decision per object and opening principal. |
+| CPU in metadata decoding | Reuse the inventory of physical tasks before any projection, pruning or delete application. | Validate every contributing object before using the candidate. |
+
+An [Iceberg manifest list](https://iceberg.apache.org/spec/#manifest-lists)
+describes manifests. Its digest alone cannot witness the current bytes or
+permission for a child object. Rewriting a layout requires a new metadata
+publication. Never edit an enrolled snapshot in place. Larger manifests can
+hurt selective planning when partition summaries stop excluding files.
+Choose the packing policy with measurements at equal selectivity. This
+experiment is separate from automatic maintenance and file rewriting.
+
+## Decision boundary
+
+```text
+host checks run, binding, subject, policy and generation
+  -> observe current catalog pointer and bounded metadata
+  -> verify root, UUID, main ancestry, schema and exact snapshot
+  -> read and hash the assigned list under this statement's meter
+  -> look up unpruned candidate under the complete observation
+       miss   -> walk children, remember eligible validators, build tasks
+       hit    -> check each child through this statement's storage handle
+       denial, changed version or cancellation -> fail without publishing rows
+  -> validate scoped content and historical fields
+  -> check grant, prepare fresh deletes, predicates, projection and limits
+  -> open data ranges under a fresh lease and recheck before delivery
+```
+
+* The host chooses a bounded owner explicitly. Zero capacity, missing
+  catalog identity, an ineligible route or a disabled policy keeps ordinary
+  reads. A local directory has no S3 witness. Unbound PostgreSQL metadata
+  settings and data block admission retain their own semantics.
+* Bind lookup to installation, authority, profile, binding, generation,
+  catalog route, storage namespace, reference, table UUID, selected
+  snapshot, schema, current metadata and the manifest list witness. Use
+  length-delimited components. Do not retain a bearer, credentials, a grant,
+  a storage client, caller callbacks, a meter or tenant result rows.
+* Keep only an unfiltered inventory and its proof. A candidate is private to
+  its owner. Each statement reconstructs its own mutable plan. The input
+  projection and hints never participate in cached pruning. A change of
+  projection can reuse the same inventory. A changed metadata publication
+  must miss even if its current list is unchanged.
+* A fill requires complete observations for all children. Never publish a
+  partial, interrupted or failed walk. Allow only a known strong validator
+  and the observed object length. Before reuse, issue an authenticated
+  [conditional range GET](https://docs.aws.amazon.com/AmazonS3/latest/API/API_GetObject.html)
+  and compare response identity, length and the exact requested payload
+  span. A weak or absent validator at fill leaves the object ineligible.
+  Denial, disappearance, a failed precondition or a malformed validation
+  response cannot be converted to a hit. Drop an invalid candidate without
+  removing a newer fill by a racing reader.
+* Charge resident payloads against a separate metadata byte ceiling. Evict
+  the least recently used candidate under pressure. Oversize input bypasses
+  retention. No shared lock spans I/O, decoding, cancellation or grant
+  callbacks. A fresh owner starts cold. Disk persistence, sharing a provider
+  response between different handles and skipping child validation are
+  outside this experiment.
+
+## API and implementation
+
+The host creates an `InventoryCache` for one authorization domain. It
+attaches the owner to `RunReadOptions::with_inventory_cache` on every new
+recorded open. The REST binding and the native S3 route share the same
+code. The native route also needs `with_catalog_identity`. An owner of
+capacity zero or an unqualified route leaves the usual open in place,
+including skipping the extra metadata hash. The local directory, C and
+PostgreSQL entry points have no new switch. No change to `ReaderCache`,
+the Parquet range policy or previously registered tables is required.
+
+```rust
+use pgdatalake_core::{InventoryCache, ValidationProbe};
+use std::num::NonZeroUsize;
+
+let owner = InventoryCache::new_with_probe(32 << 20, ValidationProbe::Prefix2KiB)
+    .with_validation_concurrency(NonZeroUsize::new(4).unwrap());
+// Retain owner in the host. Each new RunReadOptions gets a clone via
+// options.with_inventory_cache(&owner). Supply fresh grants and meters.
+```
+
+The example settings are experimental. A plain `InventoryCache::new(bytes)`
+uses one conditional byte and one request at a time. The wider option takes
+2,048 bytes only for a larger object. The same bounded probe policy is
+available for data and metadata with independent owners. The manifest
+reader hashes the prefix at fill and checks the whole requested prefix
+against that digest at every reuse, in addition to the length and strong
+provider tag. A successful conditional request must carry the expected
+range. A 304 is insufficient. The transport disallows assembling a wide
+validation range from multiple responses. One denied, interrupted or
+inconsistent child fails the attempt.
+
+The validation width is per open and capped at eight. Only small
+conditional reads overlap. A cold walk still reads and decodes complete
+objects serially. Independent tasks can multiply concurrency, so a host
+must account for simultaneous scans. One ordered, bounded stream keeps
+failures in manifest order. Cancellation drops the in-flight futures.
+Other probes in the same window may already have been signed and remain
+chargeable. Use one `S3RequestMeter` per open on `S3PublishedTable` or
+`PublishedTable`. Owner stats cover fills, validated hits, invalidations
+and pressure evictions. They do not measure provider requests.
+
+### Identity, admission and retention
+
+1. A domain digest includes the assigned list witness. The existing
+   bound-handle key binds the complete storage route and credential
+   fingerprint to the table UUID, root and snapshot. Bind both to the
+   selected schema and a digest of the pointer and complete expanded
+   metadata document. This preserves unknown metadata properties.
+2. After checking lineage, re-read the assigned list, verify its digest
+   and decode it. Its exact order associates each proof with one manifest.
+   Every path is checked against the new root. An old entry remains
+   eligible only for its original immutable identity and fresh authority.
+3. Keep an unfiltered `ScanPlan` as a bounded in-memory JSON payload.
+   This uses the existing task representation, with no new disk format.
+   A capped writer stops encoding on overflow. Require a lossless
+   round-trip on fill. Each hit decodes a private copy after validation.
+   This trades some CPU for a measurable occupancy limit. The charge
+   includes payload, validator records, their tags and the entry struct.
+   Map nodes, allocator overhead, active readers' references, temporary
+   copies and query memory are outside this payload limit.
+4. Recheck scoped content, dropped fields, deletes, hints, required
+   projection, memory budget, cancellation and grants. Commit a pending
+   entry or a hit only at successful stream admission. A later delivery
+   error cannot certify any rows and grants remain live on each pull.
+   Stale invalidations use entry identity. An old completion cannot evict
+   a newer verified fill. LRU removes resident charges on eviction. A
+   reference held by a validating reader expires with that attempt.
+5. A miss or bypass is an ordinary scan. An invalid validation response
+   returns an error and invalidates that candidate. A subsequent open
+   starts again at authorization. A denial before lookup does not erase
+   another authorized reader's entry.
+
+## Test and experiment contract
+
+1. Compare baseline, cold admission and validated reuse at the same pin.
+   Verify complete rows and multiplicities. Change projection, residual
+   and deletion inputs on fresh opens. Include empty and multi-manifest
+   tables, a self-join and an independent task meter per arm.
+2. Revoke before open and during delivery. Change generation, credentials,
+   authority, catalog identity, metadata, schema, list and one child at the
+   same path and length. Simulate missing tags, weak tags, absence and
+   cancellation. Assert no cached answer hides the provider decision.
+3. Exercise capacity zero, oversize, replacement, eviction, restart and a
+   concurrent reader. Demonstrate that a stale invalidation cannot evict a
+   later entry or deadlock a grant callback.
+4. Use the same eligible S3 endpoint and physical files for a packing
+   matrix. Record layout, build and reader pin, object counts and sizes,
+   checks, payload bytes, signed requests and elapsed time for each open.
+   Compare the same repeat count and include the first fill. Keep setup,
+   publisher requests, REST calls and Parquet reads separate from manifest
+   requests. Show the controls beside any reported improvement.
+5. Retain the ordinary read when caching does not win. A conditional GET
+   remains a request. The effect of packing must be reported separately
+   from the effect of reuse. Emulated results support local engineering
+   decisions only. A cloud pricing or latency claim needs a live provider
+   run on the advertised topology.

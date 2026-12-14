@@ -1011,7 +1011,9 @@ impl StorageIo {
                 "missing data validation proof".into(),
             ));
         }
-        if self.data_lease.is_some() && response.range != (offset..offset.saturating_add(len)) {
+        if (self.data_lease.is_some() || if_match.is_some())
+            && response.range != (offset..offset.saturating_add(len))
+        {
             return Err(StorageError::Precondition("unexpected data range".into()));
         }
         let meta = ObjectMetadata {

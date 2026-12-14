@@ -126,6 +126,11 @@ pub(crate) struct ScopedReadRoot {
 }
 
 impl ScopedReadRoot {
+    pub(crate) fn with_request_meter(mut self, meter: S3RequestMeter) -> Self {
+        self.request_meter = Some(meter);
+        self
+    }
+
     /// Canonical table URI under which Iceberg objects were published.
     pub(crate) fn uri(&self) -> &str {
         &self.uri
@@ -329,6 +334,7 @@ pub(crate) struct ReadBinding {
 /// Selection can inspect metadata before consuming the observation to plan an
 /// exact scan. Raw metadata alone cannot open a scoped reader.
 pub(crate) struct BoundReadObservation {
+    publication: Option<[u8; 32]>,
     root: ScopedReadRoot,
     metadata: TableMetadata,
     s3: S3Options,
@@ -779,6 +785,7 @@ impl BoundReadObservation {
         s3: S3Options,
         interrupt: Option<ReadInterrupt>,
         errors: BoundedReadErrors,
+        retain_identity: bool,
     ) -> Result<Self, ReadError> {
         root.interrupt = interrupt;
         let (io, key) = root.open(metadata_location, &s3)?;
@@ -796,7 +803,21 @@ impl BoundReadObservation {
                 "catalog table UUID or location differs from the enrolled binding".into(),
             ));
         }
-        Ok(Self { root, metadata, s3 })
+        // Bind both the catalog pointer and the complete observed metadata,
+        // including fields outside the reader's typed projection.
+        let publication = retain_identity.then(|| {
+            let mut hash = ring::digest::Context::new(&ring::digest::SHA256);
+            hash.update(&metadata_location.len().to_be_bytes());
+            hash.update(metadata_location.as_bytes());
+            hash.update(&bytes);
+            hash.finish().as_ref().try_into().unwrap()
+        });
+        Ok(Self {
+            publication,
+            root,
+            metadata,
+            s3,
+        })
     }
 
     #[cfg(target_os = "linux")]
@@ -831,11 +852,38 @@ impl BoundReadObservation {
                 "static table UUID or published root differs".into(),
             ));
         }
-        Ok(Self { root, metadata, s3 })
+        Ok(Self {
+            root,
+            metadata,
+            s3,
+            publication: None,
+        })
     }
 
     pub(crate) fn metadata(&self) -> &TableMetadata {
         &self.metadata
+    }
+
+    pub(crate) fn inventory(
+        &self,
+        cache: &crate::InventoryCache,
+        domain: [u8; 32],
+        pin: i64,
+        schema: i32,
+    ) -> Option<crate::reuse::inventory::Attempt> {
+        let bucket = match &self.root.backend {
+            ReadBackend::S3 { bucket, .. } => bucket,
+            #[cfg(target_os = "linux")]
+            ReadBackend::Directory(_) => return None,
+        };
+        let storage = crate::reuse::scope::bound_handle_key(
+            self.metadata.table_uuid,
+            pin,
+            self.root.uri(),
+            bucket,
+            &self.s3,
+        );
+        cache.attempt(domain, storage, self.publication?, schema)
     }
 
     pub(crate) fn plan_snapshot(
@@ -843,7 +891,7 @@ impl BoundReadObservation {
         snapshot_id: i64,
         predicate: Option<&ScanPredicate>,
     ) -> Result<BoundSnapshotPlan, ReadError> {
-        self.plan_checked(snapshot_id, predicate, None)
+        self.plan_checked(snapshot_id, predicate, None, None)
     }
 
     pub(crate) fn plan_recorded(
@@ -851,9 +899,15 @@ impl BoundReadObservation {
         snapshot_id: i64,
         schema_id: i32,
         manifest_sha256: Option<&str>,
+        inventory: Option<&crate::reuse::inventory::Attempt>,
     ) -> Result<BoundSnapshotPlan, ReadError> {
         check_main_lineage(self.metadata(), snapshot_id)?;
-        self.plan_checked(snapshot_id, None, Some((schema_id, manifest_sha256)))
+        self.plan_checked(
+            snapshot_id,
+            None,
+            Some((schema_id, manifest_sha256)),
+            inventory,
+        )
     }
 
     fn plan_checked(
@@ -861,6 +915,7 @@ impl BoundReadObservation {
         snapshot_id: i64,
         predicate: Option<&ScanPredicate>,
         recorded: Option<(i32, Option<&str>)>,
+        inventory: Option<&crate::reuse::inventory::Attempt>,
     ) -> Result<BoundSnapshotPlan, ReadError> {
         let md = self.metadata();
         let mut matches = md
@@ -934,6 +989,7 @@ impl BoundReadObservation {
                 crate::scan::SnapshotScope::Bound {
                     root: &self.root,
                     manifest_sha256: recorded.and_then(|(_, hash)| hash),
+                    inventory,
                 },
                 &authority,
             ),
@@ -980,7 +1036,7 @@ impl ReadBinding {
     }
 
     pub(crate) fn with_request_meter(mut self, meter: S3RequestMeter) -> Self {
-        self.root.request_meter = Some(meter);
+        self.root = self.root.with_request_meter(meter);
         self
     }
 
@@ -1048,6 +1104,7 @@ impl ReadBinding {
             client,
             interrupt.map(ReadInterrupt::Probe),
             BoundedReadErrors::Transport,
+            false,
         )
     }
 
@@ -1058,6 +1115,7 @@ impl ReadBinding {
         client: crate::session::S3ClientOptions,
         interrupt: Option<ReadInterrupt>,
         errors: BoundedReadErrors,
+        retain_identity: bool,
     ) -> Result<BoundReadObservation, ReadError> {
         // Names form URL path segments. Refuse dot segments before URL handling.
         if namespace.is_empty()
@@ -1106,6 +1164,7 @@ impl ReadBinding {
             s3,
             interrupt,
             errors,
+            retain_identity,
         )
     }
 }
@@ -1403,6 +1462,7 @@ mod tests {
             }))
             .unwrap();
             let observation = BoundReadObservation {
+                publication: None,
                 root: ScopedReadRoot::parse_s3(ROOT.into()).unwrap(),
                 metadata,
                 s3: S3Options::default(),
@@ -1978,6 +2038,7 @@ mod tests {
         }))
         .unwrap();
         let observation = BoundReadObservation {
+            publication: None,
             root: ScopedReadRoot::parse_s3(ROOT.into()).unwrap(),
             metadata,
             s3: S3Options::default(),
@@ -2009,6 +2070,7 @@ mod tests {
             }))
             .unwrap();
             let observation = BoundReadObservation {
+                publication: None,
                 root: ScopedReadRoot::parse_s3(ROOT.into()).unwrap(),
                 metadata,
                 s3: S3Options::default(),

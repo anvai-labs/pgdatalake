@@ -32,6 +32,14 @@ impl S3PublishedTable {
         })
     }
 
+    /// Attribute this open's metadata, validation, delete and data requests.
+    /// Give each independently metered open its own counter.
+    #[must_use]
+    pub fn with_request_meter(mut self, meter: crate::storage::S3RequestMeter) -> Self {
+        self.root = self.root.with_request_meter(meter);
+        self
+    }
+
     /// Partition cached data by the host's enrolled native catalog path
     /// (for example, endpoint, catalog ID, database and table). Without
     /// a resolver identity, native reads bypass cross-open range retention.
@@ -67,9 +75,11 @@ impl S3PublishedTable {
                 "catalog replay requires a manifest list digest".into(),
             ));
         };
+        let options = limits.into();
+        let retain_identity = options.inventory_cache.is_some() && self.catalog_identity.is_some();
         open_recorded(
             input,
-            limits.into(),
+            options,
             enrollment.generation,
             authorize,
             |token, check_grant| {
@@ -89,6 +99,7 @@ impl S3PublishedTable {
                     options,
                     Some(ReadInterrupt::Token(token.clone())),
                     BoundedReadErrors::Provider,
+                    retain_identity,
                 )?)
             },
             Some(super::run::CatalogReplay {

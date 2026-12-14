@@ -84,6 +84,8 @@ pub(crate) enum Answer {
     Body(Vec<u8>),
     /// 206 with this `Content-Range` and body, and the object's `ETag`.
     Partial(&'static str, Vec<u8>),
+    /// Correct status, tag, length and range with an altered final byte.
+    DamagedRange,
 }
 
 /// The REST catalog and the object store in one loopback server. Several
@@ -374,6 +376,11 @@ fn serve_object(
             Answer::Tag(None) => ranged(object, byte_range, None),
             Answer::Tag(Some(tag)) => ranged(object, byte_range, Some(tag.to_string())),
             Answer::Body(body) => (200, body, None, Some(e_tag)),
+            Answer::DamagedRange => {
+                let mut response = ranged(object, byte_range, Some(e_tag));
+                *response.1.last_mut().expect("expected a nonempty range") ^= 1;
+                response
+            }
             Answer::Partial(content_range, body) => {
                 (206, body, Some(content_range.to_string()), Some(e_tag))
             }

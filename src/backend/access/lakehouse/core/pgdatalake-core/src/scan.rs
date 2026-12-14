@@ -927,6 +927,7 @@ pub(crate) enum SnapshotScope<'a> {
     Bound {
         root: &'a ScopedReadRoot,
         manifest_sha256: Option<&'a str>,
+        inventory: Option<&'a crate::reuse::inventory::Attempt>,
     },
 }
 
@@ -1033,12 +1034,17 @@ pub(crate) fn plan_snapshot(
     authority: &crate::reuse::authority::ReadAuthority,
 ) -> Result<ScanPlan, StorageError> {
     let _profile = crate::read_profile::Timer::new(|p| &mut p.manifest_plan_ns);
-    let (bound_root, manifest_sha256) = match scope {
+    let (bound_root, manifest_sha256, inventory) = match scope {
         SnapshotScope::Bound {
             root,
             manifest_sha256,
-        } => (Some(root), manifest_sha256),
-        _ => (None, None),
+            inventory,
+        } => (
+            Some(root),
+            manifest_sha256,
+            inventory.filter(|_| manifest_sha256.is_some() && predicate.is_none()),
+        ),
+        _ => (None, None, None),
     };
     // 13-review #6: scope every hop to the table's own location root
     check_read_object(&snapshot.manifest_list, &md.location, bound_root)?;
@@ -1084,6 +1090,18 @@ pub(crate) fn plan_snapshot(
         _ => ManifestReadProfile::new(md.format_version, bound_root.is_some()),
     };
     let list_entries = manifests.list(&list_bytes)?;
+    // The list was authenticated and decoded on this open. Recheck each
+    // path under the current root before a candidate can supply any tasks.
+    let open_child = |path: &str| {
+        check_read_object(path, &md.location, bound_root)?;
+        authority.open(path, s3, bound_root)
+    };
+    if let Some(attempt) = inventory {
+        if let Some(plan) = attempt.lookup(&list_entries, &list_io, open_child)? {
+            return Ok(plan);
+        }
+    }
+    let mut capture = inventory.map(crate::reuse::inventory::Attempt::collect);
     if matches!(scope, SnapshotScope::Replacement) {
         check_manifest_history(md, &list_entries)?;
     }
@@ -1148,9 +1166,11 @@ pub(crate) fn plan_snapshot(
                 )))
             }
         };
-        check_read_object(&mle.manifest_path, &md.location, bound_root)?;
-        let (io, key) = authority.open(&mle.manifest_path, s3, bound_root)?;
-        let bytes = crate::reuse::validate::read(&io, &key)?;
+        let (io, key) = open_child(&mle.manifest_path)?;
+        let bytes = match &mut capture {
+            Some(walk) => walk.read(&io, &key)?,
+            None => crate::reuse::validate::read(&io, &key)?,
+        };
         let (entries, can_prune_by_partition) = manifests.entries(&bytes, mle, spec)?;
         if matches!(scope, SnapshotScope::Replacement) {
             check_replacement_sequences(snapshot, mle, &entries)?;
@@ -1362,7 +1382,7 @@ pub(crate) fn plan_snapshot(
             pruned_position_targets.insert(task.entry.data_file.file_path, target);
         }
     }
-    Ok(ScanPlan {
+    let plan = ScanPlan {
         table_uuid: md.table_uuid,
         schema_id: schema.map_or(md.current_schema_id, |schema| schema.schema_id),
         default_spec_id: md.default_partition_spec_id.unwrap_or(0),
@@ -1377,7 +1397,11 @@ pub(crate) fn plan_snapshot(
         pruned_position_targets,
         partition_specs,
         relies_on_legacy_mask,
-    })
+    };
+    if let Some(walk) = capture {
+        walk.stage(&plan);
+    }
+    Ok(plan)
 }
 
 /// Load the snapshot's v2 delete files (slice 20, doc 07): position-delete
@@ -2023,6 +2047,7 @@ mod scoped_v3_delete_tests {
                 SnapshotScope::Bound {
                     root: &root,
                     manifest_sha256: None,
+                    inventory: None,
                 }
             } else {
                 SnapshotScope::Ordinary
@@ -2193,6 +2218,7 @@ mod scoped_v3_delete_tests {
             SnapshotScope::Bound {
                 root: &root,
                 manifest_sha256: None,
+                inventory: None,
             },
         ] {
             let result = index_partition_specs(&repeated, scope);

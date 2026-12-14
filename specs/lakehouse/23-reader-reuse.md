@@ -1332,3 +1332,10 @@ hosts. A shared budget does not merge catalog names. Each admission
 validates the object before serving any range. Scope errors and recovery
 to the owning pool. Keep storage-handle lifetime and statement reuse
 unchanged.
+
+## Published inventory experiment · 2026-12-14
+
+[Validated inventory for published S3 reads](modules/23a-published-inventory.md)
+separates manifest packing, per-object validation and the cost of rebuilding
+the unpruned task inventory. Preserve the independent provider decision
+under I1 and a new grant and meter for each recorded open.
