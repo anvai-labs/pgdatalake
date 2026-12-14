@@ -97,6 +97,7 @@ path_param_by_rel(Path *path, RelOptInfo *rel)
  */
 typedef struct SubplanVolCtx
 {
+	PlannerInfo *root;
 	PlannerGlobal *glob;
 	int			depth;
 } SubplanVolCtx;
@@ -105,8 +106,10 @@ static bool subroot_has_volatile(PlannerInfo *subroot, int depth);
 
 /*
  * contain_volatile_functions() intentionally does not descend into SubPlan
- * nodes (clauses.c).  Walk them via glob->subroots so a volatile function
- * inside an InitPlan or SubPlan still declines the guard.
+ * nodes (clauses.c) and does not follow PARAM_EXEC values back to their
+ * producing InitPlan or correlated PlannerParamItem.  Walk both so a volatile
+ * function inside an InitPlan (even behind a lazy CASE / LIMIT branch) or
+ * SubPlan still declines the guard while non-volatile InitPlans remain fast.
  */
 static bool
 subplan_volatile_walker(Node *node, void *context)
@@ -119,9 +122,12 @@ subplan_volatile_walker(Node *node, void *context)
 	{
 		SubPlan    *sp = (SubPlan *) node;
 
-		if (ctx->glob != NULL &&
-			sp->plan_id > 0 &&
-			sp->plan_id <= list_length(ctx->glob->subroots))
+		if (ctx->depth >= LAKEHOUSE_GUARD_MAX_DEPTH)
+			return true;		/* fail-safe: decline when uncertain */
+		if (ctx->glob == NULL ||
+			sp->plan_id <= 0 ||
+			sp->plan_id > list_length(ctx->glob->subroots))
+			return true;		/* fail-safe: unknown subplan */
 		{
 			PlannerInfo *sr = (PlannerInfo *) list_nth(ctx->glob->subroots,
 													   sp->plan_id - 1);
@@ -130,6 +136,56 @@ subplan_volatile_walker(Node *node, void *context)
 				return true;
 		}
 		return expression_tree_walker(node, subplan_volatile_walker, context);
+	}
+	if (IsA(node, Param))
+	{
+		Param	   *param = (Param *) node;
+		PlannerInfo *p;
+
+		if (param->paramkind != PARAM_EXEC)
+			return false;
+		if (ctx->depth >= LAKEHOUSE_GUARD_MAX_DEPTH)
+			return true;		/* fail-safe: decline when uncertain */
+
+		for (p = ctx->root; p != NULL; p = p->parent_root)
+		{
+			ListCell   *lc;
+
+			foreach(lc, p->init_plans)
+			{
+				SubPlan    *sp = (SubPlan *) lfirst(lc);
+
+				if (IsA(sp, SubPlan) &&
+					list_member_int(sp->setParam, param->paramid))
+				{
+					SubplanVolCtx next_ctx;
+
+					next_ctx.root = p;
+					next_ctx.glob = p->glob;
+					next_ctx.depth = ctx->depth + 1;
+					return subplan_volatile_walker((Node *) sp, &next_ctx);
+				}
+			}
+			foreach(lc, p->plan_params)
+			{
+				PlannerParamItem *pitem = (PlannerParamItem *) lfirst(lc);
+
+				if (pitem->paramId == param->paramid)
+				{
+					PlannerInfo *src = (p->parent_root != NULL) ? p->parent_root : p;
+					SubplanVolCtx next_ctx;
+
+					if (contain_volatile_functions(pitem->item))
+						return true;
+					next_ctx.root = src;
+					next_ctx.glob = src->glob;
+					next_ctx.depth = ctx->depth + 1;
+					return subplan_volatile_walker(pitem->item, &next_ctx);
+				}
+			}
+		}
+		/* Could not resolve PARAM_EXEC producer: decline conservatively. */
+		return true;
 	}
 	if (IsA(node, Query))
 		return query_tree_walker((Query *) node, subplan_volatile_walker,
@@ -151,8 +207,10 @@ subroot_has_volatile(PlannerInfo *subroot, int depth)
 		contain_volatile_functions((Node *) subroot->parse))
 		return true;
 
-	if (subroot->glob == NULL || subroot->glob->subroots == NIL)
-		return false;			/* no SubPlan exists in this statement */
+	if (subroot->glob == NULL ||
+		(subroot->glob->subroots == NIL && subroot->glob->paramExecTypes == NIL))
+		return false;			/* no SubPlan or PARAM_EXEC in this statement */
+	ctx.root = subroot;
 	ctx.glob = subroot->glob;
 	ctx.depth = depth;
 	if (subroot->parse != NULL &&
@@ -168,8 +226,8 @@ subroot_has_volatile(PlannerInfo *subroot, int depth)
 
 /*
  * Does one clause hold a volatile function, directly or inside a referenced
- * SubPlan?  expression_tree_walker has no RestrictInfo case, so the clause
- * is unwrapped first.
+ * SubPlan or PARAM_EXEC InitPlan?  expression_tree_walker has no RestrictInfo
+ * case, so the clause is unwrapped first.
  */
 static bool
 guard_clause_volatile(PlannerInfo *root, Node *clause)
@@ -182,9 +240,15 @@ guard_clause_volatile(PlannerInfo *root, Node *clause)
 		clause = (Node *) ((RestrictInfo *) clause)->clause;
 	if (contain_volatile_functions(clause))
 		return true;
-	/* Only a query with SubPlans can hide volatility inside one. */
-	if (root->glob == NULL || root->glob->subroots == NIL)
+
+	/*
+	 * Only a query with SubPlans or PARAM_EXEC can hide volatility behind
+	 * one.
+	 */
+	if (root->glob == NULL ||
+		(root->glob->subroots == NIL && root->glob->paramExecTypes == NIL))
 		return false;
+	ctx.root = root;
 	ctx.glob = root->glob;
 	ctx.depth = 0;
 	return subplan_volatile_walker(clause, &ctx);
@@ -368,20 +432,22 @@ guard_append_children(PlannerInfo *root, Index parent_relid)
 static GuardRelSummary *guard_base(PlannerInfo *root, Index relid, int depth);
 
 /*
- * Fold a child summary into its parent's.  `behind_subquery` says the child
- * sits inside a subquery of this planner level: only then does a bare
- * lakehouse relation contribute the underlying row estimate, because a bare
- * input of the join keeps the original threshold on its estimated rows.
+ * Fold a child summary into its parent's.  `behind_child` is true whenever
+ * `c` sits behind a subquery or an append parent rather than acting as a
+ * direct bare join input: a child bare lakehouse scan contributes its
+ * underlying table size (`Max(rows, tuples)`) to `inner_lh_rows`, while a
+ * direct bare scan at the join keeps the original Rule 2 threshold on its
+ * estimated rows alone.
  */
 static void
-guard_merge(GuardRelSummary *s, GuardRelSummary *c, bool behind_subquery)
+guard_merge(GuardRelSummary *s, GuardRelSummary *c, bool behind_child)
 {
 	if (c == NULL)
 		return;
 	s->lh |= c->lh;
 	s->walk |= c->walk;
 	s->truncated |= c->truncated;
-	if (behind_subquery && c->bare_lh)
+	if (behind_child && c->bare_lh)
 	{
 		double		r = Max(c->rel->rows, c->rel->tuples);
 
@@ -427,6 +493,8 @@ guard_base(PlannerInfo *root, Index relid, int depth)
 		return NULL;
 
 	s = rc->base[relid];
+	if (s != NULL)
+		Assert(s->rel == rel);
 	if (depth > LAKEHOUSE_GUARD_MAX_DEPTH)
 	{
 		if (s == NULL)
@@ -468,9 +536,12 @@ guard_base(PlannerInfo *root, Index relid, int depth)
 			root->placeholder_list != NIL)
 			s->walk = true;		/* restrictions or translated target exprs */
 		if (rte != NULL &&
-			(rte->rtekind == RTE_FUNCTION ||
+			(rte->tablesample != NULL ||
+			 rte->securityQuals != NIL ||
+			 rte->rtekind == RTE_FUNCTION ||
 			 rte->rtekind == RTE_VALUES ||
-			 rte->rtekind == RTE_TABLEFUNC))
+			 rte->rtekind == RTE_TABLEFUNC ||
+			 rte->rtekind == RTE_CTE))
 			s->walk = true;
 		if (rte != NULL && rte->inh)
 		{
@@ -478,7 +549,7 @@ guard_base(PlannerInfo *root, Index relid, int depth)
 
 			foreach(lc, children)
 				guard_merge(s, guard_base(root, lfirst_int(lc),
-										  depth + 1), false);
+										  depth + 1), true);
 			list_free(children);
 		}
 		if (rte != NULL && rte->rtekind == RTE_SUBQUERY && rel->subroot != NULL)
@@ -553,12 +624,66 @@ guard_base_volatile(PlannerInfo *root, Index relid, int depth)
 		found = true;
 	if (!found && rte != NULL)
 	{
-		if (rte->rtekind == RTE_FUNCTION)
-			found = guard_clause_volatile(root, (Node *) rte->functions);
-		else if (rte->rtekind == RTE_VALUES)
-			found = guard_clause_volatile(root, (Node *) rte->values_lists);
-		else if (rte->rtekind == RTE_TABLEFUNC)
-			found = guard_clause_volatile(root, (Node *) rte->tablefunc);
+		if (rte->tablesample != NULL &&
+			guard_clause_volatile(root, (Node *) rte->tablesample))
+			found = true;
+		if (!found && rte->securityQuals != NIL &&
+			guard_clauses_volatile(root, rte->securityQuals))
+			found = true;
+		if (!found)
+		{
+			if (rte->rtekind == RTE_FUNCTION)
+				found = guard_clause_volatile(root, (Node *) rte->functions);
+			else if (rte->rtekind == RTE_VALUES)
+				found = guard_clause_volatile(root, (Node *) rte->values_lists);
+			else if (rte->rtekind == RTE_TABLEFUNC)
+				found = guard_clause_volatile(root, (Node *) rte->tablefunc);
+			else if (rte->rtekind == RTE_CTE && !rte->self_reference)
+			{
+				PlannerInfo *cteroot = root;
+				Index		levels = rte->ctelevelsup;
+
+				while (levels > 0 && cteroot != NULL)
+				{
+					cteroot = cteroot->parent_root;
+					levels--;
+				}
+				if (cteroot == NULL || cteroot->parse == NULL)
+					found = true;
+				else
+				{
+					int			ndx = 0;
+					ListCell   *clc;
+
+					foreach(clc, cteroot->parse->cteList)
+					{
+						CommonTableExpr *cte = (CommonTableExpr *) lfirst(clc);
+
+						if (strcmp(cte->ctename, rte->ctename) == 0)
+							break;
+						ndx++;
+					}
+					if (clc == NULL || ndx >= list_length(cteroot->cte_plan_ids))
+						found = true;
+					else
+					{
+						int			plan_id = list_nth_int(cteroot->cte_plan_ids, ndx);
+
+						if (root->glob == NULL ||
+							plan_id <= 0 ||
+							plan_id > list_length(root->glob->subroots))
+							found = true;
+						else
+						{
+							PlannerInfo *sr = (PlannerInfo *)
+								list_nth(root->glob->subroots, plan_id - 1);
+
+							found = subroot_has_volatile(sr, depth + 1);
+						}
+					}
+				}
+			}
+		}
 	}
 	if (!found && rte != NULL && rte->inh)
 	{

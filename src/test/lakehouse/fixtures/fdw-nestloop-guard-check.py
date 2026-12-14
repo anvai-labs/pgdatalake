@@ -593,17 +593,38 @@ def exercise(db, directory):
             JOIN (VALUES (1),(2),(3)) v1(k) ON v1.k=a.k1
             JOIN (VALUES (1),(2),(3)) v2(k) ON v2.k=a.k1;
         """
-        geqo_off = sql(db, serial + "SET lakehouse.nestloop_guard = off; " + geqo_q)
         for seed in ("0.25", "0.5", "0.75"):
             pre = serial + ("SET geqo = on; SET geqo_threshold = 2; "
                             "SET geqo_effort = 5; SET join_collapse_limit = 8; "
                             "SET geqo_seed = %s; " % seed)
+            geqo_off = sql(db, pre + "SET lakehouse.nestloop_guard = off; " + geqo_q)
             got = sql(db, pre + "SET lakehouse.nestloop_guard = on; " + geqo_q)
             assert got == geqo_off, ("GEQO plan result must not depend on the guard", seed, got, geqo_off)
             plan = json.loads(sql(db, pre + "SET lakehouse.nestloop_guard = on; "
-                                    + "EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, FORMAT JSON) " + geqo_q))[0]["Plan"]
+                                    + ex_an + geqo_q))[0]["Plan"]
             assert nested_loops_rescanning(plan, "dim") == [], (
                 "under GEQO the guard must still protect the remote dimension", seed, plan)
+
+            # Paired GEQO control on sub_q: off rescans dim 25 times (75 Parquet
+            # GETs); on runs dim once (3 Parquet GETs) with identical 25|325 result.
+            n0 = len(calls)
+            sub_geqo_off = sql(db, pre + "SET lakehouse.nestloop_guard = off; " + sub_q)
+            gets_geqo_off = [p for (m, p) in calls[n0:] if m == "GET" and p.endswith(".parquet")]
+            plan_geqo_off = json.loads(sql(db, pre + "SET lakehouse.nestloop_guard = off; "
+                                           + ex_an + sub_q))[0]["Plan"]
+            assert min(node_loops(plan_geqo_off, "Foreign Scan", "dim")) == 25, (
+                "GEQO control must rescan dim with guard off", seed, plan_geqo_off)
+            assert len(gets_geqo_off) == 75, (seed, len(gets_geqo_off))
+
+            n0 = len(calls)
+            sub_geqo_on = sql(db, pre + "SET lakehouse.nestloop_guard = on; " + sub_q)
+            gets_geqo_on = [p for (m, p) in calls[n0:] if m == "GET" and p.endswith(".parquet")]
+            plan_geqo_on = json.loads(sql(db, pre + "SET lakehouse.nestloop_guard = on; "
+                                          + ex_an + sub_q))[0]["Plan"]
+            assert sub_geqo_on == sub_geqo_off == "25|325", (seed, sub_geqo_on, sub_geqo_off)
+            assert node_loops(plan_geqo_on, "Foreign Scan", "dim") == [1], (
+                "under GEQO the guard must keep sub_q at one remote scan loop", seed, plan_geqo_on)
+            assert len(gets_geqo_on) == 3, (seed, len(gets_geqo_on))
 
         # 4q. Non-volatile outer join inside the inner tree: its joinrel carries
         #     an outer_join_rels bit with no simple_rel_array entry.  Skipping
@@ -646,6 +667,98 @@ def exercise(db, directory):
         assert outs["on"] == outs["off"], ("volatile RTE_VALUES inner must keep its evaluation count", outs)
         assert "Nested Loop Left Join" in plans["on"], (
             "volatile RTE_VALUES inner must keep the outer Nested Loop", plans["on"])
+
+        # 4s. Volatile TABLESAMPLE argument and REPEATABLE seed on a sampled
+        #     heap RTE_RELATION inner must decline the guard and keep both rows
+        #     and sequence call count.
+        sql(db, "CREATE TABLE nlg_samp AS SELECT g AS id FROM generate_series(1,5) g; ANALYZE nlg_samp;")
+        samp_arg = """
+            SELECT count(*), count(d.id), sum(d.id)
+            FROM (SELECT fa.dim_sk FROM fact_a fa JOIN fact_b fb USING(k1,k2,k3)
+                  JOIN dim x ON fa.dim_sk=x.score WHERE fa.k1<=5 OFFSET 0) o
+            LEFT JOIN nlg_samp d TABLESAMPLE BERNOULLI(
+                CASE WHEN nextval('nlg_guard_seq')=1 THEN 100 ELSE 0 END
+            ) ON o.dim_sk=d.id;
+        """
+        samp_rep = samp_arg.replace(
+            "BERNOULLI(\n                CASE WHEN nextval('nlg_guard_seq')=1 THEN 100 ELSE 0 END\n            )",
+            "SYSTEM(100) REPEATABLE(nextval('nlg_guard_seq'))")
+        for label, q, expect in (
+            ("TABLESAMPLE arg", samp_arg, "5|1|1\n5"),
+            ("TABLESAMPLE REPEATABLE", samp_rep, "5|5|15\n5"),
+        ):
+            outs = {}
+            for mode in ("off", "on"):
+                pre = serial + no_merge + "SET lakehouse.nestloop_guard = %s; " % mode
+                outs[mode] = sql(db, pre + "ALTER SEQUENCE nlg_guard_seq RESTART WITH 1; "
+                                 + q + "SELECT last_value FROM nlg_guard_seq;")
+            assert outs["off"] == expect, (label, outs["off"])
+            assert outs["on"] == outs["off"], (
+                "volatile TABLESAMPLE must keep its rows and evaluation count", label, outs)
+
+        # 4t. Volatile InitPlan referenced via PARAM_EXEC inside a lazy CASE
+        #     under LIMIT 1: guard must resolve PARAM_EXEC to its InitPlan and
+        #     decline so the sequence stays uncalled (is_called = f), while a
+        #     non-volatile InitPlan in the same position stays guarded.
+        vol_initplan = """
+            SELECT d.score
+            FROM (SELECT fa.dim_sk FROM fact_a fa JOIN fact_b fb USING(k1,k2,k3)
+                  WHERE fa.k1<=5 OFFSET 0) o
+            LEFT JOIN (SELECT score FROM dim WHERE score<5 ORDER BY score OFFSET 0) d
+              ON o.dim_sk=d.score
+             AND CASE WHEN d.score=4 THEN (SELECT nextval('nlg_guard_seq')) < 10 ELSE true END
+            LIMIT 1;
+        """
+        outs = {}
+        for mode in ("off", "on"):
+            pre = serial + no_merge + "SET lakehouse.nestloop_guard = %s; " % mode
+            outs[mode] = sql(db, pre + "ALTER SEQUENCE nlg_guard_seq RESTART WITH 1; "
+                             + vol_initplan + "SELECT last_value, is_called FROM nlg_guard_seq;")
+        assert outs["off"] == "1\n1|f", outs["off"]
+        assert outs["on"] == outs["off"], (
+            "volatile InitPlan behind PARAM_EXEC must remain unevaluated under LIMIT 1", outs)
+
+        nonvol_initplan = """
+            SELECT count(*), sum(d.score)
+            FROM (SELECT fa.dim_sk FROM fact_a fa JOIN fact_b fb USING(k1,k2,k3)
+                  WHERE fa.k1<=15 OFFSET 0) o
+            LEFT JOIN (SELECT score FROM dim WHERE score<5 ORDER BY score OFFSET 0) d
+              ON o.dim_sk=d.score
+             AND CASE WHEN d.score=4 THEN (SELECT min(k1) FROM fact_a) < 10 ELSE true END;
+        """
+        off, on = ab_plan(nonvol_initplan, no_merge)
+        assert node_loops(off, "Subquery Scan") == [15], off
+        assert node_loops(on, "Subquery Scan") == [1], (
+            "non-volatile InitPlan behind PARAM_EXEC must remain guarded", on)
+        assert not any(n["Node Type"] == "Nested Loop" for n in plan_nodes(on)), (
+            "non-volatile InitPlan behind PARAM_EXEC must remain guarded", on)
+        assert sql(db, serial + no_merge + "SET lakehouse.nestloop_guard = on; " + nonvol_initplan) == \
+            sql(db, serial + no_merge + "SET lakehouse.nestloop_guard = off; " + nonvol_initplan)
+
+        # 4u. Append threshold consistency: equivalent filter placements on a
+        #     flattened UNION ALL over the 500-row remote dimension both clear
+        #     PGS_NESTLOOP_ANY (Hash Left Join, no Materialize loop).
+        union_sel_on = """
+            SELECT count(*), sum(d.score)
+            FROM (SELECT fa.dim_sk FROM fact_a fa JOIN fact_b fb USING(k1,k2,k3)
+                  WHERE fa.k1<=5 OFFSET 0) o
+            LEFT JOIN (SELECT score FROM dim UNION ALL SELECT score FROM dim) d
+              ON o.dim_sk=d.score AND d.score<5;
+        """
+        union_sel_where = """
+            SELECT count(*), sum(d.score)
+            FROM (SELECT fa.dim_sk FROM fact_a fa JOIN fact_b fb USING(k1,k2,k3)
+                  WHERE fa.k1<=5 OFFSET 0) o
+            LEFT JOIN (SELECT score FROM dim WHERE score<5
+                       UNION ALL SELECT score FROM dim WHERE score<5) d
+              ON o.dim_sk=d.score;
+        """
+        for label, q in (("selective ON", union_sel_on), ("selective WHERE", union_sel_where)):
+            _, on = ab_plan(q, no_merge)
+            assert not any(n["Node Type"] == "Nested Loop" for n in plan_nodes(on)), (
+                "flattened append over >100-row remote member must use Hash Join", label, on)
+            assert any(n["Node Type"] == "Hash Join" for n in plan_nodes(on)), (label, on)
+            assert sql(db, serial + no_merge + "SET lakehouse.nestloop_guard = on; " + q) == "9|20", label
 
         # 5. Fork managed table face + no-extension DB hook safety.
         managed_checked = False
