@@ -29,6 +29,7 @@
  */
 #include "postgres.h"
 
+#include "access/htup_details.h"
 #include "access/parallel.h"
 #include "access/stratnum.h"
 #include "access/table.h"
@@ -47,6 +48,7 @@
 #include "utils/lsyscache.h"
 #include "utils/pg_locale.h"
 #include "utils/rel.h"
+#include "utils/syscache.h"
 #include "utils/typcache.h"
 #include "varatt.h"
 
@@ -766,8 +768,6 @@ cte_pred_is_safe_func(Oid funcid, List *args)
 		case F_OCTET_LENGTH_TEXT:
 		case F_OCTET_LENGTH_BPCHAR:
 		case F_OCTET_LENGTH_BYTEA:
-		case F_BIT_LENGTH_TEXT:
-		case F_BIT_LENGTH_BYTEA:
 		case F_MD5_TEXT:
 		case F_REVERSE_TEXT:
 		case F_REVERSE_BYTEA:
@@ -1194,6 +1194,163 @@ cte_pred_sortgroup_list_safe(List *sglist, List *tlist)
 	return true;
 }
 
+/*
+ * Is converting a set-operation branch column from `(src_type, src_typmod)`
+ * to `(dst_type, dst_typmod)` provably total (cannot raise overflow/range/
+ * length errors such as date '500000-01-01' -> timestamp SQLSTATE 22008)?
+ */
+static bool
+cte_pred_is_total_widening(Oid src_type, int32 src_typmod,
+						   Oid dst_type, int32 dst_typmod)
+{
+	if (src_type == dst_type)
+		return dst_typmod < 0 || dst_typmod == src_typmod;
+
+	switch (src_type)
+	{
+		case INT2OID:
+			return dst_type == INT4OID || dst_type == INT8OID ||
+				dst_type == FLOAT4OID || dst_type == FLOAT8OID ||
+				(dst_type == NUMERICOID && dst_typmod < 0);
+		case INT4OID:
+			return dst_type == INT8OID ||
+				dst_type == FLOAT4OID || dst_type == FLOAT8OID ||
+				(dst_type == NUMERICOID && dst_typmod < 0);
+		case INT8OID:
+			return dst_type == FLOAT4OID || dst_type == FLOAT8OID ||
+				(dst_type == NUMERICOID && dst_typmod < 0);
+		case FLOAT4OID:
+			return dst_type == FLOAT8OID;
+		case BPCHAROID:
+		case NAMEOID:
+			return dst_type == TEXTOID ||
+				(dst_type == VARCHAROID && dst_typmod < 0);
+		case VARCHAROID:
+			return dst_type == TEXTOID;
+		case TEXTOID:
+			return dst_type == VARCHAROID && dst_typmod < 0;
+		default:
+			return false;
+	}
+}
+
+/*
+ * Verify every column of a SetOperationStmt branch converts to the setop's
+ * result `(colTypes, colTypmods)` via a total lossless widening (or identity).
+ * PostgreSQL supplies cross-type branch coercions during planning, so raw
+ * branch targetlists do not show a FuncExpr for e.g. `date -> timestamp`.
+ */
+static bool
+cte_pred_setop_branch_types_safe(Query *q, Node *branch,
+								 List *colTypes, List *colTypmods, int depth)
+{
+	if (q == NULL || branch == NULL || depth > 16)
+		return false;
+
+	if (IsA(branch, SetOperationStmt))
+	{
+		SetOperationStmt *sub = (SetOperationStmt *) branch;
+		ListCell   *stc,
+				   *stmc,
+				   *dtc,
+				   *dtmc;
+
+		if (list_length(sub->colTypes) != list_length(colTypes) ||
+			list_length(sub->colTypmods) != list_length(colTypmods))
+			return false;
+		forfour(stc, sub->colTypes, stmc, sub->colTypmods,
+				dtc, colTypes, dtmc, colTypmods)
+		{
+			if (!cte_pred_is_total_widening(lfirst_oid(stc), lfirst_int(stmc),
+											lfirst_oid(dtc), lfirst_int(dtmc)))
+				return false;
+		}
+		return true;
+	}
+
+	if (IsA(branch, RangeTblRef))
+	{
+		RangeTblRef *rtr = (RangeTblRef *) branch;
+		RangeTblEntry *rte;
+		ListCell   *lc;
+		ListCell   *dtc = list_head(colTypes);
+		ListCell   *dtmc = list_head(colTypmods);
+
+		if (rtr->rtindex <= 0 || rtr->rtindex > list_length(q->rtable))
+			return false;
+		rte = rt_fetch(rtr->rtindex, q->rtable);
+		if (rte->rtekind != RTE_SUBQUERY || rte->subquery == NULL)
+			return false;
+		foreach(lc, rte->subquery->targetList)
+		{
+			TargetEntry *tle = lfirst_node(TargetEntry, lc);
+
+			if (tle->resjunk)
+				continue;
+			if (dtc == NULL || dtmc == NULL)
+				return false;
+			if (!cte_pred_is_total_widening(exprType((Node *) tle->expr),
+											exprTypmod((Node *) tle->expr),
+											lfirst_oid(dtc),
+											lfirst_int(dtmc)))
+				return false;
+			dtc = lnext(colTypes, dtc);
+			dtmc = lnext(colTypmods, dtmc);
+		}
+		return dtc == NULL && dtmc == NULL;
+	}
+
+	return false;
+}
+
+/*
+ * Detect any function call in `parse` that omits defaulted arguments (via
+ * positional or named notation).  PostgreSQL expands DEFAULT arguments later
+ * during expression preprocessing, so an omitted default on a STABLE function
+ * can hide a volatile expression (or throwing call) invisible in the raw tree.
+ */
+static bool
+cte_pred_has_omitted_defaults_walker(Node *node, void *context)
+{
+	if (node == NULL)
+		return false;
+	if (IsA(node, FuncExpr))
+	{
+		FuncExpr   *fn = (FuncExpr *) node;
+		HeapTuple	tp;
+		bool		omitted;
+
+		tp = SearchSysCache1(PROCOID, ObjectIdGetDatum(fn->funcid));
+		if (!HeapTupleIsValid(tp))
+			return true;		/* fail-safe */
+		{
+			Form_pg_proc procform = (Form_pg_proc) GETSTRUCT(tp);
+
+			omitted = (procform->pronargdefaults > 0 &&
+					   list_length(fn->args) < procform->pronargs);
+		}
+		ReleaseSysCache(tp);
+		if (omitted)
+			return true;
+		return expression_tree_walker(node, cte_pred_has_omitted_defaults_walker,
+									  context);
+	}
+	if (IsA(node, Query))
+		return query_tree_walker((Query *) node,
+								 cte_pred_has_omitted_defaults_walker,
+								 context, 0);
+	if (IsA(node, SubLink))
+	{
+		SubLink    *sl = (SubLink *) node;
+
+		if (cte_pred_has_omitted_defaults_walker(sl->testexpr, context))
+			return true;
+		return cte_pred_has_omitted_defaults_walker(sl->subselect, context);
+	}
+	return expression_tree_walker(node, cte_pred_has_omitted_defaults_walker,
+								  context);
+}
+
 static bool
 cte_pred_body_unsafe_walker(Node *node, void *context)
 {
@@ -1364,11 +1521,26 @@ cte_pred_body_unsafe_walker(Node *node, void *context)
 				SetOperationStmt *setop = (SetOperationStmt *) node;
 
 				/*
-				 * Non-ALL UNION/INTERSECT/EXCEPT implicitly compares every
-				 * output column; require safe scalar types and resolved
-				 * collations on all output columns.
+				 * Validate implicit cross-type branch coercions (e.g. `date
+				 * -> timestamp` can raise 22008 on dates past 294276).
 				 */
-				if (!setop->all)
+				if (!cte_pred_setop_branch_types_safe((Query *) context,
+													  setop->larg,
+													  setop->colTypes,
+													  setop->colTypmods, 0) ||
+					!cte_pred_setop_branch_types_safe((Query *) context,
+													  setop->rarg,
+													  setop->colTypes,
+													  setop->colTypmods, 0))
+					return true;
+
+				/*
+				 * Every set operation except UNION ALL (including INTERSECT
+				 * ALL and EXCEPT ALL) implicitly compares every output
+				 * column; require safe scalar types and resolved collations.
+				 */
+				if (!(setop->op == SETOP_UNION && setop->all) ||
+					setop->groupClauses != NIL)
 				{
 					ListCell   *tc,
 							   *cc;
@@ -1479,9 +1651,12 @@ lakehouse_cte_pred_pushdown_apply(Query *parse, LakehouseCtePredScope in_scope)
 	/*
 	 * Restricting the rows emitted by a CTE changes which rows reach volatile
 	 * predicates or expressions in the containing consumer query: decline if
-	 * the containing query itself contains any volatile function.
+	 * the containing query itself contains any volatile function or any
+	 * function call omitting defaulted arguments (which expand later and can
+	 * hide volatile expressions).
 	 */
-	if (contain_volatile_functions((Node *) parse))
+	if (contain_volatile_functions((Node *) parse) ||
+		cte_pred_has_omitted_defaults_walker((Node *) parse, NULL))
 		return false;
 
 	cte_pred_flatten_and(parse->jointree->quals, &flat_quals);

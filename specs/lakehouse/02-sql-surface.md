@@ -340,12 +340,15 @@ lossless widening casts, non-throwing text/numeric helpers, bounded
 `numeric(p,s)` arithmetic/rounding (`ceil`/`floor`) or bounded-operand
 zero-guarded `CASE x WHEN 0 ... ELSE a / x END` division, 1-D scalar
 `ArrayExpr`, `EXISTS` sublinks, safe scalar sort/group/distinct/window/setop
-keys with resolved collations, and safe integer/bounded-numeric aggregates and
-window functions — `sum(int4)` accumulates in `int8`, overflowing only beyond
-~4.3×10⁹ near-`INT4_MAX` rows in one group — while excluding volatile
-consumers, nested row locks, scalar sublinks, data-dependent `LIKE` patterns,
+keys with resolved collations (including `INTERSECT ALL` and `EXCEPT ALL`),
+total lossless set-operation branch coercions, and safe integer/bounded-numeric
+aggregates and window functions — `sum(int4)` accumulates in `int8`,
+overflowing only beyond ~4.3×10⁹ near-`INT4_MAX` rows in one group — while
+excluding volatile consumers or calls omitting defaulted arguments, nested row
+locks, scalar sublinks, data-dependent `LIKE` patterns,
 nondeterministic-collation `ILIKE`, unresolved collations, composite
-sort/group/distinct keys, unbounded numeric quotients or rounding,
+sort/group/distinct/setop keys, non-total set-operation coercions (such as
+`date` to `timestamp`), unbounded numeric quotients or rounding, `bit_length`,
 multidimensional array construction, fixed-width integer/float overflow,
 unguarded division, domain-restricted math/string functions,
 narrowing/domain/I-O casts, `TABLESAMPLE`, SRFs, negative `LIMIT`/frame

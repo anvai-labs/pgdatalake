@@ -562,6 +562,60 @@ def main():
                  "SELECT count(*) FROM c a, c b WHERE a.k = 1 AND b.k = 2;",
                  expect_push=True)
 
+        # Round-5 review pins: omitted volatile DEFAULT arg (positional +
+        # named), implicit UNION ALL date->timestamp conversion (22008),
+        # INTERSECT ALL / EXCEPT ALL on ROW(j) (42883), and bit_length decline.
+        sql(name, """
+            CREATE FUNCTION tick0() RETURNS boolean LANGUAGE plpgsql VOLATILE COST 0.0001
+                AS $$ BEGIN RETURN nextval('r3_counter') = 1; END $$;
+            CREATE FUNCTION via_default(n int, v boolean DEFAULT tick0()) RETURNS boolean
+                LANGUAGE plpgsql STABLE COST 0.0001 AS $$ BEGIN RETURN v; END $$;
+            CREATE TABLE r5_dates (k int, d date);
+            INSERT INTO r5_dates VALUES
+                (1, '2025-01-01'), (2, '2025-01-01'),
+                (3, '500000-01-01'), (3, '2025-01-01');
+            CREATE TABLE r5_items (k int, j json);
+            INSERT INTO r5_items VALUES (3, '1'), (3, '2');
+        """)
+        for label, call in (("positional omitted default", "via_default(a.k)"),
+                            ("named omitted default", "via_default(n => a.k)")):
+            for mode in ("off", "on"):
+                prefix = ("SET client_min_messages = debug1; "
+                          "SET lakehouse.cte_pivot = off; "
+                          "SET lakehouse.cte_predicate_pushdown = %s;\n" % mode)
+                out, err = psql_both(name, prefix + "ALTER SEQUENCE r3_counter RESTART;\n"
+                                     + f"WITH c AS (SELECT * FROM (SELECT k FROM vt) t)\n"
+                                     + f"SELECT count(*) FROM c a, c b WHERE {call} AND a.k = 1 AND b.k = 2;\n"
+                                     + "SELECT last_value FROM r3_counter;")
+                assert out == "0\n3", ("omitted volatile default must keep result and call count", label, mode, out)
+                if mode == "on":
+                    assert "cte-pred-pushdown: pushed" not in err, (label, err)
+
+        ab_error_check(name, "UNION ALL date->timestamp 22008",
+                       "WITH c AS (SELECT k, d AS z FROM r5_dates "
+                       "UNION ALL SELECT k, TIMESTAMP '2000-01-01' FROM r5_dates) "
+                       "SELECT count(*) FROM c a, c b WHERE a.k = 1 AND b.k = 2;",
+                       "date out of range for timestamp")
+        assert ab_check(name, "UNION ALL matching DATE positive",
+                        "WITH c AS (SELECT k, d AS z FROM r5_dates "
+                        "UNION ALL SELECT k, DATE '2000-01-01' FROM r5_dates) "
+                        "SELECT count(*) FROM c a, c b WHERE a.k = 1 AND b.k = 2;",
+                        expect_push=True) == "4"
+        for setop in ("INTERSECT ALL", "EXCEPT ALL"):
+            ab_error_check(name, f"{setop} ROW(j) 42883",
+                           f"WITH c AS (SELECT k, ROW(j) AS z FROM r5_items "
+                           f"{setop} SELECT k, ROW(j) FROM r5_items) "
+                           "SELECT count(*) FROM c a, c b WHERE a.k = 1 AND b.k = 2;",
+                           "could not identify a comparison function for type json")
+        ab_check(name, "bit_length(text) decline",
+                 "WITH c AS (SELECT k, bit_length(s) AS z FROM (SELECT k, s FROM r2_t) t) "
+                 "SELECT count(*) FROM c a, c b WHERE a.k = 1 AND b.k = 2;",
+                 expect_push=False)
+        ab_check(name, "bit_length(bytea) decline",
+                 "WITH c AS (SELECT k, bit_length(decode('0102', 'hex')) AS z FROM (SELECT k FROM r2_t) t) "
+                 "SELECT count(*) FROM c a, c b WHERE a.k = 1 AND b.k = 2;",
+                 expect_push=False)
+
         ab_check(name, "bounded numeric(10,2) CASE div positive",
                  "WITH c AS (SELECT k, CASE b WHEN 0 THEN 0 ELSE a / b END AS q "
                  "FROM (SELECT * FROM r2_bnd) t) "
