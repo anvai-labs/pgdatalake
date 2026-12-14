@@ -3961,8 +3961,10 @@ fn compact_visible_column(
     column: &ArrayRef,
     live: &[u32],
 ) -> Result<ArrayRef, StorageError> {
-    use arrow::array::{Array, AsArray, BooleanArray, Int32Array, Int64Array};
-    use arrow::datatypes::{DataType as DT, Int32Type, Int64Type};
+    use arrow::array::{
+        Array, AsArray, BooleanArray, Date32Array, Decimal128Array, Int32Array, Int64Array,
+    };
+    use arrow::datatypes::{DataType as DT, Date32Type, Decimal128Type, Int32Type, Int64Type};
 
     // Rebuild each array including its validity bits. Slices can still expose
     // ancestor buffers, and values at null positions can contain data too.
@@ -3985,6 +3987,26 @@ fn compact_visible_column(
             Arc::new(Int64Array::from_iter(
                 indices().map(|row| input.is_valid(row).then(|| input.value(row))),
             ))
+        }
+        (DT::Date32, DT::Date32) => {
+            let input = column.as_primitive::<Date32Type>();
+            Arc::new(Date32Array::from_iter(
+                indices().map(|row| input.is_valid(row).then(|| input.value(row))),
+            ))
+        }
+        (DT::Decimal128(precision, scale), physical) if field.data_type() == physical => {
+            let input = column.as_primitive::<Decimal128Type>();
+            // A precision tag alone does not guarantee that the values fit it.
+            // Validate only live, non-null values. Keep the amount as i128.
+            let output = Decimal128Array::from_iter(
+                indices().map(|row| input.is_valid(row).then(|| input.value(row))),
+            )
+            .with_precision_and_scale(*precision, *scale)
+            .map_err(|_| StorageError::Decode("invalid owned decimal type".into()))?;
+            output.validate_decimal_precision(*precision).map_err(|_| {
+                StorageError::Decode("visible decimal exceeds declared precision".into())
+            })?;
+            Arc::new(output)
         }
         (DT::Utf8, DT::Utf8) => {
             let input = column.as_string::<i32>();
@@ -4276,6 +4298,49 @@ fn format_uuid16(b: &[u8]) -> String {
 mod tests {
     use super::*;
 
+    #[test]
+    fn visible_date_decimal_keep_exact_values_and_erase_hidden_slots() {
+        use arrow::array::{Array, Date32Array, Decimal128Array};
+        use arrow::buffer::NullBuffer;
+
+        let mask = Some(NullBuffer::from(vec![true, false, true, true]));
+        let dates: ArrayRef = Arc::new(Date32Array::new(
+            vec![-1, 20198, 20431, 11016].into(),
+            mask.clone(),
+        ));
+        let amount: ArrayRef = Arc::new(
+            Decimal128Array::new(vec![-9_007_199_254_740_993, 777, 888, 123].into(), mask)
+                .with_precision_and_scale(20, 2)
+                .unwrap(),
+        );
+        for (column, ty) in [
+            (dates.clone(), DataType::Date32),
+            (amount.clone(), DataType::Decimal128(20, 2)),
+        ] {
+            let field = Field::new("value", ty.clone(), true);
+            let output = compact_visible_column(&field, &column, &[0, 1, 3]).unwrap();
+            assert_eq!(output.data_type(), &ty);
+            assert_eq!(output.len(), 3);
+            assert_eq!(output.null_count(), 1);
+            assert!(output.is_null(1));
+            if ty == DataType::Date32 {
+                let dates = output.as_any().downcast_ref::<Date32Array>().unwrap();
+                assert_eq!(dates.values().as_ref(), &[-1, 0, 11016]);
+            } else {
+                let amounts = output.as_any().downcast_ref::<Decimal128Array>().unwrap();
+                assert_eq!(amounts.values().as_ref(), &[-9_007_199_254_740_993, 0, 123]);
+            }
+        }
+        for (col, ty) in [
+            (&dates, DataType::Int32),
+            (&amount, DataType::Decimal128(20, 1)),
+            (&amount, DataType::Decimal128(21, 2)),
+        ] {
+            let field = Field::new("value", ty, true);
+            assert!(compact_visible_column(&field, col, &[0]).is_err());
+        }
+    }
+
     /// Pins the bytea-hex text form shared by the per-row, batch, and delta
     /// render paths: `\x` prefix + two lowercase hex digits per byte
     /// (byteaout hex-mode compatible). All three consumers MUST agree —
@@ -4293,6 +4358,75 @@ mod tests {
     use arrow::datatypes::{DataType, Field, Schema as ArrowSchema};
     use arrow::record_batch::RecordBatch;
     use std::sync::Arc;
+
+    #[test]
+    fn visible_decimal_checks_only_surviving_amounts() {
+        use arrow::array::Decimal128Array;
+        let values: ArrayRef = Arc::new(
+            Decimal128Array::from(vec![999, -999, -1000, 1000])
+                .with_precision_and_scale(3, 2)
+                .unwrap(),
+        );
+        let field = Field::new("price", DataType::Decimal128(3, 2), false);
+        assert_eq!(
+            compact_visible_column(&field, &values, &[0, 1])
+                .unwrap()
+                .len(),
+            2
+        );
+        for i in [2, 3] {
+            assert!(compact_visible_column(&field, &values, &[i]).is_err());
+        }
+    }
+
+    #[test]
+    fn visible_date_decimal_parquet_respects_projection_and_positions() {
+        use arrow::array::{Date32Array, Decimal128Array};
+        let dir = tempfile::tempdir().unwrap();
+        let date = Date32Array::from(vec![Some(-1), Some(11), None, Some(0)]);
+        let price = Decimal128Array::from(vec![Some(-100), Some(222), Some(333), None])
+            .with_precision_and_scale(7, 2)
+            .unwrap();
+        let source = RecordBatch::try_from_iter([
+            ("sold", Arc::new(date) as ArrayRef),
+            ("amount", Arc::new(price) as ArrayRef),
+        ])
+        .unwrap();
+        let file = std::fs::File::create(dir.path().join("sales.parquet")).unwrap();
+        let mut writer = parquet::arrow::ArrowWriter::try_new(file, source.schema(), None).unwrap();
+        writer.write(&source).unwrap();
+        writer.close().unwrap();
+        let io = evolution_io(dir.path());
+        let mut deletes = RowDeletes::default();
+        deletes.positions.insert(1);
+        let mut rows = ParquetRows::open_with_deletes(
+            &io,
+            "sales.parquet",
+            &["amount", "sold"],
+            deletes,
+            None,
+        )
+        .unwrap();
+        let schema = Arc::new(source.schema().project(&[1, 0]).unwrap());
+        let visible = rows.next_visible_batch(&schema).unwrap().unwrap();
+        assert_eq!(visible.num_rows(), 3);
+        let price = visible
+            .column(0)
+            .as_any()
+            .downcast_ref::<Decimal128Array>()
+            .unwrap();
+        assert_eq!(
+            price.iter().collect::<Vec<_>>(),
+            [Some(-100), Some(333), None]
+        );
+        let date = visible
+            .column(1)
+            .as_any()
+            .downcast_ref::<Date32Array>()
+            .unwrap();
+        assert_eq!(date.iter().collect::<Vec<_>>(), [Some(-1), None, Some(0)]);
+        assert!(rows.next_visible_batch(&schema).unwrap().is_none());
+    }
 
     #[test]
     fn visible_batches_compact_shared_delete_mask() {
@@ -5840,13 +5974,13 @@ mod tests {
         let io = evolution_io(dir.path());
         let schema = Arc::new(ArrowSchema::new(vec![
             Field::new("id", DataType::Int64, true),
-            Field::new("d", DataType::Decimal128(10, 2), true),
+            Field::new("d", DataType::Float64, true),
         ]));
         let columns = BTreeMap::from([(
             "d".to_owned(),
             SchemaColumn {
                 id: 3,
-                absent: Some(Absence::Null(DataType::Decimal128(10, 2))),
+                absent: Some(Absence::Null(DataType::Float64)),
             },
         )]);
         let mut rows = ParquetRows::open_with_field_ids(

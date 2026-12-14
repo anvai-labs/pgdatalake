@@ -107,6 +107,15 @@ fn fixture_objects(first_score_id: Option<i32>) -> BTreeMap<&'static str, Vec<u8
             Arc::new(Int64Array::from(vec![20, 21, 22])),
         ),
     ]);
+    with_label_delete(first, later, "long", "long")
+}
+
+fn with_label_delete(
+    first: Vec<u8>,
+    later: Vec<u8>,
+    score_type: &str,
+    prefix_type: &str,
+) -> BTreeMap<&'static str, Vec<u8>> {
     let delete = parquet(vec![(
         "older_label",
         Some(11),
@@ -176,9 +185,9 @@ fn fixture_objects(first_score_id: Option<i32>) -> BTreeMap<&'static str, Vec<u8
     let metadata = json!({
         "format-version": 2, "table-uuid": UUID, "location": ROOT,
         "schemas": [{"type": "struct", "schema-id": 0, "fields": [
-            {"id": 7, "name": "score", "type": "long", "required": false},
+            {"id": 7, "name": "score", "type": score_type, "required": false},
             {"id": 11, "name": "label", "type": "string", "required": false},
-            {"id": 17, "name": "prefix", "type": "long", "required": false}
+            {"id": 17, "name": "prefix", "type": prefix_type, "required": false}
         ]}],
         "current-schema-id": 0, "current-snapshot-id": PIN,
         "snapshots": [{"snapshot-id": PIN, "schema-id": 0, "timestamp-ms": 1,
@@ -1876,6 +1885,77 @@ fn scoped_parquet_profile_rejects_unsupported_live_content_before_file_reads() {
             .iter()
             .all(|r| !matches!(r.name, FIRST | LATER | DELETE)));
     }
+}
+
+#[test]
+fn owned_visible_stream_retains_projected_date_decimal_after_deletes() {
+    use arrow::array::{Date32Array, Decimal128Array};
+    let sales = parquet(vec![
+        (
+            "sold",
+            Some(17),
+            Arc::new(Date32Array::from(vec![Some(1), Some(-1), None])),
+        ),
+        (
+            "old_label",
+            Some(11),
+            Arc::new(StringArray::from(vec!["erase", "keep", "keep"])),
+        ),
+        (
+            "price",
+            Some(7),
+            Arc::new(
+                Decimal128Array::from(vec![Some(888), None, Some(-9_007_199_254_740_993)])
+                    .with_precision_and_scale(20, 2)
+                    .unwrap(),
+            ),
+        ),
+    ]);
+    let fixture = SignedFixture::new(
+        with_label_delete(sales.clone(), sales, "decimal(20,2)", "date"),
+        ProviderResponse::Available,
+    );
+    let open = |bytes| {
+        fixture
+            .plan(None)
+            .into_visible_stream(
+                &[7, 17, 7],
+                1,
+                bytes,
+                ReadCancellation::default(),
+                ReadWindowGrowth::Off,
+            )
+            .unwrap()
+    };
+    let mut stream = open(BYTE_BUDGET);
+    let first = stream.next_batch().unwrap().unwrap();
+    let view = first.record_batch();
+    assert_eq!(view.num_rows(), 2);
+    let price = view.column(0).clone();
+    assert!(Arc::ptr_eq(&price, view.column(2)));
+    let day = view.column(1).clone();
+    let cost = stream.stats().retained_bytes;
+    assert!(cost >= 2 * (16 + 4));
+    drop(first);
+    assert_eq!(stream.stats().retained_batches, 1);
+    drop(price);
+    assert_eq!(stream.stats().retained_bytes, cost);
+    let days = day.as_any().downcast_ref::<Date32Array>().unwrap();
+    assert_eq!(days.iter().collect::<Vec<_>>(), [Some(-1), None]);
+    drop(day);
+    assert_eq!(stream.stats().retained_bytes, 0);
+    let next = stream.next_batch().unwrap().unwrap();
+    let price = next.record_batch().column(0).clone();
+    drop(next);
+    drop(stream);
+    let amounts = price.as_any().downcast_ref::<Decimal128Array>().unwrap();
+    assert_eq!(
+        amounts.iter().collect::<Vec<_>>(),
+        [Some(888), None, Some(-9_007_199_254_740_993)]
+    );
+    let mut too_small = open(cost - 1);
+    assert!(too_small.next_batch().is_err());
+    assert_eq!(too_small.stats().retained_batches, 0);
 }
 
 #[test]

@@ -585,6 +585,13 @@ pub(crate) fn transport_schema(
             IcebergType::Int => DataType::Int32,
             IcebergType::Long => DataType::Int64,
             IcebergType::String => DataType::Utf8,
+            IcebergType::Date => DataType::Date32,
+            // Validate the original u32 values before narrowing either one.
+            IcebergType::Decimal { precision, scale }
+                if (1..=38).contains(&precision) && scale <= precision =>
+            {
+                DataType::Decimal128(precision as u8, scale as i8)
+            }
             _ => {
                 return Err(VisibleReadError::Unsupported(format!(
                     "unsupported owned transport type for field ID {id}"
@@ -599,6 +606,56 @@ pub(crate) fn transport_schema(
         );
     }
     Ok(Arc::new(Schema::new(fields)))
+}
+
+#[cfg(test)]
+mod transport_tests {
+    use super::*;
+    use serde_json::json;
+
+    fn schema(decimal: &str) -> IcebergSchema {
+        serde_json::from_value(json!({
+            "type":"struct", "schema-id": 3, "fields":[
+                {"id":7, "name":"amount", "type":decimal, "required":false},
+                {"id":19, "name":"sold", "type":"date", "required":true}
+            ]
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn visible_date_decimal_follow_snapshot_field_ids_and_projected_order() {
+        let fields = transport_schema(&schema("decimal(38, 9)"), &[19, 7]).unwrap();
+        assert_eq!(fields.field(0).data_type(), &DataType::Date32);
+        assert!(!fields.field(0).is_nullable());
+        assert_eq!(fields.field(1).data_type(), &DataType::Decimal128(38, 9));
+        assert!(fields.field(1).is_nullable());
+        assert_eq!(fields.field(1).metadata()["PARQUET:field_id"], "7");
+        for (text, p, s) in [("decimal(1,0)", 1, 0), ("decimal(38,38)", 38, 38)] {
+            let sch = transport_schema(&schema(text), &[7]).unwrap();
+            assert_eq!(sch.field(0).data_type(), &DataType::Decimal128(p, s));
+        }
+    }
+
+    #[test]
+    fn visible_date_decimal_refuse_invalid_widths_before_decode() {
+        for text in [
+            "decimal(0,0)",
+            "decimal(2,3)",
+            "decimal(39,0)",
+            "decimal(257,256)",
+            "decimal(4294967295,0)",
+            "timestamp",
+        ] {
+            assert!(
+                matches!(
+                    transport_schema(&schema(text), &[7]),
+                    Err(VisibleReadError::Unsupported(_))
+                ),
+                "accepted {text}"
+            );
+        }
+    }
 }
 
 struct Scan {
