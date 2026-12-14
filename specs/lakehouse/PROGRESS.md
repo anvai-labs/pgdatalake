@@ -33,6 +33,10 @@ refused same-length replacement across owner loss in the Rust reader.
 [Stage A](modules/06e-lake-io-transition.md#generation-evidence) remains
 open for host evidence, races and profile qualification.
 
+2026-12-14 UTC · [Reader dependency check](modules/fixtures/lake-io-switch/reader-boundary.md)
+compiles the reduced module graph and tests native local attachments.
+The independent distribution and integrated host gates remain open.
+
 2026-12-14 UTC · [Transition order](modules/06e-lake-io-transition.md)
 and [local replacement and transport controls](modules/fixtures/lake-io-switch/README.md).
 Owner loss exposed a dependency on source immutability. The new profile

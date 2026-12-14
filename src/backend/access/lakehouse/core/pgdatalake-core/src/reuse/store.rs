@@ -316,10 +316,12 @@ fn evict_longest_unused(inner: &mut Inner) -> bool {
     }
 }
 
+/// Initial metadata store limit before host configuration.
+pub const PG_DATALAKE_REUSE_MAX_BYTES_DEFAULT: i32 = 64 * 1024 * 1024;
+
 /// The per-backend store. Its cap is `lakehouse.reuse_max_bytes`.
-static GLOBAL: LazyLock<Store> = LazyLock::new(|| {
-    Store::new(u64::try_from(crate::ffi::PG_DATALAKE_REUSE_MAX_BYTES_DEFAULT).unwrap_or(0))
-});
+static GLOBAL: LazyLock<Store> =
+    LazyLock::new(|| Store::new(u64::try_from(PG_DATALAKE_REUSE_MAX_BYTES_DEFAULT).unwrap_or(0)));
 
 pub(crate) fn global() -> &'static Store {
     &GLOBAL

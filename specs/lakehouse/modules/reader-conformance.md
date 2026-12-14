@@ -62,6 +62,36 @@ cargo test --locked --workspace
 maturin build --release --locked -m pgdatalake-python/Cargo.toml
 ```
 
+## Reader dependency check · 2026-12-14
+
+A second disposable workspace tests the direction of production imports.
+Use the same candidate as the combined build above. Start in the directory
+containing `candidate`. Only replace the crate root of this fresh extraction.
+Use a fresh target directory to avoid reusing a combined binary.
+Keep the tests as external consumers so Cargo builds the library without
+its unit-test helpers, which use writers to construct fixtures.
+
+```sh
+python3 scripts/reader_conformance.py unpack candidate workspace reader-probe --sha256 "$PIN"
+cd reader-probe/src/backend/access/lakehouse/core
+export CARGO_TARGET_DIR="$(mktemp -d)"
+cp pgdatalake-core/tests/fixtures/reader-root.rs pgdatalake-core/src/lib.rs
+cargo test --locked --release --message-format=short -p pgdatalake-core --test run_input --test local_run
+```
+
+The probe omits the Rust FFI, SQL statistics, writer, publication worker,
+managed mutation and catalog session modules. A reverse import fails at
+compile time. On Linux it exercises the public assignment, wire and grant
+checks. The probe emits unused code and import warnings where adapter entry
+points have no callers. Keep warnings fatal for the actual workspace in
+Clippy. This temporary root has no distribution or compatibility promise.
+The catalog and storage modules still contain mutation helpers and the
+range module still contains instance IPC. A production Reader package
+needs a dedicated public surface, removal of host-only policy and clean
+standalone lints. Retire this probe when that build enforces the boundary.
+
+## Stock integration
+
 For the stock build install PostgreSQL 19 development headers and PGXS,
 the pinned Rust toolchain, cbindgen, Python and a C toolchain. Use an isolated
 PG installation for qualification.

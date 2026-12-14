@@ -3655,3 +3655,14 @@ fn dropped_key_without_history_is_unsupported_before_delete_io() {
     assert_eq!(err.0, PgDatalakeReadStatus::ReadUnsupported);
     assert!(err.1.contains("11"), "{err:?}");
 }
+
+#[test]
+fn vector_open_requires_an_admitted_puffin_task_before_io() {
+    let fixture = SignedFixture::ordinary();
+    let plan = fixture.plan(None);
+    let before = fixture.requests().len();
+    assert_ne!(plan.inventory().delete_tasks.len(), 0);
+    assert!(plan.open_delete_vector(0).is_err());
+    assert!(plan.open_delete_vector(usize::MAX).is_err());
+    assert_eq!(fixture.requests().len(), before);
+}

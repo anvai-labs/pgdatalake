@@ -1073,10 +1073,14 @@ pub(crate) fn plan_snapshot(
         crate::reuse::validate::read(&list_io, &list_key)?
     };
     if matches!(scope, SnapshotScope::Replacement)
-        && snapshot.summary.contains_key(crate::session::REWRITE_KEY)
+        && snapshot
+            .summary
+            .contains_key(crate::catalog::publication::REWRITE_KEY)
     {
         use crate::catalog::publication::{hex_digest, sha256};
-        if snapshot.summary.get(crate::session::REWRITE_LIST)
+        if snapshot
+            .summary
+            .get(crate::catalog::publication::REWRITE_LIST)
             != Some(&hex_digest(sha256(&list_bytes)))
         {
             return Err(StorageError::Conflict(

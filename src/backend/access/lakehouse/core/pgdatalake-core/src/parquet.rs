@@ -2496,7 +2496,7 @@ fn validate_iceberg_type(
             "field {name:?} is absent from the admitted Iceberg schema"
         ))
     })?;
-    let expected = crate::writer::arrow_type(logical).ok();
+    let expected = crate::physical_type::arrow_type(logical);
     if expected
         .as_ref()
         .is_some_and(|ty| compatible_arrow_type(ty, physical))

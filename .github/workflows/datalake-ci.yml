@@ -99,6 +99,17 @@ jobs:
           cd "$RUNNER_TEMP/io/src/backend/access/lakehouse/core"
           cargo test --locked --workspace --release
 
+          # A second disposable extraction tests the Reader dependency graph.
+          # Reuse the release dependencies after the combined workspace passes.
+          export CARGO_TARGET_DIR="$PWD/target"
+          # The probe has the same package identity. Force new library artifacts.
+          cargo clean --locked --offline --release -p pgdatalake-core
+          python3 "$tool" unpack "$RUNNER_TEMP/candidate" workspace "$RUNNER_TEMP/reader-probe" --sha256 "$pin"
+          cd "$RUNNER_TEMP/reader-probe/src/backend/access/lakehouse/core"
+          cp pgdatalake-core/tests/fixtures/reader-root.rs pgdatalake-core/src/lib.rs
+          cargo test --locked --offline --release --message-format=short \
+            -p pgdatalake-core --test run_input --test local_run
+
       - name: Install cargo-audit
         uses: taiki-e/install-action@v2
         with:

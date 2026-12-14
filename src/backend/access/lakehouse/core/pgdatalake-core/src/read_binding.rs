@@ -374,18 +374,29 @@ impl BoundSnapshotPlan {
         self.plan
     }
 
-    /// The caller obtains this inventory only through scoped exact-pin planning.
-    pub(crate) fn prepare_file_deletion(
+    pub(crate) fn inventory(&self) -> &ScanPlan {
+        &self.plan
+    }
+
+    /// A maintenance reader selects a task in this immutable plan. Keep
+    /// object keys, credentials and the storage handle behind the binding.
+    pub(crate) fn open_delete_vector(
         &self,
-        captured: &crate::managed_delete::CapturedFilePositions<'_>,
-        cancellation: &crate::storage::ReadCancellation,
-    ) -> Result<
-        crate::managed_delete::PreparedFileDeletion,
-        crate::published_reader::VisibleReadError,
-    > {
-        crate::managed_delete::prepare_from_plan(&self.plan, captured, cancellation, |uri| {
-            self.authority.open(uri, Some(&self.s3), Some(&self.root))
-        })
+        index: usize,
+    ) -> Result<crate::puffin::PuffinDvReader, StorageError> {
+        let file = self
+            .plan
+            .delete_tasks
+            .get(index)
+            .map(|task| &task.entry.data_file)
+            .filter(|file| file.file_format.eq_ignore_ascii_case("puffin"))
+            .ok_or_else(|| StorageError::Config("expected a planned Puffin delete".into()))?;
+        let descriptor = crate::scan::DeletionVectorDescriptor::read(file)?;
+        let (io, key) = self
+            .authority
+            .open(&file.file_path, Some(&self.s3), Some(&self.root))?;
+        // Maintenance still verifies the old vector's file size with HEAD.
+        crate::puffin::PuffinDvReader::open(io, key, descriptor.file_size, false)
     }
 
     pub(crate) fn prepare_visible(
@@ -1088,7 +1099,7 @@ impl ReadBinding {
         &self,
         namespace: &[&str],
         table: &str,
-        client: crate::session::S3ClientOptions,
+        client: crate::storage::S3ClientOptions,
         predicate: Option<&ScanPredicate>,
         selector: Option<&SnapshotSelector>,
         interrupt: Option<ReadInterruptProbe>,
@@ -1106,7 +1117,7 @@ impl ReadBinding {
         &self,
         namespace: &[&str],
         table: &str,
-        client: crate::session::S3ClientOptions,
+        client: crate::storage::S3ClientOptions,
         interrupt: Option<ReadInterruptProbe>,
     ) -> Result<BoundReadObservation, ReadError> {
         self.observe_with_interrupt(
@@ -1123,7 +1134,7 @@ impl ReadBinding {
         &self,
         namespace: &[&str],
         table: &str,
-        client: crate::session::S3ClientOptions,
+        client: crate::storage::S3ClientOptions,
         interrupt: Option<ReadInterrupt>,
         errors: BoundedReadErrors,
         retain_identity: bool,
@@ -1274,7 +1285,7 @@ mod tests {
             let Err(error) = binding.observe(
                 &["ns"],
                 "events",
-                crate::session::S3ClientOptions {
+                crate::storage::S3ClientOptions {
                     endpoint: Some(endpoint),
                     access_key_id: Some("fixture".into()),
                     secret_access_key: Some("fixture".into()),
@@ -1426,7 +1437,7 @@ mod tests {
             .observe(
                 &["ns"],
                 "events",
-                crate::session::S3ClientOptions {
+                crate::storage::S3ClientOptions {
                     endpoint: Some(endpoint),
                     access_key_id: Some("test-key".into()),
                     secret_access_key: Some("test-secret".into()),

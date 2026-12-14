@@ -116,6 +116,28 @@ for evidence, immutable metadata and deletes or equivalent proofs, and
 concurrent fill and cancellation trials in each adopting host. Keep the
 current SQL and package defaults until separately qualified.
 
+### In-tree dependency check
+
+**2026-12-14 · Stage B increment.** [Compile the reader graph](reader-conformance.md#reader-dependency-check--2026-12-14)
+from the second extraction of the same workspace candidate. Keep the
+combined library and public paths compatible. The probe uses the same
+source files with a smaller crate root to detect imports from omitted
+modules. It covers one prerequisite for B. It cannot select a production
+artifact, certify read-only access or qualify a host.
+
+| Shared definition or operation | Dependency direction |
+|---|---|
+| Physical type mapping | Parquet compatibility and missing columns use the same optional primitive mapping as emission. The writer owns unsupported-type errors. |
+| Direct S3 settings | Storage owns the option type. The catalog session re-exports the original name and owns the policy for merging catalog configuration. |
+| Snapshot rewrite keys | Catalog publication owns summary names read by scans and written by maintenance. |
+| Initial metadata capacity | The metadata store defines the initial value. The FFI re-exports the existing name for the C setting. |
+| Deletion vector | Managed maintenance decides eligibility, disjointness and replacement. The scoped plan opens only an admitted Puffin task by ordinal and keeps credentials and storage handles private. |
+
+[Local evidence](fixtures/lake-io-switch/reader-boundary.md) includes a
+freshly compiled native attachment. Next isolate host interruption, IPC
+and mutation-only functions still in the shared modules. Replace the
+temporary root with an independently linted Reader target before C.
+
 ### Deployment experiments
 
 Keep PG's private Linux owner and direct Rust handles for embedded clients.
