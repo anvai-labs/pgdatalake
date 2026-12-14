@@ -332,12 +332,18 @@ the per-column disjunction of strict built-in single-column top-level `WHERE`
 predicates shared across every reference (`P_1 OR ... OR P_k`; equalities on one
 column fold to `= ANY`), delegating
 pushdown legality through subqueries, `GROUP BY`, `UNION ALL`, `WINDOW`, and
-`LIMIT` to PostgreSQL's own `pull_up_subqueries` and `qual_is_pushdown_safe`.
+`LIMIT` to PostgreSQL's own `pull_up_subqueries` and `qual_is_pushdown_safe`,
+provided each pushed column also proves grouping/partition/`DISTINCT ON`
+equality preservation across every subquery level and set-operation arm (the
+column traces to a direct `Var` — or post-agg/post-window `Aggref`/`WindowFunc`
+— never a derived function such as `scale(numeric)`, `octet_length(bpchar)`,
+or `bpchar LIKE` over a grouping key, and any nondeterministic collation on a
+key agrees on equality with every pushed predicate's input collation).
 A CTE whose body or containing consumer query (including sibling and nested
 `WITH` CTE definitions, declining recursive sibling CTEs) contains any
-expression outside a strict positive non-throwing allowlist (total scalar B-tree comparisons with
-resolved collations, validated constant-pattern `LIKE` and
-deterministic-collation `ILIKE`, total non-throwing widening casts — note
+expression outside a strict positive non-throwing allowlist (total scalar
+B-tree comparisons with resolved collations, validated constant-pattern `LIKE`
+and deterministic-collation `ILIKE`, total non-throwing widening casts — note
 PostgreSQL integer-to-float widenings are total and round identically on both
 arms — non-throwing text/numeric helpers, bounded `numeric(p,s)`
 arithmetic/rounding (`ceil`/`floor`) or bounded-operand zero-guarded
@@ -347,9 +353,9 @@ scalar `ArrayExpr`, `EXISTS` sublinks, safe scalar
 sort/group/distinct/window/setop keys with resolved collations and standard
 `pg_catalog` B-tree operators (including `INTERSECT ALL` and `EXCEPT ALL`),
 total non-throwing set-operation branch coercions, and safe
-integer/bounded-numeric aggregates and window functions — `sum(int4)`
-accumulates in `int8`, overflowing only beyond ~4.3×10⁹ near-`INT4_MAX` rows
-in one group — while excluding inherited/partitioned producer scans (`ONLY`
+integer/bounded-numeric aggregates and unqualified window functions — without
+explicit `IGNORE NULLS`/`RESPECT NULLS`, and `sum(int4)` accumulates in `int8`,
+overflowing only beyond ~4.3×10⁹ near-`INT4_MAX` rows in one group — while excluding inherited/partitioned producer scans (`ONLY`
 stays eligible), volatile or throwing consumers, calls omitting defaulted
 arguments, domain `CHECK` coercions, polymorphic dynamic-cast functions
 (`to_json`, `JSON_ARRAY`), custom sort/equality operators (`ORDER BY ... USING`),

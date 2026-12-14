@@ -747,6 +747,61 @@ def main():
                         "WHERE a.k = 1 AND b.k = 2 AND aux.k = a.k;",
                         expect_push=True) == "1"
 
+        # Round-8 review pins: equality-preservation proof across UNION ALL
+        # collations (WindowAgg + DISTINCT ON, plus explicit consumer COLLATE),
+        # derived grouping outputs (scale(numeric), octet_length(bpchar),
+        # bpchar LIKE / NOT LIKE), and unsupported window IGNORE/RESPECT NULLS.
+        assert ab_check(name, "UNION ALL window sum across collations",
+                        "WITH c AS ("
+                        "  SELECT k, sum(v) OVER (PARTITION BY k) AS sv FROM icu_t "
+                        "  UNION ALL SELECT k COLLATE \"C\", v FROM icu_t WHERE false"
+                        ") SELECT a.sv, b.sv FROM c a, c b WHERE a.k = 'Ab' AND b.k = 'Xy';",
+                        expect_push=False) == "30|30"
+        assert ab_check(name, "UNION ALL window sum explicit consumer COLLATE C",
+                        "WITH c AS ("
+                        "  SELECT k, sum(v) OVER (PARTITION BY k) AS sv FROM icu_t "
+                        "  UNION ALL SELECT k, v FROM icu_t WHERE false"
+                        ") SELECT a.sv, b.sv FROM c a, c b "
+                        "WHERE a.k COLLATE \"C\" = 'Ab' AND b.k COLLATE \"C\" = 'Xy';",
+                        expect_push=False) == "30|30"
+        assert ab_check(name, "UNION ALL DISTINCT ON across collations",
+                        "WITH c AS ("
+                        "  (SELECT DISTINCT ON (k) k, v AS sv FROM icu_t ORDER BY k, v DESC) "
+                        "  UNION ALL SELECT k COLLATE \"C\", v FROM icu_t WHERE false"
+                        ") SELECT count(*) FROM c a, c b WHERE a.k = 'Ab' AND b.k = 'Xy';",
+                        expect_push=False) == "0"
+
+        assert ab_check(name, "GROUP BY numeric scale(k) derived output",
+                        "WITH c AS (SELECT scale(k) AS s, count(*) AS n FROM num_t GROUP BY k) "
+                        "SELECT sum(a.n), sum(b.n) FROM c a, c b WHERE a.s = 1 AND b.s = 1;",
+                        expect_push=False) == "6|6"
+        sql(name, "CREATE TABLE r8_bp (k bpchar); INSERT INTO r8_bp VALUES ('x'), ('x '), ('y');")
+        assert ab_check(name, "GROUP BY bpchar octet_length(k) derived output",
+                        "WITH c AS (SELECT octet_length(k) AS s, count(*) AS n FROM r8_bp GROUP BY k) "
+                        "SELECT sum(a.n), sum(b.n) FROM c a, c b WHERE a.s = 1 AND b.s = 1;",
+                        expect_push=False) == "6|6"
+        assert ab_check(name, "GROUP BY bpchar LIKE derived output",
+                        "WITH c AS (SELECT (k LIKE 'x') AS s, count(*) AS n FROM r8_bp GROUP BY k) "
+                        "SELECT sum(a.n), sum(b.n) FROM c a, c b WHERE a.s = true AND b.s = true;",
+                        expect_push=False) == "2|2"
+        assert ab_check(name, "GROUP BY bpchar NOT LIKE derived output",
+                        "WITH c AS (SELECT (k NOT LIKE 'x ') AS s, count(*) AS n FROM r8_bp GROUP BY k) "
+                        "SELECT sum(a.n), sum(b.n) FROM c a, c b WHERE a.s = true AND b.s = true;",
+                        expect_push=False) == "6|6"
+
+        sql(name, "CREATE TABLE r8_wsrc (k int, v int); INSERT INTO r8_wsrc VALUES (1, 2), (2, 3), (3, 4);")
+        for treat in ("IGNORE NULLS", "RESPECT NULLS"):
+            ab_error_check(name, f"row_number {treat} 0A000",
+                           f"WITH c AS (SELECT k, row_number() {treat} OVER (PARTITION BY k ORDER BY v) AS r "
+                           "FROM r8_wsrc) "
+                           "SELECT count(a.r) FROM c a, c b WHERE a.k = 6 AND b.k = 7;",
+                           "does not allow RESPECT/IGNORE NULLS", "0A000")
+        assert ab_check(name, "unqualified row_number positive",
+                        "WITH c AS (SELECT k, row_number() OVER (PARTITION BY k ORDER BY v) AS r "
+                        "FROM r8_wsrc) "
+                        "SELECT count(a.r) FROM c a, c b WHERE a.k = 1 AND b.k = 2;",
+                        expect_push=True) == "1"
+
         ab_check(name, "bounded numeric(10,2) CASE div positive",
                  "WITH c AS (SELECT k, CASE b WHEN 0 THEN 0 ELSE a / b END AS q "
                  "FROM (SELECT * FROM r2_bnd) t) "

@@ -1592,7 +1592,13 @@ cte_pred_body_unsafe_walker(Node *node, void *context)
 			{
 				WindowFunc *wfunc = (WindowFunc *) node;
 
-				if (!cte_pred_is_safe_window_func(wfunc->winfnoid, wfunc->args) ||
+				/*
+				 * Explicit IGNORE/RESPECT NULLS raises SQLSTATE 0A000 at
+				 * execution time on window functions that do not support null
+				 * treatment (nodeWindowAgg.c:3669).
+				 */
+				if (wfunc->ignore_nulls != NO_NULLTREATMENT ||
+					!cte_pred_is_safe_window_func(wfunc->winfnoid, wfunc->args) ||
 					!cte_pred_has_valid_collation(wfunc->args, wfunc->inputcollid))
 					return true;
 				return expression_tree_walker(node, cte_pred_body_unsafe_walker,
@@ -1788,6 +1794,237 @@ cte_pred_body_unsafe_walker(Node *node, void *context)
 	}
 }
 
+static bool cte_pred_col_preserves_eq(Query *q, AttrNumber attno,
+									  Oid pred_opno, Oid pred_collid,
+									  int depth);
+
+static bool
+cte_pred_setop_col_preserves_eq(Query *q, Node *branch, AttrNumber attno,
+								Oid pred_opno, Oid pred_collid, int depth)
+{
+	if (q == NULL || branch == NULL || depth > 16)
+		return false;
+	if (IsA(branch, SetOperationStmt))
+	{
+		SetOperationStmt *sub = (SetOperationStmt *) branch;
+
+		return cte_pred_setop_col_preserves_eq(q, sub->larg, attno,
+											   pred_opno, pred_collid,
+											   depth + 1) &&
+			cte_pred_setop_col_preserves_eq(q, sub->rarg, attno,
+											pred_opno, pred_collid,
+											depth + 1);
+	}
+	if (IsA(branch, RangeTblRef))
+	{
+		RangeTblRef *rtr = (RangeTblRef *) branch;
+		RangeTblEntry *rte;
+
+		if (rtr->rtindex <= 0 || rtr->rtindex > list_length(q->rtable))
+			return false;
+		rte = rt_fetch(rtr->rtindex, q->rtable);
+		if (rte->rtekind != RTE_SUBQUERY || rte->subquery == NULL)
+			return false;
+		return cte_pred_col_preserves_eq(rte->subquery, attno,
+										 pred_opno, pred_collid, depth + 1);
+	}
+	return false;
+}
+
+static bool
+cte_pred_sglist_collation_ok(List *sglist, List *tlist, Oid pred_collid)
+{
+	ListCell   *lc;
+
+	foreach(lc, sglist)
+	{
+		SortGroupClause *sgc = lfirst_node(SortGroupClause, lc);
+		TargetEntry *tle = get_sortgroupclause_tle(sgc, tlist);
+		Oid			typid;
+		Oid			collid;
+
+		if (tle == NULL)
+			return false;
+		typid = exprType((Node *) tle->expr);
+		if (!type_is_collatable(typid))
+			continue;
+		collid = exprCollation((Node *) tle->expr);
+		if (!OidIsValid(collid))
+			return false;
+		if (!pg_newlocale_from_collation(collid)->deterministic &&
+			!collations_agree_on_equality(collid, pred_collid))
+			return false;
+	}
+	return true;
+}
+
+/*
+ * Prove that pushing a predicate `(pred_opno, pred_collid)` on CTE output
+ * column `attno` preserves grouping, partitioning, and DISTINCT ON
+ * equivalence classes at every query level and set-operation branch of `q`:
+ *  - Every SetOperationStmt arm must satisfy the proof independently so a
+ *    nondeterministic collation in one UNION ALL arm is never split by a
+ *    finer collation from another arm or an explicit consumer COLLATE.
+ *  - On any level, output column `attno` must be either a direct Aggref /
+ *    WindowFunc (which core never pushes below Agg/WindowAgg) or a direct
+ *    level-0 Var (optionally wrapped in a same-collation RelabelType with
+ *    compatible equality semantics).  Derived scalar functions over grouping
+ *    or partition keys (e.g. `scale(k)` on numeric, `octet_length(k)` or
+ *    `k LIKE 'x'` on bpchar) are declined because they can distinguish values
+ *    that GROUP BY / DISTINCT ON / PARTITION BY treat as equal (clauses.c).
+ *  - Any collatable key with a nondeterministic collation must satisfy
+ *    `collations_agree_on_equality(key_coll, pred_collid)`.
+ */
+static bool
+cte_pred_col_preserves_eq(Query *q, AttrNumber attno,
+						  Oid pred_opno, Oid pred_collid, int depth)
+{
+	TargetEntry *tle;
+	Node	   *expr;
+	Oid			expr_type;
+	Oid			expr_coll;
+
+	if (q == NULL || attno < 1 || depth > 16)
+		return false;
+
+	if (q->setOperations != NULL)
+	{
+		if (!IsA(q->setOperations, SetOperationStmt))
+			return false;
+		return cte_pred_setop_col_preserves_eq(q, q->setOperations, attno,
+											   pred_opno, pred_collid,
+											   depth + 1);
+	}
+
+	tle = get_tle_by_resno(q->targetList, attno);
+	if (tle == NULL || tle->resjunk)
+		return false;
+	expr = (Node *) tle->expr;
+	expr_type = exprType(expr);
+	expr_coll = exprCollation(expr);
+
+	/*
+	 * Core's qual_is_pushdown_safe never pushes predicates referencing an
+	 * aggregate or window output below Agg/WindowAgg, so direct Aggref and
+	 * WindowFunc outputs remain post-agg/post-window.
+	 */
+	if (IsA(expr, Aggref) || IsA(expr, WindowFunc))
+		return true;
+
+	while (IsA(expr, RelabelType))
+	{
+		RelabelType *rt = (RelabelType *) expr;
+		Node	   *arg = (Node *) rt->arg;
+		Oid			arg_type = exprType(arg);
+
+		/* Only unwrap binary-coercible text/varchar relabels with same coll. */
+		if (arg_type != expr_type &&
+			!((arg_type == VARCHAROID && expr_type == TEXTOID) ||
+			  (arg_type == TEXTOID && expr_type == VARCHAROID)))
+			return false;
+		if (type_is_collatable(expr_type) && exprCollation(arg) != expr_coll)
+			return false;
+		expr = arg;
+	}
+
+	if (!IsA(expr, Var))
+		return false;
+
+	{
+		Var		   *v = (Var *) expr;
+
+		if (v->varlevelsup != 0)
+			return false;
+		if (type_is_collatable(expr_type))
+		{
+			if (!OidIsValid(expr_coll))
+				return false;
+			if (!pg_newlocale_from_collation(expr_coll)->deterministic &&
+				!collations_agree_on_equality(expr_coll, pred_collid))
+				return false;
+			if (!cte_pred_sglist_collation_ok(q->groupClause, q->targetList,
+											  pred_collid) ||
+				!cte_pred_sglist_collation_ok(q->distinctClause, q->targetList,
+											  pred_collid))
+				return false;
+			{
+				ListCell   *wlc;
+
+				foreach(wlc, q->windowClause)
+				{
+					WindowClause *wc = lfirst_node(WindowClause, wlc);
+
+					if (!cte_pred_sglist_collation_ok(wc->partitionClause,
+													  q->targetList,
+													  pred_collid))
+						return false;
+				}
+			}
+		}
+
+		/*
+		 * For non-bitwise types (numeric, bpchar, float4/8) where distinct
+		 * representations compare equal, require the pushed operator to
+		 * belong to the column type's own B-tree opfamily.
+		 */
+		if (expr_type == NUMERICOID || expr_type == BPCHAROID ||
+			expr_type == FLOAT4OID || expr_type == FLOAT8OID)
+		{
+			TypeCacheEntry *tc = lookup_type_cache(expr_type,
+												   TYPECACHE_BTREE_OPFAMILY);
+
+			if (!OidIsValid(tc->btree_opf) ||
+				!op_in_opfamily(pred_opno, tc->btree_opf))
+				return false;
+		}
+
+		if (v->varno > 0 && v->varno <= list_length(q->rtable))
+		{
+			RangeTblEntry *rte = rt_fetch(v->varno, q->rtable);
+
+			if (rte->rtekind == RTE_SUBQUERY && rte->subquery != NULL)
+				return cte_pred_col_preserves_eq(rte->subquery, v->varattno,
+												 pred_opno, pred_collid,
+												 depth + 1);
+		}
+	}
+	return true;
+}
+
+static bool
+cte_pred_conds_preserve_eq(Query *cq, AttrNumber attno, List *conds)
+{
+	ListCell   *lc;
+
+	foreach(lc, conds)
+	{
+		Node	   *cond = (Node *) lfirst(lc);
+		Oid			opno;
+		Oid			collid;
+
+		if (IsA(cond, OpExpr))
+		{
+			OpExpr	   *op = (OpExpr *) cond;
+
+			opno = op->opno;
+			collid = op->inputcollid;
+		}
+		else if (IsA(cond, ScalarArrayOpExpr))
+		{
+			ScalarArrayOpExpr *saop = (ScalarArrayOpExpr *) cond;
+
+			opno = saop->opno;
+			collid = saop->inputcollid;
+		}
+		else
+			return false;
+
+		if (!cte_pred_col_preserves_eq(cq, attno, opno, collid, 0))
+			return false;
+	}
+	return true;
+}
+
 static bool
 cte_has_nontrivial_work(Query *cq)
 {
@@ -1960,7 +2197,9 @@ lakehouse_cte_pred_pushdown_apply(Query *parse, LakehouseCtePredScope in_scope)
 
 			for (int r = 0; r < nrefs; r++)
 			{
-				if (per_ref_col[r * natts + a] == NIL)
+				if (per_ref_col[r * natts + a] == NIL ||
+					!cte_pred_conds_preserve_eq(cq, (AttrNumber) (a + 1),
+												per_ref_col[r * natts + a]))
 				{
 					all_refs = false;
 					break;
