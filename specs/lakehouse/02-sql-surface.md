@@ -300,8 +300,11 @@ append members, `TABLESAMPLE` clauses, values/function/CTE RTEs, retained
 restrictions, internal join clauses, referenced `SubPlan` / `PARAM_EXEC`
 `InitPlan` producers, or the join's own clauses declines the guard.
 Single-key and partially-supplied multi-key parameterized index lookups on
-local inner tables (including joinrels carrying them under a small outer) are
-preserved. It clears `PGS_NESTLOOP_PLAIN` on unmaterialized lakehouse inner
+non-lakehouse inner tables are preserved; for a mixed lakehouse+local joinrel
+on the inner side, a parameterized `NestPath` is preserved only when a
+single-row base outer input completes a multi-key non-lakehouse index lookup
+combining both inputs, preventing underestimated multi-row outers from
+rescanning a sibling remote scan. It clears `PGS_NESTLOOP_PLAIN` on unmaterialized lakehouse inner
 inputs whenever `Hash Join` or `Materialize` is available, and clears
 `PGS_NESTLOOP_ANY` on both orientations of hashable equijoins involving a
 lakehouse relation when `Hash Join` is available and either side has

@@ -35,16 +35,26 @@
  *	  trials), so theirs are derived from the current members on every call.
  * 2. A root without a lakehouse relation is decided once, and its joins
  *	  cost nothing further.
- * 3. Past that, expressions are walked only for the inner side: its
- *	  subqueries, append members, the restrictions and join clauses retained
- *	  by the parent planner at or below it, and the join clauses.  A volatile
- *	  function in any of them declines the guard, because a rescan changes how
- *	  often it runs.
+ * 3. Past that, expressions and explicit locking row marks (`FOR [KEY]
+ *	  UPDATE/SHARE`) are checked on both the inner and outer sides (and on
+ *	  the join clauses): their subqueries and nested child subroots (with
+ *	  expanded function DEFAULT arguments), append members, `TABLESAMPLE`
+ *	  clauses, `VALUES`/`FUNCTION`/`TABLEFUNC`/`CTE` RTEs (including ancestor
+ *	  CTEs via `ctelevelsup`/`cte_plan_ids`), retained restrictions, internal
+ *	  join clauses (`member->joininfo`), `SubPlan`s, and `PARAM_EXEC`
+ *	  `InitPlan`/`plan_params` producers.  Any volatile function or explicit
+ *	  locking row mark declines the guard so evaluation counts, lazy `LIMIT`
+ *	  stopping, and lock footprints stay unchanged.
  * 4. Rule 2: on hashable equijoins where either side's estimated rows, or the
  *	  largest lakehouse row estimate behind a subquery or append member on
  *	  either side, exceeds 100, clear PGS_NESTLOOP_ANY on both orientations,
- *	  unless the inner is a non-lakehouse relation with a parameterized index
- *	  path driven by the outer side.
+ *	  unless the inner is (a) a non-lakehouse relation with a parameterized
+ *	  index path driven at least in part by the outer side (covering single-key
+ *	  and partially-supplied multi-key lookups), or (b) a mixed joinrel whose
+ *	  parameterized NestPath completes a multi-key non-lakehouse index lookup
+ *	  combining outerrel with the sibling inside innerrel, AND outerrel is a
+ *	  single-row base input (never an underestimated join, arbitrary subquery,
+ *	  or multi-row table).
  * 5. Rule 1: clear PGS_NESTLOOP_PLAIN when the inner holds an unmaterialized
  *	  lakehouse scan or subquery and Hash Join or Materialize is legal and
  *	  enabled.
@@ -56,6 +66,7 @@
  */
 #include "postgres.h"
 
+#include "catalog/pg_type_d.h"
 #include "executor/executor.h"
 #include "nodes/bitmapset.h"
 #include "nodes/nodeFuncs.h"
@@ -66,6 +77,7 @@
 #include "optimizer/paths.h"
 #include "optimizer/restrictinfo.h"
 #include "parser/parsetree.h"
+#include "utils/fmgroids.h"
 #include "utils/guc.h"
 #include "utils/lsyscache.h"
 #include "utils/palloc.h"
@@ -1007,6 +1019,118 @@ inner_has_outer_param_path(RelOptInfo *innerrel, RelOptInfo *outerrel)
 	return false;
 }
 
+static bool
+guard_limit_at_most_one(Node *limit_count)
+{
+	Const	   *k;
+
+	if (limit_count == NULL)
+		return false;
+	if (IsA(limit_count, FuncExpr))
+	{
+		FuncExpr   *fn = (FuncExpr *) limit_count;
+
+		if ((fn->funcid == F_INT8_INT4 || fn->funcid == F_INT8_INT2) &&
+			list_length(fn->args) == 1)
+			limit_count = (Node *) linitial(fn->args);
+	}
+	if (!IsA(limit_count, Const))
+		return false;
+	k = (Const *) limit_count;
+	if (k->constisnull)
+		return false;
+	if (k->consttype == INT8OID)
+		return DatumGetInt64(k->constvalue) >= 0 && DatumGetInt64(k->constvalue) <= 1;
+	if (k->consttype == INT4OID)
+		return DatumGetInt32(k->constvalue) >= 0 && DatumGetInt32(k->constvalue) <= 1;
+	return false;
+}
+
+/*
+ * Is `outerrel` a single-row base input (as opposed to an underestimated
+ * join, arbitrary subquery, filtered non-unique table, or multi-row table)?
+ * Used to gate the mixed-joinrel multi-key index exception so underestimated
+ * multi-row outers can never trigger repeated remote rescans of a sibling
+ * lakehouse scan inside `innerrel`.
+ */
+static bool
+guard_rel_single_row_outer(PlannerInfo *root, RelOptInfo *rel)
+{
+	RangeTblEntry *rte;
+
+	if (rel == NULL || rel->reloptkind != RELOPT_BASEREL)
+		return false;
+	rte = guard_rte(root, rel->relid);
+	if (rte == NULL)
+		return false;
+	if (rte->rtekind == RTE_RESULT)
+		return true;
+	if (rte->rtekind == RTE_VALUES)
+		return list_length(rte->values_lists) <= 1;
+	if (rte->rtekind == RTE_SUBQUERY && rel->subroot != NULL &&
+		rel->subroot->parse != NULL)
+	{
+		Query	   *q = rel->subroot->parse;
+
+		if (q->setOperations == NULL && q->hasAggs &&
+			q->groupClause == NIL && q->groupingSets == NIL)
+			return true;
+		if (guard_limit_at_most_one(q->limitCount))
+			return true;
+		return false;
+	}
+	if (rte->rtekind == RTE_RELATION && !rte->inh &&
+		!rel_is_lakehouse(rel, rte) &&
+		rel->pages >= 0 && rel->pages <= 1 &&
+		rel->tuples >= 0 && rel->tuples <= 1.0 && rel->rows <= 1.0)
+		return true;
+	return false;
+}
+
+/*
+ * Does a mixed lakehouse+local joinrel `innerrel` carry a parameterized
+ * NestPath driven by `outerrel` whose non-lakehouse inner child combines
+ * parameters from BOTH `outerrel` and the sibling inside `innerrel`?
+ * This distinguishes a genuine multi-key star-schema index completion
+ * (`loc_a_b(a = z.id, b = s.mx)`) from a single-key PK lookup on `loc` that
+ * drags along an unparameterized remote sibling (`dim JOIN loc` on `o.id = loc.id`).
+ */
+static bool
+inner_has_shared_local_param_path(PlannerInfo *root, RelOptInfo *innerrel,
+								  RelOptInfo *outerrel)
+{
+	ListCell   *lc;
+
+	if (!IS_JOIN_REL(innerrel))
+		return false;
+	foreach(lc, innerrel->cheapest_parameterized_paths)
+	{
+		Path	   *p = (Path *) lfirst(lc);
+		NestPath   *np;
+		Path	   *child_in;
+		Path	   *child_out;
+		GuardJoinView child_v;
+
+		if (p->pathtype != T_NestLoop || p->param_info == NULL ||
+			!bms_overlap(PATH_REQ_OUTER(p), outerrel->relids))
+			continue;
+		np = (NestPath *) p;
+		child_in = np->jpath.innerjoinpath;
+		child_out = np->jpath.outerjoinpath;
+		if (child_in == NULL || child_out == NULL ||
+			child_in->param_info == NULL ||
+			child_in->parent == NULL || child_out->parent == NULL)
+			continue;
+		if (!bms_overlap(PATH_REQ_OUTER(child_in), outerrel->relids) ||
+			!bms_overlap(PATH_REQ_OUTER(child_in), child_out->parent->relids))
+			continue;
+		guard_view(root, child_in->parent, &child_v);
+		if (child_v.known && !child_v.lh)
+			return true;
+	}
+	return false;
+}
+
 /*
  * Exact mirror of joinpath.c:hash_inner_and_outer() hashclause admission so
  * clearing nestloop bits under can_hash never leaves joinrel without a path.
@@ -1112,14 +1236,18 @@ lakehouse_join_path_setup(PlannerInfo *root,
 
 	/*
 	 * Preserve fast parameterized index lookups on a non-lakehouse inner
-	 * (single-key or partially-supplied multi-key star-schema lookups), as
-	 * well as joinrels carrying such a parameterized lookup under a small
-	 * outer side so the upper join can supply the remaining key(s).
+	 * (single-key or partially-supplied multi-key lookups).  For a mixed
+	 * lakehouse+local joinrel on the inner side, exempt ONLY when outerrel is
+	 * a single-row base input completing a multi-key non-lakehouse index
+	 * lookup that combines outerrel with the sibling inside innerrel, so an
+	 * underestimated multi-row outer can never trigger remote rescans of a
+	 * sibling lakehouse scan.
 	 */
-	if ((!inner_v.lh ||
-		 (IS_JOIN_REL(innerrel) &&
-		  outerrel->rows <= LAKEHOUSE_NL_MATERIALIZE_MAX_ROWS)) &&
-		inner_has_outer_param_path(innerrel, outerrel))
+	if (!inner_v.lh && inner_has_outer_param_path(innerrel, outerrel))
+		return;
+	if (inner_v.lh &&
+		guard_rel_single_row_outer(root, outerrel) &&
+		inner_has_shared_local_param_path(root, innerrel, outerrel))
 		return;
 
 	eff_jointype = (jointype == JOIN_UNIQUE_OUTER ||

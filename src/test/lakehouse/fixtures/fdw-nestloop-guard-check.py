@@ -982,6 +982,35 @@ def exercise(db, directory):
         assert sql(db, star_pre + "SET lakehouse.nestloop_guard = on; " + star_idx_q) == \
             sql(db, star_pre + "SET lakehouse.nestloop_guard = off; " + star_idx_q) == "1"
 
+        # 4aa. Mixed remote+indexed-local joinrel under an underestimated
+        #      multi-row outer (PK lookup benefits loc alone, not dim): the
+        #      guard must NOT exempt it, keeping dim at 1 loop and 3 Parquet
+        #      GETs (vs 25 loops / 75 GETs if exempted).
+        sql(db, """
+            CREATE TABLE nlg_pk_loc AS
+            SELECT i AS id, i % 500 AS score, repeat('z', 200) AS payload
+            FROM generate_series(1, 20000) i;
+            ALTER TABLE nlg_pk_loc ADD PRIMARY KEY (id);
+            ANALYZE nlg_pk_loc;
+        """)
+        mixed_pk_q = """
+            SELECT count(*), sum(d.score)
+            FROM (SELECT fa.dim_sk FROM fact_a fa JOIN fact_b fb USING(k1,k2,k3)
+                  WHERE fa.k1 <= 25 OFFSET 0) o
+            LEFT JOIN (dim d JOIN nlg_pk_loc l ON l.score = d.score)
+              ON o.dim_sk = l.id;
+        """
+        n0 = len(calls)
+        mixed_on_res = sql(db, serial + "SET lakehouse.nestloop_guard = on; " + mixed_pk_q)
+        mixed_on_gets = [p for (m, p) in calls[n0:] if m == "GET" and p.endswith(".parquet")]
+        mixed_on_plan = json.loads(sql(db, serial + "SET lakehouse.nestloop_guard = on; "
+                                       + ex_an + mixed_pk_q))[0]["Plan"]
+        assert mixed_on_res == "25|325", mixed_on_res
+        assert node_loops(mixed_on_plan, "Foreign Scan", "dim") == [1], (
+            "mixed remote+PK-local joinrel must not rescan dim per outer row", mixed_on_plan)
+        assert len(mixed_on_gets) == 3, (
+            "mixed remote+PK-local joinrel must issue 3 Parquet GETs, not 75", len(mixed_on_gets))
+
         # 5. Fork managed table face + no-extension DB hook safety.
         managed_checked = False
         if not stock:

@@ -481,13 +481,16 @@ including ancestor CTEs via `ctelevelsup`/`cte_plan_ids`, explicit locking
 row marks, restrictions and internal join clauses retained by the parent
 planner, referenced `SubPlan` and `PARAM_EXEC` `InitPlan` producers, and the
 join's own clauses), and any volatile function or explicit locking row mark
-declines the guard. Partially-supplied multi-key parameterized index lookups
-on local inner tables are preserved alongside single-key lookups. Rule 2
+declines the guard. Single-key and partially-supplied multi-key parameterized index lookups on
+non-lakehouse inner tables are preserved; mixed lakehouse+local inner
+joinrels are exempted only when a single-row base outer input completes a
+multi-key non-lakehouse index lookup combining both inputs, preventing
+underestimated multi-row outers from rescanning a sibling remote scan. Rule 2
 fires on either side's estimated `rows > 100` or on the largest lakehouse row
 estimate behind a subquery or append member; a direct bare input keeps the
 threshold on its estimated rows. Rule 1 and Rule 2 therefore apply to
 unmaterialized lakehouse subqueries and append parents on both fork and stock
-PG19 (`fdw-nestloop-guard-check.py`, cases `4b`–`4z`). The repeated inner loops
+PG19 (`fdw-nestloop-guard-check.py`, cases `4b`–`4aa`). The repeated inner loops
 are demonstrated on that fixture; that the SF10 `q15` and `q82` statements
 rescan an inner the same way remains a hypothesis pending the instrumented
 plans this section asks for.
