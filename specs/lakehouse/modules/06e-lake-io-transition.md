@@ -183,6 +183,13 @@ for evidence, immutable metadata and deletes or equivalent proofs, and
 concurrent fill and cancellation trials in each adopting host. Keep the
 current SQL and package defaults until separately qualified.
 
+**2026-12-14 · Stage A admission.** [Required evidence](../23-reader-reuse.md#required-evidence-and-admission-limits--2026-12-14)
+separates enrollment policy from recovered data. Qualify the missing-map
+case on a warm retry and enforce per-open file and string limits before
+provider IO. Stage C still requires each host to bound evidence acquisition
+and prove it restores both the policy and the authenticated map after
+restart. Keep this outside v1 assignment bytes.
+
 ### In-tree dependency check
 
 **2026-12-14 · Stage B build contract.** Build one package in two

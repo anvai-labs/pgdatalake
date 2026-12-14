@@ -59,6 +59,41 @@ assumptions. No SQL, Python or ProximaDB adapter opts in here. A host
 cannot rely on this mechanism for a switch until it can recover the
 trusted mapping and refuse its absence across retries and rollback.
 
+### Required evidence and admission limits · 2026-12-14
+
+A retry may recover the assignment and lose the separate validator map.
+A host that requires verified data generations must select that policy
+from trusted enrollment **on every attempt**, independently of whether
+the map arrived. Set `RunReadOptions::require_data_validators` with
+`S3DataValidatorLimits` and supply recovered evidence separately with
+`with_data_validators`. Builder order has no effect. Preserve the existing
+optional behavior for hosts that rely on enforced immutability. Never
+retry a refusal by dropping this requirement.
+
+* Check assignment, cancellation and live grant first. Before resolving
+  metadata, opening a directory or consulting inventory, require REST or
+  identified native S3. Unsupported routes and exceeded limits yield
+  `Unsupported`. Absent required evidence yields `BindingChanged`.
+  Do not expose object names or tags in errors.
+* Count map entries against `max_files`. Charge `max_string_bytes` for
+  owned UTF-8 **capacities** of installation, authority, profile, binding
+  ID, storage endpoint, signing region, manifest-list digest and every
+  URI and tag. Subtract from remaining bytes with checked arithmetic.
+  Equality fits. Zero files allows an empty map, whose identity strings
+  still count. Require exact coverage of the unpruned live inventory.
+  A valid empty map and missing evidence are different states.
+* The file count bounds tree cardinality and the unsorted comparison
+  requests at most `max_files` borrowed string slices. It does not
+  bound the cost of planning a malformed manifest. The string budget
+  excludes tree nodes, fixed fields and allocator overhead. It is an
+  admission check on owned evidence, independent of cache and Arrow
+  budgets. The host must also bound the authenticated input and its
+  decoding before constructing the map and charge concurrent attempts.
+
+These limits apply to one Rust open. The host still owns authentication,
+policy persistence, route rotation and immutable metadata and deletes.
+No new provider or consumer is qualified by this option.
+
 ## 1. Problem
 
 Every scan open is a full cold walk and nothing is reused, not even between

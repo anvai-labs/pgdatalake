@@ -1,6 +1,6 @@
 //! Recorded S3 generations must survive loss of all retained data ranges.
 use super::*;
-use crate::published_reader::run::S3DataValidators;
+use crate::published_reader::run::{S3DataValidatorLimits, S3DataValidators};
 
 fn trusted_data(f: &Fixture) -> S3DataValidators {
     S3DataValidators {
@@ -24,6 +24,58 @@ fn trusted_data(f: &Fixture) -> S3DataValidators {
                 )
             })
             .collect(),
+    }
+}
+
+#[test]
+fn recorded_data_pin_limits_precede_provider_io_even_on_warm_retry() {
+    for rest in [false, true] {
+        let mut f = reordered_publication(rest, false);
+        f.ranges = Some(ReaderCache::new(1 << 20, 0));
+        let limits = S3DataValidatorLimits {
+            max_files: 2,
+            max_string_bytes: 4096,
+        };
+        f.required = Some(limits);
+        assert_eq!(f.read().unwrap().0, [20, 21, 22, 11, 12]);
+        let mark = f.origin.mark();
+        f.required = Some(S3DataValidatorLimits {
+            max_files: 1,
+            ..limits
+        });
+        assert!(matches!(f.read(), Err(VisibleReadError::Unsupported(_))));
+        f.required = Some(S3DataValidatorLimits {
+            max_string_bytes: 1,
+            ..limits
+        });
+        assert!(matches!(f.read(), Err(VisibleReadError::Unsupported(_))));
+        f.required = Some(limits);
+        let proof = f.validators.take();
+        assert!(matches!(f.read(), Err(VisibleReadError::BindingChanged(_))));
+        assert!(matches!(
+            f.read_guarded(|| Ok(RunAccess::Governed)),
+            Err(VisibleReadError::Unsupported(_))
+        ));
+        assert_eq!(f.origin.mark(), mark);
+        assert_eq!(f.cache.stats().hits, 0);
+        f.validators = proof;
+        let mut calls = 0;
+        let revoked = f.read_guarded(|| {
+            calls += 1;
+            if calls > 1 {
+                return Err(VisibleReadError::PermissionDenied("revoked".into()));
+            }
+            Ok(RunAccess::Direct {
+                generation: f.generation,
+            })
+        });
+        assert!(matches!(
+            revoked,
+            Err(VisibleReadError::PermissionDenied(_))
+        ));
+        assert_eq!(f.origin.mark(), mark);
+        assert_eq!(f.read().unwrap().0, [20, 21, 22, 11, 12]);
+        assert_eq!(f.cache.stats().hits, 1);
     }
 }
 

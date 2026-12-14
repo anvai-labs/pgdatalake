@@ -6,12 +6,26 @@ P and R receipts. Record the resolved library identity separately from the
 fixture path. Keep both PostgreSQL package gates. A missing zero-column
 or cancellation case holds the full oracle.
 
-**Recorded S3 · 2026-12-14.** A Rust host with trusted publication evidence
-can require [data generation checks](../23-reader-reuse.md#recorded-s3-data-validators)
-through `RunReadOptions::with_data_validators`. Keep v1 assignment and
-the host grant unchanged. A host requiring this capability must select a
-supporting reader and supply the evidence on every attempt, or refuse
-before open. No automatic downgrade on retry.
+**Recorded S3 · 2026-12-14.** Rust hosts requiring verified generations
+select [required evidence and admission limits](../23-reader-reuse.md#required-evidence-and-admission-limits--2026-12-14)
+from trusted enrollment on every attempt. Keep v1 assignment and grant
+checks unchanged. Bound decoding independently. Supply authenticated
+evidence with `with_data_validators`. If evidence is missing, preserve
+the requirement and let admission refuse, or refuse in the host. Never
+retry by downgrading. Hosts using an earlier Reader must refuse missing
+evidence themselves.
+
+```rust
+let mut options = RunReadOptions::from(limits)
+    .require_data_validators(S3DataValidatorLimits {
+        max_files: policy.max_files,
+        max_string_bytes: policy.max_string_bytes,
+    });
+if let Some(proof) = recovered {
+    options = options.with_data_validators(proof);
+}
+// Pass options into this attempt's enrolled catalog open.
+```
 
 **Distribution · 2026-12-13.** Run the [v1 kit](reader-conformance.md)
 from a verified directory independent of the Cargo checkout. Record its
@@ -906,6 +920,17 @@ The [predicate design and evidence matrix](02g-predicate-evidence.md)
 defines admission, data structures, extension points and verification.
 
 ## Superseded
+
+2026-12-14 · The host can now require the Reader to reject missing
+evidence during admission. Previously only the host could enforce refusal
+when recovery produced no map.
+
+**Recorded S3 · 2026-12-14.** A Rust host with trusted publication evidence
+can require [data generation checks](../23-reader-reuse.md#recorded-s3-data-validators)
+through `RunReadOptions::with_data_validators`. Keep v1 assignment and
+the host grant unchanged. A host requiring this capability must select a
+supporting reader and supply the evidence on every attempt, or refuse
+before open. No automatic downgrade on retry.
 
 **2026-12-13.** The earlier serial enrolled-only opt-in below is superseded
 by the completed-build checks in [physical tile selection](#physical-tile-selection).
