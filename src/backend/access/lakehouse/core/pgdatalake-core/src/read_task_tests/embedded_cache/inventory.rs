@@ -21,6 +21,8 @@ struct Fixture {
     hints: Vec<IntegerPredicate>,
     token: ReadCancellation,
     rest: bool,
+    validators: Option<crate::published_reader::run::S3DataValidators>,
+    ranges: Option<ReaderCache>,
 }
 
 impl Fixture {
@@ -46,6 +48,8 @@ impl Fixture {
             hints: Vec::new(),
             token: ReadCancellation::default(),
             rest: false,
+            validators: None,
+            ranges: None,
         }
     }
     fn read(&self) -> Result<(Vec<i64>, Vec<Served>), VisibleReadError> {
@@ -96,13 +100,19 @@ impl Fixture {
             run_id: "read",
             alias: "events",
         };
-        let options = RunReadLimits {
+        let mut options = RunReadLimits {
             max_outstanding_batches: 1,
             max_retained_bytes: BYTE_BUDGET,
             cancellation: self.token.clone(),
         }
         .with_integer_pruning(self.hints.clone())
         .with_inventory_cache(&self.cache);
+        if let Some(validators) = &self.validators {
+            options = options.with_data_validators(validators.clone());
+        }
+        if let Some(owner) = &self.ranges {
+            options = options.with_reader_cache(owner);
+        }
         let mut credentials = fixture_credentials();
         credentials.access_key_id = self.key.into();
         let direct = S3PublishedTable::new(ROOT.into(), &self.origin.endpoint, "us-east-1".into())
@@ -743,3 +753,6 @@ fn signed_or_overflowing_probe_spans_never_validate() {
         assert_eq!(call.byte_range, Some((0, Some(end))));
     }
 }
+
+#[path = "data_pin.rs"]
+mod data_pin;

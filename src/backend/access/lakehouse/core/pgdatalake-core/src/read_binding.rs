@@ -358,6 +358,17 @@ pub(crate) struct BoundSnapshotPlan {
 }
 
 impl BoundSnapshotPlan {
+    pub(crate) fn matches_storage(&self, endpoint: &str, region: &str) -> bool {
+        self.s3.endpoint.as_deref() == Some(endpoint) && self.s3.region.as_deref() == Some(region)
+    }
+
+    pub(crate) fn data_uris(&self) -> impl ExactSizeIterator<Item = &str> {
+        self.plan
+            .tasks
+            .iter()
+            .map(|task| task.entry.data_file.file_path.as_str())
+    }
+
     /// The authorized metadata only. Keep the scoped read handle private.
     pub(crate) fn into_inventory(self) -> ScanPlan {
         self.plan

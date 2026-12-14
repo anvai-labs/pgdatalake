@@ -6,6 +6,13 @@ P and R receipts. Record the resolved library identity separately from the
 fixture path. Keep both PostgreSQL package gates. A missing zero-column
 or cancellation case holds the full oracle.
 
+**Recorded S3 · 2026-12-14.** A Rust host with trusted publication evidence
+can require [data generation checks](../23-reader-reuse.md#recorded-s3-data-validators)
+through `RunReadOptions::with_data_validators`. Keep v1 assignment and
+the host grant unchanged. A host requiring this capability must select a
+supporting reader and supply the evidence on every attempt, or refuse
+before open. No automatic downgrade on retry.
+
 **Distribution · 2026-12-13.** Run the [v1 kit](reader-conformance.md)
 from a verified directory independent of the Cargo checkout. Record its
 digest with the workspace identity for each host. A packaged Python scan

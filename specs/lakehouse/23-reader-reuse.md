@@ -18,6 +18,42 @@ shows why the immutable-source premise must survive eviction. Keep
 [scoped admission](#scoped-range-admission) proposed. Do not change the
 meaning of a v1 pin or broaden active profiles through a cache setting.
 
+### Recorded S3 data validators
+
+**2026-12-14 · Rust only.** For [02d](modules/02d-embedded-published-reader.md)
+recorded main snapshots, a trusted host can supply
+[`S3DataValidators`](../../src/backend/access/lakehouse/core/pgdatalake-core/src/published_reader/run.rs)
+separately from the v1 run record. The host authenticates this evidence
+from the publication independently of the current objects. It binds the
+enrollment to the intended catalog route, rotates its generation on route
+or grant change and separates owners by principal. Use only providers
+guaranteeing strong conditional range reads and distinct validators for
+different representations. The reader checks syntax and equality. An
+ETag alone provides no cryptographic proof of content or publisher.
+
+1. Require REST or an identified native catalog, a live direct grant,
+   matching installation, authority, profile, binding ID, generation,
+   storage endpoint and signing region. Check table UUID, snapshot, schema
+   and manifest-list SHA-256 against the verified assignment.
+2. Require a map keyed by full Iceberg data URI with a quoted S3-style
+   validator for every live Parquet task before pruning. Budget the map
+   separately from retained Arrow batches and cached ranges. Metadata,
+   manifests and deletes still rely on the immutable-source contract.
+3. Bind a private lease to each opened task, even with no owner, disabled
+   retention or a full admission table. Refuse an unavailable declared
+   length or scope. Keep validated ranges in a distinct namespace.
+   A matching warm candidate still needs the live conditional probe.
+   A cold read goes straight to the demanded range with `If-Match`, even
+   if another opener fills it meanwhile. Check each provider miss for one
+   unambiguous 206, exact span, total length, body length and expected tag.
+   A mismatch fails the read. Never retry against current bytes.
+
+[Local controls](modules/fixtures/lake-io-switch/data-validators.md)
+cover the mechanism. Existing opens without evidence retain their source
+assumptions. No SQL, Python or ProximaDB adapter opts in here. A host
+cannot rely on this mechanism for a switch until it can recover the
+trusted mapping and refuse its absence across retries and rollback.
+
 ## 1. Problem
 
 Every scan open is a full cold walk and nothing is reused, not even between

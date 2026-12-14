@@ -1015,8 +1015,19 @@ impl StorageIo {
         len: u64,
         tag: &str,
     ) -> Result<(Vec<u8>, ObjectMetadata), StorageError> {
+        self.checked_range(key, 0, len, tag).await
+    }
+
+    /// One complete 206 with unambiguous headers for a pre-bound generation.
+    pub(crate) async fn checked_range(
+        &self,
+        key: &str,
+        offset: u64,
+        len: u64,
+        tag: &str,
+    ) -> Result<(Vec<u8>, ObjectMetadata), StorageError> {
         let proof = Some(SingleResponse::default());
-        self.request_range(key, 0, len, Some(tag), proof).await
+        self.request_range(key, offset, len, Some(tag), proof).await
     }
 
     async fn request_range(
