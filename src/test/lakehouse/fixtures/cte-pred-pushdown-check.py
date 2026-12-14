@@ -36,7 +36,7 @@ import sys
 sys.path.insert(0, os.path.dirname(__file__))
 from publication_fixture import sql  # noqa: E402
 
-PSQL = [os.getenv("PSQL", "psql"), "-XqAt", "-v", "ON_ERROR_STOP=1"]
+PSQL = [os.getenv("PSQL", "psql"), "-XqAt", "-v", "ON_ERROR_STOP=1", "-v", "VERBOSITY=verbose"]
 
 
 def psql_both(db, statements):
@@ -85,7 +85,7 @@ def psql_run(db, statements):
                           env=dict(os.environ, PGCONNECT_TIMEOUT="5"))
 
 
-def ab_error_check(db, label, query, expected_err):
+def ab_error_check(db, label, query, expected_err, expected_sqlstate=None):
     prefix_off = "SET lakehouse.cte_pivot = off; SET lakehouse.cte_predicate_pushdown = off;\n"
     prefix_on = ("SET client_min_messages = debug1;\n"
                  "SET lakehouse.cte_pivot = off; SET lakehouse.cte_predicate_pushdown = on;\n")
@@ -95,6 +95,10 @@ def ab_error_check(db, label, query, expected_err):
         f"{label}: expected off error {expected_err!r}, got rc={r_off.returncode} err={r_off.stderr!r}")
     assert r_on.returncode != 0 and expected_err in r_on.stderr, (
         f"{label}: pushdown suppressed error {expected_err!r}! rc={r_on.returncode} out={r_on.stdout!r} err={r_on.stderr!r}")
+    if expected_sqlstate:
+        needle = f"ERROR:  {expected_sqlstate}:"
+        assert needle in r_off.stderr and needle in r_on.stderr, (
+            f"{label}: expected SQLSTATE {expected_sqlstate!r}, off={r_off.stderr!r} on={r_on.stderr!r}")
     assert "cte-pred-pushdown: pushed" not in r_on.stderr, (
         f"{label}: expected decline before error, got: {r_on.stderr!r}")
 
@@ -436,23 +440,23 @@ def main():
             CREATE TABLE r2_bnd (k int, a numeric(10,2), b numeric(10,2));
             INSERT INTO r2_bnd VALUES (1, 10.00, 2.00), (2, 20.00, 4.00), (3, 30.00, 0.00);
         """)
-        for label, expr, msg in (
+        for label, expr, msg, code in (
             ("scalar SubLink 21000",
              "(SELECT x FROM r2_z WHERE r2_z.k = t.k)",
-             "more than one row returned by a subquery used as an expression"),
+             "more than one row returned by a subquery used as an expression", "21000"),
             ("data-dependent LIKE 22025",
              "'abc' LIKE s",
-             "LIKE pattern must not end with escape character"),
+             "LIKE pattern must not end with escape character", "22025"),
             ("unbounded CASE numeric div 22003",
              "CASE b WHEN 0 THEN 0 ELSE a / b END",
-             "value overflows numeric format"),
+             "value overflows numeric format", "22003"),
             ("multidimensional ArrayExpr 2202E",
              "ARRAY[u, v]",
-             "multidimensional arrays must have array expressions with matching dimensions"),
+             "multidimensional arrays must have array expressions with matching dimensions", "2202E"),
         ):
             q_r2 = (f"WITH c AS (SELECT k, {expr} AS bad FROM (SELECT * FROM r2_t) t) "
                     "SELECT count(*) FROM c a, c b WHERE a.k = 1 AND b.k = 2;")
-            ab_error_check(name, label, q_r2, msg)
+            ab_error_check(name, label, q_r2, msg, code)
 
         # Positive controls: safe constant LIKE/ILIKE under deterministic collation,
         # bounded numeric(10,2) CASE div, and 1-D scalar ArrayExpr still push cleanly.
@@ -466,26 +470,26 @@ def main():
                  expect_push=True)
         # Round-3 review pin: ILIKE / NOT ILIKE on nondeterministic collation
         # raises 0A000 on every row evaluation; pushdown must decline when
-        # rows are filtered out, and indeterminate collation 42P21 must also
+        # rows are filtered out, and indeterminate collation 42P22 must also
         # be preserved.
         sql(name, """
             CREATE TABLE r3_nd (k int, v text COLLATE nd_ci, c1 text COLLATE "C", c2 text COLLATE "POSIX");
             INSERT INTO r3_nd VALUES (5, 'Ab', 'a', 'a'), (6, 'aB', 'b', 'b');
         """)
-        for label, expr, msg in (
+        for label, expr, msg, code in (
             ("nondet collation ILIKE 0A000",
              "v ILIKE 'a%'",
-             "nondeterministic collations are not supported for ILIKE"),
+             "nondeterministic collations are not supported for ILIKE", "0A000"),
             ("nondet collation NOT ILIKE 0A000",
              "v NOT ILIKE 'a%'",
-             "nondeterministic collations are not supported for ILIKE"),
-            ("indeterminate collation 42P21",
+             "nondeterministic collations are not supported for ILIKE", "0A000"),
+            ("indeterminate collation 42P22",
              "c1 = c2",
-             "could not determine which collation to use"),
+             "could not determine which collation to use", "42P22"),
         ):
             q_r3 = (f"WITH c AS (SELECT k, {expr} AS m FROM (SELECT k, v, c1, c2 FROM r3_nd) t) "
                     "SELECT count(*) FROM c a, c b WHERE a.k = 1 AND b.k = 2;")
-            ab_error_check(name, label, q_r3, msg)
+            ab_error_check(name, label, q_r3, msg, code)
         # Round-3 review pins (GitHub): volatile consumer, nd-collation ILIKE
         # behind CASE, ceil/floor overflow, unresolved collations, implicit
         # composite comparisons (DISTINCT ROW / window ORDER BY / ORDER BY).
@@ -595,7 +599,7 @@ def main():
                        "WITH c AS (SELECT k, d AS z FROM r5_dates "
                        "UNION ALL SELECT k, TIMESTAMP '2000-01-01' FROM r5_dates) "
                        "SELECT count(*) FROM c a, c b WHERE a.k = 1 AND b.k = 2;",
-                       "date out of range for timestamp")
+                       "date out of range for timestamp", "22008")
         assert ab_check(name, "UNION ALL matching DATE positive",
                         "WITH c AS (SELECT k, d AS z FROM r5_dates "
                         "UNION ALL SELECT k, DATE '2000-01-01' FROM r5_dates) "
@@ -606,15 +610,103 @@ def main():
                            f"WITH c AS (SELECT k, ROW(j) AS z FROM r5_items "
                            f"{setop} SELECT k, ROW(j) FROM r5_items) "
                            "SELECT count(*) FROM c a, c b WHERE a.k = 1 AND b.k = 2;",
-                           "could not identify a comparison function for type json")
+                           "could not identify a comparison function for type json", "42883")
+        sql(name, "CREATE TABLE r5_bytes (k int, b bytea); INSERT INTO r5_bytes VALUES (1, E'\\\\x0102'), (2, E'\\\\x0304');")
         ab_check(name, "bit_length(text) decline",
                  "WITH c AS (SELECT k, bit_length(s) AS z FROM (SELECT k, s FROM r2_t) t) "
                  "SELECT count(*) FROM c a, c b WHERE a.k = 1 AND b.k = 2;",
                  expect_push=False)
         ab_check(name, "bit_length(bytea) decline",
-                 "WITH c AS (SELECT k, bit_length(decode('0102', 'hex')) AS z FROM (SELECT k FROM r2_t) t) "
+                 "WITH c AS (SELECT k, bit_length(b) AS z FROM (SELECT k, b FROM r5_bytes) t) "
                  "SELECT count(*) FROM c a, c b WHERE a.k = 1 AND b.k = 2;",
                  expect_push=False)
+
+        # Round-6 review pins: inherited table GROUP BY (2|1 vs 1|1) + ONLY
+        # control; domain CHECK side effect + 23514 + throwing consumer div/0;
+        # polymorphic dynamic cast (to_json / JSON_ARRAY); custom ORDER BY USING @<.
+        sql(name, """
+            CREATE TABLE r6_par (id int PRIMARY KEY, k int);
+            CREATE TABLE r6_child () INHERITS (r6_par);
+            INSERT INTO r6_par VALUES (1, 1), (2, 2);
+            INSERT INTO r6_child VALUES (1, 3);
+
+            CREATE SEQUENCE r6_ctr;
+            CREATE DOMAIN r6_chk AS int CHECK (nextval('r6_ctr') > 0);
+            CREATE DOMAIN r6_nz AS int CHECK (VALUE <> 3);
+            CREATE TYPE r6_tok AS ENUM ('one');
+            CREATE FUNCTION r6_tok_json(r6_tok) RETURNS json VOLATILE LANGUAGE plpgsql
+                AS $$ BEGIN RETURN (nextval('r6_ctr') = 1)::int::text::json; END $$;
+            CREATE CAST (r6_tok AS json) WITH FUNCTION r6_tok_json(r6_tok);
+            CREATE TABLE r6_t (k int, v int, token r6_tok DEFAULT 'one');
+            INSERT INTO r6_t VALUES (3, 0, 'one'), (1, 10, 'one'), (2, 20, 'one');
+
+            CREATE TABLE r6_ord (k int);
+            INSERT INTO r6_ord VALUES (3), (1), (2);
+            CREATE FUNCTION r6_cmp(int, int) RETURNS int LANGUAGE plpgsql IMMUTABLE STRICT
+                AS $$ BEGIN IF $1 = 3 OR $2 = 3 THEN RAISE EXCEPTION 'cannot compare 3'; END IF;
+                            RETURN btint4cmp($1, $2); END $$;
+            CREATE FUNCTION r6_lt(int, int) RETURNS boolean LANGUAGE SQL IMMUTABLE STRICT
+                AS 'SELECT r6_cmp($1, $2) < 0';
+            CREATE FUNCTION r6_eq(int, int) RETURNS boolean LANGUAGE SQL IMMUTABLE STRICT
+                AS 'SELECT r6_cmp($1, $2) = 0';
+            CREATE OPERATOR @< (PROCEDURE = r6_lt, LEFTARG = int, RIGHTARG = int);
+            CREATE OPERATOR @= (PROCEDURE = r6_eq, LEFTARG = int, RIGHTARG = int);
+            CREATE OPERATOR CLASS r6_ops FOR TYPE int USING btree AS
+                OPERATOR 1 @<, OPERATOR 3 @=, FUNCTION 1 r6_cmp(int, int);
+        """)
+        assert ab_check(name, "inherited table GROUP BY decline",
+                        "WITH c AS (SELECT id, k, count(*) AS n FROM r6_par GROUP BY id) "
+                        "SELECT a.n, b.n FROM c a, c b WHERE a.k = 1 AND b.k = 2;",
+                        expect_push=False) == "2|1"
+        assert ab_check(name, "ONLY parent GROUP BY positive",
+                        "WITH c AS (SELECT id, k, count(*) AS n FROM ONLY r6_par GROUP BY id) "
+                        "SELECT a.n, b.n FROM c a, c b WHERE a.k = 1 AND b.k = 2;",
+                        expect_push=True) == "1|1"
+
+        for mode in ("off", "on"):
+            pre = ("SET client_min_messages = debug1; SET lakehouse.cte_pivot = off; "
+                   f"SET lakehouse.cte_predicate_pushdown = {mode};\n")
+            out, err = psql_both(name, pre + "ALTER SEQUENCE r6_ctr RESTART;\n"
+                                 "WITH c AS (SELECT * FROM (SELECT k, v FROM r6_t) s)\n"
+                                 "SELECT count(*) FROM c a, c b WHERE a.k::r6_chk IS NOT NULL AND a.k = 1 AND b.k = 2;\n"
+                                 "SELECT last_value FROM r6_ctr;")
+            assert out == "1\n3", ("domain CHECK side effect must be preserved", mode, out)
+            if mode == "on":
+                assert "cte-pred-pushdown: pushed" not in err, err
+
+            out, err = psql_both(name, pre + "ALTER SEQUENCE r6_ctr RESTART;\n"
+                                 "WITH c AS (SELECT * FROM (SELECT k, token FROM r6_t) s)\n"
+                                 "SELECT count(*) FROM c a, c b "
+                                 "WHERE (to_json(a.token)#>>'{}') = '1' "
+                                 "  AND a.k IN (1,4,5,6,7,8,9,10) AND b.k = 2;\n"
+                                 "SELECT last_value FROM r6_ctr;")
+            assert out == "0\n3", ("polymorphic to_json consumer cast must be preserved", mode, out)
+            if mode == "on":
+                assert "cte-pred-pushdown: pushed" not in err, err
+
+            out, err = psql_both(name, pre + "ALTER SEQUENCE r6_ctr RESTART;\n"
+                                 "WITH c AS (SELECT * FROM (SELECT k, token FROM r6_t) s)\n"
+                                 "SELECT count(*) FROM c a, c b "
+                                 "WHERE (JSON_ARRAY(a.token)->>0) = '1' "
+                                 "  AND a.k IN (1,4,5,6,7,8,9,10) AND b.k = 2;\n"
+                                 "SELECT last_value FROM r6_ctr;")
+            assert out == "0\n3", ("polymorphic JSON_ARRAY consumer cast must be preserved", mode, out)
+            if mode == "on":
+                assert "cte-pred-pushdown: pushed" not in err, err
+
+        ab_error_check(name, "domain CHECK nz 23514",
+                       "WITH c AS (SELECT * FROM (SELECT k, v FROM r6_t) s) "
+                       "SELECT count(*) FROM c a, c b WHERE a.k::r6_nz IS NOT NULL AND a.k = 1 AND b.k = 2;",
+                       "violates check constraint", "23514")
+        ab_error_check(name, "throwing consumer div/0 22012",
+                       "WITH c AS (SELECT * FROM (SELECT k, v FROM r6_t) s) "
+                       "SELECT count(*) FROM c a, c b "
+                       "WHERE 20 / a.v >= 1 AND a.k IN (1,4,5,6,7,8,9,10) AND b.k = 2;",
+                       "division by zero", "22012")
+        ab_error_check(name, "custom ORDER BY USING @< P0001",
+                       "WITH c AS (SELECT k FROM (SELECT * FROM r6_ord) s ORDER BY k USING @<) "
+                       "SELECT count(*) FROM c a, c b WHERE a.k = 1 AND b.k = 2;",
+                       "cannot compare 3", "P0001")
 
         ab_check(name, "bounded numeric(10,2) CASE div positive",
                  "WITH c AS (SELECT k, CASE b WHEN 0 THEN 0 ELSE a / b END AS q "

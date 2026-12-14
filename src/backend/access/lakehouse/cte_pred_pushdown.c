@@ -35,6 +35,7 @@
 #include "access/table.h"
 #include "access/transam.h"
 #include "access/xact.h"
+#include "catalog/pg_inherits.h"
 #include "catalog/pg_namespace.h"
 #include "catalog/pg_proc.h"
 #include "catalog/pg_type_d.h"
@@ -619,7 +620,7 @@ cte_pred_is_bounded_numeric_args(List *args)
 
 /*
  * Reject indeterminate collations (`inputcollid == InvalidOid`) whenever an
- * operand has a collatable type: PostgreSQL defers raising SQLSTATE 42P21
+ * operand has a collatable type: PostgreSQL defers raising SQLSTATE 42P22
  * ("could not determine which collation to use") until runtime evaluation.
  */
 static bool
@@ -650,13 +651,13 @@ cte_pred_has_valid_collation(List *args, Oid inputcollid)
 /*
  * LIKE / ILIKE is not total for arbitrary patterns or collations:
  *  - a pattern ending in an unescaped backslash raises SQLSTATE 22025,
- *  - an indeterminate collation raises SQLSTATE 42P21, and
+ *  - an indeterminate collation raises SQLSTATE 42P22, and
  *  - ILIKE / NOT ILIKE raise SQLSTATE 0A000 ("nondeterministic collations are
  *    not supported for ILIKE") on every row evaluation under a
  *    nondeterministic collation (like.c:187-190).
- * Admit LIKE/ILIKE only when `inputcollid` resolves to a deterministic locale
- * and the pattern is a constant text/varchar literal with an even number of
- * trailing backslashes (or NULL).
+ * Admit LIKE/ILIKE only when `inputcollid` resolves to a valid (and for ILIKE,
+ * deterministic) locale and the pattern is a constant text/varchar literal
+ * with an even number of trailing backslashes (or NULL).
  */
 static bool
 cte_pred_is_safe_like_pattern(List *args, Oid inputcollid,
@@ -699,11 +700,42 @@ cte_pred_is_safe_like_pattern(List *args, Oid inputcollid,
 	return (bs % 2) == 0;
 }
 
+/*
+ * Admit constant int4 +/- in consumer filter RHSs (e.g. `inv2.d_moy = 1 + 1`
+ * in q42/q43) only when both operands are non-NULL int4 constants whose
+ * exact 64-bit result fits in int32 without overflow.
+ */
 static bool
-cte_pred_is_safe_noncmp_opfunc(Oid opfuncid, List *args, Oid inputcollid)
+cte_pred_is_safe_const_int4_addsub(Oid opfuncid, List *args)
+{
+	Const	   *a,
+			   *b;
+	int64		res;
+
+	if (list_length(args) != 2 ||
+		!IsA(linitial(args), Const) || !IsA(lsecond(args), Const))
+		return false;
+	a = (Const *) linitial(args);
+	b = (Const *) lsecond(args);
+	if (a->constisnull || b->constisnull ||
+		a->consttype != INT4OID || b->consttype != INT4OID)
+		return false;
+	res = (opfuncid == F_INT4PL)
+		? (int64) DatumGetInt32(a->constvalue) + (int64) DatumGetInt32(b->constvalue)
+		: (int64) DatumGetInt32(a->constvalue) - (int64) DatumGetInt32(b->constvalue);
+	return res >= PG_INT32_MIN && res <= PG_INT32_MAX;
+}
+
+static bool
+cte_pred_is_safe_noncmp_opfunc(Oid opfuncid, List *args, Oid inputcollid,
+							   bool is_consumer)
 {
 	switch (opfuncid)
 	{
+		case F_INT4PL:
+		case F_INT4MI:
+			return is_consumer &&
+				cte_pred_is_safe_const_int4_addsub(opfuncid, args);
 		case F_NUMERIC_ADD:
 		case F_NUMERIC_SUB:
 		case F_NUMERIC_MUL:
@@ -725,10 +757,12 @@ cte_pred_is_safe_noncmp_opfunc(Oid opfuncid, List *args, Oid inputcollid)
 }
 
 /*
- * Provably non-throwing scalar functions and widening coercions allowed inside
- * a CTE body.  Any narrowing cast (`int2(int4)`, `numeric(numeric, typmod)`,
- * etc.), unbounded rounding (`ceil`/`floor` carry past 131,072 digits on
- * unconstrained numeric), or domain-restricted function (`sqrt`, `ln`, `power`,
+ * Provably non-throwing scalar functions and total widening coercions allowed
+ * inside a CTE body or consumer query.  Integer-to-float widenings follow
+ * PostgreSQL's total non-throwing rounding semantics (identical on both arms).
+ * Any narrowing cast (`int2(int4)`, `numeric(numeric, typmod)`, etc.),
+ * unbounded rounding (`ceil`/`floor`), `bit_length`, polymorphic dynamic-cast
+ * function (`to_json`), or domain-restricted function (`sqrt`, `ln`, `power`,
  * `substr`, etc.) is excluded and causes the rewrite to decline.
  */
 static bool
@@ -736,16 +770,16 @@ cte_pred_is_safe_func(Oid funcid, List *args)
 {
 	switch (funcid)
 	{
-			/* Lossless / non-throwing widening casts */
+			/* Total (non-throwing) widening casts */
 		case F_INT4_INT2:		/* int2 -> int4 */
 		case F_INT8_INT2:		/* int2 -> int8 */
 		case F_INT8_INT4:		/* int4 -> int8 */
 		case F_FLOAT4_INT2:		/* int2 -> float4 */
 		case F_FLOAT8_INT2:		/* int2 -> float8 */
-		case F_FLOAT4_INT4:		/* int4 -> float4 */
+		case F_FLOAT4_INT4:		/* int4 -> float4 (total; rounds >2^24) */
 		case F_FLOAT8_INT4:		/* int4 -> float8 */
-		case F_FLOAT4_INT8:		/* int8 -> float4 */
-		case F_FLOAT8_INT8:		/* int8 -> float8 */
+		case F_FLOAT4_INT8:		/* int8 -> float4 (total; rounds >2^24) */
+		case F_FLOAT8_INT8:		/* int8 -> float8 (total; rounds >2^53) */
 		case F_FLOAT8_FLOAT4:	/* float4 -> float8 */
 		case F_NUMERIC_INT2:	/* int2 -> numeric */
 		case F_NUMERIC_INT4:	/* int4 -> numeric */
@@ -756,6 +790,7 @@ cte_pred_is_safe_func(Oid funcid, List *args)
 		case F_NUMERIC_ABS:
 		case F_ABS_NUMERIC:
 		case F_SIGN_NUMERIC:
+		case F_SCALE:
 		case F_LOWER_TEXT:
 		case F_UPPER_TEXT:
 		case F_BTRIM_TEXT:
@@ -1087,12 +1122,19 @@ cte_pred_is_bounded_numeric_expr(Query *q, Node *expr, int depth)
  * body check before folding, every WHEN result folds to a Const, and the ELSE
  * is the guarded division.
  */
+typedef struct CteSafeCtx
+{
+	Query	   *cur_query;
+	bool		is_consumer;	/* walking outer consumer query vs CTE body */
+} CteSafeCtx;
+
 static bool
-cte_pred_guarded_numeric_div_case(CaseExpr *ce, Query *cur_query)
+cte_pred_guarded_numeric_div_case(CaseExpr *ce, CteSafeCtx *ctx)
 {
 	OpExpr	   *div;
 	bool		guards_zero = false;
 	ListCell   *lc;
+	Query	   *cur_query = (ctx != NULL) ? ctx->cur_query : NULL;
 
 	if (ce->arg == NULL || !IsA(ce->arg, Var) ||
 		exprType((Node *) ce->arg) != NUMERICOID ||
@@ -1107,7 +1149,7 @@ cte_pred_guarded_numeric_div_case(CaseExpr *ce, Query *cur_query)
 	if (!cte_pred_is_bounded_numeric_expr(cur_query, linitial(div->args), 0) ||
 		!cte_pred_is_bounded_numeric_expr(cur_query, lsecond(div->args), 0))
 		return false;
-	if (cte_pred_body_unsafe_walker(linitial(div->args), cur_query))
+	if (cte_pred_body_unsafe_walker(linitial(div->args), ctx))
 		return false;
 	foreach(lc, ce->args)
 	{
@@ -1115,8 +1157,8 @@ cte_pred_guarded_numeric_div_case(CaseExpr *ce, Query *cur_query)
 		Node	   *res;
 
 		/* Verify subexpressions are safe before constant-folding them. */
-		if (cte_pred_body_unsafe_walker((Node *) cw->result, cur_query) ||
-			cte_pred_body_unsafe_walker((Node *) cw->expr, cur_query))
+		if (cte_pred_body_unsafe_walker((Node *) cw->result, ctx) ||
+			cte_pred_body_unsafe_walker((Node *) cw->expr, ctx))
 			return false;
 
 		/* A literal result may sit behind a widening cast (`... THEN 0`). */
@@ -1165,11 +1207,50 @@ cte_pred_guarded_numeric_div_case(CaseExpr *ce, Query *cur_query)
  * true if any node in the CTE body is NOT provably safe to filter early.
  */
 /*
+ * Validate that a SortGroupClause's equality and ordering operators are the
+ * standard pg_catalog immutable B-tree operators for `typid` (declining custom
+ * operator classes such as `ORDER BY k USING @<` whose comparator can raise).
+ */
+static bool
+cte_pred_sortgroup_op_safe(Oid typid, Oid eqop, Oid sortop)
+{
+	TypeCacheEntry *tc = lookup_type_cache(typid, TYPECACHE_BTREE_OPFAMILY);
+
+	if (!OidIsValid(tc->btree_opf))
+		return false;
+	if (OidIsValid(eqop))
+	{
+		Oid			eqfunc = get_opcode(eqop);
+
+		if (!OidIsValid(eqfunc) ||
+			get_func_namespace(eqfunc) != PG_CATALOG_NAMESPACE ||
+			func_volatile(eqfunc) != PROVOLATILE_IMMUTABLE ||
+			get_op_opfamily_strategy(eqop, tc->btree_opf) != BTEqualStrategyNumber)
+			return false;
+	}
+	if (OidIsValid(sortop))
+	{
+		Oid			sortfunc = get_opcode(sortop);
+		int			strat;
+
+		if (!OidIsValid(sortfunc) ||
+			get_func_namespace(sortfunc) != PG_CATALOG_NAMESPACE ||
+			func_volatile(sortfunc) != PROVOLATILE_IMMUTABLE)
+			return false;
+		strat = get_op_opfamily_strategy(sortop, tc->btree_opf);
+		if (strat != BTLessStrategyNumber && strat != BTGreaterStrategyNumber)
+			return false;
+	}
+	return true;
+}
+
+/*
  * Verify every SortGroupClause key (GROUP BY, DISTINCT, ORDER BY, WINDOW
- * PARTITION/ORDER, aggregate ORDER/DISTINCT) has a safe scalar type with a
- * resolved collation.  Composite/record keys (e.g. ROW(json_col)) can raise
- * SQLSTATE 42883 at runtime when two rows are compared, and unresolved
- * collations raise 42P22.
+ * PARTITION/ORDER, aggregate ORDER/DISTINCT) has a safe scalar type, a
+ * resolved collation, and standard pg_catalog B-tree operators.  Composite /
+ * record keys (e.g. ROW(json_col)) can raise SQLSTATE 42883, unresolved
+ * collations raise 42P22, and custom USING operators can execute arbitrary
+ * throwing user functions.
  */
 static bool
 cte_pred_sortgroup_list_safe(List *sglist, List *tlist)
@@ -1189,6 +1270,8 @@ cte_pred_sortgroup_list_safe(List *sglist, List *tlist)
 			return false;
 		if (type_is_collatable(typid) &&
 			!OidIsValid(exprCollation((Node *) tle->expr)))
+			return false;
+		if (!cte_pred_sortgroup_op_safe(typid, sgc->eqop, sgc->sortop))
 			return false;
 	}
 	return true;
@@ -1236,9 +1319,11 @@ cte_pred_is_total_widening(Oid src_type, int32 src_typmod,
 
 /*
  * Verify every column of a SetOperationStmt branch converts to the setop's
- * result `(colTypes, colTypmods)` via a total lossless widening (or identity).
- * PostgreSQL supplies cross-type branch coercions during planning, so raw
- * branch targetlists do not show a FuncExpr for e.g. `date -> timestamp`.
+ * result `(colTypes, colTypmods)` via a total (non-throwing) widening (or
+ * identity; integer-to-float widenings follow PostgreSQL's total rounding
+ * semantics identically on both arms).  PostgreSQL supplies cross-type branch
+ * coercions during planning, so raw branch targetlists do not show a FuncExpr
+ * for e.g. `date -> timestamp`.
  */
 static bool
 cte_pred_setop_branch_types_safe(Query *q, Node *branch,
@@ -1354,14 +1439,16 @@ cte_pred_has_omitted_defaults_walker(Node *node, void *context)
 static bool
 cte_pred_body_unsafe_walker(Node *node, void *context)
 {
+	CteSafeCtx *ctx = (CteSafeCtx *) context;
+	bool		is_consumer = (ctx != NULL && ctx->is_consumer);
+
 	if (node == NULL)
 		return false;
 
 	switch (nodeTag(node))
 	{
 		case T_CaseExpr:
-			if (cte_pred_guarded_numeric_div_case((CaseExpr *) node,
-												  (Query *) context))
+			if (cte_pred_guarded_numeric_div_case((CaseExpr *) node, ctx))
 				return false;
 			return expression_tree_walker(node, cte_pred_body_unsafe_walker,
 										  context);
@@ -1369,7 +1456,9 @@ cte_pred_body_unsafe_walker(Node *node, void *context)
 		case T_Query:
 			{
 				Query	   *q = (Query *) node;
+				CteSafeCtx	child_ctx;
 				ListCell   *lc;
+				int			flags = is_consumer ? QTW_IGNORE_CTE_SUBQUERIES : 0;
 
 				if (q->commandType != CMD_SELECT ||
 					q->rowMarks != NIL ||
@@ -1400,12 +1489,32 @@ cte_pred_body_unsafe_walker(Node *node, void *context)
 						return true;
 					if (rte->rtekind == RTE_RELATION)
 					{
-						Relation	rel = table_open(rte->relid, NoLock);
-						TupleConstr *constr = RelationGetDescr(rel)->constr;
-						bool		has_virt = constr && constr->has_generated_virtual;
+						Relation	rel;
+						TupleConstr *constr;
+						bool		has_virt;
 
+						/*
+						 * Traditional inheritance does not enforce a parent
+						 * primary key across children, so pushing a filter on
+						 * a parent-dependent column below GROUP BY can change
+						 * group counts.  Decline inherited scans inside the
+						 * CTE producer; ONLY scans (rte->inh == false) stay
+						 * eligible.
+						 */
+						if (!is_consumer && rte->inh &&
+							(rte->relkind == RELKIND_PARTITIONED_TABLE ||
+							 has_subclass(rte->relid)))
+							return true;
+						rel = table_open(rte->relid, NoLock);
+						constr = RelationGetDescr(rel)->constr;
+						has_virt = constr && constr->has_generated_virtual;
 						table_close(rel, NoLock);
 						if (has_virt)
+							return true;
+					}
+					else if (rte->rtekind == RTE_CTE)
+					{
+						if (!is_consumer)
 							return true;
 					}
 					else if (rte->rtekind != RTE_SUBQUERY &&
@@ -1415,8 +1524,10 @@ cte_pred_body_unsafe_walker(Node *node, void *context)
 							 rte->rtekind != RTE_RESULT)
 						return true;
 				}
+				child_ctx.cur_query = q;
+				child_ctx.is_consumer = is_consumer;
 				return query_tree_walker(q, cte_pred_body_unsafe_walker,
-										 (void *) q, 0);
+										 &child_ctx, flags);
 			}
 
 		case T_SubLink:
@@ -1475,7 +1586,8 @@ cte_pred_body_unsafe_walker(Node *node, void *context)
 				if (!cte_pred_is_safe_btree_cmp_op(op->opno, op->opfuncid,
 												   op->args, false) &&
 					!cte_pred_is_safe_noncmp_opfunc(op->opfuncid, op->args,
-													op->inputcollid))
+													op->inputcollid,
+													is_consumer))
 					return true;
 				return expression_tree_walker(node, cte_pred_body_unsafe_walker,
 											  context);
@@ -1516,19 +1628,37 @@ cte_pred_body_unsafe_walker(Node *node, void *context)
 											  context);
 			}
 
+		case T_CoerceViaIO:
+			{
+				CoerceViaIO *cio = (CoerceViaIO *) node;
+
+				/*
+				 * Only numeric::text / text::text in consumer output
+				 * projections is total; all other I/O coercions (text::int,
+				 * enum::json, etc.) can raise or invoke user functions.
+				 */
+				if (!is_consumer || cio->resulttype != TEXTOID ||
+					(exprType((Node *) cio->arg) != NUMERICOID &&
+					 exprType((Node *) cio->arg) != TEXTOID))
+					return true;
+				return expression_tree_walker(node, cte_pred_body_unsafe_walker,
+											  context);
+			}
+
 		case T_SetOperationStmt:
 			{
 				SetOperationStmt *setop = (SetOperationStmt *) node;
+				Query	   *cur_q = (ctx != NULL) ? ctx->cur_query : NULL;
 
 				/*
 				 * Validate implicit cross-type branch coercions (e.g. `date
 				 * -> timestamp` can raise 22008 on dates past 294276).
 				 */
-				if (!cte_pred_setop_branch_types_safe((Query *) context,
+				if (!cte_pred_setop_branch_types_safe(cur_q,
 													  setop->larg,
 													  setop->colTypes,
 													  setop->colTypmods, 0) ||
-					!cte_pred_setop_branch_types_safe((Query *) context,
+					!cte_pred_setop_branch_types_safe(cur_q,
 													  setop->rarg,
 													  setop->colTypes,
 													  setop->colTypmods, 0))
@@ -1537,7 +1667,8 @@ cte_pred_body_unsafe_walker(Node *node, void *context)
 				/*
 				 * Every set operation except UNION ALL (including INTERSECT
 				 * ALL and EXCEPT ALL) implicitly compares every output
-				 * column; require safe scalar types and resolved collations.
+				 * column; require safe scalar types, resolved collations, and
+				 * standard pg_catalog B-tree comparison operators.
 				 */
 				if (!(setop->op == SETOP_UNION && setop->all) ||
 					setop->groupClauses != NIL)
@@ -1553,6 +1684,23 @@ cte_pred_body_unsafe_walker(Node *node, void *context)
 						if (!cte_pred_is_safe_scalar_type(typid))
 							return true;
 						if (type_is_collatable(typid) && !OidIsValid(collid))
+							return true;
+					}
+				}
+				if (setop->groupClauses != NIL)
+				{
+					ListCell   *gc,
+							   *tc;
+
+					if (list_length(setop->groupClauses) != list_length(setop->colTypes))
+						return true;
+					forboth(gc, setop->groupClauses, tc, setop->colTypes)
+					{
+						SortGroupClause *sgc = lfirst_node(SortGroupClause, gc);
+
+						if (!cte_pred_sortgroup_op_safe(lfirst_oid(tc),
+														sgc->eqop,
+														sgc->sortop))
 							return true;
 					}
 				}
@@ -1580,6 +1728,7 @@ cte_pred_body_unsafe_walker(Node *node, void *context)
 		case T_Var:
 		case T_Const:
 		case T_RelabelType:
+		case T_CollateExpr:
 		case T_BoolExpr:
 		case T_NullTest:
 		case T_BooleanTest:
@@ -1649,15 +1798,24 @@ lakehouse_cte_pred_pushdown_apply(Query *parse, LakehouseCtePredScope in_scope)
 		return false;
 
 	/*
-	 * Restricting the rows emitted by a CTE changes which rows reach volatile
-	 * predicates or expressions in the containing consumer query: decline if
-	 * the containing query itself contains any volatile function or any
-	 * function call omitting defaulted arguments (which expand later and can
-	 * hide volatile expressions).
+	 * Positive consumer safety check: restricting rows emitted by a CTE
+	 * changes which rows reach consumer expressions (volatile functions,
+	 * omitted defaulted arguments, domain CHECK constraints, polymorphic
+	 * dynamic casts such as to_json / JSON_ARRAY, throwing predicates such as
+	 * 20 / a.v, or custom sort operators).  Require the containing consumer
+	 * query itself to pass the same positive non-throwing allowlist.
 	 */
 	if (contain_volatile_functions((Node *) parse) ||
 		cte_pred_has_omitted_defaults_walker((Node *) parse, NULL))
 		return false;
+	{
+		CteSafeCtx	consumer_ctx;
+
+		consumer_ctx.cur_query = parse;
+		consumer_ctx.is_consumer = true;
+		if (cte_pred_body_unsafe_walker((Node *) parse, &consumer_ctx))
+			return false;
+	}
 
 	cte_pred_flatten_and(parse->jointree->quals, &flat_quals);
 	if (flat_quals == NIL)
@@ -1722,8 +1880,14 @@ lakehouse_cte_pred_pushdown_apply(Query *parse, LakehouseCtePredScope in_scope)
 		octx.found = false;
 		if (cte_has_outer_refs_walker((Node *) cq, &octx))
 			continue;
-		if (cte_pred_body_unsafe_walker((Node *) cq, NULL))
-			continue;
+		{
+			CteSafeCtx	body_ctx;
+
+			body_ctx.cur_query = cq;
+			body_ctx.is_consumer = false;
+			if (cte_pred_body_unsafe_walker((Node *) cq, &body_ctx))
+				continue;
+		}
 
 		natts = list_length(cte->ctecoltypes);
 		if (natts <= 0)

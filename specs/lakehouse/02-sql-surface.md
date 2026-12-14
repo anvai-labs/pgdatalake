@@ -333,19 +333,26 @@ predicates shared across every reference (`P_1 OR ... OR P_k`; equalities on one
 column fold to `= ANY`), delegating
 pushdown legality through subqueries, `GROUP BY`, `UNION ALL`, `WINDOW`, and
 `LIMIT` to PostgreSQL's own `pull_up_subqueries` and `qual_is_pushdown_safe`.
-A CTE whose body contains any expression outside a strict non-throwing
-allowlist (total scalar B-tree comparisons with resolved collations,
-validated constant-pattern `LIKE` and deterministic-collation `ILIKE`,
-lossless widening casts, non-throwing text/numeric helpers, bounded
-`numeric(p,s)` arithmetic/rounding (`ceil`/`floor`) or bounded-operand
-zero-guarded `CASE x WHEN 0 ... ELSE a / x END` division, 1-D scalar
-`ArrayExpr`, `EXISTS` sublinks, safe scalar sort/group/distinct/window/setop
-keys with resolved collations (including `INTERSECT ALL` and `EXCEPT ALL`),
-total lossless set-operation branch coercions, and safe integer/bounded-numeric
-aggregates and window functions — `sum(int4)` accumulates in `int8`,
-overflowing only beyond ~4.3×10⁹ near-`INT4_MAX` rows in one group — while
-excluding volatile consumers or calls omitting defaulted arguments, nested row
-locks, scalar sublinks, data-dependent `LIKE` patterns,
+A CTE whose body or containing consumer query contains any expression outside
+a strict positive non-throwing allowlist (total scalar B-tree comparisons with
+resolved collations, validated constant-pattern `LIKE` and
+deterministic-collation `ILIKE`, total non-throwing widening casts — note
+PostgreSQL integer-to-float widenings are total and round identically on both
+arms — non-throwing text/numeric helpers, bounded `numeric(p,s)`
+arithmetic/rounding (`ceil`/`floor`) or bounded-operand zero-guarded
+`CASE x WHEN 0 ... ELSE a / x END` division, non-overflowing constant `int4`
+addition/subtraction and `numeric::text` formatting in consumer queries, 1-D
+scalar `ArrayExpr`, `EXISTS` sublinks, safe scalar
+sort/group/distinct/window/setop keys with resolved collations and standard
+`pg_catalog` B-tree operators (including `INTERSECT ALL` and `EXCEPT ALL`),
+total non-throwing set-operation branch coercions, and safe
+integer/bounded-numeric aggregates and window functions — `sum(int4)`
+accumulates in `int8`, overflowing only beyond ~4.3×10⁹ near-`INT4_MAX` rows
+in one group — while excluding inherited/partitioned producer scans (`ONLY`
+stays eligible), volatile or throwing consumers, calls omitting defaulted
+arguments, domain `CHECK` coercions, polymorphic dynamic-cast functions
+(`to_json`, `JSON_ARRAY`), custom sort/equality operators (`ORDER BY ... USING`),
+nested row locks, scalar sublinks, data-dependent `LIKE` patterns,
 nondeterministic-collation `ILIKE`, unresolved collations, composite
 sort/group/distinct/setop keys, non-total set-operation coercions (such as
 `date` to `timestamp`), unbounded numeric quotients or rounding, `bit_length`,
