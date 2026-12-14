@@ -384,7 +384,92 @@ def main():
         ):
             ab_error_check(name, label, q_err, msg)
 
-        print("cte-pred-pushdown-check: ok (q42/q43, range+IN, UNION ALL, LIMIT, WINDOW, declines, numeric, ICU, outer-joins, throwing-allowlist)")
+        # 10. Round-2 review pins: nested row marks (two-session lock parity),
+        #     scalar SubLink (21000), data-dependent LIKE (22025), unbounded
+        #     CASE numeric quotient overflow (22003), multidimensional
+        #     ArrayExpr (2202E), plus positive controls for each.
+        sql(name, """
+            CREATE TABLE r2_t (k int, s text, a numeric, b numeric, u int[], v int[]);
+            INSERT INTO r2_t VALUES
+                (1, 'ab', 1, 1, '{1}', '{1}'),
+                (2, 'xy', 2, 2, '{2}', '{2}'),
+                (3, 'a' || chr(92), 1e130000, 1e-16000, '{1}', '{2,3}');
+            CREATE TABLE r2_z (k int, x int);
+            INSERT INTO r2_z VALUES (3, 1), (3, 2);
+            CREATE TABLE r2_bnd (k int, a numeric(10,2), b numeric(10,2));
+            INSERT INTO r2_bnd VALUES (1, 10.00, 2.00), (2, 20.00, 4.00), (3, 30.00, 0.00);
+        """)
+        for label, expr, msg in (
+            ("scalar SubLink 21000",
+             "(SELECT x FROM r2_z WHERE r2_z.k = t.k)",
+             "more than one row returned by a subquery used as an expression"),
+            ("data-dependent LIKE 22025",
+             "'abc' LIKE s",
+             "LIKE pattern must not end with escape character"),
+            ("unbounded CASE numeric div 22003",
+             "CASE b WHEN 0 THEN 0 ELSE a / b END",
+             "value overflows numeric format"),
+            ("multidimensional ArrayExpr 2202E",
+             "ARRAY[u, v]",
+             "multidimensional arrays must have array expressions with matching dimensions"),
+        ):
+            q_r2 = (f"WITH c AS (SELECT k, {expr} AS bad FROM (SELECT * FROM r2_t) t) "
+                    "SELECT count(*) FROM c a, c b WHERE a.k = 1 AND b.k = 2;")
+            ab_error_check(name, label, q_r2, msg)
+
+        # Positive controls: safe constant LIKE, bounded numeric(10,2) CASE div,
+        # and 1-D scalar ArrayExpr still push cleanly with exact parity.
+        ab_check(name, "constant-pattern LIKE positive",
+                 "WITH c AS (SELECT k, s LIKE 'a%' AS m FROM (SELECT * FROM r2_t) t) "
+                 "SELECT count(*) FROM c a, c b WHERE a.k = 1 AND b.k = 2;",
+                 expect_push=True)
+        ab_check(name, "bounded numeric(10,2) CASE div positive",
+                 "WITH c AS (SELECT k, CASE b WHEN 0 THEN 0 ELSE a / b END AS q "
+                 "FROM (SELECT * FROM r2_bnd) t) "
+                 "SELECT a.q, b.q FROM c a, c b WHERE a.k = 1 AND b.k = 2;",
+                 expect_push=True)
+        ab_check(name, "1-D scalar ArrayExpr positive",
+                 "WITH c AS (SELECT k, ARRAY[k, 1] AS arr FROM (SELECT * FROM r2_t) t) "
+                 "SELECT a.arr, b.arr FROM c a, c b WHERE a.k = 1 AND b.k = 2;",
+                 expect_push=True)
+
+        # Two-session nested row-mark regression: FOR UPDATE and FOR SHARE
+        # inside an RTE_SUBQUERY must decline pushdown so row 3 stays locked;
+        # without row marks, session B still sees all rows 1, 2, 3.
+        for lock_clause, expect_unlocked in (
+            ("FOR UPDATE", ""),
+            ("FOR SHARE", ""),
+            ("", "1\n2\n3"),
+        ):
+            for mode in ("off", "on"):
+                sess_a = subprocess.Popen(
+                    PSQL + ["-d", name],
+                    stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                    text=True, env=dict(os.environ, PGCONNECT_TIMEOUT="5"))
+                try:
+                    sess_a.stdin.write(
+                        f"BEGIN;\n"
+                        f"SET LOCAL lakehouse.cte_pivot = off;\n"
+                        f"SET LOCAL lakehouse.cte_predicate_pushdown = {mode};\n"
+                        f"WITH c AS (SELECT k FROM (SELECT * FROM r2_t {lock_clause}) t)\n"
+                        f"SELECT count(*) FROM c a, c b WHERE a.k = 1 AND b.k = 2;\n"
+                        f"SELECT 'LOCKED_READY';\n"
+                    )
+                    sess_a.stdin.flush()
+                    cnt_line = sess_a.stdout.readline().strip()
+                    ready_line = sess_a.stdout.readline().strip()
+                    assert cnt_line == "1" and ready_line == "LOCKED_READY", (
+                        lock_clause, mode, cnt_line, ready_line)
+                    seen_b, _ = psql_both(name, "SELECT k FROM r2_t ORDER BY k FOR UPDATE SKIP LOCKED;")
+                    assert seen_b == expect_unlocked, (
+                        f"nested row mark ({lock_clause or 'none'}, {mode}): "
+                        f"session B saw {seen_b!r}, expected {expect_unlocked!r}")
+                finally:
+                    sess_a.stdin.write("ROLLBACK;\n\\q\n")
+                    sess_a.stdin.flush()
+                    sess_a.communicate(timeout=10)
+
+        print("cte-pred-pushdown-check: ok (q42/q43, range+IN, UNION ALL, LIMIT, WINDOW, declines, numeric, ICU, outer-joins, throwing-allowlist, r2-locks+errors)")
     finally:
         sql("postgres", f"DROP DATABASE IF EXISTS {name} WITH (FORCE)")
 

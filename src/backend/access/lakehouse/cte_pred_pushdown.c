@@ -47,6 +47,7 @@
 #include "utils/lsyscache.h"
 #include "utils/rel.h"
 #include "utils/typcache.h"
+#include "varatt.h"
 
 #include "cte_pred_pushdown.h"
 
@@ -613,6 +614,47 @@ cte_pred_is_bounded_numeric_args(List *args)
 	return true;
 }
 
+/*
+ * LIKE / ILIKE is not total for arbitrary patterns: a pattern ending in an
+ * unescaped backslash raises SQLSTATE 22025 ("LIKE pattern must not end with
+ * escape character").  Admit LIKE/ILIKE only when the pattern is a constant
+ * text/varchar literal with an even number of trailing backslashes (or NULL).
+ */
+static bool
+cte_pred_is_safe_like_pattern(List *args)
+{
+	Node	   *pat;
+	Const	   *k;
+	text	   *t;
+	const char *p;
+	int			len;
+	int			bs = 0;
+
+	if (list_length(args) != 2)
+		return false;
+	pat = (Node *) lsecond(args);
+	if (IsA(pat, RelabelType))
+		pat = (Node *) ((RelabelType *) pat)->arg;
+	if (!IsA(pat, Const))
+		return false;
+	k = (Const *) pat;
+	if (k->constisnull)
+		return true;
+	if (k->consttype != TEXTOID && k->consttype != VARCHAROID)
+		return false;
+	t = DatumGetTextPP(k->constvalue);
+	p = VARDATA_ANY(t);
+	len = VARSIZE_ANY_EXHDR(t);
+	while (len > 0 && p[len - 1] == '\\')
+	{
+		bs++;
+		len--;
+	}
+	if ((Pointer) t != DatumGetPointer(k->constvalue))
+		pfree(t);
+	return (bs % 2) == 0;
+}
+
 static bool
 cte_pred_is_safe_noncmp_opfunc(Oid opfuncid, List *args)
 {
@@ -624,13 +666,14 @@ cte_pred_is_safe_noncmp_opfunc(Oid opfuncid, List *args)
 			return cte_pred_is_bounded_numeric_args(args);
 		case F_NUMERIC_UMINUS:
 		case F_NUMERIC_UPLUS:
+			return true;
 		case F_TEXTLIKE:
 		case F_TEXTNLIKE:
 		case F_TEXTICLIKE:
 		case F_TEXTICNLIKE:
 		case F_BPCHARLIKE:
 		case F_BPCHARNLIKE:
-			return true;
+			return cte_pred_is_safe_like_pattern(args);
 		default:
 			return false;
 	}
@@ -872,14 +915,128 @@ cte_pred_is_zero_const(Node *node)
 static bool cte_pred_body_unsafe_walker(Node *node, void *context);
 
 /*
- * Admit `CASE denom WHEN 0 THEN safe ELSE num / denom END` (e.g. coefficient
- * of variation `CASE mean WHEN 0 THEN 0 ELSE stdev / mean END`) where the
- * numeric division is statically guarded against a zero divisor: every WHEN
- * expression and result passes the non-throwing body check before folding,
- * every WHEN result folds to a Const, and the ELSE is the guarded division.
+ * Prove that a numeric expression has a bounded magnitude and scale so a
+ * nonzero quotient `num / denom` cannot overflow PostgreSQL's 131,068-digit
+ * numeric format (SQLSTATE 22003): either a bounded `numeric(p,s)` typmod
+ * (p <= 1000, s <= p), a widening integer-to-numeric cast, an integer or
+ * bounded-numeric aggregate (`avg`/`stddev*`/`var*`/`sum`), or a Var tracing
+ * through non-setop `RTE_SUBQUERY` / `RTE_GROUP` layers to one of those.
+ * Arbitrary unconstrained `numeric` columns (e.g. `1e130000 / 1e-16000`) are
+ * rejected.
  */
 static bool
-cte_pred_guarded_numeric_div_case(CaseExpr *ce)
+cte_pred_is_bounded_numeric_expr(Query *q, Node *expr, int depth)
+{
+	if (expr == NULL || depth > 8)
+		return false;
+	if (exprType(expr) != NUMERICOID)
+		return false;
+	if (exprTypmod(expr) >= VARHDRSZ)
+		return true;
+	if (IsA(expr, Aggref))
+	{
+		Aggref	   *agg = (Aggref *) expr;
+
+		if (agg->aggdirectargs != NIL)
+			return false;
+		switch (agg->aggfnoid)
+		{
+			case F_SUM_INT8:
+			case F_AVG_INT2:
+			case F_AVG_INT4:
+			case F_AVG_INT8:
+			case F_STDDEV_INT2:
+			case F_STDDEV_INT4:
+			case F_STDDEV_INT8:
+			case F_STDDEV_SAMP_INT2:
+			case F_STDDEV_SAMP_INT4:
+			case F_STDDEV_SAMP_INT8:
+			case F_STDDEV_POP_INT2:
+			case F_STDDEV_POP_INT4:
+			case F_STDDEV_POP_INT8:
+			case F_VARIANCE_INT2:
+			case F_VARIANCE_INT4:
+			case F_VARIANCE_INT8:
+			case F_VAR_SAMP_INT2:
+			case F_VAR_SAMP_INT4:
+			case F_VAR_SAMP_INT8:
+			case F_VAR_POP_INT2:
+			case F_VAR_POP_INT4:
+			case F_VAR_POP_INT8:
+				return true;
+			case F_SUM_NUMERIC:
+			case F_AVG_NUMERIC:
+			case F_STDDEV_NUMERIC:
+			case F_STDDEV_SAMP_NUMERIC:
+			case F_STDDEV_POP_NUMERIC:
+			case F_VARIANCE_NUMERIC:
+			case F_VAR_SAMP_NUMERIC:
+			case F_VAR_POP_NUMERIC:
+				if (list_length(agg->args) == 1)
+				{
+					TargetEntry *te = linitial_node(TargetEntry, agg->args);
+
+					return cte_pred_is_bounded_numeric_expr(q, (Node *) te->expr,
+															depth + 1);
+				}
+				return false;
+			default:
+				return false;
+		}
+	}
+	if (IsA(expr, FuncExpr))
+	{
+		FuncExpr   *fn = (FuncExpr *) expr;
+
+		return fn->funcid == F_NUMERIC_INT2 ||
+			fn->funcid == F_NUMERIC_INT4 ||
+			fn->funcid == F_NUMERIC_INT8;
+	}
+	if (IsA(expr, Var) && q != NULL)
+	{
+		Var		   *v = (Var *) expr;
+
+		if (v->varlevelsup != 0 || v->varno <= 0 ||
+			v->varno > list_length(q->rtable))
+			return false;
+		{
+			RangeTblEntry *rte = rt_fetch(v->varno, q->rtable);
+
+			if (rte->rtekind == RTE_SUBQUERY && rte->subquery != NULL &&
+				rte->subquery->setOperations == NULL)
+			{
+				TargetEntry *tle = get_tle_by_resno(rte->subquery->targetList,
+													v->varattno);
+
+				if (tle != NULL)
+					return cte_pred_is_bounded_numeric_expr(rte->subquery,
+															(Node *) tle->expr,
+															depth + 1);
+			}
+			else if (rte->rtekind == RTE_GROUP && v->varattno > 0 &&
+					 v->varattno <= list_length(rte->groupexprs))
+			{
+				Node	   *gexpr = (Node *) list_nth(rte->groupexprs,
+													  v->varattno - 1);
+
+				return cte_pred_is_bounded_numeric_expr(q, gexpr, depth + 1);
+			}
+		}
+	}
+	return false;
+}
+
+/*
+ * Admit `CASE denom WHEN 0 THEN safe ELSE num / denom END` (e.g. coefficient
+ * of variation `CASE mean WHEN 0 THEN 0 ELSE stdev / mean END`) where the
+ * numeric division is statically guarded against BOTH division by zero
+ * (22012) and quotient overflow (22003): both numerator and denominator are
+ * proven bounded, every WHEN expression and result passes the non-throwing
+ * body check before folding, every WHEN result folds to a Const, and the ELSE
+ * is the guarded division.
+ */
+static bool
+cte_pred_guarded_numeric_div_case(CaseExpr *ce, Query *cur_query)
 {
 	OpExpr	   *div;
 	bool		guards_zero = false;
@@ -895,7 +1052,10 @@ cte_pred_guarded_numeric_div_case(CaseExpr *ce)
 		return false;
 	if (!equal(lsecond(div->args), ce->arg))
 		return false;
-	if (cte_pred_body_unsafe_walker(linitial(div->args), NULL))
+	if (!cte_pred_is_bounded_numeric_expr(cur_query, linitial(div->args), 0) ||
+		!cte_pred_is_bounded_numeric_expr(cur_query, lsecond(div->args), 0))
+		return false;
+	if (cte_pred_body_unsafe_walker(linitial(div->args), cur_query))
 		return false;
 	foreach(lc, ce->args)
 	{
@@ -903,8 +1063,8 @@ cte_pred_guarded_numeric_div_case(CaseExpr *ce)
 		Node	   *res;
 
 		/* Verify subexpressions are safe before constant-folding them. */
-		if (cte_pred_body_unsafe_walker((Node *) cw->result, NULL) ||
-			cte_pred_body_unsafe_walker((Node *) cw->expr, NULL))
+		if (cte_pred_body_unsafe_walker((Node *) cw->result, cur_query) ||
+			cte_pred_body_unsafe_walker((Node *) cw->expr, cur_query))
 			return false;
 
 		/* A literal result may sit behind a widening cast (`... THEN 0`). */
@@ -944,11 +1104,13 @@ cte_pred_guarded_numeric_div_case(CaseExpr *ce)
 
 /*
  * Strict allowlist ensuring filtering unused rows out of the CTE cannot
- * suppress a runtime error (division by zero, fixed-width integer or float
- * overflow, domain-restricted math/string functions, narrowing/domain/I-O
- * casts, negative LIMIT or window frame offsets, TABLESAMPLE, SRFs) or
- * trigger a late-expanded virtual generated column.  Returns true if any node
- * in the CTE body is NOT provably safe to filter early.
+ * suppress a runtime error (division by zero, fixed-width integer/float or
+ * unbounded numeric overflow, data-dependent LIKE patterns, scalar SubLink
+ * cardinality errors, multidimensional ArrayExpr shape errors, domain-restricted
+ * math/string functions, narrowing/domain/I-O casts, negative LIMIT or window
+ * frame offsets, TABLESAMPLE, SRFs), skip nested row locks (`FOR UPDATE`/
+ * `FOR SHARE`), or trigger a late-expanded virtual generated column.  Returns
+ * true if any node in the CTE body is NOT provably safe to filter early.
  */
 static bool
 cte_pred_body_unsafe_walker(Node *node, void *context)
@@ -959,7 +1121,8 @@ cte_pred_body_unsafe_walker(Node *node, void *context)
 	switch (nodeTag(node))
 	{
 		case T_CaseExpr:
-			if (cte_pred_guarded_numeric_div_case((CaseExpr *) node))
+			if (cte_pred_guarded_numeric_div_case((CaseExpr *) node,
+												  (Query *) context))
 				return false;
 			return expression_tree_walker(node, cte_pred_body_unsafe_walker,
 										  context);
@@ -969,6 +1132,10 @@ cte_pred_body_unsafe_walker(Node *node, void *context)
 				Query	   *q = (Query *) node;
 				ListCell   *lc;
 
+				if (q->commandType != CMD_SELECT ||
+					q->rowMarks != NIL ||
+					q->hasModifyingCTE)
+					return true;
 				if (!cte_pred_is_nonneg_limit(q->limitCount) ||
 					!cte_pred_is_nonneg_limit(q->limitOffset))
 					return true;
@@ -1003,13 +1170,20 @@ cte_pred_body_unsafe_walker(Node *node, void *context)
 						return true;
 				}
 				return query_tree_walker(q, cte_pred_body_unsafe_walker,
-										 context, 0);
+										 (void *) q, 0);
 			}
 
 		case T_SubLink:
 			{
 				SubLink    *sl = (SubLink *) node;
 
+				/*
+				 * Scalar / multiexpr / rowcompare / array sublinks can raise
+				 * SQLSTATE 21000 ("more than one row returned by a subquery")
+				 * or shape errors on filtered rows.  Admit only EXISTS.
+				 */
+				if (sl->subLinkType != EXISTS_SUBLINK)
+					return true;
 				if (cte_pred_body_unsafe_walker(sl->testexpr, context))
 					return true;
 				if (!IsA(sl->subselect, Query))
@@ -1087,6 +1261,22 @@ cte_pred_body_unsafe_walker(Node *node, void *context)
 											  context);
 			}
 
+		case T_ArrayExpr:
+			{
+				ArrayExpr  *arr = (ArrayExpr *) node;
+
+				/*
+				 * Multidimensional array construction raises SQLSTATE 2202E
+				 * when sub-arrays differ in shape.  Admit only 1-D arrays of
+				 * safe scalar elements.
+				 */
+				if (arr->multidims ||
+					!cte_pred_is_safe_scalar_type(arr->element_typeid))
+					return true;
+				return expression_tree_walker(node, cte_pred_body_unsafe_walker,
+											  context);
+			}
+
 			/* Non-throwing structural / combinator nodes */
 		case T_Var:
 		case T_Const:
@@ -1102,7 +1292,6 @@ cte_pred_body_unsafe_walker(Node *node, void *context)
 		case T_JoinExpr:
 		case T_RangeTblRef:
 		case T_List:
-		case T_ArrayExpr:
 		case T_SetOperationStmt:
 		case T_RowExpr:
 		case T_FieldSelect:
