@@ -21,6 +21,7 @@ struct Fixture {
     hints: Vec<IntegerPredicate>,
     token: ReadCancellation,
     rest: bool,
+    required: Option<crate::published_reader::run::S3DataValidatorLimits>,
     validators: Option<crate::published_reader::run::S3DataValidators>,
     ranges: Option<ReaderCache>,
 }
@@ -48,6 +49,7 @@ impl Fixture {
             hints: Vec::new(),
             token: ReadCancellation::default(),
             rest: false,
+            required: None,
             validators: None,
             ranges: None,
         }
@@ -107,6 +109,9 @@ impl Fixture {
         }
         .with_integer_pruning(self.hints.clone())
         .with_inventory_cache(&self.cache);
+        if let Some(limits) = self.required {
+            options = options.require_data_validators(limits);
+        }
         if let Some(validators) = &self.validators {
             options = options.with_data_validators(validators.clone());
         }

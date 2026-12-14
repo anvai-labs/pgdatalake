@@ -47,6 +47,61 @@ pub struct S3DataValidators {
     pub files: std::collections::BTreeMap<String, String>,
 }
 
+/// Per-open limits on a required, independently authenticated S3 proof.
+/// The host must separately limit input decoding before constructing the map.
+#[derive(Clone, Copy, Debug)]
+pub struct S3DataValidatorLimits {
+    /// Also bounds the number of borrowed paths requested for unordered comparison.
+    pub max_files: usize,
+    /// Sum of all owned string capacities, including identity fields, URIs and tags.
+    /// Map nodes and allocator overhead are outside this byte count.
+    pub max_string_bytes: usize,
+}
+
+impl S3DataValidatorLimits {
+    fn admit(
+        self,
+        catalog: Option<&CatalogReplay<'_>>,
+        evidence: Option<&S3DataValidators>,
+    ) -> Result<(), VisibleReadError> {
+        if !matches!(
+            catalog.map(|c| &c.route),
+            Some(CatalogRoute::Native(Some(_)) | CatalogRoute::Rest(_))
+        ) {
+            return Err(VisibleReadError::Unsupported(
+                "required data validators need an identified S3 catalog route".into(),
+            ));
+        }
+        let proof = evidence.ok_or_else(|| {
+            VisibleReadError::BindingChanged("required published data validators are absent".into())
+        })?;
+        if proof.files.len() > self.max_files {
+            return Err(VisibleReadError::Unsupported(
+                "published data validators exceed the file limit".into(),
+            ));
+        }
+        let identity = [
+            &proof.installation,
+            &proof.authority,
+            &proof.profile,
+            &proof.binding_id,
+            &proof.storage_endpoint,
+            &proof.signing_region,
+            &proof.manifest_list_sha256,
+        ];
+        let entries = proof.files.iter().flat_map(|(uri, tag)| [uri, tag]);
+        let mut remaining = self.max_string_bytes;
+        for field in identity.into_iter().chain(entries) {
+            remaining = remaining.checked_sub(field.capacity()).ok_or_else(|| {
+                VisibleReadError::Unsupported(
+                    "published data validators exceed the string budget".into(),
+                )
+            })?;
+        }
+        Ok(())
+    }
+}
+
 /// Per-attempt scan options. Coverage is independent of the immutable
 /// assignment and never replaces the host's exact predicate.
 pub struct RunReadOptions {
@@ -55,6 +110,7 @@ pub struct RunReadOptions {
     expected_schema: Option<super::SchemaRef>,
     growth: ReadWindowGrowth,
     reader_cache: Option<ReaderCache>,
+    required_validators: Option<S3DataValidatorLimits>,
     data_validators: Option<S3DataValidators>,
     pub(super) inventory_cache: Option<InventoryCache>,
 }
@@ -118,6 +174,15 @@ impl S3DataValidators {
 }
 
 impl RunReadOptions {
+    /// Require bounded evidence even when a retry could not recover the map.
+    /// Set this from trusted enrollment on every attempt, independently of
+    /// [`Self::with_data_validators`]. Either builder may be called first.
+    #[must_use]
+    pub fn require_data_validators(mut self, limits: S3DataValidatorLimits) -> Self {
+        self.required_validators = Some(limits);
+        self
+    }
+
     /// Require the supplied generation on every data file, including
     /// cold reads, independent of whether this attempt retains ranges.
     #[must_use]
@@ -170,6 +235,7 @@ impl RunReadLimits {
             expected_schema: None,
             growth: ReadWindowGrowth::Off,
             reader_cache: None,
+            required_validators: None,
             data_validators: None,
             inventory_cache: None,
         }
@@ -298,6 +364,7 @@ pub(super) fn open_recorded<'a>(
         expected_schema,
         growth,
         reader_cache,
+        required_validators,
         data_validators,
         inventory_cache,
     } = options;
@@ -330,6 +397,10 @@ pub(super) fn open_recorded<'a>(
         }
     };
     check()?;
+    if let Some(budget) = required_validators {
+        budget.admit(catalog.as_ref(), data_validators.as_ref())?;
+        check()?;
+    }
     let observed = observe(&io_token, &mut check);
     // A local observation can wrap an interrupted storage read in a generic error.
     io_token.check()?;

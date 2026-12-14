@@ -28,6 +28,11 @@ The local controls cover inner loops, catalog requests and temporary I/O.
 
 ## Anvai Lake I/O distribution
 
+2026-12-14 UTC · [Required S3 evidence controls](modules/fixtures/lake-io-switch/data-validators.md#required-evidence-on-retry)
+exercise admission with cold and warm caches. The shared Rust Reader
+can refuse absent or over-budget evidence before metadata resolution.
+Host-side decoding limits and restart qualification remain open.
+
 2026-12-14 UTC · [Reader profile fixture](modules/fixtures/lake-io-switch/reader-profile.md)
 builds the Reader from the unchanged workspace source, checks excluded
 APIs and replays local Arrow attachments. [06e](modules/06e-lake-io-transition.md)

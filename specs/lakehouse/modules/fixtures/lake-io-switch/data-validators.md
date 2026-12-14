@@ -44,8 +44,38 @@ and returned `[11, 12, 10, 11, 12]`. Matching each URI independently
 allowed both tasks to use the same key.
 
 Run `cargo test --release --locked -p pgdatalake-core --lib recorded_data_pin`
-for all seven controls. REST and direct S3 now reject that pair before a
+for the seven original controls and subsequent admission checks. REST and direct S3 now reject that pair before a
 data GET or inventory fill. A valid west-then-east manifest produces
 `[20, 21, 22, 11, 12]` on its first read and its inventory hit. Comparison
 uses borrowed paths and preserves the original task order. These checks
 apply to recorded reads with host validators.
+
+## Required evidence on retry
+
+2026-12-14 · Local Linux Rust fixtures on the #337 baseline. From
+`src/backend/access/lakehouse/core` run
+
+```sh
+cargo test --locked -p pgdatalake-core --no-default-features --test validator_limits
+cargo test --locked -p pgdatalake-core --lib recorded_data_pin
+```
+
+The [public API test](../../../../../src/backend/access/lakehouse/core/pgdatalake-core/tests/validator_limits.rs)
+stops at a sentinel resolver. The [signed fixture](../../../../../src/backend/access/lakehouse/core/pgdatalake-core/src/read_task_tests/embedded_cache/data_pin.rs)
+uses the reverse-order manifest with both REST and native catalog resolution.
+The first builds failed with E0432 and E0599 for the absent limits type
+and builder. Both controls passed after implementation.
+
+| Control | Observed |
+|---|---|
+| Empty or one-entry map, exact string capacity | Reached the resolver. Reducing the limit by one byte refused before resolution. |
+| No map or unidentified native catalog | Missing required evidence returned `BindingChanged` on the identified route. An anonymous route returned `Unsupported`. |
+| Admitted first read followed by retries | Both routes returned `[20, 21, 22, 11, 12]`. Lowering either budget, losing evidence, requiring governed access or revoking the grant after accounting caused zero additional requests. |
+| Recovery | Restoring evidence and authorization preserved scan order and recorded one inventory hit. |
+
+Each independent mutation failed the corresponding fixture. The mutations
+skipped admission on a missing map, removed the file limit, charged string
+length instead of capacity, omitted the signing region, allowed an unnamed
+route or removed the post-accounting grant check. All were reverted.
+This is an admission test with synthetic evidence. It does not measure
+allocator overhead, publisher authentication, host recovery or a live service.
