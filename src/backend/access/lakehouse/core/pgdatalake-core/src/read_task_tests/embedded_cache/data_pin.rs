@@ -71,6 +71,59 @@ fn recorded_data_pin_survives_owner_loss_and_bypass() {
     }
 }
 
+fn reordered_publication(rest: bool, duplicate: bool) -> Fixture {
+    let mut f = Fixture::new(1 << 20);
+    f.rest = rest;
+    let mut entries =
+        crate::manifest::parse_manifest(&f.origin.object(DATA_MANIFEST).unwrap()).unwrap();
+    if duplicate {
+        // A v2 publication lists east twice. The proof still has two valid
+        // entries (east, west), so a count and independent lookups agree.
+        entries[1].data_file.file_path = format!("s3:/{FIRST_PATH}");
+    } else {
+        entries.reverse();
+    }
+    let body = build_manifest_bytes_entries(&entries).unwrap();
+    let mut list = crate::manifest::parse_manifest_list(&f.origin.object(LIST).unwrap()).unwrap();
+    list[0].manifest_length = body.len() as i64;
+    let bytes = build_manifest_list_bytes(&list).unwrap();
+    f.witness = hex_digest(sha256(&bytes));
+    f.origin.replace(DATA_MANIFEST, body);
+    f.origin.replace(LIST, bytes);
+    f.validators = Some(trusted_data(&f));
+    f
+}
+
+#[test]
+fn recorded_data_pin_preserves_unsorted_task_order() {
+    for rest in [false, true] {
+        let f = reordered_publication(rest, false);
+        for _ in 0..2 {
+            assert_eq!(f.read().unwrap().0, [20, 21, 22, 11, 12]);
+        }
+        assert_eq!(f.cache.stats().hits, 1);
+    }
+}
+
+#[test]
+fn recorded_data_pin_rejects_duplicate_uri_masking_unused_tag() {
+    for rest in [false, true] {
+        let f = reordered_publication(rest, true);
+        let mark = f.origin.mark();
+        let result = f.read().map(|(rows, _)| rows);
+        assert!(
+            matches!(result, Err(VisibleReadError::BindingChanged(_))),
+            "{result:?}"
+        );
+        assert!(f
+            .origin
+            .since(mark)
+            .iter()
+            .all(|r| r.path != FIRST_PATH && r.path != SECOND_PATH));
+        assert_eq!(f.cache.stats().fills, 0);
+    }
+}
+
 #[test]
 fn recorded_data_pin_requires_complete_publication_evidence() {
     let mut f = Fixture::new(1 << 20);

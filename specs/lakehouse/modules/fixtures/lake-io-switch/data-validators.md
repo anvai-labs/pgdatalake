@@ -1,7 +1,7 @@
 # Recorded S3 validator controls · 2026-12-14
 
-Fixture evidence on Linux, Rust workspace at this revision, based on
-`661f84f9c62`. The [five tests](../../../../../src/backend/access/lakehouse/core/pgdatalake-core/src/read_task_tests/embedded_cache/data_pin.rs)
+Fixture evidence on Linux. The original five tests were based on
+`661f84f9c62`. The [expanded controls](../../../../../src/backend/access/lakehouse/core/pgdatalake-core/src/read_task_tests/embedded_cache/data_pin.rs)
 use the [signed loopback fixture](../../../../../src/backend/access/lakehouse/core/pgdatalake-core/src/reuse/test_origin.rs)
 with synthetic credentials. Save its original tags before changing data.
 The fixture uses a truncated content digest for a deterministic tag.
@@ -35,3 +35,17 @@ each failed the later-miss control. All five passed after restoration.
 These controls do not exercise a database restart, a live provider,
 authenticated sidecar recovery or multi-host traffic. See the separate
 [SQL baseline](README.md#replacement-on-cold-reopen).
+
+## Matching distinct data tasks
+
+At `b9a65bc21f1` the v2 test manifest could name the east file twice
+while the proof named east and west. The unmodified reader accepted it
+and returned `[11, 12, 10, 11, 12]`. Matching each URI independently
+allowed both tasks to use the same key.
+
+Run `cargo test --release --locked -p pgdatalake-core --lib recorded_data_pin`
+for all seven controls. REST and direct S3 now reject that pair before a
+data GET or inventory fill. A valid west-then-east manifest produces
+`[20, 21, 22, 11, 12]` on its first read and its inventory hit. Comparison
+uses borrowed paths and preserves the original task order. These checks
+apply to recorded reads with host validators.

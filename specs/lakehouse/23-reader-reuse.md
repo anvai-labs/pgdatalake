@@ -36,7 +36,12 @@ ETag alone provides no cryptographic proof of content or publisher.
    storage endpoint and signing region. Check table UUID, snapshot, schema
    and manifest-list SHA-256 against the verified assignment.
 2. Require a map keyed by full Iceberg data URI with a quoted S3-style
-   validator for every live Parquet task before pruning. Budget the map
+   validator for every live Parquet task before pruning. Require a
+   one-to-one match regardless of manifest order. Duplicate task URIs,
+   spare keys and missing keys fail before committing inventory reuse.
+   Compare ordered inputs directly with the sorted map. For other orders,
+   budget a temporary vector of borrowed paths (two machine words per
+   task) for the comparison. Preserve scan order. Budget the map
    separately from retained Arrow batches and cached ranges. Metadata,
    manifests and deletes still rely on the immutable-source contract.
 3. Bind a private lease to each opened task, even with no owner, disabled

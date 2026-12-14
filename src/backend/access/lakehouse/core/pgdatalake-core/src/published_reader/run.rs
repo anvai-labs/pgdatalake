@@ -81,20 +81,39 @@ impl S3DataValidators {
                 "data validators belong to a different publication".into(),
             ));
         }
-        // Validate every live file before applying the caller's pruning.
-        let mut files = plan.data_uris();
-        if self.files.len() != files.len()
-            || !files.all(|uri| {
-                self.files
-                    .get(uri)
-                    .is_some_and(|tag| crate::reuse::store::s3_validator(tag))
-            })
+        // Each task must consume a distinct key before any pruning. A
+        // count plus membership accepts tasks [a,a] with proof [a,b].
+        if self.files.len() != plan.data_uris().len()
+            || !self.covers_live_uris(plan)?
+            || !self
+                .files
+                .values()
+                .all(|tag| crate::reuse::store::s3_validator(tag))
         {
             return Err(VisibleReadError::BindingChanged(
                 "missing or invalid published data validator".into(),
             ));
         }
         Ok(())
+    }
+
+    fn covers_live_uris(
+        &self,
+        plan: &crate::read_binding::BoundSnapshotPlan,
+    ) -> Result<bool, VisibleReadError> {
+        let expected = self.files.keys().map(String::as_str);
+        if plan.data_uris().eq(expected.clone()) {
+            return Ok(true);
+        }
+        // Manifests need not be ordered. Sort borrowed paths only on the
+        // slow path. Preserve the task order and the per-open proof map.
+        let mut paths = Vec::new();
+        paths.try_reserve_exact(self.files.len()).map_err(|_| {
+            VisibleReadError::Unavailable("cannot allocate data validator index".into())
+        })?;
+        paths.extend(plan.data_uris());
+        paths.sort_unstable();
+        Ok(paths.into_iter().eq(expected))
     }
 }
 
