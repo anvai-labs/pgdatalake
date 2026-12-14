@@ -176,3 +176,11 @@ and pressure evictions. They do not measure provider requests.
    from the effect of reuse. Emulated results support local engineering
    decisions only. A cloud pricing or latency claim needs a live provider
    run on the advertised topology.
+
+The [Garage experiment](../../../scripts/perf/published_inventory/README.md)
+implements the packing comparison on one projected column. Compare equal
+pins and data-cache settings, distinguish the first attempt and alternate
+arm order. Every accepted observation must have a complete set of successful
+GET responses and match the independent count and projected digest. The
+experiment uses separate synthetic snapshots for the publication choices.
+It cannot establish a target width for partitioned or delete-heavy tables.
