@@ -160,6 +160,20 @@ def check_lakehouse_scan_boundary(db):
             """
             ab_error_check(db, "lakehouse row conversion", settings + query, "numeric field overflow",
                            "22003", expect_filter=True)
+            # The same producer can answer a count from the manifest without
+            # converting any values. A filter above it must preserve that path.
+            count_query = """
+                WITH c AS (SELECT count(*) AS n FROM dec_overflow)
+                SELECT a.n,b.n FROM c a,c b WHERE a.n=4 AND b.n=4;
+            """
+            assert ab_check(db, "native count across conversion boundary", settings + count_query,
+                            expect_push=True) == "4|4"
+            count_plan, _ = psql_both(db, settings + """
+                SET lakehouse.cte_pivot=off;
+                SET lakehouse.cte_predicate_pushdown=on;
+                EXPLAIN (COSTS OFF)
+            """ + count_query)
+            assert "Lakehouse count: resolved on demand" in count_plan, count_plan
             plan, _ = psql_both(db, settings + """
                 SET lakehouse.cte_pivot=off;
                 SET lakehouse.cte_predicate_pushdown=on;

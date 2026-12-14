@@ -342,9 +342,11 @@ equal keys and are ineligible.
 
 **Filter placement (2026-12-14).** A producer with a lakehouse FDW or
 non-heap table access method keeps the shared filter above its original
-result. A zero offset is a planner boundary when there is no existing
-limit or offset. The filter reduces rows delivered to the shared CTE
-without advancing SQL datum conversion. A valid Iceberg decimal can
+result. When the producer has no limit or offset, a separate projection
+with a zero offset provides the planner boundary. The original producer
+keeps its native plans, such as manifest-backed `COUNT(*)`. The filter
+reduces rows delivered to the shared CTE without advancing SQL datum
+conversion. A valid Iceberg decimal can
 overflow a narrower PostgreSQL type. Checking the handler alone cannot
 prove that all projected values convert successfully. Heap-only producers
 retain eligible storage-side predicate pushdown, including the q42/q43
