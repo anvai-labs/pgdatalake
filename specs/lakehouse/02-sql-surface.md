@@ -326,7 +326,8 @@ one side.
 
 `lakehouse.cte_predicate_pushdown` (`PGC_USERSET`, default `on` on the fork,
 `off` on stock PG19) wraps a multiply-referenced, non-recursive, volatile-free
-CTE (`CTEMaterializeDefault`, all references direct in the outer `FROM`) with
+CTE (`CTEMaterializeDefault`, all references direct in a volatile-free outer
+`FROM`) with
 the per-column disjunction of strict built-in single-column top-level `WHERE`
 predicates shared across every reference (`P_1 OR ... OR P_k`; equalities on one
 column fold to `= ANY`), delegating
@@ -334,19 +335,24 @@ pushdown legality through subqueries, `GROUP BY`, `UNION ALL`, `WINDOW`, and
 `LIMIT` to PostgreSQL's own `pull_up_subqueries` and `qual_is_pushdown_safe`.
 A CTE whose body contains any expression outside a strict non-throwing
 allowlist (total scalar B-tree comparisons with resolved collations,
-validated constant-pattern `LIKE`/`ILIKE` under deterministic collations,
+validated constant-pattern `LIKE` and deterministic-collation `ILIKE`,
 lossless widening casts, non-throwing text/numeric helpers, bounded
-`numeric(p,s)` or bounded-operand zero-guarded
-`CASE x WHEN 0 ... ELSE a / x END` arithmetic, 1-D scalar `ArrayExpr`,
-`EXISTS` sublinks, and safe integer/bounded-numeric aggregates and window
-functions — `sum(int4)` accumulates in `int8`, overflowing only beyond ~4.3×10⁹
-near-`INT4_MAX` rows in one group — while excluding nested row locks, scalar
-sublinks, data-dependent or nondeterministic-collation `LIKE`/`ILIKE`,
-indeterminate collations, unbounded numeric quotients, multidimensional array
-construction, fixed-width integer/float overflow, unguarded division,
-domain-restricted math/string functions, narrowing/domain/I-O casts,
-`TABLESAMPLE`, SRFs, negative `LIMIT`/frame offsets, and virtual generated
-columns) keeps its ordinary plan.
+`numeric(p,s)` arithmetic/rounding (`ceil`/`floor`) or bounded-operand
+zero-guarded `CASE x WHEN 0 ... ELSE a / x END` division, 1-D scalar
+`ArrayExpr`, `EXISTS` sublinks, safe scalar sort/group/distinct/window/setop
+keys with resolved collations, and safe integer/bounded-numeric aggregates and
+window functions — `sum(int4)` accumulates in `int8`, overflowing only beyond
+~4.3×10⁹ near-`INT4_MAX` rows in one group — while excluding volatile
+consumers, nested row locks, scalar sublinks, data-dependent `LIKE` patterns,
+nondeterministic-collation `ILIKE`, unresolved collations, composite
+sort/group/distinct keys, unbounded numeric quotients or rounding,
+multidimensional array construction, fixed-width integer/float overflow,
+unguarded division, domain-restricted math/string functions,
+narrowing/domain/I-O casts, `TABLESAMPLE`, SRFs, negative `LIMIT`/frame
+offsets, and virtual generated columns) keeps its ordinary plan. On stock
+PG19, enabling the GUC also scopes the rewrite to CTEs containing a lakehouse
+foreign table and no other foreign data wrapper across all nested subqueries
+and `EXISTS` sublinks.
 [Field definitions, units, scope and archive requirements](19-query-shape-taxonomy-and-cost-model.md#reader-event-and-training-columns)
 
 ## 5. GUCs

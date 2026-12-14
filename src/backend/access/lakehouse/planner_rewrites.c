@@ -8,6 +8,7 @@
 #include "catalog/pg_class.h"
 #include "catalog/pg_inherits.h"
 #include "commands/extension.h"
+#include "nodes/nodeFuncs.h"
 #include "optimizer/planner.h"
 #include "utils/fmgroids.h"
 #include "utils/guc.h"
@@ -90,47 +91,88 @@ stock_pivot_scope(List *leaves)
 	return found;
 }
 
-static bool
-stock_query_has_lakehouse_fdw(Query *q, Oid extid, int depth, bool *found)
+typedef struct StockFdwScopeCtx
 {
-	ListCell   *item;
+	Oid			extid;
+	int			depth;
+	bool		found;
+	bool		unsafe;
+} StockFdwScopeCtx;
 
-	if (q == NULL || depth > 16)
+/*
+ * Walk every admitted Query inside a candidate CTE (including RTE_SUBQUERY
+ * and SubLink / EXISTS queries): require at least one lakehouse foreign table
+ * and decline if any non-lakehouse foreign table or inherited/partitioned
+ * parent appears anywhere inside the CTE.
+ */
+static bool
+stock_query_fdw_walker(Node *node, void *context)
+{
+	StockFdwScopeCtx *ctx = (StockFdwScopeCtx *) context;
+
+	if (node == NULL)
 		return false;
-	foreach(item, q->rtable)
+	if (IsA(node, Query))
 	{
-		RangeTblEntry *rte = lfirst_node(RangeTblEntry, item);
+		Query	   *q = (Query *) node;
+		ListCell   *item;
+		bool		stop;
 
-		if (rte->rtekind == RTE_SUBQUERY && rte->subquery != NULL)
+		if (ctx->depth > 16)
 		{
-			if (!stock_query_has_lakehouse_fdw(rte->subquery, extid, depth + 1,
-											   found))
-				return false;
-			continue;
+			ctx->unsafe = true;
+			return true;
 		}
-		if (rte->rtekind != RTE_RELATION)
-			continue;
-		if (rte->inh && (rte->relkind == RELKIND_PARTITIONED_TABLE ||
-						 has_subclass(rte->relid)))
-			return false;
-		if (rte->relkind != RELKIND_FOREIGN_TABLE)
-			continue;
-		if (!lakehouse_is_fdw_relation(rte->relid, extid))
-			return false;
-		*found = true;
+		foreach(item, q->rtable)
+		{
+			RangeTblEntry *rte = lfirst_node(RangeTblEntry, item);
+
+			if (rte->rtekind != RTE_RELATION)
+				continue;
+			if (rte->inh && (rte->relkind == RELKIND_PARTITIONED_TABLE ||
+							 has_subclass(rte->relid)))
+			{
+				ctx->unsafe = true;
+				return true;
+			}
+			if (rte->relkind != RELKIND_FOREIGN_TABLE)
+				continue;
+			if (!lakehouse_is_fdw_relation(rte->relid, ctx->extid))
+			{
+				ctx->unsafe = true;
+				return true;
+			}
+			ctx->found = true;
+		}
+		ctx->depth++;
+		stop = query_tree_walker(q, stock_query_fdw_walker, ctx, 0);
+		ctx->depth--;
+		return stop;
 	}
-	return true;
+	if (IsA(node, SubLink))
+	{
+		SubLink    *sl = (SubLink *) node;
+
+		if (stock_query_fdw_walker(sl->testexpr, ctx))
+			return true;
+		return stock_query_fdw_walker(sl->subselect, ctx);
+	}
+	return expression_tree_walker(node, stock_query_fdw_walker, ctx);
 }
 
 static bool
 stock_pred_pushdown_scope(Query *cte_query)
 {
-	Oid			extid = get_extension_oid("lakehouse", true);
-	bool		found = false;
+	StockFdwScopeCtx ctx;
 
-	if (!OidIsValid(extid))
+	ctx.extid = get_extension_oid("lakehouse", true);
+	ctx.depth = 0;
+	ctx.found = false;
+	ctx.unsafe = false;
+	if (!OidIsValid(ctx.extid))
 		return false;
-	return stock_query_has_lakehouse_fdw(cte_query, extid, 0, &found) && found;
+	stock_query_fdw_walker((Node *) cte_query, &ctx);
+	return !ctx.unsafe && ctx.found;
 }
 
 static planner_hook_type previous_planner_hook;

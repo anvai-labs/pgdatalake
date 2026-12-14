@@ -125,7 +125,44 @@ def main():
     sql("postgres", f"CREATE DATABASE {name} TEMPLATE template0 ENCODING 'UTF8' LOCALE 'C'")
     try:
         sql(name, "CREATE EXTENSION lakehouse;\n" + SETUP)
-        assert sql(name, "SHOW lakehouse.cte_predicate_pushdown") == "on"
+        default_guc = sql(name, "SHOW lakehouse.cte_predicate_pushdown")
+        if default_guc == "off":
+            # Stock PG19 package: default is off and enabling requires a
+            # lakehouse foreign table with no other FDW across all nested
+            # subqueries and EXISTS sublinks.
+            sql(name, """
+                CREATE FUNCTION public.other_fdw_handler() RETURNS fdw_handler
+                    AS '$libdir/anvai_lake_fdw', 'lakehouse_fdw_handler' LANGUAGE C STRICT;
+                CREATE FOREIGN DATA WRAPPER other_fdw HANDLER public.other_fdw_handler;
+                CREATE SERVER lh_srv FOREIGN DATA WRAPPER lakehouse_fdw
+                    OPTIONS (endpoint 'http://127.0.0.1:9', warehouse 'w');
+                CREATE SERVER other_srv FOREIGN DATA WRAPPER other_fdw
+                    OPTIONS (endpoint 'http://127.0.0.1:9', warehouse 'w');
+                CREATE FOREIGN TABLE events (k int) SERVER lh_srv OPTIONS (table 'ns.events');
+                CREATE FOREIGN TABLE other (k int) SERVER other_srv OPTIONS (table 'ns.other');
+            """)
+            pre = ("SET lakehouse.stats_source = recorded; "
+                   "SET lakehouse.cte_predicate_pushdown = on; "
+                   "SET client_min_messages = debug1;\n")
+            _, err_mix = psql_both(name, pre + """
+                EXPLAIN (COSTS OFF)
+                WITH c AS (SELECT k FROM (SELECT k FROM events) t
+                           WHERE EXISTS (SELECT 1 FROM other WHERE other.k = t.k))
+                SELECT count(*) FROM c a, c b WHERE a.k = 1 AND b.k = 2;
+            """)
+            assert "cte-pred-pushdown: pushed" not in err_mix, (
+                "stock scope must decline non-lakehouse FDW inside EXISTS", err_mix)
+            _, err_lh = psql_both(name, pre + """
+                EXPLAIN (COSTS OFF)
+                WITH c AS (SELECT k FROM (SELECT k FROM events) t
+                           WHERE EXISTS (SELECT 1 FROM events e2 WHERE e2.k = t.k))
+                SELECT count(*) FROM c a, c b WHERE a.k = 1 AND b.k = 2;
+            """)
+            assert "cte-pred-pushdown: pushed" in err_lh, (
+                "stock scope must admit lakehouse-only EXISTS", err_lh)
+            print("cte-pred-pushdown-check: ok (stock PG19 EXISTS scope: mixed-FDW decline + lakehouse-only push)")
+            return 0
+        assert default_guc == "on", default_guc
 
         # 1a. q42 shape: nested grouped subquery inside CTE + `1 + 1` RHS.
         q42 = """
@@ -449,6 +486,82 @@ def main():
             q_r3 = (f"WITH c AS (SELECT k, {expr} AS m FROM (SELECT k, v, c1, c2 FROM r3_nd) t) "
                     "SELECT count(*) FROM c a, c b WHERE a.k = 1 AND b.k = 2;")
             ab_error_check(name, label, q_r3, msg)
+        # Round-3 review pins (GitHub): volatile consumer, nd-collation ILIKE
+        # behind CASE, ceil/floor overflow, unresolved collations, implicit
+        # composite comparisons (DISTINCT ROW / window ORDER BY / ORDER BY).
+        sql(name, """
+            CREATE SEQUENCE r3_counter;
+            CREATE TABLE vt (k int);
+            INSERT INTO vt VALUES (3), (1), (2);
+            CREATE FUNCTION tick(n int) RETURNS boolean LANGUAGE plpgsql VOLATILE
+                COST 0.0001 AS $$ BEGIN RETURN nextval('r3_counter') = 1; END $$;
+            CREATE TABLE nums (k int, x numeric);
+            INSERT INTO nums VALUES (1, 1), (2, 3), (3, (repeat('9', 131072) || '.5')::numeric);
+            CREATE TABLE cmp (k int, j json, a text COLLATE "C", b text COLLATE "POSIX");
+            INSERT INTO cmp VALUES (1, NULL, NULL, NULL), (2, NULL, NULL, NULL),
+                                   (3, '1', 'xx', 'yy'), (3, '2', 'zz', 'tt');
+            CREATE TABLE r3_ilike (k int, s text COLLATE nd_ci);
+            INSERT INTO r3_ilike VALUES (1, 'foo'), (2, 'bar'), (3, 'foo');
+        """)
+        for mode in ("off", "on"):
+            prefix = ("SET lakehouse.cte_pivot = off; "
+                      "SET lakehouse.cte_predicate_pushdown = %s;\n" % mode)
+            out, _ = psql_both(name, prefix + "ALTER SEQUENCE r3_counter RESTART;\n"
+                               + "WITH c AS (SELECT * FROM (SELECT k FROM vt) t)\n"
+                               + "SELECT count(*) FROM c a, c b WHERE tick(a.k) AND a.k = 1 AND b.k = 2;\n"
+                               + "SELECT last_value FROM r3_counter;")
+            assert out == "0\n3", ("volatile consumer must keep result and call count", mode, out)
+
+        ab_error_check(name, "nd-collation ILIKE behind CASE 0A000",
+                       "WITH c AS (SELECT k, CASE WHEN k = 3 THEN s ILIKE 'f%' ELSE true END AS z "
+                       "FROM (SELECT * FROM r3_ilike) t) "
+                       "SELECT count(*) FROM c a, c b WHERE a.k = 1 AND b.k = 2;",
+                       "nondeterministic collations are not supported for ILIKE")
+        ab_check(name, "nd-collation plain LIKE positive",
+                 "WITH c AS (SELECT k, CASE WHEN k = 3 THEN s LIKE 'f%' ELSE true END AS z "
+                 "FROM (SELECT * FROM r3_ilike) t) "
+                 "SELECT count(*) FROM c a, c b WHERE a.k = 1 AND b.k = 2;",
+                 expect_push=True)
+        for label, expr in (
+            ("unresolved collation eq 42P22", "a = b"),
+            ("unresolved collation lower(coalesce) 42P22", "lower(coalesce(a, b))"),
+            ("unresolved collation greatest 42P22", "greatest(a, b)"),
+        ):
+            ab_error_check(name, label,
+                           f"WITH c AS (SELECT k, {expr} AS z FROM (SELECT k, a, b FROM cmp) t) "
+                           "SELECT count(*) FROM c a, c b WHERE a.k = 1 AND b.k = 2;",
+                           "could not determine which collation to use")
+        ab_error_check(name, "unresolved collation min(coalesce) 42P22",
+                       "WITH c AS (SELECT k, min(coalesce(a, b)) AS z FROM cmp GROUP BY k) "
+                       "SELECT count(*) FROM c a, c b WHERE a.k = 1 AND b.k = 2;",
+                       "could not determine which collation to use")
+        for fn in ("ceil", "floor"):
+            expr = f"{fn}(x)" if fn == "ceil" else "floor(-x)"
+            ab_error_check(name, f"{fn} overflow 22003",
+                           f"WITH c AS (SELECT k, {expr} AS z FROM (SELECT k, x FROM nums) t) "
+                           "SELECT count(*) FROM c a, c b WHERE a.k = 1 AND b.k = 2;",
+                           "value overflows numeric format")
+        for label, body in (
+            ("count(DISTINCT ROW(j)) 42883", "SELECT k, count(DISTINCT ROW(j)) AS z FROM cmp GROUP BY k"),
+            ("window ORDER BY ROW(j) 42883",
+             "SELECT k, row_number() OVER (PARTITION BY k ORDER BY ROW(j)) AS z FROM cmp"),
+            ("ORDER BY ROW(j) 42883",
+             "SELECT k, ROW(j) AS z FROM (SELECT * FROM cmp) t ORDER BY k, ROW(j)"),
+        ):
+            ab_error_check(name, label,
+                           f"WITH c AS ({body}) "
+                           "SELECT count(*) FROM c a, c b WHERE a.k = 1 AND b.k = 2;",
+                           "could not identify a comparison function for type json")
+        # Positive controls: deterministic collation, safe scalars, bounded rounding.
+        ab_check(name, "bounded ceil positive",
+                 "WITH c AS (SELECT k, ceil(x) AS z FROM (SELECT k, a AS x FROM r2_bnd) t) "
+                 "SELECT count(*) FROM c a, c b WHERE a.k = 1 AND b.k = 2;",
+                 expect_push=True)
+        ab_check(name, "ORDER BY scalar positive",
+                 "WITH c AS (SELECT k, a AS z FROM (SELECT k, a FROM r2_t) t ORDER BY k, a) "
+                 "SELECT count(*) FROM c a, c b WHERE a.k = 1 AND b.k = 2;",
+                 expect_push=True)
+
         ab_check(name, "bounded numeric(10,2) CASE div positive",
                  "WITH c AS (SELECT k, CASE b WHEN 0 THEN 0 ELSE a / b END AS q "
                  "FROM (SELECT * FROM r2_bnd) t) "

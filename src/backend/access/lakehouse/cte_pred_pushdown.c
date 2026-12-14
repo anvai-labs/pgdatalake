@@ -657,7 +657,8 @@ cte_pred_has_valid_collation(List *args, Oid inputcollid)
  * trailing backslashes (or NULL).
  */
 static bool
-cte_pred_is_safe_like_pattern(List *args, Oid inputcollid)
+cte_pred_is_safe_like_pattern(List *args, Oid inputcollid,
+							  bool require_deterministic)
 {
 	Node	   *pat;
 	Const	   *k;
@@ -668,7 +669,9 @@ cte_pred_is_safe_like_pattern(List *args, Oid inputcollid)
 
 	if (list_length(args) != 2)
 		return false;
-	if (!OidIsValid(inputcollid) ||
+	if (!OidIsValid(inputcollid))
+		return false;
+	if (require_deterministic &&
 		!pg_newlocale_from_collation(inputcollid)->deterministic)
 		return false;
 	pat = (Node *) lsecond(args);
@@ -708,11 +711,12 @@ cte_pred_is_safe_noncmp_opfunc(Oid opfuncid, List *args, Oid inputcollid)
 			return true;
 		case F_TEXTLIKE:
 		case F_TEXTNLIKE:
-		case F_TEXTICLIKE:
-		case F_TEXTICNLIKE:
 		case F_BPCHARLIKE:
 		case F_BPCHARNLIKE:
-			return cte_pred_is_safe_like_pattern(args, inputcollid);
+			return cte_pred_is_safe_like_pattern(args, inputcollid, false);
+		case F_TEXTICLIKE:
+		case F_TEXTICNLIKE:
+			return cte_pred_is_safe_like_pattern(args, inputcollid, true);
 		default:
 			return false;
 	}
@@ -721,11 +725,12 @@ cte_pred_is_safe_noncmp_opfunc(Oid opfuncid, List *args, Oid inputcollid)
 /*
  * Provably non-throwing scalar functions and widening coercions allowed inside
  * a CTE body.  Any narrowing cast (`int2(int4)`, `numeric(numeric, typmod)`,
- * etc.) or domain-restricted function (`sqrt`, `ln`, `power`, `substr`, etc.)
- * is excluded and causes the rewrite to decline.
+ * etc.), unbounded rounding (`ceil`/`floor` carry past 131,072 digits on
+ * unconstrained numeric), or domain-restricted function (`sqrt`, `ln`, `power`,
+ * `substr`, etc.) is excluded and causes the rewrite to decline.
  */
 static bool
-cte_pred_is_safe_func(Oid funcid)
+cte_pred_is_safe_func(Oid funcid, List *args)
 {
 	switch (funcid)
 	{
@@ -749,8 +754,6 @@ cte_pred_is_safe_func(Oid funcid)
 		case F_NUMERIC_ABS:
 		case F_ABS_NUMERIC:
 		case F_SIGN_NUMERIC:
-		case F_CEIL_NUMERIC:
-		case F_FLOOR_NUMERIC:
 		case F_LOWER_TEXT:
 		case F_UPPER_TEXT:
 		case F_BTRIM_TEXT:
@@ -769,6 +772,14 @@ cte_pred_is_safe_func(Oid funcid)
 		case F_REVERSE_TEXT:
 		case F_REVERSE_BYTEA:
 			return true;
+		case F_CEIL_NUMERIC:
+		case F_FLOOR_NUMERIC:
+
+			/*
+			 * Unbounded numeric rounding can carry past 131,072 digits
+			 * (22003).
+			 */
+			return cte_pred_is_bounded_numeric_args(args);
 		default:
 			return false;
 	}
@@ -1153,6 +1164,36 @@ cte_pred_guarded_numeric_div_case(CaseExpr *ce, Query *cur_query)
  * `FOR SHARE`), or trigger a late-expanded virtual generated column.  Returns
  * true if any node in the CTE body is NOT provably safe to filter early.
  */
+/*
+ * Verify every SortGroupClause key (GROUP BY, DISTINCT, ORDER BY, WINDOW
+ * PARTITION/ORDER, aggregate ORDER/DISTINCT) has a safe scalar type with a
+ * resolved collation.  Composite/record keys (e.g. ROW(json_col)) can raise
+ * SQLSTATE 42883 at runtime when two rows are compared, and unresolved
+ * collations raise 42P22.
+ */
+static bool
+cte_pred_sortgroup_list_safe(List *sglist, List *tlist)
+{
+	ListCell   *lc;
+
+	foreach(lc, sglist)
+	{
+		SortGroupClause *sgc = lfirst_node(SortGroupClause, lc);
+		TargetEntry *tle = get_sortgroupclause_tle(sgc, tlist);
+		Oid			typid;
+
+		if (tle == NULL)
+			return false;
+		typid = exprType((Node *) tle->expr);
+		if (!cte_pred_is_safe_scalar_type(typid))
+			return false;
+		if (type_is_collatable(typid) &&
+			!OidIsValid(exprCollation((Node *) tle->expr)))
+			return false;
+	}
+	return true;
+}
+
 static bool
 cte_pred_body_unsafe_walker(Node *node, void *context)
 {
@@ -1180,11 +1221,18 @@ cte_pred_body_unsafe_walker(Node *node, void *context)
 				if (!cte_pred_is_nonneg_limit(q->limitCount) ||
 					!cte_pred_is_nonneg_limit(q->limitOffset))
 					return true;
+				if (!cte_pred_sortgroup_list_safe(q->groupClause, q->targetList) ||
+					!cte_pred_sortgroup_list_safe(q->distinctClause, q->targetList) ||
+					!cte_pred_sortgroup_list_safe(q->sortClause, q->targetList))
+					return true;
 				foreach(lc, q->windowClause)
 				{
 					WindowClause *wc = lfirst_node(WindowClause, lc);
 
 					if (wc->startOffset != NULL || wc->endOffset != NULL)
+						return true;
+					if (!cte_pred_sortgroup_list_safe(wc->partitionClause, q->targetList) ||
+						!cte_pred_sortgroup_list_safe(wc->orderClause, q->targetList))
 						return true;
 				}
 				foreach(lc, q->rtable)
@@ -1238,7 +1286,9 @@ cte_pred_body_unsafe_walker(Node *node, void *context)
 
 				if (agg->aggdirectargs != NIL ||
 					!cte_pred_is_safe_agg(agg->aggfnoid, agg->args) ||
-					!cte_pred_has_valid_collation(agg->args, agg->inputcollid))
+					!cte_pred_has_valid_collation(agg->args, agg->inputcollid) ||
+					!cte_pred_sortgroup_list_safe(agg->aggorder, agg->args) ||
+					!cte_pred_sortgroup_list_safe(agg->aggdistinct, agg->args))
 					return true;
 				return expression_tree_walker(node, cte_pred_body_unsafe_walker,
 											  context);
@@ -1291,7 +1341,7 @@ cte_pred_body_unsafe_walker(Node *node, void *context)
 			{
 				FuncExpr   *fn = (FuncExpr *) node;
 
-				if (!cte_pred_is_safe_func(fn->funcid) ||
+				if (!cte_pred_is_safe_func(fn->funcid, fn->args) ||
 					!cte_pred_has_valid_collation(fn->args, fn->inputcollid))
 					return true;
 				return expression_tree_walker(node, cte_pred_body_unsafe_walker,
@@ -1305,6 +1355,35 @@ cte_pred_body_unsafe_walker(Node *node, void *context)
 				if (!cte_pred_is_safe_scalar_type(mm->minmaxtype) ||
 					!cte_pred_has_valid_collation(mm->args, mm->inputcollid))
 					return true;
+				return expression_tree_walker(node, cte_pred_body_unsafe_walker,
+											  context);
+			}
+
+		case T_SetOperationStmt:
+			{
+				SetOperationStmt *setop = (SetOperationStmt *) node;
+
+				/*
+				 * Non-ALL UNION/INTERSECT/EXCEPT implicitly compares every
+				 * output column; require safe scalar types and resolved
+				 * collations on all output columns.
+				 */
+				if (!setop->all)
+				{
+					ListCell   *tc,
+							   *cc;
+
+					forboth(tc, setop->colTypes, cc, setop->colCollations)
+					{
+						Oid			typid = lfirst_oid(tc);
+						Oid			collid = lfirst_oid(cc);
+
+						if (!cte_pred_is_safe_scalar_type(typid))
+							return true;
+						if (type_is_collatable(typid) && !OidIsValid(collid))
+							return true;
+					}
+				}
 				return expression_tree_walker(node, cte_pred_body_unsafe_walker,
 											  context);
 			}
@@ -1340,7 +1419,6 @@ cte_pred_body_unsafe_walker(Node *node, void *context)
 		case T_JoinExpr:
 		case T_RangeTblRef:
 		case T_List:
-		case T_SetOperationStmt:
 		case T_RowExpr:
 		case T_FieldSelect:
 			return expression_tree_walker(node, cte_pred_body_unsafe_walker,
@@ -1396,6 +1474,14 @@ lakehouse_cte_pred_pushdown_apply(Query *parse, LakehouseCtePredScope in_scope)
 		parse->jointree->quals == NULL ||
 		parse->hasModifyingCTE ||
 		IsInParallelMode())
+		return false;
+
+	/*
+	 * Restricting the rows emitted by a CTE changes which rows reach volatile
+	 * predicates or expressions in the containing consumer query: decline if
+	 * the containing query itself contains any volatile function.
+	 */
+	if (contain_volatile_functions((Node *) parse))
 		return false;
 
 	cte_pred_flatten_and(parse->jointree->quals, &flat_quals);
