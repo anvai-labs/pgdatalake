@@ -16,16 +16,9 @@ BUCKET = "mvp-warehouse"
 ROOT = f"s3://{BUCKET}/orders"
 
 
-def exercise(ready, directory):
+def clients(ready):
     import boto3
     from botocore.config import Config
-    from botocore.exceptions import ClientError
-    from botocore.stub import Stubber
-    from embedded_reader_fixture import VECTOR_PATH, exact_score_receipt, materialize, write_parquet
-    from pgdatalake_embedded import Enrollment, ReaderCache, RecordedRun
-    from pgdatalake_embedded.glue import GlueTable, scan_glue
-    from validation_origin import revocable_origins
-
     endpoint = ready["endpoint_url"]
     route = urlsplit(endpoint)
     if route.scheme != "https" or route.hostname != "127.0.0.1":
@@ -44,7 +37,21 @@ def exercise(ready, directory):
 
     account = client("sts").get_caller_identity()["Account"]
     assert account == "000000000000"
-    s3, glue = client("s3"), client("glue")
+    return account, key, secret, session, client("s3"), client("glue")
+
+
+def exercise(ready, directory):
+    from botocore.exceptions import ClientError
+    from botocore.stub import Stubber
+    from embedded_reader_fixture import VECTOR_PATH, exact_score_receipt, materialize, write_parquet
+    from pgdatalake_embedded import Enrollment, ReaderCache, RecordedRun
+    from pgdatalake_embedded.glue import GlueTable, scan_glue
+    from validation_origin import revocable_origins
+
+    from validator_restart import restart_cases
+
+    endpoint = ready["endpoint_url"]
+    account, key, secret, session, s3, glue = clients(ready)
     s3.create_bucket(Bucket=BUCKET, CreateBucketConfiguration={"LocationConstraint": REGION})
     vector = json.loads(VECTOR_PATH.read_bytes())
     # Pad a position-deleted value. Keep the projected scores and the other
@@ -98,9 +105,12 @@ def exercise(ready, directory):
                for p in directory.rglob("*") if p.is_file()}
     large, small = (f"/{BUCKET}/orders/data/{f['id']}" for f in vector["data_files"])
     assert len(objects[large]) > 2048 >= len(objects[small])
-    traffic, preconditions, interrupt = [], [], {}
+    traffic, preconditions, interrupt, probes = [], [], {}, []
     with revocable_origins(objects, traffic=traffic, preconditions=preconditions,
-                           interrupt=interrupt) as (origin, _, _):
+                           interrupt=interrupt, probes=probes) as (origin, _, _):
+        restart_cases(__file__, ready, directory, host, run, origin, REGION, objects,
+                      (large, small), preconditions, probes, traffic)
+        cases.append("validator_restart")
         default = ReaderCache(memory_bytes=1 << 20)
         prefix = ReaderCache(memory_bytes=1 << 20, range_validation_prefix=True)
 
@@ -306,7 +316,15 @@ def main(binary):
 if __name__ == "__main__":
     if not __debug__:
         raise SystemExit("this smoke requires Python assertions")
-    if sys.argv[1:2] == ["--worker"]:
+    if sys.argv[1:2] == ["--reopen"]:
+        from pgdatalake_embedded.glue import GlueTable
+        from validator_restart import reopen
+
+        ready = json.load(sys.stdin)
+        account, key, secret, _, _, glue = clients(ready)
+        reopen(Path(sys.argv[2]), sys.argv[3], GlueTable(glue, account, "sales", "orders"),
+               REGION, ROOT, key, secret, ready["endpoint_url"])
+    elif sys.argv[1:2] == ["--worker"]:
         exercise(json.load(sys.stdin), Path(sys.argv[2]))
     else:
         main(Path(sys.argv[1]).resolve(strict=True))

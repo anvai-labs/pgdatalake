@@ -29,3 +29,45 @@ counts, retention limits, revocation and sink errors. All 21 AWS Emulator
 1.0.580 cases passed, including replacement and recovery of cached data.
 This does not test a live cloud service, a deployed package switch or
 durable S3 validator recovery through Python.
+
+## Recovering a Glue winner
+
+2026-12-14 · Local Linux dev wheel on the #341 baseline. Follow the
+[installed package and pinned emulator procedure](../../../../../src/backend/access/lakehouse/core/pgdatalake-python/README.md).
+The new [restart fixture](../../../../../src/test/lakehouse/fixtures/validator_restart.py)
+initially stopped at the missing `S3DataValidatorLimits` import.
+After implementation the directory check and all 22 Glue cases passed.
+The dev module SHA-256 was
+`cbbf8882c31650e4879d6cfd1f1fd834ab3a6c1f8e76e6d79f0c574cfdc6c863`.
+The detached release module SHA-256 was
+`0962dc9ea175a1729f65244edb0e7daa704836e6b50911f3921e2f20611eabe7`.
+Both ran against input vector SHA-256
+`6e922603bdfd9f3a759daab3d0fd4d89d2895734c9da763004dcefbd02b15fac`.
+These identify the local builds of the Python and Rust sources at
+`8ddad3212d9`. The subsequent test changes use the same installed wheels.
+
+* The host used a private temporary SQLite database with one principal
+  and enrolled route. The first insert committed the winning digest and
+  assignment. The conflicting insert changed zero rows. The sidecar
+  lived outside the database. Each worker reopened the winning row.
+* AWS Emulator 1.0.580 supplied the Glue lookup. For this case an
+  observable loopback S3 fixture supplied the conditional data reads.
+  The first process read field 7 with the expected six values with
+  retention off and on. The warm read made one conditional one-byte
+  probe per file with the expected tag. The second encountered one failed condition on
+  the same-length replacement before any batch. A third process
+  recovered the original rows after restoration.
+* A warm owner could not rescue missing, partial, changed or over-budget
+  evidence. An independently enrolled UUID mismatch, changed storage endpoint, stale generation or revoked grant
+  failed. The directory API refused a policy or a pin in isolation.
+* Five independent mutations of the installed Python wrapper failed the
+  fixture. Restricting catalog identity to cached opens refused the cold
+  read. Trusting the supplied bytes' own hash, dropping the requirement
+  on a missing sidecar or overriding enrolled limits admitted a negative
+  case. Dropping the cache on verified opens lost both required warm
+  probes. Each mutation ran in a separate copy of the installed package.
+
+The SQLite database models trust and first-writer selection in a private
+directory. This exercise does not establish production authentication,
+crash durability under power loss, concurrent failover or a live cloud
+provider guarantee.

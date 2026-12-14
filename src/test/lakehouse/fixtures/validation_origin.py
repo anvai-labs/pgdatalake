@@ -7,7 +7,7 @@ from threading import Thread
 
 
 @contextmanager
-def revocable_origins(objects, *, traffic=None, preconditions=None, interrupt=None):
+def revocable_origins(objects, *, traffic=None, preconditions=None, interrupt=None, probes=None):
     """Fake catalog + object store whose paths can be dynamically denied (403)
     to exercise #100 per-handle authorization under parallel fan-out."""
     calls = []
@@ -38,6 +38,9 @@ def revocable_origins(objects, *, traffic=None, preconditions=None, interrupt=No
                     preconditions.append((self.path, byte_range))
                 self.send_error(412)
                 return
+            if (probes is not None and self.command == "GET" and byte_range == "bytes=0-0"
+                    and self.headers.get("If-Match") == tag):
+                probes.append(self.path)
             if byte_range:
                 match = re.fullmatch(r"bytes=(\d+)-(\d*)", byte_range)
                 if not match or int(match[1]) >= size:
