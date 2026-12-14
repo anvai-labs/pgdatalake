@@ -1394,6 +1394,7 @@ stat_conversion_exact(Form_pg_attribute attr, const PgDatalakeColumnStats *c)
 typedef struct LakehouseExactProof
 {
 	Oid			relid;
+	char	   *selector;		/* the RTE's snapshot selector, or NULL */
 	StringInfoData fields;
 } LakehouseExactProof;
 
@@ -1417,8 +1418,8 @@ proof_has_field(const StringInfoData *proof, const char *field)
 }
 
 static void
-lakehouse_stats_note_proof(Oid relid, Relation rel, const LakehouseRelStats *entry,
-						   const Bitmapset *attnums)
+lakehouse_stats_note_proof(Oid relid, const char *selector, Relation rel,
+						   const LakehouseRelStats *entry, const Bitmapset *attnums)
 {
 	LakehouseExactProof *proof = NULL;
 	MemoryContext oldcxt;
@@ -1431,7 +1432,10 @@ lakehouse_stats_note_proof(Oid relid, Relation rel, const LakehouseRelStats *ent
 	{
 		LakehouseExactProof *known = lfirst(lc);
 
-		if (known->relid == relid)
+		if (known->relid == relid &&
+			((known->selector == NULL && selector == NULL) ||
+			 (known->selector != NULL && selector != NULL &&
+			  strcmp(known->selector, selector) == 0)))
 		{
 			proof = known;
 			break;
@@ -1441,6 +1445,7 @@ lakehouse_stats_note_proof(Oid relid, Relation rel, const LakehouseRelStats *ent
 	{
 		proof = palloc0(sizeof(LakehouseExactProof));
 		proof->relid = relid;
+		proof->selector = selector != NULL ? pstrdup(selector) : NULL;
 		initStringInfo(&proof->fields);
 		lakehouse_stats_proofs = lappend(lakehouse_stats_proofs, proof);
 	}
@@ -1476,11 +1481,12 @@ lakehouse_stats_note_proof(Oid relid, Relation rel, const LakehouseRelStats *ent
 }
 
 /*
- * The exactness proof a pushed restriction relied on for `relid` in this
- * planning cycle, or NULL when none did.
+ * The exactness proof a pushed restriction relied on for `relid` read at
+ * `selector` in this planning cycle, or NULL when none did.  A table met at
+ * two snapshots in one statement is proven at each.
  */
 char *
-lakehouse_stats_exact_proof(Oid relid)
+lakehouse_stats_exact_proof(Oid relid, const char *selector)
 {
 	ListCell   *lc;
 
@@ -1488,7 +1494,10 @@ lakehouse_stats_exact_proof(Oid relid)
 	{
 		LakehouseExactProof *proof = lfirst(lc);
 
-		if (proof->relid == relid)
+		if (proof->relid == relid &&
+			((proof->selector == NULL && selector == NULL) ||
+			 (proof->selector != NULL && selector != NULL &&
+			  strcmp(proof->selector, selector) == 0)))
 			return pstrdup(proof->fields.data);
 	}
 	return NULL;
@@ -1600,6 +1609,7 @@ lakehouse_stats_columns_exact(RangeTblEntry *rte, const Bitmapset *attnums)
 {
 	LakehouseRelStats *volatile entry = NULL;
 	MemoryContext curcxt = CurrentMemoryContext;
+	const char *selector;
 	Relation	rel = NULL;
 	TupleDesc	tupdesc;
 	bool		exact = true;
@@ -1614,7 +1624,8 @@ lakehouse_stats_columns_exact(RangeTblEntry *rte, const Bitmapset *attnums)
 
 	PG_TRY();
 	{
-		entry = lakehouse_stats_get(rte->relid, stats_rte_selector(rte));
+		selector = stats_rte_selector(rte);
+		entry = lakehouse_stats_get(rte->relid, selector);
 	}
 	PG_CATCH();
 	{
@@ -1663,7 +1674,7 @@ lakehouse_stats_columns_exact(RangeTblEntry *rte, const Bitmapset *attnums)
 		}
 	}
 	if (exact)
-		lakehouse_stats_note_proof(rte->relid, rel, entry, attnums);
+		lakehouse_stats_note_proof(rte->relid, selector, rel, entry, attnums);
 	table_close(rel, NoLock);
 	return exact;
 }

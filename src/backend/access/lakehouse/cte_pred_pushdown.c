@@ -455,6 +455,117 @@ cte_pred_try_make_saop(List *disjuncts)
 }
 
 /*
+ * A shared restriction this rewrite writes reaches the producer's base scan
+ * as one restriction among the producer's own ones, with nothing left to
+ * tell them apart once the planner has pulled the wrapper up.  The parse
+ * location of an expression node is copied along and never interpreted: a
+ * negative value means "unknown".  Every node of the restriction that has
+ * one carries this value, so the planner can still recognise it
+ * (lakehouse_cte_pred_is_pushed) and drop exactly that restriction when the
+ * scan can no longer vouch for it (fdw_plan.c, fdw_exec.c).
+ */
+#define CTE_PRED_PUSHED_LOCATION ((int) -305419896)
+
+/* Set or look for CTE_PRED_PUSHED_LOCATION on every node that has one. */
+static bool
+cte_pred_pushed_location_walker(Node *node, void *context)
+{
+	bool		mark = *(bool *) context;
+	int		   *location = NULL;
+
+	if (node == NULL)
+		return false;
+	switch (nodeTag(node))
+	{
+		case T_Var:
+			location = &((Var *) node)->location;
+			break;
+		case T_Const:
+			location = &((Const *) node)->location;
+			break;
+		case T_Param:
+			location = &((Param *) node)->location;
+			break;
+		case T_Aggref:
+			location = &((Aggref *) node)->location;
+			break;
+		case T_GroupingFunc:
+			location = &((GroupingFunc *) node)->location;
+			break;
+		case T_WindowFunc:
+			location = &((WindowFunc *) node)->location;
+			break;
+		case T_SubLink:
+			location = &((SubLink *) node)->location;
+			break;
+		case T_FuncExpr:
+			location = &((FuncExpr *) node)->location;
+			break;
+		case T_NamedArgExpr:
+			location = &((NamedArgExpr *) node)->location;
+			break;
+		case T_OpExpr:
+			location = &((OpExpr *) node)->location;
+			break;
+		case T_ScalarArrayOpExpr:
+			location = &((ScalarArrayOpExpr *) node)->location;
+			break;
+		case T_CoerceViaIO:
+			location = &((CoerceViaIO *) node)->location;
+			break;
+		case T_ArrayCoerceExpr:
+			location = &((ArrayCoerceExpr *) node)->location;
+			break;
+		case T_ArrayExpr:
+			location = &((ArrayExpr *) node)->location;
+			break;
+		case T_XmlExpr:
+			location = &((XmlExpr *) node)->location;
+			break;
+		default:
+
+			/*
+			 * No parse location: BoolExpr, NullTest, RelabelType, CaseExpr
+			 * and the like.  Their children are walked below.
+			 */
+			break;
+	}
+	if (location != NULL)
+	{
+		if (mark)
+			*location = CTE_PRED_PUSHED_LOCATION;
+		else if (*location == CTE_PRED_PUSHED_LOCATION)
+			return true;
+	}
+	return expression_tree_walker(node, cte_pred_pushed_location_walker, context);
+}
+
+/*
+ * A copy of `qual` marked as this rewrite's shared restriction.
+ */
+Node *
+lakehouse_cte_pred_mark_pushed(Node *qual)
+{
+	Node	   *copy = copyObject(qual);
+	bool		mark = true;
+
+	cte_pred_pushed_location_walker(copy, &mark);
+	return copy;
+}
+
+/*
+ * Is `clause`, as it reached a base scan, the shared restriction this rewrite
+ * wrote (whole or in part)?  The planner copies locations along unchanged.
+ */
+bool
+lakehouse_cte_pred_is_pushed(Expr *clause)
+{
+	bool		mark = false;
+
+	return cte_pred_pushed_location_walker((Node *) clause, &mark);
+}
+
+/*
  * Wrap `cq` in `SELECT _lh_f.1..N FROM (cq) _lh_f WHERE qual`, preserving
  * exact output column types, typmods, collations, and names.
  */
@@ -2454,7 +2565,8 @@ lakehouse_cte_pred_pushdown_apply(Query *parse)
 														   Int64GetDatum(0),
 														   false, FLOAT8PASSBYVAL);
 			}
-			wrapped = cte_pred_wrap_query(producer, cte, combined);
+			wrapped = cte_pred_wrap_query(producer, cte,
+										  lakehouse_cte_pred_mark_pushed(combined));
 
 			if (wrapped != NULL)
 			{

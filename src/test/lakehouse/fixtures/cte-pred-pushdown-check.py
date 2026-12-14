@@ -42,6 +42,7 @@ import os
 import subprocess
 import sys
 import threading
+import time
 from importlib import import_module
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -76,9 +77,13 @@ class PsqlSession:
             self.err.append(line.rstrip("\n"))
 
     def run(self, statements):
+        """Run `statements`; return their output rows once psql has also
+        written everything they printed to stderr (a `\\warn` marker follows
+        them there), so `self.err` is complete when this returns."""
         self.n += 1
         marker = f"__lakehouse_marker_{self.n}__"
-        self.proc.stdin.write(statements.rstrip(";") + f";\nSELECT '{marker}';\n")
+        warned = f"__lakehouse_warned_{self.n}__"
+        self.proc.stdin.write(statements.rstrip(";") + f";\nSELECT '{marker}';\n\\warn {warned}\n")
         self.proc.stdin.flush()
         out = []
         while True:
@@ -86,8 +91,13 @@ class PsqlSession:
             if line == "":
                 raise RuntimeError(f"psql session ended early: {self.err}")
             if line.rstrip("\n") == marker:
-                return out
+                break
             out.append(line.rstrip("\n"))
+        for _ in range(2000):
+            if warned in self.err:
+                return out
+            time.sleep(0.005)
+        raise RuntimeError(f"psql did not report {warned}: {self.err}")
 
     def close(self):
         self.proc.stdin.close()
@@ -134,17 +144,23 @@ def build_promotion_table(directory: Path, location: str, table_uuid, big: int):
 
     m1 = manifest("data.avro", schema_v0, part0, 1)
     m2 = manifest("data2.avro", schema_v1, part1, 2)
-    for name, manifest_path, snapshot_id in (("snap.avro", m1, 1), ("snap2.avro", m2, 2)):
-        write_avro(directory / name, MANIFEST_LIST_SCHEMA, {
-            "snapshot-id": str(snapshot_id), "parent-snapshot-id": "null" if snapshot_id == 1 else "1",
-            "sequence-number": str(snapshot_id), "format-version": "2",
-        }, [{
+
+    def manifest_entry(manifest_path, snapshot_id, added):
+        return {
             "manifest_path": f"{location}/{manifest_path.name}", "manifest_length": manifest_path.stat().st_size,
             "partition_spec_id": 0, "content": 0, "sequence_number": snapshot_id,
-            "min_sequence_number": snapshot_id, "added_snapshot_id": snapshot_id, "added_files_count": 1,
-            "existing_files_count": 0, "deleted_files_count": 0, "added_rows_count": 5,
-            "existing_rows_count": 0, "deleted_rows_count": 0,
-        }])
+            "min_sequence_number": snapshot_id, "added_snapshot_id": snapshot_id,
+            "added_files_count": 1 if added else 0, "existing_files_count": 0 if added else 1,
+            "deleted_files_count": 0, "added_rows_count": 5 if added else 0,
+            "existing_rows_count": 0 if added else 5, "deleted_rows_count": 0,
+        }
+    write_avro(directory / "snap.avro", MANIFEST_LIST_SCHEMA, {
+        "snapshot-id": "1", "parent-snapshot-id": "null", "sequence-number": "1", "format-version": "2",
+    }, [manifest_entry(m1, 1, True)])
+    # The second snapshot appends a file: both manifests are live in it.
+    write_avro(directory / "snap2.avro", MANIFEST_LIST_SCHEMA, {
+        "snapshot-id": "2", "parent-snapshot-id": "1", "sequence-number": "2", "format-version": "2",
+    }, [manifest_entry(m1, 1, False), manifest_entry(m2, 2, True)])
     base = {"format-version": 2, "table-uuid": str(table_uuid), "location": location, "last-column-id": 2,
             "default-spec-id": 0, "partition-specs": [{"spec-id": 0, "fields": []}], "last-partition-id": 999,
             "default-sort-order-id": 0, "sort-orders": [{"order-id": 0, "fields": []}]}
@@ -483,10 +499,29 @@ def check_lakehouse_scan_boundary(db):
             race_query = ("WITH c AS (SELECT id, v FROM (SELECT id, v FROM race) s)"
                           " SELECT count(*) FROM c a, c b WHERE a.id=1 AND b.id=2;")
             fit_query = race_query.replace("FROM race)", "FROM race_fit)")
+            # The producer's own restriction is not the rewrite's: a stale
+            # plan keeps pushing it, as the fresh statement does, so it
+            # prunes (here: `id < 3` drops the second row group, the one
+            # holding the promoted value) exactly like the fresh plan and
+            # answers the same.
+            body_query = ("WITH c AS (SELECT id, v FROM (SELECT id, v FROM race WHERE id < 3) s)"
+                          " SELECT count(*) FROM c a, c b WHERE a.id=1 AND b.id=2;")
+            # Without parameters a prepared statement keeps its cached plan
+            # under every plan_cache_mode (only parameter values trigger a
+            # plan per execution): force_custom_plan must answer the same.
+            per_exec = prepared.replace("force_generic_plan", "force_custom_plan")
             sess = PsqlSession(db)
+            custom = PsqlSession(db)
             try:
+                assert custom.run(per_exec + f"PREPARE cc AS {race_query}; PREPARE cd AS {body_query};"
+                                        " EXECUTE cc; EXECUTE cd;") == ["1", "1"], "promotion: cached plan under force_custom_plan, schema 0"
                 assert sess.run(prepared + f"PREPARE pr AS {race_query}; PREPARE pf AS {fit_query};"
-                                        " EXECUTE pr; EXECUTE pf;") == ["1", "1"], "promotion: plan under schema 0"
+                                        f" PREPARE pb AS {body_query};"
+                                        " EXECUTE pr; EXECUTE pf; EXECUTE pb;") == ["1", "1", "1"], "promotion: plan under schema 0"
+                body_plan = "\n".join(sess.run(prepared + "EXPLAIN (COSTS OFF) EXECUTE pb;"))
+                assert "Subquery Scan on lh_cte_f" not in body_plan and "(id < 3)" in body_plan and \
+                    "id = ANY ('{1,2}'::integer[])" in body_plan, (
+                    "promotion: the cached plan must push the producer's own and the shared restriction", body_plan)
                 before = "\n".join(sess.run(prepared + "EXPLAIN (ANALYZE, COSTS OFF) EXECUTE pf;"))
                 assert "Lakehouse exact-scan schema changed" not in before, before
                 plan = "\n".join(sess.run(prepared + "EXPLAIN (COSTS OFF) EXECUTE pr;"))
@@ -501,11 +536,28 @@ def check_lakehouse_scan_boundary(db):
                 stale = "\n".join(sess.err)
                 assert "ERROR:  22003:" in stale and 'value "3000000000" is out of range for type integer' in stale, (
                     f"promotion: the stale plan must convert the promoted value, got {stale!r}", stale)
-                assert sess.run("EXECUTE pf;") == ["1"], "promotion: the stale plan must keep its rows"
+                assert sess.run("EXECUTE pf;") == ["4"], "promotion: the stale plan must keep its rows"
+                sess.err.clear()
+                assert sess.run("EXECUTE pb;") == ["4"], (
+                    "promotion with a producer restriction: the stale plan must answer like the fresh statement")
+                assert not [e for e in sess.err if "ERROR" in e], sess.err
+                changed = "\n".join(sess.run(prepared + "EXPLAIN (ANALYZE, COSTS OFF) EXECUTE pb;"))
+                assert "Lakehouse exact-scan schema changed: true" in changed, changed
+                custom.err.clear()
+                assert custom.run("EXECUTE cd;") == ["4"], (
+                    "promotion, force_custom_plan, with a producer restriction: must answer like the fresh statement")
+                assert custom.run("EXECUTE cc;") == [], (
+                    "promotion, force_custom_plan: the stale plan must raise like the fresh statement")
+                custom_err = "\n".join(custom.err)
+                assert "ERROR:  22003:" in custom_err and 'value "3000000000" is out of range for type integer' in custom_err, (
+                    f"promotion, force_custom_plan: expected the promoted value's conversion error: {custom_err!r}", custom_err)
                 after = "\n".join(sess.run(prepared + "EXPLAIN (ANALYZE, COSTS OFF) EXECUTE pf;"))
                 assert "Lakehouse exact-scan schema changed: true" in after, after
             finally:
                 sess.close()
+                custom.close()
+            fresh_body = psql_both(db, prepared + body_query)
+            assert fresh_body[0] == "4", f"promotion: the fresh statement with a producer restriction must answer 4: {fresh_body}"
             fresh = psql_run(db, prepared + race_query)
             assert fresh.returncode != 0 and "ERROR:  22003:" in fresh.stderr and \
                 'value "3000000000" is out of range for type integer' in fresh.stderr, (

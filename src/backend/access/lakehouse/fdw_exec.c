@@ -215,6 +215,8 @@ lakehouse_BeginForeignScan(ForeignScanState *node, int eflags)
 		projection_attrs = lthird(fscan->fdw_private);
 	if (list_length(fscan->fdw_private) >= 4)
 		state->exact_proof = pstrdup(strVal(lfourth(fscan->fdw_private)));
+	if (list_length(fscan->fdw_private) >= 5)
+		state->exact_rest = pstrdup(strVal(list_nth(fscan->fdw_private, 4)));
 	next_attr = list_head(projection_attrs);
 	initStringInfo(&proj);
 	appendStringInfoChar(&proj, '[');
@@ -328,15 +330,17 @@ lakehouse_BeginForeignScan(ForeignScanState *node, int eflags)
 	lakehouse_instance_configure(state->session, &state->opts);
 
 	/*
-	 * A restriction was pushed into this scan under a conversion-exactness
-	 * proof made while planning.  A cached plan outlives an Iceberg schema
-	 * promotion, so the proof is checked against the schema of the session
-	 * just opened, before anything is pruned.  Once it no longer holds the
-	 * session is opened again without the restriction: the plan keeps the
-	 * restriction among its local quals, so the rows are the same, every row
-	 * group is read and every value is converted as the unpushed plan
-	 * converts it.  This runs where the session opens, never in a parallel
-	 * worker, whose session is the leader's exported plan.
+	 * A shared CTE restriction was pushed into this scan under a
+	 * conversion-exactness proof made while planning.  A cached plan outlives
+	 * an Iceberg schema promotion, so the proof is checked against the schema
+	 * of the session just opened, before anything is pruned. Once it no
+	 * longer holds the session is opened again with the scan's own
+	 * restrictions alone: the plan keeps the shared one among its local
+	 * quals, so the rows are the same, and the scan prunes, and converts,
+	 * exactly as the freshly planned statement does with the shared
+	 * restriction above the producer.  This runs where the session opens,
+	 * never in a parallel worker, whose session is the leader's exported
+	 * plan.
 	 */
 	if (state->exact_proof != NULL && state->predicate_json != NULL &&
 		!lakehouse_session_exact_proof_holds(state->session,
@@ -345,7 +349,9 @@ lakehouse_BeginForeignScan(ForeignScanState *node, int eflags)
 		pg_datalake_scan_free(state->session);
 		state->session = NULL;
 		state->predicate_json = NULL;
-		state->opts.predicate_json = NULL;
+		state->opts.predicate_json = (state->exact_rest != NULL &&
+									  state->exact_rest[0] != '\0')
+			? state->exact_rest : NULL;
 		state->exact_schema_changed = true;
 		CHECK_FOR_INTERRUPTS();
 		state->session = lakehouse_OpenSessionWithProbe(&state->opts,

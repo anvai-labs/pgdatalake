@@ -52,6 +52,7 @@
 
 #include "lakehouse_fdw.h"
 #include "batch_fill.h"
+#include "cte_pred_pushdown.h"
 #include "pg_datalake_core.h"
 
 /*
@@ -1356,8 +1357,15 @@ lakehouse_GetForeignPlan(PlannerInfo *root, RelOptInfo *baserel,
 	TupleDesc	tupdesc;
 	Bitmapset  *used_attrs = NULL;
 	List	   *projection_attrs = NIL;
+	List	   *own_clauses = NIL;
+	bool		has_pushed = false;
 	char	   *pred_json = NULL;
+	char	   *rest_json = NULL;
+	char	   *exact_proof = NULL;
+	List	   *pred_clauses;
+	const char *selector;
 	Relation	tmpl_rel;
+	ListCell   *lc;
 
 	/*
 	 * Describe the aggregate emitted in the scan slot. setrefs matches the
@@ -1382,6 +1390,7 @@ lakehouse_GetForeignPlan(PlannerInfo *root, RelOptInfo *baserel,
 
 	/* unwrap RestrictInfos first: TranslateQual wants plain Exprs */
 	scan_clauses = extract_actual_clauses(scan_clauses, false);
+	selector = query_snapshot_selector(root, baserel);
 
 	/*
 	 * Core may supply a physical tlist with every column to avoid an executor
@@ -1394,7 +1403,39 @@ lakehouse_GetForeignPlan(PlannerInfo *root, RelOptInfo *baserel,
 	projection_attrs = lakehouse_projection_attrs(used_attrs);
 	bms_free(used_attrs);
 
-	pred_json = lakehouse_build_predicate_json(tupdesc, scan_clauses, 0);
+	/*
+	 * A shared CTE restriction the rewrite wrote into the producer reaches
+	 * this scan as one restriction among the producer's own (recognized by
+	 * its marked parse locations).  It prunes under a conversion-exactness
+	 * proof; the producer's own restrictions prune on their own, as they
+	 * always did.  Keep the two apart: the scan drops only the shared one
+	 * when the proof no longer holds at its open (fdw_exec.c).
+	 */
+	foreach(lc, scan_clauses)
+	{
+		if (lakehouse_cte_pred_is_pushed((Expr *) lfirst(lc)))
+			has_pushed = true;
+		else
+			own_clauses = lappend(own_clauses, lfirst(lc));
+	}
+	pred_clauses = scan_clauses;
+	if (has_pushed)
+	{
+		exact_proof = lakehouse_stats_exact_proof(foreigntableid, selector);
+
+		/*
+		 * The shared restriction prunes only under a proof made in this
+		 * planning cycle.  A parse tree rewritten under an earlier schema (a
+		 * prepared statement's cached tree is planned again, not analyzed
+		 * again) can still carry it without one: then it stays a local qual,
+		 * as the fence would have kept it.
+		 */
+		if (exact_proof != NULL)
+			rest_json = lakehouse_build_predicate_json(tupdesc, own_clauses, 0);
+		else
+			pred_clauses = own_clauses;
+	}
+	pred_json = lakehouse_build_predicate_json(tupdesc, pred_clauses, 0);
 	pfree(tupdesc);
 
 	/*
@@ -1404,8 +1445,6 @@ lakehouse_GetForeignPlan(PlannerInfo *root, RelOptInfo *baserel,
 	 */
 	{
 		char	   *pred_private = pred_json ? pstrdup(pred_json) : pstrdup("");
-		const char *selector = query_snapshot_selector(root, baserel);
-		char	   *exact_proof = lakehouse_stats_exact_proof(foreigntableid);
 		List	   *fdw_private;
 
 		/*
@@ -1413,13 +1452,18 @@ lakehouse_GetForeignPlan(PlannerInfo *root, RelOptInfo *baserel,
 		 * restriction pushed under a conversion-exactness proof carries the
 		 * fields it was proven on as a fourth element, so the scan can check
 		 * the schema it actually reads: a cached plan outlives an Iceberg
-		 * promotion.
+		 * promotion.  The fifth element is the scan's own restriction, to be
+		 * pushed in its place then.
 		 */
 		fdw_private = list_make3(makeString(pred_private),
 								 makeString(pstrdup(selector ? selector : "")),
 								 projection_attrs);
 		if (exact_proof != NULL)
+		{
 			fdw_private = lappend(fdw_private, makeString(exact_proof));
+			fdw_private = lappend(fdw_private,
+								  makeString(rest_json ? pstrdup(rest_json) : pstrdup("")));
+		}
 		return make_foreignscan(tlist, scan_clauses, baserel->relid,
 								NIL, fdw_private,
 								NIL, NIL, outer_plan);

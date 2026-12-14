@@ -376,16 +376,23 @@ is another field, and the proof and the scan's re-check agree on it. The
 pinned source and projection must still hold for file and row-group
 pruning to matter.
 
-The proof of each pushed restriction travels with the plan as the fields
-it was made on (`fdw_private`). A cached plan outlives an Iceberg schema
-promotion, so the scan checks the proof against the schema of the session
-it opened, before anything is pruned, and opens again without the pushed
-restriction when it no longer holds. The plan keeps the restriction among
-its local quals: the rows are unchanged, every row group is read, and the
-scan raises what the freshly planned, fenced statement raises. `EXPLAIN
-ANALYZE` reports this as `Lakehouse exact-scan schema changed`. The check
-requests nothing and runs only where the session opens, never in a
-parallel worker (whose session is the leader's exported plan).
+The shared restriction is marked when it is written, and the planner
+copies the mark along, so a scan can still tell it from the producer's own
+restrictions once both have reached the same relation. It prunes only under
+a proof made in the same planning cycle, and the proof travels with the
+plan as the fields it was made on (`fdw_private`, keyed by the relation and
+its snapshot selector), only on a scan that carries the shared restriction.
+A cached plan outlives an Iceberg schema promotion, so the scan checks the
+proof against the schema of the session it opened, before anything is
+pruned, and opens again with the producer's own restrictions alone when it
+no longer holds. The plan keeps
+the shared restriction among its local quals, and the producer's own
+restrictions prune as they always did: the rows are unchanged, and the
+scan prunes and converts exactly as the freshly planned statement does,
+which keeps the shared restriction above the producer. `EXPLAIN ANALYZE`
+reports this as `Lakehouse exact-scan schema changed`. The check requests
+nothing and runs only where the session opens, never in a parallel worker
+(whose session is the leader's exported plan).
 
 **Producer boundaries (2026-12-14).** A query reading a subquery may
 forward its columns through one ungrouped, single-source wrapper at a

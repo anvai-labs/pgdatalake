@@ -102,7 +102,7 @@ extern bool lakehouse_stats_rel_rows(Oid relid, const char *selector,
 									 int64 *rows_out);
 extern bool lakehouse_stats_columns_exact(RangeTblEntry *rte,
 										  const Bitmapset *attnums);
-extern char *lakehouse_stats_exact_proof(Oid relid);
+extern char *lakehouse_stats_exact_proof(Oid relid, const char *selector);
 extern bool lakehouse_session_exact_proof_holds(ScanSession *session,
 												const char *proof);
 
