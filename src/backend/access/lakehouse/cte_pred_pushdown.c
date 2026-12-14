@@ -37,6 +37,7 @@
 #include "catalog/pg_proc.h"
 #include "catalog/pg_type_d.h"
 #include "commands/extension.h"
+#include "nodes/bitmapset.h"
 #include "nodes/makefuncs.h"
 #include "nodes/nodeFuncs.h"
 #include "optimizer/clauses.h"
@@ -1483,6 +1484,58 @@ cte_pred_intercolumn_clause(Node *node, void *context)
  * ungrouped wrapper here.  The source itself may still join base tables
  * and group their keys.  Set operations trace each arm independently.
  */
+/*
+ * Collect the attribute numbers referenced on range-table entry `varno` at
+ * query level `depth` inside a Query (including correlated references from
+ * subqueries / EXISTS sublinks).  Bit 0 marks a whole-row or system-column
+ * reference, which cannot be proven conversion-exact against the Iceberg
+ * type matrix.
+ */
+typedef struct CteVarAttsCtx
+{
+	Index		varno;
+	int			depth;
+	Bitmapset  *attnums;
+} CteVarAttsCtx;
+
+static bool
+cte_pred_var_atts_walker(Node *node, void *context)
+{
+	CteVarAttsCtx *ctx = (CteVarAttsCtx *) context;
+
+	if (node == NULL)
+		return false;
+	if (IsA(node, Var))
+	{
+		Var		   *v = (Var *) node;
+
+		if ((int) v->varlevelsup == ctx->depth && v->varno == ctx->varno)
+		{
+			if (v->varattno <= 0)
+				ctx->attnums = bms_add_member(ctx->attnums, 0);
+			else
+				ctx->attnums = bms_add_member(ctx->attnums, v->varattno);
+		}
+		return false;
+	}
+	if (IsA(node, Query))
+	{
+		ctx->depth++;
+		query_tree_walker((Query *) node, cte_pred_var_atts_walker, ctx, 0);
+		ctx->depth--;
+		return false;
+	}
+	if (IsA(node, SubLink))
+	{
+		SubLink    *sl = (SubLink *) node;
+
+		cte_pred_var_atts_walker(sl->testexpr, ctx);
+		cte_pred_var_atts_walker(sl->subselect, ctx);
+		return false;
+	}
+	return expression_tree_walker(node, cte_pred_var_atts_walker, ctx);
+}
+
 static bool
 cte_pred_subquery_input_safe(Query *q)
 {
@@ -1567,62 +1620,92 @@ cte_pred_body_unsafe_walker(Node *node, void *context)
 						!cte_pred_sortgroup_list_safe(wc->orderClause, q->targetList))
 						return true;
 				}
-				foreach(lc, q->rtable)
 				{
-					RangeTblEntry *rte = lfirst_node(RangeTblEntry, lc);
+					Index		rti = 0;
 
-					if (rte->tablesample != NULL)
-						return true;
-					if (rte->rtekind == RTE_RELATION)
+					foreach(lc, q->rtable)
 					{
-						Relation	rel;
-						TupleConstr *constr;
-						bool		has_virt;
+						RangeTblEntry *rte = lfirst_node(RangeTblEntry, lc);
 
-						/*
-						 * Inherited scans may resolve to hidden children,
-						 * including foreign tables.  An independent FDW may
-						 * evaluate expressions we cannot inspect.
-						 */
-						if (rte->inh &&
-							(rte->relkind == RELKIND_PARTITIONED_TABLE ||
-							 has_subclass(rte->relid)))
+						rti++;
+						if (rte->tablesample != NULL)
 							return true;
-						if (rte->relkind == RELKIND_FOREIGN_TABLE)
+						if (rte->rtekind == RTE_RELATION)
 						{
-							if (!OidIsValid(ctx->extid) ||
-								!lakehouse_is_fdw_relation(rte->relid, ctx->extid))
+							Relation	rel;
+							TupleConstr *constr;
+							bool		has_virt;
+							bool		exact;
+
+							/*
+							 * Inherited scans may resolve to hidden children,
+							 * including foreign tables.  An independent FDW
+							 * may evaluate expressions we cannot inspect.
+							 */
+							if (rte->inh &&
+								(rte->relkind == RELKIND_PARTITIONED_TABLE ||
+								 has_subclass(rte->relid)))
 								return true;
-							if (!is_consumer)
-								ctx->producer->has_lakehouse_fdw = true;
+							if (rte->relkind == RELKIND_FOREIGN_TABLE)
+							{
+								if (!OidIsValid(ctx->extid) ||
+									!lakehouse_is_fdw_relation(rte->relid, ctx->extid))
+									return true;
+								if (!is_consumer)
+									ctx->producer->has_lakehouse_fdw = true;
+							}
+							rel = table_open(rte->relid, NoLock);
+							if (!is_consumer && !ctx->producer->preserve_conversion)
+							{
+								if (rte->relkind == RELKIND_FOREIGN_TABLE)
+								{
+									/*
+									 * A foreign scan's conversion can raise
+									 * only when a referenced column's
+									 * PostgreSQL type does not cover its
+									 * Iceberg field (e.g. a narrower
+									 * numeric(5,2) over decimal(7,2)). Under
+									 * `dynamic` stats the cycle already holds
+									 * the Iceberg schema, so exact scans need
+									 * no fence and push predicates down to
+									 * the base scan; unverified or narrow
+									 * scans keep the filter above the
+									 * producer.
+									 */
+									CteVarAttsCtx actx = {.varno = rti, .depth = 0, .attnums = NULL};
+
+									query_tree_walker(q, cte_pred_var_atts_walker, &actx, 0);
+									exact = lakehouse_stats_columns_exact(rte, actx.attnums);
+									if (!exact)
+										ctx->producer->preserve_conversion = true;
+									bms_free(actx.attnums);
+								}
+								else if (OidIsValid(rel->rd_rel->relam) &&
+										 rel->rd_rel->relam != HEAP_TABLE_AM_OID)
+									ctx->producer->preserve_conversion = true;
+							}
+							constr = RelationGetDescr(rel)->constr;
+							has_virt = constr && constr->has_generated_virtual;
+							table_close(rel, NoLock);
+							if (has_virt)
+								return true;
 						}
-						rel = table_open(rte->relid, NoLock);
-						if (!is_consumer &&
-							(rte->relkind == RELKIND_FOREIGN_TABLE ||
-							 (OidIsValid(rel->rd_rel->relam) &&
-							  rel->rd_rel->relam != HEAP_TABLE_AM_OID)))
-							ctx->producer->preserve_conversion = true;
-						constr = RelationGetDescr(rel)->constr;
-						has_virt = constr && constr->has_generated_virtual;
-						table_close(rel, NoLock);
-						if (has_virt)
+						else if (rte->rtekind == RTE_CTE)
+						{
+							if (!is_consumer)
+								return true;
+						}
+						else if (rte->rtekind == RTE_SUBQUERY)
+						{
+							if (!is_consumer && !cte_pred_subquery_input_safe(q))
+								return true;
+						}
+						else if (rte->rtekind != RTE_JOIN &&
+								 rte->rtekind != RTE_VALUES &&
+								 rte->rtekind != RTE_GROUP &&
+								 rte->rtekind != RTE_RESULT)
 							return true;
 					}
-					else if (rte->rtekind == RTE_CTE)
-					{
-						if (!is_consumer)
-							return true;
-					}
-					else if (rte->rtekind == RTE_SUBQUERY)
-					{
-						if (!is_consumer && !cte_pred_subquery_input_safe(q))
-							return true;
-					}
-					else if (rte->rtekind != RTE_JOIN &&
-							 rte->rtekind != RTE_VALUES &&
-							 rte->rtekind != RTE_GROUP &&
-							 rte->rtekind != RTE_RESULT)
-						return true;
 				}
 				child_ctx.cur_query = q;
 				child_ctx.depth = ctx->depth + 1;

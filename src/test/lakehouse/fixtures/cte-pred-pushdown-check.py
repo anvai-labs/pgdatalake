@@ -152,6 +152,12 @@ def check_lakehouse_scan_boundary(db):
                     SERVER decimal_catalog OPTIONS (table '{db}.dec');
                 CREATE FOREIGN TABLE dec_exact(id int, price7 numeric(7,2))
                     SERVER decimal_catalog OPTIONS (table '{db}.dec');
+                CREATE FOREIGN TABLE dec_narrow_id(id smallint, price7 numeric(7,2))
+                    SERVER decimal_catalog OPTIONS (table '{db}.dec');
+                CREATE FOREIGN TABLE dec_varchar(id int, label varchar(4))
+                    SERVER decimal_catalog OPTIONS (table '{db}.dec');
+                CREATE FOREIGN TABLE dec_missing(id int, price7 numeric(7,2))
+                    SERVER decimal_catalog OPTIONS (table '{db}.no_such_table');
             """)
             settings = "SET lakehouse.stats_source=recorded; SET max_parallel_workers_per_gather=0;"
             query = """
@@ -180,6 +186,56 @@ def check_lakehouse_scan_boundary(db):
                 EXPLAIN (COSTS OFF)
             """ + query.replace("dec_overflow", "dec_exact"))
             assert "Subquery Scan on lh_cte_f" in plan and "Filter: (lh_cte_f.id = ANY" in plan, plan
+
+            # `dynamic` statistics read the table's Iceberg schema while
+            # planning.  When every referenced column's PostgreSQL type covers
+            # its field type, a pushed restriction can prune nothing that would
+            # have failed to convert, so the shared filter reaches the base
+            # scan.  A narrower numeric, a narrower integer, and a cycle without
+            # the schema (recorded) keep the filter above the producer.
+            dynamic = "SET lakehouse.stats_source=dynamic; SET max_parallel_workers_per_gather=0;"
+
+            def scan_plan(tbl, cols="id, price7", out_col="price7"):
+                stmt = query.replace("id, price7", cols).replace("a.price7, b.price7", f"a.{out_col}, b.{out_col}")
+                stmt_out, _ = psql_both(db, dynamic + """
+                    SET lakehouse.cte_pivot=off;
+                    SET lakehouse.cte_predicate_pushdown=on;
+                    EXPLAIN (COSTS OFF)
+                """ + stmt.replace("dec_overflow", tbl))
+                return stmt_out
+
+            assert ab_check(db, "exact lakehouse scan dynamic pushdown",
+                            dynamic + query.replace("dec_overflow", "dec_exact"),
+                            expect_push=True) == "0.00|-0.01"
+            exact_plan = scan_plan("dec_exact")
+            assert "Subquery Scan on lh_cte_f" not in exact_plan and \
+                "Foreign Scan on dec_exact" in exact_plan and \
+                "Filter: (id = ANY ('{1,2}'::integer[]))" in exact_plan, (
+                "exact lakehouse scan dynamic pushdown: the shared filter must reach the base scan", exact_plan)
+            ab_error_check(db, "narrow numeric lakehouse scan dynamic keeps conversion",
+                           dynamic + query, "numeric field overflow", "22003", expect_filter=True)
+            fenced = scan_plan("dec_overflow")
+            assert "Subquery Scan on lh_cte_f" in fenced and "Filter: (lh_cte_f.id = ANY" in fenced, (
+                "narrow numeric lakehouse scan dynamic keeps conversion: the filter must stay above the producer", fenced)
+            # int -> smallint cannot be proven total; the values here fit, so the
+            # pin is the plan: the shared filter stays above the producer.
+            assert ab_check(db, "narrow integer lakehouse scan dynamic stays fenced",
+                            dynamic + query.replace("dec_overflow", "dec_narrow_id"),
+                            expect_push=True) == "0.00|-0.01"
+            fenced = scan_plan("dec_narrow_id")
+            assert "Subquery Scan on lh_cte_f" in fenced and "Filter: (lh_cte_f.id = ANY" in fenced, (
+                "narrow integer lakehouse scan dynamic stays fenced: the filter must stay above the producer", fenced)
+            # A bounded varchar over a string field, and a table whose statistics
+            # cannot be read (no schema in the cycle), are not proven exact.
+            for tbl, cols, out_col, label in (("dec_varchar", "id, label", "label", "bounded varchar"),
+                                             ("dec_missing", "id, price7", "price7", "statistics unavailable")):
+                fenced = scan_plan(tbl, cols, out_col)
+                assert "Subquery Scan on lh_cte_f" in fenced and "Filter: (lh_cte_f.id = ANY" in fenced, (
+                    f"{label} lakehouse scan dynamic stays fenced: the filter must stay above the producer", fenced)
+            # A scan whose every column is exact still converts nothing when it
+            # only counts, and the manifest path stays available.
+            assert ab_check(db, "exact manifest count dynamic", dynamic + count_query.replace("dec_overflow", "dec_exact"),
+                            expect_push=True) == "4|4"
 
 
 def check_remote_error(db):

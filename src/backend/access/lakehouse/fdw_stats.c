@@ -49,12 +49,14 @@
 #include "access/htup_details.h"
 #include "access/table.h"
 #include "catalog/pg_class.h"
+#include "catalog/pg_inherits.h"
 #include "catalog/pg_statistic.h"
 #include "catalog/pg_type.h"
 #include "fmgr.h"
 #include "foreign/fdwapi.h"
 #include "foreign/foreign.h"
 #include "funcapi.h"
+#include "mb/pg_wchar.h"
 #include "miscadmin.h"
 #include "nodes/pathnodes.h"
 #include "nodes/plannodes.h"
@@ -1304,6 +1306,139 @@ lakehouse_stats_rel_rows(Oid relid, const char *selector, int64 *rows_out)
 		return false;
 	*rows_out = entry->rows;
 	return true;
+}
+
+/* ---------------------------------------------------------------------
+ * Conversion totality of one attribute over its Iceberg field
+ * ---------------------------------------------------------------------
+ */
+
+/*
+ * Does the attribute receive every value of its field without a conversion
+ * error?  Decided from the field's type in the table schema (doc 05): the
+ * PostgreSQL type the type matrix assigns, or a lossless widening of it,
+ * reads every value.  A narrower declaration (a numeric(p,s) below the
+ * decimal's precision, an integer below a long), a date or timestamp (the
+ * Iceberg ranges exceed PostgreSQL's), a bounded varchar or bpchar, and a
+ * type outside the matrix (nanosecond timestamps, uuid, fixed, binary,
+ * nested types) convert without error only for the values that happen to
+ * fit.
+ */
+static bool
+stat_conversion_exact(Form_pg_attribute attr, const PgDatalakeColumnStats *c)
+{
+	int32		typmod = attr->atttypmod;
+
+	switch (c->type_code)
+	{
+		case PG_DATALAKE_STAT_TYPE_INT:
+			return attr->atttypid == INT4OID || attr->atttypid == INT8OID;
+		case PG_DATALAKE_STAT_TYPE_LONG:
+			return attr->atttypid == INT8OID;
+		case PG_DATALAKE_STAT_TYPE_FLOAT:
+			return attr->atttypid == FLOAT4OID || attr->atttypid == FLOAT8OID;
+		case PG_DATALAKE_STAT_TYPE_DOUBLE:
+			return attr->atttypid == FLOAT8OID;
+		case PG_DATALAKE_STAT_TYPE_TIME:
+			return attr->atttypid == TIMEOID;
+		case PG_DATALAKE_STAT_TYPE_BOOLEAN:
+			return attr->atttypid == BOOLOID;
+		case PG_DATALAKE_STAT_TYPE_STRING:
+
+			/*
+			 * A UTF-8 server copies the span; another encoding converts
+			 * through the input function.
+			 */
+			return attr->atttypid == TEXTOID &&
+				GetDatabaseEncoding() == PG_UTF8;
+		case PG_DATALAKE_STAT_TYPE_DECIMAL:
+			if (attr->atttypid != NUMERICOID)
+				return false;
+			if (typmod < 0)
+				return true;	/* numeric holds every decimal(38,s) */
+			typmod -= VARHDRSZ;
+			return ((typmod >> 16) & 0xffff) >= (int32) c->precision;
+		default:
+			return false;
+	}
+}
+
+/*
+ * Can every attribute of `attnums` (every user attribute when NULL) of the
+ * lakehouse foreign table `rte` be read from its Iceberg field at the
+ * planned snapshot without a conversion error?  A restriction pushed below
+ * the scan prunes row groups before PostgreSQL converts their values, so
+ * this is what such a pushdown needs to preserve an error the unfiltered
+ * scan raises.
+ *
+ * The field types come from the statistics of the planning cycle (`dynamic`
+ * source), which read the table's schema while sizing the scan anyway.
+ * Without a cycle, without statistics for the table, for a whole-row or
+ * system-column reference, for a field PostgreSQL's attribute does not
+ * name, or for a type outside the matrix, the answer is false: nothing is
+ * assumed.  An error while reading the statistics is not raised here; the
+ * scan raises it when it needs the same statistics.
+ */
+bool
+lakehouse_stats_columns_exact(RangeTblEntry *rte, const Bitmapset *attnums)
+{
+	LakehouseRelStats *volatile entry = NULL;
+	Relation	rel = NULL;
+	TupleDesc	tupdesc;
+	bool		exact = true;
+	int			a;
+
+	if (rte == NULL || rte->rtekind != RTE_RELATION ||
+		!OidIsValid(rte->relid) ||
+		rte->relkind != RELKIND_FOREIGN_TABLE ||
+		(rte->inh && has_subclass(rte->relid)) ||
+		lakehouse_stats_ctx == NULL || !lakehouse_stats_dynamic())
+		return false;
+
+	PG_TRY();
+	{
+		entry = lakehouse_stats_get(rte->relid, stats_rte_selector(rte));
+	}
+	PG_CATCH();
+	{
+		FlushErrorState();
+		entry = NULL;
+	}
+	PG_END_TRY();
+
+	if (entry == NULL || !entry->available)
+		return false;
+
+	/* A whole-row or system-column reference reads without a matrix type. */
+	if (attnums != NULL && bms_is_member(0, attnums))
+		return false;
+
+	/*
+	 * The attributes are read under the cycle the entry was built in, so the
+	 * positions the entry matched are the positions read now.
+	 */
+	rel = table_open(rte->relid, NoLock);
+	tupdesc = RelationGetDescr(rel);
+	if (entry->natts != tupdesc->natts)
+		exact = false;
+	else
+	{
+		for (a = 0; exact && a < tupdesc->natts; a++)
+		{
+			Form_pg_attribute attr = TupleDescAttr(tupdesc, a);
+
+			if ((attnums == NULL || bms_is_member(a + 1, attnums)) &&
+				!attr->attisdropped)
+			{
+				LakehouseAttrStats *st = &entry->attrs[a];
+
+				if (!st->matched || !stat_conversion_exact(attr, &st->stat))
+					exact = false;
+			}
+		}
+	}
+	table_close(rel, NoLock);
+	return exact;
 }
 
 void

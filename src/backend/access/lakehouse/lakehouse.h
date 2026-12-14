@@ -100,6 +100,8 @@ extern char *lakehouse_SelectorJson(const LakehouseOptions *opts,
 extern bool lakehouse_stats_dynamic(void);
 extern bool lakehouse_stats_rel_rows(Oid relid, const char *selector,
 									 int64 *rows_out);
+extern bool lakehouse_stats_columns_exact(RangeTblEntry *rte,
+										  const Bitmapset *attnums);
 
 /*
  * lakehouse.commit_retries: commitTable attempts after the first for an

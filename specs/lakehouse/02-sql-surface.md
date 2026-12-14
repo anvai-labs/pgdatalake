@@ -340,19 +340,33 @@ must agree on equality with the predicate under its collation. Derived
 outputs such as `scale(numeric)` and `octet_length(bpchar)` can separate
 equal keys and are ineligible.
 
-**Filter placement (2026-12-14).** A producer with a lakehouse FDW or
-non-heap table access method keeps the shared filter above its original
-result. When the producer has no limit or offset, a separate projection
-with a zero offset provides the planner boundary. The original producer
-keeps its native plans, such as manifest-backed `COUNT(*)`. The filter
-reduces rows delivered to the shared CTE without advancing SQL datum
-conversion. A valid Iceberg decimal can
-overflow a narrower PostgreSQL type. Checking the handler alone cannot
-prove that all projected values convert successfully. Heap-only producers
-retain eligible storage-side predicate pushdown, including the q42/q43
-SQL fixture. File and row-group pruning from this rewrite on lakehouse
-tables requires a separate proof of conversion safety for the pinned
-source and projection.
+**Filter placement (2026-12-14).** A producer with a non-heap table access
+method keeps the shared filter above its original result. When the
+producer has no limit or offset, a separate projection with a zero offset
+provides the planner boundary. The original producer keeps its native
+plans, such as manifest-backed `COUNT(*)`. The filter reduces rows
+delivered to the shared CTE without advancing SQL datum conversion. A
+valid Iceberg decimal can overflow a narrower PostgreSQL type. Checking
+the handler alone cannot prove that all projected values convert
+successfully. Heap-only producers retain eligible storage-side predicate
+pushdown, including the q42/q43 SQL fixture.
+
+**Conversion-exact lakehouse scans (2026-12-14).** Under `dynamic`
+statistics the planning cycle reads each lakehouse foreign table's schema
+while sizing its scan. When every attribute the producer references has a
+PostgreSQL type that receives every value of its Iceberg field, a pushed
+restriction prunes nothing that could have failed to convert, so the
+shared filter may advance to the base scan. The proof is per referenced
+attribute: `int` to `integer` or `bigint`, `long` to `bigint`, `float` to
+`real` or `double precision`, `double` to `double precision`, `time`,
+`boolean`, `string` to `text` on a UTF-8 server, and `decimal(p,s)` to an
+unconstrained `numeric` or a declared precision of at least `p`. A
+narrower declaration, a `date` or timestamp (the Iceberg ranges exceed
+PostgreSQL's), a bounded `varchar` or `bpchar`, a field outside the type
+matrix, a whole-row reference, a table with inheritance children, and a
+cycle without the schema (`recorded`) keep the filter above the producer
+above. The pinned source and projection must still hold for file and
+row-group pruning to matter.
 
 **Producer boundaries (2026-12-14).** A query reading a subquery may
 forward its columns through one ungrouped, single-source wrapper at a
@@ -489,7 +503,10 @@ All views are permission-filtered to tables the user can `SELECT`.
 using. It did not establish whether a projected value could overflow its
 SQL column. A two-row-group fixture reproduced SQLSTATE 22003 disappearing
 when a filter removed the overflowing group. The filter placement above
-keeps conversion before the shared restriction.
+keeps conversion before the shared restriction. Fencing every lakehouse
+producer was later narrowed to the scans whose referenced columns are not
+proven conversion-exact (see *Conversion-exact lakehouse scans*); the
+narrower rule keeps the same fixture's `22003`.
 
 **2026-12-14.** The initial CTE rule accepted a direct `Var` traced
 through subqueries or a post-aggregate/post-window output. It missed
