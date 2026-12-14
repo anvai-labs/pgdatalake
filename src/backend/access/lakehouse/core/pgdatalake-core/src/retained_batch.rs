@@ -139,7 +139,12 @@ impl RetainedBatchBudget {
             let data = column.to_data();
             if !matches!(
                 data.data_type(),
-                DataType::Boolean | DataType::Int32 | DataType::Int64 | DataType::Utf8
+                DataType::Boolean
+                    | DataType::Int32
+                    | DataType::Int64
+                    | DataType::Date32
+                    | DataType::Decimal128(_, _)
+                    | DataType::Utf8
             ) {
                 return Err(RetainedBatchError::UnsupportedType(
                     data.data_type().clone(),

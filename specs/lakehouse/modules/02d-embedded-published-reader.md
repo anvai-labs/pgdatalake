@@ -68,6 +68,23 @@ or apply cancellable backpressure before the next pull. Stream close must never
 wait for the client to release a previously delivered array. Keep the release's
 per-file window limit separate from an end-to-end process memory target.
 
+### Dates and fixed point amounts in an owned batch
+
+For single-schema Iceberg v2 snapshots the published Rust path transports
+date as Arrow `Date32` (signed days since the Unix epoch) and decimal(p,s)
+as `Decimal128(p,s)` (signed unscaled integers). Require 1 ≤ p ≤ 38 and
+0 ≤ s ≤ p before opening a file. Match the physical Arrow type, precision
+and scale exactly. Reject a visible amount outside the declared precision.
+Keep projection order, field IDs and nullability. Do not convert through
+floating point, timestamps or display strings. A pre-epoch date is valid.
+
+Copy only surviving positions. Clear the physical value under a NULL.
+Count retained bytes under the existing stream limit. Apply these rules
+to Linux local and object-backed runs. Existing restrictions on schema
+evolution, defaults, v3 admission and equality keys still apply. Extending
+transport grants no predicate equivalence. The host retains its exact
+predicate even when the reader can skip groups.
+
 ## Work packages and integration order
 
 | Slice and owner | Input, output and files owned | First red and exit smoke |
@@ -215,7 +232,8 @@ Tokio runtime. Scheduling and multi-tenant admission belong to the host.
 
 * **Schema and visibility.** `schema()` is available before the first data-file
   read and on an empty pin. Provide the complete ordered transport projection.
-  The first profile supports Boolean, Int32, Int64 and UTF-8 fields. Each Arrow
+  All profiles support Boolean, Int32, Int64 and UTF-8 fields. Single-schema
+  Iceberg v2 also supports Date32 and exact Decimal128 amounts. Each Arrow
   field carries the pinned name, requiredness and `PARQUET:field_id`. Repeated
   IDs share a compact array. A zero-column batch preserves its visible row
   count. The host requests its residual inputs, evaluates the full predicate
