@@ -345,10 +345,19 @@ forward its columns through one ungrouped, single-source wrapper at a
 time. Grouping again can obscure the original expression. An explicit or
 implicit join can infer a restriction on another input. Both shapes keep
 the original plan when they read a subquery. Joins of base tables inside
-the grouped source remain eligible, as in q42/q43. Set operations check
-their input queries separately. An aggregate output cannot supply a
-pushed predicate at a level that also has windows or `DISTINCT`, since
-a `HAVING` filter can run first. A window output is likewise ineligible
+the grouped source remain eligible, as in q42/q43.
+
+The producer admits only `UNION ALL` at every set-operation node.
+An inner `INTERSECT`, for example, can compare values under a different
+collation from the outer append. A producer containing `EXISTS` stays
+eligible only if the entire producer is free of grouping, aggregates,
+windows, `DISTINCT` and set operations. Pulling a subquery up into a
+semi-join can carry a filter into a different query level. These limits
+apply per candidate CTE, independently of its consumers.
+
+An aggregate output cannot supply a pushed predicate at a level that
+also has windows or `DISTINCT`, since a `HAVING` filter can run first.
+A window output is likewise ineligible
 before `DISTINCT`. Other proven columns can still supply a filter.
 
 A CTE whose body or containing consumer query (including sibling and nested
@@ -460,8 +469,10 @@ All views are permission-filtered to tables the user can `SELECT`.
 through subqueries or a post-aggregate/post-window output. It missed
 grouping aliases and restrictions inferred through join equalities.
 A post-aggregate predicate may also split a later window partition or
-change which row survives `DISTINCT ON`. The producer boundaries above
-restrict those paths until their equality semantics can be proved.
+change which row survives `DISTINCT ON`. Checks of only the output
+branches also missed equality inside set operations and joins inferred
+from `EXISTS`. The producer boundaries above restrict those paths until
+their equality semantics can be proved.
 
 **2026-12-13.** The earlier §3 examples combined proposed partition,
 format and write-mode syntax with the file target and Parquet codec. Their

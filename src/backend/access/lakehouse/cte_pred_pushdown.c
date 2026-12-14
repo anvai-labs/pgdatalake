@@ -1109,6 +1109,20 @@ cte_pred_is_bounded_numeric_expr(Query *q, Node *expr, int depth)
 	return false;
 }
 
+/* Shared by all query levels of one producer, never by sibling CTEs. */
+typedef struct CteProducerShape
+{
+	bool		has_exists;
+	bool		has_grouping_or_setop;	/* includes windows and DISTINCT */
+} CteProducerShape;
+
+typedef struct CteSafeCtx
+{
+	Query	   *cur_query;
+	CteProducerShape *producer; /* NULL for the outer consumer walk */
+	int			depth;
+} CteSafeCtx;
+
 /*
  * Admit `CASE denom WHEN 0 THEN safe ELSE num / denom END` (e.g. coefficient
  * of variation `CASE mean WHEN 0 THEN 0 ELSE stdev / mean END`) where the
@@ -1118,20 +1132,13 @@ cte_pred_is_bounded_numeric_expr(Query *q, Node *expr, int depth)
  * body check before folding, every WHEN result folds to a Const, and the ELSE
  * is the guarded division.
  */
-typedef struct CteSafeCtx
-{
-	Query	   *cur_query;
-	bool		is_consumer;	/* walking outer consumer query vs CTE body */
-	int			depth;
-} CteSafeCtx;
-
 static bool
 cte_pred_guarded_numeric_div_case(CaseExpr *ce, CteSafeCtx *ctx)
 {
 	OpExpr	   *div;
 	bool		guards_zero = false;
 	ListCell   *lc;
-	Query	   *cur_query = (ctx != NULL) ? ctx->cur_query : NULL;
+	Query	   *cur_query = ctx->cur_query;
 
 	if (ce->arg == NULL || !IsA(ce->arg, Var) ||
 		exprType((Node *) ce->arg) != NUMERICOID ||
@@ -1455,7 +1462,7 @@ static bool
 cte_pred_body_unsafe_walker(Node *node, void *context)
 {
 	CteSafeCtx *ctx = (CteSafeCtx *) context;
-	bool		is_consumer = (ctx != NULL && ctx->is_consumer);
+	bool		is_consumer = (ctx->producer == NULL);
 
 	if (node == NULL)
 		return false;
@@ -1471,11 +1478,11 @@ cte_pred_body_unsafe_walker(Node *node, void *context)
 		case T_Query:
 			{
 				Query	   *q = (Query *) node;
-				CteSafeCtx	child_ctx;
+				CteSafeCtx	child_ctx = *ctx;
 				ListCell   *lc;
 				int			flags = is_consumer ? QTW_IGNORE_CTE_SUBQUERIES : 0;
 
-				if (ctx != NULL && ctx->depth > 16)
+				if (ctx->depth > 16)
 					return true;
 				if (q->commandType != CMD_SELECT ||
 					q->rowMarks != NIL ||
@@ -1492,17 +1499,20 @@ cte_pred_body_unsafe_walker(Node *node, void *context)
 					foreach(lc, q->cteList)
 					{
 						CommonTableExpr *cte = lfirst_node(CommonTableExpr, lc);
-						CteSafeCtx	cte_ctx;
+						CteSafeCtx	cte_ctx = *ctx;
 
 						if (cte->cterecursive || !IsA(cte->ctequery, Query))
 							return true;
 						cte_ctx.cur_query = (Query *) cte->ctequery;
-						cte_ctx.is_consumer = true;
-						cte_ctx.depth = (ctx != NULL) ? ctx->depth + 1 : 1;
+						cte_ctx.depth = ctx->depth + 1;
 						if (cte_pred_body_unsafe_walker(cte->ctequery, &cte_ctx))
 							return true;
 					}
 				}
+				else if (q->hasAggs || q->groupClause != NIL ||
+						 q->groupingSets != NIL || q->windowClause != NIL ||
+						 q->distinctClause != NIL || q->setOperations != NULL)
+					ctx->producer->has_grouping_or_setop = true;
 				if (!cte_pred_is_nonneg_limit(q->limitCount) ||
 					!cte_pred_is_nonneg_limit(q->limitOffset))
 					return true;
@@ -1568,8 +1578,7 @@ cte_pred_body_unsafe_walker(Node *node, void *context)
 						return true;
 				}
 				child_ctx.cur_query = q;
-				child_ctx.is_consumer = is_consumer;
-				child_ctx.depth = (ctx != NULL) ? ctx->depth + 1 : 1;
+				child_ctx.depth = ctx->depth + 1;
 				return query_tree_walker(q, cte_pred_body_unsafe_walker,
 										 &child_ctx, flags);
 			}
@@ -1585,6 +1594,8 @@ cte_pred_body_unsafe_walker(Node *node, void *context)
 				 */
 				if (sl->subLinkType != EXISTS_SUBLINK)
 					return true;
+				if (!is_consumer)
+					ctx->producer->has_exists = true;
 				if (cte_pred_body_unsafe_walker(sl->testexpr, context))
 					return true;
 				if (!IsA(sl->subselect, Query))
@@ -1698,7 +1709,17 @@ cte_pred_body_unsafe_walker(Node *node, void *context)
 		case T_SetOperationStmt:
 			{
 				SetOperationStmt *setop = (SetOperationStmt *) node;
-				Query	   *cur_q = (ctx != NULL) ? ctx->cur_query : NULL;
+				Query	   *cur_q = ctx->cur_query;
+
+				/*
+				 * A producer may only append.  An internal set operation
+				 * could compare under a collation hidden by an outer append.
+				 * Consumers still need their own comparison checks below.
+				 */
+				if (!is_consumer &&
+					(setop->op != SETOP_UNION || !setop->all ||
+					 setop->groupClauses != NIL))
+					return true;
 
 				/*
 				 * Validate implicit cross-type branch coercions (e.g. `date
@@ -2092,11 +2113,8 @@ lakehouse_cte_pred_pushdown_apply(Query *parse, LakehouseCtePredScope in_scope)
 		cte_pred_has_omitted_defaults_walker((Node *) parse, NULL))
 		return false;
 	{
-		CteSafeCtx	consumer_ctx;
+		CteSafeCtx	consumer_ctx = {.cur_query = parse};
 
-		consumer_ctx.cur_query = parse;
-		consumer_ctx.is_consumer = true;
-		consumer_ctx.depth = 0;
 		if (cte_pred_body_unsafe_walker((Node *) parse, &consumer_ctx))
 			return false;
 	}
@@ -2165,12 +2183,17 @@ lakehouse_cte_pred_pushdown_apply(Query *parse, LakehouseCtePredScope in_scope)
 		if (cte_has_outer_refs_walker((Node *) cq, &octx))
 			continue;
 		{
-			CteSafeCtx	body_ctx;
+			CteProducerShape shape = {0};
+			CteSafeCtx	body_ctx = {.cur_query = cq, .producer = &shape};
 
-			body_ctx.cur_query = cq;
-			body_ctx.is_consumer = false;
-			body_ctx.depth = 0;
 			if (cte_pred_body_unsafe_walker((Node *) cq, &body_ctx))
+				continue;
+
+			/*
+			 * Pulling up EXISTS can infer a filter on the other side of a
+			 * semi-join.  Neither side alone sees the full route.
+			 */
+			if (shape.has_exists && shape.has_grouping_or_setop)
 				continue;
 		}
 

@@ -123,14 +123,14 @@ def ab_check(db, label, query, expect_push, explain_must_contain=None):
 
 
 def check_group_boundaries(db, *, stock):
-    # On stock, include a lakehouse relation in scope without opening a remote
-    # table. The constant disjunction folds away after the scope check.
-    scope = "WHERE true OR EXISTS (SELECT 1 FROM events)" if stock else ""
+    # An empty UNION ALL arm gives stock a real lakehouse reference without
+    # touching remote data or introducing an EXISTS into the grouping tests.
+    extra = " UNION ALL SELECT k, 0::bigint FROM events WHERE false" if stock else ""
     sql(db, """
         CREATE TABLE num_t (k numeric, v int);
         INSERT INTO num_t VALUES (1.0, 10), (1.00, 20), (2.0, 30);
     """)
-    derived = f"(SELECT scale(k) AS s, count(*) AS n FROM num_t {scope} GROUP BY k) g"
+    derived = "(SELECT scale(k) AS s, count(*) AS n FROM num_t GROUP BY k) g"
     for label, producer in (
         ("nested grouping", f"SELECT s, max(n) AS n FROM {derived} GROUP BY s"),
         ("join equality", f"SELECT t.s, g.n FROM (VALUES (1),(2)) t(s) JOIN {derived} ON g.s=t.s"),
@@ -139,12 +139,37 @@ def check_group_boundaries(db, *, stock):
         # Compare against the unmodified plan. The representative of the
         # numeric group can have scale 1 or 2, but its count must stay intact.
         ab_check(db, label, f"""
-            WITH c AS ({producer})
+            WITH c AS ({producer}{extra})
             SELECT sum(a.n), sum(b.n) FROM c a, c b WHERE a.s=1 AND b.s=1;
         """, expect_push=False)
 
+    # A pulled-up EXISTS can carry t.s=1 to g.s through a semi-join.
+    sql(db, "CREATE TABLE keys_t(s int); INSERT INTO keys_t VALUES (1),(2),(3);")
+    source = " UNION ALL SELECT k FROM events WHERE false" if stock else ""
+    ab_check(db, "semi-join inference", f"""
+        WITH c AS (
+            SELECT s FROM (SELECT s FROM keys_t) t
+            WHERE EXISTS (SELECT 1 FROM {derived} WHERE g.n=2 AND g.s=t.s){source}
+        )
+        SELECT count(*) FROM c a, c b WHERE a.s=1 AND b.s=1;
+    """, expect_push=False)
+
 
 def check_later_stages(db):
+    # INTERSECT compares under nd_ci even when the enclosing UNION ALL
+    # and the consumer compare under different collations.
+    sql(db, """CREATE TABLE icu_aux (k text COLLATE "C");
+               INSERT INTO icu_aux VALUES ('zz');""")
+    ab_check(db, "internal set-operation equality", """
+        WITH c AS (
+            (SELECT min(k) AS k FROM icu_t WHERE v=10
+             INTERSECT SELECT min(k) AS k FROM icu_t WHERE v=20)
+            UNION ALL SELECT k FROM icu_aux
+        )
+        SELECT a.k, b.k FROM c a, c b
+        WHERE a.k COLLATE "C"='Ab' AND b.k COLLATE "C"='Ab';
+    """, expect_push=False)
+
     # Only the late result is ineligible. A separate, direct partition
     # key can still be pushed when every reference constrains it.
     win = """
