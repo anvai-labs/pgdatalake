@@ -16,7 +16,7 @@ use std::collections::BTreeMap;
 
 struct TaskScope {
     /// Only the recorded-run reader sets this. Never exported to SQL workers.
-    recorded_cache: Option<(crate::ReaderCache, [u8; 32])>,
+    recorded_cache: Option<crate::reuse::ranges::RecordedData>,
     root: ScopedReadRoot,
     field_mode: ScopedFieldMode,
     fields: IcebergFields,
@@ -141,10 +141,16 @@ impl PreparedReadPlan {
         Ok(prepared)
     }
 
-    pub(crate) fn set_recorded_cache(&mut self, cache: crate::ReaderCache, domain: [u8; 32]) {
-        if let Some(scope) = &mut self.scope {
-            scope.recorded_cache = Some((cache, domain));
-        }
+    pub(crate) fn set_recorded_cache(
+        &mut self,
+        data: crate::reuse::ranges::RecordedData,
+    ) -> Result<(), StorageError> {
+        let scope = self
+            .scope
+            .as_mut()
+            .ok_or_else(|| StorageError::Config("missing recorded read scope".into()))?;
+        scope.recorded_cache = Some(data);
+        Ok(())
     }
 
     /// Whether a file open carries the table's per-column schema (spec 05
@@ -603,7 +609,7 @@ impl PreparedReadPlan {
                     }
                 }
                 let (mut io, key) = open(index)?;
-                if let Some((cache, domain)) = scope.and_then(|s| s.recorded_cache.as_ref()) {
+                if let Some(data) = scope.and_then(|s| s.recorded_cache.as_ref()) {
                     crate::reuse::ranges::bind_embedded(
                         &mut io,
                         &self.s3,
@@ -613,8 +619,8 @@ impl PreparedReadPlan {
                             self.plan.snapshot_id,
                             self.plan.schema_id,
                         ),
-                        cache,
-                        domain,
+                        data,
+                        &file.file_path,
                     )?;
                 } else if self.static_data_grant && self.authority.owns_statement_handle(&io) {
                     crate::reuse::ranges::bind(

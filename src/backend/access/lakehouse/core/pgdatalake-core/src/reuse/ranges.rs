@@ -279,7 +279,16 @@ impl Index {
 #[derive(Default)]
 pub(crate) struct Admissions(Mutex<BTreeMap<Id, Arc<Lease>>>);
 
+/// Scope of a recorded run. The host's expected validators live with the
+/// private plan, independently of any cache candidates or owner lifetime.
+pub(crate) struct RecordedData {
+    pub(crate) owner: ReaderCache,
+    pub(crate) domain: Id,
+    pub(crate) validators: Option<BTreeMap<String, String>>,
+}
+
 pub(crate) struct Lease {
+    required: Option<Arc<str>>,
     private_backend: bool,
     probe_bytes: u64,
     instance: Option<Client>,
@@ -313,23 +322,36 @@ pub(crate) fn bind(
     )
 }
 
+#[derive(Clone, Copy)]
+struct EmbeddedScope<'a> {
+    domain: Id,
+    required: Option<&'a str>,
+}
+
 /// Only after enrollment, root, caller grant and snapshot membership checks.
 pub(crate) fn bind_embedded(
     io: &mut StorageIo,
     s3: &S3Options,
     key: &str,
     identity: (uuid::Uuid, i64, i64),
-    cache: &ReaderCache,
-    domain: &Id,
+    data: &RecordedData,
+    uri: &str,
 ) -> Result<(), StorageError> {
+    let required = match &data.validators {
+        Some(files) => Some(files.get(uri).ok_or_else(mismatch)?.as_str()),
+        None => None,
+    };
     bind_in(
         io,
         s3,
         key,
         identity,
-        cache.pool.clone(),
+        data.owner.pool.clone(),
         None,
-        Some(domain),
+        Some(EmbeddedScope {
+            domain: data.domain,
+            required,
+        }),
     )
 }
 
@@ -337,6 +359,7 @@ pub(crate) fn bind_embedded(
 enum RangeDomain {
     Postgres(Id),
     Embedded(Id),
+    Verified(Id),
     Unscoped,
 }
 
@@ -359,6 +382,10 @@ fn range_id(
             hash.update(b"embedded");
             hash.update(&partition);
         }
+        RangeDomain::Verified(partition) => {
+            hash.update(b"verified-s3-data/v1");
+            hash.update(&partition);
+        }
         RangeDomain::Unscoped => hash.update(b"unscoped"),
     }
     hash.update(&storage);
@@ -376,8 +403,9 @@ fn bind_in(
     (table, snapshot, schema): (uuid::Uuid, i64, i64),
     pool: Pool,
     instance: Option<Client>,
-    domain: Option<&Id>,
+    domain: Option<EmbeddedScope<'_>>,
 ) -> Result<(), StorageError> {
+    let required = domain.and_then(|scope| scope.required);
     let private_backend = domain.is_none() && instance.as_ref().is_none_or(Client::private);
     let (eligible, probe) = {
         let index = locked(&pool);
@@ -390,14 +418,22 @@ fn bind_in(
         Some(_) => io.scoped_data_authority.as_ref(),
         None => io.reuse_authority(),
     };
+    let ineligible = || {
+        if required.is_some() {
+            Err(mismatch())
+        } else {
+            Ok(())
+        }
+    };
     let (Some(authority), Some(guard), Some(len)) = (authority, &io.scope_guard, io.declared_len())
     else {
-        return Ok(());
+        return ineligible();
     };
     let admit = crate::cache::enabled() && eligible;
     // With the gate off, skip the digest unless a live handle may still be
     // pinned. A cursor must honor its pin through RESET or eviction.
     if !admit
+        && required.is_none()
         && guard
             .admissions
             .0
@@ -412,10 +448,11 @@ fn bind_in(
         || *authority != store::Authority::s3(&authority.bucket, s3)
         || len < 8
     {
-        return Ok(());
+        return ineligible();
     }
     let partition = match (domain, &instance) {
-        (Some(scope), _) => RangeDomain::Embedded(*scope),
+        (Some(scope), _) if required.is_some() => RangeDomain::Verified(scope.domain),
+        (Some(scope), _) => RangeDomain::Embedded(scope.domain),
         (None, Some(client)) => RangeDomain::Postgres(client.partition),
         (None, None) => RangeDomain::Unscoped,
     };
@@ -426,17 +463,10 @@ fn bind_in(
         (table, snapshot, schema),
         object,
     );
-    let mut admissions = guard
-        .admissions
-        .0
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if (!admit || admissions.len() >= 4096) && !admissions.contains_key(&id) {
-        return Ok(());
-    }
-    let lease = admissions.entry(id).or_insert_with(|| {
+    let make_lease = || {
         let disk = locked(&pool).disk.clone();
         Arc::new(Lease {
+            required: required.map(Arc::from),
             private_backend,
             probe_bytes: probe.bytes(len),
             instance: instance.filter(|c| !c.private()),
@@ -447,7 +477,22 @@ fn bind_in(
             len,
             pin: tokio::sync::OnceCell::new(),
         })
-    });
+    };
+    // Expected generations apply even without retention or after the
+    // handle's optional admission table fills. Keep one lease per task.
+    if required.is_some() {
+        io.data_lease = Some(make_lease());
+        return Ok(());
+    }
+    let mut admissions = guard
+        .admissions
+        .0
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if (!admit || admissions.len() >= 4096) && !admissions.contains_key(&id) {
+        return Ok(());
+    }
+    let lease = admissions.entry(id).or_insert_with(make_lease);
     if lease.len != len {
         return Err(mismatch());
     }
@@ -572,10 +617,25 @@ impl Lease {
                     None => ReaderCache::from_pool(&self.pool).candidate(&self.id),
                 };
                 if let Some((len, tag)) = candidate {
-                    if len != self.len {
+                    if len != self.len
+                        || self
+                            .required
+                            .as_ref()
+                            .is_some_and(|expected| *expected != tag)
+                    {
                         return Err(mismatch());
                     }
                     return self.probe(io, key, tag).await.map(Some);
+                }
+                if let Some(tag) = &self.required {
+                    // A concurrent fill cannot substitute for this handle's
+                    // first provider decision, even on a cold candidate miss.
+                    let response = io.checked_range(key, start, size, tag).await?;
+                    if self.check(&response, size)? != &**tag {
+                        return Err(mismatch());
+                    }
+                    first = Some(response);
+                    return Ok(Some(tag.clone()));
                 }
                 let response = io.fetch_range(key, start, size, None).await?;
                 if response.0.len() as u64 != size || response.1.size != self.len {
@@ -629,7 +689,11 @@ impl Lease {
                     ));
                 }
             }
-            let response = io.fetch_range(key, start, size, Some(pin)).await?;
+            let response = if self.required.is_some() {
+                io.checked_range(key, start, size, pin).await?
+            } else {
+                io.fetch_range(key, start, size, Some(pin)).await?
+            };
             if self.check(&response, size)? != &**pin {
                 return Err(mismatch());
             }

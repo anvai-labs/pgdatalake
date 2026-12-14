@@ -398,8 +398,12 @@ fn embedded_threads_share_data_but_each_open_checks_provider_access() {
             &s3,
             KEY,
             (uuid::Uuid::from_u128(41), 42, 1),
-            owner,
-            domain,
+            &RecordedData {
+                owner: owner.clone(),
+                domain: *domain,
+                validators: None,
+            },
+            DATA,
         )
         .unwrap();
         io.get_range(KEY, 0, 16).unwrap()

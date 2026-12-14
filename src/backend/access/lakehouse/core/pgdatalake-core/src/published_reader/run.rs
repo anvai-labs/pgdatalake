@@ -4,6 +4,7 @@ use super::{
 };
 use crate::catalog::run_input::{RunInput, RunRecord, RunRequest, SnapshotPin};
 use crate::read_binding::BoundReadObservation;
+use crate::reuse::ranges::RecordedData;
 use crate::{InventoryCache, ReaderCache};
 use ring::digest::{Context, SHA256};
 
@@ -23,6 +24,29 @@ pub struct RunReadLimits {
     pub cancellation: ReadCancellation,
 }
 
+/// Trusted host evidence for all live Parquet data files in one recorded
+/// S3 publication. The host must authenticate the mapping independently of
+/// the current objects, scoped to the enrolled installation, catalog and
+/// storage authority. A fresh HEAD cannot establish historical identity.
+/// Metadata and delete files still require the immutable-source contract.
+#[derive(Clone)]
+pub struct S3DataValidators {
+    pub installation: String,
+    pub authority: String,
+    pub profile: String,
+    pub binding_id: String,
+    pub generation: i64,
+    /// Enrolled storage endpoint without a trailing slash.
+    pub storage_endpoint: String,
+    pub signing_region: String,
+    pub table_uuid: uuid::Uuid,
+    pub snapshot_id: i64,
+    pub schema_id: i32,
+    pub manifest_list_sha256: String,
+    /// Full Iceberg data URI to a strong, quoted S3 `ETag`.
+    pub files: std::collections::BTreeMap<String, String>,
+}
+
 /// Per-attempt scan options. Coverage is independent of the immutable
 /// assignment and never replaces the host's exact predicate.
 pub struct RunReadOptions {
@@ -31,10 +55,58 @@ pub struct RunReadOptions {
     expected_schema: Option<super::SchemaRef>,
     growth: ReadWindowGrowth,
     reader_cache: Option<ReaderCache>,
+    data_validators: Option<S3DataValidators>,
     pub(super) inventory_cache: Option<InventoryCache>,
 }
 
+impl S3DataValidators {
+    fn verify(
+        &self,
+        input: &RunInput,
+        catalog: &CatalogReplay<'_>,
+        plan: &crate::read_binding::BoundSnapshotPlan,
+    ) -> Result<(), VisibleReadError> {
+        if self.installation != catalog.installation
+            || self.authority != input.authority
+            || self.profile != input.profile
+            || self.binding_id != input.binding_id
+            || self.generation != input.generation
+            || !plan.matches_storage(&self.storage_endpoint, &self.signing_region)
+            || self.table_uuid != input.table_uuid
+            || SnapshotPin::Id(self.snapshot_id) != input.snapshot_id
+            || Some(self.schema_id) != input.schema_id
+            || self.manifest_list_sha256 != catalog.witness
+        {
+            return Err(VisibleReadError::BindingChanged(
+                "data validators belong to a different publication".into(),
+            ));
+        }
+        // Validate every live file before applying the caller's pruning.
+        let mut files = plan.data_uris();
+        if self.files.len() != files.len()
+            || !files.all(|uri| {
+                self.files
+                    .get(uri)
+                    .is_some_and(|tag| crate::reuse::store::s3_validator(tag))
+            })
+        {
+            return Err(VisibleReadError::BindingChanged(
+                "missing or invalid published data validator".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
 impl RunReadOptions {
+    /// Require the supplied generation on every data file, including
+    /// cold reads, independent of whether this attempt retains ranges.
+    #[must_use]
+    pub fn with_data_validators(mut self, validators: S3DataValidators) -> Self {
+        self.data_validators = Some(validators);
+        self
+    }
+
     /// Allow validated reuse of the unpruned inventory on recorded S3
     /// opens. Each open still proves the grant, metadata and every object.
     #[must_use]
@@ -79,6 +151,7 @@ impl RunReadLimits {
             expected_schema: None,
             growth: ReadWindowGrowth::Off,
             reader_cache: None,
+            data_validators: None,
             inventory_cache: None,
         }
     }
@@ -206,6 +279,7 @@ pub(super) fn open_recorded<'a>(
         expected_schema,
         growth,
         reader_cache,
+        data_validators,
         inventory_cache,
     } = options;
     let ("main", SnapshotPin::Id(pin), Some(schema_id)) =
@@ -244,21 +318,42 @@ pub(super) fn open_recorded<'a>(
     check()?;
     let domain = catalog
         .as_ref()
-        .filter(|_| reader_cache.is_some() || inventory_cache.is_some())
+        .filter(|_| {
+            reader_cache.is_some() || inventory_cache.is_some() || data_validators.is_some()
+        })
         .and_then(|replay| replay.cache_domain(input, &observed.metadata().location));
-    let cache = reader_cache.zip(domain);
     let attempt = inventory_cache
         .zip(domain)
         .and_then(|(owner, domain)| observed.inventory(&owner, domain, pin, schema_id));
-    let plan = observed.plan_recorded(
-        pin,
-        schema_id,
-        catalog.map(|replay| replay.witness),
-        attempt.as_ref(),
-    );
+    let witness = catalog.as_ref().map(|replay| replay.witness);
+    let plan = observed.plan_recorded(pin, schema_id, witness, attempt.as_ref());
     check()?;
     let fields: Vec<i64> = input.field_ids.iter().copied().map(i64::from).collect();
-    let mut prepared = plan?.prepare_visible(
+    let plan = plan?;
+    let recorded = match data_validators {
+        Some(validators) => {
+            let (catalog, domain) = catalog.zip(domain).ok_or_else(|| {
+                VisibleReadError::Unsupported(
+                    "data validators require an identified S3 catalog route".into(),
+                )
+            })?;
+            validators.verify(input, &catalog, &plan)?;
+            Some(RecordedData {
+                // A disabled owner retains nothing. The generation check still runs.
+                owner: reader_cache.unwrap_or_else(|| ReaderCache::new(0, 0)),
+                domain,
+                validators: Some(validators.files),
+            })
+        }
+        None => reader_cache
+            .zip(domain)
+            .map(|(owner, domain)| RecordedData {
+                owner,
+                domain,
+                validators: None,
+            }),
+    };
+    let mut prepared = plan.prepare_visible(
         &fields,
         limits.max_outstanding_batches,
         limits.max_retained_bytes,
@@ -276,10 +371,11 @@ pub(super) fn open_recorded<'a>(
     }
     // Install only on the newly admitted private plan, before the first
     // data task and after ordinary delete loading and projection checks.
-    if let Some((cache, domain)) = cache {
-        if let Some(plan) = std::sync::Arc::get_mut(&mut prepared.plan) {
-            plan.set_recorded_cache(cache, domain);
-        }
+    if let Some(data) = recorded {
+        let plan = std::sync::Arc::get_mut(&mut prepared.plan).ok_or_else(|| {
+            VisibleReadError::Unsupported("recorded plan was shared before admission".into())
+        })?;
+        plan.set_recorded_cache(data)?;
     }
     let scan = prepared.open_all(io_token)?;
     check()?;

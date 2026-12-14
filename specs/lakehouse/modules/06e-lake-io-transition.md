@@ -108,6 +108,14 @@ does not bind a data file's contents.
   collisions, identical credentials under different grants, and a revoked
   grant while a batch waits. A late failure remains terminal.
 
+**2026-12-14 · Stage A increment.** The [recorded Rust S3 path](../23-reader-reuse.md#recorded-s3-data-validators)
+accepts host-supplied data validators. The [loopback controls](fixtures/lake-io-switch/data-validators.md)
+cover retained, discarded and absent range owners. Before C, require an
+authenticated evidence source, route and grant rotation, explicit bounds
+for evidence, immutable metadata and deletes or equivalent proofs, and
+concurrent fill and cancellation trials in each adopting host. Keep the
+current SQL and package defaults until separately qualified.
+
 ### Deployment experiments
 
 Keep PG's private Linux owner and direct Rust handles for embedded clients.
