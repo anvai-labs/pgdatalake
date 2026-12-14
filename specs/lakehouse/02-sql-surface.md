@@ -380,7 +380,7 @@ sort/group/distinct/window/setop keys with resolved collations and standard
 total non-throwing set-operation branch coercions, and safe
 integer/bounded-numeric aggregates and unqualified window functions — without
 explicit `IGNORE NULLS`/`RESPECT NULLS`, and `sum(int4)` accumulates in `int8`,
-overflowing only beyond ~4.3×10⁹ near-`INT4_MAX` rows in one group — while excluding inherited/partitioned producer scans (`ONLY`
+overflowing only beyond ~4.3×10⁹ near-`INT4_MAX` rows in one group — while excluding inherited/partitioned scans (`ONLY`
 stays eligible), volatile or throwing consumers, calls omitting defaulted
 arguments, domain `CHECK` coercions, polymorphic dynamic-cast functions
 (`to_json`, `JSON_ARRAY`), custom sort/equality operators (`ORDER BY ... USING`),
@@ -392,9 +392,11 @@ multidimensional array construction, fixed-width integer/float overflow,
 unguarded division, domain-restricted math/string functions,
 narrowing/domain/I-O casts, `TABLESAMPLE`, SRFs, negative `LIMIT`/frame
 offsets, and virtual generated columns) keeps its ordinary plan. On stock
-PG19, enabling the GUC also scopes the rewrite to CTEs containing a lakehouse
-foreign table and no other foreign data wrapper across all nested subqueries
-and `EXISTS` sublinks.
+PG19, enabling the GUC also requires the candidate CTE to contain at
+least one lakehouse foreign table. Both builds decline every other foreign
+data wrapper across producer and consumer subqueries, including `EXISTS`
+and sibling CTEs. A different wrapper can evaluate remote expressions whose
+errors are absent from the local query tree.
 [Field definitions, units, scope and archive requirements](19-query-shape-taxonomy-and-cost-model.md#reader-event-and-training-columns)
 
 ## 5. GUCs

@@ -35,6 +35,7 @@
 #include "catalog/pg_namespace.h"
 #include "catalog/pg_proc.h"
 #include "catalog/pg_type_d.h"
+#include "commands/extension.h"
 #include "nodes/makefuncs.h"
 #include "nodes/nodeFuncs.h"
 #include "optimizer/clauses.h"
@@ -50,6 +51,7 @@
 #include "varatt.h"
 
 #include "cte_pred_pushdown.h"
+#include "lakehouse_fdw.h"
 
 #define CTE_PRED_MAX_DISJUNCTS 16
 
@@ -1114,12 +1116,14 @@ typedef struct CteProducerShape
 {
 	bool		has_exists;
 	bool		has_grouping_or_setop;	/* includes windows and DISTINCT */
+	bool		has_lakehouse_fdw;
 } CteProducerShape;
 
 typedef struct CteSafeCtx
 {
 	Query	   *cur_query;
 	CteProducerShape *producer; /* NULL for the outer consumer walk */
+	Oid			extid;
 	int			depth;
 } CteSafeCtx;
 
@@ -1573,17 +1577,22 @@ cte_pred_body_unsafe_walker(Node *node, void *context)
 						bool		has_virt;
 
 						/*
-						 * Traditional inheritance does not enforce a parent
-						 * primary key across children, so pushing a filter on
-						 * a parent-dependent column below GROUP BY can change
-						 * group counts.  Decline inherited scans inside the
-						 * CTE producer; ONLY scans (rte->inh == false) stay
-						 * eligible.
+						 * Inherited scans may resolve to hidden children,
+						 * including foreign tables.  An independent FDW may
+						 * evaluate expressions we cannot inspect.
 						 */
-						if (!is_consumer && rte->inh &&
+						if (rte->inh &&
 							(rte->relkind == RELKIND_PARTITIONED_TABLE ||
 							 has_subclass(rte->relid)))
 							return true;
+						if (rte->relkind == RELKIND_FOREIGN_TABLE)
+						{
+							if (!OidIsValid(ctx->extid) ||
+								!lakehouse_is_fdw_relation(rte->relid, ctx->extid))
+								return true;
+							if (!is_consumer)
+								ctx->producer->has_lakehouse_fdw = true;
+						}
 						rel = table_open(rte->relid, NoLock);
 						constr = RelationGetDescr(rel)->constr;
 						has_virt = constr && constr->has_generated_virtual;
@@ -2126,11 +2135,12 @@ cte_has_nontrivial_work(Query *cq)
 }
 
 bool
-lakehouse_cte_pred_pushdown_apply(Query *parse, LakehouseCtePredScope in_scope)
+lakehouse_cte_pred_pushdown_apply(Query *parse)
 {
 	List	   *flat_quals = NIL;
 	ListCell   *lc;
 	bool		any_applied = false;
+	Oid			extid;
 
 	if (parse == NULL ||
 		parse->commandType != CMD_SELECT ||
@@ -2140,6 +2150,8 @@ lakehouse_cte_pred_pushdown_apply(Query *parse, LakehouseCtePredScope in_scope)
 		parse->hasModifyingCTE ||
 		IsInParallelMode())
 		return false;
+
+	extid = get_extension_oid("lakehouse", true);
 
 	/*
 	 * Positive consumer safety check: restricting rows emitted by a CTE
@@ -2153,7 +2165,7 @@ lakehouse_cte_pred_pushdown_apply(Query *parse, LakehouseCtePredScope in_scope)
 		cte_pred_has_omitted_defaults_walker((Node *) parse, NULL))
 		return false;
 	{
-		CteSafeCtx	consumer_ctx = {.cur_query = parse};
+		CteSafeCtx	consumer_ctx = {.cur_query = parse, .extid = extid};
 
 		if (cte_pred_body_unsafe_walker((Node *) parse, &consumer_ctx))
 			return false;
@@ -2190,9 +2202,6 @@ lakehouse_cte_pred_pushdown_apply(Query *parse, LakehouseCtePredScope in_scope)
 			!cte_has_nontrivial_work(cq))
 			continue;
 
-		if (in_scope != NULL && !in_scope(cq))
-			continue;
-
 		/*
 		 * Collect all direct top-level references to this CTE in
 		 * parse->rtable.
@@ -2224,7 +2233,7 @@ lakehouse_cte_pred_pushdown_apply(Query *parse, LakehouseCtePredScope in_scope)
 			continue;
 		{
 			CteProducerShape shape = {0};
-			CteSafeCtx	body_ctx = {.cur_query = cq, .producer = &shape};
+			CteSafeCtx	body_ctx = {.cur_query = cq, .producer = &shape, .extid = extid};
 
 			if (cte_pred_body_unsafe_walker((Node *) cq, &body_ctx))
 				continue;
@@ -2235,6 +2244,10 @@ lakehouse_cte_pred_pushdown_apply(Query *parse, LakehouseCtePredScope in_scope)
 			 */
 			if (shape.has_exists && shape.has_grouping_or_setop)
 				continue;
+#ifdef LAKEHOUSE_STOCK_FDW
+			if (!shape.has_lakehouse_fdw)
+				continue;
+#endif
 		}
 
 		natts = list_length(cte->ctecoltypes);

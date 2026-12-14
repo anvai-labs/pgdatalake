@@ -8,9 +8,6 @@
 
 #include "nodes/parsenodes.h"
 
-typedef bool (*LakehouseCtePredScope) (Query *cte_query);
-
-extern bool lakehouse_cte_pred_pushdown_apply(Query *parse,
-											  LakehouseCtePredScope in_scope);
+extern bool lakehouse_cte_pred_pushdown_apply(Query *parse);
 
 #endif							/* LAKEHOUSE_CTE_PRED_PUSHDOWN_H */

@@ -122,6 +122,29 @@ def ab_check(db, label, query, expect_push, explain_must_contain=None):
     return out_on
 
 
+def check_remote_error(db):
+    # A local postgres_fdw server can expose a remote view whose expression
+    # the local planner cannot see. The ordinary scan must preserve its error.
+    host = os.getenv("PGHOST") or sql(db, "SHOW unix_socket_directories").split(",")[0].strip()
+    host = host.replace("'", "''")
+    port = int(os.getenv("PGPORT") or sql(db, "SHOW port"))
+    sql(db, f"""
+        CREATE EXTENSION postgres_fdw;
+        CREATE SERVER local_mirror FOREIGN DATA WRAPPER postgres_fdw
+            OPTIONS (host '{host}', port '{port}', dbname '{db}');
+        CREATE USER MAPPING FOR CURRENT_USER SERVER local_mirror;
+        CREATE TABLE denominators(k int, d int);
+        INSERT INTO denominators VALUES (1,2),(2,4),(3,0);
+        CREATE VIEW divides AS SELECT k, 20 / d AS q FROM denominators;
+        CREATE FOREIGN TABLE mirror(k int, q int) SERVER local_mirror
+            OPTIONS (table_name 'divides');
+    """)
+    ab_error_check(db, "remote expression", """
+        WITH c AS (SELECT * FROM (SELECT * FROM mirror) m)
+        SELECT a.q, b.q FROM c a, c b WHERE a.k=1 AND b.k=2;
+    """, "division by zero", "22012")
+
+
 def check_minmax_comparator(db, *, stock):
     # varchar normally uses text_ops. A local default opclass changes the
     # function called by both MinMaxExpr variants without an explicit FuncExpr.
@@ -293,6 +316,10 @@ def main():
             """)
             assert "cte-pred-pushdown: pushed" in err_lh, (
                 "stock scope must admit lakehouse-only EXISTS", err_lh)
+            ab_check(name, "stock local-only decline", """
+                WITH c AS (SELECT d_moy FROM (SELECT d_moy FROM dd) t)
+                SELECT count(*) FROM c a, c b WHERE a.d_moy=1 AND b.d_moy=2;
+            """, expect_push=False)
             check_minmax_comparator(name, stock=True)
             check_group_boundaries(name, stock=True)
             print("cte-pred-pushdown-check: ok (stock PG19 EXISTS scope: mixed-FDW decline + lakehouse-only push)")
@@ -449,6 +476,7 @@ def main():
             ab_check(name, label, q, expect_push=False)
 
         # 7. Numeric scale preservation (1.0 vs 1.00) and non-deterministic ICU collation.
+        check_remote_error(name)
         check_minmax_comparator(name, stock=False)
         check_group_boundaries(name, stock=False)
         q_num = """

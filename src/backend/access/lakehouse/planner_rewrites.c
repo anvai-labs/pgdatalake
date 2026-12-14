@@ -91,90 +91,6 @@ stock_pivot_scope(List *leaves)
 	return found;
 }
 
-typedef struct StockFdwScopeCtx
-{
-	Oid			extid;
-	int			depth;
-	bool		found;
-	bool		unsafe;
-} StockFdwScopeCtx;
-
-/*
- * Walk every admitted Query inside a candidate CTE (including RTE_SUBQUERY
- * and SubLink / EXISTS queries): require at least one lakehouse foreign table
- * and decline if any non-lakehouse foreign table or inherited/partitioned
- * parent appears anywhere inside the CTE.
- */
-static bool
-stock_query_fdw_walker(Node *node, void *context)
-{
-	StockFdwScopeCtx *ctx = (StockFdwScopeCtx *) context;
-
-	if (node == NULL)
-		return false;
-	if (IsA(node, Query))
-	{
-		Query	   *q = (Query *) node;
-		ListCell   *item;
-		bool		stop;
-
-		if (ctx->depth > 16)
-		{
-			ctx->unsafe = true;
-			return true;
-		}
-		foreach(item, q->rtable)
-		{
-			RangeTblEntry *rte = lfirst_node(RangeTblEntry, item);
-
-			if (rte->rtekind != RTE_RELATION)
-				continue;
-			if (rte->inh && (rte->relkind == RELKIND_PARTITIONED_TABLE ||
-							 has_subclass(rte->relid)))
-			{
-				ctx->unsafe = true;
-				return true;
-			}
-			if (rte->relkind != RELKIND_FOREIGN_TABLE)
-				continue;
-			if (!lakehouse_is_fdw_relation(rte->relid, ctx->extid))
-			{
-				ctx->unsafe = true;
-				return true;
-			}
-			ctx->found = true;
-		}
-		ctx->depth++;
-		stop = query_tree_walker(q, stock_query_fdw_walker, ctx, 0);
-		ctx->depth--;
-		return stop;
-	}
-	if (IsA(node, SubLink))
-	{
-		SubLink    *sl = (SubLink *) node;
-
-		if (stock_query_fdw_walker(sl->testexpr, ctx))
-			return true;
-		return stock_query_fdw_walker(sl->subselect, ctx);
-	}
-	return expression_tree_walker(node, stock_query_fdw_walker, ctx);
-}
-
-static bool
-stock_pred_pushdown_scope(Query *cte_query)
-{
-	StockFdwScopeCtx ctx;
-
-	ctx.extid = get_extension_oid("lakehouse", true);
-	ctx.depth = 0;
-	ctx.found = false;
-	ctx.unsafe = false;
-	if (!OidIsValid(ctx.extid))
-		return false;
-	stock_query_fdw_walker((Node *) cte_query, &ctx);
-	return !ctx.unsafe && ctx.found;
-}
-
 static planner_hook_type previous_planner_hook;
 
 static PlannedStmt *
@@ -205,10 +121,8 @@ lakehouse_plan_with_pivot(planner_hook_type previous, Query *parse,
 {
 #ifdef LAKEHOUSE_STOCK_FDW
 	LakehousePivotScope in_scope = stock_pivot_scope;
-	LakehouseCtePredScope pred_scope = stock_pred_pushdown_scope;
 #else
 	LakehousePivotScope in_scope = NULL;
-	LakehouseCtePredScope pred_scope = NULL;
 #endif
 	bool		checked_any_value = false;
 	PlannedStmt *result;
@@ -218,7 +132,7 @@ lakehouse_plan_with_pivot(planner_hook_type previous, Query *parse,
 		elog(DEBUG1, "lakehouse count_exec: cte-pivot fold applied");
 
 	if (lakehouse_cte_pred_pushdown_enabled &&
-		lakehouse_cte_pred_pushdown_apply(parse, pred_scope))
+		lakehouse_cte_pred_pushdown_apply(parse))
 		elog(DEBUG1, "lakehouse count_exec: cte-pred-pushdown applied");
 
 	if (!previous)
