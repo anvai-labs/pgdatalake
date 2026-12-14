@@ -332,9 +332,14 @@ predicates shared across every reference (`P_1 OR ... OR P_k`; equalities on one
 column fold to `= ANY`), delegating
 pushdown legality through subqueries, `GROUP BY`, `UNION ALL`, `WINDOW`, and
 `LIMIT` to PostgreSQL's own `pull_up_subqueries` and `qual_is_pushdown_safe`.
-A CTE whose body could raise on a filtered row (an unguarded division, an
-overflowing float, money or interval aggregate, a domain or I/O cast, a
-virtual generated column) keeps its ordinary plan.
+A CTE whose body contains any expression outside a strict provably-non-throwing
+allowlist (total scalar B-tree comparisons and `LIKE`/`ILIKE`, widening casts,
+non-throwing text/numeric helpers, bounded `numeric(p,s)` or guarded
+`CASE x WHEN 0 ... ELSE a / x END` arithmetic, and safe integer/bounded-numeric
+aggregates/windows — excluding fixed-width integer/float overflow, unguarded
+division, domain-restricted math/string functions, narrowing/domain/I-O casts,
+`TABLESAMPLE`, SRFs, negative `LIMIT`/frame offsets, and virtual generated
+columns) keeps its ordinary plan.
 [Field definitions, units, scope and archive requirements](19-query-shape-taxonomy-and-cost-model.md#reader-event-and-training-columns)
 
 ## 5. GUCs

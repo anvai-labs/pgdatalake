@@ -320,7 +320,13 @@ typedef struct CteRebindCtx
 	Index		from_varno;
 } CteRebindCtx;
 
-/* Rewrite level-0 Vars of `from_varno` to varno 1 (the wrapper's subquery). */
+/*
+ * Rewrite level-0 Vars of `from_varno` to varno 1 (the wrapper's subquery)
+ * and clear outer-query `varnullingrels`: inside the wrapper the CTE output
+ * is a single un-nulled subquery RTE (varno 1), so retaining outer-join
+ * nulling relids from the outer query's WHERE clause would reference a JOIN
+ * RTE that does not exist in the wrapper.
+ */
 static Node *
 cte_pred_rebind_mutator(Node *node, void *context)
 {
@@ -333,7 +339,12 @@ cte_pred_rebind_mutator(Node *node, void *context)
 		Var		   *v = (Var *) copyObject(node);
 
 		if (v->varlevelsup == 0 && v->varno == ctx->from_varno)
+		{
 			v->varno = 1;
+			v->varnosyn = 1;
+			v->varattnosyn = v->varattno;
+			v->varnullingrels = NULL;
+		}
 		return (Node *) v;
 	}
 	return expression_tree_mutator(node, cte_pred_rebind_mutator, context);
@@ -505,24 +516,301 @@ cte_pred_wrap_query(Query *cq, CommonTableExpr *cte, Node *qual)
 	return wrapped;
 }
 
+/*
+ * Built-in scalar types whose B-tree comparisons and MIN/MAX aggregates are
+ * total and cannot raise runtime errors on any valid datum (including NaN,
+ * Infinity, extreme integer bounds, or out-of-timestamp-range dates).
+ */
 static bool
-cte_pred_is_throwing_func(Oid funcid)
+cte_pred_is_safe_scalar_type(Oid typid)
+{
+	switch (typid)
+	{
+		case BOOLOID:
+		case INT2OID:
+		case INT4OID:
+		case INT8OID:
+		case FLOAT4OID:
+		case FLOAT8OID:
+		case NUMERICOID:
+		case DATEOID:
+		case TIMEOID:
+		case TIMESTAMPOID:
+		case TIMESTAMPTZOID:
+		case TEXTOID:
+		case VARCHAROID:
+		case BPCHAROID:
+		case BYTEAOID:
+		case UUIDOID:
+		case OIDOID:
+		case CHAROID:
+		case NAMEOID:
+			return true;
+		default:
+			return false;
+	}
+}
+
+/*
+ * Provably non-throwing pg_catalog B-tree comparison operators (`<`, `<=`,
+ * `=`, `>=`, `>`, `<>`) over safe scalar types (and arrays thereof when
+ * `is_array_rhs` is true for ScalarArrayOpExpr).
+ */
+static bool
+cte_pred_is_safe_btree_cmp_op(Oid opno, Oid opfuncid, List *args,
+							  bool is_array_rhs)
+{
+	Oid			lhstype;
+	Oid			rhstype;
+	TypeCacheEntry *tc;
+	Oid			neg;
+
+	if (!OidIsValid(opno) || !OidIsValid(opfuncid) || list_length(args) != 2)
+		return false;
+	if (get_func_namespace(opfuncid) != PG_CATALOG_NAMESPACE ||
+		func_volatile(opfuncid) != PROVOLATILE_IMMUTABLE)
+		return false;
+
+	lhstype = exprType(linitial(args));
+	rhstype = exprType(lsecond(args));
+	if (is_array_rhs)
+		rhstype = get_element_type(rhstype);
+	if (!cte_pred_is_safe_scalar_type(lhstype) ||
+		!cte_pred_is_safe_scalar_type(rhstype))
+		return false;
+
+	tc = lookup_type_cache(lhstype, TYPECACHE_BTREE_OPFAMILY);
+	if (!OidIsValid(tc->btree_opf))
+		return false;
+	if (op_in_opfamily(opno, tc->btree_opf))
+		return true;
+	neg = get_negator(opno);
+	return OidIsValid(neg) &&
+		get_op_opfamily_strategy(neg, tc->btree_opf) == BTEqualStrategyNumber;
+}
+
+/*
+ * Provably non-throwing non-comparison operator functions allowed inside a
+ * CTE body: unary numeric ops, LIKE/ILIKE, and numeric add/sub/mul ONLY when
+ * every operand has a bounded numeric(p,s) typmod (p <= 1000, so arithmetic
+ * cannot overflow numeric's 131,068-digit limit).  Fixed-width integer/float
+ * arithmetic (`int4pl`, `int4mul`, `int8mul`, etc.), unconstrained numeric
+ * arithmetic, divisions, and mod are excluded because they can raise on
+ * filtered rows.
+ */
+static bool
+cte_pred_is_bounded_numeric_args(List *args)
+{
+	ListCell   *lc;
+
+	foreach(lc, args)
+	{
+		Node	   *arg = (Node *) lfirst(lc);
+
+		if (exprType(arg) != NUMERICOID || exprTypmod(arg) < VARHDRSZ)
+			return false;
+	}
+	return true;
+}
+
+static bool
+cte_pred_is_safe_noncmp_opfunc(Oid opfuncid, List *args)
+{
+	switch (opfuncid)
+	{
+		case F_NUMERIC_ADD:
+		case F_NUMERIC_SUB:
+		case F_NUMERIC_MUL:
+			return cte_pred_is_bounded_numeric_args(args);
+		case F_NUMERIC_UMINUS:
+		case F_NUMERIC_UPLUS:
+		case F_TEXTLIKE:
+		case F_TEXTNLIKE:
+		case F_TEXTICLIKE:
+		case F_TEXTICNLIKE:
+		case F_BPCHARLIKE:
+		case F_BPCHARNLIKE:
+			return true;
+		default:
+			return false;
+	}
+}
+
+/*
+ * Provably non-throwing scalar functions and widening coercions allowed inside
+ * a CTE body.  Any narrowing cast (`int2(int4)`, `numeric(numeric, typmod)`,
+ * etc.) or domain-restricted function (`sqrt`, `ln`, `power`, `substr`, etc.)
+ * is excluded and causes the rewrite to decline.
+ */
+static bool
+cte_pred_is_safe_func(Oid funcid)
 {
 	switch (funcid)
 	{
-		case F_INT2DIV:
-		case F_INT4DIV:
-		case F_INT8DIV:
-		case F_FLOAT4DIV:
-		case F_FLOAT8DIV:
-		case F_NUMERIC_DIV:
-		case F_NUMERIC_DIV_TRUNC:
-		case F_INT2MOD:
-		case F_INT4MOD:
-		case F_INT8MOD:
-		case F_NUMERIC_MOD:
-		case F_TEXTANYCAT:
-		case F_ANYTEXTCAT:
+			/* Lossless / non-throwing widening casts */
+		case F_INT4_INT2:		/* int2 -> int4 */
+		case F_INT8_INT2:		/* int2 -> int8 */
+		case F_INT8_INT4:		/* int4 -> int8 */
+		case F_FLOAT4_INT2:		/* int2 -> float4 */
+		case F_FLOAT8_INT2:		/* int2 -> float8 */
+		case F_FLOAT4_INT4:		/* int4 -> float4 */
+		case F_FLOAT8_INT4:		/* int4 -> float8 */
+		case F_FLOAT4_INT8:		/* int8 -> float4 */
+		case F_FLOAT8_INT8:		/* int8 -> float8 */
+		case F_FLOAT8_FLOAT4:	/* float4 -> float8 */
+		case F_NUMERIC_INT2:	/* int2 -> numeric */
+		case F_NUMERIC_INT4:	/* int4 -> numeric */
+		case F_NUMERIC_INT8:	/* int8 -> numeric */
+		case F_TEXT_BPCHAR:		/* bpchar -> text */
+		case F_TEXT_NAME:		/* name -> text */
+			/* Non-throwing numeric & text scalar functions */
+		case F_NUMERIC_ABS:
+		case F_ABS_NUMERIC:
+		case F_SIGN_NUMERIC:
+		case F_CEIL_NUMERIC:
+		case F_FLOOR_NUMERIC:
+		case F_LOWER_TEXT:
+		case F_UPPER_TEXT:
+		case F_BTRIM_TEXT:
+		case F_BTRIM_TEXT_TEXT:
+		case F_LTRIM_TEXT:
+		case F_LTRIM_TEXT_TEXT:
+		case F_RTRIM_TEXT:
+		case F_RTRIM_TEXT_TEXT:
+		case F_TEXTLEN:
+		case F_OCTET_LENGTH_TEXT:
+		case F_OCTET_LENGTH_BPCHAR:
+		case F_OCTET_LENGTH_BYTEA:
+		case F_BIT_LENGTH_TEXT:
+		case F_BIT_LENGTH_BYTEA:
+		case F_MD5_TEXT:
+		case F_REVERSE_TEXT:
+		case F_REVERSE_BYTEA:
+			return true;
+		default:
+			return false;
+	}
+}
+
+/*
+ * Provably non-throwing pg_catalog aggregates: exact integer/numeric sums,
+ * averages, variances/stddevs (accumulated in arbitrary-precision NumericVar),
+ * counts, booleans, any_value, and MIN/MAX over safe scalar types.  Float,
+ * money, interval, and ordered-set aggregates are excluded.
+ */
+static bool
+cte_pred_is_safe_agg(Oid aggfnoid, List *args)
+{
+	switch (aggfnoid)
+	{
+		case F_COUNT_:
+		case F_COUNT_ANY:
+		case F_BOOL_AND:
+		case F_BOOL_OR:
+		case F_ANY_VALUE:
+		case F_SUM_INT2:
+		case F_SUM_INT4:
+		case F_SUM_INT8:
+		case F_AVG_INT2:
+		case F_AVG_INT4:
+		case F_AVG_INT8:
+		case F_STDDEV_INT2:
+		case F_STDDEV_INT4:
+		case F_STDDEV_INT8:
+		case F_STDDEV_SAMP_INT2:
+		case F_STDDEV_SAMP_INT4:
+		case F_STDDEV_SAMP_INT8:
+		case F_STDDEV_POP_INT2:
+		case F_STDDEV_POP_INT4:
+		case F_STDDEV_POP_INT8:
+		case F_VARIANCE_INT2:
+		case F_VARIANCE_INT4:
+		case F_VARIANCE_INT8:
+		case F_VAR_SAMP_INT2:
+		case F_VAR_SAMP_INT4:
+		case F_VAR_SAMP_INT8:
+		case F_VAR_POP_INT2:
+		case F_VAR_POP_INT4:
+		case F_VAR_POP_INT8:
+		case F_MIN_INT2:
+		case F_MIN_INT4:
+		case F_MIN_INT8:
+		case F_MIN_OID:
+		case F_MIN_FLOAT4:
+		case F_MIN_FLOAT8:
+		case F_MIN_DATE:
+		case F_MIN_TIME:
+		case F_MIN_TIMETZ:
+		case F_MIN_TIMESTAMP:
+		case F_MIN_TIMESTAMPTZ:
+		case F_MIN_TEXT:
+		case F_MIN_BPCHAR:
+		case F_MIN_NUMERIC:
+		case F_MAX_INT2:
+		case F_MAX_INT4:
+		case F_MAX_INT8:
+		case F_MAX_OID:
+		case F_MAX_FLOAT4:
+		case F_MAX_FLOAT8:
+		case F_MAX_DATE:
+		case F_MAX_TIME:
+		case F_MAX_TIMETZ:
+		case F_MAX_TIMESTAMP:
+		case F_MAX_TIMESTAMPTZ:
+		case F_MAX_TEXT:
+		case F_MAX_BPCHAR:
+		case F_MAX_NUMERIC:
+			return true;
+		case F_SUM_NUMERIC:
+		case F_AVG_NUMERIC:
+		case F_STDDEV_NUMERIC:
+		case F_STDDEV_SAMP_NUMERIC:
+		case F_STDDEV_POP_NUMERIC:
+		case F_VARIANCE_NUMERIC:
+		case F_VAR_SAMP_NUMERIC:
+		case F_VAR_POP_NUMERIC:
+			{
+				ListCell   *lc;
+
+				if (args == NIL)
+					return false;
+				foreach(lc, args)
+				{
+					Node	   *arg = (Node *) lfirst(lc);
+
+					if (IsA(arg, TargetEntry))
+						arg = (Node *) ((TargetEntry *) arg)->expr;
+					if (exprType(arg) != NUMERICOID ||
+						exprTypmod(arg) < VARHDRSZ)
+						return false;
+				}
+				return true;
+			}
+		default:
+			return false;
+	}
+}
+
+static bool
+cte_pred_is_safe_window_func(Oid winfnoid, List *args)
+{
+	if (cte_pred_is_safe_agg(winfnoid, args))
+		return true;
+	switch (winfnoid)
+	{
+		case F_ROW_NUMBER:
+		case F_RANK_:
+		case F_DENSE_RANK_:
+		case F_PERCENT_RANK_:
+		case F_CUME_DIST_:
+		case F_FIRST_VALUE:
+		case F_LAST_VALUE:
+		case F_LAG_ANYELEMENT:
+		case F_LAG_ANYELEMENT_INT4:
+		case F_LAG_ANYCOMPATIBLE_INT4_ANYCOMPATIBLE:
+		case F_LEAD_ANYELEMENT:
+		case F_LEAD_ANYELEMENT_INT4:
+		case F_LEAD_ANYCOMPATIBLE_INT4_ANYCOMPATIBLE:
 			return true;
 		default:
 			return false;
@@ -530,10 +818,32 @@ cte_pred_is_throwing_func(Oid funcid)
 }
 
 static bool
-cte_pred_overflow_type(Oid typid)
+cte_pred_is_nonneg_limit(Node *node)
 {
-	return typid == FLOAT4OID || typid == FLOAT8OID ||
-		typid == MONEYOID || typid == INTERVALOID;
+	Const	   *k;
+
+	if (node == NULL)
+		return true;
+	if (IsA(node, FuncExpr))
+	{
+		FuncExpr   *fn = (FuncExpr *) node;
+
+		if ((fn->funcid == F_INT8_INT4 || fn->funcid == F_INT8_INT2) &&
+			list_length(fn->args) == 1)
+			node = (Node *) linitial(fn->args);
+	}
+	if (!IsA(node, Const))
+		return false;
+	k = (Const *) node;
+	if (k->constisnull)
+		return true;
+	if (k->consttype == INT8OID)
+		return DatumGetInt64(k->constvalue) >= 0;
+	if (k->consttype == INT4OID)
+		return DatumGetInt32(k->constvalue) >= 0;
+	if (k->consttype == INT2OID)
+		return DatumGetInt16(k->constvalue) >= 0;
+	return false;
 }
 
 static bool
@@ -565,9 +875,8 @@ static bool cte_pred_body_unsafe_walker(Node *node, void *context);
  * Admit `CASE denom WHEN 0 THEN safe ELSE num / denom END` (e.g. coefficient
  * of variation `CASE mean WHEN 0 THEN 0 ELSE stdev / mean END`) where the
  * numeric division is statically guarded against a zero divisor: every WHEN
- * result is a plain non-NULL constant and the ELSE is the guarded division.
- * The outer filter `cov > 1` is evaluated by core above the aggregate output
- * after the wrapper, so pruning rows the wrapper filters out cannot skip it.
+ * expression and result passes the non-throwing body check before folding,
+ * every WHEN result folds to a Const, and the ELSE is the guarded division.
  */
 static bool
 cte_pred_guarded_numeric_div_case(CaseExpr *ce)
@@ -593,7 +902,12 @@ cte_pred_guarded_numeric_div_case(CaseExpr *ce)
 		CaseWhen   *cw = lfirst_node(CaseWhen, lc);
 		Node	   *res;
 
-		/* A literal result may sit behind a cast (`... THEN 0`): fold it. */
+		/* Verify subexpressions are safe before constant-folding them. */
+		if (cte_pred_body_unsafe_walker((Node *) cw->result, NULL) ||
+			cte_pred_body_unsafe_walker((Node *) cw->expr, NULL))
+			return false;
+
+		/* A literal result may sit behind a widening cast (`... THEN 0`). */
 		res = eval_const_expressions(NULL, (Node *) cw->result);
 		if (!IsA(res, Const))
 			return false;
@@ -612,9 +926,10 @@ cte_pred_guarded_numeric_div_case(CaseExpr *ce)
 				continue;
 
 			/*
-			 * The comparison value may be an int4 literal behind a cast (`...
-			 * WHEN 0` with a numeric operand).  Fold that cast so a literal
-			 * zero is recognized; anything else leaves the guard unproved.
+			 * The comparison value may be an int4 literal behind a widening
+			 * cast (`... WHEN 0` with a numeric operand).  Fold that cast so
+			 * a literal zero is recognized; anything else leaves the guard
+			 * unproved.
 			 */
 			if (!IsA(rhs, CaseTestExpr))
 				rhs = eval_const_expressions(NULL, rhs);
@@ -628,10 +943,12 @@ cte_pred_guarded_numeric_div_case(CaseExpr *ce)
 }
 
 /*
- * Ensure filtering unused rows out of the CTE cannot suppress a runtime error
- * (division by zero, floating-point/money/interval aggregate overflow, domain
- * check, I/O cast) or trigger a late-expanded virtual generated column before
- * a join.  Returns true if the CTE body is NOT provably safe to filter early.
+ * Strict allowlist ensuring filtering unused rows out of the CTE cannot
+ * suppress a runtime error (division by zero, fixed-width integer or float
+ * overflow, domain-restricted math/string functions, narrowing/domain/I-O
+ * casts, negative LIMIT or window frame offsets, TABLESAMPLE, SRFs) or
+ * trigger a late-expanded virtual generated column.  Returns true if any node
+ * in the CTE body is NOT provably safe to filter early.
  */
 static bool
 cte_pred_body_unsafe_walker(Node *node, void *context)
@@ -639,94 +956,174 @@ cte_pred_body_unsafe_walker(Node *node, void *context)
 	if (node == NULL)
 		return false;
 
-	if (IsA(node, CoerceToDomain) || IsA(node, CoerceViaIO) ||
-		IsA(node, JsonConstructorExpr) || IsA(node, JsonValueExpr) ||
-		IsA(node, JsonExpr))
-		return true;
-
-	if (IsA(node, CaseExpr) &&
-		cte_pred_guarded_numeric_div_case((CaseExpr *) node))
-		return false;
-
-	if (IsA(node, Query))
+	switch (nodeTag(node))
 	{
-		Query	   *q = (Query *) node;
-		ListCell   *lc;
+		case T_CaseExpr:
+			if (cte_pred_guarded_numeric_div_case((CaseExpr *) node))
+				return false;
+			return expression_tree_walker(node, cte_pred_body_unsafe_walker,
+										  context);
 
-		foreach(lc, q->rtable)
-		{
-			RangeTblEntry *rte = lfirst_node(RangeTblEntry, lc);
-
-			if (rte->rtekind == RTE_RELATION)
+		case T_Query:
 			{
-				Relation	rel = table_open(rte->relid, NoLock);
-				TupleConstr *constr = RelationGetDescr(rel)->constr;
-				bool		has_virt = constr && constr->has_generated_virtual;
+				Query	   *q = (Query *) node;
+				ListCell   *lc;
 
-				table_close(rel, NoLock);
-				if (has_virt)
+				if (!cte_pred_is_nonneg_limit(q->limitCount) ||
+					!cte_pred_is_nonneg_limit(q->limitOffset))
 					return true;
+				foreach(lc, q->windowClause)
+				{
+					WindowClause *wc = lfirst_node(WindowClause, lc);
+
+					if (wc->startOffset != NULL || wc->endOffset != NULL)
+						return true;
+				}
+				foreach(lc, q->rtable)
+				{
+					RangeTblEntry *rte = lfirst_node(RangeTblEntry, lc);
+
+					if (rte->tablesample != NULL)
+						return true;
+					if (rte->rtekind == RTE_RELATION)
+					{
+						Relation	rel = table_open(rte->relid, NoLock);
+						TupleConstr *constr = RelationGetDescr(rel)->constr;
+						bool		has_virt = constr && constr->has_generated_virtual;
+
+						table_close(rel, NoLock);
+						if (has_virt)
+							return true;
+					}
+					else if (rte->rtekind != RTE_SUBQUERY &&
+							 rte->rtekind != RTE_JOIN &&
+							 rte->rtekind != RTE_VALUES &&
+							 rte->rtekind != RTE_GROUP &&
+							 rte->rtekind != RTE_RESULT)
+						return true;
+				}
+				return query_tree_walker(q, cte_pred_body_unsafe_walker,
+										 context, 0);
 			}
-		}
-		return query_tree_walker(q, cte_pred_body_unsafe_walker, context, 0);
-	}
 
-	if (IsA(node, SubLink))
-	{
-		SubLink    *sl = (SubLink *) node;
+		case T_SubLink:
+			{
+				SubLink    *sl = (SubLink *) node;
 
-		if (cte_pred_body_unsafe_walker(sl->testexpr, context))
+				if (cte_pred_body_unsafe_walker(sl->testexpr, context))
+					return true;
+				if (!IsA(sl->subselect, Query))
+					return true;
+				return cte_pred_body_unsafe_walker(sl->subselect, context);
+			}
+
+		case T_Aggref:
+			{
+				Aggref	   *agg = (Aggref *) node;
+
+				if (agg->aggdirectargs != NIL ||
+					!cte_pred_is_safe_agg(agg->aggfnoid, agg->args))
+					return true;
+				return expression_tree_walker(node, cte_pred_body_unsafe_walker,
+											  context);
+			}
+
+		case T_WindowFunc:
+			{
+				WindowFunc *wfunc = (WindowFunc *) node;
+
+				if (!cte_pred_is_safe_window_func(wfunc->winfnoid, wfunc->args))
+					return true;
+				return expression_tree_walker(node, cte_pred_body_unsafe_walker,
+											  context);
+			}
+
+		case T_OpExpr:
+		case T_DistinctExpr:
+		case T_NullIfExpr:
+			{
+				OpExpr	   *op = (OpExpr *) node;
+
+				set_opfuncid(op);
+				if (!OidIsValid(op->opfuncid))
+					return true;
+				if (!cte_pred_is_safe_btree_cmp_op(op->opno, op->opfuncid,
+												   op->args, false) &&
+					!cte_pred_is_safe_noncmp_opfunc(op->opfuncid, op->args))
+					return true;
+				return expression_tree_walker(node, cte_pred_body_unsafe_walker,
+											  context);
+			}
+
+		case T_ScalarArrayOpExpr:
+			{
+				ScalarArrayOpExpr *saop = (ScalarArrayOpExpr *) node;
+
+				set_sa_opfuncid(saop);
+				if (!cte_pred_is_safe_btree_cmp_op(saop->opno, saop->opfuncid,
+												   saop->args, true))
+					return true;
+				return expression_tree_walker(node, cte_pred_body_unsafe_walker,
+											  context);
+			}
+
+		case T_FuncExpr:
+			{
+				FuncExpr   *fn = (FuncExpr *) node;
+
+				if (!cte_pred_is_safe_func(fn->funcid))
+					return true;
+				return expression_tree_walker(node, cte_pred_body_unsafe_walker,
+											  context);
+			}
+
+		case T_MinMaxExpr:
+			{
+				MinMaxExpr *mm = (MinMaxExpr *) node;
+
+				if (!cte_pred_is_safe_scalar_type(mm->minmaxtype))
+					return true;
+				return expression_tree_walker(node, cte_pred_body_unsafe_walker,
+											  context);
+			}
+
+			/* Non-throwing structural / combinator nodes */
+		case T_Var:
+		case T_Const:
+		case T_RelabelType:
+		case T_BoolExpr:
+		case T_NullTest:
+		case T_BooleanTest:
+		case T_CoalesceExpr:
+		case T_CaseWhen:
+		case T_CaseTestExpr:
+		case T_TargetEntry:
+		case T_FromExpr:
+		case T_JoinExpr:
+		case T_RangeTblRef:
+		case T_List:
+		case T_ArrayExpr:
+		case T_SetOperationStmt:
+		case T_RowExpr:
+		case T_FieldSelect:
+			return expression_tree_walker(node, cte_pred_body_unsafe_walker,
+										  context);
+
+		case T_IntList:
+		case T_OidList:
+		case T_SortGroupClause:
+		case T_WindowClause:
+		case T_GroupingSet:
+			return false;
+
+		default:
+
+			/*
+			 * Any unrecognized expression or coercion node: decline
+			 * fail-safe.
+			 */
 			return true;
-		if (IsA(sl->subselect, Query) &&
-			cte_pred_body_unsafe_walker(sl->subselect, context))
-			return true;
-		return false;
 	}
-
-	if (IsA(node, Aggref))
-	{
-		Aggref	   *agg = (Aggref *) node;
-		ListCell   *lc;
-
-		if (get_func_namespace(agg->aggfnoid) != PG_CATALOG_NAMESPACE ||
-			cte_pred_overflow_type(agg->aggtype))
-			return true;
-		foreach(lc, agg->aggargtypes)
-		{
-			if (cte_pred_overflow_type(lfirst_oid(lc)))
-				return true;
-		}
-		return expression_tree_walker(node, cte_pred_body_unsafe_walker, context);
-	}
-
-	if (IsA(node, OpExpr))
-	{
-		OpExpr	   *op = (OpExpr *) node;
-
-		set_opfuncid(op);
-		if (!OidIsValid(op->opfuncid) ||
-			get_func_namespace(op->opfuncid) != PG_CATALOG_NAMESPACE ||
-			func_volatile(op->opfuncid) != PROVOLATILE_IMMUTABLE ||
-			cte_pred_is_throwing_func(op->opfuncid) ||
-			cte_pred_overflow_type(op->opresulttype))
-			return true;
-		return expression_tree_walker(node, cte_pred_body_unsafe_walker, context);
-	}
-
-	if (IsA(node, FuncExpr))
-	{
-		FuncExpr   *fn = (FuncExpr *) node;
-
-		if (!OidIsValid(fn->funcid) ||
-			get_func_namespace(fn->funcid) != PG_CATALOG_NAMESPACE ||
-			func_volatile(fn->funcid) != PROVOLATILE_IMMUTABLE ||
-			cte_pred_is_throwing_func(fn->funcid) ||
-			cte_pred_overflow_type(fn->funcresulttype))
-			return true;
-		return expression_tree_walker(node, cte_pred_body_unsafe_walker, context);
-	}
-
-	return expression_tree_walker(node, cte_pred_body_unsafe_walker, context);
 }
 
 static bool

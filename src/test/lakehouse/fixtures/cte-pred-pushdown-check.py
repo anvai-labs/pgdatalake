@@ -79,6 +79,26 @@ CREATE SEQUENCE pd_seq;
 """
 
 
+def psql_run(db, statements):
+    return subprocess.run(PSQL + ["-d", db], input=statements,
+                          capture_output=True, text=True, timeout=35,
+                          env=dict(os.environ, PGCONNECT_TIMEOUT="5"))
+
+
+def ab_error_check(db, label, query, expected_err):
+    prefix_off = "SET lakehouse.cte_pivot = off; SET lakehouse.cte_predicate_pushdown = off;\n"
+    prefix_on = ("SET client_min_messages = debug1;\n"
+                 "SET lakehouse.cte_pivot = off; SET lakehouse.cte_predicate_pushdown = on;\n")
+    r_off = psql_run(db, prefix_off + query)
+    r_on = psql_run(db, prefix_on + query)
+    assert r_off.returncode != 0 and expected_err in r_off.stderr, (
+        f"{label}: expected off error {expected_err!r}, got rc={r_off.returncode} err={r_off.stderr!r}")
+    assert r_on.returncode != 0 and expected_err in r_on.stderr, (
+        f"{label}: pushdown suppressed error {expected_err!r}! rc={r_on.returncode} out={r_on.stdout!r} err={r_on.stderr!r}")
+    assert "cte-pred-pushdown: pushed" not in r_on.stderr, (
+        f"{label}: expected decline before error, got: {r_on.stderr!r}")
+
+
 def ab_check(db, label, query, expect_push, explain_must_contain=None):
     prefix_off = "SET lakehouse.cte_pivot = off; SET lakehouse.cte_predicate_pushdown = off;\n"
     prefix_on = ("SET client_min_messages = debug1;\n"
@@ -256,7 +276,7 @@ def main():
         for label, q in declines.items():
             ab_check(name, label, q, expect_push=False)
 
-        # 7. Numeric scale preservation (1.0 vs 1.00) and ICU non-deterministic collation.
+        # 7. Numeric scale preservation (1.0 vs 1.00) and non-deterministic ICU collation.
         sql(name, """
             CREATE TABLE num_t (k numeric, v int);
             INSERT INTO num_t VALUES (1.0, 10), (1.00, 20), (2.0, 30);
@@ -268,7 +288,103 @@ def main():
         """
         ab_check(name, "numeric_scale", q_num, expect_push=True)
 
-        print("cte-pred-pushdown-check: ok (q42/q43, range+IN, UNION ALL, LIMIT, WINDOW, declines, numeric)")
+        sql(name, """
+            CREATE COLLATION nd_ci (provider = icu, locale = 'und-u-ks-level2', deterministic = false);
+            CREATE TABLE icu_t (k text COLLATE nd_ci, v int);
+            INSERT INTO icu_t VALUES ('Ab', 10), ('aB', 20), ('Xy', 30);
+        """)
+        q_icu = """
+            WITH c AS (SELECT k, sum(v) AS sv FROM icu_t GROUP BY k)
+            SELECT a.k::text, b.k::text
+            FROM c a, c b WHERE a.k = 'ab' AND b.k = 'AB' ORDER BY 1, 2;
+        """
+        ab_check(name, "nondet_icu_collation", q_icu, expect_push=True)
+
+        # 8. Outer joins (LEFT / RIGHT / FULL + non-foldable OR) with strict
+        #    top-level WHERE predicates on both CTE references: rebound Vars
+        #    must clear outer-query varnullingrels (no Assert / lateral ERROR).
+        sql(name, """
+            CREATE TABLE oj_t (k int, v int);
+            INSERT INTO oj_t VALUES (1, 10), (2, 20), (3, 30), (4, 40), (5, 50);
+        """)
+        for label, join_sql, where_sql in (
+            ("LEFT JOIN SAOP", "s a LEFT JOIN s b ON TRUE", "a.k = 2 AND b.k = 4"),
+            ("LEFT JOIN matched", "s a LEFT JOIN s b ON a.sv = b.sv", "a.k = 2 AND b.k = 4"),
+            ("RIGHT JOIN SAOP", "s a RIGHT JOIN s b ON TRUE", "a.k = 2 AND b.k = 4"),
+            ("FULL JOIN SAOP", "s a FULL JOIN s b ON TRUE", "a.k = 2 AND b.k = 4"),
+            ("LEFT JOIN OR", "s a LEFT JOIN s b ON TRUE", "a.k >= 2 AND b.k <= 4"),
+        ):
+            q_oj = f"""
+                WITH s AS (SELECT k, sum(v) AS sv FROM oj_t GROUP BY k)
+                SELECT a.k, b.k FROM {join_sql} WHERE {where_sql} ORDER BY 1, 2;
+            """
+            ab_check(name, label, q_oj, expect_push=True)
+
+        # Same LEFT JOIN shape in a preloaded database without CREATE EXTENSION.
+        noext = "ctepd_noext_" + os.urandom(4).hex()
+        sql("postgres", f"CREATE DATABASE {noext} TEMPLATE template0 ENCODING 'UTF8' LOCALE 'C'")
+        try:
+            sql(noext, "CREATE TABLE t1 (k int, v int); INSERT INTO t1 VALUES (2, 20), (4, 40);")
+            ab_check(noext, "noext LEFT JOIN", """
+                WITH s AS (SELECT k, sum(v) AS sv FROM t1 GROUP BY k)
+                SELECT a.k, b.k FROM s a LEFT JOIN s b ON TRUE WHERE a.k = 2 AND b.k = 4;
+            """, expect_push=True)
+        finally:
+            sql("postgres", f"DROP DATABASE IF EXISTS {noext} WITH (FORCE)")
+
+        # 9. Throwing-expression error preservation (strict body allowlist):
+        #    filtered-out rows holding bad values must still raise identical
+        #    errors when pushdown is enabled.
+        sql(name, """
+            CREATE TABLE err_t (k int, v int, v8 bigint, v2 smallint, vn numeric, s text);
+            INSERT INTO err_t VALUES
+                (1, 10, 10, 10, 4, 'hello'),
+                (2, 20, 20, 20, 9, 'world'),
+                (3, 2000000000, 9000000000000000000, 30000, -1, 'boom');
+            CREATE TABLE err_num (k int, vn numeric);
+            INSERT INTO err_num VALUES (1, 1), (2, 2), (3, '1e100000'::numeric);
+        """)
+        for label, q_err, msg in (
+            ("int4 add overflow",
+             "WITH s AS (SELECT k, v, v + v AS bad FROM err_t GROUP BY k, v) "
+             "SELECT count(*) FROM s a, s b WHERE a.k = 1 AND b.k = 2;",
+             "integer out of range"),
+            ("int4 mul overflow",
+             "WITH s AS (SELECT k, v, v * v AS bad FROM err_t GROUP BY k, v) "
+             "SELECT count(*) FROM s a, s b WHERE a.k = 1 AND b.k = 2;",
+             "integer out of range"),
+            ("int8 mul overflow",
+             "WITH s AS (SELECT k, v8, v8 * v8 AS bad FROM err_t GROUP BY k, v8) "
+             "SELECT count(*) FROM s a, s b WHERE a.k = 1 AND b.k = 2;",
+             "bigint out of range"),
+            ("int2 add overflow",
+             "WITH s AS (SELECT k, v2, v2 + 30000::smallint AS bad FROM err_t GROUP BY k, v2) "
+             "SELECT count(*) FROM s a, s b WHERE a.k = 1 AND b.k = 2;",
+             "smallint out of range"),
+            ("numeric sqrt negative",
+             "WITH s AS (SELECT k, vn, sqrt(vn) AS bad FROM err_t GROUP BY k, vn) "
+             "SELECT count(*) FROM s a, s b WHERE a.k = 1 AND b.k = 2;",
+             "cannot take square root of a negative number"),
+            ("numeric ln negative",
+             "WITH s AS (SELECT k, vn, ln(vn) AS bad FROM err_t GROUP BY k, vn) "
+             "SELECT count(*) FROM s a, s b WHERE a.k = 1 AND b.k = 2;",
+             "cannot take logarithm of a negative number"),
+            ("numeric power negative",
+             "WITH s AS (SELECT k, vn, power(vn, 0.5) AS bad FROM err_t GROUP BY k, vn) "
+             "SELECT count(*) FROM s a, s b WHERE a.k = 1 AND b.k = 2;",
+             "negative number raised to a non-integer power"),
+            ("substr negative length",
+             "WITH s AS (SELECT k, s, substr(s, 1, vn::int) AS bad FROM err_t GROUP BY k, s, vn) "
+             "SELECT count(*) FROM s a, s b WHERE a.k = 1 AND b.k = 2;",
+             "negative substring length not allowed"),
+            ("unconstrained numeric mul overflow",
+             "WITH s AS (SELECT k, vn, vn * vn AS bad FROM err_num GROUP BY k, vn) "
+             "SELECT count(*) FROM s a, s b WHERE a.k = 1 AND b.k = 2;",
+             "value overflows numeric format"),
+        ):
+            ab_error_check(name, label, q_err, msg)
+
+        print("cte-pred-pushdown-check: ok (q42/q43, range+IN, UNION ALL, LIMIT, WINDOW, declines, numeric, ICU, outer-joins, throwing-allowlist)")
     finally:
         sql("postgres", f"DROP DATABASE IF EXISTS {name} WITH (FORCE)")
 
