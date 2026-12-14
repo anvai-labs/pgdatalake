@@ -2,7 +2,9 @@
 
 use crate::read_binding::ScopedReadRoot;
 use crate::scan::{open_read_object, open_read_object_through};
-use crate::storage::{parse_location, Location, S3Options, StorageError, StorageIo};
+#[cfg(feature = "host-integration")]
+use crate::storage::{parse_location, Location};
+use crate::storage::{S3Options, StorageError, StorageIo};
 
 #[derive(Clone)]
 pub(crate) enum ReadAuthority {
@@ -12,6 +14,7 @@ pub(crate) enum ReadAuthority {
     /// The objects of one bucket are read through clones of a handle the
     /// provider already admitted. A key or range not yet read through that
     /// handle is still a cache miss and still reaches the provider (R1).
+    #[cfg(feature = "host-integration")]
     Shared { handle: StorageIo, bucket: String },
     /// A bound scan's one handle (spec 23 §4): every object of the scan is
     /// read through a clone, after the scan's root and admission checked the
@@ -22,6 +25,7 @@ pub(crate) enum ReadAuthority {
 impl ReadAuthority {
     /// A different bucket can fall back to an independent open even when
     /// the plan was prepared with a shared metadata handle.
+    #[cfg(feature = "host-integration")]
     pub(crate) fn owns_statement_handle(&self, io: &StorageIo) -> bool {
         let Self::Shared { handle, .. } = self else {
             return false;
@@ -40,6 +44,7 @@ impl ReadAuthority {
         match self {
             Self::PerOpen => open_read_object(uri, s3, root),
             Self::Scan { handle } => open_read_object_through(uri, s3, root, Some(handle)),
+            #[cfg(feature = "host-integration")]
             Self::Shared { handle, bucket } => match root {
                 // A bound read is never planned under this authority; its
                 // own sharing is the scan's handle.

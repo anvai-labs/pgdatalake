@@ -1,9 +1,12 @@
 use super::*;
+#[cfg(feature = "host-integration")]
 use crate::reuse::test_origin::{self, Answer, Origin, DATA, METADATA};
+#[cfg(feature = "host-integration")]
 use crate::storage::Location;
 
 const KEY: &str = "table/data/a1.parquet";
 
+#[cfg(feature = "host-integration")]
 fn source() -> Origin {
     set_validation_probe(ValidationProbe::OneByte);
     set_capacity(0);
@@ -12,6 +15,7 @@ fn source() -> Origin {
     Origin::start(test_origin::table_objects(), METADATA)
 }
 
+#[cfg(feature = "host-integration")]
 fn open(origin: &Origin, key: &str, snapshot: i64) -> StorageIo {
     let s3 = S3Options {
         endpoint: Some(origin.endpoint.clone()),
@@ -41,6 +45,7 @@ fn open(origin: &Origin, key: &str, snapshot: i64) -> StorageIo {
 }
 
 #[test]
+#[cfg(feature = "host-integration")]
 fn probe_is_bound_on_open_bounded_and_never_used_as_data() {
     for (file_len, end) in [(64, 0), (2048, 0), (2049, 2047), (8192, 2047)] {
         let origin = source();
@@ -78,6 +83,7 @@ fn probe_is_bound_on_open_bounded_and_never_used_as_data() {
 }
 
 #[test]
+#[cfg(feature = "host-integration")]
 fn prefix_requires_exact_body_range_generation_and_access() {
     for answer in [
         Answer::FullBody,
@@ -108,6 +114,7 @@ fn prefix_requires_exact_body_range_generation_and_access() {
 }
 
 #[test]
+#[cfg(feature = "host-integration")]
 fn retry_before_success_is_distinct_from_resuming_a_validation_body() {
     let origin = source();
     origin.replace(DATA, vec![3; 4096]);
@@ -128,6 +135,7 @@ fn retry_before_success_is_distinct_from_resuming_a_validation_body() {
 }
 
 #[test]
+#[cfg(feature = "host-integration")]
 fn repeat_validates_once_and_replacement_cannot_supply_a_miss() {
     let origin = source();
     let cold = open(&origin, "a", 42);
@@ -160,6 +168,7 @@ fn repeat_validates_once_and_replacement_cannot_supply_a_miss() {
 }
 
 #[test]
+#[cfg(feature = "host-integration")]
 fn warm_range_never_outlives_its_authorization() {
     let origin = source();
     open(&origin, "a", 42).get_range(KEY, 0, 12).unwrap();
@@ -199,6 +208,7 @@ fn warm_range_never_outlives_its_authorization() {
 }
 
 #[test]
+#[cfg(feature = "host-integration")]
 fn disabled_reads_and_bad_validators_cannot_seed_reuse() {
     let origin = source();
     set_capacity(0);
@@ -212,6 +222,7 @@ fn disabled_reads_and_bad_validators_cannot_seed_reuse() {
 }
 
 #[test]
+#[cfg(feature = "host-integration")]
 fn concurrent_demands_share_admission_and_interrupts_cannot_consume_a_hit() {
     let origin = source();
     let expected = open(&origin, "a", 42).get_range(KEY, 0, 16).unwrap();
@@ -241,6 +252,7 @@ fn concurrent_demands_share_admission_and_interrupts_cannot_consume_a_hit() {
 }
 
 #[test]
+#[cfg(feature = "host-integration")]
 fn capacity_evicts_files_and_refuses_oversize_or_incorrect_ranges() {
     let origin = source();
     set_capacity(2 * OVERHEAD + 16);
@@ -262,6 +274,7 @@ fn capacity_evicts_files_and_refuses_oversize_or_incorrect_ranges() {
 }
 
 #[test]
+#[cfg(feature = "host-integration")]
 fn exact_fit_charges_the_file_once_and_preserves_both_ranges() {
     let origin = source();
     set_capacity(3 * OVERHEAD + 16);
@@ -277,6 +290,7 @@ fn exact_fit_charges_the_file_once_and_preserves_both_ranges() {
 }
 
 #[test]
+#[cfg(feature = "host-integration")]
 fn overlapping_demands_cover_the_union_and_skip_holes() {
     let origin = source();
     // Three pieces occupy 32 payload bytes, even after a spanning fill.
@@ -294,6 +308,7 @@ fn overlapping_demands_cover_the_union_and_skip_holes() {
 }
 
 #[test]
+#[cfg(feature = "host-integration")]
 fn evicted_bytes_reopen_only_after_body_access_and_reset_discards_disk() {
     let origin = source();
     set_capacity(2 * OVERHEAD + 64);
@@ -372,6 +387,7 @@ fn shared_owner_promotes_only_complete_verified_ranges() {
 }
 
 #[test]
+#[cfg(feature = "host-integration")]
 fn embedded_threads_share_data_but_each_open_checks_provider_access() {
     let origin = source();
     origin.replace(DATA, vec![9; 4096]);
@@ -516,6 +532,7 @@ fn pending_spill_stays_charged_and_concurrent_admissions_decline() {
 }
 
 #[test]
+#[cfg(feature = "host-integration")]
 fn catalog_fields_are_framed_and_independent_of_owner_location() {
     let ids = [1, 2, 3, 4];
     let route: [&[u8]; 4] = [b"a", b"b", b"cd", b"e"];
@@ -541,26 +558,32 @@ fn catalog_fields_are_framed_and_independent_of_owner_location() {
 
 #[test]
 fn identical_block_coordinates_do_not_alias_across_hierarchies() {
-    use RangeDomain::{Embedded, Postgres, Unscoped};
+    use RangeDomain::{Embedded, Verified};
+    #[cfg(feature = "host-integration")]
+    use RangeDomain::{Postgres, Unscoped};
     let table = uuid::Uuid::from_u128(1);
     let parent = (table, 10, 11);
-    let pg = Postgres([1; 32]);
+    let base = Embedded([1; 32]);
     let key = |domain, storage, identity, path: &str| {
-        range_id(domain, storage, identity, scope::fingerprint(&[path]))
+        range_id(domain, storage, identity, identity::fingerprint(&[path]))
     };
     let storage = [2; 32];
     let ids = [
-        key(pg, storage, parent, KEY),
+        key(base, storage, parent, KEY),
+        key(Verified([1; 32]), storage, parent, KEY),
+        #[cfg(feature = "host-integration")]
+        key(Postgres([1; 32]), storage, parent, KEY),
+        #[cfg(feature = "host-integration")]
         key(Postgres([9; 32]), storage, parent, KEY),
-        key(Embedded([1; 32]), storage, parent, KEY),
         key(Embedded([9; 32]), storage, parent, KEY),
+        #[cfg(feature = "host-integration")]
         key(Unscoped, storage, parent, KEY),
-        key(pg, [3; 32], parent, KEY),
-        key(pg, storage, (uuid::Uuid::from_u128(2), 10, 11), KEY),
-        key(pg, storage, (table, 12, 11), KEY),
-        key(pg, storage, (table, 10, 12), KEY),
-        key(pg, storage, parent, "other/data/a1.parquet"),
-        key(pg, storage, parent, "table/data/a2.parquet"),
+        key(base, [3; 32], parent, KEY),
+        key(base, storage, (uuid::Uuid::from_u128(2), 10, 11), KEY),
+        key(base, storage, (table, 12, 11), KEY),
+        key(base, storage, (table, 10, 12), KEY),
+        key(base, storage, parent, "other/data/a1.parquet"),
+        key(base, storage, parent, "table/data/a2.parquet"),
     ];
     assert_eq!(ids.into_iter().collect::<BTreeSet<_>>().len(), ids.len());
     let tag: Arc<str> = Arc::from("\"0123456789abcdef0123456789abcdef\"");
@@ -586,6 +609,7 @@ fn identical_block_coordinates_do_not_alias_across_hierarchies() {
 }
 
 #[test]
+#[cfg(feature = "host-integration")]
 fn delivery_counts_only_served_ranges_and_separates_validation() {
     use crate::storage::{begin_origin_capture, end_origin_capture};
     let origin = source();

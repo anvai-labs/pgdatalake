@@ -1,6 +1,8 @@
 //! Statement-level shadow estimates for a caller-certified full read.
 //! The host binds execution scope. This module never inspects a PostgreSQL plan.
 
+#![cfg(feature = "host-integration")]
+
 pub mod file_pass;
 pub mod projected_range;
 

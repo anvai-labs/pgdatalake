@@ -37,7 +37,7 @@ fn lookahead_windows() -> (Duration, Duration) {
 static TEST_LOOKAHEAD_WINDOWS_MS: AtomicU64 = AtomicU64::new(0);
 
 /// Stretch both intervals for as long as it lives.
-#[cfg(test)]
+#[cfg(all(test, feature = "host-integration"))]
 pub(crate) struct LookaheadWindows(u64);
 
 #[cfg(test)]
@@ -52,12 +52,12 @@ pub(crate) fn test_lookahead_windows() -> Option<(Duration, Duration)> {
 }
 
 /// Stretches the read-ahead intervals for as long as it lives.
-#[cfg(test)]
+#[cfg(all(test, feature = "host-integration"))]
 pub(crate) fn test_lookahead_timeout(timeout_ms: u64, grace_ms: u64) -> LookaheadWindows {
     LookaheadWindows(TEST_LOOKAHEAD_WINDOWS_MS.swap((timeout_ms << 32) | grace_ms, Relaxed))
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "host-integration"))]
 impl Drop for LookaheadWindows {
     fn drop(&mut self) {
         TEST_LOOKAHEAD_WINDOWS_MS.store(self.0, Relaxed);
@@ -74,6 +74,7 @@ impl Drop for LookaheadWindows {
 /// and a reader that embeds it without PostgreSQL.
 static SKIP_FILE_HEAD: AtomicBool = AtomicBool::new(true);
 
+#[cfg(feature = "host-integration")]
 pub(crate) fn set_skip_file_head(enabled: bool) {
     SKIP_FILE_HEAD.store(enabled, Relaxed);
 }
@@ -90,17 +91,17 @@ thread_local! {
 
 /// Tests share one process and run in parallel, so a test forces the setting
 /// on its own thread and never writes the process-wide value.
-#[cfg(test)]
+#[cfg(all(test, feature = "host-integration"))]
 pub(crate) fn test_skip_file_head(enabled: bool) -> SkipFileHeadOverride {
     let previous = TEST_SKIP_FILE_HEAD.with(|forced| forced.replace(Some(enabled)));
     SkipFileHeadOverride(previous)
 }
 
 /// Restores the forcing that `test_skip_file_head` replaced.
-#[cfg(test)]
+#[cfg(all(test, feature = "host-integration"))]
 pub(crate) struct SkipFileHeadOverride(Option<bool>);
 
-#[cfg(test)]
+#[cfg(all(test, feature = "host-integration"))]
 impl Drop for SkipFileHeadOverride {
     fn drop(&mut self) {
         TEST_SKIP_FILE_HEAD.with(|forced| forced.set(self.0));

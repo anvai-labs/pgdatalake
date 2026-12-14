@@ -7,6 +7,73 @@ source repository, enabling a cache profile and switching a deployed
 reader are three separate decisions. No cutover date or new default is
 implied by the [local experiments](fixtures/lake-io-switch/README.md).
 
+## Component and format boundaries
+
+**2026-12-14 · Target design.** Anvai Lake I/O owns two independently
+selectable components, **Reader** and **Writer**. They share file types,
+schema mappings, bounded buffers and storage interfaces. Each component
+can evolve without importing the other. Keep one implementation per
+operation across hosts. These are logical boundaries within the current
+tree. The names below do not allocate repositories or registry names.
+
+```text
+ PostgreSQL          Python / Airflow             ProximaDB
+      +--------------------+--------------------------+
+                     host admission
+                            |
+ +------------------- Anvai Lake I/O ---------------------+
+ |  direct file set      table plan       catalog adapter |
+ |  explicit manifest    Iceberg          REST / native   |
+ |  or single object     Delta (planned)  or static input |
+ |          |                 |                 |         |
+ |          |                 +-- pin evidence -+         |
+ |          +------ authorized tasks or output intent     |
+ |                         /             \                |
+ |     Reader -> Arrow batches       Writer -> receipts   |
+ |       projection, deletes         layout, statistics   |
+ |                   \                /                   |
+ |            physical formats (Parquet first)            |
+ |         scoped storage, generation, cancellation       |
+ |             optional validated read ranges             |
+ +--------------------------------------------------------+
+        exact residuals            host commit and recovery
+```
+
+1. **Immutable Parquet.** Qualify a direct file profile next to existing
+   Iceberg scans. Require an explicit object or a closed ordered manifest,
+   scoped authority, schema mapping, length and authenticated generation
+   per object. Fail on a missing or changed generation, including after
+   eviction. A path, directory listing or observed length alone is
+   insufficient. A local job must prove immutability for the read lifetime
+   or stage a verified private copy. Use an independent file identity
+   domain. Never synthesize an Iceberg UUID or snapshot to admit a file.
+2. **Table protocols.** Preserve the existing Iceberg pin, sequence, schema
+   and delete checks. A future Delta adapter reconstructs its versioned
+   active files, column mapping and applicable deletion vectors before
+   handing tasks to [02f](02f-file-reader-dispatch.md). Keep version
+   identities protocol-specific. Unsupported protocol features, expired
+   grants and unavailable snapshots must fail before delivery. Never
+   recover from a table refusal by treating its files as a direct dataset.
+3. **Write path.** A separately authorized [05d](05d-parquet-emission.md)
+   operation creates new immutable objects and returns statistics, identity
+   and generation receipts. A file-set publisher conditionally publishes
+   the completed manifest. Table adapters prepare protocol-specific changes
+   for the host's conditional commit. A failed or ambiguous commit cannot
+   expose partial output through the previous pin. Keep ledger decisions,
+   retries and reconciliation with the host under [07](../07-transactions.md).
+4. **Qualification.** Record operation, file encoding and role, protocol
+   and required features, catalog or direct authority, storage and host in
+   [06a](06a-release-contract.md). Test the same Parquet bytes as an
+   independently granted file and as part of a snapshot with deletes.
+   The file view keeps all rows. The table view excludes deleted rows even
+   with a hot cache. Repeat with replacement, old pins, cancellation,
+   unsupported features and failed publication. Adding a codec never
+   enables a protocol, catalog, write or repair implicitly.
+
+The initial portable build isolates existing Reader code. A public
+direct-file contract, portable Writer and Delta support each need separate
+evidence. Preserve shipped Iceberg functionality throughout.
+
 ## Owners and contracts
 
 ```text
@@ -118,12 +185,29 @@ current SQL and package defaults until separately qualified.
 
 ### In-tree dependency check
 
-**2026-12-14 · Stage B increment.** [Compile the reader graph](reader-conformance.md#reader-dependency-check--2026-12-14)
-from the second extraction of the same workspace candidate. Keep the
-combined library and public paths compatible. The probe uses the same
-source files with a smaller crate root to detect imports from omitted
-modules. It covers one prerequisite for B. It cannot select a production
-artifact, certify read-only access or qualify a host.
+**2026-12-14 · Stage B build contract.** Build one package in two
+separate Cargo invocations. Keep `host-integration` enabled by default
+for compatibility. The Reader build uses `-p pgdatalake-core
+--no-default-features`. The [package checks](reader-conformance.md#reader-dependency-check--2026-12-14)
+use the same immutable source and lockfile. No generated or substituted
+library root is eligible. Cargo features are additive. A parent selecting
+the default feature can restore the combined surface, so build and check
+the actual host graph separately before relying on the smaller profile.
+
+| Capability | Reader | Default integration |
+|---|---|---|
+| Data access | In-process cache owners, scoped handles, trusted S3 validators, native cancellation | Same plus PostgreSQL statement scopes, worker imports and private IPC |
+| Authority | Host grant, bound object hierarchy and per-open validation | Same checks plus adapter-specific admission |
+| Interruption | Native cancellation token | Native token or backend interruption probe on the calling thread |
+| Grant and resolution callbacks | Keep host authorization and the enrolled metadata resolver for [recorded S3 reads](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/published_reader/s3_run.rs) | Same recorded access contract |
+| Mutation | Omit table creation, commits, staged publication and object writes | Existing host mutation paths |
+| Verification | Strict lint, external assignment tests, compile-fail API checks and native Arrow smoke | Workspace checks, SQL and stock package gates |
+
+Retain the preceding dependency directions. No PostgreSQL fallback,
+listener, external service, new cache namespace or write grant is needed
+for the Reader build. The Cargo feature selects code. It provides no
+runtime privilege enforcement. Local spill and cache writes remain
+permitted. Keep host pins and deployment unchanged until C and D.
 
 | Shared definition or operation | Dependency direction |
 |---|---|
@@ -133,10 +217,10 @@ artifact, certify read-only access or qualify a host.
 | Initial metadata capacity | The metadata store defines the initial value. The FFI re-exports the existing name for the C setting. |
 | Deletion vector | Managed maintenance decides eligibility, disjointness and replacement. The scoped plan opens only an admitted Puffin task by ordinal and keeps credentials and storage handles private. |
 
-[Local evidence](fixtures/lake-io-switch/reader-boundary.md) includes a
-freshly compiled native attachment. Next isolate host interruption, IPC
-and mutation-only functions still in the shared modules. Replace the
-temporary root with an independently linted Reader target before C.
+[Reader profile evidence](fixtures/lake-io-switch/reader-profile.md)
+includes a native attachment built with host integration disabled.
+Host adoption still requires evidence for each built artifact,
+including grants, cancellation, retained batches and snapshot identity.
 
 ### Deployment experiments
 
@@ -192,3 +276,14 @@ requiring a catalog proxy. No host connects to another host's private IPC.
 * A named release still requires the [release ceremony](../RULES.md).
   Missing evidence holds the relevant switch. Keep the previous working
   route and do not promote a profile from an emulator result alone.
+
+## Superseded
+
+2026-12-14 · The temporary probe required replacing the crate root and cleaning artifacts with the same package identity. A separate Cargo feature selection gives the compiler a distinct build graph and permits direct linting.
+
+**2026-12-14 · Stage B increment.** [Compile the reader graph](reader-conformance.md#reader-dependency-check--2026-12-14)
+from the second extraction of the same workspace candidate. Keep the
+combined library and public paths compatible. The probe uses the same
+source files with a smaller crate root to detect imports from omitted
+modules. It covers one prerequisite for B. It cannot select a production
+artifact, certify read-only access or qualify a host.

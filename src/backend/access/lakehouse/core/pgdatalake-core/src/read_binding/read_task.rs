@@ -1,6 +1,8 @@
 //! Prepare projected data tasks from a selected snapshot and its read authority.
 
-use super::{BoundSnapshotPlan, ReadError, ScopedReadRoot, TaskOpenError};
+#[cfg(feature = "host-integration")]
+use super::ReadError;
+use super::{BoundSnapshotPlan, ScopedReadRoot, TaskOpenError};
 use crate::catalog::metadata::Schema;
 use crate::manifest::{DataContent, DataFile};
 use crate::parquet::{
@@ -11,7 +13,9 @@ use crate::read_parallel::{skip_file_head, FileOpenQueue};
 use crate::reuse::authority::ReadAuthority;
 use crate::row_file::RowFileReader;
 use crate::scan::{load_row_deletes_with_root, ScanPlan, ScanPredicate};
-use crate::storage::{ReadCancellation, ReadInterruptProbe, S3Options, StorageError, StorageIo};
+#[cfg(feature = "host-integration")]
+use crate::storage::ReadInterruptProbe;
+use crate::storage::{ReadCancellation, S3Options, StorageError, StorageIo};
 use std::collections::BTreeMap;
 
 struct TaskScope {
@@ -49,8 +53,10 @@ pub(crate) struct PreparedReadPlan {
     /// before any file is opened.
     skip_file_head: bool,
     // Local only. Never serialized for parallel workers.
+    #[cfg(feature = "host-integration")]
     static_data_grant: bool,
     // Capture the host's client at admission, before any asynchronous opens.
+    #[cfg(feature = "host-integration")]
     instance: Option<crate::reuse::ranges::Client>,
 }
 
@@ -62,6 +68,7 @@ pub(crate) struct PreparedReadPlan {
 /// (spec 02-iceberg-reader "Reopening parallel admission requires the
 /// leader's immutable task list").
 #[derive(serde::Serialize, serde::Deserialize)]
+#[cfg(feature = "host-integration")]
 pub(crate) struct PlanExport {
     plan: ScanPlan,
     schema: Schema,
@@ -88,6 +95,7 @@ pub(crate) struct PlanExport {
 
 #[derive(Clone, Copy, Default)]
 pub(crate) struct ReadTaskOptions<'a> {
+    #[cfg(feature = "host-integration")]
     pub(crate) interrupt: Option<ReadInterruptProbe>,
     pub(crate) cancellation: Option<&'a ReadCancellation>,
     pub(crate) coalescing: bool,
@@ -161,7 +169,10 @@ impl PreparedReadPlan {
             .as_ref()
             .is_none_or(|scope| !scope.absent.is_empty())
     }
+}
 
+#[cfg(feature = "host-integration")]
+impl PreparedReadPlan {
     /// `legacy`, under the storage authority the table was observed with.
     pub(crate) fn legacy_under(
         plan: ScanPlan,
@@ -340,7 +351,9 @@ impl PreparedReadPlan {
             skip_file_head: e.skip_file_head,
         })
     }
+}
 
+impl PreparedReadPlan {
     fn prepare(
         plan: ScanPlan,
         schema: Schema,
@@ -369,7 +382,9 @@ impl PreparedReadPlan {
             s3,
             predicate,
             deletes,
+            #[cfg(feature = "host-integration")]
             static_data_grant: false,
+            #[cfg(feature = "host-integration")]
             instance: None,
             authority,
             skip_file_head,
@@ -463,6 +478,7 @@ impl PreparedReadPlan {
             .eq_ignore_ascii_case(&self.plan.tasks[next].entry.data_file.file_format)
     }
 
+    #[cfg(feature = "host-integration")]
     pub(crate) fn is_scoped(&self) -> bool {
         self.scope.is_some()
     }
@@ -474,6 +490,7 @@ impl PreparedReadPlan {
     /// Require every logical field to be validated at file open before the
     /// host uses a narrowed descriptor. The caller has checked the cut's
     /// overlay state and matched its complete row descriptor to the pin.
+    #[cfg(feature = "host-integration")]
     pub(crate) fn enable_full_schema_projection(&mut self) -> bool {
         let Some(scope) = &mut self.scope else {
             return false;
@@ -490,6 +507,7 @@ impl PreparedReadPlan {
         true
     }
 
+    #[cfg(feature = "host-integration")]
     pub(crate) fn manifest_count_safe(&self) -> bool {
         self.plan.delete_tasks.is_empty()
             && self
@@ -498,6 +516,7 @@ impl PreparedReadPlan {
                 .is_none_or(|scope| scope.field_mode == ScopedFieldMode::Stable)
     }
 
+    #[cfg(feature = "host-integration")]
     pub(crate) fn v3_position_is_live(&self, task_index: u64, position: u64) -> bool {
         let Some(task) = usize::try_from(task_index)
             .ok()
@@ -512,6 +531,7 @@ impl PreparedReadPlan {
                 .v3_position_is_live(&file.file_path, task.sequence_number, position)
     }
 
+    #[cfg(feature = "host-integration")]
     pub(crate) fn open_task(
         &self,
         task_index: u64,
@@ -609,29 +629,34 @@ impl PreparedReadPlan {
                     }
                 }
                 let (mut io, key) = open(index)?;
-                if let Some(data) = scope.and_then(|s| s.recorded_cache.as_ref()) {
-                    crate::reuse::ranges::bind_embedded(
-                        &mut io,
-                        &self.s3,
-                        &key,
-                        (
+                match scope.and_then(|s| s.recorded_cache.as_ref()) {
+                    Some(data) => {
+                        crate::reuse::ranges::bind_embedded(
+                            &mut io,
+                            &self.s3,
+                            &key,
+                            (
+                                self.plan.table_uuid,
+                                self.plan.snapshot_id,
+                                self.plan.schema_id,
+                            ),
+                            data,
+                            &file.file_path,
+                        )?;
+                    }
+                    #[cfg(feature = "host-integration")]
+                    None if self.static_data_grant && self.authority.owns_statement_handle(&io) => {
+                        crate::reuse::ranges::bind(
+                            &mut io,
+                            &self.s3,
+                            &key,
                             self.plan.table_uuid,
                             self.plan.snapshot_id,
                             self.plan.schema_id,
-                        ),
-                        data,
-                        &file.file_path,
-                    )?;
-                } else if self.static_data_grant && self.authority.owns_statement_handle(&io) {
-                    crate::reuse::ranges::bind(
-                        &mut io,
-                        &self.s3,
-                        &key,
-                        self.plan.table_uuid,
-                        self.plan.snapshot_id,
-                        self.plan.schema_id,
-                        self.instance.clone(),
-                    )?;
+                            self.instance.clone(),
+                        )?;
+                    }
+                    None => {}
                 }
                 Ok(ParquetRows::open_with_field_ids(
                     &io, &key, projection, deletes, predicate, fields, columns,
@@ -774,7 +799,10 @@ fn materialize_default(
 fn interrupt_io(io: StorageIo, options: ReadTaskOptions<'_>) -> StorageIo {
     match options.cancellation {
         Some(token) => io.with_cancellation(token.clone()),
+        #[cfg(feature = "host-integration")]
         None => io.with_read_interrupt(options.interrupt),
+        #[cfg(not(feature = "host-integration"))]
+        None => io,
     }
 }
 
@@ -803,7 +831,7 @@ fn configure_io(mut io: StorageIo, options: ReadTaskOptions<'_>) -> StorageIo {
     io
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "host-integration"))]
 mod v3_position_tests {
     use super::*;
     use crate::scan::ScanPlan;

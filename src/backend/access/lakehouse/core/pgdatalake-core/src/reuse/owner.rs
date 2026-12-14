@@ -48,6 +48,7 @@ impl ReaderCache {
     }
 
     // Compatibility for the original owner protocol, which returns only the payload.
+    #[cfg(any(test, feature = "host-integration"))]
     pub(super) fn lookup(
         &self,
         id: &Id,

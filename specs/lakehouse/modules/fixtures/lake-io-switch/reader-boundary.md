@@ -1,5 +1,10 @@
 # Reader dependency controls · 2026-12-14
 
+**Historical probe at `b9a65bc21f1` (#335).** Use that checkout and its
+guide only when reproducing this older experiment. The build command
+below selects the combined default on newer sources. For current builds
+follow the [Reader profile fixture](reader-profile.md).
+
 Local Linux fixture, development profile, Rust 1.100.0 and PyArrow 20.
 This is a source boundary check for [06e](../../06e-lake-io-transition.md#in-tree-dependency-check).
 No wheel, PG switch or published Reader artifact is implied.

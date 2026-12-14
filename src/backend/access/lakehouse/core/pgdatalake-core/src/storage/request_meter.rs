@@ -57,6 +57,7 @@ thread_local! {
     static ACTIVE_CAPTURE: RefCell<Option<S3RequestMeter>> = const { RefCell::new(None) };
 }
 
+#[cfg(feature = "host-integration")]
 pub(crate) fn begin_request_capture() -> bool {
     ACTIVE_CAPTURE.with_borrow_mut(|current| {
         if current.is_some() {
@@ -67,6 +68,7 @@ pub(crate) fn begin_request_capture() -> bool {
     })
 }
 
+#[cfg(feature = "host-integration")]
 pub(crate) fn end_request_capture() -> Option<S3RequestMetrics> {
     ACTIVE_CAPTURE
         .with_borrow_mut(Option::take)

@@ -52,6 +52,11 @@ They cannot grant cache hits. Writer admission, file production, append,
 conditional catalog commit and recovery each need independent gates under 05b,
 05d and 07. Never infer any of them from a successful scan.
 
+**2026-12-14 · [Anvai Lake I/O](06e-lake-io-transition.md#component-and-format-boundaries).**
+List Reader and Writer separately under Anvai Lake I/O. Qualify by file
+role, encoding, table protocol or direct input and operation. A shared
+project version alone cannot establish a supported combination.
+
 ### Transition gates · 2026-12-14
 
 [06e](06e-lake-io-transition.md) orders the in-tree split, paired host

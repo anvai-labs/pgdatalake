@@ -30,7 +30,9 @@ mod coalescing;
 mod group_ranges;
 mod membership;
 mod row_positions;
-pub(crate) use group_ranges::{GroupReadPolicy, GROUP_PREFETCH_OFF};
+pub(crate) use group_ranges::GroupReadPolicy;
+#[cfg(any(test, feature = "host-integration"))]
+pub(crate) use group_ranges::GROUP_PREFETCH_OFF;
 
 // A stream fetches one window at a time. It never speculates past the
 // projected column chunk. Exact page-body reads reuse any overlapping bytes
@@ -1682,6 +1684,7 @@ impl LoadedDeletes {
     }
 
     /// This proof is available only for a scoped v3 plan containing DVs alone.
+    #[cfg(feature = "host-integration")]
     pub(crate) fn v3_position_is_live(
         &self,
         file_path: &str,
@@ -2667,6 +2670,7 @@ impl ParquetRows {
     /// Ordinary SQL interprets embedded Arrow type hints. Rewriting from
     /// physical IDs is safe only if the same footer yields the same SQL
     /// column names and types. Field metadata alone need not be identical.
+    #[cfg(feature = "host-integration")]
     pub(crate) fn open_for_rewrite(
         io: &StorageIo,
         key: &str,
@@ -3369,6 +3373,7 @@ impl ParquetRows {
     }
 
     /// Release input and decoded buffers when the host has terminated its cursor.
+    #[cfg(feature = "host-integration")]
     pub(crate) fn discard_batches(&mut self) {
         self.current = None;
         if !matches!(self.batches, BatchSource::Failed(_)) {
@@ -3905,6 +3910,7 @@ impl ParquetRows {
 
     /// A validated replacement writes directly to Arrow. PostgreSQL's
     /// bytea text rendering belongs only to the SQL reader.
+    #[cfg(feature = "host-integration")]
     pub(crate) fn rewrite_value(&self, col_idx: usize) -> Result<CellValue, StorageError> {
         use arrow::array::{Array as _, BinaryArray};
         let column = self
@@ -7740,6 +7746,7 @@ mod pos_delete_applicability_tests {
     }
 
     #[test]
+    #[cfg(feature = "host-integration")]
     fn cancelled_parquet_reads_remain_terminal() {
         use std::cell::RefCell;
         use std::sync::atomic::{AtomicBool, Ordering};

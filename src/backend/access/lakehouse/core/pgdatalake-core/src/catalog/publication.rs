@@ -3,6 +3,7 @@
 use std::collections::HashMap;
 
 use super::commit::{RefKind, TableRequirement, TableUpdate};
+pub(crate) use super::digest::{hex_digest, sha256};
 use super::metadata::{Snapshot, TableMetadata};
 use super::rest::{RestCatalog, RestError};
 
@@ -16,23 +17,6 @@ pub(crate) const REWRITE_KEY: &str = "pgdatalake.rewrite-id";
 
 // lakehouse.authorize_publication_send persists the exact request.
 pub(super) const MAX_STAGED_REQUEST_BYTES: usize = 64 * 1024;
-
-pub(crate) fn hex_digest(digest: [u8; 32]) -> String {
-    const HEX: &[u8] = b"0123456789abcdef";
-    let mut encoded = String::with_capacity(64);
-    for byte in digest {
-        encoded.push(char::from(HEX[usize::from(byte >> 4)]));
-        encoded.push(char::from(HEX[usize::from(byte & 15)]));
-    }
-    encoded
-}
-
-pub(crate) fn sha256(bytes: &[u8]) -> [u8; 32] {
-    let digest = ring::digest::digest(&ring::digest::SHA256, bytes);
-    let mut result = [0; 32];
-    result.copy_from_slice(digest.as_ref());
-    result
-}
 
 pub(crate) fn scoped_manifest_location(root: &str, manifest: &str) -> bool {
     scoped_object_location(root, manifest, "/metadata/")

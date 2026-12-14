@@ -7,18 +7,20 @@
 //! today's behavior, and each file here arrives with the slice that needs it.
 
 pub(crate) mod authority;
+pub(crate) mod identity;
 pub(crate) mod inventory;
 pub(crate) mod meter;
+#[cfg(feature = "host-integration")]
 pub(crate) mod scope;
 pub(crate) mod store;
-#[cfg(test)]
+#[cfg(all(test, feature = "host-integration"))]
 mod store_tests;
-#[cfg(test)]
+#[cfg(all(test, feature = "host-integration"))]
 pub(crate) mod test_origin;
-#[cfg(test)]
+#[cfg(all(test, feature = "host-integration"))]
 mod tests;
 pub(crate) mod validate;
-#[cfg(test)]
+#[cfg(all(test, feature = "host-integration"))]
 mod validate_tests;
 
 pub(crate) mod ranges;

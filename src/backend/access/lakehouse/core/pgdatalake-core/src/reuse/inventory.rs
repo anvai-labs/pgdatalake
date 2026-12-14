@@ -5,7 +5,7 @@
 use crate::manifest::ManifestListEntry;
 use crate::scan::ScanPlan;
 use crate::storage::{ObjectMetadata, StorageError, StorageIo};
-use crate::{catalog::publication::sha256, ValidationProbe};
+use crate::{catalog::digest::sha256, ValidationProbe};
 use ring::digest::{Context, SHA256};
 use std::{
     cell::OnceCell,
@@ -518,6 +518,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "host-integration")]
     fn cancelling_held_parallel_probes_releases_the_meter_and_candidate() {
         use crate::reuse::test_origin::{object_path, table_objects_with, LIST};
         use crate::storage::{Location, ReadCancellation, S3Options, S3RequestMeter};

@@ -6,6 +6,8 @@
 //! - no panics unwind across the boundary — every entry point runs inside
 //!   `catch_unwind` and failures return NULL + a message in the caller buffer.
 
+// Keep the host gate on this module so cbindgen emits one unconditional host header.
+#![cfg(feature = "host-integration")]
 // Only module allowed to relax the crate-level `deny(unsafe_code)`: the
 // `#[no_mangle]` export below is an unsafe attribute.
 #![allow(unsafe_code)]

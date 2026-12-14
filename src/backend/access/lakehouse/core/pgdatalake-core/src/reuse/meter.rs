@@ -43,6 +43,7 @@ impl RequestCounters {
         }
     }
 
+    #[cfg(feature = "host-integration")]
     fn since(self, reset_at: Self) -> Self {
         Self {
             config: self.config.saturating_sub(reset_at.config),
@@ -55,6 +56,7 @@ impl RequestCounters {
 #[derive(Default)]
 struct Ledger {
     total: RequestCounters,
+    #[cfg(feature = "host-integration")]
     reset_at: RequestCounters,
 }
 
@@ -63,10 +65,12 @@ impl Ledger {
         self.total.add(call);
     }
 
+    #[cfg(feature = "host-integration")]
     fn snapshot(&self) -> RequestCounters {
         self.total.since(self.reset_at)
     }
 
+    #[cfg(feature = "host-integration")]
     fn reset(&mut self) {
         self.reset_at = self.total;
     }
@@ -98,11 +102,13 @@ pub(crate) fn record(call: CatalogCall) {
 }
 
 /// Reader requests since the last diagnostic reset.
+#[cfg(feature = "host-integration")]
 pub fn snapshot() -> RequestCounters {
     ledger().snapshot()
 }
 
 /// Move the diagnostic reset baseline to the current totals.
+#[cfg(feature = "host-integration")]
 pub fn reset() {
     ledger().reset();
 }
@@ -126,7 +132,7 @@ pub(crate) fn end_capture() -> RequestCounters {
     })
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "host-integration"))]
 mod tests {
     use super::{CatalogCall, Ledger, RequestCounters};
 

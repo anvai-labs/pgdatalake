@@ -1,7 +1,7 @@
 //! Module 01d wire identities for published reads. A host supplies the trusted
 //! assignment and obtains a new grant before opening any selected input.
 
-use super::publication::{hex_digest, sha256};
+use super::digest::{hex_digest, sha256};
 use serde::de::{self, DeserializeOwned, MapAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::{collections::BTreeMap, fmt, marker::PhantomData};

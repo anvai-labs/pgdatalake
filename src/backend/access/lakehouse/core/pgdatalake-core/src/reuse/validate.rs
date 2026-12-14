@@ -47,6 +47,7 @@ pub(crate) fn read(io: &StorageIo, key: &str) -> Result<Vec<u8>, StorageError> {
 /// included: inside one statement the handle may serve what it fetched or
 /// validated earlier in that statement, a statement observing one snapshot
 /// (spec 23 §4).
+#[cfg(feature = "host-integration")]
 pub(crate) fn read_pointer_target(io: &StorageIo, key: &str) -> Result<Vec<u8>, StorageError> {
     match io
         .reuse_authority()
