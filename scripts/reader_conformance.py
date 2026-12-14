@@ -34,6 +34,7 @@ INPUTS = {
             "embedded_reader_fixture.py", "embedded-reader-physical-check.py",
             "EmbeddedReaderApacheCheck.java", "local-run-arrow-check.py",
             "embedded-package-check.py", "glue-emulator-read-check.py",
+            "validation_origin.py",
         )),
     ),
     "workspace": (*COMMON, f"{LAKE}/core"),

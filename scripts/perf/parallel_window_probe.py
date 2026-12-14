@@ -177,7 +177,8 @@ def probe(db, directory, capacity, validated, split_bucket=False, control=None, 
         cur.execute("SELECT lakehouse.version()")
         cur.execute("SET lakehouse.stats_source = recorded")
         cur.execute("SELECT name, setting, unit FROM pg_settings WHERE name LIKE 'lakehouse.%' "
-                    "AND (name LIKE '%cache%' OR name LIKE '%reuse%' OR name LIKE '%skip_file_head') "
+                    "AND (name LIKE '%cache%' OR name LIKE '%reuse%' OR name LIKE '%skip_file_head' "
+                    "OR name = 'lakehouse.range_validation_prefix') "
                     "ORDER BY name")
         print(json.dumps(dict(settings=cur.fetchall(), data_bytes=sum(
             len(body) for path, body in objects.items() if path.endswith('.parquet')))))

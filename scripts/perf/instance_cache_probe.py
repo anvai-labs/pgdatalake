@@ -216,16 +216,16 @@ def control(cur, traffic, size, files, denied, objects, route, preconditions):
     # no single isolated reference transfer.
     cold_bytes = {}
 
-    def record(step, warm, parallel, delta, server=None):
+    def record(step, warm, parallel, delta, server=None, probe_bytes=1):
         data = [(path,n) for path, part, n in traffic if part and path.endswith(".parquet")]
-        probes = sum(n == 1 for _, n in data)
+        probes = sum(n == probe_bytes for _, n in data)
         total = sum(n for _, n in data)
         print(json.dumps(dict(step=step, ranges=len(data), probes=probes, data_bytes=total, delivery=delta)), flush=True)
         assert len(set(p for p, _ in data)) == files
         served = delta["memory_bytes"] + delta["disk_bytes"]
         # Even a cold scan can serve overlapping requests from earlier
         # reads in that same scan. Count logical delivery on both sides.
-        demand = total - probes + served + delta["handle_bytes"]
+        demand = total - probes * probe_bytes + served + delta["handle_bytes"]
         assert delta["validation_probes"] == delta["validated_objects"] == probes, (step, delta)
         if server is not None:
             assert (server["range_gets"], server["range_bytes"]) == (len(data), total), server
@@ -233,7 +233,7 @@ def control(cur, traffic, size, files, denied, objects, route, preconditions):
             if "--pressure-no-disk" in sys.argv:
                 assert total > files and delta["disk_bytes"] == 0
             else:
-                assert len(data) == probes == total == files and served > 0
+                assert len(data) == probes == files and total == files * probe_bytes and served > 0
             if parallel in cold_bytes:
                 assert demand == cold_bytes[parallel], (step, delta, total)
         else:
@@ -241,7 +241,7 @@ def control(cur, traffic, size, files, denied, objects, route, preconditions):
             cold_bytes[parallel] = demand
         return data[0][0], delta
 
-    def run(cursor, step, table="events", warm=True, parallel=False):
+    def run(cursor, step, table="events", warm=True, parallel=False, probe_bytes=1):
         before = delivery(cursor, True)
         traffic.clear()
         if parallel:
@@ -257,7 +257,7 @@ def control(cur, traffic, size, files, denied, objects, route, preconditions):
             cursor.execute("DROP TABLE answer")
         after = delivery(cursor, True)
         delta = {k: after[k] - before[k] for k in after if k != "version"}
-        return record(step, warm, parallel, delta)
+        return record(step, warm, parallel, delta, probe_bytes=probe_bytes)
 
     if "--no-owner" in sys.argv:
         cur.execute("SET max_parallel_workers_per_gather=0")
@@ -285,6 +285,15 @@ def control(cur, traffic, size, files, denied, objects, route, preconditions):
     else:
         path, _ = run(cur, "workers_fill", warm=False, parallel=True)
     run(cur, "new_workers", parallel=True)
+    if "--pressure-no-disk" not in sys.argv:
+        # On this fixture every file exceeds 2 KiB. Forwarding the policy
+        # to workers changes validation bytes only, never logical demand.
+        cur.execute("SHOW lakehouse.range_validation_prefix")
+        assert cur.fetchone() == ("off",)
+        cur.execute("BEGIN; SET LOCAL lakehouse.range_validation_prefix=on")
+        run(cur, "worker_prefix", parallel=True, probe_bytes=2048)
+        cur.execute("ROLLBACK")
+        run(cur, "worker_prefix_rollback", parallel=True)
     with closing(psycopg2.connect(dbname=db)) as other:
         other.autocommit = True
         with other.cursor() as second:
@@ -301,18 +310,30 @@ def control(cur, traffic, size, files, denied, objects, route, preconditions):
                 second.execute("SELECT lakehouse.request_stats()->'delivery_v1'")
                 assert all(v == 0 for k, v in second.fetchone()[0].items() if k != "version")
                 assert delivery(second, False) == before_reset
-                run(second, "managed_from_fdw", "managed")
+                _, usual = run(second, "managed_from_fdw", "managed")
+                if "--pressure-no-disk" not in sys.argv:
+                    second.execute("SET lakehouse.range_validation_prefix=on")
+                    _, prefix = run(second, "managed_prefix", "managed", probe_bytes=2048)
+                    second.execute("RESET lakehouse.range_validation_prefix")
+                    # Both serial scans transferred only validation bytes.
+                    # There is no serial cold reference until session_bypass.
+                    delivered = ("memory_bytes", "disk_bytes", "handle_bytes")
+                    assert sum(usual[k] for k in delivered) == sum(prefix[k] for k in delivered), (usual, prefix)
                 # Exercise the real sweep adapter, including a fresh connection.
                 from tpcds_sweep import Arm
-                arm = Arm("probe|lakehouse.stats_source=recorded|max_parallel_workers_per_gather=0")
+                enabled = "--pressure-no-disk" not in sys.argv
+                arm = Arm("probe|lakehouse.stats_source=recorded|max_parallel_workers_per_gather=0"
+                          + ("|lakehouse.range_validation_prefix=on" if enabled else ""))
                 try:
                     arm.open(f"dbname={db}")
+                    expected_setting = "on" if enabled else "off"
+                    assert arm.settings["lakehouse.range_validation_prefix"][0] == expected_setting
                     arm.reset()
                     traffic.clear()
                     arm.cur.execute(QUERY + "events")
                     assert tuple(map(int, arm.cur.fetchone())) == expected
                     _, server, _, delta = arm.ledgers()
-                    record("sweep", True, False, delta, server)
+                    record("sweep", True, False, delta, server, probe_bytes=2048 if enabled else 1)
                 finally:
                     arm.close()
             denied.add(path)

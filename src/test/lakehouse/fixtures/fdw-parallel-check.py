@@ -16,18 +16,13 @@ own.  Observable contract:
 
 Run with PG* and psql pointing to a disposable fork cluster.
 """
-import hashlib
 import json
 import os
-import re
 import subprocess
 import sys
-from contextlib import contextmanager
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from importlib import import_module
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from threading import Thread
 from uuid import uuid4
 
 sys.path.insert(0, os.path.dirname(__file__))
@@ -37,6 +32,7 @@ sys.path.insert(0, os.path.dirname(__file__))
 # catalog requests and, on a backend's first look, a walk to a statement.
 # The default source itself is pinned once, through `sql_default`.
 from publication_fixture import PSQL, sql as sql_default, sql_recorded as sql  # noqa: E402
+from validation_origin import revocable_origins  # noqa: E402
 
 analyze = import_module("managed-analyze-check")
 
@@ -49,74 +45,6 @@ PARALLEL4 = ("SET max_parallel_workers_per_gather = 4; SET lakehouse.scan_parall
              "SET min_parallel_table_scan_size = 0; "
              "SET min_parallel_index_scan_size = 0; ")
 SERIAL = "SET max_parallel_workers_per_gather = 0; "
-
-
-@contextmanager
-def revocable_origins(objects, *, traffic=None, preconditions=None):
-    """Fake catalog + object store whose paths can be dynamically denied (403)
-    to exercise #100 per-handle authorization under parallel fan-out."""
-    calls = []
-    denied = set()
-
-    class Origin(BaseHTTPRequestHandler):
-        def respond(self):
-            calls.append((self.command, self.path))
-            if self.command in {"POST", "PUT", "DELETE"}:
-                self.send_error(405)
-                return
-            if self.path in denied or any(self.path.endswith(s) for s in denied):
-                self.send_error(403)
-                return
-            if self.path not in objects:
-                self.send_error(404)
-                return
-            data = objects[self.path]
-            if data is None:  # Inject a malformed-request response for one object.
-                self.send_error(400)
-                return
-            size = len(data)
-            byte_range = self.headers.get("Range")
-            tag = ('"' + hashlib.md5(data, usedforsecurity=False).hexdigest() + '"'
-                   if traffic is not None else '"fixture"')
-            if self.headers.get("If-Match", tag) != tag:
-                if preconditions is not None:
-                    preconditions.append((self.path, byte_range))
-                self.send_error(412)
-                return
-            if byte_range:
-                match = re.fullmatch(r"bytes=(\d+)-(\d*)", byte_range)
-                if not match or int(match[1]) >= size:
-                    self.send_error(416)
-                    return
-                start = int(match[1])
-                end = min(int(match[2]) + 1, size) if match[2] else size
-                self.send_response(206)
-                self.send_header("Content-Range", f"bytes {start}-{end - 1}/{size}")
-                data = data[start:end]
-            else:
-                self.send_response(200)
-            if traffic is not None:
-                traffic.append((self.path, bool(byte_range), len(data)))
-            self.send_header("ETag", tag)
-            self.send_header("Last-Modified", "Wed, 01 Jan 2025 00:00:00 GMT")
-            self.send_header("Content-Length", str(len(data)))
-            self.end_headers()
-            if self.command == "GET":
-                self.wfile.write(data)
-
-        do_GET = do_HEAD = do_POST = do_PUT = do_DELETE = respond
-
-        def log_message(self, *_args):
-            pass
-
-    with ThreadingHTTPServer(("127.0.0.1", 0), Origin) as server:
-        worker = Thread(target=server.serve_forever)
-        worker.start()
-        try:
-            yield f"http://127.0.0.1:{server.server_port}", calls, denied
-        finally:
-            server.shutdown()
-            worker.join()
 
 
 def gather_is_inner(plan, outer_rel, inner_rel):

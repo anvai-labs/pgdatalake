@@ -3291,6 +3291,12 @@ pub extern "C" fn pg_datalake_instance_stop() {
     crate::reuse::ranges::instance::local::stop();
 }
 
+/// Data-object probes only. An existing lease retains its original policy.
+#[no_mangle]
+pub extern "C" fn pg_datalake_core_data_cache_prefix_probe(enabled: bool) {
+    crate::reuse::ranges::set_validation_probe(crate::ValidationProbe::from_prefix(enabled));
+}
+
 /// PostgreSQL backend budget for validated Parquet ranges. Zero purges.
 #[no_mangle]
 pub extern "C" fn pg_datalake_core_data_cache_set_kb(kb: i32) {
@@ -3425,7 +3431,7 @@ pub struct PgDatalakeRequestStats {
     /// transaction holds open; anything else is a scope that outlived its
     /// statement.
     pub read_scopes: u64,
-    /// One-byte probes for retained metadata and Parquet data
+    /// Validation requests for retained metadata and Parquet data
     /// (spec 23 §6), counted when each is sent, whatever comes back.
     pub validate_gets: u64,
     /// Matching 206 responses in automatic mode or 304 in validate mode.

@@ -1,6 +1,6 @@
 //! Host-neutral ownership and policy. Neither a session nor a cache entry
 //! carries authority to serve bytes to the next open.
-use super::{cold, locked, Id, Index, Pool, Tier};
+use super::{cold, locked, Id, Index, Pool, Tier, ValidationProbe};
 use std::sync::Arc;
 
 /// One budget per host. Clone this handle into independent reader threads.
@@ -14,8 +14,16 @@ impl ReaderCache {
     /// Byte ceilings. Disk storage is lazy and requires a supported volume.
     #[must_use]
     pub fn new(memory: u64, disk: u64) -> Self {
+        Self::new_with_probe(memory, disk, ValidationProbe::default())
+    }
+
+    /// Select the conditional verification range for this owner's data leases.
+    /// It does not change metadata validation, range admission or retention.
+    #[must_use]
+    pub fn new_with_probe(memory: u64, disk: u64, probe: ValidationProbe) -> Self {
         let index = Index {
             capacity: memory,
+            probe,
             ..Index::default()
         };
         cold(&index.disk).resize(disk);

@@ -5,6 +5,7 @@ use crate::storage::Location;
 const KEY: &str = "table/data/a1.parquet";
 
 fn source() -> Origin {
+    set_validation_probe(ValidationProbe::OneByte);
     set_capacity(0);
     set_disk_capacity(0);
     set_capacity(64 * 1024);
@@ -37,6 +38,93 @@ fn open(origin: &Origin, key: &str, snapshot: i64) -> StorageIo {
     )
     .unwrap();
     io
+}
+
+#[test]
+fn probe_is_bound_on_open_bounded_and_never_used_as_data() {
+    for (file_len, end) in [(64, 0), (2048, 0), (2049, 2047), (8192, 2047)] {
+        let origin = source();
+        origin.replace(DATA, vec![3; file_len]);
+        let demand = (file_len - 16) as u64;
+        let expected = open(&origin, "a", 42).get_range(KEY, demand, 16).unwrap();
+        assert_eq!(
+            origin.since(0)[0].byte_range,
+            Some((demand, Some(demand + 15)))
+        );
+        let ordinary = open(&origin, "a", 42);
+        set_validation_probe(ValidationProbe::Prefix2KiB);
+        let wide = open(&origin, "a", 42);
+        set_validation_probe(ValidationProbe::OneByte);
+        let mark = origin.mark();
+        for handle in [&ordinary, &wide] {
+            assert_eq!(handle.get_range(KEY, demand, 16).unwrap(), expected);
+            assert_eq!(handle.get_range(KEY, demand, 8).unwrap(), expected[..8]);
+        }
+        let requests = origin.since(mark);
+        assert_eq!(requests.len(), 2);
+        assert_eq!(requests[0].byte_range, Some((0, Some(0))));
+        assert_eq!(requests[1].byte_range, Some((0, Some(end))));
+        assert!(requests
+            .iter()
+            .all(|r| r.status == 206 && r.if_match.is_some()));
+        // The bytes fetched to validate the handle cannot satisfy a new miss.
+        let mark = origin.mark();
+        assert_eq!(wide.get_range(KEY, 0, 8).unwrap(), vec![3; 8]);
+        let miss = origin.since(mark);
+        assert_eq!(miss.len(), 1);
+        assert_eq!(miss[0].byte_range, Some((0, Some(7))));
+        assert_eq!(miss[0].if_match, requests[1].if_match);
+    }
+}
+
+#[test]
+fn prefix_requires_exact_body_range_generation_and_access() {
+    for answer in [
+        Answer::FullBody,
+        Answer::Partial("bytes 1-2048/4096", vec![1; 2048]),
+        Answer::Partial("bytes 0-2047/4096", vec![1; 2047]),
+        Answer::Partial("bytes 0-2047/4096", vec![1; 2049]),
+        Answer::Partial("bytes 0-2047/4097", vec![1; 2048]),
+        Answer::Tag(Some("\"00000000000000000000000000000000\"")),
+        Answer::Tag(None),
+        Answer::Status(403),
+        Answer::Status(412),
+    ] {
+        let origin = source();
+        origin.replace(DATA, vec![1; 4096]);
+        set_validation_probe(ValidationProbe::Prefix2KiB);
+        open(&origin, "a", 42).get_range(KEY, 8, 12).unwrap();
+        let mark = origin.mark();
+        origin.script(DATA, answer.clone());
+        assert!(
+            open(&origin, "a", 42).get_range(KEY, 8, 12).is_err(),
+            "{answer:?}"
+        );
+        let requests = origin.since(mark);
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].byte_range, Some((0, Some(2047))));
+        assert!(requests[0].if_match.is_some());
+    }
+}
+
+#[test]
+fn retry_before_success_is_distinct_from_resuming_a_validation_body() {
+    let origin = source();
+    origin.replace(DATA, vec![3; 4096]);
+    set_validation_probe(ValidationProbe::Prefix2KiB);
+    open(&origin, "a", 42).get_range(KEY, 32, 16).unwrap();
+    let mark = origin.mark();
+    origin.script(DATA, Answer::Status(503));
+    let warm = open(&origin, "a", 42);
+    assert_eq!(warm.get_range(KEY, 32, 16).unwrap(), vec![3; 16]);
+    let requests = origin.since(mark);
+    assert_eq!(requests.len(), 2);
+    assert_eq!((requests[0].status, requests[1].status), (503, 206));
+    assert!(requests
+        .iter()
+        .all(|r| r.byte_range == Some((0, Some(2047)))));
+    assert!(requests[0].if_match.is_some());
+    assert_eq!(requests[0].if_match, requests[1].if_match);
 }
 
 #[test]
@@ -286,6 +374,7 @@ fn shared_owner_promotes_only_complete_verified_ranges() {
 #[test]
 fn embedded_threads_share_data_but_each_open_checks_provider_access() {
     let origin = source();
+    origin.replace(DATA, vec![9; 4096]);
     let cache = ReaderCache::new(65536, 0);
     let s3 = S3Options {
         endpoint: Some(origin.endpoint.clone()),
@@ -324,6 +413,25 @@ fn embedded_threads_share_data_but_each_open_checks_provider_access() {
     let repeat = origin.since(mark);
     assert_eq!(repeat.len(), 1);
     assert!(repeat[0].if_match.is_some());
+    assert_eq!(repeat[0].byte_range, Some((0, Some(0))));
+    let prefix = ReaderCache::new_with_probe(65536, 0, ValidationProbe::Prefix2KiB);
+    let mark = origin.mark();
+    assert_eq!(read(&prefix, &[0; 32]), bytes);
+    assert!(origin.since(mark)[0].if_match.is_none());
+    let mark = origin.mark();
+    let worker = prefix.clone();
+    assert_eq!(
+        std::thread::scope(|threads| threads.spawn(|| read(&worker, &[0; 32])).join().unwrap()),
+        bytes
+    );
+    let requests = origin.since(mark);
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].byte_range, Some((0, Some(2047))));
+    assert!(requests[0].if_match.is_some());
+    // An independent owner on this thread still uses the default.
+    let mark = origin.mark();
+    assert_eq!(read(&cache, &[0; 32]), bytes);
+    assert_eq!(origin.since(mark)[0].byte_range, Some((0, Some(0))));
     let mark = origin.mark();
     assert_eq!(read(&cache, &[1; 32]), bytes);
     assert!(origin.since(mark)[0].if_match.is_none());

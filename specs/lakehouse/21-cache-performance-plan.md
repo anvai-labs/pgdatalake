@@ -1696,6 +1696,13 @@ demand. Use the SF10 measurements in §3 for the qualified workload.
 
 ## Superseded
 
+2026-12-13. The original automatic data policy fixed every validation at
+one byte. Small conditional replies on one measured transport incurred
+substantial latency. [Module 21a](modules/21a-instance-ranges.md#choosing-the-validation-range)
+permits an explicit 2 KiB proof for larger Parquet objects. Keep one byte
+as the default and for metadata. All eligibility and integrity checks
+remain in force.
+
 The earlier §15 forecast used a tenfold reduction from adjacent-chunk
 coalescing for the request-heavy suite. The pinned SF1 q9 census and
 large-group first-pull controls in §5.2.4 disqualify that forecast for
@@ -1787,7 +1794,7 @@ PostgreSQL host. A default cannot presume a particular deployment's
 conditional-304 semantics. Automatic reuse instead requires actual body
 access on every new handle. For unbound S3 with a strong, quoted S3-style
 validator (32 hex digits, optional multipart count), check one byte by
-GET and compare the returned validator and full length. For immutable data
+GET by default and compare the returned validator and full length. For immutable data
 pin that GET and later misses with If-Match. For a metadata change, fetch
 the complete current object. No usable validator means ordinary reads.
 A failed authorization never returns retained bytes. Manual metadata

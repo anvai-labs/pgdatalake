@@ -45,8 +45,8 @@ a static, unbound plan. Reconstruct a worker-local handle with its own
 mapping before permitting a lease. Missing evidence takes the ordinary
 read path. Keep bound, catalog-vended, different-bucket, delete, and local
 reads outside this change. A cache candidate never grants access. Require
-the same one-byte response against the strong validator and exact length
-as in §6.5 before lookup. Denial fails the read. Pin all later misses even
+the same signed conditional response against the strong validator and exact
+length as in §6.5 before lookup. Denial fails the read. Pin all later misses even
 when the owner disappears. Every lookup includes the validated generation.
 Treat unavailable storage or transport as a miss. A client cannot purge
 another client's entries or adjust instance capacity.
@@ -140,6 +140,92 @@ generation information. The host retains authorization and expiry checks.
   repository's dependency pin. No Python process shares a PostgreSQL
   socket. Reuse across independent embedded processes needs another
   authorized host adapter.
+
+## Choosing the validation range
+
+Use one byte by default. A host that measures a penalty for very small
+responses can request a 2 KiB prefix on an already eligible data object
+larger than 2 KiB. Smaller files and exactly 2 KiB files retain the one-byte
+request. Keep the same signed GET with `If-Match`, complete-body check,
+exact returned range, expected total length and strong validator. Discard
+the probe body. It never supplies query data, a cache fill or authority
+for a different handle. Reject incorrect responses and denied reads.
+The cold path still fetches only the requested range.
+
+Require a single complete 206 for the wider proof. The S3 SDK can resume
+ordinary range reads after an interrupted body, exposing only the first
+response's metadata. A resumed tail cannot establish this proof. Reject
+the attempted continuation at the HTTP connector before sending the
+second GET. A transient failure such as a 503 before the first 206 can
+still retry the original request. Preserve ordinary payload retries.
+
+| Host | Explicit selection |
+| --- | --- |
+| PostgreSQL FDW or eligible managed read | An administrator sets `lakehouse.range_validation_prefix = on`. Workers receive the same setting. |
+| Rust or the ProximaDB operator | Construct one `ReaderCache::new_with_probe(memory, disk, ValidationProbe::Prefix2KiB)` per authorized domain. |
+| Python Glue reader | Pass `range_validation_prefix=True` when constructing `ReaderCache`. |
+
+Bind the choice when a file lease is created. A reset affects new leases.
+It never releases a generation pin or changes a paused scan's retained
+authority. Owner identity, eviction, disk promotion and per-batch grant
+checks remain independent of the request length. The instance owner
+never chooses a wider range on a client's behalf. Keep the metadata
+validator and the proposed scoped PostgreSQL protocol unchanged.
+
+### Measurement and decision
+
+A signed Garage diagnostic over a local SSH forward on 2026-12-13 used
+48 distinct SF100 Parquet objects, one successful conditional GET for
+each of 12 sizes per object and balanced request positions. Each 206
+matched the pinned size, ETag and corresponding prefix of the longest
+response. No retries. These are end-to-end client observations on that
+connection, with no claim about direct cloud latency.
+
+The [576 observations](fixtures/instance-cache/validation-range.csv)
+record elapsed microseconds through body consumption, in dispatch order.
+Each sample represents a different file. Each size occurs four times in
+each position. Group by requested bytes, use the median and nearest-rank
+p95 (46th of 48), and compare to the same sample's one-byte time.
+The diagnostic used Python 3.12.2 and boto3/botocore 1.41.5, independently
+of the reader, against Garage v1.1.0 (`dxflrs/garage:v1.1.0`, image ID
+`sha256:fdb8272fcbe643eef830ee17874d5d4ed623a86501f1acbac8012583113b1c26`).
+The measured container started at 05:19 UTC, before the 23:22 UTC trial.
+The diagnostic script SHA-256 was
+`349d03260c4c73a2a5e864616e204bc06e1e451b0afcbc12d7fd6c5bcf366c40`.
+
+| Requested bytes | Median ms | p95 ms | Faster than one byte on the same object |
+| ---: | ---: | ---: | ---: |
+| 1 | 43.97 | 44.19 | — |
+| 1440 | 44.01 | 44.59 | 25/48 |
+| 1536 | 10.96 | 27.11 | 48/48 |
+| 2048 | 10.81 | 29.09 | 48/48 |
+| 4096 | 11.01 | 26.58 | 48/48 |
+
+Choose 2 KiB as a bounded option above the observed transition. Each
+eligible validation transfers 2047 extra bytes and still costs one
+request. For 1,099 large files that adds 2,249,653 bytes per complete
+warm pass. Check tail latency, bytes, cost and provider logs on the
+target connection before opting in. Never apply this measurement to
+the enrolled managed SF100 results. Those reads bypass this cache.
+
+The parallel and serial fixture in
+[`instance_cache_probe.py`](../../../scripts/perf/instance_cache_probe.py)
+checks 12 warm files, 24,576 probe bytes when enabled and 12 after
+rollback. It keeps logical demand constant. Subtract the actual proof
+bytes from origin traffic when calculating logical range demand.
+The sweep and parallel fixture record the effective setting so that
+database defaults remain visible even when the arm issues no `SET`.
+
+Separate exploratory controls on the same Garage fixture used a 64 MiB
+range budget and metadata reuse off. Each configuration ran a fill and
+one warm aggregate on the same 111 large files. Each warm scan made 111
+data GETs, with 111 response bytes by default and 227,328 with the option.
+Stock PG19 FDW took 8.528 and 8.063 s respectively. Ordinary attached
+copy-on-write on the PostgreSQL 20 fork took 10.427 and 6.514 s.
+Both used the pre-rebase candidate on the #324 base, with Git tree
+`16b38cbe94c21c4a7224061ac53de384dbe9e8b6` for `src/backend/access/lakehouse`.
+These single pairs establish the byte tradeoff. Catalog work and
+transport variation limit what we can infer about SQL latency.
 
 ## Scale and limits
 

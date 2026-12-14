@@ -19,6 +19,36 @@ pub(crate) fn instance_enabled() -> bool {
 mod owner;
 pub use owner::ReaderCache;
 
+/// Body access proof before using a retained Parquet data range.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ValidationProbe {
+    /// Minimal signed conditional range, including on short objects.
+    #[default]
+    OneByte,
+    /// Opt in for transports where a very short response stalls. Transfer
+    /// 2 KiB only if doing so still requests strictly less than the object.
+    Prefix2KiB,
+}
+
+impl ValidationProbe {
+    /// Map the optional host setting to the same bounded policy in every adapter.
+    #[must_use]
+    pub const fn from_prefix(enabled: bool) -> Self {
+        if enabled {
+            Self::Prefix2KiB
+        } else {
+            Self::OneByte
+        }
+    }
+
+    fn bytes(self, len: u64) -> u64 {
+        match self {
+            Self::Prefix2KiB if len > 2048 => 2048,
+            _ => 1,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Tier {
     Memory,
@@ -51,6 +81,10 @@ fn locked(pool: &Pool) -> std::sync::MutexGuard<'_, Index> {
 
 thread_local! {
     static STORE: Pool = Pool::default();
+}
+
+pub(crate) fn set_validation_probe(probe: ValidationProbe) {
+    STORE.with(|pool| locked(pool).probe = probe);
 }
 
 pub(crate) fn set_capacity(bytes: u64) {
@@ -136,6 +170,7 @@ fn uncovered<T>(
 
 #[derive(Default)]
 struct Index {
+    probe: ValidationProbe,
     disk: Cold,
     evicted: Vec<(Id, File)>,
     pending_spill: u64,
@@ -246,6 +281,7 @@ pub(crate) struct Admissions(Mutex<BTreeMap<Id, Arc<Lease>>>);
 
 pub(crate) struct Lease {
     private_backend: bool,
+    probe_bytes: u64,
     instance: Option<Client>,
     pool: Pool,
     disk: Cold,
@@ -343,9 +379,12 @@ fn bind_in(
     domain: Option<&Id>,
 ) -> Result<(), StorageError> {
     let private_backend = domain.is_none() && instance.as_ref().is_none_or(Client::private);
-    let eligible = {
+    let (eligible, probe) = {
         let index = locked(&pool);
-        index.capacity > 0 && (!private_backend || !index.disqualified)
+        (
+            index.capacity > 0 && (!private_backend || !index.disqualified),
+            index.probe,
+        )
     };
     let authority = match domain {
         Some(_) => io.scoped_data_authority.as_ref(),
@@ -399,6 +438,7 @@ fn bind_in(
         let disk = locked(&pool).disk.clone();
         Arc::new(Lease {
             private_backend,
+            probe_bytes: probe.bytes(len),
             instance: instance.filter(|c| !c.private()),
             disk,
             pool,
@@ -449,10 +489,10 @@ impl Lease {
         store::record(store::Event::Probe);
         crate::storage::delivery_record(|d| d.validation_probes += 1);
         let result = io
-            .fetch_range(key, 0, 1, Some(&tag))
+            .validate_prefix(key, self.probe_bytes, &tag)
             .await
             .and_then(|reply| {
-                if self.check(&reply, 1)? != &*tag {
+                if self.check(&reply, self.probe_bytes)? != &*tag {
                     return Err(mismatch());
                 }
                 Ok(tag)
