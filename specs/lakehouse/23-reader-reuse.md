@@ -9,6 +9,15 @@ amend spec 15 §6.2 and spec 09 (reader statement scope); slice 3 amends
 spec 15 §6.3, spec 09 and spec 21 §6. Evidence classes follow RULES §10;
 every claim below names where it was observed.
 
+## Cold identity · 2026-12-14
+
+Apply the [generation gate](modules/06e-lake-io-transition.md#generation-evidence)
+to all new sharing profiles. The existing unbound cold path learns a
+validator from the first payload. [Owner loss](modules/fixtures/lake-io-switch/README.md)
+shows why the immutable-source premise must survive eviction. Keep
+[scoped admission](#scoped-range-admission) proposed. Do not change the
+meaning of a v1 pin or broaden active profiles through a cache setting.
+
 ## 1. Problem
 
 Every scan open is a full cold walk and nothing is reused, not even between

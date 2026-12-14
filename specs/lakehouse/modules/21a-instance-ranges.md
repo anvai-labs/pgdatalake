@@ -1,5 +1,13 @@
 # Instance-owned immutable Parquet ranges · 2026-12-13
 
+## Transport decision · 2026-12-14
+
+Keep direct process handles and the private PostgreSQL owner. The
+[local controls](fixtures/lake-io-switch/README.md) motivate measuring
+fairness and immutable extent leases. Apply the [06e experiments](06e-lake-io-transition.md#deployment-experiments)
+only after independent generation checks. The existing IPC is private
+and cannot serve external consumers.
+
 ## Decision and evidence
 
 The [Anvai Lake I/O package boundary](06a-release-contract.md) keeps
@@ -302,6 +310,14 @@ cannot invalidate server entries, even after a denial. Each subsequent
 open still needs successful provider validation. Start the PostgreSQL
 owner only after a leader has an eligible data plan. A failed lookup or
 manifest-only count needs no owner. Workers may join an existing owner.
+
+## Superseded
+
+2026-12-14 · The earlier scale discussion proposed reserving ranges
+during simultaneous cold starts. Narrow this to exact missing intervals
+of an independently established generation. Today the first cold GET
+obtains the validator, so a reservation cannot safely replace that
+request. Retain the original experiment above for comparison.
 
 ## Superseded · 2026-12-13
 

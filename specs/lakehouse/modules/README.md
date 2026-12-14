@@ -33,6 +33,7 @@ discoverability): [catalog definition and admission](01a-catalog-contract.md) (0
 [publisher recovery](04a-publisher-recovery.md) (04),
 [FDW direct writes — opt-in append band](05b-fdw-direct-writes.md) (05/06),
 [FDW bounded staging — implemented](05c-fdw-bounded-staging.md) (05/07),
+[Anvai Lake I/O transition and switch gates](06e-lake-io-transition.md) (01/02/06/08),
 [release contract](06a-release-contract.md) (06),
 [scoped read handoff](06b-scoped-read-handoff.md) (06),
 [governed published read](06c-governed-published-read.md) (06),
@@ -49,6 +50,10 @@ discoverability): [catalog definition and admission](01a-catalog-contract.md) (0
 ## Delivery order and dependencies
 
 Start with [catalog selection and restartable embedded reads](01e-catalog-run-design.md) for the proposed order from discovery and single-host replay through authenticated releases, shared assignments and worker recovery.
+
+For a new Reader distribution use the [transition dependency graph](06e-lake-io-transition.md#delivery-order).
+Package qualification joins the object-generation and portability work.
+Optional transport experiments and 01k execution work have independent exits.
 
 ### Reader performance and planner dependencies
 

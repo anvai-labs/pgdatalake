@@ -1,5 +1,11 @@
 # Embedded published Iceberg reader
 
+**Host handoff · 2026-12-14.** [06e](06e-lake-io-transition.md) targets
+the installed Python package and ProximaDB's native adapter for independent
+P and R receipts. Record the resolved library identity separately from the
+fixture path. Keep both PostgreSQL package gates. A missing zero-column
+or cancellation case holds the full oracle.
+
 **Distribution · 2026-12-13.** Run the [v1 kit](reader-conformance.md)
 from a verified directory independent of the Cargo checkout. Record its
 digest with the workspace identity for each host. A packaged Python scan

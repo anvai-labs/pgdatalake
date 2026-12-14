@@ -79,6 +79,12 @@ Use the existing 06b statuses for scoped reads (`denied`, `changed_binding`, `pi
 
 ## Repository and package boundaries
 
+**2026-12-14.** This is the current ownership map. A future source move
+requires the [06e gates](06e-lake-io-transition.md). Keep object proof
+at scoped storage under the Reader. A catalog supplies pin evidence
+without becoming a mandatory range server. Qualify native, REST, static
+and governed access independently for each storage profile.
+
 ```text
   anvai-labs/pgdatalake (public)           anvai-labs/anvailake (private)
   ------------------------------           ------------------------------
