@@ -461,6 +461,49 @@ LIMIT, cancellation and rescans. Retain ordinary paths when uncertain.
 The [local controls](fixtures/sf10-gap/README.md#local-runtime-controls)
 exercise both independent and dependent inputs.
 
+*Subquery and append visibility fix:* `fdw_join_guard.c` inspected only bare
+`RELOPT_BASEREL` / `RELOPT_JOINREL` lakehouse scans. Grouped subqueries (the
+`this_year`/`last_year` and inlined `cs` shapes of `q15` and `q82`, and
+`q68`) and flattened `UNION ALL` append parents hid the lakehouse scans below
+them: a parent pulled up by `pull_up_simple_union_all` keeps
+`rtekind = RTE_SUBQUERY` without a subroot, and its members belong to no
+joinrel. A structural pass now follows `RTE_SUBQUERY` subroots and the
+current root's append child links, depth-capped and skipping `RTE_CTE` since
+`CteScan` materializes. Stable base-relation summaries are cached once per
+planner root by direct range-table index, and a root with no lakehouse
+relation is decided once and returns immediately; transient join-relation
+views are derived from their current members (skipping `outer_join_rels`) so
+GEQO trials never reuse stale joinrel state. Expression walks run only once a
+lakehouse input is in the join; they follow actual planned dependencies on
+both sides of the join (subqueries and nested child subroots with expanded
+defaults, append members, `TABLESAMPLE` clauses, function/values/CTE RTEs
+including ancestor CTEs via `ctelevelsup`/`cte_plan_ids`, explicit locking
+row marks, restrictions and internal join clauses retained by the parent
+planner, referenced `SubPlan` and `PARAM_EXEC` `InitPlan` producers, and the
+join's own clauses), and any volatile function or explicit locking row mark
+declines the guard. Single-key and partially-supplied multi-key parameterized index lookups on
+non-lakehouse inner tables are preserved; mixed lakehouse+local inner
+joinrels are exempted only when a semantically proven `<= 1`-row base outer
+input (one-row `VALUES` without SRFs, `RESULT`, `LIMIT_OPTION_COUNT` `<= 1`
+subquery, ungrouped SRF-free scalar aggregate subquery, or immediate
+non-partial `UNIQUE`/`PRIMARY KEY` equality — never `reltuples <= 1`
+statistics, `WITH TIES`, target-list SRFs, cross-type equalities, or
+predicates whose collation disagrees with the index key's on equality)
+joins a `NestPath` whose non-lakehouse inner child depends jointly on
+parameters from both `outerrel` and the sibling inside `innerrel` (for
+example, a two-key index lookup or a single index key parameterized by both
+inputs). This keeps genuine semantic-singleton jointly-parameterized lookups
+intact while refusing to exempt unbounded tables whose stale stats could
+trigger remote rescans. Rule 2
+fires on either side's estimated `rows > 100` or on the largest lakehouse row
+estimate behind a subquery or append member; a direct bare input keeps the
+threshold on its estimated rows. Rule 1 and Rule 2 therefore apply to
+unmaterialized lakehouse subqueries and append parents on both fork and stock
+PG19 (`fdw-nestloop-guard-check.py`, cases `4b`–`4aa`). The repeated inner loops
+are demonstrated on that fixture; that the SF10 `q15` and `q82` statements
+rescan an inner the same way remains a hypothesis pending the instrumented
+plans this section asks for.
+
 ### P2 · qualify the shipped path across hosts
 
 The [current SQL contract](../02-sql-surface.md#5-gucs) already enables

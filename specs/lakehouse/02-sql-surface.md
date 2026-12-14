@@ -286,12 +286,43 @@ and parallel inner/semi hash joins over `int2`/`int4`/`int8`/`date` keys
 (scoped and unscoped published scans, up to eight AND-composed bounds per
 probe scan).
 `lakehouse.nestloop_guard` (`PGC_USERSET`, default `on`) uses core's
-`join_path_setup_hook` to clear `PGS_NESTLOOP_PLAIN` on unmaterialized
-lakehouse inner inputs whenever `Hash Join` or `Materialize` is available, and
-clears `PGS_NESTLOOP_ANY` on both orientations of hashable equijoins involving
-a lakehouse relation when `Hash Join` is available and either side has
-`rows > 100`, preventing remote Parquet rescan storms and quadratic
-`Materialize` loops when correlated multi-key joins underestimate one side.
+`join_path_setup_hook` to inspect bare lakehouse scans, `RTE_SUBQUERY`
+subroots, and flattened `UNION ALL` append parents (their members are reached
+through the current root's append child links; `RTE_CTE` is left to
+`cte_stats_hook` since `CteScan` already materializes). Base-relation
+summaries are indexed directly by range table position once per planner root
+(and a root without a lakehouse relation returns immediately), while
+transient join-relation views are derived from their current members on each
+call so GEQO trials never see stale joinrel state. Expressions are walked
+only once a lakehouse input is in the join: a volatile function or explicit
+locking row mark (`FOR [KEY] UPDATE/SHARE`) in either side's subqueries,
+append members, `TABLESAMPLE` clauses, values/function/CTE RTEs, retained
+restrictions, internal join clauses, referenced `SubPlan` / `PARAM_EXEC`
+`InitPlan` producers, or the join's own clauses declines the guard.
+Single-key and partially-supplied multi-key parameterized index lookups on
+non-lakehouse inner tables are preserved; for a mixed lakehouse+local joinrel
+on the inner side, a parameterized `NestPath` is preserved only when a
+semantically proven `<= 1`-row base outer input (one-row `VALUES` without
+SRFs, `RESULT`, `LIMIT_OPTION_COUNT` `<= 1` subquery, ungrouped SRF-free
+scalar aggregate subquery, or immediate non-partial `UNIQUE`/`PRIMARY KEY`
+equality whose operands share one type and whose index and query collations
+agree on equality) joins a `NestPath` whose non-lakehouse inner child depends
+jointly on parameters from both `outerrel` and the sibling inside `innerrel`
+(e.g. a two-key index lookup or a single index key parameterized by both
+inputs). Cross-type equalities and collation-insensitive predicates on a
+collation-sensitive unique key are not proofs. Unbounded tables with low
+`reltuples` are not exempted based on
+statistics alone, preventing stale stats or multi-row outers from rescanning
+a sibling remote scan. It clears `PGS_NESTLOOP_PLAIN` on unmaterialized lakehouse inner
+inputs whenever `Hash Join` or `Materialize` is available, and clears
+`PGS_NESTLOOP_ANY` on both orientations of hashable equijoins involving a
+lakehouse relation when `Hash Join` is available and either side has
+estimated `rows > 100`, or a lakehouse relation behind a subquery or append
+member on either side has more than 100 rows (a bare input keeps the
+threshold on its estimated rows). This prevents remote Parquet rescan storms,
+repeated inner `GroupAggregate` loops (the `q15`/`q82`/`q68` shapes), and
+quadratic `Materialize` loops when correlated multi-key joins underestimate
+one side.
 [Field definitions, units, scope and archive requirements](19-query-shape-taxonomy-and-cost-model.md#reader-event-and-training-columns)
 
 ## 5. GUCs
