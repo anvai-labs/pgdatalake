@@ -198,7 +198,8 @@ the actual host graph separately before relying on the smaller profile.
 |---|---|---|
 | Data access | In-process cache owners, scoped handles, trusted S3 validators, native cancellation | Same plus PostgreSQL statement scopes, worker imports and private IPC |
 | Authority | Host grant, bound object hierarchy and per-open validation | Same checks plus adapter-specific admission |
-| Host callbacks | Native cancellation token only | Backend interruption probe on the calling thread |
+| Interruption | Native cancellation token | Native token or backend interruption probe on the calling thread |
+| Grant and resolution callbacks | Keep host authorization and the enrolled metadata resolver for [recorded S3 reads](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/published_reader/s3_run.rs) | Same recorded access contract |
 | Mutation | Omit table creation, commits, staged publication and object writes | Existing host mutation paths |
 | Verification | Strict lint, external assignment tests, compile-fail API checks and native Arrow smoke | Workspace checks, SQL and stock package gates |
 
@@ -216,8 +217,9 @@ permitted. Keep host pins and deployment unchanged until C and D.
 | Initial metadata capacity | The metadata store defines the initial value. The FFI re-exports the existing name for the C setting. |
 | Deletion vector | Managed maintenance decides eligibility, disjointness and replacement. The scoped plan opens only an admitted Puffin task by ordinal and keeps credentials and storage handles private. |
 
-[Local evidence](fixtures/lake-io-switch/reader-boundary.md) includes a
-freshly compiled native attachment. Host adoption still requires evidence for each built artifact,
+[Reader profile evidence](fixtures/lake-io-switch/reader-profile.md)
+includes a native attachment built with host integration disabled.
+Host adoption still requires evidence for each built artifact,
 including grants, cancellation, retained batches and snapshot identity.
 
 ### Deployment experiments

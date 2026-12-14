@@ -66,14 +66,42 @@ maturin build --release --locked -m pgdatalake-python/Cargo.toml
 
 Run separately from the combined workspace tests. Use the unmodified
 workspace extraction above. A workspace invocation can select the default
-feature via a dependent. Check the resolved graph for each host at
-[qualification](06e-lake-io-transition.md#in-tree-dependency-check).
+feature via a dependent. Run the following from the extracted Rust
+workspace. Use the same Cargo target and toolchain throughout.
 
 ```sh
 cargo clippy --locked -p pgdatalake-core --no-default-features --all-targets -- -D warnings
 cargo test --locked --release -p pgdatalake-core --no-default-features --lib --tests
 cargo test --locked --release -p pgdatalake-core --no-default-features --doc
 ```
+
+For the Linux Arrow check set `KIT` to the absolute path of the extracted
+reader kit and `CARGO_TARGET_DIR` to an absolute build directory. From
+the same workspace run
+
+```sh
+set -e
+cargo build --locked --release -p pgdatalake-core --no-default-features --example local_run_arrow_fixture --message-format=json > reader-build.jsonl
+python3 - <<'PYTHON'
+import json
+from pathlib import Path
+records = map(json.loads, Path("reader-build.jsonl").read_text().splitlines())
+core = [r for r in records if r.get("reason") == "compiler-artifact"
+        and r["target"]["name"] == "pgdatalake_core"]
+if len(core) != 1 or core[0]["features"]:
+    raise SystemExit("expected one Reader build with no features")
+PYTHON
+python3 "$KIT/src/test/lakehouse/fixtures/local-run-arrow-check.py" \
+  "$CARGO_TARGET_DIR/release/examples/liblocal_run_arrow_fixture.so"
+```
+
+For each adopting host inspect the compiler artifacts from its own
+build. Verify the resolved source and lockfile, require the selected core
+feature set, and record the final binary digest with the fixture digest.
+The combined default and the isolated Reader can return identical rows.
+Reject an unexpected build even if the Arrow fixture passes. The source
+checkout at the manifest commit contains the full adoption criteria in
+`specs/lakehouse/modules/06e-lake-io-transition.md`.
 
 External consumers exercise the public assignment and Linux attachment
 contracts. The doctests require the owned cache and cancellation API and

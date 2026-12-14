@@ -32,3 +32,12 @@ cbindgen --config cbindgen.toml --crate pgdatalake-core --output "$CARGO_TARGET_
 These checks exercise the existing Iceberg and local assignment surfaces.
 They do not qualify direct Parquet, Delta, a portable Writer, a published
 wheel, a downstream binary or a performance change.
+
+## Build selection control
+
+Run the [detached guide](../../reader-conformance.md#reader-dependency-check--2026-12-14)
+against the two source archives. Locally the development build used
+`debug/examples` and omitted `--release`. With `--no-default-features`
+the Cargo artifact check accepted one core and the native fixture passed.
+Omitting that flag selected the combined build. The same check stopped
+with `expected one Reader build with no features` before loading the library.
