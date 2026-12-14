@@ -55,7 +55,9 @@
  *	  combining outerrel with the sibling inside innerrel, AND outerrel has a
  *	  semantic <= 1-row cardinality proof (one-row VALUES without SRFs,
  *	  RESULT, LIMIT_OPTION_COUNT <= 1 subquery, ungrouped SRF-free scalar
- *	  aggregate subquery, or immediate non-partial UNIQUE index equality).
+ *	  aggregate subquery, or immediate non-partial UNIQUE index equality
+ *	  with same-type operands and index/query collations that agree on
+ *	  equality).
  *	  Statistics alone (such as reltuples <= 1 on a single page) are never
  *	  trusted to exempt a mixed joinrel, because stale stats can hide many
  *	  rows and trigger remote rescan storms.
@@ -1053,9 +1055,12 @@ guard_limit_at_most_one(Node *limit_count)
 
 /*
  * Does a non-inherited base relation have an immediate, non-partial UNIQUE /
- * PRIMARY KEY index whose every key column is matched by a strict non-volatile
- * `Var = <var-free>` equality in `rel->baserestrictinfo`?  Portable across
- * PG19 and PG20 and strictly semantic (independent of pg_class.reltuples).
+ * PRIMARY KEY index whose every key column is matched by a strict, same-type,
+ * collation-agreeing, non-volatile `Var = <var-free>` equality in
+ * `rel->baserestrictinfo`?  Mirrors PostgreSQL's own uniqueness proof in
+ * indxpath.c (opfamily membership + `collations_agree_on_equality`), adds a
+ * same-type operand requirement, and is portable across PG19 and PG20 and
+ * strictly semantic (independent of pg_class.reltuples).
  */
 static bool
 guard_rel_has_unique_const_filter(RelOptInfo *rel)
@@ -1102,6 +1107,26 @@ guard_rel_has_unique_const_filter(RelOptInfo *rel)
 					continue;
 				set_opfuncid(op);
 				if (!OidIsValid(op->opfuncid) || !func_strict(op->opfuncid))
+					continue;
+
+				/*
+				 * The index's collation must agree with the clause's input
+				 * collation on equality, else the index's uniqueness does not
+				 * imply uniqueness under the clause's equality semantics (a
+				 * case-insensitive predicate can match many distinct keys).
+				 */
+				if (!collations_agree_on_equality(ind->indexcollations[k],
+												  exprInputCollation(
+																	 (Node *) rinfo->clause)))
+					continue;
+
+				/*
+				 * Require same-type operands: a strict cross-type equality
+				 * can map several distinct unique values to one instant (e.g.
+				 * `timestamp = timestamptz` across a daylight-saving spring
+				 * forward gap matches two local timestamps).
+				 */
+				if (exprType(linitial(op->args)) != exprType(lsecond(op->args)))
 					continue;
 				lhs = linitial(op->args);
 				rhs = lsecond(op->args);

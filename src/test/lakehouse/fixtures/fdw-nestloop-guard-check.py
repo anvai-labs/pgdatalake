@@ -1085,6 +1085,72 @@ def exercise(db, directory):
         assert len(mixed_on_gets) == 3, (
             "mixed remote+PK-local joinrel must issue 3 Parquet GETs, not 75", len(mixed_on_gets))
 
+        # 4ab. Unique-key proof must respect equality semantics: (1) a
+        #      case-insensitive predicate on a "C"-collated text PRIMARY KEY
+        #      matches all 25 distinct keys (index and query collations
+        #      disagree on equality), and (2) a strict cross-type
+        #      `timestamp = timestamptz` equality maps two local timestamps
+        #      onto one instant across a DST spring-forward gap.  Both must
+        #      stay guarded at 1 dim loop / 3 Parquet GETs; the ordinary
+        #      case-sensitive equality keeps the two-key index lookup (3 GETs).
+        sql(db, """
+            CREATE COLLATION nlg_ci (provider = icu, locale = 'und-u-ks-level2', deterministic = false);
+            CREATE TABLE nlg_lookup_ci (id int, pk text COLLATE "C" PRIMARY KEY);
+            INSERT INTO nlg_lookup_ci
+            SELECT g + 338, translate(g::bit(5)::text, '01', 'aA') FROM generate_series(0, 24) g;
+            ANALYZE nlg_lookup_ci;
+        """)
+        dst_pre = "SET TIME ZONE 'America/New_York'; "
+        sql(db, dst_pre + """
+            CREATE TABLE nlg_lookup_dst (pk timestamp PRIMARY KEY, id int);
+            INSERT INTO nlg_lookup_dst VALUES ('2024-03-10 02:30', 338), ('2024-03-10 03:30', 339);
+            ANALYZE nlg_lookup_dst;
+        """)
+
+        def unique_semantics(label, table, predicate, expect, setup_sql=""):
+            q = f"""
+                SELECT count(nlg_loc.c)
+                FROM (dim s JOIN nlg_loc ON nlg_loc.b = s.score)
+                JOIN {table} z ON nlg_loc.a = z.id
+                WHERE s.score < 1 AND {predicate};
+            """
+            pre = serial + no_merge + "SET join_collapse_limit = 1; " + setup_sql
+            n0 = len(calls)
+            res = sql(db, pre + "SET lakehouse.nestloop_guard = on; " + q)
+            gets = [p for (m, p) in calls[n0:] if m == "GET" and p.endswith(".parquet")]
+            plan = json.loads(sql(db, pre + "SET lakehouse.nestloop_guard = on; " + ex_an + q))[0]["Plan"]
+            assert res == expect, (label, res)
+            assert node_loops(plan, "Foreign Scan", "dim") == [1], (
+                f"{label}: unique-key proof must not exempt a multi-match equality", len(gets), plan)
+            assert len(gets) == 3, (label, len(gets))
+
+        unique_semantics("case-insensitive PK equality (collation disagreement)",
+                         "nlg_lookup_ci", "z.pk = 'aaaaa' COLLATE nlg_ci", "25")
+        unique_semantics("reversed case-insensitive PK equality",
+                         "nlg_lookup_ci", "'aaaaa' COLLATE nlg_ci = z.pk", "25")
+        unique_semantics("cross-type timestamp = timestamptz across DST gap",
+                         "nlg_lookup_dst", "z.pk = timestamptz '2024-03-10 07:30+00'", "2",
+                         setup_sql=dst_pre)
+        # Positive controls: case-sensitive equality matches exactly one key
+        # and keeps the two-key nlg_loc_a_b index lookup with 3 GETs.
+        q_cs = """
+            SELECT count(nlg_loc.c)
+            FROM (dim s JOIN nlg_loc ON nlg_loc.b = s.score)
+            JOIN nlg_lookup_ci z ON nlg_loc.a = z.id
+            WHERE s.score < 1 AND z.pk = 'aaaaa';
+        """
+        pre_cs = serial + no_merge + "SET join_collapse_limit = 1; "
+        n0 = len(calls)
+        res_cs = sql(db, pre_cs + "SET lakehouse.nestloop_guard = on; " + q_cs)
+        gets_cs = [p for (m, p) in calls[n0:] if m == "GET" and p.endswith(".parquet")]
+        plan_cs = json.loads(sql(db, pre_cs + "SET lakehouse.nestloop_guard = on; " + ex_an + q_cs))[0]["Plan"]
+        idx_cs = [n for n in plan_nodes(plan_cs)
+                  if n["Node Type"] in ("Index Scan", "Index Only Scan")
+                  and n.get("Index Name") == "nlg_loc_a_b"]
+        assert res_cs == "1" and len(gets_cs) == 3 and idx_cs and \
+            "a =" in idx_cs[0].get("Index Cond", "") and "b =" in idx_cs[0].get("Index Cond", ""), (
+            "case-sensitive PK equality must keep the two-key index lookup", res_cs, len(gets_cs), plan_cs)
+
         # 5. Fork managed table face + no-extension DB hook safety.
         managed_checked = False
         if not stock:

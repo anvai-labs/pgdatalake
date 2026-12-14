@@ -487,7 +487,9 @@ joinrels are exempted only when a semantically proven `<= 1`-row base outer
 input (one-row `VALUES` without SRFs, `RESULT`, `LIMIT_OPTION_COUNT` `<= 1`
 subquery, ungrouped SRF-free scalar aggregate subquery, or immediate
 non-partial `UNIQUE`/`PRIMARY KEY` equality — never `reltuples <= 1`
-statistics, `WITH TIES`, or target-list SRFs) completes a multi-key
+statistics, `WITH TIES`, target-list SRFs, cross-type equalities, or
+predicates whose collation disagrees with the index key's on equality)
+completes a multi-key
 non-lakehouse index lookup combining both inputs. This keeps genuine
 semantic-singleton multi-key lookups intact while refusing to exempt
 unbounded tables whose stale stats could trigger remote rescans. Rule 2
