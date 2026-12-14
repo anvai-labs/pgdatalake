@@ -7,26 +7,42 @@ use std::{
     time::Duration,
 };
 
-use crate::catalog::metadata::{
-    FormatVersion, IcebergType, Schema, Snapshot, SnapshotSelector, TableMetadata,
-};
+use crate::catalog::metadata::{FormatVersion, IcebergType, Schema, Snapshot, TableMetadata};
 use crate::catalog::rest::{RestError, ScopedCatalogReader};
 use crate::parquet::{AbsentFields, IcebergFields, ScopedFieldMode};
 use crate::scan::{ScanPlan, ScanPredicate};
 use crate::storage::{
     fetch_metadata_bytes_bounded, BoundedReadErrors, Location, ReadCancellation, ReadInterrupt,
-    ReadInterruptProbe, S3Options, S3RequestMeter, StorageError, StorageIo,
+    S3Options, S3RequestMeter, StorageError, StorageIo,
 };
 
 pub(crate) const SCOPED_METADATA_BYTES: usize = 8 * 1024 * 1024;
 pub(crate) const SCOPED_METADATA_DEADLINE: Duration = Duration::from_secs(4);
 
 mod read_task;
-pub(crate) use read_task::{PlanExport, PreparedReadPlan, ReadTaskOptions};
+#[cfg(feature = "host-integration")]
+use crate::{catalog::metadata::SnapshotSelector, storage::ReadInterruptProbe};
+#[cfg(feature = "host-integration")]
+pub(crate) use read_task::PlanExport;
+pub(crate) use read_task::{PreparedReadPlan, ReadTaskOptions};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(C)]
+#[cfg_attr(
+    not(feature = "host-integration"),
+    expect(
+        clippy::enum_variant_names,
+        reason = "Keep C status names identical in both builds. Only the host exports this enum."
+    )
+)]
 pub enum PgDatalakeReadStatus {
+    #[cfg_attr(
+        not(feature = "host-integration"),
+        expect(
+            dead_code,
+            reason = "Reserve the C success discriminant. Only host calls construct it."
+        )
+    )]
     ReadOk,
     ReadDenied,
     ReadChangedBinding,
@@ -222,6 +238,7 @@ impl ScopedReadRoot {
 
     /// A statement may reuse a bound handle after the root check. Metered
     /// roots retain independent request accounting (spec 23 §4, module 06b).
+    #[cfg(feature = "host-integration")]
     pub(crate) fn scan_handle(
         &self,
         uri: &str,
@@ -289,6 +306,7 @@ impl ScopedReadRoot {
         };
         let io = match &self.interrupt {
             Some(ReadInterrupt::Token(token)) => io.with_cancellation(token.clone()),
+            #[cfg(feature = "host-integration")]
             Some(ReadInterrupt::Probe(probe)) => io.with_read_interrupt(Some(*probe)),
             None => io,
         };
@@ -370,16 +388,19 @@ impl BoundSnapshotPlan {
     }
 
     /// The authorized metadata only. Keep the scoped read handle private.
+    #[cfg(feature = "host-integration")]
     pub(crate) fn into_inventory(self) -> ScanPlan {
         self.plan
     }
 
+    #[cfg(feature = "host-integration")]
     pub(crate) fn inventory(&self) -> &ScanPlan {
         &self.plan
     }
 
     /// A maintenance reader selects a task in this immutable plan. Keep
     /// object keys, credentials and the storage handle behind the binding.
+    #[cfg(feature = "host-integration")]
     pub(crate) fn open_delete_vector(
         &self,
         index: usize,
@@ -446,7 +467,7 @@ impl BoundSnapshotPlan {
         ))
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, feature = "host-integration"))]
     pub(crate) fn into_visible_stream(
         self,
         field_ids: &[i64],
@@ -469,6 +490,7 @@ impl BoundSnapshotPlan {
         .open_all(cancellation)
     }
 
+    #[cfg(feature = "host-integration")]
     pub(crate) fn prepare_managed(self) -> Result<PreparedReadPlan, ReadError> {
         if self.format_version == FormatVersion::V3
             && self.plan.delete_tasks.iter().any(|task| {
@@ -486,6 +508,7 @@ impl BoundSnapshotPlan {
         self.prepare()
     }
 
+    #[cfg(feature = "host-integration")]
     pub(crate) fn prepare(self) -> Result<PreparedReadPlan, ReadError> {
         Ok(PreparedReadPlan::scoped(self)?)
     }
@@ -850,7 +873,7 @@ impl BoundReadObservation {
         digest: &str,
         token: &ReadCancellation,
     ) -> Result<Self, ReadError> {
-        use crate::catalog::publication::{hex_digest, sha256};
+        use crate::catalog::digest::{hex_digest, sha256};
         let s3 = S3Options::default();
         root.interrupt = Some(ReadInterrupt::Token(token.clone()));
         let (io, key) = root.open(uri, &s3)?;
@@ -898,7 +921,7 @@ impl BoundReadObservation {
             #[cfg(target_os = "linux")]
             ReadBackend::Directory(_) => return None,
         };
-        let storage = crate::reuse::scope::bound_handle_key(
+        let storage = crate::reuse::identity::bound_handle_key(
             self.metadata.table_uuid,
             pin,
             self.root.uri(),
@@ -981,12 +1004,15 @@ impl BoundReadObservation {
         // scan acquires one handle for its first object and reads every other
         // object through a clone of it. The observation that admitted it
         // read the metadata through a handle of its own and is not part of it.
-        let authority = if matches!(self.root.backend, ReadBackend::S3 { .. })
-            && crate::reuse::scope::scan_shares()
-        {
+        #[cfg(feature = "host-integration")]
+        let share = crate::reuse::scope::scan_shares();
+        #[cfg(not(feature = "host-integration"))]
+        let share = true;
+        let authority = if matches!(self.root.backend, ReadBackend::S3 { .. }) && share {
             crate::reuse::authority::ReadAuthority::Scan {
                 // Each recorded host open is a new grant and must validate
                 // its own data pins, even inside an active SQL statement.
+                #[cfg(feature = "host-integration")]
                 handle: if recorded.is_some() {
                     self.root.open_handle(&snapshot.manifest_list, &self.s3)?
                 } else {
@@ -997,6 +1023,8 @@ impl BoundReadObservation {
                         &self.s3,
                     )?
                 },
+                #[cfg(not(feature = "host-integration"))]
+                handle: self.root.open_handle(&snapshot.manifest_list, &self.s3)?,
             }
         } else {
             crate::reuse::authority::ReadAuthority::PerOpen
@@ -1095,6 +1123,7 @@ impl ReadBinding {
         })
     }
 
+    #[cfg(feature = "host-integration")]
     pub(crate) fn scan(
         &self,
         namespace: &[&str],
@@ -1113,6 +1142,7 @@ impl ReadBinding {
             .plan_snapshot(*value, predicate)
     }
 
+    #[cfg(feature = "host-integration")]
     pub(crate) fn observe(
         &self,
         namespace: &[&str],
@@ -1213,7 +1243,7 @@ fn parse_published_metadata(bytes: &[u8]) -> Result<TableMetadata, ReadError> {
     })
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "host-integration"))]
 mod tests {
     use super::*;
 

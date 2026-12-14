@@ -6,7 +6,9 @@
 
 use std::error::Error;
 use std::io;
-use std::sync::{Arc, Mutex, OnceLock};
+#[cfg(feature = "host-integration")]
+use std::sync::OnceLock;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use serde::Deserialize;
@@ -265,6 +267,7 @@ pub struct RestCatalog {
     pub(crate) inner: reqwest::blocking::Client,
     // Reads follow approved redirects. Commit POSTs may be sent only once.
     scoped: bool,
+    #[cfg(feature = "host-integration")]
     commit_client: Arc<OnceLock<Result<reqwest::blocking::Client, String>>>,
     /// Table-route prefix from the config response (`overrides.prefix` in
     /// the Iceberg REST spec); set via `with_prefix()` or `fetch_config()`.
@@ -352,6 +355,7 @@ impl RestCatalog {
         )
     }
 
+    #[cfg(feature = "host-integration")]
     pub(crate) fn new_scoped(
         endpoint: &str,
         tokens: Box<dyn TokenProvider>,
@@ -377,6 +381,7 @@ impl RestCatalog {
             endpoint: endpoint.trim_end_matches('/').to_string(),
             tokens: tokens.into(),
             scoped,
+            #[cfg(feature = "host-integration")]
             commit_client: Arc::default(),
             inner: client
                 .timeout(CATALOG_REQUEST_TIMEOUT)
@@ -386,6 +391,7 @@ impl RestCatalog {
         })
     }
 
+    #[cfg(feature = "host-integration")]
     pub(super) fn commit_client(&self) -> Result<&reqwest::blocking::Client, RestError> {
         self.commit_client
             .get_or_init(|| {
@@ -535,7 +541,10 @@ impl RestCatalog {
         }
         Ok(out)
     }
+}
 
+#[cfg(feature = "host-integration")]
+impl RestCatalog {
     /// `POST /v1/{prefix}/namespaces` — createNamespace; 409 (already
     /// exists) surfaces as Conflict so callers can upsert.
     pub fn create_namespace(&self, namespace: &[&str]) -> Result<(), RestError> {
@@ -639,7 +648,9 @@ impl RestCatalog {
             ))
         })
     }
+}
 
+impl RestCatalog {
     /// `GET /v1/config` — server capabilities and config defaults/overrides.
     ///
     /// `warehouse` is optional per the REST spec but some profiles (e.g.

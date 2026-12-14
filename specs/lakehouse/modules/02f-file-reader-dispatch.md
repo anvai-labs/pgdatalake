@@ -2,6 +2,11 @@
 
 Anvai Lake admits published work at three boundaries. The host authorizes the statement and selects its visibility cut. The Iceberg planner binds the snapshot, field IDs, applicable deletes and surviving file inventory. The physical reader consumes an already authorized file handle. A future table protocol can supply a different inventory. A future row codec can consume entries in an Iceberg inventory. Each has its own qualification gate. [Architecture](../01-architecture.md) · [Admitted published work](02d-embedded-published-reader.md)
 
+**2026-12-14 · [Anvai Lake I/O](06e-lake-io-transition.md#component-and-format-boundaries).**
+Reader accepts a protocol-checked inventory or a separately authorized
+immutable file set. A direct file profile still needs its own evidence.
+Never fall back to raw Parquet on a table planning failure.
+
 ## Current read support
 
 | Iceberg file role | Encoding | Reader status |

@@ -639,6 +639,7 @@ fn bounds_keep(
 /// returns `None`, and the caller keeps the hint it had. A second range ANDs
 /// with the first. The result prunes files and row groups by their statistics
 /// and compiles to no row filter: the host's join stays exact.
+#[cfg(any(test, feature = "host-integration"))]
 pub(crate) fn join_range_narrowed(
     schema: &crate::catalog::metadata::Schema,
     hint: Option<ScanPredicate>,
@@ -923,6 +924,7 @@ pub(crate) fn plan_observed(
 #[derive(Clone, Copy)]
 pub(crate) enum SnapshotScope<'a> {
     Ordinary,
+    #[cfg(feature = "host-integration")]
     Replacement,
     Bound {
         root: &'a ScopedReadRoot,
@@ -934,6 +936,7 @@ pub(crate) enum SnapshotScope<'a> {
 // Inheritance from a plausible but incorrect list sequence would
 // silently change file history when the writer materializes tombstones.
 // A carried manifest can outlive the snapshot that originally added it.
+#[cfg(feature = "host-integration")]
 fn check_manifest_history(
     md: &TableMetadata,
     manifests: &[crate::manifest::ManifestListEntry],
@@ -961,6 +964,7 @@ fn check_manifest_history(
     Ok(())
 }
 
+#[cfg(feature = "host-integration")]
 fn check_replacement_sequences(
     snapshot: &Snapshot,
     manifest: &crate::manifest::ManifestListEntry,
@@ -1044,7 +1048,9 @@ pub(crate) fn plan_snapshot(
             manifest_sha256,
             inventory.filter(|_| manifest_sha256.is_some() && predicate.is_none()),
         ),
-        _ => (None, None, None),
+        SnapshotScope::Ordinary => (None, None, None),
+        #[cfg(feature = "host-integration")]
+        SnapshotScope::Replacement => (None, None, None),
     };
     // 13-review #6: scope every hop to the table's own location root
     check_read_object(&snapshot.manifest_list, &md.location, bound_root)?;
@@ -1055,7 +1061,7 @@ pub(crate) fn plan_snapshot(
     // stored. A bound read's handles carry no storage authority and always
     // fetch.
     let list_bytes = if let Some(expected) = manifest_sha256 {
-        use crate::catalog::publication::{hex_digest, sha256};
+        use crate::catalog::digest::{hex_digest, sha256};
         use crate::read_binding::{SCOPED_METADATA_BYTES, SCOPED_METADATA_DEADLINE};
         let bytes = list_io.get_bytes_bounded_with_errors(
             &list_key,
@@ -1072,6 +1078,7 @@ pub(crate) fn plan_snapshot(
     } else {
         crate::reuse::validate::read(&list_io, &list_key)?
     };
+    #[cfg(feature = "host-integration")]
     if matches!(scope, SnapshotScope::Replacement)
         && snapshot
             .summary
@@ -1090,6 +1097,7 @@ pub(crate) fn plan_snapshot(
     }
     let scoped_v3 = bound_root.is_some() && md.format_version == FormatVersion::V3;
     let manifests = match scope {
+        #[cfg(feature = "host-integration")]
         SnapshotScope::Replacement => ManifestReadProfile::replacement(md.format_version),
         _ => ManifestReadProfile::new(md.format_version, bound_root.is_some()),
     };
@@ -1106,6 +1114,7 @@ pub(crate) fn plan_snapshot(
         }
     }
     let mut capture = inventory.map(crate::reuse::inventory::Attempt::collect);
+    #[cfg(feature = "host-integration")]
     if matches!(scope, SnapshotScope::Replacement) {
         check_manifest_history(md, &list_entries)?;
     }
@@ -1184,6 +1193,7 @@ pub(crate) fn plan_snapshot(
             crate::reuse::validate::read(&io, &key)?
         };
         let (entries, can_prune_by_partition) = manifests.entries(&bytes, mle, spec)?;
+        #[cfg(feature = "host-integration")]
         if matches!(scope, SnapshotScope::Replacement) {
             check_replacement_sequences(snapshot, mle, &entries)?;
         }
@@ -1881,7 +1891,7 @@ fn load_manifest_deletion_vectors(
     Ok(())
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "host-integration"))]
 mod scoped_v3_delete_tests {
     use super::*;
     use crate::read_binding::PgDatalakeReadStatus;
@@ -3268,7 +3278,7 @@ mod scoped_v3_delete_tests {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "host-integration"))]
 mod tests {
     use super::*;
     use crate::catalog::metadata::{FormatVersion, TableMetadata};
@@ -5382,7 +5392,7 @@ mod prune_i64_tests {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "host-integration"))]
 mod eq_delete_binding_tests {
     use super::*;
     use crate::catalog::metadata::{Field, IcebergType, IcebergTypeMarker, Schema};
@@ -5779,7 +5789,7 @@ mod eq_delete_binding_tests {
 
 /// Legacy compatibility for a hand-built v3 fixture with historical blob
 /// framing. Deleting positions 2 and 4 leaves IDs 1, 2, 4 and 6.
-#[cfg(test)]
+#[cfg(all(test, feature = "host-integration"))]
 mod dv_fixture_tests {
     use super::*;
 
@@ -5987,7 +5997,7 @@ mod dv_fixture_tests {
 /// own readers/writers with paths remapped to a same-length local
 /// prefix; the (uncompressed) metadata JSON and puffin footer are
 /// byte-patched directly.
-#[cfg(test)]
+#[cfg(all(test, feature = "host-integration"))]
 mod dv_trino_fixture_tests {
     use crate::catalog::metadata::TableMetadata;
     use crate::manifest::ManifestEntryStatus;

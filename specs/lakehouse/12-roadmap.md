@@ -15,6 +15,10 @@ and acceptance evidence](modules/README.md#reader-performance-and-planner-depend
 **Anvai Lake I/O transition · 2026-12-14**
 
 Follow the [dependency and switch gates](modules/06e-lake-io-transition.md).
+Reader and Writer are sibling components of Anvai Lake I/O. Follow the
+[format boundaries](modules/06e-lake-io-transition.md#component-and-format-boundaries)
+to qualify direct immutable Parquet alongside existing Iceberg, then add
+protocols such as Delta independently of each catalog and file codec.
 First qualify identity after owner loss and isolate the portable Reader
 from PostgreSQL callbacks in parallel. Then prove the same source and
 fixture digest in two public hosts and both SQL packages. Rehearse

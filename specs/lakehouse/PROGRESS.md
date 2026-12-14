@@ -28,6 +28,11 @@ The local controls cover inner loops, catalog requests and temporary I/O.
 
 ## Anvai Lake I/O distribution
 
+2026-12-14 UTC · [Reader profile fixture](modules/fixtures/lake-io-switch/reader-profile.md)
+builds the Reader from the unchanged workspace source, checks excluded
+APIs and replays local Arrow attachments. [06e](modules/06e-lake-io-transition.md)
+tracks direct files, independent Writer qualification and consumer gates.
+
 2026-12-14 UTC · [Recorded S3 validator fixture](modules/fixtures/lake-io-switch/data-validators.md)
 refused same-length replacement across owner loss in the Rust reader.
 [Stage A](modules/06e-lake-io-transition.md#generation-evidence) remains

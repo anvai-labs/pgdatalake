@@ -21,6 +21,7 @@ impl ManifestReadProfile {
         }
     }
 
+    #[cfg(feature = "host-integration")]
     pub(crate) fn replacement(table_version: FormatVersion) -> Self {
         Self {
             table_version,

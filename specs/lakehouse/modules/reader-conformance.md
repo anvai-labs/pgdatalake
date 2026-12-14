@@ -64,6 +64,45 @@ maturin build --release --locked -m pgdatalake-python/Cargo.toml
 
 ## Reader dependency check · 2026-12-14
 
+Run separately from the combined workspace tests. Use the unmodified
+workspace extraction above. A workspace invocation can select the default
+feature via a dependent. Check the resolved graph for each host at
+[qualification](06e-lake-io-transition.md#in-tree-dependency-check).
+
+```sh
+cargo clippy --locked -p pgdatalake-core --no-default-features --all-targets -- -D warnings
+cargo test --locked --release -p pgdatalake-core --no-default-features --lib --tests
+cargo test --locked --release -p pgdatalake-core --no-default-features --doc
+```
+
+External consumers exercise the public assignment and Linux attachment
+contracts. The doctests require the owned cache and cancellation API and
+reject imports of host and mutation APIs. Fixtures that manufacture files
+with the Writer, simulate backend callbacks or exercise SQL policy run in
+the combined suite. Run both suites. The source archive contains both
+profiles. A successful build alone does not certify a release.
+
+## Stock integration
+
+For the stock build install PostgreSQL 19 development headers and PGXS,
+the pinned Rust toolchain, cbindgen, Python and a C toolchain. Use an isolated
+PG installation for qualification.
+
+```sh
+export PG_CONFIG=/path/to/pg19/bin/pg_config
+make -C pg19/src/backend/access/lakehouse/stock
+make -C pg19/src/backend/access/lakehouse/stock check-shared-sources
+```
+
+The 02d full host oracle, release attestations, extension install and upgrade
+matrix and provider-specific controls remain independent qualification steps.
+The kit contains no PostgreSQL server, cloud credentials, wheel or Rust binaries.
+
+## Superseded
+
+2026-12-14 · Cargo now selects the Reader without editing source.
+The old probe below describes the earlier receipt at #335 only.
+
 A second disposable workspace tests the direction of production imports.
 Use the same candidate as the combined build above. Start in the directory
 containing `candidate`. Only replace the crate root of this fresh extraction.
@@ -89,19 +128,3 @@ The catalog and storage modules still contain mutation helpers and the
 range module still contains instance IPC. A production Reader package
 needs a dedicated public surface, removal of host-only policy and clean
 standalone lints. Retire this probe when that build enforces the boundary.
-
-## Stock integration
-
-For the stock build install PostgreSQL 19 development headers and PGXS,
-the pinned Rust toolchain, cbindgen, Python and a C toolchain. Use an isolated
-PG installation for qualification.
-
-```sh
-export PG_CONFIG=/path/to/pg19/bin/pg_config
-make -C pg19/src/backend/access/lakehouse/stock
-make -C pg19/src/backend/access/lakehouse/stock check-shared-sources
-```
-
-The 02d full host oracle, release attestations, extension install and upgrade
-matrix and provider-specific controls remain independent qualification steps.
-The kit contains no PostgreSQL server, cloud credentials, wheel or Rust binaries.

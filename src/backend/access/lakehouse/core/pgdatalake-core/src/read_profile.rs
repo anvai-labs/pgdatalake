@@ -28,10 +28,12 @@ thread_local! {
     static TOTALS: Cell<PgDatalakeReadProfile> = Cell::new(PgDatalakeReadProfile::default());
 }
 
+#[cfg(any(test, feature = "host-integration"))]
 pub(crate) fn set_enabled(enabled: bool) {
     ENABLED.set(enabled);
 }
 
+#[cfg(feature = "host-integration")]
 pub(crate) fn snapshot(reset: bool) -> PgDatalakeReadProfile {
     if reset {
         TOTALS.take()
@@ -63,6 +65,7 @@ thread_local! {
     static PARQUET_RANGES: Cell<PgDatalakeParquetRanges> = Cell::new(PgDatalakeParquetRanges::default());
 }
 
+#[cfg(any(test, feature = "host-integration"))]
 pub(crate) fn parquet_ranges(reset: bool) -> PgDatalakeParquetRanges {
     if reset {
         PARQUET_RANGES.take()
@@ -105,6 +108,7 @@ pub(crate) fn add_exact_overlap(reused: u64, reread: u64) {
     }
 }
 
+#[cfg(feature = "host-integration")]
 pub(crate) fn add_slots(ns: u64, rows: u64) {
     let mut totals = TOTALS.get();
     totals.slot_fill_ns = totals.slot_fill_ns.saturating_add(ns);

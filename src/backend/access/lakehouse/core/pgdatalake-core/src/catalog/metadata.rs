@@ -421,6 +421,7 @@ impl TableMetadata {
 
     /// A replacement cannot reuse a sequence already consumed by any
     /// branch. Legacy v1 snapshots share sequence zero after an upgrade.
+    #[cfg(feature = "host-integration")]
     pub(crate) fn replacement_sequences_valid(&self) -> bool {
         let Some(last) = self.last_sequence_number else {
             return false;
@@ -434,6 +435,7 @@ impl TableMetadata {
 
     /// Writers and ancestry lookups must agree on the identity of every
     /// snapshot, including a prior source during lost-reply recovery.
+    #[cfg(feature = "host-integration")]
     pub(crate) fn write_head(&self) -> Result<Option<i64>, &'static str> {
         let mut seen = std::collections::HashSet::with_capacity(self.snapshots.len());
         if self.snapshots.iter().any(|s| !seen.insert(s.snapshot_id)) {

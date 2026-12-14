@@ -1,6 +1,8 @@
 //! Shadow cardinality for one strict integer equijoin. Hosts supply local
 //! fact statistics and every post-filter build key for the edge being studied.
 
+#![cfg(feature = "host-integration")]
+
 use std::collections::{BTreeMap, BTreeSet};
 
 use serde::Deserialize;

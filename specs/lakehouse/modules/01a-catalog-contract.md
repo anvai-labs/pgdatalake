@@ -77,6 +77,11 @@ Native extensions such as view SQL, arbitrary table properties, SerDe parameters
 
 Use the existing 06b statuses for scoped reads (`denied`, `changed_binding`, `pin_unavailable`, `unsupported`, `unavailable`), the existing catalog-not-found mapping where absence can be disclosed, and the host's cancellation/late-error mapping. Discovery can also report invalid cursor or unknown contract version. Map new reasons at the host boundary without reinterpreting v1 wire statuses. The schema describes 1.0 producers. An additive optional descriptive field can ship in a minor revision. A new authority, required field or changed pin/policy interpretation requires explicit negotiation and a new major. [Shared identities](00-integration-contracts.md) · [Scoped reads](06b-scoped-read-handoff.md) · [Governed reads](06c-governed-published-read.md)
 
+**2026-12-14 · [Anvai Lake I/O](06e-lake-io-transition.md#component-and-format-boundaries).**
+Keep direct immutable objects separate from table enrollment. New table
+protocols own their pin semantics. A catalog adapter cannot select a raw
+file fallback or turn a table read into a mutation.
+
 ## Repository and package boundaries
 
 **2026-12-14.** This is the current ownership map. A future source move

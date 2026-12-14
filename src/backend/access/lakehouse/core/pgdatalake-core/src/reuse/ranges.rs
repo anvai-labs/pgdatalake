@@ -3,14 +3,17 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
 
-use super::{scope, store};
+use super::{identity, store};
 use crate::storage::{ObjectMetadata, S3Options, StorageError, StorageIo};
 
 #[path = "instance.rs"]
+#[cfg(feature = "host-integration")]
 pub(crate) mod instance;
 #[path = "spill.rs"]
 mod spill;
+#[cfg(feature = "host-integration")]
 pub(crate) use instance::{current_client, Client};
+#[cfg(feature = "host-integration")]
 pub(crate) fn instance_enabled() -> bool {
     current_client().is_some_and(|c| c.available())
 }
@@ -63,6 +66,7 @@ fn cold(store: &Cold) -> std::sync::MutexGuard<'_, spill::Disk> {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
+#[cfg(feature = "host-integration")]
 pub(crate) fn set_disk_capacity(bytes: u64) {
     STORE.with(|pool| {
         let disk = locked(pool).disk.clone();
@@ -79,14 +83,17 @@ fn locked(pool: &Pool) -> std::sync::MutexGuard<'_, Index> {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
+#[cfg(feature = "host-integration")]
 thread_local! {
     static STORE: Pool = Pool::default();
 }
 
+#[cfg(feature = "host-integration")]
 pub(crate) fn set_validation_probe(probe: ValidationProbe) {
     STORE.with(|pool| locked(pool).probe = probe);
 }
 
+#[cfg(feature = "host-integration")]
 pub(crate) fn set_capacity(bytes: u64) {
     STORE.with(|pool| {
         let mut index = locked(pool);
@@ -104,6 +111,7 @@ pub(crate) fn set_capacity(bytes: u64) {
     });
 }
 
+#[cfg(feature = "host-integration")]
 pub(crate) fn clear() {
     STORE.with(|pool| {
         let mut index = locked(pool);
@@ -291,7 +299,7 @@ pub(crate) struct Lease {
     required: Option<Arc<str>>,
     private_backend: bool,
     probe_bytes: u64,
-    instance: Option<Client>,
+    backend: Backend,
     pool: Pool,
     disk: Cold,
     id: Id,
@@ -302,6 +310,7 @@ pub(crate) struct Lease {
 
 /// Called only for a planned unbound S3 data task. Never for delete files,
 /// metadata, speculative opens, local stores or a catalog-vended grant.
+#[cfg(feature = "host-integration")]
 pub(crate) fn bind(
     io: &mut StorageIo,
     s3: &S3Options,
@@ -317,14 +326,29 @@ pub(crate) fn bind(
         key,
         (table, snapshot, schema),
         STORE.with(Clone::clone),
-        instance,
-        None,
+        Binding {
+            partition: instance.as_ref().map_or(RangeDomain::Unscoped, |c| {
+                RangeDomain::Postgres(c.partition)
+            }),
+            private_backend: instance.as_ref().is_none_or(Client::private),
+            backend: instance
+                .filter(|c| !c.private())
+                .map_or(Backend::Local, Backend::Instance),
+            required: None,
+        },
     )
 }
 
-#[derive(Clone, Copy)]
-struct EmbeddedScope<'a> {
-    domain: Id,
+enum Backend {
+    Local,
+    #[cfg(feature = "host-integration")]
+    Instance(Client),
+}
+
+struct Binding<'a> {
+    partition: RangeDomain,
+    backend: Backend,
+    private_backend: bool,
     required: Option<&'a str>,
 }
 
@@ -347,19 +371,26 @@ pub(crate) fn bind_embedded(
         key,
         identity,
         data.owner.pool.clone(),
-        None,
-        Some(EmbeddedScope {
-            domain: data.domain,
+        Binding {
+            partition: if required.is_some() {
+                RangeDomain::Verified(data.domain)
+            } else {
+                RangeDomain::Embedded(data.domain)
+            },
+            backend: Backend::Local,
+            private_backend: false,
             required,
-        }),
+        },
     )
 }
 
 #[derive(Clone, Copy)]
 enum RangeDomain {
+    #[cfg(feature = "host-integration")]
     Postgres(Id),
     Embedded(Id),
     Verified(Id),
+    #[cfg(feature = "host-integration")]
     Unscoped,
 }
 
@@ -374,6 +405,7 @@ fn range_id(
     let mut hash = ring::digest::Context::new(&ring::digest::SHA256);
     hash.update(b"pgdatalake/parquet/range/v1");
     match domain {
+        #[cfg(feature = "host-integration")]
         RangeDomain::Postgres(partition) => {
             hash.update(b"pg");
             hash.update(&partition);
@@ -386,6 +418,7 @@ fn range_id(
             hash.update(b"verified-s3-data/v1");
             hash.update(&partition);
         }
+        #[cfg(feature = "host-integration")]
         RangeDomain::Unscoped => hash.update(b"unscoped"),
     }
     hash.update(&storage);
@@ -402,11 +435,14 @@ fn bind_in(
     key: &str,
     (table, snapshot, schema): (uuid::Uuid, i64, i64),
     pool: Pool,
-    instance: Option<Client>,
-    domain: Option<EmbeddedScope<'_>>,
+    binding: Binding<'_>,
 ) -> Result<(), StorageError> {
-    let required = domain.and_then(|scope| scope.required);
-    let private_backend = domain.is_none() && instance.as_ref().is_none_or(Client::private);
+    let Binding {
+        partition,
+        backend,
+        private_backend,
+        required,
+    } = binding;
     let (eligible, probe) = {
         let index = locked(&pool);
         (
@@ -414,9 +450,10 @@ fn bind_in(
             index.probe,
         )
     };
-    let authority = match domain {
-        Some(_) => io.scoped_data_authority.as_ref(),
-        None => io.reuse_authority(),
+    let authority = match partition {
+        RangeDomain::Embedded(_) | RangeDomain::Verified(_) => io.scoped_data_authority.as_ref(),
+        #[cfg(feature = "host-integration")]
+        RangeDomain::Postgres(_) | RangeDomain::Unscoped => io.reuse_authority(),
     };
     let ineligible = || {
         if required.is_some() {
@@ -450,16 +487,10 @@ fn bind_in(
     {
         return ineligible();
     }
-    let partition = match (domain, &instance) {
-        (Some(scope), _) if required.is_some() => RangeDomain::Verified(scope.domain),
-        (Some(scope), _) => RangeDomain::Embedded(scope.domain),
-        (None, Some(client)) => RangeDomain::Postgres(client.partition),
-        (None, None) => RangeDomain::Unscoped,
-    };
-    let object = scope::fingerprint(&[key]);
+    let object = identity::fingerprint(&[key]);
     let id = range_id(
         partition,
-        scope::handle_key(&authority.bucket, s3),
+        identity::handle_key(&authority.bucket, s3),
         (table, snapshot, schema),
         object,
     );
@@ -469,7 +500,7 @@ fn bind_in(
             required: required.map(Arc::from),
             private_backend,
             probe_bytes: probe.bytes(len),
-            instance: instance.filter(|c| !c.private()),
+            backend,
             disk,
             pool,
             id,
@@ -574,7 +605,11 @@ impl Lease {
             .inspect_err(|error| {
                 // An instance lease borrows the local policy gate only. Its
                 // failure must not evict a private copy with the same ID.
-                if self.instance.is_some() || matches!(error, StorageError::ReadInterrupted) {
+                #[cfg(feature = "host-integration")]
+                if matches!(self.backend, Backend::Instance(_)) {
+                    return;
+                }
+                if matches!(error, StorageError::ReadInterrupted) {
                     return;
                 }
                 let mut index = locked(&self.pool);
@@ -601,7 +636,7 @@ impl Lease {
         start: u64,
         size: u64,
     ) -> Result<Reply, StorageError> {
-        if self.object != scope::fingerprint(&[key])
+        if self.object != identity::fingerprint(&[key])
             || size == 0
             || start.checked_add(size).is_none_or(|end| end > self.len)
         {
@@ -611,10 +646,11 @@ impl Lease {
         let pin = self
             .pin
             .get_or_init(|| async {
-                let candidate = match &self.instance {
+                let candidate = match &self.backend {
                     _ if !self.may_reuse() => None,
-                    Some(client) => client.candidate(self.id),
-                    None => ReaderCache::from_pool(&self.pool).candidate(&self.id),
+                    #[cfg(feature = "host-integration")]
+                    Backend::Instance(client) => client.candidate(self.id),
+                    Backend::Local => ReaderCache::from_pool(&self.pool).candidate(&self.id),
                 };
                 if let Some((len, tag)) = candidate {
                     if len != self.len
@@ -664,9 +700,10 @@ impl Lease {
             response
         } else {
             if self.may_reuse() {
-                let hit = match &self.instance {
-                    Some(client) => client.lookup(self.id, self.len, pin, start, size),
-                    None => ReaderCache::from_pool(&self.pool)
+                let hit = match &self.backend {
+                    #[cfg(feature = "host-integration")]
+                    Backend::Instance(client) => client.lookup(self.id, self.len, pin, start, size),
+                    Backend::Local => ReaderCache::from_pool(&self.pool)
                         .lookup_tier(&self.id, self.len, pin, start, size),
                 };
                 if let Some((tier, bytes)) = hit {
@@ -700,9 +737,12 @@ impl Lease {
             response
         };
         if self.may_reuse() {
-            match &self.instance {
-                Some(client) => client.publish(self.id, self.len, pin, start, &response.0),
-                None => ReaderCache::from_pool(&self.pool).publish(
+            match &self.backend {
+                #[cfg(feature = "host-integration")]
+                Backend::Instance(client) => {
+                    client.publish(self.id, self.len, pin, start, &response.0);
+                }
+                Backend::Local => ReaderCache::from_pool(&self.pool).publish(
                     self.id,
                     self.len,
                     pin,

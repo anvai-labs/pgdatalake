@@ -305,7 +305,7 @@ fn read_u32(bytes: &mut &[u8]) -> Option<u32> {
     Some(u32::from_le_bytes(take(bytes, 4)?.try_into().unwrap()))
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "host-integration"))]
 mod tests {
     use crate::storage::ReadCancellation;
 

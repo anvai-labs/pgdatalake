@@ -6,6 +6,10 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+default = ["host-integration"]
+host-integration = ["rustix/net"]
+
 [lints]
 workspace = true
 
@@ -38,7 +42,7 @@ ring = "0.17"
 roaring = { version = "0.12.0", features = ["serde"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
-rustix = { version = "1", features = ["fs","net"] }
+rustix = { version = "1", features = ["fs"] }
 
 [dev-dependencies]
 tiny_http = "0.12"
@@ -49,3 +53,19 @@ arrow = { version = "60", default-features = false, features = ["ffi"] }
 [[example]]
 name = "local_run_arrow_fixture"
 crate-type = ["cdylib"]
+
+[[example]]
+name = "bound_publication_fixture"
+required-features = ["host-integration"]
+
+[[example]]
+name = "file_pass_forecast"
+required-features = ["host-integration"]
+
+[[example]]
+name = "managed_deletion_vector_fixture"
+required-features = ["host-integration"]
+
+[[example]]
+name = "projected_range_forecast"
+required-features = ["host-integration"]

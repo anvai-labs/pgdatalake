@@ -9,6 +9,7 @@
 
 // `deny` (not `forbid`) so that the single FFI boundary module may re-enable
 // unsafe (it needs the unsafe `#[no_mangle]` attribute) per RULES §4.
+#![cfg_attr(not(feature = "host-integration"), doc = include_str!("../reader-profile.md"))]
 #![deny(unsafe_code)]
 #![warn(clippy::all)]
 
@@ -18,13 +19,18 @@ pub use reuse::ranges::{ReaderCache, ValidationProbe};
 pub mod catalog;
 pub mod ffi;
 pub mod join_estimate;
+#[cfg(feature = "host-integration")]
 pub mod managed_delete;
+#[cfg(feature = "host-integration")]
 pub mod managed_visibility;
 pub mod manifest;
 pub mod parquet;
 mod physical_type;
+#[cfg(feature = "host-integration")]
 pub mod publication_credentials;
+#[cfg(feature = "host-integration")]
 pub mod publication_transport;
+#[cfg(feature = "host-integration")]
 pub mod publication_worker;
 pub mod published_reader;
 pub mod puffin;
@@ -33,16 +39,19 @@ pub mod read_estimate;
 mod read_parallel;
 pub mod read_pricing;
 mod read_profile;
-#[cfg(test)]
+#[cfg(all(test, feature = "host-integration"))]
 mod read_task_tests;
 mod read_tile;
 mod retained_batch;
 mod reuse;
 mod row_file;
 pub mod scan;
+#[cfg(feature = "host-integration")]
 pub mod session;
+#[cfg(feature = "host-integration")]
 pub mod snapshot_write;
 pub mod stat_bounds;
 pub(crate) mod stats_head;
 pub mod storage;
+#[cfg(feature = "host-integration")]
 pub mod writer;

@@ -5,6 +5,11 @@ for the proposed [Anvai Lake I/O Writer](06a-release-contract.md). Keep
 one implementation across host write paths. The Reader kit cannot qualify
 file emission, mutation, commit or repair.
 
+**2026-12-14 · [Anvai Lake I/O](06e-lake-io-transition.md#component-and-format-boundaries).**
+Writer is a sibling of Reader. The same file receipt must support a
+direct publication or a protocol-specific commit without requiring a
+Reader dependency. Keep publication and recovery outside the encoder.
+
 2026-12-13 UTC · Delivery contract for 05b, 05c, 07, 08, 15 and 22.
 Qualification belongs to the receipts in PROGRESS. Unqualified limits below
 are design choices. This contract adds no new write authority.

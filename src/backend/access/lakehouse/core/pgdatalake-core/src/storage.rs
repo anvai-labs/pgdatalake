@@ -6,21 +6,26 @@
 
 use std::{future::Future, sync::OnceLock, time::Duration};
 
-use object_store::{ObjectStore, PutPayload};
+use object_store::ObjectStore;
+#[cfg(feature = "host-integration")]
+use object_store::PutPayload;
 
 use crate::catalog::metadata::TableMetadata;
 use crate::parquet::{GroupReadPolicy, ReadWindowGrowth};
 use crate::read_profile::{measure, Timer};
 
+#[cfg(feature = "host-integration")]
 mod immutable;
-#[cfg(test)]
+#[cfg(all(test, feature = "host-integration"))]
 mod immutable_tests;
 #[cfg(target_os = "linux")]
 pub(crate) mod local_file;
 mod request_meter;
 mod transport;
+#[cfg(feature = "host-integration")]
 pub(crate) use request_meter::{begin_request_capture, end_request_capture};
 pub use request_meter::{RequestOutcomes, S3RequestMeter, S3RequestMetrics};
+#[cfg(feature = "host-integration")]
 pub(crate) use transport::set_enabled as set_read_transport_pool_enabled;
 use transport::{ProofConnector, ReadTransport, ScopedS3Connector, SingleResponse};
 
@@ -269,6 +274,7 @@ fn new_cache_scope(kind: &str) -> Result<String, StorageError> {
 }
 
 /// Observe interruption on the calling thread without unwinding through Rust.
+#[cfg(feature = "host-integration")]
 pub(crate) type ReadInterruptProbe = extern "C" fn() -> bool;
 
 /// Per-open cooperative cancellation for blocking native readers.
@@ -296,6 +302,7 @@ impl ReadCancellation {
 
 #[derive(Clone)]
 pub(crate) enum ReadInterrupt {
+    #[cfg(feature = "host-integration")]
     Probe(ReadInterruptProbe),
     Token(ReadCancellation),
 }
@@ -311,6 +318,7 @@ impl ReadInterrupt {
 
     fn interrupted(&self) -> bool {
         match self {
+            #[cfg(feature = "host-integration")]
             Self::Probe(f) => f(),
             Self::Token(token) => token.is_cancelled(),
         }
@@ -374,6 +382,7 @@ pub struct StorageIo {
     /// Present for a remote handle: its last clone drops its cache entries.
     pub(crate) scope_guard: Option<std::sync::Arc<crate::cache::ScopeGuard>>,
     store: std::sync::Arc<dyn ObjectStore>,
+    #[cfg(feature = "host-integration")]
     file_sink: Option<std::sync::Arc<immutable::FileSink>>,
     read_interrupt: Option<ReadInterrupt>,
     pub(crate) read_coalescing: bool,
@@ -462,7 +471,7 @@ static ORIGIN: std::sync::LazyLock<std::sync::Mutex<OriginMeter>> =
 fn origin_record(mut f: impl FnMut(&mut OriginCounters)) {
     // The tests of one process run in parallel, so a test that needs an
     // exact count captures what its own thread records.
-    #[cfg(test)]
+    #[cfg(all(test, feature = "host-integration"))]
     ORIGIN_CAPTURE.with(|capture| {
         if let Some(counters) = capture.borrow_mut().as_mut() {
             f(counters);
@@ -471,6 +480,7 @@ fn origin_record(mut f: impl FnMut(&mut OriginCounters)) {
     f(&mut ORIGIN.lock().unwrap().total);
 }
 
+#[cfg(feature = "host-integration")]
 pub(crate) fn origin_lifetime() -> OriginCounters {
     ORIGIN.lock().unwrap().total
 }
@@ -496,14 +506,14 @@ pub fn origin_reset() {
     meter.reset_at = meter.total;
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "host-integration"))]
 thread_local! {
     static REMOTE_OPENS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
 // What this thread's origin capture holds (tests only). The process's
 // counters are every test's at once.
-#[cfg(test)]
+#[cfg(all(test, feature = "host-integration"))]
 thread_local! {
     static ORIGIN_CAPTURE: std::cell::RefCell<Option<OriginCounters>> =
         const { std::cell::RefCell::new(None) };
@@ -511,13 +521,13 @@ thread_local! {
 
 /// Count this thread's origin operations until the matching
 /// `end_origin_capture`.
-#[cfg(test)]
+#[cfg(all(test, feature = "host-integration"))]
 pub(crate) fn begin_origin_capture() {
     ORIGIN_CAPTURE.with(|capture| *capture.borrow_mut() = Some(OriginCounters::default()));
 }
 
 /// Stop the capture started by `begin_origin_capture` and return its counters.
-#[cfg(test)]
+#[cfg(all(test, feature = "host-integration"))]
 pub(crate) fn end_origin_capture() -> OriginCounters {
     ORIGIN_CAPTURE.with(|capture| {
         capture
@@ -528,17 +538,17 @@ pub(crate) fn end_origin_capture() -> OriginCounters {
 }
 
 /// How many storage handles a remote location has opened on this thread.
-#[cfg(test)]
+#[cfg(all(test, feature = "host-integration"))]
 pub(crate) fn test_remote_opens() -> u64 {
     REMOTE_OPENS.with(std::cell::Cell::get)
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "host-integration"))]
 fn count_remote_open() {
     REMOTE_OPENS.with(|count| count.set(count.get() + 1));
 }
 
-#[cfg(not(test))]
+#[cfg(not(all(test, feature = "host-integration")))]
 fn count_remote_open() {}
 
 impl StorageIo {
@@ -558,6 +568,7 @@ impl StorageIo {
         Self::open_bound(loc, s3, None, transport::enabled(), Some(meter))
     }
 
+    #[cfg(feature = "host-integration")]
     pub(crate) fn open_bound_s3_with_credentials(
         loc: &Location,
         s3: &S3Options,
@@ -590,11 +601,15 @@ impl StorageIo {
         meter: Option<&S3RequestMeter>,
     ) -> Result<Self, StorageError> {
         let static_grant = credentials.is_none();
+        #[cfg(feature = "host-integration")]
         let mut file_sink = None;
         let store: Box<dyn ObjectStore> = match loc {
             Location::Local { root } => {
                 let local = open_local_store(root, local_stores_allowed())?;
-                file_sink = Some(immutable::FileSink::Local(local.clone()));
+                #[cfg(feature = "host-integration")]
+                {
+                    file_sink = Some(immutable::FileSink::Local(local.clone()));
+                }
                 Box::new(local)
             }
             Location::S3 { bucket, .. } => {
@@ -640,6 +655,7 @@ impl StorageIo {
                     ));
                 }
                 let s3 = b.build().map_err(|e| StorageError::Config(e.to_string()))?;
+                #[cfg(feature = "host-integration")]
                 if !scoped {
                     file_sink = Some(immutable::FileSink::s3(
                         s3.credentials().clone(),
@@ -692,7 +708,10 @@ impl StorageIo {
         {
             io.scoped_data_authority = Some(crate::reuse::store::Authority::s3(bucket, options));
         }
-        io.file_sink = file_sink.map(std::sync::Arc::new);
+        #[cfg(feature = "host-integration")]
+        {
+            io.file_sink = file_sink.map(std::sync::Arc::new);
+        }
         Ok(io)
     }
 
@@ -706,6 +725,7 @@ impl StorageIo {
             scope_id: scope.into(),
             scope_guard,
             store: std::sync::Arc::from(store),
+            #[cfg(feature = "host-integration")]
             file_sink: None,
             read_interrupt: None,
             group_read_policy: GroupReadPolicy::default(),
@@ -756,7 +776,7 @@ impl StorageIo {
 
     /// `test_handle` with what a remote handle carries: its last clone drops
     /// the entries it filled under `scope`.
-    #[cfg(test)]
+    #[cfg(all(test, feature = "host-integration"))]
     pub(crate) fn test_remote_handle(store: Box<dyn ObjectStore>, scope: &str) -> Self {
         let mut handle = Self::test_handle(store, scope);
         handle.scope_guard = Some(std::sync::Arc::new(crate::cache::ScopeGuard::new(
@@ -767,12 +787,13 @@ impl StorageIo {
 
     /// Give a test handle the principal an unbound handle opened with
     /// `bucket` and `s3` would carry.
-    #[cfg(test)]
+    #[cfg(all(test, feature = "host-integration"))]
     pub(crate) fn test_with_authority(mut self, bucket: &str, s3: &S3Options) -> Self {
         self.authority = Some(crate::reuse::store::Authority::s3(bucket, s3));
         self
     }
 
+    #[cfg(feature = "host-integration")]
     pub(crate) fn with_read_interrupt(mut self, probe: Option<ReadInterruptProbe>) -> Self {
         if let Some(probe) = probe {
             self.read_interrupt = Some(ReadInterrupt::Probe(probe));
@@ -1093,6 +1114,7 @@ impl StorageIo {
     }
 
     /// Hash a complete object without retaining its contents or using the scan cache.
+    #[cfg(feature = "host-integration")]
     pub(crate) fn sha256_bounded(
         &self,
         key: &str,
@@ -1114,6 +1136,7 @@ impl StorageIo {
 
     /// Read the complete body for the manifest decoder, using the same range
     /// and deadline as reconciliation.
+    #[cfg(feature = "host-integration")]
     pub(crate) fn get_bytes_bounded(
         &self,
         key: &str,
@@ -1219,6 +1242,7 @@ impl StorageIo {
 
     /// Atomically create an object. A key collision never replaces existing
     /// bytes, including when storage retries a write whose reply was lost.
+    #[cfg(feature = "host-integration")]
     pub(crate) fn put_bytes_new(&self, key: &str, data: Vec<u8>) -> Result<(), StorageError> {
         use object_store::{PutMode, PutOptions};
         let path = Self::full_path(key);
@@ -1244,6 +1268,7 @@ impl StorageIo {
     /// PUT one object (used by later write-path slices; exposed now so the
     /// fixture example can verify the roundtrip).
     #[allow(dead_code)]
+    #[cfg(feature = "host-integration")]
     pub fn put_bytes(&self, key: &str, data: Vec<u8>) -> Result<(), StorageError> {
         let path = Self::full_path(key);
         {
@@ -1373,7 +1398,7 @@ fn maybe_gunzip(bytes: Vec<u8>) -> Result<Vec<u8>, StorageError> {
 #[path = "storage/conditional_tests.rs"]
 mod conditional_tests;
 
-#[cfg(test)]
+#[cfg(all(test, feature = "host-integration"))]
 mod tests {
     #[test]
     fn cache_scope_encoding_is_injective() {

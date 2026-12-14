@@ -7,9 +7,11 @@
 //! The encoder and scoped reader use standard Iceberg and Puffin framing.
 //! A live fixture compares the same pinned rows with Trino.
 
+#[cfg(feature = "host-integration")]
 mod encode;
 mod selected;
 
+#[cfg(feature = "host-integration")]
 pub use encode::{encode_deletion_vector, EncodedDeletionVector};
 pub(crate) use selected::PuffinDvReader;
 
@@ -219,6 +221,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "host-integration")]
     fn descriptor_free_dv_checks_each_framing_before_bitmap_decode() {
         let fixture = fixture_puffin_bytes();
         let generated =

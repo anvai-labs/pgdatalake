@@ -18,7 +18,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, LazyLock, Mutex};
 
-use crate::reuse::scope::fingerprint;
+use crate::reuse::identity::fingerprint;
 use crate::storage::S3Options;
 
 /// What a statement may reuse from earlier statements (spec 23 §6). `root`,
@@ -30,6 +30,7 @@ pub(crate) enum ReuseMetadata {
     /// Nothing: every handle fetches every metadata object whole.
     Off,
     /// A handle's first read of a stored object asks the provider first.
+    #[cfg(feature = "host-integration")]
     Validate,
     /// Verify actual one-byte body access and the returned identity.
     Auto,
@@ -41,6 +42,7 @@ thread_local! {
 
 /// Set what a statement may reuse across statements. Read at each read of a
 /// metadata object, as `lakehouse.cache_enabled` is.
+#[cfg(feature = "host-integration")]
 pub(crate) fn set_mode(mode: ReuseMetadata) {
     MODE.with(|cell| cell.set(mode));
 }
@@ -73,16 +75,16 @@ pub(crate) fn s3_validator(tag: &str) -> bool {
 
 /// Tests share one process and run in parallel, so a test forces the mode
 /// on its own thread and never writes another test's.
-#[cfg(test)]
+#[cfg(all(test, feature = "host-integration"))]
 pub(crate) fn test_mode(mode: ReuseMetadata) -> ModeOverride {
     ModeOverride(MODE.with(|cell| cell.replace(mode)))
 }
 
 /// Restores the mode that `test_mode` replaced.
-#[cfg(test)]
+#[cfg(all(test, feature = "host-integration"))]
 pub(crate) struct ModeOverride(ReuseMetadata);
 
-#[cfg(test)]
+#[cfg(all(test, feature = "host-integration"))]
 impl Drop for ModeOverride {
     fn drop(&mut self) {
         MODE.with(|cell| cell.set(self.0));
@@ -191,6 +193,7 @@ impl Store {
 
     /// Lower or raise the byte cap, evicting what no longer fits, longest
     /// unused first.
+    #[cfg(feature = "host-integration")]
     pub(crate) fn set_max_bytes(&self, max_bytes: u64) {
         let mut inner = self.lock();
         inner.max_bytes = max_bytes;
@@ -285,7 +288,7 @@ impl Store {
     }
 
     /// (entries, payload bytes held).
-    #[cfg(test)]
+    #[cfg(all(test, feature = "host-integration"))]
     pub(crate) fn stats(&self) -> (usize, u64) {
         let inner = self.lock();
         (inner.map.len(), inner.used)
@@ -355,6 +358,7 @@ impl Counters {
         }
     }
 
+    #[cfg(feature = "host-integration")]
     fn since(self, reset_at: Self) -> Self {
         Self {
             validate_gets: self.validate_gets.saturating_sub(reset_at.validate_gets),
@@ -381,6 +385,7 @@ pub(crate) enum Event {
 #[derive(Default)]
 struct Ledger {
     total: Counters,
+    #[cfg(feature = "host-integration")]
     reset_at: Counters,
 }
 
@@ -408,12 +413,14 @@ pub(crate) fn record(event: Event) {
 }
 
 /// The validator's counters since the last diagnostic reset.
+#[cfg(feature = "host-integration")]
 pub fn snapshot() -> Counters {
     let ledger = ledger();
     ledger.total.since(ledger.reset_at)
 }
 
 /// Move the diagnostic reset baseline to the current totals.
+#[cfg(feature = "host-integration")]
 pub fn reset() {
     let mut ledger = ledger();
     ledger.reset_at = ledger.total;
@@ -422,13 +429,13 @@ pub fn reset() {
 /// Count this thread's events until the matching `end_capture`. The ledger
 /// is process-global and the test harness runs tests in parallel, so an
 /// exact assertion needs attribution to one thread.
-#[cfg(test)]
+#[cfg(all(test, feature = "host-integration"))]
 pub(crate) fn begin_capture() {
     CAPTURE.with(|capture| *capture.borrow_mut() = Some(Counters::default()));
 }
 
 /// Stop the capture started by `begin_capture` and return its counters.
-#[cfg(test)]
+#[cfg(all(test, feature = "host-integration"))]
 pub(crate) fn end_capture() -> Counters {
     CAPTURE.with(|capture| {
         capture

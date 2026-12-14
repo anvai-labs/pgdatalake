@@ -41,6 +41,7 @@ pub fn enabled() -> bool {
 /// cold-warm A/B in one backend). Safe by §6.2 — a cleared entry is a
 /// miss, never a wrong answer.
 pub fn clear() {
+    #[cfg(feature = "host-integration")]
     crate::reuse::ranges::clear();
     let mut inner = global().inner.lock().unwrap();
     inner.map.clear();
@@ -350,7 +351,7 @@ impl BlockCache {
     }
 
     /// The entry count and the bytes kept under the storage handle `scope`.
-    #[cfg(test)]
+    #[cfg(all(test, feature = "host-integration"))]
     pub(crate) fn scoped_entries(&self, scope: &str) -> (usize, u64) {
         let inner = self.inner.lock().unwrap();
         inner
@@ -468,7 +469,7 @@ pub fn cached_get_range(
     global().get_range(io, "", key, offset, len)
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "host-integration"))]
 mod tests {
     use super::*;
 

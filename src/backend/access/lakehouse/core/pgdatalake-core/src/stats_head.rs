@@ -26,6 +26,8 @@
 //! per schema field, the manifest metrics of the snapshot's planned data
 //! files ([`crate::stat_bounds`]).
 
+#![cfg(feature = "host-integration")]
+
 use std::collections::{HashMap, VecDeque};
 use std::sync::{LazyLock, Mutex};
 
