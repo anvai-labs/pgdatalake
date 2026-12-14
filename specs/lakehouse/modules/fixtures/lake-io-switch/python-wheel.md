@@ -29,3 +29,35 @@ counts, retention limits, revocation and sink errors. All 21 AWS Emulator
 1.0.580 cases passed, including replacement and recovery of cached data.
 This does not test a live cloud service, a deployed package switch or
 durable S3 validator recovery through Python.
+
+## Recovering a Glue winner
+
+2026-12-14 · Local Linux dev wheel on the #341 baseline. Follow the
+[installed package and pinned emulator procedure](../../../../../src/backend/access/lakehouse/core/pgdatalake-python/README.md).
+The new [restart fixture](../../../../../src/test/lakehouse/fixtures/validator_restart.py)
+initially stopped at the missing `S3DataValidatorLimits` import.
+After implementation the directory check and all 22 Glue cases passed.
+
+* The host used a private temporary SQLite database with one principal
+  and enrolled route. The first insert committed the winning digest and
+  assignment. The conflicting insert changed zero rows. The sidecar
+  lived outside the database. Each worker reopened the winning row.
+* AWS Emulator 1.0.580 supplied the Glue lookup. For this case an
+  observable loopback S3 fixture supplied the conditional data reads.
+  The first process read field 7 with the expected six values with
+  retention off and on. The second encountered one failed condition on
+  the same-length replacement before any batch. A third process
+  recovered the original rows after restoration.
+* A warm owner could not rescue missing, partial, changed or over-budget
+  evidence. A changed storage endpoint, stale generation or revoked grant
+  failed. The directory API refused a policy or a pin in isolation.
+* Four independent mutations of the installed Python wrapper failed the
+  fixture. Restricting catalog identity to cached opens refused the cold
+  read. Trusting the supplied bytes' own hash, dropping the requirement
+  on a missing sidecar or overriding enrolled limits admitted a negative
+  case. Each mutation ran in a separate copy of the installed package.
+
+The SQLite database models trust and first-writer selection in a private
+directory. This exercise does not establish production authentication,
+crash durability under power loss, concurrent failover or a live cloud
+provider guarantee.

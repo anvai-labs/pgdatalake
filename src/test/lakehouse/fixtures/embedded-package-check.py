@@ -30,7 +30,7 @@ def reader_artifact():
 
 
 def read(root, published_root, pointer):
-    from pgdatalake_embedded import Enrollment, RecordedRun, scan_local
+    from pgdatalake_embedded import Enrollment, RecordedRun, S3DataValidatorLimits, scan_local
 
     artifact = reader_artifact()
     source = json.loads(VECTOR_PATH.read_bytes())
@@ -45,6 +45,19 @@ def read(root, published_root, pointer):
         scan_local(enrollment, assignment, directory=directory, published_root=published_root,
                    metadata_uri=f"{published_root}/metadata/{pointer.name}", metadata_sha256=digest,
                    authorize=permit, on_batch=receive, **limits)
+
+    for enrolled, assigned in (
+        (replace(enrollment, validator_limits=S3DataValidatorLimits(2, 4096)), run),
+        (enrollment, replace(run, validator_sha256=bytes(32))),
+    ):
+        try:
+            scan_local(enrolled, assigned, directory=root, published_root=published_root,
+                       metadata_uri=f"{published_root}/metadata/{pointer.name}", metadata_sha256=digest,
+                       authorize=lambda: 7, on_batch=batches.append)
+        except ValueError as error:
+            assert "S3" in str(error) and not batches
+        else:
+            raise AssertionError("directory scan ignored S3 evidence")
 
     # A missing directory distinguishes an authorized filesystem open
     # from a refusal made before the host acquired a directory handle.

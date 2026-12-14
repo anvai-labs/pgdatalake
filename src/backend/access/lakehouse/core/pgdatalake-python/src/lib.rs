@@ -9,7 +9,10 @@ use pgdatalake_core::{
     catalog::run_input::{RunRecord, RunRequest},
     published_reader::{
         local_run::{LocalPublishedTable, LocalRunBinding},
-        run::{RecordedRun, RunAccess, RunEnrollment, RunReadLimits, RunReadOptions, RunStream},
+        run::{
+            RecordedRun, RunAccess, RunEnrollment, RunReadLimits, RunReadOptions, RunStream,
+            S3DataValidatorLimits, S3DataValidators,
+        },
         s3_run::S3PublishedTable,
         ReadCancellation, ReadWindowGrowth, RetainedBatch, StorageCredentials, VisibleReadError,
     },
@@ -26,7 +29,33 @@ use serde::Deserialize;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+struct ValidatorLimits {
+    max_files: usize,
+    max_string_bytes: usize,
+}
+
+impl ValidatorLimits {
+    fn limits(&self) -> S3DataValidatorLimits {
+        S3DataValidatorLimits {
+            max_files: self.max_files,
+            max_string_bytes: self.max_string_bytes,
+        }
+    }
+}
+
+#[pyfunction]
+fn validator_wire_limit(max_files: usize, max_string_bytes: usize) -> usize {
+    S3DataValidatorLimits {
+        max_files,
+        max_string_bytes,
+    }
+    .max_sidecar_bytes()
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Host {
+    validator_limits: Option<ValidatorLimits>,
     installation: String,
     authority: String,
     profile: String,
@@ -129,12 +158,16 @@ impl Worker {
     }
 
     fn options(&self) -> RunReadOptions {
-        RunReadOptions::from(RunReadLimits {
+        let options = RunReadOptions::from(RunReadLimits {
             max_outstanding_batches: self.host.max_batches,
             max_retained_bytes: self.host.max_bytes,
             cancellation: ReadCancellation::default(),
         })
-        .with_read_window_growth(self.host.read_window_growth)
+        .with_read_window_growth(self.host.read_window_growth);
+        match &self.host.validator_limits {
+            Some(policy) => options.require_data_validators(policy.limits()),
+            None => options,
+        }
     }
 
     fn grant(&self, error: &RefCell<Option<PyErr>>) -> Result<RunAccess, VisibleReadError> {
@@ -236,9 +269,9 @@ impl Worker {
         py: Python<'_>,
         endpoint: &str,
         region: String,
-        access_key_id: String,
-        secret_access_key: String,
+        credentials: (String, String),
         resolve: Py<PyAny>,
+        evidence: Option<(&[u8], &[u8])>,
     ) -> PyResult<()> {
         py.detach(|| {
             let mut table =
@@ -246,6 +279,20 @@ impl Worker {
                     .map_err(|e| scan_error(&e))?;
             let errors = RefCell::new(None);
             let mut options = self.options();
+            if let Some((digest, bytes)) = evidence {
+                let policy = self
+                    .host
+                    .validator_limits
+                    .as_ref()
+                    .ok_or_else(|| PyValueError::new_err("missing validator policy"))?;
+                let pin = digest
+                    .try_into()
+                    .map_err(|_| PyValueError::new_err("expected a SHA-256 digest"))?;
+                let proof = S3DataValidators::recover_sidecar(bytes, pin, policy.limits())
+                    .map_err(|e| scan_error(&e))?;
+                options = options.with_data_validators(proof);
+            }
+            let (access_key_id, secret_access_key) = credentials;
             if let Some(identity) = &self.host.native_catalog {
                 table = table.with_catalog_identity(&identity.each_ref().map(String::as_str));
             }
@@ -276,6 +323,7 @@ impl Worker {
 
 #[pymodule(name = "_native")]
 fn native(module: &Bound<'_, PyModule>) -> PyResult<()> {
+    module.add_function(wrap_pyfunction!(validator_wire_limit, module)?)?;
     module.add_class::<ReaderCache>()?;
     module.add_class::<Worker>()
 }

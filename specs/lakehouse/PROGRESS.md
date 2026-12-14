@@ -28,6 +28,10 @@ The local controls cover inner loops, catalog requests and temporary I/O.
 
 ## Anvai Lake I/O distribution
 
+2026-12-14 UTC · [Installed Glue restart](modules/fixtures/lake-io-switch/python-wheel.md#recovering-a-glue-winner)
+restores required S3 validators in fresh workers. The private fixture
+store models one trusted host. Production store qualification remains open.
+
 2026-12-14 UTC · [Installed Python Reader](modules/fixtures/lake-io-switch/python-wheel.md)
 removed the PostgreSQL ABI from the Linux wheel. Local and emulator reads
 passed. Recovery against a durable host store remains open.

@@ -8,6 +8,22 @@ from ._native import ReaderCache as ReaderCache
 
 
 @dataclass(frozen=True)
+class S3DataValidatorLimits:
+    """Required S3 evidence policy, selected independently of the run store."""
+    max_files: int
+    max_string_bytes: int
+
+    def __post_init__(self):
+        for limit in (self.max_files, self.max_string_bytes):
+            if type(limit) is not int or limit < 0:
+                raise ValueError("expected nonnegative integer validator limits")
+
+    def max_sidecar_bytes(self):
+        """Read at most one extra byte and reject any excess."""
+        return _native.validator_wire_limit(self.max_files, self.max_string_bytes)
+
+
+@dataclass(frozen=True)
 class Enrollment:
     """Independent host enrollment for a direct whole-table grant."""
     installation: str
@@ -17,6 +33,7 @@ class Enrollment:
     generation: int
     table_uuid: str
     reference: str = "main"
+    validator_limits: S3DataValidatorLimits | None = None
 
 
 @dataclass(frozen=True)
@@ -26,6 +43,7 @@ class RecordedRun:
     alias: str
     request: bytes
     record: bytes
+    validator_sha256: bytes | None = None
 
     @classmethod
     def exact(cls, enrollment, *, run_id, alias, source, snapshot_id, schema_id,
@@ -58,6 +76,8 @@ def scan_local(enrollment, run, *, directory, published_root, metadata_uri, meta
     The host selects the directory and metadata digest under a direct read grant.
     Use read_window_growth="bulk" only when you expect to consume the full input.
     """
+    if enrollment.validator_limits is not None or run.validator_sha256 is not None:
+        raise ValueError("S3 validator evidence requires an S3 route")
     worker = _worker(enrollment, run, published_root, authorize, on_batch, max_batches, max_bytes,
                      read_window_growth)
     worker.scan_local(directory, metadata_uri, metadata_sha256)

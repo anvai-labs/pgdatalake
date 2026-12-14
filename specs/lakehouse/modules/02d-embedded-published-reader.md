@@ -40,6 +40,24 @@ let options = RunReadOptions::from(limits)
     .with_data_validators(proof);
 ```
 
+**Installed Python recovery · 2026-12-14.** For Glue/S3, select
+`Enrollment.validator_limits` independently of the winner's
+`RecordedRun.validator_sha256` and the supplied `scan_glue` keyword
+`validator_sidecar`. All three absent preserves the immutable-source
+contract. Otherwise require all three. The directory API refuses S3
+policy or pins. Keep v1 request and record bytes unchanged.
+
+Persist the sidecar before committing its digest with the winning
+assignment in the host's trusted store. Recover exactly that assignment
+by installation, principal, route, run and alias. Check the current
+enrollment independently, rotate generation on route or grant change,
+and fence stale winners. A failed restore is terminal. Charge the wire
+buffer separately and reject a valid prefix followed by excess bytes.
+The native Reader owns verification and decoding. Identify the Glue
+endpoint, catalog ID, database and name even with range retention off.
+Recheck grants, inventory and file conditions on every open. This
+capability does not enable a deployment or change provider defaults.
+
 **Distribution · 2026-12-13.** Run the [v1 kit](reader-conformance.md)
 from a verified directory independent of the Cargo checkout. Record its
 digest with the workspace identity for each host. A packaged Python scan

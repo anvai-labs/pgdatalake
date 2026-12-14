@@ -32,6 +32,7 @@ class Distribution(unittest.TestCase):
         (self.output / kit.ARCHIVES["stock"]).unlink()
         kit.unpack(self.output, self.pin, "reader", self.dest)
         self.assertTrue((self.dest / kit.FIXTURES / "embedded_reader_fixture.py").is_file())
+        self.assertTrue((self.dest / kit.FIXTURES / "validator_restart.py").is_file())
         self.assertFalse((self.dest / kit.LAKE).exists())
         with self.assertRaises(FileExistsError):
             kit.unpack(self.output, self.pin, "reader", self.dest)

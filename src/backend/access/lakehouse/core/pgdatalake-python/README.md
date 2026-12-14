@@ -70,3 +70,38 @@ python src/test/lakehouse/fixtures/glue-emulator-read-check.py "$work/root/opt/a
 ```
 
 The worker uses the emulator's generated CA for SDK and native S3 calls. The successful receipt includes snapshot `9007199254740993`, field 7 and six rows. The same run exercises a missing table, a regular external table, an out-of-scope metadata pointer and grants revoked before lookup and between Glue and S3. [Glue smoke and full call example](../../../../../test/lakehouse/fixtures/glue-emulator-read-check.py) · [AWS Emulator](https://docs.aws.amazon.com/emulator/latest/userguide/)
+
+## Restoring S3 validators for Glue
+
+If enrolled data objects can be replaced, recover the original assignment
+and a 32-byte SHA-256 from your trusted store on each attempt. Persist
+the [v1 sidecar](../../../../../../specs/lakehouse/23-reader-reuse.md#recovering-recorded-s3-evidence--2026-12-14)
+before committing its digest with the winner. Bind the winner to the
+principal, installation, route, generation, run ID and alias. Fence
+rollback and rotate the generation on grant or route changes. Never
+compute the expected digest from the bytes being restored.
+
+```python
+from dataclasses import replace
+from pgdatalake_embedded import S3DataValidatorLimits
+from pgdatalake_embedded.glue import scan_glue
+
+policy = S3DataValidatorLimits(enrolled_file_cap, enrolled_string_budget)
+host = replace(enrollment, validator_limits=policy)
+run = replace(original_run, validator_sha256=winner_digest)
+limit = policy.max_sidecar_bytes()
+with open(sidecar_path, "rb") as source:
+    payload = source.read(limit + 1)
+if len(payload) > limit:
+    raise ValueError("oversized validator evidence")
+scan_glue(host, run, validator_sidecar=payload, **grant_and_route_options)
+```
+
+The example uses a regular file. For remote storage enforce timeouts,
+bound the transport and check EOF. Budget both the wire buffer and the
+owned proof for every active scan. The policy counts files and UTF-8
+capacities, including identity fields. A partial configuration fails
+even on a warm read. The directory API refuses this S3 contract. Retain
+the immutable-key guarantee for metadata and delete files, and for all
+objects if you omit this policy. Hosts must still authenticate the
+publication and supply a live direct grant.

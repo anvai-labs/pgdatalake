@@ -196,6 +196,13 @@ durable winner selection, refusal on stale or absent references and
 restart with its actual trust store. A local codec test cannot qualify a
 host, change an installed package or authorize a release switch.
 
+**2026-12-14 · Python Glue recovery.** The [02d host contract](02d-embedded-published-reader.md)
+keeps required policy, the winning digest and the replaceable sidecar
+independent. Exercise cold restart, losing publication, missing evidence,
+route change and equal-length replacement with the installed wheel.
+A private local winner store models a trusted host. Deployment still
+requires independent proof of store authentication and rollback fencing.
+
 ### In-tree dependency check
 
 **2026-12-14 · Stage B build contract.** Build one package in two
