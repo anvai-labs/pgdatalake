@@ -20,7 +20,7 @@ meaning of a v1 pin or broaden active profiles through a cache setting.
 
 ### Recorded S3 data validators
 
-**2026-12-14 · Rust only.** For [02d](modules/02d-embedded-published-reader.md)
+**2026-12-14 · Rust and embedded hosts.** For [02d](modules/02d-embedded-published-reader.md)
 recorded main snapshots, a trusted host can supply
 [`S3DataValidators`](../../src/backend/access/lakehouse/core/pgdatalake-core/src/published_reader/run.rs)
 separately from the v1 run record. The host authenticates this evidence
@@ -55,7 +55,10 @@ ETag alone provides no cryptographic proof of content or publisher.
 
 [Local controls](modules/fixtures/lake-io-switch/data-validators.md)
 cover the mechanism. Existing opens without evidence retain their source
-assumptions. No SQL, Python or ProximaDB adapter opts in here. A host
+assumptions. The installed [Python Glue adapter](modules/fixtures/lake-io-switch/python-wheel.md#recovering-a-glue-winner)
+can opt in with an enrolled policy and a sidecar. ProximaDB's
+[embedded reader](https://github.com/anvai-labs/proximaDB/tree/6cf0f1f11a4b5d7d19d89211dd6d36014a43e022/integrations/anvai-reader)
+accepts a trusted typed map. SQL defaults are unchanged. A host
 cannot rely on this mechanism for a switch until it can recover the
 trusted mapping and refuse its absence across retries and rollback.
 
@@ -1444,6 +1447,13 @@ handle from its checked mapping and validates the retained candidate
 under that handle. Recorded direct S3 uses a separate opted-in host
 budget and an independent lease on each open. Preserve §4 statement
 scope and the per-handle block cache lifetime.
+
+## Superseded · 2026-12-14
+
+The original recorded S3 section was labelled **Rust only** and stated
+“No SQL, Python or ProximaDB adapter opts in here.” The installed Glue
+fixture and the ProximaDB adapter now cover opt-in use. This changes
+host availability only. The publication trust requirements still apply.
 
 ## Superseded · 2026-12-13
 

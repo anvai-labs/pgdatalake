@@ -27,7 +27,7 @@ def publication(host, run, origin, region, objects, paths):
     return raw
 
 
-def restart_cases(script, ready, directory, host, run, origin, region, objects, paths, preconditions):
+def restart_cases(script, ready, directory, host, run, origin, region, objects, paths, preconditions, probes, traffic):
     # This disposable database has one enrolled principal and one Glue route.
     raw = publication(host, run, origin, region, objects, paths)
     sidecar = directory / "publication.bin"
@@ -46,6 +46,10 @@ def restart_cases(script, ready, directory, host, run, origin, region, objects, 
                        input=json.dumps(ready), text=True, check=True)
 
     worker("original")
+    # Only the second cached open should validate an existing candidate.
+    assert sorted(p for p in probes if p in paths) == sorted(paths), "missing conditional warm probes"
+    actual = [item for item in traffic if item[0] in paths]
+    assert sorted(actual[-2:]) == sorted((p, True, 1) for p in paths), actual
     first = paths[0]
     body = objects[first]
     objects[first] = body[:-1] + bytes([body[-1] ^ 1])
@@ -57,7 +61,7 @@ def restart_cases(script, ready, directory, host, run, origin, region, objects, 
 
 
 def reopen(directory, mode, table, region, root, key, secret, other_origin):
-    from embedded_reader_fixture import exact_score_receipt
+    from embedded_reader_fixture import VECTOR_PATH, exact_score_receipt
     from pgdatalake_embedded import Enrollment, RecordedRun, ReaderCache, S3DataValidatorLimits
     from pgdatalake_embedded.glue import scan_glue
 
@@ -70,7 +74,7 @@ def reopen(directory, mode, table, region, root, key, secret, other_origin):
     limits = S3DataValidatorLimits(2, 4096)
     assert limits.max_sidecar_bytes() == 136 + 2 * 16 + 4096
     host = Enrollment("trial", "glue-sales", "emulator-glue-s3", "orders", 1,
-                      json.loads(record)["inputs"]["orders"]["table_uuid"], validator_limits=limits)
+                      json.loads(VECTOR_PATH.read_bytes())["table"]["table_uuid"], validator_limits=limits)
     assert epoch == host.generation
     with (directory / "publication.bin").open("rb") as src:
         raw = src.read(limits.max_sidecar_bytes() + 1)
@@ -96,6 +100,7 @@ def reopen(directory, mode, table, region, root, key, secret, other_origin):
         cache = ReaderCache(1 << 20)
         scan(cache=cache)
         scan(cache=cache)
+        scan(ValueError, cache=cache, enrollment=replace(host, table_uuid=str(UUID(int=0))))
         scan(ValueError, cache=cache, endpoint=other_origin)
         scan(ValueError, cache=cache, payload=None)
         scan(ValueError, cache=cache, assignment=replace(run, validator_sha256=None), payload=None)

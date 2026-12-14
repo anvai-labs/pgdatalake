@@ -105,11 +105,11 @@ def exercise(ready, directory):
                for p in directory.rglob("*") if p.is_file()}
     large, small = (f"/{BUCKET}/orders/data/{f['id']}" for f in vector["data_files"])
     assert len(objects[large]) > 2048 >= len(objects[small])
-    traffic, preconditions, interrupt = [], [], {}
+    traffic, preconditions, interrupt, probes = [], [], {}, []
     with revocable_origins(objects, traffic=traffic, preconditions=preconditions,
-                           interrupt=interrupt) as (origin, _, _):
+                           interrupt=interrupt, probes=probes) as (origin, _, _):
         restart_cases(__file__, ready, directory, host, run, origin, REGION, objects,
-                      (large, small), preconditions)
+                      (large, small), preconditions, probes, traffic)
         cases.append("validator_restart")
         default = ReaderCache(memory_bytes=1 << 20)
         prefix = ReaderCache(memory_bytes=1 << 20, range_validation_prefix=True)
