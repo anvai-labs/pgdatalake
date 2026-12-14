@@ -1167,9 +1167,17 @@ pub(crate) fn plan_snapshot(
             }
         };
         let (io, key) = open_child(&mle.manifest_path)?;
-        let bytes = match &mut capture {
-            Some(walk) => walk.read(&io, &key)?,
-            None => crate::reuse::validate::read(&io, &key)?,
+        let bytes = if manifest_sha256.is_some() {
+            // Only a recorded REST or native S3 run supplies this witness.
+            // A valid Avro header alone can otherwise look like an empty
+            // manifest, even with storage reuse disabled.
+            let (bytes, metadata) = io.recorded_manifest(&key, mle.manifest_length)?;
+            if let Some(walk) = &mut capture {
+                walk.record(&bytes, metadata);
+            }
+            bytes
+        } else {
+            crate::reuse::validate::read(&io, &key)?
         };
         let (entries, can_prune_by_partition) = manifests.entries(&bytes, mle, spec)?;
         if matches!(scope, SnapshotScope::Replacement) {

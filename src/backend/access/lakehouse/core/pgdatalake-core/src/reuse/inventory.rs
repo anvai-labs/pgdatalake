@@ -321,13 +321,11 @@ pub(crate) struct Collection<'a> {
 }
 
 impl Collection<'_> {
-    pub(crate) fn read(&mut self, io: &StorageIo, key: &str) -> Result<Vec<u8>, StorageError> {
-        let (bytes, metadata) = io.get_bytes_with_meta(key, None)?;
-        if self.remaining > 0 && self.capture(&bytes, metadata).is_none() {
+    pub(crate) fn record(&mut self, bytes: &[u8], metadata: ObjectMetadata) {
+        if self.remaining > 0 && self.capture(bytes, metadata).is_none() {
             self.remaining = 0;
             self.proofs = Vec::new();
         }
-        Ok(bytes)
     }
 
     fn capture(&mut self, bytes: &[u8], metadata: ObjectMetadata) -> Option<()> {
@@ -398,6 +396,60 @@ impl Write for Bounded {
 mod tests {
     use super::*;
 
+    // The SDK can resume a truncated response and report only the first
+    // response's object metadata. A proof must never combine these bodies.
+    #[test]
+    fn one_byte_proof_must_not_resume_after_headers() {
+        use crate::storage::{Location, S3Options, S3RequestMeter};
+        use std::io::{BufRead, BufReader};
+        use std::net::{TcpListener, TcpStream};
+        let server = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = server.local_addr().unwrap();
+        let key = "table/manifest.avro";
+        let location = Location::S3 {
+            bucket: "fixture".into(),
+            key: key.into(),
+        };
+        let s3 = S3Options {
+            endpoint: Some(format!("http://{address}")),
+            region: Some("us-east-1".into()),
+            access_key_id: Some("fixture".into()),
+            secret_access_key: Some("fixture".into()),
+            path_style: true,
+        };
+        let meter = S3RequestMeter::default();
+        let io = StorageIo::open_bound_s3_metered(&location, &s3, &meter).unwrap();
+        let tag = "\"0123456789abcdeffedcba9876543210\"";
+        let worker = std::thread::spawn(move || {
+            for (total, body) in [(8192, ""), (8193, "O")] {
+                let (mut stream, _) = server.accept().unwrap();
+                let mut reader = BufReader::new(&mut stream);
+                let mut request = String::new();
+                while !request.ends_with("\r\n\r\n") {
+                    if reader.read_line(&mut request).unwrap() == 0 {
+                        assert_eq!(total, 8193);
+                        return;
+                    }
+                }
+                let request = request.to_ascii_lowercase();
+                assert!(request.contains("range: bytes=0-0"));
+                assert!(request.contains(&format!("if-match: {tag}")));
+                write!(stream,"HTTP/1.1 206 Partial Content\r\nContent-Length: 1\r\nContent-Range: bytes 0-0/{total}\r\nETag: {tag}\r\nConnection: close\r\n\r\n{body}").unwrap();
+            }
+        });
+        let proof = Proof {
+            tag: tag.into(),
+            length: 8192,
+            prefix: sha256(b"O"),
+        };
+        let result = io.read(proof.validate(&io, key, ValidationProbe::OneByte));
+        // Wake an unused second accept without sending a request.
+        drop(TcpStream::connect(address));
+        worker.join().unwrap();
+        assert!(result.is_err(), "inconsistent resumed length was hidden");
+        assert_eq!(meter.snapshot().range_get.attempts(), 1);
+    }
+
     #[tokio::test(flavor = "current_thread")]
     async fn validation_pipeline_is_bounded_and_stops_on_error() {
         use std::cell::Cell;
@@ -463,5 +515,81 @@ mod tests {
         assert!(cache.lock().same(&key, &winner));
         assert_eq!(cache.stats().bytes, 100);
         assert_eq!(cache.stats().invalidations, 1);
+    }
+
+    #[test]
+    fn cancelling_held_parallel_probes_releases_the_meter_and_candidate() {
+        use crate::reuse::test_origin::{object_path, table_objects_with, LIST};
+        use crate::storage::{Location, ReadCancellation, S3Options, S3RequestMeter};
+        use std::{num::NonZeroUsize, time::Duration};
+        let listener = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let s3 = S3Options {
+            endpoint: Some(format!("http://{}", listener.server_addr())),
+            region: Some("us-east-1".into()),
+            access_key_id: Some("fixture".into()),
+            secret_access_key: Some("fixture".into()),
+            path_style: true,
+        };
+        let loc = Location::S3 {
+            bucket: "fixture".into(),
+            key: "table/list.avro".into(),
+        };
+        let meter = S3RequestMeter::default();
+        let token = ReadCancellation::default();
+        let io = StorageIo::open_bound_s3_metered(&loc, &s3, &meter)
+            .unwrap()
+            .with_cancellation(token.clone());
+        let list = crate::manifest::parse_manifest_list(&table_objects_with(9)[&object_path(LIST)])
+            .unwrap();
+        let cache =
+            InventoryCache::new(4096).with_validation_concurrency(NonZeroUsize::new(2).unwrap());
+        let attempt = cache.attempt([1; 32], [2; 32], [3; 32], 5).unwrap();
+        let proofs = (0..list.len())
+            .map(|_| Proof {
+                tag: "\"0123456789abcdeffedcba9876543210\"".into(),
+                length: 8192,
+                prefix: sha256(b"O"),
+            })
+            .collect();
+        cache.lock().store(
+            attempt.key,
+            Arc::new(Entry {
+                proofs,
+                plan: Box::new([]),
+                charge: 128,
+            }),
+            cache.capacity,
+        );
+        let (done, finish) = std::sync::mpsc::channel();
+        let responder = std::thread::spawn(move || {
+            let one = listener
+                .recv_timeout(Duration::from_secs(4))
+                .unwrap()
+                .unwrap();
+            let two = listener
+                .recv_timeout(Duration::from_secs(4))
+                .unwrap()
+                .unwrap();
+            assert_ne!(one.url(), two.url());
+            token.cancel();
+            finish.recv_timeout(Duration::from_secs(2)).unwrap();
+            assert!(listener
+                .recv_timeout(Duration::from_millis(100))
+                .unwrap()
+                .is_none());
+        });
+        let result = attempt.lookup(&list, &io, |path| {
+            Ok((
+                io.clone(),
+                path.strip_prefix("s3://fixture/").unwrap().to_string(),
+            ))
+        });
+        done.send(()).unwrap();
+        responder.join().unwrap();
+        assert!(matches!(result, Err(StorageError::ReadInterrupted)));
+        assert_eq!(cache.stats().entries, 0);
+        assert_eq!(cache.stats().hits, 0);
+        assert_eq!(meter.snapshot().range_get.unknown, 2);
+        assert_eq!(meter.snapshot().range_get.in_flight, 0);
     }
 }

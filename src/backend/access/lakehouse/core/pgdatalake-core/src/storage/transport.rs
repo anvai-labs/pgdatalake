@@ -15,8 +15,8 @@ use object_store::ClientOptions;
 use super::request_meter::{metered_client, S3RequestMeter};
 
 /// `object_store` may resume a truncated response with another range and
-/// expose only the first response's metadata. A wide proof needs a single
-/// complete response. `GetOptions` extensions follow retries but are never
+/// expose only the first response's metadata. A manifest fill or any
+/// validation probe needs a single complete response. Extensions are never
 /// sent as headers. Each independent proof gets its own one-use permit.
 #[derive(Clone, Debug, Default)]
 pub(super) struct SingleResponse(Arc<AtomicBool>);
@@ -45,16 +45,22 @@ impl HttpService for ProofService {
         let Some(proof) = request.extensions().get::<SingleResponse>().cloned() else {
             return self.0.execute(request).await;
         };
-        // A 503 before a body is available may still be retried. Once a
-        // 206 has started, never send a second request to splice a tail.
+        // A 503 before a body is available may still be retried. Once the
+        // body has started, never send a second request to splice a tail.
         if proof.observed() {
             return Err(HttpError::new(
                 HttpErrorKind::Decode,
-                std::io::Error::other("interrupted data validation prefix"),
+                std::io::Error::other("interrupted object validation response"),
             ));
         }
+        let ranged = request.headers().contains_key("range");
         let response = self.0.execute(request).await?;
-        if response.status().as_u16() == 206 {
+        let status = response.status().as_u16();
+        // The SDK exposes an unsolicited partial GET's Content-Length as
+        // the object size. A manifest read requires a whole response.
+        if (ranged && status == 206)
+            || (!ranged && status == 200 && !response.headers().contains_key("content-range"))
+        {
             proof.0.store(true, Ordering::Relaxed);
         }
         Ok(response)

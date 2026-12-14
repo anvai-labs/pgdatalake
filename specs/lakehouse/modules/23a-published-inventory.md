@@ -99,9 +99,17 @@ available for data and metadata with independent owners. The manifest
 reader hashes the prefix at fill and checks the whole requested prefix
 against that digest at every reuse, in addition to the length and strong
 provider tag. A successful conditional request must carry the expected
-range. A 304 is insufficient. The transport disallows assembling a wide
-validation range from multiple responses. One denied, interrupted or
-inconsistent child fails the attempt.
+range. A 304 is insufficient. A conditional range, including a one-byte
+probe, must come from one 206 response. A 503 before response data
+arrives may be retried. An interruption after successful headers may
+never splice a retry's bytes onto the original response metadata.
+
+On a recorded open with a verified list, each complete manifest GET must
+be a single 200 response without Content-Range. Its reported size, range
+and collected byte count must match the positive `manifest_length`
+from the witnessed list, even with retention disabled. A truncated Avro
+header can decode as a valid empty file. Reject it before decoding.
+One denied, interrupted or inconsistent child fails the attempt.
 
 The validation width is per open and capped at eight. Only small
 conditional reads overlap. A cold walk still reads and decodes complete

@@ -495,3 +495,69 @@ fn simultaneous_arms_have_independent_grants_and_request_meters() {
     }
     assert_eq!(f.cache.stats().hits, 3);
 }
+
+#[test]
+fn a_truncated_but_decodable_manifest_is_never_an_empty_scan() {
+    for capacity in [0, 1 << 20] {
+        let f = Fixture::new(capacity);
+        let bytes = f.origin.object(DATA_MANIFEST).unwrap();
+        // Avro's sync marker terminates the header and is repeated at EOF.
+        // A header alone decodes to a legitimate empty collection.
+        let sync = &bytes[bytes.len() - 16..];
+        let end = bytes.windows(16).position(|p| p == sync).unwrap() + 16;
+        assert!(end < bytes.len());
+        assert_eq!(
+            crate::manifest::parse_manifest(&bytes[..end])
+                .unwrap()
+                .len(),
+            0
+        );
+        for answer in [
+            Answer::PartialWhole(end),
+            Answer::PartialWhole(bytes.len()),
+            Answer::Body(bytes[..end].to_owned()),
+        ] {
+            f.origin.script(DATA_MANIFEST, answer);
+            assert!(
+                f.read().is_err(),
+                "partial child accepted with capacity {capacity}"
+            );
+            assert_eq!(f.cache.stats().entries, 0);
+        }
+        f.check(false);
+    }
+}
+
+#[test]
+fn recorded_manifests_match_the_authenticated_length_before_decoding() {
+    for length in [-1, 0, 1, i64::MAX] {
+        let mut f = Fixture::new(1 << 20);
+        let mut list =
+            crate::manifest::parse_manifest_list(&f.origin.object(LIST).unwrap()).unwrap();
+        list[0].manifest_length = length;
+        let body = build_manifest_list_bytes(&list).unwrap();
+        f.witness = hex_digest(sha256(&body));
+        f.origin.replace(LIST, body);
+        assert!(f.read().is_err(), "accepted manifest_length {length}");
+        assert_eq!(f.cache.stats().entries, 0);
+    }
+}
+
+#[test]
+fn pre_body_service_errors_can_retry_the_same_one_byte_request() {
+    let f = Fixture::new(1 << 20);
+    f.check(false);
+    f.origin.script(DATA_MANIFEST, Answer::Status(503));
+    let (values, calls) = f.read().unwrap();
+    assert_eq!(values, [11, 12, 20, 21, 22]);
+    let requests = calls
+        .iter()
+        .filter(|request| request.path == DATA_MANIFEST)
+        .collect::<Vec<_>>();
+    assert_eq!(requests.len(), 2);
+    assert_eq!((requests[0].status, requests[1].status), (503, 206));
+    assert!(requests[0].if_match.is_some());
+    assert_eq!(requests[0].if_match, requests[1].if_match);
+    assert!(requests.iter().all(|r| r.byte_range == Some((0, Some(0)))));
+    assert_eq!(f.cache.stats().hits, 1);
+}
