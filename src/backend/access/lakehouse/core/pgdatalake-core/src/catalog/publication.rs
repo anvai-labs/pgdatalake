@@ -10,6 +10,10 @@ pub(crate) const OPERATION_ID_KEY: &str = "pgdatalake.operation-id";
 pub(crate) const INPUT_DIGEST_KEY: &str = "pgdatalake.input-sha256";
 pub(super) const MANIFEST_LIST_DIGEST_KEY: &str = "pgdatalake.manifest-list-sha256";
 
+pub(crate) const REWRITE_LIST: &str = "pgdatalake.rewrite-manifest-list-sha256";
+pub(crate) const REWRITE_OUTPUTS: &str = "pgdatalake.rewrite-outputs-sha256";
+pub(crate) const REWRITE_KEY: &str = "pgdatalake.rewrite-id";
+
 // lakehouse.authorize_publication_send persists the exact request.
 pub(super) const MAX_STAGED_REQUEST_BYTES: usize = 64 * 1024;
 

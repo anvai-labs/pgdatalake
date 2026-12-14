@@ -22,6 +22,7 @@ pub mod managed_delete;
 pub mod managed_visibility;
 pub mod manifest;
 pub mod parquet;
+mod physical_type;
 pub mod publication_credentials;
 pub mod publication_transport;
 pub mod publication_worker;

@@ -9,7 +9,7 @@ use crate::published_reader::{
 };
 use crate::puffin::{encode_deletion_vector, EncodedDeletionVector, PuffinDvReader};
 use crate::scan::{DeletionVectorDescriptor, ScanPlan};
-use crate::storage::{StorageError, StorageIo};
+use crate::storage::StorageError;
 use roaring::RoaringTreemap;
 use uuid::Uuid;
 
@@ -106,14 +106,16 @@ pub fn prepare_file_deletion(
         ));
     }
     let parent = observed.plan_for_host(captured.parent_snapshot_id, cancellation)?;
-    parent.prepare_file_deletion(captured, cancellation)
+    prepare_from_plan(parent.inventory(), captured, cancellation, |index| {
+        parent.open_delete_vector(index)
+    })
 }
 
 pub(crate) fn prepare_from_plan(
     plan: &ScanPlan,
     captured: &CapturedFilePositions<'_>,
     cancellation: &ReadCancellation,
-    open_object: impl Fn(&str) -> Result<(StorageIo, String), StorageError>,
+    open_vector: impl Fn(usize) -> Result<PuffinDvReader, StorageError>,
 ) -> Result<PreparedFileDeletion, VisibleReadError> {
     cancellation.check()?;
     let target = plan
@@ -141,7 +143,7 @@ pub(crate) fn prepare_from_plan(
         }
     }
     let mut previous = None;
-    for task in &plan.delete_tasks {
+    for (index, task) in plan.delete_tasks.iter().enumerate() {
         let file = &task.entry.data_file;
         if !file.file_format.eq_ignore_ascii_case("puffin") {
             return Err(VisibleReadError::Unsupported(
@@ -156,10 +158,14 @@ pub(crate) fn prepare_from_plan(
                     "target already has a deletion vector with an older data sequence",
                 ));
             }
-            previous = Some((&file.file_path, DeletionVectorDescriptor::read(file)?));
+            previous = Some((
+                index,
+                &file.file_path,
+                DeletionVectorDescriptor::read(file)?,
+            ));
         }
     }
-    let superseded = if let Some((puffin_file, old)) = previous {
+    let superseded = if let Some((index, puffin_file, old)) = previous {
         // One old selector retires one live entry. A second file must not claim
         // any of these bytes, even if that file's vector would never be read.
         // Range ends have already been overflow checked against the object size.
@@ -179,9 +185,7 @@ pub(crate) fn prepare_from_plan(
                 }
             }
         }
-        let (io, key) = open_object(puffin_file)?;
-        // Not a scan: the prior vector is opened with its HEAD, as before.
-        let reader = PuffinDvReader::open(io, key, old.file_size, false)?;
+        let reader = open_vector(index)?;
         let mut positions = reader.read_dv(old.target, old.offset, old.length, old.cardinality)?;
         if positions
             .max()

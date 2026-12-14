@@ -14,22 +14,15 @@ use crate::catalog::rest::{RestCatalog, StaticToken, TokenProvider};
 use std::fmt::Write as _;
 use std::sync::Arc;
 
+use crate::catalog::publication::{REWRITE_KEY, REWRITE_LIST, REWRITE_OUTPUTS};
 use crate::catalog::types::CatalogConfig;
 use crate::reuse::authority::ReadAuthority;
 use crate::reuse::scope;
 use crate::scan::{ScanPlan, ScanPredicate};
 use crate::storage::S3Options;
 
-/// Client-side storage credentials/overrides (from secure Postgres settings;
-/// catalog-served `s3.*` config keys are merged under these, doc 03 §2).
-#[derive(Debug, Clone, Default)]
-pub struct S3ClientOptions {
-    pub endpoint: Option<String>,
-    pub region: Option<String>,
-    pub access_key_id: Option<String>,
-    pub secret_access_key: Option<String>,
-    pub path_style: bool,
-}
+// Keep the original import path for integration clients.
+pub use crate::storage::S3ClientOptions;
 
 impl S3ClientOptions {
     fn merged(&self, catalog_cfg: &CatalogConfig) -> S3Options {
@@ -117,10 +110,6 @@ pub(crate) enum CommitIntent<'a> {
         output_digest: &'a str,
     },
 }
-
-pub(crate) const REWRITE_LIST: &str = "pgdatalake.rewrite-manifest-list-sha256";
-pub(crate) const REWRITE_OUTPUTS: &str = "pgdatalake.rewrite-outputs-sha256";
-pub(crate) const REWRITE_KEY: &str = "pgdatalake.rewrite-id";
 
 /// How a marked append ended (spec 15 §4.3.1). `AlreadyCommitted` and
 /// `Overlap` are only produced when a marker was supplied.

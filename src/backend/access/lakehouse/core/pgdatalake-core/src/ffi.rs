@@ -3556,7 +3556,7 @@ pub const PG_DATALAKE_REUSE_METADATA_OFF: i32 = 0;
 pub const PG_DATALAKE_REUSE_METADATA_VALIDATE: i32 = 1;
 
 /// The default of `lakehouse.reuse_max_bytes`, in bytes: 64 MB.
-pub const PG_DATALAKE_REUSE_MAX_BYTES_DEFAULT: i32 = 64 * 1024 * 1024;
+pub use crate::reuse::store::PG_DATALAKE_REUSE_MAX_BYTES_DEFAULT;
 
 /// Set what a statement may reuse from earlier statements (spec 23 §6).
 /// Read at each read of a metadata object, so the setting applies as it is.

@@ -160,6 +160,17 @@ pub fn parse_location(loc: &str) -> Result<Location, StorageError> {
     Err(StorageError::Config(format!("unsupported location: {loc}")))
 }
 
+/// Client-side storage credentials/overrides (from the host;
+/// catalog-served `s3.*` config keys are merged under these, doc 03 §2).
+#[derive(Debug, Clone, Default)]
+pub struct S3ClientOptions {
+    pub endpoint: Option<String>,
+    pub region: Option<String>,
+    pub access_key_id: Option<String>,
+    pub secret_access_key: Option<String>,
+    pub path_style: bool,
+}
+
 /// S3 connection options, assembled from the effective catalog config
 /// (defaults overlaid by overrides; doc 03 §2 merge order) plus client-side
 /// credentials that the Postgres layer supplies from secure settings.

@@ -670,7 +670,7 @@ fn scoped_column_schema(
             name.clone(),
             SchemaColumn {
                 id: *id,
-                absent: crate::writer::arrow_type(ty).ok().map(Absence::Null),
+                absent: crate::physical_type::arrow_type(ty).map(Absence::Null),
             },
         )
     }));
@@ -715,12 +715,10 @@ fn column_schema_map(schema: &Schema) -> BTreeMap<String, SchemaColumn> {
                 None
             } else if let Some(default) = &field.initial_default {
                 materialize_default(&field.r#type, default)
-                    .zip(crate::writer::arrow_type(&field.r#type).ok())
+                    .zip(crate::physical_type::arrow_type(&field.r#type))
                     .map(|(value, ty)| Absence::Default(ty, value))
             } else {
-                crate::writer::arrow_type(&field.r#type)
-                    .ok()
-                    .map(Absence::Null)
+                crate::physical_type::arrow_type(&field.r#type).map(Absence::Null)
             };
             (
                 field.name.clone(),

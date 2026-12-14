@@ -3,12 +3,12 @@
 use super::{panic_message, set_err, store_encoded, WriteSession};
 use crate::catalog::{
     metadata::{FormatVersion, TableMetadata},
-    publication::{certified_transport_carrier, hex_digest, sha256},
+    publication::{certified_transport_carrier, hex_digest, sha256, REWRITE_KEY, REWRITE_OUTPUTS},
 };
 use crate::parquet::{
     CellValue, IcebergFields, ParquetRows, ScopedFieldMode, ScopedFields, NO_ABSENT_FIELDS,
 };
-use crate::session::{AppendOutcome, CommitIntent, REWRITE_KEY, REWRITE_OUTPUTS};
+use crate::session::{AppendOutcome, CommitIntent};
 use crate::snapshot_write::DeletedDataFile;
 use crate::storage::{ReadInterrupt, StorageError};
 use crate::writer::emission::Encoded;
