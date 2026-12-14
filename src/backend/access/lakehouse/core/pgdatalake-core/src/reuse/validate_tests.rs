@@ -208,12 +208,13 @@ fn a_stored_object_is_served_only_after_its_one_byte_validation() {
     for uri in [METADATA, LIST, MANIFEST] {
         assert!(matches!(held(&origin, uri), Held::Stored { .. }), "{uri}");
     }
-    // a probe counts as a ranged read of its body's length: a 304's is empty
-    let before = crate::storage::origin_snapshot();
+    // A 304 is a ranged read with no body. Capture this scan only. Another
+    // test can reset the process counters while the provider is replying.
+    crate::storage::begin_origin_capture();
     assert_eq!(scan(&origin).0, 42);
-    let after = crate::storage::origin_snapshot();
-    assert!(after.range_gets >= before.range_gets + 3);
-    assert!(after.range_bytes >= before.range_bytes);
+    let counted = crate::storage::end_origin_capture();
+    assert_eq!(counted.range_gets, 3);
+    assert_eq!(counted.range_bytes, 0);
 }
 
 /// Spec 21 §6.3 (1): unchanged-credential revocation. The provider revokes
@@ -771,7 +772,7 @@ fn a_failed_provider_raises_and_the_entry_stays() {
     let io = StorageIo::test_handle(Box::new(store), "test-failing-provider")
         .test_with_authority("fixture", &s3);
     let path = test_origin::object_path(MANIFEST);
-    let before = crate::storage::origin_snapshot();
+    crate::storage::begin_origin_capture();
 
     origin.script(&path, Answer::Status(503));
     origin.script(&path, Answer::Status(503));
@@ -789,11 +790,9 @@ fn a_failed_provider_raises_and_the_entry_stays() {
         matches!(held(&origin, MANIFEST), Held::Stored { .. }),
         "nothing was learned"
     );
-    let after = crate::storage::origin_snapshot();
-    assert!(
-        after.range_gets >= before.range_gets,
-        "a failed probe is no ranged read"
-    );
+    let counted = crate::storage::end_origin_capture();
+    assert_eq!(counted.range_gets, 0, "a failed probe is no ranged read");
+    assert_eq!(counted.range_bytes, 0);
 
     // the provider is back: the entry is asked about, and serves
     let mark = origin.mark();
