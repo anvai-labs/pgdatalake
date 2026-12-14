@@ -306,8 +306,10 @@ semantically proven `<= 1`-row base outer input (one-row `VALUES` without
 SRFs, `RESULT`, `LIMIT_OPTION_COUNT` `<= 1` subquery, ungrouped SRF-free
 scalar aggregate subquery, or immediate non-partial `UNIQUE`/`PRIMARY KEY`
 equality whose operands share one type and whose index and query collations
-agree on equality) completes a multi-key non-lakehouse index lookup combining
-both inputs. Cross-type equalities and collation-insensitive predicates on a
+agree on equality) joins a `NestPath` whose non-lakehouse inner child depends
+jointly on parameters from both `outerrel` and the sibling inside `innerrel`
+(e.g. a two-key index lookup or a single index key parameterized by both
+inputs). Cross-type equalities and collation-insensitive predicates on a
 collation-sensitive unique key are not proofs. Unbounded tables with low
 `reltuples` are not exempted based on
 statistics alone, preventing stale stats or multi-row outers from rescanning

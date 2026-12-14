@@ -51,12 +51,13 @@
  *	  unless the inner is (a) a non-lakehouse relation with a parameterized
  *	  index path driven at least in part by the outer side (covering single-key
  *	  and partially-supplied multi-key lookups), or (b) a mixed joinrel whose
- *	  parameterized NestPath completes a multi-key non-lakehouse index lookup
- *	  combining outerrel with the sibling inside innerrel, AND outerrel has a
- *	  semantic <= 1-row cardinality proof (one-row VALUES without SRFs,
- *	  RESULT, LIMIT_OPTION_COUNT <= 1 subquery, ungrouped SRF-free scalar
- *	  aggregate subquery, or immediate non-partial UNIQUE index equality
- *	  with same-type operands and index/query collations that agree on
+ *	  parameterized NestPath has a non-lakehouse inner child depending jointly
+ *	  on parameters from both outerrel and the sibling inside innerrel (e.g. a
+ *	  two-key index lookup or a single index key parameterized by both inputs),
+ *	  AND outerrel has a semantic <= 1-row cardinality proof (one-row VALUES
+ *	  without SRFs, RESULT, LIMIT_OPTION_COUNT <= 1 subquery, ungrouped
+ *	  SRF-free scalar aggregate subquery, or immediate non-partial UNIQUE index
+ *	  equality with same-type operands and index/query collations that agree on
  *	  equality).
  *	  Statistics alone (such as reltuples <= 1 on a single page) are never
  *	  trusted to exempt a mixed joinrel, because stale stats can hide many

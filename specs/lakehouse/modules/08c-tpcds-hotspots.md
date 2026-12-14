@@ -489,10 +489,12 @@ subquery, ungrouped SRF-free scalar aggregate subquery, or immediate
 non-partial `UNIQUE`/`PRIMARY KEY` equality — never `reltuples <= 1`
 statistics, `WITH TIES`, target-list SRFs, cross-type equalities, or
 predicates whose collation disagrees with the index key's on equality)
-completes a multi-key
-non-lakehouse index lookup combining both inputs. This keeps genuine
-semantic-singleton multi-key lookups intact while refusing to exempt
-unbounded tables whose stale stats could trigger remote rescans. Rule 2
+joins a `NestPath` whose non-lakehouse inner child depends jointly on
+parameters from both `outerrel` and the sibling inside `innerrel` (for
+example, a two-key index lookup or a single index key parameterized by both
+inputs). This keeps genuine semantic-singleton jointly-parameterized lookups
+intact while refusing to exempt unbounded tables whose stale stats could
+trigger remote rescans. Rule 2
 fires on either side's estimated `rows > 100` or on the largest lakehouse row
 estimate behind a subquery or append member; a direct bare input keeps the
 threshold on its estimated rows. Rule 1 and Rule 2 therefore apply to
