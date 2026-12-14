@@ -28,6 +28,10 @@ The local controls cover inner loops, catalog requests and temporary I/O.
 
 ## Anvai Lake I/O distribution
 
+2026-12-14 UTC · [Installed Python Reader](modules/fixtures/lake-io-switch/python-wheel.md)
+removed the PostgreSQL ABI from the Linux wheel. Local and emulator reads
+passed. Recovery against a durable host store remains open.
+
 2026-12-14 UTC · [Sidecar recovery](modules/fixtures/lake-io-switch/data-validators.md#sidecar-recovery-across-processes)
 checks a separately pinned S3 validator map across Rust processes. Each
 host must still prove its own durable trust store and restart behavior.

@@ -100,7 +100,7 @@ jobs:
           cd "$RUNNER_TEMP/io/src/backend/access/lakehouse/core"
           cargo test --locked --workspace --release
 
-          # Separate invocation keeps the Python member from enabling host features.
+          # Keep the combined workspace defaults out of the standalone Reader tests.
           # Cargo fingerprints the profile. Never patch the candidate's source.
           cargo test --locked --offline --release -p pgdatalake-core --no-default-features --lib --tests
           cargo test --locked --offline --release -p pgdatalake-core --no-default-features --doc
@@ -419,7 +419,14 @@ jobs:
           python -m pip install apache-airflow==3.1.8 --constraint https://raw.githubusercontent.com/apache/airflow/constraints-3.1.8/constraints-3.12.txt
           python -m pip install maturin==1.16.0 pyarrow==20.0.0 avro-python3==1.10.2 boto3==1.41.5
           export CARGO_TARGET_DIR="$PWD/build/src/backend/access/lakehouse/rust-target"
-          (cd "$RUNNER_TEMP/io/src/backend/access/lakehouse/core" && maturin build --release --locked -m pgdatalake-python/Cargo.toml -o "$RUNNER_TEMP/wheels")
+          (
+            cd "$RUNNER_TEMP/io/src/backend/access/lakehouse/core"
+            graph=$(cargo tree --locked -p pgdatalake-python --edges normal --prefix none --format '{lib}|{f}')
+            core=$(printf '%s\n' "$graph" | grep '^pgdatalake_core|')
+            echo "$core"
+            test "$core" = 'pgdatalake_core|'
+            maturin build --release --locked -m pgdatalake-python/Cargo.toml -o "$RUNNER_TEMP/wheels"
+          )
           python -m pip install "$RUNNER_TEMP"/wheels/pgdatalake_embedded-*.whl
           python "$RUNNER_TEMP/kit/src/test/lakehouse/fixtures/embedded-package-check.py"
           pkg=aws-emulator_1.0.580-1_amd64.deb

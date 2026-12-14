@@ -62,6 +62,25 @@ cargo test --locked --workspace
 maturin build --release --locked -m pgdatalake-python/Cargo.toml
 ```
 
+## Python wheel boundary · 2026-12-14
+
+Build the Linux wheel separately after the combined workspace check.
+From the extracted Rust workspace verify the resolved dependency graph
+before Maturin packaging. Use the locked workspace and the same target.
+
+```sh
+cargo tree --locked -p pgdatalake-python --edges normal --prefix none --format '{lib}|{f}' | grep '^pgdatalake_core|'
+```
+
+Require one `pgdatalake_core|` line with no features. Selecting the default
+feature imports the PostgreSQL integration, including publication and
+mutation functions. Even when their output rows match, reject a wheel
+with a combined core. The installed Linux check uses GNU `nm` from
+binutils on the loaded native module, requires the Python initializer
+and rejects exported `pg_datalake_*` symbols. Record its SHA-256 and the
+fixture digest with the case results. Neither the graph nor the symbol
+check alone establishes package provenance or enforces a runtime grant.
+
 ## Reader dependency check · 2026-12-14
 
 Run separately from the combined workspace tests. Use the unmodified

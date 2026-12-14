@@ -4,7 +4,13 @@ A job can reopen a committed input as PyArrow record batches using its own direc
 
 ## Build and exercise
 
-From the repository root, with the workspace Rust toolchain, Python 3.12, a C linker and cbindgen available:
+Build this wheel separately so Cargo selects the Reader without PostgreSQL
+host integration. A combined workspace build enables extra features through
+feature unification. The installed fixture checks the loaded library's
+exports with GNU `nm` and reports SHA-256 for both module and input vector.
+
+From the repository root, with the workspace Rust toolchain, Python 3.12,
+a C linker, binutils and cbindgen available, run
 
 ```sh
 python3.12 -m venv .venv-reader

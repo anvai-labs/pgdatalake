@@ -12,7 +12,7 @@ crate-type = ["cdylib"]
 workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
-pgdatalake-core = { path = "../pgdatalake-core" }
+pgdatalake-core = { path = "../pgdatalake-core", default-features = false }
 arrow-pyarrow = "=60.1.0"
 pyo3 = { version = "0.29", features = ["abi3-py310"] }
 serde = { version = "1", features = ["derive"] }

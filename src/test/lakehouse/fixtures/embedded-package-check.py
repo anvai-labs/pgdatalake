@@ -10,9 +10,29 @@ import tempfile
 from embedded_reader_fixture import VECTOR_PATH, exact_score_receipt
 
 
+def reader_artifact():
+    from pgdatalake_embedded import _native
+
+    module = Path(_native.__file__)
+    symbols = subprocess.check_output(
+        ["nm", "--dynamic", "--defined-only", "--format=posix", module], text=True
+    )
+    exports = {line.split()[0] for line in symbols.splitlines() if line.strip()}
+    assert "PyInit__native" in exports, "expected the installed Python extension"
+    combined = sorted(name for name in exports if name.startswith("pg_datalake_"))
+    assert not combined, f"wheel exports {len(combined)} host symbols including {combined[:3]}"
+    with module.open("rb") as library:
+        digest = sha256()
+        for block in iter(lambda: library.read(1 << 20), b""):
+            digest.update(block)
+    return {"native_sha256": digest.hexdigest(),
+            "fixture_sha256": sha256(VECTOR_PATH.read_bytes()).hexdigest()}
+
+
 def read(root, published_root, pointer):
     from pgdatalake_embedded import Enrollment, RecordedRun, scan_local
 
+    artifact = reader_artifact()
     source = json.loads(VECTOR_PATH.read_bytes())
     pin = source["table"]
     enrollment = Enrollment("installation", "publisher", "local", "orders", 7, pin["table_uuid"])
@@ -96,7 +116,7 @@ def read(root, published_root, pointer):
         assert "generation" in str(error)
     else:
         raise AssertionError("boolean accepted as a grant")
-    print(json.dumps({**receipt, "cases": cases}))
+    print(json.dumps({**receipt, **artifact, "cases": cases}))
 
 
 if __name__ == "__main__":
