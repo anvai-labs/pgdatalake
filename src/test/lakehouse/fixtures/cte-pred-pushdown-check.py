@@ -417,12 +417,38 @@ def main():
                     "SELECT count(*) FROM c a, c b WHERE a.k = 1 AND b.k = 2;")
             ab_error_check(name, label, q_r2, msg)
 
-        # Positive controls: safe constant LIKE, bounded numeric(10,2) CASE div,
-        # and 1-D scalar ArrayExpr still push cleanly with exact parity.
+        # Positive controls: safe constant LIKE/ILIKE under deterministic collation,
+        # bounded numeric(10,2) CASE div, and 1-D scalar ArrayExpr still push cleanly.
         ab_check(name, "constant-pattern LIKE positive",
                  "WITH c AS (SELECT k, s LIKE 'a%' AS m FROM (SELECT * FROM r2_t) t) "
                  "SELECT count(*) FROM c a, c b WHERE a.k = 1 AND b.k = 2;",
                  expect_push=True)
+        ab_check(name, "deterministic ILIKE positive",
+                 "WITH c AS (SELECT k, s ILIKE 'A%' AS m FROM (SELECT * FROM r2_t) t) "
+                 "SELECT count(*) FROM c a, c b WHERE a.k = 1 AND b.k = 2;",
+                 expect_push=True)
+        # Round-3 review pin: ILIKE / NOT ILIKE on nondeterministic collation
+        # raises 0A000 on every row evaluation; pushdown must decline when
+        # rows are filtered out, and indeterminate collation 42P21 must also
+        # be preserved.
+        sql(name, """
+            CREATE TABLE r3_nd (k int, v text COLLATE nd_ci, c1 text COLLATE "C", c2 text COLLATE "POSIX");
+            INSERT INTO r3_nd VALUES (5, 'Ab', 'a', 'a'), (6, 'aB', 'b', 'b');
+        """)
+        for label, expr, msg in (
+            ("nondet collation ILIKE 0A000",
+             "v ILIKE 'a%'",
+             "nondeterministic collations are not supported for ILIKE"),
+            ("nondet collation NOT ILIKE 0A000",
+             "v NOT ILIKE 'a%'",
+             "nondeterministic collations are not supported for ILIKE"),
+            ("indeterminate collation 42P21",
+             "c1 = c2",
+             "could not determine which collation to use"),
+        ):
+            q_r3 = (f"WITH c AS (SELECT k, {expr} AS m FROM (SELECT k, v, c1, c2 FROM r3_nd) t) "
+                    "SELECT count(*) FROM c a, c b WHERE a.k = 1 AND b.k = 2;")
+            ab_error_check(name, label, q_r3, msg)
         ab_check(name, "bounded numeric(10,2) CASE div positive",
                  "WITH c AS (SELECT k, CASE b WHEN 0 THEN 0 ELSE a / b END AS q "
                  "FROM (SELECT * FROM r2_bnd) t) "

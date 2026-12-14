@@ -45,6 +45,7 @@
 #include "utils/fmgrprotos.h"
 #include "utils/fmgroids.h"
 #include "utils/lsyscache.h"
+#include "utils/pg_locale.h"
 #include "utils/rel.h"
 #include "utils/typcache.h"
 #include "varatt.h"
@@ -615,13 +616,48 @@ cte_pred_is_bounded_numeric_args(List *args)
 }
 
 /*
- * LIKE / ILIKE is not total for arbitrary patterns: a pattern ending in an
- * unescaped backslash raises SQLSTATE 22025 ("LIKE pattern must not end with
- * escape character").  Admit LIKE/ILIKE only when the pattern is a constant
- * text/varchar literal with an even number of trailing backslashes (or NULL).
+ * Reject indeterminate collations (`inputcollid == InvalidOid`) whenever an
+ * operand has a collatable type: PostgreSQL defers raising SQLSTATE 42P21
+ * ("could not determine which collation to use") until runtime evaluation.
  */
 static bool
-cte_pred_is_safe_like_pattern(List *args)
+cte_pred_has_valid_collation(List *args, Oid inputcollid)
+{
+	ListCell   *lc;
+
+	if (OidIsValid(inputcollid))
+		return true;
+	foreach(lc, args)
+	{
+		Node	   *arg = (Node *) lfirst(lc);
+		Oid			typid;
+		Oid			elemtype;
+
+		if (IsA(arg, TargetEntry))
+			arg = (Node *) ((TargetEntry *) arg)->expr;
+		typid = exprType(arg);
+		if (type_is_collatable(typid))
+			return false;
+		elemtype = get_element_type(typid);
+		if (OidIsValid(elemtype) && type_is_collatable(elemtype))
+			return false;
+	}
+	return true;
+}
+
+/*
+ * LIKE / ILIKE is not total for arbitrary patterns or collations:
+ *  - a pattern ending in an unescaped backslash raises SQLSTATE 22025,
+ *  - an indeterminate collation raises SQLSTATE 42P21, and
+ *  - ILIKE / NOT ILIKE raise SQLSTATE 0A000 ("nondeterministic collations are
+ *    not supported for ILIKE") on every row evaluation under a
+ *    nondeterministic collation (like.c:187-190).
+ * Admit LIKE/ILIKE only when `inputcollid` resolves to a deterministic locale
+ * and the pattern is a constant text/varchar literal with an even number of
+ * trailing backslashes (or NULL).
+ */
+static bool
+cte_pred_is_safe_like_pattern(List *args, Oid inputcollid)
 {
 	Node	   *pat;
 	Const	   *k;
@@ -631,6 +667,9 @@ cte_pred_is_safe_like_pattern(List *args)
 	int			bs = 0;
 
 	if (list_length(args) != 2)
+		return false;
+	if (!OidIsValid(inputcollid) ||
+		!pg_newlocale_from_collation(inputcollid)->deterministic)
 		return false;
 	pat = (Node *) lsecond(args);
 	if (IsA(pat, RelabelType))
@@ -656,7 +695,7 @@ cte_pred_is_safe_like_pattern(List *args)
 }
 
 static bool
-cte_pred_is_safe_noncmp_opfunc(Oid opfuncid, List *args)
+cte_pred_is_safe_noncmp_opfunc(Oid opfuncid, List *args, Oid inputcollid)
 {
 	switch (opfuncid)
 	{
@@ -673,7 +712,7 @@ cte_pred_is_safe_noncmp_opfunc(Oid opfuncid, List *args)
 		case F_TEXTICNLIKE:
 		case F_BPCHARLIKE:
 		case F_BPCHARNLIKE:
-			return cte_pred_is_safe_like_pattern(args);
+			return cte_pred_is_safe_like_pattern(args, inputcollid);
 		default:
 			return false;
 	}
@@ -736,10 +775,12 @@ cte_pred_is_safe_func(Oid funcid)
 }
 
 /*
- * Provably non-throwing pg_catalog aggregates: exact integer/numeric sums,
- * averages, variances/stddevs (accumulated in arbitrary-precision NumericVar),
- * counts, booleans, any_value, and MIN/MAX over safe scalar types.  Float,
- * money, interval, and ordered-set aggregates are excluded.
+ * Safe pg_catalog aggregates: counts, booleans, any_value, MIN/MAX over safe
+ * scalar types, int2/int8 sums and integer/bounded-numeric averages,
+ * variances, and stddevs (accumulated in arbitrary-precision NumericVar),
+ * plus int4 sum (accumulated in int8, overflowing only beyond ~4.3e9
+ * near-INT4_MAX rows in one group).  Float, money, interval, and ordered-set
+ * aggregates are excluded.
  */
 static bool
 cte_pred_is_safe_agg(Oid aggfnoid, List *args)
@@ -1196,7 +1237,8 @@ cte_pred_body_unsafe_walker(Node *node, void *context)
 				Aggref	   *agg = (Aggref *) node;
 
 				if (agg->aggdirectargs != NIL ||
-					!cte_pred_is_safe_agg(agg->aggfnoid, agg->args))
+					!cte_pred_is_safe_agg(agg->aggfnoid, agg->args) ||
+					!cte_pred_has_valid_collation(agg->args, agg->inputcollid))
 					return true;
 				return expression_tree_walker(node, cte_pred_body_unsafe_walker,
 											  context);
@@ -1206,7 +1248,8 @@ cte_pred_body_unsafe_walker(Node *node, void *context)
 			{
 				WindowFunc *wfunc = (WindowFunc *) node;
 
-				if (!cte_pred_is_safe_window_func(wfunc->winfnoid, wfunc->args))
+				if (!cte_pred_is_safe_window_func(wfunc->winfnoid, wfunc->args) ||
+					!cte_pred_has_valid_collation(wfunc->args, wfunc->inputcollid))
 					return true;
 				return expression_tree_walker(node, cte_pred_body_unsafe_walker,
 											  context);
@@ -1219,11 +1262,13 @@ cte_pred_body_unsafe_walker(Node *node, void *context)
 				OpExpr	   *op = (OpExpr *) node;
 
 				set_opfuncid(op);
-				if (!OidIsValid(op->opfuncid))
+				if (!OidIsValid(op->opfuncid) ||
+					!cte_pred_has_valid_collation(op->args, op->inputcollid))
 					return true;
 				if (!cte_pred_is_safe_btree_cmp_op(op->opno, op->opfuncid,
 												   op->args, false) &&
-					!cte_pred_is_safe_noncmp_opfunc(op->opfuncid, op->args))
+					!cte_pred_is_safe_noncmp_opfunc(op->opfuncid, op->args,
+													op->inputcollid))
 					return true;
 				return expression_tree_walker(node, cte_pred_body_unsafe_walker,
 											  context);
@@ -1234,7 +1279,8 @@ cte_pred_body_unsafe_walker(Node *node, void *context)
 				ScalarArrayOpExpr *saop = (ScalarArrayOpExpr *) node;
 
 				set_sa_opfuncid(saop);
-				if (!cte_pred_is_safe_btree_cmp_op(saop->opno, saop->opfuncid,
+				if (!cte_pred_has_valid_collation(saop->args, saop->inputcollid) ||
+					!cte_pred_is_safe_btree_cmp_op(saop->opno, saop->opfuncid,
 												   saop->args, true))
 					return true;
 				return expression_tree_walker(node, cte_pred_body_unsafe_walker,
@@ -1245,7 +1291,8 @@ cte_pred_body_unsafe_walker(Node *node, void *context)
 			{
 				FuncExpr   *fn = (FuncExpr *) node;
 
-				if (!cte_pred_is_safe_func(fn->funcid))
+				if (!cte_pred_is_safe_func(fn->funcid) ||
+					!cte_pred_has_valid_collation(fn->args, fn->inputcollid))
 					return true;
 				return expression_tree_walker(node, cte_pred_body_unsafe_walker,
 											  context);
@@ -1255,7 +1302,8 @@ cte_pred_body_unsafe_walker(Node *node, void *context)
 			{
 				MinMaxExpr *mm = (MinMaxExpr *) node;
 
-				if (!cte_pred_is_safe_scalar_type(mm->minmaxtype))
+				if (!cte_pred_is_safe_scalar_type(mm->minmaxtype) ||
+					!cte_pred_has_valid_collation(mm->args, mm->inputcollid))
 					return true;
 				return expression_tree_walker(node, cte_pred_body_unsafe_walker,
 											  context);

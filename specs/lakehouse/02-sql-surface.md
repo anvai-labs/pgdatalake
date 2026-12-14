@@ -332,17 +332,21 @@ predicates shared across every reference (`P_1 OR ... OR P_k`; equalities on one
 column fold to `= ANY`), delegating
 pushdown legality through subqueries, `GROUP BY`, `UNION ALL`, `WINDOW`, and
 `LIMIT` to PostgreSQL's own `pull_up_subqueries` and `qual_is_pushdown_safe`.
-A CTE whose body contains any expression outside a strict provably-non-throwing
-allowlist (total scalar B-tree comparisons, validated constant-pattern
-`LIKE`/`ILIKE`, lossless widening casts, non-throwing text/numeric helpers,
-bounded `numeric(p,s)` or bounded-operand zero-guarded
+A CTE whose body contains any expression outside a strict non-throwing
+allowlist (total scalar B-tree comparisons with resolved collations,
+validated constant-pattern `LIKE`/`ILIKE` under deterministic collations,
+lossless widening casts, non-throwing text/numeric helpers, bounded
+`numeric(p,s)` or bounded-operand zero-guarded
 `CASE x WHEN 0 ... ELSE a / x END` arithmetic, 1-D scalar `ArrayExpr`,
-`EXISTS` sublinks, and safe integer/bounded-numeric aggregates/windows —
-excluding nested row locks, scalar sublinks, data-dependent `LIKE` patterns,
-unbounded numeric quotients, multidimensional array construction, fixed-width
-integer/float overflow, unguarded division, domain-restricted math/string
-functions, narrowing/domain/I-O casts, `TABLESAMPLE`, SRFs, negative
-`LIMIT`/frame offsets, and virtual generated columns) keeps its ordinary plan.
+`EXISTS` sublinks, and safe integer/bounded-numeric aggregates and window
+functions — `sum(int4)` accumulates in `int8`, overflowing only beyond ~4.3×10⁹
+near-`INT4_MAX` rows in one group — while excluding nested row locks, scalar
+sublinks, data-dependent or nondeterministic-collation `LIKE`/`ILIKE`,
+indeterminate collations, unbounded numeric quotients, multidimensional array
+construction, fixed-width integer/float overflow, unguarded division,
+domain-restricted math/string functions, narrowing/domain/I-O casts,
+`TABLESAMPLE`, SRFs, negative `LIMIT`/frame offsets, and virtual generated
+columns) keeps its ordinary plan.
 [Field definitions, units, scope and archive requirements](19-query-shape-taxonomy-and-cost-model.md#reader-event-and-training-columns)
 
 ## 5. GUCs
