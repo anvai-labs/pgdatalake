@@ -122,6 +122,63 @@ def ab_check(db, label, query, expect_push, explain_must_contain=None):
     return out_on
 
 
+def check_group_boundaries(db, *, stock):
+    # On stock, include a lakehouse relation in scope without opening a remote
+    # table. The constant disjunction folds away after the scope check.
+    scope = "WHERE true OR EXISTS (SELECT 1 FROM events)" if stock else ""
+    sql(db, """
+        CREATE TABLE num_t (k numeric, v int);
+        INSERT INTO num_t VALUES (1.0, 10), (1.00, 20), (2.0, 30);
+    """)
+    derived = f"(SELECT scale(k) AS s, count(*) AS n FROM num_t {scope} GROUP BY k) g"
+    for label, producer in (
+        ("nested grouping", f"SELECT s, max(n) AS n FROM {derived} GROUP BY s"),
+        ("join equality", f"SELECT t.s, g.n FROM (VALUES (1),(2)) t(s) JOIN {derived} ON g.s=t.s"),
+        ("implicit join", f"SELECT t.s, g.n FROM (VALUES (1),(2)) t(s), {derived} WHERE g.s=t.s"),
+    ):
+        # Compare against the unmodified plan. The representative of the
+        # numeric group can have scale 1 or 2, but its count must stay intact.
+        ab_check(db, label, f"""
+            WITH c AS ({producer})
+            SELECT sum(a.n), sum(b.n) FROM c a, c b WHERE a.s=1 AND b.s=1;
+        """, expect_push=False)
+
+
+def check_later_stages(db):
+    # Only the late result is ineligible. A separate, direct partition
+    # key can still be pushed when every reference constrains it.
+    win = """
+        WITH c AS (
+            SELECT DISTINCT ON (v) v, row_number() OVER (PARTITION BY v ORDER BY k) AS rn
+            FROM num_t ORDER BY v, k
+        )
+        SELECT count(*) FROM c a, c b WHERE a.rn=1 AND b.rn=1
+    """
+    assert ab_check(db, "window before DISTINCT ON", win, expect_push=False) == "9"
+    assert ab_check(db, "independent partition key", win + " AND a.v=10 AND b.v=20",
+                    expect_push=True, explain_must_contain=["v = ANY"]) == "1"
+
+    # Keep the different second-column types. This exercises UNION ALL with
+    # coercion, where the planner can move a filter into a branch's HAVING.
+    for label, producer, expected in (
+        ("aggregate before window", """
+            SELECT min(k) AS k, sum(v) OVER (PARTITION BY min(k)) AS sv
+            FROM icu_t GROUP BY v
+            UNION ALL SELECT min(k), v FROM icu_t WHERE false GROUP BY v
+        """, "30|30"),
+        ("aggregate before DISTINCT ON", """
+            (SELECT DISTINCT ON (min(k)) min(k) AS k, v AS sv
+             FROM icu_t GROUP BY v ORDER BY min(k), v DESC)
+            UNION ALL SELECT min(k), sum(v) FROM icu_t WHERE false GROUP BY v
+        """, ""),
+    ):
+        assert ab_check(db, label, f"""
+            WITH c AS ({producer})
+            SELECT a.sv, b.sv FROM c a, c b
+            WHERE a.k COLLATE "C"='Ab' AND b.k COLLATE "C"='Xy';
+        """, expect_push=False) == expected
+
+
 def main():
     if not __debug__:
         raise RuntimeError("cte-pred-pushdown-check requires Python assertions")
@@ -164,6 +221,7 @@ def main():
             """)
             assert "cte-pred-pushdown: pushed" in err_lh, (
                 "stock scope must admit lakehouse-only EXISTS", err_lh)
+            check_group_boundaries(name, stock=True)
             print("cte-pred-pushdown-check: ok (stock PG19 EXISTS scope: mixed-FDW decline + lakehouse-only push)")
             return 0
         assert default_guc == "on", default_guc
@@ -318,10 +376,7 @@ def main():
             ab_check(name, label, q, expect_push=False)
 
         # 7. Numeric scale preservation (1.0 vs 1.00) and non-deterministic ICU collation.
-        sql(name, """
-            CREATE TABLE num_t (k numeric, v int);
-            INSERT INTO num_t VALUES (1.0, 10), (1.00, 20), (2.0, 30);
-        """)
+        check_group_boundaries(name, stock=False)
         q_num = """
             WITH n AS (SELECT k, sum(v) AS sv FROM num_t GROUP BY k)
             SELECT a.k::text, scale(a.k), b.k::text, scale(b.k)
@@ -334,6 +389,7 @@ def main():
             CREATE TABLE icu_t (k text COLLATE nd_ci, v int);
             INSERT INTO icu_t VALUES ('Ab', 10), ('aB', 20), ('Xy', 30);
         """)
+        check_later_stages(name)
         q_icu = """
             WITH c AS (SELECT k, sum(v) AS sv FROM icu_t GROUP BY k)
             SELECT a.k::text, b.k::text

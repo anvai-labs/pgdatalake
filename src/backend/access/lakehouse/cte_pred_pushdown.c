@@ -16,14 +16,10 @@
  *
  *     SELECT _lh_f.1, ..., _lh_f.N FROM (<original C>) _lh_f WHERE D
  *
- * leaving the outer query completely unchanged and delegating all pushdown
- * legality (through SubqueryScan, GROUP BY keys, UNION ALL branches, WINDOW
- * PARTITION BY, and stopping at LIMIT/OFFSET/SRFs/aggregates) to PostgreSQL's
- * own pull_up_subqueries() and qual_is_pushdown_safe().
- *
- * Data-model- and statistics-agnostic: works identically on PostgreSQL heap,
- * partitioned, managed lakehouse, and foreign tables under dynamic or recorded
- * statistics.
+ * leaving the outer query unchanged.  First bound where core can infer
+ * restrictions in the producer.  Then check each candidate column against
+ * grouping, window and distinct keys before handing the wrapper to core.
+ * Both the fork and stock PG19 use these checks.
  *
  *-------------------------------------------------------------------------
  */
@@ -1437,6 +1433,24 @@ cte_pred_has_omitted_defaults_walker(Node *node, void *context)
 								  context);
 }
 
+/*
+ * The column proof follows one output at a time.  At a level reading a
+ * subquery, a grouping Var can hide the original expression, and a join
+ * equivalence class can constrain a different input.  Admit only a direct,
+ * ungrouped wrapper here.  The source itself may still join base tables
+ * and group their keys.  Set operations trace each arm independently.
+ */
+static bool
+cte_pred_subquery_input_safe(Query *q)
+{
+	if (q->setOperations != NULL)
+		return true;
+
+	return q->groupClause == NIL && q->groupingSets == NIL &&
+		q->jointree != NULL && list_length(q->jointree->fromlist) == 1 &&
+		IsA(linitial(q->jointree->fromlist), RangeTblRef);
+}
+
 static bool
 cte_pred_body_unsafe_walker(Node *node, void *context)
 {
@@ -1542,8 +1556,12 @@ cte_pred_body_unsafe_walker(Node *node, void *context)
 						if (!is_consumer)
 							return true;
 					}
-					else if (rte->rtekind != RTE_SUBQUERY &&
-							 rte->rtekind != RTE_JOIN &&
+					else if (rte->rtekind == RTE_SUBQUERY)
+					{
+						if (!is_consumer && !cte_pred_subquery_input_safe(q))
+							return true;
+					}
+					else if (rte->rtekind != RTE_JOIN &&
 							 rte->rtekind != RTE_VALUES &&
 							 rte->rtekind != RTE_GROUP &&
 							 rte->rtekind != RTE_RESULT)
@@ -1866,7 +1884,7 @@ cte_pred_sglist_collation_ok(List *sglist, List *tlist, Oid pred_collid)
  *    nondeterministic collation in one UNION ALL arm is never split by a
  *    finer collation from another arm or an explicit consumer COLLATE.
  *  - On any level, output column `attno` must be either a direct Aggref /
- *    WindowFunc (which core never pushes below Agg/WindowAgg) or a direct
+ *    WindowFunc with no later window or DISTINCT stage, or a direct
  *    level-0 Var (optionally wrapped in a same-collation RelabelType with
  *    compatible equality semantics).  Derived scalar functions over grouping
  *    or partition keys (e.g. `scale(k)` on numeric, `octet_length(k)` or
@@ -1904,12 +1922,14 @@ cte_pred_col_preserves_eq(Query *q, AttrNumber attno,
 	expr_coll = exprCollation(expr);
 
 	/*
-	 * Core's qual_is_pushdown_safe never pushes predicates referencing an
-	 * aggregate or window output below Agg/WindowAgg, so direct Aggref and
-	 * WindowFunc outputs remain post-agg/post-window.
+	 * HAVING can filter an aggregate before a window partitions the rows.
+	 * DISTINCT can choose a representative after both stages.  A predicate on
+	 * an earlier result could split one of those later equality classes.
 	 */
-	if (IsA(expr, Aggref) || IsA(expr, WindowFunc))
-		return true;
+	if (IsA(expr, Aggref))
+		return q->windowClause == NIL && q->distinctClause == NIL;
+	if (IsA(expr, WindowFunc))
+		return q->distinctClause == NIL;
 
 	while (IsA(expr, RelabelType))
 	{

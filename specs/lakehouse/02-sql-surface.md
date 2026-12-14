@@ -333,12 +333,24 @@ predicates shared across every reference (`P_1 OR ... OR P_k`; equalities on one
 column fold to `= ANY`), delegating
 pushdown legality through subqueries, `GROUP BY`, `UNION ALL`, `WINDOW`, and
 `LIMIT` to PostgreSQL's own `pull_up_subqueries` and `qual_is_pushdown_safe`,
-provided each pushed column also proves grouping/partition/`DISTINCT ON`
-equality preservation across every subquery level and set-operation arm (the
-column traces to a direct `Var` — or post-agg/post-window `Aggref`/`WindowFunc`
-— never a derived function such as `scale(numeric)`, `octet_length(bpchar)`,
-or `bpchar LIKE` over a grouping key, and any nondeterministic collation on a
-key agrees on equality with every pushed predicate's input collation).
+subject to a separate equality check for every proposed output column
+and every set-operation arm. The predicate must preserve each grouping,
+partition and `DISTINCT ON` class it can reach. A directly traced key
+must agree on equality with the predicate under its collation. Derived
+outputs such as `scale(numeric)` and `octet_length(bpchar)` can separate
+equal keys and are ineligible.
+
+**Producer boundaries (2026-12-14).** A query reading a subquery may
+forward its columns through one ungrouped, single-source wrapper at a
+time. Grouping again can obscure the original expression. An explicit or
+implicit join can infer a restriction on another input. Both shapes keep
+the original plan when they read a subquery. Joins of base tables inside
+the grouped source remain eligible, as in q42/q43. Set operations check
+their input queries separately. An aggregate output cannot supply a
+pushed predicate at a level that also has windows or `DISTINCT`, since
+a `HAVING` filter can run first. A window output is likewise ineligible
+before `DISTINCT`. Other proven columns can still supply a filter.
+
 A CTE whose body or containing consumer query (including sibling and nested
 `WITH` CTE definitions, declining recursive sibling CTEs) contains any
 expression outside a strict positive non-throwing allowlist (total scalar
@@ -443,6 +455,13 @@ All GUCs are `PGC_SUSET`-or-lower with per-role overrides; storage credentials a
 All views are permission-filtered to tables the user can `SELECT`.
 
 ## Superseded
+
+**2026-12-14.** The initial CTE rule accepted a direct `Var` traced
+through subqueries or a post-aggregate/post-window output. It missed
+grouping aliases and restrictions inferred through join equalities.
+A post-aggregate predicate may also split a later window partition or
+change which row survives `DISTINCT ON`. The producer boundaries above
+restrict those paths until their equality semantics can be proved.
 
 **2026-12-13.** The earlier §3 examples combined proposed partition,
 format and write-mode syntax with the file target and Parquet codec. Their

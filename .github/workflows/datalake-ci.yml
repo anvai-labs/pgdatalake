@@ -446,6 +446,8 @@ jobs:
           python3 src/test/lakehouse/fixtures/file-inventory-check.py
           python3 src/test/lakehouse/fixtures/stock-fdw-check.py --receipt "$RUNNER_TEMP/stock-reader.json"
           python3 src/test/lakehouse/fixtures/stock-pivot-check.py
+          PGOPTIONS='-c session_preload_libraries=anvai_lake_fdw' \
+            python3 src/test/lakehouse/fixtures/cte-pred-pushdown-check.py
           PGOPTIONS='-c session_preload_libraries=anvai_lake_fdw -c lakehouse.agg_pullup=on' \
             python3 src/test/lakehouse/fixtures/agg-pullup-check.py
           python3 src/test/lakehouse/fixtures/fdw-count-check.py
