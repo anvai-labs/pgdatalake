@@ -39,15 +39,60 @@ impl<C: HttpConnector> HttpConnector for ProofConnector<C> {
 #[derive(Debug)]
 struct ProofService(HttpClient);
 
+// HTTP range positions are ASCII digits. Rust's unsigned integer parser
+// alone also accepts a leading '+'. Check the inclusive end here, before
+// object_store converts it to an exclusive bound with an unchecked +1.
+fn decimal(value: &str) -> Option<u64> {
+    if value.is_empty() || !value.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    value.parse().ok()
+}
+
+fn range_length(value: &str) -> Option<u64> {
+    let (bounds, size) = value.strip_prefix("bytes ")?.split_once('/')?;
+    let (first, last) = bounds.split_once('-')?;
+    let (first, last, size) = (decimal(first)?, decimal(last)?, decimal(size)?);
+    if last >= size {
+        return None;
+    }
+    last.checked_sub(first)?.checked_add(1)
+}
+
+fn validate_range(response: &HttpResponse, proof: bool) -> Result<(), HttpError> {
+    let headers = response.headers();
+    let length = headers
+        .get("content-range")
+        .and_then(|v| v.to_str().ok())
+        .and_then(range_length);
+    let declared = headers
+        .get("content-length")
+        .and_then(|v| v.to_str().ok())
+        .and_then(decimal);
+    // On ordinary reads collect_range_body diagnoses short and long
+    // bodies separately as StorageError::Decode. Preserve those errors.
+    // Proofs additionally demand a matching declared size up front.
+    if headers.get_all("content-range").iter().count() != 1
+        || headers.get_all("content-length").iter().count() != 1
+        || length.is_none()
+        || declared.is_none()
+        || (proof && length != declared)
+    {
+        return Err(HttpError::new(
+            HttpErrorKind::Decode,
+            std::io::Error::other("invalid object range response"),
+        ));
+    }
+    Ok(())
+}
+
 #[async_trait::async_trait]
 impl HttpService for ProofService {
     async fn call(&self, request: HttpRequest) -> Result<HttpResponse, HttpError> {
-        let Some(proof) = request.extensions().get::<SingleResponse>().cloned() else {
-            return self.0.execute(request).await;
-        };
+        let proof = request.extensions().get::<SingleResponse>().cloned();
         // A 503 before a body is available may still be retried. Once the
         // body has started, never send a second request to splice a tail.
-        if proof.observed() {
+        if proof.as_ref().is_some_and(SingleResponse::observed) {
             return Err(HttpError::new(
                 HttpErrorKind::Decode,
                 std::io::Error::other("interrupted object validation response"),
@@ -56,6 +101,12 @@ impl HttpService for ProofService {
         let ranged = request.headers().contains_key("range");
         let response = self.0.execute(request).await?;
         let status = response.status().as_u16();
+        if status == 206 {
+            validate_range(&response, proof.is_some())?;
+        }
+        let Some(proof) = proof else {
+            return Ok(response);
+        };
         // The SDK exposes an unsolicited partial GET's Content-Length as
         // the object size. A manifest read requires a whole response.
         // HeaderMap::get (used by the SDK) selects the first value even
@@ -66,7 +117,7 @@ impl HttpService for ProofService {
         let unambiguous =
             count("content-length") <= 1 && count("x-amz-version-id") <= 1 && count("etag") <= 1;
         let shape = if ranged {
-            status == 206 && count("content-range") == 1 && count("etag") == 1
+            status == 206 && count("etag") == 1
         } else {
             status == 200 && !headers.contains_key("content-range")
         };
@@ -201,5 +252,42 @@ pub(super) struct ScopedS3Connector(pub(super) Option<S3RequestMeter>);
 impl HttpConnector for ScopedS3Connector {
     fn connect(&self, _: &ClientOptions) -> object_store::Result<HttpClient> {
         Ok(metered_client(direct_client(false)?, self.0.clone()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::range_length;
+
+    #[test]
+    fn single_range_requires_bounded_decimal_positions() {
+        for (value, length) in [
+            ("bytes 0-0/1", 1),
+            ("bytes 10-15/16", 6),
+            ("bytes 00-09/010", 10),
+            (
+                "bytes 18446744073709551614-18446744073709551614/18446744073709551615",
+                1,
+            ),
+        ] {
+            assert_eq!(range_length(value), Some(length), "{value}");
+        }
+        for bad in [
+            "bytes +0-0/1",
+            "bytes 0-+0/1",
+            "bytes 0-0/+1",
+            "bytes 0-0/0",
+            "bytes 1-0/2",
+            "bytes 0-1/1",
+            "bytes 00-0/*",
+            "bytes 1-2/3,bytes 0-1/2",
+            "bytes 0-18446744073709551615/18446744073709551615",
+            "bytes 0-0/18446744073709551616",
+            "bytes 0-/4",
+            "bytes -0/1",
+            "bytes 0-0/",
+        ] {
+            assert_eq!(range_length(bad), None, "{bad}");
+        }
     }
 }

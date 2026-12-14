@@ -88,6 +88,8 @@ pub(crate) enum Answer {
     Partial(&'static str, Vec<u8>),
     /// Correct status, tag, length and range with an altered final byte.
     DamagedRange,
+    /// Numerically correct span, encoded with signs forbidden by HTTP.
+    SignedRange,
     /// Reply with a valid prefix of an object to an unbounded GET.
     PartialWhole(usize),
 }
@@ -393,6 +395,14 @@ fn serve_object(
             Answer::DamagedRange => {
                 let mut response = ranged(object, byte_range, Some(e_tag));
                 *response.1.last_mut().expect("expected a nonempty range") ^= 1;
+                response
+            }
+            Answer::SignedRange => {
+                let mut response = ranged(object, byte_range, Some(e_tag));
+                let (start, Some(end)) = byte_range.unwrap() else {
+                    unreachable!()
+                };
+                response.2 = Some(format!("bytes +{start}-+{end}/+{}", object.len()));
                 response
             }
             Answer::Partial(content_range, body) => {

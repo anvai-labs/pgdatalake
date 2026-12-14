@@ -66,6 +66,13 @@ host checks run, binding, subject, policy and generation
   one value. A probe requires one `ETag` and one `Content-Range`. A whole
   manifest read requires HTTP 200 without a `Content-Range`. Ambiguous
   responses cannot populate the inventory or validate a hit.
+  For every single-range S3 HTTP 206 response, check the byte span before
+  passing headers to the object-store SDK. Each position and the size must
+  consist of ASCII digits and fit in an unsigned 64-bit integer. Require
+  `first <= last < size`. Require the declared content length of a probe
+  to match that inclusive span. On ordinary reads continue to distinguish
+  short and long bodies at the stream boundary. The bound check protects
+  cold data ranges and uncached reads too.
   Denial, disappearance, a failed precondition or a malformed validation
   response cannot be converted to a hit. Drop an invalid candidate without
   removing a newer fill by a racing reader.

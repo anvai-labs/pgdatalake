@@ -712,3 +712,34 @@ fn self_join_shares_the_unfiltered_inventory_but_neither_residuals_nor_meters() 
     assert_eq!(f.cache.stats().fills, 1);
     assert_eq!(f.cache.stats().hits, 3);
 }
+
+#[test]
+fn signed_or_overflowing_probe_spans_never_validate() {
+    for probe in [
+        crate::ValidationProbe::OneByte,
+        crate::ValidationProbe::Prefix2KiB,
+    ] {
+        let mut f = Fixture::new(1 << 20);
+        f.cache = InventoryCache::new_with_probe(1 << 20, probe);
+        for response in [
+            Answer::SignedRange,
+            Answer::Partial("bytes 0-18446744073709551615/1", vec![b'O']),
+        ] {
+            f.check(false);
+            f.origin.script(DATA_MANIFEST, response);
+            assert!(f.read().is_err(), "{probe:?}");
+            assert_eq!(f.cache.stats().entries, 0);
+            assert_eq!(f.cache.stats().hits, 0);
+        }
+        f.check(false);
+        let (rows, calls) = f.read().unwrap();
+        assert_eq!(rows, [11, 12, 20, 21, 22]);
+        assert_eq!(f.cache.stats().hits, 1);
+        let call = calls.iter().find(|r| r.path == DATA_MANIFEST).unwrap();
+        let end = match probe {
+            crate::ValidationProbe::OneByte => 0,
+            crate::ValidationProbe::Prefix2KiB => 2047,
+        };
+        assert_eq!(call.byte_range, Some((0, Some(end))));
+    }
+}
