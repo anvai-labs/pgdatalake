@@ -27,6 +27,19 @@ if let Some(proof) = recovered {
 // Pass options into this attempt's enrolled catalog open.
 ```
 
+**Recovery · 2026-12-14.** With [sidecar v1](../23-reader-reuse.md#recovering-recorded-s3-evidence--2026-12-14)
+the host takes the expected digest from its trusted winning record. Cap
+the input at the wire limit plus one byte to detect overflow, or use a
+bounded transport that reports exact length and rejects excess. Never
+silently truncate to the cap. Abort the attempt on error.
+
+```rust
+let proof = S3DataValidators::recover_sidecar(&bytes, winner.digest, policy)?;
+let options = RunReadOptions::from(limits)
+    .require_data_validators(policy)
+    .with_data_validators(proof);
+```
+
 **Distribution · 2026-12-13.** Run the [v1 kit](reader-conformance.md)
 from a verified directory independent of the Cargo checkout. Record its
 digest with the workspace identity for each host. A packaged Python scan

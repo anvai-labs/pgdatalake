@@ -94,6 +94,53 @@ These limits apply to one Rust open. The host still owns authentication,
 policy persistence, route rotation and immutable metadata and deletes.
 No new provider or consumer is qualified by this option.
 
+### Recovering recorded S3 evidence · 2026-12-14
+
+A Rust host can persist the validator map in a separate, deterministic
+sidecar. This opt-in codec keeps the assignment v1 bytes stable and
+leaves storage, authentication and rollback protection with the host.
+
+```text
+publisher -> trusted evidence -> encode_sidecar -> durable sidecar
+                                      |
+                                      +-> digest in trusted winning record
+restart -> winning record + enrolled limits + sidecar -> recover_sidecar
+        -> required open -> live grant + publication + inventory -> ranges
+```
+
+1. Validate the publication source first. Persist the bytes durably before
+   committing their SHA-256 with the winning run, alias, principal, route,
+   grant generation and required policy in an independently authenticated
+   store. Losing writers cannot update that reference. A crash before the
+   commit can leave unreferenced bytes. Never pick the latest sidecar or
+   accept a digest supplied alongside it. A hash alone cannot establish
+   who published the map or prevent rollback of the trusted record.
+2. Recover that exact reference and policy on every restart. Bound the
+   transfer using `S3DataValidatorLimits::max_sidecar_bytes()` and reject
+   overflow, including trailing bytes beyond a valid prefix. Charge the
+   host input buffer separately. Check length before hashing and verify
+   the digest before parsing. Reject bad framing, invalid UTF-8, duplicate
+   or unordered keys and any suffix. Limit file count before inserting
+   entries and charge strings before copying. No allocation proportional
+   to an unchecked length or count. Fail closed on any recovery error.
+3. Run the existing required admission and open checks. Recovery establishes
+   structural integrity relative to the supplied digest. It cannot validate
+   an enrollment, tag syntax, coverage or live permission. Keep those
+   checks at open even after successful recovery. Hosts with existing
+   authenticated stores may still construct the same typed proof directly.
+
+**Sidecar v1.** SHA-256 covers the exact bytes including the ASCII prefix
+`anvai-lake-io/s3-data-validators/v1` and one NUL byte. Integers use
+network byte order. Text is a u64 byte length followed by unmodified UTF-8.
+Encode seven texts in order (installation, authority, profile, binding ID,
+storage endpoint, signing region, manifest-list SHA-256), generation i64,
+table UUID (16 bytes in network order), snapshot i64, schema i32, count
+u64 and that many pairs of URI and tag texts in strictly ascending URI
+byte order. The wire limit is prefix length including NUL plus 100 bytes
+of fixed fields and lengths, 16 bytes per permitted file and the string
+budget, saturated at the addressable size. Tree and allocator overhead
+remain separate. A valid empty map still carries the full identity.
+
 ## 1. Problem
 
 Every scan open is a full cold walk and nothing is reused, not even between

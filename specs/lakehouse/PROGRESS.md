@@ -28,6 +28,10 @@ The local controls cover inner loops, catalog requests and temporary I/O.
 
 ## Anvai Lake I/O distribution
 
+2026-12-14 UTC · [Sidecar recovery](modules/fixtures/lake-io-switch/data-validators.md#sidecar-recovery-across-processes)
+checks a separately pinned S3 validator map across Rust processes. Each
+host must still prove its own durable trust store and restart behavior.
+
 2026-12-14 UTC · [Required S3 evidence controls](modules/fixtures/lake-io-switch/data-validators.md#required-evidence-on-retry)
 exercise admission with cold and warm caches. The shared Rust Reader
 can refuse absent or over-budget evidence before metadata resolution.

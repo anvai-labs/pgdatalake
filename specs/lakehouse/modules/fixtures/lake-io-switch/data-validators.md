@@ -79,3 +79,49 @@ length instead of capacity, omitted the signing region, allowed an unnamed
 route or removed the post-accounting grant check. All were reverted.
 This is an admission test with synthetic evidence. It does not measure
 allocator overhead, publisher authentication, host recovery or a live service.
+
+## Sidecar recovery across processes
+
+2026-12-14 · Linux fixture on the #339 baseline. From
+`src/backend/access/lakehouse/core` run
+
+```sh
+cargo test --locked -p pgdatalake-core --no-default-features --test validator_recovery
+cargo test --locked -p pgdatalake-core --lib recorded_data_pin
+```
+
+The [standalone test](../../../../../src/backend/access/lakehouse/core/pgdatalake-core/tests/validator_recovery.rs)
+first failed to compile with E0599 on the missing codec. All three controls
+passed after implementation. A fresh process loaded a temporary sidecar
+and checked a separately fixed digest. The child re-encoded identical bytes
+and rejected a second valid map with a changed generation. Reproduce the
+independent digest with Python 3 using the [v1 contract](../../../23-reader-reuse.md#recovering-recorded-s3-evidence--2026-12-14).
+
+```python
+import hashlib, struct
+
+def text(value):
+    data = value.encode()
+    return struct.pack(">Q", len(data)) + data
+
+raw = b"anvai-lake-io/s3-data-validators/v1\0"
+for field in ["site", "catalog", "direct", "orders", "https://store", "région", "a"*64]:
+    raw += text(field)
+raw += struct.pack(">q16sqiQ", 2, bytes(range(16)), 9, 0, 2)
+for key in "ab":
+    raw += text("s3://bucket/" + key) + text('"' + key*32 + '"')
+print(len(raw), hashlib.sha256(raw).hexdigest())
+```
+
+| Control | Observed |
+|---|---|
+| Independent vector | 369 bytes, SHA-256 `efc5700195a474694d4d12bea97c6ddbc76b39f282b354a9c7e4d646e19856d0` |
+| Recovery limits | Exact fit passed. Lowering either budget while increasing the other refused. Empty inventory round-tripped. |
+| Malformed bytes with matching digest | Every shorter prefix, trailing data, unknown version, invalid UTF-8, excessive lengths, excessive count, duplicate and unordered URIs refused. |
+| Recovered proof in the signed loopback fixture | All eight controls passed. The owner-loss case now opens both native and REST routes with required recovered evidence. Equal-length replacement still returned 412. |
+
+Removing each of the digest, version, wire size, count, string budget,
+duplicate, ordering and trailing byte guards separately failed the targeted
+test. All mutations were reverted. These tests use a fixed reference as
+the trusted input. They do not exercise an authenticated host store,
+concurrent winner selection, a database restart or external traffic.
