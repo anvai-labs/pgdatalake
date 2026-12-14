@@ -708,6 +708,45 @@ def main():
                        "SELECT count(*) FROM c a, c b WHERE a.k = 1 AND b.k = 2;",
                        "cannot compare 3", "P0001")
 
+        # Round-7 review pins: materialized sibling CTEs (and nested WITH CTEs)
+        # must be checked by the consumer allowlist so pushdown neither
+        # introduces nor suppresses sibling division-by-zero errors, while a
+        # safe materialized sibling still allows pushdown into c.
+        sql(name, """
+            CREATE TABLE r7_src (k int, v int);
+            INSERT INTO r7_src VALUES (3, 0), (1, 10), (2, 20);
+            CREATE TABLE r7_t (k int);
+            INSERT INTO r7_t SELECT g FROM generate_series(1, 500) g;
+            CREATE TABLE r7_u (k int, v int);
+            INSERT INTO r7_u VALUES (1, 0);
+            ANALYZE r7_t;
+            ANALYZE r7_u;
+        """)
+        assert ab_check(name, "unsafe materialized sibling introduces 22012",
+                        "WITH c AS (SELECT * FROM (SELECT k, v FROM r7_src) t), "
+                        "     aux AS MATERIALIZED (SELECT 20 / v AS d FROM r7_src) "
+                        "SELECT count(*) FROM c a, c b, aux "
+                        "WHERE a.k = 6 AND b.k = 7 AND aux.d > 0;",
+                        expect_push=False) == "0"
+        ab_error_check(name, "unsafe materialized sibling suppresses 22012",
+                       "WITH c AS (SELECT * FROM (SELECT k FROM r7_t) s), "
+                       "     d AS MATERIALIZED (SELECT k, 20 / v AS val FROM r7_u) "
+                       "SELECT count(d.val) FROM c a, c b, d WHERE a.k = 0 AND b.k = 1;",
+                       "division by zero", "22012")
+        assert ab_check(name, "unsafe nested WITH sibling decline",
+                        "WITH c AS (SELECT * FROM (SELECT k, v FROM r7_src) t) "
+                        "SELECT count(*) FROM c a, c b, "
+                        "(WITH aux AS MATERIALIZED (SELECT 20 / v AS d FROM r7_src) "
+                        " SELECT d FROM aux) sub "
+                        "WHERE a.k = 6 AND b.k = 7 AND sub.d > 0;",
+                        expect_push=False) == "0"
+        assert ab_check(name, "safe materialized sibling positive",
+                        "WITH c AS (SELECT k, sum(v) AS sv FROM r7_src GROUP BY k), "
+                        "     aux AS MATERIALIZED (SELECT k FROM r7_src WHERE k <= 2) "
+                        "SELECT count(*) FROM c a, c b, aux "
+                        "WHERE a.k = 1 AND b.k = 2 AND aux.k = a.k;",
+                        expect_push=True) == "1"
+
         ab_check(name, "bounded numeric(10,2) CASE div positive",
                  "WITH c AS (SELECT k, CASE b WHEN 0 THEN 0 ELSE a / b END AS q "
                  "FROM (SELECT * FROM r2_bnd) t) "

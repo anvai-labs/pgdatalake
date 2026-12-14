@@ -333,8 +333,9 @@ predicates shared across every reference (`P_1 OR ... OR P_k`; equalities on one
 column fold to `= ANY`), delegating
 pushdown legality through subqueries, `GROUP BY`, `UNION ALL`, `WINDOW`, and
 `LIMIT` to PostgreSQL's own `pull_up_subqueries` and `qual_is_pushdown_safe`.
-A CTE whose body or containing consumer query contains any expression outside
-a strict positive non-throwing allowlist (total scalar B-tree comparisons with
+A CTE whose body or containing consumer query (including sibling and nested
+`WITH` CTE definitions, declining recursive sibling CTEs) contains any
+expression outside a strict positive non-throwing allowlist (total scalar B-tree comparisons with
 resolved collations, validated constant-pattern `LIKE` and
 deterministic-collation `ILIKE`, total non-throwing widening casts — note
 PostgreSQL integer-to-float widenings are total and round identically on both

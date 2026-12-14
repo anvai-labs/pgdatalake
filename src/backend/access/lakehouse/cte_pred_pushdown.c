@@ -1126,6 +1126,7 @@ typedef struct CteSafeCtx
 {
 	Query	   *cur_query;
 	bool		is_consumer;	/* walking outer consumer query vs CTE body */
+	int			depth;
 } CteSafeCtx;
 
 static bool
@@ -1460,10 +1461,34 @@ cte_pred_body_unsafe_walker(Node *node, void *context)
 				ListCell   *lc;
 				int			flags = is_consumer ? QTW_IGNORE_CTE_SUBQUERIES : 0;
 
+				if (ctx != NULL && ctx->depth > 16)
+					return true;
 				if (q->commandType != CMD_SELECT ||
 					q->rowMarks != NIL ||
 					q->hasModifyingCTE)
 					return true;
+				if (is_consumer)
+				{
+					/*
+					 * Inspect sibling and nested CTE definitions at every
+					 * consumer query level: filtering the candidate CTE can
+					 * change whether a materialized sibling CTE is executed,
+					 * introducing or suppressing runtime errors.
+					 */
+					foreach(lc, q->cteList)
+					{
+						CommonTableExpr *cte = lfirst_node(CommonTableExpr, lc);
+						CteSafeCtx	cte_ctx;
+
+						if (cte->cterecursive || !IsA(cte->ctequery, Query))
+							return true;
+						cte_ctx.cur_query = (Query *) cte->ctequery;
+						cte_ctx.is_consumer = true;
+						cte_ctx.depth = (ctx != NULL) ? ctx->depth + 1 : 1;
+						if (cte_pred_body_unsafe_walker(cte->ctequery, &cte_ctx))
+							return true;
+					}
+				}
 				if (!cte_pred_is_nonneg_limit(q->limitCount) ||
 					!cte_pred_is_nonneg_limit(q->limitOffset))
 					return true;
@@ -1526,6 +1551,7 @@ cte_pred_body_unsafe_walker(Node *node, void *context)
 				}
 				child_ctx.cur_query = q;
 				child_ctx.is_consumer = is_consumer;
+				child_ctx.depth = (ctx != NULL) ? ctx->depth + 1 : 1;
 				return query_tree_walker(q, cte_pred_body_unsafe_walker,
 										 &child_ctx, flags);
 			}
@@ -1813,6 +1839,7 @@ lakehouse_cte_pred_pushdown_apply(Query *parse, LakehouseCtePredScope in_scope)
 
 		consumer_ctx.cur_query = parse;
 		consumer_ctx.is_consumer = true;
+		consumer_ctx.depth = 0;
 		if (cte_pred_body_unsafe_walker((Node *) parse, &consumer_ctx))
 			return false;
 	}
@@ -1885,6 +1912,7 @@ lakehouse_cte_pred_pushdown_apply(Query *parse, LakehouseCtePredScope in_scope)
 
 			body_ctx.cur_query = cq;
 			body_ctx.is_consumer = false;
+			body_ctx.depth = 0;
 			if (cte_pred_body_unsafe_walker((Node *) cq, &body_ctx))
 				continue;
 		}
