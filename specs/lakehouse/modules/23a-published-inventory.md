@@ -61,6 +61,11 @@ host checks run, binding, subject, policy and generation
   [conditional range GET](https://docs.aws.amazon.com/AmazonS3/latest/API/API_GetObject.html)
   and compare response identity, length and the exact requested payload
   span. A weak or absent validator at fill leaves the object ineligible.
+  For a recorded manifest fill and every conditional prefix probe, reject
+  repeated singleton identity or length headers before the SDK can select
+  one value. A probe requires one `ETag` and one `Content-Range`. A whole
+  manifest read requires HTTP 200 without a `Content-Range`. Ambiguous
+  responses cannot populate the inventory or validate a hit.
   Denial, disappearance, a failed precondition or a malformed validation
   response cannot be converted to a hit. Drop an invalid candidate without
   removing a newer fill by a racing reader.

@@ -13,22 +13,38 @@ use crate::ReaderCache;
 mod inventory;
 
 fn assignment(generation: i64, witness: &str, fields: &[i64]) -> (RunRequest, RunRecord) {
-    let mut target = json!({"resolved_by":"catalog","authority":"trial","profile":"direct-s3","binding_id":"events",
-    "generation":generation,"table_uuid":UUID,"ref":"main","field_ids":fields,"snapshot_id":PIN.to_string()});
+    assignments(generation, "trial", witness, &[("events", fields)])
+}
+
+/// A single immutable assignment may refer to one pin through several aliases.
+fn assignments(
+    generation: i64,
+    authority: &str,
+    witness: &str,
+    aliases: &[(&str, &[i64])],
+) -> (RunRequest, RunRecord) {
+    let mut inputs = serde_json::Map::new();
+    for (alias, fields) in aliases {
+        let target = json!({"resolved_by":"catalog","authority":authority,"profile":"direct-s3","binding_id":"events",
+            "generation":generation,"table_uuid":UUID,"ref":"main","field_ids":fields,"snapshot_id":PIN.to_string()});
+        assert!(inputs.insert(alias.to_string(), target).is_none());
+    }
     let selection = json!({"kind":"exact"});
     let request = RunRequest::decode(
         &serde_json::to_vec(&json!({
-            "version":1,"selection":selection,"inputs":{"events":target}
+            "version":1,"selection":selection,"inputs":inputs
         }))
         .unwrap(),
     )
     .unwrap();
-    target["schema_id"] = json!(0);
-    target["metadata_identity"] = json!({"kind":"manifest_list_sha256","value":witness});
+    for target in inputs.values_mut() {
+        target["schema_id"] = json!(0);
+        target["metadata_identity"] = json!({"kind":"manifest_list_sha256","value":witness});
+    }
     let record = RunRecord::decode(&serde_json::to_vec(&json!({
-    "version":1,"installation":"trial","run_id":"read","intent_sha256":request.intent_sha256(),
-    "selection":selection,"inputs":{"events":target}
-})).unwrap()).unwrap();
+        "version":1,"installation":"trial","run_id":"read","intent_sha256":request.intent_sha256(),
+        "selection":selection,"inputs":inputs
+    })).unwrap()).unwrap();
     (request, record)
 }
 fn enrollment(generation: i64) -> RunEnrollment<'static> {

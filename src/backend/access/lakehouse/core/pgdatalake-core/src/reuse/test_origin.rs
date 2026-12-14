@@ -73,6 +73,8 @@ impl Served {
 pub(crate) enum Answer {
     /// As the origin would answer: a placeholder that skips this request.
     Natural,
+    /// Return a normal response plus another header with the same name.
+    Additional(&'static str, &'static str),
     /// This status and no body, with the object's `ETag`.
     Status(u16),
     /// 200 with the whole object, whatever the `Range`: a provider that
@@ -182,6 +184,10 @@ impl Origin {
                     .unwrap()
                     .get_mut(&path)
                     .and_then(VecDeque::pop_front);
+                let extra = match &answer {
+                    Some(Answer::Additional(name, value)) => Some((*name, *value)),
+                    _ => None,
+                };
                 let (status, body, content_range, e_tag): (
                     u16,
                     Vec<u8>,
@@ -238,6 +244,9 @@ impl Origin {
                 }
                 if let Some(e_tag) = e_tag {
                     response.add_header(Header::from_bytes("ETag", e_tag).unwrap());
+                }
+                if let Some((name, value)) = extra {
+                    response.add_header(Header::from_bytes(name, value).unwrap());
                 }
                 let _ = request.respond(response);
             }
@@ -372,7 +381,7 @@ fn serve_object(
     let e_tag = etag(object);
     if let Some(answer) = answer {
         return match answer {
-            Answer::Natural => ranged(object, byte_range, Some(e_tag)),
+            Answer::Natural | Answer::Additional(..) => ranged(object, byte_range, Some(e_tag)),
             Answer::Status(status) => (status, Vec::new(), None, Some(e_tag)),
             Answer::FullBody => (200, object.to_vec(), None, Some(e_tag)),
             Answer::Tag(None) => ranged(object, byte_range, None),

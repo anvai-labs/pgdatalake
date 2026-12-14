@@ -15,6 +15,7 @@ struct Fixture {
     cache: InventoryCache,
     generation: i64,
     route: Vec<&'static str>,
+    authority: &'static str,
     key: &'static str,
     fields: Vec<i64>,
     hints: Vec<IntegerPredicate>,
@@ -39,6 +40,7 @@ impl Fixture {
             cache: InventoryCache::new(bytes),
             generation: 1,
             route: ROUTE.to_vec(),
+            authority: "trial",
             key: "test-key",
             fields: vec![17, 11],
             hints: Vec::new(),
@@ -78,8 +80,16 @@ impl Fixture {
         mut grant: impl FnMut() -> Result<RunAccess, VisibleReadError>,
     ) -> Result<(Vec<i64>, crate::storage::S3RequestMetrics), VisibleReadError> {
         let meter = S3RequestMeter::default();
-        let current = enrollment(self.generation);
-        let (request, record) = assignment(self.generation, &self.witness, &self.fields);
+        let current = RunEnrollment {
+            authority: self.authority,
+            ..enrollment(self.generation)
+        };
+        let (request, record) = assignments(
+            self.generation,
+            self.authority,
+            &self.witness,
+            &[("events", &self.fields)],
+        );
         let run = RecordedRun {
             request: &request,
             record: &record,
@@ -560,4 +570,145 @@ fn pre_body_service_errors_can_retry_the_same_one_byte_request() {
     assert_eq!(requests[0].if_match, requests[1].if_match);
     assert!(requests.iter().all(|r| r.byte_range == Some((0, Some(0)))));
     assert_eq!(f.cache.stats().hits, 1);
+}
+
+#[test]
+fn duplicate_manifest_headers_never_admit_or_revalidate() {
+    let f = Fixture::new(1 << 20);
+    for (warm, header, value) in [
+        (false, "ETag", "\"changed\""),
+        (true, "ETag", "\"changed\""),
+        (true, "Content-Range", "bytes 0-0/123456"),
+    ] {
+        if warm {
+            f.check(false);
+        }
+        let mark = f.origin.mark();
+        f.origin
+            .script(DATA_MANIFEST, Answer::Additional(header, value));
+        assert!(f.read().is_err(), "warm={warm} header={header}");
+        assert_eq!(f.cache.stats().entries, 0);
+        assert_eq!(f.cache.stats().hits, 0);
+        assert!(f
+            .origin
+            .since(mark)
+            .iter()
+            .all(|r| !r.path.ends_with(".parquet")));
+    }
+    f.check(false);
+    f.check(true);
+}
+
+#[test]
+fn same_pin_and_credentials_do_not_bridge_authorities() {
+    let mut f = Fixture::new(1 << 20);
+    f.check(false);
+    f.authority = "another-authority";
+    f.check(false);
+    f.check(true);
+    f.authority = "trial";
+    f.check(true);
+    assert_eq!(f.cache.stats().entries, 2);
+    assert_eq!(f.cache.stats().hits, 2);
+}
+
+#[test]
+fn self_join_shares_the_unfiltered_inventory_but_neither_residuals_nor_meters() {
+    let f = Fixture::new(1 << 20);
+    let (request, record) = assignments(
+        1,
+        "trial",
+        &f.witness,
+        &[("a", &[17, 7]), ("b", &[7, 17, 11])],
+    );
+    let scan = |alias: &str, bounds: (i64, i64), warm: bool, cache: Option<&InventoryCache>| {
+        let meter = S3RequestMeter::default();
+        let table = S3PublishedTable::new(ROOT.into(), &f.origin.endpoint, "us-east-1".into())
+            .unwrap()
+            .with_catalog_identity(&ROUTE)
+            .with_request_meter(meter.clone());
+        let mut options = RunReadLimits {
+            max_outstanding_batches: 1,
+            max_retained_bytes: BYTE_BUDGET,
+            cancellation: ReadCancellation::default(),
+        }
+        .with_integer_pruning(vec![IntegerPredicate {
+            field_id: 17,
+            test: IntegerCondition::Between(bounds.0, bounds.1),
+        }]);
+        if let Some(cache) = cache {
+            options = options.with_inventory_cache(cache);
+        }
+        let start = f.origin.mark();
+        let mut grants = 0;
+        let mut stream = table
+            .open(
+                &enrollment(1),
+                RecordedRun {
+                    request: &request,
+                    record: &record,
+                    run_id: "read",
+                    alias,
+                },
+                fixture_credentials(),
+                options,
+                || {
+                    grants += 1;
+                    Ok(RunAccess::Direct { generation: 1 })
+                },
+                || Ok(format!("{ROOT}/metadata.json")),
+            )
+            .unwrap();
+        let mut rows = Vec::new();
+        let prefix_col = usize::from(alias == "b");
+        while let Some(batch) = stream.next_batch().unwrap() {
+            let batch = batch.record_batch();
+            assert_eq!(batch.num_columns(), 2 + prefix_col);
+            let prefix = long_column(batch, prefix_col);
+            let score = long_column(batch, 1 - prefix_col);
+            for i in 0..batch.num_rows() {
+                let key = prefix.value(i);
+                // Host rechecks the full residual after reader pruning.
+                if (bounds.0..=bounds.1).contains(&key) && (alias != "a" || key != 20) {
+                    rows.push((key, score.value(i)));
+                }
+            }
+        }
+        drop(stream);
+        assert!(grants > 0);
+        let calls = f.origin.since(start);
+        let count = meter.snapshot();
+        assert_eq!(
+            count.whole_get.attempts() + count.range_get.attempts() + count.head.attempts(),
+            calls.len() as u64
+        );
+        for path in [DATA_MANIFEST, DELETE_MANIFEST] {
+            let req = calls.iter().find(|r| r.path == path).unwrap();
+            assert_eq!(req.if_match.is_some(), warm);
+        }
+        rows
+    };
+    let join = |cache: Option<&InventoryCache>, first_warm| {
+        let left = scan("a", (10, 21), first_warm, cache);
+        let right = scan("b", (20, 22), cache.is_some(), cache);
+        let mut pairs = Vec::new();
+        for (a, score) in left {
+            for &(b, other) in &right {
+                if score == other {
+                    pairs.push((a, b));
+                }
+            }
+        }
+        pairs.sort_unstable();
+        pairs
+    };
+    let expected = join(None, false);
+    assert_eq!(
+        expected,
+        [(11, 21), (11, 22), (12, 21), (12, 22), (21, 21), (21, 22)]
+    );
+    assert_eq!(join(Some(&f.cache), false), expected);
+    assert_eq!(join(Some(&f.cache), true), expected);
+    assert_eq!(f.cache.stats().fills, 1);
+    assert_eq!(f.cache.stats().hits, 3);
 }

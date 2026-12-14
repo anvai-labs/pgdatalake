@@ -58,9 +58,19 @@ impl HttpService for ProofService {
         let status = response.status().as_u16();
         // The SDK exposes an unsolicited partial GET's Content-Length as
         // the object size. A manifest read requires a whole response.
-        if (ranged && status == 206)
-            || (!ranged && status == 200 && !response.headers().contains_key("content-range"))
-        {
+        // HeaderMap::get (used by the SDK) selects the first value even
+        // when the provider also sent a contradictory identity or span.
+        // A whole read may lack a tag, in which case it cannot be cached.
+        let headers = response.headers();
+        let count = |name: &'static str| headers.get_all(name).iter().count();
+        let unambiguous =
+            count("content-length") <= 1 && count("x-amz-version-id") <= 1 && count("etag") <= 1;
+        let shape = if ranged {
+            status == 206 && count("content-range") == 1 && count("etag") == 1
+        } else {
+            status == 200 && !headers.contains_key("content-range")
+        };
+        if unambiguous && shape {
             proof.0.store(true, Ordering::Relaxed);
         }
         Ok(response)
