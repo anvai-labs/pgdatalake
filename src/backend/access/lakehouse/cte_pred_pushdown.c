@@ -31,6 +31,7 @@
 #include "access/table.h"
 #include "access/transam.h"
 #include "access/xact.h"
+#include "catalog/pg_am_d.h"
 #include "catalog/pg_inherits.h"
 #include "catalog/pg_namespace.h"
 #include "catalog/pg_proc.h"
@@ -457,7 +458,8 @@ cte_pred_try_make_saop(List *disjuncts)
  * exact output column types, typmods, collations, and names.
  */
 static Query *
-cte_pred_wrap_query(Query *cq, CommonTableExpr *cte, Node *qual)
+cte_pred_wrap_query(Query *cq, CommonTableExpr *cte, Node *qual,
+					bool preserve_conversion)
 {
 	int			natts = list_length(cte->ctecoltypes);
 	List	   *colnames = NIL;
@@ -516,6 +518,17 @@ cte_pred_wrap_query(Query *cq, CommonTableExpr *cte, Node *qual)
 	wrapped->rtable = list_make1(sub_rte);
 	wrapped->jointree = makeFromExpr(list_make1(rtr), qual);
 	wrapped->targetList = tlist;
+
+	/*
+	 * Core treats OFFSET as a boundary for pullup and restriction pushdown. A
+	 * zero offset leaves row selection intact and keeps our filter after all
+	 * producer conversions.
+	 */
+	if (preserve_conversion && cq->limitOffset == NULL && cq->limitCount == NULL)
+		cq->limitOffset = (Node *) makeConst(INT8OID, -1, InvalidOid,
+											 sizeof(int64), Int64GetDatum(0),
+											 false, FLOAT8PASSBYVAL);
+
 	return wrapped;
 }
 
@@ -1117,6 +1130,7 @@ typedef struct CteProducerShape
 	bool		has_exists;
 	bool		has_grouping_or_setop;	/* includes windows and DISTINCT */
 	bool		has_lakehouse_fdw;
+	bool		preserve_conversion;
 } CteProducerShape;
 
 typedef struct CteSafeCtx
@@ -1594,6 +1608,11 @@ cte_pred_body_unsafe_walker(Node *node, void *context)
 								ctx->producer->has_lakehouse_fdw = true;
 						}
 						rel = table_open(rte->relid, NoLock);
+						if (!is_consumer &&
+							(rte->relkind == RELKIND_FOREIGN_TABLE ||
+							 (OidIsValid(rel->rd_rel->relam) &&
+							  rel->rd_rel->relam != HEAP_TABLE_AM_OID)))
+							ctx->producer->preserve_conversion = true;
 						constr = RelationGetDescr(rel)->constr;
 						has_virt = constr && constr->has_generated_virtual;
 						table_close(rel, NoLock);
@@ -2184,6 +2203,7 @@ lakehouse_cte_pred_pushdown_apply(Query *parse)
 		int			natts;
 		List	  **per_ref_col;	/* nrefs * natts lists of Node* */
 		List	   *push_quals = NIL;
+		CteProducerShape shape = {0};
 		CteOuterRefCtx octx;
 		ListCell   *lc2;
 		int			i;
@@ -2232,7 +2252,6 @@ lakehouse_cte_pred_pushdown_apply(Query *parse)
 		if (cte_has_outer_refs_walker((Node *) cq, &octx))
 			continue;
 		{
-			CteProducerShape shape = {0};
 			CteSafeCtx	body_ctx = {.cur_query = cq, .producer = &shape, .extid = extid};
 
 			if (cte_pred_body_unsafe_walker((Node *) cq, &body_ctx))
@@ -2344,7 +2363,8 @@ lakehouse_cte_pred_pushdown_apply(Query *parse)
 			Node	   *combined = (list_length(push_quals) == 1)
 				? (Node *) linitial(push_quals)
 				: (Node *) make_andclause(push_quals);
-			Query	   *wrapped = cte_pred_wrap_query(cq, cte, combined);
+			Query	   *wrapped = cte_pred_wrap_query(cq, cte, combined,
+													  shape.preserve_conversion);
 
 			if (wrapped != NULL)
 			{

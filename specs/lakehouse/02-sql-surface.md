@@ -340,6 +340,18 @@ must agree on equality with the predicate under its collation. Derived
 outputs such as `scale(numeric)` and `octet_length(bpchar)` can separate
 equal keys and are ineligible.
 
+**Filter placement (2026-12-14).** A producer with a lakehouse FDW or
+non-heap table access method keeps the shared filter above its original
+result. A zero offset is a planner boundary when there is no existing
+limit or offset. The filter reduces rows delivered to the shared CTE
+without advancing SQL datum conversion. A valid Iceberg decimal can
+overflow a narrower PostgreSQL type. Checking the handler alone cannot
+prove that all projected values convert successfully. Heap-only producers
+retain eligible storage-side predicate pushdown, including the q42/q43
+SQL fixture. File and row-group pruning from this rewrite on lakehouse
+tables requires a separate proof of conversion safety for the pinned
+source and projection.
+
 **Producer boundaries (2026-12-14).** A query reading a subquery may
 forward its columns through one ungrouped, single-source wrapper at a
 time. The wrapper's filter must also avoid merge-joinable equalities and
@@ -470,6 +482,12 @@ All GUCs are `PGC_SUSET`-or-lower with per-role overrides; storage credentials a
 All views are permission-filtered to tables the user can `SELECT`.
 
 ## Superseded
+
+**2026-12-14.** Handler identity established which FDW the planner was
+using. It did not establish whether a projected value could overflow its
+SQL column. A two-row-group fixture reproduced SQLSTATE 22003 disappearing
+when a filter removed the overflowing group. The filter placement above
+keeps conversion before the shared restriction.
 
 **2026-12-14.** The initial CTE rule accepted a direct `Var` traced
 through subqueries or a post-aggregate/post-window output. It missed

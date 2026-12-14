@@ -62,9 +62,8 @@ def debug_stderr(db, statement):
     return result.stderr
 
 
-def build_decimal_table(directory: Path, location: str, table_uuid):
+def build_decimal_table(directory: Path, location: str, table_uuid, *, rows=2000, row_group_size=None):
     """Write a single-file Iceberg v2 table with decimals + text + 18 filler cols."""
-    rows = 2000
     ids = list(range(rows))
     p7_vals = [
         None if i % 10 == 0 else
@@ -113,7 +112,7 @@ def build_decimal_table(directory: Path, location: str, table_uuid):
     schema = pa.schema(fields)
     table = pa.Table.from_arrays(arrays, schema=schema)
     data_path = directory / "part-0.parquet"
-    pq.write_table(table, data_path)
+    pq.write_table(table, data_path, row_group_size=row_group_size)
     data_size = data_path.stat().st_size
 
     ice_fields = [

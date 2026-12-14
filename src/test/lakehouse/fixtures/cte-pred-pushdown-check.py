@@ -29,9 +29,14 @@ with zero external containers) across:
      - `numeric` distinct scales (`1.0` vs `1.00`) and non-deterministic ICU
        collation preserve exact representations.
 """
+import json
 import os
 import subprocess
 import sys
+from importlib import import_module
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from uuid import uuid4
 
 sys.path.insert(0, os.path.dirname(__file__))
 from publication_fixture import sql  # noqa: E402
@@ -85,7 +90,7 @@ def psql_run(db, statements):
                           env=dict(os.environ, PGCONNECT_TIMEOUT="5"))
 
 
-def ab_error_check(db, label, query, expected_err, expected_sqlstate=None):
+def ab_error_check(db, label, query, expected_err, expected_sqlstate=None, *, expect_filter=False):
     prefix_off = "SET lakehouse.cte_pivot = off; SET lakehouse.cte_predicate_pushdown = off;\n"
     prefix_on = ("SET client_min_messages = debug1;\n"
                  "SET lakehouse.cte_pivot = off; SET lakehouse.cte_predicate_pushdown = on;\n")
@@ -99,8 +104,9 @@ def ab_error_check(db, label, query, expected_err, expected_sqlstate=None):
         needle = f"ERROR:  {expected_sqlstate}:"
         assert needle in r_off.stderr and needle in r_on.stderr, (
             f"{label}: expected SQLSTATE {expected_sqlstate!r}, off={r_off.stderr!r} on={r_on.stderr!r}")
-    assert "cte-pred-pushdown: pushed" not in r_on.stderr, (
-        f"{label}: expected decline before error, got: {r_on.stderr!r}")
+    applied = "cte-pred-pushdown: pushed" in r_on.stderr
+    assert applied == expect_filter, (
+        f"{label}: expected filter={expect_filter} before error, got: {r_on.stderr!r}")
 
 
 def ab_check(db, label, query, expect_push, explain_must_contain=None):
@@ -120,6 +126,46 @@ def ab_check(db, label, query, expect_push, explain_must_contain=None):
     else:
         assert not pushed, f"{label}: expected decline, got: {err_on!r}"
     return out_on
+
+
+def check_lakehouse_scan_boundary(db):
+    decimal = import_module("fdw-decimal-virtual-slot-check")
+    location = f"s3://warehouse/{db}"
+    with TemporaryDirectory() as tmp:
+        directory = Path(tmp)
+        # The overflow sits in a separate row group. A foreign-side filter
+        # can prune it before PostgreSQL converts the narrower numeric.
+        decimal.build_decimal_table(directory, location, uuid4(), rows=4, row_group_size=3)
+        objects = {f"/warehouse/{db}/{p.name}": p.read_bytes() for p in directory.iterdir()}
+        objects["/v1/config?warehouse=smoke"] = b'{"defaults": {}, "overrides": {"prefix": "enrolled"}}'
+        objects[f"/v1/enrolled/namespaces/{db}/tables/dec"] = json.dumps({
+            "metadata-location": f"{location}/metadata.json",
+            "metadata": json.loads((directory / "metadata.json").read_bytes()),
+        }).encode()
+        with decimal.revocable_origins(objects) as (endpoint, _, _):
+            sql(db, f"""
+                CREATE SERVER decimal_catalog FOREIGN DATA WRAPPER lakehouse_fdw
+                    OPTIONS (endpoint '{endpoint}', warehouse 'smoke', s3_endpoint '{endpoint}');
+                CREATE USER MAPPING FOR CURRENT_USER SERVER decimal_catalog
+                    OPTIONS (s3_access_key 'fixture', s3_secret_key 'fixture-secret');
+                CREATE FOREIGN TABLE dec_overflow(id int, price7 numeric(5,2))
+                    SERVER decimal_catalog OPTIONS (table '{db}.dec');
+                CREATE FOREIGN TABLE dec_exact(id int, price7 numeric(7,2))
+                    SERVER decimal_catalog OPTIONS (table '{db}.dec');
+            """)
+            settings = "SET lakehouse.stats_source=recorded; SET max_parallel_workers_per_gather=0;"
+            query = """
+                WITH c AS (SELECT id, price7 FROM (SELECT id, price7 FROM dec_overflow) s)
+                SELECT a.price7, b.price7 FROM c a, c b WHERE a.id=1 AND b.id=2;
+            """
+            ab_error_check(db, "lakehouse row conversion", settings + query, "numeric field overflow",
+                           "22003", expect_filter=True)
+            plan, _ = psql_both(db, settings + """
+                SET lakehouse.cte_pivot=off;
+                SET lakehouse.cte_predicate_pushdown=on;
+                EXPLAIN (COSTS OFF)
+            """ + query.replace("dec_overflow", "dec_exact"))
+            assert "Subquery Scan on lh_cte_f" in plan and "Filter: (lh_cte_f.id = ANY" in plan, plan
 
 
 def check_remote_error(db):
@@ -320,6 +366,7 @@ def main():
                 WITH c AS (SELECT d_moy FROM (SELECT d_moy FROM dd) t)
                 SELECT count(*) FROM c a, c b WHERE a.d_moy=1 AND b.d_moy=2;
             """, expect_push=False)
+            check_lakehouse_scan_boundary(name)
             check_minmax_comparator(name, stock=True)
             check_group_boundaries(name, stock=True)
             print("cte-pred-pushdown-check: ok (stock PG19 EXISTS scope: mixed-FDW decline + lakehouse-only push)")
@@ -476,6 +523,7 @@ def main():
             ab_check(name, label, q, expect_push=False)
 
         # 7. Numeric scale preservation (1.0 vs 1.00) and non-deterministic ICU collation.
+        check_lakehouse_scan_boundary(name)
         check_remote_error(name)
         check_minmax_comparator(name, stock=False)
         check_group_boundaries(name, stock=False)
