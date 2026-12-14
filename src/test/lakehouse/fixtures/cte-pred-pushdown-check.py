@@ -28,20 +28,185 @@ with zero external containers) across:
      - bare single-table pass-through CTE (no join/agg/subquery/setop)
      - `numeric` distinct scales (`1.0` vs `1.00`) and non-deterministic ICU
        collation preserve exact representations.
+  7. Lakehouse producers (fork build): under `dynamic` statistics a pushed
+     restriction reaches the base scan only when every referenced column's
+     PostgreSQL type covers its Iceberg field's type (`decimal(p, s)` needs
+     the field's own scale and at least its precision); otherwise the filter
+     stays above the producer and the scan's conversion error is preserved.
+     A cached plan that outlives an Iceberg int -> long promotion drops the
+     pushed restriction at the scan (the plan's local quals keep the rows
+     exact) and raises what the fresh plan raises.
 """
 import json
 import os
 import subprocess
 import sys
+import threading
 from importlib import import_module
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from uuid import uuid4
 
 sys.path.insert(0, os.path.dirname(__file__))
+from embedded_reader_fixture import MANIFEST_LIST_SCHEMA, MANIFEST_SCHEMA, write_avro  # noqa: E402
 from publication_fixture import sql  # noqa: E402
+import pyarrow as pa  # noqa: E402
+import pyarrow.parquet as pq  # noqa: E402
 
 PSQL = [os.getenv("PSQL", "psql"), "-XqAt", "-v", "ON_ERROR_STOP=1", "-v", "VERBOSITY=verbose"]
+
+
+class PsqlSession:
+    """A psql process that stays open across calls; every call ends with a
+    marker row, so its output is complete when it returns.  Errors do not
+    stop the session; they are read from `errors()`."""
+
+    def __init__(self, db):
+        self.proc = subprocess.Popen(
+            [PSQL[0], "-XqAt", "-v", "ON_ERROR_STOP=0", "-v", "VERBOSITY=verbose", "-d", db],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            env=dict(os.environ, PGCONNECT_TIMEOUT="5"))
+        self.err = []
+        self.n = 0
+        self.reader = threading.Thread(target=self._drain, daemon=True)
+        self.reader.start()
+
+    def _drain(self):
+        for line in self.proc.stderr:
+            self.err.append(line.rstrip("\n"))
+
+    def run(self, statements):
+        self.n += 1
+        marker = f"__lakehouse_marker_{self.n}__"
+        self.proc.stdin.write(statements.rstrip(";") + f";\nSELECT '{marker}';\n")
+        self.proc.stdin.flush()
+        out = []
+        while True:
+            line = self.proc.stdout.readline()
+            if line == "":
+                raise RuntimeError(f"psql session ended early: {self.err}")
+            if line.rstrip("\n") == marker:
+                return out
+            out.append(line.rstrip("\n"))
+
+    def close(self):
+        self.proc.stdin.close()
+        self.proc.wait(timeout=20)
+
+
+def build_promotion_table(directory: Path, location: str, table_uuid, big: int):
+    """A two-file Iceberg table whose second snapshot promotes `v` from int
+    to long: the promoted file holds `big` in a row group of its own, so a
+    restriction on `id` prunes exactly the rows whose conversion can fail."""
+    directory.mkdir(parents=True, exist_ok=True)
+    ids = [0, 1, 2, 3, 4]
+
+    def write_file(name, v_phys, values):
+        fields = [pa.field("id", pa.int32(), metadata={"PARQUET:field_id": "1"}),
+                  pa.field("v", v_phys, metadata={"PARQUET:field_id": "2"})]
+        table = pa.Table.from_arrays([pa.array(ids, type=pa.int32()), pa.array(values, type=v_phys)],
+                                     schema=pa.schema(fields))
+        path = directory / name
+        pq.write_table(table, path, row_group_size=3)
+        return path
+
+    part0 = write_file("part-0.parquet", pa.int32(), [1, 2, 5, 3, 3])
+    part1 = write_file("part-1.parquet", pa.int64(), [1, 2, 5, big, 3])
+    schema_v0 = {"type": "struct", "schema-id": 0, "fields": [
+        {"id": 1, "name": "id", "required": False, "type": "int"},
+        {"id": 2, "name": "v", "required": False, "type": "int"}]}
+    schema_v1 = {"type": "struct", "schema-id": 1, "fields": [
+        {"id": 1, "name": "id", "required": False, "type": "int"},
+        {"id": 2, "name": "v", "required": False, "type": "long"}]}
+
+    def manifest(name, schema, file_path, snapshot_id):
+        path = directory / name
+        write_avro(path, MANIFEST_SCHEMA, {
+            "schema": json.dumps(schema), "schema-id": str(schema["schema-id"]),
+            "partition-spec": "[]", "partition-spec-id": "0", "format-version": "2", "content": "data",
+        }, [{
+            "status": 1, "snapshot_id": snapshot_id, "sequence_number": snapshot_id,
+            "file_sequence_number": snapshot_id,
+            "data_file": {"content": 0, "file_path": f"{location}/{file_path.name}", "file_format": "PARQUET",
+                          "partition": {}, "record_count": 5, "file_size_in_bytes": file_path.stat().st_size},
+        }])
+        return path
+
+    m1 = manifest("data.avro", schema_v0, part0, 1)
+    m2 = manifest("data2.avro", schema_v1, part1, 2)
+    for name, manifest_path, snapshot_id in (("snap.avro", m1, 1), ("snap2.avro", m2, 2)):
+        write_avro(directory / name, MANIFEST_LIST_SCHEMA, {
+            "snapshot-id": str(snapshot_id), "parent-snapshot-id": "null" if snapshot_id == 1 else "1",
+            "sequence-number": str(snapshot_id), "format-version": "2",
+        }, [{
+            "manifest_path": f"{location}/{manifest_path.name}", "manifest_length": manifest_path.stat().st_size,
+            "partition_spec_id": 0, "content": 0, "sequence_number": snapshot_id,
+            "min_sequence_number": snapshot_id, "added_snapshot_id": snapshot_id, "added_files_count": 1,
+            "existing_files_count": 0, "deleted_files_count": 0, "added_rows_count": 5,
+            "existing_rows_count": 0, "deleted_rows_count": 0,
+        }])
+    base = {"format-version": 2, "table-uuid": str(table_uuid), "location": location, "last-column-id": 2,
+            "default-spec-id": 0, "partition-specs": [{"spec-id": 0, "fields": []}], "last-partition-id": 999,
+            "default-sort-order-id": 0, "sort-orders": [{"order-id": 0, "fields": []}]}
+    snapshot1 = {"snapshot-id": 1, "sequence-number": 1, "timestamp-ms": 1700000000000,
+                 "manifest-list": f"{location}/snap.avro", "summary": {"operation": "append"}, "schema-id": 0}
+    (directory / "metadata.json").write_text(json.dumps(dict(
+        base, **{"last-sequence-number": 1, "last-updated-ms": 1700000000000, "current-schema-id": 0,
+                 "schemas": [schema_v0], "current-snapshot-id": 1, "snapshots": [snapshot1]})))
+    (directory / "metadata2.json").write_text(json.dumps(dict(
+        base, **{"last-sequence-number": 2, "last-updated-ms": 1700000001000, "current-schema-id": 1,
+                 "schemas": [schema_v0, schema_v1], "current-snapshot-id": 2, "snapshots": [
+                     snapshot1, {"snapshot-id": 2, "sequence-number": 2, "timestamp-ms": 1700000001000,
+                                 "manifest-list": f"{location}/snap2.avro", "summary": {"operation": "append"},
+                                 "schema-id": 1}]})))
+
+
+INT_FIELD = (pa.int32(), "int")
+LONG_FIELD = (pa.int64(), "long")
+
+
+def build_int_table(directory: Path, location: str, table_uuid, fields):
+    """A one-file, one-row-group Iceberg table: `fields` is a list of
+    `(name, values, kind)` in schema order, `kind` being INT_FIELD or
+    LONG_FIELD."""
+    directory.mkdir(parents=True, exist_ok=True)
+    rows = len(fields[0][1])
+    schema = pa.schema([pa.field(name, kind[0], metadata={"PARQUET:field_id": str(i + 1)})
+                        for i, (name, _, kind) in enumerate(fields)])
+    table = pa.Table.from_arrays([pa.array(values, type=kind[0]) for _, values, kind in fields], schema=schema)
+    data_path = directory / "part-0.parquet"
+    pq.write_table(table, data_path, row_group_size=64)
+    ice_schema = {"type": "struct", "schema-id": 0, "fields": [
+        {"id": i + 1, "name": name, "required": False, "type": kind[1]}
+        for i, (name, _, kind) in enumerate(fields)]}
+    manifest_path = directory / "data.avro"
+    write_avro(manifest_path, MANIFEST_SCHEMA, {
+        "schema": json.dumps(ice_schema), "schema-id": "0", "partition-spec": "[]",
+        "partition-spec-id": "0", "format-version": "2", "content": "data",
+    }, [{
+        "status": 1, "snapshot_id": 1, "sequence_number": 1, "file_sequence_number": 1,
+        "data_file": {"content": 0, "file_path": f"{location}/part-0.parquet", "file_format": "PARQUET",
+                      "partition": {}, "record_count": rows, "file_size_in_bytes": data_path.stat().st_size},
+    }])
+    write_avro(directory / "snap.avro", MANIFEST_LIST_SCHEMA, {
+        "snapshot-id": "1", "parent-snapshot-id": "null", "sequence-number": "1", "format-version": "2",
+    }, [{
+        "manifest_path": f"{location}/data.avro", "manifest_length": manifest_path.stat().st_size,
+        "partition_spec_id": 0, "content": 0, "sequence_number": 1, "min_sequence_number": 1,
+        "added_snapshot_id": 1, "added_files_count": 1, "existing_files_count": 0,
+        "deleted_files_count": 0, "added_rows_count": rows, "existing_rows_count": 0, "deleted_rows_count": 0,
+    }])
+    (directory / "metadata.json").write_text(json.dumps({
+        "format-version": 2, "table-uuid": str(table_uuid), "location": location,
+        "last-sequence-number": 1, "last-updated-ms": 1700000000000, "last-column-id": len(fields),
+        "current-schema-id": 0, "schemas": [ice_schema],
+        "default-spec-id": 0, "partition-specs": [{"spec-id": 0, "fields": []}], "last-partition-id": 999,
+        "default-sort-order-id": 0, "sort-orders": [{"order-id": 0, "fields": []}],
+        "current-snapshot-id": 1,
+        "snapshots": [{"snapshot-id": 1, "sequence-number": 1, "timestamp-ms": 1700000000000,
+                       "manifest-list": f"{location}/snap.avro", "summary": {"operation": "append"},
+                       "schema-id": 0}],
+    }))
 
 
 def psql_both(db, statements):
@@ -154,6 +319,8 @@ def check_lakehouse_scan_boundary(db):
                     SERVER decimal_catalog OPTIONS (table '{db}.dec');
                 CREATE FOREIGN TABLE dec_narrow_id(id smallint, price7 numeric(7,2))
                     SERVER decimal_catalog OPTIONS (table '{db}.dec');
+                CREATE FOREIGN TABLE dec_rescale(id int, price7 numeric(7,4))
+                    SERVER decimal_catalog OPTIONS (table '{db}.dec');
                 CREATE FOREIGN TABLE dec_varchar(id int, label varchar(4))
                     SERVER decimal_catalog OPTIONS (table '{db}.dec');
                 CREATE FOREIGN TABLE dec_missing(id int, price7 numeric(7,2))
@@ -236,6 +403,114 @@ def check_lakehouse_scan_boundary(db):
             # only counts, and the manifest path stays available.
             assert ab_check(db, "exact manifest count dynamic", dynamic + count_query.replace("dec_overflow", "dec_exact"),
                             expect_push=True) == "4|4"
+            # A declared numeric rescales to its own scale before it checks the
+            # precision: decimal(7,2) -99999.99 needs 9 digits as numeric(7,4).
+            # Matching precision with another scale is not a proof.
+            ab_error_check(db, "rescaled numeric lakehouse scan dynamic keeps conversion",
+                           dynamic + query.replace("dec_overflow", "dec_rescale"),
+                           "numeric field overflow", "22003", expect_filter=True)
+            fenced = scan_plan("dec_rescale")
+            assert "Subquery Scan on lh_cte_f" in fenced and "Filter: (lh_cte_f.id = ANY" in fenced, (
+                "rescaled numeric lakehouse scan dynamic keeps conversion: the filter must stay above the producer",
+                fenced)
+
+            # Two fields with one name leave which one the scan reads to the
+            # scan (the first), not to the proof, and an attribute whose name
+            # holds the proof's separators cannot be re-checked at the scan:
+            # neither is proven, the filter stays above the producer.
+            for name, fields in (("dup", [("id", [9, 1, 2, 5, 3], LONG_FIELD), ("id", [0, 1, 2, 3, 4], INT_FIELD),
+                                        ("v", [9, 1, 2, 5, 3], INT_FIELD)]),
+                                 ("punct", [("id", [0, 1, 2, 3, 4], INT_FIELD), ("i;d", [9, 1, 2, 5, 3], INT_FIELD)]),
+                                 ("casev", [("ID", [3, 1, 2, 3000000000, 4], LONG_FIELD), ("id", [0, 1, 2, 3, 4], INT_FIELD),
+                                           ("v", [9, 1, 2, 5, 3], INT_FIELD)])):
+                build_int_table(directory / name, f"{location}/{name}", uuid4(), fields)
+
+            # A cached plan outlives a schema promotion.  The proof a pushed
+            # restriction was planned under is checked against the schema of
+            # the session the scan opens: once `v` is promoted int -> long,
+            # the stale generic plan reads without the pushed restriction and
+            # raises what a fresh statement raises, and a plan whose promoted
+            # values fit keeps its rows.
+            for name, big in (("race", 3000000000), ("race_fit", 7)):
+                build_promotion_table(directory / name, f"{location}/{name}", uuid4(), big)
+            for path in directory.rglob("*"):
+                if path.is_file():
+                    objects[f"/warehouse/{db}/{path.relative_to(directory)}"] = path.read_bytes()
+
+            def table_answer(name, meta="metadata.json"):
+                return json.dumps({"metadata-location": f"{location}/{name}/{meta}",
+                                   "metadata": json.loads((directory / name / meta).read_bytes())}).encode()
+            for name in ("dup", "punct", "casev", "race", "race_fit"):
+                objects[f"/v1/enrolled/namespaces/{db}/tables/{name}"] = table_answer(name)
+            sql(db, f"""
+                CREATE FOREIGN TABLE dup(id int, v int) SERVER decimal_catalog OPTIONS (table '{db}.dup');
+                CREATE FOREIGN TABLE punct(id int, "i;d" int) SERVER decimal_catalog OPTIONS (table '{db}.punct');
+                CREATE FOREIGN TABLE casev(id int, v int) SERVER decimal_catalog OPTIONS (table '{db}.casev');
+                CREATE FOREIGN TABLE race(id int, v int) SERVER decimal_catalog OPTIONS (table '{db}.race');
+                CREATE FOREIGN TABLE race_fit(id int, v int) SERVER decimal_catalog OPTIONS (table '{db}.race_fit');
+            """)
+            for tbl, cols, out_col, label, want in (("dup", "id, v", "v", "twice-named attribute", "1|2"),
+                                                    ("punct", 'id, "i;d"', '"i;d"', "separator in attribute name", "1|2")):
+                assert ab_check(db, f"{label} lakehouse scan dynamic stays fenced",
+                                dynamic + query.replace("id, price7", cols)
+                                .replace("a.price7, b.price7", f"a.{out_col}, b.{out_col}")
+                                .replace("dec_overflow", tbl),
+                                expect_push=True) == want, label
+                fenced = scan_plan(tbl, cols, out_col)
+                assert "Subquery Scan on lh_cte_f" in fenced and "Filter: (lh_cte_f.id = ANY" in fenced, (
+                    f"{label} lakehouse scan dynamic stays fenced: the filter must stay above the producer", fenced)
+            # A name matches exactly, in the proof and in the scan's re-check
+            # alike: beside `id`, a field `ID` (holding a value `integer`
+            # cannot take) leaves the attribute proven, the scan reads `id`,
+            # and the re-check agrees with the plan, so nothing is reopened.
+            case_query = query.replace("id, price7", "id, v").replace("a.price7, b.price7", "a.v, b.v").replace("dec_overflow", "casev")
+            assert ab_check(db, "case-variant field lakehouse scan dynamic pushdown", dynamic + case_query,
+                            expect_push=True) == "1|2"
+            case_plan = scan_plan("casev", "id, v", "v")
+            assert "Subquery Scan on lh_cte_f" not in case_plan and "Filter: (id = ANY" in case_plan, (
+                "case-variant field lakehouse scan dynamic pushdown: the filter must reach the base scan", case_plan)
+            analyzed, _ = psql_both(db, dynamic + """
+                SET lakehouse.cte_pivot=off;
+                SET lakehouse.cte_predicate_pushdown=on;
+                EXPLAIN (ANALYZE, COSTS OFF)
+            """ + case_query)
+            assert "Lakehouse exact-scan schema changed" not in analyzed, (
+                "case-variant field lakehouse scan dynamic pushdown: the scan's re-check must agree with the plan", analyzed)
+            prepared = (dynamic + " SET lakehouse.cte_pivot=off; SET lakehouse.cte_predicate_pushdown=on;"
+                        " SET plan_cache_mode=force_generic_plan;")
+            race_key = f"/v1/enrolled/namespaces/{db}/tables/race"
+            fit_key = f"/v1/enrolled/namespaces/{db}/tables/race_fit"
+            race_query = ("WITH c AS (SELECT id, v FROM (SELECT id, v FROM race) s)"
+                          " SELECT count(*) FROM c a, c b WHERE a.id=1 AND b.id=2;")
+            fit_query = race_query.replace("FROM race)", "FROM race_fit)")
+            sess = PsqlSession(db)
+            try:
+                assert sess.run(prepared + f"PREPARE pr AS {race_query}; PREPARE pf AS {fit_query};"
+                                        " EXECUTE pr; EXECUTE pf;") == ["1", "1"], "promotion: plan under schema 0"
+                before = "\n".join(sess.run(prepared + "EXPLAIN (ANALYZE, COSTS OFF) EXECUTE pf;"))
+                assert "Lakehouse exact-scan schema changed" not in before, before
+                plan = "\n".join(sess.run(prepared + "EXPLAIN (COSTS OFF) EXECUTE pr;"))
+                assert "Subquery Scan on lh_cte_f" not in plan and \
+                    "Filter: (id = ANY ('{1,2}'::integer[]))" in plan, (
+                    "promotion: the cached plan must carry the pushed restriction", plan)
+
+                objects[race_key] = table_answer("race", "metadata2.json")
+                objects[fit_key] = table_answer("race_fit", "metadata2.json")
+                sess.err.clear()
+                assert sess.run("EXECUTE pr;") == [], "promotion: the stale plan must raise, not answer"
+                stale = "\n".join(sess.err)
+                assert "ERROR:  22003:" in stale and 'value "3000000000" is out of range for type integer' in stale, (
+                    f"promotion: the stale plan must convert the promoted value, got {stale!r}", stale)
+                assert sess.run("EXECUTE pf;") == ["1"], "promotion: the stale plan must keep its rows"
+                after = "\n".join(sess.run(prepared + "EXPLAIN (ANALYZE, COSTS OFF) EXECUTE pf;"))
+                assert "Lakehouse exact-scan schema changed: true" in after, after
+            finally:
+                sess.close()
+            fresh = psql_run(db, prepared + race_query)
+            assert fresh.returncode != 0 and "ERROR:  22003:" in fresh.stderr and \
+                'value "3000000000" is out of range for type integer' in fresh.stderr, (
+                f"promotion: a fresh statement under the promoted schema must raise the same error: {fresh.stderr!r}",
+                fresh.stderr)
 
 
 def check_remote_error(db):
@@ -439,7 +714,7 @@ def main():
             check_lakehouse_scan_boundary(name)
             check_minmax_comparator(name, stock=True)
             check_group_boundaries(name, stock=True)
-            print("cte-pred-pushdown-check: ok (stock PG19 EXISTS scope: mixed-FDW decline + lakehouse-only push)")
+            print("cte-pred-pushdown-check: ok (stock PG19 EXISTS scope: mixed-FDW decline + lakehouse-only push; exact lakehouse scans, cached-plan promotion)")
             return 0
         assert default_guc == "on", default_guc
 
@@ -1124,7 +1399,7 @@ def main():
                     sess_a.stdin.flush()
                     sess_a.communicate(timeout=10)
 
-        print("cte-pred-pushdown-check: ok (q42/q43, range+IN, UNION ALL, LIMIT, WINDOW, declines, numeric, ICU, outer-joins, throwing-allowlist, r2-locks+errors)")
+        print("cte-pred-pushdown-check: ok (q42/q43, range+IN, UNION ALL, LIMIT, WINDOW, declines, numeric, ICU, outer-joins, throwing-allowlist, r2-locks+errors, exact lakehouse scans, cached-plan promotion)")
     finally:
         sql("postgres", f"DROP DATABASE IF EXISTS {name} WITH (FORCE)")
 

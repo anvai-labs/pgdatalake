@@ -211,8 +211,10 @@ lakehouse_BeginForeignScan(ForeignScanState *node, int eflags)
 	 * Attribute positions are in relation order. Use a JSON array for column
 	 * names, including those containing commas.
 	 */
-	if (list_length(fscan->fdw_private) == 3)
+	if (list_length(fscan->fdw_private) >= 3)
 		projection_attrs = lthird(fscan->fdw_private);
+	if (list_length(fscan->fdw_private) >= 4)
+		state->exact_proof = pstrdup(strVal(lfourth(fscan->fdw_private)));
 	next_attr = list_head(projection_attrs);
 	initStringInfo(&proj);
 	appendStringInfoChar(&proj, '[');
@@ -324,6 +326,34 @@ lakehouse_BeginForeignScan(ForeignScanState *node, int eflags)
 													lakehouse_read_interrupted);
 	CHECK_FOR_INTERRUPTS();
 	lakehouse_instance_configure(state->session, &state->opts);
+
+	/*
+	 * A restriction was pushed into this scan under a conversion-exactness
+	 * proof made while planning.  A cached plan outlives an Iceberg schema
+	 * promotion, so the proof is checked against the schema of the session
+	 * just opened, before anything is pruned.  Once it no longer holds the
+	 * session is opened again without the restriction: the plan keeps the
+	 * restriction among its local quals, so the rows are the same, every row
+	 * group is read and every value is converted as the unpushed plan
+	 * converts it.  This runs where the session opens, never in a parallel
+	 * worker, whose session is the leader's exported plan.
+	 */
+	if (state->exact_proof != NULL && state->predicate_json != NULL &&
+		!lakehouse_session_exact_proof_holds(state->session,
+											 state->exact_proof))
+	{
+		pg_datalake_scan_free(state->session);
+		state->session = NULL;
+		state->predicate_json = NULL;
+		state->opts.predicate_json = NULL;
+		state->exact_schema_changed = true;
+		CHECK_FOR_INTERRUPTS();
+		state->session = lakehouse_OpenSessionWithProbe(&state->opts,
+														state->rte_selector,
+														lakehouse_read_interrupted);
+		CHECK_FOR_INTERRUPTS();
+		lakehouse_instance_configure(state->session, &state->opts);
+	}
 	state->task_count = pg_datalake_scan_task_count(state->session);
 	pg_datalake_scan_file_open_configure(state->session,
 										 state->file_open.requested);
@@ -737,6 +767,8 @@ lakehouse_ExplainForeignScan(ForeignScanState *node, ExplainState *es)
 		ExplainPropertyUInteger("Iceberg rescan calls", NULL, state->rescan_calls, es);
 		ExplainPropertyUInteger("Iceberg row groups examined", NULL, state->groups_considered, es);
 		ExplainPropertyUInteger("Iceberg row groups pruned", NULL, state->groups_pruned, es);
+		if (state->exact_schema_changed)
+			ExplainPropertyBool("Lakehouse exact-scan schema changed", true, es);
 		if (state->join_deps != NIL)
 		{
 			ExplainPropertyBool("Iceberg retried empty bound probe", state->empty_probe_retried, es);

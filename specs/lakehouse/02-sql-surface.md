@@ -360,13 +360,32 @@ shared filter may advance to the base scan. The proof is per referenced
 attribute: `int` to `integer` or `bigint`, `long` to `bigint`, `float` to
 `real` or `double precision`, `double` to `double precision`, `time`,
 `boolean`, `string` to `text` on a UTF-8 server, and `decimal(p,s)` to an
-unconstrained `numeric` or a declared precision of at least `p`. A
-narrower declaration, a `date` or timestamp (the Iceberg ranges exceed
-PostgreSQL's), a bounded `varchar` or `bpchar`, a field outside the type
-matrix, a whole-row reference, a table with inheritance children, and a
-cycle without the schema (`recorded`) keep the filter above the producer
-above. The pinned source and projection must still hold for file and
-row-group pruning to matter.
+unconstrained `numeric` or a declared `numeric(p',s')` whose scale is the
+field's own (`s' = s`) with precision at least `p`. A declared numeric
+rescales to its own scale before it checks the precision, so a larger
+declared scale is not a proof: `decimal(7,2)` `-99999.99` overflows
+`numeric(7,4)`. A narrower declaration, another scale, a `date` or
+timestamp (the Iceberg ranges exceed PostgreSQL's), a bounded `varchar` or
+`bpchar`, a field outside the type matrix, a whole-row reference, a table
+with inheritance children, and a cycle without the schema (`recorded`)
+keep the filter above the producer. So do two fields with exactly the name
+of one attribute (the scan reads the first; the proof cannot know that) and
+an attribute whose name holds the proof's separators (`;` or `:`). Names
+are matched exactly, as the scan resolves them: a field `ID` beside `id`
+is another field, and the proof and the scan's re-check agree on it. The
+pinned source and projection must still hold for file and row-group
+pruning to matter.
+
+The proof of each pushed restriction travels with the plan as the fields
+it was made on (`fdw_private`). A cached plan outlives an Iceberg schema
+promotion, so the scan checks the proof against the schema of the session
+it opened, before anything is pruned, and opens again without the pushed
+restriction when it no longer holds. The plan keeps the restriction among
+its local quals: the rows are unchanged, every row group is read, and the
+scan raises what the freshly planned, fenced statement raises. `EXPLAIN
+ANALYZE` reports this as `Lakehouse exact-scan schema changed`. The check
+requests nothing and runs only where the session opens, never in a
+parallel worker (whose session is the leader's exported plan).
 
 **Producer boundaries (2026-12-14).** A query reading a subquery may
 forward its columns through one ungrouped, single-source wrapper at a

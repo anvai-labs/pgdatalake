@@ -1405,12 +1405,23 @@ lakehouse_GetForeignPlan(PlannerInfo *root, RelOptInfo *baserel,
 	{
 		char	   *pred_private = pred_json ? pstrdup(pred_json) : pstrdup("");
 		const char *selector = query_snapshot_selector(root, baserel);
+		char	   *exact_proof = lakehouse_stats_exact_proof(foreigntableid);
+		List	   *fdw_private;
 
-		/* Empty selector lets the foreign table's snapshot_id take effect. */
+		/*
+		 * Empty selector lets the foreign table's snapshot_id take effect. A
+		 * restriction pushed under a conversion-exactness proof carries the
+		 * fields it was proven on as a fourth element, so the scan can check
+		 * the schema it actually reads: a cached plan outlives an Iceberg
+		 * promotion.
+		 */
+		fdw_private = list_make3(makeString(pred_private),
+								 makeString(pstrdup(selector ? selector : "")),
+								 projection_attrs);
+		if (exact_proof != NULL)
+			fdw_private = lappend(fdw_private, makeString(exact_proof));
 		return make_foreignscan(tlist, scan_clauses, baserel->relid,
-								NIL, list_make3(makeString(pred_private),
-												makeString(pstrdup(selector ? selector : "")),
-												projection_attrs),
+								NIL, fdw_private,
 								NIL, NIL, outer_plan);
 	}
 }
