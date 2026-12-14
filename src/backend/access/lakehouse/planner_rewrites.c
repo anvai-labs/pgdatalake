@@ -37,7 +37,7 @@ lakehouse_cte_pivot_guc_init(void)
 							 PGC_USERSET, 0,
 							 NULL, NULL, NULL);
 	DefineCustomBoolVariable("lakehouse.cte_predicate_pushdown",
-							 "Push disjunctive single-column predicates shared across all references into a multiply-referenced CTE (spec 19 §5).",
+							 "Push disjunctive single-column predicates shared across all references into a multiply-referenced CTE (spec 02).",
 							 NULL,
 							 &lakehouse_cte_pred_pushdown_enabled,
 							 lakehouse_cte_pred_pushdown_enabled,

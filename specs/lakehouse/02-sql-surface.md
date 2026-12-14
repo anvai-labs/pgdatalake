@@ -342,7 +342,10 @@ equal keys and are ineligible.
 
 **Producer boundaries (2026-12-14).** A query reading a subquery may
 forward its columns through one ungrouped, single-source wrapper at a
-time. Grouping again can obscure the original expression. An explicit or
+time. The wrapper's filter must also avoid merge-joinable equalities and
+their negations between two column expressions. Such a comparison can imply a restriction on an output
+whose equality was never checked. Grouping again can obscure the original
+expression. An explicit or
 implicit join can infer a restriction on another input. Both shapes keep
 the original plan when they read a subquery. Joins of base tables inside
 the grouped source remain eligible, as in q42/q43.
@@ -364,7 +367,8 @@ A CTE whose body or containing consumer query (including sibling and nested
 `WITH` CTE definitions, declining recursive sibling CTEs) contains any
 expression outside a strict positive non-throwing allowlist (total scalar
 B-tree comparisons with resolved collations, validated constant-pattern `LIKE`
-and deterministic-collation `ILIKE`, total non-throwing widening casts — note
+and deterministic-collation `ILIKE`, `GREATEST` and `LEAST` with
+a built-in default B-tree family and comparator, total non-throwing widening casts — note
 PostgreSQL integer-to-float widenings are total and round identically on both
 arms — non-throwing text/numeric helpers, bounded `numeric(p,s)`
 arithmetic/rounding (`ceil`/`floor`) or bounded-operand zero-guarded

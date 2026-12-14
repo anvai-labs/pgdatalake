@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Generic disjunctive predicate pushdown into multiply-referenced CTEs
-(`lakehouse.cte_predicate_pushdown`, spec 19 §5).
+(`lakehouse.cte_predicate_pushdown`, spec 02).
 
 Data-model- and statistics-agnostic: exercises plain SQL tables (and runs
 with zero external containers) across:
@@ -122,6 +122,37 @@ def ab_check(db, label, query, expect_push, explain_must_contain=None):
     return out_on
 
 
+def check_minmax_comparator(db, *, stock):
+    # varchar normally uses text_ops. A local default opclass changes the
+    # function called by both MinMaxExpr variants without an explicit FuncExpr.
+    extra = " UNION ALL SELECT k, NULL::varchar FROM events WHERE false" if stock else ""
+    sql(db, """
+        CREATE TABLE cmp_case(k int, x varchar, y varchar);
+        INSERT INTO cmp_case VALUES (1,'a','b'),(2,'b','a'),(3,'x','c');
+    """)
+    query = f"""
+        WITH c AS (SELECT k, greatest(x,y) AS g FROM (SELECT * FROM cmp_case) t{extra})
+        SELECT a.g, b.g FROM c a, c b WHERE a.k=1 AND b.k=2;
+    """
+    assert ab_check(db, "built-in varchar comparator", query, expect_push=True) == "b|b"
+    sql(db, """
+        CREATE FUNCTION cmp_varchar(varchar,varchar) RETURNS int IMMUTABLE STRICT
+        LANGUAGE plpgsql AS $$
+        BEGIN
+            IF $1::text='x' OR $2::text='x' THEN
+                RAISE EXCEPTION 'cannot compare x';
+            END IF;
+            RETURN bttextcmp($1::text,$2::text);
+        END $$;
+        CREATE OPERATOR CLASS cmp_ops DEFAULT FOR TYPE varchar USING btree AS
+            FUNCTION 1 cmp_varchar(varchar,varchar);
+    """)
+    for func in ("greatest", "least"):
+        ab_error_check(db, "custom comparator " + func, query.replace("greatest", func),
+                       "cannot compare x", "P0001")
+    sql(db, "DROP OPERATOR CLASS cmp_ops USING btree;")
+
+
 def check_group_boundaries(db, *, stock):
     # An empty UNION ALL arm gives stock a real lakehouse reference without
     # touching remote data or introducing an EXISTS into the grouping tests.
@@ -142,6 +173,22 @@ def check_group_boundaries(db, *, stock):
             WITH c AS ({producer}{extra})
             SELECT sum(a.n), sum(b.n) FROM c a, c b WHERE a.s=1 AND b.s=1;
         """, expect_push=False)
+
+    # The only group has two rows regardless of which scale represents it.
+    # A wrapper equality cannot turn that count into one.
+    sql(db, "CREATE TABLE alias_t(k numeric); INSERT INTO alias_t VALUES (1.00),(1.0);")
+    if stock:
+        sql(db, "CREATE FOREIGN TABLE events_big (k bigint) SERVER lh_srv OPTIONS (table 'ns.events');")
+    extra_key = " UNION ALL SELECT k FROM events_big WHERE false" if stock else ""
+    grouped = "(SELECT count(*) AS p, scale(k) AS s FROM alias_t GROUP BY k) g"
+    for label, producer in (
+        ("wrapper equality", f"SELECT p FROM {grouped} WHERE p=s"),
+        ("nested alias equality", f"SELECT p FROM (SELECT p, s FROM {grouped}) m WHERE p=s"),
+    ):
+        assert ab_check(db, label, f"""
+            WITH c AS ({producer}{extra_key})
+            SELECT count(*) FROM c a, c b WHERE a.p=1 AND b.p=1;
+        """, expect_push=False) == "0"
 
     # A pulled-up EXISTS can carry t.s=1 to g.s through a semi-join.
     sql(db, "CREATE TABLE keys_t(s int); INSERT INTO keys_t VALUES (1),(2),(3);")
@@ -246,6 +293,7 @@ def main():
             """)
             assert "cte-pred-pushdown: pushed" in err_lh, (
                 "stock scope must admit lakehouse-only EXISTS", err_lh)
+            check_minmax_comparator(name, stock=True)
             check_group_boundaries(name, stock=True)
             print("cte-pred-pushdown-check: ok (stock PG19 EXISTS scope: mixed-FDW decline + lakehouse-only push)")
             return 0
@@ -401,6 +449,7 @@ def main():
             ab_check(name, label, q, expect_push=False)
 
         # 7. Numeric scale preservation (1.0 vs 1.00) and non-deterministic ICU collation.
+        check_minmax_comparator(name, stock=False)
         check_group_boundaries(name, stock=False)
         q_num = """
             WITH n AS (SELECT k, sum(v) AS sv FROM num_t GROUP BY k)

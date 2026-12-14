@@ -2,7 +2,7 @@
  *
  * cte_pred_pushdown.c
  *		Generic disjunctive predicate pushdown into multiply-referenced CTEs
- *		(spec 19 §5, shared across fork and stock PG19).
+ *		(spec 02, shared across fork and stock PG19).
  *
  * When a non-recursive, volatile-free CTE C is referenced k >= 2 times in
  * the outer query's FROM clause (with all cterefcount references accounted
@@ -1441,6 +1441,35 @@ cte_pred_has_omitted_defaults_walker(Node *node, void *context)
 }
 
 /*
+ * Within a wrapper, a relationship between two column expressions can turn
+ * a predicate on one output into a restriction on another.  Decline such
+ * comparisons without trying to reproduce planner equivalence classes.
+ */
+static bool
+cte_pred_intercolumn_clause(Node *node, void *context)
+{
+	if (node == NULL || IsA(node, SubLink))
+		return false;
+	if (IsA(node, OpExpr))
+	{
+		OpExpr	   *op = (OpExpr *) node;
+
+		if (list_length(op->args) == 2 &&
+			contain_var_clause(linitial(op->args)) &&
+			contain_var_clause(lsecond(op->args)))
+		{
+			Oid			neg = get_negator(op->opno);
+
+			if (op_mergejoinable(op->opno, exprType(linitial(op->args))) ||
+				(OidIsValid(neg) &&
+				 op_mergejoinable(neg, exprType(linitial(op->args)))))
+				return true;
+		}
+	}
+	return expression_tree_walker(node, cte_pred_intercolumn_clause, context);
+}
+
+/*
  * The column proof follows one output at a time.  At a level reading a
  * subquery, a grouping Var can hide the original expression, and a join
  * equivalence class can constrain a different input.  Admit only a direct,
@@ -1455,7 +1484,8 @@ cte_pred_subquery_input_safe(Query *q)
 
 	return q->groupClause == NIL && q->groupingSets == NIL &&
 		q->jointree != NULL && list_length(q->jointree->fromlist) == 1 &&
-		IsA(linitial(q->jointree->fromlist), RangeTblRef);
+		IsA(linitial(q->jointree->fromlist), RangeTblRef) &&
+		!cte_pred_intercolumn_clause(q->jointree->quals, NULL);
 }
 
 static bool
@@ -1681,9 +1711,19 @@ cte_pred_body_unsafe_walker(Node *node, void *context)
 		case T_MinMaxExpr:
 			{
 				MinMaxExpr *mm = (MinMaxExpr *) node;
+				TypeCacheEntry *tc;
 
 				if (!cte_pred_is_safe_scalar_type(mm->minmaxtype) ||
 					!cte_pred_has_valid_collation(mm->args, mm->inputcollid))
+					return true;
+
+				/* GREATEST/LEAST invoke the resolved type comparator. */
+				tc = lookup_type_cache(mm->minmaxtype,
+									   TYPECACHE_BTREE_OPFAMILY | TYPECACHE_CMP_PROC);
+				if (!OidIsValid(tc->btree_opf) ||
+					tc->btree_opf >= FirstUnpinnedObjectId ||
+					!OidIsValid(tc->cmp_proc) ||
+					tc->cmp_proc >= FirstUnpinnedObjectId)
 					return true;
 				return expression_tree_walker(node, cte_pred_body_unsafe_walker,
 											  context);
