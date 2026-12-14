@@ -52,6 +52,14 @@ They cannot grant cache hits. Writer admission, file production, append,
 conditional catalog commit and recovery each need independent gates under 05b,
 05d and 07. Never infer any of them from a successful scan.
 
+### Transition gates · 2026-12-14
+
+[06e](06e-lake-io-transition.md) orders the in-tree split, paired host
+qualification, release rehearsal and possible source transfer. Preserve
+the public contract lock and add I/O provenance at consumption. Track
+package version, SQL upgrade history and required wire semantics separately.
+A host cannot infer the compiled Reader revision from its fixture directory.
+
 ### M1 source candidate
 
 Package the **Anvai Lake I/O Reader Conformance Kit**, the combined

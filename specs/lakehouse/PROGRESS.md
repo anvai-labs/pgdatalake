@@ -28,6 +28,11 @@ The local controls cover inner loops, catalog requests and temporary I/O.
 
 ## Anvai Lake I/O distribution
 
+2026-12-14 UTC · [Transition order](modules/06e-lake-io-transition.md)
+and [local replacement and transport controls](modules/fixtures/lake-io-switch/README.md).
+Owner loss exposed a dependency on source immutability. The new profile
+gate, detached Reader build, two-host oracle and switch rehearsal remain open.
+
 2026-12-13 UTC · [Reader Conformance Kit v1](modules/reader-conformance.md)
 packages shared reader checks independently of the combined Rust workspace
 and the PostgreSQL 19 FDW source. [Local source and stock receipts](modules/fixtures/reader-conformance/README.md)

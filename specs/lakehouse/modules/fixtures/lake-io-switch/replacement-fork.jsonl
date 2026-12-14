@@ -1,0 +1,4 @@
+{"phase": "first", "bytes": 560405, "snapshot": 501, "result": 40000, "origin_data": 320366, "failed_data_preconditions": 0}
+{"phase": "warm", "bytes": 560405, "snapshot": 501, "result": 40000, "origin_data": 1, "failed_data_preconditions": 0}
+{"phase": "replacement_warm", "bytes": 560405, "snapshot": 501, "result": "refused", "origin_data": 0, "failed_data_preconditions": 1}
+{"phase": "replacement_after_disposable_cluster_restart", "bytes": 560405, "snapshot": 501, "result": 80000, "origin_data": 320366, "failed_data_preconditions": 0}

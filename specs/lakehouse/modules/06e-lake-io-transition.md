@@ -1,0 +1,164 @@
+# Anvai Lake I/O transition
+
+**2026-12-14 · Decision for implementation.** Keep one public source in
+pgdatalake during qualification. Deliver a pinned Reader first. Keep
+PostgreSQL and embedded deployments independently usable. Changing the
+source repository, enabling a cache profile and switching a deployed
+reader are three separate decisions. No cutover date or new default is
+implied by the [local experiments](fixtures/lake-io-switch/README.md).
+
+## Owners and contracts
+
+```text
+ pgdatalake (PGXS and fork)       Python / Airflow       ProximaDB
+ planner, grants, MVCC, WAL       job and lifetime       permits, retries
+            |                           |                    |
+            +-------- admitted scan, budget and cancellation-+
+                                        |
+ catalog adapter or static publication  |        host runs exact residual
+                 |                      v                    ^
+                 +--> scoped pin -> physical Reader -> owned Arrow batches
+                                        |
+                       validated object lease and range plan
+                              /                    \
+                  current provider             optional range owner
+                                             /                    \
+                                   process handle            PG private IPC
+```
+
+| Boundary | Owns | Must remain independent |
+|---|---|---|
+| [00](00-integration-contracts.md), [01a](01a-catalog-contract.md), [01d](01d-run-input-foundation.md) | Enrollment, assignment evidence, field IDs, exact pin and refusal vocabulary | The host authenticates and grants. A provider description or a cache candidate cannot authorize data. A local job can open an admitted static publication without a service. |
+| [02d](02d-embedded-published-reader.md), [02g](02g-predicate-evidence.md), [02c](02c-parquet-range-delivery.md) | Typed evidence, file and row-group coverage, projected ranges, delete positions, Arrow retention and cancellation | The host owns SQL equivalence, residuals, ordering, budgets and retries. Keep #328 conversion errors observable. Row-group scheduling must preserve absolute positions. |
+| [23](../23-reader-reuse.md), [21a](21a-instance-ranges.md) | Optional immutable Parquet ranges under a live lease | No decoded result, grant, staged row, tombstone, delete plan or metadata in this tier. [23a](23a-published-inventory.md) separately budgets and validates unfiltered task inventories, then rebuilds per-open decisions. |
+| [06](06-sql-and-packaging.md), [06b](06b-scoped-read-handoff.md), [06c](06c-governed-published-read.md) | PostgreSQL ABI, planner, FDW, TableAM, SQL migrations, DSM, owner lifecycle and managed visibility | Keep both PG packages in pgdatalake. No backend callbacks on Rust helper threads. Never translate a bound or governed scan to an ordinary direct scan. |
+| [05d](05d-parquet-emission.md), [05b](05b-fdw-direct-writes.md), [07](../07-transactions.md) | Portable Writer candidate produces encoded files, statistics and receipts | Host owns mutation eligibility, snapshot preconditions, catalog commits, WAL, ledger and recovery. A Reader artifact confers no write capability. |
+
+The open project supplies provider adapters, interfaces, reusable Maturin
+bindings and conformance inputs. Keep ProximaDB's native operator, xCatalog
+and orchestration in its own repository. The private Anvailake operator
+owns tenancy, placement, rollout, billing and SLO evidence. Public CI must
+succeed without a private checkout. [01k](01k-execution-decision.md) gates
+execution sharing independently. No new scheduler or exchange is needed
+for package qualification.
+
+## Delivery order
+
+```text
+ existing assignment + v1 kit
+       |                            |
+       v                            v
+ A  generation contract       B  in-tree package boundary
+       |                            |
+       +---------+------------------+
+                 v
+ C  host and profile qualification ---------> D  signed candidate and canary
+                 |                                      |
+                 +---- E  optional source move <--------+  rollback rehearsal
+
+ A --> optional range experiments --> separate deployment decision
+ 05d + 05b + 07 --> independent Writer qualification
+```
+
+Use the existing [E1 to E3 handoff](02d-embedded-published-reader.md#work-packages-and-integration-order).
+These letters describe dependencies for this transition only. They do not
+renumber the [milestones](../12-roadmap.md).
+
+| Step and owner | First failure to exercise | Exit and what it unlocks |
+|---|---|---|
+| A · storage and qualification | Same-size replacement at the same path under a retained snapshot, then eviction or owner loss | Record the existing limitation. For each **new** shared profile require [generation evidence](#generation-evidence) on cold, warm, racing and reopened paths. Block unsupported exact reads. A narrow local rejection test alone cannot qualify a profile. |
+| B · public packaging, in parallel with A | A supposedly portable build requires PG defaults, interruption hooks, a sibling checkout or a live catalog | Separate host callbacks and policy from the Reader behind existing in-process interfaces. Build the Reader alone without PG glue, SQL or Writer linkage. Preserve a compatibility facade and run the detached [kit](reader-conformance.md). Today's workspace ZIP still contains the combined crate. |
+| C · host maintainers, after A and B | A host uses the right vectors with the wrong compiled Reader, or returns the right count with the wrong surviving generation | Check actual resolved source tree, lock graph and binary digest. Require the full [02d oracle](02d-embedded-published-reader.md#portable-oracle-and-handoff) independently in packaged Python and the ProximaDB adapter, plus stock and fork SQL gates. Verify each advertised [catalog and access profile](09b-catalog-integration-profiles.md). |
+| D · release and operator, after C | Old host receives an unknown required capability, an unrelated image, or a new binary during an in-flight read | Verify [06a](06a-release-contract.md) provenance, predecessor compatibility, install and upgrade, rejection, drain, recovery and rollback on a disposable route. Only a separately approved deployment may progress to opted-in canary traffic. |
+| E · public maintainers, after C and D rehearsal | Consumers still follow a branch, import PG internals or require duplicate fixes | Consider a dedicated `anvai-lake-io` origin only when independent release cadence justifies it. Check licensing and name availability, freeze one tree, verify identical fixtures, migrate ownership once, retain compatible pins and remove duplicate implementation. Requalify changed artifacts before switching hosts. |
+
+### Generation evidence
+
+A catalog snapshot identifies a publication. An origin validator learned
+during the first range read identifies the bytes currently accessible.
+After eviction the latter cannot prove which bytes the publisher selected.
+The [current cold path](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/reuse/ranges.rs)
+relies on the immutable-source contract. A manifest-list digest alone
+does not bind a data file's contents.
+
+* For any new shared profile require live whole-object direct access and
+  either enforced immutable keys for the entire pin lifetime or trusted
+  evidence binding the publication to the exact object generation. Check
+  a provider version or bound strong validator on the first payload and
+  every miss. For a digest, prove the bytes before delivering them, using
+  verified chunks or a fully verified object. A fresh HEAD, learned ETag,
+  filename or length is insufficient. Apply the same test with reuse off.
+* Keep generation evidence independent of cache residency. Fail the
+  requested exact mode if identity cannot be established. A cache outage
+  can bypass the owner only with the same live grant and pin. Denial,
+  expiry, changed binding, failed validation or cancellation cannot fall
+  back to another mapping, current head or cached payload.
+* Partition by installation and effective authorization domain, including
+  principal and grant generation for new profiles. Bind catalog route,
+  storage authority, bucket, UUID, snapshot, schema and full object key.
+  Use versioned fixed-width and length-framed components. Compare length
+  and validator against the candidate before selecting complete half-open
+  ranges. Keep current [21a identities](21a-instance-ranges.md) private.
+  Embedded hosts must assign separate handles even when credentials match
+  across principals. No credential-derived ID becomes a public wire key.
+* Each independent handle validates before delivery, including followers.
+  Recheck live authority and cancellation at publication and delivery.
+  Preserve the existing grant and delete checks. Qualify object replacement
+  before a cold open, between ranges and across owner restart, identity
+  collisions, identical credentials under different grants, and a revoked
+  grant while a batch waits. A late failure remains terminal.
+
+### Deployment experiments
+
+Keep PG's private Linux owner and direct Rust handles for embedded clients.
+Share only eligible published ranges between FDW and managed reads.
+Preserve [scoped exclusions](../23-reader-reuse.md#scoped-range-admission).
+Use the OS page cache for local files. A resolver can change without
+requiring a catalog proxy. No host connects to another host's private IPC.
+
+1. Measure duplicate **missing** intervals after independent generation
+   checks. Start with identical holes. Return pending immediately from the
+   serial owner. Bound queue length, bytes and wait time. Allow a timed-out
+   follower to read conditionally. Fence late fills, stale discards, spills
+   and promotions by owner epoch, generation and reservation. Cold first
+   payloads can still duplicate before a validator is established.
+2. Compare today's one-shot Unix channel with fair bounded persistent
+   channels and individually authorized immutable extent leases. Keep
+   eviction and index writes with the owner. Do not export a descriptor
+   spanning other domains. Charge retired bytes through the last reader.
+   Test slow holders, worker death, descriptor pressure and reuse during
+   eviction. Bind replies to request, owner, version, interval, generation,
+   tier and payload integrity. Retire ambiguous channels on timeout.
+3. Measure short-read tails, per-client wait, exact results, CPU, validation,
+   provider and service bytes, peak memory including active buffers, and
+   cancellation at equal admission. Compare the [thread arms](21a-instance-ranges.md#factor-the-comparison)
+   separately. Do not multiply Gather workers by decode threads.
+4. Require measured overlap across independent processes before proposing
+   a node daemon. Authenticate peers, assign domains, verify fills, enforce
+   quotas and negotiate protocol versions. TCP loopback is optional.
+   Require separate multi-host cost and failure trials before remote use.
+   None of these experiments gates a release using unchanged local modes.
+
+## Switch checklist
+
+* Keep the Rust crate and Python imports compatible. Check registry history
+  before assigning an unused 0.1.x package version. The [recovery prerelease](../retro/v0.1.0-reader.1.md)
+  and crate metadata do not attest a distribution. Version the API,
+  run-input wire, fixture digest, IPC, Arrow ABI and SQL migrations
+  independently. Reject unknown required semantics before admission.
+* Match a common source and kit digest across builds. Record the host
+  revision, toolchain, lock, features, platform, Arrow version, binary
+  digest, provenance, SBOM and tested capabilities. Check both pins,
+  residuals, deletes, empty and zero-column results, retention after close,
+  blocked cancellation, sticky failure and grant rotation. A host that
+  declines a mandatory case remains unqualified.
+* Pin immutable artifacts in each consumer. Retain the downstream public
+  contract lock and add nested I/O and image provenance. Reject mixed
+  generations. Run predecessor and candidate matrices, including managed
+  recovery and dump/restore where applicable. Keep old attempts on their
+  pinned generation until drained. Route back first on failure. Downgrade
+  binaries only when persisted intents, payloads and receipts remain
+  readable. Otherwise fence, reconcile and roll forward or restore.
+* A named release still requires the [release ceremony](../RULES.md).
+  Missing evidence holds the relevant switch. Keep the previous working
+  route and do not promote a profile from an emulator result alone.

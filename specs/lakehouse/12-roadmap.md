@@ -12,6 +12,17 @@ ProximaDB and Python adapter qualification depends on the owned-stream
 contract and can proceed independently of planner policy. [Dependency order
 and acceptance evidence](modules/README.md#reader-performance-and-planner-dependencies)
 
+**Anvai Lake I/O transition · 2026-12-14**
+
+Follow the [dependency and switch gates](modules/06e-lake-io-transition.md).
+First qualify identity after owner loss and isolate the portable Reader
+from PostgreSQL callbacks in parallel. Then prove the same source and
+fixture digest in two public hosts and both SQL packages. Rehearse
+compatibility and rollback before proposing a separate repository.
+Keep optional transport experiments, portable Writer qualification and
+distributed execution on independent tracks. No service or source move
+is a prerequisite for an embedded job.
+
 **SF10 performance qualification · 2026-12-13**
 
 Use the [SF10 release sequence](modules/08c-tpcds-hotspots.md#sf10-release-sequence)
