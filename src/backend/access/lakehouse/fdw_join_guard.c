@@ -1213,9 +1213,9 @@ guard_rel_single_row_outer(PlannerInfo *root, RelOptInfo *rel)
  * Does a mixed lakehouse+local joinrel `innerrel` carry a parameterized
  * NestPath driven by `outerrel` whose non-lakehouse inner child combines
  * parameters from BOTH `outerrel` and the sibling inside `innerrel`?
- * This distinguishes a genuine multi-key star-schema index completion
- * (`loc_a_b(a = z.id, b = s.mx)`) from a single-key PK lookup on `loc` that
- * drags along an unparameterized remote sibling (`dim JOIN loc` on `o.id = loc.id`).
+ * Both inputs may supply a single key together or separate keys.  A
+ * lookup driven only by the outer relation does not qualify, because it
+ * would carry along an unparameterized remote sibling.
  */
 static bool
 inner_has_shared_local_param_path(PlannerInfo *root, RelOptInfo *innerrel,
@@ -1359,11 +1359,11 @@ lakehouse_join_path_setup(PlannerInfo *root,
 	/*
 	 * Preserve fast parameterized index lookups on a non-lakehouse inner
 	 * (single-key or partially-supplied multi-key lookups).  For a mixed
-	 * lakehouse+local joinrel on the inner side, exempt ONLY when outerrel is
-	 * a single-row base input completing a multi-key non-lakehouse index
-	 * lookup that combines outerrel with the sibling inside innerrel, so an
-	 * underestimated multi-row outer can never trigger remote rescans of a
-	 * sibling lakehouse scan.
+	 * lakehouse+local joinrel on the inner side, require a proven
+	 * at-most-one-row outerrel and a non-lakehouse inner child jointly
+	 * parameterized by outerrel and its sibling inside innerrel.  These
+	 * inputs may supply a single index key together.  The cardinality proof
+	 * prevents repeated remote scans.
 	 */
 	if (!inner_v.lh && inner_has_outer_param_path(innerrel, outerrel))
 		return;
