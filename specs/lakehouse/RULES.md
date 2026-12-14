@@ -262,6 +262,11 @@ The Red–Green–Clean loop is the unit of work. Religious observance:
 4. **Commit rule**: test and implementation live in the SAME commit. A commit
    that changes behavior without a test in the same diff does not get pushed to
    `lakehouse-dev`. Bug fixes get a test that reproduces the bug first.
+5. **Verification oracles**: avoid using Trino or DuckDB as reference oracles
+   for verification. Use Iceberg-provided mechanisms directly — Iceberg Java
+   reference implementations or PyIceberg combined with Arrow / DataFrames —
+   wherever feasible so tests and parity checks do not pull in unnecessary
+   external query-engine dependencies.
 
 Exceptions (documented, not silent): build/bootstrap scaffolding (M0 meson
 files, docker fixtures) may ship without tests, but each milestone gate (§9)
