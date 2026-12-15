@@ -1111,18 +1111,47 @@ apply_agg_pullup(Query *parse, const AggPullupMatch *match)
 }
 
 
-void
-lakehouse_agg_pullup(Query *parse)
+/*
+ * One query level: the match, the count/EXISTS rewrite, or the descent
+ * through a wrapper.  The gate and the statement-wide volatility check
+ * were taken at the root (lakehouse_agg_pullup).
+ */
+static void
+agg_pullup_query(Query *parse)
 {
 	AggPullupMatch match = {0};
+	RangeTblEntry *rte;
 
-	if (!lakehouse_agg_pullup_enabled || IsInParallelMode())
-		return;
 	if (parse->commandType != CMD_SELECT || parse->rowMarks != NIL ||
-		parse->hasModifyingCTE || !parse->hasSubLinks || parse->jointree == NULL ||
-		parse->jointree->quals == NULL || parse->jointree->fromlist == NIL)
+		parse->hasModifyingCTE || parse->jointree == NULL ||
+		parse->jointree->fromlist == NIL)
 		return;
-	if (contain_volatile_functions((Node *) parse))
+
+	/*
+	 * A wrapper that adds nothing of its own (`SELECT count(*) FROM (<query>)
+	 * query`, the shape every harness and report uses) plans the inner query
+	 * on its own: the planner hook never sees it.  Take the rewrite down
+	 * through such wrappers, as deep as they nest.
+	 */
+	if (parse->jointree->quals == NULL)
+	{
+		if (list_length(parse->jointree->fromlist) == 1 &&
+			IsA(linitial(parse->jointree->fromlist), RangeTblRef))
+		{
+			rte = rt_fetch(linitial_node(RangeTblRef, parse->jointree->fromlist)->rtindex,
+						   parse->rtable);
+
+			if (rte->rtekind == RTE_SUBQUERY && rte->subquery != NULL &&
+				IsA(rte->subquery, Query))
+			{
+				check_stack_depth();
+				agg_pullup_query(rte->subquery);
+			}
+		}
+		return;
+	}
+
+	if (!parse->hasSubLinks)
 		return;
 
 	/*
@@ -1133,4 +1162,25 @@ lakehouse_agg_pullup(Query *parse)
 		apply_agg_pullup(parse, &match);
 	else
 		lakehouse_rewrite_count_exists(parse);
+}
+
+void
+lakehouse_agg_pullup(Query *parse)
+{
+	if (!lakehouse_agg_pullup_enabled || IsInParallelMode())
+		return;
+	if (parse->commandType != CMD_SELECT || parse->rowMarks != NIL ||
+		parse->hasModifyingCTE || parse->jointree == NULL)
+		return;
+
+	/*
+	 * Volatility is a property of the whole statement (spec 19): a volatile
+	 * expression anywhere in it, a wrapper's target list or HAVING included,
+	 * keeps every SubPlan it holds.  Checked once here, before any descendant
+	 * is touched.
+	 */
+	if (contain_volatile_functions((Node *) parse))
+		return;
+
+	agg_pullup_query(parse);
 }
