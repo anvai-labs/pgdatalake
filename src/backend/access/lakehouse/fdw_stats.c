@@ -61,6 +61,7 @@
 #include "nodes/plannodes.h"
 #include "optimizer/planner.h"
 #include "parser/parsetree.h"
+#include "parser/parse_relation.h"
 #include "utils/acl.h"
 #include "utils/array.h"
 #include "utils/builtins.h"
@@ -1546,7 +1547,8 @@ lakehouse_stats_exact_proof(Oid relid, const char *selector)
  * scan raises it when it needs the same statistics.
  */
 bool
-lakehouse_stats_columns_exact(RangeTblEntry *rte, const Bitmapset *attnums)
+lakehouse_stats_columns_exact(Query *query, RangeTblEntry *rte,
+							  const Bitmapset *attnums)
 {
 	LakehouseRelStats *entry;
 	const char *selector;
@@ -1554,12 +1556,24 @@ lakehouse_stats_columns_exact(RangeTblEntry *rte, const Bitmapset *attnums)
 	TupleDesc	tupdesc;
 	bool		exact = true;
 	int			a;
+	Oid			check_as_user;
 
 	if (rte == NULL || rte->rtekind != RTE_RELATION ||
 		!OidIsValid(rte->relid) ||
 		rte->relkind != RELKIND_FOREIGN_TABLE ||
 		(rte->inh && has_subclass(rte->relid)) ||
 		lakehouse_stats_ctx == NULL || !lakehouse_stats_dynamic())
+		return false;
+
+	/*
+	 * Use the same authority boundary as ordinary dynamic statistics. The
+	 * lookup uses the caller's mapping, so it cannot prove a scan checked as
+	 * another user, for example through an owner-privilege view.
+	 */
+	if (rte->perminfoindex == 0)
+		return false;
+	check_as_user = getRTEPermissionInfo(query->rteperminfos, rte)->checkAsUser;
+	if (OidIsValid(check_as_user) && check_as_user != GetUserId())
 		return false;
 
 	/*

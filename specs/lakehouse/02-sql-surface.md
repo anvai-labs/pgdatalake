@@ -364,7 +364,9 @@ retain the scan so it can recheck the proof after schema evolution. For
 example, combining `id = 1` with a producer's `id = 3` can remove the
 scan before execution. The rewrite asks for a schema proof after these
 eligibility checks, so a fenced input that core planning discards makes no
-extra catalog request. When every attribute in an eligible producer has a
+extra catalog request. An owner-privilege view whose scan is checked as
+another user keeps the fence, matching the ordinary planner's restriction
+on dynamic statistics. When every attribute in an eligible producer has a
 PostgreSQL type that receives every value of its Iceberg field, a pushed
 restriction prunes nothing that could have failed to convert, so the
 shared filter may advance to the base scan. The proof is per referenced

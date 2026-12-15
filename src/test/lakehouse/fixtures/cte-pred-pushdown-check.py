@@ -440,6 +440,33 @@ def check_lakehouse_scan_boundary(db):
                 EXPLAIN (ANALYZE, COSTS OFF)
             """ + query.replace("dec_overflow", "dec_exact"))
             assert "Iceberg row groups pruned: 1" in exact_analyzed, exact_analyzed
+            # An owner-privilege view reads the foreign table under the
+            # view owner. Dynamic statistics use the current role's mapping.
+            viewer = db + "_viewer"
+            sql(db, f"CREATE ROLE {viewer}")
+            try:
+                sql(db, f"""
+                    CREATE VIEW owner_view AS SELECT * FROM dec_exact;
+                    GRANT SELECT ON owner_view TO {viewer};
+                    CREATE USER MAPPING FOR {viewer} SERVER decimal_catalog
+                        OPTIONS (s3_access_key 'fixture', s3_secret_key 'fixture-secret');
+                """)
+                through_view = query.replace("dec_overflow", "owner_view")
+                view_settings = f"SET ROLE {viewer}; " + dynamic
+                assert ab_check(db, "owner-privilege view preserves rows", view_settings + through_view,
+                                expect_push=True) == "0.00|-0.01"
+                view_plan, _ = psql_both(db, view_settings + """
+                    SET lakehouse.cte_pivot=off;
+                    SET lakehouse.cte_predicate_pushdown=on;
+                    EXPLAIN (COSTS OFF)
+                """ + through_view)
+                assert "Subquery Scan on lh_cte_f" in view_plan, view_plan
+            finally:
+                sql(db, f"""
+                    DROP USER MAPPING IF EXISTS FOR {viewer} SERVER decimal_catalog;
+                    DROP OWNED BY {viewer};
+                    DROP ROLE {viewer};
+                """)
             singleton, _ = psql_both(db, dynamic + """
                 SET lakehouse.cte_pivot=off;
                 SET lakehouse.cte_predicate_pushdown=on;

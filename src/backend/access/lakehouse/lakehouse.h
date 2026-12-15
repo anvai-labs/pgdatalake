@@ -100,7 +100,7 @@ extern char *lakehouse_SelectorJson(const LakehouseOptions *opts,
 extern bool lakehouse_stats_dynamic(void);
 extern bool lakehouse_stats_rel_rows(Oid relid, const char *selector,
 									 int64 *rows_out);
-extern bool lakehouse_stats_columns_exact(RangeTblEntry *rte,
+extern bool lakehouse_stats_columns_exact(Query *query, RangeTblEntry *rte,
 										  const Bitmapset *attnums);
 extern char *lakehouse_stats_exact_proof(Oid relid, const char *selector);
 

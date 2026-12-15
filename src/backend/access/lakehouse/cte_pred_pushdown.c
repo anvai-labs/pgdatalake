@@ -2422,7 +2422,8 @@ cte_pred_foreign_input_exact(const CteProducerShape *shape, Node *qual)
 		return false;
 
 	query_tree_walker(shape->foreign_query, cte_pred_var_atts_walker, &actx, 0);
-	exact = lakehouse_stats_columns_exact(shape->foreign_rte, actx.attnums);
+	exact = lakehouse_stats_columns_exact(shape->foreign_query, shape->foreign_rte,
+										  actx.attnums);
 	bms_free(actx.attnums);
 	return exact;
 }
