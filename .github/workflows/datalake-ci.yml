@@ -22,7 +22,7 @@ jobs:
     timeout-minutes: 5
     outputs:
       rust: ${{ steps.filter.outputs.rust }}
-      native: ${{ steps.filter.outputs.native }}
+      integration: ${{ steps.plan.outputs.integration }}
       workflow: ${{ steps.filter.outputs.workflow }}
     steps:
       - uses: actions/checkout@v4
@@ -50,11 +50,31 @@ jobs:
               - 'src/backend/access/lakehouse/core/**'
               - 'scripts/reader_conformance.py'
               - 'specs/lakehouse/modules/fixtures/run-*-v1*.json'
+              - 'specs/lakehouse/modules/fixtures/signed-release-v1.json'
             # Native sources, tests, and build wiring. Use positive patterns:
             # paths-filter's default "some" treats a negation as an OR branch.
             native:
               - 'scripts/*shared_sources.py'
               - 'scripts/*reader_conformance.py'
+              - 'scripts/check_core_symbol_bindings.py'
+              # Top-level Meson subdirectories outside src/. The SGML
+              # build reads inputs even on a documentation-disabled run.
+              - 'config/**'
+              - 'contrib/**'
+              - 'doc/src/sgml/**'
+              # Both live probes and the managed arm's sweep imports.
+              - 'scripts/perf/tpcds_sweep.py'
+              - 'scripts/perf/sweep99.py'
+              - 'scripts/perf/pinned_receipt.py'
+              - 'scripts/perf/read_policy_preference.py'
+              - 'scripts/perf/parallel_window_probe.py'
+              - 'scripts/perf/instance_cache_probe.py'
+              # External inputs to cte-pivot-parity and live Reader checks.
+              - 'scripts/perf/tpcds/queries99/query4.sql'
+              - 'scripts/perf/tpcds/queries99/query11.sql'
+              - 'scripts/perf/tpcds/queries99/query78.sql'
+              - 'specs/lakehouse/modules/fixtures/stock-reader-v1.json'
+              - 'specs/lakehouse/modules/fixtures/embedded-reader-v1.json'
               - 'src/**'
               - 'meson.build'
               - 'meson_options.txt'
@@ -64,10 +84,31 @@ jobs:
             # step (e.g. an invalid flag) fails its own PR, not the next one
             workflow:
               - '.github/workflows/datalake-ci.yml'
+              - '.github/actions/lakehouse-setup/**'
+              - 'scripts/test_lakehouse_ci.py'
               - '.github/workflows/postgres-drift.yml'
               - '.github/workflows/docs-sentinel.yml'
               - '.github/postgres-base'
               - 'scripts/*_postgres_sync.sh'
+
+      - name: Select integration suites
+        id: plan
+        env:
+          EVENT: ${{ github.event_name }}
+          RUST: ${{ steps.filter.outputs.rust }}
+          NATIVE: ${{ steps.filter.outputs.native }}
+          WORKFLOW: ${{ steps.filter.outputs.workflow }}
+        run: |
+          selected=false
+          for flag in "$RUST" "$NATIVE" "$WORKFLOW"; do
+            case "$flag" in
+              true) selected=true ;;
+              false) ;;
+              *) echo "Missing or invalid paths-filter output" >&2; exit 1 ;;
+            esac
+          done
+          if [[ "$EVENT" == workflow_dispatch ]]; then selected=true; fi
+          echo "integration=$selected" >> "$GITHUB_OUTPUT"
 
   rust-checks:
     needs: changes
@@ -118,25 +159,15 @@ jobs:
         # warnings until upstream offers fixed deps
         run: cargo audit
 
-  build-and-test:
+  fork-tests:
     needs: changes
-    if: >-
-      github.event_name == 'workflow_dispatch' ||
-      needs.changes.outputs.rust == 'true' ||
-      needs.changes.outputs.native == 'true' ||
-      needs.changes.outputs.workflow == 'true'
+    if: needs.changes.outputs.integration == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install system dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            bison flex libreadline-dev zlib1g-dev libxml2-dev \
-            libicu-dev libssl-dev libzstd-dev liblz4-dev libnuma-dev \
-            pkg-config python3-pip ccache
+      - uses: ./.github/actions/lakehouse-setup
 
       - name: ccache cache
         uses: actions/cache@v4
@@ -145,21 +176,6 @@ jobs:
           key: ccache-${{ github.sha }}
           restore-keys: |
             ccache-
-
-      - name: Install Meson, Ninja and the physical Iceberg fixture libraries
-        run: pip3 install --user meson ninja pyarrow==20.0.0 avro-python3==1.10.2 duckdb==1.4.4 psycopg2-binary==2.9.9
-        # keep versions conservative; meson >= 0.57.2 required by meson.build
-
-      - name: Install pinned Rust toolchain + cbindgen
-        run: |
-          rustup toolchain install "$RUST_PIN" --profile default \
-            -c clippy,rustfmt
-          cargo install cbindgen
-        env:
-          RUSTUP_TOOLCHAIN: stable
-
-      - name: Bring up docker fixtures (SeaweedFS S3, Lakekeeper, Azurite, fake-gcs)
-        run: make lakehouse-up
 
       - name: meson setup (-Ddatalake=enabled, -Dcassert=true)
         # meson.build already defaults to buildtype=debugoptimized, so this
@@ -195,15 +211,6 @@ jobs:
               src/test/lakehouse/fixtures/managed-tid-check.c -o "$RUNNER_TEMP/managed-tid-check"
             "$RUNNER_TEMP/managed-tid-check"
           done
-
-      - name: Calibrate scan tests on the runner hosting both PostgreSQL instances
-        run: |
-          rustc -o "$RUNNER_TEMP/scan-vcpus" - <<'RS'
-          fn main() {
-              println!("LAKEHOUSE_TEST_VCPUS={}", std::thread::available_parallelism().unwrap());
-          }
-          RS
-          "$RUNNER_TEMP/scan-vcpus" >> "$GITHUB_ENV"
 
       - name: Publication claims, COW and lost catalog replies with Trino
         run: |
@@ -311,8 +318,7 @@ jobs:
           (
             cd src/backend/access/lakehouse/core
             cargo build --locked --release --target-dir "$rust_target" \
-              --example bound_publication_fixture --example published_reader_fixture --example catalog_run_fixture \
-              --example managed_deletion_vector_fixture --example local_run_arrow_fixture
+              --example bound_publication_fixture --example published_reader_fixture --example managed_deletion_vector_fixture
           )
           python3 src/test/lakehouse/fixtures/bound-publication-restart.py \
             --restart-fixture "$PGHOST/data" --worker "$rust_target/release/examples/bound_publication_fixture" \
@@ -385,6 +391,30 @@ jobs:
           # and the upgrade to the top under default_table_access_method = lakehouse
           sh src/test/lakehouse/fixtures/extension-script-hygiene-check.sh
 
+      - name: Upload fork logs on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: testlogs
+          path: |
+            build/meson-logs/
+            build/testrun/
+            ${{ runner.temp }}/cow-smoke/server.log
+            ${{ runner.temp }}/marker-smoke/server.log
+            ${{ runner.temp }}/scoped-smoke/server.log
+            ${{ runner.temp }}/scope-smoke/server.log
+          if-no-files-found: ignore
+          retention-days: 7
+
+  stock-tests:
+    needs: changes
+    if: needs.changes.outputs.integration == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/lakehouse-setup
+
       - name: Fetch unmodified PostgreSQL 19.0 for stock package qualification
         uses: actions/checkout@v4
         with:
@@ -411,6 +441,18 @@ jobs:
           stock="$RUNNER_TEMP/source/src/backend/access/lakehouse/stock"
           make -j4 -C "$stock" PG_CONFIG="$prefix/bin/pg_config" CARGO_TARGET_DIR="$PWD/build/src/backend/access/lakehouse/rust-target"
           make -C "$stock" PG_CONFIG="$prefix/bin/pg_config" check-shared-sources install
+
+      - name: Build stock test helpers and start Trino
+        run: |
+          rust_target="$PWD/build/src/backend/access/lakehouse/rust-target"
+          (
+            cd "$RUNNER_TEMP/io/src/backend/access/lakehouse/core"
+            cargo build --locked --release --target-dir "$rust_target" \
+              --example published_reader_fixture --example managed_deletion_vector_fixture \
+              --example catalog_run_fixture --example local_run_arrow_fixture
+          )
+          docker compose -f src/test/lakehouse/docker-compose.yml -p pgdatalake \
+            up --no-deps --wait --wait-timeout 240 trino
 
       - name: Embedded reader wheel, AWS Emulator and Airflow single-user PostgreSQL
         run: |
@@ -505,17 +547,28 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
-      - name: Upload test logs on failure
+      - name: Upload stock logs on failure
         if: failure()
         uses: actions/upload-artifact@v4
         with:
-          name: testlogs
-          path: |
-            build/meson-logs/
-            build/testrun/
-            ${{ runner.temp }}/cow-smoke/server.log
-            ${{ runner.temp }}/stock-fdw-smoke/server.log
-            ${{ runner.temp }}/scoped-smoke/server.log
-            ${{ runner.temp }}/scope-smoke/server.log
+          name: stock-testlogs
+          path: ${{ runner.temp }}/stock-fdw-smoke/server.log
           if-no-files-found: ignore
           retention-days: 7
+
+  # Preserve the protected check name. A dependency failure must never
+  # become an implicit successful skip of the required check.
+  build-and-test:
+    needs: [changes, fork-tests, stock-tests]
+    if: always() && (needs.changes.result != 'success' || needs.changes.outputs.integration != 'false')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Require both integration suites
+        env:
+          PLAN: ${{ needs.changes.result }}
+          FORK: ${{ needs.fork-tests.result }}
+          STOCK: ${{ needs.stock-tests.result }}
+        run: |
+          echo "classification=$PLAN fork=$FORK stock=$STOCK"
+          test "$PLAN" = success && test "$FORK" = success && test "$STOCK" = success
