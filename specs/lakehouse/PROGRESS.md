@@ -28,6 +28,10 @@ The local controls cover inner loops, catalog requests and temporary I/O.
 
 ## Anvai Lake I/O distribution
 
+2026-12-14 · [Python recorded coverage](modules/fixtures/lake-io-switch/python-wheel.md#recorded-comparison-coverage)
+exercised the same Reader integer comparisons and authorized completion
+on local and emulated Glue/S3 inputs. The caller applies the exact filter.
+
 2026-12-14 · [Shared Reader limits](modules/fixtures/lake-io-switch/python-wheel.md#shared-recorded-read-limits)
 exercised contention, cancellation and retained Arrow ownership across
 recorded Rust opens and installed Python local and Glue scans. The opt-in

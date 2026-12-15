@@ -194,3 +194,35 @@ reported 26 on AWS Emulator 1.0.580. Both returned field 7 as
 
 These are functional controls for one process. They establish no RSS,
 throughput, live cloud or cross-process admission result.
+
+## Recorded comparison coverage
+
+2026-12-14 · Local Linux dev wheel on pgdatalake `63ac58b5c7b` with the
+[Python comparison adapter](../../02d-embedded-published-reader.md#python-recorded-coverage--2026-12-14).
+Installed native SHA-256
+`33312552ad3d88bdf6c519b6870ead023b479ef9da3020facccdbdafc2144f05`.
+The input vector above is unchanged. The normal dependency graph reported
+`pgdatalake_core|` with no enabled features. Run the two installed fixtures
+at the top of this file. The local fixture reported 11 cases and the
+Glue/S3 fixture reported 27 on AWS Emulator 1.0.580, package SHA-256
+`2c9d084856f689cf69bfcbee0972c6927da24da91a1a4fe9a8312e0e9c4daa97`.
+
+Both profiles read snapshot `9007199254740993`. Neither manifest supplies
+file bounds. Each run considered and selected two data files when offered
+a comparison. Each examined two groups. The callback saw the following
+field 7 values after deletes.
+
+| Offer | Bound | Groups excluded | Candidate values |
+| --- | --- | ---: | --- |
+| None | No report for file selection | 0 | 10, 20, null, 12, 20, 30 |
+| Field 7 > 20 | Yes | 1 | 12, 20, 30 |
+| Field 7 > 30 | Yes | 2 | Empty |
+| Field 7 > 20 AND string field 11 = integer 1 | No | 0 | 10, 20, null, 12, 20, 30 |
+
+The host retained 30 for the strict comparison above 20. Revoking the
+grant after the sole candidate batch raised before local completion.
+The installed base failed to import `IntegerComparison`. In isolated
+copies of the installed package, dropping the terms, forwarding just
+the first term and suppressing the report each failed the local fixture.
+This measures candidate coverage. Provider charges and live AWS behavior
+require independent evidence.

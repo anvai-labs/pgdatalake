@@ -11,6 +11,22 @@ from ._native import ReleasePin as ReleasePin
 
 
 @dataclass(frozen=True)
+class IntegerComparison:
+    """One necessary conjunct of the host filter, using a logical Iceberg field ID."""
+    field_id: int
+    op: str
+    value: int
+
+    def __post_init__(self):
+        if type(self.field_id) is not int or not 0 < self.field_id < 2**31:
+            raise ValueError("expected a positive Iceberg field ID")
+        if type(self.value) is not int or not -(2**63) <= self.value < 2**63:
+            raise ValueError("expected a signed 64-bit literal")
+        if type(self.op) is not str or self.op not in ("eq", "lt", "le", "gt", "ge"):
+            raise ValueError("expected eq, lt, le, gt or ge")
+
+
+@dataclass(frozen=True)
 class S3DataValidatorLimits:
     """Required S3 evidence policy, selected independently of the run store."""
     max_files: int
@@ -71,25 +87,34 @@ class RecordedRun:
 
 def scan_local(enrollment, run, *, directory, published_root, metadata_uri, metadata_sha256,
                authorize, on_batch, max_batches=16, max_bytes=64 * 1024 * 1024,
-               read_window_growth="off", admission=None, cancellation=None):
+               read_window_growth="off", admission=None, cancellation=None,
+               integer_pruning=(), observe=False):
     """Deliver owned PyArrow batches. authorize() returns the current generation or None.
 
     Both callbacks run synchronously on the calling thread. Raising from either
     stops the scan. An on_batch callback can retain arrays up to the chosen limits.
     The host selects the directory and metadata digest under a direct read grant.
+    Apply the full filter in the host even when offering integer_pruning hints.
+    observe=True returns Reader coverage counters only after successful EOF.
     Use read_window_growth="bulk" only when you expect to consume the full input.
     """
     if enrollment.validator_limits is not None or run.validator_sha256 is not None:
         raise ValueError("S3 validator evidence requires an S3 route")
     worker = _worker(enrollment, run, published_root, authorize, on_batch, max_batches, max_bytes,
-                     read_window_growth, admission=admission, cancellation=cancellation)
-    worker.scan_local(directory, metadata_uri, metadata_sha256)
+                     read_window_growth, admission=admission, cancellation=cancellation,
+                     integer_pruning=integer_pruning, observe=observe)
+    report = worker.scan_local(directory, metadata_uri, metadata_sha256)
+    return json.loads(report) if observe else None
 
 
 def _worker(enrollment, run, published_root, authorize, on_batch, max_batches, max_bytes,
             read_window_growth, reader_cache=None, native_catalog=None, *,
-            admission=None, cancellation=None):
-    config = dict(asdict(enrollment), run_id=run.run_id, alias=run.alias,
+            admission=None, cancellation=None, integer_pruning=(), observe=False):
+    if (type(integer_pruning) not in (list, tuple) or len(integer_pruning) > 64
+            or any(type(term) is not IntegerComparison for term in integer_pruning)):
+        raise ValueError("expected a list or tuple of at most 64 IntegerComparison terms")
+    config = dict(asdict(enrollment), observe=observe,
+                  integer_pruning=[asdict(term) for term in integer_pruning], run_id=run.run_id, alias=run.alias,
                   published_root=published_root, max_batches=max_batches, max_bytes=max_bytes,
                   read_window_growth=read_window_growth, native_catalog=native_catalog)
     return _native.Worker(json.dumps(config), run.request, run.record, authorize, on_batch,

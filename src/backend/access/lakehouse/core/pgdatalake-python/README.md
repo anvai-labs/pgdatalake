@@ -37,6 +37,37 @@ scan_local(host, run, directory=directory_granted_to_worker,
 
 The directory grant covers an immutable Iceberg graph. The host obtains its metadata SHA-256 from the publisher before the job. A generation callback returns the currently authorized integer or `None`. Each pull checks the grant. A callback exception stops delivery. The worker owns its sink policy if a later pull fails after a successful batch.
 
+## Measuring candidate rows
+
+Both `scan_local` and `scan_glue` accept up to 64 comparisons as a list
+or tuple. Use the logical Iceberg field ID and one of `eq`, `lt`, `le`,
+`gt` or `ge` with a signed 64-bit literal. Every term must be necessary
+for the result. Use only predicates that are valid at this scan. For
+example, with a projection containing only field 7, retain the full
+`score > 20` filter even when statistics let the Reader skip a group.
+
+```python
+import pyarrow.compute as pc
+from pgdatalake_embedded import IntegerComparison, scan_local
+
+def consume(batch):
+    consume_arrow_batch(batch.filter(pc.greater(batch.column(0), 20)))
+
+report = scan_local(host, run, **route, authorize=current_grant_generation,
+                    on_batch=consume, integer_pruning=[IntegerComparison(7, "gt", 20)],
+                    observe=True)
+print(report["filter"], report["scan"]["groups"])
+```
+
+The return value defaults to `None`. With `observe=True`, a successful
+return gives counters for this invocation, including an empty result.
+No offer gives `filter=None`. An incompatible field declines the entire
+offer (`bound=False`). Compare `files_considered` and `files_selected`
+separately from `examined` and `pruned` groups within selected files.
+These counters describe coverage before your filter. Measure actual
+storage requests and bytes separately. Failed attempts raise even if
+your callback already received a batch.
+
 ## Sharing a process budget
 
 Create one owner per scheduling pool. Pass the same object to `scan_local`

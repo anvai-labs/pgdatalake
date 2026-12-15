@@ -7,7 +7,7 @@ import subprocess
 import sys
 import tempfile
 
-from embedded_reader_fixture import VECTOR_PATH, exact_score_receipt
+from embedded_reader_fixture import VECTOR_PATH, check_recorded_coverage, exact_score_receipt
 
 
 def reader_artifact():
@@ -85,9 +85,9 @@ def read(root, published_root, pointer):
                             witness_kind="sha256", witness=digest)
     batches = []
     def scan(permit, receive, *, assignment=run, directory=root, **limits):
-        scan_local(enrollment, assignment, directory=directory, published_root=published_root,
-                   metadata_uri=f"{published_root}/metadata/{pointer.name}", metadata_sha256=digest,
-                   authorize=permit, on_batch=receive, **limits)
+        return scan_local(enrollment, assignment, directory=directory, published_root=published_root,
+                          metadata_uri=f"{published_root}/metadata/{pointer.name}", metadata_sha256=digest,
+                          authorize=permit, on_batch=receive, **limits)
 
     for enrolled, assigned in (
         (replace(enrollment, validator_limits=S3DataValidatorLimits(2, 4096)), run),
@@ -125,7 +125,7 @@ def read(root, published_root, pointer):
         else:
             raise AssertionError(label)
 
-    scan(lambda: 7, batches.append)
+    assert scan(lambda: 7, batches.append) is None
     receipt = exact_score_receipt(run, batches)
     full = []
     scan(lambda: 7, full.append, read_window_growth="bulk")
@@ -137,9 +137,11 @@ def read(root, published_root, pointer):
     else:
         raise AssertionError("unknown read window mode accepted")
     cases.append("exact_rows")
+    check_recorded_coverage(scan, 7, receipt["rows"])
+    cases.append("completed_coverage")
     revoked = []
     try:
-        scan(lambda: None if revoked else 7, revoked.append)
+        scan(lambda: None if revoked else 7, revoked.append, observe=True)
     except PermissionError:
         assert len(revoked) == 1
         cases.append("revoked_after_first_batch")
@@ -162,6 +164,24 @@ def read(root, published_root, pointer):
     from pgdatalake_embedded import ReaderAdmission, ReadCancellation
     from unittest import TestCase
     raises = TestCase().assertRaisesRegex
+    from pgdatalake_embedded import IntegerComparison
+    for invalid in ((True, "eq", 1), (7, "eq", False), (7, "gt", 2**63), (7, "or", 20)):
+        with raises(ValueError, "expected"):
+            IntegerComparison(*invalid)
+    term = IntegerComparison(7, "gt", 20)
+    def unexpected():
+        raise AssertionError("invalid hints reached authorization")
+    for invalid in ([term] * 65, [term, (11, "eq", 1)]):
+        with raises(ValueError, "IntegerComparison"):
+            scan(unexpected, batches.append, integer_pruning=invalid)
+    selected = []
+    assert scan(lambda: 7, selected.append, integer_pruning=(term,)) is None
+    assert [n for b in selected for n in b.column(0).to_pylist()] == [12, 20, 30]
+    selected.clear()
+    with raises(PermissionError, ""):
+        scan(lambda: None if selected else 7, selected.append, integer_pruning=[term], observe=True)
+    assert len(selected) == 1  # revoked between the only delivered batch and EOF
+    cases.append("comparison_input_contract")
     pool = ReaderAdmission(max_streams=1, max_batches=1, max_bytes=4096)
     stop = ReadCancellation()
     slices = []
@@ -208,7 +228,7 @@ def read(root, published_root, pointer):
     def fail(_batch):
         raise original
     try:
-        scan(lambda: 7, fail, admission=pool)
+        scan(lambda: 7, fail, admission=pool, observe=True)
     except LookupError as error:
         assert error is original and pool.active_streams == 0
     else:

@@ -1068,3 +1068,26 @@ per-scan event report the retry. Exclusions on the first pass can be read on
 the retry and must not be counted as net savings. Other opaque siblings,
 custom column input types, correlated parameters and unsafe predicates
 keep the ordinary scan. [Measured coverage](08c-tpcds-hotspots.md#qualified-planner-and-reader-improvements)
+
+### Python recorded coverage · 2026-12-14
+
+The local and Glue adapters use the same recorded Reader as the Rust
+host. A Python job may offer up to 64 necessary integer comparisons
+through `integer_pruning`. Each `IntegerComparison(field_id, op, value)`
+names the logical Iceberg field on this input and compares it with a
+signed 64-bit literal using `eq`, `lt`, `le`, `gt` or `ge`. The terms are
+ANDed. Reject malformed offers before opening storage. Let the Reader
+bind against the pinned schema. One incompatible field or type keeps
+the whole input. Never push one arm of an OR. The host retains the
+original predicate over the visible rows, including null handling.
+A pair of comparisons can describe an interval. Keep set offers and
+SQL parsing outside this first Python adapter.
+
+The default call still returns `None`. With `observe=True`, return a
+detached dictionary in the serialized `CompletedRunObservation` shape
+above. The return boundary follows all synchronous batch callbacks and
+the final authorized EOF. A callback error, cancellation or lost grant
+raises instead. No mutable last-scan state, extra catalog call or second
+planning pass is needed. These attempt-local options leave the assignment,
+validator policy, Arrow leases and cache scope unchanged. A caller that
+requires retry equivalence must bind the exact predicate to its job.
