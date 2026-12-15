@@ -38,6 +38,13 @@ control. A successful SET or SHOW of a dotted parameter alone can reflect
 a placeholder. If the control is missing, deploy the updated module and
 restart servers that preload it. Reconnect and verify before measuring.
 
+Both settings are registered when the module loads:
+`install_lakehouse_telemetry` in `src/backend/access/lakehouse/telemetry.c`
+and `lakehouse_scan_stats_guc_init` in
+`src/backend/access/lakehouse/scan_stats.c`. Each write path checks its
+switch before it buffers a row, so a session that leaves both at their
+defaults adds no rows to either table.
+
 ## Recommended first run
 
 Use an ordinary writable transaction for one diagnostic query. Run the
