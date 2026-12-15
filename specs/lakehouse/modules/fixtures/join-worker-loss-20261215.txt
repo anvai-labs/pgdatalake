@@ -1,0 +1,22 @@
+test_cleanup_failure_keeps_only_the_lost_scratch_credit (test_published_join_loss.Loss.test_cleanup_failure_keeps_only_the_lost_scratch_credit) ... ok
+test_reap_and_clean_before_releasing_scratch (test_published_join_loss.Loss.test_reap_and_clean_before_releasing_scratch) ... ok
+
+----------------------------------------------------------------------
+Ran 2 tests in 1.857s
+
+OK
+duckdb=1.4.4 pyarrow=20.0.0 sqlite=3.49.1 scale=8192 coordinator=536870912 drain=67108864
+profile memory_B scratch_B private_B parent_peak_B job wave route status phases child_peak_B
+buffers_only 1409286144 536870912 134217728 335355904 maintained 1 maintained overrun 0 287662080
+buffers_only 1409286144 536870912 134217728 335355904 files 1 files overrun 0 287322112
+two_jobs 1409286144 536870912 402653184 335355904 maintained 1 maintained ok 7 283013120
+two_jobs 1409286144 536870912 402653184 335355904 files 1 files compact 0 285888512
+two_jobs 1409286144 536870912 402653184 335355904 files 1 ordinary ok 7 163258368
+memory_contention 1140850688 536870912 402653184 335355904 maintained 1 maintained ok 7 301932544
+memory_contention 1140850688 536870912 402653184 335355904 files 1 - refused 0 -
+memory_contention 1140850688 536870912 402653184 335355904 files 2 files compact 0 290639872
+memory_contention 1140850688 536870912 402653184 335355904 files 2 ordinary ok 7 163127296
+scratch_contention 1409286144 268435456 402653184 335355904 maintained 1 maintained ok 7 289394688
+scratch_contention 1409286144 268435456 402653184 335355904 files 1 - refused 0 -
+scratch_contention 1409286144 268435456 402653184 335355904 files 2 files compact 0 295161856
+scratch_contention 1409286144 268435456 402653184 335355904 files 2 ordinary ok 7 163307520

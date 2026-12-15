@@ -182,7 +182,7 @@ class Lane:
         return answer, scanned, builds, sum(n for _, n in self.tables.values())
 
 
-def connections(stack, mode, shared, scratch_mib, observe=None):
+def connections(stack, mode, shared, scratch_mib, observe=None, *, scratch_root=None):
     """One private session per lane. Each independent engine owns one quota."""
     count = 2 if mode in ("alternate", "weighted") else 1
     engines = 1 if shared else count
@@ -192,7 +192,7 @@ def connections(stack, mode, shared, scratch_mib, observe=None):
     def open_engine():
         config = {"threads": 2 if shared or mode == "engine" else 1,
                   "memory_limit": f"{128 // engines}MiB"}
-        config["temp_directory"] = stack.enter_context(TemporaryDirectory())
+        config["temp_directory"] = stack.enter_context(TemporaryDirectory(dir=scratch_root))
         owner = stack.enter_context(duckdb.connect(config=config))
         # In DuckDB 1.4.4 the connect option alone can report zero yet allow spill.
         owner.execute("SET max_temp_directory_size = ?", [f"{scratch_mib // engines}MiB"])
@@ -210,12 +210,13 @@ class CapacityFailure(Exception):
     """The phase that failed before this cycle could produce a complete answer."""
 
 
-def replay(cases, strategy, mode, *, shared=False, scratch_mib=0, observe=None):
+def replay(cases, strategy, mode, *, shared=False, scratch_mib=0, observe=None, scratch_root=None):
     if strategy not in STRATEGIES:
         raise ValueError(strategy)
     results = []
     with ExitStack() as stack:
-        lanes = [Lane(db, strategy) for db in connections(stack, mode, shared, scratch_mib, observe)]
+        engines = connections(stack, mode, shared, scratch_mib, observe, scratch_root=scratch_root)
+        lanes = [Lane(db, strategy) for db in engines]
         count = len(lanes)
         pool = stack.enter_context(ThreadPoolExecutor(count)) if count > 1 else None
         for case in cases:

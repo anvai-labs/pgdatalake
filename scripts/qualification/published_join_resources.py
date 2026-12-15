@@ -72,13 +72,13 @@ def owner_totals(logs, cases, mode, shared, failed):
             for i, (scratch, events) in enumerate(logs)]
 
 
-def attempt(cases, strategy, mode, shared, scratch_mib):
+def attempt(cases, strategy, mode, shared, scratch_mib, *, scratch_root=None):
     logs = []
     observer = partial(observe, logs=logs)
     failed = None
     try:
         results = join.replay(cases, strategy, mode, shared=shared, scratch_mib=scratch_mib,
-                              observe=observer)
+                              observe=observer, scratch_root=scratch_root)
     except join.CapacityFailure as exc:
         failed = str(exc)
         results = None
@@ -96,9 +96,21 @@ def peak_rss():
     return int(hwm.split()[1]) * 1024
 
 
+class ScratchCleanupFailure(RuntimeError):
+    """The coordinator cannot establish that this attempt released its disk."""
+
+
 def isolated(*args):
-    with ProcessPoolExecutor(1, mp_context=multiprocessing.get_context("spawn")) as pool:
-        return pool.submit(attempt, *args).result()
+    # The pool must reap the worker before its parent removes any live spill.
+    scratch = TemporaryDirectory()
+    try:
+        with ProcessPoolExecutor(1, mp_context=multiprocessing.get_context("spawn")) as pool:
+            return pool.submit(attempt, *args, scratch_root=scratch.name).result()
+    finally:
+        try:
+            scratch.cleanup()
+        except OSError as exc:
+            raise ScratchCleanupFailure("scratch cleanup failed") from exc
 
 
 def cycle(cases, strategy, mode, shared, scratch_mib, *, peak_limit=None):

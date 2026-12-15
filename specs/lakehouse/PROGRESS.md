@@ -301,6 +301,11 @@ SF10 qualification remains open.
 
 ## Published reader and current dependency order
 
+2026-12-15 · [01k local worker loss](modules/fixtures/join-worker-loss-20261215.txt)
+covers child termination with live spill, fresh execution and disk
+reservation on cleanup error. [08h](modules/08h-published-join-controls.md#worker-loss-under-admission--2026-12-15)
+keeps coordinator loss and distributed recovery open.
+
 2026-12-15 · [01k host admission](modules/fixtures/join-admission-20261215.txt)
 exercised concurrent local job reservations, scratch contention, drain
 and child overrun refusal. [08h](modules/08h-published-join-controls.md#host-admission--2026-12-15)
