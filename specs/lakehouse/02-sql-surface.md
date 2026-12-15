@@ -380,12 +380,11 @@ timestamp (the Iceberg ranges exceed PostgreSQL's), a bounded `varchar` or
 `bpchar`, a field outside the type matrix, a whole-row reference, a table
 with inheritance children, and a cycle without the schema (`recorded`)
 keep the filter above the producer. So do two fields with exactly the name
-of one attribute (the scan reads the first; the proof cannot know that) and
+of one attribute, which prevents an unambiguous proof, and
 an attribute whose name holds the proof's separators (`;` or `:`). Names
 are matched exactly, as the scan resolves them: a field `ID` beside `id`
 is another field, and the proof and the scan's re-check agree on it. The
-pinned source and projection must still hold for file and row-group
-pruning to matter.
+pinned source and projection must still hold for shared row-group pruning.
 
 The shared restriction is marked when it is written, and the planner
 copies the mark along, so a scan can still tell it from the producer's own
@@ -402,8 +401,9 @@ allows the shared restriction to prune row groups after the reader opens
 each retained file and validates its projection. Shared pruning requires
 Parquet field IDs and projected Arrow types compatible with the proven
 logical schema. Files that contain legacy name-mapped columns or evolved
-physical types keep the producer's original row groups. PostgreSQL still
-evaluates the shared restriction as a local qual.
+physical types keep the producer's original row groups. PostgreSQL evaluates
+the shared restriction on rows in retained groups. A time column must retain
+all six fractional digits to qualify for this proof.
 
 **Producer boundaries (2026-12-14).** A query reading a subquery may
 forward its columns through one ungrouped, single-source wrapper at a

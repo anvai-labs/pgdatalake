@@ -188,12 +188,12 @@ def build_promotion_table(directory: Path, location: str, table_uuid, big: int, 
 
 INT_FIELD = (pa.int32(), "int")
 LONG_FIELD = (pa.int64(), "long")
+TIME_FIELD = (pa.time64("us"), "time")
 
 
-def build_int_table(directory: Path, location: str, table_uuid, fields, *, legacy=False):
+def build_primitive_table(directory: Path, location: str, table_uuid, fields, *, legacy=False):
     """A one-file Iceberg table: `fields` is a list of
-    `(name, values, kind)` in schema order, `kind` being INT_FIELD or
-    LONG_FIELD."""
+    `(name, values, (Arrow type, Iceberg type))` in schema order."""
     directory.mkdir(parents=True, exist_ok=True)
     rows = len(fields[0][1])
     schema = pa.schema([pa.field(name, kind[0], metadata=None if legacy else {"PARQUET:field_id": str(i + 1)})
@@ -439,6 +439,14 @@ def check_lakehouse_scan_boundary(db):
                 EXPLAIN (ANALYZE, COSTS OFF)
             """ + query.replace("dec_overflow", "dec_exact"))
             assert "Iceberg row groups pruned: 1" in exact_analyzed, exact_analyzed
+            singleton, _ = psql_both(db, dynamic + """
+                SET lakehouse.cte_pivot=off;
+                SET lakehouse.cte_predicate_pushdown=on;
+                SET lakehouse.rowgroup_pruning=on;
+                EXPLAIN (ANALYZE, COSTS OFF)
+            """ + query.replace("dec_overflow", "dec_exact").replace("b.id=2", "b.id=1"))
+            assert "Iceberg row groups pruned: 1" in singleton, singleton
+            assert "Rows Removed by Filter: 2" in plan_block(singleton, "Foreign Scan on dec_exact"), singleton
             ab_error_check(db, "narrow numeric lakehouse scan dynamic keeps conversion",
                            dynamic + query, "numeric field overflow", "22003", expect_filter=True)
             fenced = scan_plan("dec_overflow")
@@ -474,16 +482,20 @@ def check_lakehouse_scan_boundary(db):
                 "rescaled numeric lakehouse scan dynamic keeps conversion: the filter must stay above the producer",
                 fenced)
 
-            # Two fields with one name leave which one the scan reads to the
-            # scan (the first), not to the proof, and an attribute whose name
-            # holds the proof's separators cannot be re-checked at the scan:
-            # neither is proven, the filter stays above the producer.
+            # Duplicate field names make the proof ambiguous. The scan also
+            # cannot re-check a proof whose attribute name contains the proof's
+            # separators. Both cases keep the filter above the producer.
             for name, fields in (("dup", [("id", [9, 1, 2, 5, 3], LONG_FIELD), ("id", [0, 1, 2, 3, 4], INT_FIELD),
                                         ("v", [9, 1, 2, 5, 3], INT_FIELD)]),
                                  ("punct", [("id", [0, 1, 2, 3, 4], INT_FIELD), ("i;d", [9, 1, 2, 5, 3], INT_FIELD)]),
                                  ("casev", [("ID", [3, 1, 2, 3000000000, 4], LONG_FIELD), ("id", [0, 1, 2, 3, 4], INT_FIELD),
                                            ("v", [9, 1, 2, 5, 3], INT_FIELD)])):
-                build_int_table(directory / name, f"{location}/{name}", uuid4(), fields)
+                build_primitive_table(directory / name, f"{location}/{name}", uuid4(), fields)
+
+            build_primitive_table(directory / "clock", f"{location}/clock", uuid4(), [
+                ("id", [0, 1, 2], INT_FIELD),
+                ("v", [0, 900000, 86399999999], TIME_FIELD),
+            ])
 
             # A cached plan outlives a schema promotion.  The proof a pushed
             # restriction was planned under is checked against the schema of
@@ -498,7 +510,7 @@ def check_lakehouse_scan_boundary(db):
             # Old name-mapped Parquet can still expose the dropped long
             # field under the re-added int column's name.
             legacy_dir = directory / "legacy"
-            build_int_table(legacy_dir, f"{location}/legacy", uuid4(), [
+            build_primitive_table(legacy_dir, f"{location}/legacy", uuid4(), [
                 ("id", [0, 1, 2, 3, 4], INT_FIELD),
                 ("v", [10, 11, 12, 3000000000, 14], LONG_FIELD),
             ], legacy=True)
@@ -526,10 +538,12 @@ def check_lakehouse_scan_boundary(db):
             def table_answer(name, meta="metadata.json"):
                 return json.dumps({"metadata-location": f"{location}/{name}/{meta}",
                                    "metadata": json.loads((directory / name / meta).read_bytes())}).encode()
-            for name in ("dup", "punct", "casev", "race", "race_fit", "legacy"):
+            for name in ("dup", "punct", "casev", "race", "race_fit", "legacy", "clock"):
                 objects[f"/v1/enrolled/namespaces/{db}/tables/{name}"] = table_answer(name)
             objects[f"/v1/enrolled/namespaces/{db}/tables/renamed"] = table_answer("renamed", "metadata2.json")
             sql(db, f"""
+                CREATE FOREIGN TABLE clock_exact(id int, v time(6)) SERVER decimal_catalog OPTIONS (table '{db}.clock');
+                CREATE FOREIGN TABLE clock_rounded(id int, v time(0)) SERVER decimal_catalog OPTIONS (table '{db}.clock');
                 CREATE FOREIGN TABLE legacy(id int, v int) SERVER decimal_catalog OPTIONS (table '{db}.legacy');
                 CREATE FOREIGN TABLE renamed(id int, v int) SERVER decimal_catalog OPTIONS (table '{db}.renamed');
                 CREATE FOREIGN TABLE dup(id int, v int) SERVER decimal_catalog OPTIONS (table '{db}.dup');
@@ -567,6 +581,13 @@ def check_lakehouse_scan_boundary(db):
             """ + case_query)
             assert "Lakehouse exact-scan schema changed" not in analyzed, (
                 "case-variant field lakehouse scan dynamic pushdown: the scan's re-check must agree with the plan", analyzed)
+            clock_query = case_query.replace("casev", "clock_rounded")
+            assert ab_check(db, "rounded time stays fenced", dynamic + clock_query,
+                            expect_push=True) == "00:00:01|24:00:00"
+            clock_rounded = scan_plan("clock_rounded", "id, v", "v")
+            assert "Subquery Scan on lh_cte_f" in clock_rounded, clock_rounded
+            clock_exact = scan_plan("clock_exact", "id, v", "v")
+            assert "Subquery Scan on lh_cte_f" not in clock_exact and "Foreign Scan on clock_exact" in clock_exact, clock_exact
             prepared = (dynamic + " SET lakehouse.cte_pivot=off; SET lakehouse.cte_predicate_pushdown=on;"
                         " SET plan_cache_mode=force_generic_plan;")
             race_key = f"/v1/enrolled/namespaces/{db}/tables/race"

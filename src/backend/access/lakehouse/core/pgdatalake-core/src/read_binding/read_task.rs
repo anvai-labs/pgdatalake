@@ -198,7 +198,9 @@ impl PreparedReadPlan {
     }
 
     pub(crate) fn with_guarded_row_groups(mut self, predicate: Option<ScanPredicate>) -> Self {
-        self.guarded_row_groups = predicate;
+        // PostgreSQL evaluates the shared predicate on rows from retained
+        // groups. The reader uses it only to limit physical coverage.
+        self.guarded_row_groups = predicate.map(|p| ScanPredicate::PruningOnly(Box::new(p)));
         self
     }
 

@@ -1390,7 +1390,8 @@ stat_conversion_exact(Form_pg_attribute attr, const PgDatalakeColumnStats *c)
 		case PG_DATALAKE_STAT_TYPE_DOUBLE:
 			return attr->atttypid == FLOAT8OID;
 		case PG_DATALAKE_STAT_TYPE_TIME:
-			return attr->atttypid == TIMEOID;
+			return attr->atttypid == TIMEOID &&
+				(typmod < 0 || typmod == MAX_TIME_PRECISION);
 		case PG_DATALAKE_STAT_TYPE_BOOLEAN:
 			return attr->atttypid == BOOLOID;
 		case PG_DATALAKE_STAT_TYPE_STRING:
