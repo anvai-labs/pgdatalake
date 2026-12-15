@@ -239,6 +239,13 @@ pins the same Rust contract and waits for consumer EOF. Both keep capacity
 ownership separate from the evidence. Neither completion proves that a
 host committed a result. PostgreSQL retains its executor instrumentation.
 
+**2026-12-15 · Stage C local candidate.** The [three-host record](fixtures/lake-io-switch/common-source.md)
+matches the same immutable source across stock PG19, installed Python
+and an isolated ProximaDB adapter build. The native operator rejects
+empty projections. Keep the current consumer pins until each host
+passes the required [02d oracle](02d-embedded-published-reader.md#portable-oracle-and-handoff)
+and the remaining switch gates.
+
 ### In-tree dependency check
 
 **2026-12-14 · Stage B build contract.** Build one package in two

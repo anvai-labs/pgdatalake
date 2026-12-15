@@ -28,6 +28,11 @@ The local controls cover inner loops, catalog requests and temporary I/O.
 
 ## Anvai Lake I/O distribution
 
+2026-12-15 · [Common Reader candidate](modules/fixtures/lake-io-switch/common-source.md)
+records three local builds against one source. The [observations](modules/fixtures/lake-io-switch/common-source.json)
+retain the host artifact identities and the scope of each check. Consumer
+promotion remains open.
+
 2026-12-14 · [Python recorded coverage](modules/fixtures/lake-io-switch/python-wheel.md#recorded-comparison-coverage)
 exercised the same Reader integer comparisons and authorized completion
 on local and emulated Glue/S3 inputs. The caller applies the exact filter.
