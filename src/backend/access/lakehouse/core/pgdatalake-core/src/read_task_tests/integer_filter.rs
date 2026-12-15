@@ -15,10 +15,7 @@ struct DataRequests {
     response_bytes: usize,
 }
 
-fn scan(
-    hints: &[IntegerPredicate],
-    metrics: bool,
-) -> (Vec<i64>, DataRequests, DataRequests, u64, u64) {
+fn filter_objects(metrics: bool) -> BTreeMap<&'static str, Vec<u8>> {
     let mut objects = fixture_objects(Some(7));
     if metrics {
         let mut entries = crate::manifest::parse_manifest(&objects["data.avro"]).unwrap();
@@ -38,6 +35,14 @@ fn scan(
         objects.insert("data.avro", bytes);
         objects.insert("list.avro", build_manifest_list_bytes(&list).unwrap());
     }
+    objects
+}
+
+fn scan(
+    hints: &[IntegerPredicate],
+    metrics: bool,
+) -> (Vec<i64>, DataRequests, DataRequests, u64, u64) {
+    let objects = filter_objects(metrics);
     let lengths = [objects[FIRST].len(), objects[LATER].len()];
     let fixture = SignedFixture::new(objects, ProviderResponse::Available);
     let plan = fixture
@@ -52,6 +57,8 @@ fn scan(
         .unwrap();
     assert_ne!(object_requests(&fixture, 0, DELETE), []);
     assert_eq!(object_requests(&fixture, 0, FIRST), []);
+    assert_eq!(plan.join_pruning_stats(), None);
+    assert_eq!(plan.filter_pruning_stats().is_some(), !hints.is_empty());
     let mut stream = plan.open_all(ReadCancellation::default()).unwrap();
     let mut rows = vec![];
     while let Some(batch) = stream.next_batch().unwrap() {
@@ -128,13 +135,16 @@ fn integer_filter_preserves_order_deletes_and_exact_boundaries() {
     }
 }
 
-#[test]
-fn recorded_filter_keeps_grant_checks_and_does_not_fetch_impossible_data() {
+fn recorded_fixture(
+    metrics: bool,
+) -> (
+    SignedFixture,
+    crate::catalog::run_input::RunRequest,
+    crate::catalog::run_input::RunRecord,
+) {
     use crate::catalog::publication::{hex_digest, sha256};
     use crate::catalog::run_input::{RunRecord, RunRequest};
-    use crate::published_reader::catalog_run::CatalogRunBinding;
-    use crate::published_reader::run::{RecordedRun, RunAccess, RunReadLimits};
-    let objects = fixture_objects(Some(7));
+    let objects = filter_objects(metrics);
     let digest = hex_digest(sha256(&objects["list.avro"]));
     let mut target = json!({"resolved_by":"catalog","authority":"trial","profile":"direct-rest-s3","binding_id":"events",
         "generation":1,"table_uuid":UUID,"ref":"main","field_ids":[17],"snapshot_id":PIN.to_string()});
@@ -152,10 +162,19 @@ fn recorded_filter_keeps_grant_checks_and_does_not_fetch_impossible_data() {
         "version":1,"installation":"trial","run_id":"read","intent_sha256":request.intent_sha256(),
         "selection":selection,"inputs":{"events":target}
     })).unwrap()).unwrap();
-    let fixture = SignedFixture::new(objects, ProviderResponse::Available);
-    let table = fixture.published_table();
-    let binding = CatalogRunBinding {
-        table: &table,
+    (
+        SignedFixture::new(objects, ProviderResponse::Available),
+        request,
+        record,
+    )
+}
+
+fn recorded_binding(
+    table: &PublishedTable,
+) -> crate::published_reader::catalog_run::CatalogRunBinding<'_> {
+    use crate::published_reader::catalog_run::CatalogRunBinding;
+    CatalogRunBinding {
+        table,
         namespace: &["ns"],
         table_name: "events",
         installation: "trial",
@@ -164,7 +183,15 @@ fn recorded_filter_keeps_grant_checks_and_does_not_fetch_impossible_data() {
         binding_id: "events",
         generation: 1,
         reference: "main",
-    };
+    }
+}
+
+#[test]
+fn recorded_filter_keeps_grant_checks_and_does_not_fetch_impossible_data() {
+    use crate::published_reader::run::{RecordedRun, RunAccess, RunReadLimits};
+    let (fixture, request, record) = recorded_fixture(false);
+    let table = fixture.published_table();
+    let binding = recorded_binding(&table);
     let allowed = std::cell::Cell::new(false);
     let open = |limit, expected: Option<arrow::datatypes::SchemaRef>| {
         binding.open(
@@ -210,7 +237,9 @@ fn recorded_filter_keeps_grant_checks_and_does_not_fetch_impossible_data() {
     assert_eq!(object_requests(&fixture, 0, FIRST), []);
     assert_eq!(object_requests(&fixture, 0, LATER), []);
     let mut stream = open(20, None).unwrap();
+    assert_eq!(stream.completed_observation(), None);
     let batch = stream.next_batch().unwrap().unwrap();
+    assert_eq!(stream.completed_observation(), None);
     assert_eq!(
         long_column(batch.record_batch(), 0).values().as_ref(),
         &[20_i64, 21, 22]
@@ -222,11 +251,122 @@ fn recorded_filter_keeps_grant_checks_and_does_not_fetch_impossible_data() {
         stream.next_batch(),
         Err(VisibleReadError::PermissionDenied(_))
     ));
+    assert_eq!(stream.completed_observation(), None);
     allowed.set(true);
     assert!(matches!(
         stream.next_batch(),
         Err(VisibleReadError::PermissionDenied(_))
     ));
+    assert_eq!(stream.completed_observation(), None);
+}
+
+#[test]
+fn only_authorized_eof_reports_recorded_file_and_group_coverage() {
+    use crate::published_reader::run::{RecordedRun, RunAccess, RunReadLimits};
+    use crate::published_reader::{FilterPruningStats, RowGroupStats};
+    for metrics in [false, true] {
+        let (fixture, request, record) = recorded_fixture(metrics);
+        let table = fixture.published_table();
+        let binding = recorded_binding(&table);
+        let admission = crate::published_reader::ReaderAdmission::new(1, 1, BYTE_BUDGET);
+        let checks = std::cell::Cell::new(usize::MAX);
+        let open = |terms, cancellation| {
+            binding
+                .open(
+                    RecordedRun {
+                        request: &request,
+                        record: &record,
+                        run_id: "read",
+                        alias: "events",
+                    },
+                    fixture_credentials(),
+                    RunReadLimits {
+                        max_outstanding_batches: 1,
+                        max_retained_bytes: BYTE_BUDGET,
+                        cancellation,
+                    }
+                    .with_integer_pruning(terms)
+                    .with_admission(&admission),
+                    |_| {
+                        checks.set(checks.get().saturating_sub(1));
+                        if checks.get() == 0 {
+                            Err(VisibleReadError::PermissionDenied("revoked".into()))
+                        } else {
+                            Ok(RunAccess::Direct { generation: 1 })
+                        }
+                    },
+                )
+                .unwrap()
+        };
+        let impossible = bound(Op::Gt, i64::MAX);
+        let bad = IntegerPredicate {
+            field_id: 999,
+            ..impossible.clone()
+        };
+        for (terms, bound, selected, pruned, row_count) in [
+            (vec![], None, 2, 0, 5),
+            (vec![bound(Op::Ge, i64::MIN)], Some(true), 2, 0, 5),
+            (vec![impossible.clone(), bad], Some(false), 2, 0, 5),
+            (
+                vec![bound(Op::Gt, 20)],
+                Some(true),
+                if metrics { 1 } else { 2 },
+                u64::from(!metrics),
+                3,
+            ),
+            (
+                vec![impossible.clone()],
+                Some(true),
+                if metrics { 0 } else { 2 },
+                if metrics { 0 } else { 2 },
+                0,
+            ),
+        ] {
+            let mut stream = open(terms, ReadCancellation::default());
+            let mut rows = 0;
+            assert_eq!(stream.completed_observation(), None);
+            while let Some(batch) = stream.next_batch().unwrap() {
+                rows += batch.record_batch().num_rows();
+                assert_eq!(stream.completed_observation(), None);
+            }
+            assert_eq!(rows, row_count);
+            assert_eq!(admission.active_streams(), 0);
+            let before = (checks.get(), fixture.requests().len());
+            let observed = stream.completed_observation().unwrap();
+            assert_eq!(
+                observed.filter,
+                bound.map(|bound| FilterPruningStats {
+                    bound,
+                    files_considered: 2,
+                    files_selected: selected
+                })
+            );
+            assert_eq!(
+                observed.scan.groups,
+                RowGroupStats {
+                    considered: u64::try_from(selected).unwrap(),
+                    pruned,
+                }
+            );
+            assert!(stream.next_batch().unwrap().is_none());
+            assert_eq!(stream.completed_observation(), Some(observed));
+            assert_eq!((checks.get(), fixture.requests().len()), before);
+        }
+        let cancel = ReadCancellation::default();
+        let mut stream = open(vec![], cancel.clone());
+        cancel.cancel();
+        assert!(stream.next_batch().is_err());
+        assert_eq!(stream.completed_observation(), None);
+        let mut empty = open(vec![impossible], ReadCancellation::default());
+        // The pre-pull grant succeeds. Deny the final check after underlying EOF.
+        checks.set(2);
+        assert!(matches!(
+            empty.next_batch(),
+            Err(VisibleReadError::PermissionDenied(_))
+        ));
+        assert_eq!(empty.completed_observation(), None);
+        assert_eq!(admission.active_streams(), 0);
+    }
 }
 
 #[test]

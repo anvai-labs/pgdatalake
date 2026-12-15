@@ -919,6 +919,41 @@ physical group coverage, range GETs and response bytes separately. A
 clustered positive control must skip actual data. A broad control may save
 nothing. A synthetic layout alone cannot qualify latency on other tables.
 
+### Completed recorded scans
+
+A host can translate a filter that the reader declines. Count these stages
+separately. `PublishedReadPlan::filter_pruning_stats()` reports a nonempty
+integer offer once for the whole admitted plan. Count data tasks before and
+after applying the proof. This excludes deletes and precedes tile issuance.
+An empty offer, unfiltered plan or join probe has no filter report. An
+invalid conjunction retains all files with `bound = false`. A broad but
+valid conjunction can retain all files with `bound = true`. The host still
+applies its SQL residual.
+
+`RunStream::completed_observation()` returns the same optional filter report
+with the existing stream counters after the caller pulls through successful
+EOF and the final grant and cancellation check passes. A zero-row read
+can complete. An open, partly consumed, cancelled, failed or revoked read
+has no completed observation. Repeated inspection and repeated EOF leave
+the counts unchanged and issue no requests. Copying counters retains
+neither a batch nor an active stream permit. Independently retained Arrow
+batches remain charged to their owner. Open a fresh stream with a fresh
+grant for every attempt. Never cache or replay a prior observation as the
+outcome of a new read.
+
+The signed two-file fixture has one group per data file. For values above
+20 the recorded path produces these coverage counts before the SQL residual.
+
+| File bounds | Files considered | Files selected | Groups examined | Groups pruned | Candidate rows |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Absent | 2 | 2 | 2 | 1 | 3 |
+| Present | 2 | 1 | 1 | 0 | 3 |
+
+A group in an excluded file never enters the group denominator. The host
+keeps 21 and 22 in both cases. A cache hit can supply the same bytes with
+different request counts. Measure requests, transferred bytes, page reads
+and billed cost independently. See the [audit requirements](02g-predicate-evidence.md#admission-economics-and-audit).
+
 ### Coverage and host controls
 
 Use `cargo test --locked -p pgdatalake-core --lib -- integer_filter recorded_filter --nocapture`

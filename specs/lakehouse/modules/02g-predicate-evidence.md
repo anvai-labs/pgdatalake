@@ -215,7 +215,12 @@ examined and skipped, whole and ranged requests, bytes and result oracle.
 Keep raw literals, credentials and object paths out of service metrics.
 A declined hint, missing evidence, no overlap, changed binding and denied
 grant are different outcomes. The signed fixtures measure requests and
-bytes. Production per-reason counters remain a separate observability task.
+bytes. [Completed recorded scans](02d-embedded-published-reader.md#completed-recorded-scans)
+separate integer binding and file selection from groups examined and
+pruned in opened files. They report aggregate coverage only. Do not
+attribute an exclusion to a specific auxiliary index or infer provider
+savings from these counts. Production per-reason counters remain a
+separate observability task.
 
 ### Acceptance gates
 
