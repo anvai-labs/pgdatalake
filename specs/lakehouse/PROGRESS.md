@@ -28,6 +28,11 @@ The local controls cover inner loops, catalog requests and temporary I/O.
 
 ## Anvai Lake I/O distribution
 
+2026-12-14 · [Signed release admission](modules/fixtures/lake-io-switch/python-wheel.md#signed-group-and-conditional-selection)
+verified a two-table group in Rust and the installed wheel. The optional
+Python host recovered a conditional S3 assignment under contention and
+reply loss on AWS Emulator. Hosted retention and dispatch controls remain open.
+
 2026-12-14 · [Local Glue coordinator](modules/fixtures/lake-io-switch/python-wheel.md#local-glue-coordinator)
 recovered the first committed selection after a lost acknowledgement.
 An independent worker receipt rejected a different valid assignment.

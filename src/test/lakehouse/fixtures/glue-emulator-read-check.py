@@ -49,6 +49,7 @@ def exercise(ready, directory):
     from validation_origin import revocable_origins
 
     from validator_restart import restart_cases
+    from release_selection import exercise as release_checks
 
     endpoint = ready["endpoint_url"]
     account, key, secret, session, s3, glue = clients(ready)
@@ -98,7 +99,8 @@ def exercise(ready, directory):
     scan_glue(host, run, **options, authorize=lambda: 1, on_batch=bulk.append,
               read_window_growth="bulk")
     assert exact_score_receipt(run, bulk) == receipt
-    cases = ["exact_rows", "reopened_with_cache"]
+    release_checks(s3, REGION)
+    cases = ["exact_rows", "reopened_with_cache", "signed_release_selection"]
     # Use the same real Glue lookup and pin with an observable loopback
     # object endpoint. A value-only check misses an ignored Python option.
     objects = {f"/{BUCKET}/orders/{p.relative_to(directory).as_posix()}": p.read_bytes()

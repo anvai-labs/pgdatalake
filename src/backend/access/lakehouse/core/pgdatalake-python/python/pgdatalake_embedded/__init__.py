@@ -5,6 +5,7 @@ import json
 
 from . import _native
 from ._native import ReaderCache as ReaderCache
+from ._native import ReleasePin as ReleasePin
 
 
 @dataclass(frozen=True)

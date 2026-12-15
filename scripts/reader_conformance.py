@@ -13,7 +13,7 @@ ROOT = Path(__file__).resolve().parents[1]
 LAKE = "src/backend/access/lakehouse"
 FIXTURES = "src/test/lakehouse/fixtures"
 VECTORS = "specs/lakehouse/modules/fixtures"
-WIRE = ("run-request-v1.json", "run-input-v1.json", "run-wire-cases-v1.json")
+WIRE = ("run-request-v1.json", "run-input-v1.json", "run-wire-cases-v1.json", "signed-release-v1.json")
 ARCHIVES = {
     "reader": "anvai-lake-io-reader-conformance-v1.zip",
     "workspace": "anvai-lake-io-workspace-source-v1.zip",
@@ -34,7 +34,7 @@ INPUTS = {
             "embedded_reader_fixture.py", "embedded-reader-physical-check.py",
             "EmbeddedReaderApacheCheck.java", "local-run-arrow-check.py",
             "embedded-package-check.py", "glue-emulator-read-check.py",
-            "validation_origin.py", "validator_restart.py",
+            "validation_origin.py", "validator_restart.py", "release_selection.py",
         )),
     ),
     "workspace": (*COMMON, f"{LAKE}/core"),

@@ -2,6 +2,8 @@
 #![cfg(target_os = "linux")]
 #![forbid(unsafe_code)]
 
+mod release;
+
 use std::{cell::RefCell, fs::File, path::PathBuf};
 
 use arrow_pyarrow::ToPyArrow;
@@ -360,6 +362,7 @@ fn check_glue_selection(
 fn native(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(wrap_pyfunction!(check_glue_selection, module)?)?;
     module.add_function(wrap_pyfunction!(validator_wire_limit, module)?)?;
+    module.add_class::<release::ReleasePin>()?;
     module.add_class::<ReaderCache>()?;
     module.add_class::<Worker>()
 }
