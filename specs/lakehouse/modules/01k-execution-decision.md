@@ -205,3 +205,20 @@ for gate 2 at process scope. Compare the cost of a failed build followed
 by one ordinary replay with starting ordinary under the same limits.
 Keep process peaks separate from buffer budgets and file traffic separate
 from network traffic. Gate 3 still needs independent remote failure tests.
+
+### Admission across local jobs — 2026-12-15
+
+The host owns a single ledger across competing jobs. Reserve the
+coordinator working set once, a private allowance per execution process
+including its engine buffers and runtime, a job slot and separate
+scratch capacity before dispatch. Preserve space for drain inside the
+memory limit. A refusal consumes none of these resources. A failed child
+must exit before replacement can reuse its reservation. Charge shared
+backing by host allocation identity until the final holder exits. Identical
+files or equal sizes alone cannot establish shared memory.
+
+The [local admission experiment](08h-published-join-controls.md#host-admission--2026-12-15)
+tests this rule under concurrent demand. [Reader admission](02d-embedded-published-reader.md)
+continues to own retained output and stream slots. Hosts must include
+those allocations in the appropriate envelope without charging twice.
+This is a qualification boundary. It introduces no public execution API.

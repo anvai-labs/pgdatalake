@@ -263,6 +263,77 @@ needed, test balanced assignment and shared ownership together. A failed
 attempt can write substantial scratch before it is discarded. Budget for
 the entire child and charge rejected attempts when comparing routes.
 
+## Host admission — 2026-12-15
+
+Run two local jobs over the same immutable fixture. Compare reserving
+only the engine buffer allowance with reserving the whole child process.
+Apply a common coordinator allowance before generating the fixture.
+Reserve drain space inside the host budget. Give each job private
+scratch credit even when the inputs match. Let callers race for the
+remaining capacity. Synchronize admission decisions before launching
+children so a fast completion cannot conceal contention. A refused job
+starts no child. Retry it once after the first wave drains.
+
+Use the same verified full-cycle replay as above. Keep reservations
+through child shutdown, validation and any sequential ordinary fallback.
+Compare each observed child VmHWM with its private allowance before
+allowing fallback or delivery. On overrun withhold the answer and stop
+the cycle. Retain measurements from rejected work. Compare coordinator
+VmHWM separately. A reservation limits admitted demand. A later sample
+cannot enforce a physical memory ceiling. These Linux high-water readings
+are per process, include shared pages and occur at different times.
+Do not sum them as a measured simultaneous peak. The harness assumes
+trusted local workers and normal process cleanup. Crash orphan accounting,
+physical isolation and durable replay are separate qualification gates.
+
+### Local fixture and interpretation
+
+Use the same Linux dependencies and initially unique keys as the
+[recovery comparison](#corrected-local-fixture). Choose a new output path.
+
+```sh
+python -m unittest discover -s scripts/qualification -p 'test_published_join*.py' -v
+python scripts/qualification/published_join_admission.py /tmp/admission.json --scale 8192
+```
+
+The [attempt log](fixtures/join-admission-20261215.txt) covers one pair
+per profile. Each job has a 128 MiB engine buffer budget and 256 MiB
+scratch quota. Both use weighted assignment. One runs maintained state in
+a shared engine. The other builds per-file state in two independent engines.
+The jobs run in separate child processes with separate copies of their
+inputs. Both may use the same files. Only the coordinator owns the common
+fixture inventory. This is a pressure test over trusted synthetic inputs.
+Reader grants, result sharing and independently authorized jobs remain open.
+
+Reserve 512 MiB once for the coordinator and 64 MiB for drain, leaving
+the following capacity for two job slots. These illustrative settings
+exercise the boundary on either side of two admissions. The 384 MiB
+allowance rounds the prior child high water up to a multiple of 128 MiB.
+It includes the engine budget. It is not a deployment recommendation.
+
+| Job capacity (MiB) | Scratch (MiB) | Per child (MiB) | First starts | Deferred starts | Delivered phases |
+|---:|---:|---:|---:|---:|---:|
+| 768 | 512 | 128 | 2 | 0 | 0 |
+| 768 | 512 | 384 | 2 | 0 | 14 |
+| 512 | 512 | 384 | 1 | 1 | 14 |
+| 768 | 256 | 384 | 1 | 1 | 14 |
+
+Both buffer-only reservations overran. In each of the other profiles
+the split job failed during compaction and replayed once through ordinary
+SQL. The 42 delivered phase answers matched SQLite. `refused` records
+no process. `compact` records an engine refusal. `overrun` takes precedence
+over engine status in the text summary. JSON preserves both, along with
+file operations and timings. Every child peak is sampled after engine
+cleanup and before reply serialization. The coordinator peak covers the
+process through each pair. Neither sample includes separate helper
+processes such as Python’s resource tracker.
+
+The tests exercise last-holder release, distinct equal-sized allocations,
+and eight simultaneous contenders under each limiting resource. Mutations
+that merged unrelated charges, spent drain, ignored scratch or slots,
+leaked a reservation, lost the second wave, delivered an overrun or
+skipped checks on replay each failed a test.
+
 ## Superseded
 
 2026-12-15 · “Zero scratch allowance tests only the in-memory path.”
