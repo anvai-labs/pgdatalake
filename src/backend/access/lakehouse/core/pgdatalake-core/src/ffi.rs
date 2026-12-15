@@ -1070,6 +1070,41 @@ pub unsafe extern "C" fn pg_datalake_scan_field_name(
     }
 }
 
+/// The Iceberg type of the field at schema position `idx`, as the planner
+/// statistics report it: the type code, precision and scale. Reads the
+/// schema only: nothing is composed over the planned files. Returns false
+/// and writes nothing when the session is NULL or `idx` is out of range.
+///
+/// # Safety
+/// `session` must be NULL or a live handle from `pg_datalake_scan_new`;
+/// the out pointers must be valid or NULL.
+#[no_mangle]
+pub unsafe extern "C" fn pg_datalake_scan_field_type(
+    session: *mut ScanSession,
+    idx: u64,
+    out_type_code: *mut i32,
+    out_precision: *mut u32,
+    out_scale: *mut u32,
+) -> bool {
+    let Some(s) = (unsafe { session.as_ref() }) else {
+        return false;
+    };
+    let Some(field) = s.read.schema().fields.get(idx as usize) else {
+        return false;
+    };
+    let (type_code, precision, scale) = crate::stat_bounds::stat_type(&field.r#type);
+    if !out_type_code.is_null() {
+        unsafe { *out_type_code = type_code as i32 };
+    }
+    if !out_precision.is_null() {
+        unsafe { *out_precision = precision };
+    }
+    if !out_scale.is_null() {
+        unsafe { *out_scale = scale };
+    }
+    true
+}
+
 /// Composed per-column manifest statistics (spec 19 §4b): null count,
 /// `value_counts` summed across files (an explicit UPPER bound — values
 /// repeat across files), and bound presence; `out_covered` is true only

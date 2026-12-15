@@ -290,6 +290,22 @@ def ab_error_check(db, label, query, expected_err, expected_sqlstate=None, *, ex
         f"{label}: expected filter={expect_filter} before error, got: {r_on.stderr!r}")
 
 
+def plan_block(plan_text, needle):
+    """The lines of the first plan node whose line holds `needle`, up to the
+    next line indented no deeper than that node."""
+    lines = plan_text.splitlines()
+    for i, line in enumerate(lines):
+        if needle in line:
+            depth = len(line) - len(line.lstrip(" "))
+            block = [line.strip()]
+            for later in lines[i + 1:]:
+                if later.strip() and len(later) - len(later.lstrip(" ")) <= depth:
+                    break
+                block.append(later.strip())
+            return "\n".join(block)
+    return ""
+
+
 def ab_check(db, label, query, expect_push, explain_must_contain=None):
     prefix_off = "SET lakehouse.cte_pivot = off; SET lakehouse.cte_predicate_pushdown = off;\n"
     prefix_on = ("SET client_min_messages = debug1;\n"
@@ -395,6 +411,13 @@ def check_lakehouse_scan_boundary(db):
                 "Foreign Scan on dec_exact" in exact_plan and \
                 "Filter: (id = ANY ('{1,2}'::integer[]))" in exact_plan, (
                 "exact lakehouse scan dynamic pushdown: the shared filter must reach the base scan", exact_plan)
+            exact_analyzed, _ = psql_both(db, dynamic + """
+                SET lakehouse.cte_pivot=off;
+                SET lakehouse.cte_predicate_pushdown=on;
+                SET lakehouse.rowgroup_pruning=on;
+                EXPLAIN (ANALYZE, COSTS OFF)
+            """ + query.replace("dec_overflow", "dec_exact"))
+            assert "Iceberg row groups pruned: 1" in exact_analyzed, exact_analyzed
             ab_error_check(db, "narrow numeric lakehouse scan dynamic keeps conversion",
                            dynamic + query, "numeric field overflow", "22003", expect_filter=True)
             fenced = scan_plan("dec_overflow")
@@ -515,6 +538,39 @@ def check_lakehouse_scan_boundary(db):
             try:
                 assert custom.run(per_exec + f"PREPARE cc AS {race_query}; PREPARE cd AS {body_query};"
                                         " EXECUTE cc; EXECUTE cd;") == ["1", "1"], "promotion: cached plan under force_custom_plan, schema 0"
+                # Each join strategy can skip an input. Once the inner table
+                # promotes v, an empty filtered outer scan must not hide 22003.
+                joins = (
+                    ("nested", "l.id <= r.id",
+                     "SET enable_hashjoin=off; SET enable_mergejoin=off;", "Nested Loop"),
+                    ("hashed", "l.id = r.id",
+                     "SET enable_nestloop=off; SET enable_mergejoin=off;", "Hash"),
+                    ("merged", "l.id = r.id",
+                     "SET enable_nestloop=off; SET enable_hashjoin=off;", "Merge"),
+                )
+                join_queries = {
+                    "values_join": (
+                        "WITH c AS (SELECT l.id, r.v FROM (VALUES (0), (1)) l(id)"
+                        " LEFT JOIN race r ON l.id <= r.id)"
+                        " SELECT count(*) FROM c a, c b WHERE a.id >= 9 AND b.id >= 9;",
+                        "",
+                    ),
+                }
+                values_query, _ = join_queries["values_join"]
+                assert sess.run(prepared + f" PREPARE values_join AS {values_query}; EXECUTE values_join;") == ["0"]
+                values_plan = "\n".join(sess.run("EXPLAIN (COSTS OFF) EXECUTE values_join;"))
+                assert "Values Scan" in values_plan and "Foreign Scan on race" in values_plan, values_plan
+                for label, condition, settings, node in joins:
+                    q = (f"WITH c AS (SELECT l.id, r.v FROM casev l LEFT JOIN race r ON {condition})"
+                         " SELECT count(*) FROM c a, c b WHERE a.id >= 9 AND b.id >= 9;")
+                    join_queries[label] = (q, settings)
+                    assert sess.run(settings + f" PREPARE {label} AS {q} EXECUTE {label};") == ["0"]
+                    explained = "\n".join(sess.run(f"EXPLAIN (COSTS OFF) EXECUTE {label};"))
+                    assert node in plan_block(explained, "CTE c"), explained
+                    assert "Subquery Scan on lh_cte_f" in explained and \
+                        "Filter: (lh_cte_f.id >= 9)" in explained, explained
+                    assert "Filter:" not in plan_block(explained, "Foreign Scan on casev"), explained
+                    assert sess.run("RESET enable_nestloop; RESET enable_hashjoin; RESET enable_mergejoin;") == []
                 assert sess.run(prepared + f"PREPARE pr AS {race_query}; PREPARE pf AS {fit_query};"
                                         f" PREPARE pb AS {body_query};"
                                         " EXECUTE pr; EXECUTE pf; EXECUTE pb;") == ["1", "1", "1"], "promotion: plan under schema 0"
@@ -553,6 +609,41 @@ def check_lakehouse_scan_boundary(db):
                     f"promotion, force_custom_plan: expected the promoted value's conversion error: {custom_err!r}", custom_err)
                 after = "\n".join(sess.run(prepared + "EXPLAIN (ANALYZE, COSTS OFF) EXECUTE pf;"))
                 assert "Lakehouse exact-scan schema changed: true" in after, after
+                for label, (q, settings) in join_queries.items():
+                    sess.err.clear()
+                    assert sess.run(f"EXECUTE {label};") == [], label
+                    assert "ERROR:  22003:" in "\n".join(sess.err), (label, sess.err)
+                    r = psql_run(db, prepared + settings + q)
+                    assert r.returncode != 0 and "ERROR:  22003:" in r.stderr, (
+                        f"{label}: the fresh statement must raise the promoted value's error: {r.stderr!r}", r.stderr)
+                # A statistics read that outlives statement_timeout must end
+                # the statement: the timeout is not one of the errors the
+                # cycle treats as "statistics unavailable".  Both with the
+                # rewrite reading the schema and without it, and the session
+                # stays usable afterwards.
+                with decimal.revocable_origins(dict(objects), delay=lambda path: 0.3 if "/tables/race" in path else 0) as (slow, _, _):
+                    sql(db, f"""
+                        CREATE SERVER slow_cat FOREIGN DATA WRAPPER lakehouse_fdw
+                            OPTIONS (endpoint '{slow}', warehouse 'smoke', s3_endpoint '{slow}');
+                        CREATE USER MAPPING FOR CURRENT_USER SERVER slow_cat
+                            OPTIONS (s3_access_key 'fixture', s3_secret_key 'fixture-secret');
+                        CREATE FOREIGN TABLE race_slow(id int, v int) SERVER slow_cat OPTIONS (table '{db}.race');
+                    """)
+                    slow_query = race_query.replace("FROM race)", "FROM race_slow)")
+                    timed = PsqlSession(db)
+                    try:
+                        for pushdown in ("on", "off"):
+                            timed.err.clear()
+                            out = timed.run(f"SET statement_timeout = '100ms'; SET lakehouse.stats_source=dynamic;"
+                                            f" SET lakehouse.cte_pivot=off; SET lakehouse.cte_predicate_pushdown={pushdown};"
+                                            " SET max_parallel_workers_per_gather=0;"
+                                            f" EXPLAIN (COSTS OFF) {slow_query};")
+                            err = "\n".join(timed.err)
+                            assert out == [] and "ERROR:  57014: canceling statement due to statement timeout" in err, (
+                                f"statement timeout with pushdown {pushdown}: expected 57014, got out={out!r} err={err!r}", err)
+                            assert timed.run("SELECT 1;") == ["1"], f"session unusable after the timeout (pushdown {pushdown})"
+                    finally:
+                        timed.close()
             finally:
                 sess.close()
                 custom.close()

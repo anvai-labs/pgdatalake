@@ -1228,6 +1228,7 @@ cte_pred_is_bounded_numeric_expr(Query *q, Node *expr, int depth)
 /* Shared by all query levels of one producer, never by sibling CTEs. */
 typedef struct CteProducerShape
 {
+	bool		has_multiple_inputs;
 	bool		has_exists;
 	bool		has_grouping_or_setop;	/* includes windows and DISTINCT */
 	bool		has_lakehouse_fdw;
@@ -1710,10 +1711,18 @@ cte_pred_body_unsafe_walker(Node *node, void *context)
 							return true;
 					}
 				}
-				else if (q->hasAggs || q->groupClause != NIL ||
-						 q->groupingSets != NIL || q->windowClause != NIL ||
-						 q->distinctClause != NIL || q->setOperations != NULL)
-					ctx->producer->has_grouping_or_setop = true;
+				else
+				{
+					List	   *from = q->jointree ? q->jointree->fromlist : NIL;
+
+					if (q->hasAggs || q->groupClause != NIL ||
+						q->groupingSets != NIL || q->windowClause != NIL ||
+						q->distinctClause != NIL || q->setOperations != NULL)
+						ctx->producer->has_grouping_or_setop = true;
+					if (q->setOperations != NULL || list_length(from) > 1 ||
+						(from != NIL && IsA(linitial(from), JoinExpr)))
+						ctx->producer->has_multiple_inputs = true;
+				}
 				if (!cte_pred_is_nonneg_limit(q->limitCount) ||
 					!cte_pred_is_nonneg_limit(q->limitOffset))
 					return true;
@@ -2553,7 +2562,14 @@ lakehouse_cte_pred_pushdown_apply(Query *parse)
 			 * Fence a separate projection.  An OFFSET on cq itself would
 			 * change the producer shape and disable native manifest COUNT(*).
 			 */
-			if (shape.preserve_conversion &&
+
+			/*
+			 * An early restriction on one relation can prevent another
+			 * relation from being read. Even a valid scan-local proof cannot
+			 * protect that other relation after a schema change.
+			 */
+			if ((shape.preserve_conversion ||
+				 (shape.has_lakehouse_fdw && (shape.has_multiple_inputs || shape.has_exists))) &&
 				cq->limitOffset == NULL && cq->limitCount == NULL)
 			{
 				producer = cte_pred_wrap_query(cq, cte, NULL);

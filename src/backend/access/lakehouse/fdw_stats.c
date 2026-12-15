@@ -160,6 +160,8 @@ typedef struct LakehouseRelStats
 } LakehouseRelStats;
 
 static MemoryContext lakehouse_stats_ctx = NULL;
+static MemoryContext lakehouse_stats_parent_cxt = NULL; /* its parent, to return
+														 * to */
 static List *lakehouse_stats_proofs = NIL;	/* exactness proofs of the cycle */
 static List *lakehouse_stats_memo = NIL;
 static List *lakehouse_stats_ours = NIL;	/* foreign tables confirmed ours */
@@ -1078,10 +1080,17 @@ lakehouse_stats_get(Oid relid, const char *selector)
 
 		if (head != NULL)
 			pg_datalake_stats_head_free(head);
-		MemoryContextSwitchTo(lakehouse_stats_ctx);
 		if (sqlstate != ERRCODE_CONNECTION_EXCEPTION &&
 			sqlstate != ERRCODE_UNDEFINED_OBJECT)
+		{
+			/*
+			 * A cancellation or a real error: report it from the caller's
+			 * context, never from one this cycle may delete on the way out.
+			 */
+			MemoryContextSwitchTo(oldcxt);
 			PG_RE_THROW();
+		}
+		MemoryContextSwitchTo(lakehouse_stats_ctx);
 		FlushErrorState();
 		ereport(DEBUG1,
 				(errmsg("lakehouse: dynamic statistics of relation %u are unavailable (SQLSTATE %s)",
@@ -1246,7 +1255,8 @@ lakehouse_stats_begin(void)
 		lakehouse_stats_depth++;
 		return;
 	}
-	lakehouse_stats_ctx = AllocSetContextCreate(CurrentMemoryContext,
+	lakehouse_stats_parent_cxt = CurrentMemoryContext;
+	lakehouse_stats_ctx = AllocSetContextCreate(lakehouse_stats_parent_cxt,
 												"lakehouse dynamic statistics",
 												ALLOCSET_DEFAULT_SIZES);
 	oldcxt = MemoryContextSwitchTo(lakehouse_stats_ctx);
@@ -1263,8 +1273,30 @@ lakehouse_stats_end(void)
 {
 	if (lakehouse_stats_ctx == NULL || --lakehouse_stats_depth > 0)
 		return;
+
+	/*
+	 * An error thrown inside the cycle (a statement timeout during a
+	 * statistics read) unwinds through here with one of the cycle's contexts
+	 * still current: leave it before it is deleted.
+	 */
+	if (lakehouse_stats_parent_cxt != NULL)
+	{
+		MemoryContext c;
+
+		for (c = CurrentMemoryContext;
+			 c != NULL && c != lakehouse_stats_parent_cxt;
+			 c = MemoryContextGetParent(c))
+		{
+			if (c == lakehouse_stats_ctx)
+			{
+				MemoryContextSwitchTo(lakehouse_stats_parent_cxt);
+				break;
+			}
+		}
+	}
 	MemoryContextDelete(lakehouse_stats_ctx);
 	lakehouse_stats_ctx = NULL;
+	lakehouse_stats_parent_cxt = NULL;
 	lakehouse_stats_memo = NIL;
 	lakehouse_stats_ours = NIL;
 	lakehouse_stats_proofs = NIL;
@@ -1507,8 +1539,9 @@ lakehouse_stats_exact_proof(Oid relid, const char *selector)
  * Does the schema the scan `session` reads still hold `proof`?  Every
  * attribute of the proof must meet exactly one field of the schema by its
  * exact name (as the statistics matched it and the scan resolves it), with
- * the type the proof recorded.  Nothing is requested: the session's schema
- * is what the scan converts from.  An empty proof proves nothing.
+ * the type the proof recorded.  Nothing is requested and nothing is
+ * composed over the planned files: the session's schema is what the scan
+ * converts from.  An empty proof proves nothing.
  */
 bool
 lakehouse_session_exact_proof_holds(ScanSession *session, const char *proof)
@@ -1562,7 +1595,9 @@ lakehouse_session_exact_proof_holds(ScanSession *session, const char *proof)
 		for (idx = 0; idx < field_count && holds; idx++)
 		{
 			const char *fname = pg_datalake_scan_field_name(session, idx);
-			PgDatalakeColumnStats stat;
+			int			fcode;
+			uint32		fprecision;
+			uint32		fscale;
 
 			if (fname == NULL || strcmp(fname, field) != 0)
 				continue;
@@ -1573,10 +1608,11 @@ lakehouse_session_exact_proof_holds(ScanSession *session, const char *proof)
 			 */
 			if (found)
 				holds = false;
-			else if (!pg_datalake_scan_column_stats_v2(session, idx, &stat) ||
-					 stat.type_code != atoi(code) ||
-					 stat.precision != (uint32) strtoul(prec, NULL, 10) ||
-					 stat.scale != (uint32) strtoul(scale, NULL, 10))
+			else if (!pg_datalake_scan_field_type(session, idx, &fcode,
+												  &fprecision, &fscale) ||
+					 fcode != atoi(code) ||
+					 fprecision != (uint32) strtoul(prec, NULL, 10) ||
+					 fscale != (uint32) strtoul(scale, NULL, 10))
 				holds = false;
 			found = true;
 		}
@@ -1607,8 +1643,7 @@ lakehouse_session_exact_proof_holds(ScanSession *session, const char *proof)
 bool
 lakehouse_stats_columns_exact(RangeTblEntry *rte, const Bitmapset *attnums)
 {
-	LakehouseRelStats *volatile entry = NULL;
-	MemoryContext curcxt = CurrentMemoryContext;
+	LakehouseRelStats *entry;
 	const char *selector;
 	Relation	rel = NULL;
 	TupleDesc	tupdesc;
@@ -1622,19 +1657,13 @@ lakehouse_stats_columns_exact(RangeTblEntry *rte, const Bitmapset *attnums)
 		lakehouse_stats_ctx == NULL || !lakehouse_stats_dynamic())
 		return false;
 
-	PG_TRY();
-	{
-		selector = stats_rte_selector(rte);
-		entry = lakehouse_stats_get(rte->relid, selector);
-	}
-	PG_CATCH();
-	{
-		FlushErrorState();
-		MemoryContextSwitchTo(curcxt);
-		entry = NULL;
-	}
-	PG_END_TRY();
-
+	/*
+	 * The statistics are memoized as unavailable for the errors the cycle
+	 * treats that way; anything else (a statement timeout is one) is the
+	 * caller's to raise.
+	 */
+	selector = stats_rte_selector(rte);
+	entry = lakehouse_stats_get(rte->relid, selector);
 	if (entry == NULL || !entry->available)
 		return false;
 

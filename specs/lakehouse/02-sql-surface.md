@@ -353,8 +353,13 @@ pushdown, including the q42/q43 SQL fixture.
 
 **Conversion-exact lakehouse scans (2026-12-14).** Under `dynamic`
 statistics the planning cycle reads each lakehouse foreign table's schema
-while sizing its scan. When every attribute the producer references has a
-PostgreSQL type that receives every value of its Iceberg field, a pushed
+while sizing its scan. A producer over a single base relation may use that
+schema to prove conversion exactness. Producers with joins, set operations,
+or an `EXISTS` subquery keep the fence, including the lakehouse q42/q43
+producers. An early restriction can prevent a join or subquery from reading
+another input whose schema changed since planning. When every attribute in
+the single-relation producer has a PostgreSQL type that receives every
+value of its Iceberg field, a pushed
 restriction prunes nothing that could have failed to convert, so the
 shared filter may advance to the base scan. The proof is per referenced
 attribute: `int` to `integer` or `bigint`, `long` to `bigint`, `float` to
@@ -383,8 +388,8 @@ a proof made in the same planning cycle, and the proof travels with the
 plan as the fields it was made on (`fdw_private`, keyed by the relation and
 its snapshot selector), only on a scan that carries the shared restriction.
 A cached plan outlives an Iceberg schema promotion, so the scan checks the
-proof against the schema of the session it opened, before anything is
-pruned, and opens again with the producer's own restrictions alone when it
+proof against the schema of the session it opened, before fetching rows,
+and opens again with the producer's own restrictions alone when it
 no longer holds. The plan keeps
 the shared restriction among its local quals, and the producer's own
 restrictions prune as they always did: the rows are unchanged, and the
@@ -530,8 +535,8 @@ using. It did not establish whether a projected value could overflow its
 SQL column. A two-row-group fixture reproduced SQLSTATE 22003 disappearing
 when a filter removed the overflowing group. The filter placement above
 keeps conversion before the shared restriction. Fencing every lakehouse
-producer was later narrowed to the scans whose referenced columns are not
-proven conversion-exact (see *Conversion-exact lakehouse scans*); the
+producer was later narrowed to producers with multiple inputs and scans
+whose referenced columns are not proven conversion-exact (see *Conversion-exact lakehouse scans*); the
 narrower rule keeps the same fixture's `22003`.
 
 **2026-12-14.** The initial CTE rule accepted a direct `Var` traced
