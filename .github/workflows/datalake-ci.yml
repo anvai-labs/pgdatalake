@@ -468,6 +468,7 @@ jobs:
             echo "$core"
             test "$core" = 'pgdatalake_core|'
             maturin build --release --locked -m pgdatalake-python/Cargo.toml -o "$RUNNER_TEMP/wheels"
+            cargo build --locked --release --offline -p pgdatalake-core --no-default-features --example recorded_stream_fixture
           )
           python -m pip install "$RUNNER_TEMP"/wheels/pgdatalake_embedded-*.whl
           python "$RUNNER_TEMP/kit/src/test/lakehouse/fixtures/embedded-package-check.py"
@@ -475,7 +476,9 @@ jobs:
           curl -fsSL --retry 2 "https://downloads.aws.com/aws-emulator/packages/aws-emulator/LTS/$pkg" -o "$RUNNER_TEMP/$pkg"
           (cd "$RUNNER_TEMP" && echo "2c9d084856f689cf69bfcbee0972c6927da24da91a1a4fe9a8312e0e9c4daa97  $pkg" | sha256sum -c -)
           dpkg-deb -x "$RUNNER_TEMP/$pkg" "$RUNNER_TEMP/aws-emulator"
-          python "$RUNNER_TEMP/kit/src/test/lakehouse/fixtures/glue-emulator-read-check.py" "$RUNNER_TEMP/aws-emulator/opt/aws-emulator/bin/aws-emulator"
+          python "$RUNNER_TEMP/kit/src/test/lakehouse/fixtures/glue-emulator-read-check.py" \
+            "$RUNNER_TEMP/aws-emulator/opt/aws-emulator/bin/aws-emulator" \
+            "$CARGO_TARGET_DIR/release/examples/recorded_stream_fixture"
           export PG_BINDIR="$RUNNER_TEMP/stock-pg19/bin"
           make -s -C build/stock-pg19-src/contrib/file_fdw install
           python src/test/lakehouse/examples/airflow/run_demo.py --lakekeeper

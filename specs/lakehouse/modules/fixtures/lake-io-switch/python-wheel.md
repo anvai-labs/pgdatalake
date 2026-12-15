@@ -235,7 +235,7 @@ Reused the installed Python module and stock PG19 FDW from the
 The module and input vector digests match the earlier build.
 
 Build the [kit](../../reader-conformance.md#prepare-one-source-candidate)
-from the revision carrying this receipt. Compare its archive hashes and
+from the revision merged in #353. Compare its archive hashes and
 core tree to `installed-rows.json`. Only the Reader kit changed relative to
 the earlier archives. The manifest also records the packaging commit
 and has its own digest. Run the
@@ -261,3 +261,28 @@ Reversing expected transport IDs or changing the surviving score to
 These checks leave multi-host deployment, transport abort deadlines,
 managed overlays, the two-group sticky failure protocol and consumer
 pin changes open.
+
+## Recorded stream failures
+
+2026-12-15 · [Local runtime and emulator receipt](terminal-rows.json).
+Use the [two-host instructions](../../reader-conformance.md#recorded-stream-failures--2026-12-15)
+with the installed module above. The workspace adds a fixture executable
+and the common archive instructions changed. Compare archive hashes
+against this receipt for this revision. Production Reader sources and
+the input vector match the earlier build.
+
+The prefix on each failing attempt was the exact first 1,024 scores.
+Neither host requested any of the second chunk before that delivery
+or reread the first chunk afterward. Both released the admission credits
+before the held GET was released. In Python the callback returned after
+group zero. The next read caused `scan_glue` to raise. Rust repeated
+the original terminal status without a grant check or storage
+attempt. A fresh authorized attempt against intact bytes delivered both
+groups on each host. Each attempt starts with a new admission owner.
+
+The previous check produced no two-group evidence. Three isolated changes
+failed the new check. Keeping the page intact returned EOF. Releasing
+the held connection without cancellation produced an I/O error. Returning
+EOF on a repeated failed Rust pull disagreed with the original decode
+error. This covers a local process and loopback transport. Remote worker
+replay, service restart and consumer pin changes remain separate gates.

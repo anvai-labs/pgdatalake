@@ -121,7 +121,7 @@ def cancel_inflight(objects, second_file, host, run, options, receipt):
         assert owner.active_streams == owner.retained_batches == owner.retained_bytes == 0
 
 
-def exercise(ready, directory):
+def exercise(ready, directory, stream_host=None):
     from botocore.exceptions import ClientError
     from botocore.stub import Stubber
     from embedded_reader_fixture import (VECTOR_PATH, alternate_generation, check_recorded_coverage, exact_score_receipt,
@@ -132,6 +132,8 @@ def exercise(ready, directory):
 
     from validator_restart import restart_cases
     from release_selection import exercise as release_checks
+
+    from recorded_stream_check import exercise_stream
 
     endpoint = ready["endpoint_url"]
     account, key, secret, session, s3, glue = clients(ready)
@@ -171,6 +173,8 @@ def exercise(ready, directory):
                         published_root=other["StorageDescriptor"]["Location"])
     portable[control["table"]["snapshot_id"]] = glue_rows(control, second_host, witness, second_route)
 
+    terminal = exercise_stream(vector, directory.parent / "stream", s3, glue, account,
+                               publish_fixture, options, stream_host)
     options["reader_cache"] = ReaderCache(memory_bytes=1 << 20)
     cold = []
     read(lambda: 1, cold.append)
@@ -388,11 +392,11 @@ def exercise(ready, directory):
         cases.append("absent_table")
     else:
         raise AssertionError("missing Glue table visible")
-    print(json.dumps({**receipt, "portable_rows": portable, "account": account, "region": REGION, "cases": cases,
+    print(json.dumps({**receipt, "terminal_checks": terminal, "portable_rows": portable, "account": account, "region": REGION, "cases": cases,
                       "first_scores": observed, "data_file_bytes": len(original)}))
 
 
-def main(binary):
+def main(binary, *stream_host):
     with tempfile.TemporaryDirectory() as temp:
         work = Path(temp)
         path = work / "emulator.log"
@@ -413,7 +417,7 @@ def main(binary):
                     ready = event.get("fields", event)
                     if ready.get("message") == "emulator server information":
                         env["SSL_CERT_FILE"] = ready["ca_file"]
-                        subprocess.run([sys.executable, __file__, "--worker", str(work / "orders")], env=env,
+                        subprocess.run([sys.executable, __file__, "--worker", str(work / "orders"), *stream_host], env=env,
                                        input=json.dumps(ready), text=True, check=True)
                         return
                 time.sleep(0.2)
@@ -436,6 +440,6 @@ if __name__ == "__main__":
                REGION, ROOT, key, secret, ready["endpoint_url"],
                bytes.fromhex(receipt), origin, bytes.fromhex(request))
     elif sys.argv[1:2] == ["--worker"]:
-        exercise(json.load(sys.stdin), Path(sys.argv[2]))
+        exercise(json.load(sys.stdin), Path(sys.argv[2]), *sys.argv[3:])
     else:
-        main(Path(sys.argv[1]).resolve(strict=True))
+        main(Path(sys.argv[1]).resolve(strict=True), *sys.argv[2:])

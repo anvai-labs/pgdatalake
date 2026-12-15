@@ -8,11 +8,13 @@ import time
 
 
 @contextmanager
-def revocable_origins(objects, *, traffic=None, preconditions=None, interrupt=None, probes=None, delay=None):
+def revocable_origins(objects, *, traffic=None, preconditions=None, interrupt=None, probes=None, delay=None,
+                      hold_range=None):
     """Fake catalog + object store whose paths can be dynamically denied (403)
     to exercise #100 per-handle authorization under parallel fan-out.  `delay`
     is an optional callable giving, per request path, seconds to wait before
-    answering (a slow catalog)."""
+    answering (a slow catalog). A true hold_range(path, start, stop) result
+    closes a deliberately abandoned GET without sending its response."""
     calls = []
     denied = set()
 
@@ -46,6 +48,7 @@ def revocable_origins(objects, *, traffic=None, preconditions=None, interrupt=No
             if (probes is not None and self.command == "GET" and byte_range == "bytes=0-0"
                     and self.headers.get("If-Match") == tag):
                 probes.append(self.path)
+            start, end = 0, size
             if byte_range:
                 match = re.fullmatch(r"bytes=(\d+)-(\d*)", byte_range)
                 if not match or int(match[1]) >= size:
@@ -53,6 +56,10 @@ def revocable_origins(objects, *, traffic=None, preconditions=None, interrupt=No
                     return
                 start = int(match[1])
                 end = min(int(match[2]) + 1, size) if match[2] else size
+            if hold_range is not None and self.command == "GET" and hold_range(self.path, start, end):
+                self.close_connection = True
+                return
+            if byte_range:
                 self.send_response(206)
                 self.send_header("Content-Range", f"bytes {start}-{end - 1}/{size}")
                 data = data[start:end]

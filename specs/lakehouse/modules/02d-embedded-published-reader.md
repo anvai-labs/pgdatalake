@@ -820,6 +820,21 @@ underlying source pulls separately from a caller asking for the terminal result 
 Exercise position and equality deletes in this v2 fixture; v3 deletion-vector support
 requires its own physical vector in every host claiming it.
 
+**2026-12-15 · Same-file terminal checks.** Publish the stream vector as
+a distinct v2 snapshot with one file and no deletes. Use the recorded
+Reader with one batch slot, growth off and no retained ranges. Check
+actual group byte spans from the Parquet footer. Group one must stay
+untouched through delivery of group zero. Corrupt only the second page
+header for the decode case. In the cancellation case withhold the
+second group's GET until the caller observes interruption and released
+credits. A timeout is a failed test. Repeat the pull at the Rust
+`RunStream` boundary and require the same typed error with no grant
+checks, requests or completion. The installed Python API ends the
+call with an exception and exposes no cursor to poll again. Report
+these boundaries separately. A fresh authorized read of the intact
+file must return both groups. These controls cover local clients and
+a loopback origin. They do not establish a remote abort deadline.
+
 The physical fixture builds v2 metadata JSON, a manifest list, separate data
 and delete manifests, two data files and three delete files. In particular,
 the position delete for position zero in the newer file is too old to apply.
