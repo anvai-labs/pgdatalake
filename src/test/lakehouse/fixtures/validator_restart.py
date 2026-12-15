@@ -141,18 +141,20 @@ def restart_cases(script, ready, directory, host, run, origin, region, objects, 
     refused(lambda: store.select_once(scope, unreachable), sqlite3.OperationalError)
     assert not path.exists()
     store.initialize()
+    duplicate = b'{"version": 1,' + scope.request[1:]
+    for invalid in (replace(scope, request=b"{}"), replace(scope, request=duplicate),
+                    replace(scope, alias="other"),
+                    replace(scope, enrollment=replace(host, generation=2))):
+        refused(lambda: store.select_once(invalid, unreachable))
     for kind in ("multiple", "release"):
-        req, rec = json.loads(run.request), json.loads(run.record)
+        req = json.loads(run.request)
         if kind == "multiple":
-            for doc in (req, rec):
-                doc["inputs"]["second"] = doc["inputs"][run.alias]
+            req["inputs"]["second"] = req["inputs"][run.alias]
         else:
-            req["selection"] = rec["selection"] = dict(kind=kind, publisher="pub", name="daily", revision="v1")
+            req["selection"] = dict(kind=kind, publisher="pub", name="daily", revision="v1")
             del req["inputs"][run.alias]["metadata_identity"], req["inputs"][run.alias]["snapshot_id"]
         intent = json.dumps(req).encode()
-        rec["intent_sha256"] = sha256(intent).hexdigest()
-        refused(lambda: store.select_once(replace(scope, request=intent),
-                                          lambda: (json.dumps(rec).encode(), digest, raw)))
+        refused(lambda: store.select_once(replace(scope, request=intent), unreachable))
     for changed in (replace(scope, region="different"), replace(scope, storage_endpoint="https://another.example")):
         refused(lambda: store.select_once(changed, lambda: (run.record, digest, raw)))
     outside = raw.replace(b"/orders/", b"/person/")

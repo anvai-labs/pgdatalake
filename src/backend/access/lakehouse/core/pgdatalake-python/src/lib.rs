@@ -328,24 +328,29 @@ impl Worker {
 }
 
 #[pyfunction]
-fn check_glue_candidate(
+#[pyo3(signature = (config, request, endpoint, region, candidate=None))]
+fn check_glue_selection(
     config: &str,
     request: &[u8],
-    record: &[u8],
     endpoint: &str,
     region: String,
-    digest: &[u8],
-    sidecar: &[u8],
+    candidate: Option<(&[u8], &[u8], &[u8])>,
 ) -> PyResult<()> {
     let host: Host = serde_json::from_str(config)
         .map_err(|_| PyValueError::new_err("invalid Glue enrollment"))?;
+    let table = host.s3_table(endpoint, region)?;
+    let request = RunRequest::decode(request).map_err(|e| PyValueError::new_err(e.to_string()))?;
+    let Some((record, digest, sidecar)) = candidate else {
+        return table
+            .check_single_request(&host.enrollment(), &request, &host.alias)
+            .map_err(|e| scan_error(&e));
+    };
     let run = RecordedRun {
-        request: &RunRequest::decode(request).map_err(|e| PyValueError::new_err(e.to_string()))?,
+        request: &request,
         record: &RunRecord::decode(record).map_err(|e| PyValueError::new_err(e.to_string()))?,
         run_id: &host.run_id,
         alias: &host.alias,
     };
-    let table = host.s3_table(endpoint, region)?;
     table
         .check_single_candidate(&host.enrollment(), run, &host.recover(digest, sidecar)?)
         .map_err(|e| scan_error(&e))
@@ -353,7 +358,7 @@ fn check_glue_candidate(
 
 #[pymodule(name = "_native")]
 fn native(module: &Bound<'_, PyModule>) -> PyResult<()> {
-    module.add_function(wrap_pyfunction!(check_glue_candidate, module)?)?;
+    module.add_function(wrap_pyfunction!(check_glue_selection, module)?)?;
     module.add_function(wrap_pyfunction!(validator_wire_limit, module)?)?;
     module.add_class::<ReaderCache>()?;
     module.add_class::<Worker>()

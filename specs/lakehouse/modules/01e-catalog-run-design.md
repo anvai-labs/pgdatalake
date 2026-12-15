@@ -88,12 +88,18 @@ trusted resolver + enrolled scope
 ```
 
 Provision once on a local locking filesystem. Only the coordinator
-may write. Resolve after a definitive miss outside the transaction.
+may write. Before a resolver call, decode the original request and
+check its selector, alias, catalog route and enrolled identity as in
+[01d](01d-run-input-foundation.md#rust-host-entry-points). Resolve after
+a definitive miss outside the transaction.
 Commit original request, record, bounded sidecar and receipt together.
 Cap request and record at 1 MiB each and wire evidence at the smaller
-of the independently enrolled limit and 16 MiB. Reject malformed or
-oversized rows without returning their payloads to Python. An unavailable
-database or uncertain commit stops dispatch. Retry by key on the same
+of the independently enrolled limit and 16 MiB. SQLite filters each
+field separately, replacing an oversized or wrongly typed blob with
+NULL. Other bounded fields can still reach Python. Reject an invalid
+row without resolving again. Check the receipt in Python and verify
+assignment and evidence semantics in Rust before returning a winner.
+An unavailable database or uncertain commit stops dispatch. Retry by key on the same
 authoritative database. A losing resolver must validate the stored winner.
 
 Bind a versioned SHA-256 receipt to exact request, record and evidence

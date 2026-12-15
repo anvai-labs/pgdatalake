@@ -306,6 +306,23 @@ pub struct RunEnrollment<'a> {
     pub table_uuid: uuid::Uuid,
 }
 
+impl RunEnrollment<'_> {
+    pub(super) fn check(&self, input: &RunInput) -> Result<(), VisibleReadError> {
+        if input.authority != self.authority
+            || input.profile != self.profile
+            || input.binding_id != self.binding_id
+            || input.generation != self.generation
+            || input.reference != self.reference
+            || input.table_uuid != self.table_uuid
+        {
+            return Err(VisibleReadError::BindingChanged(
+                "record differs from host enrollment".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
 impl<'a> RecordedRun<'a> {
     pub(super) fn assigned(
         self,
@@ -319,17 +336,7 @@ impl<'a> RecordedRun<'a> {
             .inputs()
             .get(self.alias)
             .ok_or_else(|| VisibleReadError::BindingChanged("unassigned input alias".into()))?;
-        if input.authority != enrollment.authority
-            || input.profile != enrollment.profile
-            || input.binding_id != enrollment.binding_id
-            || input.generation != enrollment.generation
-            || input.reference != enrollment.reference
-            || input.table_uuid != enrollment.table_uuid
-        {
-            return Err(VisibleReadError::BindingChanged(
-                "record differs from host enrollment".into(),
-            ));
-        }
+        enrollment.check(input)?;
         Ok(input)
     }
 }

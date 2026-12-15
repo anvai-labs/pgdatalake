@@ -83,9 +83,9 @@ six values as above. This is functional evidence only.
 | Input or artifact | SHA-256 |
 |---|---|
 | Input vector | `6e922603bdfd9f3a759daab3d0fd4d89d2895734c9da763004dcefbd02b15fac` |
-| Loaded dev native module | `8d95aa5d7c4787822f775d4ed5a9aef8414665df1c23182febb92f4c210f2d6d` |
-| run_store.py | `9c93d9902ca3b481fefc3c5507c8bd00de46905afd4ff931a38b112e2bf1037d` |
-| validator_restart.py | `7f0437d03a469be57c1c05ada1645dc37b560ac778add1e166dcb41d997b518a` |
+| Loaded dev native module | `a30024c214c0c7c89b5b70c156de3cc691755d4b0fc556274b0ddb5100715ba8` |
+| run_store.py | `bc458e714675a79a21a02fa1b4c7af7af34ebfd131c3daabce7fce0b3f746f9d` |
+| validator_restart.py | `edf9e679bb035d23bfef706bef856d89988a0aa1efd182f6cde12cfded9812bf` |
 | glue-emulator-read-check.py | `b0de36df36693e5725966d204d2294b9cf000df8345300d4b56f804d0cfda32c` |
 
 * Two threads on separate SQLite connections both observed a missing
@@ -98,8 +98,10 @@ six values as above. This is functional evidence only.
   resolver call. Workers took the original intent and pin through stdin,
   opened the database read-only and repeated the existing Glue and
   conditional S3 checks. Malformed candidates left the table empty.
-* Six independent mutations of the installed adapter each failed the
-  emulator fixture. Ignoring the external pin admitted the alternate
+* Seven independent mutations of the installed adapter each failed the
+  emulator fixture. Skipping request validation invoked the resolver on
+  malformed JSON, reproducing the failure before the intake fix.
+  Ignoring the external pin admitted the alternate
   store. Dropping principal binding admitted a changed scope. Overwriting
   the winner split the receipts. Skipping preflight left an invalid
   winner. Skipping recovery validation accepted corrupted evidence.

@@ -69,13 +69,16 @@ class GlueRunScope:
         canonical = json.dumps(fields, separators=(",", ":"), sort_keys=True, allow_nan=False)
         return sha256(b"pgdatalake/glue-run/v1\0" + canonical.encode("ascii")).digest()
 
-    def _check(self, record, digest, proof):
-        _bounded(proof, self.wire_limit)
+    def _preflight(self, candidate=None):
         config = dict(asdict(self.enrollment), run_id=self.run_id, alias=self.alias,
                       native_catalog=self.catalog, published_root=self.published_root,
                       max_batches=1, max_bytes=1)
-        _native.check_glue_candidate(json.dumps(config), self.request, record, self.storage_endpoint,
-                                     self.region, digest, proof)
+        _native.check_glue_selection(json.dumps(config), self.request, self.storage_endpoint,
+                                     self.region, candidate)
+
+    def _check(self, record, digest, proof):
+        _bounded(proof, self.wire_limit)
+        self._preflight((record, digest, proof))
 
 
 class SQLiteGlueRuns:
@@ -127,6 +130,7 @@ class SQLiteGlueRuns:
         existing = self._read(scope)
         if existing is not None:
             return existing[0]
+        scope._preflight()
         record, digest, proof = resolve()
         receipt = scope._receipt(record, digest)
         scope._check(record, digest, proof)
