@@ -13,6 +13,7 @@ fdw_analyze.c
 agg_pullup.c
 cte_pivot.c
 cte_pred_pushdown.c
+grouped_membership.c
 planner_rewrites.c
 count_exists.c
 reader_quals.c

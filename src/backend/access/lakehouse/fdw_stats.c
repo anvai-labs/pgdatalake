@@ -44,6 +44,7 @@
  */
 #include "postgres.h"
 
+#include <float.h>
 #include <math.h>
 
 #include "access/htup_details.h"
@@ -1139,35 +1140,19 @@ stats_checked_as_caller(RelOptInfo *rel)
 		(!OidIsValid(rel->userid) || rel->userid == GetUserId());
 }
 
-static bool
-lakehouse_stats_hook(PlannerInfo *root, RangeTblEntry *rte, AttrNumber attnum,
-					 VariableStatData *vardata)
+/* Borrow the same immutable per-cycle tuple for early and core costing. */
+static HeapTuple
+stats_dynamic_attr(RangeTblEntry *rte, AttrNumber attnum)
 {
 	LakehouseRelStats *entry;
 	LakehouseAttrStats *astat;
 	Relation	rel;
 	Form_pg_attribute attr;
-	Index		rti;
-
-	/*
-	 * The hook also runs for whole-row references (attnum 0), system columns,
-	 * CTE and subquery outputs, and sampled or security-barriered relations:
-	 * none of them is a column of ours. A relation checked as someone else (a
-	 * view's owner) is left to the recorded path, as the row count is.
-	 */
-	if (!lakehouse_stats_dynamic() ||
-		rte->rtekind != RTE_RELATION ||
-		rte->relkind != RELKIND_FOREIGN_TABLE ||
-		rte->inh || attnum <= 0 ||
-		rte->securityQuals != NIL || rte->tablesample != NULL ||
-		!stats_relation_ours(rte->relid) ||
-		!stats_checked_as_caller(vardata->rel))
-		goto decline;
 
 	entry = lakehouse_stats_get(rte->relid, stats_rte_selector(rte));
 	if (entry == NULL || !entry->available || attnum > entry->natts ||
 		!entry->attrs[attnum - 1].matched)
-		goto decline;
+		return NULL;
 	astat = &entry->attrs[attnum - 1];
 
 	rel = table_open(rte->relid, NoLock);
@@ -1175,7 +1160,7 @@ lakehouse_stats_hook(PlannerInfo *root, RangeTblEntry *rte, AttrNumber attnum,
 	if (attr->attisdropped)
 	{
 		table_close(rel, NoLock);
-		goto decline;
+		return NULL;
 	}
 
 	if (!astat->tuple_built)
@@ -1201,7 +1186,140 @@ lakehouse_stats_hook(PlannerInfo *root, RangeTblEntry *rte, AttrNumber attnum,
 	}
 	table_close(rel, NoLock);
 
-	if (!astat->tuple_ok)
+	return astat->tuple_ok ? astat->tuple : NULL;
+}
+
+/*
+ * Probability that two independent non-NULL draws are equal. Each common
+ * value contributes the square of its frequency. Spread the remainder
+ * over the other values. Read frequencies only, never the actual values.
+ * Inconsistent sample and manifest estimates revert to uniform costing.
+ */
+static double
+stats_equal_fraction(HeapTuple tuple, double nonnull, double distinct)
+{
+	AttStatsSlot slot;
+	double		uniform = 1.0 / distinct;
+	double		mass = 0;
+	double		equal = 0;
+	double		remaining;
+
+	if (!get_attstatsslot(&slot, tuple, STATISTIC_KIND_MCV, InvalidOid,
+						  ATTSTATSSLOT_NUMBERS))
+		return uniform;
+
+	remaining = distinct - slot.nnumbers;
+	for (int i = 0; i < slot.nnumbers; i++)
+	{
+		double		freq = slot.numbers[i] / nonnull;
+
+		if (!isfinite(freq) || freq < 0 || freq > 1)
+		{
+			free_attstatsslot(&slot);
+			return uniform;
+		}
+		mass += freq;
+		equal += freq * freq;
+	}
+	free_attstatsslot(&slot);
+	if (remaining < 0 || mass > 1 + FLT_EPSILON ||
+		(remaining == 0 && mass < 1 - FLT_EPSILON))
+		return uniform;
+	if (remaining > 0 && mass < 1)
+		equal += (1 - mass) * (1 - mass) / Max(1.0, remaining);
+
+	return Min(1.0, Max(uniform, equal));
+}
+
+/*
+ * Pre-path rewrite estimates. Call only for a proven direct access
+ * as the caller. Require table SELECT even for scalar summaries. In dynamic
+ * mode use the same planning-cycle memo as GetForeignRelSize, including
+ * negative entries. Never substitute the planner's default distinct count.
+ */
+bool
+lakehouse_column_estimate(RangeTblEntry *rte, AttrNumber attnum,
+						  LakehouseColumnEstimate *out)
+{
+	HeapTuple	tuple = NULL;
+	Form_pg_statistic stat;
+	bool		release = false;
+	double		rows = -1;
+	double		nd;
+	double		nonnull;
+
+	if (attnum <= 0 || rte->securityQuals || rte->tablesample ||
+		pg_class_aclcheck(rte->relid, GetUserId(), ACL_SELECT) != ACLCHECK_OK)
+		return false;
+
+	if (lakehouse_stats_dynamic())
+	{
+		int64		n;
+
+		if (!lakehouse_stats_rel_rows(rte->relid, stats_rte_selector(rte), &n))
+			return false;
+		rows = n;
+		tuple = stats_dynamic_attr(rte, attnum);
+	}
+	else
+	{
+		Relation	rel = table_open(rte->relid, NoLock);
+
+		rows = rel->rd_rel->reltuples;
+		table_close(rel, NoLock);
+	}
+	if (!isfinite(rows) || rows < 2)
+		return false;
+	if (!HeapTupleIsValid(tuple))
+	{
+		tuple = SearchSysCache3(STATRELATTINH, ObjectIdGetDatum(rte->relid),
+								Int16GetDatum(attnum), BoolGetDatum(false));
+		if (!HeapTupleIsValid(tuple))
+			return false;
+		release = true;
+	}
+	stat = (Form_pg_statistic) GETSTRUCT(tuple);
+	nd = stat->stadistinct;
+	nonnull = 1.0 - stat->stanullfrac;
+	if (nd < 0)
+		nd *= -rows;
+	out->rows = rows;
+	out->nonnull = nonnull;
+	out->distinct = Min(nd, rows * nonnull);
+	if (isfinite(nd) && isfinite(nonnull) && nonnull > 0 && nonnull <= 1 &&
+		out->distinct >= 1)
+		out->equal_fraction = stats_equal_fraction(tuple, nonnull, out->distinct);
+	else
+		out->equal_fraction = 0;
+	if (release)
+		ReleaseSysCache(tuple);
+	return out->equal_fraction > 0;
+}
+
+static bool
+lakehouse_stats_hook(PlannerInfo *root, RangeTblEntry *rte, AttrNumber attnum,
+					 VariableStatData *vardata)
+{
+	HeapTuple	tuple;
+	Index		rti;
+
+	/*
+	 * The hook also runs for whole-row references (attnum 0), system columns,
+	 * CTE and subquery outputs, and sampled or security-barriered relations:
+	 * none of them is a column of ours. A relation checked as someone else (a
+	 * view's owner) is left to the recorded path, as the row count is.
+	 */
+	if (!lakehouse_stats_dynamic() ||
+		rte->rtekind != RTE_RELATION ||
+		rte->relkind != RELKIND_FOREIGN_TABLE ||
+		rte->inh || attnum <= 0 ||
+		rte->securityQuals != NIL || rte->tablesample != NULL ||
+		!stats_relation_ours(rte->relid) ||
+		!stats_checked_as_caller(vardata->rel))
+		goto decline;
+
+	tuple = stats_dynamic_attr(rte, attnum);
+	if (tuple == NULL)
 		goto decline;
 
 	/*
@@ -1209,7 +1327,7 @@ lakehouse_stats_hook(PlannerInfo *root, RangeTblEntry *rte, AttrNumber attnum,
 	 * the original, and the cycle's template serves every caller of the
 	 * attribute.
 	 */
-	vardata->statsTuple = heap_copytuple(astat->tuple);
+	vardata->statsTuple = heap_copytuple(tuple);
 	vardata->freefunc = heap_freetuple;
 
 	/*

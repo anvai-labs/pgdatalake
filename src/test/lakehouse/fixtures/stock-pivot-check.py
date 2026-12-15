@@ -18,15 +18,15 @@ parity = import_module("cte-pivot-parity")
 pivot = import_module("cte-pivot-check")
 origins = import_module("managed-v3-delete-guard").origins
 TABLES = ("customer", "date_dim", "store_sales", "catalog_sales", "web_sales")
-TYPES = {"INTEGER": "int", "BIGINT": "long", "DOUBLE": "double", "VARCHAR": "string",
+TYPES = {"DATE": "date", "INTEGER": "int", "BIGINT": "long", "DOUBLE": "double", "VARCHAR": "string",
          "DECIMAL(7,2)": "decimal(7, 2)"}
 LOAD = "\\pset null '<NULL>'\nLOAD 'anvai_lake_fdw'; SET lakehouse.stats_source = recorded; "
 
 
-def iceberg(db, oracle, root):
+def iceberg(db, oracle, root, tables=TABLES, bounds=None):
     objects = {"/v1/config?warehouse=smoke": b'{"defaults": {}, "overrides": {"prefix": "local"}}'}
     foreign = []
-    for table in TABLES:
+    for table in tables:
         result = oracle.execute(f"SELECT * FROM {table}")
         columns = [(col[0], str(col[1])) for col in result.description]
         fields = [{"id": i, "name": name, "type": TYPES[typ], "required": False}
@@ -42,6 +42,8 @@ def iceberg(db, oracle, root):
                                   "data_sequence_number": 2}],
             "equality_deletes": [],
         }
+        if bounds and table in bounds:
+            vector["data_files"][0]["bounds"] = bounds[table]
         location = f"s3://warehouse/{db}/{table}"
         metadata = materialize(vector, root / table, location)
         objects[f"/v1/local/namespaces/{db}/tables/{table}"] = json.dumps({

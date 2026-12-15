@@ -33,6 +33,19 @@ per schema field for each eligible serial scan. These writes generate WAL
 and can increase commit latency. No automatic cleanup runs for scan rows.
 [Check build support, sample scans and manage retention](../../../../scripts/perf/capture-policy.md).
 
+## Test the grouped membership planner rule
+
+The rule defaults to **off**. On stock PG19, an administrator must
+[preload the module or run `LOAD 'anvai_lake_fdw'` in the session](stock/README.md#opt-in-cte-pivot)
+before planning the first statement. A setting alone cannot install the hook.
+On either host, compare a fresh plan with `SET LOCAL lakehouse.grouped_membership = auto` inside a transaction.
+Look for a grouped CTE with `count(DISTINCT …) > 1` in place of a pair-producing
+self-join. `client_min_messages = debug1` shows the cost comparison. Use
+`force` only to measure a legal alternative. Neither collector is required.
+Refresh recorded statistics after changing a snapshot pin. Skew or correlated
+values can make the estimate inaccurate.
+[Eligibility, estimates and limitations](../../../../specs/lakehouse/19-query-shape-taxonomy-and-cost-model.md#entry-4-positive-membership-in-a-self-join)
+
 ## Source map
 
 ### C side (this directory)
@@ -49,7 +62,8 @@ and can increase commit latency. No automatic cleanup runs for scan rows.
 | `managed_lookup.c` | Publication lookup/reconciliation after a lost catalog reply |
 | `agg_pullup.c`, `count_exists.c`, `reader_quals.c` | Correlated aggregate matching and application for both PostgreSQL builds. |
 | `cte_pivot.c` | Shared admission checks and query transformation for grouped CTE self-joins. |
-| `planner_rewrites.c` | Pivot settings and scope, stock planner registration, hook chaining and prepared plan dependencies. |
+| `grouped_membership.c` | Prove key-only membership, estimate paired and grouped work and emit a grouped producer. |
+| `planner_rewrites.c` | CTE settings, cost comparison and scope, stock planner registration, hook chaining and prepared plan dependencies. |
 | `managed_count.c` | Managed COUNT and fork-specific planner hooks. Eligible bound counts use the managed cut and otherwise fall back to the ordinary scan. |
 | `publisher.c` | The staged publication worker entry points (claims → provider append → ledger transition) |
 | `lakehouse_sql.c` | SQL-callable C functions that are not tied to scans |

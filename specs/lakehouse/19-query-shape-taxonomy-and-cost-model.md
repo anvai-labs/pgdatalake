@@ -653,6 +653,75 @@ nodes from JSON EXPLAIN with the hook enabled and disabled. It checks the
 exact result in both modes. Join selection remains cost-based at this
 fixture size. [Fixture](../../src/test/lakehouse/fixtures/cte-stats-check.py)
 
+### Entry 4. Positive membership in a self-join
+
+**Experimental, off by default on both hosts.** A self-join on a repeated
+key can expand a scan into millions of pairs that every consumer reduces
+back to a set of keys. In the SF10 q99 observation, 7.2 million inputs
+produced 74.79 million pairs for 600,000 qualifying keys. The matcher
+uses the query tree. No relation names, query IDs, benchmark constants
+or telemetry tables participate in the decision.
+
+**Proof.** For a non-NULL integer key, a pair with strict equality on
+the key and strict inequality on an integer value exists exactly when
+the group has at least two distinct non-NULL values. A NULL key never
+matches. Preserve one copy of each qualifying key using
+`WHERE k IS NOT NULL GROUP BY k HAVING count(DISTINCT v) > 1`.
+A positive `IN` in a top-level conjunction observes only whether a match
+exists, including when the subquery first intersects the keys with
+another input by equality. No consumer observes the original payload or
+multiplicity. The outer rows retain their original multiplicities.
+Preserve both permission records, replace unused payloads by typed NULLs
+and leave all consumer predicates intact.
+
+**Admission.** Require one nonrecursive CTE with default materialization,
+at least two references and exactly two aliases of the same pinned
+lakehouse foreign table. Its only predicates are `a.k = b.k` and
+`a.v <> b.v` in either order or direction. The output starts with the
+key and can include the compared values. The key and value independently
+support int4 or int8. Every reference must be accounted for by a direct
+positive membership test or the equality intersection above. Require
+flat pinned foreign inputs throughout, supported local comparisons and
+a single aggregate result row using count(*), count of distinct keys
+or numeric sums of columns. A bare count wrapper is transparent.
+Decline volatile expressions, payload readers, negative membership,
+explicit materialization directives, security barriers, row security,
+virtual columns, inherited children, sampling, time travel overrides
+and unpinned sources. Check execution privileges before costing or
+rewriting. Track role and function grant dependencies on prepared plans.
+
+**Selection.** The shared planner hook applies legal alternatives before
+calling the next planner once. In `auto`, use the current planning cycle's
+statistics provider, or the local catalog in recorded mode. Both require
+table-level SELECT for early costing. Column-only grants keep the original
+plan and its ordinary permission checks. Missing row or distinct counts
+also keep the original. For each
+column, estimate the probability that two non-NULL draws agree by
+summing squared most-common-value
+frequencies conditional on non-NULL and distributing the residual mass
+uniformly. Use reciprocal distinct count when frequencies are absent or
+inconsistent. With N non-NULL keys, D distinct keys, key and value
+agreement probabilities K and V and non-NULL value fraction p, estimate
+N² × K comparisons and (N² × K − N) × p² × (1 − V) surviving pairs.
+A constant discriminator declines. Charge the grouped
+producer for sorting N projected rows and processing up to D output
+groups. Compare CPU, shared materialization and one traversal per
+consumer in PostgreSQL cost units using `cost_sort`, `cost_material`,
+tuple widths, `work_mem` and the server cost settings. Give no credit for
+the avoided second scan. A disabled sort, nonfinite cost or tie keeps
+the original. The comparison estimates incremental work. Residual skew,
+key/value dependence, stale recorded statistics, deletes and partial consumption can change the actual break-even point.
+
+**Execution and verification.** PostgreSQL plans the selected SQL tree.
+The existing scan, file tiles, delete handling, sort and aggregate paths
+supply the physical work. This decision needs no new scheduler, reader
+kernel, background collection or extension SQL upgrade. Keep the feature
+opt-in pending broader workload and concurrency tests. The
+[shared fixture](../../src/test/lakehouse/fixtures/grouped-membership-check.py)
+checks both hosts, mixed widths, NULLs, duplicates, deletes, role changes,
+request counts, absent statistics, a hot key and plan reversals. Future producers
+can reuse the same work comparison only after their own proof.
+
 ## 6. The cost-model ladder
 
 ### 6.1 L0 — deterministic rules (now)
