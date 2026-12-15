@@ -284,6 +284,10 @@ SF10 qualification remains open.
 
 ## Published reader and current dependency order
 
+2026-12-14 · [01k local pressure controls](modules/08h-published-join-controls.md#compaction-under-a-shared-budget--2026-12-14)
+compare independent buffer limits with a shared engine across the same
+Parquet rewrites. The ordinary join remains the reference for unique keys.
+
 The [source recovery release](retro/v0.1.0-reader.1.md) is tagged on `lakehouse-dev`
 at `163090b98b1b`. #119 banked the bounded reader and growth-mode page-header
 lifetime fix. Its linked release record distinguishes the Rust suite, stock/fork

@@ -1,5 +1,6 @@
 """Local relational controls on a private, explicitly pinned Parquet fixture."""
 import argparse
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, ExitStack
 from dataclasses import dataclass, replace
@@ -181,26 +182,56 @@ class Lane:
         return answer, scanned, builds, sum(n for _, n in self.tables.values())
 
 
-def replay(cases, strategy, mode):
+def connections(stack, mode, shared, scratch_mib):
+    """One private session per lane. Each independent engine owns one quota."""
+    count = 2 if mode in ("alternate", "weighted") else 1
+    engines = 1 if shared else count
+    if mode not in MODES or (shared and count != 2) or scratch_mib not in (0, 256):
+        raise ValueError("invalid engine configuration")
+
+    def open_engine():
+        config = {"threads": 2 if shared or mode == "engine" else 1,
+                  "memory_limit": f"{128 // engines}MiB",
+                  "max_temp_directory_size": f"{scratch_mib // engines}MiB"}
+        config["temp_directory"] = stack.enter_context(TemporaryDirectory())
+        return stack.enter_context(duckdb.connect(config=config))
+
+    if shared:
+        owner = open_engine()
+        return [stack.enter_context(owner.cursor()) for _ in range(count)]
+    return [open_engine() for _ in range(count)]
+
+
+class CapacityFailure(Exception):
+    """The phase that failed before this cycle could produce a complete answer."""
+
+
+def replay(cases, strategy, mode, *, shared=False, scratch_mib=0):
     if strategy not in STRATEGIES:
         raise ValueError(strategy)
-    count = 2 if mode in ("alternate", "weighted") else 1
     results = []
     with ExitStack() as stack:
-        config = {"threads": 2 if mode == "engine" else 1,
-                  "memory_limit": f"{128 // count}MiB", "max_temp_directory_size": "0B"}
-        lanes = [Lane(stack.enter_context(duckdb.connect(config=config)), strategy) for _ in range(count)]
+        lanes = [Lane(db, strategy) for db in connections(stack, mode, shared, scratch_mib)]
+        count = len(lanes)
         pool = stack.enter_context(ThreadPoolExecutor(count)) if count > 1 else None
         for case in cases:
             cpu = process_time_ns()
             start = perf_counter_ns()
             parts = assign(case.files, mode)
-            if pool:
-                futures = [pool.submit(lane.run, part, case.keys, case.policy)
-                           for lane, part in zip(lanes, parts, strict=True)]
-                partials = [job.result() for job in futures]
-            else:
-                partials = [lanes[0].run(parts[0], case.keys, case.policy)]
+            try:
+                if pool:
+                    futures = [pool.submit(lane.run, part, case.keys, case.policy)
+                               for lane, part in zip(lanes, parts, strict=True)]
+                    # A sibling's unexpected error must not disappear behind a refusal.
+                    for job in futures:
+                        error = job.exception()
+                        if error is not None and not isinstance(error, duckdb.OutOfMemoryException):
+                            raise error
+                    partials = [job.result() for job in futures]
+                else:
+                    partials = [lanes[0].run(parts[0], case.keys, case.policy)]
+            except duckdb.OutOfMemoryException as exc:
+                raise CapacityFailure(case.phase) from exc
             answers, scans, builds, retained = zip(*partials)
             n, valid, total = zip(*answers)
             answer = sum(n), sum(valid), sum(v or 0 for v in total) if sum(valid) else None
@@ -219,11 +250,12 @@ def percentiles(samples):
     return [round(ordered[ceil(len(samples) * p / 100) - 1] / 1e6, 3) for p in (50, 95, 99)]
 
 
-def measure(root, scale, rounds):
+def measure(root, scale, rounds, *, pressure=False):
     """Keep the input sequence fixed, randomize strategy order within each round."""
     rng = random.Random(20261212)
     samples, inventory = [], {}
-    for shape in ("repeated", "hot", "unique"):
+    shapes = ("unique",) if pressure else ("repeated", "hot", "unique")
+    for shape in shapes:
         directory = root / shape
         directory.mkdir()
         cases = fixture(directory, shape, scale)
@@ -233,22 +265,40 @@ def measure(root, scale, rounds):
                  files=[dict(name=f.path.name, sha256=f.digest, rows=f.rows,
                              bytes=f.path.stat().st_size, deleted=f.deleted) for f in c.files])
             for c in cases]
-        arms = list(product(STRATEGIES, MODES))
+        if pressure:
+            arms = list(product(("ordinary", "maintained", "files"), ("alternate", "weighted"),
+                                (False, True), (0, 256)))
+        else:
+            arms = list(product(STRATEGIES, MODES, (False,), (0,)))
         for iteration in range(rounds):
             rng.shuffle(arms)
-            for strategy, mode in arms:
+            for strategy, mode, shared, scratch in arms:
+                sample = dict(shape=shape, strategy=strategy, mode=mode, iteration=iteration)
+                if pressure:
+                    sample.update(shared=shared, scratch_mib=scratch, failed_phase=None)
                 try:
-                    results = replay(cases, strategy, mode)
-                except duckdb.OutOfMemoryException:
+                    results = replay(cases, strategy, mode, shared=shared, scratch_mib=scratch)
+                except CapacityFailure as exc:
                     results = None
-                samples.append(dict(shape=shape, strategy=strategy, mode=mode,
-                                    iteration=iteration, results=results))
+                    if pressure:
+                        sample["failed_phase"] = str(exc)
+                samples.append(dict(sample, results=results))
         verify(cases)
     return dict(duckdb=duckdb.__version__, pyarrow=pa.__version__, sqlite=sqlite3.sqlite_version,
                 rounds=rounds, scale=scale, inventory=inventory, samples=samples)
 
 
 def report(receipt):
+    if "shared" in receipt["samples"][0]:
+        print("strategy mode shared scratch_MiB complete attempted failed_phases")
+        arms = {}
+        for sample in receipt["samples"]:
+            key = tuple(sample[k] for k in ("strategy", "mode", "shared", "scratch_mib"))
+            arms.setdefault(key, Counter())[sample["failed_phase"]] += 1
+        for key, counts in sorted(arms.items()):
+            attempted = sum(counts.values())
+            print(*key, counts.pop(None, 0), attempted, dict(counts))
+        return
     print("shape strategy mode complete attempted cycle_p50/p95/p99_ms cpu_p50_ms warm_p50_ms")
     for shape, strategy, mode in product(receipt["inventory"], STRATEGIES, MODES):
         rows = [s["results"] for s in receipt["samples"] if
@@ -268,11 +318,13 @@ if __name__ == "__main__":
     parser.add_argument("output", type=Path)
     parser.add_argument("--scale", type=int, default=2048)
     parser.add_argument("--rounds", type=int, default=15)
+    parser.add_argument("--pressure", action="store_true",
+                        help="compare fixed and shared budgets for initially unique keys")
     args = parser.parse_args()
     if not 1 <= args.scale <= 8192 or args.rounds < 1:
         parser.error("use scale 1..8192 and positive rounds")
     with TemporaryDirectory() as tmp:
-        receipt = measure(Path(tmp), args.scale, args.rounds)
+        receipt = measure(Path(tmp), args.scale, args.rounds, pressure=args.pressure)
     with args.output.open("x") as output:
         json.dump(receipt, output)
     report(receipt)

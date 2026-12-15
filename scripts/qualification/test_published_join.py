@@ -1,9 +1,11 @@
 """Local 01k relational controls. Run with the pinned optional dependencies."""
+from contextlib import ExitStack
 from dataclasses import replace
 from importlib.util import find_spec
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
+from unittest.mock import patch
 
 if find_spec("duckdb") and find_spec("pyarrow"):
     import published_join as probe
@@ -62,6 +64,61 @@ class PublishedJoin(unittest.TestCase):
         cases[0].files[0].path.write_bytes(b"changed")
         with self.assertRaisesRegex(ValueError, "drift"):
             probe.verify(cases)
+
+    def test_pressure_owners_and_scratch(self):
+        def settings(conn):
+            return conn.execute(
+                "SELECT current_setting('threads'), current_setting('memory_limit'),"
+                "current_setting('max_temp_directory_size'), current_setting('temp_directory')"
+            ).fetchone()
+
+        for shared in (False, True):
+            for scratch in (0, 256):
+                with self.subTest(shared=shared, scratch=scratch), ExitStack() as stack:
+                    a, b = probe.connections(stack, "weighted", shared, scratch)
+                    limits = (2, "128.0 MiB") if shared else (1, "64.0 MiB")
+                    disk = ("256.0 MiB" if shared else "128.0 MiB") if scratch else "0 bytes"
+                    self.assertEqual(settings(a)[:3], (*limits, disk))
+                    self.assertEqual(settings(b)[:3], (*limits, disk))
+                    self.assertEqual(settings(a)[3] == settings(b)[3], shared)
+                    a.execute("SET memory_limit='63MiB'")
+                    self.assertEqual(settings(b)[1] == "63.0 MiB", shared)
+                    for db in (a, b):
+                        db.execute("CREATE TEMP TABLE private_state(x int)")
+
+    def test_pressure_matrix_and_failed_phase(self):
+        receipt = probe.measure(self.root, 2, 1, pressure=True)
+        samples = receipt["samples"]
+        self.assertEqual(len(samples), 24)
+        self.assertEqual(len({(s["strategy"], s["mode"], s["shared"], s["scratch_mib"])
+                              for s in samples}), 24)
+        for sample in samples:
+            self.assertEqual(len(sample["results"]), 7)
+            self.assertIsNone(sample["failed_phase"])
+
+        run = probe.Lane.run
+
+        def reject_compaction(lane, files, *args):
+            if files and files[0].path.stem == "compact":
+                raise probe.duckdb.OutOfMemoryException("pressure")
+            return run(lane, files, *args)
+
+        (self.root / "retry").mkdir()
+        with patch.object(probe.Lane, "run", reject_compaction):
+            result = probe.measure(self.root / "retry", 2, 1, pressure=True)
+        self.assertTrue(all(s["results"] is None and s["failed_phase"] == "compact"
+                            for s in result["samples"]))
+
+    def test_capacity_refusal_cannot_hide_invalid_sibling(self):
+        case = probe.fixture(self.root, "unique", 2)[0]
+
+        def fail(_lane, files, *_args):
+            if files[0] == case.files[0]:
+                raise probe.duckdb.OutOfMemoryException("pressure")
+            raise ValueError("bad sibling")
+
+        with patch.object(probe.Lane, "run", fail), self.assertRaisesRegex(ValueError, "bad sibling"):
+            probe.replay([case], "files", "alternate", shared=True)
 
     def test_wrong_answer_aborts(self):
         case = probe.fixture(self.root, "repeated", 2)[0]

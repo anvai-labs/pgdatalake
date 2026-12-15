@@ -1,0 +1,25 @@
+strategy mode shared scratch_MiB complete attempted failed_phases
+files alternate False 0 0 10 {'compact': 10}
+files alternate False 256 0 10 {'compact': 10}
+files alternate True 0 10 10 {}
+files alternate True 256 10 10 {}
+files weighted False 0 0 10 {'compact': 10}
+files weighted False 256 0 10 {'compact': 10}
+files weighted True 0 10 10 {}
+files weighted True 256 10 10 {}
+maintained alternate False 0 0 10 {'cold': 10}
+maintained alternate False 256 0 10 {'cold': 10}
+maintained alternate True 0 9 10 {'cold': 1}
+maintained alternate True 256 10 10 {}
+maintained weighted False 0 0 10 {'cold': 10}
+maintained weighted False 256 0 10 {'cold': 10}
+maintained weighted True 0 10 10 {}
+maintained weighted True 256 10 10 {}
+ordinary alternate False 0 10 10 {}
+ordinary alternate False 256 10 10 {}
+ordinary alternate True 0 10 10 {}
+ordinary alternate True 256 10 10 {}
+ordinary weighted False 0 10 10 {}
+ordinary weighted False 256 10 10 {}
+ordinary weighted True 0 10 10 {}
+ordinary weighted True 256 10 10 {}

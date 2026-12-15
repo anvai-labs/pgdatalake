@@ -156,6 +156,13 @@ proof of split ownership and physical delete positions.
 
 ## Decision gates
 
+**2026-12-14 · Memory control.** Repeat the [compaction pressure
+test](08h-published-join-controls.md#compaction-under-a-shared-budget--2026-12-14)
+before choosing a file-summary route. Compare against an ordinary join
+and a shared engine budget. A file can become indivisible after a rewrite.
+Changing assignment weights alone cannot recover an idle lane’s reservation.
+Keep direct execution available when grouped state approaches input cardinality.
+
 See the [local SQL controls](08h-published-join-controls.md) for a first
 comparison on skewed Parquet and the remaining evidence gaps.
 
