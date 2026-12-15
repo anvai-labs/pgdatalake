@@ -91,7 +91,7 @@ def main():
             def check_plan(query, expect_subplan, settings=""):
                 plan = sql(name, settings + "EXPLAIN (COSTS OFF) " + query)
                 if expect_subplan:
-                    assert "SubPlan" in plan, plan
+                    assert "SubPlan" in plan, (query, plan)
                 else:
                     assert "SubPlan" not in plan, plan
                     assert "agg_pullup" in plan, plan
@@ -135,11 +135,21 @@ def main():
             # the rewrite must reach the inner query there too.
             for wrapper, want in ((f"SELECT count(*) FROM ({q1_shape}) q", "1"),
                                   (f"SELECT max(t) FROM ({q1_shape}) q", "20.00"),
-                                  (f"SELECT count(*) FROM (SELECT * FROM ({q1_shape}) w ORDER BY id) q", "1")):
+                                  (f"SELECT count(*) FROM (SELECT * FROM ({q1_shape}) w ORDER BY id) q", "1"),
+                                  (f"SELECT count(*) FROM (SELECT * FROM (SELECT * FROM ({q1_shape}) a) b) c", "1")):
                 assert sql(name, wrapper).splitlines() == [want], wrapper
                 check_plan(wrapper, expect_subplan=False)
                 check_plan(wrapper, expect_subplan=True,
                            settings="SET lakehouse.agg_pullup=off; ")
+            # Volatility is a property of the whole statement: a volatile
+            # expression in the wrapper itself (target list, a nested
+            # wrapper's target list, HAVING) keeps the SubPlan inside.
+            for wrapper in (f"SELECT random(), id FROM ({q1_shape}) s",
+                            f"SELECT count(*) FROM (SELECT random(), id FROM ({q1_shape}) s) w",
+                            f"SELECT count(*) FROM ({q1_shape}) s HAVING random() > 0.1"):
+                check_plan(wrapper, expect_subplan=True, settings="SET lakehouse.agg_pullup=on; ")
+            check_plan(f"SELECT count(*) FROM ({q1_shape}) s WHERE t > 0", expect_subplan=True,
+                       settings="SET lakehouse.agg_pullup=on; ")
 
             # multi-conjunct equality: rewritten, empty oracle
             q1_multi = """

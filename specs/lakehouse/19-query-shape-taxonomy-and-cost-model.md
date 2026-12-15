@@ -543,7 +543,11 @@ The planner hook sees the top-level query only. A wrapper that adds nothing
 of its own (`SELECT count(*) FROM (<query>) q`, the shape every harness and
 report uses) plans the inner query by itself, so the rewrite descends
 through such wrappers: one subquery in the `FROM`, no conditions of its
-own, as deep as they nest. Without this, on SF10 `smoke10`,
+own, as deep as they nest. Volatility is checked once over the whole
+statement before any wrapper is entered, so a volatile expression in the
+wrapper itself (its target list, a nested wrapper's target list, its
+`HAVING`) keeps every SubPlan the statement holds. Without this, on SF10
+`smoke10`,
 `SELECT count(*) FROM (<q1>) q` kept the per-row SubPlan and did not finish
 in 200 s while plain q1 took 1.1 s: the CTE behind it is estimated at 13,866
 rows and holds 539,554 (PostgreSQL sizes a key-to-foreign-key join by the
