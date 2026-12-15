@@ -14,7 +14,8 @@ tables = ("web_sales", "web_returns", "date_dim", "customer_address", "web_site"
 data = """
 CREATE TABLE signals AS SELECT i::integer AS serial_id, (i % 32)::integer AS device,
     (i % 7)::bigint AS source_id, 1::bigint AS fixed_id,
-    (i % 512)::integer AS batch FROM range(4096) t(i);
+    (i % 512)::integer AS batch,
+    (CASE WHEN i < 400 THEN 0 ELSE i END)::integer AS hot_key FROM range(4096) t(i);
 CREATE TABLE web_sales(ws_order_number bigint,ws_warehouse_sk bigint,
   ws_ship_date_sk bigint,ws_ship_addr_sk bigint,ws_web_site_sk bigint,
   ws_ext_ship_cost numeric(7,2),ws_net_profit numeric(7,2));
@@ -90,7 +91,11 @@ def check(sql, endpoint, ddl, calls):
     assert baseline.count(("GET", "/v1/local/namespaces/membership/tables/signals")) == 1, baseline
     expect(membership("serial_id"), False, dynamic)
     expect(membership(value="fixed_id"), False, dynamic)
+    # One hot key dominates the join despite the high global distinct count.
+    expect(membership("hot_key"), False, dynamic)
     sql("ANALYZE remote.signals")
+    expect(membership("hot_key"), True, auto)
+    expect(membership("hot_key"), True, dynamic)
     expect(membership(), True, auto)
     expect(membership("serial_id"), False, auto)
     expect(membership(value="fixed_id"), False, auto)
@@ -98,6 +103,7 @@ def check(sql, endpoint, ddl, calls):
     expect(membership("batch"), True, auto)
     expect(membership("batch"), False, auto + "SET cpu_tuple_cost=0; ")
     for stmt, result in [(membership(), "3996"), (membership("serial_id"), "0"),
+                         (membership("hot_key"), "300"),
                          (membership(value="fixed_id"), "0")]:
         assert sql(settings + stmt) == sql(auto + stmt) == sql(on + stmt) == result
 
@@ -179,9 +185,9 @@ def main():
         db.execute(data)
         assert db.execute(query).fetchall() == [(2, 18, 18)]
         bounds = {name: [{"key": i, "value": bound.to_bytes(width, "little", signed=True)}
-                         for i, (bound, width) in enumerate(zip(values, [4, 4, 8, 8, 4]), 1)]
-                  for name, values in [("lower_bounds", [0, 0, 0, 1, 0]),
-                                       ("upper_bounds", [4095, 31, 6, 1, 511])]}
+                         for i, (bound, width) in enumerate(zip(values, [4, 4, 8, 8, 4, 4]), 1)]
+                  for name, values in [("lower_bounds", [0, 0, 0, 1, 0, 0]),
+                                       ("upper_bounds", [4095, 31, 6, 1, 511, 4095])]}
         objects, ddl = stock.iceberg("membership", db, Path(tmp), tables, {"signals": bounds})
         with stock.origins(objects) as (endpoint, calls), admission.cluster(
                 args.bindir, args.module, 4) as sql:

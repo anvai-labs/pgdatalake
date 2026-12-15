@@ -44,6 +44,7 @@
  */
 #include "postgres.h"
 
+#include <float.h>
 #include <math.h>
 
 #include "access/htup_details.h"
@@ -1189,6 +1190,48 @@ stats_dynamic_attr(RangeTblEntry *rte, AttrNumber attnum)
 }
 
 /*
+ * Probability that two independent non-NULL draws are equal. Each common
+ * value contributes the square of its frequency. Spread the remainder
+ * over the other values. Read frequencies only, never the actual values.
+ * Inconsistent sample and manifest estimates revert to uniform costing.
+ */
+static double
+stats_equal_fraction(HeapTuple tuple, double nonnull, double distinct)
+{
+	AttStatsSlot slot;
+	double		uniform = 1.0 / distinct;
+	double		mass = 0;
+	double		equal = 0;
+	double		remaining;
+
+	if (!get_attstatsslot(&slot, tuple, STATISTIC_KIND_MCV, InvalidOid,
+						  ATTSTATSSLOT_NUMBERS))
+		return uniform;
+
+	remaining = distinct - slot.nnumbers;
+	for (int i = 0; i < slot.nnumbers; i++)
+	{
+		double		freq = slot.numbers[i] / nonnull;
+
+		if (!isfinite(freq) || freq < 0 || freq > 1)
+		{
+			free_attstatsslot(&slot);
+			return uniform;
+		}
+		mass += freq;
+		equal += freq * freq;
+	}
+	free_attstatsslot(&slot);
+	if (remaining < 0 || mass > 1 + FLT_EPSILON ||
+		(remaining == 0 && mass < 1 - FLT_EPSILON))
+		return uniform;
+	if (remaining > 0 && mass < 1)
+		equal += (1 - mass) * (1 - mass) / Max(1.0, remaining);
+
+	return Min(1.0, Max(uniform, equal));
+}
+
+/*
  * Pre-path rewrite estimates. Call only for a proven direct access
  * as the caller. Require table SELECT even for scalar summaries. In dynamic
  * mode use the same planning-cycle memo as GetForeignRelSize, including
@@ -1238,16 +1281,19 @@ lakehouse_column_estimate(RangeTblEntry *rte, AttrNumber attnum,
 	stat = (Form_pg_statistic) GETSTRUCT(tuple);
 	nd = stat->stadistinct;
 	nonnull = 1.0 - stat->stanullfrac;
-	if (release)
-		ReleaseSysCache(tuple);
 	if (nd < 0)
 		nd *= -rows;
-	if (!isfinite(nd) || nd < 1 || !isfinite(nonnull) || nonnull <= 0 || nonnull > 1)
-		return false;
 	out->rows = rows;
 	out->nonnull = nonnull;
 	out->distinct = Min(nd, rows * nonnull);
-	return out->distinct >= 1;
+	if (isfinite(nd) && isfinite(nonnull) && nonnull > 0 && nonnull <= 1 &&
+		out->distinct >= 1)
+		out->equal_fraction = stats_equal_fraction(tuple, nonnull, out->distinct);
+	else
+		out->equal_fraction = 0;
+	if (release)
+		ReleaseSysCache(tuple);
+	return out->equal_fraction > 0;
 }
 
 static bool

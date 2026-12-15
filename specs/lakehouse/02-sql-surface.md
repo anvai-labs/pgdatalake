@@ -333,7 +333,10 @@ one side.
 **`lakehouse.grouped_membership`** (`PGC_USERSET`, default `off` on both
 hosts) controls an experimental rewrite of a repeated self-join CTE used
 only in positive integer key membership tests on pinned lakehouse foreign
-tables. Try `SET LOCAL lakehouse.grouped_membership = auto` in a transaction
+tables. On stock PG19, have an administrator
+[preload the module or run `LOAD 'anvai_lake_fdw'` in the session](../../src/backend/access/lakehouse/stock/README.md#opt-in-cte-pivot)
+before planning. Setting the variable alone cannot install the hook.
+Try `SET LOCAL lakehouse.grouped_membership = auto` in a transaction
 before planning. Automatic selection estimates the cost of emitting pairs
 versus grouping once. It needs table SELECT and usable row and distinct
 counts from the configured statistics source. `force` skips the cost

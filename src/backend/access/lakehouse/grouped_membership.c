@@ -298,8 +298,8 @@ integer_group(Oid type)
 }
 
 /*
- * Average bucket occupancy estimates comparisons. Exclude diagonal pairs,
- * then assume independent nulls and uniform values within each key. Charge
+ * Estimate same-key pairs, including the contribution of hot keys. Exclude
+ * diagonal pairs, then assume independent nulls and values per key. Charge
  * the alternative for sorting the projected input and at most one output
  * per key. No credit for the avoided second remote read.
  */
@@ -321,8 +321,8 @@ prefer_grouping(RangeTblEntry *rte, Var *key, Var *value, int width, int readers
 		return false;
 	}
 	n = k.rows * k.nonnull;
-	comparisons = n * (n / k.distinct);
-	pairs.output_rows = (comparisons - n) * v.nonnull * v.nonnull * (1 - 1 / v.distinct);
+	comparisons = Max(n, n * n * k.equal_fraction);
+	pairs.output_rows = (comparisons - n) * v.nonnull * v.nonnull * (1 - v.equal_fraction);
 	pairs.cpu = comparisons * cpu_operator_cost + pairs.output_rows * cpu_tuple_cost;
 	grouped.sort_rows = n;
 	grouped.sort_width = get_typlen(key->vartype) + get_typlen(value->vartype);

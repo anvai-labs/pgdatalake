@@ -693,17 +693,22 @@ rewriting. Track role and function grant dependencies on prepared plans.
 **Selection.** The shared planner hook applies legal alternatives before
 calling the next planner once. In `auto`, use the current planning cycle's
 statistics provider with table SELECT, or the local catalog in recorded
-mode. Missing row or distinct counts keep the original. For N rows with
-a non-NULL key, D key values, non-NULL value fraction p and V distinct
-values, estimate N²/D comparisons and (N²/D − N) × p² × (1 − 1/V)
-surviving pairs. A constant discriminator declines. Charge the grouped
+mode. Missing row or distinct counts keep the original. For each
+column, estimate the probability that two non-NULL draws agree by
+summing squared most-common-value
+frequencies conditional on non-NULL and distributing the residual mass
+uniformly. Use reciprocal distinct count when frequencies are absent or
+inconsistent. With N non-NULL keys, D distinct keys, key and value
+agreement probabilities K and V and non-NULL value fraction p, estimate
+N² × K comparisons and (N² × K − N) × p² × (1 − V) surviving pairs.
+A constant discriminator declines. Charge the grouped
 producer for sorting N projected rows and processing up to D output
 groups. Compare CPU, shared materialization and one traversal per
 consumer in PostgreSQL cost units using `cost_sort`, `cost_material`,
 tuple widths, `work_mem` and the server cost settings. Give no credit for
 the avoided second scan. A disabled sort, nonfinite cost or tie keeps
-the original. This comparison estimates incremental work. Skew, key/value dependence, stale recorded statistics,
-deletes and partial consumption can change the actual break-even point.
+the original. The comparison estimates incremental work. Residual skew,
+key/value dependence, stale recorded statistics, deletes and partial consumption can change the actual break-even point.
 
 **Execution and verification.** PostgreSQL plans the selected SQL tree.
 The existing scan, file tiles, delete handling, sort and aggregate paths
@@ -712,7 +717,7 @@ kernel, background collection or extension SQL upgrade. Keep the feature
 opt-in pending broader workload and concurrency tests. The
 [shared fixture](../../src/test/lakehouse/fixtures/grouped-membership-check.py)
 checks both hosts, mixed widths, NULLs, duplicates, deletes, role changes,
-request counts, absent statistics and plan reversals. Future producers
+request counts, absent statistics, a hot key and plan reversals. Future producers
 can reuse the same work comparison only after their own proof.
 
 ## 6. The cost-model ladder
