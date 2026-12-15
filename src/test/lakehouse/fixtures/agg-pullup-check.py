@@ -129,6 +129,17 @@ def main():
             """
             check_rows(q1_shape, [(2, 20.0)])
             check_plan(q1_shape, expect_subplan=False)
+            # A wrapper that adds nothing of its own plans the inner query
+            # by itself (TPC-DS SF10: `SELECT count(*) FROM (<q1>) q` ran
+            # unbounded on the per-row SubPlan while plain q1 took 1.1 s):
+            # the rewrite must reach the inner query there too.
+            for wrapper, want in ((f"SELECT count(*) FROM ({q1_shape}) q", "1"),
+                                  (f"SELECT max(t) FROM ({q1_shape}) q", "20.00"),
+                                  (f"SELECT count(*) FROM (SELECT * FROM ({q1_shape}) w ORDER BY id) q", "1")):
+                assert sql(name, wrapper).splitlines() == [want], wrapper
+                check_plan(wrapper, expect_subplan=False)
+                check_plan(wrapper, expect_subplan=True,
+                           settings="SET lakehouse.agg_pullup=off; ")
 
             # multi-conjunct equality: rewritten, empty oracle
             q1_multi = """

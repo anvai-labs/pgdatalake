@@ -1119,10 +1119,32 @@ lakehouse_agg_pullup(Query *parse)
 	if (!lakehouse_agg_pullup_enabled || IsInParallelMode())
 		return;
 	if (parse->commandType != CMD_SELECT || parse->rowMarks != NIL ||
-		parse->hasModifyingCTE || !parse->hasSubLinks || parse->jointree == NULL ||
+		parse->hasModifyingCTE || parse->jointree == NULL ||
 		parse->jointree->quals == NULL || parse->jointree->fromlist == NIL)
+	{
+		/*
+		 * A wrapper that adds nothing of its own (`SELECT count(*) FROM
+		 * (<query>) query`, the shape every harness and report uses) plans
+		 * the inner query on its own: the planner hook never sees it.  Take
+		 * the rewrite down through such wrappers, as deep as they nest.
+		 */
+		if (parse->commandType == CMD_SELECT && parse->rowMarks == NIL &&
+			!parse->hasModifyingCTE && parse->jointree != NULL &&
+			parse->jointree->quals == NULL &&
+			list_length(parse->jointree->fromlist) == 1 &&
+			IsA(linitial(parse->jointree->fromlist), RangeTblRef))
+		{
+			RangeTblEntry *rte = rt_fetch(linitial_node(RangeTblRef,
+														parse->jointree->fromlist)->rtindex,
+										  parse->rtable);
+
+			if (rte->rtekind == RTE_SUBQUERY && rte->subquery != NULL &&
+				IsA(rte->subquery, Query))
+				lakehouse_agg_pullup(rte->subquery);
+		}
 		return;
-	if (contain_volatile_functions((Node *) parse))
+	}
+	if (!parse->hasSubLinks || contain_volatile_functions((Node *) parse))
 		return;
 
 	/*
