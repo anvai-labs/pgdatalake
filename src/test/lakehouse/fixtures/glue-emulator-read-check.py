@@ -43,7 +43,8 @@ def clients(ready):
 def exercise(ready, directory):
     from botocore.exceptions import ClientError
     from botocore.stub import Stubber
-    from embedded_reader_fixture import VECTOR_PATH, exact_score_receipt, materialize, write_parquet
+    from embedded_reader_fixture import (VECTOR_PATH, check_recorded_coverage, exact_score_receipt,
+                                         materialize, write_parquet)
     from pgdatalake_embedded import Enrollment, ReaderCache, RecordedRun
     from pgdatalake_embedded.glue import GlueTable, scan_glue
     from validation_origin import revocable_origins
@@ -84,11 +85,11 @@ def exercise(ready, directory):
     options = dict(table=table, published_root=ROOT, storage_endpoint=endpoint, region=REGION,
                    access_key_id=key, secret_access_key=secret)
 
-    def read(permit, on_batch):
-        scan_glue(host, run, **options, authorize=permit, on_batch=on_batch)
+    def read(permit, on_batch, **kwargs):
+        return scan_glue(host, run, **options, authorize=permit, on_batch=on_batch, **kwargs)
 
     batches = []
-    read(lambda: 1, batches.append)
+    assert read(lambda: 1, batches.append) is None
     receipt = exact_score_receipt(run, batches)
 
     options["reader_cache"] = ReaderCache(memory_bytes=1 << 20)
@@ -101,6 +102,8 @@ def exercise(ready, directory):
     assert exact_score_receipt(run, bulk) == receipt
     release_checks(s3, REGION)
     cases = ["exact_rows", "reopened_with_cache", "signed_release_selection"]
+    check_recorded_coverage(read, 1, receipt["rows"])
+    cases.append("completed_coverage")
     from pgdatalake_embedded import ReaderAdmission, ReadCancellation
     from unittest import TestCase
     raises = TestCase().assertRaisesRegex
@@ -116,7 +119,7 @@ def exercise(ready, directory):
 
     with raises(RuntimeError, "interrupted"):
         scan_glue(host, run, **options, authorize=lambda: 1, on_batch=interrupt,
-                  admission=owner, cancellation=stop)
+                  admission=owner, cancellation=stop, observe=True)
     assert owner.active_streams == owner.retained_bytes == 0
     retry = []
     scan_glue(host, run, **options, authorize=lambda: 1, on_batch=retry.append, admission=owner)

@@ -231,6 +231,14 @@ or remote storage. Keep engine task permits, spill limits and attempt
 recovery in the engine. Require consumer evidence before claiming either
 adapter enforces aggregate retained bytes.
 
+**2026-12-14 · Completion at each host boundary.** The [installed Python
+adapter](fixtures/lake-io-switch/python-wheel.md#recorded-comparison-coverage)
+returns [recorded coverage](02d-embedded-published-reader.md#completed-recorded-scans)
+on synchronous success. ProximaDB [#2677](https://github.com/anvai-labs/proximaDB/pull/2677)
+pins the same Rust contract and waits for consumer EOF. Both keep capacity
+ownership separate from the evidence. Neither completion proves that a
+host committed a result. PostgreSQL retains its executor instrumentation.
+
 ### In-tree dependency check
 
 **2026-12-14 · Stage B build contract.** Build one package in two

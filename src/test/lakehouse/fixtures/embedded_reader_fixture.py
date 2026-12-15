@@ -123,6 +123,30 @@ def exact_score_receipt(run, batches):
             "type": str(field.type), "nullable": field.nullable, "rows": rows}
 
 
+def check_recorded_coverage(scan, generation, full):
+    """Use identical comparisons and residuals on the installed local and Glue routes."""
+    from pgdatalake_embedded import IntegerComparison
+
+    def check(terms, bound, pruned, candidates):
+        values = []
+        def receive(batch):
+            values.extend(batch.column(0).to_pylist())
+        report = scan(lambda: generation, receive, integer_pruning=terms, observe=True)
+        assert report["scan"]["groups"] == {"examined": 2, "pruned": pruned}, report
+        # Neither data file has manifest bounds. Only group statistics can exclude rows.
+        expected = None if not terms else {"bound": bound, "files_considered": 2, "files_selected": 2}
+        assert report["filter"] == expected, report
+        assert values == candidates, values
+        return values
+
+    check([], None, 0, full)
+    above = IntegerComparison(7, "gt", 20)
+    rows = check([above], True, 1, [12, 20, 30])
+    assert [n for n in rows if n is not None and n > 20] == [30]
+    check([IntegerComparison(7, "gt", 30)], True, 2, [])
+    check([above, IntegerComparison(11, "eq", 1)], False, 0, full)
+
+
 def manifest_with_bounds():
     manifest_schema = deepcopy(MANIFEST_SCHEMA)
     data_field = next(f for f in manifest_schema["fields"] if f["name"] == "data_file")

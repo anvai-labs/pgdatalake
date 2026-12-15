@@ -16,8 +16,8 @@ use pgdatalake_core::{
             S3DataValidatorLimits, S3DataValidators,
         },
         s3_run::S3PublishedTable,
-        ReadCancellation, ReadWindowGrowth, ReaderAdmission as CoreAdmission, RetainedBatch,
-        StorageCredentials, VisibleReadError,
+        IntegerComparison, IntegerCondition, IntegerPredicate, ReadCancellation, ReadWindowGrowth,
+        ReaderAdmission as CoreAdmission, RetainedBatch, StorageCredentials, VisibleReadError,
     },
     storage::StorageError,
 };
@@ -57,7 +57,19 @@ fn validator_wire_limit(max_files: usize, max_string_bytes: usize) -> usize {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+struct Comparison {
+    field_id: i64,
+    op: IntegerComparison,
+    value: i64,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Host {
+    #[serde(default)]
+    integer_pruning: Vec<Comparison>,
+    #[serde(default)]
+    observe: bool,
     validator_limits: Option<ValidatorLimits>,
     installation: String,
     authority: String,
@@ -231,11 +243,21 @@ impl Worker {
     }
 
     fn options(&self) -> RunReadOptions {
-        let mut options = RunReadOptions::from(RunReadLimits {
+        let mut options = RunReadLimits {
             max_outstanding_batches: self.host.max_batches,
             max_retained_bytes: self.host.max_bytes,
             cancellation: self.cancellation.clone(),
-        })
+        }
+        .with_integer_pruning(
+            self.host
+                .integer_pruning
+                .iter()
+                .map(|term| IntegerPredicate {
+                    field_id: term.field_id,
+                    test: IntegerCondition::Compare(term.op, term.value),
+                })
+                .collect(),
+        )
         .with_read_window_growth(self.host.read_window_growth);
         if let Some(owner) = &self.admission {
             options = options.with_admission(owner);
@@ -271,7 +293,7 @@ impl Worker {
         &self,
         opened: Result<RunStream<'_>, VisibleReadError>,
         callback_error: &RefCell<Option<PyErr>>,
-    ) -> PyResult<()> {
+    ) -> PyResult<Option<String>> {
         let map_error = |e| callback_error.take().unwrap_or_else(|| scan_error(&e));
         let mut stream = opened.map_err(&map_error)?;
         while let Some(batch) = stream.next_batch().map_err(&map_error)? {
@@ -285,7 +307,15 @@ impl Worker {
                 self.on_batch.call1(py, (output,))
             })?;
         }
-        Ok(())
+        if !self.host.observe {
+            return Ok(None);
+        }
+        let observation = stream
+            .completed_observation()
+            .ok_or_else(|| PyRuntimeError::new_err("missing authorized EOF observation"))?;
+        serde_json::to_string(&observation)
+            .map(Some)
+            .map_err(|e| PyRuntimeError::new_err(e.to_string()))
     }
 }
 
@@ -322,7 +352,7 @@ impl Worker {
         directory: PathBuf,
         metadata_uri: &str,
         metadata_sha256: &str,
-    ) -> PyResult<()> {
+    ) -> PyResult<Option<String>> {
         py.detach(|| {
             let errors = RefCell::new(None);
             let opened = LocalRunBinding::open_with_table(
@@ -352,7 +382,7 @@ impl Worker {
         credentials: (String, String),
         resolve: Py<PyAny>,
         evidence: Option<(&[u8], &[u8])>,
-    ) -> PyResult<()> {
+    ) -> PyResult<Option<String>> {
         py.detach(|| {
             let table = self.host.s3_table(endpoint, region)?;
             let errors = RefCell::new(None);
