@@ -123,3 +123,58 @@ traffic, queue delay, network bytes, recovery and fully allocated cost.
 Zero scratch allowance tests only the in-memory path. Concurrent jobs,
 grant enforcement, sustained pressure, partial failure and multi-machine trials
 remain open under 01k.
+
+## Compaction under a shared budget · 2026-12-14
+
+Use the existing local 01k control before investing in a distributed
+summary exchange. After compaction one lane gets all input. A fixed
+partition can strand half the budget. Test whether an engine with a
+single buffer manager can complete the same job, keeping two independent
+sets of temporary tables. Test scratch allowance separately. An allowance
+alone cannot establish that the engine spilled.
+
+`--pressure` selects the initially unique keys, the ordinary join and the
+two retained strategies. Cross alternate and weighted assignment with
+two separate single-thread engines or two cursors in one two-thread
+engine. Grant 128 MiB total buffer capacity and either zero or 256 MiB
+total scratch space, split evenly across separate engines. Never share
+a scratch directory between engines. Keep the original SQLite answer,
+seven phases and digest checks. A capacity failure records the first
+failed phase and invalidates the entire cycle. Any other error aborts
+the experiment.
+
+```sh
+python scripts/qualification/published_join.py /tmp/unique-pressure.json \
+    --pressure --scale 8192 --rounds 10
+```
+
+Local fixture, Python 3.12, DuckDB 1.4.4, PyArrow 20.0.0 and SQLite 3.49.1.
+The [per-arm output](fixtures/join-pressure-20261214.txt) records ten
+cycles per combination. Each cell below combines two assignment orders
+and two scratch limits. The ordinary join completed all 80 cycles.
+
+| Strategy | Two independent 64 MiB limits | Shared 128 MiB limit |
+|---|---:|---:|
+| Ordinary | 40/40 | 40/40 |
+| Maintained per lane | 0/40 | 39/40 |
+| Per file | 0/40 | 40/40 |
+
+With independent limits, every maintained cycle ran out of memory
+during the initial build phase. Every per-file cycle reached compaction
+and failed there. The compacted file contained 851,967 rows on one lane.
+Increasing scratch allowance did not recover these cycles. With one
+engine the sole refusal occurred during the initial maintained phase
+with alternating assignment and no scratch allowance.
+
+Keep ordinary joins for this population. Test a shared owner before
+splitting a job budget permanently between workers. Sharing an engine
+changes both buffer availability and thread scheduling. The comparison
+cannot attribute the difference to either alone. The limit applies to
+DuckDB's buffer manager. Actual spill traffic, total process memory,
+network transfer and recovery remain unmeasured. No routing default changes.
+
+The new tests first failed on the missing pressure option and connection
+factory. They exercise private temporary state, shared settings, phase
+attribution and simultaneous failures. Giving each shared cursor its own
+engine, doubling scratch capacity, mislabeling a refusal or masking a
+sibling error each failed a test.
