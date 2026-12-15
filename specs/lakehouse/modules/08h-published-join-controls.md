@@ -198,7 +198,7 @@ and operations before a refusal. Count Parquet READ bytes separately.
 Observe one log per engine even when two sessions share it. Require
 positive reads for every distinct input path assigned to that engine
 through all completed phases. Allow partial coverage for a refused phase.
-Each engine must show some Parquet traffic even on refusal. Check paths
+Every owner with assigned input must show some Parquet traffic even on refusal. Check paths
 on open and close as well as transfer, and reject malformed byte counts.
 This checks file coverage. It cannot detect individual dropped events
 when other reads of the same path remain. Counts describe logical file
@@ -369,7 +369,29 @@ The four profiles retain the original delivery and refusal behavior.
 The pressure run measures ordinary capacity recovery. It does not time
 the injected crash.
 
+## Individual assignment accounting — 2026-12-15
+
+Use one connection layout for both opening engines and validating logs.
+Serial execution and engine parallelism have one owner each. Two host
+lanes have two owners unless they share one engine. Account for every
+owner even if the assignment consists only of the compacted file and
+one lane stays idle. Require a log for that lane, zero Parquet traffic
+and no accesses outside its private scratch directory. This exception
+requires an actual assignment with no files on that owner. An empty
+experiment or a missing log cannot demonstrate avoidance. Keep the
+positive evidence rule for every owner with work, including refusals.
+
+The [local test excerpt](fixtures/join-owner-logs-20261215.txt) comes from
+the published join suite under Host admission. The singleton cases use the
+delete phase and the isolated compacted phase. Neither changes the full
+pressure matrix.
+
 ## Superseded
+
+2026-12-15 · “Each engine must show some Parquet traffic even on refusal.”
+An individual compacted assignment can leave a lane with no files.
+Requiring traffic from that lane rejected a valid execution. The earlier
+full cycles still require traffic on both independent engines.
 
 2026-12-15 · “Zero scratch allowance tests only the in-memory path.”
 The connection option alone did not enforce this. The December 14

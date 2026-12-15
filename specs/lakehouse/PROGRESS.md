@@ -301,6 +301,11 @@ SF10 qualification remains open.
 
 ## Published reader and current dependency order
 
+2026-12-15 · [Individual assignment logs](modules/fixtures/join-owner-logs-20261215.txt)
+cover serial and engine execution plus a compacted input with an idle
+lane. [08h](modules/08h-published-join-controls.md#individual-assignment-accounting--2026-12-15)
+still requires evidence from every assigned owner.
+
 2026-12-15 · [01k local worker loss](modules/fixtures/join-worker-loss-20261215.txt)
 covers child termination with live spill, fresh execution and disk
 reservation on cleanup error. [08h](modules/08h-published-join-controls.md#worker-loss-under-admission--2026-12-15)
