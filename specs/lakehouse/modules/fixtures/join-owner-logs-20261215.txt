@@ -1,0 +1,5 @@
+test_compacted_assignment_keeps_an_idle_owner_log (test_published_join_resources.Resources.test_compacted_assignment_keeps_an_idle_owner_log) ... ok
+test_idle_exception_requires_an_assignment_and_every_log (test_published_join_resources.Resources.test_idle_exception_requires_an_assignment_and_every_log) ... ok
+test_single_owner_modes_on_one_assignment (test_published_join_resources.Resources.test_single_owner_modes_on_one_assignment) ... ok
+Ran 32 tests in 5.351s
+OK

@@ -159,3 +159,35 @@ class Resources(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "unexpected"):
                 resources.owner_totals(logs, self.cases, "alternate", False, "rewrite")
             logs[0][1].pop()
+
+    def test_single_owner_modes_on_one_assignment(self):
+        for mode in ("serial", "engine"):
+            with self.subTest(mode=mode):
+                record = resources.attempt(self.cases[3:4], "files", mode, False, 0)
+                owner, = record["owners"]
+                self.assertGreater(owner["parquet_bytes"], 0)
+                self.assertEqual(record["results"][0]["answer"], self.cases[3].expected)
+
+    def test_compacted_assignment_keeps_an_idle_owner_log(self):
+        compact = self.cases[-2]
+        self.assertEqual(len(compact.files), 1)
+        for mode in ("alternate", "weighted"):
+            with self.subTest(mode=mode):
+                record = resources.attempt([compact], "files", mode, False, 0)
+                busy, idle = record["owners"]
+                self.assertGreater(busy["parquet_bytes"], 0)
+                self.assertEqual(idle, dict(write_bytes=0, read_bytes=0, parquet_bytes=0))
+                self.assertEqual(record["results"][0]["answer"], compact.expected)
+
+    def test_idle_exception_requires_an_assignment_and_every_log(self):
+        empty = self.root / "unused", []
+        read = dict(op="READ", path=str(self.cases[-2].files[0].path), bytes="1")
+        busy = self.root / "busy", [read]
+        with self.assertRaises(ValueError):
+            resources.owner_totals([empty, empty], [], "weighted", False, None)
+        with self.assertRaisesRegex(ValueError, "missing engine log"):
+            resources.owner_totals([busy], self.cases[-2:], "weighted", False, None)
+        with self.assertRaisesRegex(ValueError, "unexpected"):
+            resources.owner_totals([busy, busy], self.cases[-2:], "weighted", False, None)
+        with self.assertRaisesRegex(ValueError, "missing Parquet"):
+            resources.owner_totals([empty, empty], self.cases[-2:], "weighted", False, "compact")

@@ -35,7 +35,7 @@ def transfers(events, scratch, sources, required=None):
         totals[key] += int(size)
         if key == "parquet_bytes" and int(size):
             missing.discard(path)
-    if missing or not totals["parquet_bytes"]:
+    if missing or (sources and not totals["parquet_bytes"]):
         raise ValueError("missing Parquet read evidence")
     return totals
 
@@ -55,7 +55,7 @@ def observe(db, scratch, logs):
 
 
 def owner_totals(logs, cases, mode, shared, failed):
-    count = 1 if shared else 2
+    count = join.engine_count(mode, shared)
     if len(logs) != count:
         raise ValueError("missing engine log")
     required = [set() for _ in logs]
@@ -68,6 +68,8 @@ def owner_totals(logs, cases, mode, shared, failed):
                 required[index].update(f.path for f in files)
         if case.phase == failed:
             break
+    if not any(allowed):
+        raise ValueError("missing Parquet assignment")
     return [transfers(events, scratch, allowed[i], required[i])
             for i, (scratch, events) in enumerate(logs)]
 

@@ -182,11 +182,17 @@ class Lane:
         return answer, scanned, builds, sum(n for _, n in self.tables.values())
 
 
+def engine_count(mode, shared):
+    lanes = 2 if mode in ("alternate", "weighted") else 1
+    if mode not in MODES or (shared and lanes != 2):
+        raise ValueError("invalid engine configuration")
+    return 1 if shared else lanes
+
+
 def connections(stack, mode, shared, scratch_mib, observe=None, *, scratch_root=None):
     """One private session per lane. Each independent engine owns one quota."""
-    count = 2 if mode in ("alternate", "weighted") else 1
-    engines = 1 if shared else count
-    if mode not in MODES or (shared and count != 2) or scratch_mib not in (0, 256):
+    engines = engine_count(mode, shared)
+    if scratch_mib not in (0, 256):
         raise ValueError("invalid engine configuration")
 
     def open_engine():
@@ -202,8 +208,8 @@ def connections(stack, mode, shared, scratch_mib, observe=None, *, scratch_root=
 
     if shared:
         owner = open_engine()
-        return [stack.enter_context(owner.cursor()) for _ in range(count)]
-    return [open_engine() for _ in range(count)]
+        return [stack.enter_context(owner.cursor()) for _ in range(2)]
+    return [open_engine() for _ in range(engines)]
 
 
 class CapacityFailure(Exception):
