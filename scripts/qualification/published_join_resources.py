@@ -85,11 +85,15 @@ def attempt(cases, strategy, mode, shared, scratch_mib):
     owners = owner_totals(logs, cases, mode, shared, failed)
     if scratch_mib == 0 and any(log["write_bytes"] or log["read_bytes"] for log in owners):
         raise ValueError("scratch activity under a zero limit")
+    return dict(owners=owners, peak_rss_bytes=peak_rss(),
+                results=results, failed_phase=failed)
+
+
+def peak_rss():
     # Unlike getrusage after fork, this peak covers the current executable.
     hwm, = [line for line in Path("/proc/self/status").read_text().splitlines()
             if line.startswith("VmHWM:")]
-    return dict(owners=owners, peak_rss_bytes=int(hwm.split()[1]) * 1024,
-                results=results, failed_phase=failed)
+    return int(hwm.split()[1]) * 1024
 
 
 def isolated(*args):
@@ -97,7 +101,9 @@ def isolated(*args):
         return pool.submit(attempt, *args).result()
 
 
-def cycle(cases, strategy, mode, shared, scratch_mib):
+def cycle(cases, strategy, mode, shared, scratch_mib, *, peak_limit=None):
+    if peak_limit is not None and (type(peak_limit) is not int or peak_limit <= 0):
+        raise ValueError("invalid peak limit")
     attempts = []
     expected = [(c.phase, c.expected) for c in cases]
     for route in ([strategy] if strategy == "ordinary" else [strategy, "ordinary"]):
@@ -111,8 +117,13 @@ def cycle(cases, strategy, mode, shared, scratch_mib):
                 raise ValueError("incomplete or incorrect result")
         elif failed not in {c.phase for c in cases} or results is not None:
             raise ValueError("invalid capacity refusal")
+        if peak_limit is not None:
+            peak = record["peak_rss_bytes"]
+            if type(peak) is not int or peak <= 0:
+                raise ValueError("invalid child peak")
+            record = dict(record, overrun=peak > peak_limit, results=None if peak > peak_limit else results)
         attempts.append(dict(record, strategy=route, elapsed_ns=perf_counter_ns() - start))
-        if failed is None:
+        if failed is None or record.get("overrun"):
             break
     return attempts
 

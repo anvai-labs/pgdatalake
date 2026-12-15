@@ -284,6 +284,11 @@ SF10 qualification remains open.
 
 ## Published reader and current dependency order
 
+2026-12-15 · [01k host admission](modules/fixtures/join-admission-20261215.txt)
+exercised concurrent local job reservations, scratch contention, drain
+and child overrun refusal. [08h](modules/08h-published-join-controls.md#host-admission--2026-12-15)
+separates the reservation checks from physical memory enforcement.
+
 2026-12-15 · [01k scratch enforcement](modules/fixtures/join-pressure-20261215.txt)
 corrects the earlier configured-only limit. The [local recovery log](modules/fixtures/join-resources-20261215.txt)
 covers engine file traffic, process peaks and one ordinary replay after
