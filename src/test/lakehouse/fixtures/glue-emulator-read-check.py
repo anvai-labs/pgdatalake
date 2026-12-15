@@ -40,10 +40,89 @@ def clients(ready):
     return account, key, secret, session, client("s3"), client("glue")
 
 
+def publish_fixture(s3, glue, account, vector, directory, name):
+    from embedded_reader_fixture import materialize
+
+    root = f"s3://{BUCKET}/{name}"
+    metadata = materialize(vector, directory, root)
+    for obj in directory.rglob("*"):
+        if obj.is_file():
+            s3.put_object(Bucket=BUCKET, Key=f"{name}/" + obj.relative_to(directory).as_posix(),
+                          Body=obj.read_bytes())
+    pointer = f"{root}/{metadata.relative_to(directory).as_posix()}"
+    manifest = json.loads(metadata.read_bytes())["snapshots"][0]["manifest-list"]
+    evidence = sha256((directory / manifest.removeprefix(root + "/")).read_bytes()).hexdigest()
+    definition = {"Name": name, "TableType": "EXTERNAL_TABLE",
+                  "StorageDescriptor": {"Location": root, "Columns": [{"Name": "score", "Type": "bigint"}]},
+                  "Parameters": {"table_type": "ICEBERG", "metadata_location": pointer}}
+    glue.create_table(CatalogId=account, DatabaseName="sales", TableInput=definition)
+    return definition, evidence
+
+
+def glue_rows(vector, host, witness, options):
+    from embedded_reader_fixture import check_installed_rows
+    from pgdatalake_embedded import RecordedRun
+    from pgdatalake_embedded.glue import scan_glue
+
+    pin = vector["table"]
+
+    def scan(case, fields, consume, owner):
+        run = RecordedRun.exact(host, run_id=case, alias="orders", source="catalog",
+                                snapshot_id=pin["snapshot_id"], schema_id=pin["schema_id"],
+                                field_ids=fields, witness_kind="manifest_list_sha256", witness=witness)
+        return scan_glue(host, run, **options, authorize=lambda: 1,
+                         on_batch=consume, admission=owner, observe=True)
+
+    return check_installed_rows(vector, scan)
+
+
+def cancel_inflight(objects, second_file, host, run, options, receipt):
+    """Hold a real object request after one delivery. No sleep decides the race."""
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+    from unittest import TestCase
+    from pgdatalake_embedded import ReaderAdmission, ReadCancellation
+    from pgdatalake_embedded.glue import scan_glue
+    from validation_origin import revocable_origins
+
+    owner = ReaderAdmission(1, 1, 4096)
+    token = ReadCancellation()
+    blocked, resume = Event(), Event()
+    delivered = []
+
+    def hold(path):
+        if path == second_file and not resume.is_set():
+            blocked.set()
+            if not resume.wait(30):
+                raise TimeoutError("test did not release the object response")
+
+    with revocable_origins(objects, delay=hold) as (origin, _, _):
+        route = dict(options, storage_endpoint=origin, reader_cache=None, admission=owner)
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            task = pool.submit(scan_glue, host, run, **route, authorize=lambda: 1,
+                               on_batch=lambda batch: delivered.append(batch.num_rows),
+                               cancellation=token, observe=True)
+            try:
+                assert blocked.wait(20), "second file was never requested"
+                assert not task.done() and delivered == [3] and owner.active_streams == 1
+                token.cancel()
+            finally:
+                resume.set()
+            with TestCase().assertRaisesRegex(RuntimeError, "interrupted"):
+                task.result(timeout=20)
+        assert delivered == [3]
+        assert owner.active_streams == owner.retained_batches == owner.retained_bytes == 0
+        retry = []
+        report = scan_glue(host, run, **route, authorize=lambda: 1,
+                           on_batch=lambda batch: retry.extend(batch.column(0).to_pylist()), observe=True)
+        assert retry == receipt["rows"] and report["scan"]["groups"] == {"examined": 2, "pruned": 0}
+        assert owner.active_streams == owner.retained_batches == owner.retained_bytes == 0
+
+
 def exercise(ready, directory):
     from botocore.exceptions import ClientError
     from botocore.stub import Stubber
-    from embedded_reader_fixture import (VECTOR_PATH, check_recorded_coverage, exact_score_receipt,
+    from embedded_reader_fixture import (VECTOR_PATH, alternate_generation, check_recorded_coverage, exact_score_receipt,
                                          materialize, write_parquet)
     from pgdatalake_embedded import Enrollment, ReaderCache, RecordedRun
     from pgdatalake_embedded.glue import GlueTable, scan_glue
@@ -59,19 +138,9 @@ def exercise(ready, directory):
     # Pad a position-deleted value. Keep the projected scores and the other
     # file unchanged so the same pin exercises both sides of the threshold.
     vector["data_files"][0]["rows"][1][0] = "position" * 450
-    metadata = materialize(vector, directory, ROOT)
-    for obj in directory.rglob("*"):
-        if obj.is_file():
-            s3.put_object(Bucket=BUCKET, Key="orders/" + obj.relative_to(directory).as_posix(), Body=obj.read_bytes())
     pin = vector["table"]
-    pointer = f"{ROOT}/{metadata.relative_to(directory).as_posix()}"
-    manifest = json.loads(metadata.read_bytes())["snapshots"][0]["manifest-list"]
-    evidence = sha256((directory / manifest.removeprefix(ROOT + "/")).read_bytes()).hexdigest()
     glue.create_database(CatalogId=account, DatabaseInput={"Name": "sales"})
-    definition = {"Name": "orders", "TableType": "EXTERNAL_TABLE",
-                  "StorageDescriptor": {"Location": ROOT, "Columns": [{"Name": "score", "Type": "bigint"}]},
-                  "Parameters": {"table_type": "ICEBERG", "metadata_location": pointer}}
-    glue.create_table(CatalogId=account, DatabaseName="sales", TableInput=definition)
+    definition, evidence = publish_fixture(s3, glue, account, vector, directory, "orders")
     table = GlueTable(glue, account, "sales", "orders")
     assert table.describe()["StorageDescriptor"]["Columns"][0]["Type"] == "bigint"
     host = Enrollment("trial", "glue-sales", "emulator-glue-s3", "orders", 1, pin["table_uuid"])
@@ -91,6 +160,14 @@ def exercise(ready, directory):
     batches = []
     assert read(lambda: 1, batches.append) is None
     receipt = exact_score_receipt(run, batches)
+
+    portable = {pin["snapshot_id"]: glue_rows(vector, host, evidence, options)}
+    control = alternate_generation(vector)
+    other, witness = publish_fixture(s3, glue, account, control, directory.parent / "control", "control")
+    second_host = replace(host, binding_id="control", table_uuid=control["table"]["table_uuid"])
+    second_route = dict(options, table=GlueTable(glue, account, "sales", "control"),
+                        published_root=other["StorageDescriptor"]["Location"])
+    portable[control["table"]["snapshot_id"]] = glue_rows(control, second_host, witness, second_route)
 
     options["reader_cache"] = ReaderCache(memory_bytes=1 << 20)
     cold = []
@@ -134,6 +211,8 @@ def exercise(ready, directory):
                for p in directory.rglob("*") if p.is_file()}
     large, small = (f"/{BUCKET}/orders/data/{f['id']}" for f in vector["data_files"])
     assert len(objects[large]) > 2048 >= len(objects[small])
+    cancel_inflight(objects, small, host, run, options, receipt)
+    cases.append("cancel_during_data_request")
     traffic, preconditions, interrupt, probes = [], [], {}, []
     with revocable_origins(objects, traffic=traffic, preconditions=preconditions,
                            interrupt=interrupt, probes=probes) as (origin, _, _):
@@ -307,7 +386,7 @@ def exercise(ready, directory):
         cases.append("absent_table")
     else:
         raise AssertionError("missing Glue table visible")
-    print(json.dumps({**receipt, "account": account, "region": REGION, "cases": cases,
+    print(json.dumps({**receipt, "portable_rows": portable, "account": account, "region": REGION, "cases": cases,
                       "first_scores": observed, "data_file_bytes": len(original)}))
 
 

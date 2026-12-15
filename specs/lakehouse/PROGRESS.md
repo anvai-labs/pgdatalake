@@ -28,6 +28,12 @@ The local controls cover inner loops, catalog requests and temporary I/O.
 
 ## Anvai Lake I/O distribution
 
+2026-12-15 · [Installed row checks](modules/fixtures/lake-io-switch/python-wheel.md#installed-row-checks)
+now exercise both v2 generations on local files and emulated Glue/S3.
+The [receipt](modules/fixtures/lake-io-switch/installed-rows.json) also covers
+stock PG19 and cancellation during a loopback data request. The consumer
+switch remains gated.
+
 2026-12-15 · [Common Reader candidate](modules/fixtures/lake-io-switch/common-source.md)
 records three local builds against one source. The [observations](modules/fixtures/lake-io-switch/common-source.json)
 retain the host artifact identities and the scope of each check. Consumer

@@ -2,7 +2,6 @@
 import argparse
 from collections import Counter
 from contextlib import ExitStack, contextmanager, nullcontext
-from copy import deepcopy
 from importlib import import_module
 import json
 import os
@@ -19,7 +18,7 @@ from avro.io import DatumReader
 
 from embedded_reader_fixture import (
     V3_CHILD, V3_GRANDCHILD, V3_PARENT, V3_PARTITIONED_UUID, V3_SCHEMA, V3_UUID, VECTOR_PATH,
-    materialize, materialize_v3,
+    alternate_generation, materialize, materialize_v3,
 )
 from publication_fixture import HDR, MEM, SEG, sql
 
@@ -991,15 +990,7 @@ if __name__ == "__main__":
     rust_reader = args.rust_reader.resolve() if args.rust_reader else None
     check_vector(canonical, args.trino, rust_reader)
 
-    # The two erase rows have identical projected scores. A delete applied to
-    # the wrong generation could still give the expected bag at the canonical pin.
-    control = deepcopy(canonical)
-    control["table"]["table_uuid"] = "ddfdf603-c421-4103-a738-a71fa031d4d7"
-    control["table"]["snapshot_id"] = "9007199254740995"
-    old, = (file for file in control["data_files"] if file["id"] == "old.parquet")
-    erase, = (row for row in old["rows"] if row == ["erase", 12])
-    erase[1] = 120
-    check_vector(control, rust_reader=rust_reader)
+    check_vector(alternate_generation(canonical), rust_reader=rust_reader)
     check_vector(None, args.trino, rust_reader, dv_writer=args.dv_writer.resolve() if args.dv_writer else None,
                  managed_anchor=args.managed_anchor)
     check_vector(None, args.trino, rust_reader, partitioned=True)

@@ -7,7 +7,8 @@ import subprocess
 import sys
 import tempfile
 
-from embedded_reader_fixture import VECTOR_PATH, check_recorded_coverage, exact_score_receipt
+from embedded_reader_fixture import (VECTOR_PATH, alternate_generation, check_installed_rows,
+                                     check_recorded_coverage, exact_score_receipt, materialize)
 
 
 def reader_artifact():
@@ -70,6 +71,24 @@ def signed_release(root):
         (winner,) = db.execute("SELECT record,manifest,signature FROM winner").fetchall()
     pin.verify("tenant-a", "nightly-17", request, *winner)
     assert set(json.loads(winner[0])["inputs"]) == {"orders", "returns"}
+
+
+def directory_rows(vector, root, uri, pointer):
+    from pgdatalake_embedded import Enrollment, RecordedRun, scan_local
+
+    pin = vector["table"]
+    host = Enrollment("installation", "publisher", "local", "orders", 7, pin["table_uuid"])
+    digest = sha256(pointer.read_bytes()).hexdigest()
+
+    def scan(case, fields, consume, owner):
+        run = RecordedRun.exact(host, run_id=case, alias="orders", source="static_metadata",
+                                snapshot_id=pin["snapshot_id"], schema_id=pin["schema_id"],
+                                field_ids=fields, witness_kind="sha256", witness=digest)
+        return scan_local(host, run, directory=root, published_root=uri, metadata_sha256=digest,
+                          metadata_uri=f"{uri}/metadata/{pointer.name}", authorize=lambda: 7,
+                          on_batch=consume, admission=owner, observe=True)
+
+    return check_installed_rows(vector, scan)
 
 
 def read(root, published_root, pointer):
@@ -239,7 +258,14 @@ def read(root, published_root, pointer):
         assert "generation" in str(error)
     else:
         raise AssertionError("boolean accepted as a grant")
-    print(json.dumps({**receipt, **artifact, "cases": cases}))
+    portable = {pin["snapshot_id"]: directory_rows(source, root, published_root, pointer)}
+    control = alternate_generation(source)
+    with tempfile.TemporaryDirectory() as tmp:
+        second = Path(tmp) / "control"
+        uri = "file:///published/control"
+        metadata = materialize(control, second, uri)
+        portable[control["table"]["snapshot_id"]] = directory_rows(control, second, uri, metadata)
+    print(json.dumps({**receipt, **artifact, "cases": cases, "portable_rows": portable}))
 
 
 if __name__ == "__main__":

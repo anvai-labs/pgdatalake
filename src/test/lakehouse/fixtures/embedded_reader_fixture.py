@@ -5,6 +5,7 @@ import argparse
 from collections import Counter
 from copy import deepcopy
 import json
+import operator
 from pathlib import Path
 from struct import pack
 from urllib.parse import quote
@@ -121,6 +122,66 @@ def exact_score_receipt(run, batches):
             "schema_id": item["schema_id"], "snapshot": item["snapshot_id"],
             "metadata_identity": item["metadata_identity"], "field_ids": item["field_ids"],
             "type": str(field.type), "nullable": field.nullable, "rows": rows}
+
+
+def alternate_generation(canonical):
+    """A wrong-generation delete can hide behind the two identical scores."""
+    control = deepcopy(canonical)
+    control["table"]["table_uuid"] = "ddfdf603-c421-4103-a738-a71fa031d4d7"
+    control["table"]["snapshot_id"] = "9007199254740995"
+    old, = (file for file in control["data_files"] if file["id"] == "old.parquet")
+    erase, = (row for row in old["rows"] if row == ["erase", 12])
+    erase[1] = 120
+    return control
+
+
+def check_installed_rows(vector, scan):
+    """Check the portable v2 row cases using only the installed host API."""
+    from pgdatalake_embedded import ReaderAdmission
+
+    schema = {item["id"]: item for item in vector["schema"]}
+    counts = {}
+    for case in vector["cases"]:
+        projection = case["projection"]
+        transport = case.get("transport_projection", projection)
+        expected = case["expected"]
+        assert expected["schema_field_ids"] == projection
+        owner = ReaderAdmission(1, 1, 4096 if transport else 0)
+        rows = []
+        count = 0
+
+        def consume(batch):
+            nonlocal count
+            assert owner.active_streams == owner.retained_batches == 1
+            ids = [int(field.metadata[b"PARQUET:field_id"]) for field in batch.schema]
+            assert ids == transport, (case["id"], ids)
+            for field, ident in zip(batch.schema, ids):
+                spec = schema[ident]
+                assert field.name == spec["name"] and field.type == ARROW_TYPES[spec["type"]], field
+                assert field.nullable == (not spec["required"]), field
+            if not transport:
+                assert owner.retained_bytes == 0 and "residual" not in case
+                count += batch.num_rows
+                return
+            for row in batch.to_pylist():
+                residual = case.get("residual")
+                if residual:
+                    value = row[schema[residual["field_id"]]["name"]]
+                    test = {"ge": operator.ge, "eq": operator.eq}[residual["op"]]
+                    if value is None or not test(value, residual["value"]):
+                        continue
+                rows.append(tuple(row[schema[i]["name"]] for i in projection))
+                count += 1
+
+        report = scan(case["id"], transport, consume, owner)
+        assert report["scan"]["groups"] == {"examined": 2, "pruned": 0}, report
+        assert owner.active_streams == owner.retained_batches == owner.retained_bytes == 0
+        if projection:
+            assert Counter(rows) == Counter(map(tuple, expected["rows_unordered"])), (case["id"], rows)
+        assert count == expected["row_count"], (case["id"], count)
+        counts[case["id"]] = count
+    assert len(counts) == len(vector["cases"]) == 4
+    return counts
 
 
 def check_recorded_coverage(scan, generation, full):

@@ -1,0 +1,53 @@
+{
+  "date": "2026-12-15",
+  "class": "Local runtime and AWS Emulator 1.0.580",
+  "reader_commit": "11eaa041c559d04128463eef835c0b7ed8ad63d4",
+  "vector_sha256": "6e922603bdfd9f3a759daab3d0fd4d89d2895734c9da763004dcefbd02b15fac",
+  "installed_module_sha256": "6056992124b9e4b79f9c91dfc524cc358669d83473eeb5ac3f78b8f8e83f11b1",
+  "pg19_module_sha256": "c49fe70531f200fc05f9c2a8763d00111fe5acd66cfbf694f14aa09ddf42cbdb",
+  "directory": {
+    "9007199254740993": {
+      "renamed-projection-and-deletes": 6,
+      "residual-after-deletes": 4,
+      "residual-on-unprojected-field": 5,
+      "zero-column-count-after-deletes": 6
+    },
+    "9007199254740995": {
+      "renamed-projection-and-deletes": 6,
+      "residual-after-deletes": 4,
+      "residual-on-unprojected-field": 5,
+      "zero-column-count-after-deletes": 6
+    }
+  },
+  "glue_s3": {
+    "9007199254740993": {
+      "renamed-projection-and-deletes": 6,
+      "residual-after-deletes": 4,
+      "residual-on-unprojected-field": 5,
+      "zero-column-count-after-deletes": 6
+    },
+    "9007199254740995": {
+      "renamed-projection-and-deletes": 6,
+      "residual-after-deletes": 4,
+      "residual-on-unprojected-field": 5,
+      "zero-column-count-after-deletes": 6
+    }
+  },
+  "pg19_fdw": {
+    "9007199254740993": {
+      "renamed-projection-and-deletes": 6,
+      "residual-after-deletes": 4,
+      "residual-on-unprojected-field": 5,
+      "zero-column-count-after-deletes": 6
+    },
+    "9007199254740995": {
+      "renamed-projection-and-deletes": 6,
+      "residual-after-deletes": 4,
+      "residual-on-unprojected-field": 5,
+      "zero-column-count-after-deletes": 6
+    }
+  },
+  "loopback_controls": [
+    "cancel_during_data_request"
+  ]
+}
