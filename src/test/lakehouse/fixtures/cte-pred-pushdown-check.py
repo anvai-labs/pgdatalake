@@ -190,17 +190,17 @@ INT_FIELD = (pa.int32(), "int")
 LONG_FIELD = (pa.int64(), "long")
 
 
-def build_int_table(directory: Path, location: str, table_uuid, fields):
-    """A one-file, one-row-group Iceberg table: `fields` is a list of
+def build_int_table(directory: Path, location: str, table_uuid, fields, *, legacy=False):
+    """A one-file Iceberg table: `fields` is a list of
     `(name, values, kind)` in schema order, `kind` being INT_FIELD or
     LONG_FIELD."""
     directory.mkdir(parents=True, exist_ok=True)
     rows = len(fields[0][1])
-    schema = pa.schema([pa.field(name, kind[0], metadata={"PARQUET:field_id": str(i + 1)})
+    schema = pa.schema([pa.field(name, kind[0], metadata=None if legacy else {"PARQUET:field_id": str(i + 1)})
                         for i, (name, _, kind) in enumerate(fields)])
     table = pa.Table.from_arrays([pa.array(values, type=kind[0]) for _, values, kind in fields], schema=schema)
     data_path = directory / "part-0.parquet"
-    pq.write_table(table, data_path, row_group_size=64)
+    pq.write_table(table, data_path, row_group_size=3 if legacy else 64)
     ice_schema = {"type": "struct", "schema-id": 0, "fields": [
         {"id": i + 1, "name": name, "required": False, "type": kind[1]}
         for i, (name, _, kind) in enumerate(fields)]}
@@ -495,6 +495,26 @@ def check_lakehouse_scan_boundary(db):
                 build_promotion_table(directory / name, f"{location}/{name}", uuid4(), big)
             build_promotion_table(directory / "renamed", f"{location}/renamed", uuid4(), 7,
                                   previous_name="v_old")
+            # Old name-mapped Parquet can still expose the dropped long
+            # field under the re-added int column's name.
+            legacy_dir = directory / "legacy"
+            build_int_table(legacy_dir, f"{location}/legacy", uuid4(), [
+                ("id", [0, 1, 2, 3, 4], INT_FIELD),
+                ("v", [10, 11, 12, 3000000000, 14], LONG_FIELD),
+            ], legacy=True)
+            legacy_metadata = legacy_dir / "metadata.json"
+            legacy = json.loads(legacy_metadata.read_text())
+            legacy.update({"last-column-id": 3, "current-schema-id": 1,
+                           "last-updated-ms": 1700000001000})
+            legacy["schemas"].append({"type": "struct", "schema-id": 1, "fields": [
+                legacy["schemas"][0]["fields"][0],
+                {"id": 3, "name": "v", "required": False, "type": "int"},
+            ]})
+            legacy["properties"] = {"schema.name-mapping.default": json.dumps([
+                {"field-id": 1, "names": ["id"]},
+                {"field-id": 2, "names": ["v"]},
+            ])}
+            legacy_metadata.write_text(json.dumps(legacy))
             # Rollback changes the current snapshot without changing the table schema.
             rolled_back = json.loads((directory / "race_fit" / "metadata2.json").read_text())
             rolled_back["current-snapshot-id"] = 1
@@ -506,10 +526,11 @@ def check_lakehouse_scan_boundary(db):
             def table_answer(name, meta="metadata.json"):
                 return json.dumps({"metadata-location": f"{location}/{name}/{meta}",
                                    "metadata": json.loads((directory / name / meta).read_bytes())}).encode()
-            for name in ("dup", "punct", "casev", "race", "race_fit"):
+            for name in ("dup", "punct", "casev", "race", "race_fit", "legacy"):
                 objects[f"/v1/enrolled/namespaces/{db}/tables/{name}"] = table_answer(name)
             objects[f"/v1/enrolled/namespaces/{db}/tables/renamed"] = table_answer("renamed", "metadata2.json")
             sql(db, f"""
+                CREATE FOREIGN TABLE legacy(id int, v int) SERVER decimal_catalog OPTIONS (table '{db}.legacy');
                 CREATE FOREIGN TABLE renamed(id int, v int) SERVER decimal_catalog OPTIONS (table '{db}.renamed');
                 CREATE FOREIGN TABLE dup(id int, v int) SERVER decimal_catalog OPTIONS (table '{db}.dup');
                 CREATE FOREIGN TABLE punct(id int, "i;d" int) SERVER decimal_catalog OPTIONS (table '{db}.punct');
@@ -556,6 +577,9 @@ def check_lakehouse_scan_boundary(db):
             rename_query = race_query.replace("FROM race)", "FROM renamed)")
             ab_error_check(db, "renamed file column remains visible", dynamic + rename_query,
                            'is written as "v_old"', "58030", expect_filter=True)
+            legacy_query = race_query.replace("FROM race)", "FROM legacy)").replace("count(*)", "a.v, b.v")
+            ab_error_check(db, "legacy name-mapped physical column keeps conversion",
+                           dynamic + legacy_query, "is out of range for type integer", "22003", expect_filter=True)
             # The producer's own restriction is not the rewrite's: a stale
             # plan keeps pushing it, as the fresh statement does, so it
             # prunes (here: `id < 3` drops the second row group, the one
@@ -713,9 +737,10 @@ def check_lakehouse_scan_boundary(db):
                             assert out == [] and "ERROR:  57014: canceling statement due to statement timeout" in err, (
                                 f"statement timeout with pushdown {pushdown}: expected 57014, got out={out!r} err={err!r}", err)
                             assert timed.run("SELECT 1;") == ["1"], f"session unusable after the timeout (pushdown {pushdown})"
-                        # Fenced inputs removed by core planning never need
-                        # a schema proof or a request to the slow catalog.
-                        calls_before = list(slow_calls)
+                        # Compare against core planning's own catalog reads.
+                        # Stock PG19 can ask its FDW for ordinary statistics
+                        # before it removes the false relation. The rewrite
+                        # must make no additional request for either input.
                         dead_where = slow_query.replace("FROM race_slow)", "FROM race_slow WHERE false)")
                         dead_union = (
                             "WITH c AS (SELECT id, v FROM race_slow WHERE false"
@@ -723,12 +748,16 @@ def check_lakehouse_scan_boundary(db):
                             " SELECT count(*) FROM c a, c b WHERE a.id=1 AND b.id=2;"
                         )
                         for statement, want in ((dead_where, "0"), (dead_union, "1")):
-                            timed.err.clear()
-                            out = timed.run("SET lakehouse.cte_predicate_pushdown=on;"
-                                            " SET statement_timeout='100ms';" + statement)
-                            assert out == [want] and not any("ERROR:" in e for e in timed.err), (
-                                statement, out, timed.err)
-                        assert slow_calls == calls_before, slow_calls[len(calls_before):]
+                            calls = {}
+                            for pushdown in ("off", "on"):
+                                before = len(slow_calls)
+                                timed.err.clear()
+                                out = timed.run(f"SET lakehouse.cte_predicate_pushdown={pushdown};"
+                                                " SET statement_timeout='5s';" + statement)
+                                assert out == [want] and not any("ERROR:" in e for e in timed.err), (
+                                    statement, pushdown, out, timed.err)
+                                calls[pushdown] = slow_calls[before:]
+                            assert calls["on"] == calls["off"], (statement, calls)
                     finally:
                         timed.close()
             finally:

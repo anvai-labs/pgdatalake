@@ -6,8 +6,8 @@ use super::{BoundSnapshotPlan, ScopedReadRoot, TaskOpenError};
 use crate::catalog::metadata::Schema;
 use crate::manifest::{DataContent, DataFile};
 use crate::parquet::{
-    Absence, AbsentFields, CellValue, GroupReadPolicy, IcebergFields, LoadedDeletes, ParquetRows,
-    ReadWindowGrowth, SchemaColumn, ScopedFieldMode, ScopedFields,
+    Absence, AbsentFields, CellValue, GroupReadPolicy, GuardedRowGroups, IcebergFields,
+    LoadedDeletes, ParquetRows, ReadWindowGrowth, SchemaColumn, ScopedFieldMode, ScopedFields,
 };
 use crate::read_parallel::{skip_file_head, FileOpenQueue};
 use crate::reuse::authority::ReadAuthority;
@@ -43,6 +43,7 @@ pub(crate) struct PreparedReadPlan {
     scope: Option<TaskScope>,
     s3: S3Options,
     predicate: Option<ScanPredicate>,
+    guarded_row_groups: Option<ScanPredicate>,
     deletes: LoadedDeletes,
     /// What the plan's files open under: a handle per object, the statement's
     /// handle for a legacy scan planned inside a scope, or the bound scan's
@@ -74,6 +75,8 @@ pub(crate) struct PlanExport {
     schema: Schema,
     s3: S3Options,
     predicate: Option<ScanPredicate>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    guarded_row_groups: Option<ScanPredicate>,
     field_mode: Option<ScopedFieldMode>,
     root_uri: Option<String>,
     /// The scope's may-be-absent field IDs, empty without a scope.
@@ -194,6 +197,11 @@ impl PreparedReadPlan {
         self
     }
 
+    pub(crate) fn with_guarded_row_groups(mut self, predicate: Option<ScanPredicate>) -> Self {
+        self.guarded_row_groups = predicate;
+        self
+    }
+
     pub(crate) fn instance_eligible(&self) -> bool {
         use crate::storage::{parse_location, Location};
         let ReadAuthority::Shared { bucket, .. } = &self.authority else {
@@ -228,6 +236,7 @@ impl PreparedReadPlan {
             schema: self.schema.clone(),
             s3: self.s3.clone(),
             predicate: self.predicate.clone(),
+            guarded_row_groups: self.guarded_row_groups.clone(),
             field_mode: self.scope.as_ref().map(|s| s.field_mode),
             root_uri: self.scope.as_ref().map(|s| s.root.uri().to_string()),
             absent: self
@@ -344,6 +353,7 @@ impl PreparedReadPlan {
             scope,
             s3: e.s3,
             predicate: e.predicate,
+            guarded_row_groups: e.guarded_row_groups,
             deletes: e.deletes,
             authority: ReadAuthority::PerOpen,
             static_data_grant: false,
@@ -381,6 +391,7 @@ impl PreparedReadPlan {
             scope,
             s3,
             predicate,
+            guarded_row_groups: None,
             deletes,
             #[cfg(feature = "host-integration")]
             static_data_grant: false,
@@ -658,8 +669,15 @@ impl PreparedReadPlan {
                     }
                     None => {}
                 }
-                Ok(ParquetRows::open_with_field_ids(
-                    &io, &key, projection, deletes, predicate, fields, columns,
+                let guarded = self
+                    .guarded_row_groups
+                    .as_ref()
+                    .map(|predicate| GuardedRowGroups {
+                        predicate,
+                        schema: &self.schema,
+                    });
+                Ok(ParquetRows::open_with_guarded_row_groups(
+                    &io, &key, projection, deletes, predicate, fields, columns, guarded,
                 )?)
             }
         }
@@ -909,6 +927,7 @@ mod v3_position_tests {
             scope: None,
             s3: S3Options::default(),
             predicate: None,
+            guarded_row_groups: None,
             deletes,
             authority: ReadAuthority::PerOpen,
             static_data_grant: false,

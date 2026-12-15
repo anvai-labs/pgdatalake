@@ -399,11 +399,11 @@ changed`. Parallel workers import the leader's plan.
 
 The producer's own predicate controls file pruning. A valid proof also
 allows the shared restriction to prune row groups after the reader opens
-each retained file and validates its projection. A schema-level type proof
-cannot establish that an old file spells a renamed field the same way as
-the current schema. Keeping the producer's file set preserves that
-validation. PostgreSQL still evaluates the shared restriction as a local
-qual.
+each retained file and validates its projection. Shared pruning requires
+Parquet field IDs and projected Arrow types compatible with the proven
+logical schema. Files that contain legacy name-mapped columns or evolved
+physical types keep the producer's original row groups. PostgreSQL still
+evaluates the shared restriction as a local qual.
 
 **Producer boundaries (2026-12-14).** A query reading a subquery may
 forward its columns through one ungrouped, single-source wrapper at a

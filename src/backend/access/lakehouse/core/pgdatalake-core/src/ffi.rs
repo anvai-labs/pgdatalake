@@ -722,19 +722,20 @@ pub unsafe extern "C" fn pg_datalake_scan_new_guarded_interruptible(
                 predicate.as_ref()
             };
             let plan = observation.plan(selector.as_ref(), file_predicate)?;
-            let row_group_predicate = if fallback_used {
-                own_predicate
+            let (ordinary, shared) = if guard.is_some() {
+                (own_predicate, if fallback_used { None } else { predicate })
             } else {
-                predicate
+                (predicate, None)
             };
             let read = PreparedReadPlan::legacy_under(
                 plan,
                 schema,
                 observation.s3().clone(),
-                row_group_predicate,
+                ordinary,
                 observation.authority().clone(),
             )?
-            .with_static_data_grant(explicit);
+            .with_static_data_grant(explicit)
+            .with_guarded_row_groups(shared);
             (read, fallback_used)
         };
         if let Some(guard) = guard {
