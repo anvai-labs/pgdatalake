@@ -16,7 +16,7 @@ from avro.io import DatumReader
 import pyarrow as pa
 import pyarrow.parquet as pq
 
-from embedded_reader_fixture import VECTOR_PATH, materialize
+from embedded_reader_fixture import VECTOR_PATH, materialize, stream_table
 
 POSITION_PATH_ID = 2147483546
 POSITION_ORDINAL_ID = 2147483545
@@ -336,7 +336,12 @@ def main():
             print(f"{case['id']}: {len(rows)} rows")
         if args.apache_classpath:
             check_apache_schema(metadata_path, args.apache_classpath)
-        check_stream_file(root, vector["stream_fixture"])
+        stream = vector["stream_fixture"]
+        check_stream_file(root, stream)
+        with TemporaryDirectory(prefix="embedded-stream-") as tmp_stream:
+            materialize(stream_table(vector), Path(tmp_stream))
+            published = Path(tmp_stream) / "data" / stream["data_file"]
+            assert published.read_bytes() == (root / stream["data_file"]).read_bytes()
         print("same-file-two-groups: 2 physical row groups")
         # A fully consistent sibling manifest redirects both the data file and
         # its delete target. Even matching row bags cannot prove table location.

@@ -28,6 +28,12 @@ The local controls cover inner loops, catalog requests and temporary I/O.
 
 ## Anvai Lake I/O distribution
 
+2026-12-15 · [Same-file failures](modules/fixtures/lake-io-switch/python-wheel.md#recorded-stream-failures)
+now cover installed Python and the standalone Rust Reader with emulated
+Glue and a loopback object origin. The [receipt](modules/fixtures/lake-io-switch/terminal-rows.json)
+records one delivered group before decode failure or cancellation,
+Rust repeat pulls and a fresh complete read. Remote replay remains open.
+
 2026-12-15 · [Installed row checks](modules/fixtures/lake-io-switch/python-wheel.md#installed-row-checks)
 now exercise both v2 generations on local files and emulated Glue/S3.
 The [receipt](modules/fixtures/lake-io-switch/installed-rows.json) also covers

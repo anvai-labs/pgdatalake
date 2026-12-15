@@ -251,14 +251,36 @@ def write_parquet(path, fields, rows, *, row_group_size=None):
     pq.write_table(table, path, compression="NONE", store_schema=False, row_group_size=row_group_size)
 
 
+def stream_groups(stream):
+    for group in stream["row_groups"]:
+        values = group["values"]
+        yield list(range(values["start_inclusive"], values["stop_exclusive"], values["step"]))
+
+
+def stream_table(vector):
+    """Enroll the two-group stream independently of the delete fixture."""
+    stream = vector["stream_fixture"]
+    groups = list(stream_groups(stream))
+    assert len(groups) == 2 and all(len(g) == stream["batch_size"] for g in groups)
+    assert not stream["data_read_ahead"] and stream["max_in_flight_pulls"] == 1
+    return {
+        "table": dict(vector["table"], table_uuid="42e81455-d45f-47f4-b037-71674a46bb87",
+                      snapshot_id="9007199254740999"),
+        "schema": stream["schema"],
+        "data_files": [{"id": stream["data_file"], "data_sequence_number": 1,
+                        "physical_fields": stream["schema"], "row_group_size": stream["batch_size"],
+                        "rows": [[n] for group in groups for n in group]}],
+        "position_deletes": stream["position_deletes"],
+        "equality_deletes": stream["equality_deletes"],
+    }
+
+
 def write_stream(root, stream):
     schema = parquet_schema(stream["schema"])
     path = root / stream["data_file"]
     with pq.ParquetWriter(path, schema, compression="NONE", store_schema=False) as writer:
-        for group in stream["row_groups"]:
-            values = group["values"]
-            rows = range(values["start_inclusive"], values["stop_exclusive"], values["step"])
-            writer.write_table(pa.Table.from_arrays([list(rows)], schema=schema))
+        for rows in stream_groups(stream):
+            writer.write_table(pa.Table.from_arrays([rows], schema=schema))
 
 
 def materialize(vector, root, location=None):
@@ -295,8 +317,8 @@ def materialize(vector, root, location=None):
         for file in vector[kind]
     )
 
-    def write_entry(path, content, fields, rows, data_sequence, equality_ids=None):
-        write_parquet(path, fields, rows)
+    def write_entry(path, content, fields, rows, data_sequence, equality_ids=None, *, row_group_size=None):
+        write_parquet(path, fields, rows, row_group_size=row_group_size)
         return {
             "status": 1,  # ADDED
             "snapshot_id": snapshot_id,
@@ -322,6 +344,7 @@ def materialize(vector, root, location=None):
             physical_fields(file),
             file["rows"],
             file["data_sequence_number"],
+            row_group_size=file.get("row_group_size"),
         )
         for file in vector["data_files"]
     ]
@@ -356,6 +379,8 @@ def materialize(vector, root, location=None):
     manifest_list = metadata_dir / f"snap-{snapshot_id}.avro"
     manifests = []
     for content, name, entries in [(0, "data", data_entries), (1, "deletes", delete_entries)]:
+        if not entries:
+            continue
         path = metadata_dir / f"{name}.avro"
         write_avro(
             path,

@@ -1,0 +1,97 @@
+{
+  "date": "2026-12-15",
+  "class": "Local runtime with AWS Emulator 1.0.580 Glue and loopback object reads",
+  "core_tree": "eab818a70f67141a50524a6661a43c31a33bae21",
+  "archives_sha256": {
+    "anvai-lake-io-reader-conformance-v1.zip": "13b540ae9d6a212ca01c111c6d26ec1ef07dfa4f965a1d4158dbca15d8f74b5a",
+    "anvai-lake-io-workspace-source-v1.zip": "55306e4d72b8ea1b14e4d3150eb141cc3c0579a4dc57d843d748cd83dadf0624",
+    "pgdatalake-pg19-fdw-source-v1.zip": "162c29948072b2181c7f2cac1218b8c53f413a239c03392ce2eda66fb820adf5"
+  },
+  "vector_sha256": "6e922603bdfd9f3a759daab3d0fd4d89d2895734c9da763004dcefbd02b15fac",
+  "installed_module_sha256": "6056992124b9e4b79f9c91dfc524cc358669d83473eeb5ac3f78b8f8e83f11b1",
+  "installed_module_source": "11eaa041c559d04128463eef835c0b7ed8ad63d4",
+  "rust_example_profile": "debug, pgdatalake-core --no-default-features",
+  "rust_example_sha256": "5110d2596610385e47d83d11822aead5aaac51bf6cdc2e9edf53ac749545bf21",
+  "terminal_checks": {
+    "python": {
+      "error-after-first-batch": {
+        "delivered_batches": 1,
+        "delivered_row_count": 1024,
+        "terminal_status": "error",
+        "complete": false,
+        "delivered_row_group_ordinals": [
+          0
+        ],
+        "implicit_replays": 0
+      },
+      "cancel-after-first-batch": {
+        "delivered_batches": 1,
+        "delivered_row_count": 1024,
+        "terminal_status": "cancelled",
+        "complete": false,
+        "terminal_before_held_read_released": true,
+        "delivered_row_group_ordinals": [
+          0
+        ],
+        "implicit_replays": 0
+      },
+      "fresh_attempt": {
+        "delivered_batches": 2,
+        "delivered_row_count": 2048,
+        "terminal_status": "eof",
+        "complete": true,
+        "delivered_row_group_ordinals": [
+          0,
+          1
+        ],
+        "implicit_replays": 0
+      }
+    },
+    "rust": {
+      "error-after-first-batch": {
+        "complete": false,
+        "grant_checks_after_terminal": 0,
+        "post_terminal_pull_status": "error",
+        "pulls_started_after_terminal": 0,
+        "requests_started_after_terminal": 0,
+        "terminal_status": "error",
+        "delivered_batches": 1,
+        "delivered_row_count": 1024,
+        "delivered_row_group_ordinals": [
+          0
+        ],
+        "implicit_replays": 0
+      },
+      "cancel-after-first-batch": {
+        "complete": false,
+        "grant_checks_after_terminal": 0,
+        "post_terminal_pull_status": "cancelled",
+        "pulls_started_after_terminal": 0,
+        "requests_started_after_terminal": 0,
+        "terminal_status": "cancelled",
+        "delivered_batches": 1,
+        "delivered_row_count": 1024,
+        "terminal_before_held_read_released": true,
+        "delivered_row_group_ordinals": [
+          0
+        ],
+        "implicit_replays": 0
+      },
+      "fresh_attempt": {
+        "complete": true,
+        "grant_checks_after_terminal": 0,
+        "post_terminal_pull_status": "eof",
+        "pulls_started_after_terminal": 0,
+        "requests_started_after_terminal": 0,
+        "terminal_status": "eof",
+        "delivered_batches": 2,
+        "delivered_row_count": 2048,
+        "delivered_row_group_ordinals": [
+          0,
+          1
+        ],
+        "implicit_replays": 0
+      }
+    }
+  }
+}

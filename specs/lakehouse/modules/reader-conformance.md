@@ -69,6 +69,28 @@ cargo test --locked --workspace
 maturin build --release --locked -m pgdatalake-python/Cargo.toml
 ```
 
+## Recorded stream failures · 2026-12-15
+
+The Glue check exercises the installed Python callback. For the full
+two-group gate also pass the Rust example from the matching workspace.
+From the directory containing the verified kit and io directories, run
+
+```sh
+export CARGO_TARGET_DIR="$PWD/reader-target"
+(cd io/src/backend/access/lakehouse/core &&
+ cargo build --locked -p pgdatalake-core --no-default-features --example recorded_stream_fixture)
+python3 kit/src/test/lakehouse/fixtures/glue-emulator-read-check.py \
+  /path/to/aws-emulator "$CARGO_TARGET_DIR/debug/examples/recorded_stream_fixture"
+```
+
+Require both `terminal_checks.python` and `terminal_checks.rust` in the
+last JSON line. The emulator supplies Glue. A separate loopback object
+origin holds or damages group one after group zero. Require failure,
+cancellation while held and a complete fresh attempt on each route.
+Only Rust exposes repeat pulls. Each source pull requires a grant check,
+so zero new checks on the repeat bound the number of new pulls at zero.
+The request meter independently counts new storage attempts.
+
 ## Python wheel boundary · 2026-12-14
 
 Build the Linux wheel separately after the combined workspace check.
