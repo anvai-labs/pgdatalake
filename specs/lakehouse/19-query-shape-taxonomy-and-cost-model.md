@@ -692,8 +692,10 @@ rewriting. Track role and function grant dependencies on prepared plans.
 
 **Selection.** The shared planner hook applies legal alternatives before
 calling the next planner once. In `auto`, use the current planning cycle's
-statistics provider with table SELECT, or the local catalog in recorded
-mode. Missing row or distinct counts keep the original. For each
+statistics provider, or the local catalog in recorded mode. Both require
+table-level SELECT for early costing. Column-only grants keep the original
+plan and its ordinary permission checks. Missing row or distinct counts
+also keep the original. For each
 column, estimate the probability that two non-NULL draws agree by
 summing squared most-common-value
 frequencies conditional on non-NULL and distributing the residual mass

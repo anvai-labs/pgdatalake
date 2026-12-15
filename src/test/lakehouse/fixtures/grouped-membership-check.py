@@ -162,9 +162,13 @@ def check(sql, endpoint, ddl, calls):
                 explain + "RESET ROLE;" + f"GRANT {acl} TO PUBLIC; SET ROLE membership_reader;" + marker +
                 explain).split("---NEXT---")
     assert ["Filter: (count(DISTINCT" in plan for plan in plans] == [True, False, True], plans
+    # Only a table grant admits the early cost estimate. The same query
+    # remains executable with grants on just the referenced columns.
+    reader = auto + "SET ROLE membership_reader; "
+    expect(membership(), True, reader)
+    assert sql(reader + membership()) == "3996"
     sql("REVOKE SELECT ON remote.signals FROM membership_reader; "
         "GRANT SELECT (serial_id, device, source_id) ON remote.signals TO membership_reader")
-    reader = auto + "SET ROLE membership_reader; "
     expect(membership(), False, reader)
     assert sql(reader + membership()) == "3996"
     # A local relation must stay outside the matcher even when all other

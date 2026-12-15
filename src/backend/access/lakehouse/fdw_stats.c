@@ -1249,7 +1249,7 @@ lakehouse_column_estimate(RangeTblEntry *rte, AttrNumber attnum,
 	double		nonnull;
 
 	if (attnum <= 0 || rte->securityQuals || rte->tablesample ||
-		object_aclcheck(RelationRelationId, rte->relid, GetUserId(), ACL_SELECT) != ACLCHECK_OK)
+		pg_class_aclcheck(rte->relid, GetUserId(), ACL_SELECT) != ACLCHECK_OK)
 		return false;
 
 	if (lakehouse_stats_dynamic())
