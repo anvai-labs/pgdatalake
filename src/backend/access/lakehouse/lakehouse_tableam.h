@@ -159,25 +159,16 @@ extern void install_lakehouse_count_exec(void);
 struct RowsHandle;
 extern void lakehouse_telemetry_managed_file_open(struct RowsHandle *rows);
 extern void install_lakehouse_telemetry(void);
+extern Oid	lakehouse_stats_destination_owner(Oid oid, const char *name, Oid extid);
 extern MemoryContext lakehouse_executor_context(void);
 extern void install_lakehouse_scan_stats(void);
-extern void lakehouse_scan_stats_record(Oid relid, const char *endpoint,
-										const char *ns_table,
-										int64 snapshot_id, int64 row_count,
-										int files_total, int files_pruned,
-										int scan_tasks, int64 total_bytes,
-										bool has_deletes);
 struct ScanSession;
-extern void lakehouse_column_stats_record(Oid relid, const char *ns_table,
-										  int64 snapshot_id, int64 rows,
-										  struct ScanSession *session,
-										  Relation rel);
+extern void lakehouse_scan_stats_guc_init(void);
+extern void lakehouse_scan_stats_record(Relation rel, struct ScanSession *session,
+										uint64 tasks, const char *endpoint,
+										const char *nsp, const char *table);
 extern void lakehouse_telemetry_guc_init(void);
-extern void lakehouse_cte_stats_hook_init(void);
 extern void lakehouse_join_guard_init(void);
-extern void lakehouse_cte_stats_hook_begin(List *entries,
-										   MemoryContext plan_ctx);
-extern void lakehouse_cte_stats_hook_end(void);
 extern void lakehouse_check_capture_read(Oid relid);
 extern bool lakehouse_rel_is_capture_bound(Oid relid);
 extern int64 lakehouse_managed_cut_count(Oid relid);

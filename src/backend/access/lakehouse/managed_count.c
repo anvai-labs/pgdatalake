@@ -60,12 +60,7 @@
 
 #include "lakehouse.h"
 #include "lakehouse_tableam.h"
-
-/* cte_stats_hook.c (spec 19 §6.5 family C/E) */
-extern void lakehouse_cte_stats_hook_begin(List *entries,
-										   MemoryContext plan_ctx);
-extern void lakehouse_cte_stats_hook_end(void);
-extern List *collect_cte_ndv_entries(Query *parse);
+#include "cte_stats_hook.h"
 #include "lakehouse_fdw.h"
 
 extern Oid	lakehouse_am_oid(void);
@@ -330,8 +325,8 @@ lakehouse_count_exec_planner(Query *parse, const char *query_string,
 	Oid			relid = InvalidOid;
 	bool		bound = false;
 	MemoryContext entries_ctx = NULL;
-
-	extern bool lakehouse_cte_stats_hook;
+	Query	   *target;
+	Index		level;
 
 	elog(DEBUG1, "lakehouse count_exec: hook entered");
 	if (!count_exec_in_fallback && managed_count_wanted(parse, &relid,
@@ -343,6 +338,7 @@ lakehouse_count_exec_planner(Query *parse, const char *query_string,
 	}
 
 	lakehouse_agg_pullup(parse);
+	target = lakehouse_cte_target(parse, &level);
 
 	/*
 	 * family-C/E planning input (spec 19 §6.5): collect CTE discriminator
@@ -360,7 +356,7 @@ lakehouse_count_exec_planner(Query *parse, const char *query_string,
 											"lakehouse cte ndv entries",
 											ALLOCSET_SMALL_SIZES);
 		old_ctx = MemoryContextSwitchTo(entries_ctx);
-		entries = collect_cte_ndv_entries(parse);
+		entries = collect_cte_ndv_entries(target, level);
 
 		MemoryContextSwitchTo(old_ctx);
 		lakehouse_cte_stats_hook_begin(entries, entries_ctx);
@@ -371,7 +367,7 @@ lakehouse_count_exec_planner(Query *parse, const char *query_string,
 
 		PG_TRY();
 		{
-			result = lakehouse_plan_with_pivot(prev_planner_hook, parse,
+			result = lakehouse_plan_with_pivot(prev_planner_hook, target, parse,
 											   query_string, cursorOptions, boundParams, es);
 		}
 		PG_FINALLY();

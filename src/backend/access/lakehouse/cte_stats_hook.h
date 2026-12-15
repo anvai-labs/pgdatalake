@@ -9,6 +9,8 @@
 /* synthesized-distinct entry for one (CTE, column) pair */
 typedef struct CteColNdv
 {
+	Index		level;			/* Defining planner level along a single count
+								 * wrapper chain */
 	char	   *ctename;
 	char	   *colname;
 	AttrNumber	attnum;
@@ -20,6 +22,7 @@ extern void lakehouse_cte_stats_hook_init(void);
 extern void lakehouse_cte_stats_hook_begin(List *entries,
 										   MemoryContext plan_ctx);
 extern void lakehouse_cte_stats_hook_end(void);
-extern List *collect_cte_ndv_entries(Query *parse);
+extern bool lakehouse_cte_stats_hook;
+extern List *collect_cte_ndv_entries(Query *parse, Index level);
 
 #endif							/* CTE_STATS_HOOK_H */

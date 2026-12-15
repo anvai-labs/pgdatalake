@@ -234,7 +234,8 @@ def check_v3_queries(db, catalog_calls, object_calls, route, compare_trino, rust
             assert lineage == base[:live], (name, lineage, base[:live])
             assert int(scoped.trino(f"SELECT count(*) FROM {external}")) == len(expected), name
 
-        scores = json.loads(sql(db, f"SELECT json_agg(score ORDER BY score) FROM {name}"))
+        capture = "SET lakehouse.telemetry = on; " if managed_reader else ""
+        scores = json.loads(sql(db, capture + f"SELECT json_agg(score ORDER BY score) FROM {name}"))
         assert scores == expected, (name, scores)
         if managed_reader:
             assert recorded_storage() is None, "storage attempt telemetry should default off"
@@ -270,7 +271,7 @@ def check_v3_queries(db, catalog_calls, object_calls, route, compare_trino, rust
             if compare_trino:
                 receipt["surviving_equal_score_file"] = lineage[-1][3]
             if managed_reader:
-                meter = "SET lakehouse.telemetry_storage_attempts = on;"
+                meter = capture + "SET lakehouse.telemetry_storage_attempts = on;"
 
                 def managed(statement, *, capture=False):
                     return sql(db, f"{meter if capture else ''} SET ROLE {managed_reader}; {statement}")

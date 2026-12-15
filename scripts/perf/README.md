@@ -10,6 +10,10 @@ tables) + the Iceberg loaders `write_tpcds_iceberg.py` (one commit per
 table; refuses an existing table) and `write_tpch_iceberg.py` (env
 TPCH_SRC/TPCH_NS — it loads any parquet dir into any namespace).
 
+**Query events and scan statistics default to off on the fork.**
+[Enable capture for diagnostics](capture-policy.md) and record the settings
+with the measurements. Full collection adds commit work and WAL to reads.
+
 ## What runs where
 
 | Piece | Engine | Role |
@@ -509,8 +513,8 @@ python3 scripts/perf/tpcds_sweep.py --dsn "$DSN" --cohort sf10-smoke10 --out rec
 - The two arms' digests must agree for every query that completed in both.
 
 `--pass plan` explains each query in a fresh backend and in a warm one (cold
-and warm planning). `--pass list` runs once with
-`lakehouse.telemetry_storage_attempts` on and reads the object-store LIST
+and warm planning). `--pass list` runs once with both
+`lakehouse.telemetry` and `lakehouse.telemetry_storage_attempts` on and reads the object-store LIST
 attempts from `lakehouse.query_stats`, the leader's only. `--pass diagnostic`
 runs the arms with `enable_nestloop = off`: a diagnostic, never a baseline.
 A pass takes an exclusive lock on `--lock-file` for its whole run.

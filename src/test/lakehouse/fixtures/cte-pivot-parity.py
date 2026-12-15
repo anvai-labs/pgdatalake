@@ -113,6 +113,7 @@ def check(seed):
             sql(db, sparse)
             for n, copies in [(4, 64), (11, 16), (78, 16)]:
                 query = (QUERIES / f"query{n}.sql").read_text()
+                wrapped = f"SELECT count(*) FROM ({query.strip().rstrip(';')}) q;"
                 rows = oracle.execute(query).fetchall()
                 expected = ["|".join("<NULL>" if x is None else x for x in row) for row in rows]
                 assert sum(row[0] == "shared" for row in rows) == copies, (n, rows)
@@ -123,8 +124,9 @@ def check(seed):
                     for fold in ("off", "on"):
                         actual = postgres(db, query, fold, hashagg)
                         assert actual == expected, (seed, n, hashagg, fold, actual, expected)
+                        assert postgres(db, wrapped, fold, hashagg) == [str(len(rows))]
                 print(f"q{n} seed={seed} rows={len(rows)} duplicates_checked={copies} "
-                      f"postgres_plans=4 duckdb={duckdb.__version__}")
+                      f"postgres_plans=8 duckdb={duckdb.__version__}")
     finally:
         sql("postgres", f"DROP DATABASE {db}")
 

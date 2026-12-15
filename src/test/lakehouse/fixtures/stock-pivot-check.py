@@ -133,6 +133,14 @@ def exercise(db, oracle, root):
             rows = oracle.execute(query).fetchall()
             assert sum(row[0] == "shared" for row in rows) == copies
             expected = ["|".join("<NULL>" if x is None else x for x in row) for row in rows]
+            wrapped = f"SELECT count(*) FROM ({query.strip().rstrip(';')}) q;"
+            check_plan(db, wrapped, "public", "on", False)
+            check_plan(db, wrapped, "remote", None, False)
+            check_plan(db, wrapped, "remote", "on", True)
+            for setting in ("off", "on"):
+                count = sql(db, LOAD + f"SET search_path = remote; SET lakehouse.cte_pivot = {setting}; "
+                            + wrapped)
+                assert count == str(len(rows)), (n, setting, count)
             check_plan(db, query, "public", "on", False)
             check_plan(db, query, "unrelated", "on", False)
             check_plan(db, query.replace("store_sales", "unrelated.store_sales"), "remote", "on", False)
@@ -160,12 +168,15 @@ def exercise(db, oracle, root):
                   f"foreign_scans={plan.count('Foreign Scan')} filtered_aggregates=yes "
                   "merge=yes heap=unchanged materialized=unchanged partition=unchanged inheritance=unchanged")
             if n == 11:
-                pivot.check_prepared_permissions(db, query, expected, """
+                grants = """
                     GRANT USAGE ON SCHEMA remote TO {role};
                     GRANT SELECT ON ALL TABLES IN SCHEMA remote TO {role};
                     CREATE USER MAPPING FOR {role} SERVER catalog OPTIONS
                         (s3_access_key 'fixture', s3_secret_key 'fixture-secret');
-                """, LOAD + "SET search_path = remote; ")
+                """
+                for statement, result in [(query, expected), (wrapped, [str(len(rows))])]:
+                    pivot.check_prepared_permissions(db, statement, result, grants,
+                                                     LOAD + "SET search_path = remote; ")
                 print("generic plan merged across role/grant changes = yes/no/yes/no")
                 check_handler_metadata(db, query)
         assert sql(db, LOAD + "SHOW lakehouse.cte_pivot") == "off"

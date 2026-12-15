@@ -72,11 +72,6 @@ static int	cte_stats_depth = 0;	/* re-entrancy guard around
 
 bool		lakehouse_cte_stats_hook = true;
 
-void		lakehouse_cte_stats_hook_init(void);
-void		lakehouse_cte_stats_hook_begin(List *entries,
-										   MemoryContext plan_ctx);
-void		lakehouse_cte_stats_hook_end(void);
-
 static get_relation_stats_hook_type prev_stats_hook = NULL;
 static bool stats_hook_installed = false;
 
@@ -617,7 +612,8 @@ cte_stats_hook(PlannerInfo *root, RangeTblEntry *rte, AttrNumber attnum,
 		{
 			CteColNdv  *e = (CteColNdv *) lfirst(lc);
 
-			if (e->attnum == attnum && strcmp(e->colname, colname) == 0 &&
+			if (root->query_level == e->level + rte->ctelevelsup &&
+				e->attnum == attnum && strcmp(e->colname, colname) == 0 &&
 				strcmp(e->ctename, ctename) == 0)
 			{
 				if (e->ndv >= 2)
@@ -695,16 +691,16 @@ lakehouse_cte_stats_hook_end(void)
 }
 
 /*
- * collect_cte_ndv_entries (called from the planner hook): walk the TOP
- * LEVEL query's equality quals and record, per multiply-referenced CTE,
+ * collect_cte_ndv_entries (called from the planner hook): walk the selected
+ * query's equality quals and record, per multiply-referenced CTE,
  * (a) the DISTINCT literals its discriminator columns are compared against,
  * and (b) CTE self-join equi-join keys (Var(ref1, a) = Var(ref2, a)).
- * Top level only — q4's six references are top-level, and deeper levels
- * carry their own rtables (wrong-level Var resolution would miskey).
+ * Resolve Vars only against the selected range table.
  * Returns entries built in the caller's current context.
  */
 typedef struct CteNdvWalkContext
 {
+	Index		level;
 	Query	   *parse;
 	List	   *entries;
 	List	   *seen_keys;		/* int64 identity keys, per-walk dedupe */
@@ -727,6 +723,7 @@ cte_find_or_add_entry(CteNdvWalkContext *ctx, const char *ctename,
 			return e;
 	}
 	entry = (CteColNdv *) palloc0(sizeof(CteColNdv));
+	entry->level = ctx->level;
 	entry->ctename = pstrdup(ctename);
 	entry->colname = pstrdup(col);
 	entry->attnum = attnum;
@@ -819,7 +816,7 @@ cte_qual_walker(Node *node, void *context)
 				RangeTblEntry *rte = rt_fetch(var->varno,
 											  ctx->parse->rtable);
 
-				if (rte->rtekind == RTE_CTE && rte->ctename != NULL &&
+				if (rte->rtekind == RTE_CTE && rte->ctelevelsup == 0 && rte->ctename != NULL &&
 					!cst->constisnull)
 				{
 					const CommonTableExpr *cte =
@@ -879,12 +876,13 @@ cte_qual_walker(Node *node, void *context)
 }
 
 List *
-collect_cte_ndv_entries(Query *parse)
+collect_cte_ndv_entries(Query *parse, Index level)
 {
 	CteNdvWalkContext ctx;
 	List	   *kept = NIL;
 	ListCell   *lc;
 
+	ctx.level = level;
 	ctx.parse = parse;
 	ctx.entries = NIL;
 	ctx.seen_keys = NIL;
