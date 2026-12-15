@@ -1,13 +1,15 @@
 """Measure local DuckDB scratch transfers and full replay after a capacity refusal."""
 import argparse
 from concurrent.futures import ProcessPoolExecutor
+from concurrent.futures.process import BrokenProcessPool
 from contextlib import contextmanager
 from functools import partial
 import json
 import multiprocessing
 from pathlib import Path
 import random
-from tempfile import TemporaryDirectory
+from shutil import rmtree
+from tempfile import TemporaryDirectory, mkdtemp
 from time import perf_counter_ns
 
 import published_join as join
@@ -98,21 +100,83 @@ def peak_rss():
     return int(hwm.split()[1]) * 1024
 
 
+class WorkerDrainFailure(RuntimeError):
+    """Exit could not be verified. Retain all job credit and scratch."""
+
+
 class ScratchCleanupFailure(RuntimeError):
     """The coordinator cannot establish that this attempt released its disk."""
 
 
-def isolated(*args):
-    # The pool must reap the worker before its parent removes any live spill.
-    scratch = TemporaryDirectory()
+class _ObservedChild(multiprocessing.context.SpawnProcess):
+    """A successful Future alone cannot prove the worker exited normally."""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        # One writer. The coordinator reads only after shutdown has joined it.
+        self.returned = multiprocessing.get_context("spawn").RawValue("b", 0)
+
+    def run(self):
+        super().run()
+        self.returned.value = 1
+
+
+class _WorkerContext(multiprocessing.context.SpawnContext):
+    """Retain the process handle without reaching inside the executor."""
+
+    def __init__(self):
+        self.children = []
+
+    def Process(self, *args, **kwargs):
+        child = _ObservedChild(*args, **kwargs)
+        self.children.append(child)
+        return child
+
+    def drain(self):
+        # Executor startup can fail between child creation and manager
+        # thread launch. Only touch this pool's own process handles.
+        for child in self.children:
+            if child.pid is None:
+                # An interrupted start can leave a live process before
+                # Python publishes its handle. Never infer absence here.
+                raise RuntimeError("unknown worker PID")
+            if child.exitcode is None:
+                child.kill()
+            child.join()
+            if child.exitcode is None:
+                raise RuntimeError("unreaped worker")
+
+    def check_exit(self):
+        if len(self.children) != 1:
+            raise BrokenProcessPool("expected exactly one worker")
+        child, = self.children
+        if child.exitcode != 0 or not child.returned.value:
+            raise BrokenProcessPool("worker lost before normal shutdown")
+
+
+@contextmanager
+def worker():
+    context = _WorkerContext()
+    # No automatic directory finalizer while a child might still be alive.
+    scratch = mkdtemp()
     try:
-        with ProcessPoolExecutor(1, mp_context=multiprocessing.get_context("spawn")) as pool:
-            return pool.submit(attempt, *args, scratch_root=scratch.name).result()
+        with ProcessPoolExecutor(1, mp_context=context) as pool:
+            yield pool, scratch
+        context.check_exit()
     finally:
         try:
-            scratch.cleanup()
-        except OSError as exc:
+            context.drain()
+        except BaseException as exc:
+            raise WorkerDrainFailure("could not establish worker exit") from exc
+        try:
+            rmtree(scratch)
+        except BaseException as exc:
             raise ScratchCleanupFailure("scratch cleanup failed") from exc
+
+
+def isolated(*args):
+    with worker() as (pool, root):
+        return pool.submit(attempt, *args, scratch_root=root).result()
 
 
 def cycle(cases, strategy, mode, shared, scratch_mib, *, peak_limit=None):
