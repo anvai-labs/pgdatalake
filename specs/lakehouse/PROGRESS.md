@@ -301,6 +301,11 @@ SF10 qualification remains open.
 
 ## Published reader and current dependency order
 
+2026-12-15 · [Local batch transcript](modules/fixtures/join-batch-20261215.txt)
+compares one child per assignment with a single child per bounded job.
+[08h](modules/08h-published-join-controls.md#bounded-process-reuse--2026-12-15)
+keeps grants live and each SQL engine private. No routing default changed.
+
 2026-12-15 · [Individual assignment logs](modules/fixtures/join-owner-logs-20261215.txt)
 cover serial and engine execution plus a compacted input with an idle
 lane. [08h](modules/08h-published-join-controls.md#individual-assignment-accounting--2026-12-15)

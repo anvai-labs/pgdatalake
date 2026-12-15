@@ -102,17 +102,23 @@ class ScratchCleanupFailure(RuntimeError):
     """The coordinator cannot establish that this attempt released its disk."""
 
 
-def isolated(*args):
+@contextmanager
+def worker():
     # The pool must reap the worker before its parent removes any live spill.
     scratch = TemporaryDirectory()
     try:
         with ProcessPoolExecutor(1, mp_context=multiprocessing.get_context("spawn")) as pool:
-            return pool.submit(attempt, *args, scratch_root=scratch.name).result()
+            yield pool, scratch.name
     finally:
         try:
             scratch.cleanup()
         except OSError as exc:
             raise ScratchCleanupFailure("scratch cleanup failed") from exc
+
+
+def isolated(*args):
+    with worker() as (pool, root):
+        return pool.submit(attempt, *args, scratch_root=root).result()
 
 
 def cycle(cases, strategy, mode, shared, scratch_mib, *, peak_limit=None):

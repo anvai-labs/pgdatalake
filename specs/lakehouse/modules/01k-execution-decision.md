@@ -227,3 +227,20 @@ The [worker-loss control](08h-published-join-controls.md#worker-loss-under-admis
 gives the coordinator ownership of each attempt's scratch directory.
 An abrupt worker exit with no reply stops that cycle. Require successful
 cleanup before releasing disk credit. The coordinator must remain alive.
+
+### Process lifetime within a local job — 2026-12-15
+
+For [the 08h comparison](08h-published-join-controls.md#bounded-process-reuse--2026-12-15)
+the host may keep one child through a short, fixed batch owned by one
+caller. Compare with a fresh child per assignment at the same budget.
+The admitted unit is the entire batch. No cross-job worker queue, idle
+pool or shared DuckDB session is needed. Reuse amortizes interpreter
+startup and checks on a fixed set of executable files. It cannot extend
+a grant, carry reader state between requests or establish a production
+trust root. Preserve the fresh process as the isolation control.
+
+The host retains the slot, process allowance and scratch credit even
+between submissions. On cancellation or loss, discard every partial
+answer and drain the child before reclaiming scratch. Only a new
+admission can start another job. Durable publication and winner recovery
+remain host decisions outside this experiment.

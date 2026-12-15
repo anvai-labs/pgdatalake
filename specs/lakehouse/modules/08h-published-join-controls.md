@@ -386,6 +386,71 @@ the published join suite under Host admission. The singleton cases use the
 delete phase and the isolated compacted phase. Neither changes the full
 pressure matrix.
 
+## Bounded process reuse — 2026-12-15
+
+Use a fixed tuple of one to eight assignments from one trusted synthetic
+caller with a single policy generation. Fail closed on mixed policy,
+revocation, cancellation, file drift, incomplete results, capacity
+refusal, memory overrun or worker loss. The host supplies a live check
+for the entire tuple. Check before opening input, before dispatch,
+after completion and at release. Cancellation is cooperative at these
+boundaries. A running SQL statement may finish. Never expose a prefix.
+
+Keep one admission across the entire batch in both arms. Either spawn
+a child for each assignment or keep one until the batch ends. Check the
+child's Python executable, DuckDB library and experiment code against a
+locally established fingerprint at process start. This assumes trusted,
+immutable local installation files. It measures matching bytes, without
+attesting loaded code. Never cache authorization. Recheck the Parquet
+inventory around every execution, compare the ordered replies with SQLite
+and record each engine's file traffic. Close all SQL engines and clear
+their scratch before the next assignment. A retained interpreter can
+retain allocator memory. Check its cumulative high-water mark after
+each assignment. Drain and reap before releasing credit, including on
+the final cancellation check. Keep the disk charge on cleanup failure.
+
+Run the [batch harness](../../../scripts/qualification/published_join_batch.py)
+on Linux with the versions under Reproduce. The same admission holds
+512 MiB for the coordinator, 384 MiB for one child, 64 MiB for drain and
+256 MiB for scratch throughout each batch. The approved fingerprint hashes
+the interpreter, DuckDB library and four experiment modules once before
+the sweep. Each new child hashes the same files before receiving any work.
+
+```sh
+python -m unittest discover -s scripts/qualification -p 'test_published_join*.py' -v
+python scripts/qualification/published_join_batch.py /tmp/batch.json --rounds 5
+```
+
+The [Linux transcript](fixtures/join-batch-20261215.txt) records five
+shuffled blocks over the repeated-key fixture at scale 2048. Each batch
+runs the initial dimension, changed dimension, delete and rewrite in
+order. All 120 phase answers matched SQLite. Every batch logged 481,213
+Parquet bytes through DuckDB and zero scratch transfers. Each phase
+rebuilt eight file summaries. File verification reads are outside those
+counters.
+
+| Assignment | Four fresh children, median ms | One child, median ms |
+|---|---:|---:|
+| Serial | 1605.673 | 478.578 |
+| Alternating | 1643.585 | 498.572 |
+| Weighted | 1677.495 | 492.830 |
+
+Batch time includes process startup and exit, identity checks, file
+verification, query work, local IPC and cleanup. Startup sums the times
+to open each child and receive its fingerprint. Phase time sums the
+join timers inside the child. These are components of the batch and
+exclude different overheads. Peak is the largest child high-water
+sample before reply serialization. Input generation and parent fingerprint
+setup are outside timing. This short local comparison supports reuse
+within an admitted batch on this workload. It gives no production
+latency bound, routing default, cross-tenant sharing or remote result.
+
+The [tests](../../../scripts/qualification/test_published_join_batch.py)
+exercise two jobs over the same files with independent grant decisions,
+a contender at the capacity limit, cancellation at delivery, damaged
+inputs and abrupt process loss with live spill after the first reply.
+The host discards the first reply and reclaims the worker's scratch.
+
 ## Superseded
 
 2026-12-15 · “Each engine must show some Parquet traffic even on refusal.”
