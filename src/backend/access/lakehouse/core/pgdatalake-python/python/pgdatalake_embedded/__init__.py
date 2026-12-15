@@ -4,6 +4,8 @@ from hashlib import sha256
 import json
 
 from . import _native
+from ._native import ReadCancellation as ReadCancellation
+from ._native import ReaderAdmission as ReaderAdmission
 from ._native import ReaderCache as ReaderCache
 from ._native import ReleasePin as ReleasePin
 
@@ -69,7 +71,7 @@ class RecordedRun:
 
 def scan_local(enrollment, run, *, directory, published_root, metadata_uri, metadata_sha256,
                authorize, on_batch, max_batches=16, max_bytes=64 * 1024 * 1024,
-               read_window_growth="off"):
+               read_window_growth="off", admission=None, cancellation=None):
     """Deliver owned PyArrow batches. authorize() returns the current generation or None.
 
     Both callbacks run synchronously on the calling thread. Raising from either
@@ -80,13 +82,15 @@ def scan_local(enrollment, run, *, directory, published_root, metadata_uri, meta
     if enrollment.validator_limits is not None or run.validator_sha256 is not None:
         raise ValueError("S3 validator evidence requires an S3 route")
     worker = _worker(enrollment, run, published_root, authorize, on_batch, max_batches, max_bytes,
-                     read_window_growth)
+                     read_window_growth, admission=admission, cancellation=cancellation)
     worker.scan_local(directory, metadata_uri, metadata_sha256)
 
 
 def _worker(enrollment, run, published_root, authorize, on_batch, max_batches, max_bytes,
-            read_window_growth, reader_cache=None, native_catalog=None):
+            read_window_growth, reader_cache=None, native_catalog=None, *,
+            admission=None, cancellation=None):
     config = dict(asdict(enrollment), run_id=run.run_id, alias=run.alias,
                   published_root=published_root, max_batches=max_batches, max_bytes=max_bytes,
                   read_window_growth=read_window_growth, native_catalog=native_catalog)
-    return _native.Worker(json.dumps(config), run.request, run.record, authorize, on_batch, reader_cache)
+    return _native.Worker(json.dumps(config), run.request, run.record, authorize, on_batch,
+                          reader_cache, (admission, cancellation))

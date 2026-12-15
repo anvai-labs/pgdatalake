@@ -159,13 +159,58 @@ def read(root, published_root, pointer):
             assert "budget" in str(error) and len(held) == 1, error
         else:
             raise AssertionError("retained Arrow arrays exceeded the one-batch budget")
+    from pgdatalake_embedded import ReaderAdmission, ReadCancellation
+    from unittest import TestCase
+    raises = TestCase().assertRaisesRegex
+    pool = ReaderAdmission(max_streams=1, max_batches=1, max_bytes=4096)
+    stop = ReadCancellation()
+    slices = []
+
+    def interrupt(batch):
+        assert pool.active_streams == pool.retained_batches == 1
+        assert 0 < pool.retained_bytes <= 4096
+        missing = root / "missing"
+        with raises(PermissionError, "denied"):
+            scan(lambda: None, batches.append, directory=missing, admission=pool)
+        with raises(RuntimeError, "stream limit"):
+            scan(lambda: 7, batches.append, directory=missing, admission=pool)
+        slices.append(batch.column(0).slice(0, 1))
+        stop.cancel()
+
+    with raises(RuntimeError, "interrupted"):
+        scan(lambda: 7, interrupt, admission=pool, cancellation=stop)
+    assert pool.active_streams == 0 and pool.retained_batches == len(slices) == 1
+    with raises(RuntimeError, "budget"):
+        scan(lambda: 7, batches.append, admission=pool)
+    slices.clear()
+    assert pool.retained_batches == pool.retained_bytes == 0
+    with raises(RuntimeError, "interrupted"):
+        scan(lambda: 7, batches.append, admission=pool, cancellation=stop)
+    with raises(FileNotFoundError, ""):
+        scan(lambda: 7, batches.append, admission=pool, directory=root / "missing")
+    retry = []
+    scan(lambda: 7, lambda batch: retry.append(batch.num_rows), admission=pool)
+    assert sum(retry) == 6 and pool.active_streams == pool.retained_batches == 0
+    cases.append("shared_admission_and_cancel")
+
+    count_pool = ReaderAdmission(1, 1, 0)
+    held = []
+    with raises(RuntimeError, "budget"):
+        scan(lambda: 7, held.append, assignment=count_only, admission=count_pool)
+    assert count_pool.retained_batches == 1 and count_pool.retained_bytes == 0
+    held.clear()
+    with raises(RuntimeError, "budget"):
+        scan(lambda: 7, held.append, admission=count_pool)
+    assert not held and count_pool.retained_batches == 0
+    cases.append("shared_count_only")
+
     original = LookupError("sink closed")
     def fail(_batch):
         raise original
     try:
-        scan(lambda: 7, fail)
+        scan(lambda: 7, fail, admission=pool)
     except LookupError as error:
-        assert error is original
+        assert error is original and pool.active_streams == 0
     else:
         raise AssertionError("sink error lost")
     try:

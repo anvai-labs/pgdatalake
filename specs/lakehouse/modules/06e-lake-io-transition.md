@@ -215,6 +215,22 @@ in the standalone Rust build and the installed Python wheel against the
 same signed two-table vector. Retain per-host assignment recovery and
 attempt lifetimes. Qualify any shared store separately before deployment.
 
+### Resource ownership at the host boundary · 2026-12-14
+
+The first admission contract in [02d](02d-embedded-published-reader.md#host-admission-for-recorded-reads--2026-12-14)
+is additive to recorded Rust and installed Python local and Glue reads.
+The embedding scheduler owns a process budget and creates a cancellation
+token per attempt. A host can share capacity across bindings while keeping
+separate grants and cache owners. Test saturation, cancellation and surviving
+Arrow slices before switching a consumer pin.
+
+PostgreSQL retains server-wide file-open admission across FDW and managed
+backends. A process handle cannot replace that control. After a Reader pin
+upgrade ProximaDB must attach the owner before dispatch to either directory
+or remote storage. Keep engine task permits, spill limits and attempt
+recovery in the engine. Require consumer evidence before claiming either
+adapter enforces aggregate retained bytes.
+
 ### In-tree dependency check
 
 **2026-12-14 · Stage B build contract.** Build one package in two

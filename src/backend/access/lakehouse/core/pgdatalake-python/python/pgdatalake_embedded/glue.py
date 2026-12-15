@@ -43,7 +43,8 @@ class GlueTable:
 
 def scan_glue(enrollment, run, *, table, published_root, storage_endpoint, region, access_key_id,
               secret_access_key, authorize, on_batch, max_batches=16, max_bytes=64 * 1024 * 1024,
-              read_window_growth="off", reader_cache=None, validator_sidecar=None):
+              read_window_growth="off", reader_cache=None, validator_sidecar=None,
+              admission=None, cancellation=None):
     """Resolve the table once under the current grant and stream its recorded pin.
 
     The host supplies a Glue client, scoped static S3 credentials and the approved
@@ -68,6 +69,7 @@ def scan_glue(enrollment, run, *, table, published_root, storage_endpoint, regio
     if reader_cache is not None or evidence is not None:
         identity = table.identity()
     worker = _worker(enrollment, run, published_root, authorize, on_batch, max_batches, max_bytes,
-                     read_window_growth, reader_cache, native_catalog=identity)
+                     read_window_growth, reader_cache, native_catalog=identity,
+                     admission=admission, cancellation=cancellation)
     worker.scan_s3(storage_endpoint, region, (access_key_id, secret_access_key),
                    lambda: table.metadata_uri(published_root), evidence)

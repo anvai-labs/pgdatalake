@@ -16,7 +16,8 @@ use pgdatalake_core::{
             S3DataValidatorLimits, S3DataValidators,
         },
         s3_run::S3PublishedTable,
-        ReadCancellation, ReadWindowGrowth, RetainedBatch, StorageCredentials, VisibleReadError,
+        ReadCancellation, ReadWindowGrowth, ReaderAdmission as CoreAdmission, RetainedBatch,
+        StorageCredentials, VisibleReadError,
     },
     storage::StorageError,
 };
@@ -159,8 +160,58 @@ impl ReaderCache {
     }
 }
 
+/// Process-local capacity shared across recorded scans.
+#[pyclass(frozen)]
+struct ReaderAdmission(CoreAdmission);
+
+#[pymethods]
+impl ReaderAdmission {
+    #[new]
+    fn new(max_streams: usize, max_batches: usize, max_bytes: usize) -> Self {
+        Self(CoreAdmission::new(max_streams, max_batches, max_bytes))
+    }
+
+    #[getter]
+    fn active_streams(&self) -> usize {
+        self.0.active_streams()
+    }
+
+    #[getter]
+    fn retained_batches(&self) -> usize {
+        self.0.retained_batches()
+    }
+
+    #[getter]
+    fn retained_bytes(&self) -> usize {
+        self.0.retained_bytes()
+    }
+}
+
+/// Cooperative cancellation for a single attempt. Create a fresh token to retry.
+#[pyclass(frozen, name = "ReadCancellation")]
+struct Cancellation(ReadCancellation);
+
+#[pymethods]
+impl Cancellation {
+    #[new]
+    fn new() -> Self {
+        Self(ReadCancellation::default())
+    }
+
+    fn cancel(&self) {
+        self.0.cancel();
+    }
+}
+
+type Controls<'py> = (
+    Option<PyRef<'py, ReaderAdmission>>,
+    Option<PyRef<'py, Cancellation>>,
+);
+
 #[pyclass(frozen)]
 struct Worker {
+    admission: Option<CoreAdmission>,
+    cancellation: ReadCancellation,
     reader_cache: Option<pgdatalake_core::ReaderCache>,
     host: Host,
     request: RunRequest,
@@ -180,12 +231,15 @@ impl Worker {
     }
 
     fn options(&self) -> RunReadOptions {
-        let options = RunReadOptions::from(RunReadLimits {
+        let mut options = RunReadOptions::from(RunReadLimits {
             max_outstanding_batches: self.host.max_batches,
             max_retained_bytes: self.host.max_bytes,
-            cancellation: ReadCancellation::default(),
+            cancellation: self.cancellation.clone(),
         })
         .with_read_window_growth(self.host.read_window_growth);
+        if let Some(owner) = &self.admission {
+            options = options.with_admission(owner);
+        }
         match &self.host.validator_limits {
             Some(policy) => options.require_data_validators(policy.limits()),
             None => options,
@@ -238,7 +292,7 @@ impl Worker {
 #[pymethods]
 impl Worker {
     #[new]
-    #[pyo3(signature = (config, request, record, authorize, on_batch, reader_cache=None))]
+    #[pyo3(signature = (config, request, record, authorize, on_batch, reader_cache=None, controls=None))]
     fn new(
         config: &str,
         request: &[u8],
@@ -246,8 +300,12 @@ impl Worker {
         authorize: Py<PyAny>,
         on_batch: Py<PyAny>,
         reader_cache: Option<&ReaderCache>,
+        controls: Option<Controls<'_>>,
     ) -> PyResult<Self> {
+        let (admission, cancellation) = controls.unwrap_or_default();
         Ok(Self {
+            admission: admission.map(|owner| owner.0.clone()),
+            cancellation: cancellation.map_or_default(|token| token.0.clone()),
             reader_cache: reader_cache.map(|cache| cache.0.clone()),
             host: serde_json::from_str(config).map_err(|e| PyValueError::new_err(e.to_string()))?,
             request: RunRequest::decode(request)
@@ -363,6 +421,8 @@ fn native(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(wrap_pyfunction!(check_glue_selection, module)?)?;
     module.add_function(wrap_pyfunction!(validator_wire_limit, module)?)?;
     module.add_class::<release::ReleasePin>()?;
+    module.add_class::<ReaderAdmission>()?;
+    module.add_class::<Cancellation>()?;
     module.add_class::<ReaderCache>()?;
     module.add_class::<Worker>()
 }

@@ -2,7 +2,8 @@
 mod sidecar;
 
 use super::{
-    ReadCancellation, ReadWindowGrowth, RetainedBatch, VisibleBatchStream, VisibleReadError,
+    ReadCancellation, ReadWindowGrowth, ReaderAdmission, RetainedBatch, VisibleBatchStream,
+    VisibleReadError,
 };
 use crate::catalog::run_input::{RunInput, RunRecord, RunRequest, SnapshotPin};
 use crate::read_binding::BoundReadObservation;
@@ -133,6 +134,7 @@ pub struct RunReadOptions {
     hints: Vec<super::IntegerPredicate>,
     expected_schema: Option<super::SchemaRef>,
     growth: ReadWindowGrowth,
+    admission: Option<ReaderAdmission>,
     reader_cache: Option<ReaderCache>,
     required_validators: Option<S3DataValidatorLimits>,
     data_validators: Option<S3DataValidators>,
@@ -239,6 +241,14 @@ impl RunReadOptions {
         self
     }
 
+    /// Share active stream and retained Arrow limits across recorded opens.
+    /// Each attempt still enforces its own limits and cancellation token.
+    #[must_use]
+    pub fn with_admission(mut self, owner: &ReaderAdmission) -> Self {
+        self.admission = Some(owner.clone());
+        self
+    }
+
     /// Reuse validated Parquet data ranges across recorded direct S3 opens.
     /// Share a handle only within one host authorization domain. Each open
     /// still checks the assignment, grant, snapshot, deletes and object.
@@ -274,6 +284,7 @@ impl RunReadLimits {
             hints,
             expected_schema: None,
             growth: ReadWindowGrowth::Off,
+            admission: None,
             reader_cache: None,
             required_validators: None,
             data_validators: None,
@@ -410,6 +421,7 @@ pub(super) fn open_recorded<'a>(
         hints,
         expected_schema,
         growth,
+        admission,
         reader_cache,
         required_validators,
         data_validators,
@@ -448,6 +460,14 @@ pub(super) fn open_recorded<'a>(
         budget.admit(catalog.as_ref(), data_validators.as_ref())?;
         check()?;
     }
+    let permit = admission
+        .as_ref()
+        .map(|owner| {
+            owner.try_open().ok_or_else(|| {
+                VisibleReadError::Unavailable("recorded reader stream limit reached".into())
+            })
+        })
+        .transpose()?;
     let observed = observe(&io_token, &mut check);
     // A local observation can wrap an interrupted storage read in a generic error.
     io_token.check()?;
@@ -514,6 +534,13 @@ pub(super) fn open_recorded<'a>(
         })?;
         plan.set_recorded_cache(data)?;
     }
+    if let Some(owner) = admission {
+        std::sync::Arc::get_mut(&mut prepared.budget)
+            .ok_or_else(|| {
+                VisibleReadError::Unsupported("recorded budget was shared before admission".into())
+            })?
+            .attach(&owner);
+    }
     let scan = prepared.open_all(io_token)?;
     check()?;
     if let Some(attempt) = attempt {
@@ -521,6 +548,7 @@ pub(super) fn open_recorded<'a>(
     }
     Ok(RunStream {
         stream: Some(scan),
+        permit,
         check: Box::new(check),
         error: None,
     })
@@ -530,6 +558,7 @@ pub(super) fn open_recorded<'a>(
 /// pending batch. A batch already handed to the host retains its Arrow ownership.
 pub struct RunStream<'a> {
     stream: Option<VisibleBatchStream>,
+    permit: Option<crate::retained_batch::StreamPermit>,
     check: Box<dyn FnMut() -> Result<(), VisibleReadError> + 'a>,
     error: Option<VisibleReadError>,
 }
@@ -547,6 +576,7 @@ impl RunStream<'_> {
         })();
         if !matches!(&result, Ok(Some(_))) {
             self.stream = None;
+            self.permit = None;
             self.error = result.as_ref().err().cloned();
         }
         result

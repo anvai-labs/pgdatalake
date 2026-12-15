@@ -34,7 +34,9 @@ use crate::read_parallel::FileOpenQueue;
 pub use crate::read_parallel::FileOpenStats;
 pub use crate::read_tile::{ReadTileCoverage, ReadTileLimits};
 use crate::retained_batch::RetainedBatchBudget;
-pub use crate::retained_batch::{RetainedBatch, RetainedBatchError, VisibleBatchStats};
+pub use crate::retained_batch::{
+    ReaderAdmission, RetainedBatch, RetainedBatchError, VisibleBatchStats,
+};
 use crate::storage::S3ClientOptions;
 use crate::storage::{BoundedReadErrors, ReadInterrupt, StorageError};
 pub use crate::storage::{ReadCancellation, S3RequestMeter, S3RequestMetrics};

@@ -119,6 +119,7 @@ fn embedded_cache_rechecks_each_recorded_open_and_reuses_only_data() {
         &metadata,
     );
     let cache = ReaderCache::new(1 << 20, 0);
+    let admission = crate::published_reader::ReaderAdmission::new(1, 1, BYTE_BUDGET);
     let scan_route = |rest, generation: i64, owner: Option<&ReaderCache>, route: [&str; 4]| {
         let [provider, catalog, database, name] = route;
         origin.point(
@@ -168,6 +169,7 @@ fn embedded_cache_rechecks_each_recorded_open_and_reuses_only_data() {
             max_retained_bytes: BYTE_BUDGET,
             cancellation: ReadCancellation::default(),
         });
+        options = options.with_admission(&admission);
         if let Some(owner) = owner {
             options = options.with_reader_cache(owner);
         }
@@ -185,10 +187,26 @@ fn embedded_cache_rechecks_each_recorded_open_and_reuses_only_data() {
                 || Ok(metadata.clone()),
             )?
         };
+        assert_eq!(admission.active_streams(), 1);
+        let busy = origin.mark();
+        let alternate = RunReadOptions::from(RunReadLimits {
+            max_outstanding_batches: 1,
+            max_retained_bytes: BYTE_BUDGET,
+            cancellation: ReadCancellation::default(),
+        })
+        .with_admission(&admission);
+        assert!(matches!(
+            binding.open(run, fixture_credentials(), alternate, |_| grant()),
+            Err(VisibleReadError::Unavailable(detail)) if detail.contains("stream limit")
+        ));
+        assert_eq!(origin.mark(), busy);
         let mut rows = vec![];
         while let Some(batch) = stream.next_batch()? {
             rows.extend(long_column(batch.record_batch(), 0).into_iter().flatten());
         }
+        // A terminal stream can stay in scope without holding the only slot.
+        assert_eq!(admission.active_streams(), 0);
+        assert!(stream.next_batch()?.is_none());
         assert_eq!(rows, [11, 12, 20, 21, 22]);
         let requests = origin.since(mark);
         assert!(requests
