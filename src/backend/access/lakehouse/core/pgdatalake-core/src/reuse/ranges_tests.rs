@@ -647,3 +647,240 @@ fn disk_promotion_attributes_only_the_first_read_to_disk() {
     assert_eq!(read(), (Tier::Disk, vec![0; 5]));
     assert_eq!(read(), (Tier::Memory, vec![0; 5]));
 }
+
+#[cfg(feature = "host-integration")]
+fn verified_handle(origin: &Origin, owner: &ReaderCache, domain: Id) -> StorageIo {
+    let s3 = S3Options {
+        endpoint: Some(origin.endpoint.clone()),
+        region: Some("us-east-1".into()),
+        access_key_id: Some("fixture-id".into()),
+        secret_access_key: Some("fixture".into()),
+        path_style: true,
+    };
+    let loc = Location::S3 {
+        bucket: "fixture".into(),
+        key: KEY.into(),
+    };
+    let bytes = origin.object(DATA).unwrap();
+    let mut io = StorageIo::open_bound_s3(&loc, &s3)
+        .unwrap()
+        .with_declared_len(bytes.len() as u64);
+    bind_embedded(
+        &mut io,
+        &s3,
+        KEY,
+        (uuid::Uuid::from_u128(41), 42, 1),
+        &RecordedData {
+            owner: owner.clone(),
+            domain,
+            validators: Some(BTreeMap::from([(DATA.into(), test_origin::etag(&bytes))])),
+        },
+        DATA,
+    )
+    .unwrap();
+    io
+}
+
+#[test]
+#[cfg(feature = "host-integration")]
+fn verified_overlapping_misses_keep_both_probes_and_share_the_next_range() {
+    let origin = source();
+    origin.replace(DATA, vec![9; 4096]);
+    let owner = ReaderCache::new_with_coalescing(65536, 0, ValidationProbe::OneByte);
+    let a = verified_handle(&origin, &owner, [1; 32]);
+    let b = verified_handle(&origin, &owner, [1; 32]);
+    let mark = origin.mark();
+    for handle in [&a, &b] {
+        assert_eq!(handle.get_range(KEY, 0, 16).unwrap(), vec![9; 16]);
+    }
+    let checks = origin.since(mark);
+    assert_eq!(checks.len(), 2);
+    assert!(checks
+        .iter()
+        .all(|r| r.status == 206 && r.if_match.is_some()));
+    let mark = origin.mark();
+    let (first, second) = a
+        .read(async {
+            Ok(tokio::join!(
+                a.get_range_async(KEY, 128, 256),
+                b.get_range_async(KEY, 128, 256)
+            ))
+        })
+        .unwrap();
+    assert_eq!(first.unwrap(), vec![9; 256]);
+    assert_eq!(second.unwrap(), vec![9; 256]);
+    assert_eq!(origin.since(mark).len(), 1);
+}
+
+#[cfg(feature = "host-integration")]
+fn stall_verified_miss<'a>(owner: &'a ReaderCache, handle: &StorageIo) -> flights::Leader<'a> {
+    let lease = handle.data_lease.as_ref().unwrap();
+    let key = flights::Key {
+        id: lease.id,
+        len: lease.len,
+        pin: lease.required.clone().unwrap(),
+        start: 128,
+        size: 256,
+    };
+    let flights::Claim::Lead(guard) = flights::claim(&owner.pool, key) else {
+        panic!("expected a free slot")
+    };
+    guard
+}
+
+#[test]
+#[cfg(feature = "host-integration")]
+fn verified_waiter_cancellation_and_timeout_do_not_steal_the_producers_slot() {
+    let origin = source();
+    origin.replace(DATA, vec![9; 4096]);
+    let owner = ReaderCache::new_with_coalescing(65536, 0, ValidationProbe::OneByte);
+    let handle = verified_handle(&origin, &owner, [1; 32]);
+    handle.get_range(KEY, 0, 16).unwrap();
+    let guard = stall_verified_miss(&owner, &handle);
+    let mark = origin.mark();
+    let token = crate::storage::ReadCancellation::default();
+    let interrupted = handle.clone().with_cancellation(token.clone());
+    handle
+        .read(async {
+            let mut read = Box::pin(interrupted.get_range_async(KEY, 128, 256));
+            assert!(futures_util::poll!(&mut read).is_pending());
+            token.cancel();
+            drop(read);
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(origin.mark(), mark);
+    let started = std::time::Instant::now();
+    assert_eq!(handle.get_range(KEY, 128, 256).unwrap(), vec![9; 256]);
+    assert!(started.elapsed() >= std::time::Duration::from_millis(240));
+    assert_eq!(origin.since(mark).len(), 1);
+    drop(guard);
+    drop(stall_verified_miss(&owner, &handle));
+}
+
+#[test]
+#[cfg(feature = "host-integration")]
+fn verified_waiter_rechecks_cancellation_on_wakeup_before_using_cached_bytes() {
+    let origin = source();
+    origin.replace(DATA, vec![9; 4096]);
+    let owner = ReaderCache::new_with_coalescing(65536, 0, ValidationProbe::OneByte);
+    let handle = verified_handle(&origin, &owner, [1; 32]);
+    handle.get_range(KEY, 0, 16).unwrap();
+    let guard = stall_verified_miss(&owner, &handle);
+    let mark = origin.mark();
+    let token = crate::storage::ReadCancellation::default();
+    let interrupted = handle.clone().with_cancellation(token.clone());
+    handle
+        .read(async {
+            let mut read = Box::pin(interrupted.get_range_async(KEY, 128, 256));
+            assert!(futures_util::poll!(&mut read).is_pending());
+            let lease = handle.data_lease.as_ref().unwrap();
+            owner.publish(
+                lease.id,
+                lease.len,
+                lease.required.as_ref().unwrap(),
+                128,
+                &[9; 256],
+            );
+            token.cancel();
+            drop(guard);
+            assert!(matches!(read.await, Err(StorageError::ReadInterrupted)));
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(handle.get_range(KEY, 128, 256).unwrap(), vec![9; 256]);
+    assert_eq!(origin.mark(), mark);
+}
+
+#[test]
+#[cfg(feature = "host-integration")]
+fn verified_abandoned_fetch_releases_the_waiter_but_never_lends_a_grant() {
+    let origin = source();
+    origin.replace(DATA, vec![9; 4096]);
+    let owner = ReaderCache::new_with_coalescing(65536, 0, ValidationProbe::OneByte);
+    let a = verified_handle(&origin, &owner, [1; 32]);
+    let b = verified_handle(&origin, &owner, [1; 32]);
+    for handle in [&a, &b] {
+        handle.get_range(KEY, 0, 16).unwrap();
+    }
+    let mark = origin.mark();
+    a.read(async {
+        let mut first = Box::pin(a.get_range_async(KEY, 128, 256));
+        let mut second = Box::pin(b.get_range_async(KEY, 128, 256));
+        assert!(futures_util::poll!(&mut first).is_pending());
+        assert!(futures_util::poll!(&mut second).is_pending());
+        drop(first);
+        assert_eq!(second.await?, vec![9; 256]);
+        Ok(())
+    })
+    .unwrap();
+    // The cancelled request may already have reached the provider.
+    let reads = origin.since(mark);
+    assert!((1..=2).contains(&reads.len()));
+    assert!(reads
+        .iter()
+        .all(|r| r.byte_range == Some((128, Some(383))) && r.if_match.is_some()));
+    drop(stall_verified_miss(&owner, &a));
+    let fresh = verified_handle(&origin, &owner, [1; 32]);
+    let mark = origin.mark();
+    origin.revoke(true);
+    assert!(fresh.get_range(KEY, 128, 256).is_err());
+    assert_eq!(origin.since(mark).len(), 1);
+}
+
+#[test]
+#[cfg(feature = "host-integration")]
+fn verified_bad_response_never_becomes_a_shared_answer() {
+    let origin = source();
+    origin.replace(DATA, vec![9; 4096]);
+    let owner = ReaderCache::new_with_coalescing(65536, 0, ValidationProbe::OneByte);
+    let a = verified_handle(&origin, &owner, [1; 32]);
+    let b = verified_handle(&origin, &owner, [1; 32]);
+    for handle in [&a, &b] {
+        handle.get_range(KEY, 0, 16).unwrap();
+    }
+    let mark = origin.mark();
+    origin.script(DATA, Answer::FullBody);
+    let (first, second) = a
+        .read(async {
+            Ok(tokio::join!(biased; a.get_range_async(KEY,128,256),b.get_range_async(KEY,128,256)))
+        })
+        .unwrap();
+    assert!(first.is_err());
+    assert_eq!(second.unwrap(), vec![9; 256]);
+    assert_eq!(origin.since(mark).len(), 2);
+    origin.replace(DATA, vec![7; 4096]);
+    let fresh = verified_handle(&origin, &owner, [1; 32]);
+    assert!(fresh.get_range(KEY, 128, 256).is_err());
+    let isolated = verified_handle(&origin, &owner, [2; 32]);
+    assert_eq!(isolated.get_range(KEY, 128, 256).unwrap(), vec![7; 256]);
+}
+
+#[test]
+#[cfg(feature = "host-integration")]
+fn verified_misses_remain_independent_by_default_and_across_domains() {
+    let origin = source();
+    origin.replace(DATA, vec![9; 4096]);
+    let normal = ReaderCache::new(65536, 0);
+    let shared = ReaderCache::new_with_coalescing(65536, 0, ValidationProbe::OneByte);
+    let disabled = ReaderCache::new_with_coalescing(0, 0, ValidationProbe::OneByte);
+    for (cache, other_domain) in [(&normal, 1), (&shared, 2), (&disabled, 1)] {
+        let a = verified_handle(&origin, cache, [1; 32]);
+        let b = verified_handle(&origin, cache, [other_domain; 32]);
+        let mark = origin.mark();
+        for handle in [&a, &b] {
+            handle.get_range(KEY, 0, 16).unwrap();
+        }
+        let (x, y) = a
+            .read(async {
+                Ok(tokio::join!(
+                    a.get_range_async(KEY, 128, 256),
+                    b.get_range_async(KEY, 128, 256)
+                ))
+            })
+            .unwrap();
+        assert_eq!(x.unwrap(), vec![9; 256]);
+        assert_eq!(y.unwrap(), vec![9; 256]);
+        assert_eq!(origin.since(mark).len(), 4);
+    }
+}

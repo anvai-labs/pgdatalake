@@ -18,6 +18,8 @@ pub(crate) fn instance_enabled() -> bool {
     current_client().is_some_and(|c| c.available())
 }
 
+#[path = "flights.rs"]
+mod flights;
 #[path = "owner.rs"]
 mod owner;
 pub use owner::ReaderCache;
@@ -178,6 +180,7 @@ fn uncovered<T>(
 
 #[derive(Default)]
 struct Index {
+    flights: Option<flights::Flights>,
     probe: ValidationProbe,
     disk: Cold,
     evicted: Vec<(Id, File)>,
@@ -296,6 +299,7 @@ pub(crate) struct RecordedData {
 }
 
 pub(crate) struct Lease {
+    coalesce: bool,
     required: Option<Arc<str>>,
     private_backend: bool,
     probe_bytes: u64,
@@ -443,11 +447,12 @@ fn bind_in(
         private_backend,
         required,
     } = binding;
-    let (eligible, probe) = {
+    let (eligible, probe, coalesce) = {
         let index = locked(&pool);
         (
             index.capacity > 0 && (!private_backend || !index.disqualified),
             index.probe,
+            required.is_some() && index.flights.is_some(),
         )
     };
     let authority = match partition {
@@ -497,6 +502,7 @@ fn bind_in(
     let make_lease = || {
         let disk = locked(&pool).disk.clone();
         Arc::new(Lease {
+            coalesce,
             required: required.map(Arc::from),
             private_backend,
             probe_bytes: probe.bytes(len),
@@ -629,6 +635,37 @@ impl Lease {
             })
     }
 
+    fn cached(&self, pin: &Arc<str>, start: u64, size: u64) -> Option<Reply> {
+        if self.may_reuse() {
+            let hit = match &self.backend {
+                #[cfg(feature = "host-integration")]
+                Backend::Instance(client) => client.lookup(self.id, self.len, pin, start, size),
+                Backend::Local => ReaderCache::from_pool(&self.pool)
+                    .lookup_tier(&self.id, self.len, pin, start, size),
+            };
+            if let Some((tier, bytes)) = hit {
+                crate::storage::delivery_record(|d| match tier {
+                    Tier::Memory => {
+                        d.memory_hits += 1;
+                        d.memory_bytes += bytes.len() as u64;
+                    }
+                    Tier::Disk => {
+                        d.disk_hits += 1;
+                        d.disk_bytes += bytes.len() as u64;
+                    }
+                });
+                return Some((
+                    bytes,
+                    ObjectMetadata {
+                        size: self.len,
+                        e_tag: Some(pin.to_string()),
+                    },
+                ));
+            }
+        }
+        None
+    }
+
     async fn read_pinned(
         &self,
         io: &StorageIo,
@@ -696,34 +733,33 @@ impl Lease {
                 None => io.fetch_range(key, start, size, None).await,
             };
         };
+        let mut leader = None;
         let response = if let Some(response) = first {
             response
         } else {
-            if self.may_reuse() {
-                let hit = match &self.backend {
-                    #[cfg(feature = "host-integration")]
-                    Backend::Instance(client) => client.lookup(self.id, self.len, pin, start, size),
-                    Backend::Local => ReaderCache::from_pool(&self.pool)
-                        .lookup_tier(&self.id, self.len, pin, start, size),
+            if let Some(hit) = self.cached(pin, start, size) {
+                return Ok(hit);
+            }
+            if self.coalesce && self.may_reuse() {
+                let range = flights::Key {
+                    id: self.id,
+                    len: self.len,
+                    pin: pin.clone(),
+                    start,
+                    size,
                 };
-                if let Some((tier, bytes)) = hit {
-                    crate::storage::delivery_record(|d| match tier {
-                        Tier::Memory => {
-                            d.memory_hits += 1;
-                            d.memory_bytes += bytes.len() as u64;
-                        }
-                        Tier::Disk => {
-                            d.disk_hits += 1;
-                            d.disk_bytes += bytes.len() as u64;
-                        }
-                    });
-                    return Ok((
-                        bytes,
-                        ObjectMetadata {
-                            size: self.len,
-                            e_tag: Some(pin.to_string()),
-                        },
-                    ));
+                match flights::claim(&self.pool, range) {
+                    flights::Claim::Lead(guard) => leader = Some(guard),
+                    flights::Claim::Follow(receiver) => flights::wait(receiver).await,
+                    flights::Claim::Bypass => {}
+                }
+                if let Some(interrupt) = io.read_interrupt() {
+                    interrupt.check()?;
+                }
+                // Also close the race between the first miss and claiming
+                // a just-completed key. No bytes travel on the wakeup.
+                if let Some(hit) = self.cached(pin, start, size) {
+                    return Ok(hit);
                 }
             }
             let response = if self.required.is_some() {
@@ -751,6 +787,7 @@ impl Lease {
                 ),
             }
         }
+        drop(leader);
         Ok(response)
     }
 }
