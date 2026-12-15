@@ -324,42 +324,24 @@ lakehouse_BeginForeignScan(ForeignScanState *node, int eflags)
 	}
 
 	CHECK_FOR_INTERRUPTS();
-	state->session = lakehouse_OpenSessionWithProbe(&state->opts, state->rte_selector,
-													lakehouse_read_interrupted);
-	CHECK_FOR_INTERRUPTS();
-	lakehouse_instance_configure(state->session, &state->opts);
-
-	/*
-	 * A shared CTE restriction was pushed into this scan under a
-	 * conversion-exactness proof made while planning.  A cached plan outlives
-	 * an Iceberg schema promotion, so the proof is checked against the schema
-	 * of the session just opened, before anything is pruned. Once it no
-	 * longer holds the session is opened again with the scan's own
-	 * restrictions alone: the plan keeps the shared one among its local
-	 * quals, so the rows are the same, and the scan prunes, and converts,
-	 * exactly as the freshly planned statement does with the shared
-	 * restriction above the producer.  This runs where the session opens,
-	 * never in a parallel worker, whose session is the leader's exported
-	 * plan.
-	 */
-	if (state->exact_proof != NULL && state->predicate_json != NULL &&
-		!lakehouse_session_exact_proof_holds(state->session,
-											 state->exact_proof))
 	{
-		pg_datalake_scan_free(state->session);
-		state->session = NULL;
-		state->predicate_json = NULL;
-		state->opts.predicate_json = (state->exact_rest != NULL &&
-									  state->exact_rest[0] != '\0')
-			? state->exact_rest : NULL;
-		state->exact_schema_changed = true;
-		CHECK_FOR_INTERRUPTS();
+		PgDatalakeScanPredicateGuard guard;
+		const PgDatalakeScanPredicateGuard *scan_guard = NULL;
+
+		if (state->exact_proof != NULL && state->predicate_json != NULL)
+		{
+			guard.exact_fields = state->exact_proof;
+			guard.fallback_json = state->exact_rest;
+			guard.fallback_used = &state->exact_schema_changed;
+			scan_guard = &guard;
+		}
 		state->session = lakehouse_OpenSessionWithProbe(&state->opts,
 														state->rte_selector,
-														lakehouse_read_interrupted);
-		CHECK_FOR_INTERRUPTS();
-		lakehouse_instance_configure(state->session, &state->opts);
+														lakehouse_read_interrupted,
+														scan_guard);
 	}
+	CHECK_FOR_INTERRUPTS();
+	lakehouse_instance_configure(state->session, &state->opts);
 	state->task_count = pg_datalake_scan_task_count(state->session);
 	pg_datalake_scan_file_open_configure(state->session,
 										 state->file_open.requested);
@@ -507,7 +489,7 @@ lakehouse_count_exec_resolve(ForeignScanState *node, LakehouseExecState *state)
 	session = lakehouse_OpenSessionWithProbe(&state->opts,
 											 state->count_selector[0] != '\0'
 											 ? state->count_selector : NULL,
-											 lakehouse_read_interrupted);
+											 lakehouse_read_interrupted, NULL);
 	PG_TRY();
 	{
 		state->count_value = lakehouse_count_pinned_scan(session, &state->count_from_manifest,

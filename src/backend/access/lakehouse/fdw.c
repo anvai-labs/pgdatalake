@@ -935,7 +935,8 @@ lakehouse_SelectorJson(const LakehouseOptions *opts, const char *rte_selector)
 
 static ScanSession *
 open_scan_session(LakehouseOptions *opts, const char *rte_selector,
-				  bool (*read_interrupt) (void), bool optional_estimate)
+				  bool (*read_interrupt) (void),
+				  const PgDatalakeScanPredicateGuard *guard, bool optional_estimate)
 {
 	char		errbuf[1024];
 	ScanSession *session;
@@ -954,21 +955,22 @@ open_scan_session(LakehouseOptions *opts, const char *rte_selector,
 	sel_json = lakehouse_SelectorJson(opts, rte_selector);
 
 	errbuf[0] = '\0';
-	session = pg_datalake_scan_new_bound_interruptible(opts->endpoint,
-													   opts->warehouse,
-													   opts->token ? opts->token : "",
-													   opts->namespace,
-													   opts->table,
-													   opts->s3_endpoint,
-													   opts->s3_access_key,
-													   opts->s3_secret_key,
-													   opts->predicate_json ? opts->predicate_json : "",
-													   sel_json,
-													   binding,
-													   read_interrupt,
-													   &status,
-													   errbuf,
-													   sizeof(errbuf));
+	session = pg_datalake_scan_new_guarded_interruptible(opts->endpoint,
+														 opts->warehouse,
+														 opts->token ? opts->token : "",
+														 opts->namespace,
+														 opts->table,
+														 opts->s3_endpoint,
+														 opts->s3_access_key,
+														 opts->s3_secret_key,
+														 opts->predicate_json ? opts->predicate_json : "",
+														 sel_json,
+														 binding,
+														 guard,
+														 read_interrupt,
+														 &status,
+														 errbuf,
+														 sizeof(errbuf));
 	if (session == NULL)
 	{
 		/* A cancelled read returned without a native handle to release. */
@@ -1028,20 +1030,21 @@ open_scan_session(LakehouseOptions *opts, const char *rte_selector,
 ScanSession *
 lakehouse_OpenSession(LakehouseOptions *opts, const char *rte_selector)
 {
-	return open_scan_session(opts, rte_selector, NULL, false);
+	return open_scan_session(opts, rte_selector, NULL, NULL, false);
 }
 
 ScanSession *
 lakehouse_OpenSessionWithProbe(LakehouseOptions *opts, const char *rte_selector,
-							   bool (*read_interrupt) (void))
+							   bool (*read_interrupt) (void),
+							   const PgDatalakeScanPredicateGuard *guard)
 {
-	return open_scan_session(opts, rte_selector, read_interrupt, false);
+	return open_scan_session(opts, rte_selector, read_interrupt, guard, false);
 }
 
 ScanSession *
 lakehouse_TryOpenEstimateSession(LakehouseOptions *opts, const char *rte_selector)
 {
-	return open_scan_session(opts, rte_selector, lakehouse_read_interrupted, true);
+	return open_scan_session(opts, rte_selector, lakehouse_read_interrupted, NULL, true);
 }
 
 /*

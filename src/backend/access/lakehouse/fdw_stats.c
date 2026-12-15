@@ -1419,7 +1419,7 @@ stat_conversion_exact(Form_pg_attribute attr, const PgDatalakeColumnStats *c)
  * cycle: `name:code:precision:scale` per referenced attribute, `;` between
  * attributes.  A plan that skips the conversion fence carries it, and the
  * scan checks it against the schema of the session it opened
- * (lakehouse_session_exact_proof_holds): a cached plan outlives an Iceberg
+ * before planning scan tasks: a cached plan outlives an Iceberg
  * schema promotion, and the pushed restriction must stop pruning once the
  * proof no longer holds.
  */
@@ -1533,95 +1533,6 @@ lakehouse_stats_exact_proof(Oid relid, const char *selector)
 			return pstrdup(proof->fields.data);
 	}
 	return NULL;
-}
-
-/*
- * Does the schema the scan `session` reads still hold `proof`?  Every
- * attribute of the proof must meet exactly one field of the schema by its
- * exact name (as the statistics matched it and the scan resolves it), with
- * the type the proof recorded.  Nothing is requested and nothing is
- * composed over the planned files: the session's schema is what the scan
- * converts from.  An empty proof proves nothing.
- */
-bool
-lakehouse_session_exact_proof_holds(ScanSession *session, const char *proof)
-{
-	MemoryContext ctx;
-	MemoryContext oldcxt;
-	bool		holds = true;
-	char	   *fields;
-	uint64		field_count;
-
-	if (proof == NULL || proof[0] == '\0')
-		return false;
-
-	field_count = pg_datalake_scan_field_count(session);
-	ctx = AllocSetContextCreate(CurrentMemoryContext,
-								"lakehouse exact-scan proof",
-								ALLOCSET_SMALL_SIZES);
-	oldcxt = MemoryContextSwitchTo(ctx);
-	fields = pstrdup(proof);
-	for (char *field = strtok(fields, ";"); field != NULL && holds;
-		 field = strtok(NULL, ";"))
-	{
-		char	   *scale = strrchr(field, ':');
-		char	   *prec;
-		char	   *code;
-		bool		found = false;
-		uint64		idx;
-
-		/* name:code:precision:scale, split from the end. */
-		if (scale == NULL)
-		{
-			holds = false;
-			break;
-		}
-		*scale++ = '\0';
-		prec = strrchr(field, ':');
-		if (prec == NULL)
-		{
-			holds = false;
-			break;
-		}
-		*prec++ = '\0';
-		code = strrchr(field, ':');
-		if (code == NULL)
-		{
-			holds = false;
-			break;
-		}
-		*code++ = '\0';
-
-		for (idx = 0; idx < field_count && holds; idx++)
-		{
-			const char *fname = pg_datalake_scan_field_name(session, idx);
-			int			fcode;
-			uint32		fprecision;
-			uint32		fscale;
-
-			if (fname == NULL || strcmp(fname, field) != 0)
-				continue;
-
-			/*
-			 * A second field naming the attribute: which one is read is not
-			 * decided here, as it was not while planning.
-			 */
-			if (found)
-				holds = false;
-			else if (!pg_datalake_scan_field_type(session, idx, &fcode,
-												  &fprecision, &fscale) ||
-					 fcode != atoi(code) ||
-					 fprecision != (uint32) strtoul(prec, NULL, 10) ||
-					 fscale != (uint32) strtoul(scale, NULL, 10))
-				holds = false;
-			found = true;
-		}
-		if (!found)
-			holds = false;
-	}
-	MemoryContextSwitchTo(oldcxt);
-	MemoryContextDelete(ctx);
-	return holds;
 }
 
 /*

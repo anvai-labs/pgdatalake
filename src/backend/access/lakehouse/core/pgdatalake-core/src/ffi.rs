@@ -545,6 +545,94 @@ pub unsafe extern "C" fn pg_datalake_scan_new_bound_interruptible(
     err_buf: *mut c_char,
     err_len: usize,
 ) -> *mut ScanSession {
+    pg_datalake_scan_new_guarded_interruptible(
+        endpoint,
+        warehouse,
+        token,
+        namespace,
+        table,
+        s3_endpoint,
+        s3_access_key,
+        s3_secret_key,
+        predicate_json,
+        snapshot_selector_json,
+        binding,
+        std::ptr::null(),
+        read_interrupt,
+        status_out,
+        err_buf,
+        err_len,
+    )
+}
+
+/// Select a scan predicate using the schema from the same catalog
+/// observation that will supply the scan's snapshot and tasks.
+#[repr(C)]
+pub struct PgDatalakeScanPredicateGuard {
+    pub exact_fields: *const c_char,
+    pub fallback_json: *const c_char,
+    pub fallback_used: *mut bool,
+}
+
+fn exact_fields_hold(schema: &crate::catalog::metadata::Schema, proof: &str) -> bool {
+    !proof.is_empty()
+        && proof.split(';').all(|field| {
+            let mut parts = field.rsplitn(4, ':');
+            let (Some(scale), Some(precision), Some(code), Some(name)) =
+                (parts.next(), parts.next(), parts.next(), parts.next())
+            else {
+                return false;
+            };
+            let mut matches = schema.fields.iter().filter(|field| field.name == name);
+            let Some(field) = matches.next() else {
+                return false;
+            };
+            let (actual, actual_precision, actual_scale) =
+                crate::stat_bounds::stat_type(&field.r#type);
+            matches.next().is_none()
+                && code.parse::<i32>() == Ok(actual as i32)
+                && precision.parse::<u32>() == Ok(actual_precision)
+                && scale.parse::<u32>() == Ok(actual_scale)
+        })
+}
+
+fn scan_predicate_from_json(json: &str) -> Result<Option<crate::scan::ScanPredicate>, ReadError> {
+    if json.is_empty() {
+        return Ok(None);
+    }
+    let value = serde_json::from_str(json)
+        .map_err(|e| ReadError::unsupported(format!("predicate JSON: {e}")))?;
+    crate::scan::predicate_from_json(&value)
+        .map(Some)
+        .map_err(ReadError::unsupported)
+}
+
+/// Resolve a scan and check an optional conversion proof before planning
+/// tasks from the observed snapshot.
+///
+/// # Safety
+/// Same pointer requirements as [`pg_datalake_scan_new_bound_interruptible`].
+/// If supplied, the guard and its strings must be live for the call, and
+/// its optional output must be writable.
+#[no_mangle]
+pub unsafe extern "C" fn pg_datalake_scan_new_guarded_interruptible(
+    endpoint: *const c_char,
+    warehouse: *const c_char,
+    token: *const c_char,
+    namespace: *const c_char,
+    table: *const c_char,
+    s3_endpoint: *const c_char,
+    s3_access_key: *const c_char,
+    s3_secret_key: *const c_char,
+    predicate_json: *const c_char,
+    snapshot_selector_json: *const c_char,
+    binding: *const PgDatalakeReadBinding,
+    guard: *const PgDatalakeScanPredicateGuard,
+    read_interrupt: Option<extern "C" fn() -> bool>,
+    status_out: *mut PgDatalakeReadStatus,
+    err_buf: *mut c_char,
+    err_len: usize,
+) -> *mut ScanSession {
     let _profile = crate::read_profile::Timer::new(|p| &mut p.scan_open_ns);
     let result = std::panic::catch_unwind(|| -> Result<ScanSession, ReadError> {
         let endpoint = unsafe { borrow_string(endpoint) };
@@ -561,12 +649,12 @@ pub unsafe extern "C" fn pg_datalake_scan_new_bound_interruptible(
             path_style: true,
         };
         let pred_json = unsafe { borrow_string(predicate_json) };
-        let predicate = if pred_json.is_empty() {
-            None
+        let guard = unsafe { guard.as_ref() };
+        let predicate = scan_predicate_from_json(&pred_json)?;
+        let own_predicate = if let Some(guard) = guard {
+            scan_predicate_from_json(&unsafe { borrow_string(guard.fallback_json) })?
         } else {
-            let v: serde_json::Value = serde_json::from_str(&pred_json)
-                .map_err(|e| ReadError::unsupported(format!("predicate JSON: {e}")))?;
-            Some(crate::scan::predicate_from_json(&v).map_err(ReadError::unsupported)?)
+            None
         };
         let ns_levels: Vec<&str> = namespace.split('.').collect();
         // NULL/empty selector = current snapshot (time travel: slices 18/19)
@@ -581,7 +669,13 @@ pub unsafe extern "C" fn pg_datalake_scan_new_bound_interruptible(
                     .map_err(|e| ReadError::unsupported(format!("snapshot selector: {e}")))?,
             )
         };
-        let read = if let Some(binding) = unsafe { binding.as_ref() } {
+        let (read, fallback_used) = if let Some(binding) = unsafe { binding.as_ref() } {
+            // The planning stats never prove a bound scan.
+            let predicate = if guard.is_some() {
+                own_predicate
+            } else {
+                predicate
+            };
             if binding.catalog_prefix.is_null() || warehouse.is_empty() {
                 return Err(ReadError::unsupported(
                     "bound reads require warehouse and catalog prefix options",
@@ -595,7 +689,7 @@ pub unsafe extern "C" fn pg_datalake_scan_new_bound_interruptible(
                 &endpoint,
                 token,
             )?;
-            binding
+            let read = binding
                 .scan(
                     &ns_levels,
                     &table,
@@ -604,21 +698,50 @@ pub unsafe extern "C" fn pg_datalake_scan_new_bound_interruptible(
                     selector.as_ref(),
                     read_interrupt,
                 )?
-                .prepare()?
+                .prepare()?;
+            (read, guard.is_some())
         } else {
             let client = CatalogClient::new(&endpoint, &warehouse, &token, &s3)?;
             let explicit = s3.endpoint.is_some()
                 && s3.access_key_id.is_some()
                 && s3.secret_access_key.is_some();
-            let (plan, s3, schema, authority) = client.scan_table_observed(
-                &ns_levels,
-                &table,
-                predicate.as_ref(),
-                selector.as_ref(),
-            )?;
-            PreparedReadPlan::legacy_under(plan, schema, s3, predicate, authority)?
-                .with_static_data_grant(explicit)
+            let _scope = crate::reuse::scope::implicit();
+            let observation = client.observe(&ns_levels, &table)?;
+            let schema = observation.schema()?;
+            let fallback_used = guard.is_some_and(|guard| {
+                let proof = unsafe { borrow_string(guard.exact_fields) };
+                !exact_fields_hold(&schema, &proof)
+            });
+            // An exact SQL conversion does not prove that an old file's
+            // projected names still match, for example after an Iceberg
+            // rename. Open the same files the producer would have opened.
+            // Only the producer's own predicate may prune the inventory.
+            let file_predicate = if guard.is_some() {
+                own_predicate.as_ref()
+            } else {
+                predicate.as_ref()
+            };
+            let plan = observation.plan(selector.as_ref(), file_predicate)?;
+            let row_group_predicate = if fallback_used {
+                own_predicate
+            } else {
+                predicate
+            };
+            let read = PreparedReadPlan::legacy_under(
+                plan,
+                schema,
+                observation.s3().clone(),
+                row_group_predicate,
+                observation.authority().clone(),
+            )?
+            .with_static_data_grant(explicit);
+            (read, fallback_used)
         };
+        if let Some(guard) = guard {
+            if !guard.fallback_used.is_null() {
+                unsafe { guard.fallback_used.write(fallback_used) };
+            }
+        }
         Ok(ScanSession::from_read_plan(read))
     });
     let session = result.unwrap_or_else(|panic| {
@@ -1068,41 +1191,6 @@ pub unsafe extern "C" fn pg_datalake_scan_field_name(
         Some(c) => c.as_ptr(),
         None => std::ptr::null(),
     }
-}
-
-/// The Iceberg type of the field at schema position `idx`, as the planner
-/// statistics report it: the type code, precision and scale. Reads the
-/// schema only: nothing is composed over the planned files. Returns false
-/// and writes nothing when the session is NULL or `idx` is out of range.
-///
-/// # Safety
-/// `session` must be NULL or a live handle from `pg_datalake_scan_new`;
-/// the out pointers must be valid or NULL.
-#[no_mangle]
-pub unsafe extern "C" fn pg_datalake_scan_field_type(
-    session: *mut ScanSession,
-    idx: u64,
-    out_type_code: *mut i32,
-    out_precision: *mut u32,
-    out_scale: *mut u32,
-) -> bool {
-    let Some(s) = (unsafe { session.as_ref() }) else {
-        return false;
-    };
-    let Some(field) = s.read.schema().fields.get(idx as usize) else {
-        return false;
-    };
-    let (type_code, precision, scale) = crate::stat_bounds::stat_type(&field.r#type);
-    if !out_type_code.is_null() {
-        unsafe { *out_type_code = type_code as i32 };
-    }
-    if !out_precision.is_null() {
-        unsafe { *out_precision = precision };
-    }
-    if !out_scale.is_null() {
-        unsafe { *out_scale = scale };
-    }
-    true
 }
 
 /// Composed per-column manifest statistics (spec 19 §4b): null count,

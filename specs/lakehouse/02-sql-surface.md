@@ -362,7 +362,9 @@ producers. The base filter is one integer equality or membership in a
 nonempty list of non-null constants of the same type. The planner must
 retain the scan so it can recheck the proof after schema evolution. For
 example, combining `id = 1` with a producer's `id = 3` can remove the
-scan before execution. When every attribute in an eligible producer has a
+scan before execution. The rewrite asks for a schema proof after these
+eligibility checks, so a fenced input that core planning discards makes no
+extra catalog request. When every attribute in an eligible producer has a
 PostgreSQL type that receives every value of its Iceberg field, a pushed
 restriction prunes nothing that could have failed to convert, so the
 shared filter may advance to the base scan. The proof is per referenced
@@ -387,21 +389,21 @@ pruning to matter.
 
 The shared restriction is marked when it is written, and the planner
 copies the mark along, so a scan can still tell it from the producer's own
-restrictions once both have reached the same relation. It prunes only under
-a proof made in the same planning cycle, and the proof travels with the
-plan as the fields it was made on (`fdw_private`, keyed by the relation and
-its snapshot selector), only on a scan that carries the shared restriction.
-A cached plan outlives an Iceberg schema promotion, so the scan checks the
-proof against the schema of the session it opened, before fetching rows,
-and opens again with the producer's own restrictions alone when it
-no longer holds. The plan keeps
-the shared restriction among its local quals, and the producer's own
-restrictions prune as they always did: the rows are unchanged, and the
-scan prunes and converts exactly as the freshly planned statement does,
-which keeps the shared restriction above the producer. `EXPLAIN ANALYZE`
-reports this as `Lakehouse exact-scan schema changed`. The check requests
-nothing and runs only where the session opens, never in a parallel worker
-(whose session is the leader's exported plan).
+restrictions once both have reached the same relation. The proof travels
+with the plan as the fields it was made on (`fdw_private`, keyed by the
+relation and snapshot selector). Execution checks the observed schema
+before planning the scan. A failed proof leaves the producer's own
+predicate in effect without resolving the catalog or snapshot again.
+`EXPLAIN ANALYZE` reports the fallback as `Lakehouse exact-scan schema
+changed`. Parallel workers import the leader's plan.
+
+The producer's own predicate controls file pruning. A valid proof also
+allows the shared restriction to prune row groups after the reader opens
+each retained file and validates its projection. A schema-level type proof
+cannot establish that an old file spells a renamed field the same way as
+the current schema. Keeping the producer's file set preserves that
+validation. PostgreSQL still evaluates the shared restriction as a local
+qual.
 
 **Producer boundaries (2026-12-14).** A query reading a subquery may
 forward its columns through one ungrouped, single-source wrapper at a

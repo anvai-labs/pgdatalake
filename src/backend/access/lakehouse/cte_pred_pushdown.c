@@ -1232,8 +1232,10 @@ typedef struct CteProducerShape
 	bool		has_scan_restrictions;
 	bool		has_exists;
 	bool		has_grouping_or_setop;	/* includes windows and DISTINCT */
-	bool		has_lakehouse_fdw;
 	bool		preserve_conversion;
+	Query	   *foreign_query;
+	RangeTblEntry *foreign_rte;
+	Index		foreign_rti;
 } CteProducerShape;
 
 typedef struct CteSafeCtx
@@ -1724,7 +1726,8 @@ cte_pred_body_unsafe_walker(Node *node, void *context)
 						(from != NIL && IsA(linitial(from), JoinExpr)))
 						ctx->producer->has_multiple_inputs = true;
 					if ((q->jointree != NULL && q->jointree->quals != NULL) ||
-						q->havingQual != NULL || q->hasRowSecurity)
+						q->havingQual != NULL || q->hasRowSecurity ||
+						q->limitOffset != NULL || q->limitCount != NULL)
 						ctx->producer->has_scan_restrictions = true;
 				}
 				if (!cte_pred_is_nonneg_limit(q->limitCount) ||
@@ -1759,7 +1762,6 @@ cte_pred_body_unsafe_walker(Node *node, void *context)
 							Relation	rel;
 							TupleConstr *constr;
 							bool		has_virt;
-							bool		exact;
 
 							/*
 							 * Inherited scans may resolve to hidden children,
@@ -1776,7 +1778,13 @@ cte_pred_body_unsafe_walker(Node *node, void *context)
 									!lakehouse_is_fdw_relation(rte->relid, ctx->extid))
 									return true;
 								if (!is_consumer)
-									ctx->producer->has_lakehouse_fdw = true;
+								{
+									if (ctx->producer->foreign_rte != NULL)
+										ctx->producer->has_multiple_inputs = true;
+									ctx->producer->foreign_query = q;
+									ctx->producer->foreign_rte = rte;
+									ctx->producer->foreign_rti = rti;
+								}
 							}
 							rel = table_open(rte->relid, NoLock);
 							constr = RelationGetDescr(rel)->constr;
@@ -1784,35 +1792,10 @@ cte_pred_body_unsafe_walker(Node *node, void *context)
 								(rte->securityQuals != NIL || rel->rd_rel->relispartition ||
 								 (constr != NULL && constr->num_check != 0)))
 								ctx->producer->has_scan_restrictions = true;
-							if (!is_consumer && !ctx->producer->preserve_conversion)
-							{
-								if (rte->relkind == RELKIND_FOREIGN_TABLE)
-								{
-									/*
-									 * A foreign scan's conversion can raise
-									 * only when a referenced column's
-									 * PostgreSQL type does not cover its
-									 * Iceberg field (e.g. a narrower
-									 * numeric(5,2) over decimal(7,2)). Under
-									 * `dynamic` stats the cycle already holds
-									 * the Iceberg schema, so exact scans need
-									 * no fence and push predicates down to
-									 * the base scan; unverified or narrow
-									 * scans keep the filter above the
-									 * producer.
-									 */
-									CteVarAttsCtx actx = {.varno = rti, .depth = 0, .attnums = NULL};
-
-									query_tree_walker(q, cte_pred_var_atts_walker, &actx, 0);
-									exact = lakehouse_stats_columns_exact(rte, actx.attnums);
-									if (!exact)
-										ctx->producer->preserve_conversion = true;
-									bms_free(actx.attnums);
-								}
-								else if (OidIsValid(rel->rd_rel->relam) &&
-										 rel->rd_rel->relam != HEAP_TABLE_AM_OID)
-									ctx->producer->preserve_conversion = true;
-							}
+							if (!is_consumer && rte->relkind != RELKIND_FOREIGN_TABLE &&
+								OidIsValid(rel->rd_rel->relam) &&
+								rel->rd_rel->relam != HEAP_TABLE_AM_OID)
+								ctx->producer->preserve_conversion = true;
 							has_virt = constr && constr->has_generated_virtual;
 							table_close(rel, NoLock);
 							if (has_virt)
@@ -2422,6 +2405,28 @@ cte_pred_single_integer_match(Node *qual)
 	return false;
 }
 
+/*
+ * Defer the statistics read until we know the rewrite could reach an
+ * unrestricted scan. A fenced producer may have a statically empty
+ * input that PostgreSQL would discard without asking the catalog.
+ */
+static bool
+cte_pred_foreign_input_exact(const CteProducerShape *shape, Node *qual)
+{
+	CteVarAttsCtx actx = {.varno = shape->foreign_rti, .depth = 0, .attnums = NULL};
+	bool		exact;
+
+	if (shape->has_multiple_inputs || shape->has_exists ||
+		shape->has_grouping_or_setop || shape->has_scan_restrictions ||
+		!cte_pred_single_integer_match(qual))
+		return false;
+
+	query_tree_walker(shape->foreign_query, cte_pred_var_atts_walker, &actx, 0);
+	exact = lakehouse_stats_columns_exact(shape->foreign_rte, actx.attnums);
+	bms_free(actx.attnums);
+	return exact;
+}
+
 bool
 lakehouse_cte_pred_pushdown_apply(Query *parse)
 {
@@ -2533,7 +2538,7 @@ lakehouse_cte_pred_pushdown_apply(Query *parse)
 			if (shape.has_exists && shape.has_grouping_or_setop)
 				continue;
 #ifdef LAKEHOUSE_STOCK_FDW
-			if (!shape.has_lakehouse_fdw)
+			if (shape.foreign_rte == NULL)
 				continue;
 #endif
 		}
@@ -2645,10 +2650,8 @@ lakehouse_cte_pred_pushdown_apply(Query *parse)
 			 * change the producer shape and disable native manifest COUNT(*).
 			 */
 			if ((shape.preserve_conversion ||
-				 (shape.has_lakehouse_fdw &&
-				  (shape.has_multiple_inputs || shape.has_exists ||
-				   shape.has_grouping_or_setop || shape.has_scan_restrictions ||
-				   !cte_pred_single_integer_match(combined)))) &&
+				 (shape.foreign_rte != NULL &&
+				  !cte_pred_foreign_input_exact(&shape, combined))) &&
 				cq->limitOffset == NULL && cq->limitCount == NULL)
 			{
 				producer = cte_pred_wrap_query(cq, cte, NULL);

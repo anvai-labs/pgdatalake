@@ -49,7 +49,12 @@ from tempfile import TemporaryDirectory
 from uuid import uuid4
 
 sys.path.insert(0, os.path.dirname(__file__))
-from embedded_reader_fixture import MANIFEST_LIST_SCHEMA, MANIFEST_SCHEMA, write_avro  # noqa: E402
+from embedded_reader_fixture import (  # noqa: E402
+    MANIFEST_LIST_SCHEMA,
+    MANIFEST_SCHEMA,
+    manifest_with_bounds,
+    write_avro,
+)
 from publication_fixture import sql  # noqa: E402
 import pyarrow as pa  # noqa: E402
 import pyarrow.parquet as pq  # noqa: E402
@@ -104,46 +109,50 @@ class PsqlSession:
         self.proc.wait(timeout=20)
 
 
-def build_promotion_table(directory: Path, location: str, table_uuid, big: int):
+def build_promotion_table(directory: Path, location: str, table_uuid, big: int, *, previous_name=None):
     """A two-file Iceberg table whose second snapshot promotes `v` from int
     to long: the promoted file holds `big` in a row group of its own, so a
     restriction on `id` prunes exactly the rows whose conversion can fail."""
     directory.mkdir(parents=True, exist_ok=True)
     ids = [0, 1, 2, 3, 4]
 
-    def write_file(name, v_phys, values):
+    def write_file(name, ids, v_name, v_phys, values):
         fields = [pa.field("id", pa.int32(), metadata={"PARQUET:field_id": "1"}),
-                  pa.field("v", v_phys, metadata={"PARQUET:field_id": "2"})]
+                  pa.field(v_name, v_phys, metadata={"PARQUET:field_id": "2"})]
         table = pa.Table.from_arrays([pa.array(ids, type=pa.int32()), pa.array(values, type=v_phys)],
                                      schema=pa.schema(fields))
         path = directory / name
         pq.write_table(table, path, row_group_size=3)
         return path
 
-    part0 = write_file("part-0.parquet", pa.int32(), [1, 2, 5, 3, 3])
-    part1 = write_file("part-1.parquet", pa.int64(), [1, 2, 5, big, 3])
+    initial_ids = ids if previous_name is None else [8, 9, 10, 11, 12]
+    part0 = write_file("part-0.parquet", initial_ids, previous_name or "v", pa.int32(), [1, 2, 5, 3, 3])
+    latest_type = pa.int64() if previous_name is None else pa.int32()
+    part1 = write_file("part-1.parquet", ids, "v", latest_type, [1, 2, 5, big, 3])
     schema_v0 = {"type": "struct", "schema-id": 0, "fields": [
         {"id": 1, "name": "id", "required": False, "type": "int"},
-        {"id": 2, "name": "v", "required": False, "type": "int"}]}
+        {"id": 2, "name": previous_name or "v", "required": False, "type": "int"}]}
     schema_v1 = {"type": "struct", "schema-id": 1, "fields": [
         {"id": 1, "name": "id", "required": False, "type": "int"},
-        {"id": 2, "name": "v", "required": False, "type": "long"}]}
+        {"id": 2, "name": "v", "required": False, "type": "long" if previous_name is None else "int"}]}
 
-    def manifest(name, schema, file_path, snapshot_id):
+    def manifest(name, schema, file_path, snapshot_id, file_ids):
         path = directory / name
-        write_avro(path, MANIFEST_SCHEMA, {
+        write_avro(path, manifest_with_bounds(), {
             "schema": json.dumps(schema), "schema-id": str(schema["schema-id"]),
             "partition-spec": "[]", "partition-spec-id": "0", "format-version": "2", "content": "data",
         }, [{
             "status": 1, "snapshot_id": snapshot_id, "sequence_number": snapshot_id,
             "file_sequence_number": snapshot_id,
             "data_file": {"content": 0, "file_path": f"{location}/{file_path.name}", "file_format": "PARQUET",
-                          "partition": {}, "record_count": 5, "file_size_in_bytes": file_path.stat().st_size},
+                          "partition": {}, "record_count": 5, "file_size_in_bytes": file_path.stat().st_size,
+                          "lower_bounds": [{"key": 1, "value": min(file_ids).to_bytes(4, "little", signed=True)}],
+                          "upper_bounds": [{"key": 1, "value": max(file_ids).to_bytes(4, "little", signed=True)}]},
         }])
         return path
 
-    m1 = manifest("data.avro", schema_v0, part0, 1)
-    m2 = manifest("data2.avro", schema_v1, part1, 2)
+    m1 = manifest("data.avro", schema_v0, part0, 1, initial_ids)
+    m2 = manifest("data2.avro", schema_v1, part1, 2, ids)
 
     def manifest_entry(manifest_path, snapshot_id, added):
         return {
@@ -325,6 +334,18 @@ def ab_check(db, label, query, expect_push, explain_must_contain=None):
     return out_on
 
 
+class CatalogObjects(dict):
+    """Change a fixture's catalog response after serving one LOAD."""
+    switch_after_load = None
+
+    def __getitem__(self, key):
+        data = super().__getitem__(key)
+        if self.switch_after_load is not None and key == self.switch_after_load[0]:
+            self[key] = self.switch_after_load[1]
+            self.switch_after_load = None
+        return data
+
+
 def check_lakehouse_scan_boundary(db):
     decimal = import_module("fdw-decimal-virtual-slot-check")
     location = f"s3://warehouse/{db}"
@@ -333,13 +354,13 @@ def check_lakehouse_scan_boundary(db):
         # The overflow sits in a separate row group. A foreign-side filter
         # can prune it before PostgreSQL converts the narrower numeric.
         decimal.build_decimal_table(directory, location, uuid4(), rows=4, row_group_size=3)
-        objects = {f"/warehouse/{db}/{p.name}": p.read_bytes() for p in directory.iterdir()}
+        objects = CatalogObjects({f"/warehouse/{db}/{p.name}": p.read_bytes() for p in directory.iterdir()})
         objects["/v1/config?warehouse=smoke"] = b'{"defaults": {}, "overrides": {"prefix": "enrolled"}}'
         objects[f"/v1/enrolled/namespaces/{db}/tables/dec"] = json.dumps({
             "metadata-location": f"{location}/metadata.json",
             "metadata": json.loads((directory / "metadata.json").read_bytes()),
         }).encode()
-        with decimal.revocable_origins(objects) as (endpoint, _, _):
+        with decimal.revocable_origins(objects) as (endpoint, calls, _):
             sql(db, f"""
                 CREATE SERVER decimal_catalog FOREIGN DATA WRAPPER lakehouse_fdw
                     OPTIONS (endpoint '{endpoint}', warehouse 'smoke', s3_endpoint '{endpoint}');
@@ -472,6 +493,12 @@ def check_lakehouse_scan_boundary(db):
             # values fit keeps its rows.
             for name, big in (("race", 3000000000), ("race_fit", 7)):
                 build_promotion_table(directory / name, f"{location}/{name}", uuid4(), big)
+            build_promotion_table(directory / "renamed", f"{location}/renamed", uuid4(), 7,
+                                  previous_name="v_old")
+            # Rollback changes the current snapshot without changing the table schema.
+            rolled_back = json.loads((directory / "race_fit" / "metadata2.json").read_text())
+            rolled_back["current-snapshot-id"] = 1
+            (directory / "race_fit" / "rollback.json").write_text(json.dumps(rolled_back))
             for path in directory.rglob("*"):
                 if path.is_file():
                     objects[f"/warehouse/{db}/{path.relative_to(directory)}"] = path.read_bytes()
@@ -481,7 +508,9 @@ def check_lakehouse_scan_boundary(db):
                                    "metadata": json.loads((directory / name / meta).read_bytes())}).encode()
             for name in ("dup", "punct", "casev", "race", "race_fit"):
                 objects[f"/v1/enrolled/namespaces/{db}/tables/{name}"] = table_answer(name)
+            objects[f"/v1/enrolled/namespaces/{db}/tables/renamed"] = table_answer("renamed", "metadata2.json")
             sql(db, f"""
+                CREATE FOREIGN TABLE renamed(id int, v int) SERVER decimal_catalog OPTIONS (table '{db}.renamed');
                 CREATE FOREIGN TABLE dup(id int, v int) SERVER decimal_catalog OPTIONS (table '{db}.dup');
                 CREATE FOREIGN TABLE punct(id int, "i;d" int) SERVER decimal_catalog OPTIONS (table '{db}.punct');
                 CREATE FOREIGN TABLE casev(id int, v int) SERVER decimal_catalog OPTIONS (table '{db}.casev');
@@ -524,6 +553,9 @@ def check_lakehouse_scan_boundary(db):
             race_query = ("WITH c AS (SELECT id, v FROM (SELECT id, v FROM race) s)"
                           " SELECT count(*) FROM c a, c b WHERE a.id=1 AND b.id=2;")
             fit_query = race_query.replace("FROM race)", "FROM race_fit)")
+            rename_query = race_query.replace("FROM race)", "FROM renamed)")
+            ab_error_check(db, "renamed file column remains visible", dynamic + rename_query,
+                           'is written as "v_old"', "58030", expect_filter=True)
             # The producer's own restriction is not the rewrite's: a stale
             # plan keeps pushing it, as the fresh statement does, so it
             # prunes (here: `id < 3` drops the second row group, the one
@@ -576,6 +608,8 @@ def check_lakehouse_scan_boundary(db):
                 assert sess.run(prepared + f"PREPARE pr AS {race_query}; PREPARE pf AS {fit_query};"
                                         f" PREPARE pb AS {body_query};"
                                         " EXECUTE pr; EXECUTE pf; EXECUTE pb;") == ["1", "1", "1"], "promotion: plan under schema 0"
+                assert sess.run("SET lakehouse.cte_predicate_pushdown=off;"
+                                f" PREPARE unfiltered AS {fit_query}; EXECUTE unfiltered;") == ["1"]
                 body_plan = "\n".join(sess.run(prepared + "EXPLAIN (COSTS OFF) EXECUTE pb;"))
                 assert "Subquery Scan on lh_cte_f" in body_plan and "(id < 3)" in body_plan and \
                     "lh_cte_f.id = ANY ('{1,2}'::integer[])" in body_plan, body_plan
@@ -614,6 +648,16 @@ def check_lakehouse_scan_boundary(db):
                 assert "ERROR:  22003:" in stale and 'value "3000000000" is out of range for type integer' in stale, (
                     f"promotion: the stale plan must convert the promoted value, got {stale!r}", stale)
                 assert sess.run("EXECUTE pf;") == ["4"], "promotion: the stale plan must keep its rows"
+                # A second catalog LOAD would observe a rollback here.
+                assert sess.run("SET lakehouse.reuse_scope=off;") == []
+                for statement in ("unfiltered", "pf"):
+                    objects[fit_key] = table_answer("race_fit", "metadata2.json")
+                    objects.switch_after_load = (fit_key, table_answer("race_fit", "rollback.json"))
+                    before_load = len(calls)
+                    assert sess.run(f"EXECUTE {statement};") == ["4"], statement
+                    assert calls[before_load:].count(("GET", fit_key)) == 1, calls[before_load:]
+                objects[fit_key] = table_answer("race_fit", "metadata2.json")
+                assert sess.run("RESET lakehouse.reuse_scope;") == []
                 sess.err.clear()
                 assert sess.run("EXECUTE pb;") == ["4"], (
                     "promotion with a producer restriction: the stale plan must answer like the fresh statement")
@@ -648,7 +692,7 @@ def check_lakehouse_scan_boundary(db):
                 # cycle treats as "statistics unavailable".  Both with the
                 # rewrite reading the schema and without it, and the session
                 # stays usable afterwards.
-                with decimal.revocable_origins(dict(objects), delay=lambda path: 0.3 if "/tables/race" in path else 0) as (slow, _, _):
+                with decimal.revocable_origins(dict(objects), delay=lambda path: 0.3 if "/tables/race" in path else 0) as (slow, slow_calls, _):
                     sql(db, f"""
                         CREATE SERVER slow_cat FOREIGN DATA WRAPPER lakehouse_fdw
                             OPTIONS (endpoint '{slow}', warehouse 'smoke', s3_endpoint '{slow}');
@@ -669,6 +713,22 @@ def check_lakehouse_scan_boundary(db):
                             assert out == [] and "ERROR:  57014: canceling statement due to statement timeout" in err, (
                                 f"statement timeout with pushdown {pushdown}: expected 57014, got out={out!r} err={err!r}", err)
                             assert timed.run("SELECT 1;") == ["1"], f"session unusable after the timeout (pushdown {pushdown})"
+                        # Fenced inputs removed by core planning never need
+                        # a schema proof or a request to the slow catalog.
+                        calls_before = list(slow_calls)
+                        dead_where = slow_query.replace("FROM race_slow)", "FROM race_slow WHERE false)")
+                        dead_union = (
+                            "WITH c AS (SELECT id, v FROM race_slow WHERE false"
+                            " UNION ALL SELECT id, v FROM (VALUES (1, 0), (2, 0)) s(id, v))"
+                            " SELECT count(*) FROM c a, c b WHERE a.id=1 AND b.id=2;"
+                        )
+                        for statement, want in ((dead_where, "0"), (dead_union, "1")):
+                            timed.err.clear()
+                            out = timed.run("SET lakehouse.cte_predicate_pushdown=on;"
+                                            " SET statement_timeout='100ms';" + statement)
+                            assert out == [want] and not any("ERROR:" in e for e in timed.err), (
+                                statement, out, timed.err)
+                        assert slow_calls == calls_before, slow_calls[len(calls_before):]
                     finally:
                         timed.close()
             finally:
