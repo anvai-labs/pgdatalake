@@ -9,6 +9,7 @@ from pathlib import Path
 import signal
 import sys
 from tempfile import TemporaryDirectory
+from threading import Thread
 import unittest
 from unittest.mock import patch
 
@@ -73,11 +74,43 @@ class Loss(unittest.TestCase):
             fresh, = resources.cycle(cases, "ordinary", "weighted", shared, 256, peak_limit=memory)
             self.assertEqual([r["answer"] for r in fresh["results"]], [c.expected for c in cases])
 
+    def test_manager_startup_failure_reaps_started_child(self):
+        budget = host.Budget(10, 0, 20, 1)
+        context = resources._WorkerContext()
+        try:
+            with (patch.object(resources, "_WorkerContext", return_value=context),
+                  patch.object(Thread, "start", side_effect=RuntimeError("no thread")),
+                  self.assertRaises(RuntimeError), budget.job(10, 20)):
+                with resources.worker() as (pool, root):
+                    pool.submit(os.getpid)
+            child, = context.children
+            self.assertIsNotNone(child.pid)
+            self.assertIsNotNone(child.exitcode)
+            self.assertFalse(Path(root).exists())
+            self.assertEqual(budget.usage(), (0, 0, 0))
+        finally:
+            for child in context.children:
+                if child.is_alive():
+                    child.kill()
+                    child.join()
+
+    def test_uncertain_exit_quarantines_all_job_credits_and_scratch(self):
+        budget = host.Budget(11, 0, 20, 1)
+        with TemporaryDirectory() as tmp:
+            with (patch.object(resources, "mkdtemp", return_value=tmp),
+                  patch.object(resources._WorkerContext, "drain", side_effect=OSError("busy")),
+                  self.assertRaises(resources.WorkerDrainFailure), budget.job(10, 20)):
+                with resources.worker() as (pool, root):
+                    pool.submit(os.getpid).result()
+            self.assertTrue(Path(tmp).is_dir())
+            self.assertEqual(budget.usage(), (10, 20, 1))
+            with self.assertRaises(host.Refused), budget.job(1, 0):
+                self.fail("reused a slot with uncertain drain")
+
     def test_cleanup_failure_keeps_only_the_lost_scratch_credit(self):
         budget = host.Budget(10, 0, 20, 1)
-        with patch.object(resources, "ProcessPoolExecutor"), patch.object(
-                resources, "TemporaryDirectory") as temp:
-            temp.return_value.cleanup.side_effect = OSError("busy")
+        with (patch.object(resources, "ProcessPoolExecutor"), patch.object(resources, "mkdtemp"),
+              patch.object(resources, "rmtree", side_effect=OSError("busy"))):
             with self.assertRaisesRegex(RuntimeError, "scratch cleanup failed"), budget.job(10, 20):
                 resources.isolated()
         self.assertEqual(budget.usage(), (0, 20, 0))

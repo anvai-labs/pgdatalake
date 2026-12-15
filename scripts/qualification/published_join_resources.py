@@ -8,7 +8,8 @@ import json
 import multiprocessing
 from pathlib import Path
 import random
-from tempfile import TemporaryDirectory
+from shutil import rmtree
+from tempfile import TemporaryDirectory, mkdtemp
 from time import perf_counter_ns
 
 import published_join as join
@@ -99,6 +100,10 @@ def peak_rss():
     return int(hwm.split()[1]) * 1024
 
 
+class WorkerDrainFailure(RuntimeError):
+    """Exit could not be verified. Retain all job credit and scratch."""
+
+
 class ScratchCleanupFailure(RuntimeError):
     """The coordinator cannot establish that this attempt released its disk."""
 
@@ -127,6 +132,18 @@ class _WorkerContext(multiprocessing.context.SpawnContext):
         self.children.append(child)
         return child
 
+    def drain(self):
+        # Executor startup can fail between child creation and manager
+        # thread launch. Only touch this pool's own process handles.
+        for child in self.children:
+            if child.pid is None:
+                continue
+            if child.exitcode is None:
+                child.kill()
+            child.join()
+            if child.exitcode is None:
+                raise RuntimeError("unreaped worker")
+
     def check_exit(self):
         if len(self.children) != 1:
             raise BrokenProcessPool("expected exactly one worker")
@@ -137,16 +154,20 @@ class _WorkerContext(multiprocessing.context.SpawnContext):
 
 @contextmanager
 def worker():
-    # The pool must reap the worker before its parent removes any live spill.
-    scratch = TemporaryDirectory()
+    context = _WorkerContext()
+    # No automatic directory finalizer while a child might still be alive.
+    scratch = mkdtemp()
     try:
-        context = _WorkerContext()
         with ProcessPoolExecutor(1, mp_context=context) as pool:
-            yield pool, scratch.name
+            yield pool, scratch
         context.check_exit()
     finally:
         try:
-            scratch.cleanup()
+            context.drain()
+        except BaseException as exc:
+            raise WorkerDrainFailure("could not establish worker exit") from exc
+        try:
+            rmtree(scratch)
         except OSError as exc:
             raise ScratchCleanupFailure("scratch cleanup failed") from exc
 

@@ -413,8 +413,14 @@ an OS memory cap.
 Drain and reap before releasing credit. Require exactly one child per
 worker context, normal return from its executor loop and a zero exit
 status. Abrupt exit can bypass normal return even with status zero.
-A valid last reply alone cannot certify a clean shutdown. Keep the disk
-charge on cleanup failure. After returning the reservation, recheck
+A valid last reply alone cannot certify a clean shutdown. An executor
+can fail between spawning the child and starting its management thread.
+Retain a handle to each child created by this executor, reap it even
+when pool startup or shutdown fails and only then remove its scratch.
+If exit cannot be established, quarantine the slot, private memory,
+scratch reservation and directory for the rest of the measurement.
+If exit is known but cleanup fails, keep only the disk charge.
+After returning the reservation, recheck
 cancellation and authorization before delivery because releasing the
 slot may wait on a contended lock.
 
@@ -440,9 +446,9 @@ counters.
 
 | Assignment | Four fresh children, median ms | One child, median ms |
 |---|---:|---:|
-| Serial | 1636.231 | 495.856 |
-| Alternating | 1686.394 | 524.014 |
-| Weighted | 1685.936 | 499.574 |
+| Serial | 1610.537 | 480.864 |
+| Alternating | 1654.791 | 496.452 |
+| Weighted | 1667.109 | 499.272 |
 
 Batch time includes process startup and exit, identity checks, file
 verification, query work, local IPC and cleanup. Startup sums the times

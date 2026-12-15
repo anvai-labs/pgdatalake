@@ -241,6 +241,8 @@ trust root. Preserve the fresh process as the isolation control.
 
 The host retains the slot, process allowance and scratch credit even
 between submissions. On cancellation or loss, discard every partial
-answer and drain the child before reclaiming scratch. Only a new
-admission can start another job. Durable publication and winner recovery
+answer and drain the child before reclaiming scratch. Uncertain drain
+keeps the entire job reservation charged, including when worker setup
+fails. Only a new admission can start another job. Durable publication
+and winner recovery
 remain host decisions outside this experiment.

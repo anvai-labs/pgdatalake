@@ -83,17 +83,22 @@ class Budget:
             self._disk += scratch
             self._active += 1
         release_disk = scratch
+        drained = True
         try:
             yield
+        except resources.WorkerDrainFailure:
+            drained = False
+            raise
         except resources.ScratchCleanupFailure:
             # Keep the full reservation charged until this measurement ends.
             release_disk = 0
             raise
         finally:
-            with self._lock:
-                self._active -= 1
-                self._disk -= release_disk
-                self._used -= private
+            if drained:
+                with self._lock:
+                    self._active -= 1
+                    self._disk -= release_disk
+                    self._used -= private
 
 
 def pair(budget, cases, private, scratch_mib):
