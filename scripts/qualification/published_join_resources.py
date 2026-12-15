@@ -1,6 +1,7 @@
 """Measure local DuckDB scratch transfers and full replay after a capacity refusal."""
 import argparse
 from concurrent.futures import ProcessPoolExecutor
+from concurrent.futures.process import BrokenProcessPool
 from contextlib import contextmanager
 from functools import partial
 import json
@@ -102,13 +103,47 @@ class ScratchCleanupFailure(RuntimeError):
     """The coordinator cannot establish that this attempt released its disk."""
 
 
+class _ObservedChild(multiprocessing.context.SpawnProcess):
+    """A successful Future alone cannot prove the worker exited normally."""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        # One writer. The coordinator reads only after shutdown has joined it.
+        self.returned = multiprocessing.get_context("spawn").RawValue("b", 0)
+
+    def run(self):
+        super().run()
+        self.returned.value = 1
+
+
+class _WorkerContext(multiprocessing.context.SpawnContext):
+    """Retain the process handle without reaching inside the executor."""
+
+    def __init__(self):
+        self.children = []
+
+    def Process(self, *args, **kwargs):
+        child = _ObservedChild(*args, **kwargs)
+        self.children.append(child)
+        return child
+
+    def check_exit(self):
+        if len(self.children) != 1:
+            raise BrokenProcessPool("expected exactly one worker")
+        child, = self.children
+        if child.exitcode != 0 or not child.returned.value:
+            raise BrokenProcessPool("worker lost before normal shutdown")
+
+
 @contextmanager
 def worker():
     # The pool must reap the worker before its parent removes any live spill.
     scratch = TemporaryDirectory()
     try:
-        with ProcessPoolExecutor(1, mp_context=multiprocessing.get_context("spawn")) as pool:
+        context = _WorkerContext()
+        with ProcessPoolExecutor(1, mp_context=context) as pool:
             yield pool, scratch.name
+        context.check_exit()
     finally:
         try:
             scratch.cleanup()

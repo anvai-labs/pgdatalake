@@ -99,6 +99,7 @@ def run(budget, cases, mode, reuse, approved, authorize, cancel):
         guard()
         join.verify(cases)
         guard()
+    guard()  # Recheck after waiting for the reservation lock.
     return dict(starts_ns=starts, records=records, elapsed_ns=perf_counter_ns() - start)
 
 
@@ -116,6 +117,8 @@ def measure(root, rounds):
         for block in range(rounds):
             rng.shuffle(arms)
             for mode, reuse in arms:
+                if resources.peak_rss() > common.capacity:
+                    raise ValueError("coordinator allowance exceeded before launch")
                 sample = run(budget, work, mode, reuse, approved, lambda req: req == work, Event())
                 if resources.peak_rss() > common.capacity or budget.usage() != (common.capacity, 0, 0):
                     raise ValueError("coordinator overrun or outstanding reservation")

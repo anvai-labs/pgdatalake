@@ -406,8 +406,17 @@ inventory around every execution, compare the ordered replies with SQLite
 and record each engine's file traffic. Close all SQL engines and clear
 their scratch before the next assignment. A retained interpreter can
 retain allocator memory. Check its cumulative high-water mark after
-each assignment. Drain and reap before releasing credit, including on
-the final cancellation check. Keep the disk charge on cleanup failure.
+each assignment. Sample coordinator peak before and after each batch.
+These checks detect overruns at the sampling points. They cannot enforce
+an OS memory cap.
+
+Drain and reap before releasing credit. Require exactly one child per
+worker context, normal return from its executor loop and a zero exit
+status. Abrupt exit can bypass normal return even with status zero.
+A valid last reply alone cannot certify a clean shutdown. Keep the disk
+charge on cleanup failure. After returning the reservation, recheck
+cancellation and authorization before delivery because releasing the
+slot may wait on a contended lock.
 
 Run the [batch harness](../../../scripts/qualification/published_join_batch.py)
 on Linux with the versions under Reproduce. The same admission holds
@@ -431,9 +440,9 @@ counters.
 
 | Assignment | Four fresh children, median ms | One child, median ms |
 |---|---:|---:|
-| Serial | 1605.673 | 478.578 |
-| Alternating | 1643.585 | 498.572 |
-| Weighted | 1677.495 | 492.830 |
+| Serial | 1636.231 | 495.856 |
+| Alternating | 1686.394 | 524.014 |
+| Weighted | 1685.936 | 499.574 |
 
 Batch time includes process startup and exit, identity checks, file
 verification, query work, local IPC and cleanup. Startup sums the times

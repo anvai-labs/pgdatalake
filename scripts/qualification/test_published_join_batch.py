@@ -8,8 +8,9 @@ import json
 import os
 from pathlib import Path
 import sys
+from time import monotonic, sleep
 from tempfile import TemporaryDirectory
-from threading import Barrier, Event
+from threading import Barrier, Event, Thread
 import unittest
 from unittest.mock import patch
 
@@ -26,6 +27,22 @@ def lose_second(parent, index, case, mode, root):
     if index == 1:
         lose_writer(parent, [case], "files", mode, False, 256, scratch_root=root)
     return batch.execute(index, case, mode, root)
+
+
+def exit_after_reply(parent, code, index, case, mode, root):
+    if parent == os.getpid():
+        raise AssertionError("expected an isolated child")
+    record = batch.execute(index, case, mode, root)
+
+    def exit_on_signal():
+        marker = case.files[0].path.parent / "exit"
+        while not marker.exists():
+            sleep(0.005)
+        os._exit(code)
+
+    if index == 0:
+        Thread(target=exit_on_signal, daemon=True).start()
+    return record
 
 
 @unittest.skipUnless(available, "needs Linux, DuckDB and PyArrow")
@@ -57,6 +74,14 @@ class Batch(unittest.TestCase):
             if reuse:
                 self.assertEqual(records[0]["pid"], records[1]["pid"])
             self.assertEqual(self.budget.usage(), (0, 0, 0))
+
+    def test_coordinator_overrun_stops_launch(self):
+        with (patch.object(resources, "peak_rss", return_value=513 * host.MIB),
+              patch.object(join, "fixture", return_value=self.cases),
+              patch.object(batch, "run") as run):
+            with self.assertRaisesRegex(ValueError, "coordinator"):
+                batch.measure(self.root, 1)
+            run.assert_not_called()
 
     def test_checks_before_dispatch(self):
         with patch.object(resources, "worker") as worker:
@@ -131,22 +156,28 @@ class Batch(unittest.TestCase):
         self.assertEqual(self.budget.usage(), (0, 0, 0))
 
     def test_cancel_during_last_grant_check(self):
-        final_inputs_verified = False
-        verify = join.verify
-
-        def revalidate(cases):
-            nonlocal final_inputs_verified
-            verify(cases)
-            if cases is self.work:
-                final_inputs_verified = True
-
         def grant(_):
-            if final_inputs_verified:
+            if self.budget.usage() == (0, 0, 0):
                 self.cancel.set()
             return True
 
-        with patch.object(join, "verify", revalidate), self.assertRaises(CancelledError):
+        with self.assertRaises(CancelledError):
             self.submit(grant=grant)
+        self.assertEqual(self.budget.usage(), (0, 0, 0))
+
+    def test_revoked_while_returning_reservation(self):
+        granted = True
+        original = self.budget.job
+
+        @contextmanager
+        def withdraw(*args):
+            nonlocal granted
+            with original(*args):
+                yield
+                granted = False
+
+        with patch.object(self.budget, "job", withdraw), self.assertRaises(PermissionError):
+            self.submit(grant=lambda _: granted)
         self.assertEqual(self.budget.usage(), (0, 0, 0))
 
     def test_detect_drift_before_retaining_answer(self):
@@ -183,6 +214,29 @@ class Batch(unittest.TestCase):
         self.assertEqual(len(set(paths)), 2)
         self.assertTrue(all(not Path(path).parent.exists() for path in paths))
         self.assertEqual(self.budget.usage(), (0, 0, 0))
+
+    def test_worker_disappears_after_valid_reply(self):
+        marker = self.root / "exit"
+        original = batch.checked
+
+        def interrupt(record, pid, index, case):
+            original(record, pid, index, case)
+            self.assertEqual(index, 0, "continued after losing the first worker")
+            marker.touch()
+            deadline = monotonic() + 5
+            while Path(f"/proc/{pid}").exists():
+                if monotonic() >= deadline:
+                    self.fail("worker did not exit")
+                sleep(0.01)
+
+        for reuse, code in ((True, 0), (False, 42)):
+            marker.unlink(missing_ok=True)
+            stop = partial(exit_after_reply, os.getpid(), code)
+            work = self.work[:1] if reuse else self.work
+            with (self.subTest(reuse=reuse, code=code), patch.object(batch, "execute", stop),
+                  patch.object(batch, "checked", interrupt), self.assertRaises(BrokenProcessPool)):
+                self.submit(work=work, reuse=reuse)
+            self.assertEqual(self.budget.usage(), (0, 0, 0))
 
     def test_incomplete_stale_and_overrun(self):
         case = self.work[0]
