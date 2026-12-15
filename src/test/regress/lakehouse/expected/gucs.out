@@ -285,9 +285,23 @@ SHOW lakehouse.reuse_metadata;
 SELECT current_setting('lakehouse.join_key_pruning') = 'on'
    AND current_setting('lakehouse.rowgroup_pruning') = 'on'
    AND pg_size_bytes(current_setting('lakehouse.cross_execution_cache')) = 67108864
-   AND pg_size_bytes(current_setting('lakehouse.disk_cache_max_bytes')) = 4294967296 AS smart_defaults;
+   AND pg_size_bytes(current_setting('lakehouse.disk_cache_max_bytes')) = 4294967296
+   AND (SELECT max_val::bigint FROM pg_settings WHERE name = 'lakehouse.cross_execution_cache') = 4194304
+   AND (SELECT max_val::bigint FROM pg_settings WHERE name = 'lakehouse.disk_cache_max_bytes') = 4194304 AS smart_defaults;
  smart_defaults 
 ----------------
+ t
+(1 row)
+
+-- instance cache budgets (module 21a): 512 MiB resident and 32 GiB on disk by
+-- default, each settable up to 1 TiB; the private per-backend budgets above
+-- keep 64 MiB, 4 GiB and a 4 GiB maximum because they multiply by the backend count
+SELECT pg_size_bytes(current_setting('lakehouse.instance_cache_memory')) = 536870912
+   AND pg_size_bytes(current_setting('lakehouse.instance_cache_disk')) = 34359738368
+   AND (SELECT max_val::bigint FROM pg_settings WHERE name = 'lakehouse.instance_cache_memory') = 1073741824
+   AND (SELECT max_val::bigint FROM pg_settings WHERE name = 'lakehouse.instance_cache_disk') = 1073741824 AS instance_cache_defaults;
+ instance_cache_defaults 
+-------------------------
  t
 (1 row)
 
