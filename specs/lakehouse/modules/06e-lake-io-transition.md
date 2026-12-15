@@ -203,6 +203,13 @@ route change and equal-length replacement with the installed wheel.
 A private local winner store models a trusted host. Deployment still
 requires independent proof of store authentication and rollback fencing.
 
+**2026-12-14 · Local recovery gate.** Exercise the installed Python
+[SQLite adapter](01e-catalog-run-design.md#local-glue-selection--2026-12-14)
+with competing current selections, lost acknowledgement, independent
+dispatch and substitution of a different valid winner. This qualifies
+one local host only. Each deployment must still prove protected dispatch,
+storage permissions, retry retention and failure recovery separately.
+
 ### In-tree dependency check
 
 **2026-12-14 · Stage B build contract.** Build one package in two

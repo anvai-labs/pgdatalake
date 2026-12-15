@@ -146,21 +146,12 @@ impl S3DataValidators {
         catalog: &CatalogReplay<'_>,
         plan: &crate::read_binding::BoundSnapshotPlan,
     ) -> Result<(), VisibleReadError> {
-        if self.installation != catalog.installation
-            || self.authority != input.authority
-            || self.profile != input.profile
-            || self.binding_id != input.binding_id
-            || self.generation != input.generation
-            || !plan.matches_storage(&self.storage_endpoint, &self.signing_region)
-            || self.table_uuid != input.table_uuid
-            || SnapshotPin::Id(self.snapshot_id) != input.snapshot_id
-            || Some(self.schema_id) != input.schema_id
-            || self.manifest_list_sha256 != catalog.witness
-        {
-            return Err(VisibleReadError::BindingChanged(
-                "data validators belong to a different publication".into(),
-            ));
-        }
+        self.check_publication(
+            input,
+            catalog.installation,
+            catalog.witness,
+            plan.matches_storage(&self.storage_endpoint, &self.signing_region),
+        )?;
         // Each task must consume a distinct key before any pruning. A
         // count plus membership accepts tasks [a,a] with proof [a,b].
         if self.files.len() != plan.data_uris().len()
@@ -172,6 +163,31 @@ impl S3DataValidators {
         {
             return Err(VisibleReadError::BindingChanged(
                 "missing or invalid published data validator".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    pub(super) fn check_publication(
+        &self,
+        input: &RunInput,
+        installation: &str,
+        witness: &str,
+        storage_matches: bool,
+    ) -> Result<(), VisibleReadError> {
+        if self.installation != installation
+            || self.authority != input.authority
+            || self.profile != input.profile
+            || self.binding_id != input.binding_id
+            || self.generation != input.generation
+            || !storage_matches
+            || self.table_uuid != input.table_uuid
+            || SnapshotPin::Id(self.snapshot_id) != input.snapshot_id
+            || Some(self.schema_id) != input.schema_id
+            || self.manifest_list_sha256 != witness
+        {
+            return Err(VisibleReadError::BindingChanged(
+                "data validators belong to a different publication".into(),
             ));
         }
         Ok(())

@@ -67,6 +67,49 @@ Public code owns the portable contracts, reader and optional adapters. The deplo
 
 This store coordinates read requests. It does not commit Iceberg data or replace [managed publication recovery](04a-publisher-recovery.md). A signed release cannot protect a ledger that permits an arbitrary writer to replace both request and record. Where the host cannot trust the store, require independent integrity and anti-rollback evidence before dispatch.
 
+## Local Glue selection · 2026-12-14
+
+The optional Python host adapter covers one direct Glue input on main,
+exact or current, with mandatory publication evidence. Keep SQLite out
+of the Reader. Keep named releases and multi-input requests on their
+own admission paths until the entire group can be verified.
+
+```
+trusted resolver + enrolled scope
+             |  validate assignment and publisher evidence
+             v
+ private SQLite (installation, run ID)  <--- competing coordinator
+             |  insert once, read back the committed row
+             v
+ scheduler retains first receipt independently
+             |  authenticated dispatch of scope and receipt
+             v
+ read-only recovery -> grant + Glue + live inventory -> conditional reads
+```
+
+Provision once on a local locking filesystem. Only the coordinator
+may write. Resolve after a definitive miss outside the transaction.
+Commit original request, record, bounded sidecar and receipt together.
+Cap request and record at 1 MiB each and wire evidence at the smaller
+of the independently enrolled limit and 16 MiB. Reject malformed or
+oversized rows without returning their payloads to Python. An unavailable
+database or uncertain commit stops dispatch. Retry by key on the same
+authoritative database. A losing resolver must validate the stored winner.
+
+Bind a versioned SHA-256 receipt to exact request, record and evidence
+digests, principal, route, alias, run ID, enrollment and limits. Dispatch
+only after independently retaining the first receipt. After dispatch
+always recover with that original pin, including on coordinator retries.
+Never refresh it from the database. A valid older database for the same
+intent must fail. Protect the store before first dispatch and protect the
+scheduler independently throughout retention. Neither simultaneous
+rollback nor a compromised coordinator is detectable here.
+
+The resolver authenticates the candidate and its complete inventory.
+Preflight checks assignment, publication identity, root and validator
+syntax offline. Only open checks the actual unpruned inventory, current
+grant and provider responses. A failure at open cannot select a new cut.
+
 ## Dependency order and acceptance tests
 
 | Milestone | Depends on | First failure to reproduce and exit evidence |

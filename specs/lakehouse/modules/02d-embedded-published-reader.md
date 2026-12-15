@@ -1,5 +1,11 @@
 # Embedded published Iceberg reader
 
+**Local Glue recovery · 2026-12-14.** The optional Python
+[assignment adapter](01e-catalog-run-design.md#local-glue-selection--2026-12-14)
+retains a bounded publication in the same transaction as its winning
+record. A worker supplies an independent dispatch receipt. Preserve
+the enrolled route through scan and recheck grants on every attempt.
+
 **Host handoff · 2026-12-14.** [06e](06e-lake-io-transition.md) targets
 the installed Python package and ProximaDB's native adapter for independent
 P and R receipts. Record the resolved library identity separately from the
@@ -47,8 +53,8 @@ let options = RunReadOptions::from(limits)
 contract. Otherwise require all three. The directory API refuses S3
 policy or pins. Keep v1 request and record bytes unchanged.
 
-Persist the sidecar before committing its digest with the winning
-assignment in the host's trusted store. Recover exactly that assignment
+Persist a separate sidecar before committing its digest. A local
+SQLite host can instead commit both atomically with the assignment. Recover exactly that assignment
 by installation, principal, route, run and alias. Check the current
 enrollment independently, rotate generation on route or grant change,
 and fence stale winners. A failed restore is terminal. Charge the wire
@@ -951,6 +957,13 @@ The [predicate design and evidence matrix](02g-predicate-evidence.md)
 defines admission, data structures, extension points and verification.
 
 ## Superseded
+
+2026-12-14 · The inline SQLite profile commits both fields atomically
+to avoid dangling references. The earlier ordering still applies to
+separate objects.
+
+> Persist the sidecar before committing its digest with the winning
+> assignment in the host's trusted store.
 
 2026-12-14 · The host can now require the Reader to reject missing
 evidence during admission. Previously only the host could enforce refusal

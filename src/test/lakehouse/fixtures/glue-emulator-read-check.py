@@ -109,8 +109,8 @@ def exercise(ready, directory):
     with revocable_origins(objects, traffic=traffic, preconditions=preconditions,
                            interrupt=interrupt, probes=probes) as (origin, _, _):
         restart_cases(__file__, ready, directory, host, run, origin, REGION, objects,
-                      (large, small), preconditions, probes, traffic)
-        cases.append("validator_restart")
+                      (large, small), preconditions, probes, traffic, table, ROOT)
+        cases.extend(["validator_restart", "local_winner_race", "dispatch_rollback"])
         default = ReaderCache(memory_bytes=1 << 20)
         prefix = ReaderCache(memory_bytes=1 << 20, range_validation_prefix=True)
 
@@ -320,10 +320,11 @@ if __name__ == "__main__":
         from pgdatalake_embedded.glue import GlueTable
         from validator_restart import reopen
 
-        ready = json.load(sys.stdin)
+        ready, receipt, origin, request = json.load(sys.stdin)
         account, key, secret, _, _, glue = clients(ready)
         reopen(Path(sys.argv[2]), sys.argv[3], GlueTable(glue, account, "sales", "orders"),
-               REGION, ROOT, key, secret, ready["endpoint_url"])
+               REGION, ROOT, key, secret, ready["endpoint_url"],
+               bytes.fromhex(receipt), origin, bytes.fromhex(request))
     elif sys.argv[1:2] == ["--worker"]:
         exercise(json.load(sys.stdin), Path(sys.argv[2]))
     else:

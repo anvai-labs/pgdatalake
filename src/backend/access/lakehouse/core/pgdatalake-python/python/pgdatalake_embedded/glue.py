@@ -12,6 +12,10 @@ class GlueTable:
     database: str
     name: str
 
+    def identity(self):
+        """Native coordinates shared by the assignment receipt and Reader."""
+        return self.client.meta.endpoint_url, self.catalog_id, self.database, self.name
+
     def describe(self):
         """Return the provider definition, including the StorageDescriptor column types."""
         table = self.client.get_table(CatalogId=self.catalog_id, DatabaseName=self.database,
@@ -62,7 +66,7 @@ def scan_glue(enrollment, run, *, table, published_root, storage_endpoint, regio
             raise ValueError("S3 validation requires limits, trusted digest and sidecar bytes")
         evidence = (run.validator_sha256, validator_sidecar)
     if reader_cache is not None or evidence is not None:
-        identity = (table.client.meta.endpoint_url, table.catalog_id, table.database, table.name)
+        identity = table.identity()
     worker = _worker(enrollment, run, published_root, authorize, on_batch, max_batches, max_bytes,
                      read_window_growth, reader_cache, native_catalog=identity)
     worker.scan_s3(storage_endpoint, region, (access_key_id, secret_access_key),
