@@ -334,6 +334,41 @@ that merged unrelated charges, spent drain, ignored scratch or slots,
 leaked a reservation, lost the second wave, delivered an overrun or
 skipped checks on replay each failed a test.
 
+## Worker loss under admission — 2026-12-15
+
+Keep one private scratch root per isolated attempt in the surviving
+coordinator. Place every engine directory under that root. Reap the
+child before removing its root. Return scratch credit only after cleanup.
+If cleanup fails, propagate the error and retain the scratch charge for
+the lifetime of this measurement. Never charge or remove a sibling's files.
+
+Lose a worker after a verified Parquet phase with live DuckDB spill.
+A missing reply fails the job. Only a reported capacity refusal is eligible
+for automatic ordinary replay. A caller can start a separate job after
+cleanup. Revalidate the entire fixture and compare every phase against
+the independent SQLite answers. Do not infer the lost worker's peak or
+transfer totals. Coordinator loss and persistent orphan accounting remain
+outside this local protocol.
+
+Run the [worker-loss test](../../../scripts/qualification/test_published_join_loss.py)
+with the Linux dependencies above. The worker completes the cold phase
+on real Parquet, forces a separate spill under a 24 MiB engine limit and
+exits via SIGKILL with files still present. Exercise both one shared
+engine and two independent engines. Check that all engine directories
+and their common parent have disappeared while the job is still reserved.
+Inject a cleanup error separately. The same budget must refuse a new disk
+reservation while allowing a memory-only job.
+
+```sh
+python -m unittest discover -s scripts/qualification -p test_published_join_loss.py -v
+```
+
+The [local transcript](fixtures/join-worker-loss-20261215.txt) includes
+the separate admission repeat using the command under Host admission.
+The four profiles retain the original delivery and refusal behavior.
+The pressure run measures ordinary capacity recovery. It does not time
+the injected crash.
+
 ## Superseded
 
 2026-12-15 · “Zero scratch allowance tests only the in-memory path.”

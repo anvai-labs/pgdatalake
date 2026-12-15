@@ -82,12 +82,17 @@ class Budget:
             self._used += private
             self._disk += scratch
             self._active += 1
+        release_disk = scratch
         try:
             yield
+        except resources.ScratchCleanupFailure:
+            # Keep the full reservation charged until this measurement ends.
+            release_disk = 0
+            raise
         finally:
             with self._lock:
                 self._active -= 1
-                self._disk -= scratch
+                self._disk -= release_disk
                 self._used -= private
 
 

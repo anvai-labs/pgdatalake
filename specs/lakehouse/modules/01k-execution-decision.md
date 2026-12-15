@@ -222,3 +222,8 @@ tests this rule under concurrent demand. [Reader admission](02d-embedded-publish
 continues to own retained output and stream slots. Hosts must include
 those allocations in the appropriate envelope without charging twice.
 This is a qualification boundary. It introduces no public execution API.
+
+The [worker-loss control](08h-published-join-controls.md#worker-loss-under-admission--2026-12-15)
+gives the coordinator ownership of each attempt's scratch directory.
+An abrupt worker exit with no reply stops that cycle. Require successful
+cleanup before releasing disk credit. The coordinator must remain alive.
