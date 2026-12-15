@@ -143,3 +143,61 @@ of both stores. Check current grants and keep credentials outside the
 assignment. Limit each JSON input to 1 MiB and the inline sidecar to the
 smaller of 16 MiB and the enrolled wire budget. Budget additional memory
 for SQLite, deserialization and concurrent attempts.
+
+## Checking a signed named release
+
+Use `ReleasePin` for an explicitly approved revision with an independently
+enrolled publisher key and manifest digest. This is the shared Rust
+[offline admission check](../../../../../../specs/lakehouse/modules/01e-catalog-run-design.md#signed-release-v1--2026-12-14).
+It makes no catalog calls and manages no storage.
+
+```python
+from pgdatalake_embedded import ReleasePin
+
+pin = ReleasePin(publisher, name, revision, public_key_bytes, approved_manifest_sha256)
+pin.check_request(original_request_bytes)
+# The host obtains a candidate or reads the original group from its run store.
+pin.verify(installation, run_id, original_request_bytes, record_bytes,
+           manifest_bytes, detached_signature)
+```
+
+Supply raw bytes for the 32-byte key, 32-byte digest and 64-byte signature.
+Bound each JSON body at 1 MiB before buffering. Stop on any exception.
+Check the original intent before contacting the resolver. Commit only a
+verified group and retain its evidence. On conflict and recovery, verify
+the actual winner under current trusted configuration and check the
+independent dispatch receipt. Obtain live grants and any required object
+validators separately. The SQLite Glue adapter still accepts only one
+exact or current input. The installed example uses separate fixture storage.
+
+### Opt-in S3 assignment storage
+
+For the [conditional assignment profile](../../../../../../specs/lakehouse/modules/01e-catalog-run-design.md#conditional-s3-assignment--2026-12-14),
+install boto3 (the fixture uses 1.41.5). Supply clients scoped to a private,
+independently enrolled assignment bucket with bounded retries and timeouts.
+Require create-only writes and protect existing objects against deletion
+or expiry during the retry window. The scope ID must bind the principal,
+routes and policy generation. Use opaque identifiers and keep credentials
+out of all job fields.
+
+```python
+from pgdatalake_embedded.release_store import ReleaseJob, S3ReleaseRuns
+
+job = ReleaseJob(installation, run_id, scope_id, original_request_bytes, pin)
+coordinator = S3ReleaseRuns(coordinator_client, bucket)
+# The resolver returns three bytes objects for record, manifest and signature.
+receipt = coordinator.select_once(job, resolve_verified_group)
+scheduler.save_once_or_compare(job, receipt)
+
+# On every worker attempt, reconstruct job from trusted dispatch inputs.
+worker = S3ReleaseRuns(read_only_client, bucket)
+record_bytes = worker.recover(job, scheduler.original_receipt(job))
+```
+
+The scheduler calls represent host hooks. The host must protect the first
+receipt outside S3. On an uncertain write, stop and retry selection against
+the same authoritative bucket before dispatch. Once dispatched, always
+recover with the original receipt. The adapter requires a definitive
+NoSuchKey response on first use. An access denial is terminal for that
+attempt. A worker needs no ability to resolve or write a winner. This
+profile has local emulator coverage only.

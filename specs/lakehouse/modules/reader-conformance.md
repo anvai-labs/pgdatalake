@@ -9,6 +9,13 @@ source archive carries the PGXS build, shared C source checker, SQL and
 current Rust workspace. It is the existing combined implementation including
 writes. None of these archives grants a supported runtime profile or write authority.
 
+**2026-12-14 · Publisher vector.** The kit carries
+`signed-release-v1.json` in its contract fixtures. This test envelope
+bundles public verification inputs and exact JSON strings for a
+two-table release. Use the installed package check and Rust
+`--test signed_release` to replay it. A deployment must enroll trusted
+inputs independently. These signatures concern table publication only.
+
 ## Prepare one source candidate
 
 Use Linux, Git and Python 3.10 or newer. From the checkout run the following

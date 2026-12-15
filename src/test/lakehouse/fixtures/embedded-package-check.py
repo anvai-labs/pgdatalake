@@ -29,6 +29,49 @@ def reader_artifact():
             "fixture_sha256": sha256(VECTOR_PATH.read_bytes()).hexdigest()}
 
 
+def signed_release(root):
+    """Local single-job host. Replay the stored evidence with the publisher offline."""
+    from contextlib import closing
+    import sqlite3
+    from pgdatalake_embedded import ReleasePin
+
+    example = json.loads(VECTOR_PATH.with_name("signed-release-v1.json").read_bytes())
+    # Test-only vector. A deployment enrolls the key and digest independently.
+    key = bytes.fromhex(example["public_key"])
+    digest = bytes.fromhex(example["manifest_sha256"])
+    pin = ReleasePin("reports", "daily", "r7", key, digest)
+    request, record, manifest = (example[name].encode() for name in ("request", "record", "manifest"))
+    signature = bytes.fromhex(example["signature"])
+    path = root / "release.db"
+
+    def admit(candidate, body, sig, *, enrolled=pin, job="nightly-17"):
+        enrolled.check_request(request)
+        enrolled.verify("tenant-a", job, request, candidate, body, sig)
+        with closing(sqlite3.connect(path)) as db, db:
+            db.execute("INSERT INTO winner VALUES (?,?,?)", (candidate, body, sig))
+
+    with closing(sqlite3.connect(path)) as db:
+        db.execute("CREATE TABLE winner (record BLOB, manifest BLOB, signature BLOB)")
+        for invalid in (
+            lambda: admit(record, manifest, bytes(64)),
+            lambda: admit(record, manifest + b" ", signature),
+            lambda: admit(record, manifest, signature, job="another"),
+            lambda: admit(record, manifest, signature, enrolled=ReleasePin("reports", "daily", "r8", key, digest)),
+            lambda: admit(record.replace(b"9007199254740995", b"9007199254740993"), manifest, signature),
+        ):
+            try:
+                invalid()
+            except ValueError:
+                assert db.execute("SELECT count(*) FROM winner").fetchone() == (0,)
+            else:
+                raise AssertionError("invalid release admitted")
+    admit(record, manifest, signature)
+    with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as db:
+        (winner,) = db.execute("SELECT record,manifest,signature FROM winner").fetchall()
+    pin.verify("tenant-a", "nightly-17", request, *winner)
+    assert set(json.loads(winner[0])["inputs"]) == {"orders", "returns"}
+
+
 def read(root, published_root, pointer):
     from pgdatalake_embedded import Enrollment, RecordedRun, S3DataValidatorLimits, scan_local
 
@@ -61,7 +104,9 @@ def read(root, published_root, pointer):
 
     # A missing directory distinguishes an authorized filesystem open
     # from a refusal made before the host acquired a directory handle.
-    cases = []
+    with tempfile.TemporaryDirectory() as private:
+        signed_release(Path(private))
+    cases = ["signed_release"]
     for label, assignment, generation, expected, calls in (
         ("unassigned_alias", replace(run, alias="other"), 7, ValueError, 0),
         ("grant_denied_before_directory", run, None, PermissionError, 1),

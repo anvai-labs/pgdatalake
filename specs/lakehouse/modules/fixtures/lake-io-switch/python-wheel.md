@@ -111,3 +111,53 @@ The test uses AWS Emulator 1.0.580 and the loopback S3 origin above.
 Process exit models a lost reply after successful commit. This does
 not exercise power loss, protection of scheduler state, filesystem
 permissions, hosted Glue or a distributed coordinator.
+
+## Signed group and conditional selection
+
+2026-12-14 · Local Linux dev wheel on #343. Repeat the installed package
+and AWS Emulator procedure above with boto3 1.41.5. The initial Rust
+test failed with unresolved import `ReleasePin`. The installed test failed
+at the same missing Python export, then the S3 control at the missing
+`release_store` module. After implementation seven directory and offline
+cases and 25 emulator cases passed. The existing local and Glue scans
+returned the same six values as before. The signed vector exercises
+assignment only, with synthetic metadata witnesses.
+
+| Artifact | SHA-256 |
+|---|---|
+| [Two-table vector](../signed-release-v1.json) | `6ac5ca46461bc7ecb6fd0f487466bec8b98e0a38f58b832a89c7ca34b04dc335` |
+| Installed dev native module | `53ead2bda10047746206ba1a22cdcb8f2f58aeaaf9e89eac2d5ed007b897e7bb` |
+| embedded-package-check.py | `832dba8c718b7de11500153d015263ac3f6d0d70154dac34bb7332f72e4b47e8` |
+| release_store.py | `0a29e4efc988bd905222185e8b741c45ef35762ed8179c192de1413fb59b66f7` |
+| release_selection.py | `6d668bc9c82789e3db77be73a775ac6d732f74302c1d7f72d7c7d10f550d629d` |
+
+* Python cryptography 43.0.0 generated the example signature over the
+  [01e message](../../01e-catalog-run-design.md#signed-release-v1--2026-12-14).
+  The vector contains public inputs only. Rust independently verifies
+  it and signs malformed variants with a disposable key. In a private
+  SQLite fixture five invalid attempts left zero rows. The accepted
+  group reopened read-only with retained proof and independent inputs.
+* AWS Emulator 1.0.580 returned one 200 and one 412 to concurrent
+  conditional PUTs of distinguishable serializations of the same group.
+  Each participant fetched the winner. In a separate bucket the client
+  discarded the successful write reply. Retry recovered the assignment
+  without invoking the publisher. The first receipt refused that other
+  valid winner. Stubbed controls covered denial, absent bucket, a delete
+  marker, 409, server errors, partial bodies and altered evidence.
+* In a disposable source copy, removing any one of the signature,
+  digest, revision, membership, assignment, size or witness checks
+  failed `cargo test --no-default-features --test signed_release`.
+  Nine independent installed adapter mutations also failed. They
+  omitted the conditional header, broadened missing-key handling,
+  ignored the dispatch digest or scope, returned the proposal on
+  conflict, ignored a delete marker, bypassed proof replay, skipped
+  record digest verification or omitted the final EOF check.
+* On the initial PR head a botocore streaming body with a deliberately
+  incorrect CRC32 yielded a successful selection. After the EOF fix
+  the same SDK control raised `FlexibleChecksumError` on both selection
+  and recovery and closed the underlying stream. A changed stored
+  record digest also prevented selection.
+
+The emulator cannot establish hosted storage permissions or retention.
+The test host supplies its own trusted pin. No production key management,
+live cloud, distributed failover or exactly-once delivery claim.

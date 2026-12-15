@@ -82,7 +82,7 @@ class Distribution(unittest.TestCase):
     def test_stock_contains_checker_and_exact_wire_examples(self):
         kit.unpack(self.output, self.pin, "stock", self.dest)
         self.assertTrue((self.dest / "scripts/check_shared_sources.py").is_file())
-        for name in ("run-input-v1.json", "run-request-v1.json", "run-wire-cases-v1.json"):
+        for name in ("run-input-v1.json", "run-request-v1.json", "run-wire-cases-v1.json", "signed-release-v1.json"):
             copy = self.dest / kit.LAKE / "core/pgdatalake-core/tests/fixtures" / name
             source = subprocess.check_output(
                 ["git", "show", f"HEAD:specs/lakehouse/modules/fixtures/{name}"], cwd=kit.ROOT

@@ -67,6 +67,99 @@ Public code owns the portable contracts, reader and optional adapters. The deplo
 
 This store coordinates read requests. It does not commit Iceberg data or replace [managed publication recovery](04a-publisher-recovery.md). A signed release cannot protect a ledger that permits an arbitrary writer to replace both request and record. Where the host cannot trust the store, require independent integrity and anti-rollback evidence before dispatch.
 
+## Signed release v1 · 2026-12-14
+
+**Trust inputs.** An operator supplies a valid publisher Ed25519 public
+key (32 raw bytes) scoped to a publisher and release name. Independently
+approve a nonblank revision and its exact manifest SHA-256 (32 bytes).
+Obtain these values through trusted configuration or authenticated
+dispatch. Never take them from the candidate. Pinning both revision and
+digest detects two different signed bodies for the same revision. Reject
+an unversioned request in this profile. The host owns key validation,
+rotation, revocation, grant checks and protection against rollback of its
+own configuration.
+
+```
+trusted release pin + original request   --> check selector before lookup
+                                                    |
+publisher bytes + detached signature  --> authenticate exact bytes
+                                                    |
+host key + record + request           --> verify assignment and all aliases
+                                                    |
+host store                             <-- commit group and retain proof
+                                                    |
+independent original pin + stored proof --> reverify offline on retry
+```
+
+**Signed bytes.** Use [Ed25519](https://www.rfc-editor.org/rfc/rfc8032#section-5.1)
+over the ASCII bytes `anvai-lake-io/release/v1`, one zero byte and the
+exact UTF-8 manifest bytes, including whitespace. Supply a raw 64-byte
+detached signature. The approved digest covers the manifest alone.
+Check both before interpreting the manifest. Bound the original request,
+record and manifest separately at 1 MiB each before decoding. Limit
+transport reads independently and budget decoded values per job.
+
+**Manifest.** A JSON object has exactly `version` (integer 1), `kind`
+(`release`), `publisher`, `name`, `revision` and a nonempty `members`
+object. Each nonblank alias maps to exactly `authority`, `table_uuid`,
+`ref`, `snapshot_id`, `schema_id` and `metadata_identity` with [01d](01d-run-input-foundation.md#wire-and-replay-rules)
+wire semantics. Reject duplicate fields and aliases, noncanonical pins,
+arrays in place of objects and malformed members even outside the
+requested subset. Require every requested member to match. The signature
+binds the publication. The original request and host assignment bind
+projection order, generation and routing. Verify both before any insert.
+Retain the original proof and recheck the stored winner on conflict
+and restart. Refuse missing evidence and get a fresh live grant per open.
+
+**Ownership.** The shared verifier performs offline admission only.
+The host retains the independently pinned winner from [01d](01d-run-input-foundation.md).
+An assignment identifies one logical input group. A native execution
+journal such as [ProximaDB #2672](https://github.com/anvai-labs/proximaDB/pull/2672)
+records distinct attempts, including incomplete attempts. Keep any link
+to the original receipt private to that host. Do not share a SQLite
+file with an exclusive attempt writer or infer permission to reselect
+from an incomplete attempt. Conditional storage, exactly-once output,
+data-file validators and package signing have separate gates.
+
+## Conditional S3 assignment · 2026-12-14
+
+An optional Python host adapter persists one signed release assignment
+in an independently protected bucket. Scope the operator-supplied
+client and bucket to one installation trust domain. Never derive
+a route or trusted public key from stored bytes. The host supplies a
+nonsecret scope ID binding effective principal, enrolled routes, policy
+and generation. Change that ID on rebinding. Pin the bucket and current
+enrollment independently throughout the retry window.
+
+* Address a run by `anvai-lake-io/assignments/v1/` followed by lowercase
+  hex SHA-256 of the installation and run ID in order, each encoded as
+  a big-endian u32 length and UTF-8 bytes. A different intent for that
+  key must fail. Require raw, unversioned full-object GET and conditional
+  PUT to the same authoritative namespace. Reject delete markers.
+* Store the ASCII prefix `anvai-lake-io/assignment/v1`, a zero byte,
+  raw SHA-256 of the UTF-8 scope ID, raw SHA-256 of the record bytes,
+  three big-endian u32 byte lengths, then the original request, record,
+  manifest and fixed 64-byte signature. Enforce the signed profile's
+  bounds. Verify the byte count and perform a bounded EOF read to
+  complete SDK checksum validation. Reject trailing bytes or any
+  transport error. Recheck scope, intent, record digest, signature,
+  assignment and membership.
+  The stored digest detects accidental record changes before dispatch.
+  Trust the writer and prevent replacement through retention. An attacker
+  who can rewrite both fields can recompute a checksum.
+* Only a definitive NoSuchKey 404 permits resolution. Verify before
+  conditional create. Use `If-None-Match: *` on every PUT. Reread the
+  winner after success or 412. For transport failure, 409 or any other
+  error stop without dispatch. Retry from lookup on the same store.
+  Never repair a bad winner by selecting again. Supplying a valid
+  signature cannot authorize an unconditional rewrite.
+* The scheduler retains the first winning object's SHA-256 independently
+  and authenticates it on dispatch. Workers may only read and must check
+  that original digest before decoding. Use separate read-only clients.
+  Enforce grants independently. Operators must prevent delete, lifecycle
+  expiry and unconditional writes through retention. A client-side test
+  does not certify those controls or a hosted service.
+
 ## Local Glue selection · 2026-12-14
 
 The optional Python host adapter covers one direct Glue input on main,

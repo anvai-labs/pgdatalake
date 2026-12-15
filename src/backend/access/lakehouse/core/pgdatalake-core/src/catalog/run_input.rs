@@ -1,6 +1,9 @@
 //! Module 01d wire identities for published reads. A host supplies the trusted
 //! assignment and obtains a new grant before opening any selected input.
 
+mod release;
+pub use release::ReleasePin;
+
 use super::digest::{hex_digest, sha256};
 use serde::de::{self, DeserializeOwned, MapAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
@@ -196,14 +199,12 @@ impl RunInput {
                 && self.snapshot_id.unspecified()
                 && self.metadata_identity.is_none()
         };
-        let witness_ok = match &self.metadata_identity {
-            Some(MetadataIdentity::Sha256(hash)) => valid_digest(hash),
-            Some(MetadataIdentity::ManifestListSha256(hash)) => {
-                !is_static && self.snapshot_id != SnapshotPin::Empty && valid_digest(hash)
-            }
-            Some(MetadataIdentity::ProviderRevision(rev)) => !is_static && nonblank(rev),
-            None => true,
-        };
+        let witness_ok = (!is_static
+            || matches!(
+                self.metadata_identity,
+                None | Some(MetadataIdentity::Sha256(_))
+            ))
+            && valid_witness(self.snapshot_id, self.metadata_identity.as_ref());
         [
             self.authority.as_str(),
             &self.profile,
@@ -216,6 +217,17 @@ impl RunInput {
             && self.field_ids.iter().all(|&id| id > 0)
             && selection_fields_ok
             && witness_ok
+    }
+}
+
+fn valid_witness(snapshot: SnapshotPin, witness: Option<&MetadataIdentity>) -> bool {
+    match witness {
+        Some(MetadataIdentity::Sha256(hash)) => valid_digest(hash),
+        Some(MetadataIdentity::ManifestListSha256(hash)) => {
+            snapshot != SnapshotPin::Empty && valid_digest(hash)
+        }
+        Some(MetadataIdentity::ProviderRevision(rev)) => nonblank(rev),
+        None => true,
     }
 }
 
@@ -267,12 +279,16 @@ fn object<'de, D: Deserializer<'de>, T: Deserialize<'de>>(de: D) -> Result<T, D:
     de.deserialize_map(Object(PhantomData))
 }
 
-fn inputs<'de, D: Deserializer<'de>>(de: D) -> Result<BTreeMap<String, RunInput>, D::Error> {
+// Named groups reject duplicate decoded keys and array-shaped members.
+fn named_objects<'de, D: Deserializer<'de>, T: Deserialize<'de>>(
+    de: D,
+) -> Result<BTreeMap<String, T>, D::Error> {
     #[derive(Deserialize)]
-    struct Entry(#[serde(deserialize_with = "object")] RunInput);
-    struct Inputs;
-    impl<'de> Visitor<'de> for Inputs {
-        type Value = BTreeMap<String, RunInput>;
+    #[serde(bound(deserialize = "T: Deserialize<'de>"))]
+    struct Entry<T>(#[serde(deserialize_with = "object")] T);
+    struct Inputs<T>(PhantomData<T>);
+    impl<'de, T: Deserialize<'de>> Visitor<'de> for Inputs<T> {
+        type Value = BTreeMap<String, T>;
         fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
             f.write_str("named inputs")
         }
@@ -286,7 +302,7 @@ fn inputs<'de, D: Deserializer<'de>>(de: D) -> Result<BTreeMap<String, RunInput>
             Ok(result)
         }
     }
-    de.deserialize_map(Inputs)
+    de.deserialize_map(Inputs(PhantomData))
 }
 
 fn decode<T: DeserializeOwned>(raw: &[u8]) -> Result<T, RunInputError> {
@@ -302,7 +318,7 @@ struct RequestWire {
     version: u32,
     #[serde(deserialize_with = "object")]
     selection: Selection,
-    #[serde(deserialize_with = "inputs")]
+    #[serde(deserialize_with = "named_objects")]
     inputs: BTreeMap<String, RunInput>,
 }
 
@@ -315,7 +331,7 @@ struct RecordWire {
     intent_sha256: String,
     #[serde(deserialize_with = "object")]
     selection: Selection,
-    #[serde(deserialize_with = "inputs")]
+    #[serde(deserialize_with = "named_objects")]
     inputs: BTreeMap<String, RunInput>,
 }
 

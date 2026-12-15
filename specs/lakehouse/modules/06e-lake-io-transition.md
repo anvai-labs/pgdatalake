@@ -210,6 +210,11 @@ dispatch and substitution of a different valid winner. This qualifies
 one local host only. Each deployment must still prove protected dispatch,
 storage permissions, retry retention and failure recovery separately.
 
+**2026-12-14 · Named inputs.** Exercise the [signed release verifier](01e-catalog-run-design.md#signed-release-v1--2026-12-14)
+in the standalone Rust build and the installed Python wheel against the
+same signed two-table vector. Retain per-host assignment recovery and
+attempt lifetimes. Qualify any shared store separately before deployment.
+
 ### In-tree dependency check
 
 **2026-12-14 · Stage B build contract.** Build one package in two

@@ -51,6 +51,13 @@ The [qualification validator](../../../scripts/qualification/run_input.py) check
 
 The public `pgdatalake_core::catalog::run_input` module implements v1 decoding and offline identity checks. Decode the original bytes with `RunRequest::decode` before dispatching a resolver. Decode a candidate or recovered record with `RunRecord::decode`, then call `verify_assignment(&request, installation, run_id)` with the supervisor's values. For a fresh named release, also call `verify_release(&manifest)` with the authenticated publisher's immutable revision before committing the winner. An unversioned release name may select a revision once. An explicitly requested revision must match. A worker still obtains a fresh grant and reopens the recorded pin through its enrolled source. [Rust API](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/catalog/run_input.rs) · [External crate consumer tests](../../../src/backend/access/lakehouse/core/pgdatalake-core/tests/run_input.rs)
 
+**2026-12-14 · Signed releases.** The optional [01e signed profile](01e-catalog-run-design.md#signed-release-v1--2026-12-14)
+adds `ReleasePin::check_request` before lookup and `ReleasePin::verify`
+before assignment or retry. It requires a pinned revision and verifies
+signature, manifest digest, run key, request and every requested alias
+in one call. The existing lower-level membership check still assumes an
+already authenticated manifest. Keep exact and current selection unchanged.
+
 Version 1 uses positive signed 64-bit binding generations to match PostgreSQL `bigint`. Numeric field and schema IDs use canonical JSON integers, with zero written as `0`. Identifiers contain Unicode scalar values. An exact empty selection carries JSON null. Only an unresolved current or release request omits the pin. A serialized Rust record preserves these distinctions and the original request digest. Retain the original request bytes independently for replay.
 
 ### Direct catalog replay on the reference installation
