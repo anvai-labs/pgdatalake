@@ -14,6 +14,25 @@ Design rationale and acceptance specs live in `specs/lakehouse/modules/`
 `modules/03-managed-visibility.md`). This file covers how the code actually
 behaves, how to run the tests, and how to debug when it misbehaves.
 
+## Enable capture for one diagnostic transaction
+
+**Both collectors default to off on the fork.** As a superuser or a role
+with the corresponding SET privileges, enable only what you need.
+
+```sql
+BEGIN;
+SET LOCAL lakehouse.telemetry = on;
+SET LOCAL lakehouse.scan_stats_sample_rate = 1;
+-- Run an Iceberg query here.
+COMMIT;
+```
+
+Commit restores the prior settings. A rollback discards the observations.
+Use a writable transaction. A rate of 1 requests a table row and one row
+per schema field for each eligible serial scan. These writes generate WAL
+and can increase commit latency. No automatic cleanup runs for scan rows.
+[Check build support, sample scans and manage retention](../../../../scripts/perf/capture-policy.md).
+
 ## Source map
 
 ### C side (this directory)

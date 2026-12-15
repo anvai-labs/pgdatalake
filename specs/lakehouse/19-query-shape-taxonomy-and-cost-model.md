@@ -46,7 +46,7 @@ with actual opens, wire bytes and requests before pricing repeated reads.
 Existing typed training columns and older events remain readable. Missing
 optional fields mean the producer did not report them. [Measured planner decisions](modules/08c-tpcds-hotspots.md)
 
-The fork's admin-controlled `lakehouse.telemetry` defaults to on. Setting it
+The fork's admin-controlled `lakehouse.telemetry` defaults to off. Setting it
 off suppresses new query events. It also suppresses the buffered event batch
 if off at commit. A captured cursor fetched while disabled loses that sample.
 Each suspended cursor owns its own measurement. Executor-active time excludes
@@ -94,7 +94,7 @@ Hard ordering rules:
 
 The fork's 1.28 extension records one versioned `reader_event jsonb` per
 captured execution in the private `lakehouse.query_stats` table. Capture
-defaults on under the existing admin policy and retention. The ordinary
+requires an explicit administrator opt-in. The ordinary
 published FDW and managed TableAM scan both contribute backend I/O. The
 FDW supplies plan-node file and row-group coverage. The managed reader
 reports footer decisions for published files opened by the TableAM row cursor. The stock FDW
@@ -224,14 +224,23 @@ observations for PostgreSQL and embedded consumers.
 
 ### 4a-gate. Telemetry policy layers and the pre-existing-wheels rule (2026-11-27)
 
-**Gate layers** — Both `lakehouse.telemetry` and
-`lakehouse.telemetry_max_rows` are `PGC_SUSET`. Administrators can set
+**Gate layers.** The [capture policy guide](../../scripts/perf/capture-policy.md)
+covers verification, delegation, login defaults and rollback.
+`lakehouse.telemetry`, `lakehouse.telemetry_max_rows` and
+`lakehouse.scan_stats_sample_rate` are `PGC_SUSET`. Administrators can set
 fleet defaults in `postgresql.conf` or with `ALTER SYSTEM`, scope policy
 using `ALTER DATABASE` or `ALTER ROLE`, and override it per session.
 Ordinary users cannot change it by default. Telemetry policy is an
 admin decision, and the internal tables are REVOKE ALL FROM PUBLIC with
 owner-context inserts regardless (nothing user-visible changes). The
 consent-gated operator share (§4a) stays the only cross-account path.
+
+Both collectors skip read-only transactions. At commit each requests a
+conditional row-exclusive lock on its destination tables and verifies
+extension membership and name under that lock. A conflicting relation
+lock drops that batch. The collectors have separate internal transactions,
+so a storage failure in one preserves the other. SQLSTATE 57014 propagates
+to the caller. Capture is best effort and unsuitable as an audit ledger.
 
 **Do not re-collect what core already collects.** Query identity
 (queryid), execution timing, row counts and buffer I/O per statement are
@@ -255,7 +264,7 @@ hot-path shared-memory aggregation (vs today's commit-time flush into
 INTERNAL tables + Iceberg archive), implement them as a custom pgstat
 kind there rather than a new bespoke collector.
 
-**2026-12-13 amendment.** `lakehouse.telemetry` defaults on and controls
+**Query event retention.** `lakehouse.telemetry` defaults off and controls
 capture. The former description of a bounded heap overstated what the
 per-backend counter enforces. `lakehouse.telemetry_max_rows` sets a pruning
 target of 100,000 rows by default. Zero disables automatic pruning. When
@@ -345,7 +354,56 @@ Telemetry persists in **extension-internal, tenant-owned** tables — same postu
 
 Feeds families D (overfetch/pruning) and E (cardinality) and the cost model's currency. All collected from structures the core already parses (Iceberg manifests, Parquet footers) — **zero additional origin requests beyond the scan itself**.
 
-Per-snapshot table stats (`lakehouse.table_stats`):
+**Current fork contract.** The [collector](../../src/backend/access/lakehouse/scan_stats.c)
+records a sample of foreign scan executors at teardown. A single record
+covers the files planned *after* pruning. Early termination, deletes and
+rescans can all make the number of rows emitted differ from the sum of
+file record counts. The table row includes source identity, snapshot,
+counts of files, pruned files and tasks, planned rows and bytes, and a
+delete flag. Each schema field gets a row with the same capture timestamp
+on installations with `column_stats` (1.24 onward). A timestamp is useful
+for correlation but carries no uniqueness guarantee. Only when every
+planned file reports the field's value count (`metrics_covered` true)
+does `value_count_upper` bound distinct values in that subset. Treat
+incomplete sums, including zero, as unknown. They cannot prove uniqueness
+or global NDV.
+
+- `lakehouse.scan_stats_sample_rate` is a superuser-controlled probability
+  in [0, 1], default 0. Set 1 for full capture. Decide once per eligible scan
+  before enumerating tasks or fields. Zero also suppresses a pending
+  batch at pre-commit. Read-only transactions, parallel workers, parallel
+  scans, metadata counts and plain EXPLAIN skip collection. A serial node
+  in a parallel plan may still qualify. Query telemetry and dynamic
+  planner statistics have independent controls.
+- Keep at most 1,000 scans and 1,000 field rows per top-level transaction.
+  Limit the endpoint, combined namespace and table, and each field name to
+  1,024 bytes each. Skip a scan in full if it exceeds a limit. This can
+  bias a sample against wide schemas and later scans in long transactions.
+  DEBUG1 reports the number skipped for capacity at pre-commit.
+  Observations describe work already performed, so they survive rollback
+  to a savepoint. Top-level abort and PREPARE discard the sample.
+- At pre-commit, check the original relation identities, extension
+  membership and common owner. Allow table-only capture only on extension
+  1.23 at both collection and pre-commit. On later versions skip a scan
+  if the column destination is missing when starting a batch. Recheck
+  on the next eligible scan. Skip a batch on a conflicting relation
+  lock. Bind typed arrays for one INSERT per destination under a restricted
+  search path in one internal subtransaction. A failed INSERT discards both
+  writes and warns. Cancellation propagates. Statistics still generate
+  heap and index WAL when enabled.
+- Run [prune_scan_stats.sql](../../scripts/perf/prune_scan_stats.sql)
+  separately as the owner on 1.24 or later. Supply a positive UTC age in
+  days and a batch size up to 10,000 per table. Locked rows are skipped.
+  Expired table and field rows can age out in different batches. Each
+  statement has a timeout because the existing indexes cover relation and
+  snapshot, leaving age selection potentially expensive. No job runs by
+  default. Monitor backlog, WAL and vacuum progress, and lower the sample
+  rate or turn collection off if cleanup cannot keep pace. The transaction
+  limit bounds memory and commit work, while disk use depends on retention.
+
+**Target snapshot catalogue.** A future full-snapshot inventory needs
+verified coverage across the entire pinned snapshot. Keep it separate
+from executor samples. The target fields include the following.
 
 | Field | Feeds |
 |---|---|
@@ -419,7 +477,7 @@ Storage-op telemetry per scan (extends the #66 canary counters, recorded into qu
 
 1. `feat/spec-19-cbo-taxonomy` (this spec) — the contract.
 2. **Query-stats capture** (L0, branch `feat/telemetry-stats`): internal table + hooks + retention + flush/share/consent. Depends on: this spec. Blocks: everything below.
-3. **Physical stats collector** (L0): `table_stats`/`column_stats` tables + snapshot-scoped collection at first scan per snapshot. Depends on: 2 (persistence + consent machinery). Blocks: D-remedy (pruning), E-remedy (stats).
+3. **Physical stats collector** (L0) records sampled scan observations in `table_stats` and `column_stats` under §4b. It depends on the persistence and consent machinery in 2. Only a source with verified coverage may supply whole-snapshot inputs to families D and E.
 4. **Full-sweep qualification with telemetry** identifies the queries that retain a correlated SubPlan and records their dominant signatures. Label every TPC-DS 99 and TPC-H 21 query. Depends on 2, with 3 required for D/E labels. Supplies the evidence for 5.
 5. **Registry entry 2 — hashed EXPR SubPlans** requires confirmed family-B shapes from 4, an equivalence table with NULL parity per operator, a matcher, and fixtures. Entry 2 supplies a variant for L1 selection on verified family-B shapes.
 6. **L1 parametric model** requires the labeled dataset from 4. Entry 1 can be measured against the ordinary plan before entry 2 qualifies. Family B enters selection only after 5 passes. Blocks: 7.
@@ -467,6 +525,28 @@ on the resulting plan. The fork keeps its default on, including eligible
 heap queries. Its managed COUNT rewrite and CTE statistics collection stay
 on the fork. Collect statistics before the pivot removes discriminator
 predicates and end the statistics scope on success or error.
+
+For entry 3, select the original query or the CTE query immediately below
+a chain of bare built-in `count(*)` wrappers. Each wrapper must have one
+ordinary FROM subquery and no other expression, qualification, grouping,
+sort, limit, lock or CTE. Decline lateral and view inputs, security
+barriers, row security, modifying CTEs and volatile child expressions.
+Apply the existing matcher in the selected query's own range table. Keep
+every wrapper and the child's original result boundaries. The pivot
+preserves the child multiset, so applying the same count to that result
+preserves cardinality, including zero. A second count still sees one row.
+
+Each aggregate wrapper preserves a planner level and has no sibling
+input. Match fork discriminator hints by defining level, CTE name,
+column name and ordinal. Deduplicate typed literal representations within
+each such output using PostgreSQL node equality. This preserves high bits
+and compares pass-by-reference values by content. It estimates distinct
+literals without invoking SQL equality operators. Resolve the defining level by subtracting
+`ctelevelsup` from the consumer's planner level. A nested CTE can reuse
+both names without inheriting the outer hints. Keep pivot and statistics
+switches independent, preserve role and aggregate dependencies on the
+final statement, and leave predicate pushdown at the root. Entry 1 has
+its own wrapper eligibility rules.
 
 The stock PG19 preview defaults to off. Load `anvai_lake_fdw` before
 planning and enable `lakehouse.cte_pivot` independently of
@@ -778,6 +858,23 @@ happened.
 
 ### 6.5 L1 seam — planner-visible foreign-table cardinality (landed 2026-11-26)
 
+**Proposed validation for date joins.** A selective calendar filter may
+cover a large fraction of the fact table's active dates. Treat whole-year
+and year-plus-month predicates separately. In offline evaluation,
+compare the global join estimate against the mass of matching keys in
+a fact-key histogram. Account for dimension multiplicity or decline if
+uniqueness is unknown. Match snapshot, field IDs, schema, visibility and
+delete coverage. Separate partial worker estimates from global rows.
+Exclude early stops, rescans and incomplete measurements from training,
+and report timeouts separately.
+
+Hold out query families, snapshots and scales. Report median and tail
+Q-error, zero-row cases, CPU per completion and mixed-load latency and
+throughput. Keep PostgreSQL estimates on stale or sparse evidence. This
+experiment changes no paths, rewrite eligibility or pruning decisions.
+Any planner integration requires validation before costing paths and
+must add no synchronous origin reads.
+
 The q4 profile (2026-11-26, both hardware profiles) exposed family E at its
 root: every un-ANALYZEd foreign table planned as core's rows=1000 default
 (costsize.c set_foreign_size_estimates), so the six-way `year_total` CTE
@@ -797,9 +894,9 @@ relsize slice grounds the cost model in Iceberg metadata:
   Use ANALYZE to persist serving estimates in the PostgreSQL catalog.
 - `lakehouse.plan_rows_scale` (PGC_SUSET, default 1.0): per-profile
   multiplier on metadata rows — the operator-facing L1 calibration knob.
-  Tuning loop: run the labeled sweep with `--profile-id`, fold
-  lakehouse.query_stats (per-query ms) against table_stats cardinalities via
-  scripts/perf/telemetry_report.py, adjust scale in postgresql.conf, repeat.
+  Use labeled sweeps with `--profile-id` and verified full-table reference
+  counts for calibration. Pruned executor samples cannot supply this
+  reference. A date join error alone cannot justify scaling a base table.
   The model influences planning inputs ONLY; rewrite admission stays with
   the L0 matcher (§6.1 doctrine unchanged).
 - ANALYZE tier: the FDW provides AnalyzeForeignTable and AcquireSampleRows:
@@ -922,6 +1019,15 @@ remains SeaweedFS until the compose-swap slice lands.
 - No per-query online learning: the loop is batch retrain from telemetry, receipt-gated.
 
 ## Superseded
+
+On 2026-12-15, §4b replaces the proposed first-scan-per-snapshot policy
+with explicit per-executor sampling. Planned files can vary by predicate
+on the same snapshot. Treating the first scan as a census biases estimates.
+The 2026-12-13 query telemetry default of on and the original automatic
+scan collector are superseded. Both now default off so ordinary reads
+avoid optional heap and index writes, WAL and retention work. Existing
+explicit overrides still apply. Read-only transactions skip both collectors. §5 extends entry 3 beyond the original root-only scope to
+bare count chains because otherwise a wrapper loses a valid child pivot.
 
 On 2026-12-13, entry 3 supersedes the restriction to “int4 column membership
 in a literal int4 list”. The bigint year in the shipped query78 widens

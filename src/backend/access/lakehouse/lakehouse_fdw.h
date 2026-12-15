@@ -269,7 +269,8 @@ extern int	lakehouse_AcquireSampleRows(Relation rel, int elevel,
 										double *totaldeadrows);
 
 /* Planner rewrites and package hooks */
-extern PlannedStmt *lakehouse_plan_with_pivot(planner_hook_type previous,
+extern Query *lakehouse_cte_target(Query *parse, Index *level);
+extern PlannedStmt *lakehouse_plan_with_pivot(planner_hook_type previous, Query *target,
 											  Query *parse, const char *query_string,
 											  int cursor_options, ParamListInfo params,
 											  ExplainState *es);

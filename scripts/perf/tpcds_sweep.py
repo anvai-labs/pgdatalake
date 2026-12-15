@@ -32,7 +32,7 @@ goes first. Both may reuse instance ranges. Isolate owners for cold controls.
 
 Beside the pair (``--pass pair``): ``--pass plan`` explains each query in a
 fresh backend and in a warm one (cold and warm planning); ``--pass list``
-runs once with ``lakehouse.telemetry_storage_attempts`` on and reads the
+runs once with query telemetry and ``lakehouse.telemetry_storage_attempts`` on and reads the
 object-store LIST attempts from ``lakehouse.query_stats`` (the leader's only);
 ``--pass diagnostic`` runs the arms with ``enable_nestloop = off`` and is
 labelled diagnostic: it explains a plan shape and is never a baseline.
@@ -76,7 +76,9 @@ SETTINGS = ("work_mem", "hash_mem_multiplier", "max_parallel_workers_per_gather"
             "lakehouse.range_validation_prefix",
             "lakehouse.cache_enabled", "lakehouse.read_window_growth",
             "lakehouse.reuse_scope", "lakehouse.skip_file_head",
-            "lakehouse.stats_source", "lakehouse.stats_memo_tables")
+            "lakehouse.stats_source", "lakehouse.stats_memo_tables",
+            "lakehouse.telemetry", "lakehouse.telemetry_storage_attempts",
+            "lakehouse.telemetry_plan_rows", "lakehouse.scan_stats_sample_rate")
 # AWS S3 Standard, us-east-1, as the earlier receipts used it. Request cost only.
 TARIFF = S3Tariff(get_head_usd_per_1000=0.0004, list_usd_per_1000=0.005)
 TIMEOUT_SQLSTATE = "57014"       # canceling statement due to statement timeout
@@ -494,8 +496,10 @@ def list_pass(arms, dsn, queries, args, records):
     """One execution per query with telemetry attempts on, and the LIST
     attempts of its reader event. "unknown" for a query that did not finish."""
     for arm in arms:
+        # Apply the diagnostic opt-in before open() records effective settings.
+        arm.set_statements.extend(("SET lakehouse.telemetry = on",
+                                   "SET lakehouse.telemetry_storage_attempts = on"))
         arm.open(dsn)
-        arm.cur.execute("SET lakehouse.telemetry_storage_attempts = on")
     try:
         for number, sql in queries.items():
             for arm in arms:

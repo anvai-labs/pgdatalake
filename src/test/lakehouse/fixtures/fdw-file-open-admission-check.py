@@ -38,7 +38,7 @@ def cluster(bindir, module, limit):
         ctl = [bindir / "pg_ctl", "-D", data, "-w"]
         subprocess.run(ctl + ["-l", Path(tmp) / "pg.log", "start"], check=True, stdout=subprocess.DEVNULL)
         try:
-            def sql(statement, *, app="monitor", user="postgres", error=None):
+            def sql(statement, *, app="monitor", user="postgres", error=None, no_warnings=False):
                 env = os.environ | dict(PGHOST=tmp, PGPORT="5432", PGDATABASE="postgres",
                                         PGUSER=user, PGAPPNAME=app, PGOPTIONS="")
                 result = subprocess.run([bindir / "psql", "-XAtq", "-v", "ON_ERROR_STOP=1",
@@ -46,7 +46,7 @@ def cluster(bindir, module, limit):
                                         capture_output=True, text=True, timeout=25)
                 if error:
                     assert result.returncode and error in result.stderr, result
-                elif result.returncode:
+                elif result.returncode or (no_warnings and "WARNING:" in result.stderr):
                     raise RuntimeError(result.stderr)
                 return result.stdout.strip()
             yield sql
@@ -155,6 +155,8 @@ def check(args, directory):
                    "SHOW lakehouse.file_open_concurrency; COMMIT; SHOW lakehouse.file_open_concurrency;",
                    user="batch").splitlines() == ["32", "1", "32"]
         if managed:
+            assert sql("SHOW lakehouse.telemetry") == "off"
+            sql("ALTER DATABASE postgres SET lakehouse.telemetry = on")
             pin = vector["table"]["snapshot_id"]
             binding = uuid4()
             sql(f"""

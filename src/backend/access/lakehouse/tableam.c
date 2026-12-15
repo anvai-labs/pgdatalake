@@ -84,6 +84,7 @@
 
 #include "batch_fill.h"
 #include "lakehouse_tableam.h"
+#include "cte_stats_hook.h"
 #include "lakehouse_fdw.h"
 #include "lakehouse_tid.h"
 #include "managed_credentials.h"
@@ -7201,6 +7202,7 @@ _PG_init(void)
 
 	/* spec 19 §4 (L0): telemetry GUCs — same "lakehouse." prefix */
 	lakehouse_telemetry_guc_init();
+	lakehouse_scan_stats_guc_init();
 
 	/* spec 19 §6.5 (family E): planner relsize GUCs */
 	lakehouse_fdw_plan_guc_init();

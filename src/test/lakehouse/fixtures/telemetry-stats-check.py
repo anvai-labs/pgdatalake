@@ -41,6 +41,7 @@ def main():
         sql("postgres", f"CREATE DATABASE {name} TEMPLATE template0 "
                         f"ENCODING 'UTF8' LOCALE 'C'")
         try:
+            sql("postgres", f"ALTER DATABASE {name} SET lakehouse.telemetry = on")
             sql(name, f"""
                 -- Pinned 1.6 baseline: the walk below UPDATEs upward from it
                 CREATE EXTENSION lakehouse VERSION '1.6';

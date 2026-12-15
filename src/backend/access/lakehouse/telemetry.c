@@ -15,7 +15,8 @@
  * and an operator share without a granted consent row fails closed
  * (55000).
  *
- * Capture must never break a user query, in any error path:
+ * Optional storage errors drop the sample. Honor query cancellation.
+ * Skip capture in read-only transactions and skip busy destinations.
  *
  * - Top-level cursors have separate estate-owned records. Nested executor
  *   calls count toward their caller only while that caller is executing.
@@ -38,6 +39,7 @@
 #include "catalog/dependency.h"
 #include "access/table.h"
 #include "utils/resowner.h"
+#include "storage/lmgr.h"
 #include "catalog/pg_class.h"
 #include "catalog/pg_proc_d.h"
 #include "catalog/pg_type_d.h"
@@ -64,7 +66,7 @@
 extern bool lakehouse_telemetry_enabled;
 extern int	lakehouse_telemetry_max_rows;
 
-bool		lakehouse_telemetry_enabled = true;
+bool		lakehouse_telemetry_enabled = false;
 int			lakehouse_telemetry_max_rows = 100000;
 static bool lakehouse_telemetry_plan_rows = false;
 static bool lakehouse_telemetry_storage_attempts = false;
@@ -744,7 +746,7 @@ lakehouse_telemetry_exec_start(QueryDesc *queryDesc, int eflags)
 	ReaderInterval sample = {0};
 	QueryDesc  *saved = executing_desc;
 	int			managed = 0;
-	bool		capture = saved == NULL && lakehouse_telemetry_enabled &&
+	bool		capture = saved == NULL && lakehouse_telemetry_enabled && !XactReadOnly &&
 		!IsParallelWorker() && !in_telemetry_flush && !(eflags & EXEC_FLAG_EXPLAIN_ONLY) &&
 		queryDesc->plannedstmt && has_reader_relation(queryDesc->plannedstmt, &managed);
 	bool		plan_rows = capture && lakehouse_telemetry_plan_rows &&
@@ -891,6 +893,8 @@ lakehouse_telemetry_exec_end(QueryDesc *queryDesc)
 			 * caller's context
 			 */
 			MemoryContextSwitchTo(ccxt);
+			if (geterrcode() == ERRCODE_QUERY_CANCELED)
+				PG_RE_THROW();
 			FlushErrorState();
 		}
 		PG_END_TRY();
@@ -911,12 +915,30 @@ lakehouse_telemetry_exec_end(QueryDesc *queryDesc)
 	PG_END_TRY();
 }
 
+/* Do not wait behind DDL or follow a name to a replacement destination. */
+Oid
+lakehouse_stats_destination_owner(Oid oid, const char *name, Oid extid)
+{
+	Relation	rel;
+	Oid			owner;
+
+	if (!OidIsValid(oid) || !OidIsValid(extid) ||
+		!ConditionalLockRelationOid(oid, RowExclusiveLock) ||
+		get_relname_relid(name, get_namespace_oid("lakehouse", true)) != oid ||
+		getExtensionOfObject(RelationRelationId, oid) != extid)
+		return InvalidOid;
+	rel = table_open(oid, NoLock);
+	owner = rel->rd_rel->relowner;
+	table_close(rel, NoLock);
+	return owner;
+}
+
 /*
  * flush the buffered records into lakehouse.query_stats as the table
  * owner (SECURITY_LOCAL_USERID_CHANGE — the RI-trigger pattern).
  * Runs at XACT_EVENT_PRE_COMMIT; the multi-row INSERT is one
  * statement (atomic — no phantom partial rows), and failures cost the
- * buffer, never the user's transaction.
+ * buffer. Cancellation always reaches the caller.
  */
 static void
 telemetry_flush(void)
@@ -929,11 +951,11 @@ telemetry_flush(void)
 	ResourceOwner oldowner = CurrentResourceOwner;
 	MemoryContext oldcxt;
 
-	if (telemetry_buffer == NIL || !lakehouse_telemetry_enabled ||
-		in_telemetry_flush)
+	if (telemetry_buffer == NIL || in_telemetry_flush)
+		return;
+	if (!lakehouse_telemetry_enabled || XactReadOnly)
 	{
-		if (!lakehouse_telemetry_enabled)
-			telemetry_drop_buffer();
+		telemetry_drop_buffer();
 		return;
 	}
 
@@ -946,22 +968,18 @@ telemetry_flush(void)
 		bool		enriched;
 		Oid			extid;
 		Oid			destination;
-		Relation	relation;
+		Oid			owner;
 
 		in_telemetry_flush = true;
 		PushActiveSnapshot(GetTransactionSnapshot());
 		extid = get_extension_oid("lakehouse", true);
 		destination = get_relname_relid("query_stats", get_namespace_oid("lakehouse", true));
-		relation = OidIsValid(destination) && OidIsValid(extid) &&
-			getExtensionOfObject(RelationRelationId, destination) == extid ?
-			try_table_open(destination, RowExclusiveLock) : NULL;
-		if (!relation ||
-			destination != get_relname_relid("query_stats", get_namespace_oid("lakehouse", true)) ||
-			getExtensionOfObject(RelationRelationId, destination) != extid)
+		owner = lakehouse_stats_destination_owner(destination, "query_stats", extid);
+		if (!OidIsValid(owner))
 			goto finish_flush;
 
 		guc_level = NewGUCNestLevel();
-		SetUserIdAndSecContext(relation->rd_rel->relowner, save_sec_context |
+		SetUserIdAndSecContext(owner, save_sec_context |
 							   SECURITY_LOCAL_USERID_CHANGE | SECURITY_RESTRICTED_OPERATION);
 		RestrictSearchPath();
 		if (SPI_connect() != SPI_OK_CONNECT)
@@ -1031,8 +1049,6 @@ telemetry_flush(void)
 		AtEOXact_GUC(false, guc_level);
 		SetUserIdAndSecContext(save_uid, save_sec_context);
 finish_flush:
-		if (relation)
-			table_close(relation, NoLock);
 		PopActiveSnapshot();
 		ReleaseCurrentSubTransaction();
 	}
@@ -1045,6 +1061,10 @@ finish_flush:
 		FlushErrorState();
 		RollbackAndReleaseCurrentSubTransaction();
 		SetUserIdAndSecContext(save_uid, save_sec_context);
+		CurrentResourceOwner = oldowner;
+		in_telemetry_flush = false;
+		if (err->sqlerrcode == ERRCODE_QUERY_CANCELED)
+			ReThrowError(err);
 		elog(WARNING, "telemetry flush failed: %s", err->message);
 		FreeErrorData(err);
 	}
@@ -1103,7 +1123,7 @@ lakehouse_telemetry_guc_init(void)
 							 "Capture per-statement lakehouse query telemetry into lakehouse.query_stats.",
 							 NULL,
 							 &lakehouse_telemetry_enabled,
-							 true,
+							 false,
 							 PGC_SUSET, 0, NULL, NULL, NULL);
 	DefineCustomBoolVariable("lakehouse.telemetry_plan_rows",
 							 "Include estimated and actual rows and loops for joins and foreign scans.",

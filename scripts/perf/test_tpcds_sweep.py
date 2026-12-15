@@ -17,6 +17,7 @@ from tpcds_sweep import (
     failed,
     foreign_scan_relations,
     list_attempts,
+    list_pass,
     measure,
     p50,
     plan_shape,
@@ -274,6 +275,15 @@ class SweepRowTests(unittest.TestCase):
 
 
 class PassRowTests(unittest.TestCase):
+    def test_list_diagnostics_opt_in_before_recording_settings(self):
+        arm = Arm("diagnostic|source=dynamic")
+        self.assertFalse(any("telemetry" in s for s in arm.set_statements))
+        applied = []
+        with mock.patch.object(arm, "open", lambda dsn: applied.extend(arm.set_statements)):
+            list_pass([arm], None, {}, None, {})
+        self.assertIn("SET lakehouse.telemetry = on", applied)
+        self.assertIn("SET lakehouse.telemetry_storage_attempts = on", applied)
+
     def test_a_row_is_in_the_declared_column_order_and_refuses_unknown_columns(self):
         row = csv_row(q=7, arm="dynamic", list_gets=3)
         self.assertEqual(tuple(row), CSV_COLUMNS)

@@ -272,8 +272,14 @@ See [delivery accounting](23-reader-reuse.md#range-delivery-accounting-2026-12-1
 
 ## Reader execution telemetry
 
-Extension 1.28 captures foreign and managed reader executions into the
-admin-only `lakehouse.query_stats` under `lakehouse.telemetry` (default on).
+**Both collectors default to off on the fork.** See the
+[opt-in examples and operating limits](../../scripts/perf/capture-policy.md).
+An authorized session can enable query events with `SET lakehouse.telemetry = on`.
+Since extension 1.28 these events include foreign and managed reader details
+in the private `lakehouse.query_stats` table. The independent
+`lakehouse.scan_stats_sample_rate` controls `table_stats` and `column_stats`.
+Set it to 1 for every eligible scan or a fraction for sampling. Both
+collectors can add commit latency and WAL to SELECT statements.
 Training queries can project six stored scalar features directly. Use the
 versioned `reader_event jsonb` for per-scan geometry and policy details.
 Administrators can enable `lakehouse.telemetry_plan_rows` (default off) to

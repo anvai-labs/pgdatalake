@@ -1,5 +1,10 @@
 # PostgreSQL Lakehouse (`pgdatalake`) — Fork Design Specs
 
+> **Query telemetry and scan statistics are off by default on the fork.**
+> [Enable one or both collectors and verify the settings](../../scripts/perf/capture-policy.md).
+> Full capture can add WAL and commit latency to reads. Plan retention before
+> leaving it on. Stock PG19 uses EXPLAIN for diagnostics.
+
 For cross-catalog integration, start with the [table definition and read-admission contract](modules/01a-catalog-contract.md) and [provider research matrix](modules/09b-catalog-integration-profiles.md). They connect catalog discovery to the same published reader used by each host.
 
 For embedded jobs that already own an Iceberg metadata file, see [serverless attachment on disk and object stores](modules/01b-serverless-catalog-attach.md) and its local Python smoke test.
