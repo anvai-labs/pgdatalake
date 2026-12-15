@@ -419,7 +419,10 @@ Retain a handle to each child created by this executor, reap it even
 when pool startup or shutdown fails and only then remove its scratch.
 If exit cannot be established, quarantine the slot, private memory,
 scratch reservation and directory for the rest of the measurement.
-If exit is known but cleanup fails, keep only the disk charge.
+This includes a launch interrupted before the PID becomes available.
+The host must resolve any such orphan separately. Do not guess PID
+ownership or remove the directory. If exit is known but cleanup fails
+or is interrupted, keep only the disk charge.
 After returning the reservation, recheck
 cancellation and authorization before delivery because releasing the
 slot may wait on a contended lock.
@@ -446,9 +449,9 @@ counters.
 
 | Assignment | Four fresh children, median ms | One child, median ms |
 |---|---:|---:|
-| Serial | 1610.537 | 480.864 |
-| Alternating | 1654.791 | 496.452 |
-| Weighted | 1667.109 | 499.272 |
+| Serial | 1660.859 | 513.250 |
+| Alternating | 1715.459 | 502.619 |
+| Weighted | 1683.112 | 502.561 |
 
 Batch time includes process startup and exit, identity checks, file
 verification, query work, local IPC and cleanup. Startup sums the times

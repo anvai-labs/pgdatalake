@@ -137,7 +137,9 @@ class _WorkerContext(multiprocessing.context.SpawnContext):
         # thread launch. Only touch this pool's own process handles.
         for child in self.children:
             if child.pid is None:
-                continue
+                # An interrupted start can leave a live process before
+                # Python publishes its handle. Never infer absence here.
+                raise RuntimeError("unknown worker PID")
             if child.exitcode is None:
                 child.kill()
             child.join()
@@ -168,7 +170,7 @@ def worker():
             raise WorkerDrainFailure("could not establish worker exit") from exc
         try:
             rmtree(scratch)
-        except OSError as exc:
+        except BaseException as exc:
             raise ScratchCleanupFailure("scratch cleanup failed") from exc
 
 
