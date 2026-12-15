@@ -597,8 +597,8 @@ change server budgets. A module loaded later uses fixed defaults.
 | Setting in lakehouse | Default | Meaning |
 |---|---|---|
 | instance_cache | on | Use the instance policy. Superusers can opt out to the private policy. |
-| instance_cache_memory | 64 MiB | Resident range ceiling for the instance. Zero disables retention on the instance path. |
-| instance_cache_disk | 4 GiB | Instance spill ceiling. Zero leaves shared memory caching active. |
+| instance_cache_memory | 512 MiB | Resident range ceiling for the instance. Zero disables retention on the instance path. |
+| instance_cache_disk | 32 GiB | Instance spill ceiling. Zero leaves shared memory caching active. Each instance budget may be set up to 1 TiB. |
 | cross_execution_cache | 64 MiB | Private policy memory. Zero purges private data and bypasses both policies for this backend. |
 | disk_cache_max_bytes | 4 GiB | Private spill ceiling. Zero selects private memory only for this backend. |
 

@@ -30,16 +30,26 @@
 
 #include "lakehouse_fdw.h"
 
-#define DEFAULT_MEMORY_KB (64 * 1024)
-#define DEFAULT_DISK_KB (4 * 1024 * 1024)
-#define MAX_CACHE_KB (4 * 1024 * 1024)
+/*
+ * Budgets in KiB. The instance cache (module 21a) is one per PostgreSQL
+ * instance, so it defaults to 512 MiB resident and 32 GiB on disk: a
+ * multi-gigabyte lakehouse keeps its hot ranges local. The private per-backend
+ * caches keep the smaller defaults and the smaller maximum because they
+ * multiply by the backend count. Each setting is an int in KiB.
+ */
+#define INSTANCE_MEMORY_KB (512 * 1024)
+#define INSTANCE_DISK_KB (32 * 1024 * 1024)
+#define INSTANCE_MAX_CACHE_KB (1024 * 1024 * 1024)
+#define PRIVATE_MEMORY_KB (64 * 1024)
+#define PRIVATE_DISK_KB (4 * 1024 * 1024)
+#define PRIVATE_MAX_CACHE_KB (4 * 1024 * 1024)
 
 static bool instance_cache = true;
 static bool range_validation_prefix;
-static int	instance_memory_kb = DEFAULT_MEMORY_KB;
-static int	instance_disk_kb = DEFAULT_DISK_KB;
-static int	data_cache_kb = DEFAULT_MEMORY_KB;
-static int	disk_cache_kb = DEFAULT_DISK_KB;
+static int	instance_memory_kb = INSTANCE_MEMORY_KB;
+static int	instance_disk_kb = INSTANCE_DISK_KB;
+static int	data_cache_kb = PRIVATE_MEMORY_KB;
+static int	disk_cache_kb = PRIVATE_DISK_KB;
 
 /*
  * A paused scan keeps its grant and generation pin, but must observe a
@@ -84,17 +94,17 @@ lakehouse_instance_cache_guc_init(void)
 	DefineCustomIntVariable("lakehouse.instance_cache_memory",
 							"Memory budget for the instance's Parquet range cache.",
 							"Preload the module and restart PostgreSQL to configure this limit.",
-							&instance_memory_kb, DEFAULT_MEMORY_KB, 0, MAX_CACHE_KB,
+							&instance_memory_kb, INSTANCE_MEMORY_KB, 0, INSTANCE_MAX_CACHE_KB,
 							context, GUC_UNIT_KB, NULL, NULL, NULL);
 	DefineCustomIntVariable("lakehouse.instance_cache_disk",
 							"Disk budget for the instance's Parquet range cache.",
 							"Preload the module and restart PostgreSQL to configure this limit.",
-							&instance_disk_kb, DEFAULT_DISK_KB, 0, MAX_CACHE_KB,
+							&instance_disk_kb, INSTANCE_DISK_KB, 0, INSTANCE_MAX_CACHE_KB,
 							context, GUC_UNIT_KB, NULL, NULL, NULL);
 	DefineCustomIntVariable("lakehouse.cross_execution_cache",
 							"Private memory budget for validated Parquet ranges.",
 							"Zero purges private entries and bypasses all validated range retention for this backend.",
-							&data_cache_kb, DEFAULT_MEMORY_KB, 0, MAX_CACHE_KB,
+							&data_cache_kb, PRIVATE_MEMORY_KB, 0, PRIVATE_MAX_CACHE_KB,
 							PGC_SUSET, GUC_UNIT_KB, NULL, assign_data_cache, NULL);
 	DefineCustomBoolVariable("lakehouse.range_validation_prefix",
 							 "Use a 2 KiB conditional range to validate cached Parquet data on larger objects.",
@@ -103,7 +113,7 @@ lakehouse_instance_cache_guc_init(void)
 	DefineCustomIntVariable("lakehouse.disk_cache_max_bytes",
 							"Maximum private Parquet spill per backend on Linux.",
 							"Zero selects private memory only for this backend.",
-							&disk_cache_kb, DEFAULT_DISK_KB, 0, MAX_CACHE_KB,
+							&disk_cache_kb, PRIVATE_DISK_KB, 0, PRIVATE_MAX_CACHE_KB,
 							PGC_SUSET, GUC_UNIT_KB, NULL, assign_disk_cache, NULL);
 }
 
