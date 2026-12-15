@@ -750,9 +750,14 @@ fn verified_waiter_cancellation_and_timeout_do_not_steal_the_producers_slot() {
         })
         .unwrap();
     assert_eq!(origin.mark(), mark);
-    let started = std::time::Instant::now();
+    // Elapsed time depends on the age of the producer. The paused-clock
+    // tests cover the deadline. Here check the actual fallback and its pin.
     assert_eq!(handle.get_range(KEY, 128, 256).unwrap(), vec![9; 256]);
-    assert!(started.elapsed() >= std::time::Duration::from_millis(240));
+    let reads = origin.since(mark);
+    assert_eq!(reads.len(), 1);
+    assert_eq!(reads[0].byte_range, Some((128, Some(383))));
+    assert!(reads[0].if_match.is_some());
+    assert_eq!(handle.get_range(KEY, 128, 256).unwrap(), vec![9; 256]);
     assert_eq!(origin.since(mark).len(), 1);
     drop(guard);
     drop(stall_verified_miss(&owner, &handle));

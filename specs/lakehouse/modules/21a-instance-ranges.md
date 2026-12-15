@@ -272,9 +272,9 @@ flowchart TD
     A[Authorize handle and check its pinned object] --> B{Subsequent range hit?}
     B -->|yes| H[Deliver under the caller's live checks]
     B -->|no| C{Exact reservation}
-    C -->|already active| D[Wait once for closure or timeout]
+    C -->|active and within budget| D[Wait once until close or the shared deadline]
     D --> E[Check cancellation and repeat cache lookup]
-    C -->|new or bypass| E
+    C -->|new, expired or saturated| E
     E -->|hit| H
     E -->|miss| F[Caller issues its own conditional GET]
     F -->|valid| G[Offer bytes to existing cache]
@@ -297,10 +297,23 @@ and at most the smaller of 32 MiB and the memory capacity in reserved
 range lengths. Bypass a range that cannot fit with the two minimum cache
 overheads. These are experimental limits on coordination. Reader stream,
 retained batch and cache budgets apply separately. Saturation takes the
-ordinary read path. A waiter waits at most once with a 250 ms timeout.
-After any wakeup, recheck cancellation and look up the pinned bytes again.
-An unfilled, evicted or failed range can trigger independent reads. A new
-leader repeats the lookup to cover a publication racing its reservation.
+ordinary read path.
+
+Give each producer a single monotonic deadline 250 ms after it reserves
+the exact range. A caller arriving at age 200 ms has at most 50 ms of
+wait budget. Queueing before its first poll counts against that budget.
+At or after expiry, bypass the wait. Never renew the deadline on arrival,
+timeout, cancellation or slot replacement. Only the producer releases its
+reservation. Keep charging a stalled producer against both limits until
+it returns or drops. Unrelated keys keep independent deadlines.
+
+On wakeup or bypass, recheck cancellation and look up the pinned bytes
+again. A new leader repeats the lookup to cover a publication racing its
+reservation. On a miss, each caller issues its own conditional request.
+The deadline bounds coordination only. Scheduler delay and physical I/O
+can take longer. A late caller can issue a redundant GET if the original
+request finishes shortly afterwards. Waiters may also fall back together.
+Keep sharing opt-in and measure requests and tail latency separately.
 
 A leader drops its reservation after offering a complete validated reply,
 on error or when the future is dropped. This wakes subscribers and returns
@@ -312,7 +325,10 @@ the origin. Do not infer a charge from notifications or logical reads.
 Run `cargo test --locked -p pgdatalake-core --lib reuse::ranges::` from the
 core workspace. Check two independently validated handles, one cold
 subsequent GET, owner and generation separation, cancellation, producer
-loss, bad responses, timeout, capacity recovery and opt-out. Before any
+loss, bad responses, timeout, capacity recovery and opt-out. Use paused
+time to cover late polls, 16 staggered waiters, slot replacement, exact
+expiry and a full demand budget. Check the fallback range and validator
+against a local origin. Before any
 default change, compare fresh paired clients on the same published
 snapshot with identical cache sizes, grant checks, physical group counts
 and answers. Also test skewed demand, stalled leaders and mixed tenants.
