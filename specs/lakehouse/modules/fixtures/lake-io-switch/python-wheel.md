@@ -128,8 +128,8 @@ assignment only, with synthetic metadata witnesses.
 | [Two-table vector](../signed-release-v1.json) | `6ac5ca46461bc7ecb6fd0f487466bec8b98e0a38f58b832a89c7ca34b04dc335` |
 | Installed dev native module | `53ead2bda10047746206ba1a22cdcb8f2f58aeaaf9e89eac2d5ed007b897e7bb` |
 | embedded-package-check.py | `832dba8c718b7de11500153d015263ac3f6d0d70154dac34bb7332f72e4b47e8` |
-| release_store.py | `43bcc6d5c1dc35ea351352873c2970a7ea97a25032674818900e36ed54483ea4` |
-| release_selection.py | `513f60cc2ad723a450c6107c92c8e8ff5d4106130d2939c5f3228090e7b0f94c` |
+| release_store.py | `0a29e4efc988bd905222185e8b741c45ef35762ed8179c192de1413fb59b66f7` |
+| release_selection.py | `6d668bc9c82789e3db77be73a775ac6d732f74302c1d7f72d7c7d10f550d629d` |
 
 * Python cryptography 43.0.0 generated the example signature over the
   [01e message](../../01e-catalog-run-design.md#signed-release-v1--2026-12-14).
@@ -147,10 +147,16 @@ assignment only, with synthetic metadata witnesses.
 * In a disposable source copy, removing any one of the signature,
   digest, revision, membership, assignment, size or witness checks
   failed `cargo test --no-default-features --test signed_release`.
-  Seven independent installed adapter mutations also failed. They
+  Nine independent installed adapter mutations also failed. They
   omitted the conditional header, broadened missing-key handling,
   ignored the dispatch digest or scope, returned the proposal on
-  conflict, ignored a delete marker or bypassed proof replay.
+  conflict, ignored a delete marker, bypassed proof replay, skipped
+  record digest verification or omitted the final EOF check.
+* On the initial PR head a botocore streaming body with a deliberately
+  incorrect CRC32 yielded a successful selection. After the EOF fix
+  the same SDK control raised `FlexibleChecksumError` on both selection
+  and recovery and closed the underlying stream. A changed stored
+  record digest also prevented selection.
 
 The emulator cannot establish hosted storage permissions or retention.
 The test host supplies its own trusted pin. No production key management,

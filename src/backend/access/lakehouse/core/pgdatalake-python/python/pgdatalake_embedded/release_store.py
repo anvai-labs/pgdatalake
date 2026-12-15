@@ -9,7 +9,7 @@ from botocore.exceptions import ClientError
 from . import ReleasePin
 
 _PREFIX = b"anvai-lake-io/assignment/v1\0"
-_HEADER = Struct(">32sIII")
+_HEADER = Struct(">32s32sIII")
 _LIMIT = 1 << 20
 _FIXED = len(_PREFIX) + _HEADER.size + 64
 
@@ -42,14 +42,14 @@ class ReleaseJob:
 
     def _encode(self, record, manifest, signature):
         self.pin.verify(self.installation, self.run_id, self.request, record, manifest, signature)
-        header = _HEADER.pack(sha256(self.scope_id.encode()).digest(), len(self.request),
-                              len(record), len(manifest))
+        header = _HEADER.pack(sha256(self.scope_id.encode()).digest(), sha256(record).digest(),
+                              len(self.request), len(record), len(manifest))
         return b"".join((_PREFIX, header, self.request, record, manifest, signature))
 
     def _decode(self, raw):
         if len(raw) < _FIXED or not raw.startswith(_PREFIX):
             raise ValueError("invalid release envelope")
-        scope, intent, size, evidence = _HEADER.unpack_from(raw, len(_PREFIX))
+        scope, digest, intent, size, evidence = _HEADER.unpack_from(raw, len(_PREFIX))
         start = len(_PREFIX) + _HEADER.size
         if (max(intent, size, evidence) > _LIMIT or len(raw) != _FIXED + intent + size + evidence
                 or scope != sha256(self.scope_id.encode()).digest()
@@ -57,6 +57,8 @@ class ReleaseJob:
             raise ValueError("invalid release scope, intent or lengths")
         offset = start + intent
         record = raw[offset:offset + size]
+        if sha256(record).digest() != digest:
+            raise ValueError("release record digest mismatch")
         self.pin.verify(self.installation, self.run_id, self.request, record,
                         raw[offset + size:-64], raw[-64:])
         return record
@@ -81,8 +83,9 @@ class S3ReleaseRuns:
                     or response.get("DeleteMarker") or "ContentRange" in response
                     or type(length) is not int or not _FIXED <= length <= _FIXED + 3 * _LIMIT):
                 raise ValueError("expected bounded complete release object")
-            raw = stream.read(length + 1)
-            if len(raw) != length:
+            raw = stream.read(length)
+            # Botocore validates streaming checksums on a bounded read returning EOF.
+            if len(raw) != length or stream.read(1) != b"":
                 raise ValueError("release length mismatch")
             return raw
 

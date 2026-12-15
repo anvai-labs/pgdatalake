@@ -6,7 +6,8 @@ from io import BytesIO
 import json
 from threading import Barrier
 
-from botocore.exceptions import ClientError, ReadTimeoutError
+from botocore.exceptions import ClientError, FlexibleChecksumError, ReadTimeoutError
+from botocore.httpchecksum import Crc32Checksum, StreamingChecksumBody
 from botocore.stub import Stubber
 
 from embedded_reader_fixture import VECTOR_PATH
@@ -106,11 +107,25 @@ def exercise(s3, region):
     assert selected.key == "anvai-lake-io/assignments/v1/" + sha256(framed).hexdigest()
     raw = selected.body
     lengths = b"".join(len(field).to_bytes(4, "big") for field in (job.request, winner, proof[0]))
+    # Botocore defers streaming checksum validation to a read returning EOF.
+    with Stubber(s3) as checksum:
+        for read in (lambda: store.select_once(job, unexpected), lambda: store.recover(job, first)):
+            stream = BytesIO(raw)
+            crc = Crc32Checksum()
+            crc.update(raw)
+            wrong = "AAAAAA==" if crc.b64digest() != "AAAAAA==" else "/////w=="
+            body = StreamingChecksumBody(stream, len(raw), Crc32Checksum(), wrong)
+            checksum.add_response("get_object", {"ResponseMetadata": {"HTTPStatusCode": 200},
+                                                 "Body": body, "ContentLength": len(raw)})
+            refused(read, FlexibleChecksumError)
+            assert stream.closed
+        checksum.assert_no_pending_responses()
     assert raw == (b"anvai-lake-io/assignment/v1\0" + sha256(b"trial-user-v1").digest() +
-                   lengths + job.request + winner + proof[0] + proof[1])
+                   sha256(winner).digest() + lengths + job.request + winner + proof[0] + proof[1])
     assert first == sha256(raw).digest()
     with Stubber(s3) as malformed:
         for data, status, length in (
+            (raw.replace(sha256(winner).digest(), bytes(32), 1), 200, len(raw)),
             (raw, 206, len(raw)), (raw, 200, len(raw) - 1), (raw, 200, len(raw) + 1),
             (raw[:-1] + bytes([raw[-1] ^ 1]), 200, len(raw)),
             (raw + b"x", 200, len(raw) + 1),

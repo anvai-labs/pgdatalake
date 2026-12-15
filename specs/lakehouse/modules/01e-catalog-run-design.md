@@ -137,10 +137,16 @@ enrollment independently throughout the retry window.
   key must fail. Require raw, unversioned full-object GET and conditional
   PUT to the same authoritative namespace. Reject delete markers.
 * Store the ASCII prefix `anvai-lake-io/assignment/v1`, a zero byte,
-  SHA-256 of the UTF-8 scope ID, three big-endian u32 byte lengths, then
-  the original request, record, manifest and fixed 64-byte signature.
-  Enforce the signed profile's bounds. Reject a partial or oversized
-  response. Recheck scope, intent, signature, assignment and membership.
+  raw SHA-256 of the UTF-8 scope ID, raw SHA-256 of the record bytes,
+  three big-endian u32 byte lengths, then the original request, record,
+  manifest and fixed 64-byte signature. Enforce the signed profile's
+  bounds. Verify the byte count and perform a bounded EOF read to
+  complete SDK checksum validation. Reject trailing bytes or any
+  transport error. Recheck scope, intent, record digest, signature,
+  assignment and membership.
+  The stored digest detects accidental record changes before dispatch.
+  Trust the writer and prevent replacement through retention. An attacker
+  who can rewrite both fields can recompute a checksum.
 * Only a definitive NoSuchKey 404 permits resolution. Verify before
   conditional create. Use `If-None-Match: *` on every PUT. Reread the
   winner after success or 412. For transport failure, 409 or any other
