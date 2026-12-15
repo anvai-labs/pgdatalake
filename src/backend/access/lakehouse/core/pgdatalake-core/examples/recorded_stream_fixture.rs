@@ -1,5 +1,7 @@
 //! Two-group conformance driver. Only the first delivery and cancellation
 //! are synchronized with the local Python origin. No production API changes.
+#![forbid(unsafe_code)]
+
 use arrow::array::Int64Array;
 use pgdatalake_core::{
     catalog::run_input::{RunRecord, RunRequest},
