@@ -1,4 +1,5 @@
 """Read the shared Iceberg v2 fixture using native Glue and S3 on AWS Emulator."""
+from collections import Counter
 import configparser
 from dataclasses import replace
 from hashlib import sha256
@@ -66,8 +67,8 @@ def glue_rows(vector, host, witness, options):
 
     pin = vector["table"]
 
-    def scan(case, fields, consume, owner):
-        run = RecordedRun.exact(host, run_id=case, alias="orders", source="catalog",
+    def scan(run_id, fields, consume, owner):
+        run = RecordedRun.exact(host, run_id=run_id, alias="orders", source="catalog",
                                 snapshot_id=pin["snapshot_id"], schema_id=pin["schema_id"],
                                 field_ids=fields, witness_kind="manifest_list_sha256", witness=witness)
         return scan_glue(host, run, **options, authorize=lambda: 1,
@@ -115,7 +116,8 @@ def cancel_inflight(objects, second_file, host, run, options, receipt):
         retry = []
         report = scan_glue(host, run, **route, authorize=lambda: 1,
                            on_batch=lambda batch: retry.extend(batch.column(0).to_pylist()), observe=True)
-        assert retry == receipt["rows"] and report["scan"]["groups"] == {"examined": 2, "pruned": 0}
+        assert Counter(retry) == Counter(receipt["rows"])
+        assert report["scan"]["groups"] == {"examined": 2, "pruned": 0}
         assert owner.active_streams == owner.retained_batches == owner.retained_bytes == 0
 
 

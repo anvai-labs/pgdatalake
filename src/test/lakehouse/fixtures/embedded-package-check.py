@@ -80,8 +80,8 @@ def directory_rows(vector, root, uri, pointer):
     host = Enrollment("installation", "publisher", "local", "orders", 7, pin["table_uuid"])
     digest = sha256(pointer.read_bytes()).hexdigest()
 
-    def scan(case, fields, consume, owner):
-        run = RecordedRun.exact(host, run_id=case, alias="orders", source="static_metadata",
+    def scan(run_id, fields, consume, owner):
+        run = RecordedRun.exact(host, run_id=run_id, alias="orders", source="static_metadata",
                                 snapshot_id=pin["snapshot_id"], schema_id=pin["schema_id"],
                                 field_ids=fields, witness_kind="sha256", witness=digest)
         return scan_local(host, run, directory=root, published_root=uri, metadata_sha256=digest,

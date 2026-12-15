@@ -173,7 +173,10 @@ def check_installed_rows(vector, scan):
                 rows.append(tuple(row[schema[i]["name"]] for i in projection))
                 count += 1
 
-        report = scan(case["id"], transport, consume, owner)
+        # A new pin changes the intent. Do not reuse a committed run ID.
+        pin = vector["table"]
+        run_id = f"{case['id']}-{pin['table_uuid']}-{pin['snapshot_id']}"
+        report = scan(run_id, transport, consume, owner)
         assert report["scan"]["groups"] == {"examined": 2, "pruned": 0}, report
         assert owner.active_streams == owner.retained_batches == owner.retained_bytes == 0
         if projection:

@@ -234,8 +234,14 @@ Reused the installed Python module and stock PG19 FDW from the
 [common source build](common-source.md). The fixture code changed.
 The module and input vector digests match the earlier build.
 
-Run the [installed package and Glue checks](../../reader-conformance.md#verify-and-run)
-with that wheel. Compare their `portable_rows` objects to the two v2
+Build the [kit](../../reader-conformance.md#prepare-one-source-candidate)
+from the revision carrying this receipt. Compare its archive hashes and
+core tree to `installed-rows.json`. Only the Reader kit changed relative to
+the earlier archives. The manifest also records the packaging commit
+and has its own digest. Run the
+[installed package and Glue checks](../../reader-conformance.md#verify-and-run)
+from this verified kit with the earlier wheel. Run the FDW driver from
+the receipt checkout with the earlier stock extension. Compare their `portable_rows` objects to the two v2
 pins from the stock `embedded-reader-fdw-check.py` run. Each host compares
 the actual bags to the portable vector before reporting counts. The
 renamed score, score predicate, hidden key predicate and zero-field
