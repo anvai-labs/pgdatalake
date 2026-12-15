@@ -14,6 +14,20 @@
   "manifest_sha256": "0484521b7f7984e954db5eb18fc141b2de443a9e933a4ca2e6a8ed6d65679886",
   "workspace_lock_sha256": "54ec382d28819a23434f6ba3ce918a36985844e64836263a106eb1ecfd8bafda",
   "vector_sha256": "6e922603bdfd9f3a759daab3d0fd4d89d2895734c9da763004dcefbd02b15fac",
+  "fixtures": {
+    "lakekeeper": {
+      "version": "0.15.0",
+      "image": "quay.io/lakekeeper/catalog@sha256:ecb24b8390cc42700ecc0068a424ac27ead626ab821c3a885860efa297ce9991"
+    },
+    "seaweedfs": {
+      "version": "4.54",
+      "image": "chrislusf/seaweedfs@sha256:4b42c212543a0acd4c0e675215ecdcaf62a186ef98def76c7e12701871222d15"
+    },
+    "aws_emulator": {
+      "version": "1.0.580",
+      "deb_sha256": "2c9d084856f689cf69bfcbee0972c6927da24da91a1a4fe9a8312e0e9c4daa97"
+    }
+  },
   "rust": {
     "isolated": {
       "unit": 187,

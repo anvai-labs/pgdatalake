@@ -14,13 +14,17 @@ No consumer dependency was changed in a shared checkout.
 
 | Host | Checked | Still open |
 |---|---|---|
-| Stock PostgreSQL 19.0 | Combined FDW on local Lakekeeper and SeaweedFS. Both v2 pins returned 6, 4, 5 and 6 rows in vector order. The fixture also exercised partitioned and unpartitioned v3 deletion vectors and pin refusals. | Fork, managed overlays, extension upgrade and rollback on this candidate. |
+| Stock PostgreSQL 19.0 | Combined FDW on local Lakekeeper 0.15.0 and SeaweedFS 4.54. Both v2 pins returned 6, 4, 5 and 6 rows in vector order. The fixture also exercised partitioned and unpartitioned v3 deletion vectors and pin refusals. | Fork, managed overlays, extension upgrade and rollback on this candidate. |
 | Installed Python wheel | Local directory and AWS Emulator Glue/S3 each returned the six visible scores. Local replay covered both v2 pins, the two residuals and zero-column counts. | Blocked remote read cancellation and the full vector over Glue. |
 | ProximaDB native operator | The directory pipeline accepted the score projection at both pins. The published tests exercised pruning, revocation, retained slices, contention, consumer completion and worker shutdown. The loopback catalog controls also ran. | Empty projection, both exact residuals with their transport fields and the full blocked source protocol at this pin. |
 
 The [constructor](https://github.com/anvai-labs/proximaDB/blob/afc30bbe8021634b157ca2256f3ff2265791dde6/integrations/anvai-reader/src/lib.rs#L150-L152)
 and [negative control](https://github.com/anvai-labs/proximaDB/blob/afc30bbe8021634b157ca2256f3ff2265791dde6/integrations/anvai-reader/tests/controls.rs#L18-L27)
-establish the current refusal. Before changing it, test a zero-column
+establish the current refusal. The operator [drops the wrapper before
+delivery](https://github.com/anvai-labs/proximaDB/blob/afc30bbe8021634b157ca2256f3ff2265791dde6/integrations/anvai-reader/src/lib.rs#L465-L476).
+A zero-column Arrow clone has no array buffer to hold the
+[batch reservation](../../02d-embedded-published-reader.md).
+Before changing the refusal, test a zero-column
 batch with nonzero rows through the pipeline. Preserve row count and a
 batch slot through retention, cancellation and EOF. Keep an empty result
 with zero rows as the negative control. An implicit score projection would
@@ -47,7 +51,11 @@ change the assigned fields and the cost of the scan.
    Build and install the stock archive with PGXS into an isolated PG19
    installation. Against a temporary cluster, run the producer checkout's
    `src/test/lakehouse/fixtures/embedded-reader-fdw-check.py` with the
-   test catalog and S3 endpoints. No Trino comparison is needed.
+   test catalog and S3 endpoints. For reproduction, pin the catalog
+   and S3 services to the exact image digests in the record's
+   `fixtures.lakekeeper.image` and `fixtures.seaweedfs.image`. Verify
+   the running containers against those identities. The local test
+   used already running containers whose tags can move. It omitted Trino.
 4. In a disposable copy of ProximaDB at the commit in the record, change
    only the `pgdatalake-core` dependency source in
    `integrations/anvai-reader/Cargo.toml` to the absolute path of the
@@ -58,8 +66,9 @@ change the assigned fields and the cost of the scan.
    `cargo test --locked --lib --test controls` and
    `python tests/fixture.py "$KIT" --catalog-cache` from that directory
    with the absolute kit root. This exercise used the Rust test profile
-   with debug info disabled. Production still uses the original Git pin
-   at the recorded ProximaDB revision.
+   with debug info disabled. At that revision the checked-in optional
+   adapter manifest and lockfile pin `e68d49bbdd5`. The experiment
+   establishes no deployment state.
 
 ## Additional local probes
 
