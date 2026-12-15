@@ -49,7 +49,11 @@ PR checks. Use manual dispatch for the full suite before opening a PR
 when necessary. The scheduled drift report never advances the baseline.
 
 **Parallel qualification (2026-12-14).** One decision selects both integration
-jobs whenever Rust, native, fixture, live probe or CI inputs change. The
+jobs for Rust and native changes, including live Reader vectors, CTE
+parity queries, integration probes and changes to the setup action. Meson
+also enters `config`, `contrib` and `doc/src/sgml` during setup. Keep
+these build inputs in scope and leave specification prose and archived
+performance receipts on the lightweight contract path. The
 fork runs Meson, regression and managed publication tests. Stock builds
 PG19, PGXS, the embedded wheel and its own Reader examples. Both runners
 start independent stores, Lakekeeper and Trino, and calibrate scan capacity

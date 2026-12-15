@@ -50,13 +50,31 @@ jobs:
               - 'src/backend/access/lakehouse/core/**'
               - 'scripts/reader_conformance.py'
               - 'specs/lakehouse/modules/fixtures/run-*-v1*.json'
+              - 'specs/lakehouse/modules/fixtures/signed-release-v1.json'
             # Native sources, tests, and build wiring. Use positive patterns:
             # paths-filter's default "some" treats a negation as an OR branch.
             native:
               - 'scripts/*shared_sources.py'
               - 'scripts/*reader_conformance.py'
+              - 'scripts/check_core_symbol_bindings.py'
+              # Top-level Meson subdirectories outside src/. The SGML
+              # build reads inputs even on a documentation-disabled run.
+              - 'config/**'
+              - 'contrib/**'
+              - 'doc/src/sgml/**'
+              # Both live probes and the managed arm's sweep imports.
+              - 'scripts/perf/tpcds_sweep.py'
+              - 'scripts/perf/sweep99.py'
+              - 'scripts/perf/pinned_receipt.py'
+              - 'scripts/perf/read_policy_preference.py'
               - 'scripts/perf/parallel_window_probe.py'
               - 'scripts/perf/instance_cache_probe.py'
+              # External inputs to cte-pivot-parity and live Reader checks.
+              - 'scripts/perf/tpcds/queries99/query4.sql'
+              - 'scripts/perf/tpcds/queries99/query11.sql'
+              - 'scripts/perf/tpcds/queries99/query78.sql'
+              - 'specs/lakehouse/modules/fixtures/stock-reader-v1.json'
+              - 'specs/lakehouse/modules/fixtures/embedded-reader-v1.json'
               - 'src/**'
               - 'meson.build'
               - 'meson_options.txt'

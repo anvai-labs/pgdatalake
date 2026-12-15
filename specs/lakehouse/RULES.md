@@ -70,8 +70,11 @@ reserve merge commits for sync sources alone. The independent review in
 §5 applies even with zero required GitHub approvals.
 
 **CI validity.** First run `export GH_REPO=anvai-labs/pgdatalake` in
-the verification shell so all `gh` commands here target the fork. Require `sentinel` and all three `datalake-ci` jobs on
-the current PR head for both branches (doc 10 §1a). Verify the PR run,
+the verification shell so all `gh` commands here target the fork. On both
+branches require `sentinel` and the `datalake-ci` checks `changes`,
+`rust-checks` and `build-and-test` on the current PR head. The last check
+requires success from both `fork-tests` and `stock-tests` when selected
+(doc 10 §1a). Verify the PR run,
 including the actual build for syncs, with `gh run list --workflow datalake-ci`. Upstream's
 `CI for PostgreSQL` and push smoke tests cannot certify the integration.
 
@@ -348,6 +351,10 @@ separately.
   [Core release receipts](modules/08a-core-release-gates.md)
 
 ## Superseded
+
+2026-12-14 · §1a specified “all three `datalake-ci` jobs” when the
+three protected checks were the entire workflow. Name them explicitly
+because two independent jobs now feed the same required build check.
 
 2026-12-13 · §§1–2 previously described `main` as upstream plus specs,
 prescribed `git merge upstream/master`, then rebasing `lakehouse-dev` and

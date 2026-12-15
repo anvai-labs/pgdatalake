@@ -40,8 +40,17 @@ class Qualification(unittest.TestCase):
         filters = yaml.safe_load(paths["with"]["filters"])
         self.assertIn(".github/actions/lakehouse-setup/**", filters["workflow"])
         self.assertIn("scripts/test_lakehouse_ci.py", filters["workflow"])
-        for probe in ("parallel_window_probe", "instance_cache_probe"):
+        self.assertIn("scripts/check_core_symbol_bindings.py", filters["native"])
+        for tree in ("config", "contrib", "doc/src/sgml"):
+            self.assertIn(f"{tree}/**", filters["native"])
+        for probe in ("parallel_window_probe", "instance_cache_probe", "tpcds_sweep",
+                      "sweep99", "pinned_receipt", "read_policy_preference"):
             self.assertIn(f"scripts/perf/{probe}.py", filters["native"])
+        for vector in ("stock-reader", "embedded-reader"):
+            self.assertIn(f"specs/lakehouse/modules/fixtures/{vector}-v1.json", filters["native"])
+        self.assertIn("specs/lakehouse/modules/fixtures/signed-release-v1.json", filters["rust"])
+        for query in (4, 11, 78):
+            self.assertIn(f"scripts/perf/tpcds/queries99/query{query}.sql", filters["native"])
         for job in ("fork-tests", "stock-tests"):
             steps = JOBS[job]["steps"]
             self.assertIn("./.github/actions/lakehouse-setup", [s.get("uses") for s in steps])
