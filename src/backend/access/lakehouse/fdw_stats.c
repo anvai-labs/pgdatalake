@@ -56,7 +56,6 @@
 #include "foreign/fdwapi.h"
 #include "foreign/foreign.h"
 #include "funcapi.h"
-#include "mb/pg_wchar.h"
 #include "miscadmin.h"
 #include "nodes/pathnodes.h"
 #include "nodes/plannodes.h"
@@ -1059,9 +1058,8 @@ lakehouse_stats_get(Oid relid, const char *selector)
 						continue;
 
 					/*
-					 * The scan resolves a projection by exact name, first
-					 * field wins.  A second field naming the same attribute
-					 * leaves which type the scan reads undecidable.
+					 * Two Iceberg fields naming the same attribute prevent an
+					 * unambiguous conversion proof.
 					 */
 					if (entry->attrs[a].matched)
 						entry->attrs[a].ambiguous = true;
@@ -1395,13 +1393,8 @@ stat_conversion_exact(Form_pg_attribute attr, const PgDatalakeColumnStats *c)
 		case PG_DATALAKE_STAT_TYPE_BOOLEAN:
 			return attr->atttypid == BOOLOID;
 		case PG_DATALAKE_STAT_TYPE_STRING:
-
-			/*
-			 * A UTF-8 server copies the span; another encoding converts
-			 * through the input function.
-			 */
-			return attr->atttypid == TEXTOID &&
-				GetDatabaseEncoding() == PG_UTF8;
+			/* Iceberg strings can contain NUL, which PostgreSQL rejects. */
+			return false;
 		case PG_DATALAKE_STAT_TYPE_DECIMAL:
 			if (attr->atttypid != NUMERICOID)
 				return false;

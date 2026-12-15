@@ -370,14 +370,15 @@ restriction prunes nothing that could have failed to convert, so the
 shared filter may advance to the base scan. The proof is per referenced
 attribute: `int` to `integer` or `bigint`, `long` to `bigint`, `float` to
 `real` or `double precision`, `double` to `double precision`, `time`,
-`boolean`, `string` to `text` on a UTF-8 server, and `decimal(p,s)` to an
+`boolean`, and `decimal(p,s)` to an
 unconstrained `numeric` or a declared `numeric(p',s')` whose scale is the
 field's own (`s' = s`) with precision at least `p`. A declared numeric
 rescales to its own scale before it checks the precision, so a larger
 declared scale is not a proof: `decimal(7,2)` `-99999.99` overflows
 `numeric(7,4)`. A narrower declaration, another scale, a `date` or
-timestamp (the Iceberg ranges exceed PostgreSQL's), a bounded `varchar` or
-`bpchar`, a field outside the type matrix, a whole-row reference, a table
+timestamp (the Iceberg ranges exceed PostgreSQL's), a string (Iceberg can
+store NUL and PostgreSQL rejects it), a field outside the type matrix, a
+whole-row reference, a table
 with inheritance children, and a cycle without the schema (`recorded`)
 keep the filter above the producer. So do two fields with exactly the name
 of one attribute, which prevents an unambiguous proof, and

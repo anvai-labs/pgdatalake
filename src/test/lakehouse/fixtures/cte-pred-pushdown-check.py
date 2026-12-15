@@ -189,9 +189,10 @@ def build_promotion_table(directory: Path, location: str, table_uuid, big: int, 
 INT_FIELD = (pa.int32(), "int")
 LONG_FIELD = (pa.int64(), "long")
 TIME_FIELD = (pa.time64("us"), "time")
+STRING_FIELD = (pa.string(), "string")
 
 
-def build_primitive_table(directory: Path, location: str, table_uuid, fields, *, legacy=False):
+def build_primitive_table(directory: Path, location: str, table_uuid, fields, *, legacy=False, row_group_size=64):
     """A one-file Iceberg table: `fields` is a list of
     `(name, values, (Arrow type, Iceberg type))` in schema order."""
     directory.mkdir(parents=True, exist_ok=True)
@@ -200,7 +201,7 @@ def build_primitive_table(directory: Path, location: str, table_uuid, fields, *,
                         for i, (name, _, kind) in enumerate(fields)])
     table = pa.Table.from_arrays([pa.array(values, type=kind[0]) for _, values, kind in fields], schema=schema)
     data_path = directory / "part-0.parquet"
-    pq.write_table(table, data_path, row_group_size=3 if legacy else 64)
+    pq.write_table(table, data_path, row_group_size=row_group_size)
     ice_schema = {"type": "struct", "schema-id": 0, "fields": [
         {"id": i + 1, "name": name, "required": False, "type": kind[1]}
         for i, (name, _, kind) in enumerate(fields)]}
@@ -497,6 +498,11 @@ def check_lakehouse_scan_boundary(db):
                 ("v", [0, 900000, 86399999999], TIME_FIELD),
             ])
 
+            build_primitive_table(directory / "text_nul", f"{location}/text_nul", uuid4(), [
+                ("id", [0, 1, 2, 3], INT_FIELD),
+                ("v", ["a", "b", "c", "contains\x00NUL"], STRING_FIELD),
+            ], row_group_size=3)
+
             # A cached plan outlives a schema promotion.  The proof a pushed
             # restriction was planned under is checked against the schema of
             # the session the scan opens: once `v` is promoted int -> long,
@@ -513,7 +519,7 @@ def check_lakehouse_scan_boundary(db):
             build_primitive_table(legacy_dir, f"{location}/legacy", uuid4(), [
                 ("id", [0, 1, 2, 3, 4], INT_FIELD),
                 ("v", [10, 11, 12, 3000000000, 14], LONG_FIELD),
-            ], legacy=True)
+            ], legacy=True, row_group_size=3)
             legacy_metadata = legacy_dir / "metadata.json"
             legacy = json.loads(legacy_metadata.read_text())
             legacy.update({"last-column-id": 3, "current-schema-id": 1,
@@ -538,10 +544,11 @@ def check_lakehouse_scan_boundary(db):
             def table_answer(name, meta="metadata.json"):
                 return json.dumps({"metadata-location": f"{location}/{name}/{meta}",
                                    "metadata": json.loads((directory / name / meta).read_bytes())}).encode()
-            for name in ("dup", "punct", "casev", "race", "race_fit", "legacy", "clock"):
+            for name in ("dup", "punct", "casev", "race", "race_fit", "legacy", "clock", "text_nul"):
                 objects[f"/v1/enrolled/namespaces/{db}/tables/{name}"] = table_answer(name)
             objects[f"/v1/enrolled/namespaces/{db}/tables/renamed"] = table_answer("renamed", "metadata2.json")
             sql(db, f"""
+                CREATE FOREIGN TABLE text_nul(id int, v text) SERVER decimal_catalog OPTIONS (table '{db}.text_nul');
                 CREATE FOREIGN TABLE clock_exact(id int, v time(6)) SERVER decimal_catalog OPTIONS (table '{db}.clock');
                 CREATE FOREIGN TABLE clock_rounded(id int, v time(0)) SERVER decimal_catalog OPTIONS (table '{db}.clock');
                 CREATE FOREIGN TABLE legacy(id int, v int) SERVER decimal_catalog OPTIONS (table '{db}.legacy');
@@ -581,6 +588,11 @@ def check_lakehouse_scan_boundary(db):
             """ + case_query)
             assert "Lakehouse exact-scan schema changed" not in analyzed, (
                 "case-variant field lakehouse scan dynamic pushdown: the scan's re-check must agree with the plan", analyzed)
+            ab_error_check(db, "Iceberg string with NUL keeps conversion",
+                           dynamic + case_query.replace("casev", "text_nul"),
+                           "interior NUL", "22000", expect_filter=True)
+            fenced_text = scan_plan("text_nul", "id, v", "v")
+            assert "Subquery Scan on lh_cte_f" in fenced_text, fenced_text
             clock_query = case_query.replace("casev", "clock_rounded")
             assert ab_check(db, "rounded time stays fenced", dynamic + clock_query,
                             expect_push=True) == "00:00:01|24:00:00"
