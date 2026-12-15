@@ -330,6 +330,20 @@ repeated inner `GroupAggregate` loops (the `q15`/`q82`/`q68` shapes), and
 quadratic `Materialize` loops when correlated multi-key joins underestimate
 one side.
 
+**`lakehouse.grouped_membership`** (`PGC_USERSET`, default `off` on both
+hosts) controls an experimental rewrite of a repeated self-join CTE used
+only in positive integer key membership tests on pinned lakehouse foreign
+tables. Try `SET LOCAL lakehouse.grouped_membership = auto` in a transaction
+before planning. Automatic selection estimates the cost of emitting pairs
+versus grouping once. It needs table SELECT and usable row and distinct
+counts from the configured statistics source. `force` skips the cost
+comparison for controlled experiments. All semantic and execution
+privilege checks still apply. Use `EXPLAIN (VERBOSE)` to inspect the
+CTE producer and `SET LOCAL client_min_messages = debug1` to see costs.
+Skew or stale statistics can make grouping slower. Replan prepared
+queries with `DISCARD PLANS` after changing the setting. See
+[spec 19, entry 4](19-query-shape-taxonomy-and-cost-model.md#entry-4-positive-membership-in-a-self-join).
+
 `lakehouse.cte_predicate_pushdown` (`PGC_USERSET`, default `on` on the fork,
 `off` on stock PG19) wraps a multiply-referenced, non-recursive, volatile-free
 CTE (`CTEMaterializeDefault`, all references direct in a volatile-free outer

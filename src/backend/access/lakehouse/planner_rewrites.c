@@ -1,14 +1,18 @@
 /*-------------------------------------------------------------------------
  * planner_rewrites.c
- *    Planner hook policy and plan dependencies for the shared CTE pivot.
+ *    Planner hook policy and plan dependencies for shared CTE rewrites.
  *-------------------------------------------------------------------------
  */
 #include "postgres.h"
 
+#include <math.h>
+
 #include "catalog/pg_class.h"
 #include "catalog/pg_inherits.h"
 #include "commands/extension.h"
+#include "miscadmin.h"
 #include "nodes/nodeFuncs.h"
+#include "optimizer/cost.h"
 #include "optimizer/planner.h"
 #include "optimizer/optimizer.h"
 #include "utils/fmgroids.h"
@@ -18,6 +22,61 @@
 #include "lakehouse_fdw.h"
 #include "cte_pivot.h"
 #include "cte_pred_pushdown.h"
+
+enum
+{
+	MEMBERSHIP_OFF,
+	MEMBERSHIP_AUTO,
+	MEMBERSHIP_FORCE
+};
+
+static int	grouped_membership_mode = MEMBERSHIP_OFF;
+static const struct config_enum_entry membership_options[] = {
+	{"off", MEMBERSHIP_OFF, false},
+	{"auto", MEMBERSHIP_AUTO, false},
+	{"force", MEMBERSHIP_FORCE, false},
+	{NULL, 0, false}
+};
+
+/*
+ * Compare equivalent CTE producers before core path construction. Charge
+ * sorting and the shared spool once, then a tuple visit per reference.
+ * cost_sort does not inspect root or pathkeys on either supported host.
+ * Common scan costs cancel. Core still selects the physical paths.
+ */
+static Cost
+cte_work_cost(const LakehouseCteWork *work, int width, int readers)
+{
+	Path		spool = {0};
+	Cost		cost = work->cpu;
+
+	if (work->sort_rows > 0)
+	{
+		Path		sort = {0};
+
+		cost_sort(&sort, NULL, NIL, 0, 0, work->sort_rows, work->sort_width,
+				  0, work_mem, -1);
+		if (sort.disabled_nodes)
+			return INFINITY;
+		cost += sort.total_cost;
+	}
+	cost_material(&spool, true, 0, 0, cost, work->output_rows, width);
+	return spool.total_cost + readers * cpu_tuple_cost * work->output_rows;
+}
+
+bool
+lakehouse_prefer_cte(const LakehouseCteWork *original, const LakehouseCteWork *candidate,
+					 int width, int readers)
+{
+	Cost		base = cte_work_cost(original, width, readers);
+	Cost		alt = cte_work_cost(candidate, width, readers);
+	bool		prefer = isfinite(base) && isfinite(alt) && alt < base;
+
+	elog(DEBUG1, "lakehouse: CTE producer rows %.0f vs %.0f, costs %.2f vs %.2f, using %s",
+		 original->output_rows, candidate->output_rows, base, alt,
+		 prefer ? "alternative" : "original");
+	return prefer;
+}
 
 #ifdef LAKEHOUSE_STOCK_FDW
 static bool lakehouse_cte_pivot_enabled = false;
@@ -30,6 +89,11 @@ static bool lakehouse_cte_pred_pushdown_enabled = true;
 void
 lakehouse_cte_pivot_guc_init(void)
 {
+	DefineCustomEnumVariable("lakehouse.grouped_membership",
+							 "Group integer self-joins used only for positive key membership on pinned Iceberg tables.",
+							 "Auto compares estimated CTE work. Force skips costing for diagnostics.",
+							 &grouped_membership_mode, MEMBERSHIP_OFF, membership_options, PGC_USERSET, 0,
+							 NULL, NULL, NULL);
 	DefineCustomBoolVariable("lakehouse.cte_pivot",
 							 "Fold per-reference discriminator quals of a multiply-referenced CTE into conditional aggregation (spec 19 §5 entry 3).",
 							 NULL,
@@ -100,7 +164,7 @@ lakehouse_fdw_planner(Query *parse, const char *query_string,
 {
 	lakehouse_agg_pullup(parse);
 	return lakehouse_plan_with_pivot(previous_planner_hook,
-									 lakehouse_cte_pivot_enabled ? lakehouse_cte_target(parse, NULL) : parse,
+									 (lakehouse_cte_pivot_enabled || grouped_membership_mode != MEMBERSHIP_OFF) ? lakehouse_cte_target(parse, NULL) : parse,
 									 parse,
 									 query_string, cursor_options, params, es);
 }
@@ -178,7 +242,13 @@ lakehouse_plan_with_pivot(planner_hook_type previous, Query *target, Query *pars
 	LakehousePivotScope in_scope = NULL;
 #endif
 	bool		checked_any_value = false;
+	List	   *checked_procs = NIL;
+	ListCell   *lc;
 	PlannedStmt *result;
+
+	if (grouped_membership_mode != MEMBERSHIP_OFF &&
+		lakehouse_grouped_membership_apply(target, &checked_procs, grouped_membership_mode == MEMBERSHIP_FORCE))
+		elog(DEBUG1, "lakehouse: grouped membership applied");
 
 	if (lakehouse_cte_pivot_enabled &&
 		lakehouse_cte_pivot_apply(target, in_scope, &checked_any_value))
@@ -194,16 +264,18 @@ lakehouse_plan_with_pivot(planner_hook_type previous, Query *target, Query *pars
 
 	/*
 	 * Core normally skips pinned built-ins in plan dependencies. Invalidate
-	 * both choices after a grant change, and replan when a prepared query is
-	 * reused under another role.
+	 * checked choices after a grant change, and replan when a prepared query
+	 * is reused under another role.
 	 */
 	if (checked_any_value)
+		checked_procs = lappend_oid(checked_procs, F_ANY_VALUE);
+	foreach(lc, checked_procs)
 	{
 		PlanInvalItem *item = makeNode(PlanInvalItem);
 
 		item->cacheId = PROCOID;
 		item->hashValue = GetSysCacheHashValue1(PROCOID,
-												ObjectIdGetDatum(F_ANY_VALUE));
+												ObjectIdGetDatum(lfirst_oid(lc)));
 		result->invalItems = lappend(result->invalItems, item);
 		result->dependsOnRole = true;
 	}

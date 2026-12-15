@@ -1139,35 +1139,19 @@ stats_checked_as_caller(RelOptInfo *rel)
 		(!OidIsValid(rel->userid) || rel->userid == GetUserId());
 }
 
-static bool
-lakehouse_stats_hook(PlannerInfo *root, RangeTblEntry *rte, AttrNumber attnum,
-					 VariableStatData *vardata)
+/* Borrow the same immutable per-cycle tuple for early and core costing. */
+static HeapTuple
+stats_dynamic_attr(RangeTblEntry *rte, AttrNumber attnum)
 {
 	LakehouseRelStats *entry;
 	LakehouseAttrStats *astat;
 	Relation	rel;
 	Form_pg_attribute attr;
-	Index		rti;
-
-	/*
-	 * The hook also runs for whole-row references (attnum 0), system columns,
-	 * CTE and subquery outputs, and sampled or security-barriered relations:
-	 * none of them is a column of ours. A relation checked as someone else (a
-	 * view's owner) is left to the recorded path, as the row count is.
-	 */
-	if (!lakehouse_stats_dynamic() ||
-		rte->rtekind != RTE_RELATION ||
-		rte->relkind != RELKIND_FOREIGN_TABLE ||
-		rte->inh || attnum <= 0 ||
-		rte->securityQuals != NIL || rte->tablesample != NULL ||
-		!stats_relation_ours(rte->relid) ||
-		!stats_checked_as_caller(vardata->rel))
-		goto decline;
 
 	entry = lakehouse_stats_get(rte->relid, stats_rte_selector(rte));
 	if (entry == NULL || !entry->available || attnum > entry->natts ||
 		!entry->attrs[attnum - 1].matched)
-		goto decline;
+		return NULL;
 	astat = &entry->attrs[attnum - 1];
 
 	rel = table_open(rte->relid, NoLock);
@@ -1175,7 +1159,7 @@ lakehouse_stats_hook(PlannerInfo *root, RangeTblEntry *rte, AttrNumber attnum,
 	if (attr->attisdropped)
 	{
 		table_close(rel, NoLock);
-		goto decline;
+		return NULL;
 	}
 
 	if (!astat->tuple_built)
@@ -1201,7 +1185,95 @@ lakehouse_stats_hook(PlannerInfo *root, RangeTblEntry *rte, AttrNumber attnum,
 	}
 	table_close(rel, NoLock);
 
-	if (!astat->tuple_ok)
+	return astat->tuple_ok ? astat->tuple : NULL;
+}
+
+/*
+ * Pre-path rewrite estimates. Call only for a proven direct access
+ * as the caller. Require table SELECT even for scalar summaries. In dynamic
+ * mode use the same planning-cycle memo as GetForeignRelSize, including
+ * negative entries. Never substitute the planner's default distinct count.
+ */
+bool
+lakehouse_column_estimate(RangeTblEntry *rte, AttrNumber attnum,
+						  LakehouseColumnEstimate *out)
+{
+	HeapTuple	tuple = NULL;
+	Form_pg_statistic stat;
+	bool		release = false;
+	double		rows = -1;
+	double		nd;
+	double		nonnull;
+
+	if (attnum <= 0 || rte->securityQuals || rte->tablesample ||
+		object_aclcheck(RelationRelationId, rte->relid, GetUserId(), ACL_SELECT) != ACLCHECK_OK)
+		return false;
+
+	if (lakehouse_stats_dynamic())
+	{
+		int64		n;
+
+		if (!lakehouse_stats_rel_rows(rte->relid, stats_rte_selector(rte), &n))
+			return false;
+		rows = n;
+		tuple = stats_dynamic_attr(rte, attnum);
+	}
+	else
+	{
+		Relation	rel = table_open(rte->relid, NoLock);
+
+		rows = rel->rd_rel->reltuples;
+		table_close(rel, NoLock);
+	}
+	if (!isfinite(rows) || rows < 2)
+		return false;
+	if (!HeapTupleIsValid(tuple))
+	{
+		tuple = SearchSysCache3(STATRELATTINH, ObjectIdGetDatum(rte->relid),
+								Int16GetDatum(attnum), BoolGetDatum(false));
+		if (!HeapTupleIsValid(tuple))
+			return false;
+		release = true;
+	}
+	stat = (Form_pg_statistic) GETSTRUCT(tuple);
+	nd = stat->stadistinct;
+	nonnull = 1.0 - stat->stanullfrac;
+	if (release)
+		ReleaseSysCache(tuple);
+	if (nd < 0)
+		nd *= -rows;
+	if (!isfinite(nd) || nd < 1 || !isfinite(nonnull) || nonnull <= 0 || nonnull > 1)
+		return false;
+	out->rows = rows;
+	out->nonnull = nonnull;
+	out->distinct = Min(nd, rows * nonnull);
+	return out->distinct >= 1;
+}
+
+static bool
+lakehouse_stats_hook(PlannerInfo *root, RangeTblEntry *rte, AttrNumber attnum,
+					 VariableStatData *vardata)
+{
+	HeapTuple	tuple;
+	Index		rti;
+
+	/*
+	 * The hook also runs for whole-row references (attnum 0), system columns,
+	 * CTE and subquery outputs, and sampled or security-barriered relations:
+	 * none of them is a column of ours. A relation checked as someone else (a
+	 * view's owner) is left to the recorded path, as the row count is.
+	 */
+	if (!lakehouse_stats_dynamic() ||
+		rte->rtekind != RTE_RELATION ||
+		rte->relkind != RELKIND_FOREIGN_TABLE ||
+		rte->inh || attnum <= 0 ||
+		rte->securityQuals != NIL || rte->tablesample != NULL ||
+		!stats_relation_ours(rte->relid) ||
+		!stats_checked_as_caller(vardata->rel))
+		goto decline;
+
+	tuple = stats_dynamic_attr(rte, attnum);
+	if (tuple == NULL)
 		goto decline;
 
 	/*
@@ -1209,7 +1281,7 @@ lakehouse_stats_hook(PlannerInfo *root, RangeTblEntry *rte, AttrNumber attnum,
 	 * the original, and the cycle's template serves every caller of the
 	 * attribute.
 	 */
-	vardata->statsTuple = heap_copytuple(astat->tuple);
+	vardata->statsTuple = heap_copytuple(tuple);
 	vardata->freefunc = heap_freetuple;
 
 	/*

@@ -321,12 +321,14 @@ joined_input_operand(Node *node)
 	return false;
 }
 
-static bool
-joined_input_local_qual(Node *node)
+bool
+lakehouse_joined_input_qual(Node *node)
 {
 	OpExpr	   *op;
 	Node	   *left;
 	Node	   *right;
+
+	check_stack_depth();
 
 	if (IsA(node, BoolExpr) && ((BoolExpr *) node)->boolop == AND_EXPR)
 	{
@@ -334,7 +336,7 @@ joined_input_local_qual(Node *node)
 
 		foreach(lc, ((BoolExpr *) node)->args)
 		{
-			if (!joined_input_local_qual(lfirst(lc)))
+			if (!lakehouse_joined_input_qual(lfirst(lc)))
 				return false;
 		}
 		return true;
@@ -445,7 +447,7 @@ match_joined_agg_quals(Query *sq, AggPullupContext *ctx, Node *expr)
 
 		if (!tle_has_outer_var_or_sublink_walker(qual, NULL))
 		{
-			if (!joined_input_local_qual(qual))
+			if (!lakehouse_joined_input_qual(qual))
 			{
 				elog(DEBUG1, "agg-pullup: joined input has an unsupported local predicate");
 				return false;

@@ -21,7 +21,7 @@ VECTOR_PATH = (
     Path(__file__).resolve().parents[4]
     / "specs/lakehouse/modules/fixtures/embedded-reader-v1.json"
 )
-ARROW_TYPES = {"int": pa.int32(), "long": pa.int64(), "double": pa.float64(), "string": pa.string(),
+ARROW_TYPES = {"date": pa.date32(), "int": pa.int32(), "long": pa.int64(), "double": pa.float64(), "string": pa.string(),
                "decimal(7, 2)": pa.decimal128(7, 2)}
 POSITION_FIELDS = [
     {"id": 2147483546, "name": "file_path", "type": "string", "required": True},
