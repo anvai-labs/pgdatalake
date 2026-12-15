@@ -106,6 +106,13 @@ typedef struct LakehouseExecState
 	LakehouseOptions opts;
 	char	   *predicate_json; /* translated quals (slice 15) */
 	char	   *rte_selector;	/* time travel pin from fdw_private (slice 19) */
+	char	   *exact_proof;	/* schema fields a pushed restriction was
+								 * proven safe against (plan -> executor) */
+	char	   *exact_rest;		/* the scan's own pushed restriction, without
+								 * the shared one (plan -> executor) */
+	bool		exact_schema_changed;	/* the proof no longer holds: the scan
+										 * was opened again without the shared
+										 * restriction */
 	bool		parallel;		/* running as a parallel worker (slice 17) */
 	ScanSession *session;
 	RowsHandle *rows;

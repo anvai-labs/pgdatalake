@@ -340,19 +340,73 @@ must agree on equality with the predicate under its collation. Derived
 outputs such as `scale(numeric)` and `octet_length(bpchar)` can separate
 equal keys and are ineligible.
 
-**Filter placement (2026-12-14).** A producer with a lakehouse FDW or
-non-heap table access method keeps the shared filter above its original
-result. When the producer has no limit or offset, a separate projection
-with a zero offset provides the planner boundary. The original producer
-keeps its native plans, such as manifest-backed `COUNT(*)`. The filter
-reduces rows delivered to the shared CTE without advancing SQL datum
-conversion. A valid Iceberg decimal can
-overflow a narrower PostgreSQL type. Checking the handler alone cannot
-prove that all projected values convert successfully. Heap-only producers
-retain eligible storage-side predicate pushdown, including the q42/q43
-SQL fixture. File and row-group pruning from this rewrite on lakehouse
-tables requires a separate proof of conversion safety for the pinned
-source and projection.
+**Filter placement (2026-12-14).** A producer with a non-heap table access
+method keeps the shared filter above its original result. When the
+producer has no limit or offset, a separate projection with a zero offset
+provides the planner boundary. The original producer keeps its native
+plans, such as manifest-backed `COUNT(*)`. The filter reduces rows
+delivered to the shared CTE without advancing SQL datum conversion. A
+valid Iceberg decimal can overflow a narrower PostgreSQL type. Checking
+the handler alone cannot prove that all projected values convert
+successfully. Heap-only producers retain eligible storage-side predicate
+pushdown, including the q42/q43 SQL fixture.
+
+**Conversion-exact lakehouse scans (2026-12-14).** Under `dynamic`
+statistics the planning cycle reads each lakehouse foreign table's schema
+while sizing its scan. A producer over a single base relation may use that
+schema to prove conversion exactness. The base scan must have no producer
+quals, security quals, table CHECK constraints, or partition constraints.
+A producer with joins, set operations, grouping, windows, `DISTINCT`, or
+an `EXISTS` subquery keeps the fence, including the lakehouse q42/q43
+producers. The base filter is one integer equality or membership in a
+nonempty list of non-null constants of the same type. The planner must
+retain the scan so it can recheck the proof after schema evolution. For
+example, combining `id = 1` with a producer's `id = 3` can remove the
+scan before execution. The rewrite asks for a schema proof after these
+eligibility checks, so a fenced input that core planning discards makes no
+extra catalog request. An owner-privilege view whose scan is checked as
+another user keeps the fence, matching the ordinary planner's restriction
+on dynamic statistics. When every attribute in an eligible producer has a
+PostgreSQL type that receives every value of its Iceberg field, a pushed
+restriction prunes nothing that could have failed to convert, so the
+shared filter may advance to the base scan. The proof is per referenced
+attribute: `int` to `integer` or `bigint`, `long` to `bigint`, `float` to
+`real` or `double precision`, `double` to `double precision`, `time`,
+`boolean`, and `decimal(p,s)` to an
+unconstrained `numeric` or a declared `numeric(p',s')` whose scale is the
+field's own (`s' = s`) with precision at least `p`. A declared numeric
+rescales to its own scale before it checks the precision, so a larger
+declared scale is not a proof: `decimal(7,2)` `-99999.99` overflows
+`numeric(7,4)`. A narrower declaration, another scale, a `date` or
+timestamp (the Iceberg ranges exceed PostgreSQL's), a string (Iceberg can
+store NUL and PostgreSQL rejects it), a field outside the type matrix, a
+whole-row reference, a table
+with inheritance children, and a cycle without the schema (`recorded`)
+keep the filter above the producer. So do two fields with exactly the name
+of one attribute, which prevents an unambiguous proof, and
+an attribute whose name holds the proof's separators (`;` or `:`). Names
+are matched exactly, as the scan resolves them: a field `ID` beside `id`
+is another field, and the proof and the scan's re-check agree on it. The
+pinned source and projection must still hold for shared row-group pruning.
+
+The shared restriction is marked when it is written, and the planner
+copies the mark along, so a scan can still tell it from the producer's own
+restrictions once both have reached the same relation. The proof travels
+with the plan as the fields it was made on (`fdw_private`, keyed by the
+relation and snapshot selector). Execution checks the observed schema
+before planning the scan. A failed proof leaves the producer's own
+predicate in effect without resolving the catalog or snapshot again.
+`EXPLAIN ANALYZE` reports the fallback as `Lakehouse exact-scan schema
+changed`. Parallel workers import the leader's plan.
+
+The producer's own predicate controls file pruning. A valid proof also
+allows the shared restriction to prune row groups after the reader opens
+each retained file and validates its projection. Shared pruning requires
+Parquet field IDs and projected Arrow types compatible with the proven
+logical schema. Files that contain legacy name-mapped columns or evolved
+physical types keep the producer's original row groups. PostgreSQL evaluates
+the shared restriction on rows in retained groups. A time column must retain
+all six fractional digits to qualify for this proof.
 
 **Producer boundaries (2026-12-14).** A query reading a subquery may
 forward its columns through one ungrouped, single-source wrapper at a
@@ -489,7 +543,10 @@ All views are permission-filtered to tables the user can `SELECT`.
 using. It did not establish whether a projected value could overflow its
 SQL column. A two-row-group fixture reproduced SQLSTATE 22003 disappearing
 when a filter removed the overflowing group. The filter placement above
-keeps conversion before the shared restriction.
+keeps conversion before the shared restriction. Fencing every lakehouse
+producer was later narrowed to producers with multiple inputs and scans
+whose referenced columns are not proven conversion-exact (see *Conversion-exact lakehouse scans*); the
+narrower rule keeps the same fixture's `22003`.
 
 **2026-12-14.** The initial CTE rule accepted a direct `Var` traced
 through subqueries or a post-aggregate/post-window output. It missed

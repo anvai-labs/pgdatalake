@@ -37,6 +37,7 @@
 #include "catalog/pg_proc.h"
 #include "catalog/pg_type_d.h"
 #include "commands/extension.h"
+#include "nodes/bitmapset.h"
 #include "nodes/makefuncs.h"
 #include "nodes/nodeFuncs.h"
 #include "optimizer/clauses.h"
@@ -451,6 +452,117 @@ cte_pred_try_make_saop(List *disjuncts)
 	saop->args = list_make2(copyObject(lhs0), arr);
 	saop->location = -1;
 	return (Node *) saop;
+}
+
+/*
+ * A shared restriction this rewrite writes reaches the producer's base scan
+ * as one restriction among the producer's own ones, with nothing left to
+ * tell them apart once the planner has pulled the wrapper up.  The parse
+ * location of an expression node is copied along and never interpreted: a
+ * negative value means "unknown".  Every node of the restriction that has
+ * one carries this value, so the planner can still recognise it
+ * (lakehouse_cte_pred_is_pushed) and drop exactly that restriction when the
+ * scan can no longer vouch for it (fdw_plan.c, fdw_exec.c).
+ */
+#define CTE_PRED_PUSHED_LOCATION ((int) -305419896)
+
+/* Set or look for CTE_PRED_PUSHED_LOCATION on every node that has one. */
+static bool
+cte_pred_pushed_location_walker(Node *node, void *context)
+{
+	bool		mark = *(bool *) context;
+	int		   *location = NULL;
+
+	if (node == NULL)
+		return false;
+	switch (nodeTag(node))
+	{
+		case T_Var:
+			location = &((Var *) node)->location;
+			break;
+		case T_Const:
+			location = &((Const *) node)->location;
+			break;
+		case T_Param:
+			location = &((Param *) node)->location;
+			break;
+		case T_Aggref:
+			location = &((Aggref *) node)->location;
+			break;
+		case T_GroupingFunc:
+			location = &((GroupingFunc *) node)->location;
+			break;
+		case T_WindowFunc:
+			location = &((WindowFunc *) node)->location;
+			break;
+		case T_SubLink:
+			location = &((SubLink *) node)->location;
+			break;
+		case T_FuncExpr:
+			location = &((FuncExpr *) node)->location;
+			break;
+		case T_NamedArgExpr:
+			location = &((NamedArgExpr *) node)->location;
+			break;
+		case T_OpExpr:
+			location = &((OpExpr *) node)->location;
+			break;
+		case T_ScalarArrayOpExpr:
+			location = &((ScalarArrayOpExpr *) node)->location;
+			break;
+		case T_CoerceViaIO:
+			location = &((CoerceViaIO *) node)->location;
+			break;
+		case T_ArrayCoerceExpr:
+			location = &((ArrayCoerceExpr *) node)->location;
+			break;
+		case T_ArrayExpr:
+			location = &((ArrayExpr *) node)->location;
+			break;
+		case T_XmlExpr:
+			location = &((XmlExpr *) node)->location;
+			break;
+		default:
+
+			/*
+			 * No parse location: BoolExpr, NullTest, RelabelType, CaseExpr
+			 * and the like.  Their children are walked below.
+			 */
+			break;
+	}
+	if (location != NULL)
+	{
+		if (mark)
+			*location = CTE_PRED_PUSHED_LOCATION;
+		else if (*location == CTE_PRED_PUSHED_LOCATION)
+			return true;
+	}
+	return expression_tree_walker(node, cte_pred_pushed_location_walker, context);
+}
+
+/*
+ * A copy of `qual` marked as this rewrite's shared restriction.
+ */
+Node *
+lakehouse_cte_pred_mark_pushed(Node *qual)
+{
+	Node	   *copy = copyObject(qual);
+	bool		mark = true;
+
+	cte_pred_pushed_location_walker(copy, &mark);
+	return copy;
+}
+
+/*
+ * Is `clause`, as it reached a base scan, the shared restriction this rewrite
+ * wrote (whole or in part)?  The planner copies locations along unchanged.
+ */
+bool
+lakehouse_cte_pred_is_pushed(Expr *clause)
+{
+	bool		mark = false;
+
+	return cte_pred_pushed_location_walker((Node *) clause, &mark);
 }
 
 /*
@@ -1116,10 +1228,14 @@ cte_pred_is_bounded_numeric_expr(Query *q, Node *expr, int depth)
 /* Shared by all query levels of one producer, never by sibling CTEs. */
 typedef struct CteProducerShape
 {
+	bool		has_multiple_inputs;
+	bool		has_scan_restrictions;
 	bool		has_exists;
 	bool		has_grouping_or_setop;	/* includes windows and DISTINCT */
-	bool		has_lakehouse_fdw;
 	bool		preserve_conversion;
+	Query	   *foreign_query;
+	RangeTblEntry *foreign_rte;
+	Index		foreign_rti;
 } CteProducerShape;
 
 typedef struct CteSafeCtx
@@ -1483,6 +1599,58 @@ cte_pred_intercolumn_clause(Node *node, void *context)
  * ungrouped wrapper here.  The source itself may still join base tables
  * and group their keys.  Set operations trace each arm independently.
  */
+/*
+ * Collect the attribute numbers referenced on range-table entry `varno` at
+ * query level `depth` inside a Query (including correlated references from
+ * subqueries / EXISTS sublinks).  Bit 0 marks a whole-row or system-column
+ * reference, which cannot be proven conversion-exact against the Iceberg
+ * type matrix.
+ */
+typedef struct CteVarAttsCtx
+{
+	Index		varno;
+	int			depth;
+	Bitmapset  *attnums;
+} CteVarAttsCtx;
+
+static bool
+cte_pred_var_atts_walker(Node *node, void *context)
+{
+	CteVarAttsCtx *ctx = (CteVarAttsCtx *) context;
+
+	if (node == NULL)
+		return false;
+	if (IsA(node, Var))
+	{
+		Var		   *v = (Var *) node;
+
+		if ((int) v->varlevelsup == ctx->depth && v->varno == ctx->varno)
+		{
+			if (v->varattno <= 0)
+				ctx->attnums = bms_add_member(ctx->attnums, 0);
+			else
+				ctx->attnums = bms_add_member(ctx->attnums, v->varattno);
+		}
+		return false;
+	}
+	if (IsA(node, Query))
+	{
+		ctx->depth++;
+		query_tree_walker((Query *) node, cte_pred_var_atts_walker, ctx, 0);
+		ctx->depth--;
+		return false;
+	}
+	if (IsA(node, SubLink))
+	{
+		SubLink    *sl = (SubLink *) node;
+
+		cte_pred_var_atts_walker(sl->testexpr, ctx);
+		cte_pred_var_atts_walker(sl->subselect, ctx);
+		return false;
+	}
+	return expression_tree_walker(node, cte_pred_var_atts_walker, ctx);
+}
+
 static bool
 cte_pred_subquery_input_safe(Query *q)
 {
@@ -1546,10 +1714,22 @@ cte_pred_body_unsafe_walker(Node *node, void *context)
 							return true;
 					}
 				}
-				else if (q->hasAggs || q->groupClause != NIL ||
-						 q->groupingSets != NIL || q->windowClause != NIL ||
-						 q->distinctClause != NIL || q->setOperations != NULL)
-					ctx->producer->has_grouping_or_setop = true;
+				else
+				{
+					List	   *from = q->jointree ? q->jointree->fromlist : NIL;
+
+					if (q->hasAggs || q->groupClause != NIL ||
+						q->groupingSets != NIL || q->windowClause != NIL ||
+						q->distinctClause != NIL || q->setOperations != NULL)
+						ctx->producer->has_grouping_or_setop = true;
+					if (q->setOperations != NULL || list_length(from) > 1 ||
+						(from != NIL && IsA(linitial(from), JoinExpr)))
+						ctx->producer->has_multiple_inputs = true;
+					if ((q->jointree != NULL && q->jointree->quals != NULL) ||
+						q->havingQual != NULL || q->hasRowSecurity ||
+						q->limitOffset != NULL || q->limitCount != NULL)
+						ctx->producer->has_scan_restrictions = true;
+				}
 				if (!cte_pred_is_nonneg_limit(q->limitCount) ||
 					!cte_pred_is_nonneg_limit(q->limitOffset))
 					return true;
@@ -1567,62 +1747,76 @@ cte_pred_body_unsafe_walker(Node *node, void *context)
 						!cte_pred_sortgroup_list_safe(wc->orderClause, q->targetList))
 						return true;
 				}
-				foreach(lc, q->rtable)
 				{
-					RangeTblEntry *rte = lfirst_node(RangeTblEntry, lc);
+					Index		rti = 0;
 
-					if (rte->tablesample != NULL)
-						return true;
-					if (rte->rtekind == RTE_RELATION)
+					foreach(lc, q->rtable)
 					{
-						Relation	rel;
-						TupleConstr *constr;
-						bool		has_virt;
+						RangeTblEntry *rte = lfirst_node(RangeTblEntry, lc);
 
-						/*
-						 * Inherited scans may resolve to hidden children,
-						 * including foreign tables.  An independent FDW may
-						 * evaluate expressions we cannot inspect.
-						 */
-						if (rte->inh &&
-							(rte->relkind == RELKIND_PARTITIONED_TABLE ||
-							 has_subclass(rte->relid)))
+						rti++;
+						if (rte->tablesample != NULL)
 							return true;
-						if (rte->relkind == RELKIND_FOREIGN_TABLE)
+						if (rte->rtekind == RTE_RELATION)
 						{
-							if (!OidIsValid(ctx->extid) ||
-								!lakehouse_is_fdw_relation(rte->relid, ctx->extid))
+							Relation	rel;
+							TupleConstr *constr;
+							bool		has_virt;
+
+							/*
+							 * Inherited scans may resolve to hidden children,
+							 * including foreign tables.  An independent FDW
+							 * may evaluate expressions we cannot inspect.
+							 */
+							if (rte->inh &&
+								(rte->relkind == RELKIND_PARTITIONED_TABLE ||
+								 has_subclass(rte->relid)))
 								return true;
-							if (!is_consumer)
-								ctx->producer->has_lakehouse_fdw = true;
+							if (rte->relkind == RELKIND_FOREIGN_TABLE)
+							{
+								if (!OidIsValid(ctx->extid) ||
+									!lakehouse_is_fdw_relation(rte->relid, ctx->extid))
+									return true;
+								if (!is_consumer)
+								{
+									if (ctx->producer->foreign_rte != NULL)
+										ctx->producer->has_multiple_inputs = true;
+									ctx->producer->foreign_query = q;
+									ctx->producer->foreign_rte = rte;
+									ctx->producer->foreign_rti = rti;
+								}
+							}
+							rel = table_open(rte->relid, NoLock);
+							constr = RelationGetDescr(rel)->constr;
+							if (!is_consumer && rte->relkind == RELKIND_FOREIGN_TABLE &&
+								(rte->securityQuals != NIL || rel->rd_rel->relispartition ||
+								 (constr != NULL && constr->num_check != 0)))
+								ctx->producer->has_scan_restrictions = true;
+							if (!is_consumer && rte->relkind != RELKIND_FOREIGN_TABLE &&
+								OidIsValid(rel->rd_rel->relam) &&
+								rel->rd_rel->relam != HEAP_TABLE_AM_OID)
+								ctx->producer->preserve_conversion = true;
+							has_virt = constr && constr->has_generated_virtual;
+							table_close(rel, NoLock);
+							if (has_virt)
+								return true;
 						}
-						rel = table_open(rte->relid, NoLock);
-						if (!is_consumer &&
-							(rte->relkind == RELKIND_FOREIGN_TABLE ||
-							 (OidIsValid(rel->rd_rel->relam) &&
-							  rel->rd_rel->relam != HEAP_TABLE_AM_OID)))
-							ctx->producer->preserve_conversion = true;
-						constr = RelationGetDescr(rel)->constr;
-						has_virt = constr && constr->has_generated_virtual;
-						table_close(rel, NoLock);
-						if (has_virt)
+						else if (rte->rtekind == RTE_CTE)
+						{
+							if (!is_consumer)
+								return true;
+						}
+						else if (rte->rtekind == RTE_SUBQUERY)
+						{
+							if (!is_consumer && !cte_pred_subquery_input_safe(q))
+								return true;
+						}
+						else if (rte->rtekind != RTE_JOIN &&
+								 rte->rtekind != RTE_VALUES &&
+								 rte->rtekind != RTE_GROUP &&
+								 rte->rtekind != RTE_RESULT)
 							return true;
 					}
-					else if (rte->rtekind == RTE_CTE)
-					{
-						if (!is_consumer)
-							return true;
-					}
-					else if (rte->rtekind == RTE_SUBQUERY)
-					{
-						if (!is_consumer && !cte_pred_subquery_input_safe(q))
-							return true;
-					}
-					else if (rte->rtekind != RTE_JOIN &&
-							 rte->rtekind != RTE_VALUES &&
-							 rte->rtekind != RTE_GROUP &&
-							 rte->rtekind != RTE_RESULT)
-						return true;
 				}
 				child_ctx.cur_query = q;
 				child_ctx.depth = ctx->depth + 1;
@@ -2142,6 +2336,98 @@ cte_has_nontrivial_work(Query *cq)
 	return false;
 }
 
+/*
+ * The executor can recheck an exactness proof only if the scan survives
+ * planning. An equality to a non-null constant of the same integer type
+ * (or membership in several such constants) cannot refute itself. Leave
+ * conjunctions, computed constants, and other predicates above the fence.
+ */
+static bool
+cte_pred_single_integer_match(Node *qual)
+{
+	Oid			func;
+	List	   *args;
+	Node	   *left;
+	Node	   *right;
+	Oid			type;
+
+	if (IsA(qual, OpExpr))
+	{
+		OpExpr	   *op = (OpExpr *) qual;
+
+		func = op->opfuncid;
+		args = op->args;
+	}
+	else if (IsA(qual, ScalarArrayOpExpr))
+	{
+		ScalarArrayOpExpr *op = (ScalarArrayOpExpr *) qual;
+
+		if (!op->useOr)
+			return false;
+		func = op->opfuncid;
+		args = op->args;
+	}
+	else
+		return false;
+	if (list_length(args) != 2)
+		return false;
+
+	left = linitial(args);
+	right = lsecond(args);
+	if (!IsA(left, Var))
+		return false;
+	type = ((Var *) left)->vartype;
+	if (!((type == INT4OID && func == F_INT4EQ) ||
+		  (type == INT8OID && func == F_INT8EQ)))
+		return false;
+
+	if (IsA(qual, OpExpr))
+		return IsA(right, Const) && !((Const *) right)->constisnull &&
+			((Const *) right)->consttype == type;
+	if (IsA(right, ArrayExpr))
+	{
+		ArrayExpr  *array = (ArrayExpr *) right;
+		ListCell   *lc;
+
+		if (array->multidims || array->elements == NIL ||
+			array->element_typeid != type)
+			return false;
+		foreach(lc, array->elements)
+		{
+			Node	   *element = lfirst(lc);
+
+			if (!IsA(element, Const) || ((Const *) element)->constisnull ||
+				((Const *) element)->consttype != type)
+				return false;
+		}
+		return true;
+	}
+	return false;
+}
+
+/*
+ * Defer the statistics read until we know the rewrite could reach an
+ * unrestricted scan. A fenced producer may have a statically empty
+ * input that PostgreSQL would discard without asking the catalog.
+ */
+static bool
+cte_pred_foreign_input_exact(const CteProducerShape *shape, Node *qual)
+{
+	CteVarAttsCtx actx = {.varno = shape->foreign_rti, .depth = 0, .attnums = NULL};
+	bool		exact;
+
+	if (shape->has_multiple_inputs || shape->has_exists ||
+		shape->has_grouping_or_setop || shape->has_scan_restrictions ||
+		!cte_pred_single_integer_match(qual))
+		return false;
+
+	query_tree_walker(shape->foreign_query, cte_pred_var_atts_walker, &actx, 0);
+	exact = lakehouse_stats_columns_exact(shape->foreign_query, shape->foreign_rte,
+										  actx.attnums);
+	bms_free(actx.attnums);
+	return exact;
+}
+
 bool
 lakehouse_cte_pred_pushdown_apply(Query *parse)
 {
@@ -2253,7 +2539,7 @@ lakehouse_cte_pred_pushdown_apply(Query *parse)
 			if (shape.has_exists && shape.has_grouping_or_setop)
 				continue;
 #ifdef LAKEHOUSE_STOCK_FDW
-			if (!shape.has_lakehouse_fdw)
+			if (shape.foreign_rte == NULL)
 				continue;
 #endif
 		}
@@ -2356,10 +2642,17 @@ lakehouse_cte_pred_pushdown_apply(Query *parse)
 			Query	   *wrapped;
 
 			/*
-			 * Fence a separate projection.  An OFFSET on cq itself would
+			 * A scan-local proof cannot protect another input. It also cannot
+			 * protect its own scan if the planner eliminates it by combining
+			 * the shared restriction with a producer qual or a constraint.
+			 * Admit one satisfiable match on an otherwise unrestricted input.
+			 *
+			 * Fence a separate projection. An OFFSET on cq itself would
 			 * change the producer shape and disable native manifest COUNT(*).
 			 */
-			if (shape.preserve_conversion &&
+			if ((shape.preserve_conversion ||
+				 (shape.foreign_rte != NULL &&
+				  !cte_pred_foreign_input_exact(&shape, combined))) &&
 				cq->limitOffset == NULL && cq->limitCount == NULL)
 			{
 				producer = cte_pred_wrap_query(cq, cte, NULL);
@@ -2371,7 +2664,8 @@ lakehouse_cte_pred_pushdown_apply(Query *parse)
 														   Int64GetDatum(0),
 														   false, FLOAT8PASSBYVAL);
 			}
-			wrapped = cte_pred_wrap_query(producer, cte, combined);
+			wrapped = cte_pred_wrap_query(producer, cte,
+										  lakehouse_cte_pred_mark_pushed(combined));
 
 			if (wrapped != NULL)
 			{

@@ -4,12 +4,15 @@ import re
 from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from threading import Thread
+import time
 
 
 @contextmanager
-def revocable_origins(objects, *, traffic=None, preconditions=None, interrupt=None, probes=None):
+def revocable_origins(objects, *, traffic=None, preconditions=None, interrupt=None, probes=None, delay=None):
     """Fake catalog + object store whose paths can be dynamically denied (403)
-    to exercise #100 per-handle authorization under parallel fan-out."""
+    to exercise #100 per-handle authorization under parallel fan-out.  `delay`
+    is an optional callable giving, per request path, seconds to wait before
+    answering (a slow catalog)."""
     calls = []
     denied = set()
 
@@ -25,6 +28,8 @@ def revocable_origins(objects, *, traffic=None, preconditions=None, interrupt=No
             if self.path not in objects:
                 self.send_error(404)
                 return
+            if delay is not None:
+                time.sleep(delay(self.path) or 0)
             data = objects[self.path]
             if data is None:  # Inject a malformed-request response for one object.
                 self.send_error(400)

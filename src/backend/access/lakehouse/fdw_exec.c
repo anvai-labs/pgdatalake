@@ -211,8 +211,12 @@ lakehouse_BeginForeignScan(ForeignScanState *node, int eflags)
 	 * Attribute positions are in relation order. Use a JSON array for column
 	 * names, including those containing commas.
 	 */
-	if (list_length(fscan->fdw_private) == 3)
+	if (list_length(fscan->fdw_private) >= 3)
 		projection_attrs = lthird(fscan->fdw_private);
+	if (list_length(fscan->fdw_private) >= 4)
+		state->exact_proof = pstrdup(strVal(lfourth(fscan->fdw_private)));
+	if (list_length(fscan->fdw_private) >= 5)
+		state->exact_rest = pstrdup(strVal(list_nth(fscan->fdw_private, 4)));
 	next_attr = list_head(projection_attrs);
 	initStringInfo(&proj);
 	appendStringInfoChar(&proj, '[');
@@ -320,8 +324,22 @@ lakehouse_BeginForeignScan(ForeignScanState *node, int eflags)
 	}
 
 	CHECK_FOR_INTERRUPTS();
-	state->session = lakehouse_OpenSessionWithProbe(&state->opts, state->rte_selector,
-													lakehouse_read_interrupted);
+	{
+		PgDatalakeScanPredicateGuard guard;
+		const PgDatalakeScanPredicateGuard *scan_guard = NULL;
+
+		if (state->exact_proof != NULL && state->predicate_json != NULL)
+		{
+			guard.exact_fields = state->exact_proof;
+			guard.fallback_json = state->exact_rest;
+			guard.fallback_used = &state->exact_schema_changed;
+			scan_guard = &guard;
+		}
+		state->session = lakehouse_OpenSessionWithProbe(&state->opts,
+														state->rte_selector,
+														lakehouse_read_interrupted,
+														scan_guard);
+	}
 	CHECK_FOR_INTERRUPTS();
 	lakehouse_instance_configure(state->session, &state->opts);
 	state->task_count = pg_datalake_scan_task_count(state->session);
@@ -471,7 +489,7 @@ lakehouse_count_exec_resolve(ForeignScanState *node, LakehouseExecState *state)
 	session = lakehouse_OpenSessionWithProbe(&state->opts,
 											 state->count_selector[0] != '\0'
 											 ? state->count_selector : NULL,
-											 lakehouse_read_interrupted);
+											 lakehouse_read_interrupted, NULL);
 	PG_TRY();
 	{
 		state->count_value = lakehouse_count_pinned_scan(session, &state->count_from_manifest,
@@ -737,6 +755,8 @@ lakehouse_ExplainForeignScan(ForeignScanState *node, ExplainState *es)
 		ExplainPropertyUInteger("Iceberg rescan calls", NULL, state->rescan_calls, es);
 		ExplainPropertyUInteger("Iceberg row groups examined", NULL, state->groups_considered, es);
 		ExplainPropertyUInteger("Iceberg row groups pruned", NULL, state->groups_pruned, es);
+		if (state->exact_schema_changed)
+			ExplainPropertyBool("Lakehouse exact-scan schema changed", true, es);
 		if (state->join_deps != NIL)
 		{
 			ExplainPropertyBool("Iceberg retried empty bound probe", state->empty_probe_retried, es);

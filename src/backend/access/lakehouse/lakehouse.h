@@ -100,6 +100,9 @@ extern char *lakehouse_SelectorJson(const LakehouseOptions *opts,
 extern bool lakehouse_stats_dynamic(void);
 extern bool lakehouse_stats_rel_rows(Oid relid, const char *selector,
 									 int64 *rows_out);
+extern bool lakehouse_stats_columns_exact(Query *query, RangeTblEntry *rte,
+										  const Bitmapset *attnums);
+extern char *lakehouse_stats_exact_proof(Oid relid, const char *selector);
 
 /*
  * lakehouse.commit_retries: commitTable attempts after the first for an
@@ -149,7 +152,8 @@ extern ScanSession *lakehouse_OpenSession(LakehouseOptions *opts,
 										  const char *rte_selector);
 extern ScanSession *lakehouse_OpenSessionWithProbe(LakehouseOptions *opts,
 												   const char *rte_selector,
-												   bool (*read_interrupt) (void));
+												   bool (*read_interrupt) (void),
+												   const PgDatalakeScanPredicateGuard *guard);
 
 /* Optional planner input. NULL for scoped attachments or unsupported inventory. */
 extern ScanSession *lakehouse_TryOpenEstimateSession(LakehouseOptions *opts,

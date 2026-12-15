@@ -2197,6 +2197,13 @@ pub(crate) struct SchemaColumn {
 /// that ([`logical_field_index`]).
 pub(crate) type SchemaColumns<'a> = &'a BTreeMap<String, SchemaColumn>;
 
+/// A shared CTE restriction can prune rows only when the file's projection
+/// agrees with the logical schema on which the SQL conversion was proved.
+pub(crate) struct GuardedRowGroups<'a> {
+    pub(crate) predicate: &'a crate::scan::ScanPredicate,
+    pub(crate) schema: &'a crate::catalog::metadata::Schema,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(crate) enum ScopedFieldMode {
     Stable,
@@ -2655,6 +2662,22 @@ impl ParquetRows {
         binding: Option<ScopedFields<'_>>,
         columns: Option<SchemaColumns<'_>>,
     ) -> Result<Self, StorageError> {
+        Self::open_with_guarded_row_groups(
+            io, key, projection, deletes, predicate, binding, columns, None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn open_with_guarded_row_groups(
+        io: &StorageIo,
+        key: &str,
+        projection: &[&str],
+        deletes: RowDeletes,
+        predicate: Option<&crate::scan::ScanPredicate>,
+        binding: Option<ScopedFields<'_>>,
+        columns: Option<SchemaColumns<'_>>,
+        guarded: Option<GuardedRowGroups<'_>>,
+    ) -> Result<Self, StorageError> {
         Self::open_internal_columns(
             io,
             key,
@@ -2664,6 +2687,7 @@ impl ParquetRows {
             crate::cache::global(),
             binding,
             columns,
+            guarded,
         )
     }
 
@@ -2715,6 +2739,7 @@ impl ParquetRows {
             None,
             Some(binding),
             None,
+            None,
         )
     }
 
@@ -2741,7 +2766,7 @@ impl ParquetRows {
         drop(footer);
         drop(slot);
         Self::open_with_metadata(
-            ranged, metadata, projection, deletes, predicate, binding, columns,
+            ranged, metadata, projection, deletes, predicate, binding, columns, None,
         )
     }
 
@@ -2764,6 +2789,7 @@ impl ParquetRows {
             .map_err(|err| StorageError::Decode(format!("parquet open: {err}")))
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn open_with_metadata(
         ranged: RangedReader,
         metadata: ArrowReaderMetadata,
@@ -2772,10 +2798,11 @@ impl ParquetRows {
         predicate: Option<&crate::scan::ScanPredicate>,
         binding: Option<ScopedFields<'_>>,
         columns: Option<SchemaColumns<'_>>,
+        guarded: Option<GuardedRowGroups<'_>>,
     ) -> Result<Self, StorageError> {
         let builder = ParquetRecordBatchReaderBuilder::new_with_metadata(ranged.clone(), metadata);
         Self::open_projected(
-            ranged, builder, projection, deletes, predicate, binding, columns,
+            ranged, builder, projection, deletes, predicate, binding, columns, guarded,
         )
     }
 
@@ -2791,7 +2818,7 @@ impl ParquetRows {
         binding: Option<ScopedFields<'_>>,
     ) -> Result<Self, StorageError> {
         Self::open_internal_columns(
-            io, key, projection, deletes, predicate, cache, binding, None,
+            io, key, projection, deletes, predicate, cache, binding, None, None,
         )
     }
 
@@ -2809,6 +2836,7 @@ impl ParquetRows {
         cache: &'static BlockCache,
         binding: Option<ScopedFields<'_>>,
         columns: Option<SchemaColumns<'_>>,
+        guarded: Option<GuardedRowGroups<'_>>,
     ) -> Result<Self, StorageError> {
         // P0b (spec 15 §6.3a): ranged, cached, projection-pruned open.
         // The builder reads ONLY the footer/metadata (two small ranged
@@ -2826,7 +2854,7 @@ impl ParquetRows {
                 "parquet open",
             )?;
             return Self::open_projected(
-                ranged, builder, projection, deletes, predicate, binding, columns,
+                ranged, builder, projection, deletes, predicate, binding, columns, guarded,
             );
         };
         // The manifest declares the length (spec 23 §5): no HEAD. The footer
@@ -2850,10 +2878,11 @@ impl ParquetRows {
         ranged.observe_declared_footer(&footer);
         let metadata = Self::parse_footer(&footer, binding)?;
         Self::open_with_metadata(
-            ranged, metadata, projection, deletes, predicate, binding, columns,
+            ranged, metadata, projection, deletes, predicate, binding, columns, guarded,
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn open_projected(
         ranged: RangedReader,
         builder: ParquetRecordBatchReaderBuilder<RangedReader>,
@@ -2862,6 +2891,7 @@ impl ParquetRows {
         predicate: Option<&crate::scan::ScanPredicate>,
         binding: Option<ScopedFields<'_>>,
         columns: Option<SchemaColumns<'_>>,
+        guarded: Option<GuardedRowGroups<'_>>,
     ) -> Result<Self, StorageError> {
         let io = &ranged.io;
         let last_position = deletes
@@ -2947,6 +2977,43 @@ impl ParquetRows {
                 validate_read_field(name, arrow_schema.field(index).data_type(), binding)?;
             }
         }
+
+        // A legacy file can resolve a different field by name after a
+        // drop and re-add. Even an ID-bearing file may have a different
+        // physical type under schema evolution. Read those files under
+        // the producer's ordinary predicate only.
+        let shared = guarded.filter(|guard| {
+            root_field_ids(parquet_schema)
+                .into_iter()
+                .all(|id| id.is_some())
+                && read_names
+                    .iter()
+                    .zip(&read_field_indices)
+                    .all(|(name, &index)| {
+                        guard
+                            .schema
+                            .fields
+                            .iter()
+                            .find(|field| field.name == *name)
+                            .and_then(|field| crate::physical_type::arrow_type(&field.r#type))
+                            .is_some_and(|expected| {
+                                compatible_arrow_type(
+                                    &expected,
+                                    arrow_schema.field(index).data_type(),
+                                )
+                            })
+                    })
+        });
+        let combined;
+        let predicate = match (predicate, shared) {
+            (Some(own), Some(shared)) => {
+                combined =
+                    crate::scan::ScanPredicate::And(vec![own.clone(), shared.predicate.clone()]);
+                Some(&combined)
+            }
+            (None, Some(shared)) => Some(shared.predicate),
+            (own, None) => own,
+        };
 
         // The mask reads each physical field once in file order. Keep the
         // requested output order and repeats in the column index maps below.
@@ -8591,6 +8658,7 @@ mod pos_delete_applicability_tests {
             builder,
             &["id", "score"],
             RowDeletes::default(),
+            None,
             None,
             None,
             None,

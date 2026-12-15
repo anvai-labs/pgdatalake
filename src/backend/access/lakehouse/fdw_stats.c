@@ -49,6 +49,7 @@
 #include "access/htup_details.h"
 #include "access/table.h"
 #include "catalog/pg_class.h"
+#include "catalog/pg_inherits.h"
 #include "catalog/pg_statistic.h"
 #include "catalog/pg_type.h"
 #include "fmgr.h"
@@ -60,6 +61,7 @@
 #include "nodes/plannodes.h"
 #include "optimizer/planner.h"
 #include "parser/parsetree.h"
+#include "parser/parse_relation.h"
 #include "utils/acl.h"
 #include "utils/array.h"
 #include "utils/builtins.h"
@@ -138,6 +140,7 @@ typedef struct LakehouseAttrStats
 {
 	PgDatalakeColumnStats stat;
 	bool		matched;
+	bool		ambiguous;		/* two schema fields name this attribute */
 	/* The statistics tuple handed to the planner, built once per cycle. */
 	HeapTuple	tuple;
 	bool		tuple_built;
@@ -157,6 +160,9 @@ typedef struct LakehouseRelStats
 } LakehouseRelStats;
 
 static MemoryContext lakehouse_stats_ctx = NULL;
+static MemoryContext lakehouse_stats_parent_cxt = NULL; /* its parent, to return
+														 * to */
+static List *lakehouse_stats_proofs = NIL;	/* exactness proofs of the cycle */
 static List *lakehouse_stats_memo = NIL;
 static List *lakehouse_stats_ours = NIL;	/* foreign tables confirmed ours */
 static int	lakehouse_stats_depth = 0;	/* nested planning cycles */
@@ -1051,6 +1057,13 @@ lakehouse_stats_get(Oid relid, const char *selector)
 					if (!pg_datalake_stats_head_column_stats(head, idx,
 															 &entry->attrs[a].stat))
 						continue;
+
+					/*
+					 * Two Iceberg fields naming the same attribute prevent an
+					 * unambiguous conversion proof.
+					 */
+					if (entry->attrs[a].matched)
+						entry->attrs[a].ambiguous = true;
 					entry->attrs[a].matched = true;
 				}
 				table_close(rel, NoLock);
@@ -1066,10 +1079,17 @@ lakehouse_stats_get(Oid relid, const char *selector)
 
 		if (head != NULL)
 			pg_datalake_stats_head_free(head);
-		MemoryContextSwitchTo(lakehouse_stats_ctx);
 		if (sqlstate != ERRCODE_CONNECTION_EXCEPTION &&
 			sqlstate != ERRCODE_UNDEFINED_OBJECT)
+		{
+			/*
+			 * A cancellation or a real error: report it from the caller's
+			 * context, never from one this cycle may delete on the way out.
+			 */
+			MemoryContextSwitchTo(oldcxt);
 			PG_RE_THROW();
+		}
+		MemoryContextSwitchTo(lakehouse_stats_ctx);
 		FlushErrorState();
 		ereport(DEBUG1,
 				(errmsg("lakehouse: dynamic statistics of relation %u are unavailable (SQLSTATE %s)",
@@ -1234,12 +1254,14 @@ lakehouse_stats_begin(void)
 		lakehouse_stats_depth++;
 		return;
 	}
-	lakehouse_stats_ctx = AllocSetContextCreate(CurrentMemoryContext,
+	lakehouse_stats_parent_cxt = CurrentMemoryContext;
+	lakehouse_stats_ctx = AllocSetContextCreate(lakehouse_stats_parent_cxt,
 												"lakehouse dynamic statistics",
 												ALLOCSET_DEFAULT_SIZES);
 	oldcxt = MemoryContextSwitchTo(lakehouse_stats_ctx);
 	lakehouse_stats_memo = NIL;
 	lakehouse_stats_ours = NIL;
+	lakehouse_stats_proofs = NIL;
 	MemoryContextSwitchTo(oldcxt);
 	/* counted only once the context exists: an error above leaves no depth */
 	lakehouse_stats_depth = 1;
@@ -1250,10 +1272,33 @@ lakehouse_stats_end(void)
 {
 	if (lakehouse_stats_ctx == NULL || --lakehouse_stats_depth > 0)
 		return;
+
+	/*
+	 * An error thrown inside the cycle (a statement timeout during a
+	 * statistics read) unwinds through here with one of the cycle's contexts
+	 * still current: leave it before it is deleted.
+	 */
+	if (lakehouse_stats_parent_cxt != NULL)
+	{
+		MemoryContext c;
+
+		for (c = CurrentMemoryContext;
+			 c != NULL && c != lakehouse_stats_parent_cxt;
+			 c = MemoryContextGetParent(c))
+		{
+			if (c == lakehouse_stats_ctx)
+			{
+				MemoryContextSwitchTo(lakehouse_stats_parent_cxt);
+				break;
+			}
+		}
+	}
 	MemoryContextDelete(lakehouse_stats_ctx);
 	lakehouse_stats_ctx = NULL;
+	lakehouse_stats_parent_cxt = NULL;
 	lakehouse_stats_memo = NIL;
 	lakehouse_stats_ours = NIL;
+	lakehouse_stats_proofs = NIL;
 	lakehouse_stats_depth = 0;
 }
 
@@ -1304,6 +1349,282 @@ lakehouse_stats_rel_rows(Oid relid, const char *selector, int64 *rows_out)
 		return false;
 	*rows_out = entry->rows;
 	return true;
+}
+
+/* ---------------------------------------------------------------------
+ * Conversion totality of one attribute over its Iceberg field
+ * ---------------------------------------------------------------------
+ */
+
+/*
+ * Does the attribute receive every value of its field without a conversion
+ * error or rounding?  Decided from the field's type in the table schema
+ * (doc 05): the PostgreSQL type the type matrix assigns, or a lossless
+ * widening of it, reads every value.  A narrower declaration (a numeric(p,s)
+ * below the decimal's precision or at another scale, an integer below a
+ * long), a date or timestamp (the Iceberg ranges exceed PostgreSQL's), a
+ * bounded varchar or bpchar, and a type outside the matrix (nanosecond
+ * timestamps, uuid, fixed, binary, nested types) convert without error only
+ * for the values that happen to fit.
+ *
+ * A declared numeric(p',s') rescales every value to s'.  At a larger scale
+ * the digits grow by s' - s, so precision alone does not bound the result
+ * (decimal(5,0) 99999 overflows numeric(5,2)); at a smaller scale the value
+ * is rounded.  Only the field's own scale with at least its precision
+ * receives every value unchanged.
+ */
+static bool
+stat_conversion_exact(Form_pg_attribute attr, const PgDatalakeColumnStats *c)
+{
+	int32		typmod = attr->atttypmod;
+
+	switch (c->type_code)
+	{
+		case PG_DATALAKE_STAT_TYPE_INT:
+			return attr->atttypid == INT4OID || attr->atttypid == INT8OID;
+		case PG_DATALAKE_STAT_TYPE_LONG:
+			return attr->atttypid == INT8OID;
+		case PG_DATALAKE_STAT_TYPE_FLOAT:
+			return attr->atttypid == FLOAT4OID || attr->atttypid == FLOAT8OID;
+		case PG_DATALAKE_STAT_TYPE_DOUBLE:
+			return attr->atttypid == FLOAT8OID;
+		case PG_DATALAKE_STAT_TYPE_TIME:
+			return attr->atttypid == TIMEOID &&
+				(typmod < 0 || typmod == MAX_TIME_PRECISION);
+		case PG_DATALAKE_STAT_TYPE_BOOLEAN:
+			return attr->atttypid == BOOLOID;
+		case PG_DATALAKE_STAT_TYPE_STRING:
+			/* Iceberg strings can contain NUL, which PostgreSQL rejects. */
+			return false;
+		case PG_DATALAKE_STAT_TYPE_DECIMAL:
+			if (attr->atttypid != NUMERICOID)
+				return false;
+			if (typmod < 0)
+				return true;	/* numeric holds every decimal(38,s) */
+			typmod -= VARHDRSZ;
+			return ((typmod >> 16) & 0xffff) >= (int32) c->precision &&
+				(typmod & 0xffff) == (int32) c->scale;
+		default:
+			return false;
+	}
+}
+
+/*
+ * The fields an exactness proof relied on, for one table and one planning
+ * cycle: `name:code:precision:scale` per referenced attribute, `;` between
+ * attributes.  A plan that skips the conversion fence carries it, and the
+ * scan checks it against the schema of the session it opened
+ * before planning scan tasks: a cached plan outlives an Iceberg
+ * schema promotion, and the pushed restriction must stop pruning once the
+ * proof no longer holds.
+ */
+typedef struct LakehouseExactProof
+{
+	Oid			relid;
+	char	   *selector;		/* the RTE's snapshot selector, or NULL */
+	StringInfoData fields;
+} LakehouseExactProof;
+
+/* Is `field` one `;`-separated member of the proof text? */
+static bool
+proof_has_field(const StringInfoData *proof, const char *field)
+{
+	size_t		len = strlen(field);
+	const char *p = proof->data;
+
+	while (p != NULL && *p != '\0')
+	{
+		const char *next = strchr(p, ';');
+
+		if ((next == NULL ? strlen(p) : (size_t) (next - p)) == len &&
+			strncmp(p, field, len) == 0)
+			return true;
+		p = next == NULL ? NULL : next + 1;
+	}
+	return false;
+}
+
+static void
+lakehouse_stats_note_proof(Oid relid, const char *selector, Relation rel,
+						   const LakehouseRelStats *entry, const Bitmapset *attnums)
+{
+	LakehouseExactProof *proof = NULL;
+	MemoryContext oldcxt;
+	ListCell   *lc;
+	int			a;
+
+	/* The proof outlives the caller's context: it lives with the cycle. */
+	oldcxt = MemoryContextSwitchTo(lakehouse_stats_ctx);
+	foreach(lc, lakehouse_stats_proofs)
+	{
+		LakehouseExactProof *known = lfirst(lc);
+
+		if (known->relid == relid &&
+			((known->selector == NULL && selector == NULL) ||
+			 (known->selector != NULL && selector != NULL &&
+			  strcmp(known->selector, selector) == 0)))
+		{
+			proof = known;
+			break;
+		}
+	}
+	if (proof == NULL)
+	{
+		proof = palloc0(sizeof(LakehouseExactProof));
+		proof->relid = relid;
+		proof->selector = selector != NULL ? pstrdup(selector) : NULL;
+		initStringInfo(&proof->fields);
+		lakehouse_stats_proofs = lappend(lakehouse_stats_proofs, proof);
+	}
+
+	for (a = 0; a < RelationGetDescr(rel)->natts; a++)
+	{
+		Form_pg_attribute attr = TupleDescAttr(RelationGetDescr(rel), a);
+		const LakehouseAttrStats *st = &entry->attrs[a];
+		StringInfoData field;
+
+		if (attr->attisdropped ||
+			!(attnums == NULL || bms_is_member(a + 1, attnums)))
+			continue;
+		initStringInfo(&field);
+		appendStringInfo(&field, "%s:%d:%u:%u",
+						 NameStr(attr->attname), st->stat.type_code,
+						 st->stat.precision, st->stat.scale);
+
+		/*
+		 * A table met twice in a cycle (two references, or two snapshots)
+		 * keeps each distinct field once.  The same attribute proven with two
+		 * types stays twice: no scan holds both.
+		 */
+		if (!proof_has_field(&proof->fields, field.data))
+		{
+			if (proof->fields.len > 0)
+				appendStringInfoChar(&proof->fields, ';');
+			appendStringInfoString(&proof->fields, field.data);
+		}
+		pfree(field.data);
+	}
+	MemoryContextSwitchTo(oldcxt);
+}
+
+/*
+ * The exactness proof a pushed restriction relied on for `relid` read at
+ * `selector` in this planning cycle, or NULL when none did.  A table met at
+ * two snapshots in one statement is proven at each.
+ */
+char *
+lakehouse_stats_exact_proof(Oid relid, const char *selector)
+{
+	ListCell   *lc;
+
+	foreach(lc, lakehouse_stats_proofs)
+	{
+		LakehouseExactProof *proof = lfirst(lc);
+
+		if (proof->relid == relid &&
+			((proof->selector == NULL && selector == NULL) ||
+			 (proof->selector != NULL && selector != NULL &&
+			  strcmp(proof->selector, selector) == 0)))
+			return pstrdup(proof->fields.data);
+	}
+	return NULL;
+}
+
+/*
+ * Can every attribute of `attnums` (every user attribute when NULL) of the
+ * lakehouse foreign table `rte` be read from its Iceberg field at the
+ * planned snapshot without a conversion error?  A restriction pushed below
+ * the scan prunes row groups before PostgreSQL converts their values, so
+ * this is what such a pushdown needs to preserve an error the unfiltered
+ * scan raises.
+ *
+ * The field types come from the statistics of the planning cycle (`dynamic`
+ * source), which read the table's schema while sizing the scan anyway.
+ * Without a cycle, without statistics for the table, for a whole-row or
+ * system-column reference, for a field PostgreSQL's attribute does not
+ * name, or for a type outside the matrix, the answer is false: nothing is
+ * assumed.  An error while reading the statistics is not raised here; the
+ * scan raises it when it needs the same statistics.
+ */
+bool
+lakehouse_stats_columns_exact(Query *query, RangeTblEntry *rte,
+							  const Bitmapset *attnums)
+{
+	LakehouseRelStats *entry;
+	const char *selector;
+	Relation	rel = NULL;
+	TupleDesc	tupdesc;
+	bool		exact = true;
+	int			a;
+	Oid			check_as_user;
+
+	if (rte == NULL || rte->rtekind != RTE_RELATION ||
+		!OidIsValid(rte->relid) ||
+		rte->relkind != RELKIND_FOREIGN_TABLE ||
+		(rte->inh && has_subclass(rte->relid)) ||
+		lakehouse_stats_ctx == NULL || !lakehouse_stats_dynamic())
+		return false;
+
+	/*
+	 * Use the same authority boundary as ordinary dynamic statistics. The
+	 * lookup uses the caller's mapping, so it cannot prove a scan checked as
+	 * another user, for example through an owner-privilege view.
+	 */
+	if (rte->perminfoindex == 0)
+		return false;
+	check_as_user = getRTEPermissionInfo(query->rteperminfos, rte)->checkAsUser;
+	if (OidIsValid(check_as_user) && check_as_user != GetUserId())
+		return false;
+
+	/*
+	 * The statistics are memoized as unavailable for the errors the cycle
+	 * treats that way; anything else (a statement timeout is one) is the
+	 * caller's to raise.
+	 */
+	selector = stats_rte_selector(rte);
+	entry = lakehouse_stats_get(rte->relid, selector);
+	if (entry == NULL || !entry->available)
+		return false;
+
+	/* A whole-row or system-column reference reads without a matrix type. */
+	if (attnums != NULL && bms_is_member(0, attnums))
+		return false;
+
+	/*
+	 * The attributes are read under the cycle the entry was built in, so the
+	 * positions the entry matched are the positions read now.
+	 */
+	rel = table_open(rte->relid, NoLock);
+	tupdesc = RelationGetDescr(rel);
+	if (entry->natts != tupdesc->natts)
+		exact = false;
+	else
+	{
+		for (a = 0; exact && a < tupdesc->natts; a++)
+		{
+			Form_pg_attribute attr = TupleDescAttr(tupdesc, a);
+
+			if ((attnums == NULL || bms_is_member(a + 1, attnums)) &&
+				!attr->attisdropped)
+			{
+				LakehouseAttrStats *st = &entry->attrs[a];
+
+				/*
+				 * An attribute whose name holds the proof's separators
+				 * (lakehouse_stats_note_proof) cannot be re-checked at the
+				 * scan.
+				 */
+				if (!st->matched || st->ambiguous ||
+					strpbrk(NameStr(attr->attname), ";:") != NULL ||
+					!stat_conversion_exact(attr, &st->stat))
+					exact = false;
+			}
+		}
+	}
+	if (exact)
+		lakehouse_stats_note_proof(rte->relid, selector, rel, entry, attnums);
+	table_close(rel, NoLock);
+	return exact;
 }
 
 void

@@ -9,5 +9,7 @@
 #include "nodes/parsenodes.h"
 
 extern bool lakehouse_cte_pred_pushdown_apply(Query *parse);
+extern Node *lakehouse_cte_pred_mark_pushed(Node *qual);
+extern bool lakehouse_cte_pred_is_pushed(Expr *clause);
 
 #endif							/* LAKEHOUSE_CTE_PRED_PUSHDOWN_H */
