@@ -182,7 +182,7 @@ class Lane:
         return answer, scanned, builds, sum(n for _, n in self.tables.values())
 
 
-def connections(stack, mode, shared, scratch_mib):
+def connections(stack, mode, shared, scratch_mib, observe=None):
     """One private session per lane. Each independent engine owns one quota."""
     count = 2 if mode in ("alternate", "weighted") else 1
     engines = 1 if shared else count
@@ -191,10 +191,14 @@ def connections(stack, mode, shared, scratch_mib):
 
     def open_engine():
         config = {"threads": 2 if shared or mode == "engine" else 1,
-                  "memory_limit": f"{128 // engines}MiB",
-                  "max_temp_directory_size": f"{scratch_mib // engines}MiB"}
+                  "memory_limit": f"{128 // engines}MiB"}
         config["temp_directory"] = stack.enter_context(TemporaryDirectory())
-        return stack.enter_context(duckdb.connect(config=config))
+        owner = stack.enter_context(duckdb.connect(config=config))
+        # In DuckDB 1.4.4 the connect option alone can report zero yet allow spill.
+        owner.execute("SET max_temp_directory_size = ?", [f"{scratch_mib // engines}MiB"])
+        if observe is not None:
+            stack.enter_context(observe(owner, Path(config["temp_directory"])))
+        return owner
 
     if shared:
         owner = open_engine()
@@ -206,12 +210,12 @@ class CapacityFailure(Exception):
     """The phase that failed before this cycle could produce a complete answer."""
 
 
-def replay(cases, strategy, mode, *, shared=False, scratch_mib=0):
+def replay(cases, strategy, mode, *, shared=False, scratch_mib=0, observe=None):
     if strategy not in STRATEGIES:
         raise ValueError(strategy)
     results = []
     with ExitStack() as stack:
-        lanes = [Lane(db, strategy) for db in connections(stack, mode, shared, scratch_mib)]
+        lanes = [Lane(db, strategy) for db in connections(stack, mode, shared, scratch_mib, observe)]
         count = len(lanes)
         pool = stack.enter_context(ThreadPoolExecutor(count)) if count > 1 else None
         for case in cases:
@@ -250,6 +254,19 @@ def percentiles(samples):
     return [round(ordered[ceil(len(samples) * p / 100) - 1] / 1e6, 3) for p in (50, 95, 99)]
 
 
+def describe(cases):
+    return [
+        dict(phase=c.phase, policy=c.policy, keys=c.keys, expected=c.expected,
+             files=[dict(name=f.path.name, sha256=f.digest, rows=f.rows,
+                         bytes=f.path.stat().st_size, deleted=f.deleted) for f in c.files])
+        for c in cases]
+
+
+def pressure_arms():
+    return list(product(("ordinary", "maintained", "files"), ("alternate", "weighted"),
+                        (False, True), (0, 256)))
+
+
 def measure(root, scale, rounds, *, pressure=False):
     """Keep the input sequence fixed, randomize strategy order within each round."""
     rng = random.Random(20261212)
@@ -260,14 +277,9 @@ def measure(root, scale, rounds, *, pressure=False):
         directory.mkdir()
         cases = fixture(directory, shape, scale)
         verify(cases)
-        inventory[shape] = [
-            dict(phase=c.phase, policy=c.policy, keys=c.keys, expected=c.expected,
-                 files=[dict(name=f.path.name, sha256=f.digest, rows=f.rows,
-                             bytes=f.path.stat().st_size, deleted=f.deleted) for f in c.files])
-            for c in cases]
+        inventory[shape] = describe(cases)
         if pressure:
-            arms = list(product(("ordinary", "maintained", "files"), ("alternate", "weighted"),
-                                (False, True), (0, 256)))
+            arms = pressure_arms()
         else:
             arms = list(product(STRATEGIES, MODES, (False,), (0,)))
         for iteration in range(rounds):

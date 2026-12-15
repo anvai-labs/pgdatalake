@@ -1,0 +1,122 @@
+"""Local Linux measurement and full-cycle refusal controls for 01k."""
+from contextlib import ExitStack
+from functools import partial
+from importlib.util import find_spec
+from pathlib import Path
+import sys
+from tempfile import TemporaryDirectory
+import unittest
+from unittest.mock import patch
+
+available = sys.platform == "linux" and find_spec("duckdb") and find_spec("pyarrow")
+if available:
+    import published_join as join
+    import published_join_resources as resources
+
+
+@unittest.skipUnless(available, "needs Linux, DuckDB and PyArrow")
+class Resources(unittest.TestCase):
+    def setUp(self):
+        root = TemporaryDirectory()
+        self.addCleanup(root.cleanup)
+        self.root = Path(root.name)
+        self.cases = join.fixture(self.root, "unique", 2)
+
+    def test_transfer_boundaries(self):
+        scratch = self.root / "spill"
+        source = self.cases[0].files[0].path
+        write = dict(op="WRITE", path=str(scratch / "f"), bytes="12", pos="0")
+        read = dict(write, op="READ", path=str(source), bytes="7")
+        totals = resources.transfers([write, write, dict(write, op="READ"), read], scratch, {source})
+        self.assertEqual(totals, dict(write_bytes=24, read_bytes=12, parquet_bytes=7))
+        for event in (dict(write, path=str(self.root / "spill2/f")), dict(write, bytes="-1"),
+                      dict(read, op="WRITE"), dict(read, op="COPY"), dict(read, bytes="1.2")):
+            with self.subTest(event=event), self.assertRaises(ValueError):
+                resources.transfers([read, event], scratch, {source})
+        with self.assertRaises(ValueError):
+            resources.transfers([write], scratch, {source})
+
+    def test_real_spill_and_refusal_cleanup(self):
+        for allowance in (0, 256):
+            logs = []
+            path = self.cases[0].files[0].path
+            try:
+                with ExitStack() as stack:
+                    observer = partial(resources.observe, sources={path}, logs=logs)
+                    db, = join.connections(stack, "serial", False, allowance, observer)
+                    db.execute("SET memory_limit='24MiB'")
+                    db.execute("SELECT sum(v) FROM read_parquet(?)", [str(path)]).fetchone()
+                    db.execute("CREATE TEMP TABLE t AS SELECT i, hash(i) h FROM range(2000000) r(i)")
+                    db.execute("SELECT sum(h) FROM t").fetchone()
+            except join.duckdb.OutOfMemoryException:
+                self.assertEqual(allowance, 0)
+            else:
+                self.assertEqual(allowance, 256)
+            log, = logs
+            self.assertGreater(log["parquet_bytes"], 0)
+            for key in ("read_bytes", "write_bytes"):
+                if allowance:
+                    self.assertGreater(log[key], 0)
+                else:
+                    self.assertEqual(log[key], 0)
+
+    def test_one_log_per_engine_and_fresh_child(self):
+        for shared in (True, False):
+            result, = resources.cycle(self.cases, "ordinary", "weighted", shared, 0)
+            self.assertEqual(len(result["owners"]), 1 if shared else 2)
+            self.assertGreater(result["peak_rss_bytes"], 0)
+            self.assertGreater(result["elapsed_ns"], 0)
+            self.assertEqual([r["answer"] for r in result["results"]], [c.expected for c in self.cases])
+
+    def test_only_capacity_can_replay_once(self):
+        refused = dict(results=None, failed_phase="compact")
+        complete = dict(results=[dict(phase=c.phase, answer=c.expected) for c in self.cases],
+                        failed_phase=None)
+        for last in (complete, refused):
+            with patch.object(resources, "isolated", side_effect=[refused.copy(), last.copy()]) as run:
+                records = resources.cycle(self.cases, "files", "weighted", False, 256)
+                self.assertEqual([r["strategy"] for r in records], ["files", "ordinary"])
+                self.assertIsNone(records[0]["results"])
+                self.assertEqual([call.args for call in run.call_args_list],
+                                 [(self.cases, s, "weighted", False, 256) for s in ("files", "ordinary")])
+        with patch.object(resources, "isolated", return_value=refused.copy()) as run:
+            self.assertEqual(len(resources.cycle(self.cases, "ordinary", "alternate", True, 0)), 1)
+            run.assert_called_once()
+        rows = complete["results"]
+        for bad in (dict(refused, results=rows[:3]), dict(refused, failed_phase="unknown"),
+                    dict(complete, results=rows[:-1]), dict(complete, results=rows[::-1]),
+                    dict(complete, results=[dict(rows[0], answer=(0, 0, None)), *rows[1:]])):
+            with patch.object(resources, "isolated", return_value=bad) as run, self.assertRaises(ValueError):
+                resources.cycle(self.cases, "files", "alternate", True, 0)
+            run.assert_called_once()
+        with patch.object(resources, "isolated", side_effect=RuntimeError), self.assertRaises(RuntimeError):
+            resources.cycle(self.cases, "files", "alternate", True, 0)
+
+    def test_drift_stops_recovery(self):
+        def drift(*args):
+            self.cases[0].files[0].path.write_bytes(b"changed")
+            return dict(results=None, failed_phase="compact")
+
+        with patch.object(resources, "isolated", side_effect=drift) as run, self.assertRaisesRegex(ValueError, "drift"):
+            resources.cycle(self.cases, "maintained", "alternate", True, 256)
+        run.assert_called_once()
+
+    def test_drift_on_final_success_and_before_start(self):
+        def drift(*args):
+            self.cases[-1].files[0].path.write_bytes(b"changed")
+            return dict(results=[dict(phase=c.phase, answer=c.expected) for c in self.cases],
+                        failed_phase=None)
+
+        with patch.object(resources, "isolated", side_effect=drift) as run:
+            for _ in range(2):
+                with self.assertRaisesRegex(ValueError, "drift"):
+                    resources.cycle(self.cases, "ordinary", "alternate", False, 256)
+            run.assert_called_once()
+
+    def test_zero_limit_rejects_reported_traffic(self):
+        def simulated_run(*args, observe, **kwargs):
+            observe.keywords["logs"].append(dict(write_bytes=1, read_bytes=0, parquet_bytes=1))
+            raise join.CapacityFailure("cold")
+
+        with patch.object(join, "replay", simulated_run), self.assertRaisesRegex(ValueError, "scratch"):
+            resources.attempt(self.cases, "maintained", "weighted", True, 0)
