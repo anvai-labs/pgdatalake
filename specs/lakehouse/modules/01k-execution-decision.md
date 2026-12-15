@@ -197,3 +197,11 @@ comparison on skewed Parquet and the remaining evidence gaps.
    or fully allocated cost at least 30% lower than the best tuned alternative
    at matched correctness, freshness and p99 objective. Include refresh,
    idle capacity, retention, egress and engineering overhead.
+
+### Local refusal boundary — 2026-12-15
+
+Use the [08h recovery protocol](08h-published-join-controls.md#local-spill-and-recovery-protocol--2026-12-15)
+for gate 2 at process scope. Compare the cost of a failed build followed
+by one ordinary replay with starting ordinary under the same limits.
+Keep process peaks separate from buffer budgets and file traffic separate
+from network traffic. Gate 3 still needs independent remote failure tests.

@@ -1,0 +1,161 @@
+"""Measure local DuckDB scratch transfers and full replay after a capacity refusal."""
+import argparse
+from concurrent.futures import ProcessPoolExecutor
+from contextlib import contextmanager
+from functools import partial
+import json
+import multiprocessing
+from pathlib import Path
+import random
+from tempfile import TemporaryDirectory
+from time import perf_counter_ns
+
+import published_join as join
+
+
+def transfers(events, scratch, sources, required=None):
+    missing = set(sources if required is None else required)
+    totals = dict(write_bytes=0, read_bytes=0, parquet_bytes=0)
+    for event in events:
+        op = event["op"]
+        path = Path(event["path"])
+        if path.parent != scratch and path not in sources:
+            raise ValueError("unexpected file path")
+        if op in ("OPEN", "CLOSE"):
+            continue
+        if path.parent == scratch and op in ("READ", "WRITE"):
+            key = "read_bytes" if op == "READ" else "write_bytes"
+        elif path in sources and op == "READ":
+            key = "parquet_bytes"
+        else:
+            raise ValueError("unexpected file operation")
+        size = event["bytes"]
+        if not isinstance(size, str) or not size.isdecimal():
+            raise ValueError("invalid transfer size")
+        totals[key] += int(size)
+        if key == "parquet_bytes" and int(size):
+            missing.discard(path)
+    if missing or not totals["parquet_bytes"]:
+        raise ValueError("missing Parquet read evidence")
+    return totals
+
+
+@contextmanager
+def observe(db, scratch, logs):
+    # Preserve opening (lane) order even though ExitStack closes in reverse.
+    events = []
+    logs.append((scratch, events))
+    db.execute("CALL enable_logging('FileSystem',level='trace')")
+    try:
+        yield
+    finally:
+        db.execute("CALL disable_logging()")
+        rows = db.execute("SELECT message FROM duckdb_logs WHERE type='FileSystem'").fetchall()
+        events.extend(json.loads(raw) for raw, in rows)
+
+
+def owner_totals(logs, cases, mode, shared, failed):
+    count = 1 if shared else 2
+    if len(logs) != count:
+        raise ValueError("missing engine log")
+    required = [set() for _ in logs]
+    allowed = [set() for _ in logs]
+    for case in cases:
+        parts = [case.files] if shared else join.assign(case.files, mode)
+        for index, files in enumerate(parts):
+            allowed[index].update(f.path for f in files)
+            if case.phase != failed:
+                required[index].update(f.path for f in files)
+        if case.phase == failed:
+            break
+    return [transfers(events, scratch, allowed[i], required[i])
+            for i, (scratch, events) in enumerate(logs)]
+
+
+def attempt(cases, strategy, mode, shared, scratch_mib):
+    logs = []
+    observer = partial(observe, logs=logs)
+    failed = None
+    try:
+        results = join.replay(cases, strategy, mode, shared=shared, scratch_mib=scratch_mib,
+                              observe=observer)
+    except join.CapacityFailure as exc:
+        failed = str(exc)
+        results = None
+    owners = owner_totals(logs, cases, mode, shared, failed)
+    if scratch_mib == 0 and any(log["write_bytes"] or log["read_bytes"] for log in owners):
+        raise ValueError("scratch activity under a zero limit")
+    # Unlike getrusage after fork, this peak covers the current executable.
+    hwm, = [line for line in Path("/proc/self/status").read_text().splitlines()
+            if line.startswith("VmHWM:")]
+    return dict(owners=owners, peak_rss_bytes=int(hwm.split()[1]) * 1024,
+                results=results, failed_phase=failed)
+
+
+def isolated(*args):
+    with ProcessPoolExecutor(1, mp_context=multiprocessing.get_context("spawn")) as pool:
+        return pool.submit(attempt, *args).result()
+
+
+def cycle(cases, strategy, mode, shared, scratch_mib):
+    attempts = []
+    expected = [(c.phase, c.expected) for c in cases]
+    for route in ([strategy] if strategy == "ordinary" else [strategy, "ordinary"]):
+        start = perf_counter_ns()
+        join.verify(cases)
+        record = isolated(cases, route, mode, shared, scratch_mib)
+        join.verify(cases)
+        failed, results = record["failed_phase"], record["results"]
+        if failed is None:
+            if not results or [(r["phase"], r["answer"]) for r in results] != expected:
+                raise ValueError("incomplete or incorrect result")
+        elif failed not in {c.phase for c in cases} or results is not None:
+            raise ValueError("invalid capacity refusal")
+        attempts.append(dict(record, strategy=route, elapsed_ns=perf_counter_ns() - start))
+        if failed is None:
+            break
+    return attempts
+
+
+def measure(root, scale, rounds):
+    cases = join.fixture(root, "unique", scale)
+    rng = random.Random(20261212)
+    arms = join.pressure_arms()
+    samples = []
+    for iteration in range(rounds):
+        rng.shuffle(arms)
+        for strategy, mode, shared, scratch in arms:
+            attempts = cycle(cases, strategy, mode, shared, scratch)
+            samples.append(dict(iteration=iteration, mode=mode, shared=shared,
+                                scratch_mib=scratch, attempts=attempts))
+    return dict(duckdb=join.duckdb.__version__, pyarrow=join.pa.__version__,
+                sqlite=join.sqlite3.sqlite_version, inventory=join.describe(cases),
+                scale=scale, rounds=rounds, samples=samples)
+
+
+def report(receipt):
+    print(*(f"{k}={receipt[k]}" for k in ("duckdb", "pyarrow", "sqlite", "scale", "rounds")))
+    print("round mode shared scratch_MiB attempt strategy failed_phase phases parquet_B "
+          "scratch_read_B scratch_write_B peak_RSS_B elapsed_ms")
+    for s in receipt["samples"]:
+        for number, a in enumerate(s["attempts"], 1):
+            print(s["iteration"], s["mode"], s["shared"], s["scratch_mib"], number,
+                  a["strategy"], a["failed_phase"] or "-", len(a["results"] or []),
+                  *(sum(owner[k] for owner in a["owners"])
+                    for k in ("parquet_bytes", "read_bytes", "write_bytes")),
+                  a["peak_rss_bytes"], round(a["elapsed_ns"] / 1e6, 3))
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("output", type=Path)
+    parser.add_argument("--scale", type=int, default=8192)
+    parser.add_argument("--rounds", type=int, default=3)
+    args = parser.parse_args()
+    if not 1 <= args.scale <= 8192 or args.rounds < 1:
+        parser.error("use scale 1..8192 and positive rounds")
+    with TemporaryDirectory() as tmp:
+        receipt = measure(Path(tmp), args.scale, args.rounds)
+    with args.output.open("x") as output:
+        json.dump(receipt, output)
+    report(receipt)

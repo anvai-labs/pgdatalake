@@ -284,6 +284,11 @@ SF10 qualification remains open.
 
 ## Published reader and current dependency order
 
+2026-12-15 · [01k scratch enforcement](modules/fixtures/join-pressure-20261215.txt)
+corrects the earlier configured-only limit. The [local recovery log](modules/fixtures/join-resources-20261215.txt)
+covers engine file traffic, process peaks and one ordinary replay after
+summary refusal. Remote exchange and durable recovery remain open.
+
 2026-12-14 · [01k local pressure controls](modules/08h-published-join-controls.md#compaction-under-a-shared-budget--2026-12-14)
 compare independent buffer limits with a shared engine across the same
 Parquet rewrites. The ordinary join remains the reference for unique keys.

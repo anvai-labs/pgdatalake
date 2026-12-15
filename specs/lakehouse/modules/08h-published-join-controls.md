@@ -66,6 +66,10 @@ measure a native summary codec or a cross-job cache.
 
 ## One local run
 
+**Historical evidence.** The following two runs predate the
+[scratch correction](#local-spill-and-recovery-protocol--2026-12-15).
+Their configured scratch values cannot establish enforced limits.
+
 Ryzen 9 7950X, DuckDB 1.4.4, PyArrow 20.0.0 and SQLite 3.49.1.
 Each initial pin contains 212,992 rows. Arm order is randomized within
 each round with a fixed seed. All 720 cycles completed, yielding 5,040
@@ -103,7 +107,7 @@ per-file tables held 210,796 groups versus 2,048 for cycling keys.
 The warm lookup alone hides the price of constructing them.
 
 The budget is 128 MiB across DuckDB buffer managers, divided equally for
-two instances, with temporary disk allowance zero. Timers include
+two instances, with a requested zero disk allowance. Timers include
 assignment, pool submission, worker startup on first use, SQL compilation,
 execution and final reduction. They exclude database setup and teardown,
 fixture creation, hashing, oracle work and validation. Cold means no
@@ -120,7 +124,7 @@ the failing phase or prove the cause. Repeat before choosing a policy.
 
 Unmeasured here are peak RSS, actual storage requests and bytes, spill
 traffic, queue delay, network bytes, recovery and fully allocated cost.
-Zero scratch allowance tests only the in-memory path. Concurrent jobs,
+Concurrent jobs,
 grant enforcement, sustained pressure, partial failure and multi-machine trials
 remain open under 01k.
 
@@ -162,9 +166,9 @@ and two scratch limits. The ordinary join completed all 80 cycles.
 With independent limits, every maintained cycle ran out of memory
 during the initial build phase. Every per-file cycle reached compaction
 and failed there. The compacted file contained 851,967 rows on one lane.
-Increasing scratch allowance did not recover these cycles. With one
+Changing the requested allowance did not recover these cycles. With one
 engine the sole refusal occurred during the initial maintained phase
-with alternating assignment and no scratch allowance.
+with alternating assignment and a requested zero scratch allowance.
 
 Keep ordinary joins for this population. Test a shared owner before
 splitting a job budget permanently between workers. Sharing an engine
@@ -178,3 +182,90 @@ factory. They exercise private temporary state, shared settings, phase
 attribution and simultaneous failures. Giving each shared cursor its own
 engine, doubling scratch capacity, mislabeling a refusal or masking a
 sibling error each failed a test.
+
+## Local spill and recovery protocol — 2026-12-15
+
+Set `max_temp_directory_size` on each open engine before creating any
+lane cursors. In DuckDB 1.4.4, setting it only in the connection config
+reported zero in SQL but allowed the 24 MiB control to spill and finish.
+The explicit SET makes that control refuse with zero scratch transfers.
+At 256 MiB the same control must write and read scratch and complete.
+
+Reuse the 24 pressure arms and the same SQLite answers. Run each attempt
+in a fresh Linux process. Count DuckDB FileSystem READ and WRITE bytes
+within each engine's private scratch directory, including repeated offsets
+and operations before a refusal. Count Parquet READ bytes separately.
+Observe one log per engine even when two sessions share it. Require
+positive reads for every distinct input path assigned to that engine
+through all completed phases. Allow partial coverage for a refused phase.
+Each engine must show some Parquet traffic even on refusal. Check paths
+on open and close as well as transfer, and reject malformed byte counts.
+This checks file coverage. It cannot detect individual dropped events
+when other reads of the same path remain. Counts describe logical file
+operations. Compression, kernel caching and device traffic can differ.
+
+Sample Linux VmHWM after engine cleanup. It includes imports, allocators,
+threads and instrumentation in the child. It excludes the parent fixture
+and oracle. Report peaks separately for each attempt. A buffer limit,
+resident memory high water, scratch quota and cumulative writes answer
+different questions. Scratch occupancy high water remains open.
+
+A refused summary may trigger one ordinary replay. Discard all partial
+results and close the first process before starting over at the cold phase.
+Keep assignment, owners, limits, file identities, deletes, policy and
+dimension sequence fixed. Check file hashes around each attempt. Accept
+only a complete ordered sequence of SQL matches. A second refusal ends
+the cycle. An unexpected error, drift or wrong result aborts qualification.
+Time refusal and recovery separately from the parent, including validation,
+startup and process teardown. Count all attempts in resource costs.
+This experiment confers no durable replay or remote publication guarantee.
+
+### Corrected local fixture
+
+Use the versions above on Linux. Run the original pressure command with a
+fresh receipt path and the following controls.
+
+```sh
+python -m unittest discover -s scripts/qualification -p 'test_published_join*.py' -v
+python scripts/qualification/published_join_resources.py /tmp/resources.json --scale 8192 --rounds 3
+```
+
+The [ten-round repeat](fixtures/join-pressure-20261215.txt) ran without
+logging or fallback. Both assignments completed all ordinary joins.
+Independent engines again refused all summaries. Under one shared
+engine, per-file summaries completed 40/40 cycles. Maintained summaries
+completed 29/40. Weighted assignment completed 20/20. Alternating
+assignment completed 0/10 at zero scratch and 9/10 at 256 MiB.
+All 1,043 delivered phase answers agreed with SQLite.
+
+The separate [three-round log](fixtures/join-resources-20261215.txt)
+records every attempt. Each second attempt belongs to the preceding
+refusal. A failed cycle has zero delivered phases even if the failure
+came late. Of 72 cycles, 45 succeeded directly and 27 recovered through
+ordinary replay. All 504 delivered phase answers matched SQLite.
+No zero-limit attempt logged scratch traffic.
+
+| Across 99 attempts | Total bytes | Bytes from refused attempts |
+|---|---:|---:|
+| Parquet reads | 327,936,013 | 104,745,394 |
+| Scratch reads | 108,789,760 | 0 |
+| Scratch writes | 360,087,552 | 250,019,840 |
+
+Peak child RSS reached 317,886,464 bytes despite the aggregate 128 MiB
+buffer limit. Median elapsed time was 508 ms for the 27 recovery
+attempts alone, 1,171 ms including the refused work and 504 ms for
+24 direct ordinary cycles. Timings are provisional. Runs overlapped
+on a shared workstation and the route populations differ. These samples
+do not support tail latency or service cost estimates.
+
+Prefer ordinary execution for initially unique keys. If summaries are
+needed, test balanced assignment and shared ownership together. A failed
+attempt can write substantial scratch before it is discarded. Budget for
+the entire child and charge rejected attempts when comparing routes.
+
+## Superseded
+
+2026-12-15 · “Zero scratch allowance tests only the in-memory path.”
+The connection option alone did not enforce this. The December 14
+pressure result of 39/40 shared maintained cycles remains a historical
+observation. Use the corrected repeat above for budget decisions.
