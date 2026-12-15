@@ -243,12 +243,79 @@ of the remote data on their first scans. Already-warm private backends
 made the same validation requests and sometimes completed faster.
 Do not extrapolate these timings to remote service. Under a simultaneous
 cold start multiple clients can fetch overlapping data before the first
-publish. The next experiment should compare a short, bounded per-range
-reservation against duplicate fetches with the same grants, exact ranges
-and pins. Require timeout and abandonment behavior. Do not coalesce
-authorization decisions. Before replacing the socket data path with
-shared read-only extents, measure owner CPU, queue delay and copy bytes
-under increasing concurrency on the target deployment.
+publish. The opt-in experiment below addresses identical data reads in a
+shared Rust owner. Before extending the socket data path, measure owner
+CPU, queue delay and copy bytes under increasing concurrency on the target
+deployment.
+
+### Overlapping verified Parquet ranges
+
+ProximaDB [#2691](https://github.com/anvai-labs/proximaDB/pull/2691)
+measured 429 GETs at SF1 and 4,359 at SF10 for two identical overlapping
+ticket aggregates on the final integration. Both clients fetched manifests.
+Those totals alone cannot identify duplicate byte intervals. A separate
+synthetic origin with a 4 ms response delay observed 1,540 exact overlapping
+repeats at SF10. With TCP_NODELAY it observed 1,939. Both exclude metadata,
+each file's first interval and small prefix probes. These service spans
+depend on transport timing. Measure actual GETs again after enabling the
+policy. Do not use those repeats as a forecast of billable savings.
+
+Create one `ReaderCache::new_with_coalescing(memory, disk, probe)` per
+authorized reuse domain and clone it into independent recorded reads.
+Only leases with required data validators participate. Existing constructors,
+PostgreSQL private and socket-backed clients, unverified bindings and
+inventory requests retain their behavior. A zero memory budget disables
+this path. The option is independent of read window growth.
+
+```mermaid
+flowchart TD
+    A[Authorize handle and check its pinned object] --> B{Subsequent range hit?}
+    B -->|yes| H[Deliver under the caller's live checks]
+    B -->|no| C{Exact reservation}
+    C -->|already active| D[Wait once for closure or timeout]
+    D --> E[Check cancellation and repeat cache lookup]
+    C -->|new or bypass| E
+    E -->|hit| H
+    E -->|miss| F[Caller issues its own conditional GET]
+    F -->|valid| G[Offer bytes to existing cache]
+    G --> H
+    F -->|error| X[Fail that caller]
+```
+
+Each handle makes its own first conditional data request or validator
+probe. No waiting on this first decision. On later misses, use the existing
+domain and object identity digest (including table, snapshot and schema),
+file length, strong tag, offset and size. Never widen, merge adjacent
+ranges or coordinate across owners. Keep a bounded ordered map under
+the owner lock. Release the lock before provider work and asynchronous
+waiting. Only the existing cache stores data. A reservation owns a
+notification and a demand charge. It carries no payload, credential,
+grant, error result or SQL identity.
+
+Bound each owner to 64 active ranges, 16 concurrent waiters per range,
+and at most the smaller of 32 MiB and the memory capacity in reserved
+range lengths. Bypass a range that cannot fit with the two minimum cache
+overheads. These are experimental limits on coordination. Reader stream,
+retained batch and cache budgets apply separately. Saturation takes the
+ordinary read path. A waiter waits at most once with a 250 ms timeout.
+After any wakeup, recheck cancellation and look up the pinned bytes again.
+An unfilled, evicted or failed range can trigger independent reads. A new
+leader repeats the lookup to cover a publication racing its reservation.
+
+A leader drops its reservation after offering a complete validated reply,
+on error or when the future is dropped. This wakes subscribers and returns
+the demand charge. Dropping a waiter frees its place independently. Keep
+each physical request on its issuing meter. Count a successful cache
+delivery on the consuming handle. A cancelled request can still reach
+the origin. Do not infer a charge from notifications or logical reads.
+
+Run `cargo test --locked -p pgdatalake-core --lib reuse::ranges::` from the
+core workspace. Check two independently validated handles, one cold
+subsequent GET, owner and generation separation, cancellation, producer
+loss, bad responses, timeout, capacity recovery and opt-out. Before any
+default change, compare fresh paired clients on the same published
+snapshot with identical cache sizes, grant checks, physical group counts
+and answers. Also test skewed demand, stalled leaders and mixed tenants.
 
 ### Paused scans and concurrent spill
 

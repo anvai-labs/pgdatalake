@@ -32,6 +32,16 @@ impl ReaderCache {
         }
     }
 
+    /// Opt in to bounded waits for identical, already validated Parquet
+    /// ranges. Configure once per shared owner. Each handle still issues
+    /// its own first provider request. This does not cover metadata.
+    #[must_use]
+    pub fn new_with_coalescing(memory: u64, disk: u64, probe: ValidationProbe) -> Self {
+        let owner = Self::new_with_probe(memory, disk, probe);
+        locked(&owner.pool).flights = Some(super::flights::Flights::default());
+        owner
+    }
+
     pub(super) fn from_pool(pool: &Pool) -> Self {
         Self { pool: pool.clone() }
     }
