@@ -146,21 +146,12 @@ impl S3DataValidators {
         catalog: &CatalogReplay<'_>,
         plan: &crate::read_binding::BoundSnapshotPlan,
     ) -> Result<(), VisibleReadError> {
-        if self.installation != catalog.installation
-            || self.authority != input.authority
-            || self.profile != input.profile
-            || self.binding_id != input.binding_id
-            || self.generation != input.generation
-            || !plan.matches_storage(&self.storage_endpoint, &self.signing_region)
-            || self.table_uuid != input.table_uuid
-            || SnapshotPin::Id(self.snapshot_id) != input.snapshot_id
-            || Some(self.schema_id) != input.schema_id
-            || self.manifest_list_sha256 != catalog.witness
-        {
-            return Err(VisibleReadError::BindingChanged(
-                "data validators belong to a different publication".into(),
-            ));
-        }
+        self.check_publication(
+            input,
+            catalog.installation,
+            catalog.witness,
+            plan.matches_storage(&self.storage_endpoint, &self.signing_region),
+        )?;
         // Each task must consume a distinct key before any pruning. A
         // count plus membership accepts tasks [a,a] with proof [a,b].
         if self.files.len() != plan.data_uris().len()
@@ -172,6 +163,31 @@ impl S3DataValidators {
         {
             return Err(VisibleReadError::BindingChanged(
                 "missing or invalid published data validator".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    pub(super) fn check_publication(
+        &self,
+        input: &RunInput,
+        installation: &str,
+        witness: &str,
+        storage_matches: bool,
+    ) -> Result<(), VisibleReadError> {
+        if self.installation != installation
+            || self.authority != input.authority
+            || self.profile != input.profile
+            || self.binding_id != input.binding_id
+            || self.generation != input.generation
+            || !storage_matches
+            || self.table_uuid != input.table_uuid
+            || SnapshotPin::Id(self.snapshot_id) != input.snapshot_id
+            || Some(self.schema_id) != input.schema_id
+            || self.manifest_list_sha256 != witness
+        {
+            return Err(VisibleReadError::BindingChanged(
+                "data validators belong to a different publication".into(),
             ));
         }
         Ok(())
@@ -290,6 +306,23 @@ pub struct RunEnrollment<'a> {
     pub table_uuid: uuid::Uuid,
 }
 
+impl RunEnrollment<'_> {
+    pub(super) fn check(&self, input: &RunInput) -> Result<(), VisibleReadError> {
+        if input.authority != self.authority
+            || input.profile != self.profile
+            || input.binding_id != self.binding_id
+            || input.generation != self.generation
+            || input.reference != self.reference
+            || input.table_uuid != self.table_uuid
+        {
+            return Err(VisibleReadError::BindingChanged(
+                "record differs from host enrollment".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
 impl<'a> RecordedRun<'a> {
     pub(super) fn assigned(
         self,
@@ -303,17 +336,7 @@ impl<'a> RecordedRun<'a> {
             .inputs()
             .get(self.alias)
             .ok_or_else(|| VisibleReadError::BindingChanged("unassigned input alias".into()))?;
-        if input.authority != enrollment.authority
-            || input.profile != enrollment.profile
-            || input.binding_id != enrollment.binding_id
-            || input.generation != enrollment.generation
-            || input.reference != enrollment.reference
-            || input.table_uuid != enrollment.table_uuid
-        {
-            return Err(VisibleReadError::BindingChanged(
-                "record differs from host enrollment".into(),
-            ));
-        }
+        enrollment.check(input)?;
         Ok(input)
     }
 }

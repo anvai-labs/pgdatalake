@@ -28,6 +28,11 @@ The local controls cover inner loops, catalog requests and temporary I/O.
 
 ## Anvai Lake I/O distribution
 
+2026-12-14 · [Local Glue coordinator](modules/fixtures/lake-io-switch/python-wheel.md#local-glue-coordinator)
+recovered the first committed selection after a lost acknowledgement.
+An independent worker receipt rejected a different valid assignment.
+Production dispatch authentication and host storage controls remain open.
+
 2026-12-14 UTC · [Installed Glue restart](modules/fixtures/lake-io-switch/python-wheel.md#recovering-a-glue-winner)
 restores required S3 validators in fresh workers. The private fixture
 store models one trusted host. Production store qualification remains open.

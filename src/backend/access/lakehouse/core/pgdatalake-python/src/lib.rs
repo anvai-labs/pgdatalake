@@ -74,6 +74,26 @@ struct Host {
 }
 
 impl Host {
+    fn s3_table(&self, endpoint: &str, region: String) -> PyResult<S3PublishedTable> {
+        let mut table = S3PublishedTable::new(self.published_root.clone(), endpoint, region)
+            .map_err(|e| scan_error(&e))?;
+        if let Some(identity) = &self.native_catalog {
+            table = table.with_catalog_identity(&identity.each_ref().map(String::as_str));
+        }
+        Ok(table)
+    }
+
+    fn recover(&self, digest: &[u8], bytes: &[u8]) -> PyResult<S3DataValidators> {
+        let policy = self
+            .validator_limits
+            .as_ref()
+            .ok_or_else(|| PyValueError::new_err("missing validator policy"))?;
+        let pin = digest
+            .try_into()
+            .map_err(|_| PyValueError::new_err("expected a SHA-256 digest"))?;
+        S3DataValidators::recover_sidecar(bytes, pin, policy.limits()).map_err(|e| scan_error(&e))
+    }
+
     fn enrollment(&self) -> RunEnrollment<'_> {
         RunEnrollment {
             installation: &self.installation,
@@ -274,28 +294,14 @@ impl Worker {
         evidence: Option<(&[u8], &[u8])>,
     ) -> PyResult<()> {
         py.detach(|| {
-            let mut table =
-                S3PublishedTable::new(self.host.published_root.clone(), endpoint, region)
-                    .map_err(|e| scan_error(&e))?;
+            let table = self.host.s3_table(endpoint, region)?;
             let errors = RefCell::new(None);
             let mut options = self.options();
             if let Some((digest, bytes)) = evidence {
-                let policy = self
-                    .host
-                    .validator_limits
-                    .as_ref()
-                    .ok_or_else(|| PyValueError::new_err("missing validator policy"))?;
-                let pin = digest
-                    .try_into()
-                    .map_err(|_| PyValueError::new_err("expected a SHA-256 digest"))?;
-                let proof = S3DataValidators::recover_sidecar(bytes, pin, policy.limits())
-                    .map_err(|e| scan_error(&e))?;
+                let proof = self.host.recover(digest, bytes)?;
                 options = options.with_data_validators(proof);
             }
             let (access_key_id, secret_access_key) = credentials;
-            if let Some(identity) = &self.host.native_catalog {
-                table = table.with_catalog_identity(&identity.each_ref().map(String::as_str));
-            }
             if let Some(cache) = &self.reader_cache {
                 options = options.with_reader_cache(cache);
             }
@@ -321,8 +327,38 @@ impl Worker {
     }
 }
 
+#[pyfunction]
+#[pyo3(signature = (config, request, endpoint, region, candidate=None))]
+fn check_glue_selection(
+    config: &str,
+    request: &[u8],
+    endpoint: &str,
+    region: String,
+    candidate: Option<(&[u8], &[u8], &[u8])>,
+) -> PyResult<()> {
+    let host: Host = serde_json::from_str(config)
+        .map_err(|_| PyValueError::new_err("invalid Glue enrollment"))?;
+    let table = host.s3_table(endpoint, region)?;
+    let request = RunRequest::decode(request).map_err(|e| PyValueError::new_err(e.to_string()))?;
+    let Some((record, digest, sidecar)) = candidate else {
+        return table
+            .check_single_request(&host.enrollment(), &request, &host.alias)
+            .map_err(|e| scan_error(&e));
+    };
+    let run = RecordedRun {
+        request: &request,
+        record: &RunRecord::decode(record).map_err(|e| PyValueError::new_err(e.to_string()))?,
+        run_id: &host.run_id,
+        alias: &host.alias,
+    };
+    table
+        .check_single_candidate(&host.enrollment(), run, &host.recover(digest, sidecar)?)
+        .map_err(|e| scan_error(&e))
+}
+
 #[pymodule(name = "_native")]
 fn native(module: &Bound<'_, PyModule>) -> PyResult<()> {
+    module.add_function(wrap_pyfunction!(check_glue_selection, module)?)?;
     module.add_function(wrap_pyfunction!(validator_wire_limit, module)?)?;
     module.add_class::<ReaderCache>()?;
     module.add_class::<Worker>()

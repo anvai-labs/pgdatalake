@@ -71,3 +71,43 @@ The SQLite database models trust and first-writer selection in a private
 directory. This exercise does not establish production authentication,
 crash durability under power loss, concurrent failover or a live cloud
 provider guarantee.
+
+## Local Glue coordinator
+
+2026-12-14 · Local Linux dev wheel on #342. Repeat the installed package
+and emulator procedure above. The new fixture failed on the previous
+wheel at import of `pgdatalake_embedded.run_store`. On the new wheel the
+directory fixture and all 24 Glue cases passed. Both returned the same
+six values as above. This is functional evidence only.
+
+| Input or artifact | SHA-256 |
+|---|---|
+| Input vector | `6e922603bdfd9f3a759daab3d0fd4d89d2895734c9da763004dcefbd02b15fac` |
+| Loaded dev native module | `a30024c214c0c7c89b5b70c156de3cc691755d4b0fc556274b0ddb5100715ba8` |
+| run_store.py | `bc458e714675a79a21a02fa1b4c7af7af34ebfd131c3daabce7fce0b3f746f9d` |
+| validator_restart.py | `edf9e679bb035d23bfef706bef856d89988a0aa1efd182f6cde12cfded9812bf` |
+| glue-emulator-read-check.py | `b0de36df36693e5725966d204d2294b9cf000df8345300d4b56f804d0cfda32c` |
+
+* Two threads on separate SQLite connections both observed a missing
+  current selection. A delayed competitor returned the first receipt.
+  A second race without forced ordering also converged. The two candidate
+  pins are synthetic. Another database accepted the alternate assignment
+  under its own receipt and refused the original dispatch pin.
+* A spawned coordinator selected the exact input and exited after return
+  without sending the receipt. A new connection recovered it without a
+  resolver call. Workers took the original intent and pin through stdin,
+  opened the database read-only and repeated the existing Glue and
+  conditional S3 checks. Malformed candidates left the table empty.
+* Seven independent mutations of the installed adapter each failed the
+  emulator fixture. Skipping request validation invoked the resolver on
+  malformed JSON, reproducing the failure before the intake fix.
+  Ignoring the external pin admitted the alternate
+  store. Dropping principal binding admitted a changed scope. Overwriting
+  the winner split the receipts. Skipping preflight left an invalid
+  winner. Skipping recovery validation accepted corrupted evidence.
+  Opening with create on retry left a database after a failed lookup.
+
+The test uses AWS Emulator 1.0.580 and the loopback S3 origin above.
+Process exit models a lost reply after successful commit. This does
+not exercise power loss, protection of scheduler state, filesystem
+permissions, hosted Glue or a distributed coordinator.

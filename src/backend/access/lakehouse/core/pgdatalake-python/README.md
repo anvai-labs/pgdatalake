@@ -105,3 +105,41 @@ even on a warm read. The directory API refuses this S3 contract. Retain
 the immutable-key guarantee for metadata and delete files, and for all
 objects if you omit this policy. Hosts must still authenticate the
 publication and supply a live direct grant.
+
+### Single-host Glue jobs with SQLite
+
+Use the optional adapter for one exact or current input on main. Provision
+`SQLiteGlueRuns(path).initialize()` once in a protected local directory.
+Allow coordinator writes only. Give workers read-only access. Keep the
+database available and protected against replacement through the entire
+retry horizon. Retain immutable metadata and delete files.
+
+```python
+from pgdatalake_embedded.run_store import GlueRunScope, SQLiteGlueRuns
+
+scope = GlueRunScope(host, principal_id, run_id, alias, original_request_bytes,
+                     table.identity(), published_root, storage_endpoint, region)
+store = SQLiteGlueRuns(path)
+
+# Coordinator before the first dispatch. The resolver authenticates
+# the complete publication and returns (record_bytes, digest, sidecar).
+receipt = store.select_once(scope, resolve_verified_publication)
+scheduler.save_once_or_compare(scope, receipt)
+
+# Worker on each attempt. Reconstruct scope from trusted job inputs.
+pin = scheduler.original_receipt(scope)
+run, payload = store.recover(scope, pin)
+scan_glue(host, run, table=table, published_root=published_root,
+          storage_endpoint=storage_endpoint, region=region,
+          validator_sidecar=payload, **grant_and_sink_options)
+```
+
+The scheduler methods illustrate hooks the host supplies. Authenticate
+dispatch independently of SQLite. Never reset a dispatched pin from a
+new lookup. A lost commit reply before first dispatch can retry selection
+against the same authoritative database. A missing database, changed scope
+or failed recovery must stop execution. The receipt cannot detect rollback
+of both stores. Check current grants and keep credentials outside the
+assignment. Limit each JSON input to 1 MiB and the inline sidecar to the
+smaller of 16 MiB and the enrolled wire budget. Budget additional memory
+for SQLite, deserialization and concurrent attempts.
