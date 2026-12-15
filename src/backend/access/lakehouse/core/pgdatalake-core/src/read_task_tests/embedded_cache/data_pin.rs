@@ -279,3 +279,6 @@ fn recorded_data_pin_checks_later_misses_and_never_substitutes_a_warm_tag() {
     f.validators = Some(other);
     assert!(f.read().is_err());
 }
+
+#[path = "recorded_sessions.rs"]
+mod recorded_sessions;

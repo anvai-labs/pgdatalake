@@ -317,6 +317,18 @@ default change, compare fresh paired clients on the same published
 snapshot with identical cache sizes, grant checks, physical group counts
 and answers. Also test skewed demand, stalled leaders and mixed tenants.
 
+Run `cargo test --locked -p pgdatalake-core --lib recorded_sessions::`
+for the recorded REST and direct S3 controls. Two distinct signing identities
+must each fetch the complete cold data intervals and charge their own meters.
+Each warm open still probes both files. When opens share a storage identity,
+recheck each grant independently. A terminal refusal frees its stream slot
+even while the caller holds an Arrow column and its retention charge.
+Check a fresh retry with the other stream still open. Under an undersized
+range budget, require conditional reads and cancellation local to one open.
+These checks exercise the reader with synthetic storage identities. Tenant
+authentication, task attribution and fairness under sustained load need
+separate host evidence.
+
 ### Paused scans and concurrent spill
 
 Recheck session permission at each candidate, hit and publish. Opting out
