@@ -745,6 +745,37 @@ decoder scheduler should evaluate 25% of the service's available cores, rounded
 down with a minimum of one, against single-job throughput and competing-query
 latency. Calibrate bandwidth separately in bytes per second.
 
+### Host admission for recorded reads · 2026-12-14
+
+A scheduler may pass one `ReaderAdmission` to independent recorded opens in a
+process. Rust clones and Python references share the limits. Omitting it
+preserves the per-plan contract. Keep admission out of the signed assignment,
+cache key and wire protocol. An attempt can land on a host with less capacity
+without changing the winning snapshot.
+
+* Check the assignment, current grant and required validator policy first.
+  Acquire one stream slot before observing a directory or catalog. Refuse a
+  full owner immediately with `Unavailable`. Waiting in a synchronous sink
+  could deadlock a reentrant scan. Hold no accounting lock across callbacks,
+  storage or decoding. Release on open failure, end, terminal error or drop.
+* Check the plan and owner batch limits before pulling. Reserve one batch and
+  its deduplicated backing capacity against both before delivery. A competing
+  scan can still win during decode. Refuse with the existing retention error
+  without charging either budget. Budget refusal ends this attempt. Hosts
+  that retry must discard partial output or fence publication.
+* A retained buffer or slice keeps both charges after the stream closes.
+  Count-only output occupies a slot with zero bytes through the Rust wrapper
+  or original PyArrow batch. Zero streams or batches admits none of that
+  resource. Zero bytes permits only zero-capacity output.
+* Use a fresh `ReadCancellation` per attempt. Cancellation is sticky and
+  cooperative at Reader checks. A parked stream releases its slot on the
+  next pull or drop. An executing host callback must return first.
+
+These limits cover active recorded streams and retained output. Account for
+decoder scratch, in-flight I/O, host copies and operator spill separately.
+Cache disk and memory stay with the cache owner. Sharing admission confers
+no authority to share cached data.
+
 ### Composing the reader with an external execution engine
 
 At downstream revision `8c6790165d02269f8b27ece9096f57fdffaefbc3`, ProximaDB already has a pinned Iceberg reader and a DataFusion adapter exposing schema, split count, and a stream over an assigned range of file indices. Its downstream lock resolves Arrow and Parquet 60.2.0 and DataFusion 56.0.0. This reader locks Arrow and Parquet 60.1.0. A direct Rust batch handoff requires the host build to resolve one compatible Arrow type identity and pass a retained-batch integration test. A separately qualified Arrow C Stream bridge can also carry batches. [Downstream lockfile](https://github.com/anvai-labs/proximaDB/blob/8c6790165d02269f8b27ece9096f57fdffaefbc3/Cargo.lock) · [Pinned provider](https://github.com/anvai-labs/proximaDB/blob/8c6790165d02269f8b27ece9096f57fdffaefbc3/src/datafusion/engine_adapters/pinned_iceberg.rs) · [Physical reader](https://github.com/anvai-labs/proximaDB/blob/8c6790165d02269f8b27ece9096f57fdffaefbc3/crates/storage/proximadb-iceberg-engine/src/pinned_reader.rs)

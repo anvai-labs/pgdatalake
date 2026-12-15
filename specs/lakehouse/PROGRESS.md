@@ -28,6 +28,11 @@ The local controls cover inner loops, catalog requests and temporary I/O.
 
 ## Anvai Lake I/O distribution
 
+2026-12-14 · [Shared Reader limits](modules/fixtures/lake-io-switch/python-wheel.md#shared-recorded-read-limits)
+exercised contention, cancellation and retained Arrow ownership across
+recorded Rust opens and installed Python local and Glue scans. The opt-in
+limits cover one process. Consumer pin upgrades remain separate.
+
 2026-12-14 · [Signed release admission](modules/fixtures/lake-io-switch/python-wheel.md#signed-group-and-conditional-selection)
 verified a two-table group in Rust and the installed wheel. The optional
 Python host recovered a conditional S3 assignment under contention and

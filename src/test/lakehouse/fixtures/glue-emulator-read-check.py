@@ -101,6 +101,30 @@ def exercise(ready, directory):
     assert exact_score_receipt(run, bulk) == receipt
     release_checks(s3, REGION)
     cases = ["exact_rows", "reopened_with_cache", "signed_release_selection"]
+    from pgdatalake_embedded import ReaderAdmission, ReadCancellation
+    from unittest import TestCase
+    raises = TestCase().assertRaisesRegex
+    owner = ReaderAdmission(1, 4, 4096)
+    stop = ReadCancellation()
+
+    def interrupt(batch):
+        assert owner.retained_bytes > 0 and owner.active_streams == 1
+        with raises(RuntimeError, "stream limit"):
+            scan_glue(host, run, **options, authorize=lambda: 1, on_batch=bulk.append,
+                      admission=owner)
+        stop.cancel()
+
+    with raises(RuntimeError, "interrupted"):
+        scan_glue(host, run, **options, authorize=lambda: 1, on_batch=interrupt,
+                  admission=owner, cancellation=stop)
+    assert owner.active_streams == owner.retained_bytes == 0
+    retry = []
+    scan_glue(host, run, **options, authorize=lambda: 1, on_batch=retry.append, admission=owner)
+    assert exact_score_receipt(run, retry) == receipt
+    assert owner.active_streams == 0 and owner.retained_batches == len(retry)
+    retry.clear()
+    assert owner.retained_bytes == owner.retained_batches == 0
+    cases.append("shared_admission_and_cancel")
     # Use the same real Glue lookup and pin with an observable loopback
     # object endpoint. A value-only check misses an ignored Python option.
     objects = {f"/{BUCKET}/orders/{p.relative_to(directory).as_posix()}": p.read_bytes()

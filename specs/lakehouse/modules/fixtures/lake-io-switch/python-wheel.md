@@ -161,3 +161,36 @@ assignment only, with synthetic metadata witnesses.
 The emulator cannot establish hosted storage permissions or retention.
 The test host supplies its own trusted pin. No production key management,
 live cloud, distributed failover or exactly-once delivery claim.
+
+## Shared recorded read limits
+
+2026-12-14 · Local Linux dev wheel, built as above against the Reader
+profile on the #344 base. Installed module SHA-256
+`26120b7dd65d28c4e0df804cb09503aa6533cdc973ac50d08a9ad648aeaa0a78`.
+Input vector SHA-256
+`6e922603bdfd9f3a759daab3d0fd4d89d2895734c9da763004dcefbd02b15fac`.
+The installed local fixture reported nine cases and the Glue fixture
+reported 26 on AWS Emulator 1.0.580. Both returned field 7 as
+`[10, 20, null, 12, 20, 30]` at snapshot `9007199254740993`.
+
+* Before implementation the new local check raised
+  `ImportError: cannot import name 'ReaderAdmission'`. The new Rust
+  checks failed with E0433 for the missing owner and E0599 for
+  `attach`. Run `cargo test --locked -p pgdatalake-core --lib retained_batch::`
+  and repeat with `--no-default-features`. Eight threads competed for
+  three stream slots and two output slots. A slice kept the shared byte
+  budget full after its plan dropped. The rejected plan recorded zero
+  usage. Increasing stream capacity by one or checking zero requested
+  bytes instead of actual capacity failed the respective checks.
+* Run `cargo test --locked -p pgdatalake-core --lib embedded_cache_rechecks_each_recorded_open`.
+  While a REST or direct S3 stream was active a second REST open made
+  zero provider requests. Keeping the slot until wrapper drop failed
+  the assertion immediately after EOF.
+* The installed fixtures reentered from a sink, cancelled after one
+  delivery and retried. The local fixture held an Arrow slice after the
+  interrupted scan and separately retained count-only output at zero
+  bytes. Suppressing either admission or cancellation in a private
+  copy of the installed Python adapter failed the local fixture.
+
+These are functional controls for one process. They establish no RSS,
+throughput, live cloud or cross-process admission result.

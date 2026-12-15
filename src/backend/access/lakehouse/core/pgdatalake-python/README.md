@@ -37,6 +37,27 @@ scan_local(host, run, directory=directory_granted_to_worker,
 
 The directory grant covers an immutable Iceberg graph. The host obtains its metadata SHA-256 from the publisher before the job. A generation callback returns the currently authorized integer or `None`. Each pull checks the grant. A callback exception stops delivery. The worker owns its sink policy if a later pull fails after a successful batch.
 
+## Sharing a process budget
+
+Create one owner per scheduling pool. Pass the same object to `scan_local`
+and `scan_glue`. Existing per-call limits still apply.
+
+```python
+from pgdatalake_embedded import ReaderAdmission, ReadCancellation, scan_local
+
+pool = ReaderAdmission(max_streams=4, max_batches=32, max_bytes=256 << 20)
+stop = ReadCancellation()  # one per attempt
+scan_local(enrollment, run, **route, authorize=grant, on_batch=consume,
+           admission=pool, cancellation=stop)
+```
+
+A supervisor can call `stop.cancel()` from another thread. Cancellation
+takes effect at a Reader checkpoint. Capacity refusal and interruption raise
+`RuntimeError`. Discard partial results before retrying with a new token.
+Inspect `pool.active_streams`, `pool.retained_batches` and `pool.retained_bytes`
+individually. Keeping an Arrow slice can keep a whole batch charged after
+return. The cap excludes decoding, cache storage and host copies.
+
 ## Glue and S3 on the official AWS Emulator
 
 `GlueTable(client, catalog_id, database, name).describe()` returns the regional Glue definition. `scan_glue` accepts an exact catalog assignment with a `manifest_list_sha256` witness, the enrolled S3 root and endpoint, and explicit signing credentials. Glue selects the metadata pointer. The reader confines object access to that root and verifies UUID, schema, pin and manifest witness. The current direct profile covers external Iceberg tables with whole-table access and explicit S3 access-key/secret credentials. Session credentials, Lake Formation grants and hosted IAM require separate qualification.
