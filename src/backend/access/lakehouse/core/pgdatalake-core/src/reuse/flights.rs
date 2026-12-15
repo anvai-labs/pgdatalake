@@ -24,11 +24,11 @@ pub(super) struct Flights {
     demand: u64,
 }
 
-// One clock per miss. Expiry stops new waits without detaching a
-// producer that still owns the range and its demand charge.
+// Expiry stops new shared waits without detaching a producer that
+// still owns the range and its demand charge.
 struct Reservation {
     closed: watch::Sender<()>,
-    deadline: Instant,
+    deadline: Option<Instant>,
 }
 
 pub(super) struct Follower {
@@ -70,12 +70,14 @@ pub(super) fn claim(pool: &Pool, key: Key) -> Claim<'_> {
         return Claim::Bypass;
     };
     if let Some(entry) = flights.active.get(&key) {
-        if entry.closed.receiver_count() >= MAX_FOLLOWERS || Instant::now() >= entry.deadline {
+        let now = Instant::now();
+        let deadline = entry.deadline.unwrap_or(now + MAX_WAIT);
+        if entry.closed.receiver_count() >= MAX_FOLLOWERS || now >= deadline {
             return Claim::Bypass;
         }
         return Claim::Follow(Follower {
             closed: entry.closed.subscribe(),
-            deadline: entry.deadline,
+            deadline,
         });
     }
     if flights.active.len() >= MAX_RANGES
@@ -90,7 +92,11 @@ pub(super) fn claim(pool: &Pool, key: Key) -> Claim<'_> {
         key.clone(),
         Reservation {
             closed,
-            deadline: Instant::now() + MAX_WAIT,
+            // If even one contiguous copy cannot fit, a follower
+            // racing ahead can evict the slower scan's next ranges.
+            // Keep the per-waiter budget for those objects.
+            deadline: (key.len <= capacity.saturating_sub(2 * OVERHEAD))
+                .then(|| Instant::now() + MAX_WAIT),
         },
     );
     Claim::Lead(Leader { pool, key })
@@ -175,7 +181,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn late_followers_share_the_producers_remaining_wait_budget() {
-        let owner = ReaderCache::new_with_coalescing(4096, 0, ValidationProbe::OneByte);
+        let owner = ReaderCache::new_with_coalescing(2 << 30, 0, ValidationProbe::OneByte);
         let pool = &owner.pool;
         let Claim::Lead(leader) = claim(pool, key(0)) else {
             panic!("expected a cold reservation");
@@ -201,7 +207,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn expired_reservations_stay_charged_without_blocking_other_keys() {
-        let owner = ReaderCache::new_with_coalescing(64 << 20, 0, ValidationProbe::OneByte);
+        let owner = ReaderCache::new_with_coalescing(2 << 30, 0, ValidationProbe::OneByte);
         let pool = &owner.pool;
         let large = Key {
             size: MAX_DEMAND - 16,
@@ -227,7 +233,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn saturated_waiters_release_independently_and_share_one_cutoff() {
-        let owner = ReaderCache::new_with_coalescing(4096, 0, ValidationProbe::OneByte);
+        let owner = ReaderCache::new_with_coalescing(2 << 30, 0, ValidationProbe::OneByte);
         let pool = &owner.pool;
         let leader = claim(pool, key(0));
         let start = Instant::now();
@@ -258,5 +264,40 @@ mod tests {
         assert!(matches!(claim(pool, key(0)), Claim::Bypass));
         drop(leader);
         assert!(matches!(claim(pool, key(0)), Claim::Lead(_)));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn constrained_owner_gives_a_late_waiter_its_own_bounded_window() {
+        let range = Key {
+            len: 8192,
+            ..key(0)
+        };
+        let minimum = range.len + 2 * OVERHEAD;
+        for capacity in [minimum - 1, minimum] {
+            let owner = ReaderCache::new_with_coalescing(capacity, 0, ValidationProbe::OneByte);
+            let pool = &owner.pool;
+            let leader = claim(pool, range.clone());
+            tokio::time::advance(MAX_WAIT).await;
+            let late = claim(pool, range.clone());
+            if capacity < minimum {
+                let Claim::Follow(waiter) = late else {
+                    panic!("a small cache should still coordinate with the slow reader");
+                };
+                let start = Instant::now();
+                wait(waiter).await;
+                assert!(start.elapsed() >= MAX_WAIT);
+                assert!(start.elapsed() <= MAX_WAIT + Duration::from_millis(1));
+                // A fresh waiter can still benefit from an imminent publication.
+                let Claim::Follow(again) = claim(pool, range.clone()) else {
+                    panic!("the original producer lost its reservation");
+                };
+                drop(leader);
+                let now = Instant::now();
+                wait(again).await;
+                assert_eq!(now, Instant::now());
+            } else {
+                assert!(matches!(late, Claim::Bypass));
+            }
+        }
     }
 }

@@ -272,7 +272,7 @@ flowchart TD
     A[Authorize handle and check its pinned object] --> B{Subsequent range hit?}
     B -->|yes| H[Deliver under the caller's live checks]
     B -->|no| C{Exact reservation}
-    C -->|active and within budget| D[Wait once until close or the shared deadline]
+    C -->|active and within budget| D[Wait once until close or deadline]
     D --> E[Check cancellation and repeat cache lookup]
     C -->|new, expired or saturated| E
     E -->|hit| H
@@ -299,13 +299,23 @@ overheads. These are experimental limits on coordination. Reader stream,
 retained batch and cache budgets apply separately. Saturation takes the
 ordinary read path.
 
-Give each producer a single monotonic deadline 250 ms after it reserves
-the exact range. A caller arriving at age 200 ms has at most 50 ms of
-wait budget. Queueing before its first poll counts against that budget.
-At or after expiry, bypass the wait. Never renew the deadline on arrival,
-timeout, cancellation or slot replacement. Only the producer releases its
-reservation. Keep charging a stalled producer against both limits until
-it returns or drops. Unrelated keys keep independent deadlines.
+Choose the clock once per reservation from the immutable file length
+and the owner's memory ceiling. Do not count disk capacity or assume a
+projection size. A cache smaller than one file can lose the ranges that
+a faster reader publishes before the slower reader catches up.
+
+* If the file and the minimum file and range charges fit, give the producer
+  one monotonic deadline 250 ms from reservation. A caller arriving at age
+  200 ms has at most 50 ms left. At or after expiry bypass the wait. No
+  arrival, timeout, cancellation or replacement can renew this deadline.
+* Otherwise keep the independent 250 ms budget for each admitted waiter.
+  A late reader may still join a slow producer. Neither policy waits twice.
+  Queueing between subscription and the first poll counts against the budget.
+
+This is a conservative eligibility check. Passing it does not reserve space
+or guarantee retention under fragmentation or concurrent load. Only the
+producer releases the reservation. Charge a stalled producer against both
+limits until it returns or drops. Unrelated keys keep independent clocks.
 
 On wakeup or bypass, recheck cancellation and look up the pinned bytes
 again. A new leader repeats the lookup to cover a publication racing its
@@ -327,8 +337,8 @@ core workspace. Check two independently validated handles, one cold
 subsequent GET, owner and generation separation, cancellation, producer
 loss, bad responses, timeout, capacity recovery and opt-out. Use paused
 time to cover late polls, 16 staggered waiters, slot replacement, exact
-expiry and a full demand budget. Check the fallback range and validator
-against a local origin. Before any
+expiry, a full demand budget and both sides of the file-size boundary.
+Check the fallback range and validator against a local origin. Before any
 default change, compare fresh paired clients on the same published
 snapshot with identical cache sizes, grant checks, physical group counts
 and answers. Also test skewed demand, stalled leaders and mixed tenants.
