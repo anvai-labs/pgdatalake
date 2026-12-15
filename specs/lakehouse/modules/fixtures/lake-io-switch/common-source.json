@@ -1,0 +1,175 @@
+{
+  "observed_utc": "2026-12-15",
+  "scope": "local Linux x86_64 candidate, unsigned",
+  "source": {
+    "commit": "11eaa041c559d04128463eef835c0b7ed8ad63d4",
+    "core_tree": "dbba4946c1e30fbff7142f3508d29519badf1e4b",
+    "sha256": {
+      "anvai-lake-io-reader-conformance-v1.zip": "9d3e699626f663b19b84914eb51265c41637f05467612925048483ac78555436",
+      "anvai-lake-io-workspace-source-v1.zip": "82574d5d6a85f65ca8f110fa5f56568086e03e2b8b7bc736928f2aea2c260617",
+      "pgdatalake-pg19-fdw-source-v1.zip": "8f8619595686b6d19314c0235bad626a91cd8275c030f015bcbaa4d9a8b09538"
+    },
+    "version": 1
+  },
+  "manifest_sha256": "0484521b7f7984e954db5eb18fc141b2de443a9e933a4ca2e6a8ed6d65679886",
+  "workspace_lock_sha256": "54ec382d28819a23434f6ba3ce918a36985844e64836263a106eb1ecfd8bafda",
+  "vector_sha256": "6e922603bdfd9f3a759daab3d0fd4d89d2895734c9da763004dcefbd02b15fac",
+  "fixtures": {
+    "lakekeeper": {
+      "version": "0.15.0",
+      "image": "quay.io/lakekeeper/catalog@sha256:ecb24b8390cc42700ecc0068a424ac27ead626ab821c3a885860efa297ce9991"
+    },
+    "seaweedfs": {
+      "version": "4.54",
+      "image": "chrislusf/seaweedfs@sha256:4b42c212543a0acd4c0e675215ecdcaf62a186ef98def76c7e12701871222d15"
+    },
+    "aws_emulator": {
+      "version": "1.0.580",
+      "deb_sha256": "2c9d084856f689cf69bfcbee0972c6927da24da91a1a4fe9a8312e0e9c4daa97"
+    }
+  },
+  "rust": {
+    "isolated": {
+      "unit": 187,
+      "integration": 11,
+      "documentation": 8,
+      "ignored": 0
+    },
+    "combined": {
+      "unit": 622,
+      "integration": 11,
+      "documentation": 0,
+      "ignored": 1
+    },
+    "arrow_fixture_sha256": "b6a71d48a388ad04b23e505f69b51f6bc3b877d6d7385ebd0e7bf64a510d2e5e",
+    "arrow_control": "21 local attachment cases passed. Exact rows [10, 12, 20, 20, 30, None], field ID 7."
+  },
+  "python": {
+    "core_features": [],
+    "installed_module_sha256": "6056992124b9e4b79f9c91dfc524cc358669d83473eeb5ac3f78b8f8e83f11b1",
+    "wheel_sha256": "8b96c082383cb473963f5785b8aa3060179aeccd913c327de2f59651400b6108",
+    "snapshot": "9007199254740993",
+    "rows": [
+      10,
+      20,
+      null,
+      12,
+      20,
+      30
+    ],
+    "local": [
+      "signed_release",
+      "unassigned_alias",
+      "grant_denied_before_directory",
+      "stale_generation",
+      "authorized_missing_directory",
+      "exact_rows",
+      "completed_coverage",
+      "revoked_after_first_batch",
+      "comparison_input_contract",
+      "shared_admission_and_cancel",
+      "shared_count_only"
+    ],
+    "glue_emulator": [
+      "exact_rows",
+      "reopened_with_cache",
+      "signed_release_selection",
+      "completed_coverage",
+      "shared_admission_and_cancel",
+      "validator_restart",
+      "local_winner_race",
+      "dispatch_rollback",
+      "explicit_range_validation_prefix",
+      "revoked_after_first_batch",
+      "stale_grant_generation",
+      "stale_manifest_witness",
+      "replaced_cached_object",
+      "same_object_other_table",
+      "same_object_other_database",
+      "stubbed_catalog_id",
+      "stubbed_catalog_endpoint",
+      "new_grant_generation",
+      "new_manifest_witness",
+      "original_route",
+      "unaffected_sibling",
+      "recovered_after_replacement",
+      "revoked_after_lookup_before_storage",
+      "ordinary_external_table",
+      "foreign_metadata_root",
+      "grant_denied_before_lookup",
+      "absent_table"
+    ],
+    "cancellation_retry_pairs_per_repeat": [
+      36,
+      36,
+      36,
+      36,
+      36,
+      36,
+      36,
+      36
+    ]
+  },
+  "postgres": {
+    "version": "19.0",
+    "module_sha256": "c49fe70531f200fc05f9c2a8763d00111fe5acd66cfbf694f14aa09ddf42cbdb",
+    "v2_counts": {
+      "9007199254740993": {
+        "renamed-projection-and-deletes": 6,
+        "residual-after-deletes": 4,
+        "residual-on-unprojected-field": 5,
+        "zero-column-count-after-deletes": 6
+      },
+      "9007199254740995": {
+        "renamed-projection-and-deletes": 6,
+        "residual-after-deletes": 4,
+        "residual-on-unprojected-field": 5,
+        "zero-column-count-after-deletes": 6
+      }
+    },
+    "v3_cases": [
+      "v3-parent",
+      "v3-child",
+      "v3-pin-refusals",
+      "v3-partitioned-parent",
+      "v3-partitioned-child",
+      "v3-partitioned-pin-refusals"
+    ]
+  },
+  "proxima": {
+    "commit": "afc30bbe8021634b157ca2256f3ff2265791dde6",
+    "core_features": [],
+    "original_pin": "e68d49bbdd518ca3fa5fa893feac9573771d479d",
+    "original_lock_sha256": "d989179b3698db4549f456ef709ec5cb4f740aee74a665c81e60286005aac60d",
+    "local_path_lock_sha256": "9f60062d46b2547dae2e71589ce00dd84c4127643b58779ed343176f77005fff",
+    "published_test_sha256": "6e2039a8d5d834a30d103c51f105df289c9a0f907d8b805390cbe2ddc6478fa5",
+    "tests_by_pin": {
+      "9007199254740993": [
+        "competing_pipelines_release_stream_before_retained_slice",
+        "host_failure_after_last_batch_never_reports_success",
+        "host_sees_schema_failure_and_cannot_reopen_before_or_after_eof",
+        "idle_worker_exits_on_cursor_drop",
+        "local_pruning_is_a_superset_and_never_masks_denial",
+        "native_pipeline_applies_iceberg_projection_and_deletes",
+        "native_pipeline_checks_live_grant_per_pull_and_discards_on_loss",
+        "native_pipeline_rejects_schema_and_generation_changes",
+        "retained_column_keeps_the_readers_slot_and_release_allows_next_pull",
+        "s3_proof_cannot_be_replaced_or_silently_ignored_by_a_directory",
+        "worker_releases_its_charges_before_waking_the_consumer"
+      ],
+      "9007199254740995": [
+        "competing_pipelines_release_stream_before_retained_slice",
+        "host_failure_after_last_batch_never_reports_success",
+        "host_sees_schema_failure_and_cannot_reopen_before_or_after_eof",
+        "idle_worker_exits_on_cursor_drop",
+        "local_pruning_is_a_superset_and_never_masks_denial",
+        "native_pipeline_applies_iceberg_projection_and_deletes",
+        "native_pipeline_checks_live_grant_per_pull_and_discards_on_loss",
+        "native_pipeline_rejects_schema_and_generation_changes",
+        "retained_column_keeps_the_readers_slot_and_release_allows_next_pull",
+        "s3_proof_cannot_be_replaced_or_silently_ignored_by_a_directory",
+        "worker_releases_its_charges_before_waking_the_consumer"
+      ]
+    }
+  }
+}
