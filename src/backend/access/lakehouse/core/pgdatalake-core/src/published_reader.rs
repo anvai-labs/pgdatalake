@@ -426,6 +426,22 @@ pub struct JoinPruningStats {
     pub files_selected: usize,
 }
 
+/// Data tasks before and after a nonempty integer filter offer. A bound
+/// predicate can select every file. A declined offer always keeps them all.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+pub struct FilterPruningStats {
+    pub bound: bool,
+    pub files_considered: usize,
+    pub files_selected: usize,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum CoverageStats {
+    None,
+    Join(JoinPruningStats),
+    Filter(FilterPruningStats),
+}
+
 /// An admitted snapshot, projection and retained-output budget for one host query.
 /// Re-admit the table when starting a new query or when the grant changes.
 #[derive(Clone)]
@@ -437,7 +453,7 @@ pub struct PublishedReadPlan {
     growth: ReadWindowGrowth,
     file_open_concurrency: usize,
     group_read_policy: GroupReadPolicy,
-    join_stats: Option<JoinPruningStats>,
+    coverage: CoverageStats,
 }
 
 impl PublishedReadPlan {
@@ -447,7 +463,7 @@ impl PublishedReadPlan {
         schema: SchemaRef,
         budget: RetainedBatchBudget,
         growth: ReadWindowGrowth,
-        join_stats: Option<JoinPruningStats>,
+        coverage: CoverageStats,
     ) -> Self {
         Self {
             plan: Arc::new(plan),
@@ -457,7 +473,7 @@ impl PublishedReadPlan {
             growth,
             file_open_concurrency: 1,
             group_read_policy: GroupReadPolicy::default(),
-            join_stats,
+            coverage,
         }
     }
 
@@ -490,7 +506,20 @@ impl PublishedReadPlan {
     /// Counts from a completed join build and its admitted probe inventory.
     #[must_use]
     pub fn join_pruning_stats(&self) -> Option<JoinPruningStats> {
-        self.join_stats
+        match self.coverage {
+            CoverageStats::Join(stats) => Some(stats),
+            _ => None,
+        }
+    }
+
+    /// Count once per plan, even when opening multiple tiles. No report
+    /// for an empty filter or a join probe.
+    #[must_use]
+    pub fn filter_pruning_stats(&self) -> Option<FilterPruningStats> {
+        match self.coverage {
+            CoverageStats::Filter(stats) => Some(stats),
+            _ => None,
+        }
     }
 
     /// Request concurrent file opens on continued demand within a tile.

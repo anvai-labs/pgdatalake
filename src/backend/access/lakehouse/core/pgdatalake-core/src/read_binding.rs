@@ -430,7 +430,11 @@ impl BoundSnapshotPlan {
         coverage: Option<crate::published_reader::pruning::Coverage<'_>>,
     ) -> Result<crate::published_reader::PublishedReadPlan, crate::published_reader::VisibleReadError>
     {
-        use crate::published_reader::{transport_schema, PublishedReadPlan, VisibleReadError};
+        use crate::published_reader::{
+            pruning::{bind, Coverage},
+            transport_schema, CoverageStats, FilterPruningStats, PublishedReadPlan,
+            VisibleReadError,
+        };
         cancellation.check()?;
         if self.predicate.is_some() || max_batches == 0 {
             return Err(VisibleReadError::Unsupported(
@@ -441,20 +445,28 @@ impl BoundSnapshotPlan {
         self.root.interrupt = Some(ReadInterrupt::Token(cancellation.clone()));
         let format_version = self.format_version;
         let mut plan = PreparedReadPlan::scoped_for_owned(self)?;
-        let join_stats = match coverage {
-            Some(crate::published_reader::pruning::Coverage::Join(field, domain)) => {
-                Some(plan.restrict_integer_join(field, domain, cancellation)?)
+        let coverage = match coverage {
+            Some(Coverage::Join(field, domain)) => {
+                CoverageStats::Join(plan.restrict_integer_join(field, domain, cancellation)?)
             }
-            Some(crate::published_reader::pruning::Coverage::Filter(terms)) => {
-                if terms.iter().all(|term| field_ids.contains(&term.field_id)) {
-                    if let Some(hint) = crate::published_reader::pruning::bind(plan.schema(), terms)
-                    {
-                        plan.restrict_coverage(hint, cancellation)?;
-                    }
+            Some(Coverage::Filter([])) | None => CoverageStats::None,
+            Some(Coverage::Filter(terms)) => {
+                let files_considered = plan.plan().tasks.len();
+                let hint = if terms.iter().all(|term| field_ids.contains(&term.field_id)) {
+                    bind(plan.schema(), terms)
+                } else {
+                    None
+                };
+                let bound = hint.is_some();
+                if let Some(hint) = hint {
+                    plan.restrict_coverage(hint, cancellation)?;
                 }
-                None
+                CoverageStats::Filter(FilterPruningStats {
+                    bound,
+                    files_considered,
+                    files_selected: plan.plan().tasks.len(),
+                })
             }
-            None => None,
         };
         cancellation.check()?;
         Ok(PublishedReadPlan::new(
@@ -463,7 +475,7 @@ impl BoundSnapshotPlan {
             schema,
             crate::retained_batch::RetainedBatchBudget::new(max_batches, max_bytes),
             growth,
-            join_stats,
+            coverage,
         ))
     }
 

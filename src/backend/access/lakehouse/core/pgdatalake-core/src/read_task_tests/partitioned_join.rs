@@ -69,6 +69,7 @@ fn late_partition_keeps_the_only_high_match_and_preserves_join_multiplicity() {
     .unwrap();
     no_probe(&fixture);
     let stats = plan.join_pruning_stats().unwrap();
+    assert_eq!(plan.filter_pruning_stats(), None);
     assert_eq!(stats.build_non_null_keys, 4);
     assert_eq!(stats.files_selected, 2);
     let full = table

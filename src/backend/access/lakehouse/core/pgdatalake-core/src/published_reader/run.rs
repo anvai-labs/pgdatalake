@@ -541,6 +541,7 @@ pub(super) fn open_recorded<'a>(
             })?
             .attach(&owner);
     }
+    let filter = prepared.filter_pruning_stats();
     let scan = prepared.open_all(io_token)?;
     check()?;
     if let Some(attempt) = attempt {
@@ -548,22 +549,44 @@ pub(super) fn open_recorded<'a>(
     }
     Ok(RunStream {
         stream: Some(scan),
+        filter,
+        completed: None,
         permit,
         check: Box::new(check),
         error: None,
     })
 }
 
+/// Physical coverage for one recorded open consumed through authorized EOF.
+/// File selection and row-group exclusions do not measure provider requests.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+pub struct CompletedRunObservation {
+    pub filter: Option<super::FilterPruningStats>,
+    pub scan: super::ReaderScanObservation,
+}
+
 /// A serial worker stream. Refused pulls discard the scan and never deliver a
 /// pending batch. A batch already handed to the host retains its Arrow ownership.
 pub struct RunStream<'a> {
     stream: Option<VisibleBatchStream>,
+    filter: Option<super::FilterPruningStats>,
+    completed: Option<super::ReaderScanObservation>,
     permit: Option<crate::retained_batch::StreamPermit>,
     check: Box<dyn FnMut() -> Result<(), VisibleReadError> + 'a>,
     error: Option<VisibleReadError>,
 }
 
 impl RunStream<'_> {
+    /// Available only after a successful end-of-stream pull, including the
+    /// last grant check. Inspecting the counts never reopens the reader.
+    #[must_use]
+    pub fn completed_observation(&self) -> Option<CompletedRunObservation> {
+        self.completed.map(|scan| CompletedRunObservation {
+            filter: self.filter,
+            scan,
+        })
+    }
+
     pub fn next_batch(&mut self) -> Result<Option<RetainedBatch>, VisibleReadError> {
         let Some(stream) = &mut self.stream else {
             return self.error.clone().map_or(Ok(None), Err);
@@ -575,6 +598,9 @@ impl RunStream<'_> {
             Ok(batch)
         })();
         if !matches!(&result, Ok(Some(_))) {
+            if result.is_ok() {
+                self.completed = Some(stream.observation());
+            }
             self.stream = None;
             self.permit = None;
             self.error = result.as_ref().err().cloned();
