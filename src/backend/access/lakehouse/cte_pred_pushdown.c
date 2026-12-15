@@ -1229,6 +1229,7 @@ cte_pred_is_bounded_numeric_expr(Query *q, Node *expr, int depth)
 typedef struct CteProducerShape
 {
 	bool		has_multiple_inputs;
+	bool		has_scan_restrictions;
 	bool		has_exists;
 	bool		has_grouping_or_setop;	/* includes windows and DISTINCT */
 	bool		has_lakehouse_fdw;
@@ -1722,6 +1723,9 @@ cte_pred_body_unsafe_walker(Node *node, void *context)
 					if (q->setOperations != NULL || list_length(from) > 1 ||
 						(from != NIL && IsA(linitial(from), JoinExpr)))
 						ctx->producer->has_multiple_inputs = true;
+					if ((q->jointree != NULL && q->jointree->quals != NULL) ||
+						q->havingQual != NULL || q->hasRowSecurity)
+						ctx->producer->has_scan_restrictions = true;
 				}
 				if (!cte_pred_is_nonneg_limit(q->limitCount) ||
 					!cte_pred_is_nonneg_limit(q->limitOffset))
@@ -1775,6 +1779,11 @@ cte_pred_body_unsafe_walker(Node *node, void *context)
 									ctx->producer->has_lakehouse_fdw = true;
 							}
 							rel = table_open(rte->relid, NoLock);
+							constr = RelationGetDescr(rel)->constr;
+							if (!is_consumer && rte->relkind == RELKIND_FOREIGN_TABLE &&
+								(rte->securityQuals != NIL || rel->rd_rel->relispartition ||
+								 (constr != NULL && constr->num_check != 0)))
+								ctx->producer->has_scan_restrictions = true;
 							if (!is_consumer && !ctx->producer->preserve_conversion)
 							{
 								if (rte->relkind == RELKIND_FOREIGN_TABLE)
@@ -1804,7 +1813,6 @@ cte_pred_body_unsafe_walker(Node *node, void *context)
 										 rel->rd_rel->relam != HEAP_TABLE_AM_OID)
 									ctx->producer->preserve_conversion = true;
 							}
-							constr = RelationGetDescr(rel)->constr;
 							has_virt = constr && constr->has_generated_virtual;
 							table_close(rel, NoLock);
 							if (has_virt)
@@ -2345,6 +2353,75 @@ cte_has_nontrivial_work(Query *cq)
 	return false;
 }
 
+/*
+ * The executor can recheck an exactness proof only if the scan survives
+ * planning. An equality to a non-null constant of the same integer type
+ * (or membership in several such constants) cannot refute itself. Leave
+ * conjunctions, computed constants, and other predicates above the fence.
+ */
+static bool
+cte_pred_single_integer_match(Node *qual)
+{
+	Oid			func;
+	List	   *args;
+	Node	   *left;
+	Node	   *right;
+	Oid			type;
+
+	if (IsA(qual, OpExpr))
+	{
+		OpExpr	   *op = (OpExpr *) qual;
+
+		func = op->opfuncid;
+		args = op->args;
+	}
+	else if (IsA(qual, ScalarArrayOpExpr))
+	{
+		ScalarArrayOpExpr *op = (ScalarArrayOpExpr *) qual;
+
+		if (!op->useOr)
+			return false;
+		func = op->opfuncid;
+		args = op->args;
+	}
+	else
+		return false;
+	if (list_length(args) != 2)
+		return false;
+
+	left = linitial(args);
+	right = lsecond(args);
+	if (!IsA(left, Var))
+		return false;
+	type = ((Var *) left)->vartype;
+	if (!((type == INT4OID && func == F_INT4EQ) ||
+		  (type == INT8OID && func == F_INT8EQ)))
+		return false;
+
+	if (IsA(qual, OpExpr))
+		return IsA(right, Const) && !((Const *) right)->constisnull &&
+			((Const *) right)->consttype == type;
+	if (IsA(right, ArrayExpr))
+	{
+		ArrayExpr  *array = (ArrayExpr *) right;
+		ListCell   *lc;
+
+		if (array->multidims || array->elements == NIL ||
+			array->element_typeid != type)
+			return false;
+		foreach(lc, array->elements)
+		{
+			Node	   *element = lfirst(lc);
+
+			if (!IsA(element, Const) || ((Const *) element)->constisnull ||
+				((Const *) element)->consttype != type)
+				return false;
+		}
+		return true;
+	}
+	return false;
+}
+
 bool
 lakehouse_cte_pred_pushdown_apply(Query *parse)
 {
@@ -2559,17 +2636,19 @@ lakehouse_cte_pred_pushdown_apply(Query *parse)
 			Query	   *wrapped;
 
 			/*
-			 * Fence a separate projection.  An OFFSET on cq itself would
+			 * A scan-local proof cannot protect another input. It also cannot
+			 * protect its own scan if the planner eliminates it by combining
+			 * the shared restriction with a producer qual or a constraint.
+			 * Admit one satisfiable match on an otherwise unrestricted input.
+			 *
+			 * Fence a separate projection. An OFFSET on cq itself would
 			 * change the producer shape and disable native manifest COUNT(*).
 			 */
-
-			/*
-			 * An early restriction on one relation can prevent another
-			 * relation from being read. Even a valid scan-local proof cannot
-			 * protect that other relation after a schema change.
-			 */
 			if ((shape.preserve_conversion ||
-				 (shape.has_lakehouse_fdw && (shape.has_multiple_inputs || shape.has_exists))) &&
+				 (shape.has_lakehouse_fdw &&
+				  (shape.has_multiple_inputs || shape.has_exists ||
+				   shape.has_grouping_or_setop || shape.has_scan_restrictions ||
+				   !cte_pred_single_integer_match(combined)))) &&
 				cq->limitOffset == NULL && cq->limitCount == NULL)
 			{
 				producer = cte_pred_wrap_query(cq, cte, NULL);

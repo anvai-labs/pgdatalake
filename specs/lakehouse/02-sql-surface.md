@@ -354,12 +354,16 @@ pushdown, including the q42/q43 SQL fixture.
 **Conversion-exact lakehouse scans (2026-12-14).** Under `dynamic`
 statistics the planning cycle reads each lakehouse foreign table's schema
 while sizing its scan. A producer over a single base relation may use that
-schema to prove conversion exactness. Producers with joins, set operations,
-or an `EXISTS` subquery keep the fence, including the lakehouse q42/q43
-producers. An early restriction can prevent a join or subquery from reading
-another input whose schema changed since planning. When every attribute in
-the single-relation producer has a PostgreSQL type that receives every
-value of its Iceberg field, a pushed
+schema to prove conversion exactness. The base scan must have no producer
+quals, security quals, table CHECK constraints, or partition constraints.
+A producer with joins, set operations, grouping, windows, `DISTINCT`, or
+an `EXISTS` subquery keeps the fence, including the lakehouse q42/q43
+producers. The base filter is one integer equality or membership in a
+nonempty list of non-null constants of the same type. The planner must
+retain the scan so it can recheck the proof after schema evolution. For
+example, combining `id = 1` with a producer's `id = 3` can remove the
+scan before execution. When every attribute in an eligible producer has a
+PostgreSQL type that receives every value of its Iceberg field, a pushed
 restriction prunes nothing that could have failed to convert, so the
 shared filter may advance to the base scan. The proof is per referenced
 attribute: `int` to `integer` or `bigint`, `long` to `bigint`, `float` to

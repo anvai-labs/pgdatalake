@@ -487,6 +487,8 @@ def check_lakehouse_scan_boundary(db):
                 CREATE FOREIGN TABLE casev(id int, v int) SERVER decimal_catalog OPTIONS (table '{db}.casev');
                 CREATE FOREIGN TABLE race(id int, v int) SERVER decimal_catalog OPTIONS (table '{db}.race');
                 CREATE FOREIGN TABLE race_fit(id int, v int) SERVER decimal_catalog OPTIONS (table '{db}.race_fit');
+                CREATE FOREIGN TABLE race_checked(id int CHECK (id >= 0), v int)
+                    SERVER decimal_catalog OPTIONS (table '{db}.race');
             """)
             for tbl, cols, out_col, label, want in (("dup", "id, v", "v", "twice-named attribute", "1|2"),
                                                     ("punct", 'id, "i;d"', '"i;d"', "separator in attribute name", "1|2")):
@@ -575,9 +577,28 @@ def check_lakehouse_scan_boundary(db):
                                         f" PREPARE pb AS {body_query};"
                                         " EXECUTE pr; EXECUTE pf; EXECUTE pb;") == ["1", "1", "1"], "promotion: plan under schema 0"
                 body_plan = "\n".join(sess.run(prepared + "EXPLAIN (COSTS OFF) EXECUTE pb;"))
-                assert "Subquery Scan on lh_cte_f" not in body_plan and "(id < 3)" in body_plan and \
-                    "id = ANY ('{1,2}'::integer[])" in body_plan, (
-                    "promotion: the cached plan must push the producer's own and the shared restriction", body_plan)
+                assert "Subquery Scan on lh_cte_f" in body_plan and "(id < 3)" in body_plan and \
+                    "lh_cte_f.id = ANY ('{1,2}'::integer[])" in body_plan, body_plan
+
+                # An execution-time proof is useless if plan-time deductions
+                # remove the scan. Exercise an own restriction, a CHECK and
+                # multiple shared predicates on aliases of the same key.
+                eliminated = {
+                    "own_conflict": body_query.replace("id < 3", "id = 3").replace("b.id=2", "b.id=1"),
+                    "check_conflict": race_query.replace("FROM race)", "FROM race_checked)")
+                    .replace("a.id=1 AND b.id=2", "a.id=-1 AND b.id=-1"),
+                    "alias_conflict": (
+                        "WITH c AS (SELECT id, id AS alias, v FROM (SELECT id, v FROM race) s)"
+                        " SELECT count(*) FROM c a, c b WHERE a.id = 1 AND b.id = 1"
+                        " AND a.alias = 2 AND b.alias = 2;"
+                    ),
+                }
+                for label, stmt in eliminated.items():
+                    assert sess.run(prepared + " SET constraint_exclusion=on;"
+                                    f" PREPARE {label} AS {stmt} EXECUTE {label};") == ["0"]
+                    retained = "\n".join(sess.run(f"EXPLAIN (COSTS OFF) EXECUTE {label};"))
+                    assert "Foreign Scan on race" in retained and "One-Time Filter: false" not in retained, retained
+                    assert sess.run("RESET constraint_exclusion;") == []
                 before = "\n".join(sess.run(prepared + "EXPLAIN (ANALYZE, COSTS OFF) EXECUTE pf;"))
                 assert "Lakehouse exact-scan schema changed" not in before, before
                 plan = "\n".join(sess.run(prepared + "EXPLAIN (COSTS OFF) EXECUTE pr;"))
@@ -598,7 +619,7 @@ def check_lakehouse_scan_boundary(db):
                     "promotion with a producer restriction: the stale plan must answer like the fresh statement")
                 assert not [e for e in sess.err if "ERROR" in e], sess.err
                 changed = "\n".join(sess.run(prepared + "EXPLAIN (ANALYZE, COSTS OFF) EXECUTE pb;"))
-                assert "Lakehouse exact-scan schema changed: true" in changed, changed
+                assert "Iceberg row groups pruned: 2" in changed, changed
                 custom.err.clear()
                 assert custom.run("EXECUTE cd;") == ["4"], (
                     "promotion, force_custom_plan, with a producer restriction: must answer like the fresh statement")
@@ -609,6 +630,12 @@ def check_lakehouse_scan_boundary(db):
                     f"promotion, force_custom_plan: expected the promoted value's conversion error: {custom_err!r}", custom_err)
                 after = "\n".join(sess.run(prepared + "EXPLAIN (ANALYZE, COSTS OFF) EXECUTE pf;"))
                 assert "Lakehouse exact-scan schema changed: true" in after, after
+                for label, stmt in eliminated.items():
+                    sess.err.clear()
+                    assert sess.run(f"EXECUTE {label};") == [], label
+                    assert "ERROR:  22003:" in "\n".join(sess.err), (label, sess.err)
+                    fresh = psql_run(db, prepared + " SET constraint_exclusion=on;" + stmt)
+                    assert fresh.returncode and "ERROR:  22003:" in fresh.stderr, (label, fresh.stderr)
                 for label, (q, settings) in join_queries.items():
                     sess.err.clear()
                     assert sess.run(f"EXECUTE {label};") == [], label
