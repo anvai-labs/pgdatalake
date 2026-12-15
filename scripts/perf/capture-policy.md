@@ -180,13 +180,16 @@ REVOKE SET ON PARAMETER lakehouse.scan_stats_sample_rate, lakehouse.telemetry FR
   qualify. Sampling is per executor. A rate of 0.01 gives no guarantee that
   a particular query will appear.
 - **Meaning.** Counts describe planned files after pruning. Deletes,
-  limits and rescans can change visible rows. Summed value counts bound
-  distinct values. Keep these observations separate from full-snapshot
+  limits and rescans can change visible rows. Use `value_count_upper` as
+  an upper bound on distinct values in those files only when
+  `metrics_covered` is true. Otherwise even zero can mean missing data.
+  Keep these observations separate from full-snapshot
   planner statistics. Disabling capture leaves planning and pruning enabled.
 - **Completeness.** A transaction buffers up to 1,000 scan rows and 1,000
   field rows. A scan that exceeds either remaining budget is skipped in
-  full. DEBUG1 reports capacity drops at pre-commit. Old installations
-  with just the table collector can record only the table row.
+  full. DEBUG1 reports capacity drops at pre-commit. Only extension 1.23
+  supports table-only samples. A missing column destination on later
+  versions can cause sample loss.
 - **Transaction behavior.** Commit or rollback restores SET LOCAL values.
   A top-level rollback discards buffered samples. Completed observations
   survive rollback to a savepoint. Disabling a collector at commit discards

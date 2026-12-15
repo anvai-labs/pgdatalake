@@ -107,3 +107,34 @@ BEGIN
     END LOOP;
 END
 $test$;
+-- Literal identity belongs to a single CTE output. Repeated text values
+-- count once, and bigint values differing in the high bits stay distinct.
+DO $test$
+DECLARE
+    stmt text;
+    plan jsonb;
+    estimates int[];
+BEGIN
+    PERFORM set_config('lakehouse.cte_pivot', 'off', true);
+    PERFORM set_config('lakehouse.cte_stats_hook', 'on', true);
+    FOREACH stmt IN ARRAY ARRAY[
+        $q$WITH a AS MATERIALIZED (SELECT i%2 k FROM generate_series(1,1000)i),
+                b AS MATERIALIZED (SELECT i%2 k FROM generate_series(1,1000)i)
+           SELECT aa.k FROM a aa,a ab,b ba,b bb
+           WHERE aa.k=0 AND ab.k=1 AND ba.k=0 AND bb.k=1$q$,
+        $q$WITH a AS MATERIALIZED (SELECT (i%2)::text k FROM generate_series(1,1000)i)
+           SELECT aa.k FROM a aa,a ab,a ac,a ad
+           WHERE aa.k='0' AND ab.k='1' AND ac.k='0' AND ad.k='1'$q$,
+        $q$WITH a AS MATERIALIZED (SELECT (1+i%2)*4294967296 k FROM generate_series(1,1000)i)
+           SELECT aa.k FROM a aa,a ab,a ac,a ad
+           WHERE aa.k=4294967296 AND ab.k=8589934592 AND ac.k=4294967296 AND ad.k=8589934592$q$
+    ] LOOP
+        EXECUTE format('EXPLAIN (FORMAT JSON) SELECT count(*) FROM (%s) s',stmt) INTO plan;
+        SELECT array_agg((n->>'Plan Rows')::int ORDER BY n->>'Alias') INTO estimates
+        FROM jsonb_path_query(plan, 'strict $.** ? (@."Node Type" == "CTE Scan")', '{}', true) n;
+        IF estimates IS DISTINCT FROM ARRAY[500,500,500,500] THEN
+            RAISE EXCEPTION 'unexpected estimates % for %',estimates,stmt;
+        END IF;
+    END LOOP;
+END
+$test$;

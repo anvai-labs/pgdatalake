@@ -108,7 +108,7 @@ def check_controls(sql, scan, counts):
 def check(sql, endpoint, vector):
     extra = "".join(f", {field['name']} bigint" for field in vector['schema'][2:])
     sql(f"""
-        CREATE EXTENSION lakehouse;
+        CREATE EXTENSION lakehouse {"VERSION '1.23'" if extra else ""};
         CREATE SERVER enrolled FOREIGN DATA WRAPPER lakehouse_fdw OPTIONS (
             endpoint '{endpoint}', catalog_prefix 'site', warehouse 'smoke', s3_endpoint '{endpoint}',
             s3_region 'us-east-1', storage_root '{admission.root}',
@@ -129,6 +129,13 @@ def check(sql, endpoint, vector):
               "(SELECT count(*) FROM lakehouse.column_stats)")
     if extra:
         setup += "SET lakehouse.scan_stats_sample_rate=1; "
+        # Only 1.23 supports table-only samples. Upgrading before commit
+        # must discard a pending table-only batch.
+        table_count = "SELECT count(*) FROM lakehouse.table_stats;"
+        assert sql(setup + scan + table_count).splitlines() == ["92", "1"]
+        assert sql(setup + "BEGIN;" + scan + "ALTER EXTENSION lakehouse UPDATE; COMMIT;" +
+                   counts).splitlines() == ["92", "1|0"]
+        sql("TRUNCATE lakehouse.table_stats")
         # A 167-field set would exceed capacity on the sixth scan. Keep five
         # complete sets (835 fields), then start fresh in the same session.
         result = sql(setup + "BEGIN; " + scan * 6 + "COMMIT; " + counts + ";" + scan + counts)
@@ -145,6 +152,12 @@ def check(sql, endpoint, vector):
     assert sql(setup + "BEGIN; " + scan + "ROLLBACK;") == "92"
     assert sql(setup + "BEGIN; " + scan + "SET LOCAL lakehouse.scan_stats_sample_rate=0; COMMIT;") == "92"
     assert sql(counts) == "0|0"
+    parallel = (setup + "SET max_parallel_workers_per_gather=2; SET min_parallel_table_scan_size=0; "
+                "SET parallel_setup_cost=0; SET parallel_tuple_cost=0; SET lakehouse.stats_source=recorded; ")
+    for suffix in ("", " LIMIT 0"):
+        plan = sql(parallel + "EXPLAIN (ANALYZE, COSTS OFF) SELECT sum(score) FROM events" + suffix)
+        assert "Parallel Foreign Scan" in plan, plan
+        assert sql(counts) == "0|0"
     assert sql(scan, user="observer") == "92"
     assert sql(counts) == "1|2"
     assert sql("SELECT field_name, field_id FROM lakehouse.column_stats ORDER BY field_id") == (
@@ -199,6 +212,15 @@ def check(sql, endpoint, vector):
         assert sql(counts) == expected
     assert sql(setup + "BEGIN; SAVEPOINT s; " + scan + "ROLLBACK TO s; COMMIT;") == "92"
     assert sql(counts) == "4|10"
+    # A missing field destination on current installations must not turn
+    # the whole transaction into a legacy table-only capture.
+    result = sql(setup + "BEGIN; SAVEPOINT s; ALTER TABLE lakehouse.column_stats "
+                 "RENAME TO hidden; " + scan + "ROLLBACK TO s; " + scan + "COMMIT;" + counts)
+    assert result.splitlines() == ["92", "92", "5|12"], result
+    # Missing file metrics can yield zero even for nonempty columns.
+    assert sql(setup + "SELECT count(DISTINCT score) FROM events;") == "4"
+    assert sql("SELECT DISTINCT value_count_upper,metrics_covered,datatype_class,tier "
+               "FROM lakehouse.column_stats WHERE field_name='score'") == "0|f|metrics-incomplete|T4"
     print("scan statistics policy, batching, rollback, cancellation and retention passed")
 
 

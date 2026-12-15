@@ -14,6 +14,8 @@ typedef struct CteColNdv
 	char	   *ctename;
 	char	   *colname;
 	AttrNumber	attnum;
+	List	   *literals;		/* borrowed Const nodes, only during
+								 * collection */
 	int			ndv;			/* distinct equality literals observed (>= 2) */
 	bool		is_join_key;	/* true if self-joined across CTE refs (=) */
 } CteColNdv;

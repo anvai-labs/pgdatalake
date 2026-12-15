@@ -362,8 +362,11 @@ file record counts. The table row includes source identity, snapshot,
 counts of files, pruned files and tasks, planned rows and bytes, and a
 delete flag. Each schema field gets a row with the same capture timestamp
 on installations with `column_stats` (1.24 onward). A timestamp is useful
-for correlation but carries no uniqueness guarantee. Summed value counts
-bound distinct values. They cannot prove uniqueness or global NDV.
+for correlation but carries no uniqueness guarantee. Only when every
+planned file reports the field's value count (`metrics_covered` true)
+does `value_count_upper` bound distinct values in that subset. Treat
+incomplete sums, including zero, as unknown. They cannot prove uniqueness
+or global NDV.
 
 - `lakehouse.scan_stats_sample_rate` is a superuser-controlled probability
   in [0, 1], default 0. Set 1 for full capture. Decide once per eligible scan
@@ -380,7 +383,10 @@ bound distinct values. They cannot prove uniqueness or global NDV.
   Observations describe work already performed, so they survive rollback
   to a savepoint. Top-level abort and PREPARE discard the sample.
 - At pre-commit, check the original relation identities, extension
-  membership and common owner. Skip a batch on a conflicting relation
+  membership and common owner. Allow table-only capture only on extension
+  1.23 at both collection and pre-commit. On later versions skip a scan
+  if the column destination is missing when starting a batch. Recheck
+  on the next eligible scan. Skip a batch on a conflicting relation
   lock. Bind typed arrays for one INSERT per destination under a restricted
   search path in one internal subtransaction. A failed INSERT discards both
   writes and warns. Cancellation propagates. Statistics still generate
@@ -532,7 +538,10 @@ preserves cardinality, including zero. A second count still sees one row.
 
 Each aggregate wrapper preserves a planner level and has no sibling
 input. Match fork discriminator hints by defining level, CTE name,
-column name and ordinal. Resolve the defining level by subtracting
+column name and ordinal. Deduplicate typed literal representations within
+each such output using PostgreSQL node equality. This preserves high bits
+and compares pass-by-reference values by content. It estimates distinct
+literals without invoking SQL equality operators. Resolve the defining level by subtracting
 `ctelevelsup` from the consumer's planner level. A nested CTE can reuse
 both names without inheriting the outer hints. Keep pivot and statistics
 switches independent, preserve role and aggregate dependencies on the

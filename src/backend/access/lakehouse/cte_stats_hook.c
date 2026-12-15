@@ -703,7 +703,6 @@ typedef struct CteNdvWalkContext
 	Index		level;
 	Query	   *parse;
 	List	   *entries;
-	List	   *seen_keys;		/* int64 identity keys, per-walk dedupe */
 } CteNdvWalkContext;
 
 static CteColNdv *
@@ -832,39 +831,14 @@ cte_qual_walker(Node *node, void *context)
 							CteColNdv  *entry =
 								cte_find_or_add_entry(ctx, rte->ctename,
 													  col, var->varattno);
-							ListCell   *lc;
 
 							/*
-							 * dedupe literals: for by-value datums
-							 * (int/float/date) the datum holds the value, so
-							 * the 8-byte key is a true identity test; for
-							 * pointer datums each occurrence counts — that
-							 * can only OVER-estimate ndv, which
-							 * over-estimates rows and pushes joins toward
-							 * hashing (safe direction)
+							 * Compare full typed Const nodes within this
+							 * output only. equal() ignores source location
+							 * and compares pass-by-reference values by
+							 * contents without calling SQL operators.
 							 */
-							{
-								int64		key = ((int64) cst->consttype << 32) ^
-									((int64) (uintptr_t) cst->constvalue &
-									 0xFFFFFFFF);
-								bool		found = false;
-
-								foreach(lc, ctx->seen_keys)
-								{
-									if ((int64) (uintptr_t) lfirst(lc) == key)
-									{
-										found = true;
-										break;
-									}
-								}
-								if (!found)
-								{
-									ctx->seen_keys =
-										lappend(ctx->seen_keys,
-												(void *) (uintptr_t) key);
-									entry->ndv++;
-								}
-							}
+							entry->literals = list_append_unique(entry->literals, cst);
 						}
 					}
 				}
@@ -885,7 +859,6 @@ collect_cte_ndv_entries(Query *parse, Index level)
 	ctx.level = level;
 	ctx.parse = parse;
 	ctx.entries = NIL;
-	ctx.seen_keys = NIL;
 
 	/*
 	 * Walk the top-level jointree (both FROM JoinExpr->quals and WHERE quals)
@@ -903,6 +876,9 @@ collect_cte_ndv_entries(Query *parse, Index level)
 	{
 		CteColNdv  *e = (CteColNdv *) lfirst(lc);
 
+		e->ndv = list_length(e->literals);
+		list_free(e->literals);
+		e->literals = NIL;
 		if (e->ndv >= 2 || e->is_join_key)
 			kept = lappend(kept, e);
 	}

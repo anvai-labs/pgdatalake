@@ -1071,6 +1071,7 @@ lakehouse_EndForeignScan(ForeignScanState *node)
 	 * origin requests). The stock FDW has no internal stats tables.
 	 */
 	if (state->session != NULL && !state->parallel && !state->count_exec &&
+		!node->ss.ps.plan->parallel_aware &&
 		node->ss.ss_currentRelation != NULL &&
 		(node->ss.ps.state->es_top_eflags & EXEC_FLAG_EXPLAIN_ONLY) == 0)
 		lakehouse_scan_stats_record(node->ss.ss_currentRelation, state->session,
