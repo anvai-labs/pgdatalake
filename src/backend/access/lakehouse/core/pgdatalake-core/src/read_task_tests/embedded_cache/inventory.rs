@@ -24,6 +24,7 @@ struct Fixture {
     required: Option<crate::published_reader::run::S3DataValidatorLimits>,
     validators: Option<crate::published_reader::run::S3DataValidators>,
     ranges: Option<ReaderCache>,
+    admission: Option<crate::published_reader::ReaderAdmission>,
 }
 
 impl Fixture {
@@ -52,6 +53,7 @@ impl Fixture {
             required: None,
             validators: None,
             ranges: None,
+            admission: None,
         }
     }
     fn read(&self) -> Result<(Vec<i64>, Vec<Served>), VisibleReadError> {
@@ -83,9 +85,28 @@ impl Fixture {
     }
     fn open_and_count(
         &self,
-        mut grant: impl FnMut() -> Result<RunAccess, VisibleReadError>,
+        grant: impl FnMut() -> Result<RunAccess, VisibleReadError>,
     ) -> Result<(Vec<i64>, crate::storage::S3RequestMetrics), VisibleReadError> {
         let meter = S3RequestMeter::default();
+        let mut values = Vec::new();
+        self.with_stream(self.key, &self.token, &meter, grant, |stream| {
+            while let Some(batch) = stream.next_batch()? {
+                values.extend(long_column(batch.record_batch(), 0).into_iter().flatten());
+            }
+            Ok(())
+        })?;
+        Ok((values, meter.snapshot()))
+    }
+    fn with_stream(
+        &self,
+        key: &str,
+        token: &ReadCancellation,
+        meter: &S3RequestMeter,
+        mut grant: impl FnMut() -> Result<RunAccess, VisibleReadError>,
+        consume: impl FnOnce(
+            &mut crate::published_reader::run::RunStream<'_>,
+        ) -> Result<(), VisibleReadError>,
+    ) -> Result<(), VisibleReadError> {
         let current = RunEnrollment {
             authority: self.authority,
             ..enrollment(self.generation)
@@ -105,7 +126,7 @@ impl Fixture {
         let mut options = RunReadLimits {
             max_outstanding_batches: 1,
             max_retained_bytes: BYTE_BUDGET,
-            cancellation: self.token.clone(),
+            cancellation: token.clone(),
         }
         .with_integer_pruning(self.hints.clone())
         .with_inventory_cache(&self.cache);
@@ -115,11 +136,14 @@ impl Fixture {
         if let Some(validators) = &self.validators {
             options = options.with_data_validators(validators.clone());
         }
+        if let Some(pool) = &self.admission {
+            options = options.with_admission(pool);
+        }
         if let Some(owner) = &self.ranges {
             options = options.with_reader_cache(owner);
         }
         let mut credentials = fixture_credentials();
-        credentials.access_key_id = self.key.into();
+        credentials.access_key_id = key.into();
         let direct = S3PublishedTable::new(ROOT.into(), &self.origin.endpoint, "us-east-1".into())
             .unwrap()
             .with_catalog_identity(&self.route)
@@ -156,11 +180,7 @@ impl Fixture {
                 Ok(format!("{ROOT}/metadata.json"))
             })?
         };
-        let mut values = Vec::new();
-        while let Some(batch) = stream.next_batch()? {
-            values.extend(long_column(batch.record_batch(), 0).into_iter().flatten());
-        }
-        Ok((values, meter.snapshot()))
+        consume(&mut stream)
     }
     fn check(&self, warm: bool) {
         let (values, calls) = self.read().unwrap();
