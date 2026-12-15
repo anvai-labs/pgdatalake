@@ -1,0 +1,41 @@
+name: Lakehouse integration environment
+description: Install build tools, provision isolated stores and calibrate local scan capacity
+runs:
+  using: composite
+  steps:
+    - name: Install system dependencies
+      shell: bash
+      run: |
+        sudo apt-get update
+        sudo apt-get install -y --no-install-recommends \
+          bison flex libreadline-dev zlib1g-dev libxml2-dev \
+          libicu-dev libssl-dev libzstd-dev liblz4-dev libnuma-dev \
+          pkg-config python3-pip ccache
+
+    - name: Install Meson, Ninja and the physical Iceberg fixture libraries
+      shell: bash
+      run: pip3 install --user meson ninja pyarrow==20.0.0 avro-python3==1.10.2 duckdb==1.4.4 psycopg2-binary==2.9.9
+      # keep versions conservative; meson >= 0.57.2 required by meson.build
+
+    - name: Install pinned Rust toolchain + cbindgen
+      shell: bash
+      run: |
+        rustup toolchain install "$RUST_PIN" --profile default \
+          -c clippy,rustfmt
+        cargo install cbindgen
+      env:
+        RUSTUP_TOOLCHAIN: stable
+
+    - name: Bring up docker fixtures (SeaweedFS S3, Lakekeeper, Azurite, fake-gcs)
+      shell: bash
+      run: make lakehouse-up
+
+    - name: Calibrate scan tests on this runner
+      shell: bash
+      run: |
+        rustc -o "$RUNNER_TEMP/scan-vcpus" - <<'RS'
+        fn main() {
+            println!("LAKEHOUSE_TEST_VCPUS={}", std::thread::available_parallelism().unwrap());
+        }
+        RS
+        "$RUNNER_TEMP/scan-vcpus" >> "$GITHUB_ENV"

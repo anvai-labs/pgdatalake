@@ -29,21 +29,39 @@ fixture* swapped. Revisit if Iceberg workloads hit SeaweedFS-specific gaps
 
 The `docs-sentinel` job runs `python3 src/test/lakehouse/test_contract_vectors.py -v` on pushes and PRs, including specification-only changes. It checks the internal consistency of the versioned examples. Provider, SQL and live-catalog tests exercise their implementation at the corresponding milestone.
 
-**Pipeline map (2026-12-13)**
+**Pipeline map (2026-12-14)**
 
 ```text
 push to any branch  -> contract-smoke (source list, sync tests and contract vectors)
-PR to either tier   -> sentinel + changes -> affected Rust and native jobs
-manual datalake-ci  -> both jobs
+PR to either tier   -> sentinel
+                    -> changes -> rust-checks
+                               -> fork-tests  --+
+                               -> stock-tests --+-> build-and-test
+manual datalake-ci  -> all three test jobs and their required checks
 daily on main       -> read-only PostgreSQL drift and conflict report
 ```
 
-A PR that changes the PostgreSQL baseline or CI policy runs both jobs,
+A PR that changes the PostgreSQL baseline or CI policy runs all three test jobs,
 even for an upstream change outside src/. Require the classifier, Rust,
 build and sentinel checks on both tiers. Skipping an unaffected job is
 expected. A failed classifier blocks the PR. On a new base rerun the
 PR checks. Use manual dispatch for the full suite before opening a PR
 when necessary. The scheduled drift report never advances the baseline.
+
+**Parallel qualification (2026-12-14).** One decision selects both integration
+jobs whenever Rust, native, fixture, live probe or CI inputs change. The
+fork runs Meson, regression and managed publication tests. Stock builds
+PG19, PGXS, the embedded wheel and its own Reader examples. Both runners
+start independent stores, Lakekeeper and Trino, and calibrate scan capacity
+locally. This trades a second setup and Rust compilation for overlap and
+keeps the stock package independent of the fork installation.
+
+Keep the four required check names. Only a successful classifier identifying
+an unaffected PR may skip integration. On a selected run, the required
+`build-and-test` checks both terminal results even after a dependency fails.
+A skipped, cancelled or failed lane cannot pass. Rust remains separately
+required. Keep stock artifact names stable for downstream consumers.
+Compare elapsed time and summed runner time separately on full runs.
 
 | Tier | Trigger | Contents | Blocking? |
 |---|---|---|---|
@@ -339,6 +357,11 @@ staging >5% of pipeline, or the columnar-batch staging refactor
 stays `#[ignore]`d for explicit re-runs.
 
 ## Superseded
+
+2026-12-14 · §1a previously ran stock and embedded qualification after the
+fork in one build-and-test job. The stock tests need their own examples and
+fixture services but have no dependency on fork test outcomes. Running them
+independently removes the wait and exposes failures in either suite.
 
 2026-12-13 · §1a formerly required heavy path-filtered jobs on every
 branch push as well as PRs. A feature push could compare against main
