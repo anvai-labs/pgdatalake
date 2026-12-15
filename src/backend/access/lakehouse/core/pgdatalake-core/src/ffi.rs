@@ -3357,33 +3357,135 @@ pub unsafe extern "C" fn pg_datalake_instance_configure(session: *mut ScanSessio
     }
 }
 
-/// Start the cache owner in a PostgreSQL background process.
+/// Start the cache owner in a PostgreSQL background process. Its cold
+/// ranges live on the directories of the setting, under the owner's rule.
 ///
 /// # Safety
-/// The host supplies an unused socket name in a private server directory.
+/// The host supplies an unused socket name in a private server directory, the
+/// directory setting it owns, the cluster's system identifier and its data
+/// directory, all NUL-terminated.
 #[no_mangle]
 pub unsafe extern "C" fn pg_datalake_instance_start(
     path: *const c_char,
     memory_kb: i32,
-    disk_kb: i32,
+    dirs: *const c_char,
+    system_id: u64,
+    data_dir: *const c_char,
 ) -> bool {
     #[cfg(target_os = "linux")]
     {
-        if path.is_null() || memory_kb <= 0 || disk_kb < 0 {
+        if path.is_null() || dirs.is_null() || data_dir.is_null() || memory_kb <= 0 {
             return false;
         }
-        let name = unsafe { borrow_string(path) };
-        crate::reuse::ranges::instance::local::start(
-            &name,
-            memory_kb as u64 * 1024,
-            disk_kb as u64 * 1024,
-        )
-        .is_ok()
+        let (name, dirs, data_dir) = unsafe {
+            (
+                borrow_string(path),
+                borrow_string(dirs),
+                borrow_string(data_dir),
+            )
+        };
+        let Ok(config) = instance_directories(&dirs, system_id, &data_dir) else {
+            return false;
+        };
+        crate::reuse::ranges::instance::local::start(&name, memory_kb as u64 * 1024, &config)
+            .is_ok()
     }
     #[cfg(not(target_os = "linux"))]
     {
-        let _ = (path, memory_kb, disk_kb);
+        let _ = (path, memory_kb, dirs, system_id, data_dir);
         false
+    }
+}
+
+/// Read the directory setting for the owner. A directory may not sit inside
+/// the data directory.
+fn instance_directories(
+    spec: &str,
+    system_id: u64,
+    data_dir: &str,
+) -> Result<crate::reuse::ranges::segments::Config, String> {
+    crate::reuse::ranges::segments::parse(spec, system_id, std::path::Path::new(data_dir))
+}
+
+/// The GUC's check hook: is the directory setting readable? On failure the
+/// reason is copied into `err`.
+///
+/// # Safety
+/// `spec` and `data_dir` are NUL-terminated; `err` has `len` writable bytes or is null.
+#[no_mangle]
+pub unsafe extern "C" fn pg_datalake_instance_dirs_valid(
+    spec: *const c_char,
+    data_dir: *const c_char,
+    err: *mut c_char,
+    len: usize,
+) -> bool {
+    let spec = unsafe { borrow_string(spec) };
+    let data_dir = unsafe { borrow_string(data_dir) };
+    match instance_directories(&spec, 0, &data_dir) {
+        Ok(_) => true,
+        Err(text) => {
+            unsafe { set_err(err, len, &text) };
+            false
+        }
+    }
+}
+
+/// Apply a changed directory list in the owner. A no-op in a process that
+/// owns no server, and when the new list does not read.
+///
+/// # Safety
+/// Same strings as the start call.
+#[no_mangle]
+pub unsafe extern "C" fn pg_datalake_instance_reconfigure(
+    dirs: *const c_char,
+    system_id: u64,
+    data_dir: *const c_char,
+) {
+    #[cfg(target_os = "linux")]
+    {
+        let dirs = unsafe { borrow_string(dirs) };
+        let data_dir = unsafe { borrow_string(data_dir) };
+        if let Ok(config) = instance_directories(&dirs, system_id, &data_dir) {
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                crate::reuse::ranges::instance::local::reconfigure(&config);
+            }));
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (dirs, system_id, data_dir);
+    }
+}
+
+/// Once a second: mounts that left or returned, the free-space floor, and
+/// the unlinks a removed mount queued.
+#[no_mangle]
+pub extern "C" fn pg_datalake_instance_maintain() {
+    #[cfg(target_os = "linux")]
+    {
+        let _ = std::panic::catch_unwind(crate::reuse::ranges::instance::local::maintain);
+    }
+}
+
+/// Take the next queued warning into `out`, NUL-terminated within `cap` bytes.
+/// Returns its length, or 0 when none is pending or `cap` is too small for one.
+///
+/// # Safety
+/// `out` has `cap` writable bytes or is null.
+#[no_mangle]
+pub unsafe extern "C" fn pg_datalake_instance_warning(out: *mut c_char, cap: usize) -> usize {
+    #[cfg(target_os = "linux")]
+    {
+        let Some(warning) = crate::reuse::ranges::instance::local::take_warning() else {
+            return 0;
+        };
+        unsafe { set_err(out, cap, &warning) };
+        warning.len().min(cap.saturating_sub(1))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (out, cap);
+        0
     }
 }
 

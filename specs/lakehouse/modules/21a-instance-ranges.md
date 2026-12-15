@@ -100,13 +100,11 @@ The instance implementation starts one Linux PostgreSQL background worker
 on first eligible execution. A named DSM segment coordinates election
 and advertises the socket under the private server directory. A random
 socket name and generation separate owners. The serving process alone
-opens the anonymous disk file, publishes completed ranges, promotes
-verified disk hits, evicts by least recently used file and rotates the
-append-only cold file when full. Hot accounting includes the existing
-1 KiB charge per file and extent. Cold metadata has an independent
-32,768 extent ceiling. Disk promotion retains the old copy until rotation.
-Use a protected temporary volume. Payload space, allocator overhead,
-cold metadata, active reads and IPC buffers are distinct costs.
+publishes completed ranges, promotes verified disk hits and evicts by
+least recently used file. Hot accounting includes the existing 1 KiB
+charge per file and extent. Its cold ranges live on the mounts below.
+Payload space, allocator overhead, cold metadata, active reads and IPC
+buffers are distinct costs.
 
 A disconnected client loses its pending request. The socket uses a
 nonblocking connect, 200 ms read/write timeouts, a 512-byte metadata cap
@@ -114,9 +112,104 @@ and an 8 MiB body cap. A miss leaves the provider precondition intact.
 The owner never performs provider IO. A failed launch, unavailable slot or
 zero instance memory leaves reads uncached at the shared tier. A session
 cannot resize or purge another session's retained data. A later execution
-can elect a replacement. No durability across owner exit. Only cache
-transport failures can fall back. A denied, short, changed or otherwise
+can elect a replacement. Cold ranges survive owner exit within one
+cluster. Only cache transport failures can fall back. A denied, short, changed or otherwise
 invalid provider response still follows the reader error contract.
+
+## Disk tier on mounts · 2026-12-15
+
+The owner's cold ranges move from one anonymous file with a byte budget to
+configured directories. The rules are the owner's (2026-12-15).
+
+* **Default.** With `lakehouse.instance_cache_dirs` empty, one mount at
+  `$TMPDIR/lakehouse-cache` (`/tmp` without `TMPDIR`). Its limit is a
+  ceiling: a tenth of a mount under 4 GiB, otherwise the larger of 4 GiB
+  and a tenth, never above 32 GiB. A 20–40 GiB root gets 4 GiB, a 100 GiB
+  root 10 GiB and a 1 TiB root 32 GiB.
+* **More mounts.** Entries `dir[:limit]` separated by commas. A limit is a
+  size with a binary unit or a percentage of the mount; an entry without
+  one takes the whole volume. `none` disables the tier while shared memory
+  caching stays on. A relative path, a duplicate, a third field and a
+  directory inside the data directory (symbolic links in its ancestors
+  followed) are rejected by the setting's check hook, which reads the same
+  grammar as the owner; the unconfigured default is held to the same rule. The setting is
+  superuser-set when the module is preloaded and applies in the worker on
+  reload: `ALTER SYSTEM` and `pg_reload_conf()` add or remove a volume
+  without a restart. Without a preload it is fixed at load, like the
+  resident budget.
+* **Placement.** New spans go to the object's own mount when it has room,
+  otherwise to the healthy mount with the largest free share of its limit,
+  ties in round-robin order. A span never splits across mounts, so removing
+  a volume loses only the segments it held. A removed entry drops its
+  entries at once; the worker unlinks its files by exact name in batches of
+  1,000 and then removes the cluster subdirectory, unless files that are not
+  ours keep it, in which case it keeps its marker so the directory can be
+  listed again. `none` purges everything.
+* **Ceilings and the floor.** `used + incoming` may not pass a mount's
+  limit, counting the header a new segment file carries; a charge that
+  alone passes the limit is refused before anything is evicted, and
+  otherwise the least recently used segment on that mount goes first,
+  never a segment of the object being written. The cache never takes the
+  last 1 GiB of a mount: a write that would cross the floor is refused,
+  the mount reports "no room" and caching pauses there until space
+  returns. When another consumer takes the space, the worker evicts least
+  recently used segments on that mount until the floor is back (checked on
+  every write and once a second). A refused write is a warning, never an
+  error to the read: the range is simply not cached.
+* **Files.** One segment per object and mount, `lh-<id>-<n>.seg` under
+  `<dir>/<system identifier>/`, chained to the next `<n>` every 256 spans.
+  A 256-byte preamble holds the id, length and validator; a slot table
+  follows, and each span's slot is written after its payload. There is no
+  fsync: a torn payload tail is cut at the next start, the last slot of
+  each file is verified against its payload there, and every span is
+  verified by its SHA-256 when read. A hash mismatch or a missing file
+  drops and unlinks that object only; another read error pauses the mount
+  until it returns. A new segment chains past the object's highest chain,
+  whatever order a rebuild listed its files in. The resident index holds
+  at most 262,144 spans, the least recently used segment going first.
+* **Ownership.** The cluster subdirectory belongs to the cache through its
+  `.owner` marker. A non-empty directory without the marker, a marker from
+  another cluster, a symbolic link, a directory owned by another user than
+  the data directory, or a base inside the data directory is refused with a
+  log line and nothing in it is touched. Directories are created mode 0700
+  and files 0600. Two clusters on one host never share files, through
+  their system identifiers; a physical standby shares its primary's
+  identifier, so a standby on the same host sets its own
+  `lakehouse.instance_cache_dirs`.
+* **Start and recovery.** On start the worker indexes every segment of each
+  mount, oldest modification first, and cuts a torn tail; warm data
+  therefore survives a restart or a replacement owner within one cluster.
+  A mount that returns from a pause keeps nothing of its stale index: its
+  files are indexed again and replace it. Each mount's filesystem id is
+  recorded: a changed or unavailable filesystem drops its entries at once
+  and backs off (30 s, doubling to 10 min) until the original id returns
+  and the files are indexed again. A memory-backed directory (tmpfs) is
+  disabled with a log line naming the setting; under systemd's
+  `PrivateTmp`, or wherever `/tmp` is memory-backed, the unconfigured
+  default therefore stays off until a disk directory is configured. A
+  deleted directory is recreated empty when a write next reaches it after
+  its backoff.
+* **Warnings.** Rust queues short messages, rate limited per mount and
+  kind; the worker drains them to the server log as
+  `lakehouse instance cache:` lines. One line per mount at adoption states
+  path, limit and origin.
+* **Unchanged.** The private per-backend policy keeps its anonymous spool
+  and `disk_cache_max_bytes`, including the 32,768-span ceiling. The shared
+  tier still requires `disk_cache_max_bytes > 0` and
+  `cross_execution_cache > 0`: zero on either selects private memory only
+  for that backend.
+
+The `--mounts` control of
+[`instance_cache_probe.py`](../../../scripts/perf/instance_cache_probe.py)
+checks each transition on a preloaded fork; see the
+[receipt](fixtures/instance-cache/README.md#configured-mounts--2026-12-15).
+Rust tests cover the rule, the grammar, placement, eviction, the floor,
+recovery, ownership, a changed filesystem and removal
+(`cargo test --locked -p pgdatalake-core --lib reuse::ranges::segments`).
+
+Deferred: a background writer with a per-mount write rate (a slow volume
+stalls other clients up to the 200 ms timeout; they fall back to the
+provider), and a status function with per-mount counters.
 
 ## Proposed bound PostgreSQL domain · 2026-12-13
 

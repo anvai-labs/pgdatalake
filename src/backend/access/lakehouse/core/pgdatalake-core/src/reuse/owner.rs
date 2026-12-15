@@ -42,6 +42,24 @@ impl ReaderCache {
         owner
     }
 
+    /// The instance owner: resident ranges here and cold ranges on mounted
+    /// directories. The private spool is never used.
+    #[cfg(feature = "host-integration")]
+    #[must_use]
+    pub(crate) fn with_store(memory: u64, store: super::segments::Store) -> Self {
+        let disk = Arc::new(std::sync::Mutex::new(super::spill::Disk::Mounts(Box::new(
+            store,
+        ))));
+        let index = Index {
+            capacity: memory,
+            disk,
+            ..Index::default()
+        };
+        Self {
+            pool: Arc::new(std::sync::Mutex::new(index)),
+        }
+    }
+
     pub(super) fn from_pool(pool: &Pool) -> Self {
         Self { pool: pool.clone() }
     }

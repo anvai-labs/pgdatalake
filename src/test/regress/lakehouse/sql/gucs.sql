@@ -113,13 +113,20 @@ SELECT current_setting('lakehouse.join_key_pruning') = 'on'
    AND pg_size_bytes(current_setting('lakehouse.disk_cache_max_bytes')) = 4294967296
    AND (SELECT max_val::bigint FROM pg_settings WHERE name = 'lakehouse.cross_execution_cache') = 4194304
    AND (SELECT max_val::bigint FROM pg_settings WHERE name = 'lakehouse.disk_cache_max_bytes') = 4194304 AS smart_defaults;
--- instance cache budgets (module 21a): 512 MiB resident and 32 GiB on disk by
--- default, each settable up to 1 TiB; the private per-backend budgets above
--- keep 64 MiB, 4 GiB and a 4 GiB maximum because they multiply by the backend count
+-- instance cache budgets (module 21a): 512 MiB resident by default, settable
+-- up to 1 TiB; the private per-backend budgets above keep 64 MiB, 4 GiB and a
+-- 4 GiB maximum because they multiply by the backend count. The cold tier's
+-- directories (2026-12-15) replace the fixed disk budget: empty selects
+-- $TMPDIR/lakehouse-cache under the automatic rule, and the cache worker
+-- applies a change on reload. Without a preload the setting is fixed at
+-- load, like the other instance budgets.
 SELECT pg_size_bytes(current_setting('lakehouse.instance_cache_memory')) = 536870912
-   AND pg_size_bytes(current_setting('lakehouse.instance_cache_disk')) = 34359738368
    AND (SELECT max_val::bigint FROM pg_settings WHERE name = 'lakehouse.instance_cache_memory') = 1073741824
-   AND (SELECT max_val::bigint FROM pg_settings WHERE name = 'lakehouse.instance_cache_disk') = 1073741824 AS instance_cache_defaults;
+   AND current_setting('lakehouse.instance_cache_dirs') = ''
+   AND NOT EXISTS (SELECT 1 FROM pg_settings WHERE name = 'lakehouse.instance_cache_disk') AS instance_cache_defaults;
+SHOW lakehouse.instance_cache_dirs;
+SELECT boot_val, reset_val, source FROM pg_settings WHERE name = 'lakehouse.instance_cache_dirs';
+SET lakehouse.instance_cache_dirs = 'none';
 -- planner statistics source (module 06d): dynamic by default; the two
 -- sources are the only spellings
 SHOW lakehouse.stats_source;

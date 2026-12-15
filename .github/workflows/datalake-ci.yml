@@ -365,6 +365,15 @@ jobs:
           python3 scripts/perf/instance_cache_probe.py --identity
           python3 scripts/perf/instance_cache_probe.py --managed
           python3 scripts/perf/instance_cache_probe.py --cursor
+          # the instance cache's disk tier on configured mounts (module 21a,
+          # 2026-12-15): an owner with a 512 KiB resident budget spills, and
+          # the probe drives the mounts through ALTER SYSTEM and reloads
+          MOUNT_PGHOST="$RUNNER_TEMP/mount-smoke"
+          mkdir -m 700 "$MOUNT_PGHOST"
+          initdb -D "$MOUNT_PGHOST/data" -A trust -U "$PGUSER" --no-locale
+          pg_ctl -D "$MOUNT_PGHOST/data" -l "$MOUNT_PGHOST/server.log" -o "-k $MOUNT_PGHOST -p 52593 -c listen_addresses='' -c shared_preload_libraries=lakehouse -c lakehouse.publisher_enabled=off -c lakehouse.instance_cache_memory=512kB" -w start
+          PGHOST="$MOUNT_PGHOST" PGPORT=52593 python3 scripts/perf/instance_cache_probe.py --mounts --restart-fixture "$MOUNT_PGHOST/data"
+          pg_ctl -D "$MOUNT_PGHOST/data" -m fast -w stop
           python3 src/test/lakehouse/fixtures/cache-counters-check.py
           python3 src/test/lakehouse/fixtures/origin-stats-check.py
           python3 src/test/lakehouse/fixtures/reader-reuse-smoke.py

@@ -153,11 +153,13 @@ impl Client {
 
 #[cfg(target_os = "linux")]
 pub(crate) mod local {
+    use super::super::{cold, locked, segments, spill};
     use super::{Operation, ReaderCache, Request, MAX_BODY};
     use std::cell::RefCell;
     use std::io::{self, Read, Write};
     use std::os::fd::AsRawFd;
     use std::os::unix::net::{UnixListener, UnixStream};
+    use std::sync::Arc;
     use std::time::Duration;
 
     const HEADER: usize = 512;
@@ -262,14 +264,47 @@ pub(crate) mod local {
         static SERVER: RefCell<Option<(UnixListener,ReaderCache)>> = const {RefCell::new(None)};
     }
 
-    pub(crate) fn start(path: &str, memory: u64, disk: u64) -> io::Result<()> {
+    /// Serve one owner whose cold ranges live on the configured mounts.
+    pub(crate) fn start(path: &str, memory: u64, cfg: &segments::Config) -> io::Result<()> {
         let listener = UnixListener::bind(path)?;
         if let Err(error) = listener.set_nonblocking(true) {
             let _ = std::fs::remove_file(path);
             return Err(error);
         }
-        SERVER.set(Some((listener, ReaderCache::new(memory, disk))));
+        let space = Arc::new(segments::SystemSpace);
+        let store = segments::Store::open(cfg, space);
+        SERVER.set(Some((listener, ReaderCache::with_store(memory, store))));
         Ok(())
+    }
+
+    /// Act on the mounted store of this process, when it owns one.
+    fn with_store(action: impl FnOnce(&mut segments::Store)) {
+        SERVER.with_borrow_mut(|owner| {
+            let Some((_, cache)) = owner.as_ref() else {
+                return;
+            };
+            let disk = locked(&cache.pool).disk.clone();
+            let mut tier = cold(&disk);
+            if let spill::Disk::Mounts(store) = &mut *tier {
+                action(store);
+            }
+            drop(tier);
+        });
+    }
+
+    /// Apply a changed directory list. A no-op in a process that owns no server.
+    pub(crate) fn reconfigure(cfg: &segments::Config) {
+        with_store(|store| store.reconfigure(cfg));
+    }
+
+    pub(crate) fn maintain() {
+        with_store(segments::Store::maintain);
+    }
+
+    pub(crate) fn take_warning() -> Option<String> {
+        let mut warning = None;
+        with_store(|store| warning = store.take_warning());
+        warning
     }
 
     pub(crate) fn socket() -> i32 {
