@@ -13,13 +13,16 @@ from time import perf_counter_ns
 import published_join as join
 
 
-def transfers(events, scratch, sources):
+def transfers(events, scratch, sources, required=None):
+    missing = set(sources if required is None else required)
     totals = dict(write_bytes=0, read_bytes=0, parquet_bytes=0)
     for event in events:
         op = event["op"]
+        path = Path(event["path"])
+        if path.parent != scratch and path not in sources:
+            raise ValueError("unexpected file path")
         if op in ("OPEN", "CLOSE"):
             continue
-        path = Path(event["path"])
         if path.parent == scratch and op in ("READ", "WRITE"):
             key = "read_bytes" if op == "READ" else "write_bytes"
         elif path in sources and op == "READ":
@@ -30,26 +33,48 @@ def transfers(events, scratch, sources):
         if not isinstance(size, str) or not size.isdecimal():
             raise ValueError("invalid transfer size")
         totals[key] += int(size)
-    if not totals["parquet_bytes"]:
+        if key == "parquet_bytes" and int(size):
+            missing.discard(path)
+    if missing or not totals["parquet_bytes"]:
         raise ValueError("missing Parquet read evidence")
     return totals
 
 
 @contextmanager
-def observe(db, scratch, sources, logs):
+def observe(db, scratch, logs):
+    # Preserve opening (lane) order even though ExitStack closes in reverse.
+    events = []
+    logs.append((scratch, events))
     db.execute("CALL enable_logging('FileSystem',level='trace')")
     try:
         yield
     finally:
         db.execute("CALL disable_logging()")
         rows = db.execute("SELECT message FROM duckdb_logs WHERE type='FileSystem'").fetchall()
-        logs.append(transfers((json.loads(raw) for raw, in rows), scratch, sources))
+        events.extend(json.loads(raw) for raw, in rows)
+
+
+def owner_totals(logs, cases, mode, shared, failed):
+    count = 1 if shared else 2
+    if len(logs) != count:
+        raise ValueError("missing engine log")
+    required = [set() for _ in logs]
+    allowed = [set() for _ in logs]
+    for case in cases:
+        parts = [case.files] if shared else join.assign(case.files, mode)
+        for index, files in enumerate(parts):
+            allowed[index].update(f.path for f in files)
+            if case.phase != failed:
+                required[index].update(f.path for f in files)
+        if case.phase == failed:
+            break
+    return [transfers(events, scratch, allowed[i], required[i])
+            for i, (scratch, events) in enumerate(logs)]
 
 
 def attempt(cases, strategy, mode, shared, scratch_mib):
-    sources = {f.path for case in cases for f in case.files}
     logs = []
-    observer = partial(observe, sources=sources, logs=logs)
+    observer = partial(observe, logs=logs)
     failed = None
     try:
         results = join.replay(cases, strategy, mode, shared=shared, scratch_mib=scratch_mib,
@@ -57,14 +82,13 @@ def attempt(cases, strategy, mode, shared, scratch_mib):
     except join.CapacityFailure as exc:
         failed = str(exc)
         results = None
-    if len(logs) != (1 if shared else 2):
-        raise ValueError("missing engine log")
-    if scratch_mib == 0 and any(log["write_bytes"] or log["read_bytes"] for log in logs):
+    owners = owner_totals(logs, cases, mode, shared, failed)
+    if scratch_mib == 0 and any(log["write_bytes"] or log["read_bytes"] for log in owners):
         raise ValueError("scratch activity under a zero limit")
     # Unlike getrusage after fork, this peak covers the current executable.
     hwm, = [line for line in Path("/proc/self/status").read_text().splitlines()
             if line.startswith("VmHWM:")]
-    return dict(owners=logs, peak_rss_bytes=int(hwm.split()[1]) * 1024,
+    return dict(owners=owners, peak_rss_bytes=int(hwm.split()[1]) * 1024,
                 results=results, failed_phase=failed)
 
 

@@ -42,7 +42,7 @@ class Resources(unittest.TestCase):
             path = self.cases[0].files[0].path
             try:
                 with ExitStack() as stack:
-                    observer = partial(resources.observe, sources={path}, logs=logs)
+                    observer = partial(resources.observe, logs=logs)
                     db, = join.connections(stack, "serial", False, allowance, observer)
                     db.execute("SET memory_limit='24MiB'")
                     db.execute("SELECT sum(v) FROM read_parquet(?)", [str(path)]).fetchone()
@@ -52,7 +52,8 @@ class Resources(unittest.TestCase):
                 self.assertEqual(allowance, 0)
             else:
                 self.assertEqual(allowance, 256)
-            log, = logs
+            (scratch, events), = logs
+            log = resources.transfers(events, scratch, {path})
             self.assertGreater(log["parquet_bytes"], 0)
             for key in ("read_bytes", "write_bytes"):
                 if allowance:
@@ -115,8 +116,46 @@ class Resources(unittest.TestCase):
 
     def test_zero_limit_rejects_reported_traffic(self):
         def simulated_run(*args, observe, **kwargs):
-            observe.keywords["logs"].append(dict(write_bytes=1, read_bytes=0, parquet_bytes=1))
+            scratch = self.root / "scratch"
+            events = [dict(op="WRITE", path=str(scratch / "f"), bytes="1"),
+                      dict(op="READ", path=str(self.cases[0].files[0].path), bytes="1")]
+            observe.keywords["logs"].append((scratch, events))
             raise join.CapacityFailure("cold")
 
         with patch.object(join, "replay", simulated_run), self.assertRaisesRegex(ValueError, "scratch"):
             resources.attempt(self.cases, "maintained", "weighted", True, 0)
+
+    def test_each_owner_must_cover_assigned_paths(self):
+        original = resources.transfers
+
+        def lose_source(events, *args, **kwargs):
+            return original((ev for ev in events if Path(ev["path"]).name != "rewrite.parquet"),
+                            *args, **kwargs)
+
+        with patch.object(resources, "transfers", lose_source):
+            for shared in (True, False):
+                with self.assertRaisesRegex(ValueError, "missing Parquet"):
+                    resources.attempt(self.cases, "ordinary", "weighted", shared, 0)
+
+    def test_unexpected_open_and_close_are_invalid(self):
+        source = self.cases[0].files[0].path
+        read = dict(op="READ", path=str(source), bytes="1")
+        for op in ("OPEN", "CLOSE"):
+            with self.subTest(op=op), self.assertRaises(ValueError):
+                resources.transfers([read, dict(path="/outside/table", op=op)],
+                                    self.root / "spill", {source})
+
+    def test_refusal_allows_only_incomplete_phase_to_be_partial(self):
+        def read(f):
+            return dict(op="READ", path=str(f.path), bytes="1")
+
+        parts = join.assign(self.cases[0].files, "alternate")
+        logs = [(self.root / str(i), [read(f) for f in part]) for i, part in enumerate(parts)]
+        resources.owner_totals(logs, self.cases, "alternate", False, "rewrite")
+        with self.assertRaisesRegex(ValueError, "missing Parquet"):
+            resources.owner_totals(logs, self.cases, "alternate", False, "compact")
+        for extra in (parts[1][0], self.cases[-1].files[0]):
+            logs[0][1].append(read(extra))
+            with self.assertRaisesRegex(ValueError, "unexpected"):
+                resources.owner_totals(logs, self.cases, "alternate", False, "rewrite")
+            logs[0][1].pop()

@@ -195,9 +195,14 @@ Reuse the 24 pressure arms and the same SQLite answers. Run each attempt
 in a fresh Linux process. Count DuckDB FileSystem READ and WRITE bytes
 within each engine's private scratch directory, including repeated offsets
 and operations before a refusal. Count Parquet READ bytes separately.
-Observe one log per engine even when two sessions share it. Reject missing
-input reads, unexpected paths and malformed transfers. These are logical
-file operations. Compression, kernel caching and device traffic can differ.
+Observe one log per engine even when two sessions share it. Require
+positive reads for every distinct input path assigned to that engine
+through all completed phases. Allow partial coverage for a refused phase.
+Each engine must show some Parquet traffic even on refusal. Check paths
+on open and close as well as transfer, and reject malformed byte counts.
+This checks file coverage. It cannot detect individual dropped events
+when other reads of the same path remain. Counts describe logical file
+operations. Compression, kernel caching and device traffic can differ.
 
 Sample Linux VmHWM after engine cleanup. It includes imports, allocators,
 threads and instrumentation in the child. It excludes the parent fixture
@@ -242,13 +247,13 @@ No zero-limit attempt logged scratch traffic.
 
 | Across 99 attempts | Total bytes | Bytes from refused attempts |
 |---|---:|---:|
-| Parquet reads | 328,227,318 | 105,036,699 |
-| Scratch reads | 113,311,744 | 0 |
-| Scratch writes | 361,889,792 | 247,660,544 |
+| Parquet reads | 327,936,013 | 104,745,394 |
+| Scratch reads | 108,789,760 | 0 |
+| Scratch writes | 360,087,552 | 250,019,840 |
 
-Peak child RSS reached 328,159,232 bytes despite the aggregate 128 MiB
-buffer limit. Median elapsed time was 447 ms for the 27 recovery
-attempts alone, 1,068 ms including the refused work and 445 ms for
+Peak child RSS reached 317,886,464 bytes despite the aggregate 128 MiB
+buffer limit. Median elapsed time was 508 ms for the 27 recovery
+attempts alone, 1,171 ms including the refused work and 504 ms for
 24 direct ordinary cycles. Timings are provisional. Runs overlapped
 on a shared workstation and the route populations differ. These samples
 do not support tail latency or service cost estimates.
