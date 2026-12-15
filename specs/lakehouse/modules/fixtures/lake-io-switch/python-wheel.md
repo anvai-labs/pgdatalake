@@ -226,3 +226,38 @@ copies of the installed package, dropping the terms, forwarding just
 the first term and suppressing the report each failed the local fixture.
 This measures candidate coverage. Provider charges and live AWS behavior
 require independent evidence.
+
+## Installed row checks
+
+2026-12-15 · [Local runtime and emulator receipt](installed-rows.json).
+Reused the installed Python module and stock PG19 FDW from the
+[common source build](common-source.md). The fixture code changed.
+The module and input vector digests match the earlier build.
+
+Build the [kit](../../reader-conformance.md#prepare-one-source-candidate)
+from the revision carrying this receipt. Compare its archive hashes and
+core tree to `installed-rows.json`. Only the Reader kit changed relative to
+the earlier archives. The manifest also records the packaging commit
+and has its own digest. Run the
+[installed package and Glue checks](../../reader-conformance.md#verify-and-run)
+from this verified kit with the earlier wheel. Run the FDW driver from
+the receipt checkout with the earlier stock extension. Compare their `portable_rows` objects to the two v2
+pins from the stock `embedded-reader-fdw-check.py` run. Each host compares
+the actual bags to the portable vector before reporting counts. The
+renamed score, score predicate, hidden key predicate and zero-field
+count gave 6, 4, 5 and 6 rows at each pin on all three routes.
+The second pin changes a deleted score to distinguish generations.
+
+The cancellation control uses the emulator for Glue and a separate
+loopback object origin. It held the second file response after three
+visible rows. After cancellation and release the host observed
+interruption, no more rows and zero held streams, batches and bytes.
+A fresh attempt on that owner completed. Removing cancellation in a
+private copy made the expected interruption fail. Counting batches
+gave two instead of six. Dropping the hidden predicate admitted 12.
+Reversing expected transport IDs or changing the surviving score to
+120 also failed the corresponding assertions.
+
+These checks leave multi-host deployment, transport abort deadlines,
+managed overlays, the two-group sticky failure protocol and consumer
+pin changes open.

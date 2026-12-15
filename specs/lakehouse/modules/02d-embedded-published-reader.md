@@ -790,6 +790,22 @@ Order the integration by the shared dependencies. First qualify the requested wi
 
 ## Portable oracle and handoff
 
+**2026-12-15 · Installed Python acceptance.** Run the same four row cases
+at both v2 pins on a directory and on Glue with S3. Bind each transport
+projection to its own recorded intent. Verify the Arrow field IDs, order,
+types and nullability before evaluating the exact residual in the host.
+Compare projected bags, including nulls and duplicates. For a zero-field
+assignment count the visible rows while the batch owns one slot and zero
+retained payload bytes. Require successful EOF and all credits returned.
+Keep the two-group error and cancellation protocol a separate gate.
+
+On the emulated Glue route also withhold the response for the second
+data file behind a loopback barrier. Cancel after the first delivery,
+release the barrier and require interruption without a second delivery
+or completion. Reuse the admission owner with a fresh attempt and verify
+the original bag. This checks cooperative cancellation across an in-flight
+read. It establishes no deadline for interrupting a stalled transport.
+
 Use [embedded-reader-v1.json](fixtures/embedded-reader-v1.json). The pin is encoded as
 a decimal string so hosts can preserve all 64 bits. Translate symbolic files to the
 fixture's authorized root; record the actual provider snapshot separately for a live
