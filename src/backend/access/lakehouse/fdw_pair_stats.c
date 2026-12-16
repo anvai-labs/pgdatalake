@@ -10,6 +10,8 @@
  */
 #include "postgres.h"
 
+#include <math.h>
+
 #include "common/hashfn.h"
 #include "utils/hsearch.h"
 
@@ -40,8 +42,21 @@ typedef struct PairLane
 	int64		joint[PAIR_BUCKETS];
 } PairLane;
 
+typedef struct PairSample
+{
+	int			groups;
+	double		rows;
+	double		work;
+	double		valid;
+	double		eligible;
+	double		pairs;
+	double		largest;
+	bool		overflow;
+} PairSample;
+
 struct LakehousePairStats
 {
+	PairSample	sample;
 	HTAB	   *keys;
 	HTAB	   *values;
 	PairLane   *lanes;
@@ -171,11 +186,73 @@ pair_consensus(double *estimates, double *out)
 	return low > 0 && high - low <= 0.20 * *out;
 }
 
+/*
+ * Fold only final bottom-k keys. Each new frequency pairs with all prior
+ * frequencies in both directions. Never use a truncated histogram.
+ */
+void
+lakehouse_pair_sample(LakehousePairStats *stats, int64 rows, const int64 *counts, int used)
+{
+	PairSample *sample = &stats->sample;
+	double		m = 0;
+	double		work = (double) rows * rows;
+
+	if (!stats->lanes || sample->overflow)
+		return;
+	if (used < 0)
+	{
+		sample->overflow = true;
+		return;
+	}
+	for (int i = 0; i < used; i++)
+	{
+		sample->pairs += 2.0 * m * counts[i];
+		m += counts[i];
+	}
+	sample->groups++;
+	sample->rows += rows;
+	sample->work += work;
+	sample->valid += m * m;
+	sample->eligible += m * (m - 1);
+	sample->largest = Max(sample->largest, work);
+}
+
+/*
+ * Near cancellation, estimate the small residual directly. Require the
+ * sample to reproduce both full-stream moments in every lane. This screens
+ * for skew but cannot guarantee that rare unequal values were sampled.
+ */
+static bool
+pair_residual(LakehousePairStats *stats, double *work, double *valid,
+			  double *output, double *pairs)
+{
+	PairSample *sample = &stats->sample;
+	double		scale;
+
+	if (sample->overflow || sample->eligible <= 0 ||
+		sample->largest > 0.05 * sample->work ||
+		sample->pairs > 0.05 * sample->valid)
+		return false;
+	scale = stats->rows / sample->rows;
+	for (int i = 0; i < PAIR_LANES; i++)
+		if (fabs(output[i]) > 0.05 * valid[i] ||
+			fabs(sample->work * scale - work[i]) > 0.05 * work[i] ||
+			fabs(sample->valid * scale - valid[i]) > 0.05 * valid[i])
+			return false;
+
+	/* Zero successes in a sample do not prove an empty join. */
+	*pairs = scale * (sample->pairs > 0 ? sample->pairs :
+					  0.5 * sample->eligible / sample->groups);
+	return true;
+}
+
 bool
 lakehouse_pair_finish(LakehousePairStats *stats, double *comparisons, double *pairs)
 {
 	double		work[PAIR_LANES];
 	double		output[PAIR_LANES];
+	double		valid[PAIR_LANES];
+	bool		cancellation = false;
 
 	if (!stats->lanes)
 	{
@@ -186,14 +263,21 @@ lakehouse_pair_finish(LakehousePairStats *stats, double *comparisons, double *pa
 	for (int i = 0; i < PAIR_LANES; i++)
 	{
 		PairLane   *lane = &stats->lanes[i];
-		double		valid = pair_moment(lane->valid);
 
 		work[i] = pair_moment(lane->rows);
-		output[i] = valid - pair_moment(lane->joint);
-		if (output[i] <= 0.05 * valid)
+		valid[i] = pair_moment(lane->valid);
+		output[i] = valid[i] - pair_moment(lane->joint);
+		if (output[i] <= 0.05 * valid[i])
+			cancellation = true;
+	}
+	if (!pair_consensus(work, comparisons))
+		return false;
+	if (cancellation)
+	{
+		if (!pair_residual(stats, work, valid, output, pairs))
 			return false;
 	}
-	if (!pair_consensus(work, comparisons) || !pair_consensus(output, pairs))
+	else if (!pair_consensus(output, pairs))
 		return false;
 	*comparisons = Max(*comparisons, (double) stats->rows);
 	*pairs = Min(*pairs, *comparisons - stats->rows);

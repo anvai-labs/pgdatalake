@@ -133,6 +133,72 @@ def pair_plan(sql, table, key, value, settings):
     return int(work[1]), int(work[2]), "Filter: (count(DISTINCT" in plan, paired
 
 
+def sparse_objects(directory, identity):
+    names = ["k", "hot", "stable", "rare", "three", "wide"]
+    fields = [{"id": i, "name": name, "type": "long", "required": False}
+              for i, name in enumerate(names, 1)]
+    # Eight live rows per key, spread across four files. The hot variant
+    # coalesces 5,000 keys into rank(2), outside the bottom-k sample.
+    files = [{"id": f"sparse-{part}.parquet", "physical_fields": fields,
+              "data_sequence_number": 1, "row_group_size": 4096,
+              "rows": [(k, 2 if k < 5000 else k, k % 2, int(j == 0 and k % 200 == 0),
+                        None if j >= 6 else ([-(1 << 63), (1 << 63) - 1][j]
+                                              if j < 2 and k % 200 == 0 else 0),
+                        j if k % 200 == 0 else 0)
+                       for k in range(40000) for j in (part, part + 4)]}
+             for part in range(4)]
+    vector = {
+        "table": {"table_uuid": identity, "snapshot_id": "503", "schema_id": 1,
+                  "ref": "main", "format_version": 2, "partition_spec": []},
+        "schema": fields, "data_files": files, "position_deletes": [], "equality_deletes": [],
+    }
+    location = "s3://warehouse/sampling/sketch"
+    pointer = sampling.materialize(vector, directory, location)
+    objects = {f"/warehouse/sampling/sketch/{p.relative_to(directory)}": p.read_bytes()
+               for p in directory.rglob("*") if p.is_file()}
+    objects["/v1/local/namespaces/sampling/tables/sketch"] = json.dumps({
+        "metadata-location": f"{location}/metadata/{pointer.name}",
+        "metadata": json.loads(pointer.read_text())}).encode()
+    return objects
+
+
+def check_sparse(sql, endpoint, identity, calls):
+    sql(f"""
+        CREATE SERVER sketch_srv FOREIGN DATA WRAPPER lakehouse_fdw OPTIONS
+          (endpoint '{endpoint}', warehouse 'smoke', s3_endpoint '{endpoint}',
+           storage_root 's3://warehouse/sampling/sketch', expected_table_uuid '{identity}',
+           catalog_prefix 'local', s3_region 'us-east-1');
+        CREATE USER MAPPING FOR CURRENT_USER SERVER sketch_srv OPTIONS
+          (s3_access_key 'fixture', s3_secret_key 'fixture-secret', token 'fixture-token');
+        CREATE FOREIGN TABLE sketch (k bigint, hot bigint, stable bigint, rare bigint,
+                                     three bigint, wide bigint)
+          SERVER sketch_srv OPTIONS (table 'sampling.sketch', snapshot_id '503');
+        ANALYZE sketch;
+    """)
+    disabled = "SET lakehouse.stats_source=recorded; "
+    enabled = disabled + "SET lakehouse.group_estimates=on; "
+    for key, value, truth in [("k", "stable", 0), ("k", "rare", 2800), ("k", "three", 3600),
+                              ("k", "wide", None), ("hot", "rare", None)]:
+        sql(enabled + f"SELECT * FROM lakehouse.refresh_distinct('sketch', ARRAY['{key}','{value}'], 64)")
+        start = len(calls)
+        measured = pair_plan(sql, "sketch", key, value, enabled)
+        fallback = pair_plan(sql, "sketch", key, value, disabled)
+        assert len(calls) == start and not fallback[3]
+        if truth is None:
+            # Too many values in a retained group or unrepresentative sample.
+            assert not measured[3], (key, value, measured)
+            continue
+        assert measured[3] and measured[2], (key, value, measured)
+        costly = pair_plan(sql, "sketch", key, value, enabled + "SET cpu_operator_cost=0.014; ")
+        assert costly[:2] == measured[:2] and not costly[2] and costly[3], costly
+        if truth:
+            assert abs(measured[0] / truth - 1) < .25, (value, measured)
+        else:
+            assert 0 < measured[0] < 200 and fallback[0] > 500000, (measured, fallback)
+        assert int(sql(f"SELECT count(*) FROM sketch a, sketch b WHERE a.k=b.k "
+                       f"AND a.{value}<>b.{value}")) == truth
+
+
 def check_pairs(sql, calls):
     enabled = "SET lakehouse.group_estimates=on; SET lakehouse.stats_source=recorded; "
     # Each block has eight live rows. Both columns have an even global
@@ -148,7 +214,11 @@ def check_pairs(sql, calls):
         measured = pair_plan(sql, "edges", key, value, enabled)
         assert measured[:2] == (pairs, groups) and measured[3], (key, value, measured)
         if key == "block_id":
-            assert measured[2] == (value == "changing"), measured
+            # The second scan dominates at default costs. Make sorting
+            # dearer to expose the crossover between the two multiplicities.
+            assert measured[2], measured
+            costly = pair_plan(sql, "edges", key, value, enabled + "SET cpu_operator_cost=0.014; ")
+            assert costly[2] == (value == "changing"), costly
         fallback = pair_plan(sql, "edges", key, value, "SET lakehouse.stats_source=recorded; ")
         assert fallback[0] != pairs and not fallback[3], fallback
         assert len(calls) == start
@@ -437,8 +507,11 @@ if __name__ == '__main__':
         objects = HeldCatalog(sampling.fixture(Path(tmp) / "events", identity))
         other = str(uuid4())
         objects.update(edge_objects(Path(tmp) / "edges", other))
+        sketch = str(uuid4())
+        objects.update(sparse_objects(Path(tmp) / "sketch", sketch))
         with sampling.origins(objects) as (endpoint, calls), sampling.cluster(args.bindir, args.module, 4) as sql:
             check(sql, endpoint, identity, calls, objects)
             check_edges(sql, endpoint, other)
             check_groups(sql, calls, other, objects)
             check_pairs(sql, calls)
+            check_sparse(sql, endpoint, sketch, calls)

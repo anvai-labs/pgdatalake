@@ -718,8 +718,13 @@ still declines. Charge the grouped
 producer for sorting N projected rows and processing up to D output
 groups. Compare CPU, shared materialization and one traversal per
 consumer in PostgreSQL cost units using `cost_sort`, `cost_material`,
-tuple widths, `work_mem` and the server cost settings. Give no credit for
-the avoided second scan. A disabled sort, nonfinite cost or tie keeps
+tuple widths, `work_mem` and the server cost settings. With measured
+pair costs, charge the join for the extra foreign scan on N live
+non-NULL key rows, using the FDW serial scan cost and its standard
+rows-to-pages estimate. The first scan is common. This approximates
+the cost before paths exist and can overstate it with parallelism or
+cache reuse. Marginal estimates retain the comparison without scan
+credit. A disabled sort, nonfinite cost or tie keeps
 the original. The comparison estimates incremental work. Residual skew,
 key/value dependence, stale recorded statistics, deletes and partial consumption can change the actual break-even point.
 
@@ -740,8 +745,9 @@ determine how many keys have multiple values. With the same marginals,
 every key can map to one value or to both. When
 [`lakehouse.group_estimates`](08-maintenance.md#42-estimate-groups-with-multiple-values)
 is on, an explicit two-column refresh measures this property in the §6.5
-key sample. For each retained non-NULL key, remember the first non-NULL
-value and whether a different live value has appeared. All-NULL values
+key sample. For each retained non-NULL key, count rows and keep
+frequencies of up to four distinct non-NULL values. A fifth marks
+overflow but still counts as a success for group survival. All-NULL values
 contribute no success. The rank cutoff only falls, so a key present at EOF
 has been tracked since its first occurrence. Repeated rows and repeated
 files containing the same key give it no extra votes.
@@ -781,8 +787,24 @@ the cross terms cancel in expectation. Different lanes can disagree and
 the fixed hashes give no worst-case error guarantee. Use the median per
 work count only when all three pair differences exceed 5% of their
 respective m² sums and both spreads are at most 20% of their medians.
-These are conservative cancellation and disagreement checks, with no
-statistical confidence guarantee. Bound work below by N and output above
+
+**Small differences.** When all three absolute differences are at
+most 5% of their respective m² sums, estimate pairs directly from
+the retained keys. For each frequency f add twice f times the sum of
+the preceding frequencies. Scale the sample total by N divided by
+sampled rows. With no observed pairs, use half the mean eligible
+ordered pairs per sampled key (Σ m(m − 1) / S) before scaling. This
+avoids inferring zero from a sample. Keep the full-stream median for
+comparisons and require its ordinary spread check.
+
+Require complete sampled histograms and positive eligible work.
+Reject if any one key contributes over 5% of sampled n², sampled pairs
+exceed 5% of sampled m², or the scaled n² or m² sum differs from any
+corresponding lane by more than 5% of that lane. This screens for a
+missed hot key without guaranteeing detection. Rare changes or skew
+in the unequal pairs alone can still bias the estimate. Mixed regimes
+across lanes decline. These thresholds have no statistical confidence
+guarantee. Bound work below by N and output above
 by work minus N. If the checks fail or bounded output is nonpositive,
 keep marginal pair costs and the independent group estimate. Exact zero
 in the sparse representation remains usable. Keep this policy opt-in.
@@ -1194,6 +1216,13 @@ remains SeaweedFS until the compose-swap slice lands.
 - No per-query online learning: the loop is batch retrain from telemetry, receipt-gated.
 
 ## Superseded
+
+2026-12-16 · §5 entry 4 previously declined all nearly cancelling
+moments and ignored the cost of the second foreign scan. Constant
+values within each key can look highly variable across keys. Sampling
+within keys recovers the small output, but ignoring the extra scan
+then favored a slower self-join in both host fixtures. Charge that
+scan when a paired refresh supplies the live population and costs.
 
 2026-12-16 · §5 entry 4 initially used marginal statistics for all
 self-join pair costs. Equal marginals and identical group survival can
