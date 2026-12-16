@@ -585,7 +585,41 @@ What this establishes:
 
 ## 6. Slice 3 — cross-statement reuse: `validate` (implemented), `root` (planned)
 
-GUC `lakehouse.reuse_metadata`, enum `auto` (default), `off` or `validate`.
+<a id="metadata-proof"></a>
+### Automatic metadata proof · 2026-12-15
+
+A dynamic planner can populate the backend metadata store. Execution
+may start much later, including after a role change or object replacement.
+Reuse the bytes under the existing authority and object key. Never import
+a planner handle, grant or statistics memo as proof for reading rows.
+A fresh executor handle still visits the catalog and checks each retained
+object under its own credentials. Within a handle the normal block cache
+can satisfy subsequent reads.
+
+On paths where small responses stall, compare `reuse_metadata = auto_prefix`
+with the default `auto`. This is a transport choice. Each retained eligible
+object still costs one GET on a match. Use the same length rule as
+[21a](modules/21a-instance-ranges.md#choosing-the-validation-range).
+Request bytes 0 through 2047 for lengths above 2048, otherwise byte zero.
+Empty objects require a whole read. Budget 2047 additional response bytes
+per widened probe. Count actual received ranges in origin statistics.
+Keep the Parquet setting independent so each cost can be measured alone.
+
+In `auto_prefix` require one complete signed 206 with If-Match and compare
+the entire returned prefix, total size and strong S3 ETag. A changed object
+can shrink below the requested prefix. On a failed precondition or content
+mismatch discard the entry and require a new complete whole response.
+An object disqualified by `validate` stays uncached and also requires a
+complete whole response in `auto_prefix`. Never splice a retried tail
+into a proof. Denied and missing objects evict
+and fail. Propagate interruption and transport errors. No stale fallback.
+Keep the default one-byte `auto`, explicit 304 `validate`, `off`, cache
+disablement, admission and eviction policies unchanged.
+
+### Policy settings
+
+GUC `lakehouse.reuse_metadata`, enum `auto` (default), `auto_prefix`,
+`off` or `validate`.
 `lakehouse.reuse_max_bytes`, integer bytes, default 67108864 (64 MB). Both
 `PGC_USERSET`; the first is read at each read of a metadata object, the
 second when it is set. `root` is not offered: it would serve the objects a
@@ -603,7 +637,7 @@ arm but `validate` also assert that no probe is sent. The 56-file drill of
 anything runs and before each of its `default` samples, and no probe from
 either of its arms.
 
-**What it does.** A handle's first read of a metadata object it reads
+**Explicit validate mode.** A handle's first read of a metadata object it reads
 through an unbound S3 location (`metadata.json`, a manifest list, a
 manifest) is, when an earlier statement through the same principal stored
 that object, a one-byte conditional GET: `GET` with `Range: bytes=0-0` and
@@ -1354,8 +1388,7 @@ length and S3-style strong validator. With the optional data probe policy
 (`lakehouse.range_validation_prefix` or the equivalent reader owner setting),
 retained eligible S3 data objects **larger than 2,048 bytes** require the
 exact 2,048-byte prefix instead. This is one conditional GET either way.
-Discard its body after validation. Mutable metadata always uses one byte
-and compares it with the retained first byte. Reload changed metadata.
+Discard its body after validation. Metadata has a separate [automatic probe policy](#metadata-proof). Reload changed metadata.
 Immutable data requires If-Match
 on every miss after the first response, even after eviction. The automatic
 path trusts the provider's strong representation identity and never infers
@@ -1450,6 +1483,13 @@ handle from its checked mapping and validates the retained candidate
 under that handle. Recorded direct S3 uses a separate opted-in host
 budget and an independent lease on each open. Preserve §4 statement
 scope and the per-handle block cache lifetime.
+
+## Superseded · 2026-12-15
+
+“Mutable metadata always uses one byte and compares it with the retained
+first byte.” This remains the default. The optional wider check in §6 lets
+operators measure tiny-response stalls without widening data probes or
+weakening the first-access rule.
 
 ## Superseded · 2026-12-14
 

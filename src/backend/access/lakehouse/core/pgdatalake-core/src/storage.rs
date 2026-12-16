@@ -849,7 +849,15 @@ impl StorageIo {
         key: &str,
         if_match: Option<&str>,
     ) -> Result<(Vec<u8>, ObjectMetadata), StorageError> {
-        self.whole_with_meta(key, if_match, None)
+        self.whole_with_meta(key, if_match, None, None)
+    }
+
+    /// A fresh whole metadata read, even after a failed prefix proof.
+    pub(crate) fn checked_metadata(
+        &self,
+        key: &str,
+    ) -> Result<(Vec<u8>, ObjectMetadata), StorageError> {
+        self.whole_with_meta(key, None, Some(SingleResponse::default()), None)
     }
 
     /// A recorded S3 manifest must be a single whole response of the
@@ -863,13 +871,14 @@ impl StorageIo {
             .ok()
             .filter(|n| *n > 0)
             .ok_or_else(|| StorageError::Decode("invalid recorded manifest length".into()))?;
-        self.whole_with_meta(key, None, Some(expected))
+        self.whole_with_meta(key, None, Some(SingleResponse::default()), Some(expected))
     }
 
     fn whole_with_meta(
         &self,
         key: &str,
         if_match: Option<&str>,
+        proof: Option<SingleResponse>,
         expected: Option<u64>,
     ) -> Result<(Vec<u8>, ObjectMetadata), StorageError> {
         use object_store::GetOptions;
@@ -878,7 +887,7 @@ impl StorageIo {
             if_match: if_match.map(str::to_string),
             ..Default::default()
         };
-        let proof = expected.map(|_| SingleResponse::default());
+        let checked = proof.is_some();
         if let Some(permit) = &proof {
             opts.extensions.insert(permit.clone());
         }
@@ -887,10 +896,11 @@ impl StorageIo {
             || self.read_object(self.store.get_opts(&path, opts)),
         )?;
         if proof.is_some_and(|permit| !permit.observed())
-            || expected.is_some_and(|n| response.meta.size != n || response.range != (0..n))
+            || (checked && response.range != (0..response.meta.size))
+            || expected.is_some_and(|n| response.meta.size != n)
         {
             return Err(StorageError::Precondition(
-                "incomplete recorded manifest response".into(),
+                "incomplete whole metadata response".into(),
             ));
         }
         let meta = ObjectMetadata {
@@ -905,9 +915,9 @@ impl StorageIo {
             o.whole_gets += 1;
             o.whole_bytes += bytes.len() as u64;
         });
-        if expected.is_some_and(|n| bytes.len() as u64 != n) {
+        if checked && bytes.len() as u64 != meta.size {
             return Err(StorageError::Precondition(
-                "recorded manifest length differs".into(),
+                "whole metadata length differs".into(),
             ));
         }
         Ok((bytes.to_vec(), meta))

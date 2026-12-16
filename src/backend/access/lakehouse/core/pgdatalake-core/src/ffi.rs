@@ -3780,6 +3780,7 @@ pub extern "C" fn pg_datalake_core_read_scope_clear() {
 /// objects a validated metadata names without a request of their own, has
 /// no code: it amends invariant I1 and is not implemented.
 pub const PG_DATALAKE_REUSE_METADATA_AUTO: i32 = 2;
+pub const PG_DATALAKE_REUSE_METADATA_AUTO_PREFIX: i32 = 3;
 pub const PG_DATALAKE_REUSE_METADATA_OFF: i32 = 0;
 pub const PG_DATALAKE_REUSE_METADATA_VALIDATE: i32 = 1;
 
@@ -3793,12 +3794,12 @@ pub use crate::reuse::store::PG_DATALAKE_REUSE_MAX_BYTES_DEFAULT;
 /// No pointers; always safe.
 #[no_mangle]
 pub extern "C" fn pg_datalake_core_reuse_metadata_set_mode(code: i32) {
-    crate::reuse::store::set_mode(if code == PG_DATALAKE_REUSE_METADATA_AUTO {
-        crate::reuse::store::ReuseMetadata::Auto
-    } else if code == PG_DATALAKE_REUSE_METADATA_VALIDATE {
-        crate::reuse::store::ReuseMetadata::Validate
-    } else {
-        crate::reuse::store::ReuseMetadata::Off
+    use crate::reuse::store::{set_mode, ReuseMetadata};
+    set_mode(match code {
+        PG_DATALAKE_REUSE_METADATA_AUTO => ReuseMetadata::Auto,
+        PG_DATALAKE_REUSE_METADATA_AUTO_PREFIX => ReuseMetadata::AutoPrefix,
+        PG_DATALAKE_REUSE_METADATA_VALIDATE => ReuseMetadata::Validate,
+        _ => ReuseMetadata::Off,
     });
 }
 

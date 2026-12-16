@@ -391,6 +391,7 @@ lakehouse_fdw_plan_guc_init(void)
 		{"off", PG_DATALAKE_REUSE_METADATA_OFF, false},
 		{"validate", PG_DATALAKE_REUSE_METADATA_VALIDATE, false},
 		{"auto", PG_DATALAKE_REUSE_METADATA_AUTO, false},
+		{"auto_prefix", PG_DATALAKE_REUSE_METADATA_AUTO_PREFIX, false},
 		{NULL, 0, false}
 	};
 
@@ -509,7 +510,7 @@ lakehouse_fdw_plan_guc_init(void)
 							PGC_SUSET, 0, NULL, assign_parquet_whole_group_threshold, NULL);
 	DefineCustomEnumVariable("lakehouse.reuse_metadata",
 							 "Choose automatic S3 metadata validation, explicit conditional validation, or off.",
-							 "Auto checks a one-byte response, object length and ETag. Validate requires qualified conditional GET behavior.",
+							 "Auto checks one byte, object length and ETag. Auto_prefix checks up to 2 KiB with If-Match. Validate requires qualified conditional GET behavior.",
 							 &lakehouse_reuse_metadata,
 							 PG_DATALAKE_REUSE_METADATA_AUTO,
 							 reuse_metadata_options,

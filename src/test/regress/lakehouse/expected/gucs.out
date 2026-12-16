@@ -272,9 +272,17 @@ SHOW lakehouse.reuse_metadata;
  validate
 (1 row)
 
+BEGIN;
+SET LOCAL lakehouse.reuse_metadata = 'auto_prefix';
+DO $$ BEGIN
+    IF current_setting('lakehouse.reuse_metadata') <> 'auto_prefix' THEN
+        RAISE EXCEPTION 'metadata probe mode was not applied';
+    END IF;
+END $$;
+ROLLBACK;
 SET lakehouse.reuse_metadata = 'root';
 ERROR:  invalid value for parameter "lakehouse.reuse_metadata": "root"
-HINT:  Available values: off, validate, auto.
+HINT:  Available values: off, validate, auto, auto_prefix.
 RESET lakehouse.reuse_metadata;
 SHOW lakehouse.reuse_metadata;
  lakehouse.reuse_metadata 

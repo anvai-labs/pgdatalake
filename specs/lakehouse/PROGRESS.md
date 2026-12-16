@@ -2,6 +2,11 @@
 
 ## Cache accounting
 
+2026-12-15 · [Automatic metadata prefix](modules/fixtures/metadata-prefix.md)
+passed the signed loopback checks and fork regressions. The opt-in
+[metadata policy](23-reader-reuse.md#metadata-proof) preserves executor
+validation after dynamic planning. One byte remains the default.
+
 2026-12-13 UTC · [Range delivery v1](modules/fixtures/cache-delivery-v1.json)
 records local fork and stock FDW worker, connection and bypass checks
 against a loopback provider. The fork also checks managed reads following

@@ -15,6 +15,15 @@ The pointer's path is the one name a writer may use again (spec 23 §1): a table
 
 This is the one place the fork serves what the pointer's target yielded without asking the object store again. It is allowed for a planning input, not for rows: the entry is the caller's own earlier answer, released under the rule below, and it can misestimate, never misread. A scan's first read of every object still reaches the provider (spec 23 §3, I1). The composed metrics are the [core export](../19-query-shape-taxonomy-and-cost-model.md#4b-physical-and-storage-statistics-catalogue-l0-collector) of spec 19 §4b.
 
+### Execution after planning · 2026-12-15
+
+The backend can retain manifest bytes read while collecting statistics.
+The executor rechecks them under [spec 23 §6](../23-reader-reuse.md#metadata-proof),
+even for a prepared plan. To isolate response size, vary `reuse_metadata`
+between `auto` and `auto_prefix` with the statistics source, data probe
+setting, snapshot, cache state and projection held fixed. Use fresh
+backends to avoid a planner memo hit masking the second metadata walk.
+
 ## What a table's attribute receives
 
 Per attribute, the provider builds one `pg_statistic` tuple for the planning cycle.
