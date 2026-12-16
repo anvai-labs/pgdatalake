@@ -15,6 +15,7 @@
 #include "access/xact.h"
 #include "catalog/pg_database_d.h"
 #include "catalog/pg_namespace_d.h"
+#include "catalog/pg_proc_d.h"
 #include "commands/vacuum.h"
 #include "common/hashfn.h"
 #include "executor/spi.h"
@@ -26,6 +27,7 @@
 #include "utils/array.h"
 #include "utils/attoptcache.h"
 #include "utils/builtins.h"
+#include "utils/fmgroids.h"
 #include "utils/hsearch.h"
 #include "utils/inval.h"
 #include "utils/json.h"
@@ -219,6 +221,28 @@ distinct_batch(DistinctColumn *columns, int ncols, const PgDatalakeRowBatch *bat
 }
 
 /*
+ * Check the privileges needed by the SQL call and RangeVarCallbackForStats
+ * before paying for a remote scan. A regclass supplied by OID need not have
+ * passed schema lookup. Core rechecks the rights when importing.
+ */
+static void
+distinct_check_import(Relation rel)
+{
+	Oid			caller = GetUserId();
+	Oid			nsp = RelationGetNamespace(rel);
+
+	if (!object_ownercheck(DatabaseRelationId, MyDatabaseId, caller) &&
+		pg_class_aclcheck(RelationGetRelid(rel), caller, ACL_MAINTAIN) != ACLCHECK_OK)
+		aclcheck_error(ACLCHECK_NO_PRIV, OBJECT_FOREIGN_TABLE, RelationGetRelationName(rel));
+	if (object_aclcheck(NamespaceRelationId, nsp, caller, ACL_USAGE) != ACLCHECK_OK)
+		aclcheck_error(ACLCHECK_NO_PRIV, OBJECT_SCHEMA, get_namespace_name(nsp));
+	if (object_aclcheck(NamespaceRelationId, PG_CATALOG_NAMESPACE, caller, ACL_USAGE) != ACLCHECK_OK)
+		aclcheck_error(ACLCHECK_NO_PRIV, OBJECT_SCHEMA, "pg_catalog");
+	if (object_aclcheck(ProcedureRelationId, F_PG_RESTORE_ATTRIBUTE_STATS, caller, ACL_EXECUTE) != ACLCHECK_OK)
+		aclcheck_error(ACLCHECK_NO_PRIV, OBJECT_FUNCTION, "pg_restore_attribute_stats");
+}
+
+/*
  * Use the server's statistics import API on both hosts. Supply only
  * n_distinct, preserving the other fields and statistics slots. Serialize
  * with ANALYZE and lock the schema while resolving the target by name.
@@ -304,10 +328,7 @@ pg_lakehouse_refresh_distinct(PG_FUNCTION_ARGS)
 		ereport(ERROR, (errcode(ERRCODE_WRONG_OBJECT_TYPE),
 						errmsg("distinct refresh requires a lakehouse foreign table")));
 	lakehouse_inventory_options(rel, &opts, false);
-	/* Mirror RangeVarCallbackForStats before paying for a remote scan. */
-	if (!object_ownercheck(DatabaseRelationId, MyDatabaseId, GetUserId()) &&
-		pg_class_aclcheck(relid, GetUserId(), ACL_MAINTAIN) != ACLCHECK_OK)
-		aclcheck_error(ACLCHECK_NO_PRIV, OBJECT_FOREIGN_TABLE, RelationGetRelationName(rel));
+	distinct_check_import(rel);
 	if (opts.read_binding.expected_table_uuid == NULL || opts.snapshot_id == NULL ||
 		pg_strtoint64(opts.snapshot_id) <= 0)
 		ereport(ERROR, (errcode(ERRCODE_INVALID_PARAMETER_VALUE),

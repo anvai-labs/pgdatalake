@@ -202,6 +202,19 @@ def check(sql, endpoint, identity, calls, objects):
     sql("SET ROLE reader; " + call, error='42501')
     assert len(calls) == start, len(calls) - start
     sql("GRANT MAINTAIN ON events TO reader")
+    # Supplying a saved OID bypasses the usual name lookup at entry.
+    # The statistics import resolves names and checks its own function ACL.
+    oid = int(sql("SELECT 'events'::regclass::oid"))
+    by_oid = call.replace("'events'", f"{oid}::regclass")
+    sql("CREATE SCHEMA private_data; ALTER FOREIGN TABLE events SET SCHEMA private_data")
+    sql("SET ROLE reader; " + by_oid, error='42501')
+    assert len(calls) == start, len(calls) - start
+    sql("ALTER FOREIGN TABLE private_data.events SET SCHEMA public")
+    restore = 'pg_catalog.pg_restore_attribute_stats(VARIADIC "any")'
+    sql(f"REVOKE EXECUTE ON FUNCTION {restore} FROM PUBLIC")
+    sql("SET ROLE reader; " + call, error='42501')
+    assert len(calls) == start, len(calls) - start
+    sql(f"GRANT EXECUTE ON FUNCTION {restore} TO reader")
     assert sql("SET ROLE reader; " + call).splitlines() == rows
     sql("ALTER FOREIGN TABLE events OPTIONS (DROP snapshot_id)")
     start = len(calls)

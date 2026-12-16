@@ -204,8 +204,12 @@ GRANT EXECUTE ON FUNCTION lakehouse.refresh_distinct(regclass, text[], integer)
 The caller must own the lakehouse foreign table, have SELECT and server
 USAGE, and have a dedicated user mapping. The caller must also have
 MAINTAIN on the table or own the database, as required by PostgreSQL
-statistics import. These checks precede remote reads. The server must bind the expected
-table UUID and the foreign table must pin a positive snapshot ID. Managed
+statistics import. The import needs USAGE on the table schema and
+`pg_catalog`, plus EXECUTE on `pg_catalog.pg_restore_attribute_stats`.
+Check these privileges in installations with restricted defaults. The
+refresh checks them before remote reads and PostgreSQL checks them again
+at import. The server must bind the expected table UUID and the foreign
+table must pin a positive snapshot ID. Managed
 tables, current-head reads and row security are unsupported.
 
 As that owner, choose a maintenance window and a limit covering the sum
