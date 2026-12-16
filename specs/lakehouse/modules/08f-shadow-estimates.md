@@ -23,7 +23,38 @@ SELECT lakehouse.shadow_integer_join_rows(
 
 Acquiring build keys can read remote objects. During qualification, acquire each domain once outside planning, reuse it where its scope agrees, and measure this cost separately. The estimator itself reads local catalogs. Only an eligible plain base input is modeled. The SQL adapter declines active RLS, hidden statistics, inheritance parents and unsupported types. For this diagnostic the operator must establish the correct binding and scope for the analyzed relation. No pruning or planner decision can use its result as proof.
 
-The Rust estimator accounts for frequent keys explicitly and distributes the remaining mass across equal-depth histogram bins. Within each bin it assumes a uniform density among integer positions after removing common keys. Sparse keys and skew across files can violate that assumption. The SQL path limits the domain to 4,096 entries, including duplicates and NULLs. The estimator returns SQL NULL when it lacks support, including an unrepresented key outside the histogram or a sample whose mass is already accounted for. A missing sample differs from a measured empty build. The JSON adapter bounds its input to 1 MiB. Array acquisition, SQL construction and parsing are diagnostic costs. Embedded callers can use the same typed Rust inputs directly. [Integer estimator](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/join_estimate.rs)
+The Rust estimator accounts for frequent keys explicitly and distributes the remaining mass across equal-depth histogram bins. Within each bin it assumes a uniform density among integer positions after removing common keys. Sparse keys and skew across files can violate that assumption. The SQL path limits the domain to 4,096 entries, including duplicates and NULLs. The estimator returns SQL NULL when it lacks support, including an unrepresented key outside the histogram or a sample whose mass is already accounted for. A missing sample differs from a measured empty build. The JSON adapter bounds its input to 1 MiB. Array acquisition, SQL construction and parsing are diagnostic costs. Rust callers with the `host-integration` feature can use the same typed inputs directly. [Integer estimator](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/join_estimate.rs)
+
+### Repeated histogram bounds
+
+PostgreSQL [collects integer histogram bounds](../../../src/backend/commands/analyze.c)
+at evenly spaced positions in the ordered sample after removing the most
+common values (MCVs). More than one position can hold the same integer.
+Keep every interval, including repeated ones, and divide the remaining
+non-NULL probability equally among them.
+
+* Give an interval with equal endpoints its entire share at that key.
+* For increasing endpoints use the left endpoint and exclude the right
+  endpoint, except in the final interval by position. If the maximum is
+  repeated, the preceding increasing interval excludes it.
+* Exclude MCVs from the integer positions sharing each interval's mass.
+  Add their recorded frequencies separately. Multiply by each build
+  key's occurrence count, ignoring NULLs.
+
+For example, after four MCVs account for 448 of 512 rows, bounds
+`[4,4,4,4,8]` give four intervals of 16 rows each. The estimated
+frequency of 4 is `3 × 16 + 16 / 5 = 51.2`. The complete key domain
+recovers 512 rows. A sparse subset can still be inaccurate.
+
+A nonempty histogram must be nondecreasing and span at least two
+distinct values. Decline an MCV at a boundary because ANALYZE removes
+it before picking bounds. Missing tail support still declines the whole
+estimate, even when some build keys have frequencies. Never interpret
+a decline as zero. Keep PostgreSQL's ordinary estimate when comparing
+plans and report coverage alongside error on supported cases. This
+diagnostic needs no extra sampling or data reads once statistics and
+the complete build input are available. It does not change execution
+or recommend a higher statistics target.
 
 ## Read historical plans and I/O
 
@@ -412,3 +443,11 @@ nodes the planner selected and which source formats the executor can admit.
 The stable v2 follow-up compares actual bytes and requests with the same
 file and row-group coverage on an original repeated fact scan.
 [Ranked workload coverage](08c-tpcds-hotspots.md#ranked-workload-coverage-of-managed-projection) · [q31 runtime qualification](08c-tpcds-hotspots.md#original-q31-on-stable-v2-managed-cuts)
+
+## Superseded
+
+2026-12-16 · The integer diagnostic formerly required strictly increasing
+bounds. Real ANALYZE samples with repeated keys lost all estimates under
+that rule. Preserve the probability of each tied interval as described in
+[repeated histogram bounds](#repeated-histogram-bounds). Reject malformed
+singletons and MCV boundary collisions even for explicit JSON input.
