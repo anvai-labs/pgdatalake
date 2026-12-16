@@ -1,0 +1,33 @@
+name: Check fixture package access
+
+on:
+  push:
+    branches: [ci/check-fixture-package-access-20261216]
+
+permissions:
+  packages: read
+
+jobs:
+  verify:
+    if: github.repository == 'anvai-labs/pgdatalake'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 3
+    steps:
+      - name: Verify PgDatalake's grant and anonymous access
+        shell: bash
+        env:
+          PACKAGE_TOKEN: ${{ github.token }}
+        run: |
+          response=$(mktemp "$RUNNER_TEMP/fixture-package.XXXXXX")
+          status=$(curl -sS -H "Authorization: Bearer $PACKAGE_TOKEN" \
+            -H 'Accept: application/vnd.github+json' \
+            -o "$response" -w '%{http_code}' \
+            https://api.github.com/orgs/anvai-labs/packages/container/pgdatalake-fixtures)
+          printf 'PgDatalake package access HTTP %s\n' "$status"
+          if [[ $status == 200 ]]; then
+            jq '{visibility, version_count, linked_to_pgdatalake: ((.repository.full_name // "") == "anvai-labs/pgdatalake")}' "$response"
+          fi
+          curl -sS -G -o /dev/null -w 'Anonymous GHCR pull token HTTP %{http_code}\n' \
+            --data-urlencode service=ghcr.io \
+            --data-urlencode scope=repository:anvai-labs/pgdatalake-fixtures:pull \
+            https://ghcr.io/token
