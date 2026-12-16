@@ -31,6 +31,8 @@ include = [
     "pg_datalake_core_data_cache_set_kb",
     "pg_datalake_core_disk_cache_set_kb",
     "pg_datalake_core_cache_stats",
+    "pg_datalake_core_memory_stats",
+    "pg_datalake_instance_status",
     "pg_datalake_core_origin_lifetime",
     "pg_datalake_core_delivery_lifetime",
     "pg_datalake_core_request_stats",

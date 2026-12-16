@@ -27,6 +27,41 @@ fn kept(store: &Store, authority: &Authority, key: &str, bytes: &[u8]) {
     );
 }
 
+#[test]
+fn tracked_memory_counts_served_released_evicted_rejected_and_held() {
+    let authority = Authority::s3("bucket", &options());
+    let store = Store::new(250);
+    kept(&store, &authority, "a", b"12345678");
+    assert_eq!(store.memory_stats().charged, 8);
+    assert!(matches!(store.held(&authority, "a"), Held::Stored { .. }));
+    assert_eq!(store.memory_stats().served, 8);
+    // A replacement releases the old payload.
+    kept(&store, &authority, "a", b"1234");
+    assert_eq!(
+        (store.memory_stats().charged, store.memory_stats().released),
+        (4, 8)
+    );
+    // Past the cap: never taken.
+    kept(&store, &authority, "big", &[7u8; 300]);
+    assert_eq!(store.memory_stats().rejected, 300);
+    // A discard releases.
+    assert!(store.discard(&authority, "a"));
+    assert_eq!(store.memory_stats().released, 12);
+    kept(&store, &authority, "x", &[1u8; 100]);
+    kept(&store, &authority, "y", &[2u8; 100]);
+    // A reader outside the store still holds y's buffer: sampled as held.
+    let Held::Stored { bytes, .. } = store.held(&authority, "y") else {
+        unreachable!();
+    };
+    assert_eq!(store.memory_stats().held, 100);
+    drop(bytes);
+    assert_eq!(store.memory_stats().held, 0);
+    // A lower cap evicts the longest unused, x.
+    store.set_max_bytes(150);
+    let stats = store.memory_stats();
+    assert_eq!((stats.charged, stats.evicted, stats.entries), (100, 100, 1));
+}
+
 fn is_stored(store: &Store, authority: &Authority, key: &str) -> bool {
     matches!(store.held(authority, key), Held::Stored { .. })
 }
@@ -103,6 +138,30 @@ fn an_unqualified_object_is_never_filled_again() {
         matches!(store.held(&authority, "q1"), Held::Unqualified),
         "later ones are remembered"
     );
+}
+
+/// Unqualification is a removal like any other: its bytes leave `charged`
+/// and are counted as released. `held` is resident sharing only, so a reader
+/// that still holds the removed payload keeps valid bytes that the document
+/// no longer weighs; the ledger of M1 charges them through their last
+/// reference.
+#[test]
+fn unqualification_releases_what_a_surviving_reader_still_holds() {
+    let authority = Authority::s3("bucket", &options());
+    let store = Store::new(1 << 20);
+    kept(&store, &authority, "a", b"12345678");
+    let Held::Stored { bytes, .. } = store.held(&authority, "a") else {
+        unreachable!();
+    };
+    assert_eq!(store.memory_stats().held, 8);
+    store.mark_unqualified(&authority, "a");
+    let stats = store.memory_stats();
+    assert_eq!(
+        (stats.charged, stats.released, stats.held, stats.entries),
+        (0, 8, 0, 0)
+    );
+    // The reader's buffer outlives the entry.
+    assert_eq!(&*bytes, b"12345678");
 }
 
 /// A discard drops exactly the entry named, and says whether there was one.

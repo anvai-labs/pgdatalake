@@ -116,6 +116,93 @@ can elect a replacement. Cold ranges survive owner exit within one
 cluster. Only cache transport failures can fall back. A denied, short, changed or otherwise
 invalid provider response still follows the reader error contract.
 
+## Memory budget · 2026-12-15
+
+The reader's memory is to be capped like Spark's: one hard total for its
+tracked allocations, the ratios inside it as placement targets, and borrowing
+between consumers. The review of 2026-12-15 approved measurement and an
+opt-in prototype only; defaults, worker policy, metadata sharing and a shared
+store pattern come back with the measurements. The contract the prototype
+will implement:
+
+* **Cap and coverage.** A cluster-local limit for tracked allocations only:
+  the owner's resident entries (payload plus the 1 KiB charge per file and
+  per range), its transfer buffers, its retired-but-unwritten spill bytes (a
+  charge is released only after the bytes are actually free), and every
+  backend's and worker's front-end grants. Decoder scratch, Arrow and FFI
+  batches, the planner memo (count-bounded), executor memory, allocator
+  retention, kernel and socket memory and the page cache stay outside it and
+  are reported separately.
+* **Invariant.** `owner charged + Σ outstanding grants ≤ cap`. Reserve before
+  allocating; the credit moves with the allocation until its last reference
+  drops or its I/O completes; a shared immutable allocation counts once and
+  each private copy separately; both sides of a copied response are reserved.
+* **Identity and reclaim.** A backend generation is its PID plus its backend
+  start time under an owner epoch. A grant is released when the backend
+  confirms reclamation or when the owner confirms that exact generation is
+  gone. A timer only requests reconciliation; it never resets a credit. The
+  grant table lives in the owner's DSM segment as the authoritative shared
+  state; a replacement owner starts from it as debt and denies new grants
+  until holdings are re-registered or generations are confirmed gone.
+* **Pressure.** An execution reserve that retention may never take keeps room
+  for a bounded read window and a drain path. A grant that cannot be funded
+  skips optional retention, shrinks the read window, then uses the validated
+  fallback with its own reservation; a request that cannot fit the minimum
+  window fails with SQLSTATE 53400, `lakehouse memory budget exhausted`.
+* **Reloads and sources.** A limit applies live as a target: below live
+  charges it blocks growth and starts reclamation, and the status shows use,
+  requested limit, effective limit and debt. A setting is requested by
+  PostgreSQL's own source semantics, never by whether an assign hook ran, and
+  the common ceiling applies to requested and derived envelopes alike.
+
+**Instrumentation (first slice).** Every cache counts, per process, its
+`charged` bytes and entries now; the cumulative `copied` (private copies made
+for a caller: a cached block, or stored metadata by a validated read),
+`served` (bytes handed out of a shared buffer before any copy — a resident
+range, a metadata candidate lookup) and `served_disk` (the same from the
+cold tier; the two are disjoint by tier), `evicted` (dropped to stay under a
+capacity), `released` (dropped for any other reason: a handle's scope, a
+replacement, a discard, an unqualification, a reset or a capacity change —
+the private pool's administrator purge after a persistent HTTP error among
+them), `rejected` (never taken because they could not fit) and `pending`
+(retired, not yet free); the metadata store also samples `held` (bytes of
+entries weighted by their outside references: resident sharing only). Every
+key is `<name>_bytes` in the document. `lakehouse.cache_memory_stats()`
+(extension 1.48, fork only; EXECUTE revoked from PUBLIC, granted explicitly)
+returns them as one jsonb document for the calling backend — a connection
+that has not scanned reads zero everywhere, and `private_spool.budget` is
+the backend's `disk_cache_max_bytes` — while the owner's counters travel
+through a `Status` operation on the owner's socket: `cache_memory_stats()`
+reports them under `owner` (null when no owner is published), with the cold
+tier's budget and charged bytes. The owner's `pending` is a between-request
+sample: it serves one request at a time, and a publish sets and clears the
+figure within its own request, so a status poll never sees a spill in flight
+— it shows what a finished request left unwritten. The private pool's own
+disk service is `private_ranges.served_disk_bytes`, and the `--validated`
+probe asserts it against what the backend reports delivering from its disk
+tier. One `MemoryStats` type feeds every component, so the prototype's
+ledger builds on the same accounting.
+
+The measurement harness, `scripts/perf/memory_budget/`, runs a workload
+against a private preloaded cluster inside a `systemd-run --user --scope`
+cgroup and records what the kernel saw (`memory.current`, `memory.peak`,
+`memory.stat`, `memory.events`, CPU), PSS by process role (postmaster,
+owner, background processes, backends, workers) on a slow pass kept apart
+from timing runs, and the workload's complete output beside the receipt. A
+run directory is claimed by its creation: a launch that finds it held is
+refused before anything starts, and one that loses the claim never stops the
+winner's server or removes its directory. The cluster is stopped and
+confirmed gone (`pg_ctl status` says no server) before its directory is
+removed, a failed workload keeps its exit code, and a failed `initdb` keeps
+its own words. `LH_MEMORY_BUDGET_PORT` moves the port on a shared machine.
+`test_memory_budget.py` pins these paths. Receipts live under
+[`fixtures/memory-budget`](fixtures/memory-budget/README.md). The first
+([`--managed` probe](fixtures/memory-budget/probe-managed.json), 2026-12-15)
+already shows the duplication the review described: each statement's handle
+brings the same 4,437 bytes of metadata into the block cache under its own
+scope and releases them at handle end, while the metadata store holds those
+bytes for the backend's life and serves them on every later scan.
+
 ## Disk tier on mounts · 2026-12-15
 
 The owner's cold ranges move from one anonymous file with a byte budget to

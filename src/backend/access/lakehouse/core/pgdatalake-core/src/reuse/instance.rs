@@ -44,6 +44,9 @@ pub(crate) fn attach_catalog(path: Option<String>, ids: [u32; 4], route: [&[u8];
 }
 
 const MAX_BODY: u64 = 8 * 1024 * 1024;
+/// A status document is a few hundred bytes; this bounds a broken reply.
+/// The host's buffer for it (`lakehouse_instance_status`) is as large.
+pub(crate) const STATUS_MAX: u64 = 16 * 1024;
 
 #[derive(serde::Serialize, serde::Deserialize)]
 enum Operation {
@@ -53,6 +56,8 @@ enum Operation {
     // from a payload returned by the untagged protocol.
     LookupTier,
     Publish,
+    /// The owner's tracked memory as a JSON document (memory plan M0).
+    Status,
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -154,7 +159,7 @@ impl Client {
 #[cfg(target_os = "linux")]
 pub(crate) mod local {
     use super::super::{cold, locked, segments, spill};
-    use super::{Operation, ReaderCache, Request, MAX_BODY};
+    use super::{Operation, ReaderCache, Request, MAX_BODY, STATUS_MAX};
     use std::cell::RefCell;
     use std::io::{self, Read, Write};
     use std::os::fd::AsRawFd;
@@ -198,6 +203,7 @@ pub(crate) mod local {
             Operation::Publish => 0,
             Operation::Lookup => request.size,
             Operation::LookupTier => request.size + 1,
+            Operation::Status => STATUS_MAX,
         };
         if u64::from(size) > limit {
             return Err(io::ErrorKind::InvalidData.into());
@@ -224,7 +230,7 @@ pub(crate) mod local {
             start,
             size,
         } = serde_json::from_slice(buffer)?;
-        if !matches!(op, Operation::Candidate)
+        if !matches!(op, Operation::Candidate | Operation::Status)
             && (size == 0
                 || size > MAX_BODY
                 || start.checked_add(size).is_none_or(|end| end > length)
@@ -254,6 +260,7 @@ pub(crate) mod local {
                 cache.publish(id, length, &tag.into(), start, &bytes);
                 None
             }
+            Operation::Status => Some(cache.status_json().into_bytes()),
         }
         .unwrap_or_default();
         stream.write_all(&(result.len() as u32).to_be_bytes())?;
@@ -305,6 +312,24 @@ pub(crate) mod local {
         let mut warning = None;
         with_store(|store| warning = store.take_warning());
         warning
+    }
+
+    /// Ask the published owner for its status document. None when no owner
+    /// is published or it does not answer.
+    pub(crate) fn status(path: &str) -> Option<Vec<u8>> {
+        exchange(
+            path,
+            &Request {
+                op: Operation::Status,
+                id: [0; 32],
+                length: 0,
+                tag: String::new(),
+                start: 0,
+                size: 0,
+            },
+            &[],
+        )
+        .ok()
     }
 
     pub(crate) fn socket() -> i32 {

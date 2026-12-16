@@ -43,12 +43,7 @@ pub fn enabled() -> bool {
 pub fn clear() {
     #[cfg(feature = "host-integration")]
     crate::reuse::ranges::clear();
-    let mut inner = global().inner.lock().unwrap();
-    inner.map.clear();
-    inner.used = 0;
-    inner.hits = 0;
-    inner.misses = 0;
-    inner.fetched = 0;
+    let _released = global().inner.lock().unwrap().reset();
 }
 
 #[derive(Clone, Hash, PartialEq, Eq)]
@@ -67,6 +62,11 @@ struct CacheInner {
     hits: u64,
     misses: u64,
     fetched: u64,
+    // Tracked memory (memory plan M0): cumulative since start.
+    copied: u64,
+    evicted: u64,
+    released: u64,
+    rejected: u64,
 }
 
 impl BlockCache {
@@ -83,6 +83,10 @@ impl BlockCache {
                 hits: 0,
                 misses: 0,
                 fetched: 0,
+                copied: 0,
+                evicted: 0,
+                released: 0,
+                rejected: 0,
             })),
         }
     }
@@ -104,6 +108,7 @@ impl BlockCache {
         order.sort_unstable_by_key(|&(tick, _)| tick);
         for (tick, cost) in order {
             inner.used -= cost;
+            inner.evicted += cost;
             if inner.used <= max_bytes {
                 inner.map.retain(|_, entry| entry.tick > tick);
                 break;
@@ -267,6 +272,7 @@ impl BlockCache {
         });
         if let Some(bytes) = &hit {
             inner.hits += 1;
+            inner.copied += bytes.len() as u64;
             if key.range.is_some() {
                 drop(inner);
                 crate::storage::delivery_record(|d| {
@@ -290,7 +296,11 @@ impl BlockCache {
     fn fill(&self, io: &StorageIo, sk: CacheKey, bytes: &[u8]) {
         let cost = bytes.len() as u64;
         let mut inner = self.inner.lock().unwrap();
-        if cost == 0 || cost > inner.max_bytes {
+        if cost > inner.max_bytes {
+            inner.rejected += cost;
+            return;
+        }
+        if cost == 0 {
             return;
         }
         // Another miss can fill this key while the store request is in flight.
@@ -308,6 +318,7 @@ impl BlockCache {
             };
             if let Some(entry) = inner.map.remove(&victim) {
                 inner.used -= entry.bytes.len() as u64;
+                inner.evicted += entry.bytes.len() as u64;
             }
         }
         inner.tick += 1;
@@ -355,6 +366,21 @@ impl BlockCache {
         )
     }
 
+    /// Tracked memory of this cache (memory plan M0). Diagnostics only.
+    #[must_use]
+    pub fn memory_stats(&self) -> crate::memory::MemoryStats {
+        let inner = self.inner.lock().unwrap();
+        crate::memory::MemoryStats {
+            charged: inner.used,
+            entries: inner.map.len(),
+            copied: inner.copied,
+            evicted: inner.evicted,
+            released: inner.released,
+            rejected: inner.rejected,
+            ..Default::default()
+        }
+    }
+
     #[must_use]
     pub fn fetched_bytes(&self) -> u64 {
         let inner = self.inner.lock().unwrap();
@@ -393,6 +419,19 @@ pub fn global() -> &'static BlockCache {
 }
 
 impl CacheInner {
+    /// Forget every entry: the hit, miss and fetched counters start over,
+    /// the release is still counted. Returns the bytes released.
+    fn reset(&mut self) -> u64 {
+        let released = self.used;
+        self.map.clear();
+        self.released += released;
+        self.used = 0;
+        self.hits = 0;
+        self.misses = 0;
+        self.fetched = 0;
+        released
+    }
+
     /// Remove every entry kept under the storage handle `scope`. The hit,
     /// miss and fetched counters stay as they are: a closed handle's bytes
     /// are unreachable, so dropping them is no read. Returns the entry
@@ -410,6 +449,7 @@ impl CacheInner {
             }
         });
         self.used = self.used.saturating_sub(freed);
+        self.released += freed;
         (removed, freed)
     }
 }
@@ -797,6 +837,47 @@ mod tests {
         drop(replacement);
         drop(live);
         assert_eq!((cache.stats().3, cache.stats().4), (0, 0));
+    }
+
+    #[test]
+    fn tracked_memory_counts_copies_evictions_releases_and_rejections() {
+        let (_dir, io) = fixture();
+        let cache = BlockCache::new(8);
+        let key = |name| BlockCache::scoped_key(&io, "", name, None);
+        cache.fill(&io, key("first"), b"abcd");
+        assert_eq!(cache.memory_stats().charged, 4);
+        assert_eq!(cache.lookup(&key("first")).unwrap(), b"abcd");
+        assert_eq!(cache.memory_stats().copied, 4);
+        // Larger than the whole cache: never taken, and counted as such.
+        cache.fill(&io, key("large"), b"0123456789");
+        assert_eq!(cache.memory_stats().rejected, 10);
+        cache.fill(&io, key("second"), b"efgh");
+        // A third entry evicts the least recently used one by capacity.
+        cache.fill(&io, key("third"), b"wxyz");
+        assert_eq!(cache.memory_stats().evicted, 4);
+        assert_eq!(cache.memory_stats().charged, 8);
+        assert_eq!(cache.memory_stats().entries, 2);
+        // The handle's own scope goes with the handle: released, not evicted.
+        let _ = cache.inner.lock().unwrap().forget_scope(&io.scope_id);
+        let stats = cache.memory_stats();
+        assert_eq!((stats.charged, stats.entries, stats.released), (0, 0, 8));
+        assert_eq!(stats.evicted, 4);
+    }
+
+    #[test]
+    fn a_reset_releases_what_the_cache_held() {
+        let (_dir, io) = fixture();
+        let cache = BlockCache::new(1 << 20);
+        let key = BlockCache::scoped_key(&io, "", "before", None);
+        cache.fill(&io, key.clone(), b"0123456789");
+        assert!(cache.lookup(&key).is_some());
+        assert_eq!(cache.memory_stats().released, 0);
+        assert_eq!(cache.inner.lock().unwrap().reset(), 10);
+        // The hit/miss/fetched counters start over; the release is still counted.
+        assert_eq!(cache.stats(), (0, 0, 0, 0, 0));
+        let stats = cache.memory_stats();
+        assert_eq!((stats.released, stats.charged), (10, 0));
+        assert!(cache.lookup(&key).is_none());
     }
 
     #[test]

@@ -65,6 +65,7 @@ extern void lakehouse_instance_cache_guc_init(void);
 extern void lakehouse_instance_configure(ScanSession *session, const LakehouseOptions *opts);
 extern ScanSession *lakehouse_import_session(const char *plan, const LakehouseOptions *opts,
 											 char *errbuf, size_t errlen);
+extern char *lakehouse_instance_status(void);
 extern bool lakehouse_read_interrupted(void);
 extern void lakehouse_origin_stats_prepare(void);
 extern void lakehouse_origin_stats_flush(void);

@@ -143,8 +143,47 @@ impl ReaderCache {
         };
         // Release the disk lock before promotion. A partial or corrupt read
         // never enters the resident tier. Existing cold coverage stays valid.
+        locked(&self.pool).served_disk += data.len() as u64;
         self.publish(*id, len, &Arc::from(tag), start, &data);
         Some((Tier::Disk, data))
+    }
+
+    /// Tracked memory of the owner (memory plan M0): what it holds, what it
+    /// retired, and what it served by tier. The host reads it through the
+    /// status operation on the owner's socket. That document is taken between
+    /// requests: the owner serves one request at a time, and a publish sets
+    /// and clears `pending` within its own request, so a status poll never
+    /// sees a spill in flight — `pending` is what a finished request left
+    /// unwritten, not a live sample (memory plan M0; the M2 matrix times the
+    /// service classes from inside the owner).
+    #[cfg(any(test, feature = "host-integration"))]
+    #[must_use]
+    pub fn memory_stats(&self) -> crate::memory::MemoryStats {
+        let index = locked(&self.pool);
+        crate::memory::MemoryStats {
+            charged: index.used,
+            entries: index.files.len(),
+            served: index.served,
+            served_disk: index.served_disk,
+            rejected: index.rejected_bytes,
+            evicted: index.retired_bytes,
+            released: index.released_bytes,
+            pending: index.pending_spill,
+            ..Default::default()
+        }
+    }
+
+    /// The status document served over the socket: the counters above plus
+    /// the cold tier's budget and charged bytes (memory plan M0).
+    #[cfg(feature = "host-integration")]
+    #[must_use]
+    pub fn status_json(&self) -> String {
+        let stats = self.memory_stats();
+        let (budget, charged) = cold(&locked(&self.pool).disk).usage();
+        format!(
+            "{{{}, \"cold_budget\": {budget}, \"cold_charged\": {charged}}}",
+            stats.to_json()[1..].trim_end_matches('}')
+        )
     }
 
     pub(super) fn publish(&self, id: Id, len: u64, tag: &Arc<str>, offset: u64, data: &[u8]) {

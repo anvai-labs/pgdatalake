@@ -25,6 +25,20 @@ def delivery(cur, server):
     return cur.fetchone()[0]
 
 
+def memory(cur):
+    """This backend's tracked cache memory (memory plan M0), read on the
+    backend that ran the step. None where the function does not exist (the
+    stock kit); any other SQL error is real and propagates."""
+    try:
+        cur.execute("SELECT lakehouse.cache_memory_stats()")
+        return cur.fetchone()[0]
+    except psycopg2.Error as error:
+        if error.pgcode != "42883":
+            raise
+        cur.connection.rollback()
+        return None
+
+
 def configure(cur, shared):
     cur.execute("SELECT lakehouse.version()")
     cur.execute("SET lakehouse.stats_source=recorded; SET max_parallel_workers_per_gather=0")
@@ -142,7 +156,12 @@ def mounts_control(cur, traffic, size, files, denied, objects, route, preconditi
         volume = stat.f_blocks * stat.f_frsize
         limit = volume // 10 if volume < 4 << 30 else min(32 << 30, max(4 << 30, volume // 10))
         assert f"mount {default}: limit {limit} bytes (automatic rule)" in log.read_text(), log.read_text()[-3000:]
-        print(json.dumps(dict(step="default", mount=str(default), limit=limit, segments=len(segments(default)))), flush=True)
+        # The owner's counters reach a backend through its status operation
+        # (memory plan M0): charged resident bytes and the cold tier's bytes.
+        owner = sql_one(cur, "SELECT lakehouse.cache_memory_stats()->'owner'")
+        assert isinstance(owner, dict) and owner["charged"] > 0 and owner["cold_charged"] > 0, owner
+        print(json.dumps(dict(step="default", mount=str(default), limit=limit, segments=len(segments(default)),
+                              owner={k: owner[k] for k in ("charged", "entries", "cold_budget", "cold_charged", "served_bytes", "served_disk_bytes")})), flush=True)
 
         # Two directories take whole objects in turn.
         reload(f"{a},{b}")
@@ -330,6 +349,31 @@ def identity_control(cur, traffic, size, files, denied, objects, route, precondi
     read("events", True)
 
 
+def memory_control(db, cursor, run, memory):
+    """The counters belong to the session that ran the step (memory plan M0):
+    a step line carries its own backend's document, never another's. A fresh
+    session's first scan fills its store and serves nothing, however warm the
+    owner is; the long session beside it has served on every scan, so neither
+    document may show the other's figures. Where the function does not exist
+    (the stock kit), there is no document to compare and nothing is asserted.
+    Returns "fork" when the documents were compared, None when skipped."""
+    with closing(psycopg2.connect(dbname=db)) as other:
+        other.autocommit = True
+        with other.cursor() as fresh:
+            configure(fresh, True)
+            run(fresh, "fresh_session_first_scan")
+            run(cursor, "long_session_after")
+            fresh_memory, mine = memory(fresh), memory(cursor)
+    if fresh_memory is None and mine is None:
+        return None
+    assert fresh_memory and mine and fresh_memory != mine, (fresh_memory, mine)
+    assert fresh_memory["block_cache"]["released_bytes"] > 0, fresh_memory
+    assert fresh_memory["metadata_store"]["charged"] > 0, fresh_memory
+    assert fresh_memory["metadata_store"]["copied_bytes"] == 0, fresh_memory
+    assert mine["metadata_store"]["copied_bytes"] > 0, mine
+    return "fork"
+
+
 def control(cur, traffic, size, files, denied, objects, route, preconditions):
     db = cur.connection.info.dbname
     expected = (size, size * (size-1) // 2, 3)
@@ -346,11 +390,12 @@ def control(cur, traffic, size, files, denied, objects, route, preconditions):
     # no single isolated reference transfer.
     cold_bytes = {}
 
-    def record(step, warm, parallel, delta, server=None, probe_bytes=1):
+    def record(step, warm, parallel, delta, server=None, probe_bytes=1, cursor=None):
         data = [(path,n) for path, part, n in traffic if part and path.endswith(".parquet")]
         probes = sum(n == probe_bytes for _, n in data)
         total = sum(n for _, n in data)
-        print(json.dumps(dict(step=step, ranges=len(data), probes=probes, data_bytes=total, delivery=delta)), flush=True)
+        print(json.dumps(dict(step=step, ranges=len(data), probes=probes, data_bytes=total, delivery=delta,
+                              memory=memory(cursor or cur))), flush=True)
         assert len(set(p for p, _ in data)) == files
         served = delta["memory_bytes"] + delta["disk_bytes"]
         # Even a cold scan can serve overlapping requests from earlier
@@ -387,7 +432,7 @@ def control(cur, traffic, size, files, denied, objects, route, preconditions):
             cursor.execute("DROP TABLE answer")
         after = delivery(cursor, True)
         delta = {k: after[k] - before[k] for k in after if k != "version"}
-        return record(step, warm, parallel, delta, probe_bytes=probe_bytes)
+        return record(step, warm, parallel, delta, probe_bytes=probe_bytes, cursor=cursor)
 
     if "--no-owner" in sys.argv:
         cur.execute("SET max_parallel_workers_per_gather=0")
@@ -463,7 +508,8 @@ def control(cur, traffic, size, files, denied, objects, route, preconditions):
                     arm.cur.execute(QUERY + "events")
                     assert tuple(map(int, arm.cur.fetchone())) == expected
                     _, server, _, delta = arm.ledgers()
-                    record("sweep", True, False, delta, server, probe_bytes=2048 if enabled else 1)
+                    record("sweep", True, False, delta, server, cursor=arm.cur,
+                           probe_bytes=2048 if enabled else 1)
                 finally:
                     arm.close()
             denied.add(path)
@@ -484,6 +530,7 @@ def control(cur, traffic, size, files, denied, objects, route, preconditions):
                 "(s3_access_key 'fixture', s3_secret_key 'fixture-secret')")
     run(cur, "mapping_recreated", warm=False)
     run(cur, "mapping_repeat")
+    memory_control(db, cur, run, memory)
     cur.execute("SELECT count(*) FROM pg_stat_activity WHERE backend_type='lakehouse instance cache'")
     assert cur.fetchone() == (1,)
     if "--cost" in sys.argv:

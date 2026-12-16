@@ -357,6 +357,128 @@ fn automatic_validator_requires_a_quoted_s3_digest() {
     ));
 }
 
+#[cfg(feature = "host-integration")]
+#[test]
+fn the_owner_counts_what_it_serves_by_tier_and_what_it_retires() {
+    let cache = ReaderCache::new(4096, 16384);
+    let tag: Arc<str> = Arc::from("\"12345678901234567890123456789012\"");
+    let a = [1; 32];
+    let b = [2; 32];
+    cache.publish(a, 8192, &tag, 12, &[7; 1800]);
+    cache.publish(b, 8192, &tag, 12, &[8; 1800]);
+    let stats = cache.memory_stats();
+    assert_eq!(
+        (stats.entries, stats.charged, stats.pending),
+        (1, 1024 + 1024 + 1800, 0)
+    );
+    assert_eq!(stats.evicted, 1024 + 1024 + 1800);
+    assert_eq!(cache.lookup(&b, 8192, &tag, 12, 100).unwrap().len(), 100);
+    let stats = cache.memory_stats();
+    assert_eq!((stats.served, stats.served_disk), (100, 0));
+    if spill::can_write(&tempfile::tempfile().unwrap(), 1800) {
+        assert_eq!(
+            cache.lookup(&a, 8192, &tag, 12, 1800).unwrap(),
+            vec![7; 1800]
+        );
+        let stats = cache.memory_stats();
+        assert_eq!((stats.served, stats.served_disk), (100, 1800));
+        // Promoted into a resident tier that holds one file: a is resident
+        // now and b, the least recently used, was retired in its place.
+        assert!(locked(&cache.pool).files.contains_key(&a));
+        assert_eq!(
+            (stats.entries, stats.evicted),
+            (1, 2 * (1024 + 1024 + 1800))
+        );
+    }
+}
+
+#[cfg(feature = "host-integration")]
+#[test]
+fn the_range_index_counts_hits_refusals_and_clears() {
+    let cache = ReaderCache::new(4096, 0);
+    let tag: Arc<str> = Arc::from("\"12345678901234567890123456789012\"");
+    cache.publish([1; 32], 8192, &tag, 12, &[7; 1800]);
+    assert_eq!(
+        cache.lookup(&[1; 32], 8192, &tag, 20, 100).unwrap().len(),
+        100
+    );
+    assert_eq!(cache.memory_stats().served, 100, "a resident hit is served");
+    // A range whose charge cannot fit the capacity is refused and counted.
+    cache.publish([2; 32], 8192, &tag, 12, &[8; 4096]);
+    assert_eq!(cache.memory_stats().rejected, 1024 + 4096);
+    // The private pool's reset releases everything it held.
+    let before = super::private_memory_stats();
+    super::set_capacity(4096);
+    let mut held = 0;
+    super::with_test_pool(|index| {
+        index.insert([3; 32], 8192, &tag, 12, &[9; 1800]);
+        held = index.used;
+    });
+    assert!(held > 0);
+    super::set_capacity(0);
+    let after = super::private_memory_stats();
+    assert_eq!((after.released - before.released, after.charged), (held, 0));
+}
+
+#[cfg(feature = "host-integration")]
+#[test]
+fn tracked_memory_counts_retired_and_released_ranges() {
+    let cache = ReaderCache::new(4096, 16384);
+    let tag: Arc<str> = Arc::from("\"12345678901234567890123456789012\"");
+    let a = [1; 32];
+    let b = [2; 32];
+    cache.publish(a, 8192, &tag, 12, &[7; 1800]);
+    cache.publish(b, 8192, &tag, 12, &[8; 1800]);
+    // The second file retired the first (1 KiB per file, per range, payload)
+    // and the spill completed: nothing stays pending.
+    let index = locked(&cache.pool);
+    assert!(!index.files.contains_key(&a));
+    assert_eq!(index.retired_bytes, 1024 + 1024 + 1800);
+    assert_eq!(index.pending_spill, 0);
+    drop(index);
+    assert!(locked(&cache.pool).discard(&b));
+    assert_eq!(locked(&cache.pool).released_bytes, 1024 + 1024 + 1800);
+}
+
+/// A backend-private pool's legacy administrator reset — a persistent HTTP
+/// error on a data read — is a clear path like any other: every entry it
+/// drops is counted as released, not only the failing lease's own.
+#[cfg(feature = "host-integration")]
+#[test]
+fn an_http_error_purge_releases_everything_the_private_pool_held() {
+    let origin = source();
+    set_validation_probe(ValidationProbe::Prefix2KiB);
+    origin.replace(DATA, vec![3; 4096]);
+    open(&origin, "a", 42).get_range(KEY, 8, 16).unwrap();
+    open(&origin, "b", 43).get_range(KEY, 32, 16).unwrap();
+    let before = super::private_memory_stats();
+    assert_eq!(
+        before.entries, 2,
+        "two snapshots' entries in one private pool"
+    );
+    assert!(before.charged > 0);
+    // object_store retries a scripted answer; the 503 keeps coming.
+    for _ in 0..15 {
+        origin.script(DATA, Answer::Status(503));
+    }
+    let warm = open(&origin, "a", 42);
+    assert!(matches!(
+        warm.get_range(KEY, 8, 16),
+        Err(StorageError::Http(_))
+    ));
+    let after = super::private_memory_stats();
+    assert_eq!(
+        (after.charged, after.entries),
+        (0, 0),
+        "the pool was purged"
+    );
+    assert_eq!(
+        after.released - before.released,
+        before.charged,
+        "every dropped entry is counted"
+    );
+}
+
 #[test]
 fn shared_owner_promotes_only_complete_verified_ranges() {
     let cache = ReaderCache::new(4096, 16384);

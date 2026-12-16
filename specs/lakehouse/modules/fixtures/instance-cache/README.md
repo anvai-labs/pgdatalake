@@ -51,6 +51,10 @@ A relative entry was rejected by the setting's check hook. The reset returned
 to the default directory. After an immediate restart the rebuilt index served
 2,887,776 bytes from disk while only the twelve one-byte probes reached the
 origin. Each transition appears as one `lakehouse instance cache:` log line.
+Since the memory instrumentation (2026-12-16) the `default` step also carries
+the owner's counters as a backend reads them through
+`lakehouse.cache_memory_stats()->'owner'`: 487,440 resident bytes in two
+entries and 2,552,400 bytes on the cold tier under its 32 GiB budget.
 
 ## Observations
 

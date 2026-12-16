@@ -26,7 +26,7 @@ SELECT count(DISTINCT routine_name) AS newest_sql_objects
  WHERE routine_schema = 'lakehouse'
    AND routine_name IN ('shadow_integer_join_rows', 'shadow_integer_join_sample', 'shadow_plan_nodes',
                          'table_auto_publish', 'legacy_publish_pending',
-                         'ledger_drop_legacy_segments', 'refresh_distinct');
+                         'ledger_drop_legacy_segments', 'refresh_distinct', 'cache_memory_stats');
 
 -- 1.32's newest objects: the ledger identity (spec 15 §4.3.1) and its
 -- accessor. A configuration SEQUENCE the script mints: the identity must

@@ -262,6 +262,30 @@ input order with `column_name text`, `snapshot_id bigint`, `files_read bigint`,
 `exact boolean`. The size argument limits the sum of active data file
 lengths, in MiB. See [owner workflow and limits](08-maintenance.md#41-refresh-clustered-integer-keys).
 
+## Tracked cache memory (2026-12-15)
+
+Extension 1.48 (fork only) adds the diagnostic
+`lakehouse.cache_memory_stats() RETURNS jsonb`. EXECUTE is revoked from
+PUBLIC when the script runs, as for the owner figures of
+`cache_delivery_stats(true)`: a role needs an explicit grant. The document
+reports the calling backend's tracked cache memory: `block_cache`,
+`metadata_store` and `private_ranges`, each with `charged_bytes` and
+`entries` now and the cumulative `copied_bytes` (private copies made for a
+caller), `served_bytes` (handed out of a shared buffer before any copy) and
+`served_disk_bytes` (the same from the cold tier), `evicted_bytes`,
+`released_bytes`, `rejected_bytes`, `pending_bytes` and `held_bytes`
+([21a](modules/21a-instance-ranges.md#memory-budget--2026-12-15) defines
+each); and `private_spool`, whose `budget` is the backend's
+`disk_cache_max_bytes` read live and whose `charged` is what the spool holds.
+The counters belong to the backend that answers: a connection that has not
+scanned reads zero charged and zero counters in every cache (the spool budget
+is a setting, so it reads its value). `owner` carries the owner's own
+document (resident and cold-tier bytes, served by tier, retired, pending) as
+read through its status operation — the same for every caller — and is null
+when no owner is published or it does not answer. Diagnostics only, never a
+policy input; the memory budget contract is in
+[21a](modules/21a-instance-ranges.md#memory-budget--2026-12-15).
+
 ## Parquet range delivery (2026-12-13)
 
 Extension 1.46 and stock 1.4-fdw add the operator diagnostic

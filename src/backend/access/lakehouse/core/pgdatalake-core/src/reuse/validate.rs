@@ -134,6 +134,14 @@ fn fetch_and_keep(
     Ok((bytes, true))
 }
 
+/// The stored bytes, copied out to the caller once their validation passed:
+/// one place for the copy and its accounting (memory plan M0), on the
+/// sequential path and on the concurrent manifest path alike.
+pub(crate) fn copy_validated(bytes: &[u8]) -> Vec<u8> {
+    store::global().copied(bytes.len() as u64);
+    bytes.to_vec()
+}
+
 fn strong(e_tag: &str) -> bool {
     !e_tag.is_empty() && !e_tag.starts_with("W/")
 }
@@ -195,7 +203,7 @@ fn probe(
             io.get_range_with_meta(key, 0, len)
         };
         if accepted(authority, key, bytes, e_tag, len, reply)? {
-            return Ok((bytes.to_vec(), false));
+            return Ok((copy_validated(bytes), false));
         }
         return fetch_and_keep(io, authority, key);
     }
@@ -203,7 +211,7 @@ fn probe(
     match io.validate(key, e_tag) {
         Ok(Validation::NotModified) => {
             store::record(Event::Reuse);
-            Ok((bytes.to_vec(), false))
+            Ok((copy_validated(bytes), false))
         }
         // The object is another one now: the 206 names its validator and
         // its length.

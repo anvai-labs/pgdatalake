@@ -47,8 +47,35 @@ def check_capacity(cur, traffic, size):
 
 
 
+def memory(cur):
+    """This backend's `lakehouse.cache_memory_stats()`, or None where the
+    function does not exist (the stock kit); any other SQL error propagates.
+    Call it before any SET of the session: the missing-function path rolls back."""
+    try:
+        cur.execute("SELECT lakehouse.cache_memory_stats()")
+        return cur.fetchone()[0]
+    except psycopg2.Error as error:
+        if error.pgcode != "42883":
+            raise
+        cur.connection.rollback()
+        return None
+
+
+def section(cur, key):
+    cur.execute("SELECT lakehouse.cache_memory_stats()->%s", (key,))
+    return cur.fetchone()[0]
+
+
+def delivered(cur):
+    cur.execute("SELECT lakehouse.cache_delivery_stats(true)")
+    return cur.fetchone()[0]
+
+
 def check_validated(cur, traffic, size, files, denied):
     """Isolate the original private policy, including its per-session purge."""
+    # Memory plan M0: the private pool's disk service is visible to SQL on the
+    # fork; the stock kit has no cache_memory_stats().
+    has_memory = memory(cur) is not None
     cur.execute("SET lakehouse.instance_cache=off")
     cur.execute("SET max_parallel_workers_per_gather = 0")
     cur.execute("SELECT pg_size_bytes(current_setting('lakehouse.cross_execution_cache')), "
@@ -79,10 +106,19 @@ def check_validated(cur, traffic, size, files, denied):
             finally:
                 denied.clear()
             continue
+        # A real private spool hit: the SQL counter (memory plan M0) must agree
+        # with what this backend reports delivering from its disk tier.
+        before = None
+        if step == "disk" and has_memory:
+            before = (section(cur, "private_ranges")["served_disk_bytes"], delivered(cur)["disk_bytes"])
         traffic.clear()
         cur.execute(query)
         result = tuple(map(int, cur.fetchone()))
         assert result == (size, size * (size - 1) // 2, 3)
+        if before is not None:
+            served = section(cur, "private_ranges")["served_disk_bytes"] - before[0]
+            disk = delivered(cur)["disk_bytes"] - before[1]
+            assert served == disk > 0, (served, disk)
         data = [(p, n) for p, part, n in traffic if part and p.endswith(".parquet")]
         denied_path = data[0][0]
         probes = sum(n == 1 for _, n in data)
