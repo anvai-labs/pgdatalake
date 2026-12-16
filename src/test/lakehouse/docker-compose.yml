@@ -22,7 +22,7 @@ services:
   # Gen2) and fake-gcs-server (GCS), so store-specific code paths (auth,
   # listing semantics, checksum headers) can be exercised in CI-fast from M3.
   s3:
-    image: chrislusf/seaweedfs:latest
+    image: ${LAKEHOUSE_FIXTURE_S3_IMAGE:-chrislusf/seaweedfs:latest}
     command: >-
       server -dir /data -ip 0.0.0.0
       -s3 -s3.port 9000 -s3.config /etc/seaweedfs/s3.config
@@ -41,7 +41,7 @@ services:
 
   # Create the fixture bucket; proves the access keys actually work.
   s3-setup:
-    image: rclone/rclone:latest
+    image: ${LAKEHOUSE_FIXTURE_RCLONE_IMAGE:-rclone/rclone:latest}
     depends_on:
       s3:
         condition: service_healthy
@@ -55,7 +55,7 @@ services:
     command: mkdir s3:warehouse
 
   azurite:
-    image: mcr.microsoft.com/azure-storage/azurite:latest
+    image: ${LAKEHOUSE_FIXTURE_AZURITE_IMAGE:-mcr.microsoft.com/azure-storage/azurite:latest}
     command: azurite-blob --blobHost 0.0.0.0 --blobPort 10000 --loose --skipApiVersionCheck
     ports:
       - "10000:10000"
@@ -66,7 +66,7 @@ services:
       retries: 30
 
   fake-gcs:
-    image: fsouza/fake-gcs-server:latest
+    image: ${LAKEHOUSE_FIXTURE_GCS_IMAGE:-fsouza/fake-gcs-server:latest}
     command: -scheme http -port 4443 -public-host 127.0.0.1
     ports:
       - "4443:4443"
@@ -74,7 +74,7 @@ services:
   # REST catalog (specs/lakehouse/03-catalog.md: REST is primary). Lakekeeper
   # keeps its own metadata in a small postgres instance managed here.
   lakekeeper-db:
-    image: postgres:16-alpine
+    image: ${LAKEHOUSE_FIXTURE_POSTGRES_IMAGE:-postgres:16-alpine}
     environment:
       POSTGRES_USER: lakekeeper
       POSTGRES_PASSWORD: lakekeeper-password
@@ -88,7 +88,7 @@ services:
       retries: 30
 
   lakekeeper-migrate:
-    image: quay.io/lakekeeper/catalog:latest-main
+    image: ${LAKEHOUSE_FIXTURE_LAKEKEEPER_IMAGE:-quay.io/lakekeeper/catalog:latest-main}
     command: migrate
     environment:
       LAKEKEEPER__PG_DATABASE_URL_READ: postgresql://lakekeeper:lakekeeper-password@lakekeeper-db:5432/catalog
@@ -98,7 +98,7 @@ services:
         condition: service_healthy
 
   lakekeeper:
-    image: quay.io/lakekeeper/catalog:latest-main
+    image: ${LAKEHOUSE_FIXTURE_LAKEKEEPER_IMAGE:-quay.io/lakekeeper/catalog:latest-main}
     command: serve
     depends_on:
       lakekeeper-db:
@@ -120,7 +120,7 @@ services:
   # or keep it running with `up -d trino`. Profiles off by default so the
   # regular fixture stack stays light.
   trino:
-    image: trinodb/trino:484
+    image: ${LAKEHOUSE_FIXTURE_TRINO_IMAGE:-trinodb/trino:484}
     profiles: ["trino"]
     depends_on:
       lakekeeper:

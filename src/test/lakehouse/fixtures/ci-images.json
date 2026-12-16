@@ -1,0 +1,7 @@
+{
+  "s3": "ghcr.io/anvai-labs/pgdatalake-fixtures@sha256:adaf05eb1631e1c495d2551bd17113550256f87441b267189affc1bc137b7501",
+  "s3-setup": "ghcr.io/anvai-labs/pgdatalake-fixtures@sha256:9736594d284aa423f7358a6b50bc0d40ef1cd472c4bcc15eb51cdf7de16450a0",
+  "fake-gcs": "ghcr.io/anvai-labs/pgdatalake-fixtures@sha256:976448786bd63fb5d370da5d7a35c229e15e55ffce5e7657fcf745e2fbcd48a6",
+  "lakekeeper-db": "ghcr.io/anvai-labs/pgdatalake-fixtures@sha256:0bc03fab24a8161117878386882ef7495cfc10d87b21d074a6078b6b59631ec5",
+  "trino": "ghcr.io/anvai-labs/pgdatalake-fixtures@sha256:bdeb3f43db5087b42a45d9dabd6f7daccd160f6b082aa69dd43864820b9ed5f0"
+}

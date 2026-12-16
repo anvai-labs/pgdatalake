@@ -8,13 +8,37 @@ The [core release gates](modules/08a-core-release-gates.md) define the current m
 
 | Tier | Stores | Catalogs | Runs where |
 |---|---|---|---|
-| **CI-fast** (affected PRs, target < 20 min) | SeaweedFS S3 (docker; see Superseded note below), file:// | REST (in-process Lakekeeper container), Hadoop on local FS | GitHub Actions |
-| **CI-matrix** (nightly) | SeaweedFS S3 + Azurite + fake-gcs-server | REST × profiles (generic, Nessie REST, Polaris-style auth mock), Glue (emulated via moto), Hadoop | GitHub Actions nightly |
+| **CI-fast** (affected PRs, target < 20 min) | AWS Emulator, SeaweedFS S3, Azurite, fake-gcs-server, file:// | REST (Lakekeeper), AWS Emulator Glue, Hadoop on local FS | GitHub Actions |
+| **CI-matrix** (planned nightly) | S3, Azure and GCS fixtures as selected by the matrix | REST × profiles (generic, Nessie REST, Polaris-style auth mock), AWS Emulator Glue, Hadoop | Planned GitHub Actions nightly |
 | **CI-cloud** (weekly / pre-release) | real S3, ADLS Gen2, GCS | real Glue, real Nessie, Polaris sandbox, S3 Tables | org cloud account, secrets via OIDC federation |
 
 Azurite and fake-gcs-server are mandatory parity targets — cloud-only code paths
 (auth, listing semantics, checksum headers) must be exercised in CI-fast, not
 just in cloud runs.
+
+The Docker-independent `aws-storage-contract` job exercises the pinned
+official AWS Emulator. It checks an exact conditional byte range, stale ETags,
+create-only writes, concurrent creates, and conditional updates. The stock
+lane uses the same emulator package for its native Glue/S3 adapter and runs
+Lakekeeper interoperability checks against SeaweedFS.
+
+The current Azurite and fake-gcs smoke checks are API-level object
+roundtrips. For broader row-level parity, reuse the generated Parquet
+payloads and expected rows across the three protocols. Materialize each
+test's Iceberg metadata with its provider's root and verify it with the
+native client. Garage is an S3-compatible deployment
+profile and performance candidate. Garage 1.1.0 passed conditional byte
+ranges and the read-only principal control but accepted a repeated
+create-only PUT in the qualification probe. Require the entire storage
+contract before using another S3 provider as the publisher fixture.
+
+Create-only writes express Iceberg's immutable file contract. A provider's
+WORM contract also includes retention, versioned deletion and legal holds.
+Qualify those behaviors on the actual provider before enabling a
+retention-dependent deployment. Emulated permissions and retention features
+provide development coverage. Use pinned storage builds, data scale, storage
+placement and cold or warm state for throughput and latency measurements.
+Report emulator timings as fixture runtime separately.
 
 *(Superseded 2026-11-19: the CI fixture S3 store was originally MinIO. MinIO
 deleted its Docker Hub images in Sept 2026 and quay.io now requires auth for
@@ -35,13 +59,14 @@ The `docs-sentinel` job runs `python3 src/test/lakehouse/test_contract_vectors.p
 push to any branch  -> contract-smoke (source list, sync tests and contract vectors)
 PR to either tier   -> sentinel
                     -> changes -> rust-checks
-                               -> fork-tests  --+
-                               -> stock-tests --+-> build-and-test
-manual datalake-ci  -> all three test jobs and their required checks
+                               -> aws-storage-contract -+
+                               -> fork-tests -----------+-> build-and-test
+                               -> stock-tests ----------+
+manual datalake-ci  -> all qualification jobs and their required checks
 daily on main       -> read-only PostgreSQL drift and conflict report
 ```
 
-A PR that changes the PostgreSQL baseline or CI policy runs all three test jobs,
+A PR that changes the PostgreSQL baseline or CI policy runs all qualification jobs,
 even for an upstream change outside src/. Require the classifier, Rust,
 build and sentinel checks on both tiers. Skipping an unaffected job is
 expected. A failed classifier blocks the PR. On a new base rerun the
@@ -62,16 +87,25 @@ keeps the stock package independent of the fork installation.
 
 Keep the four required check names. Only a successful classifier identifying
 an unaffected PR may skip integration. On a selected run, the required
-`build-and-test` checks both terminal results even after a dependency fails.
-A skipped, cancelled or failed lane cannot pass. Rust remains separately
+`build-and-test` checks the AWS storage contract and both integration results
+even after a dependency fails. A skipped, cancelled or failed lane cannot pass. Rust remains separately
 required. Keep stock artifact names stable for downstream consumers.
 Compare elapsed time and summed runner time separately on full runs.
+
+Provision cached fixture images from a registry that GitHub-hosted PR
+runners can read. The fork and stock jobs authenticate to a configured GHCR
+mirror with a job token scoped to package reads. Keep the default digest
+manifest in the source tree so PRs from forks can resolve it without
+repository variables. Provision stores before installing build dependencies
+so a registry failure surfaces early. The manifest and seeding commands
+are documented in the
+[fixture README](../../src/test/lakehouse/README.md#fixture-registry).
 
 | Tier | Trigger | Contents | Blocking? |
 |---|---|---|---|
 | **quality** | Rust, sync and workflow PRs | fmt, clippy, tests and audit | yes |
 | **CI-fast** | native, Rust, sync and workflow PRs | build, upstream regress and lakehouse regress | yes |
-| **CI-matrix** | nightly on `lakehouse-dev` | full store/auth matrix (§1) | no (alert + fix-next-day contract) |
+| **CI-matrix** | planned nightly on `lakehouse-dev` | full store/auth matrix (§1) | no (alert + fix-next-day contract) |
 | **CI-cloud** | weekly + pre-release | real cloud stores (§1) | yes for releases |
 | **coverage** | nightly on `lakehouse-dev` | Rust `llvm-cov` on pgdatalake-core, C `gcov` on lakehouse dirs, scoped to the lakehouse suites | **no** — trend artifact, threshold alarms only (see below) |
 | **sanitizers** | nightly on `lakehouse-dev` | ASAN/UBSAN build of the lakehouse suites; valgrind one-shard sampling | no, but any sanitizer finding is a **P1 defect** (this class of bug = silent corruption, see 13-review incident) |

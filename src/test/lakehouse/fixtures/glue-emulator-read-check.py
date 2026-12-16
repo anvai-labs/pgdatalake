@@ -396,7 +396,67 @@ def exercise(ready, directory, stream_host=None):
                       "first_scores": observed, "data_file_bytes": len(original)}))
 
 
-def main(binary, *stream_host):
+def s3_contract(ready):
+    """Qualify the pinned server's byte ranges and conditional mutations."""
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+
+    from botocore.exceptions import ClientError
+
+    _, _, _, _, s3, _ = clients(ready)
+    bucket = "lakehouse-fixture-contract"
+    key = "immutable"
+    s3.create_bucket(Bucket=bucket, CreateBucketConfiguration={"LocationConstraint": REGION})
+
+    def precondition_failed(request):
+        try:
+            request()
+        except ClientError as error:
+            assert error.response["ResponseMetadata"]["HTTPStatusCode"] == 412, error
+        else:
+            raise AssertionError("expected S3 to refuse the precondition")
+
+    original = b"Iceberg fixture contract"
+    replacement = b"conditional replacement"
+    tag = s3.put_object(Bucket=bucket, Key=key, Body=original, IfNoneMatch="*")["ETag"]
+    part = s3.get_object(Bucket=bucket, Key=key, Range="bytes=1-5", IfMatch=tag)
+    with part["Body"] as body:
+        assert part["ResponseMetadata"]["HTTPStatusCode"] == 206
+        assert part["ContentRange"] == f"bytes 1-5/{len(original)}"
+        assert body.read() == original[1:6]
+    precondition_failed(lambda: s3.get_object(Bucket=bucket, Key=key, Range="bytes=1-5",
+                                              IfMatch='"stale"'))
+    precondition_failed(lambda: s3.put_object(Bucket=bucket, Key=key, Body=replacement,
+                                              IfNoneMatch="*"))
+    with s3.get_object(Bucket=bucket, Key=key)["Body"] as body:
+        assert body.read() == original
+    s3.put_object(Bucket=bucket, Key=key, Body=replacement, IfMatch=tag)
+    precondition_failed(lambda: s3.put_object(Bucket=bucket, Key=key, Body=original, IfMatch=tag))
+    with s3.get_object(Bucket=bucket, Key=key)["Body"] as body:
+        assert body.read() == replacement
+
+    barrier = Barrier(2)
+    race_key = "conditional-create-race"
+
+    def race(payload):
+        barrier.wait(timeout=5)
+        try:
+            response = s3.put_object(Bucket=bucket, Key=race_key, Body=payload, IfNoneMatch="*")
+            return response["ResponseMetadata"]["HTTPStatusCode"], payload
+        except ClientError as error:
+            return error.response["ResponseMetadata"]["HTTPStatusCode"], payload
+
+    with ThreadPoolExecutor(max_workers=2) as workers:
+        writes = sorted(workers.map(race, (b"first candidate", b"second candidate")))
+    assert [status for status, _ in writes] == [200, 412], writes
+    with s3.get_object(Bucket=bucket, Key=race_key)["Body"] as body:
+        assert body.read() == writes[0][1]
+    print(json.dumps({"case": "aws-emulator-s3-contract", "range": 206, "stale_read": 412,
+                      "duplicate_create": 412, "stale_update": 412, "create_race": [200, 412]}),
+          flush=True)
+
+
+def main(binary, *stream_host, s3_only=False):
     with tempfile.TemporaryDirectory() as temp:
         work = Path(temp)
         path = work / "emulator.log"
@@ -417,7 +477,8 @@ def main(binary, *stream_host):
                     ready = event.get("fields", event)
                     if ready.get("message") == "emulator server information":
                         env["SSL_CERT_FILE"] = ready["ca_file"]
-                        subprocess.run([sys.executable, __file__, "--worker", str(work / "orders"), *stream_host], env=env,
+                        worker = ["--s3-contract-worker"] if s3_only else ["--worker", str(work / "orders"), *stream_host]
+                        subprocess.run([sys.executable, __file__, *worker], env=env,
                                        input=json.dumps(ready), text=True, check=True)
                         return
                 time.sleep(0.2)
@@ -441,5 +502,9 @@ if __name__ == "__main__":
                bytes.fromhex(receipt), origin, bytes.fromhex(request))
     elif sys.argv[1:2] == ["--worker"]:
         exercise(json.load(sys.stdin), Path(sys.argv[2]), *sys.argv[3:])
+    elif sys.argv[1:2] == ["--s3-contract-worker"]:
+        s3_contract(json.load(sys.stdin))
+    elif sys.argv[1:2] == ["--s3-contract"]:
+        main(Path(sys.argv[2]).resolve(strict=True), s3_only=True)
     else:
         main(Path(sys.argv[1]).resolve(strict=True), *sys.argv[2:])

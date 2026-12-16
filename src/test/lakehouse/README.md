@@ -26,6 +26,66 @@ Hub images in Sept 2026; see the Superseded note in specs/lakehouse/10-testing.m
 server + the `lakehouse` extension; see specs/lakehouse/12-roadmap.md for the
 milestone gates and specs/lakehouse/RULES.md §9 for the smoke-test ceremony.
 
+## Fixture registry
+
+Both integration jobs default to the checked-in [CI image manifest](fixtures/ci-images.json).
+Maintainers can preview a replacement with the `LAKEHOUSE_FIXTURE_IMAGES`
+repository variable. A fork pull request can run without repository
+variables, so update the checked-in manifest to roll out new digests to
+every job. The manifest pairs Compose service names with registry references
+pinned by SHA-256 digest. It covers the five fixtures mirrored from Docker
+Hub. Azurite and Lakekeeper default to the Microsoft and Quay registries.
+
+From a host with the tested linux/amd64 images cached, preview the mirror
+then publish with credentials for an approved registry namespace. The
+mirror tool reads the source images from the local cache and prints the
+actual destination digests. All five tagged images share one package so
+its pull access can be managed together.
+
+```sh
+python3 scripts/lakehouse_fixture_images.py mirror ghcr.io/anvai-labs/pgdatalake-fixtures
+python3 scripts/lakehouse_fixture_images.py mirror ghcr.io/anvai-labs/pgdatalake-fixtures \
+  --publish > lakehouse-fixture-images.json
+```
+
+In the [GHCR fixture package settings](https://github.com/orgs/anvai-labs/packages/container/pgdatalake-fixtures/settings),
+grant `anvai-labs/pgdatalake` at least **Read** under **Manage Actions access**.
+The package can stay private. Both integration jobs use their read-only
+`GITHUB_TOKEN` to authenticate to GHCR, including on fork pull requests.
+Publish only upstream public fixture images to this package because fork
+workflows can pull its contents. Verify each manifest reference from an
+authorized runner before updating the checked-in pins or setting the variable.
+
+```sh
+gh variable set LAKEHOUSE_FIXTURE_IMAGES --repo anvai-labs/pgdatalake \
+  < lakehouse-fixture-images.json
+```
+
+The same manifest can configure a local run in a shell with Docker Compose.
+
+```sh
+python3 scripts/lakehouse_fixture_images.py environment < lakehouse-fixture-images.json > fixture-images.env
+set -a
+. ./fixture-images.env
+set +a
+make lakehouse-up
+```
+
+## Native AWS Emulator
+
+The fork and stock integration fixtures cover the native provider API
+differences. Separately, the official AWS Emulator can verify the S3 fixture
+contract on loopback without Docker or an AWS account. Use `boto3==1.41.5`
+and the pinned emulator binary from the CI setup action.
+
+```sh
+python3 src/test/lakehouse/fixtures/glue-emulator-read-check.py --s3-contract /path/to/aws-emulator
+```
+
+The stock job also runs the full Glue/S3 reader fixture against the same
+emulator version. These checks qualify the selected API behaviors for
+development. Real-provider retention and performance have separate lanes.
+
 ## Bound FDW read pilot
 
 Start the fixture services and Trino, then run `python3 src/test/lakehouse/fixtures/scoped-read-check.py`
