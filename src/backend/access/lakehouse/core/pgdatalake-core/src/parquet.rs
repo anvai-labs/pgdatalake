@@ -9036,105 +9036,121 @@ mod pos_delete_applicability_tests {
         use parquet::arrow::ArrowWriter;
         use parquet::file::properties::WriterProperties;
 
-        let id = Arc::new(Int64Array::from_iter_values(
-            (0..257).chain(514..771).chain(257..514),
-        ));
-        let batch = RecordBatch::try_from_iter([
-            ("id", id.clone() as arrow::array::ArrayRef),
-            ("score", id as arrow::array::ArrayRef),
-        ])
-        .unwrap();
-        let properties = WriterProperties::builder()
-            .set_max_row_group_row_count(Some(257))
-            .build();
-        let mut writer =
-            ArrowWriter::try_new(Vec::new(), batch.schema(), Some(properties)).unwrap();
-        writer.write(&batch).unwrap();
-        let data = Bytes::from(writer.into_inner().unwrap());
-        let builder = ParquetRecordBatchReaderBuilder::try_new(data.clone()).unwrap();
-        let middle = builder.metadata().row_group(1);
-        let (start, _) = middle.column(0).byte_range();
-        let (last, len) = middle.column(1).byte_range();
-        let skipped = start as usize..(last + len) as usize;
-        let fixture = RangeFixture::new(data.to_vec());
-        let mut io = fixture.io.clone();
-        io.group_read_policy = GroupReadPolicy::from_settings(32_768, 9_000);
-        let pred = ScanPredicate::PruningOnly(Box::new(ScanPredicate::Lt {
-            field: "id".into(),
-            value: 514.into(),
-        }));
-        // All three groups fit in one Arrow batch. The same delete state and
-        // residual are applied to full coverage and to the first and last groups.
-        let scan = |io: &StorageIo, predicate: Option<&ScanPredicate>| {
-            let deletes = RowDeletes {
-                positions: [3, 260, 518].into(),
-                deletion_vector: Some(Arc::new([4, 261, 519].into())),
-                ..RowDeletes::default()
-            };
-            let mut rows = ParquetRows::open_internal(
-                io,
-                "data",
-                &["id", "score"],
-                deletes,
-                predicate,
-                Box::leak(Box::new(BlockCache::new(0))),
-                None,
-            )
+        // Fit the original target, then cross two default batch boundaries per group.
+        for group in [257_u64, 2049] {
+            let second = 2 * group;
+            let end = 3 * group;
+            let id = Arc::new(Int64Array::from_iter_values(
+                (0..group)
+                    .chain(second..end)
+                    .chain(group..second)
+                    .map(|id| id as i64),
+            ));
+            let batch = RecordBatch::try_from_iter([
+                ("id", id.clone() as arrow::array::ArrayRef),
+                ("score", id as arrow::array::ArrayRef),
+            ])
             .unwrap();
-            let after_footer = fixture.ranges().len();
-            let mut result = Vec::new();
-            while let Some(batch) = rows.next_batch().unwrap() {
-                for row in batch.live_idx {
-                    let index = row as usize;
-                    let id = batch.cols[0].i64s[index];
-                    if id < 514 {
-                        result.push((
-                            batch.start_abs + u64::from(row),
-                            id,
-                            batch.cols[1].i64s[index],
-                        ));
+            let properties = WriterProperties::builder()
+                .set_max_row_group_row_count(Some(group as usize))
+                .build();
+            let mut writer =
+                ArrowWriter::try_new(Vec::new(), batch.schema(), Some(properties)).unwrap();
+            writer.write(&batch).unwrap();
+            let data = Bytes::from(writer.into_inner().unwrap());
+            let builder = ParquetRecordBatchReaderBuilder::try_new(data.clone()).unwrap();
+            let middle = builder.metadata().row_group(1);
+            let (start, _) = middle.column(0).byte_range();
+            let (last, len) = middle.column(1).byte_range();
+            let skipped = start as usize..(last + len) as usize;
+            let fixture = RangeFixture::new(data.to_vec());
+            let mut io = fixture.io.clone();
+            io.group_read_policy = GroupReadPolicy::from_settings(32_768, 9_000);
+            let pred = ScanPredicate::PruningOnly(Box::new(ScanPredicate::Lt {
+                field: "id".into(),
+                value: (second as i64).into(),
+            }));
+            // The same delete state and
+            // residual are applied to full coverage and to the first and last groups.
+            let scan = |io: &StorageIo, predicate: Option<&ScanPredicate>| {
+                let deletes = RowDeletes {
+                    positions: [3, group + 3, second + 4].into(),
+                    deletion_vector: Some(Arc::new([4, group + 4, second + 5].into())),
+                    ..RowDeletes::default()
+                };
+                let mut rows = ParquetRows::open_internal(
+                    io,
+                    "data",
+                    &["id", "score"],
+                    deletes,
+                    predicate,
+                    Box::leak(Box::new(BlockCache::new(0))),
+                    None,
+                )
+                .unwrap();
+                let after_footer = fixture.ranges().len();
+                let mut result = Vec::new();
+                let mut pulls = 0;
+                while let Some(batch) = rows.next_batch().unwrap() {
+                    pulls += 1;
+                    for row in batch.live_idx {
+                        let index = row as usize;
+                        let id = batch.cols[0].i64s[index];
+                        if id < second as i64 {
+                            result.push((
+                                batch.start_abs + u64::from(row),
+                                id,
+                                batch.cols[1].i64s[index],
+                            ));
+                        }
                     }
                 }
+                (
+                    result,
+                    pulls,
+                    rows.row_groups_pruned,
+                    fixture.ranges()[after_footer..].to_vec(),
+                )
+            };
+            let (control, _, full_pruned, full_reads) = scan(&io, None);
+            let (observed, pulls, pruned, reads) = scan(&io, Some(&pred));
+            let mut large = io.clone();
+            large.decode_batch_rows = DecodeBatchRows::new(131_072).unwrap();
+            let (large_rows, large_pulls, large_pruned, large_reads) = scan(&large, Some(&pred));
+            assert_eq!(large_pruned, pruned);
+            assert_eq!(large_rows, observed);
+            if group > 1024 {
+                assert!(large_pulls < pulls);
             }
-            (
-                result,
-                rows.row_groups_pruned,
-                fixture.ranges()[after_footer..].to_vec(),
-            )
-        };
-        let (control, full_pruned, full_reads) = scan(&io, None);
-        let (observed, pruned, reads) = scan(&io, Some(&pred));
-        let mut large = io.clone();
-        large.decode_batch_rows = DecodeBatchRows::new(131_072).unwrap();
-        let (large_rows, large_pruned, _) = scan(&large, Some(&pred));
-        assert_eq!(large_pruned, pruned);
-        assert_eq!(large_rows, observed);
-        let expected: Vec<_> = (0..257)
-            .chain(514..771)
-            .filter(|pos| ![3, 4, 518, 519].contains(pos))
-            .map(|pos| {
-                let id = if pos < 257 { pos } else { pos - 257 } as i64;
-                (pos, id, id)
-            })
-            .collect();
-        assert_eq!((full_pruned, pruned), (0, 1));
-        assert_eq!(control, expected);
-        assert_eq!(observed, expected);
-        let overlaps =
-            |read: &std::ops::Range<usize>| read.start < skipped.end && skipped.start < read.end;
-        assert!(full_reads.iter().any(overlaps));
-        assert!(reads.iter().all(|read| !overlaps(read)));
-        let bytes = |ranges: &[std::ops::Range<usize>]| {
-            ranges.iter().map(std::ops::Range::len).sum::<usize>()
-        };
-        eprintln!(
-            "post-footer data ranges: full={} GETs/{} bytes, pruned={} GETs/{} bytes",
-            full_reads.len(),
-            bytes(&full_reads),
-            reads.len(),
-            bytes(&reads)
-        );
-        assert!(bytes(&reads) < bytes(&full_reads));
+            let expected: Vec<_> = (0..group)
+                .chain(second..end)
+                .filter(|pos| ![3, 4, second + 4, second + 5].contains(pos))
+                .map(|pos| {
+                    let id = if pos < group { pos } else { pos - group } as i64;
+                    (pos, id, id)
+                })
+                .collect();
+            assert_eq!((full_pruned, pruned), (0, 1));
+            assert_eq!(control, expected);
+            assert_eq!(observed, expected);
+            let overlaps = |read: &std::ops::Range<usize>| {
+                read.start < skipped.end && skipped.start < read.end
+            };
+            assert!(full_reads.iter().any(overlaps));
+            assert!(reads.iter().all(|read| !overlaps(read)));
+            assert!(large_reads.iter().all(|read| !overlaps(read)));
+            let bytes = |ranges: &[std::ops::Range<usize>]| {
+                ranges.iter().map(std::ops::Range::len).sum::<usize>()
+            };
+            eprintln!(
+                "post-footer data ranges: full={} GETs/{} bytes, pruned={} GETs/{} bytes",
+                full_reads.len(),
+                bytes(&full_reads),
+                reads.len(),
+                bytes(&reads)
+            );
+            assert!(bytes(&reads) < bytes(&full_reads));
+        }
     }
 
     #[test]
