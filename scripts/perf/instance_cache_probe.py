@@ -449,10 +449,17 @@ def budget_control(cur, traffic, size, files, denied, objects, route, preconditi
     document = wait_for(lambda d: d["records"] > 0, "an open handle retained nothing under the budget")
     assert document["holders"][0]["pid"] == sql_one(cur, "SELECT pg_backend_pid()"), document
     funded = document["retention_bytes"] + document["execution_bytes"]
+    me = sql_one(cur, "SELECT pg_backend_pid()")
     cur.execute("CLOSE held")
     cur.execute("ROLLBACK")
-    wait_for(lambda d: d["records"] == 0, "the handle's end never returned its credit")
-    print(json.dumps(dict(step="budget_handle", funded=funded, records_after=0)), flush=True)
+    # This backend's credit goes back at its handle's end; the owner's own
+    # retained ranges are funded too, and persist beyond any one handle.
+    wait_for(lambda d: not any(h["pid"] == me for h in d["holders"]),
+             "the handle's end never returned this backend's credit")
+    assert sql_one(cur, "SELECT (lakehouse.cache_memory_stats()->'block_cache'->>'charged')::bigint") == 0
+    owners = [h for h in memory()["holders"] if h["holder"] == "owner"]
+    print(json.dumps(dict(step="budget_handle", funded=funded,
+                          owner_reservations=sum(h["reservations"] for h in owners))), flush=True)
 
     # The pair is no session setting.
     for statement in ("SET lakehouse.memory_total = '1GB'", "SET lakehouse.memory_execution_reserve = 0.5",
@@ -515,7 +522,13 @@ def budget_control(cur, traffic, size, files, denied, objects, route, preconditi
         worker.join(30)
         wait_for(lambda d: not any(h["pid"] == pid for h in d["holders"]),
                  "the killed backend's credit was never reclaimed")
-        document = wait_for(lambda d: d["debt_bytes"] == 0, "the debt never drained")
+        # The cap returns to the configuration file's value: the owner's own
+        # retained credit is larger than the 2 kB cap by design.
+        cur.execute("ALTER SYSTEM RESET lakehouse.memory_total")
+        cur.execute("SELECT pg_reload_conf()")
+        assert cur.fetchone() == (True,)
+        document = wait_for(lambda d: d["total_bytes"] == total and d["debt_bytes"] == 0,
+                            "the reset cap or the drained debt never arrived")
         print(json.dumps(dict(step="budget_killed_backend", held=held["records"], debt_after=0)), flush=True)
     finally:
         # A query still running on the victim's thread would block close():
@@ -533,12 +546,11 @@ def budget_control(cur, traffic, size, files, denied, objects, route, preconditi
     scan()
     document = wait_for(lambda d: d["epoch"] == old_epoch + 1, "no successor owner carried the table", seconds=30)
     assert not document["recovering"], document
-    cur.execute("ALTER SYSTEM RESET lakehouse.memory_total")
     cur.execute("ALTER SYSTEM RESET lakehouse.memory_execution_reserve")
     cur.execute("SELECT pg_reload_conf()")
     assert cur.fetchone() == (True,)
-    document = wait_for(lambda d: d["total_bytes"] == total, "the reset never reached the owner")
-    print(json.dumps(dict(step="budget_owner_replaced", epoch=document["epoch"])), flush=True)
+    wait_for(lambda d: d["execution_reserve_bytes"] == int(total * 0.25), "the reserve reset never reached the owner")
+    print(json.dumps(dict(step="budget_owner_replaced", epoch=memory()["epoch"])), flush=True)
 
 
 def control(cur, traffic, size, files, denied, objects, route, preconditions):

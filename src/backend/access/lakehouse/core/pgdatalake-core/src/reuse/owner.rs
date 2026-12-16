@@ -9,6 +9,17 @@ use std::sync::Arc;
 pub struct ReaderCache {
     pub(super) pool: Pool,
     pub(super) meter: Option<RangeWaitMeter>,
+    /// A backend-private pool asks the owner for credit before it retains
+    /// (memory plan M1); the owner's own pool is funded through its ledger.
+    budgeted: bool,
+}
+
+/// Return credit of entries that died to the owner, outside any pool's
+/// lock: the private pool's front-end acknowledges over the socket.
+pub(super) fn credit_back(reservations: impl IntoIterator<Item = u64>) {
+    for reservation in reservations {
+        crate::memory::front::release(reservation);
+    }
 }
 
 impl ReaderCache {
@@ -31,6 +42,7 @@ impl ReaderCache {
         Self {
             pool: Arc::new(std::sync::Mutex::new(index)),
             meter: None,
+            budgeted: false,
         }
     }
 
@@ -55,6 +67,7 @@ impl ReaderCache {
             Self {
                 pool: self.pool.clone(),
                 meter: Some(meter.clone()),
+                budgeted: self.budgeted,
             },
             meter,
         )
@@ -76,6 +89,7 @@ impl ReaderCache {
         Self {
             pool: Arc::new(std::sync::Mutex::new(index)),
             meter: None,
+            budgeted: false,
         }
     }
 
@@ -83,6 +97,7 @@ impl ReaderCache {
         Self {
             pool: pool.clone(),
             meter: None,
+            budgeted: true,
         }
     }
 
@@ -186,24 +201,72 @@ impl ReaderCache {
         )
     }
 
-    pub(super) fn publish(&self, id: Id, len: u64, tag: &Arc<str>, offset: u64, data: &[u8]) {
+    /// Retain a range. Returns the credit of files that died outright or
+    /// were spilled, for the caller to acknowledge; a retired file's credit
+    /// stays with it until its spill.
+    pub(super) fn publish(
+        &self,
+        id: Id,
+        len: u64,
+        tag: &Arc<str>,
+        offset: u64,
+        data: &[u8],
+    ) -> Vec<u64> {
+        // Credit before the allocation, asked outside the pool's lock: the
+        // owner's answer is a socket round trip. The charge covers the
+        // range and, should the file be new, the file's own record; the
+        // entry carries the reservation until the file dies.
+        let charge = 2 * super::OVERHEAD + data.len() as u64;
+        let credit = if self.budgeted {
+            crate::memory::front::acquire(charge)
+        } else {
+            crate::memory::front::Credit::Unbudgeted
+        };
+        let reservation = match credit {
+            crate::memory::front::Credit::Granted(reservation) => Some(reservation),
+            crate::memory::front::Credit::Refused => {
+                // Optional retention is the first thing pressure gives up.
+                locked(&self.pool).rejected_bytes += charge;
+                return Vec::new();
+            }
+            crate::memory::front::Credit::Unbudgeted => None,
+        };
+        self.publish_funded(id, len, tag, offset, data, reservation)
+    }
+
+    /// Retain a range funded by a reservation the caller took: the owner
+    /// funds its own pool through its ledger. Same returns as `publish`.
+    pub(super) fn publish_funded(
+        &self,
+        id: Id,
+        len: u64,
+        tag: &Arc<str>,
+        offset: u64,
+        data: &[u8],
+        reservation: Option<u64>,
+    ) -> Vec<u64> {
+        let mut dead = Vec::new();
         if data.is_empty()
             || offset
                 .checked_add(data.len() as u64)
                 .is_none_or(|end| end > len)
         {
-            return;
+            dead.extend(reservation);
+            return dead;
         }
         let mut index = locked(&self.pool);
         // A slow disk must not leave a retired cache per publisher. Misses
         // racing the spill may still return their authorized provider data.
         if index.pending_spill != 0 {
-            return;
+            drop(index);
+            dead.extend(reservation);
+            return dead;
         }
         loop {
-            index.insert(id, len, tag, offset, data);
+            index.insert(id, len, tag, offset, data, reservation);
+            dead.append(&mut index.reservations);
             if index.evicted.is_empty() {
-                return;
+                return dead;
             }
             let disk = index.disk.clone();
             let retired = std::mem::take(&mut index.evicted);
@@ -211,6 +274,8 @@ impl ReaderCache {
             drop(index);
             for (key, file) in retired {
                 cold(&disk).spill(key, &file);
+                // The spilled file's bytes are gone: its credit goes back.
+                dead.extend(file.reservations);
             }
             index = locked(&self.pool);
             index.pending_spill = 0;

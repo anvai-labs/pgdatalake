@@ -368,7 +368,7 @@ impl Client {
 pub(crate) mod local {
     use super::super::{cold, locked, segments, spill};
     use super::{GrantClass, Operation, ReaderCache, Request, MAX_BODY, STATUS_MAX};
-    use crate::memory::admission::{BackendGeneration, Limits, ReservationId};
+    use crate::memory::admission::{BackendGeneration, Class, Holder, Limits, ReservationId};
     use crate::memory::host::{self, Host, Liveness};
     use std::cell::RefCell;
     use std::io::{self, Read, Write};
@@ -438,6 +438,16 @@ pub(crate) mod local {
     struct Owner {
         cache: ReaderCache,
         memory: Memory,
+        /// Replay keys for the owner's own reservations: each is unique,
+        /// so none is ever taken for a retry of another.
+        next_key: u32,
+    }
+
+    /// What the owner's ledger said to one of its own allocations.
+    enum Funding {
+        Unbudgeted,
+        Refused,
+        Granted(ReservationId),
     }
 
     /// The client's generation as the kernel names it: the peer credentials
@@ -547,23 +557,73 @@ pub(crate) mod local {
                 .map(|(n, tag)| [n.to_be_bytes().as_slice(), tag.as_bytes()].concat()),
             Operation::Lookup => owner.cache.lookup(id, *length, tag, *start, *size),
             Operation::LookupTier => {
-                if let Some((tier, data)) = owner.cache.lookup_tier(id, *length, tag, *start, *size)
-                {
-                    stream.write_all(&((data.len() as u32) + 1).to_be_bytes())?;
-                    stream.write_all(&data)?;
-                    return stream.write_all(&[match tier {
-                        super::Tier::Memory => 1,
-                        super::Tier::Disk => 2,
-                    }]);
+                // The copy the owner hands out is its own allocation: funded
+                // before it is made, released once written. Unfunded, the
+                // client reads the provider itself.
+                let copy = owner.fund(Class::Execution, *size);
+                let found = if matches!(copy, Funding::Refused) {
+                    None
+                } else {
+                    owner.cache.lookup_tier(id, *length, tag, *start, *size)
+                };
+                match found {
+                    None => {
+                        owner.settle(copy);
+                        None
+                    }
+                    Some((tier, data)) => {
+                        let written = stream
+                            .write_all(&((data.len() as u32) + 1).to_be_bytes())
+                            .and_then(|()| stream.write_all(&data))
+                            .and_then(|()| {
+                                stream.write_all(&[match tier {
+                                    super::Tier::Memory => 1,
+                                    super::Tier::Disk => 2,
+                                }])
+                            });
+                        drop(data);
+                        owner.settle(copy);
+                        return written;
+                    }
                 }
-                None
             }
             Operation::Publish => {
+                // Credit before the allocation: the body in transit is
+                // execution, the entry it may become is retention, carried
+                // by its file until the file dies. A publish that cannot be
+                // funded is dropped: retention is optional.
+                let body = owner.fund(Class::Execution, *size);
+                let retained = owner.fund(Class::Retention, 2 * super::super::OVERHEAD + *size);
+                if matches!(body, Funding::Refused) || matches!(retained, Funding::Refused) {
+                    // An empty reply, as a dropped publish always gives.
+                    owner.settle(body);
+                    owner.settle(retained);
+                    stream.write_all(&0u32.to_be_bytes())?;
+                    return Ok(());
+                }
                 let mut bytes = vec![0; *size as usize];
-                stream.read_exact(&mut bytes)?;
-                owner
-                    .cache
-                    .publish(*id, *length, &tag.as_str().into(), *start, &bytes);
+                let read = stream.read_exact(&mut bytes);
+                if let Err(error) = read {
+                    drop(bytes);
+                    owner.settle(body);
+                    owner.settle(retained);
+                    return Err(error);
+                }
+                let reservation = match retained {
+                    Funding::Granted(id) => Some(id.get()),
+                    _ => None,
+                };
+                let dead = owner.cache.publish_funded(
+                    *id,
+                    *length,
+                    &tag.as_str().into(),
+                    *start,
+                    &bytes,
+                    reservation,
+                );
+                drop(bytes);
+                owner.settle(body);
+                owner.settle_dead(dead);
                 None
             }
             Operation::Status => Some(owner.status_json().into_bytes()),
@@ -577,6 +637,40 @@ pub(crate) mod local {
     }
 
     impl Owner {
+        /// Fund one of the owner's own allocations before it is made: the
+        /// body a publish carries, the entry it may become, the copy a
+        /// lookup hands out. No budget is `Unbudgeted`; the ledger's
+        /// refusal is `Refused`, and the allocation is then not made.
+        fn fund(&mut self, class: Class, bytes: u64) -> Funding {
+            let Memory::On(host) = &mut self.memory else {
+                return Funding::Unbudgeted;
+            };
+            let key = self.next_key;
+            self.next_key = key.wrapping_add(1);
+            match std::num::NonZeroU64::new(bytes)
+                .and_then(|bytes| host.reserve(Holder::Owner, class, bytes, key).ok())
+            {
+                Some(id) => Funding::Granted(id),
+                None => Funding::Refused,
+            }
+        }
+
+        /// An allocation is gone: its credit goes back to the ledger.
+        fn settle(&mut self, funding: Funding) {
+            if let (Funding::Granted(id), Memory::On(host)) = (funding, &mut self.memory) {
+                let _ = host.release(Holder::Owner, id);
+            }
+        }
+
+        /// Entries the cache dropped: their credit goes back.
+        fn settle_dead(&mut self, dead: Vec<u64>) {
+            if let Memory::On(host) = &mut self.memory {
+                for id in dead {
+                    let _ = host.release(Holder::Owner, ReservationId::from(id));
+                }
+            }
+        }
+
         /// The status document with the budget under `memory`: null without
         /// one, the reason when the table is fenced.
         fn status_json(&self) -> String {
@@ -639,6 +733,7 @@ pub(crate) mod local {
             Owner {
                 cache: ReaderCache::with_store(memory, store),
                 memory: budget,
+                next_key: 0,
             },
         )));
         Ok(())

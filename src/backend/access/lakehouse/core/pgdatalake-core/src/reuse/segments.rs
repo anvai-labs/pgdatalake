@@ -2042,6 +2042,7 @@ mod tests {
             tick: 0,
             cost: 0,
             blocks: blocks.into_iter().collect(),
+            reservations: Vec::new(),
         }
     }
 

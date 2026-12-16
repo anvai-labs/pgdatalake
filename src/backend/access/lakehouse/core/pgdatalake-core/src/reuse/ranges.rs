@@ -159,15 +159,13 @@ pub(crate) fn set_capacity(bytes: u64) {
         if bytes == 0 {
             cold(&index.disk).clear();
             index.disqualified = false;
-            index.files.clear();
-            index.order.clear();
-            index.released_bytes += index.used;
-            index.used = 0;
+            forget_all(&mut index);
         } else {
             index.trim(0, TrimReason::CapacityChange);
             index.evicted.clear();
         }
     });
+    released();
 }
 
 #[cfg(feature = "host-integration")]
@@ -175,11 +173,30 @@ pub(crate) fn clear() {
     STORE.with(|pool| {
         let mut index = locked(pool);
         cold(&index.disk).clear();
-        index.files.clear();
-        index.order.clear();
-        index.released_bytes += index.used;
-        index.used = 0;
+        forget_all(&mut index);
     });
+    released();
+}
+
+/// Every file gone at once: their credit joins the release pass.
+fn forget_all(index: &mut Index) {
+    index.reservations.extend(
+        index
+            .files
+            .values()
+            .flat_map(|file| file.reservations.iter().copied()),
+    );
+    index.files.clear();
+    index.order.clear();
+    index.released_bytes += index.used;
+    index.used = 0;
+}
+
+/// Return the credit of files that died, outside the pool's lock.
+#[cfg(feature = "host-integration")]
+fn released() {
+    let dead = STORE.with(|pool| std::mem::take(&mut locked(pool).reservations));
+    owner::credit_back(dead);
 }
 
 // A conservative per-file and per-range charge for B-tree nodes, keys,
@@ -192,6 +209,9 @@ struct File {
     tick: u64,
     cost: u64,
     blocks: BTreeMap<u64, Box<[u8]>>,
+    /// Reservations that funded this file under the tracked budget (memory
+    /// plan M1), one per inserted range; released when the file is gone.
+    reservations: Vec<u64>,
 }
 
 impl File {
@@ -255,6 +275,8 @@ pub(crate) struct Index {
     used: u64,
     tick: u64,
     files: BTreeMap<Id, File>,
+    /// Credit of files that died outright, for the next release pass.
+    reservations: Vec<u64>,
 }
 
 #[derive(Clone, Copy)]
@@ -270,6 +292,7 @@ impl Index {
             self.used -= file.cost;
             self.released_bytes += file.cost;
             self.order.remove(&(file.tick, *id));
+            self.reservations.extend(file.reservations);
             true
         } else {
             false
@@ -287,10 +310,14 @@ impl Index {
                 match reason {
                     TrimReason::Admission => {
                         self.retired_bytes += file.cost;
+                        // Retired, not gone: its credit stays until the spill.
                         self.evicted.push((id, file));
                     }
                     #[cfg(feature = "host-integration")]
-                    TrimReason::CapacityChange => self.released_bytes += file.cost,
+                    TrimReason::CapacityChange => {
+                        self.released_bytes += file.cost;
+                        self.reservations.extend(file.reservations);
+                    }
                 }
             }
         }
@@ -310,7 +337,15 @@ impl Index {
         Some(data)
     }
 
-    fn insert(&mut self, id: Id, len: u64, tag: &Arc<str>, offset: u64, data: &[u8]) {
+    fn insert(
+        &mut self,
+        id: Id,
+        len: u64,
+        tag: &Arc<str>,
+        offset: u64,
+        data: &[u8],
+        reservation: Option<u64>,
+    ) {
         let cost = OVERHEAD + data.len() as u64;
         if self.disqualified || data.is_empty() || cost + OVERHEAD > self.capacity {
             if !data.is_empty() {
@@ -352,11 +387,19 @@ impl Index {
                 tick: self.tick,
                 cost: OVERHEAD,
                 blocks: BTreeMap::new(),
+                reservations: Vec::new(),
             }
         });
         self.order.remove(&(file.tick, id));
         file.tick = self.tick;
         self.order.insert((file.tick, id));
+        // A response that is not retained (its gap is covered, or a spill
+        // is pending) gives its credit straight back through the caller.
+        if !gaps.is_empty() {
+            file.reservations.extend(reservation);
+        } else if let Some(reservation) = reservation {
+            self.reservations.push(reservation);
+        }
         for gap in gaps {
             // Both indices lie within the received slice.
             let from = usize::try_from(gap.start - offset).unwrap();
@@ -717,10 +760,10 @@ impl Lease {
                 if self.private_backend && matches!(error, StorageError::Http(_)) {
                     index.disqualified = true;
                     cold(&self.disk).clear();
-                    index.files.clear();
-                    index.order.clear();
-                    index.released_bytes += index.used;
-                    index.used = 0;
+                    forget_all(&mut index);
+                    let dead = std::mem::take(&mut index.reservations);
+                    drop(index);
+                    owner::credit_back(dead);
                 }
             })
     }
@@ -876,13 +919,13 @@ impl Lease {
                 Backend::Instance(client) => {
                     client.publish(self.id, self.len, pin, start, &response.0);
                 }
-                Backend::Local => ReaderCache::from_pool(&self.pool).publish(
+                Backend::Local => owner::credit_back(ReaderCache::from_pool(&self.pool).publish(
                     self.id,
                     self.len,
                     pin,
                     start,
                     &response.0,
-                ),
+                )),
             }
         }
         drop(leader);
