@@ -298,6 +298,113 @@ integer_group(Oid type)
 }
 
 /*
+ * Match the HAVING predicate independently of the rewrite. Core has
+ * already flattened GROUP Vars and preprocessed implicit AND lists.
+ */
+static Var *
+multiple_values(Node *qual)
+{
+	OpExpr	   *op;
+	Aggref	   *agg;
+	Const	   *limit;
+	Expr	   *arg;
+	int64		threshold;
+	Oid			fn;
+
+	if (!IsA(qual, OpExpr))
+		return NULL;
+	op = (OpExpr *) qual;
+	if (op->opno >= FirstUnpinnedObjectId || list_length(op->args) != 2 ||
+		!IsA(linitial(op->args), Aggref) || !IsA(lsecond(op->args), Const))
+		return NULL;
+	agg = linitial_node(Aggref, op->args);
+	limit = lsecond_node(Const, op->args);
+	if (limit->constisnull || agg->aggfnoid != F_COUNT_ANY ||
+		agg->agglevelsup || agg->aggfilter || agg->aggorder ||
+		list_length(agg->args) != 1 || list_length(agg->aggdistinct) != 1)
+		return NULL;
+	fn = get_opcode(op->opno);
+	if (limit->consttype == INT4OID)
+		threshold = DatumGetInt32(limit->constvalue);
+	else if (limit->consttype == INT8OID)
+		threshold = DatumGetInt64(limit->constvalue);
+	else
+		return NULL;
+	if (!((threshold == 1 && (fn == F_INT8GT || fn == F_INT84GT)) ||
+		  (threshold == 2 && (fn == F_INT8GE || fn == F_INT84GE))))
+		return NULL;
+	arg = linitial_node(TargetEntry, agg->args)->expr;
+	return IsA(arg, Var) ? (Var *) arg : NULL;
+}
+
+/*
+ * Only adjust complete ordinary Agg paths. The work before HAVING,
+ * including the group count used by cost_agg, is unchanged.
+ */
+void
+lakehouse_estimate_group_paths(PlannerInfo *root, RelOptInfo *input, RelOptInfo *output)
+{
+	Query	   *q = root->parse;
+	List	   *having = (List *) q->havingQual;
+	RangeTblEntry *rte;
+	Node	   *expr;
+	Var		   *key;
+	Var		   *value;
+	double		rows;
+	Oid			extid;
+
+	if (input->reloptkind != RELOPT_BASEREL || input->rtekind != RTE_RELATION ||
+		q->commandType != CMD_SELECT || q->hasRowSecurity || q->groupingSets ||
+		q->hasTargetSRFs || q->hasSubLinks || q->hasWindowFuncs ||
+		list_length(q->groupClause) != 1 || list_length(having) != 1 ||
+		list_length(q->jointree->fromlist) != 1 ||
+		!IsA(linitial(q->jointree->fromlist), RangeTblRef) ||
+		linitial_node(RangeTblRef, q->jointree->fromlist)->rtindex != input->relid ||
+		input->joininfo || list_length(input->baserestrictinfo) > 1)
+		return;
+	value = multiple_values(linitial(having));
+	if (!value || value->varno != input->relid || value->varlevelsup)
+		return;
+	expr = get_sortgroupclause_expr(linitial_node(SortGroupClause, q->groupClause),
+									root->processed_tlist);
+	if (!IsA(expr, Var))
+		return;
+	key = (Var *) expr;
+	if (key->varno != input->relid || key->varlevelsup || key->varattno <= 0)
+		return;
+	if (input->baserestrictinfo)
+	{
+		Node	   *qual = (Node *) linitial_node(RestrictInfo, input->baserestrictinfo)->clause;
+		NullTest   *test;
+
+		if (!IsA(qual, NullTest))
+			return;
+		test = (NullTest *) qual;
+		if (test->nulltesttype != IS_NOT_NULL || test->argisrow || !equal(test->arg, key))
+			return;
+	}
+	else if (!bms_is_member(key->varattno, input->notnullattnums))
+		return;					/* core removes redundant IS NOT NULL tests */
+	rte = root->simple_rte_array[input->relid];
+	extid = get_extension_oid("lakehouse", true);
+	if (!OidIsValid(extid) || !pinned_reader(q, rte, extid))
+		return;
+	/* Both positive and negative SELECT checks can change on SET ROLE. */
+	root->glob->dependsOnRole = true;
+	if (!lakehouse_group_rows(rte, key, value, &rows))
+		return;
+	rows = clamp_row_est(rows);
+	foreach_ptr(Path, path, output->pathlist)
+	{
+		if (IsA(path, AggPath) && ((AggPath *) path)->aggsplit == AGGSPLIT_SIMPLE)
+		{
+			path->total_cost += (rows - path->rows) * path->pathtarget->cost.per_tuple;
+			path->rows = rows;
+		}
+	}
+}
+
+/*
  * Estimate same-key pairs, including the contribution of hot keys. Exclude
  * diagonal pairs, then assume independent nulls and values per key. Charge
  * the alternative for sorting the projected input and at most one output
@@ -327,6 +434,7 @@ prefer_grouping(RangeTblEntry *rte, Var *key, Var *value, int width, int readers
 	grouped.sort_rows = n;
 	grouped.sort_width = get_typlen(key->vartype) + get_typlen(value->vartype);
 	grouped.output_rows = k.distinct;
+	lakehouse_group_rows(rte, key, value, &grouped.output_rows);
 	grouped.cpu = n * (2 * cpu_operator_cost + cpu_tuple_cost) + k.distinct * cpu_tuple_cost;
 	return lakehouse_prefer_cte(&pairs, &grouped, width, readers);
 }

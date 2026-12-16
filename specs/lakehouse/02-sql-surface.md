@@ -365,6 +365,11 @@ repeated inner `GroupAggregate` loops (the `q15`/`q82`/`q68` shapes), and
 quadratic `Materialize` loops when correlated multi-key joins underestimate
 one side.
 
+**`lakehouse.group_estimates`** (`PGC_USERSET`, default `off` on both
+hosts) enables collection on explicit two-column distinct refreshes
+and use in new plans for grouped distinct counts. Column order matters.
+See [setup, scope and caveats](08-maintenance.md#42-estimate-groups-with-multiple-values).
+
 **`lakehouse.grouped_membership`** (`PGC_USERSET`, default `off` on both
 hosts) controls an experimental rewrite of a repeated self-join CTE used
 only in positive integer key membership tests on pinned lakehouse foreign

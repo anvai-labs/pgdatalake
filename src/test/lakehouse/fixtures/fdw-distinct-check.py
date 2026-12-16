@@ -17,6 +17,7 @@ class HeldCatalog(dict):
     def __init__(self, objects):
         super().__init__(objects)
         self.pending = Event()
+        self.cancelled = True
         self.release = Event()
         self.release.set()
 
@@ -24,7 +25,8 @@ class HeldCatalog(dict):
         if key.startswith('/v1/local/') and not self.release.is_set():
             self.pending.set()
             self.release.wait(15)
-            return None
+            if self.cancelled:
+                return None
         return super().__getitem__(key)
 
 
@@ -56,6 +58,14 @@ def edge_objects(directory, identity):
     # The deleted row exceeds the smallint range. Live NULLs and the
     # physical slot of the delete must be skipped before narrowing.
     files[0]["rows"][:0] = [(None, 0, 0, None, 50000)]
+    # Identical marginal frequencies, different conditional distributions.
+    # Second observations arrive in reverse order across a file boundary.
+    for name in ["constant_per_key", "changing", "sparse"]:
+        fields.append({"id": len(fields) + 1, "name": name, "type": "long", "required": False})
+    for part, file in enumerate(files):
+        file["rows"] = [row + (key % 2, (key + part) % 2,
+                              None if key % 4 == 0 or (part and key % 8 == 3) else int(part and key % 8 == 1))
+                        for row in file["rows"] for key in [row[1]]]
     vector = {
         "table": {"table_uuid": identity, "snapshot_id": "502", "schema_id": 1,
                   "ref": "main", "format_version": 2, "partition_spec": []},
@@ -80,7 +90,8 @@ def check_edges(sql, endpoint, identity):
            catalog_prefix 'local', s3_region 'us-east-1');
         CREATE USER MAPPING FOR CURRENT_USER SERVER edge_srv OPTIONS
           (s3_access_key 'fixture', s3_secret_key 'fixture-secret', token 'fixture-token');
-        CREATE FOREIGN TABLE edges (signed bigint, at_limit bigint, over_limit bigint, empty_key bigint, narrow smallint)
+        CREATE FOREIGN TABLE edges (signed bigint, at_limit bigint, over_limit bigint, empty_key bigint, narrow smallint,
+                                    constant_per_key bigint, changing bigint, sparse bigint)
           SERVER edge_srv OPTIONS (table 'sampling.edges', snapshot_id '502');
         ANALYZE edges;
     """)
@@ -103,6 +114,103 @@ def check_edges(sql, endpoint, identity):
     assert 16385 <= int(rows[1].split('|')[5]) < 17000
     assert rows[2:] == ['at_limit|502|2|32768|32768|16384|t',
                         'signed|502|2|32768|24576|3|t'], rows
+
+
+def check_groups(sql, calls, identity, objects):
+    enabled = "SET lakehouse.group_estimates=on; "
+    refresh = "SELECT * FROM lakehouse.refresh_distinct('edges', ARRAY['at_limit','{}'], 8)"
+    query = ("SELECT at_limit FROM edges WHERE at_limit IS NOT NULL "
+             "GROUP BY at_limit HAVING count(DISTINCT {}) > 1")
+
+    def estimate(statement, prefix=enabled):
+        plan = sql(prefix + "SET lakehouse.stats_source=recorded; EXPLAIN (FORMAT JSON) " + statement)
+        return json.loads(plan)[0]["Plan"]["Plan Rows"]
+
+    fallback = estimate(query.format("changing"), "")
+    assert fallback == 5461, fallback
+    assert sql("SHOW lakehouse.group_estimates") == "off"
+    sql(refresh.format("changing"))
+    assert estimate(query.format("changing")) == fallback
+    for name, expected in [("changing", 16384), ("constant_per_key", 0), ("sparse", 2048)]:
+        q = query.format(name)
+        assert int(sql(f"SELECT count(*) FROM ({q}) g")) == expected
+        sql(enabled + refresh.format(name))
+        start = len(calls)
+        observed = estimate(q)
+        assert observed == max(1, expected), (name, observed, expected)
+        assert estimate(q.replace("> 1", ">= 2::bigint")) == observed
+        assert estimate(q, "") == fallback
+        for other in [q.replace("> 1", "> 2"), q.replace("DISTINCT ", ""),
+                      q.replace("IS NOT NULL", "IS NOT NULL AND narrow=1"),
+                      q.replace(name, "narrow"),
+                      q.replace(") > 1", ") FILTER (WHERE narrow=1) > 1"),
+                      q.replace("IS NOT NULL", "IS NOT NULL AND at_limit < 1000"),
+                      q.replace(" > 1", " > 1 AND count(*) > 1")]:
+            assert estimate(other) == estimate(other, ""), other
+        assert len(calls) == start
+    q = query.format("sparse")
+    sql("BEGIN; " + enabled + refresh.format("changing") + "; ROLLBACK")
+    assert estimate(q) == 2048
+    sql("ALTER FOREIGN TABLE edges OPTIONS (SET snapshot_id '503')")
+    assert estimate(q) == fallback
+    sql("ALTER FOREIGN TABLE edges OPTIONS (SET snapshot_id '502')")
+    assert estimate(q) == 2048
+    sql("GRANT SELECT (at_limit, sparse) ON edges TO reader")
+    assert estimate(q, enabled + "SET ROLE reader; ") == fallback
+    # A prepared plan must follow table-level SELECT across SET ROLE in
+    # both directions, including a reader with sufficient column grants.
+    plans = sql(enabled + "SET lakehouse.stats_source=recorded; PREPARE g AS " + q +
+                "; EXPLAIN EXECUTE g; SET ROLE reader; EXPLAIN EXECUTE g; "
+                "RESET ROLE; EXPLAIN EXECUTE g")
+    assert [line.split('rows=')[1].split()[0] for line in plans.splitlines()
+            if line.startswith("GroupAggregate")] == ["2048", "5461", "2048"], plans
+    # Core can remove a redundant key IS NOT NULL restriction.
+    sql("ALTER FOREIGN TABLE edges ALTER COLUMN at_limit SET NOT NULL")
+    assert estimate(q) == 2048
+    assert estimate(q.replace(" WHERE at_limit IS NOT NULL", "")) == 2048
+    filtered = q.replace("IS NOT NULL", "IS NOT NULL AND narrow = 2")
+    assert estimate(filtered) == estimate(filtered, "")
+    sql("ALTER FOREIGN TABLE edges ALTER COLUMN at_limit DROP NOT NULL")
+    sql("ALTER FOREIGN TABLE edges ALTER COLUMN sparse SET STATISTICS 0")
+    assert estimate(q) == fallback
+    sql("ALTER FOREIGN TABLE edges ALTER COLUMN sparse SET STATISTICS -1")
+    sql("ALTER FOREIGN TABLE edges ALTER COLUMN at_limit SET (n_distinct=42)")
+    assert estimate(q) == fallback
+    sql("ALTER FOREIGN TABLE edges ALTER COLUMN at_limit RESET (n_distinct)")
+    sql("ALTER FOREIGN TABLE edges RENAME COLUMN sparse TO renamed")
+    assert estimate(q.replace("sparse", "renamed")) == fallback
+    sql("ALTER FOREIGN TABLE edges RENAME COLUMN renamed TO sparse")
+    sql(f"ALTER SERVER edge_srv OPTIONS (SET expected_table_uuid '{uuid4()}')")
+    assert estimate(q) == fallback
+    sql(f"ALTER SERVER edge_srv OPTIONS (SET expected_table_uuid '{identity}')")
+    assert estimate(q) == 2048
+    sql("ANALYZE edges")
+    assert estimate(q) == estimate(q, "")
+    # Stale sampled null_frac cannot overrule an exact empty domain.
+    sql("""SELECT pg_catalog.pg_restore_attribute_stats(
+             'schemaname', 'public', 'relname', 'edges', 'attname', 'empty_key',
+             'inherited', false, 'null_frac', 0.0::real)""")
+    sql(enabled + refresh.format("sparse").replace("at_limit", "empty_key"))
+    empty = q.replace("at_limit", "empty_key")
+    assert estimate(empty, "") > 1
+    assert estimate(empty) == 1
+    # The relation lock does not serialize ALTER SERVER. Pause the scan
+    # after option resolution and change the expected UUID in a peer.
+    objects.cancelled = False
+    objects.pending.clear()
+    objects.release.clear()
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        task = pool.submit(sql, enabled + refresh.format("sparse"))
+        try:
+            assert objects.pending.wait(10)
+            sql("SET lock_timeout='3s'; ALTER SERVER edge_srv OPTIONS "
+                f"(SET expected_table_uuid '{uuid4()}')")
+        finally:
+            objects.release.set()
+        task.result(timeout=15)
+    assert estimate(q) == fallback
+    sql(f"ALTER SERVER edge_srv OPTIONS (SET expected_table_uuid '{identity}')")
+    assert estimate(q) == 2048
 
 
 def check(sql, endpoint, identity, calls, objects):
@@ -216,6 +324,16 @@ def check(sql, endpoint, identity, calls, objects):
     assert len(calls) == start, len(calls) - start
     sql(f"GRANT EXECUTE ON FUNCTION {restore} TO reader")
     assert sql("SET ROLE reader; " + call).splitlines() == rows
+    # More keys than slots. Every live bucket has all seven sensors.
+    enabled = "SET ROLE reader; SET lakehouse.group_estimates=on; "
+    sql(enabled + call.replace("'sensor','bucket'", "'bucket','sensor'"))
+    start = len(calls)
+    for mode in ("dynamic", "recorded"):
+        plan = sql(enabled + f"SET lakehouse.stats_source={mode}; EXPLAIN (FORMAT JSON) "
+                   "SELECT bucket FROM events WHERE bucket IS NOT NULL "
+                   "GROUP BY bucket HAVING count(DISTINCT sensor)>1")
+        assert abs(json.loads(plan)[0]['Plan']['Plan Rows'] - nd) <= 2, plan
+    assert len(calls) == start
     sql("ALTER FOREIGN TABLE events OPTIONS (DROP snapshot_id)")
     start = len(calls)
     sql(call, error='22023')
@@ -237,3 +355,4 @@ if __name__ == '__main__':
         with sampling.origins(objects) as (endpoint, calls), sampling.cluster(args.bindir, args.module, 4) as sql:
             check(sql, endpoint, identity, calls, objects)
             check_edges(sql, endpoint, other)
+            check_groups(sql, calls, other, objects)

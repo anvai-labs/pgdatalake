@@ -30,6 +30,7 @@ enum
 	MEMBERSHIP_FORCE
 };
 
+bool		lakehouse_group_estimates = false;
 static int	grouped_membership_mode = MEMBERSHIP_OFF;
 static const struct config_enum_entry membership_options[] = {
 	{"off", MEMBERSHIP_OFF, false},
@@ -89,6 +90,10 @@ static bool lakehouse_cte_pred_pushdown_enabled = true;
 void
 lakehouse_cte_pivot_guc_init(void)
 {
+	DefineCustomBoolVariable("lakehouse.group_estimates",
+							 "Collect and use paired integer statistics for grouped distinct counts.",
+							 "Applies to two-column refresh_distinct calls in key, value order and new plans.",
+							 &lakehouse_group_estimates, false, PGC_USERSET, 0, NULL, NULL, NULL);
 	DefineCustomEnumVariable("lakehouse.grouped_membership",
 							 "Group integer self-joins used only for positive key membership on pinned Iceberg tables.",
 							 "Auto compares estimated CTE work. Force skips costing for diagnostics.",
