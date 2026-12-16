@@ -1242,7 +1242,7 @@ stats_equal_fraction(HeapTuple tuple, double nonnull, double distinct)
  * negative entries. Never substitute the planner's default distinct count.
  */
 bool
-lakehouse_column_estimate(RangeTblEntry *rte, AttrNumber attnum,
+lakehouse_column_estimate(RangeTblEntry *rte, AttrNumber attnum, bool need_marginals,
 						  LakehouseColumnEstimate *out)
 {
 	HeapTuple	tuple = NULL;
@@ -1297,6 +1297,19 @@ lakehouse_column_estimate(RangeTblEntry *rte, AttrNumber attnum,
 	if (nd < 0)
 		nd *= -rows;
 	out->rows = rows;
+
+	/*
+	 * The paired estimator already counted live non-NULL keys and the effect
+	 * of NULL values on the join. A sampled all-NULL file cannot invalidate
+	 * or clip the full refresh. Still require a known domain.
+	 */
+	if (!need_marginals)
+	{
+		out->distinct = nd;
+		if (release)
+			ReleaseSysCache(tuple);
+		return isfinite(nd) && nd >= 1;
+	}
 	out->nonnull = nonnull;
 	out->distinct = Min(nd, rows * nonnull);
 	if (isfinite(nd) && isfinite(nonnull) && nonnull > 0 && nonnull <= 1 &&

@@ -277,7 +277,7 @@ typedef struct LakehouseColumnEstimate
 	double		equal_fraction; /* Two non-NULL draws compare equal. */
 } LakehouseColumnEstimate;
 
-extern bool lakehouse_column_estimate(RangeTblEntry *rte, AttrNumber attnum,
+extern bool lakehouse_column_estimate(RangeTblEntry *rte, AttrNumber attnum, bool need_marginals,
 									  LakehouseColumnEstimate *out);
 
 /* Incremental work of producing and replaying a shared CTE. */

@@ -711,7 +711,9 @@ inconsistent. With N non-NULL keys, D distinct keys, key and value
 agreement probabilities K and V and non-NULL value fraction p, estimate
 N² × K comparisons and (N² × K − N) × p² × (1 − V) surviving pairs.
 When available, [measured pair costs](#paired-group-estimates) replace
-N and both work counts in the dispatcher. A constant discriminator
+N and both work counts in the dispatcher. In this case use the distinct
+counts without clipping them to a sampled non-NULL population. Even an
+all-NULL sample can miss live values seen in the full refresh. A constant discriminator
 still declines. Charge the grouped
 producer for sorting N projected rows and processing up to D output
 groups. Compare CPU, shared materialization and one traversal per

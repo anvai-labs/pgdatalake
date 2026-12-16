@@ -421,29 +421,30 @@ prefer_grouping(RangeTblEntry *rte, Var *key, Var *value, int width, int readers
 	LakehouseCteWork grouped = {0};
 	double		n;
 	double		comparisons;
+	bool		have_groups = lakehouse_group_estimate(rte, key, value, &estimate);
+	bool		measured = have_groups && estimate.has_pairs;
 
-	if (!lakehouse_column_estimate(rte, key->varattno, &k) ||
-		!lakehouse_column_estimate(rte, value->varattno, &v) ||
+	if (!lakehouse_column_estimate(rte, key->varattno, !measured, &k) ||
+		!lakehouse_column_estimate(rte, value->varattno, !measured, &v) ||
 		k.rows != v.rows || v.distinct <= 1)
 	{
 		elog(DEBUG1, "lakehouse: grouped membership lacks evidence of distinct pairs");
 		return false;
 	}
-	n = k.rows * k.nonnull;
-	comparisons = Max(n, n * n * k.equal_fraction);
-	pairs.output_rows = (comparisons - n) * v.nonnull * v.nonnull * (1 - v.equal_fraction);
-	grouped.output_rows = k.distinct;
-	if (lakehouse_group_estimate(rte, key, value, &estimate))
+	grouped.output_rows = have_groups ? estimate.rows : k.distinct;
+	if (measured)
 	{
-		grouped.output_rows = estimate.rows;
-		if (estimate.has_pairs)
-		{
-			n = estimate.keys;
-			comparisons = estimate.comparisons;
-			pairs.output_rows = estimate.pairs;
-			elog(DEBUG1, "lakehouse: paired membership comparisons %.0f, unequal pairs %.0f",
-				 comparisons, pairs.output_rows);
-		}
+		n = estimate.keys;
+		comparisons = estimate.comparisons;
+		pairs.output_rows = estimate.pairs;
+		elog(DEBUG1, "lakehouse: paired membership comparisons %.0f, unequal pairs %.0f",
+			 comparisons, pairs.output_rows);
+	}
+	else
+	{
+		n = k.rows * k.nonnull;
+		comparisons = Max(n, n * n * k.equal_fraction);
+		pairs.output_rows = (comparisons - n) * v.nonnull * v.nonnull * (1 - v.equal_fraction);
 	}
 	pairs.cpu = comparisons * cpu_operator_cost + pairs.output_rows * cpu_tuple_cost;
 	grouped.sort_rows = n;

@@ -153,6 +153,18 @@ def check_pairs(sql, calls):
         assert fallback[0] != pairs and not fallback[3], fallback
         assert len(calls) == start
 
+    # The sample may miss all non-NULL values of either column. Keep the
+    # actual source and distinct checks, but trust full-stream pair counts.
+    for column in ("changing", "block_id"):
+        sql(f"""SELECT pg_catalog.pg_restore_attribute_stats(
+            'schemaname', 'public', 'relname', 'edges', 'attname', '{column}',
+            'inherited', false, 'null_frac', 1.0::real)""")
+        sql(enabled + "SELECT * FROM lakehouse.refresh_distinct('edges', ARRAY['block_id','changing'], 8)")
+        for source in ("dynamic", "recorded"):
+            actual = pair_plan(sql, "edges", "block_id", "changing", enabled.replace("recorded", source))
+            assert actual == (131072, 4096, True, True), actual
+        sql(f"ANALYZE edges ({column})")
+
     # Three live non-NULL keys with 4096 observations of each value.
     sql(enabled + "SELECT * FROM lakehouse.refresh_distinct('edges', ARRAY['signed','changing'], 8)")
     actual = pair_plan(sql, "edges", "signed", "changing", enabled)
