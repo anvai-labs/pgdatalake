@@ -94,9 +94,11 @@ Compare elapsed time and summed runner time separately on full runs.
 
 Provision cached fixture images from a registry that GitHub-hosted PR
 runners can read. The fork and stock jobs authenticate to a configured GHCR
-mirror with a job token scoped to package reads. Provision stores before
-installing build dependencies so a registry failure surfaces early. The
-manifest and seeding commands are documented in the
+mirror with a job token scoped to package reads. Keep the default digest
+manifest in the source tree so PRs from forks can resolve it without
+repository variables. Provision stores before installing build dependencies
+so a registry failure surfaces early. The manifest and seeding commands
+are documented in the
 [fixture README](../../src/test/lakehouse/README.md#fixture-registry).
 
 | Tier | Trigger | Contents | Blocking? |

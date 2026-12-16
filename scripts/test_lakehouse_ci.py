@@ -1,12 +1,16 @@
 """Exercise the actual CI decision and protected check without a GitHub runner."""
 
 from itertools import product
+import json
 import os
 from pathlib import Path
 import subprocess
+from tempfile import TemporaryDirectory
 import unittest
 
 import yaml
+
+import lakehouse_fixture_images as fixture_images
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -17,7 +21,7 @@ def run(step, **env):
     return subprocess.run(
         ["bash", "-eo", "pipefail", "-c", step["run"]],
         env={"PATH": os.environ["PATH"], "GITHUB_OUTPUT": "/dev/stdout", **env},
-        capture_output=True, text=True,
+        cwd=ROOT, capture_output=True, text=True,
     )
 
 
@@ -81,7 +85,35 @@ class Qualification(unittest.TestCase):
         self.assertLess(provision, dependencies)
         self.assertEqual(steps[login]["with"]["password"], "${{ inputs.fixture-ghcr-token }}")
         self.assertEqual(steps[login]["if"],
-                         "inputs.fixture-ghcr-token != '' && contains(inputs.fixture-images, 'ghcr.io/')")
+                         "inputs.fixture-ghcr-token != '' && steps.fixtures.outputs.uses-ghcr == 'true'")
+
+    def test_fixture_manifest_defaults_to_checked_in_digests_when_forks_lack_vars(self):
+        setup = yaml.safe_load((ROOT / ".github/actions/lakehouse-setup/action.yml").read_text())
+        select = next(step for step in setup["runs"]["steps"] if step.get("id") == "fixtures")
+        self.assertNotIn("if", select)
+        pins = json.loads((ROOT / "src/test/lakehouse/fixtures/ci-images.json").read_text())
+        self.assertEqual(set(pins), set(fixture_images.DOCKER_HUB_SERVICES))
+        self.assertTrue(all(value.startswith("ghcr.io/anvai-labs/pgdatalake-fixtures@")
+                            for value in pins.values()))
+        override = {service: value.replace("ghcr.io/", "fixtures.example/", 1)
+                    for service, value in pins.items()}
+        scenarios = (("", pins, "uses-ghcr=true"), (json.dumps(override), override, ""))
+        with TemporaryDirectory() as directory:
+            environment = Path(directory) / "github-env"
+            for input_value, manifest, output in scenarios:
+                with self.subTest(input_value=input_value):
+                    environment.write_text("")
+                    configured = run(select, FIXTURE_IMAGES=input_value, GITHUB_ENV=str(environment))
+                    self.assertEqual(configured.returncode, 0, configured.stderr)
+                    self.assertEqual(configured.stdout.strip(), output)
+                    self.assertEqual(
+                        dict(line.split("=", 1) for line in environment.read_text().splitlines()),
+                        fixture_images.digest_pinned_environment(manifest),
+                    )
+            environment.write_text("")
+            invalid = run(select, FIXTURE_IMAGES="{}", GITHUB_ENV=str(environment))
+            self.assertNotEqual(invalid.returncode, 0)
+            self.assertEqual(environment.read_text(), "")
 
     def test_independent_lanes_and_required_check(self):
         integration = ("aws-storage-contract", "fork-tests", "stock-tests")

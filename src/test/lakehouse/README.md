@@ -28,11 +28,13 @@ milestone gates and specs/lakehouse/RULES.md §9 for the smoke-test ceremony.
 
 ## Fixture registry
 
-Both integration jobs accept the `LAKEHOUSE_FIXTURE_IMAGES` repository
-variable. It contains a JSON map from Compose service name to a registry
-reference pinned by SHA-256 digest. A configured mirror must cover the five
-Docker Hub fixtures used by these jobs. The Azurite and Lakekeeper images
-default to their upstream Microsoft and Quay registries.
+Both integration jobs default to the checked-in [CI image manifest](fixtures/ci-images.json).
+Maintainers can preview a replacement with the `LAKEHOUSE_FIXTURE_IMAGES`
+repository variable. A fork pull request can run without repository
+variables, so update the checked-in manifest to roll out new digests to
+every job. The manifest pairs Compose service names with registry references
+pinned by SHA-256 digest. It covers the five fixtures mirrored from Docker
+Hub. Azurite and Lakekeeper default to the Microsoft and Quay registries.
 
 From a host with the tested linux/amd64 images cached, preview the mirror
 then publish with credentials for an approved registry namespace. The
@@ -52,7 +54,7 @@ The package can stay private. Both integration jobs use their read-only
 `GITHUB_TOKEN` to authenticate to GHCR, including on fork pull requests.
 Publish only upstream public fixture images to this package because fork
 workflows can pull its contents. Verify each manifest reference from an
-authorized runner before setting the variable.
+authorized runner before updating the checked-in pins or setting the variable.
 
 ```sh
 gh variable set LAKEHOUSE_FIXTURE_IMAGES --repo anvai-labs/pgdatalake \

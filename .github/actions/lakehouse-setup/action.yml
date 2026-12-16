@@ -11,14 +11,23 @@ runs:
   using: composite
   steps:
     - name: Configure pinned fixture image locations
-      if: inputs.fixture-images != ''
+      id: fixtures
       shell: bash
       env:
         FIXTURE_IMAGES: ${{ inputs.fixture-images }}
-      run: printf '%s' "$FIXTURE_IMAGES" | python3 scripts/lakehouse_fixture_images.py environment >> "$GITHUB_ENV"
+      run: |
+        manifest="$FIXTURE_IMAGES"
+        if [[ -z "$manifest" ]]; then
+          manifest=$(cat src/test/lakehouse/fixtures/ci-images.json)
+        fi
+        images=$(printf '%s' "$manifest" | python3 scripts/lakehouse_fixture_images.py environment)
+        printf '%s\n' "$images" >> "$GITHUB_ENV"
+        if grep -q '=ghcr.io/' <<< "$images"; then
+          echo 'uses-ghcr=true' >> "$GITHUB_OUTPUT"
+        fi
 
     - name: Authenticate to the fixture registry
-      if: inputs.fixture-ghcr-token != '' && contains(inputs.fixture-images, 'ghcr.io/')
+      if: inputs.fixture-ghcr-token != '' && steps.fixtures.outputs.uses-ghcr == 'true'
       uses: docker/login-action@af1e73f918a031802d376d3c8bbc3fe56130a9b0 # v4.4.0
       with:
         registry: ghcr.io
