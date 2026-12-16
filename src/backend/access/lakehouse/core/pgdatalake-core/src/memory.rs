@@ -1,8 +1,8 @@
 //! Tracked memory of the reader's caches, per component (memory plan M0).
 //!
 //! One accounting type for every cache, and one JSON surface for the host.
-//! Diagnostics only: nothing here is a policy input yet. The ledger of the
-//! opt-in admission prototype (M1) builds on the same type.
+//! These counters describe the instrumented caches. The admission ledger
+//! records reservations made before allocations.
 //!
 //! - `charged`: bytes held now (payload, plus the range cache's bookkeeping).
 //! - `copied`: bytes handed out as private copies, cumulative.
@@ -15,6 +15,8 @@
 //! - `pending`: bytes retired but not yet released (a spill in flight).
 //! - `held`: bytes of resident entries weighted by their outside references
 //!   (sampled; resident sharing only).
+
+pub mod admission;
 
 /// The per-component counters.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
