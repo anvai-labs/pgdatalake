@@ -99,6 +99,9 @@ def run_cell(args, corpus, trial, count, arm):
         sys.executable, str(HERE / "workload.py"), str(corpus), str(count),
         str(args.warm_waves), flag], env=env)
     seconds = round(time.monotonic() - started, 3)
+    with (args.output / "launches.jsonl").open("a") as log:
+        print(json.dumps(dict(trial=trial, clients=count, arm=arm,
+                              launch_seconds=seconds, returncode=result.returncode)), file=log)
     if result.returncode:
         err = path.with_suffix(".stderr")
         raise RuntimeError(f"failed trial {path}\n" + (err.read_text()[-3000:] if err.exists() else ""))
@@ -106,7 +109,17 @@ def run_cell(args, corpus, trial, count, arm):
     cg = raw["cg_summary"]
     if not raw["stopped"] or cg["events"]["oom"] or cg["events"]["oom_kill"] or cg["memory_peak"] <= 0:
         raise RuntimeError(f"invalid scope receipt {path}")
-    data = json.loads(path.with_suffix(".stdout").read_text().splitlines()[-1])
+    data = {"waves": {}}
+    with path.with_suffix(".stdout").open() as stream:
+        for line in stream:
+            record = json.loads(line)
+            if "wave" in record:
+                data["waves"].setdefault(record["phase"], []).append(record["wave"])
+            elif "settings" not in record:  # the fixture's raw configuration
+                data.update(record)
+    for key in ("warm_cache", "reconnect_cache", "limits", "corpus_sha256"):
+        if key not in data:
+            raise ValueError(f"missing {key} in {path}")
     validate_cell(data, count, args.warm_waves)
     phases = {key: summarize(waves, args.slo_ms * 1000) for key, waves in data.pop("waves").items()}
     return dict(trial=trial, clients=count, arm=arm, launch_seconds=seconds,

@@ -99,7 +99,12 @@ def cache_snapshot(cursors, flag):
 def main(corpus, count, warm_waves, flag):
     scope = Scope(os.environ["LH_MEMORY_SCOPE"])
     limits = matrix.verify_limits(scope.dir, matrix.CORES, matrix.MEMORY_MIB)
-    identity = matrix.fingerprint(corpus)
+
+    def emit(**record):
+        # Keep completed observations even when a later control raises.
+        print(json.dumps(record), flush=True)
+
+    emit(corpus_sha256=matrix.fingerprint(corpus), limits=limits)
 
     def reuse(directory, location, table_id, files, rows_per_file):
         if (directory != corpus or location != f"s3://warehouse/{matrix.DB}"
@@ -107,25 +112,26 @@ def main(corpus, count, warm_waves, flag):
             raise ValueError("parallel fixture changed")
 
     def control(cur, traffic, size, files, denied, objects, route, preconditions):
-        waves = {}
+        def measure(phase, cursors):
+            kind = "limit" if phase == "limit" else "full"
+            emit(phase=phase, wave=wave(scope, cur, pool, cursors, kind, size))
+
         with ThreadPoolExecutor(max_workers=count) as pool:
             with ExitStack() as stack:
                 clients = sessions(stack, count, flag, scope)
-                waves["cold"] = [wave(scope, cur, pool, clients, "full", size)]
-                waves["warm"] = [wave(scope, cur, pool, clients, "full", size)
-                                 for _ in range(warm_waves)]
-                warm = cache_snapshot(clients, flag)
+                measure("cold", clients)
+                for _ in range(warm_waves):
+                    measure("warm", clients)
+                emit(warm_cache=cache_snapshot(clients, flag))
             with ExitStack() as stack:
                 clients = sessions(stack, count, flag, scope)
-                waves["reconnect"] = [wave(scope, cur, pool, clients, "full", size)]
-                fresh = cache_snapshot(clients, flag)
-                waves["limit"] = [wave(scope, cur, pool, clients, "limit", size)]
+                measure("reconnect", clients)
+                emit(reconnect_cache=cache_snapshot(clients, flag))
+                measure("limit", clients)
                 check_revocation(clients[0], denied, size)
-        return dict(waves=waves, limits=limits, corpus_sha256=identity,
-                    warm_cache=warm, reconnect_cache=fresh, revocation_checked=True)
+                emit(revocation_checked=True)
 
-    result = probe.fixture.probe(matrix.DB, corpus, False, False, control=control, materialize=reuse)
-    print(json.dumps(result))
+    probe.fixture.probe(matrix.DB, corpus, False, False, control=control, materialize=reuse)
 
 
 if __name__ == "__main__":

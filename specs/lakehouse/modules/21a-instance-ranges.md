@@ -381,12 +381,14 @@ the unordered LIMIT row against the score range and its file's label.
 Require a denied warm read after revocation and a correct retry after
 restoration. Reject incomplete cells, wrong answers, mode or limit
 mismatches, cgroup OOM events, changes to the build or corpus and failed
-teardown. Keep raw evidence on failure and publish a summary only for a
-complete run.
+teardown, including a failed removal after the server stops. Preserve
+completed waves, cache samples and elapsed launch times on a later control
+failure. Publish a summary only for a complete run.
 
 Report the whole launch separately from per-wave wall time, cluster CPU,
-storage request counters and response bytes. Read private metadata counters
-from the measured connections and the owner once per snapshot. The
+storage request counters and response bytes. Sum private metadata counters across
+the measured connections. Each call also reads the owner. Report only the
+last owner reading per snapshot. The
 cgroup peak spans setup through the last sample before shutdown. A sampled
 ledger cannot establish credit conservation between samples. For commands,
 scope and evidence see the [memory receipts](fixtures/memory-budget/README.md).

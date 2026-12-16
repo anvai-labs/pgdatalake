@@ -410,12 +410,36 @@ class Harness(unittest.TestCase):
         self.assertIn("harness_error", json.loads(result.stderr))
         self.assertFalse((run.ROOT / f"lh-memory-pin-option-{os.getpid()}").exists())
 
+    @unittest.skipIf(os.geteuid() == 0, "requires ordinary directory permissions")
+    def test_failed_removal_fails_the_launch_and_keeps_the_receipt(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            output = pathlib.Path(tmp) / "receipt.json"
+            workload = """
+import os
+from pathlib import Path
+child = Path(os.environ["PGHOST"]) / "fixture"
+child.mkdir()
+(child / "marker").touch()
+child.chmod(0o500)
+"""
+            with mock.patch.dict(os.environ, HOME=tmp):
+                result = self.harness("pin-cleanup", [sys.executable, "-c", workload], f"--output={output}")
+            receipt = json.loads(output.read_text())
+            self.assertEqual(result.returncode, 2, result.stderr)
+            self.assertEqual(receipt["workload_rc"], 0)
+            self.assertTrue(receipt["stopped"])
+            self.assertIn("remove", receipt["harness_error"])
+
     def test_a_second_run_with_the_same_label_leaves_the_live_cluster_alone(self):
         home = run.ROOT / f"lh-memory-pin-live-{os.getpid()}"
+        # initdb also writes a transient postmaster.pid. Wait for the actual
+        # workload and hold it until end() closes the pipe via communicate().
+        ready = home / "workload-ready"
+        workload = "import pathlib, sys; pathlib.Path(sys.argv[1]).touch(); sys.stdin.read()"
         first = subprocess.Popen(
             [sys.executable, str(HERE / "run.py"), "--pg", PG, "--label", f"pin-live-{os.getpid()}", "--",
-             "python3", "-c", "import time; time.sleep(6)"],
-            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+             sys.executable, "-c", workload, str(ready)],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
         ended = []
 
         def end():
@@ -425,11 +449,11 @@ class Harness(unittest.TestCase):
 
         try:
             deadline = time.time() + 60
-            while time.time() < deadline and not (home / "data" / "postmaster.pid").exists():
+            while time.time() < deadline and not ready.exists():
                 if first.poll() is not None:
                     self.fail("the first run ended before its server started: " + end()[1].strip())
                 time.sleep(0.2)
-            self.assertTrue((home / "data" / "postmaster.pid").exists(), "the first run never started")
+            self.assertTrue(ready.exists(), "the first workload never started")
             before = sorted(p.name for p in (home / "data").iterdir())
             second = self.harness("pin-live", ["true"])
             self.assertEqual(second.returncode, 1)

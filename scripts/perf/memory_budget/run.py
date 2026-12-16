@@ -217,8 +217,11 @@ def main():
             # Nothing was ever started in the directory.
             receipt["stopped"] = True
         if claimed and data.exists():
-            subprocess.run([str(pgbin / "pg_ctl"), "-D", str(data), "-m", "fast", "-w",
-                            "-t", str(STOP_TIMEOUT_S), "stop"], env=env, capture_output=True, text=True)
+            stop = subprocess.run([str(pgbin / "pg_ctl"), "-D", str(data), "-m", "fast", "-w",
+                                   "-t", str(STOP_TIMEOUT_S), "stop"], env=env, capture_output=True, text=True)
+            if "postmaster" in receipt and stop.returncode:
+                receipt["harness_error"] = (receipt.get("harness_error", "")
+                                            + f"; pg_ctl stop exited {stop.returncode}: {stop.stderr[-500:]}")
             status = subprocess.run([str(pgbin / "pg_ctl"), "-D", str(data), "status"],
                                    env=env, capture_output=True, text=True)
             # pg_ctl status: 3 when no server is running, 0 when one is;
@@ -234,6 +237,9 @@ def main():
                 process.wait(timeout=STOP_TIMEOUT_S)
             except subprocess.TimeoutExpired:
                 receipt["harness_error"] = receipt.get("harness_error", "") + "; postmaster did not exit"
+        if "postmaster" in receipt and process.poll():
+            receipt["harness_error"] = (receipt.get("harness_error", "")
+                                        + f"; postmaster exited {process.returncode}")
         if claimed and home.exists():
             log = home / "server.log"
             receipt["server_log_tail"] = log.read_text()[-4000:] if log.exists() else ""
@@ -241,7 +247,11 @@ def main():
             # initdb cleans up its own. After a spawn, only a confirmed stop
             # and exit allow removal.
             if process is None or (receipt.get("stopped") and process.poll() is not None):
-                shutil.rmtree(home, ignore_errors=True)
+                try:
+                    shutil.rmtree(home)
+                except OSError as error:
+                    receipt["harness_error"] = (receipt.get("harness_error", "")
+                                                + f"; could not remove {home}: {error}")
         if args.output:
             args.output.write_text(json.dumps(receipt, indent=1))
     if "harness_error" in receipt:

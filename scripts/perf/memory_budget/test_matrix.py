@@ -91,3 +91,40 @@ class Matrix(unittest.TestCase):
                 self.assertGreater(cell["phases"]["cold"]["object_bytes_per_query"],
                                    cell["phases"]["warm"]["object_bytes_per_query"])
             self.assertNotEqual(subprocess.run(command, capture_output=True).returncode, 0)
+
+    @unittest.skipUnless(os.getenv("LH_MEMORY_BUDGET_PG"), "requires installed PostgreSQL")
+    def test_late_failure_preserves_partial_evidence_without_summary(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            output = root / "failed"
+            # Redirect just the child workload to inject a late control failure.
+            here = Path(__file__).resolve().parent
+            (root / "matrix.py").write_bytes((here / "matrix.py").read_bytes())
+            (root / "run.py").symlink_to(here / "run.py")
+            (root / "workload.py").write_text(f"""
+import sys
+from pathlib import Path
+sys.path.insert(0, {str(here)!r})
+import workload
+
+def fail(*args):
+    raise ValueError("injected late failure")
+
+workload.check_revocation = fail
+workload.main(Path(sys.argv[1]), int(sys.argv[2]), int(sys.argv[3]), sys.argv[4])
+""")
+            result = subprocess.run(
+                [sys.executable, str(root / "matrix.py"), "--pg", os.environ["LH_MEMORY_BUDGET_PG"],
+                 "--output", str(output), "--clients", "1", "--warm-waves", "1"],
+                env=dict(os.environ, PYTHONPATH=str(here.parent)), timeout=120, capture_output=True, text=True)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("injected late failure", result.stderr)
+            self.assertFalse((output / "summary.json").exists())
+            records = [json.loads(line) for line in (output / "1-1-baseline.stdout").read_text().splitlines()]
+            self.assertEqual([r["phase"] for r in records if "wave" in r],
+                             ["cold", "warm", "reconnect", "limit"])
+            self.assertTrue(any("warm_cache" in r for r in records))
+            self.assertTrue(any("corpus_sha256" in r for r in records))
+            launch = json.loads((output / "launches.jsonl").read_text())
+            self.assertGreater(launch["launch_seconds"], 0)
+            self.assertNotEqual(launch["returncode"], 0)

@@ -60,7 +60,11 @@ Each launch uses a fresh preloaded cluster and one loopback catalog and
 object store. All launches read the same 12 Parquet files of 40,000 rows,
 one table UUID and snapshot. The output retains the corpus and hashes,
 per-launch M0 receipts, settings, raw wave samples in the adjacent
-`.stdout` files and a final `summary.json`. The baseline bypasses admission.
+`.stdout` files and a final `summary.json`. Each launch records its elapsed time
+and exit status in `launches.jsonl`, including a failed run. Each completed
+wave and cache snapshot survives a later SQL or control failure in the
+workload output. Only a complete matrix produces the summary.
+The baseline bypasses admission.
 The enabled arm uses the M1 demand path, including its restrictions on
 prefetch and coalescing. This measures the combined effect of switching
 M1 on. It cannot isolate the cost of ledger operations.
@@ -89,9 +93,9 @@ M1 on. It cannot isolate the cost of ledger operations.
 
 The 16 private launches below ran at low scheduling priority during other
 host work, without reserving the rig. Use them to check accounting and
-answers only. They predate the extra client setting checks and removal of
-inherited PGOPTIONS and PSQL overrides. A subsequent live pair tested those
-controls. The installed fork has the backend sources of `e914d6a233c`.
+answers only. They predate the extra client setting checks, removal of
+inherited PGOPTIONS and PSQL overrides and per-wave output on failure.
+Subsequent live tests covered those changes. The installed fork has the backend sources of `e914d6a233c`.
 The immutable input was snapshot 501 of table
 `b91591dc-d78e-4761-b2e8-cc3ca4ac3d44`. The SHA-256 digests were
 
@@ -130,7 +134,23 @@ for 3,974 bytes of metadata on average, or 63,584 bytes total at 16 clients.
 Warm and reconnect scans each averaged 15 storage requests per query in
 every launch. Response bytes averaged 15 warm and 3,986 after reconnect.
 
-Cold requests increased with admission in all eight pairs. Before considering
-defaults, isolate demand reads from admission overhead and measure bounded
-coalescing with all overlapping buffers charged. Repeat with a quiet host,
-controlled origin latency, disjoint hot sets and owner service timings.
+Cold requests increased with admission in all eight pairs. A separate
+one-client control used the same corpus, limits, binary and workload with
+one warm wave. Each row used a fresh cluster. Only the settings listed
+changed relative to baseline. All five passed their result and revocation
+checks. Time covers the workload only. The diagnostic did not capture
+whole launch intervals, so it cannot support cost comparisons.
+
+| Settings | Workload seconds | Cold requests | Cold bytes |
+|---|---:|---:|---:|
+| Baseline | 1.784 | 32 | 2891750 |
+| `read_coalescing=off` | 1.817 | 32 | 3067893 |
+| `read_window_growth=off` | 1.943 | 87 | 2891750 |
+| Both off and `range_prefetch_concurrency=1` | 1.950 | 87 | 2891750 |
+| `memory_budget=on` | 2.042 | 87 | 3087314 |
+
+Disabling growth alone reproduced the cold request count but left a
+195,564-byte gap to the budgeted path. Test bounded window growth first,
+with credit held for all overlapping buffers. Trace the additional bytes
+separately. Repeat on a quiet host with controlled origin latency,
+disjoint hot sets and owner service timings before considering defaults.
