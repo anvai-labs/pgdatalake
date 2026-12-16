@@ -254,6 +254,28 @@ response of a growth-off stream beyond its one window remain outside the
 permit, bounded by the transport's body limit; they are the next allocation
 sites.
 
+**Allocation sites.** Every tracked allocation, where credit is taken and
+where it is returned; the sites outside the cap are named with their bound.
+
+| Site | Where credit is taken | Class | Where it is returned |
+|---|---|---|---|
+| Block-cache entry (`cache.rs`, `fill`) | before the entry is allocated, outside the cache lock | retention | handle end, eviction, a capacity change, a clear — the entry carries the reservation |
+| Metadata-store entry (`store.rs`, `insert`) | before the entry is kept | retention | on the shared payload (`Funded`): the last holder's drop, after replacement, eviction, discard or unqualification |
+| Private range pool (`owner.rs`, `publish`) | the pool's exact plan — uncovered extents and a new file's record — before the insert | retention | carried by the file: discard, a capacity change, a purge, a clear; a retired file after its spill; a refused publish at once |
+| Owner: publish body in transit (`instance.rs`, `serve`) | before the body is read | execution | once the publish completes, or on any error |
+| Owner: retained extents (`publish_funded`) | the pool's exact plan | retention | carried by the file; files the fill evicts at once (`settle_dead`) |
+| Owner: the copy a lookup hands out (both shapes) | before the copy is made | execution | once written |
+| Owner: a cold hit's promotion (`promote`) | the pool's exact plan | retention | carried by the file |
+| Owner: a refusal or a lower limit (`reclaim`) | — | — | resident data reclaimed oldest first; its credit returned before the refusal stands |
+| Read window, projected open (`parquet.rs`, `ReadAhead::permit_window`) | at the open, before any provider read: the growth budget or one window | execution | the open's end |
+| Read window, eager open (`ParquetRows::_window_permit`) | at the open: the object's declared length | execution | the open's end |
+| Owner-reply copy in a backend (`instance.rs`, `exchange`) | not funded | — | bounded by the transport's body limit (8 MiB); next site |
+| Growth-off stream's response beyond its one window | not funded | — | one range, bounded by the body limit; next site |
+| Decoder scratch, Arrow/FFI batches, planner memo, executor memory, allocator retention, socket and kernel memory, page cache | outside the cap | — | reported separately by the harness (cgroup, PSS) |
+
+Every participant of a parallel scan holds its own front-end state, so each
+worker's opens take their own permits.
+
 The settings are one cluster configuration authority, never session
 settings. `lakehouse.memory_budget` (off) enables the budget and is a
 restart when the module is preloaded — the owner attaches its table at
