@@ -13,6 +13,8 @@ use std::{
     sync::{Arc, Mutex, MutexGuard},
 };
 
+mod cold;
+
 type Key = [u8; 32];
 
 /// One independent, in-process budget for published Iceberg inventories.
@@ -21,6 +23,7 @@ type Key = [u8; 32];
 pub struct InventoryCache {
     capacity: u64,
     concurrency: usize,
+    cold: Option<Arc<cold::Pool>>,
     probe: ValidationProbe,
     index: Arc<Mutex<Index>>,
 }
@@ -73,6 +76,7 @@ impl InventoryCache {
         Self {
             capacity,
             concurrency: 1,
+            cold: None,
             probe,
             index: Arc::default(),
         }
@@ -83,6 +87,17 @@ impl InventoryCache {
     #[must_use]
     pub fn with_validation_concurrency(mut self, width: std::num::NonZeroUsize) -> Self {
         self.concurrency = width.get().min(super::PG_DATALAKE_MANIFEST_VALIDATION_MAX);
+        self
+    }
+
+    /// Opt into overlapping whole child reads on verified inventory misses.
+    /// Configure once before cloning. Clones share up to four slots and
+    /// `bytes` of declared payload for multi-read batches. Demand reads
+    /// remain serial when fewer than two children fit. Zero bytes or a
+    /// width of one disables lookahead. Warm validation is independent.
+    #[must_use]
+    pub fn with_cold_manifest_window(mut self, width: std::num::NonZeroUsize, bytes: u64) -> Self {
+        self.cold = cold::Pool::new(width.get(), bytes);
         self
     }
 
@@ -186,6 +201,10 @@ pub(crate) struct Attempt {
 }
 
 impl Attempt {
+    pub(crate) fn cold_window(&self) -> Option<cold::Window<'_>> {
+        self.owner.cold.as_ref().map(cold::Window::new)
+    }
+
     /// The caller has admitted the exact metadata, pin and schema, and
     /// verified the list bytes against the witness in the cache domain.
     /// Reopen each retained path under this caller's authority in list order.

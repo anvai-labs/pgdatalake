@@ -837,3 +837,4 @@ fn only_verified_inventory_hits_skip_list_decoding() {
     f.check(false);
     assert_eq!(LIST_DECODES.get(), before + 2);
 }
+mod cold;
