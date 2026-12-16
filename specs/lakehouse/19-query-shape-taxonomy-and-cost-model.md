@@ -728,9 +728,20 @@ qualification step of PostgreSQL's `final_cost_hashjoin`. Only surviving
 pairs incur spool and consumer costs. Marginal costing retains its
 original proxy of tuple CPU on output pairs and no scan credit.
 
-This estimates work before paths exist. It omits hash build and
-batching costs and can overstate the scan cost with parallelism or
-cache reuse. A disabled sort, nonfinite cost or tie keeps
+With measured costs and hash joins enabled, estimate the input work
+of a serial hash join using PostgreSQL's `initial_cost_hashjoin`.
+Model one equality with N rows on each side and the projected width
+of key plus discriminator. Set both path costs to zero so the extra
+scan is charged only once. Core charges a build insertion per inner
+row and one hash computation per row per side. When its table sizing
+predicts multiple batches, it charges one sequential write and read
+per side. This uses `work_mem`, `hash_mem_multiplier` and the server
+cost settings. The CTE spool width can differ from the input width.
+Skip this input charge when hash joins are disabled or N is zero.
+
+These estimates precede physical path selection. The chosen join
+method, actual batch count, NULL distribution, parallelism and cache
+reuse can change the costs. A disabled sort, nonfinite cost or tie keeps
 the original. The comparison estimates incremental work. Residual skew,
 key/value dependence, stale recorded statistics, deletes and partial consumption can change the actual break-even point.
 
@@ -1222,6 +1233,13 @@ remains SeaweedFS until the compose-swap slice lands.
 - No per-query online learning: the loop is batch retrain from telemetry, receipt-gated.
 
 ## Superseded
+
+2026-12-16 · §5 entry 4 previously charged sorting without pricing hash
+build, probe or batch I/O. In a two-row-per-key test at 64 KiB the
+dispatcher preferred a slower join and assigned it the same cost when
+the hash table fit as when it spilled. Include PostgreSQL's initial
+hash-join estimate for measured inputs, keeping the separate match,
+scan and spool charges.
 
 2026-12-16 · §5 entry 4 charged tuple CPU only for surviving pairs.
 In an SF100 order-key projection, 904,010,989 same-key matches reached

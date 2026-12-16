@@ -202,6 +202,39 @@ def check_sparse(sql, endpoint, identity, calls):
                        f"AND a.{value}<>b.{value}")) == truth
 
 
+def check_hash_cost(sql, enabled):
+    # Two rows per key. The 65,536 matches all fail the residual test.
+    # Keep sort memory fixed while varying only the hash budget.
+    def costs(settings, extra):
+        messages = []
+        pair_plan(sql, "edges", "at_limit", "constant_per_key",
+                  settings + "SET work_mem='64kB'; SET seq_page_cost=1; "
+                  "SET cpu_operator_cost=0.0025; SET cpu_tuple_cost=0.01; " + extra, messages)
+        m = re.search(r"CTE producer rows .*?, costs ([0-9.]+) vs ([0-9.]+),", "\n".join(messages))
+        assert m, messages
+        return float(m[1]), float(m[2])
+
+    small = "SET hash_mem_multiplier=1; "
+    large = "SET hash_mem_multiplier=128; "
+    disabled = "SET lakehouse.stats_source=recorded; "
+    assert costs(disabled, small) == costs(disabled, large)
+    batched = costs(enabled, small)
+    resident = costs(enabled, large)
+    no_hash = small + "SET enable_hashjoin=off; "
+    unpriced = costs(enabled, no_hash)
+    # Isolate residual visits by excluding the hash build.
+    higher = costs(enabled, no_hash + "SET cpu_tuple_cost=0.02; ")
+    assert abs(higher[0] - unpriced[0] - 65536 * .01) < .02, (higher, unpriced)
+    assert batched[1] == resident[1] == unpriced[1]
+    # One build, two hash computations, then one write and one read
+    # per side on overflow. Both inputs project two int8 attributes.
+    rows = 32768
+    block = int(sql("SHOW block_size"))
+    pages = (rows * (24 + 16) + block - 1) // block
+    assert abs(batched[0] - resident[0] - 4 * pages) < .02, (batched, resident)
+    assert abs(resident[0] - unpriced[0] - rows * (.01 + 2 * .0025)) < .02, (resident, unpriced)
+
+
 def check_pairs(sql, calls):
     enabled = "SET lakehouse.group_estimates=on; SET lakehouse.stats_source=recorded; "
     # Each block has eight live rows. Both columns have an even global
@@ -217,20 +250,12 @@ def check_pairs(sql, calls):
         measured = pair_plan(sql, "edges", key, value, enabled)
         assert measured[:2] == (pairs, groups) and measured[3], (key, value, measured)
         if value == "constant_per_key":
-            # Each of 16,384 keys has two rows. No pairs survive, so
-            # changing tuple cost isolates visits before the inequality.
-            costs = []
-            for cost in (0.01, 0.02):
-                messages = []
-                pair_plan(sql, "edges", key, value, enabled + f"SET cpu_tuple_cost={cost}; ", messages)
-                costs.append(float(re.search(r"CTE producer rows 0 vs 0, costs ([0-9.]+)",
-                                             "\n".join(messages))[1]))
-            assert abs(costs[1] - costs[0] - 65536 * .01) < .02, costs
+            check_hash_cost(sql, enabled)
         if key == "block_id":
             # The second scan dominates at default costs. Make sorting
             # dearer to expose the crossover between the two multiplicities.
             assert measured[2], measured
-            costly = pair_plan(sql, "edges", key, value, enabled + "SET cpu_operator_cost=0.020; ")
+            costly = pair_plan(sql, "edges", key, value, enabled + "SET cpu_operator_cost=0.030; ")
             assert costly[2] == (value == "changing"), costly
         fallback = pair_plan(sql, "edges", key, value, "SET lakehouse.stats_source=recorded; ")
         assert fallback[0] != pairs and not fallback[3], fallback
