@@ -2,7 +2,6 @@
 //! and validation evidence only. Each new grant reopens every contributor.
 //! See specs/lakehouse/modules/23a-published-inventory.md.
 
-use crate::manifest::ManifestListEntry;
 use crate::scan::ScanPlan;
 use crate::storage::{ObjectMetadata, StorageError, StorageIo};
 use crate::{catalog::digest::sha256, ValidationProbe};
@@ -52,6 +51,7 @@ struct Entry {
 }
 
 struct Proof {
+    path: Box<str>,
     tag: Box<str>,
     length: u64,
     prefix: [u8; 32],
@@ -186,11 +186,11 @@ pub(crate) struct Attempt {
 }
 
 impl Attempt {
-    /// The caller has already admitted the exact metadata, pin, schema and
-    /// list digest. The index of a proof refers to that freshly decoded list.
+    /// The caller has admitted the exact metadata, pin and schema, and
+    /// verified the list bytes against the witness in the cache domain.
+    /// Reopen each retained path under this caller's authority in list order.
     pub(crate) fn lookup(
         &self,
-        list: &[ManifestListEntry],
         driver: &StorageIo,
         mut open: impl FnMut(&str) -> Result<(StorageIo, String), StorageError>,
     ) -> Result<Option<ScanPlan>, StorageError> {
@@ -204,12 +204,9 @@ impl Attempt {
             return Ok(None);
         };
         let checked = (|| {
-            if entry.proofs.len() != list.len() {
-                return Err(changed());
-            }
             let probe = self.owner.probe;
-            let checks = entry.proofs.iter().zip(list).map(|(proof, item)| {
-                let scoped = open(&item.manifest_path);
+            let checks = entry.proofs.iter().map(|proof| {
+                let scoped = open(&proof.path);
                 async move {
                     let (io, key) = scoped?;
                     proof.validate(&io, &key, probe).await
@@ -320,22 +317,25 @@ pub(crate) struct Collection<'a> {
 }
 
 impl Collection<'_> {
-    pub(crate) fn record(&mut self, bytes: &[u8], metadata: ObjectMetadata) {
-        if self.remaining > 0 && self.capture(bytes, metadata).is_none() {
+    pub(crate) fn record(&mut self, path: &str, bytes: &[u8], metadata: ObjectMetadata) {
+        if self.remaining > 0 && self.capture(path, bytes, metadata).is_none() {
             self.remaining = 0;
             self.proofs = Vec::new();
         }
     }
 
-    fn capture(&mut self, bytes: &[u8], metadata: ObjectMetadata) -> Option<()> {
+    fn capture(&mut self, path: &str, bytes: &[u8], metadata: ObjectMetadata) -> Option<()> {
         let tag = metadata.e_tag.filter(|s| super::store::s3_validator(s))?;
         if metadata.size != bytes.len() as u64 {
             return None;
         }
         self.remaining = self
             .remaining
-            .checked_sub((size_of::<Proof>() + tag.len()) as u64)?;
+            .checked_sub(size_of::<Proof>() as u64)?
+            .checked_sub(tag.len() as u64)?
+            .checked_sub(path.len() as u64)?;
         self.proofs.push(Proof {
+            path: path.into(),
             tag: tag.into_boxed_str(),
             length: metadata.size,
             prefix: sha256(bytes.get(..self.attempt.owner.probe.bytes(metadata.size) as usize)?),
@@ -437,6 +437,7 @@ mod tests {
             }
         });
         let proof = Proof {
+            path: key.into(),
             tag: tag.into(),
             length: 8192,
             prefix: sha256(b"O"),
@@ -544,8 +545,10 @@ mod tests {
         let cache =
             InventoryCache::new(4096).with_validation_concurrency(NonZeroUsize::new(2).unwrap());
         let attempt = cache.attempt([1; 32], [2; 32], [3; 32], 5).unwrap();
-        let proofs = (0..list.len())
-            .map(|_| Proof {
+        let proofs = list
+            .into_iter()
+            .map(|entry| Proof {
+                path: entry.manifest_path.into_boxed_str(),
                 tag: "\"0123456789abcdeffedcba9876543210\"".into(),
                 length: 8192,
                 prefix: sha256(b"O"),
@@ -578,7 +581,7 @@ mod tests {
                 .unwrap()
                 .is_none());
         });
-        let result = attempt.lookup(&list, &io, |path| {
+        let result = attempt.lookup(&io, |path| {
             Ok((
                 io.clone(),
                 path.strip_prefix("s3://fixture/").unwrap().to_string(),

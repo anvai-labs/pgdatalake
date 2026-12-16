@@ -781,3 +781,59 @@ fn signed_or_overflowing_probe_spans_never_validate() {
 
 #[path = "data_pin.rs"]
 mod data_pin;
+
+#[test]
+fn inventory_charges_verified_paths_and_follows_a_new_list_witness() {
+    const MOVED: &str = "/warehouse/ns/events/moved/data.avro";
+    let mut f = Fixture::new(1 << 20);
+    f.check(false);
+    let charge = f.cache.stats().bytes;
+    let mut list = crate::manifest::parse_manifest_list(&f.origin.object(LIST).unwrap()).unwrap();
+    list[0].manifest_path = format!("s3:/{MOVED}");
+    let bytes = build_manifest_list_bytes(&list).unwrap();
+    f.origin
+        .replace(MOVED, f.origin.object(DATA_MANIFEST).unwrap());
+    f.origin.remove(DATA_MANIFEST);
+    f.origin.replace(LIST, bytes.clone());
+
+    // A changed list with the old witness must stop before opening any child.
+    let mark = f.origin.mark();
+    assert!(f.read().is_err());
+    assert_eq!(f.origin.since(mark).last().unwrap().path, LIST);
+    f.witness = hex_digest(sha256(&bytes));
+    for warm in [false, true] {
+        let (values, calls) = f.read().unwrap();
+        assert_eq!(values, [11, 12, 20, 21, 22]);
+        assert!(!calls.iter().any(|r| r.path == DATA_MANIFEST));
+        for path in [MOVED, DELETE_MANIFEST] {
+            let mut matching = calls.iter().filter(|r| r.path == path);
+            assert_eq!(matching.next().unwrap().if_match.is_some(), warm);
+            assert!(matching.next().is_none());
+        }
+    }
+    let extra = (MOVED.len() - DATA_MANIFEST.len()) as u64;
+    assert_eq!(f.cache.stats().bytes, charge * 2 + extra);
+    f.cache = InventoryCache::new(charge + extra - 1);
+    f.read().unwrap();
+    assert_eq!(f.cache.stats().entries, 0);
+}
+
+#[test]
+fn only_verified_inventory_hits_skip_list_decoding() {
+    use crate::manifest::LIST_DECODES;
+
+    let mut f = Fixture::new(1 << 20);
+    for rest in [false, true] {
+        f.rest = rest;
+        let before = LIST_DECODES.get();
+        f.check(false);
+        assert_eq!(LIST_DECODES.get(), before + 1);
+        f.check(true);
+        assert_eq!(LIST_DECODES.get(), before + 1);
+    }
+    f.cache = InventoryCache::new(0);
+    let before = LIST_DECODES.get();
+    f.check(false);
+    f.check(false);
+    assert_eq!(LIST_DECODES.get(), before + 2);
+}

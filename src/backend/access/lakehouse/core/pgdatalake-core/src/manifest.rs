@@ -71,12 +71,19 @@ pub fn parse_manifest_list(bytes: &[u8]) -> Result<Vec<ManifestListEntry>, Stora
     parse_manifest_list_impl(bytes, None, false, false)
 }
 
+#[cfg(all(test, feature = "host-integration"))]
+thread_local! {
+    pub(crate) static LIST_DECODES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 fn parse_manifest_list_impl(
     bytes: &[u8],
     table_version: Option<FormatVersion>,
     reject_key_metadata: bool,
     replacement: bool,
 ) -> Result<Vec<ManifestListEntry>, StorageError> {
+    #[cfg(all(test, feature = "host-integration"))]
+    LIST_DECODES.set(LIST_DECODES.get() + 1);
     let reader = AvroReader::new(bytes)
         .map_err(|e| StorageError::Decode(format!("manifest-list avro: {e}")))?;
     let version = AvroManifestVersion::read(
