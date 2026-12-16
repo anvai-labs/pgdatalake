@@ -533,9 +533,15 @@ impl RangedReader {
         // Use the single-window slot only within this open. Consume it
         // before another debit, and never hold the lock across storage I/O.
         let previous = self.ahead.windows.lock().unwrap().legacy.take();
+        let mut reread = 0;
         if matches!(path, ParquetRangePath::Exact) {
-            if let Some(body) = self.reuse_funded_prefix(budget, &range, previous)? {
-                return Ok(body);
+            if let Some((start, overlap)) = previous.and_then(|w| w.intersection(range.clone())) {
+                reread = overlap.len() as u64;
+                if start == range.start {
+                    if let Some(body) = self.reuse_funded_prefix(budget, &range, overlap)? {
+                        return Ok(body);
+                    }
+                }
             }
         } else {
             drop(previous);
@@ -549,6 +555,9 @@ impl RangedReader {
             })?;
         let start = range.start;
         let bytes = permit.into_bytes(self.fetch(range, path)?);
+        if reread > 0 {
+            read_profile::add_exact_overlap(0, reread);
+        }
         if matches!(path, ParquetRangePath::SequentialExact) && self.chunk_end(start).is_some() {
             self.ahead.windows.lock().unwrap().legacy = Some(ReadWindow {
                 start,
@@ -565,16 +574,9 @@ impl RangedReader {
         &self,
         budget: &Arc<ReadBudget>,
         range: &Range<u64>,
-        previous: Option<ReadWindow>,
+        prefix: Bytes,
     ) -> Result<Option<Bytes>, StorageError> {
-        let Some((start, prefix)) = previous.and_then(|window| window.intersection(range.clone()))
-        else {
-            return Ok(None);
-        };
-        if start != range.start {
-            return Ok(None);
-        }
-        let length = range.end - start;
+        let length = range.end - range.start;
         let Some(result) = budget.claim_local(length.saturating_add(1)) else {
             return Ok(None);
         };
@@ -590,8 +592,8 @@ impl RangedReader {
                 Err(StorageError::MemoryBudgetExhausted(_)) => return Ok(None),
                 Err(error) => return Err(error),
             };
-            let suffix =
-                scratch.into_bytes(self.fetch(start + filled..range.end, ParquetRangePath::Exact)?);
+            let suffix = scratch
+                .into_bytes(self.fetch(range.start + filled..range.end, ParquetRangePath::Exact)?);
             body.extend_from_slice(&suffix);
         }
         read_profile::add_exact_overlap(filled, 0);
@@ -1534,11 +1536,17 @@ impl StdRead for RangedSeqRead {
         }
         if self.buffer.is_empty() {
             self.buffer = if let Some(budget) = &self.reader.read_budget {
-                let end = self
-                    .readahead_end
-                    .filter(|&end| self.pos < end)
-                    .unwrap_or(self.reader.len);
-                let size = PARQUET_READ_AHEAD.min(end - self.pos);
+                // A stream can outlive its initial chunk. Recheck the current
+                // position at each refill. Outside a projected chunk serve
+                // only the caller's demand, without retaining a header.
+                let size = self
+                    .reader
+                    .chunk_end(self.pos)
+                    .map_or_else(
+                        || (buf.len() as u64).min(self.reader.len - self.pos),
+                        |end| end - self.pos,
+                    )
+                    .min(PARQUET_READ_AHEAD);
                 self.reader
                     .fetch_funded(
                         budget,
@@ -8118,6 +8126,27 @@ mod pos_delete_applicability_tests {
     }
 
     #[test]
+    fn funded_header_refill_respects_the_next_projected_chunk() {
+        let fixture = RangeFixture::new(vec![37; 2048]);
+        let cache = Box::leak(Box::new(BlockCache::new(0)));
+        let mut reader = RangedReader::new(&fixture.io, cache, "data", 2048);
+        reader.read_budget = Some(ReadBudget::for_test(4096));
+        reader
+            .ahead
+            .projected_chunks
+            .set(vec![4..12, 12..64])
+            .unwrap();
+        let mut stream = reader.get_read(4).unwrap();
+        stream.read_exact(&mut [0; 9]).unwrap();
+        assert_eq!(fixture.ranges(), [4..12, 12..64]);
+        assert_eq!(&reader.get_bytes(14, 6).unwrap()[..], &[37; 6]);
+        assert_eq!(fixture.ranges(), [4..12, 12..64]);
+        // Chunk boundaries clip speculation, never legitimate sequential demand.
+        stream.read_exact(&mut [0; 52]).unwrap();
+        assert_eq!(fixture.ranges(), [4..12, 12..64, 64..65]);
+    }
+
+    #[test]
     fn funded_header_hit_honors_cancellation_and_the_chunk_boundary() {
         let fixture = RangeFixture::new(vec![42; 1024]);
         let cancel = crate::storage::ReadCancellation::default();
@@ -8184,12 +8213,49 @@ mod pos_delete_applicability_tests {
                 .read_exact(&mut [0; 20])
                 .unwrap();
             set_enabled(true);
+            read_profile::set_enabled(true);
             let body = reader.get_bytes(24, 20_000);
+            read_profile::set_enabled(false);
             set_enabled(false);
+            let profile = read_profile::parquet_ranges(true);
+            assert_eq!(profile.exact_reread_bytes, 8172);
+            assert_eq!(profile.exact_reused_bytes, 0);
             assert_eq!(&body.unwrap()[..], &vec![72; 20_000]);
             assert_eq!(fixture.ranges(), [4..8196, 24..20_024]);
             assert_eq!(reader.read_budget.as_ref().unwrap().free(), credit);
         }
+    }
+
+    #[test]
+    fn funded_header_profile_counts_only_successful_overlap() {
+        let fixture = RangeFixture::new(vec![53; 32_768]);
+        let reader = funded_reader(&fixture.io, 32_768, 65_536);
+        read_profile::set_enabled(true);
+        reader
+            .get_read(8)
+            .unwrap()
+            .read_exact(&mut [0; 16])
+            .unwrap();
+        reader.get_bytes(4, 16_000).unwrap();
+        reader
+            .get_read(8)
+            .unwrap()
+            .read_exact(&mut [0; 16])
+            .unwrap();
+        reader.get_bytes(24, 39).unwrap();
+        reader
+            .get_read(8)
+            .unwrap()
+            .read_exact(&mut [0; 16])
+            .unwrap();
+        fixture
+            .fail_next
+            .store(true, std::sync::atomic::Ordering::Release);
+        assert!(reader.get_bytes(4, 16_000).is_err());
+        read_profile::set_enabled(false);
+        let profile = read_profile::parquet_ranges(true);
+        assert_eq!(profile.exact_reused_bytes, 39);
+        assert_eq!(profile.exact_reread_bytes, 8192);
     }
 
     #[test]

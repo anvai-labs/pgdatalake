@@ -271,7 +271,9 @@ With accounting disabled the adaptive reader uses its existing policy.
 **Reusing funded header bytes (M2).** Within one projected file open,
 the last sequential page-header read can supply the prefix of the next
 exact page-body request. Keep one reference to that already funded buffer,
-at most 8 KiB, clipped to the projected chunk. Take the reference out of
+at most 8 KiB. Recheck the projected chunk boundary on every refill.
+Outside a projected chunk, serve only the requested bytes in bounded
+pieces without retaining a prefix. Take the reference out of
 the slot before the next read. Never share it across opens. Check for
 interrupts and prior storage failure before reuse. A miss, an interior
 overlap or an unrelated next request discards the reference.
@@ -284,7 +286,9 @@ before issuing the range request. The destination owns its debit through
 the final slice. When the destination cannot fit or the temporary request
 cannot be funded, drop the optional assembly and use the original exact
 read. Once a suffix request is issued, propagate failure without retrying
-the whole body. This policy leaves speculative growth disabled.
+the whole body. Count the known overlap as reused on successful assembly
+or reread on a successful full request. Failed requests contribute neither.
+This policy leaves speculative growth disabled.
 
 An eager open obtains its exact length from the declared file size or a
 stat, reserves the whole payload before the body read, and rejects a
