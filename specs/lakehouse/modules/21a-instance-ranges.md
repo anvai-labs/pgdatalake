@@ -132,8 +132,11 @@ configured directories. The rules are the owner's (2026-12-15).
   caching stays on. A relative path, a duplicate, a third field and a
   directory inside the data directory (symbolic links in its ancestors
   followed) are rejected by the setting's check hook, which reads the same
-  grammar as the owner; the unconfigured default is held to the same rule. The setting is
-  superuser-set when the module is preloaded and applies in the worker on
+  grammar as the owner. Configured paths resolve existing ancestors before
+  comparison. When the automatic directory would be inside the data
+  directory, the server still starts with shared memory caching and logs that
+  the disk tier is off. The setting is superuser-set when the module is
+  preloaded and applies in the worker on
   reload: `ALTER SYSTEM` and `pg_reload_conf()` add or remove a volume
   without a restart. Without a preload it is fixed at load, like the
   resident budget.
@@ -141,17 +144,21 @@ configured directories. The rules are the owner's (2026-12-15).
   otherwise to the healthy mount with the largest free share of its limit,
   ties in round-robin order. A span never splits across mounts, so removing
   a volume loses only the segments it held. A removed entry drops its
-  entries at once; the worker unlinks its files by exact name in batches of
-  1,000 and then removes the cluster subdirectory, unless files that are not
-  ours keep it, in which case it keeps its marker so the directory can be
-  listed again. `none` purges everything.
+  entries at once. The worker unlinks files by exact name in batches of
+  1,000, relative to an open directory after checking its filesystem and
+  ownership marker. Temporary lookup or removal errors defer cleanup.
+  Relisting the directory cancels its remaining cleanup. The worker removes an empty
+  cluster subdirectory and preserves the marker when unrelated files remain.
+  `none` retires all mounts and keeps the shared memory tier.
 * **Ceilings and the floor.** `used + incoming` may not pass a mount's
   limit, counting the header a new segment file carries; a charge that
   alone passes the limit is refused before anything is evicted, and
   otherwise the least recently used segment on that mount goes first,
   never a segment of the object being written. The cache never takes the
-  last 1 GiB of a mount: a write that would cross the floor is refused,
-  the mount reports "no room" and caching pauses there until space
+  last 1 GiB of a mount. Admission counts new headers and payload against
+  that floor. An eviction releases its charge only after the file is unlinked
+  or found absent. A write that would cross the floor is refused, the mount
+  reports "no room" and caching pauses there until space
   returns. When another consumer takes the space, the worker evicts least
   recently used segments on that mount until the floor is back (checked on
   every write and once a second). A refused write is a warning, never an
@@ -161,12 +168,15 @@ configured directories. The rules are the owner's (2026-12-15).
   A 256-byte preamble holds the id, length and validator; a slot table
   follows, and each span's slot is written after its payload. There is no
   fsync: a torn payload tail is cut at the next start, the last slot of
-  each file is verified against its payload there, and every span is
-  verified by its SHA-256 when read. A hash mismatch or a missing file
-  drops and unlinks that object only; another read error pauses the mount
-  until it returns. A new segment chains past the object's highest chain,
-  whatever order a rebuild listed its files in. The resident index holds
-  at most 262,144 spans, the least recently used segment going first.
+  each file is verified there. The current segment format verifies SHA-256
+  over the object's identity, validator, length, logical range and payload.
+  Older cache files are discarded and rebuilt from provider reads. A hash
+  mismatch or a missing file drops that object's entries. Another read
+  error pauses the mount until it returns. A new segment chains past the
+  object's highest chain, and equal chain numbers recovered on different
+  mounts keep separate entries. The resident index holds at most 262,144
+  spans during recovery and ordinary use, with least recently used segments
+  evicted first.
 * **Ownership.** The cluster subdirectory belongs to the cache through its
   `.owner` marker. A non-empty directory without the marker, a marker from
   another cluster, a symbolic link, a directory owned by another user than
@@ -178,9 +188,12 @@ configured directories. The rules are the owner's (2026-12-15).
   `lakehouse.instance_cache_dirs`.
 * **Start and recovery.** On start the worker indexes every segment of each
   mount, oldest modification first, and cuts a torn tail; warm data
-  therefore survives a restart or a replacement owner within one cluster.
-  A mount that returns from a pause keeps nothing of its stale index: its
-  files are indexed again and replace it. Each mount's filesystem id is
+  therefore survives a restart or a replacement owner within one cluster,
+  subject to the configured mount limit and span budget. A backend can stop
+  waiting after two seconds while an elected owner continues rebuilding.
+  A returning mount replaces its stale index from disk. Recovered files of
+  an older generation do not displace a live generation on another mount.
+  Each mount's filesystem id is
   recorded: a changed or unavailable filesystem drops its entries at once
   and backs off (30 s, doubling to 10 min) until the original id returns
   and the files are indexed again. A memory-backed directory (tmpfs) is

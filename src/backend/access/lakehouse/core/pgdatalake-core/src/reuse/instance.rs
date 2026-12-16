@@ -266,13 +266,13 @@ pub(crate) mod local {
 
     /// Serve one owner whose cold ranges live on the configured mounts.
     pub(crate) fn start(path: &str, memory: u64, cfg: &segments::Config) -> io::Result<()> {
+        let space = Arc::new(segments::SystemSpace);
+        let store = segments::Store::open(cfg, space);
         let listener = UnixListener::bind(path)?;
         if let Err(error) = listener.set_nonblocking(true) {
             let _ = std::fs::remove_file(path);
             return Err(error);
         }
-        let space = Arc::new(segments::SystemSpace);
-        let store = segments::Store::open(cfg, space);
         SERVER.set(Some((listener, ReaderCache::with_store(memory, store))));
         Ok(())
     }

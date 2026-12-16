@@ -17,6 +17,7 @@
 #include "access/xlog.h"
 #include "miscadmin.h"
 #include "pgstat.h"
+#include "portability/instr_time.h"
 #include "postmaster/bgworker.h"
 #include "postmaster/interrupt.h"
 #include "storage/condition_variable.h"
@@ -149,6 +150,7 @@ typedef struct InstanceCache
 	ConditionVariable changed;
 	uint32		generation;
 	bool		starting;
+	bool		recovering;
 	char		path[CACHE_PATH_SIZE];
 } InstanceCache;
 
@@ -173,7 +175,7 @@ attach_cache(void)
 	bool		found;
 
 	if (cache == NULL)
-		cache = GetNamedDSMSegment("lakehouse instance cache v1", sizeof(*cache),
+		cache = GetNamedDSMSegment("lakehouse instance cache v2", sizeof(*cache),
 								   init_cache, &found, NULL);
 }
 
@@ -185,14 +187,20 @@ attach_cache(void)
 static void
 release_cache(uint32 generation, bool owner)
 {
+	bool		changed = false;
+
 	SpinLockAcquire(&cache->mutex);
-	if (cache->generation == generation && (owner || cache->starting))
+	if (cache->generation == generation &&
+		(owner || (cache->starting && !cache->recovering)))
 	{
 		cache->starting = false;
+		cache->recovering = false;
 		cache->path[0] = '\0';
+		changed = true;
 	}
 	SpinLockRelease(&cache->mutex);
-	ConditionVariableBroadcast(&cache->changed);
+	if (changed)
+		ConditionVariableBroadcast(&cache->changed);
 }
 
 /* Rust rate limits them per mount; each line is a path and a reason. */
@@ -238,6 +246,18 @@ lakehouse_instance_cache_main(Datum arg)
 	attach_cache();
 	before_shmem_exit(cache_exit, arg);
 
+	/*
+	 * Claim startup before rebuilding the mounted index. A waiter can stop
+	 * waiting, but only this process can retire a claimed startup.
+	 */
+	SpinLockAcquire(&cache->mutex);
+	publish = cache->starting && cache->generation == DatumGetUInt32(arg);
+	if (publish)
+		cache->recovering = true;
+	SpinLockRelease(&cache->mutex);
+	if (!publish)
+		return;
+
 	if (!pg_strong_random(nonce, sizeof(nonce)))
 		return;
 	hex[hex_encode(nonce, sizeof(nonce), hex)] = '\0';
@@ -262,6 +282,7 @@ lakehouse_instance_cache_main(Datum arg)
 	{
 		memcpy(cache->path, path, sizeof(path));
 		cache->starting = false;
+		cache->recovering = false;
 	}
 	SpinLockRelease(&cache->mutex);
 	if (publish)
@@ -332,6 +353,7 @@ cache_address(char *path, bool may_launch)
 {
 	uint32		generation;
 	bool		launch = false;
+	instr_time	started;
 
 	attach_cache();
 	SpinLockAcquire(&cache->mutex);
@@ -361,9 +383,12 @@ cache_address(char *path, bool may_launch)
 		return false;
 	}
 
+	INSTR_TIME_SET_CURRENT(started);
 	for (;;)
 	{
 		bool		waiting;
+		long		remaining;
+		instr_time	elapsed;
 
 		SpinLockAcquire(&cache->mutex);
 		waiting = cache->starting && cache->generation == generation;
@@ -371,7 +396,11 @@ cache_address(char *path, bool may_launch)
 		SpinLockRelease(&cache->mutex);
 		if (!waiting)
 			break;
-		if (ConditionVariableTimedSleep(&cache->changed, START_TIMEOUT_MS,
+		INSTR_TIME_SET_CURRENT(elapsed);
+		INSTR_TIME_SUBTRACT(elapsed, started);
+		remaining = START_TIMEOUT_MS - (long) INSTR_TIME_GET_MILLISEC(elapsed);
+		if (remaining <= 0 ||
+			ConditionVariableTimedSleep(&cache->changed, remaining,
 										WAIT_EVENT_BGWORKER_STARTUP))
 		{
 			release_cache(generation, false);

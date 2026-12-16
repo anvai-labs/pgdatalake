@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
-use ring::digest::{digest, SHA256};
+use ring::digest::{Context, SHA256};
 
 use super::spill::MAX_BLOCK;
 use super::{uncovered, File as Resident, Id};
@@ -33,7 +33,7 @@ const PREAMBLE: usize = 256;
 const TAG_MAX: usize = 192;
 const SLOT: usize = 56;
 const HEADER: usize = PREAMBLE + SLOTS * SLOT;
-const MAGIC: [u8; 8] = *b"LHSEG1\0\0";
+const MAGIC: [u8; 8] = *b"LHSEG2\0\0";
 const MARKER: &str = ".owner";
 /// The resident index is bounded; past it the least recently used segment goes first.
 const MAX_INDEX_SPANS: usize = 262_144;
@@ -42,7 +42,26 @@ const WARN_INTERVAL: Duration = Duration::from_secs(60);
 const BACKOFF: Duration = Duration::from_secs(30);
 const BACKOFF_MAX: Duration = Duration::from_secs(600);
 
-type SegKey = (Id, u32);
+// A chain number is local to a segment's mount after failover.
+type SegKey = (Id, u32, usize);
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Recency {
+    Restored(SystemTime),
+    Live(u64),
+}
+
+fn span_hash(id: &Id, len: u64, tag: &str, offset: u64, bytes: &[u8]) -> [u8; 32] {
+    let mut hash = Context::new(&SHA256);
+    hash.update(id);
+    hash.update(&len.to_be_bytes());
+    hash.update(&(tag.len() as u64).to_be_bytes());
+    hash.update(tag.as_bytes());
+    hash.update(&offset.to_be_bytes());
+    hash.update(&(bytes.len() as u64).to_be_bytes());
+    hash.update(bytes);
+    hash.finish().as_ref().try_into().unwrap()
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum FsKind {
@@ -61,6 +80,10 @@ pub(crate) struct Report {
 
 pub(crate) trait Space: Send + Sync {
     fn survey(&self, dir: &Path) -> io::Result<Report>;
+
+    fn mounted_home(&self, dir: &Path, _home: &File, fsid: u64) -> bool {
+        self.survey(dir).is_ok_and(|report| report.fsid == fsid)
+    }
 }
 
 /// The Linux filesystems the cache runs on.
@@ -85,6 +108,10 @@ impl Space for SystemSpace {
             inodes: vfs.f_favail,
         })
     }
+
+    fn mounted_home(&self, _dir: &Path, home: &File, fsid: u64) -> bool {
+        rustix::fs::fstatvfs(home).is_ok_and(|vfs| vfs.f_fsid == fsid)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -108,6 +135,7 @@ pub(crate) struct Config {
     pub mounts: Vec<Mount>,
     pub system_id: u64,
     pub data_dir: PathBuf,
+    refused_default: Option<PathBuf>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -119,7 +147,16 @@ pub(super) enum State {
 }
 
 pub(crate) fn default_dir() -> PathBuf {
-    std::env::temp_dir().join("lakehouse-cache")
+    automatic_directory(&std::env::temp_dir())
+}
+
+fn automatic_directory(tmp: &Path) -> PathBuf {
+    let base = if tmp.is_absolute() {
+        tmp
+    } else {
+        Path::new("/tmp")
+    };
+    base.join("lakehouse-cache")
 }
 
 /// The owner's rule (2026-12-15) for a mount of `volume` bytes: a tenth under
@@ -132,36 +169,38 @@ pub(crate) fn default_limit(volume: u64) -> u64 {
     }
 }
 
-/// Whether `dir` lies inside `data_dir` once symbolic links in its
-/// ancestors are followed: a link into the data directory is seen for what it is.
+/// Resolve existing ancestors while leaving the final component for adoption.
+fn resolved_directory(dir: &Path) -> PathBuf {
+    match (dir.parent(), dir.file_name()) {
+        (Some(parent), Some(name)) => {
+            fs::canonicalize(parent).map_or_else(|_| dir.to_path_buf(), |real| real.join(name))
+        }
+        _ => fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf()),
+    }
+}
+
 fn inside(dir: &Path, data_dir: &Path) -> bool {
     let data = fs::canonicalize(data_dir).unwrap_or_else(|_| data_dir.to_path_buf());
-    let real = match dir.parent() {
-        Some(parent) => fs::canonicalize(parent).map_or_else(
-            |_| dir.to_path_buf(),
-            |real| real.join(dir.file_name().unwrap_or_default()),
-        ),
-        None => dir.to_path_buf(),
-    };
-    real.starts_with(&data)
+    resolved_directory(dir).starts_with(&data)
 }
 
 /// Read the setting: empty selects the default directory under the rule,
 /// `none` disables the tier, otherwise `dir[:limit]` entries.
 pub(crate) fn parse(spec: &str, system_id: u64, data_dir: &Path) -> Result<Config, String> {
     let text = spec.trim();
+    let mut refused_default = None;
     let mounts = if text.is_empty() {
-        let dir = default_dir();
+        let dir = resolved_directory(&default_dir());
         if inside(&dir, data_dir) {
-            return Err(format!(
-                "{}: the temporary directory is inside the data directory; set lakehouse.instance_cache_dirs",
-                dir.display()
-            ));
+            // The boot value must remain valid when an explicit setting is loaded.
+            refused_default = Some(dir);
+            Vec::new()
+        } else {
+            vec![Mount {
+                dir,
+                limit: Limit::Rule,
+            }]
         }
-        vec![Mount {
-            dir,
-            limit: Limit::Rule,
-        }]
     } else if text == "none" {
         Vec::new()
     } else {
@@ -177,6 +216,7 @@ pub(crate) fn parse(spec: &str, system_id: u64, data_dir: &Path) -> Result<Confi
             if !dir.is_absolute() {
                 return Err(format!("{entry}: the directory must be absolute"));
             }
+            let dir = resolved_directory(&dir);
             if inside(&dir, data_dir) {
                 return Err(format!(
                     "{entry}: the directory is inside the data directory"
@@ -202,6 +242,7 @@ pub(crate) fn parse(spec: &str, system_id: u64, data_dir: &Path) -> Result<Confi
         mounts,
         system_id,
         data_dir: data_dir.to_path_buf(),
+        refused_default,
     })
 }
 
@@ -260,23 +301,105 @@ fn create_dir(path: &Path) -> io::Result<()> {
     builder.create(path)
 }
 
-fn write_private(path: &Path, bytes: &[u8]) -> io::Result<()> {
+fn segment_options() -> OpenOptions {
     let mut options = OpenOptions::new();
-    options.write(true).create(true).truncate(true);
     #[cfg(unix)]
     {
+        use rustix::fs::OFlags;
         use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags((OFlags::NOFOLLOW | OFlags::NONBLOCK).bits() as i32);
         options.mode(0o600);
     }
-    options.open(path)?.write_all(bytes)
+    options
 }
 
-/// A retired cluster directory goes with its marker; the base stays. One
-/// that cannot be removed keeps its marker, so listing it again works.
+fn relative_file(home: &File, path: &Path, write: bool, fresh: bool) -> io::Result<File> {
+    #[cfg(unix)]
+    {
+        use rustix::fs::{openat, Mode, OFlags};
+        let name = path.file_name().ok_or(io::ErrorKind::InvalidInput)?;
+        let mut flags = OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
+        flags |= if write { OFlags::RDWR } else { OFlags::RDONLY };
+        if fresh {
+            flags |= OFlags::CREATE | OFlags::EXCL;
+        }
+        openat(home, name, flags, Mode::RUSR | Mode::WUSR)
+            .map(File::from)
+            .map_err(io::Error::from)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = home;
+        segment_options()
+            .read(true)
+            .write(write)
+            .create_new(fresh)
+            .open(path)
+    }
+}
+
+fn owned_home(
+    space: &dyn Space,
+    dir: &Path,
+    home: &Path,
+    fsid: u64,
+    marker: &str,
+) -> io::Result<File> {
+    let home_file = segment_options().read(true).open(home)?;
+    if !home_file.metadata()?.is_dir() || !space.mounted_home(dir, &home_file, fsid) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "the cache filesystem changed",
+        ));
+    }
+    let marker_file = relative_file(&home_file, &home.join(MARKER), false, false)?;
+    let mut found = Vec::new();
+    if !marker_file.metadata()?.is_file()
+        || marker_file
+            .take(marker.len() as u64 + 1)
+            .read_to_end(&mut found)
+            .is_err()
+        || found != marker.as_bytes()
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "the cache ownership marker changed",
+        ));
+    }
+    Ok(home_file)
+}
+
+fn unlink_in_home(home: &File, path: &Path) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        use rustix::fs::{unlinkat, AtFlags};
+        let name = path.file_name().ok_or(io::ErrorKind::InvalidInput)?;
+        unlinkat(home, name, AtFlags::empty()).map_err(io::Error::from)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = home;
+        fs::remove_file(path)
+    }
+}
+
+fn create_marker(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    segment_options()
+        .write(true)
+        .create_new(true)
+        .open(path)?
+        .write_all(bytes)
+}
+
+/// Leave the marker in place if the directory still contains other files.
 fn discard_home(home: &Path, marker: &str) {
-    let _ = fs::remove_file(home.join(MARKER));
-    if fs::remove_dir(home).is_err() {
-        let _ = write_private(&home.join(MARKER), marker.as_bytes());
+    if !fs::read_dir(home).is_ok_and(|mut entries| {
+        entries.all(|entry| entry.is_ok_and(|entry| entry.file_name() == MARKER))
+    }) {
+        return;
+    }
+    if fs::remove_file(home.join(MARKER)).is_ok() && fs::remove_dir(home).is_err() {
+        let _ = create_marker(&home.join(MARKER), marker.as_bytes());
     }
 }
 
@@ -313,7 +436,7 @@ fn parse_name(name: &str) -> Option<(Id, u32)> {
         let low = (pair[1] as char).to_digit(16)?;
         *slot = (high * 16 + low) as u8;
     }
-    Some((id, chain))
+    (segment_name(&id, chain) == name).then_some((id, chain))
 }
 
 /// Parts of a retired resident file that no stored span covers.
@@ -340,14 +463,14 @@ pub(crate) struct Store {
     system_id: u64,
     mounts: Vec<MountState>,
     next: usize,
+    next_mount_id: usize,
     objects: BTreeMap<Id, Object>,
     segments: BTreeMap<SegKey, Segment>,
     /// Least recently used first, over every mount.
-    order: BTreeSet<(u64, SegKey)>,
+    order: BTreeSet<(Recency, SegKey)>,
     tick: u64,
     spans: usize,
-    pending: VecDeque<PathBuf>,
-    homes: HashMap<PathBuf, usize>,
+    retired: BTreeMap<PathBuf, RetiredMount>,
     warnings: VecDeque<String>,
     warn_interval: Duration,
     backoff: Duration,
@@ -356,8 +479,18 @@ pub(crate) struct Store {
     owner: Option<u32>,
 }
 
+struct RetiredMount {
+    dir: PathBuf,
+    fsid: u64,
+    paths: VecDeque<PathBuf>,
+    retry_at: Option<Instant>,
+}
+
 #[derive(Clone)]
 struct MountState {
+    id: usize,
+    order: BTreeSet<(Recency, SegKey)>,
+    detached_paths: BTreeSet<PathBuf>,
     dir: PathBuf,
     home: PathBuf,
     limit: Limit,
@@ -372,8 +505,11 @@ struct MountState {
 }
 
 impl MountState {
-    fn new(mount: &Mount, system_id: u64, backoff: Duration) -> MountState {
+    fn new(mount: &Mount, id: usize, system_id: u64, backoff: Duration) -> MountState {
         MountState {
+            id,
+            order: BTreeSet::new(),
+            detached_paths: BTreeSet::new(),
             home: mount.dir.join(system_id.to_string()),
             dir: mount.dir.clone(),
             limit: mount.limit,
@@ -397,6 +533,7 @@ struct Object {
     len: u64,
     tag: Arc<str>,
     segments: Vec<SegKey>,
+    recovered_at: Option<SystemTime>,
 }
 
 struct Segment {
@@ -405,7 +542,7 @@ struct Segment {
     path: PathBuf,
     spans: BTreeMap<u64, Span>,
     tail: u64,
-    tick: u64,
+    tick: Recency,
 }
 
 struct Span {
@@ -428,7 +565,8 @@ impl Store {
         let mounts = cfg
             .mounts
             .iter()
-            .map(|mount| MountState::new(mount, cfg.system_id, backoff))
+            .enumerate()
+            .map(|(id, mount)| MountState::new(mount, id, cfg.system_id, backoff))
             .collect();
         #[cfg(unix)]
         let owner = fs::metadata(&cfg.data_dir).ok().map(|meta| {
@@ -442,18 +580,19 @@ impl Store {
             system_id: cfg.system_id,
             mounts,
             next: 0,
+            next_mount_id: cfg.mounts.len(),
             objects: BTreeMap::new(),
             segments: BTreeMap::new(),
             order: BTreeSet::new(),
             tick: 0,
             spans: 0,
-            pending: VecDeque::new(),
-            homes: HashMap::new(),
+            retired: BTreeMap::new(),
             warnings: VecDeque::new(),
             warn_interval,
             backoff,
             space,
         };
+        store.note_refused_default(cfg);
         for i in 0..store.mounts.len() {
             store.adopt(i);
         }
@@ -565,9 +704,20 @@ impl Store {
             failure(self, "memory", format!("{}: a memory-backed filesystem holds no disk tier; set lakehouse.instance_cache_dirs to a disk directory", dir.display()));
             return;
         }
-        self.mounts[i].fsid = Some(report.fsid);
-        self.mounts[i].total = report.total;
-        self.mounts[i].cap = resolve(self.mounts[i].limit, report.total);
+        if segment_options().read(true).open(&home).is_ok_and(|file| {
+            file.metadata().is_ok_and(|meta| meta.is_dir())
+                && !self.space.mounted_home(&dir, &file, report.fsid)
+        }) {
+            failure(
+                self,
+                "home",
+                format!(
+                    "{}: the cache home must share its base filesystem",
+                    home.display()
+                ),
+            );
+            return;
+        }
         if !self.own(i, &home) {
             if retry {
                 self.mounts[i].state = State::Backoff;
@@ -575,8 +725,15 @@ impl Store {
             }
             return;
         }
+        self.mounts[i].fsid = Some(report.fsid);
+        self.mounts[i].total = report.total;
+        self.mounts[i].cap = resolve(self.mounts[i].limit, report.total);
         self.rebuild(i);
-        self.mounts[i].state = State::Active;
+        self.trim_to_limit(i);
+        if self.mounts[i].state != State::Backoff {
+            self.mounts[i].state = State::Active;
+            self.mounts[i].detached_paths.clear();
+        }
         let origin = match self.mounts[i].limit {
             Limit::Rule => "automatic rule",
             Limit::Whole => "whole volume",
@@ -629,6 +786,29 @@ impl Store {
                 return false;
             }
         }
+        #[cfg(unix)]
+        if let Some(owner) = self.owner {
+            use std::os::unix::fs::MetadataExt;
+            if !fs::symlink_metadata(home).is_ok_and(|meta| meta.uid() == owner) {
+                self.warn(
+                    i,
+                    "owner",
+                    format!(
+                        "{}: not owned by the data directory user; refusing it",
+                        home.display()
+                    ),
+                );
+                return false;
+            }
+        }
+        if fs::symlink_metadata(&marker).is_ok_and(|meta| !meta.is_file()) {
+            self.warn(
+                i,
+                "marker",
+                format!("{}: the marker is not a regular file", home.display()),
+            );
+            return false;
+        }
         let text = self.marker();
         match fs::read(&marker) {
             Ok(found) => {
@@ -652,7 +832,7 @@ impl Store {
                     );
                     return false;
                 }
-                if let Err(error) = write_private(&marker, text.as_bytes()) {
+                if let Err(error) = create_marker(&marker, text.as_bytes()) {
                     self.warn(
                         i,
                         "marker",
@@ -676,9 +856,22 @@ impl Store {
     /// Index every segment file of one mount, oldest modification first.
     fn rebuild(&mut self, i: usize) {
         let home = self.mounts[i].home.clone();
-        let Ok(entries) = fs::read_dir(&home) else {
-            return;
+        let directory = match self.open_home(i) {
+            Ok(directory) => directory,
+            Err(error) => {
+                self.io_error(i, &error);
+                return;
+            }
         };
+        let entries = match fs::read_dir(&home) {
+            Ok(entries) => entries,
+            Err(error) => {
+                self.io_error(i, &error);
+                return;
+            }
+        };
+        self.detach_mount(i).for_each(drop);
+        self.mounts[i].used = 0;
         let mut files = Vec::new();
         let mut unknown = 0;
         for entry in entries.flatten() {
@@ -688,9 +881,12 @@ impl Store {
                 continue;
             };
             match parse_name(name) {
-                Some((id, chain)) => files.push((entry.path(), id, chain)),
-                None if name != MARKER => unknown += 1,
-                None => {}
+                Some((id, chain)) if entry.file_type().is_ok_and(|kind| kind.is_file()) => {
+                    let path = entry.path();
+                    files.push((modified(&path), path, id, chain));
+                }
+                None if name == MARKER => {}
+                _ => unknown += 1,
             }
         }
         if unknown > 0 {
@@ -703,21 +899,35 @@ impl Store {
                 ),
             );
         }
-        files.sort_by_key(|(path, _, _)| modified(path));
-        for (path, id, chain) in files {
-            self.load(i, path, id, chain);
+        files.sort_by_key(|(mtime, ..)| *mtime);
+        for (mtime, path, id, chain) in files {
+            self.load(i, &directory, path, id, chain, mtime);
         }
     }
 
     /// Read one segment back. A torn tail is cut; an incomplete file goes.
-    fn load(&mut self, i: usize, path: PathBuf, id: Id, chain: u32) {
-        let Ok(mut file) = OpenOptions::new().read(true).write(true).open(&path) else {
+    fn load(
+        &mut self,
+        i: usize,
+        directory: &File,
+        path: PathBuf,
+        id: Id,
+        chain: u32,
+        mtime: SystemTime,
+    ) {
+        let Ok(mut file) = relative_file(directory, &path, true, false) else {
             self.bad(i, &path, "cannot open it");
             return;
         };
         let mut preamble = [0u8; PREAMBLE];
         let mut slots = [0u8; SLOTS * SLOT];
-        let file_len = file.metadata().map_or(0, |meta| meta.len());
+        let Ok(metadata) = file.metadata() else {
+            return;
+        };
+        if !metadata.is_file() {
+            return;
+        }
+        let file_len = metadata.len();
         let read = file
             .read_exact(&mut preamble)
             .and_then(|()| file.read_exact(&mut slots));
@@ -728,14 +938,14 @@ impl Store {
         let stored: [u8; 32] = preamble[8..40].try_into().unwrap();
         let len = u64::from_be_bytes(preamble[40..48].try_into().unwrap());
         let tag_len = usize::from(u16::from_be_bytes(preamble[48..50].try_into().unwrap()));
-        let Ok(tag) = std::str::from_utf8(&preamble[50..50 + tag_len]) else {
-            self.bad(i, &path, "unreadable validator");
-            return;
-        };
         if stored != id || tag_len > TAG_MAX {
             self.bad(i, &path, "a mismatched preamble");
             return;
         }
+        let Ok(tag) = std::str::from_utf8(&preamble[50..50 + tag_len]) else {
+            self.bad(i, &path, "unreadable validator");
+            return;
+        };
         let mut spans = BTreeMap::new();
         let mut end = HEADER as u64;
         // The last slot is the only one a crash can tear inside its hash: a
@@ -750,9 +960,11 @@ impl Store {
             let size = u32::from_be_bytes(slot[16..20].try_into().unwrap());
             // A record counts only once its payload is on disk.
             let complete = size != 0
-                && position >= HEADER as u64
-                && position.saturating_add(u64::from(size)) <= file_len
-                && offset.saturating_add(u64::from(size)) <= len;
+                && size as usize <= MAX_BLOCK
+                && position == end
+                && u64::from(size) <= file_len.saturating_sub(position)
+                && u64::from(size) <= len.saturating_sub(offset)
+                && !spans.contains_key(&offset);
             if !complete {
                 break;
             }
@@ -774,7 +986,7 @@ impl Store {
             let read = file
                 .seek(SeekFrom::Start(position))
                 .and_then(|_| file.read_exact(&mut part));
-            if !read.is_ok_and(|()| digest(&SHA256, &part).as_ref() == hash) {
+            if !read.is_ok_and(|()| span_hash(&id, len, tag, offset, &part) == hash) {
                 spans.remove(&offset);
                 end = spans
                     .values()
@@ -787,35 +999,44 @@ impl Store {
             return;
         }
         if end < file_len {
-            let _ = file.set_len(end);
+            if let Err(error) = file.set_len(end) {
+                self.mounts[i].used = self.mounts[i].used.saturating_add(file_len);
+                self.io_error(i, &error);
+                return;
+            }
         }
         drop(file);
-        // The generation on disk replaces a different one already indexed.
-        if self
-            .objects
-            .get(&id)
-            .is_some_and(|object| object.len != len || object.tag.as_ref() != tag)
-        {
-            self.drop_object(&id);
+        if let Some(object) = self.objects.get(&id) {
+            if object.len != len || object.tag.as_ref() != tag {
+                // Live writes outrank recovered files. A cold restart keeps
+                // the most recently written generation across mounts.
+                if object.recovered_at.is_none_or(|known| known >= mtime) {
+                    self.bad(i, &path, "an older generation");
+                    return;
+                }
+                self.drop_object(&id);
+                if self.objects.contains_key(&id) {
+                    self.bad(i, &path, "a competing generation is still indexed");
+                    return;
+                }
+            }
         }
-        let key = (id, chain);
-        // A mount readopted after a pause keeps its index; the file on disk
-        // is the truth and replaces the stale entry.
-        if self.segments.contains_key(&key) {
-            self.take_segment(&key);
+        let tick = Recency::Restored(mtime);
+        if !self.make_recovery_room(i, end, spans.len(), tick) {
+            self.bad(i, &path, "the segment does not fit the recovery budget");
+            return;
         }
-        let tick = self.bump();
+        let key = (id, chain, self.mounts[i].id);
         self.spans += spans.len();
         self.mounts[i].used += end;
-        self.objects
-            .entry(id)
-            .or_insert_with(|| Object {
-                len,
-                tag: Arc::from(tag),
-                segments: Vec::new(),
-            })
-            .segments
-            .push(key);
+        let object = self.objects.entry(id).or_insert_with(|| Object {
+            len,
+            tag: Arc::from(tag),
+            segments: Vec::new(),
+            recovered_at: Some(mtime),
+        });
+        object.recovered_at = object.recovered_at.map(|known| known.max(mtime));
+        object.segments.push(key);
         self.segments.insert(
             key,
             Segment {
@@ -828,17 +1049,37 @@ impl Store {
             },
         );
         self.order.insert((tick, key));
+        self.mounts[i].order.insert((tick, key));
     }
 
     fn bad(&mut self, i: usize, path: &Path, why: &str) {
-        let _ = fs::remove_file(path);
-        self.warn(i, "bad", format!("{}: {why}; removed", path.display()));
+        match self.unlink_owned(i, path) {
+            Ok(()) => self.warn(i, "bad", format!("{}: {why}; removed", path.display())),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => {
+                if let Ok(meta) = fs::symlink_metadata(path) {
+                    self.mounts[i].used = self.mounts[i].used.saturating_add(meta.len());
+                }
+                self.io_error(i, &error);
+            }
+        }
     }
 
     pub(super) fn candidate(&self, id: &Id) -> Option<(u64, Arc<str>)> {
-        self.objects
-            .get(id)
-            .map(|object| (object.len, object.tag.clone()))
+        let object = self.objects.get(id)?;
+        object
+            .segments
+            .iter()
+            .any(|key| {
+                self.segments
+                    .get(key)
+                    .is_some_and(|seg| self.readable(seg.mount))
+            })
+            .then(|| (object.len, object.tag.clone()))
+    }
+
+    fn readable(&self, mount: usize) -> bool {
+        matches!(self.mounts[mount].state, State::Active | State::NoRoom)
     }
 
     pub(super) fn lookup(&mut self, id: &Id, tag: &str, start: u64, size: u64) -> Option<Vec<u8>> {
@@ -847,30 +1088,46 @@ impl Store {
         if object.len < end || &*object.tag != tag {
             return None;
         }
+        let object_len = object.len;
         let keys = object.segments.clone();
         let mut result = Vec::with_capacity(size as usize);
         let mut used = Vec::new();
+        let mut opened = None;
         let mut cursor = start;
         'walk: while cursor < end {
             for key in &keys {
                 let Some(segment) = self.segments.get(key) else {
                     continue;
                 };
+                if !self.readable(segment.mount) {
+                    continue;
+                }
                 let Some((offset, span)) = segment.spans.range(..=cursor).next_back() else {
                     continue;
                 };
                 let (position, len, hash) = (span.position, span.size, span.hash);
-                let (offset, mount, path) = (*offset, segment.mount, segment.path.clone());
+                let (offset, mount) = (*offset, segment.mount);
                 if offset + u64::from(len) <= cursor {
                     continue;
                 }
                 let mut part = vec![0u8; len as usize];
-                let read = File::open(&path).and_then(|mut file| {
+                let read = (|| {
+                    // Consecutive spans within a segment share a descriptor
+                    // for this lookup. File ownership still ends at the call.
+                    if opened
+                        .as_ref()
+                        .is_none_or(|(opened_key, _)| opened_key != key)
+                    {
+                        let directory = self.open_home(mount)?;
+                        let file = relative_file(&directory, &segment.path, false, false)?;
+                        opened = Some((*key, file));
+                    }
+                    let (_, file) = opened.as_mut().expect("segment file opened");
                     file.seek(SeekFrom::Start(position))?;
                     file.read_exact(&mut part)
-                });
+                })();
                 match read {
-                    Ok(()) if digest(&SHA256, &part).as_ref() == hash => {}
+                    Ok(()) if span_hash(id, object_len, tag, offset, &part) == hash => {}
                     Ok(()) => {
                         self.corrupt(key, "a span failed its checksum");
                         return None;
@@ -888,7 +1145,9 @@ impl Store {
                 result
                     .extend_from_slice(&part[(cursor - offset) as usize..(stop - offset) as usize]);
                 cursor = stop;
-                used.push(*key);
+                if used.last() != Some(key) {
+                    used.push(*key);
+                }
                 continue 'walk;
             }
             return None;
@@ -900,8 +1159,14 @@ impl Store {
     }
 
     pub(super) fn spill(&mut self, id: Id, resident: &Resident) {
-        if self.mounts.is_empty() {
+        if self.mounts.is_empty() || resident.tag.len() > TAG_MAX {
             return;
+        }
+        // Readoption can change coverage. Complete it before planning the write.
+        for m in 0..self.mounts.len() {
+            if self.mounts[m].state == State::Backoff {
+                self.ready(m);
+            }
         }
         // A replaced object never keeps the spans of its previous generation.
         if self
@@ -910,6 +1175,10 @@ impl Store {
             .is_some_and(|object| object.len != resident.len || object.tag != resident.tag)
         {
             self.drop_object(&id);
+            if self.objects.contains_key(&id) {
+                // An unlink failed and the old generation is still charged.
+                return;
+            }
         }
         let coverage = self.coverage(&id);
         let parts = parts(resident, &coverage);
@@ -917,25 +1186,26 @@ impl Store {
         if size == 0 {
             return;
         }
-        let current = self
-            .objects
-            .get(&id)
-            .and_then(|object| object.segments.last())
-            .and_then(|key| self.segments.get(key))
-            .map(|segment| segment.mount);
-        for m in self.candidates(current, size) {
-            if !self.ready(m) {
+        let preferred = self
+            .last_segment(&id)
+            .map(|segment| segment.mount)
+            .filter(|&m| self.mounts[m].room() >= self.charge(&id, m, size, parts.len()));
+        for m in self.candidates(preferred) {
+            if !self.readable(m) {
                 continue;
             }
-            let Some(report) = self.survey(m) else {
+            let Some((report, directory)) = self.survey(m) else {
                 continue;
             };
-            if report.available.saturating_sub(size) < FLOOR || report.inodes < MIN_INODES {
+            // Charge new headers to both the free-space floor and the limit.
+            let headers = self.fresh_headers(&id, m, parts.len()) as u64;
+            let charge = size + HEADER as u64 * headers;
+            if report.available.saturating_sub(charge) < FLOOR
+                || report.inodes.saturating_sub(headers) < MIN_INODES
+            {
                 self.no_room(m, report.available);
                 continue;
             }
-            // A new segment file carries its header; a chained one does not.
-            let charge = size + HEADER as u64 * self.fresh_headers(&id, m, parts.len()) as u64;
             // Eviction cannot help when the charge alone passes the limit.
             if charge > self.mounts[m].cap {
                 self.warn(
@@ -982,7 +1252,7 @@ impl Store {
             // One segment holds at most SLOTS spans; the rest chain.
             let mut rest = parts.as_slice();
             while !rest.is_empty() {
-                let Some(taken) = self.write(m, &id, resident, rest) else {
+                let Some(taken) = self.write(m, &directory, &id, resident, rest) else {
                     return;
                 };
                 rest = &rest[taken..];
@@ -1003,15 +1273,22 @@ impl Store {
         }
     }
 
-    /// Bytes of header an admission would add: one per segment it chains.
+    fn last_segment(&self, id: &Id) -> Option<&Segment> {
+        self.objects
+            .get(id)?
+            .segments
+            .iter()
+            .filter_map(|key| self.segments.get(key))
+            .max_by_key(|segment| (segment.chain, segment.tick))
+    }
+
+    fn charge(&self, id: &Id, m: usize, bytes: u64, parts: usize) -> u64 {
+        bytes + HEADER as u64 * self.fresh_headers(id, m, parts) as u64
+    }
+
+    /// Headers an admission would add: one per segment it chains.
     fn fresh_headers(&self, id: &Id, m: usize, parts: usize) -> usize {
-        let last = self.objects.get(id).and_then(|object| {
-            object
-                .segments
-                .iter()
-                .filter_map(|key| self.segments.get(key))
-                .max_by_key(|segment| segment.chain)
-        });
+        let last = self.last_segment(id);
         let free = match last {
             Some(segment) if segment.mount == m => SLOTS - segment.spans.len(),
             _ => 0,
@@ -1021,16 +1298,9 @@ impl Store {
 
     /// Candidate mounts: the object's own mount first when it has room, then
     /// by the largest free share of the limit, ties in round-robin order.
-    fn candidates(&self, current: Option<usize>, size: u64) -> Vec<usize> {
+    fn candidates(&self, preferred: Option<usize>) -> Vec<usize> {
         let n = self.mounts.len();
         let mut order: Vec<usize> = (0..n).map(|k| (self.next + k) % n).collect();
-        if let Some(m) = current {
-            if self.mounts[m].used + size <= self.mounts[m].cap {
-                if let Some(at) = order.iter().position(|k| *k == m) {
-                    order.swap(0, at);
-                }
-            }
-        }
         order.sort_by(|&a, &b| {
             let share = |m: usize| u128::from(self.mounts[m].room());
             let (fa, fb) = (
@@ -1039,39 +1309,34 @@ impl Store {
             );
             fb.cmp(&fa)
         });
+        if let Some(at) = order.iter().position(|&m| Some(m) == preferred) {
+            order[..=at].rotate_right(1);
+        }
         order
     }
 
-    /// Whether a mount takes writes now; a backoff that has elapsed is retried.
-    fn ready(&mut self, m: usize) -> bool {
-        match self.mounts[m].state {
-            State::Disabled => false,
-            State::Backoff => {
-                if self.mounts[m]
-                    .until
-                    .is_some_and(|until| Instant::now() < until)
-                {
-                    return false;
-                }
-                self.adopt(m);
-                self.mounts[m].state == State::Active
-            }
-            State::Active | State::NoRoom => true,
+    /// Retry a paused mount before measuring coverage for a new write.
+    fn ready(&mut self, m: usize) {
+        if self.mounts[m]
+            .until
+            .is_none_or(|until| Instant::now() >= until)
+        {
+            self.adopt(m);
         }
     }
 
-    fn survey(&mut self, m: usize) -> Option<Report> {
+    fn survey(&mut self, m: usize) -> Option<(Report, File)> {
         match self.space.survey(&self.mounts[m].dir) {
-            Ok(report) if self.mounts[m].fsid == Some(report.fsid) => Some(report),
-            Ok(_) => {
+            Ok(report) if self.mounts[m].fsid == Some(report.fsid) => {
+                if let Ok(directory) = self.open_home(m) {
+                    return Some((report, directory));
+                }
                 self.lost(m, "changed");
-                None
             }
-            Err(_) => {
-                self.lost(m, "unavailable");
-                None
-            }
+            Ok(_) => self.lost(m, "changed"),
+            Err(_) => self.lost(m, "unavailable"),
         }
+        None
     }
 
     fn no_room(&mut self, m: usize, available: u64) {
@@ -1093,35 +1358,23 @@ impl Store {
     fn write(
         &mut self,
         m: usize,
+        directory: &File,
         id: &Id,
         resident: &Resident,
         parts: &[(u64, &[u8])],
     ) -> Option<usize> {
-        let last = self.objects.get(id).and_then(|object| {
-            object
-                .segments
-                .iter()
-                .filter_map(|key| self.segments.get(key))
-                .max_by_key(|segment| segment.chain)
-        });
+        let last = self.last_segment(id);
         let (chain, first, before) = match last {
             Some(segment) if segment.mount == m && segment.spans.len() < SLOTS => {
                 (segment.chain, segment.spans.len(), segment.tail)
             }
-            Some(segment) => (segment.chain + 1, 0, 0),
+            Some(segment) => (segment.chain.checked_add(1)?, 0, 0),
             None => (0, 0, 0),
         };
-        let key = (*id, chain);
+        let key = (*id, chain, self.mounts[m].id);
         let fresh = before == 0;
         let path = self.mounts[m].home.join(segment_name(id, chain));
-        let mut options = OpenOptions::new();
-        options.read(true).write(true).create_new(fresh);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
-        }
-        let mut file = match options.open(&path) {
+        let mut file = match relative_file(directory, &path, true, fresh) {
             Ok(file) => file,
             Err(error) => {
                 self.io_error(m, &error);
@@ -1156,20 +1409,20 @@ impl Store {
                 failed = Some(error);
                 break;
             }
-            let hash = digest(&SHA256, part);
+            let hash = span_hash(id, resident.len, &resident.tag, *offset, part);
             spans.insert(
                 *offset,
                 Span {
                     position: tail,
                     size: part.len() as u32,
-                    hash: hash.as_ref().try_into().unwrap(),
+                    hash,
                 },
             );
             records.extend_from_slice(&offset.to_be_bytes());
             records.extend_from_slice(&tail.to_be_bytes());
             records.extend_from_slice(&(part.len() as u32).to_be_bytes());
             records.extend_from_slice(&0u32.to_be_bytes());
-            records.extend_from_slice(hash.as_ref());
+            records.extend_from_slice(&hash);
             tail += part.len() as u64;
         }
         if failed.is_none() {
@@ -1184,7 +1437,7 @@ impl Store {
         drop(file);
         if let Some(error) = failed {
             if fresh {
-                let _ = fs::remove_file(&path);
+                let _ = unlink_in_home(directory, &path);
             }
             self.io_error(m, &error);
             return None;
@@ -1204,7 +1457,7 @@ impl Store {
                     path,
                     spans,
                     tail,
-                    tick: 0,
+                    tick: Recency::Live(0),
                 });
                 self.objects
                     .entry(*id)
@@ -1212,11 +1465,16 @@ impl Store {
                         len: resident.len,
                         tag: resident.tag.clone(),
                         segments: Vec::new(),
+                        recovered_at: None,
                     })
                     .segments
                     .push(key);
             }
         }
+        self.objects
+            .get_mut(id)
+            .expect("indexed segment has an object")
+            .recovered_at = None;
         self.touch(&key);
         self.mounts[m].used += grown;
         Some(taken)
@@ -1250,6 +1508,7 @@ impl Store {
     /// Apply a changed setting: listed directories stay or arrive, the rest
     /// go. Their files are unlinked in bounded batches.
     pub(crate) fn reconfigure(&mut self, cfg: &Config) {
+        self.note_refused_default(cfg);
         let listed: Vec<Option<usize>> = self
             .mounts
             .iter()
@@ -1263,17 +1522,21 @@ impl Store {
         let mut mounts = Vec::with_capacity(cfg.mounts.len());
         let mut remap = vec![usize::MAX; self.mounts.len()];
         for (new, mount) in cfg.mounts.iter().enumerate() {
-            match listed.iter().position(|at| *at == Some(new)) {
-                Some(old) => {
-                    remap[old] = new;
-                    let mut state = self.mounts[old].clone();
-                    if state.limit != mount.limit {
-                        state.limit = mount.limit;
-                        state.cap = resolve(mount.limit, state.total);
-                    }
-                    mounts.push(state);
+            if let Some(old) = listed.iter().position(|at| *at == Some(new)) {
+                remap[old] = new;
+                let mut state = self.mounts[old].clone();
+                if state.limit != mount.limit {
+                    state.limit = mount.limit;
+                    state.cap = resolve(mount.limit, state.total);
                 }
-                None => mounts.push(MountState::new(mount, cfg.system_id, self.backoff)),
+                mounts.push(state);
+            } else {
+                let state = MountState::new(mount, self.next_mount_id, cfg.system_id, self.backoff);
+                self.next_mount_id += 1;
+                // Retired files already unlinked are misses. The rest
+                // belong to the active mount again.
+                self.retired.remove(&state.home);
+                mounts.push(state);
             }
         }
         self.mounts = mounts;
@@ -1283,7 +1546,7 @@ impl Store {
             }
         }
         for i in 0..self.mounts.len() {
-            if self.mounts[i].fsid.is_none() && self.mounts[i].state == State::Disabled {
+            if self.mounts[i].state == State::Disabled {
                 self.adopt(i);
             } else {
                 self.trim_to_limit(i);
@@ -1295,32 +1558,35 @@ impl Store {
     }
 
     fn retire(&mut self, i: usize) {
-        let home = self.mounts[i].home.clone();
-        let keys: Vec<SegKey> = self
-            .segments
-            .iter()
-            .filter(|(_, segment)| segment.mount == i)
-            .map(|(key, _)| *key)
-            .collect();
-        if keys.is_empty() {
-            discard_home(&home, &self.marker());
+        let mut paths = std::mem::take(&mut self.mounts[i].detached_paths);
+        paths.extend(self.detach_mount(i).map(|segment| segment.path));
+        let mount = &self.mounts[i];
+        let Some(fsid) = mount.fsid else {
             return;
-        }
-        let count = keys.len();
-        for key in keys {
-            if let Some(segment) = self.take_segment(&key) {
-                self.pending.push_back(segment.path);
-            }
-        }
-        *self.homes.entry(home.clone()).or_insert(0) += count;
+        };
+        let count = paths.len();
+        self.retired.insert(
+            mount.home.clone(),
+            RetiredMount {
+                dir: mount.dir.clone(),
+                fsid,
+                paths: paths.into_iter().collect(),
+                retry_at: None,
+            },
+        );
         self.warn(
             i,
             "removed",
             format!(
                 "{}: mount removed; unlinking {count} segment files",
-                home.display()
+                mount.home.display()
             ),
         );
+    }
+
+    fn detach_mount(&mut self, i: usize) -> impl Iterator<Item = Segment> + '_ {
+        let keys: Vec<_> = self.mounts[i].order.iter().map(|(_, key)| *key).collect();
+        keys.into_iter().filter_map(|key| self.take_segment(&key))
     }
 
     /// Once a second: a mount that went away or came back, another consumer
@@ -1336,13 +1602,13 @@ impl Store {
             {
                 continue;
             }
-            let Some(report) = self.survey(i) else {
-                continue;
-            };
             if self.mounts[i].state == State::Backoff {
                 self.adopt(i);
                 continue;
             }
+            let Some((report, _)) = self.survey(i) else {
+                continue;
+            };
             let mut available = report.available;
             let mut evicted = 0usize;
             while available < FLOOR {
@@ -1382,21 +1648,55 @@ impl Store {
     }
 
     fn drain_pending(&mut self) {
-        for _ in 0..UNLINK_BATCH {
-            let Some(path) = self.pending.pop_front() else {
-                break;
-            };
-            let _ = fs::remove_file(&path);
-            if let Some(home) = path.parent() {
-                if let Some(count) = self.homes.get_mut(home) {
-                    *count = count.saturating_sub(1);
-                }
-            }
-        }
         let marker = self.marker();
-        self.homes.retain(|home, count| {
-            if *count == 0 {
-                discard_home(home, &marker);
+        let mut budget = UNLINK_BATCH;
+        self.retired.retain(|home, mount| {
+            if budget == 0 || mount.retry_at.is_some_and(|at| Instant::now() < at) {
+                return true;
+            }
+            let Ok(directory) =
+                owned_home(self.space.as_ref(), &mount.dir, home, mount.fsid, &marker)
+            else {
+                mount.retry_at = Some(Instant::now() + BACKOFF);
+                return true;
+            };
+            while budget > 0 {
+                let Some(path) = mount.paths.front() else {
+                    break;
+                };
+                budget -= 1;
+                if let Err(error) = unlink_in_home(&directory, path) {
+                    if error.kind() != io::ErrorKind::NotFound {
+                        mount.retry_at = Some(Instant::now() + BACKOFF);
+                        return true;
+                    }
+                }
+                mount.paths.pop_front();
+            }
+            if mount.paths.is_empty() {
+                // For directory cleanup also require the pathname to refer
+                // to the pinned home. Segment deletion already used that fd.
+                if let Ok(current) = segment_options().read(true).open(home) {
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::MetadataExt;
+                        if current
+                            .metadata()
+                            .ok()
+                            .zip(directory.metadata().ok())
+                            .is_some_and(|(current, pinned)| {
+                                (current.dev(), current.ino()) == (pinned.dev(), pinned.ino())
+                            })
+                        {
+                            discard_home(home, &marker);
+                        }
+                    }
+                    #[cfg(not(unix))]
+                    {
+                        let _ = current;
+                        discard_home(home, &marker);
+                    }
+                }
                 false
             } else {
                 true
@@ -1417,23 +1717,61 @@ impl Store {
             return;
         };
         for key in keys {
-            self.drop_segment(&key, true);
+            self.drop_segment(&key);
         }
     }
 
     /// Remove the least recently used segment of one mount, never of `keep`.
     fn evict(&mut self, m: usize, keep: Option<&Id>) -> Option<u64> {
-        let key = self
+        let key = self.mounts[m]
             .order
             .iter()
-            .find(|(_, key)| {
-                self.segments
-                    .get(key)
-                    .is_some_and(|segment| segment.mount == m)
-                    && keep.is_none_or(|id| key.0 != *id)
-            })
+            .find(|(_, key)| keep.is_none_or(|id| key.0 != *id))
             .map(|(_, key)| *key)?;
-        self.drop_segment(&key, true)
+        self.drop_segment(&key)
+    }
+
+    /// Plan byte and span evictions together. A rejected recovery candidate
+    /// cannot evict a segment that would otherwise fit both budgets.
+    fn make_recovery_room(
+        &mut self,
+        mount: usize,
+        bytes: u64,
+        spans: usize,
+        tick: Recency,
+    ) -> bool {
+        let state = &self.mounts[mount];
+        if bytes > state.cap {
+            return false;
+        }
+        let needed = state.used.saturating_sub(state.cap - bytes);
+        let mut reclaimed = 0;
+        let mut span_count = self.spans + spans;
+        let mut victims = BTreeSet::new();
+        for &(age, key) in &state.order {
+            if reclaimed >= needed {
+                break;
+            }
+            let segment = &self.segments[&key];
+            reclaimed += segment.tail;
+            span_count -= segment.spans.len();
+            victims.insert((age, key));
+        }
+        if reclaimed < needed {
+            return false;
+        }
+        for &(age, key) in &self.order {
+            if span_count <= MAX_INDEX_SPANS || age >= tick {
+                break;
+            }
+            if victims.insert((age, key)) {
+                span_count -= self.segments[&key].spans.len();
+            }
+        }
+        span_count <= MAX_INDEX_SPANS
+            && victims
+                .into_iter()
+                .all(|(_, key)| self.drop_segment(&key).is_some())
     }
 
     /// Evict anything least recently used until `extra` spans fit the index.
@@ -1447,23 +1785,51 @@ impl Store {
             else {
                 return false;
             };
-            self.drop_segment(&key, true);
+            if self.drop_segment(&key).is_none() {
+                return false;
+            }
         }
         true
     }
 
-    /// Remove a segment from the index, unlinking its file when asked.
-    fn drop_segment(&mut self, key: &SegKey, unlink: bool) -> Option<u64> {
-        let segment = self.take_segment(key)?;
-        if unlink {
-            let _ = fs::remove_file(&segment.path);
-        }
-        Some(segment.tail)
+    fn open_home(&self, mount: usize) -> io::Result<File> {
+        let state = &self.mounts[mount];
+        let fsid = state.fsid.ok_or(io::ErrorKind::InvalidData)?;
+        owned_home(
+            self.space.as_ref(),
+            &state.dir,
+            &state.home,
+            fsid,
+            &self.marker(),
+        )
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
+    }
+
+    fn unlink_owned(&self, mount: usize, path: &Path) -> io::Result<()> {
+        // An absent segment counts only after validating the owning directory.
+        unlink_in_home(&self.open_home(mount)?, path)
+    }
+
+    /// An eviction frees space only after an unlink or confirmed absence.
+    fn drop_segment(&mut self, key: &SegKey) -> Option<u64> {
+        let segment = self.segments.get(key)?;
+        let freed = match self.unlink_owned(segment.mount, &segment.path) {
+            Ok(()) => segment.tail,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => 0,
+            Err(error) => {
+                self.io_error(segment.mount, &error);
+                return None;
+            }
+        };
+        self.take_segment(key).map(|_| freed)
     }
 
     fn take_segment(&mut self, key: &SegKey) -> Option<Segment> {
         let segment = self.segments.remove(key)?;
         self.order.remove(&(segment.tick, *key));
+        self.mounts[segment.mount]
+            .order
+            .remove(&(segment.tick, *key));
         self.spans -= segment.spans.len();
         self.mounts[segment.mount].used =
             self.mounts[segment.mount].used.saturating_sub(segment.tail);
@@ -1480,14 +1846,17 @@ impl Store {
         let tick = self.bump();
         if let Some(segment) = self.segments.get_mut(key) {
             self.order.remove(&(segment.tick, *key));
+            let order = &mut self.mounts[segment.mount].order;
+            order.remove(&(segment.tick, *key));
             segment.tick = tick;
             self.order.insert((tick, *key));
+            order.insert((tick, *key));
         }
     }
 
-    fn bump(&mut self) -> u64 {
+    fn bump(&mut self) -> Recency {
         self.tick += 1;
-        self.tick
+        Recency::Live(self.tick)
     }
 
     fn corrupt(&mut self, key: &SegKey, why: &str) {
@@ -1517,16 +1886,9 @@ impl Store {
 
     /// The mount is not the one we indexed: its entries go, its files stay.
     fn lost(&mut self, m: usize, kind: &'static str) {
-        let keys: Vec<SegKey> = self
-            .segments
-            .iter()
-            .filter(|(_, segment)| segment.mount == m)
-            .map(|(key, _)| *key)
-            .collect();
-        let count = keys.len();
-        for key in keys {
-            self.drop_segment(&key, false);
-        }
+        let paths: Vec<_> = self.detach_mount(m).map(|segment| segment.path).collect();
+        let count = paths.len();
+        self.mounts[m].detached_paths.extend(paths);
         self.pause(m);
         self.warn(
             m,
@@ -1554,6 +1916,15 @@ impl Store {
         }
     }
 
+    fn note_refused_default(&mut self, cfg: &Config) {
+        if let Some(dir) = &cfg.refused_default {
+            self.note(format!(
+                "{}: the temporary directory is inside the data directory; disk tier disabled. Set lakehouse.instance_cache_dirs",
+                dir.display()
+            ));
+        }
+    }
+
     fn note(&mut self, text: String) {
         self.warnings.push_back(text);
     }
@@ -1578,6 +1949,7 @@ mod tests {
         total: u64,
         available: u64,
         inodes: u64,
+        home_matches: bool,
     }
 
     #[derive(Default)]
@@ -1595,6 +1967,7 @@ mod tests {
                     total: TERABYTE,
                     available: TERABYTE / 2,
                     inodes: 1 << 20,
+                    home_matches: true,
                 },
             );
         }
@@ -1628,6 +2001,14 @@ mod tests {
                     inodes: v.inodes,
                 })
                 .ok_or(io::ErrorKind::NotFound.into())
+        }
+
+        fn mounted_home(&self, dir: &Path, _home: &File, fsid: u64) -> bool {
+            self.volumes
+                .lock()
+                .unwrap()
+                .get(dir)
+                .is_some_and(|v| v.fsid == fsid && v.home_matches)
         }
     }
 
@@ -1672,6 +2053,7 @@ mod tests {
                 .collect(),
             system_id: SYSTEM,
             data_dir: PathBuf::from("/pgdata"),
+            refused_default: None,
         }
     }
 
@@ -1735,6 +2117,14 @@ mod tests {
     #[test]
     fn parse_reads_the_setting() {
         let data = Path::new("/pg/data");
+        assert_eq!(
+            automatic_directory(Path::new("")),
+            Path::new("/tmp/lakehouse-cache")
+        );
+        assert_eq!(
+            automatic_directory(Path::new("relative")),
+            Path::new("/tmp/lakehouse-cache")
+        );
         let empty = parse("", 7, data).unwrap();
         assert_eq!(
             empty.mounts,
@@ -1768,9 +2158,11 @@ mod tests {
         );
         assert!(parse("/pg/database", 7, data).is_ok());
         // The unconfigured default is a directory too: never inside the data directory.
-        assert!(
-            parse("", 7, &default_dir()).is_err(),
-            "the default sat inside the data directory"
+        let refused = parse("", 7, &default_dir()).unwrap();
+        assert_eq!(refused.mounts, Vec::<Mount>::new());
+        assert_eq!(
+            refused.refused_default.as_deref(),
+            Some(default_dir().as_path())
         );
         for bad in [
             "relative:1GB",
@@ -2021,9 +2413,139 @@ mod tests {
         let (a, b) = two(tmp.path());
         let space = Arc::new(FakeSpace::default());
         let mut store = open(&[(&a, Limit::Whole), (&b, Limit::Whole)], space.clone());
-        assert_eq!(store.candidates(None, 0), vec![0, 1]);
-        store.next = 1;
-        assert_eq!(store.candidates(None, 0), vec![1, 0]);
+        store.spill(id(1), &whole(1, &[1]));
+        assert!(path(&a, 1, 0).exists());
+        store.forget(&id(1));
+        // Equal free shares again, with the cursor advanced by the write.
+        store.spill(id(2), &whole(2, &[2]));
+        assert!(path(&b, 2, 0).exists());
+    }
+
+    #[test]
+    fn an_existing_object_keeps_its_mount_when_it_has_room() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (a, b) = two(tmp.path());
+        let space = Arc::new(FakeSpace::default());
+        let mut store = open(&[(&a, Limit::Whole), (&b, Limit::Whole)], space);
+        store.spill(
+            id(1),
+            &resident(1, 2, [(0, Box::from([1_u8]) as Box<[u8]>)]),
+        );
+        assert!(path(&a, 1, 0).exists());
+
+        // B has a larger free share. This span still belongs on A.
+        store.spill(
+            id(1),
+            &resident(1, 2, [(1, Box::from([2_u8]) as Box<[u8]>)]),
+        );
+        assert!(!path(&b, 1, 1).exists());
+        assert_eq!(
+            store.lookup(&id(1), &tag(), 0, 2).as_deref(),
+            Some(&[1, 2][..])
+        );
+    }
+
+    #[test]
+    fn a_reopened_chain_charges_only_the_header_it_needs() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (a, _) = two(tmp.path());
+        let space = Arc::new(FakeSpace::default());
+        let mut store = open(&[(&a, Limit::Whole)], space);
+        store.spill(
+            id(1),
+            &resident(1, 301, (0..300).map(|i| (i, Box::from([1_u8])))),
+        );
+        File::options()
+            .write(true)
+            .open(path(&a, 1, 0))
+            .unwrap()
+            .set_modified(SystemTime::now() + Duration::from_secs(60))
+            .unwrap();
+        store.pause(0);
+        store.maintain();
+        assert_eq!(
+            store.objects[&id(1)].segments.last(),
+            Some(&(id(1), 0, store.mounts[0].id))
+        );
+        store.mounts[0].cap = store.mounts[0].used + 1;
+
+        store.spill(
+            id(1),
+            &resident(1, 301, [(300, Box::from([2_u8]) as Box<[u8]>)]),
+        );
+        assert_eq!(
+            store.lookup(&id(1), &tag(), 300, 1).as_deref(),
+            Some(&[2][..])
+        );
+        assert_eq!(store.mounts[0].used, store.mounts[0].cap);
+        assert_eq!(names(&a).len(), 2);
+    }
+
+    #[test]
+    fn a_new_segment_reserves_headroom_for_its_header() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (a, _) = two(tmp.path());
+        let space = Arc::new(FakeSpace::default());
+        let mut store = open(&[(&a, Limit::Whole)], space.clone());
+        space.available(&a, FLOOR + FILE - 1);
+        store.spill(id(1), &whole(1, &[1; 4096]));
+        assert!(store.candidate(&id(1)).is_none());
+        assert!(names(&a).is_empty());
+        space.available(&a, FLOOR + FILE);
+        store.spill(id(1), &whole(1, &[1; 4096]));
+        assert!(store.candidate(&id(1)).is_some());
+    }
+
+    #[test]
+    fn reopening_enforces_a_smaller_mount_limit_before_the_first_hit() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (a, _) = two(tmp.path());
+        let space = Arc::new(FakeSpace::default());
+        let mut store = open(&[(&a, Limit::Whole)], space.clone());
+        store.spill(id(1), &whole(1, &[1; 4096]));
+        store.spill(id(2), &whole(2, &[2; 4096]));
+        File::options()
+            .write(true)
+            .open(path(&a, 2, 0))
+            .unwrap()
+            .set_modified(SystemTime::now() + Duration::from_secs(60))
+            .unwrap();
+        drop(store);
+
+        let store = open(&[(&a, Limit::Bytes(FILE))], space);
+        assert_eq!(store.mounts[0].used, FILE);
+        assert!(store.candidate(&id(1)).is_none());
+        assert!(store.candidate(&id(2)).is_some());
+    }
+
+    #[test]
+    fn readoption_drops_index_entries_for_files_that_disappeared() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (a, _) = two(tmp.path());
+        let space = Arc::new(FakeSpace::default());
+        let mut store = open(&[(&a, Limit::Whole)], space);
+        store.spill(id(1), &whole(1, &[1; 4096]));
+        store.spill(id(2), &whole(2, &[2; 4096]));
+        store.pause(0);
+        fs::remove_file(path(&a, 1, 0)).unwrap();
+        store.maintain();
+        assert_eq!(store.mounts[0].used, FILE);
+        assert!(store.candidate(&id(1)).is_none());
+        assert!(store.candidate(&id(2)).is_some());
+    }
+
+    #[test]
+    fn relisting_a_mount_cancels_its_pending_retirement() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (a, _) = two(tmp.path());
+        let space = Arc::new(FakeSpace::default());
+        let mut store = open(&[(&a, Limit::Whole)], space);
+        store.spill(id(1), &whole(1, &[1; 4096]));
+        store.reconfigure(&config::<PathBuf>(&[]));
+        store.reconfigure(&config(&[(&a, Limit::Whole)]));
+        store.maintain();
+        assert!(path(&a, 1, 0).exists());
+        assert!(store.lookup(&id(1), &tag(), 0, 4096).is_some());
     }
 
     #[test]
@@ -2033,7 +2555,7 @@ mod tests {
         let space = Arc::new(FakeSpace::default());
         let mut store = open(&[(&a, Limit::Bytes(1 << 20))], space.clone());
         drain(&mut store);
-        space.available(&a, FLOOR + 4096);
+        space.available(&a, FLOOR + FILE);
         store.spill(id(1), &whole(1, &[1u8; 4096]));
         assert!(path(&a, 1, 0).exists());
         store.spill(id(2), &whole(2, &[2u8; 8192]));
@@ -2248,6 +2770,297 @@ mod tests {
         store.reconfigure(&config::<PathBuf>(&[]));
         store.maintain();
         assert!(!home(&a).exists(), "the last mount kept files");
+    }
+
+    #[test]
+    fn a_directory_alias_does_not_retire_the_active_mount() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (a, b) = two(tmp.path());
+        let disk = a.join("cache");
+        fs::create_dir(&a).unwrap();
+        std::os::unix::fs::symlink(&a, &b).unwrap();
+        let space = Arc::new(FakeSpace::default());
+        let mut store = open(&[(&disk, Limit::Whole)], space);
+        store.spill(id(1), &whole(1, &[7]));
+        let via_alias = b.join("cache");
+        let cfg = parse(via_alias.to_str().unwrap(), SYSTEM, Path::new("/pgdata")).unwrap();
+        assert_eq!(cfg.mounts[0].dir, disk);
+        fs::create_dir(disk.join("inner")).unwrap();
+        let via_parent = disk.join("inner/..");
+        let cfg = parse(via_parent.to_str().unwrap(), SYSTEM, Path::new("/pgdata")).unwrap();
+        assert_eq!(cfg.mounts[0].dir, disk);
+        store.reconfigure(&cfg);
+        store.maintain();
+        assert_eq!(
+            store.lookup(&id(1), &tag(), 0, 1).as_deref(),
+            Some(&[7][..])
+        );
+    }
+
+    #[test]
+    fn a_retirement_retries_after_the_mount_returns() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (a, _) = two(tmp.path());
+        let space = Arc::new(FakeSpace::default());
+        let mut store = open(&[(&a, Limit::Whole)], space.clone());
+        store.spill(id(1), &whole(1, &[7]));
+        store.reconfigure(&config::<PathBuf>(&[]));
+        space.change(&a, |v| v.fsid = 9);
+        store.maintain();
+        assert!(path(&a, 1, 0).exists());
+
+        space.change(&a, |v| v.fsid = 7);
+        store
+            .retired
+            .values_mut()
+            .for_each(|mount| mount.retry_at = None);
+        store.maintain();
+        assert!(!home(&a).exists());
+    }
+
+    #[test]
+    fn a_retired_mount_remembers_segments_detached_when_it_went_away() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (a, _) = two(tmp.path());
+        let space = Arc::new(FakeSpace::default());
+        let mut store = open(&[(&a, Limit::Whole)], space.clone());
+        store.spill(id(1), &whole(1, &[7]));
+        space.change(&a, |v| v.fsid = 9);
+        store.maintain();
+        assert!(store.candidate(&id(1)).is_none());
+        store.reconfigure(&config::<PathBuf>(&[]));
+        store.maintain();
+        assert!(path(&a, 1, 0).exists());
+
+        space.change(&a, |v| v.fsid = 7);
+        store
+            .retired
+            .values_mut()
+            .for_each(|mount| mount.retry_at = None);
+        store.maintain();
+        assert!(!home(&a).exists());
+    }
+
+    #[test]
+    fn failover_ranges_survive_when_the_original_mount_returns() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (a, b) = two(tmp.path());
+        let space = Arc::new(FakeSpace::default());
+        let mut store = open(&[(&a, Limit::Whole), (&b, Limit::Whole)], space.clone());
+        store.spill(
+            id(1),
+            &resident(1, 2, [(0, Box::from([1_u8]) as Box<[u8]>)]),
+        );
+        space.change(&a, |v| v.fsid = 9);
+        store.maintain();
+        store.spill(
+            id(1),
+            &resident(1, 2, [(1, Box::from([2_u8]) as Box<[u8]>)]),
+        );
+        assert!(path(&a, 1, 0).exists());
+        assert!(path(&b, 1, 0).exists());
+        space.change(&a, |v| v.fsid = 7);
+        store.maintain();
+
+        assert_eq!(
+            store.lookup(&id(1), &tag(), 0, 2).as_deref(),
+            Some(&[1, 2][..])
+        );
+        assert_eq!(store.segments.len(), 2);
+    }
+
+    #[test]
+    fn a_returning_mount_preserves_the_live_generation() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (a, b) = two(tmp.path());
+        let space = Arc::new(FakeSpace::default());
+        let mut store = open(&[(&a, Limit::Whole), (&b, Limit::Whole)], space.clone());
+        store.spill(id(1), &whole(1, &[1]));
+        space.change(&a, |v| v.fsid = 9);
+        store.maintain();
+        let mut fresh = whole(1, &[2]);
+        fresh.tag = Arc::from("\"new-generation\"");
+        store.spill(id(1), &fresh);
+        space.change(&a, |v| v.fsid = 7);
+        store.maintain();
+
+        assert_eq!(
+            store.lookup(&id(1), &fresh.tag, 0, 1).as_deref(),
+            Some(&[2][..])
+        );
+        assert!(path(&b, 1, 0).exists());
+    }
+
+    #[test]
+    fn recovery_enforces_the_index_ceiling_across_mounts() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (a, b) = two(tmp.path());
+        let space = Arc::new(FakeSpace::default());
+        let c = tmp.path().join("c");
+        let spans = (MAX_INDEX_SPANS / 2 + SLOTS) as u64;
+        open(&[(&a, Limit::Whole)], space.clone()).spill(id(1), &spaced(1, spans));
+        open(&[(&b, Limit::Whole)], space.clone()).spill(id(2), &spaced(2, spans));
+        open(&[(&c, Limit::Whole)], space.clone()).spill(id(3), &whole(3, &[1, 2]));
+        File::options()
+            .write(true)
+            .open(path(&c, 3, 0))
+            .unwrap()
+            .set_modified(SystemTime::now() + Duration::from_secs(120))
+            .unwrap();
+        for name in names(&a) {
+            File::options()
+                .write(true)
+                .open(home(&a).join(name))
+                .unwrap()
+                .set_modified(SystemTime::now() + Duration::from_secs(60))
+                .unwrap();
+        }
+
+        let store = open(
+            &[
+                (&a, Limit::Whole),
+                (&b, Limit::Whole),
+                (&c, Limit::Bytes(HEADER as u64 + 1)),
+            ],
+            space,
+        );
+        assert!(store.candidate(&id(3)).is_none());
+        assert_eq!(store.spans, MAX_INDEX_SPANS);
+        assert_eq!(store.mounts[0].order.len(), spans as usize / SLOTS);
+        assert_eq!(store.order.len(), 2 * (spans as usize / SLOTS) - 2);
+        assert_eq!(
+            store.mounts.iter().map(|m| m.order.len()).sum::<usize>(),
+            store.order.len()
+        );
+    }
+
+    #[test]
+    fn recovery_rejection_preserves_the_segment_that_fits_both_limits() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (a, b) = two(tmp.path());
+        let space = Arc::new(FakeSpace::default());
+        let mut store = open(&[(&a, Limit::Whole)], space.clone());
+        store.spill(id(1), &spaced(1, (MAX_INDEX_SPANS - 1) as u64));
+        let mut recovered = open(&[(&b, Limit::Whole)], space);
+        recovered.spill(id(2), &whole(2, &[8]));
+        recovered.spill(id(3), &spaced(3, 2));
+        drop(recovered);
+        File::options()
+            .write(true)
+            .open(path(&b, 3, 0))
+            .unwrap()
+            .set_modified(SystemTime::now() + Duration::from_secs(60))
+            .unwrap();
+        store.reconfigure(&config(&[
+            (&a, Limit::Whole),
+            (&b, Limit::Bytes(HEADER as u64 + 2)),
+        ]));
+        assert!(store.candidate(&id(3)).is_none());
+        assert_eq!(
+            store.lookup(&id(2), &tag(), 0, 1).as_deref(),
+            Some(&[8][..])
+        );
+        assert_eq!(store.spans, MAX_INDEX_SPANS);
+    }
+
+    #[test]
+    fn a_failed_oldest_eviction_preserves_the_newer_recovery_victim() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (a, _) = two(tmp.path());
+        let mut store = open(
+            &[(&a, Limit::Bytes(2 * FILE))],
+            Arc::new(FakeSpace::default()),
+        );
+        store.spill(id(2), &whole(2, &[2; 4096]));
+        store.spill(id(1), &whole(1, &[1; 4096]));
+        let oldest = path(&a, 2, 0);
+        fs::rename(&oldest, oldest.with_extension("saved")).unwrap();
+        fs::create_dir(&oldest).unwrap();
+
+        assert!(!store.make_recovery_room(0, 2 * FILE, 1, Recency::Restored(SystemTime::now())));
+        assert!(path(&a, 1, 0).exists());
+        assert_eq!(store.mounts[0].used, 2 * FILE);
+    }
+
+    #[test]
+    fn eviction_failure_preserves_the_mount_charge_until_retry() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (a, _) = two(tmp.path());
+        let space = Arc::new(FakeSpace::default());
+        let mut store = open(&[(&a, Limit::Whole)], space);
+        store.spill(id(1), &whole(1, &[1; 4096]));
+        let segment = path(&a, 1, 0);
+        let saved = segment.with_extension("saved");
+        fs::rename(&segment, &saved).unwrap();
+        fs::create_dir(&segment).unwrap();
+        store.reconfigure(&config(&[(&a, Limit::Bytes(FILE - 1))]));
+        assert_eq!(store.mounts[0].used, FILE);
+        assert_eq!(store.mounts[0].state, State::Backoff);
+        assert!(store.candidate(&id(1)).is_none());
+
+        fs::remove_dir(&segment).unwrap();
+        fs::rename(&saved, &segment).unwrap();
+        store.maintain();
+        assert_eq!(store.mounts[0].used, 0);
+        assert!(!segment.exists());
+    }
+
+    #[test]
+    fn an_absent_segment_does_not_count_as_space_freed_by_pressure_eviction() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (a, _) = two(tmp.path());
+        let space = Arc::new(FakeSpace::default());
+        let mut store = open(&[(&a, Limit::Whole)], space.clone());
+        store.spill(id(1), &whole(1, &[1; 4096]));
+        store.spill(id(2), &whole(2, &[2; 4096]));
+        fs::remove_file(path(&a, 1, 0)).unwrap();
+        space.available(&a, FLOOR - 1);
+        store.maintain();
+        assert!(!path(&a, 2, 0).exists());
+        assert_eq!(store.mounts[0].used, 0);
+    }
+
+    #[test]
+    fn a_cap_change_cannot_unlink_from_a_replaced_filesystem() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (a, _) = two(tmp.path());
+        let space = Arc::new(FakeSpace::default());
+        let mut store = open(&[(&a, Limit::Whole)], space.clone());
+        store.spill(id(1), &whole(1, &[1; 4096]));
+        space.change(&a, |volume| volume.fsid = 9);
+        store.reconfigure(&config(&[(&a, Limit::Bytes(FILE - 1))]));
+        assert!(path(&a, 1, 0).exists());
+        assert_eq!(store.mounts[0].used, FILE);
+        assert!(store.candidate(&id(1)).is_none());
+    }
+
+    #[test]
+    fn a_changed_home_filesystem_blocks_new_segments() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (a, _) = two(tmp.path());
+        let space = Arc::new(FakeSpace::default());
+        let mut store = open(&[(&a, Limit::Whole)], space.clone());
+        store.spill(id(1), &whole(1, &[1]));
+        space.change(&a, |volume| volume.home_matches = false);
+        store.spill(id(2), &whole(2, &[2]));
+        assert!(store.candidate(&id(1)).is_none());
+        assert!(!path(&a, 2, 0).exists());
+        space.change(&a, |volume| volume.home_matches = true);
+        store.maintain();
+        assert_eq!(
+            store.lookup(&id(1), &tag(), 0, 1).as_deref(),
+            Some(&[1][..])
+        );
+    }
+
+    #[test]
+    fn span_digest_binds_identity_generation_and_range() {
+        let original = span_hash(&id(1), 100, &tag(), 20, &[1, 2]);
+        assert_ne!(original, span_hash(&id(2), 100, &tag(), 20, &[1, 2]));
+        assert_ne!(original, span_hash(&id(1), 102, &tag(), 20, &[1, 2]));
+        assert_ne!(original, span_hash(&id(1), 100, "other", 20, &[1, 2]));
+        assert_ne!(original, span_hash(&id(1), 100, &tag(), 22, &[1, 2]));
+        assert_ne!(original, span_hash(&id(1), 100, &tag(), 20, &[1, 2, 0]));
     }
 
     #[test]
