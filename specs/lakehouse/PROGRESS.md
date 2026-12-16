@@ -124,6 +124,21 @@ cover detached packaging and explicit-root integration.
 
 ## Reader and planner performance
 
+2026-12-15 UTC · [Correlated-aggregate pullup through query wrappers (#356)](https://github.com/anvai-labs/pgdatalake/pull/356).
+After a statement-wide volatility check, the rewrite descends through
+wrappers with one subquery in `FROM` and no `WHERE` clause of their own.
+Wrapped SF10 `smoke10` q1 returned 100 in 1.10–1.78 s with the grouped
+hash-join plan. Wrapped q4 and q11 still timed out in the same sweep.
+[SF10 receipt](https://github.com/anvai-labs/pgdatalake/pull/356#issuecomment-7741573750).
+
+2026-12-15 UTC · [Shared CTE predicate pruning on conversion-exact scans (#338)](https://github.com/anvai-labs/pgdatalake/pull/338).
+With dynamic statistics, one typed integer equality or membership may
+prune row groups in an eligible single-relation lakehouse producer. The
+reader checks the schema once and validates physical types and field IDs
+per file. PostgreSQL evaluates the shared restriction on retained rows.
+Multi-relation producers such as q42 and q43 retain the producer fence.
+[Fork and stock PG19 review receipts](https://github.com/anvai-labs/pgdatalake/pull/338#issuecomment-7724412894).
+
 2026-12-13 UTC · [Catalog and object isolation](modules/fixtures/instance-cache/README.md#catalog-and-object-isolation)
 checks PostgreSQL private and instance ownership, same-length replacement,
 independent recovery and native Glue resolver identity on AWS Emulator.
