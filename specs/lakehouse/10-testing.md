@@ -9,7 +9,7 @@ The [core release gates](modules/08a-core-release-gates.md) define the current m
 | Tier | Stores | Catalogs | Runs where |
 |---|---|---|---|
 | **CI-fast** (affected PRs, target < 20 min) | AWS Emulator, SeaweedFS S3, Azurite, fake-gcs-server, file:// | REST (Lakekeeper), AWS Emulator Glue, Hadoop on local FS | GitHub Actions |
-| **CI-matrix** (nightly) | S3, Azure and GCS fixtures as selected by the matrix | REST × profiles (generic, Nessie REST, Polaris-style auth mock), AWS Emulator Glue, Hadoop | GitHub Actions nightly |
+| **CI-matrix** (planned nightly) | S3, Azure and GCS fixtures as selected by the matrix | REST × profiles (generic, Nessie REST, Polaris-style auth mock), AWS Emulator Glue, Hadoop | Planned GitHub Actions nightly |
 | **CI-cloud** (weekly / pre-release) | real S3, ADLS Gen2, GCS | real Glue, real Nessie, Polaris sandbox, S3 Tables | org cloud account, secrets via OIDC federation |
 
 Azurite and fake-gcs-server are mandatory parity targets — cloud-only code paths
@@ -18,10 +18,9 @@ just in cloud runs.
 
 The Docker-independent `aws-storage-contract` job exercises the pinned
 official AWS Emulator. It checks an exact conditional byte range, stale ETags,
-create-only writes, concurrent creates, and conditional updates. The stock lane uses the same
-emulator package for its native Glue/S3 adapter and still runs the Lakekeeper
-interoperability checks against SeaweedFS. The storage adapters use each
-provider's endpoint configuration and share the Iceberg row oracle.
+create-only writes, concurrent creates, and conditional updates. The stock
+lane uses the same emulator package for its native Glue/S3 adapter and runs
+Lakekeeper interoperability checks against SeaweedFS.
 
 The current Azurite and fake-gcs smoke checks are API-level object
 roundtrips. For broader row-level parity, reuse the generated Parquet
@@ -60,9 +59,9 @@ The `docs-sentinel` job runs `python3 src/test/lakehouse/test_contract_vectors.p
 push to any branch  -> contract-smoke (source list, sync tests and contract vectors)
 PR to either tier   -> sentinel
                     -> changes -> rust-checks
-                               -> aws-storage-contract --+
-                               -> fork-tests  --+
-                               -> stock-tests --+-> build-and-test
+                               -> aws-storage-contract -+
+                               -> fork-tests -----------+-> build-and-test
+                               -> stock-tests ----------+
 manual datalake-ci  -> all qualification jobs and their required checks
 daily on main       -> read-only PostgreSQL drift and conflict report
 ```
@@ -101,7 +100,7 @@ runners can read. The manifest and seeding commands are documented in the
 |---|---|---|---|
 | **quality** | Rust, sync and workflow PRs | fmt, clippy, tests and audit | yes |
 | **CI-fast** | native, Rust, sync and workflow PRs | build, upstream regress and lakehouse regress | yes |
-| **CI-matrix** | nightly on `lakehouse-dev` | full store/auth matrix (§1) | no (alert + fix-next-day contract) |
+| **CI-matrix** | planned nightly on `lakehouse-dev` | full store/auth matrix (§1) | no (alert + fix-next-day contract) |
 | **CI-cloud** | weekly + pre-release | real cloud stores (§1) | yes for releases |
 | **coverage** | nightly on `lakehouse-dev` | Rust `llvm-cov` on pgdatalake-core, C `gcov` on lakehouse dirs, scoped to the lakehouse suites | **no** — trend artifact, threshold alarms only (see below) |
 | **sanitizers** | nightly on `lakehouse-dev` | ASAN/UBSAN build of the lakehouse suites; valgrind one-shard sampling | no, but any sanitizer finding is a **P1 defect** (this class of bug = silent corruption, see 13-review incident) |

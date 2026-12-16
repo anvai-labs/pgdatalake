@@ -37,11 +37,24 @@ class FixtureImages(unittest.TestCase):
 
     @patch("lakehouse_fixture_images.subprocess.run")
     def test_publish_records_the_destination_digest(self, run):
-        run.return_value = subprocess.CompletedProcess([], 0, f"tag: digest: {DIGEST} size: 1024\n")
+        registry_digests = {
+            service: f"sha256:{index:064x}"
+            for index, service in enumerate(fixtures.DOCKER_HUB_SERVICES, start=1)
+        }
+        calls = []
+        for digest in registry_digests.values():
+            calls.extend([
+                subprocess.CompletedProcess([], 0),
+                subprocess.CompletedProcess([], 0, f"tag: digest: {digest} size: 1024\n"),
+            ])
+        run.side_effect = calls
         plan = [(service, f"source/{service}:stable", DIGEST, f"{NAMESPACE}:{service}-build")
                 for service in fixtures.DOCKER_HUB_SERVICES]
-        self.assertEqual(fixtures.publish(plan), self.manifest())
+        self.assertEqual(fixtures.publish(plan), {
+            service: f"{NAMESPACE}@{digest}" for service, digest in registry_digests.items()
+        })
         run.assert_any_call(["docker", "tag", DIGEST, f"{NAMESPACE}:s3-build"], check=True)
+        run.side_effect = None
         run.return_value = subprocess.CompletedProcess([], 0, "no registry digest")
         with self.assertRaisesRegex(ValueError, "registry digest"):
             fixtures.publish(plan)
