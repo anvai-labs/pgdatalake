@@ -107,7 +107,7 @@ with pruning enabled and disabled.
 | Boundary | Representation and cost | Responsibility |
 | --- | --- | --- |
 | Host adapter | PostgreSQL typed nodes or native bound expressions | Prove legality, operator identity, literal width and null semantics. Never parse SQL text in the reader. |
-| Bound input | Closed Rust enums for comparison, interval and finite membership, plus Iceberg field IDs | Exhaustive pattern matching makes a new operation a compile-time decision. Validate once. Use JSON only at the existing PostgreSQL boundary. |
+| Bound input | Closed Rust enums for comparison, interval and finite membership, plus Iceberg field IDs | Exhaustive pattern matching makes a new operation a compile-time decision. Validate once. Decode JSON at the PostgreSQL and [Python](02d-embedded-published-reader.md#python-recorded-coverage--2026-12-14) adapter boundaries. Keep the Reader typed. |
 | Scan conjunction | Bounded vector of required conditions | Traverse iteratively in the native adapter. No expansion into combinations of list members. Stop on the first exclusion. |
 | Small finite set | Sorted unique signed integers, 1 to 64 input elements | Sort once in O(k log k). Intersect an interval with a lower-bound search in O(log k). A hash table accelerates equality but needs a scan for ranges. A tree allocates nodes for an immutable small list. |
 | Field binding | Host ordinal checked against its Arrow schema, then stable field ID resolved against the selected schema | Preserve transport order. Name-only lookup cannot establish identity. Reject ambiguous, missing or unprojected IDs. |

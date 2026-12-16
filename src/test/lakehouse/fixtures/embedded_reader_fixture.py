@@ -188,8 +188,8 @@ def check_installed_rows(vector, scan):
 
 
 def check_recorded_coverage(scan, generation, full):
-    """Use identical comparisons and residuals on the installed local and Glue routes."""
-    from pgdatalake_embedded import IntegerComparison
+    """Use identical predicates and residuals on the installed local and Glue routes."""
+    from pgdatalake_embedded import IntegerComparison, IntegerIn
 
     def check(terms, bound, pruned, candidates):
         values = []
@@ -209,6 +209,23 @@ def check_recorded_coverage(scan, generation, full):
     assert [n for n in rows if n is not None and n > 20] == [30]
     check([IntegerComparison(7, "gt", 30)], True, 2, [])
     check([above, IntegerComparison(11, "eq", 1)], False, 0, full)
+
+    # The enclosing range spans both groups. Only the second contains
+    # a possible key. Mutating the caller's list must not change the offer.
+    keys = [30, -1, 30]
+    sparse = IntegerIn(7, keys)
+    keys.clear()
+    rows = check([sparse], True, 1, [12, 20, 30])
+    assert [n for n in rows if n in sparse.values] == [30]
+    check([IntegerIn(7, (-(2**63), 2**63 - 1))], True, 2, [])
+    # Each conjunct rules out a different group.
+    check([above, IntegerIn(7, (10, 11))], True, 2, [])
+    check([sparse, IntegerIn(11, [1])], False, 0, full)
+    # The old file has a renamed column, deleted 11 and 12, and a NULL.
+    rows = check([IntegerIn(7, [10, 11])], True, 1, [10, 20, None])
+    assert [n for n in rows if n in (10, 11)] == [10]
+    rows = check([IntegerIn(7, [20] * 64)], True, 0, full)
+    assert [n for n in rows if n == 20] == [20, 20]
 
 
 def manifest_with_bounds():
