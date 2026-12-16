@@ -681,6 +681,26 @@ fn verified_handle(origin: &Origin, owner: &ReaderCache, domain: Id) -> StorageI
     io
 }
 
+// The fixture records each GET before responding. Hold that barrier
+// through both first polls so an immediate loopback reply cannot turn
+// the second miss into a sequential cache hit. Never await under the lock.
+#[cfg(feature = "host-integration")]
+fn start_pair<A: std::future::Future, B: std::future::Future>(
+    origin: &Origin,
+    first: A,
+    second: B,
+) -> (std::pin::Pin<Box<A>>, std::pin::Pin<Box<B>>) {
+    use futures_util::FutureExt;
+
+    let mut first = Box::pin(first);
+    let mut second = Box::pin(second);
+    let barrier = origin.requests.lock().unwrap();
+    assert!(first.as_mut().now_or_never().is_none());
+    assert!(second.as_mut().now_or_never().is_none());
+    drop(barrier);
+    (first, second)
+}
+
 #[test]
 #[cfg(feature = "host-integration")]
 fn verified_overlapping_misses_keep_both_probes_and_share_the_next_range() {
@@ -701,10 +721,12 @@ fn verified_overlapping_misses_keep_both_probes_and_share_the_next_range() {
     let mark = origin.mark();
     let (first, second) = a
         .read(async {
-            Ok(tokio::join!(
+            let (first, second) = start_pair(
+                &origin,
                 a.get_range_async(KEY, 128, 256),
-                b.get_range_async(KEY, 128, 256)
-            ))
+                b.get_range_async(KEY, 128, 256),
+            );
+            Ok(tokio::join!(biased; first, second))
         })
         .unwrap();
     assert_eq!(first.unwrap(), vec![9; 256]);
@@ -750,9 +772,14 @@ fn verified_waiter_cancellation_and_timeout_do_not_steal_the_producers_slot() {
         })
         .unwrap();
     assert_eq!(origin.mark(), mark);
-    let started = std::time::Instant::now();
+    // Elapsed time depends on the age of the producer. The paused-clock
+    // tests cover the deadline. Here check the actual fallback and its pin.
     assert_eq!(handle.get_range(KEY, 128, 256).unwrap(), vec![9; 256]);
-    assert!(started.elapsed() >= std::time::Duration::from_millis(240));
+    let reads = origin.since(mark);
+    assert_eq!(reads.len(), 1);
+    assert_eq!(reads[0].byte_range, Some((128, Some(383))));
+    assert!(reads[0].if_match.is_some());
+    assert_eq!(handle.get_range(KEY, 128, 256).unwrap(), vec![9; 256]);
     assert_eq!(origin.since(mark).len(), 1);
     drop(guard);
     drop(stall_verified_miss(&owner, &handle));
@@ -805,10 +832,11 @@ fn verified_abandoned_fetch_releases_the_waiter_but_never_lends_a_grant() {
     }
     let mark = origin.mark();
     a.read(async {
-        let mut first = Box::pin(a.get_range_async(KEY, 128, 256));
-        let mut second = Box::pin(b.get_range_async(KEY, 128, 256));
-        assert!(futures_util::poll!(&mut first).is_pending());
-        assert!(futures_util::poll!(&mut second).is_pending());
+        let (first, second) = start_pair(
+            &origin,
+            a.get_range_async(KEY, 128, 256),
+            b.get_range_async(KEY, 128, 256),
+        );
         drop(first);
         assert_eq!(second.await?, vec![9; 256]);
         Ok(())
@@ -843,7 +871,12 @@ fn verified_bad_response_never_becomes_a_shared_answer() {
     origin.script(DATA, Answer::FullBody);
     let (first, second) = a
         .read(async {
-            Ok(tokio::join!(biased; a.get_range_async(KEY,128,256),b.get_range_async(KEY,128,256)))
+            let (first, second) = start_pair(
+                &origin,
+                a.get_range_async(KEY, 128, 256),
+                b.get_range_async(KEY, 128, 256),
+            );
+            Ok(tokio::join!(biased; first, second))
         })
         .unwrap();
     assert!(first.is_err());
@@ -873,10 +906,12 @@ fn verified_misses_remain_independent_by_default_and_across_domains() {
         }
         let (x, y) = a
             .read(async {
-                Ok(tokio::join!(
+                let (first, second) = start_pair(
+                    &origin,
                     a.get_range_async(KEY, 128, 256),
-                    b.get_range_async(KEY, 128, 256)
-                ))
+                    b.get_range_async(KEY, 128, 256),
+                );
+                Ok(tokio::join!(biased; first, second))
             })
             .unwrap();
         assert_eq!(x.unwrap(), vec![9; 256]);

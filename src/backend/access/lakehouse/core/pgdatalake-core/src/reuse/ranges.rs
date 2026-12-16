@@ -750,7 +750,7 @@ impl Lease {
                 };
                 match flights::claim(&self.pool, range) {
                     flights::Claim::Lead(guard) => leader = Some(guard),
-                    flights::Claim::Follow(receiver) => flights::wait(receiver).await,
+                    flights::Claim::Follow(follower) => flights::wait(follower).await,
                     flights::Claim::Bypass => {}
                 }
                 if let Some(interrupt) = io.read_interrupt() {
