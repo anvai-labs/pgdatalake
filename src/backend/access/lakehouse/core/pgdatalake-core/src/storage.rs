@@ -824,13 +824,6 @@ impl StorageIo {
         runtime().block_on(wait_for_read(self.read_interrupt.as_ref(), request))?
     }
 
-    fn read_object<T>(
-        &self,
-        request: impl Future<Output = Result<T, object_store::Error>>,
-    ) -> Result<T, StorageError> {
-        self.read(async { request.await.map_err(StorageError::from_provider_read) })
-    }
-
     fn full_path(key: &str) -> object_store::path::Path {
         object_store::path::Path::from(key)
     }
@@ -867,11 +860,20 @@ impl StorageIo {
         key: &str,
         declared: i64,
     ) -> Result<(Vec<u8>, ObjectMetadata), StorageError> {
+        self.read(self.recorded_manifest_async(key, declared))
+    }
+
+    pub(crate) async fn recorded_manifest_async(
+        &self,
+        key: &str,
+        declared: i64,
+    ) -> Result<(Vec<u8>, ObjectMetadata), StorageError> {
         let expected = u64::try_from(declared)
             .ok()
             .filter(|n| *n > 0)
             .ok_or_else(|| StorageError::Decode("invalid recorded manifest length".into()))?;
-        self.whole_with_meta(key, None, Some(SingleResponse::default()), Some(expected))
+        self.whole_async(key, None, Some(SingleResponse::default()), Some(expected))
+            .await
     }
 
     fn whole_with_meta(
@@ -881,7 +883,20 @@ impl StorageIo {
         proof: Option<SingleResponse>,
         expected: Option<u64>,
     ) -> Result<(Vec<u8>, ObjectMetadata), StorageError> {
+        self.read(self.whole_async(key, if_match, proof, expected))
+    }
+
+    async fn whole_async(
+        &self,
+        key: &str,
+        if_match: Option<&str>,
+        proof: Option<SingleResponse>,
+        expected: Option<u64>,
+    ) -> Result<(Vec<u8>, ObjectMetadata), StorageError> {
         use object_store::GetOptions;
+        if let Some(stop) = self.read_interrupt() {
+            stop.check()?;
+        }
         let path = Self::full_path(key);
         let mut opts = GetOptions {
             if_match: if_match.map(str::to_string),
@@ -893,8 +908,10 @@ impl StorageIo {
         }
         let response = measure(
             |p| &mut p.whole_headers_ns,
-            || self.read_object(self.store.get_opts(&path, opts)),
-        )?;
+            self.store.get_opts(&path, opts),
+        )
+        .await
+        .map_err(StorageError::from_provider_read)?;
         if proof.is_some_and(|permit| !permit.observed())
             || (checked && response.range != (0..response.meta.size))
             || expected.is_some_and(|n| response.meta.size != n)
@@ -907,10 +924,12 @@ impl StorageIo {
             size: response.meta.size,
             e_tag: response.meta.e_tag.clone(),
         };
-        let bytes = measure(
-            |p| &mut p.whole_body_ns,
-            || self.read_object(response.bytes()),
-        )?;
+        if let Some(stop) = self.read_interrupt() {
+            stop.check()?;
+        }
+        let bytes = measure(|p| &mut p.whole_body_ns, response.bytes())
+            .await
+            .map_err(StorageError::from_provider_read)?;
         origin_record(|o| {
             o.whole_gets += 1;
             o.whole_bytes += bytes.len() as u64;

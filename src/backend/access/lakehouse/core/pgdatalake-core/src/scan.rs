@@ -1173,6 +1173,7 @@ pub(crate) fn plan_snapshot(
         && list_io.read_interrupt().is_some()
         && crate::reuse::validate::window::enabled())
     .then(|| crate::reuse::validate::window::Window::new(crate::cache::global()));
+    let mut cold = inventory.and_then(crate::reuse::inventory::Attempt::cold_window);
     let mut remaining = list_entries.as_slice();
     while let Some((mle, tail)) = remaining.split_first() {
         remaining = tail;
@@ -1190,7 +1191,18 @@ pub(crate) fn plan_snapshot(
             // Only a recorded REST or native S3 run supplies this witness.
             // A valid Avro header alone can otherwise look like an empty
             // manifest, even with storage reuse disabled.
-            let (bytes, metadata) = io.recorded_manifest(&key, mle.manifest_length)?;
+            let (bytes, metadata) = if let Some(window) = &mut cold {
+                let later = remaining
+                    .iter()
+                    .take_while(|entry| spec_index.contains_key(&entry.partition_spec_id))
+                    .map(|entry| {
+                        open_child(&entry.manifest_path)
+                            .map(|(handle, path)| (handle, path, entry.manifest_length))
+                    });
+                window.read(&io, &key, mle.manifest_length, later)?
+            } else {
+                io.recorded_manifest(&key, mle.manifest_length)?
+            };
             if let Some(walk) = &mut capture {
                 walk.record(&mle.manifest_path, &bytes, metadata);
             }
@@ -1246,6 +1258,7 @@ pub(crate) fn plan_snapshot(
             live.push((mle, spec, can_prune_by_partition, e));
         }
     }
+    drop(cold);
 
     let mut relies_on_legacy_mask = false;
     // Pass 2 prunes and routes surviving live entries.

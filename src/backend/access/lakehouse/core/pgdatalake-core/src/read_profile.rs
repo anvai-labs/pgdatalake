@@ -142,10 +142,10 @@ impl Drop for Timer {
     }
 }
 
-pub(crate) fn measure<T>(
+pub(crate) async fn measure<T>(
     field: fn(&mut PgDatalakeReadProfile) -> &mut u64,
-    operation: impl FnOnce() -> T,
+    operation: impl std::future::Future<Output = T>,
 ) -> T {
     let _timer = Timer::new(field);
-    operation()
+    operation.await
 }

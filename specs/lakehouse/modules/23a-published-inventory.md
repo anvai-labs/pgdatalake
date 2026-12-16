@@ -123,15 +123,53 @@ from the witnessed list, even with retention disabled. A truncated Avro
 header can decode as a valid empty file. Reject it before decoding.
 One denied, interrupted or inconsistent child fails the attempt.
 
-The validation width is per open and capped at eight. Only small
-conditional reads overlap. A cold walk still reads and decodes complete
-objects serially. Independent tasks can multiply concurrency, so a host
-must account for simultaneous scans. One ordered, bounded stream keeps
-failures in manifest order. Cancellation drops the in-flight futures.
-Other probes in the same window may already have been signed and remain
-chargeable. Use one `S3RequestMeter` per open on `S3PublishedTable` or
+The validation width is per open and capped at eight. Independent tasks
+can multiply that concurrency. The cold window below has a separate
+budget. Use one `S3RequestMeter` per open on `S3PublishedTable` or
 `PublishedTable`. Owner stats cover fills, validated hits, invalidations
 and pressure evictions. They do not measure provider requests.
+
+### Bounded cold manifest reads
+
+Keep serial demand reads by default. A host with many small manifests
+can explicitly trade speculative GETs for overlapping provider waits.
+Configure the owner once and clone it into each qualified open.
+
+```rust
+let owner = InventoryCache::new(32 << 20)
+    .with_cold_manifest_window(NonZeroUsize::new(4).unwrap(), 1 << 20);
+```
+
+* Only a miss after verifying the exact recorded list can use this
+  window. Zero retention, a missing identity, zero window bytes or
+  width one leaves demand reads serial. Warm prefix validation, Parquet
+  ranges and ordinary PostgreSQL scans keep their existing policies.
+* The configured owner and its clones share up to four slots and a
+  ceiling on the sum of declared child lengths in overlapping batches.
+  Calling the builder again creates a separate window budget. The
+  example permits at most 1 MiB across those batches. The cap covers
+  manifest payloads, excluding HTTP buffers, transient copies, decoded
+  tasks, retained inventory and independent serial demand reads. Use
+  host stream admission to bound the total number of simultaneous opens.
+* Starting at the next required child, admit the longest contiguous prefix
+  that fits the available slots and bytes. Stop before an unknown spec,
+  failed path check, different handle, nonpositive length or repeated key
+  within the batch. If fewer than two fit, issue only the current demand
+  read. Never skip a child or wait for another scan's window. Capacity
+  becomes reusable when the batch drains or the walk exits. A later
+  batch cannot start until the preceding batch has been decoded.
+* Resolve paths under the opening authority. Recheck the expected key
+  and length on consumption. Drive the same authenticated whole-object
+  reader under the caller's interrupt. Decode and process results in
+  list order, including deletes and errors. Drop buffered responses
+  and unfinished local futures on a failed read, decode or cancellation.
+  Never publish an incomplete walk. A fresh attempt repeats admission.
+* A later GET can already be signed when an earlier child fails. Include
+  it in the attempt's meter even if no response status was observed.
+  The four-slot limit bounds lookahead to three other children per batch.
+  Retries remain separate attempts. This policy cannot reduce successful
+  GET counts. Compare time to open, total wall time, failed-attempt
+  requests and bytes separately before enabling it on a host.
 
 ### Identity, admission and retention
 
@@ -214,3 +252,10 @@ freshly decoded entries to stored proofs by position. Keeping each path
 with its proof avoids that repeated decode at a bounded memory cost.
 The provider still serves the full list and validates every child.
 This change saves no GETs and does not skip any grant checks.
+
+On 2026-12-16 the serial-only cold walk gained an opt-in window for
+recorded inventory misses. A four-way loopback experiment showed that
+small, separate objects could overlap, but a malformed first child
+could incur three additional GETs. Retain serial defaults and meter
+all speculative attempts. Publication layout remains the lever for
+reducing the number of objects opened.
