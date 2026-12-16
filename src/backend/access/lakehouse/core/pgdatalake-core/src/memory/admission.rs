@@ -32,6 +32,13 @@ pub enum Class {
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub struct ReservationId(u64);
 
+/// A backend's authenticated reconciliation of one booked reservation.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub struct ReconciledReservation {
+    pub backend: BackendGeneration,
+    pub id: ReservationId,
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Limits {
     total: u64,
@@ -84,7 +91,7 @@ pub struct Debt {
 pub enum AdmissionError {
     StaleEpoch,
     Recovering,
-    UnconfirmedBackend,
+    UnconfirmedReservation,
     BudgetExceeded,
     LedgerFull,
     IdentifierExhausted,
@@ -98,12 +105,13 @@ struct Reservation {
 }
 
 /// Bounded accounting state for owner and backend reservations. Execution
-/// may borrow unused retention capacity. Retention leaves its execution
-/// reserve available.
+/// may borrow unused retention capacity. Retention leaves the execution
+/// byte reserve and one reservation slot available.
 pub struct AdmissionLedger {
     epoch: u64,
     limits: Limits,
     slots: NonZeroUsize,
+    retention_slots: usize,
     recovering: bool,
     next_id: u64,
     funded: Usage,
@@ -117,6 +125,7 @@ impl AdmissionLedger {
             epoch,
             limits,
             slots,
+            retention_slots: 0,
             recovering: false,
             next_id: 0,
             funded: Usage::default(),
@@ -165,7 +174,9 @@ impl AdmissionLedger {
         if self.recovering {
             return Err(AdmissionError::Recovering);
         }
-        if self.reservations.len() == self.slots.get() {
+        if self.reservations.len() == self.slots.get()
+            || (class == Class::Retention && self.retention_slots == self.slots.get() - 1)
+        {
             return Err(AdmissionError::LedgerFull);
         }
 
@@ -197,6 +208,7 @@ impl AdmissionLedger {
                 bytes,
             },
         );
+        self.retention_slots += usize::from(class == Class::Retention);
         self.funded = next;
         Ok(id)
     }
@@ -221,6 +233,7 @@ impl AdmissionLedger {
             return Err(AdmissionError::WrongHolder);
         }
         let reservation = entry.remove();
+        self.retention_slots -= usize::from(reservation.class == Class::Retention);
         *self.funded.class_mut(reservation.class) -= reservation.bytes;
         Ok(true)
     }
@@ -237,14 +250,17 @@ impl AdmissionLedger {
     ) -> Result<Usage, AdmissionError> {
         self.check_epoch(epoch)?;
         let mut released = Usage::default();
+        let mut released_slots = 0;
         self.reservations.retain(|_, reservation| {
             if reservation.holder == Holder::Backend(backend) {
                 *released.class_mut(reservation.class) += reservation.bytes;
+                released_slots += usize::from(reservation.class == Class::Retention);
                 false
             } else {
                 true
             }
         });
+        self.retention_slots -= released_slots;
         self.funded.retention -= released.retention;
         self.funded.execution -= released.execution;
         Ok(released)
@@ -274,24 +290,26 @@ impl AdmissionLedger {
         Ok(())
     }
 
-    /// Allow grants again after the host confirms the still-booked backend
-    /// generations. The ledger keeps their reservations and owner credit.
-    /// The host acknowledges releases or confirmed exits separately.
+    /// Allow grants again after each still-booked backend reservation has
+    /// been reconciled with its exact holder and identifier. The ledger
+    /// keeps those reservations and owner credit. The host acknowledges
+    /// releases or confirmed exits separately.
     ///
     /// # Errors
-    /// Fails on a stale epoch or an unconfirmed booked backend generation.
+    /// Fails on a stale epoch or an unconfirmed booked reservation.
     pub fn finish_recovery(
         &mut self,
         epoch: u64,
-        confirmed: &[BackendGeneration],
+        confirmed: &[ReconciledReservation],
     ) -> Result<(), AdmissionError> {
         self.check_epoch(epoch)?;
         if self.recovering {
-            let live: BTreeSet<_> = confirmed.iter().copied().collect();
-            for reservation in self.reservations.values() {
-                if matches!(reservation.holder, Holder::Backend(backend) if !live.contains(&backend))
+            let reconciled: BTreeSet<_> = confirmed.iter().copied().collect();
+            for (&id, reservation) in &self.reservations {
+                if matches!(reservation.holder, Holder::Backend(backend)
+                    if !reconciled.contains(&ReconciledReservation { backend, id }))
                 {
-                    return Err(AdmissionError::UnconfirmedBackend);
+                    return Err(AdmissionError::UnconfirmedReservation);
                 }
             }
             self.recovering = false;

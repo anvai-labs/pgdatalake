@@ -50,6 +50,25 @@ fn retention_leaves_the_execution_reserve_available() {
 }
 
 #[test]
+fn retention_cannot_consume_the_last_slot_for_execution() {
+    let mut ledger = AdmissionLedger::new(
+        EPOCH,
+        Limits::new(100, 20).unwrap(),
+        NonZeroUsize::new(2).unwrap(),
+    );
+    ledger
+        .reserve(EPOCH, Holder::Owner, Class::Retention, bytes(1))
+        .unwrap();
+    assert_eq!(
+        ledger.reserve(EPOCH, Holder::Owner, Class::Retention, bytes(1)),
+        Err(AdmissionError::LedgerFull)
+    );
+    ledger
+        .reserve(EPOCH, Holder::Owner, Class::Execution, bytes(20))
+        .unwrap();
+}
+
+#[test]
 fn execution_can_borrow_unspent_retention_and_each_copy_needs_credit() {
     let mut ledger = ledger();
     let reader = Holder::Backend(backend(12, 1));
@@ -143,7 +162,7 @@ fn restart_freezes_new_reservations_and_preserves_each_existing_grant() {
     let old = ledger
         .reserve(EPOCH, Holder::Backend(reader), Class::Retention, bytes(60))
         .unwrap();
-    ledger
+    let owner = ledger
         .reserve(EPOCH, Holder::Owner, Class::Execution, bytes(35))
         .unwrap();
     ledger.begin_recovery(EPOCH + 1).unwrap();
@@ -157,7 +176,7 @@ fn restart_freezes_new_reservations_and_preserves_each_existing_grant() {
     );
     assert_eq!(
         ledger.finish_recovery(EPOCH + 1, &[]),
-        Err(AdmissionError::UnconfirmedBackend)
+        Err(AdmissionError::UnconfirmedReservation)
     );
     assert_eq!(
         ledger.usage(),
@@ -166,11 +185,53 @@ fn restart_freezes_new_reservations_and_preserves_each_existing_grant() {
             execution: 35
         }
     );
-    ledger.finish_recovery(EPOCH + 1, &[reader]).unwrap();
-    ledger.finish_recovery(EPOCH + 1, &[reader]).unwrap();
+    assert_eq!(
+        ledger.finish_recovery(
+            EPOCH + 1,
+            &[ReconciledReservation {
+                backend: backend(12, 2),
+                id: old
+            }]
+        ),
+        Err(AdmissionError::UnconfirmedReservation)
+    );
+    assert_eq!(
+        ledger.finish_recovery(
+            EPOCH + 1,
+            &[ReconciledReservation {
+                backend: reader,
+                id: owner
+            }]
+        ),
+        Err(AdmissionError::UnconfirmedReservation)
+    );
     ledger
+        .finish_recovery(
+            EPOCH + 1,
+            &[ReconciledReservation {
+                backend: reader,
+                id: old,
+            }],
+        )
+        .unwrap();
+    ledger
+        .finish_recovery(
+            EPOCH + 1,
+            &[ReconciledReservation {
+                backend: reader,
+                id: old,
+            }],
+        )
+        .unwrap();
+    assert_eq!(
+        ledger.reserve(EPOCH, Holder::Owner, Class::Execution, bytes(1)),
+        Err(AdmissionError::StaleEpoch)
+    );
+    let new = ledger
         .reserve(EPOCH + 1, Holder::Owner, Class::Execution, bytes(5))
         .unwrap();
+    assert!(new != old && new != owner);
+
     assert_eq!(
         ledger.usage(),
         Usage {
@@ -178,6 +239,16 @@ fn restart_freezes_new_reservations_and_preserves_each_existing_grant() {
             execution: 40
         }
     );
+    assert!(ledger
+        .acknowledge_release(EPOCH + 1, Holder::Backend(reader), old)
+        .unwrap());
+    assert!(ledger
+        .acknowledge_release(EPOCH + 1, Holder::Owner, owner)
+        .unwrap());
+    assert!(ledger
+        .acknowledge_release(EPOCH + 1, Holder::Owner, new)
+        .unwrap());
+    assert_eq!(ledger.usage(), Usage::default());
 }
 
 #[test]
@@ -329,5 +400,11 @@ fn funding_matches_the_sum_of_outstanding_reservations_through_reloads() {
             });
         assert_eq!(ledger.usage(), usage);
         assert_eq!(ledger.reservations.len(), live.len());
+        let retained = live
+            .iter()
+            .filter(|&&(_, _, class, _)| class == Class::Retention)
+            .count();
+        assert_eq!(ledger.retention_slots, retained);
+        assert!(retained < ledger.slots.get());
     }
 }

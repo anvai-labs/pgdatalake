@@ -160,14 +160,15 @@ one accounting state. It reserves tracked bytes before use and treats
 retention and execution as distinct classes. Execution can use free
 retention capacity, and retention stays below the limit less the execution
 reserve. A limit reduction keeps outstanding credit booked and exposes any
-debt. The ledger bounds its records with a separate reservation slot limit.
+debt. The ledger bounds its records with a separate slot limit and leaves one
+slot available for execution when retention fills its share.
 
 Reservation IDs stay unique within the ledger across owner epochs. A release
 acknowledgement names its holder and reservation. Replaying a completed
 acknowledgement leaves accounting unchanged. Confirmed exit frees only the
 reservations of the specified PID and start time. An owner-epoch change
-preserves all reservations and blocks new ones until the host confirms the
-booked backend generations or records their exits.
+preserves all reservations and blocks new ones until the host reconciles each
+booked backend reservation with its exact holder or records the holder's exit.
 
 This prototype exercises those rules in Rust before the PostgreSQL
 integration. The host will authenticate generations and release
@@ -200,8 +201,8 @@ figure within its own request, so a status poll never sees a spill in flight
 — it shows what a finished request left unwritten. The private pool's own
 disk service is `private_ranges.served_disk_bytes`, and the `--validated`
 probe asserts it against what the backend reports delivering from its disk
-tier. One `MemoryStats` type feeds every component, so the prototype's
-ledger builds on the same accounting.
+tier. One `MemoryStats` type feeds the diagnostic surface. The admission
+ledger accounts for reservations issued before allocations.
 
 The measurement harness, `scripts/perf/memory_budget/`, runs a workload
 against a private preloaded cluster inside a `systemd-run --user --scope`
