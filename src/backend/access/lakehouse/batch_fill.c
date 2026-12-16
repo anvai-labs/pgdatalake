@@ -140,7 +140,7 @@ lakehouse_batch_map_column(Form_pg_attribute attr,
 				map->target = LAKE_FAST_BOOL;
 			break;
 
-		case 2:					/* Int64 (Int64/Date64 raw, Int32 widened) */
+		case LAKE_BATCH_INT64:	/* Int64 (Int64/Date64 raw, Int32 widened) */
 			if (attr->atttypid == INT8OID)
 				map->target = LAKE_FAST_INT8;
 			else if (attr->atttypid == INT4OID || attr->atttypid == INT2OID)

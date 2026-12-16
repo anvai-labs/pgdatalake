@@ -975,6 +975,20 @@ relsize slice grounds the cost model in Iceberg metadata:
   reference. A date join error alone cannot justify scaling a base table.
   The model influences planning inputs ONLY; rewrite admission stays with
   the L0 matcher (§6.1 doctrine unchanged).
+- [Explicit distinct refresh](08-maintenance.md#41-refresh-clustered-integer-keys)
+  supplements the sample for selected pinned foreign integer keys. One
+  scan session projects all requested keys. Use the native reader's live
+  indices and discard NULLs. Keep the smallest 16,384 distinct ranks
+  from a fixed 64-bit permutation per column. Truncating a union produces
+  the same retained set as merging truncated sets, including overlapping
+  domains. A max heap and a membership table bound memory independently
+  of row and file counts. Above capacity, divide 16,383 by the normalized
+  largest retained rank, rounded to the nearest count and bounded by
+  16,385 and the number of non-NULL rows. No general accuracy guarantee
+  applies. Publish fixed counts in one transaction via PostgreSQL's
+  attribute statistics interface only after the entire pin succeeds.
+  These estimates inform costs only. They never prove uniqueness or
+  equivalence and add no work to the planner or executor.
 - ANALYZE tier: the FDW provides AnalyzeForeignTable and AcquireSampleRows:
   metadata relsize followed by one reservoir over the live rows of
   selected files. Sample without replacement using PostgreSQL's Vitter

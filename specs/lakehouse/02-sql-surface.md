@@ -251,6 +251,17 @@ tables. `FOR …` clause was sketched as ~15 lines of grammar plus a
 `ParseNamespaceItem` field. The TableAM (managed tables) path will consume
 the same RTE field once M2 lands; external-table semantics above are final.
 
+## Pinned integer distinct counts
+
+Version 1.47 and stock 1.5-fdw add
+`lakehouse.refresh_distinct(target regclass, key_columns text[], max_file_mib integer)`.
+The strict, volatile, parallel-unsafe function runs with the caller's
+rights. PUBLIC has no EXECUTE privilege. It returns one row per key in
+input order with `column_name text`, `snapshot_id bigint`, `files_read bigint`,
+`live_rows bigint`, `nonnull_rows bigint`, `distinct_estimate bigint` and
+`exact boolean`. The size argument limits the sum of active data file
+lengths, in MiB. See [owner workflow and limits](08-maintenance.md#41-refresh-clustered-integer-keys).
+
 ## Parquet range delivery (2026-12-13)
 
 Extension 1.46 and stock 1.4-fdw add the operator diagnostic
