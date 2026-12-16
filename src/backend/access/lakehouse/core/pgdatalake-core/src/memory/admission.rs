@@ -9,13 +9,13 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::num::{NonZeroU32, NonZeroU64, NonZeroUsize};
 
 /// A PostgreSQL process identity with its start time in host timestamp units.
-#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct BackendGeneration {
     pub pid: NonZeroU32,
     pub started_at: i64,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub enum Holder {
     Owner,
     Backend(BackendGeneration),
@@ -29,7 +29,7 @@ pub enum Class {
 
 /// A reservation identifier scoped to one ledger. Identifiers survive an
 /// owner change and are never reused within that ledger.
-#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct ReservationId(u64);
 
 impl From<u64> for ReservationId {

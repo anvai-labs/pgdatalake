@@ -173,40 +173,74 @@ booked backend reservation with its exact holder or records the holder's exit.
 **Host integration of the ledger.** The ledger's state lives in a named DSM
 segment, `lakehouse memory admission v1`: a 128-byte header (epoch, the
 identifier sequence, the commit sequence, the limits, the owner's
-generation) and slot-bounded 64-byte records (1024). A transition — a grant
-or a release — is written to its record with the next commit sequence and is
-committed when the header's sequence advances; it is published before its
-reply. A record ahead of the header was interrupted: a grant that never
-committed is not a grant, and a release that never committed leaves its grant
-booked for the backend's retry. A successor owner restores the book with the
-identifier sequence continued, adopts a newer epoch and freezes new grants
-until each booked backend presents itself or its exact generation is
-confirmed gone; the previous owner's credit settles only once its generation
-is confirmed gone; an unreadable book fences new admission until a restart.
-The owner observes booked generations every 30 seconds from `/proc`: no such
-process, or a process started at another time, is gone; a failed read is
-unknown and reclaims nothing.
+generation) and slot-bounded 64-byte records (1024), every 8-byte field
+aligned. A record keeps a committed image and a separate pending image
+whose sequence word is written last; a transition writes its pending image
+and publishes it by advancing the header's commit sequence — one 8-byte
+store, the commit point — so it is published before its reply. A pending
+image at or below the header is the record's effective state; one above it
+was interrupted: a grant that never committed is not a grant, and a release
+that never committed leaves its grant booked for the backend's retry. Attach
+folds every published pending image into the committed one and clears the
+rest before any new transition can advance the header, so no later commit
+resurrects an interrupted one. Identifiers never repeat across owner epochs.
+Ordinary reservations of either class leave the last record to the drain and
+release paths, which take their credit with `Drain` and never need a fresh
+record. An unreadable book fences new admission until a restart. The owner
+keeps indexes over the committed records — replay key to reservation,
+reservation to record, a free list — rebuilt on attach and updated at each
+commit, so no operation scans the table (529,000 grant/release pairs a second
+on an empty table, 392,000 with 1,022 of 1,024 records held).
+
+A successor owner restores the book, adopts a newer epoch and freezes new
+grants until each booked backend presents itself or its exact generation is
+confirmed gone; confirmations are deduplicated, and the freeze ends as soon
+as no booked backend reservation is left unreconciled — after a
+registration, a release or a confirmed exit alike. The previous owner's
+credit settles only once its generation is confirmed gone; an unreadable
+generation is unknown and reclaims nothing. The owner observes booked
+generations every 30 seconds from `/proc`: no such process, or a process
+started at another time, is gone.
 
 The owner takes a client's identity from the socket's peer credentials and
 reads its start time itself: nothing on the wire names a holder. A `Reserve`
 carries the owner's epoch as the client last observed it and a replay key; a
 retry after a lost reply returns the first reservation and books nothing
-twice; an older epoch's request is refused. A `Release` names the holder and
-the reservation; a replayed receipt is a no-op; a release no owner
-acknowledged stays pending and is sent to the current owner. Ordinary
-reservations of either class leave the last record to the drain and release
-paths, which take their credit with `Drain` and never need a fresh record.
+twice, and a retry of another class or size is a mismatch, never granted.
+Every answer is explicit: a grant, a completed refusal, a retry the client
+repeats under the current epoch (a stale epoch, a book still reconciling, a
+fenced table), or a receipt that can never succeed (another holder's). The
+client keeps a reserve's key across every ambiguous answer and re-presents
+itself before repeating it. A `Release` names the holder and the reservation;
+a replayed receipt is completed; one the owner has not completed stays
+pending and is sent to the current owner until one does. Ledger transport is
+not gated by the reuse policy, so settlement flows wherever reuse is not
+permitted.
 
 Backends keep the owner's address for the budget beyond one scan's
-configuration (refreshed at every configuration), and the block cache asks
-for credit before it allocates an entry, with the whole amount first and half
-down to one byte: a grant funds the entry and is released when the entry dies
-(handle end, eviction, capacity change, clear); a refusal skips that optional
-retention, counted as rejected; with no budget the cache keeps its own cap.
-The data ranges an owner serves are not block-cache entries and are not yet
-funded; so are the owner's own transfer buffers and resident entries, the
-metadata store, the private ranges and the read window — each is a further
-allocation site of this integration.
+configuration, refreshed at every one, and the server's enable flag apart
+from it: enabled, a cache with no owner to ask declines retention — it never
+falls back to its own cap — and so does a fenced table. A request asks for
+exactly what the allocation needs, in its own class; a grant covers the
+whole entry; retention never draws on execution credit. The block cache, the
+metadata store and the private range pool ask before they retain and release
+when the entry dies: a private range pool's request is the pool's exact plan
+(the uncovered extents and a new file's record), a publish refused on any
+ground returns its receipt at once, a spill pending in the pool carries the
+same receipt to its retry, and a retired file's credit stays through its
+spill. The metadata store's credit lives on the shared payload: a reader
+holding the bytes after the entry's eviction or replacement keeps its credit
+until the last holder lets go. The owner funds its own allocations through
+its ledger: the body a publish carries (execution), the extents it retains
+for the pool's exact plan (retention, carried by the file), the copy either
+lookup shape hands out (execution, released once written; a cold hit's
+promotion is funded as the owner's own retention or skipped). When the
+ledger refuses a retention request or a lower limit leaves retention debt,
+the owner reclaims its own resident data, oldest first, before it refuses.
+The data ranges an owner serves are funded on the owner's side; the
+transient buffers a provider read materialises in a backend (the read
+window) are the allocation site still to be wired, where the minimum-window
+failure becomes SQLSTATE `53400`.
 
 The settings are one cluster configuration authority, never session
 settings. `lakehouse.memory_budget` (off) enables the budget and is a

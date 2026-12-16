@@ -518,3 +518,316 @@ fn a_live_previous_owner_fences_the_table() {
     .err();
     assert!(matches!(refused, Some(Fenced::OwnerAlive)), "{refused:?}");
 }
+
+/// The reviewer's controls (2026-12-16): each failed on the single-image
+/// records and the per-call scans; each pins the two-phase record.
+
+#[test]
+fn an_interrupted_release_loses_nothing_and_cannot_be_committed_later() {
+    let mut table = table();
+    let id = {
+        let mut owner = attach(&mut table, 7);
+        owner
+            .reserve(
+                Holder::Backend(backend(42, 100)),
+                Class::Retention,
+                sized(15),
+                1,
+            )
+            .unwrap()
+    };
+    {
+        // The fault lands between the release's write and its commit.
+        let mut owner = attach(&mut table, 7);
+        owner.inject(Interrupt::BeforeCommit);
+        assert!(owner
+            .release(Holder::Backend(backend(42, 100)), id)
+            .is_err());
+        assert_eq!(owner.usage().retention, 15, "still booked in the owner");
+        // An unrelated transition advances the commit point.
+        let other = owner
+            .reserve(Holder::Owner, Class::Execution, sized(5), 1)
+            .unwrap();
+        owner.release(Holder::Owner, other).unwrap();
+    }
+    // What the next owner reads: the interrupted release never committed,
+    // so the grant is booked, and the unrelated commits resurrected nothing.
+    let mut owner = attach(&mut table, 8);
+    assert_eq!(owner.usage().retention, 15);
+    assert_eq!(owner.usage().execution, 0);
+    assert!(owner
+        .release(Holder::Backend(backend(42, 100)), id)
+        .unwrap());
+    assert_eq!(owner.records(), 0);
+}
+
+#[test]
+fn an_interrupted_grant_is_not_resurrected_by_a_later_commit() {
+    let mut table = table();
+    let mut owner = attach(&mut table, 7);
+    owner.inject(Interrupt::BeforeCommit);
+    assert!(owner
+        .reserve(
+            Holder::Backend(backend(42, 100)),
+            Class::Retention,
+            sized(35),
+            1
+        )
+        .is_err());
+    // The owner lives on: other transitions advance the commit point.
+    let other = owner
+        .reserve(Holder::Owner, Class::Execution, sized(5), 1)
+        .unwrap();
+    owner.release(Holder::Owner, other).unwrap();
+    assert_eq!(owner.usage().retention, 0);
+    drop(owner);
+    let owner = attach(&mut table, 8);
+    assert_eq!(owner.usage().retention, 0, "35 bytes resurrected");
+    assert_eq!(owner.records(), 0);
+}
+
+#[test]
+fn the_last_booked_backend_finishing_ends_recovery() {
+    let mut table = table();
+    {
+        let mut owner = attach(&mut table, 7);
+        owner
+            .reserve(
+                Holder::Backend(backend(42, 100)),
+                Class::Retention,
+                sized(8),
+                1,
+            )
+            .unwrap();
+        let other = owner
+            .reserve(
+                Holder::Backend(backend(43, 100)),
+                Class::Retention,
+                sized(8),
+                1,
+            )
+            .unwrap();
+        let _ = other;
+    }
+    record_owner(&mut table, 777, 5);
+    let mut owner = Host::attach_with(
+        &mut table,
+        8,
+        limits(100 * MIB, 25 * MIB),
+        NonZeroUsize::new(SLOTS).unwrap(),
+        |generation| match generation.pid.get() {
+            777 => Liveness::Gone,
+            _ => Liveness::Alive,
+        },
+    )
+    .unwrap();
+    assert!(owner.recovering());
+    // One backend registers; the other is then confirmed gone: nothing is
+    // left to reconcile, so grants resume without another registration.
+    owner.registered(backend(42, 100));
+    assert!(owner.recovering());
+    owner.confirm_exit(backend(43, 100));
+    assert!(!owner.recovering(), "an empty book stays frozen");
+    assert_eq!(owner.records(), 1);
+}
+
+#[test]
+fn repeated_registration_changes_nothing() {
+    let mut table = table();
+    {
+        let mut owner = attach(&mut table, 7);
+        owner
+            .reserve(
+                Holder::Backend(backend(42, 100)),
+                Class::Retention,
+                sized(8),
+                1,
+            )
+            .unwrap();
+    }
+    record_owner(&mut table, 777, 5);
+    let mut owner = Host::attach_with(
+        &mut table,
+        8,
+        limits(100 * MIB, 25 * MIB),
+        NonZeroUsize::new(SLOTS).unwrap(),
+        |generation| match generation.pid.get() {
+            777 => Liveness::Gone,
+            _ => Liveness::Alive,
+        },
+    )
+    .unwrap();
+    for _ in 0..5 {
+        owner.registered(backend(42, 100));
+    }
+    assert!(!owner.recovering());
+    assert_eq!(owner.confirmed_len(), 1, "one confirmation per reservation");
+}
+
+#[test]
+fn attach_publishes_the_resolved_limits() {
+    let mut table = table();
+    {
+        let _owner = attach(&mut table, 7);
+    }
+    record_owner(&mut table, 777, 5);
+    let owner = Host::attach_with(
+        &mut table,
+        8,
+        limits(20, 5),
+        NonZeroUsize::new(SLOTS).unwrap(),
+        |_| Liveness::Gone,
+    )
+    .unwrap();
+    assert_eq!(owner.document()["total_bytes"], 20);
+    assert_eq!(owner.document()["execution_reserve_bytes"], 5);
+    assert_eq!(owner.limits().total(), 20);
+}
+
+#[test]
+fn the_document_is_bounded_and_groups_by_full_generation() {
+    let mut table = table();
+    let owner = attach(&mut table, 7);
+    assert_eq!(SLOTS, 8, "this control wants a larger table");
+    let _ = owner;
+    let bigger: &'static mut [u8] =
+        Box::leak(vec![0; table_bytes(300).unwrap()].into_boxed_slice());
+    let mut owner = Host::attach_with(
+        bigger,
+        1,
+        limits(1 << 30, 1 << 28),
+        NonZeroUsize::new(300).unwrap(),
+        |_| Liveness::Alive,
+    )
+    .unwrap();
+    for number in 1..=250u32 {
+        let started = i64::from(number % 3);
+        owner
+            .reserve(
+                Holder::Backend(backend(1000 + number / 2, started)),
+                Class::Retention,
+                sized(8),
+                number,
+            )
+            .unwrap();
+    }
+    let document = owner.document();
+    let holders = document["holders"].as_array().unwrap();
+    assert!(holders.len() <= 32, "bounded");
+    assert_eq!(document["holders_total"], 250, "one entry per generation");
+    assert!(
+        serde_json::to_string(&document).unwrap().len() < 8 * 1024,
+        "within the status limit"
+    );
+    // Same PID, another start time: another generation.
+    let pids: Vec<(u64, i64)> = holders
+        .iter()
+        .map(|h| {
+            (
+                h["pid"].as_u64().unwrap(),
+                h["started_at"].as_i64().unwrap(),
+            )
+        })
+        .collect();
+    assert!(pids
+        .iter()
+        .any(|(pid, _)| pids.iter().filter(|(p, _)| p == pid).count() >= 2));
+    drop(owner);
+}
+
+#[test]
+fn a_retry_of_another_shape_is_not_a_replay() {
+    let mut table = table();
+    let mut owner = attach(&mut table, 7);
+    let first = owner
+        .reserve(
+            Holder::Backend(backend(42, 100)),
+            Class::Retention,
+            sized(8 * MIB),
+            1,
+        )
+        .unwrap();
+    assert_eq!(
+        owner.reserve_at_epoch(
+            7,
+            Holder::Backend(backend(42, 100)),
+            Class::Retention,
+            sized(4 * MIB),
+            1
+        ),
+        Err(HostError::ReplayMismatch)
+    );
+    assert_eq!(
+        owner.reserve_at_epoch(
+            7,
+            Holder::Backend(backend(42, 100)),
+            Class::Execution,
+            sized(8 * MIB),
+            1
+        ),
+        Err(HostError::ReplayMismatch)
+    );
+    assert_eq!(
+        owner.reserve_at_epoch(
+            7,
+            Holder::Backend(backend(42, 100)),
+            Class::Retention,
+            sized(8 * MIB),
+            1
+        ),
+        Ok(first)
+    );
+}
+
+#[test]
+fn a_stale_epoch_cannot_take_the_drain_record() {
+    let mut table = table();
+    let mut owner = attach(&mut table, 7);
+    assert!(owner
+        .reserve_drain_at_epoch(6, Holder::Backend(backend(42, 100)), sized(8))
+        .is_err());
+    assert!(owner.drain_free());
+    assert!(owner
+        .reserve_drain_at_epoch(7, Holder::Backend(backend(42, 100)), sized(8))
+        .is_ok());
+}
+
+/// Grant and release at normal and near-full occupancy, over the owner's
+/// indexes: the rates are printed for the record, and a floor guards
+/// against a return to per-call scans of the table.
+#[test]
+fn grants_and_releases_stay_fast_at_near_full_occupancy() {
+    use std::time::Instant;
+    fn rate(host: &mut Host<'_>, holder: Holder, rounds: u32) -> f64 {
+        let started = Instant::now();
+        for key in 0..rounds {
+            let id = host
+                .reserve(holder, Class::Execution, sized(1), key + 1)
+                .unwrap();
+            host.release(holder, id).unwrap();
+        }
+        f64::from(rounds) / started.elapsed().as_secs_f64()
+    }
+    let slots = 1024;
+    let limits = limits(1 << 30, 1 << 28);
+    let bigger: &'static mut [u8] =
+        Box::leak(vec![0; table_bytes(slots).unwrap()].into_boxed_slice());
+    let mut host = Host::attach_with(bigger, 1, limits, NonZeroUsize::new(slots).unwrap(), |_| {
+        Liveness::Alive
+    })
+    .unwrap();
+    let holder = Holder::Backend(backend(42, 100));
+    let empty = rate(&mut host, holder, 20_000);
+    // All but the drain's record taken.
+    for key in 0..slots - 2 {
+        host.reserve(holder, Class::Retention, sized(8), 100_000 + key as u32)
+            .unwrap();
+    }
+    assert_eq!(host.records(), slots - 2);
+    assert!(host.drain_free(), "the drain's record stays free");
+    let full = rate(&mut host, holder, 20_000);
+    eprintln!("grants/releases per second: empty table {empty:.0}, near-full table {full:.0}");
+    assert!(empty > 10_000.0, "an empty table at {empty:.0} ops/s");
+    assert!(full > 10_000.0, "a near-full table at {full:.0} ops/s");
+    drop(host);
+}

@@ -3507,15 +3507,20 @@ pub extern "C" fn pg_datalake_core_memory_table_bytes(slots: u32) -> usize {
 /// # Safety
 /// `path` must be NULL or a valid NUL-terminated C string.
 #[no_mangle]
-pub unsafe extern "C" fn pg_datalake_instance_owner(path: *const c_char) {
+pub unsafe extern "C" fn pg_datalake_instance_owner(path: *const c_char, enabled: bool) {
     #[cfg(target_os = "linux")]
     {
         let path = (!path.is_null()).then(|| unsafe { borrow_string(path) });
-        std::panic::catch_unwind(|| crate::reuse::ranges::instance::set_owner(path.as_deref()))
-            .unwrap_or_else(|_| crate::reuse::ranges::instance::set_owner(None));
+        std::panic::catch_unwind(|| {
+            #[cfg(feature = "host-integration")]
+            crate::memory::front::set_enabled(enabled);
+            let _ = enabled;
+            crate::reuse::ranges::instance::set_owner(path.as_deref());
+        })
+        .unwrap_or_else(|_| crate::reuse::ranges::instance::set_owner(None));
     }
     #[cfg(not(target_os = "linux"))]
-    let _ = path;
+    let _ = (path, enabled);
 }
 
 /// Apply the tracked budget's limits as a live target: existing credit

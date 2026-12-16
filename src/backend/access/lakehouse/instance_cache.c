@@ -548,7 +548,8 @@ attach_client(const LakehouseOptions *opts, const ScanSession *leader)
 	{
 		char		budget_path[CACHE_PATH_SIZE];
 
-		pg_datalake_instance_owner(cache_address(budget_path, leader != NULL) ? budget_path : NULL);
+		pg_datalake_instance_owner(cache_address(budget_path, leader != NULL) ? budget_path : NULL,
+								   memory_budget);
 	}
 #endif
 	pg_datalake_instance_attach(address, MyDatabaseId, opts->mapping_role,

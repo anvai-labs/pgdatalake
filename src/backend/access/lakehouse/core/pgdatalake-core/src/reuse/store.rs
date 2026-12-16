@@ -140,14 +140,65 @@ impl EntryKey {
     }
 }
 
+/// A stored payload with the credit that funds it under the tracked
+/// budget (memory plan M1). Clones share the payload, as readers do; the
+/// credit goes back when the last of them is gone, never while a validated
+/// reader still holds the bytes.
+pub(crate) struct Funded {
+    data: Arc<[u8]>,
+    budget: Option<u64>,
+}
+
+impl std::fmt::Debug for Funded {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Funded")
+            .field("bytes", &self.data.len())
+            .field("funded", &self.budget.is_some())
+            .finish()
+    }
+}
+
+impl Funded {
+    fn new(data: Arc<[u8]>, budget: Option<u64>) -> Self {
+        Self { data, budget }
+    }
+
+    /// Holders of this payload, the store's own included.
+    fn holders(&self) -> usize {
+        Arc::strong_count(&self.data)
+    }
+}
+
+impl Clone for Funded {
+    fn clone(&self) -> Self {
+        Self::new(self.data.clone(), self.budget)
+    }
+}
+
+impl Drop for Funded {
+    fn drop(&mut self) {
+        if let Some(reservation) = self.budget {
+            // The last holder: the payload goes with it, and its credit back.
+            if Arc::strong_count(&self.data) == 1 {
+                crate::memory::front::release(reservation);
+            }
+        }
+    }
+}
+
+impl std::ops::Deref for Funded {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        &self.data
+    }
+}
+
 #[derive(Debug)]
 struct Entry {
-    bytes: Arc<[u8]>,
+    bytes: Funded,
     e_tag: Arc<str>,
     tick: u64,
-    /// The reservation that funded this entry under the tracked budget
-    /// (memory plan M1); released when the entry dies.
-    budget: Option<u64>,
 }
 
 /// How many objects a provider answered unqualified are remembered. Past it
@@ -170,8 +221,6 @@ struct Inner {
     evicted: u64,
     released: u64,
     rejected: u64,
-    /// Credit of entries that died, returned at the next release pass.
-    reservations: Vec<u64>,
 }
 
 /// What the store holds for an object.
@@ -183,8 +232,9 @@ pub(crate) enum Held {
     /// The provider showed it unqualified for the one-byte probe. A plain
     /// fetch, and never a fill.
     Unqualified,
-    /// The bytes, and the strong `ETag` they were served with.
-    Stored { bytes: Arc<[u8]>, e_tag: Arc<str> },
+    /// The bytes, and the strong `ETag` they were served with. The credit
+    /// that funds them goes back when the last holder lets go.
+    Stored { bytes: Funded, e_tag: Arc<str> },
 }
 
 /// A bounded per-backend store of metadata objects, evicting the entry used
@@ -223,8 +273,6 @@ impl Store {
                 break;
             }
         }
-        drop(inner);
-        self.release_reservations();
     }
 
     /// What the store holds for `key` under `authority`. Looking at a stored
@@ -242,7 +290,7 @@ impl Store {
                 entry.tick = tick;
                 served = Some(entry.bytes.len() as u64);
                 Held::Stored {
-                    bytes: Arc::clone(&entry.bytes),
+                    bytes: entry.bytes.clone(),
                     e_tag: Arc::clone(&entry.e_tag),
                 }
             }
@@ -287,7 +335,9 @@ impl Store {
         if let Some(old) = inner.map.remove(&entry_key) {
             inner.used -= old.bytes.len() as u64;
             inner.released += old.bytes.len() as u64;
-            inner.reservations.extend(old.budget);
+            // The old payload's credit stays with it until its last reader
+            // lets go.
+            drop(old);
         }
         // A refusal keeps the fresh object out of the store; the stale
         // entry is gone either way.
@@ -295,8 +345,6 @@ impl Store {
             Credit::Granted(reservation) => Some(reservation),
             Credit::Refused => {
                 inner.rejected += cost;
-                drop(inner);
-                self.release_reservations();
                 return;
             }
             Credit::Unbudgeted => None,
@@ -310,41 +358,26 @@ impl Store {
         inner.map.insert(
             entry_key,
             Entry {
-                bytes,
+                bytes: Funded::new(bytes, budget),
                 e_tag,
                 tick,
-                budget,
             },
         );
         inner.used += cost;
-        drop(inner);
-        self.release_reservations();
-    }
-
-    /// Return the credit of every entry that died since the last call.
-    fn release_reservations(&self) {
-        let reservations = std::mem::take(&mut self.lock().reservations);
-        for reservation in reservations {
-            crate::memory::front::release(reservation);
-        }
     }
 
     /// Drop what is held for `key`, if anything. Returns whether there was
     /// an entry.
     pub(crate) fn discard(&self, authority: &Authority, key: &str) -> bool {
         let mut inner = self.lock();
-        let discarded = match inner.map.remove(&EntryKey::new(authority, key)) {
+        match inner.map.remove(&EntryKey::new(authority, key)) {
             Some(entry) => {
                 inner.used -= entry.bytes.len() as u64;
                 inner.released += entry.bytes.len() as u64;
-                inner.reservations.extend(entry.budget);
                 true
             }
             None => false,
-        };
-        drop(inner);
-        self.release_reservations();
-        discarded
+        }
     }
 
     /// Tracked memory of the store (memory plan M0). `served` counts candidate
@@ -360,10 +393,7 @@ impl Store {
         let held = inner
             .map
             .values()
-            .map(|entry| {
-                (Arc::strong_count(&entry.bytes).saturating_sub(1)) as u64
-                    * entry.bytes.len() as u64
-            })
+            .map(|entry| entry.bytes.holders().saturating_sub(1) as u64 * entry.bytes.len() as u64)
             .sum();
         crate::memory::MemoryStats {
             charged: inner.used,
@@ -409,10 +439,7 @@ impl Store {
             let bytes = entry.bytes.len() as u64;
             inner.used -= bytes;
             inner.released += bytes;
-            inner.reservations.extend(entry.budget);
         }
-        drop(inner);
-        self.release_reservations();
     }
 
     /// (entries, payload bytes held).
@@ -442,7 +469,6 @@ fn evict_longest_unused(inner: &mut Inner) -> bool {
         Some(entry) => {
             inner.used -= entry.bytes.len() as u64;
             inner.evicted += entry.bytes.len() as u64;
-            inner.reservations.extend(entry.budget);
             true
         }
         None => false,

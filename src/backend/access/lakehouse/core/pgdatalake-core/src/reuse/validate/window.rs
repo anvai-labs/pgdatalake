@@ -26,7 +26,7 @@ pub(crate) fn enabled() -> bool {
 
 struct Candidate {
     key: String,
-    bytes: Arc<[u8]>,
+    bytes: store::Funded,
     tag: Arc<str>,
 }
 
@@ -35,7 +35,7 @@ struct Checked {
     scope: Arc<str>,
     // None means the old generation was discarded. Only refetch when
     // this entry is reached, after decoding every preceding manifest.
-    result: Result<Option<Arc<[u8]>>, StorageError>,
+    result: Result<Option<store::Funded>, StorageError>,
 }
 
 pub(crate) struct Window<'a> {

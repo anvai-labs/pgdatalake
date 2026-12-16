@@ -24,6 +24,8 @@ thread_local! {
 /// Record the owner's address for the budget, or forget it.
 pub(crate) fn set_owner(path: Option<&str>) {
     OWNER.with_borrow_mut(|owner| *owner = path.filter(|p| !p.is_empty()).map(Into::into));
+    #[cfg(feature = "host-integration")]
+    crate::memory::front::set_enabled(true);
 }
 
 /// A client for the budget: the owner this backend last knew.
@@ -105,6 +107,39 @@ pub(crate) enum Budget {
     Off,
     /// The owner is reconciling an earlier book; ask again.
     Recovering,
+    /// The owner cannot read its table and admits nothing.
+    Fenced,
+}
+
+/// What the owner said about a release receipt.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum ReleaseOutcome {
+    /// It was booked and is now free.
+    Released,
+    /// Nothing was booked under that identifier: a completed replay.
+    AlreadyReleased,
+    /// The receipt names a reservation of another holder. It can never
+    /// succeed; the owner's word is final.
+    WrongHolder,
+    /// A stale epoch or a fenced table: the receipt stays pending and is
+    /// sent again under the current epoch.
+    Retry,
+}
+
+/// The ledger's reply codes, shared by the two sides.
+mod reply {
+    pub const GRANTED: u8 = 1;
+    pub const REFUSED: u8 = 2;
+    pub const RETRY: u8 = 3;
+    pub const MISMATCH: u8 = 4;
+    pub const RELEASED: u8 = 1;
+    pub const ALREADY_RELEASED: u8 = 2;
+    pub const RELEASE_RETRY: u8 = 3;
+    pub const WRONG_HOLDER: u8 = 4;
+    pub const ON: u8 = 1;
+    pub const RECOVERING: u8 = 2;
+    pub const OFF: u8 = 3;
+    pub const FENCED: u8 = 4;
 }
 
 /// A funded request: the key a retry repeats and the identifier a release
@@ -271,23 +306,20 @@ impl Client {
             &Request::ledger(Operation::Register, 0, 0, GrantClass::Execution),
             &[],
         )?;
-        match reply.as_slice() {
-            // Grants flow, under this epoch.
-            [1, epoch @ ..] => {
-                let epoch = u64::from_be_bytes(*epoch.first_chunk::<8>()?);
-                EPOCH.with(|known| known.set(epoch));
-                Some(Budget::On)
-            }
-            // No budget configured.
-            [0] => Some(Budget::Off),
-            // A book still being reconciled, under the epoch it happens in.
-            [2, epoch @ ..] => {
-                let epoch = u64::from_be_bytes(*epoch.first_chunk::<8>()?);
-                EPOCH.with(|known| known.set(epoch));
-                Some(Budget::Recovering)
-            }
-            _ => None,
+        let (code, epoch) = match reply.as_slice() {
+            [code, epoch @ ..] => (*code, u64::from_be_bytes(*epoch.first_chunk::<8>()?)),
+            _ => return None,
+        };
+        if epoch != 0 {
+            EPOCH.with(|known| known.set(epoch));
         }
+        Some(match code {
+            reply::ON => Budget::On,
+            reply::RECOVERING => Budget::Recovering,
+            reply::OFF => Budget::Off,
+            reply::FENCED => Budget::Fenced,
+            _ => return None,
+        })
     }
 
     /// Fund `bytes` under a fresh key.
@@ -296,51 +328,57 @@ impl Client {
         self.reserve_with_key(class, bytes, key)
     }
 
-    /// Fund `bytes` under `key`: a retry after a lost reply returns the
-    /// grant the key already named, and books nothing twice.
+    /// Fund `bytes` under `key`. The key survives every ambiguous answer —
+    /// a lost reply, a stale epoch, a fenced table — so a retry repeats
+    /// the request instead of booking a second grant; the owner answers a
+    /// replay with the first reservation. `None`: refused, or no owner
+    /// could be reached in the end.
     pub(super) fn reserve_with_key(
         &self,
         class: GrantClass,
         bytes: u64,
         key: u32,
     ) -> Option<Grant> {
-        let Request {
-            op,
-            id,
-            length,
-            tag,
-            start,
-            epoch,
-            key,
-            reservation,
-            class,
-            ..
-        } = Request::ledger(Operation::Reserve, key, 0, class);
         let request = Request {
             size: bytes,
-            op,
-            id,
-            length,
-            tag,
-            start,
-            epoch,
-            key,
-            reservation,
-            class,
+            ..Request::ledger(Operation::Reserve, key, 0, class)
         };
-        let reply = self.exchange(&request, &[])?;
-        let id = u64::from_be_bytes(*reply.first_chunk::<8>()?);
-        Some(Grant { key, id })
+        for attempt in 0..3 {
+            let answer = self.exchange(&request, &[]);
+            let code = answer.as_deref().and_then(<[u8]>::first).copied();
+            match code {
+                Some(reply::GRANTED) => {
+                    let id = u64::from_be_bytes(answer?.get(1..9)?.try_into().ok()?);
+                    return Some(Grant { key, id });
+                }
+                // Completed refusals end the request; so does the last
+                // retryable answer. Otherwise the owner may have committed
+                // the grant under this key: present again, under the
+                // current epoch, and repeat it.
+                Some(reply::REFUSED | reply::MISMATCH) => return None,
+                Some(reply::RETRY) | None if attempt == 2 => return None,
+                _ => {}
+            }
+            if matches!(self.register(), Some(Budget::Off | Budget::Fenced)) {
+                return None;
+            }
+        }
+        None
     }
 
-    /// Acknowledge that the reservation's allocations are free. `Some(bool)`:
-    /// whether it was booked; a replayed receipt is `Some(false)`.
-    pub(crate) fn release(&self, id: u64) -> Option<bool> {
+    /// Acknowledge that the reservation's allocations are free. `None`: no
+    /// owner answered; the receipt stays pending, like `Retry`.
+    pub(crate) fn release(&self, id: u64) -> Option<ReleaseOutcome> {
         let reply = self.exchange(
             &Request::ledger(Operation::Release, 0, id, GrantClass::Execution),
             &[],
         )?;
-        Some(*reply.first()? == 1)
+        Some(match *reply.first()? {
+            reply::RELEASED => ReleaseOutcome::Released,
+            reply::ALREADY_RELEASED => ReleaseOutcome::AlreadyReleased,
+            reply::WRONG_HOLDER => ReleaseOutcome::WrongHolder,
+            _ => ReleaseOutcome::Retry,
+        })
     }
 
     #[cfg(test)]
@@ -349,7 +387,13 @@ impl Client {
     }
 
     fn exchange(&self, request: &Request, body: &[u8]) -> Option<Vec<u8>> {
-        if !self.available() || !PERMITTED.get() || request.size > MAX_BODY {
+        // The ledger is not the reuse policy: settlement must flow even
+        // where reuse is not permitted.
+        let ledger = matches!(
+            request.op,
+            Operation::Reserve | Operation::Release | Operation::Register
+        );
+        if !self.available() || (!ledger && !PERMITTED.get()) || request.size > MAX_BODY {
             return None;
         }
         #[cfg(target_os = "linux")]
@@ -367,9 +411,11 @@ impl Client {
 #[cfg(target_os = "linux")]
 pub(crate) mod local {
     use super::super::{cold, locked, segments, spill};
-    use super::{GrantClass, Operation, ReaderCache, Request, MAX_BODY, STATUS_MAX};
-    use crate::memory::admission::{BackendGeneration, Class, Holder, Limits, ReservationId};
-    use crate::memory::host::{self, Host, Liveness};
+    use super::{reply, GrantClass, Id, Operation, ReaderCache, Request, MAX_BODY, STATUS_MAX};
+    use crate::memory::admission::{
+        AdmissionError, BackendGeneration, Class, Holder, Limits, ReservationId,
+    };
+    use crate::memory::host::{self, Host, HostError, Liveness};
     use std::cell::RefCell;
     use std::io::{self, Read, Write};
     use std::num::NonZeroU32;
@@ -416,9 +462,8 @@ pub(crate) mod local {
             Operation::Lookup => request.size,
             Operation::LookupTier => request.size + 1,
             Operation::Status => STATUS_MAX,
-            Operation::Reserve => 8,
+            Operation::Reserve | Operation::Register => 9,
             Operation::Release => 1,
-            Operation::Register => 9,
         };
         if u64::from(size) > limit {
             return Err(io::ErrorKind::InvalidData.into());
@@ -432,7 +477,7 @@ pub(crate) mod local {
     enum Memory {
         Off,
         Fenced(String),
-        On(Host<'static>),
+        On(Box<Host<'static>>),
     }
 
     struct Owner {
@@ -465,53 +510,115 @@ pub(crate) mod local {
         })
     }
 
-    /// The memory operations. An empty reply is a refusal or an absence;
-    /// the client never infers credit from it.
-    fn ledger(stream: &UnixStream, memory: &mut Memory, request: &Request) -> io::Result<Vec<u8>> {
-        let Memory::On(host) = memory else {
-            // No budget to grant from: said plainly, so a client does not wait.
-            return Ok(vec![0]);
-        };
+    /// The memory operations. Every answer is explicit: a completed grant,
+    /// a completed refusal, a retry the client must repeat under the current
+    /// epoch, or a receipt that can never succeed. An absent owner is the
+    /// only silence, and the client treats it as a retry.
+    fn ledger(stream: &UnixStream, owner: &mut Owner, request: &Request) -> io::Result<Vec<u8>> {
         let Some(backend) = peer_generation(stream) else {
-            return Ok(Vec::new());
-        };
-        // Zero is a client's first contact; otherwise the epoch it remembers.
-        let epoch = if request.epoch == 0 {
-            host.epoch()
-        } else {
-            request.epoch
+            // A client this owner cannot name is refused nothing and granted
+            // nothing; it will present itself again.
+            return Ok(match request.op {
+                Operation::Register => vec![reply::OFF],
+                Operation::Release => vec![reply::RELEASE_RETRY],
+                Operation::Reserve => vec![reply::RETRY],
+                _ => Vec::new(),
+            });
         };
         let holder = crate::memory::admission::Holder::Backend(backend);
         Ok(match request.op {
             Operation::Reserve => {
+                let Memory::On(host) = &mut owner.memory else {
+                    return Ok(vec![reply::REFUSED]);
+                };
+                let epoch = if request.epoch == 0 {
+                    host.epoch()
+                } else {
+                    request.epoch
+                };
                 let Some(class) = GrantClass::from_wire(request.class) else {
-                    return Ok(Vec::new());
+                    return Ok(vec![reply::MISMATCH]);
                 };
                 let Some(bytes) = std::num::NonZeroU64::new(request.size) else {
-                    return Ok(Vec::new());
+                    return Ok(vec![reply::MISMATCH]);
                 };
-                let granted = match class {
-                    GrantClass::Drain => host.reserve_drain(holder, bytes),
+                let attempt = |host: &mut Host<'_>, retried: bool| match class {
+                    GrantClass::Drain => host.reserve_drain_at_epoch(epoch, holder, bytes),
+                    GrantClass::Retention | GrantClass::Execution if retried => {
+                        host.reserve_retried(epoch, holder, class.class(), bytes, request.key)
+                    }
                     GrantClass::Retention | GrantClass::Execution => {
                         host.reserve_at_epoch(epoch, holder, class.class(), bytes, request.key)
                     }
                 };
-                match granted {
-                    Ok(id) => id.get().to_be_bytes().to_vec(),
-                    Err(_) => Vec::new(),
+                let mut outcome = attempt(host, false);
+                // A retention refusal for bytes the owner itself holds as
+                // optional resident data reclaims that data first: the
+                // oldest files go back until the request fits, once.
+                let over_budget = matches!(
+                    outcome,
+                    Err(HostError::Ledger(AdmissionError::BudgetExceeded))
+                );
+                if over_budget && class == GrantClass::Retention {
+                    let dead = owner.cache.reclaim(bytes.get());
+                    owner.settle_dead(dead);
+                    let Memory::On(host) = &mut owner.memory else {
+                        return Ok(vec![reply::REFUSED]);
+                    };
+                    outcome = attempt(host, true);
+                }
+                match outcome {
+                    Ok(id) => {
+                        let mut reply = vec![reply::GRANTED];
+                        reply.extend_from_slice(&id.get().to_be_bytes());
+                        reply
+                    }
+                    Err(
+                        HostError::Ledger(AdmissionError::StaleEpoch | AdmissionError::Recovering)
+                        | HostError::Fenced(_)
+                        | HostError::Interrupted,
+                    ) => vec![reply::RETRY],
+                    Err(HostError::ReplayMismatch) => vec![reply::MISMATCH],
+                    Err(_) => vec![reply::REFUSED],
                 }
             }
             Operation::Release => {
-                let released = host
-                    .release_at_epoch(epoch, holder, ReservationId::from(request.reservation))
-                    .unwrap_or(false);
-                vec![u8::from(released)]
+                let Memory::On(host) = &mut owner.memory else {
+                    return Ok(vec![reply::RELEASE_RETRY]);
+                };
+                let epoch = if request.epoch == 0 {
+                    host.epoch()
+                } else {
+                    request.epoch
+                };
+                match host.release_at_epoch(epoch, holder, ReservationId::from(request.reservation))
+                {
+                    Ok(true) => vec![reply::RELEASED],
+                    Ok(false) => vec![reply::ALREADY_RELEASED],
+                    Err(HostError::Ledger(AdmissionError::WrongHolder)) => {
+                        vec![reply::WRONG_HOLDER]
+                    }
+                    Err(_) => vec![reply::RELEASE_RETRY],
+                }
             }
             Operation::Register => {
-                host.registered(backend);
-                let answer = if host.recovering() { 2 } else { 1 };
+                if let Memory::On(host) = &mut owner.memory {
+                    host.registered(backend);
+                }
+                let (answer, epoch) = match &owner.memory {
+                    Memory::On(host) => (
+                        if host.recovering() {
+                            reply::RECOVERING
+                        } else {
+                            reply::ON
+                        },
+                        host.epoch(),
+                    ),
+                    Memory::Off => (reply::OFF, 0),
+                    Memory::Fenced(_) => (reply::FENCED, 0),
+                };
                 let mut reply = vec![answer];
-                reply.extend_from_slice(&host.epoch().to_be_bytes());
+                reply.extend_from_slice(&epoch.to_be_bytes());
                 reply
             }
             _ => Vec::new(),
@@ -555,11 +662,13 @@ pub(crate) mod local {
                 .cache
                 .candidate(id)
                 .map(|(n, tag)| [n.to_be_bytes().as_slice(), tag.as_bytes()].concat()),
-            Operation::Lookup => owner.cache.lookup(id, *length, tag, *start, *size),
-            Operation::LookupTier => {
-                // The copy the owner hands out is its own allocation: funded
-                // before it is made, released once written. Unfunded, the
-                // client reads the provider itself.
+            // Both lookup shapes share one charged path: the copy the owner
+            // hands out is its own allocation, funded before it is made and
+            // released once written; unfunded, the client reads the
+            // provider itself. A cold hit's promotion is the owner's own
+            // retention, funded for its exact charge, or skipped.
+            Operation::Lookup | Operation::LookupTier => {
+                let tiered = matches!(op, Operation::LookupTier);
                 let copy = owner.fund(Class::Execution, *size);
                 let found = if matches!(copy, Funding::Refused) {
                     None
@@ -572,42 +681,51 @@ pub(crate) mod local {
                         None
                     }
                     Some((tier, data)) => {
-                        let written = stream
-                            .write_all(&((data.len() as u32) + 1).to_be_bytes())
-                            .and_then(|()| stream.write_all(&data))
-                            .and_then(|()| {
-                                stream.write_all(&[match tier {
-                                    super::Tier::Memory => 1,
-                                    super::Tier::Disk => 2,
-                                }])
+                        if tier == super::Tier::Disk {
+                            owner.promote(*id, *length, tag, *start, &data);
+                        }
+                        // The tiered shape keeps its tier byte last, as it
+                        // always has.
+                        let mut reply = Vec::with_capacity(data.len() + 1);
+                        reply.extend_from_slice(&data);
+                        if tiered {
+                            reply.push(match tier {
+                                super::Tier::Memory => 1,
+                                super::Tier::Disk => 2,
                             });
+                        }
                         drop(data);
                         owner.settle(copy);
-                        return written;
+                        Some(reply)
                     }
                 }
             }
             Operation::Publish => {
-                // Credit before the allocation: the body in transit is
-                // execution, the entry it may become is retention, carried
-                // by its file until the file dies. A publish that cannot be
-                // funded is dropped: retention is optional.
+                // Credit before the allocation, for exactly what it adds:
+                // the body in transit is execution, the extents it may
+                // retain are retention, carried by its file until the file
+                // dies. A publish that cannot be funded is dropped:
+                // retention is optional.
                 let body = owner.fund(Class::Execution, *size);
-                let retained = owner.fund(Class::Retention, 2 * super::super::OVERHEAD + *size);
-                if matches!(body, Funding::Refused) || matches!(retained, Funding::Refused) {
-                    // An empty reply, as a dropped publish always gives.
-                    owner.settle(body);
-                    owner.settle(retained);
-                    stream.write_all(&0u32.to_be_bytes())?;
-                    return Ok(());
-                }
                 let mut bytes = vec![0; *size as usize];
                 let read = stream.read_exact(&mut bytes);
                 if let Err(error) = read {
                     drop(bytes);
                     owner.settle(body);
-                    owner.settle(retained);
                     return Err(error);
+                }
+                let charge = owner
+                    .cache
+                    .plan(*id, *length, &tag.as_str().into(), *start, &bytes);
+                let retained = match charge {
+                    None => Funding::Unbudgeted,
+                    Some(charge) => owner.fund(Class::Retention, charge),
+                };
+                if matches!(retained, Funding::Refused) {
+                    drop(bytes);
+                    owner.settle(body);
+                    stream.write_all(&0u32.to_be_bytes())?;
+                    return Ok(());
                 }
                 let reservation = match retained {
                     Funding::Granted(id) => Some(id.get()),
@@ -628,7 +746,7 @@ pub(crate) mod local {
             }
             Operation::Status => Some(owner.status_json().into_bytes()),
             Operation::Reserve | Operation::Release | Operation::Register => {
-                Some(ledger(&stream, &mut owner.memory, &request)?)
+                Some(ledger(&stream, owner, &request)?)
             }
         }
         .unwrap_or_default();
@@ -660,6 +778,29 @@ pub(crate) mod local {
             if let (Funding::Granted(id), Memory::On(host)) = (funding, &mut self.memory) {
                 let _ = host.release(Holder::Owner, id);
             }
+        }
+
+        /// Promote a verified cold range into the resident tier as the
+        /// owner's own retention, funded for its exact charge; unfunded,
+        /// the cold bytes are served without a resident copy. Entries the
+        /// fill evicts have their credit returned.
+        fn promote(&mut self, id: Id, len: u64, tag: &str, start: u64, data: &[u8]) {
+            let tag: Arc<str> = Arc::from(tag);
+            let Some(charge) = self.cache.plan(id, len, &tag, start, data) else {
+                return;
+            };
+            let retained = self.fund(Class::Retention, charge);
+            if matches!(retained, Funding::Refused) {
+                return;
+            }
+            let reservation = match retained {
+                Funding::Granted(id) => Some(id.get()),
+                _ => None,
+            };
+            let dead = self
+                .cache
+                .publish_funded(id, len, &tag, start, data, reservation);
+            self.settle_dead(dead);
         }
 
         /// Entries the cache dropped: their credit goes back.
@@ -722,7 +863,7 @@ pub(crate) mod local {
                     .and_then(std::num::NonZeroUsize::new)
                     .ok_or(io::ErrorKind::InvalidInput)?;
                 match Host::attach(bytes, epoch, limits, slots) {
-                    Ok(host) => Memory::On(host),
+                    Ok(host) => Memory::On(Box::new(host)),
                     Err(refused) => Memory::Fenced(format!("{refused:?}")),
                 }
             }
@@ -769,18 +910,24 @@ pub(crate) mod local {
         warning
     }
 
-    /// Apply new limits as a live target. A no-op without a budget.
+    /// Apply new limits as a live target, then reclaim the owner's own
+    /// resident data down to the retention limit: credit already booked
+    /// stays booked until the data is gone. A no-op without a budget.
     pub(crate) fn set_limits(limits: Limits) {
         SERVER.with_borrow_mut(|owner| {
-            if let Some((
-                _,
-                Owner {
-                    memory: Memory::On(host),
-                    ..
-                },
-            )) = owner.as_mut()
-            {
-                let _ = host.set_limits(limits);
+            let Some((_, owner)) = owner.as_mut() else {
+                return;
+            };
+            let Memory::On(host) = &mut owner.memory else {
+                return;
+            };
+            if host.set_limits(limits).is_err() {
+                return;
+            }
+            let overdue = host.debt().retention;
+            if overdue > 0 {
+                let dead = owner.cache.reclaim(overdue);
+                owner.settle_dead(dead);
             }
         });
     }

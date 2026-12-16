@@ -411,7 +411,10 @@ fn the_range_index_counts_hits_refusals_and_clears() {
     super::set_capacity(4096);
     let mut held = 0;
     super::with_test_pool(|index| {
-        index.insert([3; 32], 8192, &tag, 12, &[9; 1800], None);
+        assert_eq!(
+            index.insert([3; 32], 8192, &tag, 12, &[9; 1800], None),
+            Insert::Retained
+        );
         held = index.used;
     });
     assert!(held > 3000);
@@ -424,7 +427,12 @@ fn the_range_index_counts_hits_refusals_and_clears() {
     assert_eq!(shrunk.evicted, before.evicted);
 
     super::set_capacity(4096);
-    super::with_test_pool(|index| index.insert([3; 32], 8192, &tag, 12, &[9; 1800], None));
+    super::with_test_pool(|index| {
+        assert_eq!(
+            index.insert([3; 32], 8192, &tag, 12, &[9; 1800], None),
+            Insert::Retained
+        );
+    });
     super::set_capacity(0);
     let after = super::private_memory_stats();
     assert_eq!((after.released - shrunk.released, after.charged), (held, 0));

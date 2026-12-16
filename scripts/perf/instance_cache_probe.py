@@ -449,9 +449,13 @@ def budget_control(cur, traffic, size, files, denied, objects, route, preconditi
     cur.execute("BEGIN")
     cur.execute("DECLARE held CURSOR FOR " + QUERY + "events")
     cur.execute("FETCH 1 FROM held")
-    document = wait_for(lambda d: d["records"] > 0, "an open handle retained nothing under the budget")
-    assert document["holders"][0]["pid"] == sql_one(cur, "SELECT pg_backend_pid()"), document
-    funded = document["retention_bytes"] + document["execution_bytes"]
+    me = sql_one(cur, "SELECT pg_backend_pid()")
+    document = wait_for(
+        lambda d: any(h["pid"] == me and h["bytes"] > 0 for h in d["holders"]),
+        "an open handle retained nothing under the budget")
+    funded = next(h["bytes"] for h in document["holders"] if h["pid"] == me)
+    owners = [h for h in document["holders"] if h["holder"] == "owner"]
+    assert all(h["pid"] is None for h in owners), document
     me = sql_one(cur, "SELECT pg_backend_pid()")
     cur.execute("CLOSE held")
     cur.execute("ROLLBACK")
@@ -460,7 +464,6 @@ def budget_control(cur, traffic, size, files, denied, objects, route, preconditi
     wait_for(lambda d: not any(h["pid"] == me for h in d["holders"]),
              "the handle's end never returned this backend's credit")
     assert sql_one(cur, "SELECT (lakehouse.cache_memory_stats()->'block_cache'->>'charged')::bigint") == 0
-    owners = [h for h in memory()["holders"] if h["holder"] == "owner"]
     print(json.dumps(dict(step="budget_handle", funded=funded,
                           owner_reservations=sum(h["reservations"] for h in owners))), flush=True)
 
@@ -571,7 +574,9 @@ def budget_control(cur, traffic, size, files, denied, objects, route, preconditi
     cur.execute("SELECT pg_reload_conf()")
     assert cur.fetchone() == (True,)
     document = wait_for(lambda d: d["total_bytes"] == 0, "the zero cap never reached the owner")
-    assert document["debt_bytes"] == document["retention_bytes"] + document["execution_bytes"] > 0, document
+    # The owner reclaims its own resident data down to the new limit
+    # rather than carrying debt: nothing is booked under a zero cap.
+    assert document["debt_bytes"] == 0 and document["records"] == 0, document
     cur.execute("BEGIN")
     cur.execute("DECLARE none CURSOR FOR " + QUERY + "events")
     cur.execute("FETCH 1 FROM none")
@@ -583,7 +588,7 @@ def budget_control(cur, traffic, size, files, denied, objects, route, preconditi
     cur.execute("ALTER SYSTEM RESET lakehouse.memory_total")
     cur.execute("SELECT pg_reload_conf()")
     assert cur.fetchone() == (True,)
-    wait_for(lambda d: d["total_bytes"] == total and d["debt_bytes"] == 0, "the cap never returned")
+    wait_for(lambda d: d["total_bytes"] == total, "the cap never returned")
     print(json.dumps(dict(step="budget_zero_cap", refused=memory()["refused"])), flush=True)
 
 

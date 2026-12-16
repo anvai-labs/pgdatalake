@@ -1,22 +1,36 @@
 //! A backend's front-end of the tracked budget (memory plan M1): credit
 //! taken from the owner before a cache allocates, and returned as the
-//! cache's entries die. Exact requests first; a preferred chunk size that
-//! fails falls back to a smaller one; the sizes themselves are a choice the
-//! measurements make (M2).
+//! cache's entries die. A request asks for exactly what the allocation
+//! needs, in its own class: a grant always covers the whole entry, and
+//! retention never draws on execution credit.
 //!
-//! With no owner, or no budget configured, `acquire` answers `None` and a
-//! cache keeps its own cap, as before the budget existed. A refusal is also
-//! `None`: optional retention is the first thing pressure gives up. A
-//! release that no owner acknowledged stays pending and is sent again, to
-//! the current owner, until one acknowledges it.
+//! Whether the budget is enabled is the server's word, carried apart from
+//! the owner's address. Enabled, nothing is retained without a grant: a
+//! lost owner, a book still being reconciled, a fenced table or a refusal
+//! all decline that optional retention, and the backend never falls back
+//! to its own cap. Not enabled, the caches keep their caps, as before the
+//! budget existed. A release that no owner acknowledged, or that the owner
+//! could not yet apply, stays pending and is sent again, to the current
+//! owner, until one completes it.
 
 #[cfg(feature = "host-integration")]
-use crate::reuse::ranges::instance::{owner_client, Budget, Client, GrantClass};
+use crate::reuse::ranges::instance::{owner_client, Budget, Client, GrantClass, ReleaseOutcome};
 
 #[cfg(feature = "host-integration")]
 thread_local! {
     static PENDING: std::cell::RefCell<Vec<u64>> = const { std::cell::RefCell::new(Vec::new()) };
     static STATE: std::cell::Cell<State> = const { std::cell::Cell::new(State::Unknown) };
+    /// The server's word that the budget is on, kept apart from the owner's
+    /// address: an enabled budget with no owner declines retention, it does
+    /// not fall back to the backend's own cap.
+    static ENABLED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Record whether this server runs the tracked budget.
+#[cfg(feature = "host-integration")]
+pub(crate) fn set_enabled(enabled: bool) {
+    ENABLED.with(|known| known.set(enabled));
+    STATE.with(|known| known.set(State::Unknown));
 }
 
 #[cfg(feature = "host-integration")]
@@ -26,6 +40,8 @@ enum State {
     Unknown,
     /// The owner has no budget: nothing is granted.
     Off,
+    /// The owner cannot read its table: nothing is granted until it can.
+    Fenced,
     On,
 }
 
@@ -38,14 +54,15 @@ fn client() -> Option<Client> {
     owner_client()
 }
 
-/// Ask the owner whether it grants. No owner is `Off`; an owner still
-/// reconciling its book stays unknown, to be asked again.
+/// Ask the owner whether it grants; an owner still reconciling its book
+/// stays unknown, to be asked again.
 #[cfg(feature = "host-integration")]
 fn register(client: &Client) -> State {
     match client.register() {
         Some(Budget::On) => State::On,
-        Some(Budget::Off) | None => State::Off,
-        Some(Budget::Recovering) => State::Unknown,
+        Some(Budget::Off) => State::Off,
+        Some(Budget::Fenced) => State::Fenced,
+        Some(Budget::Recovering) | None => State::Unknown,
     }
 }
 
@@ -53,54 +70,54 @@ fn register(client: &Client) -> State {
 #[derive(Debug, Eq, PartialEq)]
 #[cfg_attr(not(feature = "host-integration"), allow(dead_code))]
 pub(crate) enum Credit {
-    /// No budget is configured: the cache keeps its own cap, as before.
+    /// No budget is enabled: the cache keeps its own cap, as before.
     Unbudgeted,
-    /// The owner funds nothing for it: optional retention is skipped.
+    /// The budget is enabled and funds nothing for it: optional retention
+    /// is skipped.
     Refused,
-    /// The reservation that funds the allocation, to be released when it dies.
+    /// The reservation that funds the whole allocation, released when it dies.
     Granted(u64),
 }
 
-/// Credit for `bytes` of retention. The whole amount is asked for first,
-/// then half, down to one byte.
+/// Credit for `bytes` of retention, exactly: the whole amount in the
+/// retention class, or nothing.
 #[must_use = "a granted reservation must be released when its entries die"]
 #[cfg(feature = "host-integration")]
 pub(crate) fn acquire(bytes: u64) -> Credit {
-    let Some(client) = client() else {
+    if !ENABLED.with(std::cell::Cell::get) {
         return Credit::Unbudgeted;
-    };
+    }
     let mut state = STATE.with(std::cell::Cell::get);
     if state == State::Unknown {
+        let Some(client) = client() else {
+            // Enabled with no owner to ask: nothing is retained until one
+            // answers, never the backend's own cap.
+            return Credit::Refused;
+        };
         state = register(&client);
         STATE.with(|known| known.set(state));
     }
-    if state != State::On {
-        return Credit::Unbudgeted;
-    }
+    let State::On = state else {
+        return match state {
+            State::Off => Credit::Unbudgeted,
+            State::Unknown | State::Fenced => Credit::Refused,
+            State::On => unreachable!(),
+        };
+    };
+    let Some(client) = client() else {
+        STATE.with(|known| known.set(State::Unknown));
+        return Credit::Refused;
+    };
     flush(&client);
-    let mut ask = bytes;
-    loop {
-        let granted = client
-            .reserve(GrantClass::Retention, ask)
-            .or_else(|| client.reserve(GrantClass::Execution, ask));
-        if let Some(grant) = granted {
-            return Credit::Granted(grant.id);
-        }
-        // A refusal may be the owner's absence as much as its book. Ask
-        // again before treating it as either; an owner still reconciling
-        // grants nothing now and may grant later.
-        match register(&client) {
-            State::On => {}
-            state => {
-                STATE.with(|known| known.set(state));
-                return Credit::Unbudgeted;
-            }
-        }
-        if ask <= bytes / 2 || ask == 1 {
-            return Credit::Refused;
-        }
-        ask = (ask / 2).max(1);
+    let granted = client
+        .reserve(GrantClass::Retention, bytes)
+        .map_or(Credit::Refused, |grant| Credit::Granted(grant.id));
+    if granted == Credit::Refused {
+        // A refusal may be the owner's loss as much as its book: the next
+        // request asks again before treating it as either.
+        STATE.with(|known| known.set(State::Unknown));
     }
+    granted
 }
 
 /// Without the host integration there is no owner and no budget.
@@ -125,8 +142,10 @@ pub(crate) fn release(reservation: u64) {
     let _ = reservation;
 }
 
-/// Send every pending release to the current owner. A release no owner
-/// acknowledges stays pending.
+/// Send every pending release to the current owner. A receipt the owner
+/// has not completed — none answered, a stale epoch, a fenced table —
+/// stays pending; a completed one, released or replayed, is done; one the
+/// owner declares another holder's is dropped, since it can never succeed.
 pub(crate) fn flush_all() {
     #[cfg(feature = "host-integration")]
     if let Some(client) = client() {
@@ -137,14 +156,16 @@ pub(crate) fn flush_all() {
 #[cfg(feature = "host-integration")]
 fn flush(client: &Client) {
     let mut pending: Vec<u64> = PENDING.with_borrow_mut(std::mem::take);
-    let mut sent = 0;
-    for &reservation in &pending {
-        if client.release(reservation).is_none() {
-            break;
-        }
-        sent += 1;
-    }
-    // What no owner acknowledged stays at the front, older than anything
+    let sent = pending
+        .iter()
+        .take_while(|&&reservation| {
+            !matches!(
+                client.release(reservation),
+                None | Some(ReleaseOutcome::Retry)
+            )
+        })
+        .count();
+    // What no owner completed stays at the front, older than anything
     // released meanwhile.
     pending.drain(..sent);
     PENDING.with_borrow_mut(|rest| {
@@ -158,6 +179,9 @@ fn flush(client: &Client) {
 mod tests {
     #[test]
     fn without_an_owner_nothing_is_granted_and_nothing_panics() {
+        super::set_enabled(true);
+        assert_eq!(super::acquire(1024), super::Credit::Refused);
+        super::set_enabled(false);
         assert_eq!(super::acquire(1024), super::Credit::Unbudgeted);
         super::release(7);
         super::flush_all();

@@ -337,6 +337,41 @@ impl Index {
         Some(data)
     }
 
+    /// The exact charge a publish would add: the uncovered extents, and a
+    /// new file's own record. None when nothing would be retained.
+    fn plan(&self, id: Id, len: u64, tag: &Arc<str>, offset: u64, data: &[u8]) -> Option<u64> {
+        let cost = OVERHEAD + data.len() as u64;
+        if self.disqualified || data.is_empty() || cost + OVERHEAD > self.capacity {
+            return None;
+        }
+        let end = offset + data.len() as u64;
+        let mut gaps: Vec<std::ops::Range<u64>> = match self.files.get(&id) {
+            Some(file) => {
+                if file.tag != *tag || file.len != len {
+                    return None;
+                }
+                uncovered(&file.blocks, offset, end, |block| block.len())
+            }
+            None => Vec::new(),
+        };
+        if !self.files.contains_key(&id) {
+            gaps.push(offset..end);
+        }
+        if gaps.is_empty() {
+            return None;
+        }
+        let extents: u64 = gaps.iter().map(|r| OVERHEAD + (r.end - r.start)).sum();
+        let file = if self.files.contains_key(&id) {
+            0
+        } else {
+            OVERHEAD
+        };
+        Some(extents + file)
+    }
+
+    /// Retain a range funded by `reservation`. Every final refusal returns
+    /// the reservation with the dead credit; a spill pending in this pool
+    /// carries it to the caller's retry.
     fn insert(
         &mut self,
         id: Id,
@@ -345,23 +380,26 @@ impl Index {
         offset: u64,
         data: &[u8],
         reservation: Option<u64>,
-    ) {
+    ) -> Insert {
         let cost = OVERHEAD + data.len() as u64;
         if self.disqualified || data.is_empty() || cost + OVERHEAD > self.capacity {
             if !data.is_empty() {
                 self.rejected_bytes += cost;
             }
-            return;
+            self.give_back(reservation);
+            return Insert::Returned;
         }
         let end = offset + data.len() as u64;
         let mut gaps = Vec::new();
         if let Some(file) = self.files.get(&id) {
             if file.tag != *tag || file.len != len {
-                return;
+                self.give_back(reservation);
+                return Insert::Returned;
             }
             gaps = uncovered(&file.blocks, offset, end, |block| block.len());
             if gaps.is_empty() {
-                return;
+                self.give_back(reservation);
+                return Insert::Returned;
             }
             let extra = gaps.iter().map(|r| OVERHEAD + (r.end - r.start)).sum();
             self.trim(extra, TrimReason::Admission);
@@ -374,9 +412,10 @@ impl Index {
             gaps.push(offset..end);
         }
         // Release retired payload before allocating a replacement. The owner
-        // will retry against the remaining coverage after the spill.
+        // will retry against the remaining coverage after the spill, with
+        // the reservation carried.
         if !self.evicted.is_empty() {
-            return;
+            return Insert::Carried;
         }
         self.tick += 1;
         let file = self.files.entry(id).or_insert_with(|| {
@@ -393,13 +432,6 @@ impl Index {
         self.order.remove(&(file.tick, id));
         file.tick = self.tick;
         self.order.insert((file.tick, id));
-        // A response that is not retained (its gap is covered, or a spill
-        // is pending) gives its credit straight back through the caller.
-        if !gaps.is_empty() {
-            file.reservations.extend(reservation);
-        } else if let Some(reservation) = reservation {
-            self.reservations.push(reservation);
-        }
         for gap in gaps {
             // Both indices lie within the received slice.
             let from = usize::try_from(gap.start - offset).unwrap();
@@ -409,7 +441,24 @@ impl Index {
             file.cost += charge;
             self.used += charge;
         }
+        file.reservations.extend(reservation);
+        Insert::Retained
     }
+
+    fn give_back(&mut self, reservation: Option<u64>) {
+        self.reservations.extend(reservation);
+    }
+}
+
+/// What became of a publish's reservation.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Insert {
+    /// The range is retained; the reservation funds its file.
+    Retained,
+    /// Returned with the dead credit: nothing was retained.
+    Returned,
+    /// A spill is pending; the caller retries with the same reservation.
+    Carried,
 }
 
 /// Owned by the handle guard. Separate handles cannot inherit admission.
