@@ -4,6 +4,15 @@
 
 PostgreSQL packages built from `lakehouse-dev` default to `lakehouse.read_window_growth=budgeted`. The earlier tagged reader prerelease predates that change. The Rust reader grows eligible windows after the consumer requests another physical batch. It limits retained growth-window payloads to 4 MiB per open file. The embedded Rust request starts at `Off` and lets its host choose a policy. Work on a preference-driven selector builds on this policy. [PostgreSQL setting](../../../src/backend/access/lakehouse/fdw_plan.c) · [Embedded request](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/published_reader.rs)
 
+With `lakehouse.memory_budget=on`, growth uses a separate
+[admission policy](21a-instance-ranges.md#memory-budget--2026-12-15).
+Only a continued file can grow one fully funded projected chunk at a time.
+An eligible chunk and its tier byte must fit both 256 KiB and the mode's
+per-slot limit. The first file always starts and stays on demand reads.
+Setting `read_window_growth=off` disables chunk growth while preserving
+reuse of header bytes already read. Other adaptive paths remain disabled
+under admission. The measurements below describe the ordinary reader.
+
 The December 7 serial Garage/Lakekeeper sweep archives **10 configurations with 102 query IDs each**, one timing per ID per configuration. Across the standalone `off`, `auto` and `budgeted` cells, 98 IDs have identical recorded SHA-256 result digests. The following sums use those same 98 IDs in each column. Compute the illustrative request charge by applying the receipt's recorded rate of $0.00043 per 1,000 GETs to range and whole GETs together. All three cells report zero HEADs. The matrix omits transferred bytes, LIST counts and an independent result oracle. [Per-query flag-matrix receipt](fixtures/flag-matrix-receipts.json)
 
 | Matched cohort | Off | Auto | Budgeted |

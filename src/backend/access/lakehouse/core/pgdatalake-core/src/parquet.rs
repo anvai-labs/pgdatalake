@@ -178,6 +178,8 @@ struct ReadAhead {
     footer_prefix: Mutex<Option<ReadWindow>>,
     growth: OnceLock<WindowBudget>,
     prefetch_allowed: OnceLock<bool>,
+    funded_limit: OnceLock<u64>,
+    funded: Mutex<Option<FundedWindow>>,
     windows: Mutex<ReadWindows>,
     // Arrow and the Parquet header reader can stringify an I/O error.
     // Keep the first storage failure shared only by this open's readers.
@@ -432,6 +434,13 @@ struct PrefetchItem {
     target: PrefetchTarget,
 }
 
+/// Demand keeps one header until the next request. A small retained
+/// chunk instead serves successive requests until a miss.
+enum FundedWindow {
+    Header(ReadWindow),
+    Chunk(ReadWindow),
+}
+
 struct ReadWindow {
     start: u64,
     bytes: Bytes,
@@ -518,6 +527,33 @@ impl RangedReader {
         Ok(bytes)
     }
 
+    /// Only grow on sequential demand at a proved projected chunk's start.
+    /// The grant covers the payload and the additional tier byte.
+    fn grow_funded_chunk(&self, range: &Range<u64>) -> Result<Option<Bytes>, StorageError> {
+        let Some(&limit) = self.ahead.funded_limit.get() else {
+            return Ok(None);
+        };
+        let Some(chunk) = self.chunk_for(range.start) else {
+            return Ok(None);
+        };
+        let size = chunk.end - chunk.start;
+        if range.start != chunk.start || range.end >= chunk.end || size >= limit {
+            return Ok(None);
+        }
+        let Some(bytes) = crate::memory::read::retain_chunk(size, || {
+            self.fetch(chunk.start..chunk.end, ParquetRangePath::Window)
+        })?
+        else {
+            return Ok(None);
+        };
+        let visible = bytes.slice(..(range.end - range.start) as usize);
+        *self.ahead.funded.lock().unwrap() = Some(FundedWindow::Chunk(ReadWindow {
+            start: chunk.start,
+            bytes,
+        }));
+        Ok(Some(visible))
+    }
+
     fn fetch_funded(
         &self,
         budget: &Arc<ReadBudget>,
@@ -532,7 +568,26 @@ impl RangedReader {
         }
         // Use the single-window slot only within this open. Consume it
         // before another debit, and never hold the lock across storage I/O.
-        let previous = self.ahead.windows.lock().unwrap().legacy.take();
+        let previous = {
+            let mut slot = self.ahead.funded.lock().unwrap();
+            match slot.take() {
+                Some(FundedWindow::Chunk(chunk)) => {
+                    if range.start >= chunk.start && range.end <= chunk.end() {
+                        let start = (range.start - chunk.start) as usize;
+                        let length = range.end - range.start;
+                        let bytes = chunk.bytes.slice(start..start + length as usize);
+                        *slot = Some(FundedWindow::Chunk(chunk));
+                        if matches!(path, ParquetRangePath::Exact) {
+                            read_profile::add_exact_overlap(length, 0);
+                        }
+                        return Ok(bytes);
+                    }
+                    Some(chunk)
+                }
+                Some(FundedWindow::Header(header)) => Some(header),
+                None => None,
+            }
+        };
         let mut reread = 0;
         if matches!(path, ParquetRangePath::Exact) {
             if let Some((start, overlap)) = previous.and_then(|w| w.intersection(range.clone())) {
@@ -545,6 +600,11 @@ impl RangedReader {
             }
         } else {
             drop(previous);
+            if matches!(path, ParquetRangePath::SequentialExact) {
+                if let Some(bytes) = self.grow_funded_chunk(&range)? {
+                    return Ok(bytes);
+                }
+            }
         }
         // A tiered socket reply carries a trailing tier byte. It is
         // removed before handoff, but its capacity remains live.
@@ -559,10 +619,10 @@ impl RangedReader {
             read_profile::add_exact_overlap(0, reread);
         }
         if matches!(path, ParquetRangePath::SequentialExact) && self.chunk_end(start).is_some() {
-            self.ahead.windows.lock().unwrap().legacy = Some(ReadWindow {
+            *self.ahead.funded.lock().unwrap() = Some(FundedWindow::Header(ReadWindow {
                 start,
                 bytes: bytes.clone(),
-            });
+            }));
         }
         Ok(bytes)
     }
@@ -3144,30 +3204,53 @@ impl ParquetRows {
             |&end| projected_chunks_with_groups(builder.metadata(), &proj_mask, end),
         );
         let budgeted = ranged.read_budget.is_some();
-        let mut budget =
-            if budgeted || io.read_window_growth == ReadWindowGrowth::Off || chunks.is_empty() {
-                None
-            } else {
-                let leaf_count = (0..builder.parquet_schema().num_columns())
-                    .filter(|&index| proj_mask.leaf_included(index))
-                    .take(PARQUET_MAX_BUDGETED_SLOTS + 1)
-                    .count();
-                WindowBudget::for_projection(io.read_window_growth, leaf_count).map(|mut budget| {
-                    // In an unfiltered (or pruning-only) single row group, each
-                    // selected chunk is consumed in order. Once continuation is
-                    // observed (batch 1+ of file 1, or at open on a later file),
-                    // fill an existing slot in one request instead of repeating
-                    // 8 KiB header and 64 KiB growth-probe GETs — for both narrow
-                    // (1..=4 leaves) and wide (5..=64 leaves) projections.
-                    budget.fill_on_continued_miss = budget.slots >= 1
-                        && builder.metadata().num_row_groups() == 1
-                        && predicate.is_none_or(crate::scan::ScanPredicate::is_pruning_only)
-                        && deletes.positions.is_empty()
-                        && deletes.equality.is_empty()
-                        && deletes.deletion_vector.is_none();
-                    budget
-                })
-            };
+        let mut budget = if io.read_window_growth == ReadWindowGrowth::Off || chunks.is_empty() {
+            None
+        } else {
+            let leaf_count = (0..builder.parquet_schema().num_columns())
+                .filter(|&index| proj_mask.leaf_included(index))
+                .take(PARQUET_MAX_BUDGETED_SLOTS + 1)
+                .count();
+            WindowBudget::for_projection(io.read_window_growth, leaf_count).map(|mut budget| {
+                // In an unfiltered (or pruning-only) single row group, each
+                // selected chunk is consumed in order. Once continuation is
+                // observed (batch 1+ of file 1, or at open on a later file),
+                // fill an existing slot in one request instead of repeating
+                // 8 KiB header and 64 KiB growth-probe GETs — for both narrow
+                // (1..=4 leaves) and wide (5..=64 leaves) projections.
+                budget.fill_on_continued_miss = budget.slots >= 1
+                    && builder.metadata().num_row_groups() == 1
+                    && predicate.is_none_or(crate::scan::ScanPredicate::is_pruning_only)
+                    && deletes.positions.is_empty()
+                    && deletes.equality.is_empty()
+                    && deletes.deletion_vector.is_none();
+                budget
+            })
+        };
+        let single_unindexed = || {
+            builder.metadata().page_index().is_none()
+                && builder
+                    .metadata()
+                    .row_group(0)
+                    .columns()
+                    .iter()
+                    .all(|column| column.index_page_offset().is_none())
+        };
+        // Admission owns a single charged slot. Never activate ordinary
+        // growth, coalescing or prefetch alongside it.
+        if budgeted {
+            if let Some(window) = budget.take().filter(|w| {
+                w.fill_on_continued_miss
+                    && io.continued_file
+                    && io.read_interrupt().is_some()
+                    && single_unindexed()
+            }) {
+                let limit = window
+                    .bytes_per_slot
+                    .min(crate::memory::front::MINIMUM_WINDOW);
+                let _ = ranged.ahead.funded_limit.set(limit);
+            }
+        }
         let eligible = budget.is_some_and(|budget| budget.fill_on_continued_miss);
         let promote_at_open = io
             .read_window_growth
@@ -3178,13 +3261,7 @@ impl ParquetRows {
         if (io.continued_file || io.read_window_growth == ReadWindowGrowth::Bulk)
             && io.read_coalescing
             && eligible
-            && builder.metadata().page_index().is_none()
-            && builder
-                .metadata()
-                .row_group(0)
-                .columns()
-                .iter()
-                .all(|column| column.index_page_offset().is_none())
+            && single_unindexed()
         {
             if let (Some(&footer), Some(ordinary)) =
                 (ranged.ahead.footer_start.get(), budget.as_mut())
@@ -8100,6 +8177,33 @@ mod pos_delete_applicability_tests {
             .set(std::iter::once(4..len - 8).collect())
             .unwrap();
         reader
+    }
+
+    #[test]
+    fn funded_chunk_hits_and_partial_overlap_keep_the_original_accounting() {
+        let fixture = RangeFixture::new(vec![53; 32_768]);
+        let reader = funded_reader(&fixture.io, 32_768, 65_536);
+        let chunk = ReadWindow {
+            start: 4,
+            bytes: Bytes::from(vec![53; 32_756]),
+        };
+        *reader.ahead.funded.lock().unwrap() = Some(FundedWindow::Chunk(chunk));
+        read_profile::set_enabled(true);
+        let mut stream = reader.get_read(4).unwrap();
+        stream.read_exact(&mut [0; 32]).unwrap();
+        let kept = reader.get_bytes(36, 20_000).unwrap();
+        assert_eq!(fixture.ranges(), Vec::<Range<usize>>::new());
+        // A request crossing the end of the chunk needs only the missing suffix.
+        let tail = reader.get_bytes(32_750, 16).unwrap();
+        read_profile::set_enabled(false);
+        let profile = read_profile::parquet_ranges(true);
+        assert_eq!(&tail[..], &[53; 16]);
+        assert_eq!(&kept[..], vec![53; 20_000]);
+        let ranges = fixture.ranges();
+        assert_eq!(ranges.len(), 1);
+        assert_eq!(ranges[0], 32_760..32_766);
+        assert_eq!(profile.exact_reused_bytes, 20_010);
+        assert_eq!(profile.exact_reread_bytes, 0);
     }
 
     #[test]

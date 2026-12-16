@@ -262,7 +262,7 @@ footer. Demand reads claim bytes from this window before allocating. A
 request that needs additional credit gets an exact grant. Each response
 carries its claim through the final byte slice, including the backend copy
 of an owner reply. Sequential page-header reads use bounded chunks. The
-budgeted path holds off speculative footer, range, and row-group prefetch
+budgeted path holds off speculative footer, multi-range and row-group prefetch
 and coalescing until those paths can account for their overlapping buffers.
 The enabled path also skips remote Bloom-filter pruning. Metadata statistics
 continue to prune groups without allocating a remote Bloom-filter payload.
@@ -288,7 +288,25 @@ cannot be funded, drop the optional assembly and use the original exact
 read. Once a suffix request is issued, propagate failure without retrying
 the whole body. Count the known overlap as reused on successful assembly
 or reread on a successful full request. Failed requests contribute neither.
-This policy leaves speculative growth disabled.
+**Continued files (M2).** With admission enabled, a projected open has
+one slot for either the demand header above or a retained column chunk.
+Only an interruptible scan that has continued to another file can grow
+that slot. Require a growth mode that accepts the projection width, one
+row group, no row filter (pruning alone is allowed), no deletes, no loaded
+page index and no index page offsets. Require validated, non-overlapping
+chunk bounds. The initial file, even in bulk mode, uses demand reads.
+
+Grow only on sequential demand at the start of a projected chunk larger
+than the 8 KiB refill. The entire chunk plus the tier byte must fit the
+smaller of the mode's per-slot allowance and 256 KiB. Obtain a separate
+retention grant before I/O. A refusal leaves the original demand path
+available. A failed fetch ends the read without an exact retry. Serve
+contained requests by slicing the payload. On a miss, remove the chunk
+and apply the same overlap and fallback rules as for a header. A slice
+can outlive the slot and keeps the full grant until its final drop. A
+consumer stopping in a later file can leave part of that chunk unread.
+The slot limit bounds one fill. The owner charges all live generations
+of the buffer, including those held by the decoder after replacement.
 
 An eager open obtains its exact length from the declared file size or a
 stat, reserves the whole payload before the body read, and rejects a
@@ -314,6 +332,7 @@ where it is returned; the sites outside the cap are named with their bound.
 | Owner: the copy a lookup hands out (both shapes) | before the copy is made | execution | after the copy is dropped, including on write failure |
 | Owner: a cold hit's promotion (`promote`) | the pool's exact plan | retention | carried by the file |
 | Owner: a refusal or a lower limit (`reclaim`) | — | — | resident data reclaimed oldest first; its credit returned before the refusal stands |
+| Continued projected chunk (`memory::read::retain_chunk`) | before the range request, payload plus one tier byte | retention | final slot or decoder reference, including on early close, or immediately on read error |
 | Projected footer and demand buffers (`memory::read::ReadBudget`) | before the first data-body read; per-buffer debit from the open window or exact additional grant | execution | the last shared slice drops its debit; the window grant returns once the open and its outstanding slices are gone |
 | Eager Parquet payload | exact declared or stat length before the body read, checked against the response | execution | last shared slice |
 | Decoder scratch, Arrow/FFI batches, planner memo, transient metadata parsing, SDK transport chunks, executor memory, allocator retention, socket and kernel memory, page cache | outside the cap | — | reported separately by the harness (cgroup, PSS) |
