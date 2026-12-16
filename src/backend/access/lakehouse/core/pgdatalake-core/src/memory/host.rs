@@ -156,6 +156,14 @@ fn put_u64(bytes: &mut [u8], at: usize, value: u64) {
     bytes[at..at + 8].copy_from_slice(&value.to_le_bytes());
 }
 
+/// Publish the commit or pending marker with a single aligned store.
+fn store_marker(bytes: &mut [u8], at: usize, value: u64) {
+    #[cfg(feature = "host-integration")]
+    crate::ffi::store_memory_marker((&mut bytes[at..at + 8]).try_into().unwrap(), value);
+    #[cfg(not(feature = "host-integration"))]
+    put_u64(bytes, at, value);
+}
+
 fn put_i64(bytes: &mut [u8], at: usize, value: i64) {
     bytes[at..at + 8].copy_from_slice(&value.to_le_bytes());
 }
@@ -192,11 +200,8 @@ struct Record {
     class: Class,
     state: u8,
     holder: Holder,
-    backend: Option<BackendGeneration>,
+    generation: Option<BackendGeneration>,
     key: u32,
-    /// Whether a pending image is still above the commit point: an
-    /// interrupted transition the owner must roll back.
-    unpublished: bool,
 }
 
 impl Record {
@@ -206,24 +211,28 @@ impl Record {
         let id = u64_at(bytes, at + R_ID);
         let pending_seq = u64_at(bytes, at + R_PSEQ);
         let published = pending_seq != 0 && pending_seq <= commit;
-        let unpublished = pending_seq > commit;
-        let holder = match bytes[at + R_HOLDER] {
-            HOLDER_OWNER => Holder::Owner,
-            HOLDER_BACKEND => Holder::Backend(BackendGeneration {
-                pid: NonZeroU32::new(u32_at(bytes, at + R_PID))?,
-                started_at: i64_at(bytes, at + R_STARTED),
-            }),
-            0 if id == 0 => return Some(Self::empty(slot)),
-            _ => return None,
-        };
         let state = if published {
             bytes[at + R_PSTATE]
         } else {
             bytes[at + R_STATE]
         };
-        if !matches!(state, STATE_FUNDED | STATE_RELEASED | STATE_EMPTY) {
+        // Free slots may contain a partially written new identity.
+        // Identity becomes readable only when a funded image is published.
+        if matches!(state, STATE_EMPTY | STATE_RELEASED) {
+            return Some(Self::empty(slot));
+        }
+        if state != STATE_FUNDED {
             return None;
         }
+        let generation = BackendGeneration {
+            pid: NonZeroU32::new(u32_at(bytes, at + R_PID))?,
+            started_at: i64_at(bytes, at + R_STARTED),
+        };
+        let holder = match bytes[at + R_HOLDER] {
+            HOLDER_OWNER => Holder::Owner,
+            HOLDER_BACKEND => Holder::Backend(generation),
+            _ => return None,
+        };
         let class = class_of(if published {
             bytes[at + R_PCLASS]
         } else {
@@ -240,12 +249,8 @@ impl Record {
             class,
             state,
             holder,
-            backend: match holder {
-                Holder::Owner => None,
-                Holder::Backend(backend) => Some(backend),
-            },
+            generation: Some(generation),
             key: u32_at(bytes, at + R_KEY),
-            unpublished,
         })
     }
 
@@ -257,9 +262,8 @@ impl Record {
             class: Class::Retention,
             state: STATE_EMPTY,
             holder: Holder::Owner,
-            backend: None,
+            generation: None,
             key: 0,
-            unpublished: false,
         }
     }
 
@@ -278,14 +282,7 @@ impl Record {
             bytes[at + R_STATE] = bytes[at + R_PSTATE];
             put_u64(bytes, at + R_SEQ, pending_seq);
         }
-        put_u64(bytes, at + R_PSEQ, 0);
-    }
-
-    fn effective(self) -> Self {
-        Self {
-            unpublished: false,
-            ..self
-        }
+        store_marker(bytes, at + R_PSEQ, 0);
     }
 }
 
@@ -300,7 +297,8 @@ pub struct Host<'a> {
     /// each once.
     confirmed: BTreeSet<ReconciledReservation>,
     /// Replay key to reservation, over funded records.
-    by_key: HashMap<(Holder, u32), ReservationId>,
+    by_key: HashMap<(Holder, BackendGeneration, u32), ReservationId>,
+    owner_generation: BackendGeneration,
     /// Reservation to its record, over funded records.
     by_id: HashMap<ReservationId, Record>,
     /// Records whose committed state is empty or released.
@@ -314,6 +312,16 @@ impl Host<'_> {
     #[must_use]
     pub const fn slots(&self) -> usize {
         self.slots.get()
+    }
+
+    /// Optional retention leaves a small share of records available for
+    /// ordinary execution, independently of the byte reserve and drain.
+    fn retention_record_limit(&self) -> usize {
+        self.slots.get()
+            - 1
+            - (self.slots.get() / 16)
+                .clamp(1, 32)
+                .min(self.slots.get() - 1)
     }
 
     /// The table and the ledger as one bounded document, for the status
@@ -398,7 +406,10 @@ impl<'a> Host<'a> {
         slots: NonZeroUsize,
         mut probe: impl FnMut(BackendGeneration) -> Liveness,
     ) -> Result<Self, Fenced> {
-        if bytes.len() != table_bytes(slots.get()).ok_or(Fenced::Layout)? {
+        if bytes.len() != table_bytes(slots.get()).ok_or(Fenced::Layout)?
+            || !(bytes.as_ptr() as usize)
+                .is_multiple_of(std::mem::align_of::<std::sync::atomic::AtomicU64>())
+        {
             return Err(Fenced::Layout);
         }
         if bytes[..4].iter().all(|&byte| byte == 0) {
@@ -427,6 +438,19 @@ impl<'a> Host<'a> {
         if epoch < table_epoch {
             return Err(Fenced::StaleEpoch);
         }
+        let own = BackendGeneration {
+            pid: NonZeroU32::new(std::process::id()).unwrap(),
+            started_at: own_start_ticks(),
+        };
+        let previous_owner =
+            NonZeroU32::new(u32_at(bytes, O_OWNER_PID)).map(|pid| BackendGeneration {
+                pid,
+                started_at: i64_at(bytes, O_OWNER_STARTED),
+            });
+        if previous_owner.is_some_and(|owner| owner != own && probe(owner) == Liveness::Alive) {
+            return Err(Fenced::OwnerAlive);
+        }
+        let recovering = u32_at(bytes, O_STATE) == STATE_RECOVERING;
         // Normalize every record first: published pending images fold into
         // the committed one, interrupted ones are cleared, so no later
         // transition can commit what was never committed.
@@ -440,18 +464,21 @@ impl<'a> Host<'a> {
         let mut by_key = HashMap::new();
         let mut free = VecDeque::new();
         for record in &records {
-            if record.unpublished {
-                Record::normalize(bytes, record, commit);
-            }
-            let record = record.effective();
+            Record::normalize(bytes, record, commit);
+            let record = *record;
             match record.state {
                 STATE_FUNDED => {
                     let id = ReservationId::from(record.id);
                     if record.id >= next_id || record.bytes == 0 {
                         return Err(refused(bytes, Fenced::Records("identifier or bytes")));
                     }
-                    by_id.insert(id, record);
-                    by_key.insert((record.holder, record.key), id);
+                    if by_id.insert(id, record).is_some()
+                        || by_key
+                            .insert((record.holder, record.generation.unwrap(), record.key), id)
+                            .is_some()
+                    {
+                        return Err(refused(bytes, Fenced::Records("duplicate identity")));
+                    }
                 }
                 STATE_EMPTY | STATE_RELEASED => free.push_back(record.slot),
                 _ => return Err(refused(bytes, Fenced::Records("state"))),
@@ -473,45 +500,26 @@ impl<'a> Host<'a> {
             ledger,
             confirmed: BTreeSet::new(),
             by_key,
+            owner_generation: own,
             by_id,
             free,
             interrupt: None,
             refused: 0,
         };
-        if epoch == table_epoch {
+        if epoch == table_epoch && !recovering {
             host.publish_limits(limits);
             return Ok(host);
         }
-        // A successor: adopt the epoch, freeze grants, and settle what an
-        // observation alone can settle.
-        host.ledger
-            .begin_recovery(epoch)
-            .map_err(|_| refused(host.bytes, Fenced::Records("epoch")))?;
-        put_u64(host.bytes, O_EPOCH, epoch);
-        put_u32(host.bytes, O_STATE, STATE_RECOVERING);
-        let own = BackendGeneration {
-            pid: NonZeroU32::new(std::process::id()).unwrap(),
-            started_at: own_start_ticks(),
-        };
-        if let Some(owner) = NonZeroU32::new(u32_at(host.bytes, O_OWNER_PID))
-            .map(|pid| BackendGeneration {
-                pid,
-                started_at: i64_at(host.bytes, O_OWNER_STARTED),
-            })
-            // A process is not its own successor: its own generation is left
-            // alone, as a successor leaves a live previous owner's.
-            .filter(|owner| *owner != own)
-        {
-            match probe(owner) {
-                Liveness::Gone => {
-                    for id in host.ids_of(Holder::Owner) {
-                        host.settle(Holder::Owner, id);
-                    }
-                }
-                Liveness::Alive => return Err(refused(host.bytes, Fenced::OwnerAlive)),
-                Liveness::Unknown => {}
-            }
+        if epoch == table_epoch {
+            host.ledger.resume_recovery();
+        } else {
+            host.ledger
+                .begin_recovery(epoch)
+                .map_err(|_| refused(host.bytes, Fenced::Records("epoch")))?;
+            put_u32(host.bytes, O_STATE, STATE_RECOVERING);
+            put_u64(host.bytes, O_EPOCH, epoch);
         }
+        host.reconcile_previous_owners(&mut probe);
         let backends = host.booked_backends();
         for backend in backends {
             if probe(backend) == Liveness::Gone {
@@ -659,7 +667,7 @@ impl<'a> Host<'a> {
         if let Err(error) = self.check(epoch) {
             return Err(count(self, error));
         }
-        if let Some(&id) = self.by_key.get(&(holder, key)) {
+        if let Some(&id) = self.by_key.get(&(holder, self.generation_of(holder), key)) {
             return match self.by_id.get(&id) {
                 Some(record) if record.class == class && record.bytes == bytes.get() => Ok(id),
                 Some(_) => Err(count(self, HostError::ReplayMismatch)),
@@ -669,8 +677,11 @@ impl<'a> Host<'a> {
                 )),
             };
         }
-        // Ordinary reservations leave the last record to the drain.
-        if self.ledger.records() >= self.slots.get() - 1 {
+        let limit = match class {
+            Class::Retention => self.retention_record_limit(),
+            Class::Execution => self.slots.get() - 1,
+        };
+        if self.ledger.records() >= limit {
             return Err(count(self, HostError::Ledger(AdmissionError::LedgerFull)));
         }
         self.book(epoch, holder, class, bytes, key)
@@ -704,6 +715,17 @@ impl<'a> Host<'a> {
         if let Err(error) = self.check(epoch) {
             return Err(self.count_refused(error));
         }
+        if let Some(&id) = self
+            .by_key
+            .get(&(holder, self.generation_of(holder), DRAIN_KEY))
+        {
+            let record = &self.by_id[&id];
+            return if record.bytes == bytes.get() {
+                Ok(id)
+            } else {
+                Err(self.count_refused(HostError::ReplayMismatch))
+            };
+        }
         if !self.drain_free() {
             return Err(self.count_refused(HostError::Ledger(AdmissionError::LedgerFull)));
         }
@@ -728,14 +750,14 @@ impl<'a> Host<'a> {
             return Err(HostError::Ledger(AdmissionError::LedgerFull));
         };
         let at = slot * RECORD_BYTES + HEADER_BYTES;
-        let (pid, started) = generation_of(holder);
+        let generation = self.generation_of(holder);
         // A fresh record starts empty; the identity is written before the
         // grant is prepared, so an interrupted grant reads as empty and its
         // identifier is never issued again.
         put_u64(self.bytes, O_NEXT_ID, id.get() + 1);
         put_u64(self.bytes, at + R_ID, id.get());
-        put_i64(self.bytes, at + R_STARTED, started);
-        put_u32(self.bytes, at + R_PID, pid);
+        put_i64(self.bytes, at + R_STARTED, generation.started_at);
+        put_u32(self.bytes, at + R_PID, generation.pid.get());
         put_u32(self.bytes, at + R_KEY, key);
         self.bytes[at + R_HOLDER] = match holder {
             Holder::Owner => HOLDER_OWNER,
@@ -761,15 +783,11 @@ impl<'a> Host<'a> {
                 class,
                 state: STATE_FUNDED,
                 holder,
-                backend: match holder {
-                    Holder::Owner => None,
-                    Holder::Backend(backend) => Some(backend),
-                },
+                generation: Some(generation),
                 key,
-                unpublished: false,
             },
         );
-        self.by_key.insert((holder, key), id);
+        self.by_key.insert((holder, generation, key), id);
         Ok(id)
     }
 
@@ -804,7 +822,8 @@ impl<'a> Host<'a> {
         self.prepare(at, record.bytes, record.class, STATE_RELEASED)?;
         self.publish();
         self.by_id.remove(&id);
-        self.by_key.remove(&(holder, record.key));
+        self.by_key
+            .remove(&(holder, record.generation.unwrap(), record.key));
         self.free.push_back(record.slot);
         let released = self
             .ledger
@@ -891,16 +910,22 @@ impl<'a> Host<'a> {
                 self.bytes[at + R_STATE] = self.bytes[at + R_PSTATE];
                 put_u64(self.bytes, at + R_SEQ, pending_seq);
             }
-            put_u64(self.bytes, at + R_PSEQ, 0);
+            store_marker(self.bytes, at + R_PSEQ, 0);
         }
         put_u64(self.bytes, at + R_PBYTES, bytes);
         self.bytes[at + R_PCLASS] = class_code(class);
         self.bytes[at + R_PSTATE] = state;
-        put_u64(self.bytes, at + R_PSEQ, commit + 1);
+        store_marker(
+            self.bytes,
+            at + R_PSEQ,
+            commit
+                .checked_add(1)
+                .ok_or(HostError::Ledger(AdmissionError::IdentifierExhausted))?,
+        );
         if self.interrupt.take() == Some(Interrupt::BeforeCommit) {
             // Interrupted before publication: the owner is alive, so the
             // prepared image is rolled back at once.
-            put_u64(self.bytes, at + R_PSEQ, 0);
+            store_marker(self.bytes, at + R_PSEQ, 0);
             return Err(HostError::Interrupted);
         }
         Ok(())
@@ -908,7 +933,7 @@ impl<'a> Host<'a> {
 
     /// Publish every prepared image.
     fn publish(&mut self) {
-        put_u64(self.bytes, O_COMMIT, u64_at(self.bytes, O_COMMIT) + 1);
+        store_marker(self.bytes, O_COMMIT, u64_at(self.bytes, O_COMMIT) + 1);
     }
 
     fn ids_of(&self, holder: Holder) -> Vec<ReservationId> {
@@ -931,7 +956,10 @@ impl<'a> Host<'a> {
         let mut backends: Vec<BackendGeneration> = self
             .by_id
             .values()
-            .filter_map(|record| record.backend)
+            .filter_map(|record| match record.holder {
+                Holder::Backend(backend) => Some(backend),
+                Holder::Owner => None,
+            })
             .collect();
         backends.sort();
         backends.dedup();
@@ -945,17 +973,49 @@ impl<'a> Host<'a> {
             self.settle(Holder::Backend(backend), id);
         }
     }
-}
 
-fn generation_of(holder: Holder) -> (u32, i64) {
-    match holder {
-        Holder::Owner => (std::process::id(), own_start_ticks()),
-        Holder::Backend(backend) => (backend.pid.get(), backend.started_at),
+    fn generation_of(&self, holder: Holder) -> BackendGeneration {
+        match holder {
+            Holder::Owner => self.owner_generation,
+            Holder::Backend(backend) => backend,
+        }
+    }
+
+    /// Retire only grants from an owner generation observed to be gone.
+    /// The DSM header can advance while older records remain unresolved.
+    pub(crate) fn reconcile_previous_owners(
+        &mut self,
+        mut probe: impl FnMut(BackendGeneration) -> Liveness,
+    ) {
+        let mut prior: BTreeSet<_> = self
+            .by_id
+            .values()
+            .filter(|record| record.holder == Holder::Owner)
+            .filter_map(|record| record.generation)
+            .filter(|generation| *generation != self.owner_generation)
+            .collect();
+        prior.retain(|generation| probe(*generation) == Liveness::Gone);
+        if prior.is_empty() {
+            return;
+        }
+        let ids: Vec<_> = self
+            .by_id
+            .iter()
+            .filter(|(_, record)| {
+                record.holder == Holder::Owner
+                    && record
+                        .generation
+                        .is_some_and(|generation| prior.contains(&generation))
+            })
+            .map(|(&id, _)| id)
+            .collect();
+        for id in ids {
+            self.settle(Holder::Owner, id);
+        }
     }
 }
 
 fn initialize(bytes: &mut [u8], epoch: u64, limits: Limits, slots: NonZeroUsize) {
-    bytes[..4].copy_from_slice(&MAGIC);
     put_u32(bytes, O_VERSION, VERSION);
     put_u32(bytes, O_HEADER_BYTES, HEADER_BYTES as u32);
     put_u32(bytes, O_RECORD_BYTES, RECORD_BYTES as u32);
@@ -967,6 +1027,7 @@ fn initialize(bytes: &mut [u8], epoch: u64, limits: Limits, slots: NonZeroUsize)
     put_u64(bytes, O_LIMIT_TOTAL, limits.total());
     put_u64(bytes, O_LIMIT_RESERVE, limits.execution_reserve());
     write_owner(bytes);
+    bytes[..4].copy_from_slice(&MAGIC);
 }
 
 fn write_owner(bytes: &mut [u8]) {

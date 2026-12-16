@@ -19,6 +19,7 @@
 pub mod admission;
 pub mod front;
 pub mod host;
+pub(crate) mod read;
 
 /// The per-component counters.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

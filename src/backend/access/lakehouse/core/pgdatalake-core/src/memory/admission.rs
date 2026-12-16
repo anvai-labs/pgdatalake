@@ -180,6 +180,7 @@ impl AdmissionLedger {
         reservations: impl IntoIterator<Item = (ReservationId, Holder, Class, NonZeroU64)>,
     ) -> Result<Self, AdmissionError> {
         let mut ledger = Self::new(epoch, limits, slots);
+        let mut total = 0u64;
         for (id, holder, class, bytes) in reservations {
             if id.get() >= next_id
                 || ledger.reservations.contains_key(&id)
@@ -196,6 +197,9 @@ impl AdmissionLedger {
                 },
             );
             ledger.retention_slots += usize::from(class == Class::Retention);
+            total = total
+                .checked_add(bytes.get())
+                .ok_or(AdmissionError::Inconsistent)?;
             *ledger.funded.class_mut(class) += bytes.get();
         }
         if ledger.retention_slots == slots.get() {
@@ -373,6 +377,11 @@ impl AdmissionLedger {
         self.epoch = epoch;
         self.recovering = true;
         Ok(())
+    }
+
+    /// Restore a previously published recovery freeze after reattachment.
+    pub(crate) fn resume_recovery(&mut self) {
+        self.recovering = true;
     }
 
     /// Allow grants again after each still-booked backend reservation has

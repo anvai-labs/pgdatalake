@@ -218,7 +218,7 @@ impl File {
     /// Merge only in the caller's output. Never invent bytes across a hole.
     fn covered(&self, mut cursor: u64, end: u64) -> Option<Vec<u8>> {
         let (&first, _) = self.blocks.range(..=cursor).next_back()?;
-        let mut output = Vec::new();
+        let mut output = Vec::with_capacity(usize::try_from(end.checked_sub(cursor)?).ok()?);
         for (&offset, block) in self.blocks.range(first..end) {
             let from = usize::try_from(cursor.checked_sub(offset)?).ok()?;
             let stop = block.len().min(usize::try_from(end - offset).ok()?);
@@ -254,6 +254,12 @@ fn uncovered<T>(
         gaps.push(cursor..end);
     }
     gaps
+}
+
+#[derive(Clone, Copy)]
+struct RetentionReservation {
+    id: u64,
+    bytes: u64,
 }
 
 #[derive(Default)]
@@ -379,7 +385,7 @@ impl Index {
         tag: &Arc<str>,
         offset: u64,
         data: &[u8],
-        reservation: Option<u64>,
+        reservation: Option<RetentionReservation>,
     ) -> Insert {
         let cost = OVERHEAD + data.len() as u64;
         if self.disqualified || data.is_empty() || cost + OVERHEAD > self.capacity {
@@ -417,6 +423,18 @@ impl Index {
         if !self.evicted.is_empty() {
             return Insert::Carried;
         }
+        if let Some(credit) = reservation {
+            let file_charge = if self.files.contains_key(&id) {
+                0
+            } else {
+                OVERHEAD
+            };
+            let actual = file_charge + gaps.iter().map(|r| OVERHEAD + r.end - r.start).sum::<u64>();
+            if actual > credit.bytes {
+                self.give_back(reservation);
+                return Insert::Returned;
+            }
+        }
         self.tick += 1;
         let file = self.files.entry(id).or_insert_with(|| {
             self.used += OVERHEAD;
@@ -441,12 +459,14 @@ impl Index {
             file.cost += charge;
             self.used += charge;
         }
-        file.reservations.extend(reservation);
+        file.reservations
+            .extend(reservation.map(|credit| credit.id));
         Insert::Retained
     }
 
-    fn give_back(&mut self, reservation: Option<u64>) {
-        self.reservations.extend(reservation);
+    fn give_back(&mut self, reservation: Option<RetentionReservation>) {
+        self.reservations
+            .extend(reservation.map(|credit| credit.id));
     }
 }
 

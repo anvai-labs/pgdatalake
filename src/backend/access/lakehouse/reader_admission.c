@@ -368,6 +368,7 @@ lakehouse_open_rewrite_file(WriteSession *session, const char *path, const char 
 {
 	RowsHandle *rows;
 
+	lakehouse_memory_configure();
 	CHECK_FOR_INTERRUPTS();
 	attach_admission();
 	PG_TRY();

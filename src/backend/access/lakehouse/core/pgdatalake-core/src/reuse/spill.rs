@@ -2,10 +2,11 @@
 //! policy keeps one anonymous spool per backend: its descriptor is never
 //! exported and rotation drops all offsets. The instance owner mounts
 //! directories instead (segments.rs).
-use ring::digest::{digest, SHA256};
+use ring::digest::{digest, Context, Digest, SHA256};
 use std::collections::BTreeMap;
 use std::fs::File;
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::ops::Range;
 use std::sync::Arc;
 
 use super::{File as Resident, Id};
@@ -13,6 +14,33 @@ use super::{File as Resident, Id};
 // Bound bookkeeping separately from physical bytes, including tiny ranges.
 const MAX_BLOCKS: usize = 32_768;
 pub(super) const MAX_BLOCK: usize = 8 * 1024 * 1024;
+
+/// Verify every byte of an on-disk span and keep only its requested slice.
+/// The caller provides the funded result buffer. Verification uses fixed
+/// stack scratch regardless of the span or result size.
+pub(super) fn read_span(
+    file: &mut File,
+    position: u64,
+    size: usize,
+    requested: Range<usize>,
+    mut hash: Context,
+    result: &mut Vec<u8>,
+) -> io::Result<Digest> {
+    file.seek(SeekFrom::Start(position))?;
+    let mut scratch = [0; 16 * 1024];
+    for offset in (0..size).step_by(scratch.len()) {
+        let stop = size.min(offset + scratch.len());
+        let chunk = &mut scratch[..stop - offset];
+        file.read_exact(chunk)?;
+        hash.update(chunk);
+        let from = requested.start.max(offset);
+        let to = requested.end.min(stop);
+        if from < to {
+            result.extend_from_slice(&chunk[from - offset..to - offset]);
+        }
+    }
+    Ok(hash.finish())
+}
 
 /// Cold ranges of one owner: a backend's private spool, or the instance
 /// owner's mounted store.
@@ -281,22 +309,24 @@ impl Record {
         let Some((&first, _)) = self.spans.range(..=cursor).next_back() else {
             return Ok(None);
         };
-        let mut result = Vec::new();
+        let mut result = Vec::with_capacity(usize::try_from(end - cursor).unwrap());
         for (&start, span) in self.spans.range(first..end) {
             if start > cursor || start + span.size as u64 <= cursor {
                 return Ok(None);
             }
-            let mut part = vec![0; span.size];
-            spool.seek(SeekFrom::Start(span.position))?;
-            spool.read_exact(&mut part)?;
-            if digest(&SHA256, &part).as_ref() != span.hash.as_ref() {
-                return Err(std::io::Error::other("cold range checksum mismatch"));
-            }
             let stop = end.min(start + span.size as u64);
-            result.extend_from_slice(
-                &part[usize::try_from(cursor - start).unwrap()
-                    ..usize::try_from(stop - start).unwrap()],
-            );
+            let requested = (cursor - start) as usize..(stop - start) as usize;
+            let hash = read_span(
+                spool,
+                span.position,
+                span.size,
+                requested,
+                Context::new(&SHA256),
+                &mut result,
+            )?;
+            if hash.as_ref() != span.hash.as_ref() {
+                return Err(io::Error::other("cold range checksum mismatch"));
+            }
             cursor = stop;
             if cursor == end {
                 return Ok(Some(result));
@@ -314,6 +344,39 @@ mod tests {
         assert!(!headroom(1 << 30, 2048, 1));
         assert!(!headroom(4 << 30, 1, 64));
         assert!(headroom(4 << 30, 2048, 64));
+    }
+
+    #[test]
+    fn a_small_cold_read_keeps_requested_bytes_and_checks_the_whole_extent() {
+        let mut file = tempfile::tempfile().unwrap();
+        let mut extent = vec![0; 128 * 1024];
+        let start = 16 * 1024 - 1;
+        extent[start..start + 3].copy_from_slice(b"abc");
+        file.write_all(&extent).unwrap();
+        let record = Record {
+            tag: Arc::from("t"),
+            len: extent.len() as u64,
+            spans: BTreeMap::from([(
+                0,
+                Span {
+                    position: 0,
+                    size: extent.len(),
+                    hash: digest(&SHA256, &extent),
+                },
+            )]),
+        };
+        let bytes = record
+            .read(&mut file, start as u64, start as u64 + 3)
+            .unwrap()
+            .unwrap();
+        assert_eq!(bytes, b"abc");
+        assert_eq!(bytes.capacity(), 3);
+
+        file.seek(SeekFrom::End(-1)).unwrap();
+        file.write_all(b"!").unwrap();
+        assert!(record
+            .read(&mut file, start as u64, start as u64 + 3)
+            .is_err());
     }
 
     #[test]

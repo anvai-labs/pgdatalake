@@ -62,6 +62,7 @@ extern int	lakehouse_file_open_concurrency;
 extern int	lakehouse_file_open_server_limit;
 extern void lakehouse_file_open_guc_init(void);
 extern void lakehouse_instance_cache_guc_init(void);
+extern void lakehouse_memory_configure(void);
 extern void lakehouse_instance_configure(ScanSession *session, const LakehouseOptions *opts);
 extern ScanSession *lakehouse_import_session(const char *plan, const LakehouseOptions *opts,
 											 char *errbuf, size_t errlen);

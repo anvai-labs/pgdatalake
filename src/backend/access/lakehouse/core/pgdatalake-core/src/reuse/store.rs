@@ -144,45 +144,34 @@ impl EntryKey {
 /// budget (memory plan M1). Clones share the payload, as readers do; the
 /// credit goes back when the last of them is gone, never while a validated
 /// reader still holds the bytes.
-pub(crate) struct Funded {
+#[derive(Clone)]
+pub(crate) struct Funded(Arc<FundedPayload>);
+
+struct FundedPayload {
     data: Arc<[u8]>,
-    budget: Option<u64>,
+    budget: Option<crate::memory::front::ReleaseOnDrop>,
 }
 
 impl std::fmt::Debug for Funded {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Funded")
-            .field("bytes", &self.data.len())
-            .field("funded", &self.budget.is_some())
+            .field("bytes", &self.0.data.len())
+            .field("funded", &self.0.budget.is_some())
             .finish()
     }
 }
 
 impl Funded {
     fn new(data: Arc<[u8]>, budget: Option<u64>) -> Self {
-        Self { data, budget }
+        Self(Arc::new(FundedPayload {
+            data,
+            budget: budget.map(crate::memory::front::ReleaseOnDrop::new),
+        }))
     }
 
     /// Holders of this payload, the store's own included.
     fn holders(&self) -> usize {
-        Arc::strong_count(&self.data)
-    }
-}
-
-impl Clone for Funded {
-    fn clone(&self) -> Self {
-        Self::new(self.data.clone(), self.budget)
-    }
-}
-
-impl Drop for Funded {
-    fn drop(&mut self) {
-        if let Some(reservation) = self.budget {
-            // The last holder: the payload goes with it, and its credit back.
-            if Arc::strong_count(&self.data) == 1 {
-                crate::memory::front::release(reservation);
-            }
-        }
+        Arc::strong_count(&self.0)
     }
 }
 
@@ -190,7 +179,7 @@ impl std::ops::Deref for Funded {
     type Target = [u8];
 
     fn deref(&self) -> &[u8] {
-        &self.data
+        &self.0.data
     }
 }
 

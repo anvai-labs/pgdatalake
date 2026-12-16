@@ -24,8 +24,6 @@ thread_local! {
 /// Record the owner's address for the budget, or forget it.
 pub(crate) fn set_owner(path: Option<&str>) {
     OWNER.with_borrow_mut(|owner| *owner = path.filter(|p| !p.is_empty()).map(Into::into));
-    #[cfg(feature = "host-integration")]
-    crate::memory::front::set_enabled(true);
 }
 
 /// A client for the budget: the owner this backend last knew.
@@ -92,8 +90,8 @@ impl GrantClass {
 
     fn class(self) -> Class {
         match self {
-            Self::Retention | Self::Drain => Class::Retention,
-            Self::Execution => Class::Execution,
+            Self::Retention => Class::Retention,
+            Self::Execution | Self::Drain => Class::Execution,
         }
     }
 }
@@ -150,7 +148,22 @@ pub(crate) struct Grant {
     pub id: u64,
 }
 
+#[derive(Clone, Copy)]
+struct ReserveRequest {
+    class: GrantClass,
+    bytes: u64,
+    key: u32,
+}
+
+enum ReserveOutcome {
+    Granted(Grant),
+    Refused,
+    Unresolved,
+}
+
 thread_local! {
+    // Do not issue another key while a discarded request could own credit.
+    static UNRESOLVED: std::cell::Cell<Option<ReserveRequest>> = const { std::cell::Cell::new(None) };
     static NEXT_KEY: std::cell::Cell<u32> = const { std::cell::Cell::new(1) };
     /// The owner's epoch as this backend last observed it. Zero before the
     /// first contact: the owner then treats a request as its own.
@@ -322,53 +335,97 @@ impl Client {
         })
     }
 
-    /// Fund `bytes` under a fresh key.
+    /// Fund a new allocation after resolving any earlier abandoned request.
     pub(crate) fn reserve(&self, class: GrantClass, bytes: u64) -> Option<Grant> {
-        let key = NEXT_KEY.with(|next| next.replace(next.get().wrapping_add(1).max(1)));
-        self.reserve_with_key(class, bytes, key)
+        if !self.resolve_abandoned() {
+            return None;
+        }
+        let key = NEXT_KEY.with(|next| {
+            let key = next.get();
+            let following = key.checked_add(1)?;
+            next.set(following);
+            Some(key)
+        })?;
+        let request = ReserveRequest { class, bytes, key };
+        match self.request_reservation(request) {
+            ReserveOutcome::Granted(grant) => Some(grant),
+            ReserveOutcome::Refused => None,
+            ReserveOutcome::Unresolved => {
+                UNRESOLVED.set(Some(request));
+                None
+            }
+        }
     }
 
-    /// Fund `bytes` under `key`. The key survives every ambiguous answer —
-    /// a lost reply, a stale epoch, a fenced table — so a retry repeats
-    /// the request instead of booking a second grant; the owner answers a
-    /// replay with the first reservation. `None`: refused, or no owner
-    /// could be reached in the end.
+    /// Resolve a reservation whose caller received no usable answer.
+    /// A recovered grant is released because no allocation used it.
+    pub(crate) fn resolve_abandoned(&self) -> bool {
+        let Some(request) = UNRESOLVED.get() else {
+            return true;
+        };
+        match self.request_reservation(request) {
+            ReserveOutcome::Unresolved => return false,
+            ReserveOutcome::Granted(grant) => {
+                UNRESOLVED.set(None);
+                if matches!(self.release(grant.id), None | Some(ReleaseOutcome::Retry)) {
+                    crate::memory::front::release(grant.id);
+                }
+            }
+            ReserveOutcome::Refused => UNRESOLVED.set(None),
+        }
+        true
+    }
+
+    #[cfg(test)]
     pub(super) fn reserve_with_key(
         &self,
         class: GrantClass,
         bytes: u64,
         key: u32,
     ) -> Option<Grant> {
-        let request = Request {
-            size: bytes,
-            ..Request::ledger(Operation::Reserve, key, 0, class)
-        };
-        for attempt in 0..3 {
-            let answer = self.exchange(&request, &[]);
-            let code = answer.as_deref().and_then(<[u8]>::first).copied();
-            match code {
-                Some(reply::GRANTED) => {
-                    let id = u64::from_be_bytes(answer?.get(1..9)?.try_into().ok()?);
-                    return Some(Grant { key, id });
-                }
-                // Completed refusals end the request; so does the last
-                // retryable answer. Otherwise the owner may have committed
-                // the grant under this key: present again, under the
-                // current epoch, and repeat it.
-                Some(reply::REFUSED | reply::MISMATCH) => return None,
-                Some(reply::RETRY) | None if attempt == 2 => return None,
-                _ => {}
-            }
-            if matches!(self.register(), Some(Budget::Off | Budget::Fenced)) {
-                return None;
-            }
+        match self.request_reservation(ReserveRequest { class, bytes, key }) {
+            ReserveOutcome::Granted(grant) => Some(grant),
+            ReserveOutcome::Refused | ReserveOutcome::Unresolved => None,
         }
-        None
     }
 
-    /// Acknowledge that the reservation's allocations are free. `None`: no
-    /// owner answered; the receipt stays pending, like `Retry`.
+    fn request_reservation(&self, reservation: ReserveRequest) -> ReserveOutcome {
+        let ReserveRequest { class, bytes, key } = reservation;
+        for attempt in 0..3 {
+            // Registration can advance the epoch. A retry keeps the key
+            // and shape, but builds the next request under that new epoch.
+            let request = Request {
+                size: bytes,
+                ..Request::ledger(Operation::Reserve, key, 0, class)
+            };
+            let answer = self.exchange(&request, &[]);
+            match answer.as_deref() {
+                Some([reply::GRANTED, id @ ..]) if id.len() == 8 => {
+                    let id = u64::from_be_bytes(id.try_into().unwrap());
+                    return ReserveOutcome::Granted(Grant { key, id });
+                }
+                Some([reply::REFUSED | reply::MISMATCH]) => return ReserveOutcome::Refused,
+                _ => {}
+            }
+            if attempt == 2 || matches!(self.register(), Some(Budget::Off | Budget::Fenced)) {
+                break;
+            }
+        }
+        ReserveOutcome::Unresolved
+    }
+
+    /// Acknowledge that the reservation's allocations are free.
     pub(crate) fn release(&self, id: u64) -> Option<ReleaseOutcome> {
+        let outcome = self.release_once(id);
+        if outcome == Some(ReleaseOutcome::Retry)
+            && matches!(self.register(), Some(Budget::On | Budget::Recovering))
+        {
+            return self.release_once(id);
+        }
+        outcome
+    }
+
+    fn release_once(&self, id: u64) -> Option<ReleaseOutcome> {
         let reply = self.exchange(
             &Request::ledger(Operation::Release, 0, id, GrantClass::Execution),
             &[],
@@ -393,7 +450,7 @@ impl Client {
             request.op,
             Operation::Reserve | Operation::Release | Operation::Register
         );
-        if !self.available() || (!ledger && !PERMITTED.get()) || request.size > MAX_BODY {
+        if !self.available() || (!ledger && (!PERMITTED.get() || request.size > MAX_BODY)) {
             return None;
         }
         #[cfg(target_os = "linux")]
@@ -452,7 +509,17 @@ pub(crate) mod local {
         }
         stream.write_all(&(header.len() as u16).to_be_bytes())?;
         stream.write_all(&header)?;
-        stream.write_all(body)?;
+        if request.op == Operation::Publish {
+            let mut admitted = [0];
+            stream.read_exact(&mut admitted)?;
+            if admitted == [0] {
+                return Ok(Vec::new());
+            }
+            if admitted != [1] {
+                return Err(io::ErrorKind::InvalidData.into());
+            }
+            stream.write_all(body)?;
+        }
         let mut count = [0; 4];
         stream.read_exact(&mut count)?;
         let size = u32::from_be_bytes(count);
@@ -552,20 +619,41 @@ pub(crate) mod local {
                     }
                 };
                 let mut outcome = attempt(host, false);
-                // A retention refusal for bytes the owner itself holds as
-                // optional resident data reclaims that data first: the
-                // oldest files go back until the request fits, once.
-                let over_budget = matches!(
-                    outcome,
-                    Err(HostError::Ledger(AdmissionError::BudgetExceeded))
-                );
-                if over_budget && class == GrantClass::Retention {
-                    let dead = owner.cache.reclaim(bytes.get());
-                    owner.settle_dead(dead);
-                    let Memory::On(host) = &mut owner.memory else {
-                        return Ok(vec![reply::REFUSED]);
-                    };
-                    outcome = attempt(host, true);
+                let reclamation = match &outcome {
+                    Err(HostError::Ledger(AdmissionError::BudgetExceeded)) => {
+                        let limits = host.limits();
+                        let usage = host.usage();
+                        let retention = limits.total() - limits.execution_reserve();
+                        limits.total().checked_sub(bytes.get()).and_then(|total| {
+                            let retention = match class.class() {
+                                Class::Retention => retention.checked_sub(bytes.get())?,
+                                Class::Execution => retention,
+                            };
+                            Some(
+                                usage
+                                    .total()
+                                    .saturating_sub(total)
+                                    .max(usage.retention.saturating_sub(retention)),
+                            )
+                        })
+                    }
+                    // One retired file can return many funded range records.
+                    Err(HostError::Ledger(AdmissionError::LedgerFull))
+                        if class == GrantClass::Execution =>
+                    {
+                        Some(1)
+                    }
+                    _ => None,
+                };
+                if let Some(need) = reclamation.filter(|&need| need > 0) {
+                    let dead = owner.cache.reclaim(need);
+                    if !dead.is_empty() {
+                        owner.settle_dead(dead);
+                        let Memory::On(host) = &mut owner.memory else {
+                            return Ok(vec![reply::REFUSED]);
+                        };
+                        outcome = attempt(host, true);
+                    }
                 }
                 match outcome {
                     Ok(id) => {
@@ -684,19 +772,21 @@ pub(crate) mod local {
                         if tier == super::Tier::Disk {
                             owner.promote(*id, *length, tag, *start, &data);
                         }
-                        // The tiered shape keeps its tier byte last, as it
-                        // always has.
-                        let mut reply = Vec::with_capacity(data.len() + 1);
-                        reply.extend_from_slice(&data);
-                        if tiered {
-                            reply.push(match tier {
-                                super::Tier::Memory => 1,
-                                super::Tier::Disk => 2,
-                            });
-                        }
+                        let size = data.len() as u32 + u32::from(tiered);
+                        let result = (|| {
+                            stream.write_all(&size.to_be_bytes())?;
+                            stream.write_all(&data)?;
+                            if tiered {
+                                stream.write_all(&[match tier {
+                                    super::Tier::Memory => 1,
+                                    super::Tier::Disk => 2,
+                                }])?;
+                            }
+                            Ok(())
+                        })();
                         drop(data);
                         owner.settle(copy);
-                        Some(reply)
+                        return result;
                     }
                 }
             }
@@ -707,6 +797,13 @@ pub(crate) mod local {
                 // dies. A publish that cannot be funded is dropped:
                 // retention is optional.
                 let body = owner.fund(Class::Execution, *size);
+                if matches!(body, Funding::Refused) {
+                    return stream.write_all(&[0]);
+                }
+                if let Err(error) = stream.write_all(&[1]) {
+                    owner.settle(body);
+                    return Err(error);
+                }
                 let mut bytes = vec![0; *size as usize];
                 let read = stream.read_exact(&mut bytes);
                 if let Err(error) = read {
@@ -717,9 +814,9 @@ pub(crate) mod local {
                 let charge = owner
                     .cache
                     .plan(*id, *length, &tag.as_str().into(), *start, &bytes);
-                let retained = match charge {
-                    None => Funding::Unbudgeted,
-                    Some(charge) => owner.fund(Class::Retention, charge),
+                let (retained, charge) = match charge {
+                    Some(charge) => (owner.fund(Class::Retention, charge), charge),
+                    None => (Funding::Unbudgeted, 0),
                 };
                 if matches!(retained, Funding::Refused) {
                     drop(bytes);
@@ -727,10 +824,7 @@ pub(crate) mod local {
                     stream.write_all(&0u32.to_be_bytes())?;
                     return Ok(());
                 }
-                let reservation = match retained {
-                    Funding::Granted(id) => Some(id.get()),
-                    _ => None,
-                };
+                let reservation = retained.retention(charge);
                 let dead = owner.cache.publish_funded(
                     *id,
                     *length,
@@ -754,14 +848,28 @@ pub(crate) mod local {
         stream.write_all(&result)
     }
 
+    impl Funding {
+        fn retention(self, bytes: u64) -> Option<super::super::RetentionReservation> {
+            match self {
+                Self::Granted(id) => Some(super::super::RetentionReservation {
+                    id: id.get(),
+                    bytes,
+                }),
+                Self::Unbudgeted | Self::Refused => None,
+            }
+        }
+    }
+
     impl Owner {
         /// Fund one of the owner's own allocations before it is made: the
         /// body a publish carries, the entry it may become, the copy a
         /// lookup hands out. No budget is `Unbudgeted`; the ledger's
         /// refusal is `Refused`, and the allocation is then not made.
         fn fund(&mut self, class: Class, bytes: u64) -> Funding {
-            let Memory::On(host) = &mut self.memory else {
-                return Funding::Unbudgeted;
+            let host = match &mut self.memory {
+                Memory::On(host) => host,
+                Memory::Off => return Funding::Unbudgeted,
+                Memory::Fenced(_) => return Funding::Refused,
             };
             let key = self.next_key;
             self.next_key = key.wrapping_add(1);
@@ -793,10 +901,7 @@ pub(crate) mod local {
             if matches!(retained, Funding::Refused) {
                 return;
             }
-            let reservation = match retained {
-                Funding::Granted(id) => Some(id.get()),
-                _ => None,
-            };
+            let reservation = retained.retention(charge);
             let dead = self
                 .cache
                 .publish_funded(id, len, &tag, start, data, reservation);
@@ -924,7 +1029,8 @@ pub(crate) mod local {
             if host.set_limits(limits).is_err() {
                 return;
             }
-            let overdue = host.debt().retention;
+            let debt = host.debt();
+            let overdue = debt.retention.max(debt.total);
             if overdue > 0 {
                 let dead = owner.cache.reclaim(overdue);
                 owner.settle_dead(dead);
@@ -942,6 +1048,7 @@ pub(crate) mod local {
             let Memory::On(host) = &mut owner.memory else {
                 return;
             };
+            host.reconcile_previous_owners(host::probe_generation);
             for backend in host.booked_backends() {
                 if host::probe_generation(backend) == Liveness::Gone {
                     host.confirm_exit(backend);

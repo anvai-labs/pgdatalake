@@ -201,9 +201,15 @@ fn a_successor_owner_restores_the_book_and_freezes_grants_until_registration() {
     assert_eq!(memory["retention_bytes"], 8 * MIB);
     assert_eq!(memory["epoch"], 2);
     assert_eq!(memory["recovering"], true);
-    assert!(
-        client.reserve(GrantClass::Execution, MIB).is_none(),
-        "frozen"
+    let request = super::Request {
+        epoch: 2,
+        size: MIB,
+        ..super::Request::ledger(super::Operation::Reserve, 2, 0, GrantClass::Execution)
+    };
+    assert_eq!(
+        client.exchange_raw(&request),
+        Some(vec![super::reply::RETRY]),
+        "frozen before registration"
     );
     assert_eq!(client.register(), Some(Budget::On));
     assert_eq!(second.memory()["recovering"], false);
@@ -250,10 +256,11 @@ fn the_slots_limit_is_taken_from_the_table() {
     let server = Server::start(1, 100 * MIB, 25 * MIB, table.bytes(), &table);
     let client = server.client();
     client.register();
-    for _ in 0..SLOTS - 1 {
+    for _ in 0..SLOTS - 2 {
         client.reserve(GrantClass::Retention, MIB).unwrap();
     }
     assert!(client.reserve(GrantClass::Retention, MIB).is_none());
+    assert!(client.reserve(GrantClass::Execution, MIB).is_some());
     assert!(
         client.reserve(GrantClass::Execution, MIB).is_none(),
         "the last record is the drain's"
@@ -272,6 +279,7 @@ fn the_front_end_takes_credit_from_the_owner_and_returns_it() {
     let table = Table::new();
     let server = Server::start(1, 8 * MIB, 2 * MIB, table.bytes(), &table);
     super::set_owner(Some(&server.path));
+    crate::memory::front::set_enabled(true);
     flush_all();
     // Retention may take 6 MiB (the total less the reserve).
     let Credit::Granted(first) = acquire(4 * MIB) else {
@@ -308,6 +316,7 @@ fn a_lost_owner_leaves_an_enabled_budget_refusing_not_unbudgeted() {
     let table = Table::new();
     let server = Server::start(1, 100 * MIB, 25 * MIB, table.bytes(), &table);
     super::set_owner(Some(&server.path));
+    crate::memory::front::set_enabled(true);
     let Credit::Granted(first) = acquire(MIB) else {
         panic!("granted");
     };
@@ -319,6 +328,7 @@ fn a_lost_owner_leaves_an_enabled_budget_refusing_not_unbudgeted() {
     // backend's owner address is refreshed at its next configuration.
     let server = Server::start(2, 100 * MIB, 25 * MIB, table.bytes(), &table);
     super::set_owner(Some(&server.path));
+    crate::memory::front::set_enabled(true);
     let Credit::Granted(grant) = acquire(MIB) else {
         panic!("the successor funds again");
     };
@@ -339,6 +349,7 @@ fn a_stale_epoch_receipt_stays_pending_until_the_current_epoch_completes_it() {
     let table = Table::new();
     let server = Server::start(1, 100 * MIB, 25 * MIB, table.bytes(), &table);
     super::set_owner(Some(&server.path));
+    crate::memory::front::set_enabled(true);
     let Credit::Granted(grant) = acquire(MIB) else {
         panic!("granted");
     };
@@ -347,11 +358,11 @@ fn a_stale_epoch_receipt_stays_pending_until_the_current_epoch_completes_it() {
     drop(server);
     let server = Server::start(2, 100 * MIB, 25 * MIB, table.bytes(), &table);
     super::set_owner(Some(&server.path));
+    crate::memory::front::set_enabled(true);
     let successor = server.client();
     // A receipt under the epoch the backend remembers is retryable, and the
     // client repeats it under the current one: nothing stays booked.
-    assert_eq!(successor.release(grant), Some(ReleaseOutcome::Retry));
-    successor.register();
+    assert_eq!(successor.release_once(grant), Some(ReleaseOutcome::Retry));
     assert_eq!(successor.release(grant), Some(ReleaseOutcome::Released));
     release(grant);
     flush_all();
@@ -377,6 +388,7 @@ fn a_fenced_owner_declines_retention_and_says_why() {
     let server = Server::start(2, 100 * MIB, 25 * MIB, table.bytes(), &table);
     assert_eq!(server.client().register(), Some(Budget::Fenced));
     super::set_owner(Some(&server.path));
+    crate::memory::front::set_enabled(true);
     assert_eq!(acquire(MIB), Credit::Refused, "a fenced table never funds");
     super::set_owner(None);
 }
@@ -457,6 +469,7 @@ fn a_reader_holding_the_payload_keeps_its_credit_until_the_last_drop() {
     let table = Table::new();
     let server = Server::start(1, 100 * MIB, 25 * MIB, table.bytes(), &table);
     super::set_owner(Some(&server.path));
+    crate::memory::front::set_enabled(true);
     let authority = Authority::s3(
         "bucket",
         &crate::storage::S3Options {
@@ -487,8 +500,14 @@ fn a_reader_holding_the_payload_keeps_its_credit_until_the_last_drop() {
         1,
         "the credit went with the entry, not the payload"
     );
-    assert_eq!(&reader[..], b"0123456789");
+    let another = reader.clone();
     drop(reader);
+    std::thread::spawn(move || {
+        assert_eq!(&another[..], b"0123456789");
+        drop(another);
+    })
+    .join()
+    .unwrap();
     flush_all();
     assert_eq!(server.memory()["records"], 0);
     super::set_owner(None);
@@ -501,6 +520,7 @@ fn a_refused_private_publish_returns_its_receipt() {
     let table = Table::new();
     let server = Server::start(1, 100 * MIB, 25 * MIB, table.bytes(), &table);
     super::set_owner(Some(&server.path));
+    crate::memory::front::set_enabled(true);
     let tag: std::sync::Arc<str> = std::sync::Arc::from("\"12345678901234567890123456789012\"");
     // The private pool is this thread's, sized as a session configures it.
     super::super::set_capacity(64 * 1024);
@@ -523,50 +543,101 @@ fn a_refused_private_publish_returns_its_receipt() {
     super::set_owner(None);
 }
 
-/// The read window's permit: execution credit for the open's life, scaled
-/// to what the ledger funded, refused below the minimum window.
 #[test]
-fn a_read_window_takes_execution_credit_and_scales_to_the_grant() {
-    use crate::memory::front::{
-        acquire, flush_all, release, set_enabled, Credit, WindowPermit, MINIMUM_WINDOW,
-    };
+fn execution_credit_funds_the_entire_buffer_and_drains_before_the_next_open() {
+    use crate::memory::front::{flush_all, set_enabled, ExecutionPermit, MINIMUM_WINDOW};
     let table = Table::new();
-    let server = Server::start(1, 2 * MIB, 0, table.bytes(), &table);
+    let server = Server::start(1, MINIMUM_WINDOW, 0, table.bytes(), &table);
     super::set_owner(Some(&server.path));
     set_enabled(true);
-    // Not enabled: the full window, unfunded.
-    set_enabled(false);
-    assert_eq!(WindowPermit::take(4 * MIB).unwrap().bytes(), 4 * MIB);
-    set_enabled(true);
-    // Four asked, two funded: the reader scales its slots to two.
-    let permit = WindowPermit::take(4 * MIB).unwrap();
-    assert_eq!(permit.bytes(), 2 * MIB);
-    assert_eq!(server.memory()["execution_bytes"], 2 * MIB);
+    assert!(ExecutionPermit::take(2 * MINIMUM_WINDOW).is_err());
+    let permit = ExecutionPermit::take(MINIMUM_WINDOW).unwrap();
+    assert_eq!(server.memory()["execution_bytes"], MINIMUM_WINDOW);
     drop(permit);
+    let next = ExecutionPermit::take(MINIMUM_WINDOW).expect("release preceding window first");
+    assert_eq!(server.memory()["records"], 1);
+    drop(next);
     flush_all();
-    assert_eq!(server.memory()["records"], 0, "released with the open");
-    // Below the minimum window even one slot cannot be funded: all but
-    // 100 KiB of the cap is held as retention.
-    let Credit::Granted(held) = acquire(2 * MIB - 100 * 1024) else {
-        panic!("granted");
-    };
-    assert!(WindowPermit::take(MINIMUM_WINDOW).is_err());
-    release(held);
-    flush_all();
+    assert_eq!(server.memory()["records"], 0);
+
     super::set_owner(None);
-    // Enabled with no owner to ask: refused, never the full window.
-    assert!(WindowPermit::take(4 * MIB).is_err());
+    assert!(ExecutionPermit::take(MINIMUM_WINDOW).is_err());
 }
 
 #[test]
-fn a_cap_below_the_minimum_window_refuses_every_window() {
-    use crate::memory::front::{set_enabled, WindowPermit};
+fn borrowed_credit_follows_the_last_slice() {
+    use crate::memory::front::{flush_all, set_enabled, MINIMUM_WINDOW};
+    use crate::memory::read::ReadBudget;
+    let table = Table::new();
+    let server = Server::start(1, MINIMUM_WINDOW, 0, table.bytes(), &table);
+    super::set_owner(Some(&server.path));
+    set_enabled(true);
+    let budget = ReadBudget::start().unwrap().unwrap();
+    let first = budget
+        .claim(MINIMUM_WINDOW)
+        .unwrap()
+        .into_bytes(vec![0; MINIMUM_WINDOW as usize]);
+    let tail = first.slice(64..);
+    drop(first);
+    assert!(
+        budget.claim(1).is_err(),
+        "the slice still owns the funded bytes"
+    );
+    drop(budget);
+    flush_all();
+    assert_eq!(server.memory()["execution_bytes"], MINIMUM_WINDOW);
+    std::thread::spawn(move || drop(tail)).join().unwrap();
+    flush_all();
+    assert_eq!(server.memory()["records"], 0);
+}
+
+#[test]
+fn a_cap_below_the_minimum_window_refuses_the_open() {
+    use crate::memory::front::set_enabled;
+    use crate::memory::read::ReadBudget;
     let table = Table::new();
     let server = Server::start(1, 100 * 1024, 0, table.bytes(), &table);
     super::set_owner(Some(&server.path));
     set_enabled(true);
-    assert!(WindowPermit::take(4 * MIB).is_err());
+    assert!(ReadBudget::start().is_err());
     assert_eq!(server.memory()["records"], 0);
     assert!(server.memory()["refused"].as_u64().unwrap() >= 1);
-    super::set_owner(None);
+}
+
+#[test]
+fn reserve_and_release_refresh_epoch_after_owner_replacement() {
+    let table = Table::new();
+    let first = Server::start(1, MIB, 0, table.bytes(), &table);
+    let client = first.client();
+    assert_eq!(client.register(), Some(Budget::On));
+    let original = client.reserve(GrantClass::Execution, 64).unwrap();
+    drop(first);
+    let second = Server::start(2, MIB, 0, table.bytes(), &table);
+    let client = second.client();
+    let next = client
+        .reserve(GrantClass::Execution, 64)
+        .expect("retry under epoch 2");
+    assert_eq!(second.memory()["execution_bytes"], 128);
+    super::EPOCH.set(1);
+    assert_eq!(
+        client.release(original.id),
+        Some(super::ReleaseOutcome::Released)
+    );
+    assert_eq!(
+        client.release(next.id),
+        Some(super::ReleaseOutcome::Released)
+    );
+    assert_eq!(second.memory()["records"], 0);
+}
+
+#[test]
+fn a_declined_upload_leaves_no_body_or_resident_charge() {
+    let table = Table::new();
+    let server = Server::start(1, 16, 0, table.bytes(), &table);
+    let client = server.client();
+    let tag = r#""0123456789abcdef0123456789abcdef""#;
+    client.publish([1; 32], 32, tag, 0, &[7; 32]);
+    assert_eq!(server.memory()["records"], 0);
+    assert_eq!(server.memory()["refused"], 1);
+    assert!(client.lookup([1; 32], 32, tag, 0, 8).is_none());
 }

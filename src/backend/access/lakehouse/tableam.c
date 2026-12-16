@@ -988,7 +988,7 @@ lakehouse_xact_callback(XactEvent event, void *arg)
 									break;
 								if (nst == 2)
 									ereport(ERROR,
-											(errcode(ERRCODE_DATA_EXCEPTION),
+											(errcode(lakehouse_rows_error_sqlstate(nst_err, ERRCODE_DATA_EXCEPTION)),
 											 errmsg("lakehouse: COW rewrite read failed in %s: %s",
 													tf->path,
 													nst_err[0] != '\0' ? nst_err : "unknown error")));
@@ -6411,7 +6411,7 @@ lakehouse_tuple_fetch_row_version(Relation rel, ItemPointer tid,
 				break;
 			if (nst == 2)
 				ereport(ERROR,
-						(errcode(ERRCODE_DATA_EXCEPTION),
+						(errcode(lakehouse_rows_error_sqlstate(nst_err, ERRCODE_DATA_EXCEPTION)),
 						 errmsg("lakehouse: row-version fetch read failed: %s",
 								nst_err[0] != '\0' ? nst_err : "unknown error")));
 		}

@@ -840,6 +840,17 @@ impl StorageIo {
         self.get_bytes_with_meta(key, None).map(|(bytes, _)| bytes)
     }
 
+    /// Consume an eager Parquet body only after its length is verified
+    /// against the execution credit already held by the caller.
+    pub(crate) fn get_parquet_bytes_exact(
+        &self,
+        key: &str,
+        len: u64,
+    ) -> Result<Vec<u8>, StorageError> {
+        self.whole_with_meta(key, None, None, Some(len))
+            .map(|(bytes, _)| bytes)
+    }
+
     /// `get_bytes`, also returning what the response carries about the
     /// object: its `ETag`, when the store sent one. Same request and
     /// accounting. With `if_match` the read is bound to that validator: a
@@ -920,7 +931,7 @@ impl StorageIo {
         .await
         .map_err(StorageError::from_provider_read)?;
         if proof.is_some_and(|permit| !permit.observed())
-            || (checked && response.range != (0..response.meta.size))
+            || ((checked || expected.is_some()) && response.range != (0..response.meta.size))
             || expected.is_some_and(|n| response.meta.size != n)
         {
             return Err(StorageError::Precondition(
@@ -934,9 +945,14 @@ impl StorageIo {
         if let Some(stop) = self.read_interrupt() {
             stop.check()?;
         }
-        let bytes = measure(|p| &mut p.whole_body_ns, response.bytes())
-            .await
-            .map_err(StorageError::from_provider_read)?;
+        let bytes = if expected.is_some() && crate::memory::front::enabled() {
+            measure(|p| &mut p.whole_body_ns, collect_range_body(response)).await?
+        } else {
+            measure(|p| &mut p.whole_body_ns, response.bytes())
+                .await
+                .map_err(StorageError::from_provider_read)?
+                .to_vec()
+        };
         origin_record(|o| {
             o.whole_gets += 1;
             o.whole_bytes += bytes.len() as u64;
@@ -946,7 +962,7 @@ impl StorageIo {
                 "whole metadata length differs".into(),
             ));
         }
-        Ok((bytes.to_vec(), meta))
+        Ok((bytes, meta))
     }
 
     /// The one-byte conditional GET of a stored object (spec 23 §6, spec 21
@@ -1134,6 +1150,13 @@ impl StorageIo {
         {
             return Err(StorageError::Precondition("unexpected data range".into()));
         }
+        if crate::memory::front::enabled()
+            && response.range.end.saturating_sub(response.range.start) > len
+        {
+            return Err(StorageError::Decode(
+                "object range exceeds its funded size".into(),
+            ));
+        }
         let meta = ObjectMetadata {
             size: response.meta.size,
             e_tag: response.meta.e_tag.clone(),
@@ -1320,6 +1343,21 @@ impl StorageIo {
 /// Validate the delivered body before it can become a cache entry.
 async fn collect_range_body(result: object_store::GetResult) -> Result<Vec<u8>, StorageError> {
     if matches!(&result.payload, object_store::GetResultPayload::File(..)) {
+        if crate::memory::front::enabled() {
+            use std::io::{Read, Seek, SeekFrom};
+            let object_store::GetResultPayload::File(mut file, _) = result.payload else {
+                unreachable!("payload matched File");
+            };
+            let len = usize::try_from(result.range.end.saturating_sub(result.range.start))
+                .map_err(|_| {
+                    StorageError::Decode("object range exceeds addressable size".into())
+                })?;
+            let mut bytes = vec![0; len];
+            file.seek(SeekFrom::Start(result.range.start))
+                .and_then(|_| file.read_exact(&mut bytes))
+                .map_err(|error| StorageError::Http(error.to_string()))?;
+            return Ok(bytes);
+        }
         // A `file://` store: the SDK's direct file read detects truncation.
         // Its stream can repeatedly yield empty chunks if the file shrinks
         // after opening. No provider request was made; the metadata the
@@ -1335,7 +1373,13 @@ async fn collect_range_body(result: object_store::GetResult) -> Result<Vec<u8>, 
     // uses the resulting range as a size hint without enforcing body length.
     let mut remaining = result.range.end - result.range.start;
     let mut stream = result.into_stream();
-    let mut bytes = Vec::new();
+    let mut bytes = if crate::memory::front::enabled() {
+        let len = usize::try_from(remaining)
+            .map_err(|_| StorageError::Decode("object range exceeds addressable size".into()))?;
+        Vec::with_capacity(len)
+    } else {
+        Vec::new()
+    };
     while let Some(chunk) = std::future::poll_fn(|cx| stream.as_mut().poll_next(cx)).await {
         let chunk = chunk.map_err(StorageError::from_provider_read)?;
         remaining = remaining

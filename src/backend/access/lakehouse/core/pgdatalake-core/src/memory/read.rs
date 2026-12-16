@@ -1,0 +1,98 @@
+//! Execution credit for raw Parquet buffers. An open reserves one demand
+//! window. Independent or overlapping reads debit it before allocation;
+//! larger requests get their own exact credit. Bytes carries each receipt
+//! through slices, decoder handoff, and early cancellation.
+
+use crate::memory::front::{self, ExecutionPermit, MINIMUM_WINDOW};
+use crate::storage::StorageError;
+use bytes::Bytes;
+use std::sync::{
+    atomic::{AtomicU64, Ordering},
+    Arc,
+};
+
+pub(crate) struct ReadBudget {
+    available: AtomicU64,
+    _permit: ExecutionPermit,
+}
+
+impl ReadBudget {
+    pub(crate) fn start() -> Result<Option<Arc<Self>>, StorageError> {
+        if !front::enabled() {
+            return Ok(None);
+        }
+        let permit = ExecutionPermit::take(MINIMUM_WINDOW)?;
+        Ok(Some(Arc::new(Self {
+            available: AtomicU64::new(MINIMUM_WINDOW),
+            _permit: permit,
+        })))
+    }
+
+    pub(crate) fn claim(self: &Arc<Self>, bytes: u64) -> Result<BufferPermit, StorageError> {
+        let free = self
+            .available
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |free| {
+                Some(free.saturating_sub(bytes))
+            })
+            .expect("a debit always has a result");
+        let from_window = free.min(bytes);
+        let debit = WindowDebit {
+            budget: Arc::clone(self),
+            bytes: from_window,
+        };
+        let extra = if bytes > from_window {
+            Some(ExecutionPermit::take(bytes - from_window)?)
+        } else {
+            None
+        };
+        Ok(BufferPermit {
+            _debit: Some(debit),
+            _extra: extra,
+        })
+    }
+}
+
+pub(crate) struct BufferPermit {
+    _debit: Option<WindowDebit>,
+    _extra: Option<ExecutionPermit>,
+}
+
+impl BufferPermit {
+    pub(crate) fn exact(bytes: u64) -> Result<Self, StorageError> {
+        Ok(Self {
+            _debit: None,
+            _extra: Some(ExecutionPermit::take(bytes)?),
+        })
+    }
+
+    pub(crate) fn into_bytes(self, bytes: Vec<u8>) -> Bytes {
+        Bytes::from_owner(FundedBuffer {
+            bytes,
+            _permit: self,
+        })
+    }
+}
+
+struct WindowDebit {
+    budget: Arc<ReadBudget>,
+    bytes: u64,
+}
+
+impl Drop for WindowDebit {
+    fn drop(&mut self) {
+        self.budget
+            .available
+            .fetch_add(self.bytes, Ordering::Relaxed);
+    }
+}
+
+struct FundedBuffer {
+    bytes: Vec<u8>,
+    _permit: BufferPermit,
+}
+
+impl AsRef<[u8]> for FundedBuffer {
+    fn as_ref(&self) -> &[u8] {
+        &self.bytes
+    }
+}

@@ -22,6 +22,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use crate::cache::BlockCache;
 use crate::catalog::metadata::IcebergType;
+use crate::memory::read::{BufferPermit, ReadBudget};
 use crate::read_parallel::{read_footer, FooterFetch};
 use crate::read_profile::{self, ParquetRangePath};
 use crate::storage::{StorageError, StorageIo};
@@ -49,9 +50,6 @@ const PARQUET_TOTAL_WINDOW_BUDGET: u64 = PARQUET_WINDOW_SLOTS as u64 * PARQUET_W
 const PARQUET_MAX_BUDGETED_SLOTS: usize =
     (PARQUET_TOTAL_WINDOW_BUDGET / PARQUET_GROWTH_PROBE) as usize;
 pub const PG_DATALAKE_RANGE_PREFETCH_MAX: usize = 16;
-/// An eager whole-object read of undeclared length asks for this much
-/// execution credit (memory plan M1): the transport's largest body.
-const EAGER_FALLBACK_BYTES: u64 = 8 * 1024 * 1024;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct WindowBudget {
@@ -161,6 +159,7 @@ struct RangedReader {
     key: String,
     len: u64,
     ahead: Arc<ReadAhead>,
+    read_budget: Option<Arc<ReadBudget>>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -183,35 +182,6 @@ struct ReadAhead {
     // Arrow and the Parquet header reader can stringify an I/O error.
     // Keep the first storage failure shared only by this open's readers.
     storage_failure: OnceLock<StorageError>,
-    /// The execution credit for this open's read windows (memory plan M1),
-    /// held for the open's life and released when it ends.
-    window_permit: Mutex<Option<crate::memory::front::WindowPermit>>,
-}
-
-impl ReadAhead {
-    /// Fund this open's read windows before they are planned (memory plan
-    /// M1): the budget's bytes as execution credit, scaled to what the
-    /// ledger funded; below the minimum window the open fails with the
-    /// error the host maps to SQLSTATE 53400.
-    fn permit_window(&self, budget: WindowBudget) -> Result<WindowBudget, StorageError> {
-        if self.growth.get().is_some() {
-            return Ok(budget);
-        }
-        let want = (budget.slots as u64).saturating_mul(budget.bytes_per_slot);
-        let permit = crate::memory::front::WindowPermit::take(want).map_err(|()| {
-            StorageError::MemoryBudgetExhausted(format!(
-                "{} bytes for a read window",
-                want.max(crate::memory::front::MINIMUM_WINDOW)
-            ))
-        })?;
-        let bytes_per_slot =
-            (permit.bytes() / budget.slots as u64 / PARQUET_READ_AHEAD).max(1) * PARQUET_READ_AHEAD;
-        *self.window_permit.lock().unwrap() = Some(permit);
-        Ok(WindowBudget {
-            bytes_per_slot,
-            ..budget
-        })
-    }
 }
 
 struct TouchingPair {
@@ -493,6 +463,7 @@ impl RangedReader {
             key: key.to_owned(),
             len,
             ahead: Arc::default(),
+            read_budget: None,
         }
     }
 
@@ -545,6 +516,26 @@ impl RangedReader {
         };
         read_profile::add_parquet_range(path, len);
         Ok(bytes)
+    }
+
+    fn fetch_funded(
+        &self,
+        budget: &Arc<ReadBudget>,
+        range: Range<u64>,
+        path: ParquetRangePath,
+    ) -> Result<Bytes, StorageError> {
+        if let Some(interrupt) = self.io.read_interrupt() {
+            interrupt.check()?;
+        }
+        // A tiered socket reply carries a trailing tier byte. It is
+        // removed before handoff, but its capacity remains live.
+        let permit = budget
+            .claim((range.end - range.start).saturating_add(1))
+            .inspect_err(|error| {
+                let _ = self.ahead.storage_failure.set(error.clone());
+            })?;
+        let data = self.fetch(range, path)?;
+        Ok(permit.into_bytes(data))
     }
 
     fn fetch_small_ranges(&self, ranges: &[Range<u64>]) -> Result<Vec<Bytes>, StorageError> {
@@ -887,15 +878,6 @@ impl RangedReader {
                 _ => windows.legacy = Some(window),
             }
         }
-        let budget = match self.ahead.permit_window(budget) {
-            Ok(budget) => budget,
-            Err(error) => {
-                // The open keeps its ordinary windows; the failure is this
-                // open's, shared by its readers.
-                let _ = self.ahead.storage_failure.set(error);
-                return;
-            }
-        };
         let _ = self.ahead.growth.set(budget);
     }
 
@@ -1316,6 +1298,11 @@ impl ChunkReader for RangedReader {
             .checked_add(length as u64)
             .filter(|end| *end <= self.len)
             .ok_or_else(|| ParquetError::EOF("Parquet object range is outside the file".into()))?;
+        if let Some(budget) = &self.read_budget {
+            return self
+                .fetch_funded(budget, start..end, ParquetRangePath::Exact)
+                .map_err(|error| ParquetError::External(Box::new(error)));
+        }
         if let Some(bytes) = self
             .read_touching_pair(start..end)
             .map_err(|error| ParquetError::External(Box::new(error)))?
@@ -1486,7 +1473,20 @@ impl StdRead for RangedSeqRead {
             return Ok(0);
         }
         if self.buffer.is_empty() {
-            self.buffer = if let Some(end) = self.readahead_end.filter(|end| self.pos < *end) {
+            self.buffer = if let Some(budget) = &self.reader.read_budget {
+                let end = self
+                    .readahead_end
+                    .filter(|&end| self.pos < end)
+                    .unwrap_or(self.reader.len);
+                let size = PARQUET_READ_AHEAD.min(end - self.pos);
+                self.reader
+                    .fetch_funded(
+                        budget,
+                        self.pos..self.pos + size,
+                        ParquetRangePath::SequentialExact,
+                    )
+                    .map_err(io::Error::other)?
+            } else if let Some(end) = self.readahead_end.filter(|end| self.pos < *end) {
                 let window_end = self.pos + PARQUET_READ_AHEAD.min(end - self.pos);
                 let demand = self.pos..window_end;
                 if let Some(bytes) = self
@@ -2591,10 +2591,6 @@ pub struct ParquetRows {
     /// Scans decode row groups on demand. `open_all` validates the entire
     /// delete file at open and supplies an eager iterator.
     batches: BatchSource,
-    /// The eager path's whole-object buffer, funded as execution credit
-    /// (memory plan M1) for the stream's life; the projected path keeps
-    /// its own permit in its read-ahead state.
-    _window_permit: Option<crate::memory::front::WindowPermit>,
     current: Option<RecordBatch>,
     row: usize,
     column_names: Vec<String>,
@@ -2648,7 +2644,6 @@ impl ParquetRows {
     ) -> Self {
         Self {
             batches: BatchSource::Reading(Box::new(batches)),
-            _window_permit: None,
             current: None,
             row: 0,
             column_names: vec!["s".to_owned()],
@@ -2889,9 +2884,20 @@ impl ParquetRows {
         // GETs); column chunks are fetched per projected column when the
         // reader materializes — the whole-file get_bytes this used to do
         // fetched every column of every row group regardless.
-        let Some(file_len) = io.declared_len() else {
-            let file_len = io.stat_len(key)?;
-            let ranged = RangedReader::new(io, cache, key, file_len);
+        if crate::memory::front::enabled() {
+            if let Some(interrupt) = io.read_interrupt() {
+                interrupt.check()?;
+            }
+        }
+        let read_budget = ReadBudget::start()?;
+        let declared = io.declared_len();
+        if read_budget.is_some() || declared.is_none() {
+            let file_len = match declared {
+                Some(len) => len,
+                None => io.stat_len(key)?,
+            };
+            let mut ranged = RangedReader::new(io, cache, key, file_len);
+            ranged.read_budget = read_budget;
             // An embedded Arrow schema is a hint, so read scoped types from the
             // physical Parquet schema instead of accepting reinterpretations.
             let options = ArrowReaderOptions::new().with_skip_arrow_metadata(binding.is_some());
@@ -2902,7 +2908,8 @@ impl ParquetRows {
             return Self::open_projected(
                 ranged, builder, projection, deletes, predicate, binding, columns, guarded,
             );
-        };
+        }
+        let file_len = declared.expect("the declared-length path requires a length");
         // The manifest declares the length (spec 23 §5): no HEAD. The footer
         // ranges take the cache the builder's own reads would have, so a
         // statement that opens the file again is served what it already read.
@@ -3072,29 +3079,31 @@ impl ParquetRows {
             || (Vec::new(), Vec::new()),
             |&end| projected_chunks_with_groups(builder.metadata(), &proj_mask, end),
         );
-        let mut budget = if io.read_window_growth == ReadWindowGrowth::Off || chunks.is_empty() {
-            None
-        } else {
-            let leaf_count = (0..builder.parquet_schema().num_columns())
-                .filter(|&index| proj_mask.leaf_included(index))
-                .take(PARQUET_MAX_BUDGETED_SLOTS + 1)
-                .count();
-            WindowBudget::for_projection(io.read_window_growth, leaf_count).map(|mut budget| {
-                // In an unfiltered (or pruning-only) single row group, each
-                // selected chunk is consumed in order. Once continuation is
-                // observed (batch 1+ of file 1, or at open on a later file),
-                // fill an existing slot in one request instead of repeating
-                // 8 KiB header and 64 KiB growth-probe GETs — for both narrow
-                // (1..=4 leaves) and wide (5..=64 leaves) projections.
-                budget.fill_on_continued_miss = budget.slots >= 1
-                    && builder.metadata().num_row_groups() == 1
-                    && predicate.is_none_or(crate::scan::ScanPredicate::is_pruning_only)
-                    && deletes.positions.is_empty()
-                    && deletes.equality.is_empty()
-                    && deletes.deletion_vector.is_none();
-                budget
-            })
-        };
+        let budgeted = ranged.read_budget.is_some();
+        let mut budget =
+            if budgeted || io.read_window_growth == ReadWindowGrowth::Off || chunks.is_empty() {
+                None
+            } else {
+                let leaf_count = (0..builder.parquet_schema().num_columns())
+                    .filter(|&index| proj_mask.leaf_included(index))
+                    .take(PARQUET_MAX_BUDGETED_SLOTS + 1)
+                    .count();
+                WindowBudget::for_projection(io.read_window_growth, leaf_count).map(|mut budget| {
+                    // In an unfiltered (or pruning-only) single row group, each
+                    // selected chunk is consumed in order. Once continuation is
+                    // observed (batch 1+ of file 1, or at open on a later file),
+                    // fill an existing slot in one request instead of repeating
+                    // 8 KiB header and 64 KiB growth-probe GETs — for both narrow
+                    // (1..=4 leaves) and wide (5..=64 leaves) projections.
+                    budget.fill_on_continued_miss = budget.slots >= 1
+                        && builder.metadata().num_row_groups() == 1
+                        && predicate.is_none_or(crate::scan::ScanPredicate::is_pruning_only)
+                        && deletes.positions.is_empty()
+                        && deletes.equality.is_empty()
+                        && deletes.deletion_vector.is_none();
+                    budget
+                })
+            };
         let eligible = budget.is_some_and(|budget| budget.fill_on_continued_miss);
         let promote_at_open = io
             .read_window_growth
@@ -3141,21 +3150,13 @@ impl ParquetRows {
         let _ = ranged.ahead.prefetch_allowed.set(prefetch_allowed);
         let _ = ranged.ahead.chunk_groups.set(chunk_groups);
         let _ = ranged.ahead.projected_chunks.set(chunks);
-        // Every open funds its read window before it reads (memory plan
-        // M1): the growth budget when windows will be planned, otherwise
-        // the single window a stream fetches at a time. An open that cannot
-        // fund even the minimum fails here, before any provider read.
-        let window = budget.unwrap_or(WindowBudget {
-            slots: 1,
-            ..WindowBudget::ORDINARY
-        });
-        let funded = ranged.ahead.permit_window(window)?;
-        if budget.is_some() && promote_at_open {
-            let _ = ranged.ahead.growth.set(funded);
+        if let Some(budget) = budget.filter(|_| promote_at_open) {
+            let _ = ranged.ahead.growth.set(budget);
         }
-        let coalescing_projection =
-            (io.read_coalescing || io.parallel_small_ranges).then(|| proj_mask.clone());
-        let continued = if io.group_read_policy.enabled(io.read_coalescing)
+        let coalescing_projection = (!budgeted && (io.read_coalescing || io.parallel_small_ranges))
+            .then(|| proj_mask.clone());
+        let continued = if !budgeted
+            && io.group_read_policy.enabled(io.read_coalescing)
             && predicate.is_none()
             && deletes.positions.is_empty()
             && deletes.equality.is_empty()
@@ -3393,7 +3394,6 @@ impl ParquetRows {
                 Some(rows) => BatchSource::Pruned(batches, rows),
                 None => BatchSource::Reading(batches),
             },
-            _window_permit: None,
             current: None,
             row: 0,
             column_names,
@@ -3421,24 +3421,26 @@ impl ParquetRows {
         key: &str,
         binding: Option<ScopedFields<'_>>,
     ) -> Result<Self, StorageError> {
-        // The eager path holds the whole object: its buffer is funded as
-        // execution credit before the read, for the stream's life.
-        let want = io.declared_len().unwrap_or(EAGER_FALLBACK_BYTES);
-        let window_permit = crate::memory::front::WindowPermit::take(want).map_err(|()| {
-            StorageError::MemoryBudgetExhausted(format!(
-                "{} bytes for an eager read window",
-                want.max(crate::memory::front::MINIMUM_WINDOW)
-            ))
-        })?;
-        let raw = io.get_bytes(key)?;
+        let raw = if crate::memory::front::enabled() {
+            if let Some(interrupt) = io.read_interrupt() {
+                interrupt.check()?;
+            }
+            let len = match io.declared_len() {
+                Some(len) => len,
+                None => io.stat_len(key)?,
+            };
+            let permit = BufferPermit::exact(len)?;
+            permit.into_bytes(io.get_parquet_bytes_exact(key, len)?)
+        } else {
+            Bytes::from(io.get_bytes(key)?)
+        };
         let cancellation = io.native_cancellation();
         if let Some(token) = cancellation {
             token.check()?;
         }
         let options = ArrowReaderOptions::new().with_skip_arrow_metadata(binding.is_some());
-        let builder =
-            ParquetRecordBatchReaderBuilder::try_new_with_options(Bytes::from(raw), options)
-                .map_err(|e| StorageError::Decode(format!("parquet open: {e}")))?;
+        let builder = ParquetRecordBatchReaderBuilder::try_new_with_options(raw, options)
+            .map_err(|e| StorageError::Decode(format!("parquet open: {e}")))?;
         let logical_names =
             logical_parquet_names(builder.parquet_schema(), builder.schema(), binding)?;
         let mut columns = Vec::with_capacity(logical_names.len());
@@ -3482,7 +3484,6 @@ impl ParquetRows {
         Ok(Self {
             num_rows_in_current: 0,
             batches: BatchSource::Reading(batches),
-            _window_permit: Some(window_permit),
             current: None,
             row: 0,
             column_names: names,

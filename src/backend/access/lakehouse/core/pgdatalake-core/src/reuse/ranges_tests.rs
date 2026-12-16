@@ -1138,3 +1138,26 @@ fn multiple_verified_waiters_retire_independently_on_one_opening() {
     );
     assert_eq!(origin.mark(), mark);
 }
+
+#[test]
+fn a_spill_retry_cannot_replace_a_file_with_partial_credit() {
+    let owner = ReaderCache::new(2 * OVERHEAD + 8, 0);
+    let tag = Arc::<str>::from(r#""0123456789abcdef0123456789abcdef""#);
+    let id = [1; 32];
+    owner.publish(id, 8, &tag, 0, &[1; 4]);
+    let charge = owner.plan(id, 8, &tag, 0, &[1; 8]).unwrap();
+    assert_eq!(charge, OVERHEAD + 4);
+    let dead = owner.publish_funded(
+        id,
+        8,
+        &tag,
+        0,
+        &[1; 8],
+        Some(RetentionReservation {
+            id: 7,
+            bytes: charge,
+        }),
+    );
+    assert_eq!(dead, [7]);
+    assert_eq!(owner.memory_stats().charged, 0);
+}

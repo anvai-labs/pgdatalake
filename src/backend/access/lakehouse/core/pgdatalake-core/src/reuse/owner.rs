@@ -1,6 +1,9 @@
 //! Host-neutral ownership and policy. Neither a session nor a cache entry
 //! carries authority to serve bytes to the next open.
-use super::{cold, locked, Id, Index, Insert, Pool, RangeWaitMeter, Tier, ValidationProbe};
+use super::{
+    cold, locked, Id, Index, Insert, Pool, RangeWaitMeter, RetentionReservation, Tier,
+    ValidationProbe,
+};
 use std::sync::Arc;
 
 /// One budget per host. Clone this handle into independent reader threads.
@@ -261,7 +264,9 @@ impl ReaderCache {
             return Vec::new();
         };
         let reservation = match crate::memory::front::acquire(charge) {
-            crate::memory::front::Credit::Granted(reservation) => Some(reservation),
+            crate::memory::front::Credit::Granted(id) => {
+                Some(RetentionReservation { id, bytes: charge })
+            }
             // Optional retention is the first thing pressure gives up.
             crate::memory::front::Credit::Refused => {
                 locked(&self.pool).rejected_bytes += charge;
@@ -282,7 +287,7 @@ impl ReaderCache {
         tag: &Arc<str>,
         offset: u64,
         data: &[u8],
-        reservation: Option<u64>,
+        reservation: Option<RetentionReservation>,
     ) -> Vec<u64> {
         let mut dead = Vec::new();
         if data.is_empty()
@@ -290,7 +295,7 @@ impl ReaderCache {
                 .checked_add(data.len() as u64)
                 .is_none_or(|end| end > len)
         {
-            dead.extend(reservation);
+            dead.extend(reservation.map(|credit| credit.id));
             return dead;
         }
         let mut index = locked(&self.pool);
@@ -298,7 +303,7 @@ impl ReaderCache {
         // racing the spill may still return their authorized provider data.
         if index.pending_spill != 0 {
             drop(index);
-            dead.extend(reservation);
+            dead.extend(reservation.map(|credit| credit.id));
             return dead;
         }
         loop {

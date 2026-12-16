@@ -64,6 +64,12 @@ static int	memory_total_kb;
 static double memory_execution_reserve = 0.25;
 static void *memory_table;
 
+static void
+assign_memory_budget(bool enabled, void *extra)
+{
+	pg_datalake_instance_owner(NULL, enabled);
+}
+
 static uint64
 memory_total_bytes(void)
 {
@@ -159,17 +165,21 @@ lakehouse_instance_cache_guc_init(void)
 	/*
 	 * One cluster configuration authority for the budget: the pair is read
 	 * from the configuration file by the owner, never set per session. The
-	 * check hook reads the new value; the assign hooks are not used.
+	 * enable hook also covers reads before a scan attaches its socket.
 	 */
 	{
-		GucContext	preloaded = process_shared_preload_libraries_in_progress;
+#ifdef __linux__
+		bool		preloaded = process_shared_preload_libraries_in_progress;
+#else
+		bool		preloaded = false;
+#endif
 		GucContext	enable_context = preloaded ? PGC_POSTMASTER : PGC_INTERNAL;
 		GucContext	budget_context = preloaded ? PGC_SIGHUP : PGC_INTERNAL;
 
 		DefineCustomBoolVariable("lakehouse.memory_budget",
 								 "Enable the tracked lakehouse memory budget.",
 								 "The owner keeps its ledger in shared memory; restart to change.",
-								 &memory_budget, false, enable_context, 0, NULL, NULL, NULL);
+								 &memory_budget, false, enable_context, 0, NULL, assign_memory_budget, NULL);
 		DefineCustomIntVariable("lakehouse.memory_total",
 								"Hard cap for tracked lakehouse memory (0 admits no retention).",
 								"A reload target the owner applies as a live limit.",
@@ -536,25 +546,29 @@ attach_client(const LakehouseOptions *opts, const ScanSession *leader)
 			address = path;
 	}
 #endif
-#ifdef __linux__
 
-	/*
-	 * The budget belongs to the backend, not to one scan: the owner's address
-	 * stays on the thread beyond this configuration, and is refreshed at
-	 * every one, so an owner replaced meanwhile is found again.
-	 */
-	if (memory_budget && IsUnderPostmaster &&
-		(AmRegularBackendProcess() || IsParallelWorker()))
-	{
-		char		budget_path[CACHE_PATH_SIZE];
-
-		pg_datalake_instance_owner(cache_address(budget_path, leader != NULL) ? budget_path : NULL,
-								   memory_budget);
-	}
-#endif
 	pg_datalake_instance_attach(address, MyDatabaseId, opts->mapping_role,
 								opts->mapping_server, opts->mapping_oid,
 								opts->endpoint, opts->warehouse, opts->namespace, opts->table);
+}
+
+/*
+ * Admission is a cluster policy independent of remote cache eligibility.
+ * The regular backend can start its owner; workers join that owner.
+ */
+void
+lakehouse_memory_configure(void)
+{
+#ifdef __linux__
+	if (memory_budget && IsUnderPostmaster &&
+		(AmRegularBackendProcess() || IsParallelWorker()))
+	{
+		char		path[CACHE_PATH_SIZE];
+
+		pg_datalake_instance_owner(cache_address(path, AmRegularBackendProcess()) ? path : NULL,
+								   true);
+	}
+#endif
 }
 
 static void
@@ -571,6 +585,7 @@ detach_client(void)
 void
 lakehouse_instance_configure(ScanSession *session, const LakehouseOptions *opts)
 {
+	lakehouse_memory_configure();
 	attach_client(opts, session);
 	pg_datalake_instance_configure(session);
 	detach_client();

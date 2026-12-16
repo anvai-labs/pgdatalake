@@ -214,8 +214,8 @@ fn a_reserve_retried_after_a_lost_reply_returns_the_same_reservation() {
 fn at_table_capacity_nothing_is_overbooked_and_the_drain_slot_stays_free() {
     let mut bytes = table();
     let mut owner = attach(&mut bytes, 7);
-    // Retention may fill at most slots - 1 records.
-    for key in 1..SLOTS as u32 {
+    let retention_limit = SLOTS - 2;
+    for key in 1..=retention_limit as u32 {
         owner
             .reserve(
                 Holder::Backend(backend(42, 100)),
@@ -247,7 +247,7 @@ fn at_table_capacity_nothing_is_overbooked_and_the_drain_slot_stays_free() {
     {
         execution += 1;
     }
-    assert_eq!(execution, 0, "retention already holds slots - 1 records");
+    assert_eq!(execution, 1, "retention leaves room for an ordinary window");
     assert!(owner.drain_free(), "the last record is kept for the drain");
     // A drain reservation is admitted on the last record.
     let drain = owner
@@ -262,7 +262,7 @@ fn at_table_capacity_nothing_is_overbooked_and_the_drain_slot_stays_free() {
     drop(owner);
     let owner = attach(&mut bytes, 8);
     assert_eq!(owner.records(), SLOTS - 1);
-    assert_eq!(owner.usage().retention, (SLOTS as u64 - 1) * MIB);
+    assert_eq!(owner.usage().retention, retention_limit as u64 * MIB);
 }
 
 #[test]
@@ -404,6 +404,14 @@ fn record_owner(table: &mut [u8], pid: u32, started_at: i64) {
     let at = 64;
     table[at..at + 4].copy_from_slice(&pid.to_le_bytes());
     table[at + 4..at + 12].copy_from_slice(&started_at.to_le_bytes());
+    // Mirror the synthetic generation into that owner's funded records.
+    for slot in 0..SLOTS {
+        let at = super::record_offset(SLOTS, slot).unwrap();
+        if table[at + super::R_HOLDER] == super::HOLDER_OWNER {
+            super::put_u32(table, at + super::R_PID, pid);
+            super::put_i64(table, at + super::R_STARTED, started_at);
+        }
+    }
 }
 
 #[test]
@@ -820,7 +828,7 @@ fn grants_and_releases_stay_fast_at_near_full_occupancy() {
     let empty = rate(&mut host, holder, 20_000);
     // All but the drain's record taken.
     for key in 0..slots - 2 {
-        host.reserve(holder, Class::Retention, sized(8), 100_000 + key as u32)
+        host.reserve(holder, Class::Execution, sized(8), 100_000 + key as u32)
             .unwrap();
     }
     assert_eq!(host.records(), slots - 2);
@@ -830,4 +838,82 @@ fn grants_and_releases_stay_fast_at_near_full_occupancy() {
     assert!(empty > 10_000.0, "an empty table at {empty:.0} ops/s");
     assert!(full > 10_000.0, "a near-full table at {full:.0} ops/s");
     drop(host);
+}
+
+#[test]
+fn a_torn_identity_in_a_free_slot_does_not_fence_recovery() {
+    let mut bytes = table();
+    drop(attach(&mut bytes, 7));
+    let slot = super::record_offset(SLOTS, 0).unwrap();
+    super::put_u64(&mut bytes, slot + super::R_ID, 3);
+    bytes[slot + super::R_HOLDER] = super::HOLDER_BACKEND;
+    let mut owner = attach(&mut bytes, 8);
+    assert_eq!(owner.records(), 0);
+    assert!(owner
+        .reserve(Holder::Owner, Class::Execution, sized(16), 1)
+        .is_ok());
+}
+
+#[test]
+fn reattaching_a_recovering_epoch_preserves_its_freeze() {
+    let mut bytes = table();
+    let reader = backend(42, 3);
+    attach(&mut bytes, 7)
+        .reserve(Holder::Backend(reader), Class::Retention, sized(16), 1)
+        .unwrap();
+    {
+        let owner = attach(&mut bytes, 8);
+        assert!(owner.recovering());
+    }
+    let mut owner = attach(&mut bytes, 8);
+    assert!(owner.recovering());
+    assert!(owner
+        .reserve(Holder::Owner, Class::Execution, sized(16), 1)
+        .is_err());
+    owner.registered(reader);
+    assert!(!owner.recovering());
+}
+
+#[test]
+fn a_later_owner_exit_does_not_reap_an_unconfirmed_earlier_owner() {
+    let mut bytes = table();
+    attach(&mut bytes, 7)
+        .reserve(Holder::Owner, Class::Retention, sized(16), 1)
+        .unwrap();
+    record_owner(&mut bytes, 777, 5);
+    {
+        let mut owner = Host::attach_with(
+            &mut bytes,
+            8,
+            limits(100 * MIB, 25 * MIB),
+            NonZeroUsize::new(SLOTS).unwrap(),
+            |_| Liveness::Unknown,
+        )
+        .unwrap();
+        let new = owner
+            .reserve(Holder::Owner, Class::Retention, sized(8), 1)
+            .unwrap();
+        assert_eq!(new.get(), 1, "a new owner has its own replay namespace");
+    }
+    // The immediately preceding owner died. Its grant must be reclaimed
+    // independently from the still-unconfirmed grant held by generation 777.
+    let current_pid = std::process::id();
+    let later_slot = super::record_offset(SLOTS, 1).unwrap();
+    super::put_u32(&mut bytes, later_slot + super::R_PID, 778);
+    super::put_u32(&mut bytes, super::O_OWNER_PID, 778);
+    let mut owner = Host::attach_with(
+        &mut bytes,
+        9,
+        limits(100 * MIB, 25 * MIB),
+        NonZeroUsize::new(SLOTS).unwrap(),
+        |generation| match generation.pid.get() {
+            778 => Liveness::Gone,
+            pid if pid == current_pid => Liveness::Alive,
+            _ => Liveness::Unknown,
+        },
+    )
+    .unwrap();
+    assert_eq!(owner.usage().retention, 16);
+    owner.reconcile_previous_owners(|_| Liveness::Gone);
+    assert_eq!(owner.usage().retention, 0);
 }

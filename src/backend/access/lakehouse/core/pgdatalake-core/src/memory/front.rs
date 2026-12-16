@@ -17,8 +17,11 @@
 use crate::reuse::ranges::instance::{owner_client, Budget, Client, GrantClass, ReleaseOutcome};
 
 #[cfg(feature = "host-integration")]
+type ReleaseQueue = std::sync::Arc<std::sync::Mutex<Vec<u64>>>;
+
+#[cfg(feature = "host-integration")]
 thread_local! {
-    static PENDING: std::cell::RefCell<Vec<u64>> = const { std::cell::RefCell::new(Vec::new()) };
+    static PENDING: ReleaseQueue = std::sync::Arc::default();
     static STATE: std::cell::Cell<State> = const { std::cell::Cell::new(State::Unknown) };
     /// The server's word that the budget is on, kept apart from the owner's
     /// address: an enabled budget with no owner declines retention, it does
@@ -79,45 +82,41 @@ pub(crate) enum Credit {
     Granted(u64),
 }
 
-/// Credit for `bytes` of retention, exactly: the whole amount in the
-/// retention class, or nothing.
+/// Whether this backend was configured to use the cluster ledger.
+pub(crate) fn enabled() -> bool {
+    #[cfg(feature = "host-integration")]
+    return ENABLED.get();
+    #[cfg(not(feature = "host-integration"))]
+    false
+}
+
+#[cfg(feature = "host-integration")]
+fn reserve(class: GrantClass, bytes: u64) -> Option<u64> {
+    let client = client()?;
+    if STATE.get() != State::On {
+        let state = register(&client);
+        STATE.set(state);
+        if state != State::On {
+            return None;
+        }
+    }
+    // A dead cursor may hold the last available record or last bytes.
+    flush(&client);
+    let grant = client.reserve(class, bytes);
+    if grant.is_none() {
+        STATE.set(State::Unknown);
+    }
+    grant.map(|grant| grant.id)
+}
+
+/// Credit for exactly `bytes` of optional retention.
 #[must_use = "a granted reservation must be released when its entries die"]
 #[cfg(feature = "host-integration")]
 pub(crate) fn acquire(bytes: u64) -> Credit {
-    if !ENABLED.with(std::cell::Cell::get) {
+    if !enabled() {
         return Credit::Unbudgeted;
     }
-    let mut state = STATE.with(std::cell::Cell::get);
-    if state == State::Unknown {
-        let Some(client) = client() else {
-            // Enabled with no owner to ask: nothing is retained until one
-            // answers, never the backend's own cap.
-            return Credit::Refused;
-        };
-        state = register(&client);
-        STATE.with(|known| known.set(state));
-    }
-    let State::On = state else {
-        return match state {
-            State::Off => Credit::Unbudgeted,
-            State::Unknown | State::Fenced => Credit::Refused,
-            State::On => unreachable!(),
-        };
-    };
-    let Some(client) = client() else {
-        STATE.with(|known| known.set(State::Unknown));
-        return Credit::Refused;
-    };
-    flush(&client);
-    let granted = client
-        .reserve(GrantClass::Retention, bytes)
-        .map_or(Credit::Refused, |grant| Credit::Granted(grant.id));
-    if granted == Credit::Refused {
-        // A refusal may be the owner's loss as much as its book: the next
-        // request asks again before treating it as either.
-        STATE.with(|known| known.set(State::Unknown));
-    }
-    granted
+    reserve(GrantClass::Retention, bytes).map_or(Credit::Refused, Credit::Granted)
 }
 
 /// Without the host integration there is no owner and no budget.
@@ -130,8 +129,12 @@ pub(crate) fn acquire(bytes: u64) -> Credit {
 /// An entry died: its reservation goes back at the next flush.
 #[cfg(feature = "host-integration")]
 pub(crate) fn release(reservation: u64) {
-    PENDING.with_borrow_mut(|pending| pending.push(reservation));
-    if PENDING.with_borrow(Vec::len) >= BATCH {
+    let ready = PENDING.with(|pending| {
+        let mut pending = pending.lock().unwrap();
+        pending.push(reservation);
+        pending.len() >= BATCH
+    });
+    if ready {
         flush_all();
     }
 }
@@ -142,102 +145,69 @@ pub(crate) fn release(reservation: u64) {
     let _ = reservation;
 }
 
-/// The smallest read window the reader will run with: below it a scan
-/// fails rather than read unvalidated or thrash.
+/// The minimum usable demand window for a projected open.
 pub(crate) const MINIMUM_WINDOW: u64 = 256 * 1024;
 
-/// A stream's read window, funded as execution credit for the open's life
-/// and released when the stream ends. `bytes` is what was funded, which
-/// the reader scales its window slots to.
+/// Returns credit to the queue of the thread that acquired it. A buffer's
+/// final owner may drop elsewhere. This destructor does no socket I/O.
 #[derive(Debug)]
-pub(crate) struct WindowPermit {
-    #[cfg_attr(not(feature = "host-integration"), allow(dead_code))]
-    reservation: Option<u64>,
-    bytes: u64,
+pub(crate) struct ReleaseOnDrop {
+    #[cfg(feature = "host-integration")]
+    id: u64,
+    #[cfg(feature = "host-integration")]
+    queue: ReleaseQueue,
 }
 
-#[cfg(feature = "host-integration")]
-impl WindowPermit {
-    /// Take execution credit for a read window of `want` bytes: the whole
-    /// amount, then half, down to [`MINIMUM_WINDOW`]. `Err` when even that
-    /// is unfunded, or when no owner can be asked under an enabled budget.
-    pub(crate) fn take(want: u64) -> Result<Self, ()> {
-        if !ENABLED.with(std::cell::Cell::get) {
-            return Ok(Self::unfunded(want));
-        }
-        let mut state = STATE.with(std::cell::Cell::get);
-        if state == State::Unknown {
-            let Some(client) = client() else {
-                return if ENABLED.with(std::cell::Cell::get) {
-                    Err(())
-                } else {
-                    Ok(Self::unfunded(want))
-                };
-            };
-            state = register(&client);
-            STATE.with(|known| known.set(state));
-        }
-        match state {
-            State::Off => return Ok(Self::unfunded(want)),
-            State::On => {}
-            State::Unknown | State::Fenced => return Err(()),
-        }
-        let Some(client) = client() else {
-            STATE.with(|known| known.set(State::Unknown));
-            return Err(());
+impl ReleaseOnDrop {
+    pub(crate) fn new(id: u64) -> Self {
+        #[cfg(feature = "host-integration")]
+        return Self {
+            id,
+            queue: PENDING.with(std::sync::Arc::clone),
         };
-        let mut ask = want.max(MINIMUM_WINDOW);
-        loop {
-            if let Some(grant) = client.reserve(GrantClass::Execution, ask) {
-                return Ok(Self {
-                    reservation: Some(grant.id),
-                    bytes: ask,
-                });
-            }
-            if ask <= MINIMUM_WINDOW {
-                STATE.with(|known| known.set(State::Unknown));
-                return Err(());
-            }
-            ask = (ask / 2).max(MINIMUM_WINDOW);
-        }
-    }
-
-    /// The bytes funded.
-    #[must_use]
-    pub(crate) fn bytes(&self) -> u64 {
-        self.bytes
-    }
-
-    fn unfunded(want: u64) -> Self {
-        Self {
-            reservation: None,
-            bytes: want,
+        #[cfg(not(feature = "host-integration"))]
+        {
+            let _ = id;
+            Self {}
         }
     }
 }
 
 #[cfg(feature = "host-integration")]
-impl Drop for WindowPermit {
+impl Drop for ReleaseOnDrop {
     fn drop(&mut self) {
-        if let Some(reservation) = self.reservation {
-            release(reservation);
-        }
+        self.queue.lock().unwrap().push(self.id);
     }
 }
 
-#[cfg(not(feature = "host-integration"))]
-impl WindowPermit {
-    #[allow(clippy::unnecessary_wraps)]
-    pub(crate) fn take(want: u64) -> Result<Self, ()> {
-        Ok(Self {
-            reservation: None,
-            bytes: want,
-        })
-    }
+/// A permit for an exact number of execution bytes.
+#[derive(Debug)]
+pub(crate) struct ExecutionPermit {
+    _grant: Option<ReleaseOnDrop>,
+}
 
-    #[must_use]
-    pub(crate) fn bytes(&self) -> u64 {
-        self.bytes
+impl ExecutionPermit {
+    #[cfg_attr(not(feature = "host-integration"), allow(clippy::unnecessary_wraps))]
+    pub(crate) fn take(bytes: u64) -> Result<Self, crate::storage::StorageError> {
+        #[cfg(feature = "host-integration")]
+        {
+            let grant = if enabled() && bytes != 0 {
+                let id = reserve(GrantClass::Execution, bytes).ok_or_else(|| {
+                    crate::storage::StorageError::MemoryBudgetExhausted(format!(
+                        "{bytes} bytes for a Parquet buffer"
+                    ))
+                })?;
+                Some(ReleaseOnDrop::new(id))
+            } else {
+                None
+            };
+            Ok(Self { _grant: grant })
+        }
+        #[cfg(not(feature = "host-integration"))]
+        {
+            let _ = bytes;
+            Ok(Self { _grant: None })
+        }
     }
 }
 
@@ -248,13 +218,14 @@ impl WindowPermit {
 pub(crate) fn flush_all() {
     #[cfg(feature = "host-integration")]
     if let Some(client) = client() {
+        client.resolve_abandoned();
         flush(&client);
     }
 }
 
 #[cfg(feature = "host-integration")]
 fn flush(client: &Client) {
-    let mut pending: Vec<u64> = PENDING.with_borrow_mut(std::mem::take);
+    let mut pending = PENDING.with(|pending| std::mem::take(&mut *pending.lock().unwrap()));
     let sent = pending
         .iter()
         .take_while(|&&reservation| {
@@ -267,10 +238,10 @@ fn flush(client: &Client) {
     // What no owner completed stays at the front, older than anything
     // released meanwhile.
     pending.drain(..sent);
-    PENDING.with_borrow_mut(|rest| {
-        let mut older = pending;
-        older.extend(rest.iter().copied());
-        *rest = older;
+    PENDING.with(|rest| {
+        let mut rest = rest.lock().unwrap();
+        pending.append(&mut rest);
+        *rest = pending;
     });
 }
 
@@ -284,6 +255,10 @@ mod tests {
         assert_eq!(super::acquire(1024), super::Credit::Unbudgeted);
         super::release(7);
         super::flush_all();
-        assert_eq!(super::PENDING.with_borrow(Vec::len), 1, "kept for an owner");
+        assert_eq!(
+            super::PENDING.with(|pending| pending.lock().unwrap().len()),
+            1,
+            "kept for an owner"
+        );
     }
 }

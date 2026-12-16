@@ -798,6 +798,7 @@ unsafe fn return_read_handle<T>(
 pub unsafe extern "C" fn pg_datalake_scan_free(session: *mut ScanSession) {
     if !session.is_null() {
         drop(unsafe { Box::from_raw(session) });
+        crate::memory::front::flush_all();
     }
 }
 
@@ -2258,6 +2259,7 @@ pub unsafe extern "C" fn pg_datalake_rows_row_groups_total(rows: *const RowsHand
 pub unsafe extern "C" fn pg_datalake_rows_close(rows: *mut RowsHandle) {
     if !rows.is_null() {
         drop(Box::from_raw(rows));
+        crate::memory::front::flush_all();
     }
 }
 
@@ -3492,8 +3494,21 @@ pub unsafe extern "C" fn pg_datalake_instance_reconfigure(
     }
 }
 
-/// Once a second: mounts that left or returned, the free-space floor, and
-/// the unlinks a removed mount queued.
+/// Publish an aligned DSM marker. The host is the only process that has
+/// a mutable view of the segment when this runs.
+pub(crate) fn store_memory_marker(word: &mut [u8; 8], value: u64) {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    // SAFETY: every bit pattern in the initialized bytes is a valid u64.
+    let (_, aligned, _) = unsafe { word.align_to_mut::<u64>() };
+    let [word] = aligned else {
+        panic!("the DSM marker is not aligned");
+    };
+    let address = std::ptr::from_mut(word);
+    assert!((address as usize).is_multiple_of(std::mem::align_of::<AtomicU64>()));
+    // SAFETY: a live, aligned eight-byte word with exclusive access.
+    unsafe { AtomicU64::from_ptr(address) }.store(value.to_le(), Ordering::SeqCst);
+}
+
 /// The bytes of the tracked budget's table for `slots` records (memory plan
 /// M1). Zero when the size is not representable.
 #[no_mangle]
@@ -3543,6 +3558,7 @@ pub extern "C" fn pg_datalake_instance_reconcile() {
     crate::reuse::ranges::instance::local::reconcile();
 }
 
+/// Once a second: refresh mount availability and drain pending unlinks.
 #[no_mangle]
 pub extern "C" fn pg_datalake_instance_maintain() {
     #[cfg(target_os = "linux")]
@@ -3912,6 +3928,7 @@ pub extern "C" fn pg_datalake_core_read_scope_set_running(statement: u64, runnin
 #[no_mangle]
 pub extern "C" fn pg_datalake_core_read_scope_leave(statement: u64) {
     crate::reuse::scope::leave(statement);
+    crate::memory::front::flush_all();
 }
 
 /// Leave every scope: the host's transaction aborted.
@@ -3921,6 +3938,7 @@ pub extern "C" fn pg_datalake_core_read_scope_leave(statement: u64) {
 #[no_mangle]
 pub extern "C" fn pg_datalake_core_read_scope_clear() {
     crate::reuse::scope::clear();
+    crate::memory::front::flush_all();
 }
 
 /// Metadata reuse policy codes (spec 23 §6). `root`, which would serve the
@@ -3963,6 +3981,7 @@ pub extern "C" fn pg_datalake_core_reuse_metadata_set_mode(code: i32) {
 #[no_mangle]
 pub extern "C" fn pg_datalake_core_reuse_max_bytes_set(bytes: i32) {
     crate::reuse::store::global().set_max_bytes(u64::try_from(bytes).unwrap_or(0));
+    crate::memory::front::flush_all();
 }
 
 /// Toggle phase timing on this backend thread.
