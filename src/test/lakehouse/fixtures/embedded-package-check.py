@@ -91,6 +91,42 @@ def directory_rows(vector, root, uri, pointer):
     return check_installed_rows(vector, scan)
 
 
+def check_membership_files(root):
+    """Exercise manifest gaps and the all-or-nothing int32 binding."""
+    from struct import pack
+    from uuid import uuid4
+    from pgdatalake_embedded import Enrollment, IntegerIn, RecordedRun, scan_local
+
+    vector = json.loads(VECTOR_PATH.read_bytes())
+    pin = vector["table"]
+    pin["table_uuid"] = str(uuid4())
+    vector["schema"][0]["type"] = "int"
+    for file, (lo, hi) in zip(vector["data_files"], [(10, 20), (12, 30)], strict=True):
+        file["bounds"] = {
+            "lower_bounds": [{"key": 7, "value": pack("<i", lo)}],
+            "upper_bounds": [{"key": 7, "value": pack("<i", hi)}],
+        }
+    uri = "file:///published/int32"
+    pointer = materialize(vector, root, uri)
+    digest = sha256(pointer.read_bytes()).hexdigest()
+    host = Enrollment("installation", "publisher", "local", "orders", 7, pin["table_uuid"])
+    run = RecordedRun.exact(host, run_id="membership", alias="orders", source="static_metadata",
+                            snapshot_id=pin["snapshot_id"], schema_id=pin["schema_id"], field_ids=[7],
+                            witness_kind="sha256", witness=digest)
+    for keys, bound, files, candidates in (
+        ([-1, 30], True, 1, [12, 20, 30]),
+        ([-1, 31], True, 0, []),
+        ([2**31, 30], False, 2, [10, 20, None, 12, 20, 30]),
+    ):
+        rows = []
+        report = scan_local(host, run, directory=root, published_root=uri, metadata_sha256=digest,
+                            metadata_uri=f"{uri}/metadata/{pointer.name}", authorize=lambda: 7,
+                            on_batch=lambda batch: rows.extend(batch.column(0).to_pylist()),
+                            integer_pruning=[IntegerIn(7, keys)], observe=True)
+        assert report["filter"] == {"bound": bound, "files_considered": 2, "files_selected": files}, report
+        assert rows == candidates, rows
+
+
 def read(root, published_root, pointer):
     from pgdatalake_embedded import Enrollment, RecordedRun, S3DataValidatorLimits, scan_local
 
@@ -157,6 +193,8 @@ def read(root, published_root, pointer):
         raise AssertionError("unknown read window mode accepted")
     cases.append("exact_rows")
     check_recorded_coverage(scan, 7, receipt["rows"])
+    with tempfile.TemporaryDirectory() as tmp:
+        check_membership_files(Path(tmp) / "int32")
     cases.append("completed_coverage")
     revoked = []
     try:
@@ -183,14 +221,19 @@ def read(root, published_root, pointer):
     from pgdatalake_embedded import ReaderAdmission, ReadCancellation
     from unittest import TestCase
     raises = TestCase().assertRaisesRegex
-    from pgdatalake_embedded import IntegerComparison
+    from pgdatalake_embedded import IntegerComparison, IntegerIn
+    for invalid in ((True, [1]), (0, [1]), (2**31, [1]), (7, []), (7, [1] * 65),
+                    (7, [1, None]), (7, [True]), (7, [1.0]), (7, "12"), (7, {1}),
+                    (7, [-(2**63) - 1]), (7, [2**63])):
+        with raises(ValueError, "expected"):
+            IntegerIn(*invalid)
     for invalid in ((True, "eq", 1), (7, "eq", False), (7, "gt", 2**63), (7, "or", 20)):
         with raises(ValueError, "expected"):
             IntegerComparison(*invalid)
     term = IntegerComparison(7, "gt", 20)
     def unexpected():
         raise AssertionError("invalid hints reached authorization")
-    for invalid in ([term] * 65, [term, (11, "eq", 1)]):
+    for invalid in ([term] * 65, [term] * 64 + [IntegerIn(7, [1])], [term, (11, "eq", 1)]):
         with raises(ValueError, "IntegerComparison"):
             scan(unexpected, batches.append, integer_pruning=invalid)
     selected = []
@@ -200,6 +243,8 @@ def read(root, published_root, pointer):
     with raises(PermissionError, ""):
         scan(lambda: None if selected else 7, selected.append, integer_pruning=[term], observe=True)
     assert len(selected) == 1  # revoked between the only delivered batch and EOF
+    with raises(PermissionError, ""):
+        scan(lambda: None, unexpected, integer_pruning=[IntegerIn(7, [999])], observe=True)
     cases.append("comparison_input_contract")
     pool = ReaderAdmission(max_streams=1, max_batches=1, max_bytes=4096)
     stop = ReadCancellation()

@@ -39,7 +39,7 @@ The directory grant covers an immutable Iceberg graph. The host obtains its meta
 
 ## Measuring candidate rows
 
-Both `scan_local` and `scan_glue` accept up to 64 comparisons as a list
+Both `scan_local` and `scan_glue` accept up to 64 conditions as a list
 or tuple. Use the logical Iceberg field ID and one of `eq`, `lt`, `le`,
 `gt` or `ge` with a signed 64-bit literal. Every term must be necessary
 for the result. Use only predicates that are valid at this scan. For
@@ -58,6 +58,37 @@ report = scan_local(host, run, **route, authorize=current_grant_generation,
                     observe=True)
 print(report["filter"], report["scan"]["groups"])
 ```
+
+### Sparse integer lists
+
+Use `IntegerIn` when the exact filter requires membership in a list of
+keys. For a nullable Iceberg long at field ID 7 in the first output column,
+this example offers two keys and checks the full filter in PyArrow.
+
+```python
+import pyarrow as pa
+import pyarrow.compute as pc
+from pgdatalake_embedded import IntegerIn, scan_local
+
+term = IntegerIn(7, [10, 90])
+keys = pa.array(term.values, type=pa.int64())
+
+def consume(batch):
+    keep = pc.is_in(batch.column(0), value_set=keys, skip_nulls=True)
+    consume_arrow_batch(batch.filter(keep))
+
+report = scan_local(host, run, **route, authorize=current_grant_generation,
+                    on_batch=consume, integer_pruning=[term], observe=True)
+```
+
+Each list or tuple must contain 1 to 64 signed 64-bit integers, counting
+duplicates. The term takes a snapshot of the keys. It counts as one
+condition and combines with other conditions using AND. Omit the hint for
+longer lists, lists containing NULLs, negation or a single branch of OR.
+Truncating a list can lose matching rows. Files spanning the key range
+can still be read in full.
+
+### Checking coverage
 
 The return value defaults to `None`. With `observe=True`, a successful
 return gives counters for this invocation, including an empty result.

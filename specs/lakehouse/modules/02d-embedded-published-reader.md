@@ -1056,7 +1056,52 @@ independently without changing results.
 The [predicate design and evidence matrix](02g-predicate-evidence.md)
 defines admission, data structures, extension points and verification.
 
+### Python recorded coverage · 2026-12-14
+
+The local and Glue adapters use the same recorded Reader as the Rust
+host. A Python job may offer up to 64 necessary integer conditions
+through `integer_pruning`. Each `IntegerComparison(field_id, op, value)`
+names the logical Iceberg field on this input and compares it with a
+signed 64-bit literal using `eq`, `lt`, `le`, `gt` or `ge`. The terms are
+ANDed. Reject malformed offers before opening storage. Let the Reader
+bind against the pinned schema. One incompatible field or type keeps
+the whole input. Never push one arm of an OR. The host retains the
+original predicate over the visible rows, including null handling.
+A pair of comparisons can describe an interval. SQL parsing stays with the host.
+
+**2026-12-16 · Positive integer membership.** Both routes also accept
+`IntegerIn(field_id, values)` as one term. Snapshot a list or tuple of
+1 to 64 signed 64-bit literals. Check length before deduplication.
+Reject booleans, NULLs and out-of-range keys. Bind all terms together.
+A key outside an int32 field's range declines the offer. The Rust
+adapter decodes the same `IntegerSet` used by PostgreSQL and passes
+`IntegerCondition::In` through the recorded scan. The shared Reader
+uses the sorted keys to detect gaps in candidate file and group ranges.
+Never approximate a longer set by taking its first 64 values. Withhold
+the hint for unsupported filters, including NOT IN.
+
+Use the same sparse, negative and duplicate-key cases on local and Glue
+scans. Check the candidate groups and the host's exact rows separately.
+A disjoint set can exclude all groups only under the original grant.
+When ranges overlap every key, a successful binding can save no work.
+
+The default call still returns `None`. With `observe=True`, return a
+detached dictionary in the serialized `CompletedRunObservation` shape
+above. The return boundary follows all synchronous batch callbacks and
+the final authorized EOF. A callback error, cancellation or lost grant
+raises instead. No mutable last-scan state, extra catalog call or second
+planning pass is needed. These attempt-local options leave the assignment,
+validator policy, Arrow leases and cache scope unchanged. A caller that
+requires retry equivalence must bind the exact predicate to its job.
+
 ## Superseded
+
+2026-12-16 · The initial Python adapter deferred set offers. The shared
+Reader now handles bounded positive membership for both Python routes,
+so sparse lists no longer require a loose interval or a full scan.
+The host still owns SQL parsing and exact filtering. The original 02g
+PostgreSQL-only JSON boundary overlooked the existing Python worker
+configuration. Both adapters decode before calling the typed Reader.
 
 2026-12-14 · The inline SQLite profile commits both fields atomically
 to avoid dangling references. The earlier ordering still applies to
@@ -1102,26 +1147,3 @@ per-scan event report the retry. Exclusions on the first pass can be read on
 the retry and must not be counted as net savings. Other opaque siblings,
 custom column input types, correlated parameters and unsafe predicates
 keep the ordinary scan. [Measured coverage](08c-tpcds-hotspots.md#qualified-planner-and-reader-improvements)
-
-### Python recorded coverage · 2026-12-14
-
-The local and Glue adapters use the same recorded Reader as the Rust
-host. A Python job may offer up to 64 necessary integer comparisons
-through `integer_pruning`. Each `IntegerComparison(field_id, op, value)`
-names the logical Iceberg field on this input and compares it with a
-signed 64-bit literal using `eq`, `lt`, `le`, `gt` or `ge`. The terms are
-ANDed. Reject malformed offers before opening storage. Let the Reader
-bind against the pinned schema. One incompatible field or type keeps
-the whole input. Never push one arm of an OR. The host retains the
-original predicate over the visible rows, including null handling.
-A pair of comparisons can describe an interval. Keep set offers and
-SQL parsing outside this first Python adapter.
-
-The default call still returns `None`. With `observe=True`, return a
-detached dictionary in the serialized `CompletedRunObservation` shape
-above. The return boundary follows all synchronous batch callbacks and
-the final authorized EOF. A callback error, cancellation or lost grant
-raises instead. No mutable last-scan state, extra catalog call or second
-planning pass is needed. These attempt-local options leave the assignment,
-validator policy, Arrow leases and cache scope unchanged. A caller that
-requires retry equivalence must bind the exact predicate to its job.

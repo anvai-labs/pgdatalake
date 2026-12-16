@@ -10,6 +10,16 @@ from ._native import ReaderCache as ReaderCache
 from ._native import ReleasePin as ReleasePin
 
 
+def _check_field_id(field_id):
+    if type(field_id) is not int or not 0 < field_id < 2**31:
+        raise ValueError("expected a positive Iceberg field ID")
+
+
+def _check_literal(value):
+    if type(value) is not int or not -(2**63) <= value < 2**63:
+        raise ValueError("expected a signed 64-bit literal")
+
+
 @dataclass(frozen=True)
 class IntegerComparison:
     """One necessary conjunct of the host filter, using a logical Iceberg field ID."""
@@ -18,12 +28,25 @@ class IntegerComparison:
     value: int
 
     def __post_init__(self):
-        if type(self.field_id) is not int or not 0 < self.field_id < 2**31:
-            raise ValueError("expected a positive Iceberg field ID")
-        if type(self.value) is not int or not -(2**63) <= self.value < 2**63:
-            raise ValueError("expected a signed 64-bit literal")
+        _check_field_id(self.field_id)
+        _check_literal(self.value)
         if type(self.op) is not str or self.op not in ("eq", "lt", "le", "gt", "ge"):
             raise ValueError("expected eq, lt, le, gt or ge")
+
+
+@dataclass(frozen=True)
+class IntegerIn:
+    """Necessary positive membership in 1 to 64 signed integer literals."""
+    field_id: int
+    values: tuple[int, ...] | list[int]
+
+    def __post_init__(self):
+        _check_field_id(self.field_id)
+        if type(self.values) not in (tuple, list) or not 1 <= len(self.values) <= 64:
+            raise ValueError("expected a list or tuple of 1 to 64 signed keys")
+        object.__setattr__(self, "values", tuple(self.values))
+        for value in self.values:
+            _check_literal(value)
 
 
 @dataclass(frozen=True)
@@ -111,8 +134,8 @@ def _worker(enrollment, run, published_root, authorize, on_batch, max_batches, m
             read_window_growth, reader_cache=None, native_catalog=None, *,
             admission=None, cancellation=None, integer_pruning=(), observe=False):
     if (type(integer_pruning) not in (list, tuple) or len(integer_pruning) > 64
-            or any(type(term) is not IntegerComparison for term in integer_pruning)):
-        raise ValueError("expected a list or tuple of at most 64 IntegerComparison terms")
+            or any(type(term) not in (IntegerComparison, IntegerIn) for term in integer_pruning)):
+        raise ValueError("expected a list or tuple of at most 64 IntegerComparison or IntegerIn terms")
     config = dict(asdict(enrollment), observe=observe,
                   integer_pruning=[asdict(term) for term in integer_pruning], run_id=run.run_id, alias=run.alias,
                   published_root=published_root, max_batches=max_batches, max_bytes=max_bytes,

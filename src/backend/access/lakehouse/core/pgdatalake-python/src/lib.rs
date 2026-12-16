@@ -16,8 +16,9 @@ use pgdatalake_core::{
             S3DataValidatorLimits, S3DataValidators,
         },
         s3_run::S3PublishedTable,
-        IntegerComparison, IntegerCondition, IntegerPredicate, ReadCancellation, ReadWindowGrowth,
-        ReaderAdmission as CoreAdmission, RetainedBatch, StorageCredentials, VisibleReadError,
+        IntegerComparison, IntegerCondition, IntegerPredicate, IntegerSet, ReadCancellation,
+        ReadWindowGrowth, ReaderAdmission as CoreAdmission, RetainedBatch, StorageCredentials,
+        VisibleReadError,
     },
     storage::StorageError,
 };
@@ -56,18 +57,43 @@ fn validator_wire_limit(max_files: usize, max_string_bytes: usize) -> usize {
 }
 
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Comparison {
-    field_id: i64,
-    op: IntegerComparison,
-    value: i64,
+#[serde(untagged, deny_unknown_fields)]
+enum PruningTerm {
+    Comparison {
+        field_id: i64,
+        op: IntegerComparison,
+        value: i64,
+    },
+    In {
+        field_id: i64,
+        values: IntegerSet,
+    },
+}
+
+impl PruningTerm {
+    fn predicate(&self) -> IntegerPredicate {
+        match self {
+            Self::Comparison {
+                field_id,
+                op,
+                value,
+            } => IntegerPredicate {
+                field_id: *field_id,
+                test: IntegerCondition::Compare(*op, *value),
+            },
+            Self::In { field_id, values } => IntegerPredicate {
+                field_id: *field_id,
+                test: IntegerCondition::In(values.clone()),
+            },
+        }
+    }
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Host {
     #[serde(default)]
-    integer_pruning: Vec<Comparison>,
+    integer_pruning: Vec<PruningTerm>,
     #[serde(default)]
     observe: bool,
     validator_limits: Option<ValidatorLimits>,
@@ -252,10 +278,7 @@ impl Worker {
             self.host
                 .integer_pruning
                 .iter()
-                .map(|term| IntegerPredicate {
-                    field_id: term.field_id,
-                    test: IntegerCondition::Compare(term.op, term.value),
-                })
+                .map(PruningTerm::predicate)
                 .collect(),
         )
         .with_read_window_growth(self.host.read_window_growth);
@@ -455,4 +478,28 @@ fn native(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<Cancellation>()?;
     module.add_class::<ReaderCache>()?;
     module.add_class::<Worker>()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn accepts_only_unambiguous_bounded_integer_terms() {
+        let accepts = |wire: &str| serde_json::from_str::<PruningTerm>(wire).is_ok();
+        assert!(accepts(r#"{"field_id":7,"values":[30,10,30]}"#));
+        assert!(accepts(r#"{"field_id":7,"op":"gt","value":20}"#));
+        for bad in [
+            r#"{"field_id":7,"values":[]}"#,
+            r#"{"field_id":7,"values":[null]}"#,
+            r#"{"field_id":7,"values":[true]}"#,
+            r#"{"field_id":7,"values":[9223372036854775808]}"#,
+            r#"{"field_id":7,"op":"eq","value":20,"values":[10]}"#,
+            r#"{"field_id":7,"op":"not_in","values":[10]}"#,
+        ] {
+            assert!(!accepts(bad), "{bad}");
+        }
+        let oversized = serde_json::json!({"field_id": 7, "values": vec![1; 65]});
+        assert!(!accepts(&oversized.to_string()));
+    }
 }
