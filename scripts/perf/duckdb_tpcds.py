@@ -53,6 +53,7 @@ from collections import Counter
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
+import aws_cost
 from pinned_receipt import result_digest
 from tpcds_sweep import csv_row, query_texts
 
@@ -64,7 +65,6 @@ REWRITES = {
     # a derived table aliased `at`, a word DuckDB reserves
     94: [(r"\)\s*at\b", ') AS "at"')],
 }
-LIST_MARKERS = ("list-type=2", "list-type=1", "continuation-token", "marker=")
 MISMATCH_ROWS = 50
 
 
@@ -94,7 +94,9 @@ def classify(method, path):
         return "head"
     if method != "GET":
         return "other"
-    if any(marker in path for marker in LIST_MARKERS):
+    query = urllib.parse.parse_qs(path.partition("?")[2], keep_blank_values=True)
+    if ("continuation-token" in query or "marker" in query
+            or any(v in ("1", "2") for v in query.get("list-type", []))):
         return "list"
     return "get"
 
@@ -104,7 +106,7 @@ def summarize_requests(entries):
     ledger = {"head": 0, "whole_get": 0, "range_get": 0, "list": 0, "other": 0}
     whole_bytes = range_bytes = 0
     for entry in entries:
-        kind = classify(entry["method"], entry["path"])
+        kind = entry.get("kind") or classify(entry["method"], entry["path"])
         if kind == "get":
             kind = "range_get" if entry.get("range") else "whole_get"
         ledger[kind] += 1
@@ -167,9 +169,32 @@ class ProxyLog:
         with self.lock:
             return len(self.entries)
 
+    def begin(self, method, path, requested):
+        with self.lock:
+            index = len(self.entries)
+            self.entries.append({"kind": classify(method, path), "range": requested,
+                                 "bytes": 0, "status": None, "ms": None})
+            return index
+
+    def finish(self, index, status, sent, elapsed):
+        with self.lock:
+            self.entries[index] = dict(self.entries[index], status=status, bytes=sent,
+                                       ms=round(elapsed * 1000, 2))
+
     def since(self, mark):
         with self.lock:
             return self.entries[mark:]
+
+
+def proxy_block(log, offset, cost, start, number, arm, phase, status):
+    # Consecutive slices cover setup and teardown too. Admission fixes the
+    # request's owner even when the response finishes after the next mark.
+    entries = log.since(offset)
+    counts = summarize_requests(entries)
+    cost.record(start, number, arm, phase, status, basis="proxy",
+                get=counts["whole_get"] + counts["range_get"],
+                head=counts["head"], listing=counts["list"])
+    return offset + len(entries), counts
 
 
 def start_proxy(target_host, target_port, log, port):
@@ -184,6 +209,7 @@ def start_proxy(target_host, target_port, log, port):
 
         def _forward(self):
             started = time.perf_counter()
+            index = log.begin(self.command, self.path, self.headers.get("Range"))
             headers = {k: v for k, v in self.headers.items()
                        if k.lower() not in ("connection", "keep-alive", "transfer-encoding",
                                             "expect")}
@@ -216,11 +242,8 @@ def start_proxy(target_host, target_port, log, port):
                     self.send_error(502, str(e)[:120])
                 except Exception:               # noqa: BLE001
                     pass
-            entry = {"t": round(started, 3), "method": self.command, "path": self.path[:500],
-                     "range": self.headers.get("Range"), "status": status, "bytes": sent,
-                     "ms": round((time.perf_counter() - started) * 1000, 2)}
-            with log.lock:
-                log.entries.append(entry)
+            finally:
+                log.finish(index, status, sent, time.perf_counter() - started)
 
         do_GET = _forward
         do_HEAD = _forward
@@ -348,7 +371,9 @@ def main():
     parser.add_argument("--source-sha", default="")
     parser.add_argument("--configuration", default="")
     parser.add_argument("--profile-id", default="")
+    aws_cost.add_options(parser)
     args = parser.parse_args()
+    cost = aws_cost.RunCost(args)
 
     import duckdb
     key, secret = os.environ.get("S3_ACCESS_KEY_ID"), os.environ.get("S3_SECRET_ACCESS_KEY")
@@ -374,7 +399,7 @@ def main():
     target_host, _, target_port = args.s3_endpoint.partition(":")
     log = ProxyLog()
     server = start_proxy(target_host, int(target_port or 9000), log, args.proxy_port) \
-        if not args.no_requests else None
+        if not args.no_requests and args.samples > 0 else None
     import psycopg2
     pg = psycopg2.connect(args.pg_dsn) if args.pg_dsn else None
     if pg is not None:
@@ -386,6 +411,7 @@ def main():
     bindings, extensions = {}, []
     for threads in args.threads:
         arm = f"duck{threads}"
+        start = time.monotonic_ns()
         duck = connect(args.s3_endpoint, key, secret, threads)
         if not extensions:
             extensions = [list(r) for r in duck.execute(
@@ -393,13 +419,16 @@ def main():
                 "WHERE loaded").fetchall()]
         for name, remote in sorted(names.items()):
             bindings[name] = bind(duck, name, remote, before[name], args.binding)
+        cost.record(start, None, arm, "direct_setup", "ok")
         for number, source in queries.items():
+            start = time.monotonic_ns()
             sql, rec = query_record(number, source, threads, extra_rewrites)
             try:
                 plan = duck.execute("EXPLAIN (FORMAT JSON) " + sql).fetchall()[0][1]
                 rec["plan"] = json.loads(plan) if isinstance(plan, str) else plan
             except Exception as e:      # noqa: BLE001
                 rec["status"] = f"EXPLAIN_FAIL: {str(e)[:200]}"
+                cost.record(start, number, arm, "direct", rec["status"])
                 records.setdefault(number, {})[arm] = rec
                 write_line(args.out / "queries.jsonl", {str(number): {arm: rec}})
                 write_line(args.out / "status.jsonl", {"q": number, "arm": arm, "status": rec["status"],
@@ -432,6 +461,7 @@ def main():
                         rec["status"] = "RESULT_MISMATCH"
                     else:
                         rec["p50"] = round(statistics.median(s["wall_s"] for s in rec["samples"]), 3)
+            cost.record(start, number, arm, "direct", rec["status"])
             rec["pg_digest_match"] = digest_verdict(rec, number, pg_digests)
             if rec["pg_digest_match"] is not None:
                 rec["pg_digest"] = pg_digests[number]
@@ -449,22 +479,31 @@ def main():
     if server is not None and args.samples > 0:
         threads = args.threads[0]
         arm = f"duck{threads}"
-        duck = connect(args.s3_endpoint, key, secret, threads, port=args.proxy_port)
+        start = time.monotonic_ns()
+        duck = connect(args.s3_endpoint, key, secret, threads, port=server.server_port)
         for name, remote in sorted(names.items()):
             bind(duck, name, remote, before[name], args.binding)
+        mark, _ = proxy_block(log, 0, cost, start, None, arm, "proxy_setup", "ok")
         for number, source in queries.items():
             sql, _ = rewrite(number, source, extra_rewrites)
-            mark = log.mark()
+            start = time.monotonic_ns()
             outcome = run_query(duck, sql, args.cap)
             time.sleep(0.5)
             rec = records[number][arm]
-            rec["requests"] = summarize_requests(log.since(mark))
             rec["counted_status"] = "ok" if not isinstance(outcome[0], str) else outcome[0]
+            mark, rec["requests"] = proxy_block(log, mark, cost, start, number, arm, "proxy",
+                                                rec["counted_status"])
             write_line(args.out / "queries.jsonl", {str(number): {arm: {"requests": rec["requests"]}}})
             print(f"requests {number}: {rec['requests']}", flush=True)
+        start = time.monotonic_ns()
         duck.close()
         server.shutdown()
+        server.server_close()
+        proxy_block(log, mark, cost, start, None, arm, "proxy_close", "ok")
+    if pg is not None:
+        pg.close()
     after = snapshots(args.catalog, args.namespace, names)
+    estimate = cost.finish()
     moved = [name for name in before if before[name] != after[name]]
 
     rows = []
@@ -488,7 +527,7 @@ def main():
         writer = csv.DictWriter(handle, fieldnames=list(rows[0]) if rows else ["cohort"])
         writer.writeheader()
         writer.writerows(rows)
-    receipt = {"engine": "duckdb", "duckdb": duckdb.__version__, "binding": args.binding,
+    receipt = {"aws_cost": estimate, "engine": "duckdb", "duckdb": duckdb.__version__, "binding": args.binding,
                "bindings": bindings, "cohort": args.cohort, "started_utc": started,
                "source_sha": args.source_sha, "configuration": args.configuration,
                "profile_id": args.profile_id, "s3_endpoint": args.s3_endpoint,
