@@ -14,6 +14,7 @@
 #include "access/relation.h"
 #include "access/xact.h"
 #include "catalog/pg_namespace_d.h"
+#include "commands/vacuum.h"
 #include "common/hashfn.h"
 #include "executor/spi.h"
 #include "funcapi.h"
@@ -112,20 +113,6 @@ distinct_estimate(DistinctColumn *column)
 	return Max(DISTINCT_K + 1, (int64) rint(estimate));
 }
 
-static bool
-distinct_disabled(Oid relid, AttrNumber attnum)
-{
-	HeapTuple	tuple = SearchSysCache2(ATTNUM, ObjectIdGetDatum(relid), Int16GetDatum(attnum));
-	bool		isnull;
-	Datum		target;
-
-	if (!HeapTupleIsValid(tuple))
-		elog(ERROR, "cache lookup failed for attribute %d of relation %u", attnum, relid);
-	target = SysCacheGetAttr(ATTNUM, tuple, Anum_pg_attribute_attstattarget, &isnull);
-	ReleaseSysCache(tuple);
-	return !isnull && DatumGetInt16(target) == 0;
-}
-
 static void
 distinct_init(Relation rel, DistinctColumn *columns, int ncols, ArrayType *names,
 			  StringInfo projection)
@@ -165,7 +152,11 @@ distinct_init(Relation rel, DistinctColumn *columns, int ncols, ArrayType *names
 			column->attr->atttypid != INT2OID)
 			ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
 							errmsg("distinct column \"%s\" must be a built-in integer", name)));
-		if (distinct_disabled(relid, attnum))
+		/* A generated expression may shadow a different physical field. */
+		if (column->attr->attgenerated != '\0')
+			ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+							errmsg("cannot refresh generated column \"%s\"", name)));
+		if (!attribute_is_analyzable(rel, attnum, column->attr, NULL))
 			ereport(ERROR, (errcode(ERRCODE_INVALID_PARAMETER_VALUE),
 							errmsg("statistics are disabled for column \"%s\"", name)));
 		opts = get_attribute_options(relid, attnum);

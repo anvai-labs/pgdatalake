@@ -84,6 +84,19 @@ def check(sql, endpoint, identity, calls, objects):
           SERVER scoped OPTIONS (table 'sampling.events', snapshot_id '501');
     """)
     call = "SELECT * FROM lakehouse.refresh_distinct('events', ARRAY['sensor','bucket'], 64)"
+    # A virtual expression can shadow a physical key of the same name.
+    # Even imported statistics must not make it eligible for projection.
+    sql("""CREATE FOREIGN TABLE generated_keys (
+               serial_id bigint, bucket bigint GENERATED ALWAYS AS (serial_id % 2) VIRTUAL)
+           SERVER scoped OPTIONS (table 'sampling.events', snapshot_id '501');
+           SELECT pg_catalog.pg_restore_attribute_stats(
+               'schemaname', 'public', 'relname', 'generated_keys', 'attname', 'bucket',
+               'inherited', false, 'n_distinct', 2::real)""")
+    assert sql("SELECT count(DISTINCT bucket) FROM generated_keys") == '2'
+    start = len(calls)
+    sql("SELECT * FROM lakehouse.refresh_distinct('generated_keys', ARRAY['bucket'], 64)", error='0A000')
+    assert sql("SELECT n_distinct FROM pg_stats WHERE tablename='generated_keys'") == '2'
+    assert len(calls) == start
     sql(call, error="55000")
     sql("SET lakehouse.analyze_budget_mb=1; ANALYZE events")
     stats = """SELECT json_object_agg(attname, json_build_array(n_distinct, null_frac,
