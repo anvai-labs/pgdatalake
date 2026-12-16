@@ -123,7 +123,7 @@ impl Drop for WindowDebit {
 
 /// Charge optional read-ahead (including the socket tier byte) before
 /// fetching. Only a refused reservation permits falling back to demand I/O.
-pub(crate) fn retain_chunk(
+pub(crate) fn retain_projection(
     length: u64,
     read: impl FnOnce() -> Result<Vec<u8>, StorageError>,
 ) -> Result<Option<Bytes>, StorageError> {

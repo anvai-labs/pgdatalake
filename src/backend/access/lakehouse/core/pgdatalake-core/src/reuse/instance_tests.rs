@@ -650,9 +650,9 @@ fn a_declined_upload_leaves_no_body_or_resident_charge() {
 }
 
 #[test]
-fn retained_chunk_credit_follows_the_decoder_slice_and_protects_execution() {
+fn retained_projection_credit_follows_the_decoder_slice_and_protects_execution() {
     use crate::memory::front::{flush_all, set_enabled, MINIMUM_WINDOW};
-    use crate::memory::read::{retain_chunk, ReadBudget};
+    use crate::memory::read::{retain_projection, ReadBudget};
     use crate::storage::StorageError;
 
     let table = Table::new();
@@ -665,10 +665,10 @@ fn retained_chunk_credit_follows_the_decoder_slice_and_protects_execution() {
     );
     super::set_owner(Some(&server.path));
     set_enabled(true);
-    assert!(retain_chunk(32_768, || Err(StorageError::ReadInterrupted)).is_err());
+    assert!(retain_projection(32_768, || Err(StorageError::ReadInterrupted)).is_err());
     flush_all();
     assert_eq!(server.memory()["retention_bytes"], 0);
-    let window = retain_chunk(32_768, || {
+    let window = retain_projection(32_768, || {
         assert_eq!(server.memory()["retention_bytes"], 32_769);
         Ok(vec![7; 32_768])
     })
@@ -679,7 +679,7 @@ fn retained_chunk_credit_follows_the_decoder_slice_and_protects_execution() {
     flush_all();
     assert_eq!(server.memory()["retention_bytes"], 32_769);
     assert!(
-        retain_chunk(512, || panic!("a refused window performed I/O"))
+        retain_projection(512, || panic!("a refused window performed I/O"))
             .unwrap()
             .is_none()
     );

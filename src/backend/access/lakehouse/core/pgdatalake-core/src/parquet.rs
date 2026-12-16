@@ -178,7 +178,6 @@ struct ReadAhead {
     footer_prefix: Mutex<Option<ReadWindow>>,
     growth: OnceLock<WindowBudget>,
     prefetch_allowed: OnceLock<bool>,
-    funded_limit: OnceLock<u64>,
     funded: Mutex<Option<FundedWindow>>,
     windows: Mutex<ReadWindows>,
     // Arrow and the Parquet header reader can stringify an I/O error.
@@ -434,11 +433,35 @@ struct PrefetchItem {
     target: PrefetchTarget,
 }
 
-/// Demand keeps one header until the next request. A small retained
-/// chunk instead serves successive requests until a miss.
+/// A candidate is consumed by the first request, even on refusal.
+/// Either retain every projected column together, or keep only the
+/// demand header. A partial fill can displace the next column's demand
+/// credit and strand unread pages when the decoder switches columns.
 enum FundedWindow {
+    Candidate(Range<u64>, ParquetRangePath),
+    Projection(ReadWindow),
     Header(ReadWindow),
-    Chunk(ReadWindow),
+}
+
+impl FundedWindow {
+    /// Input is the ordered, validated output of `projected_chunks_with_groups`.
+    fn plan(chunks: &[Range<u64>], coalescing: bool, allowance: u64) -> Option<Self> {
+        let run = chunks.first()?.start..chunks.last()?.end;
+        let size = run.end - run.start;
+        let limit = allowance.min(crate::memory::front::MINIMUM_WINDOW);
+        // Leave room for a tier byte. No gaps or unprojected bytes.
+        if size <= PARQUET_READ_AHEAD || size >= limit {
+            return None;
+        }
+        let path = if chunks.len() == 1 {
+            ParquetRangePath::Window
+        } else if coalescing && chunks.windows(2).all(|pair| pair[0].end == pair[1].start) {
+            ParquetRangePath::Coalesced
+        } else {
+            return None;
+        };
+        Some(Self::Candidate(run, path))
+    }
 }
 
 struct ReadWindow {
@@ -527,30 +550,24 @@ impl RangedReader {
         Ok(bytes)
     }
 
-    /// Only grow on sequential demand at a proved projected chunk's start.
-    /// The grant covers the payload and the additional tier byte.
-    fn grow_funded_chunk(&self, range: &Range<u64>) -> Result<Option<Bytes>, StorageError> {
-        let Some(&limit) = self.ahead.funded_limit.get() else {
-            return Ok(None);
-        };
-        let Some(chunk) = self.chunk_for(range.start) else {
-            return Ok(None);
-        };
-        let size = chunk.end - chunk.start;
-        if range.start != chunk.start || range.end >= chunk.end || size >= limit {
+    fn retain_projection(
+        &self,
+        run: Range<u64>,
+        path: ParquetRangePath,
+        demand: &Range<u64>,
+    ) -> Result<Option<Bytes>, StorageError> {
+        if demand.start != run.start || demand.end >= run.end {
             return Ok(None);
         }
-        let Some(bytes) = crate::memory::read::retain_chunk(size, || {
-            self.fetch(chunk.start..chunk.end, ParquetRangePath::Window)
-        })?
+        let start = run.start;
+        let Some(bytes) =
+            crate::memory::read::retain_projection(run.end - start, || self.fetch(run, path))?
         else {
             return Ok(None);
         };
-        let visible = bytes.slice(..(range.end - range.start) as usize);
-        *self.ahead.funded.lock().unwrap() = Some(FundedWindow::Chunk(ReadWindow {
-            start: chunk.start,
-            bytes,
-        }));
+        let visible = bytes.slice(..(demand.end - start) as usize);
+        *self.ahead.funded.lock().unwrap() =
+            Some(FundedWindow::Projection(ReadWindow { start, bytes }));
         Ok(Some(visible))
     }
 
@@ -568,25 +585,31 @@ impl RangedReader {
         }
         // Use the single-window slot only within this open. Consume it
         // before another debit, and never hold the lock across storage I/O.
-        let previous = {
-            let mut slot = self.ahead.funded.lock().unwrap();
-            match slot.take() {
-                Some(FundedWindow::Chunk(chunk)) => {
-                    if range.start >= chunk.start && range.end <= chunk.end() {
-                        let start = (range.start - chunk.start) as usize;
-                        let length = range.end - range.start;
-                        let bytes = chunk.bytes.slice(start..start + length as usize);
-                        *slot = Some(FundedWindow::Chunk(chunk));
-                        if matches!(path, ParquetRangePath::Exact) {
-                            read_profile::add_exact_overlap(length, 0);
-                        }
+        let slot = self.ahead.funded.lock().unwrap().take();
+        let previous = match slot {
+            Some(FundedWindow::Candidate(run, source)) => {
+                if matches!(path, ParquetRangePath::SequentialExact) {
+                    if let Some(bytes) = self.retain_projection(run, source, &range)? {
                         return Ok(bytes);
                     }
-                    Some(chunk)
                 }
-                Some(FundedWindow::Header(header)) => Some(header),
-                None => None,
+                None
             }
+            Some(FundedWindow::Projection(window)) => {
+                if range.start >= window.start && range.end <= window.end() {
+                    let start = (range.start - window.start) as usize;
+                    let length = range.end - range.start;
+                    let bytes = window.bytes.slice(start..start + length as usize);
+                    *self.ahead.funded.lock().unwrap() = Some(FundedWindow::Projection(window));
+                    if matches!(path, ParquetRangePath::Exact) {
+                        read_profile::add_exact_overlap(length, 0);
+                    }
+                    return Ok(bytes);
+                }
+                Some(window)
+            }
+            Some(FundedWindow::Header(header)) => Some(header),
+            None => None,
         };
         let mut reread = 0;
         if matches!(path, ParquetRangePath::Exact) {
@@ -600,11 +623,6 @@ impl RangedReader {
             }
         } else {
             drop(previous);
-            if matches!(path, ParquetRangePath::SequentialExact) {
-                if let Some(bytes) = self.grow_funded_chunk(&range)? {
-                    return Ok(bytes);
-                }
-            }
         }
         // A tiered socket reply carries a trailing tier byte. It is
         // removed before handoff, but its capacity remains live.
@@ -3245,10 +3263,8 @@ impl ParquetRows {
                     && io.read_interrupt().is_some()
                     && single_unindexed()
             }) {
-                let limit = window
-                    .bytes_per_slot
-                    .min(crate::memory::front::MINIMUM_WINDOW);
-                let _ = ranged.ahead.funded_limit.set(limit);
+                *ranged.ahead.funded.lock().unwrap() =
+                    FundedWindow::plan(&chunks, io.read_coalescing, window.bytes_per_slot);
             }
         }
         let eligible = budget.is_some_and(|budget| budget.fill_on_continued_miss);
@@ -8180,18 +8196,51 @@ mod pos_delete_applicability_tests {
     }
 
     #[test]
-    fn funded_chunk_hits_and_partial_overlap_keep_the_original_accounting() {
+    fn funded_projection_never_reserves_a_partial_run() {
+        let cap = crate::memory::front::MINIMUM_WINDOW;
+        // A decoder slice of the first column must not displace execution
+        // credit for an oversized second column under a 576 KiB limit.
+        let mixed = [4..165_302, 165_302..969_470];
+        assert!(FundedWindow::plan(&mixed, true, 1 << 20).is_none());
+        let adjacent = [4..165_302, 165_302..207_363];
+        assert!(FundedWindow::plan(&adjacent, false, cap).is_none());
+        assert!(FundedWindow::plan(&[4..165_301, 165_302..207_363], true, cap).is_none());
+        assert!(FundedWindow::plan(&adjacent, true, 207_359).is_none());
+        let Some(FundedWindow::Candidate(range, ParquetRangePath::Coalesced)) =
+            FundedWindow::plan(&adjacent, true, 207_360)
+        else {
+            panic!("missing full run")
+        };
+        assert_eq!(range, 4..207_363);
+        assert!(matches!(
+            FundedWindow::plan(&adjacent[..1], false, cap),
+            Some(FundedWindow::Candidate(_, ParquetRangePath::Window))
+        ));
+    }
+
+    #[test]
+    fn funded_projection_hits_and_partial_overlap_keep_the_original_accounting() {
         let fixture = RangeFixture::new(vec![53; 32_768]);
         let reader = funded_reader(&fixture.io, 32_768, 65_536);
         let chunk = ReadWindow {
             start: 4,
             bytes: Bytes::from(vec![53; 32_756]),
         };
-        *reader.ahead.funded.lock().unwrap() = Some(FundedWindow::Chunk(chunk));
+        *reader.ahead.funded.lock().unwrap() = Some(FundedWindow::Projection(chunk));
         read_profile::set_enabled(true);
         let mut stream = reader.get_read(4).unwrap();
         stream.read_exact(&mut [0; 32]).unwrap();
         let kept = reader.get_bytes(36, 20_000).unwrap();
+        reader
+            .get_read(25_000)
+            .unwrap()
+            .read_exact(&mut [0; 16])
+            .unwrap();
+        reader
+            .get_read(8196)
+            .unwrap()
+            .read_exact(&mut [0; 16])
+            .unwrap();
         assert_eq!(fixture.ranges(), Vec::<Range<usize>>::new());
         // A request crossing the end of the chunk needs only the missing suffix.
         let tail = reader.get_bytes(32_750, 16).unwrap();

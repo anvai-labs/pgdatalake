@@ -6,10 +6,11 @@ PostgreSQL packages built from `lakehouse-dev` default to `lakehouse.read_window
 
 With `lakehouse.memory_budget=on`, growth uses a separate
 [admission policy](21a-instance-ranges.md#memory-budget--2026-12-15).
-Only a continued file can grow one fully funded projected chunk at a time.
-An eligible chunk and its tier byte must fit both 256 KiB and the mode's
+Only a continued file can grow a single funded range covering its entire
+projection. Multiple chunks must touch and require `read_coalescing=on`.
+The range and its tier byte must fit both 256 KiB and the mode's
 per-slot limit. The first file always starts and stays on demand reads.
-Setting `read_window_growth=off` disables chunk growth while preserving
+Setting `read_window_growth=off` disables growth while preserving
 reuse of header bytes already read. Other adaptive paths remain disabled
 under admission. The measurements below describe the ordinary reader.
 
