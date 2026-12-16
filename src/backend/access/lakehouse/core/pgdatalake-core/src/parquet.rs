@@ -2743,7 +2743,8 @@ impl ParquetRows {
         projection: &[&str],
         binding: ScopedFields<'_>,
     ) -> Result<Self, StorageError> {
-        let ranged = RangedReader::new(io, crate::cache::global(), key, file_len);
+        let mut ranged = RangedReader::new(io, crate::cache::global(), key, file_len);
+        ranged.read_budget = ReadBudget::start(io.read_interrupt())?;
         let options = ArrowReaderOptions::new().with_skip_arrow_metadata(true);
         let builder = ranged.finish_read(
             ParquetRecordBatchReaderBuilder::try_new_with_options(ranged.clone(), options),
@@ -2884,12 +2885,7 @@ impl ParquetRows {
         // GETs); column chunks are fetched per projected column when the
         // reader materializes — the whole-file get_bytes this used to do
         // fetched every column of every row group regardless.
-        if crate::memory::front::enabled() {
-            if let Some(interrupt) = io.read_interrupt() {
-                interrupt.check()?;
-            }
-        }
-        let read_budget = ReadBudget::start()?;
+        let read_budget = ReadBudget::start(io.read_interrupt())?;
         let declared = io.declared_len();
         if read_budget.is_some() || declared.is_none() {
             let file_len = match declared {
@@ -3239,7 +3235,9 @@ impl ParquetRows {
                         _ => keep.push(rg_idx),
                     }
                 }
-                membership::prune(&ranged, md, &arrow_schema, &names, pred, &mut keep)?;
+                if !budgeted {
+                    membership::prune(&ranged, md, &arrow_schema, &names, pred, &mut keep)?;
+                }
                 single_selected_group = match keep.as_slice() {
                     [index] => Some(*index),
                     _ => None,

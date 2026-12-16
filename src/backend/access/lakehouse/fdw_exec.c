@@ -1021,7 +1021,7 @@ lakehouse_InitializeWorkerForeignScan(ForeignScanState *node, shm_toc *toc,
 
 		if (session == NULL)
 			ereport(ERROR,
-					(errcode(ERRCODE_IO_ERROR),
+					(errcode(lakehouse_rows_error_sqlstate(errbuf, ERRCODE_IO_ERROR)),
 					 errmsg("lakehouse: worker could not import the leader's scan plan: %s",
 							errbuf[0] ? errbuf : "unknown error")));
 		if (state->session != NULL)

@@ -460,6 +460,7 @@ pub unsafe extern "C" fn pg_datalake_scan_import_plan(
         let read = PreparedReadPlan::from_worker_export(export, key(), secret())?;
         Ok(ScanSession::from_read_plan(read))
     }));
+    crate::memory::front::flush_all();
     match result.unwrap_or_else(|panic| Err(plan_panic_msg(panic.as_ref()))) {
         Ok(session) => Box::into_raw(Box::new(session)),
         Err(e) => {
@@ -772,6 +773,7 @@ unsafe fn return_read_handle<T>(
     err_buf: *mut c_char,
     err_len: usize,
 ) -> *mut T {
+    crate::memory::front::flush_all();
     match result {
         Ok(s) => {
             if !status_out.is_null() {
@@ -3385,7 +3387,12 @@ pub unsafe extern "C" fn pg_datalake_instance_start(
 ) -> bool {
     #[cfg(target_os = "linux")]
     {
-        if path.is_null() || dirs.is_null() || data_dir.is_null() || memory_kb <= 0 {
+        if path.is_null()
+            || dirs.is_null()
+            || data_dir.is_null()
+            || memory_kb < 0
+            || (memory_kb == 0 && table.is_null())
+        {
             return false;
         }
         let (name, dirs, data_dir) = unsafe {
@@ -3401,8 +3408,10 @@ pub unsafe extern "C" fn pg_datalake_instance_start(
         // The table's presence is the host's word that the budget is on: a
         // cap of zero is a live state (nothing is admitted), not its absence.
         let limits = crate::memory::admission::Limits::new(total_bytes, reserve_bytes);
-        let budget =
-            (!table.is_null() && table_len > 0 && limits.is_some()).then_some((table, table_len));
+        if !table.is_null() && (table_len == 0 || limits.is_none()) {
+            return false;
+        }
+        let budget = (!table.is_null()).then_some((table, table_len));
         std::panic::catch_unwind(|| {
             let Ok(config) = instance_directories(&dirs, system_id, &data_dir) else {
                 return false;
@@ -3516,26 +3525,56 @@ pub extern "C" fn pg_datalake_core_memory_table_bytes(slots: u32) -> usize {
     crate::memory::host::table_bytes(slots as usize).unwrap_or(0)
 }
 
-/// Record the published owner's address for this backend's budget, or
-/// forget it with a NULL path (memory plan M1).
+/// Host callback that copies the current owner address, without waiting or
+/// raising a PostgreSQL error. Zero means that no owner is published.
+#[cfg(target_os = "linux")]
+type PublishedMemoryAddress = extern "C" fn(*mut u8, usize) -> usize;
+
+#[cfg(target_os = "linux")]
+thread_local! {
+    static PUBLISHED_MEMORY_ADDRESS: std::cell::Cell<Option<PublishedMemoryAddress>> =
+        const { std::cell::Cell::new(None) };
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn published_memory_address() -> Option<String> {
+    let read = PUBLISHED_MEMORY_ADDRESS.get()?;
+    let mut path = [0; 128];
+    let len = read(path.as_mut_ptr(), path.len());
+    if len == 0 {
+        return None;
+    }
+    std::str::from_utf8(path.get(..len)?)
+        .ok()
+        .map(str::to_owned)
+}
+
+/// Record the owner address and how to refresh it if that socket disappears.
 ///
 /// # Safety
-/// `path` must be NULL or a valid NUL-terminated C string.
+/// `path` must be NULL or a valid NUL-terminated C string. The optional
+/// callback can write at most the provided capacity, returns the byte length,
+/// and must never raise a PostgreSQL error.
 #[no_mangle]
-pub unsafe extern "C" fn pg_datalake_instance_owner(path: *const c_char, enabled: bool) {
+pub unsafe extern "C" fn pg_datalake_instance_owner(
+    path: *const c_char,
+    enabled: bool,
+    refresh: Option<extern "C" fn(*mut u8, usize) -> usize>,
+) {
     #[cfg(target_os = "linux")]
     {
         let path = (!path.is_null()).then(|| unsafe { borrow_string(path) });
         std::panic::catch_unwind(|| {
             #[cfg(feature = "host-integration")]
             crate::memory::front::set_enabled(enabled);
+            PUBLISHED_MEMORY_ADDRESS.set(refresh);
             let _ = enabled;
             crate::reuse::ranges::instance::set_owner(path.as_deref());
         })
         .unwrap_or_else(|_| crate::reuse::ranges::instance::set_owner(None));
     }
     #[cfg(not(target_os = "linux"))]
-    let _ = (path, enabled);
+    let _ = (path, enabled, refresh);
 }
 
 /// Apply the tracked budget's limits as a live target: existing credit

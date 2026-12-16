@@ -133,25 +133,27 @@ will implement:
   batches, the planner memo (count-bounded), executor memory, allocator
   retention, kernel and socket memory and the page cache stay outside it and
   are reported separately.
-* **Invariant.** `owner charged + Σ outstanding grants ≤ cap`. Reserve before
-  allocating; the credit moves with the allocation until its last reference
-  drops or its I/O completes; a shared immutable allocation counts once and
-  each private copy separately; both sides of a copied response are reserved.
+* **Invariant.** Each new grant keeps `owner charged + Σ outstanding grants`
+  within the cap. Reload can lower the cap beneath existing grants, which
+  remain booked as debt until released or reclaimed. Reserve before
+  allocating. Credit moves with the allocation until its last reference
+  drops or its I/O completes. A shared immutable allocation counts once,
+  each private copy separately, and both sides of a copied response are reserved.
 * **Identity and reclaim.** A backend generation is its PID plus its backend
   start time under an owner epoch. A grant is released when the backend
   confirms reclamation or when the owner confirms that exact generation is
   gone. A timer only requests reconciliation; it never resets a credit. The
   grant table lives in the owner's DSM segment as the authoritative shared
-  state; a replacement owner starts from it as debt and denies new grants
-  until holdings are re-registered or generations are confirmed gone.
+  state. A replacement owner validates and rebuilds the book before accepting
+  requests. It keeps live and unknown grants charged to their original
+  generations and reclaims only those whose exact holders are confirmed gone.
 * **Pressure.** An execution reserve that retention may never take keeps room
-  for a bounded read window and a drain path. A grant that cannot be funded
-  skips optional retention, shrinks the read window, then uses the validated
-  fallback with its own reservation; a request that cannot fit the minimum
-  window fails with SQLSTATE 53400, `lakehouse memory budget exhausted`.
+  for a bounded read window and a drain path. Optional retention gives up
+  its allocation on refusal. A read that cannot fund its execution demand
+  fails with SQLSTATE 53400, `lakehouse memory budget exhausted`.
 * **Reloads and sources.** A limit applies live as a target: below live
   charges it blocks growth and starts reclamation, and the status shows use,
-  requested limit, effective limit and debt. A setting is requested by
+  the applied limit and debt. A setting is requested by
   PostgreSQL's own source semantics, never by whether an assign hook ran, and
   the common ceiling applies to requested and derived envelopes alike.
 
@@ -193,17 +195,16 @@ records — generation and replay key to reservation, reservation to record,
 a free list — rebuilt on attach and updated at each commit. The in-process
 probe exercises grant/release throughput at empty and near-full occupancy.
 
-A successor owner restores the book, adopts a newer epoch and freezes new
-grants until each booked backend presents itself or its exact generation is
-confirmed gone; confirmations are deduplicated, and the freeze ends as soon
-as no booked backend reservation is left unreconciled — after a
-registration, a release or a confirmed exit alike. The previous owner's
-credit settles only once the generation recorded on each grant is
-confirmed gone. Later owner elections do not replace that identity. An
-unreadable generation reclaims nothing. The owner observes booked generations
-every 30 seconds from `/proc`: no such process, or a process started at
-another time, is gone. A reattachment during recovery reconstructs the
-freeze and asks for fresh confirmations.
+A successor owner restores the book under a new epoch before publishing its
+socket. Restored reservations immediately count against both the byte and
+record limits. Idle backends and live or unreadable generations keep their
+recorded credit, so new scans can use the remaining capacity even if an
+idle session never reconnects. The previous owner's credit settles only
+once the generation recorded on each grant is confirmed gone. Later owner
+elections preserve that identity. The owner observes booked generations on
+attach and every 30 seconds from `/proc`: no such process, or a process
+started at another time, is gone. An interrupted attach repeats the same
+reconstruction before serving requests.
 
 The owner takes a client's identity from the socket's peer credentials and
 reads its start time itself: nothing on the wire names a holder. A `Reserve`
@@ -211,8 +212,8 @@ carries the owner's epoch as the client last observed it and a replay key; a
 retry after a lost reply returns the first reservation and books nothing
 twice, and a retry of another class or size is a mismatch, never granted.
 Every answer is explicit: a grant, a completed refusal, a retry the client
-repeats under the current epoch (a stale epoch, a book still reconciling, a
-fenced table), or a receipt that can never succeed (another holder's). The
+repeats under the current epoch (a stale epoch or a fenced table), or a
+receipt that can never succeed (another holder's). The
 client keeps a reserve's key and shape across ambiguous answers, refreshes
 its epoch by registering, and retries under the new epoch. At most one
 abandoned request per backend is unresolved. Before issuing another key,
@@ -224,8 +225,11 @@ not gated by the reuse policy, so settlement flows wherever reuse is not
 permitted.
 
 Backends keep the owner's address for the budget beyond one scan's
-configuration, refreshed at every one, and the server's enable flag apart
-from it: enabled, a cache with no owner to ask declines retention — it never
+configuration, refreshed at session preparation and, after a missed socket
+reply, from the currently published address. A paused cursor can therefore
+settle credit with the successor at close without opening a new scan.
+The server's enable flag is independent of the reuse path and its cache
+capacity. Enabled, a cache with no owner to ask declines retention — it never
 falls back to its own cap — and so does a fenced table. A request asks for
 exactly what the allocation needs, in its own class; a grant covers the
 whole entry; retention never draws on execution credit. The block cache, the
@@ -256,11 +260,15 @@ carries its claim through the final byte slice, including the backend copy
 of an owner reply. Sequential page-header reads use bounded chunks. The
 budgeted path holds off speculative footer, range, and row-group prefetch
 and coalescing until those paths can account for their overlapping buffers.
+The enabled path also skips remote Bloom-filter pruning. Metadata statistics
+continue to prune groups without allocating a remote Bloom-filter payload.
 With accounting disabled the adaptive reader uses its existing policy.
 
 An eager open obtains its exact length from the declared file size or a
 stat, reserves the whole payload before the body read, and rejects a
-response whose size differs. Projected and eager reads return SQLSTATE
+response whose size differs. Session preparation sets up admission before
+eager delete-file reads. Copy-on-write and file replacement use the same
+projected demand window. Projected and eager reads return SQLSTATE
 `53400` (`configuration_limit_exceeded`) when the enabled ledger cannot
 fund the requested minimum or exact buffer. Interrupt checks preserve
 `57014` for cancellation. A count served from metadata needs no data
@@ -798,6 +806,12 @@ owner only after a leader has an eligible data plan. A failed lookup or
 manifest-only count needs no owner. Workers may join an existing owner.
 
 ## Superseded
+
+2026-12-16 · The first host recovery path waited for every booked backend
+to present itself. Idle cache holders blocked unrelated reads indefinitely
+after a worker replacement. The owner now restores every committed grant
+before serving and admits against the remaining capacity. Generation checks
+still decide when an unacknowledged grant may be reclaimed.
 
 2026-12-16 · M1 initially reserved a heuristic open-wide slot envelope
 and halved it under pressure. Actual footer, fallback and eager reads

@@ -184,7 +184,7 @@ fn an_owner_without_a_budget_says_so() {
 }
 
 #[test]
-fn a_successor_owner_restores_the_book_and_freezes_grants_until_registration() {
+fn a_successor_owner_admits_against_the_book_before_registration() {
     let table = Table::new();
     let first = Server::start(1, 100 * MIB, 25 * MIB, table.bytes(), &table);
     let grant = {
@@ -194,27 +194,26 @@ fn a_successor_owner_restores_the_book_and_freezes_grants_until_registration() {
     };
     drop(first);
     // The previous owner exited cleanly; its successor finds the grant
-    // booked and asks the backend to present itself before new grants.
+    // booked and accounts for it when serving a new grant.
     let second = Server::start(2, 100 * MIB, 25 * MIB, table.bytes(), &table);
     let client = second.client();
     let memory = second.memory();
     assert_eq!(memory["retention_bytes"], 8 * MIB);
     assert_eq!(memory["epoch"], 2);
-    assert_eq!(memory["recovering"], true);
+    assert_eq!(memory["recovering"], false);
     let request = super::Request {
         epoch: 2,
         size: MIB,
         ..super::Request::ledger(super::Operation::Reserve, 2, 0, GrantClass::Execution)
     };
+    let response = client.exchange_raw(&request).unwrap();
+    assert_eq!(response[0], super::reply::GRANTED);
     assert_eq!(
-        client.exchange_raw(&request),
-        Some(vec![super::reply::RETRY]),
-        "frozen before registration"
+        u64::from_be_bytes(response[1..].try_into().unwrap()),
+        grant.id + 1
     );
     assert_eq!(client.register(), Some(Budget::On));
-    assert_eq!(second.memory()["recovering"], false);
-    let next = client.reserve(GrantClass::Execution, MIB).unwrap();
-    assert_eq!(next.id, grant.id + 1, "identifiers continue");
+    assert_eq!(second.memory()["execution_bytes"], MIB);
     // A receipt from before the rollover still names its grant.
     assert_eq!(client.release(grant.id), Some(ReleaseOutcome::Released));
     assert_eq!(second.memory()["retention_bytes"], 0);
@@ -387,6 +386,14 @@ fn a_fenced_owner_declines_retention_and_says_why() {
     }
     let server = Server::start(2, 100 * MIB, 25 * MIB, table.bytes(), &table);
     assert_eq!(server.client().register(), Some(Budget::Fenced));
+    let mut request =
+        super::Request::ledger(super::Operation::Reserve, 1, 0, GrantClass::Execution);
+    request.size = MIB;
+    assert_eq!(
+        server.client().exchange_raw(&request).as_deref(),
+        Some(&[super::reply::RETRY][..]),
+        "a fenced owner cannot say a previously sent key was denied"
+    );
     super::set_owner(Some(&server.path));
     crate::memory::front::set_enabled(true);
     assert_eq!(acquire(MIB), Credit::Refused, "a fenced table never funds");
@@ -572,7 +579,7 @@ fn borrowed_credit_follows_the_last_slice() {
     let server = Server::start(1, MINIMUM_WINDOW, 0, table.bytes(), &table);
     super::set_owner(Some(&server.path));
     set_enabled(true);
-    let budget = ReadBudget::start().unwrap().unwrap();
+    let budget = ReadBudget::start(None).unwrap().unwrap();
     let first = budget
         .claim(MINIMUM_WINDOW)
         .unwrap()
@@ -599,7 +606,7 @@ fn a_cap_below_the_minimum_window_refuses_the_open() {
     let server = Server::start(1, 100 * 1024, 0, table.bytes(), &table);
     super::set_owner(Some(&server.path));
     set_enabled(true);
-    assert!(ReadBudget::start().is_err());
+    assert!(ReadBudget::start(None).is_err());
     assert_eq!(server.memory()["records"], 0);
     assert!(server.memory()["refused"].as_u64().unwrap() >= 1);
 }

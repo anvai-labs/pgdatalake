@@ -187,17 +187,7 @@ fn a_reserve_retried_after_a_lost_reply_returns_the_same_reservation() {
         8 * MIB,
         "a retry books nothing twice"
     );
-    // A new key is a new grant: it waits until the backend presents itself.
-    assert!(matches!(
-        owner.reserve(
-            Holder::Backend(backend(42, 100)),
-            Class::Retention,
-            sized(4 * MIB),
-            2
-        ),
-        Err(HostError::Ledger(AdmissionError::Recovering))
-    ));
-    owner.registered(backend(42, 100));
+    // A different key books new credit against the restored totals.
     let next = owner
         .reserve(
             Holder::Backend(backend(42, 100)),
@@ -346,7 +336,6 @@ fn a_restore_continues_the_identifier_sequence_and_the_epoch() {
         assert_eq!(second, ReservationId::from(1));
     }
     let mut owner = attach(&mut bytes, 8);
-    owner.registered(backend(42, 100));
     let third = owner
         .reserve(
             Holder::Backend(backend(42, 100)),
@@ -433,7 +422,7 @@ fn a_dead_owner_generation_has_its_credit_settled() {
     }
     // The previous owner was another process, now confirmed gone.
     record_owner(&mut table_bytes, 777, 5);
-    let mut owner = Host::attach_with(
+    let owner = Host::attach_with(
         &mut table_bytes,
         8,
         limits(100 * MIB, 25 * MIB),
@@ -457,8 +446,6 @@ fn a_dead_owner_generation_has_its_credit_settled() {
         4 * MIB,
         "a live backend keeps its grant"
     );
-    assert!(owner.recovering(), "until the backend presents itself");
-    owner.registered(backend(42, 100));
     assert!(!owner.recovering());
 }
 
@@ -485,7 +472,7 @@ fn an_unknown_generation_never_reclaims_credit() {
             .unwrap();
     }
     record_owner(&mut table_bytes, 777, 5);
-    let mut owner = Host::attach_with(
+    let owner = Host::attach_with(
         &mut table_bytes,
         8,
         limits(100 * MIB, 25 * MIB),
@@ -501,11 +488,6 @@ fn an_unknown_generation_never_reclaims_credit() {
     assert_eq!(owner.usage().execution, 4 * MIB);
     assert!(owner.reservation(ReservationId::from(0)).is_some());
     assert!(owner.reservation(ReservationId::from(1)).is_none());
-    assert!(
-        owner.recovering(),
-        "the unknown backend has not presented itself"
-    );
-    owner.registered(backend(42, 100));
     assert!(!owner.recovering());
 }
 
@@ -595,81 +577,56 @@ fn an_interrupted_grant_is_not_resurrected_by_a_later_commit() {
 }
 
 #[test]
-fn the_last_booked_backend_finishing_ends_recovery() {
-    let mut table = table();
-    {
-        let mut owner = attach(&mut table, 7);
-        owner
-            .reserve(
-                Holder::Backend(backend(42, 100)),
-                Class::Retention,
-                sized(8),
-                1,
-            )
-            .unwrap();
-        let other = owner
-            .reserve(
-                Holder::Backend(backend(43, 100)),
-                Class::Retention,
-                sized(8),
-                1,
-            )
-            .unwrap();
-        let _ = other;
-    }
-    record_owner(&mut table, 777, 5);
-    let mut owner = Host::attach_with(
-        &mut table,
-        8,
-        limits(100 * MIB, 25 * MIB),
-        NonZeroUsize::new(SLOTS).unwrap(),
-        |generation| match generation.pid.get() {
-            777 => Liveness::Gone,
-            _ => Liveness::Alive,
-        },
-    )
-    .unwrap();
-    assert!(owner.recovering());
-    // One backend registers; the other is then confirmed gone: nothing is
-    // left to reconcile, so grants resume without another registration.
-    owner.registered(backend(42, 100));
-    assert!(owner.recovering());
-    owner.confirm_exit(backend(43, 100));
-    assert!(!owner.recovering(), "an empty book stays frozen");
-    assert_eq!(owner.records(), 1);
+fn wrapping_an_owner_key_does_not_replay_a_live_allocation() {
+    let mut bytes = table();
+    let mut owner = attach(&mut bytes, 7);
+    let first = owner.reserve_for_owner(Class::Execution, sized(5)).unwrap();
+    owner.next_owner_key = super::DRAIN_KEY;
+    let second = owner.reserve_for_owner(Class::Execution, sized(5)).unwrap();
+    assert_ne!(first, second);
+    assert_eq!(owner.usage().execution, 10);
+    owner.release(Holder::Owner, second).unwrap();
+    assert_eq!(owner.usage().execution, 5);
 }
 
 #[test]
-fn repeated_registration_changes_nothing() {
-    let mut table = table();
+fn idle_holders_keep_their_credit_without_stopping_a_successor() {
+    let mut bytes = table();
+    let idle = Holder::Backend(backend(42, 100));
+    let uncertain = Holder::Backend(backend(43, 100));
+    let new_reader = Holder::Backend(backend(44, 100));
     {
-        let mut owner = attach(&mut table, 7);
+        let mut owner = attach(&mut bytes, 7);
+        owner.reserve(idle, Class::Retention, sized(10), 1).unwrap();
         owner
-            .reserve(
-                Holder::Backend(backend(42, 100)),
-                Class::Retention,
-                sized(8),
-                1,
-            )
+            .reserve(uncertain, Class::Retention, sized(20), 1)
             .unwrap();
     }
-    record_owner(&mut table, 777, 5);
     let mut owner = Host::attach_with(
-        &mut table,
+        &mut bytes,
         8,
-        limits(100 * MIB, 25 * MIB),
+        limits(50, 10),
         NonZeroUsize::new(SLOTS).unwrap(),
-        |generation| match generation.pid.get() {
-            777 => Liveness::Gone,
-            _ => Liveness::Alive,
+        |generation| {
+            if generation.pid.get() == 42 {
+                Liveness::Alive
+            } else {
+                Liveness::Unknown
+            }
         },
     )
     .unwrap();
-    for _ in 0..5 {
-        owner.registered(backend(42, 100));
-    }
-    assert!(!owner.recovering());
-    assert_eq!(owner.confirmed_len(), 1, "one confirmation per reservation");
+    assert_eq!(owner.usage().retention, 30);
+    assert!(matches!(
+        owner.reserve(new_reader, Class::Execution, sized(21), 1),
+        Err(HostError::Ledger(AdmissionError::BudgetExceeded))
+    ));
+    owner
+        .reserve(new_reader, Class::Execution, sized(20), 2)
+        .unwrap();
+    assert_eq!(owner.usage().total(), 50);
+    owner.confirm_exit(backend(43, 100));
+    assert_eq!(owner.usage().retention, 10);
 }
 
 #[test]
@@ -855,23 +812,20 @@ fn a_torn_identity_in_a_free_slot_does_not_fence_recovery() {
 }
 
 #[test]
-fn reattaching_a_recovering_epoch_preserves_its_freeze() {
+fn reattaching_an_interrupted_recovery_keeps_its_booked_grant() {
     let mut bytes = table();
     let reader = backend(42, 3);
     attach(&mut bytes, 7)
         .reserve(Holder::Backend(reader), Class::Retention, sized(16), 1)
         .unwrap();
-    {
-        let owner = attach(&mut bytes, 8);
-        assert!(owner.recovering());
-    }
+    super::put_u32(&mut bytes, super::O_STATE, super::STATE_RECOVERING);
+    super::put_u64(&mut bytes, super::O_EPOCH, 8);
     let mut owner = attach(&mut bytes, 8);
-    assert!(owner.recovering());
+    assert!(!owner.recovering());
+    assert_eq!(owner.usage().retention, 16);
     assert!(owner
         .reserve(Holder::Owner, Class::Execution, sized(16), 1)
-        .is_err());
-    owner.registered(reader);
-    assert!(!owner.recovering());
+        .is_ok());
 }
 
 #[test]

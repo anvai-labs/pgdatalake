@@ -6,7 +6,7 @@
 //!
 //! Whether the budget is enabled is the server's word, carried apart from
 //! the owner's address. Enabled, nothing is retained without a grant: a
-//! lost owner, a book still being reconciled, a fenced table or a refusal
+//! lost owner, a fenced table or a refusal
 //! all decline that optional retention, and the backend never falls back
 //! to its own cap. Not enabled, the caches keep their caps, as before the
 //! budget existed. A release that no owner acknowledged, or that the owner
@@ -57,15 +57,15 @@ fn client() -> Option<Client> {
     owner_client()
 }
 
-/// Ask the owner whether it grants; an owner still reconciling its book
-/// stays unknown, to be asked again.
+/// Ask the owner whether it grants. An owner that has yet to publish its
+/// restored book stays unknown.
 #[cfg(feature = "host-integration")]
 fn register(client: &Client) -> State {
     match client.register() {
         Some(Budget::On) => State::On,
         Some(Budget::Off) => State::Off,
         Some(Budget::Fenced) => State::Fenced,
-        Some(Budget::Recovering) | None => State::Unknown,
+        None => State::Unknown,
     }
 }
 

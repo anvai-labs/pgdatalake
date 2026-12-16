@@ -557,18 +557,39 @@ def budget_control(cur, traffic, size, files, denied, objects, route, preconditi
         worker.join(30)
         victim.close()
 
-    # A cleanly replaced owner carries the table's epoch forward.
-    old_epoch = memory()["epoch"]
-    owner_pid = sql_one(cur, "SELECT pid FROM pg_stat_activity WHERE backend_type='lakehouse instance cache'")
-    assert sql_one(cur, "SELECT pg_terminate_backend(%s)", (owner_pid,))
-    scan()
-    document = wait_for(lambda d: d["epoch"] == old_epoch + 1, "no successor owner carried the table", seconds=30)
-    assert not document["recovering"], document
+    # A paused cursor keeps its window and cached metadata across owner
+    # replacement. Other sessions may scan before it makes another request.
+    with closing(psycopg2.connect(dbname=db)) as paused, paused.cursor() as pcur:
+        paused.autocommit = True
+        configure(pcur, True)
+        pcur.execute("BEGIN; DECLARE rollover CURSOR FOR SELECT * FROM events; FETCH 1 FROM rollover")
+        assert pcur.fetchone() is not None
+        paused_pid = sql_one(pcur, "SELECT pg_backend_pid()")
+        before = wait_for(lambda d: d["execution_bytes"] >= 256 * 1024,
+                          "the paused scan never took an execution window")
+        old_epoch = before["epoch"]
+        before_bytes = next(h["bytes"] for h in before["holders"] if h["pid"] == paused_pid)
+        owner_pid = sql_one(cur, "SELECT pid FROM pg_stat_activity WHERE backend_type='lakehouse instance cache'")
+        assert sql_one(cur, "SELECT pg_terminate_backend(%s, 5000)", (owner_pid,))
+        scan()
+        document = wait_for(lambda d: d["epoch"] == old_epoch + 1,
+                            "no successor owner carried the table", seconds=30)
+        assert not document["recovering"], document
+        assert any(h["pid"] == paused_pid and h["bytes"] == before_bytes
+                   for h in document["holders"]), document
+        # CLOSE refreshes the obsolete receipt destination by itself.
+        pcur.execute("CLOSE rollover; COMMIT")
+        wait_for(lambda d: d["execution_bytes"] == 0,
+                 "closing the paused cursor failed to release to the successor")
+        pcur.execute("SET lakehouse.reuse_max_bytes=0")
+        wait_for(lambda d: not any(h["pid"] == paused_pid for h in d["holders"]),
+                 "evicting the paused backend's metadata left credit")
     cur.execute("ALTER SYSTEM RESET lakehouse.memory_execution_reserve")
     cur.execute("SELECT pg_reload_conf()")
     assert cur.fetchone() == (True,)
     wait_for(lambda d: d["execution_reserve_bytes"] == int(total * 0.25), "the reserve reset never reached the owner")
-    print(json.dumps(dict(step="budget_owner_replaced", epoch=memory()["epoch"])), flush=True)
+    print(json.dumps(dict(step="budget_owner_replaced", epoch=memory()["epoch"],
+                          carried_bytes=before_bytes)), flush=True)
 
     # Enabling is a restart: PostgreSQL itself keeps the flag at its start
     # value across a reload.

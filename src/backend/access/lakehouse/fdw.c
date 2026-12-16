@@ -951,6 +951,7 @@ open_scan_session(LakehouseOptions *opts, const char *rte_selector,
 	if (optional_estimate && binding != NULL)
 		return NULL;
 	lakehouse_origin_stats_prepare();
+	lakehouse_memory_configure();
 
 	sel_json = lakehouse_SelectorJson(opts, rte_selector);
 
@@ -976,6 +977,14 @@ open_scan_session(LakehouseOptions *opts, const char *rte_selector,
 		/* A cancelled read returned without a native handle to release. */
 		if (read_interrupt != NULL)
 			CHECK_FOR_INTERRUPTS();
+		if (lakehouse_rows_error_sqlstate(errbuf, 0) != 0)
+		{
+			if (optional_estimate)
+				return NULL;
+			ereport(ERROR,
+					(errcode(lakehouse_rows_error_sqlstate(errbuf, ERRCODE_CONNECTION_EXCEPTION)),
+					 errmsg("lakehouse: could not open the read session: %s", errbuf)));
+		}
 		/* An unfiltered estimate can need a codec the real scan prunes. */
 		if (optional_estimate && status == ReadUnsupported)
 		{

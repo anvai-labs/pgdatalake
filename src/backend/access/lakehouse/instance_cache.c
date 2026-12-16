@@ -67,7 +67,7 @@ static void *memory_table;
 static void
 assign_memory_budget(bool enabled, void *extra)
 {
-	pg_datalake_instance_owner(NULL, enabled);
+	pg_datalake_instance_owner(NULL, enabled, NULL);
 }
 
 static uint64
@@ -510,6 +510,24 @@ cache_address(char *path, bool may_launch)
 	ConditionVariableCancelSleep();
 	return path[0] != '\0';
 }
+
+/*
+ * Safe to call from a Rust receipt or demand path. It cannot attach, wait,
+ * launch a worker, or raise a PostgreSQL error.
+ */
+static size_t
+published_memory_address(unsigned char *out, size_t capacity)
+{
+	size_t		len = 0;
+
+	if (cache == NULL || capacity < CACHE_PATH_SIZE)
+		return 0;
+	SpinLockAcquire(&cache->mutex);
+	len = strlen(cache->path);
+	memcpy(out, cache->path, len);
+	SpinLockRelease(&cache->mutex);
+	return len;
+}
 #endif
 
 /*
@@ -566,7 +584,7 @@ lakehouse_memory_configure(void)
 		char		path[CACHE_PATH_SIZE];
 
 		pg_datalake_instance_owner(cache_address(path, AmRegularBackendProcess()) ? path : NULL,
-								   true);
+								   true, published_memory_address);
 	}
 #endif
 }
@@ -624,6 +642,7 @@ lakehouse_import_session(const char *plan, const LakehouseOptions *opts,
 	ScanSession *session;
 
 	Assert(IsParallelWorker());
+	lakehouse_memory_configure();
 	attach_client(opts, NULL);
 	session = pg_datalake_scan_import_plan(plan, opts->s3_access_key,
 										   opts->s3_secret_key, errbuf, errlen);

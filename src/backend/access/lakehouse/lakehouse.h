@@ -79,7 +79,6 @@ extern void lakehouse_server_delivery_snapshot(DeliveryCounters *out);
 	F(handle_hits) F(handle_bytes) F(memory_hits) F(memory_bytes) \
 	F(disk_hits) F(disk_bytes) F(validation_probes) F(validated_objects)
 /*
- * /*
  * The SQLSTATE for a row read that failed with `message`: SQLSTATE 53400
  * (configuration_limit_exceeded) when the tracked memory budget could not
  * fund a read window, `otherwise` for any other failure.

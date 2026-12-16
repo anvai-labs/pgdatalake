@@ -28,11 +28,22 @@ pub(crate) fn set_owner(path: Option<&str>) {
 
 /// A client for the budget: the owner this backend last knew.
 pub(crate) fn owner_client() -> Option<Client> {
-    let path = OWNER.with_borrow(Clone::clone)?;
+    let path = OWNER.with_borrow(Clone::clone).or_else(refresh_owner)?;
     Some(Client {
         path: Some(path),
         partition: [0; 32],
     })
+}
+
+fn refresh_owner() -> Option<Arc<str>> {
+    #[cfg(target_os = "linux")]
+    {
+        let path: Arc<str> = crate::ffi::published_memory_address()?.into();
+        OWNER.set(Some(Arc::clone(&path)));
+        Some(path)
+    }
+    #[cfg(not(target_os = "linux"))]
+    None
 }
 
 pub(crate) fn permit(enabled: bool) {
@@ -103,8 +114,6 @@ pub(crate) enum Budget {
     On,
     /// No budget is configured: the backend keeps its own caps.
     Off,
-    /// The owner is reconciling an earlier book; ask again.
-    Recovering,
     /// The owner cannot read its table and admits nothing.
     Fenced,
 }
@@ -135,7 +144,6 @@ mod reply {
     pub const RELEASE_RETRY: u8 = 3;
     pub const WRONG_HOLDER: u8 = 4;
     pub const ON: u8 = 1;
-    pub const RECOVERING: u8 = 2;
     pub const OFF: u8 = 3;
     pub const FENCED: u8 = 4;
 }
@@ -328,7 +336,6 @@ impl Client {
         }
         Some(match code {
             reply::ON => Budget::On,
-            reply::RECOVERING => Budget::Recovering,
             reply::OFF => Budget::Off,
             reply::FENCED => Budget::Fenced,
             _ => return None,
@@ -417,9 +424,7 @@ impl Client {
     /// Acknowledge that the reservation's allocations are free.
     pub(crate) fn release(&self, id: u64) -> Option<ReleaseOutcome> {
         let outcome = self.release_once(id);
-        if outcome == Some(ReleaseOutcome::Retry)
-            && matches!(self.register(), Some(Budget::On | Budget::Recovering))
-        {
+        if outcome == Some(ReleaseOutcome::Retry) && self.register() == Some(Budget::On) {
             return self.release_once(id);
         }
         outcome
@@ -455,7 +460,18 @@ impl Client {
         }
         #[cfg(target_os = "linux")]
         {
-            local::exchange(self.path.as_deref()?, request, body).ok()
+            let path = self.path.as_deref()?;
+            match local::exchange(path, request, body) {
+                Ok(reply) => Some(reply),
+                Err(_) if ledger => {
+                    let replacement = refresh_owner()?;
+                    if replacement.as_ref() == path {
+                        return None;
+                    }
+                    local::exchange(&replacement, request, body).ok()
+                }
+                Err(_) => None,
+            }
         }
         #[cfg(not(target_os = "linux"))]
         {
@@ -550,9 +566,6 @@ pub(crate) mod local {
     struct Owner {
         cache: ReaderCache,
         memory: Memory,
-        /// Replay keys for the owner's own reservations: each is unique,
-        /// so none is ever taken for a retry of another.
-        next_key: u32,
     }
 
     /// What the owner's ledger said to one of its own allocations.
@@ -595,8 +608,10 @@ pub(crate) mod local {
         let holder = crate::memory::admission::Holder::Backend(backend);
         Ok(match request.op {
             Operation::Reserve => {
-                let Memory::On(host) = &mut owner.memory else {
-                    return Ok(vec![reply::REFUSED]);
+                let host = match &mut owner.memory {
+                    Memory::On(host) => host,
+                    Memory::Off => return Ok(vec![reply::REFUSED]),
+                    Memory::Fenced(_) => return Ok(vec![reply::RETRY]),
                 };
                 let epoch = if request.epoch == 0 {
                     host.epoch()
@@ -690,18 +705,8 @@ pub(crate) mod local {
                 }
             }
             Operation::Register => {
-                if let Memory::On(host) = &mut owner.memory {
-                    host.registered(backend);
-                }
                 let (answer, epoch) = match &owner.memory {
-                    Memory::On(host) => (
-                        if host.recovering() {
-                            reply::RECOVERING
-                        } else {
-                            reply::ON
-                        },
-                        host.epoch(),
-                    ),
+                    Memory::On(host) => (reply::ON, host.epoch()),
                     Memory::Off => (reply::OFF, 0),
                     Memory::Fenced(_) => (reply::FENCED, 0),
                 };
@@ -871,10 +876,8 @@ pub(crate) mod local {
                 Memory::Off => return Funding::Unbudgeted,
                 Memory::Fenced(_) => return Funding::Refused,
             };
-            let key = self.next_key;
-            self.next_key = key.wrapping_add(1);
             match std::num::NonZeroU64::new(bytes)
-                .and_then(|bytes| host.reserve(Holder::Owner, class, bytes, key).ok())
+                .and_then(|bytes| host.reserve_for_owner(class, bytes).ok())
             {
                 Some(id) => Funding::Granted(id),
                 None => Funding::Refused,
@@ -979,7 +982,6 @@ pub(crate) mod local {
             Owner {
                 cache: ReaderCache::with_store(memory, store),
                 memory: budget,
-                next_key: 0,
             },
         )));
         Ok(())

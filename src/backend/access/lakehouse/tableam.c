@@ -2947,7 +2947,7 @@ lakehouse_begin_managed_worker_scan(Relation rel, Snapshot snapshot,
 	session = lakehouse_import_session(plan_json, &scan->opts, errbuf, sizeof(errbuf));
 	if (session == NULL)
 		ereport(ERROR,
-				(errcode(ERRCODE_IO_ERROR),
+				(errcode(lakehouse_rows_error_sqlstate(errbuf, ERRCODE_IO_ERROR)),
 				 errmsg("lakehouse: worker could not import the leader's scan plan: %s",
 						errbuf[0] ? errbuf : "unknown error")));
 	scan->session = session;

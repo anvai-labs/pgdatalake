@@ -200,7 +200,7 @@ rewrite_receipt(const char *result, int64 source, Datum *values, bool *nulls)
 }
 
 static void
-check_rewrite_result(int32 rc)
+check_rewrite_result(int32 rc, const char *errbuf)
 {
 	if (rc == -3)
 		ereport(ERROR,
@@ -209,8 +209,9 @@ check_rewrite_result(int32 rc)
 				 errhint("Retry with the identical source snapshot and settings to reconcile the replacement.")));
 	if (rc != 0)
 		ereport(ERROR,
-				(errcode(rc == -2 ? ERRCODE_T_R_SERIALIZATION_FAILURE :
-						 ERRCODE_FEATURE_NOT_SUPPORTED),
+				(errcode(lakehouse_rows_error_sqlstate(errbuf,
+													   rc == -2 ? ERRCODE_T_R_SERIALIZATION_FAILURE :
+													   ERRCODE_FEATURE_NOT_SUPPORTED)),
 				 errmsg("lakehouse could not verify the pinned replacement"),
 				 errdetail("Check the source snapshot, file eligibility, table schema and write authority.")));
 }
@@ -314,6 +315,7 @@ pg_lakehouse_rewrite_data_files(PG_FUNCTION_ARGS)
 				 errmsg("lakehouse rewrite requires a nonempty schema")));
 	policy = lakehouse_write_policy_json(relid, foreign_table, staged, target);
 	lakehouse_origin_stats_prepare();
+	lakehouse_memory_configure();
 	ws = pg_datalake_write_new(opts.endpoint, opts.warehouse ? opts.warehouse : "",
 							   opts.token ? opts.token : "", opts.namespace, opts.table,
 							   opts.s3_endpoint, opts.s3_access_key, opts.s3_secret_key,
@@ -340,7 +342,7 @@ pg_lakehouse_rewrite_data_files(PG_FUNCTION_ARGS)
 										 PG_GETARG_INT64(4), max_input, dry_run, exact,
 										 result, sizeof(result), errbuf, sizeof(errbuf));
 		CHECK_FOR_INTERRUPTS();
-		check_rewrite_result(rc);
+		check_rewrite_result(rc, errbuf);
 		replacement = rewrite_receipt(result, source, values, nulls);
 		if (base && base != source &&
 			(base != replacement || strcmp(TextDatumGetCString(values[8]), "replayed") != 0))
@@ -355,7 +357,7 @@ pg_lakehouse_rewrite_data_files(PG_FUNCTION_ARGS)
 			CHECK_FOR_INTERRUPTS();
 			HOLD_CANCEL_INTERRUPTS();
 			rc = pg_datalake_rewrite_commit(ws, result, sizeof(result), errbuf, sizeof(errbuf));
-			check_rewrite_result(rc);
+			check_rewrite_result(rc, errbuf);
 			replacement = rewrite_receipt(result, source, values, nulls);
 #ifndef LAKEHOUSE_STOCK_FDW
 			if (base && replacement)

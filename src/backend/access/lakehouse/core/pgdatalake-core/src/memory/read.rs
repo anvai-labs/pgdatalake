@@ -4,7 +4,7 @@
 //! through slices, decoder handoff, and early cancellation.
 
 use crate::memory::front::{self, ExecutionPermit, MINIMUM_WINDOW};
-use crate::storage::StorageError;
+use crate::storage::{ReadInterrupt, StorageError};
 use bytes::Bytes;
 use std::sync::{
     atomic::{AtomicU64, Ordering},
@@ -17,9 +17,14 @@ pub(crate) struct ReadBudget {
 }
 
 impl ReadBudget {
-    pub(crate) fn start() -> Result<Option<Arc<Self>>, StorageError> {
+    pub(crate) fn start(
+        interrupt: Option<&ReadInterrupt>,
+    ) -> Result<Option<Arc<Self>>, StorageError> {
         if !front::enabled() {
             return Ok(None);
+        }
+        if let Some(interrupt) = interrupt {
+            interrupt.check()?;
         }
         let permit = ExecutionPermit::take(MINIMUM_WINDOW)?;
         Ok(Some(Arc::new(Self {

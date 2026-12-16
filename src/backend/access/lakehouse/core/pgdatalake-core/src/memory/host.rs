@@ -18,15 +18,14 @@
 //!
 //! Ordinary reservations leave the last record free: it belongs to the
 //! drain and release paths, which must never need fresh credit to make
-//! progress. A successor owner restores the book, adopts a newer epoch and
-//! freezes new grants until each booked backend presents itself or its
-//! exact generation is confirmed gone; an unreadable generation is unknown
-//! and never reclaims credit. The previous owner's own credit settles only
-//! once its generation is confirmed gone.
+//! progress. A successor restores the authoritative book before serving.
+//! Every restored grant counts against admission, including those of idle
+//! or unreadable generations. A process's credit can be reclaimed by
+//! observation only once its exact generation is confirmed gone.
 
 use super::admission::{
-    AdmissionError, AdmissionLedger, BackendGeneration, Class, Debt, Holder, Limits,
-    ReconciledReservation, ReservationId, Usage,
+    AdmissionError, AdmissionLedger, BackendGeneration, Class, Debt, Holder, Limits, ReservationId,
+    Usage,
 };
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::num::{NonZeroU32, NonZeroU64, NonZeroUsize};
@@ -293,12 +292,11 @@ pub struct Host<'a> {
     bytes: &'a mut [u8],
     slots: NonZeroUsize,
     ledger: AdmissionLedger,
-    /// Backend reservations confirmed by their holder's presentation,
-    /// each once.
-    confirmed: BTreeSet<ReconciledReservation>,
     /// Replay key to reservation, over funded records.
     by_key: HashMap<(Holder, BackendGeneration, u32), ReservationId>,
     owner_generation: BackendGeneration,
+    #[cfg(any(test, all(feature = "host-integration", target_os = "linux")))]
+    next_owner_key: u32,
     /// Reservation to its record, over funded records.
     by_id: HashMap<ReservationId, Record>,
     /// Records whose committed state is empty or released.
@@ -492,15 +490,16 @@ impl<'a> Host<'a> {
                 NonZeroU64::new(record.bytes).unwrap(),
             )
         });
-        let ledger = AdmissionLedger::restore(table_epoch, limits, slots, next_id, booked)
+        let ledger = AdmissionLedger::restore(epoch, limits, slots, next_id, booked)
             .map_err(|_| refused(bytes, Fenced::Records("book")))?;
         let mut host = Self {
             bytes,
             slots,
             ledger,
-            confirmed: BTreeSet::new(),
             by_key,
             owner_generation: own,
+            #[cfg(any(test, all(feature = "host-integration", target_os = "linux")))]
+            next_owner_key: 0,
             by_id,
             free,
             interrupt: None,
@@ -510,15 +509,8 @@ impl<'a> Host<'a> {
             host.publish_limits(limits);
             return Ok(host);
         }
-        if epoch == table_epoch {
-            host.ledger.resume_recovery();
-        } else {
-            host.ledger
-                .begin_recovery(epoch)
-                .map_err(|_| refused(host.bytes, Fenced::Records("epoch")))?;
-            put_u32(host.bytes, O_STATE, STATE_RECOVERING);
-            put_u64(host.bytes, O_EPOCH, epoch);
-        }
+        put_u32(host.bytes, O_STATE, STATE_RECOVERING);
+        store_marker(host.bytes, O_EPOCH, epoch);
         host.reconcile_previous_owners(&mut probe);
         let backends = host.booked_backends();
         for backend in backends {
@@ -526,10 +518,9 @@ impl<'a> Host<'a> {
                 host.confirm_exit(backend);
             }
         }
-        // With no backend left to present itself, grants resume at once.
-        host.finish_if_resolved();
         host.publish_limits(limits);
         write_owner(host.bytes);
+        put_u32(host.bytes, O_STATE, STATE_CLEAN);
         Ok(host)
     }
 
@@ -574,7 +565,7 @@ impl<'a> Host<'a> {
     /// Whether new grants wait for reconciliation.
     #[must_use]
     pub fn recovering(&self) -> bool {
-        self.ledger.recovering()
+        u32_at(self.bytes, O_STATE) == STATE_RECOVERING
     }
 
     /// Whether the last record is free for the drain.
@@ -646,6 +637,30 @@ impl<'a> Host<'a> {
         key: u32,
     ) -> Result<ReservationId, HostError> {
         self.reserve_inner(epoch, holder, class, bytes, key, false)
+    }
+
+    /// The owner's synchronous local allocations each need their own
+    /// active identity, including when the key sequence wraps.
+    ///
+    /// # Errors
+    /// As `reserve_at_epoch`.
+    #[cfg(any(test, all(feature = "host-integration", target_os = "linux")))]
+    pub(crate) fn reserve_for_owner(
+        &mut self,
+        class: Class,
+        bytes: NonZeroU64,
+    ) -> Result<ReservationId, HostError> {
+        loop {
+            let key = self.next_owner_key;
+            self.next_owner_key = key.wrapping_add(1);
+            if key != DRAIN_KEY
+                && !self
+                    .by_key
+                    .contains_key(&(Holder::Owner, self.owner_generation, key))
+            {
+                return self.reserve(Holder::Owner, class, bytes, key);
+            }
+        }
     }
 
     fn reserve_inner(
@@ -825,46 +840,9 @@ impl<'a> Host<'a> {
         self.by_key
             .remove(&(holder, record.generation.unwrap(), record.key));
         self.free.push_back(record.slot);
-        let released = self
-            .ledger
+        self.ledger
             .acknowledge_release(epoch, holder, id)
-            .map_err(HostError::Ledger)?;
-        self.finish_if_resolved();
-        Ok(released)
-    }
-
-    /// A backend presented itself under its authenticated generation: its
-    /// booked reservations are reconciled, once each. Grants resume once
-    /// every booked backend has done so or been confirmed gone.
-    pub fn registered(&mut self, backend: BackendGeneration) {
-        if !self.ledger.recovering() {
-            return;
-        }
-        for id in self.ids_of(Holder::Backend(backend)) {
-            self.confirmed.insert(ReconciledReservation { backend, id });
-        }
-        self.finish_if_resolved();
-    }
-
-    /// Confirmations held, for a test of their deduplication.
-    #[cfg(test)]
-    #[must_use]
-    pub fn confirmed_len(&self) -> usize {
-        self.confirmed.len()
-    }
-
-    fn finish_if_resolved(&mut self) {
-        if !self.ledger.recovering() {
-            return;
-        }
-        let confirmed: Vec<_> = self.confirmed.iter().copied().collect();
-        if self
-            .ledger
-            .finish_recovery(self.epoch(), &confirmed)
-            .is_ok()
-        {
-            put_u32(self.bytes, O_STATE, STATE_CLEAN);
-        }
+            .map_err(HostError::Ledger)
     }
 
     /// Apply new limits as a live target and publish them: existing credit

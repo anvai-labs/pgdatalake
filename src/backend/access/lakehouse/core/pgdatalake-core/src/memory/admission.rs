@@ -164,9 +164,8 @@ impl AdmissionLedger {
     }
 
     /// Rebuild a ledger from the reservations an authoritative table
-    /// committed, continuing the identifier sequence at `next_id`. The
-    /// result is not recovering: a successor owner adopts its epoch and
-    /// freezes grants with `begin_recovery` afterwards.
+    /// committed, continuing the identifier sequence at `next_id`. Restored
+    /// reservations are already charged in the supplied epoch.
     ///
     /// # Errors
     /// Fails when the book could not have been reached: an identifier at or
@@ -377,11 +376,6 @@ impl AdmissionLedger {
         self.epoch = epoch;
         self.recovering = true;
         Ok(())
-    }
-
-    /// Restore a previously published recovery freeze after reattachment.
-    pub(crate) fn resume_recovery(&mut self) {
-        self.recovering = true;
     }
 
     /// Allow grants again after each still-booked backend reservation has

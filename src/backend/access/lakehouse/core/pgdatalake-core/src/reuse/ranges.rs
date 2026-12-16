@@ -830,10 +830,10 @@ impl Lease {
                     index.disqualified = true;
                     cold(&self.disk).clear();
                     forget_all(&mut index);
-                    let dead = std::mem::take(&mut index.reservations);
-                    drop(index);
-                    owner::credit_back(dead);
                 }
+                let dead = std::mem::take(&mut index.reservations);
+                drop(index);
+                owner::credit_back(dead);
             })
     }
 
