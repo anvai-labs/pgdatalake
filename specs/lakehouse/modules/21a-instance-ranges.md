@@ -155,6 +155,26 @@ will implement:
   PostgreSQL's own source semantics, never by whether an assign hook ran, and
   the common ceiling applies to requested and derived envelopes alike.
 
+**Admission ledger prototype.** The Rust ledger serializes transitions in
+one accounting state. It reserves tracked bytes before use and treats
+retention and execution as distinct classes. Execution can use free
+retention capacity, and retention stays below the limit less the execution
+reserve. A limit reduction keeps outstanding credit booked and exposes any
+debt. The ledger bounds its records with a separate reservation slot limit.
+
+Reservation IDs stay unique within the ledger across owner epochs. A release
+acknowledgement names its holder and reservation. Replaying a completed
+acknowledgement leaves accounting unchanged. Confirmed exit frees only the
+reservations of the specified PID and start time. An owner-epoch change
+preserves all reservations and blocks new ones until the host confirms the
+booked backend generations or records their exits.
+
+This prototype exercises those rules in Rust before the PostgreSQL
+integration. The host will authenticate generations and release
+acknowledgements, keep the authoritative state alive across owner death,
+and tie credit to the last reference or completed I/O. Application of the
+cap to cache and transfer allocations depends on that integration.
+
 **Instrumentation (first slice).** Every cache counts, per process, its
 `charged` bytes and entries now; the cumulative `copied` (private copies made
 for a caller: a cached block, or stored metadata by a validated read),

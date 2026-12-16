@@ -16,6 +16,8 @@
 //! - `held`: bytes of resident entries weighted by their outside references
 //!   (sampled; resident sharing only).
 
+pub mod admission;
+
 /// The per-component counters.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct MemoryStats {
