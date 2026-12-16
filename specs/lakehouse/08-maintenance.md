@@ -264,7 +264,8 @@ EXPLAIN SELECT order_id FROM public.events GROUP BY order_id;
 as §4.1. Enable it during maintenance to measure **one ordered pair**.
 The first column groups rows. The second supplies the values counted
 within each group. This shares the refresh scan and retains bounded
-extra state for at most 16,384 keys. No per-query capture is required.
+extra state for up to 16,384 sampled keys plus the pair counters below.
+No per-query capture is required.
 
 ```sql
 BEGIN;
@@ -294,6 +295,21 @@ with `ALTER ROLE analyst RESET lakehouse.group_estimates` for new sessions.
 Users can override the default. Use `SET LOCAL` inside a transaction
 to scope a trial.
 
+- With `lakehouse.grouped_membership = auto`, the same refresh also
+  estimates how many unequal pairs a repeated membership self-join
+  would emit. Use `SET LOCAL client_min_messages = debug1` inside a
+  trial transaction and EXPLAIN the membership query. Look for
+  `paired membership comparisons` and `CTE producer rows` to see the
+  dispatcher's inputs. PostgreSQL's own join row estimate can differ.
+- Maintenance spends extra CPU on every live non-NULL key. It keeps
+  up to 32,768 keys and 32,768 key/value combinations in separate
+  frequency tables. On overflow it allocates 2.25 MiB of signed counters
+  and releases the tables after converting their contents. The counts
+  are approximate after conversion and stored with real precision.
+  No additional remote scan is needed. If estimates disagree or
+  subtraction is unreliable the dispatcher uses marginal counts.
+  Older pair statistics retain group estimates. Repeat the paired
+  refresh to add join work estimates after upgrading the binary.
 - Exactly two columns with the switch on update a private statistics
   slot on the key. A new pair for the same key replaces its previous
   pair. Other calls still refresh marginal counts. An unavailable slot

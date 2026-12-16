@@ -65,7 +65,7 @@ typedef struct DistinctColumn
 	binaryheap *heap;
 	int64		nonnull;
 	bool		truncated;
-	bool		paired;
+	LakehousePairStats *pairs;
 } DistinctColumn;
 
 static int
@@ -99,13 +99,18 @@ distinct_add(DistinctColumn *column, int64 value, const PgDatalakeBatchColumn *d
 	uint64	   *slot;
 
 	column->nonnull++;
+	/* Feed every live non-NULL key, including ranks outside bottom-k. */
+	if (column->pairs)
+		lakehouse_pair_add(column->pairs, rank,
+						   disc->nulls[r] ? 0 : ((const int64 *) disc->values)[r],
+						   disc->nulls[r]);
 	if (full && rank > distinct_largest(column))
 	{
 		column->truncated = true;
 		return;
 	}
 	slot = hash_search(column->seen, &rank, HASH_ENTER, &found);
-	if (column->paired)
+	if (column->pairs)
 	{
 		GroupRank  *group = (GroupRank *) slot;
 
@@ -212,8 +217,9 @@ distinct_init(Relation rel, DistinctColumn *columns, int ncols, ArrayType *names
 		if (i > 0)
 			appendStringInfoChar(projection, ',');
 		escape_json(projection, name);
-		column->paired = lakehouse_group_estimates && ncols == 2 && i == 0;
-		ctl.entrysize = column->paired ? sizeof(GroupRank) : sizeof(uint64);
+		if (lakehouse_group_estimates && ncols == 2 && i == 0)
+			column->pairs = lakehouse_pair_init();
+		ctl.entrysize = column->pairs ? sizeof(GroupRank) : sizeof(uint64);
 		column->heap = binaryheap_allocate(DISTINCT_K, distinct_cmp, NULL);
 		column->seen = hash_create("lakehouse distinct ranks", DISTINCT_K + 1, &ctl,
 								   HASH_ELEM | HASH_BLOBS | HASH_CONTEXT);
@@ -257,7 +263,7 @@ distinct_batch(DistinctColumn *columns, int ncols, const PgDatalakeRowBatch *bat
 				ereport(ERROR, (errcode(ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE),
 								errmsg("integer out of range for distinct column \"%s\"",
 									   NameStr(column->attr->attname))));
-			distinct_add(column, v, column->paired ? &batch->cols[1] : NULL, r);
+			distinct_add(column, v, column->pairs ? &batch->cols[1] : NULL, r);
 		}
 	}
 }
@@ -292,9 +298,11 @@ distinct_check_import(Relation rel)
  */
 #define GROUP_KIND 21873
 #define GROUP_MAGIC 746501
+#define GROUP_PAIR_MAGIC 746502
 enum
 {
-	G_MAGIC, G_SIG, G_ND = G_SIG + 4, G_SAMPLE, G_PASS, G_LENGTH
+	G_MAGIC, G_SIG, G_ND = G_SIG + 4, G_SAMPLE, G_PASS, G_V1_LENGTH,
+	G_KEYS = G_V1_LENGTH, G_COMPARISONS, G_PAIRS, G_LENGTH
 };
 
 static bool
@@ -357,11 +365,14 @@ group_numbers(HeapTuple tup, int slot)
 	if (isnull)
 		return NULL;
 	arr = DatumGetArrayTypeP(datum);
-	if (ARR_NDIM(arr) != 1 || ARR_DIMS(arr)[0] != G_LENGTH ||
+	if (ARR_NDIM(arr) != 1 ||
 		ARR_HASNULL(arr) || ARR_ELEMTYPE(arr) != FLOAT4OID)
 		return NULL;
 	numbers = (float4 *) ARR_DATA_PTR(arr);
-	return numbers[G_MAGIC] == GROUP_MAGIC ? numbers : NULL;
+	if ((ARR_DIMS(arr)[0] == G_V1_LENGTH && numbers[G_MAGIC] == GROUP_MAGIC) ||
+		(ARR_DIMS(arr)[0] == G_LENGTH && numbers[G_MAGIC] == GROUP_PAIR_MAGIC))
+		return numbers;
+	return NULL;
 }
 
 static void
@@ -371,7 +382,9 @@ group_publish(Relation rel, DistinctColumn *columns, const char *uuid)
 									  Int16GetDatum(columns->attr->attnum), BoolGetDatum(false));
 	Form_pg_statistic stat;
 	int			slot = -1;
-	float4		numbers[G_LENGTH] = {GROUP_MAGIC};
+	float4		numbers[G_LENGTH] = {GROUP_PAIR_MAGIC};
+	double		comparisons;
+	double		pairs;
 	Datum		elements[G_LENGTH];
 	Datum		values[Natts_pg_statistic] = {0};
 	bool		nulls[Natts_pg_statistic] = {false};
@@ -403,6 +416,14 @@ group_publish(Relation rel, DistinctColumn *columns, const char *uuid)
 		return;
 	}
 	numbers[G_ND] = stat->stadistinct;
+	numbers[G_KEYS] = columns->nonnull;
+	if (lakehouse_pair_finish(columns->pairs, &comparisons, &pairs))
+	{
+		numbers[G_COMPARISONS] = comparisons;
+		numbers[G_PAIRS] = pairs;
+	}
+	else
+		numbers[G_PAIRS] = -1;
 	hash_seq_init(&scan, columns->seen);
 	while ((group = hash_seq_search(&scan)) != NULL)
 	{
@@ -444,7 +465,7 @@ group_column_enabled(Relation rel, AttrNumber attnum)
 
 /* Caller has established a direct pinned lakehouse scan as the invoker. */
 bool
-lakehouse_group_rows(RangeTblEntry *rte, Var *key, Var *value, double *rows)
+lakehouse_group_estimate(RangeTblEntry *rte, Var *key, Var *value, LakehouseGroupEstimate *out)
 {
 	HeapTuple	tup;
 	Form_pg_statistic stat;
@@ -493,7 +514,18 @@ lakehouse_group_rows(RangeTblEntry *rte, Var *key, Var *value, double *rows)
 			 * A sample with no successes cannot prove an empty result. Use a
 			 * half-count on each side for truncated domains.
 			 */
-			*rows = nd == sample ? pass : nd * (pass + 0.5) / (sample + 1);
+			out->rows = nd == sample ? pass : nd * (pass + 0.5) / (sample + 1);
+			out->has_pairs = false;
+			if (n[G_MAGIC] == GROUP_PAIR_MAGIC &&
+				n[G_KEYS] >= nd && isfinite(n[G_KEYS]) &&
+				n[G_COMPARISONS] >= n[G_KEYS] && isfinite(n[G_COMPARISONS]) &&
+				n[G_PAIRS] >= 0 && n[G_PAIRS] <= n[G_COMPARISONS])
+			{
+				out->keys = n[G_KEYS];
+				out->comparisons = n[G_COMPARISONS];
+				out->pairs = n[G_PAIRS];
+				out->has_pairs = true;
+			}
 		}
 		break;
 	}
@@ -552,7 +584,7 @@ distinct_publish(Relation rel, DistinctColumn *columns, int ncols,
 		tuplestore_putvalues(rsinfo->setResult, rsinfo->setDesc, values, nulls);
 	}
 	SPI_finish();
-	if (columns->paired)
+	if (columns->pairs)
 		group_publish(rel, columns, uuid);
 	CacheInvalidateRelcache(rel);
 }

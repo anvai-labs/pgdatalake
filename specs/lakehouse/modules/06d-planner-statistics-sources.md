@@ -30,7 +30,10 @@ publication, the capacity boundary and the recorded group estimate.
 With [paired estimates](../08-maintenance.md#42-estimate-groups-with-multiple-values)
 enabled, a two-column refresh additionally stores a group sample size,
 success count, key distinct estimate and binding fingerprint in a
-versioned private slot on the first attribute. Only explicit maintenance
+versioned private slot on the first attribute. The current format also
+records the live non-NULL key count and, when usable, comparison and
+unequal-pair counts for the membership cost comparison. The original
+format remains readable for group estimates alone. Only explicit maintenance
 writes it. Both sources consult the same local statistics on scoped pins.
 PostgreSQL owns the slot lifetime. Normal ANALYZE replaces the key row.
 No sampled key or discriminator values are persisted by this feature.
