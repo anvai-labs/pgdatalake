@@ -408,3 +408,144 @@ fn funding_matches_the_sum_of_outstanding_reservations_through_reloads() {
         assert!(retained < ledger.slots.get());
     }
 }
+
+#[test]
+fn restore_rebuilds_the_booked_reservations_and_continues_identifiers() {
+    let mut ledger = ledger();
+    let first = ledger
+        .reserve(EPOCH, Holder::Owner, Class::Execution, bytes(10))
+        .unwrap();
+    let second = ledger
+        .reserve(
+            EPOCH,
+            Holder::Backend(backend(42, 1)),
+            Class::Retention,
+            bytes(30),
+        )
+        .unwrap();
+    let third = ledger
+        .reserve(
+            EPOCH,
+            Holder::Backend(backend(42, 1)),
+            Class::Retention,
+            bytes(30),
+        )
+        .unwrap();
+    assert!(ledger
+        .acknowledge_release(EPOCH, Holder::Backend(backend(42, 1)), second)
+        .unwrap());
+    let booked = [
+        (first, Holder::Owner, Class::Execution, bytes(10)),
+        (
+            third,
+            Holder::Backend(backend(42, 1)),
+            Class::Retention,
+            bytes(30),
+        ),
+    ];
+    // The next owner rebuilds the ledger from what the table committed, under
+    // the table's epoch, then adopts its own.
+    let mut restored = AdmissionLedger::restore(
+        EPOCH,
+        Limits::new(100, 20).unwrap(),
+        NonZeroUsize::new(16).unwrap(),
+        third.get() + 1,
+        booked,
+    )
+    .unwrap();
+    assert_eq!(restored.usage(), ledger.usage());
+    assert_eq!(restored.records(), 2);
+    assert_eq!(
+        restored.next_id,
+        third.get() + 1,
+        "identifiers never repeat"
+    );
+    assert!(!restored.recovering());
+    restored.begin_recovery(EPOCH + 1).unwrap();
+    assert!(restored.recovering());
+    // Grants stay frozen until each booked backend reservation is confirmed.
+    assert!(matches!(
+        restored.reserve(EPOCH + 1, Holder::Owner, Class::Execution, bytes(5)),
+        Err(AdmissionError::Recovering)
+    ));
+    restored
+        .finish_recovery(
+            EPOCH + 1,
+            &[ReconciledReservation {
+                backend: backend(42, 1),
+                id: third,
+            }],
+        )
+        .unwrap();
+    let next = restored
+        .reserve(EPOCH + 1, Holder::Owner, Class::Execution, bytes(5))
+        .unwrap();
+    assert_eq!(next.get(), third.get() + 1);
+    assert_eq!(restored.usage().execution, 15);
+}
+
+#[test]
+fn restore_rejects_an_inconsistent_book() {
+    let slots = NonZeroUsize::new(4).unwrap();
+    let limits = Limits::new(100, 20).unwrap();
+    let book = |next_id, entries: Vec<(u64, Holder, Class)>| {
+        AdmissionLedger::restore(
+            EPOCH,
+            limits,
+            slots,
+            next_id,
+            entries
+                .into_iter()
+                .map(|(id, holder, class)| (ReservationId::from(id), holder, class, bytes(1))),
+        )
+    };
+    // An identifier the table never issued, a duplicate, and a retention
+    // book that leaves no record for execution are all unreadable.
+    assert!(matches!(
+        book(7, vec![(7, Holder::Owner, Class::Execution)]),
+        Err(AdmissionError::Inconsistent)
+    ));
+    assert!(matches!(
+        book(
+            8,
+            vec![
+                (1, Holder::Owner, Class::Execution),
+                (1, Holder::Owner, Class::Execution)
+            ]
+        ),
+        Err(AdmissionError::Inconsistent)
+    ));
+    // (Three retention records in four slots leave one for execution: legal.)
+    assert!(matches!(
+        book(
+            8,
+            vec![
+                (1, Holder::Owner, Class::Retention),
+                (2, Holder::Owner, Class::Retention),
+                (3, Holder::Owner, Class::Retention),
+                (4, Holder::Owner, Class::Retention)
+            ]
+        ),
+        Err(AdmissionError::Inconsistent)
+    ));
+    // Four execution reservations fill four records: a consistent book.
+    assert_eq!(
+        book(
+            8,
+            vec![
+                (0, Holder::Owner, Class::Execution),
+                (1, Holder::Owner, Class::Execution),
+                (2, Holder::Owner, Class::Execution),
+                (3, Holder::Owner, Class::Execution)
+            ]
+        )
+        .unwrap()
+        .records(),
+        4
+    );
+    assert_eq!(
+        book(0, vec![]).unwrap().records(),
+        0,
+        "an empty table restores as an empty ledger"
+    );
+}

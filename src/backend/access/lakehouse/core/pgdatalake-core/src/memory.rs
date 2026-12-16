@@ -17,6 +17,7 @@
 //!   (sampled; resident sharing only).
 
 pub mod admission;
+pub mod host;
 
 /// The per-component counters.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
