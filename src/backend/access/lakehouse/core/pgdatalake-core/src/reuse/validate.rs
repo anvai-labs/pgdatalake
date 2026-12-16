@@ -23,7 +23,7 @@ use std::sync::Arc;
 
 use super::store::{self, Authority, Event, Held};
 use crate::cache;
-use crate::storage::{StorageError, StorageIo, Validation};
+use crate::storage::{ObjectMetadata, StorageError, StorageIo, Validation};
 
 /// Read the whole metadata object `key` through `io`: a manifest list or a
 /// manifest, whose names are content-unique. With the setting off, or
@@ -88,8 +88,18 @@ fn fetch(
     }
 }
 
+// A key disqualified by explicit validation stays uncached on a mode
+// switch, but the new mode still governs the integrity of its whole read.
+fn whole(io: &StorageIo, key: &str) -> Result<(Vec<u8>, ObjectMetadata), StorageError> {
+    if store::prefix_enabled() {
+        io.checked_metadata(key)
+    } else {
+        io.get_bytes_with_meta(key, None)
+    }
+}
+
 fn plain(io: &StorageIo, key: &str) -> Result<Vec<u8>, StorageError> {
-    io.get_bytes_with_meta(key, None).map(|(bytes, _)| bytes)
+    whole(io, key).map(|(bytes, _)| bytes)
 }
 
 /// A plain fetch of an object nothing is held for. It fills the store only
@@ -100,7 +110,7 @@ fn fetch_and_keep(
     authority: &Authority,
     key: &str,
 ) -> Result<(Vec<u8>, bool), StorageError> {
-    let (bytes, meta) = io.get_bytes_with_meta(key, None)?;
+    let (bytes, meta) = whole(io, key)?;
     if let Some(e_tag) = meta
         .e_tag
         .filter(|tag| strong(tag) && (!store::automatic() || store::s3_validator(tag)))
@@ -119,7 +129,7 @@ fn strong(e_tag: &str) -> bool {
     !e_tag.is_empty() && !e_tag.starts_with("W/")
 }
 
-/// The one-byte conditional GET for an object the store holds.
+/// Validate under this handle before serving a stored object.
 fn probe(
     io: &StorageIo,
     authority: &Authority,
@@ -134,24 +144,34 @@ fn probe(
         }
         store::record(Event::Probe);
         // No reliance on 304, which can precede a provider's body permission check.
-        match io.get_range_with_meta(key, 0, 1) {
-            Ok((one, meta))
-                if one == bytes[..1]
+        let prefix = store::prefix_enabled();
+        let len = crate::ValidationProbe::from_prefix(prefix).bytes(bytes.len() as u64);
+        let reply = if prefix {
+            io.read(io.validate_prefix(key, len, e_tag))
+        } else {
+            io.get_range_with_meta(key, 0, len)
+        };
+        match reply {
+            Ok((body, meta))
+                if body.len() as u64 == len
+                    && bytes.starts_with(&body)
                     && meta.size == bytes.len() as u64
                     && meta.e_tag.as_deref() == Some(e_tag) =>
             {
                 store::record(Event::Reuse);
                 return Ok((bytes.to_vec(), false));
             }
-            Ok(_) => {
-                drop_entry(authority, key);
-                store::record(Event::Discard);
-                return fetch_and_keep(io, authority, key);
-            }
+            // The object may have shrunk below the requested range. Never
+            // use a partial response to rebuild it or release the old body.
+            Err(StorageError::Precondition(_)) if prefix => {}
+            Ok(_) => {}
             Err(error) => {
                 return Err(refused(authority, key, &error).unwrap_or(error));
             }
         }
+        drop_entry(authority, key);
+        store::record(Event::Discard);
+        return fetch_and_keep(io, authority, key);
     }
     store::record(Event::Probe);
     match io.validate(key, e_tag) {

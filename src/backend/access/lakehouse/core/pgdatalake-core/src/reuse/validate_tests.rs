@@ -1261,3 +1261,86 @@ fn automatic_metadata_removal_is_one_discard_and_no_authorization_failure() {
     assert_eq!(store::end_capture(), ledger(1, 0, 1, 0));
     assert!(matches!(held(&origin, METADATA), Held::Absent));
 }
+
+fn read_new_handle(origin: &Origin) -> Result<Vec<u8>, StorageError> {
+    let location = Location::S3 {
+        bucket: "fixture".into(),
+        key: key(MANIFEST),
+    };
+    let io = StorageIo::open(&location, Some(&options(origin, DEFAULT_KEY, "secret-a")))?;
+    validate::read(&io, &key(MANIFEST))
+}
+
+/// Exercise the host policy code, including a change between two handles.
+#[test]
+fn auto_prefix_checks_each_new_handle_and_compares_the_last_byte() {
+    let _restore = store::test_mode(ReuseMetadata::Auto);
+    let origin = Origin::start(test_origin::table_objects(), METADATA);
+    let path = test_origin::object_path(MANIFEST);
+    let read = || read_new_handle(&origin);
+    let body = vec![7; 2049];
+    origin.replace(&path, body.clone());
+    assert_eq!(read().unwrap(), body);
+    let mark = origin.mark();
+    crate::ffi::pg_datalake_core_reuse_metadata_set_mode(
+        crate::ffi::PG_DATALAKE_REUSE_METADATA_AUTO_PREFIX,
+    );
+    assert_eq!(read().unwrap(), body);
+    let served = origin.since(mark);
+    assert_eq!(served.len(), 1);
+    assert_eq!(served[0].byte_range, Some((0, Some(2047))));
+    assert_eq!(served[0].if_match, Some(test_origin::etag(&body)));
+    origin.script(&path, Answer::DamagedRange);
+    store::begin_capture();
+    assert_eq!(read().unwrap(), body);
+    assert_eq!(store::end_capture(), ledger(1, 0, 1, 0));
+    assert!(origin.since(mark)[2].is_whole_get());
+
+    let shorter = vec![9; 2048];
+    origin.replace(&path, shorter.clone());
+    let mark = origin.mark();
+    assert_eq!(read().unwrap(), shorter);
+    assert_eq!(read().unwrap(), shorter);
+    let served = origin.since(mark);
+    assert_eq!(served.len(), 3);
+    assert_eq!(served[0].status, 412);
+    assert!(served[1].is_whole_get());
+    assert_eq!(served[2].byte_range, Some((0, Some(0))));
+
+    origin.revoke(true);
+    store::begin_capture();
+    assert!(matches!(read(), Err(StorageError::ReadDenied(_))));
+    assert_eq!(store::end_capture(), ledger(1, 0, 0, 1));
+    assert!(matches!(held(&origin, MANIFEST), Held::Absent));
+}
+
+#[test]
+fn auto_prefix_rejects_ambiguous_proof_followed_by_partial_reload() {
+    let _restore = store::test_mode(ReuseMetadata::Auto);
+    let origin = Origin::start(test_origin::table_objects(), METADATA);
+    let path = test_origin::object_path(MANIFEST);
+    let read = || read_new_handle(&origin);
+    origin.replace(&path, vec![7; 4096]);
+    assert_eq!(read().unwrap().len(), 4096);
+    crate::ffi::pg_datalake_core_reuse_metadata_set_mode(
+        crate::ffi::PG_DATALAKE_REUSE_METADATA_AUTO_PREFIX,
+    );
+    origin.script(&path, Answer::Additional("etag", "\"other\""));
+    origin.script(&path, Answer::PartialWhole(2048));
+    assert!(matches!(read(), Err(StorageError::Precondition(_))));
+    assert!(matches!(held(&origin, MANIFEST), Held::Absent));
+}
+
+#[test]
+fn auto_prefix_checks_whole_reads_even_after_validate_disqualified_a_key() {
+    let _restore = store::test_mode(ReuseMetadata::AutoPrefix);
+    let origin = Origin::start(test_origin::table_objects(), METADATA);
+    let auth = authority(&origin, DEFAULT_KEY, "secret-a");
+    store::global().mark_unqualified(&auth, &key(MANIFEST));
+    origin.script(&test_origin::object_path(MANIFEST), Answer::PartialWhole(2));
+    assert!(matches!(
+        read_new_handle(&origin),
+        Err(StorageError::Precondition(_))
+    ));
+    assert!(matches!(held(&origin, MANIFEST), Held::Unqualified));
+}

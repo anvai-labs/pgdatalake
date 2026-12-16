@@ -103,6 +103,14 @@ SHOW lakehouse.skip_file_head;
 SHOW lakehouse.reuse_metadata;
 SET lakehouse.reuse_metadata = 'validate';
 SHOW lakehouse.reuse_metadata;
+BEGIN;
+SET LOCAL lakehouse.reuse_metadata = 'auto_prefix';
+DO $$ BEGIN
+    IF current_setting('lakehouse.reuse_metadata') <> 'auto_prefix' THEN
+        RAISE EXCEPTION 'metadata probe mode was not applied';
+    END IF;
+END $$;
+ROLLBACK;
 SET lakehouse.reuse_metadata = 'root';
 RESET lakehouse.reuse_metadata;
 SHOW lakehouse.reuse_metadata;

@@ -3,9 +3,9 @@
 //! Iceberg writes a manifest, a manifest list and each metadata version
 //! under a name it never uses again; only the catalog pointer moves. The
 //! store keeps the bytes of such an object with the `ETag` the provider sent
-//! them with, so a later statement can ask the provider, for one byte,
+//! them with, so a later statement can ask the provider
 //! whether they are still the object's. The validator requires a matching
-//! one-byte response in automatic mode, or a qualified 304 in explicit
+//! prefix in automatic modes, or a qualified 304 in explicit
 //! validate mode (R3).
 //!
 //! An entry belongs to one principal, the storage authority a handle was
@@ -34,6 +34,9 @@ pub(crate) enum ReuseMetadata {
     Validate,
     /// Verify actual one-byte body access and the returned identity.
     Auto,
+    /// Require a checked If-Match prefix for automatic validation.
+    #[cfg(feature = "host-integration")]
+    AutoPrefix,
 }
 
 thread_local! {
@@ -52,7 +55,14 @@ pub(crate) fn enabled() -> bool {
 }
 
 pub(crate) fn automatic() -> bool {
-    MODE.with(Cell::get) == ReuseMetadata::Auto
+    MODE.with(Cell::get) == ReuseMetadata::Auto || prefix_enabled()
+}
+
+pub(super) fn prefix_enabled() -> bool {
+    #[cfg(feature = "host-integration")]
+    return MODE.with(Cell::get) == ReuseMetadata::AutoPrefix;
+    #[cfg(not(feature = "host-integration"))]
+    false
 }
 
 /// Eligibility filter, never a replacement for provider access or version checks.
