@@ -15,6 +15,18 @@ The pointer's path is the one name a writer may use again (spec 23 §1): a table
 
 This is the one place the fork serves what the pointer's target yielded without asking the object store again. It is allowed for a planning input, not for rows: the entry is the caller's own earlier answer, released under the rule below, and it can misestimate, never misread. A scan's first read of every object still reaches the provider (spec 23 §3, I1). The composed metrics are the [core export](../19-query-shape-taxonomy-and-cost-model.md#4b-physical-and-storage-statistics-catalogue-l0-collector) of spec 19 §4b.
 
+### Scoped membership costs
+
+A scoped table with an expected UUID and a positive table snapshot pin
+has no dynamic planning head. For the opt-in grouped membership cost
+comparison only, use the same local row count and column statistics as
+recorded planning. Require table SELECT and all existing admission checks.
+Keep the original plan on missing evidence, a missing mapping, a query
+snapshot override or a failed unscoped fetch. Scope-specific fallback
+does not enable dynamic metadata or conversion proofs. The recorded
+values can be stale after a pin change and never establish semantic
+equivalence. Run ANALYZE after changing a pin.
+
 ### Execution after planning · 2026-12-15
 
 The backend can retain manifest bytes read while collecting statistics.

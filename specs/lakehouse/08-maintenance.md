@@ -152,10 +152,33 @@ These are prerequisites. The [retention status](modules/retention.md) records wh
 
 ## 4. Statistics (ANALYZE)
 
-2026-12-13 · FDW sampling uses stratified positions within the configured
-budget. Above it the sampler selects whole files by systematic byte
-positions and samples their surviving rows through EOF. One large file
-can exceed the budget. Managed sampling uses synthetic blocks. Verify
+For foreign tables, inspect sampling coverage with `ANALYZE VERBOSE`.
+The default 64 MiB per-table target limits how many whole files the FDW
+selects. The FDW samples visible rows uniformly **within the selected
+files**. Reading part of a table can miss entire key ranges, particularly
+after sorting, compaction or partitioning. Increasing the statistics
+target alone only requests more rows from the same selection.
+
+For a table with clustered keys, choose a maintenance window and a
+session-local budget covering the active data files. For example, on
+a table smaller than 5 GiB, run the following as its owner.
+
+```sql
+BEGIN;
+SET LOCAL lakehouse.analyze_budget_mb = 5120;
+ANALYZE VERBOSE public.events;
+COMMIT;
+```
+
+Check the number of files read and compare `pg_stats.n_distinct` and
+the resulting EXPLAIN estimates with an independent reference. Full
+coverage reads the data through EOF. It still samples rows, so estimates
+vary. A negative distinct count is a fraction of the table size.
+The setting reverts at commit. The recorded statistics persist until
+refreshed and may change again on the next budget-limited ANALYZE.
+Refresh statistics after changing the binding or snapshot. A single
+large file can exceed the configured target. Managed sampling uses
+synthetic blocks. Verify
 coverage and cost after changing layout. Each surviving file is also one
 parallel scan task. Smaller groups can change pruning without increasing
 the number of tasks. See [22](22-managed-vs-fdw-shapes.md).

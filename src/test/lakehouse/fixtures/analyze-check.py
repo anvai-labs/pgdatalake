@@ -42,11 +42,9 @@ def main():
     trino(f"INSERT INTO {table} "
           "SELECT x, CAST(x % 7 AS varchar) FROM UNNEST(sequence(1, 5000)) u(x)")
     # multi-task table: 15 INSERTs = 15 data files = 15 scan tasks, well
-    # within lakehouse.analyze_budget_mb, so the stratified sampler spreads
-    # its 30k positions across all fifteen tasks. (The single-batch
-    # 5000-row table holds one task only — it pins selectivity, not the
-    # advance across tasks. The reservoir branch is the budget-limited
-    # mode's, pinned by fdw-analyze-spread-check.py.) Trino caps sequence()
+    # within lakehouse.analyze_budget_mb. The reservoir sees all fifteen
+    # tasks. The single-batch table covers only one task. The budget-limited
+    # case lives in fdw-analyze-spread-check.py. Trino caps sequence()
     # at 10k entries, hence 10k per INSERT.
     trino(f"CREATE TABLE {big} (id bigint, grp varchar) "
           "WITH (format_version = 2)")

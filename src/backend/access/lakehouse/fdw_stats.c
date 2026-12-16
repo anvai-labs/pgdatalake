@@ -154,6 +154,7 @@ typedef struct LakehouseRelStats
 	Oid			relid;
 	char	   *selector;		/* NULL: the current snapshot */
 	bool		available;		/* the snapshot's metadata was read */
+	bool		scoped_pin;		/* use only local estimates for rewrite costs */
 	int64		rows;			/* the data files' record count */
 	int64		snapshot_id;
 	int			natts;
@@ -1018,7 +1019,10 @@ lakehouse_stats_get(Oid relid, const char *selector)
 		 * A bound or scoped table is served from its own ledger; planning
 		 * makes no request for it.
 		 */
-		if (!lakehouse_OptionsBindOrigin(&opts))
+		if (lakehouse_OptionsBindOrigin(&opts))
+			entry->scoped_pin = selector == NULL && opts.snapshot_id != NULL &&
+				opts.read_binding.expected_table_uuid != NULL;
+		else
 		{
 			head = stats_head_open(&opts, selector);
 			if (head != NULL)
@@ -1254,14 +1258,26 @@ lakehouse_column_estimate(RangeTblEntry *rte, AttrNumber attnum,
 
 	if (lakehouse_stats_dynamic())
 	{
-		int64		n;
+		LakehouseRelStats *entry = lakehouse_stats_get(rte->relid, stats_rte_selector(rte));
 
-		if (!lakehouse_stats_rel_rows(rte->relid, stats_rte_selector(rte), &n))
+		if (entry == NULL)
 			return false;
-		rows = n;
-		tuple = stats_dynamic_attr(rte, attnum);
+		if (entry->available)
+		{
+			rows = entry->rows;
+			tuple = stats_dynamic_attr(rte, attnum);
+		}
+		else if (!entry->scoped_pin)
+			return false;
 	}
-	else
+
+	/*
+	 * A scoped pin deliberately never opens a statistics head. Use the same
+	 * advisory pg_class and pg_statistic pair as recorded planning, never mix
+	 * a sampled row count into a live metadata estimate. This is a cost input
+	 * only, never evidence for a rewrite or conversion.
+	 */
+	if (rows < 0)
 	{
 		Relation	rel = table_open(rte->relid, NoLock);
 

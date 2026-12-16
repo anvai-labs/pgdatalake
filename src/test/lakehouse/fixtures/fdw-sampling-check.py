@@ -1,0 +1,128 @@
+"""Check clustered keys, deletes and scoped planning on both PostgreSQL hosts."""
+import argparse
+from importlib import import_module
+import json
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from uuid import uuid4
+
+from embedded_reader_fixture import materialize
+
+cluster = import_module("fdw-file-open-admission-check").cluster
+origins = import_module("managed-v3-delete-guard").origins
+FILES = 12
+ROWS = 30000
+DELETED = 20000
+LOCATION = "s3://warehouse/sampling/events"
+
+
+def fixture(directory, identity):
+    fields = [{"id": i, "name": name, "type": kind, "required": False}
+              for i, (name, kind) in enumerate([("serial_id", "long"), ("bucket", "long"),
+                                               ("sensor", "int"), ("label", "string")], 1)]
+    # One value per ten rows aligns exactly with the former one-in-ten
+    # stratified sampler. The surviving groups still have ten rows each.
+    files = [{"id": f"part-{part}.parquet", "physical_fields": fields,
+              "data_sequence_number": 1, "row_group_size": 4096,
+              "rows": [(i, i // 10, i % 7, None if i % 2 else "even")
+                       for i in range(part * ROWS, (part + 1) * ROWS)]}
+             for part in range(FILES)]
+    vector = {
+        "table": {"table_uuid": identity, "snapshot_id": "501", "schema_id": 1,
+                  "ref": "main", "format_version": 2, "partition_spec": []},
+        "schema": fields, "data_files": files,
+        "position_deletes": [{"data_file": "part-0.parquet", "positions": range(DELETED),
+                              "data_sequence_number": 2}], "equality_deletes": [],
+    }
+    pointer = materialize(vector, directory, LOCATION)
+    objects = {f"/warehouse/sampling/events/{p.relative_to(directory)}": p.read_bytes()
+               for p in directory.rglob("*") if p.is_file()}
+    objects["/v1/config?warehouse=smoke"] = b'{"defaults":{},"overrides":{"prefix":"local"}}'
+    objects["/v1/local/namespaces/sampling/tables/events"] = json.dumps({
+        "metadata-location": f"{LOCATION}/metadata/{pointer.name}",
+        "metadata": json.loads(pointer.read_text())}).encode()
+    return objects
+
+
+def check(sql, endpoint, calls, identity):
+    sql(f"""
+        CREATE EXTENSION lakehouse;
+        CREATE SERVER scoped FOREIGN DATA WRAPPER lakehouse_fdw OPTIONS
+          (endpoint '{endpoint}', warehouse 'smoke', s3_endpoint '{endpoint}',
+           storage_root '{LOCATION}', expected_table_uuid '{identity}',
+           catalog_prefix 'local', s3_region 'us-east-1');
+        CREATE USER MAPPING FOR CURRENT_USER SERVER scoped OPTIONS
+          (s3_access_key 'fixture', s3_secret_key 'fixture-secret', token 'fixture-token');
+        CREATE FOREIGN TABLE events (serial_id bigint, bucket bigint, sensor integer, label text)
+          SERVER scoped OPTIONS (table 'sampling.events', snapshot_id '501');
+    """)
+    query = """WITH pairs AS (SELECT a.bucket FROM events a, events b
+                    WHERE a.bucket=b.bucket AND a.sensor<>b.sensor)
+               SELECT count(*) FROM events WHERE bucket IN (SELECT bucket FROM pairs)
+                 AND bucket IN (SELECT bucket FROM pairs)"""
+
+    def decision(source, expected, role=""):
+        before = len(calls)
+        plan = sql(f"SET lakehouse.stats_source={source}; SET lakehouse.grouped_membership=auto; "
+                   f"{role} EXPLAIN (COSTS OFF, VERBOSE) {query}")
+        assert len(calls) == before, calls[before:]
+        assert ("Filter: (count(DISTINCT" in plan) == expected, plan
+
+    assert sql("SHOW lakehouse.grouped_membership") == "off"
+    decision("dynamic", False)
+    for budget in (64, 1, 64):
+        start = len(calls)
+        messages = []
+        sql(f"SET default_statistics_target=120; SET lakehouse.analyze_budget_mb={budget}; "
+            "ANALYZE VERBOSE events", messages=messages)
+        files = {path for method, path in calls[start:] if method == "GET" and "/data/part-" in path}
+        count = int(sql("SELECT reltuples::bigint FROM pg_class WHERE oid='events'::regclass"))
+        stats = json.loads(sql("""SELECT json_object_agg(attname, json_build_array(
+            n_distinct, null_frac, correlation)) FROM pg_stats
+            WHERE schemaname='public' AND tablename='events'"""))
+        assert stats["sensor"][0] == 7 and 0.47 < stats["label"][1] < 0.53, stats
+        assert stats["serial_id"][0] == -1 and stats["serial_id"][2] > 0.99, stats
+        if budget == 1:
+            assert any("budget-limited" in line for line in messages), messages
+            assert any("unsampled files" in line for line in messages), messages
+            assert 0 < len(files) < FILES and count == FILES * ROWS, (files, count)
+        else:
+            assert len(files) == FILES and count == FILES * ROWS - DELETED, (files, count)
+            d = stats["bucket"][0]
+            estimated = d if d >= 0 else -d * count
+            assert 0.85 < estimated / (count / 10) < 1.15, stats
+            assert any("sampled 36000 rows" in line and "full reservoir" in line for line in messages), messages
+            decision("recorded", True)
+            decision("dynamic", True)
+        print(budget, len(files), count, stats)
+
+    sql("""CREATE ROLE sampling_reader;
+        GRANT USAGE ON FOREIGN SERVER scoped TO sampling_reader;
+        GRANT SELECT(bucket,sensor) ON events TO sampling_reader;
+        CREATE USER MAPPING FOR sampling_reader SERVER scoped OPTIONS
+          (s3_access_key 'fixture', s3_secret_key 'fixture-secret', token 'fixture-token')""")
+    decision("dynamic", False, "SET ROLE sampling_reader;")
+    sql("GRANT SELECT ON events TO sampling_reader")
+    decision("dynamic", True, "SET ROLE sampling_reader;")
+    sql("DROP USER MAPPING FOR sampling_reader SERVER scoped")
+    decision("dynamic", False, "SET ROLE sampling_reader;")
+    sql("ALTER FOREIGN TABLE events OPTIONS (DROP snapshot_id)")
+    decision("dynamic", False)
+
+
+def main():
+    if not __debug__:
+        raise RuntimeError("sampling checks require assertions")
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--bindir", type=Path, required=True)
+    parser.add_argument("--module", type=Path, required=True)
+    args = parser.parse_args()
+    identity = str(uuid4())
+    with TemporaryDirectory() as tmp:
+        objects = fixture(Path(tmp), identity)
+        with origins(objects) as (endpoint, calls), cluster(args.bindir, args.module, 4) as sql:
+            check(sql, endpoint, calls, identity)
+
+
+if __name__ == "__main__":
+    main()

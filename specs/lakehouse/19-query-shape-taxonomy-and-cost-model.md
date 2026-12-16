@@ -692,8 +692,12 @@ rewriting. Track role and function grant dependencies on prepared plans.
 
 **Selection.** The shared planner hook applies legal alternatives before
 calling the next planner once. In `auto`, use the current planning cycle's
-statistics provider, or the local catalog in recorded mode. Both require
-table-level SELECT for early costing. Column-only grants keep the original
+statistics provider, or the local catalog in recorded mode.
+A scoped UUID-bound table with a table-level snapshot pin
+uses recorded estimates for this comparison even under dynamic mode.
+It has no remote planning head. A failed dynamic lookup on an unscoped
+table still declines. Both sources require table-level SELECT for early
+costing. Column-only grants keep the original
 plan and its ordinary permission checks. Missing row or distinct counts
 also keep the original. For each
 column, estimate the probability that two non-NULL draws agree by
@@ -969,42 +973,37 @@ relsize slice grounds the cost model in Iceberg metadata:
   The model influences planning inputs ONLY; rewrite admission stays with
   the L0 matcher (§6.1 doctrine unchanged).
 - ANALYZE tier: the FDW provides AnalyzeForeignTable and AcquireSampleRows:
-  metadata relsize, then sampling over the table's file rows in the order
-  the scan reads them. Within `lakehouse.analyze_budget_mb` (default 64) of
-  data, `targrows` positions are drawn, one per stratum of rows at a random
-  point inside the stratum, each stratum's point independent of the others:
-  every part of the table is covered in proportion to its rows (a file
-  spanning at least two strata's worth of rows is sure of a position; a
-  smaller one may draw none, its expected positions staying proportional to
-  its rows), and no fixed stride remains for a periodic column to alias
-  against (one shared random start would make a systematic
-  sample whose stride of 12 samples a single parity of an alternating
-  column). Only the chosen rows are converted. Beyond the budget, as many
-  whole files as the budget's share of the table's bytes are chosen at
-  equally spaced points of its bytes and sampled by reservoir (Algorithm R)
-  within, reported as budget-limited; the share bounds the number of files,
-  not the bytes read, and one random start serves every byte point, so a
-  pattern that repeats in file order at the step of the chosen files can
-  still alias, at file grain. Reaching a row means decoding what precedes
-  it, so the budget bounds ANALYZE time. Every file the plan reads is
-  streamed to its end and a chosen position on a deleted row is served by
-  the next surviving row. The row estimate follows from what was read: a
-  scan that read every file with rows to its end reports the surviving row
-  count, exactly; any scan that left such a file unread (a budget-limited
-  one, or a stratified one that drew no position in a small file) reports
-  the manifest record count, because a surviving fraction
-  taken from part of a table can amplify skew. The first sampler (whole
-  files in random order until 4x targrows) sampled the head of one file and
-  was wrong by orders of magnitude on date-ordered layouts. Task I/O errors
-  abort explicit ANALYZE. Explicit ANALYZE populates per-column
+  metadata relsize followed by one reservoir over the live rows of
+  selected files. Sample without replacement using PostgreSQL's Vitter
+  skip counts, carrying the remaining skip across batches and files.
+  Restore stream order before computing correlation. A surviving row
+  after a run of deletes has the same chance of selection as any other
+  surviving row. A sample covering the entire surviving population
+  contains each row exactly once.
+  Within `lakehouse.analyze_budget_mb` (default 64 MiB), include all
+  nonempty files. One position per row stratum can make a clustered
+  key look unique when the stratum width matches the run length.
+  A simple random sample allows nearby duplicates to occur together.
+  Beyond budget, divide the file bytes in manifest order into as many
+  strata as the budget's share of the file count, rounded down with a
+  minimum of one. Choose a byte independently in each stratum and read
+  each selected file once. This removes the common stride that could
+  alias a periodic file layout. Whole files can exceed the target.
+  Conditional on selection, the sample represents the live rows of
+  those files only. Key ranges confined to omitted files can remain
+  invisible. See the [maintenance guide](08-maintenance.md#4-statistics-analyze).
+  A scan that read every file with rows to EOF reports the exact
+  surviving count. Otherwise retain the manifest record count, since
+  extrapolating deletes from a few files can amplify skew.
+  Task I/O errors abort explicit ANALYZE. ANALYZE populates per-column
   NDV/MCV/histograms into pg_statistic. Fixtures: 5000 rows / 7 distinct
   grp values plans the qual at ~1/7 (~713 rows vs the local fallback of
   1,000 rows before ANALYZE); a 15-file/150k-row table exercises the
-  stratified sample across tasks (`analyze-check.py`); twelve files of one
+  reservoir across tasks (`analyze-check.py`); twelve files of one
   day each record twelve distinct days within the budget and an
   alternating column at half and half, and under a budget of 40% of the
-  table's bytes fewer days drawn from both ends of the table, which is
-  where the reservoir branch runs (`fdw-analyze-spread-check.py`); a
+  table's bytes fewer days drawn from both ends of the table, exercising
+  the file budget (`fdw-analyze-spread-check.py`); a
   1,500-row pinned table sampled at 300 positions, one row in five, records
   its 1,499 surviving rows, and a 100-row table sampled whole keeps every
   position on its own row, 100 distinct values recorded
