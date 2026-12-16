@@ -21,7 +21,13 @@ IMAGE_VARIABLES = {
     "lakekeeper": "LAKEHOUSE_FIXTURE_LAKEKEEPER_IMAGE",
 }
 DOCKER_HUB_SERVICES = ("s3", "s3-setup", "fake-gcs", "lakekeeper-db", "trino")
-NAMESPACE = re.compile(r"[a-z0-9][a-z0-9.:-]*(?:/[a-z0-9][a-z0-9._-]*)+")
+DOMAIN_COMPONENT = r"[a-z0-9](?:[a-z0-9-]*[a-z0-9])?"
+REGISTRY = (
+    rf"(?:(?:localhost|{DOMAIN_COMPONENT}(?:\.{DOMAIN_COMPONENT})+)(?::[0-9]+)?"
+    rf"|{DOMAIN_COMPONENT}:[0-9]+)"
+)
+IMAGE_COMPONENT = r"[a-z0-9]+(?:(?:[._]|__|-+)[a-z0-9]+)*"
+NAMESPACE = re.compile(rf"{REGISTRY}(?:/{IMAGE_COMPONENT})+")
 DIGEST = re.compile(r"sha256:[0-9a-f]{64}")
 
 

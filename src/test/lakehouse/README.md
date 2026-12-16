@@ -44,6 +44,15 @@ its pull access can be managed together.
 python3 scripts/lakehouse_fixture_images.py mirror ghcr.io/anvai-labs/pgdatalake-fixtures
 python3 scripts/lakehouse_fixture_images.py mirror ghcr.io/anvai-labs/pgdatalake-fixtures \
   --publish > lakehouse-fixture-images.json
+```
+
+Link the [GHCR fixture package](https://github.com/orgs/anvai-labs/packages/container/package/pgdatalake-fixtures)
+to `anvai-labs/pgdatalake` and set its package visibility to **Public** so
+fork PR runners can pull anonymously. Verify each manifest reference with
+`docker --config <empty-config-directory> manifest inspect <reference>`
+before activating the manifest on the repository.
+
+```sh
 gh variable set LAKEHOUSE_FIXTURE_IMAGES --repo anvai-labs/pgdatalake \
   < lakehouse-fixture-images.json
 ```
