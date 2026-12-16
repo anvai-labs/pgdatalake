@@ -16,7 +16,7 @@ DELETED = 20000
 LOCATION = "s3://warehouse/sampling/events"
 
 
-def fixture(directory, identity):
+def fixture(directory, identity, *, invalid=False):
     fields = [{"id": i, "name": name, "type": kind, "required": False}
               for i, (name, kind) in enumerate([("serial_id", "long"), ("bucket", "long"),
                                                ("sensor", "int"), ("label", "string")], 1)]
@@ -26,7 +26,7 @@ def fixture(directory, identity):
               "data_sequence_number": 1, "row_group_size": 4096,
               "rows": [(i, i // 10, i % 7, None if i % 2 else "even")
                        for i in range(part * ROWS, (part + 1) * ROWS)]}
-             for part in range(FILES)]
+             for part in range(1 if invalid else FILES)]
     vector = {
         "table": {"table_uuid": identity, "snapshot_id": "501", "schema_id": 1,
                   "ref": "main", "format_version": 2, "partition_spec": []},
@@ -34,12 +34,19 @@ def fixture(directory, identity):
         "position_deletes": [{"data_file": "part-0.parquet", "positions": range(DELETED),
                               "data_sequence_number": 2}], "equality_deletes": [],
     }
-    pointer = materialize(vector, directory, LOCATION)
-    objects = {f"/warehouse/sampling/events/{p.relative_to(directory)}": p.read_bytes()
+    # A malformed unscoped head must not select recorded costs merely
+    # because its row count looks like an internal sentinel.
+    name = "invalid" if invalid else "events"
+    if invalid:
+        vector["position_deletes"] = []
+        vector["data_files"] = [dict(files[0], bounds={"record_count": -1})]
+    location = f"s3://warehouse/sampling/{name}"
+    pointer = materialize(vector, directory, location)
+    objects = {f"/warehouse/sampling/{name}/{p.relative_to(directory)}": p.read_bytes()
                for p in directory.rglob("*") if p.is_file()}
     objects["/v1/config?warehouse=smoke"] = b'{"defaults":{},"overrides":{"prefix":"local"}}'
-    objects["/v1/local/namespaces/sampling/tables/events"] = json.dumps({
-        "metadata-location": f"{LOCATION}/metadata/{pointer.name}",
+    objects[f"/v1/local/namespaces/sampling/tables/{name}"] = json.dumps({
+        "metadata-location": f"{location}/metadata/{pointer.name}",
         "metadata": json.loads(pointer.read_text())}).encode()
     return objects
 
@@ -148,6 +155,18 @@ def check(sql, endpoint, calls, identity):
     sql("ALTER FOREIGN TABLE events OPTIONS (DROP snapshot_id)")
     decision("dynamic", False)
 
+    # Keep the valid local statistics, but remove the scope and consult
+    # an unscoped table with a malformed count. Only recorded may group.
+    sql("""ALTER SERVER scoped OPTIONS (DROP storage_root, DROP expected_table_uuid,
+           DROP catalog_prefix, DROP s3_region);
+           ALTER FOREIGN TABLE events OPTIONS (SET table 'sampling.invalid', ADD snapshot_id '501')""")
+    decision("recorded", True)
+    messages = []
+    plan = sql("SET lakehouse.stats_source=dynamic; SET lakehouse.grouped_membership=auto; "
+               f"SET client_min_messages=debug1; EXPLAIN (COSTS OFF, VERBOSE) {query}", messages=messages)
+    assert any("(-1 rows, snapshot 501," in line for line in messages), messages
+    assert "Filter: (count(DISTINCT" not in plan, plan
+
 
 def main():
     if not __debug__:
@@ -158,7 +177,8 @@ def main():
     args = parser.parse_args()
     identity = str(uuid4())
     with TemporaryDirectory() as tmp:
-        objects = fixture(Path(tmp), identity)
+        objects = fixture(Path(tmp) / "valid", identity)
+        objects.update(fixture(Path(tmp) / "invalid", identity, invalid=True))
         objects.update(boundary_fixture(Path(tmp) / "boundary"))
         with origins(objects) as (endpoint, calls), cluster(args.bindir, args.module, 4) as sql:
             check(sql, endpoint, calls, identity)

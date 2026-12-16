@@ -22,7 +22,9 @@ has no dynamic planning head. For the opt-in grouped membership cost
 comparison only, use the same local row count and column statistics as
 recorded planning. Require table SELECT and all existing admission checks.
 Keep the original plan on missing evidence, a missing mapping, a query
-snapshot override or a failed unscoped fetch. Scope-specific fallback
+snapshot override or a failed unscoped fetch. An available dynamic head
+with fewer than two rows, including a malformed negative count, declines
+the rewrite even if recorded statistics exist. Scope-specific fallback
 does not enable dynamic metadata or conversion proofs. The recorded
 values can be stale after a pin change and never establish semantic
 equivalence. Run ANALYZE after changing a pin.
