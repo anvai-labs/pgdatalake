@@ -38,19 +38,19 @@ pub const PG_DATALAKE_BATCH_ROWS_MAX: i32 = 131_072;
 /// Requested physical Arrow rows per pull. Files, filtering and specialized
 /// decoders may yield smaller batches. This is not a byte reservation.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct DecodeBatchRows(usize);
+pub struct DecodeBatchRows(u32);
 
 impl DecodeBatchRows {
     #[must_use]
     pub fn new(rows: usize) -> Option<Self> {
         (PG_DATALAKE_BATCH_ROWS_DEFAULT as usize..=PG_DATALAKE_BATCH_ROWS_MAX as usize)
             .contains(&rows)
-            .then_some(Self(rows))
+            .then_some(Self(rows as u32))
     }
 
     #[must_use]
     pub fn get(self) -> usize {
-        self.0
+        self.0 as usize
     }
 
     // The caller requests rows, not an exemption from memory admission. Limit
@@ -72,13 +72,17 @@ impl DecodeBatchRows {
             };
             width = width.saturating_add(bytes.max(8) + 1);
         }
-        Self(self.0.min(GROWTH_BYTES / width).max(Self::default().0))
+        Self(
+            self.0
+                .min((GROWTH_BYTES / width) as u32)
+                .max(Self::default().0),
+        )
     }
 }
 
 impl Default for DecodeBatchRows {
     fn default() -> Self {
-        Self(PG_DATALAKE_BATCH_ROWS_DEFAULT as usize)
+        Self(PG_DATALAKE_BATCH_ROWS_DEFAULT as u32)
     }
 }
 
