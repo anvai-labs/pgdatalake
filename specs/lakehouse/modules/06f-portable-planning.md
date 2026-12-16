@@ -65,6 +65,49 @@ compressed ranges, decoded memory, worker count or spill.
    Rehearse rollback before considering an origin move. Never install a new
    Reader in a running comparison.
 
+### Parquet range planning after #381 · 2026-12-16
+
+**Decision.** Move only the deterministic grouping of touching projected
+chunks into the existing private planner. Both queued and synchronous
+opens can reach the same Parquet reader. Keep a single calculation for
+the PostgreSQL and standalone callers. This step leaves the storage
+interface in place. Crossing the process boundary to plan a handful of
+offsets would add a service dependency to every local job.
+
+```text
+ admitted open -> reader validates footer, projection, deletes, page indexes
+                         |
+                 eligible single row group
+                         |
+                 ranges + window allowance
+                         v
+              anvai-io-plan::parquet
+                         |
+                 runs + residual allowance
+                         v
+ reader retains bytes, checks grant and cancellation, issues requests
+```
+
+* Keep [02c](02c-parquet-range-delivery.md) eligibility and all reads
+  in the caller. In particular, an active #381 read budget bypasses this
+  speculative path. Moving the memory ledger or opening storage inside
+  the planner would bypass host admission or duplicate authority.
+* Accept at most 64 ordered, positive projected ranges from one object,
+  within the data interval after the four-byte magic and before the
+  footer. Reject malformed geometry or an invalid allowance atomically.
+  Declining the optimization leaves the reader's original windows intact.
+* Try each touching extension in order. Stop at the first gap or failed
+  extension, even if a later chunk could release more slots. Two or more
+  chunks may share at most 2 MiB. Reserve 256 KiB per remaining ordinary
+  slot when extending. Charge whole runs, including any suffix already
+  received with the footer. Never enlarge the remaining ordinary windows.
+  Total planned retention cannot exceed the offered budget or 4 MiB.
+* A one-byte gap can hide an unprojected value. Never bridge it to save
+  a GET. A footer prefix can save transfer but cannot be spent twice.
+  A rejected plan conveys no authority to fetch any offset. Keep the
+  validator, actual retained memory, prefetch queue and owner lifetime
+  in the reader. No new callback, format claim or read default.
+
 ## Embedded demonstration contract
 
 Use the same immutable Iceberg snapshot, projected IDs, physical layout

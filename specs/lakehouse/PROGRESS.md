@@ -2,6 +2,12 @@
 
 ## Portable file planning
 
+2026-12-16 · [Range checks](modules/fixtures/portable-plan.md#touching-ranges--2026-12-16)
+cover the extracted adjacent Parquet chunk calculation. The
+[Arrow roadmap and local smoke](modules/06g-arrow-transforms.md) separate
+portable kernels from host planning and partition effects. ProximaDB's
+dependency stays at its own qualified revision.
+
 2026-12-16 · [06f](modules/06f-portable-planning.md) isolates file grouping.
 [Local checks](modules/fixtures/portable-plan.md) cover boundaries, Cargo
 features and incremental stock build inputs. Release gates remain open.

@@ -1,6 +1,8 @@
-//! Partition an admitted data-file inventory without opening data objects.
+//! Plan file groups and Parquet ranges without opening data objects.
 
 #![forbid(unsafe_code)]
+
+pub mod parquet;
 
 use std::{num::NonZeroUsize, ops::Range};
 
