@@ -196,22 +196,31 @@ distinct_batch(DistinctColumn *columns, int ncols, const PgDatalakeRowBatch *bat
 	{
 		DistinctColumn *column = &columns[i];
 		const PgDatalakeBatchColumn *src = &batch->cols[i];
-		LakehouseBatchMap map;
+		Oid			type = column->attr->atttypid;
 		const int64 *values = (const int64 *) src->values;
 
-		/* Refuse lossy conversions and incompatible physical evolution. */
-		lakehouse_batch_map_column(column->attr, src, batch->rows, NULL, InvalidOid, &map);
-		if (map.target != LAKE_FAST_INT8 && map.target != LAKE_FAST_INT4 &&
-			map.target != LAKE_FAST_INT2)
+		/*
+		 * The ordinary fast map checks every physical slot. Only live
+		 * non-NULL inputs need to fit a narrower integer here.
+		 */
+		if (src->kind != LAKE_BATCH_INT64)
 			ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
 							errmsg("distinct column \"%s\" requires native integer batches",
 								   NameStr(column->attr->attname))));
-		for (uint32 j = 0; j < batch->live_count; j++)
+		for (uint64 j = 0; j < batch->live_count; j++)
 		{
 			uint32		r = batch->live_idx[j];
+			int64		v;
 
-			if (!src->nulls[r])
-				distinct_add(column, values[r]);
+			if (src->nulls[r])
+				continue;
+			v = values[r];
+			if ((type == INT2OID && (v < PG_INT16_MIN || v > PG_INT16_MAX)) ||
+				(type == INT4OID && (v < PG_INT32_MIN || v > PG_INT32_MAX)))
+				ereport(ERROR, (errcode(ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE),
+								errmsg("integer out of range for distinct column \"%s\"",
+									   NameStr(column->attr->attname))));
+			distinct_add(column, v);
 		}
 	}
 }

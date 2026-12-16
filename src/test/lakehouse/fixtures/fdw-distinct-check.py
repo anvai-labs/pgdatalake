@@ -12,17 +12,21 @@ sampling = import_module("fdw-sampling-check")
 def edge_objects(directory, identity):
     # Reversed, overlapping domains at and immediately above capacity.
     fields = [{"id": i, "name": name, "type": "long", "required": False}
-              for i, name in enumerate(["signed", "at_limit", "over_limit", "empty_key"], 1)]
+              for i, name in enumerate(["signed", "at_limit", "over_limit", "empty_key", "narrow"], 1)]
     base = 1 << 14
     edges = [None, -(1 << 63), (1 << 63) - 1, 0]
     files = [{"id": f"edge-{part}.parquet", "physical_fields": fields,
               "data_sequence_number": 1, "row_group_size": 2048,
-              "rows": [(edges[i % 4], i % base, i, None) for i in domain]}
+              "rows": [(edges[i % 4], i % base, i, None, i % 3) for i in domain]}
              for part, domain in enumerate([range(base), range(base, 0, -1)])]
+    # The deleted row exceeds the smallint range. Live NULLs and the
+    # physical slot of the delete must be skipped before narrowing.
+    files[0]["rows"][:0] = [(None, 0, 0, None, 50000)]
     vector = {
         "table": {"table_uuid": identity, "snapshot_id": "502", "schema_id": 1,
                   "ref": "main", "format_version": 2, "partition_spec": []},
-        "schema": fields, "data_files": files, "position_deletes": [], "equality_deletes": [],
+        "schema": fields, "data_files": files, "position_deletes": [{"data_file": "edge-0.parquet", "positions": [0],
+                              "data_sequence_number": 2}], "equality_deletes": [],
     }
     location = "s3://warehouse/sampling/edges"
     pointer = sampling.materialize(vector, directory, location)
@@ -42,10 +46,22 @@ def check_edges(sql, endpoint, identity):
            catalog_prefix 'local', s3_region 'us-east-1');
         CREATE USER MAPPING FOR CURRENT_USER SERVER edge_srv OPTIONS
           (s3_access_key 'fixture', s3_secret_key 'fixture-secret', token 'fixture-token');
-        CREATE FOREIGN TABLE edges (signed bigint, at_limit bigint, over_limit bigint, empty_key bigint)
+        CREATE FOREIGN TABLE edges (signed bigint, at_limit bigint, over_limit bigint, empty_key bigint, narrow smallint)
           SERVER edge_srv OPTIONS (table 'sampling.edges', snapshot_id '502');
         ANALYZE edges;
     """)
+    assert sql("SELECT count(DISTINCT narrow) FROM edges") == '3'
+    assert sql("SELECT * FROM lakehouse.refresh_distinct('edges', ARRAY['narrow'], 8)") == (
+        'narrow|502|2|32768|32768|3|t')
+    # Bootstrap a deliberately incompatible mapping without asking
+    # ANALYZE to convert the live signed extrema first.
+    sql("""CREATE FOREIGN TABLE incompatible (signed integer)
+           SERVER edge_srv OPTIONS (table 'sampling.edges', snapshot_id '502');
+           SELECT pg_catalog.pg_restore_attribute_stats(
+             'schemaname', 'public', 'relname', 'incompatible', 'attname', 'signed',
+             'inherited', false, 'n_distinct', 11::real)""")
+    sql("SELECT * FROM lakehouse.refresh_distinct('incompatible', ARRAY['signed'], 8)", error='22003')
+    assert sql("SELECT n_distinct FROM pg_stats WHERE tablename='incompatible'") == '11'
     rows = sql("""SELECT * FROM lakehouse.refresh_distinct('edges',
                   ARRAY['empty_key', 'over_limit', 'at_limit', 'signed'], 8)""").splitlines()
     assert rows[0] == 'empty_key|502|2|32768|0|0|t', rows

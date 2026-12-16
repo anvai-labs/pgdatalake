@@ -226,7 +226,9 @@ EXPLAIN SELECT order_id FROM public.events GROUP BY order_id;
 
 - Supply one to eight distinct column names in a flat text array. Use
   built-in smallint, integer or bigint with compatible native integer
-  batches. Columns need existing local statistics. Enable statistics and
+  batches. A live non-NULL value outside the declared integer range aborts
+  the refresh. Deleted values never contribute to range checks or counts.
+  Columns need existing local statistics. Enable statistics and
   remove any manual distinct override only if that is intentional.
 - The positive MiB limit covers the whole declared data inventory before
   projected reads. It is independent of `lakehouse.analyze_budget_mb`.
