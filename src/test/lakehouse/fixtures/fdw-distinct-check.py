@@ -118,8 +118,9 @@ def check_edges(sql, endpoint, identity):
                         'signed|502|2|32768|24576|3|t'], rows
 
 
-def pair_plan(sql, table, key, value, settings):
-    messages = []
+def pair_plan(sql, table, key, value, settings, messages=None):
+    if messages is None:
+        messages = []
     query = f"""WITH pairs AS (SELECT a.{key} FROM {table} a, {table} b
                      WHERE a.{key}=b.{key} AND a.{value}<>b.{value})
                SELECT count(*) FROM {table} WHERE {key} IN (SELECT {key} FROM pairs)
@@ -189,7 +190,9 @@ def check_sparse(sql, endpoint, identity, calls):
             assert not measured[3], (key, value, measured)
             continue
         assert measured[3] and measured[2], (key, value, measured)
-        costly = pair_plan(sql, "sketch", key, value, enabled + "SET cpu_operator_cost=0.014; ")
+        tight = pair_plan(sql, "sketch", key, value, enabled + "SET work_mem='64kB'; ")
+        assert tight == measured, (key, value, tight)
+        costly = pair_plan(sql, "sketch", key, value, enabled + "SET cpu_operator_cost=0.020; ")
         assert costly[:2] == measured[:2] and not costly[2] and costly[3], costly
         if truth:
             assert abs(measured[0] / truth - 1) < .25, (value, measured)
@@ -213,11 +216,21 @@ def check_pairs(sql, calls):
         start = len(calls)
         measured = pair_plan(sql, "edges", key, value, enabled)
         assert measured[:2] == (pairs, groups) and measured[3], (key, value, measured)
+        if value == "constant_per_key":
+            # Each of 16,384 keys has two rows. No pairs survive, so
+            # changing tuple cost isolates visits before the inequality.
+            costs = []
+            for cost in (0.01, 0.02):
+                messages = []
+                pair_plan(sql, "edges", key, value, enabled + f"SET cpu_tuple_cost={cost}; ", messages)
+                costs.append(float(re.search(r"CTE producer rows 0 vs 0, costs ([0-9.]+)",
+                                             "\n".join(messages))[1]))
+            assert abs(costs[1] - costs[0] - 65536 * .01) < .02, costs
         if key == "block_id":
             # The second scan dominates at default costs. Make sorting
             # dearer to expose the crossover between the two multiplicities.
             assert measured[2], measured
-            costly = pair_plan(sql, "edges", key, value, enabled + "SET cpu_operator_cost=0.014; ")
+            costly = pair_plan(sql, "edges", key, value, enabled + "SET cpu_operator_cost=0.020; ")
             assert costly[2] == (value == "changing"), costly
         fallback = pair_plan(sql, "edges", key, value, "SET lakehouse.stats_source=recorded; ")
         assert fallback[0] != pairs and not fallback[3], fallback
