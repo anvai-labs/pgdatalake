@@ -13,6 +13,7 @@
 
 #include "access/relation.h"
 #include "access/xact.h"
+#include "catalog/pg_database_d.h"
 #include "catalog/pg_namespace_d.h"
 #include "commands/vacuum.h"
 #include "common/hashfn.h"
@@ -21,6 +22,7 @@
 #include "lib/binaryheap.h"
 #include "miscadmin.h"
 #include "storage/lmgr.h"
+#include "utils/acl.h"
 #include "utils/array.h"
 #include "utils/attoptcache.h"
 #include "utils/builtins.h"
@@ -302,6 +304,10 @@ pg_lakehouse_refresh_distinct(PG_FUNCTION_ARGS)
 		ereport(ERROR, (errcode(ERRCODE_WRONG_OBJECT_TYPE),
 						errmsg("distinct refresh requires a lakehouse foreign table")));
 	lakehouse_inventory_options(rel, &opts, false);
+	/* Mirror RangeVarCallbackForStats before paying for a remote scan. */
+	if (!object_ownercheck(DatabaseRelationId, MyDatabaseId, GetUserId()) &&
+		pg_class_aclcheck(relid, GetUserId(), ACL_MAINTAIN) != ACLCHECK_OK)
+		aclcheck_error(ACLCHECK_NO_PRIV, OBJECT_FOREIGN_TABLE, RelationGetRelationName(rel));
 	if (opts.read_binding.expected_table_uuid == NULL || opts.snapshot_id == NULL ||
 		pg_strtoint64(opts.snapshot_id) <= 0)
 		ereport(ERROR, (errcode(ERRCODE_INVALID_PARAMETER_VALUE),
@@ -313,7 +319,9 @@ pg_lakehouse_refresh_distinct(PG_FUNCTION_ARGS)
 
 	PG_TRY();
 	{
-		session = lakehouse_OpenSession(&opts, NULL);
+		CHECK_FOR_INTERRUPTS();
+		session = lakehouse_OpenSessionWithProbe(&opts, NULL, lakehouse_read_interrupted, NULL);
+		CHECK_FOR_INTERRUPTS();
 		if (pg_datalake_scan_snapshot_id(session) != snapshot)
 			ereport(ERROR, (errcode(ERRCODE_DATA_EXCEPTION),
 							errmsg("lakehouse distinct snapshot does not match the pin")));

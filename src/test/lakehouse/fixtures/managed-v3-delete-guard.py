@@ -40,6 +40,10 @@ def origins(objects, route=None, pointer=None, headers=None):
                 data = json.dumps({"metadata-location": pointer}).encode()
             elif self.path in objects:
                 data = objects[self.path]
+                # A cancellation fixture can hold a request until the client
+                # disconnects, then signal that no reply should be sent.
+                if data is None:
+                    return
             else:
                 self.send_error(404)
                 return

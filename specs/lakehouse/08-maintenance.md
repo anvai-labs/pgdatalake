@@ -202,7 +202,9 @@ GRANT EXECUTE ON FUNCTION lakehouse.refresh_distinct(regclass, text[], integer)
 ```
 
 The caller must own the lakehouse foreign table, have SELECT and server
-USAGE, and have a dedicated user mapping. The server must bind the expected
+USAGE, and have a dedicated user mapping. The caller must also have
+MAINTAIN on the table or own the database, as required by PostgreSQL
+statistics import. These checks precede remote reads. The server must bind the expected
 table UUID and the foreign table must pin a positive snapshot ID. Managed
 tables, current-head reads and row security are unsupported.
 
@@ -236,7 +238,8 @@ EXPLAIN SELECT order_id FROM public.events GROUP BY order_id;
   projected reads. It is independent of `lakehouse.analyze_budget_mb`.
   Metadata, delete files, retries and actual transfer volume can differ.
   An unknown size or excess total aborts the refresh. It never publishes
-  partial coverage. The relation lock serializes with ANALYZE and remains
+  partial coverage. The catalog and file opens honor query cancellation.
+  The relation lock serializes with ANALYZE and remains
   until the transaction ends. Commit promptly.
 - Results include the snapshot, file count, live and non-NULL counts,
   distinct estimate and an exact flag per key. The first 16,384 distinct

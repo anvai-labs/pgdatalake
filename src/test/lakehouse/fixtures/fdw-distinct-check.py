@@ -1,12 +1,46 @@
 """Explicit full-domain distinct statistics on a UUID-scoped Iceberg pin."""
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 from importlib import import_module
 import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from threading import Event
 from uuid import uuid4
 
 sampling = import_module("fdw-sampling-check")
+
+
+class HeldCatalog(dict):
+    """Keep the table response pending until the cancelled backend exits."""
+
+    def __init__(self, objects):
+        super().__init__(objects)
+        self.pending = Event()
+        self.release = Event()
+        self.release.set()
+
+    def __getitem__(self, key):
+        if key.startswith('/v1/local/') and not self.release.is_set():
+            self.pending.set()
+            self.release.wait(15)
+            return None
+        return super().__getitem__(key)
+
+
+def cancel_refresh(sql, call, objects, calls):
+    start = len(calls)
+    objects.release.clear()
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        task = pool.submit(sql, call, app='held_distinct', error='57014')
+        try:
+            assert objects.pending.wait(10), calls[start:]
+            assert sql("SELECT pg_cancel_backend(pid) FROM pg_stat_activity "
+                       "WHERE application_name='held_distinct' AND state='active'") == 't'
+            task.result(timeout=5)
+        finally:
+            objects.release.set()
+    assert not any(p.startswith('/warehouse/') for _, p in calls[start:]), calls[start:]
 
 
 def edge_objects(directory, identity):
@@ -103,6 +137,8 @@ def check(sql, endpoint, identity, calls, objects):
                 correlation, histogram_bounds::text, most_common_vals::text)) FROM pg_stats
                 WHERE schemaname='public' AND tablename='events'"""
     before = json.loads(sql(stats))
+    cancel_refresh(sql, call, objects, calls)
+    assert json.loads(sql(stats)) == before
     assert 0 < before['bucket'][0] < 20000, before
     start = len(calls)
     rows = sql(call).splitlines()
@@ -155,6 +191,18 @@ def check(sql, endpoint, identity, calls, objects):
     assert partial['bucket'][0] < 20000
     assert sql("BEGIN; " + call + "; ROLLBACK").splitlines() == rows
     assert json.loads(sql(stats)) == partial
+    # Core enforces MAINTAIN when importing statistics. Reject a revoked
+    # owner before a potentially expensive remote scan.
+    sql("""GRANT USAGE ON FOREIGN SERVER scoped TO reader;
+           CREATE USER MAPPING FOR reader SERVER scoped OPTIONS
+             (s3_access_key 'fixture', s3_secret_key 'fixture-secret', token 'fixture-token');
+           ALTER FOREIGN TABLE events OWNER TO reader;
+           REVOKE MAINTAIN ON events FROM reader""")
+    start = len(calls)
+    sql("SET ROLE reader; " + call, error='42501')
+    assert len(calls) == start, len(calls) - start
+    sql("GRANT MAINTAIN ON events TO reader")
+    assert sql("SET ROLE reader; " + call).splitlines() == rows
     sql("ALTER FOREIGN TABLE events OPTIONS (DROP snapshot_id)")
     start = len(calls)
     sql(call, error='22023')
@@ -170,7 +218,7 @@ if __name__ == '__main__':
     args = parser.parse_args()
     identity = str(uuid4())
     with TemporaryDirectory() as tmp:
-        objects = sampling.fixture(Path(tmp) / "events", identity)
+        objects = HeldCatalog(sampling.fixture(Path(tmp) / "events", identity))
         other = str(uuid4())
         objects.update(edge_objects(Path(tmp) / "edges", other))
         with sampling.origins(objects) as (endpoint, calls), sampling.cluster(args.bindir, args.module, 4) as sql:
