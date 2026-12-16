@@ -325,6 +325,7 @@ reader_scope_exec_end(QueryDesc *queryDesc)
 	 */
 	uint64		statement = 0;
 	int			i = query_scope(queryDesc);
+	volatile bool pending_releases = false;
 
 	if (i >= 0)
 	{
@@ -342,11 +343,18 @@ reader_scope_exec_end(QueryDesc *queryDesc)
 	}
 	PG_FINALLY();
 	{
-		if (statement != 0)
-			pg_datalake_core_read_scope_leave(statement);
+		pending_releases = pg_datalake_core_read_scope_leave(statement);
 		lakehouse_origin_stats_flush();
 	}
 	PG_END_TRY();
+
+	/*
+	 * A request may finish while no successor is published. Do this only
+	 * after a normal executor end, outside Rust and unwinding callbacks, so a
+	 * closing cursor can settle its credit before the backend idles.
+	 */
+	if (pending_releases && IsTransactionState())
+		lakehouse_memory_configure();
 }
 
 void

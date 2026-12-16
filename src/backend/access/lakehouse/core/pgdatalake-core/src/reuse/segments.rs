@@ -15,7 +15,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use ring::digest::{Context, SHA256};
 
-use super::spill::MAX_BLOCK;
+use super::spill::{read_span, MAX_BLOCK};
 use super::{uncovered, File as Resident, Id};
 
 const GIB: u64 = 1 << 30;
@@ -51,14 +51,19 @@ enum Recency {
     Live(u64),
 }
 
-fn span_hash(id: &Id, len: u64, tag: &str, offset: u64, bytes: &[u8]) -> [u8; 32] {
+fn span_context(id: &Id, len: u64, tag: &str, offset: u64, size: usize) -> Context {
     let mut hash = Context::new(&SHA256);
     hash.update(id);
     hash.update(&len.to_be_bytes());
     hash.update(&(tag.len() as u64).to_be_bytes());
     hash.update(tag.as_bytes());
     hash.update(&offset.to_be_bytes());
-    hash.update(&(bytes.len() as u64).to_be_bytes());
+    hash.update(&(size as u64).to_be_bytes());
+    hash
+}
+
+fn span_hash(id: &Id, len: u64, tag: &str, offset: u64, bytes: &[u8]) -> [u8; 32] {
+    let mut hash = span_context(id, len, tag, offset, bytes.len());
     hash.update(bytes);
     hash.finish().as_ref().try_into().unwrap()
 }
@@ -993,11 +998,16 @@ impl Store {
         }
         if let Some((offset, position, size, hash)) = newest {
             // One read per file settles whether the last slot was torn.
-            let mut part = vec![0u8; size as usize];
-            let read = file
-                .seek(SeekFrom::Start(position))
-                .and_then(|_| file.read_exact(&mut part));
-            if !read.is_ok_and(|()| span_hash(&id, len, tag, offset, &part) == hash) {
+            let size = size as usize;
+            let read = read_span(
+                &mut file,
+                position,
+                size,
+                0..0,
+                span_context(&id, len, tag, offset, size),
+                &mut Vec::new(),
+            );
+            if !read.is_ok_and(|read| read.as_ref() == hash) {
                 spans.remove(&offset);
                 end = spans
                     .values()
@@ -1121,7 +1131,7 @@ impl Store {
                 if offset + u64::from(len) <= cursor {
                     continue;
                 }
-                let mut part = vec![0u8; len as usize];
+                let stop = end.min(offset + u64::from(len));
                 let read = (|| {
                     // Consecutive spans within a segment share a descriptor
                     // for this lookup. File ownership still ends at the call.
@@ -1134,12 +1144,20 @@ impl Store {
                         opened = Some((*key, file));
                     }
                     let (_, file) = opened.as_mut().expect("segment file opened");
-                    file.seek(SeekFrom::Start(position))?;
-                    file.read_exact(&mut part)
+                    let len = len as usize;
+                    let requested = (cursor - offset) as usize..(stop - offset) as usize;
+                    read_span(
+                        file,
+                        position,
+                        len,
+                        requested,
+                        span_context(id, object_len, tag, offset, len),
+                        &mut result,
+                    )
                 })();
                 match read {
-                    Ok(()) if span_hash(id, object_len, tag, offset, &part) == hash => {}
-                    Ok(()) => {
+                    Ok(read) if read.as_ref() == hash => {}
+                    Ok(_) => {
                         self.corrupt(key, "a span failed its checksum");
                         return None;
                     }
@@ -1152,9 +1170,6 @@ impl Store {
                         return None;
                     }
                 }
-                let stop = end.min(offset + u64::from(len));
-                result
-                    .extend_from_slice(&part[(cursor - offset) as usize..(stop - offset) as usize]);
                 cursor = stop;
                 if used.last() != Some(key) {
                     used.push(*key);
@@ -2042,6 +2057,7 @@ mod tests {
             tick: 0,
             cost: 0,
             blocks: blocks.into_iter().collect(),
+            reservations: Vec::new(),
         }
     }
 
@@ -2757,7 +2773,7 @@ mod tests {
         file.seek(SeekFrom::Start(256 + 256 * 56)).unwrap();
         file.write_all(&[9u8]).unwrap();
         drop(file);
-        assert!(store.lookup(&id(1), &tag(), 0, 64).is_none());
+        assert!(store.lookup(&id(1), &tag(), 63, 1).is_none());
         assert!(!path(&a, 1, 0).exists());
         assert!(store.lookup(&id(2), &tag(), 0, 64).is_some());
         assert!(drain(&mut store).iter().any(|w| w.contains("checksum")));

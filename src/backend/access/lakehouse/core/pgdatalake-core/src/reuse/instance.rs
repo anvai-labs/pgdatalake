@@ -1,6 +1,7 @@
 //! Local transport for a single PostgreSQL-owned cache. One bounded request
 //! per connection. The private socket name is supplied by the server only.
 use super::{Id, ReaderCache, Tier};
+use crate::memory::admission::Class;
 use std::cell::RefCell;
 use std::sync::Arc;
 
@@ -13,6 +14,36 @@ pub(crate) struct Client {
 thread_local! {
     static PERMITTED: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
     static CURRENT: RefCell<Option<Client>> = const { RefCell::new(None) };
+    /// The owner's address for this backend's memory budget (memory plan
+    /// M1): the budget belongs to the backend, not to one scan, so the
+    /// address outlives the scan's configuration. Refreshed at every
+    /// configuration, an owner replaced meanwhile is found again.
+    static OWNER: RefCell<Option<Arc<str>>> = const { RefCell::new(None) };
+}
+
+/// Record the owner's address for the budget, or forget it.
+pub(crate) fn set_owner(path: Option<&str>) {
+    OWNER.with_borrow_mut(|owner| *owner = path.filter(|p| !p.is_empty()).map(Into::into));
+}
+
+/// A client for the budget: the owner this backend last knew.
+pub(crate) fn owner_client() -> Option<Client> {
+    let path = OWNER.with_borrow(Clone::clone).or_else(refresh_owner)?;
+    Some(Client {
+        path: Some(path),
+        partition: [0; 32],
+    })
+}
+
+fn refresh_owner() -> Option<Arc<str>> {
+    #[cfg(target_os = "linux")]
+    {
+        let path: Arc<str> = crate::ffi::published_memory_address()?.into();
+        OWNER.set(Some(Arc::clone(&path)));
+        Some(path)
+    }
+    #[cfg(not(target_os = "linux"))]
+    None
 }
 
 pub(crate) fn permit(enabled: bool) {
@@ -48,7 +79,106 @@ const MAX_BODY: u64 = 8 * 1024 * 1024;
 /// The host's buffer for it (`lakehouse_instance_status`) is as large.
 pub(crate) const STATUS_MAX: u64 = 16 * 1024;
 
-#[derive(serde::Serialize, serde::Deserialize)]
+/// A reservation request's class, as the wire carries it.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum GrantClass {
+    Retention = 1,
+    Execution = 2,
+    /// The drain's own buffer, admitted on the record ordinary requests
+    /// leave free.
+    Drain = 3,
+}
+
+impl GrantClass {
+    fn from_wire(code: u8) -> Option<Self> {
+        match code {
+            1 => Some(Self::Retention),
+            2 => Some(Self::Execution),
+            3 => Some(Self::Drain),
+            _ => None,
+        }
+    }
+
+    fn class(self) -> Class {
+        match self {
+            Self::Retention => Class::Retention,
+            Self::Execution | Self::Drain => Class::Execution,
+        }
+    }
+}
+
+/// What the owner said when a backend presented itself.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum Budget {
+    /// Grants flow.
+    On,
+    /// No budget is configured: the backend keeps its own caps.
+    Off,
+    /// The owner cannot read its table and admits nothing.
+    Fenced,
+}
+
+/// What the owner said about a release receipt.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum ReleaseOutcome {
+    /// It was booked and is now free.
+    Released,
+    /// Nothing was booked under that identifier: a completed replay.
+    AlreadyReleased,
+    /// The receipt names a reservation of another holder. It can never
+    /// succeed; the owner's word is final.
+    WrongHolder,
+    /// A stale epoch or a fenced table: the receipt stays pending and is
+    /// sent again under the current epoch.
+    Retry,
+}
+
+/// The ledger's reply codes, shared by the two sides.
+mod reply {
+    pub const GRANTED: u8 = 1;
+    pub const REFUSED: u8 = 2;
+    pub const RETRY: u8 = 3;
+    pub const MISMATCH: u8 = 4;
+    pub const RELEASED: u8 = 1;
+    pub const ALREADY_RELEASED: u8 = 2;
+    pub const RELEASE_RETRY: u8 = 3;
+    pub const WRONG_HOLDER: u8 = 4;
+    pub const ON: u8 = 1;
+    pub const OFF: u8 = 3;
+    pub const FENCED: u8 = 4;
+}
+
+/// A funded request: the key a retry repeats and the identifier a release
+/// names.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct Grant {
+    pub key: u32,
+    pub id: u64,
+}
+
+#[derive(Clone, Copy)]
+struct ReserveRequest {
+    class: GrantClass,
+    bytes: u64,
+    key: u32,
+}
+
+enum ReserveOutcome {
+    Granted(Grant),
+    Refused,
+    Unresolved,
+}
+
+thread_local! {
+    // Do not issue another key while a discarded request could own credit.
+    static UNRESOLVED: std::cell::Cell<Option<ReserveRequest>> = const { std::cell::Cell::new(None) };
+    static NEXT_KEY: std::cell::Cell<u32> = const { std::cell::Cell::new(1) };
+    /// The owner's epoch as this backend last observed it. Zero before the
+    /// first contact: the owner then treats a request as its own.
+    static EPOCH: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+#[derive(serde::Serialize, serde::Deserialize, Eq, PartialEq)]
 enum Operation {
     Candidate,
     Lookup,
@@ -58,16 +188,55 @@ enum Operation {
     Publish,
     /// The owner's tracked memory as a JSON document (memory plan M0).
     Status,
+    /// The memory budget (memory plan M1): fund a request, acknowledge a
+    /// release, present a backend under its authenticated generation.
+    Reserve,
+    Release,
+    Register,
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
 struct Request {
     op: Operation,
+    #[serde(default)]
     id: Id,
+    #[serde(default)]
     length: u64,
+    #[serde(default)]
     tag: String,
+    #[serde(default)]
     start: u64,
+    #[serde(default)]
     size: u64,
+    /// The owner's epoch as the client last observed it; zero is no epoch.
+    #[serde(default)]
+    epoch: u64,
+    /// A request's replay key, unique for its holder.
+    #[serde(default)]
+    key: u32,
+    /// The reservation a release names.
+    #[serde(default)]
+    reservation: u64,
+    /// A reserve request's class (`GrantClass`).
+    #[serde(default)]
+    class: u8,
+}
+
+impl Request {
+    fn ledger(op: Operation, key: u32, reservation: u64, class: GrantClass) -> Self {
+        Self {
+            op,
+            id: [0; 32],
+            length: 0,
+            tag: String::new(),
+            start: 0,
+            size: 0,
+            epoch: EPOCH.with(std::cell::Cell::get),
+            key,
+            reservation,
+            class: class as u8,
+        }
+    }
 }
 
 impl Client {
@@ -77,7 +246,7 @@ impl Client {
 
     // An empty address means the host selected the server budget but no
     // owner is available. Never multiply its limits by the session count.
-    pub(super) fn available(&self) -> bool {
+    pub(crate) fn available(&self) -> bool {
         self.path.as_deref().is_some_and(|p| !p.is_empty())
     }
 
@@ -90,6 +259,10 @@ impl Client {
                 tag: String::new(),
                 start: 0,
                 size: 0,
+                epoch: 0,
+                key: 0,
+                reservation: 0,
+                class: 0,
             },
             &[],
         )?;
@@ -115,6 +288,10 @@ impl Client {
                 tag: tag.to_owned(),
                 start,
                 size,
+                epoch: 0,
+                key: 0,
+                reservation: 0,
+                class: 0,
             },
             &[],
         )?;
@@ -135,18 +312,166 @@ impl Client {
                 tag: tag.to_owned(),
                 start,
                 size: data.len() as u64,
+                epoch: 0,
+                key: 0,
+                reservation: 0,
+                class: 0,
             },
             data,
         );
     }
 
+    /// Present this backend under its generation. `None`: no owner answered.
+    pub(crate) fn register(&self) -> Option<Budget> {
+        let reply = self.exchange(
+            &Request::ledger(Operation::Register, 0, 0, GrantClass::Execution),
+            &[],
+        )?;
+        let (code, epoch) = match reply.as_slice() {
+            [code, epoch @ ..] => (*code, u64::from_be_bytes(*epoch.first_chunk::<8>()?)),
+            _ => return None,
+        };
+        if epoch != 0 {
+            EPOCH.with(|known| known.set(epoch));
+        }
+        Some(match code {
+            reply::ON => Budget::On,
+            reply::OFF => Budget::Off,
+            reply::FENCED => Budget::Fenced,
+            _ => return None,
+        })
+    }
+
+    /// Fund a new allocation after resolving any earlier abandoned request.
+    pub(crate) fn reserve(&self, class: GrantClass, bytes: u64) -> Option<Grant> {
+        if !self.resolve_abandoned() {
+            return None;
+        }
+        let key = NEXT_KEY.with(|next| {
+            let key = next.get();
+            let following = key.checked_add(1)?;
+            next.set(following);
+            Some(key)
+        })?;
+        let request = ReserveRequest { class, bytes, key };
+        match self.request_reservation(request) {
+            ReserveOutcome::Granted(grant) => Some(grant),
+            ReserveOutcome::Refused => None,
+            ReserveOutcome::Unresolved => {
+                UNRESOLVED.set(Some(request));
+                None
+            }
+        }
+    }
+
+    /// Resolve a reservation whose caller received no usable answer.
+    /// A recovered grant is released because no allocation used it.
+    pub(crate) fn resolve_abandoned(&self) -> bool {
+        let Some(request) = UNRESOLVED.get() else {
+            return true;
+        };
+        match self.request_reservation(request) {
+            ReserveOutcome::Unresolved => return false,
+            ReserveOutcome::Granted(grant) => {
+                UNRESOLVED.set(None);
+                if matches!(self.release(grant.id), None | Some(ReleaseOutcome::Retry)) {
+                    crate::memory::front::release(grant.id);
+                }
+            }
+            ReserveOutcome::Refused => UNRESOLVED.set(None),
+        }
+        true
+    }
+
+    #[cfg(test)]
+    pub(super) fn reserve_with_key(
+        &self,
+        class: GrantClass,
+        bytes: u64,
+        key: u32,
+    ) -> Option<Grant> {
+        match self.request_reservation(ReserveRequest { class, bytes, key }) {
+            ReserveOutcome::Granted(grant) => Some(grant),
+            ReserveOutcome::Refused | ReserveOutcome::Unresolved => None,
+        }
+    }
+
+    fn request_reservation(&self, reservation: ReserveRequest) -> ReserveOutcome {
+        let ReserveRequest { class, bytes, key } = reservation;
+        for attempt in 0..3 {
+            // Registration can advance the epoch. A retry keeps the key
+            // and shape, but builds the next request under that new epoch.
+            let request = Request {
+                size: bytes,
+                ..Request::ledger(Operation::Reserve, key, 0, class)
+            };
+            let answer = self.exchange(&request, &[]);
+            match answer.as_deref() {
+                Some([reply::GRANTED, id @ ..]) if id.len() == 8 => {
+                    let id = u64::from_be_bytes(id.try_into().unwrap());
+                    return ReserveOutcome::Granted(Grant { key, id });
+                }
+                Some([reply::REFUSED | reply::MISMATCH]) => return ReserveOutcome::Refused,
+                _ => {}
+            }
+            if attempt == 2 || matches!(self.register(), Some(Budget::Off | Budget::Fenced)) {
+                break;
+            }
+        }
+        ReserveOutcome::Unresolved
+    }
+
+    /// Acknowledge that the reservation's allocations are free.
+    pub(crate) fn release(&self, id: u64) -> Option<ReleaseOutcome> {
+        let outcome = self.release_once(id);
+        if outcome == Some(ReleaseOutcome::Retry) && self.register() == Some(Budget::On) {
+            return self.release_once(id);
+        }
+        outcome
+    }
+
+    fn release_once(&self, id: u64) -> Option<ReleaseOutcome> {
+        let reply = self.exchange(
+            &Request::ledger(Operation::Release, 0, id, GrantClass::Execution),
+            &[],
+        )?;
+        Some(match *reply.first()? {
+            reply::RELEASED => ReleaseOutcome::Released,
+            reply::ALREADY_RELEASED => ReleaseOutcome::AlreadyReleased,
+            reply::WRONG_HOLDER => ReleaseOutcome::WrongHolder,
+            _ => ReleaseOutcome::Retry,
+        })
+    }
+
+    #[cfg(test)]
+    fn exchange_raw(&self, request: &Request) -> Option<Vec<u8>> {
+        self.exchange(request, &[])
+    }
+
     fn exchange(&self, request: &Request, body: &[u8]) -> Option<Vec<u8>> {
-        if !self.available() || !PERMITTED.get() || request.size > MAX_BODY {
+        // The ledger is not the reuse policy: settlement must flow even
+        // where reuse is not permitted.
+        let ledger = matches!(
+            request.op,
+            Operation::Reserve | Operation::Release | Operation::Register
+        );
+        if !self.available() || (!ledger && (!PERMITTED.get() || request.size > MAX_BODY)) {
             return None;
         }
         #[cfg(target_os = "linux")]
         {
-            local::exchange(self.path.as_deref()?, request, body).ok()
+            let path = self.path.as_deref()?;
+            match local::exchange(path, request, body) {
+                Ok(reply) => Some(reply),
+                Err(_) if ledger => {
+                    let replacement = refresh_owner()?;
+                    if replacement.as_ref() == path {
+                        return None;
+                    }
+                    local::exchange(&replacement, request, body).ok()
+                }
+                Err(_) => None,
+            }
         }
         #[cfg(not(target_os = "linux"))]
         {
@@ -159,10 +484,16 @@ impl Client {
 #[cfg(target_os = "linux")]
 pub(crate) mod local {
     use super::super::{cold, locked, segments, spill};
-    use super::{Operation, ReaderCache, Request, MAX_BODY, STATUS_MAX};
+    use super::{reply, GrantClass, Id, Operation, ReaderCache, Request, MAX_BODY, STATUS_MAX};
+    use crate::memory::admission::{
+        AdmissionError, BackendGeneration, Class, Holder, Limits, ReservationId,
+    };
+    use crate::memory::host::{self, Host, HostError, Liveness};
     use std::cell::RefCell;
     use std::io::{self, Read, Write};
+    use std::num::NonZeroU32;
     use std::os::fd::AsRawFd;
+    use std::os::unix::fs::MetadataExt;
     use std::os::unix::net::{UnixListener, UnixStream};
     use std::sync::Arc;
     use std::time::Duration;
@@ -194,7 +525,17 @@ pub(crate) mod local {
         }
         stream.write_all(&(header.len() as u16).to_be_bytes())?;
         stream.write_all(&header)?;
-        stream.write_all(body)?;
+        if request.op == Operation::Publish {
+            let mut admitted = [0];
+            stream.read_exact(&mut admitted)?;
+            if admitted == [0] {
+                return Ok(Vec::new());
+            }
+            if admitted != [1] {
+                return Err(io::ErrorKind::InvalidData.into());
+            }
+            stream.write_all(body)?;
+        }
         let mut count = [0; 4];
         stream.read_exact(&mut count)?;
         let size = u32::from_be_bytes(count);
@@ -204,6 +545,8 @@ pub(crate) mod local {
             Operation::Lookup => request.size,
             Operation::LookupTier => request.size + 1,
             Operation::Status => STATUS_MAX,
+            Operation::Reserve | Operation::Register => 9,
+            Operation::Release => 1,
         };
         if u64::from(size) > limit {
             return Err(io::ErrorKind::InvalidData.into());
@@ -213,7 +556,169 @@ pub(crate) mod local {
         Ok(result)
     }
 
-    fn serve(mut stream: UnixStream, cache: &ReaderCache) -> io::Result<()> {
+    /// The owner's memory budget: off, fenced (unreadable), or live.
+    enum Memory {
+        Off,
+        Fenced(String),
+        On(Box<Host<'static>>),
+    }
+
+    struct Owner {
+        cache: ReaderCache,
+        memory: Memory,
+    }
+
+    /// What the owner's ledger said to one of its own allocations.
+    enum Funding {
+        Unbudgeted,
+        Refused,
+        Granted(ReservationId),
+    }
+
+    /// The client's generation as the kernel names it: the peer credentials
+    /// of the socket, and the start time this process reads itself. A
+    /// client of another user, or one whose start time cannot be read, is
+    /// not admitted.
+    fn peer_generation(stream: &UnixStream) -> Option<BackendGeneration> {
+        let credentials = rustix::net::sockopt::socket_peercred(stream).ok()?;
+        let own_uid = std::fs::metadata("/proc/self").ok()?.uid();
+        (credentials.uid.as_raw() == own_uid).then_some(())?;
+        let pid = u32::try_from(credentials.pid.as_raw_pid()).ok()?;
+        Some(BackendGeneration {
+            pid: NonZeroU32::new(pid)?,
+            started_at: host::start_ticks(pid)?,
+        })
+    }
+
+    /// The memory operations. Every answer is explicit: a completed grant,
+    /// a completed refusal, a retry the client must repeat under the current
+    /// epoch, or a receipt that can never succeed. An absent owner is the
+    /// only silence, and the client treats it as a retry.
+    fn ledger(stream: &UnixStream, owner: &mut Owner, request: &Request) -> io::Result<Vec<u8>> {
+        let Some(backend) = peer_generation(stream) else {
+            // A client this owner cannot name is refused nothing and granted
+            // nothing; it will present itself again.
+            return Ok(match request.op {
+                Operation::Register => vec![reply::OFF],
+                Operation::Release => vec![reply::RELEASE_RETRY],
+                Operation::Reserve => vec![reply::RETRY],
+                _ => Vec::new(),
+            });
+        };
+        let holder = crate::memory::admission::Holder::Backend(backend);
+        Ok(match request.op {
+            Operation::Reserve => {
+                let host = match &mut owner.memory {
+                    Memory::On(host) => host,
+                    Memory::Off => return Ok(vec![reply::REFUSED]),
+                    Memory::Fenced(_) => return Ok(vec![reply::RETRY]),
+                };
+                let epoch = if request.epoch == 0 {
+                    host.epoch()
+                } else {
+                    request.epoch
+                };
+                let Some(class) = GrantClass::from_wire(request.class) else {
+                    return Ok(vec![reply::MISMATCH]);
+                };
+                let Some(bytes) = std::num::NonZeroU64::new(request.size) else {
+                    return Ok(vec![reply::MISMATCH]);
+                };
+                let attempt = |host: &mut Host<'_>, retried: bool| match class {
+                    GrantClass::Drain => host.reserve_drain_at_epoch(epoch, holder, bytes),
+                    GrantClass::Retention | GrantClass::Execution if retried => {
+                        host.reserve_retried(epoch, holder, class.class(), bytes, request.key)
+                    }
+                    GrantClass::Retention | GrantClass::Execution => {
+                        host.reserve_at_epoch(epoch, holder, class.class(), bytes, request.key)
+                    }
+                };
+                let mut outcome = attempt(host, false);
+                let reclamation = match &outcome {
+                    Err(HostError::Ledger(AdmissionError::BudgetExceeded)) => {
+                        let limits = host.limits();
+                        let usage = host.usage();
+                        let retention = limits.total() - limits.execution_reserve();
+                        limits.total().checked_sub(bytes.get()).and_then(|total| {
+                            let retention = match class.class() {
+                                Class::Retention => retention.checked_sub(bytes.get())?,
+                                Class::Execution => retention,
+                            };
+                            Some(
+                                usage
+                                    .total()
+                                    .saturating_sub(total)
+                                    .max(usage.retention.saturating_sub(retention)),
+                            )
+                        })
+                    }
+                    // One retired file can return many funded range records.
+                    Err(HostError::Ledger(AdmissionError::LedgerFull))
+                        if class == GrantClass::Execution =>
+                    {
+                        Some(1)
+                    }
+                    _ => None,
+                };
+                if let Some(need) = reclamation.filter(|&need| need > 0) {
+                    let dead = owner.cache.reclaim(need);
+                    if !dead.is_empty() {
+                        owner.settle_dead(dead);
+                        let Memory::On(host) = &mut owner.memory else {
+                            return Ok(vec![reply::REFUSED]);
+                        };
+                        outcome = attempt(host, true);
+                    }
+                }
+                match outcome {
+                    Ok(id) => {
+                        let mut reply = vec![reply::GRANTED];
+                        reply.extend_from_slice(&id.get().to_be_bytes());
+                        reply
+                    }
+                    Err(
+                        HostError::Ledger(AdmissionError::StaleEpoch | AdmissionError::Recovering)
+                        | HostError::Fenced(_)
+                        | HostError::Interrupted,
+                    ) => vec![reply::RETRY],
+                    Err(HostError::ReplayMismatch) => vec![reply::MISMATCH],
+                    Err(_) => vec![reply::REFUSED],
+                }
+            }
+            Operation::Release => {
+                let Memory::On(host) = &mut owner.memory else {
+                    return Ok(vec![reply::RELEASE_RETRY]);
+                };
+                let epoch = if request.epoch == 0 {
+                    host.epoch()
+                } else {
+                    request.epoch
+                };
+                match host.release_at_epoch(epoch, holder, ReservationId::from(request.reservation))
+                {
+                    Ok(true) => vec![reply::RELEASED],
+                    Ok(false) => vec![reply::ALREADY_RELEASED],
+                    Err(HostError::Ledger(AdmissionError::WrongHolder)) => {
+                        vec![reply::WRONG_HOLDER]
+                    }
+                    Err(_) => vec![reply::RELEASE_RETRY],
+                }
+            }
+            Operation::Register => {
+                let (answer, epoch) = match &owner.memory {
+                    Memory::On(host) => (reply::ON, host.epoch()),
+                    Memory::Off => (reply::OFF, 0),
+                    Memory::Fenced(_) => (reply::FENCED, 0),
+                };
+                let mut reply = vec![answer];
+                reply.extend_from_slice(&epoch.to_be_bytes());
+                reply
+            }
+            _ => Vec::new(),
+        })
+    }
+
+    fn serve(mut stream: UnixStream, owner: &mut Owner) -> io::Result<()> {
         configure(&stream)?;
         let mut count = [0; 2];
         stream.read_exact(&mut count)?;
@@ -222,6 +727,7 @@ pub(crate) mod local {
             .get_mut(..usize::from(u16::from_be_bytes(count)))
             .ok_or(io::ErrorKind::InvalidData)?;
         stream.read_exact(buffer)?;
+        let request: Request = serde_json::from_slice(buffer)?;
         let Request {
             op,
             id,
@@ -229,50 +735,229 @@ pub(crate) mod local {
             tag,
             start,
             size,
-        } = serde_json::from_slice(buffer)?;
+            ..
+        } = &request;
+        let ledger_operation = matches!(
+            op,
+            Operation::Reserve | Operation::Release | Operation::Register
+        );
         if !matches!(op, Operation::Candidate | Operation::Status)
-            && (size == 0
-                || size > MAX_BODY
-                || start.checked_add(size).is_none_or(|end| end > length)
-                || !super::super::store::s3_validator(&tag))
+            && !ledger_operation
+            && (*size == 0
+                || *size > MAX_BODY
+                || start.checked_add(*size).is_none_or(|end| end > *length)
+                || !super::super::store::s3_validator(tag))
         {
             return Err(io::ErrorKind::InvalidData.into());
         }
         let result = match op {
-            Operation::Candidate => cache
-                .candidate(&id)
+            Operation::Candidate => owner
+                .cache
+                .candidate(id)
                 .map(|(n, tag)| [n.to_be_bytes().as_slice(), tag.as_bytes()].concat()),
-            Operation::Lookup => cache.lookup(&id, length, &tag, start, size),
-            Operation::LookupTier => {
-                if let Some((tier, data)) = cache.lookup_tier(&id, length, &tag, start, size) {
-                    stream.write_all(&((data.len() as u32) + 1).to_be_bytes())?;
-                    stream.write_all(&data)?;
-                    return stream.write_all(&[match tier {
-                        super::Tier::Memory => 1,
-                        super::Tier::Disk => 2,
-                    }]);
+            // Both lookup shapes share one charged path: the copy the owner
+            // hands out is its own allocation, funded before it is made and
+            // released once written; unfunded, the client reads the
+            // provider itself. A cold hit's promotion is the owner's own
+            // retention, funded for its exact charge, or skipped.
+            Operation::Lookup | Operation::LookupTier => {
+                let tiered = matches!(op, Operation::LookupTier);
+                let copy = owner.fund(Class::Execution, *size);
+                let found = if matches!(copy, Funding::Refused) {
+                    None
+                } else {
+                    owner.cache.lookup_tier(id, *length, tag, *start, *size)
+                };
+                match found {
+                    None => {
+                        owner.settle(copy);
+                        None
+                    }
+                    Some((tier, data)) => {
+                        if tier == super::Tier::Disk {
+                            owner.promote(*id, *length, tag, *start, &data);
+                        }
+                        let size = data.len() as u32 + u32::from(tiered);
+                        let result = (|| {
+                            stream.write_all(&size.to_be_bytes())?;
+                            stream.write_all(&data)?;
+                            if tiered {
+                                stream.write_all(&[match tier {
+                                    super::Tier::Memory => 1,
+                                    super::Tier::Disk => 2,
+                                }])?;
+                            }
+                            Ok(())
+                        })();
+                        drop(data);
+                        owner.settle(copy);
+                        return result;
+                    }
                 }
-                None
             }
             Operation::Publish => {
-                let mut bytes = vec![0; size as usize];
-                stream.read_exact(&mut bytes)?;
-                cache.publish(id, length, &tag.into(), start, &bytes);
+                // Credit before the allocation, for exactly what it adds:
+                // the body in transit is execution, the extents it may
+                // retain are retention, carried by its file until the file
+                // dies. A publish that cannot be funded is dropped:
+                // retention is optional.
+                let body = owner.fund(Class::Execution, *size);
+                if matches!(body, Funding::Refused) {
+                    return stream.write_all(&[0]);
+                }
+                if let Err(error) = stream.write_all(&[1]) {
+                    owner.settle(body);
+                    return Err(error);
+                }
+                let mut bytes = vec![0; *size as usize];
+                let read = stream.read_exact(&mut bytes);
+                if let Err(error) = read {
+                    drop(bytes);
+                    owner.settle(body);
+                    return Err(error);
+                }
+                let charge = owner
+                    .cache
+                    .plan(*id, *length, &tag.as_str().into(), *start, &bytes);
+                let (retained, charge) = match charge {
+                    Some(charge) => (owner.fund(Class::Retention, charge), charge),
+                    None => (Funding::Unbudgeted, 0),
+                };
+                if matches!(retained, Funding::Refused) {
+                    drop(bytes);
+                    owner.settle(body);
+                    stream.write_all(&0u32.to_be_bytes())?;
+                    return Ok(());
+                }
+                let reservation = retained.retention(charge);
+                let dead = owner.cache.publish_funded(
+                    *id,
+                    *length,
+                    &tag.as_str().into(),
+                    *start,
+                    &bytes,
+                    reservation,
+                );
+                drop(bytes);
+                owner.settle(body);
+                owner.settle_dead(dead);
                 None
             }
-            Operation::Status => Some(cache.status_json().into_bytes()),
+            Operation::Status => Some(owner.status_json().into_bytes()),
+            Operation::Reserve | Operation::Release | Operation::Register => {
+                Some(ledger(&stream, owner, &request)?)
+            }
         }
         .unwrap_or_default();
         stream.write_all(&(result.len() as u32).to_be_bytes())?;
         stream.write_all(&result)
     }
 
-    thread_local! {
-        static SERVER: RefCell<Option<(UnixListener,ReaderCache)>> = const {RefCell::new(None)};
+    impl Funding {
+        fn retention(self, bytes: u64) -> Option<super::super::RetentionReservation> {
+            match self {
+                Self::Granted(id) => Some(super::super::RetentionReservation {
+                    id: id.get(),
+                    bytes,
+                }),
+                Self::Unbudgeted | Self::Refused => None,
+            }
+        }
     }
 
-    /// Serve one owner whose cold ranges live on the configured mounts.
+    impl Owner {
+        /// Fund one of the owner's own allocations before it is made: the
+        /// body a publish carries, the entry it may become, the copy a
+        /// lookup hands out. No budget is `Unbudgeted`; the ledger's
+        /// refusal is `Refused`, and the allocation is then not made.
+        fn fund(&mut self, class: Class, bytes: u64) -> Funding {
+            let host = match &mut self.memory {
+                Memory::On(host) => host,
+                Memory::Off => return Funding::Unbudgeted,
+                Memory::Fenced(_) => return Funding::Refused,
+            };
+            match std::num::NonZeroU64::new(bytes)
+                .and_then(|bytes| host.reserve_for_owner(class, bytes).ok())
+            {
+                Some(id) => Funding::Granted(id),
+                None => Funding::Refused,
+            }
+        }
+
+        /// An allocation is gone: its credit goes back to the ledger.
+        fn settle(&mut self, funding: Funding) {
+            if let (Funding::Granted(id), Memory::On(host)) = (funding, &mut self.memory) {
+                let _ = host.release(Holder::Owner, id);
+            }
+        }
+
+        /// Promote a verified cold range into the resident tier as the
+        /// owner's own retention, funded for its exact charge; unfunded,
+        /// the cold bytes are served without a resident copy. Entries the
+        /// fill evicts have their credit returned.
+        fn promote(&mut self, id: Id, len: u64, tag: &str, start: u64, data: &[u8]) {
+            let tag: Arc<str> = Arc::from(tag);
+            let Some(charge) = self.cache.plan(id, len, &tag, start, data) else {
+                return;
+            };
+            let retained = self.fund(Class::Retention, charge);
+            if matches!(retained, Funding::Refused) {
+                return;
+            }
+            let reservation = retained.retention(charge);
+            let dead = self
+                .cache
+                .publish_funded(id, len, &tag, start, data, reservation);
+            self.settle_dead(dead);
+        }
+
+        /// Entries the cache dropped: their credit goes back.
+        fn settle_dead(&mut self, dead: Vec<u64>) {
+            if let Memory::On(host) = &mut self.memory {
+                for id in dead {
+                    let _ = host.release(Holder::Owner, ReservationId::from(id));
+                }
+            }
+        }
+
+        /// The status document with the budget under `memory`: null without
+        /// one, the reason when the table is fenced.
+        fn status_json(&self) -> String {
+            let stats = self.cache.memory_stats();
+            let (budget, charged) = cold(&locked(&self.cache.pool).disk).usage();
+            let memory = match &self.memory {
+                Memory::Off => "null".to_owned(),
+                Memory::Fenced(reason) => format!("{{\"fenced\": {reason:?}}}"),
+                Memory::On(host) => host.document().to_string(),
+            };
+            format!(
+                "{{{}, \"cold_budget\": {budget}, \"cold_charged\": {charged}, \"memory\": {memory}}}",
+                stats.to_json()[1..].trim_end_matches('}')
+            )
+        }
+    }
+
+    thread_local! {
+        static SERVER: RefCell<Option<(UnixListener, Owner)>> = const {RefCell::new(None)};
+    }
+
+    /// Serve one owner whose cold ranges live on the configured mounts,
+    /// without a memory budget.
     pub(crate) fn start(path: &str, memory: u64, cfg: &segments::Config) -> io::Result<()> {
+        start_with_table(path, memory, cfg, None, 0, None)
+    }
+
+    /// Serve one owner under `epoch`, admitting against the table when a
+    /// budget is configured. A table the owner cannot read leaves the
+    /// budget fenced, which the status document reports.
+    pub(crate) fn start_with_table(
+        path: &str,
+        memory: u64,
+        cfg: &segments::Config,
+        table: Option<&'static mut [u8]>,
+        epoch: u64,
+        limits: Option<Limits>,
+    ) -> io::Result<()> {
         let space = Arc::new(segments::SystemSpace);
         let store = segments::Store::open(cfg, space);
         let listener = UnixListener::bind(path)?;
@@ -280,17 +965,35 @@ pub(crate) mod local {
             let _ = std::fs::remove_file(path);
             return Err(error);
         }
-        SERVER.set(Some((listener, ReaderCache::with_store(memory, store))));
+        let budget = match (table, limits) {
+            (Some(bytes), Some(limits)) => {
+                let slots = host::table_slots(bytes.len())
+                    .and_then(std::num::NonZeroUsize::new)
+                    .ok_or(io::ErrorKind::InvalidInput)?;
+                match Host::attach(bytes, epoch, limits, slots) {
+                    Ok(host) => Memory::On(Box::new(host)),
+                    Err(refused) => Memory::Fenced(format!("{refused:?}")),
+                }
+            }
+            _ => Memory::Off,
+        };
+        SERVER.set(Some((
+            listener,
+            Owner {
+                cache: ReaderCache::with_store(memory, store),
+                memory: budget,
+            },
+        )));
         Ok(())
     }
 
     /// Act on the mounted store of this process, when it owns one.
     fn with_store(action: impl FnOnce(&mut segments::Store)) {
         SERVER.with_borrow_mut(|owner| {
-            let Some((_, cache)) = owner.as_ref() else {
+            let Some((_, owner)) = owner.as_ref() else {
                 return;
             };
-            let disk = locked(&cache.pool).disk.clone();
+            let disk = locked(&owner.cache.pool).disk.clone();
             let mut tier = cold(&disk);
             if let spill::Disk::Mounts(store) = &mut *tier {
                 action(store);
@@ -314,6 +1017,48 @@ pub(crate) mod local {
         warning
     }
 
+    /// Apply new limits as a live target, then reclaim the owner's own
+    /// resident data down to the retention limit: credit already booked
+    /// stays booked until the data is gone. A no-op without a budget.
+    pub(crate) fn set_limits(limits: Limits) {
+        SERVER.with_borrow_mut(|owner| {
+            let Some((_, owner)) = owner.as_mut() else {
+                return;
+            };
+            let Memory::On(host) = &mut owner.memory else {
+                return;
+            };
+            if host.set_limits(limits).is_err() {
+                return;
+            }
+            let debt = host.debt();
+            let overdue = debt.retention.max(debt.total);
+            if overdue > 0 {
+                let dead = owner.cache.reclaim(overdue);
+                owner.settle_dead(dead);
+            }
+        });
+    }
+
+    /// Observe every booked generation: a confirmed exit frees its credit;
+    /// an unreadable one keeps it. A timer only asks for this pass.
+    pub(crate) fn reconcile() {
+        SERVER.with_borrow_mut(|owner| {
+            let Some((_, owner)) = owner.as_mut() else {
+                return;
+            };
+            let Memory::On(host) = &mut owner.memory else {
+                return;
+            };
+            host.reconcile_previous_owners(host::probe_generation);
+            for backend in host.booked_backends() {
+                if host::probe_generation(backend) == Liveness::Gone {
+                    host.confirm_exit(backend);
+                }
+            }
+        });
+    }
+
     /// Ask the published owner for its status document. None when no owner
     /// is published or it does not answer.
     pub(crate) fn status(path: &str) -> Option<Vec<u8>> {
@@ -326,6 +1071,10 @@ pub(crate) mod local {
                 tag: String::new(),
                 start: 0,
                 size: 0,
+                epoch: 0,
+                key: 0,
+                reservation: 0,
+                class: 0,
             },
             &[],
         )
@@ -341,15 +1090,15 @@ pub(crate) mod local {
     }
 
     pub(crate) fn tick() -> bool {
-        SERVER.with_borrow(|owner| {
-            let Some((listener, cache)) = owner else {
+        SERVER.with_borrow_mut(|owner| {
+            let Some((listener, owner)) = owner else {
                 return false;
             };
             let Ok((stream, _)) = listener.accept() else {
                 return false;
             };
             // A disconnected or malformed peer discards just this request.
-            let _ = serve(stream, cache);
+            let _ = serve(stream, owner);
             true
         })
     }
@@ -357,4 +1106,19 @@ pub(crate) mod local {
     pub(crate) fn stop() {
         SERVER.set(None);
     }
+
+    /// Stop the owner and hand its table back, as shared memory outlives it.
+    #[cfg(test)]
+    pub(crate) fn stop_with_table() -> Option<&'static mut [u8]> {
+        let (listener, owner) = SERVER.take()?;
+        drop(listener);
+        match owner.memory {
+            Memory::On(host) => Some(host.into_table()),
+            Memory::Off | Memory::Fenced(_) => None,
+        }
+    }
 }
+
+#[cfg(all(test, feature = "host-integration"))]
+#[path = "instance_tests.rs"]
+mod instance_tests;

@@ -140,9 +140,52 @@ impl EntryKey {
     }
 }
 
+/// A stored payload with the credit that funds it under the tracked
+/// budget (memory plan M1). Clones share the payload, as readers do; the
+/// credit goes back when the last of them is gone, never while a validated
+/// reader still holds the bytes.
+#[derive(Clone)]
+pub(crate) struct Funded(Arc<FundedPayload>);
+
+struct FundedPayload {
+    data: Arc<[u8]>,
+    budget: Option<crate::memory::front::ReleaseOnDrop>,
+}
+
+impl std::fmt::Debug for Funded {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Funded")
+            .field("bytes", &self.0.data.len())
+            .field("funded", &self.0.budget.is_some())
+            .finish()
+    }
+}
+
+impl Funded {
+    fn new(data: Arc<[u8]>, budget: Option<u64>) -> Self {
+        Self(Arc::new(FundedPayload {
+            data,
+            budget: budget.map(crate::memory::front::ReleaseOnDrop::new),
+        }))
+    }
+
+    /// Holders of this payload, the store's own included.
+    fn holders(&self) -> usize {
+        Arc::strong_count(&self.0)
+    }
+}
+
+impl std::ops::Deref for Funded {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        &self.0.data
+    }
+}
+
 #[derive(Debug)]
 struct Entry {
-    bytes: Arc<[u8]>,
+    bytes: Funded,
     e_tag: Arc<str>,
     tick: u64,
 }
@@ -178,8 +221,9 @@ pub(crate) enum Held {
     /// The provider showed it unqualified for the one-byte probe. A plain
     /// fetch, and never a fill.
     Unqualified,
-    /// The bytes, and the strong `ETag` they were served with.
-    Stored { bytes: Arc<[u8]>, e_tag: Arc<str> },
+    /// The bytes, and the strong `ETag` they were served with. The credit
+    /// that funds them goes back when the last holder lets go.
+    Stored { bytes: Funded, e_tag: Arc<str> },
 }
 
 /// A bounded per-backend store of metadata objects, evicting the entry used
@@ -235,7 +279,7 @@ impl Store {
                 entry.tick = tick;
                 served = Some(entry.bytes.len() as u64);
                 Held::Stored {
-                    bytes: Arc::clone(&entry.bytes),
+                    bytes: entry.bytes.clone(),
                     e_tag: Arc::clone(&entry.e_tag),
                 }
             }
@@ -257,27 +301,57 @@ impl Store {
         bytes: Arc<[u8]>,
         e_tag: Arc<str>,
     ) {
+        use crate::memory::front::Credit;
         let entry_key = EntryKey::new(authority, key);
         let cost = bytes.len() as u64;
-        let mut inner = self.lock();
-        if cost > inner.max_bytes {
-            inner.rejected += cost;
+        if cost == 0 || cost > self.lock().max_bytes {
+            if cost > 0 {
+                self.lock().rejected += cost;
+            }
             return;
         }
-        if cost == 0 || inner.unqualified.contains(&entry_key) {
+        // Credit before the allocation, asked outside the lock: the owner's
+        // answer is a socket round trip.
+        let credit = crate::memory::front::acquire(cost);
+        let mut inner = self.lock();
+        if inner.unqualified.contains(&entry_key) {
+            drop(inner);
+            if let Credit::Granted(reservation) = credit {
+                crate::memory::front::release(reservation);
+            }
             return;
         }
         if let Some(old) = inner.map.remove(&entry_key) {
             inner.used -= old.bytes.len() as u64;
             inner.released += old.bytes.len() as u64;
+            // The old payload's credit stays with it until its last reader
+            // lets go.
+            drop(old);
         }
+        // A refusal keeps the fresh object out of the store; the stale
+        // entry is gone either way.
+        let budget = match credit {
+            Credit::Granted(reservation) => Some(reservation),
+            Credit::Refused => {
+                inner.rejected += cost;
+                return;
+            }
+            Credit::Unbudgeted => None,
+        };
         while cost > inner.max_bytes - inner.used {
             if !evict_longest_unused(&mut inner) {
                 break;
             }
         }
         let tick = next_tick(&mut inner);
-        inner.map.insert(entry_key, Entry { bytes, e_tag, tick });
+        inner.map.insert(
+            entry_key,
+            Entry {
+                bytes: Funded::new(bytes, budget),
+                e_tag,
+                tick,
+            },
+        );
         inner.used += cost;
     }
 
@@ -308,10 +382,7 @@ impl Store {
         let held = inner
             .map
             .values()
-            .map(|entry| {
-                (Arc::strong_count(&entry.bytes).saturating_sub(1)) as u64
-                    * entry.bytes.len() as u64
-            })
+            .map(|entry| entry.bytes.holders().saturating_sub(1) as u64 * entry.bytes.len() as u64)
             .sum();
         crate::memory::MemoryStats {
             charged: inner.used,

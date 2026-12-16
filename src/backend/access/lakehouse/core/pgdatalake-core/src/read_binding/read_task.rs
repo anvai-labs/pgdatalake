@@ -626,9 +626,10 @@ impl PreparedReadPlan {
             RowFileReader::Parquet => {
                 // Speculative footers would bypass the recorded data lease.
                 // Start its pin at the first demanded read of each file.
-                if let Some((queue, end)) =
-                    lookahead.filter(|_| scope.is_some_and(|s| s.recorded_cache.is_none()))
-                {
+                if let Some((queue, end)) = lookahead.filter(|_| {
+                    !crate::memory::front::enabled()
+                        && scope.is_some_and(|s| s.recorded_cache.is_none())
+                }) {
                     // The queue reads Parquet footers. Stop a speculative wave at
                     // the first task with a different physical encoding.
                     let same_format = |next| self.same_file_format(index, next);

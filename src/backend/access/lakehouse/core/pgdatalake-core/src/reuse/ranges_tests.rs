@@ -411,7 +411,10 @@ fn the_range_index_counts_hits_refusals_and_clears() {
     super::set_capacity(4096);
     let mut held = 0;
     super::with_test_pool(|index| {
-        index.insert([3; 32], 8192, &tag, 12, &[9; 1800]);
+        assert_eq!(
+            index.insert([3; 32], 8192, &tag, 12, &[9; 1800], None),
+            Insert::Retained
+        );
         held = index.used;
     });
     assert!(held > 3000);
@@ -424,7 +427,12 @@ fn the_range_index_counts_hits_refusals_and_clears() {
     assert_eq!(shrunk.evicted, before.evicted);
 
     super::set_capacity(4096);
-    super::with_test_pool(|index| index.insert([3; 32], 8192, &tag, 12, &[9; 1800]));
+    super::with_test_pool(|index| {
+        assert_eq!(
+            index.insert([3; 32], 8192, &tag, 12, &[9; 1800], None),
+            Insert::Retained
+        );
+    });
     super::set_capacity(0);
     let after = super::private_memory_stats();
     assert_eq!((after.released - shrunk.released, after.charged), (held, 0));
@@ -1129,4 +1137,27 @@ fn multiple_verified_waiters_retire_independently_on_one_opening() {
         (2, 2, 0)
     );
     assert_eq!(origin.mark(), mark);
+}
+
+#[test]
+fn a_spill_retry_cannot_replace_a_file_with_partial_credit() {
+    let owner = ReaderCache::new(2 * OVERHEAD + 8, 0);
+    let tag = Arc::<str>::from(r#""0123456789abcdef0123456789abcdef""#);
+    let id = [1; 32];
+    owner.publish(id, 8, &tag, 0, &[1; 4]);
+    let charge = owner.plan(id, 8, &tag, 0, &[1; 8]).unwrap();
+    assert_eq!(charge, OVERHEAD + 4);
+    let dead = owner.publish_funded(
+        id,
+        8,
+        &tag,
+        0,
+        &[1; 8],
+        Some(RetentionReservation {
+            id: 7,
+            bytes: charge,
+        }),
+    );
+    assert_eq!(dead, [7]);
+    assert_eq!(owner.memory_stats().charged, 0);
 }

@@ -159,15 +159,13 @@ pub(crate) fn set_capacity(bytes: u64) {
         if bytes == 0 {
             cold(&index.disk).clear();
             index.disqualified = false;
-            index.files.clear();
-            index.order.clear();
-            index.released_bytes += index.used;
-            index.used = 0;
+            forget_all(&mut index);
         } else {
             index.trim(0, TrimReason::CapacityChange);
             index.evicted.clear();
         }
     });
+    released();
 }
 
 #[cfg(feature = "host-integration")]
@@ -175,11 +173,30 @@ pub(crate) fn clear() {
     STORE.with(|pool| {
         let mut index = locked(pool);
         cold(&index.disk).clear();
-        index.files.clear();
-        index.order.clear();
-        index.released_bytes += index.used;
-        index.used = 0;
+        forget_all(&mut index);
     });
+    released();
+}
+
+/// Every file gone at once: their credit joins the release pass.
+fn forget_all(index: &mut Index) {
+    index.reservations.extend(
+        index
+            .files
+            .values()
+            .flat_map(|file| file.reservations.iter().copied()),
+    );
+    index.files.clear();
+    index.order.clear();
+    index.released_bytes += index.used;
+    index.used = 0;
+}
+
+/// Return the credit of files that died, outside the pool's lock.
+#[cfg(feature = "host-integration")]
+fn released() {
+    let dead = STORE.with(|pool| std::mem::take(&mut locked(pool).reservations));
+    owner::credit_back(dead);
 }
 
 // A conservative per-file and per-range charge for B-tree nodes, keys,
@@ -192,13 +209,16 @@ struct File {
     tick: u64,
     cost: u64,
     blocks: BTreeMap<u64, Box<[u8]>>,
+    /// Reservations that funded this file under the tracked budget (memory
+    /// plan M1), one per inserted range; released when the file is gone.
+    reservations: Vec<u64>,
 }
 
 impl File {
     /// Merge only in the caller's output. Never invent bytes across a hole.
     fn covered(&self, mut cursor: u64, end: u64) -> Option<Vec<u8>> {
         let (&first, _) = self.blocks.range(..=cursor).next_back()?;
-        let mut output = Vec::new();
+        let mut output = Vec::with_capacity(usize::try_from(end.checked_sub(cursor)?).ok()?);
         for (&offset, block) in self.blocks.range(first..end) {
             let from = usize::try_from(cursor.checked_sub(offset)?).ok()?;
             let stop = block.len().min(usize::try_from(end - offset).ok()?);
@@ -236,6 +256,12 @@ fn uncovered<T>(
     gaps
 }
 
+#[derive(Clone, Copy)]
+struct RetentionReservation {
+    id: u64,
+    bytes: u64,
+}
+
 #[derive(Default)]
 pub(crate) struct Index {
     flights: Option<flights::Flights>,
@@ -255,6 +281,8 @@ pub(crate) struct Index {
     used: u64,
     tick: u64,
     files: BTreeMap<Id, File>,
+    /// Credit of files that died outright, for the next release pass.
+    reservations: Vec<u64>,
 }
 
 #[derive(Clone, Copy)]
@@ -270,6 +298,7 @@ impl Index {
             self.used -= file.cost;
             self.released_bytes += file.cost;
             self.order.remove(&(file.tick, *id));
+            self.reservations.extend(file.reservations);
             true
         } else {
             false
@@ -287,10 +316,14 @@ impl Index {
                 match reason {
                     TrimReason::Admission => {
                         self.retired_bytes += file.cost;
+                        // Retired, not gone: its credit stays until the spill.
                         self.evicted.push((id, file));
                     }
                     #[cfg(feature = "host-integration")]
-                    TrimReason::CapacityChange => self.released_bytes += file.cost,
+                    TrimReason::CapacityChange => {
+                        self.released_bytes += file.cost;
+                        self.reservations.extend(file.reservations);
+                    }
                 }
             }
         }
@@ -310,23 +343,69 @@ impl Index {
         Some(data)
     }
 
-    fn insert(&mut self, id: Id, len: u64, tag: &Arc<str>, offset: u64, data: &[u8]) {
+    /// The exact charge a publish would add: the uncovered extents, and a
+    /// new file's own record. None when nothing would be retained.
+    fn plan(&self, id: Id, len: u64, tag: &Arc<str>, offset: u64, data: &[u8]) -> Option<u64> {
+        let cost = OVERHEAD + data.len() as u64;
+        if self.disqualified || data.is_empty() || cost + OVERHEAD > self.capacity {
+            return None;
+        }
+        let end = offset + data.len() as u64;
+        let mut gaps: Vec<std::ops::Range<u64>> = match self.files.get(&id) {
+            Some(file) => {
+                if file.tag != *tag || file.len != len {
+                    return None;
+                }
+                uncovered(&file.blocks, offset, end, |block| block.len())
+            }
+            None => Vec::new(),
+        };
+        if !self.files.contains_key(&id) {
+            gaps.push(offset..end);
+        }
+        if gaps.is_empty() {
+            return None;
+        }
+        let extents: u64 = gaps.iter().map(|r| OVERHEAD + (r.end - r.start)).sum();
+        let file = if self.files.contains_key(&id) {
+            0
+        } else {
+            OVERHEAD
+        };
+        Some(extents + file)
+    }
+
+    /// Retain a range funded by `reservation`. Every final refusal returns
+    /// the reservation with the dead credit; a spill pending in this pool
+    /// carries it to the caller's retry.
+    fn insert(
+        &mut self,
+        id: Id,
+        len: u64,
+        tag: &Arc<str>,
+        offset: u64,
+        data: &[u8],
+        reservation: Option<RetentionReservation>,
+    ) -> Insert {
         let cost = OVERHEAD + data.len() as u64;
         if self.disqualified || data.is_empty() || cost + OVERHEAD > self.capacity {
             if !data.is_empty() {
                 self.rejected_bytes += cost;
             }
-            return;
+            self.give_back(reservation);
+            return Insert::Returned;
         }
         let end = offset + data.len() as u64;
         let mut gaps = Vec::new();
         if let Some(file) = self.files.get(&id) {
             if file.tag != *tag || file.len != len {
-                return;
+                self.give_back(reservation);
+                return Insert::Returned;
             }
             gaps = uncovered(&file.blocks, offset, end, |block| block.len());
             if gaps.is_empty() {
-                return;
+                self.give_back(reservation);
+                return Insert::Returned;
             }
             let extra = gaps.iter().map(|r| OVERHEAD + (r.end - r.start)).sum();
             self.trim(extra, TrimReason::Admission);
@@ -339,9 +418,22 @@ impl Index {
             gaps.push(offset..end);
         }
         // Release retired payload before allocating a replacement. The owner
-        // will retry against the remaining coverage after the spill.
+        // will retry against the remaining coverage after the spill, with
+        // the reservation carried.
         if !self.evicted.is_empty() {
-            return;
+            return Insert::Carried;
+        }
+        if let Some(credit) = reservation {
+            let file_charge = if self.files.contains_key(&id) {
+                0
+            } else {
+                OVERHEAD
+            };
+            let actual = file_charge + gaps.iter().map(|r| OVERHEAD + r.end - r.start).sum::<u64>();
+            if actual > credit.bytes {
+                self.give_back(reservation);
+                return Insert::Returned;
+            }
         }
         self.tick += 1;
         let file = self.files.entry(id).or_insert_with(|| {
@@ -352,6 +444,7 @@ impl Index {
                 tick: self.tick,
                 cost: OVERHEAD,
                 blocks: BTreeMap::new(),
+                reservations: Vec::new(),
             }
         });
         self.order.remove(&(file.tick, id));
@@ -366,7 +459,26 @@ impl Index {
             file.cost += charge;
             self.used += charge;
         }
+        file.reservations
+            .extend(reservation.map(|credit| credit.id));
+        Insert::Retained
     }
+
+    fn give_back(&mut self, reservation: Option<RetentionReservation>) {
+        self.reservations
+            .extend(reservation.map(|credit| credit.id));
+    }
+}
+
+/// What became of a publish's reservation.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Insert {
+    /// The range is retained; the reservation funds its file.
+    Retained,
+    /// Returned with the dead credit: nothing was retained.
+    Returned,
+    /// A spill is pending; the caller retries with the same reservation.
+    Carried,
 }
 
 /// Owned by the handle guard. Separate handles cannot inherit admission.
@@ -717,11 +829,11 @@ impl Lease {
                 if self.private_backend && matches!(error, StorageError::Http(_)) {
                     index.disqualified = true;
                     cold(&self.disk).clear();
-                    index.files.clear();
-                    index.order.clear();
-                    index.released_bytes += index.used;
-                    index.used = 0;
+                    forget_all(&mut index);
                 }
+                let dead = std::mem::take(&mut index.reservations);
+                drop(index);
+                owner::credit_back(dead);
             })
     }
 
@@ -876,13 +988,13 @@ impl Lease {
                 Backend::Instance(client) => {
                     client.publish(self.id, self.len, pin, start, &response.0);
                 }
-                Backend::Local => ReaderCache::from_pool(&self.pool).publish(
+                Backend::Local => owner::credit_back(ReaderCache::from_pool(&self.pool).publish(
                     self.id,
                     self.len,
                     pin,
                     start,
                     &response.0,
-                ),
+                )),
             }
         }
         drop(leader);

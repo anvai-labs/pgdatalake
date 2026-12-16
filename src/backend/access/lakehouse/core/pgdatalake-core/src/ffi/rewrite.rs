@@ -540,6 +540,7 @@ unsafe fn reply(
         Ok(())
     }))
     .unwrap_or_else(|p| Err(invalid(&panic_message(&p))));
+    crate::memory::front::flush_all();
     match outcome {
         Ok(()) => 0,
         Err(e) => {

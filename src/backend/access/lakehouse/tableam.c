@@ -970,7 +970,7 @@ lakehouse_xact_callback(XactEvent event, void *arg)
 														   errbuf, sizeof(errbuf));
 						if (rows == NULL)
 							ereport(ERROR,
-									(errcode(ERRCODE_IO_ERROR),
+									(errcode(lakehouse_rows_error_sqlstate(errbuf, ERRCODE_IO_ERROR)),
 									 errmsg("lakehouse: COW rewrite could not open %s: %s",
 											tf->path, errbuf)));
 						PG_TRY();
@@ -988,7 +988,7 @@ lakehouse_xact_callback(XactEvent event, void *arg)
 									break;
 								if (nst == 2)
 									ereport(ERROR,
-											(errcode(ERRCODE_DATA_EXCEPTION),
+											(errcode(lakehouse_rows_error_sqlstate(nst_err, ERRCODE_DATA_EXCEPTION)),
 											 errmsg("lakehouse: COW rewrite read failed in %s: %s",
 													tf->path,
 													nst_err[0] != '\0' ? nst_err : "unknown error")));
@@ -2947,7 +2947,7 @@ lakehouse_begin_managed_worker_scan(Relation rel, Snapshot snapshot,
 	session = lakehouse_import_session(plan_json, &scan->opts, errbuf, sizeof(errbuf));
 	if (session == NULL)
 		ereport(ERROR,
-				(errcode(ERRCODE_IO_ERROR),
+				(errcode(lakehouse_rows_error_sqlstate(errbuf, ERRCODE_IO_ERROR)),
 				 errmsg("lakehouse: worker could not import the leader's scan plan: %s",
 						errbuf[0] ? errbuf : "unknown error")));
 	scan->session = session;
@@ -3322,7 +3322,7 @@ lakehouse_scan_getnextslot(TableScanDesc bscan, ScanDirection direction,
 			CHECK_FOR_INTERRUPTS();
 			if (scan->rows == NULL)
 				ereport(ERROR,
-						(errcode(ERRCODE_IO_ERROR),
+						(errcode(lakehouse_rows_error_sqlstate(errbuf, ERRCODE_IO_ERROR)),
 						 errmsg("lakehouse: could not open task %llu (%s): %s",
 								(unsigned long long) scan->current_task,
 								file, errbuf)));
@@ -3347,7 +3347,7 @@ lakehouse_scan_getnextslot(TableScanDesc bscan, ScanDirection direction,
 													next_err, sizeof(next_err));
 				if (nst == 2)
 					ereport(ERROR,
-							(errcode(ERRCODE_DATA_EXCEPTION),
+							(errcode(lakehouse_rows_error_sqlstate(next_err, ERRCODE_DATA_EXCEPTION)),
 							 errmsg("lakehouse: row read failed in task %llu: %s",
 									(unsigned long long) scan->current_task,
 									next_err[0] != '\0' ? next_err : "unknown error")));
@@ -3458,7 +3458,7 @@ lakehouse_scan_getnextslot(TableScanDesc bscan, ScanDirection direction,
 
 						if (text == NULL)
 							ereport(ERROR,
-									(errcode(ERRCODE_DATA_EXCEPTION),
+									(errcode(lakehouse_rows_error_sqlstate(cell_err, ERRCODE_DATA_EXCEPTION)),
 									 errmsg("lakehouse: row read failed in task %llu: %s",
 											(unsigned long long) scan->current_task,
 											cell_err[0] != '\0' ? cell_err : "unknown error")));
@@ -4982,6 +4982,7 @@ install_managed_cut(LakehouseTableScanDesc scan, TupleDesc tupdesc)
 	scan->delta_pos = 0;
 
 	/* ---- 6. plan the selected pin exactly (consumes the observation) ---- */
+	lakehouse_memory_configure();
 	errbuf[0] = '\0';
 	cut_hint = lakehouse_rowgroup_pruning ? scan->opts.predicate_json : NULL;
 	if (cut_hint && !v3_anchor && !scan->for_count && n_overlay == 0 &&
@@ -4992,7 +4993,7 @@ install_managed_cut(LakehouseTableScanDesc scan, TupleDesc tupdesc)
 													  &status, errbuf, sizeof(errbuf));
 	if (scan->session == NULL)
 		ereport(ERROR,
-				(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
+				(errcode(lakehouse_rows_error_sqlstate(errbuf, ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE)),
 				 errmsg("managed read could not plan the selected pin"),
 				 errdetail("%s", errbuf[0] != '\0' ? errbuf :
 						   "the selected snapshot failed its schema proof")));
@@ -6393,7 +6394,7 @@ lakehouse_tuple_fetch_row_version(Relation rel, ItemPointer tid,
 										errbuf, sizeof(errbuf));
 	if (rows == NULL)
 		ereport(ERROR,
-				(errcode(ERRCODE_IO_ERROR),
+				(errcode(lakehouse_rows_error_sqlstate(errbuf, ERRCODE_IO_ERROR)),
 				 errmsg("lakehouse: row-version fetch could not open task %llu: %s",
 						(unsigned long long) task_idx,
 						errbuf[0] != '\0' ? errbuf : "unknown error")));
@@ -6411,7 +6412,7 @@ lakehouse_tuple_fetch_row_version(Relation rel, ItemPointer tid,
 				break;
 			if (nst == 2)
 				ereport(ERROR,
-						(errcode(ERRCODE_DATA_EXCEPTION),
+						(errcode(lakehouse_rows_error_sqlstate(nst_err, ERRCODE_DATA_EXCEPTION)),
 						 errmsg("lakehouse: row-version fetch read failed: %s",
 								nst_err[0] != '\0' ? nst_err : "unknown error")));
 		}

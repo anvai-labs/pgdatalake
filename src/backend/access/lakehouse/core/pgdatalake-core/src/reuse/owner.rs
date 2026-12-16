@@ -1,6 +1,9 @@
 //! Host-neutral ownership and policy. Neither a session nor a cache entry
 //! carries authority to serve bytes to the next open.
-use super::{cold, locked, Id, Index, Pool, RangeWaitMeter, Tier, ValidationProbe};
+use super::{
+    cold, locked, Id, Index, Insert, Pool, RangeWaitMeter, RetentionReservation, Tier,
+    ValidationProbe,
+};
 use std::sync::Arc;
 
 /// One budget per host. Clone this handle into independent reader threads.
@@ -9,6 +12,20 @@ use std::sync::Arc;
 pub struct ReaderCache {
     pub(super) pool: Pool,
     pub(super) meter: Option<RangeWaitMeter>,
+    /// A backend-private pool asks the owner for credit before it retains
+    /// (memory plan M1); the owner's own pool is funded through its ledger.
+    budgeted: bool,
+    /// Whether a cold hit promotes itself on read. An owner with a ledger
+    /// promotes through its serve path instead, funded as its own retention.
+    promotes_on_read: bool,
+}
+
+/// Return credit of entries that died to the owner, outside any pool's
+/// lock: the private pool's front-end acknowledges over the socket.
+pub(super) fn credit_back(reservations: impl IntoIterator<Item = u64>) {
+    for reservation in reservations {
+        crate::memory::front::release(reservation);
+    }
 }
 
 impl ReaderCache {
@@ -31,6 +48,8 @@ impl ReaderCache {
         Self {
             pool: Arc::new(std::sync::Mutex::new(index)),
             meter: None,
+            budgeted: false,
+            promotes_on_read: true,
         }
     }
 
@@ -55,6 +74,8 @@ impl ReaderCache {
             Self {
                 pool: self.pool.clone(),
                 meter: Some(meter.clone()),
+                budgeted: self.budgeted,
+                promotes_on_read: self.promotes_on_read,
             },
             meter,
         )
@@ -76,6 +97,8 @@ impl ReaderCache {
         Self {
             pool: Arc::new(std::sync::Mutex::new(index)),
             meter: None,
+            budgeted: false,
+            promotes_on_read: true,
         }
     }
 
@@ -83,6 +106,8 @@ impl ReaderCache {
         Self {
             pool: pool.clone(),
             meter: None,
+            budgeted: true,
+            promotes_on_read: false,
         }
     }
 
@@ -97,8 +122,9 @@ impl ReaderCache {
         result
     }
 
-    // Compatibility for the original owner protocol, which returns only the payload.
-    #[cfg(any(test, feature = "host-integration"))]
+    // The original owner protocol's shape, which returns only the payload;
+    // tests use it. The owner serves both shapes through one charged path.
+    #[cfg(test)]
     pub(super) fn lookup(
         &self,
         id: &Id,
@@ -144,7 +170,12 @@ impl ReaderCache {
         // Release the disk lock before promotion. A partial or corrupt read
         // never enters the resident tier. Existing cold coverage stays valid.
         locked(&self.pool).served_disk += data.len() as u64;
-        self.publish(*id, len, &Arc::from(tag), start, &data);
+        if self.promotes_on_read {
+            self.publish(*id, len, &Arc::from(tag), start, &data);
+        }
+        // Under a ledger, promotion is not the lookup's: the serve path
+        // funds it as the owner's own retention through `publish_funded`,
+        // or serves the verified cold bytes without a resident copy.
         Some((Tier::Disk, data))
     }
 
@@ -186,24 +217,105 @@ impl ReaderCache {
         )
     }
 
-    pub(super) fn publish(&self, id: Id, len: u64, tag: &Arc<str>, offset: u64, data: &[u8]) {
+    /// The exact charge a publish of this range would add to the pool:
+    /// the uncovered extents and a new file's record. None when nothing
+    /// would be retained (covered, mismatched, oversize, disqualified, or
+    /// a spill pending in this pool).
+    pub(super) fn plan(
+        &self,
+        id: Id,
+        len: u64,
+        tag: &Arc<str>,
+        offset: u64,
+        data: &[u8],
+    ) -> Option<u64> {
         if data.is_empty()
             || offset
                 .checked_add(data.len() as u64)
                 .is_none_or(|end| end > len)
         {
-            return;
+            return None;
+        }
+        let index = locked(&self.pool);
+        (index.pending_spill == 0)
+            .then(|| index.plan(id, len, tag, offset, data))
+            .flatten()
+    }
+
+    /// Retain a range, asking the owner for credit for the exact charge
+    /// first when this is a backend-private pool. Returns the credit of
+    /// files that died outright or were spilled, for the caller to
+    /// acknowledge; a retired file's credit stays with it until its spill.
+    pub(super) fn publish(
+        &self,
+        id: Id,
+        len: u64,
+        tag: &Arc<str>,
+        offset: u64,
+        data: &[u8],
+    ) -> Vec<u64> {
+        if !self.budgeted {
+            return self.publish_funded(id, len, tag, offset, data, None);
+        }
+        // Credit before the allocation, asked outside the pool's lock: the
+        // owner's answer is a socket round trip, for exactly what will be
+        // retained.
+        let Some(charge) = self.plan(id, len, tag, offset, data) else {
+            return Vec::new();
+        };
+        let reservation = match crate::memory::front::acquire(charge) {
+            crate::memory::front::Credit::Granted(id) => {
+                Some(RetentionReservation { id, bytes: charge })
+            }
+            // Optional retention is the first thing pressure gives up.
+            crate::memory::front::Credit::Refused => {
+                locked(&self.pool).rejected_bytes += charge;
+                return Vec::new();
+            }
+            crate::memory::front::Credit::Unbudgeted => None,
+        };
+        self.publish_funded(id, len, tag, offset, data, reservation)
+    }
+
+    /// Retain a range funded by a reservation the caller took for the
+    /// pool's exact plan: the owner funds its own pool through its ledger.
+    /// Same returns as `publish`.
+    pub(super) fn publish_funded(
+        &self,
+        id: Id,
+        len: u64,
+        tag: &Arc<str>,
+        offset: u64,
+        data: &[u8],
+        reservation: Option<RetentionReservation>,
+    ) -> Vec<u64> {
+        let mut dead = Vec::new();
+        if data.is_empty()
+            || offset
+                .checked_add(data.len() as u64)
+                .is_none_or(|end| end > len)
+        {
+            dead.extend(reservation.map(|credit| credit.id));
+            return dead;
         }
         let mut index = locked(&self.pool);
         // A slow disk must not leave a retired cache per publisher. Misses
         // racing the spill may still return their authorized provider data.
         if index.pending_spill != 0 {
-            return;
+            drop(index);
+            dead.extend(reservation.map(|credit| credit.id));
+            return dead;
         }
         loop {
-            index.insert(id, len, tag, offset, data);
+            match index.insert(id, len, tag, offset, data, reservation) {
+                Insert::Retained | Insert::Returned => break,
+                // A spill is pending in this pool: the reservation is
+                // carried to the retry, funded once.
+                Insert::Carried => {}
+            }
+            dead.append(&mut index.reservations);
             if index.evicted.is_empty() {
-                return;
+                break;
             }
             let disk = index.disk.clone();
             let retired = std::mem::take(&mut index.evicted);
@@ -211,9 +323,35 @@ impl ReaderCache {
             drop(index);
             for (key, file) in retired {
                 cold(&disk).spill(key, &file);
+                // The spilled file's bytes are gone: its credit goes back.
+                dead.extend(file.reservations);
             }
             index = locked(&self.pool);
             index.pending_spill = 0;
         }
+        dead.append(&mut index.reservations);
+        dead
+    }
+
+    /// Reclaim up to `bytes` of this pool's resident data, oldest first,
+    /// for an allocation the ledger cannot fund or a lower limit. Returns
+    /// the credit of the files dropped, for the caller to acknowledge.
+    #[cfg(feature = "host-integration")]
+    pub(super) fn reclaim(&self, bytes: u64) -> Vec<u64> {
+        let mut index = locked(&self.pool);
+        let mut freed = 0u64;
+        while freed < bytes {
+            let Some(&(_, id)) = index.order.first() else {
+                break;
+            };
+            if let Some(file) = index.files.remove(&id) {
+                index.order.remove(&(file.tick, id));
+                index.used -= file.cost;
+                index.released_bytes += file.cost;
+                freed += file.cost;
+                index.reservations.extend(file.reservations);
+            }
+        }
+        std::mem::take(&mut index.reservations)
     }
 }

@@ -342,6 +342,51 @@ SELECT boot_val, reset_val, source FROM pg_settings WHERE name = 'lakehouse.inst
 
 SET lakehouse.instance_cache_dirs = 'none';
 ERROR:  parameter "lakehouse.instance_cache_dirs" cannot be changed
+-- the tracked memory budget (module 21a, memory plan M1): opt-in and off
+-- by default, and one cluster configuration authority, so never a session
+-- setting. Preloaded, enabling it is a restart and a positive cap and its
+-- reserve are reload targets (the preloaded fixture pins that); without a
+-- preload the three are fixed at load, like the budgets above.
+SELECT current_setting('lakehouse.memory_budget') = 'off'
+   AND (SELECT context FROM pg_settings WHERE name = 'lakehouse.memory_budget') = 'internal'
+   AND pg_size_bytes(current_setting('lakehouse.memory_total')) = 0
+   AND current_setting('lakehouse.memory_execution_reserve') = '0.25'
+   AND (SELECT context FROM pg_settings WHERE name = 'lakehouse.memory_total') = 'internal'
+   AND (SELECT context FROM pg_settings WHERE name = 'lakehouse.memory_execution_reserve') = 'internal'
+   AND (SELECT unit FROM pg_settings WHERE name = 'lakehouse.memory_total') = 'kB'
+   AND (SELECT source FROM pg_settings WHERE name = 'lakehouse.memory_total') = 'default'
+   AND (SELECT min_val::bigint FROM pg_settings WHERE name = 'lakehouse.memory_total') = 0
+   AND (SELECT max_val::bigint FROM pg_settings WHERE name = 'lakehouse.memory_total') = 2147483647
+   AND (SELECT max_val FROM pg_settings WHERE name = 'lakehouse.memory_execution_reserve') = '0.9' AS budget_defaults;
+ budget_defaults 
+-----------------
+ t
+(1 row)
+
+SHOW lakehouse.memory_budget;
+ lakehouse.memory_budget 
+-------------------------
+ off
+(1 row)
+
+SHOW lakehouse.memory_total;
+ lakehouse.memory_total 
+------------------------
+ 0
+(1 row)
+
+SHOW lakehouse.memory_execution_reserve;
+ lakehouse.memory_execution_reserve 
+------------------------------------
+ 0.25
+(1 row)
+
+SET lakehouse.memory_budget = on;
+ERROR:  parameter "lakehouse.memory_budget" cannot be changed
+SET lakehouse.memory_total = '1GB';
+ERROR:  parameter "lakehouse.memory_total" cannot be changed
+SET lakehouse.memory_execution_reserve = 0.5;
+ERROR:  parameter "lakehouse.memory_execution_reserve" cannot be changed
 -- tracked memory of this backend's caches (memory plan M0): one jsonb
 -- document naming every component; the owner reports from its own process
 SELECT array_agg(k ORDER BY k) FROM (SELECT jsonb_object_keys(lakehouse.cache_memory_stats()) k) s;

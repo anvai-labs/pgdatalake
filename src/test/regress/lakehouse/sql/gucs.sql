@@ -144,6 +144,28 @@ SELECT pg_size_bytes(current_setting('lakehouse.instance_cache_memory')) = 53687
 SHOW lakehouse.instance_cache_dirs;
 SELECT boot_val, reset_val, source FROM pg_settings WHERE name = 'lakehouse.instance_cache_dirs';
 SET lakehouse.instance_cache_dirs = 'none';
+-- the tracked memory budget (module 21a, memory plan M1): opt-in and off
+-- by default, and one cluster configuration authority, so never a session
+-- setting. Preloaded, enabling it is a restart and a positive cap and its
+-- reserve are reload targets (the preloaded fixture pins that); without a
+-- preload the three are fixed at load, like the budgets above.
+SELECT current_setting('lakehouse.memory_budget') = 'off'
+   AND (SELECT context FROM pg_settings WHERE name = 'lakehouse.memory_budget') = 'internal'
+   AND pg_size_bytes(current_setting('lakehouse.memory_total')) = 0
+   AND current_setting('lakehouse.memory_execution_reserve') = '0.25'
+   AND (SELECT context FROM pg_settings WHERE name = 'lakehouse.memory_total') = 'internal'
+   AND (SELECT context FROM pg_settings WHERE name = 'lakehouse.memory_execution_reserve') = 'internal'
+   AND (SELECT unit FROM pg_settings WHERE name = 'lakehouse.memory_total') = 'kB'
+   AND (SELECT source FROM pg_settings WHERE name = 'lakehouse.memory_total') = 'default'
+   AND (SELECT min_val::bigint FROM pg_settings WHERE name = 'lakehouse.memory_total') = 0
+   AND (SELECT max_val::bigint FROM pg_settings WHERE name = 'lakehouse.memory_total') = 2147483647
+   AND (SELECT max_val FROM pg_settings WHERE name = 'lakehouse.memory_execution_reserve') = '0.9' AS budget_defaults;
+SHOW lakehouse.memory_budget;
+SHOW lakehouse.memory_total;
+SHOW lakehouse.memory_execution_reserve;
+SET lakehouse.memory_budget = on;
+SET lakehouse.memory_total = '1GB';
+SET lakehouse.memory_execution_reserve = 0.5;
 -- tracked memory of this backend's caches (memory plan M0): one jsonb
 -- document naming every component; the owner reports from its own process
 SELECT array_agg(k ORDER BY k) FROM (SELECT jsonb_object_keys(lakehouse.cache_memory_stats()) k) s;

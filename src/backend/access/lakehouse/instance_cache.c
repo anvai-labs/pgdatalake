@@ -49,6 +49,44 @@
 /* The worker surveys its mounts, the floor and queued unlinks this often. */
 #define MAINTENANCE_MS 1000
 #define WARNING_MAX 1024
+/*
+ * The tracked memory budget (module 21a "Memory budget", M1): opt-in, off
+ * by default. Enabling it is a restart: the owner attaches the table in a
+ * named DSM segment (which outlives an owner) under its generation as the
+ * epoch only when it starts with the budget on. The cap and its reserve
+ * are reload targets the owner applies as live limits; a cap of zero
+ * admits no retention, a live state rather than a regime change.
+ */
+#define MEMORY_SLOTS 1024
+#define RECONCILE_INTERVAL_MS 30000
+static bool memory_budget;
+static int	memory_total_kb;
+static double memory_execution_reserve = 0.25;
+static void *memory_table;
+
+static void
+assign_memory_budget(bool enabled, void *extra)
+{
+	pg_datalake_instance_owner(NULL, enabled, NULL);
+}
+
+static uint64
+memory_total_bytes(void)
+{
+	return memory_total_kb > 0 ? (uint64) memory_total_kb * 1024 : 0;
+}
+
+static uint64
+memory_reserve_bytes(void)
+{
+	return (uint64) (memory_execution_reserve * (double) memory_total_bytes());
+}
+
+/* A new DSM segment is zero: an empty table. */
+static void
+init_memory_table(void *ptr, void *arg)
+{
+}
 
 static bool instance_cache = true;
 static bool range_validation_prefix;
@@ -123,6 +161,36 @@ lakehouse_instance_cache_guc_init(void)
 							   "Empty selects $TMPDIR/lakehouse-cache with an automatic limit; 'none' disables the disk tier; otherwise 'dir[:limit]' entries separated by commas. Reload to apply.",
 							   &instance_cache_dirs, "",
 							   dir_context, 0, check_instance_cache_dirs, NULL, NULL);
+
+	/*
+	 * One cluster configuration authority for the budget: the pair is read
+	 * from the configuration file by the owner, never set per session. The
+	 * enable hook also covers reads before a scan attaches its socket.
+	 */
+	{
+#ifdef __linux__
+		bool		preloaded = process_shared_preload_libraries_in_progress;
+#else
+		bool		preloaded = false;
+#endif
+		GucContext	enable_context = preloaded ? PGC_POSTMASTER : PGC_INTERNAL;
+		GucContext	budget_context = preloaded ? PGC_SIGHUP : PGC_INTERNAL;
+
+		DefineCustomBoolVariable("lakehouse.memory_budget",
+								 "Enable the tracked lakehouse memory budget.",
+								 "The owner keeps its ledger in shared memory; restart to change.",
+								 &memory_budget, false, enable_context, 0, NULL, assign_memory_budget, NULL);
+		DefineCustomIntVariable("lakehouse.memory_total",
+								"Hard cap for tracked lakehouse memory (0 admits no retention).",
+								"A reload target the owner applies as a live limit.",
+								&memory_total_kb, 0, 0, INT_MAX,
+								budget_context, GUC_UNIT_KB, NULL, NULL, NULL);
+		DefineCustomRealVariable("lakehouse.memory_execution_reserve",
+								 "Share of lakehouse.memory_total that retention may never take.",
+								 NULL,
+								 &memory_execution_reserve, 0.25, 0.0, 0.9,
+								 budget_context, 0, NULL, NULL, NULL);
+	}
 	DefineCustomIntVariable("lakehouse.cross_execution_cache",
 							"Private memory budget for validated Parquet ranges.",
 							"Zero purges private entries and bypasses all validated range retention for this backend.",
@@ -262,8 +330,19 @@ lakehouse_instance_cache_main(Datum arg)
 		return;
 	hex[hex_encode(nonce, sizeof(nonce), hex)] = '\0';
 	snprintf(path, sizeof(path), PG_STAT_TMP_DIR "/lh-%s.sock", hex);
+	if (memory_budget)
+	{
+		bool		found;
+
+		memory_table = GetNamedDSMSegment("lakehouse memory admission v1",
+										  pg_datalake_core_memory_table_bytes(MEMORY_SLOTS),
+										  init_memory_table, &found, NULL);
+	}
 	if (!pg_datalake_instance_start(path, instance_memory_kb, instance_cache_dirs,
-									GetSystemIdentifier(), DataDir))
+									GetSystemIdentifier(), DataDir,
+									memory_table, pg_datalake_core_memory_table_bytes(MEMORY_SLOTS),
+									DatumGetUInt32(arg), memory_total_bytes(),
+									memory_reserve_bytes()))
 		return;
 	memcpy(owner_path, path, sizeof(path));
 	fd = pg_datalake_instance_socket();
@@ -287,6 +366,8 @@ lakehouse_instance_cache_main(Datum arg)
 	SpinLockRelease(&cache->mutex);
 	if (publish)
 	{
+		TimestampTz last_reconcile = 0;
+
 		ConditionVariableBroadcast(&cache->changed);
 		for (;;)
 		{
@@ -309,11 +390,30 @@ lakehouse_instance_cache_main(Datum arg)
 				ProcessConfigFile(PGC_SIGHUP);
 				pg_datalake_instance_reconfigure(instance_cache_dirs,
 												 GetSystemIdentifier(), DataDir);
+
+				/*
+				 * The pair from the owner's resolved configuration, as a live
+				 * target: credit already booked stays booked.
+				 */
+				if (memory_budget)
+					pg_datalake_instance_limits(memory_total_bytes(),
+												memory_reserve_bytes());
 			}
 			if (TimestampDifferenceExceeds(last, now, MAINTENANCE_MS))
 			{
 				pg_datalake_instance_maintain();
 				last = now;
+			}
+
+			/*
+			 * The timer only asks the owner to observe booked generations: a
+			 * confirmed exit frees its credit, an unreadable one keeps it.
+			 */
+			if (memory_budget &&
+				TimestampDifferenceExceeds(last_reconcile, now, RECONCILE_INTERVAL_MS))
+			{
+				pg_datalake_instance_reconcile();
+				last_reconcile = now;
 			}
 			log_warnings();
 			arrived = WaitEventSetWait(events, MAINTENANCE_MS, &event, 1, wait_event);
@@ -410,6 +510,24 @@ cache_address(char *path, bool may_launch)
 	ConditionVariableCancelSleep();
 	return path[0] != '\0';
 }
+
+/*
+ * Safe to call from a Rust receipt or demand path. It cannot attach, wait,
+ * launch a worker, or raise a PostgreSQL error.
+ */
+static size_t
+published_memory_address(unsigned char *out, size_t capacity)
+{
+	size_t		len = 0;
+
+	if (cache == NULL || capacity < CACHE_PATH_SIZE)
+		return 0;
+	SpinLockAcquire(&cache->mutex);
+	len = strlen(cache->path);
+	memcpy(out, cache->path, len);
+	SpinLockRelease(&cache->mutex);
+	return len;
+}
 #endif
 
 /*
@@ -446,9 +564,29 @@ attach_client(const LakehouseOptions *opts, const ScanSession *leader)
 			address = path;
 	}
 #endif
+
 	pg_datalake_instance_attach(address, MyDatabaseId, opts->mapping_role,
 								opts->mapping_server, opts->mapping_oid,
 								opts->endpoint, opts->warehouse, opts->namespace, opts->table);
+}
+
+/*
+ * Admission is a cluster policy independent of remote cache eligibility.
+ * The regular backend can start its owner; workers join that owner.
+ */
+void
+lakehouse_memory_configure(void)
+{
+#ifdef __linux__
+	if (memory_budget && IsUnderPostmaster &&
+		(AmRegularBackendProcess() || IsParallelWorker()))
+	{
+		char		path[CACHE_PATH_SIZE];
+
+		pg_datalake_instance_owner(cache_address(path, AmRegularBackendProcess()) ? path : NULL,
+								   true, published_memory_address);
+	}
+#endif
 }
 
 static void
@@ -465,6 +603,7 @@ detach_client(void)
 void
 lakehouse_instance_configure(ScanSession *session, const LakehouseOptions *opts)
 {
+	lakehouse_memory_configure();
 	attach_client(opts, session);
 	pg_datalake_instance_configure(session);
 	detach_client();
@@ -503,6 +642,7 @@ lakehouse_import_session(const char *plan, const LakehouseOptions *opts,
 	ScanSession *session;
 
 	Assert(IsParallelWorker());
+	lakehouse_memory_configure();
 	attach_client(opts, NULL);
 	session = pg_datalake_scan_import_plan(plan, opts->s3_access_key,
 										   opts->s3_secret_key, errbuf, errlen);

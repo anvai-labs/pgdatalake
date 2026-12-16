@@ -9,13 +9,13 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::num::{NonZeroU32, NonZeroU64, NonZeroUsize};
 
 /// A PostgreSQL process identity with its start time in host timestamp units.
-#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct BackendGeneration {
     pub pid: NonZeroU32,
     pub started_at: i64,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub enum Holder {
     Owner,
     Backend(BackendGeneration),
@@ -29,8 +29,22 @@ pub enum Class {
 
 /// A reservation identifier scoped to one ledger. Identifiers survive an
 /// owner change and are never reused within that ledger.
-#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct ReservationId(u64);
+
+impl From<u64> for ReservationId {
+    fn from(value: u64) -> Self {
+        Self(value)
+    }
+}
+
+impl ReservationId {
+    /// The identifier as the table and the wire carry it.
+    #[must_use]
+    pub const fn get(self) -> u64 {
+        self.0
+    }
+}
 
 /// A backend's authenticated reconciliation of one booked reservation.
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
@@ -59,6 +73,18 @@ impl Limits {
     const fn retention(self) -> u64 {
         self.total - self.execution_reserve
     }
+
+    /// The total in bytes.
+    #[must_use]
+    pub const fn total(self) -> u64 {
+        self.total
+    }
+
+    /// The execution reserve in bytes.
+    #[must_use]
+    pub const fn execution_reserve(self) -> u64 {
+        self.execution_reserve
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -68,7 +94,8 @@ pub struct Usage {
 }
 
 impl Usage {
-    const fn total(self) -> u64 {
+    #[must_use]
+    pub const fn total(self) -> u64 {
         self.retention + self.execution
     }
 
@@ -96,6 +123,9 @@ pub enum AdmissionError {
     LedgerFull,
     IdentifierExhausted,
     WrongHolder,
+    /// A book to restore does not describe a state this ledger could have
+    /// reached: the table is unreadable and nothing may be admitted on it.
+    Inconsistent,
 }
 
 struct Reservation {
@@ -133,9 +163,67 @@ impl AdmissionLedger {
         }
     }
 
+    /// Rebuild a ledger from the reservations an authoritative table
+    /// committed, continuing the identifier sequence at `next_id`. Restored
+    /// reservations are already charged in the supplied epoch.
+    ///
+    /// # Errors
+    /// Fails when the book could not have been reached: an identifier at or
+    /// past `next_id`, a duplicate identifier, more records than slots, or
+    /// retention holding no record free for execution.
+    pub fn restore(
+        epoch: u64,
+        limits: Limits,
+        slots: NonZeroUsize,
+        next_id: u64,
+        reservations: impl IntoIterator<Item = (ReservationId, Holder, Class, NonZeroU64)>,
+    ) -> Result<Self, AdmissionError> {
+        let mut ledger = Self::new(epoch, limits, slots);
+        let mut total = 0u64;
+        for (id, holder, class, bytes) in reservations {
+            if id.get() >= next_id
+                || ledger.reservations.contains_key(&id)
+                || ledger.reservations.len() == slots.get()
+            {
+                return Err(AdmissionError::Inconsistent);
+            }
+            ledger.reservations.insert(
+                id,
+                Reservation {
+                    holder,
+                    class,
+                    bytes: bytes.get(),
+                },
+            );
+            ledger.retention_slots += usize::from(class == Class::Retention);
+            total = total
+                .checked_add(bytes.get())
+                .ok_or(AdmissionError::Inconsistent)?;
+            *ledger.funded.class_mut(class) += bytes.get();
+        }
+        if ledger.retention_slots == slots.get() {
+            return Err(AdmissionError::Inconsistent);
+        }
+        ledger.next_id = next_id;
+        Ok(ledger)
+    }
+
     #[must_use]
     pub const fn usage(&self) -> Usage {
         self.funded
+    }
+
+    /// The records booked now, the unit the table's slot limit bounds.
+    #[must_use]
+    pub fn records(&self) -> usize {
+        self.reservations.len()
+    }
+
+    /// Whether grants are frozen pending reconciliation with each booked
+    /// backend.
+    #[must_use]
+    pub const fn recovering(&self) -> bool {
+        self.recovering
     }
 
     #[must_use]

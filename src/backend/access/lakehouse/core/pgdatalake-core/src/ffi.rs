@@ -460,6 +460,7 @@ pub unsafe extern "C" fn pg_datalake_scan_import_plan(
         let read = PreparedReadPlan::from_worker_export(export, key(), secret())?;
         Ok(ScanSession::from_read_plan(read))
     }));
+    crate::memory::front::flush_all();
     match result.unwrap_or_else(|panic| Err(plan_panic_msg(panic.as_ref()))) {
         Ok(session) => Box::into_raw(Box::new(session)),
         Err(e) => {
@@ -772,6 +773,7 @@ unsafe fn return_read_handle<T>(
     err_buf: *mut c_char,
     err_len: usize,
 ) -> *mut T {
+    crate::memory::front::flush_all();
     match result {
         Ok(s) => {
             if !status_out.is_null() {
@@ -798,6 +800,7 @@ unsafe fn return_read_handle<T>(
 pub unsafe extern "C" fn pg_datalake_scan_free(session: *mut ScanSession) {
     if !session.is_null() {
         drop(unsafe { Box::from_raw(session) });
+        crate::memory::front::flush_all();
     }
 }
 
@@ -2258,6 +2261,7 @@ pub unsafe extern "C" fn pg_datalake_rows_row_groups_total(rows: *const RowsHand
 pub unsafe extern "C" fn pg_datalake_rows_close(rows: *mut RowsHandle) {
     if !rows.is_null() {
         drop(Box::from_raw(rows));
+        crate::memory::front::flush_all();
     }
 }
 
@@ -3375,10 +3379,20 @@ pub unsafe extern "C" fn pg_datalake_instance_start(
     dirs: *const c_char,
     system_id: u64,
     data_dir: *const c_char,
+    table: *mut u8,
+    table_len: usize,
+    epoch: u64,
+    total_bytes: u64,
+    reserve_bytes: u64,
 ) -> bool {
     #[cfg(target_os = "linux")]
     {
-        if path.is_null() || dirs.is_null() || data_dir.is_null() || memory_kb <= 0 {
+        if path.is_null()
+            || dirs.is_null()
+            || data_dir.is_null()
+            || memory_kb < 0
+            || (memory_kb == 0 && table.is_null())
+        {
             return false;
         }
         let (name, dirs, data_dir) = unsafe {
@@ -3388,12 +3402,37 @@ pub unsafe extern "C" fn pg_datalake_instance_start(
                 borrow_string(data_dir),
             )
         };
+        // The tracked budget's table lives in a named DSM segment, which
+        // outlives this owner; the FFI boundary is where its bytes become a
+        // slice (memory plan M1).
+        // The table's presence is the host's word that the budget is on: a
+        // cap of zero is a live state (nothing is admitted), not its absence.
+        let limits = crate::memory::admission::Limits::new(total_bytes, reserve_bytes);
+        if !table.is_null() && (table_len == 0 || limits.is_none()) {
+            return false;
+        }
+        let budget = (!table.is_null()).then_some((table, table_len));
         std::panic::catch_unwind(|| {
             let Ok(config) = instance_directories(&dirs, system_id, &data_dir) else {
                 return false;
             };
-            crate::reuse::ranges::instance::local::start(&name, memory_kb as u64 * 1024, &config)
-                .is_ok()
+            match budget.map(|(table, len)| unsafe { std::slice::from_raw_parts_mut(table, len) }) {
+                Some(table) => crate::reuse::ranges::instance::local::start_with_table(
+                    &name,
+                    memory_kb as u64 * 1024,
+                    &config,
+                    Some(table),
+                    epoch,
+                    limits,
+                )
+                .is_ok(),
+                _ => crate::reuse::ranges::instance::local::start(
+                    &name,
+                    memory_kb as u64 * 1024,
+                    &config,
+                )
+                .is_ok(),
+            }
         })
         .unwrap_or(false)
     }
@@ -3464,8 +3503,104 @@ pub unsafe extern "C" fn pg_datalake_instance_reconfigure(
     }
 }
 
-/// Once a second: mounts that left or returned, the free-space floor, and
-/// the unlinks a removed mount queued.
+/// Publish an aligned DSM marker. The host is the only process that has
+/// a mutable view of the segment when this runs.
+pub(crate) fn store_memory_marker(word: &mut [u8; 8], value: u64) {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    // SAFETY: every bit pattern in the initialized bytes is a valid u64.
+    let (_, aligned, _) = unsafe { word.align_to_mut::<u64>() };
+    let [word] = aligned else {
+        panic!("the DSM marker is not aligned");
+    };
+    let address = std::ptr::from_mut(word);
+    assert!((address as usize).is_multiple_of(std::mem::align_of::<AtomicU64>()));
+    // SAFETY: a live, aligned eight-byte word with exclusive access.
+    unsafe { AtomicU64::from_ptr(address) }.store(value.to_le(), Ordering::SeqCst);
+}
+
+/// The bytes of the tracked budget's table for `slots` records (memory plan
+/// M1). Zero when the size is not representable.
+#[no_mangle]
+pub extern "C" fn pg_datalake_core_memory_table_bytes(slots: u32) -> usize {
+    crate::memory::host::table_bytes(slots as usize).unwrap_or(0)
+}
+
+/// Host callback that copies the current owner address, without waiting or
+/// raising a PostgreSQL error. Zero means that no owner is published.
+#[cfg(target_os = "linux")]
+type PublishedMemoryAddress = extern "C" fn(*mut u8, usize) -> usize;
+
+#[cfg(target_os = "linux")]
+thread_local! {
+    static PUBLISHED_MEMORY_ADDRESS: std::cell::Cell<Option<PublishedMemoryAddress>> =
+        const { std::cell::Cell::new(None) };
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn published_memory_address() -> Option<String> {
+    let read = PUBLISHED_MEMORY_ADDRESS.get()?;
+    let mut path = [0; 128];
+    let len = read(path.as_mut_ptr(), path.len());
+    if len == 0 {
+        return None;
+    }
+    std::str::from_utf8(path.get(..len)?)
+        .ok()
+        .map(str::to_owned)
+}
+
+/// Record the owner address and how to refresh it if that socket disappears.
+///
+/// # Safety
+/// `path` must be NULL or a valid NUL-terminated C string. The optional
+/// callback can write at most the provided capacity, returns the byte length,
+/// and must never raise a PostgreSQL error.
+#[no_mangle]
+pub unsafe extern "C" fn pg_datalake_instance_owner(
+    path: *const c_char,
+    enabled: bool,
+    refresh: Option<extern "C" fn(*mut u8, usize) -> usize>,
+) {
+    #[cfg(target_os = "linux")]
+    {
+        let path = (!path.is_null()).then(|| unsafe { borrow_string(path) });
+        std::panic::catch_unwind(|| {
+            #[cfg(feature = "host-integration")]
+            crate::memory::front::set_enabled(enabled);
+            PUBLISHED_MEMORY_ADDRESS.set(refresh);
+            let _ = enabled;
+            crate::reuse::ranges::instance::set_owner(path.as_deref());
+            if enabled && path.is_some() {
+                crate::memory::front::flush_all();
+            }
+        })
+        .unwrap_or_else(|_| crate::reuse::ranges::instance::set_owner(None));
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = (path, enabled, refresh);
+}
+
+/// Apply the tracked budget's limits as a live target: existing credit
+/// stays booked, a lower limit shows as debt until it drains. A no-op
+/// without a budget, or when the pair is not a limit.
+#[no_mangle]
+pub extern "C" fn pg_datalake_instance_limits(total_bytes: u64, reserve_bytes: u64) {
+    #[cfg(target_os = "linux")]
+    if let Some(limits) = crate::memory::admission::Limits::new(total_bytes, reserve_bytes) {
+        crate::reuse::ranges::instance::local::set_limits(limits);
+    }
+}
+
+/// Observe every booked generation once: a confirmed exit frees its credit,
+/// an unreadable one keeps it. The owner's timer asks for this pass; it
+/// never reclaims by itself.
+#[no_mangle]
+pub extern "C" fn pg_datalake_instance_reconcile() {
+    #[cfg(target_os = "linux")]
+    crate::reuse::ranges::instance::local::reconcile();
+}
+
+/// Once a second: refresh mount availability and drain pending unlinks.
 #[no_mangle]
 pub extern "C" fn pg_datalake_instance_maintain() {
     #[cfg(target_os = "linux")]
@@ -3828,13 +3963,17 @@ pub extern "C" fn pg_datalake_core_read_scope_set_running(statement: u64, runnin
 }
 
 /// Leave the scope of `statement`, and no other: each ends with its own
-/// statement.
+/// statement. True when a release still needs an owner after the flush.
 ///
 /// # Safety
 /// No pointers; always safe.
 #[no_mangle]
-pub extern "C" fn pg_datalake_core_read_scope_leave(statement: u64) {
-    crate::reuse::scope::leave(statement);
+pub extern "C" fn pg_datalake_core_read_scope_leave(statement: u64) -> bool {
+    if statement != 0 {
+        crate::reuse::scope::leave(statement);
+    }
+    crate::memory::front::flush_all();
+    crate::memory::front::has_pending_releases()
 }
 
 /// Leave every scope: the host's transaction aborted.
@@ -3844,6 +3983,7 @@ pub extern "C" fn pg_datalake_core_read_scope_leave(statement: u64) {
 #[no_mangle]
 pub extern "C" fn pg_datalake_core_read_scope_clear() {
     crate::reuse::scope::clear();
+    crate::memory::front::flush_all();
 }
 
 /// Metadata reuse policy codes (spec 23 §6). `root`, which would serve the
@@ -3886,6 +4026,7 @@ pub extern "C" fn pg_datalake_core_reuse_metadata_set_mode(code: i32) {
 #[no_mangle]
 pub extern "C" fn pg_datalake_core_reuse_max_bytes_set(bytes: i32) {
     crate::reuse::store::global().set_max_bytes(u64::try_from(bytes).unwrap_or(0));
+    crate::memory::front::flush_all();
 }
 
 /// Toggle phase timing on this backend thread.

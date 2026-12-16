@@ -419,6 +419,7 @@ pg_lakehouse_scan_files(PG_FUNCTION_ARGS)
 		s3_access_key = text_to_cstring(PG_GETARG_TEXT_PP(6));
 		s3_secret_key = text_to_cstring(PG_GETARG_TEXT_PP(7));
 
+		lakehouse_memory_configure();
 		errbuf[0] = '\0';
 		session = pg_datalake_scan_new(endpoint,
 									   warehouse,
@@ -434,7 +435,7 @@ pg_lakehouse_scan_files(PG_FUNCTION_ARGS)
 									   sizeof(errbuf));
 		if (session == NULL)
 			ereport(ERROR,
-					(errcode(ERRCODE_CONNECTION_EXCEPTION),
+					(errcode(lakehouse_rows_error_sqlstate(errbuf, ERRCODE_CONNECTION_EXCEPTION)),
 					 errmsg("lakehouse: could not plan scan: %s", errbuf)));
 
 		funcctx->user_fctx = session;

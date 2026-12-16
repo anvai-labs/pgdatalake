@@ -677,7 +677,7 @@ pg_lakehouse_refresh_distinct(PG_FUNCTION_ARGS)
 												errbuf, sizeof(errbuf));
 			CHECK_FOR_INTERRUPTS();
 			if (rows == NULL)
-				ereport(ERROR, (errcode(ERRCODE_DATA_EXCEPTION),
+				ereport(ERROR, (errcode(lakehouse_rows_error_sqlstate(errbuf, ERRCODE_DATA_EXCEPTION)),
 								errmsg("lakehouse distinct file open failed: %s", errbuf)));
 			for (;;)
 			{
@@ -690,7 +690,7 @@ pg_lakehouse_refresh_distinct(PG_FUNCTION_ARGS)
 				if (status == 1)
 					break;
 				if (status != 0 || batch.live_count > PG_INT64_MAX - live)
-					ereport(ERROR, (errcode(ERRCODE_DATA_EXCEPTION),
+					ereport(ERROR, (errcode(lakehouse_rows_error_sqlstate(errbuf, ERRCODE_DATA_EXCEPTION)),
 									errmsg("lakehouse distinct batch read failed: %s", errbuf)));
 				live += batch.live_count;
 				distinct_batch(columns, ncols, &batch);

@@ -22,6 +22,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use crate::cache::BlockCache;
 use crate::catalog::metadata::IcebergType;
+use crate::memory::read::{BufferPermit, ReadBudget};
 use crate::read_parallel::{read_footer, FooterFetch};
 use crate::read_profile::{self, ParquetRangePath};
 use crate::storage::{StorageError, StorageIo};
@@ -158,6 +159,7 @@ struct RangedReader {
     key: String,
     len: u64,
     ahead: Arc<ReadAhead>,
+    read_budget: Option<Arc<ReadBudget>>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -461,6 +463,7 @@ impl RangedReader {
             key: key.to_owned(),
             len,
             ahead: Arc::default(),
+            read_budget: None,
         }
     }
 
@@ -513,6 +516,26 @@ impl RangedReader {
         };
         read_profile::add_parquet_range(path, len);
         Ok(bytes)
+    }
+
+    fn fetch_funded(
+        &self,
+        budget: &Arc<ReadBudget>,
+        range: Range<u64>,
+        path: ParquetRangePath,
+    ) -> Result<Bytes, StorageError> {
+        if let Some(interrupt) = self.io.read_interrupt() {
+            interrupt.check()?;
+        }
+        // A tiered socket reply carries a trailing tier byte. It is
+        // removed before handoff, but its capacity remains live.
+        let permit = budget
+            .claim((range.end - range.start).saturating_add(1))
+            .inspect_err(|error| {
+                let _ = self.ahead.storage_failure.set(error.clone());
+            })?;
+        let data = self.fetch(range, path)?;
+        Ok(permit.into_bytes(data))
     }
 
     fn fetch_small_ranges(&self, ranges: &[Range<u64>]) -> Result<Vec<Bytes>, StorageError> {
@@ -1275,6 +1298,11 @@ impl ChunkReader for RangedReader {
             .checked_add(length as u64)
             .filter(|end| *end <= self.len)
             .ok_or_else(|| ParquetError::EOF("Parquet object range is outside the file".into()))?;
+        if let Some(budget) = &self.read_budget {
+            return self
+                .fetch_funded(budget, start..end, ParquetRangePath::Exact)
+                .map_err(|error| ParquetError::External(Box::new(error)));
+        }
         if let Some(bytes) = self
             .read_touching_pair(start..end)
             .map_err(|error| ParquetError::External(Box::new(error)))?
@@ -1445,7 +1473,20 @@ impl StdRead for RangedSeqRead {
             return Ok(0);
         }
         if self.buffer.is_empty() {
-            self.buffer = if let Some(end) = self.readahead_end.filter(|end| self.pos < *end) {
+            self.buffer = if let Some(budget) = &self.reader.read_budget {
+                let end = self
+                    .readahead_end
+                    .filter(|&end| self.pos < end)
+                    .unwrap_or(self.reader.len);
+                let size = PARQUET_READ_AHEAD.min(end - self.pos);
+                self.reader
+                    .fetch_funded(
+                        budget,
+                        self.pos..self.pos + size,
+                        ParquetRangePath::SequentialExact,
+                    )
+                    .map_err(io::Error::other)?
+            } else if let Some(end) = self.readahead_end.filter(|end| self.pos < *end) {
                 let window_end = self.pos + PARQUET_READ_AHEAD.min(end - self.pos);
                 let demand = self.pos..window_end;
                 if let Some(bytes) = self
@@ -2702,7 +2743,8 @@ impl ParquetRows {
         projection: &[&str],
         binding: ScopedFields<'_>,
     ) -> Result<Self, StorageError> {
-        let ranged = RangedReader::new(io, crate::cache::global(), key, file_len);
+        let mut ranged = RangedReader::new(io, crate::cache::global(), key, file_len);
+        ranged.read_budget = ReadBudget::start(io.read_interrupt())?;
         let options = ArrowReaderOptions::new().with_skip_arrow_metadata(true);
         let builder = ranged.finish_read(
             ParquetRecordBatchReaderBuilder::try_new_with_options(ranged.clone(), options),
@@ -2843,9 +2885,15 @@ impl ParquetRows {
         // GETs); column chunks are fetched per projected column when the
         // reader materializes — the whole-file get_bytes this used to do
         // fetched every column of every row group regardless.
-        let Some(file_len) = io.declared_len() else {
-            let file_len = io.stat_len(key)?;
-            let ranged = RangedReader::new(io, cache, key, file_len);
+        let read_budget = ReadBudget::start(io.read_interrupt())?;
+        let declared = io.declared_len();
+        if read_budget.is_some() || declared.is_none() {
+            let file_len = match declared {
+                Some(len) => len,
+                None => io.stat_len(key)?,
+            };
+            let mut ranged = RangedReader::new(io, cache, key, file_len);
+            ranged.read_budget = read_budget;
             // An embedded Arrow schema is a hint, so read scoped types from the
             // physical Parquet schema instead of accepting reinterpretations.
             let options = ArrowReaderOptions::new().with_skip_arrow_metadata(binding.is_some());
@@ -2856,7 +2904,8 @@ impl ParquetRows {
             return Self::open_projected(
                 ranged, builder, projection, deletes, predicate, binding, columns, guarded,
             );
-        };
+        }
+        let file_len = declared.expect("the declared-length path requires a length");
         // The manifest declares the length (spec 23 §5): no HEAD. The footer
         // ranges take the cache the builder's own reads would have, so a
         // statement that opens the file again is served what it already read.
@@ -3026,29 +3075,31 @@ impl ParquetRows {
             || (Vec::new(), Vec::new()),
             |&end| projected_chunks_with_groups(builder.metadata(), &proj_mask, end),
         );
-        let mut budget = if io.read_window_growth == ReadWindowGrowth::Off || chunks.is_empty() {
-            None
-        } else {
-            let leaf_count = (0..builder.parquet_schema().num_columns())
-                .filter(|&index| proj_mask.leaf_included(index))
-                .take(PARQUET_MAX_BUDGETED_SLOTS + 1)
-                .count();
-            WindowBudget::for_projection(io.read_window_growth, leaf_count).map(|mut budget| {
-                // In an unfiltered (or pruning-only) single row group, each
-                // selected chunk is consumed in order. Once continuation is
-                // observed (batch 1+ of file 1, or at open on a later file),
-                // fill an existing slot in one request instead of repeating
-                // 8 KiB header and 64 KiB growth-probe GETs — for both narrow
-                // (1..=4 leaves) and wide (5..=64 leaves) projections.
-                budget.fill_on_continued_miss = budget.slots >= 1
-                    && builder.metadata().num_row_groups() == 1
-                    && predicate.is_none_or(crate::scan::ScanPredicate::is_pruning_only)
-                    && deletes.positions.is_empty()
-                    && deletes.equality.is_empty()
-                    && deletes.deletion_vector.is_none();
-                budget
-            })
-        };
+        let budgeted = ranged.read_budget.is_some();
+        let mut budget =
+            if budgeted || io.read_window_growth == ReadWindowGrowth::Off || chunks.is_empty() {
+                None
+            } else {
+                let leaf_count = (0..builder.parquet_schema().num_columns())
+                    .filter(|&index| proj_mask.leaf_included(index))
+                    .take(PARQUET_MAX_BUDGETED_SLOTS + 1)
+                    .count();
+                WindowBudget::for_projection(io.read_window_growth, leaf_count).map(|mut budget| {
+                    // In an unfiltered (or pruning-only) single row group, each
+                    // selected chunk is consumed in order. Once continuation is
+                    // observed (batch 1+ of file 1, or at open on a later file),
+                    // fill an existing slot in one request instead of repeating
+                    // 8 KiB header and 64 KiB growth-probe GETs — for both narrow
+                    // (1..=4 leaves) and wide (5..=64 leaves) projections.
+                    budget.fill_on_continued_miss = budget.slots >= 1
+                        && builder.metadata().num_row_groups() == 1
+                        && predicate.is_none_or(crate::scan::ScanPredicate::is_pruning_only)
+                        && deletes.positions.is_empty()
+                        && deletes.equality.is_empty()
+                        && deletes.deletion_vector.is_none();
+                    budget
+                })
+            };
         let eligible = budget.is_some_and(|budget| budget.fill_on_continued_miss);
         let promote_at_open = io
             .read_window_growth
@@ -3098,9 +3149,10 @@ impl ParquetRows {
         if let Some(budget) = budget.filter(|_| promote_at_open) {
             let _ = ranged.ahead.growth.set(budget);
         }
-        let coalescing_projection =
-            (io.read_coalescing || io.parallel_small_ranges).then(|| proj_mask.clone());
-        let continued = if io.group_read_policy.enabled(io.read_coalescing)
+        let coalescing_projection = (!budgeted && (io.read_coalescing || io.parallel_small_ranges))
+            .then(|| proj_mask.clone());
+        let continued = if !budgeted
+            && io.group_read_policy.enabled(io.read_coalescing)
             && predicate.is_none()
             && deletes.positions.is_empty()
             && deletes.equality.is_empty()
@@ -3183,7 +3235,9 @@ impl ParquetRows {
                         _ => keep.push(rg_idx),
                     }
                 }
-                membership::prune(&ranged, md, &arrow_schema, &names, pred, &mut keep)?;
+                if !budgeted {
+                    membership::prune(&ranged, md, &arrow_schema, &names, pred, &mut keep)?;
+                }
                 single_selected_group = match keep.as_slice() {
                     [index] => Some(*index),
                     _ => None,
@@ -3365,15 +3419,26 @@ impl ParquetRows {
         key: &str,
         binding: Option<ScopedFields<'_>>,
     ) -> Result<Self, StorageError> {
-        let raw = io.get_bytes(key)?;
+        let raw = if crate::memory::front::enabled() {
+            if let Some(interrupt) = io.read_interrupt() {
+                interrupt.check()?;
+            }
+            let len = match io.declared_len() {
+                Some(len) => len,
+                None => io.stat_len(key)?,
+            };
+            let permit = BufferPermit::exact(len)?;
+            permit.into_bytes(io.get_parquet_bytes_exact(key, len)?)
+        } else {
+            Bytes::from(io.get_bytes(key)?)
+        };
         let cancellation = io.native_cancellation();
         if let Some(token) = cancellation {
             token.check()?;
         }
         let options = ArrowReaderOptions::new().with_skip_arrow_metadata(binding.is_some());
-        let builder =
-            ParquetRecordBatchReaderBuilder::try_new_with_options(Bytes::from(raw), options)
-                .map_err(|e| StorageError::Decode(format!("parquet open: {e}")))?;
+        let builder = ParquetRecordBatchReaderBuilder::try_new_with_options(raw, options)
+            .map_err(|e| StorageError::Decode(format!("parquet open: {e}")))?;
         let logical_names =
             logical_parquet_names(builder.parquet_schema(), builder.schema(), binding)?;
         let mut columns = Vec::with_capacity(logical_names.len());
