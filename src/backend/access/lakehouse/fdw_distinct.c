@@ -299,19 +299,27 @@ enum
 
 static bool
 group_signature(Relation rel, Form_pg_attribute key, Form_pg_attribute value,
-				float4 *numbers)
+				const char *uuid, float4 *numbers)
 {
 	ForeignTable *table = GetForeignTable(RelationGetRelid(rel));
-	ForeignServer *server = GetForeignServer(table->serverid);
-	const char *uuid = NULL;
 	const char *pin = NULL;
 	const char *name = NULL;
 	StringInfoData buf;
 	uint64		hash;
 
-	foreach_node(DefElem, def, server->options)
-		if (strcmp(def->defname, "expected_table_uuid") == 0)
-		uuid = defGetString(def);
+	/*
+	 * ALTER SERVER can commit while a refresh waits for a file. Publication
+	 * supplies the UUID used to open the scan. Only a planner lookup uses the
+	 * current server. The relation lock protects table options.
+	 */
+	if (uuid == NULL)
+	{
+		ForeignServer *server = GetForeignServer(table->serverid);
+
+		foreach_node(DefElem, def, server->options)
+			if (strcmp(def->defname, "expected_table_uuid") == 0)
+			uuid = defGetString(def);
+	}
 	foreach_node(DefElem, def, table->options)
 	{
 		if (strcmp(def->defname, "snapshot_id") == 0)
@@ -357,7 +365,7 @@ group_numbers(HeapTuple tup, int slot)
 }
 
 static void
-group_publish(Relation rel, DistinctColumn *columns)
+group_publish(Relation rel, DistinctColumn *columns, const char *uuid)
 {
 	HeapTuple	tup = SearchSysCache3(STATRELATTINH, ObjectIdGetDatum(RelationGetRelid(rel)),
 									  Int16GetDatum(columns->attr->attnum), BoolGetDatum(false));
@@ -388,7 +396,7 @@ group_publish(Relation rel, DistinctColumn *columns)
 		if (kind == 0)
 			slot = i;
 	}
-	if (slot < 0 || !group_signature(rel, columns->attr, columns[1].attr, numbers))
+	if (slot < 0 || !group_signature(rel, columns->attr, columns[1].attr, uuid, numbers))
 	{
 		ReleaseSysCache(tup);
 		ereport(NOTICE, (errmsg("no available slot for lakehouse group statistics")));
@@ -467,15 +475,16 @@ lakehouse_group_rows(RangeTblEntry *rte, Var *key, Var *value, double *rows)
 		nd = n[G_ND];
 		sample = n[G_SAMPLE];
 		pass = n[G_PASS];
-		if (!(sample > 0 && sample <= DISTINCT_K && pass >= 0 && pass <= sample &&
-			  nd >= sample && isfinite(nd)))
+		/* An empty key domain is exact despite stadistinct's zero sentinel. */
+		if (!(sample >= 0 && sample <= DISTINCT_K && pass >= 0 && pass <= sample &&
+			  isfinite(nd) && (nd == sample || (sample == DISTINCT_K && nd > sample))))
 			break;
 		rel = relation_open(rte->relid, NoLock);
 		matched = !rel->rd_rel->relrowsecurity &&
 			group_column_enabled(rel, key->varattno) &&
 			group_column_enabled(rel, value->varattno) &&
 			group_signature(rel, TupleDescAttr(RelationGetDescr(rel), key->varattno - 1),
-							TupleDescAttr(RelationGetDescr(rel), value->varattno - 1), sig) &&
+							TupleDescAttr(RelationGetDescr(rel), value->varattno - 1), NULL, sig) &&
 			memcmp(n + G_SIG, sig + G_SIG, 4 * sizeof(float4)) == 0;
 		relation_close(rel, NoLock);
 		if (matched)
@@ -500,7 +509,7 @@ lakehouse_group_rows(RangeTblEntry *rte, Var *key, Var *value, double *rows)
  */
 static void
 distinct_publish(Relation rel, DistinctColumn *columns, int ncols,
-				 int64 snapshot, int64 files, int64 live, ReturnSetInfo *rsinfo)
+				 const char *uuid, int64 snapshot, int64 files, int64 live, ReturnSetInfo *rsinfo)
 {
 	Oid			nsp = RelationGetNamespace(rel);
 	Oid			types[] = {TEXTOID, TEXTOID, TEXTOID, FLOAT4OID};
@@ -544,7 +553,7 @@ distinct_publish(Relation rel, DistinctColumn *columns, int ncols,
 	}
 	SPI_finish();
 	if (columns->paired)
-		group_publish(rel, columns);
+		group_publish(rel, columns, uuid);
 	CacheInvalidateRelcache(rel);
 }
 
@@ -650,7 +659,7 @@ pg_lakehouse_refresh_distinct(PG_FUNCTION_ARGS)
 	}
 	PG_END_TRY();
 
-	distinct_publish(rel, columns, ncols, snapshot, files, live,
+	distinct_publish(rel, columns, ncols, opts.read_binding.expected_table_uuid, snapshot, files, live,
 					 (ReturnSetInfo *) fcinfo->resultinfo);
 	relation_close(rel, NoLock);
 	PG_RETURN_NULL();

@@ -743,7 +743,7 @@ has been tracked since its first occurrence. Repeated rows and repeated
 files containing the same key give it no extra votes.
 
 Let S count retained keys, P count successes and D be the refreshed key
-distinct estimate. Use P for an exact domain. For a truncated domain
+distinct estimate. Use P for an exact domain, including D = S = P = 0. For a truncated domain
 use D × (P + 0.5) / (S + 1), adding a half observation per outcome to
 avoid inferring certainty from a sample. This assumes representative
 hash ranks. Adversarial keys and rare events can give poor estimates.
@@ -755,14 +755,18 @@ After the imports, transactionally update a free slot or the previous
 lakehouse slot on the key in `pg_statistic`. Private kind 21873 uses
 `stanumbers` with a format marker, four 16-bit limbs of a 64-bit binding
 hash, D, S and P. Preserve ordinary slots and decline a conflicting format.
+Use the UUID supplied to the scan even if ALTER SERVER runs concurrently.
 Match server OID, expected UUID, table name, snapshot option and both
 column numbers, types and names. A fingerprint is advisory and can collide.
 Check current key D, statistics eligibility, absence of manual overrides,
-direct invoker access and table SELECT. These statistics cannot grant
+direct invoker access and table SELECT. Mark plans as role dependent
+before the privilege check so a cached plan follows SET ROLE in either
+direction. These statistics cannot grant
 access, prove a result or authorize a rewrite.
 
 At the FDW grouping callback, recognize a single pinned foreign input,
-one bare grouping key, its sole restriction `k IS NOT NULL` and a single
+one bare grouping key, its sole restriction `k IS NOT NULL` (or no
+restriction when core establishes the key is NOT NULL) and a single
 `HAVING count(DISTINCT v) > 1` or `>= 2` with a built-in integer or
 bigint comparison. Require a direct value column without FILTER or
 aggregate ordering. The matcher covers direct SQL and entry 4 output.

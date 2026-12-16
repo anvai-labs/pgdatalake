@@ -302,8 +302,9 @@ to scope a trial.
   after ANALYZE, restore or attachment changes. Turning the switch off
   ignores the stored pair for new plans. It does not erase it.
 - The planner needs table SELECT and a matching pin, UUID and columns.
-  It recognizes a single direct group with the explicit non-NULL key
-  test and a built-in distinct count above one (or at least two).
+  It recognizes a single direct group with a non-NULL key and a
+  built-in distinct count above one (or at least two). The key needs
+  an explicit IS NOT NULL test or a NOT NULL declaration.
   Extra filters, joins and other aggregates as the predicate retain
   ordinary estimates. The SQL still computes the actual distinct count.
 - Rare qualifying keys can be absent from the sample. Zero matches in

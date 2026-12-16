@@ -17,6 +17,7 @@ class HeldCatalog(dict):
     def __init__(self, objects):
         super().__init__(objects)
         self.pending = Event()
+        self.cancelled = True
         self.release = Event()
         self.release.set()
 
@@ -24,7 +25,8 @@ class HeldCatalog(dict):
         if key.startswith('/v1/local/') and not self.release.is_set():
             self.pending.set()
             self.release.wait(15)
-            return None
+            if self.cancelled:
+                return None
         return super().__getitem__(key)
 
 
@@ -114,7 +116,7 @@ def check_edges(sql, endpoint, identity):
                         'signed|502|2|32768|24576|3|t'], rows
 
 
-def check_groups(sql, calls, identity):
+def check_groups(sql, calls, identity, objects):
     enabled = "SET lakehouse.group_estimates=on; "
     refresh = "SELECT * FROM lakehouse.refresh_distinct('edges', ARRAY['at_limit','{}'], 8)"
     query = ("SELECT at_limit FROM edges WHERE at_limit IS NOT NULL "
@@ -155,6 +157,20 @@ def check_groups(sql, calls, identity):
     assert estimate(q) == 2048
     sql("GRANT SELECT (at_limit, sparse) ON edges TO reader")
     assert estimate(q, enabled + "SET ROLE reader; ") == fallback
+    # A prepared plan must follow table-level SELECT across SET ROLE in
+    # both directions, including a reader with sufficient column grants.
+    plans = sql(enabled + "SET lakehouse.stats_source=recorded; PREPARE g AS " + q +
+                "; EXPLAIN EXECUTE g; SET ROLE reader; EXPLAIN EXECUTE g; "
+                "RESET ROLE; EXPLAIN EXECUTE g")
+    assert [line.split('rows=')[1].split()[0] for line in plans.splitlines()
+            if line.startswith("GroupAggregate")] == ["2048", "5461", "2048"], plans
+    # Core can remove a redundant key IS NOT NULL restriction.
+    sql("ALTER FOREIGN TABLE edges ALTER COLUMN at_limit SET NOT NULL")
+    assert estimate(q) == 2048
+    assert estimate(q.replace(" WHERE at_limit IS NOT NULL", "")) == 2048
+    filtered = q.replace("IS NOT NULL", "IS NOT NULL AND narrow = 2")
+    assert estimate(filtered) == estimate(filtered, "")
+    sql("ALTER FOREIGN TABLE edges ALTER COLUMN at_limit DROP NOT NULL")
     sql("ALTER FOREIGN TABLE edges ALTER COLUMN sparse SET STATISTICS 0")
     assert estimate(q) == fallback
     sql("ALTER FOREIGN TABLE edges ALTER COLUMN sparse SET STATISTICS -1")
@@ -170,6 +186,31 @@ def check_groups(sql, calls, identity):
     assert estimate(q) == 2048
     sql("ANALYZE edges")
     assert estimate(q) == estimate(q, "")
+    # Stale sampled null_frac cannot overrule an exact empty domain.
+    sql("""SELECT pg_catalog.pg_restore_attribute_stats(
+             'schemaname', 'public', 'relname', 'edges', 'attname', 'empty_key',
+             'inherited', false, 'null_frac', 0.0::real)""")
+    sql(enabled + refresh.format("sparse").replace("at_limit", "empty_key"))
+    empty = q.replace("at_limit", "empty_key")
+    assert estimate(empty, "") > 1
+    assert estimate(empty) == 1
+    # The relation lock does not serialize ALTER SERVER. Pause the scan
+    # after option resolution and change the expected UUID in a peer.
+    objects.cancelled = False
+    objects.pending.clear()
+    objects.release.clear()
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        task = pool.submit(sql, enabled + refresh.format("sparse"))
+        try:
+            assert objects.pending.wait(10)
+            sql("SET lock_timeout='3s'; ALTER SERVER edge_srv OPTIONS "
+                f"(SET expected_table_uuid '{uuid4()}')")
+        finally:
+            objects.release.set()
+        task.result(timeout=15)
+    assert estimate(q) == fallback
+    sql(f"ALTER SERVER edge_srv OPTIONS (SET expected_table_uuid '{identity}')")
+    assert estimate(q) == 2048
 
 
 def check(sql, endpoint, identity, calls, objects):
@@ -314,4 +355,4 @@ if __name__ == '__main__':
         with sampling.origins(objects) as (endpoint, calls), sampling.cluster(args.bindir, args.module, 4) as sql:
             check(sql, endpoint, identity, calls, objects)
             check_edges(sql, endpoint, other)
-            check_groups(sql, calls, other)
+            check_groups(sql, calls, other, objects)

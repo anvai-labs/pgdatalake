@@ -350,8 +350,6 @@ lakehouse_estimate_group_paths(PlannerInfo *root, RelOptInfo *input, RelOptInfo 
 	Node	   *expr;
 	Var		   *key;
 	Var		   *value;
-	Node	   *qual;
-	NullTest   *test;
 	double		rows;
 	Oid			extid;
 
@@ -362,7 +360,7 @@ lakehouse_estimate_group_paths(PlannerInfo *root, RelOptInfo *input, RelOptInfo 
 		list_length(q->jointree->fromlist) != 1 ||
 		!IsA(linitial(q->jointree->fromlist), RangeTblRef) ||
 		linitial_node(RangeTblRef, q->jointree->fromlist)->rtindex != input->relid ||
-		input->joininfo || list_length(input->baserestrictinfo) != 1)
+		input->joininfo || list_length(input->baserestrictinfo) > 1)
 		return;
 	value = multiple_values(linitial(having));
 	if (!value || value->varno != input->relid || value->varlevelsup)
@@ -372,16 +370,28 @@ lakehouse_estimate_group_paths(PlannerInfo *root, RelOptInfo *input, RelOptInfo 
 	if (!IsA(expr, Var))
 		return;
 	key = (Var *) expr;
-	qual = (Node *) linitial_node(RestrictInfo, input->baserestrictinfo)->clause;
-	if (key->varno != input->relid || key->varlevelsup || !IsA(qual, NullTest))
+	if (key->varno != input->relid || key->varlevelsup || key->varattno <= 0)
 		return;
-	test = (NullTest *) qual;
-	if (test->nulltesttype != IS_NOT_NULL || test->argisrow || !equal(test->arg, key))
-		return;
+	if (input->baserestrictinfo)
+	{
+		Node	   *qual = (Node *) linitial_node(RestrictInfo, input->baserestrictinfo)->clause;
+		NullTest   *test;
+
+		if (!IsA(qual, NullTest))
+			return;
+		test = (NullTest *) qual;
+		if (test->nulltesttype != IS_NOT_NULL || test->argisrow || !equal(test->arg, key))
+			return;
+	}
+	else if (!bms_is_member(key->varattno, input->notnullattnums))
+		return;					/* core removes redundant IS NOT NULL tests */
 	rte = root->simple_rte_array[input->relid];
 	extid = get_extension_oid("lakehouse", true);
-	if (!OidIsValid(extid) || !pinned_reader(q, rte, extid) ||
-		!lakehouse_group_rows(rte, key, value, &rows))
+	if (!OidIsValid(extid) || !pinned_reader(q, rte, extid))
+		return;
+	/* Both positive and negative SELECT checks can change on SET ROLE. */
+	root->glob->dependsOnRole = true;
+	if (!lakehouse_group_rows(rte, key, value, &rows))
 		return;
 	rows = clamp_row_est(rows);
 	foreach_ptr(Path, path, output->pathlist)
