@@ -447,7 +447,14 @@ prefer_grouping(RangeTblEntry *rte, Var *key, Var *value, int width, int readers
 		comparisons = Max(n, n * n * k.equal_fraction);
 		pairs.output_rows = (comparisons - n) * v.nonnull * v.nonnull * (1 - v.equal_fraction);
 	}
-	pairs.producer_cost = comparisons * cpu_operator_cost + pairs.output_rows * cpu_tuple_cost;
+
+	/*
+	 * As in final_cost_hashjoin, every equality match incurs tuple CPU and a
+	 * residual comparison, even when no rows reach the spool. Keep the
+	 * existing output proxy without measured key frequencies.
+	 */
+	pairs.producer_cost = comparisons * cpu_operator_cost +
+		(measured ? comparisons : pairs.output_rows) * cpu_tuple_cost;
 	if (measured)
 		pairs.producer_cost += lakehouse_foreign_scan_cost(n, lakehouse_relpages_from_rows(n));
 	grouped.sort_rows = n;

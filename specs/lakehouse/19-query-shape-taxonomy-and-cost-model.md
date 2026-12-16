@@ -721,10 +721,16 @@ consumer in PostgreSQL cost units using `cost_sort`, `cost_material`,
 tuple widths, `work_mem` and the server cost settings. With measured
 pair costs, charge the join for the extra foreign scan on N live
 non-NULL key rows, using the FDW serial scan cost and its standard
-rows-to-pages estimate. The first scan is common. This approximates
-the cost before paths exist and can overstate it with parallelism or
-cache reuse. Marginal estimates retain the comparison without scan
-credit. A disabled sort, nonfinite cost or tie keeps
+rows-to-pages estimate. The first scan is common. Charge each measured
+same-key match one `cpu_tuple_cost` and one `cpu_operator_cost` to
+visit the tuple and test the inequality. This follows the residual
+qualification step of PostgreSQL's `final_cost_hashjoin`. Only surviving
+pairs incur spool and consumer costs. Marginal costing retains its
+original proxy of tuple CPU on output pairs and no scan credit.
+
+This estimates work before paths exist. It omits hash build and
+batching costs and can overstate the scan cost with parallelism or
+cache reuse. A disabled sort, nonfinite cost or tie keeps
 the original. The comparison estimates incremental work. Residual skew,
 key/value dependence, stale recorded statistics, deletes and partial consumption can change the actual break-even point.
 
@@ -1216,6 +1222,12 @@ remains SeaweedFS until the compose-swap slice lands.
 - No per-query online learning: the loop is batch retrain from telemetry, receipt-gated.
 
 ## Superseded
+
+2026-12-16 · §5 entry 4 charged tuple CPU only for surviving pairs.
+In an SF100 order-key projection, 904,010,989 same-key matches reached
+the inequality and none passed. The resulting cost comparison favored
+a slower join. Charge tuple CPU before filtering when measured match
+counts are available. Output still determines spool and reader work.
 
 2026-12-16 · §5 entry 4 previously declined all nearly cancelling
 moments and ignored the cost of the second foreign scan. Constant
