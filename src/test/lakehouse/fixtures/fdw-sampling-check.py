@@ -6,7 +6,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from uuid import uuid4
 
-from embedded_reader_fixture import materialize
+from embedded_reader_fixture import materialize, write_parquet
 
 cluster = import_module("fdw-file-open-admission-check").cluster
 origins = import_module("managed-v3-delete-guard").origins
@@ -42,6 +42,45 @@ def fixture(directory, identity):
         "metadata-location": f"{LOCATION}/metadata/{pointer.name}",
         "metadata": json.loads(pointer.read_text())}).encode()
     return objects
+
+
+def boundary_fixture(directory):
+    """49 files in exactly 32 byte strata, with no file crossing a boundary."""
+    helper = import_module("managed-analyze-check")
+    directory.mkdir()
+    location = "s3://warehouse/sampling/boundary"
+    fields = [{"id": 1, "name": "id", "type": "long", "required": False}]
+    paths = []
+    # 49 * (1024.0 / 1568) rounds below 32. Make the first 17
+    # strata two files each, and the remaining 15 one file each.
+    for i, kib in enumerate([24, 25] * 17 + [49] * 15):
+        path = directory / f"part-{i:02d}.parquet"
+        write_parquet(path, fields, [(i,)])
+        raw = path.read_bytes()
+        footer = int.from_bytes(raw[-8:-4], "little") + 8
+        path.write_bytes(raw[:-footer] + bytes(kib * 1024 - len(raw)) + raw[-footer:])
+        paths.append(path)
+    helper.write_snapshot(directory, location, uuid4(), fields, paths, 1)
+    objects = {f"/warehouse/sampling/boundary/{p.name}": p.read_bytes() for p in directory.iterdir()}
+    objects["/v1/local/namespaces/sampling/tables/boundary"] = json.dumps({
+        "metadata-location": f"{location}/metadata.json",
+        "metadata": json.loads((directory / "metadata.json").read_text())}).encode()
+    return objects
+
+
+def check_boundary(sql, endpoint, calls):
+    before = len(calls)
+    sql(f"""
+        CREATE SERVER sampling FOREIGN DATA WRAPPER lakehouse_fdw OPTIONS
+          (endpoint '{endpoint}', warehouse 'smoke', s3_endpoint '{endpoint}');
+        CREATE USER MAPPING FOR CURRENT_USER SERVER sampling OPTIONS
+          (s3_access_key 'fixture', s3_secret_key 'fixture-secret');
+        CREATE FOREIGN TABLE boundary (id bigint) SERVER sampling OPTIONS (table 'sampling.boundary');
+        SET lakehouse.analyze_budget_mb=1;
+        ANALYZE boundary;
+    """)
+    files = {path for method, path in calls[before:] if method == "GET" and "/boundary/part-" in path}
+    assert len(files) == 32, len(files)
 
 
 def check(sql, endpoint, calls, identity):
@@ -120,8 +159,10 @@ def main():
     identity = str(uuid4())
     with TemporaryDirectory() as tmp:
         objects = fixture(Path(tmp), identity)
+        objects.update(boundary_fixture(Path(tmp) / "boundary"))
         with origins(objects) as (endpoint, calls), cluster(args.bindir, args.module, 4) as sql:
             check(sql, endpoint, calls, identity)
+            check_boundary(sql, endpoint, calls)
 
 
 if __name__ == "__main__":

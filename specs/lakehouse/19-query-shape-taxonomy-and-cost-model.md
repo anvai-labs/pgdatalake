@@ -1088,6 +1088,18 @@ remains SeaweedFS until the compose-swap slice lands.
 
 ## Superseded
 
+2026-12-15 · §6.5 used one position per row stratum, advancing deleted
+positions to the next survivor. When keys repeat in runs as wide as
+the strata, every sampled key can appear unique. Deleted runs could
+collapse multiple positions onto a single sample. Use uniform reservoir
+sampling over live rows instead. Independent byte offsets replace the
+common offset across file strata to avoid locking onto periodic files.
+
+In §5 entry 4 the dynamic cost path formerly declined when a scoped pin
+had no statistics head. That absence is deliberate. Recorded estimates
+now inform the cost comparison on that path, subject to the same
+admission and privilege checks. No planner requests are added.
+
 On 2026-12-15, §4b replaces the proposed first-scan-per-snapshot policy
 with explicit per-executor sampling. Planned files can vary by predicate
 on the same snapshot. Treating the first scan as a census biases estimates.

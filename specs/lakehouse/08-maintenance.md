@@ -196,6 +196,10 @@ SELECT target_bytes, file_count, small_files, small_file_ratio
 
 ## Superseded
 
+2026-12-15 · §4 replaces stratified row positions and systematic byte
+positions. The former missed adjacent duplicates and the latter could
+repeatedly select the same file phase. See [spec 19 §6.5](19-query-shape-taxonomy-and-cost-model.md#65-l1-seam--planner-visible-foreign-table-cardinality-landed-2026-11-26).
+
 2026-12-13 · The prior broad scope and automatic retry would invalidate an explicit pin. Different encoders cannot promise byte-identical cross-engine output. Preserve row multiplicities, snapshot lineage and delete semantics.
 
 ### Prior §2. SQL-callable actions (also what autovacuum runs internally)

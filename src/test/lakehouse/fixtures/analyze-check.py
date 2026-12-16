@@ -103,8 +103,8 @@ def main():
             sql(name, "ANALYZE dead_events",
                 error="08000: lakehouse")
 
-            # multi-task stratified sample: ANALYZE over 15 tasks / 150k
-            # rows; selectivity must still reflect the real 7-distinct NDV
+            # A single reservoir samples 15 tasks and 150k
+            # rows. Selectivity must still reflect the seven distinct groups.
             sql(name, "CREATE FOREIGN TABLE events_big (id bigint, "
                       "grp varchar) SERVER s "
                       f"OPTIONS (table '{ns}.events_big');")

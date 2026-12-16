@@ -190,6 +190,34 @@ lakehouse_AnalyzeForeignTable(Relation rel, AcquireSampleRowsFunc *func,
 }
 
 /*
+ * floor(ntasks * budget / total) without rounding an exact integer down.
+ * If the product overflows, accumulate the fractional budget once per
+ * task, subtracting the distance to the next whole point before adding.
+ * The budget is strictly smaller than total.
+ */
+static uint64
+analyze_file_points(uint64 ntasks, uint64 budget, uint64 total)
+{
+	uint64		product;
+	uint64		points = 0;
+	uint64		remainder = 0;
+
+	if (!pg_mul_u64_overflow(ntasks, budget, &product))
+		return product / total;
+	for (uint64 i = 0; i < ntasks; i++)
+	{
+		if (remainder >= total - budget)
+		{
+			remainder -= total - budget;
+			points++;
+		}
+		else
+			remainder += budget;
+	}
+	return points;
+}
+
+/*
  * Pick one file independently per byte stratum. Independent offsets avoid
  * locking onto a repeating pattern in manifest order. A large file can
  * span several strata but is read only once. The caller has already
@@ -200,7 +228,7 @@ analyze_select_files(uint64 ntasks, const uint64 *task_bytes,
 					 uint64 total_bytes, uint64 budget_bytes)
 {
 	bool	   *selected = palloc0_array(bool, ntasks);
-	uint64		points = (uint64) (ntasks * ((double) budget_bytes / total_bytes));
+	uint64		points = analyze_file_points(ntasks, budget_bytes, total_bytes);
 	uint64		strata = Min(total_bytes, Max(UINT64CONST(1), points));
 	uint64		width = total_bytes / strata;
 	uint64		extra = total_bytes % strata;
