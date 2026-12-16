@@ -1,0 +1,149 @@
+"""Explicit full-domain distinct statistics on a UUID-scoped Iceberg pin."""
+import argparse
+from importlib import import_module
+import json
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from uuid import uuid4
+
+sampling = import_module("fdw-sampling-check")
+
+
+def edge_objects(directory, identity):
+    # Reversed, overlapping domains at and immediately above capacity.
+    fields = [{"id": i, "name": name, "type": "long", "required": False}
+              for i, name in enumerate(["signed", "at_limit", "over_limit", "empty_key"], 1)]
+    base = 1 << 14
+    edges = [None, -(1 << 63), (1 << 63) - 1, 0]
+    files = [{"id": f"edge-{part}.parquet", "physical_fields": fields,
+              "data_sequence_number": 1, "row_group_size": 2048,
+              "rows": [(edges[i % 4], i % base, i, None) for i in domain]}
+             for part, domain in enumerate([range(base), range(base, 0, -1)])]
+    vector = {
+        "table": {"table_uuid": identity, "snapshot_id": "502", "schema_id": 1,
+                  "ref": "main", "format_version": 2, "partition_spec": []},
+        "schema": fields, "data_files": files, "position_deletes": [], "equality_deletes": [],
+    }
+    location = "s3://warehouse/sampling/edges"
+    pointer = sampling.materialize(vector, directory, location)
+    objects = {f"/warehouse/sampling/edges/{p.relative_to(directory)}": p.read_bytes()
+               for p in directory.rglob("*") if p.is_file()}
+    objects["/v1/local/namespaces/sampling/tables/edges"] = json.dumps({
+        "metadata-location": f"{location}/metadata/{pointer.name}",
+        "metadata": json.loads(pointer.read_text())}).encode()
+    return objects
+
+
+def check_edges(sql, endpoint, identity):
+    sql(f"""
+        CREATE SERVER edge_srv FOREIGN DATA WRAPPER lakehouse_fdw OPTIONS
+          (endpoint '{endpoint}', warehouse 'smoke', s3_endpoint '{endpoint}',
+           storage_root 's3://warehouse/sampling/edges', expected_table_uuid '{identity}',
+           catalog_prefix 'local', s3_region 'us-east-1');
+        CREATE USER MAPPING FOR CURRENT_USER SERVER edge_srv OPTIONS
+          (s3_access_key 'fixture', s3_secret_key 'fixture-secret', token 'fixture-token');
+        CREATE FOREIGN TABLE edges (signed bigint, at_limit bigint, over_limit bigint, empty_key bigint)
+          SERVER edge_srv OPTIONS (table 'sampling.edges', snapshot_id '502');
+        ANALYZE edges;
+    """)
+    rows = sql("""SELECT * FROM lakehouse.refresh_distinct('edges',
+                  ARRAY['empty_key', 'over_limit', 'at_limit', 'signed'], 8)""").splitlines()
+    assert rows[0] == 'empty_key|502|2|32768|0|0|t', rows
+    assert rows[1].startswith('over_limit|502|2|32768|32768|') and rows[1].endswith('|f'), rows
+    assert 16385 <= int(rows[1].split('|')[5]) < 17000
+    assert rows[2:] == ['at_limit|502|2|32768|32768|16384|t',
+                        'signed|502|2|32768|24576|3|t'], rows
+
+
+def check(sql, endpoint, identity, calls, objects):
+    sql(f"""
+        CREATE EXTENSION lakehouse;
+        CREATE SERVER scoped FOREIGN DATA WRAPPER lakehouse_fdw OPTIONS
+          (endpoint '{endpoint}', warehouse 'smoke', s3_endpoint '{endpoint}',
+           storage_root '{sampling.LOCATION}', expected_table_uuid '{identity}',
+           catalog_prefix 'local', s3_region 'us-east-1');
+        CREATE USER MAPPING FOR CURRENT_USER SERVER scoped OPTIONS
+          (s3_access_key 'fixture', s3_secret_key 'fixture-secret', token 'fixture-token');
+        CREATE FOREIGN TABLE events (serial_id bigint, bucket bigint, sensor integer, label text)
+          SERVER scoped OPTIONS (table 'sampling.events', snapshot_id '501');
+    """)
+    call = "SELECT * FROM lakehouse.refresh_distinct('events', ARRAY['sensor','bucket'], 64)"
+    sql(call, error="55000")
+    sql("SET lakehouse.analyze_budget_mb=1; ANALYZE events")
+    stats = """SELECT json_object_agg(attname, json_build_array(n_distinct, null_frac,
+                correlation, histogram_bounds::text, most_common_vals::text)) FROM pg_stats
+                WHERE schemaname='public' AND tablename='events'"""
+    before = json.loads(sql(stats))
+    assert 0 < before['bucket'][0] < 20000, before
+    start = len(calls)
+    rows = sql(call).splitlines()
+    print(rows)
+    assert len(rows) == 2
+    assert rows[0] == "sensor|501|12|340000|340000|7|t", rows
+    key = rows[1].split('|')
+    assert key[:5] == ['bucket', '501', '12', '340000', '340000'] and key[-1] == 'f'
+    nd = int(key[5])
+    assert 33000 < nd < 35000, rows
+    files = {p for m, p in calls[start:] if m == 'GET' and '/data/part-' in p}
+    assert len(files) == sampling.FILES, files
+    start = len(calls)
+    after = json.loads(sql(stats))
+    assert after['bucket'][0] == nd and after['sensor'][0] == 7
+    assert after['bucket'][1:] == before['bucket'][1:]
+    assert after['label'] == before['label'] and after['serial_id'] == before['serial_id']
+    plan = sql("SET lakehouse.stats_source=recorded; EXPLAIN (FORMAT JSON) "
+               "SELECT bucket FROM events GROUP BY bucket")
+    assert abs(json.loads(plan)[0]['Plan']['Plan Rows'] - nd) <= 1, plan
+    assert len(calls) == start
+    sql(call.replace(', 64)', ', 1)'), error='54000')
+    assert not any('/data/part-' in p for _, p in calls[start:])
+    start = len(calls)
+    for bad, code in [("ARRAY['sensor','sensor']", '22023'), ("ARRAY['label']", '0A000'),
+                      ("ARRAY['absent']", '42703'), ("ARRAY[NULL]::text[]", '22023'),
+                      ("ARRAY[]::text[]", '22023')]:
+        sql(call.replace("ARRAY['sensor','bucket']", bad), error=code)
+    sql("BEGIN READ ONLY; " + call, error='25006')
+    sql("ALTER FOREIGN TABLE events ALTER COLUMN bucket SET STATISTICS 0")
+    sql(call, error='22023')
+    sql("ALTER FOREIGN TABLE events ALTER COLUMN bucket SET STATISTICS -1")
+    sql("ALTER FOREIGN TABLE events ALTER COLUMN bucket SET (n_distinct=47)")
+    sql(call, error='22023')
+    sql("ALTER FOREIGN TABLE events ALTER COLUMN bucket RESET (n_distinct)")
+    sql("CREATE ROLE reader; GRANT USAGE ON SCHEMA lakehouse TO reader; GRANT SELECT ON events TO reader")
+    sql("SET ROLE reader; " + call, error='42501')
+    sql("GRANT EXECUTE ON FUNCTION lakehouse.refresh_distinct(regclass,text[],integer) TO reader")
+    sql("SET ROLE reader; " + call, error='42501')
+    assert len(calls) == start
+    missing = sorted(files)[-1]
+    saved = objects.pop(missing)
+    try:
+        sql(call, error='22000')
+    finally:
+        objects[missing] = saved
+    assert json.loads(sql(stats)) == after
+    sql("SET lakehouse.analyze_budget_mb=1; ANALYZE events")
+    partial = json.loads(sql(stats))
+    assert partial['bucket'][0] < 20000
+    assert sql("BEGIN; " + call + "; ROLLBACK").splitlines() == rows
+    assert json.loads(sql(stats)) == partial
+    sql("ALTER FOREIGN TABLE events OPTIONS (DROP snapshot_id)")
+    start = len(calls)
+    sql(call, error='22023')
+    assert len(calls) == start
+
+
+if __name__ == '__main__':
+    if not __debug__:
+        raise RuntimeError("distinct checks require assertions")
+    parser = argparse.ArgumentParser()
+    parser.add_argument('--bindir', type=Path, required=True)
+    parser.add_argument('--module', type=Path, required=True)
+    args = parser.parse_args()
+    identity = str(uuid4())
+    with TemporaryDirectory() as tmp:
+        objects = sampling.fixture(Path(tmp) / "events", identity)
+        other = str(uuid4())
+        objects.update(edge_objects(Path(tmp) / "edges", other))
+        with sampling.origins(objects) as (endpoint, calls), sampling.cluster(args.bindir, args.module, 4) as sql:
+            check(sql, endpoint, identity, calls, objects)
+            check_edges(sql, endpoint, other)

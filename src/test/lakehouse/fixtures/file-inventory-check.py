@@ -131,11 +131,12 @@ def query(sql, error=None, db=DATABASE):
 def check(url, requests):
     default = query("SELECT default_version FROM pg_available_extensions WHERE name='lakehouse'")
     fork = not default.endswith("-fdw")
-    prior, version = ("1.43", "1.46") if fork else ("1.1-fdw", "1.4-fdw")
+    prior, version = ("1.43", "1.47") if fork else ("1.1-fdw", "1.5-fdw")
     assert query("CREATE EXTENSION lakehouse; SELECT extversion FROM pg_extension "
                  "WHERE extname='lakehouse'") == version
     query(f"DROP EXTENSION lakehouse; CREATE EXTENSION lakehouse VERSION '{prior}'; "
           "ALTER EXTENSION lakehouse UPDATE;")
+    assert query("SELECT to_regprocedure('lakehouse.refresh_distinct(regclass,text[],integer)') IS NOT NULL") == "t"
     assert query("SELECT lakehouse.cache_delivery_stats(false)->>'version'") == "1"
     if fork:
         assert query("SELECT lakehouse.request_stats()->'delivery_v1'->>'version'") == "1"

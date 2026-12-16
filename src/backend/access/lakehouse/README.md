@@ -33,6 +33,14 @@ per schema field for each eligible serial scan. These writes generate WAL
 and can increase commit latency. No automatic cleanup runs for scan rows.
 [Check build support, sample scans and manage retention](../../../../scripts/perf/capture-policy.md).
 
+## Refresh clustered integer keys after ANALYZE
+
+Use [`lakehouse.refresh_distinct`](../../../../specs/lakehouse/08-maintenance.md#41-refresh-clustered-integer-keys)
+on UUID-bound, snapshot-pinned foreign tables when file sampling misses
+key ranges. It reads the chosen columns across **every active file** and
+updates local planner statistics. Only an explicitly authorized owner
+can run it. A later ANALYZE can replace the estimates.
+
 ## Test the grouped membership planner rule
 
 The rule defaults to **off**. On stock PG19, an administrator must

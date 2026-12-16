@@ -15,6 +15,18 @@ The pointer's path is the one name a writer may use again (spec 23 §1): a table
 
 This is the one place the fork serves what the pointer's target yielded without asking the object store again. It is allowed for a planning input, not for rows: the entry is the caller's own earlier answer, released under the rule below, and it can misestimate, never misread. A scan's first read of every object still reaches the provider (spec 23 §3, I1). The composed metrics are the [core export](../19-query-shape-taxonomy-and-cost-model.md#4b-physical-and-storage-statistics-catalogue-l0-collector) of spec 19 §4b.
 
+### Explicit distinct maintenance
+
+An authorized owner can [refresh integer distinct counts](../08-maintenance.md#41-refresh-clustered-integer-keys)
+after ANALYZE on the same UUID-scoped pin. The server imports only
+`n_distinct` into existing non-inherited statistics. A separate snapshot
+cache is unnecessary. The stored estimates have the same lifetime and
+staleness risk as ANALYZE results. The function does not change source
+precedence. The scoped membership cost path and ordinary recorded plans
+can consume the result with their existing access checks.
+`fdw-distinct-check.py` exercises both hosts, rollback, failure before
+publication, the capacity boundary and the recorded group estimate.
+
 ### Scoped membership costs
 
 A scoped table with an expected UUID and a positive table snapshot pin

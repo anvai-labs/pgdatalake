@@ -183,6 +183,69 @@ coverage and cost after changing layout. Each surviving file is also one
 parallel scan task. Smaller groups can change pruning without increasing
 the number of tasks. See [22](22-managed-vs-fdw-shapes.md).
 
+### 4.1 Refresh clustered integer keys
+
+**Optional maintenance on version 1.47 or stock 1.5-fdw.** When a small
+sample misses whole ranges of order, customer or other integer keys,
+refresh just those columns. This reads every active data file using a
+narrow projection. It runs only when explicitly called. Ordinary ANALYZE,
+planning, scans and the shipped capture settings are unchanged.
+
+Install the matching binary and upgrade scripts, restart backends using
+the old library and run `ALTER EXTENSION lakehouse UPDATE` in each database.
+An administrator can authorize the owning role with these grants.
+
+```sql
+GRANT USAGE ON SCHEMA lakehouse TO events_owner;
+GRANT EXECUTE ON FUNCTION lakehouse.refresh_distinct(regclass, text[], integer)
+  TO events_owner;
+```
+
+The caller must own the lakehouse foreign table, have SELECT and server
+USAGE, and have a dedicated user mapping. The server must bind the expected
+table UUID and the foreign table must pin a positive snapshot ID. Managed
+tables, current-head reads and row security are unsupported.
+
+As that owner, choose a maintenance window and a limit covering the sum
+of the compressed data file sizes. This example permits up to 5 GiB of
+active files. Replace the relation, columns and limit for your workload.
+
+```sql
+BEGIN;
+SET LOCAL statement_timeout = '5min';
+ANALYZE VERBOSE public.events;
+SELECT * FROM lakehouse.refresh_distinct(
+    'public.events', ARRAY['order_id', 'warehouse_id'], 5120);
+COMMIT;
+
+SELECT attname, n_distinct, null_frac
+FROM pg_stats
+WHERE schemaname = 'public' AND tablename = 'events';
+EXPLAIN SELECT order_id FROM public.events GROUP BY order_id;
+```
+
+- Supply one to eight distinct column names in a flat text array. Use
+  built-in smallint, integer or bigint with compatible native integer
+  batches. Columns need existing local statistics. Enable statistics and
+  remove any manual distinct override only if that is intentional.
+- The positive MiB limit covers the whole declared data inventory before
+  projected reads. It is independent of `lakehouse.analyze_budget_mb`.
+  Metadata, delete files, retries and actual transfer volume can differ.
+  An unknown size or excess total aborts the refresh. It never publishes
+  partial coverage. The relation lock serializes with ANALYZE and remains
+  until the transaction ends. Commit promptly.
+- Results include the snapshot, file count, live and non-NULL counts,
+  distinct estimate and an exact flag per key. The first 16,384 distinct
+  integers fit exactly. Larger domains use a bounded estimate. PostgreSQL
+  stores the positive count with real precision. A zero for an all-NULL
+  domain means unknown in the catalog. No sketch persists.
+- The call writes local catalog statistics and invalidates cached plans.
+  It preserves the sample's histograms, common values, null fraction,
+  correlation and table row estimate. This cannot correct a biased filter,
+  a joint distribution or an inaccurate sample of NULLs. A subsequent
+  ANALYZE may replace the count. After changing the pin, binding or layout,
+  run both steps again. A failed refresh rolls back its changes.
+
 ## 5. Table health surface
 
 See [owner inventory](modules/08-file-inventory.md) for the grants, caller
