@@ -51,11 +51,15 @@
 #define WARNING_MAX 1024
 /*
  * The tracked memory budget (module 21a "Memory budget", M1): opt-in, off
- * by default. Its table lives in a named DSM segment that outlives an
- * owner; the owner attaches under its generation as the epoch.
+ * by default. Enabling it is a restart: the owner attaches the table in a
+ * named DSM segment (which outlives an owner) under its generation as the
+ * epoch only when it starts with the budget on. The cap and its reserve
+ * are reload targets the owner applies as live limits; a cap of zero
+ * admits no retention, a live state rather than a regime change.
  */
 #define MEMORY_SLOTS 1024
 #define RECONCILE_INTERVAL_MS 30000
+static bool memory_budget;
 static int	memory_total_kb;
 static double memory_execution_reserve = 0.25;
 static void *memory_table;
@@ -70,22 +74,6 @@ static uint64
 memory_reserve_bytes(void)
 {
 	return (uint64) (memory_execution_reserve * (double) memory_total_bytes());
-}
-
-/*
- * Enabling or disabling the budget moves every tracked allocation between
- * two regimes: a restart. A positive cap and its reserve are reload
- * targets the owner applies as live limits.
- */
-static bool
-check_memory_total(int *newval, void **extra, GucSource source)
-{
-	if (source == PGC_SIGHUP && (*newval > 0) != (memory_total_kb > 0))
-	{
-		GUC_check_errmsg("lakehouse.memory_total: enabling or disabling the memory budget requires a restart");
-		return false;
-	}
-	return true;
 }
 
 /* A new DSM segment is zero: an empty table. */
@@ -174,14 +162,19 @@ lakehouse_instance_cache_guc_init(void)
 	 * check hook reads the new value; the assign hooks are not used.
 	 */
 	{
-		GucContext	budget_context = process_shared_preload_libraries_in_progress ?
-			PGC_SIGHUP : PGC_INTERNAL;
+		GucContext	preloaded = process_shared_preload_libraries_in_progress;
+		GucContext	enable_context = preloaded ? PGC_POSTMASTER : PGC_INTERNAL;
+		GucContext	budget_context = preloaded ? PGC_SIGHUP : PGC_INTERNAL;
 
+		DefineCustomBoolVariable("lakehouse.memory_budget",
+								 "Enable the tracked lakehouse memory budget.",
+								 "The owner keeps its ledger in shared memory; restart to change.",
+								 &memory_budget, false, enable_context, 0, NULL, NULL, NULL);
 		DefineCustomIntVariable("lakehouse.memory_total",
-								"Hard cap for tracked lakehouse memory (0 disables the budget).",
-								"Positive values are reload targets; enabling or disabling requires a restart.",
+								"Hard cap for tracked lakehouse memory (0 admits no retention).",
+								"A reload target the owner applies as a live limit.",
 								&memory_total_kb, 0, 0, INT_MAX,
-								budget_context, GUC_UNIT_KB, check_memory_total, NULL, NULL);
+								budget_context, GUC_UNIT_KB, NULL, NULL, NULL);
 		DefineCustomRealVariable("lakehouse.memory_execution_reserve",
 								 "Share of lakehouse.memory_total that retention may never take.",
 								 NULL,
@@ -327,7 +320,7 @@ lakehouse_instance_cache_main(Datum arg)
 		return;
 	hex[hex_encode(nonce, sizeof(nonce), hex)] = '\0';
 	snprintf(path, sizeof(path), PG_STAT_TMP_DIR "/lh-%s.sock", hex);
-	if (memory_total_bytes() > 0)
+	if (memory_budget)
 	{
 		bool		found;
 
@@ -392,7 +385,7 @@ lakehouse_instance_cache_main(Datum arg)
 				 * The pair from the owner's resolved configuration, as a live
 				 * target: credit already booked stays booked.
 				 */
-				if (memory_total_bytes() > 0)
+				if (memory_budget)
 					pg_datalake_instance_limits(memory_total_bytes(),
 												memory_reserve_bytes());
 			}
@@ -406,7 +399,7 @@ lakehouse_instance_cache_main(Datum arg)
 			 * The timer only asks the owner to observe booked generations: a
 			 * confirmed exit frees its credit, an unreadable one keeps it.
 			 */
-			if (memory_total_bytes() > 0 &&
+			if (memory_budget &&
 				TimestampDifferenceExceeds(last_reconcile, now, RECONCILE_INTERVAL_MS))
 			{
 				pg_datalake_instance_reconcile();
@@ -550,7 +543,7 @@ attach_client(const LakehouseOptions *opts, const ScanSession *leader)
 	 * stays on the thread beyond this configuration, and is refreshed at
 	 * every one, so an owner replaced meanwhile is found again.
 	 */
-	if (memory_total_bytes() > 0 && IsUnderPostmaster &&
+	if (memory_budget && IsUnderPostmaster &&
 		(AmRegularBackendProcess() || IsParallelWorker()))
 	{
 		char		budget_path[CACHE_PATH_SIZE];

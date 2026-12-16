@@ -344,10 +344,12 @@ SET lakehouse.instance_cache_dirs = 'none';
 ERROR:  parameter "lakehouse.instance_cache_dirs" cannot be changed
 -- the tracked memory budget (module 21a, memory plan M1): opt-in and off
 -- by default, and one cluster configuration authority, so never a session
--- setting. Preloaded, a positive cap and its reserve are reload targets and
--- enabling or disabling is a restart (the preloaded fixture pins that);
--- without a preload the pair is fixed at load, like the budgets above.
-SELECT pg_size_bytes(current_setting('lakehouse.memory_total')) = 0
+-- setting. Preloaded, enabling it is a restart and a positive cap and its
+-- reserve are reload targets (the preloaded fixture pins that); without a
+-- preload the three are fixed at load, like the budgets above.
+SELECT current_setting('lakehouse.memory_budget') = 'off'
+   AND (SELECT context FROM pg_settings WHERE name = 'lakehouse.memory_budget') = 'internal'
+   AND pg_size_bytes(current_setting('lakehouse.memory_total')) = 0
    AND current_setting('lakehouse.memory_execution_reserve') = '0.25'
    AND (SELECT context FROM pg_settings WHERE name = 'lakehouse.memory_total') = 'internal'
    AND (SELECT context FROM pg_settings WHERE name = 'lakehouse.memory_execution_reserve') = 'internal'
@@ -359,6 +361,12 @@ SELECT pg_size_bytes(current_setting('lakehouse.memory_total')) = 0
  budget_defaults 
 -----------------
  t
+(1 row)
+
+SHOW lakehouse.memory_budget;
+ lakehouse.memory_budget 
+-------------------------
+ off
 (1 row)
 
 SHOW lakehouse.memory_total;
@@ -373,6 +381,8 @@ SHOW lakehouse.memory_execution_reserve;
  0.25
 (1 row)
 
+SET lakehouse.memory_budget = on;
+ERROR:  parameter "lakehouse.memory_budget" cannot be changed
 SET lakehouse.memory_total = '1GB';
 ERROR:  parameter "lakehouse.memory_total" cannot be changed
 SET lakehouse.memory_execution_reserve = 0.5;

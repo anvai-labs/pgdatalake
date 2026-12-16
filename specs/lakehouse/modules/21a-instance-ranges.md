@@ -208,13 +208,16 @@ funded; so are the owner's own transfer buffers and resident entries, the
 metadata store, the private ranges and the read window — each is a further
 allocation site of this integration.
 
-The settings are one cluster configuration authority. `lakehouse.memory_total`
-(bytes; 0, the default, disables the budget) and
-`lakehouse.memory_execution_reserve` (0.25) are reload targets when the
-module is preloaded and fixed at load otherwise, never session settings; the
-owner applies the pair from its own resolved configuration, existing credit
-stays booked and a lower limit shows as debt until it drains; enabling or
-disabling the budget is a restart, and the check hook says so on reload. The
+The settings are one cluster configuration authority, never session
+settings. `lakehouse.memory_budget` (off) enables the budget and is a
+restart when the module is preloaded — the owner attaches its table at
+start under its generation — and fixed at load otherwise. With the budget
+on, `lakehouse.memory_total` (bytes) and `lakehouse.memory_execution_reserve`
+(0.25) are reload targets the owner applies from its own resolved
+configuration: existing credit stays booked and a lower limit shows as debt
+until it drains, and a cap of zero is a live state that admits nothing, not a
+regime change (a check hook cannot tell a file reload from the start-up
+read, so no transition rule rests on one). The
 owner's status document carries the ledger under `memory` (epoch, recovering,
 records, slots, funded bytes by class, the limits, debt, the holders with
 their generations, refusals), which `lakehouse.cache_memory_stats()` reports

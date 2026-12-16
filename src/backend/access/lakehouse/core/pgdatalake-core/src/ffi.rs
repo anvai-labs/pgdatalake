@@ -3396,9 +3396,11 @@ pub unsafe extern "C" fn pg_datalake_instance_start(
         // The tracked budget's table lives in a named DSM segment, which
         // outlives this owner; the FFI boundary is where its bytes become a
         // slice (memory plan M1).
+        // The table's presence is the host's word that the budget is on: a
+        // cap of zero is a live state (nothing is admitted), not its absence.
         let limits = crate::memory::admission::Limits::new(total_bytes, reserve_bytes);
-        let budget = (total_bytes > 0 && !table.is_null() && table_len > 0 && limits.is_some())
-            .then_some((table, table_len));
+        let budget =
+            (!table.is_null() && table_len > 0 && limits.is_some()).then_some((table, table_len));
         std::panic::catch_unwind(|| {
             let Ok(config) = instance_directories(&dirs, system_id, &data_dir) else {
                 return false;

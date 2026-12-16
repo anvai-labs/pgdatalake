@@ -421,7 +421,7 @@ jobs:
           BUDGET_PGHOST="$RUNNER_TEMP/budget-smoke"
           mkdir -m 700 "$BUDGET_PGHOST"
           initdb -D "$BUDGET_PGHOST/data" -A trust -U "$PGUSER" --no-locale
-          echo "lakehouse.memory_total = '64MB'" >> "$BUDGET_PGHOST/data/postgresql.conf"
+          printf "lakehouse.memory_budget = on\nlakehouse.memory_total = '64MB'\n" >> "$BUDGET_PGHOST/data/postgresql.conf"
           pg_ctl -D "$BUDGET_PGHOST/data" -l "$BUDGET_PGHOST/server.log" -o "-k $BUDGET_PGHOST -p 52594 -c listen_addresses='' -c shared_preload_libraries=lakehouse -c lakehouse.publisher_enabled=off" -w start
           PGHOST="$BUDGET_PGHOST" PGPORT=52594 python3 scripts/perf/instance_cache_probe.py --budget
           pg_ctl -D "$BUDGET_PGHOST/data" -m fast -w stop

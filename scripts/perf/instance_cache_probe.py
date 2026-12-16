@@ -390,13 +390,14 @@ def parse_size(text):
 
 def budget_control(cur, traffic, size, files, denied, objects, route, preconditions):
     """The tracked budget (memory plan M1) on a preloaded server started with
-    lakehouse.memory_total: the owner reports the cap, a scan's retention is
+    lakehouse.memory_budget = on and lakehouse.memory_total: the owner reports the cap, a scan's retention is
     funded from it, a backend killed mid-scan loses its grant within the
     owner's observation window, the reserve and a smaller cap apply on
     reload (a smaller cap shows debt while credit is held), a cleanly
     replaced owner carries the table's epoch forward, the pair is no
-    session setting, and enabling or disabling is a restart. Waits for the
-    owner's 30 s observation twice: about a minute."""
+    session setting, the enable flag is a restart, and a cap of zero is a
+    live state that admits nothing. Waits for the owner's 30 s observation
+    twice: about a minute."""
     import threading
 
     configure(cur, True)
@@ -432,6 +433,8 @@ def budget_control(cur, traffic, size, files, denied, objects, route, preconditi
     assert cur.fetchone() == (True,)
     # This backend applies its own SIGHUP at its next interrupt check.
     cur.execute("SELECT pg_sleep(0.5)")
+    assert sql_one(cur, "SHOW lakehouse.memory_budget") == "on", \
+        "start the server with lakehouse.memory_budget = on in postgresql.conf"
     total = parse_size(sql_one(cur, "SHOW lakehouse.memory_total"))
     assert total > 0, "start the server with lakehouse.memory_total in postgresql.conf"
     # The first eligible scan starts the owner; it reports the cap.
@@ -551,6 +554,37 @@ def budget_control(cur, traffic, size, files, denied, objects, route, preconditi
     assert cur.fetchone() == (True,)
     wait_for(lambda d: d["execution_reserve_bytes"] == int(total * 0.25), "the reserve reset never reached the owner")
     print(json.dumps(dict(step="budget_owner_replaced", epoch=memory()["epoch"])), flush=True)
+
+    # Enabling is a restart: PostgreSQL itself keeps the flag at its start
+    # value across a reload.
+    cur.execute("ALTER SYSTEM SET lakehouse.memory_budget = off")
+    cur.execute("SELECT pg_reload_conf()")
+    assert cur.fetchone() == (True,)
+    cur.execute("SELECT pg_sleep(0.5)")
+    assert sql_one(cur, "SHOW lakehouse.memory_budget") == "on", "a reload disabled the budget"
+    cur.execute("ALTER SYSTEM RESET lakehouse.memory_budget")
+
+    # A cap of zero is a live state, not a regime change: the owner applies
+    # it on reload, admits nothing under it, and keeps the credit already
+    # booked as debt until the cap returns.
+    cur.execute("ALTER SYSTEM SET lakehouse.memory_total = 0")
+    cur.execute("SELECT pg_reload_conf()")
+    assert cur.fetchone() == (True,)
+    document = wait_for(lambda d: d["total_bytes"] == 0, "the zero cap never reached the owner")
+    assert document["debt_bytes"] == document["retention_bytes"] + document["execution_bytes"] > 0, document
+    cur.execute("BEGIN")
+    cur.execute("DECLARE none CURSOR FOR " + QUERY + "events")
+    cur.execute("FETCH 1 FROM none")
+    cur.execute("CLOSE none")
+    cur.execute("ROLLBACK")
+    me = sql_one(cur, "SELECT pg_backend_pid()")
+    assert not any(h["pid"] == me for h in memory()["holders"]), "a scan retained credit under a zero cap"
+    assert memory()["refused"] > 0, "the refusals are counted"
+    cur.execute("ALTER SYSTEM RESET lakehouse.memory_total")
+    cur.execute("SELECT pg_reload_conf()")
+    assert cur.fetchone() == (True,)
+    wait_for(lambda d: d["total_bytes"] == total and d["debt_bytes"] == 0, "the cap never returned")
+    print(json.dumps(dict(step="budget_zero_cap", refused=memory()["refused"])), flush=True)
 
 
 def control(cur, traffic, size, files, denied, objects, route, preconditions):
