@@ -3384,11 +3384,14 @@ pub unsafe extern "C" fn pg_datalake_instance_start(
                 borrow_string(data_dir),
             )
         };
-        let Ok(config) = instance_directories(&dirs, system_id, &data_dir) else {
-            return false;
-        };
-        crate::reuse::ranges::instance::local::start(&name, memory_kb as u64 * 1024, &config)
-            .is_ok()
+        std::panic::catch_unwind(|| {
+            let Ok(config) = instance_directories(&dirs, system_id, &data_dir) else {
+                return false;
+            };
+            crate::reuse::ranges::instance::local::start(&name, memory_kb as u64 * 1024, &config)
+                .is_ok()
+        })
+        .unwrap_or(false)
     }
     #[cfg(not(target_os = "linux"))]
     {
