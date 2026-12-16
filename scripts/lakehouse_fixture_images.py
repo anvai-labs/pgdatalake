@@ -59,7 +59,7 @@ def mirror_plan(namespace):
         image_digest = image["Id"]
         if not DIGEST.fullmatch(image_digest):
             raise ValueError(f"{source} has an invalid image identifier")
-        destination = f"{namespace}/{service}:{image_digest.removeprefix('sha256:')}"
+        destination = f"{namespace}:{service}-{image_digest.removeprefix('sha256:')}"
         plan.append((service, source, image_digest, destination))
     return plan
 

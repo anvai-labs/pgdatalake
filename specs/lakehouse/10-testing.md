@@ -23,10 +23,11 @@ emulator package for its native Glue/S3 adapter and still runs the Lakekeeper
 interoperability checks against SeaweedFS. The storage adapters use each
 provider's endpoint configuration and share the Iceberg row oracle.
 
-Reuse the generated Parquet payloads and expected rows across the three
-protocols. Materialize each test's Iceberg metadata with the correct root
-and verify it with that provider's native client. Azurite and fake-gcs
-exercise the Azure and Google APIs. Garage is an S3-compatible deployment
+The current Azurite and fake-gcs smoke checks are API-level object
+roundtrips. For broader row-level parity, reuse the generated Parquet
+payloads and expected rows across the three protocols. Materialize each
+test's Iceberg metadata with its provider's root and verify it with the
+native client. Garage is an S3-compatible deployment
 profile and performance candidate. Garage 1.1.0 passed conditional byte
 ranges and the read-only principal control but accepted a repeated
 create-only PUT in the qualification probe. Require the entire storage

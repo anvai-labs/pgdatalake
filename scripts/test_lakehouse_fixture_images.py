@@ -13,7 +13,7 @@ NAMESPACE = "ghcr.io/anvai-labs/pgdatalake-fixtures"
 
 class FixtureImages(unittest.TestCase):
     def manifest(self):
-        return {service: f"{NAMESPACE}/{service}@{DIGEST}" for service in fixtures.DOCKER_HUB_SERVICES}
+        return {service: f"{NAMESPACE}@{DIGEST}" for service in fixtures.DOCKER_HUB_SERVICES}
 
     def test_exports_all_docker_hub_replacements(self):
         manifest = self.manifest()
@@ -38,10 +38,10 @@ class FixtureImages(unittest.TestCase):
     @patch("lakehouse_fixture_images.subprocess.run")
     def test_publish_records_the_destination_digest(self, run):
         run.return_value = subprocess.CompletedProcess([], 0, f"tag: digest: {DIGEST} size: 1024\n")
-        plan = [(service, f"source/{service}:stable", DIGEST, f"{NAMESPACE}/{service}:build")
+        plan = [(service, f"source/{service}:stable", DIGEST, f"{NAMESPACE}:{service}-build")
                 for service in fixtures.DOCKER_HUB_SERVICES]
         self.assertEqual(fixtures.publish(plan), self.manifest())
-        run.assert_any_call(["docker", "tag", DIGEST, f"{NAMESPACE}/s3:build"], check=True)
+        run.assert_any_call(["docker", "tag", DIGEST, f"{NAMESPACE}:s3-build"], check=True)
         run.return_value = subprocess.CompletedProcess([], 0, "no registry digest")
         with self.assertRaisesRegex(ValueError, "registry digest"):
             fixtures.publish(plan)

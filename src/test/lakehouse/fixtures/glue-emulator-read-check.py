@@ -476,11 +476,9 @@ def main(binary, *stream_host, s3_only=False):
                         continue
                     ready = event.get("fields", event)
                     if ready.get("message") == "emulator server information":
-                        if s3_only:
-                            s3_contract(ready)
-                            return
                         env["SSL_CERT_FILE"] = ready["ca_file"]
-                        subprocess.run([sys.executable, __file__, "--worker", str(work / "orders"), *stream_host], env=env,
+                        worker = ["--s3-contract-worker"] if s3_only else ["--worker", str(work / "orders"), *stream_host]
+                        subprocess.run([sys.executable, __file__, *worker], env=env,
                                        input=json.dumps(ready), text=True, check=True)
                         return
                 time.sleep(0.2)
@@ -504,6 +502,8 @@ if __name__ == "__main__":
                bytes.fromhex(receipt), origin, bytes.fromhex(request))
     elif sys.argv[1:2] == ["--worker"]:
         exercise(json.load(sys.stdin), Path(sys.argv[2]), *sys.argv[3:])
+    elif sys.argv[1:2] == ["--s3-contract-worker"]:
+        s3_contract(json.load(sys.stdin))
     elif sys.argv[1:2] == ["--s3-contract"]:
         main(Path(sys.argv[2]).resolve(strict=True), s3_only=True)
     else:

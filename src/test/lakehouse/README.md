@@ -37,14 +37,15 @@ default to their upstream Microsoft and Quay registries.
 From a host with the tested linux/amd64 images cached, preview the mirror
 then publish with credentials for an approved registry namespace. The
 mirror tool reads the source images from the local cache and prints the
-actual destination digests. Use a namespace the PR runners can pull from.
+actual destination digests. All five tagged images share one package so
+its pull access can be managed together.
 
 ```sh
 python3 scripts/lakehouse_fixture_images.py mirror ghcr.io/anvai-labs/pgdatalake-fixtures
 python3 scripts/lakehouse_fixture_images.py mirror ghcr.io/anvai-labs/pgdatalake-fixtures \
   --publish > lakehouse-fixture-images.json
 gh variable set LAKEHOUSE_FIXTURE_IMAGES --repo anvai-labs/pgdatalake \
-  --body-file lakehouse-fixture-images.json
+  < lakehouse-fixture-images.json
 ```
 
 The same manifest can configure a local run in a shell with Docker Compose.
