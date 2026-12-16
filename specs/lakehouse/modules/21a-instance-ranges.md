@@ -268,6 +268,24 @@ The enabled path also skips remote Bloom-filter pruning. Metadata statistics
 continue to prune groups without allocating a remote Bloom-filter payload.
 With accounting disabled the adaptive reader uses its existing policy.
 
+**Reusing funded header bytes (M2).** Within one projected file open,
+the last sequential page-header read can supply the prefix of the next
+exact page-body request. Keep one reference to that already funded buffer,
+at most 8 KiB, clipped to the projected chunk. Take the reference out of
+the slot before the next read. Never share it across opens. Check for
+interrupts and prior storage failure before reuse. A miss, an interior
+overlap or an unrelated next request discards the reference.
+
+The contiguous destination must fit in the open's remaining execution
+window, including the normal tier-byte allowance. Copy the prefix and
+release its reference. A stream still holding the source keeps its
+original debit. If a suffix remains, fund its temporary response separately
+before issuing the range request. The destination owns its debit through
+the final slice. When the destination cannot fit or the temporary request
+cannot be funded, drop the optional assembly and use the original exact
+read. Once a suffix request is issued, propagate failure without retrying
+the whole body. This policy leaves speculative growth disabled.
+
 An eager open obtains its exact length from the declared file size or a
 stat, reserves the whole payload before the body read, and rejects a
 response whose size differs. Session preparation sets up admission before

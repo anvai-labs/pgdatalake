@@ -527,6 +527,19 @@ impl RangedReader {
         if let Some(interrupt) = self.io.read_interrupt() {
             interrupt.check()?;
         }
+        if let Some(error) = self.ahead.storage_failure.get() {
+            return Err(error.clone());
+        }
+        // Use the single-window slot only within this open. Consume it
+        // before another debit, and never hold the lock across storage I/O.
+        let previous = self.ahead.windows.lock().unwrap().legacy.take();
+        if matches!(path, ParquetRangePath::Exact) {
+            if let Some(body) = self.reuse_funded_prefix(budget, &range, previous)? {
+                return Ok(body);
+            }
+        } else {
+            drop(previous);
+        }
         // A tiered socket reply carries a trailing tier byte. It is
         // removed before handoff, but its capacity remains live.
         let permit = budget
@@ -534,8 +547,55 @@ impl RangedReader {
             .inspect_err(|error| {
                 let _ = self.ahead.storage_failure.set(error.clone());
             })?;
-        let data = self.fetch(range, path)?;
-        Ok(permit.into_bytes(data))
+        let start = range.start;
+        let bytes = permit.into_bytes(self.fetch(range, path)?);
+        if matches!(path, ParquetRangePath::SequentialExact) && self.chunk_end(start).is_some() {
+            self.ahead.windows.lock().unwrap().legacy = Some(ReadWindow {
+                start,
+                bytes: bytes.clone(),
+            });
+        }
+        Ok(bytes)
+    }
+
+    /// Parquet asks for a contiguous body after parsing a streaming header.
+    /// Charge the result and the temporary suffix separately, and keep the
+    /// header's own permit alive until the copy completes.
+    fn reuse_funded_prefix(
+        &self,
+        budget: &Arc<ReadBudget>,
+        range: &Range<u64>,
+        previous: Option<ReadWindow>,
+    ) -> Result<Option<Bytes>, StorageError> {
+        let Some((start, prefix)) = previous.and_then(|window| window.intersection(range.clone()))
+        else {
+            return Ok(None);
+        };
+        if start != range.start {
+            return Ok(None);
+        }
+        let length = range.end - start;
+        let Some(result) = budget.claim_local(length.saturating_add(1)) else {
+            return Ok(None);
+        };
+        let filled = prefix.len() as u64;
+        let mut body = Vec::with_capacity(length as usize);
+        body.extend_from_slice(&prefix);
+        drop(prefix);
+        if filled < length {
+            // A refusal here only rules out assembly. No suffix request
+            // has been issued, so retry the original exact demand instead.
+            let scratch = match budget.claim(length - filled + 1) {
+                Ok(permit) => permit,
+                Err(StorageError::MemoryBudgetExhausted(_)) => return Ok(None),
+                Err(error) => return Err(error),
+            };
+            let suffix =
+                scratch.into_bytes(self.fetch(start + filled..range.end, ParquetRangePath::Exact)?);
+            body.extend_from_slice(&suffix);
+        }
+        read_profile::add_exact_overlap(filled, 0);
+        Ok(Some(result.into_bytes(body)))
     }
 
     fn fetch_small_ranges(&self, ranges: &[Range<u64>]) -> Result<Vec<Bytes>, StorageError> {
@@ -8020,6 +8080,134 @@ mod pos_delete_applicability_tests {
             count += 1;
         }
         assert_eq!(count, 64);
+    }
+
+    fn funded_reader(io: &StorageIo, len: u64, credit: u64) -> RangedReader {
+        let cache = Box::leak(Box::new(BlockCache::new(0)));
+        let mut reader = RangedReader::new(io, cache, "data", len);
+        reader.read_budget = Some(ReadBudget::for_test(credit));
+        reader
+            .ahead
+            .projected_chunks
+            .set(std::iter::once(4..len - 8).collect())
+            .unwrap();
+        reader
+    }
+
+    #[test]
+    fn funded_header_reuses_prefix_and_charges_the_last_slice() {
+        let payload: Vec<u8> = (0..=250).cycle().take(240_661).collect();
+        let fixture = RangeFixture::new(payload.clone());
+        let credit = crate::memory::front::MINIMUM_WINDOW;
+        let reader = funded_reader(&fixture.io, payload.len() as u64, credit);
+        let budget = Arc::clone(reader.read_budget.as_ref().unwrap());
+        let mut stream = reader.get_read(4).unwrap();
+        let mut header = [0; 20];
+        stream.read_exact(&mut header).unwrap();
+        assert_eq!(header, payload[4..24]);
+        drop(stream);
+        let body = reader.clone().get_bytes(24, 160_101).unwrap();
+        assert_eq!(&body[..], &payload[24..160_125]);
+        assert_eq!(fixture.ranges(), [4..8196, 8196..160_125]);
+        let tail = body.slice(100..);
+        drop(body);
+        drop(reader);
+        assert_eq!(budget.free(), credit - 160_102);
+        drop(tail);
+        assert_eq!(budget.free(), credit);
+    }
+
+    #[test]
+    fn funded_header_hit_honors_cancellation_and_the_chunk_boundary() {
+        let fixture = RangeFixture::new(vec![42; 1024]);
+        let cancel = crate::storage::ReadCancellation::default();
+        let io = fixture.io.clone().with_cancellation(cancel.clone());
+        let reader = funded_reader(&io, 1024, 4096);
+        let mut stream = reader.get_read(4).unwrap();
+        stream.read_exact(&mut [0; 15]).unwrap();
+        let body = reader.get_bytes(19, 100).unwrap();
+        assert_eq!(&body[..], &[42; 100]);
+        assert_eq!(fixture.ranges(), std::slice::from_ref(&(4..1016)));
+        reader
+            .get_read(200)
+            .unwrap()
+            .read_exact(&mut [0; 9])
+            .unwrap();
+        cancel.cancel();
+        assert!(reader.get_bytes(209, 10).is_err());
+        assert_eq!(fixture.ranges(), [4..1016, 200..1016]);
+    }
+
+    #[test]
+    fn funded_header_scratch_and_destination_are_both_charged_during_io() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::time::{Duration, Instant};
+
+        let fixture = RangeFixture::new(vec![17; 32_768]);
+        let reader = funded_reader(&fixture.io, 32_768, 65_536);
+        let budget = reader.read_budget.as_ref().unwrap();
+        let mut stream = reader.get_read(4).unwrap();
+        stream.read_exact(&mut [0; 20]).unwrap();
+        let held = Arc::new(AtomicBool::new(false));
+        let release = fixture.hold_next_range_and_complete(held.clone());
+        std::thread::scope(|scope| {
+            let read = scope.spawn(|| reader.get_bytes(24, 16_000).unwrap());
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while !held.load(Ordering::Acquire) && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            let free = budget.free();
+            drop(release);
+            let body = read.join().unwrap();
+            assert!(held.load(Ordering::Acquire));
+            assert_eq!(free, 65_536 - 8193 - 16_001 - (16_024 - 8196 + 1));
+            assert_eq!(budget.free(), 65_536 - 8193 - 16_001);
+            assert_eq!(&body[..], &[17; 16_000]);
+        });
+        drop(stream);
+        assert_eq!(budget.free(), 65_536);
+    }
+
+    #[cfg(feature = "host-integration")]
+    #[test]
+    fn funded_header_pressure_preserves_the_original_exact_read() {
+        use crate::memory::front::set_enabled;
+        // No owner can extend the test window. In the first case the
+        // destination cannot coexist with the prefix. In the second only
+        // the temporary suffix would need an additional grant.
+        for credit in [20_001, 29_000] {
+            let fixture = RangeFixture::new(vec![72; 32_768]);
+            let reader = funded_reader(&fixture.io, 32_768, credit);
+            reader
+                .get_read(4)
+                .unwrap()
+                .read_exact(&mut [0; 20])
+                .unwrap();
+            set_enabled(true);
+            let body = reader.get_bytes(24, 20_000);
+            set_enabled(false);
+            assert_eq!(&body.unwrap()[..], &vec![72; 20_000]);
+            assert_eq!(fixture.ranges(), [4..8196, 24..20_024]);
+            assert_eq!(reader.read_budget.as_ref().unwrap().free(), credit);
+        }
+    }
+
+    #[test]
+    fn funded_header_suffix_failure_is_terminal_and_releases_both_claims() {
+        let fixture = RangeFixture::new(vec![19; 32_768]);
+        let reader = funded_reader(&fixture.io, 32_768, 65_536);
+        reader
+            .get_read(4)
+            .unwrap()
+            .read_exact(&mut [0; 20])
+            .unwrap();
+        fixture
+            .fail_next
+            .store(true, std::sync::atomic::Ordering::Release);
+        assert!(reader.get_bytes(24, 16_000).is_err());
+        assert!(reader.get_bytes(24, 16_000).is_err());
+        assert_eq!(fixture.ranges(), [4..8196, 8196..16_024]);
+        assert_eq!(reader.read_budget.as_ref().unwrap().free(), 65_536);
     }
 
     #[test]
