@@ -56,7 +56,7 @@ class Scope:
         """Start `command` inside the scope without waiting for it."""
         argv = ["systemd-run", "--user", "--scope", "-q", f"--unit={self.unit}"]
         for prop in self.properties:
-            argv.append(f"-p {prop}")
+            argv.extend(["-p", prop])
         return subprocess.Popen([*argv, *command], **popen)
 
     def sample(self):

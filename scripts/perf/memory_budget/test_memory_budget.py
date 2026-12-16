@@ -40,6 +40,13 @@ except ImportError:
 
 
 class Cgroup(unittest.TestCase):
+    def test_scope_limits_are_separate_arguments(self):
+        scope = cgroup.Scope("pair", ["CPUQuota=400%", "MemoryMax=1024M"])
+        with mock.patch.object(subprocess, "Popen") as launch:
+            scope.run(["postgres"])
+        self.assertEqual(launch.call_args.args[0][-5:],
+                         ["-p", "CPUQuota=400%", "-p", "MemoryMax=1024M", "postgres"])
+
     FILES = {
         "memory.stat": "anon 7\nfile 44\nkernel 3\nshmem 37\nslab 2\nsock 1\n",
         "memory.events": "low 0\nmax 0\noom 0\noom_kill 0\n",

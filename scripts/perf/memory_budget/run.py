@@ -74,6 +74,8 @@ def main():
     p.add_argument("--output", type=pathlib.Path)
     p.add_argument("--set", action="append", default=[], help="-c name=value for the server")
     p.add_argument("--pss-seconds", type=float, default=0, help="PSS pass length after the workload (0 = none)")
+    p.add_argument("--cpu-cores", type=int, help="scope CPU quota in whole cores")
+    p.add_argument("--memory-mib", type=int, help="scope memory limit in MiB, with swap disabled")
     p.add_argument("--cg-every", type=float, default=0.5)
     p.add_argument("command", nargs=argparse.REMAINDER)
     args = p.parse_args()
@@ -114,7 +116,18 @@ def main():
 
     postmaster = None
     process = None
-    cg = Scope(args.label)
+    properties = []
+    if args.cpu_cores is not None:
+        if args.cpu_cores <= 0:
+            p.error("--cpu-cores must be positive")
+        properties.append(f"CPUQuota={args.cpu_cores * 100}%")
+    if args.memory_mib is not None:
+        if args.memory_mib <= 0:
+            p.error("--memory-mib must be positive")
+        properties.extend([f"MemoryMax={args.memory_mib}M", "MemorySwapMax=0"])
+    cg = Scope(args.label, properties)
+    env["LH_MEMORY_SCOPE"] = args.label
+    receipt["scope_properties"] = properties
     cg_stop = None
     workload_rc = None
     # Only the launch that created the run directory may stop a server in

@@ -44,3 +44,93 @@ parsing, process roles, the run-directory claim and the teardown that
 follows it, the sampler's order, the probe's two-session control); with
 `LH_MEMORY_BUDGET_PG=<pgsql dir>` it also starts real clusters for the
 failure paths. `LH_MEMORY_BUDGET_PORT` moves the harness's port.
+
+## M2a · serial admission controls
+
+Run from the repository root with the fork installed, a systemd user
+session with cgroup v2 CPU and memory controllers, psycopg2 and the
+Python dependencies of the parallel fixture. Use a fresh output path.
+For performance qualification take the rig lock on a quiet host.
+
+    flock -n "$HOME/lh-rig/.rig.lock" python3 scripts/perf/memory_budget/matrix.py \
+        --pg build/tmp_install/usr/local/pgsql --output /tmp/m2-new \
+        --clients 1 4 8 16 --repetitions 2 --warm-waves 3 --slo-ms 1000
+
+Each launch uses a fresh preloaded cluster and one loopback catalog and
+object store. All launches read the same 12 Parquet files of 40,000 rows,
+one table UUID and snapshot. The output retains the corpus and hashes,
+per-launch M0 receipts, settings, raw wave samples in the adjacent
+`.stdout` files and a final `summary.json`. The baseline bypasses admission.
+The enabled arm uses the M1 demand path, including its restrictions on
+prefetch and coalescing. This measures the combined effect of switching
+M1 on. It cannot isolate the cost of ledger operations.
+
+* Cold means the first wave on new clients after ANALYZE in a separate
+  session with the instance cache off. Setup can leave grants pending
+  reconciliation. Concurrent misses can coalesce or hit a peer's fill.
+* Warm waves retain the clients. Reconnect replaces them all before the
+  next full scan. LIMIT 1 then uses the replacement clients. PostgreSQL
+  Gather workers are disabled. A final denial and retry run outside the
+  measured waves.
+* Latency runs from execute through fetch. Quantiles use nearest rank over
+  individual queries within a phase and launch. Throughput divides the
+  query count by the sum of first-start to last-finish wave intervals.
+  A one-second illustrative threshold counts timely results. The short
+  samples cannot establish a tail SLO. Cluster CPU covers each wave,
+  including background work. The full launch interval includes initdb,
+  setup, checks and shutdown.
+* Storage counters cover whole, range, stream and HEAD operations reported
+  by the reader. They exclude catalog requests and cannot price transport
+  retries. The origin runs outside the PostgreSQL cgroup. No cloud price,
+  deployment shape, provider billing trace, network or storage cost inputs
+  were supplied. No dollar or sustained capacity claim follows.
+
+### Shared-host functional run · 2026-12-16
+
+The 16 private launches below ran at low scheduling priority during other
+host work, without reserving the rig. Use them to check accounting and
+answers only. They predate the extra client setting checks and removal of
+inherited PGOPTIONS and PSQL overrides. A subsequent live pair tested those
+controls. The installed fork has the backend sources of `e914d6a233c`.
+The immutable input was snapshot 501 of table
+`b91591dc-d78e-4761-b2e8-cc3ca4ac3d44`. The SHA-256 digests were
+
+| Input | SHA-256 |
+|---|---|
+| postgres | `54e02438b879ba4825ecf8f2970ed560ebfbab6baecde6b59e7f348025daa3b9` |
+| lakehouse.so | `7761c9b29fddcac61cd75d454304ffbfc97c0eb16f46479190e7471d81387a5b` |
+| corpus | `ad0e35337602ef37a798d4f4ca6cda1b310655519f152857bda980d9eaa8bf8a` |
+
+The cold columns count storage operations across the first wave. The peak
+covers the PostgreSQL cgroup. Seconds cover each complete launch.
+
+| Trial | Clients | Admission | Seconds | Peak MiB | Cold requests | Cold bytes |
+|---|---|---|---:|---:|---:|---:|
+| 1 | 1 | baseline | 4.424 | 62.4 | 32 | 2891750 |
+| 1 | 1 | budget | 4.714 | 62.7 | 87 | 3087314 |
+| 1 | 4 | baseline | 4.377 | 125.7 | 112 | 8075021 |
+| 1 | 4 | budget | 4.511 | 126.0 | 318 | 11751454 |
+| 1 | 8 | baseline | 9.993 | 191.1 | 176 | 7940256 |
+| 1 | 8 | budget | 10.032 | 182.9 | 519 | 20973626 |
+| 1 | 16 | baseline | 16.368 | 258.5 | 300 | 8644551 |
+| 1 | 16 | budget | 14.115 | 236.6 | 584 | 17192230 |
+| 2 | 1 | budget | 4.015 | 62.4 | 87 | 3087314 |
+| 2 | 1 | baseline | 3.911 | 63.2 | 32 | 2891750 |
+| 2 | 4 | budget | 4.665 | 124.7 | 290 | 10498213 |
+| 2 | 4 | baseline | 4.350 | 126.4 | 110 | 7435056 |
+| 2 | 8 | budget | 9.707 | 192.5 | 456 | 16924108 |
+| 2 | 8 | baseline | 10.024 | 195.8 | 181 | 9077529 |
+| 2 | 16 | budget | 15.033 | 243.2 | 618 | 19028365 |
+| 2 | 16 | baseline | 14.751 | 264.4 | 308 | 9574065 |
+
+All 696 measured queries passed their answer checks. Every launch rejected
+a warm scan on revocation, returned the expected result on retry and stopped
+without a sampled OOM event. At both cache snapshots each backend accounted
+for 3,974 bytes of metadata on average, or 63,584 bytes total at 16 clients.
+Warm and reconnect scans each averaged 15 storage requests per query in
+every launch. Response bytes averaged 15 warm and 3,986 after reconnect.
+
+Cold requests increased with admission in all eight pairs. Before considering
+defaults, isolate demand reads from admission overhead and measure bounded
+coalescing with all overlapping buffers charged. Repeat with a quiet host,
+controlled origin latency, disjoint hot sets and owner service timings.
