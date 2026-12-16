@@ -1344,3 +1344,187 @@ fn auto_prefix_checks_whole_reads_even_after_validate_disqualified_a_key() {
     ));
     assert!(matches!(held(&origin, MANIFEST), Held::Unqualified));
 }
+
+mod manifest_window {
+    use super::*;
+    use crate::reuse::authority::ReadAuthority;
+    use crate::storage::ReadCancellation;
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    fn setup() -> Origin {
+        let origin = Origin::start(test_origin::table_objects_with(5), METADATA);
+        let _mode = store::test_mode(ReuseMetadata::AutoPrefix);
+        assert_eq!(scan(&origin).1, 5);
+        origin
+    }
+
+    fn plan(origin: &Origin, token: ReadCancellation) -> Result<Vec<String>, StorageError> {
+        let _mode = store::test_mode(ReuseMetadata::AutoPrefix);
+        let _scope = scope::implicit();
+        let obs = origin
+            .client_in(DEFAULT_WAREHOUSE, DEFAULT_KEY, "", "secret-a")
+            .observe(&["analytics"], "events")?;
+        crate::ffi::pg_datalake_core_manifest_validation_set_width(2);
+        let mut authority = obs.authority().clone();
+        let ReadAuthority::Shared { handle, .. } = &mut authority else {
+            panic!("expected a shared handle")
+        };
+        *handle = handle.clone().with_cancellation(token);
+        let scan =
+            || crate::scan::plan_observed(obs.metadata(), None, Some(obs.s3()), None, &authority);
+        let result = scan()?;
+        let mark = origin.mark();
+        assert_eq!(scan()?.tasks.len(), result.tasks.len());
+        assert_eq!(
+            origin.mark(),
+            mark,
+            "a handle hit must not send another request"
+        );
+        Ok(result
+            .tasks
+            .into_iter()
+            .map(|task| task.entry.data_file.file_path)
+            .collect())
+    }
+
+    #[test]
+    fn host_interrupt_is_local_to_the_opted_in_call() {
+        extern "C" fn stop() -> bool {
+            true
+        }
+        let origin = setup();
+        let _mode = store::test_mode(ReuseMetadata::AutoPrefix);
+        let _scope = scope::implicit();
+        let obs = origin
+            .client_in(DEFAULT_WAREHOUSE, DEFAULT_KEY, "", "secret-a")
+            .observe(&["analytics"], "events")
+            .unwrap();
+        crate::ffi::pg_datalake_core_manifest_validation_set_width(4);
+        assert!(matches!(
+            obs.plan_interruptible(None, None, Some(stop)),
+            Err(StorageError::ReadInterrupted)
+        ));
+        assert_eq!(obs.plan(None, None).unwrap().tasks.len(), 5);
+        crate::ffi::pg_datalake_core_manifest_validation_set_width(1);
+        assert_eq!(
+            obs.plan_interruptible(None, None, Some(stop))
+                .unwrap()
+                .tasks
+                .len(),
+            5
+        );
+    }
+
+    fn path(n: usize) -> String {
+        format!("/fixture/table/metadata/mn{n}.avro")
+    }
+
+    #[test]
+    fn bounded_overlap_preserves_list_order_and_handle_hits() {
+        let origin = setup();
+        let mark = origin.mark();
+        let (send, recv) = mpsc::channel();
+        for i in 1..=5 {
+            origin.script(&path(i), Answer::Hold(send.clone()));
+        }
+        std::thread::scope(|s| {
+            let job = s.spawn(|| plan(&origin, ReadCancellation::default()));
+            let next = || {
+                recv.recv_timeout(Duration::from_secs(3))
+                    .expect("missing concurrent probe")
+            };
+            let first = next();
+            let second = next();
+            assert!(
+                recv.recv_timeout(Duration::from_millis(100)).is_err(),
+                "exceeded width two"
+            );
+            second.send(()).unwrap();
+            first.send(()).unwrap();
+            for _ in 0..3 {
+                next().send(()).unwrap();
+            }
+            assert_eq!(
+                job.join().unwrap().unwrap(),
+                (1..=5)
+                    .map(|n| format!("{}/data/a{n}.parquet", test_origin::TABLE))
+                    .collect::<Vec<_>>()
+            );
+        });
+        let requests = origin.since(mark);
+        for n in 1..=5 {
+            let calls: Vec<_> = requests.iter().filter(|r| r.path == path(n)).collect();
+            assert_eq!(calls.len(), 1);
+            assert!(calls[0].if_match.is_some());
+        }
+    }
+
+    #[test]
+    fn interrupted_checks_drop_the_window_before_the_provider_replies() {
+        let origin = setup();
+        let token = ReadCancellation::default();
+        let (send, recv) = mpsc::channel();
+        for i in 1..=2 {
+            origin.script(&path(i), Answer::Hold(send.clone()));
+        }
+        let (done, wait) = mpsc::channel();
+        std::thread::scope(|s| {
+            s.spawn(|| done.send(plan(&origin, token.clone())).unwrap());
+            let _first = recv.recv_timeout(Duration::from_secs(3)).unwrap();
+            let _second = recv.recv_timeout(Duration::from_secs(3)).unwrap();
+            token.cancel();
+            assert!(matches!(
+                wait.recv_timeout(Duration::from_secs(2)),
+                Ok(Err(StorageError::ReadInterrupted))
+            ));
+        });
+    }
+
+    #[test]
+    fn failed_reload_precedes_later_denial_and_both_are_evicted() {
+        let origin = setup();
+        origin.script(&path(1), Answer::DamagedRange);
+        origin.script(&path(1), Answer::PartialWhole(2));
+        origin.script(&path(2), Answer::Status(403));
+        let mark = origin.mark();
+        assert!(matches!(
+            plan(&origin, ReadCancellation::default()),
+            Err(StorageError::Precondition(_))
+        ));
+        let requests = origin.since(mark);
+        assert!(requests
+            .iter()
+            .any(|r| r.path == path(1) && r.is_whole_get()));
+        assert!(requests
+            .iter()
+            .any(|r| r.path == path(2) && r.if_match.is_some()));
+        assert!(!requests.iter().any(|r| r.path == path(3)));
+        let mark = origin.mark();
+        assert_eq!(plan(&origin, ReadCancellation::default()).unwrap().len(), 5);
+        let requests = origin.since(mark);
+        for n in 1..=2 {
+            assert!(requests
+                .iter()
+                .any(|r| r.path == path(n) && r.is_whole_get()));
+        }
+    }
+
+    #[test]
+    fn denial_stops_before_next_window_and_recovery_refetches() {
+        let origin = setup();
+        origin.script(&path(2), Answer::Status(403));
+        let mark = origin.mark();
+        assert!(matches!(
+            plan(&origin, ReadCancellation::default()),
+            Err(StorageError::ReadDenied(_))
+        ));
+        assert!(!origin.since(mark).iter().any(|r| r.path == path(3)));
+        let mark = origin.mark();
+        assert_eq!(plan(&origin, ReadCancellation::default()).unwrap().len(), 5);
+        assert!(origin
+            .since(mark)
+            .iter()
+            .any(|r| r.path == path(2) && r.is_whole_get()));
+    }
+}

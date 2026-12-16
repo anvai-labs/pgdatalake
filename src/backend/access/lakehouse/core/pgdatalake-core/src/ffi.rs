@@ -721,7 +721,11 @@ pub unsafe extern "C" fn pg_datalake_scan_new_guarded_interruptible(
             } else {
                 predicate.as_ref()
             };
-            let plan = observation.plan(selector.as_ref(), file_predicate)?;
+            let plan = observation.plan_interruptible(
+                selector.as_ref(),
+                file_predicate,
+                read_interrupt,
+            )?;
             let (ordinary, shared) = if guard.is_some() {
                 (own_predicate, if fallback_used { None } else { predicate })
             } else {
@@ -3786,6 +3790,11 @@ pub const PG_DATALAKE_REUSE_METADATA_AUTO: i32 = 2;
 pub const PG_DATALAKE_REUSE_METADATA_AUTO_PREFIX: i32 = 3;
 pub const PG_DATALAKE_REUSE_METADATA_OFF: i32 = 0;
 pub const PG_DATALAKE_REUSE_METADATA_VALIDATE: i32 = 1;
+
+#[no_mangle]
+pub extern "C" fn pg_datalake_core_manifest_validation_set_width(width: i32) {
+    crate::reuse::validate::window::set_width(usize::try_from(width).unwrap_or(1));
+}
 
 /// The default of `lakehouse.reuse_max_bytes`, in bytes: 64 MB.
 pub use crate::reuse::store::PG_DATALAKE_REUSE_MAX_BYTES_DEFAULT;

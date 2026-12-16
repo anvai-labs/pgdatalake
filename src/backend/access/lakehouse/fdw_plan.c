@@ -279,6 +279,7 @@ static int	cache_max_kb = 256 * 1024;
 static bool lakehouse_transport_pool = false;
 bool		lakehouse_read_coalescing = true;
 bool		lakehouse_skip_file_head = true;
+static int	manifest_validation_concurrency = 1;
 static int	lakehouse_reuse_metadata = PG_DATALAKE_REUSE_METADATA_AUTO;
 static int	lakehouse_reuse_max_bytes = PG_DATALAKE_REUSE_MAX_BYTES_DEFAULT;
 bool		lakehouse_parallel_small_ranges = false;
@@ -347,6 +348,12 @@ static void
 assign_skip_file_head(bool enabled, void *extra)
 {
 	pg_datalake_core_skip_file_head_set_enabled(enabled);
+}
+
+static void
+assign_manifest_validation_concurrency(int width, void *extra)
+{
+	pg_datalake_core_manifest_validation_set_width(width);
 }
 
 static void
@@ -508,6 +515,13 @@ lakehouse_fdw_plan_guc_init(void)
 							"Allow whole row-group reads above this compressed-byte coverage in basis points.",
 							NULL, &parquet_whole_group_threshold_bps, 10000, 0, 10000,
 							PGC_SUSET, 0, NULL, assign_parquet_whole_group_threshold, NULL);
+	DefineCustomIntVariable("lakehouse.manifest_validation_concurrency",
+							"Maximum simultaneous retained manifest checks per interruptible auto_prefix scan.",
+							NULL,
+							&manifest_validation_concurrency,
+							1, 1, PG_DATALAKE_MANIFEST_VALIDATION_MAX,
+							PGC_USERSET, 0,
+							NULL, assign_manifest_validation_concurrency, NULL);
 	DefineCustomEnumVariable("lakehouse.reuse_metadata",
 							 "Choose automatic S3 metadata validation, explicit conditional validation, or off.",
 							 "Auto checks one byte, object length and ETag. Auto_prefix checks up to 2 KiB with If-Match. Validate requires qualified conditional GET behavior.",

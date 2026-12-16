@@ -1160,7 +1160,15 @@ pub(crate) fn plan_snapshot(
         file.content == DataContent::Data && !file.file_format.eq_ignore_ascii_case("puffin")
     };
     let mut live = Vec::new();
-    for mle in &list_entries {
+    #[cfg(feature = "host-integration")]
+    let mut window = (matches!(scope, SnapshotScope::Ordinary)
+        && authority.owns_statement_handle(&list_io)
+        && list_io.read_interrupt().is_some()
+        && crate::reuse::validate::window::enabled())
+    .then(crate::reuse::validate::window::Window::default);
+    let mut remaining = list_entries.as_slice();
+    while let Some((mle, tail)) = remaining.split_first() {
+        remaining = tail;
         // 13-review #4: a manifest-list entry naming a partition spec the
         // table no longer lists is corrupt metadata — a loud error, never a
         // silent fallback to the default spec (pruning against the wrong
@@ -1190,6 +1198,20 @@ pub(crate) fn plan_snapshot(
             }
             bytes
         } else {
+            #[cfg(feature = "host-integration")]
+            if let Some(window) = &mut window {
+                let later = remaining
+                    .iter()
+                    .take_while(|entry| {
+                        md.partition_specs.is_empty()
+                            || spec_index.contains_key(&entry.partition_spec_id)
+                    })
+                    .map(|entry| open_child(&entry.manifest_path));
+                window.read(&io, &key, later)?
+            } else {
+                crate::reuse::validate::read(&io, &key)?
+            }
+            #[cfg(not(feature = "host-integration"))]
             crate::reuse::validate::read(&io, &key)?
         };
         let (entries, can_prune_by_partition) = manifests.entries(&bytes, mle, spec)?;

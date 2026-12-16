@@ -129,6 +129,37 @@ fn strong(e_tag: &str) -> bool {
     !e_tag.is_empty() && !e_tag.starts_with("W/")
 }
 
+/// A failed generation check requires a fresh whole read. Invalidate
+/// immediately even if an earlier manifest is still waiting for its reply.
+fn accepted(
+    authority: &Authority,
+    key: &str,
+    bytes: &[u8],
+    e_tag: &str,
+    len: u64,
+    reply: Result<(Vec<u8>, ObjectMetadata), StorageError>,
+) -> Result<bool, StorageError> {
+    match reply {
+        Ok((body, meta))
+            if body.len() as u64 == len
+                && bytes.starts_with(&body)
+                && meta.size == bytes.len() as u64
+                && meta.e_tag.as_deref() == Some(e_tag) =>
+        {
+            return Ok(true)
+        }
+        Err(StorageError::Precondition(_)) if store::prefix_enabled() => {}
+        Ok(_) => {}
+        Err(error) => return Err(refused(authority, key, &error).unwrap_or(error)),
+    }
+    drop_entry(authority, key);
+    store::record(Event::Discard);
+    Ok(false)
+}
+
+#[cfg(feature = "host-integration")]
+pub(crate) mod window;
+
 /// Validate under this handle before serving a stored object.
 fn probe(
     io: &StorageIo,
@@ -151,26 +182,10 @@ fn probe(
         } else {
             io.get_range_with_meta(key, 0, len)
         };
-        match reply {
-            Ok((body, meta))
-                if body.len() as u64 == len
-                    && bytes.starts_with(&body)
-                    && meta.size == bytes.len() as u64
-                    && meta.e_tag.as_deref() == Some(e_tag) =>
-            {
-                store::record(Event::Reuse);
-                return Ok((bytes.to_vec(), false));
-            }
-            // The object may have shrunk below the requested range. Never
-            // use a partial response to rebuild it or release the old body.
-            Err(StorageError::Precondition(_)) if prefix => {}
-            Ok(_) => {}
-            Err(error) => {
-                return Err(refused(authority, key, &error).unwrap_or(error));
-            }
+        if accepted(authority, key, bytes, e_tag, len, reply)? {
+            store::record(Event::Reuse);
+            return Ok((bytes.to_vec(), false));
         }
-        drop_entry(authority, key);
-        store::record(Event::Discard);
         return fetch_and_keep(io, authority, key);
     }
     store::record(Event::Probe);

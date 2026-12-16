@@ -82,7 +82,7 @@ impl InventoryCache {
     /// The default is serial. Other clones retain their own ceiling.
     #[must_use]
     pub fn with_validation_concurrency(mut self, width: std::num::NonZeroUsize) -> Self {
-        self.concurrency = width.get().min(8);
+        self.concurrency = width.get().min(super::PG_DATALAKE_MANIFEST_VALIDATION_MAX);
         self
     }
 
@@ -287,9 +287,8 @@ async fn validate_all(
     checks: impl Iterator<Item = impl std::future::Future<Output = Result<(), StorageError>>>,
     concurrency: usize,
 ) -> Result<(), StorageError> {
-    use futures_util::{StreamExt, TryStreamExt};
-    futures_util::stream::iter(checks)
-        .buffered(concurrency)
+    use futures_util::TryStreamExt;
+    super::ordered_checks(checks, concurrency)
         .try_for_each(|()| std::future::ready(Ok(())))
         .await
 }

@@ -23,6 +23,9 @@ even for a prepared plan. To isolate response size, vary `reuse_metadata`
 between `auto` and `auto_prefix` with the statistics source, data probe
 setting, snapshot, cache state and projection held fixed. Use fresh
 backends to avoid a planner memo hit masking the second metadata walk.
+When comparing manifest validation widths, hold `auto_prefix` fixed.
+The statistics memo does not own the execution callback or schedule
+its later validation work ([spec 23](../23-reader-reuse.md#bounded-manifest-validation)).
 
 ## What a table's attribute receives
 

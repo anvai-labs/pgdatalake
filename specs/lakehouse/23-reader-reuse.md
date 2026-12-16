@@ -616,6 +616,44 @@ and fail. Propagate interruption and transport errors. No stale fallback.
 Keep the default one-byte `auto`, explicit 304 `validate`, `off`, cache
 disablement, admission and eviction policies unchanged.
 
+### Bounded manifest validation
+
+2026-12-15 amendment.
+
+After the ordinary scan has checked and decoded its manifest list,
+`lakehouse.manifest_validation_concurrency` (1 through 8, default 1)
+permits a window of conditional checks. Only interruptible opens
+using `reuse_metadata = auto_prefix`, the statement's unbound S3 handle
+and the enabled cache qualify. A planner memo never grants access.
+Bound reads, replacement, per-open handles, ordinary cold reads,
+`auto` and explicit `validate` keep their existing paths.
+
+    fresh manifest list -> root, spec and handle checks
+                        -> up to W retained manifest probes
+                        -> release in list order -> decode -> plan
+                           mismatch -> discard -> checked whole read
+
+Stop a window at an unknown spec, invalid path, different handle,
+duplicate key, handle hit or missing eligible validator. Check every
+child against the table root before issuing its GET. Only overlap the
+bounded checks. Keep the retained bodies by reference. At most W
+prefix responses of up to 2 KiB each plus request state and keys can
+be in flight per open. Whole refetches and Avro decoding remain serial.
+Do not hold a cache lock while waiting. Count each attempted proof,
+including speculative work. A failed scan can issue up to W-1 later
+checks within the same window. No later window may start on failure.
+
+Share the ordered future scheduler with recorded inventory validation.
+A completed denial or removal invalidates that object's retained entry.
+Report failures in manifest order. A later reply cannot publish bytes
+to the handle before its turn. Poll cancellation on the caller's
+thread and drop outstanding work on interruption. Keep the callback
+local to this open, outside the statement memo. Keep width independent
+of the Parquet range and file-open budgets. Range header and body
+timers sum request durations that can overlap. Use elapsed SQL time
+for latency. The [fixture](modules/fixtures/manifest-window.md) checks
+ordering, cancellation and recovery.
+
 ### Policy settings
 
 GUC `lakehouse.reuse_metadata`, enum `auto` (default), `auto_prefix`,

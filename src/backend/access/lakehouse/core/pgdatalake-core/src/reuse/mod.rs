@@ -24,3 +24,16 @@ pub(crate) mod validate;
 mod validate_tests;
 
 pub(crate) mod ranges;
+
+/// Preserve manifest order and keep futures owned by the interruptible
+/// caller, including when the provider completes out of order.
+fn ordered_checks<F: std::future::Future>(
+    checks: impl Iterator<Item = F>,
+    width: usize,
+) -> impl futures_util::Stream<Item = F::Output> {
+    use futures_util::StreamExt;
+    futures_util::stream::iter(checks).buffered(width)
+}
+
+/// Maximum outstanding conditional checks within one manifest walk.
+pub const PG_DATALAKE_MANIFEST_VALIDATION_MAX: usize = 8;

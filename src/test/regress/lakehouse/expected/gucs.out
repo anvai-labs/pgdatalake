@@ -274,12 +274,23 @@ SHOW lakehouse.reuse_metadata;
 
 BEGIN;
 SET LOCAL lakehouse.reuse_metadata = 'auto_prefix';
+SET LOCAL lakehouse.manifest_validation_concurrency = 8;
 DO $$ BEGIN
-    IF current_setting('lakehouse.reuse_metadata') <> 'auto_prefix' THEN
+    IF current_setting('lakehouse.reuse_metadata') <> 'auto_prefix'
+        OR current_setting('lakehouse.manifest_validation_concurrency') <> '8' THEN
         RAISE EXCEPTION 'metadata probe mode was not applied';
     END IF;
 END $$;
 ROLLBACK;
+DO $$ BEGIN
+    IF current_setting('lakehouse.manifest_validation_concurrency') <> '1' THEN
+        RAISE EXCEPTION 'manifest window did not reset to serial';
+    END IF;
+END $$;
+SET lakehouse.manifest_validation_concurrency = 0;
+ERROR:  0 is outside the valid range for parameter "lakehouse.manifest_validation_concurrency" (1 .. 8)
+SET lakehouse.manifest_validation_concurrency = 9;
+ERROR:  9 is outside the valid range for parameter "lakehouse.manifest_validation_concurrency" (1 .. 8)
 SET lakehouse.reuse_metadata = 'root';
 ERROR:  invalid value for parameter "lakehouse.reuse_metadata": "root"
 HINT:  Available values: off, validate, auto, auto_prefix.
