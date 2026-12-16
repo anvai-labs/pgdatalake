@@ -24,6 +24,7 @@
 #include "nodes/makefuncs.h"
 #include "nodes/miscnodes.h"
 #include "nodes/nodeFuncs.h"
+#include "optimizer/cost.h"
 #include "optimizer/optimizer.h"
 #include "parser/parse_oper.h"
 #include "parser/parse_relation.h"
@@ -406,6 +407,36 @@ lakehouse_estimate_group_paths(PlannerInfo *root, RelOptInfo *input, RelOptInfo 
 }
 
 /*
+ * Estimate a serial self-join on one equality before paths exist. Both
+ * sides carry the key and discriminator. Source costs are zero here since
+ * the caller charges the extra scan and the residual test separately.
+ * On both supported hosts initial_cost_hashjoin uses the clause count,
+ * input rows, widths and strategy mask, without inspecting root or quals.
+ */
+static Cost
+self_hash_input_cost(double rows, int width)
+{
+	PathTarget	target = {.type = T_PathTarget};
+	Path		input = {.type = T_Path};
+	RestrictInfo equality = {.type = T_RestrictInfo};
+	JoinPathExtraData extra = {0};
+	JoinCostWorkspace workspace = {0};
+	List	   *clauses;
+
+	if (!enable_hashjoin || rows <= 0)
+		return 0;
+	target.width = width;
+	input.rows = rows;
+	input.pathtarget = &target;
+	extra.pgs_mask = PGS_HASHJOIN | PGS_CONSIDER_NONPARTIAL;
+	clauses = list_make1(&equality);
+	initial_cost_hashjoin(NULL, &workspace, JOIN_INNER, clauses,
+						  &input, &input, &extra, false);
+	list_free(clauses);
+	return workspace.total_cost;
+}
+
+/*
  * Prefer the measured same-key work when available. The marginal fallback
  * excludes the diagonal and assumes independent nulls and values. Charge
  * the alternative for sorting the projected input and at most one output
@@ -422,6 +453,7 @@ prefer_grouping(RangeTblEntry *rte, Var *key, Var *value, int width, int readers
 	LakehouseCteWork grouped = {0};
 	double		n;
 	double		comparisons;
+	int			input_width = get_typlen(key->vartype) + get_typlen(value->vartype);
 	bool		have_groups = lakehouse_group_estimate(rte, key, value, &estimate);
 	bool		measured = have_groups && estimate.has_pairs;
 
@@ -456,9 +488,12 @@ prefer_grouping(RangeTblEntry *rte, Var *key, Var *value, int width, int readers
 	pairs.producer_cost = comparisons * cpu_operator_cost +
 		(measured ? comparisons : pairs.output_rows) * cpu_tuple_cost;
 	if (measured)
+	{
 		pairs.producer_cost += lakehouse_foreign_scan_cost(n, lakehouse_relpages_from_rows(n));
+		pairs.producer_cost += self_hash_input_cost(n, input_width);
+	}
 	grouped.sort_rows = n;
-	grouped.sort_width = get_typlen(key->vartype) + get_typlen(value->vartype);
+	grouped.sort_width = input_width;
 	grouped.producer_cost = n * (2 * cpu_operator_cost + cpu_tuple_cost) + k.distinct * cpu_tuple_cost;
 	return lakehouse_prefer_cte(&pairs, &grouped, width, readers);
 }

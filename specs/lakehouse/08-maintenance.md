@@ -313,8 +313,11 @@ to scope a trial.
   within a retained key, a dominant key or disagreement with full-scan
   counts can disable this fallback. Rare changes may still be missed.
   Unreliable estimates revert to marginal costing. With measured costs,
-  `auto` includes the second serial scan in the join cost. Parallel or
-  cached reads can make this charge too high. Compare representative
+  `auto` includes the second serial scan in the join cost. When hash
+  joins are enabled it also estimates hash build, probe and batching
+  costs using `work_mem` and `hash_mem_multiplier`. PostgreSQL can
+  select a different physical join. Parallel or cached reads can
+  make the serial estimate too high. Compare representative
   executions with `grouped_membership` set to `off`, `auto` and `force`.
   The sample affects cost only and cannot establish an empty result.
   Older pair statistics retain group estimates. Repeat the paired
