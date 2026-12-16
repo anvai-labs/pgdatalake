@@ -11,6 +11,7 @@ import shutil
 import subprocess
 import sys
 from tempfile import TemporaryDirectory, mkdtemp
+import time
 from time import monotonic, perf_counter_ns
 from uuid import uuid4
 
@@ -374,6 +375,172 @@ def memory_control(db, cursor, run, memory):
     return "fork"
 
 
+def sql_one(cur, statement, params=None):
+    cur.execute(statement, params)
+    return cur.fetchone()[0]
+
+
+def parse_size(text):
+    units = {"kB": 1024, "MB": 1024**2, "GB": 1024**3, "B": 1}
+    for unit, factor in units.items():
+        if text.endswith(unit):
+            return int(float(text[: -len(unit)]) * factor)
+    return int(text)
+
+
+def budget_control(cur, traffic, size, files, denied, objects, route, preconditions):
+    """The tracked budget (memory plan M1) on a preloaded server started with
+    lakehouse.memory_total: the owner reports the cap, a scan's retention is
+    funded from it, a backend killed mid-scan loses its grant within the
+    owner's observation window, the reserve and a smaller cap apply on
+    reload (a smaller cap shows debt while credit is held), a cleanly
+    replaced owner carries the table's epoch forward, the pair is no
+    session setting, and enabling or disabling is a restart. Waits for the
+    owner's 30 s observation twice: about a minute."""
+    import threading
+
+    configure(cur, True)
+    cur.execute("SET max_parallel_workers_per_gather=0")
+    db = cur.connection.info.dbname
+    expected = (size, size * (size - 1) // 2, 3)
+
+    def scan(cursor=None):
+        cursor = cursor or cur
+        traffic.clear()
+        cursor.execute(QUERY + "events")
+        assert tuple(map(int, cursor.fetchone())) == expected
+
+    def memory():
+        owner = sql_one(cur, "SELECT lakehouse.cache_memory_stats()->'owner'")
+        return owner and owner.get("memory")
+
+    def wait_for(check, what, seconds=45):
+        deadline = monotonic() + seconds
+        while monotonic() < deadline:
+            document = memory()
+            if document and check(document):
+                return document
+            time.sleep(0.5)
+        raise AssertionError(what)
+
+    # Start from the configuration file's pair, whatever an earlier run left
+    # in postgresql.auto.conf; the owner applies the reset on reload.
+    for statement in ("ALTER SYSTEM RESET lakehouse.memory_total",
+                      "ALTER SYSTEM RESET lakehouse.memory_execution_reserve"):
+        cur.execute(statement)
+    cur.execute("SELECT pg_reload_conf()")
+    assert cur.fetchone() == (True,)
+    # This backend applies its own SIGHUP at its next interrupt check.
+    cur.execute("SELECT pg_sleep(0.5)")
+    total = parse_size(sql_one(cur, "SHOW lakehouse.memory_total"))
+    assert total > 0, "start the server with lakehouse.memory_total in postgresql.conf"
+    # The first eligible scan starts the owner; it reports the cap.
+    scan()
+    document = wait_for(lambda d: d.get("total_bytes") == total, "the owner never reported the cap")
+    assert document["execution_reserve_bytes"] == int(total * 0.25), document
+    print(json.dumps(dict(step="budget_cap", total=total, reserve=document["execution_reserve_bytes"],
+                          epoch=document["epoch"])), flush=True)
+
+    # A scan's retention is funded from the cap while its handle is open,
+    # and goes back when the handle ends.
+    cur.execute("BEGIN")
+    cur.execute("DECLARE held CURSOR FOR " + QUERY + "events")
+    cur.execute("FETCH 1 FROM held")
+    document = wait_for(lambda d: d["records"] > 0, "an open handle retained nothing under the budget")
+    assert document["holders"][0]["pid"] == sql_one(cur, "SELECT pg_backend_pid()"), document
+    funded = document["retention_bytes"] + document["execution_bytes"]
+    cur.execute("CLOSE held")
+    cur.execute("ROLLBACK")
+    wait_for(lambda d: d["records"] == 0, "the handle's end never returned its credit")
+    print(json.dumps(dict(step="budget_handle", funded=funded, records_after=0)), flush=True)
+
+    # The pair is no session setting.
+    for statement in ("SET lakehouse.memory_total = '1GB'", "SET lakehouse.memory_execution_reserve = 0.5",
+                      "SET LOCAL lakehouse.memory_total = '1GB'"):
+        try:
+            cur.execute(statement)
+        except psycopg2.Error as error:
+            assert "cannot be changed" in str(error), error
+        else:
+            raise AssertionError(f"{statement} was accepted")
+
+    # The reserve applies on reload, as a live target.
+    cur.execute("ALTER SYSTEM SET lakehouse.memory_execution_reserve = 0.6")
+    cur.execute("SELECT pg_reload_conf()")
+    assert cur.fetchone() == (True,)
+    document = wait_for(lambda d: d["execution_reserve_bytes"] == int(total * 0.6),
+                        "the reserve reload never reached the owner")
+    print(json.dumps(dict(step="budget_reserve_reload", reserve=document["execution_reserve_bytes"])), flush=True)
+
+    # A backend killed mid-scan loses its grant within the owner's window.
+    # The cap must come from postgresql.conf, not the command line: a
+    # command-line setting outranks ALTER SYSTEM and could never be shrunk.
+    victim = psycopg2.connect(dbname=db)
+    pid = None
+    try:
+        victim.autocommit = True
+        vcur = victim.cursor()
+        configure(vcur, True)
+        vcur.execute("SET max_parallel_workers_per_gather=0")
+        scan(vcur)
+        pid = sql_one(vcur, "SELECT pg_backend_pid()")
+
+        def long_scan():
+            try:
+                vcur.execute("SELECT count(*) FROM events a, events b, events c")
+            except psycopg2.Error:
+                pass
+
+        worker = threading.Thread(target=long_scan, daemon=True)
+        worker.start()
+        held = wait_for(lambda d: any(h["pid"] == pid and h["bytes"] > 0 for h in d["holders"]),
+                        "the long scan never took credit")
+
+        # A cap below the credit held shows the debt, not a reset: the victim
+        # holds only its metadata (data ranges come from the owner), so the
+        # cap goes under that. The value is read back after this backend has
+        # applied its own reload.
+        cur.execute("ALTER SYSTEM SET lakehouse.memory_total = '2kB'")
+        cur.execute("SELECT pg_reload_conf()")
+        assert cur.fetchone() == (True,)
+        cur.execute("SELECT pg_sleep(0.5)")
+        shrunk = parse_size(sql_one(cur, "SHOW lakehouse.memory_total"))
+        document = wait_for(lambda d: d["total_bytes"] == shrunk, "the smaller cap never reached the owner")
+        assert document["debt_bytes"] > 0, document
+        print(json.dumps(dict(step="budget_shrink", total=document["total_bytes"],
+                              held=document["retention_bytes"] + document["execution_bytes"],
+                              debt=document["debt_bytes"])), flush=True)
+
+        assert sql_one(cur, "SELECT pg_terminate_backend(%s)", (pid,))
+        worker.join(30)
+        wait_for(lambda d: not any(h["pid"] == pid for h in d["holders"]),
+                 "the killed backend's credit was never reclaimed")
+        document = wait_for(lambda d: d["debt_bytes"] == 0, "the debt never drained")
+        print(json.dumps(dict(step="budget_killed_backend", held=held["records"], debt_after=0)), flush=True)
+    finally:
+        # A query still running on the victim's thread would block close():
+        # end the backend first, from a connection of its own.
+        if pid is not None:
+            with closing(psycopg2.connect(dbname=db)) as control, control.cursor() as c:
+                c.execute("SELECT pg_terminate_backend(%s)", (pid,))
+        worker.join(30)
+        victim.close()
+
+    # A cleanly replaced owner carries the table's epoch forward.
+    old_epoch = memory()["epoch"]
+    owner_pid = sql_one(cur, "SELECT pid FROM pg_stat_activity WHERE backend_type='lakehouse instance cache'")
+    assert sql_one(cur, "SELECT pg_terminate_backend(%s)", (owner_pid,))
+    scan()
+    document = wait_for(lambda d: d["epoch"] == old_epoch + 1, "no successor owner carried the table", seconds=30)
+    assert not document["recovering"], document
+    cur.execute("ALTER SYSTEM RESET lakehouse.memory_total")
+    cur.execute("ALTER SYSTEM RESET lakehouse.memory_execution_reserve")
+    cur.execute("SELECT pg_reload_conf()")
+    assert cur.fetchone() == (True,)
+    document = wait_for(lambda d: d["total_bytes"] == total, "the reset never reached the owner")
+    print(json.dumps(dict(step="budget_owner_replaced", epoch=document["epoch"])), flush=True)
+
+
 def control(cur, traffic, size, files, denied, objects, route, preconditions):
     db = cur.connection.info.dbname
     expected = (size, size * (size-1) // 2, 3)
@@ -580,6 +747,8 @@ if __name__ == "__main__":
                 fixture.probe(name,Path(tmp),False,False,control=mounts_control)
             elif "--cursor" in sys.argv:
                 fixture.probe(name,Path(tmp),False,False,control=cursor_control,materialize=one_file)
+            elif "--budget" in sys.argv:
+                fixture.probe(name,Path(tmp),False,False,control=budget_control)
             else:
                 fixture.probe(name,Path(tmp),"--large" in sys.argv,False,control=control)
     finally:

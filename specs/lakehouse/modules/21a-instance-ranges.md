@@ -170,11 +170,55 @@ reservations of the specified PID and start time. An owner-epoch change
 preserves all reservations and blocks new ones until the host reconciles each
 booked backend reservation with its exact holder or records the holder's exit.
 
-This prototype exercises those rules in Rust before the PostgreSQL
-integration. The host will authenticate generations and release
-acknowledgements, keep the authoritative state alive across owner death,
-and tie credit to the last reference or completed I/O. Application of the
-cap to cache and transfer allocations depends on that integration.
+**Host integration of the ledger.** The ledger's state lives in a named DSM
+segment, `lakehouse memory admission v1`: a 128-byte header (epoch, the
+identifier sequence, the commit sequence, the limits, the owner's
+generation) and slot-bounded 64-byte records (1024). A transition — a grant
+or a release — is written to its record with the next commit sequence and is
+committed when the header's sequence advances; it is published before its
+reply. A record ahead of the header was interrupted: a grant that never
+committed is not a grant, and a release that never committed leaves its grant
+booked for the backend's retry. A successor owner restores the book with the
+identifier sequence continued, adopts a newer epoch and freezes new grants
+until each booked backend presents itself or its exact generation is
+confirmed gone; the previous owner's credit settles only once its generation
+is confirmed gone; an unreadable book fences new admission until a restart.
+The owner observes booked generations every 30 seconds from `/proc`: no such
+process, or a process started at another time, is gone; a failed read is
+unknown and reclaims nothing.
+
+The owner takes a client's identity from the socket's peer credentials and
+reads its start time itself: nothing on the wire names a holder. A `Reserve`
+carries the owner's epoch as the client last observed it and a replay key; a
+retry after a lost reply returns the first reservation and books nothing
+twice; an older epoch's request is refused. A `Release` names the holder and
+the reservation; a replayed receipt is a no-op; a release no owner
+acknowledged stays pending and is sent to the current owner. Ordinary
+reservations of either class leave the last record to the drain and release
+paths, which take their credit with `Drain` and never need a fresh record.
+
+Backends keep the owner's address for the budget beyond one scan's
+configuration (refreshed at every configuration), and the block cache asks
+for credit before it allocates an entry, with the whole amount first and half
+down to one byte: a grant funds the entry and is released when the entry dies
+(handle end, eviction, capacity change, clear); a refusal skips that optional
+retention, counted as rejected; with no budget the cache keeps its own cap.
+The data ranges an owner serves are not block-cache entries and are not yet
+funded; so are the owner's own transfer buffers and resident entries, the
+metadata store, the private ranges and the read window — each is a further
+allocation site of this integration.
+
+The settings are one cluster configuration authority. `lakehouse.memory_total`
+(bytes; 0, the default, disables the budget) and
+`lakehouse.memory_execution_reserve` (0.25) are reload targets when the
+module is preloaded and fixed at load otherwise, never session settings; the
+owner applies the pair from its own resolved configuration, existing credit
+stays booked and a lower limit shows as debt until it drains; enabling or
+disabling the budget is a restart, and the check hook says so on reload. The
+owner's status document carries the ledger under `memory` (epoch, recovering,
+records, slots, funded bytes by class, the limits, debt, the holders with
+their generations, refusals), which `lakehouse.cache_memory_stats()` reports
+under `owner`.
 
 **Instrumentation (first slice).** Every cache counts, per process, its
 `charged` bytes and entries now; the cumulative `copied` (private copies made

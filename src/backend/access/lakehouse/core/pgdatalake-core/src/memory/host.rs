@@ -108,6 +108,12 @@ pub fn table_bytes(slots: usize) -> Option<usize> {
     HEADER_BYTES.checked_add(slots.checked_mul(RECORD_BYTES)?)
 }
 
+/// The record count of a table of `len` bytes.
+#[must_use]
+pub fn table_slots(len: usize) -> Option<usize> {
+    len.checked_sub(HEADER_BYTES)?.checked_div(RECORD_BYTES)
+}
+
 /// The offset of record `index` in a table of `slots` records.
 #[must_use]
 pub fn record_offset(slots: usize, index: usize) -> Option<usize> {
@@ -270,6 +276,68 @@ pub struct Host<'a> {
     ledger: AdmissionLedger,
     confirmed: Vec<ReconciledReservation>,
     interrupt: Option<Interrupt>,
+    refused: u64,
+}
+
+impl Host<'_> {
+    /// The records the table holds.
+    #[must_use]
+    pub const fn slots(&self) -> usize {
+        self.slots.get()
+    }
+
+    /// The table and the ledger as one document, for the status operation.
+    #[must_use]
+    pub fn document(&self) -> serde_json::Value {
+        let usage = self.usage();
+        let debt = self.debt();
+        let mut holders: Vec<serde_json::Value> = Vec::new();
+        for record in self.committed_records() {
+            if record.state != STATE_FUNDED {
+                continue;
+            }
+            let entry = match record.holder {
+                Holder::Owner => serde_json::json!({"holder": "owner"}),
+                Holder::Backend(backend) => serde_json::json!({
+                    "pid": backend.pid.get(),
+                    "started_at": backend.started_at,
+                }),
+            };
+            match holders
+                .iter_mut()
+                .find(|holder| holder["pid"] == entry["pid"] && holder["holder"] == entry["holder"])
+            {
+                Some(holder) => {
+                    holder["reservations"] = serde_json::json!(holder["reservations"].as_u64().unwrap_or(0) + 1);
+                    holder["bytes"] = serde_json::json!(holder["bytes"].as_u64().unwrap_or(0) + record.bytes);
+                }
+                None => holders.push(serde_json::json!({
+                    "pid": entry["pid"], "holder": entry["holder"], "started_at": entry["started_at"],
+                    "reservations": 1, "bytes": record.bytes,
+                })),
+            }
+        }
+        serde_json::json!({
+            "epoch": self.epoch(),
+            "recovering": self.recovering(),
+            "records": self.records(),
+            "slots": self.slots(),
+            "retention_bytes": usage.retention,
+            "execution_bytes": usage.execution,
+            "total_bytes": u64_at(self.bytes, O_LIMIT_TOTAL),
+            "execution_reserve_bytes": u64_at(self.bytes, O_LIMIT_RESERVE),
+            "debt_bytes": debt.total,
+            "retention_debt_bytes": debt.retention,
+            "drain_free": self.drain_free(),
+            "refused": self.refused,
+            "holders": holders,
+        })
+    }
+
+    fn count_refused(&mut self, error: HostError) -> HostError {
+        self.refused += 1;
+        error
+    }
 }
 
 impl<'a> Host<'a> {
@@ -344,6 +412,7 @@ impl<'a> Host<'a> {
             ledger,
             confirmed: Vec::new(),
             interrupt: None,
+            refused: 0,
         };
         if epoch == table_epoch {
             return Ok(host);
@@ -397,6 +466,12 @@ impl<'a> Host<'a> {
         }
         write_owner(host.bytes);
         Ok(host)
+    }
+
+    /// Let go of the table, which outlives this owner.
+    #[must_use]
+    pub fn into_table(self) -> &'a mut [u8] {
+        self.bytes
     }
 
     /// The epoch this owner acts under.
@@ -478,15 +553,18 @@ impl<'a> Host<'a> {
         bytes: NonZeroU64,
         key: u32,
     ) -> Result<ReservationId, HostError> {
-        self.check(epoch)?;
+        if let Err(error) = self.check(epoch) {
+            return Err(self.count_refused(error));
+        }
         if let Some(id) = self.by_key(holder, key) {
             return Ok(id);
         }
         // Ordinary reservations leave the last record to the drain.
         if self.ledger.records() >= self.slots.get() - 1 {
-            return Err(HostError::Ledger(AdmissionError::LedgerFull));
+            return Err(self.count_refused(HostError::Ledger(AdmissionError::LedgerFull)));
         }
         self.book(holder, class, bytes, key)
+            .map_err(|error| self.count_refused(error))
     }
 
     /// Fund a drain or release path's own buffer on the record ordinary
@@ -499,11 +577,14 @@ impl<'a> Host<'a> {
         holder: Holder,
         bytes: NonZeroU64,
     ) -> Result<ReservationId, HostError> {
-        self.check(self.epoch())?;
+        if let Err(error) = self.check(self.epoch()) {
+            return Err(self.count_refused(error));
+        }
         if !self.drain_free() {
-            return Err(HostError::Ledger(AdmissionError::LedgerFull));
+            return Err(self.count_refused(HostError::Ledger(AdmissionError::LedgerFull)));
         }
         self.book(holder, Class::Execution, bytes, DRAIN_KEY)
+            .map_err(|error| self.count_refused(error))
     }
 
     fn book(
@@ -702,7 +783,33 @@ impl<'a> Host<'a> {
         }
     }
 
-    fn confirm_exit(&mut self, backend: BackendGeneration) {
+    /// Every backend with a reservation still booked.
+    #[must_use]
+    pub fn booked_backends(&self) -> Vec<BackendGeneration> {
+        let mut backends: Vec<BackendGeneration> = self
+            .ids_booked()
+            .into_iter()
+            .filter_map(|holder| match holder {
+                Holder::Backend(backend) => Some(backend),
+                Holder::Owner => None,
+            })
+            .collect();
+        backends.sort();
+        backends.dedup();
+        backends
+    }
+
+    fn ids_booked(&self) -> Vec<Holder> {
+        self.committed_records()
+            .into_iter()
+            .filter(|record| record.state == STATE_FUNDED)
+            .map(|record| record.holder)
+            .collect()
+    }
+
+    /// Recover a generation's reservations once its exit is confirmed. A
+    /// timeout alone is no such observation.
+    pub fn confirm_exit(&mut self, backend: BackendGeneration) {
         for id in self.ids_of(Holder::Backend(backend)) {
             self.settle(Holder::Backend(backend), id);
         }
@@ -741,8 +848,9 @@ fn own_start_ticks() -> i64 {
     start_ticks(std::process::id()).unwrap_or(0)
 }
 
-/// A process's start time from `/proc/<pid>/stat`, when it can be read.
-fn start_ticks(pid: u32) -> Option<i64> {
+/// A process's start time from `/proc/<pid>/stat`, when it can be read:
+/// the unit every generation is written in.
+pub(crate) fn start_ticks(pid: u32) -> Option<i64> {
     let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
     let fields = stat.get(stat.rfind(')')? + 2..)?;
     fields.split_whitespace().nth(19)?.parse().ok()

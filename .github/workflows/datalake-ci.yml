@@ -415,6 +415,16 @@ jobs:
           pg_ctl -D "$MOUNT_PGHOST/data" -l "$MOUNT_PGHOST/server.log" -o "-k $MOUNT_PGHOST -p 52593 -c listen_addresses='' -c shared_preload_libraries=lakehouse -c lakehouse.publisher_enabled=off -c lakehouse.instance_cache_memory=512kB" -w start
           PGHOST="$MOUNT_PGHOST" PGPORT=52593 python3 scripts/perf/instance_cache_probe.py --mounts --restart-fixture "$MOUNT_PGHOST/data"
           pg_ctl -D "$MOUNT_PGHOST/data" -m fast -w stop
+          # the tracked memory budget (module 21a, memory plan M1): the cap
+          # comes from postgresql.conf, never the command line, so a reload
+          # can shrink it; the probe waits for the owner's 30 s observation
+          BUDGET_PGHOST="$RUNNER_TEMP/budget-smoke"
+          mkdir -m 700 "$BUDGET_PGHOST"
+          initdb -D "$BUDGET_PGHOST/data" -A trust -U "$PGUSER" --no-locale
+          echo "lakehouse.memory_total = '64MB'" >> "$BUDGET_PGHOST/data/postgresql.conf"
+          pg_ctl -D "$BUDGET_PGHOST/data" -l "$BUDGET_PGHOST/server.log" -o "-k $BUDGET_PGHOST -p 52594 -c listen_addresses='' -c shared_preload_libraries=lakehouse -c lakehouse.publisher_enabled=off" -w start
+          PGHOST="$BUDGET_PGHOST" PGPORT=52594 python3 scripts/perf/instance_cache_probe.py --budget
+          pg_ctl -D "$BUDGET_PGHOST/data" -m fast -w stop
           python3 src/test/lakehouse/fixtures/cache-counters-check.py
           python3 src/test/lakehouse/fixtures/origin-stats-check.py
           python3 src/test/lakehouse/fixtures/reader-reuse-smoke.py

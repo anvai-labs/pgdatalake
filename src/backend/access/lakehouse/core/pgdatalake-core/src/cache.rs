@@ -13,6 +13,9 @@ use std::sync::{Arc, Mutex, Weak};
 struct Entry {
     bytes: Vec<u8>,
     tick: u64,
+    /// The reservation that funded this entry under the tracked budget
+    /// (memory plan M1); released when the entry dies.
+    budget: Option<u64>,
 }
 
 /// Thread-safe LRU for object bytes and ranges. Keys include the storage
@@ -44,6 +47,8 @@ pub fn clear() {
     #[cfg(feature = "host-integration")]
     crate::reuse::ranges::clear();
     let _released = global().inner.lock().unwrap().reset();
+    global().release_reservations();
+    crate::memory::front::flush_all();
 }
 
 #[derive(Clone, Hash, PartialEq, Eq)]
@@ -58,6 +63,8 @@ struct CacheInner {
     max_bytes: u64,
     map: HashMap<CacheKey, Entry>,
     used: u64,
+    /// Credit of entries that died, returned at the next release pass.
+    reservations: Vec<u64>,
     tick: u64,
     hits: u64,
     misses: u64,
@@ -87,6 +94,7 @@ impl BlockCache {
                 evicted: 0,
                 released: 0,
                 rejected: 0,
+                reservations: Vec::new(),
             })),
         }
     }
@@ -110,9 +118,19 @@ impl BlockCache {
             inner.used -= cost;
             inner.released += cost;
             if inner.used <= max_bytes {
-                inner.map.retain(|_, entry| entry.tick > tick);
+                inner.remove_where(|entry| entry.tick <= tick);
                 break;
             }
+        }
+        drop(inner);
+        self.release_reservations();
+    }
+
+    /// Return the credit of every entry that died since the last call.
+    pub(crate) fn release_reservations(&self) {
+        let reservations = std::mem::take(&mut self.inner.lock().unwrap().reservations);
+        for reservation in reservations {
+            crate::memory::front::release(reservation);
         }
     }
 
@@ -292,19 +310,44 @@ impl BlockCache {
         bytes
     }
 
-    /// Fill an absent entry, evicting by capacity.
+    /// Fill an absent entry, evicting by capacity. Under the tracked
+    /// budget the entry's credit is taken from the owner before the lock,
+    /// and a refusal skips this optional retention (memory plan M1).
     fn fill(&self, io: &StorageIo, sk: CacheKey, bytes: &[u8]) {
         let cost = bytes.len() as u64;
+        if cost == 0 {
+            return;
+        }
+        // Past its own cap, an entry is never taken: counted before any
+        // credit is asked for it.
+        if cost > self.inner.lock().unwrap().max_bytes {
+            self.inner.lock().unwrap().rejected += cost;
+            return;
+        }
+        let credit = crate::memory::front::acquire(cost);
+        let budget = match credit {
+            crate::memory::front::Credit::Granted(reservation) => Some(reservation),
+            crate::memory::front::Credit::Refused => {
+                self.inner.lock().unwrap().rejected += cost;
+                return;
+            }
+            crate::memory::front::Credit::Unbudgeted => None,
+        };
         let mut inner = self.inner.lock().unwrap();
         if cost > inner.max_bytes {
             inner.rejected += cost;
-            return;
-        }
-        if cost == 0 {
+            drop(inner);
+            if let Some(reservation) = budget {
+                crate::memory::front::release(reservation);
+            }
             return;
         }
         // Another miss can fill this key while the store request is in flight.
         if inner.map.contains_key(&sk) {
+            drop(inner);
+            if let Some(reservation) = budget {
+                crate::memory::front::release(reservation);
+            }
             return;
         }
         while cost > inner.max_bytes - inner.used {
@@ -319,6 +362,8 @@ impl BlockCache {
             if let Some(entry) = inner.map.remove(&victim) {
                 inner.used -= entry.bytes.len() as u64;
                 inner.evicted += entry.bytes.len() as u64;
+                // An entry died: its credit goes back at the next release pass.
+                inner.reservations.extend(entry.budget);
             }
         }
         inner.tick += 1;
@@ -328,6 +373,7 @@ impl BlockCache {
             Entry {
                 bytes: bytes.to_vec(),
                 tick,
+                budget,
             },
         );
         inner.used += cost;
@@ -337,6 +383,7 @@ impl BlockCache {
         if let Some(guard) = &io.scope_guard {
             guard.record(&self.inner);
         }
+        self.release_reservations();
     }
 
     /// (hits, misses) — test/diagnostics only.
@@ -419,11 +466,27 @@ pub fn global() -> &'static BlockCache {
 }
 
 impl CacheInner {
+    /// Remove the entries `doomed` names, retiring each.
+    fn remove_where(&mut self, doomed: impl Fn(&Entry) -> bool) {
+        let mut kept = HashMap::with_capacity(self.map.len());
+        let mut dead = Vec::new();
+        for (key, entry) in self.map.drain() {
+            if doomed(&entry) {
+                dead.push(entry);
+            } else {
+                kept.insert(key, entry);
+            }
+        }
+        self.map = kept;
+        self.reservations
+            .extend(dead.into_iter().filter_map(|entry| entry.budget));
+    }
+
     /// Forget every entry: the hit, miss and fetched counters start over,
     /// the release is still counted. Returns the bytes released.
     fn reset(&mut self) -> u64 {
         let released = self.used;
-        self.map.clear();
+        self.remove_where(|_| true);
         self.released += released;
         self.used = 0;
         self.hits = 0;
@@ -439,15 +502,20 @@ impl CacheInner {
     fn forget_scope(&mut self, scope: &str) -> (usize, u64) {
         let mut removed = 0usize;
         let mut freed = 0u64;
-        self.map.retain(|key, entry| {
+        let mut kept = HashMap::with_capacity(self.map.len());
+        let mut dead = Vec::new();
+        for (key, entry) in self.map.drain() {
             if key.storage.as_ref() == scope {
                 removed += 1;
                 freed += entry.bytes.len() as u64;
-                false
+                dead.push(entry);
             } else {
-                true
+                kept.insert(key, entry);
             }
-        });
+        }
+        self.map = kept;
+        self.reservations
+            .extend(dead.into_iter().filter_map(|entry| entry.budget));
         self.used = self.used.saturating_sub(freed);
         self.released += freed;
         (removed, freed)
@@ -491,12 +559,19 @@ impl Drop for ScopeGuard {
             .caches
             .get_mut()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut reservations = Vec::new();
         for cache in caches.iter().filter_map(Weak::upgrade) {
-            cache
+            let mut inner = cache
                 .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .forget_scope(&self.scope);
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            inner.forget_scope(&self.scope);
+            // The handle's end is where its credit goes back.
+            reservations.append(&mut inner.reservations);
         }
+        for reservation in reservations {
+            crate::memory::front::release(reservation);
+        }
+        crate::memory::front::flush_all();
     }
 }
 

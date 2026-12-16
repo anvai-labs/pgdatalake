@@ -649,6 +649,8 @@ loaded later uses fixed defaults.
 | instance_cache | on | Use the instance policy. Superusers can opt out to the private policy. |
 | instance_cache_memory | 512 MiB | Resident range ceiling for the instance, settable up to 1 TiB. Zero disables retention on the instance path. |
 | instance_cache_dirs | '' | Where the instance cache keeps its cold ranges. Empty selects `$TMPDIR/lakehouse-cache` with the automatic limit: a tenth of a mount under 4 GiB, otherwise the larger of 4 GiB and a tenth, never above 32 GiB. `none` disables the disk tier. Otherwise `dir[:limit]` entries separated by commas; a limit is a size or a percentage of the mount and an omitted one the whole volume. Applies on reload ([21a](modules/21a-instance-ranges.md#disk-tier-on-mounts--2026-12-15)). |
+| memory_total | 0 | Hard cap in bytes for tracked lakehouse memory ([21a](modules/21a-instance-ranges.md#memory-budget--2026-12-15)): block-cache retention under the budget and, as the integration proceeds, every tracked allocation. Preloaded, a positive value is a reload target the owner applies live; enabling or disabling requires a restart. Never a session setting. |
+| memory_execution_reserve | 0.25 | Share of `memory_total` that retention may never take; execution may borrow unused retention capacity. Applied with the cap, on reload. |
 | cross_execution_cache | 64 MiB | Private policy memory. Zero purges private data and bypasses both policies for this backend. |
 | disk_cache_max_bytes | 4 GiB | Private spill ceiling. Zero selects private memory only for this backend, the instance policy included. |
 

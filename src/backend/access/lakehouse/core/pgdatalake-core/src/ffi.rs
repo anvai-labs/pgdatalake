@@ -3375,6 +3375,11 @@ pub unsafe extern "C" fn pg_datalake_instance_start(
     dirs: *const c_char,
     system_id: u64,
     data_dir: *const c_char,
+    table: *mut u8,
+    table_len: usize,
+    epoch: u64,
+    total_bytes: u64,
+    reserve_bytes: u64,
 ) -> bool {
     #[cfg(target_os = "linux")]
     {
@@ -3388,12 +3393,33 @@ pub unsafe extern "C" fn pg_datalake_instance_start(
                 borrow_string(data_dir),
             )
         };
+        // The tracked budget's table lives in a named DSM segment, which
+        // outlives this owner; the FFI boundary is where its bytes become a
+        // slice (memory plan M1).
+        let limits = crate::memory::admission::Limits::new(total_bytes, reserve_bytes);
+        let budget = (total_bytes > 0 && !table.is_null() && table_len > 0 && limits.is_some())
+            .then_some((table, table_len));
         std::panic::catch_unwind(|| {
             let Ok(config) = instance_directories(&dirs, system_id, &data_dir) else {
                 return false;
             };
-            crate::reuse::ranges::instance::local::start(&name, memory_kb as u64 * 1024, &config)
-                .is_ok()
+            match budget.map(|(table, len)| unsafe { std::slice::from_raw_parts_mut(table, len) }) {
+                Some(table) => crate::reuse::ranges::instance::local::start_with_table(
+                    &name,
+                    memory_kb as u64 * 1024,
+                    &config,
+                    Some(table),
+                    epoch,
+                    limits,
+                )
+                .is_ok(),
+                _ => crate::reuse::ranges::instance::local::start(
+                    &name,
+                    memory_kb as u64 * 1024,
+                    &config,
+                )
+                .is_ok(),
+            }
         })
         .unwrap_or(false)
     }
@@ -3466,6 +3492,50 @@ pub unsafe extern "C" fn pg_datalake_instance_reconfigure(
 
 /// Once a second: mounts that left or returned, the free-space floor, and
 /// the unlinks a removed mount queued.
+/// The bytes of the tracked budget's table for `slots` records (memory plan
+/// M1). Zero when the size is not representable.
+#[no_mangle]
+pub extern "C" fn pg_datalake_core_memory_table_bytes(slots: u32) -> usize {
+    crate::memory::host::table_bytes(slots as usize).unwrap_or(0)
+}
+
+/// Record the published owner's address for this backend's budget, or
+/// forget it with a NULL path (memory plan M1).
+///
+/// # Safety
+/// `path` must be NULL or a valid NUL-terminated C string.
+#[no_mangle]
+pub unsafe extern "C" fn pg_datalake_instance_owner(path: *const c_char) {
+    #[cfg(target_os = "linux")]
+    {
+        let path = (!path.is_null()).then(|| unsafe { borrow_string(path) });
+        std::panic::catch_unwind(|| crate::reuse::ranges::instance::set_owner(path.as_deref()))
+            .unwrap_or_else(|_| crate::reuse::ranges::instance::set_owner(None));
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = path;
+}
+
+/// Apply the tracked budget's limits as a live target: existing credit
+/// stays booked, a lower limit shows as debt until it drains. A no-op
+/// without a budget, or when the pair is not a limit.
+#[no_mangle]
+pub extern "C" fn pg_datalake_instance_limits(total_bytes: u64, reserve_bytes: u64) {
+    #[cfg(target_os = "linux")]
+    if let Some(limits) = crate::memory::admission::Limits::new(total_bytes, reserve_bytes) {
+        crate::reuse::ranges::instance::local::set_limits(limits);
+    }
+}
+
+/// Observe every booked generation once: a confirmed exit frees its credit,
+/// an unreadable one keeps it. The owner's timer asks for this pass; it
+/// never reclaims by itself.
+#[no_mangle]
+pub extern "C" fn pg_datalake_instance_reconcile() {
+    #[cfg(target_os = "linux")]
+    crate::reuse::ranges::instance::local::reconcile();
+}
+
 #[no_mangle]
 pub extern "C" fn pg_datalake_instance_maintain() {
     #[cfg(target_os = "linux")]

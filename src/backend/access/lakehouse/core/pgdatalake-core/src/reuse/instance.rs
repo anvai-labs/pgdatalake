@@ -1,6 +1,7 @@
 //! Local transport for a single PostgreSQL-owned cache. One bounded request
 //! per connection. The private socket name is supplied by the server only.
 use super::{Id, ReaderCache, Tier};
+use crate::memory::admission::Class;
 use std::cell::RefCell;
 use std::sync::Arc;
 
@@ -13,6 +14,25 @@ pub(crate) struct Client {
 thread_local! {
     static PERMITTED: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
     static CURRENT: RefCell<Option<Client>> = const { RefCell::new(None) };
+    /// The owner's address for this backend's memory budget (memory plan
+    /// M1): the budget belongs to the backend, not to one scan, so the
+    /// address outlives the scan's configuration. Refreshed at every
+    /// configuration, an owner replaced meanwhile is found again.
+    static OWNER: RefCell<Option<Arc<str>>> = const { RefCell::new(None) };
+}
+
+/// Record the owner's address for the budget, or forget it.
+pub(crate) fn set_owner(path: Option<&str>) {
+    OWNER.with_borrow_mut(|owner| *owner = path.filter(|p| !p.is_empty()).map(Into::into));
+}
+
+/// A client for the budget: the owner this backend last knew.
+pub(crate) fn owner_client() -> Option<Client> {
+    let path = OWNER.with_borrow(Clone::clone)?;
+    Some(Client {
+        path: Some(path),
+        partition: [0; 32],
+    })
 }
 
 pub(crate) fn permit(enabled: bool) {
@@ -48,7 +68,61 @@ const MAX_BODY: u64 = 8 * 1024 * 1024;
 /// The host's buffer for it (`lakehouse_instance_status`) is as large.
 pub(crate) const STATUS_MAX: u64 = 16 * 1024;
 
-#[derive(serde::Serialize, serde::Deserialize)]
+/// A reservation request's class, as the wire carries it.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum GrantClass {
+    Retention = 1,
+    Execution = 2,
+    /// The drain's own buffer, admitted on the record ordinary requests
+    /// leave free.
+    Drain = 3,
+}
+
+impl GrantClass {
+    fn from_wire(code: u8) -> Option<Self> {
+        match code {
+            1 => Some(Self::Retention),
+            2 => Some(Self::Execution),
+            3 => Some(Self::Drain),
+            _ => None,
+        }
+    }
+
+    fn class(self) -> Class {
+        match self {
+            Self::Retention | Self::Drain => Class::Retention,
+            Self::Execution => Class::Execution,
+        }
+    }
+}
+
+/// What the owner said when a backend presented itself.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum Budget {
+    /// Grants flow.
+    On,
+    /// No budget is configured: the backend keeps its own caps.
+    Off,
+    /// The owner is reconciling an earlier book; ask again.
+    Recovering,
+}
+
+/// A funded request: the key a retry repeats and the identifier a release
+/// names.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct Grant {
+    pub key: u32,
+    pub id: u64,
+}
+
+thread_local! {
+    static NEXT_KEY: std::cell::Cell<u32> = const { std::cell::Cell::new(1) };
+    /// The owner's epoch as this backend last observed it. Zero before the
+    /// first contact: the owner then treats a request as its own.
+    static EPOCH: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+#[derive(serde::Serialize, serde::Deserialize, Eq, PartialEq)]
 enum Operation {
     Candidate,
     Lookup,
@@ -58,16 +132,55 @@ enum Operation {
     Publish,
     /// The owner's tracked memory as a JSON document (memory plan M0).
     Status,
+    /// The memory budget (memory plan M1): fund a request, acknowledge a
+    /// release, present a backend under its authenticated generation.
+    Reserve,
+    Release,
+    Register,
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
 struct Request {
     op: Operation,
+    #[serde(default)]
     id: Id,
+    #[serde(default)]
     length: u64,
+    #[serde(default)]
     tag: String,
+    #[serde(default)]
     start: u64,
+    #[serde(default)]
     size: u64,
+    /// The owner's epoch as the client last observed it; zero is no epoch.
+    #[serde(default)]
+    epoch: u64,
+    /// A request's replay key, unique for its holder.
+    #[serde(default)]
+    key: u32,
+    /// The reservation a release names.
+    #[serde(default)]
+    reservation: u64,
+    /// A reserve request's class (`GrantClass`).
+    #[serde(default)]
+    class: u8,
+}
+
+impl Request {
+    fn ledger(op: Operation, key: u32, reservation: u64, class: GrantClass) -> Self {
+        Self {
+            op,
+            id: [0; 32],
+            length: 0,
+            tag: String::new(),
+            start: 0,
+            size: 0,
+            epoch: EPOCH.with(std::cell::Cell::get),
+            key,
+            reservation,
+            class: class as u8,
+        }
+    }
 }
 
 impl Client {
@@ -77,7 +190,7 @@ impl Client {
 
     // An empty address means the host selected the server budget but no
     // owner is available. Never multiply its limits by the session count.
-    pub(super) fn available(&self) -> bool {
+    pub(crate) fn available(&self) -> bool {
         self.path.as_deref().is_some_and(|p| !p.is_empty())
     }
 
@@ -90,6 +203,10 @@ impl Client {
                 tag: String::new(),
                 start: 0,
                 size: 0,
+                epoch: 0,
+                key: 0,
+                reservation: 0,
+                class: 0,
             },
             &[],
         )?;
@@ -115,6 +232,10 @@ impl Client {
                 tag: tag.to_owned(),
                 start,
                 size,
+                epoch: 0,
+                key: 0,
+                reservation: 0,
+                class: 0,
             },
             &[],
         )?;
@@ -135,9 +256,96 @@ impl Client {
                 tag: tag.to_owned(),
                 start,
                 size: data.len() as u64,
+                epoch: 0,
+                key: 0,
+                reservation: 0,
+                class: 0,
             },
             data,
         );
+    }
+
+    /// Present this backend under its generation. `None`: no owner answered.
+    pub(crate) fn register(&self) -> Option<Budget> {
+        let reply = self.exchange(
+            &Request::ledger(Operation::Register, 0, 0, GrantClass::Execution),
+            &[],
+        )?;
+        match reply.as_slice() {
+            // Grants flow, under this epoch.
+            [1, epoch @ ..] => {
+                let epoch = u64::from_be_bytes(*epoch.first_chunk::<8>()?);
+                EPOCH.with(|known| known.set(epoch));
+                Some(Budget::On)
+            }
+            // No budget configured.
+            [0] => Some(Budget::Off),
+            // A book still being reconciled, under the epoch it happens in.
+            [2, epoch @ ..] => {
+                let epoch = u64::from_be_bytes(*epoch.first_chunk::<8>()?);
+                EPOCH.with(|known| known.set(epoch));
+                Some(Budget::Recovering)
+            }
+            _ => None,
+        }
+    }
+
+    /// Fund `bytes` under a fresh key.
+    pub(crate) fn reserve(&self, class: GrantClass, bytes: u64) -> Option<Grant> {
+        let key = NEXT_KEY.with(|next| next.replace(next.get().wrapping_add(1).max(1)));
+        self.reserve_with_key(class, bytes, key)
+    }
+
+    /// Fund `bytes` under `key`: a retry after a lost reply returns the
+    /// grant the key already named, and books nothing twice.
+    pub(super) fn reserve_with_key(
+        &self,
+        class: GrantClass,
+        bytes: u64,
+        key: u32,
+    ) -> Option<Grant> {
+        let Request {
+            op,
+            id,
+            length,
+            tag,
+            start,
+            epoch,
+            key,
+            reservation,
+            class,
+            ..
+        } = Request::ledger(Operation::Reserve, key, 0, class);
+        let request = Request {
+            size: bytes,
+            op,
+            id,
+            length,
+            tag,
+            start,
+            epoch,
+            key,
+            reservation,
+            class,
+        };
+        let reply = self.exchange(&request, &[])?;
+        let id = u64::from_be_bytes(*reply.first_chunk::<8>()?);
+        Some(Grant { key, id })
+    }
+
+    /// Acknowledge that the reservation's allocations are free. `Some(bool)`:
+    /// whether it was booked; a replayed receipt is `Some(false)`.
+    pub(crate) fn release(&self, id: u64) -> Option<bool> {
+        let reply = self.exchange(
+            &Request::ledger(Operation::Release, 0, id, GrantClass::Execution),
+            &[],
+        )?;
+        Some(*reply.first()? == 1)
+    }
+
+    #[cfg(test)]
+    fn exchange_raw(&self, request: &Request) -> Option<Vec<u8>> {
+        self.exchange(request, &[])
     }
 
     fn exchange(&self, request: &Request, body: &[u8]) -> Option<Vec<u8>> {
@@ -159,10 +367,14 @@ impl Client {
 #[cfg(target_os = "linux")]
 pub(crate) mod local {
     use super::super::{cold, locked, segments, spill};
-    use super::{Operation, ReaderCache, Request, MAX_BODY, STATUS_MAX};
+    use super::{GrantClass, Operation, ReaderCache, Request, MAX_BODY, STATUS_MAX};
+    use crate::memory::admission::{BackendGeneration, Limits, ReservationId};
+    use crate::memory::host::{self, Host, Liveness};
     use std::cell::RefCell;
     use std::io::{self, Read, Write};
+    use std::num::NonZeroU32;
     use std::os::fd::AsRawFd;
+    use std::os::unix::fs::MetadataExt;
     use std::os::unix::net::{UnixListener, UnixStream};
     use std::sync::Arc;
     use std::time::Duration;
@@ -204,6 +416,9 @@ pub(crate) mod local {
             Operation::Lookup => request.size,
             Operation::LookupTier => request.size + 1,
             Operation::Status => STATUS_MAX,
+            Operation::Reserve => 8,
+            Operation::Release => 1,
+            Operation::Register => 9,
         };
         if u64::from(size) > limit {
             return Err(io::ErrorKind::InvalidData.into());
@@ -213,7 +428,87 @@ pub(crate) mod local {
         Ok(result)
     }
 
-    fn serve(mut stream: UnixStream, cache: &ReaderCache) -> io::Result<()> {
+    /// The owner's memory budget: off, fenced (unreadable), or live.
+    enum Memory {
+        Off,
+        Fenced(String),
+        On(Host<'static>),
+    }
+
+    struct Owner {
+        cache: ReaderCache,
+        memory: Memory,
+    }
+
+    /// The client's generation as the kernel names it: the peer credentials
+    /// of the socket, and the start time this process reads itself. A
+    /// client of another user, or one whose start time cannot be read, is
+    /// not admitted.
+    fn peer_generation(stream: &UnixStream) -> Option<BackendGeneration> {
+        let credentials = rustix::net::sockopt::socket_peercred(stream).ok()?;
+        let own_uid = std::fs::metadata("/proc/self").ok()?.uid();
+        (credentials.uid.as_raw() == own_uid).then_some(())?;
+        let pid = u32::try_from(credentials.pid.as_raw_pid()).ok()?;
+        Some(BackendGeneration {
+            pid: NonZeroU32::new(pid)?,
+            started_at: host::start_ticks(pid)?,
+        })
+    }
+
+    /// The memory operations. An empty reply is a refusal or an absence;
+    /// the client never infers credit from it.
+    fn ledger(stream: &UnixStream, memory: &mut Memory, request: &Request) -> io::Result<Vec<u8>> {
+        let Memory::On(host) = memory else {
+            // No budget to grant from: said plainly, so a client does not wait.
+            return Ok(vec![0]);
+        };
+        let Some(backend) = peer_generation(stream) else {
+            return Ok(Vec::new());
+        };
+        // Zero is a client's first contact; otherwise the epoch it remembers.
+        let epoch = if request.epoch == 0 {
+            host.epoch()
+        } else {
+            request.epoch
+        };
+        let holder = crate::memory::admission::Holder::Backend(backend);
+        Ok(match request.op {
+            Operation::Reserve => {
+                let Some(class) = GrantClass::from_wire(request.class) else {
+                    return Ok(Vec::new());
+                };
+                let Some(bytes) = std::num::NonZeroU64::new(request.size) else {
+                    return Ok(Vec::new());
+                };
+                let granted = match class {
+                    GrantClass::Drain => host.reserve_drain(holder, bytes),
+                    GrantClass::Retention | GrantClass::Execution => {
+                        host.reserve_at_epoch(epoch, holder, class.class(), bytes, request.key)
+                    }
+                };
+                match granted {
+                    Ok(id) => id.get().to_be_bytes().to_vec(),
+                    Err(_) => Vec::new(),
+                }
+            }
+            Operation::Release => {
+                let released = host
+                    .release_at_epoch(epoch, holder, ReservationId::from(request.reservation))
+                    .unwrap_or(false);
+                vec![u8::from(released)]
+            }
+            Operation::Register => {
+                host.registered(backend);
+                let answer = if host.recovering() { 2 } else { 1 };
+                let mut reply = vec![answer];
+                reply.extend_from_slice(&host.epoch().to_be_bytes());
+                reply
+            }
+            _ => Vec::new(),
+        })
+    }
+
+    fn serve(mut stream: UnixStream, owner: &mut Owner) -> io::Result<()> {
         configure(&stream)?;
         let mut count = [0; 2];
         stream.read_exact(&mut count)?;
@@ -222,6 +517,7 @@ pub(crate) mod local {
             .get_mut(..usize::from(u16::from_be_bytes(count)))
             .ok_or(io::ErrorKind::InvalidData)?;
         stream.read_exact(buffer)?;
+        let request: Request = serde_json::from_slice(buffer)?;
         let Request {
             op,
             id,
@@ -229,22 +525,30 @@ pub(crate) mod local {
             tag,
             start,
             size,
-        } = serde_json::from_slice(buffer)?;
+            ..
+        } = &request;
+        let ledger_operation = matches!(
+            op,
+            Operation::Reserve | Operation::Release | Operation::Register
+        );
         if !matches!(op, Operation::Candidate | Operation::Status)
-            && (size == 0
-                || size > MAX_BODY
-                || start.checked_add(size).is_none_or(|end| end > length)
-                || !super::super::store::s3_validator(&tag))
+            && !ledger_operation
+            && (*size == 0
+                || *size > MAX_BODY
+                || start.checked_add(*size).is_none_or(|end| end > *length)
+                || !super::super::store::s3_validator(tag))
         {
             return Err(io::ErrorKind::InvalidData.into());
         }
         let result = match op {
-            Operation::Candidate => cache
-                .candidate(&id)
+            Operation::Candidate => owner
+                .cache
+                .candidate(id)
                 .map(|(n, tag)| [n.to_be_bytes().as_slice(), tag.as_bytes()].concat()),
-            Operation::Lookup => cache.lookup(&id, length, &tag, start, size),
+            Operation::Lookup => owner.cache.lookup(id, *length, tag, *start, *size),
             Operation::LookupTier => {
-                if let Some((tier, data)) = cache.lookup_tier(&id, length, &tag, start, size) {
+                if let Some((tier, data)) = owner.cache.lookup_tier(id, *length, tag, *start, *size)
+                {
                     stream.write_all(&((data.len() as u32) + 1).to_be_bytes())?;
                     stream.write_all(&data)?;
                     return stream.write_all(&[match tier {
@@ -255,24 +559,62 @@ pub(crate) mod local {
                 None
             }
             Operation::Publish => {
-                let mut bytes = vec![0; size as usize];
+                let mut bytes = vec![0; *size as usize];
                 stream.read_exact(&mut bytes)?;
-                cache.publish(id, length, &tag.into(), start, &bytes);
+                owner
+                    .cache
+                    .publish(*id, *length, &tag.as_str().into(), *start, &bytes);
                 None
             }
-            Operation::Status => Some(cache.status_json().into_bytes()),
+            Operation::Status => Some(owner.status_json().into_bytes()),
+            Operation::Reserve | Operation::Release | Operation::Register => {
+                Some(ledger(&stream, &mut owner.memory, &request)?)
+            }
         }
         .unwrap_or_default();
         stream.write_all(&(result.len() as u32).to_be_bytes())?;
         stream.write_all(&result)
     }
 
-    thread_local! {
-        static SERVER: RefCell<Option<(UnixListener,ReaderCache)>> = const {RefCell::new(None)};
+    impl Owner {
+        /// The status document with the budget under `memory`: null without
+        /// one, the reason when the table is fenced.
+        fn status_json(&self) -> String {
+            let stats = self.cache.memory_stats();
+            let (budget, charged) = cold(&locked(&self.cache.pool).disk).usage();
+            let memory = match &self.memory {
+                Memory::Off => "null".to_owned(),
+                Memory::Fenced(reason) => format!("{{\"fenced\": {reason:?}}}"),
+                Memory::On(host) => host.document().to_string(),
+            };
+            format!(
+                "{{{}, \"cold_budget\": {budget}, \"cold_charged\": {charged}, \"memory\": {memory}}}",
+                stats.to_json()[1..].trim_end_matches('}')
+            )
+        }
     }
 
-    /// Serve one owner whose cold ranges live on the configured mounts.
+    thread_local! {
+        static SERVER: RefCell<Option<(UnixListener, Owner)>> = const {RefCell::new(None)};
+    }
+
+    /// Serve one owner whose cold ranges live on the configured mounts,
+    /// without a memory budget.
     pub(crate) fn start(path: &str, memory: u64, cfg: &segments::Config) -> io::Result<()> {
+        start_with_table(path, memory, cfg, None, 0, None)
+    }
+
+    /// Serve one owner under `epoch`, admitting against the table when a
+    /// budget is configured. A table the owner cannot read leaves the
+    /// budget fenced, which the status document reports.
+    pub(crate) fn start_with_table(
+        path: &str,
+        memory: u64,
+        cfg: &segments::Config,
+        table: Option<&'static mut [u8]>,
+        epoch: u64,
+        limits: Option<Limits>,
+    ) -> io::Result<()> {
         let space = Arc::new(segments::SystemSpace);
         let store = segments::Store::open(cfg, space);
         let listener = UnixListener::bind(path)?;
@@ -280,17 +622,35 @@ pub(crate) mod local {
             let _ = std::fs::remove_file(path);
             return Err(error);
         }
-        SERVER.set(Some((listener, ReaderCache::with_store(memory, store))));
+        let budget = match (table, limits) {
+            (Some(bytes), Some(limits)) => {
+                let slots = host::table_slots(bytes.len())
+                    .and_then(std::num::NonZeroUsize::new)
+                    .ok_or(io::ErrorKind::InvalidInput)?;
+                match Host::attach(bytes, epoch, limits, slots) {
+                    Ok(host) => Memory::On(host),
+                    Err(refused) => Memory::Fenced(format!("{refused:?}")),
+                }
+            }
+            _ => Memory::Off,
+        };
+        SERVER.set(Some((
+            listener,
+            Owner {
+                cache: ReaderCache::with_store(memory, store),
+                memory: budget,
+            },
+        )));
         Ok(())
     }
 
     /// Act on the mounted store of this process, when it owns one.
     fn with_store(action: impl FnOnce(&mut segments::Store)) {
         SERVER.with_borrow_mut(|owner| {
-            let Some((_, cache)) = owner.as_ref() else {
+            let Some((_, owner)) = owner.as_ref() else {
                 return;
             };
-            let disk = locked(&cache.pool).disk.clone();
+            let disk = locked(&owner.cache.pool).disk.clone();
             let mut tier = cold(&disk);
             if let spill::Disk::Mounts(store) = &mut *tier {
                 action(store);
@@ -314,6 +674,40 @@ pub(crate) mod local {
         warning
     }
 
+    /// Apply new limits as a live target. A no-op without a budget.
+    pub(crate) fn set_limits(limits: Limits) {
+        SERVER.with_borrow_mut(|owner| {
+            if let Some((
+                _,
+                Owner {
+                    memory: Memory::On(host),
+                    ..
+                },
+            )) = owner.as_mut()
+            {
+                let _ = host.set_limits(limits);
+            }
+        });
+    }
+
+    /// Observe every booked generation: a confirmed exit frees its credit;
+    /// an unreadable one keeps it. A timer only asks for this pass.
+    pub(crate) fn reconcile() {
+        SERVER.with_borrow_mut(|owner| {
+            let Some((_, owner)) = owner.as_mut() else {
+                return;
+            };
+            let Memory::On(host) = &mut owner.memory else {
+                return;
+            };
+            for backend in host.booked_backends() {
+                if host::probe_generation(backend) == Liveness::Gone {
+                    host.confirm_exit(backend);
+                }
+            }
+        });
+    }
+
     /// Ask the published owner for its status document. None when no owner
     /// is published or it does not answer.
     pub(crate) fn status(path: &str) -> Option<Vec<u8>> {
@@ -326,6 +720,10 @@ pub(crate) mod local {
                 tag: String::new(),
                 start: 0,
                 size: 0,
+                epoch: 0,
+                key: 0,
+                reservation: 0,
+                class: 0,
             },
             &[],
         )
@@ -341,15 +739,15 @@ pub(crate) mod local {
     }
 
     pub(crate) fn tick() -> bool {
-        SERVER.with_borrow(|owner| {
-            let Some((listener, cache)) = owner else {
+        SERVER.with_borrow_mut(|owner| {
+            let Some((listener, owner)) = owner else {
                 return false;
             };
             let Ok((stream, _)) = listener.accept() else {
                 return false;
             };
             // A disconnected or malformed peer discards just this request.
-            let _ = serve(stream, cache);
+            let _ = serve(stream, owner);
             true
         })
     }
@@ -357,4 +755,19 @@ pub(crate) mod local {
     pub(crate) fn stop() {
         SERVER.set(None);
     }
+
+    /// Stop the owner and hand its table back, as shared memory outlives it.
+    #[cfg(test)]
+    pub(crate) fn stop_with_table() -> Option<&'static mut [u8]> {
+        let (listener, owner) = SERVER.take()?;
+        drop(listener);
+        match owner.memory {
+            Memory::On(host) => Some(host.into_table()),
+            Memory::Off | Memory::Fenced(_) => None,
+        }
+    }
 }
+
+#[cfg(all(test, feature = "host-integration"))]
+#[path = "instance_tests.rs"]
+mod instance_tests;
