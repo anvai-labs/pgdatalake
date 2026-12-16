@@ -97,7 +97,13 @@ class Qualification(unittest.TestCase):
                             for value in pins.values()))
         override = {service: value.replace("ghcr.io/", "fixtures.example/", 1)
                     for service, value in pins.items()}
-        scenarios = (("", pins, "uses-ghcr=true"), (json.dumps(override), override, ""))
+        explicit_https = {service: value.replace("ghcr.io/", "ghcr.io:443/", 1)
+                          for service, value in pins.items()}
+        scenarios = (
+            ("", pins, "uses-ghcr=true"),
+            (json.dumps(explicit_https), pins, "uses-ghcr=true"),
+            (json.dumps(override), override, ""),
+        )
         with TemporaryDirectory() as directory:
             environment = Path(directory) / "github-env"
             for input_value, manifest, output in scenarios:
@@ -110,10 +116,13 @@ class Qualification(unittest.TestCase):
                         dict(line.split("=", 1) for line in environment.read_text().splitlines()),
                         fixture_images.digest_pinned_environment(manifest),
                     )
-            environment.write_text("")
-            invalid = run(select, FIXTURE_IMAGES="{}", GITHUB_ENV=str(environment))
-            self.assertNotEqual(invalid.returncode, 0)
-            self.assertEqual(environment.read_text(), "")
+            duplicate = json.dumps(pins).removesuffix("}") + f', "s3": "{pins["s3"]}"}}'
+            for malformed in ("{}", duplicate):
+                with self.subTest(malformed=malformed):
+                    environment.write_text("")
+                    invalid = run(select, FIXTURE_IMAGES=malformed, GITHUB_ENV=str(environment))
+                    self.assertNotEqual(invalid.returncode, 0)
+                    self.assertEqual(environment.read_text(), "")
 
     def test_independent_lanes_and_required_check(self):
         integration = ("aws-storage-contract", "fork-tests", "stock-tests")

@@ -31,17 +31,30 @@ NAMESPACE = re.compile(rf"{REGISTRY}(?:/{IMAGE_COMPONENT})+")
 DIGEST = re.compile(r"sha256:[0-9a-f]{64}")
 
 
+def fixture_manifest(pairs):
+    manifest = {}
+    for service, image in pairs:
+        if service in manifest:
+            raise ValueError(f"duplicate fixture service {service}")
+        manifest[service] = image
+    return manifest
+
+
 def digest_pinned_environment(manifest):
     missing = set(DOCKER_HUB_SERVICES) - manifest.keys()
     extra = manifest.keys() - IMAGE_VARIABLES.keys()
     if missing or extra:
         raise ValueError(f"missing services {sorted(missing)}, unknown services {sorted(extra)}")
+    environment = {}
     for service, image in manifest.items():
         name, separator, digest = image.partition("@") if isinstance(image, str) else ("", "", "")
         if not separator or not NAMESPACE.fullmatch(name) or not DIGEST.fullmatch(digest):
             raise ValueError(f"{service} requires a registry image pinned by SHA-256 digest")
-    return {IMAGE_VARIABLES[service]: manifest[service]
-            for service in IMAGE_VARIABLES if service in manifest}
+        # The workflow logs in to the canonical Docker credential key.
+        if name.startswith("ghcr.io:443/"):
+            image = "ghcr.io/" + image.removeprefix("ghcr.io:443/")
+        environment[IMAGE_VARIABLES[service]] = image
+    return environment
 
 
 def mirror_plan(namespace):
@@ -94,7 +107,7 @@ def main():
     args = parser.parse_args()
 
     if args.command == "environment":
-        manifest = json.load(sys.stdin)
+        manifest = json.load(sys.stdin, object_pairs_hook=fixture_manifest)
         if not isinstance(manifest, dict):
             raise ValueError("the fixture image manifest must be a JSON object")
         for name, image in digest_pinned_environment(manifest).items():
