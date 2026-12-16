@@ -55,6 +55,7 @@ jobs:
           python -m pip install 'jsonschema[format-nongpl]==4.23.0' 'pyiceberg[sql-sqlite,pyarrow]==0.10.0' 'pyarrow==20.0.0' 'pyyaml==6.0.3'
           python scripts/test_lakehouse_ci.py -v
           python scripts/test_reader_conformance.py -v
+          python -m unittest discover -s scripts/perf -p test_embedded_projection.py -v
           pin=$(python scripts/reader_conformance.py build "$RUNNER_TEMP/candidate")
           python scripts/reader_conformance.py unpack "$RUNNER_TEMP/candidate" reader "$RUNNER_TEMP/kit" --sha256 "$pin"
           python "$RUNNER_TEMP/kit/scripts/qualification/test_run_input.py" -v

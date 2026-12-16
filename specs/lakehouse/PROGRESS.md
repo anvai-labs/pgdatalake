@@ -6,6 +6,10 @@
 [Local checks](modules/fixtures/portable-plan.md) cover boundaries, Cargo
 features and incremental stock build inputs. Release gates remain open.
 
+The [local projection control](modules/fixtures/embedded-projection.json)
+matched the PyIceberg reference at SF1 and SF10 in both installed wheels
+and Python DuckDB. No comparative timing or cost result.
+
 ## Benchmark accounting
 
 2026-12-15 · The [launch model](../../scripts/perf/aws-cost.md) prices

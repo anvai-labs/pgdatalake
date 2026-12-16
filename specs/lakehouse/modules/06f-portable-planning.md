@@ -90,3 +90,30 @@ and cost claims for correctness-only trials, contention, incomplete
 metering or unequal inputs. An embedded scan cannot establish SQL engine,
 distributed execution or service performance. PostgreSQL and ProximaDB
 each require a separate experiment with their own matching frontend.
+
+### First correctness control · 2026-12-16
+
+The [projection control](../../../scripts/perf/embedded_projection.py)
+opens a trusted, immutable local Iceberg v2 publication. Run separately
+in each installed wheel environment. Supply a JSON object keyed by
+`store_sales`, with the approved directory `root`, matching file URI
+`published_root`, `metadata_uri` below its metadata directory, lowercase
+`metadata_sha256`, `table_uuid`, decimal string `snapshot_id` and integer
+`schema_id`. Use the current snapshot and its current schema. This fixture
+expects an optional long column named `ss_sold_date_sk` of low cardinality.
+The binding, manifest hierarchy, file locations and content must be trusted
+and frozen by the operator. An in-process test grant and a metadata digest
+alone cannot establish that property. Never use untrusted tables as input.
+
+```sh
+python scripts/perf/embedded_projection.py "$bindings" --duckdb
+```
+
+Use PyIceberg and Arrow for the reference. DuckDB and its preinstalled
+Iceberg extension are optional. The two consumers drain the projected column
+and compare every value count, including NULL, against the reference.
+Memory for the histogram grows with distinct keys. This control cannot
+test row order, general joins, parallel scheduling or remote cache reuse.
+It reports elapsed time for the combined verification run including imports
+of the readers, hashing and the oracle. It cannot rank engines or establish
+a speedup. See [local records](fixtures/embedded-projection.json).
