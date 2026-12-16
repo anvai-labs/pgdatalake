@@ -51,6 +51,10 @@ pub enum StorageError {
     /// The provider refused a conditional read (HTTP 412): the object is not
     /// the one `If-Match` named. Distinct for the same reason as `Conflict`.
     Precondition(String),
+    /// The tracked memory budget (memory plan M1) could not fund even the
+    /// minimum validated read window. The host maps it to SQLSTATE 53400 by
+    /// its message prefix, which must stay `lakehouse memory budget exhausted`.
+    MemoryBudgetExhausted(String),
 }
 
 impl std::fmt::Display for StorageError {
@@ -62,6 +66,9 @@ impl std::fmt::Display for StorageError {
             StorageError::Decode(m) => write!(f, "storage decode error: {m}"),
             StorageError::Config(m) => write!(f, "storage config error: {m}"),
             StorageError::ReadInterrupted => write!(f, "storage read interrupted"),
+            StorageError::MemoryBudgetExhausted(what) => {
+                write!(f, "lakehouse memory budget exhausted: {what}")
+            }
             StorageError::Conflict(m) => write!(f, "storage conflict: {m}"),
             StorageError::CommitStateUnknown(m) => write!(f, "catalog commit outcome unknown: {m}"),
             StorageError::CertifiedTarget(m) => {

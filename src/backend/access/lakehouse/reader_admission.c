@@ -311,6 +311,22 @@ acquire_admission(int request, LakehouseFileOpen *cursor)
 	}
 }
 
+int
+lakehouse_rows_error_sqlstate(const char *message, int otherwise)
+{
+	static const char budget[] = "lakehouse memory budget exhausted";
+
+	if (strncmp(message, budget, sizeof(budget) - 1) == 0)
+	{
+		/*
+		 * 53400: in PostgreSQL 20's table, configuration_limit_exceeded —
+		 * the configured cap could not fund a validated read window.
+		 */
+		return ERRCODE_CONFIGURATION_LIMIT_EXCEEDED;
+	}
+	return otherwise;
+}
+
 RowsHandle *
 lakehouse_open_admitted_file(ScanSession *session, uint64 task, const char *projection,
 							 LakehouseFileOpen *cursor,

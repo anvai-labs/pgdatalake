@@ -297,7 +297,7 @@ analyze_fill_values(TupleDesc tupdesc, const PgDatalakeRowBatch *batch,
 
 			if (text == NULL)
 				ereport(ERROR,
-						(errcode(ERRCODE_DATA_EXCEPTION),
+						(errcode(lakehouse_rows_error_sqlstate(cell_err, ERRCODE_DATA_EXCEPTION)),
 						 errmsg("lakehouse: ANALYZE row read failed in task %llu: %s",
 								(unsigned long long) task,
 								cell_err[0] != '\0' ? cell_err : "unknown error")));
@@ -424,7 +424,7 @@ lakehouse_AcquireSampleRows(Relation rel, int elevel,
 			CHECK_FOR_INTERRUPTS();
 			if (rh == NULL)
 				ereport(ERROR,
-						(errcode(ERRCODE_DATA_EXCEPTION),
+						(errcode(lakehouse_rows_error_sqlstate(errbuf, ERRCODE_DATA_EXCEPTION)),
 						 errmsg("lakehouse: ANALYZE could not open task %llu: %s",
 								(unsigned long long) task,
 								errbuf[0] != '\0' ? errbuf : "unknown error")));
@@ -440,7 +440,7 @@ lakehouse_AcquireSampleRows(Relation rel, int elevel,
 				nst = lakehouse_next_nonempty_batch(rh, &batch, errbuf, sizeof(errbuf));
 				if (nst == 2)
 					ereport(ERROR,
-							(errcode(ERRCODE_DATA_EXCEPTION),
+							(errcode(lakehouse_rows_error_sqlstate(errbuf, ERRCODE_DATA_EXCEPTION)),
 							 errmsg("lakehouse: ANALYZE row read failed in task %llu: %s",
 									(unsigned long long) task,
 									errbuf[0] != '\0' ? errbuf : "unknown error")));

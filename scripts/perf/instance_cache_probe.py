@@ -568,28 +568,62 @@ def budget_control(cur, traffic, size, files, denied, objects, route, preconditi
     cur.execute("ALTER SYSTEM RESET lakehouse.memory_budget")
 
     # A cap of zero is a live state, not a regime change: the owner applies
-    # it on reload, admits nothing under it, and keeps the credit already
-    # booked as debt until the cap returns.
+    # it on reload and reclaims its own resident data rather than carrying
+    # debt. Under it nothing is admitted — not even a read window — so a
+    # scan fails with SQLSTATE 53400 (insufficient resources) instead of
+    # reading unvalidated, and the refusals are counted.
     cur.execute("ALTER SYSTEM SET lakehouse.memory_total = 0")
     cur.execute("SELECT pg_reload_conf()")
     assert cur.fetchone() == (True,)
     document = wait_for(lambda d: d["total_bytes"] == 0, "the zero cap never reached the owner")
-    # The owner reclaims its own resident data down to the new limit
-    # rather than carrying debt: nothing is booked under a zero cap.
     assert document["debt_bytes"] == 0 and document["records"] == 0, document
-    cur.execute("BEGIN")
-    cur.execute("DECLARE none CURSOR FOR " + QUERY + "events")
-    cur.execute("FETCH 1 FROM none")
-    cur.execute("CLOSE none")
-    cur.execute("ROLLBACK")
-    me = sql_one(cur, "SELECT pg_backend_pid()")
-    assert not any(h["pid"] == me for h in memory()["holders"]), "a scan retained credit under a zero cap"
+    with closing(psycopg2.connect(dbname=db)) as starved:
+        starved.autocommit = True
+        with starved.cursor() as c:
+            configure(c, True)
+            c.execute("SET max_parallel_workers_per_gather=0")
+            try:
+                c.execute(QUERY + "events")
+                c.fetchone()
+            except psycopg2.Error as error:
+                assert error.pgcode == "53400", error
+            else:
+                raise AssertionError("a scan ran under a zero cap")
     assert memory()["refused"] > 0, "the refusals are counted"
     cur.execute("ALTER SYSTEM RESET lakehouse.memory_total")
     cur.execute("SELECT pg_reload_conf()")
     assert cur.fetchone() == (True,)
     wait_for(lambda d: d["total_bytes"] == total, "the cap never returned")
     print(json.dumps(dict(step="budget_zero_cap", refused=memory()["refused"])), flush=True)
+
+    # A read window is execution credit for the open's life, scaled to the
+    # grant down to a minimum; below that minimum the scan fails with
+    # SQLSTATE 53400 (insufficient resources) instead of reading unvalidated.
+    cur.execute("ALTER SYSTEM SET lakehouse.memory_total = '128kB'")
+    cur.execute("SELECT pg_reload_conf()")
+    assert cur.fetchone() == (True,)
+    cur.execute("SELECT pg_sleep(0.5)")
+    assert parse_size(sql_one(cur, "SHOW lakehouse.memory_total")) == 128 * 1024
+    wait_for(lambda d: d["total_bytes"] == 128 * 1024, "the small cap never reached the owner")
+    with closing(psycopg2.connect(dbname=db)) as starved:
+        starved.autocommit = True
+        with starved.cursor() as c:
+            configure(c, True)
+            c.execute("SET max_parallel_workers_per_gather=0")
+            try:
+                c.execute(QUERY + "events")
+                c.fetchone()
+            except psycopg2.Error as error:
+                assert error.pgcode == "53400", error
+                assert "memory budget exhausted" in str(error), error
+            else:
+                raise AssertionError("a scan ran under a cap below the minimum read window")
+    cur.execute("ALTER SYSTEM RESET lakehouse.memory_total")
+    cur.execute("SELECT pg_reload_conf()")
+    assert cur.fetchone() == (True,)
+    wait_for(lambda d: d["total_bytes"] == total, "the cap never returned")
+    scan()
+    print(json.dumps(dict(step="budget_window_minimum", sqlstate="53400")), flush=True)
 
 
 def control(cur, traffic, size, files, denied, objects, route, preconditions):

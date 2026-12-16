@@ -381,7 +381,7 @@ lakehouse_count_pinned_rows(ScanSession *session, uint64 tasks,
 			CHECK_FOR_INTERRUPTS();
 			if (rows == NULL)
 				ereport(ERROR,
-						(errcode(ERRCODE_IO_ERROR),
+						(errcode(lakehouse_rows_error_sqlstate(errbuf, ERRCODE_IO_ERROR)),
 						 errmsg("lakehouse: could not open COUNT task %llu: %s",
 								(unsigned long long) task, errbuf)));
 
@@ -614,7 +614,7 @@ lakehouse_IterateForeignScan(ForeignScanState *node)
 			CHECK_FOR_INTERRUPTS();
 			if (state->rows == NULL)
 				ereport(ERROR,
-						(errcode(ERRCODE_IO_ERROR),
+						(errcode(lakehouse_rows_error_sqlstate(errbuf, ERRCODE_IO_ERROR)),
 						 errmsg("lakehouse: could not open task %llu (%s): %s",
 								(unsigned long long) state->current_task,
 								file, errbuf)));
@@ -640,7 +640,7 @@ lakehouse_IterateForeignScan(ForeignScanState *node)
 													next_err, sizeof(next_err));
 				if (nst == 2)
 					ereport(ERROR,
-							(errcode(ERRCODE_DATA_EXCEPTION),
+							(errcode(lakehouse_rows_error_sqlstate(next_err, ERRCODE_DATA_EXCEPTION)),
 							 errmsg("lakehouse: row read failed in task %llu: %s",
 									(unsigned long long) state->current_task,
 									next_err[0] != '\0' ? next_err : "unknown error")));
@@ -713,7 +713,7 @@ lakehouse_IterateForeignScan(ForeignScanState *node)
 						{
 							MemoryContextSwitchTo(oldcxt);
 							ereport(ERROR,
-									(errcode(ERRCODE_DATA_EXCEPTION),
+									(errcode(lakehouse_rows_error_sqlstate(cell_err, ERRCODE_DATA_EXCEPTION)),
 									 errmsg("lakehouse: row read failed in task %llu: %s",
 											(unsigned long long) state->current_task,
 											cell_err[0] != '\0' ? cell_err : "unknown error")));

@@ -142,6 +142,105 @@ pub(crate) fn release(reservation: u64) {
     let _ = reservation;
 }
 
+/// The smallest read window the reader will run with: below it a scan
+/// fails rather than read unvalidated or thrash.
+pub(crate) const MINIMUM_WINDOW: u64 = 256 * 1024;
+
+/// A stream's read window, funded as execution credit for the open's life
+/// and released when the stream ends. `bytes` is what was funded, which
+/// the reader scales its window slots to.
+#[derive(Debug)]
+pub(crate) struct WindowPermit {
+    #[cfg_attr(not(feature = "host-integration"), allow(dead_code))]
+    reservation: Option<u64>,
+    bytes: u64,
+}
+
+#[cfg(feature = "host-integration")]
+impl WindowPermit {
+    /// Take execution credit for a read window of `want` bytes: the whole
+    /// amount, then half, down to [`MINIMUM_WINDOW`]. `Err` when even that
+    /// is unfunded, or when no owner can be asked under an enabled budget.
+    pub(crate) fn take(want: u64) -> Result<Self, ()> {
+        if !ENABLED.with(std::cell::Cell::get) {
+            return Ok(Self::unfunded(want));
+        }
+        let mut state = STATE.with(std::cell::Cell::get);
+        if state == State::Unknown {
+            let Some(client) = client() else {
+                return if ENABLED.with(std::cell::Cell::get) {
+                    Err(())
+                } else {
+                    Ok(Self::unfunded(want))
+                };
+            };
+            state = register(&client);
+            STATE.with(|known| known.set(state));
+        }
+        match state {
+            State::Off => return Ok(Self::unfunded(want)),
+            State::On => {}
+            State::Unknown | State::Fenced => return Err(()),
+        }
+        let Some(client) = client() else {
+            STATE.with(|known| known.set(State::Unknown));
+            return Err(());
+        };
+        let mut ask = want.max(MINIMUM_WINDOW);
+        loop {
+            if let Some(grant) = client.reserve(GrantClass::Execution, ask) {
+                return Ok(Self {
+                    reservation: Some(grant.id),
+                    bytes: ask,
+                });
+            }
+            if ask <= MINIMUM_WINDOW {
+                STATE.with(|known| known.set(State::Unknown));
+                return Err(());
+            }
+            ask = (ask / 2).max(MINIMUM_WINDOW);
+        }
+    }
+
+    /// The bytes funded.
+    #[must_use]
+    pub(crate) fn bytes(&self) -> u64 {
+        self.bytes
+    }
+
+    fn unfunded(want: u64) -> Self {
+        Self {
+            reservation: None,
+            bytes: want,
+        }
+    }
+}
+
+#[cfg(feature = "host-integration")]
+impl Drop for WindowPermit {
+    fn drop(&mut self) {
+        if let Some(reservation) = self.reservation {
+            release(reservation);
+        }
+    }
+}
+
+#[cfg(not(feature = "host-integration"))]
+impl WindowPermit {
+    #[allow(clippy::unnecessary_wraps)]
+    pub(crate) fn take(want: u64) -> Result<Self, ()> {
+        Ok(Self {
+            reservation: None,
+            bytes: want,
+        })
+    }
+
+    #[must_use]
+    pub(crate) fn bytes(&self) -> u64 {
+        self.bytes
+    }
+}
+
 /// Send every pending release to the current owner. A receipt the owner
 /// has not completed — none answered, a stale epoch, a fenced table —
 /// stays pending; a completed one, released or replayed, is done; one the

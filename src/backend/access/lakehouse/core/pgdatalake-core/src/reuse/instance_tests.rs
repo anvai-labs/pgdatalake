@@ -522,3 +522,51 @@ fn a_refused_private_publish_returns_its_receipt() {
     assert_eq!(server.memory()["records"], 0);
     super::set_owner(None);
 }
+
+/// The read window's permit: execution credit for the open's life, scaled
+/// to what the ledger funded, refused below the minimum window.
+#[test]
+fn a_read_window_takes_execution_credit_and_scales_to_the_grant() {
+    use crate::memory::front::{
+        acquire, flush_all, release, set_enabled, Credit, WindowPermit, MINIMUM_WINDOW,
+    };
+    let table = Table::new();
+    let server = Server::start(1, 2 * MIB, 0, table.bytes(), &table);
+    super::set_owner(Some(&server.path));
+    set_enabled(true);
+    // Not enabled: the full window, unfunded.
+    set_enabled(false);
+    assert_eq!(WindowPermit::take(4 * MIB).unwrap().bytes(), 4 * MIB);
+    set_enabled(true);
+    // Four asked, two funded: the reader scales its slots to two.
+    let permit = WindowPermit::take(4 * MIB).unwrap();
+    assert_eq!(permit.bytes(), 2 * MIB);
+    assert_eq!(server.memory()["execution_bytes"], 2 * MIB);
+    drop(permit);
+    flush_all();
+    assert_eq!(server.memory()["records"], 0, "released with the open");
+    // Below the minimum window even one slot cannot be funded: all but
+    // 100 KiB of the cap is held as retention.
+    let Credit::Granted(held) = acquire(2 * MIB - 100 * 1024) else {
+        panic!("granted");
+    };
+    assert!(WindowPermit::take(MINIMUM_WINDOW).is_err());
+    release(held);
+    flush_all();
+    super::set_owner(None);
+    // Enabled with no owner to ask: refused, never the full window.
+    assert!(WindowPermit::take(4 * MIB).is_err());
+}
+
+#[test]
+fn a_cap_below_the_minimum_window_refuses_every_window() {
+    use crate::memory::front::{set_enabled, WindowPermit};
+    let table = Table::new();
+    let server = Server::start(1, 100 * 1024, 0, table.bytes(), &table);
+    super::set_owner(Some(&server.path));
+    set_enabled(true);
+    assert!(WindowPermit::take(4 * MIB).is_err());
+    assert_eq!(server.memory()["records"], 0);
+    assert!(server.memory()["refused"].as_u64().unwrap() >= 1);
+    super::set_owner(None);
+}

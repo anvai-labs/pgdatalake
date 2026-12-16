@@ -49,6 +49,9 @@ const PARQUET_TOTAL_WINDOW_BUDGET: u64 = PARQUET_WINDOW_SLOTS as u64 * PARQUET_W
 const PARQUET_MAX_BUDGETED_SLOTS: usize =
     (PARQUET_TOTAL_WINDOW_BUDGET / PARQUET_GROWTH_PROBE) as usize;
 pub const PG_DATALAKE_RANGE_PREFETCH_MAX: usize = 16;
+/// An eager whole-object read of undeclared length asks for this much
+/// execution credit (memory plan M1): the transport's largest body.
+const EAGER_FALLBACK_BYTES: u64 = 8 * 1024 * 1024;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct WindowBudget {
@@ -180,6 +183,35 @@ struct ReadAhead {
     // Arrow and the Parquet header reader can stringify an I/O error.
     // Keep the first storage failure shared only by this open's readers.
     storage_failure: OnceLock<StorageError>,
+    /// The execution credit for this open's read windows (memory plan M1),
+    /// held for the open's life and released when it ends.
+    window_permit: Mutex<Option<crate::memory::front::WindowPermit>>,
+}
+
+impl ReadAhead {
+    /// Fund this open's read windows before they are planned (memory plan
+    /// M1): the budget's bytes as execution credit, scaled to what the
+    /// ledger funded; below the minimum window the open fails with the
+    /// error the host maps to SQLSTATE 53400.
+    fn permit_window(&self, budget: WindowBudget) -> Result<WindowBudget, StorageError> {
+        if self.growth.get().is_some() {
+            return Ok(budget);
+        }
+        let want = (budget.slots as u64).saturating_mul(budget.bytes_per_slot);
+        let permit = crate::memory::front::WindowPermit::take(want).map_err(|()| {
+            StorageError::MemoryBudgetExhausted(format!(
+                "{} bytes for a read window",
+                want.max(crate::memory::front::MINIMUM_WINDOW)
+            ))
+        })?;
+        let bytes_per_slot =
+            (permit.bytes() / budget.slots as u64 / PARQUET_READ_AHEAD).max(1) * PARQUET_READ_AHEAD;
+        *self.window_permit.lock().unwrap() = Some(permit);
+        Ok(WindowBudget {
+            bytes_per_slot,
+            ..budget
+        })
+    }
 }
 
 struct TouchingPair {
@@ -855,6 +887,15 @@ impl RangedReader {
                 _ => windows.legacy = Some(window),
             }
         }
+        let budget = match self.ahead.permit_window(budget) {
+            Ok(budget) => budget,
+            Err(error) => {
+                // The open keeps its ordinary windows; the failure is this
+                // open's, shared by its readers.
+                let _ = self.ahead.storage_failure.set(error);
+                return;
+            }
+        };
         let _ = self.ahead.growth.set(budget);
     }
 
@@ -2550,6 +2591,10 @@ pub struct ParquetRows {
     /// Scans decode row groups on demand. `open_all` validates the entire
     /// delete file at open and supplies an eager iterator.
     batches: BatchSource,
+    /// The eager path's whole-object buffer, funded as execution credit
+    /// (memory plan M1) for the stream's life; the projected path keeps
+    /// its own permit in its read-ahead state.
+    _window_permit: Option<crate::memory::front::WindowPermit>,
     current: Option<RecordBatch>,
     row: usize,
     column_names: Vec<String>,
@@ -2603,6 +2648,7 @@ impl ParquetRows {
     ) -> Self {
         Self {
             batches: BatchSource::Reading(Box::new(batches)),
+            _window_permit: None,
             current: None,
             row: 0,
             column_names: vec!["s".to_owned()],
@@ -3095,8 +3141,17 @@ impl ParquetRows {
         let _ = ranged.ahead.prefetch_allowed.set(prefetch_allowed);
         let _ = ranged.ahead.chunk_groups.set(chunk_groups);
         let _ = ranged.ahead.projected_chunks.set(chunks);
-        if let Some(budget) = budget.filter(|_| promote_at_open) {
-            let _ = ranged.ahead.growth.set(budget);
+        // Every open funds its read window before it reads (memory plan
+        // M1): the growth budget when windows will be planned, otherwise
+        // the single window a stream fetches at a time. An open that cannot
+        // fund even the minimum fails here, before any provider read.
+        let window = budget.unwrap_or(WindowBudget {
+            slots: 1,
+            ..WindowBudget::ORDINARY
+        });
+        let funded = ranged.ahead.permit_window(window)?;
+        if budget.is_some() && promote_at_open {
+            let _ = ranged.ahead.growth.set(funded);
         }
         let coalescing_projection =
             (io.read_coalescing || io.parallel_small_ranges).then(|| proj_mask.clone());
@@ -3338,6 +3393,7 @@ impl ParquetRows {
                 Some(rows) => BatchSource::Pruned(batches, rows),
                 None => BatchSource::Reading(batches),
             },
+            _window_permit: None,
             current: None,
             row: 0,
             column_names,
@@ -3365,6 +3421,15 @@ impl ParquetRows {
         key: &str,
         binding: Option<ScopedFields<'_>>,
     ) -> Result<Self, StorageError> {
+        // The eager path holds the whole object: its buffer is funded as
+        // execution credit before the read, for the stream's life.
+        let want = io.declared_len().unwrap_or(EAGER_FALLBACK_BYTES);
+        let window_permit = crate::memory::front::WindowPermit::take(want).map_err(|()| {
+            StorageError::MemoryBudgetExhausted(format!(
+                "{} bytes for an eager read window",
+                want.max(crate::memory::front::MINIMUM_WINDOW)
+            ))
+        })?;
         let raw = io.get_bytes(key)?;
         let cancellation = io.native_cancellation();
         if let Some(token) = cancellation {
@@ -3417,6 +3482,7 @@ impl ParquetRows {
         Ok(Self {
             num_rows_in_current: 0,
             batches: BatchSource::Reading(batches),
+            _window_permit: Some(window_permit),
             current: None,
             row: 0,
             column_names: names,

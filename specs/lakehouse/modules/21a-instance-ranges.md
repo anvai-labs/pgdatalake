@@ -237,10 +237,22 @@ lookup shape hands out (execution, released once written; a cold hit's
 promotion is funded as the owner's own retention or skipped). When the
 ledger refuses a retention request or a lower limit leaves retention debt,
 the owner reclaims its own resident data, oldest first, before it refuses.
-The data ranges an owner serves are funded on the owner's side; the
-transient buffers a provider read materialises in a backend (the read
-window) are the allocation site still to be wired, where the minimum-window
-failure becomes SQLSTATE `53400`.
+
+**The read window.** A stream's transient buffers — the read-ahead windows
+a projected open plans, or the whole object an eager open holds — are
+execution credit taken at the open, before any provider read, and held for
+the open's life: the growth budget (`slots × bytes_per_slot`) when windows
+will be planned, otherwise one window. The grant is what the ledger funded
+(whole, then half) and the open scales its slots to it; below the minimum
+window (256 KiB) the open fails with the error the host reports as SQLSTATE
+`53400` — in PostgreSQL 20's table `configuration_limit_exceeded` — rather
+than reading unvalidated or running unbudgeted; an enabled budget with no
+owner to ask refuses the same way, and a zero cap admits no window at all.
+A count served from metadata reads nothing and asks nothing. The owner
+reply copy a backend materialises for a served range and the request-driven
+response of a growth-off stream beyond its one window remain outside the
+permit, bounded by the transport's body limit; they are the next allocation
+sites.
 
 The settings are one cluster configuration authority, never session
 settings. `lakehouse.memory_budget` (off) enables the budget and is a

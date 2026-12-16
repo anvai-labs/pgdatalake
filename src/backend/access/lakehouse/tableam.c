@@ -970,7 +970,7 @@ lakehouse_xact_callback(XactEvent event, void *arg)
 														   errbuf, sizeof(errbuf));
 						if (rows == NULL)
 							ereport(ERROR,
-									(errcode(ERRCODE_IO_ERROR),
+									(errcode(lakehouse_rows_error_sqlstate(errbuf, ERRCODE_IO_ERROR)),
 									 errmsg("lakehouse: COW rewrite could not open %s: %s",
 											tf->path, errbuf)));
 						PG_TRY();
@@ -3322,7 +3322,7 @@ lakehouse_scan_getnextslot(TableScanDesc bscan, ScanDirection direction,
 			CHECK_FOR_INTERRUPTS();
 			if (scan->rows == NULL)
 				ereport(ERROR,
-						(errcode(ERRCODE_IO_ERROR),
+						(errcode(lakehouse_rows_error_sqlstate(errbuf, ERRCODE_IO_ERROR)),
 						 errmsg("lakehouse: could not open task %llu (%s): %s",
 								(unsigned long long) scan->current_task,
 								file, errbuf)));
@@ -3347,7 +3347,7 @@ lakehouse_scan_getnextslot(TableScanDesc bscan, ScanDirection direction,
 													next_err, sizeof(next_err));
 				if (nst == 2)
 					ereport(ERROR,
-							(errcode(ERRCODE_DATA_EXCEPTION),
+							(errcode(lakehouse_rows_error_sqlstate(next_err, ERRCODE_DATA_EXCEPTION)),
 							 errmsg("lakehouse: row read failed in task %llu: %s",
 									(unsigned long long) scan->current_task,
 									next_err[0] != '\0' ? next_err : "unknown error")));
@@ -3458,7 +3458,7 @@ lakehouse_scan_getnextslot(TableScanDesc bscan, ScanDirection direction,
 
 						if (text == NULL)
 							ereport(ERROR,
-									(errcode(ERRCODE_DATA_EXCEPTION),
+									(errcode(lakehouse_rows_error_sqlstate(cell_err, ERRCODE_DATA_EXCEPTION)),
 									 errmsg("lakehouse: row read failed in task %llu: %s",
 											(unsigned long long) scan->current_task,
 											cell_err[0] != '\0' ? cell_err : "unknown error")));
@@ -6393,7 +6393,7 @@ lakehouse_tuple_fetch_row_version(Relation rel, ItemPointer tid,
 										errbuf, sizeof(errbuf));
 	if (rows == NULL)
 		ereport(ERROR,
-				(errcode(ERRCODE_IO_ERROR),
+				(errcode(lakehouse_rows_error_sqlstate(errbuf, ERRCODE_IO_ERROR)),
 				 errmsg("lakehouse: row-version fetch could not open task %llu: %s",
 						(unsigned long long) task_idx,
 						errbuf[0] != '\0' ? errbuf : "unknown error")));
