@@ -1,5 +1,11 @@
 # Lakehouse progress and release gates
 
+## Portable file planning
+
+2026-12-16 · [06f](modules/06f-portable-planning.md) isolates file grouping.
+[Local checks](modules/fixtures/portable-plan.md) cover boundaries, Cargo
+features and incremental stock build inputs. Release gates remain open.
+
 ## Benchmark accounting
 
 2026-12-15 · The [launch model](../../scripts/perf/aws-cost.md) prices

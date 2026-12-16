@@ -378,6 +378,9 @@ carries its admitted plan and can move to a blocking worker. The stream
 opens its first data file on demand and stops at the tile's exclusive end.
 The serial `open` entry point uses the same plan and covers the entire inventory.
 
+The [06f planning boundary](06f-portable-planning.md) consumes sizes and
+returns ordinals. The admitted plan retains task and object ownership.
+
 The default grouping allows up to 32 consecutive files with a target of
 64 MiB of whole-object manifest sizes. An oversized file or a file without
 a positive known size forms a singleton. The byte target is a scheduling
