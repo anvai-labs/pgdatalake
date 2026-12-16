@@ -314,6 +314,16 @@ fallback rules as for a header. The final slice keeps the full charge
 after the open ends. Stopping early in a later file can leave bytes
 unread. Retention competes with other cached data under a tight cap.
 
+Size the execution reserve for concurrent projected opens, including
+paused cursors. A percentage can protect fewer bytes than one minimum
+window. In a two-cursor check with caches off, a 640 KiB cap and the
+default 25% reserve, the first cursor held 262,144 execution bytes and
+240,347 retention bytes. The second could not obtain its 256 KiB minimum
+and returned `53400`. Both opened with growth off or with an 832 KiB cap
+on this input. Larger pages and more readers can need more credit.
+Compare `read_window_growth=off` under pressure when concurrent opens
+or transferred bytes take priority over request count.
+
 An eager open obtains its exact length from the declared file size or a
 stat, reserves the whole payload before the body read, and rejects a
 response whose size differs. Session preparation sets up admission before
@@ -891,6 +901,12 @@ eager delete files are admitted before they open. A manifest-only count
 takes no read-window credit. Workers may join an existing owner.
 
 ## Superseded
+
+2026-12-16 · M1 and the first M2 header reuse change deferred growth
+under admission until overlapping buffers could be charged correctly.
+One complete projected range now has its own retention grant through
+the last slice. Per-column replacement remains excluded because it can
+strand unread pages and displace a later column's execution credit.
 
 2026-12-16 · The first host recovery path waited for every booked backend
 to present itself. Idle cache holders blocked unrelated reads indefinitely
