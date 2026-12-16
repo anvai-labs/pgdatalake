@@ -106,6 +106,7 @@ pub(crate) struct ReadTaskOptions<'a> {
     pub(crate) group_read_policy: GroupReadPolicy,
     pub(crate) parallel_small_ranges: bool,
     pub(crate) range_prefetch_concurrency: usize,
+    pub(crate) decode_batch_rows: crate::parquet::DecodeBatchRows,
     pub(crate) window_growth: ReadWindowGrowth,
     pub(crate) join_predicate: Option<&'a ScanPredicate>,
 }
@@ -829,6 +830,7 @@ fn interrupt_io(io: StorageIo, options: ReadTaskOptions<'_>) -> StorageIo {
 
 fn configure_io(mut io: StorageIo, options: ReadTaskOptions<'_>) -> StorageIo {
     let interruptible = io.read_interrupt().is_some();
+    io.decode_batch_rows = options.decode_batch_rows;
     io = io.with_read_window_growth(if interruptible {
         options.window_growth
     } else {

@@ -397,6 +397,7 @@ pub struct StorageIo {
     pub(crate) group_read_policy: GroupReadPolicy,
     pub(crate) parallel_small_ranges: bool,
     pub(crate) range_prefetch_concurrency: usize,
+    pub(crate) decode_batch_rows: crate::parquet::DecodeBatchRows,
     pub(crate) read_window_growth: ReadWindowGrowth,
     /// The length the manifest declares for the object this handle opens,
     /// when the scan trusts it (spec 23 §5). A Parquet footer is then read
@@ -740,6 +741,7 @@ impl StorageIo {
             continued_file: false,
             parallel_small_ranges: false,
             range_prefetch_concurrency: 1,
+            decode_batch_rows: crate::parquet::DecodeBatchRows::default(),
             read_window_growth: ReadWindowGrowth::Off,
             declared_len: None,
             data_lease: None,
@@ -1516,6 +1518,7 @@ mod tests {
             continued_file: false,
             parallel_small_ranges: false,
             range_prefetch_concurrency: 1,
+            decode_batch_rows: crate::parquet::DecodeBatchRows::default(),
             read_window_growth: ReadWindowGrowth::Off,
             declared_len: None,
             data_lease: None,

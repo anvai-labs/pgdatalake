@@ -287,6 +287,7 @@ static int	lakehouse_reuse_max_bytes = PG_DATALAKE_REUSE_MAX_BYTES_DEFAULT;
 bool		lakehouse_parallel_small_ranges = false;
 static int	scan_parallelism = 4;
 int			lakehouse_range_prefetch_concurrency = 4;
+static int	lakehouse_decode_batch_rows = PG_DATALAKE_BATCH_ROWS_DEFAULT;
 int			lakehouse_read_window_growth = PG_DATALAKE_WINDOW_BUDGETED;
 bool		lakehouse_read_profile_enabled = false;
 bool		lakehouse_rowgroup_pruning = true;
@@ -368,6 +369,12 @@ static void
 assign_reuse_max_bytes(int bytes, void *extra)
 {
 	pg_datalake_core_reuse_max_bytes_set(bytes);
+}
+
+static void
+assign_decode_batch_rows(int rows, void *extra)
+{
+	pg_datalake_core_set_decode_batch_rows(rows);
 }
 
 static void
@@ -546,6 +553,13 @@ lakehouse_fdw_plan_guc_init(void)
 	 */
 	pg_datalake_core_reuse_max_bytes_set(lakehouse_reuse_max_bytes);
 	lakehouse_file_open_guc_init();
+	DefineCustomIntVariable("lakehouse.decode_batch_rows",
+							"Target rows in a Parquet decode batch for new scans.",
+							"Larger pulls can increase memory use and cancellation latency.",
+							&lakehouse_decode_batch_rows,
+							PG_DATALAKE_BATCH_ROWS_DEFAULT,
+							PG_DATALAKE_BATCH_ROWS_DEFAULT, PG_DATALAKE_BATCH_ROWS_MAX,
+							PGC_SUSET, 0, NULL, assign_decode_batch_rows, NULL);
 	DefineCustomEnumVariable("lakehouse.read_window_growth",
 							 "Choose bounded Parquet read windows. Bulk favors full scans and can read ahead on the first file.",
 							 NULL,

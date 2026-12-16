@@ -1572,3 +1572,29 @@ unchanged.
 separates manifest packing, per-object validation and the cost of rebuilding
 the unpruned task inventory. Preserve the independent provider decision
 under I1 and a new grant and meter for each recorded open.
+
+## Parquet decode batches
+
+The host selects a target for new scans. PostgreSQL snapshots
+`lakehouse.decode_batch_rows` from the backend at open. Embedded callers pass
+a validated `DecodeBatchRows::new(rows)` to `with_decode_batch_rows` on
+`RunReadOptions` or `PublishedReadPlan`. The range is 1,024 (default) to
+131,072 inclusive. This setting leaves request windows, cache keys, predicate
+semantics and retained byte admission independent of decode geometry.
+
+For fixed-width projections the reader limits growth using an 8 MiB estimate
+per pull. Allow four bytes for positions plus at least eight bytes and a
+validity byte per column per row. Keep the 1,024 floor. This estimate excludes
+decoder scratch space and downstream allocations. Variable-width, nested
+and missing columns retain the default. Check expanded UTF-8 defaults before
+allocation. File tails, specialized decoders, pruning and deletes may reduce
+output further. Preserve absolute positions through skipped groups and deletes.
+Larger pulls increase work between demand checks and can exhaust retained
+byte budgets. Authorization, cancellation and release still apply per pull.
+
+The FDW batch view shares the Arrow value buffers for Int64, Date64 and
+Float64 through the lifetime of the view. Rust consumers of `BatchColumnView`
+now see `ScalarBuffer` for these value arrays. The C view layout is unchanged.
+Validity mapping, widening and unsupported conversions still require work.
+PostgreSQL consumes projected values as Datums in tuple slots. Embedded
+visible batches keep their own compaction and admission accounting.

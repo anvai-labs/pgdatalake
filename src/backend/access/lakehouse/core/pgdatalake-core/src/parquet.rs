@@ -29,6 +29,59 @@ use crate::storage::{StorageError, StorageIo};
 
 mod coalescing;
 mod group_ranges;
+
+/// Bound the pull size, independently of compressed range windows and cache entries.
+/// Keep the floor at the small-group coalescer's existing first-pull contract.
+pub const PG_DATALAKE_BATCH_ROWS_DEFAULT: i32 = 1024;
+pub const PG_DATALAKE_BATCH_ROWS_MAX: i32 = 131_072;
+
+/// Requested physical Arrow rows per pull. Files, filtering and specialized
+/// decoders may yield smaller batches. This is not a byte reservation.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct DecodeBatchRows(usize);
+
+impl DecodeBatchRows {
+    #[must_use]
+    pub fn new(rows: usize) -> Option<Self> {
+        (PG_DATALAKE_BATCH_ROWS_DEFAULT as usize..=PG_DATALAKE_BATCH_ROWS_MAX as usize)
+            .contains(&rows)
+            .then_some(Self(rows))
+    }
+
+    #[must_use]
+    pub fn get(self) -> usize {
+        self.0
+    }
+
+    // The caller requests rows, not an exemption from memory admission. Limit
+    // growth to 8 MiB of estimated primitive values plus validity and positions.
+    // Variable-width, nested and evolved schemas retain the original pull size.
+    fn for_projection<'a>(
+        self,
+        missing: bool,
+        columns: impl Iterator<Item = &'a arrow::datatypes::DataType>,
+    ) -> Self {
+        const GROWTH_BYTES: usize = 8 << 20;
+        if missing || self == Self::default() {
+            return Self::default();
+        }
+        let mut width = 4usize;
+        for ty in columns {
+            let Some(bytes) = ty.primitive_width() else {
+                return Self::default();
+            };
+            width = width.saturating_add(bytes.max(8) + 1);
+        }
+        Self(self.0.min(GROWTH_BYTES / width).max(Self::default().0))
+    }
+}
+
+impl Default for DecodeBatchRows {
+    fn default() -> Self {
+        Self(PG_DATALAKE_BATCH_ROWS_DEFAULT as usize)
+    }
+}
+
 mod membership;
 mod row_positions;
 pub(crate) use group_ranges::GroupReadPolicy;
@@ -1967,15 +2020,18 @@ pub struct BatchSpan {
     pub len: u64,
 }
 
-/// One column of a materialized batch. Exactly one of the buffers is
+/// One column of a materialized batch. Matching fixed-width Arrow buffers
+/// share ownership, including the slice offset. Widening and conversions
+/// materialize a new buffer. C still borrows only until next pull or close.
+/// Exactly one of the buffers is
 /// populated per `kind` (checked by `next_batch`'s construction).
 #[derive(Debug)]
 pub struct BatchColumnView {
     pub kind: BatchKind,
     pub decimal_scale: i32,
     pub bools: Vec<u8>,
-    pub i64s: Vec<i64>,
-    pub f64s: Vec<f64>,
+    pub i64s: arrow::buffer::ScalarBuffer<i64>,
+    pub f64s: arrow::buffer::ScalarBuffer<f64>,
     pub spans: Vec<BatchSpan>,
     /// backing store for Rendered spans
     pub rendered: Vec<String>,
@@ -2447,6 +2503,15 @@ impl Absence {
                 Arc::new(arrow::array::Float64Array::from(vec![Some(*f); rows]))
             }
             Absence::Default(DataType::Utf8, CellValue::Str(value)) => {
+                if value
+                    .len()
+                    .checked_mul(rows)
+                    .is_none_or(|bytes| bytes > i32::MAX as usize)
+                {
+                    return Err(StorageError::Decode(
+                        "default exceeds Arrow UTF-8 offsets".into(),
+                    ));
+                }
                 Arc::new(StringArray::from(vec![Some(value.as_str()); rows]))
             }
             Absence::Default(ty, _) => {
@@ -3079,7 +3144,7 @@ impl ParquetRows {
 
     #[allow(clippy::too_many_arguments)]
     fn open_projected(
-        ranged: RangedReader,
+        mut ranged: RangedReader,
         builder: ParquetRecordBatchReaderBuilder<RangedReader>,
         projection: &[&str],
         deletes: RowDeletes,
@@ -3088,7 +3153,6 @@ impl ParquetRows {
         columns: Option<SchemaColumns<'_>>,
         guarded: Option<GuardedRowGroups<'_>>,
     ) -> Result<Self, StorageError> {
-        let io = &ranged.io;
         let last_position = deletes
             .deletion_vector
             .as_ref()
@@ -3215,6 +3279,13 @@ impl ParquetRows {
         let mut physical_indices = read_field_indices.clone();
         physical_indices.sort_unstable();
         physical_indices.dedup();
+        ranged.io.decode_batch_rows = ranged.io.decode_batch_rows.for_projection(
+            !missing.is_empty(),
+            physical_indices
+                .iter()
+                .map(|&index| arrow_schema.field(index).data_type()),
+        );
+        let io = &ranged.io;
         let proj_mask =
             ProjectionMask::roots(builder.parquet_schema(), physical_indices.iter().copied());
         let (chunks, chunk_groups) = ranged.ahead.footer_start.get().map_or_else(
@@ -3328,7 +3399,9 @@ impl ParquetRows {
         } else {
             None
         };
-        let builder = builder.with_projection(proj_mask);
+        let builder = builder
+            .with_projection(proj_mask)
+            .with_batch_size(io.decode_batch_rows.get());
 
         // 2a (spec 15 §6.3a / doc 06 §1 step 5): row-group stats pruning.
         // A row group is SKIPPED only when some conjunct PROVES emptiness
@@ -3918,8 +3991,8 @@ impl ParquetRows {
                     kind: BatchKind::Rendered,
                     decimal_scale: 0,
                     bools: Vec::new(),
-                    i64s: Vec::new(),
-                    f64s: Vec::new(),
+                    i64s: arrow::buffer::ScalarBuffer::from(Vec::new()),
+                    f64s: arrow::buffer::ScalarBuffer::from(Vec::new()),
                     spans: Vec::new(),
                     rendered: Vec::new(),
                     nulls,
@@ -3947,7 +4020,7 @@ impl ParquetRows {
                             .as_any()
                             .downcast_ref::<arrow::array::Int64Array>()
                             .expect("int64 array");
-                        view.i64s = a.values().to_vec();
+                        view.i64s = a.values().clone();
                     }
                     DT::Date64 => {
                         view.kind = BatchKind::Int64;
@@ -3955,7 +4028,7 @@ impl ParquetRows {
                             .as_any()
                             .downcast_ref::<arrow::array::Date64Array>()
                             .expect("date64 array");
-                        view.i64s = a.values().to_vec();
+                        view.i64s = a.values().clone();
                     }
                     DT::Float32 => {
                         view.kind = BatchKind::Float64;
@@ -3971,7 +4044,7 @@ impl ParquetRows {
                             .as_any()
                             .downcast_ref::<arrow::array::Float64Array>()
                             .expect("float64 array");
-                        view.f64s = a.values().to_vec();
+                        view.f64s = a.values().clone();
                     }
                     DT::Decimal128(_, scale) if *scale >= 0 => {
                         let a = col
@@ -3994,7 +4067,7 @@ impl ParquetRows {
                         if all_fit {
                             view.kind = BatchKind::Decimal64;
                             view.decimal_scale = i32::from(*scale);
-                            view.i64s = i64s;
+                            view.i64s = i64s.into();
                         } else {
                             view.kind = BatchKind::Rendered;
                             view.rendered = (0..nrows)
@@ -4051,7 +4124,7 @@ impl ParquetRows {
                                     a.values().iter().map(|&v| v / 1_000).collect()
                                 }
                             };
-                            view.i64s = scaled;
+                            view.i64s = scaled.into();
                         }
                     }
                     DT::Date32 => {
@@ -7725,6 +7798,117 @@ mod pos_delete_applicability_tests {
         }
     }
 
+    #[test]
+    fn arrow_batch_view_reuses_primitive_buffers_until_release() {
+        use arrow::array::{ArrayRef, Float64Array, Int64Array};
+        let a = Int64Array::from(vec![Some(1), Some(12), None, Some(-4)]).slice(1, 3);
+        let b = Float64Array::from(vec![1., 2., 3., 4.]).slice(1, 3);
+        let pa = a.values().as_ptr();
+        let pb = b.values().as_ptr();
+        let batch = RecordBatch::try_from_iter([
+            ("a", Arc::new(a) as ArrayRef),
+            ("b", Arc::new(b) as ArrayRef),
+        ])
+        .unwrap();
+        let mut cursor = ParquetRows::from_test_batches(std::iter::once(Ok(batch)));
+        cursor.column_indices.push(1);
+        cursor.column_names.push("b".into());
+        cursor.projection_len = 2;
+        let view = cursor.next_batch().unwrap().unwrap();
+        assert_eq!(view.cols[0].i64s.as_ptr(), pa);
+        assert_eq!(view.cols[1].f64s.as_ptr(), pb);
+        drop(cursor);
+        assert_eq!(view.cols[0].nulls, [0, 1, 0]);
+        assert_eq!(view.cols[0].i64s[2], -4);
+        assert_eq!(view.cols[1].f64s[0], 2.);
+    }
+
+    #[test]
+    fn decode_batch_rows_bound_wide_and_evolving_schemas() {
+        use arrow::datatypes::DataType;
+        let large = DecodeBatchRows::new(131_072).unwrap();
+        assert_eq!(
+            large.for_projection(false, [&DataType::Int64].into_iter()),
+            large
+        );
+        assert_eq!(
+            large.for_projection(false, [&DataType::Utf8].into_iter()),
+            DecodeBatchRows::default()
+        );
+        assert_eq!(
+            large.for_projection(true, std::iter::empty()),
+            DecodeBatchRows::default()
+        );
+        assert!(
+            large
+                .for_projection(false, std::iter::repeat_n(&DataType::Int64, 64))
+                .get()
+                < 16_384
+        );
+        let default = Absence::Default(DataType::Utf8, CellValue::Str("x".repeat(16_384)));
+        assert!(matches!(
+            default.column(131_072),
+            Err(StorageError::Decode(_))
+        ));
+        assert!(matches!(
+            default.column(usize::MAX),
+            Err(StorageError::Decode(_))
+        ));
+        assert!(default.column(1).is_ok());
+    }
+
+    #[test]
+    fn decode_batch_rows_bounds() {
+        assert_eq!(DecodeBatchRows::default().get(), 1024);
+        for rows in [0, 1023, 131_073, usize::MAX] {
+            assert!(DecodeBatchRows::new(rows).is_none());
+        }
+        for rows in [1024, 8192, 131_072] {
+            assert_eq!(DecodeBatchRows::new(rows).unwrap().get(), rows);
+        }
+    }
+
+    #[test]
+    fn decode_batch_rows_preserve_tail_and_absolute_positions() {
+        use arrow::array::Int64Array;
+        use parquet::arrow::ArrowWriter;
+        use parquet::file::properties::WriterProperties;
+
+        crate::storage::test_allow_local_stores();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("rows.parquet");
+        let (io, key) = crate::scan::open_for(&format!("file://{}", path.display()), None).unwrap();
+        let values: arrow::array::ArrayRef = Arc::new(Int64Array::from_iter_values(0..131_089));
+        let data = RecordBatch::try_from_iter([("id", values.clone()), ("score", values)]).unwrap();
+        let properties = WriterProperties::builder()
+            .set_max_row_group_row_count(Some(131_072))
+            .build();
+        let mut writer = ArrowWriter::try_new(
+            std::fs::File::create(path).unwrap(),
+            data.schema(),
+            Some(properties),
+        )
+        .unwrap();
+        writer.write(&data).unwrap();
+        writer.close().unwrap();
+
+        for rows in [131_072, 1024, 8192, 131_072] {
+            let mut options = io.clone();
+            options.decode_batch_rows = DecodeBatchRows::new(rows).unwrap();
+            options.read_coalescing = true;
+            let mut cursor = ParquetRows::open(&options, &key, &["id", "score"]).unwrap();
+            let mut seen = 0;
+            while let Some(batch) = cursor.next_batch().unwrap() {
+                assert_eq!(batch.start_abs, seen as u64);
+                assert_eq!(batch.rows, rows.min(131_089 - seen));
+                assert_eq!(batch.cols[1].i64s[0], seen as i64);
+                assert_eq!(batch.live_idx.len(), batch.rows);
+                seen += batch.rows;
+            }
+            assert_eq!(seen, 131_089);
+        }
+    }
+
     fn advance_failure_fixture(rows: usize) -> Vec<u8> {
         use arrow::array::{ArrayRef, Int64Array};
         use arrow::record_batch::RecordBatch;
@@ -8881,14 +9065,14 @@ mod pos_delete_applicability_tests {
         }));
         // All three groups fit in one Arrow batch. The same delete state and
         // residual are applied to full coverage and to the first and last groups.
-        let scan = |predicate: Option<&ScanPredicate>| {
+        let scan = |io: &StorageIo, predicate: Option<&ScanPredicate>| {
             let deletes = RowDeletes {
                 positions: [3, 260, 518].into(),
                 deletion_vector: Some(Arc::new([4, 261, 519].into())),
                 ..RowDeletes::default()
             };
             let mut rows = ParquetRows::open_internal(
-                &io,
+                io,
                 "data",
                 &["id", "score"],
                 deletes,
@@ -8918,8 +9102,13 @@ mod pos_delete_applicability_tests {
                 fixture.ranges()[after_footer..].to_vec(),
             )
         };
-        let (control, full_pruned, full_reads) = scan(None);
-        let (observed, pruned, reads) = scan(Some(&pred));
+        let (control, full_pruned, full_reads) = scan(&io, None);
+        let (observed, pruned, reads) = scan(&io, Some(&pred));
+        let mut large = io.clone();
+        large.decode_batch_rows = DecodeBatchRows::new(131_072).unwrap();
+        let (large_rows, large_pruned, _) = scan(&large, Some(&pred));
+        assert_eq!(large_pruned, pruned);
+        assert_eq!(large_rows, observed);
         let expected: Vec<_> = (0..257)
             .chain(514..771)
             .filter(|pos| ![3, 4, 518, 519].contains(pos))

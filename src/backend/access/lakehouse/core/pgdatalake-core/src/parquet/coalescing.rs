@@ -13,7 +13,7 @@ use parquet::DecodeResult;
 use super::RangedReader;
 use crate::storage::StorageError;
 
-const BATCH_ROWS: i64 = 1024;
+const BATCH_ROWS: i64 = super::PG_DATALAKE_BATCH_ROWS_DEFAULT as i64;
 const MAX_COMPRESSED_BYTES: u64 = 64 * 1024;
 const MAX_PARALLEL_RANGES: usize = 4;
 
