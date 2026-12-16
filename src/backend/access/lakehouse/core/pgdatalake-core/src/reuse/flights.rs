@@ -1,6 +1,7 @@
 //! Reservations coordinate a miss, never grant access or carry payloads.
 //! The cache owns both the map and the only retained copy of the bytes.
-use super::{locked, Id, Pool, OVERHEAD};
+use super::wait_meter::{Outcome, Registration};
+use super::{locked, Id, Pool, RangeWaitMeter, OVERHEAD};
 use std::{collections::BTreeMap, sync::Arc, time::Duration};
 use tokio::{sync::watch, time::Instant};
 
@@ -34,12 +35,16 @@ struct Reservation {
 pub(super) struct Follower {
     closed: watch::Receiver<()>,
     deadline: Instant,
+    // Rust drops fields in declaration order. Release the watch slot
+    // before accounting for retirement, including unpolled cancellation.
+    registration: Option<Registration>,
 }
 
 pub(super) enum Claim<'a> {
     Lead(Leader<'a>),
     Follow(Follower),
     Bypass,
+    Expired,
 }
 
 pub(super) struct Leader<'a> {
@@ -63,6 +68,24 @@ impl Drop for Leader<'_> {
     }
 }
 
+pub(super) fn claim_observed<'a>(
+    pool: &'a Pool,
+    key: Key,
+    meter: Option<&RangeWaitMeter>,
+) -> Claim<'a> {
+    // Do not acquire the meter while holding the pool lock.
+    let mut claim = claim(pool, key);
+    if let Some(meter) = meter {
+        match &mut claim {
+            Claim::Follow(follower) => follower.registration = Some(meter.register()),
+            Claim::Expired => meter.bypass(true),
+            Claim::Bypass => meter.bypass(false),
+            Claim::Lead(_) => {}
+        }
+    }
+    claim
+}
+
 pub(super) fn claim(pool: &Pool, key: Key) -> Claim<'_> {
     let mut index = locked(pool);
     let capacity = index.capacity;
@@ -72,11 +95,15 @@ pub(super) fn claim(pool: &Pool, key: Key) -> Claim<'_> {
     if let Some(entry) = flights.active.get(&key) {
         let now = Instant::now();
         let deadline = entry.deadline.unwrap_or(now + MAX_WAIT);
-        if entry.closed.receiver_count() >= MAX_FOLLOWERS || now >= deadline {
+        if now >= deadline {
+            return Claim::Expired;
+        }
+        if entry.closed.receiver_count() >= MAX_FOLLOWERS {
             return Claim::Bypass;
         }
         return Claim::Follow(Follower {
             closed: entry.closed.subscribe(),
+            registration: None,
             deadline,
         });
     }
@@ -105,7 +132,14 @@ pub(super) fn claim(pool: &Pool, key: Key) -> Claim<'_> {
 pub(super) async fn wait(mut follower: Follower) {
     // One bounded wait only. Both timeout and producer loss lead to the
     // same cache recheck and, if necessary, a caller-owned conditional GET.
-    let _ = tokio::time::timeout_at(follower.deadline, follower.closed.changed()).await;
+    let result = tokio::time::timeout_at(follower.deadline, follower.closed.changed()).await;
+    if let Some(registration) = &mut follower.registration {
+        registration.outcome = Some(if result.is_err() {
+            Outcome::TimedOut
+        } else {
+            Outcome::Notified
+        });
+    }
 }
 
 #[cfg(test)]
@@ -196,7 +230,7 @@ mod tests {
         wait(late).await;
         assert!(start.elapsed() >= MAX_WAIT);
         assert!(start.elapsed() <= MAX_WAIT + Duration::from_millis(1));
-        assert!(matches!(claim(pool, key(0)), Claim::Bypass));
+        assert!(matches!(claim(pool, key(0)), Claim::Expired));
         // The timeout does not transfer ownership. Only the original
         // producer can retire its charge, then a new miss gets a fresh window.
         drop(leader);
@@ -217,7 +251,7 @@ mod tests {
             panic!("expected a cold reservation");
         };
         tokio::time::advance(MAX_WAIT).await;
-        assert!(matches!(claim(pool, large.clone()), Claim::Bypass));
+        assert!(matches!(claim(pool, large.clone()), Claim::Expired));
         let sibling = claim(pool, key(MAX_DEMAND));
         assert!(matches!(sibling, Claim::Lead(_)));
         assert!(matches!(claim(pool, key(MAX_DEMAND)), Claim::Follow(_)));
@@ -234,12 +268,14 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn saturated_waiters_release_independently_and_share_one_cutoff() {
         let owner = ReaderCache::new_with_coalescing(2 << 30, 0, ValidationProbe::OneByte);
+        let (_, meter) = owner.with_wait_meter();
         let pool = &owner.pool;
-        let leader = claim(pool, key(0));
+        let observe = || claim_observed(pool, key(0), Some(&meter));
+        let leader = observe();
         let start = Instant::now();
         let mut waiters = Vec::new();
         for _ in 0..MAX_FOLLOWERS {
-            let Claim::Follow(follower) = claim(pool, key(0)) else {
+            let Claim::Follow(follower) = observe() else {
                 panic!("missing waiter slot");
             };
             let mut waiting = Box::pin(wait(follower));
@@ -247,23 +283,29 @@ mod tests {
             waiters.push(waiting);
             tokio::time::advance(Duration::from_millis(10)).await;
         }
-        assert!(matches!(claim(pool, key(0)), Claim::Bypass));
+        assert!(matches!(observe(), Claim::Bypass));
+        assert_eq!(meter.stats().pending, 16);
         waiters.pop();
-        let Claim::Follow(replacement) = claim(pool, key(0)) else {
+        assert_eq!(meter.stats().pending, 15);
+        let Claim::Follow(replacement) = observe() else {
             panic!("cancelled waiter kept its slot");
         };
         let mut waiting = Box::pin(wait(replacement));
         assert!(futures_util::poll!(&mut waiting).is_pending());
         waiters.push(waiting);
-        assert!(matches!(claim(pool, key(0)), Claim::Bypass));
+        assert!(matches!(observe(), Claim::Bypass));
         // All pending timers, including the replacement, expire together.
         tokio::time::sleep_until(start + MAX_WAIT + Duration::from_millis(1)).await;
         for mut waiting in waiters {
             assert!(futures_util::poll!(&mut waiting).is_ready());
         }
-        assert!(matches!(claim(pool, key(0)), Claim::Bypass));
+        assert!(matches!(observe(), Claim::Expired));
+        let stats = meter.stats();
+        assert_eq!((stats.joined, stats.pending, stats.abandoned), (17, 0, 1));
+        assert_eq!((stats.timed_out, stats.limited, stats.expired), (16, 2, 1));
+        assert_eq!(stats.notified, 0);
         drop(leader);
-        assert!(matches!(claim(pool, key(0)), Claim::Lead(_)));
+        assert!(matches!(observe(), Claim::Lead(_)));
     }
 
     #[tokio::test(start_paused = true)]
@@ -296,8 +338,48 @@ mod tests {
                 wait(again).await;
                 assert_eq!(now, Instant::now());
             } else {
-                assert!(matches!(late, Claim::Bypass));
+                assert!(matches!(late, Claim::Expired));
             }
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn mixed_waiter_retirement_is_charged_to_each_opening_once() {
+        let owner = ReaderCache::new_with_coalescing(2 << 30, 0, ValidationProbe::OneByte);
+        let (_, a) = owner.with_wait_meter();
+        let (_, b) = owner.with_wait_meter();
+        let pool = &owner.pool;
+        let leader = claim_observed(pool, key(0), Some(&a));
+        let Claim::Follow(first) = claim_observed(pool, key(0), Some(&a)) else {
+            panic!("missing first waiter");
+        };
+        let Claim::Follow(second) = claim_observed(pool, key(0), Some(&b)) else {
+            panic!("missing second waiter");
+        };
+        tokio::time::advance(Duration::from_millis(10)).await;
+        drop(first);
+        assert_eq!(a.stats().abandoned, 1);
+        assert_eq!(a.stats().elapsed, Duration::from_millis(10));
+        assert_eq!(b.stats().pending, 1);
+        tokio::time::advance(Duration::from_millis(20)).await;
+        drop(leader);
+        wait(second).await;
+        let stats = b.stats();
+        assert_eq!((stats.joined, stats.pending, stats.notified), (1, 0, 1));
+        assert_eq!(stats.elapsed, Duration::from_millis(30));
+        assert_eq!(a.stats().notified, 0);
+        assert_eq!(locked(pool).flights.as_ref().unwrap().demand, 0);
+    }
+
+    #[test]
+    fn over_budget_misses_do_not_register_waiters_or_consume_capacity() {
+        let (owner, meter) =
+            ReaderCache::new_with_coalescing(2 * OVERHEAD + 16, 0, ValidationProbe::OneByte)
+                .with_wait_meter();
+        let claim = |range| claim_observed(&owner.pool, range, Some(&meter));
+        assert!(matches!(claim(Key { size: 17, ..key(0) }), Claim::Bypass));
+        assert!(matches!(claim(key(0)), Claim::Lead(_)));
+        let stats = meter.stats();
+        assert_eq!((stats.limited, stats.joined, stats.pending), (1, 0, 0));
     }
 }

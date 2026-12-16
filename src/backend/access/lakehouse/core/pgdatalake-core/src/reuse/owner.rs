@@ -1,6 +1,6 @@
 //! Host-neutral ownership and policy. Neither a session nor a cache entry
 //! carries authority to serve bytes to the next open.
-use super::{cold, locked, Id, Index, Pool, Tier, ValidationProbe};
+use super::{cold, locked, Id, Index, Pool, RangeWaitMeter, Tier, ValidationProbe};
 use std::sync::Arc;
 
 /// One budget per host. Clone this handle into independent reader threads.
@@ -8,6 +8,7 @@ use std::sync::Arc;
 #[derive(Clone)]
 pub struct ReaderCache {
     pub(super) pool: Pool,
+    pub(super) meter: Option<RangeWaitMeter>,
 }
 
 impl ReaderCache {
@@ -29,6 +30,7 @@ impl ReaderCache {
         cold(&index.disk).resize(disk);
         Self {
             pool: Arc::new(std::sync::Mutex::new(index)),
+            meter: None,
         }
     }
 
@@ -40,6 +42,22 @@ impl ReaderCache {
         let owner = Self::new_with_probe(memory, disk, probe);
         locked(&owner.pool).flights = Some(super::flights::Flights::default());
         owner
+    }
+
+    /// Return a view of this same cache with a fresh range-wait meter.
+    /// Call once per opening, then clone the view across that opening's tasks.
+    /// The original handle and previous meters are unchanged. This does
+    /// not enable coalescing or affect validation, budgets or retention.
+    #[must_use]
+    pub fn with_wait_meter(&self) -> (Self, RangeWaitMeter) {
+        let meter = RangeWaitMeter::default();
+        (
+            Self {
+                pool: self.pool.clone(),
+                meter: Some(meter.clone()),
+            },
+            meter,
+        )
     }
 
     /// The instance owner: resident ranges here and cold ranges on mounted
@@ -57,11 +75,15 @@ impl ReaderCache {
         };
         Self {
             pool: Arc::new(std::sync::Mutex::new(index)),
+            meter: None,
         }
     }
 
     pub(super) fn from_pool(pool: &Pool) -> Self {
-        Self { pool: pool.clone() }
+        Self {
+            pool: pool.clone(),
+            meter: None,
+        }
     }
 
     pub(super) fn candidate(&self, id: &Id) -> Option<(u64, Arc<str>)> {
