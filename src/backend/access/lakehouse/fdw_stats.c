@@ -154,6 +154,7 @@ typedef struct LakehouseRelStats
 	Oid			relid;
 	char	   *selector;		/* NULL: the current snapshot */
 	bool		available;		/* the snapshot's metadata was read */
+	bool		scoped_pin;		/* use only local estimates for rewrite costs */
 	int64		rows;			/* the data files' record count */
 	int64		snapshot_id;
 	int			natts;
@@ -1018,7 +1019,10 @@ lakehouse_stats_get(Oid relid, const char *selector)
 		 * A bound or scoped table is served from its own ledger; planning
 		 * makes no request for it.
 		 */
-		if (!lakehouse_OptionsBindOrigin(&opts))
+		if (lakehouse_OptionsBindOrigin(&opts))
+			entry->scoped_pin = selector == NULL && opts.snapshot_id != NULL &&
+				opts.read_binding.expected_table_uuid != NULL;
+		else
 		{
 			head = stats_head_open(&opts, selector);
 			if (head != NULL)
@@ -1244,7 +1248,8 @@ lakehouse_column_estimate(RangeTblEntry *rte, AttrNumber attnum,
 	HeapTuple	tuple = NULL;
 	Form_pg_statistic stat;
 	bool		release = false;
-	double		rows = -1;
+	LakehouseRelStats *entry = NULL;
+	double		rows;
 	double		nd;
 	double		nonnull;
 
@@ -1254,13 +1259,19 @@ lakehouse_column_estimate(RangeTblEntry *rte, AttrNumber attnum,
 
 	if (lakehouse_stats_dynamic())
 	{
-		int64		n;
-
-		if (!lakehouse_stats_rel_rows(rte->relid, stats_rte_selector(rte), &n))
+		entry = lakehouse_stats_get(rte->relid, stats_rte_selector(rte));
+		if (entry == NULL || (!entry->available && !entry->scoped_pin))
 			return false;
-		rows = n;
-		tuple = stats_dynamic_attr(rte, attnum);
 	}
+
+	/*
+	 * A scoped pin deliberately never opens a statistics head. Use the same
+	 * advisory pg_class and pg_statistic pair as recorded planning, never mix
+	 * a sampled row count into a live metadata estimate. This is a cost input
+	 * only, never evidence for a rewrite or conversion.
+	 */
+	if (entry != NULL && entry->available)
+		rows = entry->rows;
 	else
 	{
 		Relation	rel = table_open(rte->relid, NoLock);
@@ -1270,6 +1281,8 @@ lakehouse_column_estimate(RangeTblEntry *rte, AttrNumber attnum,
 	}
 	if (!isfinite(rows) || rows < 2)
 		return false;
+	if (entry != NULL && entry->available)
+		tuple = stats_dynamic_attr(rte, attnum);
 	if (!HeapTupleIsValid(tuple))
 	{
 		tuple = SearchSysCache3(STATRELATTINH, ObjectIdGetDatum(rte->relid),

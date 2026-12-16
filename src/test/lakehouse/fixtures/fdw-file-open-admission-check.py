@@ -38,12 +38,14 @@ def cluster(bindir, module, limit):
         ctl = [bindir / "pg_ctl", "-D", data, "-w"]
         subprocess.run(ctl + ["-l", Path(tmp) / "pg.log", "start"], check=True, stdout=subprocess.DEVNULL)
         try:
-            def sql(statement, *, app="monitor", user="postgres", error=None, no_warnings=False):
+            def sql(statement, *, app="monitor", user="postgres", error=None, no_warnings=False, messages=None):
                 env = os.environ | dict(PGHOST=tmp, PGPORT="5432", PGDATABASE="postgres",
                                         PGUSER=user, PGAPPNAME=app, PGOPTIONS="")
                 result = subprocess.run([bindir / "psql", "-XAtq", "-v", "ON_ERROR_STOP=1",
                                          "-v", "VERBOSITY=verbose"], input=statement, env=env,
                                         capture_output=True, text=True, timeout=25)
+                if messages is not None:
+                    messages.extend(result.stderr.splitlines())
                 if error:
                     assert result.returncode and error in result.stderr, result
                 elif result.returncode or (no_warnings and "WARNING:" in result.stderr):

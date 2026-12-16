@@ -15,6 +15,20 @@ The pointer's path is the one name a writer may use again (spec 23 §1): a table
 
 This is the one place the fork serves what the pointer's target yielded without asking the object store again. It is allowed for a planning input, not for rows: the entry is the caller's own earlier answer, released under the rule below, and it can misestimate, never misread. A scan's first read of every object still reaches the provider (spec 23 §3, I1). The composed metrics are the [core export](../19-query-shape-taxonomy-and-cost-model.md#4b-physical-and-storage-statistics-catalogue-l0-collector) of spec 19 §4b.
 
+### Scoped membership costs
+
+A scoped table with an expected UUID and a positive table snapshot pin
+has no dynamic planning head. For the opt-in grouped membership cost
+comparison only, use the same local row count and column statistics as
+recorded planning. Require table SELECT and all existing admission checks.
+Keep the original plan on missing evidence, a missing mapping, a query
+snapshot override or a failed unscoped fetch. An available dynamic head
+with fewer than two rows, including a malformed negative count, declines
+the rewrite even if recorded statistics exist. Scope-specific fallback
+does not enable dynamic metadata or conversion proofs. The recorded
+values can be stale after a pin change and never establish semantic
+equivalence. Run ANALYZE after changing a pin.
+
 ### Execution after planning · 2026-12-15
 
 The backend can retain manifest bytes read while collecting statistics.
@@ -117,3 +131,10 @@ The projected-range qualification runs with `lakehouse.stats_source=recorded` an
 The qualification rig is re-baselined under the new default and against `recorded`. The B6 planner guard (`lakehouse.nestloop_guard`, `PGC_USERSET`, default `on`, `fdw_join_guard.c`) suppresses unmaterialized plain `Nested Loop` rescans over remote lakehouse inner inputs (and all `Nested Loop` variants on both orientations of hashable equijoins involving a lakehouse relation when `Hash Join` is available and either side exceeds `100` estimated rows), addressing the SF10 correlated multi-key `rows=1` timeouts (`q14a`, `q14b`, `q50`) across both `dynamic` and `recorded` sources; pinned in `fdw-nestloop-guard-check.py` and `gucs.sql`.
 
 [Provider](../../../src/backend/access/lakehouse/fdw_stats.c) · [Core export](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/stat_bounds.rs) · [Fixture](../../../src/test/lakehouse/fixtures/fdw-dynamic-stats-check.py)
+
+## Superseded
+
+2026-12-15 · The early membership cost check previously declined on
+every missing dynamic head. A scoped UUID-bound pin deliberately lacks
+that head. Reuse the same advisory recorded estimates as ordinary
+planning in that case. Failed remote lookups still decline the rewrite.

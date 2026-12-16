@@ -8,11 +8,9 @@ table. The planner then estimated a one-day predicate at a quarter of the
 table instead of a twelfth.
 
 Two modes are pinned (spec 19 §6.5, stats tiering):
-- within lakehouse.analyze_budget_mb, one position is drawn per stratum
-  of rows across every file, each stratum's point independently, so all
-  twelve days are recorded and an alternating column comes out half and
-  half (a single random start would sample one stride of 12 rows, one
-  parity only);
+- within lakehouse.analyze_budget_mb the reservoir draws uniformly
+  from all twelve files, so every day is well represented and an
+  alternating column comes out half and half,
 - beyond the budget, whole files spread across the table are read up to the
   budget: fewer days, but from both ends of the table rather than a prefix.
 
