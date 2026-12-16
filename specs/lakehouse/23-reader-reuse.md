@@ -634,14 +634,18 @@ Bound reads, replacement, per-open handles, ordinary cold reads,
                            mismatch -> discard -> checked whole read
 
 Stop a window at an unknown spec, invalid path, different handle,
-duplicate key, handle hit or missing eligible validator. Check every
-child against the table root before issuing its GET. Only overlap the
-bounded checks. Keep the retained bodies by reference. At most W
+duplicate key, handle hit or missing eligible validator. Use the same
+partition spec index for admission and decoding. If the table omits
+all specs, [spec 06](06-execution.md) admits only implicit ID zero.
+Check every child against the table root before issuing its GET. Only overlap
+the bounded checks. Keep the retained bodies by reference. At most W
 prefix responses of up to 2 KiB each plus request state and keys can
 be in flight per open. Whole refetches and Avro decoding remain serial.
 Do not hold a cache lock while waiting. Count each attempted proof,
-including speculative work. A failed scan can issue up to W-1 later
-checks within the same window. No later window may start on failure.
+including speculative work. Count each matching response at validation,
+even if an earlier error prevents consuming its bytes. A failed scan
+can issue up to W-1 later checks within the same window.
+No later window may start on failure.
 
 Share the ordered future scheduler with recorded inventory validation.
 A completed denial or removal invalidates that object's retained entry.

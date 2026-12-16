@@ -146,7 +146,10 @@ fn accepted(
                 && meta.size == bytes.len() as u64
                 && meta.e_tag.as_deref() == Some(e_tag) =>
         {
-            return Ok(true)
+            // The ledger counts the matched response even if a prior
+            // manifest later fails and this body is never consumed.
+            store::record(Event::Reuse);
+            return Ok(true);
         }
         Err(StorageError::Precondition(_)) if store::prefix_enabled() => {}
         Ok(_) => {}
@@ -183,7 +186,6 @@ fn probe(
             io.get_range_with_meta(key, 0, len)
         };
         if accepted(authority, key, bytes, e_tag, len, reply)? {
-            store::record(Event::Reuse);
             return Ok((bytes.to_vec(), false));
         }
         return fetch_and_keep(io, authority, key);

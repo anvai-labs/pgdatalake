@@ -1482,31 +1482,73 @@ mod manifest_window {
     }
 
     #[test]
-    fn failed_reload_precedes_later_denial_and_both_are_evicted() {
+    fn omitted_specs_authorize_only_zero_even_during_lookahead() {
         let origin = setup();
-        origin.script(&path(1), Answer::DamagedRange);
-        origin.script(&path(1), Answer::PartialWhole(2));
-        origin.script(&path(2), Answer::Status(403));
+        let path_list = test_origin::object_path(LIST);
+        let mut entries =
+            crate::manifest::parse_manifest_list(&test_origin::table_objects_with(5)[&path_list])
+                .unwrap();
+        entries[1].partition_spec_id = 5;
+        origin.replace(
+            &path_list,
+            crate::snapshot_write::build_manifest_list_bytes(&entries).unwrap(),
+        );
         let mark = origin.mark();
         assert!(matches!(
             plan(&origin, ReadCancellation::default()),
-            Err(StorageError::Precondition(_))
+            Err(StorageError::Decode(message)) if message.contains("partition spec 5 missing")
         ));
         let requests = origin.since(mark);
-        assert!(requests
+        assert!(requests.iter().any(|r| r.path == path(1)));
+        assert!(!requests
             .iter()
-            .any(|r| r.path == path(1) && r.is_whole_get()));
-        assert!(requests
-            .iter()
-            .any(|r| r.path == path(2) && r.if_match.is_some()));
-        assert!(!requests.iter().any(|r| r.path == path(3)));
-        let mark = origin.mark();
-        assert_eq!(plan(&origin, ReadCancellation::default()).unwrap().len(), 5);
-        let requests = origin.since(mark);
-        for n in 1..=2 {
+            .any(|r| r.path == path(2) || r.path == path(3)));
+    }
+
+    #[test]
+    fn failed_reload_preserves_later_outcomes_and_evicts_only_failed_proofs() {
+        for denied in [true, false] {
+            let origin = setup();
+            origin.script(&path(1), Answer::DamagedRange);
+            origin.script(&path(1), Answer::PartialWhole(2));
+            if denied {
+                origin.script(&path(2), Answer::Status(403));
+            }
+            let mark = origin.mark();
+            store::begin_capture();
+            assert!(matches!(
+                plan(&origin, ReadCancellation::default()),
+                Err(StorageError::Precondition(_))
+            ));
+            // Metadata, manifest list, then two completed manifest probes.
+            assert_eq!(
+                store::end_capture(),
+                if denied {
+                    ledger(4, 2, 1, 1)
+                } else {
+                    ledger(4, 3, 1, 0)
+                }
+            );
+            let requests = origin.since(mark);
             assert!(requests
                 .iter()
-                .any(|r| r.path == path(n) && r.is_whole_get()));
+                .any(|r| r.path == path(1) && r.is_whole_get()));
+            assert!(requests
+                .iter()
+                .any(|r| r.path == path(2) && r.if_match.is_some()));
+            assert!(!requests.iter().any(|r| r.path == path(3)));
+            let mark = origin.mark();
+            assert_eq!(plan(&origin, ReadCancellation::default()).unwrap().len(), 5);
+            let requests = origin.since(mark);
+            assert!(requests
+                .iter()
+                .any(|r| r.path == path(1) && r.is_whole_get()));
+            assert_eq!(
+                requests
+                    .iter()
+                    .any(|r| r.path == path(2) && r.is_whole_get()),
+                denied
+            );
         }
     }
 

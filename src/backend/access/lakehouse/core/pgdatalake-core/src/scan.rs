@@ -1134,12 +1134,18 @@ pub(crate) fn plan_snapshot(
     let mut files_before_pruning = 0usize;
     let mut files_after_pruning = 0usize;
     let mut scoped_v3_data = scoped_v3.then(BTreeMap::new);
-    let spec_index = index_partition_specs(&md.partition_specs, scope)?;
+    let mut spec_index = index_partition_specs(&md.partition_specs, scope)?;
     let mut partition_specs = BTreeMap::new();
     let implicit_spec = crate::catalog::metadata::PartitionSpec {
         spec_id: 0,
         fields: Vec::new(),
     };
+
+    // Use the same admissible IDs for demand reads and lookahead. Older
+    // writers can omit the specs of an unpartitioned table (spec 06).
+    if spec_index.is_empty() {
+        spec_index.insert(implicit_spec.spec_id, &implicit_spec);
+    }
 
     // The scoped Iceberg scan takes the union of live manifest entries.
     // Older Anvai overwrites read through the legacy path relied on a
@@ -1169,24 +1175,15 @@ pub(crate) fn plan_snapshot(
     let mut remaining = list_entries.as_slice();
     while let Some((mle, tail)) = remaining.split_first() {
         remaining = tail;
-        // 13-review #4: a manifest-list entry naming a partition spec the
-        // table no longer lists is corrupt metadata — a loud error, never a
-        // silent fallback to the default spec (pruning against the wrong
-        // spec can eliminate live files, and local rechecks cannot recover
-        // what the planner already dropped). Tolerance: a table with NO
-        // partition specs at all is unpartitioned — its manifests' spec-0
-        // references resolve to the implicit empty spec (provably cannot
-        // mis-prune; older writers omit partition-specs entirely).
-        let spec = match spec_index.get(&mle.partition_spec_id).copied() {
-            Some(spec) => spec,
-            None if md.partition_specs.is_empty() => &implicit_spec,
-            None => {
-                return Err(StorageError::Decode(format!(
+        let spec = spec_index
+            .get(&mle.partition_spec_id)
+            .copied()
+            .ok_or_else(|| {
+                StorageError::Decode(format!(
                     "manifest {} references partition spec {} missing from table metadata",
                     mle.manifest_path, mle.partition_spec_id
-                )))
-            }
-        };
+                ))
+            })?;
         let (io, key) = open_child(&mle.manifest_path)?;
         let bytes = if manifest_sha256.is_some() {
             // Only a recorded REST or native S3 run supplies this witness.
@@ -1202,10 +1199,7 @@ pub(crate) fn plan_snapshot(
             if let Some(window) = &mut window {
                 let later = remaining
                     .iter()
-                    .take_while(|entry| {
-                        md.partition_specs.is_empty()
-                            || spec_index.contains_key(&entry.partition_spec_id)
-                    })
+                    .take_while(|entry| spec_index.contains_key(&entry.partition_spec_id))
                     .map(|entry| open_child(&entry.manifest_path));
                 window.read(&io, &key, later)?
             } else {

@@ -72,7 +72,6 @@ impl Window {
             return Ok(bytes);
         }
         let (bytes, fetched) = if let Some(bytes) = retained {
-            store::record(Event::Reuse);
             (bytes.to_vec(), false)
         } else {
             fetch_and_keep(io, authority, key)?
