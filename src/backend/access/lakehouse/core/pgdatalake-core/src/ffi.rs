@@ -3570,6 +3570,9 @@ pub unsafe extern "C" fn pg_datalake_instance_owner(
             PUBLISHED_MEMORY_ADDRESS.set(refresh);
             let _ = enabled;
             crate::reuse::ranges::instance::set_owner(path.as_deref());
+            if enabled && path.is_some() {
+                crate::memory::front::flush_all();
+            }
         })
         .unwrap_or_else(|_| crate::reuse::ranges::instance::set_owner(None));
     }
@@ -3960,14 +3963,17 @@ pub extern "C" fn pg_datalake_core_read_scope_set_running(statement: u64, runnin
 }
 
 /// Leave the scope of `statement`, and no other: each ends with its own
-/// statement.
+/// statement. True when a release still needs an owner after the flush.
 ///
 /// # Safety
 /// No pointers; always safe.
 #[no_mangle]
-pub extern "C" fn pg_datalake_core_read_scope_leave(statement: u64) {
-    crate::reuse::scope::leave(statement);
+pub extern "C" fn pg_datalake_core_read_scope_leave(statement: u64) -> bool {
+    if statement != 0 {
+        crate::reuse::scope::leave(statement);
+    }
     crate::memory::front::flush_all();
+    crate::memory::front::has_pending_releases()
 }
 
 /// Leave every scope: the host's transaction aborted.

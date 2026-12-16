@@ -223,6 +223,13 @@ pub(crate) fn flush_all() {
     }
 }
 
+/// A successful PostgreSQL statement end can arrange a successor when its
+/// releases could not reach an owner.
+#[cfg(feature = "host-integration")]
+pub(crate) fn has_pending_releases() -> bool {
+    enabled() && PENDING.with(|pending| !pending.lock().unwrap().is_empty())
+}
+
 #[cfg(feature = "host-integration")]
 fn flush(client: &Client) {
     let mut pending = PENDING.with(|pending| std::mem::take(&mut *pending.lock().unwrap()));

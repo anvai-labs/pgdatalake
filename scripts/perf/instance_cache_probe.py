@@ -584,6 +584,20 @@ def budget_control(cur, traffic, size, files, denied, objects, route, preconditi
         pcur.execute("SET lakehouse.reuse_max_bytes=0")
         wait_for(lambda d: not any(h["pid"] == paused_pid for h in d["holders"]),
                  "evicting the paused backend's metadata left credit")
+
+        # Close can itself start the successor when no other scan has run.
+        pcur.execute("BEGIN; DECLARE owner_gap CURSOR FOR SELECT * FROM events; FETCH 1 FROM owner_gap")
+        assert pcur.fetchone() is not None
+        before_close = wait_for(lambda d: d["execution_bytes"] >= 256 * 1024,
+                                "the second cursor never took an execution window")
+        owner_pid = sql_one(cur, "SELECT pid FROM pg_stat_activity WHERE backend_type='lakehouse instance cache'")
+        assert sql_one(cur, "SELECT pg_terminate_backend(%s, 5000)", (owner_pid,))
+        assert memory() is None
+        pcur.execute("CLOSE owner_gap; COMMIT")
+        document = wait_for(lambda d: d["epoch"] == before_close["epoch"] + 1 and
+                                      d["execution_bytes"] == 0,
+                            "close with no published owner did not return execution credit")
+        assert not any(h["pid"] == paused_pid for h in document["holders"]), document
     cur.execute("ALTER SYSTEM RESET lakehouse.memory_execution_reserve")
     cur.execute("SELECT pg_reload_conf()")
     assert cur.fetchone() == (True,)

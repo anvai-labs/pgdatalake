@@ -168,9 +168,9 @@ slot available for execution when retention fills its share.
 Reservation IDs stay unique within the ledger across owner epochs. A release
 acknowledgement names its holder and reservation. Replaying a completed
 acknowledgement leaves accounting unchanged. Confirmed exit frees only the
-reservations of the specified PID and start time. An owner-epoch change
-preserves all reservations and blocks new ones until the host reconciles each
-booked backend reservation with its exact holder or records the holder's exit.
+reservations of the specified PID and start time. A restored owner starts
+the new epoch with each committed reservation already counted toward its
+current limits.
 
 **Host integration of the ledger.** The ledger's state lives in a named DSM
 segment, `lakehouse memory admission v1`: a 128-byte header (epoch, the
@@ -228,6 +228,10 @@ Backends keep the owner's address for the budget beyond one scan's
 configuration, refreshed at session preparation and, after a missed socket
 reply, from the currently published address. A paused cursor can therefore
 settle credit with the successor at close without opening a new scan.
+If the owner is absent when a cursor closes, normal executor cleanup asks
+PostgreSQL to start a successor and flushes outstanding receipts to it.
+An unavailable worker slot leaves the credit booked until a later
+acknowledgement or confirmed exit.
 The server's enable flag is independent of the reuse path and its cache
 capacity. Enabled, a cache with no owner to ask declines retention — it never
 falls back to its own cap — and so does a fenced table. A request asks for
@@ -801,9 +805,11 @@ A failed instance probe cannot evict the backend's private copy. An HTTP
 error that disables a private pool must leave the independent owner usable.
 An embedded failure forgets only the affected object. An instance client
 cannot invalidate server entries, even after a denial. Each subsequent
-open still needs successful provider validation. Start the PostgreSQL
-owner only after a leader has an eligible data plan. A failed lookup or
-manifest-only count needs no owner. Workers may join an existing owner.
+open still needs successful provider validation. Through the range-cache
+path, a leader starts the owner only after an eligible data plan exists.
+Budget-enabled session preparation can start the ledger owner earlier so
+eager delete files are admitted before they open. A manifest-only count
+takes no read-window credit. Workers may join an existing owner.
 
 ## Superseded
 

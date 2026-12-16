@@ -4982,6 +4982,7 @@ install_managed_cut(LakehouseTableScanDesc scan, TupleDesc tupdesc)
 	scan->delta_pos = 0;
 
 	/* ---- 6. plan the selected pin exactly (consumes the observation) ---- */
+	lakehouse_memory_configure();
 	errbuf[0] = '\0';
 	cut_hint = lakehouse_rowgroup_pruning ? scan->opts.predicate_json : NULL;
 	if (cut_hint && !v3_anchor && !scan->for_count && n_overlay == 0 &&
@@ -4992,7 +4993,7 @@ install_managed_cut(LakehouseTableScanDesc scan, TupleDesc tupdesc)
 													  &status, errbuf, sizeof(errbuf));
 	if (scan->session == NULL)
 		ereport(ERROR,
-				(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
+				(errcode(lakehouse_rows_error_sqlstate(errbuf, ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE)),
 				 errmsg("managed read could not plan the selected pin"),
 				 errdetail("%s", errbuf[0] != '\0' ? errbuf :
 						   "the selected snapshot failed its schema proof")));
