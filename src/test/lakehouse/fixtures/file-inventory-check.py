@@ -131,7 +131,7 @@ def query(sql, error=None, db=DATABASE):
 def check(url, requests):
     default = query("SELECT default_version FROM pg_available_extensions WHERE name='lakehouse'")
     fork = not default.endswith("-fdw")
-    prior, version = ("1.43", "1.47") if fork else ("1.1-fdw", "1.5-fdw")
+    prior, version = ("1.43", "1.48") if fork else ("1.1-fdw", "1.5-fdw")
     assert query("CREATE EXTENSION lakehouse; SELECT extversion FROM pg_extension "
                  "WHERE extname='lakehouse'") == version
     query(f"DROP EXTENSION lakehouse; CREATE EXTENSION lakehouse VERSION '{prior}'; "
@@ -140,6 +140,16 @@ def check(url, requests):
     assert query("SELECT lakehouse.cache_delivery_stats(false)->>'version'") == "1"
     if fork:
         assert query("SELECT lakehouse.request_stats()->'delivery_v1'->>'version'") == "1"
+        # the 1.48 upgrade path carries the memory counters (memory plan M0)
+        assert query("SELECT lakehouse.cache_memory_stats()->>'version'") == "1"
+        # 1.47 already shipped refresh_distinct. An installed copy must
+        # receive memory counters through its own next migration.
+        query("DROP EXTENSION lakehouse; CREATE EXTENSION lakehouse VERSION '1.47';")
+        assert query("SELECT to_regprocedure('lakehouse.cache_memory_stats()') IS NULL") == "t"
+        query("ALTER EXTENSION lakehouse UPDATE;")
+        assert query("SELECT extversion FROM pg_extension WHERE extname='lakehouse'") == version
+        assert query("SELECT lakehouse.cache_memory_stats()->>'version'") == "1"
+        assert query("SELECT to_regprocedure('lakehouse.refresh_distinct(regclass,text[],integer)') IS NOT NULL") == "t"
         query("SELECT lakehouse.request_stats_reset()")
         assert query("SELECT lakehouse.request_stats()->'delivery_v1'->>'memory_hits'") == "0"
     query(f"""

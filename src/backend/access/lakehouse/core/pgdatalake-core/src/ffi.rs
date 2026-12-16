@@ -3579,6 +3579,69 @@ pub unsafe extern "C" fn pg_datalake_core_cache_stats(out: *mut PgDatalakeCacheS
     };
 }
 
+/// Tracked memory of this process's caches as one JSON object (memory plan
+/// M0): the block cache, the metadata store, the private range cache and its
+/// spool. Diagnostics only. Writes at most `cap` bytes including the NUL
+/// (truncated when it does not fit) and returns the full length; a NULL
+/// buffer writes nothing.
+///
+/// `owner`, when not null, is the owner's status document as the host
+/// obtained it from the published owner; it joins under `owner`.
+///
+/// # Safety
+/// `out` has `cap` writable bytes or is null; `owner` is null or
+/// NUL-terminated.
+#[no_mangle]
+pub unsafe extern "C" fn pg_datalake_core_memory_stats(
+    out: *mut c_char,
+    cap: usize,
+    owner: *const c_char,
+) -> usize {
+    let owner = if owner.is_null() {
+        None
+    } else {
+        Some(unsafe { borrow_string(owner) })
+    };
+    let json = crate::memory::global_json(owner.as_deref());
+    unsafe { set_err(out, cap, &json) };
+    json.len()
+}
+
+/// Ask the published owner (socket `path`) for its status document. Writes at
+/// most `cap` bytes including the NUL (truncated when it does not fit) and
+/// returns the full length, or 0 when there is no owner on this system or it
+/// does not answer.
+///
+/// # Safety
+/// `path` is null or NUL-terminated; `out` has `cap` writable bytes or is null.
+#[no_mangle]
+pub unsafe extern "C" fn pg_datalake_instance_status(
+    path: *const c_char,
+    out: *mut c_char,
+    cap: usize,
+) -> usize {
+    #[cfg(target_os = "linux")]
+    {
+        if path.is_null() {
+            return 0;
+        }
+        let path = unsafe { borrow_string(path) };
+        let Some(status) = crate::reuse::ranges::instance::local::status(&path) else {
+            return 0;
+        };
+        let Ok(text) = String::from_utf8(status) else {
+            return 0;
+        };
+        unsafe { set_err(out, cap, &text) };
+        text.len()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (path, out, cap);
+        0
+    }
+}
+
 /// Process-local logical storage operations and consumed bytes. Use an
 /// independent recorder for individual HTTP attempts.
 #[repr(C)]

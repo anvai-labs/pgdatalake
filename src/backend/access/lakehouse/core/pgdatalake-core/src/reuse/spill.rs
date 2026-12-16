@@ -76,6 +76,16 @@ pub(super) fn can_write(_: &File, _: u64) -> bool {
 }
 
 impl Disk {
+    /// Budget and charged bytes of the cold tier (memory plan M0).
+    #[cfg(feature = "host-integration")]
+    pub(super) fn usage(&self) -> (u64, u64) {
+        match self {
+            Self::Spool(spool) => spool.usage(),
+            #[cfg(feature = "host-integration")]
+            Self::Mounts(store) => store.usage(),
+        }
+    }
+
     pub(super) fn resize(&mut self, budget: u64) {
         match self {
             Self::Spool(spool) => spool.resize(budget),
@@ -126,6 +136,11 @@ impl Disk {
 }
 
 impl Spool {
+    #[cfg(feature = "host-integration")]
+    fn usage(&self) -> (u64, u64) {
+        (self.budget, self.bank.as_ref().map_or(0, |bank| bank.tail))
+    }
+
     pub(super) fn resize(&mut self, budget: u64) {
         if budget != self.budget || budget == 0 {
             self.clear();

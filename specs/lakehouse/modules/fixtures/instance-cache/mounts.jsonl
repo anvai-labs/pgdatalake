@@ -1,5 +1,5 @@
 {"settings": [["lakehouse.cache_enabled", "on", null], ["lakehouse.cache_max_bytes", "262144", "kB"], ["lakehouse.cross_execution_cache", "65536", "kB"], ["lakehouse.disk_cache_max_bytes", "4194304", "kB"], ["lakehouse.instance_cache", "on", null], ["lakehouse.instance_cache_dirs", "", null], ["lakehouse.instance_cache_memory", "512", "kB"], ["lakehouse.range_validation_prefix", "off", null], ["lakehouse.reuse_max_bytes", "67108864", "B"], ["lakehouse.reuse_metadata", "auto", null], ["lakehouse.reuse_scope", "statement", null], ["lakehouse.skip_file_head", "on", null]], "data_bytes": 2887824}
-{"step": "default", "mount": "/tmp/lakehouse-cache/7719676830072999436", "limit": 34359738368, "segments": 10}
+{"step": "default", "mount": "/tmp/lakehouse-cache/7719676830072999436", "limit": 34359738368, "segments": 10, "owner": {"charged": 487440, "entries": 2, "cold_budget": 34359738368, "cold_charged": 2552400, "served_bytes": 0, "served_disk_bytes": 0}}
 {"step": "round_robin", "a": 6, "b": 6}
 {"step": "limit", "a": 12}
 {"step": "removed", "a": 12}

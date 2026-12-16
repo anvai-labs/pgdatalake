@@ -14,6 +14,8 @@
 #![warn(clippy::all)]
 
 pub mod cache;
+/// Tracked memory counters per component (memory plan M0).
+pub mod memory;
 pub use reuse::inventory::{InventoryCache, InventoryStats};
 pub use reuse::ranges::{RangeWaitMeter, RangeWaitStats, ReaderCache, ValidationProbe};
 pub mod catalog;

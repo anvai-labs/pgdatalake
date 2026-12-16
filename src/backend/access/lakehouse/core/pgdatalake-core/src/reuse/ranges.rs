@@ -97,6 +97,55 @@ thread_local! {
     static STORE: Pool = Pool::default();
 }
 
+/// Run `action` on this thread's private pool, for its own tests.
+#[cfg(all(test, feature = "host-integration"))]
+pub(crate) fn with_test_pool(action: impl FnOnce(&mut Index)) {
+    STORE.with(|pool| action(&mut locked(pool)));
+}
+
+/// Tracked memory of this thread's private range cache (memory plan M0).
+#[cfg(feature = "host-integration")]
+#[must_use]
+pub(crate) fn private_memory_stats() -> crate::memory::MemoryStats {
+    STORE.with(|pool| {
+        let index = locked(pool);
+        crate::memory::MemoryStats {
+            charged: index.used,
+            entries: index.files.len(),
+            served: index.served,
+            served_disk: index.served_disk,
+            evicted: index.retired_bytes,
+            released: index.released_bytes,
+            rejected: index.rejected_bytes,
+            pending: index.pending_spill,
+            ..Default::default()
+        }
+    })
+}
+
+#[cfg(not(feature = "host-integration"))]
+#[must_use]
+pub(crate) fn private_memory_stats() -> crate::memory::MemoryStats {
+    crate::memory::MemoryStats::default()
+}
+
+/// Budget and charged bytes of this thread's private spool.
+#[cfg(feature = "host-integration")]
+#[must_use]
+pub(crate) fn spool_usage() -> (u64, u64) {
+    STORE.with(|pool| {
+        let index = locked(pool);
+        let usage = cold(&index.disk).usage();
+        usage
+    })
+}
+
+#[cfg(not(feature = "host-integration"))]
+#[must_use]
+pub(crate) fn spool_usage() -> (u64, u64) {
+    (0, 0)
+}
+
 #[cfg(feature = "host-integration")]
 pub(crate) fn set_validation_probe(probe: ValidationProbe) {
     STORE.with(|pool| locked(pool).probe = probe);
@@ -112,9 +161,10 @@ pub(crate) fn set_capacity(bytes: u64) {
             index.disqualified = false;
             index.files.clear();
             index.order.clear();
+            index.released_bytes += index.used;
             index.used = 0;
         } else {
-            index.trim(0);
+            index.trim(0, TrimReason::CapacityChange);
             index.evicted.clear();
         }
     });
@@ -127,6 +177,7 @@ pub(crate) fn clear() {
         cold(&index.disk).clear();
         index.files.clear();
         index.order.clear();
+        index.released_bytes += index.used;
         index.used = 0;
     });
 }
@@ -186,12 +237,18 @@ fn uncovered<T>(
 }
 
 #[derive(Default)]
-struct Index {
+pub(crate) struct Index {
     flights: Option<flights::Flights>,
     probe: ValidationProbe,
     disk: Cold,
     evicted: Vec<(Id, File)>,
     pending_spill: u64,
+    // Tracked memory (memory plan M0): cumulative since start.
+    retired_bytes: u64,
+    released_bytes: u64,
+    served: u64,
+    served_disk: u64,
+    rejected_bytes: u64,
     capacity: u64,
     disqualified: bool,
     order: BTreeSet<(u64, Id)>,
@@ -200,10 +257,18 @@ struct Index {
     files: BTreeMap<Id, File>,
 }
 
+#[derive(Clone, Copy)]
+enum TrimReason {
+    Admission,
+    #[cfg(feature = "host-integration")]
+    CapacityChange,
+}
+
 impl Index {
     fn discard(&mut self, id: &Id) -> bool {
         if let Some(file) = self.files.remove(id) {
             self.used -= file.cost;
+            self.released_bytes += file.cost;
             self.order.remove(&(file.tick, *id));
             true
         } else {
@@ -211,7 +276,7 @@ impl Index {
         }
     }
 
-    fn trim(&mut self, extra: u64) {
+    fn trim(&mut self, extra: u64, reason: TrimReason) {
         while self.used + extra > self.capacity {
             let Some(&(_, id)) = self.order.first() else {
                 break;
@@ -219,7 +284,14 @@ impl Index {
             if let Some(file) = self.files.remove(&id) {
                 self.order.remove(&(file.tick, id));
                 self.used -= file.cost;
-                self.evicted.push((id, file));
+                match reason {
+                    TrimReason::Admission => {
+                        self.retired_bytes += file.cost;
+                        self.evicted.push((id, file));
+                    }
+                    #[cfg(feature = "host-integration")]
+                    TrimReason::CapacityChange => self.released_bytes += file.cost,
+                }
             }
         }
     }
@@ -230,6 +302,7 @@ impl Index {
             return None;
         }
         let data = file.covered(start, start.checked_add(size)?)?;
+        self.served += data.len() as u64;
         self.tick += 1;
         self.order.remove(&(file.tick, *id));
         file.tick = self.tick;
@@ -240,6 +313,9 @@ impl Index {
     fn insert(&mut self, id: Id, len: u64, tag: &Arc<str>, offset: u64, data: &[u8]) {
         let cost = OVERHEAD + data.len() as u64;
         if self.disqualified || data.is_empty() || cost + OVERHEAD > self.capacity {
+            if !data.is_empty() {
+                self.rejected_bytes += cost;
+            }
             return;
         }
         let end = offset + data.len() as u64;
@@ -253,12 +329,12 @@ impl Index {
                 return;
             }
             let extra = gaps.iter().map(|r| OVERHEAD + (r.end - r.start)).sum();
-            self.trim(extra);
+            self.trim(extra, TrimReason::Admission);
         }
         // Reserving for gaps can evict their own file. In that case this
         // response is the only retained piece and needs its file charge.
         if !self.files.contains_key(&id) {
-            self.trim(cost + OVERHEAD);
+            self.trim(cost + OVERHEAD, TrimReason::Admission);
             gaps.clear();
             gaps.push(offset..end);
         }
@@ -643,6 +719,7 @@ impl Lease {
                     cold(&self.disk).clear();
                     index.files.clear();
                     index.order.clear();
+                    index.released_bytes += index.used;
                     index.used = 0;
                 }
             })

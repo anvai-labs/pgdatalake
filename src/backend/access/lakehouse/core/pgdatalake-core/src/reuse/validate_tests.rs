@@ -172,7 +172,12 @@ fn a_stored_object_is_served_only_after_its_one_byte_validation() {
     for _ in 0..2 {
         store::begin_capture();
         let mark = origin.mark();
+        // A validated read copies the stored bytes out to the scan: counted
+        // apart from the candidate lookups (memory plan M0). The store is
+        // process-wide and tests run in parallel, so only growth is asserted.
+        let copied = store::global().memory_stats().copied;
         let warm = scan(&origin);
+        assert!(store::global().memory_stats().copied > copied);
         assert_eq!(
             (warm.0, warm.1),
             (42, 1),
@@ -1357,6 +1362,48 @@ mod manifest_window {
         let _mode = store::test_mode(ReuseMetadata::AutoPrefix);
         assert_eq!(scan(&origin).1, 5);
         origin
+    }
+
+    /// A validated copy is counted once at delivery, whatever the manifest
+    /// validation width: the concurrent walk (width above one) delivers the
+    /// manifests it retained through the same helper as the sequential path.
+    #[test]
+    fn validated_copies_are_counted_at_every_width() {
+        let origin = setup();
+        let _mode = store::test_mode(ReuseMetadata::AutoPrefix);
+        let mut copied = Vec::new();
+        for width in [1, 4] {
+            crate::ffi::pg_datalake_core_manifest_validation_set_width(width);
+            // One scope per plan: the block cache's entries die with it, as
+            // a statement's do, so both plans read the same warm store.
+            let _scope = scope::implicit();
+            let obs = origin
+                .client_in(DEFAULT_WAREHOUSE, DEFAULT_KEY, "", "secret-a")
+                .observe(&["analytics"], "events")
+                .unwrap();
+            let mut authority = obs.authority().clone();
+            let ReadAuthority::Shared { handle, .. } = &mut authority else {
+                panic!("expected a shared handle");
+            };
+            *handle = handle
+                .clone()
+                .with_cancellation(ReadCancellation::default());
+            store::begin_copied_capture();
+            let tasks =
+                crate::scan::plan_observed(obs.metadata(), None, Some(obs.s3()), None, &authority)
+                    .unwrap()
+                    .tasks
+                    .len();
+            let bytes = store::end_copied_capture();
+            assert_eq!(tasks, 5, "width {width}");
+            copied.push(bytes);
+        }
+        crate::ffi::pg_datalake_core_manifest_validation_set_width(1);
+        assert!(
+            copied[0] > 0,
+            "a warm plan copies its validated metadata: {copied:?}"
+        );
+        assert_eq!(copied[0], copied[1]);
     }
 
     fn plan(origin: &Origin, token: ReadCancellation) -> Result<Vec<String>, StorageError> {

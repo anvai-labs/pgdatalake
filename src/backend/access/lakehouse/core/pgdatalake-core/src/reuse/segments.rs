@@ -599,6 +599,17 @@ impl Store {
         store
     }
 
+    /// Budget and charged bytes across the mounts (memory plan M0). A sum of
+    /// mount caps may exceed the type: it saturates rather than wrap.
+    pub(super) fn usage(&self) -> (u64, u64) {
+        self.mounts.iter().fold((0, 0), |(budget, used), mount| {
+            (
+                budget.saturating_add(mount.cap),
+                used.saturating_add(mount.used),
+            )
+        })
+    }
+
     /// The resolved ceiling of one mount.
     #[cfg(test)]
     pub(super) fn limit(&self, dir: &Path) -> Option<u64> {
@@ -2179,6 +2190,22 @@ mod tests {
         ] {
             assert!(parse(bad, 7, data).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn the_aggregate_budget_saturates_instead_of_wrapping() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (a, b) = two(tmp.path());
+        let space = Arc::new(FakeSpace::default());
+        space.disk(&a);
+        space.disk(&b);
+        space.change(&a, |v| v.total = u64::MAX);
+        space.change(&b, |v| v.total = u64::MAX);
+        let store = open(
+            &[(&a, Limit::Bytes(u64::MAX)), (&b, Limit::Bytes(u64::MAX))],
+            space,
+        );
+        assert_eq!(store.usage(), (u64::MAX, 0), "two caps of u64::MAX");
     }
 
     #[test]

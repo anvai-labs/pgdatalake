@@ -1,6 +1,6 @@
 //! Bounded checks for one manifest walk (spec 23 §6). Only signed
 //! prefixes overlap. Refill, handle publication and decoding stay ordered.
-use super::{accepted, fetch_and_keep, fetch_miss, read};
+use super::{accepted, copy_validated, fetch_and_keep, fetch_miss, read};
 use crate::cache;
 use crate::reuse::{
     ordered_checks,
@@ -84,7 +84,10 @@ impl<'a> Window<'a> {
             return Ok(bytes);
         }
         let (bytes, fetched) = if let Some(bytes) = retained {
-            (bytes.to_vec(), false)
+            // The retained answer was validated on another thread; its copy
+            // to the caller is accounted here, at delivery, as on the
+            // sequential path.
+            (copy_validated(&bytes), false)
         } else {
             fetch_and_keep(io, authority, key)?
         };

@@ -470,6 +470,32 @@ lakehouse_instance_configure(ScanSession *session, const LakehouseOptions *opts)
 	detach_client();
 }
 
+#ifdef __linux__
+/*
+ * The published owner's status document (its tracked memory, memory plan
+ * M0), or NULL when no owner is published or it does not answer. Reads the
+ * shared segment only: never launches an owner.
+ */
+char *
+lakehouse_instance_status(void)
+{
+	char		path[CACHE_PATH_SIZE];
+	char		buf[16 * 1024];
+	size_t		len;
+
+	if (!cache_address(path, false))
+		return NULL;
+	len = pg_datalake_instance_status(path, buf, sizeof(buf));
+	return len > 0 && len < sizeof(buf) ? pstrdup(buf) : NULL;
+}
+#else
+char *
+lakehouse_instance_status(void)
+{
+	return NULL;
+}
+#endif
+
 ScanSession *
 lakehouse_import_session(const char *plan, const LakehouseOptions *opts,
 						 char *errbuf, size_t errlen)

@@ -39,6 +39,11 @@ jobs:
         run: |
           python3 scripts/check_shared_sources.py --check-list
           python3 scripts/check_shared_sources.py --self-test
+      # Memory budget harness pins (memory plan M0): counter parsing, process
+      # roles, and the run-directory refusal. The live cluster paths need a
+      # systemd user session and run locally with LH_MEMORY_BUDGET_PG set.
+      - name: Pin the memory budget harness
+        run: python3 -m unittest discover -s scripts/perf/memory_budget -p 'test_*.py'
       - name: Classify changed paths
         uses: dorny/paths-filter@v3
         id: filter
@@ -370,6 +375,9 @@ jobs:
           python3 scripts/perf/instance_cache_probe.py --identity
           python3 scripts/perf/instance_cache_probe.py --managed
           python3 scripts/perf/instance_cache_probe.py --cursor
+          # The memory budget harness pins again here: the probe module loads
+          # in this job (psycopg2, fixtures), so its two paths are exercised.
+          python3 -m unittest discover -s scripts/perf/memory_budget -p 'test_*.py'
           # the instance cache's disk tier on configured mounts (module 21a,
           # 2026-12-15): an owner with a 512 KiB resident budget spills, and
           # the probe drives the mounts through ALTER SYSTEM and reloads

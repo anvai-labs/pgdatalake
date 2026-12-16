@@ -252,6 +252,36 @@ pg_lakehouse_read_profile(PG_FUNCTION_ARGS)
  * Reset with lakehouse.request_stats_reset().
  * jsonb so a later counter needs no composite-type change.
  */
+/*
+ * Tracked memory of this backend's caches as jsonb (memory plan M0): the
+ * block cache, the metadata store, the private range cache and its spool,
+ * each with charged bytes, entries and the cumulative copies, evictions,
+ * releases and rejections, and the owner's own document under "owner" as
+ * read through its status operation (null when no owner is published).
+ * Diagnostics only, never a policy input.
+ */
+PG_FUNCTION_INFO_V1(pg_lakehouse_cache_memory_stats);
+
+Datum
+pg_lakehouse_cache_memory_stats(PG_FUNCTION_ARGS)
+{
+	char		buf[8192];
+	char	   *owner = lakehouse_instance_status();
+	size_t		len = pg_datalake_core_memory_stats(buf, sizeof(buf), owner);
+	char	   *text;
+
+	if (len >= sizeof(buf))
+	{
+		text = palloc(len + 1);
+
+		pg_datalake_core_memory_stats(text, len + 1, owner);
+	}
+	else
+		text = buf;
+
+	PG_RETURN_DATUM(DirectFunctionCall1(jsonb_in, CStringGetDatum(text)));
+}
+
 PG_FUNCTION_INFO_V1(pg_lakehouse_request_stats);
 
 Datum

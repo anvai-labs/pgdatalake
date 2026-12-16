@@ -144,6 +144,44 @@ SELECT pg_size_bytes(current_setting('lakehouse.instance_cache_memory')) = 53687
 SHOW lakehouse.instance_cache_dirs;
 SELECT boot_val, reset_val, source FROM pg_settings WHERE name = 'lakehouse.instance_cache_dirs';
 SET lakehouse.instance_cache_dirs = 'none';
+-- tracked memory of this backend's caches (memory plan M0): one jsonb
+-- document naming every component; the owner reports from its own process
+SELECT array_agg(k ORDER BY k) FROM (SELECT jsonb_object_keys(lakehouse.cache_memory_stats()) k) s;
+-- the counters belong to the backend that answers: this session has not
+-- scanned, so every cache reads zero; the private spool's budget is its
+-- setting (disk_cache_max_bytes), read live, and is a budget, not a use
+SELECT lakehouse.cache_memory_stats()->'block_cache'->>'charged' AS block,
+       lakehouse.cache_memory_stats()->'metadata_store'->>'charged' AS store,
+       lakehouse.cache_memory_stats()->'private_ranges'->>'charged' AS ranges,
+       lakehouse.cache_memory_stats()->'private_spool' AS spool;
+SET lakehouse.disk_cache_max_bytes = '16MB';
+SELECT lakehouse.cache_memory_stats()->'private_spool' AS spool;
+RESET lakehouse.disk_cache_max_bytes;
+-- the owner's figures are shared: schema USAGE alone does not reach the
+-- document, an explicit EXECUTE grant does (as for cache_delivery_stats(true))
+CREATE ROLE memory_reader NOLOGIN;
+GRANT USAGE ON SCHEMA lakehouse TO memory_reader;
+SET ROLE memory_reader;
+DO $$
+BEGIN
+    BEGIN
+        PERFORM lakehouse.cache_memory_stats();
+        RAISE EXCEPTION 'schema usage alone reached the owner document';
+    EXCEPTION WHEN insufficient_privilege THEN NULL;
+    END;
+END $$;
+RESET ROLE;
+GRANT EXECUTE ON FUNCTION lakehouse.cache_memory_stats() TO memory_reader;
+SET ROLE memory_reader;
+SELECT lakehouse.cache_memory_stats() IS NOT NULL AS reader;
+RESET ROLE;
+REVOKE ALL ON FUNCTION lakehouse.cache_memory_stats() FROM memory_reader;
+REVOKE USAGE ON SCHEMA lakehouse FROM memory_reader;
+DROP ROLE memory_reader;
+SELECT jsonb_typeof(lakehouse.cache_memory_stats()->'owner') AS owner,
+       jsonb_typeof(lakehouse.cache_memory_stats()->'block_cache'->'charged') AS charged,
+       jsonb_typeof(lakehouse.cache_memory_stats()->'block_cache'->'entries') AS entries;
+
 -- planner statistics source (module 06d): dynamic by default; the two
 -- sources are the only spellings
 SHOW lakehouse.stats_source;

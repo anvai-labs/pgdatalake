@@ -161,6 +161,12 @@ struct Inner {
     /// would: never filled again, and never probed.
     unqualified: HashSet<EntryKey>,
     unqualified_order: VecDeque<EntryKey>,
+    // Tracked memory (memory plan M0): cumulative since start.
+    served: u64,
+    copied: u64,
+    evicted: u64,
+    released: u64,
+    rejected: u64,
 }
 
 /// What the store holds for an object.
@@ -223,16 +229,22 @@ impl Store {
             return Held::Unqualified;
         }
         let tick = next_tick(&mut inner);
-        match inner.map.get_mut(&entry_key) {
+        let mut served = None;
+        let found = match inner.map.get_mut(&entry_key) {
             Some(entry) => {
                 entry.tick = tick;
+                served = Some(entry.bytes.len() as u64);
                 Held::Stored {
                     bytes: Arc::clone(&entry.bytes),
                     e_tag: Arc::clone(&entry.e_tag),
                 }
             }
             None => Held::Absent,
+        };
+        if let Some(len) = served {
+            inner.served += len;
         }
+        found
     }
 
     /// Keep `bytes` as `key`'s content, served with the strong `ETag`
@@ -248,11 +260,16 @@ impl Store {
         let entry_key = EntryKey::new(authority, key);
         let cost = bytes.len() as u64;
         let mut inner = self.lock();
-        if cost == 0 || cost > inner.max_bytes || inner.unqualified.contains(&entry_key) {
+        if cost > inner.max_bytes {
+            inner.rejected += cost;
+            return;
+        }
+        if cost == 0 || inner.unqualified.contains(&entry_key) {
             return;
         }
         if let Some(old) = inner.map.remove(&entry_key) {
             inner.used -= old.bytes.len() as u64;
+            inner.released += old.bytes.len() as u64;
         }
         while cost > inner.max_bytes - inner.used {
             if !evict_longest_unused(&mut inner) {
@@ -271,16 +288,60 @@ impl Store {
         match inner.map.remove(&EntryKey::new(authority, key)) {
             Some(entry) => {
                 inner.used -= entry.bytes.len() as u64;
+                inner.released += entry.bytes.len() as u64;
                 true
             }
             None => false,
         }
     }
 
+    /// Tracked memory of the store (memory plan M0). `served` counts candidate
+    /// lookups that returned a stored buffer, before validation; `copied`
+    /// counts the bytes a validated read copied out to a caller; `held` is
+    /// resident sharing only: the bytes of entries still in the store weighted
+    /// by their outside references (a payload removed while a reader still
+    /// holds it is not counted; the ledger of M1 charges through its last
+    /// reference). Diagnostics only.
+    #[must_use]
+    pub(crate) fn memory_stats(&self) -> crate::memory::MemoryStats {
+        let inner = self.lock();
+        let held = inner
+            .map
+            .values()
+            .map(|entry| {
+                (Arc::strong_count(&entry.bytes).saturating_sub(1)) as u64
+                    * entry.bytes.len() as u64
+            })
+            .sum();
+        crate::memory::MemoryStats {
+            charged: inner.used,
+            entries: inner.map.len(),
+            served: inner.served,
+            copied: inner.copied,
+            evicted: inner.evicted,
+            released: inner.released,
+            rejected: inner.rejected,
+            held,
+            ..Default::default()
+        }
+    }
+
+    /// A validated read copied `bytes` out of a stored buffer to its caller.
+    pub(crate) fn copied(&self, bytes: u64) {
+        self.lock().copied += bytes;
+        // A test attributes the process-wide counter to its own thread.
+        #[cfg(all(test, feature = "host-integration"))]
+        COPIED.with(|capture| {
+            if let Some(total) = capture.get() {
+                capture.set(Some(total + bytes));
+            }
+        });
+    }
+
     /// Remember that the provider answered `key`'s one-byte probe with
     /// something that is not a validator's answer. Its reads are plain
     /// fetches from now on, and never fill the store; what is held for it
-    /// is dropped.
+    /// is dropped and counted as released.
     pub(crate) fn mark_unqualified(&self, authority: &Authority, key: &str) {
         let entry_key = EntryKey::new(authority, key);
         let mut inner = self.lock();
@@ -293,7 +354,9 @@ impl Store {
             }
         }
         if let Some(entry) = inner.map.remove(&entry_key) {
-            inner.used -= entry.bytes.len() as u64;
+            let bytes = entry.bytes.len() as u64;
+            inner.used -= bytes;
+            inner.released += bytes;
         }
     }
 
@@ -323,6 +386,7 @@ fn evict_longest_unused(inner: &mut Inner) -> bool {
     match inner.map.remove(&victim) {
         Some(entry) => {
             inner.used -= entry.bytes.len() as u64;
+            inner.evicted += entry.bytes.len() as u64;
             true
         }
         None => false,
@@ -452,5 +516,27 @@ pub(crate) fn end_capture() -> Counters {
             .borrow_mut()
             .take()
             .expect("end_capture without a begin_capture")
+    })
+}
+
+#[cfg(all(test, feature = "host-integration"))]
+thread_local! {
+    static COPIED: Cell<Option<u64>> = const { Cell::new(None) };
+}
+
+/// Count the bytes this thread copies out of the store until the matching
+/// `end_copied_capture`: the counter is process-wide and tests run in
+/// parallel, so an exact comparison needs one thread's share.
+#[cfg(all(test, feature = "host-integration"))]
+pub(crate) fn begin_copied_capture() {
+    COPIED.with(|capture| capture.set(Some(0)));
+}
+
+#[cfg(all(test, feature = "host-integration"))]
+pub(crate) fn end_copied_capture() -> u64 {
+    COPIED.with(|capture| {
+        capture
+            .take()
+            .expect("end_copied_capture without a begin_copied_capture")
     })
 }
