@@ -62,6 +62,27 @@ class Qualification(unittest.TestCase):
             for helper in ("published_reader_fixture", "managed_deletion_vector_fixture"):
                 self.assertIn("--example " + helper, commands)
 
+    def test_fixture_pulls_use_read_only_ghcr_access_before_build_setup(self):
+        for name in ("fork-tests", "stock-tests"):
+            job = JOBS[name]
+            self.assertEqual(job["permissions"], {"contents": "read", "packages": "read"})
+            setup = next(step for step in job["steps"]
+                         if step.get("uses") == "./.github/actions/lakehouse-setup")
+            self.assertEqual(setup["with"]["fixture-ghcr-token"], "${{ github.token }}")
+        setup = yaml.safe_load((ROOT / ".github/actions/lakehouse-setup/action.yml").read_text())
+        steps = setup["runs"]["steps"]
+        configure = next(index for index, step in enumerate(steps) if "FIXTURE_IMAGES" in step.get("env", {}))
+        login = next(index for index, step in enumerate(steps)
+                     if step.get("with", {}).get("registry") == "ghcr.io")
+        provision = next(index for index, step in enumerate(steps) if step.get("run") == "make lakehouse-up")
+        dependencies = next(index for index, step in enumerate(steps) if "cbindgen" in step.get("run", ""))
+        self.assertLess(configure, login)
+        self.assertLess(login, provision)
+        self.assertLess(provision, dependencies)
+        self.assertEqual(steps[login]["with"]["password"], "${{ inputs.fixture-ghcr-token }}")
+        self.assertEqual(steps[login]["if"],
+                         "inputs.fixture-ghcr-token != '' && contains(inputs.fixture-images, 'ghcr.io/')")
+
     def test_independent_lanes_and_required_check(self):
         integration = ("aws-storage-contract", "fork-tests", "stock-tests")
         for name in integration:

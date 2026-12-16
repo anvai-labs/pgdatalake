@@ -46,11 +46,13 @@ python3 scripts/lakehouse_fixture_images.py mirror ghcr.io/anvai-labs/pgdatalake
   --publish > lakehouse-fixture-images.json
 ```
 
-Link the [GHCR fixture package](https://github.com/orgs/anvai-labs/packages/container/package/pgdatalake-fixtures)
-to `anvai-labs/pgdatalake` and set its package visibility to **Public** so
-fork PR runners can pull anonymously. Verify each manifest reference with
-`docker --config <empty-config-directory> manifest inspect <reference>`
-before activating the manifest on the repository.
+In the [GHCR fixture package settings](https://github.com/orgs/anvai-labs/packages/container/pgdatalake-fixtures/settings),
+grant `anvai-labs/pgdatalake` at least **Read** under **Manage Actions access**.
+The package can stay private. Both integration jobs use their read-only
+`GITHUB_TOKEN` to authenticate to GHCR, including on fork pull requests.
+Publish only upstream public fixture images to this package because fork
+workflows can pull its contents. Verify each manifest reference from an
+authorized runner before setting the variable.
 
 ```sh
 gh variable set LAKEHOUSE_FIXTURE_IMAGES --repo anvai-labs/pgdatalake \

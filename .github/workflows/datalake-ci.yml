@@ -188,6 +188,9 @@ jobs:
           python src/test/lakehouse/fixtures/glue-emulator-read-check.py --s3-contract "$EMULATOR"
 
   fork-tests:
+    permissions:
+      contents: read
+      packages: read
     needs: changes
     if: needs.changes.outputs.integration == 'true'
     runs-on: ubuntu-24.04
@@ -198,6 +201,7 @@ jobs:
       - uses: ./.github/actions/lakehouse-setup
         with:
           fixture-images: ${{ vars.LAKEHOUSE_FIXTURE_IMAGES }}
+          fixture-ghcr-token: ${{ github.token }}
 
       - name: ccache cache
         uses: actions/cache@v4
@@ -457,6 +461,9 @@ jobs:
           retention-days: 7
 
   stock-tests:
+    permissions:
+      contents: read
+      packages: read
     needs: changes
     if: needs.changes.outputs.integration == 'true'
     runs-on: ubuntu-24.04
@@ -466,6 +473,7 @@ jobs:
       - uses: ./.github/actions/lakehouse-setup
         with:
           fixture-images: ${{ vars.LAKEHOUSE_FIXTURE_IMAGES }}
+          fixture-ghcr-token: ${{ github.token }}
 
       - name: Fetch unmodified PostgreSQL 19.0 for stock package qualification
         uses: actions/checkout@v4

@@ -93,7 +93,10 @@ required. Keep stock artifact names stable for downstream consumers.
 Compare elapsed time and summed runner time separately on full runs.
 
 Provision cached fixture images from a registry that GitHub-hosted PR
-runners can read. The manifest and seeding commands are documented in the
+runners can read. The fork and stock jobs authenticate to a configured GHCR
+mirror with a job token scoped to package reads. Provision stores before
+installing build dependencies so a registry failure surfaces early. The
+manifest and seeding commands are documented in the
 [fixture README](../../src/test/lakehouse/README.md#fixture-registry).
 
 | Tier | Trigger | Contents | Blocking? |
