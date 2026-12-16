@@ -18,7 +18,7 @@ This is the one place the fork serves what the pointer's target yielded without 
 ### Explicit distinct maintenance
 
 An authorized owner can [refresh integer distinct counts](../08-maintenance.md#41-refresh-clustered-integer-keys)
-after ANALYZE on the same UUID-scoped pin. The server imports only
+after ANALYZE on the same UUID-scoped pin. By default the server imports only
 `n_distinct` into existing non-inherited statistics. A separate snapshot
 cache is unnecessary. The stored estimates have the same lifetime and
 staleness risk as ANALYZE results. The function does not change source
@@ -26,6 +26,14 @@ precedence. The scoped membership cost path and ordinary recorded plans
 can consume the result with their existing access checks.
 `fdw-distinct-check.py` exercises both hosts, rollback, failure before
 publication, the capacity boundary and the recorded group estimate.
+
+With [paired estimates](../08-maintenance.md#42-estimate-groups-with-multiple-values)
+enabled, a two-column refresh additionally stores a group sample size,
+success count, key distinct estimate and binding fingerprint in a
+versioned private slot on the first attribute. Only explicit maintenance
+writes it. Both sources consult the same local statistics on scoped pins.
+PostgreSQL owns the slot lifetime. Normal ANALYZE replaces the key row.
+No sampled key or discriminator values are persisted by this feature.
 
 ### Scoped membership costs
 

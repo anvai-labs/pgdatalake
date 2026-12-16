@@ -196,6 +196,8 @@ lakehouse_GetForeignUpperPaths(PlannerInfo *root, UpperRelationKind stage,
 
 	if (stage != UPPERREL_GROUP_AGG)
 		return;
+	if (lakehouse_group_estimates && root->parse->havingQual)
+		lakehouse_estimate_group_paths(root, input_rel, output_rel);
 	if (!fdw_count_wanted(root, input_rel, &rte))
 		return;
 

@@ -293,6 +293,9 @@ extern bool lakehouse_prefer_cte(const LakehouseCteWork *original,
 								 const LakehouseCteWork *candidate,
 								 int width, int readers);
 extern bool lakehouse_joined_input_qual(Node *node);
+extern bool lakehouse_group_estimates;
+extern bool lakehouse_group_rows(RangeTblEntry *rte, Var *key, Var *value, double *rows);
+extern void lakehouse_estimate_group_paths(PlannerInfo *root, RelOptInfo *input, RelOptInfo *output);
 extern bool lakehouse_grouped_membership_apply(Query *q, List **checked_procs, bool force);
 extern Query *lakehouse_cte_target(Query *parse, Index *level);
 extern PlannedStmt *lakehouse_plan_with_pivot(planner_hook_type previous, Query *target,

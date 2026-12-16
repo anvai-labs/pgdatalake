@@ -729,6 +729,49 @@ checks both hosts, mixed widths, NULLs, duplicates, deletes, role changes,
 request counts, absent statistics, a hot key and plan reversals. Future producers
 can reuse the same work comparison only after their own proof.
 
+### Paired group estimates
+
+The number of distinct keys and the frequency of each value do not
+determine how many keys have multiple values. With the same marginals,
+every key can map to one value or to both. When
+[`lakehouse.group_estimates`](08-maintenance.md#42-estimate-groups-with-multiple-values)
+is on, an explicit two-column refresh measures this property in the §6.5
+key sample. For each retained non-NULL key, remember the first non-NULL
+value and whether a different live value has appeared. All-NULL values
+contribute no success. The rank cutoff only falls, so a key present at EOF
+has been tracked since its first occurrence. Repeated rows and repeated
+files containing the same key give it no extra votes.
+
+Let S count retained keys, P count successes and D be the refreshed key
+distinct estimate. Use P for an exact domain. For a truncated domain
+use D × (P + 0.5) / (S + 1), adding a half observation per outcome to
+avoid inferring certainty from a sample. This assumes representative
+hash ranks. Adversarial keys and rare events can give poor estimates.
+A success count does not measure unequal pair multiplicity. Keep the
+existing pair estimate and the CPU charge for processing all groups.
+Use the measured survivors for the grouped spool and its readers.
+
+After the imports, transactionally update a free slot or the previous
+lakehouse slot on the key in `pg_statistic`. Private kind 21873 uses
+`stanumbers` with a format marker, four 16-bit limbs of a 64-bit binding
+hash, D, S and P. Preserve ordinary slots and decline a conflicting format.
+Match server OID, expected UUID, table name, snapshot option and both
+column numbers, types and names. A fingerprint is advisory and can collide.
+Check current key D, statistics eligibility, absence of manual overrides,
+direct invoker access and table SELECT. These statistics cannot grant
+access, prove a result or authorize a rewrite.
+
+At the FDW grouping callback, recognize a single pinned foreign input,
+one bare grouping key, its sole restriction `k IS NOT NULL` and a single
+`HAVING count(DISTINCT v) > 1` or `>= 2` with a built-in integer or
+bigint comparison. Require a direct value column without FILTER or
+aggregate ordering. The matcher covers direct SQL and entry 4 output.
+Adjust the rows of complete ordinary aggregate paths and their per-row
+projection cost before downstream planning. Keep the cost of forming
+all groups. PostgreSQL clamps cardinality to at least one. Missing or
+mismatched evidence leaves the default estimate in place. The setting
+defaults to off and the callback performs no remote reads.
+
 ## 6. The cost-model ladder
 
 ### 6.1 L0 — deterministic rules (now)
@@ -988,7 +1031,8 @@ relsize slice grounds the cost model in Iceberg metadata:
   applies. Publish fixed counts in one transaction via PostgreSQL's
   attribute statistics interface only after the entire pin succeeds.
   These estimates inform costs only. They never prove uniqueness or
-  equivalence and add no work to the planner or executor.
+  equivalence. The optional paired estimate above adds a local planner
+  lookup for eligible shapes. Execution remains unchanged.
 - ANALYZE tier: the FDW provides AnalyzeForeignTable and AcquireSampleRows:
   metadata relsize followed by one reservoir over the live rows of
   selected files. Sample without replacement using PostgreSQL's Vitter

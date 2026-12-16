@@ -252,10 +252,63 @@ EXPLAIN SELECT order_id FROM public.events GROUP BY order_id;
   domain means unknown in the catalog. No sketch persists.
 - The call writes local catalog statistics and invalidates cached plans.
   It preserves the sample's histograms, common values, null fraction,
-  correlation and table row estimate. This cannot correct a biased filter,
-  a joint distribution or an inaccurate sample of NULLs. A subsequent
+  correlation and table row estimate. Marginal counts alone cannot correct
+  a biased filter, a joint distribution or an inaccurate sample of NULLs. A subsequent
   ANALYZE may replace the count. After changing the pin, binding or layout,
   run both steps again. A failed refresh rolls back its changes.
+
+### 4.2 Estimate groups with multiple values
+
+**Experimental, off by default on both hosts.** With a binary supporting
+`lakehouse.group_estimates`, use the same owner, grants and file budget
+as §4.1. Enable it during maintenance to measure **one ordered pair**.
+The first column groups rows. The second supplies the values counted
+within each group. This shares the refresh scan and retains bounded
+extra state for at most 16,384 keys. No per-query capture is required.
+
+```sql
+BEGIN;
+SET LOCAL statement_timeout = '5min';
+SET LOCAL lakehouse.group_estimates = on;
+ANALYZE public.events;
+SELECT * FROM lakehouse.refresh_distinct(
+    'public.events', ARRAY['order_id', 'warehouse_id'], 5120);
+COMMIT;
+
+-- In each planner session that should use the measurement
+SET lakehouse.group_estimates = on;
+DISCARD PLANS;
+EXPLAIN SELECT order_id FROM public.events
+  WHERE order_id IS NOT NULL
+  GROUP BY order_id HAVING count(DISTINCT warehouse_id) > 1;
+SET lakehouse.group_estimates = off;
+DISCARD PLANS;
+```
+
+Compare aggregate rows and downstream plans with the setting off and
+on. A better estimate can still lead to a slower plan. The setting
+does not enable the separate `lakehouse.grouped_membership` rewrite.
+An administrator can set a role default with
+`ALTER ROLE analyst SET lakehouse.group_estimates = on` and remove it
+with `ALTER ROLE analyst RESET lakehouse.group_estimates` for new sessions.
+Users can override the default. Use `SET LOCAL` inside a transaction
+to scope a trial.
+
+- Exactly two columns with the switch on update a private statistics
+  slot on the key. A new pair for the same key replaces its previous
+  pair. Other calls still refresh marginal counts. An unavailable slot
+  produces a notice and leaves the marginal refresh intact.
+- A full ANALYZE replaces the key statistics. Refresh the pair again
+  after ANALYZE, restore or attachment changes. Turning the switch off
+  ignores the stored pair for new plans. It does not erase it.
+- The planner needs table SELECT and a matching pin, UUID and columns.
+  It recognizes a single direct group with the explicit non-NULL key
+  test and a built-in distinct count above one (or at least two).
+  Extra filters, joins and other aggregates as the predicate retain
+  ordinary estimates. The SQL still computes the actual distinct count.
+- Rare qualifying keys can be absent from the sample. Zero matches in
+  an exact domain still display as one estimated row in PostgreSQL.
+  See [the estimator and limitations](19-query-shape-taxonomy-and-cost-model.md#paired-group-estimates).
 
 ## 5. Table health surface
 

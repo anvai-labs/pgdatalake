@@ -12,13 +12,18 @@
 #include <math.h>
 
 #include "access/relation.h"
+#include "access/table.h"
 #include "access/xact.h"
+#include "catalog/indexing.h"
 #include "catalog/pg_database_d.h"
 #include "catalog/pg_namespace_d.h"
 #include "catalog/pg_proc_d.h"
+#include "catalog/pg_statistic.h"
+#include "commands/defrem.h"
 #include "commands/vacuum.h"
 #include "common/hashfn.h"
 #include "executor/spi.h"
+#include "foreign/foreign.h"
 #include "funcapi.h"
 #include "lib/binaryheap.h"
 #include "miscadmin.h"
@@ -44,6 +49,15 @@ PG_FUNCTION_INFO_V1(pg_lakehouse_refresh_distinct);
 #define DISTINCT_K 16384
 #define DISTINCT_MAX_COLUMNS 8
 
+/* Only the first column of an opt-in ordered pair needs this payload. */
+typedef struct GroupRank
+{
+	uint64		rank;
+	int64		first;
+	bool		present;
+	bool		multiple;
+} GroupRank;
+
 typedef struct DistinctColumn
 {
 	Form_pg_attribute attr;
@@ -51,6 +65,7 @@ typedef struct DistinctColumn
 	binaryheap *heap;
 	int64		nonnull;
 	bool		truncated;
+	bool		paired;
 } DistinctColumn;
 
 static int
@@ -76,7 +91,7 @@ distinct_largest(DistinctColumn *column)
  * the 64-bit domain, so ranks cannot collide for different integer keys.
  */
 static inline void
-distinct_add(DistinctColumn *column, int64 value)
+distinct_add(DistinctColumn *column, int64 value, const PgDatalakeBatchColumn *disc, uint32 r)
 {
 	uint64		rank = murmurhash64(((uint64) value) ^ UINT64CONST(0x9e3779b97f4a7c15));
 	bool		full = binaryheap_size(column->heap) == DISTINCT_K;
@@ -90,6 +105,29 @@ distinct_add(DistinctColumn *column, int64 value)
 		return;
 	}
 	slot = hash_search(column->seen, &rank, HASH_ENTER, &found);
+	if (column->paired)
+	{
+		GroupRank  *group = (GroupRank *) slot;
+
+		/*
+		 * The cutoff only decreases. A retained key has seen its entire
+		 * history, even across files. Reset recycled hash entries.
+		 */
+		if (!found)
+			group->present = group->multiple = false;
+		if (!group->multiple && !disc->nulls[r])
+		{
+			int64		v = ((const int64 *) disc->values)[r];
+
+			if (!group->present)
+			{
+				group->first = v;
+				group->present = true;
+			}
+			else if (v != group->first)
+				group->multiple = true;
+		}
+	}
 	if (found)
 		return;
 	if (full)
@@ -127,7 +165,7 @@ distinct_init(Relation rel, DistinctColumn *columns, int ncols, ArrayType *names
 	int			count;
 	HASHCTL		ctl = {0};
 
-	ctl.keysize = ctl.entrysize = sizeof(uint64);
+	ctl.keysize = sizeof(uint64);
 	ctl.hcxt = CurrentMemoryContext;
 	deconstruct_array_builtin(names, TEXTOID, &values, &nulls, &count);
 	Assert(count == ncols);
@@ -174,6 +212,8 @@ distinct_init(Relation rel, DistinctColumn *columns, int ncols, ArrayType *names
 		if (i > 0)
 			appendStringInfoChar(projection, ',');
 		escape_json(projection, name);
+		column->paired = lakehouse_group_estimates && ncols == 2 && i == 0;
+		ctl.entrysize = column->paired ? sizeof(GroupRank) : sizeof(uint64);
 		column->heap = binaryheap_allocate(DISTINCT_K, distinct_cmp, NULL);
 		column->seen = hash_create("lakehouse distinct ranks", DISTINCT_K + 1, &ctl,
 								   HASH_ELEM | HASH_BLOBS | HASH_CONTEXT);
@@ -187,6 +227,12 @@ distinct_batch(DistinctColumn *columns, int ncols, const PgDatalakeRowBatch *bat
 	if (batch->n_cols != ncols)
 		ereport(ERROR, (errcode(ERRCODE_DATA_EXCEPTION),
 						errmsg("lakehouse distinct projection width changed")));
+	/* Validate both physical kinds before following a paired value. */
+	for (int i = 0; i < ncols; i++)
+		if (batch->cols[i].kind != LAKE_BATCH_INT64)
+			ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+							errmsg("distinct column \"%s\" requires native integer batches",
+								   NameStr(columns[i].attr->attname))));
 	for (int i = 0; i < ncols; i++)
 	{
 		DistinctColumn *column = &columns[i];
@@ -198,10 +244,6 @@ distinct_batch(DistinctColumn *columns, int ncols, const PgDatalakeRowBatch *bat
 		 * The ordinary fast map checks every physical slot. Only live
 		 * non-NULL inputs need to fit a narrower integer here.
 		 */
-		if (src->kind != LAKE_BATCH_INT64)
-			ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
-							errmsg("distinct column \"%s\" requires native integer batches",
-								   NameStr(column->attr->attname))));
 		for (uint64 j = 0; j < batch->live_count; j++)
 		{
 			uint32		r = batch->live_idx[j];
@@ -215,7 +257,7 @@ distinct_batch(DistinctColumn *columns, int ncols, const PgDatalakeRowBatch *bat
 				ereport(ERROR, (errcode(ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE),
 								errmsg("integer out of range for distinct column \"%s\"",
 									   NameStr(column->attr->attname))));
-			distinct_add(column, v);
+			distinct_add(column, v, column->paired ? &batch->cols[1] : NULL, r);
 		}
 	}
 }
@@ -243,8 +285,217 @@ distinct_check_import(Relation rel)
 }
 
 /*
+ * Private pg_statistic kind (see pg_statistic.h). Use one otherwise
+ * empty slot on the key. No raw keys, values or credentials persist.
+ * The signature binds both columns and the immutable attachment. Split
+ * it into 16-bit limbs so float4 round trips are exact.
+ */
+#define GROUP_KIND 21873
+#define GROUP_MAGIC 746501
+enum
+{
+	G_MAGIC, G_SIG, G_ND = G_SIG + 4, G_SAMPLE, G_PASS, G_LENGTH
+};
+
+static bool
+group_signature(Relation rel, Form_pg_attribute key, Form_pg_attribute value,
+				float4 *numbers)
+{
+	ForeignTable *table = GetForeignTable(RelationGetRelid(rel));
+	ForeignServer *server = GetForeignServer(table->serverid);
+	const char *uuid = NULL;
+	const char *pin = NULL;
+	const char *name = NULL;
+	StringInfoData buf;
+	uint64		hash;
+
+	foreach_node(DefElem, def, server->options)
+		if (strcmp(def->defname, "expected_table_uuid") == 0)
+		uuid = defGetString(def);
+	foreach_node(DefElem, def, table->options)
+	{
+		if (strcmp(def->defname, "snapshot_id") == 0)
+			pin = defGetString(def);
+		if (strcmp(def->defname, "table") == 0)
+			name = defGetString(def);
+	}
+	if (!uuid || !pin || !name)
+		return false;
+	initStringInfo(&buf);
+	appendStringInfo(&buf, "%u/%d/%u/%d/%u/", table->serverid,
+					 key->attnum, key->atttypid, value->attnum, value->atttypid);
+	appendBinaryStringInfo(&buf, uuid, strlen(uuid) + 1);
+	appendBinaryStringInfo(&buf, pin, strlen(pin) + 1);
+	appendBinaryStringInfo(&buf, name, strlen(name) + 1);
+	appendBinaryStringInfo(&buf, NameStr(key->attname), strlen(NameStr(key->attname)) + 1);
+	appendStringInfoString(&buf, NameStr(value->attname));
+	hash = hash_bytes_extended((unsigned char *) buf.data, buf.len, GROUP_MAGIC);
+	pfree(buf.data);
+	for (int i = 0; i < 4; i++)
+		numbers[G_SIG + i] = (hash >> (16 * i)) & 0xffff;
+	return true;
+}
+
+/* Return only our own format, even on a private kind collision. */
+static float4 *
+group_numbers(HeapTuple tup, int slot)
+{
+	bool		isnull;
+	Datum		datum = SysCacheGetAttr(STATRELATTINH, tup,
+										Anum_pg_statistic_stanumbers1 + slot, &isnull);
+	ArrayType  *arr;
+	float4	   *numbers;
+
+	if (isnull)
+		return NULL;
+	arr = DatumGetArrayTypeP(datum);
+	if (ARR_NDIM(arr) != 1 || ARR_DIMS(arr)[0] != G_LENGTH ||
+		ARR_HASNULL(arr) || ARR_ELEMTYPE(arr) != FLOAT4OID)
+		return NULL;
+	numbers = (float4 *) ARR_DATA_PTR(arr);
+	return numbers[G_MAGIC] == GROUP_MAGIC ? numbers : NULL;
+}
+
+static void
+group_publish(Relation rel, DistinctColumn *columns)
+{
+	HeapTuple	tup = SearchSysCache3(STATRELATTINH, ObjectIdGetDatum(RelationGetRelid(rel)),
+									  Int16GetDatum(columns->attr->attnum), BoolGetDatum(false));
+	Form_pg_statistic stat;
+	int			slot = -1;
+	float4		numbers[G_LENGTH] = {GROUP_MAGIC};
+	Datum		elements[G_LENGTH];
+	Datum		values[Natts_pg_statistic] = {0};
+	bool		nulls[Natts_pg_statistic] = {false};
+	bool		replace[Natts_pg_statistic] = {false};
+	HASH_SEQ_STATUS scan;
+	GroupRank  *group;
+	Relation	catalog;
+	HeapTuple	updated;
+
+	if (!HeapTupleIsValid(tup))
+		elog(ERROR, "missing statistics after distinct refresh");
+	stat = (Form_pg_statistic) GETSTRUCT(tup);
+	for (int i = 0; i < STATISTIC_NUM_SLOTS; i++)
+	{
+		int			kind = (&stat->stakind1)[i];
+
+		if (kind == GROUP_KIND)
+		{
+			slot = group_numbers(tup, i) ? i : -1;
+			break;
+		}
+		if (kind == 0)
+			slot = i;
+	}
+	if (slot < 0 || !group_signature(rel, columns->attr, columns[1].attr, numbers))
+	{
+		ReleaseSysCache(tup);
+		ereport(NOTICE, (errmsg("no available slot for lakehouse group statistics")));
+		return;
+	}
+	numbers[G_ND] = stat->stadistinct;
+	hash_seq_init(&scan, columns->seen);
+	while ((group = hash_seq_search(&scan)) != NULL)
+	{
+		numbers[G_SAMPLE]++;
+		if (group->multiple)
+			numbers[G_PASS]++;
+	}
+	for (int i = 0; i < G_LENGTH; i++)
+		elements[i] = Float4GetDatum(numbers[i]);
+	values[Anum_pg_statistic_stakind1 - 1 + slot] = Int16GetDatum(GROUP_KIND);
+	values[Anum_pg_statistic_stanumbers1 - 1 + slot] =
+		PointerGetDatum(construct_array_builtin(elements, G_LENGTH, FLOAT4OID));
+	replace[Anum_pg_statistic_stakind1 - 1 + slot] = true;
+	replace[Anum_pg_statistic_stanumbers1 - 1 + slot] = true;
+	catalog = table_open(StatisticRelationId, RowExclusiveLock);
+	updated = heap_modify_tuple(tup, RelationGetDescr(catalog), values, nulls, replace);
+	CatalogTupleUpdate(catalog, &tup->t_self, updated);
+	heap_freetuple(updated);
+	table_close(catalog, RowExclusiveLock);
+	ReleaseSysCache(tup);
+	CommandCounterIncrement();
+}
+
+/* Respect statistics policy changes made after a successful refresh. */
+static bool
+group_column_enabled(Relation rel, AttrNumber attnum)
+{
+	Form_pg_attribute attr;
+	AttributeOpts *opts;
+
+	if (attnum <= 0 || attnum > RelationGetDescr(rel)->natts)
+		return false;
+	attr = TupleDescAttr(RelationGetDescr(rel), attnum - 1);
+	if (attr->attgenerated || !attribute_is_analyzable(rel, attnum, attr, NULL))
+		return false;
+	opts = get_attribute_options(RelationGetRelid(rel), attnum);
+	return opts == NULL || opts->n_distinct == 0;
+}
+
+/* Caller has established a direct pinned lakehouse scan as the invoker. */
+bool
+lakehouse_group_rows(RangeTblEntry *rte, Var *key, Var *value, double *rows)
+{
+	HeapTuple	tup;
+	Form_pg_statistic stat;
+	bool		matched = false;
+
+	if (!lakehouse_group_estimates || key->varattno <= 0 || value->varattno <= 0 ||
+		pg_class_aclcheck(rte->relid, GetUserId(), ACL_SELECT) != ACLCHECK_OK)
+		return false;
+	tup = SearchSysCache3(STATRELATTINH, ObjectIdGetDatum(rte->relid),
+						  Int16GetDatum(key->varattno), BoolGetDatum(false));
+	if (!HeapTupleIsValid(tup))
+		return false;
+	stat = (Form_pg_statistic) GETSTRUCT(tup);
+	for (int i = 0; i < STATISTIC_NUM_SLOTS; i++)
+	{
+		float4	   *n;
+		float4		sig[G_LENGTH];
+		Relation	rel;
+		double		sample;
+		double		pass;
+		double		nd;
+
+		if ((&stat->stakind1)[i] != GROUP_KIND)
+			continue;
+		n = group_numbers(tup, i);
+		if (!n || n[G_ND] != stat->stadistinct)
+			break;
+		nd = n[G_ND];
+		sample = n[G_SAMPLE];
+		pass = n[G_PASS];
+		if (!(sample > 0 && sample <= DISTINCT_K && pass >= 0 && pass <= sample &&
+			  nd >= sample && isfinite(nd)))
+			break;
+		rel = relation_open(rte->relid, NoLock);
+		matched = !rel->rd_rel->relrowsecurity &&
+			group_column_enabled(rel, key->varattno) &&
+			group_column_enabled(rel, value->varattno) &&
+			group_signature(rel, TupleDescAttr(RelationGetDescr(rel), key->varattno - 1),
+							TupleDescAttr(RelationGetDescr(rel), value->varattno - 1), sig) &&
+			memcmp(n + G_SIG, sig + G_SIG, 4 * sizeof(float4)) == 0;
+		relation_close(rel, NoLock);
+		if (matched)
+		{
+			/*
+			 * A sample with no successes cannot prove an empty result. Use a
+			 * half-count on each side for truncated domains.
+			 */
+			*rows = nd == sample ? pass : nd * (pass + 0.5) / (sample + 1);
+		}
+		break;
+	}
+	ReleaseSysCache(tup);
+	return matched;
+}
+
+/*
  * Use the server's statistics import API on both hosts. Supply only
- * n_distinct, preserving the other fields and statistics slots. Serialize
+ * n_distinct to core, preserving its fields and statistics slots. Publish
+ * an optional pair in the same transaction after both imports. Serialize
  * with ANALYZE and lock the schema while resolving the target by name.
  */
 static void
@@ -292,6 +543,8 @@ distinct_publish(Relation rel, DistinctColumn *columns, int ncols,
 		tuplestore_putvalues(rsinfo->setResult, rsinfo->setDesc, values, nulls);
 	}
 	SPI_finish();
+	if (columns->paired)
+		group_publish(rel, columns);
 	CacheInvalidateRelcache(rel);
 }
 
