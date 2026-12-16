@@ -67,6 +67,8 @@ class Distribution(unittest.TestCase):
                      "pgdatalake-python/pyproject.toml", "anvai-io-plan/Cargo.toml",
                      "anvai-io-plan/src/lib.rs"):
             self.assertTrue((lake / "core" / path).is_file(), path)
+        core = tomllib.loads((lake / "core/pgdatalake-core/Cargo.toml").read_text())
+        self.assertEqual(core["dependencies"]["anvai-io-plan"]["path"], "../anvai-io-plan")
         plan = tomllib.loads((lake / "core/anvai-io-plan/Cargo.toml").read_text())
         self.assertIs(plan["package"]["publish"], False)
         # Keep even optional and target-specific host features out of this crate.

@@ -48,3 +48,22 @@ for dep in Cargo.toml src/lib.rs; do
     make -n -W "$(realpath ../core/anvai-io-plan/$dep)" "$archive" | grep rust_build.py
 done
 ```
+
+## Packaging checks after review
+
+On Linux, the parent produced a standalone crate with
+`cargo package --offline --locked --no-verify -p pgdatalake-core`.
+The extracted workspace at 36442e93594 rejected that command because
+the planner is private. See the [dated decision](../06f-portable-planning.md#superseded).
+The verified workspace ZIP successfully built the local_run and run_input
+tests with host integration disabled. A Maturin source distribution made
+with `maturin sdist -m pgdatalake-python/Cargo.toml` included the planner
+source. The separate stock ZIP built anvai_lake_fdw.so and passed
+check-shared-sources under PG19.
+
+An isolated copy of ProximaDB bd16b3168 used a path dependency on that
+unpacked workspace in integrations/anvai-reader with default features
+disabled. Cargo resolved no host features. The adapter library and controls
+tests and tests/fixture.py with the matching fixture directory and
+--catalog-cache passed. This verifies local source compatibility only.
+The committed ProximaDB dependency and the deployed server were unchanged.

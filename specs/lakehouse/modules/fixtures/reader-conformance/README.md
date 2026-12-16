@@ -19,6 +19,10 @@ with `KeyError: 'workspace'`.
 
 ## Replay
 
+**2026-12-16 · Historical receipt.** Replay the single-crate Cargo step
+only against the original sources. For current builds use the
+[complete workspace](../../reader-conformance.md#verify-and-run).
+
 Follow the [kit instructions](../../reader-conformance.md). Run
 `python3 scripts/test_reader_conformance.py -v` from a commit containing
 the packaging change. Seven tests cover repeatability across time zones and line-ending settings,

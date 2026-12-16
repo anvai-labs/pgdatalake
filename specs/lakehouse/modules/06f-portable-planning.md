@@ -117,3 +117,15 @@ test row order, general joins, parallel scheduling or remote cache reuse.
 It reports elapsed time for the combined verification run including imports
 of the readers, hashing and the oracle. It cannot rank engines or establish
 a speedup. See [local records](fixtures/embedded-projection.json).
+
+## Superseded
+
+**2026-12-16 · Single-crate packaging.** The historical
+[detached Cargo probe](fixtures/reader-conformance/README.md) extracted
+only pgdatalake-core. That route no longer works. Cargo removes path
+dependencies when packaging a crate for a registry. A version string
+alone would refer to an unpublished planner. Use the [complete workspace
+ZIP](reader-conformance.md#verify-and-run) or the full pinned Git source.
+Preserve sibling paths and lock the actual consumer graph. Reconsider
+registry publication only at the 06a release gate. Moving the planner
+back into a second copy of the core would undermine the shared policy.
