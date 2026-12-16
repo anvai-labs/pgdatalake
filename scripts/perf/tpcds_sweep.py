@@ -38,8 +38,8 @@ object-store LIST attempts from ``lakehouse.query_stats`` (the leader's only);
 labelled diagnostic: it explains a plan shape and is never a baseline.
 
 Outputs, under ``--out``: ``queries.jsonl`` (one line per query, appended as
-it completes), ``sweep-receipt.json`` (identity, settings, every record) and
-``sweeps.csv`` (one row per query and arm with the declared ``CSV_COLUMNS``:
+it completes), ``sweep-receipt-<cohort>-<pass>.json`` (identity, settings, every record) and
+``sweeps-<cohort>-<pass>.csv`` (one row per query and arm with the declared ``CSV_COLUMNS``:
 arm, status, latency, execution object-store and catalog per-execution means,
 plan ledger, LIST, planning/execution ms, request cost, digest, and reason).
 """
@@ -73,7 +73,7 @@ SETTINGS = ("work_mem", "hash_mem_multiplier", "max_parallel_workers_per_gather"
             "max_parallel_workers", "jit", "enable_nestloop", "statement_timeout",
             "lakehouse.scan_parallelism", "lakehouse.join_key_pruning", "lakehouse.rowgroup_pruning",
             "lakehouse.instance_cache", "lakehouse.cross_execution_cache", "lakehouse.reuse_metadata",
-            "lakehouse.range_validation_prefix",
+            "lakehouse.manifest_validation_concurrency", "lakehouse.range_validation_prefix",
             "lakehouse.cache_enabled", "lakehouse.read_window_growth",
             "lakehouse.reuse_scope", "lakehouse.skip_file_head",
             "lakehouse.stats_source", "lakehouse.stats_memo_tables",

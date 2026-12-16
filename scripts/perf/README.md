@@ -1,5 +1,10 @@
 # perf-lakehouse harness (spec 10 §5)
 
+> **[TPC-DS SF100 PoC settings](sf100.md)**
+> For qualified S3 storage, start with `auto_prefix` and width 1 for
+> shared runs. Compare width 4 for a single manifest-heavy reader.
+> The guide covers session and server defaults, verification and reset.
+
 Drivers for the performance gates and the §5.1/§5.2 recorded comparisons.
 Suites (`--suite`): `tpcds` (SF=10, q1–q3, scale variants via
 --tpcds-schema/--tpcds-ns), `tpch` (SF=1 q1–q10; fixture via
