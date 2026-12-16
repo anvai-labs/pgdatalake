@@ -296,6 +296,10 @@ includes a native attachment built with host integration disabled.
 Host adoption still requires evidence for each built artifact,
 including grants, cancellation, retained batches and snapshot identity.
 
+**2026-12-16 · Stage B extraction.** [06f](06f-portable-planning.md)
+isolates file grouping inside the existing build. The combined host and
+Reader-only package profiles and their separate checks remain mandatory.
+
 ### Deployment experiments
 
 Keep PG's private Linux owner and direct Rust handles for embedded clients.

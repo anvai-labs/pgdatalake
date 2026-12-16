@@ -27,6 +27,12 @@ Keep optional transport experiments, portable Writer qualification and
 distributed execution on independent tracks. No service or source move
 is a prerequisite for an embedded job.
 
+**Portable planning · 2026-12-16**
+
+Follow [06f](modules/06f-portable-planning.md) for the first independent
+planning crate, embedded comparison and conditions for further extraction.
+Keep release and source migration gated by 06e.
+
 **SF10 performance qualification · 2026-12-13**
 
 Use the [SF10 release sequence](modules/08c-tpcds-hotspots.md#sf10-release-sequence)

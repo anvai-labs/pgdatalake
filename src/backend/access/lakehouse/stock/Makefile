@@ -44,7 +44,8 @@ lakehouse--1.4-fdw--1.5-fdw.sql: $(lake_dir)/lakehouse--1.46--1.47.sql
 vpath %.c $(lake_dir)
 $(OBJS) $(OBJS:.o=.bc): $(header) $(addprefix $(lake_dir)/,lakehouse.h lakehouse_fdw.h batch_fill.h cte_pivot.h cte_pred_pushdown.h)
 $(shlib): $(archive)
-$(header) $(archive) &: $(shell find $(lake_dir)/core/pgdatalake-core/src -name '*.rs') \
+$(header) $(archive) &: $(shell find $(lake_dir)/core/pgdatalake-core/src $(lake_dir)/core/anvai-io-plan/src -name '*.rs') \
+    $(lake_dir)/core/anvai-io-plan/Cargo.toml \
     $(lake_dir)/core/pgdatalake-core/Cargo.toml $(lake_dir)/core/Cargo.toml \
     $(lake_dir)/core/Cargo.lock $(lake_dir)/core/cbindgen.toml \
     $(lake_dir)/core/pgdatalake-core/src/read_pricing_defaults.json \

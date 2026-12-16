@@ -1,0 +1,87 @@
+{
+  "scope": "Local nullable date-key correctness, no performance claim",
+  "elapsed_s": "Whole verification run for one installed reader including PyIceberg and DuckDB, no per-engine timing",
+  "before_source": "8ec3954597fffdb7a4f3a876a90b3e92d0e5e635",
+  "after_source": "36442e93594cc5d3df8a65301ca87046d31643d4",
+  "wheels": {
+    "before": "2679d3630aff21573d49f0cef9508a8830e945555728ab17782010d7bc734868",
+    "after": "51856de3ed3648de24c67bb58a2534f7d77baba19bab5deabab7e2ee606e57f6"
+  },
+  "script_sha256": "1602682661f2b7224e414a63c648f1aa48c8da26005cb1601497b776a76d891d",
+  "runs": [
+    {
+      "scale": 1,
+      "before": {
+        "column": "ss_sold_date_sk",
+        "cost": "withheld, no isolated launch, shape or rate card",
+        "digest": "104a375658d609dedac202de7bb3df0e8b7d18d8aee4d73c0d9b74b4e100aadd",
+        "distinct": 1823,
+        "duckdb": "1.5.6",
+        "elapsed_s": 1.038347,
+        "field_id": 1,
+        "metadata_sha256": "919042986e9d29e639a760ee4ecd4e40dbb530c6b4f2976ade7281977779bed3",
+        "nulls": 129850,
+        "pyarrow": "23.0.1",
+        "pyiceberg": "0.10.0",
+        "reader_sha256": "6d217abbbc23ef86bdceac5ee89ae2506668d4261d96fe5a5f7dabcd7150f039",
+        "rows": 2880404,
+        "scope": "local correctness only",
+        "snapshot": "5096839413293227580"
+      },
+      "after": {
+        "column": "ss_sold_date_sk",
+        "cost": "withheld, no isolated launch, shape or rate card",
+        "digest": "104a375658d609dedac202de7bb3df0e8b7d18d8aee4d73c0d9b74b4e100aadd",
+        "distinct": 1823,
+        "duckdb": "1.5.6",
+        "elapsed_s": 1.054383,
+        "field_id": 1,
+        "metadata_sha256": "919042986e9d29e639a760ee4ecd4e40dbb530c6b4f2976ade7281977779bed3",
+        "nulls": 129850,
+        "pyarrow": "23.0.1",
+        "pyiceberg": "0.10.0",
+        "reader_sha256": "34b310987780d25d63eab121204dba4a0fac57b8ce573982d43a08c1fae2b699",
+        "rows": 2880404,
+        "scope": "local correctness only",
+        "snapshot": "5096839413293227580"
+      }
+    },
+    {
+      "scale": 10,
+      "before": {
+        "column": "ss_sold_date_sk",
+        "cost": "withheld, no isolated launch, shape or rate card",
+        "digest": "22c4faf5f334bf622628412048db6e4c506bbac30a26ff5617c4d99546f5a643",
+        "distinct": 1823,
+        "duckdb": "1.5.6",
+        "elapsed_s": 7.351085,
+        "field_id": 1,
+        "metadata_sha256": "1dd7976a574afd148fbf561d646442d01f088231fa9c409e7dc960d2e98bd80d",
+        "nulls": 1296458,
+        "pyarrow": "23.0.1",
+        "pyiceberg": "0.10.0",
+        "reader_sha256": "6d217abbbc23ef86bdceac5ee89ae2506668d4261d96fe5a5f7dabcd7150f039",
+        "rows": 28800991,
+        "scope": "local correctness only",
+        "snapshot": "8246096851936428317"
+      },
+      "after": {
+        "column": "ss_sold_date_sk",
+        "cost": "withheld, no isolated launch, shape or rate card",
+        "digest": "22c4faf5f334bf622628412048db6e4c506bbac30a26ff5617c4d99546f5a643",
+        "distinct": 1823,
+        "duckdb": "1.5.6",
+        "elapsed_s": 7.5723,
+        "field_id": 1,
+        "metadata_sha256": "1dd7976a574afd148fbf561d646442d01f088231fa9c409e7dc960d2e98bd80d",
+        "nulls": 1296458,
+        "pyarrow": "23.0.1",
+        "pyiceberg": "0.10.0",
+        "reader_sha256": "34b310987780d25d63eab121204dba4a0fac57b8ce573982d43a08c1fae2b699",
+        "rows": 28800991,
+        "scope": "local correctness only",
+        "snapshot": "8246096851936428317"
+      }
+    }
+  ]
+}

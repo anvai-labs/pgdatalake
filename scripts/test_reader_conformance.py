@@ -4,6 +4,7 @@ import hashlib
 import json
 import os
 import subprocess
+import tomllib
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
@@ -63,8 +64,16 @@ class Distribution(unittest.TestCase):
         kit.unpack(self.output, self.pin, "workspace", self.dest)
         lake = self.dest / kit.LAKE
         for path in ("Cargo.toml", "Cargo.lock", "pgdatalake-core/src/lib.rs",
-                     "pgdatalake-python/pyproject.toml"):
+                     "pgdatalake-python/pyproject.toml", "anvai-io-plan/Cargo.toml",
+                     "anvai-io-plan/src/lib.rs"):
             self.assertTrue((lake / "core" / path).is_file(), path)
+        core = tomllib.loads((lake / "core/pgdatalake-core/Cargo.toml").read_text())
+        self.assertEqual(core["dependencies"]["anvai-io-plan"]["path"], "../anvai-io-plan")
+        plan = tomllib.loads((lake / "core/anvai-io-plan/Cargo.toml").read_text())
+        self.assertIs(plan["package"]["publish"], False)
+        # Keep even optional and target-specific host features out of this crate.
+        for section in ("features", "dependencies", "build-dependencies", "dev-dependencies", "target"):
+            self.assertNotIn(section, plan)
         self.assertFalse((lake / "stock").exists())
         self.assertFalse((lake / "tableam.c").exists())
 
@@ -82,6 +91,7 @@ class Distribution(unittest.TestCase):
     def test_stock_contains_checker_and_exact_wire_examples(self):
         kit.unpack(self.output, self.pin, "stock", self.dest)
         self.assertTrue((self.dest / "scripts/check_shared_sources.py").is_file())
+        self.assertTrue((self.dest / kit.LAKE / "core/anvai-io-plan/src/lib.rs").is_file())
         for name in ("run-input-v1.json", "run-request-v1.json", "run-wire-cases-v1.json", "signed-release-v1.json"):
             copy = self.dest / kit.LAKE / "core/pgdatalake-core/tests/fixtures" / name
             source = subprocess.check_output(

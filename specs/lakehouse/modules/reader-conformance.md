@@ -60,12 +60,20 @@ For ProximaDB pass the absolute kit directory as the explicit source argument
 to its adapter's `tests/fixture.py` with `--catalog-cache`. The host supplies
 its own dependencies and runner. No producer server or dispatch claim follows.
 
+**2026-12-16 · Workspace source is the Rust distribution unit.**
+Keep the unpacked core directory intact. The core depends on its private
+sibling anvai-io-plan. Copying pgdatalake-core alone or running cargo
+package on it loses that dependency. A pinned Git checkout can resolve
+the sibling. A registry install cannot. The kit producer still supports
+Python 3.10. Run the repository distribution tests on Python 3.12.
+
 To build the combined workspace independently, use the pinned Rust toolchain
 and a Python environment with Maturin 1.16.0. No PostgreSQL install is needed.
 
 ```sh
 cd io/src/backend/access/lakehouse/core
 cargo test --locked --workspace
+cargo test --locked -p pgdatalake-core --no-default-features --test local_run --test run_input
 maturin build --release --locked -m pgdatalake-python/Cargo.toml
 ```
 
@@ -175,6 +183,11 @@ matrix and provider-specific controls remain independent qualification steps.
 The kit contains no PostgreSQL server, cloud credentials, wheel or Rust binaries.
 
 ## Superseded
+
+2026-12-16 · The [single-crate packaging rehearsal](fixtures/reader-conformance/README.md)
+applies only to the recorded revision. [06f](06f-portable-planning.md#superseded)
+replaces it with detached workspace checks because the planner has no
+registry release. Keep the original result for historical comparisons.
 
 2026-12-14 · Cargo now selects the Reader without editing source.
 The old probe below describes the earlier receipt at #335 only.
