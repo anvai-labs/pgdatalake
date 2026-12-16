@@ -140,16 +140,23 @@ and pressure evictions. They do not measure provider requests.
    fingerprint to the table UUID, root and snapshot. Bind both to the
    selected schema and a digest of the pointer and complete expanded
    metadata document. This preserves unknown metadata properties.
-2. After checking lineage, re-read the assigned list, verify its digest
-   and decode it. Its exact order associates each proof with one manifest.
-   Every path is checked against the new root. An old entry remains
-   eligible only for its original immutable identity and fresh authority.
+2. After checking lineage, read the assigned list and verify its exact
+   digest on every open, before consulting the inventory. Decode Avro on
+   a miss or bypass. On fill, pair each ordered child path with the proof
+   from the complete manifest read. A hit can reuse that order because
+   the domain binds the list digest and the publication binds the metadata
+   that selected the decoding profile. Recheck every path against the
+   current root and open it through the current handle. Never reuse a
+   prior access decision. A failed list read or digest mismatch stops
+   before lookup. A different accepted witness starts a separate entry.
 3. Keep an unfiltered `ScanPlan` as a bounded in-memory JSON payload.
    This uses the existing task representation, with no new disk format.
    A capped writer stops encoding on overflow. Require a lossless
    round-trip on fill. Each hit decodes a private copy after validation.
    This trades some CPU for a measurable occupancy limit. The charge
-   includes payload, validator records, their tags and the entry struct.
+   includes payload, the entry struct, validator records, their tags and
+   each owned path's UTF-8 bytes. A longer path can turn a near-capacity
+   fill into a bypass. Never retain an incomplete path or proof set.
    Map nodes, allocator overhead, active readers' references, temporary
    copies and query memory are outside this payload limit.
 4. Recheck scoped content, dropped fields, deletes, hints, required
@@ -198,3 +205,12 @@ experiment uses separate synthetic snapshots for the publication choices.
 It cannot establish a target width for partitioned or delete-heavy tables.
 See the [490-open results](fixtures/published-inventory-20261214/README.md)
 for the observed cold cost, repeated medians and negative controls.
+
+## Superseded
+
+On 2026-12-16 the warm path stopped decoding an identical manifest list
+on every verified inventory hit. The previous implementation joined
+freshly decoded entries to stored proofs by position. Keeping each path
+with its proof avoids that repeated decode at a bounded memory cost.
+The provider still serves the full list and validates every child.
+This change saves no GETs and does not skip any grant checks.

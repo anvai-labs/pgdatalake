@@ -1101,18 +1101,19 @@ pub(crate) fn plan_snapshot(
         SnapshotScope::Replacement => ManifestReadProfile::replacement(md.format_version),
         _ => ManifestReadProfile::new(md.format_version, bound_root.is_some()),
     };
-    let list_entries = manifests.list(&list_bytes)?;
-    // The list was authenticated and decoded on this open. Recheck each
-    // path under the current root before a candidate can supply any tasks.
+    // The exact list bytes were authenticated above. The inventory domain
+    // includes that witness and the complete metadata publication. Always
+    // check the child paths under the current root, even on a warm open.
     let open_child = |path: &str| {
         check_read_object(path, &md.location, bound_root)?;
         authority.open(path, s3, bound_root)
     };
     if let Some(attempt) = inventory {
-        if let Some(plan) = attempt.lookup(&list_entries, &list_io, open_child)? {
+        if let Some(plan) = attempt.lookup(&list_io, open_child)? {
             return Ok(plan);
         }
     }
+    let list_entries = manifests.list(&list_bytes)?;
     let mut capture = inventory.map(crate::reuse::inventory::Attempt::collect);
     #[cfg(feature = "host-integration")]
     if matches!(scope, SnapshotScope::Replacement) {
@@ -1191,7 +1192,7 @@ pub(crate) fn plan_snapshot(
             // manifest, even with storage reuse disabled.
             let (bytes, metadata) = io.recorded_manifest(&key, mle.manifest_length)?;
             if let Some(walk) = &mut capture {
-                walk.record(&bytes, metadata);
+                walk.record(&mle.manifest_path, &bytes, metadata);
             }
             bytes
         } else {
