@@ -161,6 +161,68 @@ It reports elapsed time for the combined verification run including imports
 of the readers, hashing and the oracle. It cannot rank engines or establish
 a speedup. See [local records](fixtures/embedded-projection.json).
 
+### Paired Python jobs · 2026-12-16
+
+**Decision.** Measure the smallest shared workload first. Use the same
+trusted local binding and unfiltered projection as the correctness control.
+Compare a fresh Python process per arm under one Linux CPU affinity mask.
+Use the installed wheel and a DuckDB connection with preinstalled Iceberg,
+one thread and extension auto-installation disabled. Set Arrow CPU and I/O
+pools to one in each child. A CPU ceiling permits multiple software threads.
+It does not reserve a core or impose a memory limit.
+
+| What could mislead us | Control | What stays unresolved |
+| --- | --- | --- |
+| Counting rows from metadata bypasses decoding | Drain Arrow to the same typed value histogram, checked independently by PyIceberg | One low-cardinality column cannot predict join costs |
+| Running both libraries in one interpreter retains allocations and thread pools | Launch separate jobs and record process peak RSS | Shared library pages can appear in both peaks |
+| Always running second rewards a warmer page cache | Run the oracle and one warm-up pair, then six alternating pairs | Filesystem cache remains uncontrolled |
+| Different batch sizes shift Python overhead | Record batches and time in the common sink inside each scan | Subtracting sink time would not isolate engine CPU |
+| A missing slow arm improves the median | Keep completed and failed attempts, suppress both medians on any failure | Rerun the entire cell after correction |
+
+The primary interval starts after imports and binding validation. It includes
+enrollment or connection setup, extension loading, metadata open, the first
+nonempty batch, consumption through EOF and reader close. Measure first
+batch latency from that same start. Also report the parent interval from
+spawn through child exit, including imports, checks and result serialization.
+Use process CPU for the primary interval and Linux process I/O counters for
+physical read and write bytes. Neither represents logical Parquet bytes.
+Record a digest over the canonical histogram including NULL multiplicity.
+Recheck the binding after the trial. Keep the installed files immutable.
+
+Model the whole controller run as one reference launch under §10.1, including
+verification, warm-ups, failed attempts and child teardown. The local
+filesystem has no S3 meter. Withhold request, spill, cost-per-result and
+speedup claims until metering, resource isolation and cache controls match.
+This experiment cannot validate PostgreSQL host admission in #381. Keep
+memory admission with each host and the histogram in the harness.
+
+**Consumer sensitivity.** Compare per-batch counting with the same
+65,536-row and 1,000,000-row consumers on both engines. Keep source chunking unchanged.
+Copy each incoming slice into host memory so it cannot pin a Reader
+permit while waiting for the next pull. Flush the tail only at EOF.
+Charge copying, consolidation and histogram time to the sink. During
+consolidation two windows of int64 payload and validity bits can coexist,
+plus array headers, padding, the incoming batch and reduction state.
+These diagnostic sizes are independent of Reader defaults.
+
+See the [paired jobs and measurements](fixtures/embedded-pairs.md).
+Do not ship a new serializer based on this test. The bridge uses the
+Arrow C stream interface. The Rust Arrow conversion creates a one-batch
+stream per callback. Repeated callbacks and converting a value histogram
+to Python objects are separate costs. Measure both before changing ABI.
+
+**Next experiment.** Preserve the small first pull for interactive jobs.
+For explicit full scans, test larger native batches with a byte ceiling
+and deterministic backoff on wide or variable-width projections. Respect
+host admission and leave memory for decoder scratch, deletes, retained
+output, concurrent streams and the consumer. A requested row count cannot
+reserve memory. Check early LIMIT, sparse deletes, first-batch latency,
+revocation with retained slices, concurrent slow consumers and memory
+refusal before adopting a new default. Compare a single long-lived Arrow
+stream and native typed reductions independently with this control.
+Preserve per-pull validation, prompt cancellation, error identity and
+successful EOF evidence across any change of delivery interface.
+
 ## Superseded
 
 **2026-12-16 · Single-crate packaging.** The historical
