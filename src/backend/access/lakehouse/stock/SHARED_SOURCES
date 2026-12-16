@@ -11,6 +11,7 @@ file_inventory.c
 rewrite_data_files.c
 fdw_analyze.c
 fdw_distinct.c
+fdw_pair_stats.c
 agg_pullup.c
 cte_pivot.c
 cte_pred_pushdown.c

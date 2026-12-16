@@ -277,7 +277,7 @@ typedef struct LakehouseColumnEstimate
 	double		equal_fraction; /* Two non-NULL draws compare equal. */
 } LakehouseColumnEstimate;
 
-extern bool lakehouse_column_estimate(RangeTblEntry *rte, AttrNumber attnum,
+extern bool lakehouse_column_estimate(RangeTblEntry *rte, AttrNumber attnum, bool need_marginals,
 									  LakehouseColumnEstimate *out);
 
 /* Incremental work of producing and replaying a shared CTE. */
@@ -294,7 +294,20 @@ extern bool lakehouse_prefer_cte(const LakehouseCteWork *original,
 								 int width, int readers);
 extern bool lakehouse_joined_input_qual(Node *node);
 extern bool lakehouse_group_estimates;
-extern bool lakehouse_group_rows(RangeTblEntry *rte, Var *key, Var *value, double *rows);
+typedef struct LakehouseGroupEstimate
+{
+	double		rows;
+	double		keys;
+	double		comparisons;
+	double		pairs;
+	bool		has_pairs;
+} LakehouseGroupEstimate;
+
+typedef struct LakehousePairStats LakehousePairStats;
+extern LakehousePairStats *lakehouse_pair_init(void);
+extern void lakehouse_pair_add(LakehousePairStats *stats, uint64 rank, int64 value, bool isnull);
+extern bool lakehouse_pair_finish(LakehousePairStats *stats, double *comparisons, double *pairs);
+extern bool lakehouse_group_estimate(RangeTblEntry *rte, Var *key, Var *value, LakehouseGroupEstimate *out);
 extern void lakehouse_estimate_group_paths(PlannerInfo *root, RelOptInfo *input, RelOptInfo *output);
 extern bool lakehouse_grouped_membership_apply(Query *q, List **checked_procs, bool force);
 extern Query *lakehouse_cte_target(Query *parse, Index *level);

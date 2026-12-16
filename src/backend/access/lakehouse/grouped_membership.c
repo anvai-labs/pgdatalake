@@ -350,6 +350,7 @@ lakehouse_estimate_group_paths(PlannerInfo *root, RelOptInfo *input, RelOptInfo 
 	Node	   *expr;
 	Var		   *key;
 	Var		   *value;
+	LakehouseGroupEstimate estimate;
 	double		rows;
 	Oid			extid;
 
@@ -391,9 +392,9 @@ lakehouse_estimate_group_paths(PlannerInfo *root, RelOptInfo *input, RelOptInfo 
 		return;
 	/* Both positive and negative SELECT checks can change on SET ROLE. */
 	root->glob->dependsOnRole = true;
-	if (!lakehouse_group_rows(rte, key, value, &rows))
+	if (!lakehouse_group_estimate(rte, key, value, &estimate))
 		return;
-	rows = clamp_row_est(rows);
+	rows = clamp_row_est(estimate.rows);
 	foreach_ptr(Path, path, output->pathlist)
 	{
 		if (IsA(path, AggPath) && ((AggPath *) path)->aggsplit == AGGSPLIT_SIMPLE)
@@ -405,36 +406,49 @@ lakehouse_estimate_group_paths(PlannerInfo *root, RelOptInfo *input, RelOptInfo 
 }
 
 /*
- * Estimate same-key pairs, including the contribution of hot keys. Exclude
- * diagonal pairs, then assume independent nulls and values per key. Charge
+ * Prefer the measured same-key work when available. The marginal fallback
+ * excludes the diagonal and assumes independent nulls and values. Charge
  * the alternative for sorting the projected input and at most one output
  * per key. No credit for the avoided second remote read.
  */
 static bool
 prefer_grouping(RangeTblEntry *rte, Var *key, Var *value, int width, int readers)
 {
+	LakehouseGroupEstimate estimate;
 	LakehouseColumnEstimate k;
 	LakehouseColumnEstimate v;
 	LakehouseCteWork pairs = {0};
 	LakehouseCteWork grouped = {0};
 	double		n;
 	double		comparisons;
+	bool		have_groups = lakehouse_group_estimate(rte, key, value, &estimate);
+	bool		measured = have_groups && estimate.has_pairs;
 
-	if (!lakehouse_column_estimate(rte, key->varattno, &k) ||
-		!lakehouse_column_estimate(rte, value->varattno, &v) ||
+	if (!lakehouse_column_estimate(rte, key->varattno, !measured, &k) ||
+		!lakehouse_column_estimate(rte, value->varattno, !measured, &v) ||
 		k.rows != v.rows || v.distinct <= 1)
 	{
 		elog(DEBUG1, "lakehouse: grouped membership lacks evidence of distinct pairs");
 		return false;
 	}
-	n = k.rows * k.nonnull;
-	comparisons = Max(n, n * n * k.equal_fraction);
-	pairs.output_rows = (comparisons - n) * v.nonnull * v.nonnull * (1 - v.equal_fraction);
+	grouped.output_rows = have_groups ? estimate.rows : k.distinct;
+	if (measured)
+	{
+		n = estimate.keys;
+		comparisons = estimate.comparisons;
+		pairs.output_rows = estimate.pairs;
+		elog(DEBUG1, "lakehouse: paired membership comparisons %.0f, unequal pairs %.0f",
+			 comparisons, pairs.output_rows);
+	}
+	else
+	{
+		n = k.rows * k.nonnull;
+		comparisons = Max(n, n * n * k.equal_fraction);
+		pairs.output_rows = (comparisons - n) * v.nonnull * v.nonnull * (1 - v.equal_fraction);
+	}
 	pairs.cpu = comparisons * cpu_operator_cost + pairs.output_rows * cpu_tuple_cost;
 	grouped.sort_rows = n;
 	grouped.sort_width = get_typlen(key->vartype) + get_typlen(value->vartype);
-	grouped.output_rows = k.distinct;
-	lakehouse_group_rows(rte, key, value, &grouped.output_rows);
 	grouped.cpu = n * (2 * cpu_operator_cost + cpu_tuple_cost) + k.distinct * cpu_tuple_cost;
 	return lakehouse_prefer_cte(&pairs, &grouped, width, readers);
 }

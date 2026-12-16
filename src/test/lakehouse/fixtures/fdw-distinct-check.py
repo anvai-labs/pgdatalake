@@ -3,6 +3,7 @@ import argparse
 from concurrent.futures import ThreadPoolExecutor
 from importlib import import_module
 import json
+import re
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Event
@@ -60,11 +61,12 @@ def edge_objects(directory, identity):
     files[0]["rows"][:0] = [(None, 0, 0, None, 50000)]
     # Identical marginal frequencies, different conditional distributions.
     # Second observations arrive in reverse order across a file boundary.
-    for name in ["constant_per_key", "changing", "sparse"]:
+    for name in ["constant_per_key", "changing", "sparse", "block_id", "rare"]:
         fields.append({"id": len(fields) + 1, "name": name, "type": "long", "required": False})
     for part, file in enumerate(files):
         file["rows"] = [row + (key % 2, (key + part) % 2,
-                              None if key % 4 == 0 or (part and key % 8 == 3) else int(part and key % 8 == 1))
+                              None if key % 4 == 0 or (part and key % 8 == 3) else int(part and key % 8 == 1),
+                              key // 4, (key // 4 + int(part and key % 4 == 0)) % 2)
                         for row in file["rows"] for key in [row[1]]]
     vector = {
         "table": {"table_uuid": identity, "snapshot_id": "502", "schema_id": 1,
@@ -91,7 +93,7 @@ def check_edges(sql, endpoint, identity):
         CREATE USER MAPPING FOR CURRENT_USER SERVER edge_srv OPTIONS
           (s3_access_key 'fixture', s3_secret_key 'fixture-secret', token 'fixture-token');
         CREATE FOREIGN TABLE edges (signed bigint, at_limit bigint, over_limit bigint, empty_key bigint, narrow smallint,
-                                    constant_per_key bigint, changing bigint, sparse bigint)
+                                    constant_per_key bigint, changing bigint, sparse bigint, block_id bigint, rare bigint)
           SERVER edge_srv OPTIONS (table 'sampling.edges', snapshot_id '502');
         ANALYZE edges;
     """)
@@ -114,6 +116,73 @@ def check_edges(sql, endpoint, identity):
     assert 16385 <= int(rows[1].split('|')[5]) < 17000
     assert rows[2:] == ['at_limit|502|2|32768|32768|16384|t',
                         'signed|502|2|32768|24576|3|t'], rows
+
+
+def pair_plan(sql, table, key, value, settings):
+    messages = []
+    query = f"""WITH pairs AS (SELECT a.{key} FROM {table} a, {table} b
+                     WHERE a.{key}=b.{key} AND a.{value}<>b.{value})
+               SELECT count(*) FROM {table} WHERE {key} IN (SELECT {key} FROM pairs)
+                 AND {key} IN (SELECT {key} FROM pairs)"""
+    plan = sql(settings + "SET client_min_messages=debug1; "
+               "SET lakehouse.grouped_membership=auto; EXPLAIN (COSTS OFF) " + query,
+               messages=messages)
+    work = re.search(r"CTE producer rows (\d+) vs (\d+),", "\n".join(messages))
+    assert work, messages
+    paired = any("paired membership comparisons" in m for m in messages)
+    return int(work[1]), int(work[2]), "Filter: (count(DISTINCT" in plan, paired
+
+
+def check_pairs(sql, calls):
+    enabled = "SET lakehouse.group_estimates=on; SET lakehouse.stats_source=recorded; "
+    # Each block has eight live rows. Both columns have an even global
+    # split, yet within each block the splits are 4:4 and 1:7 respectively.
+    for key, value, groups, pairs in [("block_id", "changing", 4096, 131072),
+                                       ("block_id", "rare", 4096, 57344),
+                                       ("at_limit", "sparse", 2048, 4096),
+                                       ("at_limit", "constant_per_key", 0, 0)]:
+        sql(enabled + f"SELECT * FROM lakehouse.refresh_distinct('edges', ARRAY['{key}','{value}'], 8)")
+        assert int(sql(f"SELECT count(*) FROM edges a, edges b WHERE a.{key}=b.{key} "
+                       f"AND a.{value}<>b.{value}")) == pairs
+        start = len(calls)
+        measured = pair_plan(sql, "edges", key, value, enabled)
+        assert measured[:2] == (pairs, groups) and measured[3], (key, value, measured)
+        if key == "block_id":
+            assert measured[2] == (value == "changing"), measured
+        fallback = pair_plan(sql, "edges", key, value, "SET lakehouse.stats_source=recorded; ")
+        assert fallback[0] != pairs and not fallback[3], fallback
+        assert len(calls) == start
+
+    # The sample may miss all non-NULL values of either column. Keep the
+    # actual source and distinct checks, but trust full-stream pair counts.
+    for column in ("changing", "block_id"):
+        sql(f"""SELECT pg_catalog.pg_restore_attribute_stats(
+            'schemaname', 'public', 'relname', 'edges', 'attname', '{column}',
+            'inherited', false, 'null_frac', 1.0::real)""")
+        sql(enabled + "SELECT * FROM lakehouse.refresh_distinct('edges', ARRAY['block_id','changing'], 8)")
+        for source in ("dynamic", "recorded"):
+            actual = pair_plan(sql, "edges", "block_id", "changing", enabled.replace("recorded", source))
+            assert actual == (131072, 4096, True, True), actual
+        sql(f"ANALYZE edges ({column})")
+
+    # Three live non-NULL keys with 4096 observations of each value.
+    sql(enabled + "SELECT * FROM lakehouse.refresh_distinct('edges', ARRAY['signed','changing'], 8)")
+    actual = pair_plan(sql, "edges", "signed", "changing", enabled)
+    assert actual == (3 * 2 * 4096**2, 3, True, True), actual
+
+    # Emulate the previous binary's statistics in this disposable cluster.
+    # Old estimates survive an upgrade. Only a new refresh adds pair costs.
+    where = ("starelid='edges'::regclass AND staattnum=(SELECT attnum FROM pg_attribute "
+             "WHERE attrelid='edges'::regclass AND attname='at_limit') AND NOT stainherit")
+    slot = sql("SELECT array_position(ARRAY[stakind1,stakind2,stakind3,stakind4,stakind5], "
+               "21873::smallint) FROM pg_statistic WHERE " + where)
+    assert slot in ("1", "2", "3", "4", "5"), slot
+    sql(f"UPDATE pg_statistic SET stanumbers{slot}=ARRAY[746501::real] || "
+        f"stanumbers{slot}[2:8] WHERE " + where)
+    legacy = pair_plan(sql, "edges", "at_limit", "constant_per_key", enabled)
+    assert legacy[1] == 0 and not legacy[3] and legacy[0] > 0, legacy
+    sql(enabled + "SELECT * FROM lakehouse.refresh_distinct('edges', ARRAY['at_limit','changing'], 8)")
+    assert pair_plan(sql, "edges", "at_limit", "changing", enabled)[3]
 
 
 def check_groups(sql, calls, identity, objects):
@@ -334,6 +403,22 @@ def check(sql, endpoint, identity, calls, objects):
                    "GROUP BY bucket HAVING count(DISTINCT sensor)>1")
         assert abs(json.loads(plan)[0]['Plan']['Plan Rows'] - nd) <= 2, plan
     assert len(calls) == start
+    # Each bucket has ten rows distributed 2,2,2,1,1,1,1 across sensors.
+    pairs, groups, grouped, paired = pair_plan(sql, "events", "bucket", "sensor", enabled)
+    assert abs(pairs / (34000 * 84) - 1) < .04 and grouped and paired, (pairs, groups)
+    assert len(calls) == start
+    # Seven hot keys. The joint domain alone triggers promotion. The
+    # ordered count exceeds 32 bits even after excluding equal buckets.
+    sql(enabled + call)
+    pairs, groups, grouped, paired = pair_plan(sql, "events", "sensor", "bucket", enabled)
+    quotient, remainder = divmod(340000, 7)
+    same_sensor = 7 * quotient**2 + remainder * (2 * quotient + 1)
+    assert paired and groups == 7 and grouped
+    assert abs(pairs / (same_sensor - 34000 * 16) - 1) < .04, pairs
+    # A unique key has no eligible pairs. The two noisy moments nearly
+    # cancel. Keep marginal costing rather than trusting their difference.
+    sql(enabled + call.replace("'sensor','bucket'", "'serial_id','bucket'"))
+    assert not pair_plan(sql, "events", "serial_id", "bucket", enabled)[3]
     sql("ALTER FOREIGN TABLE events OPTIONS (DROP snapshot_id)")
     start = len(calls)
     sql(call, error='22023')
@@ -356,3 +441,4 @@ if __name__ == '__main__':
             check(sql, endpoint, identity, calls, objects)
             check_edges(sql, endpoint, other)
             check_groups(sql, calls, other, objects)
+            check_pairs(sql, calls)

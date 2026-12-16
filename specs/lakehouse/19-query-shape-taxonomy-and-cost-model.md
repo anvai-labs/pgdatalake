@@ -702,7 +702,7 @@ It has no remote planning head. A failed dynamic lookup on an unscoped
 table still declines. Both sources require table-level SELECT for early
 costing. Column-only grants keep the original
 plan and its ordinary permission checks. Missing row or distinct counts
-also keep the original. For each
+also keep the original. For the marginal fallback, for each
 column, estimate the probability that two non-NULL draws agree by
 summing squared most-common-value
 frequencies conditional on non-NULL and distributing the residual mass
@@ -710,7 +710,11 @@ uniformly. Use reciprocal distinct count when frequencies are absent or
 inconsistent. With N non-NULL keys, D distinct keys, key and value
 agreement probabilities K and V and non-NULL value fraction p, estimate
 N² × K comparisons and (N² × K − N) × p² × (1 − V) surviving pairs.
-A constant discriminator declines. Charge the grouped
+When available, [measured pair costs](#paired-group-estimates) replace
+N and both work counts in the dispatcher. In this case use the distinct
+counts without clipping them to a sampled non-NULL population. Even an
+all-NULL sample can miss live values seen in the full refresh. A constant discriminator
+still declines. Charge the grouped
 producer for sorting N projected rows and processing up to D output
 groups. Compare CPU, shared materialization and one traversal per
 consumer in PostgreSQL cost units using `cost_sort`, `cost_material`,
@@ -747,14 +751,52 @@ distinct estimate. Use P for an exact domain, including D = S = P = 0. For a tru
 use D × (P + 0.5) / (S + 1), adding a half observation per outcome to
 avoid inferring certainty from a sample. This assumes representative
 hash ranks. Adversarial keys and rare events can give poor estimates.
-A success count does not measure unequal pair multiplicity. Keep the
-existing pair estimate and the CPU charge for processing all groups.
-Use the measured survivors for the grouped spool and its readers.
+Use these survivors for the grouped spool and its readers. Keep the CPU
+charge for processing all groups.
+
+**Unequal pairs.** Two groups with the same size and two distinct values
+can produce very different amounts of join work. A 4:4 split emits 32
+ordered pairs. A 7:1 split emits 14. For each non-NULL key k count all
+live rows n, those with non-NULL discriminator m, and the frequency
+f(v) of each non-NULL value. The dispatcher charges the sums over keys
+of n² comparisons and m² − Σ f(v)² emitted pairs. The subtraction excludes
+self-pairs, duplicates with equal values and NULL comparisons. These are
+logical work estimates. PostgreSQL still estimates and plans the original
+join if selected. No generic join hook or semantic rule uses the estimate.
+
+Count the full live stream during the same refresh, including discarded
+key ranks. A single hot key missed by bottom-k can dominate quadratic
+work. Keep bounded frequency tables for keys and (key, value) pairs.
+While both fit 32,768 entries, accumulate the counts directly. Each new
+row adds 2n + 1 comparisons and, for a non-NULL value, 2(m − f(v)) pairs
+using the prior counts. On the first overflow fold both tables including
+the crossing row into signed counters, release the tables and continue
+in that representation. Only the rounded costs persist.
+
+The dense representation uses three lanes of 32,768 signed 64-bit
+counters per frequency distribution (2.25 MiB total). Use disjoint
+16-bit slices of the key rank or mixed pair hash for bucket and sign.
+Sum the squared bucket counts in double precision. Under random signs,
+the cross terms cancel in expectation. Different lanes can disagree and
+the fixed hashes give no worst-case error guarantee. Use the median per
+work count only when all three pair differences exceed 5% of their
+respective m² sums and both spreads are at most 20% of their medians.
+These are conservative cancellation and disagreement checks, with no
+statistical confidence guarantee. Bound work below by N and output above
+by work minus N. If the checks fail or bounded output is nonpositive,
+keep marginal pair costs and the independent group estimate. Exact zero
+in the sparse representation remains usable. Keep this policy opt-in.
+The host-shared fixture exercises both representations, plan reversals,
+NULLs, deletes, cancellation of nearly equal moments and legacy slots.
 
 After the imports, transactionally update a free slot or the previous
 lakehouse slot on the key in `pg_statistic`. Private kind 21873 uses
 `stanumbers` with a format marker, four 16-bit limbs of a 64-bit binding
-hash, D, S and P. Preserve ordinary slots and decline a conflicting format.
+hash, D, S and P. Marker 746501 retains this original layout and uses
+marginal pair costing. Marker 746502 appends N, comparisons and unequal
+pairs as real values. A negative pair count indicates unavailable costs.
+A new paired refresh replaces either version. Preserve ordinary slots and
+decline a conflicting format.
 Use the UUID supplied to the scan even if ALTER SERVER runs concurrently.
 Match server OID, expected UUID, table name, snapshot option and both
 column numbers, types and names. A fingerprint is advisory and can collide.
@@ -1152,6 +1194,11 @@ remains SeaweedFS until the compose-swap slice lands.
 - No per-query online learning: the loop is batch retrain from telemetry, receipt-gated.
 
 ## Superseded
+
+2026-12-16 · §5 entry 4 initially used marginal statistics for all
+self-join pair costs. Equal marginals and identical group survival can
+hide different pair multiplicities. Prefer measured costs when available
+and keep the former calculation for missing or unreliable measurements.
 
 2026-12-15 · §6.5 used one position per row stratum, advancing deleted
 positions to the next survivor. When keys repeat in runs as wide as
