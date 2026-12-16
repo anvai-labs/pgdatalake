@@ -374,7 +374,10 @@ or global NDV.
   batch at pre-commit. Read-only transactions, parallel workers, parallel
   scans, metadata counts and plain EXPLAIN skip collection. A serial node
   in a parallel plan may still qualify. Query telemetry and dynamic
-  planner statistics have independent controls.
+  planner statistics have independent controls. `lakehouse_scan_stats_guc_init`
+  registers the setting. `lakehouse_scan_stats_record` checks it before
+  buffering, and `scan_stats_xact_callback` checks it again at pre-commit.
+  All three are in `src/backend/access/lakehouse/scan_stats.c`.
 - Keep at most 1,000 scans and 1,000 field rows per top-level transaction.
   Limit the endpoint, combined namespace and table, and each field name to
   1,024 bytes each. Skip a scan in full if it exceeds a limit. This can
