@@ -74,6 +74,8 @@ def main():
     p.add_argument("--output", type=pathlib.Path)
     p.add_argument("--set", action="append", default=[], help="-c name=value for the server")
     p.add_argument("--pss-seconds", type=float, default=0, help="PSS pass length after the workload (0 = none)")
+    p.add_argument("--cpu-cores", type=int, help="scope CPU quota in whole cores")
+    p.add_argument("--memory-mib", type=int, help="scope memory limit in MiB, with swap disabled")
     p.add_argument("--cg-every", type=float, default=0.5)
     p.add_argument("command", nargs=argparse.REMAINDER)
     args = p.parse_args()
@@ -114,7 +116,18 @@ def main():
 
     postmaster = None
     process = None
-    cg = Scope(args.label)
+    properties = []
+    if args.cpu_cores is not None:
+        if args.cpu_cores <= 0:
+            p.error("--cpu-cores must be positive")
+        properties.append(f"CPUQuota={args.cpu_cores * 100}%")
+    if args.memory_mib is not None:
+        if args.memory_mib <= 0:
+            p.error("--memory-mib must be positive")
+        properties.extend([f"MemoryMax={args.memory_mib}M", "MemorySwapMax=0"])
+    cg = Scope(args.label, properties)
+    env["LH_MEMORY_SCOPE"] = args.label
+    receipt["scope_properties"] = properties
     cg_stop = None
     workload_rc = None
     # Only the launch that created the run directory may stop a server in
@@ -204,8 +217,11 @@ def main():
             # Nothing was ever started in the directory.
             receipt["stopped"] = True
         if claimed and data.exists():
-            subprocess.run([str(pgbin / "pg_ctl"), "-D", str(data), "-m", "fast", "-w",
-                            "-t", str(STOP_TIMEOUT_S), "stop"], env=env, capture_output=True, text=True)
+            stop = subprocess.run([str(pgbin / "pg_ctl"), "-D", str(data), "-m", "fast", "-w",
+                                   "-t", str(STOP_TIMEOUT_S), "stop"], env=env, capture_output=True, text=True)
+            if "postmaster" in receipt and stop.returncode:
+                receipt["harness_error"] = (receipt.get("harness_error", "")
+                                            + f"; pg_ctl stop exited {stop.returncode}: {stop.stderr[-500:]}")
             status = subprocess.run([str(pgbin / "pg_ctl"), "-D", str(data), "status"],
                                    env=env, capture_output=True, text=True)
             # pg_ctl status: 3 when no server is running, 0 when one is;
@@ -221,6 +237,9 @@ def main():
                 process.wait(timeout=STOP_TIMEOUT_S)
             except subprocess.TimeoutExpired:
                 receipt["harness_error"] = receipt.get("harness_error", "") + "; postmaster did not exit"
+        if "postmaster" in receipt and process.poll():
+            receipt["harness_error"] = (receipt.get("harness_error", "")
+                                        + f"; postmaster exited {process.returncode}")
         if claimed and home.exists():
             log = home / "server.log"
             receipt["server_log_tail"] = log.read_text()[-4000:] if log.exists() else ""
@@ -228,7 +247,11 @@ def main():
             # initdb cleans up its own. After a spawn, only a confirmed stop
             # and exit allow removal.
             if process is None or (receipt.get("stopped") and process.poll() is not None):
-                shutil.rmtree(home, ignore_errors=True)
+                try:
+                    shutil.rmtree(home)
+                except OSError as error:
+                    receipt["harness_error"] = (receipt.get("harness_error", "")
+                                                + f"; could not remove {home}: {error}")
         if args.output:
             args.output.write_text(json.dumps(receipt, indent=1))
     if "harness_error" in receipt:

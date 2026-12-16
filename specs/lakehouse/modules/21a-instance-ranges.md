@@ -363,6 +363,38 @@ brings the same 4,437 bytes of metadata into the block cache under its own
 scope and releases them at handle end, while the metadata store holds those
 bytes for the backend's life and serves them on every later scan.
 
+### Matched serial scans (M2 first experiment)
+
+Compare admission off and on in separate M0 clusters. Hold the build,
+snapshot, cache policy, owner resident limit (16 MiB) and requested tracked
+budget (64 MiB) fixed. Only the enabled arm enforces the tracked budget.
+Give each PostgreSQL scope four CPUs of quota, 1 GiB of memory and no
+swap. Verify the kernel settings and the backend membership. The driver
+and loopback origin run outside that scope. Alternate the order of the
+two arms by repetition at each client count.
+
+A wave releases one serial scan per connection from a barrier. Start
+with the first scans after fixture setup, repeat on the same sessions,
+replace every connection and scan again, then issue a short query on each
+new session. Check the aggregate against the generated sequence, and
+the unordered LIMIT row against the score range and its file's label.
+Require a denied warm read after revocation and a correct retry after
+restoration. Reject incomplete cells, wrong answers, mode or limit
+mismatches, cgroup OOM events, changes to the build or corpus and failed
+teardown, including a failed removal after the server stops. Preserve
+completed waves, cache samples and elapsed launch times on a later control
+failure. Publish a summary only for a complete run.
+
+Report the whole launch separately from per-wave wall time, cluster CPU,
+storage request counters and response bytes. Sum private metadata counters across
+the measured connections. Each call also reads the owner. Report only the
+last owner reading per snapshot. The
+cgroup peak spans setup through the last sample before shutdown. A sampled
+ledger cannot establish credit conservation between samples. For commands,
+scope and evidence see the [memory receipts](fixtures/memory-budget/README.md).
+Policy decisions still require repeated quiet runs under the rig lock,
+owner service measurements, varied sharing, pressure and process models.
+
 ## Disk tier on mounts · 2026-12-15
 
 The owner's cold ranges move from one anonymous file with a byte budget to
