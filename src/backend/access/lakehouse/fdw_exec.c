@@ -398,7 +398,7 @@ lakehouse_count_pinned_rows(ScanSession *session, uint64 tasks,
 					break;
 				if (status != 0)
 					ereport(ERROR,
-							(errcode(ERRCODE_DATA_EXCEPTION),
+							(errcode(lakehouse_rows_error_sqlstate(errbuf, ERRCODE_DATA_EXCEPTION)),
 							 errmsg("lakehouse: could not count rows in task %llu: %s",
 									(unsigned long long) task, errbuf)));
 				rows_in_batch = batch.live_count;
