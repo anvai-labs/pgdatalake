@@ -49,7 +49,7 @@ static Cost
 cte_work_cost(const LakehouseCteWork *work, int width, int readers)
 {
 	Path		spool = {0};
-	Cost		cost = work->cpu;
+	Cost		cost = work->producer_cost;
 
 	if (work->sort_rows > 0)
 	{

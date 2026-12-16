@@ -812,6 +812,13 @@ lakehouse_parallel_divisor(Path *path)
 	return parallel_divisor;
 }
 
+/* Serial foreign scan, also used before paths exist for CTE costing. */
+Cost
+lakehouse_foreign_scan_cost(double rows, BlockNumber pages)
+{
+	return 10.0 * pages + 10.0 * rows * cpu_operator_cost;
+}
+
 void
 lakehouse_GetForeignPaths(PlannerInfo *root, RelOptInfo *baserel,
 						  Oid foreigntableid)
@@ -823,8 +830,7 @@ lakehouse_GetForeignPaths(PlannerInfo *root, RelOptInfo *baserel,
 	 * One simple scan path; no pushdown yet (quals evaluated locally by the
 	 * executor — doc 06 §4 pushdown lands as its own slice).
 	 */
-	total_cost = 10.0 * baserel->pages +
-		10.0 * baserel->rows * cpu_operator_cost;
+	total_cost = lakehouse_foreign_scan_cost(baserel->rows, baserel->pages);
 	path = create_foreignscan_path(root, baserel, NULL,
 								   baserel->rows, 0,
 								   0.0, total_cost,

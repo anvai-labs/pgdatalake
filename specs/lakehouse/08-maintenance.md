@@ -306,8 +306,17 @@ to scope a trial.
   frequency tables. On overflow it allocates 2.25 MiB of signed counters
   and releases the tables after converting their contents. The counts
   are approximate after conversion and stored with real precision.
-  No additional remote scan is needed. If estimates disagree or
-  subtraction is unreliable the dispatcher uses marginal counts.
+  Near cancellation the refresh can instead estimate unequal pairs
+  directly from up to 16,384 retained keys. It tracks four frequencies
+  per key (about 1 MiB more payload than group survival alone on a
+  64-bit host). No additional remote scan is needed. A fifth value
+  within a retained key, a dominant key or disagreement with full-scan
+  counts can disable this fallback. Rare changes may still be missed.
+  Unreliable estimates revert to marginal costing. With measured costs,
+  `auto` includes the second serial scan in the join cost. Parallel or
+  cached reads can make this charge too high. Compare representative
+  executions with `grouped_membership` set to `off`, `auto` and `force`.
+  The sample affects cost only and cannot establish an empty result.
   Older pair statistics retain group estimates. Repeat the paired
   refresh to add join work estimates after upgrading the binary.
 - Exactly two columns with the switch on update a private statistics

@@ -409,7 +409,8 @@ lakehouse_estimate_group_paths(PlannerInfo *root, RelOptInfo *input, RelOptInfo 
  * Prefer the measured same-key work when available. The marginal fallback
  * excludes the diagonal and assumes independent nulls and values. Charge
  * the alternative for sorting the projected input and at most one output
- * per key. No credit for the avoided second remote read.
+ * per key. With a measured live population, charge the original for one
+ * extra serial scan of at least the non-NULL key rows. No remote lookup.
  */
 static bool
 prefer_grouping(RangeTblEntry *rte, Var *key, Var *value, int width, int readers)
@@ -446,10 +447,12 @@ prefer_grouping(RangeTblEntry *rte, Var *key, Var *value, int width, int readers
 		comparisons = Max(n, n * n * k.equal_fraction);
 		pairs.output_rows = (comparisons - n) * v.nonnull * v.nonnull * (1 - v.equal_fraction);
 	}
-	pairs.cpu = comparisons * cpu_operator_cost + pairs.output_rows * cpu_tuple_cost;
+	pairs.producer_cost = comparisons * cpu_operator_cost + pairs.output_rows * cpu_tuple_cost;
+	if (measured)
+		pairs.producer_cost += lakehouse_foreign_scan_cost(n, lakehouse_relpages_from_rows(n));
 	grouped.sort_rows = n;
 	grouped.sort_width = get_typlen(key->vartype) + get_typlen(value->vartype);
-	grouped.cpu = n * (2 * cpu_operator_cost + cpu_tuple_cost) + k.distinct * cpu_tuple_cost;
+	grouped.producer_cost = n * (2 * cpu_operator_cost + cpu_tuple_cost) + k.distinct * cpu_tuple_cost;
 	return lakehouse_prefer_cte(&pairs, &grouped, width, readers);
 }
 

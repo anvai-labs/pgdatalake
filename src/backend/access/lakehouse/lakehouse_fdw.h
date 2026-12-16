@@ -222,6 +222,7 @@ extern bool lakehouse_trivial_count_shape(Query *parse);
 extern bool lakehouse_is_managed_scan(PlanState *node);
 #endif
 extern int	lakehouse_scan_worker_limit(void);
+extern Cost lakehouse_foreign_scan_cost(double rows, BlockNumber pages);
 extern double lakehouse_parallel_divisor(Path *path);
 
 /* file_inventory.c */
@@ -283,7 +284,7 @@ extern bool lakehouse_column_estimate(RangeTblEntry *rte, AttrNumber attnum, boo
 /* Incremental work of producing and replaying a shared CTE. */
 typedef struct LakehouseCteWork
 {
-	Cost		cpu;
+	Cost		producer_cost;
 	double		sort_rows;
 	int			sort_width;
 	double		output_rows;
@@ -306,6 +307,7 @@ typedef struct LakehouseGroupEstimate
 typedef struct LakehousePairStats LakehousePairStats;
 extern LakehousePairStats *lakehouse_pair_init(void);
 extern void lakehouse_pair_add(LakehousePairStats *stats, uint64 rank, int64 value, bool isnull);
+extern void lakehouse_pair_sample(LakehousePairStats *stats, int64 rows, const int64 *counts, int used);
 extern bool lakehouse_pair_finish(LakehousePairStats *stats, double *comparisons, double *pairs);
 extern bool lakehouse_group_estimate(RangeTblEntry *rte, Var *key, Var *value, LakehouseGroupEstimate *out);
 extern void lakehouse_estimate_group_paths(PlannerInfo *root, RelOptInfo *input, RelOptInfo *output);

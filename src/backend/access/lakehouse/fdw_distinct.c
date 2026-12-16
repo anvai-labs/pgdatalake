@@ -50,12 +50,15 @@ PG_FUNCTION_INFO_V1(pg_lakehouse_refresh_distinct);
 #define DISTINCT_MAX_COLUMNS 8
 
 /* Only the first column of an opt-in ordered pair needs this payload. */
+#define GROUP_VALUES 4
+
 typedef struct GroupRank
 {
 	uint64		rank;
-	int64		first;
-	bool		present;
-	bool		multiple;
+	int64		rows;
+	int64		values[GROUP_VALUES];
+	int64		counts[GROUP_VALUES];
+	int			used;			/* GROUP_VALUES + 1 on overflow */
 } GroupRank;
 
 typedef struct DistinctColumn
@@ -119,18 +122,30 @@ distinct_add(DistinctColumn *column, int64 value, const PgDatalakeBatchColumn *d
 		 * history, even across files. Reset recycled hash entries.
 		 */
 		if (!found)
-			group->present = group->multiple = false;
-		if (!group->multiple && !disc->nulls[r])
+		{
+			group->rows = 0;
+			group->used = 0;
+		}
+		group->rows++;
+		if (!disc->nulls[r] && group->used <= GROUP_VALUES)
 		{
 			int64		v = ((const int64 *) disc->values)[r];
+			int			i;
 
-			if (!group->present)
+			for (i = 0; i < group->used; i++)
+				if (group->values[i] == v)
+					break;
+			if (i == group->used)
 			{
-				group->first = v;
-				group->present = true;
+				group->used++;
+				if (i < GROUP_VALUES)
+				{
+					group->values[i] = v;
+					group->counts[i] = 0;
+				}
 			}
-			else if (v != group->first)
-				group->multiple = true;
+			if (i < GROUP_VALUES)
+				group->counts[i]++;
 		}
 	}
 	if (found)
@@ -417,6 +432,15 @@ group_publish(Relation rel, DistinctColumn *columns, const char *uuid)
 	}
 	numbers[G_ND] = stat->stadistinct;
 	numbers[G_KEYS] = columns->nonnull;
+	hash_seq_init(&scan, columns->seen);
+	while ((group = hash_seq_search(&scan)) != NULL)
+	{
+		numbers[G_SAMPLE]++;
+		if (group->used > 1)
+			numbers[G_PASS]++;
+		lakehouse_pair_sample(columns->pairs, group->rows, group->counts,
+							  group->used > GROUP_VALUES ? -1 : group->used);
+	}
 	if (lakehouse_pair_finish(columns->pairs, &comparisons, &pairs))
 	{
 		numbers[G_COMPARISONS] = comparisons;
@@ -424,13 +448,6 @@ group_publish(Relation rel, DistinctColumn *columns, const char *uuid)
 	}
 	else
 		numbers[G_PAIRS] = -1;
-	hash_seq_init(&scan, columns->seen);
-	while ((group = hash_seq_search(&scan)) != NULL)
-	{
-		numbers[G_SAMPLE]++;
-		if (group->multiple)
-			numbers[G_PASS]++;
-	}
 	for (int i = 0; i < G_LENGTH; i++)
 		elements[i] = Float4GetDatum(numbers[i]);
 	values[Anum_pg_statistic_stakind1 - 1 + slot] = Int16GetDatum(GROUP_KIND);
