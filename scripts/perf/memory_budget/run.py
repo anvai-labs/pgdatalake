@@ -91,6 +91,9 @@ def main():
                LD_LIBRARY_PATH=f"{libdir}:{os.environ.get('LD_LIBRARY_PATH', '')}",
                PGHOST=str(home), PGPORT=str(port()), PGUSER=os.environ.get("USER"),
                PGDATABASE="postgres")
+    # An inherited libpq address or service can supersede the private socket.
+    env.pop("PGHOSTADDR", None)
+    env.pop("PGSERVICE", None)
     receipt = {"label": args.label, "settings": args.set, "pg": str(pg), "pss": [], "cg": [],
                "pss_phase": "after_workload",
                "note": "cgroup `file` includes `shmem`; the two overlap."}
@@ -129,12 +132,12 @@ def main():
         # background worker it forks is born inside the cgroup. The cache
         # directory sits inside the run directory, never in shared /tmp.
         settings = ["lakehouse.instance_cache_dirs=" + str(home / "cache")] + list(args.set)
-        log = open(home / "server.log", "ab")
-        process = cg.run([str(pgbin / "postgres"), "-D", str(data), "-k", str(home), "-p", str(port()),
-                          "-c", "listen_addresses=", "-c", "shared_preload_libraries=lakehouse",
-                          "-c", "lakehouse.publisher_enabled=off",
-                          *[token for setting in settings for token in ("-c", setting)]],
-                         env=env, stdout=log, stderr=subprocess.STDOUT)
+        with (home / "server.log").open("ab") as log:
+            process = cg.run([str(pgbin / "postgres"), "-D", str(data), "-k", str(home), "-p", str(port()),
+                              "-c", "listen_addresses=", "-c", "shared_preload_libraries=lakehouse",
+                              "-c", "lakehouse.publisher_enabled=off",
+                              *[token for setting in settings for token in ("-c", setting)]],
+                             env=env, stdout=log, stderr=subprocess.STDOUT)
         # Ready means accepting connections from inside the run's own cgroup,
         # not merely a PID file.
         deadline = time.time() + READY_TIMEOUT_S

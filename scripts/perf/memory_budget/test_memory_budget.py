@@ -82,6 +82,15 @@ class Cgroup(unittest.TestCase):
         self.assertEqual(self.scope(self.FILES).summary(), {})
 
 
+    def test_a_failed_periodic_sample_cannot_publish_a_successful_receipt(self):
+        scope = cgroup.Scope("pin")
+        with mock.patch.object(scope, "sample", side_effect=[ValueError("invalid counter"), {"t": 1}]):
+            stop = scope.start()
+            scope.thread.join(timeout=5)
+            self.assertFalse(scope.thread.is_alive())
+            with self.assertRaisesRegex(RuntimeError, "periodic cgroup sample failed.*invalid counter"):
+                scope.finish(stop)
+
     def test_the_series_ends_with_its_latest_sample(self):
         scope = cgroup.Scope("pin")
         clock = itertools.count()
@@ -180,6 +189,20 @@ ProtectionKey:     0
         self.assertEqual(role("/usr/sbin/sshd -D"), "other")
         self.assertEqual(pss.role(1, 1, "/usr/local/pgsql/bin/postgres -D /x"), "postmaster")
 
+    def test_active_auxiliary_titles_and_lookalike_clients(self):
+        cases = {
+            "prod: autovacuum worker lake": "background",
+            "archiver last was 0000000100000000000000A7": "background",
+            "startup recovering 0000000100000000000000A7": "background",
+            "walreceiver streaming A/000000A7": "background",
+            "parallel worker for PID 7": "worker",
+            "parallel worker for PID 7 db [local] idle": "backend",
+            "autovacuum worker db 127.0.0.1(55101) SELECT": "backend",
+        }
+        for title, expected in cases.items():
+            with self.subTest(title=title):
+                self.assertEqual(pss.role(2, 1, f"postgres: {title}"), expected)
+
 
 class RunDirectory(unittest.TestCase):
     ARGV = ["run.py", "--pg", "/no/such/install", "--label", "pin", "--", "true"]
@@ -204,6 +227,24 @@ class RunDirectory(unittest.TestCase):
 
 class HarnessFaults(unittest.TestCase):
     """Teardown follows ownership, with or without a real cluster."""
+
+    def test_the_cluster_ignores_inherited_libpq_address_and_service(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            output = root / "receipt.json"
+            scope = mock.Mock(samples=[])
+            scope.run.side_effect = RuntimeError("stop before launching")
+            pg_config = subprocess.CompletedProcess([], 0, stdout="/lib/x\n", stderr="")
+            argv = ["run.py", "--pg", str(root / "pgsql"), "--label", "pin", f"--output={output}", "--", "true"]
+            with mock.patch.object(run, "ROOT", root), mock.patch.object(run, "Scope", return_value=scope), \
+                    mock.patch.object(run, "initdb"), mock.patch.object(run.subprocess, "run", return_value=pg_config), \
+                    mock.patch.dict(os.environ, {"PGHOSTADDR": "127.0.0.2", "PGSERVICE": "my-other-cluster"}), \
+                    mock.patch.object(sys, "argv", argv), self.assertRaisesRegex(SystemExit, "2"):
+                run.main()
+            env = scope.run.call_args.kwargs["env"]
+            self.assertEqual(env["PGHOST"], str(root / "lh-memory-pin"))
+            self.assertNotIn("PGHOSTADDR", env)
+            self.assertNotIn("PGSERVICE", env)
 
     def test_a_lost_directory_claim_never_touches_the_winner(self):
         with tempfile.TemporaryDirectory() as tmp:

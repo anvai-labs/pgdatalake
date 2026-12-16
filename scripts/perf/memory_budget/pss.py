@@ -73,7 +73,8 @@ def rollup(pid):
 # worker adds the PID it serves. A cluster name, when set, precedes the name
 # ("postgres: prod: checkpointer"). A client backend's title is "user
 # database host [activity]": the authenticated user name comes first and may
-# begin with any of these words, so a whole title is matched, never a prefix.
+# begin with any of these words, so recognize the client endpoint before
+# matching whole worker titles, including the activity added by busy workers.
 # A walsender shows its client's user, database and host like any backend and
 # is counted with the backends.
 AUXILIARY = (
@@ -93,12 +94,14 @@ AUXILIARY = (
     "walsummarizer",
     "walwriter",
 )
-NAMED = (
+CLIENT_ENDPOINT = re.compile(r"(?:^| )(?:\[local\]|\S+\(\d+\))(?: |$)")
+BACKGROUND_TITLES = (
     r"io worker \d+",
     r"logical replication (apply|parallel apply|sequencesync|tablesync) worker for subscription \d+( sync \d+)?",
-    r"parallel worker for PID \d+",
-    r"lakehouse instance cache",
-    r"lakehouse publisher",
+    r"autovacuum worker .+",
+    r"archiver (archiving|last was|failed on) \S+",
+    r"startup (waiting for|recovering) \S+",
+    r"walreceiver (idle|(restarting at|streaming) [0-9A-F]+/[0-9A-F]+)",
 )
 
 
@@ -117,15 +120,17 @@ def role(pid, root, cmdline):
         executable = os.path.basename(cmdline.split(" ", 1)[0])
         return "backend" if executable == "postgres" else "other"
     title = cmdline[len("postgres: ") :]
+    if CLIENT_ENDPOINT.search(title):
+        return "backend"
     for candidate in (title, named(title)):
         stripped = candidate.rstrip(" ")
         if stripped == "lakehouse instance cache":
             return "owner"
         if stripped == "lakehouse publisher":
             return "publisher"
-        if stripped.startswith("parallel worker for PID "):
+        if re.fullmatch(r"parallel worker for PID \d+", stripped):
             return "worker"
-        if stripped in AUXILIARY or any(re.fullmatch(pattern, stripped) for pattern in NAMED[:2]):
+        if stripped in AUXILIARY or any(re.fullmatch(pattern, stripped) for pattern in BACKGROUND_TITLES):
             return "background"
     return "backend"
 

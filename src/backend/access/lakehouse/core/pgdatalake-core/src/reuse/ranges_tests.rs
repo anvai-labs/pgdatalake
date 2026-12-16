@@ -414,10 +414,21 @@ fn the_range_index_counts_hits_refusals_and_clears() {
         index.insert([3; 32], 8192, &tag, 12, &[9; 1800]);
         held = index.used;
     });
-    assert!(held > 0);
+    assert!(held > 3000);
+    super::set_capacity(3000);
+    let shrunk = super::private_memory_stats();
+    assert_eq!(
+        (shrunk.released - before.released, shrunk.charged),
+        (held, 0)
+    );
+    assert_eq!(shrunk.evicted, before.evicted);
+
+    super::set_capacity(4096);
+    super::with_test_pool(|index| index.insert([3; 32], 8192, &tag, 12, &[9; 1800]));
     super::set_capacity(0);
     let after = super::private_memory_stats();
-    assert_eq!((after.released - before.released, after.charged), (held, 0));
+    assert_eq!((after.released - shrunk.released, after.charged), (held, 0));
+    assert_eq!(after.evicted, shrunk.evicted);
 }
 
 #[cfg(feature = "host-integration")]

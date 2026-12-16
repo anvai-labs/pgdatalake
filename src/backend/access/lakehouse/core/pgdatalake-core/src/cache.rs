@@ -108,7 +108,7 @@ impl BlockCache {
         order.sort_unstable_by_key(|&(tick, _)| tick);
         for (tick, cost) in order {
             inner.used -= cost;
-            inner.evicted += cost;
+            inner.released += cost;
             if inner.used <= max_bytes {
                 inner.map.retain(|_, entry| entry.tick > tick);
                 break;
@@ -909,6 +909,8 @@ mod tests {
         assert!(cache.lookup(&key("pending")).is_none());
         cache.set_max_bytes(4);
         assert_eq!(cache.stats(), (1, 1, 0, 1, 4));
+        let stats = cache.memory_stats();
+        assert_eq!((stats.released, stats.evicted), (4, 0));
         cache.fill(&io, key("pending"), b"large");
         assert_eq!(cache.lookup(&key("first")).unwrap(), b"abcd");
         cache.set_max_bytes(8);
@@ -917,6 +919,8 @@ mod tests {
         assert_eq!(cache.stats(), (2, 2, 0, 2, 8));
         cache.set_max_bytes(0);
         assert_eq!(cache.stats(), (2, 2, 0, 0, 0));
+        let stats = cache.memory_stats();
+        assert_eq!((stats.released, stats.evicted), (12, 0));
     }
 
     /// Capacity law: inserting past the cap evicts LRU entries; the cap

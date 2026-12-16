@@ -164,7 +164,7 @@ pub(crate) fn set_capacity(bytes: u64) {
             index.released_bytes += index.used;
             index.used = 0;
         } else {
-            index.trim(0);
+            index.trim(0, TrimReason::CapacityChange);
             index.evicted.clear();
         }
     });
@@ -257,6 +257,13 @@ pub(crate) struct Index {
     files: BTreeMap<Id, File>,
 }
 
+#[derive(Clone, Copy)]
+enum TrimReason {
+    Admission,
+    #[cfg(feature = "host-integration")]
+    CapacityChange,
+}
+
 impl Index {
     fn discard(&mut self, id: &Id) -> bool {
         if let Some(file) = self.files.remove(id) {
@@ -269,7 +276,7 @@ impl Index {
         }
     }
 
-    fn trim(&mut self, extra: u64) {
+    fn trim(&mut self, extra: u64, reason: TrimReason) {
         while self.used + extra > self.capacity {
             let Some(&(_, id)) = self.order.first() else {
                 break;
@@ -277,8 +284,14 @@ impl Index {
             if let Some(file) = self.files.remove(&id) {
                 self.order.remove(&(file.tick, id));
                 self.used -= file.cost;
-                self.retired_bytes += file.cost;
-                self.evicted.push((id, file));
+                match reason {
+                    TrimReason::Admission => {
+                        self.retired_bytes += file.cost;
+                        self.evicted.push((id, file));
+                    }
+                    #[cfg(feature = "host-integration")]
+                    TrimReason::CapacityChange => self.released_bytes += file.cost,
+                }
             }
         }
     }
@@ -316,12 +329,12 @@ impl Index {
                 return;
             }
             let extra = gaps.iter().map(|r| OVERHEAD + (r.end - r.start)).sum();
-            self.trim(extra);
+            self.trim(extra, TrimReason::Admission);
         }
         // Reserving for gaps can evict their own file. In that case this
         // response is the only retained piece and needs its file charge.
         if !self.files.contains_key(&id) {
-            self.trim(cost + OVERHEAD);
+            self.trim(cost + OVERHEAD, TrimReason::Admission);
             gaps.clear();
             gaps.push(offset..end);
         }

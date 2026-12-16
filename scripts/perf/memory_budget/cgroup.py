@@ -47,6 +47,7 @@ class Scope:
         self.dir = APP / f"{self.unit}.scope"
         self.properties = list(properties)
         self.samples = []
+        self.sample_error = None
 
     def _read(self, file):
         return (self.dir / file).read_text()
@@ -80,7 +81,8 @@ class Scope:
             while not stop.is_set():
                 try:
                     self.samples.append(self.sample())
-                except FileNotFoundError:
+                except Exception as error:
+                    self.sample_error = error
                     return
                 stop.wait(interval)
 
@@ -95,6 +97,8 @@ class Scope:
         returned."""
         stop.set()
         self.thread.join()
+        if self.sample_error is not None:
+            raise RuntimeError(f"periodic cgroup sample failed: {self.sample_error}") from self.sample_error
         final = self.sample()
         self.samples.append(final)
         return final
@@ -129,7 +133,12 @@ def main(argv):
     rc = proc.wait()
     stop.set()
     scope.thread.join()
+    if scope.sample_error is not None and (
+        scope.dir.is_dir() or not isinstance(scope.sample_error, FileNotFoundError)
+    ):
+        raise SystemExit(f"periodic cgroup sample failed: {scope.sample_error}")
     print(json.dumps(dict(rc=rc, **scope.summary())))
+    raise SystemExit(rc if rc >= 0 else 128 - rc)
 
 
 if __name__ == "__main__":
