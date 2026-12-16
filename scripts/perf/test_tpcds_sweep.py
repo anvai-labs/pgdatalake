@@ -178,6 +178,20 @@ class PlanShapeTests(unittest.TestCase):
 
 
 class ArmSpecTests(unittest.TestCase):
+    def test_open_records_inherited_manifest_policy_and_session_override(self):
+        # Simulate pg_settings returning only the names the arm requested.
+        policy = {"lakehouse.reuse_metadata": ["auto_prefix", "database"],
+                  "lakehouse.manifest_validation_concurrency": ["4", "session"]}
+        driver = mock.Mock()
+        cur = driver.connect.return_value.cursor.return_value
+        cur.fetchall.side_effect = lambda: [
+            (key, *policy[key]) for key in cur.execute.call_args.args[1][0] if key in policy]
+        cur.fetchone.side_effect = [(123,), (True,)]
+        arm = Arm("solo|lakehouse.manifest_validation_concurrency=4")
+        with mock.patch.dict("sys.modules", psycopg2=driver):
+            arm.open("fixture")
+        self.assertEqual(arm.settings, policy)
+
     def test_the_source_and_the_session_settings_come_apart(self):
         arm = Arm("recorded|source=recorded|lakehouse.stats_source=recorded|work_mem=64MB")
         self.assertEqual(arm.name, "recorded")

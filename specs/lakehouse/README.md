@@ -1,5 +1,10 @@
 # PostgreSQL Lakehouse (`pgdatalake`) — Fork Design Specs
 
+> **[TPC-DS SF100 PoC settings](../../scripts/perf/sf100.md)**
+> For qualified S3 storage, start with `auto_prefix` and width 1 for
+> shared runs. Compare width 4 for a single manifest-heavy reader.
+> The guide covers session and server defaults, verification and reset.
+
 > **Query telemetry and scan statistics are off by default on the fork.**
 > [Enable one or both collectors and verify the settings](../../scripts/perf/capture-policy.md).
 > Full capture can add WAL and commit latency to reads. Plan retention before

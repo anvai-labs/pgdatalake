@@ -492,6 +492,14 @@ errors are absent from the local query tree.
 
 ## 5. GUCs
 
+**[TPC-DS SF100 configuration and verification](../../scripts/perf/sf100.md)**
+(2026-12-15). Both `reuse_metadata` and `manifest_validation_concurrency`
+are user-settable. A role or database default can select the workload
+profile at login. An explicit session or transaction can override it.
+Record both effective values and their sources for each execution arm
+of the re-baseline sweep. An absent setting means the build did not
+report it. Never infer a width from the scale factor or the arm name.
+
 ### Automatic read policy · 2026-12-13
 
 Both PostgreSQL packages install the following settings. These are

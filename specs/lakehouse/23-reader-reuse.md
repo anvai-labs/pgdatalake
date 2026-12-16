@@ -618,7 +618,8 @@ disablement, admission and eviction policies unchanged.
 
 ### Bounded manifest validation
 
-2026-12-15 amendment.
+2026-12-15 amendment. See the [SF100 configuration guide](../../scripts/perf/sf100.md)
+for effective settings, deployment scope and a paired sweep.
 
 After the ordinary scan has checked and decoded its manifest list,
 `lakehouse.manifest_validation_concurrency` (1 through 8, default 1)
