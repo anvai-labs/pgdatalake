@@ -461,6 +461,46 @@ These checks exercise the reader with synthetic storage identities. Tenant
 authentication, task attribution and fairness under sustained load need
 separate host evidence.
 
+#### Measuring verified waits per opening
+
+Call `let (view, meter) = owner.with_wait_meter()` once per opening. Pass
+the view to the recorded reader and clone it only across tasks belonging
+to that opening. Keep the meter next to the opening's private request
+meter. A second call creates independent counters, even on an existing
+view. All views share the same payload budget and reservation table.
+The meter holds only aggregate counts and time. Never use it for access,
+cache identity or billing. It cannot enable sharing or skip validation.
+The unmetered owner allocates no counter state.
+
+`meter.stats()` copies a coherent snapshot. Counters saturate. Before
+saturation, `joined = pending + notified + timed_out + abandoned`.
+The measured interval runs from registering the subscription after
+releasing the cache lock until receiver retirement. The elapsed duration
+sums retired intervals, including overlaps. It excludes active waits and
+can exceed wall time. A drop before observing a wake or timeout counts as
+abandonment. No meter lock spans a cache operation, await or callback.
+
+| Observation | Interpretation |
+| --- | --- |
+| `expired` | The reservation was already past its shared deadline. No subscription. Check expiry before the follower limit. |
+| `limited` | The subscriber, range or byte limits prevented coordination on an eligible miss. No subscription. |
+| `notified` | The producer retired. Its result could have been dropped, rejected or published. |
+| `timed_out` | The admitted caller observed a timeout. The producer still owns its reservation until it retires. |
+| `recheck_hits`, `recheck_misses` | Cache lookup after an admitted wait and the caller's interrupt check. A cancelled read can retire without reaching the lookup. |
+
+A first provider probe, ordinary hit, producer or unverified read cannot
+count as a join. Check the physical request meter for actual fallback
+GETs and the delivery receipt for EOF. A snapshot concurrent with a
+wake can precede the recheck. Require drained tasks before interpreting
+final totals. This is an opt-in Rust reader observation. SQL exposure,
+per-task attribution and scheduling policy remain separate work.
+
+Exercise `reuse::ranges::` in both feature profiles. Use a paused clock
+for 16 simultaneous subscriptions, replacement after cancellation,
+shared expiry, dropped futures and pressure. The loopback controls
+check distinct openings, same-opening task clones, producer loss,
+revocation and independent rechecks after notification.
+
 ### Paused scans and concurrent spill
 
 Recheck session permission at each candidate, hit and publish. Opting out

@@ -27,6 +27,9 @@ mod flights;
 #[path = "owner.rs"]
 mod owner;
 pub use owner::ReaderCache;
+#[path = "wait_meter.rs"]
+mod wait_meter;
+pub use wait_meter::{RangeWaitMeter, RangeWaitStats};
 
 /// Body access proof for a retained Parquet range or published inventory.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -304,6 +307,7 @@ pub(crate) struct RecordedData {
 
 pub(crate) struct Lease {
     coalesce: bool,
+    meter: Option<RangeWaitMeter>,
     required: Option<Arc<str>>,
     private_backend: bool,
     probe_bytes: u64,
@@ -335,6 +339,7 @@ pub(crate) fn bind(
         (table, snapshot, schema),
         STORE.with(Clone::clone),
         Binding {
+            meter: None,
             partition: instance.as_ref().map_or(RangeDomain::Unscoped, |c| {
                 RangeDomain::Postgres(c.partition)
             }),
@@ -354,6 +359,7 @@ enum Backend {
 }
 
 struct Binding<'a> {
+    meter: Option<RangeWaitMeter>,
     partition: RangeDomain,
     backend: Backend,
     private_backend: bool,
@@ -380,6 +386,7 @@ pub(crate) fn bind_embedded(
         identity,
         data.owner.pool.clone(),
         Binding {
+            meter: data.owner.meter.clone(),
             partition: if required.is_some() {
                 RangeDomain::Verified(data.domain)
             } else {
@@ -446,6 +453,7 @@ fn bind_in(
     binding: Binding<'_>,
 ) -> Result<(), StorageError> {
     let Binding {
+        meter,
         partition,
         backend,
         private_backend,
@@ -507,6 +515,7 @@ fn bind_in(
         let disk = locked(&pool).disk.clone();
         Arc::new(Lease {
             coalesce,
+            meter,
             required: required.map(Arc::from),
             private_backend,
             probe_bytes: probe.bytes(len),
@@ -752,17 +761,25 @@ impl Lease {
                     start,
                     size,
                 };
-                match flights::claim(&self.pool, range) {
+                let mut followed = None;
+                match flights::claim_observed(&self.pool, range, self.meter.as_ref()) {
                     flights::Claim::Lead(guard) => leader = Some(guard),
-                    flights::Claim::Follow(follower) => flights::wait(follower).await,
-                    flights::Claim::Bypass => {}
+                    flights::Claim::Follow(follower) => {
+                        flights::wait(follower).await;
+                        followed = self.meter.as_ref();
+                    }
+                    flights::Claim::Bypass | flights::Claim::Expired => {}
                 }
                 if let Some(interrupt) = io.read_interrupt() {
                     interrupt.check()?;
                 }
                 // Also close the race between the first miss and claiming
                 // a just-completed key. No bytes travel on the wakeup.
-                if let Some(hit) = self.cached(pin, start, size) {
+                let hit = self.cached(pin, start, size);
+                if let Some(meter) = followed {
+                    meter.recheck(hit.is_some());
+                }
+                if let Some(hit) = hit {
                     return Ok(hit);
                 }
             }

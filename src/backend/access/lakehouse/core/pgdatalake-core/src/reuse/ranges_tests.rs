@@ -707,8 +707,10 @@ fn verified_overlapping_misses_keep_both_probes_and_share_the_next_range() {
     let origin = source();
     origin.replace(DATA, vec![9; 4096]);
     let owner = ReaderCache::new_with_coalescing(65536, 0, ValidationProbe::OneByte);
-    let a = verified_handle(&origin, &owner, [1; 32]);
-    let b = verified_handle(&origin, &owner, [1; 32]);
+    let (opening, first_meter) = owner.with_wait_meter();
+    let (other, second_meter) = opening.with_wait_meter();
+    let a = verified_handle(&origin, &opening, [1; 32]);
+    let b = verified_handle(&origin, &other, [1; 32]);
     let mark = origin.mark();
     for handle in [&a, &b] {
         assert_eq!(handle.get_range(KEY, 0, 16).unwrap(), vec![9; 16]);
@@ -726,12 +728,20 @@ fn verified_overlapping_misses_keep_both_probes_and_share_the_next_range() {
                 a.get_range_async(KEY, 128, 256),
                 b.get_range_async(KEY, 128, 256),
             );
+            assert_eq!(second_meter.stats().pending, 1);
+            assert_eq!(first_meter.stats(), RangeWaitStats::default());
             Ok(tokio::join!(biased; first, second))
         })
         .unwrap();
     assert_eq!(first.unwrap(), vec![9; 256]);
     assert_eq!(second.unwrap(), vec![9; 256]);
     assert_eq!(origin.since(mark).len(), 1);
+    assert_eq!(first_meter.stats(), RangeWaitStats::default());
+    let stats = second_meter.stats();
+    assert_eq!((stats.joined, stats.pending, stats.notified), (1, 0, 1));
+    assert_eq!((stats.recheck_hits, stats.recheck_misses), (1, 0));
+    assert_eq!(b.get_range(KEY, 128, 256).unwrap(), vec![9; 256]);
+    assert_eq!(second_meter.stats(), stats);
 }
 
 #[cfg(feature = "host-integration")]
@@ -755,7 +765,8 @@ fn stall_verified_miss<'a>(owner: &'a ReaderCache, handle: &StorageIo) -> flight
 fn verified_waiter_cancellation_and_timeout_do_not_steal_the_producers_slot() {
     let origin = source();
     origin.replace(DATA, vec![9; 4096]);
-    let owner = ReaderCache::new_with_coalescing(65536, 0, ValidationProbe::OneByte);
+    let (owner, meter) =
+        ReaderCache::new_with_coalescing(65536, 0, ValidationProbe::OneByte).with_wait_meter();
     let handle = verified_handle(&origin, &owner, [1; 32]);
     handle.get_range(KEY, 0, 16).unwrap();
     let guard = stall_verified_miss(&owner, &handle);
@@ -767,7 +778,10 @@ fn verified_waiter_cancellation_and_timeout_do_not_steal_the_producers_slot() {
             let mut read = Box::pin(interrupted.get_range_async(KEY, 128, 256));
             assert!(futures_util::poll!(&mut read).is_pending());
             token.cancel();
+            assert_eq!(meter.stats().pending, 1);
             drop(read);
+            let stats = meter.stats();
+            assert_eq!((stats.pending, stats.abandoned), (0, 1));
             Ok(())
         })
         .unwrap();
@@ -790,7 +804,8 @@ fn verified_waiter_cancellation_and_timeout_do_not_steal_the_producers_slot() {
 fn verified_waiter_rechecks_cancellation_on_wakeup_before_using_cached_bytes() {
     let origin = source();
     origin.replace(DATA, vec![9; 4096]);
-    let owner = ReaderCache::new_with_coalescing(65536, 0, ValidationProbe::OneByte);
+    let (owner, meter) =
+        ReaderCache::new_with_coalescing(65536, 0, ValidationProbe::OneByte).with_wait_meter();
     let handle = verified_handle(&origin, &owner, [1; 32]);
     handle.get_range(KEY, 0, 16).unwrap();
     let guard = stall_verified_miss(&owner, &handle);
@@ -817,6 +832,9 @@ fn verified_waiter_rechecks_cancellation_on_wakeup_before_using_cached_bytes() {
         .unwrap();
     assert_eq!(handle.get_range(KEY, 128, 256).unwrap(), vec![9; 256]);
     assert_eq!(origin.mark(), mark);
+    let stats = meter.stats();
+    assert_eq!((stats.pending, stats.notified), (0, 1));
+    assert_eq!(stats.recheck_hits + stats.recheck_misses, 0);
 }
 
 #[test]
@@ -824,7 +842,8 @@ fn verified_waiter_rechecks_cancellation_on_wakeup_before_using_cached_bytes() {
 fn verified_abandoned_fetch_releases_the_waiter_but_never_lends_a_grant() {
     let origin = source();
     origin.replace(DATA, vec![9; 4096]);
-    let owner = ReaderCache::new_with_coalescing(65536, 0, ValidationProbe::OneByte);
+    let (owner, meter) =
+        ReaderCache::new_with_coalescing(65536, 0, ValidationProbe::OneByte).with_wait_meter();
     let a = verified_handle(&origin, &owner, [1; 32]);
     let b = verified_handle(&origin, &owner, [1; 32]);
     for handle in [&a, &b] {
@@ -849,11 +868,15 @@ fn verified_abandoned_fetch_releases_the_waiter_but_never_lends_a_grant() {
         .iter()
         .all(|r| r.byte_range == Some((128, Some(383))) && r.if_match.is_some()));
     drop(stall_verified_miss(&owner, &a));
+    let stats = meter.stats();
+    assert_eq!((stats.joined, stats.pending, stats.notified), (1, 0, 1));
+    assert_eq!((stats.recheck_hits, stats.recheck_misses), (0, 1));
     let fresh = verified_handle(&origin, &owner, [1; 32]);
     let mark = origin.mark();
     origin.revoke(true);
     assert!(fresh.get_range(KEY, 128, 256).is_err());
     assert_eq!(origin.since(mark).len(), 1);
+    assert_eq!(meter.stats(), stats);
 }
 
 #[test]
@@ -898,8 +921,9 @@ fn verified_misses_remain_independent_by_default_and_across_domains() {
     let shared = ReaderCache::new_with_coalescing(65536, 0, ValidationProbe::OneByte);
     let disabled = ReaderCache::new_with_coalescing(0, 0, ValidationProbe::OneByte);
     for (cache, other_domain) in [(&normal, 1), (&shared, 2), (&disabled, 1)] {
-        let a = verified_handle(&origin, cache, [1; 32]);
-        let b = verified_handle(&origin, cache, [other_domain; 32]);
+        let (view, meter) = cache.with_wait_meter();
+        let a = verified_handle(&origin, &view, [1; 32]);
+        let b = verified_handle(&origin, &view, [other_domain; 32]);
         let mark = origin.mark();
         for handle in [&a, &b] {
             handle.get_range(KEY, 0, 16).unwrap();
@@ -917,5 +941,59 @@ fn verified_misses_remain_independent_by_default_and_across_domains() {
         assert_eq!(x.unwrap(), vec![9; 256]);
         assert_eq!(y.unwrap(), vec![9; 256]);
         assert_eq!(origin.since(mark).len(), 4);
+        assert_eq!(meter.stats(), RangeWaitStats::default());
     }
+}
+
+#[test]
+#[cfg(feature = "host-integration")]
+fn multiple_verified_waiters_retire_independently_on_one_opening() {
+    let origin = source();
+    origin.replace(DATA, vec![9; 4096]);
+    let owner = ReaderCache::new_with_coalescing(65536, 0, ValidationProbe::OneByte);
+    let (opening, meter) = owner.with_wait_meter();
+    let first = verified_handle(&origin, &opening, [1; 32]);
+    let second = verified_handle(&origin, &opening.clone(), [1; 32]);
+    let third = verified_handle(&origin, &opening, [1; 32]);
+    let mark = origin.mark();
+    for handle in [&first, &second, &third] {
+        handle.get_range(KEY, 0, 16).unwrap();
+    }
+    assert_eq!(origin.since(mark).len(), 3);
+    let mark = origin.mark();
+    let guard = stall_verified_miss(&owner, &first);
+    first
+        .read(async {
+            let (one, two) = start_pair(
+                &origin,
+                first.get_range_async(KEY, 128, 256),
+                second.get_range_async(KEY, 128, 256),
+            );
+            let mut three = Box::pin(third.get_range_async(KEY, 128, 256));
+            assert!(futures_util::poll!(&mut three).is_pending());
+            assert_eq!(meter.stats().pending, 3);
+            drop(two);
+            assert_eq!(meter.stats().pending, 2);
+            let lease = first.data_lease.as_ref().unwrap();
+            owner.publish(
+                lease.id,
+                lease.len,
+                lease.required.as_ref().unwrap(),
+                128,
+                &[9; 256],
+            );
+            drop(guard);
+            let (first_result, third_result) = tokio::join!(one, three);
+            assert_eq!(first_result?, vec![9; 256]);
+            assert_eq!(third_result?, vec![9; 256]);
+            Ok(())
+        })
+        .unwrap();
+    let stats = meter.stats();
+    assert_eq!((stats.joined, stats.pending, stats.abandoned), (3, 0, 1));
+    assert_eq!(
+        (stats.notified, stats.recheck_hits, stats.recheck_misses),
+        (2, 2, 0)
+    );
+    assert_eq!(origin.mark(), mark);
 }

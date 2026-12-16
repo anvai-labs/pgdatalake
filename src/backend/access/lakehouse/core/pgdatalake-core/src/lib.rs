@@ -15,7 +15,7 @@
 
 pub mod cache;
 pub use reuse::inventory::{InventoryCache, InventoryStats};
-pub use reuse::ranges::{ReaderCache, ValidationProbe};
+pub use reuse::ranges::{RangeWaitMeter, RangeWaitStats, ReaderCache, ValidationProbe};
 pub mod catalog;
 pub mod ffi;
 pub mod join_estimate;
