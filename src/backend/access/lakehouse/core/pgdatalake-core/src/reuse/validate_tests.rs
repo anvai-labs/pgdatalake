@@ -1553,6 +1553,61 @@ mod manifest_window {
     }
 
     #[test]
+    fn account_for_demand_on_denial_and_interruption_but_not_speculation() {
+        for cancel in [false, true] {
+            let origin = setup();
+            let token = ReadCancellation::default();
+            let (send, recv) = mpsc::channel();
+            if cancel {
+                origin.script(&path(1), Answer::Hold(send));
+            } else {
+                origin.script(&path(2), Answer::Status(403));
+            }
+            // Per-test instance because the process ledger also sees parallel tests.
+            let cache = crate::cache::BlockCache::new(1 << 20);
+            std::thread::scope(|s| {
+                let job = s.spawn(|| {
+                    let _mode = store::test_mode(ReuseMetadata::AutoPrefix);
+                    let _scope = scope::implicit();
+                    let obs = origin
+                        .client_in(DEFAULT_WAREHOUSE, DEFAULT_KEY, "", "secret-a")
+                        .observe(&["analytics"], "events")
+                        .unwrap();
+                    let (io, first) = obs
+                        .authority()
+                        .open(MANIFEST, Some(obs.s3()), None)
+                        .unwrap();
+                    let io = io.with_cancellation(token.clone());
+                    let second = key(&format!("{}/metadata/mn2.avro", test_origin::TABLE));
+                    crate::ffi::pg_datalake_core_manifest_validation_set_width(2);
+                    let mut window = validate::window::Window::new(&cache);
+                    window.read(
+                        &io,
+                        &first,
+                        std::iter::once(Ok((io.clone(), second.clone()))),
+                    )?;
+                    window.read(&io, &second, std::iter::empty())
+                });
+                if cancel {
+                    let _release = recv.recv_timeout(Duration::from_secs(3)).unwrap();
+                    token.cancel();
+                    assert!(matches!(
+                        job.join().unwrap(),
+                        Err(StorageError::ReadInterrupted)
+                    ));
+                    assert_eq!(cache.counters(), (0, 1));
+                } else {
+                    assert!(matches!(
+                        job.join().unwrap(),
+                        Err(StorageError::ReadDenied(_))
+                    ));
+                    assert_eq!(cache.counters(), (0, 2));
+                }
+            });
+        }
+    }
+
+    #[test]
     fn denial_stops_before_next_window_and_recovery_refetches() {
         let origin = setup();
         origin.script(&path(2), Answer::Status(403));

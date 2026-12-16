@@ -70,8 +70,17 @@ fn validated(io: &StorageIo, authority: &Authority, key: &str) -> Result<Vec<u8>
     if let Some(bytes) = cache::global().held_bytes(io, key) {
         return Ok(bytes);
     }
+    fetch_miss(cache::global(), io, authority, key)
+}
+
+fn fetch_miss(
+    cache: &cache::BlockCache,
+    io: &StorageIo,
+    authority: &Authority,
+    key: &str,
+) -> Result<Vec<u8>, StorageError> {
     let (bytes, fetched) = fetch(io, authority, key)?;
-    cache::global().keep_bytes(io, key, &bytes, fetched);
+    cache.keep_bytes(io, key, &bytes, fetched);
     Ok(bytes)
 }
 

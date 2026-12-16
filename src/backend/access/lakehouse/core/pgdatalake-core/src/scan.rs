@@ -1171,7 +1171,7 @@ pub(crate) fn plan_snapshot(
         && authority.owns_statement_handle(&list_io)
         && list_io.read_interrupt().is_some()
         && crate::reuse::validate::window::enabled())
-    .then(crate::reuse::validate::window::Window::default);
+    .then(|| crate::reuse::validate::window::Window::new(crate::cache::global()));
     let mut remaining = list_entries.as_slice();
     while let Some((mle, tail)) = remaining.split_first() {
         remaining = tail;

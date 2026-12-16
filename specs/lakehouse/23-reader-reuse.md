@@ -647,6 +647,11 @@ even if an earlier error prevents consuming its bytes. A failed scan
 can issue up to W-1 later checks within the same window.
 No later window may start on failure.
 
+Charge the handle lookup once when the walk demands the manifest,
+including a denied request or an interrupted wait. Looking ahead
+does not count as a block-cache hit or miss. A completed denial always
+takes precedence over a handle hit.
+
 Share the ordered future scheduler with recorded inventory validation.
 A completed denial or removal invalidates that object's retained entry.
 Report failures in manifest order. A later reply cannot publish bytes

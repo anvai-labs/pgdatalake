@@ -1,6 +1,6 @@
 //! Bounded checks for one manifest walk (spec 23 §6). Only signed
 //! prefixes overlap. Refill, handle publication and decoding stay ordered.
-use super::{accepted, fetch_and_keep, read};
+use super::{accepted, fetch_and_keep, fetch_miss, read};
 use crate::cache;
 use crate::reuse::{
     ordered_checks,
@@ -38,12 +38,19 @@ struct Checked {
     result: Result<Option<Arc<[u8]>>, StorageError>,
 }
 
-#[derive(Default)]
-pub(crate) struct Window {
+pub(crate) struct Window<'a> {
+    cache: &'a cache::BlockCache,
     ready: VecDeque<Checked>,
 }
 
-impl Window {
+impl<'a> Window<'a> {
+    pub(crate) fn new(cache: &'a cache::BlockCache) -> Self {
+        Self {
+            cache,
+            ready: VecDeque::new(),
+        }
+    }
+
     pub(crate) fn read(
         &mut self,
         io: &StorageIo,
@@ -53,12 +60,18 @@ impl Window {
         let (Some(authority), Some(interrupt)) = (io.reuse_authority(), io.read_interrupt()) else {
             return read(io, key);
         };
+        // Charge one lookup per demanded key, including a denial or a
+        // cancelled wait. Lookahead alone must not affect block counters.
+        let hit = self.cache.held_bytes(io, key);
         interrupt.check()?;
-        if self.ready.is_empty() {
+        if self.ready.is_empty() && hit.is_none() {
             self.fill(io, authority, key, later)?;
         }
         let Some(checked) = self.ready.pop_front() else {
-            return read(io, key);
+            return match hit {
+                Some(bytes) => Ok(bytes),
+                None => fetch_miss(self.cache, io, authority, key),
+            };
         };
         if checked.key != key || !Arc::ptr_eq(&checked.scope, &io.scope_id) {
             return Err(StorageError::Precondition(
@@ -67,8 +80,7 @@ impl Window {
         }
         interrupt.check()?;
         let retained = checked.result?;
-        let cache = cache::global();
-        if let Some(bytes) = cache.held_bytes(io, key) {
+        if let Some(bytes) = hit {
             return Ok(bytes);
         }
         let (bytes, fetched) = if let Some(bytes) = retained {
@@ -76,7 +88,7 @@ impl Window {
         } else {
             fetch_and_keep(io, authority, key)?
         };
-        cache.keep_bytes(io, key, &bytes, fetched);
+        self.cache.keep_bytes(io, key, &bytes, fetched);
         Ok(bytes)
     }
 
@@ -96,7 +108,7 @@ impl Window {
             let Ok((child, key)) = opened else { break };
             if !Arc::ptr_eq(&child.scope_id, &io.scope_id)
                 || batch.iter().any(|c| c.key == key)
-                || cache::global().holds_whole(io, &key)
+                || (!batch.is_empty() && self.cache.holds_whole(io, &key))
             {
                 break;
             }
