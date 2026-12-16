@@ -350,6 +350,22 @@ separately.
   [Cloud profile contract](modules/09-cloud-profiles.md) ·
   [Core release receipts](modules/08a-core-release-gates.md)
 
+### 10.1 Benchmark cost reporting (2026-12-15)
+
+Every new rig or harness comparison, including alternate engines, must
+publish elapsed time and an [execution cost receipt](../../scripts/perf/aws-cost.md)
+for the same scope, or name missing inputs and withhold the corresponding
+claim. Use the same dated, undiscounted regional rates and configured
+vCPU and memory shape. Record each actual or modeled launch separately.
+Apply the minimum once per start and charge the entire running interval,
+including idle, warm-up, failure, retry and teardown time. Never substitute
+a sum of medians, parallel worker durations or one minimum per SQL statement.
+Report Spot and On-Demand separately, GET, HEAD and LIST attempts by class,
+storage and network assumptions, and unpriced components. Preserve partial
+coverage and result failures. Compare cost per correct result only with
+the same workload, resource limits and verification criteria. Local timings
+at public prices remain a model under §10.
+
 ## Superseded
 
 2026-12-14 · §1a specified “all three `datalake-ci` jobs” when the

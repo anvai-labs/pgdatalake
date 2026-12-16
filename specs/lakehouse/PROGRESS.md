@@ -1,5 +1,13 @@
 # Lakehouse progress and release gates
 
+## Benchmark accounting
+
+2026-12-15 · The [launch model](../../scripts/perf/aws-cost.md) prices
+one pass across all arms under the [comparison rule](RULES.md#101-benchmark-cost-reporting-2026-12-15).
+[Offline billing cases](../../scripts/perf/test_aws_cost.py) cover minimum
+billing, shared time, bundled cache, volumes and incomplete S3 counts.
+This is local modeling evidence only.
+
 ## Cache accounting
 
 2026-12-15 · [Bounded manifest checks](modules/fixtures/manifest-window.md)

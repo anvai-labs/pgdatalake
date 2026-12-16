@@ -170,6 +170,16 @@ codec matrix, "Trino reads a table we wrote" (M2).)*
 
 ## 5. Performance gates (block release)
 
+**2026-12-15** · Apply [RULES §10.1](RULES.md#101-benchmark-cost-reporting-2026-12-15)
+to every new comparison. Keep [full-launch cost](../../scripts/perf/aws-cost.md)
+in the receipt alongside the existing timing and request measurements.
+Separate actual cloud invoices from local timings priced at published rates.
+Keep logical storage operations separate from scoped or proxy HTTP
+attempts. Preserve the coverage of each meter and record missing inputs
+when a plan fails, telemetry is unavailable or a pass has no observations.
+Measure configured RAM and disk capacity separately from actual usage.
+A RAM-backed temporary directory cannot qualify the shared disk tier.
+
 | Metric | Gate |
 |---|---|
 | Scan throughput 1-column predicate, 10GB table, fixture S3 local | ≥ 60% of DuckDB-on-S3 single-node baseline |

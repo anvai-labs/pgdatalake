@@ -1,5 +1,7 @@
 # perf-lakehouse harness (spec 10 §5)
 
+All new comparisons report [full-run AWS cost](aws-cost.md). Both TPC-DS runners include Spot and On-Demand estimates in the JSON receipt.
+
 > **[TPC-DS SF100 PoC settings](sf100.md)**
 > For qualified S3 storage, start with `auto_prefix` and width 1 for
 > shared runs. Compare width 4 for a single manifest-heavy reader.

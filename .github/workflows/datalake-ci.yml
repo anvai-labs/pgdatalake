@@ -63,6 +63,7 @@ jobs:
               - 'contrib/**'
               - 'doc/src/sgml/**'
               # Both live probes and the managed arm's sweep imports.
+              - 'scripts/perf/aws_cost.py'
               - 'scripts/perf/tpcds_sweep.py'
               - 'scripts/perf/sweep99.py'
               - 'scripts/perf/pinned_receipt.py'
