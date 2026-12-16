@@ -228,6 +228,17 @@ impl BlockCache {
         Ok(self.fill_read(io, sk, bytes))
     }
 
+    /// Look ahead without copying a body, accounting a miss or refreshing
+    /// an entry before the scan actually reaches it.
+    #[cfg(feature = "host-integration")]
+    pub(crate) fn holds_whole(&self, io: &StorageIo, key: &str) -> bool {
+        self.inner
+            .lock()
+            .unwrap()
+            .map
+            .contains_key(&Self::scoped_key(io, "", key, None))
+    }
+
     /// The whole object `key` as this handle read it, when it did: what it
     /// fetched itself, or kept after the provider validated it (spec 23
     /// §6). A hit made no request. For a reader that fetches on a miss by

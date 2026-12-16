@@ -507,6 +507,7 @@ Disk space is claimed only as data is evicted from RAM.
 | cross_execution_cache | 64 MiB | Independently validated Parquet ranges, zero purges memory and spill |
 | range_validation_prefix | off | Administrator (SUSET) option to validate retained eligible S3 data objects larger than 2,048 bytes with a 2 KiB prefix. Objects up to 2,048 bytes keep one byte. Metadata has a separate policy |
 | disk_cache_max_bytes | 4 GiB | Maximum Linux backend-private spill, zero closes the file |
+| manifest_validation_concurrency | 1 | Per-open conditional manifest checks (1–8) for interruptible unbound S3 scans with statement sharing, cache enabled and auto_prefix. See [spec 23](23-reader-reuse.md#bounded-manifest-validation) |
 | reuse_metadata | auto | Check one byte, length and strong tag on eligible S3 reads. [auto_prefix](23-reader-reuse.md#metadata-proof) requests up to 2 KiB with If-Match. Also accepts validate and off |
 | reuse_max_bytes | 64 MiB | Metadata objects per backend |
 

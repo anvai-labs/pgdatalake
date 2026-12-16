@@ -105,12 +105,21 @@ SET lakehouse.reuse_metadata = 'validate';
 SHOW lakehouse.reuse_metadata;
 BEGIN;
 SET LOCAL lakehouse.reuse_metadata = 'auto_prefix';
+SET LOCAL lakehouse.manifest_validation_concurrency = 8;
 DO $$ BEGIN
-    IF current_setting('lakehouse.reuse_metadata') <> 'auto_prefix' THEN
+    IF current_setting('lakehouse.reuse_metadata') <> 'auto_prefix'
+        OR current_setting('lakehouse.manifest_validation_concurrency') <> '8' THEN
         RAISE EXCEPTION 'metadata probe mode was not applied';
     END IF;
 END $$;
 ROLLBACK;
+DO $$ BEGIN
+    IF current_setting('lakehouse.manifest_validation_concurrency') <> '1' THEN
+        RAISE EXCEPTION 'manifest window did not reset to serial';
+    END IF;
+END $$;
+SET lakehouse.manifest_validation_concurrency = 0;
+SET lakehouse.manifest_validation_concurrency = 9;
 SET lakehouse.reuse_metadata = 'root';
 RESET lakehouse.reuse_metadata;
 SHOW lakehouse.reuse_metadata;

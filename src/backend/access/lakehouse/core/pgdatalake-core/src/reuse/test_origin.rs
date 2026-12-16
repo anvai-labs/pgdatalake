@@ -73,6 +73,8 @@ impl Served {
 pub(crate) enum Answer {
     /// As the origin would answer: a placeholder that skips this request.
     Natural,
+    /// Hold this response while the server accepts independent requests.
+    Hold(std::sync::mpsc::Sender<std::sync::mpsc::Sender<()>>),
     /// Return a normal response plus another header with the same name.
     Additional(&'static str, &'static str),
     /// This status and no body, with the object's `ETag`.
@@ -186,6 +188,10 @@ impl Origin {
                     .unwrap()
                     .get_mut(&path)
                     .and_then(VecDeque::pop_front);
+                let hold = match &answer {
+                    Some(Answer::Hold(sender)) => Some(sender.clone()),
+                    _ => None,
+                };
                 let extra = match &answer {
                     Some(Answer::Additional(name, value)) => Some((*name, *value)),
                     _ => None,
@@ -250,7 +256,16 @@ impl Origin {
                 if let Some((name, value)) = extra {
                     response.add_header(Header::from_bytes(name, value).unwrap());
                 }
-                let _ = request.respond(response);
+                if let Some(sender) = hold {
+                    std::thread::spawn(move || {
+                        let (release, wait) = std::sync::mpsc::channel();
+                        let _ = sender.send(release);
+                        let _ = wait.recv_timeout(std::time::Duration::from_secs(10));
+                        let _ = request.respond(response);
+                    });
+                } else {
+                    let _ = request.respond(response);
+                }
             }
         });
         origin
@@ -383,7 +398,9 @@ fn serve_object(
     let e_tag = etag(object);
     if let Some(answer) = answer {
         return match answer {
-            Answer::Natural | Answer::Additional(..) => ranged(object, byte_range, Some(e_tag)),
+            Answer::Natural | Answer::Hold(_) | Answer::Additional(..) => {
+                ranged(object, byte_range, Some(e_tag))
+            }
             Answer::Status(status) => (status, Vec::new(), None, Some(e_tag)),
             Answer::FullBody => (200, object.to_vec(), None, Some(e_tag)),
             Answer::Tag(None) => ranged(object, byte_range, None),

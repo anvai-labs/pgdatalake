@@ -2,6 +2,11 @@
 
 ## Cache accounting
 
+2026-12-15 · [Bounded manifest checks](modules/fixtures/manifest-window.md)
+passed signed loopback and fork regressions. Interruptible unbound
+`auto_prefix` scans can overlap up to eight retained manifest probes.
+The default stays serial.
+
 2026-12-15 · [Automatic metadata prefix](modules/fixtures/metadata-prefix.md)
 passed the signed loopback checks and fork regressions. The opt-in
 [metadata policy](23-reader-reuse.md#metadata-proof) preserves executor

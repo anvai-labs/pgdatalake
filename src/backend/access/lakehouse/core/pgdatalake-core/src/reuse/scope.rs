@@ -102,6 +102,27 @@ impl TableObservation {
         )
     }
 
+    /// Only the current call may poll the host. Never leave its callback
+    /// on the statement handle retained by the observation.
+    pub(crate) fn plan_interruptible(
+        &self,
+        selector: Option<&SnapshotSelector>,
+        predicate: Option<&ScanPredicate>,
+        interrupt: Option<crate::storage::ReadInterruptProbe>,
+    ) -> Result<ScanPlan, StorageError> {
+        let ReadAuthority::Shared { handle, bucket } = &self.authority else {
+            return self.plan(selector, predicate);
+        };
+        if interrupt.is_none() || !super::validate::window::enabled() {
+            return self.plan(selector, predicate);
+        }
+        let driver = ReadAuthority::Shared {
+            handle: handle.clone().with_read_interrupt(interrupt),
+            bucket: bucket.clone(),
+        };
+        crate::scan::plan_observed(&self.metadata, selector, Some(&self.s3), predicate, &driver)
+    }
+
     pub(crate) fn schema(&self) -> Result<Schema, StorageError> {
         self.metadata
             .current_schema()
