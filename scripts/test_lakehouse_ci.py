@@ -39,6 +39,8 @@ class Qualification(unittest.TestCase):
         paths = next(step for step in steps if step.get("id") == "filter")
         filters = yaml.safe_load(paths["with"]["filters"])
         self.assertIn(".github/actions/lakehouse-setup/**", filters["workflow"])
+        self.assertIn(".github/actions/aws-emulator-setup/**", filters["workflow"])
+        self.assertIn("scripts/lakehouse_fixture_images.py", filters["workflow"])
         self.assertIn("scripts/test_lakehouse_ci.py", filters["workflow"])
         self.assertIn("scripts/check_core_symbol_bindings.py", filters["native"])
         for tree in ("config", "contrib", "doc/src/sgml"):
@@ -53,27 +55,30 @@ class Qualification(unittest.TestCase):
             self.assertIn(f"scripts/perf/tpcds/queries99/query{query}.sql", filters["native"])
         for job in ("fork-tests", "stock-tests"):
             steps = JOBS[job]["steps"]
-            self.assertIn("./.github/actions/lakehouse-setup", [s.get("uses") for s in steps])
+            setup = next(step for step in steps if step.get("uses") == "./.github/actions/lakehouse-setup")
+            self.assertEqual(setup["with"]["fixture-images"], "${{ vars.LAKEHOUSE_FIXTURE_IMAGES }}")
             commands = "\n".join(s.get("run", "") for s in steps)
             self.assertIn("up --no-deps --wait --wait-timeout 240 trino", commands)
             for helper in ("published_reader_fixture", "managed_deletion_vector_fixture"):
                 self.assertIn("--example " + helper, commands)
 
     def test_independent_lanes_and_required_check(self):
-        for name in ("fork-tests", "stock-tests"):
+        integration = ("aws-storage-contract", "fork-tests", "stock-tests")
+        for name in integration:
             self.assertEqual(JOBS[name]["needs"], "changes")
             self.assertEqual(JOBS[name]["if"], "needs.changes.outputs.integration == 'true'")
         gate = JOBS["build-and-test"]
-        self.assertEqual(set(gate["needs"]), {"changes", "fork-tests", "stock-tests"})
+        self.assertEqual(set(gate["needs"]), {"changes", *integration})
         self.assertEqual(gate["if"], "always() && (needs.changes.result != 'success' || needs.changes.outputs.integration != 'false')")
         check, = gate["steps"]
-        for var, job in (("PLAN", "changes"), ("FORK", "fork-tests"), ("STOCK", "stock-tests")):
+        results = dict(PLAN="changes", AWS="aws-storage-contract", FORK="fork-tests", STOCK="stock-tests")
+        for var, job in results.items():
             self.assertEqual(check["env"][var], "${{ needs." + job + ".result }}")
         states = ("success", "skipped", "cancelled", "failure")
-        for plan, fork, stock in product(states, repeat=3):
-            result = run(check, PLAN=plan, FORK=fork, STOCK=stock)
-            self.assertEqual(result.returncode == 0, plan == fork == stock == "success",
-                             (plan, fork, stock))
+        for statuses in product(states, repeat=len(results)):
+            result = run(check, **dict(zip(results, statuses)))
+            self.assertEqual(result.returncode == 0, all(status == "success" for status in statuses),
+                             statuses)
 
 
 if __name__ == "__main__":

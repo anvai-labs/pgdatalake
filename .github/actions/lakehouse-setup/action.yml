@@ -1,5 +1,9 @@
 name: Lakehouse integration environment
 description: Install build tools, provision isolated stores and calibrate local scan capacity
+inputs:
+  fixture-images:
+    description: Optional digest-pinned registry image manifest
+    required: false
 runs:
   using: composite
   steps:
@@ -25,6 +29,13 @@ runs:
         cargo install cbindgen
       env:
         RUSTUP_TOOLCHAIN: stable
+
+    - name: Configure pinned fixture image locations
+      if: inputs.fixture-images != ''
+      shell: bash
+      env:
+        FIXTURE_IMAGES: ${{ inputs.fixture-images }}
+      run: printf '%s' "$FIXTURE_IMAGES" | python3 scripts/lakehouse_fixture_images.py environment >> "$GITHUB_ENV"
 
     - name: Bring up docker fixtures (SeaweedFS S3, Lakekeeper, Azurite, fake-gcs)
       shell: bash

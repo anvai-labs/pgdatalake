@@ -1,0 +1,29 @@
+name: Install the pinned AWS Emulator
+description: Verify and unpack the AWS Emulator Linux amd64 package
+outputs:
+  binary:
+    description: Path to the verified emulator executable
+    value: ${{ steps.install.outputs.binary }}
+runs:
+  using: composite
+  steps:
+    - uses: actions/cache@v4
+      with:
+        path: ${{ runner.temp }}/aws-emulator_1.0.580-1_amd64.deb
+        key: aws-emulator-linux-amd64-1.0.580-2c9d0848
+    - name: Verify and unpack AWS Emulator
+      id: install
+      shell: bash
+      run: |
+        package=aws-emulator_1.0.580-1_amd64.deb
+        digest=2c9d084856f689cf69bfcbee0972c6927da24da91a1a4fe9a8312e0e9c4daa97
+        if ! (cd "$RUNNER_TEMP" && printf '%s  %s\n' "$digest" "$package" | sha256sum --check --status); then
+          curl -fsSL --retry 2 --max-time 120 \
+            "https://downloads.aws.com/aws-emulator/packages/aws-emulator/LTS/$package" \
+            -o "$RUNNER_TEMP/$package"
+          (cd "$RUNNER_TEMP" && printf '%s  %s\n' "$digest" "$package" | sha256sum -c -)
+        fi
+        dpkg-deb -x "$RUNNER_TEMP/$package" "$RUNNER_TEMP/aws-emulator"
+        executable="$RUNNER_TEMP/aws-emulator/opt/aws-emulator/bin/aws-emulator"
+        test -x "$executable"
+        printf 'binary=%s\n' "$executable" >> "$GITHUB_OUTPUT"
