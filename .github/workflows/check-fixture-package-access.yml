@@ -31,3 +31,22 @@ jobs:
             --data-urlencode service=ghcr.io \
             --data-urlencode scope=repository:anvai-labs/pgdatalake-fixtures:pull \
             https://ghcr.io/token
+      - name: Authenticate to the fixture registry
+        uses: docker/login-action@af1e73f918a031802d376d3c8bbc3fe56130a9b0 # v4.4.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+      - name: Verify all five manifest references with the read-only token
+        shell: bash
+        run: |
+          docker manifest inspect "ghcr.io/anvai-labs/pgdatalake-fixtures@sha256:adaf05eb1631e1c495d2551bd17113550256f87441b267189affc1bc137b7501" > /dev/null
+          printf "%s verified\n" "s3"
+          docker manifest inspect "ghcr.io/anvai-labs/pgdatalake-fixtures@sha256:9736594d284aa423f7358a6b50bc0d40ef1cd472c4bcc15eb51cdf7de16450a0" > /dev/null
+          printf "%s verified\n" "s3-setup"
+          docker manifest inspect "ghcr.io/anvai-labs/pgdatalake-fixtures@sha256:976448786bd63fb5d370da5d7a35c229e15e55ffce5e7657fcf745e2fbcd48a6" > /dev/null
+          printf "%s verified\n" "fake-gcs"
+          docker manifest inspect "ghcr.io/anvai-labs/pgdatalake-fixtures@sha256:0bc03fab24a8161117878386882ef7495cfc10d87b21d074a6078b6b59631ec5" > /dev/null
+          printf "%s verified\n" "lakekeeper-db"
+          docker manifest inspect "ghcr.io/anvai-labs/pgdatalake-fixtures@sha256:bdeb3f43db5087b42a45d9dabd6f7daccd160f6b082aa69dd43864820b9ed5f0" > /dev/null
+          printf "%s verified\n" "trino"
