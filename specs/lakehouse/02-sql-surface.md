@@ -592,15 +592,16 @@ that collected the rows.
 [21a](modules/21a-instance-ranges.md) revises the automatic read policy
 for eligible Linux installations. A server with available worker capacity
 starts one cache owner on demand. Preload the module and restart to
-change server budgets. A module loaded later uses fixed defaults.
+change the resident budget; the directories apply on reload. A module
+loaded later uses fixed defaults.
 
 | Setting in lakehouse | Default | Meaning |
 |---|---|---|
 | instance_cache | on | Use the instance policy. Superusers can opt out to the private policy. |
-| instance_cache_memory | 512 MiB | Resident range ceiling for the instance. Zero disables retention on the instance path. |
-| instance_cache_disk | 32 GiB | Instance spill ceiling. Zero leaves shared memory caching active. Each instance budget may be set up to 1 TiB. |
+| instance_cache_memory | 512 MiB | Resident range ceiling for the instance, settable up to 1 TiB. Zero disables retention on the instance path. |
+| instance_cache_dirs | '' | Where the instance cache keeps its cold ranges. Empty selects `$TMPDIR/lakehouse-cache` with the automatic limit: a tenth of a mount under 4 GiB, otherwise the larger of 4 GiB and a tenth, never above 32 GiB. `none` disables the disk tier. Otherwise `dir[:limit]` entries separated by commas; a limit is a size or a percentage of the mount and an omitted one the whole volume. Applies on reload ([21a](modules/21a-instance-ranges.md#disk-tier-on-mounts--2026-12-15)). |
 | cross_execution_cache | 64 MiB | Private policy memory. Zero purges private data and bypasses both policies for this backend. |
-| disk_cache_max_bytes | 4 GiB | Private spill ceiling. Zero selects private memory only for this backend. |
+| disk_cache_max_bytes | 4 GiB | Private spill ceiling. Zero selects private memory only for this backend, the instance policy included. |
 
 The ordinary handle cache and metadata limits remain per backend.
 A session bypass leaves other readers warm.

@@ -25,11 +25,32 @@ tier disabled. No data cache flush is required between test databases.
 | Fork, --managed --large --cost | [Eight million rows](fork-large.jsonl) |
 | Stock, --cost | [480,000 rows](stock-small.jsonl) |
 | Fork, --managed --race | [First](race-1.jsonl), [second](race-2.jsonl), [third](race-3.jsonl) |
+| Fork, --mounts, instance_cache_memory=512kB | [Configured mounts](mounts.jsonl) |
 
 Preload the fork to set instance options at startup. All settings above
 have the lakehouse prefix. The larger and timing controls used interim
 builds before the disabled-owner fallback change. The fork default and
-512 KiB spill controls were repeated after the change.
+512 KiB spill controls were repeated after the change. Since 2026-12-15 the
+disk tier takes directories, not a byte budget: `instance_cache_disk` in the
+older receipts became `lakehouse.instance_cache_dirs`, and the
+"Disk disabled" recipe is now `instance_cache_dirs = 'none'`.
+
+## Configured mounts · 2026-12-15
+
+The [`--mounts`](../../../../../scripts/perf/instance_cache_probe.py) control
+ran on a private preloaded fork with `instance_cache_memory=512kB`, a 1 TiB
+root volume at `/tmp` and the restart option
+([receipt](mounts.jsonl)). The default directory
+`/tmp/lakehouse-cache/<system identifier>` took ten segments under the
+automatic rule, which the server log reported as a 32 GiB limit. Two listed
+directories then took the twelve objects in turn, six each, and no object was
+split. A 64 KiB limit on one directory emptied it and the other took all
+twelve. Removing a directory unlinked its twelve files and its cluster
+subdirectory. A directory holding a foreign file was refused and left alone.
+A relative entry was rejected by the setting's check hook. The reset returned
+to the default directory. After an immediate restart the rebuilt index served
+2,887,776 bytes from disk while only the twelve one-byte probes reached the
+origin. Each transition appears as one `lakehouse instance cache:` log line.
 
 ## Observations
 

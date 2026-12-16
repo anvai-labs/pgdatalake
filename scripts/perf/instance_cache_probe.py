@@ -7,10 +7,11 @@ from contextlib import closing
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
-from tempfile import TemporaryDirectory
-from time import perf_counter_ns
+from tempfile import TemporaryDirectory, mkdtemp
+from time import monotonic, perf_counter_ns
 from uuid import uuid4
 
 import psycopg2
@@ -81,6 +82,135 @@ def cursor_control(cur, traffic, size, files, denied, objects, route, preconditi
     for setting in ("cross_execution_cache=0", "instance_cache=off", "disk_cache_max_bytes=0"):
         drain(setting)
         assert scan() == [1], "session bypass purged owner data"
+
+
+def mounts_control(cur, traffic, size, files, denied, objects, route, preconditions):
+    """The cold tier on configured mounts (module 21a, 2026-12-15).
+
+    Needs an owner with a 512 KiB resident budget so that ranges spill, and
+    --server-log or --restart-fixture for the server's log. Checks the default
+    directory under the automatic rule, round robin over two directories, a
+    limit that empties a mount, a removal, a refused foreign directory, a
+    rejected value, the reset, and warm data across a restart.
+    """
+    configure(cur, True)
+    cur.execute("SET max_parallel_workers_per_gather=0")
+    db = cur.connection.info.dbname
+    sysid = str(sql_one(cur, "SELECT system_identifier FROM pg_control_system()"))
+    default = Path(os.environ.get("TMPDIR") or "/tmp") / "lakehouse-cache" / sysid
+    log = SERVER_LOG or (Path(RESTART_FIXTURE).parent / "server.log" if RESTART_FIXTURE else None)
+    assert log, "pass --server-log or --restart-fixture"
+    log = Path(log)
+    root = Path(mkdtemp(prefix="lh-mounts-"))
+    a, b, c = (root / name for name in "abc")
+    expected = (size, size * (size-1) // 2, 3)
+
+    def scan(cursor=None):
+        cursor = cursor or cur
+        traffic.clear()
+        cursor.execute(QUERY + "events")
+        assert tuple(map(int, cursor.fetchone())) == expected
+        return [(path, n) for path, part, n in traffic if part and path.endswith(".parquet")]
+
+    def segments(home):
+        return sorted(p.name for p in home.glob("lh-*.seg")) if home.is_dir() else []
+
+    def reload(setting):
+        if setting is None:
+            cur.execute("ALTER SYSTEM RESET lakehouse.instance_cache_dirs")
+        else:
+            cur.execute("ALTER SYSTEM SET lakehouse.instance_cache_dirs = %s", (setting,))
+        cur.execute("SELECT pg_reload_conf()")
+        assert cur.fetchone() == (True,)
+
+    # The worker applies a reload within its one second maintenance interval;
+    # a scan is what makes the new mounts visible.
+    def until(check, what, seconds=20):
+        deadline = monotonic() + seconds
+        while True:
+            scan()
+            if check():
+                return
+            assert monotonic() < deadline, what
+
+    try:
+        # A previous run's setting must not leak in.
+        reload(None)
+        # The default directory, under the automatic rule for its volume.
+        until(lambda: segments(default), "the default directory holds no segment")
+        stat = os.statvfs(default)
+        volume = stat.f_blocks * stat.f_frsize
+        limit = volume // 10 if volume < 4 << 30 else min(32 << 30, max(4 << 30, volume // 10))
+        assert f"mount {default}: limit {limit} bytes (automatic rule)" in log.read_text(), log.read_text()[-3000:]
+        print(json.dumps(dict(step="default", mount=str(default), limit=limit, segments=len(segments(default)))), flush=True)
+
+        # Two directories take whole objects in turn.
+        reload(f"{a},{b}")
+        until(lambda: segments(a / sysid) and segments(b / sysid), "round robin placed no segment on both mounts")
+        left, right = segments(a / sysid), segments(b / sysid)
+        ids = lambda names: {name[3:67] for name in names}
+        assert ids(left).isdisjoint(ids(right)), "an object was split across mounts"
+        until(lambda: not default.exists(), "the retired default directory kept its files")
+        print(json.dumps(dict(step="round_robin", a=len(left), b=len(right))), flush=True)
+
+        # A limit below one segment empties that mount; the other takes everything.
+        reload(f"{a},{b}:64kB")
+        until(lambda: not segments(b / sysid), "a 64 KiB limit kept segments")
+        assert segments(a / sysid)
+        print(json.dumps(dict(step="limit", a=len(segments(a / sysid)))), flush=True)
+
+        # Removing a mount unlinks its files and its cluster directory.
+        reload(f"{a}")
+        until(lambda: not (b / sysid).exists(), "the removed mount kept its directory")
+        print(json.dumps(dict(step="removed", a=len(segments(a / sysid)))), flush=True)
+
+        # A directory that is not ours is refused and left alone.
+        (c / sysid).mkdir(parents=True)
+        (c / sysid / "keep.txt").write_text("not ours")
+        reload(f"{a},{c}")
+        until(lambda: "not owned by this cache" in log.read_text(), "the foreign directory was not refused")
+        assert (c / sysid / "keep.txt").read_text() == "not ours" and not segments(c / sysid)
+        reload(f"{a}")
+
+        # An unreadable value never applies.
+        try:
+            cur.execute("ALTER SYSTEM SET lakehouse.instance_cache_dirs = 'relative'")
+            raise AssertionError("a relative directory was accepted")
+        except psycopg2.Error as error:
+            assert "must be absolute" in str(error), error
+        # The file is the source of truth; a session sees a reload only at its next command.
+        assert sql_one(cur, "SELECT setting FROM pg_file_settings WHERE name = 'lakehouse.instance_cache_dirs'") == f"{a}"
+        print(json.dumps(dict(step="refused", a=len(segments(a / sysid)))), flush=True)
+
+        # The reset returns to the default directory.
+        reload(None)
+        until(lambda: segments(default), "the reset did not return to the default directory")
+        until(lambda: not (a / sysid).exists(), "the reset kept the old mount's directory")
+        print(json.dumps(dict(step="reset", segments=len(segments(default)))), flush=True)
+
+        if RESTART_FIXTURE:
+            data = Path(RESTART_FIXTURE).resolve()
+            assert Path(sql_one(cur, "SHOW data_directory")).resolve() == data
+            subprocess.run([os.getenv("PG_CTL", "pg_ctl"), "restart", "-D", str(data),
+                            "-m", "immediate", "-w", "-l", str(log)], check=True, timeout=60)
+            with closing(psycopg2.connect(dbname=db)) as conn, conn.cursor() as warm:
+                conn.autocommit = True
+                configure(warm, True)
+                warm.execute("SET max_parallel_workers_per_gather=0")
+                before = delivery(warm, True)
+                data = scan(warm)
+                after = delivery(warm, True)
+                served = after["disk_bytes"] - before["disk_bytes"]
+                # The rebuilt index served the ranges; only the one-byte probes reached the origin.
+                assert served > 0 and sum(n for _, n in data) == files, (served, data)
+                print(json.dumps(dict(step="restart", disk_bytes=served, data_bytes=sum(n for _, n in data))), flush=True)
+    finally:
+        shutil.rmtree(root, ignore_errors=True)
+
+
+def sql_one(cur, statement):
+    cur.execute(statement)
+    return cur.fetchone()[0]
 
 
 def identity_control(cur, traffic, size, files, denied, objects, route, preconditions):
@@ -390,12 +520,17 @@ def benchmark(db, traffic, expected):
 if __name__ == "__main__":
     if not __debug__ or not os.environ.get("PGHOST","").startswith("/"):
         raise SystemExit("Use an isolated Linux cluster on a local socket with assertions enabled.")
+    global SERVER_LOG, RESTART_FIXTURE
+    SERVER_LOG = sys.argv[sys.argv.index("--server-log") + 1] if "--server-log" in sys.argv else None
+    RESTART_FIXTURE = sys.argv[sys.argv.index("--restart-fixture") + 1] if "--restart-fixture" in sys.argv else None
     name="reuse_"+uuid4().hex
     subprocess.run(["createdb",name],check=True)
     try:
         with TemporaryDirectory() as tmp:
             if "--identity" in sys.argv:
                 fixture.probe(name,Path(tmp),False,False,control=identity_control)
+            elif "--mounts" in sys.argv:
+                fixture.probe(name,Path(tmp),False,False,control=mounts_control)
             elif "--cursor" in sys.argv:
                 fixture.probe(name,Path(tmp),False,False,control=cursor_control,materialize=one_file)
             else:

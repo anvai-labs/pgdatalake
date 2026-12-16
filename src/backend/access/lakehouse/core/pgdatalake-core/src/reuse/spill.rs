@@ -1,5 +1,7 @@
-//! Cold Parquet ranges for one backend. Only the range lease decides access.
-//! The descriptor is anonymous and never exported. Rotation drops all offsets.
+//! Cold Parquet ranges. Only the range lease decides access. The private
+//! policy keeps one anonymous spool per backend: its descriptor is never
+//! exported and rotation drops all offsets. The instance owner mounts
+//! directories instead (segments.rs).
 use ring::digest::{digest, SHA256};
 use std::collections::BTreeMap;
 use std::fs::File;
@@ -10,10 +12,24 @@ use super::{File as Resident, Id};
 
 // Bound bookkeeping separately from physical bytes, including tiny ranges.
 const MAX_BLOCKS: usize = 32_768;
-const MAX_BLOCK: usize = 8 * 1024 * 1024;
+pub(super) const MAX_BLOCK: usize = 8 * 1024 * 1024;
+
+/// Cold ranges of one owner: a backend's private spool, or the instance
+/// owner's mounted store.
+pub(super) enum Disk {
+    Spool(Spool),
+    #[cfg(feature = "host-integration")]
+    Mounts(Box<super::segments::Store>),
+}
+
+impl Default for Disk {
+    fn default() -> Self {
+        Self::Spool(Spool::default())
+    }
+}
 
 #[derive(Default)]
-pub(super) struct Disk {
+pub(super) struct Spool {
     budget: u64,
     bank: Option<Bank>,
 }
@@ -60,6 +76,56 @@ pub(super) fn can_write(_: &File, _: u64) -> bool {
 }
 
 impl Disk {
+    pub(super) fn resize(&mut self, budget: u64) {
+        match self {
+            Self::Spool(spool) => spool.resize(budget),
+            #[cfg(feature = "host-integration")]
+            Self::Mounts(_) => (),
+        }
+    }
+
+    pub(super) fn clear(&mut self) {
+        match self {
+            Self::Spool(spool) => spool.clear(),
+            #[cfg(feature = "host-integration")]
+            Self::Mounts(store) => store.clear(),
+        }
+    }
+
+    pub(super) fn forget(&mut self, id: &Id) {
+        match self {
+            Self::Spool(spool) => spool.forget(id),
+            #[cfg(feature = "host-integration")]
+            Self::Mounts(store) => store.forget(id),
+        }
+    }
+
+    pub(super) fn candidate(&self, id: &Id) -> Option<(u64, Arc<str>)> {
+        match self {
+            Self::Spool(spool) => spool.candidate(id),
+            #[cfg(feature = "host-integration")]
+            Self::Mounts(store) => store.candidate(id),
+        }
+    }
+
+    pub(super) fn spill(&mut self, id: Id, resident: &Resident) {
+        match self {
+            Self::Spool(spool) => spool.spill(id, resident),
+            #[cfg(feature = "host-integration")]
+            Self::Mounts(store) => store.spill(id, resident),
+        }
+    }
+
+    pub(super) fn lookup(&mut self, id: &Id, tag: &str, start: u64, size: u64) -> Option<Vec<u8>> {
+        match self {
+            Self::Spool(spool) => spool.lookup(id, tag, start, size),
+            #[cfg(feature = "host-integration")]
+            Self::Mounts(store) => store.lookup(id, tag, start, size),
+        }
+    }
+}
+
+impl Spool {
     pub(super) fn resize(&mut self, budget: u64) {
         if budget != self.budget || budget == 0 {
             self.clear();
@@ -258,10 +324,10 @@ mod tests {
                 )]),
             },
         );
-        let mut disk = Disk {
+        let mut disk = Disk::Spool(Spool {
             budget: 10,
             bank: Some(bank),
-        };
+        });
         assert!(disk.lookup(&id, "t", 0, 3).is_none());
         assert!(disk.candidate(&id).is_none());
     }

@@ -14,6 +14,7 @@
 #include <unistd.h>
 
 #include "access/parallel.h"
+#include "access/xlog.h"
 #include "miscadmin.h"
 #include "pgstat.h"
 #include "postmaster/bgworker.h"
@@ -32,22 +33,26 @@
 
 /*
  * Budgets in KiB. The instance cache (module 21a) is one per PostgreSQL
- * instance, so it defaults to 512 MiB resident and 32 GiB on disk: a
- * multi-gigabyte lakehouse keeps its hot ranges local. The private per-backend
- * caches keep the smaller defaults and the smaller maximum because they
- * multiply by the backend count. Each setting is an int in KiB.
+ * instance, so it defaults to 512 MiB resident: a multi-gigabyte lakehouse
+ * keeps its hot ranges local. Its cold ranges go to the directories of
+ * lakehouse.instance_cache_dirs (module 21a, 2026-12-15). The private
+ * per-backend caches keep the smaller defaults and the smaller maximum
+ * because they multiply by the backend count. Each budget is an int in KiB.
  */
 #define INSTANCE_MEMORY_KB (512 * 1024)
-#define INSTANCE_DISK_KB (32 * 1024 * 1024)
 #define INSTANCE_MAX_CACHE_KB (1024 * 1024 * 1024)
 #define PRIVATE_MEMORY_KB (64 * 1024)
 #define PRIVATE_DISK_KB (4 * 1024 * 1024)
 #define PRIVATE_MAX_CACHE_KB (4 * 1024 * 1024)
 
+/* The worker surveys its mounts, the floor and queued unlinks this often. */
+#define MAINTENANCE_MS 1000
+#define WARNING_MAX 1024
+
 static bool instance_cache = true;
 static bool range_validation_prefix;
 static int	instance_memory_kb = INSTANCE_MEMORY_KB;
-static int	instance_disk_kb = INSTANCE_DISK_KB;
+static char *instance_cache_dirs;
 static int	data_cache_kb = PRIVATE_MEMORY_KB;
 static int	disk_cache_kb = PRIVATE_DISK_KB;
 
@@ -65,6 +70,18 @@ static void
 assign_range_validation_prefix(bool enabled, void *extra)
 {
 	pg_datalake_core_data_cache_prefix_probe(enabled);
+}
+
+/* One grammar for the setting, read by the core. */
+static bool
+check_instance_cache_dirs(char **newval, void **extra, GucSource source)
+{
+	char		reason[256];
+
+	if (pg_datalake_instance_dirs_valid(*newval, DataDir, reason, sizeof(reason)))
+		return true;
+	GUC_check_errmsg("lakehouse.instance_cache_dirs: %s", reason);
+	return false;
 }
 
 static void
@@ -87,6 +104,10 @@ lakehouse_instance_cache_guc_init(void)
 	GucContext	context = process_shared_preload_libraries_in_progress ?
 		PGC_POSTMASTER : PGC_INTERNAL;
 
+	/* The directories apply on reload, so a preloaded server may change them. */
+	GucContext	dir_context = process_shared_preload_libraries_in_progress ?
+		PGC_SUSET : PGC_INTERNAL;
+
 	DefineCustomBoolVariable("lakehouse.instance_cache",
 							 "Share validated Parquet ranges across this PostgreSQL instance on Linux.",
 							 "Turn off to use the private cache in each backend.",
@@ -96,11 +117,11 @@ lakehouse_instance_cache_guc_init(void)
 							"Preload the module and restart PostgreSQL to configure this limit.",
 							&instance_memory_kb, INSTANCE_MEMORY_KB, 0, INSTANCE_MAX_CACHE_KB,
 							context, GUC_UNIT_KB, NULL, NULL, NULL);
-	DefineCustomIntVariable("lakehouse.instance_cache_disk",
-							"Disk budget for the instance's Parquet range cache.",
-							"Preload the module and restart PostgreSQL to configure this limit.",
-							&instance_disk_kb, INSTANCE_DISK_KB, 0, INSTANCE_MAX_CACHE_KB,
-							context, GUC_UNIT_KB, NULL, NULL, NULL);
+	DefineCustomStringVariable("lakehouse.instance_cache_dirs",
+							   "Disk directories for the instance's Parquet range cache.",
+							   "Empty selects $TMPDIR/lakehouse-cache with an automatic limit; 'none' disables the disk tier; otherwise 'dir[:limit]' entries separated by commas. Reload to apply.",
+							   &instance_cache_dirs, "",
+							   dir_context, 0, check_instance_cache_dirs, NULL, NULL);
 	DefineCustomIntVariable("lakehouse.cross_execution_cache",
 							"Private memory budget for validated Parquet ranges.",
 							"Zero purges private entries and bypasses all validated range retention for this backend.",
@@ -174,6 +195,16 @@ release_cache(uint32 generation, bool owner)
 	ConditionVariableBroadcast(&cache->changed);
 }
 
+/* Rust rate limits them per mount; each line is a path and a reason. */
+static void
+log_warnings(void)
+{
+	char		buf[WARNING_MAX];
+
+	while (pg_datalake_instance_warning(buf, sizeof(buf)) > 0)
+		ereport(LOG, (errmsg_internal("lakehouse instance cache: %s", buf)));
+}
+
 static void
 cache_exit(int code, Datum arg)
 {
@@ -196,6 +227,10 @@ lakehouse_instance_cache_main(Datum arg)
 	WaitEventSet *events;
 	uint32		wait_event;
 
+	/* Zero forces a first maintenance pass: the mount lines of the start. */
+	TimestampTz last = 0;
+
+	pqsignal(SIGHUP, SignalHandlerForConfigReload);
 	pqsignal(SIGTERM, SignalHandlerForShutdownRequest);
 	BackgroundWorkerUnblockSignals();
 	/* Report the owner in pg_stat_activity without tying it to a database. */
@@ -207,7 +242,8 @@ lakehouse_instance_cache_main(Datum arg)
 		return;
 	hex[hex_encode(nonce, sizeof(nonce), hex)] = '\0';
 	snprintf(path, sizeof(path), PG_STAT_TMP_DIR "/lh-%s.sock", hex);
-	if (!pg_datalake_instance_start(path, instance_memory_kb, instance_disk_kb))
+	if (!pg_datalake_instance_start(path, instance_memory_kb, instance_cache_dirs,
+									GetSystemIdentifier(), DataDir))
 		return;
 	memcpy(owner_path, path, sizeof(path));
 	fd = pg_datalake_instance_socket();
@@ -234,13 +270,33 @@ lakehouse_instance_cache_main(Datum arg)
 		for (;;)
 		{
 			WaitEvent	event;
+			int			arrived;
+			TimestampTz now = GetCurrentTimestamp();
 
 			ResetLatch(MyLatch);
 			CHECK_FOR_INTERRUPTS();
 			if (ShutdownRequestPending)
 				break;
-			WaitEventSetWait(events, -1, &event, 1, wait_event);
-			if (event.events & WL_SOCKET_READABLE)
+
+			/*
+			 * The postmaster signals background workers on reload: the
+			 * directories may change without a restart.
+			 */
+			if (ConfigReloadPending)
+			{
+				ConfigReloadPending = false;
+				ProcessConfigFile(PGC_SIGHUP);
+				pg_datalake_instance_reconfigure(instance_cache_dirs,
+												 GetSystemIdentifier(), DataDir);
+			}
+			if (TimestampDifferenceExceeds(last, now, MAINTENANCE_MS))
+			{
+				pg_datalake_instance_maintain();
+				last = now;
+			}
+			log_warnings();
+			arrived = WaitEventSetWait(events, MAINTENANCE_MS, &event, 1, wait_event);
+			if (arrived > 0 && (event.events & WL_SOCKET_READABLE))
 				pg_datalake_instance_tick();
 		}
 	}

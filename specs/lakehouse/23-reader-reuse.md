@@ -1367,15 +1367,18 @@ the ordinary per-handle fallback.
 - The automatic host policy is installed on PostgreSQL fork and stock
   FDW. An imported worker plan has no grant to the leader's entries.
   Bound reads and delete files retain their existing contracts.
-- The cold tier stores private, checksummed payloads in a lazily opened
-  anonymous temporary file. No daemon, reopen after restart or cross-user
+- The private policy's cold tier stores checksummed payloads in a lazily
+  opened anonymous temporary file. The instance owner keeps its cold ranges
+  on configured directories instead
+  ([21a](modules/21a-instance-ranges.md#disk-tier-on-mounts--2026-12-15)). No daemon, reopen after restart or cross-user
   path lookup. Only eviction writes it. Per backend retain at most 32,768
   spans with at most 8 MiB per span. Space remains charged until rotation,
   purge or close. Rotation drops the previous file and offsets. A checksum
   failure or I/O error discards the backing file and yields a pinned miss.
   Unsupported filesystems or insufficient space skip admission.
-- The disk directory is the process temporary directory. Use encrypted
-  storage where required. Separate backend budgets can contend for disk.
+- The private spool's directory is the process temporary directory. Use
+  encrypted storage where required. Separate backend budgets can contend
+  for disk.
   See [settings](02-sql-surface.md#automatic-read-policy--2026-12-13).
 - Reproduce [these serial controls](modules/fixtures/automatic-reader-20261213.jsonl)
   with `scripts/perf/parallel_window_probe.py --validated` in a private

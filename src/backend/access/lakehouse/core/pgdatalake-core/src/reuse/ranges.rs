@@ -9,6 +9,10 @@ use crate::storage::{ObjectMetadata, S3Options, StorageError, StorageIo};
 #[path = "instance.rs"]
 #[cfg(feature = "host-integration")]
 pub(crate) mod instance;
+/// Mounted cold ranges for the instance owner (module 21a, 2026-12-15).
+#[path = "segments.rs"]
+#[cfg(feature = "host-integration")]
+pub(crate) mod segments;
 #[path = "spill.rs"]
 mod spill;
 #[cfg(feature = "host-integration")]
