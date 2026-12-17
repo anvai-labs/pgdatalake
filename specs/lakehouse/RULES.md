@@ -185,17 +185,18 @@ outside the table, stop and redesign — or raise it in a spec revision first.
 - **Adversarial review gate (binding, amended 2026-12-17).**
   Every PR or merge candidate into `lakehouse-dev` gets an **adversarial
   review by a clean-context subagent at xhigh effort** before it can
-  merge. A PR that changes only prose and recorded evidence is reviewed
-  at **high** effort: Markdown files (specs, READMEs, handoffs) and
-  recorded receipts that no test, script, workflow or path filter reads.
-  A file that CI runs or reads as input counts as code, even under
-  `specs/` or a `fixtures/` directory: test and fixture scripts, contract
-  vectors, pins, schemas, run and reader manifests, `doc/src/sgml/**`,
+  merge. A PR is reviewed at **high** effort when every file it changes
+  is Markdown prose or a recorded receipt **and** passes this test: no
+  `datalake-ci` path filter matches its path, and no test, script, kit
+  builder or workflow opens it. Anything else is reviewed at xhigh,
+  including Markdown that code reads (such as `reader-conformance.md`,
+  packed into the conformance kits, and the `fixtures/*.md` tables that
+  tests compare with JSON), files under `src/`, `core/` or
+  `doc/src/sgml/`, contract vectors, pins, schemas, manifests,
   `.github/**` and agent instruction files (`AGENTS.md`, `CLAUDE.md`,
   `GEMINI.md`). When in doubt, the review is xhigh. The reviewer must
-  attempt to falsify the diff's claims against
-  the code, run the affected fixtures/suites empirically, and report a
-  verdict ("CLEAN — merge approved" / "NOT CLEAN — findings") with
+  attempt to falsify the diff's claims against the code, run the
+  affected fixtures/suites empirically, and report a verdict ("CLEAN — merge approved" / "NOT CLEAN — findings") with
   numbered, file:line findings. **Merge only when the verdict is CLEAN
   and CI is green on the head. Otherwise address EVERY identified item —
   code, spec, or doc — rerun the affected verification, and repeat review
@@ -510,12 +511,11 @@ at public prices remain a model under §10.
 ## Superseded
 
 2026-12-17 · §5's review gate required xhigh effort for every PR. A PR
-that changes only prose and recorded evidence (Markdown, and receipts
-that nothing in CI reads) now gets a high-effort review: its claims are
-checked against receipts, links and the tree, which does not need the
-deeper search a code change does. Anything CI runs or reads as input,
-including fixture scripts, contract vectors, pins, SGML, `.github/**`
-and agent instruction files, keeps the xhigh review.
+whose every changed file is Markdown prose or a recorded receipt that no
+`datalake-ci` path filter matches and no test, script, kit builder or
+workflow opens now gets a high-effort review: its claims are checked
+against receipts, links and the tree, which does not need the deeper
+search a code change does. Every other change keeps the xhigh review.
 
 2026-12-17 · §10's scale bullet reported p95 and p99 "where samples support them". With timing samples capped at three per arm, it now reports them for operational observations only.
 
