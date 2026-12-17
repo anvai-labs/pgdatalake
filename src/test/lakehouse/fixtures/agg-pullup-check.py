@@ -581,8 +581,8 @@ def main():
                     "FROM events GROUP BY id, grp",
                     "FROM m_events e JOIN m_item_par x ON x.i_item_sk = e.id GROUP BY e.id, e.grp")
                 check_plan(m_body, expect_subplan=True)
-                # the heap q1 above and these four
-                managed_controls = 5
+                # the heap q1 above, these four and the child-visible read below
+                managed_controls = 6
                 # q35: a joined input of managed tables, alone and beside a
                 # foreign one, rewrites with the foreign tables' rows.
                 for joined in ("FROM m_sales j, m_events d", "FROM m_sales j, events d"):
@@ -596,9 +596,13 @@ def main():
                         USING lakehouse;
                     SELECT lakehouse.attach_table('m_events_par'::regclass, '{ns}.events', 's');
                     CREATE TABLE m_events_par_child () INHERITS (m_events_par) USING heap;
+                    INSERT INTO m_events_par_child VALUES (2, 'B', 30.00, DATE '2001-03-10');
                 """)
-                check_plan(q35.replace("FROM sales j, events d", "FROM sales j, m_events_par d"),
-                           expect_subplan=True)
+                full_q35 = q35.replace("FROM sales j, events d", "FROM sales j, m_events_par d")
+                check_plan(full_q35, expect_subplan=True)
+                # The child's row is visible to the full read, which changes
+                # the rows; ONLY below reads the parent alone.
+                assert sql(name, full_q35) == "", sql(name, full_q35)
                 only_q35 = q35.replace("FROM sales j, events d", "FROM sales j, ONLY m_events_par d")
                 check_plan(only_q35, expect_subplan=False)
                 assert sql(name, only_q35) == baseline
