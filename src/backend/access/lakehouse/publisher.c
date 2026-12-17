@@ -773,12 +773,26 @@ restart:
 			 * One table load: which of the selected segments does main's
 			 * ancestry already carry for THIS ledger (oldest carrier of this
 			 * ledger wins; other ledgers' carriers are not ours)?
+			 *
+			 * A segment id alone does not make a carrier ours (module 03, "A
+			 * ledger rewound under its identity"). An archive restore or a
+			 * promotion that loses the tail of the WAL rewinds the segment
+			 * identity, while the commits published from that tail stay in
+			 * the catalog: the ledger issues their ids again, to other rows.
+			 * Matching by id would flip those rows published without ever
+			 * sending them. So a carrier is ours only when this ledger's rows
+			 * reproduce its input digest over its whole segment list -- the
+			 * digest the emission below computes, over the same triples. A
+			 * carrier that does not is foreign: its segments are emitted, and
+			 * rule 3 is told not to read its ids as an overlap.
 			 */
 			{
 				char	   *found_json;
 				int			n_found;
+				int			n_rows;
 				int64	   *found_seg;
 				int64	   *found_snap;
+				StringInfoData foreign;
 
 				char	   *csv = seg_csv(claimed, n_claimed);
 
@@ -787,18 +801,50 @@ restart:
 																  errbuf,
 																  sizeof(errbuf));
 				else
-					found_json = pstrdup("{}"); /* no identity: nothing
+					found_json = pstrdup("[]"); /* no identity: nothing
 												 * reconciles */
-				pfree(csv);
 				if (found_json == NULL)
 					ereport(ERROR,
 							(errcode(ERRCODE_IO_ERROR),
 							 errmsg("lakehouse: publisher could not reconcile"
 									" against the catalog: %s", errbuf)));
-				ret = SPI_execute(psprintf("SELECT key::bigint, value::bigint"
-										   " FROM jsonb_each_text('%s'::jsonb)",
-										   found_json),
+
+				/*
+				 * Rows (seg, carrier) for each claimed segment and the oldest
+				 * carrier whose digest this ledger's rows reproduce, then
+				 * rows (NULL, carrier) for each carrier they do not. A
+				 * carrier without a digest predates none of this protocol's
+				 * stamps; it is read by id as before.
+				 */
+				ret = SPI_execute(psprintf("WITH c AS ("
+										   "SELECT t.ord, (t.e->>'snapshot')::bigint AS snap,"
+										   " t.e->>'digest' AS digest, t.e->'segments' AS segs"
+										   " FROM jsonb_array_elements(%s::jsonb)"
+										   " WITH ORDINALITY AS t(e, ord)),"
+										   " v AS ("
+										   "SELECT c.ord, c.snap, c.segs,"
+										   " c.digest IS NULL OR (l.n = jsonb_array_length(c.segs)"
+										   " AND l.d IS NOT DISTINCT FROM c.digest) AS ours"
+										   " FROM c CROSS JOIN LATERAL ("
+										   "SELECT count(*) AS n, encode(sha256(string_agg("
+										   "int8send(d.seg_id) || int8send(octet_length(d.payload)::bigint)"
+										   " || sha256(d.payload), ''::bytea ORDER BY d.seg_id)), 'hex') AS d"
+										   " FROM lakehouse.lakehouse_delta_segments d"
+										   " WHERE d.relid = %u AND d.seg_id IN"
+										   " (SELECT x::bigint FROM jsonb_array_elements_text(c.segs) x)) l)"
+										   " SELECT seg, snap FROM ("
+										   "SELECT DISTINCT ON (x.seg) x.seg, v.snap"
+										   " FROM v CROSS JOIN LATERAL"
+										   " (SELECT s::bigint AS seg FROM jsonb_array_elements_text(v.segs) s) x"
+										   " WHERE v.ours AND x.seg = ANY('{%s}'::bigint[])"
+										   " ORDER BY x.seg, v.ord) mapped"
+										   " UNION ALL"
+										   " SELECT NULL::bigint, snap FROM (SELECT v.snap FROM v"
+										   " WHERE NOT v.ours ORDER BY v.ord) unmatched",
+										   quote_literal_cstr(found_json),
+										   (unsigned) relid, csv),
 								  true, 0);
+				pfree(csv);
 				if (marked)
 					pg_datalake_write_commit_result_free(found_json);
 				else
@@ -808,22 +854,50 @@ restart:
 							(errcode(ERRCODE_IO_ERROR),
 							 errmsg("lakehouse: publisher could not read the"
 									" reconciliation result")));
-				n_found = (int) SPI_processed;
-				found_seg = (int64 *) palloc(sizeof(int64) * (n_found > 0 ? n_found : 1));
-				found_snap = (int64 *) palloc(sizeof(int64) * (n_found > 0 ? n_found : 1));
-				for (int i = 0; i < n_found; i++)
+				n_rows = (int) SPI_processed;
+				n_found = 0;
+				found_seg = (int64 *) palloc(sizeof(int64) * (n_rows > 0 ? n_rows : 1));
+				found_snap = (int64 *) palloc(sizeof(int64) * (n_rows > 0 ? n_rows : 1));
+				initStringInfo(&foreign);
+				for (int i = 0; i < n_rows; i++)
 				{
+					bool		seg_null;
 					bool		isnull;
+					int64		seg;
+					int64		snap;
 
-					found_seg[i] = DatumGetInt64(SPI_getbinval(
-															   SPI_tuptable->vals[i],
-															   SPI_tuptable->tupdesc, 1,
-															   &isnull));
-					found_snap[i] = DatumGetInt64(SPI_getbinval(
-																SPI_tuptable->vals[i],
-																SPI_tuptable->tupdesc, 2,
-																&isnull));
+					seg = DatumGetInt64(SPI_getbinval(SPI_tuptable->vals[i],
+													  SPI_tuptable->tupdesc, 1,
+													  &seg_null));
+					snap = DatumGetInt64(SPI_getbinval(SPI_tuptable->vals[i],
+													   SPI_tuptable->tupdesc, 2,
+													   &isnull));
+					if (seg_null)
+					{
+						ereport(WARNING,
+								(errcode(ERRCODE_DATA_CORRUPTED),
+								 errmsg("lakehouse: snapshot %lld of this database's"
+										" ledger lists segment ids of \"%s\" that now"
+										" hold other rows",
+										(long long) snap,
+										RelationGetRelationName(rel)),
+								 errdetail("The ledger's history was rewound after that"
+										   " snapshot was published (an archive restore,"
+										   " or a promotion that lost the tail of the WAL),"
+										   " and its segment ids were issued again. Its"
+										   " rows stay in the remote table; the rows that"
+										   " reuse its ids are published as new rows.")));
+						appendStringInfo(&foreign, "%s%lld",
+										 foreign.len ? "," : "", (long long) snap);
+						continue;
+					}
+					found_seg[n_found] = seg;
+					found_snap[n_found] = snap;
+					n_found++;
 				}
+				if (marked)
+					pg_datalake_write_set_foreign_carriers(entry->ws, foreign.data);
+				pfree(foreign.data);
 				/* one flip per carrying snapshot, grouped; each segment once */
 				for (int g = 0; g < n_found; g++)
 				{

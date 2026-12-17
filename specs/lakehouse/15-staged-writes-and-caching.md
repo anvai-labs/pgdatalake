@@ -561,8 +561,10 @@ the source's carriers and never re-emits them) and wrong for a fork that
 will publish to the same remote table while the source lives: the fork's
 copy of the source's unpublished rows reconciles against the source's
 carriers (same content, correctly not re-emitted), but rows staged in both
-afterwards collide under one identity and the second publisher's are
-silently dropped. Rotate the fork's identity before it publishes:
+afterwards collide under one identity. Since 2026-12-17 a colliding segment
+whose rows differ meets a foreign carrier and is published (the paragraph
+below); one whose rows match the other publisher's byte for byte, under the
+same ids, is still reconciled against it and silently dropped. Rotate the fork's identity before it publishes:
 `SELECT lakehouse.ledger_identity_rotate()` (scenario D's last step pins
 that a rotated identity publishes as a new ledger). Object PUTs may still repeat —
 the orphan-objects crash row below stands — they are unreferenced and never
@@ -570,6 +572,18 @@ committed. Bound: reconciliation sees the snapshots still in the table
 metadata; the fork expires no snapshots today, and any future expiry (fork
 or catalog side) must run after reconciliation of that table's open
 publishes.
+
+A segment id alone does not make a carrier ours (2026-12-17). A ledger
+whose history was rewound under its identity (an archive restore, a
+promotion that lost the tail of the WAL, a crash under asynchronous
+commit) issues the lost stretch's segment ids again, to other rows, while
+the lost stretch's carriers stay in the catalog. Rule 1 therefore maps a
+segment only to a carrier whose whole segment list this ledger's rows
+reproduce under the carrier's input digest; a carrier they do not is
+foreign, its segments are emitted, and rule 3 skips it
+([module 03, "A ledger rewound under its identity"](modules/03-managed-visibility.md#a-ledger-rewound-under-its-identity-2026-12-17);
+scenario K). Until 2026-12-17 rule 1 matched by ledger and segment id
+alone, and such a segment was flipped published without being sent.
 
 After a successful commitTable, the publisher records
 `(segment → published snapshot-id)` IN THE SEGMENT'S DELTA ROW

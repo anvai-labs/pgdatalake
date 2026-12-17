@@ -436,20 +436,20 @@ impl CatalogClient {
         }
     }
 
-    /// Spec 15 §4.3.1 rule 1: the requested segments already carried by
-    /// snapshots in `main`'s ancestry that were published from `ledger_id`
-    /// (oldest carrier of that ledger wins), from one table load. Empty when
-    /// none were: carriers of other ledgers are never ours.
-    pub fn published_segments(
+    /// Spec 15 §4.3.1 rule 1: the carriers of `ledger_id` in `main`'s
+    /// ancestry that list any requested segment, oldest first, with their
+    /// digests and full segment lists, from one table load. The caller
+    /// decides by content which of them are ours.
+    pub fn ledger_carriers(
         &self,
         st: &TableWriteState,
         namespace: &[&str],
         table: &str,
         seg_ids: &[i64],
         ledger_id: &str,
-    ) -> Result<std::collections::BTreeMap<i64, i64>, crate::storage::StorageError> {
+    ) -> Result<Vec<crate::catalog::publication::LedgerCarrier>, crate::storage::StorageError> {
         let md = self.resolve_metadata(st, namespace, table)?;
-        Ok(crate::catalog::publication::published_segments(
+        Ok(crate::catalog::publication::ledger_carriers(
             &md, seg_ids, ledger_id,
         ))
     }

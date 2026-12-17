@@ -42,7 +42,11 @@ table after each recovery:
                           the server log naming the fix; the update to 1.32
                           brings the marker. J. a table carrying a snapshot
                           stamped by the bound transport -> the legacy
-                          publish is refused (0A000) before emitting.
+                          publish is refused (0A000) before emitting. K. a
+                          ledger rewound under its identity (archive restore,
+                          a promotion losing the WAL tail): segment ids
+                          issued again to other rows publish as new rows,
+                          never reconciled to the lost stretch's carrier.
 
 Environment: PGHOST/PGPORT/PGUSER/PGDATABASE/PSQL for a postgres with the
 lakehouse extension (created here); the docker fixture stack (Lakekeeper on
@@ -724,6 +728,82 @@ COMMIT;""")
         rows = psql(f"SELECT string_agg(id::text, ',' ORDER BY id) FROM {ns}_t;").stdout.strip()
         assert rows == "1,2", rows
         results.append("J: a certified publication target -> the legacy publish is refused (0A000) before emitting, ledger untouched")
+    finally:
+        drop_local(ns)
+        drop_remote_table(prefix, ns)
+
+    # ------------------------------------------------------------ K
+    # module 03, "A ledger rewound under its identity": an archive restore,
+    # a promotion that loses the tail of the WAL, or a crash under
+    # asynchronous commit rewinds the segment identity, while what the lost
+    # stretch published stays in the catalog. The ledger then issues those
+    # segment ids again, to other rows. Simulated here exactly as recovery
+    # leaves it: the lost stretch's ledger rows and base pointer are gone and
+    # the identity sequence is back where it stood before them. A carrier is
+    # ours only when this ledger's rows reproduce its digest over its whole
+    # list: K1 a reissued id whose carrier lists more segments than the ledger
+    # holds, K2 a carrier whose whole list is present again with other
+    # content. Each publishes the new rows under a new carrier (rule 3 does
+    # not read the stale carrier as an overlap); matching by id alone flipped
+    # them published without ever sending them.
+    ns = "lpmk_" + uuid.uuid4().hex[:10]
+    table = f"{ns}.events"
+    create_remote_table(prefix, ns)
+    try:
+        setup(ns, CATALOG[1], table)
+        seq = psql("SELECT pg_get_serial_sequence('lakehouse.lakehouse_delta_segments', 'seg_id');").stdout.strip()
+        horizon = psql(f"SELECT last_value || ',' || is_called FROM {seq};").stdout.strip().split(",")
+        base_before = psql(f"SELECT coalesce(base_snapshot_id::text, 'NULL') FROM lakehouse.managed_tables "
+                           f"WHERE relid = '{ns}_t'::regclass;").stdout.strip()
+        stage(ns, [(1, "one")])
+        stage(ns, [(2, "two")])
+        lost = [l.split(":")[0] for l in ledger(ns)]
+        assert len(lost) == 2, lost
+        published, snap_lost, outcome = publish_table_receipt(f"{ns}_t")
+        assert (published, outcome) == ("2", "published"), (published, snap_lost, outcome)
+        carrier = remote_table(prefix, ns, "events")["metadata"]["snapshots"][0]
+        assert carrier["summary"]["pgdatalake.segment-ids"] == ",".join(lost), carrier["summary"]
+
+        # recovery to a point before the stretch that published snap_lost
+        psql(f"DELETE FROM lakehouse.lakehouse_delta_segments WHERE relid = '{ns}_t'::regclass;"
+             f"UPDATE lakehouse.managed_tables SET base_snapshot_id = {base_before} "
+             f"WHERE relid = '{ns}_t'::regclass;"
+             f"SELECT setval('{seq}', {horizon[0]}, {horizon[1]});")
+
+        def publish_with_warning():
+            run = psql(f"SELECT lakehouse.publish_table('{ns}_t'::regclass);")
+            receipt = run.stdout.strip()
+            assert receipt.startswith("(") and receipt.endswith(")"), receipt
+            return receipt[1:-1].split(","), run.stderr
+
+        # K1: the first reissued id; the stale carrier lists two segments
+        stage(ns, [(3, "three")])
+        led = ledger(ns)
+        assert [l.split(":")[0] for l in led] == lost[:1], (led, lost)
+        (published, snap_k1, outcome), err = publish_with_warning()
+        assert (published, outcome) == ("1", "published"), (published, snap_k1, outcome, err)
+        assert snap_k1 != snap_lost, "the reissued segment must be sent, not reconciled to the lost stretch's carrier"
+        assert f"snapshot {snap_lost} of this database's ledger lists segment ids" in err, err
+        md = remote_table(prefix, ns, "events")["metadata"]
+        new = [s for s in md["snapshots"] if str(s["snapshot-id"]) == snap_k1]
+        assert len(new) == 1 and new[0]["summary"]["pgdatalake.segment-ids"] == lost[0], new
+        assert ledger(ns) == [f"{lost[0]}:true:{snap_k1}"], ledger(ns)
+
+        # K2: the stale carrier's whole list is present again, other content
+        stage(ns, [(4, "four")])
+        assert [l.split(":")[0] for l in ledger(ns)] == lost, ledger(ns)
+        (published, snap_k2, outcome), err = publish_with_warning()
+        assert (published, outcome) == ("1", "published"), (published, snap_k2, outcome, err)
+        assert snap_k2 not in (snap_lost, snap_k1), (snap_lost, snap_k1, snap_k2)
+        assert f"snapshot {snap_lost} of this database's ledger lists segment ids" in err, err
+        assert ledger(ns) == [f"{lost[0]}:true:{snap_k1}", f"{lost[1]}:true:{snap_k2}"], ledger(ns)
+        assert len(remote_table(prefix, ns, "events")["metadata"]["snapshots"]) == 3
+
+        # the lost stretch's published rows stay; every new row is there once
+        rows = psql(f"SELECT string_agg(id::text, ',' ORDER BY id) FROM {ns}_t;").stdout.strip()
+        assert rows == "1,2,3,4", rows
+        results.append("K: a ledger rewound under its identity -> reissued segment ids publish as new rows; "
+                       "the lost stretch's carrier is foreign by content (count, then digest)")
     finally:
         drop_local(ns)
         drop_remote_table(prefix, ns)

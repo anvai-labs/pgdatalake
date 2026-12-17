@@ -317,6 +317,13 @@ pub struct LegacyMarker {
     /// identity across restarts, `pg_upgrade` and dump/restore (a
     /// configuration sequence is dumped as `setval`).
     pub ledger_id: String,
+    /// Carriers of this ledger that rule 1 found NOT ours by content
+    /// (module 03, "A ledger rewound under its identity"): snapshots
+    /// published from a stretch of the ledger's history that recovery lost,
+    /// whose segment ids the ledger has since issued again to other rows.
+    /// Rule 3 does not read their ids as an overlap: the rows they list are
+    /// not the rows this marker carries.
+    pub foreign_carriers: Vec<i64>,
 }
 
 impl LegacyMarker {
@@ -336,6 +343,7 @@ impl LegacyMarker {
             input_digest,
             segment_ids,
             ledger_id,
+            foreign_carriers: Vec::new(),
         }
     }
 
@@ -423,6 +431,9 @@ pub(crate) fn check_marker_on_base(
     for snapshot in main_ancestry(md) {
         if !carrier_of(snapshot, &marker.ledger_id) {
             continue; /* another ledger's carrier: never ours */
+        }
+        if marker.foreign_carriers.contains(&snapshot.snapshot_id) {
+            continue; /* a lost stretch of this ledger: other rows, same ids */
         }
         if snapshot.summary.get(OPERATION_ID_KEY) == Some(&op) {
             return if snapshot.summary.get(INPUT_DIGEST_KEY) == Some(&digest) {
@@ -531,19 +542,34 @@ pub(crate) fn certified_transport_carrier(md: &crate::catalog::metadata::TableMe
     })
 }
 
-/// Spec 15 §4.3.1 rule 1: every requested segment already carried by a
-/// snapshot in `main`'s ancestry, mapped to the OLDEST carrier (the first
-/// publisher of that segment).
+/// A carrier of this ledger in `main`'s ancestry, as rule 1 reads it.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+pub struct LedgerCarrier {
+    pub snapshot: i64,
+    /// `pgdatalake.input-sha256`: SHA-256 over the `(seg_id, payload length,
+    /// sha256(payload))` triples of every segment the carrier lists.
+    pub digest: Option<String>,
+    /// `pgdatalake.segment-ids`: the carrier's full segment list.
+    pub segments: Vec<i64>,
+}
+
+/// Spec 15 §4.3.1 rule 1: the carriers of `ledger_id` in `main`'s ancestry
+/// that list any of `seg_ids`, OLDEST first, each with its input digest and
+/// its full segment list. A segment id alone does not make a carrier ours:
+/// a ledger whose history was rewound (an archive restore or a promotion
+/// that lost the tail of the WAL) issues again ids that a carrier of the
+/// lost stretch already lists, for other rows. The caller recomputes the
+/// digest over the carrier's list from its own rows and reconciles a
+/// segment only against a carrier whose content it reproduces (module 03,
+/// "A ledger rewound under its identity"). Carriers of other ledgers are
+/// never returned: segment ids are ledger-local.
 #[must_use]
-pub fn published_segments(
+pub fn ledger_carriers(
     md: &crate::catalog::metadata::TableMetadata,
     seg_ids: &[i64],
     ledger_id: &str,
-) -> std::collections::BTreeMap<i64, i64> {
-    // oldest carrier first, so `or_insert` keeps the FIRST publisher of a
-    // segment (main_ancestry is head-first; reverse it). Only carriers of
-    // THIS ledger count: segment ids are ledger-local.
-    let mut found = std::collections::BTreeMap::new();
+) -> Vec<LedgerCarrier> {
+    let mut found = Vec::new();
     for snapshot in main_ancestry(md).into_iter().rev() {
         if !carrier_of(snapshot, ledger_id) {
             continue;
@@ -551,10 +577,13 @@ pub fn published_segments(
         let Some(ids) = snapshot.summary.get(SEGMENT_IDS_KEY) else {
             continue;
         };
-        for id in LegacyMarker::parse_segment_ids(ids) {
-            if seg_ids.contains(&id) {
-                found.entry(id).or_insert(snapshot.snapshot_id);
-            }
+        let segments = LegacyMarker::parse_segment_ids(ids);
+        if segments.iter().any(|id| seg_ids.contains(id)) {
+            found.push(LedgerCarrier {
+                snapshot: snapshot.snapshot_id,
+                digest: snapshot.summary.get(INPUT_DIGEST_KEY).cloned(),
+                segments,
+            });
         }
     }
     found
@@ -599,7 +628,8 @@ pub(crate) fn verify_marker(
 #[cfg(test)]
 mod legacy_marker_tests {
     use super::{
-        carriers_ahead, main_head, newest_snapshot, published_segments, verify_marker, LegacyMarker,
+        carriers_ahead, check_marker_on_base, ledger_carriers, main_head, newest_snapshot,
+        verify_marker, LegacyMarker,
     };
     use crate::catalog::metadata::TableMetadata;
 
@@ -631,26 +661,69 @@ mod legacy_marker_tests {
         .unwrap()
     }
 
-    /// Spec 15 §4.3.1 rule 1: per segment, the OLDEST carrier of THIS ledger
-    /// wins; unknown ids are absent, and another ledger's carrier (X, the
-    /// head) is never ours even when it lists our ids.
+    /// Spec 15 §4.3.1 rule 1: the carriers of THIS ledger that list any
+    /// requested id, oldest first, each with its full list and digest;
+    /// another ledger's carrier (X, the head) is never returned even when it
+    /// lists our ids, and a request no carrier lists returns none.
     #[test]
-    fn published_segments_map_each_segment_to_its_oldest_carrier() {
-        let found = published_segments(&metadata(), &[1, 2, 3, 4, 5, 6], "L");
-        assert_eq!(found.get(&1), Some(&42));
-        assert_eq!(found.get(&2), Some(&42));
-        assert_eq!(found.get(&3), Some(&43));
-        assert!(!found.contains_key(&4));
-        // ledger X's head carrier lists 1, 5, 6 — invisible to ledger L
-        assert!(!found.contains_key(&5));
-        assert!(!found.contains_key(&6));
-        assert_eq!(found.get(&1), Some(&42));
-        // and ledger X sees only its own carrier
-        let theirs = published_segments(&metadata(), &[1, 2, 5, 6], "X");
+    fn ledger_carriers_list_this_ledgers_carriers_oldest_first() {
+        let mut md = metadata();
+        md.snapshots[0]
+            .summary
+            .insert(super::INPUT_DIGEST_KEY.into(), "d42".into());
+        let found = ledger_carriers(&md, &[1, 2, 3, 4, 5, 6], "L");
+        let found: Vec<(i64, Option<&str>, &[i64])> = found
+            .iter()
+            .map(|c| (c.snapshot, c.digest.as_deref(), c.segments.as_slice()))
+            .collect();
         assert_eq!(
-            theirs,
-            std::collections::BTreeMap::from([(1, 44), (5, 44), (6, 44)])
+            found,
+            vec![(42, Some("d42"), &[1, 2][..]), (43, None, &[2, 3][..])]
         );
+        // only 43 lists 3; neither lists 4
+        let three = ledger_carriers(&md, &[3, 4], "L");
+        assert_eq!(three.len(), 1);
+        assert_eq!(three[0].snapshot, 43);
+        assert_eq!(
+            ledger_carriers(&md, &[4], "L"),
+            Vec::<super::LedgerCarrier>::new()
+        );
+        // ledger X sees only its own carrier, with its whole list
+        let theirs = ledger_carriers(&md, &[1, 2, 5, 6], "X");
+        assert_eq!(theirs.len(), 1);
+        assert_eq!(
+            (theirs[0].snapshot, theirs[0].segments.clone()),
+            (44, vec![1, 5, 6])
+        );
+        // the FFI hands the list to C as JSON in exactly this shape
+        assert_eq!(
+            serde_json::to_string(&ledger_carriers(&md, &[3], "L")).unwrap(),
+            r#"[{"snapshot":43,"digest":null,"segments":[2,3]}]"#
+        );
+    }
+
+    /// Module 03, "A ledger rewound under its identity": a carrier of this
+    /// ledger listing one of the marker's ids is an overlap (a concurrent
+    /// publisher of the same rows), unless rule 1 found it not ours by
+    /// content -- a carrier of a lost stretch of history whose ids the
+    /// ledger issued again to other rows. Rule 3 skips exactly those.
+    #[test]
+    fn rule_three_skips_carriers_found_foreign_by_content() {
+        let md = metadata();
+        let mut marker = LegacyMarker::from_digest([9; 32], vec![3], "L".into());
+        assert!(matches!(
+            check_marker_on_base(&md, &marker),
+            Err(crate::catalog::rest::RestError::SegmentOverlap(43))
+        ));
+        marker.foreign_carriers = vec![43];
+        assert!(check_marker_on_base(&md, &marker).is_ok());
+        // skipping 43 does not hide 42, which also lists one of our ids
+        let mut both = LegacyMarker::from_digest([9; 32], vec![1, 3], "L".into());
+        both.foreign_carriers = vec![43];
+        assert!(matches!(
+            check_marker_on_base(&md, &both),
+            Err(crate::catalog::rest::RestError::SegmentOverlap(42))
+        ));
     }
 
     /// Module 03, "adopt the published base": the head is `main`'s, else
@@ -763,7 +836,10 @@ mod legacy_marker_tests {
             crate::catalog::publication::hex_digest(missing.input_digest),
         );
         assert!(verify_marker(&md3, &missing).is_err());
-        assert!(published_segments(&md3, &[5, 6], "L").is_empty());
+        assert_eq!(
+            ledger_carriers(&md3, &[5, 6], "L"),
+            Vec::<super::LedgerCarrier>::new()
+        );
     }
 
     /// Spec 15 §4.3.2: only a snapshot stamped by the BOUND transport (both

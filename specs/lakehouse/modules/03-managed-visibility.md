@@ -413,16 +413,20 @@ pins what follows (CI):
   exist there: run `ALTER EXTENSION lakehouse UPDATE` before restoring.
   The server and its options come back with the dump; the mapping's
   credentials too, verbatim, so the dump text is as sensitive as they are.
-- **The dump's rows are lost, or duplicated.** The dump carries the
+- **The dump's rows are duplicated.** The dump carries the
   published base beside the unpublished delta in one COPY block, which the
   restore refuses. Loading that block only after re-attaching (a second
-  restore section, or by hand) stages all of it: published under the
-  carried identity it is reconciled away (the next point) and LOST;
-  published under a rotated identity it is the restored database's own
-  snapshot, and the base rows the block carried stand DUPLICATED beside
-  the published ones (pinned: `1,1,2,2,3`). **Publish every staged managed
-  table before a logical dump** (`lakehouse.publish_table`): with nothing
-  unpublished there is nothing to lose or duplicate.
+  restore section, or by hand) stages all of it, and published it is the
+  restored database's own snapshot under either identity: the base rows
+  the block carried stand DUPLICATED beside the published ones (pinned:
+  `1,1,2,2,3` under the carried identity, then `1,1,1,2,2,2,3,3` once the
+  same load is published again under a rotated one). Under the carried
+  identity the source's carrier lists the restored segment's id for other
+  rows, so it is foreign by content (the next point). **Publish every
+  staged managed table before a logical dump** (`lakehouse.publish_table`):
+  with nothing unpublished there is nothing to duplicate. (Until
+  2026-12-17 the load was reconciled away under the carried identity and
+  LOST; see Superseded.)
 - **A re-attached staged table read nothing until it published — and a
   publish with nothing staged is a no-op.** A staged table reads the
   published base its pointer names — `managed_tables.base_snapshot_id`
@@ -466,18 +470,23 @@ pins what follows (CI):
   table without a snapshot (`0A000`) and the carried identity's carriers
   ahead (`55000`, its hint naming the rotation) — by the dump/restore
   fixture, by SQLSTATE.
-- **The ledger identity travels, and that loses the restored database's
-  first publish.** The dump carries the source's ledger identity (the
-  configuration sequence of spec 15 §4.3.1), and the restored database's
-  segment ids start at 1 again — so under the carried identity its first
-  `publish_table` finds its segment already carried by an earlier snapshot
-  of that identity (rule 1 reconciles by ledger id and segment ids), flips
-  it to that snapshot and emits nothing: the rows are gone (pinned: the
-  receipt names the earlier snapshot, the catalog keeps it, the table reads
-  its published rows). Spec 15 §4.3.1 names the fork case; a logical
-  restore widens it — the ledger that would hold this database's own
-  earlier attempts does not travel either, so **rotate the identity after
-  every logical restore, the source alive or not**:
+- **The ledger identity travels, and the restored database's segment ids
+  meet its earlier carriers.** The dump carries the source's ledger
+  identity (the configuration sequence of spec 15 §4.3.1), and the
+  restored database's segment ids start at 1 again — so under the carried
+  identity its first `publish_table` finds its segment id listed by an
+  earlier snapshot of that identity. Rule 1 reconciles a segment only
+  against a carrier whose whole segment list this ledger's rows reproduce
+  under its input digest ([A ledger rewound under its
+  identity](#a-ledger-rewound-under-its-identity-2026-12-17)); the
+  restored rows do not, so the carrier is foreign, a WARNING names it, and
+  the rows publish as the restored database's own snapshot (pinned: the
+  receipt names a new snapshot, the WARNING names the source's). Spec 15
+  §4.3.1 names the fork case; a logical restore widens it — the ledger
+  that would hold this database's own earlier attempts does not travel
+  either, and rows staged byte-for-byte as an earlier carrier listed them,
+  under the same ids, would still reconcile against it — so **rotate the
+  identity after every logical restore, the source alive or not**:
   `SELECT lakehouse.ledger_identity_rotate();`. Rotated, the next publish
   is the restored database's own (pinned). `adopt_base` names the condition
   (pinned): it is refused while the table's history carries a snapshot of
@@ -502,7 +511,7 @@ manual rotation (`lakehouse.ledger_identity_rotate()`, then
 1.38 the last step did not exist and the table read nothing until a write
 of its own was published. Do not load the dump's
 COPY block by hand to "restore the rows" — that is the third bullet's
-loss or duplication.
+duplication.
 
 **Open — for the owner.** Of the three options taken on 2026-12-09, two
 have landed — the published base adopted (extension 1.38, above) and the
@@ -512,7 +521,68 @@ keyed by an OID survives a restore). One remains, a documented step until
 a helper is asked for:
 
 1. *Publish before dumping* — with nothing unpublished there is nothing to
-   lose or duplicate (the third bullet) — or a `publish_all` helper.
+   duplicate (the third bullet) — or a `publish_all` helper.
+
+### A ledger rewound under its identity (2026-12-17)
+
+A database can lose a stretch of its own history while what that stretch
+published stays in the catalog: an archive restore to an earlier point, a
+promoted standby that had not received the primary's last WAL, or a crash
+restart under `synchronous_commit = off`. The legacy publisher sends before
+its own transaction commits, so a carrier can list segments whose ledger
+rows recovery never sees. The ledger identity survives all three (it is a
+configuration sequence, replayed like any other), and the segment identity
+(`seg_id`, `GENERATED ALWAYS AS IDENTITY`) is rewound with the rest. The
+ledger then issues the lost stretch's segment ids again, to other rows.
+Spec 15 §4.3.1 rule 1 used to reconcile by ledger and segment id alone: a
+new segment whose id a lost carrier lists was flipped published against
+that carrier and its rows were never sent.
+
+A carrier is this ledger's for a segment only when this ledger's rows
+reproduce the carrier's `pgdatalake.input-sha256` over the carrier's
+**whole** `pgdatalake.segment-ids` list: every listed segment present
+(published or not), and the SHA-256 over their `(seg_id, payload length,
+sha256(payload))` triples equal to the stamped digest. That is the digest
+the emission computes, over the same rows, so a genuine carrier always
+matches: payloads are immutable, a carrier's segments are flipped together,
+and none is deleted alone. A staged `TRUNCATE` removes every unpublished
+segment of the table at once, and the other deletions
+(`lakehouse.ledger_drop_legacy_segments`, a dropped table) remove all of a
+table's legacy segments. Rule 1 maps
+each claimed segment to the oldest carrier that matches. A carrier that
+does not match is foreign: the publisher raises a WARNING naming it, emits
+the segments, and arms the marker with the foreign carriers, so rule 3
+does not read their ids as an overlap. A carrier that lands after the rule
+1 pass is not on that list: rule 3 still restarts at rule 1, which
+classifies it. The rows the lost stretch published stay in the remote
+table: they were committed there, and a staged table's published base
+reaches them once the next publish builds on the head.
+
+Bounds:
+
+- A reissued segment whose rows are byte-for-byte the rows of the lost
+  segment it replaces, and whose carrier's other segments also reappear
+  byte-for-byte, matches. The catalog then holds exactly those rows once,
+  which is what the ledger asks for.
+- The check is the legacy path's. A bound-transport attempt (04b) whose
+  claim was lost with the tail is not covered: its carriers name no ledger
+  and no segments, and a new claim sends the segments again.
+- Recovery does not move the segment identity past the lost stretch's ids.
+  Reissued ids keep meeting the lost carriers until the identity passes
+  them; each such publish pays one digest over that carrier's rows and
+  logs the WARNING.
+- A logical dump and restore without a rotation (above) is the same
+  ledger with no rows at all: every lost carrier is then foreign by
+  count, and the restored database's segments publish as new rows rather
+  than being dropped. Rotating the identity after a restore is still
+  right for a fork that publishes beside its source.
+
+Acceptance: `fixtures/legacy-publish-marker-check.py` scenario K rewinds a
+ledger exactly as recovery leaves it (the lost stretch's ledger rows and
+base pointer gone, the identity sequence back at its earlier value) and
+publishes a reissued id first under a carrier that lists more segments
+than the ledger holds, then under one whose whole list is present again
+with other rows. Both publish as new snapshots and every row reads once.
 
 ### Rescanning staged rows
 
@@ -1079,6 +1149,15 @@ predicate hint. Projection of an admitted cut can still be valid on its own.
 [Loopback SQL checks](../../../src/test/lakehouse/fixtures/managed-projection-check.py)
 
 ## Superseded
+
+2026-12-17. "Logical dump and restore" said that a restored database's
+first publish under the carried ledger identity is reconciled against the
+source's carrier, flipped there and LOST, because spec 15 §4.3.1 rule 1
+reconciled by ledger and segment id alone. Rule 1 now also requires the
+carrier's input digest to match this ledger's rows over the carrier's
+whole segment list ("A ledger rewound under its identity"), so those rows
+publish as the restored database's own snapshot: duplicated beside the
+published rows, as after a rotation, never lost. The rotation rule stands.
 
 2026-12-17. The ABI call that plans a certified cut was named
 `pg_datalake_managed_read_plan_exact`. That wrapper and its `_filtered`

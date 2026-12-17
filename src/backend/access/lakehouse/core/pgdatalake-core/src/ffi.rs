@@ -2434,6 +2434,10 @@ pub struct WriteSession {
     /// lookup, inherited by every marker armed after it, and kept after a
     /// marker is cleared.
     ledger_id: Option<String>,
+    /// The carriers of that ledger the last rule-1 pass found not ours by
+    /// content (module 03, "A ledger rewound under its identity"); every
+    /// marker armed after it carries them into rule 3.
+    foreign_carriers: Vec<i64>,
 }
 
 /// Check that the row's source scan and the write session resolved the same COW base.
@@ -2632,6 +2636,7 @@ pub unsafe extern "C" fn pg_datalake_write_new(
         last_commit_failure: PgDatalakeCommitFailure::Other,
         marker: None,
         ledger_id: None,
+        foreign_carriers: Vec::new(),
     });
     Box::into_raw(ws)
 }
@@ -3244,12 +3249,34 @@ pub unsafe extern "C" fn pg_datalake_write_set_marker(
     let Some(ledger_id) = ws.ledger_id.clone() else {
         return fail("write set marker: no ledger id armed");
     };
-    ws.marker = Some(crate::catalog::publication::LegacyMarker::from_digest(
-        input_digest,
-        ids,
-        ledger_id,
-    ));
+    let mut marker =
+        crate::catalog::publication::LegacyMarker::from_digest(input_digest, ids, ledger_id);
+    marker.foreign_carriers.clone_from(&ws.foreign_carriers);
+    ws.marker = Some(marker);
     true
+}
+
+/// Module 03, "A ledger rewound under its identity": name the carriers of
+/// this session's ledger that the C publisher's rule-1 pass found not ours
+/// by content (`snapshot_ids_csv`, comma-separated; empty for none). Every
+/// marker armed after this call skips them in rule 3. Replaces the previous
+/// list.
+///
+/// # Safety
+/// `ws` must be a live handle or NULL; `snapshot_ids_csv` a valid
+/// NUL-terminated C string or NULL.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pg_datalake_write_set_foreign_carriers(
+    ws: *mut WriteSession,
+    snapshot_ids_csv: *const c_char,
+) {
+    if let Some(ws) = unsafe { ws.as_mut() } {
+        ws.foreign_carriers = unsafe { read_c_str(snapshot_ids_csv) }
+            .unwrap_or_default()
+            .split(',')
+            .filter_map(|part| part.trim().parse::<i64>().ok())
+            .collect();
+    }
 }
 
 /// Drop the session's operation marker (the publisher does so after its
@@ -3264,10 +3291,13 @@ pub unsafe extern "C" fn pg_datalake_write_clear_marker(ws: *mut WriteSession) {
     }
 }
 
-/// Spec 15 §4.3.1 rule 1: which of `segment_ids_csv` were already committed
-/// by a snapshot in `main`'s ancestry. Returns a JSON object
-/// `{"<seg_id>": <snapshot_id>, ...}` (caller frees with
-/// `pg_datalake_write_commit_result_free`), NULL on error.
+/// Spec 15 §4.3.1 rule 1: the carriers of this session's ledger in
+/// `main`'s ancestry that list any of `segment_ids_csv`, oldest first.
+/// Returns a JSON array `[{"snapshot": <id>, "digest": "<hex>" | null,
+/// "segments": [<seg_id>, ...]}, ...]` (caller frees with
+/// `pg_datalake_write_commit_result_free`), NULL on error. The caller
+/// reconciles a segment only against a carrier whose digest its own rows
+/// reproduce (module 03, "A ledger rewound under its identity").
 ///
 /// # Safety
 /// `ws` must be a live handle; `segment_ids_csv` a valid C string.
@@ -3288,7 +3318,7 @@ pub unsafe extern "C" fn pg_datalake_write_find_published(
         .split(',')
         .filter_map(|part| part.trim().parse::<i64>().ok())
         .collect();
-    let empty = || match std::ffi::CString::new("{}") {
+    let empty = || match std::ffi::CString::new("[]") {
         Ok(c) => c.into_raw(),
         Err(_) => std::ptr::null_mut(),
     };
@@ -3302,11 +3332,10 @@ pub unsafe extern "C" fn pg_datalake_write_find_published(
     };
     match ws
         .client
-        .published_segments(&ws.state, &ns_refs, &ws.table, &ids, ledger_id)
+        .ledger_carriers(&ws.state, &ns_refs, &ws.table, &ids, ledger_id)
     {
         Ok(found) => {
-            // serde_json spells integer map keys as strings: {"<seg>": <snap>}
-            let text = serde_json::to_string(&found).unwrap_or_else(|_| "{}".into());
+            let text = serde_json::to_string(&found).unwrap_or_else(|_| "[]".into());
             match std::ffi::CString::new(text) {
                 Ok(c) => c.into_raw(),
                 Err(_) => std::ptr::null_mut(),
