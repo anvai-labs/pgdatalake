@@ -476,8 +476,8 @@ pins what follows (CI):
   restored database's segment ids start at 1 again — so under the carried
   identity its first `publish_table` finds its segment id listed by an
   earlier snapshot of that identity. Rule 1 reconciles a segment only
-  against a carrier whose whole segment list this ledger's rows reproduce
-  under its input digest ([A ledger rewound under its
+  against a carrier whose digest of that segment this ledger's row
+  reproduces ([A ledger rewound under its
   identity](#a-ledger-rewound-under-its-identity-2026-12-17)); the
   restored rows do not, so the carrier is foreign, a WARNING names it, and
   the rows publish as the restored database's own snapshot (pinned: the
@@ -538,42 +538,62 @@ Spec 15 §4.3.1 rule 1 used to reconcile by ledger and segment id alone: a
 new segment whose id a lost carrier lists was flipped published against
 that carrier and its rows were never sent.
 
-A carrier is this ledger's for a segment only when this ledger's rows
-reproduce the carrier's `pgdatalake.input-sha256` over the carrier's
-**whole** `pgdatalake.segment-ids` list: every listed segment present
-(published or not), and the SHA-256 over their `(seg_id, payload length,
-sha256(payload))` triples equal to the stamped digest. That is the digest
-the emission computes, over the same rows, so a genuine carrier always
-matches: payloads are immutable, a carrier's segments are flipped together,
-and none is deleted alone. A staged `TRUNCATE` removes every unpublished
-segment of the table at once, and the other deletions
-(`lakehouse.ledger_drop_legacy_segments`, a dropped table) remove all of a
-table's legacy segments. Rule 1 maps
-each claimed segment to the oldest carrier that matches. A carrier that
-does not match is foreign: the publisher raises a WARNING naming it, emits
-the segments, and arms the marker with the foreign carriers, so rule 3
-does not read their ids as an overlap. A carrier that lands after the rule
-1 pass is not on that list: rule 3 still restarts at rule 1, which
-classifies it. The rows the lost stretch published stay in the remote
-table: they were committed there, and a staged table's published base
-reaches them once the next publish builds on the head.
+A carrier is this ledger's for a segment only when this ledger's row
+reproduces the carrier's digest **of that segment**. Every carrier stamps
+`pgdatalake.segment-digests`: one digest per entry of
+`pgdatalake.segment-ids`, in the same order, each the first 8 bytes (16 hex
+digits) of SHA-256 over the segment's `(seg_id, payload length,
+sha256(payload))` triple. The emission computes them over the rows it
+sends, so a genuine carrier always matches every segment it lists that the
+ledger still holds: payloads are immutable. Judging each segment on its own
+matters because recovery cuts a carrier's batch anywhere: a promotion that
+loses the tail keeps the batch's older inserts and loses its newer ones and
+the flip. The kept segment holds exactly the rows the carrier published,
+so it reconciles to that carrier. The lost one's id, once issued again to
+other rows, does not match, and its new rows are sent.
+
+Rule 1 maps each claimed segment to the oldest carrier that matches it;
+two carriers can match one segment only if the same rows were committed
+twice, and either then records where they are. A (carrier, segment) pair
+that does not match is foreign: the publisher raises a WARNING naming the
+carrier, emits the segment, and arms the marker with the foreign pairs, so
+rule 3 does not read that id of that carrier as an overlap. Its other ids
+still are. A carrier that lands after the rule-1 pass is on no list: rule
+3 still restarts at rule 1, which judges it. Rule 1 reads the ledger on a
+fresh snapshot, taken after the publisher's lock, so a segment committed
+while the publisher waited is judged with its rows. The rows the lost
+stretch published stay in the remote table: they were committed there, and
+a staged table's published base reaches them once the next publish builds
+on the head.
+
+A carrier stamped before `pgdatalake.segment-digests` existed, or with a
+malformed list, is judged by its `pgdatalake.input-sha256` over its whole
+`pgdatalake.segment-ids` list: ours for every listed segment when the
+ledger holds them all and their triples hash to the stamped digest, foreign
+for each otherwise. A carrier with no digest at all is no stamp of this
+protocol and is never ours.
 
 Bounds:
 
 - A reissued segment whose rows are byte-for-byte the rows of the lost
-  segment it replaces, and whose carrier's other segments also reappear
-  byte-for-byte, matches. The catalog then holds exactly those rows once,
-  which is what the ledger asks for.
+  segment it replaces matches. The catalog then holds exactly those rows
+  once, which is what the ledger asks for.
+- Eight bytes of digest per segment: a reissued segment whose different
+  rows collide with the lost segment's digest would be reconciled without
+  being sent. The chance is 2^-64 per reissued segment.
+- A carrier judged by its whole list (stamped before the per-segment
+  digests) is foreign for a segment recovery kept when the batch also lost
+  one. That kept segment is then sent again and its rows read twice.
 - The check is the legacy path's. A bound-transport attempt (04b) whose
   claim was lost with the tail is not covered: its carriers name no ledger
   and no segments, and a new claim sends the segments again.
 - Recovery does not move the segment identity past the lost stretch's ids.
   Reissued ids keep meeting the lost carriers until the identity passes
-  them; each such publish pays one digest over that carrier's rows and
+  them; each such publish hashes the ledger rows the carrier lists and
   logs the WARNING.
 - A logical dump and restore without a rotation (above) is the same
-  ledger with no rows at all: every lost carrier is then foreign by
-  count, and the restored database's segments publish as new rows rather
+  ledger with no rows at all: every segment it reissues is then foreign,
+  and the restored database's segments publish as new rows rather
   than being dropped. Rotating the identity after a restore is still
   right for a fork that publishes beside its source.
 
@@ -582,7 +602,11 @@ ledger exactly as recovery leaves it (the lost stretch's ledger rows and
 base pointer gone, the identity sequence back at its earlier value) and
 publishes a reissued id first under a carrier that lists more segments
 than the ledger holds, then under one whose whole list is present again
-with other rows. Both publish as new snapshots and every row reads once.
+with other rows. Both publish as new snapshots and every row reads once,
+and every carrier stamps one digest per listed segment. K3 keeps one
+segment of a two-segment carrier and loses the other and the flip: the
+kept segment reconciles to that carrier, the id reissued after it
+publishes as a new snapshot, and every row reads once.
 
 ### Rescanning staged rows
 
@@ -1154,8 +1178,8 @@ predicate hint. Projection of an admitted cut can still be valid on its own.
 first publish under the carried ledger identity is reconciled against the
 source's carrier, flipped there and LOST, because spec 15 §4.3.1 rule 1
 reconciled by ledger and segment id alone. Rule 1 now also requires the
-carrier's input digest to match this ledger's rows over the carrier's
-whole segment list ("A ledger rewound under its identity"), so those rows
+carrier's digest of each segment to match this ledger's row ("A ledger
+rewound under its identity"), so those rows
 publish as the restored database's own snapshot: duplicated beside the
 published rows, as after a rotation, never lost. The rotation rule stands.
 

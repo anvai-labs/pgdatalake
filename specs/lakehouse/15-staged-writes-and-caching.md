@@ -487,12 +487,14 @@ updated its extension yet; the protection arrives with
    carries `pgdatalake.operation-id` (a UUID built from the digest's first 16
    bytes — the same 36-character form the bound transport stamps, so shared
    tooling may treat the key uniformly), `pgdatalake.input-sha256` (the
-   hex digest), `pgdatalake.segment-ids` (the sorted ids, comma-separated)
-   and `pgdatalake.ledger-id` (the ledger identity). The first two are the
-   bound transport's keys (`catalog/commit.rs`); `segment-ids` and
-   `ledger-id` are new. A batch carries at most 256 segments, which keeps the
-   marker under ~5 KB in every later `metadata.json`; a larger selection is
-   published in consecutive sets.
+   hex digest), `pgdatalake.segment-ids` (the sorted ids, comma-separated),
+   `pgdatalake.ledger-id` (the ledger identity) and, since 2026-12-17,
+   `pgdatalake.segment-digests` (one 16-hex-digit digest per listed
+   segment: the first 8 bytes of SHA-256 over its triple). The first two
+   are the bound transport's keys (`catalog/commit.rs`); the others are
+   new. A batch carries at most 256 segments, which keeps the marker under
+   ~10 KB in every later `metadata.json`; a larger selection is published
+   in consecutive sets.
 3. **Every attempt checks its own base.** The legacy commit reloads the
    table on every attempt and derives its `main` assertion from that fresh
    base, so the check must run on every attempt — the first one included, not
@@ -556,8 +558,8 @@ again and its base moves past B's snapshot. And the identity scopes
 reconciliation, it does not deduplicate ledgers — with one consequence for
 copies: a database copied by template or restore carries its source's
 identity and is therefore the same ledger to the protocol. That is right
-for a migration (the source is decommissioned: the copy reconciles against
-the source's carriers and never re-emits them) and wrong for a fork that
+for a migration (the source is decommissioned: the copy reconciles each
+segment it holds against the source's carriers and never re-emits it) and wrong for a fork that
 will publish to the same remote table while the source lives: the fork's
 copy of the source's unpublished rows reconciles against the source's
 carriers (same content, correctly not re-emitted), but rows staged in both
@@ -578,9 +580,12 @@ whose history was rewound under its identity (an archive restore, a
 promotion that lost the tail of the WAL, a crash under asynchronous
 commit) issues the lost stretch's segment ids again, to other rows, while
 the lost stretch's carriers stay in the catalog. Rule 1 therefore maps a
-segment only to a carrier whose whole segment list this ledger's rows
-reproduce under the carrier's input digest; a carrier they do not is
-foreign, its segments are emitted, and rule 3 skips it
+segment only to a carrier whose digest of that segment
+(`pgdatalake.segment-digests`) this ledger's row reproduces; a carrier
+stamped without them is judged by its input digest over its whole list. A
+segment that does not match is emitted, and rule 3 skips that id of that
+carrier, never its other ids. A segment recovery kept beside one it lost
+from the same carrier still reconciles to it
 ([module 03, "A ledger rewound under its identity"](modules/03-managed-visibility.md#a-ledger-rewound-under-its-identity-2026-12-17);
 scenario K). Until 2026-12-17 rule 1 matched by ledger and segment id
 alone, and such a segment was flipped published without being sent.

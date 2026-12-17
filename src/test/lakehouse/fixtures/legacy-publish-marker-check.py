@@ -739,13 +739,16 @@ COMMIT;""")
     # stretch published stays in the catalog. The ledger then issues those
     # segment ids again, to other rows. Simulated here exactly as recovery
     # leaves it: the lost stretch's ledger rows and base pointer are gone and
-    # the identity sequence is back where it stood before them. A carrier is
-    # ours only when this ledger's rows reproduce its digest over its whole
-    # list: K1 a reissued id whose carrier lists more segments than the ledger
-    # holds, K2 a carrier whose whole list is present again with other
-    # content. Each publishes the new rows under a new carrier (rule 3 does
-    # not read the stale carrier as an overlap); matching by id alone flipped
-    # them published without ever sending them.
+    # the identity sequence is back where it stood before them. A segment is
+    # ours by a carrier only when this ledger's row reproduces the carrier's
+    # digest of that segment: K1 a reissued id whose carrier lists two
+    # segments, K2 the carrier's whole list present again with other content.
+    # Each publishes the new rows under a new carrier (rule 3 does not read
+    # the stale carrier's reissued ids as an overlap); matching by id alone
+    # flipped them published without ever sending them. K3: recovery keeps
+    # one segment of a carrier and loses the other and the flip; the kept
+    # segment reconciles to that carrier (its rows are there) and the id
+    # reissued after it publishes as new rows.
     ns = "lpmk_" + uuid.uuid4().hex[:10]
     table = f"{ns}.events"
     create_remote_table(prefix, ns)
@@ -783,7 +786,7 @@ COMMIT;""")
         (published, snap_k1, outcome), err = publish_with_warning()
         assert (published, outcome) == ("1", "published"), (published, snap_k1, outcome, err)
         assert snap_k1 != snap_lost, "the reissued segment must be sent, not reconciled to the lost stretch's carrier"
-        assert f"snapshot {snap_lost} of this database's ledger lists segment ids" in err, err
+        assert f"snapshot {snap_lost} of this database's ledger lists segments" in err, err
         md = remote_table(prefix, ns, "events")["metadata"]
         new = [s for s in md["snapshots"] if str(s["snapshot-id"]) == snap_k1]
         assert len(new) == 1 and new[0]["summary"]["pgdatalake.segment-ids"] == lost[0], new
@@ -795,15 +798,64 @@ COMMIT;""")
         (published, snap_k2, outcome), err = publish_with_warning()
         assert (published, outcome) == ("1", "published"), (published, snap_k2, outcome, err)
         assert snap_k2 not in (snap_lost, snap_k1), (snap_lost, snap_k1, snap_k2)
-        assert f"snapshot {snap_lost} of this database's ledger lists segment ids" in err, err
+        assert f"snapshot {snap_lost} of this database's ledger lists segments" in err, err
         assert ledger(ns) == [f"{lost[0]}:true:{snap_k1}", f"{lost[1]}:true:{snap_k2}"], ledger(ns)
         assert len(remote_table(prefix, ns, "events")["metadata"]["snapshots"]) == 3
 
         # the lost stretch's published rows stay; every new row is there once
         rows = psql(f"SELECT string_agg(id::text, ',' ORDER BY id) FROM {ns}_t;").stdout.strip()
         assert rows == "1,2,3,4", rows
-        results.append("K: a ledger rewound under its identity -> reissued segment ids publish as new rows; "
-                       "the lost stretch's carrier is foreign by content (count, then digest)")
+        # every carrier stamps one content digest per listed segment
+        for snap in md["snapshots"]:
+            summary = snap["summary"]
+            digests = summary["pgdatalake.segment-digests"].split(",")
+            assert len(digests) == len(summary["pgdatalake.segment-ids"].split(",")), summary
+            assert all(len(d) == 16 for d in digests), summary
+    finally:
+        drop_local(ns)
+        drop_remote_table(prefix, ns)
+
+    ns = "lpmk_" + uuid.uuid4().hex[:10]
+    table = f"{ns}.events"
+    create_remote_table(prefix, ns)
+    try:
+        setup(ns, CATALOG[1], table)
+        seq = psql("SELECT pg_get_serial_sequence('lakehouse.lakehouse_delta_segments', 'seg_id');").stdout.strip()
+        base_before = psql(f"SELECT coalesce(base_snapshot_id::text, 'NULL') FROM lakehouse.managed_tables "
+                           f"WHERE relid = '{ns}_t'::regclass;").stdout.strip()
+        stage(ns, [(1, "one")])
+        kept = ledger(ns)[0].split(":")[0]
+        stage(ns, [(2, "two")])
+        lost = ledger(ns)[1].split(":")[0]
+        published, snap_both, outcome = publish_table_receipt(f"{ns}_t")
+        assert (published, outcome) == ("2", "published"), (published, snap_both, outcome)
+
+        # recovery to a point after the kept segment's insert, before the
+        # lost one's insert and the flip
+        psql(f"DELETE FROM lakehouse.lakehouse_delta_segments WHERE seg_id = {lost};"
+             f"UPDATE lakehouse.lakehouse_delta_segments SET published = false, published_snapshot_id = NULL"
+             f" WHERE seg_id = {kept};"
+             f"UPDATE lakehouse.managed_tables SET base_snapshot_id = {base_before} "
+             f"WHERE relid = '{ns}_t'::regclass;"
+             f"SELECT setval('{seq}', {kept}, true);")
+        run = psql(f"SELECT lakehouse.publish_table('{ns}_t'::regclass);")
+        assert "do not match" not in run.stderr, run.stderr
+        assert ledger(ns) == [f"{kept}:true:{snap_both}"], ledger(ns)
+        rows = psql(f"SELECT string_agg(id::text, ',' ORDER BY id) FROM {ns}_t;").stdout.strip()
+        assert rows == "1,2", f"the kept segment must reconcile to its carrier, not publish twice: {rows}"
+
+        stage(ns, [(3, "three")])
+        assert [l.split(":")[0] for l in ledger(ns)] == [kept, lost], ledger(ns)
+        run = psql(f"SELECT lakehouse.publish_table('{ns}_t'::regclass);")
+        published, snap_k3, outcome = run.stdout.strip()[1:-1].split(",")
+        assert (published, outcome) == ("1", "published"), run
+        assert snap_k3 != snap_both
+        assert f"snapshot {snap_both} of this database's ledger lists segments" in run.stderr, run.stderr
+        assert ledger(ns) == [f"{kept}:true:{snap_both}", f"{lost}:true:{snap_k3}"], ledger(ns)
+        rows = psql(f"SELECT string_agg(id::text, ',' ORDER BY id) FROM {ns}_t;").stdout.strip()
+        assert rows == "1,2,3", rows
+        results.append("K: a ledger rewound under its identity -> reissued segment ids publish as new rows "
+                       "(K1, K2); a segment recovery kept reconciles to its carrier beside one it lost (K3)")
     finally:
         drop_local(ns)
         drop_remote_table(prefix, ns)

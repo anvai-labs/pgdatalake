@@ -265,7 +265,7 @@ INSERT INTO t_att VALUES (3, 'three');
         assert q(DST, "SELECT string_agg(id::text, ',' ORDER BY id) FROM t_att;") == "1,2,3"
         source_snapshot = rest(f"/catalog/v1/{prefix}/namespaces/{ns}/tables/events")[1]["metadata"]["refs"]["main"]["snapshot-id"]
         published = psql(DST, "SELECT lakehouse.publish_table('t_att'::regclass);")
-        assert f"snapshot {source_snapshot} of this database's ledger lists segment ids" in published.stderr, \
+        assert f"snapshot {source_snapshot} of this database's ledger lists segments" in published.stderr, \
             published.stderr
         receipt = published.stdout.strip()
         assert receipt.startswith("(1,") and receipt.endswith(",published)"), receipt

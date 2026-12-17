@@ -792,6 +792,7 @@ restart:
 				int			n_rows;
 				int64	   *found_seg;
 				int64	   *found_snap;
+				int64		warned = 0;
 				StringInfoData foreign;
 
 				char	   *csv = seg_csv(claimed, n_claimed);
@@ -810,40 +811,53 @@ restart:
 									" against the catalog: %s", errbuf)));
 
 				/*
-				 * Rows (seg, carrier) for each claimed segment and the oldest
-				 * carrier whose digest this ledger's rows reproduce, then
-				 * rows (NULL, carrier) for each carrier they do not. A
-				 * carrier without a digest predates none of this protocol's
-				 * stamps; it is read by id as before.
+				 * One row (seg, carrier, ours) for each claimed segment each
+				 * carrier lists, the carriers oldest first. A segment is ours
+				 * by a carrier when this ledger's row reproduces the
+				 * carrier's digest of that segment; a carrier stamped without
+				 * per-segment digests is judged by its whole-list digest,
+				 * which then needs every listed segment back with its rows,
+				 * and a carrier with no digest at all is never ours (it is no
+				 * stamp of this protocol). Read on a fresh snapshot: the
+				 * statement's own was taken before the advisory lock wait,
+				 * and a segment committed during that wait is claimed above.
 				 */
 				ret = SPI_execute(psprintf("WITH c AS ("
 										   "SELECT t.ord, (t.e->>'snapshot')::bigint AS snap,"
-										   " t.e->>'digest' AS digest, t.e->'segments' AS segs"
+										   " t.e->>'digest' AS digest, t.e->'segments' AS segs,"
+										   " t.e->'segment_digests' AS sd"
 										   " FROM jsonb_array_elements(%s::jsonb)"
 										   " WITH ORDINALITY AS t(e, ord)),"
-										   " v AS ("
-										   "SELECT c.ord, c.snap, c.segs,"
-										   " c.digest IS NULL OR (l.n = jsonb_array_length(c.segs)"
-										   " AND l.d IS NOT DISTINCT FROM c.digest) AS ours"
-										   " FROM c CROSS JOIN LATERAL ("
-										   "SELECT count(*) AS n, encode(sha256(string_agg("
-										   "int8send(d.seg_id) || int8send(octet_length(d.payload)::bigint)"
-										   " || sha256(d.payload), ''::bytea ORDER BY d.seg_id)), 'hex') AS d"
+										   " r AS ("
+										   "SELECT d.seg_id, int8send(d.seg_id)"
+										   " || int8send(octet_length(d.payload)::bigint)"
+										   " || sha256(d.payload) AS triple"
 										   " FROM lakehouse.lakehouse_delta_segments d"
-										   " WHERE d.relid = %u AND d.seg_id IN"
-										   " (SELECT x::bigint FROM jsonb_array_elements_text(c.segs) x)) l)"
-										   " SELECT seg, snap FROM ("
-										   "SELECT DISTINCT ON (x.seg) x.seg, v.snap"
-										   " FROM v CROSS JOIN LATERAL"
-										   " (SELECT s::bigint AS seg FROM jsonb_array_elements_text(v.segs) s) x"
-										   " WHERE v.ours AND x.seg = ANY('{%s}'::bigint[])"
-										   " ORDER BY x.seg, v.ord) mapped"
+										   " WHERE d.relid = %u AND d.seg_id IN (SELECT x::bigint"
+										   " FROM c, jsonb_array_elements_text(c.segs) x)),"
+										   " j AS ("
+										   "SELECT c.ord, c.snap, l.seg::bigint AS seg,"
+										   " CASE WHEN jsonb_typeof(c.sd) = 'array' THEN"
+										   " (SELECT encode(substr(sha256(r.triple), 1, 8), 'hex')"
+										   " FROM r WHERE r.seg_id = l.seg::bigint)"
+										   " IS NOT DISTINCT FROM c.sd->>(l.i::int - 1)"
+										   " ELSE coalesce((SELECT encode(sha256(string_agg(r.triple,"
+										   " ''::bytea ORDER BY r.seg_id)), 'hex') FROM r"
+										   " WHERE r.seg_id IN (SELECT x::bigint"
+										   " FROM jsonb_array_elements_text(c.segs) x)) = c.digest,"
+										   " false) END AS ours"
+										   " FROM c CROSS JOIN LATERAL jsonb_array_elements_text(c.segs)"
+										   " WITH ORDINALITY AS l(seg, i)"
+										   " WHERE l.seg::bigint = ANY('{%s}'::bigint[]))"
+										   " SELECT seg, snap, ours FROM ("
+										   "SELECT DISTINCT ON (seg) seg, snap, ours, ord FROM j"
+										   " WHERE ours ORDER BY seg, ord) mapped"
 										   " UNION ALL"
-										   " SELECT NULL::bigint, snap FROM (SELECT v.snap FROM v"
-										   " WHERE NOT v.ours ORDER BY v.ord) unmatched",
+										   " SELECT seg, snap, ours FROM (SELECT seg, snap, ours FROM j"
+										   " WHERE NOT ours ORDER BY ord, seg) unmatched",
 										   quote_literal_cstr(found_json),
 										   (unsigned) relid, csv),
-								  true, 0);
+								  false, 0);
 				pfree(csv);
 				if (marked)
 					pg_datalake_write_commit_result_free(found_json);
@@ -861,34 +875,47 @@ restart:
 				initStringInfo(&foreign);
 				for (int i = 0; i < n_rows; i++)
 				{
-					bool		seg_null;
 					bool		isnull;
 					int64		seg;
 					int64		snap;
+					bool		ours;
 
 					seg = DatumGetInt64(SPI_getbinval(SPI_tuptable->vals[i],
 													  SPI_tuptable->tupdesc, 1,
-													  &seg_null));
+													  &isnull));
 					snap = DatumGetInt64(SPI_getbinval(SPI_tuptable->vals[i],
 													   SPI_tuptable->tupdesc, 2,
 													   &isnull));
-					if (seg_null)
+					ours = DatumGetBool(SPI_getbinval(SPI_tuptable->vals[i],
+													  SPI_tuptable->tupdesc, 3,
+													  &isnull));
+					if (!ours)
 					{
-						ereport(WARNING,
-								(errcode(ERRCODE_DATA_CORRUPTED),
-								 errmsg("lakehouse: snapshot %lld of this database's"
-										" ledger lists segment ids of \"%s\" that now"
-										" hold other rows",
-										(long long) snap,
-										RelationGetRelationName(rel)),
-								 errdetail("The ledger's history was rewound after that"
-										   " snapshot was published (an archive restore,"
-										   " or a promotion that lost the tail of the WAL),"
-										   " and its segment ids were issued again. Its"
-										   " rows stay in the remote table; the rows that"
-										   " reuse its ids are published as new rows.")));
-						appendStringInfo(&foreign, "%s%lld",
-										 foreign.len ? "," : "", (long long) snap);
+						/* once per carrier: its rows come grouped */
+						if (snap != warned)
+							ereport(WARNING,
+									(errcode(ERRCODE_DATA_CORRUPTED),
+									 errmsg("lakehouse: snapshot %lld of this database's"
+											" ledger lists segments of \"%s\" that do not"
+											" match this ledger's rows",
+											(long long) snap,
+											RelationGetRelationName(rel)),
+									 errdetail("The ledger's history was rewound after that"
+											   " snapshot was published (an archive restore,"
+											   " a promotion that lost the tail of the WAL,"
+											   " or a logical restore under the source's"
+											   " identity), and its segment ids were issued"
+											   " again to other rows. Its rows stay in the"
+											   " remote table; the rows that reuse its ids"
+											   " are published as new rows."),
+									 errhint("A database restored from a logical dump that"
+											 " should publish as a new ledger runs"
+											 " lakehouse.ledger_identity_rotate() before"
+											 " its first publish.")));
+						warned = snap;
+						appendStringInfo(&foreign, "%s%lld:%lld",
+										 foreign.len ? "," : "", (long long) snap,
+										 (long long) seg);
 						continue;
 					}
 					found_seg[n_found] = seg;
@@ -896,7 +923,7 @@ restart:
 					n_found++;
 				}
 				if (marked)
-					pg_datalake_write_set_foreign_carriers(entry->ws, foreign.data);
+					pg_datalake_write_set_foreign_segments(entry->ws, foreign.data);
 				pfree(foreign.data);
 				/* one flip per carrying snapshot, grouped; each segment once */
 				for (int g = 0; g < n_found; g++)
@@ -998,6 +1025,7 @@ restart:
 					int			n_chunk = Min(LAKEHOUSE_PUBLISH_BATCH_MAX,
 											  n_remaining - start);
 					char	   *digest;
+					char	   *segment_digests;
 
 					chunk_ids = (int64 *) palloc(sizeof(int64) * n_chunk);
 					for (int k = 0; k < n_chunk; k++)
@@ -1010,13 +1038,17 @@ restart:
 						 * the content-derived input digest, computed where
 						 * the rows are
 						 */
-						ret = SPI_execute(psprintf("SELECT encode(sha256(string_agg("
-												   "int8send(seg_id) || int8send(octet_length(payload)::bigint)"
-												   " || sha256(payload), ''::bytea ORDER BY seg_id)), 'hex'),"
-												   " count(*) FROM lakehouse.lakehouse_delta_segments"
-												   " WHERE relid = %u AND seg_id = ANY(ARRAY[%s])",
+						ret = SPI_execute(psprintf("SELECT encode(sha256(string_agg(t,"
+												   " ''::bytea ORDER BY seg_id)), 'hex'), count(*),"
+												   " string_agg(encode(substr(sha256(t), 1, 8), 'hex'),"
+												   " ',' ORDER BY seg_id)"
+												   " FROM (SELECT seg_id, int8send(seg_id)"
+												   " || int8send(octet_length(payload)::bigint)"
+												   " || sha256(payload) AS t"
+												   " FROM lakehouse.lakehouse_delta_segments"
+												   " WHERE relid = %u AND seg_id = ANY(ARRAY[%s])) s",
 												   (unsigned) relid, chunk),
-										  true, 0);
+										  false, 0);
 						if (ret != SPI_OK_SELECT || SPI_processed != 1)
 							ereport(ERROR,
 									(errcode(ERRCODE_IO_ERROR),
@@ -1024,6 +1056,7 @@ restart:
 						{
 							bool		digest_isnull;
 							bool		count_isnull;
+							bool		segments_isnull;
 							Datum		d = SPI_getbinval(SPI_tuptable->vals[0],
 														  SPI_tuptable->tupdesc, 1,
 														  &digest_isnull);
@@ -1035,21 +1068,29 @@ restart:
 							 * each column's own null flag: a NULL digest must
 							 * never reach TextDatumGetCString
 							 */
-							if (digest_isnull || count_isnull || n != n_chunk)
+							Datum		per = SPI_getbinval(SPI_tuptable->vals[0],
+															SPI_tuptable->tupdesc, 3,
+															&segments_isnull);
+
+							if (digest_isnull || count_isnull || segments_isnull ||
+								n != n_chunk)
 								ereport(ERROR,
 										(errcode(ERRCODE_IO_ERROR),
 										 errmsg("lakehouse: publisher batch digest covered"
 												" %lld segments but selected %d",
 												(long long) n, n_chunk)));
 							digest = TextDatumGetCString(d);
+							segment_digests = TextDatumGetCString(per);
 						}
 						if (!pg_datalake_write_set_marker(entry->ws, digest, chunk,
+														  segment_digests,
 														  errbuf, sizeof(errbuf)))
 							ereport(ERROR,
 									(errcode(ERRCODE_IO_ERROR),
 									 errmsg("lakehouse: publisher could not arm the"
 											" operation marker: %s", errbuf)));
 						pfree(digest);
+						pfree(segment_digests);
 					}
 
 					emit_members(entry, relid, chunk, chunk_ids, n_chunk);
@@ -1530,8 +1571,10 @@ pg_lakehouse_adopt_base(PG_FUNCTION_ARGS)
  *
  * The ledger identity (spec 15 §4.3.1) travels by dump too, and the ledger
  * does not: a restored database's segment ids start again under the source's
- * identity, and its first publish would be reconciled away against the
- * source's carriers (module 03, "Logical dump and restore"). So the identity
+ * identity. Its first publish meets the source's carriers for those ids;
+ * rule 1 finds them foreign by content and publishes the restored rows again
+ * beside the source's (module 03, "A ledger rewound under its identity").
+ * A re-attached restore publishes as its own ledger, so the identity
  * is rotated here when at least one table was re-attached and the ledger has
  * produced no segment (lakehouse.ledger_max_segment() = 0: a restored
  * ledger, never a live one); a ledger that already holds segments is left
