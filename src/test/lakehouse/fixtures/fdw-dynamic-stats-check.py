@@ -98,13 +98,16 @@ def view(db, table):
     return out
 
 
-def stats_unavailable_logged(db, table):
-    """Did planning `table` try its origin and fail? A declined table logs
-    nothing; a fetch that fails logs 'dynamic statistics ... unavailable'."""
+def stats_fetch_logged(db, table):
+    """Did planning `table` attempt a statistics fetch? At debug1 every
+    attempt logs one line, whatever its outcome: "lakehouse: statistics of"
+    (read), "lakehouse: statistics unavailable for unsupported Iceberg
+    input", or "lakehouse: dynamic statistics of relation ... unavailable"
+    (failed). A declined table logs none of them."""
     result = subprocess.run(PSQL + ["-d", db], capture_output=True, text=True, timeout=35,
                             input=DYNAMIC + f"SET client_min_messages = debug1; EXPLAIN SELECT k FROM {table}")
     assert result.returncode == 0, result.stderr
-    return "dynamic statistics of relation" in result.stderr and "are unavailable" in result.stderr
+    return re.search(r"lakehouse: (dynamic )?statistics", result.stderr) is not None
 
 
 def within(value, expected, tolerance, label):
@@ -278,8 +281,8 @@ def main():
                 """)
                 assert managed_rows(name, DYNAMIC, "munattached",
                                     "SELECT k FROM munattached") == 1000
-                assert stats_unavailable_logged(name, "mdead"), "control: a failed fetch is logged"
-                assert not stats_unavailable_logged(name, "munattached"), "munattached tried a fetch"
+                assert stats_fetch_logged(name, "mdead"), "control: an attempted fetch is logged"
+                assert not stats_fetch_logged(name, "munattached"), "munattached tried a fetch"
                 # A bound read option added to the server after the attach:
                 # the scan refuses it, and planning keeps the default rather
                 # than raising (a constant-false branch never scans).
@@ -296,10 +299,12 @@ def main():
                 """)
                 assert managed_rows(name, DYNAMIC, "mbound", "SELECT k FROM mbound") == 1000
                 assert sql(name, DYNAMIC + "SELECT count(*) FROM mbound WHERE false").strip() == "0"
-                # Through monitored servers, three tables planning must not
-                # ask about: a bound server under a WITH-option identity, an
-                # attach row whose server was dropped, and a table the role
-                # may not read (planning precedes the permission check).
+                # Through monitored servers, two tables planning must not ask
+                # about, counted by the monitored catalog: a bound server under
+                # a WITH-option identity, and a table the role may not read
+                # (planning precedes the permission check). An attach row whose
+                # server was dropped plans in the same window; nothing can reach
+                # the catalog for it, so the debug1 log pins its decline.
                 wide_cols = ("k bigint, d date, n integer, amt numeric(10,2), ratio double precision, "
                              "label varchar, flag boolean, ts timestamp, fixed integer, seven bigint")
                 proxied = (f"FOREIGN DATA WRAPPER lh OPTIONS (endpoint '{catalog_proxy}{catalog_path}', "
@@ -325,7 +330,7 @@ def main():
                 assert managed_rows(name, DYNAMIC, "mdang", "SELECT k FROM mdang") == 1000
                 # Its server is gone, so no request could reach the monitored
                 # catalog anyway: the decline itself is what is pinned.
-                assert not stats_unavailable_logged(name, "mdang"), "mdang tried a fetch"
+                assert not stats_fetch_logged(name, "mdang"), "mdang tried a fetch"
                 assert sql(name, DYNAMIC + "SELECT count(*) FROM mdang WHERE false").strip() == "0"
                 sql(name, f"SET ROLE {role}; " + DYNAMIC + "EXPLAIN SELECT k FROM mpriv",
                     error="42501")
