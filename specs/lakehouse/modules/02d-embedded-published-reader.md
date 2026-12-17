@@ -1165,6 +1165,15 @@ requires retry equivalence must bind the exact predicate to its job.
 
 ## Superseded
 
+2026-12-17 · The embedded Rust request and Python local/Glue adapters moved
+from a fixed `Off` default to `ReadWindowGrowth::DEFAULT` (`Budgeted`).
+Python omission and `None` now inherit that value; every explicit policy,
+including `Off`, remains available. Raw `StorageIo` and `ReadTaskOptions`
+defaults remain `Off` for internal and non-interruptible readers. PostgreSQL
+keeps `budgeted` and uses the shared C function for boot and RESET. The
+recorded terminal fixture explicitly pins `Off` to preserve its historical
+cancellation contract.
+
 2026-12-16 · The original runtime join filter retained only extrema.
 A range cannot exclude interior gaps. Reuse bounded integer membership
 for small sparse completed builds in the Rust reader and serial PostgreSQL
