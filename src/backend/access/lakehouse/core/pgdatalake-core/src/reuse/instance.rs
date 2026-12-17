@@ -1119,6 +1119,7 @@ pub(crate) mod local {
     }
 }
 
-#[cfg(all(test, feature = "host-integration"))]
+// The owner under test, `local`, exists only on Linux.
+#[cfg(all(test, feature = "host-integration", target_os = "linux"))]
 #[path = "instance_tests.rs"]
 mod instance_tests;

@@ -2156,7 +2156,9 @@ mod tests {
         assert_eq!(
             empty.mounts,
             vec![Mount {
-                dir: default_dir(),
+                // The parent resolved, as parse does: the temporary directory
+                // may sit behind a symlink (macOS: /var is /private/var).
+                dir: resolved_directory(&default_dir()),
                 limit: Limit::Rule,
             }]
         );
@@ -2185,11 +2187,13 @@ mod tests {
         );
         assert!(parse("/pg/database", 7, data).is_ok());
         // The unconfigured default is a directory too: never inside the data directory.
-        let refused = parse("", 7, &default_dir()).unwrap();
+        // As a data directory, the default resolved the way parse resolves it:
+        // the temporary directory may sit behind a symlink (macOS: /var).
+        let refused = parse("", 7, &resolved_directory(&default_dir())).unwrap();
         assert_eq!(refused.mounts, Vec::<Mount>::new());
         assert_eq!(
-            refused.refused_default.as_deref(),
-            Some(default_dir().as_path())
+            refused.refused_default,
+            Some(resolved_directory(&default_dir()))
         );
         for bad in [
             "relative:1GB",
@@ -2818,7 +2822,10 @@ mod tests {
     #[test]
     fn a_directory_alias_does_not_retire_the_active_mount() {
         let tmp = tempfile::tempdir().unwrap();
-        let (a, b) = two(tmp.path());
+        // The temporary directory itself may sit behind a symlink (macOS:
+        // /var is /private/var); start from its real path, as on Linux.
+        let root = fs::canonicalize(tmp.path()).unwrap();
+        let (a, b) = two(&root);
         let disk = a.join("cache");
         fs::create_dir(&a).unwrap();
         std::os::unix::fs::symlink(&a, &b).unwrap();
