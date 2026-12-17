@@ -140,6 +140,8 @@ include = [
     "pg_datalake_join_next_task",
     "pg_datalake_join_next_task_before",
     "pg_datalake_join_add_range",
+    "pg_datalake_join_add_keys",
+    "PG_DATALAKE_INTEGER_SET_MAX",
     "pg_datalake_join_clear",
     "pg_datalake_join_keeps_task",
     "pg_datalake_scan_file_open_configure",

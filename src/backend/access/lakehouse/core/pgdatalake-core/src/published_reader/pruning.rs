@@ -13,6 +13,9 @@ pub enum IntegerComparison {
     Ge,
 }
 
+/// Limit before deduplication, shared with the serial hash build observer.
+pub const PG_DATALAKE_INTEGER_SET_MAX: usize = 64;
+
 /// Sorted, bounded membership. Decode through the same constructor as a
 /// trusted host so a replay cannot present unsorted keys to binary search.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -23,7 +26,7 @@ impl TryFrom<Vec<i64>> for IntegerSet {
     type Error = &'static str;
 
     fn try_from(mut values: Vec<i64>) -> Result<Self, Self::Error> {
-        if !(1..=64).contains(&values.len()) {
+        if !(1..=PG_DATALAKE_INTEGER_SET_MAX).contains(&values.len()) {
             return Err("expected 1 to 64 signed keys");
         }
         values.sort_unstable();
@@ -35,7 +38,7 @@ impl TryFrom<Vec<i64>> for IntegerSet {
 impl IntegerSet {
     pub(crate) fn from_json(value: &serde_json::Value) -> Option<Self> {
         let items = value.as_array()?;
-        if items.len() > 64 {
+        if items.len() > PG_DATALAKE_INTEGER_SET_MAX {
             return None;
         }
         Self::try_from(
@@ -78,7 +81,7 @@ pub struct IntegerPredicate {
 
 #[derive(Clone, Copy)]
 pub(crate) enum Coverage<'a> {
-    Join(i64, super::IntegerBuildRange),
+    Join(i64, &'a super::IntegerBuildDomain),
     Filter(&'a [IntegerPredicate]),
 }
 

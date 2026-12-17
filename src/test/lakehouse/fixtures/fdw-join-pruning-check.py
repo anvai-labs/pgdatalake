@@ -8,6 +8,7 @@ containers; runs identically on fork and stock PG19):
   fact     13 files: 12 with manifest bounds on d_date_sk / item_sk / sale_date
            (disjoint per file) and 1 without bounds (always kept)
   dim_date 2 files holding one join key each (250 and 450)
+  dim_cap  1 file with a NULL, duplicate keys and a match at position 65
   dim_item 1 file holding two keys (2010, 2020)
   fact2    12 bounded files: nine hold rows for one of three keys and three
            are decoys outside every key
@@ -262,6 +263,15 @@ def build_tables(root: Path, db: str):
             ], None),
         ])
 
+    tables["dim_cap"] = (
+        [fid("k", pa.int32(), 1), fid("pos", pa.int32(), 2)],
+        [{"id": 1, "name": "k", "required": False, "type": "int"},
+         {"id": 2, "name": "pos", "required": False, "type": "int"}],
+        [("cap.parquet", [
+            pa.array([None] + [250] * 63 + [450, 350], type=pa.int32()),
+            pa.array(range(66), type=pa.int32()),
+        ], None)])
+
     tables["dim_item"] = (
         [fid("i_item_sk", pa.int64(), 1), fid("i_item_sk_i4", pa.int32(), 2),
          fid("i_cat", pa.int32(), 3)],
@@ -351,6 +361,7 @@ def exercise(db, directory):
             CREATE FOREIGN TABLE dim_date (
                 d_date_sk int, d_date_sk_i8 bigint, d_date date, d_month int
             ) SERVER catalog OPTIONS (table '{db}.dim_date');
+            CREATE FOREIGN TABLE dim_cap (k int, pos int) SERVER catalog OPTIONS (table '{db}.dim_cap');
             CREATE FOREIGN TABLE dim_item (
                 i_item_sk bigint, i_item_sk_i4 int, i_cat int
             ) SERVER catalog OPTIONS (table '{db}.dim_item');
@@ -480,15 +491,14 @@ def exercise(db, directory):
 
         # 2. Serial Hash Join: INT4, both cross-width integer equalities, DATE.
         #    File 0 may open before the build completes (serial prefetch), so
-        #    at least 8 of the 12 bounded files are skipped on each single-key
-        #    range (files 2..4 survive d_date_sk [250,450]; files 2,6,10 survive
-        #    item_sk [2010,2020]; files 2..4 survive sale_date [-175,-75]).
+        #    the signed integer set keeps files 2 and 4 for d_date_sk, or
+        #    2,6,10 for item_sk. The date range still keeps files 2..4.
         for label, q, want, min_skip in [
-            ("serial_int4", q_par, "6|1566403|250|450", 8),
+            ("serial_int4", q_par, "6|1566403|250|450", 9),
             ("serial_int4_eq_int8",
              "SELECT count(*), sum(f.amt) FROM fact f JOIN dim_date d "
              "ON f.d_date_sk = d.d_date_sk_i8 WHERE d.d_month IN (1, 2)",
-             "6|1566403", 8),
+             "6|1566403", 9),
             ("serial_int8_eq_int4",
              "SELECT count(*), sum(f.amt) FROM fact f JOIN dim_item i "
              "ON f.item_sk = i.i_item_sk_i4 WHERE i.i_cat = 10",
@@ -500,13 +510,29 @@ def exercise(db, directory):
              "10|1578803|1969-07-10|1969-10-18", 8),
         ]:
             assert sql(db, serial + off + q) == want, label
+            calls.clear()
             assert sql(db, serial + on + q) == want, label
+            if label in ("serial_int4", "serial_int4_eq_int8"):
+                # File 3 is wholly inside [250,450] and contains neither key.
+                assert ("GET", f"/warehouse/{db}/fact/part-03.parquet") not in calls, label
             node = scan_node(json.loads(sql(db, serial + on + ex + q))[0]["Plan"], "fact")
             assert node.get("Iceberg completed join bound") is True, (label, node)
             assert node.get("Iceberg files skipped by join", 0) >= min_skip, (label, node)
             assert node.get("Iceberg retried empty bound probe") is False, (label, node)
 
-        # Two simultaneous hash clauses from one build. Both ranges apply.
+        # Count non-NULL observations before deduplication. At 65, file 3
+        # contains the last key and pruning with a prefix would lose two rows.
+        for size, want in [(64, "192"), (65, "194")]:
+            q = ("SELECT count(*) FROM fact f JOIN dim_cap d "
+                 f"ON f.d_date_sk = d.k WHERE d.pos <= {size}")
+            assert sql(db, serial + off + q) == want
+            calls.clear()
+            assert sql(db, serial + on + q) == want
+            assert (("GET", f"/warehouse/{db}/fact/part-03.parquet") in calls) == (size == 65)
+            node = scan_node(json.loads(sql(db, serial + on + ex + q))[0]["Plan"], "fact")
+            assert node.get("Iceberg observed join keys") == size, node
+
+        # Two simultaneous hash clauses from one build. Both hints apply.
         multi = ("SELECT count(*), sum(f.amt) FROM fact f JOIN dim_date d "
                  "ON f.d_date_sk = d.d_date_sk AND f.sale_date = d.d_date "
                  "WHERE d.d_month IN (1,2)")

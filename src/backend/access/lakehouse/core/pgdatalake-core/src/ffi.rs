@@ -223,7 +223,7 @@ pub struct ScanSession {
     completed_visible_file: Arc<AtomicBool>,
     tile_end: usize,
     join_hint: Option<crate::scan::ScanPredicate>,
-    join_build: crate::published_reader::IntegerBuildRange,
+    join_build: crate::published_reader::IntegerBuildDomain,
     read_coalescing: bool,
     group_read_policy: GroupReadPolicy,
     parallel_small_ranges: bool,
@@ -270,7 +270,7 @@ impl ScanSession {
             completed_visible_file: Arc::default(),
             tile_end: 0,
             join_hint: None,
-            join_build: crate::published_reader::IntegerBuildRange::default(),
+            join_build: crate::published_reader::IntegerBuildDomain::default(),
             group_read_policy: GroupReadPolicy::from_settings(
                 READ_GROUP_GAP.load(std::sync::atomic::Ordering::Relaxed),
                 READ_GROUP_THRESHOLD.load(std::sync::atomic::Ordering::Relaxed),
@@ -970,6 +970,49 @@ pub unsafe extern "C" fn pg_datalake_join_add_range(
     }
 }
 
+/// Add one complete serial integer build, preserving other installed hints.
+/// A rejected offer leaves the scan unchanged.
+///
+/// # Safety
+/// The caller owns the session, supplies a NUL-terminated field name and
+/// all `count` non-NULL keys of this edge after successful build EOF.
+#[no_mangle]
+pub unsafe extern "C" fn pg_datalake_join_add_keys(
+    session: *mut ScanSession,
+    field: *const c_char,
+    keys: *const i64,
+    count: usize,
+) -> bool {
+    let Some(s) = (unsafe { session.as_mut() }) else {
+        return false;
+    };
+    if field.is_null()
+        || keys.is_null()
+        || !(1..=crate::published_reader::pruning::PG_DATALAKE_INTEGER_SET_MAX).contains(&count)
+    {
+        return false;
+    }
+    let candidate = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let mut domain = crate::published_reader::IntegerBuildDomain::default();
+        for &key in unsafe { std::slice::from_raw_parts(keys, count) } {
+            domain.include(key);
+        }
+        let name = unsafe { CStr::from_ptr(field) }.to_str().ok()?;
+        crate::scan::join_domain_narrowed(
+            s.read.schema(),
+            s.join_hint.clone(),
+            name,
+            &domain,
+            false,
+        )
+    }));
+    let Ok(Some(hint)) = candidate else {
+        return false;
+    };
+    s.join_hint = Some(hint);
+    true
+}
+
 /// Remove any runtime join ranges installed on `session` so subsequent opens
 /// and task checks read the full pinned inventory.
 ///
@@ -1054,7 +1097,7 @@ pub unsafe extern "C" fn pg_datalake_scan_file_open_request(
 pub unsafe extern "C" fn pg_datalake_scan_file_open_rewind(session: *mut ScanSession) {
     if let Some(session) = unsafe { session.as_mut() } {
         session.join_hint = None;
-        session.join_build = crate::published_reader::IntegerBuildRange::default();
+        session.join_build = crate::published_reader::IntegerBuildDomain::default();
         session.tile_end = 0;
         session.file_open.reset();
         // A detached old row handle cannot mark a rewound scan.

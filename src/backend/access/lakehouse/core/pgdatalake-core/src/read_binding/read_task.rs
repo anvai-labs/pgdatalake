@@ -425,7 +425,7 @@ impl PreparedReadPlan {
     pub(crate) fn restrict_integer_join(
         &mut self,
         field_id: i64,
-        domain: crate::published_reader::IntegerBuildRange,
+        domain: &crate::published_reader::IntegerBuildDomain,
         cancellation: &crate::storage::ReadCancellation,
     ) -> Result<crate::published_reader::JoinPruningStats, StorageError> {
         let field = self
