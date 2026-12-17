@@ -124,7 +124,7 @@ vary projection width and selectivity on SF10 and SF100. Compare one CPU
 first, then equal ceilings of four and sixteen with actual utilization and
 memory recorded. Separate a process restart, a warm process and a warm OS
 page cache. Fresh processes alone do not prove cold disk. Alternate paired
-order with at least five successful measured pairs per cell after warm-up.
+order with three successful measured pairs per cell after warm-up ([RULES §10](../RULES.md#10-cloud-and-runtime-evidence)).
 Retain all failures and individual samples. Report wall time through EOF,
 CPU time, peak RSS, time to first batch, bytes, requests by class, spill,
 cache state, build hashes and [cost coverage](../RULES.md#101-benchmark-cost-reporting-2026-12-15).
@@ -233,6 +233,8 @@ Preserve per-pull validation, prompt cancellation, error identity and
 successful EOF evidence across any change of delivery interface.
 
 ## Superseded
+
+2026-12-17 · The embedded comparison asked for at least five measured pairs per cell. RULES §10 now caps a run at three timed samples per arm.
 
 **2026-12-16 · Single-crate packaging.** The historical
 [detached Cargo probe](fixtures/reader-conformance/README.md) extracted

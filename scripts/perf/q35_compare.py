@@ -115,10 +115,13 @@ def check_attempt_order(report, published):
         require(pair.get("backend_pid") == pid, "backend changed")
         require(pair.get("settings") == report["settings"], "profile mismatch")
         q.check_plans(pair)
-        for index in range(-1, 5):
+        # A receipt keeps the sample count it was recorded with: three since
+        # RULES §10 (2026-12-17), five in earlier receipts. Both arms match.
+        counts = {len(pair["arms"][arm]["samples"]) for arm in q.ARMS}
+        require(len(counts) == 1 and min(counts) >= 3, "incomplete attempts")
+        for index in range(-1, counts.pop()):
             for arm in q.LayoutPair({}).order(index):
                 data = pair["arms"][arm]
-                require(len(data["samples"]) == 5, "incomplete attempts")
                 sample = data["warmup"] if index < 0 else data["samples"][index]
                 start = timestamp(sample, "started")
                 finish = timestamp(sample, "finished")
@@ -151,7 +154,7 @@ def summarize(pair, arm, expected, layout):
     q.check_scans(plan, len(files), sum(len(f["row_groups"]) for f in files))
     minimum_sales_bytes = q.sales_bytes(files)
     samples = data["samples"]
-    require(len(samples) == 5, "expected five timed samples")
+    require(len(samples) >= 3, "expected at least three timed samples")
     for sample in [data["warmup"], *samples]:
         require(sample["status"] == "PASS" and sample["row_count"] == expected["row_count"]
                 and sample["sha256"] == expected["sha256"], "unverified query result")

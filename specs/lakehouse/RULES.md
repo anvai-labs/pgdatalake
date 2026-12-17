@@ -445,11 +445,20 @@ separately.
   p99 where samples support them. The receipt itself follows
   [the milestone TDD and smoke receipt format](10-testing.md#milestone-tdd-and-smoke-receipts).
 - Record **at most three timed samples per arm** in a benchmark or
-  qualification run (2026-12-17). `scripts/perf/lakehouse_perf.py`
-  defaults to three; pass a lower count explicitly when one is enough.
-  Warmups and analyzed-plan executions are not samples. A comparison
-  between receipts states each side's sample count; receipts recorded
-  earlier with five samples keep their counts.
+  qualification run (2026-12-17). A sample is one timed execution of one
+  query or workload under one setting; an arm is one setting of a paired
+  comparison, and a canary with no pair counts as one arm per query.
+  Warmups and analyzed-plan executions are not samples. Three matched
+  samples report a median and a min–max range; per-arm timing samples
+  support no p95/p99 claim. Operational distributions, such as commit
+  latency or pending age over a sustained load, are observations rather
+  than samples and keep the percentile reporting of the bullet above.
+  `scripts/perf/lakehouse_perf.py` defaults to three and refuses more; the
+  other runners in `scripts/perf` default to three or fewer. Alternation over an
+  odd count runs one arm first once more often than the other; record
+  the order with the samples. A comparison between receipts states each
+  side's sample count; receipts recorded earlier keep their counts, and
+  their validators accept them.
 - The core supplies the data-plane conformance tests and versioned artifacts.
   Operators own deployment and live-provider qualification.
   [Cloud profile contract](modules/09-cloud-profiles.md) ·

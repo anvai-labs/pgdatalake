@@ -79,6 +79,10 @@ Extend the checked-in runner. Today it discards results, compares one fact-table
 | Metadata and LIMIT | Default EXPLAIN opens zero data/delete objects. Eligible COUNT opens zero data objects and matches the ordinary aggregate. Cold LIMIT 1 sends zero reads for later row groups. |
 | Wide projection and scale | A one-column scan transfers fewer data bytes than the wide scan. At fixed width and batch size, live decoded bytes remain within budget as row group count grows 10×. Report process RSS and total memory at 1, 4 and 16 concurrent sessions. |
 | Operations | Cancel blocked I/O and qualify publisher restart cases. On sustained inserts, report p95 foreground commit time, p95 and oldest pending age, publish throughput and memory/WAL growth. Show backlog drains after recovery. |
-| Analytics | Complete SF10 q1–q10 and selective, wide, delete-heavy, partial-aggregate and correlated-rescan cases on the same pinned fixtures. Use at least five comparable warm runs and separate cold runs. Require exact results and completed canaries. Set latency and throughput targets on declared hardware after establishing a valid baseline. |
+| Analytics | Complete SF10 q1–q10 and selective, wide, delete-heavy, partial-aggregate and correlated-rescan cases on the same pinned fixtures. Use three comparable warm runs per arm ([RULES §10](RULES.md#10-cloud-and-runtime-evidence)) and separate cold runs. Require exact results and completed canaries. Set latency and throughput targets on declared hardware after establishing a valid baseline. |
 
 **Landing order.** First qualify COUNT and staged visibility or keep their affected paths gated. Then qualify lazy reads, cleanup, and request/memory telemetry. Use profile evidence to reduce repeated planning and add one exact batch-reduction path. Keep page indexes, broad aggregate support, compaction and shared caching as independent slices with their own tests. Complete M3 isolation and cloud parity as separate work, including real transport, credential rotation and the four-store fixture matrix. Follow the [TDD and smoke receipt requirements](10-testing.md#milestone-tdd-and-smoke-receipts) at every milestone.
+
+## Superseded
+
+2026-12-17 · The Analytics gate asked for at least five comparable warm runs. RULES §10 now caps a run at three timed samples per arm.

@@ -69,8 +69,8 @@ Check its phase and SQLSTATE locally. Diagnostics omit endpoint text.
   PostgreSQL join methods alongside the other effective settings.
   The runner checks each attachment, records statistics and holds the
   original reader settings, aggregate pull-up and zero parallel workers.
-  For each width it runs one warmup per arm and five alternating timed
-  pairs. The first timed pair starts with many files. Every attempt must
+  For each width it runs one warmup per arm and three alternating timed
+  pairs (RULES §10; receipts from 2026-12-13 recorded five). The first timed pair starts with many files. Every attempt must
   match the shipped SQL and SF10 result digest. A separate analyzed plan
   records planning and execution times, task counts and pruning.
 - Elapsed time includes result transfer. Cache deltas and logical origin
@@ -193,7 +193,8 @@ summaries, cache deltas and publication durations. This checks the writer source
 counts, basename hashes, bytes, group cuts and final pins against the
 reader receipts. Both hosts must use identical file hashes, columns,
 pins, codec, reader settings, source commit and wide digest. The
-comparison checks the warmup and all five results per arm again.
+comparison checks the warmup and every timed result per arm again,
+at the sample count each receipt recorded (at least three).
 Each host must use one backend and timestamp each attempt in the prescribed
 alternating order. Both sales scans must run once and examine exactly the
 recorded number of files and groups, with no groups pruned. A publication

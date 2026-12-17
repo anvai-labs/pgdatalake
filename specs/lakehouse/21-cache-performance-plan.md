@@ -1020,7 +1020,7 @@ on settings on held-out workloads before an automatic default is considered.
 | Wire and logical work | Count HEAD, whole, ranged and conditional attempts and retries separately. Record read, cache, provider/HTTP, decode and PostgreSQL time. Require equal-or-lower fetched bytes at the same coverage and lower applicable range attempts on a positive C.2 fixture. Record first-row and total elapsed time, RSS and spill. |
 | q1 | Target at least 40% fewer successful range reads on the positive workload. 171 to roughly 40–60 GETs is a stretch target for the measured layout. |
 | q9 | The pinned SF1 canary has zero touching projected-column pairs (§5.2.4). Five recorded pairs qualify within-column growth at this pin. Requalify other workloads and layouts before promoting a default. |
-| Sampling | Three pairs give an exploratory median and range. Five verified samples per arm support a qualified median. Use at least 100 per arm before reporting p95/p99. Record all failures and timeouts. |
+| Sampling | Three verified samples per arm give the median and range ([RULES §10](RULES.md#10-cloud-and-runtime-evidence)). Per-arm timing samples support no p95/p99 claim. Record all failures and timeouts. |
 
 After the SF1 paired receipt and explicit approval to generate SF10,
 repeat the same experiment on a pinned SF10 layout and one shaped profile.
@@ -1695,6 +1695,8 @@ counts at SF10 depend on file layout, projection, repeated opens and executor
 demand. Use the SF10 measurements in §3 for the qualified workload.
 
 ## Superseded
+
+2026-12-17 · The sampling row qualified a median at five verified samples per arm and p95/p99 at 100. RULES §10 now caps a run at three timed samples per arm, which report median and range only.
 
 2026-12-13. The original automatic data policy fixed every validation at
 one byte. Small conditional replies on one measured transport incurred

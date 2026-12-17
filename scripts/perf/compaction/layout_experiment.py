@@ -265,7 +265,7 @@ def main():
         if command == "measure":
             subparser.add_argument("--sql", type=Path, default=HERE / "guarded-q9.sql")
             subparser.add_argument("--oracle", type=Path, default=HERE / "oracle.json")
-            subparser.add_argument("--pairs", type=int, default=5)
+            subparser.add_argument("--pairs", type=int, default=3)  # RULES §10
             subparser.add_argument("--threads", type=int, default=4)
     args = parser.parse_args()
     try:
