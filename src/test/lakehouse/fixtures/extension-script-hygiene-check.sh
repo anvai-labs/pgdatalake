@@ -40,12 +40,19 @@ python3 -B "$here/extension_script_tables.py" "$sharedir"/lakehouse--*.sql
 
 base=$(psql -d "$db" -c "SELECT extversion FROM pg_extension WHERE extname = 'lakehouse';")
 psql -d "$db" -c "SET default_table_access_method = lakehouse; ALTER EXTENSION lakehouse UPDATE;"
-managed=$(psql -d "$db" -c "SELECT count(*) FROM pg_class c JOIN pg_am am ON am.oid = c.relam
-     WHERE c.relnamespace = 'lakehouse'::regnamespace
-       AND c.relkind IN ('r', 'p') AND am.amname <> 'heap';")
-[ "$managed" = "0" ] || { echo "extension tables that are not heap: $managed"; exit 1; }
-tables=$(psql -d "$db" -c "SELECT count(*) FROM pg_class c
-     WHERE c.relnamespace = 'lakehouse'::regnamespace AND c.relkind = 'r';")
+# the extension's own tables, wherever a script put them: its members
+members="FROM pg_class c JOIN pg_depend d ON d.classid = 'pg_class'::regclass
+     AND d.objid = c.oid AND d.deptype = 'e'
+     JOIN pg_extension e ON e.oid = d.refobjid AND e.extname = 'lakehouse'"
+managed=$(psql -d "$db" -c "SELECT count(*) $members JOIN pg_am am ON am.oid = c.relam
+     WHERE c.relkind IN ('r', 'p') AND am.amname <> 'heap';")
+[ "$managed" = "0" ] || {
+	echo "extension tables that are not heap: $managed"
+	psql -d "$db" -c "SELECT c.oid::regclass $members JOIN pg_am am ON am.oid = c.relam
+	     WHERE c.relkind IN ('r', 'p') AND am.amname <> 'heap';"
+	exit 1
+}
+tables=$(psql -d "$db" -c "SELECT count(*) $members WHERE c.relkind = 'r';")
 version=$(psql -d "$db" -c "SELECT extversion FROM pg_extension WHERE extname = 'lakehouse';")
 if [ "$version" = "$base" ]; then
 	update="no update from $base is available yet"

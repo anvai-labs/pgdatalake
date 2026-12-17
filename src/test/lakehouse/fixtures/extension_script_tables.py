@@ -7,16 +7,19 @@ table. Upgrade scripts are also executed under that setting by the shell
 check; this static pass covers the install script too.
 
 The reader keeps statement text only. It drops line comments, nested block
-comments, standard and E'' strings (with doubled quotes and backslash
-escapes), dollar-quoted bodies (tags may contain digits) and psql
+comments, standard and E'' strings (with doubled quotes, backslash escapes,
+and an E'' string's continuation across a newline), dollar-quoted bodies
+(tags may contain digits and non-ASCII letters) and psql
 meta-commands (from a backslash outside a literal to the end of its line,
 as psql reads them), leaving a placeholder for each so that neighbouring
 tokens never join. A double-quoted identifier is kept as a placeholder
 identifier. An unterminated string, identifier, comment or dollar body is
 an error, never a silent pass.
 
-Not covered: a CREATE TABLE inside CREATE SCHEMA ... or inside a DO body,
-and SELECT ... INTO. The scripts use none of them.
+Not covered statically: a CREATE TABLE inside CREATE SCHEMA ... or inside a
+DO body, and SELECT ... INTO. The scripts use none of them, and the shell
+check's update under the setting catches such a table in an upgrade script:
+it counts every table the extension owns, in any schema.
 
 Usage: extension_script_tables.py --self-test
        extension_script_tables.py SCRIPT...
@@ -25,7 +28,9 @@ Usage: extension_script_tables.py --self-test
 import re
 import sys
 
-TAG = re.compile(r"\$(?:[A-Za-z_][A-Za-z0-9_]*)?\$")
+TAG = re.compile(r"\$(?:[A-Za-z_\u0080-\U0010ffff][A-Za-z0-9_\u0080-\U0010ffff]*)?\$")
+# a string constant continues after whitespace that holds a newline
+CONTINUATION = re.compile(r"[ \t\r\f]*\n\s*'")
 CREATE_TABLE = re.compile(
     r"\s*CREATE\s+(?:(?:GLOBAL|LOCAL)\s+)?(?:(?:UNLOGGED|TEMPORARY|TEMP)\s+)?"
     r"TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?([^\s(]+)", re.I)
@@ -74,7 +79,10 @@ def statement_text(s):
                     i += 2
                 elif s[i] == "'":
                     i += 1
-                    break
+                    more = CONTINUATION.match(s, i)
+                    if not more:
+                        break
+                    i = more.end()      # the continuation keeps the escapes
                 else:
                     i += 1
             out.append(" '' ")
@@ -166,6 +174,14 @@ CASES = [
     ("CREATE TABLE t AS SELECT 1;", 1, 1),
     ("CREATE TABLE p (x int) PARTITION BY RANGE (x);", 1, 1),
     ("CREATE TEMP TABLE t (x int);", 1, 1),
+    ("CREATE/* c */TABLE lakehouse.bad (x int);", 1, 1),
+    ("CREATE TABLE t (x int) USING/**/heap;", 1, 0),
+    ("SELECT date'x\\'; CREATE TABLE t (x int);", 1, 1),
+    ("SELECT a$b$c FROM t; CREATE TABLE u (x int);", 1, 1),
+    ("COMMENT ON TABLE a IS E'a'\n'\\''; CREATE TABLE t (x int);", 1, 1),
+    ("COMMENT ON TABLE a IS 'a'\n'b;c'; CREATE TABLE t (x int) USING heap;", 1, 0),
+    ("CREATE FUNCTION f() RETURNS void AS $\u00e9$ SELECT 1; CREATE TABLE x (y int); $\u00e9$"
+     " LANGUAGE sql; CREATE TABLE t (x int) USING heap;", 1, 0),
 ]
 UNTERMINATED = [
     "COMMENT ON TABLE a IS 'open; CREATE TABLE t (x int);",
@@ -193,10 +209,27 @@ def self_test():
             failures.append("%r: an unterminated construct was accepted" % script)
         except Unterminated:
             pass
+    import contextlib
+    import io
+    import os
+    import tempfile
+    for script, want in [("CREATE TABLE t (x int) USING heap;", 0),
+                         ("CREATE TABLE t (x int);", 1),
+                         ("COMMENT ON TABLE a IS 'open;", 1)]:
+        fd, path = tempfile.mkstemp(suffix=".sql")
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                f.write(script)
+            with contextlib.redirect_stdout(io.StringIO()):
+                got = main([path])
+        finally:
+            os.unlink(path)
+        if got != want:
+            failures.append("main on %r: exit %r, want %r" % (script, got, want))
     for line in failures:
         print("self-test:", line)
     print("extension_script_tables self-test: %d cases, %d failures"
-          % (len(CASES) + len(UNTERMINATED), len(failures)))
+          % (len(CASES) + len(UNTERMINATED) + 3, len(failures)))
     return not failures
 
 
