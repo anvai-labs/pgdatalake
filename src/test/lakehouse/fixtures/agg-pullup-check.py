@@ -270,6 +270,8 @@ def main():
                 assert sql(name, other_q6).splitlines() == ["2|30.00"], sql(name, other_q6)
                 # outer of another handler over a lakehouse inner
                 check_plan(v2_q6.replace("FROM item i", "FROM item_other i"), expect_subplan=True)
+                # bare inner of another handler under a lakehouse outer
+                check_plan(v2_q6.replace("FROM item j", "FROM item_other j"), expect_subplan=True)
                 # CTE body of another handler (q1 family)
                 check_plan(q1_shape.replace("FROM events GROUP BY", "FROM events_other GROUP BY"),
                            expect_subplan=True)
