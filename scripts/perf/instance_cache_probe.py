@@ -388,6 +388,53 @@ def parse_size(text):
     return int(text)
 
 
+def funded_growth(db, traffic, size, files, expected, objects):
+    """Observe actual Parquet requests without cross-execution reuse."""
+    with closing(psycopg2.connect(dbname=db)) as conn, conn.cursor() as cur:
+        conn.autocommit = True
+        configure(cur, False)
+        cur.execute("SET lakehouse.cache_enabled=off")
+
+        def ranges(mode, short):
+            cur.execute("SET lakehouse.read_window_growth=%s", (mode,))
+            traffic.clear()
+            if short:
+                cur.execute("SELECT score, label FROM events LIMIT 1")
+                score, label = cur.fetchone()
+                assert 0 <= score < size and label == f"g{score // (size // files) % 3}"
+            else:
+                cur.execute(QUERY + "events")
+                assert tuple(map(int, cur.fetchone())) == expected
+            reads = {}
+            for path, part, length in traffic:
+                if path.endswith(".parquet"):
+                    assert part and length > 0, (path, part, length)
+                    reads.setdefault(path, []).append(length)
+            return reads
+
+        short = ranges("off", True)
+        assert len(short) == 1 and ranges("budgeted", True) == short, short
+        exact = ranges("off", False)
+        cur.execute("SET lakehouse.read_coalescing=off")
+        assert ranges("budgeted", False) == exact, "grew only part of the projection"
+        cur.execute("SET lakehouse.read_coalescing=on")
+        grown = ranges("budgeted", False)
+        assert len(exact) == files and exact.keys() == grown.keys()
+        first = next(iter(exact))
+        for path, lengths in exact.items():
+            assert sum(grown[path]) <= sum(lengths), (path, grown[path], lengths)
+            if path == first:
+                assert grown[path] == lengths, (path, grown[path], lengths)
+            else:
+                # Two exact footer reads and the entire projected run.
+                assert len(grown[path]) == 3 < len(lengths), (path, grown[path], lengths)
+                assert grown[path][:2] == lengths[:2]
+                # Every byte once except the leading PAR1 signature.
+                assert sum(grown[path]) == len(objects[path]) - 4, (path, grown[path])
+        print(json.dumps(dict(step="funded_growth", exact=sum(map(len, exact.values())),
+                              grown=sum(map(len, grown.values())))), flush=True)
+
+
 def budget_control(cur, traffic, size, files, denied, objects, route, preconditions):
     """The tracked budget (memory plan M1) on a preloaded server started with
     lakehouse.memory_budget = on and lakehouse.memory_total: the owner reports the cap, a scan's retention is
@@ -446,6 +493,8 @@ def budget_control(cur, traffic, size, files, denied, objects, route, preconditi
                           epoch=document["epoch"], records=document["records"],
                           held=document["retention_bytes"] + document["execution_bytes"])),
           flush=True)
+
+    funded_growth(db, traffic, size, files, expected, objects)
 
     # Keep the scan open after its first row to observe its live demand
     # window before checking that cursor close returns it.

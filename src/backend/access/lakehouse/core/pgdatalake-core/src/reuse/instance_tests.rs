@@ -648,3 +648,47 @@ fn a_declined_upload_leaves_no_body_or_resident_charge() {
     assert_eq!(server.memory()["refused"], 1);
     assert!(client.lookup([1; 32], 32, tag, 0, 8).is_none());
 }
+
+#[test]
+fn retained_projection_credit_follows_the_decoder_slice_and_protects_execution() {
+    use crate::memory::front::{flush_all, set_enabled, MINIMUM_WINDOW};
+    use crate::memory::read::{retain_projection, ReadBudget};
+    use crate::storage::StorageError;
+
+    let table = Table::new();
+    let server = Server::start(
+        1,
+        MINIMUM_WINDOW + 32_769,
+        MINIMUM_WINDOW,
+        table.bytes(),
+        &table,
+    );
+    super::set_owner(Some(&server.path));
+    set_enabled(true);
+    assert!(retain_projection(32_768, || Err(StorageError::ReadInterrupted)).is_err());
+    flush_all();
+    assert_eq!(server.memory()["retention_bytes"], 0);
+    let window = retain_projection(32_768, || {
+        assert_eq!(server.memory()["retention_bytes"], 32_769);
+        Ok(vec![7; 32_768])
+    })
+    .unwrap()
+    .unwrap();
+    let slice = window.slice(32_000..);
+    drop(window);
+    flush_all();
+    assert_eq!(server.memory()["retention_bytes"], 32_769);
+    assert!(
+        retain_projection(512, || panic!("a refused window performed I/O"))
+            .unwrap()
+            .is_none()
+    );
+    let execution = ReadBudget::start(None).unwrap().unwrap();
+    assert_eq!(server.memory()["execution_bytes"], MINIMUM_WINDOW);
+    std::thread::spawn(move || drop(slice)).join().unwrap();
+    flush_all();
+    assert_eq!(server.memory()["retention_bytes"], 0);
+    drop(execution);
+    flush_all();
+    assert_eq!(server.memory()["records"], 0);
+}

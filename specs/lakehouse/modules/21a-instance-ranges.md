@@ -262,8 +262,8 @@ footer. Demand reads claim bytes from this window before allocating. A
 request that needs additional credit gets an exact grant. Each response
 carries its claim through the final byte slice, including the backend copy
 of an owner reply. Sequential page-header reads use bounded chunks. The
-budgeted path holds off speculative footer, range, and row-group prefetch
-and coalescing until those paths can account for their overlapping buffers.
+budgeted path holds off speculative footer, multi-range and row-group
+prefetch. Only the complete projection below can coalesce under admission.
 The enabled path also skips remote Bloom-filter pruning. Metadata statistics
 continue to prune groups without allocating a remote Bloom-filter payload.
 With accounting disabled the adaptive reader uses its existing policy.
@@ -288,7 +288,41 @@ cannot be funded, drop the optional assembly and use the original exact
 read. Once a suffix request is issued, propagate failure without retrying
 the whole body. Count the known overlap as reused on successful assembly
 or reread on a successful full request. Failed requests contribute neither.
-This policy leaves speculative growth disabled.
+
+**Continued files (M2).** With admission enabled, a projected open has
+one slot for the demand header above or one complete projected range.
+Only an interruptible scan that has continued to another file can grow
+that slot. Require a growth mode that accepts the projection width, one
+row group, no row filter (pruning alone is allowed), no deletes, no loaded
+page index and no index page offsets. The initial file, even in bulk mode,
+uses demand reads.
+
+Plan one validated projected chunk or, with `read_coalescing=on`, one
+gapless run covering **all** projected chunks. A partial run could keep
+a decoder slice alive while another column needs execution credit. It
+could also lose unread pages as the decoder alternates between columns.
+The complete range must exceed 8 KiB and fit, with its tier byte, in the
+smaller of the mode's per-slot allowance and 256 KiB.
+
+Only the first request after planning can trigger the fill. Require
+sequential demand at the beginning of the range and obtain a separate
+retention grant before I/O. Refusal or an ineligible first request leaves
+the original demand path in place for that open. A failed fetch ends the
+read without an exact retry. Serve contained requests by slicing the
+payload. On a miss, remove the range and apply the same overlap and
+fallback rules as for a header. The final slice keeps the full charge
+after the open ends. Stopping early in a later file can leave bytes
+unread. Retention competes with other cached data under a tight cap.
+
+Size the execution reserve for concurrent projected opens, including
+paused cursors. A percentage can protect fewer bytes than one minimum
+window. In a two-cursor check with caches off, a 640 KiB cap and the
+default 25% reserve, the first cursor held 262,144 execution bytes and
+240,347 retention bytes. The second could not obtain its 256 KiB minimum
+and returned `53400`. Both opened with growth off or with an 832 KiB cap
+on this input. Larger pages and more readers can need more credit.
+Compare `read_window_growth=off` under pressure when concurrent opens
+or transferred bytes take priority over request count.
 
 An eager open obtains its exact length from the declared file size or a
 stat, reserves the whole payload before the body read, and rejects a
@@ -314,6 +348,7 @@ where it is returned; the sites outside the cap are named with their bound.
 | Owner: the copy a lookup hands out (both shapes) | before the copy is made | execution | after the copy is dropped, including on write failure |
 | Owner: a cold hit's promotion (`promote`) | the pool's exact plan | retention | carried by the file |
 | Owner: a refusal or a lower limit (`reclaim`) | — | — | resident data reclaimed oldest first; its credit returned before the refusal stands |
+| Continued projected range (`memory::read::retain_projection`) | before the range request, payload plus one tier byte | retention | final slot or decoder reference, including on early close, or immediately on read error |
 | Projected footer and demand buffers (`memory::read::ReadBudget`) | before the first data-body read; per-buffer debit from the open window or exact additional grant | execution | the last shared slice drops its debit; the window grant returns once the open and its outstanding slices are gone |
 | Eager Parquet payload | exact declared or stat length before the body read, checked against the response | execution | last shared slice |
 | Decoder scratch, Arrow/FFI batches, planner memo, transient metadata parsing, SDK transport chunks, executor memory, allocator retention, socket and kernel memory, page cache | outside the cap | — | reported separately by the harness (cgroup, PSS) |
@@ -866,6 +901,12 @@ eager delete files are admitted before they open. A manifest-only count
 takes no read-window credit. Workers may join an existing owner.
 
 ## Superseded
+
+2026-12-16 · M1 and the first M2 header reuse change deferred growth
+under admission until overlapping buffers could be charged correctly.
+One complete projected range now has its own retention grant through
+the last slice. Per-column replacement remains excluded because it can
+strand unread pages and displace a later column's execution credit.
 
 2026-12-16 · The first host recovery path waited for every booked backend
 to present itself. Idle cache holders blocked unrelated reads indefinitely

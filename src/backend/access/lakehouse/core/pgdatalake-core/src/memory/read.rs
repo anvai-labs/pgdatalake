@@ -121,12 +121,28 @@ impl Drop for WindowDebit {
     }
 }
 
-struct FundedBuffer {
-    bytes: Vec<u8>,
-    _permit: BufferPermit,
+/// Charge optional read-ahead (including the socket tier byte) before
+/// fetching. Only a refused reservation permits falling back to demand I/O.
+pub(crate) fn retain_projection(
+    length: u64,
+    read: impl FnOnce() -> Result<Vec<u8>, StorageError>,
+) -> Result<Option<Bytes>, StorageError> {
+    let front::Credit::Granted(id) = front::acquire(length.saturating_add(1)) else {
+        return Ok(None);
+    };
+    let permit = front::ReleaseOnDrop::new(id);
+    Ok(Some(Bytes::from_owner(FundedBuffer {
+        bytes: read()?,
+        _permit: permit,
+    })))
 }
 
-impl AsRef<[u8]> for FundedBuffer {
+struct FundedBuffer<P> {
+    bytes: Vec<u8>,
+    _permit: P,
+}
+
+impl<P> AsRef<[u8]> for FundedBuffer<P> {
     fn as_ref(&self) -> &[u8] {
         &self.bytes
     }
