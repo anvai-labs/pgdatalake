@@ -542,7 +542,25 @@ def main():
                     CREATE TABLE m_sales (id bigint, item_id bigint, grp varchar, amt numeric(9, 2))
                         USING lakehouse;
                     SELECT lakehouse.attach_table('m_sales'::regclass, '{ns}.sales', 's');
+                    CREATE TABLE m_sales_par (id bigint, item_id bigint, grp varchar, amt numeric(9, 2))
+                        USING lakehouse;
+                    SELECT lakehouse.attach_table('m_sales_par'::regclass, '{ns}.sales', 's');
+                    CREATE TABLE m_sales_par_child () INHERITS (m_sales_par) USING heap;
                 """)
+                # q6's item rows share one price, so its rows are empty on
+                # every face; the same shape over sales returns a row. The
+                # managed table and ONLY over a managed parent rewrite and
+                # return the foreign table's rows under both sources.
+                s_q6 = ("SELECT s.id, s.amt FROM sales s WHERE s.amt > 1.2 * "
+                        "(SELECT avg(j.amt) FROM sales j WHERE j.grp = s.grp) ORDER BY s.id")
+                want_rows = sql(name, "SET lakehouse.agg_pullup = off; " + s_q6)
+                assert want_rows == "15|500.00", want_rows
+                for source in ("m_sales", "ONLY m_sales_par"):
+                    managed = s_q6.replace("FROM sales s", f"FROM {source} s").replace(
+                        "FROM sales j", f"FROM {source} j")
+                    for run in (sql, sql_default):
+                        assert "SubPlan" not in run(name, "EXPLAIN (COSTS OFF) " + managed), source
+                        assert run(name, managed) == want_rows, source
                 par_q6 = v2_q6.replace("FROM item i", "FROM m_item_par i").replace(
                     "FROM item j", "FROM m_item_par j")
                 check_plan(par_q6, expect_subplan=True)
@@ -551,7 +569,6 @@ def main():
                 only_q6 = par_q6.replace("FROM m_item_par i", "FROM ONLY m_item_par i").replace(
                     "FROM m_item_par j", "FROM ONLY m_item_par j")
                 check_plan(only_q6, expect_subplan=False)
-                assert sql(name, only_q6) == sql(name, v2_q6), "ONLY over a managed parent"
                 m_body = q1_shape.replace(
                     "SELECT id, grp, sum(amt) AS t", "SELECT e.id, e.grp, sum(e.amt) AS t").replace(
                     "FROM events GROUP BY id, grp",

@@ -77,9 +77,9 @@ lakehouse_agg_pullup_guc_init(void)
  * non-strict outer comparison, OR/NOT-wrapped sublinks, correlated
  * alias off the top-level fromlist, parallel mode. Gate: only CTEs whose
  * body reads one of this extension's tables (foreign, or managed in the
- * fork) and no other handler's foreign table, inheritance or partition parent, other CTE, or function in
- * FROM (the per-row cost is high there; local-only CTEs keep stock
- * planning).
+ * fork) and no other handler's foreign table, inheritance or partition
+ * parent, other CTE, or function in FROM (the per-row cost is high there;
+ * local-only CTEs keep stock planning).
  */
 typedef struct AggPullupContext
 {
