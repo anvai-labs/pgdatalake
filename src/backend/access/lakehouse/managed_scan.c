@@ -96,7 +96,8 @@ static void lakehouse_managed_rescan_custom_scan(CustomScanState *node);
 static void lakehouse_managed_explain_custom_scan(CustomScanState *node,
 												  List *ancestors,
 												  ExplainState *es);
-static CustomPath *lakehouse_managed_make_path(RelOptInfo *rel,
+static CustomPath *lakehouse_managed_make_path(PlannerInfo *root,
+											   RelOptInfo *rel,
 											   Cost startup_cost,
 											   Cost total_cost,
 											   char *pred_json,
@@ -190,6 +191,7 @@ lakehouse_managed_set_rel_pathlist(PlannerInfo *root,
 	bool		narrows;
 	bool		parallel_ok;
 	bool		bound;
+	bool		appendrel_member;
 
 	if (prev_set_rel_pathlist_hook)
 		prev_set_rel_pathlist_hook(root, rel, rti, rte);
@@ -228,19 +230,24 @@ lakehouse_managed_set_rel_pathlist(PlannerInfo *root,
 	 * An appendrel member (a UNION ALL arm, an inheritance or partition
 	 * child) is confined like every other managed relation — core's partial
 	 * SeqScan of a member would fail the same way under a Parallel Append —
-	 * but the CustomScan and its twin are baserel features.
+	 * and is offered the serial CustomScan only: core has translated its
+	 * target list and quals to the member, so projection and pruning are the
+	 * member's own, as a foreign table's arm reads under a plain Append. A
+	 * parallel-aware member under Parallel Append is not offered.
 	 */
-	if (rel->reloptkind == RELOPT_OTHER_MEMBER_REL)
-		return;
+	appendrel_member = rel->reloptkind == RELOPT_OTHER_MEMBER_REL;
 
 	/*
 	 * Cheap declines first (no catalog I/O, no JSON): DML targets (positioned
 	 * UPDATE/DELETE decode the managed synthetic ctid from the plain TableAM
-	 * scan), inheritance children, TABLESAMPLE (the SampleScan path must stay
-	 * in the plan so the sampling semantics are preserved) and row-marked
-	 * relations (FOR UPDATE/SHARE).
+	 * scan; an inherited UPDATE/DELETE makes every child a result relation,
+	 * so the set is checked, not only the statement's target), inheritance
+	 * parents, TABLESAMPLE (the SampleScan path must stay in the plan so the
+	 * sampling semantics are preserved) and row-marked relations (FOR
+	 * UPDATE/SHARE; a child carries its own PlanRowMark).
 	 */
 	if (rti == (Index) root->parse->resultRelation ||
+		bms_is_member(rti, root->all_result_relids) ||
 		rte->inh ||
 		rte->tablesample != NULL ||
 		get_plan_rowmark(root->rowMarks, rti) != NULL)
@@ -268,7 +275,7 @@ lakehouse_managed_set_rel_pathlist(PlannerInfo *root,
 
 	/* Bound paths can carry an integer candidate to the certified pin. */
 	bound = lakehouse_rel_is_capture_bound(rte->relid);
-	if (bound && (!lakehouse_rowgroup_pruning || root->parse->commandType != CMD_SELECT ||
+	if (bound && (appendrel_member || !lakehouse_rowgroup_pruning || root->parse->commandType != CMD_SELECT ||
 				  root->parse->hasModifyingCTE || root->qual_security_level != 0 ||
 				  contain_volatile_functions((Node *) scan_clauses)))
 	{
@@ -298,7 +305,13 @@ lakehouse_managed_set_rel_pathlist(PlannerInfo *root,
 			n_visible++;
 	}
 
-	pred_json = lakehouse_build_predicate_json(tupdesc, scan_clauses, bound ? rti : 0);
+	{
+		/* A lateral reference is not this table's column (fdw_plan.c). */
+		List	   *own = lakehouse_clauses_of_rel(scan_clauses, rti);
+
+		pred_json = lakehouse_build_predicate_json(tupdesc, own, bound ? rti : 0);
+		list_free(own);
+	}
 	projection_attrs = lakehouse_projection_attrs(used_attrs);
 
 	/*
@@ -329,7 +342,8 @@ lakehouse_managed_set_rel_pathlist(PlannerInfo *root,
 	 */
 	narrows = pred_json != NULL ||
 		(projection_attrs != NIL && list_length(projection_attrs) < n_visible);
-	parallel_ok = !bound && rel->consider_parallel && !root->parse->hasModifyingCTE;
+	parallel_ok = !bound && !appendrel_member && rel->consider_parallel &&
+		bms_is_empty(rel->lateral_relids) && !root->parse->hasModifyingCTE;
 	if (!narrows && !parallel_ok)
 	{
 		list_free(scan_clauses);
@@ -374,7 +388,7 @@ lakehouse_managed_set_rel_pathlist(PlannerInfo *root,
 		}
 		if (parallel_workers > 0)
 		{
-			CustomPath *ppath = lakehouse_managed_make_path(rel, startup_cost,
+			CustomPath *ppath = lakehouse_managed_make_path(root, rel, startup_cost,
 															total_cost, pred_json,
 															projection_attrs, false);
 			double		divisor;
@@ -400,7 +414,7 @@ lakehouse_managed_set_rel_pathlist(PlannerInfo *root,
 
 	if (narrows)
 	{
-		cpath = lakehouse_managed_make_path(rel, startup_cost, total_cost,
+		cpath = lakehouse_managed_make_path(root, rel, startup_cost, total_cost,
 											pred_json, projection_attrs, bound);
 		add_path(rel, &cpath->path);
 	}
@@ -414,7 +428,8 @@ lakehouse_managed_set_rel_pathlist(PlannerInfo *root,
  * parallel_safe false); the planner hook marks its parallel twin.
  */
 static CustomPath *
-lakehouse_managed_make_path(RelOptInfo *rel, Cost startup_cost, Cost total_cost,
+lakehouse_managed_make_path(PlannerInfo *root, RelOptInfo *rel,
+							Cost startup_cost, Cost total_cost,
 							char *pred_json, List *projection_attrs, bool cut_candidate)
 {
 	CustomPath *cpath = makeNode(CustomPath);
@@ -422,11 +437,21 @@ lakehouse_managed_make_path(RelOptInfo *rel, Cost startup_cost, Cost total_cost,
 	cpath->path.pathtype = T_CustomScan;
 	cpath->path.parent = rel;
 	cpath->path.pathtarget = rel->reltarget;
-	cpath->path.param_info = NULL;
+
+	/*
+	 * Parameterized by the relation's lateral references, as core's SeqScan
+	 * is: createplan then replaces them with nestloop Params in the target
+	 * list and quals.  An unparameterized path would evict the SeqScan and
+	 * leave the outer Vars unbound (a lateral UNION ALL arm, a LEFT JOIN
+	 * LATERAL subquery).
+	 */
+	cpath->path.param_info = get_baserel_parampathinfo(root, rel,
+													   rel->lateral_relids);
 	cpath->path.parallel_aware = false;
 	cpath->path.parallel_safe = false;
 	cpath->path.parallel_workers = 0;
-	cpath->path.rows = rel->rows;
+	cpath->path.rows = cpath->path.param_info ?
+		cpath->path.param_info->ppi_rows : rel->rows;
 	cpath->path.pathkeys = NIL;
 	cpath->path.startup_cost = startup_cost;
 	cpath->path.total_cost = total_cost;
@@ -487,13 +512,16 @@ lakehouse_managed_plan_custom_path(PlannerInfo *root,
 	cscan->custom_plans = custom_plans;
 	cscan->custom_exprs = NIL;
 	cscan->custom_private = list_copy(best_path->custom_private);
-	if (boolVal(lthird(cscan->custom_private)) && lsecond(cscan->custom_private) != NIL)
+	if (lsecond(cscan->custom_private) != NIL)
 	{
 		Bitmapset  *used = NULL;
 
 		/*
 		 * Include the final target and executor rechecks, including join
-		 * keys.
+		 * keys, as lakehouse_GetForeignPlan does: the read projection comes
+		 * from what the plan evaluates. Core keeps a movable join clause's
+		 * Vars in the reltarget, so this agrees with the path-time projection
+		 * today; it is defence in depth.
 		 */
 		pull_varattnos((Node *) tlist, rel->relid, &used);
 		pull_varattnos((Node *) scan_clauses, rel->relid, &used);
