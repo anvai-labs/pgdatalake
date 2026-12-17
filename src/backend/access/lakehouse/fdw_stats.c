@@ -1518,11 +1518,11 @@ lakehouse_stats_rel_rows(Oid relid, const char *selector, int64 *rows_out)
  * receives every value unchanged.
  */
 static bool
-stat_conversion_exact(Form_pg_attribute attr, const PgDatalakeColumnStats *c)
+stat_conversion_exact(Form_pg_attribute attr, int32 type_code, uint32 precision, uint32 scale)
 {
 	int32		typmod = attr->atttypmod;
 
-	switch (c->type_code)
+	switch (type_code)
 	{
 		case PG_DATALAKE_STAT_TYPE_INT:
 			return attr->atttypid == INT4OID || attr->atttypid == INT8OID;
@@ -1546,8 +1546,8 @@ stat_conversion_exact(Form_pg_attribute attr, const PgDatalakeColumnStats *c)
 			if (typmod < 0)
 				return true;	/* numeric holds every decimal(38,s) */
 			typmod -= VARHDRSZ;
-			return ((typmod >> 16) & 0xffff) >= (int32) c->precision &&
-				(typmod & 0xffff) == (int32) c->scale;
+			return ((typmod >> 16) & 0xffff) >= (int32) precision &&
+				(typmod & 0xffff) == (int32) scale;
 		default:
 			return false;
 	}
@@ -1561,31 +1561,21 @@ stat_conversion_exact(Form_pg_attribute attr, const PgDatalakeColumnStats *c)
 bool
 lakehouse_scan_projection_exact(LakehouseExecState *scan, TupleDesc desc)
 {
-	uint64		fields = pg_datalake_scan_field_count(scan->session);
+	PgDatalakeProjectedType *columns;
+	bool		exact;
+	int			count = scan->projected_fields;
 
-	for (int p = 0; p < scan->projected_fields; p++)
-	{
-		Form_pg_attribute attr = TupleDescAttr(desc, scan->proj_attnos[p]);
-		uint64		match = fields;
-		PgDatalakeColumnStats column;
-
-		for (uint64 i = 0; i < fields; i++)
-		{
-			const char *name = pg_datalake_scan_field_name(scan->session, i);
-
-			if (name && strcmp(NameStr(attr->attname), name) == 0)
-			{
-				if (match != fields)
-					return false;
-				match = i;
-			}
-		}
-		if (match == fields ||
-			!pg_datalake_scan_column_stats_v2(scan->session, match, &column) ||
-			!stat_conversion_exact(attr, &column))
-			return false;
-	}
-	return scan->projected_fields > 0;
+	if (count == 0)
+		return false;
+	columns = palloc0_array(PgDatalakeProjectedType, count);
+	for (int p = 0; p < count; p++)
+		columns[p].name = NameStr(TupleDescAttr(desc, scan->proj_attnos[p])->attname);
+	exact = pg_datalake_scan_projection_types(scan->session, columns, count);
+	for (int p = 0; exact && p < count; p++)
+		exact = stat_conversion_exact(TupleDescAttr(desc, scan->proj_attnos[p]),
+									  columns[p].type_code, columns[p].precision, columns[p].scale);
+	pfree(columns);
+	return exact;
 }
 
 /*
@@ -1795,7 +1785,7 @@ lakehouse_stats_columns_exact(Query *query, RangeTblEntry *rte,
 				 */
 				if (!st->matched || st->ambiguous ||
 					strpbrk(NameStr(attr->attname), ";:") != NULL ||
-					!stat_conversion_exact(attr, &st->stat))
+					!stat_conversion_exact(attr, st->stat.type_code, st->stat.precision, st->stat.scale))
 					exact = false;
 			}
 		}

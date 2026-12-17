@@ -151,6 +151,9 @@ typedef struct LakehouseExecState
 	int			n_join_filters;
 	bool		join_bound_done;	/* all join_deps already checked for this
 									 * pass */
+	bool		join_projection_checked;	/* serial set admission, once per
+											 * probe */
+	bool		join_projection_exact;
 	bool		join_retired;	/* rescanned without fresh DSM: never pruned
 								 * again */
 	uint64		dsm_epoch;		/* leader: monotonic InitializeDSM pass number */
@@ -210,7 +213,7 @@ typedef struct LakehouseExecState
 extern bool lakehouse_scan_projection_exact(LakehouseExecState *scan, TupleDesc desc);
 extern void lakehouse_join_bound_init(void);
 extern void lakehouse_join_bound_rescan(LakehouseExecState *state);
-extern void lakehouse_join_bound_pull(LakehouseExecState *state);
+extern void lakehouse_join_bound_pull(LakehouseExecState *state, TupleDesc desc);
 extern void lakehouse_join_bound_dsm_init(LakehouseExecState *state,
 										  LakehouseShared *shared);
 extern void lakehouse_join_bound_dsm_worker(LakehouseExecState *state,

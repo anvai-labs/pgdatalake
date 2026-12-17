@@ -577,8 +577,7 @@ attach_hash_join(HashJoinState *join)
 	oldcxt = MemoryContextSwitchTo(build_scan->ss.ps.state->es_query_cxt);
 	build = palloc(sizeof(*build));
 	*build = binding;
-	/* A gap can contain a conversion error that the range would expose. */
-	if (!parallel_hash && lakehouse_scan_projection_exact(probe, probe_desc))
+	if (!parallel_hash)
 		for (int i = 0; i < build->nkeys; i++)
 			if (!build->keys[i].is_date)
 				build->keys[i].values = palloc_array(int64, PG_DATALAKE_INTEGER_SET_MAX);
@@ -779,7 +778,7 @@ lakehouse_join_bound_dsm_shutdown(LakehouseExecState *state)
  * the pass, join_bound_done short-circuits subsequent rows in O(1).
  */
 void
-lakehouse_join_bound_pull(LakehouseExecState *state)
+lakehouse_join_bound_pull(LakehouseExecState *state, TupleDesc desc)
 {
 	ListCell   *lc;
 	bool		before_first_pull = !state->probe_started;
@@ -821,6 +820,7 @@ lakehouse_join_bound_pull(LakehouseExecState *state)
 			LakehouseJoinKey *k = &build->keys[i];
 			uint64		keys;
 			bool		installed;
+			bool		complete_set;
 			int64		lo,
 						hi;
 
@@ -837,7 +837,20 @@ lakehouse_join_bound_pull(LakehouseExecState *state)
 			lo = (int64) pg_atomic_read_u64(&slots[k->slot].lo);
 			hi = (int64) pg_atomic_read_u64(&slots[k->slot].hi);
 			/* Never offer a prefix, or one participant's subset of a build. */
-			if (k->values && keys == k->keys && keys <= PG_DATALAKE_INTEGER_SET_MAX)
+			complete_set = k->values && keys == k->keys &&
+				keys <= PG_DATALAKE_INTEGER_SET_MAX && lo < hi;
+
+			/*
+			 * A gap can contain a conversion error that the range would
+			 * expose. Check once on demand. Only a serial probe can offer a
+			 * set and its first rescan permanently retires pruning.
+			 */
+			if (complete_set && !state->join_projection_checked)
+			{
+				state->join_projection_exact = lakehouse_scan_projection_exact(state, desc);
+				state->join_projection_checked = true;
+			}
+			if (complete_set && state->join_projection_exact)
 				installed = pg_datalake_join_add_keys(state->session, k->probe_column,
 													  k->values, keys);
 			else

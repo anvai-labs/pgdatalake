@@ -470,9 +470,13 @@ sample, extra build scan, plan change or event capture.
 For the PostgreSQL set path, require a unique field match and
 [lossless conversion](../../../src/backend/access/lakehouse/fdw_stats.c)
 for **every projected probe column** in the open scan's Iceberg schema.
-This check uses local metadata even for cached plans and recorded statistics.
-If the proof fails, keep the previous range coverage. A built-in input
-function can still raise an error on a row in a gap. For example, converting
+Check once per serial probe, on demand, when a completed integer build
+has at least two distinct keys and fits the cap. Resolve each projected name
+against the open schema, even for cached plans and recorded statistics.
+The check never walks data files or sums row counts. A scan under LIMIT 0
+does no projection proof. If the proof fails, keep the previous range
+coverage. A built-in input function can still raise an error on a row in a
+gap. For example, converting
 an Iceberg int to smallint can overflow, and an Iceberg string can contain
 a NUL that PostgreSQL text rejects. Unprojected columns need no conversion.
 This check governs the additional exclusions inside the range.

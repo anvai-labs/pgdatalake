@@ -530,9 +530,9 @@ lakehouse_IterateForeignScan(ForeignScanState *node)
 		return slot;
 	}
 
-	lakehouse_join_bound_pull(state);
-	state->probe_started = true;
 	tupdesc = node->ss.ss_currentRelation->rd_att;
+	lakehouse_join_bound_pull(state, tupdesc);
+	state->probe_started = true;
 
 	for (;;)
 	{

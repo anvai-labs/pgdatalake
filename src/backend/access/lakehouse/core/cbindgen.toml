@@ -153,6 +153,7 @@ include = [
     "pg_datalake_scan_task_file",
     "pg_datalake_scan_task_rows",
     "pg_datalake_scan_rows",
+    "pg_datalake_scan_projection_types",
     "pg_datalake_scan_column_stats_v2",
     "PgDatalakeColumnStats",
     "PgDatalakeStatVal",
