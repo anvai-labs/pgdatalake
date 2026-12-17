@@ -148,12 +148,17 @@ def parse_rules(text):
     exempt = (listed(governed["lakehouse"], "the lakehouse directories", start + 1)
               + listed(governed["repository"], "the repository's own files", start + 1))
 
-    entries, width = [], None
+    entries, width, fenced = [], None, False
     for index, line in enumerate(lines):
         body = line.lstrip(" ")
         number = start + index + 1
-        # A table row may be indented by up to three spaces; more makes it code.
-        if not body.startswith("|") or len(line) - len(body) > 3:
+        if body.startswith(("```", "~~~")):
+            fenced = not fenced
+        if fenced:
+            continue  # an illustration inside a code block, not the table
+        # GitHub renders a row indented by up to three spaces, and one that
+        # omits its leading pipe, as part of the table, so both are read here.
+        if len(line) - len(body) > 3 or "|" not in body:
             continue
         cells = [cell.strip() for cell in body.strip().strip("|").split("|")]
         if width is None:  # the header names the columns and fixes their number

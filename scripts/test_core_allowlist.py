@@ -333,6 +333,19 @@ class CoreAllowlistTest(unittest.TestCase):
         result = self.check(text=rules(rows))
         self.assertEqual(result.stderr, self.disagreement([], [self.entry(GRAMMAR)]))
 
+    def test_a_row_without_its_leading_pipe_is_read(self):
+        # GitHub renders a row that omits its leading pipe, so the check reads it.
+        rows = "\n".join(row.lstrip("| ") if row == BUILD else row
+                         for row in (GRAMMAR, COMMANDS, BUILD, TESTS))
+        self.change({"Makefile": BASE["Makefile"]})
+        result = self.check(text=rules(rows))
+        self.assertEqual(result.stderr, self.disagreement([], [self.entry(BUILD)]))
+
+    def test_a_table_inside_a_code_block_is_not_read(self):
+        block = "```\n| illustration | `not a path` | an example |\n```\n"
+        result = self.check(text=rules(ROWS + "\n" + block))
+        self.assertEqual(result.returncode, 0, result.stderr)
+
     def test_a_row_indented_as_code_is_not_read(self):
         row = "    | example | `not a path` | an illustration inside a code block |"
         result = self.check(text=rules(ROWS + "\n" + row))
@@ -458,7 +471,8 @@ class CoreAllowlistTest(unittest.TestCase):
         self.assertEqual(self.output("for-each-ref", where=fork), before[1])
         self.assertEqual(self.output("rev-parse", "--is-shallow-repository", where=fork), "false")
         self.assertFalse((fork / ".git" / "FETCH_HEAD").exists())
-        absent = subprocess.run(["git", "-C", str(fork), "cat-file", "-e", self.base + "^{commit}"])
+        absent = subprocess.run(["git", "-C", str(fork), "cat-file", "-e", self.base + "^{commit}"],
+                                capture_output=True)
         self.assertNotEqual(absent.returncode, 0)
 
     def test_the_fetch_takes_trees_only_and_runs_outside_the_repository(self):
