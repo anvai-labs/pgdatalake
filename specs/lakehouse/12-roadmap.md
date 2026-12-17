@@ -95,7 +95,10 @@ define the seam tests that must pass before production wiring.
   showing file/row-group pruning.
 
 ## M2 — Managed tables, writes (3–5 weeks)
-- `lakehouse` TableAM: CREATE/ALTER/DROP, `pg_am` bootstrap row + allowlist patches
+- `lakehouse` TableAM: CREATE/ALTER/DROP; the access method is registered by
+  the extension, and RULES §3 lists the core patches *(2026-12-17: this said
+  "`pg_am` bootstrap row + allowlist patches". No bootstrap row is in the
+  tree; spec 02 records how the access method is registered.)*
 - Write path: batch accumulator, Parquet writer, snapshot commit protocol with
   requirements + retry (doc 07 §2), overlay for own-writes visibility
 - INSERT, UPDATE (COW), DELETE (COW), TRUNCATE, MERGE
