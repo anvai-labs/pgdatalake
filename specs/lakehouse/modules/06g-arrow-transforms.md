@@ -1,8 +1,8 @@
 # Arrow transformations on published Iceberg inputs
 
 **2026-12-16 · Proposed roadmap.** Ship a streaming Arrow path first.
-Anvai Lake I/O has a native scan engine that can run without DataFusion
-or PostgreSQL. A general relational engine needs additional operators,
+Anvai Lake I/O has a native scan path that can run without DataFusion
+or PostgreSQL. It is a reader, not an engine ([06h](06h-lake-io-frame.md#what-may-be-claimed)). A general relational engine needs additional operators,
 planning, execution and resource controls. Keep those responsibilities
 separate so a Python job can still install a small Reader.
 
@@ -92,7 +92,7 @@ its own adapter.
    the last reference, plus outputs and scratch, and release on error.
    PostgreSQL may use a kernel on visible rows when it proves equivalence.
    It must not run Python callbacks on a reader thread.
-3. **Host transformation API.** Offer a declared-schema iterator map,
+3. **Transformation API (moved to the Frame by 06h).** Offer a declared-schema iterator map,
    following Spark's [mapInArrow](https://spark.apache.org/docs/latest/api/python/reference/pyspark.sql/api/pyspark.sql.DataFrame.mapInArrow.html)
    model. Input and output batch boundaries and row counts may differ.
    Test zero, one and many outputs per batch, wrong types, excess memory,
@@ -100,7 +100,7 @@ its own adapter.
    Pull on demand with byte and batch credits. A Python callback that
    retains unbounded memory requires process isolation or a trusted job.
    A local callback smoke test establishes no distributed compatibility.
-4. **Host actions and recovery.** Separate row-wise `foreach` and
+4. **Actions and recovery (moved to the Frame by 06h).** Separate row-wise `foreach` and
    [foreachPartition](https://spark.apache.org/docs/latest/api/python/reference/pyspark.sql/api/pyspark.sql.DataFrame.foreachPartition.html)
    from maps. Invoke a partition action once per scheduled partition
    attempt, including an empty partition, with a stream of batches.
