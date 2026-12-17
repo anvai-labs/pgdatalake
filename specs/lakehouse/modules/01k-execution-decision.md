@@ -49,10 +49,23 @@ a particular build includes.
 | Package | Consumes | Produces | Cannot establish |
 |---|---|---|---|
 | 01f execution research | 01e and 02d | Alternatives and investment gates | Automatic routing |
-| 01g worker handoff | Verified selection and independent enrollment of one alias | Public run-bound descriptor for that input. The consuming engine plans the ordered inventory and issues its own split tickets. | A portable split index or permission on a later request |
+| 01g worker handoff | Verified selection and independent enrollment of one alias | Public run-bound descriptor for that input. The authorizing host mints ScanUnits: the descriptor with its split ticket (amended 2026-12-17, see below). | Permission on a later request |
 | 01h integer aggregate | 01g, immutable file and delete evidence | Optional per-file typed state | A current result or grant |
 | 01i sharing | 01h and independently verified scope per caller | One concurrent build per eligible key, bounded waiters and retention | Admission of arbitrary jobs |
 | 01j job admission and templates | Host lane identity and 01i limits | Bounded starts and optional projection reuse | Reuse of data or authorization from a template hit |
+
+**2026-12-17 · Amended by [06h F2](06h-lake-io-frame.md#foundational-items).**
+The 01g descriptor and its split ticket travel together as a ScanUnit.
+Only the host that authorized the statement or job mints one. A ScanUnit binds
+an inventory digest, a tile interval, the attempt epoch and a grant
+generation reference under a tag that host can verify. It still conveys
+no permission. Before any data-object request, each executor verifies
+the tag, rechecks the live grant and checks the inventory digest against
+an inventory it trusts: one re-derived from the pin, or one exported by
+the same host, such as the leader's DSM plan export for parallel
+workers. 01k's deferral of a new scheduler, shuffle, spill format and
+shared package is unchanged, except that the 01g descriptor and ticket
+contract moves into the Lake I/O contracts crate ([06a](06a-release-contract.md)).
 
 01k governs the comparison across these packages. [Decision gates](#decision-gates)
 1–3 define the shared execution evidence for proposed 01f step C. Gate 4
@@ -246,3 +259,12 @@ keeps the entire job reservation charged, including when worker setup
 fails. Only a new admission can start another job. Durable publication
 and winner recovery
 remain host decisions outside this experiment.
+
+## Superseded
+
+**2026-12-17 · Split tickets stay inside the consuming engine.** The 01g
+row said the consuming engine issues its own split tickets and that no
+portable split index exists. [06h F2](06h-lake-io-frame.md#foundational-items)
+makes the ticket portable as part of a host-minted ScanUnit, so a host can
+hand units to executors in other processes. Authority still comes only
+from the live grant at each executor.

@@ -131,6 +131,17 @@ Use the existing [E1 to E3 handoff](02d-embedded-published-reader.md#work-packag
 These letters describe dependencies for this transition only. They do not
 renumber the [milestones](../12-roadmap.md).
 
+**2026-12-17 · Layering and Frame.** [06h](06h-lake-io-frame.md#revised-delivery-order)
+fixes the crate layers, the Arrow contract, the ScanUnit and the host
+ports before the Reader crate is extracted. Its Groups 3 to 5 refine
+step B, Groups 5 and 8 refine step C, Group 8 refines step D and Group 9
+refines step E. The Reader ships first: the optional Frame has its own
+later release line (Group 8F), and the Writer keeps its own track. It adds an
+optional Frame for partition-local transforms that runs one ScanUnit on
+the caller's thread. Hosts keep every scheduler and exchange. This keeps
+the 01k deferral and the [statement](#owners-and-contracts) that package
+qualification needs no new scheduler or exchange.
+
 | Step and owner | First failure to exercise | Exit and what it unlocks |
 |---|---|---|
 | A · storage and qualification | Same-size replacement at the same path under a retained snapshot, then eviction or owner loss | Record the existing limitation. For each **new** shared profile require [generation evidence](#generation-evidence) on cold, warm, racing and reopened paths. Block unsupported exact reads. A narrow local rejection test alone cannot qualify a profile. |
@@ -365,3 +376,9 @@ combined library and public paths compatible. The probe uses the same
 source files with a smaller crate root to detect imports from omitted
 modules. It covers one prerequisite for B. It cannot select a production
 artifact, certify read-only access or qualify a host.
+
+**2026-12-17 · Two components only.** "Component and format boundaries"
+named Reader and Writer as the only Anvai Lake I/O components.
+[06h](06h-lake-io-frame.md) adds an optional Frame component above them,
+for partition-local transforms, with its own release line. Reader and
+Writer stay independently selectable.

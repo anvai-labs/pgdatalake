@@ -33,11 +33,13 @@ Follow [06f](modules/06f-portable-planning.md) for the first independent
 planning crate, embedded comparison and conditions for further extraction.
 Keep release and source migration gated by 06e.
 
-**Arrow DataFrames · 2026-12-16**
+**Arrow DataFrames · 2026-12-16, layering 2026-12-17**
 
 Follow [06g](modules/06g-arrow-transforms.md) for a streaming ProximaDB
-DataFrame source, then shared typed kernels, iterator maps and retry-safe
-partition actions. Keep the standalone Reader usable without DataFusion.
+DataFrame source, then [06h](modules/06h-lake-io-frame.md) for the Lake
+I/O layers, Arrow contract, ScanUnit, host ports and the optional Frame
+with shared typed kernels, iterator maps and retry-safe partition
+actions. Keep the standalone Reader usable without DataFusion.
 
 **SF10 performance qualification · 2026-12-13**
 
