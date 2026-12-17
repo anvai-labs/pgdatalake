@@ -305,7 +305,9 @@ manifest fetch, and one storage handle. The handle is one object-store client
 and one `scope_id`, so the existing `BlockCache` serves what the statement
 already read whenever a later scan reads it again; there is no new cache.
 Scans through one catalog endpoint, warehouse and token share its config
-response and its HTTP client. A write session takes that client too and
+response and its HTTP client. (Since 2026-12-17 the walks of one planning
+cycle share it too, and with `lakehouse.cache_catalog_config` the statements
+of one backend: [below](#the-catalogs-configuration-across-planning-and-statements--2026-12-17).) A write session takes that client too and
 always asks the catalog afresh. A selector (`FOR … AS OF`) resolves inside
 the observation.
 
@@ -386,8 +388,10 @@ defines the per-open checks and the limits on request savings.
 observes one snapshot. Before, a commit by another engine between two scans
 of one statement could be seen by the later scan and not by the earlier one.
 Across statements nothing changes: the first scan of each statement observes
-the catalog afresh, and nothing that runs between a cursor's fetches changes
-what the cursor reads.
+the catalog afresh (its table, metadata and manifests; the catalog's
+configuration response may be the backend's since 2026-12-17, see below),
+and nothing that runs between a cursor's fetches changes what the cursor
+reads.
 
 **Measured.** Same drill, same origin, the reuse setting the only
 difference. The two settings were measured in pairs in one backend, which
@@ -435,6 +439,50 @@ What this establishes:
    statement makes its own walk as well: two scans of one table, two walks.
 6. **A single-scan statement is unchanged.** There is nothing for it to
    share, and every HEAD remains: that is slice 2.
+
+### The catalog's configuration across planning and statements · 2026-12-17
+
+Two things above are widened, and nothing else is.
+
+**Inside one planning cycle.** The host opens a planning scope when a
+planning cycle of the default statistics source begins and closes it when
+the cycle ends, on error too (`fdw_stats.c`, `lakehouse_stats_planner`). The
+table walks the planner makes with no statement running — the statistics
+heads of `dynamic` — take from it the configuration response the first of
+them fetched. A cycle nested in another (a function the planner inlines
+or evaluates) shares the outer cycle's scope, as it shares its statistics
+memo. A plan over T tables costs one configuration request and T
+load-table requests; before it cost T of each. The scope holds
+configurations only: no table observation and no storage handle enters it,
+nothing of it survives the cycle, and no executor finds it. With
+`lakehouse.reuse_scope = off` it shares nothing, as a scan outside the
+executor shares nothing.
+
+**Across the statements of one backend.** `lakehouse.cache_catalog_config`
+(`USERSET`, default `on`) lets a backend keep each catalog's configuration
+response — for one catalog endpoint, warehouse and bearer token — from one
+statement to the next. A walk that finds no configuration in its
+statement's scope or its planning cycle's takes what the backend learned
+instead of asking: the first statement of a backend asks once, later
+statements of that backend do not. The memory is the backend's own: no
+other backend, and no parallel worker, reads it. Turning the setting off
+and on again starts it empty, since nothing replaced what it held while it
+was off. What a statement does for
+itself is unchanged: its first scan of a table loads the table and reads
+the metadata and the manifests afresh ("What changes for rows" above). The
+memory is dropped when a load-table request fails, so a table the catalog
+refuses or no longer knows costs the next statement one configuration
+request. A configuration that carries storage keys (`s3.access-key-id`,
+`s3.secret-access-key`, `s3.session-token`) is never kept: a catalog that
+vends credentials ends their life on its own schedule, and the client does
+not read `s3.expiration`. The key is the client's statement key, so another
+token, warehouse or endpoint never finds an entry. A client made with a
+token provider shares nothing, here as everywhere. With the setting off
+every walk that finds no configuration in a scope asks, as before; the baseline
+formula of §2 (S configuration and S load-table requests per statement) is
+that shape, and the smoke pins it (`SETTINGS`).
+
+**Measured** (2026-12-17, [receipt](modules/fixtures/catalog-request-budget-2026-12-17.json), `scripts/perf/catalog_request_budget.py`). 7 TPC-DS queries (q4, q14, q72 and q96 at SF10; q4, q24 and q96 at SF1), one backend per scale, default settings, EXPLAIN and then three executions each, tip `19aab52b86e` against this change. Planning alone: 33 configuration and 33 load-table requests before, 2 and 33 after (the first plan of each backend asks once). The 21 executions, their own planning included: 120 configuration and 198 load-table requests before, 0 and 198 after. A statement over T tables went from T + 1 configuration and 2T load-table requests to none and 2T. Median times are unchanged within the samples' spread: this catalog answers in milliseconds, so the change is in requests, which a remote or metered catalog charges for.
 
 ### Scoped PostgreSQL reads · proposed 2026-12-13
 
@@ -1166,7 +1214,8 @@ observation under REPEATABLE READ.
 ## 9. The defaults (2026-12-06)
 
 `lakehouse.reuse_scope` is `statement` and `lakehouse.skip_file_head` is `on`
-in a session that sets neither. The owner decided this on the evidence
+in a session that sets neither; `lakehouse.cache_catalog_config` is `on`
+(2026-12-17, §4). The owner decided this on the evidence
 below. A session that wants the earlier behavior sets one or both off.
 
 Three ways back need no restart, and each must return to the defaults in the
@@ -1559,6 +1608,16 @@ handle from its checked mapping and validates the retained candidate
 under that handle. Recorded direct S3 uses a separate opted-in host
 budget and an independent lease on each open. Preserve §4 statement
 scope and the per-handle block cache lifetime.
+
+## Superseded · 2026-12-17
+
+“Every walk that finds no statement scope fetches the configuration
+itself,” and, in module 06d, “a plan makes two catalog requests per table.”
+Since 2026-12-17 the walks of one planning cycle share one configuration
+response, and a backend keeps a catalog's configuration across its
+statements unless `lakehouse.cache_catalog_config` is off (§4, "The catalog's
+configuration across planning and statements"). The load-table request of
+every walk is unchanged.
 
 ## Superseded · 2026-12-15
 

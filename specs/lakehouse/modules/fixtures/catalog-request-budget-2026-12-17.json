@@ -1,0 +1,555 @@
+{
+ "receipt": "catalog-request-budget",
+ "date": "2026-12-17",
+ "spec": "specs/lakehouse/23-reader-reuse.md#the-catalogs-configuration-across-planning-and-statements--2026-12-17",
+ "runner": "scripts/perf/catalog_request_budget.py",
+ "method": "One private cluster on the workstation, the SF1 and SF10 TPC-DS tables of the qualification rig attached as unbound foreign tables (29 each), default settings. Each arm is one release build serving that cluster; per database one backend, the queries in the order listed, per query EXPLAIN alone, then three timed executions (RULES \u00a710) with the request ledger reset before each window. The tip arm ran first; its first execution of each query found colder caches, which is why its maxima are higher. The after build differs from the measured branch head only in a setting's description string.",
+ "before": {
+  "arm": "tip",
+  "build": "19aab52b86e17766d42e75b4c8dc2671d7552d0b",
+  "settings": {
+   "sf10": {
+    "lakehouse.reuse_scope": "statement",
+    "lakehouse.stats_source": "dynamic",
+    "max_parallel_workers_per_gather": "2",
+    "statement_timeout": "600000",
+    "work_mem": "4096"
+   },
+   "sf1": {
+    "lakehouse.reuse_scope": "statement",
+    "lakehouse.stats_source": "dynamic",
+    "max_parallel_workers_per_gather": "2",
+    "statement_timeout": "600000",
+    "work_mem": "4096"
+   }
+  }
+ },
+ "after": {
+  "arm": "branch",
+  "build": "16478f91a42865319b357fb0ba8bfca679af25de",
+  "settings": {
+   "sf10": {
+    "lakehouse.cache_catalog_config": "on",
+    "lakehouse.reuse_scope": "statement",
+    "lakehouse.stats_source": "dynamic",
+    "max_parallel_workers_per_gather": "2",
+    "statement_timeout": "600000",
+    "work_mem": "4096"
+   },
+   "sf1": {
+    "lakehouse.cache_catalog_config": "on",
+    "lakehouse.reuse_scope": "statement",
+    "lakehouse.stats_source": "dynamic",
+    "max_parallel_workers_per_gather": "2",
+    "statement_timeout": "600000",
+    "work_mem": "4096"
+   }
+  }
+ },
+ "totals": {
+  "before": {
+   "plan": {
+    "catalog_config_gets": 33,
+    "catalog_load_table_gets": 33,
+    "catalog_list_gets": 0
+   },
+   "statement": {
+    "catalog_config_gets": 120,
+    "catalog_load_table_gets": 198,
+    "catalog_list_gets": 0
+   },
+   "statements": 21
+  },
+  "after": {
+   "plan": {
+    "catalog_config_gets": 2,
+    "catalog_load_table_gets": 33,
+    "catalog_list_gets": 0
+   },
+   "statement": {
+    "catalog_config_gets": 0,
+    "catalog_load_table_gets": 198,
+    "catalog_list_gets": 0
+   },
+   "statements": 21
+  }
+ },
+ "queries": [
+  {
+   "database": "sf10",
+   "query": 4,
+   "before": {
+    "plan": {
+     "catalog_config_gets": 5,
+     "catalog_load_table_gets": 5,
+     "catalog_list_gets": 0
+    },
+    "statement": [
+     {
+      "catalog_config_gets": 6,
+      "catalog_load_table_gets": 10,
+      "catalog_list_gets": 0
+     },
+     {
+      "catalog_config_gets": 6,
+      "catalog_load_table_gets": 10,
+      "catalog_list_gets": 0
+     },
+     {
+      "catalog_config_gets": 6,
+      "catalog_load_table_gets": 10,
+      "catalog_list_gets": 0
+     }
+    ],
+    "median_s": 12.938,
+    "range_s": [
+     11.764,
+     22.433
+    ],
+    "samples": 3
+   },
+   "after": {
+    "plan": {
+     "catalog_config_gets": 1,
+     "catalog_load_table_gets": 5,
+     "catalog_list_gets": 0
+    },
+    "statement": [
+     {
+      "catalog_config_gets": 0,
+      "catalog_load_table_gets": 10,
+      "catalog_list_gets": 0
+     },
+     {
+      "catalog_config_gets": 0,
+      "catalog_load_table_gets": 10,
+      "catalog_list_gets": 0
+     },
+     {
+      "catalog_config_gets": 0,
+      "catalog_load_table_gets": 10,
+      "catalog_list_gets": 0
+     }
+    ],
+    "median_s": 11.649,
+    "range_s": [
+     11.622,
+     12.069
+    ],
+    "samples": 3
+   },
+   "digest": [
+    100,
+    "5564351336df22791c64df4dc46b88a562e8a66a91e57859e6874310215d4d92"
+   ]
+  },
+  {
+   "database": "sf10",
+   "query": 14,
+   "before": {
+    "plan": {
+     "catalog_config_gets": 5,
+     "catalog_load_table_gets": 5,
+     "catalog_list_gets": 0
+    },
+    "statement": [
+     {
+      "catalog_config_gets": 6,
+      "catalog_load_table_gets": 10,
+      "catalog_list_gets": 0
+     },
+     {
+      "catalog_config_gets": 6,
+      "catalog_load_table_gets": 10,
+      "catalog_list_gets": 0
+     },
+     {
+      "catalog_config_gets": 6,
+      "catalog_load_table_gets": 10,
+      "catalog_list_gets": 0
+     }
+    ],
+    "median_s": 10.514,
+    "range_s": [
+     10.108,
+     14.96
+    ],
+    "samples": 3
+   },
+   "after": {
+    "plan": {
+     "catalog_config_gets": 0,
+     "catalog_load_table_gets": 5,
+     "catalog_list_gets": 0
+    },
+    "statement": [
+     {
+      "catalog_config_gets": 0,
+      "catalog_load_table_gets": 10,
+      "catalog_list_gets": 0
+     },
+     {
+      "catalog_config_gets": 0,
+      "catalog_load_table_gets": 10,
+      "catalog_list_gets": 0
+     },
+     {
+      "catalog_config_gets": 0,
+      "catalog_load_table_gets": 10,
+      "catalog_list_gets": 0
+     }
+    ],
+    "median_s": 10.578,
+    "range_s": [
+     10.12,
+     11.481
+    ],
+    "samples": 3
+   },
+   "digest": [
+    100,
+    "fb7b4f3e2e3d86a1f263fad94af1dced939a287a7ce2fbebf842eae90bd3375d"
+   ]
+  },
+  {
+   "database": "sf10",
+   "query": 72,
+   "before": {
+    "plan": {
+     "catalog_config_gets": 6,
+     "catalog_load_table_gets": 6,
+     "catalog_list_gets": 0
+    },
+    "statement": [
+     {
+      "catalog_config_gets": 7,
+      "catalog_load_table_gets": 12,
+      "catalog_list_gets": 0
+     },
+     {
+      "catalog_config_gets": 7,
+      "catalog_load_table_gets": 12,
+      "catalog_list_gets": 0
+     },
+     {
+      "catalog_config_gets": 7,
+      "catalog_load_table_gets": 12,
+      "catalog_list_gets": 0
+     }
+    ],
+    "median_s": 2.591,
+    "range_s": [
+     2.557,
+     5.271
+    ],
+    "samples": 3
+   },
+   "after": {
+    "plan": {
+     "catalog_config_gets": 0,
+     "catalog_load_table_gets": 6,
+     "catalog_list_gets": 0
+    },
+    "statement": [
+     {
+      "catalog_config_gets": 0,
+      "catalog_load_table_gets": 12,
+      "catalog_list_gets": 0
+     },
+     {
+      "catalog_config_gets": 0,
+      "catalog_load_table_gets": 12,
+      "catalog_list_gets": 0
+     },
+     {
+      "catalog_config_gets": 0,
+      "catalog_load_table_gets": 12,
+      "catalog_list_gets": 0
+     }
+    ],
+    "median_s": 2.592,
+    "range_s": [
+     2.585,
+     4.189
+    ],
+    "samples": 3
+   },
+   "digest": [
+    100,
+    "56d0f6235ed65cca6163948e08888c7eb6c0f562c968cbff2eb0dc44e8bf0925"
+   ]
+  },
+  {
+   "database": "sf10",
+   "query": 96,
+   "before": {
+    "plan": {
+     "catalog_config_gets": 3,
+     "catalog_load_table_gets": 3,
+     "catalog_list_gets": 0
+    },
+    "statement": [
+     {
+      "catalog_config_gets": 4,
+      "catalog_load_table_gets": 6,
+      "catalog_list_gets": 0
+     },
+     {
+      "catalog_config_gets": 4,
+      "catalog_load_table_gets": 6,
+      "catalog_list_gets": 0
+     },
+     {
+      "catalog_config_gets": 4,
+      "catalog_load_table_gets": 6,
+      "catalog_list_gets": 0
+     }
+    ],
+    "median_s": 1.085,
+    "range_s": [
+     1.083,
+     1.17
+    ],
+    "samples": 3
+   },
+   "after": {
+    "plan": {
+     "catalog_config_gets": 0,
+     "catalog_load_table_gets": 3,
+     "catalog_list_gets": 0
+    },
+    "statement": [
+     {
+      "catalog_config_gets": 0,
+      "catalog_load_table_gets": 6,
+      "catalog_list_gets": 0
+     },
+     {
+      "catalog_config_gets": 0,
+      "catalog_load_table_gets": 6,
+      "catalog_list_gets": 0
+     },
+     {
+      "catalog_config_gets": 0,
+      "catalog_load_table_gets": 6,
+      "catalog_list_gets": 0
+     }
+    ],
+    "median_s": 1.084,
+    "range_s": [
+     1.064,
+     1.119
+    ],
+    "samples": 3
+   },
+   "digest": [
+    1,
+    "73625a6226fa73e16234ec1cd2ba15156bd0598767085fa0669b426bae40c78a"
+   ]
+  },
+  {
+   "database": "sf1",
+   "query": 4,
+   "before": {
+    "plan": {
+     "catalog_config_gets": 5,
+     "catalog_load_table_gets": 5,
+     "catalog_list_gets": 0
+    },
+    "statement": [
+     {
+      "catalog_config_gets": 6,
+      "catalog_load_table_gets": 10,
+      "catalog_list_gets": 0
+     },
+     {
+      "catalog_config_gets": 6,
+      "catalog_load_table_gets": 10,
+      "catalog_list_gets": 0
+     },
+     {
+      "catalog_config_gets": 6,
+      "catalog_load_table_gets": 10,
+      "catalog_list_gets": 0
+     }
+    ],
+    "median_s": 2.872,
+    "range_s": [
+     2.862,
+     5.018
+    ],
+    "samples": 3
+   },
+   "after": {
+    "plan": {
+     "catalog_config_gets": 1,
+     "catalog_load_table_gets": 5,
+     "catalog_list_gets": 0
+    },
+    "statement": [
+     {
+      "catalog_config_gets": 0,
+      "catalog_load_table_gets": 10,
+      "catalog_list_gets": 0
+     },
+     {
+      "catalog_config_gets": 0,
+      "catalog_load_table_gets": 10,
+      "catalog_list_gets": 0
+     },
+     {
+      "catalog_config_gets": 0,
+      "catalog_load_table_gets": 10,
+      "catalog_list_gets": 0
+     }
+    ],
+    "median_s": 2.905,
+    "range_s": [
+     2.826,
+     5.056
+    ],
+    "samples": 3
+   },
+   "digest": [
+    7,
+    "60ed8db1691b0d5f0ffe493cecac2cc37f073f8d41f15157ff44e9c6da5bc6f1"
+   ]
+  },
+  {
+   "database": "sf1",
+   "query": 24,
+   "before": {
+    "plan": {
+     "catalog_config_gets": 6,
+     "catalog_load_table_gets": 6,
+     "catalog_list_gets": 0
+    },
+    "statement": [
+     {
+      "catalog_config_gets": 7,
+      "catalog_load_table_gets": 12,
+      "catalog_list_gets": 0
+     },
+     {
+      "catalog_config_gets": 7,
+      "catalog_load_table_gets": 12,
+      "catalog_list_gets": 0
+     },
+     {
+      "catalog_config_gets": 7,
+      "catalog_load_table_gets": 12,
+      "catalog_list_gets": 0
+     }
+    ],
+    "median_s": 2.281,
+    "range_s": [
+     2.277,
+     3.081
+    ],
+    "samples": 3
+   },
+   "after": {
+    "plan": {
+     "catalog_config_gets": 0,
+     "catalog_load_table_gets": 6,
+     "catalog_list_gets": 0
+    },
+    "statement": [
+     {
+      "catalog_config_gets": 0,
+      "catalog_load_table_gets": 12,
+      "catalog_list_gets": 0
+     },
+     {
+      "catalog_config_gets": 0,
+      "catalog_load_table_gets": 12,
+      "catalog_list_gets": 0
+     },
+     {
+      "catalog_config_gets": 0,
+      "catalog_load_table_gets": 12,
+      "catalog_list_gets": 0
+     }
+    ],
+    "median_s": 2.291,
+    "range_s": [
+     2.27,
+     3.139
+    ],
+    "samples": 3
+   },
+   "digest": [
+    1,
+    "161a1bfffa621be8ff92c3a770b613a877f77c8a2d865342c10988ae7f72aa6b"
+   ]
+  },
+  {
+   "database": "sf1",
+   "query": 96,
+   "before": {
+    "plan": {
+     "catalog_config_gets": 3,
+     "catalog_load_table_gets": 3,
+     "catalog_list_gets": 0
+    },
+    "statement": [
+     {
+      "catalog_config_gets": 4,
+      "catalog_load_table_gets": 6,
+      "catalog_list_gets": 0
+     },
+     {
+      "catalog_config_gets": 4,
+      "catalog_load_table_gets": 6,
+      "catalog_list_gets": 0
+     },
+     {
+      "catalog_config_gets": 4,
+      "catalog_load_table_gets": 6,
+      "catalog_list_gets": 0
+     }
+    ],
+    "median_s": 0.564,
+    "range_s": [
+     0.485,
+     1.459
+    ],
+    "samples": 3
+   },
+   "after": {
+    "plan": {
+     "catalog_config_gets": 0,
+     "catalog_load_table_gets": 3,
+     "catalog_list_gets": 0
+    },
+    "statement": [
+     {
+      "catalog_config_gets": 0,
+      "catalog_load_table_gets": 6,
+      "catalog_list_gets": 0
+     },
+     {
+      "catalog_config_gets": 0,
+      "catalog_load_table_gets": 6,
+      "catalog_list_gets": 0
+     },
+     {
+      "catalog_config_gets": 0,
+      "catalog_load_table_gets": 6,
+      "catalog_list_gets": 0
+     }
+    ],
+    "median_s": 0.531,
+    "range_s": [
+     0.528,
+     0.562
+    ],
+    "samples": 3
+   },
+   "digest": [
+    1,
+    "161a1bfffa621be8ff92c3a770b613a877f77c8a2d865342c10988ae7f72aa6b"
+   ]
+  }
+ ]
+}

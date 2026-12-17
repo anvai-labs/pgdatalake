@@ -1415,7 +1415,8 @@ relsize slice grounds the cost model in Iceberg metadata:
   Under `lakehouse.stats_source = recorded`, ordinary planning
   and plain FDW EXPLAIN perform no origin I/O; under `dynamic`, the default
   ([module 06d](modules/06d-planner-statistics-sources.md)), a plan makes
-  two catalog requests per table. For an
+  one load-table request per table and one configuration request per plan
+  (2026-12-17; before, two requests per table). For an
   isolated profile, a superuser can opt into `metadata` for an unbound
   base foreign relation checked as the same role. This resolves the
   requested snapshot and sums checked manifest row counts per plan. A

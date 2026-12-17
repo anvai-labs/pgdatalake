@@ -64,8 +64,13 @@ METADATA = ("metadata_whole", "manifest_list", "manifest")
 VALIDATE = {"metadata_whole": "metadata_validate", "manifest_list": "manifest_list_validate",
             "manifest": "manifest_validate"}
 # Read-path policy is pinned so the request shape does not move with a default.
+# A backend's memory of a catalog's configuration (spec 23 §4) is off for the
+# workloads and the probes: their shape is "each walk that shares no scope
+# asks the catalog for its configuration and its table". `probe_config_memory`
+# turns it on and pins what it saves.
 SETTINGS = {
     "lakehouse.cache_enabled": "on",
+    "lakehouse.cache_catalog_config": "off",
     "lakehouse.read_coalescing": "off",
     "lakehouse.read_window_growth": "off",
     "lakehouse.parallel_small_ranges": "off",
@@ -1096,6 +1101,50 @@ def probe_failed_planner_estimate(backend, origin, objects, gone, missing):
             "unknown_table": unknown["requests"], "scopes_after": 0}
 
 
+def probe_config_memory(backend, origin, objects, relation, other, elsewhere, arm):
+    """The backend's memory of a catalog's configuration (spec 23 §4), with
+    the statement scope off so that nothing else shares. The first statement
+    of a backend asks the catalog for its configuration and its table; the
+    statement after it asks for the table only, and two tables of one
+    warehouse in one statement are two loads. A table of another warehouse
+    asks for that warehouse's configuration, once. With the memory off every
+    walk asks again: one configuration per walk. The ledgers equal the wire
+    record throughout."""
+    def shape(sample):
+        check_ledgers(sample)
+        return (sample["requests"]["catalog_config"], sample["requests"]["catalog_load_table"])
+
+    backend.must("SET lakehouse.cache_catalog_config = on; SET lakehouse.reuse_scope = off;")
+    try:
+        one = f"SELECT count(*) FROM {relation}"
+        two = one + f" UNION ALL SELECT count(*) FROM {other}"
+        first = measure(backend, origin, objects, one)
+        second = measure(backend, origin, objects, one)
+        pair = measure(backend, origin, objects, two)
+        away = f"SELECT count(*) FROM {elsewhere}"
+        other_warehouse = measure(backend, origin, objects, away)
+        other_again = measure(backend, origin, objects, away)
+        assert shape(first) == (1, 1), first["requests"]
+        assert shape(second) == (0, 1), second["requests"]
+        assert shape(pair) == (0, 2), pair["requests"]
+        assert shape(other_warehouse) == (1, 1), other_warehouse["requests"]
+        assert shape(other_again) == (0, 1), other_again["requests"]
+        backend.must("SET lakehouse.cache_catalog_config = off;")
+        single = measure(backend, origin, objects, one)
+        pair_off = measure(backend, origin, objects, two)
+        assert shape(single) == (1, 1), single["requests"]
+        assert shape(pair_off) == (2, 2), pair_off["requests"]
+    finally:
+        # the fixture's own settings again: the memory off, and the scope as
+        # the arm means it (the default arm sets none, from the default)
+        backend.must("SET lakehouse.cache_catalog_config = off; RESET lakehouse.reuse_scope;")
+        set_arm(backend, arm)
+    return {"first_statement": shape(first), "second_statement": shape(second),
+            "two_tables": shape(pair), "another_warehouse": shape(other_warehouse),
+            "another_warehouse_again": shape(other_again), "memory_off_one_table": shape(single),
+            "memory_off_two_tables": shape(pair_off)}
+
+
 def probe_byte_cap(backend, origin, objects, relation, tag, store):
     """`lakehouse.reuse_max_bytes` reaches the store (spec 23 §6): in validate
     mode, the store warm, one statement each, the table's three objects read
@@ -1500,6 +1549,9 @@ def run_probes(backend, origin, objects, tag, samples, arm, store):
         fresh = (f"{tag}_fdw_wide", f"{tag}_fdw_beta_small") if face == "fdw" else ()
         found[f"w5_cursor_and_scans_outside_the_executor/{face}"] = probe_cursor(
             backend, origin, objects, f"{tag}_{face}_small", tag, probe_arm, store, fresh)
+    found["config_memory"] = probe_config_memory(backend, origin, objects,
+                                                 f"{tag}_fdw_small", f"{tag}_fdw_wide",
+                                                 f"{tag}_fdw_beta_small", probe_arm)
     found["w10_many_cursors"] = probe_many_cursors(backend, origin, objects,
                                                    f"{tag}_fdw_small", tag, probe_arm, store)
     found["w11_failed_planner_estimate"] = probe_failed_planner_estimate(

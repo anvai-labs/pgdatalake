@@ -1535,7 +1535,18 @@ lakehouse_stats_planner(Query *parse, const char *query_string,
 	bool		active = lakehouse_stats_source == LAKEHOUSE_STATS_DYNAMIC;
 
 	if (active)
+	{
 		lakehouse_stats_begin();
+
+		/*
+		 * One planning cycle, one scope for the walks its statistics heads
+		 * make (spec 23 §4): they share each catalog's configuration
+		 * response among themselves. The scope holds configurations only and
+		 * ends with the cycle, before any executor starts; it is left when
+		 * the planner threw too.
+		 */
+		pg_datalake_core_plan_scope_enter();
+	}
 
 	PG_TRY();
 	{
@@ -1549,7 +1560,10 @@ lakehouse_stats_planner(Query *parse, const char *query_string,
 	PG_FINALLY();
 	{
 		if (active)
+		{
+			pg_datalake_core_plan_scope_leave();
 			lakehouse_stats_end();
+		}
 	}
 	PG_END_TRY();
 

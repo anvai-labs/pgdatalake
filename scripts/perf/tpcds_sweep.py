@@ -10,10 +10,12 @@ records:
   window.
 - the arm's proof that it is in effect: the session's
   ``lakehouse.stats_source``, and that planning made at least one
-  configuration and one load-table request under ``dynamic`` (tables whose
-  columns enter no restriction or join, such as unrestricted UNION ALL legs,
-  do not invoke ``get_relation_stats_hook``) and no catalog request under
-  ``recorded``. A backend that has not loaded the library plans on ``recorded``
+  load-table request and no second configuration request under ``dynamic``
+  (tables whose columns enter no restriction or join, such as unrestricted
+  UNION ALL legs, do not invoke ``get_relation_stats_hook``; a planning
+  cycle shares one configuration response and a backend that keeps the
+  catalog's configuration asks for none, spec 23 §4) and no catalog request
+  under ``recorded``. A backend that has not loaded the library plans on ``recorded``
   under either setting (module 06d, Limitation); a query that disproves its
   arm is recorded ``ARM_INVALID``.
 - ``samples``: one timed execution, then, when that finished under
@@ -151,16 +153,20 @@ def plan_shape(plan_lines):
 
 def arm_defect(source, plan_catalog, relations):
     """Why the arm is not in effect for this query, or None. Under ``dynamic``
-    planning makes at least one configuration and one load-table request
-    (tables whose columns enter no restriction, join or group-by — such as
-    unrestricted UNION ALL legs — do not call ``get_relation_stats_hook``);
-    under ``recorded`` it makes no catalog request of any kind."""
+    planning makes at least one load-table request (tables whose columns
+    enter no restriction, join or group-by — such as unrestricted UNION ALL
+    legs — do not call ``get_relation_stats_hook``) and one configuration
+    request at most: a planning cycle shares one configuration response, and
+    a backend that keeps the catalog's configuration asks for none (spec 23
+    §4). With ``lakehouse.reuse_scope = off`` nothing is shared and each walk
+    asks, so one per load is in effect too. Under ``recorded`` planning
+    makes no catalog request of any kind."""
     if source is None or not relations:
         return None
     loads = plan_catalog["catalog_load_table_gets"]
     configs = plan_catalog["catalog_config_gets"]
     if source == "dynamic":
-        if loads < 1 or configs < 1:
+        if loads < 1 or configs > 1 and configs != loads:
             return (f"{source}: planning made {configs} configuration and {loads} "
                     f"load-table requests for {len(relations)} planned table(s)")
     else:

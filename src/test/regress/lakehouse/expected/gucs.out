@@ -37,6 +37,27 @@ SHOW lakehouse.cache_max_bytes;
  256MB
 (1 row)
 
+-- a backend's memory of each catalog's configuration (spec 23 §4)
+SHOW lakehouse.cache_catalog_config;
+ lakehouse.cache_catalog_config 
+--------------------------------
+ on
+(1 row)
+
+SET lakehouse.cache_catalog_config = off;
+SHOW lakehouse.cache_catalog_config;
+ lakehouse.cache_catalog_config 
+--------------------------------
+ off
+(1 row)
+
+RESET lakehouse.cache_catalog_config;
+SHOW lakehouse.cache_catalog_config;
+ lakehouse.cache_catalog_config 
+--------------------------------
+ on
+(1 row)
+
 -- the append commit's retry bound (module 05b §8): attempts after the first
 SHOW lakehouse.commit_retries;
  lakehouse.commit_retries 

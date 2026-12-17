@@ -17,7 +17,7 @@ use std::sync::Arc;
 use crate::catalog::publication::{REWRITE_KEY, REWRITE_LIST, REWRITE_OUTPUTS};
 use crate::catalog::types::CatalogConfig;
 use crate::reuse::authority::ReadAuthority;
-use crate::reuse::scope;
+use crate::reuse::{config_cache, scope};
 use crate::scan::{ScanPlan, ScanPredicate};
 use crate::storage::S3Options;
 
@@ -139,10 +139,17 @@ impl CatalogClient {
         // A statement's second scan through the same warehouse of this
         // catalog takes the client the first one made: same route prefix,
         // same HTTP pool.
-        let rest = match statement_key.and_then(|key| scope::catalog(&key)) {
-            Some(rest) => rest,
-            None => RestCatalog::new(endpoint, Box::new(StaticToken(token.to_string())))
-                .map_err(|e| crate::storage::StorageError::Config(e.to_string()))?,
+        let rest = if let Some(rest) = statement_key.and_then(|key| scope::catalog(&key)) {
+            rest
+        } else {
+            let rest = RestCatalog::new(endpoint, Box::new(StaticToken(token.to_string())))
+                .map_err(|e| crate::storage::StorageError::Config(e.to_string()))?;
+            // the route a configuration this backend kept names is the one
+            // the response would
+            match statement_key.and_then(|key| config_cache::prefix(&key)) {
+                Some(prefix) => rest.with_prefix(&prefix),
+                None => rest,
+            }
         };
         Ok(Self {
             rest,
@@ -930,32 +937,56 @@ impl CatalogClient {
     }
 
     /// The table's load-table answer with the storage options its config
-    /// merged: the two catalog requests every walk pays.
+    /// merged: the load-table request every walk pays, and the configuration
+    /// request of a walk that finds none where it looks.
     fn load(
         &self,
         namespace: &[&str],
         table: &str,
     ) -> Result<(crate::catalog::types::LoadTableResult, S3Options), crate::storage::StorageError>
     {
-        let config = match self
-            .statement_key
-            .and_then(|catalog| scope::config(&catalog))
-        {
+        // The statement's scopes lend the config the first scan through this
+        // catalog fetched; else the backend's memory of it serves (spec 23
+        // §4); else it is fetched, and kept when it may be.
+        let key = self.statement_key;
+        let config = match key.and_then(|catalog| scope::config(&catalog)) {
             Some(config) => config,
-            None => self
-                .rest
-                .fetch_config(Some(&self.warehouse))
-                .map_err(|e| crate::storage::StorageError::Config(e.to_string()))?,
+            None => match key.and_then(|catalog| config_cache::config(&catalog)) {
+                Some(config) => config,
+                None => self.fetch_and_keep(key)?,
+            },
         };
         if let Some(catalog) = self.statement_key {
             scope::remember_config(catalog, config.clone(), self.rest.clone());
         }
-        let lt = self
-            .rest
-            .load_table(namespace, table)
-            .map_err(|e| crate::storage::StorageError::Config(e.to_string()))?;
+        let lt = match self.rest.load_table(namespace, table) {
+            Ok(lt) => lt,
+            Err(error) => {
+                // a refused or missing table: whatever this backend learned
+                // of the catalog is not trusted by the next statement
+                if let Some(catalog) = key {
+                    config_cache::forget(&catalog);
+                }
+                return Err(crate::storage::StorageError::Config(error.to_string()));
+            }
+        };
         let s3 = self.s3_client.merged(&config);
         Ok((lt, s3))
+    }
+
+    /// `GET /v1/config`, kept for the backend when it may be (spec 23 §4).
+    fn fetch_and_keep(
+        &self,
+        key: Option<[u8; 32]>,
+    ) -> Result<CatalogConfig, crate::storage::StorageError> {
+        let config = self
+            .rest
+            .fetch_config(Some(&self.warehouse))
+            .map_err(|e| crate::storage::StorageError::Config(e.to_string()))?;
+        if let Some(catalog) = key {
+            config_cache::remember(catalog, config.clone());
+        }
+        Ok(config)
     }
 
     /// The table as this statement observed it, from a walk already loaded:
