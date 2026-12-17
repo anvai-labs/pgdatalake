@@ -237,6 +237,32 @@ def main():
 
             check_plan(v2_q6.replace("1.2 *", "1.2 /"), expect_subplan=True)
 
+            # Another handler's foreign table keeps PostgreSQL's plan: the
+            # default-on rewrite is scoped to this extension's FDW, like the
+            # count-existence and pivot rewrites. The stock CI job installs
+            # file_fdw and requires this control.
+            other_fdw = sql(name, "SELECT count(*) FROM pg_available_extensions "
+                                  "WHERE name = 'file_fdw'") == "1"
+            if os.environ.get("AGG_PULLUP_OTHER_FDW") == "required":
+                assert other_fdw, "file_fdw is not installed"
+            if other_fdw:
+                sql(name, """
+                    CREATE EXTENSION file_fdw;
+                    CREATE SERVER other FOREIGN DATA WRAPPER file_fdw;
+                    CREATE FOREIGN TABLE item_other
+                        (i_item_sk bigint, i_current_price numeric(9, 2), i_category text)
+                        SERVER other OPTIONS
+                        (program 'printf "1,10.00,cat1\\n2,30.00,cat1\\n3,10.00,cat0\\n"',
+                         format 'csv');
+                """)
+                other_q6 = v2_q6.replace("FROM item i", "FROM item_other i").replace(
+                    "FROM item j", "FROM item_other j")
+                check_plan(other_q6, expect_subplan=True)
+                assert sql(name, other_q6).splitlines() == ["2|30.00"], sql(name, other_q6)
+                print("other-handler decline: checked", flush=True)
+            else:
+                print("other-handler decline: SKIP (file_fdw unavailable)", flush=True)
+
             # An eager grouped pass could overflow on an unprobed float key.
             float_overflow = """
                 SELECT i.i_item_sk FROM item i

@@ -797,8 +797,10 @@ pin index. The existing limits are 4,096 snapshot records and 512 ancestry
 pins. Reading an index makes no provider request.
 
 After the ledger owner has proved the statement's compatible cut,
-`pg_datalake_managed_read_plan_exact` consumes the caller's owner slot and
-plans the selected certified pin from its original metadata. A pin
+`pg_datalake_managed_read_plan_cut` consumes the caller's owner slot and
+plans the selected certified pin from its original metadata. A NULL hint,
+descriptor and applied flag plan the cut without a pruning candidate
+(the removed `pg_datalake_managed_read_plan_exact` wrapper, 2026-12-17). A pin
 outside the certified chain returns a pin refusal. A selected snapshot
 needs an explicit schema ID equal to the enrolled schema and the schema
 used by the planner, with one matching schema definition. The ABI refuses
@@ -1077,6 +1079,11 @@ predicate hint. Projection of an admitted cut can still be valid on its own.
 [Loopback SQL checks](../../../src/test/lakehouse/fixtures/managed-projection-check.py)
 
 ## Superseded
+
+2026-12-17. The ABI call that plans a certified cut was named
+`pg_datalake_managed_read_plan_exact`. That wrapper and its `_filtered`
+variant were removed because no host called them; `plan_cut` with NULL
+hint, descriptor and applied flag is the same call.
 
 2026-12-13. The first managed predicate transfer deliberately kept the full
 v2 inventory. A stable, delete-free, overlay-free v2 cut now qualifies after

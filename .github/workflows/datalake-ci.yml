@@ -584,7 +584,7 @@ jobs:
           python3 src/test/lakehouse/fixtures/stock-pivot-check.py
           PGOPTIONS='-c session_preload_libraries=anvai_lake_fdw' \
             python3 src/test/lakehouse/fixtures/cte-pred-pushdown-check.py
-          PGOPTIONS='-c session_preload_libraries=anvai_lake_fdw' \
+          PGOPTIONS='-c session_preload_libraries=anvai_lake_fdw' AGG_PULLUP_OTHER_FDW=required \
             python3 src/test/lakehouse/fixtures/agg-pullup-check.py
           python3 src/test/lakehouse/fixtures/fdw-count-check.py
           python3 src/test/lakehouse/fixtures/fdw-parallel-check.py

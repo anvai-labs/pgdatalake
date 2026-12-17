@@ -47,6 +47,23 @@ With the planner hooks loaded, `lakehouse.stats_source` defaults to `dynamic`. E
 
 The additive v1 smoke check `view_mapping_roles` exercises both view modes and dropping the owner mapping between executions at one explicit pin. The positive result covers SQL mapping selection. Storage-root isolation, shared cache authorization, and hosted routing require their own evidence.
 
+## Correlated aggregate rewrite (on by default)
+
+Since 2026-12-17, stock PG19 enables `lakehouse.agg_pullup` by default, as
+the fork does. PostgreSQL runs a correlated aggregate subquery once per
+outer row, and over a lakehouse foreign table each run can rescan object
+storage. The rewrite replaces those runs with one grouped scan
+([why](../../../../../specs/lakehouse/19-query-shape-taxonomy-and-cost-model.md#why-object-storage-needs-the-rewrite)).
+It applies only to this extension's foreign tables. Another handler's
+tables keep their ordinary plans.
+
+The default takes effect only once the module is loaded **before
+planning**. The first statement that loads the FDW lazily is planned
+without the hook and keeps its per-row subquery. Preload the module with
+`session_preload_libraries = 'anvai_lake_fdw'` (or `shared_preload_libraries`)
+so every statement gets the rewrite. `SET lakehouse.agg_pullup = off`
+restores PostgreSQL's plan.
+
 ## Opt-in CTE pivot
 
 Stock PG19 leaves `lakehouse.cte_pivot` off by default. To try the shared

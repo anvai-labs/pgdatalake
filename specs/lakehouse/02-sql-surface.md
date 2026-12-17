@@ -596,7 +596,7 @@ All GUCs are `PGC_SUSET`-or-lower with per-role overrides; storage credentials a
 
 | Reader performance setting | Defaults and scope |
 |---|---|
-| `lakehouse.agg_pullup` | On in the fork and in the stock PG19 package (stock default since 2026-12-17). Off restores the per-row SubPlan for A/B receipts. The extension library must be loaded before planning. The planner applies only validated shapes. [Rewrite registry](19-query-shape-taxonomy-and-cost-model.md#joined-input-extension-to-entry-1) |
+| `lakehouse.agg_pullup` | On in the fork and in the stock PG19 package (stock default since 2026-12-17). Off restores the per-row SubPlan for A/B receipts. Only this extension's foreign tables are rewritten. The extension library must be loaded before planning. The planner applies only validated shapes. [Rewrite registry](19-query-shape-taxonomy-and-cost-model.md#joined-input-extension-to-entry-1) |
 | `lakehouse.parallel_small_ranges` | Off in both builds. The FDW samples the setting at scan open. It selects bounded range overlap inside the shared Rust reader. [Range delivery](modules/02c-parquet-range-delivery.md#bounded-range-overlap) |
 
 ## 6. Metadata views (`pg_lakehouse` schema)

@@ -34,8 +34,8 @@ checks when a cached plan executes. The rule supports a direct Lakehouse FDW
 or managed TableAM source on each side. The proof checks outer restrictions
 and declines custom column types, including domains. Grouping, FILTER, limits, unsafe expressions and
 row security keep the original count. The existing `lakehouse.agg_pullup`
-switch controls this rule. The fork enables it by default. Stock PG19 uses
-the same code behind its opt-in setting.
+switch controls this rule. It is on by default in the fork and, since
+2026-12-17, in the stock PG19 package.
 
 The fork records physical semi joins, anti joins and regular SubPlan references
 under `reader_event.shape`. Each detailed FDW scan carries PostgreSQL's
@@ -61,7 +61,7 @@ sink. [Embedded observation contract](modules/02d-embedded-published-reader.md#s
 | # | Shape family | Known members | Bottleneck signature (telemetry) | Remedy lever |
 |---|---|---|---|---|
 | A | Correlated aggregate SubPlan over a foreign input or CTE | q1, q6, and the joined-input q35 | SubPlan loops multiply scan work; join placement determines how many rows reach it | Deterministic pullup to a grouped input and INNER join for the qualified strict comparison |
-| B | Correlated EXPR SubPlans the pullup declines (volatile, OR-embedded, multi-level correlation, HAVING) | Population under qualification | Repeated scans on declined shapes | Proposed keyed memoization for eligible nonvolatile shapes. Volatile shapes keep their evaluation semantics. |
+| B | Correlated EXPR SubPlans the pullup declines (volatile, OR-embedded, multi-level correlation, HAVING) | Population under qualification | Repeated scans on declined shapes | Proposed: materialize a parameter-independent inner first, then keyed memoization for the rest (§2, "Family B"). Eligible shapes are nonvolatile. Volatile shapes keep their evaluation semantics. |
 | C | Row-transport-bound | q2, q7; TPC-H q2/q7 canaries | remote scan fast, executor + client slow; high row count ÷ scan time | typed batch/chunk transport or deeper pushdown |
 | D | Overfetch | q9 (128 s), q5 | files examined = total files regardless of quals; no range-GET reduction | snapshot-stats pruning (per-file min/max), predicate pushdown past M1 |
 | E | Cardinality misestimate on foreign tables | latent everywhere | planner estimated rows vs actual rows divergence; bad join order in EXPLAIN | stats ingestion (composed per-file value_counts + sampling — Iceberg has no global NDV; see §4b), ANALYZE-grade |
@@ -81,9 +81,9 @@ source in the tree or its receipt.
 
 | Subquery | PostgreSQL treatment | Alternative plan available |
 |---|---|---|
-| Correlated `EXISTS` or `ANY` in a top-level `WHERE` conjunct | Converted to a semi or anti join (`convert_EXISTS_sublink_to_join`, `convert_ANY_sublink_to_join`) | Yes, by ordinary join planning |
+| `EXISTS` or `ANY`, correlated or not, in a top-level `WHERE` conjunct | Converted to a semi or anti join (`convert_EXISTS_sublink_to_join`, `convert_ANY_sublink_to_join`) | Yes, by ordinary join planning |
 | Uncorrelated scalar (`EXPR`) | One InitPlan, run once | Not needed |
-| Uncorrelated `ANY` | Hashed SubPlan when it fits in `work_mem` | Not needed |
+| Uncorrelated `ANY` outside a top-level conjunct | Hashed SubPlan when it fits in `work_mem`, otherwise a SubPlan over a Material node | Not needed |
 | **Correlated scalar aggregate (`EXPR`)** | **A SubPlan run once per outer row** | **None** |
 
 `cost_subplan` charges a correlated `EXPR` SubPlan its full run cost per
@@ -98,8 +98,8 @@ a rewrite of the query tree can.
 | Inner input | What a rescan does | Object requests per repeat | CPU per repeat |
 |---|---|---|---|
 | Heap table | Re-reads pages from shared buffers or the OS page cache | None | Tuple visits and the filter |
-| Materialized CTE (q1, q6) | Re-reads the CTE tuplestore, or its temp file after a spill | None | Tuple visits and the filter |
-| Lakehouse FDW (q35) | Rewinds the planned session without catalog or manifest work and reopens the inner's files (`lakehouse_ReScanForeignScan`) | None for a range the handle's caches still hold; one or more for each range they do not | Parquet decode, delete application and slot conversion again, because the caches hold encoded ranges |
+| Materialized CTE (q1) | Re-reads the CTE tuplestore, or its temp file after a spill | None | Tuple visits and the filter |
+| Lakehouse FDW (q6, q35) | Rewinds the planned session without catalog or manifest work and reopens the inner's files (`lakehouse_ReScanForeignScan`) | None for a range the handle's caches still hold; one or more for each range they do not | Parquet decode, delete application and slot conversion again, because the caches hold encoded ranges |
 | Managed TableAM | Rescans through `table_rescan`; published base files go through the same reader | As for the FDW, for base files | As for the FDW, plus the staged overlay |
 | Any input under a Gather | A rescan stops the workers and starts new ones | One conditional request per object for each new worker handle | As above, in each worker |
 
@@ -119,18 +119,23 @@ that condition:
 1. **First read per handle.** A handle's first read of each object in a
    statement is a fetch or a conditional GET, even when the instance cache
    holds the bytes ([21a](modules/21a-instance-ranges.md), [spec 23 §6](23-reader-reuse.md)).
-   Unlike a buffer hit, this floor of one round trip per object per handle
-   per statement never reaches zero.
-2. **Working set larger than the budget.** The per-backend cache
-   (`lakehouse.cache_max_bytes`) and the instance cache
-   (`lakehouse.instance_cache_memory`, 512 MiB by default) both evict the
-   least recently used entry. Replaying a scan larger than the budget,
-   pass after pass, evicts each range before it is read again, so every
-   pass refetches.
-3. **Cache disabled** (`lakehouse.cache_enabled` off, or the instance
-   cache off with a zero private budget). Every pass refetches.
-4. **Parallel rescans.** New workers bring new handles, which repeat
-   condition 1 on every pass.
+   A serial rescan reuses the scan's session and handle, so this floor of
+   one round trip per object is paid once per handle per statement, not
+   per pass. Unlike a buffer hit, it never reaches zero.
+2. **Working set larger than the retention tiers.** The per-backend cache
+   (`lakehouse.cache_max_bytes`, 256 MiB by default) evicts the least
+   recently used entry, so replaying a scan larger than it evicts each
+   range before it is read again. The instance cache evicts its memory
+   tier (`lakehouse.instance_cache_memory`, 512 MiB by default) by least
+   recently used file to checksummed disk ranges, which are on by default
+   (`lakehouse.instance_cache_dirs`) and promoted back on a verified read
+   ([21a](modules/21a-instance-ranges.md)). A pass refetches from the
+   network only once the working set exceeds memory and disk together;
+   between the two, a repeat pays disk reads and verification instead.
+3. **Cache disabled** (`lakehouse.cache_enabled` off, with the instance
+   cache off). Every pass refetches.
+4. **Parallel rescans.** A Gather rescan starts new workers with new
+   handles, so each pass pays condition 1 again in every worker.
 5. **Concurrency.** Other scans share the instance budget and can evict
    the inner's ranges between passes.
 
@@ -180,8 +185,10 @@ close to one. Cache settings cannot change that.
 2. The matcher proves equivalence (NULLs, empty groups, duplicates and
    strict comparison) or declines and keeps the SubPlan. Volatile shapes
    always decline.
-3. Family B needs extension-owned keyed memoization for the shapes the
-   pullup declines, because PostgreSQL has no SubPlan memoization.
+3. Family B needs an extension-owned remedy for the shapes the pullup
+   declines, because PostgreSQL neither memoizes nor materializes a
+   directly correlated SubPlan's inner: first a materialized
+   parameter-independent inner, then keyed memoization (below).
 4. L1 and L2 rank only variants the matcher validated. Their features
    include loop count, inner bytes, retention fit (working set against the
    budget) and requests per pass. A model never enables a rewrite.
@@ -198,7 +205,10 @@ close to one. Cache settings cannot change that.
 7. The rewrite is on by default in the fork and the stock package. The
    gap is PostgreSQL's, so it is the same on stock PG19.
    `lakehouse.agg_pullup = off` remains the operator escape hatch and the
-   A/B arm.
+   A/B arm. The rewrite applies only when the inner reads this extension's
+   foreign tables. Another handler's foreign tables keep PostgreSQL's plan,
+   as in the count-existence and pivot rewrites, because a loaded library
+   plans every statement in the backend.
 
 #### Family B: materialize before memoizing
 
@@ -208,14 +218,33 @@ while the reader receives no correlated parameter) can be fixed without
 a keyed cache. Materialize the inner scan once, below the correlation
 filter. Each repeat then reads a tuplestore, which by the cost table
 costs no object requests, as for a materialized CTE. The tuplestore is
-bounded by `work_mem` and spills to a temporary file. It needs no
-equivalence proof per aggregate, because the SubPlan and its filter are
-unchanged. It must decline when the inner scan or its own quals are
-volatile, because materializing runs them once instead of once per call.
-PostgreSQL never places a Material node under a SubPlan, so the
-extension supplies it. Evaluate this remedy before keyed memoization in
-registry entry 2. Memoization remains the remedy when the inner depends on
-the outer row or its retained rows exceed the budget.
+bounded by `work_mem` and spills to a temporary file, which adds a
+`temp_file_limit` failure the original plan does not have.
+
+PostgreSQL adds a Material node only above an uncorrelated or indirectly
+correlated `ANY`/`ALL` SubPlan (`subselect.c`). It adds none to a directly
+correlated SubPlan, and it never separates a scan's quals so that rows are
+retained below the correlation filter. The extension must supply that step.
+
+The SubPlan, its aggregate and its correlation filter stay unchanged, but
+moving the scan's other quals below the filter changes which rows they
+evaluate. The original plan evaluates them only on rows that pass the
+correlation filter, or in the order PostgreSQL chose for the conjuncts.
+Materializing evaluates them on every row of the inner. For example, with
+inner rows `('A',1), ('B',2), ('Z',3)` and outer keys `A` and `B`, the
+qual `1 / (x - 3) > 0` never sees the `Z` row in the original plan and
+raises `division by zero` once materialized. The remedy therefore
+declines unless every qual, target expression and set-returning function
+it moves below the filter is proven error-free on all inputs, as the
+pullup's guarded date arithmetic and the count-existence rule's safe
+reader predicates already require. It also declines volatile expressions
+(materializing runs them once instead of once per call) and a subquery
+with row marks (`FOR UPDATE` or `FOR SHARE`).
+
+Evaluate this remedy before keyed memoization in registry entry 2.
+Memoization remains the remedy when the inner depends on the outer row,
+when a moved expression cannot be proven error-free, or when the
+retained rows exceed the budget.
 
 #### Open evidence
 
@@ -1399,7 +1428,10 @@ the missing decorrelated plan is PostgreSQL's and applies equally to
 stock (§2, "Why object storage needs the rewrite"). §6.5 also said
 `plan_rows_mode = metadata` "remains the calibrated sizing knob" under
 the `dynamic` source. The planner skips it under `dynamic`, so it
-applies only under `recorded`.
+applies only under `recorded`. Family B (taxonomy row B and rule 3)
+named keyed memoization as its remedy. A materialized
+parameter-independent inner is now evaluated first, under the
+preconditions in §2 "Family B".
 
 2026-12-16 · §5 entry 4 previously charged sorting without pricing hash
 build, probe or batch I/O. In a two-row-per-key test at 64 KiB the

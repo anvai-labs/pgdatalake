@@ -8,6 +8,7 @@
 #include "access/transam.h"
 #include "access/xact.h"
 #include "catalog/pg_type_d.h"
+#include "commands/extension.h"
 #include "miscadmin.h"
 #include "nodes/makefuncs.h"
 #include "nodes/nodeFuncs.h"
@@ -102,6 +103,22 @@ static bool match_agg_sublink_shape(SubLink *sl, Query *parse,
 static Node *fix_corr_eq_vars(Node *node, void *context);
 static Node *replace_sublink_mutator(Node *node, void *context);
 
+/*
+ * A foreign table this extension reads. A loaded library plans every
+ * statement in the backend, so another handler's foreign table keeps
+ * PostgreSQL's plan, as in the count-existence and pivot rewrites.
+ */
+static bool
+lakehouse_foreign_rte(RangeTblEntry *rte)
+{
+	Oid			extid;
+
+	if (rte->rtekind != RTE_RELATION || rte->relkind != RELKIND_FOREIGN_TABLE)
+		return false;
+	extid = get_extension_oid("lakehouse", true);
+	return OidIsValid(extid) && lakehouse_is_fdw_relation(rte->relid, extid);
+}
+
 static bool
 foreign_rte_walker(Node *node, void *context)
 {
@@ -116,8 +133,7 @@ foreign_rte_walker(Node *node, void *context)
 		{
 			RangeTblEntry *rte = lfirst_node(RangeTblEntry, lc);
 
-			if (rte->rtekind == RTE_RELATION &&
-				rte->relkind == RELKIND_FOREIGN_TABLE)
+			if (lakehouse_foreign_rte(rte))
 				return true;
 		}
 		return query_tree_walker(q, foreign_rte_walker, context, 0);
@@ -575,8 +591,7 @@ match_agg_sublink_shape(SubLink *sl, Query *parse, AggPullupContext *ctx)
 			if (!IsA(lfirst(fc), RangeTblRef))
 				return decl(__LINE__);
 			source = rt_fetch(lfirst_node(RangeTblRef, fc)->rtindex, sq->rtable);
-			if (source->rtekind != RTE_RELATION ||
-				source->relkind != RELKIND_FOREIGN_TABLE ||
+			if (!lakehouse_foreign_rte(source) ||
 				source->lateral || source->securityQuals)
 				return decl(__LINE__);
 		}
@@ -643,8 +658,7 @@ match_agg_sublink_shape(SubLink *sl, Query *parse, AggPullupContext *ctx)
 		if (!found_outer_rte)
 			return decl(__LINE__);
 	}
-	else if (rte->rtekind == RTE_RELATION &&
-			 rte->relkind == RELKIND_FOREIGN_TABLE)
+	else if (lakehouse_foreign_rte(rte))
 	{
 		/*
 		 * bare foreign table (q6 family): the outer reference is whichever
