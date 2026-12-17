@@ -362,8 +362,9 @@ The scan takes the setting when it is prepared from the statement running
 now (R2), or, with no statement running, as the setting is then: a scan
 prepared between a cursor's fetches shares within itself only and takes
 nothing from the cursor. The managed cut's authorization flow is not
-touched. A parallel worker is a process of its own with scopes of its own;
-nothing crosses from the leader.
+touched. A parallel worker is a process of its own with scopes of its own:
+it runs the leader's exported plan, but no handle and no statement scope
+crosses from the leader.
 
 **Bound scans of one pinned table (2026-12-12).** Two admitted S3 scans
 in the same running statement may clone one handle for the same table UUID,
@@ -515,14 +516,14 @@ deletion-vector and Parquet delete rows are Rust-only.
 
 **What is unchanged.** With the setting off, every request sequence is
 exactly what it was, pinned by the same tests. The setting is a per-scan
-snapshot like `lakehouse.read_coalescing`: a parallel worker prepares its
-own plan and reads it there, and a scan opened outside the executor reads
-it too. Rows, plans and digests do not depend on it (I2). A first read of
-any object still reaches the provider (I1, R1): the footer's tail range
-stands where the HEAD stood. Bound and scoped reads open their objects as
-the seam in §4 says.
-The format 2 deletion-vector path and the Parquet delete files, read whole,
-make the same requests under both settings.
+snapshot taken when the scan's plan is prepared: a parallel worker opens
+its files with the leader's value, which the exported plan carries (§4),
+and a scan opened outside the executor reads it too. Rows, plans and
+digests do not depend on it (I2). A first read of any object still reaches
+the provider (I1, R1): the footer's tail range stands where the HEAD
+stood. Bound and scoped reads open their objects as the seam in §4 says.
+The format 2 deletion-vector path and the Parquet delete files, read
+whole, make the same requests under both settings.
 
 **Measured.** Same drill, same origin, the two reuse settings the only
 difference: arm off has both off; arm on has `lakehouse.reuse_scope =
@@ -1579,6 +1580,20 @@ object admission. This preserves the provider decision on every new open.
 The earlier blanket exclusion of worker imports from retained ranges
 left each new worker cold. The exclusion continues when admission
 evidence is incomplete. A worker never inherits a leader grant.
+
+## Superseded · 2026-12-12
+
+§4 said that bound and scoped reads share per scan: under the statement scope
+a bound scan opens one handle when it is prepared and reads every object from
+the manifest list on through a clone of it; module 06b added that two bound
+scans never share a handle. With a handle per scan, a statement that scanned
+one bound table twice read its files twice; in the historical q35 receipt the
+bound plan's logical range requests fell from 496 to 253 at SF10 (§9; module
+06b). #302 lets a later admitted S3 scan in the same running statement clone
+the handle an earlier scan opened, for the same table UUID, snapshot, approved
+root and connection (§4, “Bound scans of one pinned table”). Each scan still
+makes its own metadata admission, and a range not yet read through the handle
+still reaches the provider (R1).
 
 ## Catalog isolation · 2026-12-13
 

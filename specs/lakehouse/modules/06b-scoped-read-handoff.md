@@ -317,6 +317,19 @@ unseen by the scoped handle. The proposed instance policy replaces that
 fetch only for covered bytes after independent validation. Keep the old
 rule until qualification and for all ineligible reads.
 
+- 2026-12-12. R1's paragraph said that two bound scans never share a handle,
+  and that one handle could remove only re-reads by the same scan, so a single
+  pass left the request counts unchanged; the handle count gave 2 handles per
+  bound scan with the setting on. With a handle per scan, a statement that
+  scanned one bound table twice read its files twice (the historical q35
+  receipt above: 496 logical range requests before, 253 after). #302 lets a
+  later admitted S3 scan in the same running statement clone the first scan's
+  data handle for the same table UUID, snapshot, approved root and connection,
+  so a scan that reuses it opens only its metadata handle and reads resident
+  ranges through the clone without a request. Each scan still makes its own
+  metadata admission, and a range not yet read through the handle still
+  reaches the provider. See “Statement reuse for bound scans” above and
+  [spec 23 §4](../23-reader-reuse.md).
 - 2026-12-12. A closed remote handle previously left its entries in the
   block cache until capacity eviction. A new handle cannot reuse that
   identity, so those bytes displaced useful entries. Each participating
