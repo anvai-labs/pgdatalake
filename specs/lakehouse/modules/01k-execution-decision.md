@@ -56,12 +56,16 @@ a particular build includes.
 
 **2026-12-17 · Amended by [06h F2](06h-lake-io-frame.md#foundational-items).**
 The 01g descriptor and its split ticket travel together as a ScanUnit.
-Only the host that authorized the statement mints one. A ScanUnit binds
+Only the host that authorized the statement or job mints one. A ScanUnit binds
 an inventory digest, a tile interval, the attempt epoch and a grant
 generation reference under a tag that host can verify. It still conveys
-no permission: each executor rechecks the live grant and re-derives the
-inventory before any I/O. 01k's deferral of a new scheduler, shuffle,
-spill format and shared package is unchanged.
+no permission. Before any data-object request, each executor verifies
+the tag, rechecks the live grant and checks the inventory digest against
+an inventory it trusts: one re-derived from the pin, or one exported by
+the same host, such as the leader's DSM plan export for parallel
+workers. 01k's deferral of a new scheduler, shuffle, spill format and
+shared package is unchanged, except that the 01g descriptor and ticket
+contract moves into the Lake I/O contracts crate ([06a](06a-release-contract.md)).
 
 01k governs the comparison across these packages. [Decision gates](#decision-gates)
 1–3 define the shared execution evidence for proposed 01f step C. Gate 4

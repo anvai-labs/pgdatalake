@@ -100,5 +100,6 @@ own receipts and its own qualification.
 module listed Reader and Writer as the only Anvai Lake I/O families and
 said not to move an execution package under 01k.
 [06h](06h-lake-io-frame.md) adds the optional Frame family and moves the
-01g ScanUnit contract into the Lake I/O contracts crate. The other 01k
-packages stay deferred.
+01g ScanUnit contract into the Lake I/O contracts crate, because several
+hosts need one portable partition contract for partition transforms. The
+other 01k packages stay deferred.
