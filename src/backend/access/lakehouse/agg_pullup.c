@@ -774,10 +774,9 @@ match_agg_sublink_shape(SubLink *sl, Query *parse, AggPullupContext *ctx)
 			 */
 			RangeTblEntry *r = rt_fetch(outer_varno, parse->rtable);
 
-			if (r == NULL || r->rtekind != RTE_RELATION ||
-				r->relkind != RELKIND_FOREIGN_TABLE)
+			if (r == NULL || !lakehouse_foreign_rte(r))
 			{
-				elog(DEBUG1, "agg-pullup: foreign-path outer RTE %d not foreign (kind=%d rel=%c)",
+				elog(DEBUG1, "agg-pullup: foreign-path outer RTE %d not a lakehouse foreign table (kind=%d rel=%c)",
 					 outer_varno, r ? (int) r->rtekind : -1,
 					 r ? r->relkind : '?');
 				return decl(__LINE__);

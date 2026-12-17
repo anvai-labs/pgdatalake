@@ -311,10 +311,12 @@ One **dynamic background worker** (per instance; leases tables via a
 shared-memory work queue, 13-review #7's lesson: per-table, never a
 process global). Wake triggers: (a) delta bytes/rows above threshold,
 (b) age of oldest unpublished segment above a deadline, (c) idle
-(quiesce: publish anything left, then park). *(2026-12-17: as implemented,
-`lakehouse.publish_max_lag` (default 30 s) is only the worker's sleep
-between cycles, and no age deadline is enforced; spec 17 §4 proposes the
-deadline as `publish_max_delay`.)*
+(quiesce: publish anything left, then park). *(2026-12-17: none of the
+three triggers is implemented. The worker discovers eligible tables, then
+sleeps `lakehouse.publish_max_lag` (default 30 s) between cycles; there is
+no byte or row threshold, no age deadline and no idle quiesce. Spec 17 §4
+proposes the size and age triggers, with the deadline as
+`publish_max_delay`.)*
 
 **Scope (per-table opt-in, extension 1.30):** the worker drains only the
 tables that opted in with `WITH (auto_publish = on)`; nothing is handed to
@@ -1140,10 +1142,12 @@ written and failing (RULES §8).
 
 ## Superseded
 
-2026-12-17 · §4 listed `lakehouse.publish_max_lag` as the publisher's age
-trigger, and the P4 row tested lag enforcement through it. The worker
-uses it only as the sleep between cycles, as §4's own later text says.
-The age deadline is proposed separately in spec 17 §4.
+2026-12-17 · §4 listed three publisher wake triggers (bytes or rows, the
+age of the oldest segment through `lakehouse.publish_max_lag`, and idle
+quiesce), and the P4 row tested lag enforcement through that setting. The
+worker implements none of them: it uses the setting only as the sleep
+between cycles, as §4's own later text says. Size and age triggers are
+proposed separately in spec 17 §4.
 
 2026-12-13 · The fork initialized the block cache only at extension load.
 Later assignments could change SHOW while the process kept the first limit.

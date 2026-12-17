@@ -73,17 +73,20 @@ Assignment rule: a query enters exactly one family by its dominant telemetry sig
 **2026-12-17 · Decision reaffirmed.** Families A and B are fixed by
 deterministic rewrites inside the PostgreSQL planner. The rewrite supplies
 a plan shape PostgreSQL cannot produce for a correlated aggregate
-subquery. Object storage raises the price of each repeated evaluation
-whenever the repeat's bytes are not retained. Each claim below names its
+subquery. Each repeated evaluation over a lakehouse input re-decodes
+Parquet even when every byte is cached, because no tier holds decoded
+rows the way shared buffers hold heap pages. It also refetches whatever
+bytes are not retained. The measured cost under current defaults is the
+re-execution, not requests (see Evidence). Each claim below names its
 source in the tree or its receipt.
 
 #### What PostgreSQL does with a subquery
 
 | Subquery | PostgreSQL treatment | Alternative plan available |
 |---|---|---|
-| `EXISTS` or `ANY`, correlated or not, in a top-level `WHERE` conjunct | Converted to a semi or anti join (`convert_EXISTS_sublink_to_join`, `convert_ANY_sublink_to_join`) | Yes, by ordinary join planning |
-| Uncorrelated scalar (`EXPR`) | One InitPlan, run once | Not needed |
-| Uncorrelated `ANY` outside a top-level conjunct | Hashed SubPlan when it fits in `work_mem`, otherwise a SubPlan over a Material node | Not needed |
+| Correlated `EXISTS` or `NOT EXISTS`, and `ANY` whose test expression references the outer query, in a top-level `WHERE` conjunct | Converted to a semi or anti join (`convert_EXISTS_sublink_to_join`, `convert_ANY_sublink_to_join`) | Yes, by ordinary join planning |
+| Uncorrelated `EXISTS` or scalar (`EXPR`) | One InitPlan, run once | Not needed |
+| Other uncorrelated `ANY`, including `NOT IN` without not-null proofs | Hashed SubPlan when it fits in hash memory (`work_mem` × `hash_mem_multiplier`), otherwise a SubPlan over a Material node | Not needed |
 | **Correlated scalar aggregate (`EXPR`)** | **A SubPlan run once per outer row** | **None** |
 
 `cost_subplan` charges a correlated `EXPR` SubPlan its full run cost per
@@ -113,8 +116,8 @@ outer rows over an inner that prunes by the key.
 #### When a repeat reaches the network
 
 A repeat over object storage costs no request only if every range it
-demands is still retained under its handle. Each of the following breaks
-that condition:
+demands is still retained under its handle. It still costs a full
+decode. Each of the following breaks the first condition:
 
 1. **First read per handle.** A handle's first read of each object in a
    statement is a fetch or a conditional GET, even when the instance cache
@@ -122,18 +125,24 @@ that condition:
    A serial rescan reuses the scan's session and handle, so this floor of
    one round trip per object is paid once per handle per statement, not
    per pass. Unlike a buffer hit, it never reaches zero.
-2. **Working set larger than the retention tiers.** The per-backend cache
-   (`lakehouse.cache_max_bytes`, 256 MiB by default) evicts the least
-   recently used entry, so replaying a scan larger than it evicts each
-   range before it is read again. The instance cache evicts its memory
-   tier (`lakehouse.instance_cache_memory`, 512 MiB by default) by least
-   recently used file to checksummed disk ranges, which are on by default
-   (`lakehouse.instance_cache_dirs`) and promoted back on a verified read
-   ([21a](modules/21a-instance-ranges.md)). A pass refetches from the
-   network only once the working set exceeds memory and disk together;
-   between the two, a repeat pays disk reads and verification instead.
-3. **Cache disabled** (`lakehouse.cache_enabled` off, with the instance
-   cache off). Every pass refetches.
+2. **Working set larger than the retention tiers.** Validated Parquet
+   ranges under an explicit storage grant are retained by the instance
+   cache, or, with it off, by the backend's private budget
+   (`lakehouse.cross_execution_cache`, 64 MiB by default) and its private
+   spill (`lakehouse.disk_cache_max_bytes`). The instance cache evicts its
+   memory tier (`lakehouse.instance_cache_memory`, 512 MiB by default) by
+   least recently used file to checksummed disk ranges, promoted back on
+   a verified read ([21a](modules/21a-instance-ranges.md)). The disk tier
+   is on by default unless the default directory is memory-backed (as
+   under systemd `PrivateTmp`) or inside the data directory, and it needs
+   nonzero `disk_cache_max_bytes` and `cross_execution_cache`. A pass
+   refetches from the network only once the working set exceeds memory
+   and disk together; between the two, a repeat pays disk reads and
+   verification. The per-backend block cache (`lakehouse.cache_max_bytes`,
+   256 MiB) holds metadata and the reads that carry no validator or use
+   vended credentials, and evicts least recently used entries.
+3. **Cache disabled** (`lakehouse.cache_enabled` off). Both data tiers are
+   bypassed and every pass refetches.
 4. **Parallel rescans.** A Gather rescan starts new workers with new
    handles, so each pass pays condition 1 again in every worker.
 5. **Concurrency.** Other scans share the instance budget and can evict
@@ -145,7 +154,8 @@ For N candidate rows reaching a correlated SubPlan over an inner of F
 files:
 
 - **SubPlan:** N × (decode + filter of the admitted inner) + misses ×
-  round-trip time + one request per object per handle.
+  round-trip time + one request per object per handle. Under current
+  defaults the misses are usually zero and the first term dominates.
 - **Grouped rewrite:** one inner scan + one aggregation + one join, with
   the same per-handle floor.
 
@@ -159,13 +169,24 @@ close to one. Cache settings cannot change that.
 
 #### Evidence
 
-- **q35 at one pin** (2026-12-03, #141). The correlated plan sent 111
-  HEADs and 1,944 range GETs (150.5 MB). Its inner ran 17 times with
+- **Current defaults: the cost is re-execution** (2026-12-11, `bb950b63672`,
+  five samples per arm on two hosts at SF1 and SF10, exact snapshots).
+  Both arms of every pair sent the same origin requests: 0 HEADs and
+  248 range GETs at SF1, 2,016 at SF10. Without the rewrite the plan ran
+  the correlated subplan 17 times at SF1 and 123 times at SF10, each time
+  rescanning `catalog_sales` from retained bytes. The median at SF10 was
+  570.75 s off and 35.73 s on (wsl2-dev), and 1,418.71 s off and 72.12 s
+  on (dataserver3)
+  ([pair](#64-measurement-matrix-multi-hardware-multi-scale)). The
+  rewrite removed repeated decode and processing, not requests.
+- **Historical: before current reuse defaults** (2026-12-03, #141, one
+  sample, forced date-first join order). The correlated plan sent 111
+  HEADs and 1,944 range GETs (150.5 MB), and its inner ran 17 times with
   zero block-cache hits. The grouped rewrite sent 15 HEADs and 248 range
-  GETs (17.8 MB) and returned the same result. These are single samples,
-  recorded before `lakehouse.skip_file_head` (2026-12-06) and the
-  instance cache (2026-12-13, #314)
-  ([attribution](21-cache-performance-plan.md#q35-plan-attribution),
+  GETs (17.8 MB). This predates the reuse defaults that made the 12-11
+  ledgers equal, `lakehouse.skip_file_head` (2026-12-06) and the instance
+  cache (2026-12-13, #314). It shows the network term when bytes are not
+  retained ([attribution](21-cache-performance-plan.md#q35-plan-attribution),
   [joined-input receipt](#joined-input-extension-to-entry-1)).
 - **Placement sets N.** In the cross-rig q35 comparison a later date
   restriction let more candidates reach the SubPlan. That arm reached its
@@ -250,8 +271,8 @@ retained rows exceed the budget.
 
 | Question | Evidence that settles it |
 |---|---|
-| Was the q35 control's zero hit rate caused by least-recently-used eviction of a scan larger than the cache, by the cache key or by the configured setting? | Rerun the date-first control with the instance cache on. Record the inner's working-set bytes against the budget, hits per pass, `rescan_calls` and file-open counters. |
-| How much of q35's gain is network and how much is decode? | The same control with a budget above the inner's working set. The remaining difference is decode and filter work. |
+| Why did the 2026-12-03 control see zero block-cache hits when the 2026-12-11 pair sent equal requests in both arms: the reuse defaults between them, the forced join order, or eviction? | Rerun the date-first control on current defaults. Record the inner's working-set bytes against each retention budget, hits per pass, `rescan_calls` and file-open counters. |
+| How much of the gain is network once bytes are not retained? | Answered for current defaults by the 2026-12-11 pair (no request difference). For the not-retained case, repeat that pair with `lakehouse.cache_enabled` off, and with a working set above memory plus disk. |
 | What do parallel rescans cost? | A Gather-under-SubPlan control that counts conditional requests per pass and per worker. |
 | What does the rewrite cost on heap tables? | Paired heap and lakehouse runs of q1, q6 and q35 at one scale. The heap gain bounds the share of the gain that is independent of storage. |
 

@@ -51,8 +51,8 @@ The additive v1 smoke check `view_mapping_roles` exercises both view modes and d
 
 Since 2026-12-17, stock PG19 enables `lakehouse.agg_pullup` by default, as
 the fork does. PostgreSQL runs a correlated aggregate subquery once per
-outer row, and over a lakehouse foreign table each run can rescan object
-storage. The rewrite replaces those runs with one grouped scan
+outer row, and over a lakehouse foreign table each run re-reads and
+re-decodes the inner table's files. The rewrite replaces those runs with one grouped scan
 ([why](../../../../../specs/lakehouse/19-query-shape-taxonomy-and-cost-model.md#why-object-storage-needs-the-rewrite)).
 It applies only to this extension's foreign tables. Another handler's
 tables keep their ordinary plans.

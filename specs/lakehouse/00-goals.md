@@ -56,9 +56,10 @@
   [11-related-work.md](11-related-work.md) and rejected as primary path).
   *Equivalence-proven planner rewrites inside the PostgreSQL planner are in
   scope (2026-12-17).* PostgreSQL runs a correlated scalar aggregate subquery
-  as a per-row SubPlan and has no alternative plan to cost. Over object
-  storage each repeat can also reopen files and pay round trips that heap
-  rescans avoid through shared buffers and the OS page cache. A rewrite that
+  as a per-row SubPlan and has no alternative plan to cost. Over a
+  lakehouse table each repeat re-decodes Parquet, because no tier holds
+  decoded rows the way shared buffers hold heap pages, and it refetches any
+  bytes not retained. A rewrite that
   replaces the per-row repeats with one grouped scan supplies the missing
   plan. PostgreSQL stays the planner and executor, and a matcher decline
   keeps the original plan.
