@@ -671,6 +671,26 @@ def check_arm_premise(backend):
     return rows
 
 
+def check_read_window_default(backend):
+    """The GUC starts at the shared reader default and returns to it."""
+    assert backend.must("SHOW lakehouse.read_window_growth") == "budgeted"
+    assert backend.must("SELECT setting || '|' || source FROM pg_settings "
+                        "WHERE name = 'lakehouse.read_window_growth'") == "budgeted|default"
+    values = backend.must("""
+        SET lakehouse.read_window_growth = off;
+        SET lakehouse.read_window_growth TO DEFAULT;
+        SHOW lakehouse.read_window_growth;
+        BEGIN;
+        SET LOCAL lakehouse.read_window_growth = bulk;
+        SHOW lakehouse.read_window_growth;
+        ROLLBACK;
+        SET lakehouse.read_window_growth = auto;
+        RESET lakehouse.read_window_growth;
+        SHOW lakehouse.read_window_growth;
+    """)
+    assert values.splitlines() == ["budgeted", "bulk", "budgeted"], values
+
+
 def check_defaults(backend):
     """The two settings of spec 23 §9 are at their default, and the default is
     where they got it (`pg_settings`' `source`): the premise of every way
@@ -1599,6 +1619,7 @@ def main():
         with origin.serve() as endpoint:
             backend = Backend(os.environ.get("PGDATABASE", "postgres"))
             try:
+                check_read_window_default(backend)
                 create_objects(backend, endpoint, tag, settings)
                 # The default arm sets none of the three reuse settings, and
                 # nothing else may have: its premise is checked before

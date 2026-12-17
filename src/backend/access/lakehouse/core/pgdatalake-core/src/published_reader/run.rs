@@ -292,7 +292,7 @@ impl RunReadLimits {
             hints,
             expected_schema: None,
             decode_batch_rows: super::DecodeBatchRows::default(),
-            growth: ReadWindowGrowth::Off,
+            growth: ReadWindowGrowth::default(),
             admission: None,
             reader_cache: None,
             required_validators: None,
@@ -617,5 +617,35 @@ impl RunStream<'_> {
             self.error = result.as_ref().err().cloned();
         }
         result
+    }
+}
+
+#[cfg(test)]
+mod window_tests {
+    use super::*;
+
+    #[test]
+    fn inherits_window_policy_without_overwriting_explicit_off() {
+        let direct = super::super::VisibleScanRequest::new(1, &[1], 1, 4096);
+        let recorded = || {
+            RunReadOptions::from(RunReadLimits {
+                max_outstanding_batches: 1,
+                max_retained_bytes: 4096,
+                cancellation: ReadCancellation::default(),
+            })
+        };
+        assert_eq!(ReadWindowGrowth::default(), ReadWindowGrowth::Budgeted);
+        assert_eq!(direct.read_window_growth, ReadWindowGrowth::default());
+        assert_eq!(recorded().growth, direct.read_window_growth);
+        for policy in [
+            ReadWindowGrowth::Off,
+            ReadWindowGrowth::On,
+            ReadWindowGrowth::Auto,
+            ReadWindowGrowth::Budgeted,
+            ReadWindowGrowth::Bulk,
+        ] {
+            assert_eq!(recorded().with_read_window_growth(policy).growth, policy);
+            assert_eq!(recorded().growth, direct.read_window_growth);
+        }
     }
 }
