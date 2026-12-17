@@ -546,6 +546,7 @@ def main():
                         USING lakehouse;
                     SELECT lakehouse.attach_table('m_sales_par'::regclass, '{ns}.sales', 's');
                     CREATE TABLE m_sales_par_child () INHERITS (m_sales_par) USING heap;
+                    INSERT INTO m_sales_par_child VALUES (16, 4, 'B', 10000.00);
                 """)
                 # q6's item rows share one price, so its rows are empty on
                 # every face; the same shape over sales returns a row. The
@@ -561,6 +562,12 @@ def main():
                     for run in (sql, sql_default):
                         assert "SubPlan" not in run(name, "EXPLAIN (COSTS OFF) " + managed), source
                         assert run(name, managed) == want_rows, source
+                # The child's row is visible without ONLY (which declines), so
+                # the ONLY leg above shows that it reads the parent alone.
+                with_child = s_q6.replace("FROM sales s", "FROM m_sales_par s").replace(
+                    "FROM sales j", "FROM m_sales_par j")
+                assert "SubPlan" in sql(name, "EXPLAIN (COSTS OFF) " + with_child)
+                assert sql(name, with_child) == "16|10000.00", sql(name, with_child)
                 par_q6 = v2_q6.replace("FROM item i", "FROM m_item_par i").replace(
                     "FROM item j", "FROM m_item_par j")
                 check_plan(par_q6, expect_subplan=True)
