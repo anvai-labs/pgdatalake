@@ -1,6 +1,6 @@
 # Planner statistics sources
 
-Where the planner's statistics for a lakehouse foreign table come from, and what each source can be trusted for. `lakehouse.stats_source` (`USERSET`) selects the source per session. The default is `dynamic`: a plan reads the snapshot's manifest metrics. `recorded` is for planning that must make no request to the table's origin; it is set per session, role or database.
+Where the planner's statistics for a lakehouse foreign or managed table come from, and what each source can be trusted for. `lakehouse.stats_source` (`USERSET`) selects the source per session. The default is `dynamic`: a plan reads the snapshot's manifest metrics. `recorded` is for planning that must make no request to the table's origin; it is set per session, role or database.
 
 | Source | Supplies | Plan-time cost | Drifts |
 |---|---|---|---|
@@ -97,6 +97,18 @@ With `dynamic` as the default, for a foreign table an unbound server serves:
 
 The fixtures follow one rule. A fixture whose subject is the planner statistics pins both sources, each by name. A fixture whose subject is something else — a request ledger, a plan designed on the default estimates, a scan's captured pin — runs on `recorded` (`sql_recorded` in `publication_fixture.py`), so that what it pins keeps its meaning; the `gucs` test pins the default itself.
 
+## Managed tables · 2026-12-17
+
+A managed table (`USING lakehouse`) keeps its data as Iceberg; PostgreSQL owns its lifecycle, not its storage. Under `dynamic` it is sized and described by the snapshot its scan reads, as a foreign table is, analyzed or not. Before this, a managed table planned from `pg_class` only, at the access method's 1,000-row default until `ANALYZE` ran, while #275 had already moved the foreign table to `dynamic`.
+
+- **Row count.** A `build_simple_rel_hook` replaces the tuples and pages core took from `pg_class` with the snapshot's record count (scaled by `lakehouse.plan_rows_scale`, 100 rows per page-equivalent, as `GetForeignRelSize` does; a count above `lakehouse.plan_rows_max` is ignored and core's estimate kept); the quals' selectivity applies on top.
+- **Column statistics.** The same `get_relation_stats_hook` serves the managed table's columns, under the same declines and the same release rule.
+- **Which snapshot.** The one the scan reads: the identity and endpoint the scan resolves (the table's own options first, then the attach row and its server), at the attach row's pinned snapshot when it has one, else the current snapshot.
+- **Which credentials.** The planning user's `USER MAPPING`, as for a foreign table, and only for a role that may read the table or one of its columns: planning precedes the executor's permission check, and on both faces a role without `SELECT` makes no request to the origin. A relation core checks as another role (an owner-rights view) is declined, and planning never resolves the role of the statement that is executing: nested planning would otherwise borrow another role's mapping.
+- **Kept on recorded statistics:** a staged table (its unpublished delta is not in the snapshot), a capture-bound table (served from its own admitted ledger), a table that names no Iceberg table after its options and attach row are merged, one attached through a server that carries a bound read option (its scan refuses it; planning does not raise, whether the identity comes from the attach row or the table's own options), and one whose attach row names a server that no longer exists (no dependency ties the two). An inheritance parent is sized by core as before (`inh`; PostgreSQL's `relhassubclass` stays set after the last child is dropped until `VACUUM` or `ANALYZE` clears it), and appendrel members — `UNION ALL` arms, partitions, inheritance children — keep core's row count on both faces, as a foreign table does; their column statistics are still served, so a member's snapshot selectivity applies to core's 1,000-row default. A `cow` table's own uncommitted writes in the planning transaction are not in the snapshot either; the estimate misses them, the rows do not.
+
+The correlated aggregate pullup (spec 19 entry 1) admits the extension's managed tables at the same gates as foreign tables. TPC-DS q1 on the SF10 managed twins, never analyzed, ran past five minutes on a per-row SubPlan; with both changes it plans the grouped join and returns the foreign table's rows in 1.9 s (the foreign table: 2.2 s).
+
 ## Conduct
 
 - **Fetch once per table per plan.** Statistics are held for one planning cycle in a memory context of their own, keyed by relation and snapshot selector, so a table referenced six times costs one fetch. The fetch goes through the core's statistics head and its answer is copied and released at once.
@@ -121,6 +133,10 @@ The stock and fork FDWs exercise optional-estimate fallback on a pinned mixed-fo
 
 `fdw-dynamic-stats-check.py` builds a twenty-file table of one day per file and pins:
 
+- a managed table attached to it: the 1,000-row default under `recorded`; under `dynamic` the snapshot's rows, one day of twenty and the null fraction; a staged twin and an unattached table stay on the default;
+- managed tables planning must decline without raising or asking the origin (a monitored catalog counts the requests; the owner's plan is the control that does ask): a bound read server under the attach row's or the table's own identity, an attach row whose server was dropped (a `WHERE false` count still returns 0), and a role that may read no column of the table;
+- a managed table pinned by its attach row to the snapshot that held one file: planned and counted at that file's rows;
+- the access method recognized by its handler: dropping the extension's membership of it leaves the dynamic rows, in the same session and a new one;
 - recorded and never analyzed: the 1,000-row default; dynamic: 5,000 rows for one day of twenty, a tenth for the nulls, the whole table for the single value and one row for any other, a hundredth for a dense integer value, a range and a decimal range within their tolerances, the default where neither source knows;
 - semi, anti and inner joins on a dense key: 500 rows on the default estimates against 100,000, 1 and 100,000 from the metadata, with the same result rows (the anti join returns 0);
 - a sparse key whose range is seven times its values: a self-join estimates 100,000 rows, the distinct count capped at the values;

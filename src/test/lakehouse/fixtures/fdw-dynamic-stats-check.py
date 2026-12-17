@@ -67,6 +67,14 @@ def scan_rows(db, prefix, query):
     return int(match.group(1))
 
 
+def managed_rows(db, prefix, table, query):
+    """The rows= of the scan of managed `table`, whatever node reads it."""
+    text = plan(db, prefix, query)
+    match = re.search(r"Scan[^\n]* on %s [^\n]*rows=(\d+)" % table, text)
+    assert match, text
+    return int(match.group(1))
+
+
 def join_node(db, prefix, query, kind):
     """(node title, rows) of the join of `kind` in the plan."""
     text = plan(db, prefix, query)
@@ -220,6 +228,123 @@ def main():
                     GRANT SELECT (k, d, n) ON wide TO {role};
                 """)
                 receipt = {"case": "fdw-dynamic-stats"}
+
+                # A managed table keeps its data as Iceberg: the snapshot it
+                # reads sizes it as it sizes the foreign table, analyzed or
+                # not. A staged one reads a delta the snapshot does not hold
+                # and keeps its recorded statistics.
+                sql(name, f"""
+                    CREATE TABLE mwide (k bigint, d date, n integer, amt numeric(10,2),
+                        ratio double precision, label varchar, flag boolean, ts timestamp,
+                        fixed integer, seven bigint) USING lakehouse;
+                    SELECT lakehouse.attach_table('mwide'::regclass, '{ns}.wide', 's');
+                    CREATE TABLE mstaged (k bigint, d date, n integer, amt numeric(10,2),
+                        ratio double precision, label varchar, flag boolean, ts timestamp,
+                        fixed integer, seven bigint) USING lakehouse WITH (write_mode = 'staged');
+                    SELECT lakehouse.attach_table('mstaged'::regclass, '{ns}.wide', 's');
+                """)
+                assert managed_rows(name, RECORDED, "mwide", "SELECT k FROM mwide") == 1000
+                within(managed_rows(name, DYNAMIC, "mwide", "SELECT k FROM mwide"),
+                       ROWS, 0.02, "managed rows")
+                within(managed_rows(name, DYNAMIC, "mwide",
+                                    "SELECT k FROM mwide WHERE d = DATE '2023-01-05'"),
+                       ROWS / FILES, 0.02, "managed day equality")
+                within(managed_rows(name, DYNAMIC, "mwide",
+                                    "SELECT k FROM mwide WHERE amt IS NULL"),
+                       ROWS / 10, 0.02, "managed null fraction")
+                assert managed_rows(name, DYNAMIC, "mstaged", "SELECT k FROM mstaged") == 1000
+                # Options without an Iceberg table name no snapshot: plain
+                # EXPLAIN plans it on the default and makes no request.
+                sql(name, "CREATE TABLE munattached (k bigint) USING lakehouse "
+                          "WITH (write_mode = 'cow')")
+                assert managed_rows(name, DYNAMIC, "munattached",
+                                    "SELECT k FROM munattached") == 1000
+                # A bound read option added to the server after the attach:
+                # the scan refuses it, and planning keeps the default rather
+                # than raising (a constant-false branch never scans).
+                sql(name, f"""
+                    CREATE SERVER sb FOREIGN DATA WRAPPER lh OPTIONS
+                        (endpoint '{CATALOG}', warehouse 'smoke', s3_endpoint '{S3}');
+                    CREATE USER MAPPING FOR CURRENT_USER SERVER sb OPTIONS
+                        (s3_access_key '{S3_AK}', s3_secret_key '{S3_SK}');
+                    CREATE TABLE mbound (k bigint, d date, n integer, amt numeric(10,2),
+                        ratio double precision, label varchar, flag boolean, ts timestamp,
+                        fixed integer, seven bigint) USING lakehouse;
+                    SELECT lakehouse.attach_table('mbound'::regclass, '{ns}.wide', 'sb');
+                    ALTER SERVER sb OPTIONS (ADD s3_region 'us-east-1');
+                """)
+                assert managed_rows(name, DYNAMIC, "mbound", "SELECT k FROM mbound") == 1000
+                assert sql(name, DYNAMIC + "SELECT count(*) FROM mbound WHERE false").strip() == "0"
+                # Through monitored servers, three tables planning must not
+                # ask about: a bound server under a WITH-option identity, an
+                # attach row whose server was dropped, and a table the role
+                # may not read (planning precedes the permission check).
+                wide_cols = ("k bigint, d date, n integer, amt numeric(10,2), ratio double precision, "
+                             "label varchar, flag boolean, ts timestamp, fixed integer, seven bigint")
+                proxied = (f"FOREIGN DATA WRAPPER lh OPTIONS (endpoint '{catalog_proxy}{catalog_path}', "
+                           f"warehouse 'smoke', s3_endpoint '{storage}')")
+                mapping = f"OPTIONS (s3_access_key '{S3_AK}', s3_secret_key '{S3_SK}')"
+                sql(name, f"""
+                    CREATE SERVER pb {proxied};
+                    CREATE USER MAPPING FOR CURRENT_USER SERVER pb {mapping};
+                    CREATE TABLE mwith ({wide_cols}) USING lakehouse WITH (table = '{ns}.wide');
+                    SELECT lakehouse.attach_table('mwith'::regclass, '{ns}.wide', 'pb');
+                    ALTER SERVER pb OPTIONS (ADD s3_region 'us-east-1');
+                    CREATE SERVER pd {proxied};
+                    CREATE USER MAPPING FOR CURRENT_USER SERVER pd {mapping};
+                    CREATE TABLE mdang ({wide_cols}) USING lakehouse;
+                    SELECT lakehouse.attach_table('mdang'::regclass, '{ns}.wide', 'pd');
+                    DROP SERVER pd CASCADE;
+                    CREATE TABLE mpriv ({wide_cols}) USING lakehouse;
+                    SELECT lakehouse.attach_table('mpriv'::regclass, '{ns}.wide', 'p');
+                    CREATE USER MAPPING FOR {role} SERVER p {mapping};
+                """)
+                catalog_requests.clear()
+                assert managed_rows(name, DYNAMIC, "mwith", "SELECT k FROM mwith") == 1000
+                assert managed_rows(name, DYNAMIC, "mdang", "SELECT k FROM mdang") == 1000
+                assert sql(name, DYNAMIC + "SELECT count(*) FROM mdang WHERE false").strip() == "0"
+                sql(name, f"SET ROLE {role}; " + DYNAMIC + "EXPLAIN SELECT k FROM mpriv",
+                    error="42501")
+                assert catalog_requests == [], ("planning asked the origin", catalog_requests)
+                # The same table planned by its owner does ask: the pin is not vacuous.
+                assert managed_rows(name, DYNAMIC, "mpriv", "SELECT k FROM mpriv") > 1000
+                assert catalog_requests, "the owner's plan made no request"
+                catalog_requests.clear()
+                # The access method is recognized by its handler, not by the
+                # extension's pg_depend membership, which no cache callback
+                # reports: dropping the membership changes nothing, in the
+                # same session (a verdict cached before the change) or a new
+                # one.
+                try:
+                    dropped = sql(name, DYNAMIC + "EXPLAIN SELECT k FROM mwide; "
+                                        "ALTER EXTENSION lakehouse DROP ACCESS METHOD lakehouse; " +
+                                        DYNAMIC + "EXPLAIN SELECT k FROM mwide")
+                    assert len(re.findall(r"rows=100000\b", dropped)) == 2, dropped
+                    within(managed_rows(name, DYNAMIC, "mwide", "SELECT k FROM mwide"),
+                           ROWS, 0.02, "managed rows without membership")
+                finally:
+                    member = sql(name, "SELECT count(*) FROM pg_depend WHERE classid = 'pg_am'::regclass "
+                                       "AND objid = (SELECT oid FROM pg_am WHERE amname = 'lakehouse') "
+                                       "AND deptype = 'e'").strip()
+                    if member == "0":
+                        sql(name, "ALTER EXTENSION lakehouse ADD ACCESS METHOD lakehouse")
+                receipt["managed_rows"] = managed_rows(name, DYNAMIC, "mwide",
+                                                       "SELECT k FROM mwide")
+
+                # The attach row's snapshot pin reaches the statistics as it
+                # reaches the scan: pinned to the snapshot that held one file
+                # (CREATE TABLE committed an empty one before it), both read
+                # that file's rows.
+                first = trino(f'SELECT snapshot_id FROM iceberg.{ns}."wide$snapshots" '
+                              f"WHERE summary['total-records'] = '{ROWS_PER_FILE}'")
+                sql(name, f"""
+                    CREATE TABLE mpin ({wide_cols}) USING lakehouse;
+                    SELECT lakehouse.attach_table('mpin'::regclass, '{ns}.wide', 's');
+                    UPDATE lakehouse.managed_tables SET snapshot_id = '{int(first)}'
+                        WHERE relid = 'mpin'::regclass;
+                """)
+                assert managed_rows(name, DYNAMIC, "mpin", "SELECT k FROM mpin") == ROWS_PER_FILE
+                assert sql(name, "SELECT count(*) FROM mpin").strip() == str(ROWS_PER_FILE)
 
                 # Recorded, never analyzed: core's 1,000-row default, no selectivity.
                 day = "SELECT k FROM wide WHERE d = DATE '2023-01-05'"

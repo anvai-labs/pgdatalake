@@ -301,12 +301,22 @@ get_managed_tables_relid(void)
 	}
 }
 
+static bool ExtractManagedIdentity(Oid relid, LakehouseOptions *opts,
+								   bool inventory);
+
 /*
  * Load the identity row for `relid` into `opts`. Returns false when the
  * table is un-attached (the caller reports a clean feature error).
+ * `mapping_role` names the role whose USER MAPPING supplies credentials;
+ * InvalidOid resolves it as admission does (the inventory's caller, else the
+ * role core checked for the executing statement). A named role is the
+ * planner's statistics path: a bound read server, which a scan refuses, or
+ * an attach row whose server is gone, sets *declined and returns false
+ * there instead of raising while planning.
  */
 static bool
-ExtractManagedIdentity(Oid relid, LakehouseOptions *opts, bool inventory)
+ExtractManagedIdentityAs(Oid relid, LakehouseOptions *opts, bool inventory,
+						 Oid mapping_role, bool *declined)
 {
 	/*
 	 * merge mode: caller's opts (possibly from WITH-options) keeps its
@@ -320,6 +330,9 @@ ExtractManagedIdentity(Oid relid, LakehouseOptions *opts, bool inventory)
 	bool		found = false;
 	char	   *identity = NULL;
 	Oid			serverid = InvalidOid;
+
+	/* A named role is the planner's: it declines where admission raises. */
+	bool		planning = OidIsValid(mapping_role);
 
 	mt = table_open(get_managed_tables_relid(), AccessShareLock);
 
@@ -414,13 +427,26 @@ ExtractManagedIdentity(Oid relid, LakehouseOptions *opts, bool inventory)
 		 * MAPPING of the effective user — never from table options or this
 		 * table (both are dumpable).
 		 */
-		ForeignServer *server = GetForeignServer(serverid);
+		ForeignServer *server;
 		ListCell   *lc;
 
+		/* No dependency ties the attach row to its server. */
+		server = planning ? GetForeignServerExtended(serverid, FSV_MISSING_OK)
+			: GetForeignServer(serverid);
+		if (server == NULL)
+		{
+			*declined = true;
+			return false;
+		}
 		foreach(lc, server->options)
 		{
 			DefElem    *def = (DefElem *) lfirst(lc);
 
+			if (lakehouse_IsBoundServerOption(def->defname) && planning)
+			{
+				*declined = true;
+				return false;
+			}
 			if (lakehouse_IsBoundServerOption(def->defname))
 				ereport(ERROR,
 						(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
@@ -436,7 +462,11 @@ ExtractManagedIdentity(Oid relid, LakehouseOptions *opts, bool inventory)
 				opts->s3_endpoint = defGetString(def);
 		}
 		{
-			UserMapping *um = GetUserMapping(inventory ? GetUserId() : lakehouse_effective_role(relid), serverid);
+			UserMapping *um;
+
+			if (!OidIsValid(mapping_role))
+				mapping_role = inventory ? GetUserId() : lakehouse_effective_role(relid);
+			um = GetUserMapping(mapping_role, serverid);
 
 			opts->mapping_role = um->userid;
 			opts->mapping_server = um->serverid;
@@ -7283,6 +7313,8 @@ lakehouse_am_oid(void)
  */
 static Oid	lakehouse_am_oid_cached = InvalidOid;
 static bool lakehouse_am_oid_resolved = false;
+static bool lakehouse_am_owned = false;
+static Oid	lakehouse_am_owned_for = InvalidOid;
 static bool lakehouse_am_oid_callback_registered = false;
 
 static void
@@ -7290,6 +7322,7 @@ lakehouse_am_oid_inval(Datum arg, int cacheid, uint32 hashvalue)
 {
 	/* Any pg_am change (CREATE/DROP ACCESS METHOD) re-resolves lazily. */
 	lakehouse_am_oid_resolved = false;
+	lakehouse_am_owned_for = InvalidOid;
 }
 
 Oid
@@ -7316,6 +7349,41 @@ lakehouse_am_oid_if_exists(void)
 	lakehouse_am_oid_cached = amoid;
 	lakehouse_am_oid_resolved = true;
 	return amoid;
+}
+
+/*
+ * Is `relid` a table of this extension's lakehouse access method? An access
+ * method named lakehouse qualifies only when its handler returns this
+ * library's routine; the verdict is resolved once per AM OID from the pg_am
+ * row the AMNAME callback already invalidates (extension membership lives in
+ * pg_depend, which no relcache or syscache callback reports). The relation's
+ * own AM is compared first, so a database without such tables resolves
+ * nothing. Planner hooks call this in every database.
+ */
+bool
+lakehouse_rel_is_managed(Oid relid)
+{
+	Oid			amoid = lakehouse_am_oid_if_exists();
+
+	if (!OidIsValid(amoid) || get_rel_relam(relid) != amoid)
+		return false;
+	if (lakehouse_am_owned_for != amoid)
+	{
+		HeapTuple	tup = SearchSysCache1(AMOID, ObjectIdGetDatum(amoid));
+		bool		ours = false;
+
+		if (HeapTupleIsValid(tup))
+		{
+			Oid			handler = ((Form_pg_am) GETSTRUCT(tup))->amhandler;
+
+			ReleaseSysCache(tup);
+			ours = OidIsValid(handler) &&
+				GetTableAmRoutine(handler) == &lakehouse_tableam_methods;
+		}
+		lakehouse_am_owned = ours;
+		lakehouse_am_owned_for = amoid;
+	}
+	return lakehouse_am_owned;
 }
 
 /*
@@ -7420,6 +7488,53 @@ lakehouse_inventory_managed_options(Relation rel, LakehouseOptions *opts)
 				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
 				 errmsg("lakehouse inventory requires a server attachment without inline overrides")));
 	ExtractManagedIdentity(RelationGetRelid(rel), opts, true);
+}
+
+static bool
+ExtractManagedIdentity(Oid relid, LakehouseOptions *opts, bool inventory)
+{
+	return ExtractManagedIdentityAs(relid, opts, inventory, InvalidOid, NULL);
+}
+
+/*
+ * The options a managed table's dynamic statistics read with (spec 19 §6.5,
+ * stats tiering): the same identity, server and mapping its scan resolves,
+ * so the statistics describe the snapshot the scan will read. The mapping is
+ * the planning user's, as for a foreign table: the statistics hooks decline a
+ * relation core checks as another role, and planning never resolves the
+ * executing statement's checked role (nested planning would borrow another
+ * role's mapping, or raise for two). False when the
+ * snapshot is not the table's whole view, or names no snapshot the planner
+ * may read: a staged table (its unpublished delta is not in the snapshot),
+ * one without an identity, and one attached through a bound read server
+ * (which its scan refuses). Such a table keeps its recorded statistics. The
+ * caller declines a capture-bound table first: that test runs SPI.
+ */
+bool
+lakehouse_managed_stats_options(Oid relid, LakehouseOptions *opts)
+{
+	Relation	rel;
+	bool		staged;
+	bool		declined = false;
+
+	/* The caller has declined a capture-bound table (it runs SPI). */
+	rel = table_open(relid, AccessShareLock);
+	staged = lakehouse_rel_is_staged_write_mode(rel);
+	memset(opts, 0, sizeof(*opts));
+	if (!staged)
+		(void) decode_lakehouse_reloptions(rel, opts);
+	table_close(rel, AccessShareLock);
+	if (staged)
+		return false;
+
+	/*
+	 * WITH-options merge with the attach row; a table that names no Iceberg
+	 * table after both (an unattached one) has no snapshot to read.
+	 */
+	if (!ExtractManagedIdentityAs(relid, opts, false, GetUserId(), &declined) &&
+		declined)
+		return false;
+	return opts->table != NULL && opts->endpoint != NULL;
 }
 
 int64

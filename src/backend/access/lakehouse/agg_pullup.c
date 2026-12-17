@@ -27,6 +27,10 @@
 #include "utils/typcache.h"
 
 #include "lakehouse_fdw.h"
+#ifndef LAKEHOUSE_STOCK_FDW
+#include "access/tableam.h"
+#include "lakehouse_tableam.h"
+#endif
 
 /*
  * operator gate for the correlated-aggregate pullup rewrite (spec 19 §5
@@ -128,6 +132,29 @@ lakehouse_foreign_rte(RangeTblEntry *rte)
 }
 
 /*
+ * A relation the rewrite reads: one of this extension's foreign tables and,
+ * on the fork, a table of its lakehouse access method. A managed table's
+ * data is Iceberg too, and the rewrite is a logical one: both reads of the
+ * grouped input see the statement's one snapshot, whatever stores the rows.
+ * A scan that may expand to inheritance children declines, as for a foreign
+ * table.
+ */
+static bool
+pullup_source(RangeTblEntry *rte)
+{
+	if (rte == NULL || rte->rtekind != RTE_RELATION)
+		return false;
+	if (lakehouse_foreign_rte(rte))
+		return true;
+#ifndef LAKEHOUSE_STOCK_FDW
+	if (rte->relkind == RELKIND_RELATION)
+		return !(rte->inh && has_subclass(rte->relid)) &&
+			lakehouse_rel_is_managed(rte->relid);
+#endif
+	return false;
+}
+
+/*
  * What a CTE body reads. The body qualifies when it reads at least one of
  * this extension's foreign tables and nothing the rewrite must leave
  * alone: another handler's foreign table, a scan that may expand to
@@ -169,7 +196,7 @@ foreign_rte_walker(Node *node, void *context)
 			}
 			if (rte->rtekind != RTE_RELATION)
 				continue;
-			if (lakehouse_foreign_rte(rte))
+			if (pullup_source(rte))
 				scope->lakehouse = true;
 			else if (rte->relkind == RELKIND_FOREIGN_TABLE ||
 					 (rte->inh && (rte->relkind == RELKIND_PARTITIONED_TABLE ||
@@ -644,7 +671,7 @@ match_agg_sublink_shape(SubLink *sl, Query *parse, AggPullupContext *ctx)
 			if (!IsA(lfirst(fc), RangeTblRef))
 				return decl(__LINE__);
 			source = rt_fetch(lfirst_node(RangeTblRef, fc)->rtindex, sq->rtable);
-			if (!lakehouse_foreign_rte(source) ||
+			if (!pullup_source(source) ||
 				source->lateral || source->securityQuals)
 				return decl(__LINE__);
 		}
@@ -713,10 +740,10 @@ match_agg_sublink_shape(SubLink *sl, Query *parse, AggPullupContext *ctx)
 		if (!found_outer_rte)
 			return decl(__LINE__);
 	}
-	else if (lakehouse_foreign_rte(rte))
+	else if (pullup_source(rte))
 	{
 		/*
-		 * bare lakehouse foreign table (q6 family): the outer reference is
+		 * bare foreign or managed table (q6 family): the outer reference is
 		 * whichever rtable entry the correlation equalities point at, derived
 		 * from the WHERE conjuncts below. No same-table requirement: the
 		 * equivalence holds for any outer table joined on the correlation
@@ -829,9 +856,9 @@ match_agg_sublink_shape(SubLink *sl, Query *parse, AggPullupContext *ctx)
 			 */
 			RangeTblEntry *r = rt_fetch(outer_varno, parse->rtable);
 
-			if (r == NULL || !lakehouse_foreign_rte(r))
+			if (!pullup_source(r))
 			{
-				elog(DEBUG1, "agg-pullup: foreign-path outer RTE %d not a lakehouse foreign table (kind=%d rel=%c)",
+				elog(DEBUG1, "agg-pullup: foreign-path outer RTE %d not a lakehouse source (kind=%d rel=%c)",
 					 outer_varno, r ? (int) r->rtekind : -1,
 					 r ? r->relkind : '?');
 				return decl(__LINE__);

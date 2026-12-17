@@ -498,7 +498,34 @@ def main():
             assert sql_default(name, q1_shape).splitlines() == sql(name, q1_shape).splitlines()
             assert sql_default(name, q1_multi).splitlines() == sql(name, q1_multi).splitlines() == []
 
+            # A managed table keeps its data as Iceberg: the pullup reads it
+            # as it reads a foreign table, under both sources, with the
+            # foreign table's rows. A heap table with the same rows keeps
+            # stock planning.
+            sql(name, f"""
+                CREATE TABLE m_events (id bigint, grp varchar, amt numeric(9, 2), d_day date)
+                    USING lakehouse;
+                SELECT lakehouse.attach_table('m_events'::regclass, '{ns}.events', 's');
+                CREATE TABLE m_item (i_item_sk bigint, i_current_price numeric(9, 2),
+                    i_category varchar) USING lakehouse;
+                SELECT lakehouse.attach_table('m_item'::regclass, '{ns}.item', 's');
+                CREATE TABLE h_events AS SELECT * FROM events;
+            """)
+            m_q1 = q1_shape.replace("FROM events", "FROM m_events")
+            m_q6 = v2_q6.replace("FROM item", "FROM m_item")
+            h_q1 = q1_shape.replace("FROM events", "FROM h_events")
+            for label, foreign, managed in (("q1", q1_shape, m_q1), ("q6", v2_q6, m_q6)):
+                for run in (sql, sql_default):
+                    managed_plan = run(name, "EXPLAIN (COSTS OFF) " + managed)
+                    assert "SubPlan" not in managed_plan, (label, managed_plan)
+                    assert run(name, managed) == run(name, foreign), label
+                assert "SubPlan" in sql(name, "SET lakehouse.agg_pullup = off; "
+                                              "EXPLAIN (COSTS OFF) " + managed), label
+            assert "SubPlan" in sql(name, "EXPLAIN (COSTS OFF) " + h_q1)
+            assert sql(name, h_q1) == sql(name, q1_shape)
+
             print(json.dumps({"case": "agg-pullup",
+                              "managed_pullup": ["q1", "q6"],
                               "v2_pullup": True,
                               "q35_bag": [11, 11],
                               "decline_controls": 18 + other_controls}), flush=True)
