@@ -31,14 +31,17 @@ deliberate:
      sequence), so the restored database publishes under the source's
      identity with segment ids from 1 again: load the dump's COPY block
      after re-attaching (the "restore the data in a second pass" route) and
-     publish, and rule 1 of spec 15 §4.3.1 finds the segment already
-     carried by the source's snapshot — flipped there, nothing emitted: the
-     loaded rows are LOST. That publish is the publisher's reconcile-only
-     exit, which leaves the base pointer at the carrier's snapshot.
+     publish. The source's carrier lists segment 1, but the restored
+     segment 1 holds other rows, so its digest does not match and the
+     carrier is foreign (module 03, "A ledger rewound under its
+     identity"): a WARNING names it and the load publishes as the restored
+     database's own snapshot — the base rows the block carried are
+     DUPLICATED beside the published ones. (Until 2026-12-17 rule 1 matched
+     by segment id alone and flipped the segment against the source's
+     carrier: the loaded rows were LOST.)
   6. rotate the identity (`lakehouse.ledger_identity_rotate()`, the fork
-     rule of spec 15 §4.3.1): the same load published again is the restored
-     database's own snapshot — and the base rows the block carried are
-     DUPLICATED beside the published ones.
+     rule of spec 15 §4.3.1): the same load published again is again a
+     snapshot of its own, under the new identity — duplicated once more.
   7. `lakehouse.adopt_base` (extension 1.38) is the readable-table step: it
      adopts the remote head as the table's base (managed_tables
      .base_snapshot_id, beside a zero-row published marker) — refused while
@@ -254,27 +257,32 @@ INSERT INTO t_att VALUES (3, 'three');
         # the dump's data, loaded in a second pass: the COPY block as text
         load = ("SET lakehouse.write_mode = 'staged';\nCOPY public.t_att (id, val) FROM stdin;\n"
                 + "\n".join(rows) + "\n\\.\n")
-        # 5. under the carried identity the load is staged, then reconciled away: lost
+        # 5. under the carried identity the load is staged, then published as
+        # the restored database's own snapshot: the source's carrier lists the
+        # same segment id for other rows, so it is foreign by content --
+        # duplicated, never lost
         psql(DST, load)
         assert q(DST, "SELECT string_agg(id::text, ',' ORDER BY id) FROM t_att;") == "1,2,3"
         source_snapshot = rest(f"/catalog/v1/{prefix}/namespaces/{ns}/tables/events")[1]["metadata"]["refs"]["main"]["snapshot-id"]
-        assert q(DST, "SELECT lakehouse.publish_table('t_att'::regclass);") == f"(1,{source_snapshot},published)"
-        assert q(DST, "SELECT string_agg(id::text, ',' ORDER BY id) FROM t_att;") == "1,2"
-        # that publish emitted nothing: it reconciled the staged segment against
-        # the source's carrier and left (extension 1.38's reconcile-only exit),
-        # and the exit sets the base pointer to that carrier's snapshot
+        published = psql(DST, "SELECT lakehouse.publish_table('t_att'::regclass);")
+        assert f"snapshot {source_snapshot} of this database's ledger lists segments" in published.stderr, \
+            published.stderr
+        receipt = published.stdout.strip()
+        assert receipt.startswith("(1,") and receipt.endswith(",published)"), receipt
+        restored_snapshot = int(receipt[len("(1,"):-len(",published)")])
+        assert restored_snapshot != source_snapshot, "the load was reconciled against the source's carrier"
+        assert q(DST, "SELECT string_agg(id::text, ',' ORDER BY id) FROM t_att;") == "1,1,2,2,3"
         assert q(DST, "SELECT base_snapshot_id FROM lakehouse.managed_tables"
-                      " WHERE relid = 't_att'::regclass;") == str(source_snapshot), \
-            "the reconcile-only exit did not move the base pointer"
-        assert len(rest(f"/catalog/v1/{prefix}/namespaces/{ns}/tables/events")[1]["metadata"]["snapshots"]) == 1
-        # 6. rotated, the same load is the restored database's own snapshot: duplicated
+                      " WHERE relid = 't_att'::regclass;") == str(restored_snapshot)
+        assert len(rest(f"/catalog/v1/{prefix}/namespaces/{ns}/tables/events")[1]["metadata"]["snapshots"]) == 2
+        # 6. rotated, the same load is a snapshot of its own again: duplicated once more
         psql(DST, "SELECT lakehouse.ledger_identity_rotate();")
         # 7. ... and rotated, the head is adoptable: the published rows read at once
-        assert q(DST, "SELECT lakehouse.adopt_base('t_att'::regclass);") == str(source_snapshot)
-        assert q(DST, "SELECT string_agg(id::text, ',' ORDER BY id) FROM t_att;") == "1,2"
+        assert q(DST, "SELECT lakehouse.adopt_base('t_att'::regclass);") == str(restored_snapshot)
+        assert q(DST, "SELECT string_agg(id::text, ',' ORDER BY id) FROM t_att;") == "1,1,2,2,3"
         psql(DST, load)
         assert q(DST, "SELECT lakehouse.publish_table('t_att'::regclass);").endswith(",published)")
-        assert q(DST, "SELECT string_agg(id::text, ',' ORDER BY id) FROM t_att;") == "1,1,2,2,3"
+        assert q(DST, "SELECT string_agg(id::text, ',' ORDER BY id) FROM t_att;") == "1,1,1,2,2,2,3,3"
         head = rest(f"/catalog/v1/{prefix}/namespaces/{ns}/tables/events")[1]["metadata"]["refs"]["main"]["snapshot-id"]
         # 8. a lost flip, made by hand: the ledger calls the segment the last
         # publish emitted unpublished again, and the base pointer is one
@@ -285,7 +293,7 @@ INSERT INTO t_att VALUES (3, 'three');
         psql(DST, f"""
 UPDATE lakehouse.lakehouse_delta_segments SET published = false
  WHERE relid = 't_att'::regclass AND published_snapshot_id = {head};
-UPDATE lakehouse.managed_tables SET base_snapshot_id = {source_snapshot}
+UPDATE lakehouse.managed_tables SET base_snapshot_id = {restored_snapshot}
  WHERE relid = 't_att'::regclass;
 """)
         assert q(DST, "SELECT count(*) FROM lakehouse.lakehouse_delta_segments"
@@ -297,8 +305,8 @@ UPDATE lakehouse.managed_tables SET base_snapshot_id = {source_snapshot}
         assert q(DST, "SELECT base_snapshot_id FROM lakehouse.managed_tables"
                       " WHERE relid = 't_att'::regclass;") == str(head), \
             "the reconcile-only exit left the base pointer behind its carriers"
-        assert q(DST, "SELECT string_agg(id::text, ',' ORDER BY id) FROM t_att;") == "1,1,2,2,3"
-        assert len(rest(f"/catalog/v1/{prefix}/namespaces/{ns}/tables/events")[1]["metadata"]["snapshots"]) == 2
+        assert q(DST, "SELECT string_agg(id::text, ',' ORDER BY id) FROM t_att;") == "1,1,1,2,2,2,3,3"
+        assert len(rest(f"/catalog/v1/{prefix}/namespaces/{ns}/tables/events")[1]["metadata"]["snapshots"]) == 3
         # a fresh staged table attached to the existing remote table: nothing, then
         # its published rows once it adopts the head
         psql(DST, f"""
@@ -308,7 +316,7 @@ SELECT lakehouse.attach_table('t_fresh'::regclass, '{table}', '{ns}_srv');
         assert q(DST, "SELECT coalesce(string_agg(id::text, ',' ORDER BY id), '<none>') FROM t_fresh;") == "<none>"
         head = rest(f"/catalog/v1/{prefix}/namespaces/{ns}/tables/events")[1]["metadata"]["refs"]["main"]["snapshot-id"]
         assert q(DST, "SELECT lakehouse.adopt_base('t_fresh'::regclass);") == str(head)
-        assert q(DST, "SELECT string_agg(id::text, ',' ORDER BY id) FROM t_fresh;") == "1,1,2,2,3"
+        assert q(DST, "SELECT string_agg(id::text, ',' ORDER BY id) FROM t_fresh;") == "1,1,1,2,2,2,3,3"
         assert q(DST, "SELECT published, row_count, payload::text FROM lakehouse.lakehouse_delta_segments"
                       " WHERE relid = 't_fresh'::regclass;") == "t|0|\\x5b5d"
         # The one-call restore (extension 1.39): a second restore, the records
@@ -331,10 +339,10 @@ SELECT lakehouse.attach_table('t_fresh'::regclass, '{table}', '{ns}_srv');
         assert q(DST2, "SELECT coalesce(string_agg(id::text, ',' ORDER BY id), '<none>') FROM t_ren;") == "<none>"
         head = rest(f"/catalog/v1/{prefix}/namespaces/{ns}/tables/events")[1]["metadata"]["refs"]["main"]["snapshot-id"]
         assert q(DST2, "SELECT lakehouse.adopt_base('t_ren'::regclass);") == str(head)
-        assert q(DST2, "SELECT string_agg(id::text, ',' ORDER BY id) FROM t_ren;") == "1,1,2,2,3"
+        assert q(DST2, "SELECT string_agg(id::text, ',' ORDER BY id) FROM t_ren;") == "1,1,1,2,2,2,3,3"
         print("managed-dump-restore: the identity and the unpublished rows do not travel; the restored table "
-              "reads nothing until a write of its own; data loaded after a restore is lost under the carried "
-              "ledger identity and duplicated once it is rotated; adopt_base, after the rotation, makes the "
+              "reads nothing until a write of its own; data loaded after a restore duplicates the published "
+              "rows, under the carried ledger identity as once it is rotated, and is never lost; adopt_base, after the rotation, makes the "
               "published rows read at once; the identity records travel by name, and one call re-attaches "
               "and rotates")
         print("managed-dump-restore acceptance: ALL CHECKS PASSED")

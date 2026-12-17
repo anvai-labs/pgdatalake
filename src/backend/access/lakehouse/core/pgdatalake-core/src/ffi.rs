@@ -2434,6 +2434,10 @@ pub struct WriteSession {
     /// lookup, inherited by every marker armed after it, and kept after a
     /// marker is cleared.
     ledger_id: Option<String>,
+    /// The carriers of that ledger the last rule-1 pass found not ours by
+    /// content (module 03, "A ledger rewound under its identity"); every
+    /// marker armed after it carries them into rule 3.
+    foreign_segments: Vec<(i64, i64)>,
 }
 
 /// Check that the row's source scan and the write session resolved the same COW base.
@@ -2632,6 +2636,7 @@ pub unsafe extern "C" fn pg_datalake_write_new(
         last_commit_failure: PgDatalakeCommitFailure::Other,
         marker: None,
         ledger_id: None,
+        foreign_segments: Vec::new(),
     });
     Box::into_raw(ws)
 }
@@ -3199,7 +3204,10 @@ pub unsafe extern "C" fn pg_datalake_write_certified_target(
 /// hex SHA-256 over the set's `(seg_id, payload length, sha256(payload))`
 /// triples; the operation id is derived from it (first 16 bytes, UUID form),
 /// so the caller never forms it separately. `segment_ids_csv` is the
-/// comma-separated segment ids. The marker carries the ledger set with
+/// comma-separated segment ids; `segment_digests_csv` one 16-hex-digit
+/// content digest per segment, the i-th digest for the i-th id (module 03,
+/// "A ledger rewound under its identity"). Ids and digests are sorted
+/// together; a repeated id is refused. The marker carries the ledger set with
 /// `pg_datalake_write_set_ledger` (required first). Replaces any previous
 /// marker.
 ///
@@ -3211,6 +3219,7 @@ pub unsafe extern "C" fn pg_datalake_write_set_marker(
     ws: *mut WriteSession,
     input_digest_hex: *const c_char,
     segment_ids_csv: *const c_char,
+    segment_digests_csv: *const c_char,
     err_buf: *mut c_char,
     err_len: usize,
 ) -> bool {
@@ -3244,12 +3253,50 @@ pub unsafe extern "C" fn pg_datalake_write_set_marker(
     let Some(ledger_id) = ws.ledger_id.clone() else {
         return fail("write set marker: no ledger id armed");
     };
-    ws.marker = Some(crate::catalog::publication::LegacyMarker::from_digest(
+    let digests_text = unsafe { read_c_str(segment_digests_csv) }.unwrap_or_default();
+    let Some(digests) =
+        crate::catalog::publication::LegacyMarker::parse_segment_digests(&digests_text, ids.len())
+    else {
+        return fail("write set marker: not one 16-hex-digit digest per segment id");
+    };
+    let mut marker = crate::catalog::publication::LegacyMarker::from_digest(
         input_digest,
-        ids,
+        ids.clone(),
         ledger_id,
-    ));
+    );
+    if !marker.attach_segment_digests(&ids, digests) {
+        return fail("write set marker: segment ids repeat, so their digests cannot be paired");
+    }
+    marker.foreign_segments.clone_from(&ws.foreign_segments);
+    ws.marker = Some(marker);
     true
+}
+
+/// Module 03, "A ledger rewound under its identity": name the
+/// `(carrier snapshot, segment id)` pairs of this session's ledger that the C
+/// publisher's rule-1 pass found not ours by content (`pairs_csv`,
+/// comma-separated `snapshot:segment`; empty for none). Every marker armed
+/// after this call skips exactly those ids of those carriers in rule 3.
+/// Replaces the previous list.
+///
+/// # Safety
+/// `ws` must be a live handle or NULL; `pairs_csv` a valid NUL-terminated C
+/// string or NULL.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pg_datalake_write_set_foreign_segments(
+    ws: *mut WriteSession,
+    pairs_csv: *const c_char,
+) {
+    if let Some(ws) = unsafe { ws.as_mut() } {
+        ws.foreign_segments = unsafe { read_c_str(pairs_csv) }
+            .unwrap_or_default()
+            .split(',')
+            .filter_map(|pair| {
+                let (snapshot, segment) = pair.trim().split_once(':')?;
+                Some((snapshot.parse::<i64>().ok()?, segment.parse::<i64>().ok()?))
+            })
+            .collect();
+    }
 }
 
 /// Drop the session's operation marker (the publisher does so after its
@@ -3264,10 +3311,14 @@ pub unsafe extern "C" fn pg_datalake_write_clear_marker(ws: *mut WriteSession) {
     }
 }
 
-/// Spec 15 §4.3.1 rule 1: which of `segment_ids_csv` were already committed
-/// by a snapshot in `main`'s ancestry. Returns a JSON object
-/// `{"<seg_id>": <snapshot_id>, ...}` (caller frees with
-/// `pg_datalake_write_commit_result_free`), NULL on error.
+/// Spec 15 §4.3.1 rule 1: the carriers of this session's ledger in
+/// `main`'s ancestry that list any of `segment_ids_csv`, oldest first.
+/// Returns a JSON array `[{"snapshot": <id>, "digest": "<hex>" | null,
+/// "segments": [<seg_id>, ...], "segment_digests": ["<16 hex>", ...] | null},
+/// ...]` (caller frees with
+/// `pg_datalake_write_commit_result_free`), NULL on error. The caller
+/// reconciles a segment only against a carrier whose digest its own rows
+/// reproduce (module 03, "A ledger rewound under its identity").
 ///
 /// # Safety
 /// `ws` must be a live handle; `segment_ids_csv` a valid C string.
@@ -3288,7 +3339,7 @@ pub unsafe extern "C" fn pg_datalake_write_find_published(
         .split(',')
         .filter_map(|part| part.trim().parse::<i64>().ok())
         .collect();
-    let empty = || match std::ffi::CString::new("{}") {
+    let empty = || match std::ffi::CString::new("[]") {
         Ok(c) => c.into_raw(),
         Err(_) => std::ptr::null_mut(),
     };
@@ -3302,11 +3353,10 @@ pub unsafe extern "C" fn pg_datalake_write_find_published(
     };
     match ws
         .client
-        .published_segments(&ws.state, &ns_refs, &ws.table, &ids, ledger_id)
+        .ledger_carriers(&ws.state, &ns_refs, &ws.table, &ids, ledger_id)
     {
         Ok(found) => {
-            // serde_json spells integer map keys as strings: {"<seg>": <snap>}
-            let text = serde_json::to_string(&found).unwrap_or_else(|_| "{}".into());
+            let text = serde_json::to_string(&found).unwrap_or_else(|_| "[]".into());
             match std::ffi::CString::new(text) {
                 Ok(c) => c.into_raw(),
                 Err(_) => std::ptr::null_mut(),

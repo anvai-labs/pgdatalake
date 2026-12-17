@@ -42,7 +42,15 @@ table after each recovery:
                           the server log naming the fix; the update to 1.32
                           brings the marker. J. a table carrying a snapshot
                           stamped by the bound transport -> the legacy
-                          publish is refused (0A000) before emitting.
+                          publish is refused (0A000) before emitting. K. a
+                          ledger rewound under its identity (archive restore,
+                          a promotion losing the WAL tail): segment ids
+                          issued again to other rows publish as new rows,
+                          never reconciled to the lost stretch's carrier;
+                          K4 the same against carriers stamped before
+                          per-segment digests (judged by their whole list).
+                          L. a segment committed while the publisher waits
+                          for the table's lock is read with its rows.
 
 Environment: PGHOST/PGPORT/PGUSER/PGDATABASE/PSQL for a postgres with the
 lakehouse extension (created here); the docker fixture stack (Lakekeeper on
@@ -55,6 +63,7 @@ import shutil
 import subprocess
 import tempfile
 import threading
+import time
 import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -140,6 +149,17 @@ class Gateway(BaseHTTPRequestHandler):
                    if k in self.headers}
         st = self.state
         is_table_get = self.command == "GET" and st["table_path"] in self.path
+        if (self.command == "POST" and self.path.endswith(st["table_path"])
+                and st["scenario"] == "strip_digests"):
+            # a carrier as this protocol stamped it before per-segment
+            # digests existed: the same commit without the key
+            body = json.loads(payload)
+            for update in body.get("updates", []):
+                if update.get("action") == "add-snapshot":
+                    summary = update["snapshot"].get("summary", {})
+                    if summary.pop("pgdatalake.segment-digests", None) is not None:
+                        st["stripped"] += 1
+            payload = json.dumps(body).encode()
         if self.command == "POST" and self.path.endswith(st["table_path"]):
             st["posts"] += 1
             if st["posts"] == 1 and st["scenario"] == "lose_first":
@@ -172,7 +192,7 @@ def run_gateway(scenario, table_path):
     Gateway.state = {
         "scenario": scenario, "table_path": table_path, "posts": 0,
         "landed": [], "held": None, "held_forwarded": False,
-        "table_gets_after_hold": 0,
+        "table_gets_after_hold": 0, "stripped": 0,
     }
     server = ThreadingHTTPServer(("127.0.0.1", 0), Gateway)
     thread = threading.Thread(target=server.serve_forever, daemon=True)
@@ -727,6 +747,301 @@ COMMIT;""")
     finally:
         drop_local(ns)
         drop_remote_table(prefix, ns)
+
+    # ------------------------------------------------------------ K
+    # module 03, "A ledger rewound under its identity": an archive restore,
+    # a promotion that loses the tail of the WAL, or a crash under
+    # asynchronous commit rewinds the segment identity, while what the lost
+    # stretch published stays in the catalog. The ledger then issues those
+    # segment ids again, to other rows. Simulated here exactly as recovery
+    # leaves it: the lost stretch's ledger rows and base pointer are gone and
+    # the identity sequence is back where it stood before them. A segment is
+    # ours by a carrier only when this ledger's row reproduces the carrier's
+    # digest of that segment: K1 a reissued id whose carrier lists two
+    # segments, K2 the carrier's whole list present again with other content.
+    # Each publishes the new rows under a new carrier (rule 3 does not read
+    # the stale carrier's reissued ids as an overlap); matching by id alone
+    # flipped them published without ever sending them. K3: recovery keeps
+    # one segment of a carrier and loses the other and the flip; the kept
+    # segment reconciles to that carrier (its rows are there) and the id
+    # reissued after it publishes as new rows.
+    ns = "lpmk_" + uuid.uuid4().hex[:10]
+    table = f"{ns}.events"
+    create_remote_table(prefix, ns)
+    try:
+        setup(ns, CATALOG[1], table)
+        seq = psql("SELECT pg_get_serial_sequence('lakehouse.lakehouse_delta_segments', 'seg_id');").stdout.strip()
+        horizon = psql(f"SELECT last_value || ',' || is_called FROM {seq};").stdout.strip().split(",")
+        base_before = psql(f"SELECT coalesce(base_snapshot_id::text, 'NULL') FROM lakehouse.managed_tables "
+                           f"WHERE relid = '{ns}_t'::regclass;").stdout.strip()
+        stage(ns, [(1, "one")])
+        stage(ns, [(2, "two")])
+        lost = [l.split(":")[0] for l in ledger(ns)]
+        assert len(lost) == 2, lost
+        published, snap_lost, outcome = publish_table_receipt(f"{ns}_t")
+        assert (published, outcome) == ("2", "published"), (published, snap_lost, outcome)
+        carrier = remote_table(prefix, ns, "events")["metadata"]["snapshots"][0]
+        assert carrier["summary"]["pgdatalake.segment-ids"] == ",".join(lost), carrier["summary"]
+
+        # recovery to a point before the stretch that published snap_lost
+        psql(f"DELETE FROM lakehouse.lakehouse_delta_segments WHERE relid = '{ns}_t'::regclass;"
+             f"UPDATE lakehouse.managed_tables SET base_snapshot_id = {base_before} "
+             f"WHERE relid = '{ns}_t'::regclass;"
+             f"SELECT setval('{seq}', {horizon[0]}, {horizon[1]});")
+
+        def publish_with_warning():
+            run = psql(f"SELECT lakehouse.publish_table('{ns}_t'::regclass);")
+            receipt = run.stdout.strip()
+            assert receipt.startswith("(") and receipt.endswith(")"), receipt
+            return receipt[1:-1].split(","), run.stderr
+
+        # K1: the first reissued id; the stale carrier lists two segments
+        stage(ns, [(3, "three")])
+        led = ledger(ns)
+        assert [l.split(":")[0] for l in led] == lost[:1], (led, lost)
+        (published, snap_k1, outcome), err = publish_with_warning()
+        assert (published, outcome) == ("1", "published"), (published, snap_k1, outcome, err)
+        assert snap_k1 != snap_lost, "the reissued segment must be sent, not reconciled to the lost stretch's carrier"
+        assert f"snapshot {snap_lost} of this database's ledger lists segments" in err, err
+        md = remote_table(prefix, ns, "events")["metadata"]
+        new = [s for s in md["snapshots"] if str(s["snapshot-id"]) == snap_k1]
+        assert len(new) == 1 and new[0]["summary"]["pgdatalake.segment-ids"] == lost[0], new
+        assert ledger(ns) == [f"{lost[0]}:true:{snap_k1}"], ledger(ns)
+
+        # K2: the stale carrier's whole list is present again, other content
+        stage(ns, [(4, "four")])
+        assert [l.split(":")[0] for l in ledger(ns)] == lost, ledger(ns)
+        (published, snap_k2, outcome), err = publish_with_warning()
+        assert (published, outcome) == ("1", "published"), (published, snap_k2, outcome, err)
+        assert snap_k2 not in (snap_lost, snap_k1), (snap_lost, snap_k1, snap_k2)
+        assert f"snapshot {snap_lost} of this database's ledger lists segments" in err, err
+        assert ledger(ns) == [f"{lost[0]}:true:{snap_k1}", f"{lost[1]}:true:{snap_k2}"], ledger(ns)
+        assert len(remote_table(prefix, ns, "events")["metadata"]["snapshots"]) == 3
+
+        # the lost stretch's published rows stay; every new row is there once
+        rows = psql(f"SELECT string_agg(id::text, ',' ORDER BY id) FROM {ns}_t;").stdout.strip()
+        assert rows == "1,2,3,4", rows
+        # every carrier stamps one content digest per listed segment
+        for snap in md["snapshots"]:
+            summary = snap["summary"]
+            digests = summary["pgdatalake.segment-digests"].split(",")
+            assert len(digests) == len(summary["pgdatalake.segment-ids"].split(",")), summary
+            assert all(len(d) == 16 for d in digests), summary
+    finally:
+        drop_local(ns)
+        drop_remote_table(prefix, ns)
+
+    ns = "lpmk_" + uuid.uuid4().hex[:10]
+    table = f"{ns}.events"
+    create_remote_table(prefix, ns)
+    try:
+        setup(ns, CATALOG[1], table)
+        seq = psql("SELECT pg_get_serial_sequence('lakehouse.lakehouse_delta_segments', 'seg_id');").stdout.strip()
+        base_before = psql(f"SELECT coalesce(base_snapshot_id::text, 'NULL') FROM lakehouse.managed_tables "
+                           f"WHERE relid = '{ns}_t'::regclass;").stdout.strip()
+        stage(ns, [(1, "one")])
+        kept = ledger(ns)[0].split(":")[0]
+        stage(ns, [(2, "two")])
+        lost = ledger(ns)[1].split(":")[0]
+        published, snap_both, outcome = publish_table_receipt(f"{ns}_t")
+        assert (published, outcome) == ("2", "published"), (published, snap_both, outcome)
+
+        # recovery to a point after the kept segment's insert, before the
+        # lost one's insert and the flip
+        psql(f"DELETE FROM lakehouse.lakehouse_delta_segments WHERE seg_id = {lost};"
+             f"UPDATE lakehouse.lakehouse_delta_segments SET published = false, published_snapshot_id = NULL"
+             f" WHERE seg_id = {kept};"
+             f"UPDATE lakehouse.managed_tables SET base_snapshot_id = {base_before} "
+             f"WHERE relid = '{ns}_t'::regclass;"
+             f"SELECT setval('{seq}', {kept}, true);")
+        run = psql(f"SELECT lakehouse.publish_table('{ns}_t'::regclass);")
+        assert "do not match" not in run.stderr, run.stderr
+        assert ledger(ns) == [f"{kept}:true:{snap_both}"], ledger(ns)
+        rows = psql(f"SELECT string_agg(id::text, ',' ORDER BY id) FROM {ns}_t;").stdout.strip()
+        assert rows == "1,2", f"the kept segment must reconcile to its carrier, not publish twice: {rows}"
+
+        stage(ns, [(3, "three")])
+        assert [l.split(":")[0] for l in ledger(ns)] == [kept, lost], ledger(ns)
+        run = psql(f"SELECT lakehouse.publish_table('{ns}_t'::regclass);")
+        published, snap_k3, outcome = run.stdout.strip()[1:-1].split(",")
+        assert (published, outcome) == ("1", "published"), run
+        assert snap_k3 != snap_both
+        assert f"snapshot {snap_both} of this database's ledger lists segments" in run.stderr, run.stderr
+        assert ledger(ns) == [f"{kept}:true:{snap_both}", f"{lost}:true:{snap_k3}"], ledger(ns)
+        rows = psql(f"SELECT string_agg(id::text, ',' ORDER BY id) FROM {ns}_t;").stdout.strip()
+        assert rows == "1,2,3", rows
+        results.append("K: a ledger rewound under its identity -> reissued segment ids publish as new rows "
+                       "(K1, K2); a segment recovery kept reconciles to its carrier beside one it lost (K3)")
+    finally:
+        drop_local(ns)
+        drop_remote_table(prefix, ns)
+
+    # ------------------------------------------------------------ K4
+    # Carriers stamped before pgdatalake.segment-digests existed (every
+    # carrier in a catalog published by an earlier build) are judged by
+    # their input digest over their whole list. The gateway strips the key
+    # from every commit: K4a a lost flip of a whole carrier with a grown set
+    # reconciles the carrier and sends only the new segment; K4b a reissued
+    # id is sent; K4c a segment recovery kept beside a lost one of the same
+    # carrier is sent again -- the bound module 03 documents for such
+    # carriers.
+    def rows_of(namespace):
+        return psql(f"SELECT string_agg(id::text, ',' ORDER BY id) FROM {namespace}_t;").stdout.strip()
+
+    def stripped_table():
+        namespace = "lpmk4_" + uuid.uuid4().hex[:8]
+        create_remote_table(prefix, namespace)
+        gateway, state = run_gateway("strip_digests", f"/namespaces/{namespace}/tables/events")
+        setup(namespace, gateway.server_port, f"{namespace}.events")
+        return namespace, gateway, state
+
+    k4 = []
+    try:
+        seq = psql("SELECT pg_get_serial_sequence('lakehouse.lakehouse_delta_segments', 'seg_id');").stdout.strip()
+
+        # K4a: a lost flip, the set grown since
+        ns, gateway, state = stripped_table()
+        k4.append((ns, gateway))
+        base_before = psql(f"SELECT coalesce(base_snapshot_id::text, 'NULL') FROM lakehouse.managed_tables "
+                           f"WHERE relid = '{ns}_t'::regclass;").stdout.strip()
+        stage(ns, [(1, "one")])
+        stage(ns, [(2, "two")])
+        published, snap_c, outcome = publish_table_receipt(f"{ns}_t")
+        assert (published, outcome) == ("2", "published"), (published, snap_c, outcome)
+        carrier = remote_table(prefix, ns, "events")["metadata"]["snapshots"][0]
+        assert "pgdatalake.segment-digests" not in carrier["summary"], carrier["summary"]
+        assert state["stripped"] == 1, state
+        psql(f"UPDATE lakehouse.lakehouse_delta_segments SET published = false, published_snapshot_id = NULL"
+             f" WHERE relid = '{ns}_t'::regclass;"
+             f"UPDATE lakehouse.managed_tables SET base_snapshot_id = {base_before}"
+             f" WHERE relid = '{ns}_t'::regclass;")
+        stage(ns, [(3, "three")])
+        run = psql(f"SELECT lakehouse.publish_table('{ns}_t'::regclass);")
+        assert "do not match" not in run.stderr, run.stderr
+        assert rows_of(ns) == "1,2,3", rows_of(ns)
+        assert len(remote_table(prefix, ns, "events")["metadata"]["snapshots"]) == 2
+        led = ledger(ns)
+        assert [l.split(":")[2] for l in led[:2]] == [snap_c, snap_c], (led, snap_c)
+
+        # K4b: a reissued id against such a carrier
+        ns, gateway, state = stripped_table()
+        k4.append((ns, gateway))
+        base_before = psql(f"SELECT coalesce(base_snapshot_id::text, 'NULL') FROM lakehouse.managed_tables "
+                           f"WHERE relid = '{ns}_t'::regclass;").stdout.strip()
+        horizon = psql(f"SELECT last_value || ',' || is_called FROM {seq};").stdout.strip().split(",")
+        stage(ns, [(1, "one")])
+        stage(ns, [(2, "two")])
+        published, snap_c, outcome = publish_table_receipt(f"{ns}_t")
+        psql(f"DELETE FROM lakehouse.lakehouse_delta_segments WHERE relid = '{ns}_t'::regclass;"
+             f"UPDATE lakehouse.managed_tables SET base_snapshot_id = {base_before}"
+             f" WHERE relid = '{ns}_t'::regclass;"
+             f"SELECT setval('{seq}', {horizon[0]}, {horizon[1]});")
+        stage(ns, [(3, "three")])
+        run = psql(f"SELECT lakehouse.publish_table('{ns}_t'::regclass);")
+        assert f"snapshot {snap_c} of this database's ledger lists segments" in run.stderr, run.stderr
+        assert rows_of(ns) == "1,2,3", f"the reissued id must be sent: {rows_of(ns)}"
+
+        # K4c: kept beside lost -- the documented duplicate
+        ns, gateway, state = stripped_table()
+        k4.append((ns, gateway))
+        base_before = psql(f"SELECT coalesce(base_snapshot_id::text, 'NULL') FROM lakehouse.managed_tables "
+                           f"WHERE relid = '{ns}_t'::regclass;").stdout.strip()
+        stage(ns, [(1, "one")])
+        kept = ledger(ns)[0].split(":")[0]
+        stage(ns, [(2, "two")])
+        lost = ledger(ns)[1].split(":")[0]
+        published, snap_c, outcome = publish_table_receipt(f"{ns}_t")
+        psql(f"DELETE FROM lakehouse.lakehouse_delta_segments WHERE seg_id = {lost};"
+             f"UPDATE lakehouse.lakehouse_delta_segments SET published = false, published_snapshot_id = NULL"
+             f" WHERE seg_id = {kept};"
+             f"UPDATE lakehouse.managed_tables SET base_snapshot_id = {base_before}"
+             f" WHERE relid = '{ns}_t'::regclass;"
+             f"SELECT setval('{seq}', {kept}, true);")
+        run = psql(f"SELECT lakehouse.publish_table('{ns}_t'::regclass);")
+        assert f"snapshot {snap_c} of this database's ledger lists segments" in run.stderr, run.stderr
+        assert rows_of(ns) == "1,1,2", rows_of(ns)
+        results.append("K4: carriers stamped without per-segment digests -> a lost flip reconciles by the "
+                       "whole list (grown set: only the new segment sent), a reissued id is sent, a kept "
+                       "segment beside a lost one is sent again (the documented bound)")
+    finally:
+        for ns, gateway in k4:
+            gateway.shutdown()
+            drop_local(ns)
+            drop_remote_table(prefix, ns)
+
+    # ------------------------------------------------------------ L
+    # A segment that commits while the publisher waits for the table's
+    # advisory lock is claimed by FOR UPDATE's later snapshot; every read of
+    # the pass then runs on a snapshot taken after the claim. L1: another
+    # publisher holding the lock emits that segment and loses its flip, so
+    # the waiting publisher reconciles it to that carrier. L2: the lock
+    # holder publishes nothing, so the waiting publisher emits it.
+    class Session:
+        def __init__(self):
+            self.proc = subprocess.Popen([os.getenv("PSQL", "psql"), "-X", "-qAt"],
+                                         stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                         stderr=subprocess.STDOUT, text=True, bufsize=1)
+            self.lines = []
+            threading.Thread(target=self._read, daemon=True).start()
+
+        def _read(self):
+            for line in self.proc.stdout:
+                self.lines.append(line.rstrip("\n"))
+
+        def send(self, sql, mark):
+            self.proc.stdin.write(sql + f"\n\\echo {mark}\n")
+            self.proc.stdin.flush()
+
+        def wait(self, mark, timeout=120):
+            deadline = time.monotonic() + timeout
+            while time.monotonic() < deadline:
+                if mark in self.lines:
+                    return True
+                time.sleep(0.1)
+            return False
+
+        def close(self):
+            self.proc.stdin.close()
+            self.proc.wait(timeout=60)
+
+    for carried in (True, False):
+        ns = "lpml_" + uuid.uuid4().hex[:10]
+        create_remote_table(prefix, ns)
+        try:
+            setup(ns, CATALOG[1], f"{ns}.events")
+            relid = psql(f"SELECT '{ns}_t'::regclass::oid;").stdout.strip()
+            holder = Session()
+            holder.send(f"BEGIN; SELECT pg_advisory_xact_lock({relid});", "held")
+            assert holder.wait("held"), holder.lines
+            waiter = Session()
+            waiter.send(f"SELECT lakehouse.publish_table('{ns}_t'::regclass) /*{ns}_waiter*/;", "done")
+            for _ in range(200):
+                if psql("SELECT count(*) FROM pg_stat_activity WHERE wait_event_type = 'Lock'"
+                        f" AND query LIKE '%{ns}_waiter%' AND pid <> pg_backend_pid();").stdout.strip() == "1":
+                    break
+                time.sleep(0.1)
+            else:
+                raise AssertionError("the publisher never waited for the table's lock")
+            stage(ns, [(1, "one")])
+            if carried:
+                holder.send(f"SELECT lakehouse.publish_table('{ns}_t'::regclass); ROLLBACK;", "released")
+            else:
+                holder.send("COMMIT;", "released")
+            assert holder.wait("released"), holder.lines
+            holder.close()
+            assert waiter.wait("done"), waiter.lines
+            waiter.close()
+            said = "\n".join(waiter.lines)
+            assert "ERROR" not in said and "do not match" not in said, said
+            got = psql(f"SELECT string_agg(id::text, ',' ORDER BY id) FROM {ns}_t;").stdout.strip()
+            assert got == "1", got
+            assert len(remote_table(prefix, ns, "events")["metadata"]["snapshots"]) == 1
+            assert [l.split(":")[1] for l in ledger(ns)] == ["true"], ledger(ns)
+        finally:
+            drop_local(ns)
+            drop_remote_table(prefix, ns)
+    results.append("L: a segment committed during the publisher's lock wait -> reconciled to a lost-flip "
+                   "carrier (L1) or emitted (L2), read with its rows either way")
 
     for line in results:
         print(line)
