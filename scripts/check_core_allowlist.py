@@ -123,13 +123,39 @@ def changed_paths(store, base, head):
     return [name.decode("utf-8", "surrogateescape") for name in names.split(b"\0") if name]
 
 
+def fenced_lines(lines):
+    """Return the indexes of the lines that open, close or lie inside a code fence.
+
+    A fence opens on a line indented by at most three spaces that starts with
+    three backticks or tildes, and only a line starting with the same marker
+    closes it. A fence left open runs to the end of the text.
+    """
+    fenced, marker = set(), ""
+    for index, line in enumerate(lines):
+        body = line.lstrip(" ")
+        at_fence = len(line) - len(body) <= 3 and body.startswith(("```", "~~~"))
+        if marker:
+            fenced.add(index)
+            if at_fence and body.startswith(marker):
+                marker = ""
+        elif at_fence:
+            fenced.add(index)
+            marker = body[:3]
+    return fenced
+
+
 def parse_rules(text):
     """Return the directories an entry may not lie in, and the entries, from RULES §3."""
     lines = text.split("\n")
-    start = next((i for i, line in enumerate(lines) if line.startswith(SECTION)), None)
+    # Fences are worked out over the whole text, so a block that opens before
+    # the section and closes inside it is still a block.
+    fenced = fenced_lines(lines)
+    start = next((i for i, line in enumerate(lines)
+                  if line.startswith(SECTION) and i not in fenced), None)
     if start is None:
         raise CannotRun(f"{RULES} has no '{SECTION}' section")
-    end = next((i for i in range(start + 1, len(lines)) if lines[i].startswith("## ")), len(lines))
+    end = next((i for i in range(start + 1, len(lines))
+                if lines[i].startswith("## ") and i not in fenced), len(lines))
     lines = lines[start:end]
 
     def listed(group, what, number):
@@ -148,13 +174,11 @@ def parse_rules(text):
     exempt = (listed(governed["lakehouse"], "the lakehouse directories", start + 1)
               + listed(governed["repository"], "the repository's own files", start + 1))
 
-    entries, width, fenced = [], None, False
+    entries, width = [], None
     for index, line in enumerate(lines):
         body = line.lstrip(" ")
         number = start + index + 1
-        if body.startswith(("```", "~~~")):
-            fenced = not fenced
-        if fenced:
+        if start + index in fenced:
             continue  # an illustration inside a code block, not the table
         # GitHub renders a row indented by up to three spaces, and one that
         # omits its leading pipe, as part of the table, so both are read here.

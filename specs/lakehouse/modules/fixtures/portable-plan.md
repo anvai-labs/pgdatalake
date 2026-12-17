@@ -44,7 +44,7 @@ mkdir .pgdatalake-build
 archive="$PWD/.pgdatalake-build/libpgdatalake_core.a"
 touch "$archive" .pgdatalake-build/pg_datalake_core.h
 make -q "$archive"
-for dep in Cargo.toml src/lib.rs; do
+for dep in Cargo.toml ./src/lib.rs; do
     make -n -W "$(realpath ../core/anvai-io-plan/$dep)" "$archive" | grep rust_build.py
 done
 ```

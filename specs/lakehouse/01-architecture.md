@@ -10,9 +10,9 @@ The [embedded published reader](modules/02d-embedded-published-reader.md) define
                        └───────┬───────────────────────────┬─────────┘
                                │ TableAM API               │ FDW API
                 ┌──────────────▼──────────────┐  ┌─────────▼──────────┐
-                │  lakehouse TableAM (MANAGED)  │  │  lakehouse FDW     │
-                │  src/backend/access/        │  │  (EXTERNAL attach) │
-                │        iceberg/             │  │  contrib_iceberg/  │
+                │  lakehouse TableAM (MANAGED)│  │ lakehouse FDW      │
+                │  src/backend/access/        │  │ (EXTERNAL attach)  │
+                │    lakehouse/               │  │ same directory     │
                 └──────────────┬──────────────┘  └─────────┬──────────┘
                                │        C ABI               │
                   ┌────────────▼────────────────────────────▼───────────┐

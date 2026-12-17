@@ -92,6 +92,12 @@
 
 ## Superseded
 
+On 2026-12-17 principle 4's record of where new code lives was corrected.
+It named `src/include/access/iceberg/` and a linked Rust core library. The
+headers sit beside the C sources in `src/backend/access/lakehouse/`, and the
+Rust core is under `src/backend/access/lakehouse/core/`. The principle is
+unchanged.
+
 On 2026-12-17 the non-goal "No query engine replacement" gained a scope
 note. It could be read as excluding the extension's planner rewrites. The
 rewrites keep PostgreSQL as planner and executor and supply a plan shape it

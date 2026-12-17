@@ -346,6 +346,45 @@ class CoreAllowlistTest(unittest.TestCase):
         result = self.check(text=rules(ROWS + "\n" + block))
         self.assertEqual(result.returncode, 0, result.stderr)
 
+    def test_fences_of_each_kind_hide_their_rows_and_close(self):
+        # A stale-looking row inside each block is not read, and the real
+        # table after the blocks still is, so each fence also closes.
+        stale = "| illustration | `src/not/a/path.c` | an example |"
+        for block in ("```text | with a pipe in its info string\n%s\n```" % stale,
+                      "~~~\n```\n%s\n~~~" % stale,
+                      "   ```\n%s\n   ```" % stale):
+            with self.subTest(block=block):
+                head = "| Area | Files | What the change does |"
+                text = rules().replace(head, block + "\n\n" + head)
+                result = self.check(text=text)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(result.stdout.count("match 4 table entries"), 1, result.stdout)
+
+    def test_a_fence_indented_as_code_does_not_open(self):
+        # Four spaces make the line code, not a fence, so the table that follows
+        # is read: a stale entry in it is reported.
+        self.change({"src/backend/parser/gram.y": BASE["src/backend/parser/gram.y"]})
+        head = "| Area | Files | What the change does |"
+        text = rules().replace(head, "    ```\n\n" + head)
+        result = self.check(text=text)
+        self.assertEqual(result.stderr, self.disagreement([], [self.entry(GRAMMAR, text)]))
+
+    def test_a_fence_that_opens_before_the_section_still_hides_its_rows(self):
+        stale = "| illustration | `src/not/a/path.c` | an example |"
+        text = rules().replace("## 3. Core-allowlist", "```\n## 3. Core-allowlist", 1)
+        text = text.replace("| Area | Files |", stale + "\n```\n\n## 3. Core-allowlist (again)"
+                            "\n\n| Area | Files |", 1)
+        result = self.check(text=text)
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_a_heading_inside_a_fence_does_not_end_the_section(self):
+        self.change({"src/backend/parser/gram.y": BASE["src/backend/parser/gram.y"]})
+        head = "| Area | Files | What the change does |"
+        text = rules().replace(head, "```\n## 4. Not a heading\n```\n\n" + head)
+        result = self.check(text=text)
+        self.assertEqual(result.returncode, 1, result.stdout)
+        self.assertIn("no changed file: src/backend/parser/gram.y", result.stderr)
+
     def test_a_row_indented_as_code_is_not_read(self):
         row = "    | example | `not a path` | an illustration inside a code block |"
         result = self.check(text=rules(ROWS + "\n" + row))

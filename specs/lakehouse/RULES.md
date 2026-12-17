@@ -377,12 +377,12 @@ Material deviations from specs/lakehouse require: update the doc, note the old
 decision as superseded with date and reason in a `## Superseded` section (never
 delete history of a decision), reference in the commit message.
 
-A spec cites a repository path only where the path exists in the tree, and a
-former path appears only in text marked superseded. `docs-sentinel` checks
-this, and relative links, with
-[`scripts/check_spec_paths.py`](../../scripts/check_spec_paths.py), which
-also lists the few citations that name something outside the repository,
-each with its reason.
+A spec cites a repository path only where the path exists in the tree, and
+so must each of its relative links. The check lists the few exceptions, each
+with its reason: a planned path, a former name, a path in another
+repository, or a name that is not a path. Outside them, a former path
+appears only in text marked superseded. `docs-sentinel` checks this with
+[`scripts/check_spec_paths.py`](../../scripts/check_spec_paths.py).
 
 ## 8. TDD discipline (mandatory, every feature/bugfix — no exceptions)
 
