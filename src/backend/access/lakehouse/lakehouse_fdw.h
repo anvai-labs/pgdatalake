@@ -207,6 +207,7 @@ typedef struct LakehouseExecState
 	Oid			count_ftid;
 } LakehouseExecState;
 
+extern bool lakehouse_scan_projection_exact(LakehouseExecState *scan, TupleDesc desc);
 extern void lakehouse_join_bound_init(void);
 extern void lakehouse_join_bound_rescan(LakehouseExecState *state);
 extern void lakehouse_join_bound_pull(LakehouseExecState *state);

@@ -467,6 +467,16 @@ sample, extra build scan, plan change or event capture.
 | Consecutive keys, one distinct key, or more than 64 observations | Inclusive minimum and maximum |
 | PostgreSQL parallel hash or finite date keys | Existing merged range |
 
+For the PostgreSQL set path, require a unique field match and
+[lossless conversion](../../../src/backend/access/lakehouse/fdw_stats.c)
+for **every projected probe column** in the open scan's Iceberg schema.
+This check uses local metadata even for cached plans and recorded statistics.
+If the proof fails, keep the previous range coverage. A built-in input
+function can still raise an error on a row in a gap. For example, converting
+an Iceberg int to smallint can overflow, and an Iceberg string can contain
+a NUL that PostgreSQL text rejects. Unprojected columns need no conversion.
+This check governs the additional exclusions inside the range.
+
 The cap counts duplicates before deduplication. Retain up to 512 bytes of
 key values per eligible serial PostgreSQL integer slot, at most 4 KiB across
 eight slots on a probe. The reader also holds a bounded temporary summary

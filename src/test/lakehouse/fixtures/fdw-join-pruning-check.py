@@ -239,6 +239,24 @@ def build_tables(root: Path, db: str):
     ], None))
     tables["fact"] = (fields, ice, files)
 
+    # The only invalid inputs are in the gap between 250 and 450. Both
+    # conversions must still fail if their respective column is projected.
+    bad_files = []
+    for name, arrays, bounds in files:
+        gap = name == "part-03.parquet"
+        bad_files.append((name, [
+            arrays[0], pa.array([50000 if gap else 1] * len(arrays[0]), type=pa.int32()),
+            pa.array(["a\x00b" if gap else "a"] * len(arrays[0]), type=pa.string()),
+        ], bounds and tuple({1: side[1]} for side in bounds)))
+    tables["conversions"] = ([fields[i] for i in (0, 3, 4)],
+                             [ice[i] for i in (0, 3, 4)], bad_files)
+
+    # Withhold the gap file's bounds so only Parquet row-group statistics
+    # can exclude those rows.
+    tables["conversions_rg"] = (*tables["conversions"][:2], [
+        (name, arrays, None if name == "part-03.parquet" else bounds)
+        for name, arrays, bounds in bad_files])
+
     tables["dim_date"] = (
         [fid("d_date_sk", pa.int32(), 1), fid("d_date_sk_i8", pa.int64(), 2),
          fid("d_date", pa.date32(), 3), fid("d_month", pa.int32(), 4)],
@@ -361,6 +379,10 @@ def exercise(db, directory):
             CREATE FOREIGN TABLE dim_date (
                 d_date_sk int, d_date_sk_i8 bigint, d_date date, d_month int
             ) SERVER catalog OPTIONS (table '{db}.dim_date');
+            CREATE FOREIGN TABLE conversions (d_date_sk int, amt smallint, pad text)
+                SERVER catalog OPTIONS (table '{db}.conversions');
+            CREATE FOREIGN TABLE conversions_rg (d_date_sk int, amt smallint, pad text)
+                SERVER catalog OPTIONS (table '{db}.conversions_rg');
             CREATE FOREIGN TABLE dim_cap (k int, pos int) SERVER catalog OPTIONS (table '{db}.dim_cap');
             CREATE FOREIGN TABLE dim_item (
                 i_item_sk bigint, i_item_sk_i4 int, i_cat int
@@ -531,6 +553,19 @@ def exercise(db, directory):
             assert (("GET", f"/warehouse/{db}/fact/part-03.parquet") in calls) == (size == 65)
             node = scan_node(json.loads(sql(db, serial + on + ex + q))[0]["Plan"], "fact")
             assert node.get("Iceberg observed join keys") == size, node
+
+        # A built-in input function can still fail on valid Iceberg data.
+        edge = (" FROM conversions f JOIN dim_date d ON f.d_date_sk=d.d_date_sk "
+                "WHERE d.d_month IN (1,2)")
+        for source in ("conversions", "conversions_rg"):
+            join = edge.replace("conversions", source)
+            for mode in (off, on):
+                for expr, state in [("f.amt", "22003"), ("length(f.pad)", "22000")]:
+                    sql(db, serial + mode + f"SELECT sum({expr})" + join, error=state)
+        # Unprojected columns neither convert nor block sparse coverage.
+        calls.clear()
+        assert sql(db, serial + on + "SELECT count(*)" + edge) == "6"
+        assert ("GET", f"/warehouse/{db}/conversions/part-03.parquet") not in calls
 
         # Two simultaneous hash clauses from one build. Both hints apply.
         multi = ("SELECT count(*), sum(f.amt) FROM fact f JOIN dim_date d "

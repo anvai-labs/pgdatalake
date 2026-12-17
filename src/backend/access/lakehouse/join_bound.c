@@ -517,6 +517,7 @@ attach_hash_join(HashJoinState *join)
 	bool		parallel_hash;
 	bool		preserve_first = false;
 	LakehouseJoinBuild binding = {0};
+	TupleDesc	probe_desc = NULL;
 	ListCell   *lc_probe,
 			   *lc_build;
 
@@ -558,15 +559,14 @@ attach_hash_join(HashJoinState *join)
 		if (probe != NULL && probe != candidate)
 			return;
 		probe = candidate;
+		probe_desc = RelationGetDescr(fs->ss.ss_currentRelation);
 		if (!parallel_hash && hops > 0)
 			preserve_first = true;
 		if (probe->n_join_filters + binding.nkeys >= LAKEHOUSE_JOIN_FILTERS_MAX)
 			return;
 		k = &binding.keys[binding.nkeys++];
 		k->probe_att = probe_att;
-		k->probe_column = NameStr(TupleDescAttr(
-												RelationGetDescr(fs->ss.ss_currentRelation),
-												probe_att - 1)->attname);
+		k->probe_column = NameStr(TupleDescAttr(probe_desc, probe_att - 1)->attname);
 		k->build_att = build_key->varattno;
 		k->build_type = build_key->vartype;
 		k->is_date = build_key->vartype == DATEOID;
@@ -577,7 +577,8 @@ attach_hash_join(HashJoinState *join)
 	oldcxt = MemoryContextSwitchTo(build_scan->ss.ps.state->es_query_cxt);
 	build = palloc(sizeof(*build));
 	*build = binding;
-	if (!parallel_hash)
+	/* A gap can contain a conversion error that the range would expose. */
+	if (!parallel_hash && lakehouse_scan_projection_exact(probe, probe_desc))
 		for (int i = 0; i < build->nkeys; i++)
 			if (!build->keys[i].is_date)
 				build->keys[i].values = palloc_array(int64, PG_DATALAKE_INTEGER_SET_MAX);
