@@ -16,6 +16,11 @@ Verifies that `lakehouse.nestloop_guard` (PGC_USERSET, default on):
   4. Never breaks LATERAL subqueries or databases without the lakehouse
      extension (preloaded hook safety).
   5. On the fork face, guards managed `USING lakehouse` inner tables as well.
+  6. Binds lateral references on the foreign face (fork and stock): a
+     restriction on a UNION ALL arm's bare lateral column stays a filter and
+     never prunes the foreign table, and a LEFT JOIN LATERAL whose non-strict
+     expression reads the outer row is parameterized by it. Both equal a heap
+     copy.
 
 Runs on both fork and stock PG19 clusters using an in-process HTTP origin.
 """
@@ -1225,8 +1230,11 @@ def exercise(db, directory):
         lateral_got = sql(db, load + lateral_q.format("dim"))
         assert lateral_got == lateral_want and lateral_want.startswith("1|500"), (
             "lateral foreign arm", lateral_got, lateral_want)
+        # COALESCE is not strict: core evaluates it at the scan, which must
+        # then be parameterized by t (a strict sum would be computed above
+        # the join and test nothing).
         corr_q = ("SELECT t.x, count(*), sum(s.v) FROM nlg_lat t LEFT JOIN LATERAL "
-                  "(SELECT d.score + t.x AS v FROM {0} d WHERE d.score < 10) s ON true "
+                  "(SELECT COALESCE(d.score + t.x, -1) AS v FROM {0} d WHERE d.score < 10) s ON true "
                   "GROUP BY 1 ORDER BY 1")
         assert sql(db, load + corr_q.format("dim")) == sql(db, corr_q.format("dim_h")), \
             "LEFT JOIN LATERAL over the foreign table"

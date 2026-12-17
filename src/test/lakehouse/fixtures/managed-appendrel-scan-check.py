@@ -221,8 +221,12 @@ def main():
             assert member_scans(text).get("m_web") == MANAGED, text
             assert lateral["outer-only-clause"] == ["1|1250|156875.00", "5|250|31375.00"], lateral
             text = plan(name, lateral_cases["outer-only-clause"].format("m"))
+            scans = member_scans(text)
+            assert (scans.get("m_web"), scans.get("m_cat")) == (MANAGED, MANAGED), text
             assert "Filter: (t.k = 2)" in text, text
-            web = text[text.index("on public.m_web"):text.index("on public.m_cat")]
+            web_at, cat_at = text.index("on public.m_web"), text.index("on public.m_cat")
+            assert web_at < cat_at, text
+            web = text[web_at:cat_at]
             assert "Lakehouse Pushdown" not in web, text
 
             # A staged arm reads base plus delta: plain scan.

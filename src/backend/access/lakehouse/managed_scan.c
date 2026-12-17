@@ -518,8 +518,10 @@ lakehouse_managed_plan_custom_path(PlannerInfo *root,
 
 		/*
 		 * Include the final target and executor rechecks, including join
-		 * keys: a parameterized path's clauses carry the movable join clauses
-		 * the path-time projection, built from the restrictions, did not see.
+		 * keys, as lakehouse_GetForeignPlan does: the read projection comes
+		 * from what the plan evaluates. Core keeps a movable join clause's
+		 * Vars in the reltarget, so this agrees with the path-time projection
+		 * today; it is defence in depth.
 		 */
 		pull_varattnos((Node *) tlist, rel->relid, &used);
 		pull_varattnos((Node *) scan_clauses, rel->relid, &used);
