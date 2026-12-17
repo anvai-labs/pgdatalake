@@ -517,7 +517,8 @@ def main():
     ap.add_argument("--source-sha", help="40-digit Git revision of the build under test")
     ap.add_argument("--package-sha256", help="64-digit digest of the package under test")
     ap.add_argument("--configuration", help="non-secret host, catalog and storage configuration label")
-    ap.add_argument("--samples", type=int, default=5, help="measured attempts per qualified canary")
+    ap.add_argument("--samples", type=int, default=3,
+                    help="measured attempts per qualified canary (RULES §10: at most 3 per arm)")
     args = ap.parse_args()
 
     if args.oracle or args.receipt or args.qualification_set:

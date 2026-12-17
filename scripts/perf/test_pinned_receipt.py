@@ -484,6 +484,22 @@ class ReusePairReceiptTest(unittest.TestCase):
                 self.assertEqual((args.workload, args.queries),
                                  (workload, str(lakehouse_perf.DEFAULT_SWEEP_QUERIES)))
 
+    def test_cli_defaults_to_three_samples(self):
+        # RULES §10: benchmark and qualification runs record at most three
+        # timed samples per arm, so the runner's default is three.
+        with patch.dict("sys.modules", psycopg2=MagicMock()):
+            import lakehouse_perf
+        argv = ["lakehouse_perf.py", "--suite", "tpcds", "--qualification-set", "q35-pullup",
+                "--fixture-schema", "pinned_bench", "--oracle", "oracle.json", "--receipt", "pair.json",
+                "--source-sha", "0" * 40, "--package-sha256", "0" * 64, "--configuration", "fixture",
+                "--profile-id", "fixture"]
+        with (patch.object(sys, "argv", argv), patch("sys.stdout", new_callable=io.StringIO),
+              patch.object(lakehouse_perf, "run_pinned", return_value=True) as run):
+            with self.assertRaises(SystemExit) as stop:
+                lakehouse_perf.main()
+            self.assertEqual(stop.exception.code, 0)
+            self.assertEqual(run.call_args.args[1].samples, 3)
+
     def test_reuse_pair_alternates_arms_and_records_each_attempts_ledgers(self):
         sample = {"status": "PASS", "elapsed_seconds": 1}
         with patch("pinned_receipt.attempt", side_effect=lambda *args: sample.copy()) as run:

@@ -110,7 +110,7 @@ python3 scripts/perf/lakehouse_perf.py --suite tpcds \
     --fixture-schema pinned_bench --oracle oracle.json --receipt receipt.json \
     --source-sha "$PGDATALAKE_BUILD_SHA" --package-sha256 "$PGDATALAKE_PACKAGE_SHA256" \
     --configuration "$PGDATALAKE_BENCHMARK_CONFIG" \
-    --profile-id "$PGDATALAKE_PROFILE_ID" --samples 5
+    --profile-id "$PGDATALAKE_PROFILE_ID" --samples 3
 ```
 
 The driver checks each attachment and the byte hash of each query before
@@ -157,7 +157,7 @@ python3 scripts/perf/lakehouse_perf.py --suite tpcds \
     --oracle q35-oracle.json --receipt q35-pair.json \
     --source-sha "$PGDATALAKE_BUILD_SHA" --package-sha256 "$PGDATALAKE_PACKAGE_SHA256" \
     --configuration "$PGDATALAKE_BENCHMARK_CONFIG" \
-    --profile-id "$PGDATALAKE_PROFILE_ID" --samples 5
+    --profile-id "$PGDATALAKE_PROFILE_ID" --samples 3
 ```
 
 The runner checks that the off arm retains its correlated SubPlan and the
@@ -199,7 +199,7 @@ python3 scripts/perf/lakehouse_perf.py --suite tpcds \
     --oracle q35-oracle.json --receipt q35-reuse-pair.json \
     --source-sha "$PGDATALAKE_BUILD_SHA" --package-sha256 "$PGDATALAKE_PACKAGE_SHA256" \
     --configuration "$PGDATALAKE_BENCHMARK_CONFIG" \
-    --profile-id "$PGDATALAKE_PROFILE_ID" --samples 5
+    --profile-id "$PGDATALAKE_PROFILE_ID" --samples 3
 ```
 
 **What the runner changes.** In every arm it sets the two settings with

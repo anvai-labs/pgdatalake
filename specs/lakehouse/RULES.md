@@ -444,6 +444,12 @@ separately.
   counts, origin requests, drain outcomes and sample counts; report p95 and
   p99 where samples support them. The receipt itself follows
   [the milestone TDD and smoke receipt format](10-testing.md#milestone-tdd-and-smoke-receipts).
+- Record **at most three timed samples per arm** in a benchmark or
+  qualification run (2026-12-17). `scripts/perf/lakehouse_perf.py`
+  defaults to three; pass a lower count explicitly when one is enough.
+  Warmups and analyzed-plan executions are not samples. A comparison
+  between receipts states each side's sample count; receipts recorded
+  earlier with five samples keep their counts.
 - The core supplies the data-plane conformance tests and versioned artifacts.
   Operators own deployment and live-provider qualification.
   [Cloud profile contract](modules/09-cloud-profiles.md) ·
