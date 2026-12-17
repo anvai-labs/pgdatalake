@@ -201,15 +201,6 @@ pub extern "C" fn pg_datalake_core_skip_file_head_set_enabled(enabled: bool) {
     crate::read_parallel::set_skip_file_head(enabled);
 }
 
-#[no_mangle]
-pub extern "C" fn pg_datalake_core_read_window_growth_set_enabled(enabled: bool) {
-    pg_datalake_core_read_window_growth_set_mode(if enabled {
-        PG_DATALAKE_WINDOW_ON
-    } else {
-        PG_DATALAKE_WINDOW_OFF
-    });
-}
-
 /// Accept a raw integer at the ABI. Unknown codes select Off when sampled.
 #[no_mangle]
 pub extern "C" fn pg_datalake_core_read_window_growth_set_mode(code: i32) {
@@ -1773,7 +1764,6 @@ pub struct RowsHandle {
     rows: crate::parquet::ParquetRows,
     completed_visible_file: Option<Arc<AtomicBool>>,
     emitted_row: bool,
-    column_names: Vec<CString>,
     current_row: Vec<CString>,
     current_null: Vec<bool>,
     /// Terminal diagnostic returned by all subsequent advance calls.
@@ -2116,16 +2106,10 @@ unsafe fn rows_open_impl(
                 s.read.open_task(task_idx, &projection, options)
             }
             .map_err(|e| e.to_string())?;
-            let column_names = rows
-                .column_names()
-                .iter()
-                .map(|n| CString::new(n.as_str()).unwrap_or_default())
-                .collect();
             Ok(RowsHandle {
                 rows,
                 completed_visible_file: Some(s.completed_visible_file.clone()),
                 emitted_row: false,
-                column_names,
                 current_row: Vec::new(),
                 current_null: Vec::new(),
                 last_err: None,
@@ -2298,33 +2282,6 @@ pub unsafe extern "C" fn pg_datalake_rows_batch_cell_text(
     };
     h.fallback_cell = CString::new(rendered).unwrap_or_default();
     h.fallback_cell.as_ptr()
-}
-
-/// Column count of the projection.
-///
-/// # Safety
-/// `rows` must be a live handle from `pg_datalake_rows_open`.
-#[no_mangle]
-pub unsafe extern "C" fn pg_datalake_rows_column_count(rows: *mut RowsHandle) -> u64 {
-    match rows.as_ref() {
-        Some(h) => h.rows.column_names().len() as u64,
-        None => 0,
-    }
-}
-
-/// Name of column `idx`; NULL when out of range.
-///
-/// # Safety
-/// `rows` must be a live handle from `pg_datalake_rows_open`.
-#[no_mangle]
-pub unsafe extern "C" fn pg_datalake_rows_column_name(
-    rows: *mut RowsHandle,
-    idx: u64,
-) -> *const c_char {
-    match rows.as_ref().and_then(|h| h.column_names.get(idx as usize)) {
-        Some(c) => c.as_ptr(),
-        None => std::ptr::null(),
-    }
 }
 
 /// Whether column `idx` of the current row is NULL.
@@ -2883,7 +2840,6 @@ pub unsafe extern "C" fn pg_datalake_write_flush(
 pub struct DeltaRowsHandle {
     rows: Vec<Vec<(CString, bool)>>, // row -> col -> (text, isnull)
     row_pos: usize,
-    column_names: Vec<CString>,
 }
 
 /// `CellValue` -> text, byte-identical to `render_row`'s match.
@@ -2948,14 +2904,9 @@ pub unsafe extern "C" fn pg_datalake_delta_rows_open(
             }
             out.push(row);
         }
-        let column_names = cols
-            .iter()
-            .map(|c| CString::new(c.name.as_str()).unwrap_or_default())
-            .collect();
         Ok(Box::new(DeltaRowsHandle {
             rows: out,
             row_pos: 0,
-            column_names,
         }))
     });
     match outcome {
@@ -2989,16 +2940,6 @@ pub unsafe extern "C" fn pg_datalake_delta_rows_close(h: *mut DeltaRowsHandle) {
 pub unsafe extern "C" fn pg_datalake_delta_rows_rewind(h: *mut DeltaRowsHandle) {
     if let Some(rows) = unsafe { h.as_mut() } {
         rows.row_pos = 0;
-    }
-}
-
-/// # Safety
-/// `h` must be a live handle.
-#[no_mangle]
-pub unsafe extern "C" fn pg_datalake_delta_rows_column_count(h: *mut DeltaRowsHandle) -> u64 {
-    match unsafe { h.as_ref() } {
-        Some(d) => d.column_names.len() as u64,
-        None => 0,
     }
 }
 
@@ -4258,16 +4199,6 @@ pub unsafe extern "C" fn pg_datalake_core_read_transport_pool_set_enabled(on: bo
     crate::storage::set_read_transport_pool_enabled(on);
 }
 
-/// Wipe entries + counters (measurement isolation for cold-warm A/B in
-/// one backend; a cleared entry is a miss, never a wrong answer — §6.2).
-///
-/// # Safety
-/// No pointers; always safe.
-#[no_mangle]
-pub unsafe extern "C" fn pg_datalake_core_cache_clear() {
-    crate::cache::clear();
-}
-
 /// Freeze the resolved table policy before the first row.
 ///
 /// # Safety
@@ -4662,16 +4593,10 @@ pub unsafe extern "C" fn pg_datalake_rows_open_path_interruptible(
             let io = io.with_read_interrupt(read_interrupt);
             let rows = crate::parquet::ParquetRows::open(&io, &key, &projection)
                 .map_err(|e| e.to_string())?;
-            let column_names = rows
-                .column_names()
-                .iter()
-                .map(|n| CString::new(n.as_str()).unwrap_or_default())
-                .collect();
             Ok(RowsHandle {
                 rows,
                 completed_visible_file: None,
                 emitted_row: false,
-                column_names,
                 current_row: Vec::new(),
                 current_null: Vec::new(),
                 last_err: None,
@@ -5702,8 +5627,6 @@ mod tests {
             let mut ids = Vec::new();
             let mut next_err = [0i8; 1024];
             while unsafe { pg_datalake_rows_next(rows, next_err.as_mut_ptr().cast(), 1024) } == 0 {
-                let n = unsafe { pg_datalake_rows_column_count(rows) };
-                assert_eq!(n, 1);
                 let v = unsafe { pg_datalake_rows_col_text(rows, 0) };
                 assert!(!v.is_null());
                 ids.push(unsafe { CStr::from_ptr(v) }.to_string_lossy().into_owned());
@@ -6386,7 +6309,6 @@ mod tests {
             rows,
             completed_visible_file: None,
             emitted_row: false,
-            column_names: vec![CString::new("s").unwrap()],
             current_row: Vec::new(),
             current_null: Vec::new(),
             last_err: None,
@@ -6444,7 +6366,6 @@ mod tests {
             rows,
             completed_visible_file: None,
             emitted_row: false,
-            column_names: vec![CString::new("s").unwrap()],
             current_row: Vec::new(),
             current_null: Vec::new(),
             last_err: None,
@@ -8283,7 +8204,6 @@ mod tests {
         assert!(!h.is_null(), "open: {}", unsafe {
             CStr::from_ptr(err.as_ptr()).to_string_lossy()
         });
-        assert_eq!(unsafe { pg_datalake_delta_rows_column_count(h) }, 2);
         for (id, name) in [("1", "a"), ("2", ""), ("3", "c")] {
             assert_eq!(
                 unsafe { pg_datalake_delta_rows_next(h, err.as_mut_ptr().cast(), 1024) },
@@ -8536,7 +8456,6 @@ mod scan_advance_tests {
             rows: crate::parquet::ParquetRows::from_test_batches(batches),
             completed_visible_file: None,
             emitted_row: false,
-            column_names: vec![CString::new("s").unwrap()],
             current_row: Vec::new(),
             current_null: Vec::new(),
             last_err: None,
@@ -8607,7 +8526,6 @@ mod scan_advance_tests {
             rows: crate::parquet::ParquetRows::from_test_batches(batch.into_iter().map(Ok)),
             completed_visible_file: Some(completed.clone()),
             emitted_row: false,
-            column_names: vec![CString::new("s").unwrap()],
             current_row: Vec::new(),
             current_null: Vec::new(),
             last_err: None,

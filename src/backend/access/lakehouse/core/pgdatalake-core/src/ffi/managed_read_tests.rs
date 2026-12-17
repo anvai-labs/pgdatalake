@@ -354,9 +354,12 @@ fn native_observation_abi_uses_one_load_and_refuses_unproved_pins_before_manifes
                 ANCHOR
             };
             let session = unsafe {
-                pg_datalake_managed_read_plan_exact(
+                pg_datalake_managed_read_plan_cut(
                     &raw mut owner,
                     pin,
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    std::ptr::null_mut(),
                     &raw mut status,
                     std::ptr::null_mut(),
                     0,
@@ -382,9 +385,12 @@ fn native_observation_abi_uses_one_load_and_refuses_unproved_pins_before_manifes
                 }
             }
             let retry = unsafe {
-                pg_datalake_managed_read_plan_exact(
+                pg_datalake_managed_read_plan_cut(
                     &raw mut owner,
                     ANCHOR,
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    std::ptr::null_mut(),
                     &raw mut status,
                     std::ptr::null_mut(),
                     0,
@@ -579,10 +585,11 @@ fn v3_anchor_requires_one_complete_empty_membership_before_planning() {
         let hint = c"{\"and\":[{\"op\":\"eq\",\"field\":\"id\",\"type\":\"long\",\"value\":42}]}";
         let mut applied = true;
         let session = unsafe {
-            pg_datalake_managed_read_plan_exact_filtered(
+            pg_datalake_managed_read_plan_cut(
                 &raw mut owner,
                 ANCHOR,
                 hint.as_ptr(),
+                std::ptr::null(),
                 &raw mut applied,
                 &raw mut status,
                 std::ptr::null_mut(),

@@ -318,68 +318,16 @@ pub unsafe extern "C" fn pg_datalake_managed_read_pin_at(
         .unwrap_or(0)
 }
 
-/// Consume the observation and plan its exact, previously selected pin.
-/// C supplies the pin after proving membership and payload visibility under
-/// the original statement snapshot. Planning reuses the observed metadata.
-///
-/// # Safety
-/// A non-null owner is a writable slot with the sole live process-local
-/// observation or NULL. The function clears the slot even on failure.
-/// Nullable output pointers require their declared writable storage.
-#[no_mangle]
-pub unsafe extern "C" fn pg_datalake_managed_read_plan_exact(
-    owner: *mut *mut ManagedReadObservation,
-    pin: i64,
-    status_out: *mut PgDatalakeReadStatus,
-    err_buf: *mut c_char,
-    err_len: usize,
-) -> *mut ScanSession {
-    pg_datalake_managed_read_plan_exact_filtered(
-        owner,
-        pin,
-        ptr::null(),
-        ptr::null_mut(),
-        status_out,
-        err_buf,
-        err_len,
-    )
-}
-
-/// Consume a certified cut and optionally bind a typed pruning candidate.
-/// A declined candidate preserves the full scan and reports false.
-///
-/// # Safety
-/// Same owner and buffer contract as `pg_datalake_managed_read_plan_exact`.
-/// A non-null hint must be a NUL-terminated string. A non-null applied flag
-/// must be writable for the duration of the call.
-#[no_mangle]
-pub unsafe extern "C" fn pg_datalake_managed_read_plan_exact_filtered(
-    owner: *mut *mut ManagedReadObservation,
-    pin: i64,
-    hint: *const c_char,
-    applied: *mut bool,
-    status_out: *mut PgDatalakeReadStatus,
-    err_buf: *mut c_char,
-    err_len: usize,
-) -> *mut ScanSession {
-    pg_datalake_managed_read_plan_cut(
-        owner,
-        pin,
-        hint,
-        ptr::null(),
-        applied,
-        status_out,
-        err_buf,
-        err_len,
-    )
-}
-
 /// Plan a selected managed cut. For v2 only, the caller may attest that
 /// skipping nonmatching rows cannot hide a host conversion error by passing
 /// its entire row descriptor. Pass NULL whenever this is not proven.
 ///
 /// # Safety
-/// Same ownership and buffer contract as `pg_datalake_managed_read_plan_exact_filtered`.
+/// A non-null owner is a writable slot with the sole live process-local
+/// observation or NULL; the function clears the slot even on failure.
+/// Nullable output pointers require their declared writable storage. A
+/// non-null hint must be NUL-terminated; a non-null applied flag must be
+/// writable for the duration of the call.
 /// A non-null descriptor must be NUL-terminated managed row schema JSON.
 #[no_mangle]
 pub unsafe extern "C" fn pg_datalake_managed_read_plan_cut(

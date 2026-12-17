@@ -310,9 +310,13 @@ COW rewrite that today runs per transaction).
 One **dynamic background worker** (per instance; leases tables via a
 shared-memory work queue, 13-review #7's lesson: per-table, never a
 process global). Wake triggers: (a) delta bytes/rows above threshold,
-(b) age of oldest unpublished segment above `lakehouse.publish_max_lag`
-(default 30s, operator-tunable — the G5 knob), (c) idle (quiesce:
-publish anything left, then park).
+(b) age of oldest unpublished segment above a deadline, (c) idle
+(quiesce: publish anything left, then park). *(2026-12-17: none of the
+three triggers is implemented. The worker discovers eligible tables, then
+sleeps `lakehouse.publish_max_lag` (default 30 s) between cycles; there is
+no byte or row threshold, no age deadline and no idle quiesce. Spec 17 §4
+proposes the size and age triggers, with the deadline as
+`publish_max_delay`.)*
 
 **Scope (per-table opt-in, extension 1.30):** the worker drains only the
 tables that opted in with `WITH (auto_publish = on)`; nothing is handed to
@@ -1065,7 +1069,7 @@ only if measured]
 | **P1** | Shared output-byte policy, codecs and group limits ([05d](modules/05d-parquet-emission.md)) | Compare file vectors at equivalent ownership cuts and independently read rows and footer metrics | R2 |
 | **P2** | GUC family `lakehouse.*` registered via **`DefineCustom*Variable` in `_PG_init`** (the extension seam — NO core edit; supersedes the earlier `guc_tables.c` allowlist route, RULES §3 note): `write_mode`, `target_file_size`, `publish_max_lag`, `delta_dir`, `cache_dir`, `cache_max_bytes` | negative tests (invalid enum rejected), postmaster-restart persistence, `SHOW`/`ALTER SYSTEM` round-trip | R2 |
 | **P3** | delta store as a POSTGRES TABLE (`lakehouse_delta_segments`: relid, payload bytea (typed batch), staged_at, published bool, published_snapshot_id) — durability by ordinary INSERT inside the committing txn (D1-rev, §2a); no rmgr, no segment files, no ledger file | **crash tests**: kill-9 after COMMIT-ack → the delta row IS restored by PG recovery → read-your-writes identical post-restart; publisher UPDATE visibility tests; autovacuum on the delta table does not touch unpublished rows (fillfactor + prune tests) | R2 |
-| **P4** | publisher bgworker (dynamic worker, per-table advisory lease), emission via P1, idempotent publish — ledger state lives IN the delta row (`published`, `published_snapshot_id`, §2a) | the §4.3 crash-window table AS tests (kill at each boundary); duplicate-publish no-op test; 409 retry re-plan test; lag enforcement (publish_max_lag) | R2 |
+| **P4** | publisher bgworker (dynamic worker, per-table advisory lease), emission via P1, idempotent publish — ledger state lives IN the delta row (`published`, `published_snapshot_id`, §2a) | the §4.3 crash-window table AS tests (kill at each boundary); duplicate-publish no-op test; 409 retry re-plan test; lag enforcement (proposed `publish_max_delay`, spec 17 §4; `publish_max_lag` is the cycle interval) | R2 |
 
 
 Ordering law: **P0 → P1 → P2 → P3 → P4** is the staged-INSERT critical path
@@ -1137,6 +1141,13 @@ written and failing (RULES §8).
 
 
 ## Superseded
+
+2026-12-17 · §4 listed three publisher wake triggers (bytes or rows, the
+age of the oldest segment through `lakehouse.publish_max_lag`, and idle
+quiesce), and the P4 row tested lag enforcement through that setting. The
+worker implements none of them: it uses the setting only as the sleep
+between cycles, as §4's own later text says. Size and age triggers are
+proposed separately in spec 17 §4.
 
 2026-12-13 · The fork initialized the block cache only at extension load.
 Later assignments could change SHOW while the process kept the first limit.

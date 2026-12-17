@@ -443,7 +443,7 @@ lakehouse_fdw_plan_guc_init(void)
 	lakehouse_commit_guc_init();
 	lakehouse_stage_guc_init();
 	DefineCustomEnumVariable("lakehouse.plan_rows_mode",
-							 "Foreign-table row estimates: \"default\" uses local statistics, \"metadata\" enables operator remote estimates.",
+							 "Foreign-table row estimates when dynamic statistics are inactive (lakehouse.stats_source = recorded, or before the planner hook loads): \"default\" uses local statistics, \"metadata\" enables operator remote estimates.",
 							 NULL,
 							 &lakehouse_plan_rows_mode,
 							 PLAN_ROWS_DEFAULT,
