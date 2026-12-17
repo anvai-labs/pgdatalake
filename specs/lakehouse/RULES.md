@@ -182,10 +182,12 @@ outside the table, stop and redesign — or raise it in a spec revision first.
   change that contradicts a spec must update the spec in the same commit.
 - CI must be green before merge into `lakehouse-dev` (fast tier, doc 10 §1) —
   verified via `gh run list --workflow datalake-ci` (§1a CI validity rule).
-- **Adversarial review gate (binding, amended 2026-12-16).**
+- **Adversarial review gate (binding, amended 2026-12-17).**
   Every PR or merge candidate into `lakehouse-dev` gets an **adversarial
   review by a clean-context subagent at xhigh effort** before it can
-  merge. The reviewer must attempt to falsify the diff's claims against
+  merge. A PR that changes only documentation (specs, docs, READMEs
+  and recorded receipts or other fixture data, with no code, script,
+  test, build or workflow change) is reviewed at **high** effort. The reviewer must attempt to falsify the diff's claims against
   the code, run the affected fixtures/suites empirically, and report a
   verdict ("CLEAN — merge approved" / "NOT CLEAN — findings") with
   numbered, file:line findings. **Merge only when the verdict is CLEAN
@@ -500,6 +502,12 @@ the same workload, resource limits and verification criteria. Local timings
 at public prices remain a model under §10.
 
 ## Superseded
+
+2026-12-17 · §5's review gate required xhigh effort for every PR. A
+documentation-only PR now gets a high-effort review: its claims are
+checked against receipts, links and the tree, which does not need the
+deeper search a code change does. Any code, script, test, build or
+workflow change keeps the xhigh review.
 
 2026-12-17 · §10's scale bullet reported p95 and p99 "where samples support them". With timing samples capped at three per arm, it now reports them for operational observations only.
 
