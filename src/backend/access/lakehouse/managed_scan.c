@@ -190,6 +190,7 @@ lakehouse_managed_set_rel_pathlist(PlannerInfo *root,
 	bool		narrows;
 	bool		parallel_ok;
 	bool		bound;
+	bool		appendrel_member;
 
 	if (prev_set_rel_pathlist_hook)
 		prev_set_rel_pathlist_hook(root, rel, rti, rte);
@@ -228,19 +229,24 @@ lakehouse_managed_set_rel_pathlist(PlannerInfo *root,
 	 * An appendrel member (a UNION ALL arm, an inheritance or partition
 	 * child) is confined like every other managed relation — core's partial
 	 * SeqScan of a member would fail the same way under a Parallel Append —
-	 * but the CustomScan and its twin are baserel features.
+	 * and is offered the serial CustomScan only: core has translated its
+	 * target list and quals to the member, so projection and pruning are the
+	 * member's own, as a foreign table's arm reads under a plain Append. A
+	 * parallel-aware member under Parallel Append is not offered.
 	 */
-	if (rel->reloptkind == RELOPT_OTHER_MEMBER_REL)
-		return;
+	appendrel_member = rel->reloptkind == RELOPT_OTHER_MEMBER_REL;
 
 	/*
 	 * Cheap declines first (no catalog I/O, no JSON): DML targets (positioned
 	 * UPDATE/DELETE decode the managed synthetic ctid from the plain TableAM
-	 * scan), inheritance children, TABLESAMPLE (the SampleScan path must stay
-	 * in the plan so the sampling semantics are preserved) and row-marked
-	 * relations (FOR UPDATE/SHARE).
+	 * scan; an inherited UPDATE/DELETE makes every child a result relation,
+	 * so the set is checked, not only the statement's target), inheritance
+	 * parents, TABLESAMPLE (the SampleScan path must stay in the plan so the
+	 * sampling semantics are preserved) and row-marked relations (FOR
+	 * UPDATE/SHARE; a child carries its own PlanRowMark).
 	 */
 	if (rti == (Index) root->parse->resultRelation ||
+		bms_is_member(rti, root->all_result_relids) ||
 		rte->inh ||
 		rte->tablesample != NULL ||
 		get_plan_rowmark(root->rowMarks, rti) != NULL)
@@ -268,7 +274,7 @@ lakehouse_managed_set_rel_pathlist(PlannerInfo *root,
 
 	/* Bound paths can carry an integer candidate to the certified pin. */
 	bound = lakehouse_rel_is_capture_bound(rte->relid);
-	if (bound && (!lakehouse_rowgroup_pruning || root->parse->commandType != CMD_SELECT ||
+	if (bound && (appendrel_member || !lakehouse_rowgroup_pruning || root->parse->commandType != CMD_SELECT ||
 				  root->parse->hasModifyingCTE || root->qual_security_level != 0 ||
 				  contain_volatile_functions((Node *) scan_clauses)))
 	{
@@ -329,7 +335,8 @@ lakehouse_managed_set_rel_pathlist(PlannerInfo *root,
 	 */
 	narrows = pred_json != NULL ||
 		(projection_attrs != NIL && list_length(projection_attrs) < n_visible);
-	parallel_ok = !bound && rel->consider_parallel && !root->parse->hasModifyingCTE;
+	parallel_ok = !bound && !appendrel_member && rel->consider_parallel &&
+		!root->parse->hasModifyingCTE;
 	if (!narrows && !parallel_ok)
 	{
 		list_free(scan_clauses);
