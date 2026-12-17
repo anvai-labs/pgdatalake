@@ -581,7 +581,7 @@ def main():
                     "FROM events GROUP BY id, grp",
                     "FROM m_events e JOIN m_item_par x ON x.i_item_sk = e.id GROUP BY e.id, e.grp")
                 check_plan(m_body, expect_subplan=True)
-                # the heap q1 above, these four and the child-visible read below
+                # the heap q1, the child-visible q6 read and these four above
                 managed_controls = 6
                 # q35: a joined input of managed tables, alone and beside a
                 # foreign one, rewrites with the foreign tables' rows.

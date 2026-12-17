@@ -19,10 +19,11 @@ import importlib
 import json
 import os
 import re
+import subprocess
 from threading import Event
 from uuid import uuid4
 
-from publication_fixture import sql
+from publication_fixture import PSQL, sql
 
 trino = importlib.import_module("bound-publication-restart").trino
 provider = importlib.import_module("scoped-read-check")
@@ -95,6 +96,15 @@ def view(db, table):
                               "files_with_counts", "files_with_null_counts", "files_with_bounds",
                               "lower", "upper"), rest))
     return out
+
+
+def stats_unavailable_logged(db, table):
+    """Did planning `table` try its origin and fail? A declined table logs
+    nothing; a fetch that fails logs 'dynamic statistics ... unavailable'."""
+    result = subprocess.run(PSQL + ["-d", db], capture_output=True, text=True, timeout=35,
+                            input=DYNAMIC + f"SET client_min_messages = debug1; EXPLAIN SELECT k FROM {table}")
+    assert result.returncode == 0, result.stderr
+    return "dynamic statistics of relation" in result.stderr and "are unavailable" in result.stderr
 
 
 def within(value, expected, tolerance, label):
@@ -254,11 +264,22 @@ def main():
                        ROWS / 10, 0.02, "managed null fraction")
                 assert managed_rows(name, DYNAMIC, "mstaged", "SELECT k FROM mstaged") == 1000
                 # Options without an Iceberg table name no snapshot: plain
-                # EXPLAIN plans it on the default and makes no request.
-                sql(name, "CREATE TABLE munattached (k bigint) USING lakehouse "
-                          "WITH (write_mode = 'cow')")
+                # EXPLAIN plans it on the default and declines before any
+                # fetch. The control, attached through a dead endpoint, shows
+                # that a fetch which is tried and fails is logged.
+                sql(name, f"""
+                    CREATE TABLE munattached (k bigint) USING lakehouse WITH (write_mode = 'cow');
+                    CREATE SERVER sdead FOREIGN DATA WRAPPER lh OPTIONS
+                        (endpoint 'http://127.0.0.1:1/catalog', warehouse 'smoke');
+                    CREATE USER MAPPING FOR CURRENT_USER SERVER sdead OPTIONS
+                        (s3_access_key 'none', s3_secret_key 'none');
+                    CREATE TABLE mdead (k bigint) USING lakehouse;
+                    SELECT lakehouse.attach_table('mdead'::regclass, '{ns}.wide', 'sdead');
+                """)
                 assert managed_rows(name, DYNAMIC, "munattached",
                                     "SELECT k FROM munattached") == 1000
+                assert stats_unavailable_logged(name, "mdead"), "control: a failed fetch is logged"
+                assert not stats_unavailable_logged(name, "munattached"), "munattached tried a fetch"
                 # A bound read option added to the server after the attach:
                 # the scan refuses it, and planning keeps the default rather
                 # than raising (a constant-false branch never scans).
@@ -302,6 +323,9 @@ def main():
                 catalog_requests.clear()
                 assert managed_rows(name, DYNAMIC, "mwith", "SELECT k FROM mwith") == 1000
                 assert managed_rows(name, DYNAMIC, "mdang", "SELECT k FROM mdang") == 1000
+                # Its server is gone, so no request could reach the monitored
+                # catalog anyway: the decline itself is what is pinned.
+                assert not stats_unavailable_logged(name, "mdang"), "mdang tried a fetch"
                 assert sql(name, DYNAMIC + "SELECT count(*) FROM mdang WHERE false").strip() == "0"
                 sql(name, f"SET ROLE {role}; " + DYNAMIC + "EXPLAIN SELECT k FROM mpriv",
                     error="42501")
