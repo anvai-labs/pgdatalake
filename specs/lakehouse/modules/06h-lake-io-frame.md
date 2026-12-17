@@ -237,7 +237,7 @@ Filed separately in ProximaDB under its convention. Listed here for review.
 
 ## Co-design across repositories
 
-Three repositories implement this direction. Each decision has one owner.
+Four repositories implement this direction. Each decision has one owner.
 Consumers record adoption in their own decision system and link back to
 the owning text at a fixed commit.
 
@@ -249,8 +249,14 @@ the owning text at a fixed commit.
         ▼                              ▼
  ProximaDB (Apache-2.0)          anvailake (private operator)
  ADR-102 adoption, TD-LAKEIO-*   core-contract.lock.json, integration.md
- engine host: planner, native    placement, tenancy, rollout, billing,
- operators, executors, exchange  hosted qualification receipts
+ engine host: planner, native    PostgreSQL reader pool: placement,
+ operators, executors, exchange  tenancy, rollout, billing, receipts
+        │ OSS crates + adapter pin     │
+        ▼                              │
+ anvaiops (commercial SaaS)            │
+ ADR 82, TD-P1, TD-P2                  │
+ multi-node coordinator, hosted        │
+ Frame jobs, AOU metering, tenancy     │
         │                              │
         └──── run the same vectors ────┘ ─▶ receipts cite revision + digest
 ```
@@ -258,24 +264,28 @@ the owning text at a fixed commit.
 | Step | Rule |
 | --- | --- |
 | Decide | Contract semantics change only in pgdatalake specs, under the [change protocol](00-integration-contracts.md#change-protocol). A consumer ADR can adopt, restrict or decline a contract. It cannot redefine one. |
-| Lock | When a contract here is accepted, add its file and vectors to anvailake's `core-contract.lock.json`. ProximaDB's adapter pins the same revision and checks the same digests. A consumer never depends on text outside its lock. |
+| Lock | When a contract here is accepted, add its file and vectors to anvailake's `core-contract.lock.json`. ProximaDB's adapter pins the same revision and checks the same digests. anvaiops consumes Lake I/O only through ProximaDB's pinned crates and records that revision with each image. A consumer never depends on text outside its lock. |
 | Verify | Each host runs the shared vectors against its own build and records revision, digests, lock graph and binary digest. A receipt from one host never qualifies another. |
 | Reconcile | A consumer decision that conflicts with a contract opens a pgdatalake spec change, not a local workaround. Record the conflict in the consumer's register until resolved. |
 | Retire | A superseded contract stays readable until every lock has moved. Remove it only after the last consumer advances. |
 
 ### Decision register · 2026-12-17
 
-| Decision | Owner | ProximaDB | anvailake | Status |
-| --- | --- | --- | --- | --- |
-| Reader is a native reader, not an engine | 06h | ADR-102 D1 | positioning claims | Proposed |
-| Crate layers and host ports | 06h, 06e | ADR-102 D2 | none until a hosted profile | Proposed |
-| Arrow contract F1 | 06h | ADR-102 D3, TD-LAKEIO-2 | image provenance records Arrow major | Proposed |
-| ScanUnit F2 | 06h, 01k | ADR-102 D4 | scheduler consumes, never mints | Proposed |
-| Admission port F5 | 06h, 21a | TD-LAKEIO-4 | reader capacity maps to the port | Proposed |
-| Frame F3, F7, F8 | 06h, 06g | TD-LAKEIO-5 | hosted jobs later, separately gated | Proposed |
-| One pinned Iceberg read path | 06e | TD-LAKEIO-1 | none | Proposed |
-| Distribution substrate | ProximaDB | ADR-102 D5 (deferred) | ADR-084 placement | Open |
-| Cache, coalescing and meter owners | 23, 02c, 02e | TD-LAKEIO-3 | none | Proposed |
+anvailake operates the PostgreSQL product. anvaiops is the commercial
+service around ProximaDB and owns its multi-node coordination
+(ProximaDB ADR-084 D2).
+
+| Decision | Owner | ProximaDB | anvailake | anvaiops | Status |
+| --- | --- | --- | --- | --- | --- |
+| Reader is a native reader, not an engine | 06h | ADR-102 D1 | positioning claims | ADR 82 §6, capability `planned` | Proposed |
+| Crate layers and host ports | 06h, 06e | ADR-102 D2 | none until a hosted profile | ADR 82 §1, commercial crates depend on OSS crates only | Proposed |
+| Arrow contract F1 | 06h | ADR-102 D3, TD-LAKEIO-2 | image provenance records Arrow major | executor images inherit ProximaDB provenance | Proposed |
+| ScanUnit F2 | 06h, 01k | ADR-102 D4 | reader pool consumes, never mints | ADR 82 §2, TD-P1: coordinator consumes, never mints | Proposed |
+| Admission port F5 | 06h, 21a | TD-LAKEIO-4 | reader capacity maps to the port | ADR 82 §4: executor pods size from one budget | Proposed |
+| Frame F3, F7, F8 | 06h, 06g | TD-LAKEIO-5 | none | ADR 82 §5, TD-P2: hosted profile metered in AOU | Proposed |
+| One pinned Iceberg read path | 06e | TD-LAKEIO-1 | none | none | Proposed |
+| Distribution substrate | ProximaDB | ADR-102 D5 (deferred) | none | ADR 82 §3: substrate-neutral, Ballista a disabled candidate | Open |
+| Cache, coalescing and meter owners | 23, 02c, 02e | TD-LAKEIO-3 | none | none | Proposed |
 
 ## Alternatives considered
 
