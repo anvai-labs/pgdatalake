@@ -559,9 +559,10 @@ that does not match is foreign: the publisher raises a WARNING naming the
 carrier, emits the segment, and arms the marker with the foreign pairs, so
 rule 3 does not read that id of that carrier as an overlap. Its other ids
 still are. A carrier that lands after the rule-1 pass is on no list: rule
-3 still restarts at rule 1, which judges it. Rule 1 reads the ledger on a
-fresh snapshot, taken after the publisher's lock, so a segment committed
-while the publisher waited is judged with its rows. The rows the lost
+3 still restarts at rule 1, which judges it. Every read of the pass (rule
+1, the batch digest, the emission) runs on one snapshot taken after the
+claim, so a segment committed while the publisher waited for the table's
+lock is judged and sent with its rows (scenario L). The rows the lost
 stretch published stay in the remote table: they were committed there, and
 a staged table's published base reaches them once the next publish builds
 on the head.
@@ -606,7 +607,10 @@ with other rows. Both publish as new snapshots and every row reads once,
 and every carrier stamps one digest per listed segment. K3 keeps one
 segment of a two-segment carrier and loses the other and the flip: the
 kept segment reconciles to that carrier, the id reissued after it
-publishes as a new snapshot, and every row reads once.
+publishes as a new snapshot, and every row reads once. K4 runs a lost flip,
+a reissued id and the kept-beside-lost case against carriers stamped
+without per-segment digests (a gateway strips the key), pinning the
+whole-list judgement and its duplicate bound.
 
 ### Rescanning staged rows
 

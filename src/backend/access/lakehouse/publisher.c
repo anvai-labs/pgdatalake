@@ -360,18 +360,23 @@ sleep_cycle:
  * so the catalog's own snapshot log is the durable record, and every
  * publisher reconciles against it before emitting:
  *
- *   rule 1  reconcile before emitting: a selected segment already carried
- *           by a snapshot in main's ancestry is flipped to that snapshot
- *           and never re-emitted (heals a crash between the catalog commit
- *           and the flip, an unknown outcome, and a concurrent publisher);
+ *   rule 1  reconcile before emitting: a selected segment that a snapshot
+ *           in main's ancestry carries WITH ITS ROWS (the snapshot's digest
+ *           of that segment matches the ledger row) is flipped to that
+ *           snapshot and never re-emitted (heals a crash between the catalog
+ *           commit and the flip, an unknown outcome, and a concurrent
+ *           publisher); a carrier listing the id for other rows is foreign
+ *           and the segment is emitted (a ledger rewound under its
+ *           identity, module 03);
  *   rule 2  the rest is committed under a marker derived from the set's
  *           content (operation id = digest prefix, the input digest, the
- *           segment ids, the ledger id; at most LAKEHOUSE_PUBLISH_BATCH_MAX
- *           per snapshot);
+ *           segment ids, one digest per segment, the ledger id; at most
+ *           LAKEHOUSE_PUBLISH_BATCH_MAX per snapshot);
  *   rule 3  the commit inspects EVERY freshly loaded base before proposing:
  *           the same marker there means an earlier attempt of this set
- *           landed (finalize against it, never commit again); overlapping
- *           segment ids means a concurrent publisher covered part of the
+ *           landed (finalize against it, never commit again); an
+ *           overlapping segment id -- one rule 1 did not find foreign for
+ *           that carrier -- means a concurrent publisher covered part of the
  *           set (restart with a fresh selection, bounded); an unknown
  *           outcome aborts and is reconciled by the next cycle's rule 1 —
  *           never retried in place;
@@ -734,6 +739,17 @@ restart:
 																   SPI_tuptable->tupdesc, 1,
 																   &isnull));
 			}
+
+			/*
+			 * Every later read of this pass (rule 1, the batch digest, the
+			 * emission) runs on one snapshot taken now, after the claim. The
+			 * statement's own predates the advisory lock wait; a segment
+			 * committed during that wait is claimed above, by FOR UPDATE's
+			 * later snapshot, and must be read with its rows.
+			 */
+			PopActiveSnapshot();
+			PushActiveSnapshot(GetTransactionSnapshot());
+
 			if (entry->ws == NULL)
 				open_publish_session(entry, RelationGetDescr(rel));
 
@@ -780,11 +796,13 @@ restart:
 			 * identity, while the commits published from that tail stay in
 			 * the catalog: the ledger issues their ids again, to other rows.
 			 * Matching by id would flip those rows published without ever
-			 * sending them. So a carrier is ours only when this ledger's rows
-			 * reproduce its input digest over its whole segment list -- the
-			 * digest the emission below computes, over the same triples. A
-			 * carrier that does not is foreign: its segments are emitted, and
-			 * rule 3 is told not to read its ids as an overlap.
+			 * sending them. So a segment is ours by a carrier only when this
+			 * ledger's row reproduces the carrier's digest of that segment
+			 * (pgdatalake.segment-digests, stamped by the emission below over
+			 * the same triples), or, for a carrier stamped before those, when
+			 * the ledger's rows reproduce its input digest over its whole
+			 * list. A segment that does not match is emitted, and rule 3 is
+			 * told not to read that id of that carrier as an overlap.
 			 */
 			{
 				char	   *found_json;
@@ -818,37 +836,40 @@ restart:
 				 * per-segment digests is judged by its whole-list digest,
 				 * which then needs every listed segment back with its rows,
 				 * and a carrier with no digest at all is never ours (it is no
-				 * stamp of this protocol). Read on a fresh snapshot: the
-				 * statement's own was taken before the advisory lock wait,
-				 * and a segment committed during that wait is claimed above.
+				 * stamp of this protocol). Each ledger row is hashed once and
+				 * each whole-list digest computed once per carrier: the
+				 * statement is linear in the segments the carriers list.
 				 */
 				ret = SPI_execute(psprintf("WITH c AS ("
 										   "SELECT t.ord, (t.e->>'snapshot')::bigint AS snap,"
-										   " t.e->>'digest' AS digest, t.e->'segments' AS segs,"
-										   " t.e->'segment_digests' AS sd"
+										   " t.e->>'digest' AS digest,"
+										   " t.e->'segment_digests' AS sd, t.e->'segments' AS segs"
 										   " FROM jsonb_array_elements(%s::jsonb)"
 										   " WITH ORDINALITY AS t(e, ord)),"
+										   " l AS ("
+										   "SELECT c.ord, x.seg::bigint AS seg, x.i"
+										   " FROM c CROSS JOIN LATERAL jsonb_array_elements_text(c.segs)"
+										   " WITH ORDINALITY AS x(seg, i)),"
 										   " r AS ("
 										   "SELECT d.seg_id, int8send(d.seg_id)"
 										   " || int8send(octet_length(d.payload)::bigint)"
 										   " || sha256(d.payload) AS triple"
 										   " FROM lakehouse.lakehouse_delta_segments d"
-										   " WHERE d.relid = %u AND d.seg_id IN (SELECT x::bigint"
-										   " FROM c, jsonb_array_elements_text(c.segs) x)),"
+										   " WHERE d.relid = %u AND d.seg_id IN (SELECT seg FROM l)),"
+										   " w AS ("
+										   "SELECT l.ord, encode(sha256(string_agg(r.triple, ''::bytea"
+										   " ORDER BY r.seg_id)), 'hex') AS d"
+										   " FROM l JOIN r ON r.seg_id = l.seg GROUP BY l.ord),"
 										   " j AS ("
-										   "SELECT c.ord, c.snap, l.seg::bigint AS seg,"
+										   "SELECT l.ord, c.snap, l.seg,"
 										   " CASE WHEN jsonb_typeof(c.sd) = 'array' THEN"
-										   " (SELECT encode(substr(sha256(r.triple), 1, 8), 'hex')"
-										   " FROM r WHERE r.seg_id = l.seg::bigint)"
+										   " encode(substr(sha256(r.triple), 1, 8), 'hex')"
 										   " IS NOT DISTINCT FROM c.sd->>(l.i::int - 1)"
-										   " ELSE coalesce((SELECT encode(sha256(string_agg(r.triple,"
-										   " ''::bytea ORDER BY r.seg_id)), 'hex') FROM r"
-										   " WHERE r.seg_id IN (SELECT x::bigint"
-										   " FROM jsonb_array_elements_text(c.segs) x)) = c.digest,"
-										   " false) END AS ours"
-										   " FROM c CROSS JOIN LATERAL jsonb_array_elements_text(c.segs)"
-										   " WITH ORDINALITY AS l(seg, i)"
-										   " WHERE l.seg::bigint = ANY('{%s}'::bigint[]))"
+										   " ELSE coalesce(w.d = c.digest, false) END AS ours"
+										   " FROM l JOIN c ON c.ord = l.ord"
+										   " LEFT JOIN r ON r.seg_id = l.seg"
+										   " LEFT JOIN w ON w.ord = l.ord"
+										   " WHERE l.seg = ANY('{%s}'::bigint[]))"
 										   " SELECT seg, snap, ours FROM ("
 										   "SELECT DISTINCT ON (seg) seg, snap, ours, ord FROM j"
 										   " WHERE ours ORDER BY seg, ord) mapped"
@@ -857,7 +878,7 @@ restart:
 										   " WHERE NOT ours ORDER BY ord, seg) unmatched",
 										   quote_literal_cstr(found_json),
 										   (unsigned) relid, csv),
-								  false, 0);
+								  true, 0);
 				pfree(csv);
 				if (marked)
 					pg_datalake_write_commit_result_free(found_json);
@@ -904,10 +925,12 @@ restart:
 											   " snapshot was published (an archive restore,"
 											   " a promotion that lost the tail of the WAL,"
 											   " or a logical restore under the source's"
-											   " identity), and its segment ids were issued"
-											   " again to other rows. Its rows stay in the"
-											   " remote table; the rows that reuse its ids"
-											   " are published as new rows."),
+											   " identity). Its rows stay in the remote table,"
+											   " and this ledger's segments it lists are"
+											   " published as new rows: other rows under its"
+											   " ids, or, for a snapshot stamped before"
+											   " per-segment digests, the same rows again"
+											   " when one of its segments was lost."),
 									 errhint("A database restored from a logical dump that"
 											 " should publish as a new ledger runs"
 											 " lakehouse.ledger_identity_rotate() before"
@@ -1048,7 +1071,7 @@ restart:
 												   " FROM lakehouse.lakehouse_delta_segments"
 												   " WHERE relid = %u AND seg_id = ANY(ARRAY[%s])) s",
 												   (unsigned) relid, chunk),
-										  false, 0);
+										  true, 0);
 						if (ret != SPI_OK_SELECT || SPI_processed != 1)
 							ereport(ERROR,
 									(errcode(ERRCODE_IO_ERROR),

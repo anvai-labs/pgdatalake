@@ -470,12 +470,19 @@ updated its extension yet; the protection arrives with
 1. **Reconcile before emitting.** After selecting the set, the publisher loads
    the table once and collects every snapshot reachable from `main` whose
    summary carries `pgdatalake.segment-ids` and this ledger's
-   `pgdatalake.ledger-id`. Any selected segment already
-   listed there was published by an attempt whose local flip never landed
-   (crash after `commitTable`, or an unknown outcome, or a concurrent
-   publisher): it is flipped to that snapshot — in the same transaction, with
-   the exact-cardinality check — and dropped from the emission set. If the
-   set empties, the publish is a flip only.
+   `pgdatalake.ledger-id`. A selected segment listed there **with its rows**
+   was published by an attempt whose local flip never landed (crash after
+   `commitTable`, or an unknown outcome, or a concurrent publisher): it is
+   flipped to that snapshot — in the same transaction, with the
+   exact-cardinality check — and dropped from the emission set. If the set
+   empties, the publish is a flip only. "With its rows": the snapshot's
+   digest of that segment (`pgdatalake.segment-digests`) matches the ledger
+   row; for a snapshot stamped before those digests, the ledger's rows
+   reproduce its input digest over its whole list. A snapshot that lists
+   the id for other rows — a ledger rewound under its identity, below — is
+   foreign for that segment, and the segment is emitted. The pass reads the
+   ledger on a snapshot taken after the claim, so a segment committed while
+   the publisher waited for the table's lock is judged with its rows.
 2. **Marked commit.** The remaining set is emitted under a marker derived
    from its content, so any publisher of the same set derives the same
    marker. The input digest is SHA-256 over the sorted `(seg_id, octet_length
@@ -508,7 +515,9 @@ updated its extension yet; the protection arrives with
    snapshot). An operation id match without the input digest, or without any
    of this set's segment ids listed, is unresolved — refuse, never adopt.
    Any of this set's segment ids present means a concurrent publisher covered
-   part of the set — return `Overlap` and restart at rule 1.
+   part of the set — return `Overlap` and restart at rule 1 — except an id
+   rule 1 found foreign for that snapshot: that snapshot carries other rows
+   under the id, not this set's.
    Without the first-attempt check there is a window with no `Conflict` at
    all: attempt 1's reply is lost (`40003`, transaction aborted), attempt 2's
    rule-1 lookup still sees the old head, attempt 1 lands, and attempt 2's
@@ -543,10 +552,14 @@ fails, and refuses a commit that carries deletions under a marker at all (a
 marked commit is by construction an append).
 
 What this guarantees: no segment's rows are committed into `main`'s ancestry
-twice. A segment id listed in a reachable snapshot's marker is never
-re-emitted; a commit whose base already carries the marker or any of its
-segment ids is never made; a carrier of another ledger is never mistaken for
-this ledger's. That holds across a crash between `commitTable`
+twice. A segment a reachable snapshot of this ledger carries with its rows
+is never re-emitted; a commit whose base already carries the marker, or any
+of its segment ids for the same rows, is never made; a carrier of another
+ledger is never mistaken for this ledger's. One bound: a snapshot stamped
+before per-segment digests is judged by its whole list, so a segment
+recovery kept beside a lost one of the same snapshot is emitted again
+([module 03](modules/03-managed-visibility.md#a-ledger-rewound-under-its-identity-2026-12-17)).
+That holds across a crash between `commitTable`
 and the flip, an ambiguous commit outcome, two publishers of the same table,
 a segment set that grew between an unknown outcome and its
 reconciliation (rule 1 flips per segment), and two ledgers sharing one
@@ -600,7 +613,7 @@ may be deleted. Crash windows:
 |---|---|---|
 | before PUTs complete | segment unpublished, nothing remote | replay delta; publish later |
 | after PUTs, before commitTable | orphan objects, no snapshot | publisher retries commitTable with fresh plan; orphan PUTs are unreferenced (doc 08's orphan rule: provable-unreachability or age-based GC, never eager) |
-| after commitTable, before the delta row's published-columns UPDATE | snapshot exists, ledger columns stale | the next publish's rule 1 (§4.3.1) finds the segment in the snapshot's `pgdatalake.segment-ids` marker, flips it to that snapshot, and emits nothing (`fixtures/legacy-publish-marker-check.py`, scenario A) |
+| after commitTable, before the delta row's published-columns UPDATE | snapshot exists, ledger columns stale | the next publish's rule 1 (§4.3.1) finds the segment in the snapshot's `pgdatalake.segment-ids` marker with its rows (its `pgdatalake.segment-digests` entry matches), flips it to that snapshot, and emits nothing (`fixtures/legacy-publish-marker-check.py`, scenario A) |
 
 #### 4.3.2 Legacy segments beside bound relations: the two remaining gaps (#201)
 
@@ -736,10 +749,11 @@ transport is) and, per attempt, by a unit test on the commit's base.
 Publish of a segment must be **idempotent-or-additive**, never
 duplicating rows. Mechanism (§4.3.1): a publish batch stamps the
 snapshot summary with the segment ids it carries
-(`pgdatalake.segment-ids`) under a content-derived operation id; before
+(`pgdatalake.segment-ids`) and one content digest per segment
+(`pgdatalake.segment-digests`) under a content-derived operation id; before
 emitting, the publisher checks the snapshot summaries reachable from
-`main` for the selected segment ids. Found: flip the ledger row to that
-snapshot, emit nothing. Not found: emit. The marker belongs to the
+`main` for the selected segments. Found with its rows: flip the ledger row
+to that snapshot, emit nothing. Not found, or found for other rows: emit. The marker belongs to the
 snapshot independently of how segments map to files. Concurrent-publisher protection:
 the per-table advisory lock, then §4.3.1's rule 3 — the second committer
 checks its own freshly loaded base before proposing and usually finds the
@@ -1160,6 +1174,15 @@ written and failing (RULES §8).
 
 
 ## Superseded
+
+2026-12-17 · §4.3.1 rule 1 reconciled a selected segment to any snapshot of
+this ledger that listed its id, rule 3 read any listed id as an overlap,
+and §4.4 stated "found: flip; not found: emit" by id. A ledger rewound under
+its identity issues ids again to other rows, so a segment was flipped
+published without being sent. Rule 1 now matches a segment by its content
+digest (whole-list digest for snapshots stamped before per-segment
+digests), and rule 3 skips the ids rule 1 found foreign
+([module 03](modules/03-managed-visibility.md#a-ledger-rewound-under-its-identity-2026-12-17)).
 
 2026-12-17 · §4 listed three publisher wake triggers (bytes or rows, the
 age of the oldest segment through `lakehouse.publish_max_lag`, and idle

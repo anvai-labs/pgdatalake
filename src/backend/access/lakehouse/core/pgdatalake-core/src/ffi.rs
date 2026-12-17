@@ -3205,8 +3205,9 @@ pub unsafe extern "C" fn pg_datalake_write_certified_target(
 /// triples; the operation id is derived from it (first 16 bytes, UUID form),
 /// so the caller never forms it separately. `segment_ids_csv` is the
 /// comma-separated segment ids; `segment_digests_csv` one 16-hex-digit
-/// content digest per segment in ascending id order (module 03, "A ledger
-/// rewound under its identity"). The marker carries the ledger set with
+/// content digest per segment, the i-th digest for the i-th id (module 03,
+/// "A ledger rewound under its identity"). Ids and digests are sorted
+/// together; a repeated id is refused. The marker carries the ledger set with
 /// `pg_datalake_write_set_ledger` (required first). Replaces any previous
 /// marker.
 ///
@@ -3252,16 +3253,20 @@ pub unsafe extern "C" fn pg_datalake_write_set_marker(
     let Some(ledger_id) = ws.ledger_id.clone() else {
         return fail("write set marker: no ledger id armed");
     };
-    let mut marker =
-        crate::catalog::publication::LegacyMarker::from_digest(input_digest, ids, ledger_id);
     let digests_text = unsafe { read_c_str(segment_digests_csv) }.unwrap_or_default();
-    let Some(digests) = crate::catalog::publication::LegacyMarker::parse_segment_digests(
-        &digests_text,
-        marker.segment_ids.len(),
-    ) else {
+    let Some(digests) =
+        crate::catalog::publication::LegacyMarker::parse_segment_digests(&digests_text, ids.len())
+    else {
         return fail("write set marker: not one 16-hex-digit digest per segment id");
     };
-    marker.segment_digests = digests;
+    let mut marker = crate::catalog::publication::LegacyMarker::from_digest(
+        input_digest,
+        ids.clone(),
+        ledger_id,
+    );
+    if !marker.attach_segment_digests(&ids, digests) {
+        return fail("write set marker: segment ids repeat, so their digests cannot be paired");
+    }
     marker.foreign_segments.clone_from(&ws.foreign_segments);
     ws.marker = Some(marker);
     true

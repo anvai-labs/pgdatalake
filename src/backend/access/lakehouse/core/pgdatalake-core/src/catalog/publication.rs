@@ -399,6 +399,29 @@ impl LegacyMarker {
         }
     }
 
+    /// Attach one digest per segment id, `ids[i]` with `digests[i]` in the
+    /// caller's order: the pairs are sorted together, so the stamp lists the
+    /// digests in `segment_ids` order whatever order the caller used. False,
+    /// and nothing attached, unless the pairs name exactly this marker's ids
+    /// once each.
+    #[must_use]
+    pub fn attach_segment_digests(&mut self, ids: &[i64], digests: Vec<String>) -> bool {
+        if ids.len() != digests.len() {
+            return false;
+        }
+        let mut pairs: Vec<(i64, String)> = ids.iter().copied().zip(digests).collect();
+        pairs.sort_unstable_by_key(|(id, _)| *id);
+        if pairs
+            .iter()
+            .map(|(id, _)| *id)
+            .ne(self.segment_ids.iter().copied())
+        {
+            return false; /* a missing, extra or repeated id */
+        }
+        self.segment_digests = pairs.into_iter().map(|(_, digest)| digest).collect();
+        true
+    }
+
     /// Parse a `segment-digests` summary value against its carrier's
     /// `segments`: one 16-hex-digit digest per listed segment, else None (the
     /// carrier is then judged by its whole-list input digest).
@@ -776,7 +799,11 @@ mod legacy_marker_tests {
     #[test]
     fn segment_digests_stamp_and_parse() {
         let mut marker = LegacyMarker::from_digest([9; 32], vec![5, 4], "L".into());
-        marker.segment_digests = vec!["00112233445566aa".into(), "ffeeddccbbaa9988".into()];
+        // armed in the caller's order: 5 then 4; stamped in id order
+        assert!(marker.attach_segment_digests(
+            &[5, 4],
+            vec!["ffeeddccbbaa9988".into(), "00112233445566aa".into()]
+        ));
         let empty = || -> crate::catalog::metadata::Snapshot {
             serde_json::from_value(serde_json::json!({
                 "snapshot-id": 7, "timestamp-ms": 1, "manifest-list": "s3://w/t/m.avro"}))
@@ -789,6 +816,18 @@ mod legacy_marker_tests {
             snapshot.summary[SEGMENT_DIGESTS_KEY],
             "00112233445566aa,ffeeddccbbaa9988"
         );
+        // a missing, extra or repeated id attaches nothing
+        let mut other = LegacyMarker::from_digest([9; 32], vec![4, 5], "L".into());
+        assert!(!other.attach_segment_digests(&[4], vec!["00112233445566aa".into()]));
+        assert!(!other.attach_segment_digests(
+            &[4, 4],
+            vec!["00112233445566aa".into(), "00112233445566aa".into()]
+        ));
+        assert!(!other.attach_segment_digests(
+            &[4, 6],
+            vec!["00112233445566aa".into(), "ffeeddccbbaa9988".into()]
+        ));
+        assert_eq!(other.segment_digests, Vec::<String>::new());
         let parse = LegacyMarker::parse_segment_digests;
         assert_eq!(
             parse("00112233445566aa,ffeeddccbbaa9988", 2),
