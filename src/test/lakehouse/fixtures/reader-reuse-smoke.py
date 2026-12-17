@@ -676,7 +676,7 @@ def check_read_window_default(backend):
         SET lakehouse.read_window_growth TO DEFAULT;
         SHOW lakehouse.read_window_growth;
         BEGIN;
-        SET LOCAL lakehouse.read_window_growth = bulk;
+        SET lakehouse.read_window_growth = bulk;
         SHOW lakehouse.read_window_growth;
         ROLLBACK;
         SHOW lakehouse.read_window_growth;

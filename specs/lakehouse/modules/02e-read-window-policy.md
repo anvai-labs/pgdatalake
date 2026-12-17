@@ -603,6 +603,17 @@ executable arms at both scales. These runs hold the historical
 
 ## Superseded
 
+2026-12-17 · Host-facing embedded Rust and Python requests moved their
+inherited default from `Off` to `ReadWindowGrowth::DEFAULT` (`Budgeted`) to
+align direct, recorded, local Python, Glue, stock/fork PostgreSQL and the
+downstream ProximaDB adapter. PostgreSQL's existing `budgeted` GUC is
+unchanged; its boot and RESET values now come from the shared C function.
+Python omission and `None` inherit the same policy. Raw `StorageIo`,
+`ReadTaskOptions`, copy-on-write, rewrite and non-interruptible paths remain
+`Off`. The recorded terminal fixture explicitly keeps its historical `Off`
+policy so its cancellation proof stays unchanged. Historical tables above
+retain their original pinned settings.
+
 PR #169 merged on 2026-12-06 and changed the PostgreSQL packages’ built-in growth
 default from `off` to `budgeted` and enabled zero-gap coalescing. The
 [bounded range contract](02c-parquet-range-delivery.md#touching-columns-in-a-later-file)
