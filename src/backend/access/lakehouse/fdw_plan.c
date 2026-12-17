@@ -563,15 +563,15 @@ lakehouse_fdw_plan_guc_init(void)
 	pg_datalake_core_reuse_max_bytes_set(lakehouse_reuse_max_bytes);
 	DefineCustomBoolVariable("lakehouse.cache_catalog_config",
 							 "Whether a backend keeps each catalog's configuration response from one statement to the next.",
-							 "Off, every scan that finds no configuration in its statement's scope asks the catalog for it. On, a backend asks once per catalog, "
-							 "endpoint, warehouse and bearer token: the first scan of a statement still loads its table afresh. A configuration that "
-							 "carries storage keys is never kept, and a table the catalog refuses or no longer knows drops what the backend kept for it.",
+							 "Off, every scan that finds no configuration in its statement's or planning cycle's scope asks the catalog for it. On, a backend asks "
+							 "once per catalog, endpoint, warehouse and bearer token and uses the answer for ten minutes at most: the first scan of a "
+							 "statement still loads its table afresh. A configuration that carries storage keys is never kept; a load-table request "
+							 "that fails under a kept configuration drops it and asks again at once. A change of the catalog's storage settings "
+							 "is seen when the kept answer expires. Changing the setting drops everything kept.",
 							 &lakehouse_cache_catalog_config,
 							 true,
 							 PGC_USERSET, 0,
 							 NULL, assign_catalog_config_cache, NULL);
-	/* The definition does not run the hook for the boot value. */
-	assign_catalog_config_cache(lakehouse_cache_catalog_config, NULL);
 	lakehouse_file_open_guc_init();
 	DefineCustomIntVariable("lakehouse.decode_batch_rows",
 							"Target rows in a Parquet decode batch for new scans.",

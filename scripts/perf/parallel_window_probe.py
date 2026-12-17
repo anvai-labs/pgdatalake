@@ -227,6 +227,8 @@ def probe(db, directory, capacity, validated, split_bucket=False, control=None, 
         # Isolate the per-handle LRU and window controls from automatic reuse.
         cur.execute("SET lakehouse.cross_execution_cache=0")
         cur.execute("SET lakehouse.reuse_metadata=off")
+        # every attempt asks the catalog for its config and its table (spec 23 §4)
+        cur.execute("SET lakehouse.cache_catalog_config=off")
         if capacity:
             return check_capacity(cur, traffic, size)
         cur.execute("SET lakehouse.scan_parallelism = 4")

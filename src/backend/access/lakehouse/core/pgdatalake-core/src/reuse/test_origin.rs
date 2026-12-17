@@ -105,7 +105,7 @@ pub(crate) struct Origin {
     /// What the catalog's loadTable answers, by table route.
     routes: Arc<Mutex<BTreeMap<String, String>>>,
     /// Each warehouse's table-route prefix.
-    prefixes: Arc<BTreeMap<String, String>>,
+    prefixes: Arc<Mutex<BTreeMap<String, String>>>,
     objects: Arc<Mutex<BTreeMap<String, Vec<u8>>>>,
     scripts: Arc<Mutex<BTreeMap<String, VecDeque<Answer>>>>,
     revoked: Arc<AtomicBool>,
@@ -154,7 +154,7 @@ impl Origin {
         let origin = Self {
             endpoint,
             routes: Arc::new(Mutex::new(routes)),
-            prefixes: Arc::new(prefixes),
+            prefixes: Arc::new(Mutex::new(prefixes)),
             objects: Arc::new(Mutex::new(objects)),
             scripts: Arc::new(Mutex::new(BTreeMap::new())),
             revoked: Arc::new(AtomicBool::new(false)),
@@ -215,14 +215,12 @@ impl Origin {
                         .split('&')
                         .find_map(|pair| pair.strip_prefix("warehouse="))
                         .unwrap_or_default();
-                    let body = match (
-                        vend.lock().unwrap().contains(warehouse),
-                        prefixes.get(warehouse),
-                    ) {
+                    let prefix = prefixes.lock().unwrap().get(warehouse).cloned();
+                    let body = match (vend.lock().unwrap().contains(warehouse), prefix) {
                         // storage keys travel with the config: their life is
                         // the server's to end, and no client can tell when
                         (true, Some(prefix)) => format!(
-                            r#"{{"defaults": {{}}, "overrides": {{ "prefix": "{prefix}", "s3.access-key-id": "vended", "s3.secret-access-key": "vended" }}}}}}"#
+                            r#"{{"defaults": {{}}, "overrides": {{ "prefix": "{prefix}", "s3.access-key-id": "vended", "s3.secret-access-key": "vended" }}}}"#
                         ),
                         (true, None) => r#"{"defaults": {}, "overrides": { "s3.access-key-id": "vended", "s3.secret-access-key": "vended" }}"#
                             .to_string(),
@@ -318,6 +316,16 @@ impl Origin {
     }
 
     /// The catalog stops answering a table route: the table is gone (404).
+    /// Make the catalog name another table-route prefix for `warehouse`, or
+    /// none: a warehouse recreated or renamed behind one endpoint.
+    pub(crate) fn set_prefix(&self, warehouse: &str, prefix: Option<&str>) {
+        let mut prefixes = self.prefixes.lock().unwrap();
+        match prefix {
+            Some(prefix) => prefixes.insert(warehouse.to_string(), prefix.to_string()),
+            None => prefixes.remove(warehouse),
+        };
+    }
+
     pub(crate) fn drop_route(&self, route: &str) {
         self.routes.lock().unwrap().remove(route);
     }

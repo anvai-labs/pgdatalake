@@ -112,12 +112,19 @@ class ArmDefectTests(unittest.TestCase):
 
     def test_dynamic_with_the_scope_off_asks_once_per_walk(self):
         # lakehouse.reuse_scope = off: a planning cycle shares nothing, so
-        # every walk asks for the configuration and loads its table
+        # every walk may ask for the configuration and loads its table
         self.assertIsNone(arm_defect("dynamic", {"catalog_config_gets": 2, "catalog_load_table_gets": 2},
-                                     self.relations))
+                                     self.relations, scope_off=True))
         defect = arm_defect("dynamic", {"catalog_config_gets": 3, "catalog_load_table_gets": 2},
-                            self.relations)
+                            self.relations, scope_off=True)
         self.assertIn("3 configuration and 2 load-table requests", defect)
+
+    def test_dynamic_with_the_scope_on_refuses_a_request_per_walk(self):
+        # one configuration request per walk with the scope on is the
+        # planning scope failing to share (spec 23 §4)
+        defect = arm_defect("dynamic", {"catalog_config_gets": 3, "catalog_load_table_gets": 3},
+                            self.relations)
+        self.assertIn("3 configuration and 3 load-table requests", defect)
 
     def test_recorded_makes_no_catalog_request(self):
         self.assertIsNone(arm_defect("recorded", dict(NO_CATALOG), self.relations))
@@ -398,6 +405,9 @@ class _FakeArm:
         self._catalog = {k: 0 for k in CATALOG_KEYS}
         self._last = None
         self.cur = self
+
+    def scope_off(self):
+        return False
 
     def timeout(self, seconds):
         self.timeouts.append(seconds)

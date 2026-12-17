@@ -949,29 +949,51 @@ impl CatalogClient {
         // catalog fetched; else the backend's memory of it serves (spec 23
         // §4); else it is fetched, and kept when it may be.
         let key = self.statement_key;
-        let config = match key.and_then(|catalog| scope::config(&catalog)) {
-            Some(config) => config,
+        let (config, asked) = match key.and_then(|catalog| scope::config(&catalog)) {
+            Some(config) => (config, false),
             None => match key.and_then(|catalog| config_cache::config(&catalog)) {
-                Some(config) => config,
-                None => self.fetch_and_keep(key)?,
+                Some(config) => (config, false),
+                None => (self.fetch_and_keep(key)?, true),
             },
         };
-        if let Some(catalog) = self.statement_key {
-            scope::remember_config(catalog, config.clone(), self.rest.clone());
-        }
-        let lt = match self.rest.load_table(namespace, table) {
-            Ok(lt) => lt,
+        self.share(key, &config);
+        match self.rest.load_table(namespace, table) {
+            Ok(lt) => Ok((lt, self.s3_client.merged(&config))),
             Err(error) => {
                 // a refused or missing table: whatever this backend learned
                 // of the catalog is not trusted by the next statement
-                if let Some(catalog) = key {
-                    config_cache::forget(&catalog);
+                Self::forget(key);
+                if asked {
+                    return Err(crate::storage::StorageError::Config(error.to_string()));
                 }
-                return Err(crate::storage::StorageError::Config(error.to_string()));
+                // The config was lent or kept, not asked for now: the
+                // catalog may have moved its route since. Ask once more and
+                // load again; a second refusal is the catalog's answer.
+                let config = self.fetch_and_keep(key)?;
+                self.share(key, &config);
+                match self.rest.load_table(namespace, table) {
+                    Ok(lt) => Ok((lt, self.s3_client.merged(&config))),
+                    Err(error) => {
+                        Self::forget(key);
+                        Err(crate::storage::StorageError::Config(error.to_string()))
+                    }
+                }
             }
-        };
-        let s3 = self.s3_client.merged(&config);
-        Ok((lt, s3))
+        }
+    }
+
+    /// Lend the config, with this client, to the walks that follow in the
+    /// statement or the planning cycle.
+    fn share(&self, key: Option<[u8; 32]>, config: &CatalogConfig) {
+        if let Some(catalog) = key {
+            scope::remember_config(catalog, config.clone(), self.rest.clone());
+        }
+    }
+
+    fn forget(key: Option<[u8; 32]>) {
+        if let Some(catalog) = key {
+            config_cache::forget(&catalog);
+        }
     }
 
     /// `GET /v1/config`, kept for the backend when it may be (spec 23 §4).
@@ -1044,7 +1066,7 @@ impl CatalogClient {
 
     /// The table's planner statistics for the snapshot `selector` names
     /// (module 06d). The second element says whether they came from the
-    /// memo, which costs the two catalog requests and nothing else: the
+    /// memo, which costs the catalog requests of `load` and nothing else: the
     /// memo serves only while the catalog answers the pointer they were
     /// composed at, and names the same table wherever its answer names one.
     /// Otherwise a walk reads metadata and the manifests, composes the

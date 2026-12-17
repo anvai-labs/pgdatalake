@@ -445,6 +445,35 @@ fn nested_planning_cycles_share_the_outer_scope() {
     assert_eq!(counted(&origin.since(mark), "/v1/config"), 3);
 }
 
+/// A statement executed while a planner evaluates a function: its executor
+/// never takes the planning scope's config, and neither does one that
+/// started with sharing off.
+#[test]
+fn an_executor_inside_a_planning_cycle_does_not_find_its_scope() {
+    let origin = Origin::start(table_objects(), METADATA);
+    scope::set_mode(ReuseScope::Statement);
+
+    scope::enter_plan();
+    let planned = origin.scan("", "secret-a", None).2;
+    scope::enter(7);
+    let executed = origin.scan("", "secret-a", None).2;
+    scope::leave(7);
+    scope::set_mode(ReuseScope::Off);
+    scope::enter(8);
+    let unshared = origin.scan("", "secret-a", None).2;
+    scope::leave(8);
+    scope::set_mode(ReuseScope::Statement);
+    scope::leave_plan();
+
+    assert_eq!(planned, catalog(1, 1));
+    assert_eq!(executed, catalog(1, 1), "the executor asks for itself");
+    assert_eq!(
+        unshared,
+        catalog(1, 1),
+        "a statement that shares nothing asks too"
+    );
+}
+
 /// A scope ends with its statement: a commit by another engine between two
 /// statements is visible to the second one.
 #[test]

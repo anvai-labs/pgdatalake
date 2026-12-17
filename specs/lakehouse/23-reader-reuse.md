@@ -449,12 +449,14 @@ planning cycle of the default statistics source begins and closes it when
 the cycle ends, on error too (`fdw_stats.c`, `lakehouse_stats_planner`). The
 table walks the planner makes with no statement running — the statistics
 heads of `dynamic` — take from it the configuration response the first of
-them fetched. A cycle nested in another (a function the planner inlines
-or evaluates) shares the outer cycle's scope, as it shares its statistics
-memo. A plan over T tables costs one configuration request and T
-load-table requests; before it cost T of each. The scope holds
-configurations only: no table observation and no storage handle enters it,
-nothing of it survives the cycle, and no executor finds it. With
+them fetched. A cycle nested in another (the planning of a query inside
+a function the planner evaluates) shares the outer cycle's scope, as it
+shares its statistics memo. A plan over T tables costs one configuration
+request and T load-table requests; before it cost T of each. The scope
+holds configurations only: no table observation and no storage handle
+enters it, and nothing of it survives the cycle. No executor finds it,
+including one a planner runs while it evaluates a function: a running
+statement takes only its own scope's configuration. With
 `lakehouse.reuse_scope = off` it shares nothing, as a scan outside the
 executor shares nothing.
 
@@ -465,14 +467,26 @@ statement to the next. A walk that finds no configuration in its
 statement's scope or its planning cycle's takes what the backend learned
 instead of asking: the first statement of a backend asks once, later
 statements of that backend do not. The memory is the backend's own: no
-other backend, and no parallel worker, reads it. Turning the setting off
-and on again starts it empty, since nothing replaced what it held while it
-was off. What a statement does for
-itself is unchanged: its first scan of a table loads the table and reads
-the metadata and the manifests afresh ("What changes for rows" above). The
-memory is dropped when a load-table request fails, so a table the catalog
-refuses or no longer knows costs the next statement one configuration
-request. A configuration that carries storage keys (`s3.access-key-id`,
+other backend, and no parallel worker, reads it. Changing the setting, off
+or on, empties it: off, no walk routes by an older answer; on again, what
+it held may be old. What a statement does for itself is unchanged: its
+first scan of a table loads the table and reads the metadata and the
+manifests afresh ("What changes for rows" above).
+
+A kept answer can go stale, and two rules bound that. A load-table request
+that fails under a configuration the walk did not ask for itself — kept by
+the backend or lent by the statement or the planning cycle — drops what
+the backend kept, asks for the configuration again and loads once more,
+in the same walk: a catalog that moved its route (a warehouse recreated
+under a new prefix, or no prefix) is followed at once, and a table the
+catalog refuses or no longer knows costs that walk one configuration and
+one more load-table request before it fails as before. A fresh answer
+sets the client's route prefix, also to none. A change of the catalog's
+storage settings (`s3.endpoint`, `s3.region`, path style) shows in no
+load-table answer, so a kept configuration is used for ten minutes at
+most (`config_cache.rs`, `MAX_AGE`); until it expires, reads under the old
+settings fail and reconnecting or changing the setting picks up the new
+ones. A configuration that carries storage keys (`s3.access-key-id`,
 `s3.secret-access-key`, `s3.session-token`) is never kept: a catalog that
 vends credentials ends their life on its own schedule, and the client does
 not read `s3.expiration`. The key is the client's statement key, so another
@@ -1611,9 +1625,10 @@ scope and the per-handle block cache lifetime.
 
 ## Superseded · 2026-12-17
 
-“Every walk that finds no statement scope fetches the configuration
-itself,” and, in module 06d, “a plan makes two catalog requests per table.”
-Since 2026-12-17 the walks of one planning cycle share one configuration
+§2's per-statement formula, “S config GETs, S loadTable GETs”, and, in
+module 06d, “two catalog requests per table per plan (configuration,
+load-table)”: a walk that found no configuration in its statement's scope
+asked the catalog for it. Since 2026-12-17 the walks of one planning cycle share one configuration
 response, and a backend keeps a catalog's configuration across its
 statements unless `lakehouse.cache_catalog_config` is off (§4, "The catalog's
 configuration across planning and statements"). The load-table request of

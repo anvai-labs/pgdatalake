@@ -7,8 +7,10 @@
 //! metadata and manifests itself; only the warehouse's configuration is
 //! kept. It is not kept when it carries storage keys: a catalog that vends
 //! credentials ends their life on its own schedule, and the client cannot
-//! see it. A table the catalog then refuses or no longer knows drops what was
-//! learned about that catalog. Nothing here is keyed by less than the
+//! see it. A kept configuration is used for [`MAX_AGE`] at most. A table the
+//! catalog refuses or no longer knows under it drops it, and the walk asks
+//! again at once (`session.rs`, `load`): a catalog that moved its route is
+//! followed within the statement. Nothing here is keyed by less than the
 //! client's own [`statement key`](crate::session::CatalogClient): another
 //! token, another warehouse or another endpoint never finds it.
 //!
@@ -18,6 +20,7 @@
 
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
+use std::time::{Duration, Instant};
 
 use crate::catalog::types::CatalogConfig;
 
@@ -26,10 +29,18 @@ thread_local! {
     /// with the boot value, as a host does before the first statement; the
     /// crate's own tests start from it.
     static ENABLED: Cell<bool> = const { Cell::new(false) };
-    /// What was learned, by statement key.
-    static KEPT: RefCell<BTreeMap<[u8; 32], CatalogConfig>> =
+    /// What was learned, by statement key, and when.
+    static KEPT: RefCell<BTreeMap<[u8; 32], (Instant, CatalogConfig)>> =
         const { RefCell::new(BTreeMap::new()) };
+    /// [`MAX_AGE`]; the crate's tests shorten it.
+    static AGE: Cell<Duration> = const { Cell::new(MAX_AGE) };
 }
+
+/// How long a kept configuration is used. A catalog's storage settings
+/// (`s3.endpoint`, `s3.region`, path style) change rarely and nothing in a
+/// load-table answer says they did; this bounds how long a backend reads
+/// with the old ones.
+pub(crate) const MAX_AGE: Duration = Duration::from_secs(600);
 
 /// The most catalogs one thread keeps a configuration for. Past it, all are
 /// dropped together before the new one is kept: a backend that reaches it
@@ -45,13 +56,18 @@ const CREDENTIAL_KEYS: [&str; 3] = [
 ];
 
 /// Whether a backend keeps configuration responses (the host's setting).
-/// Turning it on begins with nothing kept: what was learned before it was
-/// off may be old by now, and nothing fetched while it was off replaced it.
+/// Either way the setting turns, nothing kept before survives it: off, a
+/// walk must not route by an old response; on again, what was kept before
+/// may be old by now.
 pub(crate) fn set_enabled(on: bool) {
-    let was = ENABLED.with(|cell| cell.replace(on));
-    if on && !was {
+    if ENABLED.with(|cell| cell.replace(on)) != on {
         KEPT.with(|kept| kept.borrow_mut().clear());
     }
+}
+
+#[cfg(test)]
+pub(crate) fn set_max_age(age: Duration) {
+    AGE.with(|cell| cell.set(age));
 }
 
 pub(crate) fn enabled() -> bool {
@@ -65,11 +81,11 @@ pub(crate) fn cacheable(config: &CatalogConfig) -> bool {
     !config.defaults.keys().any(credential) && !config.overrides.keys().any(credential)
 }
 
-/// The table-route prefix the configuration learned for the catalog `key`
+/// The table-route prefix the configuration kept for the catalog `key`
 /// names: the override, else the default, as the response itself names it.
 /// A client made without asking takes its route from here.
 pub(crate) fn prefix(key: &[u8; 32]) -> Option<String> {
-    let config = KEPT.with(|kept| kept.borrow().get(key).cloned())?;
+    let config = config(key)?;
     config
         .overrides
         .get("prefix")
@@ -83,7 +99,18 @@ pub(crate) fn config(key: &[u8; 32]) -> Option<CatalogConfig> {
     if !enabled() {
         return None;
     }
-    KEPT.with(|kept| kept.borrow().get(key).cloned())
+    let age = AGE.with(Cell::get);
+    KEPT.with(|kept| {
+        let mut kept = kept.borrow_mut();
+        match kept.get(key) {
+            Some((at, config)) if at.elapsed() < age => Some(config.clone()),
+            Some(_) => {
+                kept.remove(key);
+                None
+            }
+            None => None,
+        }
+    })
 }
 
 /// Keep the configuration learned for the catalog `key`, when it may be kept.
@@ -96,7 +123,7 @@ pub(crate) fn remember(key: [u8; 32], config: CatalogConfig) {
         if kept.len() >= CAPACITY && !kept.contains_key(&key) {
             kept.clear();
         }
-        kept.insert(key, config);
+        kept.insert(key, (Instant::now(), config));
     });
 }
 
@@ -334,5 +361,132 @@ mod tests {
             "nothing kept before the setting was off is taken after it is on again"
         );
         assert_eq!(next, catalog(0, 1));
+    }
+
+    /// The catalog moves its route (a warehouse recreated under a new id):
+    /// the kept config names the old prefix, the load finds nothing there,
+    /// and the walk asks again and loads at the new one, in the same
+    /// statement. The old code asked on every statement and never failed.
+    #[test]
+    fn a_moved_route_is_followed_within_the_statement() {
+        let old = "/v1/p1/namespaces/analytics/tables/events".to_string();
+        let new = "/v1/p2/namespaces/analytics/tables/events".to_string();
+        let routes = BTreeMap::from([(old.clone(), METADATA.to_string())]);
+        let prefixes = BTreeMap::from([(DEFAULT_WAREHOUSE.to_string(), "p1".to_string())]);
+        let origin = Origin::with_warehouses(table_objects(), routes, prefixes);
+        scope::set_mode(ReuseScope::Statement);
+        set_enabled(true);
+
+        scope::enter(1);
+        let first = origin.scan("", "secret-a", None);
+        scope::leave(1);
+        origin.set_prefix(DEFAULT_WAREHOUSE, Some("p2"));
+        origin.drop_route(&old);
+        origin.point(&new, METADATA);
+        scope::enter(2);
+        let moved = origin.scan_named("", "secret-a", "events");
+        scope::leave(2);
+        scope::enter(3);
+        let after = origin.scan("", "secret-a", None);
+        scope::leave(3);
+
+        assert_eq!((first.0, first.2), (42, catalog(1, 1)));
+        let moved = moved.expect("the statement follows the moved route");
+        assert_eq!(
+            (moved.0, moved.2),
+            (42, catalog(1, 2)),
+            "one load at the old route, then the config and a load at the new one"
+        );
+        assert_eq!(
+            (after.0, after.2),
+            (42, catalog(0, 1)),
+            "the new config is kept"
+        );
+    }
+
+    /// Off, nothing kept routes a walk: a prefix learned before the setting
+    /// was turned off is not used after the catalog stopped naming one.
+    #[test]
+    fn with_the_setting_off_no_kept_route_is_used() {
+        let routes = BTreeMap::from([
+            (
+                "/v1/p1/namespaces/analytics/tables/events".to_string(),
+                METADATA.to_string(),
+            ),
+            (DEFAULT_ROUTE.to_string(), METADATA.to_string()),
+        ]);
+        let prefixes = BTreeMap::from([(DEFAULT_WAREHOUSE.to_string(), "p1".to_string())]);
+        let origin = Origin::with_warehouses(table_objects(), routes, prefixes);
+        scope::set_mode(ReuseScope::Statement);
+        set_enabled(true);
+
+        scope::enter(1);
+        let first = origin.scan("", "secret-a", None).2;
+        scope::leave(1);
+        set_enabled(false);
+        origin.set_prefix(DEFAULT_WAREHOUSE, None);
+        origin.drop_route("/v1/p1/namespaces/analytics/tables/events");
+        scope::enter(2);
+        let off = origin.scan_named("", "secret-a", "events");
+        scope::leave(2);
+
+        assert_eq!(first, catalog(1, 1));
+        let off = off.expect("the walk routes by the config it asked for");
+        assert_eq!(off.2, catalog(1, 1));
+    }
+
+    /// The catalog stops naming a route prefix: the walk that found the
+    /// kept one stale asks again, and the fresh response, which names none,
+    /// routes the load. A prefix is never left over from an older response.
+    #[test]
+    fn a_route_the_catalog_stops_naming_is_dropped() {
+        let old = "/v1/p1/namespaces/analytics/tables/events";
+        let routes = BTreeMap::from([
+            (old.to_string(), METADATA.to_string()),
+            (DEFAULT_ROUTE.to_string(), METADATA.to_string()),
+        ]);
+        let prefixes = BTreeMap::from([(DEFAULT_WAREHOUSE.to_string(), "p1".to_string())]);
+        let origin = Origin::with_warehouses(table_objects(), routes, prefixes);
+        scope::set_mode(ReuseScope::Statement);
+        set_enabled(true);
+
+        scope::enter(1);
+        let first = origin.scan("", "secret-a", None).2;
+        scope::leave(1);
+        origin.set_prefix(DEFAULT_WAREHOUSE, None);
+        origin.drop_route(old);
+        scope::enter(2);
+        let unprefixed = origin.scan_named("", "secret-a", "events");
+        scope::leave(2);
+
+        assert_eq!(first, catalog(1, 1));
+        let unprefixed = unprefixed.expect("the fresh response's route is used");
+        assert_eq!(unprefixed.2, catalog(1, 2));
+    }
+
+    /// A kept config is used for `MAX_AGE` at most: past it the next
+    /// statement asks again.
+    #[test]
+    fn a_kept_config_expires() {
+        let origin = Origin::start(table_objects(), METADATA);
+        scope::set_mode(ReuseScope::Statement);
+        set_enabled(true);
+        set_max_age(std::time::Duration::ZERO);
+
+        scope::enter(1);
+        let first = origin.scan("", "secret-a", None).2;
+        scope::leave(1);
+        scope::enter(2);
+        let second = origin.scan("", "secret-a", None).2;
+        scope::leave(2);
+        set_max_age(MAX_AGE);
+
+        assert_eq!(first, catalog(1, 1));
+        assert_eq!(
+            second,
+            catalog(1, 1),
+            "an expired config is asked for again"
+        );
+        assert_eq!(MAX_AGE, std::time::Duration::from_secs(600));
     }
 }

@@ -351,42 +351,50 @@ fn with_scope<R>(f: impl FnOnce(&mut Scope) -> R) -> Option<R> {
     })
 }
 
-/// The catalog config the statement already learned under `key`, or the one
-/// the planning cycle learned when no running statement shares one.
+/// The catalog config the statement already learned under `key`; outside a
+/// statement, the one the planning cycle learned.
 pub(crate) fn config(key: &[u8; 32]) -> Option<CatalogConfig> {
     bootstrap(key).map(|known| known.config.clone())
 }
 
-/// The catalog client the statement already uses under `key`, or the one
-/// the planning cycle uses when no running statement shares one.
+/// The catalog client the statement already uses under `key`; outside a
+/// statement, the one the planning cycle uses.
 pub(crate) fn catalog(key: &[u8; 32]) -> Option<RestCatalog> {
     bootstrap(key).map(|known| known.rest.clone())
 }
 
 fn bootstrap(key: &[u8; 32]) -> Option<Arc<CatalogBootstrap>> {
     let in_scope = |scope: &mut Scope| scope.configs.get(key).cloned();
+    if in_a_statement() {
+        // an executor never finds the planning scope, even one that runs
+        // while a planner evaluates a function
+        return with_scope(in_scope).flatten();
+    }
     with_scope(in_scope)
         .flatten()
         .or_else(|| with_plan(in_scope).flatten())
 }
 
+/// Whether the host is running a statement's executor now: a scope other
+/// than the one of a scan opened outside the executor is on top.
+fn in_a_statement() -> bool {
+    RUNNING.with(|stack| stack.borrow().last().is_some_and(|id| *id != IMPLICIT))
+}
+
 /// Keep a configuration response where the walks that follow look for it:
-/// the planning cycle's scope when the walk joined none of a statement, else
-/// the scope of the statement being run (for a walk outside the executor,
-/// the scope that ends with it).
+/// the scope of the statement being run; outside a statement, the planning
+/// cycle's scope, else the scope that ends with the scan. A key already kept
+/// is replaced: a walk that found the kept response stale asked again.
 pub(crate) fn remember_config(key: [u8; 32], config: CatalogConfig, rest: RestCatalog) {
     let known = Arc::new(CatalogBootstrap { config, rest });
     let keep = |scope: &mut Scope| {
-        if scope.configs.len() < CAPACITY {
+        if scope.configs.len() < CAPACITY || scope.configs.contains_key(&key) {
             scope.configs.insert(key, Arc::clone(&known));
         }
     };
-    let running_shares = running_scope(|scope| scope.enabled).unwrap_or(false);
-    let outside_a_statement =
-        !running_shares || RUNNING.with(|stack| stack.borrow().last() == Some(&IMPLICIT));
-    if outside_a_statement && plan_open() {
+    if !in_a_statement() && plan_open() {
         with_plan(keep);
-    } else if running_shares {
+    } else {
         with_scope(keep);
     }
 }

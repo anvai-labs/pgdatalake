@@ -504,8 +504,8 @@ python3 scripts/perf/tpcds_sweep.py --dsn "$DSN" --cohort sf10-smoke10 --out rec
   — such as unrestricted `UNION ALL` legs — do not invoke
   `get_relation_stats_hook`) and must not ask for the configuration twice: a
   planning cycle shares one configuration response, and a backend that keeps
-  the catalog's configuration asks for none (spec 23 §4; with
-  `lakehouse.reuse_scope = off` each walk asks, which is one per load); under
+  the catalog's configuration asks for none (spec 23 §4; only an arm whose
+  session sets `lakehouse.reuse_scope = off` may ask once per load); under
   `recorded` planning must make no catalog request of any kind. A query that disproves its arm is `ARM_INVALID`,
   and the exit status is nonzero: a backend that has not loaded the library
   plans on `recorded` under either setting (module 06d, Limitation).

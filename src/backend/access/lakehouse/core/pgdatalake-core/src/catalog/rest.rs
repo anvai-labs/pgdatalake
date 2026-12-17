@@ -707,9 +707,9 @@ impl RestCatalog {
         // table-route prefix resolves from the merged server view.
         let mut effective = cfg.defaults.clone();
         effective.extend(cfg.overrides.clone());
-        if let Some(prefix) = effective.get("prefix") {
-            *self.prefix.lock().expect("prefix mutex poisoned") = Some(prefix.clone());
-        }
+        // The response is the route's authority: a prefix it does not name
+        // is no longer the route, whatever the client used before.
+        *self.prefix.lock().expect("prefix mutex poisoned") = effective.get("prefix").cloned();
         Ok(cfg)
     }
 }
