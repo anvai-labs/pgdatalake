@@ -51,6 +51,10 @@ pub enum PgDatalakeReadStatus {
     ReadUnavailable,
     // Append new outcomes so the existing C status discriminants stay stable.
     ReadCatalogNotFound,
+    #[cfg_attr(
+        not(feature = "host-integration"),
+        expect(dead_code, reason = "Only the host's observation path constructs it.")
+    )]
     ReadObservationFailed,
     ReadObjectAbsent,
     ReadObjectVersionMismatch,
@@ -81,6 +85,13 @@ impl From<StorageError> for ReadError {
 /// observation failure, never a lost held object. Every other outcome keeps
 /// the status it earned: a denied read, a missing catalog table and an
 /// unusable metadata document are not the same event.
+#[cfg_attr(
+    not(feature = "host-integration"),
+    expect(
+        dead_code,
+        reason = "Only the host's observation path remaps an absent metadata object."
+    )
+)]
 pub(crate) fn observation_error(error: ReadError) -> ReadError {
     match error.0 {
         PgDatalakeReadStatus::ReadObjectAbsent => {

@@ -3836,7 +3836,7 @@ managed_read_status_error(enum PgDatalakeReadStatus status, const char *errbuf,
 	else if (status == ReadDenied)
 		errcode_val = ERRCODE_INSUFFICIENT_PRIVILEGE;
 	else if (status == ReadObjectAbsent || status == ReadObjectVersionMismatch)
-		errcode_val = ERRCODE_RETENTION_LOST;
+		errcode_val = LAKEHOUSE_SQLSTATE_RETENTION_LOST;
 	ereport(ERROR,
 			(errcode(errcode_val),
 			 errmsg("%s", summary),

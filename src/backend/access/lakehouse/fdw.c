@@ -1018,7 +1018,7 @@ open_scan_session(LakehouseOptions *opts, const char *rte_selector,
 					break;
 				case ReadObjectAbsent:
 				case ReadObjectVersionMismatch:
-					sqlstate = ERRCODE_RETENTION_LOST;
+					sqlstate = LAKEHOUSE_SQLSTATE_RETENTION_LOST;
 					break;
 				default:
 					break;
