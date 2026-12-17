@@ -965,7 +965,6 @@ telemetry_flush(void)
 	PG_TRY();
 	{
 		bool		first = true;
-		bool		enriched;
 		Oid			extid;
 		Oid			destination;
 		Oid			owner;
@@ -984,13 +983,12 @@ telemetry_flush(void)
 		RestrictSearchPath();
 		if (SPI_connect() != SPI_OK_CONNECT)
 			elog(ERROR, "telemetry flush: SPI_connect failed");
-		enriched = get_attnum(destination, "reader_event") != InvalidAttrNumber;
 		initStringInfo(&buf);
 		appendStringInfoString(&buf,
 							   "INSERT INTO lakehouse.query_stats "
 							   "(dbid, userid, queryid, rows, total_ms, "
 							   "foreign_scans, captured_at");
-		appendStringInfoString(&buf, enriched ? ", reader_event) VALUES " : ") VALUES ");
+		appendStringInfoString(&buf, ", reader_event) VALUES ");
 		foreach(lc, telemetry_buffer)
 		{
 			TelemetryRecord *rec = lfirst(lc);
@@ -1012,13 +1010,10 @@ telemetry_flush(void)
 							 rec->dbid, rec->userid, (int64) rec->queryid,
 							 rowsbuf, total_ms, rec->foreign_scans,
 							 quote_literal_cstr(timestamptz_to_str(rec->started_at)));
-			if (enriched)
-			{
-				if (rec->event[0])
-					appendStringInfo(&buf, ",%s::pg_catalog.jsonb", quote_literal_cstr(rec->event));
-				else
-					appendStringInfoString(&buf, ",NULL");
-			}
+			if (rec->event[0])
+				appendStringInfo(&buf, ",%s::pg_catalog.jsonb", quote_literal_cstr(rec->event));
+			else
+				appendStringInfoString(&buf, ",NULL");
 			appendStringInfoChar(&buf, ')');
 		}
 

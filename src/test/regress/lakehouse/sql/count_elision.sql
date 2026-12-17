@@ -8,7 +8,6 @@
 -- This test runs OFFLINE on purpose: the ledger lives in Postgres, so a
 -- staged-serve scan works against the dead endpoint below.
 CREATE EXTENSION IF NOT EXISTS lakehouse;
-ALTER EXTENSION lakehouse UPDATE; -- managed_count (v1.3)
 SELECT lakehouse.version();
 
 SET lakehouse.write_mode = 'staged';

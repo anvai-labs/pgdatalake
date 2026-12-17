@@ -1,6 +1,6 @@
 # Stock PostgreSQL 19 FDW
 
-This source-build preview targets Linux and an unmodified PostgreSQL 19 installation with PGXS and server headers. It registers the `lakehouse` extension (version `1.5-fdw`), the `lakehouse_fdw` wrapper and `lakehouse.version()`. It uses the same Iceberg reader as the fork. Use a separate PostgreSQL installation prefix for the managed distribution, which has its own `lakehouse.control` and extension upgrade graph.
+This source-build preview targets Linux and an unmodified PostgreSQL 19 installation with PGXS and server headers. It registers the `lakehouse` extension (version `0.1-fdw`), the `lakehouse_fdw` wrapper and `lakehouse.version()`. It uses the same Iceberg reader as the fork. Use a separate PostgreSQL installation prefix for the managed distribution, which has its own `lakehouse.control` and extension upgrade graph.
 
 From this directory, with GNU Make 4.3+, a C compiler, Python 3, rustup and cbindgen on PATH:
 
@@ -25,21 +25,21 @@ SELECT id FROM events_at_snapshot ORDER BY id;
 
 Direct appends are opt-in per foreign table (`OPTIONS (writable 'true')`) and append-only: `INSERT` and `COPY FROM` stage their rows for the transaction and commit one Iceberg append snapshot per table at PostgreSQL's pre-commit, through the same writer the managed distribution uses. `UPDATE`, `DELETE`, `TRUNCATE` and `MERGE` stay refused, as does every write to a table without the option. The commit unit is the transaction, so `ROLLBACK` and `ROLLBACK TO SAVEPOINT` leave no snapshot; every transaction pays its own object-store round trips and produces its own files ([module 05b](../../../../../specs/lakehouse/modules/05b-fdw-direct-writes.md)). The `fdw-direct-write-check.py --stock` fixture qualifies the band on this package; the [writer options](../../../../../specs/lakehouse/modules/05d-parquet-emission.md) include `lakehouse.target_file_size`; `lakehouse.commit_retries` (default 3) bounds the attempts an append commit makes after a requirement conflict, and `lakehouse.direct_stage_max_size` (default 256 MB) the memory a direct append stages before streaming rows into the writer, as on the managed distribution.
 
-Version 1.5-fdw adds [explicit distinct maintenance](../../../../../specs/lakehouse/08-maintenance.md#41-refresh-clustered-integer-keys)
-for UUID-bound, snapshot-pinned foreign tables. Grant EXECUTE to the
-owner explicitly. The ordinary ANALYZE path is unchanged.
-
-Version 1.4-fdw adds the privileged, read-only `lakehouse.cache_delivery_stats(boolean)` counters for backend or server range delivery.
-
-Version 1.3-fdw adds [pinned file repair](../../../../../specs/lakehouse/08-maintenance.md#21-pinned-replacement) for writable foreign tables. Grant EXECUTE explicitly to the owner. Use a standalone SELECT with an explicit snapshot. The default is a dry run.
-
-Version 1.2-fdw adds [owner file inventory and health](../../../../../specs/lakehouse/modules/08-file-inventory.md). The administrator grants EXECUTE explicitly. Each call checks ownership and uses the caller's mapping.
+The package also ships [explicit distinct maintenance](../../../../../specs/lakehouse/08-maintenance.md#41-refresh-clustered-integer-keys)
+for UUID-bound, snapshot-pinned foreign tables, the privileged, read-only
+`lakehouse.cache_delivery_stats(boolean)` counters for backend or server
+range delivery, [pinned file repair](../../../../../specs/lakehouse/08-maintenance.md#21-pinned-replacement)
+for writable foreign tables (a standalone SELECT with an explicit snapshot;
+the default is a dry run) and [owner file inventory and health](../../../../../specs/lakehouse/modules/08-file-inventory.md)
+(each call checks ownership and uses the caller's mapping). The
+administrator grants EXECUTE on each explicitly; the ordinary ANALYZE path
+is unchanged.
 
 Omit `snapshot_id` to resolve the current table state at execution. A stock read uses foreign table options. Native `FOR ... AS OF` grammar belongs to the fork.
 
 PostgreSQL can choose a serial or parallel foreign scan. For a parallel scan, the leader shares its [pinned task list](../../../../../specs/lakehouse/modules/02-iceberg-reader.md#fdw-scan-ownership) with the workers. Workers use that plan even if the catalog ref moves. A plan with no snapshot returns zero rows.
 
-Existing stock installations through 1.4-fdw can run `ALTER EXTENSION lakehouse UPDATE` after installing the package. Cross-flavor in-place upgrades remain unsupported. The first live fixture covers a Lakekeeper REST catalog, S3-compatible storage, v2 position deletes and a schema-only dump/restore. See the [release gates](../../../../../specs/lakehouse/modules/08a-core-release-gates.md) for the remaining qualification work.
+The pre-release versions 1.0-fdw through 1.5-fdw collapsed into 0.1-fdw (2026-12-17): an installation at 1.5-fdw runs `ALTER EXTENSION lakehouse UPDATE` after installing the package; an earlier one updates to 1.5-fdw with its own package first, or drops and re-creates the extension. Cross-flavor in-place upgrades remain unsupported. The first live fixture covers a Lakekeeper REST catalog, S3-compatible storage, v2 position deletes and a schema-only dump/restore. See the [release gates](../../../../../specs/lakehouse/modules/08a-core-release-gates.md) for the remaining qualification work.
 
 For an ordinary serial scan PostgreSQL supplies the role whose privileges apply to the foreign table. An owner-rights view uses the owner mapping, while a security-invoker view uses the caller mapping. The FDW resolves the mapping at execution, including when a generic prepared plan is reused.
 

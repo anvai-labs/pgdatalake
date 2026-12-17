@@ -4,8 +4,10 @@ Captures per-statement lakehouse telemetry into the INTERNAL
 lakehouse.query_stats table (admin-owned, PUBLIC revoked) with
 inserts under the owner's privileges for unprivileged callers. Tests
 draining into the tenant's managed Iceberg archive and publishing it.
-Operator sharing fails closed without explicit audited consent and works
-after grant_operator_telemetry.
+Operator sharing fails closed without explicit audited consent. With a
+plain archive (no reader event columns) it moves what such an archive can
+hold and stamps the consent; with the reader event columns the archive is
+tenant-private.
 """
 
 import importlib
@@ -31,11 +33,14 @@ def main():
     trino(f"CREATE TABLE {table} (id bigint, amt double) WITH (format_version = 2)")
     trino(f"INSERT INTO {table} VALUES (1, 10.0), (2, 20.0), (3, 30.0)")
     archive = f"iceberg.{ns}.query_stats_archive"
+    plain = f"iceberg.{ns}.plain_stats_archive"
     # NOTE: naive timestamp — the managed writer emits Iceberg timestamp
     # (UTC-normalized) without the tz-adjusted variant; values are UTC.
     trino(f'CREATE TABLE {archive} (captured_at timestamp(6), '
           'dbid bigint, userid bigint, queryid bigint, "rows" bigint, '
-          'total_ms double, foreign_scans integer) '
+          'total_ms double, foreign_scans integer, reader_event varchar, hash_joins integer, '
+          'executor_active_ms double, origin_gets bigint, origin_bytes bigint, '
+          'row_groups_examined bigint, row_groups_pruned bigint) '
           'WITH (format_version = 2)')
     try:
         sql("postgres", f"CREATE DATABASE {name} TEMPLATE template0 "
@@ -43,9 +48,7 @@ def main():
         try:
             sql("postgres", f"ALTER DATABASE {name} SET lakehouse.telemetry = on")
             sql(name, f"""
-                -- Pinned 1.6 baseline: the walk below UPDATEs upward from it
-                CREATE EXTENSION lakehouse VERSION '1.6';
-                ALTER EXTENSION lakehouse UPDATE TO '1.22';
+                CREATE EXTENSION lakehouse;
                 CREATE FOREIGN DATA WRAPPER lh HANDLER lakehouse.lakehouse_fdw_handler;
                 CREATE SERVER s FOREIGN DATA WRAPPER lh OPTIONS
                     (endpoint '{CATALOG}', warehouse 'smoke', s3_endpoint '{S3}');
@@ -142,6 +145,63 @@ def main():
                       "SELECT lakehouse.grant_operator_telemetry('op')",
                 error="42501")
 
+            # PLAIN ARCHIVE (no reader event columns), the archive shape
+            # from before the reader event existed. Every statement
+            # captured now carries a reader event, so with a plain archive
+            # the flush keeps those rows locally and says so, and a share
+            # under consent moves nothing and stamps nothing. One row
+            # without a reader event (as statements were captured before)
+            # is what a plain archive can hold: the share moves it in two
+            # phases and stamps the ledger.
+            trino(f'CREATE TABLE {plain} (captured_at timestamp(6), dbid bigint, '
+                  'userid bigint, queryid bigint, "rows" bigint, total_ms double, '
+                  'foreign_scans integer) WITH (format_version = 2)')
+            sql(name, f"""
+                CREATE TABLE lakehouse.query_stats_archive (
+                    captured_at   timestamp,
+                    dbid          bigint,
+                    userid        bigint,
+                    queryid       bigint,
+                    rows          bigint,
+                    total_ms      double precision,
+                    foreign_scans integer
+                ) USING lakehouse WITH (write_mode='staged');
+                SELECT lakehouse.attach_table('lakehouse.query_stats_archive',
+                                              '{ns}.plain_stats_archive', 's');
+            """)
+
+            def share():
+                return sql(name, "SELECT shared || '|' || coalesce(snapshot_id::text, '') "
+                                 "|| '|' || state FROM lakehouse.share_query_stats_with_operator()").strip()
+
+            def rich_rows():
+                return int(sql(name, "SELECT count(*) FROM lakehouse.query_stats WHERE reader_event IS NOT NULL"))
+
+            rich = rich_rows()
+            assert rich >= 4, rich
+            assert sql(name, "SELECT archived || '|' || coalesce(snapshot_id::text, '') || '|' || state "
+                             "FROM lakehouse.flush_query_stats()").strip() == "0||archive needs v1 reader columns"
+            assert rich_rows() == rich, "a plain archive must keep rows that carry a reader event"
+            sql(name, "SELECT lakehouse.grant_operator_telemetry('operator-endpoint')")
+            assert share() == "0||archive needs v1 reader columns"
+            assert sql(name, "SELECT shared_at IS NOT NULL FROM lakehouse.telemetry_consent").strip() == "f"
+            sql(name, "INSERT INTO lakehouse.query_stats (captured_at, dbid, userid, queryid, "
+                      "rows, total_ms, foreign_scans) VALUES (now(), 0, 10, 1, 1, 0.5, 0)")
+            r = share()
+            shared, sh_snap, sh_state = r.split("|")
+            assert (sh_state, sh_snap, shared) == ("staged", "", "1"), r   # call N stages
+            assert sql(name, "SELECT shared_at IS NOT NULL FROM lakehouse.telemetry_consent").strip() == "t"
+            r = share()
+            shared, sh_snap, sh_state = r.split("|")
+            assert (sh_state, shared) == ("published", "1") and sh_snap != "", r   # call N+1 publishes
+            assert int(trino(f"SELECT count(*) FROM {plain} WHERE dbid = 0 AND queryid = 1").strip().strip('"')) == 1
+            assert share() == "0||archive needs v1 reader columns", "nothing movable is left, rich rows stay"
+            assert rich_rows() == rich, "a plain archive must keep rows that carry a reader event"
+            sql(name, "SELECT lakehouse.revoke_operator_telemetry()")
+            sql(name, "SELECT lakehouse.share_query_stats_with_operator()", error="55000")
+            sql(name, "DROP TABLE lakehouse.query_stats_archive")
+            trino(f"DROP TABLE {plain}")
+
             # ARCHIVE: bootstrap the managed Iceberg archive, flush, and
             # verify the heap table drained and the snapshot published
             sql(name, f"""
@@ -155,7 +215,14 @@ def main():
                     queryid       bigint,
                     rows          bigint,
                     total_ms      double precision,
-                    foreign_scans integer
+                    foreign_scans integer,
+                    reader_event  text,
+                    hash_joins    integer,
+                    executor_active_ms double precision,
+                    origin_gets   bigint,
+                    origin_bytes  bigint,
+                    row_groups_examined bigint,
+                    row_groups_pruned bigint
                 ) USING lakehouse WITH (write_mode='staged');
                 SELECT lakehouse.attach_table('lakehouse.query_stats_archive',
                                               '{ns}.query_stats_archive', 's');
@@ -174,50 +241,29 @@ def main():
             r = sql(name, "SELECT count(*) FROM lakehouse.query_stats").strip()
             assert int(r) == 0, f"heap table did not drain: {r}"
 
-            # CONSENT: explicit grant unlocks the operator share, and the
-            # ledger records who/when; revoke closes it again
+            # CONSENT: an explicit grant is recorded (who/when) and revoke
+            # closes it again. The archive holds the reader event columns,
+            # and that archive stays tenant-private even under the grant:
+            # the share refuses and stamps nothing.
             sql(name, "SELECT lakehouse.grant_operator_telemetry("
                       "'operator-endpoint')")
             r = sql(name, "SELECT granted, endpoint IS NOT NULL, "
                           "granted_by = session_user "
                           "FROM lakehouse.telemetry_consent").strip()
             assert r == "t|t|t", r  # granted_by records the INVOKING admin
-            # a share with nothing pending reports no change and stamps
-            # nothing
-            r = sql(name, "SELECT shared, snapshot_id, state FROM "
-                          "lakehouse.share_query_stats_with_operator()").strip()
-            shared, sh_snap, sh_state = [x.strip() for x in r.split("|")]
-            assert sh_state == "no change", r
+            sql(name, "SELECT lakehouse.share_query_stats_with_operator()",
+                error="55000")
             r = sql(name, "SELECT shared_at IS NOT NULL FROM "
                           "lakehouse.telemetry_consent").strip()
             assert r == "f", r
-
-            # a share WITH data: capture one more statement, share
-            # (two-phase: stages on this call), then the second share
-            # publishes + stamps the ledger
-            sql(name, "SELECT count(*) FROM events")
-            r = sql(name, "SELECT shared, snapshot_id, state FROM "
-                          "lakehouse.share_query_stats_with_operator()").strip()
-            shared, sh_snap, sh_state = [x.strip() for x in r.split("|")]
-            assert sh_state == "staged" and int(shared) >= 1, r
-            r = sql(name, "SELECT shared, snapshot_id, state FROM "
-                          "lakehouse.share_query_stats_with_operator()").strip()
-            shared, sh_snap, sh_state = [x.strip() for x in r.split("|")]
-            assert sh_state == "published" and sh_snap != "", r
-            r = sql(name, "SELECT shared_at IS NOT NULL FROM "
-                          "lakehouse.telemetry_consent").strip()
-            assert r == "t", r
             sql(name, "SELECT lakehouse.revoke_operator_telemetry()")
             r = sql(name, "SELECT granted FROM lakehouse.telemetry_consent").strip()
             assert r == "f", r
             sql(name, "SELECT lakehouse.share_query_stats_with_operator()",
                 error="55000")
 
-            # Upgrade in place with old rows, then capture an actual read.
+            # Capture an actual read.
             sql(name, "SELECT id FROM events ORDER BY id")
-            sql(name, "ALTER EXTENSION lakehouse UPDATE TO '1.28'")
-            assert int(sql(name, """SELECT count(*) FROM lakehouse.query_stats
-                WHERE reader_event IS NULL AND executor_active_ms IS NULL AND origin_gets IS NULL""")) >= 1
             sql(name, f"SET ROLE {reader}; SELECT amt FROM events ORDER BY id")
             assert sql(name, """SELECT reader_event->>'v' = '1'
                 AND hash_joins = 0 AND row_groups_pruned <= row_groups_examined
@@ -230,34 +276,20 @@ def main():
                 ORDER BY captured_at DESC LIMIT 1""").strip() == 't'
             sql(name, f"SET ROLE {reader}; SELECT reader_event FROM lakehouse.query_stats",
                 error="42501")
-            # Drain and publish pre-upgrade rows into the existing archive.
-            for _ in range(2):
-                sql(name, "SELECT * FROM lakehouse.flush_query_stats()")
-            assert sql(name, "SELECT state FROM lakehouse.flush_query_stats()").strip() == "archive needs v1 reader columns"
             rich_count = int(sql(name, "SELECT count(*) FROM lakehouse.query_stats WHERE reader_event IS NOT NULL"))
             assert rich_count > 0
-            trino(f'CREATE TABLE iceberg.{ns}.reader_archive (captured_at timestamp(6), '
-                  'dbid bigint, userid bigint, queryid bigint, "rows" bigint, '
-                  'total_ms double, foreign_scans integer, reader_event varchar, hash_joins integer, '
-                  'executor_active_ms double, origin_gets bigint, origin_bytes bigint, '
-                  'row_groups_examined bigint, row_groups_pruned bigint) WITH (format_version = 2)')
-            sql(name, f"""
-                ALTER TABLE lakehouse.query_stats_archive RENAME TO old_stats_archive;
-                CREATE TABLE lakehouse.query_stats_archive (
-                    captured_at timestamp, dbid bigint, userid bigint, queryid bigint, rows bigint,
-                    total_ms double precision, foreign_scans integer, reader_event text, hash_joins integer,
-                    executor_active_ms double precision, origin_gets bigint, origin_bytes bigint,
-                    row_groups_examined bigint, row_groups_pruned bigint
-                ) USING lakehouse WITH (write_mode='staged');
-                SELECT lakehouse.attach_table('lakehouse.query_stats_archive', '{ns}.reader_archive', 's');
-            """)
+            archived_before = int(trino(f"SELECT count(*) FROM {archive} "
+                                        "WHERE reader_event IS NOT NULL").strip().strip('"'))
             sql(name, "SELECT lakehouse.grant_operator_telemetry('operator-endpoint')")
             sql(name, "SELECT lakehouse.share_query_stats_with_operator()", error="55000")
-            assert int(sql(name, "SELECT archived FROM lakehouse.flush_query_stats()")) == rich_count
+            assert int(sql(name, "SELECT archived FROM lakehouse.flush_query_stats()")) >= rich_count
             assert sql(name, "SELECT state FROM lakehouse.flush_query_stats()").strip() == 'published'
-            assert int(trino(f"""SELECT count(*) FROM iceberg.{ns}.reader_archive
+            # nothing pending: the flush moves nothing and reports no change
+            assert sql(name, "SELECT archived || '|' || coalesce(snapshot_id::text, '') || '|' || state "
+                             "FROM lakehouse.flush_query_stats()").strip() == "0||no change"
+            assert int(trino(f"""SELECT count(*) FROM {archive}
                 WHERE json_extract_scalar(reader_event, '$.v') = '1' AND executor_active_ms > 0
-                AND origin_gets IS NOT NULL AND hash_joins IS NOT NULL""").strip().strip('"')) == rich_count
+                AND origin_gets IS NOT NULL AND hash_joins IS NOT NULL""").strip().strip('"')) >= archived_before + rich_count
 
             print(json.dumps({"case": "telemetry-stats",
                               "archived": int(archived),
@@ -265,8 +297,8 @@ def main():
         finally:
             sql("postgres", f"DROP DATABASE {name} WITH (FORCE)")
     finally:
-        trino(f"DROP TABLE IF EXISTS iceberg.{ns}.reader_archive; DROP TABLE IF EXISTS {archive}; DROP TABLE IF EXISTS {table}; "
-              f"DROP SCHEMA iceberg.{ns}")
+        trino(f"DROP TABLE IF EXISTS {plain}; DROP TABLE IF EXISTS {archive}; "
+              f"DROP TABLE IF EXISTS {table}; DROP SCHEMA iceberg.{ns}")
 
 
 if __name__ == "__main__":

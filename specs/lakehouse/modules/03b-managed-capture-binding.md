@@ -92,9 +92,9 @@ existing SQL function. It never writes to the capture ledger. After
 enrollment, all staged INSERT, rollback, claim and OID-lifecycle observations
 come from ordinary SQL and the existing ledger.
 
-```sh
-python3 src/test/lakehouse/fixtures/managed-capture-binding-check.py --expect-baseline-red
-```
+The red mode (`--expect-baseline-red`) was removed when the extension's
+versions collapsed to 0.1 (2026-12-17): no installable version lacks the
+capture provider any more. The result below is the record of its run.
 
 At parent `1e1150ddb7b4b4f398ac5650112a1b0682c11324`, the administrator
 commits the duplicate payload `[[20],[20]]` and later `[[30]]`. The rows
@@ -104,8 +104,7 @@ private ledger. The legacy attachment path accepts an unapproved replacement,
 and the test-side revocation still lets legacy capture commit `[[40]]`.
 The test observes zero foreground HTTP requests. It confirms the positive
 legacy and rollback controls, including a refreshed legacy attachment at the
-old relation name, then checks the exact eight red markers. Its expected
-red mode can run before the new provider exists.
+old relation name, then checks the exact eight red markers.
 
 ## Candidate fixture adapter and acceptance
 

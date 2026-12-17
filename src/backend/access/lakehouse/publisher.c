@@ -34,40 +34,23 @@
 
 
 
-/*
- * Extension 1.3 has no binding column. Hold the ledger lock to the end
- * of the transaction so an upgrade cannot change the eligibility rule
- * between discovery/selection and the update.
- */
+/* The legacy segments: ledger rows no capture binding authorizes. */
 static const char *
 legacy_segment_filter(void)
 {
-	Relation	segments;
-	bool		has_binding;
-
-	segments = table_openrv(makeRangeVar("lakehouse", "lakehouse_delta_segments", -1),
-							AccessShareLock);
-	has_binding = get_attnum(RelationGetRelid(segments), "authority_id") != InvalidAttrNumber;
-	table_close(segments, NoLock);
-	return has_binding ? " AND authority_id IS NULL" : "";
+	return " AND authority_id IS NULL";
 }
 
 /*
  * "AND NOT EXISTS (a capture-binding state row for the same relation)":
  * a relation under bound capture has a row in
- * lakehouse.managed_capture_state (tableam.c: lookup_capture_binding); the
- * table arrived in 1.7, so before it there is nothing to exclude (spec 15
- * §4.3.2, #201). `alias` names the ledger rows in the caller's FROM clause.
+ * lakehouse.managed_capture_state (tableam.c: lookup_capture_binding)
+ * (spec 15 §4.3.2, #201). `alias` names the ledger rows in the caller's FROM
+ * clause.
  */
 static const char *
 bound_capture_exclusion(const char *alias)
 {
-	Oid			state;
-
-	state = RangeVarGetRelid(makeRangeVar("lakehouse", "managed_capture_state", -1),
-							 AccessShareLock, true);
-	if (!OidIsValid(state))
-		return "";
 	return psprintf(" AND NOT EXISTS (SELECT 1 FROM lakehouse.managed_capture_state s"
 					" WHERE s.relid OPERATOR(pg_catalog.=) %s.relid)", alias);
 }
@@ -388,14 +371,6 @@ sleep_cycle:
  * A carrier from another ledger is never ours: its ids are ignored here,
  * and each ledger emits its own snapshots.
  *
- * A database whose extension is still at <= 1.31 (the binary newer than its
- * installed SQL) has no ledger identity: its publish runs the path this
- * protocol replaced (no reconcile, no marker, no base check), and a LOG
- * line names the fix. The protection arrives with ALTER EXTENSION lakehouse
- * UPDATE; refusing to
- * publish would turn a binary upgrade into an outage for every database that
- * has not updated its extension yet.
- *
  * Returns the count of segments published (emitted or reconciled) and, when
  * anything was, the snapshot the last batch landed in. Same failures as
  * before, unchanged.
@@ -446,7 +421,7 @@ internal_exec(const char *table, const char *sql, bool read_only)
 	volatile int ret = -1;
 
 	GetUserIdAndSecContext(&save_userid, &save_sec_context);
-	SetUserIdAndSecContext(capture_table_owner(table, false),
+	SetUserIdAndSecContext(capture_table_owner(table),
 						   save_sec_context | SECURITY_LOCAL_USERID_CHANGE |
 						   SECURITY_RESTRICTED_OPERATION);
 	PG_TRY();
@@ -479,10 +454,6 @@ set_published_base(Oid relid, int64 snapshot)
 {
 	int			ret;
 
-	/* an installed SQL without the column keeps the ledger's own rule */
-	if (!AttributeNumberIsValid(get_attnum(get_managed_tables_relid(),
-										   "base_snapshot_id")))
-		return;
 	ret = internal_exec("managed_tables",
 						psprintf("UPDATE lakehouse.managed_tables"
 								 " SET base_snapshot_id = %lld WHERE relid = %u",
@@ -510,8 +481,8 @@ seg_csv(const int64 *ids, int n)
 /*
  * The ledger's identity (spec 15 §4.3.1 rule 2): a random 60-bit integer
  * minted once per database by the extension script into the configuration
- * sequence lakehouse.ledger_identity_seq (extension 1.32), read through its
- * accessor lakehouse.ledger_identity(). Segment ids are ledger-local (every
+ * sequence lakehouse.ledger_identity_seq, read through its accessor
+ * lakehouse.ledger_identity(). Segment ids are ledger-local (every
  * database's identity sequence starts at 1), so the marker a commit stamps
  * names its ledger, and reconciliation (rules 1 and 3) only ever considers
  * carriers of the same ledger. The identity must exist before the first
@@ -522,56 +493,14 @@ seg_csv(const int64 *ids, int n)
  * cluster's system identifier would not do: pg_upgrade mints a new one,
  * which would turn every pre-upgrade carrier foreign and re-open the
  * duplicate-row window for a publish left unresolved across the upgrade.
- *
- * A database whose extension is still at <= 1.31 (the binary newer than its
- * installed SQL) has no identity: *marked is false and NULL is returned,
- * a LOG line names the fix, and the publish runs the path this protocol
- * replaced.
  */
 static char *
-ledger_identity(bool *marked)
+ledger_identity(void)
 {
 	int			ret;
 	bool		isnull;
-	bool		available;
 	Datum		id;
-	char	   *version;
 
-	/* same probe as the managed read admission below 1.19 */
-	ret = SPI_execute("SELECT to_regprocedure('lakehouse.ledger_identity()')"
-					  " IS NOT NULL", true, 1);
-	if (ret != SPI_OK_SELECT || SPI_processed != 1)
-		ereport(ERROR,
-				(errcode(ERRCODE_IO_ERROR),
-				 errmsg("lakehouse: publisher could not probe for the ledger"
-						" identity")));
-	available = DatumGetBool(SPI_getbinval(SPI_tuptable->vals[0],
-										   SPI_tuptable->tupdesc, 1, &isnull));
-	if (!available)
-	{
-		version = "unknown";
-		ret = SPI_execute("SELECT extversion FROM pg_extension"
-						  " WHERE extname = 'lakehouse'", true, 1);
-		if (ret == SPI_OK_SELECT && SPI_processed == 1)
-			version = TextDatumGetCString(SPI_getbinval(
-														SPI_tuptable->vals[0], SPI_tuptable->tupdesc, 1, &isnull));
-
-		/*
-		 * the server log, not the client: an installation-level condition
-		 * every publish of this database repeats until the extension is
-		 * updated -- a warning per statement would fall on every application
-		 * instead of the operator
-		 */
-		ereport(LOG,
-				(errmsg("lakehouse: publishing without the operation marker:"
-						" the lakehouse extension is at version %s", version),
-				 errdetail("Spec 15 §4.3.1 (reconcile before emitting; every"
-						   " attempt checks its own base) needs the ledger identity"
-						   " that extension 1.32 adds."),
-				 errhint("Run ALTER EXTENSION lakehouse UPDATE.")));
-		*marked = false;
-		return NULL;
-	}
 	ret = SPI_execute("SELECT lakehouse.ledger_identity()::text", false, 0);
 	if (ret != SPI_OK_SELECT || SPI_processed != 1)
 		ereport(ERROR,
@@ -583,7 +512,6 @@ ledger_identity(bool *marked)
 		ereport(ERROR,
 				(errcode(ERRCODE_IO_ERROR),
 				 errmsg("lakehouse: the ledger identity is NULL")));
-	*marked = true;
 	return TextDatumGetCString(id);
 }
 
@@ -697,7 +625,6 @@ restart:
 			bool	   *reconciled;
 			int		   *remaining;
 			char	   *ledger_id;
-			bool		marked;
 			bool		do_restart = false;
 			bool		emitted = false;
 			int64		base = 0;
@@ -775,10 +702,8 @@ restart:
 							 errmsg("lakehouse: publisher could not check the target"
 									" table for certified publications: %s", errbuf)));
 			}
-			ledger_id = ledger_identity(&marked);
-			if (marked && !pg_datalake_write_set_ledger(entry->ws, ledger_id,
-														errbuf,
-														sizeof(errbuf)))
+			ledger_id = ledger_identity();
+			if (!pg_datalake_write_set_ledger(entry->ws, ledger_id, errbuf, sizeof(errbuf)))
 				ereport(ERROR,
 						(errcode(ERRCODE_IO_ERROR),
 						 errmsg("lakehouse: publisher could not name its ledger"
@@ -815,13 +740,8 @@ restart:
 
 				char	   *csv = seg_csv(claimed, n_claimed);
 
-				if (marked)
-					found_json = pg_datalake_write_find_published(entry->ws, csv,
-																  errbuf,
-																  sizeof(errbuf));
-				else
-					found_json = pstrdup("[]"); /* no identity: nothing
-												 * reconciles */
+				found_json = pg_datalake_write_find_published(entry->ws, csv, errbuf,
+															  sizeof(errbuf));
 				if (found_json == NULL)
 					ereport(ERROR,
 							(errcode(ERRCODE_IO_ERROR),
@@ -880,10 +800,7 @@ restart:
 										   (unsigned) relid, csv),
 								  true, 0);
 				pfree(csv);
-				if (marked)
-					pg_datalake_write_commit_result_free(found_json);
-				else
-					pfree(found_json);
+				pg_datalake_write_commit_result_free(found_json);
 				if (ret != SPI_OK_SELECT)
 					ereport(ERROR,
 							(errcode(ERRCODE_IO_ERROR),
@@ -945,8 +862,7 @@ restart:
 					found_snap[n_found] = snap;
 					n_found++;
 				}
-				if (marked)
-					pg_datalake_write_set_foreign_segments(entry->ws, foreign.data);
+				pg_datalake_write_set_foreign_segments(entry->ws, foreign.data);
 				pfree(foreign.data);
 				/* one flip per carrying snapshot, grouped; each segment once */
 				for (int g = 0; g < n_found; g++)
@@ -1055,66 +971,63 @@ restart:
 						chunk_ids[k] = claimed[remaining[start + k]];
 					chunk = seg_csv(chunk_ids, n_chunk);
 
-					if (marked)
+					/*
+					 * the content-derived input digest, computed where the
+					 * rows are
+					 */
+					ret = SPI_execute(psprintf("SELECT encode(sha256(string_agg(t,"
+											   " ''::bytea ORDER BY seg_id)), 'hex'), count(*),"
+											   " string_agg(encode(substr(sha256(t), 1, 8), 'hex'),"
+											   " ',' ORDER BY seg_id)"
+											   " FROM (SELECT seg_id, int8send(seg_id)"
+											   " || int8send(octet_length(payload)::bigint)"
+											   " || sha256(payload) AS t"
+											   " FROM lakehouse.lakehouse_delta_segments"
+											   " WHERE relid = %u AND seg_id = ANY(ARRAY[%s])) s",
+											   (unsigned) relid, chunk),
+									  true, 0);
+					if (ret != SPI_OK_SELECT || SPI_processed != 1)
+						ereport(ERROR,
+								(errcode(ERRCODE_IO_ERROR),
+								 errmsg("lakehouse: publisher could not digest the batch")));
 					{
+						bool		digest_isnull;
+						bool		count_isnull;
+						bool		segments_isnull;
+						Datum		d = SPI_getbinval(SPI_tuptable->vals[0],
+													  SPI_tuptable->tupdesc, 1,
+													  &digest_isnull);
+						int64		n = DatumGetInt64(SPI_getbinval(SPI_tuptable->vals[0],
+																	SPI_tuptable->tupdesc, 2,
+																	&count_isnull));
+
 						/*
-						 * the content-derived input digest, computed where
-						 * the rows are
+						 * each column's own null flag: a NULL digest must
+						 * never reach TextDatumGetCString
 						 */
-						ret = SPI_execute(psprintf("SELECT encode(sha256(string_agg(t,"
-												   " ''::bytea ORDER BY seg_id)), 'hex'), count(*),"
-												   " string_agg(encode(substr(sha256(t), 1, 8), 'hex'),"
-												   " ',' ORDER BY seg_id)"
-												   " FROM (SELECT seg_id, int8send(seg_id)"
-												   " || int8send(octet_length(payload)::bigint)"
-												   " || sha256(payload) AS t"
-												   " FROM lakehouse.lakehouse_delta_segments"
-												   " WHERE relid = %u AND seg_id = ANY(ARRAY[%s])) s",
-												   (unsigned) relid, chunk),
-										  true, 0);
-						if (ret != SPI_OK_SELECT || SPI_processed != 1)
+						Datum		per = SPI_getbinval(SPI_tuptable->vals[0],
+														SPI_tuptable->tupdesc, 3,
+														&segments_isnull);
+
+						if (digest_isnull || count_isnull || segments_isnull ||
+							n != n_chunk)
 							ereport(ERROR,
 									(errcode(ERRCODE_IO_ERROR),
-									 errmsg("lakehouse: publisher could not digest the batch")));
-						{
-							bool		digest_isnull;
-							bool		count_isnull;
-							bool		segments_isnull;
-							Datum		d = SPI_getbinval(SPI_tuptable->vals[0],
-														  SPI_tuptable->tupdesc, 1,
-														  &digest_isnull);
-							int64		n = DatumGetInt64(SPI_getbinval(SPI_tuptable->vals[0],
-																		SPI_tuptable->tupdesc, 2,
-																		&count_isnull));
-
-							/*
-							 * each column's own null flag: a NULL digest must
-							 * never reach TextDatumGetCString
-							 */
-							Datum		per = SPI_getbinval(SPI_tuptable->vals[0],
-															SPI_tuptable->tupdesc, 3,
-															&segments_isnull);
-
-							if (digest_isnull || count_isnull || segments_isnull ||
-								n != n_chunk)
-								ereport(ERROR,
-										(errcode(ERRCODE_IO_ERROR),
-										 errmsg("lakehouse: publisher batch digest covered"
-												" %lld segments but selected %d",
-												(long long) n, n_chunk)));
-							digest = TextDatumGetCString(d);
-							segment_digests = TextDatumGetCString(per);
-						}
-						if (!pg_datalake_write_set_marker(entry->ws, digest, chunk,
-														  segment_digests,
-														  errbuf, sizeof(errbuf)))
-							ereport(ERROR,
-									(errcode(ERRCODE_IO_ERROR),
-									 errmsg("lakehouse: publisher could not arm the"
-											" operation marker: %s", errbuf)));
-						pfree(digest);
-						pfree(segment_digests);
+									 errmsg("lakehouse: publisher batch digest covered"
+											" %lld segments but selected %d",
+											(long long) n, n_chunk)));
+						digest = TextDatumGetCString(d);
+						segment_digests = TextDatumGetCString(per);
 					}
+					if (!pg_datalake_write_set_marker(entry->ws, digest, chunk,
+													  segment_digests,
+													  errbuf, sizeof(errbuf)))
+						ereport(ERROR,
+								(errcode(ERRCODE_IO_ERROR),
+								 errmsg("lakehouse: publisher could not arm the"
+										" operation marker: %s", errbuf)));
+					pfree(digest);
+					pfree(segment_digests);
 
 					emit_members(entry, relid, chunk, chunk_ids, n_chunk);
 
@@ -1182,29 +1095,26 @@ restart:
 							pg_datalake_write_commit_result_free(loc);
 						}
 
-						if (marked)
-						{
-							/*
-							 * rule 4: verify the carrier on main's ancestry
-							 * before the flip
-							 */
-							verified = pg_datalake_write_verify_marker(entry->ws, errbuf,
-																	   sizeof(errbuf));
-							if (verified == 0)
-								ereport(ERROR,
-										(errcode(ERRCODE_IO_ERROR),
-										 errmsg("lakehouse: publication of %d segments could"
-												" not be verified: %s", n_chunk, errbuf)));
-							if (verified != snap_id)
-								ereport(ERROR,
-										(errcode(ERRCODE_IO_ERROR),
-										 errmsg("lakehouse: publication verified as snapshot"
-												" %lld but the commit reported %lld",
-												(long long) verified,
-												(long long) snap_id),
-										 errdetail("Refusing to flip the ledger to an"
-												   " unverified snapshot.")));
-						}
+						/*
+						 * rule 4: verify the carrier on main's ancestry
+						 * before the flip
+						 */
+						verified = pg_datalake_write_verify_marker(entry->ws, errbuf,
+																   sizeof(errbuf));
+						if (verified == 0)
+							ereport(ERROR,
+									(errcode(ERRCODE_IO_ERROR),
+									 errmsg("lakehouse: publication of %d segments could"
+											" not be verified: %s", n_chunk, errbuf)));
+						if (verified != snap_id)
+							ereport(ERROR,
+									(errcode(ERRCODE_IO_ERROR),
+									 errmsg("lakehouse: publication verified as snapshot"
+											" %lld but the commit reported %lld",
+											(long long) verified,
+											(long long) snap_id),
+									 errdetail("Refusing to flip the ledger to an"
+											   " unverified snapshot.")));
 						pg_datalake_write_clear_marker(entry->ws);
 
 						/*
@@ -1411,7 +1321,6 @@ pg_lakehouse_adopt_base(PG_FUNCTION_ARGS)
 	LakehouseWriteEntry *entry;
 	char		errbuf[1024];
 	char	   *ledger_id;
-	bool		marked = false;
 	bool		isnull;
 	int64		max_segment;
 	int64		head = 0;
@@ -1489,7 +1398,7 @@ pg_lakehouse_adopt_base(PG_FUNCTION_ARGS)
 						 errhint("lakehouse.publish_table moves the base itself.")));
 		}
 
-		ledger_id = ledger_identity(&marked);
+		ledger_id = ledger_identity();
 
 		/*
 		 * the ledger's own high-water mark: a carrier of this identity AHEAD
@@ -1497,26 +1406,23 @@ pg_lakehouse_adopt_base(PG_FUNCTION_ARGS)
 		 * rotation (the identity travels by dump, the segment ids do not)
 		 */
 		max_segment = 0;
-		if (marked)
-		{
-			ret = SPI_execute("SELECT lakehouse.ledger_max_segment()", true, 1);
-			if (ret != SPI_OK_SELECT || SPI_processed != 1)
-				ereport(ERROR,
-						(errcode(ERRCODE_IO_ERROR),
-						 errmsg("lakehouse: could not read the ledger's highest segment id")));
-			max_segment = DatumGetInt64(SPI_getbinval(SPI_tuptable->vals[0],
-													  SPI_tuptable->tupdesc, 1,
-													  &isnull));
-			if (isnull)
-				max_segment = 0;
-		}
+		ret = SPI_execute("SELECT lakehouse.ledger_max_segment()", true, 1);
+		if (ret != SPI_OK_SELECT || SPI_processed != 1)
+			ereport(ERROR,
+					(errcode(ERRCODE_IO_ERROR),
+					 errmsg("lakehouse: could not read the ledger's highest segment id")));
+		max_segment = DatumGetInt64(SPI_getbinval(SPI_tuptable->vals[0],
+												  SPI_tuptable->tupdesc, 1,
+												  &isnull));
+		if (isnull)
+			max_segment = 0;
 		errbuf[0] = '\0';
 		status = pg_datalake_write_adoptable_head(entry->opts.endpoint,
 												  entry->opts.warehouse ? entry->opts.warehouse : "",
 												  entry->opts.token ? entry->opts.token : "",
 												  entry->opts.namespace,
 												  entry->opts.table,
-												  marked ? ledger_id : "",
+												  ledger_id,
 												  max_segment,
 												  &head, errbuf, sizeof(errbuf));
 		switch (status)

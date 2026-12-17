@@ -117,15 +117,10 @@ def install_session_mappings(db, role, lookup):
             "OPTIONS (SET purpose 'invalid')", error="22023")
 
 
-def install(db, role, lookup, *, baseline):
+def install(db, role, lookup):
     restart.install_native_lookup_role(db, lookup)
     prepare.install(db, role)
-    sql(db, f"SELECT {DISPATCH}(NULL::uuid, 1)", error="42883")
-    print("expected red: extension 1.14 cannot dispatch a native send", flush=True)
-    if baseline:
-        return
     sql(db, f"""
-        ALTER EXTENSION lakehouse UPDATE TO '1.16';
         ALTER ROLE {role} SET synchronous_commit TO off;
         GRANT EXECUTE ON FUNCTION {restart.NATIVE_LOOKUP}(uuid,bigint) TO {lookup};
         GRANT EXECUTE ON FUNCTION lakehouse.load_native_send_scope(uuid,bigint),
@@ -405,9 +400,7 @@ def exercise(db, directory, role, lookup, *, lose_authorization, temporary):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--restart-fixture", required=True, type=Path)
-    parser.add_argument("--baseline", action="store_true")
     parser.add_argument("--temporary-only", action="store_true")
-    parser.add_argument("--credential-baseline", action="store_true")
     args = parser.parse_args()
     if not __debug__:
         raise RuntimeError("fixture requires assertions")
@@ -415,7 +408,7 @@ def main():
     admin = os.getenv("PGDATABASE", "postgres")
     assert Path(sql(admin, "SHOW data_directory")).resolve() == directory
     assert sql(admin, "SHOW fsync") == "on" and sql(admin, "SHOW listen_addresses") == ""
-    cases = [(False, True)] if args.temporary_only or args.credential_baseline else [
+    cases = [(False, True)] if args.temporary_only else [
         (True, False), (False, False), (False, True)
     ]
     for lose_authorization, temporary in cases:
@@ -423,15 +416,9 @@ def main():
         role, lookup = f"{db}_send", f"{db}_lookup"
         sql(admin, f"CREATE DATABASE {db}")
         try:
-            sql(db, "CREATE EXTENSION lakehouse VERSION '1.6'; CREATE EXTENSION pg_walinspect;")
-            install(db, role, lookup, baseline=args.baseline)
-            if args.baseline:
-                break
-            if args.credential_baseline:
-                install_session_mappings(db, role, lookup)
-                return
+            sql(db, "CREATE EXTENSION lakehouse; CREATE EXTENSION pg_walinspect;")
+            install(db, role, lookup)
             if temporary:
-                sql(db, "ALTER EXTENSION lakehouse UPDATE TO '1.17'")
                 install_session_mappings(db, role, lookup)
             restart.trino(f"CREATE SCHEMA iceberg.{db}")
             try:

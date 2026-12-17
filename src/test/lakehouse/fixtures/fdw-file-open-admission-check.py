@@ -17,7 +17,11 @@ from embedded_reader_fixture import VECTOR_PATH, materialize
 recorder = import_module("scoped-read-check").recorder
 root = "s3://warehouse/ns/events"
 catalog_route = "/v1/site/namespaces/ns/tables/events"
-fdw_sql = (Path(__file__).resolve().parents[3] / "backend/access/lakehouse/stock/lakehouse--1.0-fdw.sql").read_text()
+# the stock install script, run by hand in a schema of its own (without its
+# psql guard, which stops a script run outside CREATE EXTENSION)
+fdw_sql = "".join(line for line in (Path(__file__).resolve().parents[3]
+                                    / "backend/access/lakehouse/stock/lakehouse--0.1-fdw.sql")
+                  .read_text().splitlines(keepends=True) if not line.startswith("\\echo "))
 
 
 @contextmanager

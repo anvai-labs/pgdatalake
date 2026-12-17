@@ -90,11 +90,11 @@
 #include "managed_credentials.h"
 
 /*
- * The 1.7 tables are optional. When present, only the extension-owned,
- * permanent heap tables can supply capture policy or receive elevated writes.
+ * Only the extension-owned, permanent heap tables can supply capture policy
+ * or receive elevated writes.
  */
 Oid
-capture_table_owner(const char *name, bool missing_ok)
+capture_table_owner(const char *name)
 {
 	Oid			namespace_id = get_namespace_oid("lakehouse", false);
 	Oid			table_id = get_relname_relid(name, namespace_id);
@@ -102,9 +102,6 @@ capture_table_owner(const char *name, bool missing_ok)
 	HeapTuple	tuple;
 	Form_pg_class form;
 	Oid			owner;
-
-	if (missing_ok && !OidIsValid(table_id))
-		return InvalidOid;
 
 	extension_id = get_extension_oid("lakehouse", false);
 	tuple = SearchSysCache1(RELOID, ObjectIdGetDatum(table_id));
@@ -129,13 +126,11 @@ capture_table_owner(const char *name, bool missing_ok)
 static bool
 lookup_capture_binding(Oid relid, pg_uuid_t *binding_id)
 {
-	Oid			owner = capture_table_owner("managed_capture_state", true);
+	Oid			owner = capture_table_owner("managed_capture_state");
 	Oid			user;
 	int			sec_context;
 	bool		required = false;
 
-	if (!OidIsValid(owner))
-		return false;
 
 	GetUserIdAndSecContext(&user, &sec_context);
 
@@ -517,9 +512,7 @@ ExtractManagedIdentityAs(Oid relid, LakehouseOptions *opts, bool inventory,
 /*
  * The relation's published-base pointer, managed_tables.base_snapshot_id
  * (extension 1.38): the snapshot a staged read pins. *present is false
- * when the installed SQL has no such column (a binary newer than the
- * extension) or the relation has no attach row; the pointer is 0 when it
- * is NULL (a relation published before 1.38 and not since). Either way the
+ * when the relation has no attach row; the pointer is 0 when it is NULL (a relation published before 1.38 and not since). Either way the
  * caller falls back to the ledger's own record. A heap scan like
  * ExtractManagedIdentity: the attach table carries no privilege for the
  * table's owner.
@@ -538,11 +531,7 @@ lakehouse_managed_base_pointer(Oid relid, bool *present)
 	mt = table_open(get_managed_tables_relid(), AccessShareLock);
 	attnum = get_attnum(RelationGetRelid(mt), "base_snapshot_id");
 	if (!AttributeNumberIsValid(attnum))
-	{
-		/* an installed SQL without the column: the ledger's record decides */
-		table_close(mt, AccessShareLock);
-		return 0;
-	}
+		elog(ERROR, "lakehouse.managed_tables has no base_snapshot_id column");
 
 	/*
 	 * A private registered copy of the current snapshot, as
@@ -1753,7 +1742,7 @@ lakehouse_ddl_probe(Relation rel, const char *owner_table, const char *sql)
 	volatile bool found = false;
 
 	GetUserIdAndSecContext(&save_userid, &save_sec_context);
-	SetUserIdAndSecContext(capture_table_owner(owner_table, false),
+	SetUserIdAndSecContext(capture_table_owner(owner_table),
 						   save_sec_context | SECURITY_LOCAL_USERID_CHANGE |
 						   SECURITY_RESTRICTED_OPERATION);
 	PG_TRY();
@@ -1826,14 +1815,11 @@ lakehouse_ddl_layout_is_fixed(Relation rel)
  * "Experimental local DELETE at a v3 anchor")?  managed_ddl.c refuses, ahead
  * of the DDL, the column changes a capture-bound table could not recover
  * from while one is pending: they need a fresh enrollment, which the
- * tombstone's binding guard refuses.  The ledger exists from 1.34; where the
- * extension of this database is still older nothing can be pending.
+ * tombstone's binding guard refuses.
  */
 bool
 lakehouse_has_pending_v3_tombstone(Relation rel)
 {
-	if (!OidIsValid(capture_table_owner("managed_v3_tombstones", true)))
-		return false;
 	return lakehouse_ddl_probe(rel, "managed_v3_tombstones",
 							   "SELECT 1 FROM lakehouse.managed_v3_tombstones"
 							   " WHERE relid = %u LIMIT 1");
@@ -3641,7 +3627,7 @@ load_delta_segments_in_snapshot(LakehouseTableScanDesc scan, TupleDesc tupdesc)
 	save_userid = InvalidOid;
 	save_sec_context = 0;
 	GetUserIdAndSecContext(&save_userid, &save_sec_context);
-	SetUserIdAndSecContext(capture_table_owner("lakehouse_delta_segments", false),
+	SetUserIdAndSecContext(capture_table_owner("lakehouse_delta_segments"),
 						   save_sec_context | SECURITY_LOCAL_USERID_CHANGE |
 						   SECURITY_RESTRICTED_OPERATION);
 
@@ -3772,7 +3758,7 @@ install_staged_read(LakehouseTableScanDesc scan, TupleDesc tupdesc)
 		 * grantee without lakehouse-schema privileges still reads.
 		 */
 		GetUserIdAndSecContext(&save_userid, &save_sec_context);
-		SetUserIdAndSecContext(capture_table_owner("lakehouse_delta_segments", false),
+		SetUserIdAndSecContext(capture_table_owner("lakehouse_delta_segments"),
 							   save_sec_context | SECURITY_LOCAL_USERID_CHANGE |
 							   SECURITY_RESTRICTED_OPERATION);
 		SPI_connect();
@@ -3783,8 +3769,8 @@ install_staged_read(LakehouseTableScanDesc scan, TupleDesc tupdesc)
 			if (!present || base == 0)
 			{
 				/*
-				 * no pointer: an installed SQL without the column, or nothing
-				 * recorded yet -- the ledger's own record decides
+				 * no pointer: nothing recorded yet -- the ledger's own record
+				 * decides
 				 */
 				base = 0;
 				ret = SPI_execute(psprintf("SELECT max(published_snapshot_id)"
@@ -3974,7 +3960,7 @@ lakehouse_admit_managed_cut(LakehouseTableScanDesc scan)
 	Oid			relid = RelationGetRelid(scan->rs_base.rs_rd);
 	LakehouseWriteEntry *entry = lakehouse_find_write_entry(relid);
 	Oid			reader = lakehouse_effective_role(relid);
-	Oid			owner = capture_table_owner("managed_capture_state", true);
+	Oid			owner = capture_table_owner("managed_capture_state");
 	Oid			user;
 	int			sec_context;
 	MemoryContext scan_context = GetMemoryChunkContext(scan);
@@ -3998,39 +3984,23 @@ lakehouse_admit_managed_cut(LakehouseTableScanDesc scan)
 	{
 		Oid			argtypes[2] = {OIDOID, OIDOID};
 		Datum		args[2] = {ObjectIdGetDatum(relid), ObjectIdGetDatum(reader)};
-		bool		isnull;
 		int			ret;
 
 		SetUserIdAndSecContext(owner, sec_context | SECURITY_LOCAL_USERID_CHANGE |
 							   SECURITY_RESTRICTED_OPERATION);
 
-		/*
-		 * Extensions below 1.19 have no admission function yet: an unadmitted
-		 * scan keeps the historical 0A000 baseline instead of failing on the
-		 * missing function (the capture-binding fixture runs the 1.6/1.7
-		 * chain).
-		 */
-		ret = SPI_execute("SELECT to_regprocedure('lakehouse.admit_managed_read(regclass,regrole)')"
-						  " IS NOT NULL", true, 1);
-		if (ret != SPI_OK_SELECT || SPI_processed != 1 ||
-			!DatumGetBool(SPI_getbinval(SPI_tuptable->vals[0], SPI_tuptable->tupdesc, 1,
-										&isnull)))
-			admitted = false;
-		else
+		ret = SPI_execute_with_args("SELECT * FROM lakehouse.admit_managed_read($1, $2)",
+									2, argtypes, args, NULL, true, 1);
+		if (ret != SPI_OK_SELECT)
+			elog(ERROR, "could not read the managed read admission");
+		if (SPI_processed == 1)
 		{
-			ret = SPI_execute_with_args("SELECT * FROM lakehouse.admit_managed_read($1, $2)",
-										2, argtypes, args, NULL, true, 1);
-			if (ret != SPI_OK_SELECT)
-				elog(ERROR, "could not read the managed read admission");
-			if (SPI_processed == 1)
-			{
-				managed_read_admission_fill(&scan->admission,
-											SPI_tuptable->vals[0],
-											SPI_tuptable->tupdesc);
-				/* strings die with the SPI context; re-home them first */
-				managed_read_admission_copy_strings(&scan->admission, scan_context);
-				admitted = true;
-			}
+			managed_read_admission_fill(&scan->admission,
+										SPI_tuptable->vals[0],
+										SPI_tuptable->tupdesc);
+			/* strings die with the SPI context; re-home them first */
+			managed_read_admission_copy_strings(&scan->admission, scan_context);
+			admitted = true;
 		}
 	}
 	PG_FINALLY();
@@ -4063,14 +4033,12 @@ lakehouse_admit_managed_cut(LakehouseTableScanDesc scan)
 static void
 load_managed_v3_tombstone(LakehouseTableScanDesc scan)
 {
-	Oid			owner = capture_table_owner("managed_v3_tombstones", true);
+	Oid			owner = capture_table_owner("managed_v3_tombstones");
 	Oid			user;
 	int			sec_context;
 	Oid			argtype = OIDOID;
 	Datum		arg = ObjectIdGetDatum(RelationGetRelid(scan->rs_base.rs_rd));
 
-	if (!OidIsValid(owner))
-		return;
 	GetUserIdAndSecContext(&user, &sec_context);
 	SPI_connect();
 	PushActiveSnapshot(scan->rs_base.rs_snapshot);
@@ -4237,7 +4205,7 @@ install_managed_cut(LakehouseTableScanDesc scan, TupleDesc tupdesc)
 	 * the observation makes a single request.
 	 */
 	{
-		Oid			owner = capture_table_owner("managed_capture_state", true);
+		Oid			owner = capture_table_owner("managed_capture_state");
 		Oid			user;
 		int			sec_context;
 
@@ -4373,7 +4341,7 @@ install_managed_cut(LakehouseTableScanDesc scan, TupleDesc tupdesc)
 
 	/* ---- 2. fresh-proof frame ---- */
 	{
-		Oid			owner = capture_table_owner("managed_capture_state", true);
+		Oid			owner = capture_table_owner("managed_capture_state");
 		Oid			reader = lakehouse_effective_role(RelationGetRelid(scan->rs_base.rs_rd));
 		Oid			user;
 		int			sec_context;
@@ -4746,7 +4714,7 @@ install_managed_cut(LakehouseTableScanDesc scan, TupleDesc tupdesc)
 
 	/* ---- 3. statement frame: visible segments + retention ---- */
 	{
-		Oid			owner = capture_table_owner("managed_capture_state", true);
+		Oid			owner = capture_table_owner("managed_capture_state");
 		Oid			user;
 		int			sec_context;
 
@@ -4905,7 +4873,7 @@ install_managed_cut(LakehouseTableScanDesc scan, TupleDesc tupdesc)
 						(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
 						 errmsg("managed read overlay selection is unordered")));
 		{
-			Oid			owner = capture_table_owner("managed_capture_state", true);
+			Oid			owner = capture_table_owner("managed_capture_state");
 			Oid			user;
 			int			sec_context;
 
@@ -5370,16 +5338,13 @@ staged_payload_bytes(StringInfo payload)
  * Capture directly into a WAL-logged heap table so command visibility and
  * subtransactions use PostgreSQL's own MVCC. The capture owns no publisher
  * credentials. One pending locator per relation is the current contract.
- * The setting that routes a delete here exists whatever the extension's SQL
- * version (_PG_init), but the ledger exists from 1.34: where the extension of
- * this database is still older, the refusal names that version rather than
- * the anchor.
+ * The ledger is an extension table, so every install carries it.
  */
 static void
 capture_managed_v3_delete(Relation rel, LakehouseTableScanDesc scan, ItemPointer tid)
 {
 	Oid			relid = RelationGetRelid(rel);
-	Oid			owner = capture_table_owner("managed_v3_tombstones", true);
+	Oid			owner = capture_table_owner("managed_v3_tombstones");
 	Oid			user;
 	int			sec_context;
 	uint64		task;
@@ -5390,12 +5355,6 @@ capture_managed_v3_delete(Relation rel, LakehouseTableScanDesc scan, ItemPointer
 	Datum		args[lengthof(types)];
 	int			path_len;
 
-	if (!OidIsValid(owner))
-		ereport(ERROR,
-				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
-				 errmsg("managed v3 DELETE requires extension version 1.34 or later"),
-				 errdetail("The ledger lakehouse.managed_v3_tombstones does not exist in this database: its extension is still below the version that created it."),
-				 errhint("ALTER EXTENSION lakehouse UPDATE;")));
 	if (!scan->v3_local_delete_allowed || !scan->cut_installed ||
 		rel->trigdesc != NULL)
 		ereport(ERROR,
@@ -5512,8 +5471,8 @@ insert_bound_capture(LakehouseWriteEntry *entry, StringInfo payload)
 		Int32GetDatum((int32) entry->staged_rows),
 		UUIDPGetDatum(&entry->binding_id),
 	};
-	Oid			owner = capture_table_owner("lakehouse_delta_segments", false);
-	Oid			tombstone_owner = capture_table_owner("managed_v3_tombstones", true);
+	Oid			owner = capture_table_owner("lakehouse_delta_segments");
+	Oid			tombstone_owner = capture_table_owner("managed_v3_tombstones");
 	Oid			user;
 	int			sec_context;
 
@@ -5754,7 +5713,7 @@ lakehouse_internal_exec_count(const char *table, const char *sql, bool read_only
 	volatile int ret_v = -1;
 
 	GetUserIdAndSecContext(&save_userid, &save_sec_context);
-	SetUserIdAndSecContext(capture_table_owner(table, false),
+	SetUserIdAndSecContext(capture_table_owner(table),
 						   save_sec_context | SECURITY_LOCAL_USERID_CHANGE |
 						   SECURITY_RESTRICTED_OPERATION);
 	PG_TRY();
@@ -5835,7 +5794,7 @@ lakehouse_published_base(Relation rel, bool fresh)
 	 */
 	guc_level = NewGUCNestLevel();
 	GetUserIdAndSecContext(&save_userid, &save_sec_context);
-	SetUserIdAndSecContext(capture_table_owner("lakehouse_delta_segments", false),
+	SetUserIdAndSecContext(capture_table_owner("lakehouse_delta_segments"),
 						   save_sec_context | SECURITY_LOCAL_USERID_CHANGE |
 						   SECURITY_RESTRICTED_OPERATION);
 	PG_TRY();
@@ -5903,16 +5862,14 @@ lakehouse_repoint_published_base(Oid relid, Relation rel, int64 from_base,
 				(errcode(ERRCODE_IO_ERROR),
 				 errmsg("lakehouse: could not re-point the published base of relation %u",
 						(unsigned) relid)));
-	if (AttributeNumberIsValid(get_attnum(get_managed_tables_relid(),
-										  "base_snapshot_id")))
-		ret = lakehouse_ledger_exec(rel,
-									psprintf("UPDATE lakehouse.managed_tables"
-											 " SET base_snapshot_id = %lld"
-											 " WHERE relid = %u AND base_snapshot_id = %lld",
-											 (long long) to_base,
-											 (unsigned) relid,
-											 (long long) from_base),
-									false, false);
+	ret = lakehouse_ledger_exec(rel,
+								psprintf("UPDATE lakehouse.managed_tables"
+										 " SET base_snapshot_id = %lld"
+										 " WHERE relid = %u AND base_snapshot_id = %lld",
+										 (long long) to_base,
+										 (unsigned) relid,
+										 (long long) from_base),
+								false, false);
 
 	if (ret != SPI_OK_UPDATE)
 		ereport(ERROR,

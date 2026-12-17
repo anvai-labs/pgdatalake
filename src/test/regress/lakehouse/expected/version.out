@@ -25,15 +25,16 @@ SELECT lakehouse.version() = lakehouse.version() AS stable;
 (1 row)
 
 -- Fresh-install schema completeness (TDD for the stale-default bug): a plain
--- CREATE EXTENSION must land on the CURRENT chain top, carrying the newest
+-- CREATE EXTENSION must land on the CURRENT version, carrying the newest
 -- SQL objects. default_version in lakehouse.control tracks the highest
--- lakehouse--<v>--<v+1>.sql; bump it in the same commit that adds a script.
--- (count_elision.out's ALTER EXTENSION UPDATE notice also follows
--- default_version — update that expectation in the same commit.)
+-- version a script reaches (0.1 since the pre-release versions 1.0-1.48
+-- were collapsed into lakehouse--0.1.sql, 2026-12-17); bump it in the same
+-- commit that adds lakehouse--<v>--<v+1>.sql. The "1.3x's newest objects"
+-- comments below name the experimental version that first carried them.
 SELECT extversion FROM pg_extension WHERE extname = 'lakehouse';
  extversion 
 ------------
- 1.48
+ 0.1
 (1 row)
 
 SELECT count(DISTINCT routine_name) AS newest_sql_objects

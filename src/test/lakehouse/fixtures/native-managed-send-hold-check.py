@@ -49,18 +49,10 @@ def seed(db, source, operation):
     return binding, member, digest
 
 
-def check(db, role, endpoint, directory, baseline):
-    sql(db, "CREATE EXTENSION lakehouse VERSION '1.6'; CREATE EXTENSION pg_walinspect;")
-    assert sql(db, "SELECT extversion FROM pg_extension WHERE extname='lakehouse'") == "1.6"
-    sql(db, "ALTER EXTENSION lakehouse UPDATE TO '1.12';")
-    sql(db, f"SELECT {HOLD}(NULL::uuid, 1, NULL::bytea, NULL::bigint, 101, "
-            "NULL::bytea, NULL::bytea);", error="42883")
-    if baseline:
-        print("expected red: 1.12 cannot invoke the native hold barrier", flush=True)
-        return
+def check(db, role, endpoint, directory):
+    sql(db, "CREATE EXTENSION lakehouse; CREATE EXTENSION pg_walinspect;")
 
     sql(db, f"""
-        ALTER EXTENSION lakehouse UPDATE TO '1.13';
         CREATE ROLE {role} LOGIN;
         ALTER ROLE {role} SET synchronous_commit TO off;
         GRANT USAGE ON SCHEMA lakehouse TO {role};
@@ -216,7 +208,6 @@ def check(db, role, endpoint, directory, baseline):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--restart-fixture", type=Path, help="PGDATA of the disposable server to restart immediately")
-    parser.add_argument("--baseline", action="store_true")
     args = parser.parse_args()
     if not __debug__:
         raise RuntimeError("fixture requires assertions")
@@ -240,8 +231,7 @@ def main():
             worker = threading.Thread(target=recorder.serve_forever)
             worker.start()
             try:
-                outcome = check(db, role, f"http://127.0.0.1:{recorder.server_port}", args.restart_fixture,
-                                args.baseline)
+                outcome = check(db, role, f"http://127.0.0.1:{recorder.server_port}", args.restart_fixture)
                 assert requests == []
                 if outcome:
                     print(json.dumps(outcome | {"provider_requests": 0}), flush=True)
