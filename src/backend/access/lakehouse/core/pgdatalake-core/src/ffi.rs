@@ -927,6 +927,12 @@ pub unsafe extern "C" fn pg_datalake_scan_tile_end(
 
 /// Supply a batch of non-NULL keys observed on the host's authorized build.
 ///
+/// The resulting coverage proves only integer key membership. It does not
+/// evaluate host input functions. A host that uses this set coverage must
+/// prove every projected probe column converts losslessly, or install a
+/// range with [`pg_datalake_join_add_range`] instead. The PostgreSQL adapter
+/// performs that proof before using [`pg_datalake_join_add_keys`].
+///
 /// # Safety
 /// The caller owns the session and supplies `count` readable i64 values.
 #[no_mangle]
@@ -945,6 +951,10 @@ pub unsafe extern "C" fn pg_datalake_join_build_keys(
 }
 
 /// Publish at successful build EOF. Only subsequent file opens use this hint.
+///
+/// The same conversion-safety contract as [`pg_datalake_join_build_keys`]
+/// applies. The host owns proof that every projected probe column converts
+/// losslessly before it relies on the set coverage.
 ///
 /// # Safety
 /// The session is exclusive and the name is a valid NUL-terminated string.
@@ -1046,6 +1056,10 @@ pub unsafe extern "C" fn pg_datalake_join_add_range(
 
 /// Add one complete serial integer build, preserving other installed hints.
 /// A rejected offer leaves the scan unchanged.
+///
+/// This entry point installs set coverage without evaluating host input
+/// functions. The caller must prove every projected probe column converts
+/// losslessly. The PostgreSQL adapter performs that proof before calling.
 ///
 /// # Safety
 /// The caller owns the session, supplies a NUL-terminated field name and
