@@ -196,7 +196,8 @@ outside the table, stop and redesign — or raise it in a spec revision first.
   `.github/**` and agent instruction files (`AGENTS.md`, `CLAUDE.md`,
   `GEMINI.md`). When in doubt, the review is xhigh. The reviewer must
   attempt to falsify the diff's claims against the code, run the
-  affected fixtures/suites empirically, and report a verdict ("CLEAN — merge approved" / "NOT CLEAN — findings") with
+  affected fixtures/suites empirically, and report a verdict
+  ("CLEAN — merge approved" / "NOT CLEAN — findings") with
   numbered, file:line findings. **Merge only when the verdict is CLEAN
   and CI is green on the head. Otherwise address EVERY identified item —
   code, spec, or doc — rerun the affected verification, and repeat review
