@@ -257,8 +257,11 @@ def replay(cases, strategy, mode, *, shared=False, scratch_mib=0, observe=None, 
 
 
 def percentiles(samples):
+    """Median, minimum and maximum in ms: at most three rounds support no
+    tail percentile (RULES §10)."""
     ordered = sorted(samples)
-    return [round(ordered[ceil(len(samples) * p / 100) - 1] / 1e6, 3) for p in (50, 95, 99)]
+    return [round(value / 1e6, 3) for value in
+            (ordered[ceil(len(samples) * 50 / 100) - 1], ordered[0], ordered[-1])]
 
 
 def describe(cases):
@@ -318,7 +321,7 @@ def report(receipt):
             attempted = sum(counts.values())
             print(*key, counts.pop(None, 0), attempted, dict(counts))
         return
-    print("shape strategy mode complete attempted cycle_p50/p95/p99_ms cpu_p50_ms warm_p50_ms")
+    print("shape strategy mode complete attempted cycle_median/min/max_ms cpu_median_ms warm_median_ms")
     for shape, strategy, mode in product(receipt["inventory"], STRATEGIES, MODES):
         rows = [s["results"] for s in receipt["samples"] if
                 (s["shape"], s["strategy"], s["mode"]) == (shape, strategy, mode)]

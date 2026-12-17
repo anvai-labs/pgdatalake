@@ -18,7 +18,7 @@ class: on a table whose data ranges dominate, metadata is a much smaller
 share of the requests, and so is the saving.
 
     python3 reader-reuse-many-files.py                      # CI: exact assertions
-    python3 reader-reuse-many-files.py --receipt out.json --pairs 7 --latency-ms 10
+    python3 reader-reuse-many-files.py --receipt out.json --pairs 3 --latency-ms 10
 
 The table is read on both faces, a foreign table and an attached managed
 table, in one backend. The `off` arm sets all three reuse settings off;
@@ -117,8 +117,8 @@ def main():
         raise RuntimeError("the many-files drill requires Python assertions")
     parser = argparse.ArgumentParser()
     parser.add_argument("--receipt", help="write every sample to this JSON file")
-    parser.add_argument("--pairs", type=int, default=0,
-                        help="alternate the off and default arms this many times, in one backend")
+    parser.add_argument("--pairs", type=int, default=0, choices=range(0, 4),
+                        help="alternate the off and default arms this many times (0-3, RULES §10), in one backend")
     parser.add_argument("--latency-ms", type=float, default=0.0,
                         help="emulated origin latency per request")
     args = parser.parse_args()

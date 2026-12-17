@@ -149,7 +149,7 @@ the experiment.
 
 ```sh
 python scripts/qualification/published_join.py /tmp/unique-pressure.json \
-    --pressure --scale 8192 --rounds 10
+    --pressure --scale 8192 --rounds 3
 ```
 
 Local fixture, Python 3.12, DuckDB 1.4.4, PyArrow 20.0.0 and SQLite 3.49.1.
@@ -471,7 +471,7 @@ The host discards the first reply and reclaims the worker's scratch.
 
 ## Superseded
 
-2026-12-17 · The commands ran 15 join rounds and 5 batch rounds. RULES §10 caps a run at three timed samples per arm, and both runners now default to three; the recorded transcripts keep their counts.
+2026-12-17 · The commands ran 15 join rounds, 10 pressure rounds and 5 batch rounds. RULES §10 caps a run at three timed samples per arm, and both runners now default to three; the recorded transcripts keep their counts.
 
 2026-12-15 · “Each engine must show some Parquet traffic even on refusal.”
 An individual compacted assignment can leave a lane with no files.

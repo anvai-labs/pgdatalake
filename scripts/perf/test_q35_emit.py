@@ -151,11 +151,20 @@ class HostComparison(unittest.TestCase):
         for counts in ((2, 2), (3, 5), (5, 3)):
             with self.subTest(counts=counts), self.assertRaises(ValueError):
                 compare.compare(log, with_counts(lan, counts), remote)
+        # A sixth attempt per arm, in the alternating order and inside the
+        # pair's window, so only the 3-5 count rule can reject it.
         six = deepcopy(lan)
         for pair in six["pairs"].values():
-            for data in pair["arms"].values():
-                data["samples"].append(deepcopy(data["samples"][-1]))
-        with self.assertRaises(ValueError):
+            last = max(datetime.fromisoformat(data["samples"][-1]["finished"])
+                       for data in pair["arms"].values())
+            for mode in e.q.LayoutPair({}).order(5):
+                extra = deepcopy(pair["arms"][mode]["samples"][-1])
+                extra["started"] = last.isoformat()
+                last += timedelta(seconds=1)
+                extra["finished"] = last.isoformat()
+                extra["elapsed_seconds"] = 0.5
+                pair["arms"][mode]["samples"].append(extra)
+        with self.assertRaisesRegex(ValueError, "incomplete attempts"):
             compare.compare(log, six, remote)
 
         with self.assertRaises(ValueError):

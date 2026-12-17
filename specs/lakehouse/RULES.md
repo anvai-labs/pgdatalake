@@ -454,15 +454,22 @@ separately.
   latency or pending age over a sustained load, are observations rather
   than samples and keep the percentile reporting of the bullet above.
   The runners in `scripts/perf`, `scripts/qualification` and the timing
-  fixtures in `src/test/lakehouse/fixtures` default to three or fewer, and
-  `lakehouse_perf.py` and the qualification join runners refuse more. One
-  exception is stated: `managed-cut-pruning-scale.py --profile-slots`
-  needs one balanced block of four rounds across its four conditions.
+  fixtures in `src/test/lakehouse/fixtures` default to three or fewer;
+  `lakehouse_perf.py`, the `published_join*` runners and the reader-reuse
+  fixtures refuse more. Three runners keep a larger count because their
+  order design needs it, and each is a named exception:
+
+  | Runner | Count per arm | Why |
+  | --- | --- | --- |
+  | `scripts/perf/embedded_pairs.py` | six alternating pairs after one warm-up pair | the two arms go first equally often |
+  | `src/test/lakehouse/fixtures/managed-projection-latency.py` | twelve pairs | three cases × two orders, rotated, so every case and order recurs equally |
+  | `managed-cut-pruning-scale.py --profile-slots` | one block of four rounds (slot and ANALYZE controls) | four conditions balanced by position and predecessor |
+
   Paired runners alternate the first arm by attempt index; over an odd
   count one arm goes first once more often, which the fixed order makes
-  reproducible. A comparison between receipts states each side's sample
-  count; receipts recorded earlier keep their counts, and their
-  validators accept them.
+  reproducible. Three-arm runners use the three cyclic orders. A
+  comparison between receipts states each side's sample count; receipts
+  recorded earlier keep their counts, and their validators accept them.
 - The core supplies the data-plane conformance tests and versioned artifacts.
   Operators own deployment and live-provider qualification.
   [Cloud profile contract](modules/09-cloud-profiles.md) ·
@@ -485,6 +492,8 @@ the same workload, resource limits and verification criteria. Local timings
 at public prices remain a model under §10.
 
 ## Superseded
+
+2026-12-17 · §10's scale bullet reported p95 and p99 "where samples support them". With timing samples capped at three per arm, it now reports them for operational observations only.
 
 2026-12-16 · §§1, 1a, 2 and 5 previously required a rebase and another
 CI run whenever the target moved, even if the reviewed change stayed

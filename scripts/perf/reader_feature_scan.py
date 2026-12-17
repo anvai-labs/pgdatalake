@@ -7,7 +7,7 @@ from statistics import median
 import psycopg2
 
 
-def measure(cursor, copies=2000, pairs=5):
+def measure(cursor, copies=2000, pairs=3):  # RULES §10: at most three
     # Limit source variety and volume independently of production retention.
     cursor.execute("""
         CREATE TEMP TABLE reader_feature_sample AS

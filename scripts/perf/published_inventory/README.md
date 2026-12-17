@@ -17,7 +17,7 @@ process never shares a result set.
 * **Opening a snapshot.** For every pin, alternate the order of a normal
   reader and a reader with a 32 MiB inventory budget. Each has its own
   owner. Pass zero includes a cold open for both. Report it separately from
-  the next six opens per arm. Compare 1, 4 and 8 concurrent validations
+  the remaining opens per arm. Compare 1, 4 and 8 concurrent validations
   using a 2 KiB prefix. Also measure the serial one-byte probe at SF1.
 * **Reading Parquet.** Compare arms with the same data-cache setting. A
   separate 256 MiB data cache is initially empty for each pin and arm in

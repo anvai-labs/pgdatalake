@@ -194,7 +194,7 @@ counts, basename hashes, bytes, group cuts and final pins against the
 reader receipts. Both hosts must use identical file hashes, columns,
 pins, codec, reader settings, source commit and wide digest. The
 comparison checks the warmup and every timed result per arm again,
-at the sample count each receipt recorded (at least three).
+at the sample count each receipt recorded (three, or five before RULES §10).
 Each host must use one backend and timestamp each attempt in the prescribed
 alternating order. Both sales scans must run once and examine exactly the
 recorded number of files and groups, with no groups pruned. A publication

@@ -11,7 +11,6 @@ from contextlib import ExitStack, closing, contextmanager
 from dataclasses import dataclass
 from hashlib import file_digest, sha256
 from importlib import import_module
-from itertools import permutations
 import json
 import os
 from pathlib import Path
@@ -515,7 +514,9 @@ def qualify(scale, rounds, source_pin, profile_slots=False, split_files=None):
                     f.db, f.role, f.maintenance, f.admin, f.requests, predicate, expected, all_files,
                     info["samples"][0]["request_sha256"], rounds)
                 continue
-            for i, order in enumerate(permutations(ARMS)):
+            # RULES §10: at most three rounds, in the three cyclic orders,
+            # so each arm runs first, second and third once at three rounds.
+            for i, order in enumerate(ARMS[k:] + ARMS[:k] for k in range(len(ARMS))):
                 if i >= rounds:
                     break
                 for arm in order:
