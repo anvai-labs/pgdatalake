@@ -1250,14 +1250,34 @@ receipts of spec 21 do say is where the saving is, and where it is not:
   metadata is 24% of the requests with window growth on and 3% with it off
   (spec 21 §5.2). That is where the scans of one statement share one
   observation (§4). Two distinct scans of a bound table are the exception:
-  "Bound and scoped reads share per scan" (§4), and
-  [module 06b](modules/06b-scoped-read-handoff.md) says why: "Two bound
-  scans never share a handle", and "The only requests one handle can remove
-  are re-reads of an object the same scan already read". There the repeated
-  walks stay, and the statement loses the HEAD of each open and what a scan
-  it runs again would have asked for a second time. The pinned q35's tables
-  are bound, so the paired run of the defaults on the default plan can show
-  the HEAD and whatever a re-executed scan saves.
+  each makes its own admission, loading the catalog pointer and reading the
+  metadata object through a handle of its own (§4; [module
+  06b](modules/06b-scoped-read-handoff.md)), so there that part of the walk
+  repeats. Until #302 (2026-12-12) each also opened one storage handle of its
+  own for the rest of its walk, so the statement lost only the HEAD of each
+  open and what a scan it ran again would have asked for a second time. The
+  paired run of the defaults below was taken on such builds (`9bcd26425d` on
+  the LAN rig, `24e05ad275` on dataserver3). Since #302 the first admitted S3
+  scan of a pinned table opens the statement's handle, and a later scan of the
+  same table, snapshot, root and connection (bucket, endpoint, region,
+  credentials and addressing style) reads from the manifest list onwards
+  through a clone (§4; module 06b, "Statement reuse for bound scans"). On the
+  shipped q35 over bound tables, at the server's defaults with planner
+  statistics `recorded` and parallel workers held to zero, the logical range
+  requests fell from 496 to 253 at SF10 and from 100 to 54 at SF1, and at SF10
+  the medians of five from 15.38 to 12.00 s on the LAN rig and from
+  47.59 to 36.06 s on dataserver3
+  ([receipt](modules/fixtures/bound-statement-handle.json); local runtime, a
+  before and after of two builds, `37d80308cc` and `301b6b1a2a`; the second is
+  known only from the receipt, resolves neither in the repository nor on
+  GitHub, and is not the landed #302 `16a59e05f4`; not a pairing of the
+  setting). A scan of another snapshot, connection or root, and any scan of a
+  metered root, still opens a handle of its own, and so do a recorded open
+  (#314), a new key once the statement's map of 256 handles is full (§4), and
+  a scan prepared while no statement that shares is running. On a root that is
+  not S3, with `lakehouse.reuse_scope` off, or in a parallel worker, which
+  runs the leader's exported plan with scopes of its own (§4), a bound scan
+  reads each object through a handle of its own.
 
 The tooling for that paired run is in the tree:
 `scripts/perf/lakehouse_perf.py --qualification-set q35-reuse-defaults`
@@ -1275,37 +1295,40 @@ tables at exact snapshots: [SF10 receipt](modules/fixtures/q35-reuse-defaults-sf
 [SF1 receipt](modules/fixtures/q35-reuse-defaults-sf1.json) and the
 [host record](modules/fixtures/q35-reuse-defaults-host.json) that names the
 host, the build and the route. In both profiles the two arms recorded one
-plan and the reference result in every attempt, and the HEAD predicate held
-in all six attempts of each arm.
+plan between them and the reference result in every attempt, and the HEAD
+predicate held in all six attempts of each arm.
 
 The plan runs each of its five scans once (`lakehouse.agg_pullup` is on; the
 analyzed plans show one loop per scan in both arms), and `catalog_sales` and
-`date_dim` are each scanned twice. Two bound scans share nothing (§4), so
-the ledgers of the two arms differ in the HEADs alone: the same range,
-whole-object and stream GETs in either arm (2,016, 22 and 5 at SF10; 248, 10
-and 5 at SF1) and five catalog loads in either arm, one per scan. The
-defaults' whole effect on this statement is the HEAD of each open: one for
-each of the 55 files that each `catalog_sales` scan opens, one for each
-`date_dim` scan and one for `item` (six files per `catalog_sales` scan at
-SF1).
+`date_dim` are each scanned twice. On that build, before #302, two bound
+scans shared nothing, so the ledgers of the two arms differ in the HEADs
+alone: the same range, whole-object and stream GETs in either arm (2,016, 22
+and 5 at SF10; 248, 10 and 5 at SF1) and five catalog loads in either arm,
+one per scan. The defaults' whole effect on this statement's requests is the
+HEAD of each open: one for each of the 55 files that each `catalog_sales`
+scan opens, one for each `date_dim` scan and one for `item` (six files per
+`catalog_sales` scan at SF1).
 
 | Profile | HEADs, off → defaults | Median off, s (min–max) | Median defaults, s (min–max) |
 |---|---:|---:|---:|
 | SF10 | 113 → 0 | 35.85 (35.64–36.82) | 33.83 (33.62–34.46) |
 | SF1 | 15 → 0 | 4.34 (4.23–5.40) | 4.03 (3.87–4.95) |
 
-The HEADs are 113 of the off arm's 2,156 origin requests at SF10 and 15 of
-278 at SF1, and the medians of five moved by 2.0 s (5.6%) and 0.31 s (7.1%):
-17.9 ms and 20.5 ms per HEAD, inside the 14 to 26 ms of item 1. The bytes
-read are the same in the two arms. This is local runtime on a LAN (RULES
-§10): the counts are the server's own ledgers per attempt and the times are
-medians of five after a warmup, not a provider claim. The bound read profile
-accepts cleartext only on https or a numeric loopback host and the rig is
-cleartext on the LAN, so the server reached the rig's catalog and object
-store through loopback TCP forwarders on the same host. The run shows what
-the second bullet of the list above says of two distinct scans of a bound
-table: the repeated walks stay and the statement loses the HEAD of each
-open. No scan runs again in this plan, so there was nothing else to save.
+The HEADs are 113 of the off arm's 2,156 origin requests at SF10 and 15 of 278
+at SF1, and the medians of five moved by 2.0 s (5.6%) and 0.31 s (7.1%):
+17.9 ms and 20.5 ms per HEAD if the HEADs account for the whole change, inside
+the 14 to 26 ms of item 1. The arms also differ in the handles they open,
+which no ledger counts: with the scope off a handle per object, with it on two
+per scan (module 06b). The bytes read are the same in the two arms. This is
+local runtime on a LAN (RULES §10): the counts are the server's own ledgers
+per attempt and the times are medians of five after a warmup, not a provider
+claim. The bound read profile accepts cleartext only on https or a numeric
+loopback host and the rig is cleartext on the LAN, so the server reached the
+rig's catalog and object store through loopback TCP forwarders on the same
+host. The run shows what the second bullet of the list above says of two
+distinct scans of a bound table before #302: the repeated walks stayed and the
+statement lost the HEAD of each open. No scan runs again in this plan, so on
+that build there was nothing else to save.
 
 **Taken on dataserver3, 2026-12-10.** The same pair ran on the other named
 host profile, with PostgreSQL, the catalog and the object store all on
@@ -1323,13 +1346,13 @@ the LAN run's, the arms differing in the HEADs alone.
 | SF1 | 15 → 0 | 8.49 (8.37–8.53) | 7.66 (7.59–7.84) |
 
 The medians of five moved by 6.2 s (8.0%) and 0.83 s (9.8%): 54.7 ms and
-55.6 ms per HEAD, where the LAN run paid 17.9 ms and 20.5 ms, above the 14
-to 26 ms per request of item 1. The two runs differ in build and in
-route, so each figure is its own run's and the two are not a comparison of
-hosts; and where the store keeps its data is what the host is, not a shown
-cause. On this host the store's data is on the system volume, a rotational
-logical volume, on the same machine as the server. Local runtime on one
-host (RULES §10): the server's own ledgers per attempt and medians of five
+55.6 ms per HEAD on the same reading, where the LAN run paid 17.9 ms and
+20.5 ms, above the 14 to 26 ms per request of item 1. The two runs differ in
+build and in route, so each figure is its own run's and the two are not a
+comparison of hosts; and where the store keeps its data is what the host is,
+not a shown cause. On this host the store's data is on the system volume, a
+rotational logical volume, on the same machine as the server. Local runtime on
+one host (RULES §10): the server's own ledgers per attempt and medians of five
 after a warmup; not a provider claim.
 
 What changes for a session that sets neither:
