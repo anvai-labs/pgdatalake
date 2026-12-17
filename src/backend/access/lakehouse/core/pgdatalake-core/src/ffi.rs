@@ -146,6 +146,16 @@ static PARALLEL_SMALL_RANGES: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 static RANGE_PREFETCH_CONCURRENCY: std::sync::atomic::AtomicUsize =
     std::sync::atomic::AtomicUsize::new(1);
+static DECODE_BATCH_ROWS: std::sync::atomic::AtomicI32 =
+    std::sync::atomic::AtomicI32::new(crate::parquet::PG_DATALAKE_BATCH_ROWS_DEFAULT);
+
+/// The Postgres backend snapshots this GUC at scan creation, including
+/// parallel workers. Invalid non-Postgres calls revert to the safe default.
+#[no_mangle]
+pub extern "C" fn pg_datalake_core_set_decode_batch_rows(rows: i32) {
+    DECODE_BATCH_ROWS.store(rows, std::sync::atomic::Ordering::Relaxed);
+}
+
 pub const PG_DATALAKE_WINDOW_OFF: i32 = 0;
 pub const PG_DATALAKE_WINDOW_ON: i32 = 1;
 pub const PG_DATALAKE_WINDOW_AUTO: i32 = 2;
@@ -207,6 +217,7 @@ pub extern "C" fn pg_datalake_core_read_window_growth_set_mode(code: i32) {
 }
 
 pub struct ScanSession {
+    decode_batch_rows: crate::parquet::DecodeBatchRows,
     read: PreparedReadPlan,
     file_open: FileOpenQueue,
     completed_visible_file: Arc<AtomicBool>,
@@ -269,6 +280,10 @@ impl ScanSession {
             range_prefetch_concurrency: RANGE_PREFETCH_CONCURRENCY
                 .load(std::sync::atomic::Ordering::Relaxed)
                 .clamp(1, crate::parquet::PG_DATALAKE_RANGE_PREFETCH_MAX),
+            decode_batch_rows: crate::parquet::DecodeBatchRows::new(
+                DECODE_BATCH_ROWS.load(std::sync::atomic::Ordering::Relaxed) as usize,
+            )
+            .unwrap_or_default(),
             read_window_growth: read_window_growth_mode(
                 READ_WINDOW_GROWTH.load(std::sync::atomic::Ordering::Relaxed),
             ),
@@ -1955,6 +1970,7 @@ unsafe fn rows_open_impl(
                 group_read_policy: s.group_read_policy,
                 parallel_small_ranges: s.parallel_small_ranges,
                 range_prefetch_concurrency: s.range_prefetch_concurrency,
+                decode_batch_rows: s.decode_batch_rows,
                 window_growth: s.read_window_growth,
                 join_predicate: s.join_hint.as_ref(),
             };

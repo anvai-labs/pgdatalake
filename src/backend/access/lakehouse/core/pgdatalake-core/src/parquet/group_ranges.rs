@@ -176,6 +176,12 @@ pub(super) fn continued_groups(
     projection: ProjectionMask,
 ) -> Option<BatchReader> {
     let policy = reader.io.group_read_policy;
+    // Never split the first pull just to enter the continued-group path.
+    if usize::try_from(metadata.metadata().row_groups().first()?.num_rows()).ok()?
+        < reader.io.decode_batch_rows.get()
+    {
+        return None;
+    }
     let plans = group_plan(
         metadata.metadata(),
         &projection,
@@ -198,6 +204,7 @@ pub(super) fn continued_groups(
                 metadata.clone(),
             )
             .with_projection(projection.clone())
+            .with_batch_size(reader.io.decode_batch_rows.get())
             .with_row_groups(vec![index])
             .build();
             match reader.finish_read(built, "Parquet group reader") {
@@ -224,6 +231,7 @@ fn start_group(
 ) -> Result<Option<BatchReader>, StorageError> {
     let Ok(mut decoder) = ParquetPushDecoderBuilder::new_with_metadata(metadata)
         .with_projection(projection)
+        .with_batch_size(reader.io.decode_batch_rows.get())
         .with_row_groups(vec![index])
         .build()
     else {

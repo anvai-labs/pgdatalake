@@ -24,7 +24,7 @@ use arrow::array::Int64Array;
 use arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 
 use crate::catalog::metadata::{FormatVersion, IcebergType, Schema as IcebergSchema};
-pub use crate::parquet::ReadWindowGrowth;
+pub use crate::parquet::{DecodeBatchRows, ReadWindowGrowth};
 use crate::parquet::{GroupReadPolicy, ParquetRows};
 use crate::read_binding::{checked_endpoint, PgDatalakeReadStatus};
 use crate::read_binding::{
@@ -452,11 +452,19 @@ pub struct PublishedReadPlan {
     budget: Arc<RetainedBatchBudget>,
     growth: ReadWindowGrowth,
     file_open_concurrency: usize,
+    decode_batch_rows: DecodeBatchRows,
     group_read_policy: GroupReadPolicy,
     coverage: CoverageStats,
 }
 
 impl PublishedReadPlan {
+    /// Select the physical batch target before splitting a plan into scan tiles.
+    #[must_use]
+    pub fn with_decode_batch_rows(mut self, rows: DecodeBatchRows) -> Self {
+        self.decode_batch_rows = rows;
+        self
+    }
+
     pub(crate) fn new(
         plan: PreparedReadPlan,
         format_version: FormatVersion,
@@ -472,6 +480,7 @@ impl PublishedReadPlan {
             budget: Arc::new(budget),
             growth,
             file_open_concurrency: 1,
+            decode_batch_rows: DecodeBatchRows::default(),
             group_read_policy: GroupReadPolicy::default(),
             coverage,
         }
@@ -698,6 +707,7 @@ struct Scan {
     growth: ReadWindowGrowth,
     parallel_small_ranges: bool,
     range_prefetch_concurrency: usize,
+    decode_batch_rows: DecodeBatchRows,
     group_read_policy: GroupReadPolicy,
     opened_task: bool,
     // Consulted only at the next open, which requires EOF of the current
@@ -747,6 +757,7 @@ impl VisibleBatchStream {
                 growth: read.growth,
                 parallel_small_ranges: false,
                 range_prefetch_concurrency: 1,
+                decode_batch_rows: read.decode_batch_rows,
                 group_read_policy: read.group_read_policy,
                 opened_task: false,
                 delivered_batch: false,
@@ -887,6 +898,7 @@ impl VisibleBatchStream {
                         coalescing: scan.growth == ReadWindowGrowth::Bulk,
                         parallel_small_ranges: scan.parallel_small_ranges,
                         range_prefetch_concurrency: scan.range_prefetch_concurrency,
+                        decode_batch_rows: scan.decode_batch_rows,
                         group_read_policy: scan.group_read_policy,
                         ..Default::default()
                     },

@@ -133,6 +133,7 @@ pub struct RunReadOptions {
     limits: RunReadLimits,
     hints: Vec<super::IntegerPredicate>,
     expected_schema: Option<super::SchemaRef>,
+    decode_batch_rows: super::DecodeBatchRows,
     growth: ReadWindowGrowth,
     admission: Option<ReaderAdmission>,
     reader_cache: Option<ReaderCache>,
@@ -216,6 +217,13 @@ impl S3DataValidators {
 }
 
 impl RunReadOptions {
+    /// Configure this open only. Existing retention and grant checks still apply.
+    #[must_use]
+    pub fn with_decode_batch_rows(mut self, rows: super::DecodeBatchRows) -> Self {
+        self.decode_batch_rows = rows;
+        self
+    }
+
     /// Require bounded evidence even when a retry could not recover the map.
     /// Set this from trusted enrollment on every attempt, independently of
     /// [`Self::with_data_validators`]. Either builder may be called first.
@@ -283,6 +291,7 @@ impl RunReadLimits {
             limits: self,
             hints,
             expected_schema: None,
+            decode_batch_rows: super::DecodeBatchRows::default(),
             growth: ReadWindowGrowth::Off,
             admission: None,
             reader_cache: None,
@@ -420,6 +429,7 @@ pub(super) fn open_recorded<'a>(
         limits,
         hints,
         expected_schema,
+        decode_batch_rows,
         growth,
         admission,
         reader_cache,
@@ -541,6 +551,7 @@ pub(super) fn open_recorded<'a>(
             })?
             .attach(&owner);
     }
+    let prepared = prepared.with_decode_batch_rows(decode_batch_rows);
     let filter = prepared.filter_pruning_stats();
     let scan = prepared.open_all(io_token)?;
     check()?;

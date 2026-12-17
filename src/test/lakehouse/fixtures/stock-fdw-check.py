@@ -122,6 +122,23 @@ def plan_scan(plan):
         return plan["Plans"][0]
     return plan
 
+def check_decode_batch_rows(db):
+    values = sql(db, """
+        LOAD 'anvai_lake_fdw';
+        SET lakehouse.decode_batch_rows = 8192;
+        BEGIN;
+        SET LOCAL lakehouse.decode_batch_rows = 131072;
+        SHOW lakehouse.decode_batch_rows;
+        ROLLBACK;
+        SHOW lakehouse.decode_batch_rows;
+        RESET lakehouse.decode_batch_rows;
+        SHOW lakehouse.decode_batch_rows;
+    """)
+    assert values.splitlines() == ["131072", "8192", "1024"], values
+    for invalid in (1023, 131073):
+        sql(db, f"LOAD 'anvai_lake_fdw'; SET lakehouse.decode_batch_rows={invalid}", error="22023")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--receipt", type=Path, help="write evidence from this successful run")
@@ -141,6 +158,7 @@ def main():
         sql(db, "CREATE EXTENSION lakehouse")
         extension_version = sql(db, "SELECT extversion FROM pg_extension WHERE extname='lakehouse'")
         assert extension_version == "1.5-fdw"
+        check_decode_batch_rows(db)
         assert sql(db, "SELECT count(*) FROM pg_am WHERE amname='lakehouse'") == "0"
         assert sql(db, "SELECT to_regclass('lakehouse.lakehouse_delta_segments') IS NULL") == "t"
         sql("postgres", f"CREATE DATABASE {restored}")

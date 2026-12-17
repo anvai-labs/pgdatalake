@@ -82,3 +82,27 @@ order and a default CTE can skip unrequested years. Use exact decimal
 inputs for reproducible totals and `AS MATERIALIZED` to retain an explicit
 evaluation fence. The [stock fixture](../../../../test/lakehouse/fixtures/stock-pivot-check.py)
 checks the shipped q4, q11 and query78 SQL against DuckDB on a disposable database.
+
+## Choosing the Parquet decode batch size
+
+A server administrator can set `lakehouse.decode_batch_rows` in PostgreSQL
+configuration or override it for a session. Load the module first to validate
+the value immediately. For a transaction-scoped experiment use
+
+```sql
+LOAD 'anvai_lake_fdw';
+BEGIN;
+SET LOCAL lakehouse.decode_batch_rows = 131072;
+SHOW lakehouse.decode_batch_rows;
+-- Run the foreign scan here.
+ROLLBACK;
+SHOW lakehouse.decode_batch_rows;
+```
+
+The default and minimum are 1,024 rows. The maximum is 131,072. Use
+`RESET lakehouse.decode_batch_rows` after a session override. The setting is
+privileged (PGC_SUSET). It applies when a scan opens. Larger batches can
+delay first output and cancellation. If a target exceeds the first row
+group, range requests and bytes read can increase. A projection containing a
+Boolean, variable-width, nested or missing field retains the default.
+Measure memory, I/O and latency per worker before raising the server default. See the [shared reader policy](../../../../../specs/lakehouse/23-reader-reuse.md#parquet-decode-batches).
