@@ -75,8 +75,10 @@ entries and 2,552,400 bytes on the cold tier under its 32 GiB budget.
   their request counts.
 * Each cost trial opens new connections against an already warm owner.
   This record used private, shared, shared, private order with four
-  repeats per group; repeat 0 is the cold fetch, so only the three later
-  repeats per group entered each warm median (six samples). The runner now
+  repeats per group; repeat 0 opens a new connection first (a cold fetch
+  for the private groups; in the shared groups the owner was already
+  warm, so it sent fewer requests), and only the three later repeats per
+  group entered each warm median (six samples). The runner now
   records three repeats per arm in one pass whose first arm alternates with
   the client count ([RULES §10](../../../RULES.md#10-cloud-and-runtime-evidence)), so a replay has two warm repeats per
   group and does not reproduce this record's sample count. With

@@ -180,7 +180,7 @@ files:
   round-trip time + one request per object per handle. In the
   2026-12-11 measurement the misses were zero and the first term
   dominated; on 2026-12-17 (bound tables, block cache) they were few,
-  and with caching off at SF1 most passes missed.
+  and with caching off at SF1 every pass refetched.
 - **Grouped rewrite:** one inner scan + one aggregation + one join, with
   the same per-handle floor.
 
@@ -237,8 +237,8 @@ close to one. Cache settings cannot change that.
     differ, so no single change is credited. With caching off at SF1
     the correlated plan takes 10.03 s against 2.68 s with the block
     cache, so roughly three quarters of its time is fetching (derived,
-    not a measured phase split; `read_profile` was off). "Network" here
-    is a LAN reached through user-space loopback forwarders.
+    not a measured phase split; `read_profile` was off). The object
+    store is reached over a LAN through user-space loopback forwarders.
   - *The failed arm.* The SF10 cache-off run's `agg_pullup`-off arm
     passed two samples, then its third ended with SQLSTATE 22000 after
     962.57 s and partial counters (11,846 range GETs). The receipt holds

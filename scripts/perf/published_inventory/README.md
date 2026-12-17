@@ -140,7 +140,9 @@ trap - EXIT
 
 The reader's third argument and `--passes` must match: three passes per arm
 (RULES §10), of which the first is the cold open and the other two are warm, so
-the warm summary covers two opens. The 2026-12-14 record used seven; re-check
+the warm summary covers two opens. With two warm opens the summary's median
+is their mean and no min–max range is reported; `attempts.csv` keeps every
+pass. The 2026-12-14 record used seven; re-check
 its records with `--passes 7`.
 
 The verifier opens the staged metadata, lists and children with PyIceberg,
