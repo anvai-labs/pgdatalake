@@ -15,7 +15,6 @@ the source. lakehouse_perf.py's cap is tested in test_pinned_receipt.py.
 """
 
 import ast
-
 import os
 import subprocess
 import sys
@@ -171,8 +170,21 @@ class SampleCapTest(unittest.TestCase):
                            ("scripts/perf/published_inventory/evidence.py", "--passes"),
                            ("src/test/lakehouse/fixtures/reader-reuse-smoke.py", "--pairs"),
                            ("src/test/lakehouse/fixtures/reader-reuse-smoke.py", "--samples"),
-                           ("src/test/lakehouse/fixtures/reader-reuse-many-files.py", "--pairs")):
+                           ("src/test/lakehouse/fixtures/reader-reuse-many-files.py", "--pairs"),
+                           # Runners with a default but no cap (RULES §10 caps the
+                           # counts quoted in receipts; their defaults stay within it).
+                           ("scripts/perf/tpcds_sweep.py", "--samples-max"),
+                           ("scripts/perf/read_window_rollout.py", "--repetitions"),
+                           ("scripts/perf/duckdb_tpcds.py", "--samples"),
+                           ("src/test/lakehouse/fixtures/pinned-reader-io-check.py", "--samples"),
+                           ("scripts/perf/memory_budget/matrix.py", "--repetitions")):
             at_most_three(argparse_default(path, flag), f"{path} {flag}")
+        env_defaults = [n for n in ast.walk(tree("scripts/perf/rebaseline.py"))
+                        if isinstance(n, ast.Call) and getattr(n.func, "attr", "") == "get"
+                        and n.args and literal(n.args[0]) == "SAMPLES"]
+        self.assertEqual(len(env_defaults), 1, "rebaseline.py SAMPLES default")
+        fallback = literal(env_defaults[0].args[1])
+        at_most_three(int(fallback) if str(fallback).isdigit() else None, "rebaseline.py SAMPLES")
         calls = [n for n in ast.walk(tree("scripts/perf/q35_layouts.py"))
                  if isinstance(n, ast.Call) and getattr(n.func, "attr", "") == "collect_paired_samples"]
         self.assertTrue(calls)
@@ -189,6 +201,18 @@ class SampleCapTest(unittest.TestCase):
         self.assertTrue(repeats)
         for repeat in repeats:
             at_most_three(repeat, "instance_cache_probe benchmark repeats")
+
+    def test_named_exceptions_keep_their_counts(self):
+        # RULES §10 names these balanced designs; their counts are exact.
+        def loops(path):
+            return [ast.literal_eval(n.iter.args[0])
+                    for n in ast.walk(ast.parse((ROOT / path).read_text()))
+                    if isinstance(n, ast.For) and isinstance(n.iter, ast.Call)
+                    and getattr(n.iter.func, "id", "") == "range" and n.iter.args]
+        # embedded_pairs.py: one warm-up pair, then three AB/BA rounds = six pairs.
+        self.assertEqual(loops("scripts/perf/embedded_pairs.py"), [3])
+        # managed-projection-latency.py: twelve pairs, two rotations of six.
+        self.assertEqual(loops("src/test/lakehouse/fixtures/managed-projection-latency.py"), [12])
 
     def test_pruning_scale_refuses_four_pruning_and_eight_profile_rounds(self):
         script = "src/test/lakehouse/fixtures/managed-cut-pruning-scale.py"
