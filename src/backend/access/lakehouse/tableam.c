@@ -7166,7 +7166,7 @@ _PG_init(void)
 	lakehouse_writer_guc_init();
 
 	DefineCustomIntVariable("lakehouse.publish_max_lag",
-							"Maximum age of unpublished staged deltas before the publisher must flush (spec 15 G5).",
+							"Sleep between staged-delta publisher cycles; no age deadline is enforced (spec 17 §4).",
 							NULL,
 							&lakehouse_publish_max_lag,
 							30, 0, PG_INT32_MAX / 2,

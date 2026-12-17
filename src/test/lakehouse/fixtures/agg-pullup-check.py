@@ -96,6 +96,13 @@ def main():
                     assert "SubPlan" not in plan, plan
                     assert "agg_pullup" in plan, plan
 
+            # The rewrite is on by default in the fork and in the stock
+            # package (spec 19, "Why object storage needs the rewrite"). CI
+            # runs this fixture on stock without setting the gate. Planning
+            # the foreign table loads the library before SHOW.
+            gate = sql(name, "SELECT 1 FROM events LIMIT 0; SHOW lakehouse.agg_pullup")
+            assert gate.splitlines()[-1] == "on", gate
+
             # Grouping would multiply probes for duplicate build keys. EXISTS
             # instead keeps outer duplicates and ordinary SQL NULL equality.
             count = ("SELECT a.id FROM events a WHERE (SELECT count(*) FROM events b "

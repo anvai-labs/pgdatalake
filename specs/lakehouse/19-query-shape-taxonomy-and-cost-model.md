@@ -68,6 +68,164 @@ sink. [Embedded observation contract](modules/02d-embedded-published-reader.md#s
 
 Assignment rule: a query enters exactly one family by its dominant telemetry signature; composites (A+D) are recorded as primary+secondary and each remedy applies independently.
 
+### Why object storage needs the rewrite
+
+**2026-12-17 · Decision reaffirmed.** Families A and B are fixed by
+deterministic rewrites inside the PostgreSQL planner. The rewrite supplies
+a plan shape PostgreSQL cannot produce for a correlated aggregate
+subquery. Object storage raises the price of each repeated evaluation
+whenever the repeat's bytes are not retained. Each claim below names its
+source in the tree or its receipt.
+
+#### What PostgreSQL does with a subquery
+
+| Subquery | PostgreSQL treatment | Alternative plan available |
+|---|---|---|
+| Correlated `EXISTS` or `ANY` in a top-level `WHERE` conjunct | Converted to a semi or anti join (`convert_EXISTS_sublink_to_join`, `convert_ANY_sublink_to_join`) | Yes, by ordinary join planning |
+| Uncorrelated scalar (`EXPR`) | One InitPlan, run once | Not needed |
+| Uncorrelated `ANY` | Hashed SubPlan when it fits in `work_mem` | Not needed |
+| **Correlated scalar aggregate (`EXPR`)** | **A SubPlan run once per outer row** | **None** |
+
+`cost_subplan` charges a correlated `EXPR` SubPlan its full run cost per
+call. That price affects where PostgreSQL places the qual and how it
+orders joins. It cannot select a decorrelated plan, because the planner
+generates none. Memoize caches parameterized nested-loop inner paths, not
+SubPlans. Cost tuning alone therefore cannot remove the repetition. Only
+a rewrite of the query tree can.
+
+#### The cost of one repeat, by inner input
+
+| Inner input | What a rescan does | Object requests per repeat | CPU per repeat |
+|---|---|---|---|
+| Heap table | Re-reads pages from shared buffers or the OS page cache | None | Tuple visits and the filter |
+| Materialized CTE (q1, q6) | Re-reads the CTE tuplestore, or its temp file after a spill | None | Tuple visits and the filter |
+| Lakehouse FDW (q35) | Rewinds the planned session without catalog or manifest work and reopens the inner's files (`lakehouse_ReScanForeignScan`) | None for a range the handle's caches still hold; one or more for each range they do not | Parquet decode, delete application and slot conversion again, because the caches hold encoded ranges |
+| Managed TableAM | Rescans through `table_rescan`; published base files go through the same reader | As for the FDW, for base files | As for the FDW, plus the staged overlay |
+| Any input under a Gather | A rescan stops the workers and starts new ones | One conditional request per object for each new worker handle | As above, in each worker |
+
+The reader receives no correlated parameter. The FDW qual translation has
+no `PARAM_EXEC` case, so every call reads the files that the inner's
+plan-time quals admit, and PostgreSQL then filters the correlation key.
+A SubPlan call therefore never reads less than a full inner scan. This
+rules out the one case where a SubPlan could beat a grouped scan: a few
+outer rows over an inner that prunes by the key.
+
+#### When a repeat reaches the network
+
+A repeat over object storage costs no request only if every range it
+demands is still retained under its handle. Each of the following breaks
+that condition:
+
+1. **First read per handle.** A handle's first read of each object in a
+   statement is a fetch or a conditional GET, even when the instance cache
+   holds the bytes ([21a](modules/21a-instance-ranges.md), [spec 23 §6](23-reader-reuse.md)).
+   Unlike a buffer hit, this floor of one round trip per object per handle
+   per statement never reaches zero.
+2. **Working set larger than the budget.** The per-backend cache
+   (`lakehouse.cache_max_bytes`) and the instance cache
+   (`lakehouse.instance_cache_memory`, 512 MiB by default) both evict the
+   least recently used entry. Replaying a scan larger than the budget,
+   pass after pass, evicts each range before it is read again, so every
+   pass refetches.
+3. **Cache disabled** (`lakehouse.cache_enabled` off, or the instance
+   cache off with a zero private budget). Every pass refetches.
+4. **Parallel rescans.** New workers bring new handles, which repeat
+   condition 1 on every pass.
+5. **Concurrency.** Other scans share the instance budget and can evict
+   the inner's ranges between passes.
+
+#### Cost of the two shapes
+
+For N candidate rows reaching a correlated SubPlan over an inner of F
+files:
+
+- **SubPlan:** N × (decode + filter of the admitted inner) + misses ×
+  round-trip time + one request per object per handle.
+- **Grouped rewrite:** one inner scan + one aggregation + one join, with
+  the same per-handle floor.
+
+The SubPlan grows linearly in N, and N depends on join placement and
+row estimates. The rewrite does not depend on N. Retention can shrink the
+SubPlan's network term to its floor, but never its decode term. Each
+additional candidate row repeats a full inner scan, while the rewrite
+instead pays one aggregation over the inner's rows. As long as the reader
+receives no correlated parameter, the SubPlan can win only when N is
+close to one. Cache settings cannot change that.
+
+#### Evidence
+
+- **q35 at one pin** (2026-12-03, #141). The correlated plan sent 111
+  HEADs and 1,944 range GETs (150.5 MB). Its inner ran 17 times with
+  zero block-cache hits. The grouped rewrite sent 15 HEADs and 248 range
+  GETs (17.8 MB) and returned the same result. These are single samples,
+  recorded before `lakehouse.skip_file_head` (2026-12-06) and the
+  instance cache (2026-12-13, #314)
+  ([attribution](21-cache-performance-plan.md#q35-plan-attribution),
+  [joined-input receipt](#joined-input-extension-to-entry-1)).
+- **Placement sets N.** In the cross-rig q35 comparison a later date
+  restriction let more candidates reach the SubPlan. That arm reached its
+  2,400 s timeout after 53,727 range GETs, against 1,944 for the
+  date-first order.
+- **Estimates set N** (q1, SF10). Under a `count(*)` wrapper the rewrite
+  originally did not apply. An underestimated CTE turned the retained
+  SubPlan into nested loops that did not finish in 200 s, while the
+  rewritten q1 took 1.1 s. The inner was a CTE, so this case is CPU and
+  placement, not object I/O.
+
+#### Design rules that follow
+
+1. Correlated aggregates are fixed in the query tree, by an
+   equivalence-proven rewrite. Cost and cache settings alone are not a
+   remedy for family A.
+2. The matcher proves equivalence (NULLs, empty groups, duplicates and
+   strict comparison) or declines and keeps the SubPlan. Volatile shapes
+   always decline.
+3. Family B needs extension-owned keyed memoization for the shapes the
+   pullup declines, because PostgreSQL has no SubPlan memoization.
+4. L1 and L2 rank only variants the matcher validated. Their features
+   include loop count, inner bytes, retention fit (working set against the
+   budget) and requests per pass. A model never enables a rewrite.
+5. If a future reader receives correlated parameters and prunes by key,
+   the SubPlan can become cheaper for small N. The rewrite then becomes a
+   costed choice for L1, and this section must be re-evaluated.
+6. Steer where PostgreSQL has alternatives and rewrite where it has none.
+   A plain nested loop over a remote inner has Hash, Merge and Materialize
+   alternatives, so `lakehouse.nestloop_guard` removes the unmaterialized
+   choice when a safer join is legal ([`fdw_join_guard.c`](../../src/backend/access/lakehouse/fdw_join_guard.c)).
+   A correlated aggregate SubPlan has no alternative, so the rewrite
+   supplies one. Both answer the same failure: an inner priced for one
+   pass that runs once per outer row over object storage.
+7. The rewrite is on by default in the fork and the stock package. The
+   gap is PostgreSQL's, so it is the same on stock PG19.
+   `lakehouse.agg_pullup = off` remains the operator escape hatch and the
+   A/B arm.
+
+#### Family B: materialize before memoizing
+
+A declined shape whose inner scan does not depend on the outer row
+(the correlation filter runs in PostgreSQL above the scan, as it does
+while the reader receives no correlated parameter) can be fixed without
+a keyed cache. Materialize the inner scan once, below the correlation
+filter. Each repeat then reads a tuplestore, which by the cost table
+costs no object requests, as for a materialized CTE. The tuplestore is
+bounded by `work_mem` and spills to a temporary file. It needs no
+equivalence proof per aggregate, because the SubPlan and its filter are
+unchanged. It must decline when the inner scan or its own quals are
+volatile, because materializing runs them once instead of once per call.
+PostgreSQL never places a Material node under a SubPlan, so the
+extension supplies it. Evaluate this remedy before keyed memoization in
+registry entry 2. Memoization remains the remedy when the inner depends on
+the outer row or its retained rows exceed the budget.
+
+#### Open evidence
+
+| Question | Evidence that settles it |
+|---|---|
+| Was the q35 control's zero hit rate caused by least-recently-used eviction of a scan larger than the cache, by the cache key or by the configured setting? | Rerun the date-first control with the instance cache on. Record the inner's working-set bytes against the budget, hits per pass, `rescan_calls` and file-open counters. |
+| How much of q35's gain is network and how much is decode? | The same control with a budget above the inner's working set. The remaining difference is decode and filter work. |
+| What do parallel rescans cost? | A Gather-under-SubPlan control that counts conditional requests per pass and per worker. |
+| What does the rewrite cost on heap tables? | Paired heap and lakehouse runs of q1, q6 and q35 at one scale. The heap gain bounds the share of the gain that is independent of storage. |
+
 ## 3. Dependency order (foundational layers first)
 
 ```mermaid
@@ -618,8 +776,8 @@ existing collectors. Python and ProximaDB consume the shared physical reader
 through the owned-batch seam and use their host's planner. [Embedded reader
 contract](modules/02d-embedded-published-reader.md)
 
-The fork uses its existing `lakehouse.agg_pullup` default. The stock PG19
-extension uses the same entry point with opt-in `lakehouse.agg_pullup=on`.
+The fork and the stock PG19 extension use the same entry point, with
+`lakehouse.agg_pullup` on by default in both (stock since 2026-12-17).
 Load the extension library before planning queries in a benchmark backend.
 
 The planner hook sees the top-level query only. A wrapper that adds nothing
@@ -1163,8 +1321,9 @@ relsize slice grounds the cost model in Iceberg metadata:
   per-backend memo landed. `dynamic` is a `USERSET` source by decision
   ([module 06d](modules/06d-planner-statistics-sources.md)): it plans with
   the calling user's own server options and user mapping, so no privilege
-  is crossed, and the operator-only `plan_rows_mode = metadata` remains
-  the calibrated sizing knob; under `dynamic` planning makes two catalog
+  is crossed. The operator-only `plan_rows_mode = metadata` applies only
+  under `recorded`; the planner skips it under `dynamic` (2026-12-17,
+  corrected from "remains the calibrated sizing knob"). Under `dynamic` planning makes two catalog
   requests per table per plan, and reads metadata and the manifests once
   per catalog pointer per backend ([module 06d](modules/06d-planner-statistics-sources.md)).
 - Local physical-cost tier (#111): complete samples publish the observed
@@ -1233,6 +1392,14 @@ remains SeaweedFS until the compose-swap slice lands.
 - No per-query online learning: the loop is batch retrain from telemetry, receipt-gated.
 
 ## Superseded
+
+2026-12-17 · The stock PG19 package shipped `lakehouse.agg_pullup` off
+(opt-in since #141). It is now on by default, as in the fork, because
+the missing decorrelated plan is PostgreSQL's and applies equally to
+stock (§2, "Why object storage needs the rewrite"). §6.5 also said
+`plan_rows_mode = metadata` "remains the calibrated sizing knob" under
+the `dynamic` source. The planner skips it under `dynamic`, so it
+applies only under `recorded`.
 
 2026-12-16 · §5 entry 4 previously charged sorting without pricing hash
 build, probe or batch I/O. In a two-row-per-key test at 64 KiB the

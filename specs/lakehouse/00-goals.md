@@ -54,6 +54,15 @@
 - **No query engine replacement.** The Postgres executor stays the executor; we do
   not embed DuckDB for general planning (embedding is evaluated as an alternative in
   [11-related-work.md](11-related-work.md) and rejected as primary path).
+  *Equivalence-proven planner rewrites inside the PostgreSQL planner are in
+  scope (2026-12-17).* PostgreSQL runs a correlated scalar aggregate subquery
+  as a per-row SubPlan and has no alternative plan to cost. Over object
+  storage each repeat can also reopen files and pay round trips that heap
+  rescans avoid through shared buffers and the OS page cache. A rewrite that
+  replaces the per-row repeats with one grouped scan supplies the missing
+  plan. PostgreSQL stays the planner and executor, and a matcher decline
+  keeps the original plan.
+  [Why the rewrite is warranted](19-query-shape-taxonomy-and-cost-model.md#why-object-storage-needs-the-rewrite)
 - **No Iceberg *catalog server* implementation.** We are a *client* of catalogs.
 - **No v1 support for** Iceberg views, procedures, partition-prog SQL, encryption
   (v3 envelope encryption is a fast-follow), multi-table REST transaction commits on
@@ -80,6 +89,11 @@
    SDK behaviors are layered on top.
 
 ## Superseded
+
+On 2026-12-17 the non-goal "No query engine replacement" gained a scope
+note. It could be read as excluding the extension's planner rewrites. The
+rewrites keep PostgreSQL as planner and executor and supply a plan shape it
+cannot produce for correlated aggregate subqueries, so they are in scope.
 
 On 2026-12-02 the earlier grouping of execution-engine integrations with future
 FORMAT implementations was superseded. Hosts can share Iceberg file semantics

@@ -28,17 +28,15 @@
 
 /*
  * operator gate for the correlated-aggregate pullup rewrite (spec 19 §5
- * remedy registry): ON by default; OFF restores the per-row SubPlan for
- * the q1/q6 shapes so A/B receipts (pullup x relsize, §6.5) can attribute
- * wins and an operator has an escape hatch if a shape misbehaves. This is
- * an OPERATOR gate only — it never participates in admission decisions
- * (the L2 doctrine: estimates and models never enable or disable rewrites).
+ * remedy registry): ON by default in the fork and the stock package alike.
+ * PostgreSQL has no decorrelated plan for a correlated scalar aggregate, so
+ * the gap is the same on stock PG19 (spec 19, "Why object storage needs the
+ * rewrite"). OFF restores the per-row SubPlan for A/B receipts and is an
+ * operator escape hatch if a shape misbehaves. This is an OPERATOR gate
+ * only — it never participates in admission decisions (the L2 doctrine:
+ * estimates and models never enable or disable rewrites).
  */
-#ifdef LAKEHOUSE_STOCK_FDW
-static bool lakehouse_agg_pullup_enabled = false;
-#else
 static bool lakehouse_agg_pullup_enabled = true;
-#endif
 
 void
 lakehouse_agg_pullup_guc_init(void)
