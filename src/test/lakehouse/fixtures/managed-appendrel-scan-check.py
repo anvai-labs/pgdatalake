@@ -1,16 +1,21 @@
 """Managed appendrel members read through the managed CustomScan (spec 22).
 
-A UNION ALL arm, an inheritance child and a partition-like child of a
-managed table are appendrel members. Before this check they ran as a plain
+A UNION ALL arm, an inheritance child and a partition of a managed table
+are appendrel members. Before this check they ran as a plain
 TableAM SeqScan that read every column of every file (TPC-DS q2 on the SF10
 managed twins: 130 s against 8.3 s for the foreign tables). Each member is
 now offered the serial LakehouseManagedScan with its own projection and
 pruning, as a foreign table's arm reads under a plain Append.
 
 Pinned here:
-- two UNION ALL arms and an inheritance child plan the CustomScan, project
-  their own columns, prune their own files, and return the foreign face's
-  rows;
+- two UNION ALL arms, an inheritance child and two partitions (a column
+  order unlike the parent's) plan the CustomScan, project their own columns,
+  prune their own files, and return the foreign face's rows; a generic plan
+  prunes a partition at run time;
+- lateral references (a lateral UNION ALL arm beside a managed or a heap
+  arm; a managed or foreign table under LEFT JOIN LATERAL; an outer-only
+  clause) are bound as nestloop parameters and never become the scan's
+  Iceberg predicate: results equal the heap copies.
 - a staged arm, an inherited UPDATE (every child is a result relation) and a
   row-marked statement keep the plain scan;
 - no member is offered a parallel-aware path.
@@ -52,15 +57,23 @@ def main():
         raise RuntimeError("the appendrel fixture requires Python assertions")
     ns = "apr_" + uuid4().hex[:12]
     name = "apr_" + uuid4().hex[:8]
-    tables = ("web", "cat")
+    tables = ("web", "cat", "pt01", "pt23")
     trino(f"CREATE SCHEMA iceberg.{ns}")
     try:
-        for t in tables:
+        for t in tables[:2]:
             trino(f"CREATE TABLE iceberg.{ns}.{t} (id bigint, day integer, amt decimal(9, 2), "
                   "note varchar) WITH (format_version = 2)")
             # One file per day: a day restriction prunes to one file.
             for day in range(4):
                 trino(f"INSERT INTO iceberg.{ns}.{t} SELECT {day} * 1000 + x, {day}, "
+                      f"CAST(x AS decimal(9, 2)), 'n' || CAST(x AS varchar) "
+                      f"FROM UNNEST(sequence(1, 250)) u(x)")
+        # Partitions declare their columns in another order than the parent.
+        for t, days in (("pt01", (0, 1)), ("pt23", (2, 3))):
+            trino(f"CREATE TABLE iceberg.{ns}.{t} (day integer, id bigint, amt decimal(9, 2), "
+                  "note varchar) WITH (format_version = 2)")
+            for day in days:
+                trino(f"INSERT INTO iceberg.{ns}.{t} SELECT {day}, {day} * 1000 + x, "
                       f"CAST(x AS decimal(9, 2)), 'n' || CAST(x AS varchar) "
                       f"FROM UNNEST(sequence(1, 250)) u(x)")
         sql("postgres", f"CREATE DATABASE {name} TEMPLATE template0 ENCODING 'UTF8' LOCALE 'C'")
@@ -73,7 +86,7 @@ def main():
                 f"CREATE USER MAPPING FOR CURRENT_USER SERVER s OPTIONS "
                 f"(s3_access_key '{S3_AK}', s3_secret_key '{S3_SK}')",
             ]
-            for t in tables:
+            for t in tables[:2]:
                 ddl += [f"CREATE FOREIGN TABLE f_{t} ({COLUMNS}) SERVER s OPTIONS (table '{ns}.{t}')",
                         f"CREATE TABLE m_{t} ({COLUMNS}) USING lakehouse",
                         f"SELECT lakehouse.attach_table('m_{t}'::regclass, '{ns}.{t}', 's')"]
@@ -83,8 +96,25 @@ def main():
                 # An inheritance child: the parent's own rows and the child's.
                 f"CREATE TABLE m_parent ({COLUMNS}) USING lakehouse",
                 f"SELECT lakehouse.attach_table('m_parent'::regclass, '{ns}.web', 's')",
-                f"CREATE TABLE m_child () INHERITS (m_parent) USING lakehouse",
+                "CREATE TABLE m_child () INHERITS (m_parent) USING lakehouse",
                 f"SELECT lakehouse.attach_table('m_child'::regclass, '{ns}.cat', 's')",
+                # A partitioned parent; partitions with their own column order.
+                f"CREATE TABLE m_pt ({COLUMNS}) PARTITION BY LIST (day)",
+                "CREATE TABLE m_pt01 (day integer, id bigint, amt numeric(9, 2), note varchar) "
+                "USING lakehouse",
+                f"SELECT lakehouse.attach_table('m_pt01'::regclass, '{ns}.pt01', 's')",
+                "ALTER TABLE m_pt ATTACH PARTITION m_pt01 FOR VALUES IN (0, 1)",
+                "CREATE TABLE m_pt23 (day integer, id bigint, amt numeric(9, 2), note varchar) "
+                "USING lakehouse",
+                f"SELECT lakehouse.attach_table('m_pt23'::regclass, '{ns}.pt23', 's')",
+                "ALTER TABLE m_pt ATTACH PARTITION m_pt23 FOR VALUES IN (2, 3)",
+                # Heap copies: the reference for every lateral case.
+                "CREATE TABLE h_web AS SELECT * FROM f_web",
+                "CREATE TABLE h_cat AS SELECT * FROM f_cat",
+                "CREATE TABLE t0 (x integer, k integer)",
+                "INSERT INTO t0 VALUES (1, 2), (5, 3)",
+                "CREATE TABLE t1 (x bigint)",
+                "INSERT INTO t1 VALUES (1), (5)",
             ]
             sql(name, "; ".join(ddl))
 
@@ -131,6 +161,61 @@ def main():
                                     "UNION ALL SELECT id FROM f_cat WHERE day = 3").split())
             assert inh_rows == want, "inheritance rows"
 
+            # Partitions: members with a column order unlike the parent's.
+            pt = "SELECT id, amt FROM m_pt WHERE day IN (1, 2)"
+            text = plan(name, pt)
+            assert member_scans(text) == {"m_pt01": MANAGED, "m_pt23": MANAGED}, text
+            pt_rows = sorted(sql(name, pt).split("\n"))
+            want = sorted(sql(name, "SELECT id, amt FROM f_web WHERE day IN (1, 2)").split("\n"))
+            assert pt_rows == want and len(pt_rows) == 500, "partition rows"
+            # A generic plan prunes a partition at run time.
+            generic = sql(name, "SET plan_cache_mode = force_generic_plan; "
+                                "PREPARE pq(integer) AS SELECT count(*) FROM m_pt WHERE day = $1; "
+                                "EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF) EXECUTE pq(2); "
+                                "EXECUTE pq(2)")
+            assert "Subplans Removed: 1" in generic and MANAGED in generic, generic
+            assert generic.strip().splitlines()[-1].strip() == "250", generic
+
+            # Lateral references are nestloop parameters, never predicate
+            # columns; the heap copies are the reference.
+            lateral_cases = {
+                # Both arms managed, the outer reference in one.
+                "lateral-union": ("SELECT count(*), sum(u.y) FROM t0 CROSS JOIN LATERAL "
+                                  "(SELECT a.amt + t0.x AS y, a.day FROM {0}_web a "
+                                  "UNION ALL SELECT c.amt, c.day FROM {0}_cat c) u WHERE u.day = 2"),
+                # A heap arm beside a managed one, the reference in either.
+                "lateral-heap-arm": ("SELECT count(*), sum(u.y) FROM t0 CROSS JOIN LATERAL "
+                                     "(SELECT a.amt AS y, a.day FROM {0}_web a "
+                                     "UNION ALL SELECT c.amt + t0.x, c.day FROM h_cat c) u WHERE u.day = 2"),
+                "lateral-managed-arm": ("SELECT count(*), sum(u.y) FROM t0 CROSS JOIN LATERAL "
+                                        "(SELECT a.amt + t0.x AS y, a.day FROM {0}_web a "
+                                        "UNION ALL SELECT c.amt, c.day FROM h_cat c) u WHERE u.day = 2"),
+                # A base relation under LEFT JOIN LATERAL.
+                "lateral-base": ("SELECT t1.x, count(*), sum(s.y) FROM t1 LEFT JOIN LATERAL "
+                                 "(SELECT COALESCE(a.amt + t1.x, -1) AS y FROM {0}_web a "
+                                 "WHERE a.day = 2) s ON true GROUP BY 1 ORDER BY 1"),
+                # An outer-only clause: t0.k has the attribute number of the
+                # table's day; read as day = 2 it would prune three files.
+                "outer-only-clause": ("SELECT t0.x, count(s.id) FROM t0 LEFT JOIN LATERAL "
+                                      "(SELECT a.id FROM {0}_web a WHERE t0.k = 2) s ON true "
+                                      "GROUP BY 1 ORDER BY 1"),
+            }
+            lateral = {}
+            for case, query in lateral_cases.items():
+                want = sql(name, query.format("h"))
+                for face in ("m", "f"):
+                    got_rows = sql(name, query.format(face))
+                    assert got_rows == want, (case, face, got_rows, want)
+                lateral[case] = want.split()
+            text = plan(name, lateral_cases["lateral-union"].format("m"))
+            scans = member_scans(text)
+            assert (scans.get("m_web"), scans.get("m_cat")) == (MANAGED, MANAGED), text
+            assert "(a.amt + (t0.x)::numeric)" in text, text
+            text = plan(name, lateral_cases["lateral-base"].format("m"))
+            assert member_scans(text).get("m_web") == MANAGED, text
+            assert re.findall(r"\d+", " ".join(lateral["outer-only-clause"])) == \
+                ["1", "1000", "5", "0"], lateral
+
             # A staged arm reads base plus delta: plain scan.
             staged = ("SELECT u.amt FROM (SELECT amt, day FROM m_web "
                       "UNION ALL SELECT amt, day FROM m_staged) u WHERE u.day = 2")
@@ -144,14 +229,17 @@ def main():
             assert staged_rows == arms, ("staged rows", len(staged_rows), len(arms))
 
             # An inherited UPDATE makes every child a result relation: the
-            # positioned write decodes the plain scan's synthetic ctid.
+            # positioned write decodes the plain scan's synthetic ctid. (The
+            # children's ctid and tableoid references decline first; the
+            # result-relation check is a second guard this cannot tell apart.)
             text = sql(name, "EXPLAIN (COSTS OFF) UPDATE m_parent SET note = 'x' WHERE day = 0")
             assert MANAGED not in text, text
             text = sql(name, "EXPLAIN (COSTS OFF) SELECT id FROM m_parent WHERE day = 0 FOR UPDATE")
             assert MANAGED not in text, text
 
             print(json.dumps({"case": "managed-appendrel-scan", "union_rows": len(got),
-                              "files_per_arm": files, "inheritance_rows": len(inh_rows)}),
+                              "files_per_arm": files, "inheritance_rows": len(inh_rows),
+                              "partition_rows": len(pt_rows), "lateral": lateral}),
                   flush=True)
         finally:
             sql("postgres", f"DROP DATABASE {name} WITH (FORCE)")

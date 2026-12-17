@@ -879,10 +879,22 @@ lakehouse_GetForeignPaths(PlannerInfo *root, RelOptInfo *baserel,
 	 * executor — doc 06 §4 pushdown lands as its own slice).
 	 */
 	total_cost = lakehouse_foreign_scan_cost(baserel->rows, baserel->pages);
-	path = create_foreignscan_path(root, baserel, NULL,
-								   baserel->rows, 0,
-								   0.0, total_cost,
-								   NIL, NULL, NULL, NIL, NIL);
+
+	/*
+	 * Parameterized by the relation's lateral references, as core's SeqScan
+	 * is (createplan replaces them with nestloop Params).  No partial path
+	 * then: core offers none for a lateral relation either.
+	 */
+	{
+		ParamPathInfo *ppi = get_baserel_parampathinfo(root, baserel,
+													   baserel->lateral_relids);
+
+		path = create_foreignscan_path(root, baserel, NULL,
+									   ppi ? ppi->ppi_rows : baserel->rows, 0,
+									   0.0, total_cost,
+									   NIL, baserel->lateral_relids, NULL,
+									   NIL, NIL);
+	}
 
 	/*
 	 * The serial scan never runs inside a parallel section (spec 22 follow-up
@@ -907,7 +919,7 @@ lakehouse_GetForeignPaths(PlannerInfo *root, RelOptInfo *baserel,
 	 * per the path invariant (PostgreSQL asserts partial paths only on
 	 * parallel-safe rels — 13-review #7).
 	 */
-	if (!baserel->consider_parallel)
+	if (!baserel->consider_parallel || !bms_is_empty(baserel->lateral_relids))
 		return;
 
 	/*
@@ -1378,6 +1390,43 @@ lakehouse_projection_attrs(Bitmapset *used_attrs)
 	return projection_attrs;
 }
 
+
+static bool
+clause_mentions_other_rel(Node *node, void *context)
+{
+	Index		relid = *(Index *) context;
+
+	if (node == NULL)
+		return false;
+	if (IsA(node, Var))
+		return ((Var *) node)->varlevelsup != 0 ||
+			(Index) ((Var *) node)->varno != relid;
+	if (IsA(node, PlaceHolderVar))
+		return true;
+	return expression_tree_walker(node, clause_mentions_other_rel, context);
+}
+
+/*
+ * The clauses that mention no relation but `relid`: only these may become a
+ * scan's Iceberg predicate.  A lateral reference stays an outer relation's
+ * Var until createplan replaces it with a nestloop Param, and the predicate
+ * translator matches a Var by attribute number alone, so an outer
+ * `t.x = 5` would otherwise prune this table's files by its own column x.
+ */
+List *
+lakehouse_clauses_of_rel(List *clauses, Index relid)
+{
+	List	   *own = NIL;
+	ListCell   *lc;
+
+	foreach(lc, clauses)
+	{
+		if (!clause_mentions_other_rel((Node *) lfirst(lc), &relid))
+			own = lappend(own, lfirst(lc));
+	}
+	return own;
+}
+
 /*
  * Translate a list of actual scan_clauses (plain Exprs) into an Iceberg
  * pruning predicate JSON object `{"and":[...]}`, or NULL if no clause is
@@ -1482,14 +1531,14 @@ lakehouse_GetForeignPlan(PlannerInfo *root, RelOptInfo *baserel,
 	 * always did.  Keep the two apart: the scan drops only the shared one
 	 * when the proof no longer holds at its open (fdw_exec.c).
 	 */
-	foreach(lc, scan_clauses)
+	pred_clauses = lakehouse_clauses_of_rel(scan_clauses, baserel->relid);
+	foreach(lc, pred_clauses)
 	{
 		if (lakehouse_cte_pred_is_pushed((Expr *) lfirst(lc)))
 			has_pushed = true;
 		else
 			own_clauses = lappend(own_clauses, lfirst(lc));
 	}
-	pred_clauses = scan_clauses;
 	if (has_pushed)
 	{
 		exact_proof = lakehouse_stats_exact_proof(foreigntableid, selector);

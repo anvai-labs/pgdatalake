@@ -96,7 +96,8 @@ static void lakehouse_managed_rescan_custom_scan(CustomScanState *node);
 static void lakehouse_managed_explain_custom_scan(CustomScanState *node,
 												  List *ancestors,
 												  ExplainState *es);
-static CustomPath *lakehouse_managed_make_path(RelOptInfo *rel,
+static CustomPath *lakehouse_managed_make_path(PlannerInfo *root,
+											   RelOptInfo *rel,
 											   Cost startup_cost,
 											   Cost total_cost,
 											   char *pred_json,
@@ -304,7 +305,13 @@ lakehouse_managed_set_rel_pathlist(PlannerInfo *root,
 			n_visible++;
 	}
 
-	pred_json = lakehouse_build_predicate_json(tupdesc, scan_clauses, bound ? rti : 0);
+	{
+		/* A lateral reference is not this table's column (fdw_plan.c). */
+		List	   *own = lakehouse_clauses_of_rel(scan_clauses, rti);
+
+		pred_json = lakehouse_build_predicate_json(tupdesc, own, bound ? rti : 0);
+		list_free(own);
+	}
 	projection_attrs = lakehouse_projection_attrs(used_attrs);
 
 	/*
@@ -336,7 +343,7 @@ lakehouse_managed_set_rel_pathlist(PlannerInfo *root,
 	narrows = pred_json != NULL ||
 		(projection_attrs != NIL && list_length(projection_attrs) < n_visible);
 	parallel_ok = !bound && !appendrel_member && rel->consider_parallel &&
-		!root->parse->hasModifyingCTE;
+		bms_is_empty(rel->lateral_relids) && !root->parse->hasModifyingCTE;
 	if (!narrows && !parallel_ok)
 	{
 		list_free(scan_clauses);
@@ -381,7 +388,7 @@ lakehouse_managed_set_rel_pathlist(PlannerInfo *root,
 		}
 		if (parallel_workers > 0)
 		{
-			CustomPath *ppath = lakehouse_managed_make_path(rel, startup_cost,
+			CustomPath *ppath = lakehouse_managed_make_path(root, rel, startup_cost,
 															total_cost, pred_json,
 															projection_attrs, false);
 			double		divisor;
@@ -407,7 +414,7 @@ lakehouse_managed_set_rel_pathlist(PlannerInfo *root,
 
 	if (narrows)
 	{
-		cpath = lakehouse_managed_make_path(rel, startup_cost, total_cost,
+		cpath = lakehouse_managed_make_path(root, rel, startup_cost, total_cost,
 											pred_json, projection_attrs, bound);
 		add_path(rel, &cpath->path);
 	}
@@ -421,7 +428,8 @@ lakehouse_managed_set_rel_pathlist(PlannerInfo *root,
  * parallel_safe false); the planner hook marks its parallel twin.
  */
 static CustomPath *
-lakehouse_managed_make_path(RelOptInfo *rel, Cost startup_cost, Cost total_cost,
+lakehouse_managed_make_path(PlannerInfo *root, RelOptInfo *rel,
+							Cost startup_cost, Cost total_cost,
 							char *pred_json, List *projection_attrs, bool cut_candidate)
 {
 	CustomPath *cpath = makeNode(CustomPath);
@@ -429,11 +437,21 @@ lakehouse_managed_make_path(RelOptInfo *rel, Cost startup_cost, Cost total_cost,
 	cpath->path.pathtype = T_CustomScan;
 	cpath->path.parent = rel;
 	cpath->path.pathtarget = rel->reltarget;
-	cpath->path.param_info = NULL;
+
+	/*
+	 * Parameterized by the relation's lateral references, as core's SeqScan
+	 * is: createplan then replaces them with nestloop Params in the target
+	 * list and quals.  An unparameterized path would evict the SeqScan and
+	 * leave the outer Vars unbound (a lateral UNION ALL arm, a LEFT JOIN
+	 * LATERAL subquery).
+	 */
+	cpath->path.param_info = get_baserel_parampathinfo(root, rel,
+													   rel->lateral_relids);
 	cpath->path.parallel_aware = false;
 	cpath->path.parallel_safe = false;
 	cpath->path.parallel_workers = 0;
-	cpath->path.rows = rel->rows;
+	cpath->path.rows = cpath->path.param_info ?
+		cpath->path.param_info->ppi_rows : rel->rows;
 	cpath->path.pathkeys = NIL;
 	cpath->path.startup_cost = startup_cost;
 	cpath->path.total_cost = total_cost;
