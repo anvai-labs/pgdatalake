@@ -98,7 +98,11 @@ def compare(before, after):
                                    "statement": [s["catalog"] for s in q_after["samples"]],
                                    **{k: s_after[k] for k in ("median_s", "range_s", "samples")}},
                          "digest": list(s_before["digest"]) if isinstance(s_before["digest"], tuple)
-                         else s_before["digest"]})
+                         else s_before["digest"],
+                         # equal digests of rows that are all NULL prove little
+                         "result_check": ("vacuous" if any(x.get("null_only") for x in
+                                                           q_before["samples"] + q_after["samples"])
+                                          else "rows")})
     return {"before": {k: before[k] for k in ("arm", "build", "settings")},
             "after": {k: after[k] for k in ("arm", "build", "settings")},
             "totals": {"before": totals(before), "after": totals(after)},
@@ -159,6 +163,7 @@ def measure_database(cur, label, database, queries, samples, digest):
             wall = time.perf_counter() - start
             cur.execute("SELECT lakehouse.request_stats()::text")
             runs.append({"wall_s": round(wall, 3), "rows": len(rows), "digest": digest(rows),
+                         "null_only": all(value is None for row in rows for value in row),
                          "catalog": catalog_counts(json.loads(cur.fetchone()[0]))})
         record["queries"].append({"query": number, "plan": plan, "samples": runs})
         print(f"{label} q{number}: plan {plan['catalog_config_gets']}+{plan['catalog_load_table_gets']}, "

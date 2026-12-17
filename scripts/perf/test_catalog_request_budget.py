@@ -78,6 +78,14 @@ class CompareTests(unittest.TestCase):
         self.assertEqual(receipt["queries"][0]["after"]["statement"][1]["catalog_config_gets"], 0)
         self.assertIn("| sf1 | q4 | 5+5 | 1+5 | 6+10 | 1+10 | 6+10 | 0+10 |", table(receipt))
 
+    def test_compare_marks_a_null_only_result_as_a_vacuous_check(self):
+        before, after = arm("tip", (5, 5), [(6, 10)]), arm("branch", (1, 5), [(1, 10)])
+        receipt = compare(before, after)
+        self.assertEqual([row["result_check"] for row in receipt["queries"]], ["rows", "rows"])
+        after["databases"][0]["queries"][1]["samples"][0]["null_only"] = True
+        receipt = compare(before, after)
+        self.assertEqual([row["result_check"] for row in receipt["queries"]], ["rows", "vacuous"])
+
     def test_compare_refuses_different_results(self):
         with self.assertRaisesRegex(ValueError, "results differ"):
             compare(arm("tip", (5, 5), [(6, 10)]), arm("branch", (1, 5), [(1, 10)], digest="other"))
