@@ -122,6 +122,26 @@ def plan_scan(plan):
         return plan["Plans"][0]
     return plan
 
+def check_read_window_default(db):
+    values = sql(db, """
+        LOAD 'anvai_lake_fdw';
+        SELECT setting || '|' || source FROM pg_settings
+        WHERE name = 'lakehouse.read_window_growth';
+        SET lakehouse.read_window_growth = off;
+        SET lakehouse.read_window_growth TO DEFAULT;
+        SHOW lakehouse.read_window_growth;
+        BEGIN;
+        SET lakehouse.read_window_growth = bulk;
+        SHOW lakehouse.read_window_growth;
+        ROLLBACK;
+        SHOW lakehouse.read_window_growth;
+        SET lakehouse.read_window_growth = auto;
+        RESET lakehouse.read_window_growth;
+        SHOW lakehouse.read_window_growth;
+    """)
+    assert values.splitlines() == ["budgeted|default", "budgeted", "bulk", "budgeted", "budgeted"], values
+
+
 def check_decode_batch_rows(db):
     values = sql(db, """
         LOAD 'anvai_lake_fdw';
@@ -158,6 +178,7 @@ def main():
         sql(db, "CREATE EXTENSION lakehouse")
         extension_version = sql(db, "SELECT extversion FROM pg_extension WHERE extname='lakehouse'")
         assert extension_version == "1.5-fdw"
+        check_read_window_default(db)
         check_decode_batch_rows(db)
         assert sql(db, "SELECT count(*) FROM pg_am WHERE amname='lakehouse'") == "0"
         assert sql(db, "SELECT to_regclass('lakehouse.lakehouse_delta_segments') IS NULL") == "t"

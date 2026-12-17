@@ -91,7 +91,7 @@ impl<'a> VisibleScanRequest<'a> {
             max_outstanding_batches,
             max_retained_bytes,
             cancellation: ReadCancellation::default(),
-            read_window_growth: ReadWindowGrowth::Off,
+            read_window_growth: ReadWindowGrowth::default(),
         }
     }
 }

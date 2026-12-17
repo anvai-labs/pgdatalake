@@ -157,10 +157,9 @@ impl WindowBudget {
 }
 
 /// Controls growth of bounded Parquet read windows for a projected file scan.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ReadWindowGrowth {
-    #[default]
     Off,
     On,
     /// Start with ordinary windows and allow growth on a later physical batch pull.
@@ -172,7 +171,16 @@ pub enum ReadWindowGrowth {
     Bulk,
 }
 
+impl Default for ReadWindowGrowth {
+    fn default() -> Self {
+        Self::DEFAULT
+    }
+}
+
 impl ReadWindowGrowth {
+    /// One default for host-facing scans. Explicit Off and fail-closed paths stay Off.
+    pub(crate) const DEFAULT: Self = Self::Budgeted;
+
     /// Footer IO precedes knowledge of the row groups. Both queued and
     /// synchronous opens must make the same choice for a given task.
     pub(crate) fn prefetch_footer(self, continued: bool) -> bool {

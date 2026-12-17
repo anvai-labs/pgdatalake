@@ -162,9 +162,22 @@ pub const PG_DATALAKE_WINDOW_AUTO: i32 = 2;
 pub const PG_DATALAKE_WINDOW_BUDGETED: i32 = 3;
 pub const PG_DATALAKE_WINDOW_BULK: i32 = 4;
 
+/// Boot value shared with direct, recorded and Python scans. RESET must
+/// restore the reader policy, independent of the current backend override.
+#[no_mangle]
+pub const extern "C" fn pg_datalake_core_read_window_growth_default() -> i32 {
+    match ReadWindowGrowth::DEFAULT {
+        ReadWindowGrowth::Off => PG_DATALAKE_WINDOW_OFF,
+        ReadWindowGrowth::On => PG_DATALAKE_WINDOW_ON,
+        ReadWindowGrowth::Auto => PG_DATALAKE_WINDOW_AUTO,
+        ReadWindowGrowth::Budgeted => PG_DATALAKE_WINDOW_BUDGETED,
+        ReadWindowGrowth::Bulk => PG_DATALAKE_WINDOW_BULK,
+    }
+}
+
 // Backend-local GUC, snapshotted once for each PostgreSQL scan.
 static READ_WINDOW_GROWTH: std::sync::atomic::AtomicI32 =
-    std::sync::atomic::AtomicI32::new(PG_DATALAKE_WINDOW_BUDGETED);
+    std::sync::atomic::AtomicI32::new(pg_datalake_core_read_window_growth_default());
 
 fn read_window_growth_mode(code: i32) -> ReadWindowGrowth {
     match code {
@@ -5274,6 +5287,10 @@ mod tests {
 
     #[test]
     fn read_window_growth_abi_codes() {
+        assert_eq!(
+            read_window_growth_mode(pg_datalake_core_read_window_growth_default()),
+            ReadWindowGrowth::default()
+        );
         assert_eq!(read_window_growth_mode(0), ReadWindowGrowth::Off);
         assert_eq!(read_window_growth_mode(1), ReadWindowGrowth::On);
         assert_eq!(read_window_growth_mode(2), ReadWindowGrowth::Auto);
