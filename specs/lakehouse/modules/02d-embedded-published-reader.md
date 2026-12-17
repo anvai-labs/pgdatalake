@@ -446,12 +446,57 @@ The [Iceberg join planning proposal](08e-iceberg-join-tiles.md#host-and-kernel-c
 The first implementation supports a strict signed 64-bit inner equijoin on
 published Iceberg data. `PublishedTable::prepare_integer_join` takes a scoped
 probe request, a probe field ID and an iterator of authorized, post-filter
-Arrow build-key batches. It seals a constant-space min/max at successful EOF.
+Arrow build-key batches. It seals a bounded key summary at successful EOF.
 An empty or all-NULL domain keeps the ordinary scan. Unknown file or footer
 bounds preserve the affected unit. The ordinary host join still resolves
 NULLs, duplicates and exact equality. File stats on the plan and group stats
 on each stream can be consumed without PostgreSQL. Python and ProximaDB
 remain separate adapter qualification targets.
+
+#### Choosing a set or a range at build completion
+
+The [shared reader](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/published_reader.rs)
+chooses physical coverage from the actual non-NULL build keys. This decision
+runs once per eligible equality edge after the build succeeds. It needs no
+sample, extra build scan, plan change or event capture.
+
+| Complete input | Coverage offered |
+|---|---|
+| Empty or all NULL | Ordinary scan |
+| Up to 64 integer observations with a gap after sorting and deduplicating | Existing integer membership predicate |
+| Consecutive keys, one distinct key, or more than 64 observations | Inclusive minimum and maximum |
+| PostgreSQL parallel hash or finite date keys | Existing merged range |
+
+For the PostgreSQL set path, require a unique field match and
+[lossless conversion](../../../src/backend/access/lakehouse/fdw_stats.c)
+for **every projected probe column** in the open scan's Iceberg schema.
+Check once per serial probe, on demand, when a completed integer build
+has at least two distinct keys and fits the cap. Resolve each projected name
+against the open schema, even for cached plans and recorded statistics.
+The check never walks data files or sums row counts. A scan under LIMIT 0
+does no projection proof. If the proof fails, keep the previous range
+coverage. A built-in input function can still raise an error on a row in a
+gap. For example, converting
+an Iceberg int to smallint can overflow, and an Iceberg string can contain
+a NUL that PostgreSQL text rejects. Unprojected columns need no conversion.
+This check governs the additional exclusions inside the range.
+
+The cap counts duplicates before deduplication. Retain up to 512 bytes of
+key values per eligible serial PostgreSQL integer slot, at most 4 KiB across
+eight slots on a probe. The reader also holds a bounded temporary summary
+and the installed predicate. Keep updating extrema even after the cap.
+A 65th observation discards the set option for that edge, even if the
+new key lies inside the range. Never send a partial list to the reader.
+
+The set follows the same physical checks as positive integer membership,
+including identity partitions, file bounds, Parquet group bounds and
+[eligible optional evidence](#optional-acceleration-contract). A packed Bloom
+filter can cost a separate read under the usual reader policy. Widely
+overlapping file and group ranges can leave all work in place.
+Deduplication affects coverage alone. The host still evaluates the join
+with original row multiplicities after deletes. Embedded Python callers
+can supply the equivalent necessary set explicitly with `IntegerIn`.
+Python does not discover joins or collect build keys automatically.
 
 #### PostgreSQL runtime join pruning · 2026-12-13
 
@@ -475,7 +520,7 @@ Managed base-plus-overlay cuts still require a separate proof.
   equality across int2, int4 and int8, or date equality with date. Convert
   PostgreSQL dates to Unix days. A non-finite date disables its slot. A
   participant records non-NULL key extrema after build qualifications.
-  Combine independent completed ranges by intersection. A file or row group
+  Combine independent completed predicates by intersection. A file or row group
   is skipped only on proof of disjointness. An empty or all-NULL build
   contributes no range. Keys never go into a provider request.
 - **Parallel.** The leader publishes each slot's probe attribute, build node,
@@ -525,8 +570,8 @@ same-type integer key. The host proves operator semantics and supplies keys
 from the build after its visibility rules, security barriers and applicable
 filters. Tap the build already required by the join where possible. If the
 host must materialize, replay or spill build rows for the exact join, charge
-that work to the candidate. The kernel reduces each batch to the inclusive
-minimum and maximum of non-NULL keys. Seal the reduction after every expected
+that work to the candidate. The kernel tracks extrema and retains up to 64 non-NULL keys
+across all batches and partitions. Seal the reduction after every expected
 partition reaches successful EOF, including empty partitions. A cancelled,
 failed or partial producer cannot seal a domain. Propagate demanded failures
 and cancellation. A complete all-NULL or empty build may suppress probe work
@@ -534,10 +579,9 @@ only after the host qualifies that shortcut, including its error semantics.
 
 For example, two partitions emit keys 2 and 44. Starting the probe with
 `[2,2]` after only the first partition can lose the match at 44. The sealed
-interval `[2,44]` keeps a group spanning 8–9 even though neither build key
-matches it. The exact join removes false positives and preserves duplicate
-matches. A compact set of keys could exclude that group in a later variant
-if it pays for its larger build and memory cost. Decline preserved-side
+set `{2,44}` skips a group spanning 8–9 that the interval `[2,44]` keeps.
+The exact join removes false positives and preserves duplicate matches.
+Decline preserved-side
 outer joins, anti joins, null-safe comparisons, volatile expressions and
 unproved type conversions in the first implementation.
 
@@ -572,7 +616,7 @@ before ending the stream. A closed channel alone cannot certify success.
 ```text
 authorized build partitions       one invocation             pinned probe
   2   batch(2)  done  ---+
-  0   empty     done  ---+--> Rust range + completion set
+  0   empty     done  ---+--> Rust summary + completion set
   1   batch(44) done  ---+          |
                             all done + clean EOF
                                     +--> existing field-ID and delete checks
@@ -589,7 +633,7 @@ optimization. A valid empty or all-NULL build keeps full coverage. The old
 `prepare_integer_join` remains the trusted single-producer adapter, with its
 existing successful iterator EOF contract.
 
-The reader keeps a single combined range and one completion flag per
+The reader keeps one combined key summary and one completion flag per
 partition (at most 65,535 flags). It retains no previous Arrow batch. Hosts
 budget their own producer queues, handle cancellation while blocked and
 fence stale deliveries.
@@ -1106,6 +1150,12 @@ validator policy, Arrow leases and cache scope unchanged. A caller that
 requires retry equivalence must bind the exact predicate to its job.
 
 ## Superseded
+
+2026-12-16 · The original runtime join filter retained only extrema.
+A range cannot exclude interior gaps. Reuse bounded integer membership
+for small sparse completed builds in the Rust reader and serial PostgreSQL
+adapter. PostgreSQL parallel participants still exchange only extrema,
+counts and validity state.
 
 2026-12-16 · The initial Python adapter deferred set offers. The shared
 Reader now handles bounded positive membership for both Python routes,

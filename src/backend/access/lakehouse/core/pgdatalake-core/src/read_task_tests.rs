@@ -2901,6 +2901,8 @@ fn completed_integer_build_prunes_the_pinned_inventory_and_keeps_exact_rechecks(
         }
         for (keys, expected) in [
             (vec![Some(21), None, Some(21)], vec![21]),
+            // Key 9 puts the first file inside the envelope but outside the set.
+            (vec![Some(21), None, Some(9), Some(21)], vec![21]),
             (vec![Some(11), Some(21)], vec![11, 21]),
             (vec![None], vec![]),
         ] {

@@ -1,6 +1,6 @@
 //! Execution-local completion tracking for the published reader. Interpretation
 //! of file metrics, field IDs and deletes stays in the admitted probe plan.
-use super::{IntegerBuildRange, ReadCancellation, VisibleReadError};
+use super::{IntegerBuildDomain, ReadCancellation, VisibleReadError};
 use arrow::array::Int64Array;
 use std::num::NonZeroU16;
 
@@ -27,8 +27,8 @@ where
     pub(super) fn reduce(
         self,
         token: &ReadCancellation,
-    ) -> Result<IntegerBuildRange, VisibleReadError> {
-        let mut domain = IntegerBuildRange::default();
+    ) -> Result<IntegerBuildDomain, VisibleReadError> {
+        let mut domain = IntegerBuildDomain::default();
         let mut completed = vec![false; usize::from(self.partitions.get())];
         let mut events = self.events.into_iter();
         loop {
@@ -64,5 +64,40 @@ where
             ));
         }
         Ok(domain)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::IntegerBuildDomain;
+    use crate::scan::ScanPredicate;
+
+    #[test]
+    fn sparse_only_for_complete_bounded_domains_with_gaps() {
+        let mut domain = IntegerBuildDomain::default();
+        assert!(domain.pruning_predicate("k").is_none());
+        for key in [-1, 0, 1, 1, -1] {
+            domain.include(key);
+            assert!(matches!(
+                domain.pruning_predicate("k"),
+                Some(ScanPredicate::PruningOnly(_))
+            ));
+        }
+        let mut domain = IntegerBuildDomain::default();
+        for _ in 0..63 {
+            domain.include(i64::MAX);
+        }
+        domain.include(i64::MIN);
+        let Some(ScanPredicate::IntegerIn { keys, .. }) = domain.pruning_predicate("k") else {
+            panic!("expected sparse membership at the cap");
+        };
+        assert_eq!(keys.values(), [i64::MIN, i64::MAX]);
+        domain.include(0);
+        assert!(matches!(
+            domain.pruning_predicate("k"),
+            Some(ScanPredicate::PruningOnly(_))
+        ));
+        assert_eq!(domain.keys, 65);
+        assert_eq!(domain.retained.len(), 64);
     }
 }

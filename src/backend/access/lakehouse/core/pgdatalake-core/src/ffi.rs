@@ -223,7 +223,7 @@ pub struct ScanSession {
     completed_visible_file: Arc<AtomicBool>,
     tile_end: usize,
     join_hint: Option<crate::scan::ScanPredicate>,
-    join_build: crate::published_reader::IntegerBuildRange,
+    join_build: crate::published_reader::IntegerBuildDomain,
     read_coalescing: bool,
     group_read_policy: GroupReadPolicy,
     parallel_small_ranges: bool,
@@ -270,7 +270,7 @@ impl ScanSession {
             completed_visible_file: Arc::default(),
             tile_end: 0,
             join_hint: None,
-            join_build: crate::published_reader::IntegerBuildRange::default(),
+            join_build: crate::published_reader::IntegerBuildDomain::default(),
             group_read_policy: GroupReadPolicy::from_settings(
                 READ_GROUP_GAP.load(std::sync::atomic::Ordering::Relaxed),
                 READ_GROUP_THRESHOLD.load(std::sync::atomic::Ordering::Relaxed),
@@ -588,6 +588,80 @@ pub struct PgDatalakeScanPredicateGuard {
     pub exact_fields: *const c_char,
     pub fallback_json: *const c_char,
     pub fallback_used: *mut bool,
+}
+
+// Schema alone must suffice. Reading column statistics here would sum
+// record counts over the entire task inventory for each projected column.
+fn projected_types(
+    schema: &crate::catalog::metadata::Schema,
+    names: &[&str],
+) -> Option<Vec<(i32, u32, u32)>> {
+    // Index just the requested names. Do not retain a second copy of the
+    // schema or perform one scan of it per projected column.
+    let mut requested: std::collections::HashMap<_, _> =
+        names.iter().map(|&name| (name, None)).collect();
+    for field in &schema.fields {
+        if let Some(slot) = requested.get_mut(field.name.as_str()) {
+            if slot.is_some() {
+                return None;
+            }
+            let (code, precision, scale) = crate::stat_bounds::stat_type(&field.r#type);
+            *slot = Some((code as i32, precision, scale));
+        }
+    }
+    names
+        .iter()
+        .map(|name| requested.get(name).copied().flatten())
+        .collect()
+}
+
+/// One requested name and its resolved schema type.
+#[repr(C)]
+pub struct PgDatalakeProjectedType {
+    pub name: *const c_char,
+    pub type_code: i32,
+    pub precision: u32,
+    pub scale: u32,
+}
+
+/// Resolve the open scan's projection in a single schema pass.
+///
+/// # Safety
+/// The session must be live or NULL. The array must contain `count`
+/// writable records with valid NUL-terminated names, disjoint from the
+/// session and name storage. NULL pointers decline the proof.
+#[no_mangle]
+pub unsafe extern "C" fn pg_datalake_scan_projection_types(
+    session: *const ScanSession,
+    columns: *mut PgDatalakeProjectedType,
+    count: usize,
+) -> bool {
+    let Some(s) = (unsafe { session.as_ref() }) else {
+        return false;
+    };
+    if columns.is_null() || count == 0 || count > s.read.schema().fields.len() {
+        return false;
+    }
+    let columns = unsafe { std::slice::from_raw_parts_mut(columns, count) };
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let mut names = Vec::with_capacity(count);
+        for column in columns.iter() {
+            if column.name.is_null() {
+                return None;
+            }
+            names.push(unsafe { CStr::from_ptr(column.name) }.to_str().ok()?);
+        }
+        projected_types(s.read.schema(), &names)
+    }));
+    let Ok(Some(types)) = result else {
+        return false;
+    };
+    for (column, (code, precision, scale)) in columns.iter_mut().zip(types) {
+        column.type_code = code;
+        column.precision = precision;
+        column.scale = scale;
+    }
+    true
 }
 
 fn exact_fields_hold(schema: &crate::catalog::metadata::Schema, proof: &str) -> bool {
@@ -970,6 +1044,49 @@ pub unsafe extern "C" fn pg_datalake_join_add_range(
     }
 }
 
+/// Add one complete serial integer build, preserving other installed hints.
+/// A rejected offer leaves the scan unchanged.
+///
+/// # Safety
+/// The caller owns the session, supplies a NUL-terminated field name and
+/// all `count` non-NULL keys of this edge after successful build EOF.
+#[no_mangle]
+pub unsafe extern "C" fn pg_datalake_join_add_keys(
+    session: *mut ScanSession,
+    field: *const c_char,
+    keys: *const i64,
+    count: usize,
+) -> bool {
+    let Some(s) = (unsafe { session.as_mut() }) else {
+        return false;
+    };
+    if field.is_null()
+        || keys.is_null()
+        || !(1..=crate::published_reader::pruning::PG_DATALAKE_INTEGER_SET_MAX).contains(&count)
+    {
+        return false;
+    }
+    let candidate = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let mut domain = crate::published_reader::IntegerBuildDomain::default();
+        for &key in unsafe { std::slice::from_raw_parts(keys, count) } {
+            domain.include(key);
+        }
+        let name = unsafe { CStr::from_ptr(field) }.to_str().ok()?;
+        crate::scan::join_domain_narrowed(
+            s.read.schema(),
+            s.join_hint.clone(),
+            name,
+            &domain,
+            false,
+        )
+    }));
+    let Ok(Some(hint)) = candidate else {
+        return false;
+    };
+    s.join_hint = Some(hint);
+    true
+}
+
 /// Remove any runtime join ranges installed on `session` so subsequent opens
 /// and task checks read the full pinned inventory.
 ///
@@ -1054,7 +1171,7 @@ pub unsafe extern "C" fn pg_datalake_scan_file_open_request(
 pub unsafe extern "C" fn pg_datalake_scan_file_open_rewind(session: *mut ScanSession) {
     if let Some(session) = unsafe { session.as_mut() } {
         session.join_hint = None;
-        session.join_build = crate::published_reader::IntegerBuildRange::default();
+        session.join_build = crate::published_reader::IntegerBuildDomain::default();
         session.tile_end = 0;
         session.file_open.reset();
         // A detached old row handle cannot mark a rewound scan.
@@ -5135,6 +5252,25 @@ pub unsafe extern "C" fn pg_datalake_write_free(ws: *mut WriteSession) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn projected_types_need_only_a_unique_schema_field() {
+        let schema = serde_json::from_str(
+            r#"{"type":"struct","schema-id":7,"fields":[
+                {"id":1,"name":"k","required":false,"type":"long"},
+                {"id":2,"name":"v","required":false,"type":"decimal(15, 2)"},
+                {"id":3,"name":"k","required":true,"type":"int"},
+                {"id":4,"name":"i","required":false,"type":"int"}]}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            projected_types(&schema, &["i", "v"]),
+            Some(vec![(1, 0, 0), (11, 15, 2)])
+        );
+        for missing in ["k", "V", "missing"] {
+            assert_eq!(projected_types(&schema, &["v", missing]), None);
+        }
+    }
 
     #[test]
     fn read_window_growth_abi_codes() {

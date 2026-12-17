@@ -648,9 +648,22 @@ pub(crate) fn join_range_narrowed(
     hi: i64,
     is_date: bool,
 ) -> Option<ScanPredicate> {
-    use crate::catalog::metadata::IcebergType as IT;
-    use ScanPredicate::{And, Ge, Le, PruningOnly};
+    let range = crate::published_reader::IntegerBuildDomain::range(lo, hi);
+    join_domain_narrowed(schema, hint, field, &range, is_date)
+}
 
+#[cfg(any(test, feature = "host-integration"))]
+pub(crate) fn join_domain_narrowed(
+    schema: &Schema,
+    hint: Option<ScanPredicate>,
+    field: &str,
+    domain: &crate::published_reader::IntegerBuildDomain,
+    is_date: bool,
+) -> Option<ScanPredicate> {
+    use crate::catalog::metadata::IcebergType as IT;
+    use ScanPredicate::And;
+
+    let (lo, hi) = domain.bounds?;
     if lo > hi {
         return None;
     }
@@ -662,23 +675,14 @@ pub(crate) fn join_range_narrowed(
     } else if !matches!(f.r#type, IT::Int | IT::Long) {
         return None;
     }
-    let range = PruningOnly(Box::new(And(vec![
-        Ge {
-            field: field.to_owned(),
-            value: lo.into(),
-        },
-        Le {
-            field: field.to_owned(),
-            value: hi.into(),
-        },
-    ])));
+    let next = domain.pruning_predicate(field)?;
     Some(match hint {
-        None => range,
+        None => next,
         Some(And(mut parts)) => {
-            parts.push(range);
+            parts.push(next);
             And(parts)
         }
-        Some(other) => And(vec![other, range]),
+        Some(other) => And(vec![other, next]),
     })
 }
 

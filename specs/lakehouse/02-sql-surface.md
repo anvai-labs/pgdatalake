@@ -325,7 +325,12 @@ JSON event. The server automatically applies
 `lakehouse.join_key_pruning` (`PGC_SUSET`, default on) on eligible serial
 and parallel inner/semi hash joins over `int2`/`int4`/`int8`/`date` keys
 (scoped and unscoped published scans, up to eight AND-composed bounds per
-probe scan).
+probe scan). A completed serial integer build can exclude gaps when it has
+at most 64 non-NULL observations, counting duplicates, and every projected
+probe column has a proven lossless conversion. Larger builds,
+dates and parallel hash retain their existing range policy.
+[Selection and limits](modules/02d-embedded-published-reader.md#choosing-a-set-or-a-range-at-build-completion)
+
 `lakehouse.nestloop_guard` (`PGC_USERSET`, default `on`) uses core's
 `join_path_setup_hook` to inspect bare lakehouse scans, `RTE_SUBQUERY`
 subroots, and flattened `UNION ALL` append parents (their members are reached

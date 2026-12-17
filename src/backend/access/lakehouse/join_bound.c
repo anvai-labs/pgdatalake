@@ -9,7 +9,8 @@
  * Once the build has completed, its smallest and largest key therefore bound
  * the probe: a file or row group whose key statistics lie outside [min, max]
  * holds no matching row.  PostgreSQL keeps the exact join; this only skips
- * work that cannot change the result.
+ * work that cannot change the result.  For a small serial integer build,
+ * retain all non-NULL keys so the reader can also skip gaps in the range.
  *
  * lakehouse.join_key_pruning (PGC_SUSET, default on) enables it:
  *
@@ -20,7 +21,7 @@
  *	The end of the build, in each process that read build rows, merges that
  *	process's [min, max] into the probe's filter slot: shared memory for a
  *	parallel hash join, the probe's own memory otherwise.
- *	Every probe pull (lakehouse_join_bound_pull) installs the completed ranges
+ *	Every probe pull (lakehouse_join_bound_pull) installs the completed hints
  *	into its scan session (fast-pathed out via join_bound_done once every
  *	attached build has completed for this pass).  Files are then skipped by
  *	their manifest bounds and row groups by their Parquet statistics.
@@ -34,7 +35,7 @@
  *	before reaching the PHJ_BUILD_HASH_INNER barrier (nodeHash.c), and pulls
  *	the probe only after it, so no participant installs before every merge is
  *	visible.  A serial hash join may pull one probe row before it builds
- *	(nodeHashjoin.c, HJ_BUILD_HASHTABLE); that pull precedes every range and
+ *	(nodeHashjoin.c, HJ_BUILD_HASHTABLE); that pull precedes every hint and
  *	reads unpruned, and so does the file it opened.  When a serial probe sits
  *	under an intermediate hash join, preserve_first_slot retries unpruned if
  *	pruning hides every row so a sibling build is never skipped on a false EOF.
@@ -104,6 +105,7 @@ typedef struct LakehouseJoinKey
 	bool		nonfinite;		/* this process saw a non-finite date */
 	int64		lo;				/* this process's observation */
 	int64		hi;
+	int64	   *values;			/* bounded serial integer prefix */
 	uint64		keys;			/* non-NULL keys this process observed */
 } LakehouseJoinKey;
 
@@ -479,6 +481,8 @@ observe_build(PlanState *node)
 				k->lo = key;
 			if (k->keys == 0 || key > k->hi)
 				k->hi = key;
+			if (k->values && k->keys < PG_DATALAKE_INTEGER_SET_MAX)
+				k->values[k->keys] = key;
 			k->keys++;
 		}
 		return slot;
@@ -513,6 +517,7 @@ attach_hash_join(HashJoinState *join)
 	bool		parallel_hash;
 	bool		preserve_first = false;
 	LakehouseJoinBuild binding = {0};
+	TupleDesc	probe_desc = NULL;
 	ListCell   *lc_probe,
 			   *lc_build;
 
@@ -554,15 +559,14 @@ attach_hash_join(HashJoinState *join)
 		if (probe != NULL && probe != candidate)
 			return;
 		probe = candidate;
+		probe_desc = RelationGetDescr(fs->ss.ss_currentRelation);
 		if (!parallel_hash && hops > 0)
 			preserve_first = true;
 		if (probe->n_join_filters + binding.nkeys >= LAKEHOUSE_JOIN_FILTERS_MAX)
 			return;
 		k = &binding.keys[binding.nkeys++];
 		k->probe_att = probe_att;
-		k->probe_column = NameStr(TupleDescAttr(
-												RelationGetDescr(fs->ss.ss_currentRelation),
-												probe_att - 1)->attname);
+		k->probe_column = NameStr(TupleDescAttr(probe_desc, probe_att - 1)->attname);
 		k->build_att = build_key->varattno;
 		k->build_type = build_key->vartype;
 		k->is_date = build_key->vartype == DATEOID;
@@ -573,6 +577,10 @@ attach_hash_join(HashJoinState *join)
 	oldcxt = MemoryContextSwitchTo(build_scan->ss.ps.state->es_query_cxt);
 	build = palloc(sizeof(*build));
 	*build = binding;
+	if (!parallel_hash)
+		for (int i = 0; i < build->nkeys; i++)
+			if (!build->keys[i].is_date)
+				build->keys[i].values = palloc_array(int64, PG_DATALAKE_INTEGER_SET_MAX);
 	probe->join_deps = lappend(probe->join_deps, build);
 	MemoryContextSwitchTo(oldcxt);
 	build->probe = probe;
@@ -770,7 +778,7 @@ lakehouse_join_bound_dsm_shutdown(LakehouseExecState *state)
  * the pass, join_bound_done short-circuits subsequent rows in O(1).
  */
 void
-lakehouse_join_bound_pull(LakehouseExecState *state)
+lakehouse_join_bound_pull(LakehouseExecState *state, TupleDesc desc)
 {
 	ListCell   *lc;
 	bool		before_first_pull = !state->probe_started;
@@ -811,6 +819,8 @@ lakehouse_join_bound_pull(LakehouseExecState *state)
 		{
 			LakehouseJoinKey *k = &build->keys[i];
 			uint64		keys;
+			bool		installed;
+			bool		complete_set;
 			int64		lo,
 						hi;
 
@@ -826,8 +836,27 @@ lakehouse_join_bound_pull(LakehouseExecState *state)
 				continue;
 			lo = (int64) pg_atomic_read_u64(&slots[k->slot].lo);
 			hi = (int64) pg_atomic_read_u64(&slots[k->slot].hi);
-			if (pg_datalake_join_add_range(state->session, k->probe_column,
-										   lo, hi, k->is_date))
+			/* Never offer a prefix, or one participant's subset of a build. */
+			complete_set = k->values && keys == k->keys &&
+				keys <= PG_DATALAKE_INTEGER_SET_MAX && lo < hi;
+
+			/*
+			 * A gap can contain a conversion error that the range would
+			 * expose. Check once on demand. Only a serial probe can offer a
+			 * set and its first rescan permanently retires pruning.
+			 */
+			if (complete_set && !state->join_projection_checked)
+			{
+				state->join_projection_exact = lakehouse_scan_projection_exact(state, desc);
+				state->join_projection_checked = true;
+			}
+			if (complete_set && state->join_projection_exact)
+				installed = pg_datalake_join_add_keys(state->session, k->probe_column,
+													  k->values, keys);
+			else
+				installed = pg_datalake_join_add_range(state->session, k->probe_column,
+													   lo, hi, k->is_date);
+			if (installed)
 			{
 				state->join_bound_active = true;
 				if (state->shared != NULL)
@@ -907,7 +936,7 @@ void
 lakehouse_join_bound_init(void)
 {
 	DefineCustomBoolVariable("lakehouse.join_key_pruning",
-							 "Use the completed hash build's key range to skip files and row groups of an Iceberg probe scan (serial and parallel joins).",
+							 "Use completed hash build keys or their range to skip files and row groups of an Iceberg probe scan.",
 							 NULL, &lakehouse_join_key_pruning, true,
 							 PGC_SUSET, 0, NULL, NULL, NULL);
 	previous_start = ExecutorStart_hook;
