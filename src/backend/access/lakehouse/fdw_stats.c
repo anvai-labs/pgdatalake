@@ -1,7 +1,10 @@
 /*---------------------------------------------------------------------------
- * Dynamic planner statistics for lakehouse foreign tables (spec 19 §6.5,
- * stats tiering): the snapshot's own manifest metrics as the planner's
- * statistics, read while planning.
+ * Dynamic planner statistics for lakehouse foreign tables and attached
+ * managed tables (spec 19 §6.5, stats tiering): the snapshot's own manifest
+ * metrics as the planner's statistics, read while planning. A managed table
+ * keeps its data as Iceberg, so the snapshot it reads sizes it as it sizes a
+ * foreign table; one whose snapshot is not its whole view (staged,
+ * capture-bound) keeps its recorded statistics.
  *
  * lakehouse.stats_source selects where planner statistics come from:
  *
@@ -60,6 +63,7 @@
 #include "miscadmin.h"
 #include "nodes/pathnodes.h"
 #include "nodes/plannodes.h"
+#include "optimizer/pathnode.h"
 #include "optimizer/planner.h"
 #include "parser/parsetree.h"
 #include "parser/parse_relation.h"
@@ -79,6 +83,10 @@
 #include "utils/typcache.h"
 
 #include "lakehouse_fdw.h"
+#ifndef LAKEHOUSE_STOCK_FDW
+#include "access/tableam.h"
+#include "lakehouse_tableam.h"
+#endif
 
 /* Points in a histogram synthesized between the bounds (ANALYZE's default). */
 #define STATS_HISTOGRAM_POINTS 101
@@ -978,6 +986,10 @@ stats_head_open(const LakehouseOptions *opts, const char *rte_selector)
 static LakehouseRelStats *
 lakehouse_stats_get(Oid relid, const char *selector)
 {
+#ifndef LAKEHOUSE_STOCK_FDW
+	bool		managed = false;
+#endif
+	bool		declined = false;
 	LakehouseRelStats *volatile entry;
 	MemoryContext optcxt;
 	MemoryContext oldcxt;
@@ -1009,17 +1021,47 @@ lakehouse_stats_get(Oid relid, const char *selector)
 								   "lakehouse statistics options",
 								   ALLOCSET_SMALL_SIZES);
 	MemoryContextSwitchTo(optcxt);
+
+	/*
+	 * A capture-bound managed table is served from its own admitted ledger.
+	 * The test runs SPI under a pushed snapshot, so it stays outside the
+	 * fail-open block below, which flushes errors without a subtransaction.
+	 */
+#ifndef LAKEHOUSE_STOCK_FDW
+	managed = get_rel_relkind(relid) == RELKIND_RELATION;
+	if (managed && lakehouse_rel_is_capture_bound(relid))
+		declined = true;
+#endif
+
+	/*
+	 * Planning precedes the executor's permission check: a role that may read
+	 * no column of the table makes no request to its origin, whose answer
+	 * (identity, snapshot, counts) is the table's to give.
+	 */
+	if (pg_class_aclcheck(relid, GetUserId(), ACL_SELECT) != ACLCHECK_OK &&
+		pg_attribute_aclcheck_all(relid, GetUserId(), ACL_SELECT,
+								  ACLMASK_ANY) != ACLCHECK_OK)
+		declined = true;
 	PG_TRY();
 	{
 		LakehouseOptions opts;
+		bool		readable = !declined;
 
-		ExtractOptions(relid, GetUserId(), &opts);
+#ifndef LAKEHOUSE_STOCK_FDW
+		if (managed && readable)
+			readable = lakehouse_managed_stats_options(relid, &opts);
+		else if (!managed)
+#endif
+			ExtractOptions(relid, GetUserId(), &opts);
 
 		/*
 		 * A bound or scoped table is served from its own ledger; planning
-		 * makes no request for it.
+		 * makes no request for it. Nor does a managed table whose snapshot is
+		 * not its whole view.
 		 */
-		if (lakehouse_OptionsBindOrigin(&opts))
+		if (!readable)
+			entry->available = false;
+		else if (lakehouse_OptionsBindOrigin(&opts))
 			entry->scoped_pin = selector == NULL && opts.snapshot_id != NULL &&
 				opts.read_binding.expected_table_uuid != NULL;
 		else
@@ -1114,18 +1156,32 @@ lakehouse_stats_get(Oid relid, const char *selector)
  */
 
 /*
- * Is this foreign table served by this FDW? Loading the handler allocates
- * and calls it, so the verdict is kept for the cycle.
+ * Is this a foreign table served by this FDW, or a table of the lakehouse
+ * access method? Loading the handler allocates and calls it, so the verdict
+ * is kept for the cycle.
  */
 static bool
-stats_relation_ours(Oid relid)
+stats_relation_ours(Oid relid, char relkind)
 {
 	MemoryContext oldcxt;
 
 	if (list_member_oid(lakehouse_stats_ours, relid))
 		return true;
-	if (GetFdwRoutineByRelId(relid)->GetForeignRelSize !=
-		lakehouse_GetForeignRelSize)
+	if (relkind == RELKIND_FOREIGN_TABLE)
+	{
+		if (GetFdwRoutineByRelId(relid)->GetForeignRelSize !=
+			lakehouse_GetForeignRelSize)
+			return false;
+	}
+#ifndef LAKEHOUSE_STOCK_FDW
+	else if (relkind == RELKIND_RELATION)
+	{
+		/* Planner hooks run in every database: no extension, no AM. */
+		if (!lakehouse_rel_is_managed(relid))
+			return false;
+	}
+#endif
+	else
 		return false;
 	oldcxt = MemoryContextSwitchTo(lakehouse_stats_ctx);
 	lakehouse_stats_ours = lappend_oid(lakehouse_stats_ours, relid);
@@ -1337,10 +1393,11 @@ lakehouse_stats_hook(PlannerInfo *root, RangeTblEntry *rte, AttrNumber attnum,
 	 */
 	if (!lakehouse_stats_dynamic() ||
 		rte->rtekind != RTE_RELATION ||
-		rte->relkind != RELKIND_FOREIGN_TABLE ||
+		(rte->relkind != RELKIND_FOREIGN_TABLE &&
+		 rte->relkind != RELKIND_RELATION) ||
 		rte->inh || attnum <= 0 ||
 		rte->securityQuals != NIL || rte->tablesample != NULL ||
-		!stats_relation_ours(rte->relid) ||
+		!stats_relation_ours(rte->relid, rte->relkind) ||
 		!stats_checked_as_caller(vardata->rel))
 		goto decline;
 
@@ -1445,6 +1502,29 @@ lakehouse_stats_end(void)
 	lakehouse_stats_proofs = NIL;
 	lakehouse_stats_depth = 0;
 }
+
+#ifndef LAKEHOUSE_STOCK_FDW
+static build_simple_rel_hook_type prev_stats_simple_rel_hook = NULL;
+
+/*
+ * A managed table's row count under `dynamic`: the snapshot's, as
+ * lakehouse_GetForeignRelSize sizes a foreign table. Core has already taken
+ * pg_class's (or the access method's unanalyzed default) into rel->tuples;
+ * set_baserel_size_estimates applies the quals on top of what this leaves.
+ */
+static void
+lakehouse_stats_simple_rel(PlannerInfo *root, RelOptInfo *rel,
+						   RangeTblEntry *rte)
+{
+	if (prev_stats_simple_rel_hook != NULL)
+		prev_stats_simple_rel_hook(root, rel, rte);
+	if (rte->rtekind == RTE_RELATION &&
+		rte->relkind == RELKIND_RELATION &&
+		lakehouse_stats_dynamic() &&
+		stats_relation_ours(rte->relid, rte->relkind))
+		lakehouse_managed_rel_size(root, rel, rte);
+}
+#endif
 
 static PlannedStmt *
 lakehouse_stats_planner(Query *parse, const char *query_string,
@@ -1810,7 +1890,7 @@ lakehouse_stats_provider_init(void)
 	stats_provider_installed = true;
 
 	DefineCustomEnumVariable("lakehouse.stats_source",
-							 "Planner statistics of lakehouse foreign tables.",
+							 "Planner statistics of lakehouse foreign and managed tables.",
 							 "\"dynamic\" reads the snapshot's manifest metrics while planning, at two catalog requests per table, and falls back to recorded statistics for what they cannot supply; \"recorded\" uses pg_statistic as ANALYZE wrote it and makes no request while planning.",
 							 &lakehouse_stats_source,
 							 LAKEHOUSE_STATS_DYNAMIC,
@@ -1832,6 +1912,10 @@ lakehouse_stats_provider_init(void)
 	get_relation_stats_hook = lakehouse_stats_hook;
 	prev_stats_planner_hook = planner_hook;
 	planner_hook = lakehouse_stats_planner;
+#ifndef LAKEHOUSE_STOCK_FDW
+	prev_stats_simple_rel_hook = build_simple_rel_hook;
+	build_simple_rel_hook = lakehouse_stats_simple_rel;
+#endif
 }
 
 /* ---------------------------------------------------------------------

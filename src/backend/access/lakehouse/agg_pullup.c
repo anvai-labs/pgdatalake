@@ -27,6 +27,10 @@
 #include "utils/typcache.h"
 
 #include "lakehouse_fdw.h"
+#ifndef LAKEHOUSE_STOCK_FDW
+#include "access/tableam.h"
+#include "lakehouse_tableam.h"
+#endif
 
 /*
  * operator gate for the correlated-aggregate pullup rewrite (spec 19 §5
@@ -58,7 +62,7 @@ lakehouse_agg_pullup_guc_init(void)
  * ---------------------------------------------------------------------------
  * Shape: c1.t > (SELECT avg(c2.x) * k FROM cte c2 WHERE c2.key = c1.key)
  * where cte is a CTE of THIS query whose body scans one of this
- * extension's foreign tables (see cte_body_in_scope),
+ * extension's tables (see pullup_source and cte_body_in_scope),
  * referenced multiply (c1 is a CTE Scan of the same CTE), correlated by
  * btree-equality conjuncts only. The subplan re-scans the materialized
  * CTE tuplestore per outer row — O(outer x ctr). Rewrite: pull the
@@ -72,10 +76,10 @@ lakehouse_agg_pullup_guc_init(void)
  * window/DML/TargetSRF, correlated targetlist Vars or sublinks,
  * non-strict outer comparison, OR/NOT-wrapped sublinks, correlated
  * alias off the top-level fromlist, parallel mode. Gate: only CTEs whose
- * body reads one of this extension's foreign tables and no other handler's
- * foreign table, inheritance or partition parent, other CTE, or function in
- * FROM (the per-row cost is high there; local-only CTEs keep stock
- * planning).
+ * body reads one of this extension's tables (foreign, or managed in the
+ * fork) and no other handler's foreign table, inheritance or partition
+ * parent, other CTE, or function in FROM (the per-row cost is high there;
+ * local-only CTEs keep stock planning).
  */
 typedef struct AggPullupContext
 {
@@ -128,8 +132,31 @@ lakehouse_foreign_rte(RangeTblEntry *rte)
 }
 
 /*
+ * A relation the rewrite reads: one of this extension's foreign tables and,
+ * on the fork, a table of its lakehouse access method. A managed table's
+ * data is Iceberg too, and the rewrite is a logical one: both reads of the
+ * grouped input see the statement's one snapshot, whatever stores the rows.
+ * A scan that may expand to inheritance children declines, as for a foreign
+ * table.
+ */
+static bool
+pullup_source(RangeTblEntry *rte)
+{
+	if (rte == NULL || rte->rtekind != RTE_RELATION)
+		return false;
+	if (lakehouse_foreign_rte(rte))
+		return true;
+#ifndef LAKEHOUSE_STOCK_FDW
+	if (rte->relkind == RELKIND_RELATION)
+		return !(rte->inh && has_subclass(rte->relid)) &&
+			lakehouse_rel_is_managed(rte->relid);
+#endif
+	return false;
+}
+
+/*
  * What a CTE body reads. The body qualifies when it reads at least one of
- * this extension's foreign tables and nothing the rewrite must leave
+ * this extension's tables (pullup_source) and nothing the rewrite must leave
  * alone: another handler's foreign table, a scan that may expand to
  * inheritance or partition children, a reference to another CTE (whose
  * body this walk does not see), or a function in FROM (which can read any
@@ -169,7 +196,7 @@ foreign_rte_walker(Node *node, void *context)
 			}
 			if (rte->rtekind != RTE_RELATION)
 				continue;
-			if (lakehouse_foreign_rte(rte))
+			if (pullup_source(rte))
 				scope->lakehouse = true;
 			else if (rte->relkind == RELKIND_FOREIGN_TABLE ||
 					 (rte->inh && (rte->relkind == RELKIND_PARTITIONED_TABLE ||
@@ -644,7 +671,7 @@ match_agg_sublink_shape(SubLink *sl, Query *parse, AggPullupContext *ctx)
 			if (!IsA(lfirst(fc), RangeTblRef))
 				return decl(__LINE__);
 			source = rt_fetch(lfirst_node(RangeTblRef, fc)->rtindex, sq->rtable);
-			if (!lakehouse_foreign_rte(source) ||
+			if (!pullup_source(source) ||
 				source->lateral || source->securityQuals)
 				return decl(__LINE__);
 		}
@@ -660,9 +687,9 @@ match_agg_sublink_shape(SubLink *sl, Query *parse, AggPullupContext *ctx)
 
 	/*
 	 * v2: the subselect source is either a CTE of this query (q1 family) or a
-	 * bare foreign table of this extension (the q6 family: item is such a
-	 * table, not a CTE). Local heap sources keep stock planning. An inner
-	 * WITH in the subselect declines (name-shadowing ambiguity,
+	 * bare table of this extension, foreign or managed (the q6 family: item
+	 * is such a table, not a CTE). Local heap sources keep stock planning. An
+	 * inner WITH in the subselect declines (name-shadowing ambiguity,
 	 * M2/13-review).
 	 */
 	if (!ctx->joined_input && rte->rtekind == RTE_CTE)
@@ -690,9 +717,9 @@ match_agg_sublink_shape(SubLink *sl, Query *parse, AggPullupContext *ctx)
 			return decl(__LINE__);
 
 		/*
-		 * the CTE body must scan one of this extension's foreign tables (the
-		 * per-row rescans are expensive there) and nothing the rewrite must
-		 * leave alone; local-only CTEs keep stock planning
+		 * the CTE body must scan one of this extension's tables (the per-row
+		 * rescans are expensive there) and nothing the rewrite must leave
+		 * alone; local-only CTEs keep stock planning
 		 */
 		if (!cte_body_in_scope(castNode(Query, cte->ctequery)))
 			return decl(__LINE__);
@@ -713,10 +740,10 @@ match_agg_sublink_shape(SubLink *sl, Query *parse, AggPullupContext *ctx)
 		if (!found_outer_rte)
 			return decl(__LINE__);
 	}
-	else if (lakehouse_foreign_rte(rte))
+	else if (pullup_source(rte))
 	{
 		/*
-		 * bare lakehouse foreign table (q6 family): the outer reference is
+		 * bare foreign or managed table (q6 family): the outer reference is
 		 * whichever rtable entry the correlation equalities point at, derived
 		 * from the WHERE conjuncts below. No same-table requirement: the
 		 * equivalence holds for any outer table joined on the correlation
@@ -751,11 +778,11 @@ match_agg_sublink_shape(SubLink *sl, Query *parse, AggPullupContext *ctx)
 
 	/*
 	 * WHERE: conjuncts of correlated equalities only (>= 1). For the
-	 * bare-foreign-table path the outer alias is not known yet — derive it
-	 * from the level-1 Vars in the conjuncts first: all outer references must
-	 * name ONE rtable entry, whose RTE must itself be one of this extension's
-	 * foreign tables (the correlation keys join the outer rows to the inner
-	 * aggregate; the subselect reads the inner table only).
+	 * bare-table path the outer alias is not known yet — derive it from the
+	 * level-1 Vars in the conjuncts first: all outer references must name ONE
+	 * rtable entry, whose RTE must itself be one of this extension's tables,
+	 * foreign or managed (the correlation keys join the outer rows to the
+	 * inner aggregate; the subselect reads the inner table only).
 	 */
 	if (sq->jointree->quals == NULL)
 		return decl(__LINE__);
@@ -829,9 +856,9 @@ match_agg_sublink_shape(SubLink *sl, Query *parse, AggPullupContext *ctx)
 			 */
 			RangeTblEntry *r = rt_fetch(outer_varno, parse->rtable);
 
-			if (r == NULL || !lakehouse_foreign_rte(r))
+			if (!pullup_source(r))
 			{
-				elog(DEBUG1, "agg-pullup: foreign-path outer RTE %d not a lakehouse foreign table (kind=%d rel=%c)",
+				elog(DEBUG1, "agg-pullup: foreign-path outer RTE %d not a lakehouse source (kind=%d rel=%c)",
 					 outer_varno, r ? (int) r->rtekind : -1,
 					 r ? r->relkind : '?');
 				return decl(__LINE__);

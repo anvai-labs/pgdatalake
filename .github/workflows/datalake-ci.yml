@@ -365,7 +365,7 @@ jobs:
             --worker "$rust_target/release/examples/bound_publication_fixture"
           python3 src/test/lakehouse/fixtures/publish-table-check.py
           python3 src/test/lakehouse/fixtures/cte-barrier-check.py
-          AGG_PULLUP_OTHER_FDW=required python3 src/test/lakehouse/fixtures/agg-pullup-check.py
+          AGG_PULLUP_OTHER_FDW=required AGG_PULLUP_MANAGED=required python3 src/test/lakehouse/fixtures/agg-pullup-check.py
           python3 src/test/lakehouse/fixtures/relsize-check.py
           python3 src/test/lakehouse/fixtures/analyze-check.py
           python3 src/test/lakehouse/fixtures/fdw-analyze-spread-check.py

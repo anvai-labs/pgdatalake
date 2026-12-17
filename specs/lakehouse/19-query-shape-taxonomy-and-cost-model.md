@@ -60,7 +60,7 @@ sink. [Embedded observation contract](modules/02d-embedded-published-reader.md#s
 
 | # | Shape family | Known members | Bottleneck signature (telemetry) | Remedy lever |
 |---|---|---|---|---|
-| A | Correlated aggregate SubPlan over a foreign input or CTE | q1, q6, and the joined-input q35 | SubPlan loops multiply scan work; join placement determines how many rows reach it | Deterministic pullup to a grouped input and INNER join for the qualified strict comparison |
+| A | Correlated aggregate SubPlan over a foreign or managed input, or a CTE over one | q1, q6, and the joined-input q35 | SubPlan loops multiply scan work; join placement determines how many rows reach it | Deterministic pullup to a grouped input and INNER join for the qualified strict comparison |
 | B | Correlated EXPR SubPlans the pullup declines (volatile, OR-embedded, multi-level correlation, HAVING) | Population under qualification | Repeated scans on declined shapes | Proposed: materialize a parameter-independent inner first, then keyed memoization for the rest (§2, "Family B"). Eligible shapes are nonvolatile. Volatile shapes keep their evaluation semantics. |
 | C | Row-transport-bound | q2, q7; TPC-H q2/q7 canaries | remote scan fast, executor + client slow; high row count ÷ scan time | typed batch/chunk transport or deeper pushdown |
 | D | Overfetch | q9 (128 s), q5 | files examined = total files regardless of quals; no range-GET reduction | snapshot-stats pruning (per-file min/max), predicate pushdown past M1 |
@@ -319,9 +319,10 @@ close to one. Cache settings cannot change that.
    gap is PostgreSQL's, so it is the same on stock PG19.
    `lakehouse.agg_pullup = off` remains the operator escape hatch and the
    A/B arm. The aggregate pullup applies only to this extension's foreign
-   tables, on both sides, and declines a scan that may expand to
+   tables and, in the fork, its managed TableAM tables (amended
+   2026-12-17), on both sides, and declines a scan that may expand to
    inheritance children. A CTE body qualifies when it reads at least one
-   of this extension's foreign tables and no other handler's foreign table,
+   of those tables and no other handler's foreign table,
    inheritance or partition parent, reference to another CTE (whose body
    the scope check does not see), or function in `FROM` (an inlined SQL
    function can read any table); local tables may join it. The outer
@@ -911,6 +912,14 @@ matches still contribute to AVG. Empty groups, NULL correlation keys and all-NUL
 the original comparison and the rewritten predicate. The join attaches at
 the outer key's own fromlist member. Explicit outer-join ON cases require
 separate proof.
+
+On the fork an input may also be a table of the extension's `lakehouse`
+access method: a managed table's data is Iceberg, and the rewrite reads
+no relation the ordinary plan does not read, and none more than once
+beyond what the ordinary plan reads (the per-row SubPlan's rescans become
+one grouped read; when no outer row reaches the SubPlan the ordinary plan
+reads the grouped input not at all and the rewrite once) (2026-12-17). Heap inputs
+keep stock planning.
 
 The one-source entry 1 shapes require a built-in integer or bounded decimal
 AVG over a plain column. For q1, the bounded decimal may come from SUM

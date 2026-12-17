@@ -195,6 +195,14 @@ def exercise(db, directory):
 
     auth_headers = []
     with analyze.origins(objects, headers=auth_headers) as (endpoint, calls):
+        def planning_loads(prefix, query, routes):
+            """Catalog loads of planning alone: under the default `dynamic`
+            source each managed table's statistics cost one (module 06d);
+            under `recorded`, none. The pins below count execution's on top."""
+            n = len(calls)
+            sql(db, prefix + "EXPLAIN (COSTS OFF) " + query)
+            return sum(1 for (m, p) in calls[n:] if m == "GET" and p in routes)
+
         analyze.attach(db, endpoint)
         sql(db, "ANALYZE events")
         serial = sql(db, SERIAL + SCAN)
@@ -214,7 +222,9 @@ def exercise(db, directory):
         actual = sql(db, PARALLEL + SCAN)
         assert actual == serial, (actual, serial)
         loads = [p for (m, p) in calls[n_before:] if m == "GET" and p == route]
-        assert len(loads) == 1, ("workers contacted the catalog", loads)
+        planned = planning_loads(PARALLEL, SCAN, (route,))
+        assert planned == 1, ("dynamic statistics read the managed table once per plan", planned)
+        assert len(loads) == planned + 1, ("workers contacted the catalog", planned, loads)
         analyzed = sql(db, PARALLEL + "EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF) " + SCAN)
         launched = re.search(r"Workers Launched: (\d+)", analyzed)
         assert launched and int(launched.group(1)) >= 1, analyzed
@@ -336,7 +346,10 @@ def exercise(db, directory):
         star_analyzed = sql(db, default_par + "EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF) " + star_q)
         assert "Workers Launched" in star_analyzed and "Workers Launched: 0" not in star_analyzed, star_analyzed
         star_loads = [p for (m, p) in calls[n_before:] if m == "GET" and p in (route, small_route)]
-        assert len(star_loads) == 2, ("one leader loadTable per managed table in Parallel Hash Join", star_loads)
+        planned = planning_loads(default_par, star_q, (route, small_route))
+        assert planned == 2, ("one statistics load per managed table per plan", planned)
+        assert len(star_loads) == planned + 2, (
+            "one leader loadTable per managed table in Parallel Hash Join", planned, star_loads)
         assert sql(db, default_par + star_q) == star_serial
 
         (directory / "med").mkdir()
@@ -382,13 +395,16 @@ def exercise(db, directory):
         n_before = len(calls)
         assert sql(db, PARALLEL + scope_join) == str(total)
         one_load = [p for (m, p) in calls[n_before:] if m == "GET" and p == route]
-        assert len(one_load) == 1, ("one leader loadTable for two scans of one table "
-                                    "under the defaults", one_load)
+        planned = planning_loads(PARALLEL, scope_join, (route,))
+        assert len(one_load) == planned + 1, ("one leader loadTable for two scans of one table "
+                                              "under the defaults", planned, one_load)
         scope_off = "SET lakehouse.reuse_scope = off; "
         n_before = len(calls)
         assert sql(db, PARALLEL + scope_off + scope_join) == str(total)
         loads = [p for (m, p) in calls[n_before:] if m == "GET" and p == route]
-        assert len(loads) == 2, ("one leader loadTable per scan with the scope off", loads)
+        planned = planning_loads(PARALLEL + scope_off, scope_join, (route,))
+        assert len(loads) == planned + 2, ("one leader loadTable per scan with the scope off",
+                                           planned, loads)
         receipt["reuse_scope_composes_on_and_off"] = True
 
         # 2. Staged tables and declined shapes stay serial under the same
@@ -574,7 +590,9 @@ def exercise(db, directory):
             assert values == all_scores, (per_execute, len(values), len(set(values)))
             assert ends[-1] == "complete" and "suspended" in ends, ends[:3]
         extra_loads = sum(1 for (m, p) in calls if m == "GET" and p == route) - loads_before
-        assert extra_loads == 2, ("one leader load per suspended statement", extra_loads)
+        planned = planning_loads("", "SELECT score FROM events", (route,))
+        assert extra_loads == 2 * (planned + 1), ("one leader load per suspended statement",
+                                                  planned, extra_loads)
         receipt.update({"cursor_rows": len(seen), "suspended_portal_exact": True})
 
         # 5b. Spec 23 §6's validated reuse composes: with
@@ -587,10 +605,13 @@ def exercise(db, directory):
         #     three whole fetches, then, with workers launched, the leader's
         #     two GETs per object and nothing more. The workers read data
         #     files from the leader's exported plan, and the answer is the
-        #     serial one.
+        #     serial one. The walk is the scan's, so it runs on recorded
+        #     statistics: under `dynamic` the plan reads the same objects
+        #     once more per pointer (module 06d's fixture rule).
         metadata = tuple(f"/{location.removeprefix('s3://')}/{name}"
                          for name in ("metadata.json", "snap.avro", "data.avro"))
-        validate = "SET lakehouse.reuse_metadata = 'validate'; "
+        validate = ("SET lakehouse.stats_source = 'recorded'; "
+                    "SET lakehouse.reuse_metadata = 'validate'; ")
         n0 = len(calls)
         analyzed_validate = sql(db, SERIAL + validate + SCAN + "; " + PARALLEL + validate +
                                 "EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF) " + SCAN)

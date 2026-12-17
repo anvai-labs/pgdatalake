@@ -778,6 +778,40 @@ lakehouse_GetForeignRelSize(PlannerInfo *root, RelOptInfo *baserel,
 	 */
 }
 
+#ifndef LAKEHOUSE_STOCK_FDW
+/*
+ * Dynamic statistics for a managed table (spec 19 §6.5, stats tiering): its
+ * data is Iceberg, so the snapshot's record count sizes it exactly as
+ * lakehouse_GetForeignRelSize sizes a foreign table, analyzed or not. Called
+ * from build_simple_rel_hook, after core took pg_class's count (or the access
+ * method's unanalyzed default of 1,000 rows) and before
+ * set_baserel_size_estimates applies the quals. The same exclusions as the
+ * foreign table's. The snapshot is the scan's: the attach row's pin when it
+ * has one, else the current snapshot (a managed table takes no time-travel
+ * selector). Whatever the snapshot cannot answer keeps core's estimate.
+ */
+void
+lakehouse_managed_rel_size(PlannerInfo *root, RelOptInfo *rel,
+						   RangeTblEntry *rte)
+{
+	int64		rows;
+
+	if (rel->reloptkind != RELOPT_BASEREL ||
+		rte->inh || rte->tablesample != NULL ||
+		(OidIsValid(rel->userid) && rel->userid != GetUserId()) ||
+		parse_is_trivial_count(root->parse))
+		return;
+	if (lakehouse_stats_rel_rows(rte->relid, NULL, &rows) &&
+		rows >= 0 && (double) rows <= lakehouse_plan_rows_max)
+	{
+		double		scaled = (double) rows * lakehouse_plan_rows_scale;
+
+		rel->tuples = scaled;
+		rel->pages = Max(1, (int) Min(scaled / 100.0, (double) INT_MAX));
+	}
+}
+#endif
+
 /*
  * Compute the limit once per partial scan candidate. A PostgreSQL setting
  * supplied by an operator keeps its worker-count semantics, even when

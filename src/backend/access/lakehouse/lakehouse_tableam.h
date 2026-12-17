@@ -208,6 +208,8 @@ extern void register_publisher_worker(void);
 extern Oid	capture_table_owner(const char *name, bool missing_ok);
 extern void install_lakehouse_managed_scan(void);
 extern Oid	lakehouse_am_oid_if_exists(void);
+extern bool lakehouse_rel_is_managed(Oid relid);
+extern bool lakehouse_managed_stats_options(Oid relid, LakehouseOptions *opts);
 extern void install_lakehouse_managed_ddl(void);
 extern int	lakehouse_rel_write_mode(Relation rel);
 extern bool lakehouse_rel_is_staged_write_mode(Relation rel);

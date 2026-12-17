@@ -250,6 +250,10 @@ extern bool lakehouse_parallel_small_ranges;
 extern int	lakehouse_range_prefetch_concurrency;
 extern void lakehouse_GetForeignRelSize(PlannerInfo *root, RelOptInfo *baserel,
 										Oid foreigntableid);
+#ifndef LAKEHOUSE_STOCK_FDW
+extern void lakehouse_managed_rel_size(PlannerInfo *root, RelOptInfo *rel,
+									   RangeTblEntry *rte);
+#endif
 extern void lakehouse_GetForeignPaths(PlannerInfo *root, RelOptInfo *baserel,
 									  Oid foreigntableid);
 extern void lakehouse_GetForeignUpperPaths(PlannerInfo *root,

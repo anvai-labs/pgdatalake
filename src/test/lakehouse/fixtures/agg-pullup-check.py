@@ -498,10 +498,122 @@ def main():
             assert sql_default(name, q1_shape).splitlines() == sql(name, q1_shape).splitlines()
             assert sql_default(name, q1_multi).splitlines() == sql(name, q1_multi).splitlines() == []
 
+            # Managed tables exist only in the fork: the stock job runs this
+            # fixture without them, and the fork's CI step requires them.
+            managed_face = sql(name, "SELECT count(*) FROM pg_am WHERE amname = 'lakehouse'") == "1"
+            if os.environ.get("AGG_PULLUP_MANAGED") == "required":
+                assert managed_face, "the fork must run the managed legs"
+            managed_controls = 0
+            if managed_face:
+                # A managed table keeps its data as Iceberg: the pullup reads it
+                # as it reads a foreign table, under both sources, with the
+                # foreign table's rows. A heap table with the same rows keeps
+                # stock planning.
+                sql(name, f"""
+                    CREATE TABLE m_events (id bigint, grp varchar, amt numeric(9, 2), d_day date)
+                        USING lakehouse;
+                    SELECT lakehouse.attach_table('m_events'::regclass, '{ns}.events', 's');
+                    CREATE TABLE m_item (i_item_sk bigint, i_current_price numeric(9, 2),
+                        i_category varchar) USING lakehouse;
+                    SELECT lakehouse.attach_table('m_item'::regclass, '{ns}.item', 's');
+                    CREATE TABLE h_events AS SELECT * FROM events;
+                """)
+                m_q1 = q1_shape.replace("FROM events", "FROM m_events")
+                m_q6 = v2_q6.replace("FROM item", "FROM m_item")
+                h_q1 = q1_shape.replace("FROM events", "FROM h_events")
+                for label, foreign, managed in (("q1", q1_shape, m_q1), ("q6", v2_q6, m_q6)):
+                    for run in (sql, sql_default):
+                        managed_plan = run(name, "EXPLAIN (COSTS OFF) " + managed)
+                        assert "SubPlan" not in managed_plan, (label, managed_plan)
+                        assert run(name, managed) == run(name, foreign), label
+                    assert "SubPlan" in sql(name, "SET lakehouse.agg_pullup = off; "
+                                                  "EXPLAIN (COSTS OFF) " + managed), label
+                assert "SubPlan" in sql(name, "EXPLAIN (COSTS OFF) " + h_q1)
+                assert sql(name, h_q1) == sql(name, q1_shape)
+
+                # #399's scope holds for managed tables: an inheritance parent
+                # (whose child is a heap table) declines on either side and as
+                # a CTE body's join; ONLY reads the parent alone and rewrites.
+                sql(name, f"""
+                    CREATE TABLE m_item_par (i_item_sk bigint, i_current_price numeric(9, 2),
+                        i_category varchar) USING lakehouse;
+                    SELECT lakehouse.attach_table('m_item_par'::regclass, '{ns}.item', 's');
+                    CREATE TABLE m_item_par_child () INHERITS (m_item_par) USING heap;
+                    CREATE TABLE m_sales (id bigint, item_id bigint, grp varchar, amt numeric(9, 2))
+                        USING lakehouse;
+                    SELECT lakehouse.attach_table('m_sales'::regclass, '{ns}.sales', 's');
+                    CREATE TABLE m_sales_par (id bigint, item_id bigint, grp varchar, amt numeric(9, 2))
+                        USING lakehouse;
+                    SELECT lakehouse.attach_table('m_sales_par'::regclass, '{ns}.sales', 's');
+                    CREATE TABLE m_sales_par_child () INHERITS (m_sales_par) USING heap;
+                    INSERT INTO m_sales_par_child VALUES (16, 4, 'B', 10000.00);
+                """)
+                # q6's item rows share one price, so its rows are empty on
+                # every face; the same shape over sales returns a row. The
+                # managed table and ONLY over a managed parent rewrite and
+                # return the foreign table's rows under both sources.
+                s_q6 = ("SELECT s.id, s.amt FROM sales s WHERE s.amt > 1.2 * "
+                        "(SELECT avg(j.amt) FROM sales j WHERE j.grp = s.grp) ORDER BY s.id")
+                want_rows = sql(name, "SET lakehouse.agg_pullup = off; " + s_q6)
+                assert want_rows == "15|500.00", want_rows
+                for source in ("m_sales", "ONLY m_sales_par"):
+                    managed = s_q6.replace("FROM sales s", f"FROM {source} s").replace(
+                        "FROM sales j", f"FROM {source} j")
+                    for run in (sql, sql_default):
+                        assert "SubPlan" not in run(name, "EXPLAIN (COSTS OFF) " + managed), source
+                        assert run(name, managed) == want_rows, source
+                # The child's row is visible without ONLY (which declines), so
+                # the ONLY leg above shows that it reads the parent alone.
+                with_child = s_q6.replace("FROM sales s", "FROM m_sales_par s").replace(
+                    "FROM sales j", "FROM m_sales_par j")
+                assert "SubPlan" in sql(name, "EXPLAIN (COSTS OFF) " + with_child)
+                assert sql(name, with_child) == "16|10000.00", sql(name, with_child)
+                par_q6 = v2_q6.replace("FROM item i", "FROM m_item_par i").replace(
+                    "FROM item j", "FROM m_item_par j")
+                check_plan(par_q6, expect_subplan=True)
+                check_plan(v2_q6.replace("FROM item j", "FROM m_item_par j"), expect_subplan=True)
+                check_plan(v2_q6.replace("FROM item i", "FROM m_item_par i"), expect_subplan=True)
+                only_q6 = par_q6.replace("FROM m_item_par i", "FROM ONLY m_item_par i").replace(
+                    "FROM m_item_par j", "FROM ONLY m_item_par j")
+                check_plan(only_q6, expect_subplan=False)
+                m_body = q1_shape.replace(
+                    "SELECT id, grp, sum(amt) AS t", "SELECT e.id, e.grp, sum(e.amt) AS t").replace(
+                    "FROM events GROUP BY id, grp",
+                    "FROM m_events e JOIN m_item_par x ON x.i_item_sk = e.id GROUP BY e.id, e.grp")
+                check_plan(m_body, expect_subplan=True)
+                # the heap q1, the child-visible q6 read and these four above
+                managed_controls = 6
+                # q35: a joined input of managed tables, alone and beside a
+                # foreign one, rewrites with the foreign tables' rows.
+                for joined in ("FROM m_sales j, m_events d", "FROM m_sales j, events d"):
+                    m_q35 = q35.replace("FROM sales j, events d", joined)
+                    check_plan(m_q35, expect_subplan=False)
+                    assert sql(name, m_q35) == baseline, joined
+                # ... and declines when that input reads a managed parent;
+                # ONLY rewrites.
+                sql(name, f"""
+                    CREATE TABLE m_events_par (id bigint, grp varchar, amt numeric(9, 2), d_day date)
+                        USING lakehouse;
+                    SELECT lakehouse.attach_table('m_events_par'::regclass, '{ns}.events', 's');
+                    CREATE TABLE m_events_par_child () INHERITS (m_events_par) USING heap;
+                    INSERT INTO m_events_par_child VALUES (2, 'B', 30.00, DATE '2001-03-10');
+                """)
+                full_q35 = q35.replace("FROM sales j, events d", "FROM sales j, m_events_par d")
+                check_plan(full_q35, expect_subplan=True)
+                # The child's row is visible to the full read, which changes
+                # the rows; ONLY below reads the parent alone.
+                assert sql(name, full_q35) == "", sql(name, full_q35)
+                only_q35 = q35.replace("FROM sales j, events d", "FROM sales j, ONLY m_events_par d")
+                check_plan(only_q35, expect_subplan=False)
+                assert sql(name, only_q35) == baseline
+                managed_controls += 1
+
             print(json.dumps({"case": "agg-pullup",
+                              "managed_pullup": ["q1", "q6", "q35"] if managed_face else "skipped (stock)",
                               "v2_pullup": True,
                               "q35_bag": [11, 11],
-                              "decline_controls": 18 + other_controls}), flush=True)
+                              "decline_controls": 18 + other_controls + managed_controls}),
+                  flush=True)
         finally:
             sql("postgres", f"DROP DATABASE {name} WITH (FORCE)")
     finally:
