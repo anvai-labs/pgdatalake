@@ -3833,6 +3833,10 @@ managed_read_status_error(enum PgDatalakeReadStatus status, const char *errbuf,
 
 	if (status == ReadChangedBinding || status == ReadPinUnavailable)
 		errcode_val = ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE;
+	else if (status == ReadDenied)
+		errcode_val = ERRCODE_INSUFFICIENT_PRIVILEGE;
+	else if (status == ReadObjectAbsent || status == ReadObjectVersionMismatch)
+		errcode_val = ERRCODE_RETENTION_LOST;
 	ereport(ERROR,
 			(errcode(errcode_val),
 			 errmsg("%s", summary),

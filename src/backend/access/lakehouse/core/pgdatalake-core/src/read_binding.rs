@@ -51,6 +51,9 @@ pub enum PgDatalakeReadStatus {
     ReadUnavailable,
     // Append new outcomes so the existing C status discriminants stay stable.
     ReadCatalogNotFound,
+    ReadObservationFailed,
+    ReadObjectAbsent,
+    ReadObjectVersionMismatch,
 }
 
 #[derive(Debug)]
@@ -66,9 +69,24 @@ impl From<StorageError> for ReadError {
     fn from(error: StorageError) -> Self {
         let status = match error {
             StorageError::ReadDenied(_) => PgDatalakeReadStatus::ReadDenied,
+            StorageError::NotFound(_) => PgDatalakeReadStatus::ReadObjectAbsent,
+            StorageError::Precondition(_) => PgDatalakeReadStatus::ReadObjectVersionMismatch,
             _ => PgDatalakeReadStatus::ReadUnavailable,
         };
         Self(status, error.to_string())
+    }
+}
+
+/// The metadata object is the observation itself, so its absence is an
+/// observation failure, never a lost held object. Every other outcome keeps
+/// the status it earned: a denied read, a missing catalog table and an
+/// unusable metadata document are not the same event.
+pub(crate) fn observation_error(error: ReadError) -> ReadError {
+    match error.0 {
+        PgDatalakeReadStatus::ReadObjectAbsent => {
+            ReadError(PgDatalakeReadStatus::ReadObservationFailed, error.1)
+        }
+        _ => error,
     }
 }
 
@@ -1258,6 +1276,42 @@ fn parse_published_metadata(bytes: &[u8]) -> Result<TableMetadata, ReadError> {
 #[cfg(all(test, feature = "host-integration"))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn storage_outcomes_distinguish_absent_and_version_mismatch() {
+        let absent: ReadError = StorageError::NotFound("gone".into()).into();
+        assert_eq!(absent.0, PgDatalakeReadStatus::ReadObjectAbsent);
+        let changed: ReadError = StorageError::Precondition("412".into()).into();
+        assert_eq!(changed.0, PgDatalakeReadStatus::ReadObjectVersionMismatch);
+        let denied: ReadError = StorageError::ReadDenied("403".into()).into();
+        assert_eq!(denied.0, PgDatalakeReadStatus::ReadDenied);
+        let unknown: ReadError = StorageError::Http("503".into()).into();
+        assert_eq!(unknown.0, PgDatalakeReadStatus::ReadUnavailable);
+    }
+
+    #[test]
+    fn an_observation_failure_is_not_a_lost_object() {
+        let absent = ReadError(PgDatalakeReadStatus::ReadObjectAbsent, "gone".into());
+        assert_eq!(
+            observation_error(absent).0,
+            PgDatalakeReadStatus::ReadObservationFailed
+        );
+        let denied = ReadError(PgDatalakeReadStatus::ReadDenied, "403".into());
+        assert_eq!(
+            observation_error(denied).0,
+            PgDatalakeReadStatus::ReadDenied
+        );
+        let missing = ReadError(PgDatalakeReadStatus::ReadCatalogNotFound, "no table".into());
+        assert_eq!(
+            observation_error(missing).0,
+            PgDatalakeReadStatus::ReadCatalogNotFound
+        );
+        let unusable = ReadError(PgDatalakeReadStatus::ReadUnavailable, "bad metadata".into());
+        assert_eq!(
+            observation_error(unusable).0,
+            PgDatalakeReadStatus::ReadUnavailable
+        );
+    }
 
     #[test]
     fn v3_rejects_unimplemented_schema_semantics_before_manifest_io() {
