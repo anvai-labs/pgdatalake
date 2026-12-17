@@ -10,10 +10,10 @@ removal is deleting.
 | Piece | Today |
 |---|---|
 | The hold | Not taken. `install_managed_cut` selects a pin and opens objects under no advisory lock. |
-| `LD000` / `LD001` | Not registered in `errcodes.txt`. |
-| Absent and version-mismatch read outcomes | Absent from `PgDatalakeReadStatus`. A missing object collapses into `ReadUnavailable`. |
+| `LD000` / `LD001` | Registered in `errcodes.txt`. `retention_unproved` is not raised, because no profile source exists. |
+| Absent and version-mismatch read outcomes | In `PgDatalakeReadStatus`, appended. A storage 404 maps to absent, and a failed observation to its own outcome. A refused precondition does not map to version mismatch yet: `StorageError::Precondition` also carries local integrity and transport failures, so it stays `ReadUnavailable` until the storage layer separates a provider 412 from the rest. |
 | A conditional open | `get_bytes_with_meta` can bind a whole-object GET to an ETag, and `validate` binds a one-byte range probe to one; a ranged data read carries no version proof, and no profile requires one. |
-| What a missing object raises | Path-dependent. `0A000` from the observe step of managed cut install (`managed_read_status_error`), `55000` from its selection and exact-plan steps (`tableam.c`), `08000` from FDW scan start (`fdw.c`) and from FDW statistics planning (`fdw_stats.c`), `58030` from a managed scan's task open (`tableam.c`) and from an FDW scan's task open (`fdw_exec.c`), and `22000` from a row read after the task is open or from a foreign table's ANALYZE (`tableam.c`, `fdw_exec.c`, `fdw_analyze.c`). |
+| What a missing object raises | Path-dependent. `LD001` from FDW scan start (`fdw.c`) for a storage 404, `0A000` from a failed observation, `55000` from the selection and exact-plan steps (`tableam.c`), `08000` from FDW statistics planning (`fdw_stats.c`), `58030` from a managed scan's task open (`tableam.c`) and from an FDW scan's task open (`fdw_exec.c`), and `22000` from a row read after the task is open or from a foreign table's ANALYZE (`tableam.c`, `fdw_exec.c`, `fdw_analyze.c`). No managed resolution step reaches `LD001` yet: the observe remap turns an absent metadata object into an observation failure, the pending proof collapses its failures, and the exact-plan step raises `55000`. The task-open and row-read paths still collapse a missing object; the next slice carries the status through them. |
 | A profile flag for version proof | No binding-record column and no profile source. Enrollment hardcodes `s3://`. |
 | An "unleased" receipt field | Does not exist. |
 | The publication key | The legacy staged publisher takes `pg_advisory_xact_lock(relid)` (`publisher.c`). No path takes `publication_key`: the bound publisher and the FDW direct writer take no publication-key lock, and compaction is not implemented. |
@@ -120,9 +120,9 @@ A cut that collides with a removal waits for it, bounded by `lock_timeout`
 and `statement_timeout`; it does not fail fast, because a refusal would be
 indistinguishable from a lost object. The wait is unbounded when both are
 zero, the default. Size the removal batch to bound step 6 and retain the
-keys throughout it. A deployment that needs a bound sets `lock_timeout`. `lock_timeout`
-raises the lock manager's `55P03`; `statement_timeout` raises `57014`. Both
-are retryable and neither is a retention error.
+keys throughout it. A deployment that needs a bound sets `lock_timeout`.
+`lock_timeout` raises the lock manager's `55P03`; `statement_timeout` raises
+`57014`. Both are retryable and neither is a retention error.
 
 ## The selected-pin invariant
 
@@ -169,13 +169,14 @@ The read ABI must be able to say it. `PgDatalakeReadStatus` gains an absent
 member and a version-mismatch member, appended so the existing C
 discriminants stay stable; an object-storage 404 and a refused version
 precondition map to them, while a catalog 404 stays `ReadCatalogNotFound`.
-Both map to `LD001`. The observe step's metadata-object 404 is the exception:
+Both map to `LD001`; today only absence is produced, because the storage
+layer's `Precondition` also carries local integrity and transport failures.
+The observe step's metadata-object 404 is the exception:
 it is an observation failure, not a lost object, and must never become
-`LD001`. The ABI needs a distinct observation-failed outcome for it: today it
-shares `ReadUnavailable` with an absent held object, and the C mapping is by
-status alone, so one status cannot keep the observe 404 out of `LD001` while
-an absent data object is in it. Today a missing required object
-collapses into `ReadUnavailable`, and what that raises depends on the path
+`LD001`. The ABI has a distinct observation-failed outcome for it, because the
+C mapping is by status alone and one status cannot keep the observe 404 out
+of `LD001` while an absent data object is in it. The resolution paths now
+carry the distinction; the task-open and row-read paths still collapse it
 (see Status). Carry the typed result through task open and batch reads
 as well as scan start. The current null handle and integer plus error text
 in `ffi.rs` cannot carry the distinction reliably. Version those entry
@@ -194,13 +195,14 @@ requires a new statement, pin selection and hold.
 | `retention_lost` | `LD001` | A required object is absent, its version differs, or the provider definitively refused the version precondition |
 
 An unknown object state must surface `08000`. A permission failure must
-surface `42501`: today the scoped FDW scan start does, the unscoped FDW
-attachment raises `08000`, the scan's task open raises `58030`, a row read
-after the task is open raises `22000`, ANALYZE of a foreign table raises
-`22000` while a managed table's raises `58030`, and the managed cut raises
-`0A000` at observe and `55000` at exact-plan, all of which the first slice
-must fix. A permission failure during the pending-head proof is different:
-the proof catches it and returns unknown, so the cut falls back instead of
+surface `42501`: today the scoped FDW scan start and the managed resolution
+steps do; the unscoped FDW attachment raises `08000`, the scan's task open
+raises `58030`, a row read after the task is open raises `22000`, ANALYZE of a
+foreign table raises `22000` while a managed table's raises `58030`, and the
+selection and exact-plan steps raise `55000`. The task-open and row-read
+paths are the next slice. A permission failure during the pending-head proof
+is different: the proof catches it and returns unknown, so the cut falls back
+instead of
 raising `42501`. The first slice leaves that fallback alone; only data reads
 must surface `42501`. A version-precondition proof that fails from an outage, a
 timeout or a permission error is `08000` or `42501`, never `LD001`; only the

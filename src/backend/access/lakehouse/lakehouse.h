@@ -17,6 +17,15 @@
 #include "pg_datalake_core.h"
 
 /*
+ * SQLSTATE LD001 (retention_lost) is registered in this fork's errcodes.txt.
+ * The stock PG19 package builds fdw.c against upstream errcodes.h, which has
+ * no LD class, so both surfaces use the literal code instead of the generated
+ * macro.
+ */
+#define LAKEHOUSE_SQLSTATE_RETENTION_LOST \
+	MAKE_SQLSTATE('L', 'D', '0', '0', '1')
+
+/*
  * options for one table (foreign table: server opts + table opts, table
  * wins; managed table: lakehouse.managed_tables identity row)
  */
