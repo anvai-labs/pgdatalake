@@ -13,9 +13,10 @@ Pinned here:
   prune their own files, and return the foreign face's rows; a generic plan
   prunes a partition at run time;
 - lateral references (a lateral UNION ALL arm beside a managed or a heap
-  arm; a managed or foreign table under LEFT JOIN LATERAL; an outer-only
-  clause) are bound as nestloop parameters and never become the scan's
-  Iceberg predicate: results equal the heap copies.
+  arm; a managed or foreign table under LEFT JOIN LATERAL) are bound as
+  nestloop parameters, and a restriction that mentions only the outer
+  relation (a bare lateral column of an arm) stays a filter and never
+  becomes the scan's Iceberg predicate: results equal the heap copies.
 - a staged arm, an inherited UPDATE (every child is a result relation) and a
   row-marked statement keep the plain scan;
 - no member is offered a parallel-aware path.
@@ -194,11 +195,16 @@ def main():
                 "lateral-base": ("SELECT t1.x, count(*), sum(s.y) FROM t1 LEFT JOIN LATERAL "
                                  "(SELECT COALESCE(a.amt + t1.x, -1) AS y FROM {0}_web a "
                                  "WHERE a.day = 2) s ON true GROUP BY 1 ORDER BY 1"),
-                # An outer-only clause: t0.k has the attribute number of the
+                # A restriction on an arm's bare lateral column: no outer
+                # join nulls it, so pull-up leaves `t.k = 2` in m_web's own
+                # restrictions. t.k has the attribute number and type of the
                 # table's day; read as day = 2 it would prune three files.
-                "outer-only-clause": ("SELECT t0.x, count(s.id) FROM t0 LEFT JOIN LATERAL "
-                                      "(SELECT a.id FROM {0}_web a WHERE t0.k = 2) s ON true "
-                                      "GROUP BY 1 ORDER BY 1"),
+                # (Under LEFT JOIN LATERAL the same clause is a join filter
+                # and never reaches the scan.)
+                "outer-only-clause": ("SELECT t.x, count(*), sum(u.amt) FROM t0 t CROSS JOIN LATERAL "
+                                      "(SELECT a.id, a.amt, t.k AS kk FROM {0}_web a "
+                                      "UNION ALL SELECT c.id, c.amt, c.day FROM {0}_cat c) u "
+                                      "WHERE u.kk = 2 GROUP BY 1 ORDER BY 1"),
             }
             lateral = {}
             for case, query in lateral_cases.items():
@@ -213,8 +219,11 @@ def main():
             assert "(a.amt + (t0.x)::numeric)" in text, text
             text = plan(name, lateral_cases["lateral-base"].format("m"))
             assert member_scans(text).get("m_web") == MANAGED, text
-            assert re.findall(r"\d+", " ".join(lateral["outer-only-clause"])) == \
-                ["1", "1000", "5", "0"], lateral
+            assert lateral["outer-only-clause"] == ["1|1250|156875.00", "5|250|31375.00"], lateral
+            text = plan(name, lateral_cases["outer-only-clause"].format("m"))
+            assert "Filter: (t.k = 2)" in text, text
+            web = text[text.index("on public.m_web"):text.index("on public.m_cat")]
+            assert "Lakehouse Pushdown" not in web, text
 
             # A staged arm reads base plus delta: plain scan.
             staged = ("SELECT u.amt FROM (SELECT amt, day FROM m_web "

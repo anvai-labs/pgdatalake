@@ -512,13 +512,14 @@ lakehouse_managed_plan_custom_path(PlannerInfo *root,
 	cscan->custom_plans = custom_plans;
 	cscan->custom_exprs = NIL;
 	cscan->custom_private = list_copy(best_path->custom_private);
-	if (boolVal(lthird(cscan->custom_private)) && lsecond(cscan->custom_private) != NIL)
+	if (lsecond(cscan->custom_private) != NIL)
 	{
 		Bitmapset  *used = NULL;
 
 		/*
 		 * Include the final target and executor rechecks, including join
-		 * keys.
+		 * keys: a parameterized path's clauses carry the movable join clauses
+		 * the path-time projection, built from the restrictions, did not see.
 		 */
 		pull_varattnos((Node *) tlist, rel->relid, &used);
 		pull_varattnos((Node *) scan_clauses, rel->relid, &used);

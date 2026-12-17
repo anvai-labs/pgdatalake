@@ -1208,6 +1208,29 @@ def exercise(db, directory):
             finally:
                 sql("postgres", f"DROP DATABASE IF EXISTS {noext} WITH (FORCE)")
 
+        # 6. Lateral references on the foreign face (fork and stock): the
+        # path is parameterized by them, and a restriction on an arm's bare
+        # lateral column (`t.k = 1000000`: no outer join nulls it, so it
+        # lands in dim's own restrictions) stays a filter. t.k has dim.score's
+        # attribute number and type; read as score = 1000000 it would prune
+        # dim's only file. The heap copy is the reference.
+        sql(db, "CREATE TABLE dim_h AS SELECT * FROM dim; "
+                "CREATE TABLE nlg_lat (k bigint, x int); "
+                "INSERT INTO nlg_lat VALUES (1000000, 1), (7, 2)")
+        lateral_q = ("SELECT t.x, count(*) FROM nlg_lat t CROSS JOIN LATERAL "
+                     "(SELECT d.label, t.k AS kk FROM {0} d "
+                     "UNION ALL SELECT h.label, h.score FROM dim_h h) u "
+                     "WHERE u.kk = 1000000 GROUP BY 1 ORDER BY 1")
+        lateral_want = sql(db, lateral_q.format("dim_h"))
+        lateral_got = sql(db, load + lateral_q.format("dim"))
+        assert lateral_got == lateral_want and lateral_want.startswith("1|500"), (
+            "lateral foreign arm", lateral_got, lateral_want)
+        corr_q = ("SELECT t.x, count(*), sum(s.v) FROM nlg_lat t LEFT JOIN LATERAL "
+                  "(SELECT d.score + t.x AS v FROM {0} d WHERE d.score < 10) s ON true "
+                  "GROUP BY 1 ORDER BY 1")
+        assert sql(db, load + corr_q.format("dim")) == sql(db, corr_q.format("dim_h")), \
+            "LEFT JOIN LATERAL over the foreign table"
+
         print(json.dumps({
             "case": "fdw-nestloop-guard",
             "stock": stock,
@@ -1215,6 +1238,7 @@ def exercise(db, directory):
             "sub_off_parquet_gets": len(gets_sub_off),
             "sub_on_parquet_gets": len(gets_sub_on),
             "managed_checked": managed_checked,
+            "lateral_rows": lateral_want.split("\n"),
         }), flush=True)
 
 
