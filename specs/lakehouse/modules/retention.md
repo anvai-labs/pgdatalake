@@ -11,9 +11,9 @@ removal is deleting.
 |---|---|
 | The hold | Not taken. `install_managed_cut` selects a pin and opens objects under no advisory lock. |
 | `LD000` / `LD001` | Registered in `errcodes.txt`. `retention_unproved` is not raised, because no profile source exists. |
-| Absent and version-mismatch read outcomes | In `PgDatalakeReadStatus`, appended. A storage 404 maps to absent, a refused precondition to version mismatch, and a failed observation to its own outcome. |
+| Absent and version-mismatch read outcomes | In `PgDatalakeReadStatus`, appended. A storage 404 maps to absent, and a failed observation to its own outcome. A refused precondition does not map to version mismatch yet: `StorageError::Precondition` also carries local integrity and transport failures, so it stays `ReadUnavailable` until the storage layer separates a provider 412 from the rest. |
 | A conditional open | `get_bytes_with_meta` can bind a whole-object GET to an ETag, and `validate` binds a one-byte range probe to one; a ranged data read carries no version proof, and no profile requires one. |
-| What a missing object raises | Path-dependent. `LD001` from the managed resolution steps (`managed_read_status_error`) and from FDW scan start (`fdw.c`), `0A000` from a failed observation, `55000` from the selection and exact-plan steps (`tableam.c`), `08000` from FDW statistics planning (`fdw_stats.c`), `58030` from a managed scan's task open (`tableam.c`) and from an FDW scan's task open (`fdw_exec.c`), and `22000` from a row read after the task is open or from a foreign table's ANALYZE (`tableam.c`, `fdw_exec.c`, `fdw_analyze.c`). The task-open and row-read paths still collapse a missing object; the next slice carries the status through them. |
+| What a missing object raises | Path-dependent. `LD001` from FDW scan start (`fdw.c`) for a storage 404, `0A000` from a failed observation, `55000` from the selection and exact-plan steps (`tableam.c`), `08000` from FDW statistics planning (`fdw_stats.c`), `58030` from a managed scan's task open (`tableam.c`) and from an FDW scan's task open (`fdw_exec.c`), and `22000` from a row read after the task is open or from a foreign table's ANALYZE (`tableam.c`, `fdw_exec.c`, `fdw_analyze.c`). No managed resolution step reaches `LD001` yet: the observe remap turns an absent metadata object into an observation failure, the pending proof collapses its failures, and the exact-plan step raises `55000`. The task-open and row-read paths still collapse a missing object; the next slice carries the status through them. |
 | A profile flag for version proof | No binding-record column and no profile source. Enrollment hardcodes `s3://`. |
 | An "unleased" receipt field | Does not exist. |
 | The publication key | The legacy staged publisher takes `pg_advisory_xact_lock(relid)` (`publisher.c`). No path takes `publication_key`: the bound publisher and the FDW direct writer take no publication-key lock, and compaction is not implemented. |
@@ -169,7 +169,9 @@ The read ABI must be able to say it. `PgDatalakeReadStatus` gains an absent
 member and a version-mismatch member, appended so the existing C
 discriminants stay stable; an object-storage 404 and a refused version
 precondition map to them, while a catalog 404 stays `ReadCatalogNotFound`.
-Both map to `LD001`. The observe step's metadata-object 404 is the exception:
+Both map to `LD001`; today only absence is produced, because the storage
+layer's `Precondition` also carries local integrity and transport failures.
+The observe step's metadata-object 404 is the exception:
 it is an observation failure, not a lost object, and must never become
 `LD001`. The ABI has a distinct observation-failed outcome for it, because the
 C mapping is by status alone and one status cannot keep the observe 404 out

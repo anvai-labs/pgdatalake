@@ -57,6 +57,13 @@ pub enum PgDatalakeReadStatus {
     )]
     ReadObservationFailed,
     ReadObjectAbsent,
+    #[cfg_attr(
+        not(feature = "host-integration"),
+        expect(
+            dead_code,
+            reason = "Reserved for a provider 412; the storage layer does not separate one yet."
+        )
+    )]
     ReadObjectVersionMismatch,
 }
 
@@ -74,7 +81,10 @@ impl From<StorageError> for ReadError {
         let status = match error {
             StorageError::ReadDenied(_) => PgDatalakeReadStatus::ReadDenied,
             StorageError::NotFound(_) => PgDatalakeReadStatus::ReadObjectAbsent,
-            StorageError::Precondition(_) => PgDatalakeReadStatus::ReadObjectVersionMismatch,
+            // `Precondition` also carries local integrity and transport
+            // failures, so it cannot mean a refused version proof here; it
+            // stays an unknown object state until the storage layer separates
+            // a provider 412 from the rest.
             _ => PgDatalakeReadStatus::ReadUnavailable,
         };
         Self(status, error.to_string())
@@ -1292,8 +1302,10 @@ mod tests {
     fn storage_outcomes_distinguish_absent_and_version_mismatch() {
         let absent: ReadError = StorageError::NotFound("gone".into()).into();
         assert_eq!(absent.0, PgDatalakeReadStatus::ReadObjectAbsent);
-        let changed: ReadError = StorageError::Precondition("412".into()).into();
-        assert_eq!(changed.0, PgDatalakeReadStatus::ReadObjectVersionMismatch);
+        // A precondition failure is not yet a version mismatch: the storage
+        // layer uses the same variant for local integrity and transport.
+        let precondition: ReadError = StorageError::Precondition("412".into()).into();
+        assert_eq!(precondition.0, PgDatalakeReadStatus::ReadUnavailable);
         let denied: ReadError = StorageError::ReadDenied("403".into()).into();
         assert_eq!(denied.0, PgDatalakeReadStatus::ReadDenied);
         let unknown: ReadError = StorageError::Http("503".into()).into();
