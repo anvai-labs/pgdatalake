@@ -102,5 +102,7 @@ SHOW lakehouse.decode_batch_rows;
 The default and minimum are 1,024 rows. The maximum is 131,072. Use
 `RESET lakehouse.decode_batch_rows` after a session override. The setting is
 privileged (PGC_SUSET). It applies when a scan opens. Larger batches can
-delay first output and cancellation. Measure memory and latency per worker
-before raising the server default. See the [shared reader policy](../../../../../specs/lakehouse/23-reader-reuse.md#parquet-decode-batches).
+delay first output and cancellation. If a target exceeds the first row
+group, range requests and bytes read can increase. A projection containing a
+Boolean, variable-width, nested or missing field retains the default.
+Measure memory, I/O and latency per worker before raising the server default. See the [shared reader policy](../../../../../specs/lakehouse/23-reader-reuse.md#parquet-decode-batches).

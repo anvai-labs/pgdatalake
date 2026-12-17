@@ -1579,14 +1579,24 @@ The host selects a target for new scans. PostgreSQL snapshots
 `lakehouse.decode_batch_rows` from the backend at open. Embedded callers pass
 a validated `DecodeBatchRows::new(rows)` to `with_decode_batch_rows` on
 `RunReadOptions` or `PublishedReadPlan`. The range is 1,024 (default) to
-131,072 inclusive. This setting leaves request windows, cache keys, predicate
-semantics and retained byte admission independent of decode geometry.
+131,072 inclusive. The configured window limits, cache key rules, predicate
+semantics and byte admission policies stay the same. Actual requests can
+change. When the first row group is shorter than the effective target, the
+reader declines continued-group windows to preserve the first pull. Adaptive
+window growth also observes physical pulls. Record range counts, transferred
+bytes and cache hits alongside elapsed time when comparing settings.
 
-For fixed-width projections the reader limits growth using an 8 MiB estimate
-per pull. Allow four bytes for positions plus at least eight bytes and a
+A local PostgreSQL 19 FDW control with caching disabled read a BIGINT and a
+DOUBLE PRECISION column across three 65,536-row groups and a 31-row tail.
+The same result took 17 ranges (3,921,176 bytes) at 1,024 rows and 48 ranges
+(4,574,682 bytes) at 131,072. This example depends on the file layout.
+
+Growth requires an Arrow primitive byte width for every physical column
+in the projection. The reader uses an 8 MiB estimate per pull. Allow four bytes for positions plus at least eight bytes and a
 validity byte per column per row. Keep the 1,024 floor. This estimate excludes
-decoder scratch space and downstream allocations. Variable-width, nested
-and missing columns retain the default. Check expanded UTF-8 defaults before
+decoder scratch space and downstream allocations. A bit-packed Boolean,
+variable-width field, nested field or missing column keeps the entire
+projection at the default. Check expanded UTF-8 defaults before
 allocation. File tails, specialized decoders, pruning and deletes may reduce
 output further. Preserve absolute positions through skipped groups and deletes.
 Larger pulls increase work between demand checks and can exhaust retained
