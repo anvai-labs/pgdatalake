@@ -28,7 +28,11 @@ class Matrix(unittest.TestCase):
         result = matrix.summarize(waves, 300)
         self.assertEqual(result["queries"], 4)
         self.assertEqual(result["within_slo"], 3)
-        self.assertEqual(result["p99_us"], 500)
+        self.assertEqual(result["p50_us"], 150)
+        self.assertIsNone(result["p99_us"])  # four observations support no tail
+        many = matrix.summarize([dict(latencies_us=list(range(1, 101)), elapsed_us=100, cpu_usec=1,
+                                      object_requests=1, object_bytes=1)], 300)
+        self.assertEqual((many["p95_us"], many["p99_us"]), (95, 99))
         self.assertEqual(result["cpu_us_per_query"], 100)
         self.assertEqual(result["object_bytes_per_query"], 20)
         self.assertEqual(result["object_requests_per_query"], 1.25)

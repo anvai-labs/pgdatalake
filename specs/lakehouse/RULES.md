@@ -458,8 +458,10 @@ separately.
   fixtures in `src/test/lakehouse/fixtures` default to three or fewer;
   `lakehouse_perf.py`, the `published_join*` runners, the reader-reuse
   fixtures and `managed-cut-pruning-scale.py` refuse more, and
-  `scripts/perf/test_sample_caps.py` checks each refusal. Three runners keep a larger count because their
-  order design needs it, and each is a named exception:
+  `scripts/perf/test_sample_caps.py` checks their refusals, acceptance
+  and defaults (`lakehouse_perf.py`'s are checked in
+  `test_pinned_receipt.py`). Three runners keep a larger count because
+  their order design needs it, and each is a named exception:
 
   | Runner | Count per arm | Why |
   | --- | --- | --- |
