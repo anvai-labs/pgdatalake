@@ -1,0 +1,510 @@
+"""Exercise the core-allowlist check on small repositories built for each case.
+
+Each repository has an upstream commit and, like a squash import, a fork
+commit with no parent: the base is in the object store but not in the fork's
+history. RULES.md is read from the working tree, so a case edits it in place.
+No case reaches the network: the one that fetches a base uses a local mirror.
+"""
+
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+
+
+CHECK = Path(__file__).with_name("check_core_allowlist.py")
+RULES = "specs/lakehouse/RULES.md"
+IDENTITY = ("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid")
+
+BASE = {  # the upstream tree
+    "src/backend/commands/tablecmds.c": "upstream commands\n",
+    "src/backend/parser/gram.y": "upstream grammar\n",
+    "src/backend/access/lakehouse/fdw.c": "lakehouse\n",
+    "src/test/modules/meson.build": "subdir('dummy_index_am')\n",
+    "Makefile": "all:\n",
+}
+FORK = {  # the fork's changes: content by path
+    "src/backend/commands/tablecmds.c": "fork commands\n",
+    "src/backend/parser/gram.y": "fork grammar\n",
+    "src/backend/access/lakehouse/fdw.c": "fork lakehouse\n",
+    "src/test/modules/dummy_table_am/dummy_table_am.c": "test access method\n",
+    "Makefile": "all:\nlakehouse-check:\n",
+}
+OWN = {  # this repository's files, which need no entry
+    "scripts/tool.py": "print()\n",
+    "specs/lakehouse/README.md": "specs\n",
+    ".github/workflows/ci.yml": "on: push\n",
+    "AGENTS.md": "rules\n",
+}
+GRAMMAR = "| grammar | `src/backend/parser/gram.y` | time travel |"
+COMMANDS = "| commands | `src/backend/commands/tablecmds.c` | options |"
+BUILD = "| build | `Makefile` | make targets |"
+TESTS = "| tests | `src/test/modules/dummy_table_am/` | the fork's test access method |"
+ROWS = "\n".join([GRAMMAR, COMMANDS, BUILD, TESTS])
+EXEMPT = ("This section does not govern the lakehouse directories "
+          "(`src/backend/access/lakehouse/`) or this repository's own files "
+          "(`specs/`, `scripts/`, `.github/`, `.githooks/`, `.gitignore`, "
+          "`AGENTS.md`, `CLAUDE.md`, `GEMINI.md`), which are not PostgreSQL "
+          "source.")
+
+
+def rules(rows=ROWS, after=""):
+    return f"""# RULES
+
+## 2. Upstream sync cadence
+
+Text.
+
+## 3. Core-allowlist (files outside the lakehouse directories)
+
+| Area | Files | What the change does |
+|---|---|---|
+{rows}
+
+{EXEMPT}
+
+{after}
+## 4. Code style
+
+Text.
+"""
+
+
+def line_of(text, needle):
+    """The 1-based number of the one line equal to `needle`."""
+    return text.split("\n").index(needle) + 1
+
+
+class CoreAllowlistTest(unittest.TestCase):
+    def setUp(self):
+        tempdir = tempfile.TemporaryDirectory()
+        self.addCleanup(tempdir.cleanup)
+        self.home = Path(tempdir.name)
+        self.repo = self.home / "fork"
+        self.repo.mkdir()
+        self.git("init", "-q", "-b", "main")
+        # Rename detection on by default, as a user's config or a future Git may
+        # have it: the check must still see a renamed file's old path.
+        self.git("config", "diff.renames", "true")
+        self.write(BASE)
+        self.commit("upstream")
+        self.base = self.output("rev-parse", "HEAD")
+        self.git("checkout", "-q", "--orphan", "fork")
+        self.write({**FORK, **OWN, ".github/postgres-base": self.base + "\n", RULES: rules()})
+        self.commit("fork")
+
+    # Building the fixture.
+
+    def git(self, *args, where=None):
+        result = subprocess.run(["git", "-C", str(where or self.repo), *IDENTITY, *args],
+                                capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def output(self, *args, where=None):
+        return subprocess.run(["git", "-C", str(where or self.repo), *args],
+                              check=True, capture_output=True, text=True).stdout.strip()
+
+    def write(self, tree, where=None):
+        for path, content in tree.items():
+            target = Path(where or self.repo) / path
+            if content is None:
+                target.unlink()
+                continue
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(content)
+
+    def commit(self, message="fork", where=None):
+        self.git("add", "-A", where=where)
+        self.git("commit", "-q", "-m", message, where=where)
+
+    def change(self, tree):
+        """Change, add or delete files and commit, as a later fork change would."""
+        self.write(tree)
+        self.commit("later change")
+
+    def check(self, *options, text=None):
+        """Run the check on the fixture without the network; `text` replaces RULES §3's file."""
+        if text is not None:
+            (self.repo / RULES).write_text(text)
+        return self.check_on(self.repo, "--no-fetch", *options)
+
+    def check_on(self, repo, *options):
+        result = subprocess.run(
+            [sys.executable, str(CHECK), "--root", str(repo), *options],
+            capture_output=True, text=True)
+        self.assertIn(result.returncode, (0, 1, 2), result.stderr)
+        return result
+
+    def disagreement(self, without_entry, without_change, head="HEAD"):
+        """The stderr a mismatch prints: a summary line, then one line per finding."""
+        lines = ["core allowlist: RULES §3 and the tree disagree (base %s, head %s): "
+                 "%d changed file(s) have no table entry, "
+                 "%d table entry/entries match no changed file"
+                 % (self.base[:12], self.output("rev-parse", head)[:12],
+                    len(without_entry), len(without_change))]
+        lines += ["  no table entry: " + path for path in without_entry]
+        lines += ["  no changed file: " + entry for entry in without_change]
+        return "\n".join(lines) + "\n"
+
+    def entry(self, row, text=None):
+        """How a mismatch names a table row: path, area and line."""
+        area, files = [cell.strip() for cell in row.strip("|").split("|")[:2]]
+        return "%s (%s, specs/lakehouse/RULES.md:%d)" % (
+            files.strip("`"), area, line_of(text or rules(), row))
+
+    # Agreement.
+
+    def test_agreement(self):
+        result = self.check()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.strip(),
+                         "core allowlist: 4 changed PostgreSQL files match 4 table entries "
+                         "(base %s, head %s)"
+                         % (self.base[:12], self.output("rev-parse", "HEAD")[:12]))
+
+    def test_lakehouse_and_repository_files_need_no_entry(self):
+        self.change({"src/backend/access/lakehouse/new.c": "x\n", "scripts/other.py": "",
+                     ".githooks/pre-commit": "", "CLAUDE.md": "x", "specs/lakehouse/x.md": "",
+                     ".github/postgres-base": self.base + "\n"})
+        result = self.check()
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_a_file_beside_an_exempt_directory_is_not_exempt(self):
+        self.change({"src/backend/access/lakehouse_extra.c": "x\n", "scripts.txt": "x\n"})
+        result = self.check()
+        self.assertEqual(result.returncode, 1, result.stdout)
+        self.assertEqual(result.stderr, self.disagreement(
+            ["scripts.txt", "src/backend/access/lakehouse_extra.c"], []))
+
+    def test_directory_entry_covers_new_files_while_any_remain(self):
+        self.change({"src/test/modules/dummy_table_am/second.c": "x\n"})
+        self.assertEqual(self.check().returncode, 0)
+        self.change({"src/test/modules/dummy_table_am/dummy_table_am.c": None,
+                     "src/test/modules/dummy_table_am/second.c": None})
+        result = self.check()
+        self.assertEqual(result.returncode, 1, result.stdout)
+        self.assertEqual(result.stderr, self.disagreement([], [self.entry(TESTS)]))
+
+    def test_file_entry_is_exact_and_does_not_cover_a_neighbour(self):
+        self.change({"src/backend/parser/gram.y.bak": "x\n"})
+        result = self.check()
+        self.assertEqual(result.returncode, 1, result.stdout)
+        self.assertEqual(result.stderr, self.disagreement(["src/backend/parser/gram.y.bak"], []))
+
+    def test_deleting_an_upstream_file_counts_as_a_change(self):
+        self.change({"src/backend/parser/gram.y": None})
+        result = self.check()
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    # Mismatches.
+
+    def test_changed_file_without_an_entry_fails(self):
+        self.change({"src/backend/catalog/index.c": "fork\n"})
+        result = self.check()
+        self.assertEqual(result.returncode, 1, result.stdout)
+        self.assertEqual(result.stderr, self.disagreement(["src/backend/catalog/index.c"], []))
+
+    def test_entry_matching_no_changed_file_fails(self):
+        self.change({"src/backend/parser/gram.y": BASE["src/backend/parser/gram.y"]})
+        result = self.check()
+        self.assertEqual(result.returncode, 1, result.stdout)
+        self.assertEqual(result.stderr, self.disagreement([], [self.entry(GRAMMAR)]))
+
+    def test_both_directions_are_reported_in_one_run(self):
+        self.change({"src/backend/catalog/index.c": "fork\n",
+                     "src/backend/parser/gram.y": BASE["src/backend/parser/gram.y"]})
+        result = self.check()
+        self.assertEqual(result.returncode, 1, result.stdout)
+        self.assertEqual(result.stderr, self.disagreement(
+            ["src/backend/catalog/index.c"], [self.entry(GRAMMAR)]))
+
+    def test_a_renamed_file_needs_both_of_its_paths(self):
+        # Rename detection is on in the fixture's config and the check turns it
+        # off: the upstream path a rename removes is still a change.
+        self.git("mv", "src/test/modules/meson.build", "src/test/modules/meson2.build")
+        self.commit("rename")
+        result = self.check()
+        self.assertEqual(result.stderr, self.disagreement(
+            ["src/test/modules/meson.build", "src/test/modules/meson2.build"], []))
+
+    def test_head_selects_the_tree(self):
+        # The upstream commit changes nothing, so every entry matches nothing.
+        result = self.check("--head", "main")
+        self.assertEqual(result.returncode, 1, result.stdout)
+        self.assertEqual(result.stderr, self.disagreement(
+            [], [self.entry(row) for row in (GRAMMAR, COMMANDS, BUILD, TESTS)], head="main"))
+
+    # RULES §3 that cannot be read.
+
+    def test_prose_in_the_files_cell_is_rejected(self):
+        row = GRAMMAR.replace("`src/backend/parser/gram.y`",
+                              "`src/backend/parser/gram.y` `if a new node is needed`")
+        text = rules(ROWS.replace(GRAMMAR, row))
+        result = self.check(text=text)
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("specs/lakehouse/RULES.md:%d: 'if a new node is needed' is not a path or a "
+                      "directory" % line_of(text, row), result.stderr)
+
+    def test_a_bare_name_is_a_root_file_not_a_basename(self):
+        row = GRAMMAR.replace("`src/backend/parser/gram.y`", "`gram.y`")
+        result = self.check(text=rules(ROWS.replace(GRAMMAR, row)))
+        self.assertEqual(result.returncode, 1, result.stdout)
+        self.assertEqual(result.stderr, self.disagreement(
+            ["src/backend/parser/gram.y"], ["gram.y (grammar, specs/lakehouse/RULES.md:%d)"
+                                            % line_of(rules(row), row)]))
+
+    def test_wildcard_entry_is_rejected(self):
+        row = "| nodes | `src/backend/nodes/*` | output support |"
+        text = rules(ROWS + "\n" + row)
+        result = self.check(text=text)
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("specs/lakehouse/RULES.md:%d: 'src/backend/nodes/*' is not a path or a "
+                      "directory" % line_of(text, row), result.stderr)
+
+    def test_duplicate_entry_is_rejected(self):
+        row = "| grammar again | `src/backend/parser/gram.y` | once more |"
+        text = rules(ROWS + "\n" + row)
+        result = self.check(text=text)
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("specs/lakehouse/RULES.md:%d: src/backend/parser/gram.y is listed twice"
+                      % line_of(text, row), result.stderr)
+
+    def test_entry_in_an_exempt_directory_is_rejected(self):
+        for token in ("src/backend/access/lakehouse/fdw.c", "scripts/tool.py", "CLAUDE.md"):
+            with self.subTest(token=token):
+                row = "| wrong | `%s` | should not be listed |" % token
+                text = rules(ROWS + "\n" + row)
+                result = self.check(text=text)
+                self.assertEqual(result.returncode, 2)
+                self.assertIn("specs/lakehouse/RULES.md:%d: %s lies in a directory §3 does not "
+                              "govern" % (line_of(text, row), token), result.stderr)
+
+    def test_second_column_must_hold_the_files(self):
+        result = self.check(text=rules().replace("| Area | Files |", "| Area | Paths |"))
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("specs/lakehouse/RULES.md:9: the table must begin with a header whose "
+                      "second column is 'Files'", result.stderr)
+
+    def test_a_row_must_have_the_header_s_number_of_cells(self):
+        # Markdown keeps an escaped pipe, or a pipe inside a code span, within
+        # one cell. Splitting the row on it would drop an entry from the check,
+        # so a row with another number of cells is refused.
+        grammar = "`src/backend/parser/gram.y`"
+        for files in (grammar + " \\| `src/include/parser/kwlist.h`",
+                      "`src/backend/parser/gram.y|kwlist.h`",
+                      grammar + " | an extra cell"):
+            with self.subTest(files=files):
+                row = "| grammar | %s | time travel |" % files
+                text = rules(ROWS.replace(GRAMMAR, row))
+                result = self.check(text=text)
+                self.assertEqual(result.returncode, 2)
+                self.assertIn("specs/lakehouse/RULES.md:%d: a table row must have 3 cells; "
+                              "write no pipe inside a cell" % line_of(text, row), result.stderr)
+
+    def test_a_row_with_one_cell_is_rejected(self):
+        row = "| src/backend/parser/gram.y |"
+        result = self.check(text=rules(ROWS + "\n" + row))
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("a table row must have 3 cells", result.stderr)
+
+    def test_a_row_before_the_header_is_rejected(self):
+        head = "| Area | Files | What the change does |\n|---|---|---|\n"
+        text = rules(ROWS.replace(COMMANDS, "")).replace(head, COMMANDS + "\n" + head)
+        result = self.check(text=text)
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("the table must begin with a header whose second column is 'Files'",
+                      result.stderr)
+
+    def test_a_second_header_is_rejected(self):
+        head = "| Area | Files | What the change does |"
+        result = self.check(text=rules(ROWS + "\n" + head))
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("a second header", result.stderr)
+
+    def test_a_row_indented_by_up_to_three_spaces_is_read(self):
+        # Markdown renders such a row as part of the table, so the check reads it.
+        rows = "\n".join(("   " if row == GRAMMAR else "") + row
+                         for row in (GRAMMAR, COMMANDS, BUILD, TESTS))
+        self.change({"src/backend/parser/gram.y": BASE["src/backend/parser/gram.y"]})
+        result = self.check(text=rules(rows))
+        self.assertEqual(result.stderr, self.disagreement([], [self.entry(GRAMMAR)]))
+
+    def test_a_row_indented_as_code_is_not_read(self):
+        row = "    | example | `not a path` | an illustration inside a code block |"
+        result = self.check(text=rules(ROWS + "\n" + row))
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_a_missing_rules_file_is_reported(self):
+        (self.repo / RULES).unlink()
+        result = self.check()
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("specs/lakehouse/RULES.md cannot be read", result.stderr)
+
+    def test_rules_that_are_not_utf8_are_reported(self):
+        (self.repo / RULES).write_bytes(b"\xff\xfe\x00bad\n")
+        result = self.check()
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("specs/lakehouse/RULES.md is not UTF-8 text", result.stderr)
+
+
+    def test_a_row_without_files_is_rejected(self):
+        row = "| commands | | options |"
+        result = self.check(text=rules(ROWS + "\n" + row))
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("the Files cell lists no path", result.stderr)
+
+    def test_exemptions_must_be_stated(self):
+        result = self.check(text=rules().replace(EXEMPT, "Section 3 governs every other file."))
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("must say which directories it does not govern", result.stderr)
+
+    def test_an_empty_table_is_rejected(self):
+        result = self.check(text=rules(""))
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("§3 lists no files", result.stderr)
+
+    def test_entries_outside_section_three_are_ignored(self):
+        retired = ("## Superseded\n\n| Area | Files | What the change does |\n|---|---|---|\n"
+                   + GRAMMAR.replace("| grammar |", "| grammar, retired |") + "\n\n")
+        result = self.check(text=rules(ROWS.replace(GRAMMAR, ""), retired))
+        self.assertEqual(result.returncode, 1, result.stdout)
+        self.assertEqual(result.stderr, self.disagreement(["src/backend/parser/gram.y"], []))
+
+    def test_missing_section_is_reported(self):
+        result = self.check(text="# RULES\n\n## 4. Code style\n")
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("has no '## 3. Core-allowlist' section", result.stderr)
+
+    # The base commit.
+
+    def test_invalid_base_is_rejected(self):
+        for pin in ("abc", self.base + "0", self.base.upper(), " " + self.base,
+                    self.base + " ", self.base + "\r", "\n" + self.base):
+            with self.subTest(pin=pin):
+                self.change({".github/postgres-base": pin + "\n"})
+                result = self.check()
+                self.assertEqual(result.returncode, 2)
+                self.assertIn(".github/postgres-base is not one full commit ID and a newline",
+                              result.stderr)
+        self.change({".github/postgres-base": self.base})  # no newline is accepted
+        self.assertEqual(self.check().returncode, 0)
+        self.change({".github/postgres-base": self.base + "\n\n"})  # one newline, not two
+        self.assertEqual(self.check().returncode, 2)
+        self.change({".github/postgres-base": self.base + "\n"})
+
+    def test_a_branch_without_a_base_file_is_reported(self):
+        (self.repo / ".github/postgres-base").unlink()
+        result = self.check()
+        self.assertEqual(result.returncode, 2)
+        self.assertIn(".github/postgres-base is missing", result.stderr)
+
+    def fork_without_base(self, upstream=False):
+        """A fork repository whose object store never held the base commit."""
+        mirror = self.home / "upstream.git"
+        if upstream:
+            self.git("clone", "-q", "--bare", str(self.repo), str(mirror))
+            self.git("config", "uploadpack.allowFilter", "true", where=mirror)
+        fork = self.home / "imported"
+        fork.mkdir()
+        self.git("init", "-q", "-b", "main", where=fork)
+        self.write({**BASE, **FORK, **OWN, ".github/postgres-base": self.base + "\n",
+                    RULES: rules()}, where=fork)
+        self.commit("squash import", where=fork)
+        return (fork, "file://" + str(mirror)) if upstream else fork
+
+    def test_missing_base_is_reported_without_the_fetch(self):
+        result = self.check_on(self.fork_without_base(), "--no-fetch")
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("base %s is not in the repository" % self.base[:12], result.stderr)
+
+    def git_log(self, *options, where=None):
+        """Run the check with a git wrapper that records each call; return (result, calls).
+
+        A call is "<GIT_NO_LAZY_FETCH> <GIT_OPTIONAL_LOCKS> :: <arguments>".
+        """
+        log, wrapper = self.home / "git.log", self.home / "bin"
+        wrapper.mkdir(exist_ok=True)
+        (wrapper / "git").write_text(
+            '#!/bin/sh\n'
+            'printf \'%s %s :: %s\\n\' "$GIT_NO_LAZY_FETCH" "$GIT_OPTIONAL_LOCKS" "$*" '
+            '>> "$GIT_LOG"\n'
+            'exec ' + shutil.which("git") + ' "$@"\n')
+        (wrapper / "git").chmod(0o755)
+        env = dict(os.environ, PATH="%s:%s" % (wrapper, os.environ["PATH"]), GIT_LOG=str(log))
+        result = subprocess.run(
+            [sys.executable, str(CHECK), "--root", str(where or self.repo), *options],
+            capture_output=True, text=True, env=env)
+        self.assertIn(result.returncode, (0, 1, 2), result.stderr)
+        return result, log.read_text().splitlines()
+
+    def test_a_missing_base_is_fetched_into_a_throwaway_store(self):
+        fork, url = self.fork_without_base(upstream=True)
+        before = (self.output("config", "--list", "--local", where=fork),
+                  self.output("for-each-ref", where=fork))
+        with tempfile.TemporaryDirectory() as scratch:
+            result = subprocess.run(
+                [sys.executable, str(CHECK), "--root", str(fork), "--base-url", url],
+                capture_output=True, text=True, env=dict(os.environ, TMPDIR=scratch))
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(os.listdir(scratch), [])  # the throwaway store was removed
+        self.assertIn("4 changed PostgreSQL files match 4 table entries", result.stdout)
+        # The repository is as it was: no ref, no config entry, no shallow file,
+        # no FETCH_HEAD, and still without the base commit.
+        self.assertEqual(self.output("config", "--list", "--local", where=fork), before[0])
+        self.assertEqual(self.output("for-each-ref", where=fork), before[1])
+        self.assertEqual(self.output("rev-parse", "--is-shallow-repository", where=fork), "false")
+        self.assertFalse((fork / ".git" / "FETCH_HEAD").exists())
+        absent = subprocess.run(["git", "-C", str(fork), "cat-file", "-e", self.base + "^{commit}"])
+        self.assertNotEqual(absent.returncode, 0)
+
+    def test_the_fetch_takes_trees_only_and_runs_outside_the_repository(self):
+        fork, url = self.fork_without_base(upstream=True)
+        result, calls = self.git_log("--base-url", url, where=fork)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue(all(call.startswith("1 0 :: ") for call in calls), calls)
+        fetch = [call for call in calls if " fetch " in call]
+        self.assertEqual(len(fetch), 1, calls)
+        store = re.search(r"-C (\S+) fetch", fetch[0]).group(1)
+        self.assertNotEqual(store, str(fork))
+        self.assertEqual(fetch[0], "1 0 :: -C %s fetch --quiet --depth=1 --filter=blob:none %s %s"
+                         % (store, url, self.base))
+        self.assertEqual([call for call in calls if " diff " in call], [
+            "1 0 :: -C %s diff --name-only --no-renames -z %s %s"
+            % (store, self.base, self.output("rev-parse", "HEAD", where=fork))])
+
+    def test_a_present_base_is_not_fetched(self):
+        result, calls = self.git_log()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertFalse([call for call in calls if " fetch " in call], calls)
+        self.assertTrue(all(("-C %s " % self.repo) in call for call in calls), calls)
+
+
+    def test_unreachable_base_is_reported(self):
+        fork, url = self.fork_without_base(upstream=True)
+        (fork / ".github/postgres-base").write_text("0" * 40 + "\n")
+        for where in (url, "file://" + str(self.home / "missing.git")):
+            with self.subTest(url=where):
+                result = self.check_on(fork, "--base-url", where)
+                self.assertEqual(result.returncode, 2)
+                self.assertIn("git fetch failed", result.stderr)
+
+    # Reading RULES §3 alone.
+
+    def test_rules_only_reads_section_three_without_a_diff(self):
+        result = self.check("--rules-only")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.strip(),
+                         "core allowlist: RULES §3 lists 4 entries in 4 areas")
+
+    def test_the_repositorys_rules_parse(self):
+        result = subprocess.run([sys.executable, str(CHECK), "--rules-only"],
+                                capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+
+if __name__ == "__main__":
+    unittest.main()

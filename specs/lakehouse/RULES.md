@@ -118,22 +118,39 @@ ancestry alone misses squash imports. The initial baseline comes from
 4. On failure stop promotion. If a landed sync must be undone, revert the
    change and its pin together through a tested PR on each affected branch.
 
-## 3. Core-allowlist (files outside the iceberg feature dirs)
+## 3. Core-allowlist (files outside the lakehouse directories)
 
-The ONLY core/upstream files we may modify. Each modification is its own commit
-prefixed `[core-allowlist]` with a rationale line and a `Spec: specs/lakehouse/…`
-reference.
+The only PostgreSQL files the fork may change. Each modification is its own
+commit prefixed `[core-allowlist]` with a rationale line and a `Spec:
+specs/lakehouse/…` reference.
 
-| Area | Files |
-|---|---|
-| bootstrap catalogs | `src/include/catalog/pg_am.dat` (+ catversion bump) |
-| grammar | `src/backend/parser/gram.y` (iceberg `FOR … AS OF` clause, `USING lakehouse FORMAT iceberg`), `src/backend/nodes/*` if a new node needed |
-| grammar plumbing | `src/include/parser/kwlist.h`, `src/backend/parser/parse_clause.c` (+ `.h`), `src/backend/parser/parse_relation.c`, `src/backend/parser/analyze.c`, `src/include/nodes/parsenodes.h` (one RTE field), `src/include/nodes/primnodes.h`, `src/include/catalog/catversion.h` (bump with parsed-tree changes) — lakehouse time travel `FOR … AS OF` resolution only (slice 19 amendment 2026-11-19); keep each touch to a small, commented hook |
-| reloptions | `src/backend/access/common/reloptions.c`, `src/include/utils/rel.h` |
-| GUCs | *(superseded 2026-11-20)*: extension-defined GUCs via `DefineCustom*Variable` in `_PG_init` are the sanctioned seam — no core edit exists or is permitted for lakehouse GUCs. The historical `guc_tables.c`/`postgresql.conf.sample` allowlist entry is RETIRED before first use (spec 15 P2). |
-| autovacuum dispatch | `src/backend/postmaster/autovacuum.c` |
-| storage hooks | `src/backend/catalog/storage.c` (relfilenode-less rels), `src/include/storage/smgr.h` |
-| meson/build | `meson.build`, `src/backend/access/meson.build`, `config/` |
+| Area | Files | What the change does |
+|---|---|---|
+| catalog version | `src/include/catalog/catversion.h` | The bump a parse-tree change requires. |
+| grammar | `src/backend/parser/gram.y`, `src/include/parser/kwlist.h` | `FOR TIMESTAMP`, `FOR VERSION` and `FOR TAG`, each `AS OF`, in the locking-clause position, and the keyword `TAG` ([spec 02 §4](02-sql-surface.md#4-time-travel--refs-both-table-kinds)). |
+| grammar plumbing | `src/backend/parser/parse_clause.c`, `src/include/parser/parse_clause.h`, `src/backend/parser/parse_relation.c`, `src/backend/parser/analyze.c`, `src/include/nodes/parsenodes.h`, `src/backend/nodes/outfuncs.c`, `src/backend/nodes/readfuncs.c`, `src/backend/utils/adt/ruleutils.c` | Resolve the time-travel clause to one snapshot pin on each foreign table of the query, carry the pin in the parse tree, and emit the clause again when a view definition is deparsed. |
+| table AM reloptions | `src/include/access/tableam.h`, `src/backend/access/common/reloptions.c`, `src/include/access/reloptions.h`, `src/include/utils/rel.h`, `src/backend/utils/cache/relcache.c`, `src/backend/commands/tablecmds.c`, `src/backend/catalog/index.c`, `src/backend/commands/vacuum.c` | A table access method parses its own `WITH (…)` options and may keep the standard options as a prefix ([upstream proposal](upstream/PROPOSAL-table-am-reloptions.md)). `tablecmds.c` validates a relation's options when it is created and when its access method changes; `index.c` and `vacuum.c` stop reading them as the standard struct without that check. |
+| table AM reloptions docs | `doc/src/sgml/tableam.sgml`, `doc/src/sgml/ref/alter_table.sgml` | Document the callbacks and the option check of `SET ACCESS METHOD`. |
+| table AM reloptions tests | `src/test/modules/dummy_table_am/`, `src/test/modules/Makefile`, `src/test/modules/meson.build` | A test table access method, and its registration. |
+| build | `Makefile`, `meson_options.txt`, `src/backend/access/meson.build` | The lakehouse make targets, the `datalake` build option and the lakehouse subdirectory. |
+
+An entry is a file, or a directory ending in `/`, and the table must match
+the tree in both directions. This section does not govern the lakehouse
+directories (`src/backend/access/lakehouse/`, `src/test/lakehouse/`,
+`src/test/regress/lakehouse/`) or this repository's own files (`specs/`,
+`scripts/`, `.github/`, `.githooks/`, `.gitignore`, `AGENTS.md`,
+`CLAUDE.md`, `GEMINI.md`), which are not PostgreSQL source. `docs-sentinel`
+diffs the tree with the commit in [postgres-base](../../.github/postgres-base)
+and fails when a changed PostgreSQL file has no entry, or an entry matches
+no changed file (`scripts/check_core_allowlist.py`). Add a file's entry and
+its rationale in the change that needs it, and remove an entry with its
+last change.
+
+*(Superseded 2026-11-20: the table allowed a core edit for GUCs
+(`guc_tables.c`, `postgresql.conf.sample`). Extension-defined GUCs via
+`DefineCustom*Variable` in `_PG_init` are the sanctioned seam; no core edit
+exists or is permitted for lakehouse GUCs (spec 15 P2). The entry was
+retired before first use.)*
 
 **Anything else must be solved with extension hooks** (TableAM, FDW API,
 `planner_hook`, `ProcessUtility_hook`, `ExecutorStart/Run/End_hook`,
@@ -160,7 +177,7 @@ outside the table, stop and redesign — or raise it in a spec revision first.
   the caller-allocated arena.
 - Error discipline: core-side uses `ereport(ERROR, (errcode(ERRCODE_…),
   errmsg(…)))` with new SQLSTATE class `LD0` (lakehouse) — register via
-  `errcodes.txt` addition (allowlist: `src/backend/utils/errcodes.txt`).
+  an `errcodes.txt` addition, a core change that needs a §3 entry.
 - SQL-visible names: schema `lakehouse` (functions), `pg_lakehouse` (views),
   extension and TableAM `lakehouse` (`USING lakehouse FORMAT iceberg`), GUC
   prefix `lakehouse.`, SQLSTATE class `LD0`. Nothing else may add
@@ -512,6 +529,25 @@ the same workload, resource limits and verification criteria. Local timings
 at public prices remain a model under §10.
 
 ## Superseded
+
+2026-12-17 · §3's table listed patches that are not in the tree, and
+omitted the ones it carries. Of the 36 PostgreSQL files that then differed
+from `postgres-base` outside the lakehouse directories, 26 had no exact
+entry: 24 if the table's `src/backend/nodes/*` wildcard is counted. Removed:
+a bootstrap `lakehouse` row in `pg_am.dat`, a `primnodes.h` field,
+autovacuum dispatch in `autovacuum.c`, relfilenode-less relations in
+`storage.c` and `smgr.h`, the root `meson.build` and `config/`. None of
+those files differs from `postgres-base` on `lakehouse-dev`, and no commit
+in its history put lakehouse content into them; the access method is
+registered when the extension is installed, and the grammar never parsed
+`FORMAT iceberg` (spec 02). Added: the table AM reloptions patch with its
+docs, its test access module and the two files that register it,
+`ruleutils.c`, `parse_clause.h`, `reloptions.h`, `outfuncs.c` and
+`readfuncs.c` in place of the wildcard, the root `Makefile` and
+`meson_options.txt`. `docs-sentinel` now reads the table against the diff
+with `postgres-base` (`scripts/check_core_allowlist.py`), in both
+directions. The GUC entry retired on 2026-11-20 moved out of the table
+into a note.
 
 2026-12-17 · §5's review gate required xhigh effort for every PR. A PR
 whose every changed file is Markdown prose or a recorded receipt that no

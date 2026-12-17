@@ -21,6 +21,10 @@ jobs:
           prove -v scripts/test_postgres_sync.sh
       - name: Check shared module contract examples
         run: python3 src/test/lakehouse/test_contract_vectors.py -v
+      - name: Check the core allowlist against the tree
+        run: |
+          python3 -B -m unittest discover -s scripts -p test_core_allowlist.py -v
+          python3 scripts/check_core_allowlist.py
       - name: Check pinned performance receipt rules
         if: github.event_name != 'push'
         run: |

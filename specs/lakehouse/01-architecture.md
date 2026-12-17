@@ -247,12 +247,18 @@ planner, `ExecForeignInsert/Update/Delete` reuses the writer. Ships with
 ### Layer 4 — minimal core patches (allowlist, see RULES.md)
 | Patch | Why it cannot be an extension | Risk |
 |---|---|---|
-| register `lakehouse` AM in `pg_am` bootstrap catalog | bootstrap row + catversion bump | low |
-| `DEFAULT_TABLE_ACCESS_METHOD` accepts AM from GUC enum + `lakehouse` option in `CREATE TABLE` parse | grammar is core | low |
-| reloptions parse hook for `location` / `catalog` / `format_version` | relopt registration is process-global init in core | low |
-| autovacuum dispatch: let AM declare "maintenace" instead of vacuum/analyze | `autovacuum.c` AM check | medium |
-| `smgr`-less relation creation: allow rels without relfilenode but with `reltablespace=0` + AM flag | storage.c asserts | medium |
-| `ExtendAGUC`: new GUC class `lakehouse.*` | trivial | low |
+| `FOR TIMESTAMP`, `FOR VERSION` and `FOR TAG` with `AS OF`: the grammar, a snapshot pin in the parse tree, and the clause emitted again when a view is deparsed | The grammar and the parse tree are core | low |
+| Table AM reloptions: an access method's `amoptions` callback, and a check of a relation's options when `SET ACCESS METHOD` changes them ([upstream proposal](upstream/PROPOSAL-table-am-reloptions.md)) | Reloption registration and the relcache are core | medium |
+| Build integration: the lakehouse make targets and the `datalake` meson option | The build system is core | low |
+
+*(Superseded 2026-12-17: this table planned six other patches that are not
+in the tree: a bootstrap `lakehouse` row in `pg_am`, a change to
+`DEFAULT_TABLE_ACCESS_METHOD`, a reloptions hook, autovacuum dispatch,
+relations without a relfilenode, and a `lakehouse.*` GUC class. The access
+method is registered when the extension is installed
+([spec 02](02-sql-surface.md)), and the GUCs are defined by the extension
+(RULES §3), which lists the core changes the tree carries;
+`docs-sentinel` checks that list against the tree.)*
 
 Everything else (executor, WAL, recovery, catalogs) is untouched. In particular
 **the fork does not change the WAL format**; Iceberg tables are WAL-free for data
