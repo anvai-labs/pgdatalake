@@ -447,7 +447,8 @@ of 20,000 repeated events. The training test compares byte, group and join
 aggregates over identical rows and measures insert cost for both layouts.
 The temporary-heap benchmark excludes WAL and index maintenance. Replay
 with `python3 scripts/perf/reader_feature_scan.py --dsn CONNECTION` in a
-tenant session with read and temporary-table privileges.
+tenant session with read and temporary-table privileges. The recorded receipt
+used five pairs; the runner now records three ([RULES §10](RULES.md#10-cloud-and-runtime-evidence)).
 [Receipt](modules/fixtures/reader-geometry-telemetry.json) ·
 [Tile contract](modules/02d-embedded-published-reader.md#physical-tile-selection)
 

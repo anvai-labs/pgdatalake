@@ -256,7 +256,7 @@ def replay(cases, strategy, mode, *, shared=False, scratch_mib=0, observe=None, 
     return results
 
 
-def percentiles(samples):
+def median_range_ms(samples):
     """Median, minimum and maximum in ms: at most three rounds support no
     tail percentile (RULES §10)."""
     ordered = sorted(samples)
@@ -330,9 +330,9 @@ def report(receipt):
         if not complete:
             print("out of memory")
             continue
-        print(percentiles([sum(x["wall_ns"] for x in r) for r in complete]),
-              percentiles([sum(x["cpu_ns"] for x in r) for r in complete])[0],
-              percentiles([r[1]["wall_ns"] for r in complete])[0])
+        print(median_range_ms([sum(x["wall_ns"] for x in r) for r in complete]),
+              median_range_ms([sum(x["cpu_ns"] for x in r) for r in complete])[0],
+              median_range_ms([r[1]["wall_ns"] for r in complete])[0])
 
 
 if __name__ == "__main__":

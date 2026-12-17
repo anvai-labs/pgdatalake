@@ -142,7 +142,7 @@ flowchart LR
 | Managed role and retention | 4–16 working days | Current and effective access checks, consistent cut through portal rewind and enforced retention |
 | Managed scheduling and promotion | 5–20 working days | Wakeup, backlog and retry evidence, provider issuance and expiry, hard fence and promotion |
 | Managed append preview | 3–8 working days after both managed predecessors | One accepted POST under faults, reader parity and measured age and backlog under sustained inserts |
-| Calibrated analytics and fleet sizing | 6–20 working days after bounded reader work | Exact-pinned result digests, independent request counters, p95/p99 with sample counts and goodput and cost at each capacity step |
+| Calibrated analytics and fleet sizing | 6–20 working days after bounded reader work | Exact-pinned result digests, independent request counters, median and range with sample counts ([RULES §10](RULES.md#10-cloud-and-runtime-evidence)), p95/p99 of operational distributions, and goodput and cost at each capacity step |
 | Additional providers and production maintenance | 7–15 working days per authorized provider. Maintenance is estimated at 10–20 working days plus its seven-day soak | Live credentials, storage semantics, retention and externally read publication receipts |
 
 The first release paths are independent after the audit. The hosted
@@ -152,3 +152,7 @@ the stated parallel staffing assumption. External qualification and a
 failed acceptance test can extend either path. The model fit depends on
 complete comparable measurements. [Core release gates](modules/08a-core-release-gates.md) ·
 [Downstream artifact contract](modules/10-downstream-handoff.md)
+
+## Superseded
+
+2026-12-17 · The analytics row asked for p95/p99 with sample counts. RULES §10 caps timing runs at three samples per arm; p95/p99 apply to operational distributions only.

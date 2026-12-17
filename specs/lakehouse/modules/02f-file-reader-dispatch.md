@@ -163,7 +163,7 @@ untimed plans, raw samples, reader settings and digest of `lakehouse.so` in
 the fixture's local PostgreSQL installation. A replay creates a fresh v3 pin
 from the retained source snapshot. [Reproduction fixture](../../../src/test/lakehouse/fixtures/managed-cut-pruning-scale.py)
 
-The following medians use 108 measured statements across the two scales.
+The following medians were recorded before RULES §10 with six rounds in all six orders: 108 measured statements across the two scales.
 Arrows compare the managed scan with pruning off and on. The pruned FDW
 matched managed-on file coverage, GET counts and response bytes in every
 sample. MB are decimal. Only GETs were observed during the measured statements.
@@ -217,7 +217,7 @@ slot storage. Native batch timing includes waits. The managed exact-cut
 path has no outer `scan_open_ns` timer, although its catalog and manifest
 phases can report work. [Timing contract](../21-cache-performance-plan.md)
 
-The unprofiled client medians below use eight executions per cell. The
+The unprofiled client medians below were recorded before RULES §10 with eight executions per cell. The
 slot column is the median measured with profiling enabled before ANALYZE.
 Only the managed relation received new statistics. The unchanged FDW ran
 alongside it in alternating order after maintenance.

@@ -37,6 +37,7 @@ jobs:
           python3 -m unittest discover -s scripts/perf -p test_duckdb_tpcds.py -v
           python3 -m unittest discover -s scripts/perf -p test_gen_tpcds.py -v
           python3 -m unittest discover -s scripts/perf -p test_tpcds_rebaseline_report.py -v
+          python3 -B -m unittest discover -s scripts/perf -p test_sample_caps.py -v
           python3 scripts/perf/coalescing_geometry.py --replay \
             specs/lakehouse/modules/fixtures/sf1-q9-coalescing-geometry.json > /dev/null
       - name: Check governed-read SQL examples

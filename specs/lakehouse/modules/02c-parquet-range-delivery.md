@@ -296,7 +296,7 @@ this work package.
    the relevant shape. Run the R1 controls with the candidate on/off
    using the same pins and module. Require `<= 1,000` total ranged
    attempts and `<= 1.05x` total ranged bytes on SF10 q9, identical
-   digests, and a lower five-pair median. Keep SF1 q1 full-scan bytes
+   digests, and a lower three-sample median ([RULES §10](../RULES.md#10-cloud-and-runtime-evidence)). Keep SF1 q1 full-scan bytes
    at or below baseline and report the cold `LIMIT 1` byte delta.
    A first continuation may fetch at most its explicit tail budget.
 4. If no candidate passes, retain the 64 KiB default-off prototype and
@@ -505,7 +505,7 @@ The existing Arrow batch ABI supplies values and live indices.
    requests. Test a cursor across suspension, rescan and cancellation.
    Verify stock and fork rows, multiplicities, permissions and digest.
 4. Keep storage and planner settings fixed. The proposed go/no-go gate
-   is smaller per-row slot work and a lower five-pair q9 median, with
+   is smaller per-row slot work and a lower three-sample q9 median, with
    995 ranged requests, the same byte totals, no added spill and no
    regression in the q1 and LIMIT controls. A failed slot or lifetime
    test keeps the heap path. Repeat at the approved provider and scale
@@ -621,7 +621,7 @@ object identities out of user-facing optimization diagnostics.
 
 ## Superseded
 
-2026-12-17 · R1 step 4 used five alternating pairs per query. RULES §10 now caps a run at three timed samples per arm.
+2026-12-17 · R1 step 4 used five alternating pairs per query, and the range-delivery and slot-work gates compared five-pair medians. RULES §10 now caps a run at three timed samples per arm.
 
 On 2026-12-04 the physical-range contract that admitted only touching
 projected chunks was narrowed to the existing small first-batch coalescer.

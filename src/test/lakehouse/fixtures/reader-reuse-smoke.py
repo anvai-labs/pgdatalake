@@ -1522,7 +1522,8 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--arm", choices=sorted(ARMS) + ["paired"], default="off")
     parser.add_argument("--receipt", help="write every workload's samples to this JSON file")
-    parser.add_argument("--samples", type=int, default=1, help="samples per arm")
+    parser.add_argument("--samples", type=int, default=1, choices=range(1, 4),
+                        help="samples per arm, 1-3 (RULES §10)")
     parser.add_argument("--pairs", type=int, default=3, choices=range(1, 4),
                         help="pairs of samples in --arm paired, 1-3 (RULES §10; which arm goes first alternates)")
     parser.add_argument("--latency-ms", type=float, default=0.0,

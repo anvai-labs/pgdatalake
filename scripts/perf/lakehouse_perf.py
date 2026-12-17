@@ -518,7 +518,7 @@ def main():
     ap.add_argument("--package-sha256", help="64-digit digest of the package under test")
     ap.add_argument("--configuration", help="non-secret host, catalog and storage configuration label")
     ap.add_argument("--samples", type=int, default=3,
-                    help="timed attempts per query or arm, 1-3 (RULES §10)")
+                    help="timed attempts per query or arm for qualification receipts, 1-3 (RULES §10); the legacy suites run three")
     args = ap.parse_args()
 
     if args.oracle or args.receipt or args.qualification_set:

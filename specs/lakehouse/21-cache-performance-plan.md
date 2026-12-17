@@ -388,7 +388,7 @@ and bounded first-batch bytes on early stop. Also exercise disjoint
 chunks, an oversized body and cancellation during a grown window fetch.
 On the pinned controls, target at most 1,000 total ranged HTTP attempts
 and at most 1.05× baseline ranged bytes for SF10 q9. Require identical
-digests, a lower five-pair median, and the SF1 q1 guard before considering
+digests, a lower three-sample median ([RULES §10](RULES.md#10-cloud-and-runtime-evidence)), and the SF1 q1 guard before considering
 read concurrency or cross-execution reuse.
 
 #### Demand-grown window candidate
@@ -1696,7 +1696,7 @@ demand. Use the SF10 measurements in §3 for the qualified workload.
 
 ## Superseded
 
-2026-12-17 · The attribution note asked for five paired samples per arm, the receipts list allowed percentile claims at 100 samples per arm, and the rebaseline asked for at least three samples. RULES §10 caps each at three samples per arm, with median and range only.
+2026-12-17 · The attribution note asked for five paired samples per arm, the pinned-control gate for a lower five-pair median, the receipts list allowed percentile claims at 100 samples per arm, and the rebaseline asked for at least three samples. RULES §10 caps each at three samples per arm, with median and range only.
 
 2026-12-17 · The sampling row qualified a median at five verified samples per arm and p95/p99 at 100. RULES §10 now caps a run at three timed samples per arm, which report median and range only.
 
