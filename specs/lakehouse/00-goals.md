@@ -83,9 +83,10 @@
 3. **Honest semantics.** Any place Iceberg behavior differs from heap (visibility,
    durability windows, conflict behavior) is surfaced in docs, `EXPLAIN`, and where
    feasible in SQL-visible state (e.g., `pg_lakehouse.snapshot_of(rel)`).
-4. **Small core delta.** New code lives in `src/backend/access/lakehouse/` +
-   `src/include/access/iceberg/` + a linked Rust core library; core-file patches are
-   confined to a reviewed allowlist (see [RULES.md](RULES.md)).
+4. **Small core delta.** New code lives in `src/backend/access/lakehouse/`: the C
+   sources with their headers, and the Rust core in
+   `src/backend/access/lakehouse/core/`. Core-file patches are confined to a
+   reviewed allowlist (see [RULES.md](RULES.md)).
 5. **MinIO is the CI baseline.** Every feature must pass against MinIO first; cloud
    SDK behaviors are layered on top.
 
