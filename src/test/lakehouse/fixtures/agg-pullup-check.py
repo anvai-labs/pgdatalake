@@ -291,7 +291,26 @@ def main():
                 check_plan(parent_q6, expect_subplan=True)
                 check_plan(parent_q6.replace("FROM item_parent i", "FROM ONLY item_parent i").replace(
                     "FROM item_parent j", "FROM ONLY item_parent j"), expect_subplan=False)
-                other_controls = 6
+                # one site at a time: the inner alone, the outer alone
+                check_plan(v2_q6.replace("FROM item j", "FROM item_parent j"), expect_subplan=True)
+                check_plan(v2_q6.replace("FROM item i", "FROM item_parent i"), expect_subplan=True)
+
+                # A CTE body qualifies only when it reads one of this
+                # extension's tables and nothing the rewrite must leave
+                # alone. Local tables may join it.
+                def q1_body(join, key):
+                    return q1_shape.replace(
+                        "SELECT id, grp, sum(amt) AS t", "SELECT e.id, e.grp, sum(e.amt) AS t").replace(
+                        "FROM events GROUP BY id, grp",
+                        f"FROM events e JOIN {join} x ON x.{key} = e.id GROUP BY e.id, e.grp")
+                sql(name, "CREATE TABLE local_ids AS SELECT generate_series(1, 5)::bigint AS id")
+                check_plan(q1_body("events_other", "id"), expect_subplan=True)
+                check_plan(q1_body("item_parent", "i_item_sk"), expect_subplan=True)
+                check_plan(q1_body("local_ids", "id"), expect_subplan=False)
+                # declines above: other_q6, outer, bare inner, CTE body,
+                # parent on both sides, inner parent, outer parent and the
+                # two mixed bodies (ONLY and the local join are rewrites)
+                other_controls = 9
                 print("other-handler decline: checked", flush=True)
             else:
                 other_controls = 0

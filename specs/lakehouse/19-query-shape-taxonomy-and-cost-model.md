@@ -138,10 +138,21 @@ decode. Each of the following breaks the first condition:
    a verified read ([21a](modules/21a-instance-ranges.md)). The disk tier
    is on by default unless the default directory is memory-backed (as
    under systemd `PrivateTmp`) or inside the data directory, and it needs
-   nonzero `disk_cache_max_bytes` and `cross_execution_cache`. The
-   instance tier serves only on Linux, with `lakehouse.skip_file_head` on
-   and `lakehouse.reuse_scope = statement` (`instance_cache.c`); otherwise
-   only the private path applies. A pass
+   nonzero `disk_cache_max_bytes` and `cross_execution_cache`. Those two
+   settings gate the whole shared tier, memory included. The backend's
+   choice (`attach_client` in `instance_cache.c`) has three outcomes:
+   - **Private path** (the backend's own budget and spill): only with
+     `lakehouse.instance_cache` off, `disk_cache_max_bytes = 0`, or a
+     backend that is not a regular backend or parallel worker on Linux.
+   - **Instance tier**: with the instance cache on, it also needs
+     `lakehouse.cache_enabled`, `lakehouse.skip_file_head`,
+     `lakehouse.reuse_scope = statement`, nonzero `cross_execution_cache`
+     and `instance_cache_memory`, an eligible leader and a live owner.
+   - **No retention**: with the instance cache on, any failed condition in
+     the previous item leaves the backend with no owner. It then retains
+     no validated range, not even under its own handle, so every repeat
+     refetches.
+   A pass
    refetches from the network only once the working set exceeds memory
    and disk together; between the two, a repeat pays disk reads and
    verification. The per-backend block cache (`lakehouse.cache_max_bytes`,
@@ -223,11 +234,12 @@ close to one. Cache settings cannot change that.
    directly correlated SubPlan's inner: first a materialized
    parameter-independent inner, then keyed memoization (below).
 4. L1 and L2 rank only variants the matcher validated. Their features
-   are available before planning (§6.3): table statistics for inner bytes
-   and retention fit (working set against the budget), and per-fingerprint
-   history for past loop counts and requests per pass, with the
-   zero-history sentinel for a first sighting. A model never enables a
-   rewrite.
+   must be available before planning (§6.3). Per-fingerprint history
+   supplies past loop counts and requests per pass, with the zero-history
+   sentinel for a first sighting. Inner bytes and retention fit (working
+   set against the retention budget) are proposed additions to §6.3's
+   list, derived from table statistics and the effective cache settings.
+   A model never enables a rewrite.
 5. If a future reader receives correlated parameters and prunes by key,
    the SubPlan can become cheaper for small N. The rewrite then becomes a
    costed choice for L1, and this section must be re-evaluated.
@@ -243,13 +255,17 @@ close to one. Cache settings cannot change that.
    `lakehouse.agg_pullup = off` remains the operator escape hatch and the
    A/B arm. The aggregate pullup applies only to this extension's foreign
    tables, on both sides, and declines a scan that may expand to
-   inheritance children, as the count-existence and pivot rewrites do,
-   because a loaded library plans every statement in the backend. The
-   same switch also gates the count-existence rule, which in the fork also
-   accepts managed TableAM tables. The scope is decided at plan time; a
-   generic plan survives a setting change or a change to the handler's
-   metadata, so run `DISCARD PLANS` or reconnect to apply a new policy to
-   cached queries.
+   inheritance children. A CTE body qualifies when it reads at least one
+   of this extension's tables and no other handler's foreign table or
+   inheritance parent; local tables may join it. The reason is the one
+   behind the count-existence and pivot scopes: a loaded library plans
+   every statement in the backend. The same switch also gates the
+   count-existence rule, which in the fork also accepts managed TableAM
+   tables. The scope is decided at plan time. A generic plan is
+   invalidated by `ALTER FOREIGN DATA WRAPPER` and `ALTER SERVER`, but it
+   survives a setting change or a change to the handler function's own
+   catalog entry, such as a rename; run `DISCARD PLANS` or reconnect to
+   apply a new policy to such cached queries.
 
 #### Family B: materialize before memoizing
 
@@ -1472,8 +1488,8 @@ stock (§2, "Why object storage needs the rewrite"). §6.5 also said
 `plan_rows_mode = metadata` "remains the calibrated sizing knob" under
 the `dynamic` source. The planner skips it whenever dynamic statistics
 apply, so it applies only under `recorded` or for a statement planned
-before the planner hook was loaded. Family B (taxonomy row B and rule 3)
-named keyed memoization as its remedy. A materialized
+before the planner hook was loaded. Family B (taxonomy row B) named keyed
+memoization as its remedy. A materialized
 parameter-independent inner is now evaluated first, under the
 preconditions in §2 "Family B".
 

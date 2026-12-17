@@ -124,9 +124,23 @@ lakehouse_foreign_rte(RangeTblEntry *rte)
 	return OidIsValid(extid) && lakehouse_is_fdw_relation(rte->relid, extid);
 }
 
+/*
+ * What a CTE body reads. The body qualifies when it reads at least one of
+ * this extension's foreign tables and no relation the rewrite must leave
+ * alone: another handler's foreign table or a scan that may expand to
+ * inheritance children. Local tables may join it, as in the pivot rewrite.
+ */
+typedef struct CteBodyScope
+{
+	bool		lakehouse;		/* reads one of this extension's tables */
+	bool		ineligible;		/* reads a relation that must keep its plan */
+} CteBodyScope;
+
 static bool
 foreign_rte_walker(Node *node, void *context)
 {
+	CteBodyScope *scope = (CteBodyScope *) context;
+
 	if (node == NULL)
 		return false;
 	if (IsA(node, Query))
@@ -138,12 +152,29 @@ foreign_rte_walker(Node *node, void *context)
 		{
 			RangeTblEntry *rte = lfirst_node(RangeTblEntry, lc);
 
+			if (rte->rtekind != RTE_RELATION)
+				continue;
 			if (lakehouse_foreign_rte(rte))
-				return true;
+				scope->lakehouse = true;
+			else if (rte->relkind == RELKIND_FOREIGN_TABLE ||
+					 (rte->inh && has_subclass(rte->relid)))
+			{
+				scope->ineligible = true;
+				return true;	/* stop: the body keeps its plan */
+			}
 		}
 		return query_tree_walker(q, foreign_rte_walker, context, 0);
 	}
 	return expression_tree_walker(node, foreign_rte_walker, context);
+}
+
+static bool
+cte_body_in_scope(Query *body)
+{
+	CteBodyScope scope = {false, false};
+
+	(void) foreign_rte_walker((Node *) body, &scope);
+	return scope.lakehouse && !scope.ineligible;
 }
 
 typedef struct SublReplaceCtx
@@ -641,10 +672,11 @@ match_agg_sublink_shape(SubLink *sl, Query *parse, AggPullupContext *ctx)
 			return decl(__LINE__);
 
 		/*
-		 * the CTE body must scan a foreign table: the per-row rescans are
-		 * catastrophic there; local CTEs keep stock planning
+		 * the CTE body must scan one of this extension's foreign tables (the
+		 * per-row rescans are expensive there) and nothing the rewrite must
+		 * leave alone; local-only CTEs keep stock planning
 		 */
-		if (!foreign_rte_walker((Node *) cte->ctequery, NULL))
+		if (!cte_body_in_scope(castNode(Query, cte->ctequery)))
 			return decl(__LINE__);
 
 		/* locate the outer CTE alias among the outer rtable entries */
