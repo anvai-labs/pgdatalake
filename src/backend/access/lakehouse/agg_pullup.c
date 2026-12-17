@@ -62,7 +62,7 @@ lakehouse_agg_pullup_guc_init(void)
  * ---------------------------------------------------------------------------
  * Shape: c1.t > (SELECT avg(c2.x) * k FROM cte c2 WHERE c2.key = c1.key)
  * where cte is a CTE of THIS query whose body scans one of this
- * extension's foreign tables (see cte_body_in_scope),
+ * extension's tables (see pullup_source and cte_body_in_scope),
  * referenced multiply (c1 is a CTE Scan of the same CTE), correlated by
  * btree-equality conjuncts only. The subplan re-scans the materialized
  * CTE tuplestore per outer row — O(outer x ctr). Rewrite: pull the
@@ -76,8 +76,8 @@ lakehouse_agg_pullup_guc_init(void)
  * window/DML/TargetSRF, correlated targetlist Vars or sublinks,
  * non-strict outer comparison, OR/NOT-wrapped sublinks, correlated
  * alias off the top-level fromlist, parallel mode. Gate: only CTEs whose
- * body reads one of this extension's foreign tables and no other handler's
- * foreign table, inheritance or partition parent, other CTE, or function in
+ * body reads one of this extension's tables (foreign, or managed in the
+ * fork) and no other handler's foreign table, inheritance or partition parent, other CTE, or function in
  * FROM (the per-row cost is high there; local-only CTEs keep stock
  * planning).
  */
@@ -156,7 +156,7 @@ pullup_source(RangeTblEntry *rte)
 
 /*
  * What a CTE body reads. The body qualifies when it reads at least one of
- * this extension's foreign tables and nothing the rewrite must leave
+ * this extension's tables (pullup_source) and nothing the rewrite must leave
  * alone: another handler's foreign table, a scan that may expand to
  * inheritance or partition children, a reference to another CTE (whose
  * body this walk does not see), or a function in FROM (which can read any
@@ -687,9 +687,9 @@ match_agg_sublink_shape(SubLink *sl, Query *parse, AggPullupContext *ctx)
 
 	/*
 	 * v2: the subselect source is either a CTE of this query (q1 family) or a
-	 * bare foreign table of this extension (the q6 family: item is such a
-	 * table, not a CTE). Local heap sources keep stock planning. An inner
-	 * WITH in the subselect declines (name-shadowing ambiguity,
+	 * bare table of this extension, foreign or managed (the q6 family: item
+	 * is such a table, not a CTE). Local heap sources keep stock planning. An
+	 * inner WITH in the subselect declines (name-shadowing ambiguity,
 	 * M2/13-review).
 	 */
 	if (!ctx->joined_input && rte->rtekind == RTE_CTE)
@@ -717,9 +717,9 @@ match_agg_sublink_shape(SubLink *sl, Query *parse, AggPullupContext *ctx)
 			return decl(__LINE__);
 
 		/*
-		 * the CTE body must scan one of this extension's foreign tables (the
-		 * per-row rescans are expensive there) and nothing the rewrite must
-		 * leave alone; local-only CTEs keep stock planning
+		 * the CTE body must scan one of this extension's tables (the per-row
+		 * rescans are expensive there) and nothing the rewrite must leave
+		 * alone; local-only CTEs keep stock planning
 		 */
 		if (!cte_body_in_scope(castNode(Query, cte->ctequery)))
 			return decl(__LINE__);
@@ -778,11 +778,11 @@ match_agg_sublink_shape(SubLink *sl, Query *parse, AggPullupContext *ctx)
 
 	/*
 	 * WHERE: conjuncts of correlated equalities only (>= 1). For the
-	 * bare-foreign-table path the outer alias is not known yet — derive it
-	 * from the level-1 Vars in the conjuncts first: all outer references must
-	 * name ONE rtable entry, whose RTE must itself be one of this extension's
-	 * foreign tables (the correlation keys join the outer rows to the inner
-	 * aggregate; the subselect reads the inner table only).
+	 * bare-table path the outer alias is not known yet — derive it from the
+	 * level-1 Vars in the conjuncts first: all outer references must name ONE
+	 * rtable entry, whose RTE must itself be one of this extension's tables,
+	 * foreign or managed (the correlation keys join the outer rows to the
+	 * inner aggregate; the subselect reads the inner table only).
 	 */
 	if (sq->jointree->quals == NULL)
 		return decl(__LINE__);

@@ -134,7 +134,8 @@ The stock and fork FDWs exercise optional-estimate fallback on a pinned mixed-fo
 `fdw-dynamic-stats-check.py` builds a twenty-file table of one day per file and pins:
 
 - a managed table attached to it: the 1,000-row default under `recorded`; under `dynamic` the snapshot's rows, one day of twenty and the null fraction; a staged twin and an unattached table stay on the default;
-- managed tables planning must decline without raising or asking the origin (a monitored catalog counts the requests; the owner's plan is the control that does ask): a bound read server under the attach row's or the table's own identity, an attach row whose server was dropped (a `WHERE false` count still returns 0), and a role that may read no column of the table;
+- managed tables planning must decline without raising: a bound read server under the attach row's identity plans the default and a `WHERE false` count returns 0;
+- through a monitored catalog that counts the requests, with the owner's plan as the control that does ask, planning makes no request for a bound read server under the table's own identity, an attach row whose server was dropped (a `WHERE false` count still returns 0), or a role that may read no column of the table;
 - a managed table pinned by its attach row to the snapshot that held one file: planned and counted at that file's rows;
 - the access method recognized by its handler: dropping the extension's membership of it leaves the dynamic rows, in the same session and a new one;
 - recorded and never analyzed: the 1,000-row default; dynamic: 5,000 rows for one day of twenty, a tenth for the nulls, the whole table for the single value and one row for any other, a hundredth for a dense integer value, a range and a decimal range within their tolerances, the default where neither source knows;
