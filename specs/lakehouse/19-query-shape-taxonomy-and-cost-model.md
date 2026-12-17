@@ -142,8 +142,9 @@ decode. Each of the following breaks the first condition:
    settings gate the whole shared tier, memory included. The backend's
    choice (`attach_client` in `instance_cache.c`) has three outcomes:
    - **Private path** (the backend's own budget and spill): only with
-     `lakehouse.instance_cache` off, `disk_cache_max_bytes = 0`, or a
-     backend that is not a regular backend or parallel worker on Linux.
+     `lakehouse.instance_cache` off, `disk_cache_max_bytes = 0`, on a
+     platform other than Linux, or in a process that is not a regular
+     backend or parallel worker under the postmaster.
    - **Instance tier**: with the instance cache on, it also needs
      `lakehouse.cache_enabled`, `lakehouse.skip_file_head`,
      `lakehouse.reuse_scope = statement`, nonzero `cross_execution_cache`
@@ -152,7 +153,11 @@ decode. Each of the following breaks the first condition:
      the previous item leaves the backend with no owner. It then retains
      no validated range, not even under its own handle, so every repeat
      refetches.
-   A pass
+   A scan without a static storage grant (an origin-bound read) binds no
+   validated-range lease at all and uses only the per-backend block cache
+   described below. Module 21a's "zero selects private memory only" for
+   `cross_execution_cache` describes the same effect: the private budget
+   is that setting, so zero retains nothing. A pass
    refetches from the network only once the working set exceeds memory
    and disk together; between the two, a repeat pays disk reads and
    verification. The per-backend block cache (`lakehouse.cache_max_bytes`,
@@ -256,8 +261,9 @@ close to one. Cache settings cannot change that.
    A/B arm. The aggregate pullup applies only to this extension's foreign
    tables, on both sides, and declines a scan that may expand to
    inheritance children. A CTE body qualifies when it reads at least one
-   of this extension's tables and no other handler's foreign table or
-   inheritance parent; local tables may join it. The reason is the one
+   of this extension's tables and no other handler's foreign table,
+   inheritance or partition parent, or reference to another CTE (whose
+   body the scope check does not see); local tables may join it. The reason is the one
    behind the count-existence and pivot scopes: a loaded library plans
    every statement in the backend. The same switch also gates the
    count-existence rule, which in the fork also accepts managed TableAM
@@ -1408,7 +1414,8 @@ relsize slice grounds the cost model in Iceberg metadata:
   ([module 06d](modules/06d-planner-statistics-sources.md)): it plans with
   the calling user's own server options and user mapping, so no privilege
   is crossed. The operator-only `plan_rows_mode = metadata` applies only
-  when dynamic statistics are inactive: under `recorded`, or for a
+  to a superuser's plan of an unanalyzed table, and only when dynamic
+  statistics are inactive: under `recorded`, or for a
   statement planned before the planner hook was loaded. The planner skips
   it whenever dynamic statistics apply (2026-12-17, corrected from
   "remains the calibrated sizing knob"). Under `dynamic` planning makes two catalog

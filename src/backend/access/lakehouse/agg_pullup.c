@@ -57,7 +57,8 @@ lakehouse_agg_pullup_guc_init(void)
  * Correlated-aggregate pullup (TPC-DS q1, q6 and q35)
  * ---------------------------------------------------------------------------
  * Shape: c1.t > (SELECT avg(c2.x) * k FROM cte c2 WHERE c2.key = c1.key)
- * where cte is a CTE of THIS query whose body scans a foreign table,
+ * where cte is a CTE of THIS query whose body scans one of this
+ * extension's foreign tables (see cte_body_in_scope),
  * referenced multiply (c1 is a CTE Scan of the same CTE), correlated by
  * btree-equality conjuncts only. The subplan re-scans the materialized
  * CTE tuplestore per outer row — O(outer x ctr). Rewrite: pull the
@@ -70,9 +71,10 @@ lakehouse_agg_pullup_guc_init(void)
  * or multi-level correlation, subselects with group/having/limit/
  * window/DML/TargetSRF, correlated targetlist Vars or sublinks,
  * non-strict outer comparison, OR/NOT-wrapped sublinks, correlated
- * alias off the top-level fromlist, parallel mode. Gate: only CTEs
- * whose body scans a foreign table (the per-row cost is catastrophic
- * there; local heap CTEs keep stock planning).
+ * alias off the top-level fromlist, parallel mode. Gate: only CTEs whose
+ * body reads one of this extension's foreign tables and no other handler's
+ * foreign table, inheritance or partition parent, or other CTE (the per-row
+ * cost is high there; local-only CTEs keep stock planning).
  */
 typedef struct AggPullupContext
 {
@@ -126,9 +128,11 @@ lakehouse_foreign_rte(RangeTblEntry *rte)
 
 /*
  * What a CTE body reads. The body qualifies when it reads at least one of
- * this extension's foreign tables and no relation the rewrite must leave
- * alone: another handler's foreign table or a scan that may expand to
- * inheritance children. Local tables may join it, as in the pivot rewrite.
+ * this extension's foreign tables and nothing the rewrite must leave
+ * alone: another handler's foreign table, a scan that may expand to
+ * inheritance or partition children, or a reference to another CTE (whose
+ * body this walk does not see), as in the pivot rewrite. Local tables may
+ * join it.
  */
 typedef struct CteBodyScope
 {
@@ -152,12 +156,18 @@ foreign_rte_walker(Node *node, void *context)
 		{
 			RangeTblEntry *rte = lfirst_node(RangeTblEntry, lc);
 
+			if (rte->rtekind == RTE_CTE)
+			{
+				scope->ineligible = true;
+				return true;	/* stop: another CTE's body is not walked */
+			}
 			if (rte->rtekind != RTE_RELATION)
 				continue;
 			if (lakehouse_foreign_rte(rte))
 				scope->lakehouse = true;
 			else if (rte->relkind == RELKIND_FOREIGN_TABLE ||
-					 (rte->inh && has_subclass(rte->relid)))
+					 (rte->inh && (rte->relkind == RELKIND_PARTITIONED_TABLE ||
+								   has_subclass(rte->relid))))
 			{
 				scope->ineligible = true;
 				return true;	/* stop: the body keeps its plan */

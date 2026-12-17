@@ -56,8 +56,9 @@ re-decodes the inner table's files. The rewrite replaces those runs with one gro
 ([why](../../../../../specs/lakehouse/19-query-shape-taxonomy-and-cost-model.md#why-object-storage-needs-the-rewrite)).
 It applies only to this extension's foreign tables. Another handler's
 tables, and parents whose scans may expand to inheritance children, keep
-their ordinary plans; a CTE that reads either one keeps its plan too.
-Local tables may join a lakehouse table in the CTE. The same setting also controls the count-existence
+their ordinary plans. A CTE keeps its plan too when it reads either
+one, a partitioned table, or another CTE. Local tables may join a
+lakehouse table in the CTE. The same setting also controls the count-existence
 rewrite.
 
 The default takes effect only once the module is loaded **before

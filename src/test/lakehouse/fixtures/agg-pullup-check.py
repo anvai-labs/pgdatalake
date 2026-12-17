@@ -307,10 +307,35 @@ def main():
                 check_plan(q1_body("events_other", "id"), expect_subplan=True)
                 check_plan(q1_body("item_parent", "i_item_sk"), expect_subplan=True)
                 check_plan(q1_body("local_ids", "id"), expect_subplan=False)
+                # Another handler's table reached through a sibling CTE: the
+                # walk does not see another CTE's body, so any CTE reference
+                # declines, as in the pivot.
+                check_plan(q1_body("f", "id").replace(
+                    "WITH ctr AS (", "WITH f AS MATERIALIZED (SELECT * FROM events_other), ctr AS ("),
+                    expect_subplan=True)
+                # A local inheritance parent whose child is another
+                # handler's, and an empty partitioned table; ONLY rewrites.
+                sql(name, f"""
+                    CREATE TABLE local_par (id bigint);
+                    CREATE FOREIGN TABLE local_par_child () INHERITS (local_par)
+                        SERVER other OPTIONS (program 'printf "1\\n"', format 'csv');
+                    CREATE TABLE local_pt (id bigint) PARTITION BY RANGE (id);
+                    CREATE FOREIGN TABLE events_par
+                        (id bigint, grp varchar, amt numeric(9, 2), d_day date)
+                        SERVER s OPTIONS (table '{ns}.events');
+                    CREATE FOREIGN TABLE events_par_child () INHERITS (events_par)
+                        SERVER other OPTIONS
+                        (program 'printf "9,A,1.00,2001-03-09\\n"', format 'csv');
+                """)
+                check_plan(q1_body("local_par", "id"), expect_subplan=True)
+                check_plan(q1_body("ONLY local_par", "id"), expect_subplan=False)
+                check_plan(q1_body("local_pt", "id"), expect_subplan=True)
                 # declines above: other_q6, outer, bare inner, CTE body,
-                # parent on both sides, inner parent, outer parent and the
-                # two mixed bodies (ONLY and the local join are rewrites)
-                other_controls = 9
+                # parent on both sides, inner parent, outer parent, the two
+                # mixed bodies, the sibling CTE, the local parent and the
+                # partitioned table (the ONLY forms and the local join are
+                # rewrites)
+                other_controls = 12
                 print("other-handler decline: checked", flush=True)
             else:
                 other_controls = 0
@@ -399,7 +424,12 @@ def main():
                 # joined input with one source of another handler
                 check_plan(q35.replace("FROM sales j, events d", "FROM sales j, events_other d"),
                            expect_subplan=True)
-                other_controls += 1
+                # joined input with an inheritance parent; ONLY rewrites
+                check_plan(q35.replace("FROM sales j, events d", "FROM sales j, events_par d"),
+                           expect_subplan=True)
+                check_plan(q35.replace("FROM sales j, events d", "FROM sales j, ONLY events_par d"),
+                           expect_subplan=False)
+                other_controls += 2
 
             check_plan(q35.replace("1.3 * avg(j.amt)", "count(j.amt)"),
                        expect_subplan=True)
