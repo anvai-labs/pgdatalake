@@ -118,7 +118,7 @@ def check_attempt_order(report, published):
         # A receipt keeps the sample count it was recorded with: three since
         # RULES §10 (2026-12-17), five in earlier receipts. Both arms match.
         counts = {len(pair["arms"][arm]["samples"]) for arm in q.ARMS}
-        require(len(counts) == 1 and min(counts) >= 3, "incomplete attempts")
+        require(len(counts) == 1 and 3 <= min(counts) <= 5, "incomplete attempts")
         for index in range(-1, counts.pop()):
             for arm in q.LayoutPair({}).order(index):
                 data = pair["arms"][arm]
@@ -154,12 +154,12 @@ def summarize(pair, arm, expected, layout):
     q.check_scans(plan, len(files), sum(len(f["row_groups"]) for f in files))
     minimum_sales_bytes = q.sales_bytes(files)
     samples = data["samples"]
-    require(len(samples) >= 3, "expected at least three timed samples")
+    # check_attempt_order already required 3-5 samples, the same in both arms.
     for sample in [data["warmup"], *samples]:
         require(sample["status"] == "PASS" and sample["row_count"] == expected["row_count"]
                 and sample["sha256"] == expected["sha256"], "unverified query result")
         require(q.valid_io(sample, len(files), minimum_sales_bytes), "missing or inconsistent cache and origin counters")
-    return {"median_s": statistics.median(s["elapsed_seconds"] for s in samples),
+    return {"samples": len(samples), "median_s": statistics.median(s["elapsed_seconds"] for s in samples),
             **{key: [s["origin"][key] for s in samples] for key in q.COUNTERS}}
 
 

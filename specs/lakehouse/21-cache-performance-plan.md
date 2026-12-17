@@ -367,7 +367,7 @@ reread counter stayed at zero. The q9 `store_sales` and `reason` pins were
 The q1 result had 100 rows with digest
 `e0829454ba49698031aec04c5a8395b29271ed887c4b492a0635021923dbcd69`.
 These samples qualify attribution. The performance comparison needs
-five paired samples per arm with the same profiler setting and pins.
+three paired samples per arm with the same profiler setting and pins ([RULES §10](RULES.md#10-cloud-and-runtime-evidence)).
 
 **Next read-path experiment.** Window fills account for 51% of SF10 q9
 Parquet attempts, and exact reads account for 85% of its bytes. A policy
@@ -556,13 +556,13 @@ These are single samples. [Next executor experiment](modules/02c-parquet-range-d
 - **Exact result digest per sample; the run FAILS on a mismatch** (a
   digest change is a correctness event, never a data point).
 - Raw timings and plans preserved verbatim in the receipts file.
-- With 3 samples report median and range (min–max); percentile claims
-  need at least 100 qualified samples per arm under module 08.
+- With 3 samples report median and range (min–max); per-arm timing samples
+  support no percentile claim ([RULES §10](RULES.md#10-cloud-and-runtime-evidence)).
 - q4's completion is labeled **evidence for the fold**, not a cache
   result; pre-#100 warm timings are historical comparisons only.
 
 Rebaseline receipts to record for **q1, q9, q10** at the same pins
-(cache on; and once each with cache off as the control), samples ≥ 3:
+(cache on; and once each with cache off as the control), three samples per arm:
 
 Paired receipts (2026-12-01, one backend per query, PID 772 stable
 across all samples, 3 samples × cache-off/on alternating;
@@ -1695,6 +1695,8 @@ counts at SF10 depend on file layout, projection, repeated opens and executor
 demand. Use the SF10 measurements in §3 for the qualified workload.
 
 ## Superseded
+
+2026-12-17 · The attribution note asked for five paired samples per arm, the receipts list allowed percentile claims at 100 samples per arm, and the rebaseline asked for at least three samples. RULES §10 caps each at three samples per arm, with median and range only.
 
 2026-12-17 · The sampling row qualified a median at five verified samples per arm and p95/p99 at 100. RULES §10 now caps a run at three timed samples per arm, which report median and range only.
 

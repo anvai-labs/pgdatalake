@@ -129,14 +129,19 @@ for sf in 1 10; do
 done
 while read -r sf mode concurrency; do
     "$work/reader" "$work/layout-${sf}a/fixture.json" "$work/garage/client.json" \
-        7 "$mode" "$concurrency" > "$work/reader-${sf}a-$mode-$concurrency.jsonl"
+        3 "$mode" "$concurrency" > "$work/reader-${sf}a-$mode-$concurrency.jsonl"
 done < <("$py" -c 'from evidence import PROFILES
 for profile in PROFILES:
     print(*profile)')
-"$py" evidence.py "$work" "$work/reader" "$work/evidence"
+"$py" evidence.py "$work" "$work/reader" "$work/evidence" --passes 3
 "$py" garage_fixture.py stop "$work/garage"
 trap - EXIT
 ```
+
+The reader's third argument and `--passes` must match: three passes per arm
+(RULES §10), of which the first is the cold open and the other two are warm, so
+the warm summary covers two opens. The 2026-12-14 record used seven; re-check
+its records with `--passes 7`.
 
 The verifier opens the staged metadata, lists and children with PyIceberg,
 checks sequence inheritance and unchanged physical records, and validates

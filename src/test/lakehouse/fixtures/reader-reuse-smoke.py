@@ -10,7 +10,7 @@ faces: a foreign table and an attached managed table.
     python3 reader-reuse-smoke.py --arm on             # CI: exact assertions, reuse on
     python3 reader-reuse-smoke.py --arm validate       # CI: exact assertions, validated reuse
     python3 reader-reuse-smoke.py --arm default        # CI: the defaults, set by nothing
-    python3 reader-reuse-smoke.py --arm paired --receipt out.json --pairs 7 --latency-ms 10
+    python3 reader-reuse-smoke.py --arm paired --receipt out.json --pairs 3 --latency-ms 10
 
 `--arm off` asserts the request shape before reuse and `--arm on` the shape
 the reuse settings are specified to produce: no HEAD on a file open (spec 23
@@ -1523,8 +1523,8 @@ def main():
     parser.add_argument("--arm", choices=sorted(ARMS) + ["paired"], default="off")
     parser.add_argument("--receipt", help="write every workload's samples to this JSON file")
     parser.add_argument("--samples", type=int, default=1, help="samples per arm")
-    parser.add_argument("--pairs", type=int, default=5,
-                        help="pairs of samples in --arm paired (which arm goes first alternates)")
+    parser.add_argument("--pairs", type=int, default=3, choices=range(1, 4),
+                        help="pairs of samples in --arm paired, 1-3 (RULES §10; which arm goes first alternates)")
     parser.add_argument("--latency-ms", type=float, default=0.0,
                         help="emulated origin latency per request")
     args = parser.parse_args()

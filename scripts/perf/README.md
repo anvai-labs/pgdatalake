@@ -118,10 +118,10 @@ starting any scans. A custom `--queries` directory is recorded as exploratory.
 Choose a fresh receipt output path for each invocation. Each timed attempt includes SQL execution and client
 row materialization. Digest calculation is outside the timer. A mismatch,
 timeout or other failed attempt stays in the receipt and prevents a passing
-timing summary for that canary. The runner records at most three timed samples
-per query or arm (RULES §10) and reports their median and min–max range once
-three match. Nearest-rank p95/p99 need 100 matched samples, which these runs
-never reach. With `--no-warmup`
+timing summary for that canary. The runner records at most three timed
+samples per query or arm (RULES §10) and reports their median and min–max
+range once three match; nearest-rank p95/p99 would need 100 matched samples,
+which these runs never reach. With `--no-warmup`
 skip the warmup. The top-level `warmup` describes the request. Each query or arm records an actual warmup separately from timed samples when it runs.
 
 Remote block-cache entries are keyed by open storage handle (spec 15

@@ -336,12 +336,12 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("output", type=Path)
     parser.add_argument("--scale", type=int, default=2048)
-    parser.add_argument("--rounds", type=int, default=15)
+    parser.add_argument("--rounds", type=int, default=3)  # RULES §10: at most three
     parser.add_argument("--pressure", action="store_true",
                         help="compare fixed and shared budgets for initially unique keys")
     args = parser.parse_args()
-    if not 1 <= args.scale <= 8192 or args.rounds < 1:
-        parser.error("use scale 1..8192 and positive rounds")
+    if not 1 <= args.scale <= 8192 or not 1 <= args.rounds <= 3:
+        parser.error("use scale 1..8192 and 1..3 rounds (RULES §10)")
     with TemporaryDirectory() as tmp:
         receipt = measure(Path(tmp), args.scale, args.rounds, pressure=args.pressure)
     with args.output.open("x") as output:

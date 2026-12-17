@@ -442,7 +442,7 @@ separately.
   milestone declares. Record, in addition to that milestone's own
   measurements, time to the first successful query, queue and completion
   counts, origin requests, drain outcomes and sample counts; report p95 and
-  p99 where samples support them. The receipt itself follows
+  p99 of those operational observations where their count supports them. The receipt itself follows
   [the milestone TDD and smoke receipt format](10-testing.md#milestone-tdd-and-smoke-receipts).
 - Record **at most three timed samples per arm** in a benchmark or
   qualification run (2026-12-17). A sample is one timed execution of one
@@ -453,12 +453,16 @@ separately.
   support no p95/p99 claim. Operational distributions, such as commit
   latency or pending age over a sustained load, are observations rather
   than samples and keep the percentile reporting of the bullet above.
-  `scripts/perf/lakehouse_perf.py` defaults to three and refuses more; the
-  other runners in `scripts/perf` default to three or fewer. Alternation over an
-  odd count runs one arm first once more often than the other; record
-  the order with the samples. A comparison between receipts states each
-  side's sample count; receipts recorded earlier keep their counts, and
-  their validators accept them.
+  The runners in `scripts/perf`, `scripts/qualification` and the timing
+  fixtures in `src/test/lakehouse/fixtures` default to three or fewer, and
+  `lakehouse_perf.py` and the qualification join runners refuse more. One
+  exception is stated: `managed-cut-pruning-scale.py --profile-slots`
+  needs one balanced block of four rounds across its four conditions.
+  Paired runners alternate the first arm by attempt index; over an odd
+  count one arm goes first once more often, which the fixed order makes
+  reproducible. A comparison between receipts states each side's sample
+  count; receipts recorded earlier keep their counts, and their
+  validators accept them.
 - The core supplies the data-plane conformance tests and versioned artifacts.
   Operators own deployment and live-provider qualification.
   [Cloud profile contract](modules/09-cloud-profiles.md) ·

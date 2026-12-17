@@ -134,6 +134,30 @@ class HostComparison(unittest.TestCase):
         result = compare.compare(log, lan, remote)
         self.assertEqual(result["lan"]["wide_many"]["range_bytes"], [2**42] * 5)
         self.assertEqual(result["dataserver3"]["narrow_few"]["median_s"], 1.25)
+        self.assertEqual(result["lan"]["wide_many"]["samples"], 5)
+
+        # RULES §10: new receipts carry three samples per arm, earlier ones
+        # five. Each receipt keeps its own count, the same for both arms.
+        def with_counts(report, counts):
+            report = deepcopy(report)
+            for pair in report["pairs"].values():
+                for arm, n in zip(e.q.ARMS, counts):
+                    pair["arms"][arm]["samples"] = pair["arms"][arm]["samples"][:n]
+            return report
+
+        three = compare.compare(log, with_counts(lan, (3, 3)), with_counts(remote, (3, 3)))
+        self.assertEqual(three["lan"]["wide_many"]["samples"], 3)
+        self.assertEqual(three["lan"]["wide_many"]["range_bytes"], [2**42] * 3)
+        for counts in ((2, 2), (3, 5), (5, 3)):
+            with self.subTest(counts=counts), self.assertRaises(ValueError):
+                compare.compare(log, with_counts(lan, counts), remote)
+        six = deepcopy(lan)
+        for pair in six["pairs"].values():
+            for data in pair["arms"].values():
+                data["samples"].append(deepcopy(data["samples"][-1]))
+        with self.assertRaises(ValueError):
+            compare.compare(log, six, remote)
+
         with self.assertRaises(ValueError):
             compare.compare(log[:-1], lan, remote)
         with self.assertRaises(ValueError):

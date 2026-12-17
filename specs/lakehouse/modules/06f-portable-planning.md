@@ -175,7 +175,7 @@ It does not reserve a core or impose a memory limit.
 | --- | --- | --- |
 | Counting rows from metadata bypasses decoding | Drain Arrow to the same typed value histogram, checked independently by PyIceberg | One low-cardinality column cannot predict join costs |
 | Running both libraries in one interpreter retains allocations and thread pools | Launch separate jobs and record process peak RSS | Shared library pages can appear in both peaks |
-| Always running second rewards a warmer page cache | Run the oracle and one warm-up pair, then six alternating pairs | Filesystem cache remains uncontrolled |
+| Always running second rewards a warmer page cache | Run the oracle and one warm-up pair, then three alternating pairs ([RULES §10](../RULES.md#10-cloud-and-runtime-evidence)) | Filesystem cache remains uncontrolled |
 | Different batch sizes shift Python overhead | Record batches and time in the common sink inside each scan | Subtracting sink time would not isolate engine CPU |
 | A missing slow arm improves the median | Keep completed and failed attempts, suppress both medians on any failure | Rerun the entire cell after correction |
 
@@ -234,7 +234,7 @@ successful EOF evidence across any change of delivery interface.
 
 ## Superseded
 
-2026-12-17 · The embedded comparison asked for at least five measured pairs per cell. RULES §10 now caps a run at three timed samples per arm.
+2026-12-17 · The embedded comparison asked for at least five measured pairs per cell, and its order control for six alternating pairs. RULES §10 now caps a run at three timed samples per arm.
 
 **2026-12-16 · Single-crate packaging.** The historical
 [detached Cargo probe](fixtures/reader-conformance/README.md) extracted

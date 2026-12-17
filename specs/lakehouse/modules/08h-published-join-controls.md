@@ -22,7 +22,7 @@ invalidation, SQL result types and deliberate disagreement with the oracle.
 ```sh
 python -m pip install duckdb==1.4.4 pyarrow==20.0.0
 python -m unittest discover -s scripts/qualification -p test_published_join.py -v
-python scripts/qualification/published_join.py /tmp/join.json --scale 2048 --rounds 15
+python scripts/qualification/published_join.py /tmp/join.json --scale 2048 --rounds 3
 ```
 
 A private generator writes eight Zstandard Parquet files in the 01k order
@@ -436,7 +436,7 @@ the sweep. Each new child hashes the same files before receiving any work.
 
 ```sh
 python -m unittest discover -s scripts/qualification -p 'test_published_join*.py' -v
-python scripts/qualification/published_join_batch.py /tmp/batch.json --rounds 5
+python scripts/qualification/published_join_batch.py /tmp/batch.json --rounds 3
 ```
 
 The [Linux transcript](fixtures/join-batch-20261215.txt) records five
@@ -470,6 +470,8 @@ inputs and abrupt process loss with live spill after the first reply.
 The host discards the first reply and reclaims the worker's scratch.
 
 ## Superseded
+
+2026-12-17 · The commands ran 15 join rounds and 5 batch rounds. RULES §10 caps a run at three timed samples per arm, and both runners now default to three; the recorded transcripts keep their counts.
 
 2026-12-15 · “Each engine must show some Parquet traffic even on refusal.”
 An individual compacted assignment can leave a lane with no files.

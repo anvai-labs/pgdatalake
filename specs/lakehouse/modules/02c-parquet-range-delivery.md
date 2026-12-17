@@ -246,8 +246,8 @@ tests for this experiment. Preserve the existing coalescer admission.
    controlled fixture.
 4. Reconcile the range profile with the recorder and save the result
    digest, module digest, active pins, flags, PID, request/status counts,
-   bytes, sample count, median and min/max. Use five alternating pairs
-   per query and a consistent cache and profiler mode. Don't compute
+   bytes, sample count, median and min/max. Use three alternating pairs
+   per query ([RULES §10](../RULES.md#10-cloud-and-runtime-evidence)) and a consistent cache and profiler mode. Don't compute
    p95 or p99 from this sample count.
 
 Run from a configured clean worktree:
@@ -620,6 +620,8 @@ and granted concurrency under the telemetry policy. Keep key values and
 object identities out of user-facing optimization diagnostics.
 
 ## Superseded
+
+2026-12-17 · R1 step 4 used five alternating pairs per query. RULES §10 now caps a run at three timed samples per arm.
 
 On 2026-12-04 the physical-range contract that admitted only touching
 projected chunks was narrowed to the existing small first-batch coalescer.

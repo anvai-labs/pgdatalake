@@ -900,7 +900,7 @@ def benchmark(db, traffic, expected):
                     with conn.cursor() as cur:
                         configure(cur,shared)
                 with ThreadPoolExecutor(max_workers=clients) as threads:
-                    for i in range(4):
+                    for i in range(3):  # RULES §10: at most three timed repeats
                         traffic.clear()
                         start=perf_counter_ns()
                         list(threads.map(execute,pool))
