@@ -33,6 +33,9 @@ class Matrix(unittest.TestCase):
         many = matrix.summarize([dict(latencies_us=list(range(1, 101)), elapsed_us=100, cpu_usec=1,
                                       object_requests=1, object_bytes=1)], 300)
         self.assertEqual((many["p95_us"], many["p99_us"]), (95, 99))
+        fewer = matrix.summarize([dict(latencies_us=list(range(1, 100)), elapsed_us=99, cpu_usec=1,
+                                       object_requests=1, object_bytes=1)], 300)
+        self.assertEqual((fewer["p95_us"], fewer["p99_us"]), (None, None))  # 99 < 100
         self.assertEqual(result["cpu_us_per_query"], 100)
         self.assertEqual(result["object_bytes_per_query"], 20)
         self.assertEqual(result["object_requests_per_query"], 1.25)

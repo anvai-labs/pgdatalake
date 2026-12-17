@@ -77,7 +77,10 @@ M1 on. It cannot isolate the cost of ledger operations.
   Gather workers are disabled. A final denial and retry run outside the
   measured waves.
 * Latency runs from execute through fetch. Quantiles use nearest rank over
-  individual queries within a phase and launch. Throughput divides the
+  individual queries within a phase and launch. Since 2026-12-17 p95 and
+  p99 are reported only from 100 or more queries per phase
+  ([RULES §10](../../../RULES.md#10-cloud-and-runtime-evidence)); the
+  documented command yields at most 48, so new runs report the median only. Throughput divides the
   query count by the sum of first-start to last-finish wave intervals.
   A one-second illustrative threshold counts timely results. The short
   samples cannot establish a tail SLO. Cluster CPU covers each wave,

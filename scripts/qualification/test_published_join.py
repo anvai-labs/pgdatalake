@@ -18,6 +18,11 @@ class PublishedJoin(unittest.TestCase):
         self.addCleanup(root.cleanup)
         self.root = Path(root.name)
 
+    def test_median_range_reports_the_true_median(self):
+        # RULES §10: three rounds give a median and a range, no tail.
+        self.assertEqual(probe.median_range_ms([1e6, 3e6]), [2.0, 1.0, 3.0])
+        self.assertEqual(probe.median_range_ms([5e6, 1e6, 9e6]), [5.0, 1.0, 9.0])
+
     def test_assignments_and_coverage(self):
         files = probe.fixture(self.root, "hot", 2)[0].files
         for mode, loads in [("serial", [104]), ("alternate", [100, 4]), ("weighted", [49, 55])]:

@@ -101,16 +101,18 @@ class SampleCapTest(unittest.TestCase):
             self.assertFalse(output.exists(), "a refused command wrote its output")
             return run
 
-    def refuse(self, script, *args, message):
-        run = self.parse(script, *args)
+    def refuse(self, script, *args, message, flags=(), stop=False):
+        run = self.parse(script, *args, flags=flags, stop=stop)
         self.assertEqual(run.returncode, 2, run.stderr)
         self.assertIn(message, run.stderr)
 
     def test_join_runners_refuse_four_rounds(self):
         for script in ("published_join.py", "published_join_batch.py", "published_join_resources.py"):
             with self.subTest(script=script):
+                # stop=True, as in the acceptance test: a refusal must come
+                # before the step whose exit 77 marks acceptance.
                 self.refuse(f"scripts/qualification/{script}", "OUTPUT", "--rounds", "4",
-                            message="1..3 rounds (RULES §10)")
+                            message="1..3 rounds (RULES §10)", stop=True)
 
     def test_reader_reuse_fixtures_refuse_four(self):
         for script, args in (("reader-reuse-smoke.py", ("--receipt", "OUTPUT", "--arm", "paired", "--pairs", "4")),
@@ -154,6 +156,10 @@ class SampleCapTest(unittest.TestCase):
         def literal(node):
             return node.value if isinstance(node, ast.Constant) else None
 
+        def at_most_three(value, where):
+            self.assertIsNotNone(value, f"{where}: not a literal; pin the count in source")
+            self.assertLessEqual(value, 3, where)
+
         def argparse_default(path, flag):
             for node in ast.walk(tree(path)):
                 if (isinstance(node, ast.Call) and getattr(node.func, "attr", "") == "add_argument"
@@ -161,29 +167,37 @@ class SampleCapTest(unittest.TestCase):
                     return next(literal(k.value) for k in node.keywords if k.arg == "default")
             raise AssertionError(f"{path}: no {flag}")
 
-        self.assertLessEqual(argparse_default("scripts/perf/compaction/layout_experiment.py", "--pairs"), 3)
-        self.assertLessEqual(argparse_default("scripts/perf/published_inventory/evidence.py", "--passes"), 3)
+        for path, flag in (("scripts/perf/compaction/layout_experiment.py", "--pairs"),
+                           ("scripts/perf/published_inventory/evidence.py", "--passes"),
+                           ("src/test/lakehouse/fixtures/reader-reuse-smoke.py", "--pairs"),
+                           ("src/test/lakehouse/fixtures/reader-reuse-smoke.py", "--samples"),
+                           ("src/test/lakehouse/fixtures/reader-reuse-many-files.py", "--pairs")):
+            at_most_three(argparse_default(path, flag), f"{path} {flag}")
         calls = [n for n in ast.walk(tree("scripts/perf/q35_layouts.py"))
                  if isinstance(n, ast.Call) and getattr(n.func, "attr", "") == "collect_paired_samples"]
         self.assertTrue(calls)
-        self.assertTrue(all(literal(c.args[3]) is not None and literal(c.args[3]) <= 3 for c in calls))
+        for call in calls:
+            at_most_three(literal(call.args[3]), "q35_layouts collect_paired_samples")
         measure = next(n for n in ast.walk(tree("scripts/perf/reader_feature_scan.py"))
                        if isinstance(n, ast.FunctionDef) and n.name == "measure")
         pairs = dict(zip(reversed([a.arg for a in measure.args.args]), reversed(measure.args.defaults)))
-        self.assertLessEqual(literal(pairs["pairs"]), 3)
+        at_most_three(literal(pairs["pairs"]), "reader_feature_scan.measure pairs")
         bench = next(n for n in ast.walk(tree("scripts/perf/instance_cache_probe.py"))
                      if isinstance(n, ast.FunctionDef) and n.name == "benchmark")
         repeats = [literal(n.iter.args[0]) for n in ast.walk(bench) if isinstance(n, ast.For)
                    and isinstance(n.iter, ast.Call) and getattr(n.iter.func, "id", "") == "range"]
         self.assertTrue(repeats)
-        self.assertTrue(all(r is not None and r <= 3 for r in repeats))
+        for repeat in repeats:
+            at_most_three(repeat, "instance_cache_probe benchmark repeats")
 
     def test_pruning_scale_refuses_four_pruning_and_eight_profile_rounds(self):
         script = "src/test/lakehouse/fixtures/managed-cut-pruning-scale.py"
         for args in (("--rounds", "4"), ("--profile-slots", "--rounds", "8")):
             with self.subTest(args=args):
+                # -O, as in the acceptance test: the cap must come before the
+                # assertions guard whose message marks acceptance.
                 self.refuse(script, "--scale", "sf1", *args, "--output", "OUTPUT",
-                            message="choose a supported number of rounds")
+                            message="choose a supported number of rounds", flags=("-O",))
 
 
 if __name__ == "__main__":

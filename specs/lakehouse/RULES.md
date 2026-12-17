@@ -474,6 +474,10 @@ separately.
   reproducible. Three-arm runners use the three cyclic orders. A
   comparison between receipts states each side's sample count; receipts
   recorded earlier keep their counts, and their validators accept them.
+  Reproducing a recorded receipt at its original count (such as
+  `--pairs 5` for the compaction `measured.json`, or seven passes for the
+  2026-12-14 inventory record) checks that record and is not a new
+  benchmark run.
 - The core supplies the data-plane conformance tests and versioned artifacts.
   Operators own deployment and live-provider qualification.
   [Cloud profile contract](modules/09-cloud-profiles.md) ·
