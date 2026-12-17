@@ -77,9 +77,10 @@ a plan shape PostgreSQL cannot produce for a correlated aggregate
 subquery. Each repeated evaluation over a lakehouse input re-decodes
 Parquet even when every byte is cached, because no tier holds decoded
 rows the way shared buffers hold heap pages. It also refetches whatever
-bytes are not retained. In the pinned 2026-12-11 measurement the cost was
-the re-execution, not requests (see Evidence); the current defaults are
-not yet measured. Each claim below names its
+bytes are not retained. In the 2026-12-17 rerun on bound tables the
+block cache served most repeats; with caching off at SF1 the repeats
+refetched and fetching took roughly three quarters of the correlated
+plan's time (see Evidence). Each claim below names its
 source in the tree or its receipt.
 
 #### What PostgreSQL does with a subquery
@@ -178,7 +179,8 @@ files:
 - **SubPlan:** N × (decode + filter of the admitted inner) + misses ×
   round-trip time + one request per object per handle. In the
   2026-12-11 measurement the misses were zero and the first term
-  dominated.
+  dominated; on 2026-12-17 (bound tables, block cache) they were few,
+  and with caching off at SF1 most passes missed.
 - **Grouped rewrite:** one inner scan + one aggregation + one join, with
   the same per-handle floor.
 
@@ -192,6 +194,63 @@ close to one. Cache settings cannot change that.
 
 #### Evidence
 
+- **2026-12-17 at `8d530762522`: the block cache absorbs most repeats;
+  with caching off the SF1 passes refetch** (local runtime under
+  [RULES §10](RULES.md#10-cloud-and-runtime-evidence), not a provider
+  claim; release build on the wsl2-dev host; the 2026-12-11 oracle
+  pins and fixtures, tables analyzed,
+  `stats_source=recorded`). The tables are bound, so each read is
+  origin-bound and the per-backend block cache is the only tier that
+  retains bytes; the instance and private validated-range tiers take
+  no part. Medians with min–max; range GETs and bytes per sample; no
+  sample sent a HEAD. Three samples per arm except where noted.
+
+  | Scale, setting | `agg_pullup` off | on | Range GETs off / on | Range bytes off / on |
+  | --- | --- | --- | --- | --- |
+  | SF1, defaults | 2.68 s (2.59–2.80) | 0.83 s (0.82–0.87) | 67 / 40–48 | 10.3 MB / 3.5–3.8 MB |
+  | SF1, `cache_enabled` off | 10.03 s (10.01–10.03) | 0.94 s (0.91–0.95) | 816 / 52 | 152.4–152.6 MB / 4.0–4.3 MB |
+  | SF10, defaults | 122.31 s (117.19–123.63) | 1.54 s (1.28–1.55) | 266 / 64–78 | 96.6 MB / 14.7–17.7 MB |
+  | SF10, `cache_enabled` off (failed, unqualified) | 401.2 and 419.3 s, third sample failed | 1.60 and 1.77 s | 28,461 and 28,501 / 76–82 | 11.56–11.57 GB / 13.6–14.8 MB |
+
+  - *Retention.* In every defaults sample the block cache's misses equal
+    the origin GETs (SF10 off: 278 misses = 266 range + 12 whole GETs,
+    against 28,205 hits). The analyzed plans still run the correlated
+    subplan 17 times at SF1 and 123 times at SF10; the block cache
+    serves most of those passes. With `lakehouse.cache_enabled` off at
+    SF1 the correlated plan sends 816 range GETs (152 MB) against 67
+    (10.3 MB) with the block cache; 816 is 17 × 48, a quotient, since
+    the receipt does not split per-pass from outer-scan GETs.
+  - *Requests now differ between the arms.* On 2026-12-11 the two
+    arms' ledgers were equal in every class. Here the range GETs differ
+    (SF10 266 against 64–78) while whole and stream GETs are equal. The
+    retention mechanism is the same block cache in both runs; the
+    plans differ (at SF10 the rewritten plan now runs under a Gather with
+    three planned workers, each of its two `catalog_sales` scans
+    returning about 5.0M rows, against a serial plan over two full
+    14.4M-row scans then). The cause of the difference is not
+    isolated.
+  - *Time.* Under the defaults the rewrite is about 80× faster at SF10;
+    on 2026-12-11 it was 16× on the same wsl2-dev host (19.7× on
+    dataserver3). The rewritten arm's median fell from 35.73 s to
+    1.54 s between the two runs, but the plan shape, the telemetry
+    setting (on then, off now) and the refreshed statistics all
+    differ, so no single change is credited. With caching off at SF1
+    the correlated plan takes 10.03 s against 2.68 s with the block
+    cache, so roughly three quarters of its time is fetching (derived,
+    not a measured phase split; `read_profile` was off). "Network" here
+    is a LAN reached through user-space loopback forwarders.
+  - *The failed arm.* The SF10 cache-off run's `agg_pullup`-off arm
+    passed two samples, then its third ended with SQLSTATE 22000 after
+    962.57 s and partial counters (11,846 range GETs). The receipt holds
+    no error text or host state; the operator observed host memory
+    exhaustion at that time (kernel log, not receipted). This arm
+    qualifies no timing and supports no SF10 claim.
+
+  Receipts:
+  [SF1 defaults](modules/fixtures/q35-pullup-20261217-defaults-sf1.json),
+  [SF10 defaults](modules/fixtures/q35-pullup-20261217-defaults-sf10.json),
+  [SF1 cache off](modules/fixtures/q35-pullup-20261217-nocache-sf1.json),
+  [SF10 cache off, failed](modules/fixtures/q35-pullup-20261217-nocache-sf10.json).
 - **2026-12-11 defaults, before the instance cache: the cost is
   re-execution** (`bb950b63672`, five samples per arm on two hosts at SF1
   and SF10, exact snapshots).
@@ -201,8 +260,9 @@ close to one. Cache settings cannot change that.
   rescanning `catalog_sales` from bytes the statement's shared handle
   had retained in its block cache ([spec 23 §4](23-reader-reuse.md)). At
   the current head that cache no longer holds validated ranges; the
-  instance and private tiers do, and this pair has not been repeated
-  there. The median at SF10 was
+  instance and private tiers do. The 2026-12-17 rerun above repeats the
+  pair on bound tables, which still read through the block cache, so
+  the tiers remain unmeasured for q35. The median at SF10 was
   570.75 s off and 35.73 s on (wsl2-dev), and 1,418.71 s off and 72.12 s
   on (dataserver3)
   ([pair](#64-measurement-matrix-multi-hardware-multi-scale)). The
@@ -317,7 +377,8 @@ retained rows exceed the budget.
 | Question | Evidence that settles it |
 |---|---|
 | Why did the 2026-12-03 control see zero block-cache hits when the 2026-12-11 pair sent equal requests in both arms: the reuse defaults between them, the forced join order, or eviction? | Rerun the date-first control on current defaults. Record the inner's working-set bytes against each retention budget, hits per pass, `rescan_calls` and file-open counters. |
-| How much of the gain is network once bytes are not retained, and is the 12-11 result unchanged at the current head? | Answered for the 2026-12-11 defaults (no request difference); not yet measured with the instance and private range tiers. Repeat the pair at the current head. For the not-retained case, repeat that pair with `lakehouse.cache_enabled` off, and with a working set above memory plus disk. |
+| How much of the gain is network once bytes are not retained, and is the 12-11 result unchanged at the current head? | Partly answered on 2026-12-17 (Evidence) for bound tables: the block cache serves most repeats, the arms' range GETs now differ, and with caching off every pass refetches (at SF1 roughly three quarters of the correlated plan's time). Open: the instance and private validated-range tiers, which need the pair on unbound tables with a static storage grant and recorded delivery counters, and a working set above memory plus disk. |
+| Does the SF10 cache-off arm qualify a timing? | Rerun both SF10 arms (defaults and cache off) under a memory cap for the cluster (for example a user scope with `MemoryMax`), with the same parallel-worker setting as the other receipts, and record memory pressure with each sample. Its first run (2026-12-17) failed during host memory exhaustion. |
 | What do parallel rescans cost? | A Gather-under-SubPlan control that counts conditional requests per pass and per worker. |
 | What does the rewrite cost on heap tables? | Paired heap and lakehouse runs of q1, q6 and q35 at one scale. The heap gain bounds the share of the gain that is independent of storage. |
 
@@ -1293,9 +1354,11 @@ against on, on the shipped q35 over three bound tables at exact snapshots, in
 one backend with five samples per arm, on both host profiles and at both
 scales, at one commit (`bb950b63672`) and one set of snapshot ids:
 [host record](modules/fixtures/q35-pullup-host.json), which links all five
-receipts by SHA-256, the failed attempt kept below included. The rewrite
-changes no counted origin operation: in every pair the origin ledgers of
-the two arms are the same in every class. What it removes is the subplan's
+receipts by SHA-256, the failed attempt kept below included. At that
+commit the rewrite changed no counted origin operation: in every pair the
+origin ledgers of the two arms were the same in every class. The
+2026-12-17 rerun at `8d530762522` differs in range GETs
+([§2 Evidence](#evidence)). What it removes is the subplan's
 re-execution: with it off the analyzed plans run the correlated subplan 123
 times at SF10 and 17 at SF1, each time scanning `catalog_sales` again; with
 it on every scan runs once.
