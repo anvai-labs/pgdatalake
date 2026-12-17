@@ -211,18 +211,19 @@ PR without rebasing, pushing an empty commit or rerunning CI solely for
 base movement. This rule leaves promotion and upstream sync gates intact.
 
 1. Verify the live PR head, target and checks under §1a. Record the green
-   PR run URL, the tested head and the base of its diff at qualification.
-   Use the merge base of the tested head and the target revision used for
-   that run. Record the independent CLEAN verdict with its own diff base
-   and head. A failed, pending, cancelled or missing required check cannot
-   be replaced by an older success. A NOT CLEAN verdict never carries.
-2. Fetch the latest target. Verify the patch with the commands below.
-   Compare the delta from the tested diff base to the tested head with
-   the delta from today's target to the proposed merge tree. Identical
-   means the same changed paths, modes and full before/after object IDs,
-   including binary files, additions and deletions. A clean merge alone
-   cannot establish this. Even a separate edit elsewhere in the same
-   file changes its object ID and fails this conservative comparison.
+   PR run URL, its head SHA and the exact merge SHA checked out by
+   `actions/checkout` in that run's logs. The live PR merge ref and base
+   can change afterward. Record the independent CLEAN verdict with its
+   own diff base and head. A failed, pending, cancelled or missing required
+   check cannot be replaced by an older success. A NOT CLEAN verdict
+   never carries.
+2. Compare four changes with the commands below. The reviewed diff, the
+   PR diff, the change CI checked out relative to its **actual first
+   parent**, and the proposed change relative to today's target must
+   match. Identical means the same changed paths, modes and full
+   before/after object IDs, including binary files, additions and
+   deletions. Even a conflict-free edit elsewhere in the same file
+   changes its object ID and fails this conservative comparison.
 3. Record the target SHA, candidate tree and delta digest. Recheck the
    remote target, PR head, required checks and mergeability immediately
    before merging. If the target advances again, repeat the proof. Pin the
@@ -232,17 +233,22 @@ base movement. This rule leaves promotion and upstream sync gates intact.
    Investigate any mismatch before further promotion.
 
 Use Bash and Git 2.40+ from the repository root. Supply full commit IDs.
-`head` comes from the live PR, `tested_head` and `tested_base` from the
+`head` comes from the live PR, `tested_head` and `ci_merge` from the
 successful run, and `review_head` and `review_base` from the CLEAN review.
-The first tree check preserves an existing review across an earlier
-mechanical rebase. The second computes the proposed merge without
-changing the working tree. A nonzero exit stops reuse.
+Fetch any missing commits by SHA (e.g. `git fetch origin "$ci_merge"`).
+Check each distinct checkout used by the required runs. Run the block
+as a standalone script. A nonzero exit stops reuse.
 
 ```bash
 set -euo pipefail
 git fetch origin refs/heads/lakehouse-dev
 tip=$(git rev-parse FETCH_HEAD)
 test "$head" = "$tested_head"
+ci_target=$(git rev-parse "$ci_merge^1")
+test "$(git show -s --format=%P "$ci_merge")" = "$ci_target $head"
+git merge-base --is-ancestor "$ci_target" "$tip"
+tested_base=$(git merge-base --all "$ci_target" "$head")
+git cat-file -e "$tested_base^{commit}"
 test "$(git merge-base --all "$tip" "$head")" = "$tested_base"
 test "$tested_base" != "$head"
 git merge-base --is-ancestor "$review_base" "$review_head"
@@ -253,20 +259,27 @@ test "$reviewed" = "$(git rev-parse "$head^{tree}")"
 candidate=$(git merge-tree --write-tree "$tip" "$head")
 test "$candidate" != "$(git rev-parse "$tip^{tree}")"
 delta_digest() {
-    git diff-tree -r --raw --no-commit-id --no-renames --no-abbrev -z "$1" "$2" |
+    git diff-tree -r --raw --no-commit-id --no-renames --no-abbrev \
+        --ignore-submodules=none -z "$1" "$2" |
         git hash-object --stdin
 }
-tested_delta=$(delta_digest "$tested_base" "$head")
+review_delta=$(delta_digest "$review_base" "$review_head")
+pr_delta=$(delta_digest "$tested_base" "$head")
+tested_delta=$(delta_digest "$ci_target" "$ci_merge")
 landing_delta=$(delta_digest "$tip" "$candidate")
+test "$review_delta" = "$pr_delta"
+test "$pr_delta" = "$tested_delta"
 test "$tested_delta" = "$landing_delta"
-printf 'head=%s target=%s tree=%s delta=%s\n' "$head" "$tip" "$candidate" "$landing_delta"
+printf 'head=%s ci_merge=%s target=%s tree=%s delta=%s\n' \
+    "$head" "$ci_merge" "$tip" "$candidate" "$landing_delta"
 ```
 
 **When the proof fails.** Resolve conflicts or a changed delta on the
 feature branch and run CI on the new head. Every new head needs its own
-required checks. An earlier CLEAN review carries only if replaying its
-change on the new diff base produces the new head tree exactly. Otherwise
-obtain fresh independent review of the changed portions, including binary
+required checks. An earlier CLEAN review carries only if its delta stays
+identical and replaying it on the new diff base produces the new head
+tree exactly. Otherwise obtain fresh independent review of the changed
+portions, including binary
 contents and conflict resolutions. Review the full diff if the comparison
 is ambiguous, a reviewed change disappeared, or the prior verdict was
 NOT CLEAN. Missing evidence must be recovered or replaced before merge.
@@ -411,8 +424,9 @@ at public prices remain a model under §10.
 CI run whenever the target moved, even if the reviewed change stayed
 identical. Repeated runs on busy branches cancelled successful work.
 Reuse both gates under §5 when the qualified head and exact delta survive
-a conflict-free merge. The 2026-12-06 tree proof still governs review
-after an actual rebase. Changes to defaults under #169 and #184 illustrate
+a conflict-free merge. After an actual rebase, require the 2026-12-06
+tree proof and identical review delta for reuse of the CLEAN verdict.
+Changes to defaults under #169 and #184 illustrate
 why independent file changes can still interact.
 
 2026-12-14 · §1a specified “all three `datalake-ci` jobs” when the
