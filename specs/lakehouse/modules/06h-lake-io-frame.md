@@ -109,10 +109,12 @@ flowchart TB
     W["Writer: data-file sink"]
     CP["commit preparation"]
   end
-  subgraph T["Table, format and cache"]
+  subgraph T["Table protocol and cache"]
     TI["Iceberg table protocol"]
-    FM["Parquet, Puffin, Avro codecs"]
     CA["validated range cache"]
+  end
+  subgraph P["Pure planning and codecs"]
+    FM["Parquet, Puffin, Avro codecs"]
     PL["pure planning: anvai-io-plan"]
   end
   subgraph K["Contracts and ports"]
@@ -121,6 +123,8 @@ flowchart TB
   end
   PG --> CAPI --> R
   CAPI --> CP
+  CAPI --> FR
+  CAPI --> W
   PY --> PYB --> FR
   PYB --> R
   RS --> FR
@@ -194,7 +198,7 @@ acceptance vector below.
 | F2 | **ScanUnit.** A serializable, versioned partition **minted only by the host that authorized the statement or job**: pin, a digest of the ordered authorized inventory after deterministic manifest-level pruning (optional Bloom, page-index and runtime join pruning stay out of the digest), a half-open tile interval over that inventory, projection by field ID, a predicate-evidence digest, a stable partition ID, the statement and attempt epoch, a grant generation reference, an expiry and a binding tag the minting host can verify. No credentials or cache keys. The tag binds the epoch, so a retry under a new epoch needs a freshly minted unit. Each executor verifies the tag through the Authority port and rechecks the live grant. It then checks the inventory digest against an inventory it trusts: one re-derived from the pin, or one exported by the same host, such as the leader's DSM plan export for PostgreSQL parallel workers ([02](02-iceberg-reader.md)). All of this happens before any data-object request. This is the 01g run-bound descriptor together with its host-issued split ticket ([01k](01k-execution-decision.md)). | Contracts | Refuse before any data-object request: revoked grant, changed pin, an interval over a different inventory, a widened or misaligned interval (not on the deterministic tile boundaries), a tampered projection or tag, an expired unit, and a unit presented under another enrollment. The minting host rejects overlapping or duplicate coverage before dispatch. Snapshot IDs and other 64-bit fields encode losslessly, as decimal strings where 06a requires them. |
 | F3 | **Frame plan.** Closed operator set: scan, filter, project, cast, per-partition limit, map, write, foreach. A global limit is the host's, or the serial driver's. Version the plan encoding. Unknown required operators refuse. | Frame | A limit pushed across an inexact filter or a cardinality-changing map. A filter on a field dropped from the output. |
 | F4 | **Expression subset.** Extend the 02g typed predicate model into evaluable filter and projection expressions over Arrow compute kernels. Each expression declares exactness and SQL NULL semantics. Translations run one way, from a host expression into the subset: from DataFusion `Expr` (ProximaDB's logical IR under its ADR-097 D1) and from PostgreSQL quals. Each is tested against vectors, and anything untranslatable stays with the host. Do not create a separate IR. Each operation enters the shared Frame only after two hosts pass its vectors ([06g step 2](06g-arrow-transforms.md#order-owners-and-acceptance-tests)). Until then the host evaluates it. | Contracts, Frame | Decimal overflow, timestamp zones, collation and three-valued logic differ from the host. Decline before reading. |
-| F5 | **Admission port shape.** Generalize 02d `ReaderAdmission` (streams, batches, bytes) into a port with reserve, shrink and release. Calls never wait for capacity and refuse with `Unavailable`. A consumer can be asked to release evictable bytes. Ratios, borrowing and evictable shares are [21a](21a-instance-ranges.md#memory-budget--2026-12-15) policy, decided after its measurements. Retained Reader batches stay under `ReaderAdmission` and outside the 21a cap until 21a decides otherwise. No spill format is introduced ([01k](01k-execution-decision.md)). Keep 02d's owner-held reservation: each Reader buffer owns its reservation, so a retained buffer or slice keeps both charges after the stream closes, without `unsafe` or arrow-buffer's `pool` feature. Each reservation carries a resource class. The PostgreSQL implementation keeps retained output in `ReaderAdmission` and sends only 21a-tracked classes to the 21a ledger. Hosts do not `Buffer::claim` Reader buffers. A host that budgets memory funds `ReaderAdmission` from its own envelope, as [01k](01k-execution-decision.md) requires, so a retained slice is counted once. DataFusion offers an `ArrowMemoryPool` adapter only under its opt-in `arrow_buffer_pool` feature. `Buffer::from_custom_allocation` is `unsafe` and stays out of scope under [RULES §4](../RULES.md#4-code-style). | Ports | A refused reservation leaves no partial allocation. A retained slice keeps its charge until dropped. A charge transferred to a host is counted once. |
+| F5 | **Admission port shape.** Generalize 02d `ReaderAdmission` (streams, batches, bytes) into a port with reserve, shrink and release. Calls never wait for capacity and refuse with `Unavailable`. A consumer can be asked to release evictable bytes. Ratios, borrowing and evictable shares are [21a](21a-instance-ranges.md#memory-budget--2026-12-15) policy, decided after its measurements. Retained Reader batches stay under `ReaderAdmission` and outside the 21a cap until 21a decides otherwise. No spill format is introduced ([01k](01k-execution-decision.md)). Keep 02d's owner-held reservation: the buffers of each Reader batch share one batch reservation, so a retained buffer or slice keeps both charges of its whole batch after the stream closes, without `unsafe` or arrow-buffer's `pool` feature. Each reservation carries a resource class. The PostgreSQL implementation keeps retained output in `ReaderAdmission` and sends only 21a-tracked classes to the 21a ledger. Hosts do not `Buffer::claim` Reader buffers. A host that budgets memory funds `ReaderAdmission` from its own envelope, as [01k](01k-execution-decision.md) requires. A host operator that reserves the batches it retains, such as a DataFusion sort or a single-batch hash-join build, charges a Reader batch a second time from that envelope. A host counts a Reader batch once only if it reserves the copy from its envelope while the Reader batch is still charged, copies it, and then drops the Reader batch, including its `RetainedBatch` wrapper, and every reference to its buffers. The transient double charge lasts until the inputs are dropped. DataFusion's multi-batch hash-join build does this at the ProximaDB pin `7e7ae72`: it reserves each input batch as it arrives, then the concatenated copy, so its transient peak is about three times the build input before the inputs clear. Otherwise the double charge stands as a conservative over-count (01k, amended 2026-12-17): it can refuse work that would fit, never admit too much. The host's Admission port implementation reports, per statement, an upper bound on the double charge as Group 4 evidence: the peak Reader-retained bytes (`VisibleBatchStats::peak_retained_bytes`) while any operator that reserves its inputs holds Reader output, and zero only when no such operator consumes Reader output. DataFusion offers an `ArrowMemoryPool` adapter only under its opt-in `arrow_buffer_pool` feature. `Buffer::from_custom_allocation` is `unsafe` and stays out of scope under [RULES §4](../RULES.md#4-code-style). | Ports | A refused reservation leaves no partial allocation. A retained slice keeps its batch's charge until dropped. A host copy made before its reservation, or a Reader batch kept alive by another slice after the copy. An unreported double charge. |
 | F6 | **Runtime and cancellation port.** No internal thread pool. Decode on the caller or on a host `Spawn`. Async I/O through the host runtime once the port exists. Until Group 4 passes, today's behaviour stands: the Reader runs on its own process-wide current-thread runtime (`storage.rs`) and, per 02d, refuses inside an entered Tokio runtime. A blocking adapter for PostgreSQL and Python. | Ports | Nested Tokio runtime. A backend callback on a helper thread. Cancellation while a fill is in flight. |
 | F7 | **Batch transforms.** `map_batches` and `map_partitions` with a declared output schema and byte and batch credits. In-process for trusted code. Otherwise through a host `Isolate` port that runs the map over Arrow IPC in a host-owned worker. The host admits shared-memory bytes through Admission before mapping them. | Frame, bindings | Wrong output type, unbounded retention in a callback, abandoned iterator, failure after partial output, isolated worker death. |
 | F8 | **Partition actions.** `foreach` runs once per row. `foreach_partition` runs once per partition attempt, including empty partitions. Distinguish attempt ID from a stable sink idempotency key. No automatic retry for arbitrary effects. | Frame | Lost acknowledgment, duplicate attempt, fenced commit, under [07](../07-transactions.md). |
@@ -235,15 +239,15 @@ Letters there remain valid.
 
 | Group | Deliverable | Depends on | Exit |
 | --- | --- | --- | --- |
-| 1 | This spec, 06a, 06e, 06g and 01k amendments, the embedded benchmark specification ([06f](06f-portable-planning.md#embedded-demonstration-contract)), and ProximaDB ADR proposals below | None | Reviewed decisions for F1, F2, F5 |
+| 1 | This spec, 00, 06a, 06e, 06g and 01k amendments, the embedded benchmark specification ([06f](06f-portable-planning.md#embedded-demonstration-contract)), and ProximaDB ADR proposals below | None | Reviewed decisions for F1, F2, F5 |
 | 2 | Baselines before refactoring: Python against DuckDB ([06f](06f-portable-planning.md#embedded-demonstration-contract)), the PostgreSQL SF10 rig, the ProximaDB native path. Record build size and compile time of the Reader profile. | None | Retained samples and build hashes, with [RULES §10.1](../RULES.md#101-benchmark-cost-reporting-2026-12-15) cost receipts |
-| 3 | Contracts crate: pins, refusals, capabilities, ScanUnit, expression subset. Fixture files for every vector below. `anvai-io-plan` already exists. | 1 | Compile-fail checks forbid host, Arrow-major or I/O dependencies |
+| 3 | Contracts crate: pins, refusals, capabilities, ScanUnit, expression subset. Fixture files for every vector below. `anvai-io-plan` already exists. | 1 | A dependency-graph check forbids host, Arrow-major or I/O dependencies |
 | 4 | Ports: Admission (generalizing `ReaderAdmission`, with the 21a ledger as one implementation, per decision 3), Authority, Cancel, ObjectIo, Spawn, Isolate, Meter | 1, 3 | Each host implements the ports it uses and passes the F5 and F6 vectors |
-| 5 | Reader and Writer crates, Writer separated from commit preparation, compatibility re-exports in pgdatalake-core | 3, 4 | Separate locked graphs per host, 02d oracle on each |
-| 6 | Frame crate F3, F4, F7, F8, F10, `run_partition`, Python Frame | 5 | Frame acceptance vectors below |
+| 5 | Reader and Writer crates, Writer separated from commit preparation, compatibility re-exports in pgdatalake-core | 3, 4 | Separate locked graphs per host, 02d oracle on each, and the F2 acceptance vectors below |
+| 6 | Frame crate F3, F4, F7, F8, F10, `run_partition`, Python Frame | 5 | The F3, F4, F7, F8, F10 and Coverage acceptance vectors below; the 06h F9 vector gates Frame `write` in 8F |
 | 7 | Reader performance comparison before and after extraction, kept as a CI ratchet | 2, 5 | No regression beyond noise on matched inputs, with RULES §10.1 cost receipts |
-| 8 | Reader release: versioned artifacts, Arrow-major matrix, C ABI and qualification of every Reader consumer ([06a](06a-release-contract.md)). The Writer follows its own 06e track. | 7 | Reader release gate |
-| 8F | Frame release line: its own artifacts, receipts and qualification (06a) | 6, 8 | Frame release gate |
+| 8 | Reader release: versioned artifacts, Arrow-major matrix, C ABI with the Arrow C Stream export and import, the Python binding's `__arrow_c_stream__`, and qualification of every Reader consumer ([06a](06a-release-contract.md)). The Writer follows its own 06e track. | 7 | Reader release gate: the F1 vector through the released C ABI and Python binding (C Stream), and the F2, F5 and F6 vectors rerun on the released artifacts |
+| 8F | Frame release line: its own artifacts, receipts and qualification (06a). `write` and the F9 sink ship only once the Writer has its own release receipts ([06a](06a-release-contract.md), [06e](06e-lake-io-transition.md)) and the 06h F9 vector passes on the Writer's released artifacts; until then the Frame declines `write`. | 6, 8; the Writer track for `write` | Frame release gate |
 | 9 | Dedicated `anvai-lake-io` repository | 8 (and 8F if the Frame has shipped), plus evidence of an independent release cadence, license and name clearance | Frozen single tree, identical fixtures |
 
 ### Frame acceptance vectors
@@ -260,12 +264,12 @@ semantics.
 | --- | --- |
 | F1 | A batch passed from a different `arrow` major through the C Stream equals the oracle. Dropping the stream mid-batch releases its retention. |
 | F2 | Each refusal case in F2 fails before any data-object request, recorded by an independent request recorder. Encoding vectors cover 64-bit IDs above 2^53, signed boundaries and decimal-string snapshot IDs ([00](00-integration-contracts.md), [06a](06a-release-contract.md)). A PostgreSQL parallel worker verifies against the leader's export and makes no catalog request. A valid unit replayed on another executor reads the same rows. |
-| F3 | A per-partition limit after an inexact filter returns exactly the host-filtered rows, and the host's global limit `n` over several partitions returns exactly min(`n`, filtered) rows, forming a sub-bag of the oracle's filtered rows. A filter on a dropped field reads it internally and omits it from output. A cardinality-changing map blocks limit movement. |
+| F3 | A per-partition limit `k` after an inexact filter returns min(`k`, filtered rows in that partition) rows, a sub-bag of that partition's host-filtered rows, and the host's global limit `n` over several partitions returns exactly min(`n`, filtered) rows, forming a sub-bag of the oracle's filtered rows. A filter on a dropped field reads it internally and omits it from output. A cardinality-changing map blocks limit movement. |
 | F4 | Each expression matches the oracle including NULLs, or declines before reading on overflow, zone, collation or three-valued differences. |
-| F5 | A refused reservation leaves zero tracked bytes. A slice retained after the stream closes keeps its charge until dropped. A host that funds `ReaderAdmission` from its envelope counts a retained slice once. Retained output never reaches the 21a ledger. Helper threads in PostgreSQL never contact the ledger owner. |
+| F5 | A refused reservation leaves zero tracked bytes. A slice retained after the stream closes keeps its charge until dropped. A host that funds `ReaderAdmission` from its envelope, reserves a copy while the Reader batch is charged, copies it and drops every reference to the batch counts that batch once, and the copy is never resident unreserved. A host that keeps the Reader batch reports a double-charge bound in its Admission port evidence, with or without a Frame; for a sort over `N` Reader batches of known capacity, the bound is at least their total capacity. Retained output never reaches the 21a ledger. Helper threads in PostgreSQL never contact the ledger owner. |
 | F6 | No nested runtime panics. No backend call occurs on a helper thread. Cancellation during a fill ends the scan with a cancellation error and releases its reservation. |
 | F7 | `map_batches` returning zero, one and many batches matches the oracle, including empty input with the declared schema. A wrong output type, a callback exceeding its credits and an isolated worker death each end the partition with a typed error and no partial result. |
-| F8 | `foreach_partition` on an empty partition records one invocation. A lost acknowledgment, a duplicate attempt and a fenced commit each leave exactly one effect per idempotency key in the recording sink. A grant revoked while a callback holds a batch is terminal, with no partial action acknowledged. |
+| F8 | `foreach_partition` on an empty partition records one invocation, and `foreach` records none; on a partition of `m` rows `foreach` records `m`. A lost acknowledgment, a duplicate attempt and a fenced commit each leave exactly one effect per idempotency key in the recording sink. A grant revoked while a callback holds a batch is terminal, with no partial action acknowledged. |
 | F9 | A sink failure after two of four partitions wrote files leaves nothing visible through the previous pin, and the receipts reconcile. |
 | F10 | A declined operator appears as declined in the evidence, and a host fallback is never reported as a Frame run. |
 | Coverage | `map_partitions` over disjoint tiles: the union equals the oracle with multiplicity and NULLs. No tile appears twice. A host asked to mint overlapping or duplicate units refuses before dispatch. |
@@ -334,7 +338,7 @@ records are private.
 | Arrow contract F1 | 06h | ADR-102 D3, TD-LAKEIO-2 | per-image receipt; no Rust-type crossing between majors | records the pinned revision with each image | Proposed |
 | ScanUnit F2 | 06h, 01k | ADR-102 D4 | reader pool consumes host-issued split tickets, never mints | coordinator consumes, never mints | Proposed |
 | Expression subset F4 | 06h, 02g, 06g | TD-LAKEIO-5 | none | none | Proposed |
-| Admission port F5 | 06h, 21a, 02d | ADR-102 D8, TD-LAKEIO-4 | byte budget per cluster, separate from throughput | executor sizing from the budget plus untracked overhead | Proposed |
+| Admission port F5 | 06h, 21a, 02d, 01k | ADR-102 D8, TD-LAKEIO-4 | byte budget per cluster, separate from throughput | executor sizing from the budget plus untracked overhead | Proposed |
 | Runtime port F6 | 06h | TD-LAKEIO-4 | none | none | Proposed |
 | Frame F3, F7, F8, F10 | 06h, 06g | TD-LAKEIO-5 | none; the PostgreSQL product runs no customer callbacks | hosted jobs a separate profile with its own receipts | Proposed |
 | Writer sink F9 | 06h, 05d, 07 | ADR-102 D2; ADR-097 D3 writer unchanged | none | none | Proposed |
@@ -356,5 +360,15 @@ records are private.
 
 ## Superseded
 
-None in this module. Amendments to 06g, 01k, 06a and 06e are recorded
-in their own Superseded sections.
+**2026-12-17 · A funding host counts a retained slice once.** F5 said that
+a host funding `ReaderAdmission` from its envelope counts a retained slice
+once, and its first failure was "A charge transferred to a host is counted
+once". All buffers of a Reader batch share one reservation, and host
+operators such as a DataFusion sort reserve the batches they retain, so
+counting once holds only after a reserved copy and a full drop of the
+Reader batch. F5 now allows otherwise a conservative double charge that
+the host's Admission port reports. The matching 01k change is in
+[its Superseded section](01k-execution-decision.md#superseded).
+
+Amendments to 06g, 01k, 06a and 06e are recorded in their own Superseded
+sections.
