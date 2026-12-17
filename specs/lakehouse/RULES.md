@@ -199,6 +199,51 @@ outside the table, stop and redesign — or raise it in a spec revision first.
   disabled and merged by a local squash. §1a's settings date from
   2026-11-21; every landing since 2026-11-27 has come through a pull
   request of this repository.)*
+- **The verdict on the pull request (2026-12-17).** The reviewer also
+  posts its verdict and findings on the pull request it reviewed. The
+  first line is exactly `VERDICT: CLEAN — merge approved` or
+  `VERDICT: NOT CLEAN — findings`; the body names the reviewed head and
+  diff base by full SHA and keeps every numbered `file:line` finding. Name
+  the repository on every command: a clone has an `upstream` remote for
+  postgres/postgres, which `gh` may pick otherwise. Read the pull
+  request's `headRefOid` just before posting. If it is the reviewed head,
+  post one comment review with
+  `gh pr review <n> -R anvai-labs/pgdatalake --comment --body-file <file>`,
+  which attaches it to the head at the moment of posting. If the head
+  has moved, post the body as a plain comment, which is tied to no
+  commit, with
+  `gh pr comment <n> -R anvai-labs/pgdatalake --body-file <file>`.
+  Authors and reviewers share one GitHub account here, and GitHub does
+  not let a pull request's author approve it, so the review is a
+  comment. The comment is a record, not a gate: the merge still follows
+  the gate above. It certifies only the head and base its body names,
+  whatever commit GitHub shows it against; its verdict reaches any other
+  head or base only through the proof under
+  [Reusing green CI and a CLEAN review](#reusing-green-ci-and-a-clean-review),
+  which takes `review_head` and `review_base` from the SHAs in the
+  verdict's body, never from the commit GitHub shows. Only a body that
+  begins with that line, posted by the reviewer or by the coordinator
+  below for it, records a verdict. A note that a verdict carries under
+  that proof is a plain comment (`gh pr comment`) whose first line begins
+  `Carry note:` and holds no verdict; it names the reviewed head and base
+  by full SHA and points at the verdict's comment, and it is never itself
+  the source of `review_head` or `review_base`. A later review round reads
+  earlier verdict comments as claims to check, never as evidence about
+  the code, and reads no carry note. The repository is public. Never
+  post a credential (§6); if the diff holds one, report it without
+  quoting it. Post no local paths, local or cloud user names, email
+  addresses, host names, IP addresses, account IDs, private resource
+  names or other private details beyond those the repository already
+  holds, and put `@` names in backticks. A reviewer that cannot post
+  says so with the error and hands the session that launched it (the
+  coordinator) the comment body as text fit for a public repository.
+  The coordinator checks it for private details and posts it as above,
+  reading `headRefOid` first, without changing its verdict or findings
+  and marking each removal; if the post was refused by the user or by a
+  permission check, it posts only with the user's consent. If nobody
+  posts, the merge still follows the gate, and the pull request's
+  description, or failing that the coordinator's report, says the
+  record is missing.
 - Never force-push `main` or `lakehouse-dev` after they're shared.
 
 ### Reusing green CI and a CLEAN review
@@ -230,7 +275,9 @@ base movement. This rule leaves promotion and upstream sync gates intact.
    merge to the verified head with `--match-head-commit`. Respect explicit
    holds and branch protections. Verify the squash parent and tree against
    the recorded target and candidate, and check the push smoke after merge.
-   Investigate any mismatch before further promotion.
+   Investigate any mismatch before further promotion. Post a note that a
+   verdict carries only as a plain comment whose first line begins
+   `Carry note:`, as "The verdict on the pull request" above says.
 
 Use Bash and Git 2.40+ from the repository root. Supply full commit IDs.
 `head` comes from the live PR, `tested_head` and `ci_merge` from the
