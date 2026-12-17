@@ -9,7 +9,6 @@
 #include "access/parallel.h"
 #include "access/xact.h"
 #include "catalog/namespace.h"
-#include "catalog/pg_extension.h"
 #include "catalog/pg_type_d.h"
 #include "commands/extension.h"
 #include "common/int.h"
@@ -154,28 +153,6 @@ field_type(Relation rel, int index, const char *name)
 	return TupleDescAttr(desc, attnum - 1)->atttypid;
 }
 
-/* Missing column_stats is valid only on the table-only 1.23 schema. */
-static bool
-table_only_version(Oid extid)
-{
-	HeapTuple	tup;
-	Datum		version;
-	char	   *name;
-	bool		result;
-
-	if (!OidIsValid(extid))
-		return false;
-	tup = SearchSysCache1(EXTENSIONOID, ObjectIdGetDatum(extid));
-	if (!HeapTupleIsValid(tup))
-		return false;
-	version = SysCacheGetAttrNotNull(EXTENSIONOID, tup, Anum_pg_extension_extversion);
-	name = TextDatumGetCString(version);
-	result = strcmp(name, "1.23") == 0;
-	pfree(name);
-	ReleaseSysCache(tup);
-	return result;
-}
-
 static void
 capture_scan(Relation rel, ScanSession *session, uint64 tasks,
 			 const char *endpoint, const char *nsp, const char *table)
@@ -197,14 +174,12 @@ capture_scan(Relation rel, ScanSession *session, uint64 tasks,
 
 		table_destination = get_relname_relid("table_stats", schema);
 		field_destination = get_relname_relid("column_stats", schema);
-		if (!OidIsValid(table_destination) ||
-			(!OidIsValid(field_destination) &&
-			 !table_only_version(get_extension_oid("lakehouse", true))))
+		if (!OidIsValid(table_destination) || !OidIsValid(field_destination))
 			return;
 	}
 
-	/* Version 1.23 only has the table destination. Never split a field set. */
-	fields = OidIsValid(field_destination) ? pg_datalake_scan_field_count(session) : 0;
+	/* Never split a field set. */
+	fields = pg_datalake_scan_field_count(session);
 	if (fields > SCAN_STATS_MAX_ROWS - field_count)
 	{
 		if (skipped_capacity < PG_INT32_MAX)
@@ -386,9 +361,7 @@ flush_batch(void)
 		extid = get_extension_oid("lakehouse", true);
 		owner = lakehouse_stats_destination_owner(table_destination, "table_stats", extid);
 		if (OidIsValid(owner) &&
-			(OidIsValid(field_destination) ?
-			 lakehouse_stats_destination_owner(field_destination, "column_stats", extid) == owner :
-			 table_only_version(extid)))
+			lakehouse_stats_destination_owner(field_destination, "column_stats", extid) == owner)
 		{
 			int			nest = NewGUCNestLevel();
 

@@ -54,10 +54,9 @@ def check_discovery_cost(db):
     print(f"completed history: {history}; claim/segment page sizes: 1/1; sequential tuples read: {result[2]}")
 
 
-def exercise(db, role, baseline):
+def exercise(db, role):
     sql(db, f"""
-        -- Pinned 1.6 baseline: the walk below UPDATEs upward from it
-            CREATE EXTENSION lakehouse VERSION '1.6';
+        CREATE EXTENSION lakehouse;
         CREATE ROLE {role};
         GRANT USAGE ON SCHEMA lakehouse TO {role};
         CREATE SERVER publication_catalog FOREIGN DATA WRAPPER lakehouse_fdw
@@ -67,13 +66,6 @@ def exercise(db, role, baseline):
     """)
     sql(db, bound(90000, "legacy_src"))
     sql(db, claim(ids="90000", relation="legacy_src"))
-    sql(db, "ALTER EXTENSION lakehouse UPDATE TO '1.8';")
-    if baseline:
-        for function in (CLAIMS, SEGMENTS):
-            sql(db, f"SELECT * FROM {function}(NULL, 1)", error="42883")
-        print("expected red: 1.8 has no managed discovery cursors")
-        return
-    sql(db, "ALTER EXTENSION lakehouse UPDATE TO '1.9';")
 
     for function in (CLAIMS, SEGMENTS):
         sql(db, f"SET ROLE {role}; SELECT * FROM {function}(NULL, 1);", error="42501")
@@ -173,16 +165,14 @@ def exercise(db, role, baseline):
 
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--baseline", action="store_true", help="verify the discovery API is missing on 1.8")
-    args = parser.parse_args()
+    argparse.ArgumentParser(description=__doc__).parse_args()
     if not __debug__:
         raise RuntimeError("fixture requires assertions")
     db = f"discovery_{admission.identifier().replace('-', '')}"
     role = f"{db}_writer"
     sql("postgres", f"CREATE DATABASE {db}")
     try:
-        exercise(db, role, args.baseline)
+        exercise(db, role)
     finally:
         sql("postgres", f"DROP DATABASE {db} WITH (FORCE); DROP ROLE IF EXISTS {role}")
 

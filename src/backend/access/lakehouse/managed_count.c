@@ -507,8 +507,8 @@ lakehouse_managed_count(PG_FUNCTION_ARGS)
 	 * its own owner (local user switch, restricted operations), exactly like
 	 * the scan path, so a definer's-rights view counts for its grantee.
 	 */
-	attach_owner = capture_table_owner("managed_tables", false);
-	ledger_owner = capture_table_owner("lakehouse_delta_segments", false);
+	attach_owner = capture_table_owner("managed_tables");
+	ledger_owner = capture_table_owner("lakehouse_delta_segments");
 	save_userid = InvalidOid;
 	save_sec_context = 0;
 	GetUserIdAndSecContext(&save_userid, &save_sec_context);

@@ -101,18 +101,8 @@ def exercise_local_delete(db, reader, binding, location, calls, route, restart, 
     count_query = "SELECT count(*) FROM managed"
     target = f"({int(sql(db, 'SHOW block_size')) // 4},1)"
     delete = f"DELETE FROM managed WHERE score=20 AND ctid::text='{target}'"
-    sql(db, "ALTER EXTENSION lakehouse UPDATE TO '1.33'")
-    # The setting exists whatever the extension's SQL version; the ledger it
-    # writes does not before 1.34.  That refusal names the version, not the
-    # anchor, and leaves the table as it was.
-    message = refused(db, f"SET lakehouse.managed_v3_tombstone = on; SET ROLE {reader}; {delete}",
-                      "0A000", "1.34")
-    assert "no triggers" not in message, message
-    assert sql(db, f"SET ROLE {reader}; {row_query}") == "\n".join(base)
-    assert sql(db, "SELECT to_regclass('lakehouse.managed_v3_tombstones')") == ""
+    # the tombstone ledger and the attachment records are heap tables
     assert sql(db, """
-        SET default_table_access_method = lakehouse;
-        ALTER EXTENSION lakehouse UPDATE;
         SELECT am.amname FROM pg_class c JOIN pg_am am ON am.oid = c.relam
         WHERE c.oid IN ('lakehouse.managed_v3_tombstones'::regclass,
                         'lakehouse.managed_table_attachments'::regclass)
@@ -340,8 +330,7 @@ def exercise(db, reader, directory, anchor, local_delete=False, restart=None):
 
     with origins(objects, route, pointer) as (endpoint, calls):
         sql(db, f"""
-            CREATE EXTENSION lakehouse VERSION '1.6';
-            ALTER EXTENSION lakehouse UPDATE TO '1.20';
+            CREATE EXTENSION lakehouse;
             CREATE SERVER catalog FOREIGN DATA WRAPPER lakehouse_fdw OPTIONS (
                 endpoint '{endpoint}', warehouse 'smoke', s3_endpoint '{endpoint}',
                 catalog_prefix 'enrolled', s3_region 'us-east-1',

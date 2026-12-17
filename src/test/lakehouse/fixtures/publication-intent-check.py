@@ -8,9 +8,12 @@ import subprocess
 import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
+from importlib import import_module
 from pathlib import Path
 
-from publication_fixture import AUTH, HDR, OP, PSQL, SEG, TABLE, bound, claim, sql
+from publication_fixture import AUTH, HDR, OP, PSQL, SEG, TABLE, sql
+
+admission = import_module("publication-admission-check")
 
 
 ATTEMPTS = "lakehouse.publication_attempts"
@@ -38,27 +41,20 @@ def proposal_body(op, table, digest, parent, snapshot):
 
 
 def run(db, data):
-    sql(db, "CREATE EXTENSION lakehouse VERSION '1.4'; CREATE TABLE events (id bigint);")
-    digest = sql(db, bound(7) + bound(9) + claim(ids="7,9") + bound(8))
-    sql(db, "ALTER EXTENSION lakehouse UPDATE TO '1.5'; CREATE EXTENSION pg_walinspect;")
-    old_op, old_table = str(uuid.uuid4()), str(uuid.uuid4())
-    old_digest = sql(db, bound(6, table=old_table) + claim(op=old_op, ids="6", table=old_table))
-    old_body = proposal_body(old_op, old_table, old_digest, None, 95)
-    old_hash = hashlib.sha256(old_body).hexdigest()
-    sql(db, f"SELECT lakehouse.advance_publication_generation('{old_op}', 0);"
-        f"CALL lakehouse.authorize_publication_send('{old_op}', 1, decode('{old_digest}', 'hex'),"
-        f"NULL, 95, decode('{old_hash}', 'hex'), NULL);")
-    # Pinned upgrade-surface drill: this fixture walks 1.4 -> 1.5 -> 1.6 (the then-top when calibrated)
-    # and its expectations are calibrated for the 1.6-era send semantics
-    # (plain BEGIN gets 2D000 from the old authorize path). An unpinned
-    # UPDATE now reaches 1.27 (default_version tracks the chain top) and
-    # crosses the 1.7--1.8 send-admission gate, which legitimately raises
-    # 55000 first. The admission-gated semantics are drilled by
-    # managed-capture-binding-check / publication-claim-check.
-    sql(db, "ALTER EXTENSION lakehouse UPDATE TO '1.6';")
-    assert sql(db, f"SELECT proposal_body IS NULL FROM {ATTEMPTS} WHERE operation_id='{old_op}'") == "t"
-    assert sql(db, f"SELECT encode(proposal_digest, 'hex') FROM {ATTEMPTS} "
-               f"WHERE operation_id='{old_op}'") == old_hash
+    # A send needs an admitted capture binding with a send grant (module 04a):
+    # the claims below are managed claims of a staged table under one.
+    sql(db, f"""
+        CREATE EXTENSION lakehouse; CREATE EXTENSION pg_walinspect;
+        CREATE SERVER publication_catalog FOREIGN DATA WRAPPER lakehouse_fdw
+            OPTIONS (endpoint '{admission.CATALOG}', warehouse 'fixture',
+                     s3_endpoint '{admission.OBJECTS}');
+        CREATE TABLE events (id bigint) USING lakehouse WITH (write_mode='staged');
+    """)
+    binding = admission.enroll(db, "events", admission.identifier(), 1, AUTH, TABLE)
+    sql(db, admission.grant(binding))
+    first, last = admission.capture(db, "events", 7), admission.capture(db, "events", 9)
+    digest = sql(db, admission.managed_claim(OP, first, last))
+    late = admission.capture(db, "events", 8)
     body = proposal_body(OP, TABLE, digest, 100, 101)
     proposal = hashlib.sha256(body).hexdigest()
 
@@ -122,9 +118,6 @@ def run(db, data):
 
     assert sql(db, f"SELECT encode(proposal_body, 'hex') FROM {ATTEMPTS} "
                f"WHERE operation_id='{OP}'") == body.hex()
-    assert sql(db, f"SELECT lakehouse.advance_publication_generation('{old_op}', 1)") == "2"
-    sql(db, f"CALL lakehouse.authorize_publication_send('{old_op}', 2, decode('{old_digest}', 'hex'), "
-        f"NULL, 95, decode('{old_hash}', 'hex'), decode('{old_body.hex()}', 'hex'), NULL);", error="55000")
     sql(db, f"UPDATE {ATTEMPTS} SET proposal_body=NULL WHERE operation_id='{OP}'", error="55000")
     sql(db, f"DELETE FROM {ATTEMPTS} WHERE operation_id='{OP}'", error="55000")
     sql(db, f"TRUNCATE {ATTEMPTS}", error="55000")
@@ -135,11 +128,11 @@ def run(db, data):
     sql(db, verify(3, snapshot=102), error="22023")
     sql(db, verify(3, proposal_hash="cd" * 32), error="22023")
     sql(db, verify(3, table=str(uuid.uuid4())), error="22023")
-    sql(db, f"UPDATE {SEG} SET published=true WHERE seg_id=9;")
+    sql(db, f"UPDATE {SEG} SET published=true WHERE seg_id={last};")
     sql(db, verify(3), error="55000")
-    assert sql(db, f"SELECT count(*) FROM {SEG} WHERE seg_id=7 AND published") == "0"
+    assert sql(db, f"SELECT count(*) FROM {SEG} WHERE seg_id={first} AND published") == "0"
     assert sql(db, f"SELECT count(*) FROM {HDR} WHERE verified_snapshot_id IS NOT NULL") == "0"
-    sql(db, f"UPDATE {SEG} SET published=false WHERE seg_id=9;")
+    sql(db, f"UPDATE {SEG} SET published=false WHERE seg_id={last};")
 
     sql(db, "BEGIN;" + verify(3) + "ROLLBACK;")
     assert sql(db, f"SELECT count(*) FROM {SEG} WHERE published") == "0"
@@ -147,10 +140,11 @@ def run(db, data):
 
     assert sql(db, verify(3)) == "2"
     assert sql(db, verify(3)) == "2"
-    assert sql(db, f"SELECT seg_id, published, published_snapshot_id FROM {SEG} WHERE seg_id>=7 ORDER BY seg_id") == "7|t|101\n8|f|\n9|t|101"
+    states = f"SELECT published, published_snapshot_id FROM {SEG} WHERE seg_id="
+    assert [sql(db, states + str(seg)) for seg in (first, last, late)] == ["t|101", "t|101", "f|"]
     sql(db, advance(3), error="40001")
     op = str(uuid.uuid4())
-    next_digest = sql(db, claim(op=op, ids="8"))
+    next_digest = sql(db, admission.managed_claim(op, late))
     assert sql(db, f"SELECT lakehouse.advance_publication_generation('{op}', 0)") == "1"
     next_body = proposal_body(op, TABLE, next_digest, None, 103).ljust(65536, b" ")
     sql(db, f"CALL lakehouse.authorize_publication_send('{op}', 1, decode('{next_digest}', 'hex'), "
@@ -165,8 +159,7 @@ def run(db, data):
         assert sql(db, f"SELECT has_function_privilege('public', 'lakehouse.{signature}', 'execute')") == "f"
     assert sql(db, f"SELECT count(*) FROM {ATTEMPTS} WHERE operation_id='{OP}'") == "1"
     print("intent: concurrent authorizations=1 durable_commit_records=1 lookup_only_after_takeover=1 "
-          f"receipts=1 completed_members=2 late_members_pending=1 retained_bytes={len(body)} "
-          "legacy_intents_preserved=1")
+          f"receipts=1 completed_members=2 late_members_pending=1 retained_bytes={len(body)}")
 
 
 if __name__ == "__main__":

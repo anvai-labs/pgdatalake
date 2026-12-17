@@ -263,7 +263,7 @@ def run_native_lookup(db, role, operation, binding, generation, child, posts, lo
     function = trino_fixture.NATIVE_LOOKUP
     call = f"SET ROLE {role}; SELECT {function}('{operation}', {generation});"
     reads_before = len(lookups)
-    trino_fixture.install_native_lookup_role(db, role, upgrade=False)
+    trino_fixture.install_native_lookup_role(db, role)
     sql(db, call, error="42501")
     sql(db, f"GRANT EXECUTE ON FUNCTION {function}(uuid, bigint) TO {role};")
     sql(db, call, error="42501")
@@ -326,10 +326,9 @@ def check_visibility(db, role, owner, worker, approval, base, history, gateway, 
         '{authority}', '{table}', '{root}', 0, 0, {{anchor}})"""
     prior_binding, prior_lineage = (str(uuid4()) for _ in range(2))
     sql(db, f"""
-        CREATE EXTENSION lakehouse VERSION '1.18';
+        CREATE EXTENSION lakehouse;
         DROP EXTENSION lakehouse;
-        CREATE EXTENSION lakehouse VERSION '1.6';
-        ALTER EXTENSION lakehouse UPDATE TO '1.14';
+        CREATE EXTENSION lakehouse;
         CREATE SERVER cut_catalog FOREIGN DATA WRAPPER lakehouse_fdw OPTIONS
             (endpoint '{endpoint}', warehouse 'smoke',
              s3_endpoint 'http://127.0.0.1:9000');
@@ -339,8 +338,6 @@ def check_visibility(db, role, owner, worker, approval, base, history, gateway, 
         CREATE TABLE events(id bigint) USING lakehouse WITH (write_mode='staged');
         GRANT INSERT, SELECT ON events TO {role};
     """)
-    sql(db, enroll.format(anchor=parent), error="42883")
-    sql(db, "ALTER EXTENSION lakehouse UPDATE TO '1.15'")
     assert not sql(db, f"SELECT * FROM lakehouse.get_managed_read_scope('prior_events', '{prior_binding}')")
     sql(db, f"SELECT lakehouse.get_managed_read_visible_segments('prior_events', '{prior_binding}')",
         error="55000")
@@ -374,9 +371,6 @@ def check_visibility(db, role, owner, worker, approval, base, history, gateway, 
     for invalid in ("NULL::bigint[]", "'{}'::bigint[]", f"ARRAY[{parent},{parent}]",
                     f"ARRAY[[{parent}],[{parent}]]", f"array_fill({parent}::bigint, ARRAY[513])"):
         sql(db, f"SELECT lakehouse.get_managed_read_additions('events', '{binding}', {invalid})", error="22023")
-    sql(db, "ALTER EXTENSION lakehouse UPDATE TO '1.17'")
-    sql(db, f"SELECT * FROM {overlay_call(binding, [])}", error="42883")
-    sql(db, "ALTER EXTENSION lakehouse UPDATE TO '1.18'")
     for accessor in (overlay_call(binding, []),
                      f"lakehouse.get_managed_read_pending_head('events', '{binding}', 2, 1)"):
         sql(db, f"SET ROLE {role}; SELECT * FROM {accessor}", error="42501")

@@ -30,23 +30,14 @@ def wait_for_worker(db, active):
     raise AssertionError("native lookup worker did not reach its expected lock/exit state")
 
 
-def check(db, role, baseline, restart_fixture):
-    sql(db, "CREATE EXTENSION lakehouse VERSION '1.6';")
-    assert sql(db, "SELECT extversion FROM pg_extension WHERE extname = 'lakehouse'") == "1.6"
+def check(db, role, restart_fixture):
+    sql(db, "CREATE EXTENSION lakehouse;")
     assert sql(db, f"SELECT count(*) FROM pg_stat_activity WHERE backend_type = '{WORKER_TYPE}'") == "0"
-    sql(db, "ALTER EXTENSION lakehouse UPDATE TO '1.10';")
-    missing = f"SELECT {FUNCTION}('00000000-0000-0000-0000-000000000000', 1);"
-    sql(db, missing, error="42883")
-    if baseline:
-        sql(db, "ALTER EXTENSION lakehouse UPDATE TO '1.11';", error="22023")
-        print("expected red: 1.10 cannot install an explicit native lookup worker", flush=True)
-        return
 
     authority, table, incarnation, operation = (admission.identifier() for _ in range(4))
     launch = f"{FUNCTION}('{operation}', 1)"
     run = f"SET ROLE {role}; SELECT {launch};"
     sql(db, f"""
-        ALTER EXTENSION lakehouse UPDATE TO '1.11';
         CREATE ROLE {role} LOGIN;
         CREATE SERVER publication_catalog FOREIGN DATA WRAPPER lakehouse_fdw
             OPTIONS (endpoint '{admission.CATALOG}', warehouse 'fixture',
@@ -174,7 +165,6 @@ def check(db, role, baseline, restart_fixture):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--baseline", action="store_true")
     parser.add_argument("--restart-fixture", type=Path, help="PGDATA of the disposable server to restart immediately")
     args = parser.parse_args()
     if not __debug__:
@@ -183,7 +173,7 @@ def main():
     role = f"{name}_worker"
     sql("postgres", f"CREATE DATABASE {name};")
     try:
-        check(name, role, args.baseline, args.restart_fixture)
+        check(name, role, args.restart_fixture)
     finally:
         sql("postgres", f"DROP DATABASE {name} WITH (FORCE); DROP ROLE IF EXISTS {role};")
 

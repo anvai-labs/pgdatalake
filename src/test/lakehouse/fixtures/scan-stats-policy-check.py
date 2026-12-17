@@ -108,7 +108,7 @@ def check_controls(sql, scan, counts):
 def check(sql, endpoint, vector):
     extra = "".join(f", {field['name']} bigint" for field in vector['schema'][2:])
     sql(f"""
-        CREATE EXTENSION lakehouse {"VERSION '1.23'" if extra else ""};
+        CREATE EXTENSION lakehouse;
         CREATE SERVER enrolled FOREIGN DATA WRAPPER lakehouse_fdw OPTIONS (
             endpoint '{endpoint}', catalog_prefix 'site', warehouse 'smoke', s3_endpoint '{endpoint}',
             s3_region 'us-east-1', storage_root '{admission.root}',
@@ -129,13 +129,6 @@ def check(sql, endpoint, vector):
               "(SELECT count(*) FROM lakehouse.column_stats)")
     if extra:
         setup += "SET lakehouse.scan_stats_sample_rate=1; "
-        # Only 1.23 supports table-only samples. Upgrading before commit
-        # must discard a pending table-only batch.
-        table_count = "SELECT count(*) FROM lakehouse.table_stats;"
-        assert sql(setup + scan + table_count).splitlines() == ["92", "1"]
-        assert sql(setup + "BEGIN;" + scan + "ALTER EXTENSION lakehouse UPDATE; COMMIT;" +
-                   counts).splitlines() == ["92", "1|0"]
-        sql("TRUNCATE lakehouse.table_stats")
         # A 167-field set would exceed capacity on the sixth scan. Keep five
         # complete sets (835 fields), then start fresh in the same session.
         result = sql(setup + "BEGIN; " + scan * 6 + "COMMIT; " + counts + ";" + scan + counts)

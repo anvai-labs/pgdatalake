@@ -1,4 +1,4 @@
-"""Check the private PostgreSQL claim provider on clean install and upgrade."""
+"""Check the private PostgreSQL claim provider on a clean install."""
 
 import argparse
 import hashlib
@@ -13,17 +13,13 @@ from pathlib import Path
 from publication_fixture import AUTH, HDR, MEM, OP, OTHER, PSQL, SEG, TABLE, bound, claim, sql
 
 
-def run(db, upgrade, restart_dir=None):
+def run(db, restart_dir=None):
     sql(db, "CREATE TABLE events (id bigint); CREATE TABLE alias (id bigint);")
     legacy = (f"INSERT INTO {SEG} (relid, payload) "
               "VALUES ('events'::regclass, '[[10]]');")
     legacy += (f"INSERT INTO {SEG} (relid, payload, published, published_snapshot_id) "
                "VALUES ('events'::regclass, '[[5]]', true, 123);")
-    if upgrade:
-        sql(db, "CREATE EXTENSION lakehouse VERSION '1.3';" + legacy +
-            "ALTER EXTENSION lakehouse UPDATE;")
-    else:
-        sql(db, "CREATE EXTENSION lakehouse;" + legacy)
+    sql(db, "CREATE EXTENSION lakehouse;" + legacy)
     assert sql(db, f"SELECT count(*) FROM {SEG} WHERE seg_id=1 AND NOT published "
                "AND row_count IS NULL AND authority_id IS NULL AND payload_digest IS NULL") == "1"
     assert sql(db, f"SELECT published_snapshot_id FROM {SEG} WHERE seg_id=2 AND published "
@@ -99,7 +95,7 @@ def run(db, upgrade, restart_dir=None):
     assert sql(db, f"SELECT array_agg(seg_id ORDER BY seg_id) FROM {SEG} s WHERE NOT published "
                f"AND authority_id IS NOT NULL AND NOT EXISTS (SELECT FROM {MEM} m "
                "WHERE m.seg_id=s.seg_id)") == "{9,10}"
-    print(f"{'upgrade' if upgrade else 'fresh'}: claimed=2 pending=2 unrelated_claims=1 "
+    print("fresh: claimed=2 pending=2 unrelated_claims=1 "
           "conflicting_claims=0 digest=" + expected)
 
 
@@ -173,16 +169,15 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--live", action="store_true", help="also check the legacy publisher with Trino")
     parser.add_argument("--restart-fixture", metavar="PGDATA",
-                        help="crash and restart this disposable cluster after the upgrade claim commits")
+                        help="crash and restart this disposable cluster after the claim commits")
     args = parser.parse_args()
     admin = os.environ.get("PGDATABASE", "postgres")
-    for upgrade_case in (False, True):
-        name = "claim_smoke_" + uuid.uuid4().hex
-        sql(admin, f"CREATE DATABASE {name}")
-        try:
-            run(name, upgrade_case, args.restart_fixture if upgrade_case else None)
-            check_capacity(name)
-            if args.live and not upgrade_case:
-                live_legacy(name)
-        finally:
-            sql(admin, f"DROP DATABASE {name} WITH (FORCE)")
+    name = "claim_smoke_" + uuid.uuid4().hex
+    sql(admin, f"CREATE DATABASE {name}")
+    try:
+        run(name, args.restart_fixture)
+        check_capacity(name)
+        if args.live:
+            live_legacy(name)
+    finally:
+        sql(admin, f"DROP DATABASE {name} WITH (FORCE)")

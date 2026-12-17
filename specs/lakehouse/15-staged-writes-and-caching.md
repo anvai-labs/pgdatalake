@@ -460,14 +460,11 @@ at is this ledger's; another ledger's carrier is never ours, whatever ids
 it lists, and each ledger emits its own snapshots
 (`fixtures/legacy-publish-marker-check.py`, scenario D).
 
-A database whose extension is still below 1.32 (the binary newer than its
-installed SQL) has no identity: its publish runs the path this protocol
-replaced — no reconcile, no marker, no base check — and a server-log line
-names the fix (the log, not the client: a warning on every publish would
-fall on every application until the operator acts). Refusing to publish
-would turn a binary upgrade into an outage for every database that has not
-updated its extension yet; the protection arrives with
-`ALTER EXTENSION lakehouse UPDATE` (scenario I).
+Every install carries the identity, so every publish reconciles, stamps
+and checks its base. Until the pre-release versions collapsed to 0.1
+(2026-12-17) a database whose installed SQL lagged its binary (below 1.32)
+had none: its publish ran the path this protocol replaced, and a server-log
+line named the fix (Superseded, below).
 
 1. **Reconcile before emitting.** After selecting the set, the publisher loads
    the table once and collects every snapshot reachable from `main` whose
@@ -1176,6 +1173,12 @@ written and failing (RULES §8).
 
 
 ## Superseded
+
+2026-12-17 · §4.3.1 let a database at extension 1.31 or below (its binary
+newer than its installed SQL) publish without the operation marker: no
+reconcile, no base check, and a server-log line naming
+`ALTER EXTENSION lakehouse UPDATE`. Removed with the collapse of the
+pre-release versions to 0.1: no installable version lacks the identity.
 
 2026-12-17 · §3.2 said a promoted standby inherits the delta with "no
 operator procedure". The unpublished rows do come back with the WAL. A

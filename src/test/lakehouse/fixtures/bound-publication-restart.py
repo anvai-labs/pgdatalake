@@ -104,11 +104,9 @@ def retained_intent(db, operation, first, start):
 NATIVE_LOOKUP = "lakehouse.reconcile_managed_publication_lookup"
 
 
-def install_native_lookup_role(db, role, *, upgrade=True):
+def install_native_lookup_role(db, role):
     # A dedicated operator-owned credential mapping. The role has no server
     # USAGE or ownership. It is trusted internal code, never a tenant role.
-    if upgrade:
-        sql(db, "ALTER EXTENSION lakehouse UPDATE TO '1.12'")
     sql(db, f"""
         CREATE ROLE {role} LOGIN;
         GRANT USAGE ON SCHEMA lakehouse TO {role};
@@ -154,7 +152,7 @@ def run(db, namespace, data, worker, reply_loss, capture_adapter, admitted_trans
     role = f"{db}_writer"
     lookup_role = f"{db}_lookup"
     root = metadata["location"].rstrip("/")
-    sql(db, "CREATE EXTENSION lakehouse VERSION '1.6'; CREATE EXTENSION pg_walinspect;")
+    sql(db, "CREATE EXTENSION lakehouse; CREATE EXTENSION pg_walinspect;")
     assert Path(sql(db, "SHOW data_directory")).resolve() == data
     assert sql(db, "SHOW fsync") == "on"
     assert sql(db, "SHOW listen_addresses") == "", "fixture requires a socket-only cluster"
@@ -281,7 +279,6 @@ def run(db, namespace, data, worker, reply_loss, capture_adapter, admitted_trans
                 if admitted_transport:
                     prefix = route.split("/namespaces/", 1)[0].removeprefix("/catalog/v1").lstrip("/")
                     sql(db, f"""
-                        ALTER EXTENSION lakehouse UPDATE TO '1.10';
                         SELECT lakehouse.grant_publication_send('{binding}', '{prefix}', 'us-east-1');
                     """)
 

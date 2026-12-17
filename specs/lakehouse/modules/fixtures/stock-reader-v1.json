@@ -7,7 +7,7 @@
     "module_sha256": "2222222222222222222222222222222222222222222222222222222222222222",
     "platform": "linux-x86_64",
     "server_version_num": 190000,
-    "extension_version": "1.5-fdw",
+    "extension_version": "0.1-fdw",
     "passed": ["published_serial_scan", "snapshot_id_option", "v2_position_delete", "prepared_ref_refresh", "schema_restore", "foreign_dml_rejected"],
     "parent": {"snapshot_id": "9007199254740993", "rows": [10, 20, 20, 30]},
     "child": {"snapshot_id": "17", "rows": [10, 20, 30]}
@@ -29,7 +29,7 @@
     {"id":"cpu-family", "request_patch":{"platform":"linux-aarch64"}, "expect":"build_mismatch"},
     {"id":"unsupported-cpu-on-both-sides", "request_patch":{"platform":"linux-aarch64"}, "receipt_patch":{"platform":"linux-aarch64"}, "expect":"build_mismatch"},
     {"id":"wrong-postgres-major", "receipt_patch":{"server_version_num":200000}, "expect":"build_mismatch"},
-    {"id":"managed-extension", "receipt_patch":{"extension_version":"1.6"}, "expect":"build_mismatch"},
+    {"id":"managed-extension", "receipt_patch":{"extension_version":"0.1"}, "expect":"build_mismatch"},
     {"id":"other-storage-profile", "request_patch":{"profile":"real-aws-s3"}, "expect":"profile_mismatch"},
     {"id":"managed-request", "request_patch":{"required":["managed_append"]}, "expect":"capability_missing"},
     {"id":"view-mapping-check-absent","request_patch":{"required":["view_mapping_roles"]},"expect":"capability_missing"},

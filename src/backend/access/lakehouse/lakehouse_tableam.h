@@ -187,8 +187,8 @@ extern int64 lakehouse_inventory_staged_base(Relation rel);
 /*
  * The relation's published-base pointer (managed_tables.base_snapshot_id,
  * extension 1.38): the snapshot a staged read pins; 0 when NULL. *present
- * is false when the installed SQL has no such column or the relation has
- * no attach row: the ledger's own record decides then.
+ * is false when the relation has no attach row: the ledger's own record
+ * decides then.
  */
 extern int64 lakehouse_managed_base_pointer(Oid relid, bool *present);
 
@@ -205,7 +205,7 @@ extern void open_write_session(LakehouseWriteEntry *entry, TupleDesc tupdesc);
 extern void lakehouse_configure_writer(LakehouseWriteEntry *entry, bool publishing);
 extern void open_publish_session(LakehouseWriteEntry *entry, TupleDesc tupdesc);
 extern void register_publisher_worker(void);
-extern Oid	capture_table_owner(const char *name, bool missing_ok);
+extern Oid	capture_table_owner(const char *name);
 extern void install_lakehouse_managed_scan(void);
 extern Oid	lakehouse_am_oid_if_exists(void);
 extern bool lakehouse_rel_is_managed(Oid relid);

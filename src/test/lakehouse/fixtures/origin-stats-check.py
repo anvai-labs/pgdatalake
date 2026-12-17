@@ -41,9 +41,7 @@ def main():
                         f"ENCODING 'UTF8' LOCALE 'C'")
         try:
             sql(name, f"""
-                -- Pinned 1.6 baseline: the walk below UPDATEs upward from it
-                CREATE EXTENSION lakehouse VERSION '1.6';
-                ALTER EXTENSION lakehouse UPDATE TO '1.26';
+                CREATE EXTENSION lakehouse;
                 CREATE FOREIGN DATA WRAPPER lh HANDLER lakehouse.lakehouse_fdw_handler;
                 CREATE SERVER s FOREIGN DATA WRAPPER lh OPTIONS
                     (endpoint '{CATALOG}', warehouse 'smoke', s3_endpoint '{S3}');
@@ -135,7 +133,6 @@ def main():
             # The profile's head_ns phase needs a HEAD: the manifest-length
             # open is set off for it, as above.
             profiled = sql(name, """
-                ALTER EXTENSION lakehouse UPDATE TO '1.27';
                 SET lakehouse.cache_enabled = off;
                 SET lakehouse.skip_file_head = off;
                 SELECT lakehouse.read_profile(true);

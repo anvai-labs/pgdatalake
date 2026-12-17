@@ -37,10 +37,8 @@ table after each recovery:
                           segment emitted. G. 260 segments -> two marked
                           batches. H. a publish failing with its marker armed
                           (caught in a subtransaction) leaves no marker behind
-                          for the transaction's own commit. I. a database at
-                          extension 1.31 publishes the pre-protocol way under
-                          the server log naming the fix; the update to 1.32
-                          brings the marker. J. a table carrying a snapshot
+                          for the transaction's own commit.
+                          J. a table carrying a snapshot
                           stamped by the bound transport -> the legacy
                           publish is refused (0A000) before emitting. K. a
                           ledger rewound under its identity (archive restore,
@@ -639,53 +637,6 @@ COMMIT;""")
         results.append("H: a publish failing with its marker armed (caught in a subtransaction) -> the transaction's own commit carries no marker, the segment still publishes")
     finally:
         drop_local(ns)
-        drop_remote_table(prefix, ns)
-
-    # ------------------------------------------------------------ I
-    # a database whose extension is still below 1.32 (the binary newer than
-    # its installed SQL) has no ledger identity: its publish runs the path
-    # this protocol replaced, and a server-log line names the fix (asserted
-    # when SERVER_LOG points at the live log); the protection arrives with
-    # the extension update
-    ns = "lpmi_" + uuid.uuid4().hex[:10]
-    table = f"{ns}.events"
-    create_remote_table(prefix, ns)
-    db_i = f"{ns}_i"
-    psql(f"CREATE DATABASE {db_i};")
-    try:
-        psql("CREATE EXTENSION lakehouse VERSION '1.31';", db=db_i)
-        setup(ns, CATALOG[1], table, db=db_i)
-        stage(ns, [(1, "one")], db=db_i)
-        seg1 = ledger(ns, db_i)[0].split(":")[0]
-        log = os.getenv("SERVER_LOG")          # the live server log, when provided
-        log_before = os.path.getsize(log) if log else None
-        r = psql(f"SELECT lakehouse.publish_table('{ns}_t'::regclass);", db=db_i)
-        published, snap_i1, outcome = r.stdout.strip()[1:-1].split(",")
-        assert (published, outcome) == ("1", "published"), (published, snap_i1, outcome)
-        assert "without the operation marker" not in r.stderr, r.stderr     # the client is not warned
-        if log_before is not None:
-            with open(log) as f:                 # the server log names the fix
-                f.seek(log_before)
-                tail = f.read()
-            assert "publishing without the operation marker" in tail and "version 1.31" in tail, tail[-800:]
-        snaps = {s["snapshot-id"]: s for s in remote_table(prefix, ns, "events")["metadata"]["snapshots"]}
-        assert list(snaps) == [int(snap_i1)], sorted(snaps)
-        assert "pgdatalake.ledger-id" not in snaps[int(snap_i1)]["summary"], snaps[int(snap_i1)]["summary"]
-        psql("ALTER EXTENSION lakehouse UPDATE;", db=db_i)
-        stage(ns, [(2, "two")], db=db_i)
-        seg2 = ledger(ns, db_i)[1].split(":")[0]
-        published, snap_i2, outcome = publish_table_receipt(f"{ns}_t", db=db_i)
-        assert (published, outcome) == ("1", "published"), (published, snap_i2, outcome)
-        snaps = {s["snapshot-id"]: s for s in remote_table(prefix, ns, "events")["metadata"]["snapshots"]}
-        carrier = snaps[int(snap_i2)]["summary"]
-        assert carrier["pgdatalake.ledger-id"] == psql("SELECT lakehouse.ledger_identity()::text;", db=db_i).stdout.strip(), carrier
-        assert carrier["pgdatalake.segment-ids"] == seg2, carrier
-        assert ledger(ns, db_i) == [f"{seg1}:true:{snap_i1}", f"{seg2}:true:{snap_i2}"], ledger(ns, db_i)
-        rows = psql(f"SELECT string_agg(id::text, ',' ORDER BY id) FROM {ns}_t;", db=db_i).stdout.strip()
-        assert rows == "1,2", rows
-        results.append("I: extension below 1.32 -> the pre-protocol publish, the server log naming the fix; after ALTER EXTENSION UPDATE the carrier carries the ledger identity")
-    finally:
-        psql(f"DROP DATABASE IF EXISTS {db_i};", check=False)
         drop_remote_table(prefix, ns)
 
     # ------------------------------------------------------------ J

@@ -445,8 +445,8 @@ def exercise(db, directory):
         assert f"Workers Launched: {expected_workers}" in analyze4, analyze4
         assert sql(db, PARALLEL4 + scan) == serial
 
-        # S0-2: DSM worker-true server_origin_stats() on the fork (stock
-        # 1.1-fdw does not ship the diagnostic SQL surface).  Reset in session
+        # S0-2: DSM worker-true server_origin_stats() on the fork (the stock
+        # package does not ship the diagnostic SQL surface).  Reset in session
         # A, run a worker-only parallel scan (leader opted out) in session B,
         # and read from a brand-new session C: server_origin_stats() must match
         # the exact wire GET counts across leader + workers, while session C's

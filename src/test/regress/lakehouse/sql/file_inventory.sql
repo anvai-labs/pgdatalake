@@ -1,7 +1,6 @@
 -- Owner inventory is an explicit grant. The staged base is empty even
 -- when the attached catalog cannot be reached and a local overlay exists.
-CREATE EXTENSION lakehouse VERSION '1.43';
-ALTER EXTENSION lakehouse UPDATE;
+CREATE EXTENSION lakehouse;
 CREATE ROLE inventory_owner;
 CREATE ROLE inventory_reader;
 GRANT USAGE ON SCHEMA lakehouse TO inventory_owner, inventory_reader;

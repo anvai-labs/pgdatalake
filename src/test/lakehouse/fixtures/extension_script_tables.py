@@ -1,0 +1,226 @@
+"""Every CREATE TABLE in the lakehouse extension's scripts names USING heap.
+
+extension-script-hygiene-check.sh runs this over the installed scripts. A
+script runs under the session's default_table_access_method; a database
+that sets it to lakehouse would otherwise make an extension table a MANAGED
+table. Upgrade scripts are also executed under that setting by the shell
+check; this static pass covers the install script too.
+
+The reader keeps statement text only. It drops line comments, nested block
+comments, standard and E'' strings (with doubled quotes and backslash
+escapes), dollar-quoted bodies (tags may contain digits) and psql
+meta-commands (from a backslash outside a literal to the end of its line,
+as psql reads them), leaving a placeholder for each so that neighbouring
+tokens never join. A double-quoted identifier is kept as a placeholder
+identifier. An unterminated string, identifier, comment or dollar body is
+an error, never a silent pass.
+
+Not covered: a CREATE TABLE inside CREATE SCHEMA ... or inside a DO body,
+and SELECT ... INTO. The scripts use none of them.
+
+Usage: extension_script_tables.py --self-test
+       extension_script_tables.py SCRIPT...
+"""
+
+import re
+import sys
+
+TAG = re.compile(r"\$(?:[A-Za-z_][A-Za-z0-9_]*)?\$")
+CREATE_TABLE = re.compile(
+    r"\s*CREATE\s+(?:(?:GLOBAL|LOCAL)\s+)?(?:(?:UNLOGGED|TEMPORARY|TEMP)\s+)?"
+    r"TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?([^\s(]+)", re.I)
+USING_HEAP = re.compile(r"\bUSING\s+heap\b", re.I)
+
+
+class Unterminated(ValueError):
+    pass
+
+
+def _word_char(c):
+    return c.isalnum() or c == "_"
+
+
+def statement_text(s):
+    """The script with every comment, literal and quoted name replaced."""
+    out = []
+    i, n = 0, len(s)
+    while i < n:
+        c = s[i]
+        two = s[i:i + 2]
+        if two == "--":
+            j = s.find("\n", i)
+            i = n if j < 0 else j
+            out.append(" ")
+        elif two == "/*":
+            depth, i = 1, i + 2
+            while depth:
+                if i >= n:
+                    raise Unterminated("block comment")
+                if s.startswith("/*", i):
+                    depth, i = depth + 1, i + 2
+                elif s.startswith("*/", i):
+                    depth, i = depth - 1, i + 2
+                else:
+                    i += 1
+            out.append(" ")
+        elif c in "eE" and s[i + 1:i + 2] == "'" and not (i and _word_char(s[i - 1])):
+            i += 2
+            while True:
+                if i >= n:
+                    raise Unterminated("E'' string")
+                if s[i] == "\\":
+                    i += 2
+                elif s.startswith("''", i):
+                    i += 2
+                elif s[i] == "'":
+                    i += 1
+                    break
+                else:
+                    i += 1
+            out.append(" '' ")
+        elif c == "'":
+            i += 1
+            while True:
+                if i >= n:
+                    raise Unterminated("string")
+                if s.startswith("''", i):
+                    i += 2
+                elif s[i] == "'":
+                    i += 1
+                    break
+                else:
+                    i += 1
+            out.append(" '' ")
+        elif c == '"':
+            i += 1
+            while True:
+                if i >= n:
+                    raise Unterminated("quoted identifier")
+                if s.startswith('""', i):
+                    i += 2
+                elif s[i] == '"':
+                    i += 1
+                    break
+                else:
+                    i += 1
+            out.append(' "q" ')
+        elif c == "$" and not (i and _word_char(s[i - 1])) and TAG.match(s, i):
+            tag = TAG.match(s, i).group(0)
+            j = s.find(tag, i + len(tag))
+            if j < 0:
+                raise Unterminated("dollar-quoted body " + tag)
+            i = j + len(tag)
+            out.append(" $$ ")
+        elif c == "\\":
+            j = s.find("\n", i)
+            i = n if j < 0 else j
+            out.append(" ")
+        else:
+            out.append(c)
+            i += 1
+    return "".join(out)
+
+
+def tables_without_heap(s):
+    """(CREATE TABLE statements, names of those that do not name USING heap)."""
+    total, missing = 0, []
+    for stmt in statement_text(s).split(";"):
+        m = CREATE_TABLE.match(stmt)
+        if m:
+            total += 1
+            if not USING_HEAP.search(stmt):
+                missing.append(m.group(1))
+    return total, missing
+
+
+# (script, CREATE TABLE statements, statements that do not name USING heap)
+CASES = [
+    ("CREATE TABLE t (x int) USING heap;", 1, 0),
+    ("CREATE TABLE t (x int);", 1, 1),
+    ("create unlogged table if not exists s.t (x int)\n  using HEAP;", 1, 0),
+    ("CREATE TABLE t (x int); -- USING heap\n", 1, 1),
+    ("CREATE TABLE t (x int) /* USING heap */;", 1, 1),
+    ("CREATE TABLE t (x text DEFAULT 'USING heap');", 1, 1),
+    ("COMMENT ON TABLE a IS 'x; y'; CREATE TABLE t (x int);", 1, 1),
+    ("COMMENT ON TABLE a IS 'it''s'; CREATE TABLE t (x int);", 1, 1),
+    ("COMMENT ON TABLE a IS ''''; CREATE TABLE t (x int);", 1, 1),
+    ("COMMENT ON TABLE a IS E'it\\'s'; CREATE TABLE t (x int);", 1, 1),
+    ("COMMENT ON TABLE a IS E'a\\\\'; CREATE TABLE t (x int) USING heap;", 1, 0),
+    ("CREATE TABLE \"lakehouse\".\"t\" (x int);", 1, 1),
+    ("CREATE TABLE \"we\"\"ird\" (x int) USING heap;", 1, 0),
+    ("CREATE TABLE \"\"\"t\" (x int); CREATE TABLE u (y int) USING heap;", 2, 1),
+    ("GRANT SELECT ON a TO \"r\"; CREATE TABLE t (x int);", 1, 1),
+    ("CREATE TABLE t (\"USING heap\" int);", 1, 1),
+    ("/* a /* b */ don't */ CREATE TABLE t (x int);", 1, 1),
+    ("CREATE FUNCTION f() RETURNS void AS $$ CREATE TABLE x (y int); $$ LANGUAGE sql;"
+     " CREATE TABLE t (x int) USING heap;", 1, 0),
+    ("CREATE FUNCTION f() RETURNS void AS $fn$ BEGIN PERFORM 1; $$; END $fn$ LANGUAGE plpgsql;"
+     " CREATE TABLE t (x int);", 1, 1),
+    ("CREATE FUNCTION f() RETURNS void AS $f1$ CREATE TABLE x (y int); $f1$ LANGUAGE sql;"
+     " CREATE TABLE t (x int);", 1, 1),
+    ("CREATE FUNCTION f() RETURNS void AS $f1$ SELECT 1; CREATE TABLE x (y int); $f1$"
+     " LANGUAGE sql; CREATE TABLE t (x int) USING heap;", 1, 0),
+    ("SELECT $1 + 1; CREATE TABLE t (x int);", 1, 1),
+    ("\\echo don't load this\nCREATE TABLE t (x int);", 1, 1),
+    ("CREATE TABLE t (x int) USING heap AS SELECT 1;", 1, 0),
+    ("CREATE TABLE t AS SELECT 1;", 1, 1),
+    ("CREATE TABLE p (x int) PARTITION BY RANGE (x);", 1, 1),
+    ("CREATE TEMP TABLE t (x int);", 1, 1),
+]
+UNTERMINATED = [
+    "COMMENT ON TABLE a IS 'open; CREATE TABLE t (x int);",
+    "COMMENT ON TABLE a IS E'open\\'; CREATE TABLE t (x int);",
+    "CREATE TABLE \"open (x int);",
+    "/* open /* nested */ CREATE TABLE t (x int);",
+    "CREATE FUNCTION f() AS $fn$ body; CREATE TABLE t (x int);",
+]
+
+
+def self_test():
+    failures = []
+    for script, total, missing in CASES:
+        try:
+            got = tables_without_heap(script)
+        except Unterminated as e:
+            failures.append("%r: read as unterminated %s" % (script, e))
+            continue
+        if (got[0], len(got[1])) != (total, missing):
+            failures.append("%r: got %d statements, %d without heap; want %d, %d"
+                            % (script, got[0], len(got[1]), total, missing))
+    for script in UNTERMINATED:
+        try:
+            tables_without_heap(script)
+            failures.append("%r: an unterminated construct was accepted" % script)
+        except Unterminated:
+            pass
+    for line in failures:
+        print("self-test:", line)
+    print("extension_script_tables self-test: %d cases, %d failures"
+          % (len(CASES) + len(UNTERMINATED), len(failures)))
+    return not failures
+
+
+def main(argv):
+    if argv == ["--self-test"]:
+        return 0 if self_test() else 1
+    if not argv:
+        print(__doc__)
+        return 2
+    bad = 0
+    for path in argv:
+        try:
+            total, missing = tables_without_heap(open(path, encoding="utf-8").read())
+        except Unterminated as e:
+            print("%s: unterminated %s" % (path, e))
+            bad += 1
+            continue
+        for name in missing:
+            print("%s: CREATE TABLE %s does not name USING heap" % (path, name))
+        bad += len(missing)
+        print("%s: %d CREATE TABLE statements, %d name USING heap"
+              % (path.rsplit("/", 1)[-1], total, total - len(missing)))
+    return 1 if bad else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

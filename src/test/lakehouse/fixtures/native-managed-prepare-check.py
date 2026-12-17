@@ -31,7 +31,6 @@ def approved_target(namespace, endpoint, prefix, authority, table, root, binding
 
 def install(db, role):
     sql(db, f"""
-        ALTER EXTENSION lakehouse UPDATE TO '1.14';
         CREATE ROLE {role} LOGIN;
         CREATE ROLE {role}_other LOGIN;
         GRANT USAGE ON SCHEMA lakehouse TO {role}, {role}_other;
@@ -155,9 +154,7 @@ def exercise(db, role):
 
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--baseline", action="store_true")
-    args = parser.parse_args()
+    argparse.ArgumentParser(description=__doc__).parse_args()
     if not __debug__:
         raise RuntimeError("fixture requires assertions")
     admin = os.getenv("PGDATABASE", "postgres")
@@ -165,11 +162,7 @@ def main():
     role = f"{db}_worker"
     sql(admin, f"CREATE DATABASE {db}")
     try:
-        sql(db, "CREATE EXTENSION lakehouse VERSION '1.6'; ALTER EXTENSION lakehouse UPDATE TO '1.13';")
-        sql(db, f"SELECT {PREPARE}(NULL::uuid, 1)", error="42883")
-        print("expected red: extension 1.13 has no native prepare entry point", flush=True)
-        if args.baseline:
-            return
+        sql(db, "CREATE EXTENSION lakehouse;")
         restart.trino(f"CREATE SCHEMA iceberg.{db}")
         try:
             exercise(db, role)

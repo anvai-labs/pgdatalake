@@ -1,7 +1,6 @@
--- Refuse locally before reaching the closed catalog endpoint. Exercise the
--- upgrade path and direct calls (a PL/pgSQL wrapper would itself be refused).
-CREATE EXTENSION lakehouse VERSION '1.44';
-ALTER EXTENSION lakehouse UPDATE;
+-- Refuse locally before reaching the closed catalog endpoint. Exercise
+-- direct calls (a PL/pgSQL wrapper would itself be refused).
+CREATE EXTENSION lakehouse;
 CREATE SERVER repair_srv FOREIGN DATA WRAPPER lakehouse_fdw
     OPTIONS (endpoint 'http://127.0.0.1:9', warehouse 'repair');
 CREATE USER MAPPING FOR CURRENT_USER SERVER repair_srv;

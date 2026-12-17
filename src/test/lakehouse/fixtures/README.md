@@ -54,6 +54,8 @@ The publisher/recovery worker binary must be built first:
 | `pinned-reader-io-check.py` | Pinned reader request counts and bounded reads |
 | `stock-fdw-check.py` | Stock FDW package read path |
 | `publication_fixture.py` | Shared helpers: `sql()`, gateway/`HDR`/`SEG` constants |
+| `extension-script-hygiene-check.sh` | Every table the extension's scripts create is heap whatever the session's default access method: installs at the base version 0.1, runs every later upgrade script under `default_table_access_method = lakehouse`, and reads every script statically |
+| `extension_script_tables.py` | The hygiene check's statement reader (each `CREATE TABLE` names `USING heap`); `--self-test` pins its handling of comments, literals, quoted names and dollar bodies |
 
 ## Gotchas (each cost real debugging time)
 

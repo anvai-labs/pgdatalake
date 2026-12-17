@@ -157,7 +157,7 @@ def main():
     try:
         sql(db, "CREATE EXTENSION lakehouse")
         extension_version = sql(db, "SELECT extversion FROM pg_extension WHERE extname='lakehouse'")
-        assert extension_version == "1.5-fdw"
+        assert extension_version == "0.1-fdw"
         check_decode_batch_rows(db)
         assert sql(db, "SELECT count(*) FROM pg_am WHERE amname='lakehouse'") == "0"
         assert sql(db, "SELECT to_regclass('lakehouse.lakehouse_delta_segments') IS NULL") == "t"

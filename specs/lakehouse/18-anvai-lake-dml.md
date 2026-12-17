@@ -11,6 +11,12 @@ Start with external reads and staged append. Qualify direct copy-on-write (COW) 
 
 ## Superseded
 
+2026-12-17 · The local DELETE section said the `lakehouse.managed_v3_tombstone`
+setting existed whatever the extension's version while a database below
+1.34 had no ledger and refused a matched DELETE with `0A000`. The
+pre-release versions collapsed to 0.1, so every install carries the ledger
+and that refusal has no installable version left.
+
 2026-12-04. Section 3c described direct external writes as "per-statement
 Iceberg COW/DV commits" in a future band. [Module 05b](modules/05b-fdw-direct-writes.md)
 now specifies the first band differently: opt-in append only, one catalog
@@ -89,9 +95,10 @@ A file path and row ordinal identify an immutable physical row only for a specif
 Extension 1.34 adds a WAL-logged ledger for one pending DELETE per
 managed relation. A superuser can enable capture with
 `lakehouse.managed_v3_tombstone` in a disposable session. It defaults
-to off. The setting exists whatever the extension's version; in a
-database whose extension is still below 1.34 the ledger does not, and a
-matched DELETE is refused with `0A000` naming that version. The writer
+to off. Every install carries the ledger (the pre-release versions
+collapsed to 0.1 on 2026-12-17). Before that, a database below 1.34 had the
+setting and not the ledger, and a matched DELETE was refused with `0A000`
+naming that version. The writer
 needs an admitted read mapping and ordinary PostgreSQL DELETE
 privileges. The supported target is one already-published row at the
 enrolled v3 main anchor with a single unpartitioned spec. Managed SELECT
