@@ -208,11 +208,11 @@ class Attempts(unittest.TestCase):
         with patch.object(pair, "set_arm", switch), patch.object(pair, "record_plan", record_plan), \
              patch.object(q.pinned, "cache_snapshot", side_effect=[(0, 0, 0), (1, 31, 200775 + 2**42)] * 12), \
              patch.object(q.pinned, "attempt", side_effect=lambda *a: {"status": "PASS", "elapsed_seconds": 1}):
-            q.pinned.collect_paired_samples(cur, "", {}, 5, True, record, pair)
-        self.assertEqual(order, ["few", "many", "many", "few"] * 3)
+            q.pinned.collect_paired_samples(cur, "", {}, 3, True, record, pair)
+        self.assertEqual(order, ["few", "many", "many", "few"] * 2)
         self.assertEqual(record["status"], "PASS")
         for arm in record["arms"].values():
-            self.assertEqual(len(arm["samples"]), 5)
+            self.assertEqual(len(arm["samples"]), 3)
             self.assertEqual(arm["warmup"]["origin"]["range_bytes"], 2**42)
             self.assertNotIn("extra", arm["warmup"]["origin"])
 

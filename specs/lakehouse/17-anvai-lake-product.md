@@ -37,7 +37,7 @@ Blue boxes identify code or provider behavior. Green boxes identify a live fixtu
 
 **Integration order.** #63 and #65 exercise ordinary bound capture and the one-send recovery driver with a late segment. Connect that contract to the native worker and deployment credential resolution. #64 tests old, intermediate and new PostgreSQL snapshots with an injected certificate. The TableAM base-plus-overlay scan is **enabled** (2026-11-23, #93: admitted bound scans serve the compatible-pin cut with held-snapshot overlay evidence; unadmitted and unsupported shapes keep the 0A000 baseline) — the publication-certificate work continues for the staged INSERT receipt lane, not for the scan. [Recovery contract](modules/04b-scoped-send-admission.md) · [Visibility contract](modules/03-managed-visibility.md)
 
-Stock scoped-role checks and the shared-source guard run independently of managed recovery. The FDW COUNT successor is an optimization with an ordinary-scan oracle. It does not gate either managed recovery or stock serial reads. Performance qualification needs fixed pins, result digests, sample counts and p95/p99 before a latency claim. [Module owners and dependencies](modules/README.md) · [Measurement protocol](10-testing.md)
+Stock scoped-role checks and the shared-source guard run independently of managed recovery. The FDW COUNT successor is an optimization with an ordinary-scan oracle. It does not gate either managed recovery or stock serial reads. Performance qualification needs fixed pins, result digests and sample counts before a latency claim, and p95/p99 only for operational distributions ([RULES §10](RULES.md#10-cloud-and-runtime-evidence)). [Module owners and dependencies](modules/README.md) · [Measurement protocol](10-testing.md)
 
 Edit the [package diagram](diagrams/core-surfaces.mmd) or [publication diagram](diagrams/managed-publication.mmd) alongside its evidence when a gate changes. From `specs/lakehouse/diagrams`, run the following with Mermaid CLI 11.6.0 for each changed basename.
 
@@ -116,3 +116,7 @@ Expose pending bytes and segment counts, oldest committed segment age, due-to-st
 | **Catalog pilots** | Per profile, prove external-engine append → PostgreSQL read and PostgreSQL append → external-engine read. Test auth expiry/rotation, append conflict, and explicit refresh. Run the same pinned workload and report catalog time separately from consumer refresh. |
 
 Store a receipt after each slice and milestone with candidate SHA, PostgreSQL version, catalog and engine versions, fixtures, configuration, observed consistency, and raw metrics. Run the [milestone TDD and smoke protocol](10-testing.md#milestone-tdd-and-smoke-receipts). Start with a qualified read pilot and publication correctness. Brand and marketplace copy should describe capabilities backed by those receipts.
+
+## Superseded
+
+2026-12-17 · A latency claim required p95/p99. RULES §10 caps timing runs at three samples per arm, which support no percentile; p95/p99 now apply to operational distributions only.

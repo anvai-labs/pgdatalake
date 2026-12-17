@@ -195,7 +195,9 @@ comparison on skewed Parquet and the remaining evidence gaps.
 2. Measure request and response bytes separately, including enrollment,
    repeated proofs and retries. Report storage requests and bytes, retained
    and peak memory, scratch peak and bytes read/written, CPU, queue and
-   service time, end-to-end p50/p95/p99 with sample counts, recovery time,
+   service time, end-to-end p50/p95/p99 of operational distributions with
+   sample counts (per-arm timing samples report median and range,
+   [RULES §10](../RULES.md#10-cloud-and-runtime-evidence)), recovery time,
    duplicate work and full cost. Count builds, waits, file hits, template
    hits, refusals and successful deliveries separately. Report unmeasured
    counters explicitly.
@@ -267,6 +269,8 @@ and winner recovery
 remain host decisions outside this experiment.
 
 ## Superseded
+
+2026-12-17 · Step 2 asked for end-to-end p50/p95/p99 without qualification. RULES §10 limits percentiles to operational distributions; per-arm timing samples report median and range.
 
 **2026-12-17 · Split tickets stay inside the consuming engine.** The 01g
 row said the consuming engine issues its own split tickets and that no

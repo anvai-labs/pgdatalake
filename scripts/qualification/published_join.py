@@ -7,7 +7,7 @@ from dataclasses import dataclass, replace
 from hashlib import sha256
 from itertools import product
 import json
-from math import ceil
+from statistics import median
 from pathlib import Path
 import random
 import sqlite3
@@ -256,9 +256,10 @@ def replay(cases, strategy, mode, *, shared=False, scratch_mib=0, observe=None, 
     return results
 
 
-def percentiles(samples):
-    ordered = sorted(samples)
-    return [round(ordered[ceil(len(samples) * p / 100) - 1] / 1e6, 3) for p in (50, 95, 99)]
+def median_range_ms(samples):
+    """Median, minimum and maximum in ms: at most three rounds support no
+    tail percentile (RULES §10)."""
+    return [round(value / 1e6, 3) for value in (median(samples), min(samples), max(samples))]
 
 
 def describe(cases):
@@ -318,7 +319,7 @@ def report(receipt):
             attempted = sum(counts.values())
             print(*key, counts.pop(None, 0), attempted, dict(counts))
         return
-    print("shape strategy mode complete attempted cycle_p50/p95/p99_ms cpu_p50_ms warm_p50_ms")
+    print("shape strategy mode complete attempted cycle_median/min/max_ms cpu_median_ms warm_median_ms")
     for shape, strategy, mode in product(receipt["inventory"], STRATEGIES, MODES):
         rows = [s["results"] for s in receipt["samples"] if
                 (s["shape"], s["strategy"], s["mode"]) == (shape, strategy, mode)]
@@ -327,21 +328,21 @@ def report(receipt):
         if not complete:
             print("out of memory")
             continue
-        print(percentiles([sum(x["wall_ns"] for x in r) for r in complete]),
-              percentiles([sum(x["cpu_ns"] for x in r) for r in complete])[0],
-              percentiles([r[1]["wall_ns"] for r in complete])[0])
+        print(median_range_ms([sum(x["wall_ns"] for x in r) for r in complete]),
+              median_range_ms([sum(x["cpu_ns"] for x in r) for r in complete])[0],
+              median_range_ms([r[1]["wall_ns"] for r in complete])[0])
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("output", type=Path)
     parser.add_argument("--scale", type=int, default=2048)
-    parser.add_argument("--rounds", type=int, default=15)
+    parser.add_argument("--rounds", type=int, default=3)  # RULES §10: at most three
     parser.add_argument("--pressure", action="store_true",
                         help="compare fixed and shared budgets for initially unique keys")
     args = parser.parse_args()
-    if not 1 <= args.scale <= 8192 or args.rounds < 1:
-        parser.error("use scale 1..8192 and positive rounds")
+    if not 1 <= args.scale <= 8192 or not 1 <= args.rounds <= 3:
+        parser.error("use scale 1..8192 and 1..3 rounds (RULES §10)")
     with TemporaryDirectory() as tmp:
         receipt = measure(Path(tmp), args.scale, args.rounds, pressure=args.pressure)
     with args.output.open("x") as output:

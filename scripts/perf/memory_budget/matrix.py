@@ -31,7 +31,10 @@ def summarize(waves, slo_us):
     n = len(samples)
     return {
         "queries": n, "within_slo": sum(x <= slo_us for x in samples),
-        **{f"p{p}_us": samples[math.ceil(n * p / 100) - 1] for p in (50, 95, 99)},
+        "p50_us": samples[math.ceil(n * 50 / 100) - 1],
+        # RULES §10: tail percentiles of these load observations only from
+        # 100 or more; fewer leave them unreported.
+        **{f"p{p}_us": samples[math.ceil(n * p / 100) - 1] if n >= 100 else None for p in (95, 99)},
         "queries_per_second": round(n * 1e6 / total("elapsed_us"), 3),
         "cpu_us_per_query": total("cpu_usec") / n,
         "object_bytes_per_query": total("object_bytes") / n,

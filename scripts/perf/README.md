@@ -110,7 +110,7 @@ python3 scripts/perf/lakehouse_perf.py --suite tpcds \
     --fixture-schema pinned_bench --oracle oracle.json --receipt receipt.json \
     --source-sha "$PGDATALAKE_BUILD_SHA" --package-sha256 "$PGDATALAKE_PACKAGE_SHA256" \
     --configuration "$PGDATALAKE_BENCHMARK_CONFIG" \
-    --profile-id "$PGDATALAKE_PROFILE_ID" --samples 5
+    --profile-id "$PGDATALAKE_PROFILE_ID" --samples 3
 ```
 
 The driver checks each attachment and the byte hash of each query before
@@ -118,8 +118,10 @@ starting any scans. A custom `--queries` directory is recorded as exploratory.
 Choose a fresh receipt output path for each invocation. Each timed attempt includes SQL execution and client
 row materialization. Digest calculation is outside the timer. A mismatch,
 timeout or other failed attempt stays in the receipt and prevents a passing
-timing summary for that canary. The runner reports median after five matched
-samples and nearest-rank p95/p99 after 100 matched samples. With `--no-warmup`
+timing summary for that canary. The runner records at most three timed
+samples per query or arm (RULES §10) and reports their median and min–max
+range once three match; nearest-rank p95/p99 would need 100 matched samples,
+which these runs never reach. With `--no-warmup`
 skip the warmup. The top-level `warmup` describes the request. Each query or arm records an actual warmup separately from timed samples when it runs.
 
 Remote block-cache entries are keyed by open storage handle (spec 15
@@ -157,7 +159,7 @@ python3 scripts/perf/lakehouse_perf.py --suite tpcds \
     --oracle q35-oracle.json --receipt q35-pair.json \
     --source-sha "$PGDATALAKE_BUILD_SHA" --package-sha256 "$PGDATALAKE_PACKAGE_SHA256" \
     --configuration "$PGDATALAKE_BENCHMARK_CONFIG" \
-    --profile-id "$PGDATALAKE_PROFILE_ID" --samples 5
+    --profile-id "$PGDATALAKE_PROFILE_ID" --samples 3
 ```
 
 The runner checks that the off arm retains its correlated SubPlan and the
@@ -199,7 +201,7 @@ python3 scripts/perf/lakehouse_perf.py --suite tpcds \
     --oracle q35-oracle.json --receipt q35-reuse-pair.json \
     --source-sha "$PGDATALAKE_BUILD_SHA" --package-sha256 "$PGDATALAKE_PACKAGE_SHA256" \
     --configuration "$PGDATALAKE_BENCHMARK_CONFIG" \
-    --profile-id "$PGDATALAKE_PROFILE_ID" --samples 5
+    --profile-id "$PGDATALAKE_PROFILE_ID" --samples 3
 ```
 
 **What the runner changes.** In every arm it sets the two settings with
@@ -242,8 +244,8 @@ four settings, and the pair fails if the backend or a setting changed.
 - Where the request ledger is exposed, `read_scopes == 0` after each
   attempt: a scope ends with its statement (spec 23 §4).
 - The same number of matched samples in each arm, collected alternately in
-  one backend. The summary follows the q35 plan pair: median after five
-  matched samples, nearest-rank p95 and p99 after 100, and none when an
+  one backend. The summary follows the q35 plan pair: median and range
+  after three matched samples, no p95 or p99 at that count, and none when an
   attempt failed.
 
 **What the receipt holds.** `workload` is `shipped_tpcds_q35_reuse_defaults`,

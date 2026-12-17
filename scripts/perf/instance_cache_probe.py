@@ -892,7 +892,9 @@ def benchmark(db, traffic, expected):
             cur.execute(QUERY + "events")
             assert tuple(map(int,cur.fetchone())) == expected
     for clients in (1,4):
-        for shared in (False, True, True, False):
+        # RULES §10: three timed repeats per arm; the first arm alternates
+        # with the client count (private first at one client, shared at four).
+        for shared in ((False, True) if clients == 1 else (True, False)):
             pool = [psycopg2.connect(dbname=db) for _ in range(clients)]
             try:
                 for conn in pool:
@@ -900,7 +902,7 @@ def benchmark(db, traffic, expected):
                     with conn.cursor() as cur:
                         configure(cur,shared)
                 with ThreadPoolExecutor(max_workers=clients) as threads:
-                    for i in range(4):
+                    for i in range(3):  # RULES §10: at most three timed repeats
                         traffic.clear()
                         start=perf_counter_ns()
                         list(threads.map(execute,pool))

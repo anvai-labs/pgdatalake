@@ -150,8 +150,9 @@ non-null quantity counts and integer sums independently on the pinned source
 and copy. PostgreSQL must reproduce every group. Trino's file paths also
 identify precisely which Parquet objects can contain a match.
 
-Each arm first runs an untimed EXPLAIN ANALYZE. Six timed rounds then use all
-six orders of the three arms. Each timing uses a fresh PostgreSQL backend,
+Each arm first runs an untimed EXPLAIN ANALYZE. Three timed rounds then use the
+three cyclic orders of the three arms, so each arm runs first, second and third
+once ([RULES §10](../RULES.md#10-cloud-and-runtime-evidence)). Each timing uses a fresh PostgreSQL backend,
 serial scans and JIT off. The client clock covers query execution and fetching
 the grouped rows. The signed loopback proxy counts object response bodies
 including metadata and manifests. Lakekeeper REST calls are outside that
@@ -162,7 +163,7 @@ untimed plans, raw samples, reader settings and digest of `lakehouse.so` in
 the fixture's local PostgreSQL installation. A replay creates a fresh v3 pin
 from the retained source snapshot. [Reproduction fixture](../../../src/test/lakehouse/fixtures/managed-cut-pruning-scale.py)
 
-The following medians use 108 measured statements across the two scales.
+The following medians were recorded before RULES §10 with six rounds in all six orders: 108 measured statements across the two scales.
 Arrows compare the managed scan with pruning off and on. The pruned FDW
 matched managed-on file coverage, GET counts and response bytes in every
 sample. MB are decimal. Only GETs were observed during the measured statements.
@@ -202,7 +203,8 @@ python3 src/test/lakehouse/fixtures/managed-cut-pruning-scale.py --scale sf10 --
 The fixed-coverage control compares the managed Custom Scan and FDW on the
 same authorized v3 pin. Each reads every projected row, applies the same SQL
 filter and produces the same ordered groups as the pinned Trino source.
-Eight balanced rounds per scale exercise both readers, each with
+One balanced block of four rounds per scale (the RULES §10 exception for this
+four-condition design) exercises both readers, each with
 `lakehouse.read_profile` on and off. All four conditions must have identical
 multisets of successful signed request methods, object paths, ranges, HTTP
 statuses and body lengths. The time columns use medians from fresh, serial
@@ -215,7 +217,7 @@ slot storage. Native batch timing includes waits. The managed exact-cut
 path has no outer `scan_open_ns` timer, although its catalog and manifest
 phases can report work. [Timing contract](../21-cache-performance-plan.md)
 
-The unprofiled client medians below use eight executions per cell. The
+The unprofiled client medians below were recorded before RULES §10 with eight executions per cell. The
 slot column is the median measured with profiling enabled before ANALYZE.
 Only the managed relation received new statistics. The unchanged FDW ran
 alongside it in alternating order after maintenance.
@@ -304,3 +306,7 @@ File pruning precedes row-codec admission in the unscoped Iceberg reader. For ex
 The mixed-format fixture uses Trino to write an integer Parquet file, promote the Iceberg field to long, then write a Parquet file in the same partition containing adjacent keys above 2⁵³. A separate partition contains an Avro data file as an unsupported input. On one pin the partition predicate excludes Avro and the signed integer bounds exclude the old Parquet file. PostgreSQL must return both matching bigint rows, as Trino does, and issue zero data requests to either excluded file. Full COUNT, a scan of the unsupported partition and a LIMIT admitting both formats must fail before any data-file request. [Executable fixture](../../../src/test/lakehouse/fixtures/fdw-count-check.py)
 
 PostgreSQL's dynamic statistics provider owns table-wide estimates, its planning-cycle cache and planner hooks. The provider and the per-file scan share the integer metric decoder. Only per-file execution evidence can exclude a file. The dynamic provider's statistics head and the operator's metadata row estimate follow one admission rule: each declines scoped attachments before origin I/O and treats an unsupported unfiltered inventory as unavailable, the inventory being validated before any manifest count is consumed. When both modes are enabled, the dynamic provider owns the fetch for that plan. Required scan admission enforces codec support. The mixed-format fixture checks plain EXPLAIN, actual rows, request paths and the required-codec controls across all four combinations of statistics and row-estimate mode. [Planner statistics sources](06d-planner-statistics-sources.md) · [Original combined-tree reproduction](https://github.com/anvai-labs/pgdatalake/pull/238#issuecomment-7590792185)
+
+## Superseded
+
+2026-12-17 · The pruning comparison ran six timed rounds over all six arm orders, and the profile comparison eight balanced rounds. RULES §10 caps a run at three timed samples per arm: pruning now runs the three cyclic orders, and profiling one balanced block of four, the named exception.

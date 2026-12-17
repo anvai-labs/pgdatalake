@@ -11,7 +11,8 @@ GETs from 1,218 to 123 on the same projection.
 
 Use the [harness](../../../../../scripts/perf/published_inventory/README.md)
 at source `b2b84d330c789ca5d7f4b8ced546307a56ec0af9` with the release
-settings there. Local Linux on AMD Ryzen 9 7950X, Rust 1.100, loopback
+settings there. This record used seven passes: run the reader with `7` and
+`evidence.py --passes 7` to reproduce it (new runs use three). Local Linux on AMD Ryzen 9 7950X, Rust 1.100, loopback
 Docker Garage v1.1.0, Python 3.12. Standard Iceberg v2 metadata, no
 partitions or deletes in this workload. The writer retained one sequence
 of unmodified Parquet objects per scale. The resolver supplied the same

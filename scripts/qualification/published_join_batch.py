@@ -145,10 +145,10 @@ def report(receipt):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("output", type=Path)
-    parser.add_argument("--rounds", type=int, default=5)
+    parser.add_argument("--rounds", type=int, default=3)  # RULES §10: at most three
     args = parser.parse_args()
-    if not 1 <= args.rounds <= 20:
-        parser.error("use 1..20 rounds")
+    if not 1 <= args.rounds <= 3:
+        parser.error("use 1..3 rounds (RULES §10)")
     with TemporaryDirectory() as tmp:
         receipt = measure(Path(tmp), args.rounds)
     with args.output.open("x") as output:

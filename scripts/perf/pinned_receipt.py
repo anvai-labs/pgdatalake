@@ -173,9 +173,12 @@ def summarize_samples(samples):
     elapsed = sorted(s["elapsed_seconds"] for s in samples if s["status"] == "PASS")
     n = len(elapsed)
     complete = n == len(samples)
+    summarized = complete and n >= 3  # RULES §10: three samples give a median and a range
     return {
         "attempts": len(samples), "matches": n,
-        "median_seconds": statistics.median(elapsed) if complete and n >= 5 else None,
+        "median_seconds": statistics.median(elapsed) if summarized else None,
+        "min_seconds": elapsed[0] if summarized else None,
+        "max_seconds": elapsed[-1] if summarized else None,
         "p95_seconds": elapsed[(95 * n + 99) // 100 - 1] if complete and n >= 100 else None,
         "p99_seconds": elapsed[(99 * n + 99) // 100 - 1] if complete and n >= 100 else None,
     }

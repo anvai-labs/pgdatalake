@@ -223,6 +223,10 @@ cannot be reconciled, and was the defect this check was written for
 | W2 three scans | three-way self-join of a one-file table | 3 | 3 |
 | W3 wide scan | `SELECT sum(id)` over a twelve-file table | 12 | 2 |
 
+*(Receipts in this spec that record seven pairs or samples predate RULES §10;
+the reader-reuse fixtures now record at most three per arm, so a replay at
+three reproduces the request ledgers but not the sample count.)*
+
 **Baseline.** Seven samples per workload per face, one backend, emulated
 10 ms per request at the origin. Requests are identical across samples and
 across runs, so one count is reported. Medians and ranges are client wall time in

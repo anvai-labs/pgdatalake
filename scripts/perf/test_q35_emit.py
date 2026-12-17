@@ -134,6 +134,39 @@ class HostComparison(unittest.TestCase):
         result = compare.compare(log, lan, remote)
         self.assertEqual(result["lan"]["wide_many"]["range_bytes"], [2**42] * 5)
         self.assertEqual(result["dataserver3"]["narrow_few"]["median_s"], 1.25)
+        self.assertEqual(result["lan"]["wide_many"]["samples"], 5)
+
+        # RULES §10: new receipts carry three samples per arm, earlier ones
+        # five. Each receipt keeps its own count, the same for both arms.
+        def with_counts(report, counts):
+            report = deepcopy(report)
+            for pair in report["pairs"].values():
+                for arm, n in zip(e.q.ARMS, counts):
+                    pair["arms"][arm]["samples"] = pair["arms"][arm]["samples"][:n]
+            return report
+
+        three = compare.compare(log, with_counts(lan, (3, 3)), with_counts(remote, (3, 3)))
+        self.assertEqual(three["lan"]["wide_many"]["samples"], 3)
+        self.assertEqual(three["lan"]["wide_many"]["range_bytes"], [2**42] * 3)
+        for counts in ((2, 2), (3, 5), (5, 3)):
+            with self.subTest(counts=counts), self.assertRaises(ValueError):
+                compare.compare(log, with_counts(lan, counts), remote)
+        # A sixth attempt per arm, in the alternating order and inside the
+        # pair's window, so only the 3-5 count rule can reject it.
+        six = deepcopy(lan)
+        for pair in six["pairs"].values():
+            last = max(datetime.fromisoformat(data["samples"][-1]["finished"])
+                       for data in pair["arms"].values())
+            for mode in e.q.LayoutPair({}).order(5):
+                extra = deepcopy(pair["arms"][mode]["samples"][-1])
+                extra["started"] = last.isoformat()
+                last += timedelta(seconds=1)
+                extra["finished"] = last.isoformat()
+                extra["elapsed_seconds"] = 0.5
+                pair["arms"][mode]["samples"].append(extra)
+        with self.assertRaisesRegex(ValueError, "incomplete attempts"):
+            compare.compare(log, six, remote)
+
         with self.assertRaises(ValueError):
             compare.compare(log[:-1], lan, remote)
         with self.assertRaises(ValueError):

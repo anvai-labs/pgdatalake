@@ -281,6 +281,8 @@ if __name__ == "__main__":
     parser.add_argument("folder", type=Path)
     parser.add_argument("binary", type=Path)
     parser.add_argument("output", type=Path)
-    parser.add_argument("--passes", type=int, choices=range(2, 101), default=7)
+    # New runs record three passes (RULES §10); pass the recorded count
+    # (e.g. 7 for the 2026-12-14 receipts) to re-check older records.
+    parser.add_argument("--passes", type=int, choices=range(2, 101), default=3)
     args = parser.parse_args()
     export(args.folder, args.output, args.binary, args.passes)

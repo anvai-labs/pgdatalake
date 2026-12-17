@@ -302,7 +302,7 @@ behind a feature gate while the milestone awaits qualification.
 2. **Green.** Run the new test and the closest existing suites. For an optimization, run the same fixed inputs with the optimization enabled and disabled, including a negative control that forces the fallback. For a crash test, verify logical rows and the physical or ledger state after restart. Keep the test and fix in the same change.
 3. **Clean.** Run formatting and lint, the locked Rust suite, the assertion-enabled SQL regressions and the relevant integration suite. Include an instrumented run for changes to ABI, buffers or handle lifetime. Exercise fresh extension install and upgrades when touching extension SQL.
 4. **Smoke after each milestone.** Use a new database and disposable catalog at the candidate SHA. Build and install into an isolated directory. Run the previously accepted smoke cases plus the new milestone's positive and failure cases. Check actual rows and SQLSTATEs, remote state where applicable, and the absence of test processes after cancellation or restart. Run the full cold-room ceremony before promoting a milestone.
-5. **Measure on a separate release build.** Pin inputs by snapshot and result digest. Use the same machine, fixture, settings and cache state for before and after runs. Keep instrumented and release timings separate. Record failed runs and server-side timeouts. Warm measurements need at least five comparable repetitions for a median and range. Report tail quantiles only with enough samples and a documented method. Each claim names the path it measured.
+5. **Measure on a separate release build.** Pin inputs by snapshot and result digest. Use the same machine, fixture, settings and cache state for before and after runs. Keep instrumented and release timings separate. Record failed runs and server-side timeouts. Warm measurements record three comparable repetitions per arm and report their median and range ([RULES §10](RULES.md#10-cloud-and-runtime-evidence)). Report tail quantiles only for operational distributions with a documented method, never from per-arm timing samples. Each claim names the path it measured.
 
 | Milestone | Required new smoke case | Measurements to retain |
 |---|---|---|
@@ -408,6 +408,8 @@ staging >5% of pipeline, or the columnar-batch staging refactor
 stays `#[ignore]`d for explicit re-runs.
 
 ## Superseded
+
+2026-12-17 · Step 5 asked for at least five comparable warm repetitions. RULES §10 now caps a benchmark or qualification run at three timed samples per arm; receipts recorded earlier keep their counts.
 
 2026-12-16 · §1a required new checks after every base change. The
 [RULES §5](RULES.md#reusing-green-ci-and-a-clean-review) proof now lets

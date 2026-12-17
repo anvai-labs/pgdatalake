@@ -638,6 +638,8 @@ stays absent. The one-thread comparison has its own eligibility check.
 
 ## Superseded
 
+2026-12-17 · W6 confirmed promising single samples with five repeats. RULES §10 now caps a run at three timed samples per arm.
+
 2026-12-13 · The earlier report ranked every completed pair, counted
 multiple parallel scan loops as rescans and attributed equal plan shapes
 solely to planning time. The archived mismatches and PostgreSQL's combined
@@ -658,7 +660,7 @@ dependency order. A running sweep does not block offline design or replay.
 | W2 writer | Test [05d precedence](05d-parquet-emission.md#policy) with conflicting session, table and remote settings | Compare the closed file vector for the same ordered input and boundaries across staged manual and worker publish, managed COW and both direct FDW paths. Verify rows, footer and spool high-water usage. |
 | W3 scheduling | Compare serial and parallel plans for identical files, recording actual launches, pruned groups, rows decoded, validation waits and CPU | Split row groups only if measured idle participants account for the gap. Preserve absolute positions, delete semantics and a single CPU budget under [21a](21a-instance-ranges.md). |
 | W4 layout | Repeat narrow catalog_sales, wide store_sales and inventory at one, three, eight and 55 files. Separate file-count, row-group and codec changes. | Match order, projection, encoding and snapshots where possible. Record warm and cold distributions, transfer cost, write cost and peak memory. Keep defaults pending a reproducible tradeoff. |
-| W6 query work | Re-rank complete, result-matched pairs on the current build. Include q15, q82, q42, q43, q99 and q23 and coordinate with P2. | Report failures separately. Capture plans and origin bytes before and after each isolated change, then confirm promising single samples with five repeats. Publish evidence or a reason for deferral for each of the top five. |
+| W6 query work | Re-rank complete, result-matched pairs on the current build. Include q15, q82, q42, q43, q99 and q23 and coordinate with P2. | Report failures separately. Capture plans and origin bytes before and after each isolated change, then confirm promising single samples with three repeats ([RULES §10](../RULES.md#10-cloud-and-runtime-evidence)). Publish evidence or a reason for deferral for each of the top five. |
 
 **Accounting contract.** The current sweep records the leader and server
 separately. A server delta includes the leader and concurrent traffic.

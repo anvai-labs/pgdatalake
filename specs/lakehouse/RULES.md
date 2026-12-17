@@ -442,8 +442,42 @@ separately.
   milestone declares. Record, in addition to that milestone's own
   measurements, time to the first successful query, queue and completion
   counts, origin requests, drain outcomes and sample counts; report p95 and
-  p99 where samples support them. The receipt itself follows
+  p99 of those operational observations where their count supports them. The receipt itself follows
   [the milestone TDD and smoke receipt format](10-testing.md#milestone-tdd-and-smoke-receipts).
+- Record **at most three timed samples per arm** in a benchmark or
+  qualification run (2026-12-17). A sample is one timed execution of one
+  query or workload under one setting; an arm is one setting of a paired
+  comparison, and a canary with no pair counts as one arm per query.
+  Warmups and analyzed-plan executions are not samples. Three matched
+  samples report a median and a min–max range; per-arm timing samples
+  support no p95/p99 claim. Operational distributions, such as commit
+  latency or pending age over a sustained load, are observations rather
+  than samples and keep the percentile reporting of the bullet above; so
+  are the load waves of `scripts/perf/memory_budget/matrix.py`.
+  The runners in `scripts/perf`, `scripts/qualification` and the timing
+  fixtures in `src/test/lakehouse/fixtures` default to three or fewer;
+  `lakehouse_perf.py`, the `published_join*` runners, the reader-reuse
+  fixtures and `managed-cut-pruning-scale.py` refuse more, and
+  `scripts/perf/test_sample_caps.py` checks their refusals, acceptance
+  and defaults (`lakehouse_perf.py`'s are checked in
+  `test_pinned_receipt.py`). Three runners keep a larger count because
+  their order design needs it, and each is a named exception:
+
+  | Runner | Count per arm | Why |
+  | --- | --- | --- |
+  | `scripts/perf/embedded_pairs.py` | six alternating pairs after one warm-up pair | the two arms go first equally often; the 06f embedded comparison contract |
+  | `src/test/lakehouse/fixtures/managed-projection-latency.py` | twelve pairs | two full rotations of the six case-position-order combinations (three cases × two orders) |
+  | `src/test/lakehouse/fixtures/managed-cut-pruning-scale.py --profile-slots` | one block of four rounds (slot and ANALYZE controls) | four conditions balanced by position and predecessor |
+
+  Paired runners alternate the first arm by attempt index; over an odd
+  count one arm goes first once more often, which the fixed order makes
+  reproducible. Three-arm runners use the three cyclic orders. A
+  comparison between receipts states each side's sample count; receipts
+  recorded earlier keep their counts, and their validators accept them.
+  Reproducing a recorded receipt at its original count (such as
+  `--pairs 5` for the compaction `measured.json`, or seven passes for the
+  2026-12-14 inventory record) checks that record and is not a new
+  benchmark run.
 - The core supplies the data-plane conformance tests and versioned artifacts.
   Operators own deployment and live-provider qualification.
   [Cloud profile contract](modules/09-cloud-profiles.md) ·
@@ -466,6 +500,8 @@ the same workload, resource limits and verification criteria. Local timings
 at public prices remain a model under §10.
 
 ## Superseded
+
+2026-12-17 · §10's scale bullet reported p95 and p99 "where samples support them". With timing samples capped at three per arm, it now reports them for operational observations only.
 
 2026-12-16 · §§1, 1a, 2 and 5 previously required a rebase and another
 CI run whenever the target moved, even if the reviewed change stayed

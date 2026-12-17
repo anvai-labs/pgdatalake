@@ -517,7 +517,8 @@ def main():
     ap.add_argument("--source-sha", help="40-digit Git revision of the build under test")
     ap.add_argument("--package-sha256", help="64-digit digest of the package under test")
     ap.add_argument("--configuration", help="non-secret host, catalog and storage configuration label")
-    ap.add_argument("--samples", type=int, default=5, help="measured attempts per qualified canary")
+    ap.add_argument("--samples", type=int, default=3,
+                    help="timed attempts per query or arm for qualification receipts, 1-3 (RULES §10); the legacy suites run three")
     args = ap.parse_args()
 
     if args.oracle or args.receipt or args.qualification_set:
@@ -529,6 +530,8 @@ def main():
             ap.error("build IDs must be canonical lowercase hex")
         if args.samples < 1 or args.timeout < 1:
             ap.error("samples and timeout must be positive")
+        if args.samples > 3:
+            ap.error("at most three timed samples per arm (RULES §10)")
         if Path(args.oracle).resolve() == Path(args.receipt).resolve():
             ap.error("receipt must be separate from the oracle")
         if not args.profile_id:

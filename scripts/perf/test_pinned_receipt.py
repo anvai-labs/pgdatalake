@@ -372,7 +372,12 @@ class PinnedReceiptTest(unittest.TestCase):
         def samples(n):
             return [{"status": "PASS", "elapsed_seconds": i} for i in range(1, n + 1)]
 
-        self.assertIsNone(summarize_samples(samples(4))["median_seconds"])
+        # RULES §10: three matched samples report a median and a range
+        self.assertIsNone(summarize_samples(samples(2))["median_seconds"])
+        self.assertIsNone(summarize_samples(samples(2))["min_seconds"])
+        three = summarize_samples(samples(3))
+        self.assertEqual((three["median_seconds"], three["min_seconds"], three["max_seconds"]),
+                         (2, 1, 3))
         self.assertEqual(summarize_samples(samples(5))["median_seconds"], 3)
         self.assertIsNone(summarize_samples(samples(99))["p99_seconds"])
         self.assertEqual(summarize_samples(samples(100))["p95_seconds"], 95)
@@ -473,7 +478,7 @@ class ReusePairReceiptTest(unittest.TestCase):
             argv = ["lakehouse_perf.py", "--suite", "tpcds", "--qualification-set", selected,
                     "--fixture-schema", "pinned_bench", "--oracle", "oracle.json", "--receipt", "pair.json",
                     "--source-sha", "0" * 40, "--package-sha256", "0" * 64, "--configuration", "fixture",
-                    "--profile-id", "fixture", "--samples", "5"]
+                    "--profile-id", "fixture", "--samples", "3"]
             with (self.subTest(set=selected), patch.object(sys, "argv", argv),
                   patch("sys.stdout", new_callable=io.StringIO),
                   patch.object(lakehouse_perf, "run_pinned", return_value=True) as run):
@@ -484,18 +489,42 @@ class ReusePairReceiptTest(unittest.TestCase):
                 self.assertEqual((args.workload, args.queries),
                                  (workload, str(lakehouse_perf.DEFAULT_SWEEP_QUERIES)))
 
+    def test_cli_defaults_to_three_samples(self):
+        # RULES §10: benchmark and qualification runs record at most three
+        # timed samples per arm, so the runner's default is three.
+        with patch.dict("sys.modules", psycopg2=MagicMock()):
+            import lakehouse_perf
+        argv = ["lakehouse_perf.py", "--suite", "tpcds", "--qualification-set", "q35-pullup",
+                "--fixture-schema", "pinned_bench", "--oracle", "oracle.json", "--receipt", "pair.json",
+                "--source-sha", "0" * 40, "--package-sha256", "0" * 64, "--configuration", "fixture",
+                "--profile-id", "fixture"]
+        with (patch.object(sys, "argv", argv), patch("sys.stdout", new_callable=io.StringIO),
+              patch.object(lakehouse_perf, "run_pinned", return_value=True) as run):
+            with self.assertRaises(SystemExit) as stop:
+                lakehouse_perf.main()
+            self.assertEqual(stop.exception.code, 0)
+            self.assertEqual(run.call_args.args[1].samples, 3)
+        with (patch.object(sys, "argv", argv + ["--samples", "4"]),
+              patch("sys.stderr", new_callable=io.StringIO) as err,
+              patch.object(lakehouse_perf, "run_pinned", return_value=True) as run):
+            with self.assertRaises(SystemExit) as stop:
+                lakehouse_perf.main()
+            self.assertEqual(stop.exception.code, 2)
+            self.assertIn("at most three timed samples per arm", err.getvalue())
+            run.assert_not_called()
+
     def test_reuse_pair_alternates_arms_and_records_each_attempts_ledgers(self):
         sample = {"status": "PASS", "elapsed_seconds": 1}
         with patch("pinned_receipt.attempt", side_effect=lambda *args: sample.copy()) as run:
             cur = ReuseCursor()
             record = {}
-            collect_reuse_samples(cur, "SELECT 1", {}, 5, True, record,
+            collect_reuse_samples(cur, "SELECT 1", {}, 3, True, record,
                                   capture_origin=True, capture_requests=True)
             self.assertEqual(record["status"], "PASS")
-            self.assertEqual(run.call_count, 12)
+            self.assertEqual(run.call_count, 8)
         # both arms are recorded, then the warmup, each pair and the analyzed plans alternate
         order = [re.search(r"reuse_scope = '(\w+)'", statement)[1] for statement in cur.sets]
-        attempts = [arm for index in range(-1, 5)
+        attempts = [arm for index in range(-1, 3)
                     for arm in (("off", "defaults") if index % 2 == 0 else ("defaults", "off"))]
         self.assertEqual(order[:2] + order[-2:], ["off", "statement"] * 2)
         self.assertEqual([("statement" if arm == "defaults" else arm) for arm in attempts],
@@ -504,15 +533,16 @@ class ReusePairReceiptTest(unittest.TestCase):
             self.assertEqual(dict.fromkeys(re.findall(r"SET LOCAL (\S+) = ", statement)),
                              dict.fromkeys(["lakehouse.reuse_scope", "lakehouse.skip_file_head",
                                             "lakehouse.reuse_metadata", "max_parallel_workers_per_gather"]))
-        self.assertEqual(cur.resets, ["origin_stats_reset()", "request_stats_reset()"] * 12)
+        self.assertEqual(cur.resets, ["origin_stats_reset()", "request_stats_reset()"] * 8)
         self.assertEqual(cur.explains, ["off", "defaults", "off", "defaults"])
         self.assertEqual(record["backend_pid"], 42)
         self.assertEqual(record["origin_counters"], "storage_operations")
         self.assertEqual(record["request_ledger"], "catalog_requests")
         self.assertIs(record["plans_identical"], True)
         for mode, arm in record["arms"].items():
-            # the median follows five matched samples; p95 and p99 need 100
-            self.assertEqual(arm["summary"], {"attempts": 5, "matches": 5, "median_seconds": 1,
+            # three matched samples give a median and a range; p95 and p99 need 100
+            self.assertEqual(arm["summary"], {"attempts": 3, "matches": 3, "median_seconds": 1,
+                                              "min_seconds": 1, "max_seconds": 1,
                                               "p95_seconds": None, "p99_seconds": None})
             self.assertIn("analyzed_plan", arm)
             self.assertEqual(arm["warmup"]["settings"], dict(REUSE_SETS[mode], **REUSE_PINNED))
@@ -525,7 +555,7 @@ class ReusePairReceiptTest(unittest.TestCase):
         self.assertEqual(record["head_predicate"]["arms"],
                          {"defaults": ["head_gets == 0", "range_gets >= 2"],
                           "off": ["head_gets >= 1", "range_gets >= 2"]})
-        self.assertEqual(record["head_predicate"]["attempts_checked"], {"off": 6, "defaults": 6})
+        self.assertEqual(record["head_predicate"]["attempts_checked"], {"off": 4, "defaults": 4})
         self.assertNotIn("failure", record)
 
     def test_reuse_arm_fails_when_a_setting_does_not_take(self):

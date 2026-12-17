@@ -422,7 +422,8 @@ def run(cur, cells, query, expected, report):
         report["phase"] = "sample_" + width
         record = report["pairs"][width] = {"backend_pid": pid, "settings": report["settings"]}
         pair = LayoutPair({arm: cells[f"{width}_{arm}"] for arm in ARMS})
-        pinned.collect_paired_samples(cur, query, expected, 5, True, record, pair)
+        # RULES §10: at most three timed samples per arm
+        pinned.collect_paired_samples(cur, query, expected, 3, True, record, pair)
         require(record["status"] == "PASS", "Q35 sample failed")
         if width == "wide":
             report["phase"] = "all_columns"
