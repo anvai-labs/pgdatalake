@@ -69,9 +69,12 @@ daily on main       -> read-only PostgreSQL drift and conflict report
 A PR that changes the PostgreSQL baseline or CI policy runs all qualification jobs,
 even for an upstream change outside src/. Require the classifier, Rust,
 build and sentinel checks on both tiers. Skipping an unaffected job is
-expected. A failed classifier blocks the PR. On a new base rerun the
-PR checks. Use manual dispatch for the full suite before opening a PR
-when necessary. The scheduled drift report never advances the baseline.
+expected. A failed classifier blocks the PR. When only the target moves,
+reuse the green checks and CLEAN review under
+[RULES §5](RULES.md#reusing-green-ci-and-a-clean-review) if the unchanged
+head merges cleanly with an identical delta. A new head needs fresh CI.
+Use manual dispatch for the full suite before opening a PR when necessary.
+The scheduled drift report never advances the baseline.
 
 **Parallel qualification (2026-12-14).** One decision selects both integration
 jobs for Rust and native changes, including live Reader vectors, CTE
@@ -405,6 +408,10 @@ staging >5% of pipeline, or the columnar-batch staging refactor
 stays `#[ignore]`d for explicit re-runs.
 
 ## Superseded
+
+2026-12-16 · §1a required new checks after every base change. The
+[RULES §5](RULES.md#reusing-green-ci-and-a-clean-review) proof now lets
+an unchanged PR retain its evidence when the target advances.
 
 2026-12-14 · §1a previously ran stock and embedded qualification after the
 fork in one build-and-test job. The stock tests need their own examples and

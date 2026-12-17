@@ -16,8 +16,8 @@ Binding rules for all work in this repository.
 - `lakehouse-dev` = integration branch. Carry each upstream sync from
   `main` into it before starting the next milestone.
 - Feature work: `feature/<milestone>-<topic>` off `lakehouse-dev`
-  (e.g. `feature/m1-rest-catalog`). Rebase onto `lakehouse-dev` before merge;
-  land it through a pull request, squash-merged (§1a).
+  (e.g. `feature/m1-rest-catalog`). Land through a squash PR (§1a).
+  Apply [§5](#reusing-green-ci-and-a-clean-review) when the target moves.
   *(Superseded 2026-11-21, corrected 2026-12-06: the merge was `--no-ff`,
   so integration commits were visible; pull requests are now the only way
   in, §1a.)*
@@ -57,9 +57,9 @@ gitGraph
 |---|---|
 | B1 | `upstream/master` merges ONLY into `main`. Never into feature branches. |
 | B2 | `main` merges into `lakehouse-dev` after each upstream sync and at milestone boundaries. |
-| B3 | Feature branches (`cf5631-port`, `feature/*`) merge ONLY INTO `lakehouse-dev`, through a pull request. **Never cherry-pick or paste between feature branches** — if two branches need a shared fix, it merges to `lakehouse-dev` first and both rebase. |
+| B3 | Feature branches (`cf5631-port`, `feature/*`) merge ONLY INTO `lakehouse-dev`, through a pull request. **Never cherry-pick or paste between feature branches** — if two branches need a shared fix, land it on `lakehouse-dev` first, then apply §5 to each PR. |
 | B4 | A feature branch lives until its slice lands in `lakehouse-dev`, then it is deleted. Long-lived parallel work streams are forbidden — they are how the CI gap (below) and merge rot happen. |
-| B5 | Promotion = merge, never rebase, across branch tiers. Rebase is only for a feature branch onto `lakehouse-dev` before ITS OWN merge. |
+| B5 | Promotion = merge, never rebase, across branch tiers. Only feature branches may rebase onto `lakehouse-dev`. Use §5 to decide whether a rebase is needed. |
 | B6 | Before landing an upstream sync on `main`, verify the latest integrated PR on `lakehouse-dev` passed `datalake-ci` and its post-merge contract smoke passed. Resolve outstanding failures first. |
 
 **GitHub enforcement (2026-12-13).** Both protected branches require PRs.
@@ -78,6 +78,10 @@ requires success from `aws-storage-contract`, `fork-tests` and
 run, including the actual build for syncs, with
 `gh run list --workflow datalake-ci`. Upstream's
 `CI for PostgreSQL` and push smoke tests cannot certify the integration.
+A job skipped by the successful path classifier is expected for unaffected
+paths. Check `sentinel` separately for documentation changes. For a
+previously qualified head, follow [§5](#reusing-green-ci-and-a-clean-review)
+before requesting another run.
 
 ## 2. Upstream sync cadence
 
@@ -109,8 +113,8 @@ ancestry alone misses squash imports. The initial baseline comes from
    A draft may test the projected tree in parallel. After the main squash,
    verify the actual parent, landed tree, pin and conflict resolutions
    against that projection before marking the companion ready.
-   Complete this pair before another sync or promotion. Rebase open feature
-   branches onto updated `lakehouse-dev`, never rewrite published tiers.
+   Complete this pair before another sync or promotion. Apply §5 to open feature
+   PRs against the updated target. Never rewrite published tiers.
 4. On failure stop promotion. If a landed sync must be undone, revert the
    change and its pin together through a tested PR on each affected branch.
 
@@ -178,7 +182,7 @@ outside the table, stop and redesign — or raise it in a spec revision first.
   change that contradicts a spec must update the spec in the same commit.
 - CI must be green before merge into `lakehouse-dev` (fast tier, doc 10 §1) —
   verified via `gh run list --workflow datalake-ci` (§1a CI validity rule).
-- **Adversarial review gate (binding, amended 2026-11-23 and 2026-12-06).**
+- **Adversarial review gate (binding, amended 2026-12-16).**
   Every PR or merge candidate into `lakehouse-dev` gets an **adversarial
   review by a clean-context subagent at xhigh effort** before it can
   merge. The reviewer must attempt to falsify the diff's claims against
@@ -195,49 +199,96 @@ outside the table, stop and redesign — or raise it in a spec revision first.
   disabled and merged by a local squash. §1a's settings date from
   2026-11-21; every landing since 2026-11-27 has come through a pull
   request of this repository.)*
-- **A CLEAN verdict outlives a rebase that changes no patch (amended
-  2026-12-06, by the owner's decision: a rebase that changes nothing gives
-  a reviewer nothing to exercise; a `git range-diff` test of that day gave
-  way to the tree test below).** A verdict is given to a change, not to a
-  commit hash. Before the merge, after `git fetch origin`, take
-  `<old-head>` as the head the latest CLEAN verdict named and `<new-head>`
-  as the branch's head. Let `<old-base>` be the output of
-  `git merge-base origin/lakehouse-dev <old-head>` and `<new-base>` that
-  of `git merge-base origin/lakehouse-dev <new-head>`. When `<new-base>`
-  is not `git rev-parse origin/lakehouse-dev`, the tip has moved from
-  under the branch, and the protection does not require an up-to-date
-  branch: rebase first, so that the `pull_request` run tests the tree
-  that lands, then take `<new-head>` and `<new-base>` again. If either
-  base is empty or equals its head, the verdict does not carry.
-  `git merge-tree --write-tree --merge-base=<old-base> <new-base>
-  <old-head>` (git 2.40 or later) must exit 0, and the first line of its
-  output must equal `git rev-parse <new-head>^{tree}`. The new head is
-  then exactly what git makes of the reviewed change on the new base,
-  and the verdict carries. Anything else gets a review, under this gate.
-  When the command exited 0 or 1, that review is of what differs:
-  `git diff <the tree it printed> <new-head>` shows it (read past the
-  conflict markers when it exited 1; a binary file is only named, so
-  read its blobs with `git cat-file -p`), and
-  `git range-diff <old-base>..<old-head> <new-base>..<new-head>` pairs
-  the patches but cannot see inside a binary file either. When the
-  command printed no tree, when the two trees are equal, or when a
-  reviewed patch is gone and nothing stands in its place, that review
-  covers the whole diff the merge will produce, `git diff <new-base>
-  <new-head>`. A NOT CLEAN verdict never carries: its findings stay
-  open, and once they are addressed the gate above applies again in
-  full. **CI does not carry.** `datalake-ci` must be green on the new
-  head: every run GitHub waits for, at least the `pull_request` run (a
-  dispatch when there is no PR). On a docs-only head its `build-and-test`
-  is skipped and the `sentinel` job of `docs-sentinel` is the test, which
-  `gh run list --workflow datalake-ci` does not show. This is needed
-  because that is the first tree holding the change and the new base
-  together, and that git could apply the change says only that no two
-  edits met: one change can alter a default, a function's signature or a
-  spec passage that another change relies on without touching the same
-  lines (on 2026-12-06 two merges, #169 and #184, each changed the
-  defaults of two settings under branches that were open on the same
-  base).
 - Never force-push `main` or `lakehouse-dev` after they're shared.
+
+### Reusing green CI and a CLEAN review
+
+**When only the target branch advances, keep the feature head unchanged.**
+For a PR into `lakehouse-dev`, reuse its successful CI run and independent
+CLEAN review if the merge is conflict-free and the change it would land
+is identical to the reviewed and tested change. Squash-merge the existing
+PR without rebasing, pushing an empty commit or rerunning CI solely for
+base movement. This rule leaves promotion and upstream sync gates intact.
+
+1. Verify the live PR head, target and checks under §1a. Record the green
+   PR run URL, its head SHA and the exact merge SHA checked out by
+   `actions/checkout` in that run's logs. The live PR merge ref and base
+   can change afterward. Record the independent CLEAN verdict with its
+   own diff base and head. A failed, pending, cancelled or missing required
+   check cannot be replaced by an older success. A NOT CLEAN verdict
+   never carries.
+2. Compare four changes with the commands below. The reviewed diff, the
+   PR diff, the change CI checked out relative to its **actual first
+   parent**, and the proposed change relative to today's target must
+   match. Identical means the same changed paths, modes and full
+   before/after object IDs, including binary files, additions and
+   deletions. Even a conflict-free edit elsewhere in the same file
+   changes its object ID and fails this conservative comparison.
+3. Record the target SHA, candidate tree and delta digest. Recheck the
+   remote target, PR head, required checks and mergeability immediately
+   before merging. If the target advances again, repeat the proof. Pin the
+   merge to the verified head with `--match-head-commit`. Respect explicit
+   holds and branch protections. Verify the squash parent and tree against
+   the recorded target and candidate, and check the push smoke after merge.
+   Investigate any mismatch before further promotion.
+
+Use Bash and Git 2.40+ from the repository root. Supply full commit IDs.
+`head` comes from the live PR, `tested_head` and `ci_merge` from the
+successful run, and `review_head` and `review_base` from the CLEAN review.
+Fetch any missing commits by SHA (e.g. `git fetch origin "$ci_merge"`).
+Check each distinct checkout used by the required runs. Run the block
+as a standalone script. A nonzero exit stops reuse.
+
+```bash
+set -euo pipefail
+git fetch origin refs/heads/lakehouse-dev
+tip=$(git rev-parse FETCH_HEAD)
+test "$head" = "$tested_head"
+ci_target=$(git rev-parse "$ci_merge^1")
+test "$(git show -s --format=%P "$ci_merge")" = "$ci_target $head"
+git merge-base --is-ancestor "$ci_target" "$tip"
+tested_base=$(git merge-base --all "$ci_target" "$head")
+git cat-file -e "$tested_base^{commit}"
+test "$(git merge-base --all "$tip" "$head")" = "$tested_base"
+test "$tested_base" != "$head"
+git merge-base --is-ancestor "$review_base" "$review_head"
+git merge-base --is-ancestor "$review_base" "$tested_base"
+test "$review_base" != "$review_head"
+reviewed=$(git merge-tree --write-tree --merge-base="$review_base" "$tested_base" "$review_head")
+test "$reviewed" = "$(git rev-parse "$head^{tree}")"
+candidate=$(git merge-tree --write-tree "$tip" "$head")
+test "$candidate" != "$(git rev-parse "$tip^{tree}")"
+delta_digest() {
+    git diff-tree -r --raw --no-commit-id --no-renames --no-abbrev \
+        --ignore-submodules=none -z "$1" "$2" |
+        git hash-object --stdin
+}
+review_delta=$(delta_digest "$review_base" "$review_head")
+pr_delta=$(delta_digest "$tested_base" "$head")
+tested_delta=$(delta_digest "$ci_target" "$ci_merge")
+landing_delta=$(delta_digest "$tip" "$candidate")
+test "$review_delta" = "$pr_delta"
+test "$pr_delta" = "$tested_delta"
+test "$tested_delta" = "$landing_delta"
+printf 'head=%s ci_merge=%s target=%s tree=%s delta=%s\n' \
+    "$head" "$ci_merge" "$tip" "$candidate" "$landing_delta"
+```
+
+**When the proof fails.** Resolve conflicts or a changed delta on the
+feature branch and run CI on the new head. Every new head needs its own
+required checks. An earlier CLEAN review carries only if its delta stays
+identical and replaying it on the new diff base produces the new head
+tree exactly. Otherwise obtain fresh independent review of the changed
+portions, including binary
+contents and conflict resolutions. Review the full diff if the comparison
+is ambiguous, a reviewed change disappeared, or the prior verdict was
+NOT CLEAN. Missing evidence must be recovered or replaced before merge.
+
+Identical file changes do not test interactions with new dependencies,
+defaults or interfaces. Inspect the intervening commits for such changes
+and exercise affected paths when warranted. Report which head CI tested
+and which target was checked locally. Never label an untested combined
+tree as having passed CI.
 
 ## 6. Secrets & data
 
@@ -368,6 +419,15 @@ the same workload, resource limits and verification criteria. Local timings
 at public prices remain a model under §10.
 
 ## Superseded
+
+2026-12-16 · §§1, 1a, 2 and 5 previously required a rebase and another
+CI run whenever the target moved, even if the reviewed change stayed
+identical. Repeated runs on busy branches cancelled successful work.
+Reuse both gates under §5 when the qualified head and exact delta survive
+a conflict-free merge. After an actual rebase, require the 2026-12-06
+tree proof and identical review delta for reuse of the CLEAN verdict.
+Changes to defaults under #169 and #184 illustrate
+why independent file changes can still interact.
 
 2026-12-14 · §1a specified “all three `datalake-ci` jobs” when the
 three protected checks were the entire workflow. Name them explicitly
