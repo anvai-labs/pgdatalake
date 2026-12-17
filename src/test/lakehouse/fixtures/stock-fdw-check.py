@@ -134,11 +134,12 @@ def check_read_window_default(db):
         SET LOCAL lakehouse.read_window_growth = bulk;
         SHOW lakehouse.read_window_growth;
         ROLLBACK;
+        SHOW lakehouse.read_window_growth;
         SET lakehouse.read_window_growth = auto;
         RESET lakehouse.read_window_growth;
         SHOW lakehouse.read_window_growth;
     """)
-    assert values.splitlines() == ["budgeted|default", "budgeted", "bulk", "budgeted"], values
+    assert values.splitlines() == ["budgeted|default", "budgeted", "bulk", "budgeted", "budgeted"], values
 
 
 def check_decode_batch_rows(db):
