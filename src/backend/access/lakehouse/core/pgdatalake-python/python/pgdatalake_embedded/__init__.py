@@ -110,7 +110,7 @@ class RecordedRun:
 
 def scan_local(enrollment, run, *, directory, published_root, metadata_uri, metadata_sha256,
                authorize, on_batch, max_batches=16, max_bytes=64 * 1024 * 1024,
-               read_window_growth="off", admission=None, cancellation=None,
+               read_window_growth=None, admission=None, cancellation=None,
                integer_pruning=(), observe=False, decode_batch_rows=None):
     """Deliver owned PyArrow batches. authorize() returns the current generation or None.
 
@@ -120,6 +120,7 @@ def scan_local(enrollment, run, *, directory, published_root, metadata_uri, meta
     Apply the full filter in the host even when offering integer_pruning hints.
     observe=True returns Reader coverage counters only after successful EOF.
     decode_batch_rows requests a physical pull size. None uses the reader default.
+    Omit read_window_growth or pass None to inherit the reader policy. Use "off" to disable growth.
     Use read_window_growth="bulk" only when you expect to consume the full input.
     """
     if enrollment.validator_limits is not None or run.validator_sha256 is not None:
@@ -140,7 +141,9 @@ def _worker(enrollment, run, published_root, authorize, on_batch, max_batches, m
     config = dict(asdict(enrollment), observe=observe,
                   integer_pruning=[asdict(term) for term in integer_pruning], run_id=run.run_id, alias=run.alias,
                   published_root=published_root, max_batches=max_batches, max_bytes=max_bytes,
-                  read_window_growth=read_window_growth, native_catalog=native_catalog)
+                  native_catalog=native_catalog)
+    if read_window_growth is not None:
+        config["read_window_growth"] = read_window_growth
     if decode_batch_rows is not None:
         config["decode_batch_rows"] = decode_batch_rows
     return _native.Worker(json.dumps(config), run.request, run.record, authorize, on_batch,

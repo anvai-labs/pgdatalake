@@ -44,7 +44,7 @@ class GlueTable:
 
 def scan_glue(enrollment, run, *, table, published_root, storage_endpoint, region, access_key_id,
               secret_access_key, authorize, on_batch, max_batches=16, max_bytes=64 * 1024 * 1024,
-              read_window_growth="off", reader_cache=None, validator_sidecar=None,
+              read_window_growth=None, reader_cache=None, validator_sidecar=None,
               admission=None, cancellation=None, integer_pruning=(), observe=False, decode_batch_rows=None):
     """Resolve the table once under the current grant and stream its recorded pin.
 
@@ -57,6 +57,7 @@ def scan_glue(enrollment, run, *, table, published_root, storage_endpoint, regio
     Apply the full filter in the host even when offering integer_pruning hints.
     observe=True returns Reader coverage counters only after successful EOF.
     decode_batch_rows requests a physical pull size. None uses the reader default.
+    Omit read_window_growth or pass None to inherit the reader policy. Use "off" to disable growth.
     Use read_window_growth="bulk" only when you expect to consume the full input.
     """
     if table.client.meta.region_name != region:

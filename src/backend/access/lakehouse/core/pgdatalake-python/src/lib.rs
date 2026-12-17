@@ -497,6 +497,36 @@ mod tests {
     use super::*;
 
     #[test]
+    fn host_inherits_reader_window_and_batch_defaults() {
+        use pgdatalake_core::published_reader::ReadWindowGrowth;
+        let mut wire = serde_json::json!({
+            "installation": "installation", "authority": "publisher",
+            "profile": "local", "binding_id": "orders", "generation": 7,
+            "table_uuid": "ed26c8ba-5767-494e-aac6-d06a615d65b6",
+            "reference": "snapshot", "run_id": "run", "alias": "orders",
+            "published_root": "file:///published/orders",
+            "max_batches": 16, "max_bytes": 65536
+        });
+        let host: Host = serde_json::from_value(wire.clone()).unwrap();
+        assert_eq!(host.read_window_growth, ReadWindowGrowth::default());
+        assert_eq!(host.read_window_growth, ReadWindowGrowth::Budgeted);
+        assert_eq!(host.decode_batch_rows, DecodeBatchRows::default());
+        for (name, policy) in [
+            ("off", ReadWindowGrowth::Off),
+            ("on", ReadWindowGrowth::On),
+            ("auto", ReadWindowGrowth::Auto),
+            ("budgeted", ReadWindowGrowth::Budgeted),
+            ("bulk", ReadWindowGrowth::Bulk),
+        ] {
+            wire["read_window_growth"] = serde_json::json!(name);
+            let host: Host = serde_json::from_value(wire.clone()).unwrap();
+            assert_eq!(host.read_window_growth, policy);
+        }
+        wire["read_window_growth"] = serde_json::json!(null);
+        assert!(serde_json::from_value::<Host>(wire).is_err());
+    }
+
+    #[test]
     fn accepts_only_unambiguous_bounded_integer_terms() {
         let accepts = |wire: &str| serde_json::from_str::<PruningTerm>(wire).is_ok();
         assert!(accepts(r#"{"field_id":7,"values":[30,10,30]}"#));

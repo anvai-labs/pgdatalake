@@ -193,11 +193,28 @@ def read(root, published_root, pointer):
         else:
             raise AssertionError(label)
 
+    # Inspect the JSON boundary without replacing native execution below.
+    # This catches a host that silently writes its own off default.
+    import pgdatalake_embedded as package
+    from unittest.mock import patch
+
+    def binding(**limits):
+        with patch.object(package._native, "Worker") as worker:
+            scan(lambda: 7, batches.append, **limits)
+        return json.loads(worker.call_args.args[0])
+
+    inherited = binding()
+    assert "read_window_growth" not in inherited
+    assert "read_window_growth" not in binding(read_window_growth=None)
+    for mode in ("off", "on", "auto", "budgeted", "bulk"):
+        assert binding(read_window_growth=mode)["read_window_growth"] == mode
+
     assert scan(lambda: 7, batches.append) is None
     receipt = exact_score_receipt(run, batches)
-    full = []
-    scan(lambda: 7, full.append, read_window_growth="bulk")
-    assert exact_score_receipt(run, full) == receipt
+    for mode in ("off", "on", "auto", "budgeted", "bulk"):
+        full = []
+        scan(lambda: 7, full.append, read_window_growth=mode)
+        assert exact_score_receipt(run, full) == receipt
     try:
         scan(lambda: 7, full.append, read_window_growth="unknown")
     except ValueError:

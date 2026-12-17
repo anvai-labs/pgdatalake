@@ -187,10 +187,23 @@ def exercise(ready, directory, stream_host=None):
     cold = []
     read(lambda: 1, cold.append)
     assert exact_score_receipt(run, cold) == receipt
-    bulk = []
-    scan_glue(host, run, **options, authorize=lambda: 1, on_batch=bulk.append,
-              read_window_growth="bulk")
-    assert exact_score_receipt(run, bulk) == receipt
+    from unittest.mock import patch
+    import pgdatalake_embedded as package
+
+    def binding(**limits):
+        with patch.object(package._native, "Worker") as worker:
+            scan_glue(host, run, **options, authorize=lambda: 1,
+                      on_batch=lambda batch: None, **limits)
+        return json.loads(worker.call_args.args[0])
+
+    assert "read_window_growth" not in binding()
+    assert "read_window_growth" not in binding(read_window_growth=None)
+    for mode in ("off", "on", "auto", "budgeted", "bulk"):
+        assert binding(read_window_growth=mode)["read_window_growth"] == mode
+        policy_batches = []
+        scan_glue(host, run, **options, authorize=lambda: 1, on_batch=policy_batches.append,
+                  read_window_growth=mode)
+        assert exact_score_receipt(run, policy_batches) == receipt
     release_checks(s3, REGION)
     cases = ["exact_rows", "reopened_with_cache", "signed_release_selection"]
     check_recorded_coverage(read, 1, receipt["rows"])
@@ -198,6 +211,7 @@ def exercise(ready, directory, stream_host=None):
     from pgdatalake_embedded import ReaderAdmission, ReadCancellation
     from unittest import TestCase
     raises = TestCase().assertRaisesRegex
+    bulk = []
     owner = ReaderAdmission(1, 4, 4096)
     stop = ReadCancellation()
 
