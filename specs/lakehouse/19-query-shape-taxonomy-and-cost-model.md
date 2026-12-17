@@ -262,8 +262,11 @@ close to one. Cache settings cannot change that.
    tables, on both sides, and declines a scan that may expand to
    inheritance children. A CTE body qualifies when it reads at least one
    of this extension's tables and no other handler's foreign table,
-   inheritance or partition parent, or reference to another CTE (whose
-   body the scope check does not see); local tables may join it. The reason is the one
+   inheritance or partition parent, reference to another CTE (whose body
+   the scope check does not see), or function in `FROM` (an inlined SQL
+   function can read any table); local tables may join it. The outer
+   query's other relations are not examined: the rewrite changes only the
+   correlated subquery, and their scans keep their plans. The reason is the one
    behind the count-existence and pivot scopes: a loaded library plans
    every statement in the backend. The same switch also gates the
    count-existence rule, which in the fork also accepts managed TableAM

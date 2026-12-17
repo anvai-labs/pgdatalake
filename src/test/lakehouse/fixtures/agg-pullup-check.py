@@ -136,6 +136,11 @@ def main():
             """
             check_rows(q1_shape, [(2, 20.0)])
             check_plan(q1_shape, expect_subplan=False)
+            # A heap-only CTE keeps PostgreSQL's plan: the default-on
+            # rewrite needs one of this extension's tables in the body.
+            sql(name, "CREATE TABLE events_local AS SELECT * FROM events")
+            check_plan(q1_shape.replace("FROM events GROUP BY", "FROM events_local GROUP BY"),
+                       expect_subplan=True)
             # A wrapper that adds nothing of its own plans the inner query
             # by itself (TPC-DS SF10: `SELECT count(*) FROM (<q1>) q` ran
             # unbounded on the per-row SubPlan while plain q1 took 1.1 s):
@@ -330,12 +335,18 @@ def main():
                 check_plan(q1_body("local_par", "id"), expect_subplan=True)
                 check_plan(q1_body("ONLY local_par", "id"), expect_subplan=False)
                 check_plan(q1_body("local_pt", "id"), expect_subplan=True)
+                # another handler's table behind an inlinable SQL function
+                sql(name, """
+                    CREATE FUNCTION events_other_f() RETURNS SETOF events_other
+                        LANGUAGE sql STABLE AS 'SELECT * FROM events_other';
+                """)
+                check_plan(q1_body("events_other_f()", "id"), expect_subplan=True)
                 # declines above: other_q6, outer, bare inner, CTE body,
                 # parent on both sides, inner parent, outer parent, the two
-                # mixed bodies, the sibling CTE, the local parent and the
-                # partitioned table (the ONLY forms and the local join are
-                # rewrites)
-                other_controls = 12
+                # mixed bodies, the sibling CTE, the local parent, the
+                # partitioned table and the function (the ONLY forms and the
+                # local join are rewrites)
+                other_controls = 13
                 print("other-handler decline: checked", flush=True)
             else:
                 other_controls = 0
@@ -475,7 +486,7 @@ def main():
             print(json.dumps({"case": "agg-pullup",
                               "v2_pullup": True,
                               "q35_bag": [11, 11],
-                              "decline_controls": 17 + other_controls}), flush=True)
+                              "decline_controls": 18 + other_controls}), flush=True)
         finally:
             sql("postgres", f"DROP DATABASE {name} WITH (FORCE)")
     finally:

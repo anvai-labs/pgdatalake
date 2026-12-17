@@ -73,8 +73,9 @@ lakehouse_agg_pullup_guc_init(void)
  * non-strict outer comparison, OR/NOT-wrapped sublinks, correlated
  * alias off the top-level fromlist, parallel mode. Gate: only CTEs whose
  * body reads one of this extension's foreign tables and no other handler's
- * foreign table, inheritance or partition parent, or other CTE (the per-row
- * cost is high there; local-only CTEs keep stock planning).
+ * foreign table, inheritance or partition parent, other CTE, or function in
+ * FROM (the per-row cost is high there; local-only CTEs keep stock
+ * planning).
  */
 typedef struct AggPullupContext
 {
@@ -130,9 +131,10 @@ lakehouse_foreign_rte(RangeTblEntry *rte)
  * What a CTE body reads. The body qualifies when it reads at least one of
  * this extension's foreign tables and nothing the rewrite must leave
  * alone: another handler's foreign table, a scan that may expand to
- * inheritance or partition children, or a reference to another CTE (whose
- * body this walk does not see), as in the pivot rewrite. Local tables may
- * join it.
+ * inheritance or partition children, a reference to another CTE (whose
+ * body this walk does not see), or a function in FROM (which can read any
+ * table, and an inlined SQL function plans its body), as in the pivot
+ * rewrite. Local tables may join it.
  */
 typedef struct CteBodyScope
 {
@@ -156,10 +158,15 @@ foreign_rte_walker(Node *node, void *context)
 		{
 			RangeTblEntry *rte = lfirst_node(RangeTblEntry, lc);
 
-			if (rte->rtekind == RTE_CTE)
+			if (rte->rtekind == RTE_CTE || rte->rtekind == RTE_FUNCTION ||
+				rte->rtekind == RTE_TABLEFUNC)
 			{
+				/*
+				 * stop: another CTE's body is not walked, and a function can
+				 * read any table (an inlined SQL function plans its body)
+				 */
 				scope->ineligible = true;
-				return true;	/* stop: another CTE's body is not walked */
+				return true;
 			}
 			if (rte->rtekind != RTE_RELATION)
 				continue;

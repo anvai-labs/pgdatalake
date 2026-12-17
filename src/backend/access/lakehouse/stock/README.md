@@ -57,8 +57,10 @@ re-decodes the inner table's files. The rewrite replaces those runs with one gro
 It applies only to this extension's foreign tables. Another handler's
 tables, and parents whose scans may expand to inheritance children, keep
 their ordinary plans. A CTE keeps its plan too when it reads either
-one, a partitioned table, or another CTE. Local tables may join a
-lakehouse table in the CTE. The same setting also controls the count-existence
+one, a partitioned table, another CTE or a function in `FROM`, and so
+does a CTE that reads no lakehouse table. Local tables may join a
+lakehouse table in the CTE. The rewrite changes only the correlated
+subquery; other tables in the outer query keep their scans. The same setting also controls the count-existence
 rewrite.
 
 The default takes effect only once the module is loaded **before
