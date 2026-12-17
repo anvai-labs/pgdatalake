@@ -158,8 +158,7 @@ foreign_rte_walker(Node *node, void *context)
 		{
 			RangeTblEntry *rte = lfirst_node(RangeTblEntry, lc);
 
-			if (rte->rtekind == RTE_CTE || rte->rtekind == RTE_FUNCTION ||
-				rte->rtekind == RTE_TABLEFUNC)
+			if (rte->rtekind == RTE_CTE || rte->rtekind == RTE_FUNCTION)
 			{
 				/*
 				 * stop: another CTE's body is not walked, and a function can
@@ -304,7 +303,8 @@ is_corr_equality(OpExpr *op, int outer_rtindex, int inner_rtindex,
 
 /*
  * Subselect shape gate: CMD_SELECT, single RTE_CTE from item resolving
- * to a CTE of this (top-level) query whose body scans a foreign table,
+ * to a CTE of this (top-level) query whose body is in scope (see
+ * cte_body_in_scope),
  * no group/having/limit/window/distinct/setops/TargetSRF, no volatile
  * functions, single targetlist entry holding an aggregate with no
  * outer-level Vars and no sublinks inside it, WHERE = conjuncts of
@@ -660,9 +660,10 @@ match_agg_sublink_shape(SubLink *sl, Query *parse, AggPullupContext *ctx)
 
 	/*
 	 * v2: the subselect source is either a CTE of this query (q1 family) or a
-	 * bare FOREIGN TABLE (the q6 family: item is a foreign table, not a CTE).
-	 * Local heap sources keep stock planning. An inner WITH in the subselect
-	 * declines (name-shadowing ambiguity, M2/13-review).
+	 * bare foreign table of this extension (the q6 family: item is such a
+	 * table, not a CTE). Local heap sources keep stock planning. An inner
+	 * WITH in the subselect declines (name-shadowing ambiguity,
+	 * M2/13-review).
 	 */
 	if (!ctx->joined_input && rte->rtekind == RTE_CTE)
 	{
@@ -715,11 +716,11 @@ match_agg_sublink_shape(SubLink *sl, Query *parse, AggPullupContext *ctx)
 	else if (lakehouse_foreign_rte(rte))
 	{
 		/*
-		 * bare foreign table (q6 family): the outer reference is whichever
-		 * rtable entry the correlation equalities point at, derived from the
-		 * WHERE conjuncts below. No same-table requirement: the equivalence
-		 * holds for any outer table joined on the correlation keys (the
-		 * aggregate reads the inner table only).
+		 * bare lakehouse foreign table (q6 family): the outer reference is
+		 * whichever rtable entry the correlation equalities point at, derived
+		 * from the WHERE conjuncts below. No same-table requirement: the
+		 * equivalence holds for any outer table joined on the correlation
+		 * keys (the aggregate reads the inner table only).
 		 */
 	}
 	else
@@ -752,9 +753,9 @@ match_agg_sublink_shape(SubLink *sl, Query *parse, AggPullupContext *ctx)
 	 * WHERE: conjuncts of correlated equalities only (>= 1). For the
 	 * bare-foreign-table path the outer alias is not known yet — derive it
 	 * from the level-1 Vars in the conjuncts first: all outer references must
-	 * name ONE rtable entry, whose RTE must itself be a foreign table (the
-	 * correlation keys join the outer rows to the inner aggregate; the
-	 * subselect reads the inner table only).
+	 * name ONE rtable entry, whose RTE must itself be one of this extension's
+	 * foreign tables (the correlation keys join the outer rows to the inner
+	 * aggregate; the subselect reads the inner table only).
 	 */
 	if (sq->jointree->quals == NULL)
 		return decl(__LINE__);

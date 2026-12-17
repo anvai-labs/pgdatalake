@@ -341,12 +341,27 @@ def main():
                         LANGUAGE sql STABLE AS 'SELECT * FROM events_other';
                 """)
                 check_plan(q1_body("events_other_f()", "id"), expect_subplan=True)
+                # The walk descends into views, subqueries and sublinks of
+                # the body; a lakehouse-only view still rewrites.
+                sql(name, """
+                    CREATE VIEW events_other_v AS SELECT * FROM events_other;
+                    CREATE VIEW events_v AS SELECT * FROM events;
+                """)
+                check_plan(q1_body("events_other_v", "id"), expect_subplan=True)
+                check_plan(q1_body("(SELECT * FROM events_other)", "id"), expect_subplan=True)
+                check_plan(q1_shape.replace(
+                    "FROM events GROUP BY",
+                    "FROM events WHERE EXISTS (SELECT 1 FROM events_other) GROUP BY"),
+                    expect_subplan=True)
+                check_plan(q1_shape.replace("FROM events GROUP BY", "FROM events_v GROUP BY"),
+                           expect_subplan=False)
                 # declines above: other_q6, outer, bare inner, CTE body,
                 # parent on both sides, inner parent, outer parent, the two
                 # mixed bodies, the sibling CTE, the local parent, the
-                # partitioned table and the function (the ONLY forms and the
-                # local join are rewrites)
-                other_controls = 13
+                # partitioned table, the function, and the view, subquery
+                # and sublink (the ONLY forms, the local join and the
+                # lakehouse-only view are rewrites)
+                other_controls = 16
                 print("other-handler decline: checked", flush=True)
             else:
                 other_controls = 0
