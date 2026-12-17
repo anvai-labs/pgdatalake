@@ -331,7 +331,7 @@ cancellation, backend exit and rescan at the original pin. Its versioned
 and storage requests. The paired q35 receipt tooling is merged too (#142, on
 2026-12-07). Its named SF1 and SF10 measurements were taken on 2026-12-11 on
 both host profiles, five samples per arm (spec 19 §6.4). The counted origin
-operations are the same either way; it cuts the median at SF10 from 570.8 s
+operations were the same either way at that commit (a 2026-12-17 rerun differs in range GETs; spec 19 §2); it cuts the median at SF10 from 570.8 s
 to 35.7 s on `wsl2-dev` and from 1,418.7 s to 72.1 s on `dataserver3`.
 [File-open receipt](modules/fixtures/file-open-benchmark.json) ·
 [Paired q35 receipt tooling](https://github.com/anvai-labs/pgdatalake/pull/142) ·
