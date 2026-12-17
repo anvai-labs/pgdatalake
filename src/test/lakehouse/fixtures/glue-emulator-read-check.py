@@ -134,6 +134,7 @@ def exercise(ready, directory, stream_host=None):
     from release_selection import exercise as release_checks
 
     from recorded_stream_check import exercise_stream
+    from embedded_reader_fixture import check_decode_batches, decode_fixture
 
     endpoint = ready["endpoint_url"]
     account, key, secret, session, s3, glue = clients(ready)
@@ -172,6 +173,13 @@ def exercise(ready, directory, stream_host=None):
     second_route = dict(options, table=GlueTable(glue, account, "sales", "control"),
                         published_root=other["StorageDescriptor"]["Location"])
     portable[control["table"]["snapshot_id"]] = glue_rows(control, second_host, witness, second_route)
+
+    sample = decode_fixture()
+    target, digest = publish_fixture(s3, glue, account, sample, directory.parent / "decode", "decode")
+    decode_host = replace(host, binding_id="decode", table_uuid=sample["table"]["table_uuid"])
+    route = dict(options, table=GlueTable(glue, account, "sales", "decode"),
+                 published_root=target["StorageDescriptor"]["Location"])
+    check_decode_batches(sample, decode_host, "catalog", "manifest_list_sha256", digest, scan_glue, **route)
 
     terminal = exercise_stream(vector, directory.parent / "stream", s3, glue, account,
                                publish_fixture, options, stream_host)

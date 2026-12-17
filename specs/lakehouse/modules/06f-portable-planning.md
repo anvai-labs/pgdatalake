@@ -211,6 +211,15 @@ Arrow C stream interface. The Rust Arrow conversion creates a one-batch
 stream per callback. Repeated callbacks and converting a value histogram
 to Python objects are separate costs. Measure both before changing ABI.
 
+**Configured pulls · 2026-12-16.** Use `--decode-batch-rows` to vary
+the [shared decoder request](../23-reader-reuse.md#parquet-decode-batches)
+in the embedded arm. Keep `--window-rows` fixed across both arms to
+separate decoder and consumer changes. Record the request (`null` for
+the Reader default), observed callbacks and installed artifact identities.
+The [one-wheel control](fixtures/python-decode.md#local-projection)
+replaces the disposable build for new runs. The original samples remain
+evidence for their original binaries.
+
 **Next experiment.** Preserve the small first pull for interactive jobs.
 For explicit full scans, test larger native batches with a byte ceiling
 and deterministic backoff on wide or variable-width projections. Respect

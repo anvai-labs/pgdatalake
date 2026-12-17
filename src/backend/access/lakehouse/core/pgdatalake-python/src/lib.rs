@@ -16,9 +16,9 @@ use pgdatalake_core::{
             S3DataValidatorLimits, S3DataValidators,
         },
         s3_run::S3PublishedTable,
-        IntegerComparison, IntegerCondition, IntegerPredicate, IntegerSet, ReadCancellation,
-        ReadWindowGrowth, ReaderAdmission as CoreAdmission, RetainedBatch, StorageCredentials,
-        VisibleReadError,
+        DecodeBatchRows, IntegerComparison, IntegerCondition, IntegerPredicate, IntegerSet,
+        ReadCancellation, ReadWindowGrowth, ReaderAdmission as CoreAdmission, RetainedBatch,
+        StorageCredentials, VisibleReadError,
     },
     storage::StorageError,
 };
@@ -112,6 +112,17 @@ struct Host {
     max_bytes: usize,
     #[serde(default)]
     read_window_growth: ReadWindowGrowth,
+    #[serde(default, deserialize_with = "decode_batch_rows")]
+    decode_batch_rows: DecodeBatchRows,
+}
+
+fn decode_batch_rows<'de, D: serde::Deserializer<'de>>(
+    input: D,
+) -> Result<DecodeBatchRows, D::Error> {
+    let rows = usize::deserialize(input)
+        .map_err(|_| serde::de::Error::custom("expected an integer for decode_batch_rows"))?;
+    DecodeBatchRows::new(rows)
+        .ok_or_else(|| serde::de::Error::custom("decode_batch_rows outside the reader limits"))
 }
 
 impl Host {
@@ -281,7 +292,8 @@ impl Worker {
                 .map(PruningTerm::predicate)
                 .collect(),
         )
-        .with_read_window_growth(self.host.read_window_growth);
+        .with_read_window_growth(self.host.read_window_growth)
+        .with_decode_batch_rows(self.host.decode_batch_rows);
         if let Some(owner) = &self.admission {
             options = options.with_admission(owner);
         }

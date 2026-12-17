@@ -1,5 +1,16 @@
 # Embedded published Iceberg reader
 
+**Python decode target · 2026-12-16.** Both `scan_local` and `scan_glue`
+take an optional keyword `decode_batch_rows` per scan. Omission or `None`
+delegates to the [shared reader policy](../23-reader-reuse.md#parquet-decode-batches).
+Validate an explicit integer with Rust's `DecodeBatchRows::new` before
+authorization or I/O. Apply it to `RunReadOptions` only. Keep the recorded
+pin, cache identity, pruning and admission independent of the request.
+A host accumulating many rows may request larger primitive pulls. A host
+that stops early or needs frequent cancellation checks should start with
+the default. Qualify each route by checking values, callback sizes and
+rejection before access. Do not infer remote traffic from callback count.
+
 **Local Glue recovery · 2026-12-14.** The optional Python
 [assignment adapter](01e-catalog-run-design.md#local-glue-selection--2026-12-14)
 retains a bounded publication in the same transaction as its winning

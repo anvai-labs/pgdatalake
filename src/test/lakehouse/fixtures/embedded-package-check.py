@@ -127,6 +127,19 @@ def check_membership_files(root):
         assert rows == candidates, rows
 
 
+def check_local_batches(root):
+    from embedded_reader_fixture import check_decode_batches, decode_fixture
+    from pgdatalake_embedded import Enrollment, scan_local
+
+    vector = decode_fixture()
+    pointer = materialize(vector, root)
+    digest = sha256(pointer.read_bytes()).hexdigest()
+    host = Enrollment("installation", "publisher", "local", "orders", 7, vector["table"]["table_uuid"])
+    check_decode_batches(vector, host, "static_metadata", "sha256", digest, scan_local,
+                         directory=root, published_root=root.as_uri(), metadata_uri=pointer.as_uri(),
+                         metadata_sha256=digest)
+
+
 def read(root, published_root, pointer):
     from pgdatalake_embedded import Enrollment, RecordedRun, S3DataValidatorLimits, scan_local
 
@@ -195,6 +208,7 @@ def read(root, published_root, pointer):
     check_recorded_coverage(scan, 7, receipt["rows"])
     with tempfile.TemporaryDirectory() as tmp:
         check_membership_files(Path(tmp) / "int32")
+        check_local_batches(Path(tmp) / "decode")
     cases.append("completed_coverage")
     revoked = []
     try:
