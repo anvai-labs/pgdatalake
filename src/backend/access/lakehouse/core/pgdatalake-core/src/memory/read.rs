@@ -17,6 +17,19 @@ pub(crate) struct ReadBudget {
 }
 
 impl ReadBudget {
+    #[cfg(test)]
+    pub(crate) fn for_test(bytes: u64) -> Arc<Self> {
+        Arc::new(Self {
+            available: AtomicU64::new(bytes),
+            _permit: ExecutionPermit::take(0).unwrap(),
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn free(&self) -> u64 {
+        self.available.load(Ordering::Relaxed)
+    }
+
     pub(crate) fn start(
         interrupt: Option<&ReadInterrupt>,
     ) -> Result<Option<Arc<Self>>, StorageError> {
@@ -31,6 +44,23 @@ impl ReadBudget {
             available: AtomicU64::new(MINIMUM_WINDOW),
             _permit: permit,
         })))
+    }
+
+    /// Optional assembly must fit its destination inside the existing
+    /// window. Never ask the owner for credit just to keep a prefix alive.
+    pub(crate) fn claim_local(self: &Arc<Self>, bytes: u64) -> Option<BufferPermit> {
+        self.available
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |free| {
+                free.checked_sub(bytes)
+            })
+            .ok()?;
+        Some(BufferPermit {
+            _debit: Some(WindowDebit {
+                budget: Arc::clone(self),
+                bytes,
+            }),
+            _extra: None,
+        })
     }
 
     pub(crate) fn claim(self: &Arc<Self>, bytes: u64) -> Result<BufferPermit, StorageError> {
