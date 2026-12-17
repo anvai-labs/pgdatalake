@@ -6,9 +6,9 @@ Reader and Writer for partition-local transformations and actions, after
 the model of Spark's `mapInArrow` and `foreachPartition`. Every host can
 use it: embedded Rust, Python, ProximaDB and pgdatalake. Leave joins,
 grouped aggregation, sorting, windows, shuffle and any scheduler with the
-host. This amends [06g](06g-arrow-transforms.md) and
-[01k](01k-execution-decision.md), and refines the delivery order of
-[06e](06e-lake-io-transition.md) and [06f](06f-portable-planning.md).
+host. This amends [06g](06g-arrow-transforms.md),
+[01k](01k-execution-decision.md) and [06a](06a-release-contract.md), and
+refines the delivery order of [06e](06e-lake-io-transition.md).
 No default, package or consumer pin changes.
 
 ## How the hosts use the Reader today
@@ -36,7 +36,7 @@ Observed at ProximaDB develop `f528e1788` and pgdatalake `5b4588d7017`.
 | --- | --- | --- |
 | SQL text, binding, type coercion, logical and physical optimization | DataFusion | `native_tiles/mod.rs` imports DataFusion's physical optimizer rules and sets one target partition |
 | Expression and aggregate evaluation inside native operators | DataFusion `PhysicalExpr` and accumulators | `native_tiles/join.rs`, `reduce.rs`, `average.rs` |
-| Join, reduce, order and window operators | ProximaDB native, about 6k lines excluding tests, including casts and scales | `src/datafusion/native_tiles/` |
+| Join, reduce, order and window operators | ProximaDB native; the `native_tiles` directory is about 6k lines excluding tests | `src/datafusion/native_tiles/` |
 | Governed pinned scan producing visible Arrow batches | Anvai Reader | `integrations/anvai-reader` at pgdatalake `4e6670fd3c3`, host features off |
 | Pinned Iceberg reads on the default server | ProximaDB's own reader | `crates/storage/proximadb-iceberg-engine`, `engine_adapters/pinned_iceberg.rs` |
 | Python DataFrame (select, filter, join, aggregate) | DataFusion, materialized by `collect` or `to_arrow` | `crates/binding/proximadb-embedded/src/python_dataframe.rs` |
@@ -64,7 +64,7 @@ Observed at ProximaDB develop `f528e1788` and pgdatalake `5b4588d7017`.
 | Optimizer (pushdown, pruning, join order) | Yes | File and row-group pruning, range planning | Pushdown into the scan only (F4) |
 | Join, aggregate, sort, window | Yes, with spill | Join build and integer aggregate experiments ([01k](01k-execution-decision.md)) | **No.** Delegate to the host engine. |
 | Repartition and exchange | Single process; distributed through Ballista | No | No. Hosts own distribution. |
-| Memory pool and spill manager | `MemoryPool`, `DiskManager` | `ReaderAdmission` ([02d](02d-embedded-published-reader.md#host-admission-for-recorded-reads--2026-12-14)), #381 ledger in PostgreSQL | **Port shape only** (F5). Policy stays in 21a. |
+| Memory pool and spill manager | `MemoryPool`, `DiskManager` | `ReaderAdmission` ([02d](02d-embedded-published-reader.md#host-admission-for-recorded-reads--2026-12-14)), the [21a ledger](21a-instance-ranges.md#memory-budget--2026-12-15) in PostgreSQL | **Port shape only** (F5). Policy stays in 21a. |
 | Partition streams on a runtime | `execute_stream_partitioned` on Tokio | Pull iterator and synchronous callback | **Yes** (F1, F6) |
 | Batch transforms over user functions | Scalar, aggregate and window UDFs | Synchronous callback per batch | **Yes, with declared schema and isolation** (F7) |
 | Partition actions with attempt and idempotency semantics | No | No | **Yes** (F8) |
@@ -112,6 +112,7 @@ flowchart TB
     TI["Iceberg table protocol"]
     FM["Parquet, Puffin, Avro codecs"]
     CA["validated range cache"]
+    PL["pure planning: anvai-io-plan"]
   end
   subgraph K["Contracts and ports"]
     CT["pins, ScanUnit, receipts, refusals, capabilities, expression subset"]
@@ -119,7 +120,10 @@ flowchart TB
   end
   PG --> CAPI --> R
   PY --> PYB --> FR
+  PYB --> R
   RS --> FR
+  RS --> R
+  H --> CP
   PX --> FR
   PX --> R
   FR --> R
@@ -129,6 +133,7 @@ flowchart TB
   R --> CA
   W --> FM
   CP --> TI
+  R --> PL
   R --> PT
   W --> PT
   CA --> PT
@@ -150,16 +155,20 @@ flowchart TB
    implements them over its DSM ledger and interrupt rules. ProximaDB
    adapts them to its runtime.
 3. **Port threading contract.** Every port implementation is `Send` and
-   `Sync`, never blocks indefinitely, and refuses with a typed error when
-   it cannot answer. Any `Spawn` thread may call it. The PostgreSQL
-   implementations never call backend functions from a helper thread.
-   They answer from shared memory or atomics, or refuse.
+   `Sync`, never waits for capacity, and refuses with a typed error when
+   it cannot answer. Bounded I/O with a timeout is allowed, as in 02d.
+   Any `Spawn` thread may call it. The PostgreSQL implementations never
+   call backend functions from a helper thread. The PostgreSQL Admission
+   implementation reserves credit from the 21a ledger on the backend
+   thread, then sub-allocates it to helper threads with atomics and
+   refuses when that credit runs out. Helper threads never talk to the
+   ledger owner, which keeps its one-request-per-backend rule.
 4. **The Frame is narrow.** Operators keep one input partition and one
    output partition. Wide operators produce a handoff, never an
    implementation: the host receives a stream or a ScanUnit set.
 5. **No scheduler.** The Frame runs one ScanUnit at a time on the
    caller's thread through `run_partition`. The Python binding drains
-   units serially in ScanUnit order by default. Hosts own any parallel
+   units serially in ScanUnit order. Hosts own any parallel
    loop, placement, retry and exchange. A parallel local runner remains
    deferred under [01k](01k-execution-decision.md) until a measured gap
    survives its comparisons.
@@ -171,16 +180,16 @@ acceptance vector below.
 
 | # | Item | Layer | First failure to exercise |
 | --- | --- | --- | --- |
-| F1 | **Arrow contract.** The Rust API supports one `arrow` crate major at a time, today 60. It moves to a new major only after ProximaDB's DataFusion pin moves, in a new Lake I/O release line. The previous line stays supported until the 06a matrix retires it. Within one binary, Rust Arrow types never cross `arrow` majors. Different majors meet only through the Arrow C Stream interface. Python exports a pull stream through `__arrow_c_stream__`. | Contracts, bindings | A consumer on another major links two `arrow` versions and passes a batch across them. Require the C Stream path. Drop the stream mid-batch and check retention. |
-| F2 | **ScanUnit.** A serializable, versioned partition **minted only by the host that authorized the statement**: pin, a digest of the ordered authorized inventory after pruning, a half-open tile interval over that inventory, projection by field ID, a predicate-evidence digest, a stable partition ID, the statement and attempt epoch, a grant generation reference, an expiry and a binding tag the minting host can verify. No credentials or cache keys. Each executor verifies the tag through the Authority port, rechecks the live grant, re-derives the inventory from the pin and compares the digest before any I/O. This is the 01g run-bound descriptor together with its host-issued split ticket ([01k](01k-execution-decision.md)). | Contracts | Refuse before I/O: revoked grant, changed pin, an interval over a different inventory, an overlapping or widened interval, a tampered projection or tag, an expired unit, and a unit presented under another enrollment. |
-| F3 | **Frame plan.** Closed operator set: scan, filter, project, cast, limit, map, write, foreach. Version the plan encoding. Unknown required operators refuse. | Frame | A limit pushed across an inexact filter or a cardinality-changing map. A filter on a field dropped from the output. |
-| F4 | **Expression subset.** Extend the 02g typed predicate model into evaluable filter and projection expressions over Arrow compute kernels. Each expression declares exactness and SQL NULL semantics. Translations to DataFusion `Expr`, PostgreSQL quals and ProximaDB `LogicalNode` are one-way and tested against vectors. Do not create a separate IR. Each operation enters the shared Frame only after two hosts pass its vectors ([06g step 2](06g-arrow-transforms.md#order-owners-and-acceptance-tests)). Until then the host evaluates it. | Contracts, Frame | Decimal overflow, timestamp zones, collation and three-valued logic differ from the host. Decline before reading. |
-| F5 | **Admission port shape.** Generalize 02d `ReaderAdmission` (streams, batches, bytes) into a port with reserve, shrink and release. Calls never block and refuse with `Unavailable`. A consumer can be asked to release evictable bytes. Ratios, borrowing and evictable shares are [21a](21a-instance-ranges.md#memory-budget--2026-12-15) policy, decided after its measurements. Retained Reader batches stay under `ReaderAdmission` and outside the 21a cap until 21a decides otherwise. No spill format is introduced ([01k](01k-execution-decision.md)). A batch guard releases its charge on drop. Arrow's `Buffer::claim` needs arrow-buffer's `pool` feature and cannot refuse, so it may only account after a successful reservation. A buffer has one claimant: DataFusion's `ArrowMemoryPool` re-claims and replaces the charge. `Buffer::from_custom_allocation` is `unsafe` and stays out of scope under [RULES §4](../RULES.md). Accounting for slices that outlive their batch guard is open for 21a. | Ports | A refused reservation leaves no partial allocation. A retained batch keeps its charge until dropped. A host re-claim does not double count. |
-| F6 | **Runtime and cancellation port.** No internal thread pool. Decode on the caller or on a host `Spawn`. Async I/O through the host runtime. A blocking adapter for PostgreSQL and Python. | Ports | Nested Tokio runtime. A backend callback on a helper thread. Cancellation while a fill is in flight. |
+| F1 | **Arrow contract.** The Rust API supports one `arrow` crate major at a time, today 60. It moves to a new major only after ProximaDB's DataFusion pin moves, in a new Lake I/O release line. The previous line stays supported until the 06a matrix retires it. Within one binary, Rust Arrow types never cross `arrow` majors. Different majors meet only through the Arrow C Stream interface. Importing a C stream needs `unsafe`, so the import lives in the bindings crate's single `ffi.rs` ([RULES §4](../RULES.md#4-code-style)). Python exports a pull stream through `__arrow_c_stream__`. | Contracts, bindings | A consumer on another major links two `arrow` versions and passes a batch across them. Require the C Stream path. Drop the stream mid-batch and check retention. |
+| F2 | **ScanUnit.** A serializable, versioned partition **minted only by the host that authorized the statement or job**: pin, a digest of the ordered authorized inventory after deterministic manifest-level pruning (optional Bloom, page-index and runtime join pruning stay out of the digest), a half-open tile interval over that inventory, projection by field ID, a predicate-evidence digest, a stable partition ID, the statement and attempt epoch, a grant generation reference, an expiry and a binding tag the minting host can verify. No credentials or cache keys. The tag binds the epoch, so a retry under a new epoch needs a freshly minted unit. Each executor verifies the tag through the Authority port and rechecks the live grant. It then checks the inventory digest against an inventory it trusts: one re-derived from the pin, or one exported by the same host, such as the leader's DSM plan export for PostgreSQL parallel workers ([02](02-iceberg-reader.md)). All of this happens before any data-object request. This is the 01g run-bound descriptor together with its host-issued split ticket ([01k](01k-execution-decision.md)). | Contracts | Refuse before any data-object request: revoked grant, changed pin, an interval over a different inventory, an overlapping or widened interval, a tampered projection or tag, an expired unit, and a unit presented under another enrollment. |
+| F3 | **Frame plan.** Closed operator set: scan, filter, project, cast, per-partition limit, map, write, foreach. A global limit is the host's, or the serial driver's. Version the plan encoding. Unknown required operators refuse. | Frame | A limit pushed across an inexact filter or a cardinality-changing map. A filter on a field dropped from the output. |
+| F4 | **Expression subset.** Extend the 02g typed predicate model into evaluable filter and projection expressions over Arrow compute kernels. Each expression declares exactness and SQL NULL semantics. Translations run one way, from a host expression into the subset: from DataFusion `Expr` (ProximaDB's logical IR under its ADR-097 D1) and from PostgreSQL quals. Each is tested against vectors, and anything untranslatable stays with the host. Do not create a separate IR. Each operation enters the shared Frame only after two hosts pass its vectors ([06g step 2](06g-arrow-transforms.md#order-owners-and-acceptance-tests)). Until then the host evaluates it. | Contracts, Frame | Decimal overflow, timestamp zones, collation and three-valued logic differ from the host. Decline before reading. |
+| F5 | **Admission port shape.** Generalize 02d `ReaderAdmission` (streams, batches, bytes) into a port with reserve, shrink and release. Calls never wait for capacity and refuse with `Unavailable`. A consumer can be asked to release evictable bytes. Ratios, borrowing and evictable shares are [21a](21a-instance-ranges.md#memory-budget--2026-12-15) policy, decided after its measurements. Retained Reader batches stay under `ReaderAdmission` and outside the 21a cap until 21a decides otherwise. No spill format is introduced ([01k](01k-execution-decision.md)). Keep 02d's owner-held reservation: each Reader buffer owns its reservation, so a retained buffer or slice keeps the charge after the stream closes, without `unsafe` or arrow-buffer's `pool` feature. Hosts do not `Buffer::claim` Reader buffers; a host that must account them in its own pool receives the charge from the adapter, which releases the Reader's. DataFusion claims buffers only under its opt-in `arrow_buffer_pool` feature. `Buffer::from_custom_allocation` is `unsafe` and stays out of scope under [RULES §4](../RULES.md#4-code-style). | Ports | A refused reservation leaves no partial allocation. A retained slice keeps its charge until dropped. A charge transferred to a host is counted once. |
+| F6 | **Runtime and cancellation port.** No internal thread pool. Decode on the caller or on a host `Spawn`. Async I/O through the host runtime once the port exists. Until Group 4 passes, the 02d rule stands: the Reader owns a process-wide current-thread runtime and refuses inside an entered runtime. A blocking adapter for PostgreSQL and Python. | Ports | Nested Tokio runtime. A backend callback on a helper thread. Cancellation while a fill is in flight. |
 | F7 | **Batch transforms.** `map_batches` and `map_partitions` with a declared output schema and byte and batch credits. In-process for trusted code. Otherwise through a host `Isolate` port that runs the map over Arrow IPC in a host-owned worker. The host admits shared-memory bytes through Admission before mapping them. | Frame, bindings | Wrong output type, unbounded retention in a callback, abandoned iterator, failure after partial output, isolated worker death. |
 | F8 | **Partition actions.** `foreach` and `foreach_partition` run once per partition attempt, including empty partitions. Distinguish attempt ID from a stable sink idempotency key. No automatic retry for arbitrary effects. | Frame | Lost acknowledgment, duplicate attempt, fenced commit, under [07](../07-transactions.md). |
 | F9 | **Writer sink.** Each partition writes immutable data files and returns receipts. Commit preparation turns receipts into a protocol change. The host performs the conditional commit and remains the commit authority, following Spark's data writer and batch commit split. | Writer, commit preparation | Commit fails after files exist. Partial output must stay invisible through the old pin. |
-| F10 | **Execution evidence.** Report which operators ran in the Frame, which were handed to the host, and any decline. Never count a host fallback as a native run, matching ProximaDB [ADR-101](https://github.com/anvai-labs/proximaDB/blob/f528e178821bb31494c25a9299115f0d68a98efc/docs/12-design/adr/ADR-101-native-plan-evidence.adoc). | Frame | A declined native operator silently executed elsewhere. |
+| F10 | **Execution evidence.** Report which operators ran in the Frame, which were handed to the host, and any decline. Never count a host fallback as a native run. A declined fragment is never retried silently through another engine, as in ProximaDB [ADR-101](https://github.com/anvai-labs/proximaDB/blob/f528e178821bb31494c25a9299115f0d68a98efc/docs/12-design/adr/ADR-101-native-plan-evidence.adoc). | Frame | A declined native operator silently executed elsewhere. |
 
 Freeze the designs of F1, F2 and F5 before extracting the Reader crate.
 Group 4 implements the ports before Group 5 extracts it.
@@ -216,20 +225,21 @@ Letters there remain valid.
 
 | Group | Deliverable | Depends on | Exit |
 | --- | --- | --- | --- |
-| 1 | This spec, 06e, 06g and 01k amendments, the embedded benchmark specification, and ProximaDB ADR proposals below | None | Reviewed decisions for F1, F2, F5 |
-| 2 | Baselines before refactoring: Python against DuckDB ([06f](06f-portable-planning.md#embedded-demonstration-contract)), the PostgreSQL SF10 rig, the ProximaDB native path. Record build size and compile time of the Reader profile. | None | Retained samples and build hashes |
-| 3 | Contracts crate: pins, refusals, capabilities, ScanUnit, expression subset. Vector fixture files for F1, F2 and F4. `anvai-io-plan` already exists. | 1 | Compile-fail checks forbid host, Arrow-major or I/O dependencies |
-| 4 | Ports: Admission (generalizing `ReaderAdmission`, with the #381 ledger as one implementation), Authority, Cancel, ObjectIo, Spawn, Isolate, Meter | 1, 3 | Each host implements the ports it uses and passes the F5 and F6 vectors |
+| 1 | This spec, 06a, 06e, 06g and 01k amendments, the embedded benchmark specification, and ProximaDB ADR proposals below | None | Reviewed decisions for F1, F2, F5 |
+| 2 | Baselines before refactoring: Python against DuckDB ([06f](06f-portable-planning.md#embedded-demonstration-contract)), the PostgreSQL SF10 rig, the ProximaDB native path. Record build size and compile time of the Reader profile. | None | Retained samples and build hashes, with [RULES §10.1](../RULES.md#101-benchmark-cost-reporting-2026-12-15) cost receipts |
+| 3 | Contracts crate: pins, refusals, capabilities, ScanUnit, expression subset. Fixture files for every vector below. `anvai-io-plan` already exists. | 1 | Compile-fail checks forbid host, Arrow-major or I/O dependencies |
+| 4 | Ports: Admission (generalizing `ReaderAdmission`, with the 21a ledger as one implementation, per decision 3), Authority, Cancel, ObjectIo, Spawn, Isolate, Meter | 1, 3 | Each host implements the ports it uses and passes the F5 and F6 vectors |
 | 5 | Reader and Writer crates, Writer separated from commit preparation, compatibility re-exports in pgdatalake-core | 3, 4 | Separate locked graphs per host, 02d oracle on each |
 | 6 | Frame crate F3, F4, F7, F8, F10, `run_partition`, Python Frame | 5 | Frame acceptance vectors below |
-| 7 | Performance comparison before and after extraction, kept as a CI ratchet | 2, 5, 6 | No regression beyond noise on matched inputs |
+| 7 | Performance comparison before and after extraction, kept as a CI ratchet | 2, 5, 6 | No regression beyond noise on matched inputs, with RULES §10.1 cost receipts |
 | 8 | Versioned artifacts, Arrow-major matrix, C ABI and qualification of all consumers ([06a](06a-release-contract.md)) | 7 | Release gate |
 | 9 | Dedicated `anvai-lake-io` repository | 8, plus evidence of an independent release cadence, licence and name clearance | Frozen single tree, identical fixtures |
 
 ### Frame acceptance vectors
 
 The vectors below are specifications today. Group 3 turns them into
-fixture files. Run each in Python, embedded Rust and the ProximaDB adapter
+fixture files. Run each in Python, embedded Rust, the ProximaDB adapter and,
+for the items PostgreSQL uses (F1, F2, F4, F5, F6, F9), the PostgreSQL host,
 on the same pinned input with deletes. Two oracles apply. PyIceberg plus
 Arrow judges data. A recording sink, an append-only, durably flushed log
 of attempt ID, partition ID, idempotency key and outcome, judges action
@@ -238,10 +248,10 @@ semantics.
 | Item | Vector and expected result |
 | --- | --- |
 | F1 | A batch passed from a different `arrow` major through the C Stream equals the oracle. Dropping the stream mid-batch releases its retention. |
-| F2 | Each refusal case in F2 fails before any object request, recorded by an independent request recorder. A valid unit replayed on another executor reads the same rows. |
-| F3 | A limit after an inexact filter returns exactly the host-filtered rows. A filter on a dropped field reads it internally and omits it from output. A cardinality-changing map blocks limit movement. |
+| F2 | Each refusal case in F2 fails before any data-object request, recorded by an independent request recorder. A PostgreSQL parallel worker verifies against the leader's export and makes no catalog request. A valid unit replayed on another executor reads the same rows. |
+| F3 | A per-partition limit after an inexact filter returns exactly the host-filtered rows, and the host's global limit over several partitions matches the oracle. A filter on a dropped field reads it internally and omits it from output. A cardinality-changing map blocks limit movement. |
 | F4 | Each expression matches the oracle including NULLs, or declines before reading on overflow, zone, collation or three-valued differences. |
-| F5 | A refused reservation leaves zero tracked bytes. A retained batch keeps its charge until dropped. A DataFusion re-claim leaves one charge, not two. |
+| F5 | A refused reservation leaves zero tracked bytes. A slice retained after the stream closes keeps its charge until dropped. A charge transferred to a host pool is counted once. Helper threads in PostgreSQL never contact the ledger owner. |
 | F6 | No nested runtime panics. No backend call occurs on a helper thread. Cancellation during a fill ends the scan with a cancellation error and releases its reservation. |
 | F7 | `map_batches` returning zero, one and many batches matches the oracle, including empty input with the declared schema. A wrong output type, a callback exceeding its credits and an isolated worker death each end the partition with a typed error and no partial result. |
 | F8 | `foreach_partition` on an empty partition records one invocation. A lost acknowledgment, a duplicate attempt and a fenced commit each leave exactly one effect per idempotency key in the recording sink. A grant revoked while a callback holds a batch is terminal, with no partial action acknowledged. |
@@ -260,6 +270,7 @@ Filed separately in ProximaDB under its convention. Listed here for review.
 | ADR-054 non-goal "no distributed MPP now" and the Ballista blueprint | Ballista distributes DataFusion plans, not native operators or Frame fragments | A later ADR chooses the substrate on evidence. Now require serializable ScanUnits and partition-aware operators. |
 | `native_tiles` runs one partition with its own pull scheduler | Implementing `split_parallel` would not reach this path. The TD-OLAP-12 morsel scheduler is default-off and serves only the Parquet scan operator. | Make `native_tiles` scans multi-partition from Anvai tiles, or route them into the morsel scheduler, after disjoint coverage is proven. |
 | ADR-100 request meter, `IopsBudget` coalescing, ADR-085 warm tier | The Anvai S3 route uses its own transport and per-attempt meter, outside ADR-100's HTTP boundary | Implement the Meter port with the ADR-100 connector, so Anvai's object I/O goes through the metered client. Anvai receipts stay diagnostic and reconcile to ledger entries. |
+| ADR-097 D1: DataFusion `LogicalPlan` is the single logical IR | A Frame plan could become a second IR | The Frame fragment enters ProximaDB as a physical `ExecutionPlan` adapter over a ScanUnit. The Frame plan never replaces or extends the logical IR. |
 | Byte budgets: ADR-086 `CompactionMemoryBudget`, `native_tiles` limits and permits, `ReaderAdmission` | No budget spans execution, retained batches and caches. `proximadb-memory-pool` is an object pool. | Implement the F5 port over the existing budgets rather than a parallel mechanism. |
 
 ## Co-design across repositories
@@ -271,7 +282,7 @@ re-reconciliation in each consumer.
 
 ```text
             pgdatalake (public)                  owner of Lake I/O contracts
-   specs 00, 06a, 06e–06h, 01k, 21a, fixtures    Reader, Writer, Frame source
+   Lake I/O closure (Lock rule), fixtures       Reader, Writer, Frame source
         │ revision + file digests                PostgreSQL host
         ├──────────────────────────────┐
         ▼                              ▼
@@ -293,7 +304,7 @@ re-reconciliation in each consumer.
 | Step | Rule |
 | --- | --- |
 | Decide | Contract semantics change only in pgdatalake specs, under the [change protocol](00-integration-contracts.md#change-protocol). A consumer ADR can adopt, restrict or decline a contract. It cannot redefine one. |
-| Lock | The Lake I/O dependency closure is 06e, 06f, 06g, 06h, 01k and 21a, plus fixture files once Group 3 creates them. anvailake adds the closure to its contract lock at its next candidate advance. That advance moves every locked input to one revision and requires its release review. ProximaDB's adapter pins the same revision. anvaiops consumes Lake I/O only through ProximaDB's pinned crates and records that revision with each image. A consumer never depends on text outside its lock. |
+| Lock | The Lake I/O dependency closure is 06h and every specification it links or names as an owner: [RULES](../RULES.md), [00](00-integration-contracts.md), [01k](01k-execution-decision.md), [02c](02c-parquet-range-delivery.md), [02d](02d-embedded-published-reader.md), [02e](02e-read-window-policy.md), [02g](02g-predicate-evidence.md), [05d](05d-parquet-emission.md), [06a](06a-release-contract.md), [06e](06e-lake-io-transition.md), [06f](06f-portable-planning.md), [06g](06g-arrow-transforms.md), [07](../07-transactions.md), [21a](21a-instance-ranges.md) and [23](../23-reader-reuse.md), plus fixture files once Group 3 creates them. A change to 06h that adds a link extends the closure. anvailake adds the closure to its contract lock at its next candidate advance. That advance moves every locked input to one revision and requires its release review. ProximaDB's adapter holds its own pin; consumers check that it names the same revision. anvaiops consumes Lake I/O only through ProximaDB's pinned crates and records that revision with each image. A consumer never depends on text outside its lock. |
 | Verify | Each host runs the shared vectors against its own build and records revision, digests, lock graph and binary digest. A receipt from one host never qualifies another. |
 | Reconcile | A consumer decision that conflicts with a contract opens a pgdatalake spec change, not a local workaround. Record the conflict in the consumer's register until resolved. |
 | Retire | A superseded contract stays readable until every lock has moved. Remove it only after the last consumer advances. |
@@ -318,7 +329,7 @@ records are private.
 | Writer sink F9 | 06h, 05d, 07 | ADR-102 D2; ADR-097 D3 writer unchanged | none | none | Proposed |
 | Streaming seam | ProximaDB | ADR-102 D6, TD-LAKEIO-2 | none | none | Proposed |
 | One pinned Iceberg read path | 06e | TD-LAKEIO-1 | none | none | Proposed |
-| Distribution substrate | ProximaDB | ADR-102 D5 (deferred) | none | substrate-neutral; Ballista a disabled candidate | Open |
+| Distribution substrate | ProximaDB | ADR-102 D5 (deferred) | none | stays substrate-neutral until ProximaDB decides | Open |
 | Cache, coalescing and meter owners | 23, 02c, 02e | ADR-102 D7, TD-LAKEIO-3 | billing consumes reader meter events | hosted metering depends on the ADR-100 owner | Proposed |
 
 ## Alternatives considered

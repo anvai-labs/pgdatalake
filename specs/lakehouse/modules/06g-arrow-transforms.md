@@ -2,7 +2,9 @@
 
 **2026-12-16 · Proposed roadmap.** Ship a streaming Arrow path first.
 Anvai Lake I/O has a native scan path that can run without DataFusion
-or PostgreSQL. It is a reader, not an engine ([06h](06h-lake-io-frame.md#what-may-be-claimed)). A general relational engine needs additional operators,
+or PostgreSQL. It is a reader, not an engine
+([06h](06h-lake-io-frame.md#what-may-be-claimed)). A general relational
+engine needs additional operators,
 planning, execution and resource controls. Keep those responsibilities
 separate so a Python job can still install a small Reader.
 
@@ -35,7 +37,7 @@ checkout. Public builds have no dependency on that repository.
                                  |
                   optional shared Arrow kernels
                                  |
-                 host residuals and transformations
+       Frame partition transforms (06h), host residuals
                                  |
           local consumer / next operator / staged Writer
                                  |
@@ -92,7 +94,8 @@ its own adapter.
    the last reference, plus outputs and scratch, and release on error.
    PostgreSQL may use a kernel on visible rows when it proves equivalence.
    It must not run Python callbacks on a reader thread.
-3. **Transformation API (moved to the Frame by 06h).** Offer a declared-schema iterator map,
+3. **Transformation API (moved to the Frame by 06h).** Offer a
+   declared-schema iterator map,
    following Spark's [mapInArrow](https://spark.apache.org/docs/latest/api/python/reference/pyspark.sql/api/pyspark.sql.DataFrame.mapInArrow.html)
    model. Input and output batch boundaries and row counts may differ.
    Test zero, one and many outputs per batch, wrong types, excess memory,

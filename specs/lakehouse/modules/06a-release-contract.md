@@ -86,3 +86,19 @@ locks and add nested I/O provenance. Keep private deployment acceptance outside
 public CI. Require two public hosts on the complete physical oracle in 02d
 before proposing standalone extraction. Do not move an execution package
 under 01k. Require separate Writer receipts before exposing a portable writer.
+
+**2026-12-17 · Amended by [06h](06h-lake-io-frame.md).** The 01k deferral
+covers the 01f to 01j scheduler, exchange, sharing and aggregate
+packages. 06h moves only the ScanUnit contract (01g's descriptor with its
+split ticket) and a narrow optional Frame into Anvai Lake I/O. The Frame
+is a third optional capability family beside Reader and Writer, with its
+own receipts and its own qualification.
+
+## Superseded
+
+**2026-12-17 · Two capability families and no 01k package move.** This
+module listed Reader and Writer as the only Anvai Lake I/O families and
+said not to move an execution package under 01k.
+[06h](06h-lake-io-frame.md) adds the optional Frame family and moves the
+01g ScanUnit contract into the Lake I/O contracts crate. The other 01k
+packages stay deferred.

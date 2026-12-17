@@ -131,6 +131,15 @@ Use the existing [E1 to E3 handoff](02d-embedded-published-reader.md#work-packag
 These letters describe dependencies for this transition only. They do not
 renumber the [milestones](../12-roadmap.md).
 
+**2026-12-17 · Layering and Frame.** [06h](06h-lake-io-frame.md#revised-delivery-order)
+fixes the crate layers, the Arrow contract, the ScanUnit and the host
+ports before the Reader crate is extracted. Its Groups 3 to 5 refine
+step B, Group 8 refines step D and Group 9 refines step E. It adds an
+optional Frame for partition-local transforms that runs one ScanUnit on
+the caller's thread. Hosts keep every scheduler and exchange. This keeps
+the 01k deferral and the [statement](#owners-and-contracts) that package
+qualification needs no new scheduler or exchange.
+
 | Step and owner | First failure to exercise | Exit and what it unlocks |
 |---|---|---|
 | A · storage and qualification | Same-size replacement at the same path under a retained snapshot, then eviction or owner loss | Record the existing limitation. For each **new** shared profile require [generation evidence](#generation-evidence) on cold, warm, racing and reopened paths. Block unsupported exact reads. A narrow local rejection test alone cannot qualify a profile. |
@@ -295,13 +304,6 @@ permitted. Keep host pins and deployment unchanged until C and D.
 includes a native attachment built with host integration disabled.
 Host adoption still requires evidence for each built artifact,
 including grants, cancellation, retained batches and snapshot identity.
-
-**2026-12-17 · Layering and Frame.** [06h](06h-lake-io-frame.md)
-fixes the crate layers, the Arrow contract, the ScanUnit and the host
-ports before the Reader crate is extracted. It adds an optional Frame
-for partition-local transforms that runs one ScanUnit on the caller's
-thread. Hosts keep every scheduler and exchange. This keeps the 01k
-deferral and the statement above that package qualification needs none.
 
 **2026-12-16 · Stage B extraction.** [06f](06f-portable-planning.md)
 isolates file grouping inside the existing build. The combined host and
