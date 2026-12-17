@@ -7,7 +7,7 @@ from dataclasses import dataclass, replace
 from hashlib import sha256
 from itertools import product
 import json
-from math import ceil
+from statistics import median
 from pathlib import Path
 import random
 import sqlite3
@@ -259,9 +259,7 @@ def replay(cases, strategy, mode, *, shared=False, scratch_mib=0, observe=None, 
 def median_range_ms(samples):
     """Median, minimum and maximum in ms: at most three rounds support no
     tail percentile (RULES §10)."""
-    ordered = sorted(samples)
-    return [round(value / 1e6, 3) for value in
-            (ordered[ceil(len(samples) * 50 / 100) - 1], ordered[0], ordered[-1])]
+    return [round(value / 1e6, 3) for value in (median(samples), min(samples), max(samples))]
 
 
 def describe(cases):

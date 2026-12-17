@@ -456,15 +456,16 @@ separately.
   are the load waves of `scripts/perf/memory_budget/matrix.py`.
   The runners in `scripts/perf`, `scripts/qualification` and the timing
   fixtures in `src/test/lakehouse/fixtures` default to three or fewer;
-  `lakehouse_perf.py`, the `published_join*` runners and the reader-reuse
-  fixtures refuse more. Three runners keep a larger count because their
+  `lakehouse_perf.py`, the `published_join*` runners, the reader-reuse
+  fixtures and `managed-cut-pruning-scale.py` refuse more, and
+  `scripts/perf/test_sample_caps.py` checks each refusal. Three runners keep a larger count because their
   order design needs it, and each is a named exception:
 
   | Runner | Count per arm | Why |
   | --- | --- | --- |
   | `scripts/perf/embedded_pairs.py` | six alternating pairs after one warm-up pair | the two arms go first equally often; the 06f embedded comparison contract |
   | `src/test/lakehouse/fixtures/managed-projection-latency.py` | twelve pairs | two full rotations of the six case-position-order combinations (three cases × two orders) |
-  | `managed-cut-pruning-scale.py --profile-slots` | one block of four rounds (slot and ANALYZE controls) | four conditions balanced by position and predecessor |
+  | `src/test/lakehouse/fixtures/managed-cut-pruning-scale.py --profile-slots` | one block of four rounds (slot and ANALYZE controls) | four conditions balanced by position and predecessor |
 
   Paired runners alternate the first arm by attempt index; over an odd
   count one arm goes first once more often, which the fixed order makes

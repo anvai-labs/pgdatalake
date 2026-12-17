@@ -74,8 +74,12 @@ entries and 2,552,400 bytes on the cold tier under its 32 GiB budget.
   rotation and a corrupt disk extent. The original private controls retain
   their request counts.
 * Each cost trial opens new connections against an already warm owner.
-  The comparison uses private, shared, shared, private order. Only the
-  three repeats per group enter each warm median (six samples). With
+  This record used private, shared, shared, private order with four
+  repeats per group; repeat 0 is the cold fetch, so only the three later
+  repeats per group entered each warm median (six samples). The runner now
+  records three repeats per arm in one pass whose first arm alternates with
+  the client count ([RULES §10](../../../RULES.md#10-cloud-and-runtime-evidence)), so a replay has two warm repeats per
+  group and does not reproduce this record's sample count. With
   16 files and four fresh clients the private first wave fetched 276
   Parquet ranges and 146,927,656 bytes versus 64 ranges and 64 bytes.
   With both policies warm, both fetched 64 bytes per wave. Median elapsed

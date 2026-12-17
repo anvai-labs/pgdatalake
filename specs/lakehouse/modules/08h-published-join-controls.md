@@ -112,8 +112,9 @@ assignment, pool submission, worker startup on first use, SQL compilation,
 execution and final reduction. They exclude database setup and teardown,
 fixture creation, hashing, oracle work and validation. Cold means no
 derived tables. OS caches may be warm. CPU covers the process. File counts
-are logical inputs to SQL scans, not physical reads. Reported p95 and p99
-are both maxima at this sample size.
+are logical inputs to SQL scans, not physical reads. The recorded reports
+printed p95 and p99, which were both maxima at their sample size; the
+replay now prints the median and range ([RULES §10](../RULES.md#10-cloud-and-runtime-evidence)).
 
 A separate one-round pressure check at `--scale 8192 --rounds 1` finished
 44 of 48 cycles. Both host assignments ran out of memory on both retained
@@ -471,7 +472,7 @@ The host discards the first reply and reclaims the worker's scratch.
 
 ## Superseded
 
-2026-12-17 · The commands ran 15 join rounds, 10 pressure rounds and 5 batch rounds. RULES §10 caps a run at three timed samples per arm, and both runners now default to three; the recorded transcripts keep their counts.
+2026-12-17 · The commands ran 15 join rounds, 10 pressure rounds and 5 batch rounds. The join report printed p50/p95/p99 and now prints the median and range. RULES §10 caps a run at three timed samples per arm, and both runners now default to three; the recorded transcripts keep their counts.
 
 2026-12-15 · “Each engine must show some Parquet traffic even on refusal.”
 An individual compacted assignment can leave a lane with no files.

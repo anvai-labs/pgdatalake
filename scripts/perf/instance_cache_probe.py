@@ -892,7 +892,9 @@ def benchmark(db, traffic, expected):
             cur.execute(QUERY + "events")
             assert tuple(map(int,cur.fetchone())) == expected
     for clients in (1,4):
-        for shared in (False, True):  # RULES §10: three timed repeats per arm
+        # RULES §10: three timed repeats per arm; the first arm alternates
+        # with the client count (private first at one client, shared at four).
+        for shared in ((False, True) if clients == 1 else (True, False)):
             pool = [psycopg2.connect(dbname=db) for _ in range(clients)]
             try:
                 for conn in pool:

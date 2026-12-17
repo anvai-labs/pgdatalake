@@ -902,6 +902,8 @@ takes no read-window credit. Workers may join an existing owner.
 
 ## Superseded
 
+2026-12-17 · Decision evidence asked for p50/p95/p99 without qualification. RULES §10 caps per-arm timing samples at three, which report median and range; percentiles apply to the concurrent-session distributions.
+
 2026-12-16 · M1 and the first M2 header reuse change deferred growth
 under admission until overlapping buffers could be charged correctly.
 One complete projected range now has its own retention grant through
@@ -1047,7 +1049,8 @@ Independently verify row bags or ordered results and SQL types. Include
 many small files, a single large file, hot skew, disjoint ranges, repeated
 joins and short LIMIT scans, at one and multiple concurrent sessions.
 Report planning, first batch, decode, slot conversion, final SQL, throughput,
-p50/p95/p99, CPU, lock waits, peak unique memory, spill, duplicate requests,
+p50/p95/p99 of the concurrent-session distributions (per-arm timing samples
+report median and range, [RULES §10](../RULES.md#10-cloud-and-runtime-evidence)), CPU, lock waits, peak unique memory, spill, duplicate requests,
 validation, cache IPC bytes and cancellation latency. Hold equivalent
 admission across runs and include saturation and failed cases.
 
