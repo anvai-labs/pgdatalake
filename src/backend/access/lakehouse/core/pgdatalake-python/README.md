@@ -52,7 +52,10 @@ shared reader default, currently `budgeted`. Pass `off`, `on`, `auto`,
 the second controls Arrow delivery. Keep `off` for reproducing an historical
 baseline. Use `bulk` only when the caller expects to consume the whole input.
 Authorization, snapshot identity, byte admission and cancellation still apply
-to every policy.
+to every policy. Growth-window retention is separate from `max_bytes` and
+`ReaderAdmission` owned-output accounting. It can add up to 4 MiB per open
+file, so size host memory for both budgets. The PostgreSQL memory-budget
+admission policy is separate.
 
 The directory grant covers an immutable Iceberg graph. The host obtains its metadata SHA-256 from the publisher before the job. A generation callback returns the currently authorized integer or `None`. Each pull checks the grant. A callback exception stops delivery. The worker owns its sink policy if a later pull fails after a successful batch.
 

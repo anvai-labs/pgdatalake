@@ -742,7 +742,10 @@ impl StorageIo {
             parallel_small_ranges: false,
             range_prefetch_concurrency: 1,
             decode_batch_rows: crate::parquet::DecodeBatchRows::default(),
-            read_window_growth: ReadWindowGrowth::default(),
+            // Raw COW and rewrite handles have no host interrupt context.
+            // Keep their speculative I/O opt-in; published requests inherit
+            // the shared default at their public entry points instead.
+            read_window_growth: ReadWindowGrowth::Off,
             declared_len: None,
             data_lease: None,
             scoped_data_authority: None,
@@ -1499,18 +1502,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn storage_reader_inherits_shared_window_default() {
+    fn raw_storage_handles_remain_off_until_a_host_selects_policy() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().to_string_lossy().into_owned();
         let store = open_local_store(&root, true).expect("opted-in local store");
-        let io = StorageIo::from_store(Box::new(store), "test-default", None, None);
-        assert_eq!(io.read_window_growth, ReadWindowGrowth::default());
+        let io = StorageIo::from_store(Box::new(store), "test-raw-default", None, None);
+        assert_eq!(io.read_window_growth, ReadWindowGrowth::Off);
+        let io = io.with_read_window_growth(ReadWindowGrowth::Budgeted);
         assert_eq!(io.read_window_growth, ReadWindowGrowth::Budgeted);
-        assert_eq!(
-            io.with_read_window_growth(ReadWindowGrowth::Off)
-                .read_window_growth,
-            ReadWindowGrowth::Off
-        );
     }
 
     /// Step-1 attribution: the origin counters count provider requests at
