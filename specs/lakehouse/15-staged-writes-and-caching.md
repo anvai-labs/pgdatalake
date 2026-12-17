@@ -182,8 +182,10 @@ resource manager (RM_LAKEHOUSE_ID)**, not a bespoke sidecar log.
   (the delta is durable before COMMIT acks), **crash recovery** (startup
   replay reconstructs every unpublished delta — G2), **physical
   replication** (standbys replay deltas, so a promoted standby inherits
-  the delta — no operator procedure), and **PITR** (restore point
-  includes staged state).
+  the delta; publishing it afterwards follows the hold in
+  [06i](modules/06i-lake-compute-topology.md), "Recovery that can lose an
+  S2 tail", and 04a's cutover rule), and **PITR** (restore point includes
+  staged state).
 - Records larger than `XLogRecordMaxSize` chunk (records are chunked by
   XLogInsert machinery; the redo function reassembles — same contract
   bulk WAL records already follow).
@@ -1174,6 +1176,15 @@ written and failing (RULES §8).
 
 
 ## Superseded
+
+2026-12-17 · §3.2 said a promoted standby inherits the delta with "no
+operator procedure". The unpublished rows do come back with the WAL. A
+promotion or restore that lost the end of the WAL also leaves published
+carriers the recovered ledger does not know, so the first publish after it
+keeps the publisher off until they are reconciled
+([06i](modules/06i-lake-compute-topology.md), "Recovery that can lose an S2
+tail"; 04a's cutover rule: "Database restore and failover require a ledger
+with all send intents and single-writer fencing").
 
 2026-12-17 · §4.3.1 rule 1 reconciled a selected segment to any snapshot of
 this ledger that listed its id, rule 3 read any listed id as an overlap,
