@@ -35,6 +35,7 @@ discoverability): [catalog definition and admission](01a-catalog-contract.md) (0
 [FDW bounded staging — implemented](05c-fdw-bounded-staging.md) (05/07),
 [Anvai Lake I/O transition and switch gates](06e-lake-io-transition.md) (01/02/06/08),
 [portable planning and embedded comparison](06f-portable-planning.md) (02/06/08),
+[Arrow transformations and host responsibilities](06g-arrow-transforms.md) (01/02/05/06/08),
 [release contract](06a-release-contract.md) (06),
 [scoped read handoff](06b-scoped-read-handoff.md) (06),
 [governed published read](06c-governed-published-read.md) (06),

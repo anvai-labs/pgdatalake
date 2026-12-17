@@ -1,0 +1,1160 @@
+{
+  "both": {
+    "available_cpus": 16,
+    "cache": "OS page cache uncontrolled after oracle and warm-up",
+    "cells": [
+      {
+        "jobs": [
+          {"arm": "reader", "batches": 49, "cpu_ns": 177343795, "first_ns": 2989733, "job_ns": 306561675, "pair": 0, "peak_rss_kib": 98160, "read_bytes": 0, "result": {"digest": "104a375658d609dedac202de7bb3df0e8b7d18d8aee4d73c0d9b74b4e100aadd", "distinct": 1823, "nulls": 129850, "rows": 2880404}, "scan_ns": 177014403, "sink_ns": 141314650, "write_bytes": 0},
+          {"arm": "duck", "batches": 3, "cpu_ns": 254784631, "first_ns": 188778299, "job_ns": 538057287, "pair": 0, "peak_rss_kib": 155316, "read_bytes": 0, "result": {"digest": "104a375658d609dedac202de7bb3df0e8b7d18d8aee4d73c0d9b74b4e100aadd", "distinct": 1823, "nulls": 129850, "rows": 2880404}, "scan_ns": 356605096, "sink_ns": 140550419, "write_bytes": 0},
+          {"arm": "reader", "batches": 49, "cpu_ns": 168524650, "first_ns": 2804878, "job_ns": 292230664, "pair": 1, "peak_rss_kib": 98292, "read_bytes": 0, "result": {"digest": "104a375658d609dedac202de7bb3df0e8b7d18d8aee4d73c0d9b74b4e100aadd", "distinct": 1823, "nulls": 129850, "rows": 2880404}, "scan_ns": 168191880, "sink_ns": 133918513, "write_bytes": 0},
+          {"arm": "duck", "batches": 3, "cpu_ns": 240301803, "first_ns": 179693459, "job_ns": 501759628, "pair": 1, "peak_rss_kib": 155468, "read_bytes": 0, "result": {"digest": "104a375658d609dedac202de7bb3df0e8b7d18d8aee4d73c0d9b74b4e100aadd", "distinct": 1823, "nulls": 129850, "rows": 2880404}, "scan_ns": 336953751, "sink_ns": 131785655, "write_bytes": 0},
+          {"arm": "duck", "batches": 3, "cpu_ns": 233677763, "first_ns": 178867415, "job_ns": 497600554, "pair": 2, "peak_rss_kib": 155380, "read_bytes": 0, "result": {"digest": "104a375658d609dedac202de7bb3df0e8b7d18d8aee4d73c0d9b74b4e100aadd", "distinct": 1823, "nulls": 129850, "rows": 2880404}, "scan_ns": 334639624, "sink_ns": 129893314, "write_bytes": 0},
+          {"arm": "reader", "batches": 49, "cpu_ns": 166292014, "first_ns": 2910861, "job_ns": 292699124, "pair": 2, "peak_rss_kib": 98424, "read_bytes": 0, "result": {"digest": "104a375658d609dedac202de7bb3df0e8b7d18d8aee4d73c0d9b74b4e100aadd", "distinct": 1823, "nulls": 129850, "rows": 2880404}, "scan_ns": 166840811, "sink_ns": 132937515, "write_bytes": 0},
+          {"arm": "reader", "batches": 49, "cpu_ns": 167564371, "first_ns": 2897897, "job_ns": 293742011, "pair": 3, "peak_rss_kib": 98384, "read_bytes": 0, "result": {"digest": "104a375658d609dedac202de7bb3df0e8b7d18d8aee4d73c0d9b74b4e100aadd", "distinct": 1823, "nulls": 129850, "rows": 2880404}, "scan_ns": 168109066, "sink_ns": 134178820, "write_bytes": 0},
+          {"arm": "duck", "batches": 3, "cpu_ns": 243661256, "first_ns": 183001847, "job_ns": 513086237, "pair": 3, "peak_rss_kib": 155368, "read_bytes": 0, "result": {"digest": "104a375658d609dedac202de7bb3df0e8b7d18d8aee4d73c0d9b74b4e100aadd", "distinct": 1823, "nulls": 129850, "rows": 2880404}, "scan_ns": 345496131, "sink_ns": 135659698, "write_bytes": 0},
+          {"arm": "duck", "batches": 3, "cpu_ns": 237118881, "first_ns": 179621862, "job_ns": 504019385, "pair": 4, "peak_rss_kib": 155440, "read_bytes": 0, "result": {"digest": "104a375658d609dedac202de7bb3df0e8b7d18d8aee4d73c0d9b74b4e100aadd", "distinct": 1823, "nulls": 129850, "rows": 2880404}, "scan_ns": 340928681, "sink_ns": 134344085, "write_bytes": 0},
+          {"arm": "reader", "batches": 49, "cpu_ns": 165563629, "first_ns": 2838694, "job_ns": 290210961, "pair": 4, "peak_rss_kib": 98468, "read_bytes": 0, "result": {"digest": "104a375658d609dedac202de7bb3df0e8b7d18d8aee4d73c0d9b74b4e100aadd", "distinct": 1823, "nulls": 129850, "rows": 2880404}, "scan_ns": 166004649, "sink_ns": 132083398, "write_bytes": 0},
+          {"arm": "reader", "batches": 49, "cpu_ns": 164153989, "first_ns": 2861559, "job_ns": 289512580, "pair": 5, "peak_rss_kib": 98324, "read_bytes": 0, "result": {"digest": "104a375658d609dedac202de7bb3df0e8b7d18d8aee4d73c0d9b74b4e100aadd", "distinct": 1823, "nulls": 129850, "rows": 2880404}, "scan_ns": 164493816, "sink_ns": 131225128, "write_bytes": 0},
+          {"arm": "duck", "batches": 3, "cpu_ns": 238826977, "first_ns": 183394088, "job_ns": 513385407, "pair": 5, "peak_rss_kib": 155376, "read_bytes": 0, "result": {"digest": "104a375658d609dedac202de7bb3df0e8b7d18d8aee4d73c0d9b74b4e100aadd", "distinct": 1823, "nulls": 129850, "rows": 2880404}, "scan_ns": 346444751, "sink_ns": 135110864, "write_bytes": 0},
+          {"arm": "duck", "batches": 3, "cpu_ns": 237176458, "first_ns": 180803040, "job_ns": 503684099, "pair": 6, "peak_rss_kib": 155320, "read_bytes": 0, "result": {"digest": "104a375658d609dedac202de7bb3df0e8b7d18d8aee4d73c0d9b74b4e100aadd", "distinct": 1823, "nulls": 129850, "rows": 2880404}, "scan_ns": 339165087, "sink_ns": 132585138, "write_bytes": 0},
+          {"arm": "reader", "batches": 49, "cpu_ns": 165590988, "first_ns": 2938503, "job_ns": 295696219, "pair": 6, "peak_rss_kib": 98272, "read_bytes": 0, "result": {"digest": "104a375658d609dedac202de7bb3df0e8b7d18d8aee4d73c0d9b74b4e100aadd", "distinct": 1823, "nulls": 129850, "rows": 2880404}, "scan_ns": 165839127, "sink_ns": 132141708, "write_bytes": 0}
+        ],
+        "medians": {
+          "duck": {
+            "first_ns": 180248249.5,
+            "job_ns": 503851742.0,
+            "scan_ns": 340046884.0,
+            "sink_ns": 133464611.5
+          },
+          "reader": {
+            "first_ns": 2879728.0,
+            "job_ns": 292464894.0,
+            "scan_ns": 166422730.0,
+            "sink_ns": 132539611.5
+          }
+        },
+        "metadata_sha256": "919042986e9d29e639a760ee4ecd4e40dbb530c6b4f2976ade7281977779bed3",
+        "oracle": {
+          "field_id": 1,
+          "pyarrow": "23.0.1",
+          "pyiceberg": "0.10.0",
+          "result": {
+            "digest": "104a375658d609dedac202de7bb3df0e8b7d18d8aee4d73c0d9b74b4e100aadd",
+            "distinct": 1823,
+            "nulls": 129850,
+            "rows": 2880404
+          }
+        },
+        "schema_id": 0,
+        "snapshot_id": "5096839413293227580",
+        "table_uuid": "f77a5267-e4d1-4d47-b21f-b4a880b96691"
+      },
+      {
+        "jobs": [
+          {"arm": "reader", "batches": 490, "cpu_ns": 1598105471, "first_ns": 7416427, "job_ns": 1729569135, "pair": 0, "peak_rss_kib": 114096, "read_bytes": 0, "result": {"digest": "22c4faf5f334bf622628412048db6e4c506bbac30a26ff5617c4d99546f5a643", "distinct": 1823, "nulls": 1296458, "rows": 28800991}, "scan_ns": 1598655077, "sink_ns": 1276381795, "write_bytes": 0},
+          {"arm": "duck", "batches": 29, "cpu_ns": 1616583845, "first_ns": 183194436, "job_ns": 1885189472, "pair": 0, "peak_rss_kib": 173868, "read_bytes": 0, "result": {"digest": "22c4faf5f334bf622628412048db6e4c506bbac30a26ff5617c4d99546f5a643", "distinct": 1823, "nulls": 1296458, "rows": 28800991}, "scan_ns": 1721572327, "sink_ns": 1262498794, "write_bytes": 0},
+          {"arm": "reader", "batches": 490, "cpu_ns": 1593844503, "first_ns": 6906680, "job_ns": 1719701801, "pair": 1, "peak_rss_kib": 113964, "read_bytes": 0, "result": {"digest": "22c4faf5f334bf622628412048db6e4c506bbac30a26ff5617c4d99546f5a643", "distinct": 1823, "nulls": 1296458, "rows": 28800991}, "scan_ns": 1593290361, "sink_ns": 1268099649, "write_bytes": 0},
+          {"arm": "duck", "batches": 29, "cpu_ns": 1664974088, "first_ns": 181933424, "job_ns": 1929550779, "pair": 1, "peak_rss_kib": 173940, "read_bytes": 0, "result": {"digest": "22c4faf5f334bf622628412048db6e4c506bbac30a26ff5617c4d99546f5a643", "distinct": 1823, "nulls": 1296458, "rows": 28800991}, "scan_ns": 1759105681, "sink_ns": 1291822091, "write_bytes": 0},
+          {"arm": "duck", "batches": 29, "cpu_ns": 1596473318, "first_ns": 183251702, "job_ns": 1870028476, "pair": 2, "peak_rss_kib": 174336, "read_bytes": 0, "result": {"digest": "22c4faf5f334bf622628412048db6e4c506bbac30a26ff5617c4d99546f5a643", "distinct": 1823, "nulls": 1296458, "rows": 28800991}, "scan_ns": 1695749909, "sink_ns": 1243726439, "write_bytes": 0},
+          {"arm": "reader", "batches": 490, "cpu_ns": 1595118830, "first_ns": 6654691, "job_ns": 1721928233, "pair": 2, "peak_rss_kib": 114268, "read_bytes": 0, "result": {"digest": "22c4faf5f334bf622628412048db6e4c506bbac30a26ff5617c4d99546f5a643", "distinct": 1823, "nulls": 1296458, "rows": 28800991}, "scan_ns": 1592825041, "sink_ns": 1271201693, "write_bytes": 0},
+          {"arm": "reader", "batches": 490, "cpu_ns": 1588550835, "first_ns": 7946422, "job_ns": 1717416891, "pair": 3, "peak_rss_kib": 113772, "read_bytes": 0, "result": {"digest": "22c4faf5f334bf622628412048db6e4c506bbac30a26ff5617c4d99546f5a643", "distinct": 1823, "nulls": 1296458, "rows": 28800991}, "scan_ns": 1587161068, "sink_ns": 1263603591, "write_bytes": 0},
+          {"arm": "duck", "batches": 29, "cpu_ns": 1651208351, "first_ns": 185098243, "job_ns": 1918714508, "pair": 3, "peak_rss_kib": 173820, "read_bytes": 0, "result": {"digest": "22c4faf5f334bf622628412048db6e4c506bbac30a26ff5617c4d99546f5a643", "distinct": 1823, "nulls": 1296458, "rows": 28800991}, "scan_ns": 1752832248, "sink_ns": 1285399053, "write_bytes": 0},
+          {"arm": "duck", "batches": 29, "cpu_ns": 1651377672, "first_ns": 190573693, "job_ns": 1926298204, "pair": 4, "peak_rss_kib": 173724, "read_bytes": 0, "result": {"digest": "22c4faf5f334bf622628412048db6e4c506bbac30a26ff5617c4d99546f5a643", "distinct": 1823, "nulls": 1296458, "rows": 28800991}, "scan_ns": 1753215307, "sink_ns": 1279305625, "write_bytes": 0},
+          {"arm": "reader", "batches": 490, "cpu_ns": 1645145762, "first_ns": 6824781, "job_ns": 1774528981, "pair": 4, "peak_rss_kib": 113936, "read_bytes": 0, "result": {"digest": "22c4faf5f334bf622628412048db6e4c506bbac30a26ff5617c4d99546f5a643", "distinct": 1823, "nulls": 1296458, "rows": 28800991}, "scan_ns": 1642026840, "sink_ns": 1310372870, "write_bytes": 0},
+          {"arm": "reader", "batches": 490, "cpu_ns": 1688431093, "first_ns": 6771060, "job_ns": 1817569496, "pair": 5, "peak_rss_kib": 113856, "read_bytes": 0, "result": {"digest": "22c4faf5f334bf622628412048db6e4c506bbac30a26ff5617c4d99546f5a643", "distinct": 1823, "nulls": 1296458, "rows": 28800991}, "scan_ns": 1685197582, "sink_ns": 1330828556, "write_bytes": 0},
+          {"arm": "duck", "batches": 29, "cpu_ns": 1662104534, "first_ns": 188599375, "job_ns": 1941480316, "pair": 5, "peak_rss_kib": 173792, "read_bytes": 0, "result": {"digest": "22c4faf5f334bf622628412048db6e4c506bbac30a26ff5617c4d99546f5a643", "distinct": 1823, "nulls": 1296458, "rows": 28800991}, "scan_ns": 1764590781, "sink_ns": 1284949655, "write_bytes": 0},
+          {"arm": "duck", "batches": 29, "cpu_ns": 1670285921, "first_ns": 187344041, "job_ns": 1939696354, "pair": 6, "peak_rss_kib": 173744, "read_bytes": 0, "result": {"digest": "22c4faf5f334bf622628412048db6e4c506bbac30a26ff5617c4d99546f5a643", "distinct": 1823, "nulls": 1296458, "rows": 28800991}, "scan_ns": 1770916925, "sink_ns": 1299380678, "write_bytes": 0},
+          {"arm": "reader", "batches": 490, "cpu_ns": 1637539088, "first_ns": 6927082, "job_ns": 1775465331, "pair": 6, "peak_rss_kib": 113840, "read_bytes": 0, "result": {"digest": "22c4faf5f334bf622628412048db6e4c506bbac30a26ff5617c4d99546f5a643", "distinct": 1823, "nulls": 1296458, "rows": 28800991}, "scan_ns": 1641135079, "sink_ns": 1305582854, "write_bytes": 0}
+        ],
+        "medians": {
+          "duck": {
+            "first_ns": 186221142.0,
+            "job_ns": 1927924491.5,
+            "scan_ns": 1756160494.0,
+            "sink_ns": 1285174354.0
+          },
+          "reader": {
+            "first_ns": 6865730.5,
+            "job_ns": 1748228607.0,
+            "scan_ns": 1617212720.0,
+            "sink_ns": 1288392273.5
+          }
+        },
+        "metadata_sha256": "1dd7976a574afd148fbf561d646442d01f088231fa9c409e7dc960d2e98bd80d",
+        "oracle": {
+          "field_id": 1,
+          "pyarrow": "23.0.1",
+          "pyiceberg": "0.10.0",
+          "result": {
+            "digest": "22c4faf5f334bf622628412048db6e4c506bbac30a26ff5617c4d99546f5a643",
+            "distinct": 1823,
+            "nulls": 1296458,
+            "rows": 28800991
+          }
+        },
+        "schema_id": 0,
+        "snapshot_id": "8246096851936428317",
+        "table_uuid": "04f2e3c5-00eb-4905-a66d-32172092fe97"
+      }
+    ],
+    "column": "ss_sold_date_sk",
+    "complete": true,
+    "cost": {
+      "billed_seconds": 60,
+      "blocks": [],
+      "cache_volume_usd": 0.0,
+      "exclusions": [
+        "launch time outside the pass unless supplied",
+        "unmetered requests",
+        "catalog, encryption, logs, control plane, extra IOPS and throughput",
+        "cross-AZ traffic, client egress and taxes"
+      ],
+      "extra_seconds": 0,
+      "gateway_and_transfer_usd": 0,
+      "gp3_usd": 5.925925925925926e-05,
+      "logical_operations": {
+        "get": null,
+        "head": null,
+        "list": null
+      },
+      "logical_operations_usd": 0.0,
+      "measured_ns": 34634445208,
+      "missing_request_counts": [
+        "get",
+        "head",
+        "list"
+      ],
+      "model": "aws-linux-single-start-v1",
+      "month_seconds": 2592000,
+      "observed_attempts": {
+        "get": null,
+        "head": null,
+        "list": null
+      },
+      "observed_attempts_usd": 0.0,
+      "on_demand": {
+        "compute_usd": 0.022176,
+        "subtotal_usd": 0.02223525925925926,
+        "unallocated_usd": 0.02223525925925926
+      },
+      "os_volume_usd": 5.925925925925926e-05,
+      "profile": {
+        "cache_gib": 32,
+        "cache_medium": "instance_nvme",
+        "ec2_offer": "20261214215958",
+        "get_head_usd_per_1000": 0.0004,
+        "gp3_usd_gib_month": 0.08,
+        "instance": "r8id.4xlarge",
+        "instance_nvme_gb": 950,
+        "list_usd_per_1000": 0.005,
+        "memory_gib": 128,
+        "on_demand_usd_hour": 1.33056,
+        "os_gib": 32,
+        "region": "us-east-1",
+        "s3_offer": "20261214230727",
+        "spot_observed_utc": "2026-12-16T05:38:27Z",
+        "spot_source": "https://website.spot.ec2.aws.a2z.com/spot.json",
+        "spot_usd_hour": 0.464,
+        "standard_usd_gib_month": 0.023,
+        "vcpu": 16
+      },
+      "route": "local filesystem",
+      "s3_requests_usd": null,
+      "s3_storage_usd": null,
+      "scope": "reference host only, local files, S3 and spill unmetered",
+      "spot": {
+        "compute_usd": 0.007733333333333333,
+        "subtotal_usd": 0.007792592592592592,
+        "unallocated_usd": 0.007792592592592592
+      },
+      "stored_gib": null,
+      "unallocated_ns": 34634445208
+    },
+    "cpu": 15,
+    "host_memory_kib": 131905072,
+    "installed": {
+      "duckdb": "1.5.6",
+      "duckdb_sha256": "cd857a08b9c56a9a253b475a3424383adf7a6d51e613e0db122c5760498e0b21",
+      "extensions": {
+        "avro": {
+          "sha256": "b20da226f598bffdca32811b10332b7bf492b20d4ee99096d1bbc02cf72d2f43",
+          "version": "f9d5902"
+        },
+        "iceberg": {
+          "sha256": "2bdd905d59f589443ac6de471be5bd62612622ef57c5efa16ad19686653bf13f",
+          "version": "890b78a9c"
+        }
+      },
+      "reader_sha256": "56628a1b306e0982ccb70d35f1622367e759416e0d123dcb67879991cda9a256"
+    },
+    "python": "3.12.2",
+    "utc": "2026-12-16T23:12:28.090485+00:00",
+    "window_rows": 65536
+  },
+  "large": {
+    "available_cpus": 16,
+    "cache": "OS page cache uncontrolled after oracle and warm-up",
+    "cells": [
+      {
+        "jobs": [
+          {"arm": "reader", "batches": 49, "cpu_ns": 68253936, "first_ns": 2876309, "job_ns": 190294046, "pair": 0, "peak_rss_kib": 114940, "read_bytes": 0, "result": {"digest": "104a375658d609dedac202de7bb3df0e8b7d18d8aee4d73c0d9b74b4e100aadd", "distinct": 1823, "nulls": 129850, "rows": 2880404}, "scan_ns": 68182716, "sink_ns": 35068606, "write_bytes": 0},
+          {"arm": "duck", "batches": 3, "cpu_ns": 136329224, "first_ns": 180218193, "job_ns": 401590838, "pair": 0, "peak_rss_kib": 171872, "read_bytes": 0, "result": {"digest": "104a375658d609dedac202de7bb3df0e8b7d18d8aee4d73c0d9b74b4e100aadd", "distinct": 1823, "nulls": 129850, "rows": 2880404}, "scan_ns": 239845470, "sink_ns": 33823424, "write_bytes": 0},
+          {"arm": "reader", "batches": 49, "cpu_ns": 67389848, "first_ns": 2883674, "job_ns": 194567032, "pair": 1, "peak_rss_kib": 114972, "read_bytes": 0, "result": {"digest": "104a375658d609dedac202de7bb3df0e8b7d18d8aee4d73c0d9b74b4e100aadd", "distinct": 1823, "nulls": 129850, "rows": 2880404}, "scan_ns": 67311842, "sink_ns": 35524437, "write_bytes": 0},
+          {"arm": "duck", "batches": 3, "cpu_ns": 139853442, "first_ns": 184305383, "job_ns": 418010236, "pair": 1, "peak_rss_kib": 171572, "read_bytes": 0, "result": {"digest": "104a375658d609dedac202de7bb3df0e8b7d18d8aee4d73c0d9b74b4e100aadd", "distinct": 1823, "nulls": 129850, "rows": 2880404}, "scan_ns": 246219041, "sink_ns": 34838251, "write_bytes": 0},
+          {"arm": "duck", "batches": 3, "cpu_ns": 135773655, "first_ns": 184070605, "job_ns": 406543253, "pair": 2, "peak_rss_kib": 171636, "read_bytes": 0, "result": {"digest": "104a375658d609dedac202de7bb3df0e8b7d18d8aee4d73c0d9b74b4e100aadd", "distinct": 1823, "nulls": 129850, "rows": 2880404}, "scan_ns": 245235646, "sink_ns": 34732281, "write_bytes": 0},
+          {"arm": "reader", "batches": 49, "cpu_ns": 71542935, "first_ns": 2862338, "job_ns": 201759120, "pair": 2, "peak_rss_kib": 114996, "read_bytes": 0, "result": {"digest": "104a375658d609dedac202de7bb3df0e8b7d18d8aee4d73c0d9b74b4e100aadd", "distinct": 1823, "nulls": 129850, "rows": 2880404}, "scan_ns": 71451329, "sink_ns": 35508007, "write_bytes": 0},
+          {"arm": "reader", "batches": 49, "cpu_ns": 66725024, "first_ns": 2722996, "job_ns": 190270486, "pair": 3, "peak_rss_kib": 115096, "read_bytes": 0, "result": {"digest": "104a375658d609dedac202de7bb3df0e8b7d18d8aee4d73c0d9b74b4e100aadd", "distinct": 1823, "nulls": 129850, "rows": 2880404}, "scan_ns": 66638969, "sink_ns": 34581772, "write_bytes": 0},
+          {"arm": "duck", "batches": 3, "cpu_ns": 136799037, "first_ns": 179068095, "job_ns": 397302005, "pair": 3, "peak_rss_kib": 171680, "read_bytes": 0, "result": {"digest": "104a375658d609dedac202de7bb3df0e8b7d18d8aee4d73c0d9b74b4e100aadd", "distinct": 1823, "nulls": 129850, "rows": 2880404}, "scan_ns": 236541619, "sink_ns": 32712066, "write_bytes": 0},
+          {"arm": "duck", "batches": 3, "cpu_ns": 134723760, "first_ns": 180791308, "job_ns": 405458894, "pair": 4, "peak_rss_kib": 171520, "read_bytes": 0, "result": {"digest": "104a375658d609dedac202de7bb3df0e8b7d18d8aee4d73c0d9b74b4e100aadd", "distinct": 1823, "nulls": 129850, "rows": 2880404}, "scan_ns": 240761553, "sink_ns": 33856361, "write_bytes": 0},
+          {"arm": "reader", "batches": 49, "cpu_ns": 69288407, "first_ns": 2868698, "job_ns": 201315265, "pair": 4, "peak_rss_kib": 115064, "read_bytes": 0, "result": {"digest": "104a375658d609dedac202de7bb3df0e8b7d18d8aee4d73c0d9b74b4e100aadd", "distinct": 1823, "nulls": 129850, "rows": 2880404}, "scan_ns": 69190443, "sink_ns": 36252905, "write_bytes": 0},
+          {"arm": "reader", "batches": 49, "cpu_ns": 70715257, "first_ns": 2943741, "job_ns": 198551025, "pair": 5, "peak_rss_kib": 115116, "read_bytes": 0, "result": {"digest": "104a375658d609dedac202de7bb3df0e8b7d18d8aee4d73c0d9b74b4e100aadd", "distinct": 1823, "nulls": 129850, "rows": 2880404}, "scan_ns": 70612032, "sink_ns": 36857036, "write_bytes": 0},
+          {"arm": "duck", "batches": 3, "cpu_ns": 138870169, "first_ns": 182881592, "job_ns": 410877629, "pair": 5, "peak_rss_kib": 171712, "read_bytes": 0, "result": {"digest": "104a375658d609dedac202de7bb3df0e8b7d18d8aee4d73c0d9b74b4e100aadd", "distinct": 1823, "nulls": 129850, "rows": 2880404}, "scan_ns": 244081819, "sink_ns": 35016246, "write_bytes": 0},
+          {"arm": "duck", "batches": 3, "cpu_ns": 138331403, "first_ns": 184829544, "job_ns": 419252822, "pair": 6, "peak_rss_kib": 171696, "read_bytes": 0, "result": {"digest": "104a375658d609dedac202de7bb3df0e8b7d18d8aee4d73c0d9b74b4e100aadd", "distinct": 1823, "nulls": 129850, "rows": 2880404}, "scan_ns": 245993863, "sink_ns": 34465159, "write_bytes": 0},
+          {"arm": "reader", "batches": 49, "cpu_ns": 69162394, "first_ns": 2892026, "job_ns": 197225331, "pair": 6, "peak_rss_kib": 114956, "read_bytes": 0, "result": {"digest": "104a375658d609dedac202de7bb3df0e8b7d18d8aee4d73c0d9b74b4e100aadd", "distinct": 1823, "nulls": 129850, "rows": 2880404}, "scan_ns": 69052667, "sink_ns": 36016034, "write_bytes": 0}
+        ],
+        "medians": {
+          "duck": {
+            "first_ns": 183476098.5,
+            "job_ns": 408710441.0,
+            "scan_ns": 244658732.5,
+            "sink_ns": 34598720.0
+          },
+          "reader": {
+            "first_ns": 2876186.0,
+            "job_ns": 197888178.0,
+            "scan_ns": 69121555.0,
+            "sink_ns": 35770235.5
+          }
+        },
+        "metadata_sha256": "919042986e9d29e639a760ee4ecd4e40dbb530c6b4f2976ade7281977779bed3",
+        "oracle": {
+          "field_id": 1,
+          "pyarrow": "23.0.1",
+          "pyiceberg": "0.10.0",
+          "result": {
+            "digest": "104a375658d609dedac202de7bb3df0e8b7d18d8aee4d73c0d9b74b4e100aadd",
+            "distinct": 1823,
+            "nulls": 129850,
+            "rows": 2880404
+          }
+        },
+        "schema_id": 0,
+        "snapshot_id": "5096839413293227580",
+        "table_uuid": "f77a5267-e4d1-4d47-b21f-b4a880b96691"
+      },
+      {
+        "jobs": [
+          {"arm": "reader", "batches": 490, "cpu_ns": 573635474, "first_ns": 6758278, "job_ns": 702798652, "pair": 0, "peak_rss_kib": 130268, "read_bytes": 0, "result": {"digest": "22c4faf5f334bf622628412048db6e4c506bbac30a26ff5617c4d99546f5a643", "distinct": 1823, "nulls": 1296458, "rows": 28800991}, "scan_ns": 572729081, "sink_ns": 263989013, "write_bytes": 0},
+          {"arm": "duck", "batches": 29, "cpu_ns": 610274096, "first_ns": 182198908, "job_ns": 874109422, "pair": 0, "peak_rss_kib": 189328, "read_bytes": 0, "result": {"digest": "22c4faf5f334bf622628412048db6e4c506bbac30a26ff5617c4d99546f5a643", "distinct": 1823, "nulls": 1296458, "rows": 28800991}, "scan_ns": 710437281, "sink_ns": 260122493, "write_bytes": 0},
+          {"arm": "reader", "batches": 490, "cpu_ns": 573728008, "first_ns": 6685731, "job_ns": 696009411, "pair": 1, "peak_rss_kib": 130372, "read_bytes": 0, "result": {"digest": "22c4faf5f334bf622628412048db6e4c506bbac30a26ff5617c4d99546f5a643", "distinct": 1823, "nulls": 1296458, "rows": 28800991}, "scan_ns": 572722989, "sink_ns": 264713394, "write_bytes": 0},
+          {"arm": "duck", "batches": 29, "cpu_ns": 623921971, "first_ns": 186001311, "job_ns": 890740857, "pair": 1, "peak_rss_kib": 189056, "read_bytes": 0, "result": {"digest": "22c4faf5f334bf622628412048db6e4c506bbac30a26ff5617c4d99546f5a643", "distinct": 1823, "nulls": 1296458, "rows": 28800991}, "scan_ns": 727423110, "sink_ns": 265815445, "write_bytes": 0},
+          {"arm": "duck", "batches": 29, "cpu_ns": 611145545, "first_ns": 184114074, "job_ns": 875902315, "pair": 2, "peak_rss_kib": 189228, "read_bytes": 0, "result": {"digest": "22c4faf5f334bf622628412048db6e4c506bbac30a26ff5617c4d99546f5a643", "distinct": 1823, "nulls": 1296458, "rows": 28800991}, "scan_ns": 711980739, "sink_ns": 259768000, "write_bytes": 0},
+          {"arm": "reader", "batches": 490, "cpu_ns": 586558442, "first_ns": 7134582, "job_ns": 717203378, "pair": 2, "peak_rss_kib": 130272, "read_bytes": 0, "result": {"digest": "22c4faf5f334bf622628412048db6e4c506bbac30a26ff5617c4d99546f5a643", "distinct": 1823, "nulls": 1296458, "rows": 28800991}, "scan_ns": 585516482, "sink_ns": 267433840, "write_bytes": 0},
+          {"arm": "reader", "batches": 490, "cpu_ns": 578288751, "first_ns": 6822832, "job_ns": 708488539, "pair": 3, "peak_rss_kib": 130188, "read_bytes": 0, "result": {"digest": "22c4faf5f334bf622628412048db6e4c506bbac30a26ff5617c4d99546f5a643", "distinct": 1823, "nulls": 1296458, "rows": 28800991}, "scan_ns": 577222432, "sink_ns": 263104435, "write_bytes": 0},
+          {"arm": "duck", "batches": 29, "cpu_ns": 617903340, "first_ns": 185099027, "job_ns": 887655643, "pair": 3, "peak_rss_kib": 189160, "read_bytes": 0, "result": {"digest": "22c4faf5f334bf622628412048db6e4c506bbac30a26ff5617c4d99546f5a643", "distinct": 1823, "nulls": 1296458, "rows": 28800991}, "scan_ns": 718488239, "sink_ns": 261044724, "write_bytes": 0},
+          {"arm": "duck", "batches": 29, "cpu_ns": 625848826, "first_ns": 183870338, "job_ns": 892351774, "pair": 4, "peak_rss_kib": 189480, "read_bytes": 0, "result": {"digest": "22c4faf5f334bf622628412048db6e4c506bbac30a26ff5617c4d99546f5a643", "distinct": 1823, "nulls": 1296458, "rows": 28800991}, "scan_ns": 727144600, "sink_ns": 263743181, "write_bytes": 0},
+          {"arm": "reader", "batches": 490, "cpu_ns": 591059295, "first_ns": 6766920, "job_ns": 719296318, "pair": 4, "peak_rss_kib": 130132, "read_bytes": 0, "result": {"digest": "22c4faf5f334bf622628412048db6e4c506bbac30a26ff5617c4d99546f5a643", "distinct": 1823, "nulls": 1296458, "rows": 28800991}, "scan_ns": 589938980, "sink_ns": 270257690, "write_bytes": 0},
+          {"arm": "reader", "batches": 490, "cpu_ns": 574706224, "first_ns": 6552606, "job_ns": 700147207, "pair": 5, "peak_rss_kib": 130340, "read_bytes": 0, "result": {"digest": "22c4faf5f334bf622628412048db6e4c506bbac30a26ff5617c4d99546f5a643", "distinct": 1823, "nulls": 1296458, "rows": 28800991}, "scan_ns": 573601589, "sink_ns": 261918093, "write_bytes": 0},
+          {"arm": "duck", "batches": 29, "cpu_ns": 613227744, "first_ns": 185518751, "job_ns": 884772605, "pair": 5, "peak_rss_kib": 189380, "read_bytes": 0, "result": {"digest": "22c4faf5f334bf622628412048db6e4c506bbac30a26ff5617c4d99546f5a643", "distinct": 1823, "nulls": 1296458, "rows": 28800991}, "scan_ns": 718443437, "sink_ns": 262253736, "write_bytes": 0},
+          {"arm": "duck", "batches": 29, "cpu_ns": 636279019, "first_ns": 188400992, "job_ns": 905890315, "pair": 6, "peak_rss_kib": 189092, "read_bytes": 0, "result": {"digest": "22c4faf5f334bf622628412048db6e4c506bbac30a26ff5617c4d99546f5a643", "distinct": 1823, "nulls": 1296458, "rows": 28800991}, "scan_ns": 738328779, "sink_ns": 270095214, "write_bytes": 0},
+          {"arm": "reader", "batches": 490, "cpu_ns": 586768985, "first_ns": 6892899, "job_ns": 721137160, "pair": 6, "peak_rss_kib": 130092, "read_bytes": 0, "result": {"digest": "22c4faf5f334bf622628412048db6e4c506bbac30a26ff5617c4d99546f5a643", "distinct": 1823, "nulls": 1296458, "rows": 28800991}, "scan_ns": 585594568, "sink_ns": 273379651, "write_bytes": 0}
+        ],
+        "medians": {
+          "duck": {
+            "first_ns": 185308889.0,
+            "job_ns": 889198250.0,
+            "scan_ns": 722816419.5,
+            "sink_ns": 262998458.5
+          },
+          "reader": {
+            "first_ns": 6794876.0,
+            "job_ns": 712845958.5,
+            "scan_ns": 581369457.0,
+            "sink_ns": 266073617.0
+          }
+        },
+        "metadata_sha256": "1dd7976a574afd148fbf561d646442d01f088231fa9c409e7dc960d2e98bd80d",
+        "oracle": {
+          "field_id": 1,
+          "pyarrow": "23.0.1",
+          "pyiceberg": "0.10.0",
+          "result": {
+            "digest": "22c4faf5f334bf622628412048db6e4c506bbac30a26ff5617c4d99546f5a643",
+            "distinct": 1823,
+            "nulls": 1296458,
+            "rows": 28800991
+          }
+        },
+        "schema_id": 0,
+        "snapshot_id": "8246096851936428317",
+        "table_uuid": "04f2e3c5-00eb-4905-a66d-32172092fe97"
+      }
+    ],
+    "column": "ss_sold_date_sk",
+    "complete": true,
+    "cost": {
+      "billed_seconds": 60,
+      "blocks": [],
+      "cache_volume_usd": 0.0,
+      "exclusions": [
+        "launch time outside the pass unless supplied",
+        "unmetered requests",
+        "catalog, encryption, logs, control plane, extra IOPS and throughput",
+        "cross-AZ traffic, client egress and taxes"
+      ],
+      "extra_seconds": 0,
+      "gateway_and_transfer_usd": 0,
+      "gp3_usd": 5.925925925925926e-05,
+      "logical_operations": {
+        "get": null,
+        "head": null,
+        "list": null
+      },
+      "logical_operations_usd": 0.0,
+      "measured_ns": 18688478144,
+      "missing_request_counts": [
+        "get",
+        "head",
+        "list"
+      ],
+      "model": "aws-linux-single-start-v1",
+      "month_seconds": 2592000,
+      "observed_attempts": {
+        "get": null,
+        "head": null,
+        "list": null
+      },
+      "observed_attempts_usd": 0.0,
+      "on_demand": {
+        "compute_usd": 0.022176,
+        "subtotal_usd": 0.02223525925925926,
+        "unallocated_usd": 0.02223525925925926
+      },
+      "os_volume_usd": 5.925925925925926e-05,
+      "profile": {
+        "cache_gib": 32,
+        "cache_medium": "instance_nvme",
+        "ec2_offer": "20261214215958",
+        "get_head_usd_per_1000": 0.0004,
+        "gp3_usd_gib_month": 0.08,
+        "instance": "r8id.4xlarge",
+        "instance_nvme_gb": 950,
+        "list_usd_per_1000": 0.005,
+        "memory_gib": 128,
+        "on_demand_usd_hour": 1.33056,
+        "os_gib": 32,
+        "region": "us-east-1",
+        "s3_offer": "20261214230727",
+        "spot_observed_utc": "2026-12-16T05:38:27Z",
+        "spot_source": "https://website.spot.ec2.aws.a2z.com/spot.json",
+        "spot_usd_hour": 0.464,
+        "standard_usd_gib_month": 0.023,
+        "vcpu": 16
+      },
+      "route": "local filesystem",
+      "s3_requests_usd": null,
+      "s3_storage_usd": null,
+      "scope": "reference host only, local files, S3 and spill unmetered",
+      "spot": {
+        "compute_usd": 0.007733333333333333,
+        "subtotal_usd": 0.007792592592592592,
+        "unallocated_usd": 0.007792592592592592
+      },
+      "stored_gib": null,
+      "unallocated_ns": 18688478144
+    },
+    "cpu": 15,
+    "host_memory_kib": 131905072,
+    "installed": {
+      "duckdb": "1.5.6",
+      "duckdb_sha256": "cd857a08b9c56a9a253b475a3424383adf7a6d51e613e0db122c5760498e0b21",
+      "extensions": {
+        "avro": {
+          "sha256": "b20da226f598bffdca32811b10332b7bf492b20d4ee99096d1bbc02cf72d2f43",
+          "version": "f9d5902"
+        },
+        "iceberg": {
+          "sha256": "2bdd905d59f589443ac6de471be5bd62612622ef57c5efa16ad19686653bf13f",
+          "version": "890b78a9c"
+        }
+      },
+      "reader_sha256": "56628a1b306e0982ccb70d35f1622367e759416e0d123dcb67879991cda9a256"
+    },
+    "python": "3.12.2",
+    "utc": "2026-12-16T23:16:12.008865+00:00",
+    "window_rows": 1000000
+  },
+  "million": {
+    "available_cpus": 16,
+    "cache": "OS page cache uncontrolled after oracle and warm-up",
+    "cells": [
+      {
+        "jobs": [
+          {"arm": "reader", "batches": 2817, "cpu_ns": 97020286, "first_ns": 1821714, "job_ns": 225955944, "pair": 0, "peak_rss_kib": 113100, "read_bytes": 0, "result": {"digest": "104a375658d609dedac202de7bb3df0e8b7d18d8aee4d73c0d9b74b4e100aadd", "distinct": 1823, "nulls": 129850, "rows": 2880404}, "scan_ns": 96842186, "sink_ns": 48273910, "write_bytes": 0},
+          {"arm": "duck", "batches": 3, "cpu_ns": 142321908, "first_ns": 187567911, "job_ns": 418991624, "pair": 0, "peak_rss_kib": 171820, "read_bytes": 0, "result": {"digest": "104a375658d609dedac202de7bb3df0e8b7d18d8aee4d73c0d9b74b4e100aadd", "distinct": 1823, "nulls": 129850, "rows": 2880404}, "scan_ns": 249820478, "sink_ns": 34356117, "write_bytes": 0},
+          {"arm": "reader", "batches": 2817, "cpu_ns": 99022658, "first_ns": 1721455, "job_ns": 227047709, "pair": 1, "peak_rss_kib": 112964, "read_bytes": 0, "result": {"digest": "104a375658d609dedac202de7bb3df0e8b7d18d8aee4d73c0d9b74b4e100aadd", "distinct": 1823, "nulls": 129850, "rows": 2880404}, "scan_ns": 98835747, "sink_ns": 49469868, "write_bytes": 0},
+          {"arm": "duck", "batches": 3, "cpu_ns": 137072200, "first_ns": 184419804, "job_ns": 416256421, "pair": 1, "peak_rss_kib": 171704, "read_bytes": 0, "result": {"digest": "104a375658d609dedac202de7bb3df0e8b7d18d8aee4d73c0d9b74b4e100aadd", "distinct": 1823, "nulls": 129850, "rows": 2880404}, "scan_ns": 245357922, "sink_ns": 34901522, "write_bytes": 0},
+          {"arm": "duck", "batches": 3, "cpu_ns": 133887927, "first_ns": 181713348, "job_ns": 407900661, "pair": 2, "peak_rss_kib": 171712, "read_bytes": 0, "result": {"digest": "104a375658d609dedac202de7bb3df0e8b7d18d8aee4d73c0d9b74b4e100aadd", "distinct": 1823, "nulls": 129850, "rows": 2880404}, "scan_ns": 242729751, "sink_ns": 34302293, "write_bytes": 0},
+          {"arm": "reader", "batches": 2817, "cpu_ns": 96933716, "first_ns": 1690024, "job_ns": 227550138, "pair": 2, "peak_rss_kib": 113124, "read_bytes": 0, "result": {"digest": "104a375658d609dedac202de7bb3df0e8b7d18d8aee4d73c0d9b74b4e100aadd", "distinct": 1823, "nulls": 129850, "rows": 2880404}, "scan_ns": 96757019, "sink_ns": 48354437, "write_bytes": 0},
+          {"arm": "reader", "batches": 2817, "cpu_ns": 97541567, "first_ns": 1858560, "job_ns": 224253142, "pair": 3, "peak_rss_kib": 113100, "read_bytes": 0, "result": {"digest": "104a375658d609dedac202de7bb3df0e8b7d18d8aee4d73c0d9b74b4e100aadd", "distinct": 1823, "nulls": 129850, "rows": 2880404}, "scan_ns": 97353895, "sink_ns": 48745817, "write_bytes": 0},
+          {"arm": "duck", "batches": 3, "cpu_ns": 140512990, "first_ns": 184648559, "job_ns": 412124956, "pair": 3, "peak_rss_kib": 171756, "read_bytes": 0, "result": {"digest": "104a375658d609dedac202de7bb3df0e8b7d18d8aee4d73c0d9b74b4e100aadd", "distinct": 1823, "nulls": 129850, "rows": 2880404}, "scan_ns": 245342282, "sink_ns": 34587248, "write_bytes": 0},
+          {"arm": "duck", "batches": 3, "cpu_ns": 136549297, "first_ns": 178886326, "job_ns": 400018873, "pair": 4, "peak_rss_kib": 171752, "read_bytes": 0, "result": {"digest": "104a375658d609dedac202de7bb3df0e8b7d18d8aee4d73c0d9b74b4e100aadd", "distinct": 1823, "nulls": 129850, "rows": 2880404}, "scan_ns": 237377736, "sink_ns": 32930218, "write_bytes": 0},
+          {"arm": "reader", "batches": 2817, "cpu_ns": 94104006, "first_ns": 1781952, "job_ns": 217710545, "pair": 4, "peak_rss_kib": 113240, "read_bytes": 0, "result": {"digest": "104a375658d609dedac202de7bb3df0e8b7d18d8aee4d73c0d9b74b4e100aadd", "distinct": 1823, "nulls": 129850, "rows": 2880404}, "scan_ns": 93919321, "sink_ns": 47268231, "write_bytes": 0},
+          {"arm": "reader", "batches": 2817, "cpu_ns": 95992776, "first_ns": 1787101, "job_ns": 228212474, "pair": 5, "peak_rss_kib": 113132, "read_bytes": 0, "result": {"digest": "104a375658d609dedac202de7bb3df0e8b7d18d8aee4d73c0d9b74b4e100aadd", "distinct": 1823, "nulls": 129850, "rows": 2880404}, "scan_ns": 95801637, "sink_ns": 48735575, "write_bytes": 0},
+          {"arm": "duck", "batches": 3, "cpu_ns": 139729573, "first_ns": 182349062, "job_ns": 407114102, "pair": 5, "peak_rss_kib": 171800, "read_bytes": 0, "result": {"digest": "104a375658d609dedac202de7bb3df0e8b7d18d8aee4d73c0d9b74b4e100aadd", "distinct": 1823, "nulls": 129850, "rows": 2880404}, "scan_ns": 240566722, "sink_ns": 33043110, "write_bytes": 0},
+          {"arm": "duck", "batches": 3, "cpu_ns": 139398835, "first_ns": 178698694, "job_ns": 397652863, "pair": 6, "peak_rss_kib": 171616, "read_bytes": 0, "result": {"digest": "104a375658d609dedac202de7bb3df0e8b7d18d8aee4d73c0d9b74b4e100aadd", "distinct": 1823, "nulls": 129850, "rows": 2880404}, "scan_ns": 237481302, "sink_ns": 33453845, "write_bytes": 0},
+          {"arm": "reader", "batches": 2817, "cpu_ns": 93611656, "first_ns": 1718175, "job_ns": 216467548, "pair": 6, "peak_rss_kib": 113204, "read_bytes": 0, "result": {"digest": "104a375658d609dedac202de7bb3df0e8b7d18d8aee4d73c0d9b74b4e100aadd", "distinct": 1823, "nulls": 129850, "rows": 2880404}, "scan_ns": 93422655, "sink_ns": 46890832, "write_bytes": 0}
+        ],
+        "medians": {
+          "duck": {
+            "first_ns": 182031205.0,
+            "job_ns": 407507381.5,
+            "scan_ns": 241648236.5,
+            "sink_ns": 33878069.0
+          },
+          "reader": {
+            "first_ns": 1751703.5,
+            "job_ns": 225650425.5,
+            "scan_ns": 96279328.0,
+            "sink_ns": 48545006.0
+          }
+        },
+        "metadata_sha256": "919042986e9d29e639a760ee4ecd4e40dbb530c6b4f2976ade7281977779bed3",
+        "oracle": {
+          "field_id": 1,
+          "pyarrow": "23.0.1",
+          "pyiceberg": "0.10.0",
+          "result": {
+            "digest": "104a375658d609dedac202de7bb3df0e8b7d18d8aee4d73c0d9b74b4e100aadd",
+            "distinct": 1823,
+            "nulls": 129850,
+            "rows": 2880404
+          }
+        },
+        "schema_id": 0,
+        "snapshot_id": "5096839413293227580",
+        "table_uuid": "f77a5267-e4d1-4d47-b21f-b4a880b96691"
+      },
+      {
+        "jobs": [
+          {"arm": "reader", "batches": 28168, "cpu_ns": 879134183, "first_ns": 5496045, "job_ns": 1000256652, "pair": 0, "peak_rss_kib": 126336, "read_bytes": 0, "result": {"digest": "22c4faf5f334bf622628412048db6e4c506bbac30a26ff5617c4d99546f5a643", "distinct": 1823, "nulls": 1296458, "rows": 28800991}, "scan_ns": 877374988, "sink_ns": 401199519, "write_bytes": 0},
+          {"arm": "duck", "batches": 29, "cpu_ns": 674543901, "first_ns": 184353167, "job_ns": 920255114, "pair": 0, "peak_rss_kib": 189372, "read_bytes": 0, "result": {"digest": "22c4faf5f334bf622628412048db6e4c506bbac30a26ff5617c4d99546f5a643", "distinct": 1823, "nulls": 1296458, "rows": 28800991}, "scan_ns": 754983562, "sink_ns": 278065429, "write_bytes": 0},
+          {"arm": "reader", "batches": 28168, "cpu_ns": 886789705, "first_ns": 5476413, "job_ns": 1015192423, "pair": 1, "peak_rss_kib": 126268, "read_bytes": 0, "result": {"digest": "22c4faf5f334bf622628412048db6e4c506bbac30a26ff5617c4d99546f5a643", "distinct": 1823, "nulls": 1296458, "rows": 28800991}, "scan_ns": 885598579, "sink_ns": 412718230, "write_bytes": 0},
+          {"arm": "duck", "batches": 29, "cpu_ns": 630119242, "first_ns": 182734226, "job_ns": 902431612, "pair": 1, "peak_rss_kib": 189156, "read_bytes": 0, "result": {"digest": "22c4faf5f334bf622628412048db6e4c506bbac30a26ff5617c4d99546f5a643", "distinct": 1823, "nulls": 1296458, "rows": 28800991}, "scan_ns": 735931992, "sink_ns": 270075786, "write_bytes": 0},
+          {"arm": "duck", "batches": 29, "cpu_ns": 627794819, "first_ns": 190409380, "job_ns": 914678141, "pair": 2, "peak_rss_kib": 189072, "read_bytes": 0, "result": {"digest": "22c4faf5f334bf622628412048db6e4c506bbac30a26ff5617c4d99546f5a643", "distinct": 1823, "nulls": 1296458, "rows": 28800991}, "scan_ns": 736367360, "sink_ns": 264578118, "write_bytes": 0},
+          {"arm": "reader", "batches": 28168, "cpu_ns": 884372412, "first_ns": 5660387, "job_ns": 1009367068, "pair": 2, "peak_rss_kib": 126152, "read_bytes": 0, "result": {"digest": "22c4faf5f334bf622628412048db6e4c506bbac30a26ff5617c4d99546f5a643", "distinct": 1823, "nulls": 1296458, "rows": 28800991}, "scan_ns": 886132785, "sink_ns": 406969071, "write_bytes": 0},
+          {"arm": "reader", "batches": 28168, "cpu_ns": 875760184, "first_ns": 5608526, "job_ns": 999019109, "pair": 3, "peak_rss_kib": 126084, "read_bytes": 0, "result": {"digest": "22c4faf5f334bf622628412048db6e4c506bbac30a26ff5617c4d99546f5a643", "distinct": 1823, "nulls": 1296458, "rows": 28800991}, "scan_ns": 877018168, "sink_ns": 400738106, "write_bytes": 0},
+          {"arm": "duck", "batches": 29, "cpu_ns": 613709904, "first_ns": 188226158, "job_ns": 885872267, "pair": 3, "peak_rss_kib": 189124, "read_bytes": 0, "result": {"digest": "22c4faf5f334bf622628412048db6e4c506bbac30a26ff5617c4d99546f5a643", "distinct": 1823, "nulls": 1296458, "rows": 28800991}, "scan_ns": 721407366, "sink_ns": 261420481, "write_bytes": 0},
+          {"arm": "duck", "batches": 29, "cpu_ns": 615395976, "first_ns": 180966299, "job_ns": 878709240, "pair": 4, "peak_rss_kib": 189088, "read_bytes": 0, "result": {"digest": "22c4faf5f334bf622628412048db6e4c506bbac30a26ff5617c4d99546f5a643", "distinct": 1823, "nulls": 1296458, "rows": 28800991}, "scan_ns": 714009117, "sink_ns": 260248584, "write_bytes": 0},
+          {"arm": "reader", "batches": 28168, "cpu_ns": 874045488, "first_ns": 5779599, "job_ns": 1002612958, "pair": 4, "peak_rss_kib": 126240, "read_bytes": 0, "result": {"digest": "22c4faf5f334bf622628412048db6e4c506bbac30a26ff5617c4d99546f5a643", "distinct": 1823, "nulls": 1296458, "rows": 28800991}, "scan_ns": 874361943, "sink_ns": 399694343, "write_bytes": 0},
+          {"arm": "reader", "batches": 28168, "cpu_ns": 897008388, "first_ns": 6327837, "job_ns": 1031253698, "pair": 5, "peak_rss_kib": 126128, "read_bytes": 0, "result": {"digest": "22c4faf5f334bf622628412048db6e4c506bbac30a26ff5617c4d99546f5a643", "distinct": 1823, "nulls": 1296458, "rows": 28800991}, "scan_ns": 897051359, "sink_ns": 417385209, "write_bytes": 0},
+          {"arm": "duck", "batches": 29, "cpu_ns": 633812931, "first_ns": 187212833, "job_ns": 912513458, "pair": 5, "peak_rss_kib": 189108, "read_bytes": 0, "result": {"digest": "22c4faf5f334bf622628412048db6e4c506bbac30a26ff5617c4d99546f5a643", "distinct": 1823, "nulls": 1296458, "rows": 28800991}, "scan_ns": 739052364, "sink_ns": 272407867, "write_bytes": 0},
+          {"arm": "duck", "batches": 29, "cpu_ns": 641941599, "first_ns": 186348845, "job_ns": 919111415, "pair": 6, "peak_rss_kib": 189196, "read_bytes": 0, "result": {"digest": "22c4faf5f334bf622628412048db6e4c506bbac30a26ff5617c4d99546f5a643", "distinct": 1823, "nulls": 1296458, "rows": 28800991}, "scan_ns": 745705361, "sink_ns": 273967190, "write_bytes": 0},
+          {"arm": "reader", "batches": 28168, "cpu_ns": 891007381, "first_ns": 5859731, "job_ns": 1024245459, "pair": 6, "peak_rss_kib": 126288, "read_bytes": 0, "result": {"digest": "22c4faf5f334bf622628412048db6e4c506bbac30a26ff5617c4d99546f5a643", "distinct": 1823, "nulls": 1296458, "rows": 28800991}, "scan_ns": 890945778, "sink_ns": 416012655, "write_bytes": 0}
+        ],
+        "medians": {
+          "duck": {
+            "first_ns": 186780839.0,
+            "job_ns": 907472535.0,
+            "scan_ns": 736149676.0,
+            "sink_ns": 267326952.0
+          },
+          "reader": {
+            "first_ns": 5719993.0,
+            "job_ns": 1012279745.5,
+            "scan_ns": 885865682.0,
+            "sink_ns": 409843650.5
+          }
+        },
+        "metadata_sha256": "1dd7976a574afd148fbf561d646442d01f088231fa9c409e7dc960d2e98bd80d",
+        "oracle": {
+          "field_id": 1,
+          "pyarrow": "23.0.1",
+          "pyiceberg": "0.10.0",
+          "result": {
+            "digest": "22c4faf5f334bf622628412048db6e4c506bbac30a26ff5617c4d99546f5a643",
+            "distinct": 1823,
+            "nulls": 1296458,
+            "rows": 28800991
+          }
+        },
+        "schema_id": 0,
+        "snapshot_id": "8246096851936428317",
+        "table_uuid": "04f2e3c5-00eb-4905-a66d-32172092fe97"
+      }
+    ],
+    "column": "ss_sold_date_sk",
+    "complete": true,
+    "cost": {
+      "billed_seconds": 60,
+      "blocks": [],
+      "cache_volume_usd": 0.0,
+      "exclusions": [
+        "launch time outside the pass unless supplied",
+        "unmetered requests",
+        "catalog, encryption, logs, control plane, extra IOPS and throughput",
+        "cross-AZ traffic, client egress and taxes"
+      ],
+      "extra_seconds": 0,
+      "gateway_and_transfer_usd": 0,
+      "gp3_usd": 5.925925925925926e-05,
+      "logical_operations": {
+        "get": null,
+        "head": null,
+        "list": null
+      },
+      "logical_operations_usd": 0.0,
+      "measured_ns": 21110452123,
+      "missing_request_counts": [
+        "get",
+        "head",
+        "list"
+      ],
+      "model": "aws-linux-single-start-v1",
+      "month_seconds": 2592000,
+      "observed_attempts": {
+        "get": null,
+        "head": null,
+        "list": null
+      },
+      "observed_attempts_usd": 0.0,
+      "on_demand": {
+        "compute_usd": 0.022176,
+        "subtotal_usd": 0.02223525925925926,
+        "unallocated_usd": 0.02223525925925926
+      },
+      "os_volume_usd": 5.925925925925926e-05,
+      "profile": {
+        "cache_gib": 32,
+        "cache_medium": "instance_nvme",
+        "ec2_offer": "20261214215958",
+        "get_head_usd_per_1000": 0.0004,
+        "gp3_usd_gib_month": 0.08,
+        "instance": "r8id.4xlarge",
+        "instance_nvme_gb": 950,
+        "list_usd_per_1000": 0.005,
+        "memory_gib": 128,
+        "on_demand_usd_hour": 1.33056,
+        "os_gib": 32,
+        "region": "us-east-1",
+        "s3_offer": "20261214230727",
+        "spot_observed_utc": "2026-12-16T05:38:27Z",
+        "spot_source": "https://website.spot.ec2.aws.a2z.com/spot.json",
+        "spot_usd_hour": 0.464,
+        "standard_usd_gib_month": 0.023,
+        "vcpu": 16
+      },
+      "route": "local filesystem",
+      "s3_requests_usd": null,
+      "s3_storage_usd": null,
+      "scope": "reference host only, local files, S3 and spill unmetered",
+      "spot": {
+        "compute_usd": 0.007733333333333333,
+        "subtotal_usd": 0.007792592592592592,
+        "unallocated_usd": 0.007792592592592592
+      },
+      "stored_gib": null,
+      "unallocated_ns": 21110452123
+    },
+    "cpu": 15,
+    "host_memory_kib": 131905072,
+    "installed": {
+      "duckdb": "1.5.6",
+      "duckdb_sha256": "cd857a08b9c56a9a253b475a3424383adf7a6d51e613e0db122c5760498e0b21",
+      "extensions": {
+        "avro": {
+          "sha256": "b20da226f598bffdca32811b10332b7bf492b20d4ee99096d1bbc02cf72d2f43",
+          "version": "f9d5902"
+        },
+        "iceberg": {
+          "sha256": "2bdd905d59f589443ac6de471be5bd62612622ef57c5efa16ad19686653bf13f",
+          "version": "890b78a9c"
+        }
+      },
+      "reader_sha256": "27b117d5877c0cf88683818c394f7b56a1a08b30e3db6b6a875d639db26486f6"
+    },
+    "python": "3.12.2",
+    "utc": "2026-12-16T23:15:50.830056+00:00",
+    "window_rows": 1000000
+  },
+  "native": {
+    "available_cpus": 16,
+    "cache": "OS page cache uncontrolled after oracle and warm-up",
+    "cells": [
+      {
+        "jobs": [
+          {"arm": "reader", "batches": 49, "cpu_ns": 172830892, "first_ns": 3085844, "job_ns": 299621957, "pair": 0, "peak_rss_kib": 95080, "read_bytes": 0, "result": {"digest": "104a375658d609dedac202de7bb3df0e8b7d18d8aee4d73c0d9b74b4e100aadd", "distinct": 1823, "nulls": 129850, "rows": 2880404}, "scan_ns": 173282210, "sink_ns": 138947463, "write_bytes": 0},
+          {"arm": "duck", "batches": 3, "cpu_ns": 123728755, "first_ns": 183106572, "job_ns": 396638502, "pair": 0, "peak_rss_kib": 153356, "read_bytes": 0, "result": {"digest": "104a375658d609dedac202de7bb3df0e8b7d18d8aee4d73c0d9b74b4e100aadd", "distinct": 1823, "nulls": 129850, "rows": 2880404}, "scan_ns": 232081697, "sink_ns": 22884590, "write_bytes": 0},
+          {"arm": "reader", "batches": 49, "cpu_ns": 171299618, "first_ns": 2894914, "job_ns": 293431814, "pair": 1, "peak_rss_kib": 95108, "read_bytes": 0, "result": {"digest": "104a375658d609dedac202de7bb3df0e8b7d18d8aee4d73c0d9b74b4e100aadd", "distinct": 1823, "nulls": 129850, "rows": 2880404}, "scan_ns": 171661204, "sink_ns": 138083250, "write_bytes": 0},
+          {"arm": "duck", "batches": 3, "cpu_ns": 118284565, "first_ns": 182986458, "job_ns": 395933195, "pair": 1, "peak_rss_kib": 153416, "read_bytes": 0, "result": {"digest": "104a375658d609dedac202de7bb3df0e8b7d18d8aee4d73c0d9b74b4e100aadd", "distinct": 1823, "nulls": 129850, "rows": 2880404}, "scan_ns": 228931160, "sink_ns": 21340114, "write_bytes": 0},
+          {"arm": "duck", "batches": 3, "cpu_ns": 123349785, "first_ns": 184981152, "job_ns": 401648815, "pair": 2, "peak_rss_kib": 153568, "read_bytes": 0, "result": {"digest": "104a375658d609dedac202de7bb3df0e8b7d18d8aee4d73c0d9b74b4e100aadd", "distinct": 1823, "nulls": 129850, "rows": 2880404}, "scan_ns": 233305838, "sink_ns": 22113151, "write_bytes": 0},
+          {"arm": "reader", "batches": 49, "cpu_ns": 173810981, "first_ns": 3001048, "job_ns": 300719024, "pair": 2, "peak_rss_kib": 95104, "read_bytes": 0, "result": {"digest": "104a375658d609dedac202de7bb3df0e8b7d18d8aee4d73c0d9b74b4e100aadd", "distinct": 1823, "nulls": 129850, "rows": 2880404}, "scan_ns": 174069781, "sink_ns": 140079573, "write_bytes": 0},
+          {"arm": "reader", "batches": 49, "cpu_ns": 172015203, "first_ns": 2902506, "job_ns": 298884306, "pair": 3, "peak_rss_kib": 95236, "read_bytes": 0, "result": {"digest": "104a375658d609dedac202de7bb3df0e8b7d18d8aee4d73c0d9b74b4e100aadd", "distinct": 1823, "nulls": 129850, "rows": 2880404}, "scan_ns": 172270939, "sink_ns": 137351335, "write_bytes": 0},
+          {"arm": "duck", "batches": 3, "cpu_ns": 119904894, "first_ns": 181851076, "job_ns": 389744043, "pair": 3, "peak_rss_kib": 153352, "read_bytes": 0, "result": {"digest": "104a375658d609dedac202de7bb3df0e8b7d18d8aee4d73c0d9b74b4e100aadd", "distinct": 1823, "nulls": 129850, "rows": 2880404}, "scan_ns": 227687236, "sink_ns": 21238919, "write_bytes": 0},
+          {"arm": "duck", "batches": 3, "cpu_ns": 124347238, "first_ns": 181986592, "job_ns": 392530841, "pair": 4, "peak_rss_kib": 153428, "read_bytes": 0, "result": {"digest": "104a375658d609dedac202de7bb3df0e8b7d18d8aee4d73c0d9b74b4e100aadd", "distinct": 1823, "nulls": 129850, "rows": 2880404}, "scan_ns": 229178113, "sink_ns": 22134794, "write_bytes": 0},
+          {"arm": "reader", "batches": 49, "cpu_ns": 175452755, "first_ns": 2887455, "job_ns": 298778580, "pair": 4, "peak_rss_kib": 95104, "read_bytes": 0, "result": {"digest": "104a375658d609dedac202de7bb3df0e8b7d18d8aee4d73c0d9b74b4e100aadd", "distinct": 1823, "nulls": 129850, "rows": 2880404}, "scan_ns": 175634361, "sink_ns": 141155575, "write_bytes": 0},
+          {"arm": "reader", "batches": 49, "cpu_ns": 170213935, "first_ns": 2893951, "job_ns": 294272239, "pair": 5, "peak_rss_kib": 95160, "read_bytes": 0, "result": {"digest": "104a375658d609dedac202de7bb3df0e8b7d18d8aee4d73c0d9b74b4e100aadd", "distinct": 1823, "nulls": 129850, "rows": 2880404}, "scan_ns": 170340511, "sink_ns": 137046024, "write_bytes": 0},
+          {"arm": "duck", "batches": 3, "cpu_ns": 129197524, "first_ns": 183141908, "job_ns": 392725191, "pair": 5, "peak_rss_kib": 153528, "read_bytes": 0, "result": {"digest": "104a375658d609dedac202de7bb3df0e8b7d18d8aee4d73c0d9b74b4e100aadd", "distinct": 1823, "nulls": 129850, "rows": 2880404}, "scan_ns": 231733134, "sink_ns": 22321910, "write_bytes": 0},
+          {"arm": "duck", "batches": 3, "cpu_ns": 126526019, "first_ns": 181411217, "job_ns": 391823081, "pair": 6, "peak_rss_kib": 153516, "read_bytes": 0, "result": {"digest": "104a375658d609dedac202de7bb3df0e8b7d18d8aee4d73c0d9b74b4e100aadd", "distinct": 1823, "nulls": 129850, "rows": 2880404}, "scan_ns": 227949857, "sink_ns": 21619541, "write_bytes": 0},
+          {"arm": "reader", "batches": 49, "cpu_ns": 170769905, "first_ns": 2810482, "job_ns": 293464009, "pair": 6, "peak_rss_kib": 95504, "read_bytes": 0, "result": {"digest": "104a375658d609dedac202de7bb3df0e8b7d18d8aee4d73c0d9b74b4e100aadd", "distinct": 1823, "nulls": 129850, "rows": 2880404}, "scan_ns": 170825927, "sink_ns": 136632555, "write_bytes": 0}
+        ],
+        "medians": {
+          "duck": {
+            "first_ns": 182486525.0,
+            "job_ns": 392628016.0,
+            "scan_ns": 229054636.5,
+            "sink_ns": 21866346.0
+          },
+          "reader": {
+            "first_ns": 2894432.5,
+            "job_ns": 296525409.5,
+            "scan_ns": 171966071.5,
+            "sink_ns": 137717292.5
+          }
+        },
+        "metadata_sha256": "919042986e9d29e639a760ee4ecd4e40dbb530c6b4f2976ade7281977779bed3",
+        "oracle": {
+          "field_id": 1,
+          "pyarrow": "23.0.1",
+          "pyiceberg": "0.10.0",
+          "result": {
+            "digest": "104a375658d609dedac202de7bb3df0e8b7d18d8aee4d73c0d9b74b4e100aadd",
+            "distinct": 1823,
+            "nulls": 129850,
+            "rows": 2880404
+          }
+        },
+        "schema_id": 0,
+        "snapshot_id": "5096839413293227580",
+        "table_uuid": "f77a5267-e4d1-4d47-b21f-b4a880b96691"
+      },
+      {
+        "jobs": [
+          {"arm": "reader", "batches": 490, "cpu_ns": 1673252363, "first_ns": 7205545, "job_ns": 1800740157, "pair": 0, "peak_rss_kib": 108004, "read_bytes": 0, "result": {"digest": "22c4faf5f334bf622628412048db6e4c506bbac30a26ff5617c4d99546f5a643", "distinct": 1823, "nulls": 1296458, "rows": 28800991}, "scan_ns": 1672548197, "sink_ns": 1342866407, "write_bytes": 0},
+          {"arm": "duck", "batches": 29, "cpu_ns": 551282366, "first_ns": 185453390, "job_ns": 824774198, "pair": 0, "peak_rss_kib": 170004, "read_bytes": 0, "result": {"digest": "22c4faf5f334bf622628412048db6e4c506bbac30a26ff5617c4d99546f5a643", "distinct": 1823, "nulls": 1296458, "rows": 28800991}, "scan_ns": 654664550, "sink_ns": 210437042, "write_bytes": 0},
+          {"arm": "reader", "batches": 490, "cpu_ns": 1650350984, "first_ns": 7130099, "job_ns": 1778576824, "pair": 1, "peak_rss_kib": 107976, "read_bytes": 0, "result": {"digest": "22c4faf5f334bf622628412048db6e4c506bbac30a26ff5617c4d99546f5a643", "distinct": 1823, "nulls": 1296458, "rows": 28800991}, "scan_ns": 1648803756, "sink_ns": 1321482080, "write_bytes": 0},
+          {"arm": "duck", "batches": 29, "cpu_ns": 567482566, "first_ns": 194460102, "job_ns": 844962395, "pair": 1, "peak_rss_kib": 169936, "read_bytes": 0, "result": {"digest": "22c4faf5f334bf622628412048db6e4c506bbac30a26ff5617c4d99546f5a643", "distinct": 1823, "nulls": 1296458, "rows": 28800991}, "scan_ns": 665664697, "sink_ns": 206964941, "write_bytes": 0},
+          {"arm": "duck", "batches": 29, "cpu_ns": 559704974, "first_ns": 186531041, "job_ns": 829958326, "pair": 2, "peak_rss_kib": 170024, "read_bytes": 0, "result": {"digest": "22c4faf5f334bf622628412048db6e4c506bbac30a26ff5617c4d99546f5a643", "distinct": 1823, "nulls": 1296458, "rows": 28800991}, "scan_ns": 662806499, "sink_ns": 204996091, "write_bytes": 0},
+          {"arm": "reader", "batches": 490, "cpu_ns": 1636264790, "first_ns": 6676831, "job_ns": 1758948148, "pair": 2, "peak_rss_kib": 108072, "read_bytes": 0, "result": {"digest": "22c4faf5f334bf622628412048db6e4c506bbac30a26ff5617c4d99546f5a643", "distinct": 1823, "nulls": 1296458, "rows": 28800991}, "scan_ns": 1633984176, "sink_ns": 1314227097, "write_bytes": 0},
+          {"arm": "reader", "batches": 490, "cpu_ns": 1646946013, "first_ns": 7170138, "job_ns": 1768583112, "pair": 3, "peak_rss_kib": 108076, "read_bytes": 0, "result": {"digest": "22c4faf5f334bf622628412048db6e4c506bbac30a26ff5617c4d99546f5a643", "distinct": 1823, "nulls": 1296458, "rows": 28800991}, "scan_ns": 1644438916, "sink_ns": 1319561911, "write_bytes": 0},
+          {"arm": "duck", "batches": 29, "cpu_ns": 580607587, "first_ns": 186569819, "job_ns": 858428098, "pair": 3, "peak_rss_kib": 170072, "read_bytes": 0, "result": {"digest": "22c4faf5f334bf622628412048db6e4c506bbac30a26ff5617c4d99546f5a643", "distinct": 1823, "nulls": 1296458, "rows": 28800991}, "scan_ns": 681216451, "sink_ns": 213266116, "write_bytes": 0},
+          {"arm": "duck", "batches": 29, "cpu_ns": 552390139, "first_ns": 185956665, "job_ns": 832870753, "pair": 4, "peak_rss_kib": 170048, "read_bytes": 0, "result": {"digest": "22c4faf5f334bf622628412048db6e4c506bbac30a26ff5617c4d99546f5a643", "distinct": 1823, "nulls": 1296458, "rows": 28800991}, "scan_ns": 659037907, "sink_ns": 207629740, "write_bytes": 0},
+          {"arm": "reader", "batches": 490, "cpu_ns": 1656599091, "first_ns": 6612402, "job_ns": 1775257994, "pair": 4, "peak_rss_kib": 107988, "read_bytes": 0, "result": {"digest": "22c4faf5f334bf622628412048db6e4c506bbac30a26ff5617c4d99546f5a643", "distinct": 1823, "nulls": 1296458, "rows": 28800991}, "scan_ns": 1653701361, "sink_ns": 1337170961, "write_bytes": 0},
+          {"arm": "reader", "batches": 490, "cpu_ns": 1675530781, "first_ns": 7154194, "job_ns": 1806105679, "pair": 5, "peak_rss_kib": 108132, "read_bytes": 0, "result": {"digest": "22c4faf5f334bf622628412048db6e4c506bbac30a26ff5617c4d99546f5a643", "distinct": 1823, "nulls": 1296458, "rows": 28800991}, "scan_ns": 1672461206, "sink_ns": 1339943580, "write_bytes": 0},
+          {"arm": "duck", "batches": 29, "cpu_ns": 552865115, "first_ns": 189059528, "job_ns": 829682367, "pair": 5, "peak_rss_kib": 170092, "read_bytes": 0, "result": {"digest": "22c4faf5f334bf622628412048db6e4c506bbac30a26ff5617c4d99546f5a643", "distinct": 1823, "nulls": 1296458, "rows": 28800991}, "scan_ns": 663345905, "sink_ns": 207933763, "write_bytes": 0},
+          {"arm": "duck", "batches": 29, "cpu_ns": 552178379, "first_ns": 185214385, "job_ns": 818793901, "pair": 6, "peak_rss_kib": 169860, "read_bytes": 0, "result": {"digest": "22c4faf5f334bf622628412048db6e4c506bbac30a26ff5617c4d99546f5a643", "distinct": 1823, "nulls": 1296458, "rows": 28800991}, "scan_ns": 657586167, "sink_ns": 206055996, "write_bytes": 0},
+          {"arm": "reader", "batches": 490, "cpu_ns": 1658699080, "first_ns": 6843988, "job_ns": 1787575472, "pair": 6, "peak_rss_kib": 107916, "read_bytes": 0, "result": {"digest": "22c4faf5f334bf622628412048db6e4c506bbac30a26ff5617c4d99546f5a643", "distinct": 1823, "nulls": 1296458, "rows": 28800991}, "scan_ns": 1655500148, "sink_ns": 1329841073, "write_bytes": 0}
+        ],
+        "medians": {
+          "duck": {
+            "first_ns": 186550430.0,
+            "job_ns": 831414539.5,
+            "scan_ns": 663076202.0,
+            "sink_ns": 207297340.5
+          },
+          "reader": {
+            "first_ns": 6987043.5,
+            "job_ns": 1776917409.0,
+            "scan_ns": 1651252558.5,
+            "sink_ns": 1325661576.5
+          }
+        },
+        "metadata_sha256": "1dd7976a574afd148fbf561d646442d01f088231fa9c409e7dc960d2e98bd80d",
+        "oracle": {
+          "field_id": 1,
+          "pyarrow": "23.0.1",
+          "pyiceberg": "0.10.0",
+          "result": {
+            "digest": "22c4faf5f334bf622628412048db6e4c506bbac30a26ff5617c4d99546f5a643",
+            "distinct": 1823,
+            "nulls": 1296458,
+            "rows": 28800991
+          }
+        },
+        "schema_id": 0,
+        "snapshot_id": "8246096851936428317",
+        "table_uuid": "04f2e3c5-00eb-4905-a66d-32172092fe97"
+      }
+    ],
+    "column": "ss_sold_date_sk",
+    "complete": true,
+    "cost": {
+      "billed_seconds": 60,
+      "blocks": [],
+      "cache_volume_usd": 0.0,
+      "exclusions": [
+        "launch time outside the pass unless supplied",
+        "unmetered requests",
+        "catalog, encryption, logs, control plane, extra IOPS and throughput",
+        "cross-AZ traffic, client egress and taxes"
+      ],
+      "extra_seconds": 0,
+      "gateway_and_transfer_usd": 0,
+      "gp3_usd": 5.925925925925926e-05,
+      "logical_operations": {
+        "get": null,
+        "head": null,
+        "list": null
+      },
+      "logical_operations_usd": 0.0,
+      "measured_ns": 26483396168,
+      "missing_request_counts": [
+        "get",
+        "head",
+        "list"
+      ],
+      "model": "aws-linux-single-start-v1",
+      "month_seconds": 2592000,
+      "observed_attempts": {
+        "get": null,
+        "head": null,
+        "list": null
+      },
+      "observed_attempts_usd": 0.0,
+      "on_demand": {
+        "compute_usd": 0.022176,
+        "subtotal_usd": 0.02223525925925926,
+        "unallocated_usd": 0.02223525925925926
+      },
+      "os_volume_usd": 5.925925925925926e-05,
+      "profile": {
+        "cache_gib": 32,
+        "cache_medium": "instance_nvme",
+        "ec2_offer": "20261214215958",
+        "get_head_usd_per_1000": 0.0004,
+        "gp3_usd_gib_month": 0.08,
+        "instance": "r8id.4xlarge",
+        "instance_nvme_gb": 950,
+        "list_usd_per_1000": 0.005,
+        "memory_gib": 128,
+        "on_demand_usd_hour": 1.33056,
+        "os_gib": 32,
+        "region": "us-east-1",
+        "s3_offer": "20261214230727",
+        "spot_observed_utc": "2026-12-16T05:38:27Z",
+        "spot_source": "https://website.spot.ec2.aws.a2z.com/spot.json",
+        "spot_usd_hour": 0.464,
+        "standard_usd_gib_month": 0.023,
+        "vcpu": 16
+      },
+      "route": "local filesystem",
+      "s3_requests_usd": null,
+      "s3_storage_usd": null,
+      "scope": "reference host only, local files, S3 and spill unmetered",
+      "spot": {
+        "compute_usd": 0.007733333333333333,
+        "subtotal_usd": 0.007792592592592592,
+        "unallocated_usd": 0.007792592592592592
+      },
+      "stored_gib": null,
+      "unallocated_ns": 26483396168
+    },
+    "cpu": 15,
+    "host_memory_kib": 131905072,
+    "installed": {
+      "duckdb": "1.5.6",
+      "duckdb_sha256": "cd857a08b9c56a9a253b475a3424383adf7a6d51e613e0db122c5760498e0b21",
+      "extensions": {
+        "avro": {
+          "sha256": "b20da226f598bffdca32811b10332b7bf492b20d4ee99096d1bbc02cf72d2f43",
+          "version": "f9d5902"
+        },
+        "iceberg": {
+          "sha256": "2bdd905d59f589443ac6de471be5bd62612622ef57c5efa16ad19686653bf13f",
+          "version": "890b78a9c"
+        }
+      },
+      "reader_sha256": "56628a1b306e0982ccb70d35f1622367e759416e0d123dcb67879991cda9a256"
+    },
+    "python": "3.12.2",
+    "utc": "2026-12-16T23:12:01.565560+00:00",
+    "window_rows": 0
+  },
+  "pairs": {
+    "available_cpus": 16,
+    "cache": "OS page cache uncontrolled after oracle and warm-up",
+    "cells": [
+      {
+        "jobs": [
+          {"arm": "reader", "batches": 2817, "cpu_ns": 473795626, "first_ns": 1750925, "job_ns": 601999226, "pair": 0, "peak_rss_kib": 92748, "read_bytes": 0, "result": {"digest": "104a375658d609dedac202de7bb3df0e8b7d18d8aee4d73c0d9b74b4e100aadd", "distinct": 1823, "nulls": 129850, "rows": 2880404}, "scan_ns": 474036376, "sink_ns": 410868416, "write_bytes": 0},
+          {"arm": "duck", "batches": 3, "cpu_ns": 122919540, "first_ns": 183607000, "job_ns": 397032587, "pair": 0, "peak_rss_kib": 153304, "read_bytes": 0, "result": {"digest": "104a375658d609dedac202de7bb3df0e8b7d18d8aee4d73c0d9b74b4e100aadd", "distinct": 1823, "nulls": 129850, "rows": 2880404}, "scan_ns": 231781592, "sink_ns": 21790663, "write_bytes": 0},
+          {"arm": "reader", "batches": 2817, "cpu_ns": 489241358, "first_ns": 2080714, "job_ns": 616375208, "pair": 1, "peak_rss_kib": 92876, "read_bytes": 0, "result": {"digest": "104a375658d609dedac202de7bb3df0e8b7d18d8aee4d73c0d9b74b4e100aadd", "distinct": 1823, "nulls": 129850, "rows": 2880404}, "scan_ns": 489264508, "sink_ns": 421870484, "write_bytes": 0},
+          {"arm": "duck", "batches": 3, "cpu_ns": 137204195, "first_ns": 184151925, "job_ns": 401977985, "pair": 1, "peak_rss_kib": 153364, "read_bytes": 0, "result": {"digest": "104a375658d609dedac202de7bb3df0e8b7d18d8aee4d73c0d9b74b4e100aadd", "distinct": 1823, "nulls": 129850, "rows": 2880404}, "scan_ns": 232954496, "sink_ns": 22105893, "write_bytes": 0},
+          {"arm": "duck", "batches": 3, "cpu_ns": 127602678, "first_ns": 184042357, "job_ns": 403876896, "pair": 2, "peak_rss_kib": 153268, "read_bytes": 0, "result": {"digest": "104a375658d609dedac202de7bb3df0e8b7d18d8aee4d73c0d9b74b4e100aadd", "distinct": 1823, "nulls": 129850, "rows": 2880404}, "scan_ns": 234659243, "sink_ns": 22670679, "write_bytes": 0},
+          {"arm": "reader", "batches": 2817, "cpu_ns": 508557872, "first_ns": 1772123, "job_ns": 637254911, "pair": 2, "peak_rss_kib": 92804, "read_bytes": 0, "result": {"digest": "104a375658d609dedac202de7bb3df0e8b7d18d8aee4d73c0d9b74b4e100aadd", "distinct": 1823, "nulls": 129850, "rows": 2880404}, "scan_ns": 508402275, "sink_ns": 436197495, "write_bytes": 0},
+          {"arm": "reader", "batches": 2817, "cpu_ns": 509381479, "first_ns": 1751859, "job_ns": 637791953, "pair": 3, "peak_rss_kib": 92692, "read_bytes": 0, "result": {"digest": "104a375658d609dedac202de7bb3df0e8b7d18d8aee4d73c0d9b74b4e100aadd", "distinct": 1823, "nulls": 129850, "rows": 2880404}, "scan_ns": 509140559, "sink_ns": 437151998, "write_bytes": 0},
+          {"arm": "duck", "batches": 3, "cpu_ns": 122846614, "first_ns": 181792479, "job_ns": 392204833, "pair": 3, "peak_rss_kib": 153200, "read_bytes": 0, "result": {"digest": "104a375658d609dedac202de7bb3df0e8b7d18d8aee4d73c0d9b74b4e100aadd", "distinct": 1823, "nulls": 129850, "rows": 2880404}, "scan_ns": 229056086, "sink_ns": 21908605, "write_bytes": 0},
+          {"arm": "duck", "batches": 3, "cpu_ns": 124343147, "first_ns": 182760020, "job_ns": 398431793, "pair": 4, "peak_rss_kib": 153300, "read_bytes": 0, "result": {"digest": "104a375658d609dedac202de7bb3df0e8b7d18d8aee4d73c0d9b74b4e100aadd", "distinct": 1823, "nulls": 129850, "rows": 2880404}, "scan_ns": 229918474, "sink_ns": 21761244, "write_bytes": 0},
+          {"arm": "reader", "batches": 2817, "cpu_ns": 514835386, "first_ns": 1740578, "job_ns": 642898145, "pair": 4, "peak_rss_kib": 92744, "read_bytes": 0, "result": {"digest": "104a375658d609dedac202de7bb3df0e8b7d18d8aee4d73c0d9b74b4e100aadd", "distinct": 1823, "nulls": 129850, "rows": 2880404}, "scan_ns": 514508661, "sink_ns": 443068387, "write_bytes": 0},
+          {"arm": "reader", "batches": 2817, "cpu_ns": 495378548, "first_ns": 2007972, "job_ns": 627426400, "pair": 5, "peak_rss_kib": 92792, "read_bytes": 0, "result": {"digest": "104a375658d609dedac202de7bb3df0e8b7d18d8aee4d73c0d9b74b4e100aadd", "distinct": 1823, "nulls": 129850, "rows": 2880404}, "scan_ns": 494928019, "sink_ns": 427353958, "write_bytes": 0},
+          {"arm": "duck", "batches": 3, "cpu_ns": 136306308, "first_ns": 186308809, "job_ns": 409677946, "pair": 5, "peak_rss_kib": 153316, "read_bytes": 0, "result": {"digest": "104a375658d609dedac202de7bb3df0e8b7d18d8aee4d73c0d9b74b4e100aadd", "distinct": 1823, "nulls": 129850, "rows": 2880404}, "scan_ns": 242695307, "sink_ns": 26406254, "write_bytes": 0},
+          {"arm": "duck", "batches": 3, "cpu_ns": 137284228, "first_ns": 189661933, "job_ns": 428846019, "pair": 6, "peak_rss_kib": 153324, "read_bytes": 0, "result": {"digest": "104a375658d609dedac202de7bb3df0e8b7d18d8aee4d73c0d9b74b4e100aadd", "distinct": 1823, "nulls": 129850, "rows": 2880404}, "scan_ns": 245263970, "sink_ns": 24009878, "write_bytes": 0},
+          {"arm": "reader", "batches": 2817, "cpu_ns": 485817208, "first_ns": 2090999, "job_ns": 626080023, "pair": 6, "peak_rss_kib": 92808, "read_bytes": 0, "result": {"digest": "104a375658d609dedac202de7bb3df0e8b7d18d8aee4d73c0d9b74b4e100aadd", "distinct": 1823, "nulls": 129850, "rows": 2880404}, "scan_ns": 485293047, "sink_ns": 419046124, "write_bytes": 0}
+        ],
+        "medians": {
+          "duck": {
+            "first_ns": 184097141.0,
+            "job_ns": 402927440.5,
+            "scan_ns": 233806869.5,
+            "sink_ns": 22388286.0
+          },
+          "reader": {
+            "first_ns": 1890047.5,
+            "job_ns": 632340655.5,
+            "scan_ns": 501665147.0,
+            "sink_ns": 431775726.5
+          }
+        },
+        "metadata_sha256": "919042986e9d29e639a760ee4ecd4e40dbb530c6b4f2976ade7281977779bed3",
+        "oracle": {
+          "field_id": 1,
+          "pyarrow": "23.0.1",
+          "pyiceberg": "0.10.0",
+          "result": {
+            "digest": "104a375658d609dedac202de7bb3df0e8b7d18d8aee4d73c0d9b74b4e100aadd",
+            "distinct": 1823,
+            "nulls": 129850,
+            "rows": 2880404
+          }
+        },
+        "schema_id": 0,
+        "snapshot_id": "5096839413293227580",
+        "table_uuid": "f77a5267-e4d1-4d47-b21f-b4a880b96691"
+      },
+      {
+        "jobs": [
+          {"arm": "reader", "batches": 28168, "cpu_ns": 4792673842, "first_ns": 5697154, "job_ns": 4911246167, "pair": 0, "peak_rss_kib": 105408, "read_bytes": 0, "result": {"digest": "22c4faf5f334bf622628412048db6e4c506bbac30a26ff5617c4d99546f5a643", "distinct": 1823, "nulls": 1296458, "rows": 28800991}, "scan_ns": 4785545460, "sink_ns": 4140961940, "write_bytes": 0},
+          {"arm": "duck", "batches": 29, "cpu_ns": 548447289, "first_ns": 181242288, "job_ns": 810236056, "pair": 0, "peak_rss_kib": 169808, "read_bytes": 0, "result": {"digest": "22c4faf5f334bf622628412048db6e4c506bbac30a26ff5617c4d99546f5a643", "distinct": 1823, "nulls": 1296458, "rows": 28800991}, "scan_ns": 646091064, "sink_ns": 202206937, "write_bytes": 0},
+          {"arm": "reader", "batches": 28168, "cpu_ns": 4828975468, "first_ns": 5520378, "job_ns": 4940607619, "pair": 1, "peak_rss_kib": 105456, "read_bytes": 0, "result": {"digest": "22c4faf5f334bf622628412048db6e4c506bbac30a26ff5617c4d99546f5a643", "distinct": 1823, "nulls": 1296458, "rows": 28800991}, "scan_ns": 4819784617, "sink_ns": 4178077448, "write_bytes": 0},
+          {"arm": "duck", "batches": 29, "cpu_ns": 567823516, "first_ns": 184652649, "job_ns": 837054834, "pair": 1, "peak_rss_kib": 169944, "read_bytes": 0, "result": {"digest": "22c4faf5f334bf622628412048db6e4c506bbac30a26ff5617c4d99546f5a643", "distinct": 1823, "nulls": 1296458, "rows": 28800991}, "scan_ns": 670517938, "sink_ns": 212593504, "write_bytes": 0},
+          {"arm": "duck", "batches": 29, "cpu_ns": 570980106, "first_ns": 183939713, "job_ns": 841844510, "pair": 2, "peak_rss_kib": 170044, "read_bytes": 0, "result": {"digest": "22c4faf5f334bf622628412048db6e4c506bbac30a26ff5617c4d99546f5a643", "distinct": 1823, "nulls": 1296458, "rows": 28800991}, "scan_ns": 669292589, "sink_ns": 210800270, "write_bytes": 0},
+          {"arm": "reader", "batches": 28168, "cpu_ns": 4950792684, "first_ns": 5526736, "job_ns": 5080397850, "pair": 2, "peak_rss_kib": 105540, "read_bytes": 0, "result": {"digest": "22c4faf5f334bf622628412048db6e4c506bbac30a26ff5617c4d99546f5a643", "distinct": 1823, "nulls": 1296458, "rows": 28800991}, "scan_ns": 4953374009, "sink_ns": 4254976866, "write_bytes": 0},
+          {"arm": "reader", "batches": 28168, "cpu_ns": 4853572545, "first_ns": 5710954, "job_ns": 4983862036, "pair": 3, "peak_rss_kib": 105440, "read_bytes": 0, "result": {"digest": "22c4faf5f334bf622628412048db6e4c506bbac30a26ff5617c4d99546f5a643", "distinct": 1823, "nulls": 1296458, "rows": 28800991}, "scan_ns": 4859255513, "sink_ns": 4189850357, "write_bytes": 0},
+          {"arm": "duck", "batches": 29, "cpu_ns": 573752205, "first_ns": 187280135, "job_ns": 857065792, "pair": 3, "peak_rss_kib": 170120, "read_bytes": 0, "result": {"digest": "22c4faf5f334bf622628412048db6e4c506bbac30a26ff5617c4d99546f5a643", "distinct": 1823, "nulls": 1296458, "rows": 28800991}, "scan_ns": 679259722, "sink_ns": 210753170, "write_bytes": 0},
+          {"arm": "duck", "batches": 29, "cpu_ns": 566469312, "first_ns": 191339006, "job_ns": 846396540, "pair": 4, "peak_rss_kib": 169960, "read_bytes": 0, "result": {"digest": "22c4faf5f334bf622628412048db6e4c506bbac30a26ff5617c4d99546f5a643", "distinct": 1823, "nulls": 1296458, "rows": 28800991}, "scan_ns": 677378168, "sink_ns": 213713963, "write_bytes": 0},
+          {"arm": "reader", "batches": 28168, "cpu_ns": 4961432668, "first_ns": 5680914, "job_ns": 5084880345, "pair": 4, "peak_rss_kib": 105452, "read_bytes": 0, "result": {"digest": "22c4faf5f334bf622628412048db6e4c506bbac30a26ff5617c4d99546f5a643", "distinct": 1823, "nulls": 1296458, "rows": 28800991}, "scan_ns": 4956989612, "sink_ns": 4281017652, "write_bytes": 0},
+          {"arm": "reader", "batches": 28168, "cpu_ns": 4886085540, "first_ns": 6880553, "job_ns": 5010834709, "pair": 5, "peak_rss_kib": 105460, "read_bytes": 0, "result": {"digest": "22c4faf5f334bf622628412048db6e4c506bbac30a26ff5617c4d99546f5a643", "distinct": 1823, "nulls": 1296458, "rows": 28800991}, "scan_ns": 4878979693, "sink_ns": 4219236946, "write_bytes": 0},
+          {"arm": "duck", "batches": 29, "cpu_ns": 582298481, "first_ns": 186562611, "job_ns": 850524804, "pair": 5, "peak_rss_kib": 169908, "read_bytes": 0, "result": {"digest": "22c4faf5f334bf622628412048db6e4c506bbac30a26ff5617c4d99546f5a643", "distinct": 1823, "nulls": 1296458, "rows": 28800991}, "scan_ns": 688113039, "sink_ns": 215495888, "write_bytes": 0},
+          {"arm": "duck", "batches": 29, "cpu_ns": 553038072, "first_ns": 183713508, "job_ns": 816585012, "pair": 6, "peak_rss_kib": 169760, "read_bytes": 0, "result": {"digest": "22c4faf5f334bf622628412048db6e4c506bbac30a26ff5617c4d99546f5a643", "distinct": 1823, "nulls": 1296458, "rows": 28800991}, "scan_ns": 653432011, "sink_ns": 207011659, "write_bytes": 0},
+          {"arm": "reader", "batches": 28168, "cpu_ns": 4949980537, "first_ns": 5724741, "job_ns": 5072967475, "pair": 6, "peak_rss_kib": 105404, "read_bytes": 0, "result": {"digest": "22c4faf5f334bf622628412048db6e4c506bbac30a26ff5617c4d99546f5a643", "distinct": 1823, "nulls": 1296458, "rows": 28800991}, "scan_ns": 4940179322, "sink_ns": 4249596318, "write_bytes": 0}
+        ],
+        "medians": {
+          "duck": {
+            "first_ns": 185607630.0,
+            "job_ns": 844120525.0,
+            "scan_ns": 673948053.0,
+            "sink_ns": 211696887.0
+          },
+          "reader": {
+            "first_ns": 5695934.0,
+            "job_ns": 5041901092.0,
+            "scan_ns": 4909579507.5,
+            "sink_ns": 4234416632.0
+          }
+        },
+        "metadata_sha256": "1dd7976a574afd148fbf561d646442d01f088231fa9c409e7dc960d2e98bd80d",
+        "oracle": {
+          "field_id": 1,
+          "pyarrow": "23.0.1",
+          "pyiceberg": "0.10.0",
+          "result": {
+            "digest": "22c4faf5f334bf622628412048db6e4c506bbac30a26ff5617c4d99546f5a643",
+            "distinct": 1823,
+            "nulls": 1296458,
+            "rows": 28800991
+          }
+        },
+        "schema_id": 0,
+        "snapshot_id": "8246096851936428317",
+        "table_uuid": "04f2e3c5-00eb-4905-a66d-32172092fe97"
+      }
+    ],
+    "column": "ss_sold_date_sk",
+    "complete": true,
+    "cost": {
+      "billed_seconds": 60,
+      "blocks": [],
+      "cache_volume_usd": 0.0,
+      "exclusions": [
+        "launch time outside the pass unless supplied",
+        "unmetered requests",
+        "catalog, encryption, logs, control plane, extra IOPS and throughput",
+        "cross-AZ traffic, client egress and taxes"
+      ],
+      "extra_seconds": 0,
+      "gateway_and_transfer_usd": 0,
+      "gp3_usd": 5.925925925925926e-05,
+      "logical_operations": {
+        "get": null,
+        "head": null,
+        "list": null
+      },
+      "logical_operations_usd": 0.0,
+      "measured_ns": 51556532081,
+      "missing_request_counts": [
+        "get",
+        "head",
+        "list"
+      ],
+      "model": "aws-linux-single-start-v1",
+      "month_seconds": 2592000,
+      "observed_attempts": {
+        "get": null,
+        "head": null,
+        "list": null
+      },
+      "observed_attempts_usd": 0.0,
+      "on_demand": {
+        "compute_usd": 0.022176,
+        "subtotal_usd": 0.02223525925925926,
+        "unallocated_usd": 0.02223525925925926
+      },
+      "os_volume_usd": 5.925925925925926e-05,
+      "profile": {
+        "cache_gib": 32,
+        "cache_medium": "instance_nvme",
+        "ec2_offer": "20261214215958",
+        "get_head_usd_per_1000": 0.0004,
+        "gp3_usd_gib_month": 0.08,
+        "instance": "r8id.4xlarge",
+        "instance_nvme_gb": 950,
+        "list_usd_per_1000": 0.005,
+        "memory_gib": 128,
+        "on_demand_usd_hour": 1.33056,
+        "os_gib": 32,
+        "region": "us-east-1",
+        "s3_offer": "20261214230727",
+        "spot_observed_utc": "2026-12-16T05:38:27Z",
+        "spot_source": "https://website.spot.ec2.aws.a2z.com/spot.json",
+        "spot_usd_hour": 0.464,
+        "standard_usd_gib_month": 0.023,
+        "vcpu": 16
+      },
+      "route": "local filesystem",
+      "s3_requests_usd": null,
+      "s3_storage_usd": null,
+      "scope": "reference host only, local files, S3 and spill unmetered",
+      "spot": {
+        "compute_usd": 0.007733333333333333,
+        "subtotal_usd": 0.007792592592592592,
+        "unallocated_usd": 0.007792592592592592
+      },
+      "stored_gib": null,
+      "unallocated_ns": 51556532081
+    },
+    "cpu": 15,
+    "host_memory_kib": 131905072,
+    "installed": {
+      "duckdb": "1.5.6",
+      "duckdb_sha256": "cd857a08b9c56a9a253b475a3424383adf7a6d51e613e0db122c5760498e0b21",
+      "extensions": {
+        "avro": {
+          "sha256": "b20da226f598bffdca32811b10332b7bf492b20d4ee99096d1bbc02cf72d2f43",
+          "version": "f9d5902"
+        },
+        "iceberg": {
+          "sha256": "2bdd905d59f589443ac6de471be5bd62612622ef57c5efa16ad19686653bf13f",
+          "version": "890b78a9c"
+        }
+      },
+      "reader_sha256": "27b117d5877c0cf88683818c394f7b56a1a08b30e3db6b6a875d639db26486f6"
+    },
+    "python": "3.12.2",
+    "utc": "2026-12-16T23:06:04.869159+00:00",
+    "window_rows": 0
+  },
+  "window": {
+    "available_cpus": 16,
+    "cache": "OS page cache uncontrolled after oracle and warm-up",
+    "cells": [
+      {
+        "jobs": [
+          {"arm": "reader", "batches": 2817, "cpu_ns": 194718018, "first_ns": 1742984, "job_ns": 314965329, "pair": 0, "peak_rss_kib": 96392, "read_bytes": 0, "result": {"digest": "104a375658d609dedac202de7bb3df0e8b7d18d8aee4d73c0d9b74b4e100aadd", "distinct": 1823, "nulls": 129850, "rows": 2880404}, "scan_ns": 194359737, "sink_ns": 144730470, "write_bytes": 0},
+          {"arm": "duck", "batches": 3, "cpu_ns": 238708660, "first_ns": 182176490, "job_ns": 501780082, "pair": 0, "peak_rss_kib": 155292, "read_bytes": 0, "result": {"digest": "104a375658d609dedac202de7bb3df0e8b7d18d8aee4d73c0d9b74b4e100aadd", "distinct": 1823, "nulls": 129850, "rows": 2880404}, "scan_ns": 341799262, "sink_ns": 133263225, "write_bytes": 0},
+          {"arm": "reader", "batches": 2817, "cpu_ns": 218330170, "first_ns": 1784789, "job_ns": 338755033, "pair": 1, "peak_rss_kib": 96360, "read_bytes": 0, "result": {"digest": "104a375658d609dedac202de7bb3df0e8b7d18d8aee4d73c0d9b74b4e100aadd", "distinct": 1823, "nulls": 129850, "rows": 2880404}, "scan_ns": 217930724, "sink_ns": 169038201, "write_bytes": 0},
+          {"arm": "duck", "batches": 3, "cpu_ns": 244017070, "first_ns": 182333674, "job_ns": 508622100, "pair": 1, "peak_rss_kib": 155352, "read_bytes": 0, "result": {"digest": "104a375658d609dedac202de7bb3df0e8b7d18d8aee4d73c0d9b74b4e100aadd", "distinct": 1823, "nulls": 129850, "rows": 2880404}, "scan_ns": 345084019, "sink_ns": 135737185, "write_bytes": 0},
+          {"arm": "duck", "batches": 3, "cpu_ns": 244320674, "first_ns": 184510087, "job_ns": 515722376, "pair": 2, "peak_rss_kib": 155420, "read_bytes": 0, "result": {"digest": "104a375658d609dedac202de7bb3df0e8b7d18d8aee4d73c0d9b74b4e100aadd", "distinct": 1823, "nulls": 129850, "rows": 2880404}, "scan_ns": 349135292, "sink_ns": 138641211, "write_bytes": 0},
+          {"arm": "reader", "batches": 2817, "cpu_ns": 194103224, "first_ns": 1727517, "job_ns": 313875968, "pair": 2, "peak_rss_kib": 96396, "read_bytes": 0, "result": {"digest": "104a375658d609dedac202de7bb3df0e8b7d18d8aee4d73c0d9b74b4e100aadd", "distinct": 1823, "nulls": 129850, "rows": 2880404}, "scan_ns": 193738683, "sink_ns": 144564543, "write_bytes": 0},
+          {"arm": "reader", "batches": 2817, "cpu_ns": 195828780, "first_ns": 1744565, "job_ns": 314481179, "pair": 3, "peak_rss_kib": 96412, "read_bytes": 0, "result": {"digest": "104a375658d609dedac202de7bb3df0e8b7d18d8aee4d73c0d9b74b4e100aadd", "distinct": 1823, "nulls": 129850, "rows": 2880404}, "scan_ns": 195491164, "sink_ns": 145407306, "write_bytes": 0},
+          {"arm": "duck", "batches": 3, "cpu_ns": 239622464, "first_ns": 178615040, "job_ns": 496576032, "pair": 3, "peak_rss_kib": 155312, "read_bytes": 0, "result": {"digest": "104a375658d609dedac202de7bb3df0e8b7d18d8aee4d73c0d9b74b4e100aadd", "distinct": 1823, "nulls": 129850, "rows": 2880404}, "scan_ns": 336875837, "sink_ns": 132286229, "write_bytes": 0},
+          {"arm": "duck", "batches": 3, "cpu_ns": 237443114, "first_ns": 181051057, "job_ns": 498482642, "pair": 4, "peak_rss_kib": 155436, "read_bytes": 0, "result": {"digest": "104a375658d609dedac202de7bb3df0e8b7d18d8aee4d73c0d9b74b4e100aadd", "distinct": 1823, "nulls": 129850, "rows": 2880404}, "scan_ns": 339204364, "sink_ns": 132731340, "write_bytes": 0},
+          {"arm": "reader", "batches": 2817, "cpu_ns": 194504503, "first_ns": 1807542, "job_ns": 317081499, "pair": 4, "peak_rss_kib": 96352, "read_bytes": 0, "result": {"digest": "104a375658d609dedac202de7bb3df0e8b7d18d8aee4d73c0d9b74b4e100aadd", "distinct": 1823, "nulls": 129850, "rows": 2880404}, "scan_ns": 194130784, "sink_ns": 144816035, "write_bytes": 0},
+          {"arm": "reader", "batches": 2817, "cpu_ns": 193842509, "first_ns": 1691532, "job_ns": 315428480, "pair": 5, "peak_rss_kib": 96560, "read_bytes": 0, "result": {"digest": "104a375658d609dedac202de7bb3df0e8b7d18d8aee4d73c0d9b74b4e100aadd", "distinct": 1823, "nulls": 129850, "rows": 2880404}, "scan_ns": 193458312, "sink_ns": 143713121, "write_bytes": 0},
+          {"arm": "duck", "batches": 3, "cpu_ns": 236370054, "first_ns": 181749721, "job_ns": 500643373, "pair": 5, "peak_rss_kib": 155392, "read_bytes": 0, "result": {"digest": "104a375658d609dedac202de7bb3df0e8b7d18d8aee4d73c0d9b74b4e100aadd", "distinct": 1823, "nulls": 129850, "rows": 2880404}, "scan_ns": 341124258, "sink_ns": 132988224, "write_bytes": 0},
+          {"arm": "duck", "batches": 3, "cpu_ns": 239275707, "first_ns": 180503290, "job_ns": 503885352, "pair": 6, "peak_rss_kib": 155444, "read_bytes": 0, "result": {"digest": "104a375658d609dedac202de7bb3df0e8b7d18d8aee4d73c0d9b74b4e100aadd", "distinct": 1823, "nulls": 129850, "rows": 2880404}, "scan_ns": 340950911, "sink_ns": 134124156, "write_bytes": 0},
+          {"arm": "reader", "batches": 2817, "cpu_ns": 194115145, "first_ns": 1911441, "job_ns": 321447682, "pair": 6, "peak_rss_kib": 96468, "read_bytes": 0, "result": {"digest": "104a375658d609dedac202de7bb3df0e8b7d18d8aee4d73c0d9b74b4e100aadd", "distinct": 1823, "nulls": 129850, "rows": 2880404}, "scan_ns": 193746786, "sink_ns": 144466931, "write_bytes": 0}
+        ],
+        "medians": {
+          "duck": {
+            "first_ns": 181400389.0,
+            "job_ns": 502264362.5,
+            "scan_ns": 341037584.5,
+            "sink_ns": 133556190.0
+          },
+          "reader": {
+            "first_ns": 1764677.0,
+            "job_ns": 316254989.5,
+            "scan_ns": 193938785.0,
+            "sink_ns": 144690289.0
+          }
+        },
+        "metadata_sha256": "919042986e9d29e639a760ee4ecd4e40dbb530c6b4f2976ade7281977779bed3",
+        "oracle": {
+          "field_id": 1,
+          "pyarrow": "23.0.1",
+          "pyiceberg": "0.10.0",
+          "result": {
+            "digest": "104a375658d609dedac202de7bb3df0e8b7d18d8aee4d73c0d9b74b4e100aadd",
+            "distinct": 1823,
+            "nulls": 129850,
+            "rows": 2880404
+          }
+        },
+        "schema_id": 0,
+        "snapshot_id": "5096839413293227580",
+        "table_uuid": "f77a5267-e4d1-4d47-b21f-b4a880b96691"
+      },
+      {
+        "jobs": [
+          {"arm": "reader", "batches": 28168, "cpu_ns": 1905890931, "first_ns": 5764548, "job_ns": 2031753419, "pair": 0, "peak_rss_kib": 111760, "read_bytes": 0, "result": {"digest": "22c4faf5f334bf622628412048db6e4c506bbac30a26ff5617c4d99546f5a643", "distinct": 1823, "nulls": 1296458, "rows": 28800991}, "scan_ns": 1901970590, "sink_ns": 1410614745, "write_bytes": 0},
+          {"arm": "duck", "batches": 29, "cpu_ns": 1638642549, "first_ns": 186335435, "job_ns": 1913929605, "pair": 0, "peak_rss_kib": 173840, "read_bytes": 0, "result": {"digest": "22c4faf5f334bf622628412048db6e4c506bbac30a26ff5617c4d99546f5a643", "distinct": 1823, "nulls": 1296458, "rows": 28800991}, "scan_ns": 1751444575, "sink_ns": 1287737491, "write_bytes": 0},
+          {"arm": "reader", "batches": 28168, "cpu_ns": 1889622892, "first_ns": 5571310, "job_ns": 2015302007, "pair": 1, "peak_rss_kib": 111484, "read_bytes": 0, "result": {"digest": "22c4faf5f334bf622628412048db6e4c506bbac30a26ff5617c4d99546f5a643", "distinct": 1823, "nulls": 1296458, "rows": 28800991}, "scan_ns": 1893286882, "sink_ns": 1393894552, "write_bytes": 0},
+          {"arm": "duck", "batches": 29, "cpu_ns": 1623777537, "first_ns": 185519649, "job_ns": 1897749016, "pair": 1, "peak_rss_kib": 173932, "read_bytes": 0, "result": {"digest": "22c4faf5f334bf622628412048db6e4c506bbac30a26ff5617c4d99546f5a643", "distinct": 1823, "nulls": 1296458, "rows": 28800991}, "scan_ns": 1732547498, "sink_ns": 1270311715, "write_bytes": 0},
+          {"arm": "duck", "batches": 29, "cpu_ns": 1631505799, "first_ns": 185633192, "job_ns": 1902402225, "pair": 2, "peak_rss_kib": 173776, "read_bytes": 0, "result": {"digest": "22c4faf5f334bf622628412048db6e4c506bbac30a26ff5617c4d99546f5a643", "distinct": 1823, "nulls": 1296458, "rows": 28800991}, "scan_ns": 1737660992, "sink_ns": 1275915840, "write_bytes": 0},
+          {"arm": "reader", "batches": 28168, "cpu_ns": 1981382665, "first_ns": 5906645, "job_ns": 2109705534, "pair": 2, "peak_rss_kib": 111480, "read_bytes": 0, "result": {"digest": "22c4faf5f334bf622628412048db6e4c506bbac30a26ff5617c4d99546f5a643", "distinct": 1823, "nulls": 1296458, "rows": 28800991}, "scan_ns": 1981143626, "sink_ns": 1479899571, "write_bytes": 0},
+          {"arm": "reader", "batches": 28168, "cpu_ns": 1897700671, "first_ns": 5693601, "job_ns": 2025749074, "pair": 3, "peak_rss_kib": 111712, "read_bytes": 0, "result": {"digest": "22c4faf5f334bf622628412048db6e4c506bbac30a26ff5617c4d99546f5a643", "distinct": 1823, "nulls": 1296458, "rows": 28800991}, "scan_ns": 1896251189, "sink_ns": 1399181475, "write_bytes": 0},
+          {"arm": "duck", "batches": 29, "cpu_ns": 1613615288, "first_ns": 185764070, "job_ns": 1884479362, "pair": 3, "peak_rss_kib": 173772, "read_bytes": 0, "result": {"digest": "22c4faf5f334bf622628412048db6e4c506bbac30a26ff5617c4d99546f5a643", "distinct": 1823, "nulls": 1296458, "rows": 28800991}, "scan_ns": 1719947417, "sink_ns": 1257515171, "write_bytes": 0},
+          {"arm": "duck", "batches": 29, "cpu_ns": 1660670575, "first_ns": 186888649, "job_ns": 1927966447, "pair": 4, "peak_rss_kib": 173708, "read_bytes": 0, "result": {"digest": "22c4faf5f334bf622628412048db6e4c506bbac30a26ff5617c4d99546f5a643", "distinct": 1823, "nulls": 1296458, "rows": 28800991}, "scan_ns": 1764945149, "sink_ns": 1298335861, "write_bytes": 0},
+          {"arm": "reader", "batches": 28168, "cpu_ns": 1970454780, "first_ns": 5870712, "job_ns": 2095421558, "pair": 4, "peak_rss_kib": 111524, "read_bytes": 0, "result": {"digest": "22c4faf5f334bf622628412048db6e4c506bbac30a26ff5617c4d99546f5a643", "distinct": 1823, "nulls": 1296458, "rows": 28800991}, "scan_ns": 1967347026, "sink_ns": 1444178196, "write_bytes": 0},
+          {"arm": "reader", "batches": 28168, "cpu_ns": 1959305729, "first_ns": 5654364, "job_ns": 2089432208, "pair": 5, "peak_rss_kib": 111580, "read_bytes": 0, "result": {"digest": "22c4faf5f334bf622628412048db6e4c506bbac30a26ff5617c4d99546f5a643", "distinct": 1823, "nulls": 1296458, "rows": 28800991}, "scan_ns": 1955938457, "sink_ns": 1438027947, "write_bytes": 0},
+          {"arm": "duck", "batches": 29, "cpu_ns": 1669895589, "first_ns": 186720899, "job_ns": 1921131146, "pair": 5, "peak_rss_kib": 173816, "read_bytes": 0, "result": {"digest": "22c4faf5f334bf622628412048db6e4c506bbac30a26ff5617c4d99546f5a643", "distinct": 1823, "nulls": 1296458, "rows": 28800991}, "scan_ns": 1755018332, "sink_ns": 1294015426, "write_bytes": 0},
+          {"arm": "duck", "batches": 29, "cpu_ns": 1621075519, "first_ns": 184562398, "job_ns": 1881984130, "pair": 6, "peak_rss_kib": 173716, "read_bytes": 0, "result": {"digest": "22c4faf5f334bf622628412048db6e4c506bbac30a26ff5617c4d99546f5a643", "distinct": 1823, "nulls": 1296458, "rows": 28800991}, "scan_ns": 1718903066, "sink_ns": 1258409847, "write_bytes": 0},
+          {"arm": "reader", "batches": 28168, "cpu_ns": 1899315864, "first_ns": 5905534, "job_ns": 2022576734, "pair": 6, "peak_rss_kib": 111692, "read_bytes": 0, "result": {"digest": "22c4faf5f334bf622628412048db6e4c506bbac30a26ff5617c4d99546f5a643", "distinct": 1823, "nulls": 1296458, "rows": 28800991}, "scan_ns": 1895654574, "sink_ns": 1398515454, "write_bytes": 0}
+        ],
+        "medians": {
+          "duck": {
+            "first_ns": 185698631.0,
+            "job_ns": 1900075620.5,
+            "scan_ns": 1735104245.0,
+            "sink_ns": 1273113777.5
+          },
+          "reader": {
+            "first_ns": 5782156.5,
+            "job_ns": 2057590641.0,
+            "scan_ns": 1926094823.0,
+            "sink_ns": 1418604711.0
+          }
+        },
+        "metadata_sha256": "1dd7976a574afd148fbf561d646442d01f088231fa9c409e7dc960d2e98bd80d",
+        "oracle": {
+          "field_id": 1,
+          "pyarrow": "23.0.1",
+          "pyiceberg": "0.10.0",
+          "result": {
+            "digest": "22c4faf5f334bf622628412048db6e4c506bbac30a26ff5617c4d99546f5a643",
+            "distinct": 1823,
+            "nulls": 1296458,
+            "rows": 28800991
+          }
+        },
+        "schema_id": 0,
+        "snapshot_id": "8246096851936428317",
+        "table_uuid": "04f2e3c5-00eb-4905-a66d-32172092fe97"
+      }
+    ],
+    "column": "ss_sold_date_sk",
+    "complete": true,
+    "cost": {
+      "billed_seconds": 60,
+      "blocks": [],
+      "cache_volume_usd": 0.0,
+      "exclusions": [
+        "launch time outside the pass unless supplied",
+        "unmetered requests",
+        "catalog, encryption, logs, control plane, extra IOPS and throughput",
+        "cross-AZ traffic, client egress and taxes"
+      ],
+      "extra_seconds": 0,
+      "gateway_and_transfer_usd": 0,
+      "gp3_usd": 5.925925925925926e-05,
+      "logical_operations": {
+        "get": null,
+        "head": null,
+        "list": null
+      },
+      "logical_operations_usd": 0.0,
+      "measured_ns": 36765229434,
+      "missing_request_counts": [
+        "get",
+        "head",
+        "list"
+      ],
+      "model": "aws-linux-single-start-v1",
+      "month_seconds": 2592000,
+      "observed_attempts": {
+        "get": null,
+        "head": null,
+        "list": null
+      },
+      "observed_attempts_usd": 0.0,
+      "on_demand": {
+        "compute_usd": 0.022176,
+        "subtotal_usd": 0.02223525925925926,
+        "unallocated_usd": 0.02223525925925926
+      },
+      "os_volume_usd": 5.925925925925926e-05,
+      "profile": {
+        "cache_gib": 32,
+        "cache_medium": "instance_nvme",
+        "ec2_offer": "20261214215958",
+        "get_head_usd_per_1000": 0.0004,
+        "gp3_usd_gib_month": 0.08,
+        "instance": "r8id.4xlarge",
+        "instance_nvme_gb": 950,
+        "list_usd_per_1000": 0.005,
+        "memory_gib": 128,
+        "on_demand_usd_hour": 1.33056,
+        "os_gib": 32,
+        "region": "us-east-1",
+        "s3_offer": "20261214230727",
+        "spot_observed_utc": "2026-12-16T05:38:27Z",
+        "spot_source": "https://website.spot.ec2.aws.a2z.com/spot.json",
+        "spot_usd_hour": 0.464,
+        "standard_usd_gib_month": 0.023,
+        "vcpu": 16
+      },
+      "route": "local filesystem",
+      "s3_requests_usd": null,
+      "s3_storage_usd": null,
+      "scope": "reference host only, local files, S3 and spill unmetered",
+      "spot": {
+        "compute_usd": 0.007733333333333333,
+        "subtotal_usd": 0.007792592592592592,
+        "unallocated_usd": 0.007792592592592592
+      },
+      "stored_gib": null,
+      "unallocated_ns": 36765229434
+    },
+    "cpu": 15,
+    "host_memory_kib": 131905072,
+    "installed": {
+      "duckdb": "1.5.6",
+      "duckdb_sha256": "cd857a08b9c56a9a253b475a3424383adf7a6d51e613e0db122c5760498e0b21",
+      "extensions": {
+        "avro": {
+          "sha256": "b20da226f598bffdca32811b10332b7bf492b20d4ee99096d1bbc02cf72d2f43",
+          "version": "f9d5902"
+        },
+        "iceberg": {
+          "sha256": "2bdd905d59f589443ac6de471be5bd62612622ef57c5efa16ad19686653bf13f",
+          "version": "890b78a9c"
+        }
+      },
+      "reader_sha256": "27b117d5877c0cf88683818c394f7b56a1a08b30e3db6b6a875d639db26486f6"
+    },
+    "python": "3.12.2",
+    "utc": "2026-12-16T23:10:20.208650+00:00",
+    "window_rows": 65536
+  }
+}

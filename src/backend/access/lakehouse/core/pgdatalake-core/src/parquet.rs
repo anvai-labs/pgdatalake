@@ -4,6 +4,12 @@
 //! (struct/list/map) decode in the type-matrix slice (doc 05). Iceberg type
 //! -> Postgres type mapping happens on the C/FDW side.
 
+#[cfg(test)]
+use anvai_io_plan::parquet::MAX_RUN_BYTES as PAIRED_PREFETCH_CAP;
+use anvai_io_plan::parquet::{
+    plan_touching, MAX_BYTES as PARQUET_TOTAL_WINDOW_BUDGET,
+    MAX_SLOTS as PARQUET_MAX_BUDGETED_SLOTS,
+};
 use arrow::array::ArrayRef;
 use arrow::datatypes::SchemaRef;
 use arrow::record_batch::{RecordBatch, RecordBatchOptions};
@@ -99,13 +105,13 @@ const PARQUET_READ_AHEAD: u64 = 8 * 1024;
 const PARQUET_GROWTH_PROBE: u64 = 64 * 1024;
 const PARQUET_FINISH_TAIL: u64 = 256 * 1024;
 const PARQUET_WINDOW_CAP: u64 = 1024 * 1024;
-const PAIRED_PREFETCH_CAP: u64 = 2 * 1024 * 1024;
-const UNPAIRED_WINDOW_MIN: u64 = 256 * 1024;
 const PARQUET_WINDOW_SLOTS: usize = 4;
 const PARQUET_WIDE_WINDOW_SLOTS: usize = PARQUET_WINDOW_SLOTS * 2;
-const PARQUET_TOTAL_WINDOW_BUDGET: u64 = PARQUET_WINDOW_SLOTS as u64 * PARQUET_WINDOW_CAP;
-const PARQUET_MAX_BUDGETED_SLOTS: usize =
-    (PARQUET_TOTAL_WINDOW_BUDGET / PARQUET_GROWTH_PROBE) as usize;
+const _: () =
+    assert!(PARQUET_TOTAL_WINDOW_BUDGET == PARQUET_WINDOW_SLOTS as u64 * PARQUET_WINDOW_CAP);
+const _: () = assert!(
+    PARQUET_TOTAL_WINDOW_BUDGET / PARQUET_GROWTH_PROBE == PARQUET_MAX_BUDGETED_SLOTS as u64
+);
 pub const PG_DATALAKE_RANGE_PREFETCH_MAX: usize = 16;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -272,56 +278,23 @@ fn touching_pairs(
     footer_start: u64,
     ordinary: &mut WindowBudget,
 ) -> Vec<TouchingPair> {
-    let mut runs = Vec::new();
-    let mut remaining = ordinary.slots as u64 * ordinary.bytes_per_slot;
-    let mut unpaired = ordinary.slots;
-    let mut i = 0;
-    while i < chunks.len() {
-        let first = &chunks[i];
-        if first.start < 4 || first.end > footer_start || unpaired < 2 {
-            i += 1;
-            continue;
-        }
-        // Extend a contiguous run of >= 2 touching projected chunks while the
-        // run fits inside PAIRED_PREFETCH_CAP and leaves UNPAIRED_WINDOW_MIN
-        // per remaining ordinary slot.
-        let mut run_end = first.end;
-        let mut count = 1usize;
-        while i + count < chunks.len() && count < unpaired {
-            let next = &chunks[i + count];
-            if next.start != run_end || next.end > footer_start {
-                break;
-            }
-            let next_len = next.end - first.start;
-            let next_unpaired = unpaired - (count + 1);
-            let reserve = next_unpaired as u64 * UNPAIRED_WINDOW_MIN;
-            let available = remaining.saturating_sub(reserve).min(PAIRED_PREFETCH_CAP);
-            if next_len > available {
-                break;
-            }
-            run_end = next.end;
-            count += 1;
-        }
-        if count >= 2 {
-            let range = first.start..run_end;
-            remaining -= range.end - range.start;
-            unpaired -= count;
-            runs.push(TouchingPair {
-                range,
-                bytes: Mutex::default(),
-            });
-            i += count;
-        } else {
-            i += 1;
-        }
-    }
-    ordinary.slots = unpaired;
-    if ordinary.slots != 0 {
-        ordinary.bytes_per_slot = ordinary
-            .bytes_per_slot
-            .min(remaining / ordinary.slots as u64);
-    }
-    runs
+    let Some(plan) = plan_touching(
+        chunks,
+        footer_start,
+        ordinary.slots,
+        ordinary.bytes_per_slot,
+    ) else {
+        return Vec::new();
+    };
+    ordinary.slots = plan.slots;
+    ordinary.bytes_per_slot = plan.bytes_per_slot;
+    plan.runs
+        .into_iter()
+        .map(|range| TouchingPair {
+            range,
+            bytes: Mutex::default(),
+        })
+        .collect()
 }
 
 #[derive(Default)]

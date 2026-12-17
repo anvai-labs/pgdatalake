@@ -88,20 +88,20 @@ def oracle(pin):
     return field.field_id, collect(stream)
 
 
-def embedded(pin, field_id):
+def embedded(pin, field_id, sink=collect):
     from pgdatalake_embedded import Enrollment, RecordedRun, scan_local
 
     host = Enrollment("local-test", "publisher", "local", "store_sales", 1, pin["table_uuid"])
     run = RecordedRun.exact(host, run_id="projection", alias="store_sales", source="static_metadata",
                             snapshot_id=pin["snapshot_id"], schema_id=pin["schema_id"],
                             field_ids=[field_id], witness_kind="sha256", witness=pin["metadata_sha256"])
-    return collect(lambda receive: scan_local(
+    return sink(lambda receive: scan_local(
         host, run, directory=Path(pin["root"]), published_root=pin["published_root"],
         metadata_uri=pin["metadata_uri"], metadata_sha256=pin["metadata_sha256"],
         authorize=lambda: host.generation, on_batch=receive))
 
 
-def duck(pin):
+def duck(pin, sink=collect):
     import duckdb
 
     def stream(receive):
@@ -113,7 +113,7 @@ def duck(pin):
                 for batch in batches:
                     receive(batch)
 
-    return collect(stream)
+    return sink(stream)
 
 
 def main():

@@ -2,13 +2,24 @@
 
 ## Portable file planning
 
+2026-12-16 · [Range checks](modules/fixtures/portable-plan.md#touching-ranges--2026-12-16)
+cover the extracted adjacent Parquet chunk calculation. The
+[Arrow roadmap and local smoke](modules/06g-arrow-transforms.md) separate
+portable kernels from host planning and partition effects. ProximaDB's
+dependency stays at its own qualified revision.
+
 2026-12-16 · [06f](modules/06f-portable-planning.md) isolates file grouping.
 [Local checks](modules/fixtures/portable-plan.md) cover boundaries, Cargo
 features and incremental stock build inputs. Release gates remain open.
 
 The [local projection control](modules/fixtures/embedded-projection.json)
 matched the PyIceberg reference at SF1 and SF10 in both installed wheels
-and Python DuckDB. No comparative timing or cost result.
+and Python DuckDB. That control has no comparative timing or cost result.
+
+2026-12-16 · The [paired local jobs](modules/fixtures/embedded-pairs.md)
+separate Reader batch size from Arrow histogram size on one CPU.
+Both factors affected this projection. Keep the larger Reader batch
+experimental until wide input and concurrency limits are qualified.
 
 ## Benchmark accounting
 
