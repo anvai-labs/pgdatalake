@@ -77,9 +77,10 @@ a plan shape PostgreSQL cannot produce for a correlated aggregate
 subquery. Each repeated evaluation over a lakehouse input re-decodes
 Parquet even when every byte is cached, because no tier holds decoded
 rows the way shared buffers hold heap pages. It also refetches whatever
-bytes are not retained. In the pinned 2026-12-11 measurement the cost was
-the re-execution, not requests (see Evidence); the current defaults are
-not yet measured. Each claim below names its
+bytes are not retained. At the current head (2026-12-17) the retained
+ranges absorb most of the repeats' requests, so the cost is mostly
+re-execution; with caching off every repeat refetches and the network
+dominates (see Evidence). Each claim below names its
 source in the tree or its receipt.
 
 #### What PostgreSQL does with a subquery
@@ -178,7 +179,8 @@ files:
 - **SubPlan:** N × (decode + filter of the admitted inner) + misses ×
   round-trip time + one request per object per handle. In the
   2026-12-11 measurement the misses were zero and the first term
-  dominated.
+  dominated; on 2026-12-17 they were few under the default retention and
+  every pass with caching off.
 - **Grouped rewrite:** one inner scan + one aggregation + one join, with
   the same per-handle floor.
 
@@ -192,6 +194,37 @@ close to one. Cache settings cannot change that.
 
 #### Evidence
 
+- **Current head: retention absorbs the repeats; caching off pays the
+  network** (2026-12-17, `8d530762522` (#399), release build on the
+  wsl2-dev host, three samples per arm under [RULES §10](RULES.md#10-cloud-and-runtime-evidence), the 2026-12-11
+  oracle pins and fixtures, tables analyzed, `stats_source=recorded`).
+  Medians with min–max, and range GETs and bytes per sample; no sample
+  sent a HEAD.
+
+  | Scale, setting | `agg_pullup` off | on | Range GETs off / on | Range bytes off / on |
+  | --- | --- | --- | --- | --- |
+  | SF1, defaults | 2.68 s (2.59–2.80) | 0.83 s (0.82–0.87) | 67 / 40–48 | 10.3 MB / 3.5–3.8 MB |
+  | SF1, `cache_enabled` off | 10.03 s (10.01–10.03) | 0.94 s (0.91–0.95) | 816 / 52 | 152.4 MB / 4.0–4.3 MB |
+  | SF10, defaults | 122.31 s (117.19–123.63) | 1.54 s (1.28–1.55) | 266 / 64–78 | 96.6 MB / 14.7–17.7 MB |
+  | SF10, `cache_enabled` off | not qualified: two samples of about 400 s | 1.60–1.77 s (two samples) | about 28,500 / 76–82 | about 11.56 GB / 13.6–14.8 MB |
+
+  The two arms no longer send equal requests, unlike on 2026-12-11. Under
+  the defaults the correlated plan still runs its subplan once per
+  candidate row, but most passes are served from retained ranges: 266
+  GETs at SF10 for a plan that rescans `catalog_sales` per row. Its
+  remaining cost is re-execution, and the rewrite is about 80× faster at
+  SF10 (16× on 2026-12-11; the rewritten plan itself fell from 35.73 s to
+  1.54 s with the work merged since). With `lakehouse.cache_enabled` off
+  every pass refetches: 816 GETs and 152 MB at SF1, and about 28,500 GETs
+  and 11.6 GB per execution at SF10, where the network dominates. The SF10
+  cache-off arm completed its warmup and two samples, then its third
+  sample failed with an S3 read error while the shared host ran out of
+  memory; it qualifies no timing. Load was 4.6–9 during the passing arms
+  and rose to 427 by the end of the failed one. Receipts:
+  [SF1 defaults](modules/fixtures/q35-pullup-20261217-defaults-sf1.json),
+  [SF10 defaults](modules/fixtures/q35-pullup-20261217-defaults-sf10.json),
+  [SF1 cache off](modules/fixtures/q35-pullup-20261217-nocache-sf1.json),
+  [SF10 cache off, failed](modules/fixtures/q35-pullup-20261217-nocache-sf10.json).
 - **2026-12-11 defaults, before the instance cache: the cost is
   re-execution** (`bb950b63672`, five samples per arm on two hosts at SF1
   and SF10, exact snapshots).
@@ -201,8 +234,8 @@ close to one. Cache settings cannot change that.
   rescanning `catalog_sales` from bytes the statement's shared handle
   had retained in its block cache ([spec 23 §4](23-reader-reuse.md)). At
   the current head that cache no longer holds validated ranges; the
-  instance and private tiers do, and this pair has not been repeated
-  there. The median at SF10 was
+  instance and private tiers do, and the 2026-12-17 rerun above repeats
+  the pair there. The median at SF10 was
   570.75 s off and 35.73 s on (wsl2-dev), and 1,418.71 s off and 72.12 s
   on (dataserver3)
   ([pair](#64-measurement-matrix-multi-hardware-multi-scale)). The
@@ -317,7 +350,8 @@ retained rows exceed the budget.
 | Question | Evidence that settles it |
 |---|---|
 | Why did the 2026-12-03 control see zero block-cache hits when the 2026-12-11 pair sent equal requests in both arms: the reuse defaults between them, the forced join order, or eviction? | Rerun the date-first control on current defaults. Record the inner's working-set bytes against each retention budget, hits per pass, `rescan_calls` and file-open counters. |
-| How much of the gain is network once bytes are not retained, and is the 12-11 result unchanged at the current head? | Answered for the 2026-12-11 defaults (no request difference); not yet measured with the instance and private range tiers. Repeat the pair at the current head. For the not-retained case, repeat that pair with `lakehouse.cache_enabled` off, and with a working set above memory plus disk. |
+| How much of the gain is network once bytes are not retained, and is the 12-11 result unchanged at the current head? | Answered on 2026-12-17 (Evidence): under the default retention the repeats send few requests and the gain is mostly re-execution; with caching off the correlated plan refetches every pass (816 GETs at SF1, about 11.6 GB per execution at SF10). The working set above memory plus disk remains unmeasured. |
+| Does the SF10 cache-off arm qualify a timing? | Rerun it under a memory cap for the cluster (for example a user scope with `MemoryMax`) with `max_parallel_workers_per_gather = 0`, and record `/proc/pressure/memory` with each sample. Its first run (2026-12-17) failed under host memory exhaustion. |
 | What do parallel rescans cost? | A Gather-under-SubPlan control that counts conditional requests per pass and per worker. |
 | What does the rewrite cost on heap tables? | Paired heap and lakehouse runs of q1, q6 and q35 at one scale. The heap gain bounds the share of the gain that is independent of storage. |
 
