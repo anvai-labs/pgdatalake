@@ -37,7 +37,10 @@ impl IntegerJoinSample {
             || self.common_keys.len() > MAX_STATS
             || self.histogram.len() > MAX_STATS
             || self.build_keys.len() > MAX_BUILD_KEYS
-            || !self.histogram.windows(2).all(|w| w[0] < w[1])
+            // ANALYZE picks ranks after removing MCVs. Values can tie,
+            // but a histogram requires at least two distinct values.
+            || !self.histogram.is_sorted()
+            || (!self.histogram.is_empty() && self.histogram.first() == self.histogram.last())
         {
             return None;
         }
@@ -49,7 +52,10 @@ impl IntegerJoinSample {
         let mut mass = self.null_fraction;
         let mut weighted = 0.0;
         for (&key, &freq) in self.common_keys.iter().zip(&self.common_frequencies) {
-            if !valid_fraction(freq) || !common.insert(key) {
+            if !valid_fraction(freq)
+                || !common.insert(key)
+                || self.histogram.binary_search(&key).is_ok()
+            {
                 return None;
             }
             mass += freq;
@@ -74,11 +80,18 @@ impl IntegerJoinSample {
                 // Sample endpoints cannot prove the tails are empty.
                 return None;
             }
-            let bin_mass = residual / (self.histogram.len() - 1) as f64;
-            for pair in self.histogram.windows(2) {
-                // Assign a shared boundary to the later bin; include the final endpoint.
+            let bins = self.histogram.len() - 1;
+            let bin_mass = residual / bins as f64;
+            for (i, pair) in self.histogram.windows(2).enumerate() {
+                // Each tied interval puts its own mass on the shared key.
+                // Other bins are half-open except the final bin by position:
+                // the maximum may itself repeat.
                 let lo = pair[0];
-                let hi = if pair[1] == last { last } else { pair[1] - 1 };
+                let hi = if lo == pair[1] || i + 1 == bins {
+                    pair[1]
+                } else {
+                    pair[1] - 1
+                };
                 let occurrences: u32 = counts.range(lo..=hi).map(|(_, count)| *count).sum();
                 if occurrences == 0 {
                     continue;
@@ -114,6 +127,42 @@ mod tests {
         let mixed = sample(&[Some(0), Some(2), Some(2), Some(4), None]);
         assert!((mixed.estimated_pairs().unwrap() - 775.0).abs() < 1e-8);
         assert_eq!(sample(&[None]).estimated_pairs(), Some(0.0));
+    }
+
+    #[test]
+    fn repeated_bounds_preserve_bin_mass_and_build_multiplicity() {
+        let mut s = sample(&[Some(0), Some(4), Some(4), Some(7), Some(2), None]);
+        s.histogram = vec![0, 0, 4, 4, 7, 7];
+        // Five bins of 120 rows each. The positive-width bins cover
+        // {0,1,3} and {4,5,6}. Only the final point bin owns 7.
+        let expected = 160.0 + 2.0 * 160.0 + 120.0 + 300.0;
+        assert!((s.estimated_pairs().unwrap() - expected).abs() < 1e-8);
+        s.build_keys = (0..=7).map(Some).collect();
+        assert!((s.estimated_pairs().unwrap() - 900.0).abs() < 1e-8);
+        s.build_keys.push(Some(8));
+        assert_eq!(s.estimated_pairs(), None);
+    }
+
+    #[test]
+    fn ties_at_integer_extremes_do_not_overflow_or_drop_mass() {
+        let mut s = sample(&[Some(i64::MIN), Some(i64::MAX)]);
+        s.histogram = vec![i64::MIN, i64::MIN, i64::MAX, i64::MAX, i64::MAX];
+        assert!((s.estimated_pairs().unwrap() - 450.0).abs() < 1e-8);
+    }
+
+    #[test]
+    fn declines_invalid_residual_histograms() {
+        let mut s = sample(&[Some(1)]);
+        for bounds in [
+            vec![0, 4, 3, 7],
+            vec![1],
+            vec![1, 1, 1],
+            vec![0, 2, 7], // 2 is already a most-common key.
+            vec![0, 2, 2, 7],
+        ] {
+            s.histogram = bounds;
+            assert_eq!(s.estimated_pairs(), None);
+        }
     }
 
     #[test]

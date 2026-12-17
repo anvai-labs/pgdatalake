@@ -51,11 +51,20 @@ def fixture(directory, identity, *, invalid=False):
     return objects
 
 
+def sample_snapshot(directory, name, fields, paths, rows_per_file):
+    location = f"s3://warehouse/sampling/{name}"
+    helper = import_module("managed-analyze-check")
+    helper.write_snapshot(directory, location, uuid4(), fields, paths, rows_per_file)
+    objects = {f"/warehouse/sampling/{name}/{p.name}": p.read_bytes() for p in directory.iterdir()}
+    objects[f"/v1/local/namespaces/sampling/tables/{name}"] = json.dumps({
+        "metadata-location": f"{location}/metadata.json",
+        "metadata": json.loads((directory / "metadata.json").read_text())}).encode()
+    return objects
+
+
 def boundary_fixture(directory):
     """49 files in exactly 32 byte strata, with no file crossing a boundary."""
-    helper = import_module("managed-analyze-check")
     directory.mkdir()
-    location = "s3://warehouse/sampling/boundary"
     fields = [{"id": 1, "name": "id", "type": "long", "required": False}]
     paths = []
     # 49 * (1024.0 / 1568) rounds below 32. Make the first 17
@@ -67,12 +76,7 @@ def boundary_fixture(directory):
         footer = int.from_bytes(raw[-8:-4], "little") + 8
         path.write_bytes(raw[:-footer] + bytes(kib * 1024 - len(raw)) + raw[-footer:])
         paths.append(path)
-    helper.write_snapshot(directory, location, uuid4(), fields, paths, 1)
-    objects = {f"/warehouse/sampling/boundary/{p.name}": p.read_bytes() for p in directory.iterdir()}
-    objects["/v1/local/namespaces/sampling/tables/boundary"] = json.dumps({
-        "metadata-location": f"{location}/metadata.json",
-        "metadata": json.loads((directory / "metadata.json").read_text())}).encode()
-    return objects
+    return sample_snapshot(directory, "boundary", fields, paths, 1)
 
 
 def check_boundary(sql, endpoint, calls):
@@ -88,6 +92,34 @@ def check_boundary(sql, endpoint, calls):
     """)
     files = {path for method, path in calls[before:] if method == "GET" and "/boundary/part-" in path}
     assert len(files) == 32, len(files)
+
+
+def tied_fixture(directory):
+    """Four frequent keys leave a dominant fifth key in the histogram."""
+    directory.mkdir()
+    fields = [{"id": 1, "name": "k", "type": "long", "required": False}]
+    rows = [(i,) for i in range(4) for _ in range(112)] + [(4,)] * 60 + [(i,) for i in range(5, 9)]
+    path = directory / "keys.parquet"
+    write_parquet(path, fields, rows)
+    return sample_snapshot(directory, "tied", fields, [path], len(rows))
+
+
+def check_tied_histogram(sql, calls):
+    sql("""CREATE FOREIGN TABLE tied (k bigint) SERVER sampling OPTIONS (table 'sampling.tied');
+           ALTER FOREIGN TABLE tied ALTER COLUMN k SET STATISTICS 4;
+           ANALYZE tied;""")
+    before = len(calls)
+    bounds = sql("SELECT histogram_bounds::text FROM pg_stats WHERE tablename='tied' AND attname='k'")
+    assert bounds == "{4,4,4,4,8}", bounds
+    # Each of the four residual bins carries 16 rows. Three point bins
+    # contribute to 4, plus its share of the final five-key interval.
+    estimates = json.loads(sql("""SELECT json_build_array(
+        lakehouse.shadow_integer_join_rows('tied', 'k', ARRAY[0,4,4,NULL]::bigint[]),
+        lakehouse.shadow_integer_join_rows('tied', 'k', ARRAY[0,1,2,3,4,5,6,7,8]::bigint[]),
+        lakehouse.shadow_integer_join_rows('tied', 'k', ARRAY[4,9]::bigint[]))"""))
+    assert estimates[0] is not None and abs(estimates[0] - 214.4) < 1e-6, estimates
+    assert estimates[1:] == [512, None], estimates
+    assert len(calls) == before, calls[before:]
 
 
 def check(sql, endpoint, calls, identity):
@@ -180,9 +212,11 @@ def main():
         objects = fixture(Path(tmp) / "valid", identity)
         objects.update(fixture(Path(tmp) / "invalid", identity, invalid=True))
         objects.update(boundary_fixture(Path(tmp) / "boundary"))
+        objects.update(tied_fixture(Path(tmp) / "tied"))
         with origins(objects) as (endpoint, calls), cluster(args.bindir, args.module, 4) as sql:
             check(sql, endpoint, calls, identity)
             check_boundary(sql, endpoint, calls)
+            check_tied_histogram(sql, calls)
 
 
 if __name__ == "__main__":
