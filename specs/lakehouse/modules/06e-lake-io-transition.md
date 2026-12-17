@@ -296,6 +296,12 @@ includes a native attachment built with host integration disabled.
 Host adoption still requires evidence for each built artifact,
 including grants, cancellation, retained batches and snapshot identity.
 
+**2026-12-17 · Layering and Frame.** [06h](06h-lake-io-frame.md)
+fixes the crate layers, the Arrow contract, the ScanUnit and the host
+ports before the Reader crate is extracted. It adds an optional Frame
+for partition-local transforms. The local partition runner schedules no
+distributed work, so the rule against a new scheduler or exchange holds.
+
 **2026-12-16 · Stage B extraction.** [06f](06f-portable-planning.md)
 isolates file grouping inside the existing build. The combined host and
 Reader-only package profiles and their separate checks remain mandatory.

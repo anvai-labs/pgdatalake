@@ -63,6 +63,14 @@ request. An opaque callback is a barrier to optimizer movement.
 
 ### Order, owners and acceptance tests
 
+**2026-12-17 · Amended by [06h](06h-lake-io-frame.md).** Steps 3 and 4
+move from each host into an optional Frame layer of Anvai Lake I/O above
+the Reader and Writer. The Frame owns declared-schema batch maps, partition
+maps and partition actions with attempt and idempotency identities. Hosts
+keep SQL, scheduling, wide operators, residual equivalence and commit.
+Steps 1 and 2 are unchanged. ProximaDB still registers its source through
+its own adapter.
+
 1. **ProximaDB adapter and binding.** Add an opt-in enrolled source using
    the existing execution contracts. Reuse the pinned-source shape where
    it fits. `PinnedBatchSource` is crate-private today. Add a narrow host
@@ -177,3 +185,11 @@ with TemporaryDirectory() as tmp:
     else:
         raise AssertionError("returned a partial result after revocation")
 ```
+
+## Superseded
+
+**2026-12-17 · Host-owned transformation API.** Steps 3 and 4 above
+originally placed the declared-schema map and partition actions in each
+host. [06h](06h-lake-io-frame.md) moves them into an optional Anvai Lake
+I/O Frame so embedded Rust, Python, ProximaDB and pgdatalake share one
+implementation of attempt identity, tile coverage and retention.
