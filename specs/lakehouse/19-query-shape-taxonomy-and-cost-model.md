@@ -78,9 +78,9 @@ subquery. Each repeated evaluation over a lakehouse input re-decodes
 Parquet even when every byte is cached, because no tier holds decoded
 rows the way shared buffers hold heap pages. It also refetches whatever
 bytes are not retained. In the 2026-12-17 rerun on bound tables the
-block cache served most repeats, and with caching off every repeat
-refetched; at SF1 fetching then took roughly three quarters of the
-correlated plan's time (see Evidence). Each claim below names its
+block cache served most repeats; with caching off at SF1 the repeats
+refetched and fetching took roughly three quarters of the correlated
+plan's time (see Evidence). Each claim below names its
 source in the tree or its receipt.
 
 #### What PostgreSQL does with a subquery
@@ -180,7 +180,7 @@ files:
   round-trip time + one request per object per handle. In the
   2026-12-11 measurement the misses were zero and the first term
   dominated; on 2026-12-17 (bound tables, block cache) they were few,
-  and with caching off every pass missed.
+  and with caching off at SF1 most passes missed.
 - **Grouped rewrite:** one inner scan + one aggregation + one join, with
   the same per-handle floor.
 
@@ -195,9 +195,10 @@ close to one. Cache settings cannot change that.
 #### Evidence
 
 - **2026-12-17 at `8d530762522`: the block cache absorbs most repeats;
-  with caching off every pass refetches** (local runtime under
-  [RULES §10](RULES.md#10-cloud-and-runtime-evidence), not a provider claim; release build on the wsl2-dev host;
-  the 2026-12-11 oracle pins and fixtures, tables analyzed,
+  with caching off the SF1 passes refetch** (local runtime under
+  [RULES §10](RULES.md#10-cloud-and-runtime-evidence), not a provider
+  claim; release build on the wsl2-dev host; the 2026-12-11 oracle
+  pins and fixtures, tables analyzed,
   `stats_source=recorded`). The tables are bound, so each read is
   origin-bound and the per-backend block cache is the only tier that
   retains bytes; the instance and private validated-range tiers take
@@ -215,10 +216,10 @@ close to one. Cache settings cannot change that.
     the origin GETs (SF10 off: 278 misses = 266 range + 12 whole GETs,
     against 28,205 hits). The analyzed plans still run the correlated
     subplan 17 times at SF1 and 123 times at SF10; the block cache
-    serves most of those passes. With `lakehouse.cache_enabled` off each
-    pass refetches: 816 range GETs at SF1 are 17 passes of 48, and at
-    SF10 the 11.56 GB of a sample is about 123 passes of the 94 MB one
-    pass reads.
+    serves most of those passes. With `lakehouse.cache_enabled` off at
+    SF1 the correlated plan sends 816 range GETs (152 MB) against 67
+    (10.3 MB) with the block cache; 816 is 17 × 48, a quotient, since
+    the receipt does not split per-pass from outer-scan GETs.
   - *Requests now differ between the arms.* On 2026-12-11 the two
     arms' ledgers were equal in every class. Here the range GETs differ
     (SF10 266 against 64–78) while whole and stream GETs are equal. The
@@ -238,12 +239,12 @@ close to one. Cache settings cannot change that.
     cache, so roughly three quarters of its time is fetching (derived,
     not a measured phase split; `read_profile` was off). "Network" here
     is a LAN reached through user-space loopback forwarders.
-  - *The failed arm.* The SF10 cache-off off arm passed two samples,
-    then its third ended with SQLSTATE 22000 after 962.57 s and partial
-    counters (11,846 range GETs). The receipt holds no error text or
-    host state; the operator observed host memory exhaustion at that
-    time (kernel log, not receipted). This arm qualifies no timing and
-    supports no SF10 claim.
+  - *The failed arm.* The SF10 cache-off run's `agg_pullup`-off arm
+    passed two samples, then its third ended with SQLSTATE 22000 after
+    962.57 s and partial counters (11,846 range GETs). The receipt holds
+    no error text or host state; the operator observed host memory
+    exhaustion at that time (kernel log, not receipted). This arm
+    qualifies no timing and supports no SF10 claim.
 
   Receipts:
   [SF1 defaults](modules/fixtures/q35-pullup-20261217-defaults-sf1.json),
