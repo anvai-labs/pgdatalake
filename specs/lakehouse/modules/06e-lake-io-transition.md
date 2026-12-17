@@ -11,7 +11,7 @@ implied by the [local experiments](fixtures/lake-io-switch/README.md).
 
 **2026-12-14 · Target design.** Anvai Lake I/O owns two independently
 selectable components, **Reader** and **Writer** (amended 2026-12-17: an
-optional Frame sits above them, see Superseded). They share file types,
+optional Frame sits above them, see [Superseded](#superseded)). They share file types,
 schema mappings, bounded buffers and storage interfaces. Each component
 can evolve without importing the other. Keep one implementation per
 operation across hosts. These are logical boundaries within the current

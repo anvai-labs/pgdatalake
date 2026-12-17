@@ -233,7 +233,10 @@ files or equal sizes alone cannot establish shared memory.
 The [local admission experiment](08h-published-join-controls.md#host-admission--2026-12-15)
 tests this rule under concurrent demand. [Reader admission](02d-embedded-published-reader.md)
 continues to own retained output and stream slots. Hosts must include
-those allocations in the appropriate envelope without charging twice.
+those allocations in the appropriate envelope without charging twice
+(amended 2026-12-17: a reported conservative double charge is allowed
+where a host operator keeps a Reader batch, per
+[06h F5](06h-lake-io-frame.md#foundational-items); see Superseded).
 This is a qualification boundary. It introduces no public execution API.
 
 The [worker-loss control](08h-published-join-controls.md#worker-loss-under-admission--2026-12-15)
@@ -268,3 +271,13 @@ portable split index exists. [06h F2](06h-lake-io-frame.md#foundational-items)
 makes the ticket portable as part of a host-minted ScanUnit, so a host can
 hand units to executors in other processes. Authority still comes only
 from the live grant at each executor.
+
+**2026-12-17 · Hosts never charge Reader output twice.** "Reader
+admission" above required hosts to include Reader allocations in their
+envelope without charging twice. A host operator that reserves the
+batches it retains, such as a DataFusion sort, cannot avoid a second
+charge without copying every batch. [06h F5](06h-lake-io-frame.md#foundational-items)
+keeps counting once as the rule for hosts that reserve a copy before
+dropping the Reader batch, and allows otherwise a double charge that the
+host's Admission port reports. The over-count is conservative: it can
+refuse work that would fit, never admit too much.
