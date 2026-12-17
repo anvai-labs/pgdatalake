@@ -88,7 +88,7 @@ recorder observed zero LIST calls and zero whole Parquet GETs.
 
 These are one paired signed LAN observation per scale. Exact decoder demand
 can exceed the growth-window cap, so the largest requested range does not
-measure retained window memory. The measured build defaulted to `off`. PostgreSQL now defaults to `budgeted`. The embedded Rust request defaults to `Off`. The
+measure retained window memory. The measured build defaulted to `off`. PostgreSQL and host-facing embedded requests now inherit `budgeted`. Raw internal handles remain `Off`. The
 runner reproduces the two scans through an isolated PostgreSQL cluster on
 the same authorized pins, with cache and parallel file opens disabled.
 [Signed observations](fixtures/tpcds-join-cardinality/budgeted-window-qualification.json) ·

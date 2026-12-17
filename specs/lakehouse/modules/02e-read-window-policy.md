@@ -35,9 +35,13 @@ The signed runs give independent checks on the policy's mechanism and results.
 
 `ReadWindowGrowth::DEFAULT` is the sole host-facing policy default. It is
 `Budgeted` at this revision, so first-pull behavior remains conservative and
-later continuation can use bounded growth. `StorageIo` starts with that value.
-A read without a cancellation or interrupt hook still forces `Off` before
-speculative I/O. An invalid C policy code still fails closed to `Off`.
+later continuation can use bounded growth. Only public host requests inherit
+that value. `StorageIo` keeps `Off` for raw internal handles, including
+copy-on-write and `rewrite_data_files`. Those paths do not consume the
+PostgreSQL scan GUC and need separate interrupt, memory and I/O qualification
+before enabling growth. A read without a cancellation or interrupt hook still
+forces `Off` before speculative I/O. An invalid C policy code fails closed
+to `Off`.
 
 | Caller | Inherited default | Explicit override |
 |---|---|---|
@@ -45,13 +49,17 @@ speculative I/O. An invalid C policy code still fails closed to `Off`.
 | Embedded Python local and Glue | Omit `read_window_growth` or pass `None` | Pass `off`, `on`, `auto`, `budgeted` or `bulk` |
 | Stock FDW and fork PostgreSQL | Boot value from the shared C function | `lakehouse.read_window_growth`, including `SET LOCAL` and `RESET` |
 | ProximaDB native adapter | Omit the adapter preference | `AnvaiReaderScan::with_read_window_growth` before execution |
+| Raw StorageIo, copy-on-write and rewrite | Internal `Off`, outside the PostgreSQL scan GUC | Host builder only after separate interrupt, memory and I/O qualification |
 
 The qualification host's `PROXIMADB_ANVAI_WINDOW_GROWTH` is an enrollment
 boundary for that executable, not a new SQL session setting. A pin made before
 this section has its historical `Off` default and needs a deliberate reader pin
 update. Policy names share semantics only where the pinned reader is shared;
 file layout, projection, concurrency, coalescing and validation still determine
-requests and bytes.
+requests and bytes. Growth-window retention is separate from owned-output
+`max_bytes` and `ReaderAdmission`; it can add up to 4 MiB per open file.
+Size host memory for both budgets. `lakehouse.memory_budget` is a separate
+admission policy.
 
 ## Explicit bulk consumption (2026-12-13)
 

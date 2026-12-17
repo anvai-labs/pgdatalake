@@ -206,10 +206,12 @@ benchmark ignored, the Python native-host test, the installed-wheel fixture and
 the AWS emulator Glue/S3 suite. Disposable stock and assertion-built fork
 clusters both passed boot, session-local, transaction rollback, default, RESET
 and database-reset checks. The new stock and reader-reuse regression assertions
-cover the same values. ProximaDB must pin this merged reader revision before its
-inherited default changes; #2725's historical measurements retain their pinned
-`off` default. Broad TPC-DS performance and early-stop byte behavior still need
-separate requalification after the default rollout.
+cover the same values. Raw copy-on-write and rewrite handles retain `Off`; they
+do not consume the PostgreSQL scan GUC. An independent review caught the initial
+constructor change before merge. ProximaDB must pin this merged reader revision
+before its inherited default changes; #2725's historical measurements retain
+their pinned `off` default. Broad TPC-DS performance and early-stop byte behavior
+still need separate requalification after the default rollout.
 
 ## Benchmark accounting
 
