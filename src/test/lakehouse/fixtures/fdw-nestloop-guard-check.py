@@ -1238,6 +1238,12 @@ def exercise(db, directory):
                   "GROUP BY 1 ORDER BY 1")
         assert sql(db, load + corr_q.format("dim")) == sql(db, corr_q.format("dim_h")), \
             "LEFT JOIN LATERAL over the foreign table"
+        # The leg tests the parameterization only while the scan itself
+        # evaluates the expression: pin that.
+        corr_plan = sql(db, load + "EXPLAIN (VERBOSE, COSTS OFF) " + corr_q.format("dim"))
+        scan = corr_plan[corr_plan.index("Foreign Scan on public.dim"):]
+        output = scan.splitlines()[1]
+        assert "Output:" in output and "COALESCE(" in output and "t.x" in output, corr_plan
 
         print(json.dumps({
             "case": "fdw-nestloop-guard",

@@ -219,6 +219,10 @@ def main():
             assert "(a.amt + (t0.x)::numeric)" in text, text
             text = plan(name, lateral_cases["lateral-base"].format("m"))
             assert member_scans(text).get("m_web") == MANAGED, text
+            # The scan evaluates the non-strict expression, so it must bind t1.x.
+            scan = text[text.index("on public.m_web"):]
+            output = scan.splitlines()[1]
+            assert "Output:" in output and "COALESCE(" in output and "t1.x" in output, text
             assert lateral["outer-only-clause"] == ["1|1250|156875.00", "5|250|31375.00"], lateral
             text = plan(name, lateral_cases["outer-only-clause"].format("m"))
             scans = member_scans(text)
