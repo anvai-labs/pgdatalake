@@ -21,6 +21,15 @@ separate Reader batch size from Arrow histogram size on one CPU.
 Both factors affected this projection. Keep the larger Reader batch
 experimental until wide input and concurrency limits are qualified.
 
+## Python decode target
+
+2026-12-16 · [02d](modules/02d-embedded-published-reader.md) exposes the
+[reader target](23-reader-reuse.md#parquet-decode-batches) per local or
+Glue scan. The [shared check](../../src/test/lakehouse/fixtures/embedded_reader_fixture.py)
+covers callback sizes, fallback and refusal before authorization on both
+routes. [Installed wheel and emulator receipt](modules/fixtures/python-decode.md).
+The default and recorded assignment format are unchanged.
+
 ## Benchmark accounting
 
 2026-12-15 · The [launch model](../../scripts/perf/aws-cost.md) prices

@@ -111,7 +111,7 @@ class RecordedRun:
 def scan_local(enrollment, run, *, directory, published_root, metadata_uri, metadata_sha256,
                authorize, on_batch, max_batches=16, max_bytes=64 * 1024 * 1024,
                read_window_growth="off", admission=None, cancellation=None,
-               integer_pruning=(), observe=False):
+               integer_pruning=(), observe=False, decode_batch_rows=None):
     """Deliver owned PyArrow batches. authorize() returns the current generation or None.
 
     Both callbacks run synchronously on the calling thread. Raising from either
@@ -119,20 +119,21 @@ def scan_local(enrollment, run, *, directory, published_root, metadata_uri, meta
     The host selects the directory and metadata digest under a direct read grant.
     Apply the full filter in the host even when offering integer_pruning hints.
     observe=True returns Reader coverage counters only after successful EOF.
+    decode_batch_rows requests a physical pull size. None uses the reader default.
     Use read_window_growth="bulk" only when you expect to consume the full input.
     """
     if enrollment.validator_limits is not None or run.validator_sha256 is not None:
         raise ValueError("S3 validator evidence requires an S3 route")
     worker = _worker(enrollment, run, published_root, authorize, on_batch, max_batches, max_bytes,
                      read_window_growth, admission=admission, cancellation=cancellation,
-                     integer_pruning=integer_pruning, observe=observe)
+                     integer_pruning=integer_pruning, observe=observe, decode_batch_rows=decode_batch_rows)
     report = worker.scan_local(directory, metadata_uri, metadata_sha256)
     return json.loads(report) if observe else None
 
 
 def _worker(enrollment, run, published_root, authorize, on_batch, max_batches, max_bytes,
             read_window_growth, reader_cache=None, native_catalog=None, *,
-            admission=None, cancellation=None, integer_pruning=(), observe=False):
+            admission=None, cancellation=None, integer_pruning=(), observe=False, decode_batch_rows=None):
     if (type(integer_pruning) not in (list, tuple) or len(integer_pruning) > 64
             or any(type(term) not in (IntegerComparison, IntegerIn) for term in integer_pruning)):
         raise ValueError("expected a list or tuple of at most 64 IntegerComparison or IntegerIn terms")
@@ -140,5 +141,7 @@ def _worker(enrollment, run, published_root, authorize, on_batch, max_batches, m
                   integer_pruning=[asdict(term) for term in integer_pruning], run_id=run.run_id, alias=run.alias,
                   published_root=published_root, max_batches=max_batches, max_bytes=max_bytes,
                   read_window_growth=read_window_growth, native_catalog=native_catalog)
+    if decode_batch_rows is not None:
+        config["decode_batch_rows"] = decode_batch_rows
     return _native.Worker(json.dumps(config), run.request, run.record, authorize, on_batch,
                           reader_cache, (admission, cancellation))

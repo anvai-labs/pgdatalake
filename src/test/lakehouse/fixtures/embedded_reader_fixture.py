@@ -187,6 +187,46 @@ def check_installed_rows(vector, scan):
     return counts
 
 
+def decode_fixture():
+    """One fixed-width group with a short tail, plus a variable-width projection."""
+    from uuid import uuid4
+
+    vector = json.loads(VECTOR_PATH.read_bytes())
+    vector["table"]["table_uuid"] = str(uuid4())
+    data = vector["data_files"][-1]
+    data["rows"] = [[None if i == 1024 else i, "keep"] for i in range(2051)]
+    vector.update(data_files=[data], position_deletes=[], equality_deletes=[])
+    return vector
+
+
+def check_decode_batches(vector, host, source, kind, witness, scan, **route):
+    from unittest import TestCase
+    from pgdatalake_embedded import RecordedRun
+
+    pin = vector["table"]
+    values = [row[0] for row in vector["data_files"][0]["rows"]]
+
+    def sizes(fields, authorize=lambda: host.generation, **options):
+        run = RecordedRun.exact(host, run_id="sizes", alias="orders", source=source,
+                                snapshot_id=pin["snapshot_id"], schema_id=pin["schema_id"],
+                                field_ids=fields, witness_kind=kind, witness=witness)
+        batches = []
+        scan(host, run, **route, authorize=authorize, on_batch=batches.append, **options)
+        assert [v for b in batches for v in b.column(0).to_pylist()] == values
+        return [b.num_rows for b in batches]
+
+    def unexpected():
+        raise AssertionError("invalid batch request reached authorization")
+
+    for invalid in (True, 1024.0, "2048", -1, 1023, 131073, 2**65):
+        with TestCase().assertRaisesRegex(ValueError, "decode_batch_rows"):
+            sizes([7], unexpected, decode_batch_rows=invalid)
+    assert sizes([7], decode_batch_rows=2048) == [2048, 3]
+    assert sizes([7], decode_batch_rows=131072) == [2051]
+    assert sizes([7, 11], decode_batch_rows=2048) == [1024, 1024, 3]
+    assert sizes([7]) == sizes([7], decode_batch_rows=1024) == [1024, 1024, 3]
+
+
 def check_recorded_coverage(scan, generation, full):
     """Use identical predicates and residuals on the installed local and Glue routes."""
     from pgdatalake_embedded import IntegerComparison, IntegerIn

@@ -35,6 +35,16 @@ scan_local(host, run, directory=directory_granted_to_worker,
            on_batch=consume_arrow_batch)
 ```
 
+Both `scan_local` and `scan_glue` accept `decode_batch_rows` as a keyword.
+Omit it or use `None` for the shared default of 1,024 rows. The Rust reader
+accepts integers from 1,024 through 131,072. Try `decode_batch_rows=65536`
+on a full scan of narrow primitive columns to reduce Python callbacks.
+Keep the default for short scans or frequent cancellation checks. The
+reader limits growth with an 8 MiB estimate and falls back to 1,024 for
+variable-width, nested or missing fields. Expect smaller batches at file
+tails and after filtering. Retained-byte limits still apply. Measure S3
+requests separately because larger pulls can increase range traffic.
+
 The directory grant covers an immutable Iceberg graph. The host obtains its metadata SHA-256 from the publisher before the job. A generation callback returns the currently authorized integer or `None`. Each pull checks the grant. A callback exception stops delivery. The worker owns its sink policy if a later pull fails after a successful batch.
 
 ## Measuring candidate rows
