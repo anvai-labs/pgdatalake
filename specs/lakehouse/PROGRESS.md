@@ -28,6 +28,8 @@ experimental until wide input and concurrency limits are qualified.
 Glue scan. The [shared check](../../src/test/lakehouse/fixtures/embedded_reader_fixture.py)
 covers callback sizes, fallback and refusal before authorization on both
 routes. [Installed wheel and emulator receipt](modules/fixtures/python-decode.md).
+The [paired control](modules/fixtures/python-decode.md#local-projection)
+uses one release wheel with separate decoder and consumer settings.
 The default and recorded assignment format are unchanged.
 
 ## Benchmark accounting

@@ -130,7 +130,7 @@ class BatchWindow:
             self.receive(pa.record_batch([block], names=[projection.COLUMN]))
 
 
-def worker(arm, pin, field_id, window_rows):
+def worker(arm, pin, field_id, window_rows, decode_batch_rows):
     if arm == "installed":
         return installed()
     import pyarrow as pa
@@ -176,7 +176,7 @@ def worker(arm, pin, field_id, window_rows):
     cpu = process_time_ns()
     start = monotonic_ns()
     if arm == "reader":
-        counts = projection.embedded(pin, field_id, sink)
+        counts = projection.embedded(pin, field_id, sink, decode_batch_rows=decode_batch_rows)
     else:
         counts = projection.duck(pin, sink)
     stats["scan_ns"] = monotonic_ns() - start
@@ -187,9 +187,9 @@ def worker(arm, pin, field_id, window_rows):
     return dict(stats, result=projection.summary(counts), peak_rss_kib=peak)
 
 
-def launch(arm, pin, field, *, window_rows=0):
+def launch(arm, pin, field, *, window_rows=0, decode_batch_rows=None):
     proc = subprocess.run([sys.executable, __file__, "--worker", arm], text=True,
-                          input=json.dumps([pin, field, window_rows]), stdout=subprocess.PIPE,
+                          input=json.dumps([pin, field, window_rows, decode_batch_rows]), stdout=subprocess.PIPE,
                           timeout=180, check=True)
     data = json.loads(proc.stdout)
     if data.pop("affinity") != sorted(os.sched_getaffinity(0)):
@@ -197,9 +197,10 @@ def launch(arm, pin, field, *, window_rows=0):
     return data
 
 
-def trial(bindings, report, window_rows):
+def trial(bindings, report, window_rows, decode_batch_rows):
     affinity = sorted(os.sched_getaffinity(0))
-    report.update(window_rows=window_rows, cpu=affinity[-1], available_cpus=len(affinity),
+    report.update(window_rows=window_rows, decode_batch_rows=decode_batch_rows,
+                  cpu=affinity[-1], available_cpus=len(affinity),
                   host_memory_kib=int(Path("/proc/meminfo").read_text().split()[1]),
                   python=sys.version.split()[0], column=projection.COLUMN,
                   cache="OS page cache uncontrolled after oracle and warm-up", cells=[])
@@ -211,15 +212,16 @@ def trial(bindings, report, window_rows):
         projection.check_pin(pin)
         cell = {k: pin[k] for k in ("table_uuid", "snapshot_id", "schema_id", "metadata_sha256")}
         report["cells"].append(cell)
-        measure(pin, cell, lambda *args: launch(*args, window_rows=window_rows))
+        measure(pin, cell, lambda *args: launch(
+            *args, window_rows=window_rows, decode_batch_rows=decode_batch_rows))
         projection.check_pin(pin)
     if report["installed"] != launch("installed", None, None):
         raise ValueError("installed binaries changed")
 
 
-def table_rows(records):
+def table_rows(records, order=("pairs", "window", "native", "both", "million", "large")):
     """Recompute the report from the original samples in experiment order."""
-    for name in ("pairs", "window", "native", "both", "million", "large"):
+    for name in order:
         run = records[name]
         if not run["complete"]:
             raise ValueError("incomplete invocation")
@@ -240,11 +242,13 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("bindings", type=Path, nargs="+")
     parser.add_argument("--window-rows", type=int, choices=(0, 65536, 1000000), default=0)
+    parser.add_argument("--decode-batch-rows", type=int,
+                        help="physical pull request for the embedded reader only (default: shared policy)")
     args = parser.parse_args()
     start = monotonic_ns()
     report = dict(utc=datetime.now(timezone.utc).isoformat(), complete=False)
     try:
-        trial(args.bindings, report, args.window_rows)
+        trial(args.bindings, report, args.window_rows, args.decode_batch_rows)
         report["complete"] = True
     except Exception as exc:
         report["error"] = type(exc).__name__

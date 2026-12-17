@@ -58,6 +58,19 @@ class ProjectionTests(unittest.TestCase):
 
 
 class PairTests(unittest.TestCase):
+    def test_decode_target_is_independent_of_the_consumer_window(self):
+        import embedded_pairs as pairs
+        from unittest.mock import patch
+
+        def child(args, **options):
+            self.assertEqual(args[-1], "reader")
+            self.assertEqual(json.loads(options["input"]), [{}, 7, 1000000, 65536])
+            return pairs.subprocess.CompletedProcess(args, 0, stdout=json.dumps(
+                {"affinity": sorted(pairs.os.sched_getaffinity(0))}))
+
+        with patch.object(pairs.subprocess, "run", side_effect=child):
+            pairs.launch("reader", {}, 7, window_rows=1000000, decode_batch_rows=65536)
+
     def test_fixed_consumer_owns_slices_and_flushes_the_tail(self):
         import pyarrow as pa
         import embedded_pairs as pairs
@@ -120,6 +133,50 @@ class PairTests(unittest.TestCase):
         self.assertEqual(report["billed_seconds"], 60)
         self.assertEqual(report["missing_request_counts"], ["get", "head", "list"])
 
+    def check_receipt(self, record, reference):
+        import embedded_pairs as pairs
+
+        self.assertEqual(record["column"], demo.COLUMN)
+        bill = record["cost"]
+        self.assertEqual(bill, pairs.cost(bill["measured_ns"], bill["profile"]))
+        measured = 0
+        for cell, old in zip(record["cells"], reference["runs"], strict=True):
+            result = cell["oracle"]["result"]
+            self.assertEqual(cell["metadata_sha256"], old["after"]["metadata_sha256"])
+            self.assertEqual(cell["snapshot_id"], old["after"]["snapshot"])
+            self.assertEqual(result, {k: old["after"][k] for k in
+                                      ("digest", "rows", "nulls", "distinct")})
+            self.assertEqual(cell["medians"], pairs.medians(result, cell["jobs"]))
+            measured += sum(job["job_ns"] for job in cell["jobs"])
+        self.assertLess(measured, bill["measured_ns"])
+
+    def test_replay_configured_decoder(self):
+        import embedded_pairs as pairs
+
+        fixtures = Path(__file__).resolve().parents[2] / "specs/lakehouse/modules/fixtures"
+        records = json.loads((fixtures / "python-decode.json").read_bytes())
+        reference = json.loads((fixtures / "embedded-projection.json").read_bytes())
+        rows = (fixtures / "python-decode.md").read_text().splitlines()
+        self.assertEqual(set(records), {"default", "larger"})
+        self.assertEqual(list(pairs.table_rows(records, ("default", "larger"))),
+                         [r for r in rows if r.startswith(("| 1 |", "| 10 |"))])
+        for name, target in (("default", None), ("larger", 65536)):
+            record = records[name]
+            self.assertEqual(record["decode_batch_rows"], target)
+            bill = record["cost"]
+            self.assertIn(f"| {name} | {bill['measured_ns'] / 1e9:.3f} | {bill['billed_seconds']} | "
+                          f"{bill['spot']['subtotal_usd']:.6f} | {bill['on_demand']['subtotal_usd']:.6f} |", rows)
+            self.assertEqual(record["window_rows"], 1000000)
+            for key in ("installed", "column", "cpu", "python"):
+                self.assertEqual(record[key], records["default"][key])
+            self.check_receipt(record, reference)
+
+        def callbacks(cell):
+            return [j["batches"] for j in cell["jobs"] if j["arm"] == "reader"]
+
+        for small, large in zip(records["default"]["cells"], records["larger"]["cells"], strict=True):
+            self.assertLess(max(callbacks(large)), min(callbacks(small)))
+
     def test_replay_batch_experiments(self):
         import embedded_pairs as pairs
 
@@ -135,7 +192,6 @@ class PairTests(unittest.TestCase):
         control = records["pairs"]
         for name, record in records.items():
             self.assertTrue(record["complete"])
-            self.assertEqual(record["column"], demo.COLUMN)
             self.assertEqual(record["cpu"], control["cpu"])
             self.assertEqual(record["window_rows"], windows[name])
             for key in ("extensions", "duckdb_sha256", "duckdb"):
@@ -144,18 +200,7 @@ class PairTests(unittest.TestCase):
             probe = name in ("native", "both", "large")
             self.assertEqual(binary, records["native" if probe else "pairs"]["installed"]["reader_sha256"])
             self.assertEqual(binary != control["installed"]["reader_sha256"], probe)
-            bill = record["cost"]
-            self.assertEqual(bill, pairs.cost(bill["measured_ns"], bill["profile"]))
-            measured = 0
-            for cell, old in zip(record["cells"], reference["runs"], strict=True):
-                result = cell["oracle"]["result"]
-                self.assertEqual(cell["metadata_sha256"], old["after"]["metadata_sha256"])
-                self.assertEqual(cell["snapshot_id"], old["after"]["snapshot"])
-                self.assertEqual(result, {k: old["after"][k] for k in
-                                          ("digest", "rows", "nulls", "distinct")})
-                self.assertEqual(cell["medians"], pairs.medians(result, cell["jobs"]))
-                measured += sum(job["job_ns"] for job in cell["jobs"])
-            self.assertLess(measured, bill["measured_ns"])
+            self.check_receipt(record, reference)
 
 
 if __name__ == "__main__":
