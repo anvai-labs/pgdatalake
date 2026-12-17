@@ -275,8 +275,26 @@ def main():
                 # CTE body of another handler (q1 family)
                 check_plan(q1_shape.replace("FROM events GROUP BY", "FROM events_other GROUP BY"),
                            expect_subplan=True)
+                # a lakehouse parent whose inheritance child is another
+                # handler's: the scan may expand to the child, so it declines
+                # (a separate parent, because relhassubclass can stay set)
+                sql(name, f"""
+                    CREATE FOREIGN TABLE item_parent
+                        (i_item_sk bigint, i_current_price numeric(9, 2), i_category varchar)
+                        SERVER s OPTIONS (table '{ns}.item');
+                    CREATE FOREIGN TABLE item_child () INHERITS (item_parent)
+                        SERVER other OPTIONS
+                        (program 'printf "4,10.00,cat1\\n"', format 'csv');
+                """)
+                parent_q6 = v2_q6.replace("FROM item i", "FROM item_parent i").replace(
+                    "FROM item j", "FROM item_parent j")
+                check_plan(parent_q6, expect_subplan=True)
+                check_plan(parent_q6.replace("FROM item_parent i", "FROM ONLY item_parent i").replace(
+                    "FROM item_parent j", "FROM ONLY item_parent j"), expect_subplan=False)
+                other_controls = 6
                 print("other-handler decline: checked", flush=True)
             else:
+                other_controls = 0
                 print("other-handler decline: SKIP (file_fdw unavailable)", flush=True)
 
             # An eager grouped pass could overflow on an unprobed float key.
@@ -362,6 +380,7 @@ def main():
                 # joined input with one source of another handler
                 check_plan(q35.replace("FROM sales j, events d", "FROM sales j, events_other d"),
                            expect_subplan=True)
+                other_controls += 1
 
             check_plan(q35.replace("1.3 * avg(j.amt)", "count(j.amt)"),
                        expect_subplan=True)
@@ -407,7 +426,7 @@ def main():
             print(json.dumps({"case": "agg-pullup",
                               "v2_pullup": True,
                               "q35_bag": [11, 11],
-                              "decline_controls": 17}), flush=True)
+                              "decline_controls": 17 + other_controls}), flush=True)
         finally:
             sql("postgres", f"DROP DATABASE {name} WITH (FORCE)")
     finally:

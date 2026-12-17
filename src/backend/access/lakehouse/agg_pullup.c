@@ -7,6 +7,7 @@
 
 #include "access/transam.h"
 #include "access/xact.h"
+#include "catalog/pg_inherits.h"
 #include "catalog/pg_type_d.h"
 #include "commands/extension.h"
 #include "miscadmin.h"
@@ -106,7 +107,9 @@ static Node *replace_sublink_mutator(Node *node, void *context);
 /*
  * A foreign table this extension reads. A loaded library plans every
  * statement in the backend, so another handler's foreign table keeps
- * PostgreSQL's plan, as in the count-existence and pivot rewrites.
+ * PostgreSQL's plan, as in the count-existence and pivot rewrites. A scan
+ * that may expand to inheritance children declines too, as there: a child
+ * can belong to another handler.
  */
 static bool
 lakehouse_foreign_rte(RangeTblEntry *rte)
@@ -114,6 +117,8 @@ lakehouse_foreign_rte(RangeTblEntry *rte)
 	Oid			extid;
 
 	if (rte->rtekind != RTE_RELATION || rte->relkind != RELKIND_FOREIGN_TABLE)
+		return false;
+	if (rte->inh && has_subclass(rte->relid))
 		return false;
 	extid = get_extension_oid("lakehouse", true);
 	return OidIsValid(extid) && lakehouse_is_fdw_relation(rte->relid, extid);

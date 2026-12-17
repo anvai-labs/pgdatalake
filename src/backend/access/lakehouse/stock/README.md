@@ -55,7 +55,9 @@ outer row, and over a lakehouse foreign table each run re-reads and
 re-decodes the inner table's files. The rewrite replaces those runs with one grouped scan
 ([why](../../../../../specs/lakehouse/19-query-shape-taxonomy-and-cost-model.md#why-object-storage-needs-the-rewrite)).
 It applies only to this extension's foreign tables. Another handler's
-tables keep their ordinary plans.
+tables, and parents whose scans may expand to inheritance children, keep
+their ordinary plans. The same setting also controls the count-existence
+rewrite.
 
 The default takes effect only once the module is loaded **before
 planning**. The first statement that loads the FDW lazily is planned

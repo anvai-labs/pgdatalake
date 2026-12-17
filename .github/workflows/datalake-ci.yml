@@ -503,6 +503,8 @@ jobs:
             ./configure --prefix="$prefix" --without-icu --without-readline --with-ssl=openssl
             make -s -j4
             make -s install
+            # agg-pullup-check.py requires file_fdw for its other-handler controls
+            make -s -C contrib/file_fdw install
           )
           tool=scripts/reader_conformance.py
           pin=$(python3 "$tool" build "$RUNNER_TEMP/candidate")

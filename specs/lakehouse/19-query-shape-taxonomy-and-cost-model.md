@@ -70,14 +70,16 @@ Assignment rule: a query enters exactly one family by its dominant telemetry sig
 
 ### Why object storage needs the rewrite
 
-**2026-12-17 · Decision reaffirmed.** Families A and B are fixed by
-deterministic rewrites inside the PostgreSQL planner. The rewrite supplies
+**2026-12-17 · Decision reaffirmed.** Family A is fixed by a
+deterministic rewrite inside the PostgreSQL planner, and family B's
+remedies below are proposed on the same basis. The rewrite supplies
 a plan shape PostgreSQL cannot produce for a correlated aggregate
 subquery. Each repeated evaluation over a lakehouse input re-decodes
 Parquet even when every byte is cached, because no tier holds decoded
 rows the way shared buffers hold heap pages. It also refetches whatever
-bytes are not retained. The measured cost under current defaults is the
-re-execution, not requests (see Evidence). Each claim below names its
+bytes are not retained. In the pinned 2026-12-11 measurement the cost was
+the re-execution, not requests (see Evidence); the current defaults are
+not yet measured. Each claim below names its
 source in the tree or its receipt.
 
 #### What PostgreSQL does with a subquery
@@ -88,6 +90,7 @@ source in the tree or its receipt.
 | Uncorrelated `EXISTS` or scalar (`EXPR`) | One InitPlan, run once | Not needed |
 | Other uncorrelated `ANY`, including `NOT IN` without not-null proofs | Hashed SubPlan when it fits in hash memory (`work_mem` × `hash_mem_multiplier`), otherwise a SubPlan over a Material node | Not needed |
 | **Correlated scalar aggregate (`EXPR`)** | **A SubPlan run once per outer row** | **None** |
+| Any other correlated sublink, e.g. `ANY` whose test expression has no outer reference, `NOT IN`, or `EXISTS` under `OR` | A SubPlan run once per outer row, or a hashed alternative SubPlan for `EXISTS` under `OR` | Not by the planner |
 
 `cost_subplan` charges a correlated `EXPR` SubPlan its full run cost per
 call. That price affects where PostgreSQL places the qual and how it
@@ -135,7 +138,10 @@ decode. Each of the following breaks the first condition:
    a verified read ([21a](modules/21a-instance-ranges.md)). The disk tier
    is on by default unless the default directory is memory-backed (as
    under systemd `PrivateTmp`) or inside the data directory, and it needs
-   nonzero `disk_cache_max_bytes` and `cross_execution_cache`. A pass
+   nonzero `disk_cache_max_bytes` and `cross_execution_cache`. The
+   instance tier serves only on Linux, with `lakehouse.skip_file_head` on
+   and `lakehouse.reuse_scope = statement` (`instance_cache.c`); otherwise
+   only the private path applies. A pass
    refetches from the network only once the working set exceeds memory
    and disk together; between the two, a repeat pays disk reads and
    verification. The per-backend block cache (`lakehouse.cache_max_bytes`,
@@ -154,8 +160,9 @@ For N candidate rows reaching a correlated SubPlan over an inner of F
 files:
 
 - **SubPlan:** N × (decode + filter of the admitted inner) + misses ×
-  round-trip time + one request per object per handle. Under current
-  defaults the misses are usually zero and the first term dominates.
+  round-trip time + one request per object per handle. In the
+  2026-12-11 measurement the misses were zero and the first term
+  dominated.
 - **Grouped rewrite:** one inner scan + one aggregation + one join, with
   the same per-handle floor.
 
@@ -169,12 +176,17 @@ close to one. Cache settings cannot change that.
 
 #### Evidence
 
-- **Current defaults: the cost is re-execution** (2026-12-11, `bb950b63672`,
-  five samples per arm on two hosts at SF1 and SF10, exact snapshots).
+- **2026-12-11 defaults, before the instance cache: the cost is
+  re-execution** (`bb950b63672`, five samples per arm on two hosts at SF1
+  and SF10, exact snapshots).
   Both arms of every pair sent the same origin requests: 0 HEADs and
   248 range GETs at SF1, 2,016 at SF10. Without the rewrite the plan ran
   the correlated subplan 17 times at SF1 and 123 times at SF10, each time
-  rescanning `catalog_sales` from retained bytes. The median at SF10 was
+  rescanning `catalog_sales` from bytes the statement's shared handle
+  had retained in its block cache ([spec 23 §4](23-reader-reuse.md)). At
+  the current head that cache no longer holds validated ranges; the
+  instance and private tiers do, and this pair has not been repeated
+  there. The median at SF10 was
   570.75 s off and 35.73 s on (wsl2-dev), and 1,418.71 s off and 72.12 s
   on (dataserver3)
   ([pair](#64-measurement-matrix-multi-hardware-multi-scale)). The
@@ -183,9 +195,9 @@ close to one. Cache settings cannot change that.
   sample, forced date-first join order). The correlated plan sent 111
   HEADs and 1,944 range GETs (150.5 MB), and its inner ran 17 times with
   zero block-cache hits. The grouped rewrite sent 15 HEADs and 248 range
-  GETs (17.8 MB). This predates the reuse defaults that made the 12-11
-  ledgers equal, `lakehouse.skip_file_head` (2026-12-06) and the instance
-  cache (2026-12-13, #314). It shows the network term when bytes are not
+  GETs (17.8 MB). This predates the statement-scope reuse and
+  `lakehouse.skip_file_head` defaults (2026-12-06) under which the 12-11
+  ledgers were equal. It shows the network term when bytes are not
   retained ([attribution](21-cache-performance-plan.md#q35-plan-attribution),
   [joined-input receipt](#joined-input-extension-to-entry-1)).
 - **Placement sets N.** In the cross-rig q35 comparison a later date
@@ -211,8 +223,11 @@ close to one. Cache settings cannot change that.
    directly correlated SubPlan's inner: first a materialized
    parameter-independent inner, then keyed memoization (below).
 4. L1 and L2 rank only variants the matcher validated. Their features
-   include loop count, inner bytes, retention fit (working set against the
-   budget) and requests per pass. A model never enables a rewrite.
+   are available before planning (§6.3): table statistics for inner bytes
+   and retention fit (working set against the budget), and per-fingerprint
+   history for past loop counts and requests per pass, with the
+   zero-history sentinel for a first sighting. A model never enables a
+   rewrite.
 5. If a future reader receives correlated parameters and prunes by key,
    the SubPlan can become cheaper for small N. The rewrite then becomes a
    costed choice for L1, and this section must be re-evaluated.
@@ -226,10 +241,15 @@ close to one. Cache settings cannot change that.
 7. The rewrite is on by default in the fork and the stock package. The
    gap is PostgreSQL's, so it is the same on stock PG19.
    `lakehouse.agg_pullup = off` remains the operator escape hatch and the
-   A/B arm. The rewrite applies only when the inner reads this extension's
-   foreign tables. Another handler's foreign tables keep PostgreSQL's plan,
-   as in the count-existence and pivot rewrites, because a loaded library
-   plans every statement in the backend.
+   A/B arm. The aggregate pullup applies only to this extension's foreign
+   tables, on both sides, and declines a scan that may expand to
+   inheritance children, as the count-existence and pivot rewrites do,
+   because a loaded library plans every statement in the backend. The
+   same switch also gates the count-existence rule, which in the fork also
+   accepts managed TableAM tables. The scope is decided at plan time; a
+   generic plan survives a setting change or a change to the handler's
+   metadata, so run `DISCARD PLANS` or reconnect to apply a new policy to
+   cached queries.
 
 #### Family B: materialize before memoizing
 
@@ -272,7 +292,7 @@ retained rows exceed the budget.
 | Question | Evidence that settles it |
 |---|---|
 | Why did the 2026-12-03 control see zero block-cache hits when the 2026-12-11 pair sent equal requests in both arms: the reuse defaults between them, the forced join order, or eviction? | Rerun the date-first control on current defaults. Record the inner's working-set bytes against each retention budget, hits per pass, `rescan_calls` and file-open counters. |
-| How much of the gain is network once bytes are not retained? | Answered for current defaults by the 2026-12-11 pair (no request difference). For the not-retained case, repeat that pair with `lakehouse.cache_enabled` off, and with a working set above memory plus disk. |
+| How much of the gain is network once bytes are not retained, and is the 12-11 result unchanged at the current head? | Answered for the 2026-12-11 defaults (no request difference); not yet measured with the instance and private range tiers. Repeat the pair at the current head. For the not-retained case, repeat that pair with `lakehouse.cache_enabled` off, and with a working set above memory plus disk. |
 | What do parallel rescans cost? | A Gather-under-SubPlan control that counts conditional requests per pass and per worker. |
 | What does the rewrite cost on heap tables? | Paired heap and lakehouse runs of q1, q6 and q35 at one scale. The heap gain bounds the share of the gain that is independent of storage. |
 
@@ -1372,8 +1392,10 @@ relsize slice grounds the cost model in Iceberg metadata:
   ([module 06d](modules/06d-planner-statistics-sources.md)): it plans with
   the calling user's own server options and user mapping, so no privilege
   is crossed. The operator-only `plan_rows_mode = metadata` applies only
-  under `recorded`; the planner skips it under `dynamic` (2026-12-17,
-  corrected from "remains the calibrated sizing knob"). Under `dynamic` planning makes two catalog
+  when dynamic statistics are inactive: under `recorded`, or for a
+  statement planned before the planner hook was loaded. The planner skips
+  it whenever dynamic statistics apply (2026-12-17, corrected from
+  "remains the calibrated sizing knob"). Under `dynamic` planning makes two catalog
   requests per table per plan, and reads metadata and the manifests once
   per catalog pointer per backend ([module 06d](modules/06d-planner-statistics-sources.md)).
 - Local physical-cost tier (#111): complete samples publish the observed
@@ -1448,8 +1470,9 @@ remains SeaweedFS until the compose-swap slice lands.
 the missing decorrelated plan is PostgreSQL's and applies equally to
 stock (§2, "Why object storage needs the rewrite"). §6.5 also said
 `plan_rows_mode = metadata` "remains the calibrated sizing knob" under
-the `dynamic` source. The planner skips it under `dynamic`, so it
-applies only under `recorded`. Family B (taxonomy row B and rule 3)
+the `dynamic` source. The planner skips it whenever dynamic statistics
+apply, so it applies only under `recorded` or for a statement planned
+before the planner hook was loaded. Family B (taxonomy row B and rule 3)
 named keyed memoization as its remedy. A materialized
 parameter-independent inner is now evaluated first, under the
 preconditions in §2 "Family B".
