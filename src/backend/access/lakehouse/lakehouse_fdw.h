@@ -154,6 +154,7 @@ typedef struct LakehouseExecState
 	bool		join_projection_checked;	/* serial set admission, once per
 											 * probe */
 	bool		join_projection_exact;
+	uint64		join_projection_checks;
 	bool		join_retired;	/* rescanned without fresh DSM: never pruned
 								 * again */
 	uint64		dsm_epoch;		/* leader: monotonic InitializeDSM pass number */

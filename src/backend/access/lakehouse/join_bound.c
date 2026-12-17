@@ -849,6 +849,7 @@ lakehouse_join_bound_pull(LakehouseExecState *state, TupleDesc desc)
 			{
 				state->join_projection_exact = lakehouse_scan_projection_exact(state, desc);
 				state->join_projection_checked = true;
+				state->join_projection_checks++;
 			}
 			if (complete_set && state->join_projection_exact)
 				installed = pg_datalake_join_add_keys(state->session, k->probe_column,

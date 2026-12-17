@@ -539,6 +539,8 @@ def exercise(db, directory):
                 assert ("GET", f"/warehouse/{db}/fact/part-03.parquet") not in calls, label
             node = scan_node(json.loads(sql(db, serial + on + ex + q))[0]["Plan"], "fact")
             assert node.get("Iceberg completed join bound") is True, (label, node)
+            expected_checks = 0 if label == "serial_date" else 1
+            assert node.get("Iceberg sparse projection checks") == expected_checks, (label, node)
             assert node.get("Iceberg files skipped by join", 0) >= min_skip, (label, node)
             assert node.get("Iceberg retried empty bound probe") is False, (label, node)
 
@@ -566,6 +568,12 @@ def exercise(db, directory):
         calls.clear()
         assert sql(db, serial + on + "SELECT count(*)" + edge) == "6"
         assert ("GET", f"/warehouse/{db}/conversions/part-03.parquet") not in calls
+
+        # LIMIT 0 never pulls the probe, so no completed build and no proof.
+        zero = ("SELECT f.amt FROM fact f JOIN dim_date d "
+                "ON f.d_date_sk = d.d_date_sk WHERE d.d_month IN (1, 2) LIMIT 0")
+        zero_node = scan_node(json.loads(sql(db, serial + on + ex + zero))[0]["Plan"], "fact")
+        assert zero_node.get("Iceberg sparse projection checks", 0) == 0, zero_node
 
         # Two simultaneous hash clauses from one build. Both hints apply.
         multi = ("SELECT count(*), sum(f.amt) FROM fact f JOIN dim_date d "

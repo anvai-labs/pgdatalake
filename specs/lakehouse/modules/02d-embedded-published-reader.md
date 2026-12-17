@@ -481,6 +481,14 @@ an Iceberg int to smallint can overflow, and an Iceberg string can contain
 a NUL that PostgreSQL text rejects. Unprojected columns need no conversion.
 This check governs the additional exclusions inside the range.
 
+The trusted-host FFI entries `pg_datalake_join_build_keys`,
+`pg_datalake_join_build_complete` and `pg_datalake_join_add_keys` install
+set coverage without evaluating host input functions. A host that calls
+them directly must prove every projected probe column converts losslessly,
+or install a range with `pg_datalake_join_add_range` instead. The PostgreSQL
+adapter performs that proof before calling `pg_datalake_join_add_keys`.
+`EXPLAIN ANALYZE` reports `Iceberg sparse projection checks` per scan.
+
 The cap counts duplicates before deduplication. Retain up to 512 bytes of
 key values per eligible serial PostgreSQL integer slot, at most 4 KiB across
 eight slots on a probe. The reader also holds a bounded temporary summary
