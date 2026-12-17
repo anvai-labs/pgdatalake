@@ -54,9 +54,10 @@ and parity roadmap (`ANALYZE`/sizing, pushdown, `COPY`/`TRUNCATE`, `IMPORT FOREI
 see [22-managed-vs-fdw-shapes.md](22-managed-vs-fdw-shapes.md).
 
 **Decision D2 — Rust core as a static library, not a loadable "engine".**
-`pgdatalake-core` compiles with `cargo build --release` into `libpgdatalake_core.a`
-(+ generated `pg_datalake_core.h` via `cbindgen`) and is linked into the `lakehouse`
-and `lakehouse_fdw` modules. Rationale:
+`pgdatalake-core` compiles with `cargo build --locked --release` into
+`libpgdatalake_core.a` (+ generated `pg_datalake_core.h` via `cbindgen`) and is
+linked into the fork's `lakehouse` module and the stock package's `anvai_lake_fdw`
+module. Rationale:
 
 - arrow-rs/parquet and object_store are the highest-quality Iceberg-adjacent code
   available; rewriting in C is months of risk for zero user value.

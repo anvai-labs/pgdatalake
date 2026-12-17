@@ -3,8 +3,8 @@
 Reads every Markdown file under specs/lakehouse except the session records
 (retro/, handoffs/, HANDOFF-*.md) and the upstream proposals and patches
 (upstream/). Of what a reader takes as current text, that is, outside
-superseded sections and dated superseded notes, two kinds of citation must
-resolve to a tracked file or directory:
+superseded sections and dated superseded notes as RULES §7 defines them, two
+kinds of citation must resolve to a tracked file or directory:
 
 * a repository-rooted path (src/..., scripts/..., specs/..., .github/...);
 * a relative link, inline or reference-style. Its anchor is not checked.
@@ -24,6 +24,10 @@ from pathlib import Path
 import re
 import subprocess
 import sys
+from urllib.parse import unquote
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import markdown_blocks  # noqa: E402
 
 
 SPECS = "specs/lakehouse/"
@@ -35,23 +39,29 @@ SKIP = (SPECS + "retro/", SPECS + "handoffs/", SPECS + "upstream/", SPECS + "HAN
 # "/" before it makes it relative to something else, as in "./src/lib.rs".
 TOKEN = re.compile(r"(?<![A-Za-z0-9_./$-])((?:\.github|src|core|scripts|specs|contrib|doc|config)"
                    r"/[A-Za-z0-9_./-]+)")
-# A relative link's target: in parentheses, in angle brackets when it has
-# spaces, with an optional title; or the definition of a reference-style link.
-LINK = re.compile(r"""\]\(\s*(?:<([^>]+)>|([^\s)]+))(?:\s+"[^"]*")?\s*\)""")
-DEFINITION = re.compile(r"""^\s{0,3}\[[^\]]+\]:\s*(?:<([^>]+)>|(\S+))(?:\s+"[^"]*")?\s*$""")
-# A note is dated: "*(Superseded 2026-12-17: ...)*".
-NOTE = re.compile(r"\*\(superseded 20[0-9]{2}-[0-9]{2}-[0-9]{2}", re.IGNORECASE)
-# A heading makes its section superseded when it says the word, unless it
-# negates it ("Not superseded", "Un-superseded work").
-SUPERSEDED = re.compile(r"(?<![\w-])(?<!not )(?<!not yet )superseded\b", re.IGNORECASE)
+# A link title is in double or single quotes or in parentheses.
+TITLE = r"""(?:\s+(?:"[^"]*"|'[^']*'|\([^)]*\)))?"""
+# A relative link's target, in parentheses or, when it has spaces, angle brackets.
+LINK = re.compile(r"\]\(\s*(?:<([^>]+)>|([^\s)]+))" + TITLE + r"\s*\)")
+# The definition of a reference-style link; a label starting "^" is a footnote.
+DEFINITION = re.compile(r"^ {0,3}\[(?!\^)[^\]]+\]:\s*(?:<([^>]+)>|(\S+))" + TITLE + r"\s*$")
+CODE_SPAN = re.compile(r"(`+)(?:(?!\1).)+?\1")
+SCHEME = re.compile(r"[a-z][a-z0-9+.-]*:", re.IGNORECASE)
+# The conventions of RULES §7: a superseded section's heading begins with
+# "Superseded" after an optional section number, and a superseded note opens
+# with "*(Superseded" and its date on the same line.
+SUPERSEDED_HEADING = re.compile(r"(?:[0-9]+(?:\.[0-9]+)*\.?\s+)?Superseded\b")
+NOTE = re.compile(r"\*\(Superseded [0-9]{4}-[0-9]{2}-[0-9]{2}")
 
 EXCEPTIONS = [
     (r"src/backend/access/lakehouse/core/target/.*",
      "a build artifact under the Rust workspace, which is never tracked"),
     (r"src/datafusion(?:/.*)?",
      "the reader repository's source tree, not this repository's"),
-    (r"config/credentials|config/infra",
-     "a deployment's directory, not a repository path"),
+    (r"config/credentials",
+     "AWS's shared config/credentials profile files, not a repository path"),
+    (r"config/infra",
+     "a configuration and infrastructure revision, not a repository path"),
     (r"config/loadTable",
      "the REST catalog's `config` and `loadTable` endpoints, not a repository path"),
     (r"specs/iceberg",
@@ -85,62 +95,64 @@ def tracked(root):
 
 
 def prose(text):
-    """Yield (1-based line number, line) of the text a reader takes as current.
+    """Yield (1-based line number, line, fenced) for the text a reader takes as current.
 
-    Left out: a section whose heading says it is superseded, and a note, which
-    runs from "*(Superseded <date>" to the next ")*" and never past a blank
-    line. What follows a note on its line is read. The lines of a fenced code
-    block are yielded as they are, since the commands in them cite files, but
-    a heading or a note inside one is not recognised.
+    Left out: a superseded section, from its heading to the next heading of the
+    same or a higher level; HTML comment blocks; and a superseded note, from
+    "*(Superseded <date>" to the next ")*". A note ends at a blank line, a
+    heading or a fence, whatever its closer. What precedes or follows a note
+    on its line is read. A fenced code block's lines are yielded, since the
+    commands in them cite files, but they open no section and no note.
     """
-    section, note, fence = False, False, ""
-    for number, line in enumerate(text.split("\n"), 1):
-        body = line.lstrip(" ")
-        indented = len(line) - len(body) > 3  # four spaces or more make it code
-        if fence:
-            if body.startswith(fence):
-                fence = ""
-            yield number, line
-            continue
-        if body.startswith("```") or body.startswith("~~~"):
-            fence, note = body[:3], False
-            continue
-        if not indented and body.startswith("#"):  # a heading may be indented by three
-            section = SUPERSEDED.search(body) is not None
-        if section:
-            continue
-        if not line.strip():
+    section, note = None, False
+    for line in markdown_blocks.lines(text):
+        if line.kind == "heading":
             note = False
-        kept = ""
-        while line:
+            if section is not None and line.level <= section:
+                section = None
+            if section is None and SUPERSEDED_HEADING.match(line.heading):
+                section = line.level
+        if section is not None or line.kind == "comment":
+            continue
+        if line.kind == "fence":
+            note = False
+            yield line.number, line.text, True
+            continue
+        if not line.text.strip():
+            note = False
+        rest, kept = line.text, ""
+        while rest:
             if note:
-                end = line.find(")*")
+                end = rest.find(")*")
                 if end < 0:
                     break  # the note runs on past this line
-                line, note = line[end + 2:], False
+                rest, note = rest[end + 2:], False
             else:
-                start = NOTE.search(line)
+                start = NOTE.search(rest)
                 if start is None:
-                    kept, line = kept + line, ""
+                    kept, rest = kept + rest, ""
                 else:
-                    kept = kept + line[:start.start()] + " "
-                    line, note = line[start.end():], True
-        yield number, kept
+                    kept = kept + rest[:start.start()] + " "
+                    rest, note = rest[start.end():], True
+        yield line.number, kept, False
 
 
 def citations(lines):
     """Yield (line number, kind, citation) for every rooted path and relative link."""
-    for number, line in lines:
+    for number, line, fenced in lines:
         for match in TOKEN.finditer(line):
-            yield number, "path", match.group(1).rstrip(".,;:").rstrip("/")
-        targets = [match.group(1) or match.group(2) for match in LINK.finditer(line)]
-        defined = DEFINITION.match(line)
+            yield number, "path", match.group(1).rstrip(".").rstrip("/")
+        if fenced:
+            continue  # code: its brackets are not links
+        outside_code = CODE_SPAN.sub(" ", line)
+        targets = [match.group(1) or match.group(2) for match in LINK.finditer(outside_code)]
+        defined = DEFINITION.match(outside_code)
         if defined:
             targets.append(defined.group(1) or defined.group(2))
         for target in targets:
-            if re.match(r"[a-z][a-z0-9+.-]*:", target) or target.startswith("#"):
-                continue  # another site, or this page
-            path = target.split("#")[0]
+            if SCHEME.match(target):
+                continue  # another site
+            path = unquote(target.split("#")[0].split("?")[0])  # "#…" alone: this page
             if path:
                 yield number, "link", path
 
@@ -161,7 +173,10 @@ def check(root):
         raise CannotRun(f"no spec files under {SPECS}")
     problems, used, count = [], set(), 0
     for spec in specs:
-        lines = prose((root / spec).read_text(encoding="utf-8"))
+        try:
+            lines = prose((root / spec).read_bytes().decode("utf-8"))
+        except (OSError, UnicodeDecodeError) as error:
+            raise CannotRun(f"{spec} cannot be read as UTF-8 text: {error}") from None
         for number, kind, citation in citations(lines):
             count += 1
             if kind == "link":

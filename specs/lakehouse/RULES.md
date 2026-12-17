@@ -377,6 +377,13 @@ Material deviations from specs/lakehouse require: update the doc, note the old
 decision as superseded with date and reason in a `## Superseded` section (never
 delete history of a decision), reference in the commit message.
 
+A superseded section is one whose heading begins with `Superseded`, after an
+optional section number (`## Superseded`, `## 9. Superseded · 2026-12-13`); it
+runs to the next heading of the same or a higher level. An inline note opens
+with `*(Superseded` and its date on the same line (`*(Superseded 2026-12-17:
+…)*`) and closes with `)*`; a blank line, a heading or a code fence also ends
+it.
+
 A spec cites a repository path only where the path exists in the tree, and
 so must each of its relative links. The check lists the few exceptions, each
 with its reason: a planned path, a former name, a path in another

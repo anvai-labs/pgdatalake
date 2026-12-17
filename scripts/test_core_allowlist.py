@@ -313,7 +313,7 @@ class CoreAllowlistTest(unittest.TestCase):
 
     def test_a_row_before_the_header_is_rejected(self):
         head = "| Area | Files | What the change does |\n|---|---|---|\n"
-        text = rules(ROWS.replace(COMMANDS, "")).replace(head, COMMANDS + "\n" + head)
+        text = rules(ROWS.replace(COMMANDS + "\n", "")).replace(head, COMMANDS + "\n" + head)
         result = self.check(text=text)
         self.assertEqual(result.returncode, 2)
         self.assertIn("the table must begin with a header whose second column is 'Files'",
@@ -359,6 +359,82 @@ class CoreAllowlistTest(unittest.TestCase):
                 result = self.check(text=text)
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertEqual(result.stdout.count("match 4 table entries"), 1, result.stdout)
+
+    def test_a_fence_closes_only_on_a_long_enough_bare_run_of_its_character(self):
+        # Each block holds a row for a changed file the table does not list. On
+        # GitHub the row is code, so the file has no entry and the check fails.
+        stale = "| hidden | `src/backend/catalog/index.c` | in a code block |"
+        self.change({"src/backend/catalog/index.c": "fork\n"})
+        for block in ("````\n```\n%s\n````" % stale,
+                      "```\n```text\n%s\n```" % stale,
+                      "~~~~\n~~~\n%s\n~~~~" % stale):
+            with self.subTest(block=block):
+                head = "| Area | Files | What the change does |"
+                result = self.check(text=rules().replace(head, block + "\n\n" + head))
+                self.assertEqual(result.returncode, 1, result.stdout)
+                self.assertEqual(result.stderr,
+                                 self.disagreement(["src/backend/catalog/index.c"], []))
+
+    def test_a_row_inside_an_html_comment_is_not_read(self):
+        stale = "| hidden | `src/backend/catalog/index.c` | in a comment |"
+        self.change({"src/backend/catalog/index.c": "fork\n"})
+        result = self.check(text=rules(ROWS, "<!--\n" + stale + "\n-->\n"))
+        self.assertEqual(result.stderr, self.disagreement(["src/backend/catalog/index.c"], []))
+
+    def test_a_blank_line_ends_the_table(self):
+        # On GitHub a pipe line after a blank line is a paragraph, not a row.
+        row = "| more | `src/backend/catalog/index.c` | after a blank line |"
+        text = rules(ROWS + "\n\n" + row)
+        result = self.check(text=text)
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("specs/lakehouse/RULES.md:%d: a line with a pipe outside the table"
+                      % line_of(text, row), result.stderr)
+
+    def test_the_header_needs_its_delimiter_row(self):
+        text = rules().replace("|---|---|---|\n", "")
+        result = self.check(text=text)
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("the header must be followed by its delimiter row", result.stderr)
+        text = rules().replace("|---|---|---|\n", "|---|---|\n")
+        self.assertIn("the header must be followed by its delimiter row",
+                      self.check(text=text).stderr)
+
+    def test_a_heading_of_a_lower_level_does_not_end_the_section(self):
+        self.change({"src/backend/parser/gram.y": BASE["src/backend/parser/gram.y"]})
+        head = "| Area | Files | What the change does |"
+        text = rules().replace(head, "### 3.1 Notes\n\n" + head)
+        result = self.check(text=text)
+        self.assertEqual(result.stderr, self.disagreement([], [self.entry(GRAMMAR, text)]))
+
+    def test_a_section_heading_inside_a_fence_does_not_start_the_section(self):
+        # Before the real §3 come a fenced copy of its heading and a prose line
+        # with a pipe; the prose belongs to §2, so it is not read as a row.
+        text = rules().replace("## 3. Core-allowlist",
+                               "```\n## 3. Core-allowlist (an example)\n```\n\n"
+                               "A | B in prose.\n\n## 3. Core-allowlist", 1)
+        result = self.check(text=text)
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_the_governing_paragraph_must_be_prose(self):
+        text = rules().replace(EXEMPT, "```\n" + EXEMPT + "\n```")
+        result = self.check(text=text)
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("must say which directories it does not govern", result.stderr)
+
+    def test_a_header_at_the_end_of_the_section_or_before_code_is_refused(self):
+        head = "| Area | Files | What the change does |"
+        at_the_end = rules().split(head)[0] + "\n" + EXEMPT + "\n\n" + head + "\n## 4. Code\n"
+        for text in (at_the_end,
+                     rules().replace(head + "\n|---|---|---|", head + "\n```\n|---|---|---|\n```")):
+            with self.subTest(text=text[-80:]):
+                result = self.check(text=text)
+                self.assertEqual(result.returncode, 2, result.stderr)
+                self.assertIn("the header must be followed by its delimiter row", result.stderr)
+
+    def test_a_header_without_its_leading_pipe_is_read(self):
+        head = "| Area | Files | What the change does |"
+        result = self.check(text=rules().replace(head, "Area | Files | What the change does"))
+        self.assertEqual(result.returncode, 0, result.stderr)
 
     def test_a_fence_indented_as_code_does_not_open(self):
         # Four spaces make the line code, not a fence, so the table that follows
@@ -422,7 +498,7 @@ class CoreAllowlistTest(unittest.TestCase):
     def test_entries_outside_section_three_are_ignored(self):
         retired = ("## Superseded\n\n| Area | Files | What the change does |\n|---|---|---|\n"
                    + GRAMMAR.replace("| grammar |", "| grammar, retired |") + "\n\n")
-        result = self.check(text=rules(ROWS.replace(GRAMMAR, ""), retired))
+        result = self.check(text=rules(ROWS.replace(GRAMMAR + "\n", ""), retired))
         self.assertEqual(result.returncode, 1, result.stdout)
         self.assertEqual(result.stderr, self.disagreement(["src/backend/parser/gram.y"], []))
 
