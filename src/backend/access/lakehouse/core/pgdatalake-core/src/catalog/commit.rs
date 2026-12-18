@@ -380,6 +380,72 @@ impl RestCatalog {
         })
     }
 
+    /// Rebuild the proposal that committed `carrier`, a bound append already
+    /// on `main` (04b, "A lost tail on a bound table"). The request has the
+    /// shape `prepare_staged_append` gives a proposal, with `carrier` as its
+    /// snapshot and the carrier's parent as the expected head. It is recorded
+    /// like any proposal and never submitted: a lookup confirms it against
+    /// the catalog and the carrier's manifest list.
+    pub fn rebuild_staged_append(
+        &self,
+        namespace: &[&str],
+        table: &str,
+        base: &TableMetadata,
+        carrier: &Snapshot,
+        identity: PublicationIdentity,
+    ) -> Result<PreparedPublication, RestError> {
+        let spec_id = validate_staged_base(base, identity.table_uuid)?;
+        if carrier.schema_id != Some(base.current_schema_id)
+            || carrier.snapshot_id <= 0
+            || carrier.sequence_number.is_none()
+            || carrier.summary.get("operation").map(String::as_str) != Some("append")
+            || carrier.summary.get(INPUT_DIGEST_KEY) != Some(&hex_digest(identity.input_digest))
+            || !scoped_manifest_location(&base.location, &carrier.manifest_list)
+        {
+            return Err(RestError::Conflict(
+                "the carrier does not match the claim and the table".into(),
+            ));
+        }
+        let expected_parent = carrier.parent_snapshot_id;
+        let snapshot_id = carrier.snapshot_id;
+        let requirements = [
+            TableRequirement::AssertTableUUID {
+                uuid: identity.table_uuid,
+            },
+            TableRequirement::AssertRefSnapshotId {
+                r#ref: "main".into(),
+                snapshot_id: expected_parent,
+            },
+            TableRequirement::AssertCurrentSchemaId {
+                current_schema_id: base.current_schema_id,
+            },
+            TableRequirement::AssertDefaultSpecId {
+                default_spec_id: i64::from(spec_id),
+            },
+        ];
+        let updates = [
+            TableUpdate::AddSnapshot {
+                snapshot: carrier.clone(),
+            },
+            TableUpdate::advance_main(base, snapshot_id),
+        ];
+        let payload = serialize_commit(&requirements, &updates)?;
+        if payload.len() > MAX_STAGED_REQUEST_BYTES {
+            return Err(RestError::Decode(
+                "staged append request exceeds 64 KiB".into(),
+            ));
+        }
+        let prefix = self.prefix.lock().expect("prefix mutex poisoned").clone();
+        Ok(PreparedPublication {
+            catalog: self.clone(),
+            url: self.commit_url(namespace, table, prefix.as_deref()),
+            prefix,
+            expected_parent,
+            snapshot_id,
+            payload,
+        })
+    }
+
     /// Send one commit proposal. Only a 409 carrying a catalog requirement
     /// failure permits replanning. Ambiguous outcomes require reconciliation.
     pub fn commit_table(

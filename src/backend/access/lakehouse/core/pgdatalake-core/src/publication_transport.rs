@@ -7,7 +7,7 @@ use object_store::aws::{AwsCredential, AwsCredentialProvider};
 use uuid::Uuid;
 
 use crate::catalog::commit::validate_staged_base;
-use crate::catalog::metadata::{FormatVersion, IcebergType, TableMetadata};
+use crate::catalog::metadata::{FormatVersion, IcebergType, Snapshot, TableMetadata};
 use crate::catalog::publication::{
     hex_digest, main_ancestry, scoped_manifest_location, AuthorizedPublication,
     PublicationIdentity, PublicationLookup, INPUT_DIGEST_KEY, LEDGER_ID_KEY, OPERATION_ID_KEY,
@@ -15,8 +15,8 @@ use crate::catalog::publication::{
 use crate::catalog::rest::{RestCatalog, RestError, TokenProvider};
 use crate::catalog::types::LoadTableResult;
 use crate::publication_worker::{
-    CapturedMember, CarriedPublication, ClaimState, PublicationBindingIdentity, PublicationCatalog,
-    PublicationChain, PublicationClaim, SendPreparation, MAX_PUBLICATION_MEMBERS,
+    CapturedMember, ClaimState, PublicationBindingIdentity, PublicationCatalog, PublicationChain,
+    PublicationClaim, SendPreparation, MAX_PUBLICATION_MEMBERS,
 };
 use crate::read_binding::{checked_endpoint, valid_component, valid_path, ScopedReadRoot};
 use crate::snapshot_write::{write_table_snapshot, NewDataFile, SnapshotParams};
@@ -386,7 +386,7 @@ enum CarrierOnMain {
     Clear,
     /// A carrier whose input digest is the claim's: it already holds exactly
     /// these members.
-    Carried(CarriedPublication),
+    Carried(Snapshot),
     /// A carrier the bound transport stamped holds rows this ledger cannot
     /// attribute.
     Refused { snapshot: i64 },
@@ -420,13 +420,7 @@ fn carrier_on_main(
             continue;
         }
         if summary.get(INPUT_DIGEST_KEY) == Some(&digest) {
-            return CarrierOnMain::Carried(CarriedPublication {
-                snapshot: id,
-                parent: snapshot.parent_snapshot_id,
-                carrier_operation: summary
-                    .get(OPERATION_ID_KEY)
-                    .and_then(|operation| operation.parse().ok()),
-            });
+            return CarrierOnMain::Carried(snapshot.clone());
         }
         return CarrierOnMain::Refused { snapshot: id };
     }
@@ -466,7 +460,19 @@ impl PublicationCatalog for ScopedPublisher {
         if let Some(chain) = &claim.chain {
             match carrier_on_main(&claim.identity, &base, chain) {
                 CarrierOnMain::Clear => {}
-                CarrierOnMain::Carried(carried) => return Ok(SendPreparation::Carried(carried)),
+                CarrierOnMain::Carried(carrier) => {
+                    return self
+                        .catalog
+                        .rebuild_staged_append(
+                            &self.namespace(),
+                            &self.target.table_name,
+                            &base,
+                            &carrier,
+                            claim.identity,
+                        )
+                        .map(SendPreparation::Carried)
+                        .map_err(storage_error);
+                }
                 CarrierOnMain::Refused { snapshot } => {
                     return Ok(SendPreparation::Refused { snapshot });
                 }

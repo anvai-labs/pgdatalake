@@ -1,20 +1,98 @@
 -- From 0.1 to 0.2 (2026-12-18): a bound carrier that a lost WAL tail
--- orphaned is adopted instead of being sent again.
+-- orphaned is confirmed instead of being sent again, and a carrier this
+-- ledger cannot attribute refuses the send.
 --
 -- 04b, "A lost tail on a bound table", stage 1. The dispatcher decides in
--- Rust, with the table metadata it has already loaded. These two functions
--- give it the ledger's knowledge of main and record its decision. Neither
--- contacts the catalog.
+-- Rust, with the table metadata it has already loaded, from what this
+-- ledger knows about main. A carrier that already holds the operation's
+-- members is recorded through lakehouse.authorize_publication_send, as any
+-- proposal is, and confirmed by the lookup role against the catalog; it is
+-- never sent. Nothing here contacts the catalog.
 
 \echo Use "ALTER EXTENSION lakehouse UPDATE TO '0.2'" to load this file. \quit
 
+-- The Iceberg sequence number of the snapshot a retained proposal adds, or
+-- NULL when the body does not name it. Main's sequence numbers increase with
+-- every commit, so they order the snapshots a lineage verified there by
+-- recency; snapshot ids are random and do not.
+CREATE FUNCTION lakehouse.proposal_sequence_number(body bytea, snapshot bigint)
+RETURNS bigint
+LANGUAGE plpgsql IMMUTABLE SET search_path = pg_catalog, pg_temp AS $$
+BEGIN
+    RETURN (SELECT (u.update #>> '{snapshot,sequence-number}')::bigint
+              FROM jsonb_array_elements(convert_from(body, 'UTF8')::jsonb -> 'updates') AS u(update)
+             WHERE u.update ->> 'action' = 'add-snapshot'
+               AND (u.update #>> '{snapshot,snapshot-id}')::bigint = snapshot
+             LIMIT 1);
+EXCEPTION WHEN OTHERS THEN
+    RETURN NULL;
+END $$;
+
+-- One row per verified publication: which lineage verified which snapshot
+-- of a remote table, and that snapshot's sequence number on main. Written
+-- when a claim becomes verified, and here for every claim verified before
+-- 0.2. A claim without a capture binding has the nil incarnation.
+CREATE TABLE lakehouse.publication_verified_recency (
+    operation_id    uuid PRIMARY KEY,
+    authority_id    uuid NOT NULL,
+    table_uuid      uuid NOT NULL,
+    incarnation_id  uuid NOT NULL,
+    snapshot_id     bigint NOT NULL CHECK (snapshot_id > 0),
+    sequence_number bigint
+) USING heap;
+
+CREATE INDEX publication_verified_recent ON lakehouse.publication_verified_recency
+    (authority_id, table_uuid, incarnation_id, sequence_number DESC NULLS LAST);
+
+CREATE FUNCTION lakehouse.record_publication_verified_recency() RETURNS trigger
+LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
+BEGIN
+    INSERT INTO lakehouse.publication_verified_recency AS r
+    SELECT NEW.operation_id, NEW.authority_id, NEW.table_uuid,
+           COALESCE(binding.incarnation_id, '00000000-0000-0000-0000-000000000000'::uuid),
+           NEW.verified_snapshot_id,
+           lakehouse.proposal_sequence_number(attempt.proposal_body, NEW.verified_snapshot_id)
+      FROM lakehouse.publication_attempts attempt
+      LEFT JOIN lakehouse.managed_capture_bindings binding
+        ON binding.binding_id = attempt.capture_binding_id
+     WHERE attempt.operation_id = NEW.operation_id
+       AND attempt.proposed_snapshot_id = NEW.verified_snapshot_id
+    ON CONFLICT (operation_id) DO UPDATE
+       SET snapshot_id = EXCLUDED.snapshot_id, sequence_number = EXCLUDED.sequence_number;
+    RETURN NULL;
+END $$;
+
+REVOKE ALL ON FUNCTION lakehouse.record_publication_verified_recency() FROM PUBLIC;
+REVOKE ALL ON FUNCTION lakehouse.proposal_sequence_number(bytea, bigint) FROM PUBLIC;
+
+CREATE TRIGGER publication_verified_recency
+    AFTER UPDATE OF verified_snapshot_id ON lakehouse.publication_claims
+    FOR EACH ROW
+    WHEN (NEW.verified_snapshot_id IS NOT NULL
+          AND NEW.verified_snapshot_id IS DISTINCT FROM OLD.verified_snapshot_id)
+    EXECUTE FUNCTION lakehouse.record_publication_verified_recency();
+
+INSERT INTO lakehouse.publication_verified_recency
+SELECT claim.operation_id, claim.authority_id, claim.table_uuid,
+       COALESCE(binding.incarnation_id, '00000000-0000-0000-0000-000000000000'::uuid),
+       claim.verified_snapshot_id,
+       lakehouse.proposal_sequence_number(attempt.proposal_body, claim.verified_snapshot_id)
+  FROM lakehouse.publication_claims claim
+  JOIN lakehouse.publication_attempts attempt
+    ON attempt.operation_id = claim.operation_id
+   AND attempt.proposed_snapshot_id = claim.verified_snapshot_id
+  LEFT JOIN lakehouse.managed_capture_bindings binding
+    ON binding.binding_id = attempt.capture_binding_id;
+
 -- What this ledger knows about main for one operation's remote table: the
--- enrollment anchor of the claim's lineage, and the most recent snapshots
--- whose attempts this ledger's own lineage verified there. Another
--- lineage's publications on the same table are not its knowledge. A
--- dispatcher walks main's ancestry from the head and stops at the first of
--- them. A claim without a capture binding has no anchor and knows every
--- publication of its remote table.
+-- enrollment anchor of the claim's lineage, and the 512 most recent
+-- snapshots, by sequence number on main, whose attempts this lineage
+-- verified there. Another lineage's publications on the same table are not
+-- its knowledge. A dispatcher walks main's ancestry from the head and stops
+-- at the first of them. A claim without a capture binding has no anchor and
+-- knows the publications of its remote table that had none. A verified
+-- snapshot whose proposal names no sequence number ranks last. A recency
+-- row counts only while its claim is still verified at that snapshot.
 CREATE FUNCTION lakehouse.load_managed_publication_chain(op uuid)
 RETURNS TABLE(anchor_snapshot bigint, verified_snapshots bigint[])
 LANGUAGE sql STABLE SET search_path = pg_catalog, pg_temp AS $$
@@ -30,83 +108,21 @@ LANGUAGE sql STABLE SET search_path = pg_catalog, pg_temp AS $$
                 ON read_anchor.binding_id = initial.binding_id
              WHERE initial.incarnation_id IS NOT DISTINCT FROM claim.incarnation_id
                AND initial.generation = 1),
-           COALESCE((SELECT array_agg(verified.proposed_snapshot_id
-                                      ORDER BY verified.proposed_snapshot_id DESC)
-                       FROM (SELECT attempt.proposed_snapshot_id
-                               FROM lakehouse.publication_attempts attempt
-                               JOIN lakehouse.publication_claims done USING (operation_id)
-                               LEFT JOIN lakehouse.managed_capture_bindings published
-                                 ON published.binding_id = attempt.capture_binding_id
-                              WHERE done.authority_id = claim.authority_id
-                                AND done.table_uuid = claim.table_uuid
-                                AND done.verified_snapshot_id = attempt.proposed_snapshot_id
-                                AND published.incarnation_id IS NOT DISTINCT FROM claim.incarnation_id
-                              ORDER BY attempt.proposed_snapshot_id DESC
-                              LIMIT 512) verified), '{}'::bigint[])
+           COALESCE((SELECT array_agg(recent.snapshot_id ORDER BY recent.rank)
+                       FROM (SELECT r.snapshot_id,
+                                    row_number() OVER (ORDER BY r.sequence_number DESC NULLS LAST) AS rank
+                               FROM lakehouse.publication_verified_recency r
+                               JOIN lakehouse.publication_claims done
+                                 ON done.operation_id = r.operation_id
+                                AND done.verified_snapshot_id = r.snapshot_id
+                              WHERE r.authority_id = claim.authority_id
+                                AND r.table_uuid = claim.table_uuid
+                                AND r.incarnation_id = COALESCE(claim.incarnation_id,
+                                        '00000000-0000-0000-0000-000000000000'::uuid)
+                              ORDER BY r.sequence_number DESC NULLS LAST
+                              LIMIT 512) recent), '{}'::bigint[])
       FROM claim
 $$;
-
--- Record that a carrier on main already holds exactly this operation's
--- members. One transaction: the attempt the tail took, the members published
--- at the carrier's snapshot, and the claim verified there. The managed read
--- then certifies that pin. The dispatcher judged the carrier against the
--- claim's own input digest before calling; the evidence body stands in for
--- the request the tail took, and nothing is sent. A repeated call with the
--- same snapshot returns the member count, so a lost reply changes nothing.
--- It runs as its owner: grant EXECUTE to the dispatcher's role alone.
-CREATE FUNCTION lakehouse.adopt_carried_publication(
-    op uuid, generation bigint, snapshot bigint, parent bigint, carrier_operation uuid)
-RETURNS integer LANGUAGE plpgsql VOLATILE SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
-DECLARE
-    claim lakehouse.publication_claims%ROWTYPE;
-    members integer;
-    completed integer;
-    evidence jsonb;
-BEGIN
-    SET LOCAL synchronous_commit TO local;
-    SELECT * INTO claim FROM lakehouse.publication_claims WHERE operation_id = op FOR UPDATE;
-    IF NOT FOUND OR generation IS DISTINCT FROM claim.owner_generation OR generation = 0 THEN
-        RAISE EXCEPTION 'stale publication owner generation' USING ERRCODE = '40001';
-    END IF;
-    IF snapshot IS NULL OR snapshot <= 0 OR parent IS NULL OR parent <= 0
-       OR parent = snapshot OR carrier_operation IS NULL THEN
-        RAISE EXCEPTION 'a carried publication needs its snapshot, parent and carrier operation'
-            USING ERRCODE = '22023';
-    END IF;
-    SELECT count(*) INTO members FROM lakehouse.publication_members WHERE operation_id = op;
-    IF claim.verified_snapshot_id = snapshot THEN
-        RETURN members;
-    END IF;
-    IF claim.verified_snapshot_id IS NOT NULL OR
-       EXISTS (SELECT FROM lakehouse.publication_attempts WHERE operation_id = op) THEN
-        RAISE EXCEPTION 'publication already has a send intent' USING ERRCODE = '55000';
-    END IF;
-    evidence := jsonb_build_object(
-        'adopted', true, 'carrier-operation', carrier_operation,
-        'input-sha256', encode(claim.input_digest, 'hex'), 'snapshot', snapshot, 'parent', parent);
-    INSERT INTO lakehouse.publication_attempts
-        (operation_id, owner_generation, expected_parent, proposed_snapshot_id, proposal_digest,
-         proposal_body, capture_binding_id)
-    VALUES (op, generation, parent, snapshot,
-            sha256(convert_to(evidence::text, 'UTF8')), convert_to(evidence::text, 'UTF8'),
-            claim.capture_binding_id);
-    UPDATE lakehouse.lakehouse_delta_segments AS segment
-       SET published = true, published_snapshot_id = snapshot
-      FROM lakehouse.publication_members AS member
-     WHERE member.operation_id = op AND member.seg_id = segment.seg_id
-       AND segment.authority_id = claim.authority_id AND segment.table_uuid = claim.table_uuid
-       AND segment.relid = claim.relid AND NOT segment.published;
-    GET DIAGNOSTICS completed = ROW_COUNT;
-    IF members = 0 OR completed <> members THEN
-        RAISE EXCEPTION 'carried publication members do not match pending ledger rows'
-            USING ERRCODE = '55000';
-    END IF;
-    UPDATE lakehouse.publication_claims SET verified_snapshot_id = snapshot WHERE operation_id = op;
-    RETURN members;
-END $$;
-
-REVOKE ALL ON FUNCTION lakehouse.adopt_carried_publication(uuid, bigint, bigint, bigint, uuid)
-    FROM PUBLIC;
 
 -- The native dispatcher's job carries the chain: the scope function as 0.1
 -- defines it, with what the ledger knows about main added to the job. Both

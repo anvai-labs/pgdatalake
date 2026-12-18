@@ -10,17 +10,18 @@ use tiny_http::{Header, Method, Response, Server};
 use super::*;
 use crate::catalog::publication::{sha256, PublicationIdentity};
 use crate::publication_worker::{
-    prepare_publication_send, CarriedPublication, CarrierAhead, ClaimState, PreparedManagedSend,
-    PublicationChain, PublicationDispatchHint, PublicationDispatchMode, RetainedAttempt,
-    UnsentPreparation,
+    prepare_publication_send, CarrierAhead, ClaimState, NativeSendAuthorization,
+    PreparedManagedSend, PublicationChain, PublicationDispatchHint, PublicationDispatchMode,
+    RetainedAttempt,
 };
 
 /// The proposal of a preparation that must not have found a carrier.
-fn proposal(prepared: UnsentPreparation) -> PreparedManagedSend {
-    match prepared {
-        UnsentPreparation::Proposal(prepared) => *prepared,
-        UnsentPreparation::Carried(_) => panic!("the fixture's carrier is not this claim's"),
-    }
+fn proposal(prepared: PreparedManagedSend) -> PreparedManagedSend {
+    assert!(
+        !prepared.carried(),
+        "the fixture's carrier is not this claim's"
+    );
+    prepared
 }
 
 /// The request of a preparation that must not have found a carrier.
@@ -947,27 +948,52 @@ fn one_pinned_post_and_read_only_exact_recovery() {
     );
 }
 
-/// Stamp the fixture's head, snapshot 100, as a bound carrier.
+/// Stamp the fixture's head, snapshot 100, as a bound carrier of operation
+/// 77, with the true digest of its manifest list.
 fn stamp_head(remote: &FakeProviders, digest: &str) {
-    remote.state.lock().unwrap().catalog["metadata"]["snapshots"][0]["summary"] = json!({
+    let mut state = remote.state.lock().unwrap();
+    let manifest_list = hex_digest(sha256(&state.objects[PARENT_PATH]));
+    state.catalog["metadata"]["snapshots"][0]["summary"] = json!({
         "operation": "append",
         "pgdatalake.operation-id": Uuid::from_u128(77).to_string(),
         "pgdatalake.input-sha256": digest,
-        "pgdatalake.manifest-list-sha256": "00".repeat(32),
+        "pgdatalake.manifest-list-sha256": manifest_list,
     });
 }
 
+/// As `stamp_head`, with the carrier's manifest list a copy of the parent's
+/// under its own name, which the fake serves to the lookup role.
+fn stamp_head_for_lookup(remote: &FakeProviders, digest: &str) {
+    let mut state = remote.state.lock().unwrap();
+    let list = state.objects[PARENT_PATH].clone();
+    let manifest_list = hex_digest(sha256(&list));
+    state.objects.insert(CARRIER_PATH.into(), list);
+    let head = &mut state.catalog["metadata"]["snapshots"][0];
+    head["manifest-list"] = json!(format!("{ROOT}/metadata/carrier.avro"));
+    head["summary"] = json!({
+        "operation": "append",
+        "pgdatalake.operation-id": Uuid::from_u128(77).to_string(),
+        "pgdatalake.input-sha256": digest,
+        "pgdatalake.manifest-list-sha256": manifest_list,
+    });
+}
+
+const CARRIER_PATH: &str = "/fixture/warehouse/events/metadata/carrier.avro";
+
 /// 04b, "A lost tail on a bound table": a carrier on main whose input digest
-/// is the claim's already holds these members. Preparation reports it after
-/// the one load, and writes no object and makes no POST.
+/// is the claim's already holds these members, here under another operation
+/// (the tail took the claim). Preparation rebuilds the proposal from it after
+/// the one load, writes no object, and makes no POST. The proposal cannot be
+/// submitted. The lookup role then confirms it against the catalog and the
+/// carrier's manifest list, as it confirms an attempt whose reply was lost.
 #[test]
-fn a_carrier_holding_the_members_is_reported_without_object_io() {
+fn a_carrier_holding_the_members_is_recorded_and_confirmed_by_lookup() {
     let remote = FakeProviders::start();
     let (hint, mut claim) = acquired_send();
-    stamp_head(&remote, &hex_digest(claim.identity.input_digest));
+    stamp_head_for_lookup(&remote, &hex_digest(claim.identity.input_digest));
     claim.chain = Some(PublicationChain::default());
     let publisher = publisher(target(&remote.endpoint())).unwrap();
-    let found = prepare_publication_send(
+    let carried = prepare_publication_send(
         &publisher,
         hint,
         &claim,
@@ -975,21 +1001,61 @@ fn a_carrier_holding_the_members_is_reported_without_object_io() {
         &AtomicBool::new(false),
     )
     .unwrap();
-    let UnsentPreparation::Carried(carried) = found else {
-        panic!("the head already holds these members: {found:?}");
-    };
+    assert!(carried.carried());
+    let request = carried.request();
     assert_eq!(
-        carried,
-        CarriedPublication {
-            snapshot: 100,
-            parent: None,
-            carrier_operation: Some(Uuid::from_u128(77)),
-        }
+        (request.expected_parent(), request.snapshot_id()),
+        (None, 100)
     );
+    let intent = AuthorizedPublication {
+        identity: carried.identity(),
+        expected_parent: request.expected_parent(),
+        snapshot_id: request.snapshot_id(),
+        request_digest: request.request_digest(),
+        request_body: request.request_body(),
+    };
+    assert!(intent.matches_retained_request());
+    {
+        let state = remote.state.lock().unwrap();
+        assert_eq!(state.reads, [ROUTE]);
+        assert_eq!(state.object_reads, [] as [String; 0]);
+        assert_eq!(state.object_writes, [] as [String; 0]);
+    }
+
+    // The lookup role, with its own credentials, confirms the carrier.
+    let verifier = publisher_for(target(&remote.endpoint()), PublicationPurpose::Lookup).unwrap();
+    let body = request.request_body().to_vec();
+    let digest = request.request_digest();
+    let mut reserved = claim;
+    reserved.state = ClaimState::Reserved(RetainedAttempt {
+        expected_parent: None,
+        snapshot_id: 100,
+        request_digest: digest,
+        request_body: Some(body.clone()),
+    });
+    let confirmed = verifier
+        .lookup(
+            &reserved,
+            AuthorizedPublication {
+                request_body: &body,
+                ..intent
+            },
+        )
+        .unwrap();
+    assert_eq!(confirmed, PublicationLookup::Accepted { snapshot_id: 100 });
+
+    // It is never submitted.
+    let authorization = NativeSendAuthorization {
+        operation_id: intent.identity.operation_id,
+        owner_generation: carried.owner_generation(),
+        input_digest: intent.identity.input_digest,
+        parent: None,
+        snapshot: 100,
+        proposal_digest: digest,
+    };
+    assert!(carried.into_authorized_request(&authorization).is_none());
     let state = remote.state.lock().unwrap();
-    assert_eq!(state.reads, [ROUTE]);
-    assert_eq!(state.object_reads, [] as [String; 0]);
-    assert_eq!(state.object_writes, [] as [String; 0]);
+    assert_eq!(state.object_reads, [CARRIER_PATH]);
     assert_eq!(state.posts, [] as [Value; 0]);
 }
 
@@ -1100,6 +1166,16 @@ fn bound_carrier(operation: u128, digest: [u8; 32]) -> Value {
            "pgdatalake.input-sha256": hex_digest(digest), "pgdatalake.manifest-list-sha256": "00"})
 }
 
+/// The carrier a walk found, as its snapshot id and parent.
+fn carried_at(outcome: CarrierOnMain) -> Option<(i64, Option<i64>)> {
+    match outcome {
+        CarrierOnMain::Carried(snapshot) => {
+            Some((snapshot.snapshot_id, snapshot.parent_snapshot_id))
+        }
+        _ => None,
+    }
+}
+
 /// 04b, "A lost tail on a bound table": the dispatcher's walk starts at the
 /// head and stops at the first snapshot verified in this lineage or at the
 /// anchor, whichever it meets first. Only a carrier the bound transport
@@ -1158,26 +1234,22 @@ fn the_walk_starts_at_the_head_and_stops_at_what_the_ledger_knows() {
     // The lost carrier is the head: adopted, also under a new anchor below it.
     for chain in [chain(None, &[]), chain(Some(43), &[42])] {
         assert_eq!(
-            carrier_on_main(&identity, &chained(&[Some(mine()), None, None]), &chain),
-            CarrierOnMain::Carried(CarriedPublication {
-                snapshot: 44,
-                parent: Some(43),
-                carrier_operation: Some(Uuid::from_u128(6)),
-            })
+            carried_at(carrier_on_main(
+                &identity,
+                &chained(&[Some(mine()), None, None]),
+                &chain
+            )),
+            Some((44, Some(43)))
         );
     }
     // The tail took the claim as well: the carrier names another operation.
     assert_eq!(
-        carrier_on_main(
+        carried_at(carrier_on_main(
             &identity,
             &chained(&[Some(bound_carrier(99, [3; 32])), None, None]),
             &chain(None, &[])
-        ),
-        CarrierOnMain::Carried(CarriedPublication {
-            snapshot: 44,
-            parent: Some(43),
-            carrier_operation: Some(Uuid::from_u128(99)),
-        })
+        )),
+        Some((44, Some(43)))
     );
     // Naming the operation is not evidence: the digest must match.
     assert_eq!(
@@ -1221,12 +1293,8 @@ fn the_walk_starts_at_the_head_and_stops_at_what_the_ledger_knows() {
         }))
         .unwrap();
         assert_eq!(
-            carrier_on_main(&identity, &unstamped, &chain(None, &[])),
-            CarrierOnMain::Carried(CarriedPublication {
-                snapshot: 43,
-                parent: Some(42),
-                carrier_operation: Some(Uuid::from_u128(6)),
-            })
+            carried_at(carrier_on_main(&identity, &unstamped, &chain(None, &[]))),
+            Some((43, Some(42)))
         );
         assert_eq!(
             carrier_on_main(&identity, &unstamped, &chain(None, &[43])),

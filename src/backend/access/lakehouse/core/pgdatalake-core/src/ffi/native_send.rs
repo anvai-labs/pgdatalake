@@ -15,7 +15,7 @@ use crate::publication_transport::{
 use crate::publication_worker::{
     prepare_publication_send, CapturedMember, CarrierAhead, ClaimState, NativeSendAuthorization,
     PreparedManagedSend, PublicationChain, PublicationClaim, PublicationDispatchHint,
-    UnsentPreparation, WorkerFailure, MAX_PUBLICATION_MEMBERS,
+    WorkerFailure, MAX_PUBLICATION_MEMBERS,
 };
 
 pub const PG_DATALAKE_NATIVE_SEND_MAX_BYTES: usize = 8 * 1024 * 1024;
@@ -53,10 +53,10 @@ pub struct PgDatalakeNativeSendInputs {
 
 /// The exact immutable request bytes. Copy before dropping the owner.
 ///
-/// With `carried` the owner is NULL and `snapshot`, `parent` and
-/// `carrier_operation` name a carrier on `main` that already holds the
-/// operation's members (04b, "A lost tail on a bound table"): the caller
-/// records the adoption.
+/// With `carried` the proposal was rebuilt from a carrier on `main` that
+/// already holds the operation's members (04b, "A lost tail on a bound
+/// table"): the caller records it as it records any proposal, and the owner
+/// refuses to submit it. A lookup confirms it.
 /// With `refused` the owner is NULL and `snapshot` names a carrier this
 /// ledger cannot attribute: nothing is sent.
 #[repr(C)]
@@ -69,8 +69,6 @@ pub struct PgDatalakeNativeSendProposal {
     pub body_len: usize,
     pub carried: bool,
     pub refused: bool,
-    /// With `carried`, the operation the carrier names.
-    pub carrier_operation: [u8; 16],
 }
 
 /// Opaque Rust-allocated owner. Keep in the preparing process.
@@ -108,7 +106,7 @@ unsafe fn bounded_json<T: serde::de::DeserializeOwned>(
 
 unsafe fn prepare_native_send(
     input: &PgDatalakeNativeSendInputs,
-) -> Option<Result<UnsentPreparation, WorkerFailure>> {
+) -> Option<Result<PreparedManagedSend, WorkerFailure>> {
     let request: NativeSendRequest =
         bounded_json(input.request, input.request_len, MAX_DESCRIPTOR_BYTES)?;
     let columns: Vec<NativeSendColumn> =
@@ -187,8 +185,8 @@ unsafe fn prepare_native_send(
 
 /// Prepare outside a PostgreSQL transaction, write an exact borrowed view,
 /// and return its unique owner. Failure returns NULL with an empty view,
-/// except for a refusal, which names its carrier. A carrier on `main` that
-/// already holds the members returns NULL with `carried` set.
+/// except for a refusal, which names its carrier. A proposal rebuilt from a
+/// carrier on `main` that already holds the members sets `carried`.
 /// An unconfirmed owner can be dropped without I/O. Preparation may finish
 /// immutable PUTs while the caller's cancellation is pending.
 ///
@@ -209,22 +207,7 @@ pub unsafe extern "C" fn pg_datalake_prepare_managed_send(
 
     std::panic::catch_unwind(|| {
         let prepared = match prepare_native_send(input.as_ref()?)? {
-            Ok(UnsentPreparation::Proposal(prepared)) => *prepared,
-            // 04b, "A lost tail on a bound table": the catalog already holds
-            // these members. There is no proposal to own.
-            Ok(UnsentPreparation::Carried(carried)) => {
-                view.write(PgDatalakeNativeSendProposal {
-                    parent_is_null: carried.parent.is_none(),
-                    parent: carried.parent.unwrap_or_default(),
-                    snapshot: carried.snapshot,
-                    carried: true,
-                    carrier_operation: carried
-                        .carrier_operation
-                        .map_or([0; 16], uuid::Uuid::into_bytes),
-                    ..empty_proposal()
-                });
-                return None;
-            }
+            Ok(prepared) => prepared,
             // A carrier this ledger cannot attribute names itself. Any other
             // failure leaves the view empty.
             Err(failure) => {
@@ -247,9 +230,8 @@ pub unsafe extern "C" fn pg_datalake_prepare_managed_send(
             digest: proposal.request_digest(),
             body: proposal.request_body().as_ptr(),
             body_len: proposal.request_body().len(),
-            carried: false,
+            carried: prepared.0.carried(),
             refused: false,
-            carrier_operation: [0; 16],
         });
         Some(Box::into_raw(prepared))
     })
@@ -268,7 +250,6 @@ fn empty_proposal() -> PgDatalakeNativeSendProposal {
         body_len: 0,
         carried: false,
         refused: false,
-        carrier_operation: [0; 16],
     }
 }
 

@@ -59,8 +59,8 @@ typedef enum ManagedSendOutcome
 	MANAGED_SEND_PREPARED_DISCARDED,
 	MANAGED_SEND_CARRIED,		/* prepare only: main already holds the
 								 * members */
-	MANAGED_SEND_ADOPTED,		/* dispatch: the adoption is recorded, nothing
-								 * sent */
+	MANAGED_SEND_RECORDED,		/* dispatch: the carrier's proposal is
+								 * recorded for lookup, nothing sent */
 	MANAGED_SEND_ACKNOWLEDGED,
 	MANAGED_SEND_REFUSED,
 	MANAGED_SEND_UNKNOWN,
@@ -85,7 +85,6 @@ typedef struct ManagedSendHold
 	pg_atomic_uint32 outcome;
 	int			sqlstate;
 	TransactionId intent_xid;
-	int64		adopted_members;
 	char		error[512];		/* the worker's refusal, for the launcher */
 } ManagedSendHold;
 
@@ -135,32 +134,6 @@ receive_intent_start(DestReceiver *self, int operation, TupleDesc typeinfo)
 static void
 receive_intent_nop(DestReceiver *self)
 {
-}
-
-typedef struct ManagedSendCount
-{
-	DestReceiver receiver;
-	int64		members;
-} ManagedSendCount;
-
-static bool
-receive_member_count(TupleTableSlot *slot, DestReceiver *self)
-{
-	ManagedSendCount *result = (ManagedSendCount *) self;
-	bool		isnull;
-	Datum		value = slot_getattr(slot, 1, &isnull);
-
-	if (result->members > 0 || isnull || DatumGetInt32(value) <= 0)
-		elog(ERROR, "managed publication adoption returned an invalid member count");
-	result->members = DatumGetInt32(value);
-	return true;
-}
-
-static void
-receive_count_start(DestReceiver *self, int operation, TupleDesc typeinfo)
-{
-	if (typeinfo->natts != 1 || TupleDescAttr(typeinfo, 0)->atttypid != INT4OID)
-		elog(ERROR, "managed publication adoption returned an invalid result type");
 }
 
 static Datum
@@ -243,77 +216,6 @@ commit_send_intent(ManagedSendHold *hold)
 		elog(ERROR, "managed publication authorization did not commit its intent");
 	CommitTransactionCommand();
 	return result.xid;
-}
-
-/*
- * 04b, "A lost tail on a bound table": main already holds exactly this
- * operation's members, so record the evidence the tail took and send
- * nothing. The statement runs in the transaction the scope load left open. The
- * function sets synchronous_commit to local itself, so the record is flushed
- * when the command commits. Returns the member count.
- */
-static int64
-commit_adoption(ManagedSendHold *hold, const PgDatalakeNativeSendProposal *carried)
-{
-	static const char *query =
-		"SELECT lakehouse.adopt_carried_publication($1,$2,$3,$4,$5)";
-	static const Oid types[] = {UUIDOID, INT8OID, INT8OID, INT8OID, UUIDOID};
-	Portal		portal;
-	MemoryContext old_context;
-	List	   *raw;
-	List	   *queries;
-	List	   *plan;
-	ParamListInfo params;
-	pg_uuid_t	carrier;
-	Datum		values[lengthof(types)];
-	QueryCompletion completion;
-	ManagedSendCount result = {
-		.receiver = {
-			.receiveSlot = receive_member_count,
-			.rStartup = receive_count_start,
-			.rShutdown = receive_intent_nop,
-			.rDestroy = receive_intent_nop,
-			.mydest = DestNone,
-		},
-		.members = 0,
-	};
-
-	memcpy(&carrier, carried->carrier_operation, UUID_LEN);
-	portal = CreateNewPortal();
-	portal->visible = false;
-	old_context = MemoryContextSwitchTo(portal->portalContext);
-
-	raw = pg_parse_query(query);
-	PushActiveSnapshot(GetTransactionSnapshot());
-	queries = pg_analyze_and_rewrite_fixedparams(linitial_node(RawStmt, raw),
-												 query, types, lengthof(types), NULL);
-	plan = pg_plan_queries(queries, query, 0, NULL);
-	PopActiveSnapshot();
-
-	values[0] = UUIDPGetDatum(&hold->operation);
-	values[1] = Int64GetDatum(hold->generation);
-	values[2] = Int64GetDatum(carried->snapshot);
-	values[3] = Int64GetDatum(carried->parent);
-	values[4] = UUIDPGetDatum(&carrier);
-	params = makeParamList(lengthof(types));
-	for (int i = 0; i < lengthof(types); i++)
-	{
-		params->params[i].value = values[i];
-		params->params[i].isnull = false;
-		params->params[i].ptype = types[i];
-	}
-	MemoryContextSwitchTo(old_context);
-
-	PortalDefineQuery(portal, NULL, query, CMDTAG_SELECT, plan, NULL);
-	PortalStart(portal, params, 0, InvalidSnapshot);
-	InitializeQueryCompletion(&completion);
-	if (!PortalRun(portal, FETCH_ALL, true, &result.receiver, &result.receiver, &completion) ||
-		result.members <= 0)
-		elog(ERROR, "managed publication adoption did not record the members");
-	PortalDrop(portal, false);
-
-	CommitTransactionCommand();
-	return result.members;
 }
 
 /* Copy the tuple out of SPI and convert its strings to the Rust wire format. */
@@ -480,9 +382,6 @@ prepare_send_work(ManagedSendHold *hold, ManagedSendWork *work,
 					 errmsg("managed publication is not sent: snapshot %s on main holds rows this ledger cannot attribute",
 							psprintf(INT64_FORMAT, proposal->snapshot)),
 					 errdetail("A lost WAL tail may have left a carrier this ledger cannot name. The publication stays unsent until the operator recovers the table.")));
-		/* 04b, "A lost tail on a bound table": there is no proposal to own. */
-		if (proposal->carried)
-			return;
 		ereport(ERROR,
 				(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
 				 errmsg("managed publication preparation did not produce a bounded proposal")));
@@ -558,6 +457,19 @@ dispatch_prepared(ManagedSendHold *hold, ManagedSendWork *work,
 
 	hold->intent_xid = commit_send_intent(intent);
 	CHECK_FOR_INTERRUPTS();
+
+	/*
+	 * 04b, "A lost tail on a bound table": main already holds these members
+	 * at the carrier this proposal was rebuilt from. It is recorded like any
+	 * proposal and never sent; the lookup role confirms it against the
+	 * catalog.
+	 */
+	if (proposal->carried)
+	{
+		pg_datalake_drop_managed_send(&work->owner);
+		return MANAGED_SEND_RECORDED;
+	}
+
 	authorization = (PgDatalakeNativeSendAuthorization)
 	{
 		.owner_generation = intent->generation,
@@ -579,30 +491,6 @@ dispatch_prepared(ManagedSendHold *hold, ManagedSendWork *work,
 	if (status == ManagedSendRefused)
 		return MANAGED_SEND_REFUSED;
 	return MANAGED_SEND_UNKNOWN;
-}
-
-/*
- * 04b, "A lost tail on a bound table": main already holds exactly these
- * members. Recheck the scope under its locks, record the evidence the tail
- * took, and send nothing.
- */
-static ManagedSendOutcome
-adopt_prepared(ManagedSendHold *hold, ManagedSendWork *work,
-			   const PgDatalakeNativeSendProposal *carried, MemoryContext context)
-{
-	ManagedSendWork current = {0};
-
-	load_prepare_work(hold, &current, context, false);
-	if (!same_send_work(work, &current))
-		ereport(ERROR,
-				(errcode(ERRCODE_T_R_SERIALIZATION_FAILURE),
-				 errmsg("managed publication send scope or credentials changed during preparation")));
-
-	/* The statement committed and released its locks. */
-	hold->adopted_members = commit_adoption(hold, carried);
-	Assert(!IsTransactionState());
-	CHECK_FOR_INTERRUPTS();
-	return MANAGED_SEND_ADOPTED;
 }
 
 void
@@ -653,27 +541,18 @@ lakehouse_managed_send_hold_main(Datum main_arg)
 			hold->parent = proposal.parent;
 			hold->snapshot = proposal.snapshot;
 			hold->body_len = proposal.body_len;
-			if (proposal.carried && hold->mode == SEND_DISPATCH)
-			{
-				CHECK_FOR_INTERRUPTS();
-				outcome = adopt_prepared(hold, work, &proposal, context);
-			}
-			else if (proposal.carried)
-			{
-				/* The diagnostic records nothing: it reports the carrier. */
-				CHECK_FOR_INTERRUPTS();
-				outcome = MANAGED_SEND_CARRIED;
-			}
-			else if (hold->mode == SEND_DISPATCH)
+			if (hold->mode == SEND_DISPATCH)
 			{
 				CHECK_FOR_INTERRUPTS();
 				outcome = dispatch_prepared(hold, work, &proposal, context);
 			}
 			else
 			{
+				/* The diagnostic records nothing; a carrier is reported. */
 				pg_datalake_drop_managed_send(&work->owner);
 				CHECK_FOR_INTERRUPTS();
-				outcome = MANAGED_SEND_PREPARED_DISCARDED;
+				outcome = proposal.carried ? MANAGED_SEND_CARRIED :
+					MANAGED_SEND_PREPARED_DISCARDED;
 			}
 		}
 		pg_write_barrier();
@@ -851,18 +730,9 @@ launch_managed_send_worker(FunctionCallInfo fcinfo, ManagedSendMode mode)
 	{
 		const char *status_name;
 
-		if (outcome == MANAGED_SEND_ADOPTED)
-		{
-			/* Read the receipt before the segment goes away. */
-			char	   *adopted =
-				psprintf("{\"status\":\"adopted\",\"snapshot_id\":\"" INT64_FORMAT "\",\"members\":\"" INT64_FORMAT "\"}",
-						 hold->snapshot, hold->adopted_members);
-
-			dsm_detach(segment);
-			pfree(handle);
-			return DirectFunctionCall1(jsonb_in, CStringGetDatum(adopted));
-		}
-		if (outcome == MANAGED_SEND_ACKNOWLEDGED)
+		if (outcome == MANAGED_SEND_RECORDED)
+			status_name = "carried";
+		else if (outcome == MANAGED_SEND_ACKNOWLEDGED)
 			status_name = "acknowledged";
 		else if (outcome == MANAGED_SEND_REFUSED)
 			status_name = "dispatch_refused";

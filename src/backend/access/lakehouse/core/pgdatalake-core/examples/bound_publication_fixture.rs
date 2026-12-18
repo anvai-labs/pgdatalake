@@ -31,10 +31,10 @@ use pgdatalake_core::{
     },
     publication_worker::{
         dispatch_publication_lookup, dispatch_publication_send, drive_publication,
-        reconcile_publication, CapturedMember, CarriedPublication, ClaimState, LedgerResult,
-        PendingReason, PublicationBindingIdentity, PublicationCatalog, PublicationChain,
-        PublicationClaim, PublicationDispatchHint, PublicationDispatchMode, PublicationLedger,
-        RetainedAttempt, SendPreparation, WorkerOutcome,
+        reconcile_publication, CapturedMember, ClaimState, LedgerResult, PendingReason,
+        PublicationBindingIdentity, PublicationCatalog, PublicationChain, PublicationClaim,
+        PublicationDispatchHint, PublicationDispatchMode, PublicationLedger, RetainedAttempt,
+        SendPreparation, WorkerOutcome,
     },
     session::{CatalogClient, S3ClientOptions},
     snapshot_write::NewDataFile,
@@ -319,33 +319,6 @@ impl PublicationLedger for Fixture {
                 None
             },
         })
-    }
-
-    fn adopt(&self, claim: &PublicationClaim, carried: &CarriedPublication) -> LedgerResult<usize> {
-        let authority = claim
-            .binding
-            .as_ref()
-            .ok_or("adoption requires an admitted binding")?
-            .authority_id;
-        let carrier = carried
-            .carrier_operation
-            .ok_or("a carried publication names its carrier")?;
-        let parent = carried.parent.ok_or("a bound carrier has a parent")?;
-        Ok(self
-            .sql(&format!(
-                "SET synchronous_commit = local;
-             SELECT lakehouse.adopt_carried_publication(
-                '{}', {}, '{}', '{}', {}, {}, decode('{}', 'hex'), '{}');",
-                claim.identity.operation_id,
-                claim.generation,
-                authority,
-                claim.identity.table_uuid,
-                carried.snapshot,
-                parent,
-                hex(&claim.identity.input_digest),
-                carrier,
-            ))?
-            .parse()?)
     }
 
     fn acquire(&self, claim: &PublicationClaim) -> LedgerResult<i64> {
