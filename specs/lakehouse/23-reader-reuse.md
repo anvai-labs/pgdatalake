@@ -562,6 +562,17 @@ plan: its first `EXECUTE` makes one load, by planning, and its second
 `EXECUTE` makes one load, by its executor, which sees a row committed
 between the two.
 
+**Measured** (2026-12-18, [receipt](modules/fixtures/catalog-request-budget-2026-12-18.json),
+`scripts/perf/catalog_request_budget.py`). The same 7 TPC-DS queries as
+the 2026-12-17 receipt, the same cluster and method, tip `090723ddedb`
+against this change, the change's arm first. Planning is unchanged, at 2
+configuration and 44 load-table requests. The 21 executions, their own
+planning included, made 264 load-table requests before and 132 after, with
+no configuration request either way. A statement over T tables went from
+2T load-table requests to T, and every result matched. Other sessions' work
+loaded the machine during both arms, so no time is claimed. No cost is
+claimed either (RULES §10.1).
+
 ### Scoped PostgreSQL reads · proposed 2026-12-13
 
 Keep R1 for the handle cache. A fresh scoped handle cannot read another
