@@ -60,7 +60,9 @@ SELECT format_type(atttypid, atttypmod) AS refused_snapshot_type
 SELECT pg_get_functiondef('lakehouse.discover_managed_publication_claims(uuid, integer)'::regprocedure)
          LIKE '%WHEN c.refused_snapshot_id IS NOT NULL THEN ''hold''%' AS discovery_holds_refusals,
        pg_get_functiondef('lakehouse.load_native_send_scope(uuid, bigint)'::regprocedure)
-         LIKE '%''ledger_id'', lakehouse.ledger_identity()::text%' AS scope_names_the_ledger;
+         LIKE '%''ledger_id'', lakehouse.ledger_identity()::text%' AS scope_names_the_ledger,
+       pg_get_functiondef('lakehouse.record_publication_refusal(uuid, bigint, bigint)'::regprocedure)
+         LIKE '%SET LOCAL synchronous_commit TO local%' AS refusal_record_flushes_locally;
 SELECT lakehouse.claim_managed_publication('00000000-0000-0000-0000-000000000001',
                                           array(SELECT generate_series(1, 257)::bigint));
 

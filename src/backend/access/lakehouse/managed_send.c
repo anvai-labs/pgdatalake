@@ -405,7 +405,8 @@ record_carrier_refusal(ManagedSendHold *hold, int64 snapshot)
 	if (SPI_execute("SELECT to_regprocedure('lakehouse.record_publication_refusal(uuid,bigint,bigint)') IS NOT NULL",
 					true, 1) != SPI_OK_SELECT || SPI_processed != 1)
 		elog(ERROR, "managed publication could not look up its refusal record");
-	if (DatumGetBool(SPI_getbinval(SPI_tuptable->vals[0], SPI_tuptable->tupdesc, 1, &isnull)) &&
+	if (!isnull &&
+		DatumGetBool(SPI_getbinval(SPI_tuptable->vals[0], SPI_tuptable->tupdesc, 1, &isnull)) &&
 		(SPI_execute_with_args("SELECT lakehouse.record_publication_refusal($1, $2, $3)",
 							   lengthof(types), types, values, NULL, false, 1) != SPI_OK_SELECT ||
 		 SPI_processed != 1))

@@ -159,6 +159,9 @@ LANGUAGE plpgsql VOLATILE STRICT SECURITY DEFINER SET search_path = pg_catalog, 
 DECLARE
     claim lakehouse.publication_claims%ROWTYPE;
 BEGIN
+    -- The hold is durable, whatever the dispatcher's role sets, before the
+    -- dispatcher reports the refusal.
+    SET LOCAL synchronous_commit TO local;
     SELECT c.* INTO claim FROM lakehouse.publication_claims c
     WHERE c.operation_id = op AND c.capture_binding_id IS NOT NULL
     FOR UPDATE;

@@ -541,7 +541,9 @@ carries it.
   metadata would have published its rows again. From `0.3` the dispatcher
   records the carrier in `publication_claims.refused_snapshot_id`, in its
   own transaction before it raises the refusal, through
-  `lakehouse.record_publication_refusal`. It acts only for the role a
+  `lakehouse.record_publication_refusal`; like every durable record of the
+  ledger, it is flushed locally first, whatever the dispatcher's role sets
+  for `synchronous_commit`. It acts only for the role a
   native send grant names for the claim's binding, at the owning
   generation, before any attempt, and returns false for anyone else. Any
   role may call it, so no deployment needs a new grant for a refusal to
