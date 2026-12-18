@@ -380,6 +380,41 @@ load_prepare_work(ManagedSendHold *request, ManagedSendWork *work,
 	PopActiveSnapshot();
 }
 
+/*
+ * Record a carrier refusal in its own transaction before it is raised, so the
+ * operation stays held (04b, "A lost tail on a bound table", stage 2):
+ * discovery reports it as 'hold' and the send scope refuses it until the
+ * operator releases it. Below extension 0.3 the function does not exist and
+ * the refusal is raised unrecorded, as before.
+ */
+static void
+record_carrier_refusal(ManagedSendHold *hold, int64 snapshot)
+{
+	Oid			types[] = {UUIDOID, INT8OID, INT8OID};
+	Datum		values[] = {UUIDPGetDatum(&hold->operation), Int64GetDatum(hold->generation),
+	Int64GetDatum(snapshot)};
+	bool		isnull;
+
+	SetCurrentStatementStartTimestamp();
+	StartTransactionCommand();
+	set_config_option("search_path", "pg_catalog, pg_temp",
+					  PGC_USERSET, PGC_S_SESSION, GUC_ACTION_LOCAL, true, 0, false);
+	PushActiveSnapshot(GetTransactionSnapshot());
+	if (SPI_connect() != SPI_OK_CONNECT)
+		elog(ERROR, "managed publication could not connect to SPI to record a refusal");
+	if (SPI_execute("SELECT to_regprocedure('lakehouse.record_publication_refusal(uuid,bigint,bigint)') IS NOT NULL",
+					true, 1) != SPI_OK_SELECT || SPI_processed != 1)
+		elog(ERROR, "managed publication could not look up its refusal record");
+	if (DatumGetBool(SPI_getbinval(SPI_tuptable->vals[0], SPI_tuptable->tupdesc, 1, &isnull)) &&
+		(SPI_execute_with_args("SELECT lakehouse.record_publication_refusal($1, $2, $3)",
+							   lengthof(types), types, values, NULL, false, 1) != SPI_OK_SELECT ||
+		 SPI_processed != 1))
+		elog(ERROR, "managed publication could not record its carrier refusal");
+	SPI_finish();
+	PopActiveSnapshot();
+	CommitTransactionCommand();
+}
+
 static void
 prepare_send_work(ManagedSendHold *hold, ManagedSendWork *work,
 				  PgDatalakeNativeSendProposal *proposal, MemoryContext context)
@@ -394,11 +429,16 @@ prepare_send_work(ManagedSendHold *hold, ManagedSendWork *work,
 	{
 		CHECK_FOR_INTERRUPTS();
 		if (proposal->refused)
+		{
+			/* The diagnostic records nothing; a dispatch holds the operation. */
+			if (hold->mode == SEND_DISPATCH)
+				record_carrier_refusal(hold, proposal->snapshot);
 			ereport(ERROR,
 					(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
 					 errmsg("managed publication is not sent: snapshot %s on main holds rows this ledger cannot attribute",
 							psprintf(INT64_FORMAT, proposal->snapshot)),
 					 errdetail("A lost WAL tail may have left a carrier this ledger cannot name. The publication stays unsent until the operator recovers the table.")));
+		}
 		ereport(ERROR,
 				(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
 				 errmsg("managed publication preparation did not produce a bounded proposal")));

@@ -72,6 +72,20 @@ still lose such a commit. Scenario M of the
 [marker fixture](../../src/test/lakehouse/fixtures/legacy-publish-marker-check.py)
 pins it; without the flush the scenario fails.
 
+2026-12-18 · Every member of a new bound publication is stamped on its
+carrier, a bound claim holds at most 256 members, and a carrier refusal
+holds its operation until the operator releases it
+(#PR; [04b, "A lost tail on a bound table"](modules/04b-scoped-send-admission.md#a-lost-tail-on-a-bound-table), stage 2;
+the lost-tail scenario of the
+[native dispatch fixture](../../src/test/lakehouse/fixtures/native-managed-dispatch-check.py)).
+The send job names the ledger, and the dispatcher stamps each member's id
+and its digest over the claim's own member input under
+`pgdatalake.send-*` keys, so stage 3 can judge a carrier member by member.
+A refusal at 0.2 rolled back with the dispatch and stayed dispatchable;
+from 0.3 it is recorded first, discovery reports `hold`, the send scope
+refuses the operation, and `lakehouse.release_publication_refusal` is the
+operator's release. The extension moves to 0.3.
+
 2026-12-18 · A bound operation whose carrier already holds its members is
 confirmed at that carrier instead of being sent again, and a carrier it
 cannot attribute refuses the send

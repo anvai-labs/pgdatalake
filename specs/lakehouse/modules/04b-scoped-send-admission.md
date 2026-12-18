@@ -494,6 +494,7 @@ privilege.
 - **A carrier this ledger cannot attribute.** The send is refused with
   SQLSTATE `55000`, "managed publication is not sent: snapshot N on main
   holds rows this ledger cannot attribute", and the claim stays unsent.
+  From `0.3` the refusal also holds it (stage 2 as built, below).
 
 The judgment sits where `prepare` has loaded the table and before it
 writes an object, so a carried claim costs the dispatcher one metadata
@@ -513,6 +514,43 @@ orphaned. Enrol such a table with
 function returns false while recovery is in progress, so a standby session
 cannot register a worker that would start at promotion, before 06i's hold.
 
+**Stage 2 as built (2026-12-18).** The `0.2` to `0.3` upgrade script
+carries it.
+
+- **The stamps.** The send job names the ledger
+  (`lakehouse.ledger_identity()`, as text), and `prepare` stamps the three
+  keys of stage 2 onto every new proposal, from the members the dispatcher
+  has already matched to the claim's input digest, so each stamp is bound
+  to the claim. One Rust function serves the native dispatcher and the
+  Rust worker. A carried proposal is the carrier's own and keeps whatever
+  it was stamped with. A job from an installation below `0.3` names no
+  ledger and is sent unstamped, as before.
+- **256 members.** `lakehouse.claim_managed_publication` takes 1 to 256
+  segments, and a stamped claim with more is refused before the catalog is
+  read. 256 members at the widest ids keep the stamps near 9.5 KiB of
+  summary, in metadata every reader of the table loads, and the request
+  under half its 64 KiB cap. An unstamped job keeps the 1,024 bound, so a
+  `0.3` build still sends what a `0.2` database claimed before its update.
+  The upgrade refuses, naming the operation, while an open bound claim
+  holds more than 256 members: let the publisher finish it first.
+- **A refusal holds its operation.** At `0.2` a refusal rolled back with
+  the dispatch, and discovery kept reporting the claim as `send`, so a
+  scheduler retried it, and a retry after the carrier left the retained
+  metadata would have published its rows again. From `0.3` the dispatcher
+  records the carrier in `publication_claims.refused_snapshot_id`, in its
+  own transaction before it raises the refusal, through
+  `lakehouse.record_publication_refusal`. It acts only for the role a
+  native send grant names for the claim's binding, at the owning
+  generation, before any attempt, and returns false for anyone else. Any
+  role may call it, so no deployment needs a new grant for a refusal to
+  hold. Discovery
+  reports a held operation as `hold`, and the send scope refuses it
+  ("managed publication is held: snapshot N on main refused it") before
+  any catalog request. Only the operator releases it, with
+  `lakehouse.release_publication_refusal(op)`, which returns the snapshot
+  that held it; the next dispatch judges `main` again. The prepare-only
+  diagnostic records nothing.
+
 Acceptance. The
 [chain fixture](../../../src/test/lakehouse/fixtures/publication-chain-check.py)
 pins, without a catalog, 601 verified publications whose newest has the
@@ -527,7 +565,12 @@ lost and again with the claim lost. Each time the prepare-only diagnostic
 reports `carried`, the dispatcher records the carrier's proposal and
 receipts `carried`, the claim stays unverified, and the lookup role
 verifies it, with no catalog write. A claim of other members is then
-refused by name. The
+refused by name. At `0.3` that refusal holds the operation: discovery
+reports `hold`, a second dispatch is refused as held with no catalog
+request, the dispatcher's role cannot release it, and once the operator
+releases it the next dispatch is refused again by the walk. The carrier
+the first dispatch sent holds the three stamps, with the digest SQL
+derives from the sealed member inputs. The
 [restart fixture](../../../src/test/lakehouse/fixtures/bound-publication-restart.py)
 runs the same recovery with the Rust worker. The
 [standby fixture](../../../src/test/lakehouse/fixtures/publisher-standby-check.sh)
@@ -535,7 +578,17 @@ shows `start_publisher()` returning false on a standby with no worker
 before or after promotion, and true once promoted. The Rust tests pin the
 judgment itself: an ordinary send and another writer's carrier are never
 refused, and a carried proposal can be recorded and confirmed but not
-submitted.
+submitted. For stage 2 they pin each stamp as the claim's own member
+input and never the legacy triple, the stamps on the proposal a job that
+names its ledger prepares and their absence otherwise, a malformed ledger
+id refused, a stamped claim of 257 members refused with no I/O, and 256
+members at the widest ids within the request cap. The same native test
+pins the chain's bound from stage 1: a job naming 513 verified snapshots
+is refused before any I/O, and the same job with 512 prepares. The
+[chain fixture](../../../src/test/lakehouse/fixtures/publication-chain-check.py)
+pins that the update to `0.3` is refused, naming the operation, while an
+open bound claim holds more than 256 members. The version test pins the
+256-member claim refusal and the new functions' privileges.
 
 What stays open in every stage: a carrier whose snapshot has left the
 retained metadata; a database that shares one ledger by copy before a

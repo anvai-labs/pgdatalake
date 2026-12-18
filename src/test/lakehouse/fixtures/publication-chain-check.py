@@ -13,9 +13,10 @@ name an endpoint that is never opened.
 
 import argparse
 import os
+import subprocess
 import uuid
 
-from publication_fixture import HDR, SEG, sql
+from publication_fixture import HDR, MEM, PSQL, SEG, sql
 
 ENDPOINT = "http://127.0.0.1:9/catalog"
 TOP = 9_000_000_000_000_000_000  # snapshot ids are 19 digits in practice
@@ -132,9 +133,34 @@ def run(db):
                    f"AND incarnation_id = '{incarnation}' "
                    "ORDER BY sequence_number DESC NULLS LAST LIMIT 512")
     assert "Index Scan using publication_verified_recent" in plan and "Sort" not in plan, plan
+    # 0.3 stamps every member of a bound claim and caps a claim at 256
+    # members. An open claim of 257, made at 0.2, could never be stamped, so
+    # the update refuses and names it until the claim is gone.
+    wide_authority, wide_table = str(uuid.uuid4()), str(uuid.uuid4())
+    wide_incarnation, wide_binding = str(uuid.uuid4()), str(uuid.uuid4())
+    enroll(db, "events3", wide_incarnation, wide_binding, wide_authority, wide_table, anchor)
+    sql(db, f"INSERT INTO {SEG} (seg_id, relid, payload, row_count, authority_id, table_uuid, "
+            "capture_binding_id) OVERRIDING SYSTEM VALUE "
+            f"SELECT 8000 + i, 'events3'::regclass, '[[1]]', 1, '{wide_authority}', '{wide_table}', "
+            f"'{wide_binding}' FROM generate_series(1, 257) i")
+    wide = str(uuid.uuid4())
+    sql(db, f"SELECT lakehouse.claim_managed_publication('{wide}', "
+            "ARRAY(SELECT 8000 + i FROM generate_series(1, 257) i)::bigint[])")
+    refused = subprocess.run(PSQL + ["-d", db], input="ALTER EXTENSION lakehouse UPDATE TO '0.3'",
+                             capture_output=True, text=True, timeout=35)
+    assert refused.returncode and "ERROR:  55000:" in refused.stderr, refused.stderr
+    assert f"Operation {wide} holds 257 members." in refused.stderr, refused.stderr
+    assert sql(db, "SELECT extversion FROM pg_extension WHERE extname = 'lakehouse'") == "0.2"
+    sql(db, f"DELETE FROM {MEM} WHERE operation_id = '{wide}'; "
+            f"DELETE FROM {HDR} WHERE operation_id = '{wide}'")
+    sql(db, "ALTER EXTENSION lakehouse UPDATE TO '0.3'")
+    assert sql(db, "SELECT extversion FROM pg_extension WHERE extname = 'lakehouse'") == "0.3"
+    # The chain is unchanged by the update.
+    assert sql(db, chain) == expected, (sql(db, chain), expected)
+
     print(f"chain: verified=601 kept={KEPT} newest={newest} smallest_id_first=yes chain_bytes={rendered} "
           "backfilled=301 unordered_last=yes other_lineage_excluded=yes index_order=yes "
-          "catalog_requests=0")
+          "wide_claim_blocks_0.3=yes catalog_requests=0")
 
 
 if __name__ == "__main__":

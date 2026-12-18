@@ -272,6 +272,19 @@ def lost_tail(db, role, lookup, op, first, late, binding, generation, snapshot, 
         assert int(receipt.pop("intent_xid")) >= 3, receipt
         assert receipt == {"status": "carried", "snapshot_id": str(snapshot), "lookup_only": True}, receipt
         assert recorded(operation) == f"{parent}|{snapshot}|{snapshot}|{op}|true", recorded(operation)
+        # 04b stage 2: the carrier the first dispatch sent stamps its member
+        # under this ledger, with the digest SQL derives from the sealed
+        # member inputs the claim folded.
+        summary = "convert_from(proposal_body, 'UTF8')::jsonb #> '{updates,0,snapshot,summary}'"
+        stamps = sql(db, f"SELECT ({summary} ->> 'pgdatalake.send-ledger-id') || '|' || "
+                         f"({summary} ->> 'pgdatalake.send-segment-ids') || '|' || "
+                         f"({summary} ->> 'pgdatalake.send-segment-digests') || '|' || "
+                         f"({summary} ? 'pgdatalake.ledger-id') "
+                         f"FROM {ATTEMPTS} WHERE operation_id = '{operation}'")
+        expected = sql(db, "SELECT lakehouse.ledger_identity()::text || '|' || seg_id || '|' || "
+                           "encode(substr(sha256(int8send(seg_id) || int4send(row_count) || payload_digest), 1, 8), 'hex') "
+                           f"|| '|false' FROM {SEG} WHERE seg_id = {first}")
+        assert stamps == expected, (stamps, expected)
         # Recorded is not verified: the members stay staged until lookup.
         assert unverified(operation) == "-"
         assert sql(db, f"SELECT published FROM {SEG} WHERE seg_id={first}") == "f"
@@ -304,11 +317,40 @@ def lost_tail(db, role, lookup, op, first, late, binding, generation, snapshot, 
     third = admission.identifier()
     sql(db, admission.managed_claim(third, first, late))
     admission.acquire(db, third)
-    refused = subprocess.run(PSQL + ["-d", db], text=True, capture_output=True, timeout=35,
-                             input=dispatch(third, 1), env=dict(os.environ, PGAPPNAME="lost_tail"))
-    assert refused.returncode and "ERROR:  55000:" in refused.stderr, refused.stderr
-    assert f"snapshot {snapshot} on main holds rows this ledger cannot attribute" in refused.stderr, refused.stderr
-    assert "DETAIL:  A lost WAL tail may have left a carrier this ledger cannot name." in refused.stderr, refused.stderr
+
+    def mode(operation):
+        return sql(db, "SELECT mode FROM lakehouse.discover_managed_publication_claims(NULL, 1024) "
+                       f"WHERE operation_id = '{operation}'")
+
+    def refuse(operation):
+        refused = subprocess.run(PSQL + ["-d", db], text=True, capture_output=True, timeout=35,
+                                 input=dispatch(operation, 1), env=dict(os.environ, PGAPPNAME="lost_tail"))
+        assert refused.returncode and "ERROR:  55000:" in refused.stderr, refused.stderr
+        assert f"snapshot {snapshot} on main holds rows this ledger cannot attribute" in refused.stderr, refused.stderr
+        assert "DETAIL:  A lost WAL tail may have left a carrier this ledger cannot name." in refused.stderr, refused.stderr
+
+    def held():
+        return sql(db, f"SELECT coalesce(refused_snapshot_id::text, '-') FROM {HDR} WHERE operation_id = '{third}'")
+
+    assert (mode(third), held()) == ("send", "-")
+    # Any role may call the recorder; it acts only for the send grant's role.
+    assert sql(db, f"SET ROLE {lookup}; SELECT lakehouse.record_publication_refusal("
+                   f"'{third}', 1, {snapshot})") == "f"
+    assert held() == "-"
+    refuse(third)
+    # 0.3: the refusal holds the operation. Discovery reports it as 'hold',
+    # and a dispatch is refused as held before any catalog request.
+    assert (mode(third), held()) == ("hold", str(snapshot))
+    before_held = len(reads)
+    sql(db, dispatch(third, 1), error="55000")
+    assert len(reads) == before_held, reads[before_held:]
+    # Only the operator releases it; the next dispatch judges main again.
+    sql(db, f"SET ROLE {role}; SELECT lakehouse.release_publication_refusal('{third}')", error="42501")
+    assert sql(db, f"SELECT lakehouse.release_publication_refusal('{third}')") == str(snapshot)
+    assert sql(db, f"SELECT coalesce(lakehouse.release_publication_refusal('{third}')::text, '-')") == "-"
+    assert (mode(third), held()) == ("send", "-")
+    refuse(third)
+    assert (mode(third), held()) == ("hold", str(snapshot))
     assert sql(db, f"SELECT count(*) FROM {ATTEMPTS} WHERE operation_id = '{third}'") == "0"
     staged = sql(db, f"SELECT string_agg(published::text || ':' || coalesce(published_snapshot_id::text, '-'), "
                      f"',' ORDER BY seg_id) FROM {SEG} WHERE seg_id IN ({first}, {late})")
@@ -320,8 +362,8 @@ def lost_tail(db, role, lookup, op, first, late, binding, generation, snapshot, 
     sends = [bearer for _, bearer in reads[loaded:] if bearer == "Bearer fixture-send"]
     lookups = [bearer for _, bearer in reads[loaded:] if bearer == "Bearer fixture-lookup"]
     # Per carried claim: one metadata load to prepare only, one to dispatch,
-    # one lookup. One load for the refused send.
-    assert (len(sends), len(lookups), len(reads) - loaded) == (5, 2, 7), reads[loaded:]
+    # one lookup. One load for each refused send, none for the held one.
+    assert (len(sends), len(lookups), len(reads) - loaded) == (6, 2, 8), reads[loaded:]
     # The table is exactly as the first send left it: the carrier the ledger
     # confirmed is still its head, and nothing was appended beside it.
     table = table_of(db)
@@ -330,7 +372,8 @@ def lost_tail(db, role, lookup, op, first, late, binding, generation, snapshot, 
         f"SELECT id FROM {table} FOR VERSION AS OF {snapshot} ORDER BY id") == head, head
     print(json.dumps({"case": "lost_tail", "catalog_posts": shipped, "catalog_gets_send": len(sends),
                       "catalog_gets_lookup": len(lookups), "carried_receipts": 2, "prepare_only_carried": 2,
-                      "refusal_names_snapshot": True, "sample_count": 1}, sort_keys=True), flush=True)
+                      "refusal_names_snapshot": True, "refusal_held": True,
+                      "carrier_stamped": True, "sample_count": 1}, sort_keys=True), flush=True)
 
 
 def table_of(db):
