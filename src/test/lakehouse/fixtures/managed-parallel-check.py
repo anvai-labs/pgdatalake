@@ -227,8 +227,8 @@ def exercise(db, directory):
         loads = [p for (m, p) in calls[n_before:] if m == "GET" and p == route]
         planned = planning_loads(PARALLEL, SCAN, (route,))
         assert planned == 1, ("dynamic statistics read the managed table once per plan", planned)
-        assert len(loads) == planned, ("the leader took the plan's load; workers contacted "
-                                       "the catalog", planned, loads)
+        assert len(loads) == planned, ("the leader or the workers loaded the table again",
+                                       planned, loads)
         analyzed = sql(db, PARALLEL + "EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF) " + SCAN)
         launched = re.search(r"Workers Launched: (\d+)", analyzed)
         assert launched and int(launched.group(1)) >= 1, analyzed

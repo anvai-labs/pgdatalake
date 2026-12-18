@@ -1107,7 +1107,14 @@ impl CatalogClient {
         let (lt, s3) = self.load(namespace, table)?;
         // the statement that runs this plan may start from this answer
         if let Some(observed) = self.observation_key(namespace, table) {
-            scope::remember_plan_load(observed, lt.clone(), s3.clone());
+            // the pointer and the table's config: the executor reads the
+            // metadata itself, so the catalog's copy of it is not kept
+            let pointer = crate::catalog::types::LoadTableResult {
+                metadata_location: lt.metadata_location.clone(),
+                config: lt.config.clone(),
+                metadata: None,
+            };
+            scope::remember_plan_load(observed, pointer, s3.clone());
         }
         // A catalog that carries the metadata in its answer names the table
         // here; one that does not leaves the pointer to decide.

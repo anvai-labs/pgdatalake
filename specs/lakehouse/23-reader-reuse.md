@@ -542,14 +542,16 @@ drop the answers and forget the cycle (`reader_scope.c`): a plan made
 before an error that a DO block or a procedure caught never hands its
 answers to the cached plan that runs next.
 
-A statement that adopted them takes each answer once, at its first scan of
-that table, whenever that scan opens, and reads `metadata.json` at that
-pointer through its own handle: every first read still reaches the
-provider (I1). A cursor DECLAREd in one client message and first fetched in
-a later one, and a portal bound in one and executed in a later one, read
-the table at the pointer the DECLARE or the Bind planned. PostgreSQL takes
-such a statement's snapshot there too, and the answers end with the
-statement, at the latest with its transaction. A pointer whose metadata can
+A statement that adopted them takes each answer once, when its first scan
+of that table opens, and reads `metadata.json` at that pointer through its
+own handle: every first read still reaches the provider (I1). A foreign
+scan of rows opens at executor start; a managed scan and a foreign table's
+whole-table count open at their first fetch. So a cursor DECLAREd in one
+client message and first fetched in a later one, and a portal bound in one
+and executed in a later one, read the table at the pointer the DECLARE or
+the Bind planned, whichever scan they run. PostgreSQL takes such a
+statement's snapshot there too, and the answers end with the statement, at
+the latest with its transaction. A pointer whose metadata can
 no longer be read is loaded afresh, whatever the error; a failure a fresh
 load cannot cure (refused storage credentials, a corrupt file) thus costs
 one more load-table request and a second read, and the second error is the
@@ -573,6 +575,14 @@ Nothing is adopted by:
 - a statement that does not share, or a cycle that did not
   (`lakehouse.reuse_scope = off`).
 
+One case adopts them although PostgreSQL takes its snapshot later: a
+procedural language's cursor over a data-modifying statement (`OPEN c FOR
+INSERT … RETURNING`, or a data-modifying `WITH`) starts its executor at the
+first FETCH, and, when only executor-free work runs between OPEN and FETCH
+in the same client message, that executor is the first since the cycle. It
+reads the table at the pointer OPEN planned; the answers stay within one
+client message there too.
+
 The statement reads the table at the pointer the catalog answered while
 its plan was made: moments earlier in the same client message, or at a
 cursor's DECLARE or a portal's Bind, much as PostgreSQL takes a statement's
@@ -585,8 +595,9 @@ plan: its first `EXECUTE` makes one load, by planning, and its second
 between the two. Through the extended protocol a SELECT makes one load and
 an INSERT … SELECT two. A DO block whose caught error follows a planning
 cycle makes its cached plan load afresh. A cursor makes one load at DECLARE
-and none at its FETCH in a later message, and reads the table as DECLARE
-planned it.
+and none at its FETCH in a later message, and counts the table as DECLARE
+planned it: not the row committed in between, which the next statement
+counts.
 
 **Measured** (2026-12-18, [receipt](modules/fixtures/catalog-request-budget-2026-12-18.json),
 `scripts/perf/catalog_request_budget.py`). The same 7 TPC-DS queries as
@@ -767,9 +778,9 @@ load-table answer its planning cycle received under the identical catalog
 token, storage credentials and table instead of visiting the catalog again
 ([§4](#from-a-plans-planning-cycle-to-the-statement-that-runs-it--2026-12-18));
 its handle still reads the metadata and checks each retained object under
-its own credentials. A cursor or a portal takes that answer at its first
-fetch, however much later in its transaction; a plan run again visits the
-catalog as before.)* Within a handle the normal block cache
+its own credentials. A cursor or a portal whose scan opens at its first
+fetch takes that answer then, however much later in its transaction; a plan
+run again visits the catalog as before.)* Within a handle the normal block cache
 can satisfy subsequent reads.
 
 On paths where small responses stall, compare `reuse_metadata = auto_prefix`

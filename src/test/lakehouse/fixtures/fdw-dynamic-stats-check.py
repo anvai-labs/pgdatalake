@@ -738,19 +738,24 @@ def main():
                     assert loads == 3, ("plan and run, the refused cursor's plan, "
                                         "then the cached plan's own load", loads)
 
-                    # A cursor takes the answer at its first FETCH, in a later
-                    # message, and reads the table as it was when DECLARE
-                    # planned it: where PostgreSQL takes the cursor's snapshot.
+                    # A scan that opens at its first fetch takes the answer
+                    # then, in a later message, and reads the table as it was
+                    # when DECLARE planned it: where PostgreSQL takes the
+                    # cursor's snapshot. A count of the whole table resolves
+                    # at its first fetch (a foreign scan of rows opens at
+                    # DECLARE). Without the handover the FETCH would load
+                    # afresh and count the row committed in between.
+                    rows = int(run("SELECT count(*) FROM pdim")[0])
                     run("BEGIN")
                     (configs, declared), _ = catalog_ledger(
-                        "DECLARE handoff_c CURSOR FOR SELECT max(item_sk) FROM pdim")
+                        "DECLARE handoff_c CURSOR FOR SELECT count(*) FROM pdim")
                     trino(f"INSERT INTO {dim} VALUES (6000, 'later')")
                     (configs, fetched), out = catalog_ledger("FETCH handoff_c")
                     run("COMMIT")
                     assert (declared, fetched) == (1, 0), ("DECLARE plans, FETCH takes", declared, fetched)
-                    assert "5000" in out and "6000" not in out, ("the pointer DECLARE planned", out)
-                    (configs, loads), out = catalog_ledger(probe)
-                    assert loads == 1 and "6000" in out, ("the next statement sees the commit", out)
+                    assert out == [str(rows)], ("the pointer DECLARE planned", rows, out)
+                    (configs, loads), out = catalog_ledger("SELECT count(*) FROM pdim")
+                    assert loads == 1 and out == [str(rows + 1)], ("the next statement sees the commit", out)
                     receipt["plan_handoff_loads"] = {"one_table": 1, "two_tables": 2,
                                                      "cached_plan_again": 1, "bind_select": 1,
                                                      "bind_dml": 2, "caught_error": 3,
