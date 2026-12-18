@@ -100,8 +100,10 @@ schema and SQL functions. The pre-release versions 1.0 through 1.48 collapsed
 into 0.1 on 2026-12-17: `lakehouse--0.1.sql` creates exactly what a fresh 1.48
 install did, `lakehouse--1.48--0.1.sql` moves a 1.48 database to 0.1 without
 changing an object, and an older installation updates to 1.48 with an older
-build first (or drops and re-creates the extension). A new SQL change adds
-`lakehouse--0.1--0.2.sql` and moves `default_version`, as before. The stock
+build first (or drops and re-creates the extension). Version 0.2
+(`lakehouse--0.1--0.2.sql`) adopts a bound carrier that a lost WAL tail
+orphaned (04b, "A lost tail on a bound table"). The next SQL change adds the
+next upgrade script and moves `default_version`, as before. The stock
 package did the same: `stock/lakehouse--0.1-fdw.sql` is what 1.5-fdw
 created, with the bridge `lakehouse--1.5-fdw--0.1-fdw.sql`. Key objects:
 
