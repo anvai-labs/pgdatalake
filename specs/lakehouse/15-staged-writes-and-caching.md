@@ -288,7 +288,7 @@ Therefore:
 | INSERT | **yes** | appends commute; publish conflict = retry with fresh base |
 | DELETE/UPDATE (COW) | **no — synchronous COW commit as today (doc 07 §2)** initially | position-tombstones demand base-file liveness at commit time; deferring moves lost-update discovery past the ack |
 | DELETE/UPDATE via DV (doc 14 V3, merge-on-read) | **yes** (second phase) | DV blobs are also file-scoped but their publish is ADDITIVE (delete-file manifest entry), same commutativity as appends; the V3 machinery lands first |
-| MERGE | decomposes per doc 07 §3 → follows the two rows above |
+| MERGE | decomposes per doc 07 §3 → follows the two rows above | |
 
 **Superseded decision on deferred mutation.** [Doc 18](18-anvai-lake-dml.md#5-read-rules-mvcc-and-conflict-handling)
 requires stable row-version identity, durable operation membership and
