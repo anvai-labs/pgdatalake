@@ -532,7 +532,7 @@ publisher sends before its own transaction commits, so a carrier can list
 segments whose ledger rows recovery never sees. (A crash restart under
 `synchronous_commit = off` was a third cause until 2026-12-17: the
 publisher now flushes the WAL before it sends, so every segment it sends is
-on disk first; scenario M of the marker fixture pins it.) The ledger
+on disk first, assuming `fsync = on`; scenario M of the marker fixture pins it.) The ledger
 identity survives both (it is a
 configuration sequence, replayed like any other), and the segment identity
 (`seg_id`, `GENERATED ALWAYS AS IDENTITY`) is rewound with the rest. The
@@ -1181,7 +1181,7 @@ predicate hint. Projection of an admitted cut can still be valid on its own.
 
 ## Superseded
 
-2026-12-17 · "A ledger rewound under its identity" named a crash restart
+2026-12-17. "A ledger rewound under its identity" named a crash restart
 under `synchronous_commit = off` as a third way to lose a stretch of
 history that the catalog keeps. The legacy publisher now flushes the WAL
 before it sends a batch, so a crash can no longer lose a staging commit

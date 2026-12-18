@@ -1046,9 +1046,14 @@ restart:
 						 * rewound under its identity (module 03). Flush
 						 * everything inserted so far, which covers every
 						 * commit this transaction's snapshot sees, before
-						 * sending, as the bound path does (04a step 3).
+						 * sending, as the bound path does (04a step 3). The
+						 * end of the last record, not the insert position: at
+						 * a page boundary the insert position lies past the
+						 * next page header, which no flush can reach until
+						 * more WAL is written. Durability against an OS crash
+						 * assumes fsync = on.
 						 */
-						XLogFlush(GetXLogInsertRecPtr());
+						XLogFlush(GetXLogInsertEndRecPtr());
 
 						/* ONE append snapshot for the batch, under its marker */
 						loc = pg_datalake_write_commit(entry->ws,

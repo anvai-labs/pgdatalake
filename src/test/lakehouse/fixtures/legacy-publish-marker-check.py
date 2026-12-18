@@ -709,8 +709,8 @@ COMMIT;""")
 
     # ------------------------------------------------------------ K
     # module 03, "A ledger rewound under its identity": an archive restore,
-    # a promotion that loses the tail of the WAL, or a crash under
-    # asynchronous commit rewinds the segment identity, while what the lost
+    # or a promotion that loses the tail of the WAL rewinds the segment
+    # identity (a crash under asynchronous commit no longer can: M), while what the lost
     # stretch published stays in the catalog. The ledger then issues those
     # segment ids again, to other rows. Simulated here exactly as recovery
     # leaves it: the lost stretch's ledger rows and base pointer are gone and
@@ -1013,14 +1013,19 @@ COMMIT;""")
     ns = "lpmm_" + uuid.uuid4().hex[:10]
     table = f"{ns}.events"
     create_remote_table(prefix, ns)
-    psql("ALTER SYSTEM SET wal_writer_delay = '10s'; SELECT pg_reload_conf();")
-    gateway, state = run_gateway("flush_at_send", f"/namespaces/{ns}/tables/events")
+    gateway = None
     try:
+        psql("ALTER SYSTEM SET wal_writer_delay = '10s'; SELECT pg_reload_conf();")
+        gateway, state = run_gateway("flush_at_send", f"/namespaces/{ns}/tables/events")
         setup(ns, gateway.server_port, table)
         time.sleep(0.5)     # let the reload reach the WAL writer
         committed = psql(f"SET synchronous_commit = off; SET lakehouse.write_mode = 'staged'; "
                          f"INSERT INTO {ns}_t VALUES (1, 'async'); "
                          f"SELECT pg_current_wal_insert_lsn();").stdout.split()[-1]
+        # Without this the scenario proves nothing: an earlier flush (WAL
+        # writer, checkpoint, autovacuum) would make it pass silently.
+        unflushed = psql(f"SELECT pg_current_wal_flush_lsn() < '{committed}'::pg_lsn;").stdout.strip()
+        assert unflushed == "t", "inconclusive: the staging commit was flushed before the publish"
         published, snap, outcome = publish_table_receipt(f"{ns}_t")
         assert (published, outcome) == ("1", "published"), (published, snap, outcome)
         assert len(state["flushed_at_send"]) == 1, state["flushed_at_send"]
@@ -1031,7 +1036,8 @@ COMMIT;""")
         assert rows == "1", rows
         results.append("M: a segment staged under synchronous_commit = off is flushed before the publisher sends it")
     finally:
-        gateway.shutdown()
+        if gateway is not None:
+            gateway.shutdown()
         psql("ALTER SYSTEM RESET wal_writer_delay; SELECT pg_reload_conf();", check=False)
         drop_local(ns)
         drop_remote_table(prefix, ns)
