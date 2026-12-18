@@ -6,9 +6,9 @@
 whose digest of that segment the ledger's row reproduces (#412;
 [module 03](modules/03-managed-visibility.md#a-ledger-rewound-under-its-identity-2026-12-17),
 [15 §4.3.1](15-staged-writes-and-caching.md#431-legacy-publish-protocol-content-derived-operation-marker)).
-After an archive restore, a promotion that lost the end of the WAL, or a
-crash under asynchronous commit, a reissued segment id's rows are sent in a
-new snapshot instead of being lost. After a logical restore under the
+After an archive restore, a promotion that lost the end of the WAL, or,
+until #428 (below), a crash under asynchronous commit, a reissued segment
+id's rows are sent in a new snapshot instead of being lost. After a logical restore under the
 carried identity, the load publishes beside the source's snapshots instead
 of being lost, so the rows the source had already published are read
 twice; rotating the identity after a restore stays the rule. Scenarios K and K4 of the
@@ -37,6 +37,40 @@ installs 0.1, runs every later upgrade script under
 extension owns, in any schema, and makes the
 [statement reader](../../src/test/lakehouse/fixtures/extension_script_tables.py)
 follow PostgreSQL's lexer, with a 67-case self-test.
+
+2026-12-17 · [06j](modules/06j-elastic-warehouse-execution.md) records the
+processes-against-threads analysis as a proposed decision (#429): an
+elastic warehouse is decided by where its cache lives and how work reaches
+it, not by whether a node runs processes or threads. It audits fourteen
+seams against 06h, 06i and 21a, four of them missing: affinity routing
+across readers, cache-holding and cold reader classes, memory totals
+checked against the container limit, and a start-time shared-memory
+check. It proposes a warm floor of cache-holding readers beside burst
+readers that read cold, and names the measurements that decide whether
+the scan and cache layer stays inside each backend or becomes one reader
+service per node. It amends no contract: its two changes to 06i and 06h
+take effect only when those modules adopt them.
+
+2026-12-17 · `lakehouse.create_remote` refuses in a read-only transaction
+before any other check (#427; [06i](modules/06i-lake-compute-topology.md#roles)).
+Creating a catalog table writes published state, and every transaction on
+a hot standby is read-only, so a standby session can no longer create a
+catalog namespace or table. A
+[regress case](../../src/test/regress/lakehouse/sql/tableam.sql) pins the
+refusal; the review also ran it on a streaming standby, where a recorder in
+place of the catalog saw no request.
+
+2026-12-17 · The legacy publisher flushes the WAL before it sends a batch
+(#428; [module 03](modules/03-managed-visibility.md#a-ledger-rewound-under-its-identity-2026-12-17)).
+A segment staged under `synchronous_commit = off` can be selected before
+its commit record is on disk, and a crash in that window lost the staging
+commit while the catalog kept its rows. The flush ends at the last WAL
+record: at a page boundary the insert position lies past the next page
+header, where no flush can reach until more WAL is written. The guarantee
+assumes `fsync = on` and is local, so promoting a synchronous standby can
+still lose such a commit. Scenario M of the
+[marker fixture](../../src/test/lakehouse/fixtures/legacy-publish-marker-check.py)
+pins it; without the flush the scenario fails.
 
 ## Portable file planning
 
