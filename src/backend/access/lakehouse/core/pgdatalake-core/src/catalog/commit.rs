@@ -1017,11 +1017,6 @@ mod tests {
         );
     }
 
-    /// 04b, "A lost tail on a bound table": a proposal rebuilt from a carrier
-    /// may name the operation a lost tail took, so the operation id no longer
-    /// binds it to the claim. The input digest does, and alone: a claim of
-    /// another operation accepts the proposal with the same digest and refuses
-    /// it with any other.
     /// 04b stage 2: 256 members at the widest ids `bigint` allows fit the
     /// request cap with their stamps, and the stamps reach the body intact.
     #[test]
@@ -1086,6 +1081,11 @@ mod tests {
         assert_eq!(mock.requests().len(), 0);
     }
 
+    /// 04b, "A lost tail on a bound table": a proposal rebuilt from a carrier
+    /// may name the operation a lost tail took, so the operation id no longer
+    /// binds it to the claim. The input digest does, and alone: a claim of
+    /// another operation accepts the proposal with the same digest and refuses
+    /// it with any other.
     #[test]
     fn retained_proposal_binds_to_the_claim_by_input_digest() {
         use crate::catalog::publication::{sha256, AuthorizedPublication};

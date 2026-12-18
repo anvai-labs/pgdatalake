@@ -136,9 +136,11 @@ def run(db):
                    f"AND incarnation_id = '{incarnation}' "
                    "ORDER BY sequence_number DESC NULLS LAST LIMIT 512")
     assert "Index Scan using publication_verified_recent" in plan and "Sort" not in plan, plan
-    # 0.3 stamps every member of a bound claim and caps a claim at 256
-    # members. An open claim of 257, made at 0.2, could never be stamped, so
-    # the update refuses and names it until the claim is gone.
+    # 0.3 stamps every member of a bound claim and caps a new bound claim at
+    # 256 members. The update refuses on no publication's shape: two claims
+    # of 257 members, made at 0.2, come through it. Each is then sent
+    # unstamped and judged by its whole-list digest, as at 0.2, so a tail
+    # that returns the attempted one to unsent strands nothing.
     wide_authority, wide_table = str(uuid.uuid4()), str(uuid.uuid4())
     wide_incarnation, wide_binding = str(uuid.uuid4()), str(uuid.uuid4())
     enroll(db, "events3", wide_incarnation, wide_binding, wide_authority, wide_table, anchor)
@@ -149,8 +151,7 @@ def run(db):
     wide = str(uuid.uuid4())
     sql(db, f"SELECT lakehouse.claim_managed_publication('{wide}', "
             "ARRAY(SELECT 8000 + i FROM generate_series(1, 257) i)::bigint[])")
-    # A 257-member claim that already holds an attempt is lookup-only: it is
-    # never prepared again, needs no stamps, and does not block the update.
+    # The second 257-member claim already holds an attempt.
     pend_authority, pend_table = str(uuid.uuid4()), str(uuid.uuid4())
     pend_incarnation, pend_binding = str(uuid.uuid4()), str(uuid.uuid4())
     enroll(db, "events4", pend_incarnation, pend_binding, pend_authority, pend_table, anchor)
@@ -166,15 +167,38 @@ def run(db):
             f"expected_parent, proposed_snapshot_id, proposal_digest, proposal_body, capture_binding_id) "
             f"VALUES ('{pending}', 1, {anchor}, 8300, decode(repeat('ab', 32), 'hex'), "
             f"decode('7b7d', 'hex'), '{pend_binding}')")
-    refused = subprocess.run(PSQL + ["-d", db], input="ALTER EXTENSION lakehouse UPDATE TO '0.3'",
-                             capture_output=True, text=True, timeout=35)
-    assert refused.returncode and "ERROR:  55000:" in refused.stderr, refused.stderr
-    assert f"Operation {wide} holds 257 members." in refused.stderr, refused.stderr
-    assert sql(db, "SELECT extversion FROM pg_extension WHERE extname = 'lakehouse'") == "0.2"
-    sql(db, f"DELETE FROM {MEM} WHERE operation_id = '{wide}'; "
-            f"DELETE FROM {HDR} WHERE operation_id = '{wide}'")
     sql(db, "ALTER EXTENSION lakehouse UPDATE TO '0.3'")
     assert sql(db, "SELECT extversion FROM pg_extension WHERE extname = 'lakehouse'") == "0.3"
+
+    def stamp(operation):
+        return sql(db, f"SELECT coalesce(lakehouse.publication_stamp_ledger('{operation}'), '-')")
+
+    ledger = sql(db, "SELECT lakehouse.ledger_identity()::text")
+    # A claim of more than 256 members names no ledger, so its job carries
+    # none and it is sent unstamped; one of a single member is stamped.
+    assert (stamp(wide), stamp(pending)) == ("-", "-"), (stamp(wide), stamp(pending))
+    assert stamp(op) == ledger, (stamp(op), ledger)
+    # The boundary: a claim of exactly 256 members is stamped.
+    edge_authority, edge_table = str(uuid.uuid4()), str(uuid.uuid4())
+    edge_incarnation, edge_binding = str(uuid.uuid4()), str(uuid.uuid4())
+    enroll(db, "events5", edge_incarnation, edge_binding, edge_authority, edge_table, anchor)
+    sql(db, f"INSERT INTO {SEG} (seg_id, relid, payload, row_count, authority_id, table_uuid, "
+            "capture_binding_id) OVERRIDING SYSTEM VALUE "
+            f"SELECT 8600 + i, 'events5'::regclass, '[[1]]', 1, '{edge_authority}', '{edge_table}', "
+            f"'{edge_binding}' FROM generate_series(1, 257) i")
+    edge = str(uuid.uuid4())
+    sql(db, f"SELECT lakehouse.claim_managed_publication('{edge}', "
+            "ARRAY(SELECT 8600 + i FROM generate_series(1, 256) i)::bigint[])")
+    assert stamp(edge) == ledger, (stamp(edge), ledger)
+    # Both claim entry points share one function, so an owner's direct call
+    # is capped like the scheduler's.
+    direct = subprocess.run(PSQL + ["-d", db], capture_output=True, text=True, timeout=35,
+                            input=f"SELECT lakehouse.claim_publication_inputs('{uuid.uuid4()}', "
+                                  f"'{wide_authority}', '{wide_table}', 'events3'::regclass, "
+                                  f"ARRAY(SELECT 8000 + i FROM generate_series(1, 257) i)::bigint[], "
+                                  f"'{wide_binding}');")
+    assert direct.returncode and "ERROR:  22023:" in direct.stderr, direct.stderr
+    assert "claim requires a binding and 1 to 256 segment IDs" in direct.stderr, direct.stderr
     # The lookup-only claim came through the update untouched, and discovery
     # offers it as a lookup, never as a send.
     assert sql(db, "SELECT count(*) FROM lakehouse.publication_attempts "
@@ -186,7 +210,8 @@ def run(db):
 
     print(f"chain: verified=601 kept={KEPT} newest={newest} smallest_id_first=yes chain_bytes={rendered} "
           "backfilled=301 unordered_last=yes other_lineage_excluded=yes index_order=yes "
-          "wide_claim_blocks_0.3=yes attempted_wide_claim_passes=yes catalog_requests=0")
+          "update_never_blocks=yes wide_claims_unstamped=yes boundary_256_stamped=yes "
+          "entry_point_capped=yes catalog_requests=0")
 
 
 if __name__ == "__main__":

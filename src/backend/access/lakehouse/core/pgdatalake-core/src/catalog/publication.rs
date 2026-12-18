@@ -888,9 +888,6 @@ mod legacy_marker_tests {
         ));
     }
 
-    /// A marker stamps one 16-hex-digit digest per segment, in id order;
-    /// a carrier's list is read back only when it is well formed and as long
-    /// as the carrier's segment list.
     /// 04b stage 2: each bound stamp is the first 8 bytes of SHA-256 over
     /// the member's 44-byte claim input, never the legacy triple.
     #[test]
@@ -965,6 +962,9 @@ mod legacy_marker_tests {
         assert!(BoundMemberStamps::from_members("9223372036854775807", &[member(11)]).is_some());
     }
 
+    /// A marker stamps one 16-hex-digit digest per segment, in id order;
+    /// a carrier's list is read back only when it is well formed and as long
+    /// as the carrier's segment list.
     #[test]
     fn segment_digests_stamp_and_parse() {
         let mut marker = LegacyMarker::from_digest([9; 32], vec![5, 4], "L".into());

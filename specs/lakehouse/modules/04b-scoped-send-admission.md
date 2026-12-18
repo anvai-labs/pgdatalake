@@ -520,23 +520,27 @@ cannot register a worker that would start at promotion, before 06i's hold.
 carries it.
 
 - **The stamps.** The send job names the ledger
-  (`lakehouse.ledger_identity()`, as text), and `prepare` stamps the three
-  keys of stage 2 onto every new proposal, from the members the dispatcher
-  has already matched to the claim's input digest, so each stamp is bound
-  to the claim. One Rust function serves the native dispatcher and the
-  Rust worker. A carried proposal is the carrier's own and keeps whatever
-  it was stamped with. A job from an installation below `0.3` names no
-  ledger and is sent unstamped, as before.
-- **256 members.** `lakehouse.claim_managed_publication` takes 1 to 256
-  segments, and a stamped claim with more is refused before the catalog is
-  read. 256 members at the widest ids keep the stamps near 9.5 KiB of
-  summary, in metadata every reader of the table loads, and the request
-  under half its 64 KiB cap. An unstamped job keeps the 1,024 bound, so a
-  `0.3` build still sends what a `0.2` database claimed before its update.
-  The upgrade refuses, naming the operation, while an unsent bound claim
-  holds more than 256 members: let the publisher finish it first. A claim
-  that already holds an attempt is lookup-only, is never prepared again and
-  does not block.
+  (`lakehouse.ledger_identity()`, as text) for every claim of at most 256
+  members, and `prepare` stamps the three keys of stage 2 onto every new
+  proposal, from the members the dispatcher has already matched to the
+  claim's input digest, so each stamp is bound to the claim. One Rust
+  function serves the native dispatcher and the Rust worker. A carried
+  proposal is the carrier's own and keeps whatever it was stamped with. A
+  job that names no ledger is sent unstamped, as before: one from an
+  installation below `0.3`, or one for a claim of more than 256 members.
+- **256 members.** Both claim entry points share
+  `lakehouse.claim_publication_inputs`, which takes 1 to 256 segments for a
+  bound claim and 1 to 1,024 for an unbound one. 256 members at the widest
+  ids keep the stamps near 9.5 KiB of summary, in metadata every reader of
+  the table loads, and the request under half its 64 KiB cap. A bound claim
+  of more than 256 members can exist only where a `0.2` database made it.
+  The update refuses on no publication's shape: such a claim, with an
+  attempt or without one, comes through it, names no ledger
+  (`lakehouse.publication_stamp_ledger`) and is sent unstamped, judged by
+  its whole-list input digest as at `0.2`. So a tail that returns it to
+  unsent strands nothing. A stamped job with more than 256 members is still
+  refused before the catalog is read; no SQL produces one, so that refusal
+  is defensive.
 - **A refusal holds its operation.** At `0.2` a refusal rolled back with
   the dispatch, and discovery kept reporting the claim as `send`, so a
   scheduler retried it, and a retry after the carrier left the retained
@@ -550,7 +554,9 @@ carries it.
   send grant names for the claim's binding, judged by the session user, at
   the owning generation, before any attempt; it returns false for anyone
   else, and it takes no lock on the claim until it has read that the
-  caller holds such a grant. Any role may call it, so no deployment needs
+  caller holds such a grant. When it declines because the operation has
+  moved on since the dispatch began, the refusal's detail says that no hold
+  was recorded. Any role may call it, so no deployment needs
   a new grant for a refusal to hold. Discovery reports a held operation as
   `hold`. The send scope refuses a dispatch of one ("managed publication is
   held: snapshot N on main refused it") before any catalog request, and
@@ -562,6 +568,7 @@ carries it.
   diagnostic records nothing. So does the Rust worker library: it reports
   a refusal and leaves recording to the ledger built on it. The reference
   ledger honours a recorded hold and does not drive the claim.
+
 Acceptance. The
 [chain fixture](../../../src/test/lakehouse/fixtures/publication-chain-check.py)
 pins, without a catalog, 601 verified publications whose newest has the
@@ -599,11 +606,12 @@ members at the widest ids within the request cap. The same native test
 pins the chain's bound from stage 1: a job naming 513 verified snapshots
 is refused before any I/O, and the same job with 512 prepares. The
 [chain fixture](../../../src/test/lakehouse/fixtures/publication-chain-check.py)
-pins that the update to `0.3` is refused, naming the operation, while an
-unsent bound claim holds more than 256 members, and that a claim of that
-size which already holds an attempt passes through it as lookup-only. The
-version test pins the 256-member claim refusal and the new functions'
-privileges.
+pins that the update to `0.3` refuses on no publication's shape: two
+claims of 257 members made at `0.2` come through it, and neither names a
+ledger; a claim of exactly 256 does; and an owner's direct claim of 257
+bound members is refused like the scheduler's. The version test pins the
+256-member claim refusal, the new functions' privileges and the shared
+claim function's cap.
 
 What stays open in every stage: a carrier whose snapshot has left the
 retained metadata; a database that shares one ledger by copy before a

@@ -767,8 +767,8 @@ get neither publication evidence nor payloads through these entry points.
 
 The caller runs `get_managed_read_pending_head` with a fresh committed ledger
 snapshot after observing the certified catalog head. It returns the one scoped
-pending attempt and up to 256 sealed member identities (1,024 before
-extension `0.3`), or NULL when the
+pending attempt and up to 1,024 sealed member identities (a claim first
+made from extension `0.3` holds at most 256), or NULL when the
 edge has no unique evidence. It supplies bytes to the read-only verifier and
 does not prove remote acceptance. The caller, rather than the stable SQL
 function, supplies snapshot freshness.

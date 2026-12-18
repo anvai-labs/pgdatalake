@@ -3,7 +3,8 @@
 -- carrier refusal holds its operation until the operator decides.
 --
 -- 04b, "A lost tail on a bound table", stage 2. The send job names the
--- ledger, and the dispatcher stamps each member's id and digest beside it
+-- ledger for every claim of at most 256 members, and the dispatcher stamps
+-- each member's id and digest beside it
 -- (pgdatalake.send-ledger-id, send-segment-ids, send-segment-digests), so a
 -- later judge can attribute a carrier member by member. 256 members keep
 -- the stamps near 9.5 KiB at the widest ids, in metadata every reader of
@@ -17,30 +18,86 @@
 
 \echo Use "ALTER EXTENSION lakehouse UPDATE TO '0.3'" to load this file. \quit
 
--- An unsent bound claim with more than 256 members could not be stamped,
--- and the 0.3 dispatcher would refuse it for good. Let the publisher finish
--- such a claim first. A claim that already holds an attempt is lookup-only:
--- it is never prepared again, so it needs no stamps and does not block.
-DO $$
+-- The update refuses on no publication's shape. A bound claim of more than
+-- 256 members can exist only where a 0.2 database made it, and it is sent
+-- unstamped, as then, so nothing strands it: not a claim holding an attempt,
+-- and not one a later lost tail returns to unsent.
+--
+-- Which claims carry stamps: every bound claim, except one of more than 256
+-- members, which is sent unstamped and judged by its whole-list input digest.
+CREATE FUNCTION lakehouse.publication_stamp_ledger(op uuid)
+RETURNS text LANGUAGE sql STABLE SET search_path = pg_catalog, pg_temp AS $$
+    SELECT CASE WHEN count(*) BETWEEN 1 AND 256 THEN lakehouse.ledger_identity()::text END
+    FROM lakehouse.publication_members WHERE operation_id = op
+$$;
+REVOKE ALL ON FUNCTION lakehouse.publication_stamp_ledger(uuid) FROM PUBLIC;
+
+-- Both claim entry points share this function, so the 256-member cap of a
+-- bound claim holds for an owner's direct call too. An unbound claim keeps
+-- 1,024.
+CREATE OR REPLACE FUNCTION lakehouse.claim_publication_inputs(
+    op uuid, authority uuid, remote_table uuid, source_rel oid, segments bigint[], binding uuid)
+RETURNS bytea LANGUAGE plpgsql VOLATILE SET search_path = pg_catalog, pg_temp AS $$
 DECLARE
-    wide record;
+    stored lakehouse.publication_claims%ROWTYPE;
+    ids bigint[];
+    n integer;
+    digest bytea;
+    most integer;
 BEGIN
-    SELECT c.operation_id, count(*) AS members INTO wide
-    FROM lakehouse.publication_claims c
-    JOIN lakehouse.publication_members m ON m.operation_id = c.operation_id
-    WHERE c.verified_snapshot_id IS NULL AND c.capture_binding_id IS NOT NULL
-      AND NOT EXISTS (SELECT FROM lakehouse.publication_attempts a
-                      WHERE a.operation_id = c.operation_id)
-    GROUP BY c.operation_id
-    HAVING count(*) > 256
-    ORDER BY c.operation_id
-    LIMIT 1;
-    IF FOUND THEN
-        RAISE EXCEPTION 'extension 0.3 needs every unsent bound publication to hold at most 256 members'
-            USING ERRCODE = '55000',
-                  DETAIL = format('Operation %s holds %s members.', wide.operation_id, wide.members),
-                  HINT = 'Let the publisher finish the open publications, then update.';
+    most := CASE WHEN binding IS NULL THEN 1024 ELSE 256 END;
+    IF op IS NULL OR authority IS NULL OR remote_table IS NULL OR source_rel IS NULL
+        OR segments IS NULL OR cardinality(segments) NOT BETWEEN 1 AND most
+        OR array_ndims(segments) <> 1 THEN
+        RAISE EXCEPTION 'claim requires a binding and 1 to %s segment IDs', most
+            USING ERRCODE = '22023';
     END IF;
+    SELECT array_agg(DISTINCT id ORDER BY id) INTO ids FROM unnest(segments) id;
+    IF cardinality(ids) <> cardinality(segments) OR array_position(ids, NULL) IS NOT NULL THEN
+        RAISE EXCEPTION 'claim requires distinct non-null segment IDs' USING ERRCODE = '22023';
+    END IF;
+
+    SELECT * INTO stored FROM lakehouse.publication_claims WHERE operation_id = op;
+    IF FOUND THEN
+        IF (stored.authority_id, stored.table_uuid, stored.relid) IS DISTINCT FROM
+           (authority, remote_table, source_rel) OR ids IS DISTINCT FROM
+           (SELECT array_agg(seg_id ORDER BY seg_id) FROM lakehouse.publication_members
+            WHERE operation_id = op) THEN
+            RAISE EXCEPTION 'operation ID already identifies a different publication'
+                USING ERRCODE = '22023';
+        END IF;
+        IF stored.capture_binding_id IS DISTINCT FROM binding THEN
+            RAISE EXCEPTION 'publication claim has different admission provenance'
+                USING ERRCODE = '55000';
+        END IF;
+        RETURN stored.input_digest;
+    END IF;
+
+    -- Capture sealed each payload. Only IDs, counts and hashes are read
+    -- under the claim locks, at most 1024 fixed 44-byte digest inputs.
+    SELECT count(*), sha256(string_agg(int8send(seg_id) || int4send(row_count) ||
+                                       payload_digest, ''::bytea ORDER BY seg_id))
+      INTO n, digest
+      FROM (SELECT seg_id, row_count, payload_digest FROM lakehouse.lakehouse_delta_segments
+            WHERE seg_id = ANY(ids) AND relid = source_rel AND authority_id = authority
+              AND table_uuid = remote_table AND NOT published
+              AND (binding IS NULL OR capture_binding_id = binding)
+            ORDER BY seg_id FOR SHARE) AS eligible;
+    IF n <> cardinality(ids) THEN
+        RAISE EXCEPTION 'claim does not match the exact pending bound segments'
+            USING ERRCODE = '55000';
+    END IF;
+
+    INSERT INTO lakehouse.publication_claims
+        (operation_id, authority_id, table_uuid, relid, input_digest, capture_binding_id)
+    VALUES (op, authority, remote_table, source_rel, digest, binding)
+    ON CONFLICT DO NOTHING;
+    IF NOT FOUND THEN
+        RAISE EXCEPTION 'publication operation or target already reserved'
+            USING ERRCODE = '40001';
+    END IF;
+    INSERT INTO lakehouse.publication_members (seg_id, operation_id) SELECT id, op FROM unnest(ids) id;
+    RETURN digest;
 END $$;
 
 ALTER TABLE lakehouse.publication_claims ADD COLUMN refused_snapshot_id bigint;
@@ -140,8 +197,10 @@ BEGIN
         'input_digest', encode(claim.input_digest, 'hex'),
         'chain', jsonb_build_object('anchor', chain.anchor_snapshot,
                                     'verified', to_jsonb(chain.verified_snapshots)),
-        -- Text, not a JSON number: the dispatcher reads the identity verbatim.
-        'ledger_id', lakehouse.ledger_identity()::text,
+        -- Text, not a JSON number: the dispatcher reads the identity
+        -- verbatim. NULL for a claim of more than 256 members, which is then
+        -- sent unstamped.
+        'ledger_id', lakehouse.publication_stamp_ledger(op),
         'observation', jsonb_build_object(
             'mode', 'send', 'operation_id', op, 'binding_id', claim.capture_binding_id, 'owner_generation', generation)),
         approval.approved_target, claim.relid, approval.mapping_id, approval.umserver, approval.expiry,

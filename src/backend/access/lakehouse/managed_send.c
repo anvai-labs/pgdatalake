@@ -385,9 +385,10 @@ load_prepare_work(ManagedSendHold *request, ManagedSendWork *work,
  * operation stays held (04b, "A lost tail on a bound table", stage 2):
  * discovery reports it as 'hold' and the send scope refuses it until the
  * operator releases it. Below extension 0.3 the function does not exist and
- * the refusal is raised unrecorded, as before.
+ * the refusal is raised unrecorded, as before. Returns whether a hold was
+ * recorded: the recorder declines once the operation has moved on.
  */
-static void
+static bool
 record_carrier_refusal(ManagedSendHold *hold, int64 snapshot)
 {
 	Oid			types[] = {UUIDOID, INT8OID, INT8OID};
@@ -395,6 +396,7 @@ record_carrier_refusal(ManagedSendHold *hold, int64 snapshot)
 	Int64GetDatum(snapshot)};
 	bool		isnull;
 	bool		records;
+	bool		recorded = false;
 
 	SetCurrentStatementStartTimestamp();
 	StartTransactionCommand();
@@ -408,15 +410,20 @@ record_carrier_refusal(ManagedSendHold *hold, int64 snapshot)
 		elog(ERROR, "managed publication could not look up its refusal record");
 	/* The probe sets isnull before it is read; nothing may test it earlier. */
 	records = DatumGetBool(SPI_getbinval(SPI_tuptable->vals[0], SPI_tuptable->tupdesc, 1, &isnull));
-	if (!isnull && records &&
-		SPI_execute_with_args("SELECT lakehouse.record_publication_refusal($1, $2, $3)",
-							  lengthof(types), types, values, NULL, false, 1) != SPI_OK_SELECT)
-		elog(ERROR, "managed publication could not record its carrier refusal");
-	if (!isnull && records && SPI_processed != 1)
-		elog(ERROR, "managed publication could not record its carrier refusal");
+	if (!isnull && records)
+	{
+		if (SPI_execute_with_args("SELECT lakehouse.record_publication_refusal($1, $2, $3)",
+								  lengthof(types), types, values, NULL, false, 1) != SPI_OK_SELECT ||
+			SPI_processed != 1)
+			elog(ERROR, "managed publication could not record its carrier refusal");
+		recorded = DatumGetBool(SPI_getbinval(SPI_tuptable->vals[0], SPI_tuptable->tupdesc, 1, &isnull));
+		if (isnull)
+			recorded = false;
+	}
 	SPI_finish();
 	PopActiveSnapshot();
 	CommitTransactionCommand();
+	return recorded;
 }
 
 static void
@@ -434,14 +441,19 @@ prepare_send_work(ManagedSendHold *hold, ManagedSendWork *work,
 		CHECK_FOR_INTERRUPTS();
 		if (proposal->refused)
 		{
+			bool		held;
+
 			/* The diagnostic records nothing; a dispatch holds the operation. */
-			if (hold->mode == SEND_DISPATCH)
+			held = hold->mode == SEND_DISPATCH &&
 				record_carrier_refusal(hold, proposal->snapshot);
 			ereport(ERROR,
 					(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
 					 errmsg("managed publication is not sent: snapshot %s on main holds rows this ledger cannot attribute",
 							psprintf(INT64_FORMAT, proposal->snapshot)),
-					 errdetail("A lost WAL tail may have left a carrier this ledger cannot name. The publication stays unsent until the operator recovers the table.")));
+					 errdetail("A lost WAL tail may have left a carrier this ledger cannot name. %s",
+							   held ?
+							   "The publication stays unsent until the operator recovers the table." :
+							   "The operation changed during the dispatch, so no hold was recorded; the publication stays unsent until the operator recovers the table.")));
 		}
 		ereport(ERROR,
 				(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
