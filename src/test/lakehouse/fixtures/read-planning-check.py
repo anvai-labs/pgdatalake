@@ -15,6 +15,12 @@ function (`lakehouse_read_cost`).  Pinned here on each face:
     owner would read with other credentials) and a bare count(*), whose
     answer the face elides: that plan sends no load-table request, where a
     plain read's plan sends one for its statistics;
+  * the foreign face's strategies decline more than that on a count: every
+    count the count path serves, a count through a pulled-up view or
+    subquery included, in dynamic statistics and in metadata mode (#438;
+    fdw-dynamic-stats-check.py pins it).  The managed face keeps the
+    template's range-table test, so its count through a subquery is an
+    ordinary scan, sized like any other;
   * an empty snapshot still costs one page;
   * a partial read divides rows and run cost by the parallel divisor,
     workers + (1 - 0.3 * workers) with the leader participating (2.4 for the
@@ -345,10 +351,11 @@ def exercise_metadata(db, endpoint, calls, table_uuid, login, bound, receipt):
     # attachment, and neither estimate answers for it.  That is also why
     # "metadata mode only when dynamic statistics are off" has no plan of its
     # own to show: under dynamic statistics the dynamic sizer declines only a
-    # bound or scoped attachment, an inventory the reader cannot admit, or a
-    # user without privileges on the table, and each leaves the metadata
-    # estimate no answer either (the estimate is a scan session, and its gate
-    # is the superuser, who holds every privilege).
+    # bound or scoped attachment, an inventory the reader cannot admit, a
+    # user without privileges on the table, or a count the count path serves.
+    # The first three leave the metadata estimate no answer either (the
+    # estimate is a scan session, and its gate is the superuser, who holds
+    # every privilege); the metadata sizer declines the fourth as well.
     sql(db, f"""
         CREATE SERVER {bound} FOREIGN DATA WRAPPER lakehouse_fdw OPTIONS
             (endpoint '{endpoint}', warehouse 'smoke', s3_endpoint '{endpoint}',
