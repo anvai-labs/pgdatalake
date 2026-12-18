@@ -280,12 +280,19 @@ for exact hash-table sizing while keeping `total_cost` undivided so standalone
 scans and aggregates on small tables remain serial. Partial execution never runs in parallel: core
 forces a plan that was already executed or is asked to stop early to run
 without parallelism. On the managed face an `ExecutorRun` hook applies the
-same lever — a statement that holds a plain managed scan, or a managed table
-with state only the leader can see (staged rows, tombstones, a truncate
-intent) or a non-base read shape at execution time (staged mode, a bound
-cut), runs without parallelism for that execution; inside a parallel-aware
-parent the leader is merely one participant, so no "workers idle, leader
-serial" fallback exists. See the
+same lever — a statement that holds a plain managed scan (the access
+method's sequential, sample or TID scan), or a managed table with state only
+the leader can see (staged rows, tombstones, a truncate intent) or a
+non-base read shape at execution time (staged mode, a bound cut), runs
+without parallelism for that execution; inside a parallel-aware parent the
+leader is merely one participant, so no "workers idle, leader serial"
+fallback exists. A serial managed `CustomScan` outside every `Gather` is not
+a reason to run without workers: no scan may begin inside a parallel
+section, so the hook opens those just before a run that will enter one, and
+the leader alone reads them while the workers read the parallel part. The
+open is made with the statement's scope running and takes the load-table
+answer its planning received, so the statement loads each table once. A run
+core executes locally keeps the first-demand open. See the
 [reader contract](modules/02-iceberg-reader.md#fdw-scan-ownership).
 
 ### Lakehouse scan budget · 2026-12-13

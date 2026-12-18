@@ -14,6 +14,8 @@
  * fetches: ANALYZE, a planner estimate and another statement each get a
  * scope of their own from the core, which ends with the call that asked for
  * it. Nothing outlives a statement, and nothing joins one it is not part of.
+ * A module whose work must come before the run can do it inside the running
+ * scope (lakehouse_reader_scope_as_running).
  *
  * The end hook is not enough on its own: PostgreSQL skips a failed portal's
  * executor shutdown, so a statement that failed inside a savepoint never
@@ -52,6 +54,7 @@ typedef struct ReaderScope
 	QueryDesc  *query;
 	uint64		id;
 	SubTransactionId subxact;
+	bool		running;
 } ReaderScope;
 
 int			lakehouse_reuse_scope = PG_DATALAKE_REUSE_SCOPE_STATEMENT;
@@ -101,6 +104,7 @@ track_scope(QueryDesc *query, uint64 id)
 	scope->query = query;
 	scope->id = id;
 	scope->subxact = GetCurrentSubTransactionId();
+	scope->running = false;
 }
 
 /* Forget the scope at `at`, the others keeping their order. */
@@ -147,6 +151,58 @@ leave_scope(uint64 id)
 	pg_datalake_core_read_scope_leave(id);
 	if (i >= 0)
 		forget_scope(i);
+}
+
+/* Mark the scope `id` running or paused here and in the core. */
+static void
+set_scope_running(uint64 id, bool running)
+{
+	int			i = scope_index(id);
+
+	pg_datalake_core_read_scope_set_running(id, running);
+	if (i >= 0)
+		tracked_scopes[i].running = running;
+}
+
+/*
+ * Call `open(argument)` with the statement's scope running, for work that
+ * must happen before ExecutorRun marks it so. The managed face opens its
+ * serial managed scans there, just before a run enters parallel mode
+ * (managed_scan.c): a scan opened while its statement runs is the
+ * statement's own, takes the load-table answer the statement's planning
+ * received (spec 23 §4) and shares what the statement observed. Called from
+ * before this file's run hook, the scope is left not running, as that hook
+ * will find it; called from inside it, the scope is running already and
+ * stays so.
+ */
+void
+lakehouse_reader_scope_as_running(void *query_desc, void (*open) (void *), void *argument)
+{
+	QueryDesc  *query = query_desc;
+	int			i = query_scope(query);
+	uint64		id;
+	bool		was_running;
+
+	if (i < 0)
+	{
+		open(argument);
+		return;
+	}
+	id = tracked_scopes[i].id;
+	was_running = tracked_scopes[i].running;
+	if (!was_running)
+		set_scope_running(id, true);
+	PG_TRY();
+	{
+		open(argument);
+	}
+	PG_FINALLY();
+	{
+		/* The list may have grown meanwhile: look the scope up again. */
+		if (!was_running)
+			set_scope_running(id, false);
+	}
+	PG_END_TRY();
 }
 
 static void
@@ -309,7 +365,7 @@ reader_scope_exec_start(QueryDesc *queryDesc, int eflags)
 	 * ExecutorRun marks it running again.
 	 */
 	if (statement != 0)
-		pg_datalake_core_read_scope_set_running(statement, false);
+		set_scope_running(statement, false);
 }
 
 static void
@@ -325,7 +381,7 @@ reader_scope_exec_run(QueryDesc *queryDesc, ScanDirection direction, uint64 coun
 	if (i >= 0)
 	{
 		statement = tracked_scopes[i].id;
-		pg_datalake_core_read_scope_set_running(statement, true);
+		set_scope_running(statement, true);
 	}
 	PG_TRY();
 	{
@@ -335,7 +391,7 @@ reader_scope_exec_run(QueryDesc *queryDesc, ScanDirection direction, uint64 coun
 	{
 		/* Also after a failure, which skips the end hook. */
 		if (statement != 0)
-			pg_datalake_core_read_scope_set_running(statement, false);
+			set_scope_running(statement, false);
 	}
 	PG_END_TRY();
 }
