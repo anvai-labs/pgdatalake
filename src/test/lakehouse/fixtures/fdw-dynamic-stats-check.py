@@ -738,13 +738,13 @@ def main():
                     assert loads == 3, ("plan and run, the refused cursor's plan, "
                                         "then the cached plan's own load", loads)
 
-                    # A scan that opens at its first fetch takes the answer
-                    # then, in a later message, and reads the table as it was
-                    # when DECLARE planned it: where PostgreSQL takes the
-                    # cursor's snapshot. A count of the whole table resolves
-                    # at its first fetch (a foreign scan of rows opens at
-                    # DECLARE). Without the handover the FETCH would load
-                    # afresh and count the row committed in between.
+                    # A foreign scan of rows opens at DECLARE and takes its
+                    # answer there. A whole-table count opens at its first
+                    # FETCH, but its planning reads no statistics, so nothing
+                    # is handed to it: the FETCH, in a later message, loads
+                    # afresh and counts the row committed since DECLARE.
+                    # (A managed scan, which opens at its first fetch, takes
+                    # the plan's answer then: managed-parallel-check.py.)
                     rows = int(run("SELECT count(*) FROM pdim")[0])
                     run("BEGIN")
                     (configs, declared), _ = catalog_ledger(
@@ -752,14 +752,12 @@ def main():
                     trino(f"INSERT INTO {dim} VALUES (6000, 'later')")
                     (configs, fetched), out = catalog_ledger("FETCH handoff_c")
                     run("COMMIT")
-                    assert (declared, fetched) == (1, 0), ("DECLARE plans, FETCH takes", declared, fetched)
-                    assert out == [str(rows)], ("the pointer DECLARE planned", rows, out)
-                    (configs, loads), out = catalog_ledger("SELECT count(*) FROM pdim")
-                    assert loads == 1 and out == [str(rows + 1)], ("the next statement sees the commit", out)
+                    assert (declared, fetched) == (0, 1), ("the count loads at FETCH", declared, fetched)
+                    assert out == [str(rows + 1)], ("it counts the row committed since DECLARE", rows, out)
                     receipt["plan_handoff_loads"] = {"one_table": 1, "two_tables": 2,
                                                      "cached_plan_again": 1, "bind_select": 1,
                                                      "bind_dml": 2, "caught_error": 3,
-                                                     "cursor": [1, 0]}
+                                                     "count_cursor": [0, 1]}
 
                 # The metadata moved with that commit; the recording did not.
                 assert scan_rows(name, RECORDED, "SELECT k FROM wide") == ROWS

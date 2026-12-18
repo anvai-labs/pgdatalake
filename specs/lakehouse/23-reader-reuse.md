@@ -545,11 +545,13 @@ answers to the cached plan that runs next.
 A statement that adopted them takes each answer once, when its first scan
 of that table opens, and reads `metadata.json` at that pointer through its
 own handle: every first read still reaches the provider (I1). A foreign
-scan of rows opens at executor start; a managed scan and a foreign table's
-whole-table count open at their first fetch. So a cursor DECLAREd in one
-client message and first fetched in a later one, and a portal bound in one
-and executed in a later one, read the table at the pointer the DECLARE or
-the Bind planned, whichever scan they run. PostgreSQL takes such a
+scan of rows opens at executor start; a managed scan opens at its first
+fetch; a foreign table's whole-table count opens at its first fetch too,
+but its planning reads no statistics, so nothing is handed to it and it
+loads the table when it opens. So a cursor DECLAREd in one client message
+and first fetched in a later one, and a portal bound in one and executed in
+a later one, read each table they were handed at the pointer the DECLARE or
+the Bind planned. PostgreSQL takes such a
 statement's snapshot there too, and the answers end with the statement, at
 the latest with its transaction. A pointer whose metadata can
 no longer be read is loaded afresh, whatever the error; a failure a fresh
@@ -595,9 +597,10 @@ plan: its first `EXECUTE` makes one load, by planning, and its second
 between the two. Through the extended protocol a SELECT makes one load and
 an INSERT … SELECT two. A DO block whose caught error follows a planning
 cycle makes its cached plan load afresh. A cursor makes one load at DECLARE
-and none at its FETCH in a later message, and counts the table as DECLARE
-planned it: not the row committed in between, which the next statement
-counts.
+and a count's cursor none at DECLARE and one at its FETCH in a later
+message, counting the row committed in between. `managed-parallel-check.py`
+pins a managed portal bound in one message and executed in later ones: it
+makes the planning's loads only.
 
 **Measured** (2026-12-18, [receipt](modules/fixtures/catalog-request-budget-2026-12-18.json),
 `scripts/perf/catalog_request_budget.py`). The same 7 TPC-DS queries as
@@ -778,9 +781,9 @@ load-table answer its planning cycle received under the identical catalog
 token, storage credentials and table instead of visiting the catalog again
 ([§4](#from-a-plans-planning-cycle-to-the-statement-that-runs-it--2026-12-18));
 its handle still reads the metadata and checks each retained object under
-its own credentials. A cursor or a portal whose scan opens at its first
-fetch takes that answer then, however much later in its transaction; a plan
-run again visits the catalog as before.)* Within a handle the normal block cache
+its own credentials. A managed scan of a cursor or a portal opens at its
+first fetch and takes that answer then, however much later in its
+transaction; a plan run again visits the catalog as before.)* Within a handle the normal block cache
 can satisfy subsequent reads.
 
 On paths where small responses stall, compare `reuse_metadata = auto_prefix`
