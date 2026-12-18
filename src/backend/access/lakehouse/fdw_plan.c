@@ -633,7 +633,10 @@ count_aggregate_walker(Node *node, void *context)
  * itself, and its fixture pins the catalog LOAD count during count
  * fallback (spec 16): a plan-time metadata session would consume the
  * first stale LOAD and shift the observed reload sequence. Skip sizing
- * for that shape — the metadata is dead weight there.
+ * for that shape — the metadata is dead weight there. A managed table's
+ * size (lakehouse_managed_rel_size) keys on this range-table test; the
+ * foreign face's sizing keys on fdw_trivial_count_of, the FROM clause the
+ * count path keys on (spec 23 §4).
  */
 static bool
 parse_is_trivial_count(Query *parse)
@@ -732,12 +735,15 @@ lakehouse_GetForeignRelSize(PlannerInfo *root, RelOptInfo *baserel,
 	 * Dynamic statistics (spec 19 §6.5, stats tiering): the snapshot's own
 	 * record count sizes the table, analyzed or not, so a table ANALYZE never
 	 * touched is sized for a parallel scan too. Same exclusions as the
-	 * operator's metadata mode below.
+	 * operator's metadata mode below. A count the count path serves plans no
+	 * walk: that path answers from the manifests, and it keys on the FROM
+	 * clause, so a count through a pulled-up view or subquery is skipped too
+	 * (spec 23 §4).
 	 */
 	if (dynamic &&
 		baserel->reloptkind == RELOPT_BASEREL &&
 		(!OidIsValid(baserel->userid) || baserel->userid == GetUserId()) &&
-		!parse_is_trivial_count(root->parse))
+		!fdw_trivial_count_of(root, baserel))
 	{
 		int64		rows;
 
@@ -763,11 +769,14 @@ lakehouse_GetForeignRelSize(PlannerInfo *root, RelOptInfo *baserel,
 		return;
 	}
 
-	/* Both optional estimates would fetch the same unfiltered inventory. */
+	/*
+	 * Both optional estimates would fetch the same unfiltered inventory. The
+	 * metadata mode skips the counts the count path serves, as above.
+	 */
 	if (!dynamic && lakehouse_plan_rows_mode == PLAN_ROWS_METADATA && superuser() &&
 		baserel->reloptkind == RELOPT_BASEREL &&
 		(!OidIsValid(baserel->userid) || baserel->userid == GetUserId()) &&
-		!parse_is_trivial_count(root->parse))
+		!fdw_trivial_count_of(root, baserel))
 	{
 		int64		rows;
 

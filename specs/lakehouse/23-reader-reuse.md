@@ -548,22 +548,27 @@ of that table opens, and reads `metadata.json` at that pointer through its
 own handle: every first read still reaches the provider (I1). A foreign
 scan of rows opens at executor start, and so does the parallel-aware
 leader of a managed scan; a serial managed scan opens at its first fetch,
-and so does a foreign table's whole-table count. The direct
-`SELECT count(*) FROM t` plans no statistics walk (the planner's skip for
-a trivial count keys on a range table of one entry, `fdw_plan.c`), so
-nothing is handed to it and it loads the table when it opens. The same
-count through a pulled-up subquery is walked, and so is one through a view
-the querying role owns or a security-invoker view: handed the answer, it
-takes it at that fetch. A view owned by another role is not sized
-dynamically (the planner's walk requires the table's user to be the
-current one), so it is handed nothing and loads the table when it opens.
+and so does a foreign table's whole-table count. A foreign count plans no
+statistics walk, whatever its range table holds: since 2026-12-18 the
+foreign face's sizing declines every statement the count path serves,
+which keys on the FROM clause (`fdw_plan.c`, `fdw_trivial_count_of`), so
+a count through a pulled-up subquery or through a view plans none, as the
+direct `SELECT count(*) FROM t` always did. Nothing is handed to a count,
+and it loads the table when it opens. A table is not sized dynamically,
+and nothing is handed to its scans, unless its user is no role or the
+current role exactly: the owner of the innermost view naming it, or no
+role when that view is security-invoker. A managed table's count through
+a pulled-up subquery is an ordinary scan: `managed_count.c` rewrites the
+direct shape only, so the table is sized and handed to its scan as any
+scan is.
 So a cursor DECLAREd in one client message and first fetched in a later
 one, and a portal bound in one and executed in a later one, read each
 table they were handed at the pointer the DECLARE or the Bind planned; a
-count cursor sees a commit made in between only when nothing was handed
-to it. PostgreSQL takes such a statement's snapshot there too, and the
-answers end with the statement, at the latest with its transaction. A
-pointer whose metadata can no longer be read is loaded afresh, whatever
+count's cursor loads at its FETCH and counts a commit made in between, as
+the direct count always did. PostgreSQL takes such a statement's snapshot
+at the DECLARE or the Bind. The answers end with the statement, at the
+latest with its transaction.
+A pointer whose metadata can no longer be read is loaded afresh, whatever
 the error; a failure a fresh load cannot cure (refused storage
 credentials, a corrupt file) thus costs one more load-table request and a
 second read, and the second error is the one reported. Data files expired
@@ -607,11 +612,12 @@ plan: its first `EXECUTE` makes one load, by planning, and its second
 between the two. Through the extended protocol a SELECT makes one load and
 an INSERT … SELECT two. A DO block whose caught error follows a planning
 cycle makes its cached plan load afresh. A cursor over rows makes one load,
-at DECLARE, and none at its FETCH in a later message. A cursor over the
-direct count makes none at DECLARE and one at its FETCH, counting the row
-committed in between. A cursor over the same count through a subquery
-makes one at DECLARE and none at its FETCH, and does not count that row;
-run as one statement, that count makes one load.
+at DECLARE, and none at its FETCH in a later message. A cursor over a
+count, direct or through a subquery, makes none at DECLARE and one at its
+FETCH, counting the rows committed in between. Planning a count, direct,
+through a subquery or through a view the role owns, makes no load-table
+request, in dynamic statistics and in the operator's metadata mode; an
+aggregate that reads the rows makes one.
 `managed-parallel-check.py` pins a parallel managed portal, bound in one
 message and executed in later ones, to the planning's loads only, which a
 take at executor start satisfies. It also pins a serial one: bound in one
@@ -1792,6 +1798,14 @@ run a plan, in the client message that planned it, takes the load-table
 answer of each table its planning cycle loaded instead of asking again
 (§4, "From a plan's planning cycle to the statement that runs it"); it
 still reads the metadata and the manifests under its own handle.
+
+§4's “The same count through a pulled-up subquery is walked, and so is one
+through a view the querying role owns or a security-invoker view: handed
+the answer, it takes it at that fetch” (#425, worded so by #433) held
+until #438: the foreign face's sizing declined a trivial count by its
+range table, while the count path keys on the FROM clause, so two
+equivalent count cursors disagreed. Since then no foreign count plans a
+statistics walk, and each loads the table at its first fetch.
 
 ## Superseded · 2026-12-17
 
