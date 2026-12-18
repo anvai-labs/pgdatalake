@@ -49,7 +49,7 @@ BEGIN
     IF op IS NULL OR authority IS NULL OR remote_table IS NULL OR source_rel IS NULL
         OR segments IS NULL OR cardinality(segments) NOT BETWEEN 1 AND most
         OR array_ndims(segments) <> 1 THEN
-        RAISE EXCEPTION 'claim requires a binding and 1 to %s segment IDs', most
+        RAISE EXCEPTION 'claim requires a binding and 1 to % segment IDs', most
             USING ERRCODE = '22023';
     END IF;
     SELECT array_agg(DISTINCT id ORDER BY id) INTO ids FROM unnest(segments) id;
