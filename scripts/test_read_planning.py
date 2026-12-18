@@ -23,7 +23,7 @@ lakehouse_GetForeignRelSize(PlannerInfo *root, RelOptInfo *rel, Oid id)
 }
 
 void
-lakehouse_GetForeignPaths(PlannerInfo *root, RelOptInfo *rel, Oid id)
+lakehouse_GetForeignPaths(PlannerInfo *root, RelOptInfo *baserel, Oid id)
 {
 \tLakehouseReadCost cost;
 \tLakehousePartialShape shape;
@@ -156,7 +156,7 @@ class ReadPlanningGuardTest(unittest.TestCase):
         self.assertEqual(self.problems(), [])
 
     def test_core_path_builders_fail(self):
-        for builder in ("create_seqscan_path", "create_tidscan_path", "create_customscan_path"):
+        for builder in ("create_seqscan_path", "create_tidscan_path", "create_projection_path"):
             self.write("managed_scan.c", MANAGED.replace(
                 PLAIN_WRITE, f"\tadd_path(rel, {builder}(root, rel, NULL));\n" + PLAIN_WRITE))
             self.assert_flagged(f"builds a path core prices ({builder})")
@@ -217,7 +217,8 @@ class ReadPlanningGuardTest(unittest.TestCase):
             first, second = call[call.index("(") + 1:-1].split(", ")
             self.assert_flagged(f"calls lakehouse_read_cost with ['{first}', '{second}'], "
                                 f"not a relation's own x->rows and x->pages")
-        self.write("managed_scan.c", MANAGED.replace("rel->rows", "relation->rows").replace("rel->pages", "relation->pages"))
+        self.write("managed_scan.c", MANAGED.replace("RelOptInfo *rel", "RelOptInfo *relation")
+                   .replace("rel->rows", "relation->rows").replace("rel->pages", "relation->pages"))
         self.assertEqual(self.problems(), [])
 
     def test_a_wrapped_model_declaration_passes(self):
@@ -481,11 +482,167 @@ spool(double rows)
         for comment in ('/*\n#include "lakehouse_fdw.h"\n */', '// #include "lakehouse_fdw.h"'):
             self.write(name, SHARED_H + comment + "\n")
             self.assertEqual(self.problems(), [], comment)
+        # A trailing comment is not part of the name; the name is read without spaces too.
+        self.write(name, SHARED_H + '#include "nodes/parsenodes.h"\t\t/* Query */\n')
+        self.assertEqual(self.problems(), [])
+        for form in ('#include"lakehouse_fdw.h"', '%:include "lakehouse_fdw.h"',
+                     '#include "lakehouse_fdw.h"  // the face'):
+            self.write(name, SHARED_H + form + "\n")
+            self.assertEqual(self.problems(), [f"{name}: includes face header lakehouse_fdw.h"], form)
         # A name the guard cannot read is refused, not resolved.
         self.write(name, SHARED_H + '#define FACE_H "lakehouse_fdw.h"\n#include FACE_H\n')
         self.assertEqual(self.problems(), [
             f"{name}:3: includes something other than a quoted or bracketed header name; "
             "name the header"])
+
+    def test_a_macro_cannot_name_a_cost_member_or_assign_through_a_parameter(self):
+        # Each macro sits after the fixture, so the rules are held on any line.
+        line = MANAGED.count("\n") + 2
+        for macro, fragment in (
+                ("#define LH_TOTAL(p) ((p)->total_cost)\n", "a macro names a cost member"),
+                ("#define SETF(p, f, v) do { (p)->f = (v); } while (0)\n",
+                 "a macro that takes parameters contains an assignment"),
+                ("#define BUMP(p) ((p)->n++)\n",
+                 "a macro that takes parameters contains a compound assignment or an increment"),
+                ("#define MAKE(r) create_seqscan_path(r, r, NULL, 0)\n",
+                 "a macro builds a path core prices (create_seqscan_path)"),
+                ("#define TC total_cost\n", "a macro aliases a cost name"),
+                ("#define CAT(a, b) a##b\n", "a macro pastes tokens")):
+            self.write("managed_scan.c", MANAGED + "\n" + macro)
+            self.assert_flagged(f"managed_scan.c:{line}: {fragment}")
+        # One message, not a second one read across the following lines.
+        self.write("managed_scan.c", MANAGED + "\n#define SETC(p) ((p)->total_cost = 1.0)\n"
+                   "#include \"other.h\"\n")
+        self.assertEqual(self.problems(), [
+            f"managed_scan.c:{line}: a macro assigns a path cost; read costs come from "
+            "lakehouse_read_cost in read_planning.c"])
+        # Comparisons are not assignments.
+        self.write("managed_scan.c", MANAGED + "\n#define SAME(a, b) ((a) == (b) && (a) <= (b))\n")
+        self.assertEqual(self.problems(), [])
+
+    def test_the_models_inputs_are_not_adjusted(self):
+        partial = "\tif (lakehouse_read_partial_shape(rel, &shape))\n"
+        for change, where, fragment in (
+                ("\trel->pages = rel->pages / 7;\n", MODEL_CALL,
+                 "writes rel->pages, an input of lakehouse_read_cost"),
+                ("\trel->rows *= 0.9;\n", MODEL_CALL, "writes rel->rows, an input"),
+                ("\t++rel->tuples;\n", MODEL_CALL, "writes rel->tuples, an input"),
+                ("\tshape.workers *= 2;\n", "\t\tlakehouse_read_cost_partial(&ppath->path",
+                 "writes the partial shape shape ('shape.workers *=')"),
+                ("\tshape = forged;\n", partial, "writes the partial shape shape ('shape =')")):
+            self.write("managed_scan.c", MANAGED.replace(where, change + where, 1))
+            self.assert_flagged(fragment)
+        # After the call, in the other face.
+        self.write("fdw_plan.c", FDW.replace("\tpath = create_foreignscan_path(",
+                                             "\tbaserel->rows = baserel->rows / 7;\n"
+                                             "\tpath = create_foreignscan_path("))
+        self.assert_flagged("writes baserel->rows, an input of lakehouse_read_cost")
+        self.write("fdw_plan.c", FDW)
+        # A copy of the relation is not the relation the planner passed in.
+        self.write("managed_scan.c", MANAGED.replace(
+            MODEL_CALL, "\tRelOptInfo *f = copy_rel(rel);\n\n"
+            "\tcost = lakehouse_read_cost(f->rows, f->pages);\n"))
+        self.assert_flagged("calls lakehouse_read_cost on f, which is not a pointer parameter")
+        # The partial cost is the function's own model value.
+        self.write("managed_scan.c", MANAGED.replace("rel, cost, &shape)", "rel, other, &shape)"))
+        self.assert_flagged("passes lakehouse_read_cost_partial the cost ['other']")
+        self.write("managed_scan.c", "static LakehouseReadCost g_cost, h_cost;\n" + MANAGED)
+        self.assertEqual(self.problems(), [
+            "managed_scan.c:1: declares a LakehouseReadCost outside a function; a model value "
+            "lives in the function that takes it from the model"])
+        # A path's own row count is not the model's input.
+        self.write("managed_scan.c", MANAGED.replace(
+            "\tcpath->path.startup_cost", "\tcpath->path.rows = rel->rows;\n\tcpath->path.startup_cost"))
+        self.assertEqual(self.problems(), [])
+
+    def test_no_lakehouse_source_builds_a_model_value_by_hand(self):
+        self.write("helpers.c", "static LakehouseReadCost\nfake(void)\n{\n"
+                   "\tLakehouseReadCost c = {0.0, 1.0};\n\n\treturn c;\n}\n")
+        problems = self.assert_flagged(
+            "helpers.c:4: builds a LakehouseReadCost by hand; only lakehouse_read_cost "
+            "(read_planning.c) makes one")
+        # A function that returns one is not a file-scope variable.
+        self.assertFalse(any("outside a function" in problem for problem in problems), problems)
+
+    def test_a_header_function_cannot_price_a_path(self):
+        for body, fragment in (("\tp->total_cost *= 0.9;\n", "lakehouse.h:4: writes path cost write"),
+                               ("\treturn create_seqscan_path(root, rel, NULL, 0);\n",
+                                "lakehouse.h:4: builds create_seqscan_path")):
+            self.write("lakehouse.h", "static inline Path *\nshave(Path *p)\n{\n" + body + "}\n")
+            self.assert_flagged(fragment + "; a header must not carry a scan cost")
+        self.write("lakehouse.h", "typedef struct LakehouseNote\n{\n\tCost\t\ttotal_cost;\n} LakehouseNote;\n")
+        self.assertEqual(self.problems(), [])
+
+    def test_only_cores_names_are_cores(self):
+        # Core's constructors come from pathnode.h and its costers from cost.h;
+        # a face's own helper, or a name that merely ends in core's, is not one.
+        self.append("managed_scan.c", "\nstatic CustomPath *\ncreate_managed_scan_path(PlannerInfo *root)\n"
+                    "{\n\treturn my_create_seqscan_path(root, xcost_sort(my_seq_page_cost));\n}\n")
+        self.assertEqual(self.problems(), [])
+        self.assertIn("create_foreignscan_path", guard.PATH_CONSTRUCTOR.pattern)
+        self.assertNotIn("create_managed_scan_path", guard.PATH_CONSTRUCTOR.pattern)
+        self.edit("managed_scan.c", PLAIN_WRITE,
+                  "\tinitial_cost_hashjoin(root, &w, j, o, i, x, false);\n" + PLAIN_WRITE)
+        self.assert_flagged("managed_scan.c:13: calls initial_cost_hashjoin")
+
+    def test_loop_macros_inside_a_body_are_not_functions(self):
+        registered = dict(guard.PRICES_OTHER_WORK)
+        self.addCleanup(lambda: setattr(guard, "PRICES_OTHER_WORK", registered))
+        guard.PRICES_OTHER_WORK = {("helpers.c", "spool"): ("a test site", ("cpu_tuple_cost",))}
+        self.write("helpers.c", "static double\nspool(List *a, List *b)\n{\n\tdouble\t\tx = 0;\n\n"
+                   "\tforboth(la, a, lb, b)\n\t{\n\t\tx += cpu_tuple_cost;\n\t}\n"
+                   "\tdlist_foreach(iter, &head)\n\t{\n\t\tx += cpu_tuple_cost;\n\t}\n"
+                   "\treturn x;\n}\n")
+        self.assertEqual(self.problems(), [])
+
+    def test_lexical_edges_are_read_as_c(self):
+        target = "\tcpath = make_path(root, rel, cost);\n"
+        for write, fragment in (
+                # a char literal holding a quote does not open a string
+                ("\tif (c == '\"')\n\t\tpath->total_cost *= 0.9;\n\telse\n\t\tputs(\"x\");\n",
+                 "changes total_cost with '*='"),
+                ("\tpath->total_cost*=0.5;\n", "changes total_cost with '*='"),
+                ("\tpath->\n\t\ttotal_cost = 1;\n", "sets total_cost from '1'")):
+            self.write("managed_scan.c", MANAGED.replace(target, write + target))
+            self.assert_flagged(fragment)
+        # A member that shares a model value's name is not that value.
+        self.write("managed_scan.c", MANAGED.replace(target, "\tnote->cost = 1;\n\tnote.cost = 2;\n" + target))
+        self.assertEqual(self.problems(), [])
+        # A nested comma in an argument is not an argument boundary.
+        self.write("fdw_plan.c", FDW.replace("baserel->rows, 0,\n", "Max(1, baserel->rows), 0,\n"))
+        self.assertEqual(self.problems(), [])
+
+    def test_memcpy_to_a_cost_passes_and_pins_the_declared_limit(self):
+        self.edit("managed_scan.c", PLAIN_WRITE,
+                  PLAIN_WRITE + "\tmemcpy(&path->total_cost, &other, sizeof(Cost));\n")
+        self.assertEqual(self.problems(), [])
+
+    def test_a_prototype_is_not_a_definition(self):
+        # A prototype after its function's definition does not take the next
+        # function's body for its own.
+        self.edit("managed_scan.c", "static void\nlakehouse_managed_price_plain_reads",
+                  "void\t\tlakehouse_managed_rel_size(PlannerInfo *root, RelOptInfo *rel, RangeTblEntry *rte);\n\n"
+                  "static void\nlakehouse_managed_price_plain_reads")
+        self.assertEqual(self.problems(), [])
+
+    def test_cores_constructors_must_be_readable(self):
+        fake = Path(self.tempdir.name) / "fake"
+        header = fake / guard.PATH_HEADER
+        header.parent.mkdir(parents=True)
+        names = "".join(f"extern Path *create_x{i}_path(void);\n" for i in range(25))
+        self.addCleanup(lambda: setattr(guard, "REPO", guard.REPO))
+        repo, guard.REPO = guard.REPO, fake
+        try:
+            header.write_text(names)
+            with self.assertRaises(SystemExit):		# no create_foreignscan_path
+                guard._core_constructors()
+            header.write_text("extern ForeignPath *create_foreignscan_path(void);\n")
+            with self.assertRaises(SystemExit):		# too few to be core's header
+                guard._core_constructors()
+            header.write_text(names + "extern ForeignPath *create_foreignscan_path(void);\n")
+            self.assertIn("create_foreignscan_path", guard._core_constructors().pattern)
+        finally:
+            guard.REPO = repo
 
     def test_main_exits_nonzero_exactly_when_there_are_problems(self):
         with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()) as err:

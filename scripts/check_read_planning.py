@@ -14,7 +14,9 @@ types. It fails when:
     initial_cost_* and final_cost_* functions declared in core's
     src/include/optimizer/cost.h, so the list follows the tree;
   - a face builds a path with any core constructor (create_seqscan_path(),
-    create_tidscan_path(), ...). The two a face may call have their own
+    create_tidscan_path(), ...). The constructors are the create_*_path
+    functions declared in core's src/include/optimizer/pathnode.h, so a
+    face's own helper is not one. The two a face may call have their own
     rules: create_foreignscan_path must be given cost.startup_cost and
     cost.total_cost, and create_foreign_upper_path, the count path's flat
     cost, exactly the pair registered in FLAT_PATH_COSTS;
@@ -26,11 +28,18 @@ types. It fails when:
   - a face writes a LakehouseReadCost: a variable of that type is assigned
     only by `= lakehouse_read_cost(...)`, its members are never assigned, it
     is never initialized from anything else, no compound literal of the type
-    exists, and each declaration of the type declares one variable. The rule
-    follows declarations of the type, so a local named `cost` of another
-    type is not touched;
-  - a face calls lakehouse_read_cost with anything but a relation's own
-    `x->rows` and `x->pages`: the model's inputs are not adjusted per face;
+    exists, each declaration of the type declares one variable, and none is
+    declared outside a function. The rule follows declarations of the type,
+    so a local named `cost` of another type is not touched. Every other
+    lakehouse source is held to the same rule;
+  - a face adjusts the model's inputs: it calls lakehouse_read_cost with
+    anything but `x->rows` and `x->pages` of one `x` that is a pointer
+    parameter of its function, or it writes `x->rows`, `x->pages` or
+    `x->tuples` of such an `x` anywhere in the file. It passes
+    lakehouse_read_cost_partial a cost that is not a LakehouseReadCost of
+    its function, or writes a LakehousePartialShape (only
+    lakehouse_read_partial_shape fills one). A path's own `rows` is not an
+    input;
   - a face's entry point stops naming the model's calls in its own body (a
     call in another function does not count).
     lakehouse_GetForeignRelSize and
@@ -39,10 +48,13 @@ types. It fails when:
     call lakehouse_read_cost, lakehouse_read_partial_shape and
     lakehouse_read_cost_partial; lakehouse_managed_price_plain_reads must
     call lakehouse_read_cost;
-  - a macro in a face or in a lakehouse header assigns a path cost, aliases
-    one of the cost names (its body is just `total_cost`), pastes tokens
-    (`##`), or, taking parameters, contains a compound assignment or an
-    increment;
+  - a macro in a face or in a lakehouse header assigns a path cost, names a
+    cost member (`startup_cost`, `total_cost`) at all, aliases one of the
+    cost names (its body is just `total_cost`), builds a path with a core
+    constructor, pastes tokens (`##`), or, taking parameters, contains any
+    assignment or an increment;
+  - a lakehouse header writes a cost member or builds a path with a core
+    constructor, in an inline function or anywhere else;
   - any other lakehouse source prices something (names a cost setting, calls
     a core coster, builds a path with a core constructor or writes a member
     named startup_cost or total_cost) outside a function listed in
@@ -50,18 +62,21 @@ types. It fails when:
     allowed, or at file scope. Each listed function's allowed tokens must
     all still be used, so the registry stays exact;
   - read_planning.c or read_planning.h includes a face's header, by any
-    path (`"lakehouse_fdw.h"`, `"./lakehouse_fdw.h"`, `<...>`), or includes
-    anything it cannot read as a quoted or bracketed name (a macro). The
-    dependencies point from the faces to the model, never back.
+    path (`"lakehouse_fdw.h"`, `"./lakehouse_fdw.h"`, `<...>`), with `#`
+    or the digraph `%:`, or includes anything it cannot read as a quoted or
+    bracketed name, such as a macro (a trailing comment is not part of the
+    name). The dependencies point from the faces to the model, never back.
 
 What it is not: a proof. Text that is never compiled or never run is read as
 live: a call inside `#if 0`, `if (0)`, `sizeof(...)` or after an early return
 satisfies an entry point, and pricing there is refused like any other. Text
-cannot see through a pointer or memcpy to a cost, a name built at run time, a
-macro that expands into another file's macro, or code reached by an edit to a
-core header (which the core allowlist guards separately). It finds a function
-by PostgreSQL's layout (the name at the start of a line, the brace after the
-parameters), which the pre-commit pgindent check enforces. The behavioural
+cannot see through a pointer or memcpy to a cost or to the model's inputs, an
+input changed in another file, a name built at run time, a macro defined
+outside the lakehouse directory (in core's or a system header), or code
+reached by an edit to a core header (which the core allowlist guards
+separately). It finds a function by PostgreSQL's layout (at the top level,
+the name at the start of a line, the brace after the parameters), which the
+pre-commit pgindent check enforces. The behavioural
 proof of the model is in the tests: managed_fdw_parity (regress) and
 read-planning-check.py (CI) hold both faces to the model's numbers.
 """
@@ -75,6 +90,7 @@ import sys
 REPO = Path(__file__).resolve().parents[1]
 LAKE = Path("src/backend/access/lakehouse")
 COST_HEADER = Path("src/include/optimizer/cost.h")
+PATH_HEADER = Path("src/include/optimizer/pathnode.h")
 SHARED = ("read_planning.c", "read_planning.h")
 FACE_HEADERS = ("lakehouse_fdw.h", "lakehouse_tableam.h")
 MODEL = "lakehouse_read_cost"
@@ -96,6 +112,23 @@ def _core_costers():
 
 
 CORE_COSTERS = _core_costers()
+
+
+def _core_constructors():
+    """The path constructors core declares in its pathnode header."""
+    try:
+        text = (REPO / PATH_HEADER).read_text()
+    except OSError:
+        text = ""
+    names = sorted(set(re.findall(
+        r"^\s*extern\s+[A-Za-z_][\w \t]*?\**\s*\b(create_[a-z_0-9]+_path)\s*\(", text, re.M)))
+    if len(names) < 20 or "create_foreignscan_path" not in names:
+        raise SystemExit(f"check_read_planning: cannot read core's path constructors from "
+                         f"{PATH_HEADER}")
+    return re.compile(r"\b(" + "|".join(names) + r")\s*\(")
+
+
+PATH_CONSTRUCTOR = _core_constructors()
 
 # Per face: the functions that must go through the model, and the model calls
 # each must make.
@@ -154,7 +187,6 @@ COST_PARAMETERS = re.compile(
     r"cpu_operator_cost|parallel_tuple_cost|parallel_setup_cost|"
     r"recursive_worktable_factor|disable_cost)\b"
 )
-PATH_CONSTRUCTOR = re.compile(r"\b(create_[a-z_]+_path)\s*\(")
 # A write to a member named startup_cost or total_cost, through -> or '.'.
 COST_WRITE = re.compile(
     r"(?:->\s*|\.\s*)(startup_cost|total_cost)\s*"
@@ -162,12 +194,19 @@ COST_WRITE = re.compile(
     r"|(\+\+|--)\s*[\w.>\-\[\]]*?(?:->\s*|\.\s*)(startup_cost|total_cost)\b",
     re.S)
 READ_COST_DECL = re.compile(r"\bLakehouseReadCost\s+(\w+)")
+SHAPE_DECL = re.compile(r"\bLakehousePartialShape\s+\**\s*(\w+)")
+PARTIAL_COST = "lakehouse_read_cost_partial"
+PARTIAL_SHAPE = "lakehouse_read_partial_shape"
 BAD_INIT = re.compile(r"\bLakehouseReadCost\s+\w+\s*=(?!=)(?!\s*" + MODEL + r"\s*\()")
 COMPOUND_LITERAL = re.compile(r"\(\s*LakehouseReadCost\s*\)\s*\{")
 MODEL_CALL = re.compile(r"\s*" + MODEL + r"\s*\(")
 MACRO = re.compile(r"^[ \t]*#[ \t]*define\b(?:[^\n\\]|\\.)*", re.M | re.S)
+ALIAS = re.compile(r"[\s()\d]*(?:startup_cost|total_cost|cost)[\s()]*")
+COST_MEMBER = re.compile(r"\b(startup_cost|total_cost)\b")
+PLAIN_ASSIGNMENT = re.compile(r"(?<![=!<>+\-*/%&|^])=(?!=)")
 DIRECTIVE = re.compile(r"^[ \t]*#[^\n]*(?:\\\n[^\n]*)*", re.M)
-INCLUDE = re.compile(r"^[ \t]*#[ \t]*include\b", re.M)
+INCLUDE = re.compile(r"^[ \t]*(?:#|%:|\?\?=)[ \t]*include\b", re.M)
+COMMENT = re.compile(r"/\*.*?\*/|//.*")
 INCLUDED = re.compile(r'\s*(?:"([^"\n]+)"|<([^>\n]+)>)\s*$')
 TOKEN = re.compile(
     r'//[^\n]*|/\*.*?\*/|"(?:\\.|[^"\\\n])*"|\'(?:\\.|[^\'\\\n])*\'',
@@ -176,8 +215,7 @@ TOKEN = re.compile(
 # A function definition: the name, at the start of its line or after its
 # return type on the same line, then the parameters, then the brace.
 DEFINITION = re.compile(r"(?m)^[ \t]*(?:[A-Za-z_][\w \t]*?[\* \t]+)?([A-Za-z_]\w*)[ \t]*\(")
-NOT_FUNCTIONS = {"if", "while", "for", "switch", "return", "sizeof", "else", "do", "case",
-                 "foreach", "foreach_int", "foreach_ptr", "foreach_node"}
+NOT_FUNCTIONS = {"if", "while", "for", "switch", "return", "sizeof", "else", "do", "case"}
 
 
 def code_only(text):
@@ -212,10 +250,13 @@ def functions(code):
     definition from its name to its closing brace."""
     code = DIRECTIVE.sub(lambda m: re.sub(r"[^\n]", " ", m.group(0)), code)
     found = {}
+    depth, counted = 0, 0
     for match in DEFINITION.finditer(code):
+        depth += code.count("{", counted, match.start()) - code.count("}", counted, match.start())
+        counted = match.start()
         name = match.group(1)
-        if name in NOT_FUNCTIONS:
-            continue
+        if depth != 0 or name in NOT_FUNCTIONS:
+            continue						# inside a body: a statement, not a definition
         params_end = matching(code, match.end() - 1, "(", ")")
         body_start = params_end + (len(code[params_end:]) - len(code[params_end:].lstrip()))
         if not code[body_start:].startswith("{"):
@@ -292,14 +333,29 @@ def check_macros(name, code, problems):
         if COST_WRITE.search(text):
             problems.append(f"{where}: a macro assigns a path cost; read costs come from "
                             f"{MODEL} in read_planning.c")
+        elif COST_MEMBER.search(body) and not ALIAS.fullmatch(body):
+            problems.append(f"{where}: a macro names a cost member; read costs come from "
+                            f"{MODEL} in read_planning.c")
+        constructor = PATH_CONSTRUCTOR.search(body)
+        if constructor:
+            problems.append(f"{where}: a macro builds a path core prices "
+                            f"({constructor.group(1)})")
         if "##" in text:
             problems.append(f"{where}: a macro pastes tokens; a cost name cannot be "
                             f"assembled here")
-        if re.fullmatch(r"[\s()\d]*(?:startup_cost|total_cost|cost)[\s()]*", body):
+        if ALIAS.fullmatch(body):
             problems.append(f"{where}: a macro aliases a cost name")
         if parameters and re.search(r"[-+*/%]=|\+\+|--", body):
             problems.append(f"{where}: a macro that takes parameters contains a compound "
                             f"assignment or an increment")
+        elif parameters and PLAIN_ASSIGNMENT.search(body) and not COST_WRITE.search(text):
+            problems.append(f"{where}: a macro that takes parameters contains an assignment")
+
+
+def without_macros(code):
+    """`code` with every #define blanked, keeping line numbers: the macro
+    rules judge macros, the statement rules judge statements."""
+    return MACRO.sub(lambda m: re.sub(r"[^\n]", " ", m.group(0)), code)
 
 
 def declared_model_values(code, found, offset):
@@ -311,6 +367,39 @@ def declared_model_values(code, found, offset):
     return names
 
 
+def check_model_values(name, code, found, problems):
+    """A LakehouseReadCost is made only by the model, one per declaration, inside
+    a function, and never changed."""
+    for match in READ_COST_DECL.finditer(code):
+        statement = code[max(code.rfind(char, 0, match.start()) for char in ";{}") + 1:match.start()]
+        if statement.count("(") > statement.count(")"):
+            continue						# a parameter, of a definition or a prototype
+        if code[match.end():].lstrip().startswith("("):
+            continue						# a function's return type
+        if not any(body_start <= match.start() < end
+                   for _, end, _, body_start, _ in found.values()):
+            problems.append(f"{name}:{line_of(code, match.start())}: declares a "
+                            f"LakehouseReadCost outside a function; a model value lives in "
+                            f"the function that takes it from the model")
+            continue
+        end = code.find(";", match.end())
+        if len(split_top_level(code[match.start():end if end >= 0 else len(code)], ",")) > 1:
+            problems.append(f"{name}:{line_of(code, match.start())}: declares more than one "
+                            f"LakehouseReadCost in one declaration; declare each on its own")
+    for match in list(BAD_INIT.finditer(code)) + list(COMPOUND_LITERAL.finditer(code)):
+        problems.append(f"{name}:{line_of(code, match.start())}: builds a "
+                        f"LakehouseReadCost by hand; only {MODEL} (read_planning.c) "
+                        f"makes one")
+    for function, (_, _, params, _, body) in found.items():
+        for variable in set(READ_COST_DECL.findall(params + body)):
+            for write in writes_to(variable).finditer(params + body):
+                made = write.group(1) == "=" and MODEL_CALL.match(params + body, write.end())
+                if not made:
+                    problems.append(
+                        f"{function}: writes {variable} ('{' '.join(write.group(0).split())}'), and "
+                        f"a LakehouseReadCost is assigned only by = {MODEL}(...)")
+
+
 def check_face(name, code, problems):
     for number, line in enumerate(code.splitlines(), 1):
         for pattern, what in ((COST_PARAMETERS, "names"), (CORE_COSTERS, "calls")):
@@ -319,6 +408,7 @@ def check_face(name, code, problems):
                 problems.append(f"{name}:{number}: {what} {match.group(1)}; read costs "
                                 f"come from {MODEL} in read_planning.c")
     check_macros(name, code, problems)
+    code = without_macros(code)
 
     found = functions(code)
     for match in PATH_CONSTRUCTOR.finditer(code):
@@ -364,34 +454,49 @@ def check_face(name, code, problems):
                             f"{source.group(1)} is no LakehouseReadCost this function "
                             f"takes from the model")
 
-    for match in READ_COST_DECL.finditer(code):
-        statement = code[max(code.rfind(char, 0, match.start()) for char in ";{}") + 1:match.start()]
-        if statement.count("(") > statement.count(")"):
-            continue						# a parameter, of a definition or a prototype
-        end = code.find(";", match.end())
-        if len(split_top_level(code[match.start():end if end >= 0 else len(code)], ",")) > 1:
-            problems.append(f"{name}:{line_of(code, match.start())}: declares more than one "
-                            f"LakehouseReadCost in one declaration; declare each on its own")
-    for match in list(BAD_INIT.finditer(code)) + list(COMPOUND_LITERAL.finditer(code)):
-        problems.append(f"{name}:{line_of(code, match.start())}: builds a "
-                        f"LakehouseReadCost by hand; only {MODEL} (read_planning.c) "
-                        f"makes one")
-    for function, (_, _, params, _, body) in found.items():
-        for variable in set(READ_COST_DECL.findall(params + body)):
-            for write in writes_to(variable).finditer(params + body):
-                made = write.group(1) == "=" and MODEL_CALL.match(params + body, write.end())
-                if not made:
-                    problems.append(
-                        f"{function}: writes {variable} ('{' '.join(write.group(0).split())}'), and "
-                        f"a LakehouseReadCost is assigned only by = {MODEL}(...)")
+    check_model_values(name, code, found, problems)
 
     for match in re.finditer(rf"\b{MODEL}\s*\(", code):
         args = call_arguments(code, match.start())
+        line = line_of(code, match.start())
         rows = re.fullmatch(r"(\w+)->rows", args[0]) if args else None
         pages = re.fullmatch(r"(\w+)->pages", args[1]) if len(args) > 1 else None
         if not (len(args) == 2 and rows and pages and rows.group(1) == pages.group(1)):
-            problems.append(f"{name}:{line_of(code, match.start())}: calls {MODEL} with "
+            problems.append(f"{name}:{line}: calls {MODEL} with "
                             f"{args}, not a relation's own x->rows and x->pages")
+            continue
+        relation = rows.group(1)
+        enclosing = [params for start, end, params, _, _ in found.values()
+                     if start <= match.start() < end]
+        if not any(re.search(rf"\*\s*{relation}\s*(?:,|$)", params.strip() + ",")
+                   for params in enclosing):
+            problems.append(f"{name}:{line}: calls {MODEL} on {relation}, which is not a "
+                            f"pointer parameter of its function; the model reads the "
+                            f"relation the planner passed in")
+        inputs = re.compile(rf"(?<![\w.>]){relation}\s*->\s*(rows|pages|tuples)\s*"
+                            rf"(?:[-+*/%]?=(?!=)|\+\+|--)|(?:\+\+|--)\s*{relation}\s*->\s*"
+                            rf"(rows|pages|tuples)\b")
+        for write in inputs.finditer(code):
+            problems.append(f"{name}:{line_of(code, write.start())}: writes "
+                            f"{relation}->{write.group(1) or write.group(2)}, an input of "
+                            f"{MODEL}; the model reads the relation's own estimate")
+
+    for match in re.finditer(rf"\b{PARTIAL_COST}\s*\(", code):
+        args = call_arguments(code, match.start())
+        values = declared_model_values(code, found, match.start())
+        if len(args) != 4 or args[2] not in values:
+            problems.append(f"{name}:{line_of(code, match.start())}: passes {PARTIAL_COST} "
+                            f"the cost {args[2:3]}, not a LakehouseReadCost its function "
+                            f"takes from the model")
+    for function, (_, _, params, _, body) in found.items():
+        for shape in set(SHAPE_DECL.findall(params + body)):
+            written = re.compile(rf"(?<![\w.>]){shape}\s*(?:(?:\.|->)\s*\w+\s*)?"
+                                 rf"(?:[-+*/%]?=(?!=)|\+\+|--)"
+                                 rf"|(?:\+\+|--)\s*{shape}\b")
+            for write in written.finditer(params + body):
+                problems.append(f"{function}: writes the partial shape {shape} "
+                                f"('{' '.join(write.group(0).split())}'); only "
+                                f"{PARTIAL_SHAPE} fills it")
 
     for function, calls in ENTRY_POINTS[name].items():
         if function not in found:
@@ -408,6 +513,7 @@ def check_other(name, code, problems, registered):
             problems.append(f"{name}:{line_of(code, macro.start())}: a macro assigns a "
                             f"path cost; read costs come from {MODEL} in read_planning.c")
     found = functions(code)
+    check_model_values(name, without_macros(code), functions(without_macros(code)), problems)
     rest = code
     for function, (start, end, _, body_start, body) in found.items():
         tokens = pricing_tokens(body)
@@ -469,6 +575,11 @@ def check(root):
                     problems.append(f"{header.name}:{number}: {what} {match.group(1)}; a "
                                     f"header must not carry a scan cost (use read_planning.c)")
         check_macros(header.name, code, problems)
+        statements = without_macros(code)
+        for offset, kind, token in pricing_tokens(statements):
+            if kind in ("builds", "writes"):
+                problems.append(f"{header.name}:{line_of(code, offset)}: {kind} {token}; a "
+                                f"header must not carry a scan cost (use read_planning.c)")
 
     for name in SHARED:
         shared = lake / name
@@ -479,7 +590,7 @@ def check(root):
         code = code_only(text)
         for match in INCLUDE.finditer(code):
             line = line_of(code, match.start())
-            operand = INCLUDED.match(text[match.end():].split("\n", 1)[0])
+            operand = INCLUDED.match(COMMENT.sub(" ", text[match.end():].split("\n", 1)[0]))
             if operand is None:
                 problems.append(f"{name}:{line}: includes something other than a quoted or "
                                 f"bracketed header name; name the header")
