@@ -112,8 +112,9 @@ pub(crate) struct Origin {
     /// Warehouses whose config response carries storage keys with the
     /// prefix: a catalog that vends credentials.
     vend: Arc<Mutex<BTreeSet<String>>>,
-    /// Table routes the catalog refuses with 403.
-    refused: Arc<Mutex<BTreeSet<String>>>,
+    /// Table routes the catalog answers with an error status: 403 for a
+    /// refused grant, 5xx for a catalog in trouble.
+    refused: Arc<Mutex<BTreeMap<String, u16>>>,
     pub(crate) requests: Arc<Mutex<Vec<Served>>>,
 }
 
@@ -159,7 +160,7 @@ impl Origin {
             scripts: Arc::new(Mutex::new(BTreeMap::new())),
             revoked: Arc::new(AtomicBool::new(false)),
             vend: Arc::new(Mutex::new(BTreeSet::new())),
-            refused: Arc::new(Mutex::new(BTreeSet::new())),
+            refused: Arc::new(Mutex::new(BTreeMap::new())),
             requests: Arc::new(Mutex::new(Vec::new())),
         };
         let (routes, prefixes, objects, scripts, revoked, vend, refused, requests) = (
@@ -210,7 +211,12 @@ impl Origin {
                     Vec<u8>,
                     Option<String>,
                     Option<String>,
-                ) = if path == "/v1/config" {
+                ) = if let (true, Some(Answer::Status(status))) =
+                    (path.starts_with("/v1/"), &answer)
+                {
+                    // a scripted catalog failure
+                    (*status, Vec::new(), None, None)
+                } else if path == "/v1/config" {
                     let warehouse = query
                         .split('&')
                         .find_map(|pair| pair.strip_prefix("warehouse="))
@@ -232,8 +238,8 @@ impl Origin {
                         (false, None) => r#"{"defaults": {}, "overrides": {}}"#.to_string(),
                     };
                     (200, body.into_bytes(), None, None)
-                } else if refused.lock().unwrap().contains(&path) {
-                    (403, Vec::new(), None, None)
+                } else if let Some(status) = refused.lock().unwrap().get(&path).copied() {
+                    (status, Vec::new(), None, None)
                 } else if let Some(pointer) = routes.lock().unwrap().get(&path).cloned() {
                     (
                         200,
@@ -307,7 +313,15 @@ impl Origin {
 
     /// The catalog refuses the table route with 403, as a revoked grant.
     pub(crate) fn refuse(&self, route: &str) {
-        self.refused.lock().unwrap().insert(route.to_string());
+        self.fail(route, 403);
+    }
+
+    /// The catalog answers the table route with `status`.
+    pub(crate) fn fail(&self, route: &str, status: u16) {
+        self.refused
+            .lock()
+            .unwrap()
+            .insert(route.to_string(), status);
     }
 
     /// The catalog answers the table route again.
@@ -315,7 +329,6 @@ impl Origin {
         self.refused.lock().unwrap().remove(route);
     }
 
-    /// The catalog stops answering a table route: the table is gone (404).
     /// Make the catalog name another table-route prefix for `warehouse`, or
     /// none: a warehouse recreated or renamed behind one endpoint.
     pub(crate) fn set_prefix(&self, warehouse: &str, prefix: Option<&str>) {
@@ -326,6 +339,7 @@ impl Origin {
         };
     }
 
+    /// The catalog stops answering a table route: the table is gone (404).
     pub(crate) fn drop_route(&self, route: &str) {
         self.routes.lock().unwrap().remove(route);
     }

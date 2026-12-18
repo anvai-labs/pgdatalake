@@ -963,13 +963,18 @@ impl CatalogClient {
                 // a refused or missing table: whatever this backend learned
                 // of the catalog is not trusted by the next statement
                 Self::forget(key);
-                if asked {
+                // The config was lent or kept, not asked for now, and the
+                // catalog does not know the route: it may have moved the
+                // route since. Ask once more and load again; a second answer
+                // is the catalog's. A refusal, a timeout or a failing catalog
+                // is not retried: asking again would only double the wait.
+                let moved = !asked && matches!(error, crate::catalog::rest::RestError::NotFound(_));
+                if !moved {
                     return Err(crate::storage::StorageError::Config(error.to_string()));
                 }
-                // The config was lent or kept, not asked for now: the
-                // catalog may have moved its route since. Ask once more and
-                // load again; a second refusal is the catalog's answer.
-                let config = self.fetch_and_keep(key)?;
+                let Ok(config) = self.fetch_and_keep(key) else {
+                    return Err(crate::storage::StorageError::Config(error.to_string()));
+                };
                 self.share(key, &config);
                 match self.rest.load_table(namespace, table) {
                     Ok(lt) => Ok((lt, self.s3_client.merged(&config))),

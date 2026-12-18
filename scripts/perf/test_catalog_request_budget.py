@@ -5,8 +5,8 @@ import contextlib
 import io
 import unittest
 
-from catalog_request_budget import (MAX_SAMPLES, catalog_counts, compare, main, query_sql,
-                                    summarize_samples, table, totals)
+from catalog_request_budget import (MAX_SAMPLES, catalog_counts, compare, main, measure_database,
+                                    query_sql, summarize_samples, table, totals)
 
 
 def ledger(config, load):
@@ -97,6 +97,41 @@ class CompareTests(unittest.TestCase):
             compare(arm("tip", (5, 5), [(6, 10)]), other)
         with self.assertRaisesRegex(ValueError, "sample counts differ"):
             compare(arm("tip", (5, 5), [(6, 10), (6, 10)]), arm("branch", (1, 5), [(1, 10)]))
+
+
+class FakeCursor:
+    """Answers the runner's statements: the ledger is (1, 2) after every
+    window, and the query returns ``rows``."""
+
+    def __init__(self, rows):
+        self.rows, self.last = rows, None
+
+    def execute(self, text):
+        self.last = text
+
+    def fetchone(self):
+        if "request_stats()" in self.last:
+            return ['{"catalog_config_gets": 1, "catalog_load_table_gets": 2, "catalog_list_gets": 0}']
+        return ["x"]
+
+    def fetchall(self):
+        return self.rows
+
+
+class MeasureTests(unittest.TestCase):
+    def measured(self, rows):
+        with contextlib.redirect_stdout(io.StringIO()):
+            return measure_database(FakeCursor(rows), "sf1", "smoke", [96], 2, repr)["queries"][0]
+
+    def test_a_result_of_nulls_only_is_marked(self):
+        record = self.measured([(None, None)])
+        self.assertEqual([s["null_only"] for s in record["samples"]], [True, True])
+        self.assertEqual(record["plan"]["catalog_load_table_gets"], 2)
+
+    def test_a_result_with_a_value_is_not(self):
+        record = self.measured([(None, 3), (None, None)])
+        self.assertEqual([s["null_only"] for s in record["samples"]], [False, False])
+        self.assertEqual(len(record["samples"]), 2)
 
 
 if __name__ == "__main__":

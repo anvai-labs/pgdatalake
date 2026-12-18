@@ -1906,7 +1906,7 @@ lakehouse_stats_provider_init(void)
 
 	DefineCustomEnumVariable("lakehouse.stats_source",
 							 "Planner statistics of lakehouse foreign and managed tables.",
-							 "\"dynamic\" reads the snapshot's manifest metrics while planning, at one load-table request per table and the catalog's configuration once per plan or per backend, and falls back to recorded statistics for what they cannot supply; \"recorded\" uses pg_statistic as ANALYZE wrote it and makes no request while planning.",
+							 "\"dynamic\" reads the snapshot's manifest metrics while planning, at one load-table request per table and the catalog's configuration once per plan or, kept by the backend, at most once per ten minutes, and falls back to recorded statistics for what they cannot supply; \"recorded\" uses pg_statistic as ANALYZE wrote it and makes no request while planning.",
 							 &lakehouse_stats_source,
 							 LAKEHOUSE_STATS_DYNAMIC,
 							 stats_source_options,
@@ -1915,7 +1915,7 @@ lakehouse_stats_provider_init(void)
 
 	DefineCustomIntVariable("lakehouse.stats_memo_tables",
 							"Tables whose planner statistics this backend keeps.",
-							"A \"dynamic\" plan costs one load-table request per table, and nothing else, while the catalog answers the pointer the statistics were composed at; a commit moves the pointer and they are read again. Zero keeps nothing.",
+							"A \"dynamic\" plan costs its catalog requests (one load-table request per table, and the configuration when neither the plan nor the backend has it), and no metadata read, while the catalog answers the pointer the statistics were composed at; a commit moves the pointer and they are read again. Zero keeps nothing.",
 							&lakehouse_stats_memo_tables,
 							STATS_MEMO_DEFAULT_TABLES, 0, 65536,
 							PGC_USERSET, 0,

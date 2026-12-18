@@ -274,8 +274,9 @@ alters plans, rows or results; digests are identical across settings), I3
 (every performance claim carries the counters and the paired protocol) and
 I4 (every reuse behavior is behind a GUC that defaults to today's behavior).
 The two settings of slices 1 and 2 left that default by the owner's decision
-(§9; spec 21's Superseded section has the entry); I4 binds every later
-setting.
+(§9; spec 21's Superseded section has the entry), and so did
+`lakehouse.cache_catalog_config` on 2026-12-17 (§4, §9; a second entry
+there); I4 binds every later setting.
 
 Three rules make the reuse tiers satisfy them:
 
@@ -474,13 +475,17 @@ first scan of a table loads the table and reads the metadata and the
 manifests afresh ("What changes for rows" above).
 
 A kept answer can go stale, and two rules bound that. A load-table request
-that fails under a configuration the walk did not ask for itself — kept by
-the backend or lent by the statement or the planning cycle — drops what
-the backend kept, asks for the configuration again and loads once more,
-in the same walk: a catalog that moved its route (a warehouse recreated
+that fails drops what the backend kept. When it failed under a
+configuration the walk did not ask for itself — kept by the backend or lent
+by the statement or the planning cycle — and the catalog answered that it
+does not know the route (404), the walk asks for the configuration again
+and loads once more: a catalog that moved its route (a warehouse recreated
 under a new prefix, or no prefix) is followed at once, and a table the
-catalog refuses or no longer knows costs that walk one configuration and
-one more load-table request before it fails as before. A fresh answer
+catalog no longer knows costs that walk one configuration and one more
+load-table request before it fails as before, with the catalog's first
+answer if the second configuration request fails. A refusal, a timeout and
+a failing catalog are not retried: asking again would double the wait the
+statement cannot cancel (module 06d), and they cost what they cost before. A fresh answer
 sets the client's route prefix, also to none. A change of the catalog's
 storage settings (`s3.endpoint`, `s3.region`, path style) shows in no
 load-table answer, so a kept configuration is used for ten minutes at
@@ -496,7 +501,7 @@ every walk that finds no configuration in a scope asks, as before; the baseline
 formula of §2 (S configuration and S load-table requests per statement) is
 that shape, and the smoke pins it (`SETTINGS`).
 
-**Measured** (2026-12-17, [receipt](modules/fixtures/catalog-request-budget-2026-12-17.json), `scripts/perf/catalog_request_budget.py`). 7 TPC-DS queries (q4, q14, q72 and q96 at SF10; q4, q68 and q73 at SF1, every one returning rows), one backend per scale, default settings, EXPLAIN and then three executions each, tip `19aab52b86e` against this change, the change's arm first. Planning alone: 44 configuration and 44 load-table requests before, 2 and 44 after (the first plan of each backend asks once). The 21 executions, their own planning included: 153 configuration and 264 load-table requests before, 0 and 264 after. A statement over T tables went from T + 1 configuration and 2T load-table requests to none and 2T. Median times are unchanged within the samples' spread: this catalog answers in milliseconds, so the change is in requests, which a remote or metered catalog charges for.
+**Measured** (2026-12-17, [receipt](modules/fixtures/catalog-request-budget-2026-12-17.json), `scripts/perf/catalog_request_budget.py`). 7 TPC-DS queries (q4, q14, q72 and q96 at SF10; q4, q68 and q73 at SF1, every one returning rows), one backend per scale, default settings, EXPLAIN and then three executions each, tip `19aab52b86e` against this change, the change's arm first. Planning alone: 44 configuration and 44 load-table requests before, 2 and 44 after (the first plan of each backend asks once). The 21 executions, their own planning included: 153 configuration and 264 load-table requests before, 0 and 264 after. A statement over T tables went from T + 1 configuration and 2T load-table requests to none and 2T. Median times are unchanged within the samples' spread: this catalog answers in milliseconds, so the change is in requests, which a remote or metered catalog charges for. No cost is claimed (RULES §10.1): the run was local, with no billed or modeled launch, so the launch shape, rates and running interval are missing inputs.
 
 ### Scoped PostgreSQL reads · proposed 2026-12-13
 
@@ -1220,7 +1225,9 @@ observation under REPEATABLE READ.
   the off arm set explicitly against the defaults, measured on the commit of
   an identical patch before the branch's later rebases
 - The way back to the defaults and the `default` arm's premise (§9): the
-  smoke's w13 and its `default` arm, both in CI
+  smoke's w13 and its `default` arm, both in CI;
+  for `lakehouse.cache_catalog_config`, `fdw-dynamic-stats-check.py`'s four
+  ways back, in CI
 - A table of 56 small files, scanned once and twice (§9):
   [paired receipt](modules/fixtures/reader-reuse-many-files-paired.json);
   the drill's own premise check and its no-probe assertion, in CI
@@ -1228,9 +1235,20 @@ observation under REPEATABLE READ.
 ## 9. The defaults (2026-12-06)
 
 `lakehouse.reuse_scope` is `statement` and `lakehouse.skip_file_head` is `on`
-in a session that sets neither; `lakehouse.cache_catalog_config` is `on`
-(2026-12-17, §4). The owner decided this on the evidence
+in a session that sets neither. The owner decided this on the evidence
 below. A session that wants the earlier behavior sets one or both off.
+
+`lakehouse.cache_catalog_config` is `on` in a session that does not set it,
+by the owner's decision of 2026-12-17 on its own evidence: the
+[receipt](modules/fixtures/catalog-request-budget-2026-12-17.json) of §4,
+where 21 statements made 153 configuration requests before and none after,
+the same load-table requests and the same rows. It adds no request. A
+session sets it off. Its ways back to the default — `RESET`,
+`SET ... = DEFAULT`, and the end of a transaction that set it off locally,
+by a rollback or by a commit — are each held to an empty memory that is in
+use again on the next plan (`fdw-dynamic-stats-check.py`, in CI); the
+smoke pins it off in every arm through `SETTINGS`, so the paragraphs below
+cover the two older settings only.
 
 Three ways back need no restart, and each must return to the defaults in the
 core as well as in the setting: `RESET`, `SET ... = DEFAULT` (one path in

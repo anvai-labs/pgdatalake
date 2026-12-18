@@ -118,8 +118,8 @@ LEDGERS = ("SELECT lakehouse.request_stats()::text; "
            "SELECT head_gets, whole_gets, range_gets, whole_bytes, range_bytes "
            "FROM lakehouse.origin_stats();")
 # The ledgers here are the reader's. A plan reads the snapshot's manifest
-# metrics by default (module 06d), which would add two catalog requests per
-# table to every statement and, on a backend's first look, one walk: so every
+# metrics by default (module 06d), which would add a load-table request per
+# table, and a configuration request when nothing kept one, to every statement and, on a backend's first look, one walk: so every
 # backend of this fixture plans on the recorded source, in every arm. The
 # `default` arm's premise is about the three reuse settings, which it still
 # sets nowhere.

@@ -12,7 +12,7 @@ query:
 
 The backend's first statement is the only one expected to ask for the
 catalog's configuration once the backend keeps it, so the order of the
-queries is part of the record. ``--compare`` merges the files of two arms of
+queries is part of the record. ``compare`` merges the files of two arms of
 one cluster into one receipt: the totals of configuration and load-table
 requests per window, the request counts of each query, and the median and
 min–max wall time per arm, with the result digests checked equal.

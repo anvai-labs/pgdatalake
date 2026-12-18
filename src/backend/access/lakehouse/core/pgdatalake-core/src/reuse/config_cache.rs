@@ -140,7 +140,8 @@ mod tests {
     use crate::reuse::meter::RequestCounters;
     use crate::reuse::scope::{self, ReuseScope};
     use crate::reuse::test_origin::{
-        counted, table_objects, Origin, DEFAULT_ROUTE, DEFAULT_WAREHOUSE, METADATA,
+        counted, table_objects, Answer, Origin, DEFAULT_KEY, DEFAULT_ROUTE, DEFAULT_WAREHOUSE,
+        METADATA,
     };
 
     fn catalog(config: u64, load_table: u64) -> RequestCounters {
@@ -275,6 +276,67 @@ mod tests {
             catalog(1, 1),
             "the config is asked for again after the refusal"
         );
+    }
+
+    /// Only a route the catalog does not know is asked about again: a
+    /// refusal (403) or a catalog in trouble (503) under a kept config costs
+    /// the one load-table request it always cost, and no second walk.
+    #[test]
+    fn only_a_missing_route_is_asked_about_again() {
+        for status in [403, 503] {
+            let origin = Origin::start(table_objects(), METADATA);
+            scope::set_mode(ReuseScope::Statement);
+            set_enabled(true);
+
+            scope::enter(1);
+            let first = origin.scan("", "secret-a", None).2;
+            scope::leave(1);
+            origin.fail(DEFAULT_ROUTE, status);
+            let mark = origin.mark();
+            scope::enter(2);
+            let failed = origin.scan_named("", "secret-a", "events");
+            scope::leave(2);
+            let served = origin.since(mark);
+            let configs = served
+                .iter()
+                .filter(|s| s.path.starts_with("/v1/config"))
+                .count();
+            let loads = served.iter().filter(|s| s.path == DEFAULT_ROUTE).count();
+
+            assert_eq!(first, catalog(1, 1));
+            assert!(failed.is_none(), "{status} fails the walk");
+            assert_eq!((configs, loads), (0, 1), "{status} is not retried");
+        }
+    }
+
+    /// A missing route whose second config request fails reports the
+    /// catalog's first answer, the missing table, not the config failure.
+    #[test]
+    fn a_failed_second_config_request_keeps_the_load_error() {
+        let origin = Origin::start(table_objects(), METADATA);
+        scope::set_mode(ReuseScope::Statement);
+        set_enabled(true);
+
+        scope::enter(1);
+        let first = origin.scan("", "secret-a", None).2;
+        scope::leave(1);
+        origin.drop_route(DEFAULT_ROUTE);
+        origin.script("/v1/config", Answer::Status(503));
+        scope::enter(2);
+        let error = origin
+            .client_in(DEFAULT_WAREHOUSE, DEFAULT_KEY, "", "secret-a")
+            .scan_table(&["analytics"], "events", None, None)
+            .map(|_| ())
+            .expect_err("the table is gone");
+        scope::leave(2);
+
+        assert_eq!(first, catalog(1, 1));
+        let error = error.to_string();
+        assert!(
+            error.contains("404") || error.to_lowercase().contains("not found"),
+            "{error}"
+        );
+        assert!(!error.contains("503"), "{error}");
     }
 
     /// The config belongs to one catalog and bearer token: another token

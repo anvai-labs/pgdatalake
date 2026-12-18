@@ -617,6 +617,24 @@ def main():
                     run("SET lakehouse.cache_catalog_config = on")
                     ledger(one_table, (2, 0), "on again, the memory starts empty")
                     ledger(one_table, (1, 0), "the memory is back in use")
+                    # Every way back to the default reaches the core (spec 23
+                    # §9): the memory is emptied when the setting turns and is
+                    # in use again after it. Inside a transaction that sets it
+                    # off locally, two plans in a row both ask.
+                    for way in ("RESET lakehouse.cache_catalog_config",
+                                "SET lakehouse.cache_catalog_config = DEFAULT"):
+                        run("SET lakehouse.cache_catalog_config = off")
+                        run(way)
+                        ledger(one_table, (2, 0), f"{way}: the memory starts empty")
+                        ledger(one_table, (1, 0), f"{way}: the memory is in use")
+                    for end in ("ROLLBACK", "COMMIT"):
+                        run("BEGIN")
+                        run("SET LOCAL lakehouse.cache_catalog_config = off")
+                        ledger(one_table, (2, 0), f"off locally before {end}")
+                        ledger(one_table, (2, 0), f"off locally before {end}, again")
+                        run(end)
+                        ledger(one_table, (2, 0), f"after {end}: the memory starts empty")
+                        ledger(one_table, (1, 0), f"after {end}: the memory is in use")
                     receipt["memo_requests"] = {"first": [2, 22], "hit": [1, 0]}
 
                     # The snapshot the table is at now, twenty files in.
