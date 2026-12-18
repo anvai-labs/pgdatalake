@@ -107,10 +107,19 @@ def gather_is_inner(plan, outer_rel, inner_rel):
 PUSHED = "SELECT count(*), sum(score) FROM events WHERE label = 'g1'"
 
 
-def suspended_portal_values(db, sql_text, rows_per_execute, max_executes):
+PORTAL_PARALLEL_OPTIONS = ("-c max_parallel_workers_per_gather=2 -c parallel_setup_cost=0 "
+                           "-c parallel_tuple_cost=0 -c min_parallel_table_scan_size=0")
+PORTAL_SERIAL_OPTIONS = "-c max_parallel_workers_per_gather=0"
+
+
+def suspended_portal_values(db, sql_text, rows_per_execute, max_executes,
+                            options=PORTAL_PARALLEL_OPTIONS, before_first_execute=None):
     """Run one SELECT of a single integer column through the extended protocol,
     suspended by Execute with a row limit (inside an explicit transaction, on
-    a named portal), and return every value the server delivered."""
+    a named portal), and return every value the server delivered. `options`
+    are the connection's startup settings. `before_first_execute`, when
+    given, runs between the message that binds the portal and the first
+    Execute, where another engine's commit would fall."""
     def msg(t, body):
         return t + struct.pack("!I", len(body) + 4) + body
 
@@ -120,9 +129,8 @@ def suspended_portal_values(db, sql_text, rows_per_execute, max_executes):
     sock = socket.socket(socket.AF_UNIX)
     sock.settimeout(120)
     sock.connect(f"{os.environ['PGHOST']}/.s.PGSQL.{os.environ['PGPORT']}")
-    settings = "-c max_parallel_workers_per_gather=2 -c parallel_setup_cost=0 -c parallel_tuple_cost=0 -c min_parallel_table_scan_size=0"
     payload = (cstr("user") + cstr(os.environ["PGUSER"]) + cstr("database") +
-               cstr(db) + cstr("options") + cstr(settings) + b"\0")
+               cstr(db) + cstr("options") + cstr(options) + b"\0")
     sock.sendall(struct.pack("!II", 8 + len(payload), 196608) + payload)
 
     def read_exact(n):
@@ -162,6 +170,8 @@ def suspended_portal_values(db, sql_text, rows_per_execute, max_executes):
                  msg(b"B", cstr("p") + cstr("") + struct.pack("!h", 0) * 3) +
                  msg(b"S", b""))
     drain()
+    if before_first_execute is not None:
+        before_first_execute()
     values, ends = [], []
     for _ in range(max_executes):
         sock.sendall(msg(b"E", cstr("p") + struct.pack("!I", rows_per_execute)) + msg(b"S", b""))
@@ -629,6 +639,40 @@ def exercise(db, directory):
              "refetch per stored object", walked)
         assert sql(db, PARALLEL + validate + SCAN) == serial
         receipt["validated_reuse_composes"] = 2 * len(metadata)
+
+        # 5c. A serial managed scan opens at its first fetch. A portal bound
+        #     in one client message and first executed in a later one takes
+        #     the planning cycle's load-table answer then (spec 23 §4): one
+        #     load, Bind's, and the table as Bind planned it, though the
+        #     catalog answered a commit in between. A build that discards a
+        #     paused statement's untaken answers loads again at the first
+        #     Execute and reads the committed table.
+        later = directory / "later"
+        later.mkdir()
+        later_location = f"s3://warehouse/{db}-later"
+        analyze.materialize(later, later_location, table_uuid, files=files + 1, rows_per_file=rows_per_file)
+        objects.update({f"/warehouse/{db}-later/{p.name}": p.read_bytes() for p in later.iterdir()})
+        committed = json.dumps({"metadata-location": f"{later_location}/metadata.json",
+                                "metadata": json.loads((later / "metadata.json").read_bytes())}).encode()
+
+        def commit():
+            objects[route] = committed
+
+        loads_before = sum(1 for (m, p) in calls if m == "GET" and p == route)
+        try:
+            # 700 rows an Execute: the committed table needs 401, so a build
+            # that reads it completes here and fails the pins below by name
+            values, ends = suspended_portal_values(db, "SELECT score FROM events", 700, 600,
+                                                   options=PORTAL_SERIAL_OPTIONS,
+                                                   before_first_execute=commit)
+        finally:
+            objects[route] = inline
+        taken = sum(1 for (m, p) in calls if m == "GET" and p == route) - loads_before
+        assert sorted(values) == all_scores, ("the table as Bind planned it", len(values), total)
+        assert ends[-1] == "complete", ends[-3:]
+        assert taken == 1, ("Bind plans the one load; the first Execute takes it", taken)
+        assert sql(db, SERIAL + SCAN) == serial
+        receipt["serial_portal_first_fetch"] = {"loads": taken, "rows": len(values)}
 
         sql(db, "DROP TABLE evst; DROP TABLE tiny; DROP TABLE events2; DROP TABLE eventssmall")
     # 6. The ExecutorRun hook runs for every parallel statement of every

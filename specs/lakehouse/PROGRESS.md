@@ -249,11 +249,11 @@ planning made 44 load-table requests throughout, and 2 configuration
 requests after #421. Every result matched.
 [Receipts](modules/fixtures/catalog-request-budget-2026-12-17.json)
 ([2026-12-18](modules/fixtures/catalog-request-budget-2026-12-18.json)).
-No time or cost is claimed: both runs shared the workstation with other
-work. Bounds: a count cursor through a pulled-up subquery reads the table
-as DECLARE planned it, while the direct count cursor loads at its FETCH;
-no fixture yet pins a serial managed scan taking the answer at its first
-fetch in a later message.
+No time or cost is claimed (RULES §10.1): the 2026-12-18 run shared the
+workstation with other sessions' work, the 2026-12-17 times were not
+tested for a change, and neither run had a billed or modeled launch.
+Bounds: a count cursor through a pulled-up subquery reads the table as
+DECLARE planned it, while the direct count cursor loads at its FETCH.
 
 2026-12-15 UTC · [Correlated-aggregate pullup through query wrappers (#356)](https://github.com/anvai-labs/pgdatalake/pull/356).
 After a statement-wide volatility check, the rewrite descends through

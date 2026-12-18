@@ -563,13 +563,13 @@ table they were handed at the pointer the DECLARE or the Bind planned; a
 count cursor sees a commit made in between only when nothing was handed
 to it. PostgreSQL takes such a statement's snapshot there too, and the
 answers end with the statement, at the latest with its transaction. A
-pointer whose metadata can
-no longer be read is loaded afresh, whatever the error; a failure a fresh
-load cannot cure (refused storage credentials, a corrupt file) thus costs
-one more load-table request and a second read, and the second error is the
-one reported. Data files expired between the planning and the first fetch
-fail the read as they would fail any reader of that snapshot. A statement
-over T tables thus makes T load-table requests.
+pointer whose metadata can no longer be read is loaded afresh, whatever
+the error; a failure a fresh load cannot cure (refused storage
+credentials, a corrupt file) thus costs one more load-table request and a
+second read, and the second error is the one reported. Data files expired
+between the planning and the first fetch fail the read as they would fail
+any reader of that snapshot. A statement over T tables thus makes T
+load-table requests.
 
 Nothing is adopted by:
 
@@ -612,10 +612,12 @@ direct count makes none at DECLARE and one at its FETCH, counting the row
 committed in between. A cursor over the same count through a subquery
 makes one at DECLARE and none at its FETCH, and does not count that row;
 run as one statement, that count makes one load.
-`managed-parallel-check.py` pins a managed portal bound in one message and
-executed in later ones to the planning's loads only; a take at executor
-start satisfies that pin, and no fixture yet pins a serial managed scan
-taking the answer at its first fetch in a later message.
+`managed-parallel-check.py` pins a parallel managed portal, bound in one
+message and executed in later ones, to the planning's loads only, which a
+take at executor start satisfies. It also pins a serial one: bound in one
+message and first executed in a later one, its scan opens at that Execute
+and takes the planning's load there, one load in all, and reads the table
+as Bind planned it, though the catalog answered a commit in between.
 
 **Measured** (2026-12-18, [receipt](modules/fixtures/catalog-request-budget-2026-12-18.json),
 `scripts/perf/catalog_request_budget.py`). The same 7 TPC-DS queries as
