@@ -70,7 +70,8 @@ its executor still reads the metadata and rechecks retained manifests as
 above. A prepared plan run again, a statement started in a later client
 message than its planning, and the plan made before an error a
 subtransaction caught load afresh; a cursor's scan takes the answer when
-it opens, which for a managed scan is its first fetch.
+it opens: a serial managed scan at its first fetch, the leader of a
+parallel plan at executor start.
 
 ## What a table's attribute receives
 

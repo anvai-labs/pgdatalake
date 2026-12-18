@@ -29,7 +29,7 @@ use uuid::Uuid;
 
 use crate::catalog::metadata::{Schema, SnapshotSelector, TableMetadata};
 use crate::catalog::rest::RestCatalog;
-use crate::catalog::types::{CatalogConfig, LoadTableResult};
+use crate::catalog::types::CatalogConfig;
 use crate::reuse::authority::ReadAuthority;
 use crate::scan::{open_for, ScanPlan, ScanPredicate};
 use crate::storage::{parse_location, Location, S3Options, StorageError, StorageIo};
@@ -69,10 +69,11 @@ thread_local! {
         const { RefCell::new(BTreeMap::new()) };
 }
 
-/// One table's load-table answer as a planning walk received it, with the
-/// storage options its catalog configuration merged.
+/// What a planning walk keeps of one table's load-table answer, with the
+/// storage options its catalog configuration merged: the metadata pointer.
+/// The statement that takes it reads the metadata at that pointer itself.
 pub(crate) struct PlannedLoad {
-    pub(crate) table: LoadTableResult,
+    pub(crate) pointer: String,
     pub(crate) s3: S3Options,
 }
 
@@ -355,14 +356,15 @@ pub(crate) fn leave_plan() {
     }
 }
 
-/// Keep a planning walk's load-table answer under the table's observation
-/// key (spec 23 §4): only in a sharing planning cycle the host runs with no
-/// statement running, the one that plans the statement that starts next.
-pub(crate) fn remember_plan_load(key: [u8; 32], table: LoadTableResult, s3: S3Options) {
+/// Keep a planning walk's load-table answer, its metadata pointer, under
+/// the table's observation key (spec 23 §4): only in a sharing planning
+/// cycle the host runs with no statement running, the one that plans the
+/// statement that starts next.
+pub(crate) fn remember_plan_load(key: [u8; 32], pointer: String, s3: S3Options) {
     if in_a_statement() || !plan_open() {
         return;
     }
-    let load = Arc::new(PlannedLoad { table, s3 });
+    let load = Arc::new(PlannedLoad { pointer, s3 });
     with_plan(|scope| {
         if scope.loads.len() < CAPACITY {
             scope.loads.insert(key, load);

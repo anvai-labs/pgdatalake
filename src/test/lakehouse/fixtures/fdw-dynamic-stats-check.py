@@ -738,26 +738,57 @@ def main():
                     assert loads == 3, ("plan and run, the refused cursor's plan, "
                                         "then the cached plan's own load", loads)
 
-                    # A foreign scan of rows opens at DECLARE and takes its
-                    # answer there. A whole-table count opens at its first
-                    # FETCH, but its planning reads no statistics, so nothing
-                    # is handed to it: the FETCH, in a later message, loads
-                    # afresh and counts the row committed since DECLARE.
-                    # (A managed scan, which opens at its first fetch, takes
-                    # the plan's answer then: managed-parallel-check.py.)
-                    rows = int(run("SELECT count(*) FROM pdim")[0])
+                    # A scan takes the answer when it opens. A foreign scan
+                    # of rows opens at DECLARE, in the message that planned
+                    # it: one load there, none at a FETCH in a later message,
+                    # and the table as DECLARE planned it.
                     run("BEGIN")
                     (configs, declared), _ = catalog_ledger(
-                        "DECLARE handoff_c CURSOR FOR SELECT count(*) FROM pdim")
+                        "DECLARE handoff_c CURSOR FOR SELECT max(item_sk) FROM pdim")
                     trino(f"INSERT INTO {dim} VALUES (6000, 'later')")
                     (configs, fetched), out = catalog_ledger("FETCH handoff_c")
                     run("COMMIT")
-                    assert (declared, fetched) == (0, 1), ("the count loads at FETCH", declared, fetched)
+                    assert (declared, fetched) == (1, 0), ("a rows cursor takes at DECLARE",
+                                                          declared, fetched)
+                    assert "5000" in out and "6000" not in out, ("the pointer DECLARE planned", out)
+
+                    # A whole-table count opens at its first FETCH. The direct
+                    # shape plans no statistics walk, so nothing is handed to
+                    # it: the FETCH, in a later message, loads afresh and
+                    # counts the row committed since DECLARE.
+                    rows = int(run("SELECT count(*) FROM pdim")[0])
+                    counted = "SELECT count(*) FROM pdim"
+                    run("BEGIN")
+                    (configs, declared), _ = catalog_ledger(f"DECLARE handoff_c CURSOR FOR {counted}")
+                    trino(f"INSERT INTO {dim} VALUES (7000, 'later')")
+                    (configs, fetched), out = catalog_ledger("FETCH handoff_c")
+                    run("COMMIT")
+                    assert (declared, fetched) == (0, 1), ("the direct count is handed nothing",
+                                                          declared, fetched)
                     assert out == [str(rows + 1)], ("it counts the row committed since DECLARE", rows, out)
+
+                    # The same count through a subquery is walked: its range
+                    # table keeps the pulled-up subquery's entry. It is handed
+                    # the answer and takes it at its FETCH, in a later
+                    # message: it counts the table as DECLARE planned it. Run
+                    # as one statement, it makes planning's one load.
+                    through = "SELECT count(*) FROM (SELECT * FROM pdim) s"
+                    run("BEGIN")
+                    (configs, declared), _ = catalog_ledger(f"DECLARE handoff_c CURSOR FOR {through}")
+                    trino(f"INSERT INTO {dim} VALUES (8000, 'later')")
+                    (configs, fetched), out = catalog_ledger("FETCH handoff_c")
+                    run("COMMIT")
+                    assert (declared, fetched) == (1, 0), ("a count through a subquery takes at FETCH",
+                                                          declared, fetched)
+                    assert out == [str(rows + 1)], ("the pointer DECLARE planned", rows, out)
+                    (configs, loads), out = catalog_ledger(through)
+                    assert loads == 1 and out == [str(rows + 2)], ("one statement, one load, the commit seen",
+                                                                   loads, out)
                     receipt["plan_handoff_loads"] = {"one_table": 1, "two_tables": 2,
                                                      "cached_plan_again": 1, "bind_select": 1,
                                                      "bind_dml": 2, "caught_error": 3,
-                                                     "count_cursor": [0, 1]}
+                                                     "cursor_rows": [1, 0], "count_cursor": [0, 1],
+                                                     "count_cursor_subquery": [1, 0]}
 
                 # The metadata moved with that commit; the recording did not.
                 assert scan_rows(name, RECORDED, "SELECT k FROM wide") == ROWS
