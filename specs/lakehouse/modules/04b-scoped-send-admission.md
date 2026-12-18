@@ -339,16 +339,16 @@ The two barriers above cover a crash on the same server, and a bound send
 is safe against one. The POST follows the authorization commit, and that
 commit is synchronous-local, so a crash on the same server sends nothing
 twice: before the commit nothing has been sent, and after it a retained
-attempt lets lookup finish. A lost tail is different. An archive restore,
-the promotion of a standby that had not received the last WAL, or the
-restore a lost volume forces returns the ledger to an earlier point while
-S1 keeps what the lost stretch committed.
+attempt keeps the operation lookup-only. A lost tail is different. An
+archive restore, the promotion of a standby that had not received the last
+WAL, or the restore a lost volume forces returns the ledger to an earlier
+point while S1 keeps what the lost stretch committed.
 
 A bound send writes locally in this order:
 
 | Step | What commits locally |
 | --- | --- |
-| L1 | The captured rows: sealed segments |
+| L1 | The captured rows: sealed segments, in the insert's own transaction |
 | L2 | The claim: `publication_claims` and its `publication_members` |
 | L3 | The attempt and the authorization: the retained request and its digests |
 | — | The catalog commit: a carrier |
@@ -358,27 +358,30 @@ Where a lost tail ends decides the rest:
 
 | The tail ends | The ledger afterwards | Outcome today |
 | --- | --- | --- |
-| before L1 | The segments are gone and their ids are issued again | The carrier has no local evidence |
+| before L1 | The segments are gone with the tail and their ids are issued again | The carrier has no local evidence; the rows are sent again only if the application re-applies them |
 | between L1 and L2 | The segments are present and unclaimed | A new claim sends them again: duplicate rows |
 | between L2 and L3 | The claim is present and its attempt is not | The dispatcher sends the operation again: duplicate rows |
 | between L3 and L4 | The attempt is present | Lookup reconciliation finalizes it |
 
-A bound carrier carries its operation id and `pgdatalake.input-sha256`, the
-digest of its whole member list, and no ledger and no segment. So in the
+A bound carrier carries its operation id, `pgdatalake.input-sha256` (the
+digest of its whole member list) and
+`pgdatalake.manifest-list-sha256`, and no ledger and no segment. So in the
 first three cases nothing tells the dispatcher that the catalog already
-holds these rows, and they are sent twice.
+holds these rows.
 
-**Reads are affected in the same three cases.** The managed read certifies
-each pin against local rows: exactly one attempt whose claim verified at
-that snapshot, whose expected parent is the pin before it and whose members
-hash to the claim's input digest (`get_managed_read_additions`). The
-carried snapshot has no attempt, so the chain breaks there and
-`select_compatible_pin` reads at the newest certified pin below it. The
-carrier's rows are committed in the table and invisible to reads, and the
-second copy lands above the same break, so it stays invisible too. The
-read anchor is immutable, so the chain is not healed. Today recovery is the
-operator's decision [06i](06i-lake-compute-topology.md#writer-sequence)
-names, and no procedure performs it.
+**Reads stop advancing in the same three cases.** The managed read
+certifies each pin against local rows: exactly one attempt whose claim
+verified at that snapshot, whose expected parent is the pin before it and
+whose members hash to the claim's input digest
+(`get_managed_read_additions`). The carried snapshot has no attempt, so the
+chain breaks there and `select_compatible_pin` reads at the newest certified
+pin below it. From then on every bound publish lands in the overlay only,
+up to the managed read's visible-segment limit, as [15 §4.3.2](../15-staged-writes-and-caching.md#432-legacy-segments-beside-bound-relations-the-two-remaining-gaps-201)
+says of an uncertified carrier. Rows whose segments left with the tail are
+committed in the table and absent from reads. The read anchor is
+immutable, so the chain is not healed. Today recovery is the operator's
+decision [06i](06i-lake-compute-topology.md#writer-sequence) names, and no
+procedure performs it.
 
 **Proposed decision (2026-12-18).** Four stages, each landing on its own
 and useful alone. Until the last lands, 06i's hold after a lost-tail
@@ -387,35 +390,48 @@ recovery stands.
 1. **Adopt or refuse.** Before an operation's first attempt, with the
    table metadata `prepare` has already loaded, the dispatcher walks
    `main`'s ancestry from the head. The walk stops at the first snapshot
-   this ledger has verified, or at the enrollment anchor when it has
-   verified none. A certified carrier on the way that names the operation,
-   or whose `pgdatalake.input-sha256` equals the claim's input digest,
-   already holds exactly these members: the dispatcher finalizes against it
-   with no POST, records the evidence the tail took, and the pin becomes
-   certified. Any other carrier on the way refuses the send with a named
-   error. In ordinary operation the head is this ledger's own last
-   publication, or the anchor, so the walk stops at once and the refusal
-   cannot fire; a fixture must show that. This stage adds SQL and ships as
-   the first `0.1` to `0.2` upgrade script.
+   this ledger has verified in this lineage, or at the enrollment anchor,
+   whichever it meets first. A certified carrier on the way whose
+   `pgdatalake.input-sha256` equals the claim's input digest already holds
+   exactly these members: the dispatcher finalizes against it with no POST,
+   records the evidence the tail took, and the pin becomes certified. Any
+   other carrier on the way refuses the send with a named error.
+   With one writer per table, 04a's prerequisite, the head is this ledger's
+   own last publication or the anchor, so the walk stops at once and the
+   refusal cannot fire. A carrier that another writer lands on the table
+   is not attributable: from then on every send refuses, where [15 §4.3.2](../15-staged-writes-and-caching.md#432-legacy-segments-beside-bound-relations-the-two-remaining-gaps-201)
+   today lets the carrier through and freezes the reader. A fixture must
+   show that an ordinary send is never refused and that a foreign carrier
+   is. This stage adds SQL and ships as the first `0.1` to `0.2` upgrade
+   script.
 2. **Stamps.** A new bound carrier also carries
    `pgdatalake.send-ledger-id`, `pgdatalake.send-segment-ids` and
    `pgdatalake.send-segment-digests`: the ledger's identity, its members,
    and for each the first 8 bytes of SHA-256 over the claim's own
    `(seg_id, row_count, payload_digest)` triple. The keys are bound-specific:
    a bound carrier that carried `pgdatalake.ledger-id` would read as a
-   legacy carrier to every older reader
-   ([15 §4.3.2](../15-staged-writes-and-caching.md#432-legacy-segments-beside-bound-relations-the-two-remaining-gaps-201)).
-   A carrier without the keys is never ours by content.
+   legacy carrier to every older reader ([15 §4.3.2](../15-staged-writes-and-caching.md#432-legacy-segments-beside-bound-relations-the-two-remaining-gaps-201)).
+   A carrier without the keys is never ours member by member.
 3. **Adopt per member.** Each member is judged on its own, as the legacy
    rule 1 judges a segment. A claim has exact members, so a partly carried
    claim is released while it has no attempt, because nothing has escaped,
    and the remainder is claimed again.
 4. **Re-enrolment.** A member that a carrier of this ledger lists and the
-   ledger no longer holds has no local row and cannot be certified. The
-   enrollment contract stays: a broken chain is not healed. The operator
-   receives a procedure that re-enrols the table with its anchor at the
-   current head, dropping the staged segments a carrier already holds and
-   keeping the rest.
+   ledger no longer holds has no local row and cannot be certified, so
+   reads stay below that carrier until the table is re-enrolled. The
+   reader's contract stays: nothing heals a broken chain, and a pin is
+   certified only against local rows. Re-enrolment is the audited re-anchor
+   [15 §4.3.2](../15-staged-writes-and-caching.md#432-legacy-segments-beside-bound-relations-the-two-remaining-gaps-201) says must be designed first, and it needs its own design before
+   any code. The enrollment rules as written refuse it:
+   `enroll_managed_capture_with_anchor` requires an empty source ledger and
+   sets an anchor only for a first generation, and a staged segment belongs
+   to the binding that captured it, which it cannot change. So a procedure
+   that re-enrols a table with its anchor at the current head must say how
+   it carries staged rows that no carrier holds into the new generation;
+   without that, those rows can no longer be published. Landing it
+   supersedes [03](03-managed-visibility.md)'s "Online re-anchoring remains
+   a separate prerequisite" and [15 §4.3.2](../15-staged-writes-and-caching.md#432-legacy-segments-beside-bound-relations-the-two-remaining-gaps-201)'s "there is no re-anchoring above a
+   poisoned edge".
 
 What stays open in every stage: a carrier whose snapshot has left the
 retained metadata; a database that shares one ledger by copy before a
