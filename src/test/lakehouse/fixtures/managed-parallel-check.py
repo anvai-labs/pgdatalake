@@ -198,7 +198,10 @@ def exercise(db, directory):
         def planning_loads(prefix, query, routes):
             """Catalog loads of planning alone: under the default `dynamic`
             source each managed table's statistics cost one (module 06d);
-            under `recorded`, none. The pins below count execution's on top."""
+            under `recorded`, none. A statement that runs the plan its own
+            planning made, in the same client message, takes those answers
+            and loads nothing more (spec 23 §4, 2026-12-18); with the scope
+            off planning shares nothing, and execution loads on top."""
             n = len(calls)
             sql(db, prefix + "EXPLAIN (COSTS OFF) " + query)
             return sum(1 for (m, p) in calls[n:] if m == "GET" and p in routes)
@@ -224,7 +227,8 @@ def exercise(db, directory):
         loads = [p for (m, p) in calls[n_before:] if m == "GET" and p == route]
         planned = planning_loads(PARALLEL, SCAN, (route,))
         assert planned == 1, ("dynamic statistics read the managed table once per plan", planned)
-        assert len(loads) == planned + 1, ("workers contacted the catalog", planned, loads)
+        assert len(loads) == planned, ("the leader took the plan's load; workers contacted "
+                                       "the catalog", planned, loads)
         analyzed = sql(db, PARALLEL + "EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF) " + SCAN)
         launched = re.search(r"Workers Launched: (\d+)", analyzed)
         assert launched and int(launched.group(1)) >= 1, analyzed
@@ -348,8 +352,9 @@ def exercise(db, directory):
         star_loads = [p for (m, p) in calls[n_before:] if m == "GET" and p in (route, small_route)]
         planned = planning_loads(default_par, star_q, (route, small_route))
         assert planned == 2, ("one statistics load per managed table per plan", planned)
-        assert len(star_loads) == planned + 2, (
-            "one leader loadTable per managed table in Parallel Hash Join", planned, star_loads)
+        assert len(star_loads) == planned, (
+            "the plan's loadTable of each managed table serves the Parallel Hash Join's leader",
+            planned, star_loads)
         assert sql(db, default_par + star_q) == star_serial
 
         (directory / "med").mkdir()
@@ -396,8 +401,8 @@ def exercise(db, directory):
         assert sql(db, PARALLEL + scope_join) == str(total)
         one_load = [p for (m, p) in calls[n_before:] if m == "GET" and p == route]
         planned = planning_loads(PARALLEL, scope_join, (route,))
-        assert len(one_load) == planned + 1, ("one leader loadTable for two scans of one table "
-                                              "under the defaults", planned, one_load)
+        assert len(one_load) == planned, ("two scans of one table take the plan's loadTable "
+                                          "under the defaults", planned, one_load)
         scope_off = "SET lakehouse.reuse_scope = off; "
         n_before = len(calls)
         assert sql(db, PARALLEL + scope_off + scope_join) == str(total)
@@ -591,8 +596,8 @@ def exercise(db, directory):
             assert ends[-1] == "complete" and "suspended" in ends, ends[:3]
         extra_loads = sum(1 for (m, p) in calls if m == "GET" and p == route) - loads_before
         planned = planning_loads("", "SELECT score FROM events", (route,))
-        assert extra_loads == 2 * (planned + 1), ("one leader load per suspended statement",
-                                                  planned, extra_loads)
+        assert extra_loads == 2 * planned, ("each suspended statement runs the plan its Bind "
+                                            "made and takes its load", planned, extra_loads)
         receipt.update({"cursor_rows": len(seen), "suspended_portal_exact": True})
 
         # 5b. Spec 23 §6's validated reuse composes: with

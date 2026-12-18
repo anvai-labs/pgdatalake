@@ -4147,6 +4147,30 @@ pub extern "C" fn pg_datalake_core_plan_scope_leave() {
     crate::reuse::scope::leave_plan();
 }
 
+/// Hand the load-table answers of the planning cycle that ended last to the
+/// statement whose scope the host just entered (spec 23 §4). The host calls
+/// it when that statement runs the plan the cycle made, for the first time,
+/// in the client message that planned it; the statement's first scan of
+/// each such table then reads the metadata at the pointer the planner was
+/// answered and makes no load-table request.
+///
+/// # Safety
+/// No pointers; always safe.
+#[no_mangle]
+pub extern "C" fn pg_datalake_core_plan_loads_adopt() {
+    crate::reuse::scope::adopt_plan_loads();
+}
+
+/// Drop the load-table answers of the planning cycle that ended last: the
+/// executor that starts does not run that cycle's plan, or not first.
+///
+/// # Safety
+/// No pointers; always safe.
+#[no_mangle]
+pub extern "C" fn pg_datalake_core_plan_loads_drop() {
+    crate::reuse::scope::drop_plan_loads();
+}
+
 /// Whether this backend keeps each catalog's configuration response from one
 /// statement to the next (spec 23 §4): the setting
 /// `lakehouse.cache_catalog_config`. Read whenever a scan needs a

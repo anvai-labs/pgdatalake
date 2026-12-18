@@ -4,7 +4,7 @@ Where the planner's statistics for a lakehouse foreign or managed table come fro
 
 | Source | Supplies | Plan-time cost | Drifts |
 |---|---|---|---|
-| `dynamic` (default) | the snapshot's manifest metrics: row count, null fraction, bounds, and the distinct count of a dense integer or date column; recorded statistics for everything else | one load-table request per table per plan and one configuration request per plan (the walks of a planning cycle share it; since 2026-12-17, with `lakehouse.cache_catalog_config` on by default, a backend asks a catalog for its configuration at most once per ten minutes, spec 23 §4); metadata, the manifest list and the manifests once per catalog pointer per backend (`lakehouse.stats_memo_tables`, default 64 tables, first in first out) | not for what the metadata supplies: it is the metadata of the snapshot being planned |
+| `dynamic` (default) | the snapshot's manifest metrics: row count, null fraction, bounds, and the distinct count of a dense integer or date column; recorded statistics for everything else | one load-table request per table per plan and one configuration request per plan (the walks of a planning cycle share it; since 2026-12-17, with `lakehouse.cache_catalog_config` on by default, a backend asks a catalog for its configuration at most once per ten minutes while a kept answer serves (one that carries no storage keys and whose loads succeed), spec 23 §4; since 2026-12-18 the statement that runs the plan, in the client message that planned it, loads none of those tables again); metadata, the manifest list and the manifests once per catalog pointer per backend (`lakehouse.stats_memo_tables`, default 64 tables, first in first out) | not for what the metadata supplies: it is the metadata of the snapshot being planned |
 | `recorded` | `pg_statistic` as `ANALYZE` wrote it (spec 19 §6.5) | no request to the table's origin | with the table, until the next `ANALYZE` |
 
 The statistics are a planning input only (spec 19 §6.1): they change estimates, never rows.
@@ -63,6 +63,11 @@ backends to avoid a planner memo hit masking the second metadata walk.
 When comparing manifest validation widths, hold `auto_prefix` fixed.
 The statistics memo does not own the execution callback or schedule
 its later validation work ([spec 23](../23-reader-reuse.md#bounded-manifest-validation)).
+Since 2026-12-18 the statement that runs a plan first, in the client
+message that planned it, starts from the load-table answers the plan's
+statistics heads received ([spec 23 §4](../23-reader-reuse.md#from-a-plans-planning-cycle-to-the-statement-that-runs-it--2026-12-18));
+its executor still reads the metadata and rechecks retained manifests as
+above. A prepared plan run again loads afresh.
 
 ## What a table's attribute receives
 
@@ -88,7 +93,7 @@ A format layer that cannot supply column metrics reports no file with metrics, a
 
 With `dynamic` as the default, for a foreign table an unbound server serves:
 
-- every plan makes one load-table request per table; its walks share one configuration response, and a backend that keeps the catalog's configuration asks for none until the kept answer is ten minutes old (spec 23 §4, 2026-12-17), and a backend's first look at a catalog pointer reads metadata and the manifests once;
+- every plan makes one load-table request per table, and the statement that runs it first, in the client message that planned it, makes none for those tables (spec 23 §4, 2026-12-18); its walks share one configuration response, and a backend that keeps the catalog's configuration asks for none until the kept answer is ten minutes old (spec 23 §4, 2026-12-17), and a backend's first look at a catalog pointer reads metadata and the manifests once;
 - a table `ANALYZE` never touched is estimated from its metadata — row count, null fraction, bounds — and is sized for a parallel scan, so plans for such tables differ from what the 1,000-row default produced;
 - an origin that cannot be reached while planning costs the failed attempts and nothing more (a table route the catalog no longer knows, under a kept or lent configuration, costs one more configuration and load-table request, spec 23 §4): the statement plans as `recorded` would plan it (Conduct, fail open);
 - a backend that has not loaded the library plans its first statement without the hooks, on `recorded` statistics (Limitation).

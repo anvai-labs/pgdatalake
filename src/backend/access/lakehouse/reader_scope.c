@@ -261,6 +261,19 @@ reader_scope_exec_start(QueryDesc *queryDesc, int eflags)
 		pg_datalake_core_read_scope_enter(statement);
 		track_scope(queryDesc, statement);
 	}
+
+	/*
+	 * The statement that runs the plan its own planning cycle just made, in
+	 * the same client message, starts from the load-table answers that cycle
+	 * received (spec 23 §4); any other executor start ends them.
+	 */
+	if (statement != 0 && lakehouse_plan_is_fresh(queryDesc->plannedstmt))
+		pg_datalake_core_plan_loads_adopt();
+	else
+	{
+		(void) lakehouse_plan_is_fresh(NULL);
+		pg_datalake_core_plan_loads_drop();
+	}
 	PG_TRY();
 	{
 		if (prev_scope_start_hook)

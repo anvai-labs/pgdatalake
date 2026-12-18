@@ -389,9 +389,11 @@ defines the per-open checks and the limits on request savings.
 observes one snapshot. Before, a commit by another engine between two scans
 of one statement could be seen by the later scan and not by the earlier one.
 Across statements nothing changes: the first scan of each statement observes
-the catalog afresh (its table, metadata and manifests; the catalog's
-configuration response may be the backend's since 2026-12-17, see below),
-and nothing that runs between a cursor's fetches changes what the cursor
+the table afresh (its metadata and manifests, and the catalog's answer:
+since 2026-12-17 the configuration response may be the backend's, and
+since 2026-12-18 the load-table answer may be the one the statement's own
+planning cycle received moments before, in the same client message; see
+below), and nothing that runs between a cursor's fetches changes what the cursor
 reads.
 
 **Measured.** Same drill, same origin, the reuse setting the only
@@ -454,8 +456,10 @@ them fetched. A cycle nested in another (the planning of a query inside
 a function the planner evaluates) shares the outer cycle's scope, as it
 shares its statistics memo. A plan over T tables costs one configuration
 request and T load-table requests; before it cost T of each. The scope
-holds configurations only: no table observation and no storage handle
-enters it, and nothing of it survives the cycle. No executor finds it,
+holds configurations and, since 2026-12-18, the load-table answers its
+walks received: no table observation and no storage handle enters it, and
+of it only those answers survive the cycle, for the statement that runs
+its plan (below). No executor finds the scope itself,
 including one a planner runs while it evaluates a function: a running
 statement takes only its own scope's configuration. With
 `lakehouse.reuse_scope = off` it shares nothing, as a scan outside the
@@ -471,8 +475,9 @@ statements of that backend do not. The memory is the backend's own: no
 other backend, and no parallel worker, reads it. Changing the setting, off
 or on, empties it: off, no walk routes by an older answer; on again, what
 it held may be old. What a statement does for itself is unchanged: its
-first scan of a table loads the table and reads the metadata and the
-manifests afresh ("What changes for rows" above).
+first scan of a table loads the table (or takes the answer its own
+planning cycle received, below) and reads the metadata and the manifests
+afresh ("What changes for rows" above).
 
 A kept answer can go stale, and two rules bound that. A load-table request
 that fails drops what the backend kept. When it failed under a
@@ -507,6 +512,55 @@ formula of §2 (S configuration and S load-table requests per statement) is
 that shape, and the smoke pins it (`SETTINGS`).
 
 **Measured** (2026-12-17, [receipt](modules/fixtures/catalog-request-budget-2026-12-17.json), `scripts/perf/catalog_request_budget.py`). 7 TPC-DS queries (q4, q14, q72 and q96 at SF10; q4, q68 and q73 at SF1, every one returning rows), one backend per scale, default settings, EXPLAIN and then three executions each, tip `19aab52b86e` against this change, the change's arm first. Planning alone: 44 configuration and 44 load-table requests before, 2 and 44 after (the first plan of each backend asks once). The 21 executions, their own planning included: 153 configuration and 264 load-table requests before, 0 and 264 after. A statement over T tables went from T + 1 configuration and 2T load-table requests to none and 2T. The times, three samples per arm, were not tested for a change; the medians lie within or next to the other arm's range: this catalog answers in milliseconds, so the change is in requests, which a remote or metered catalog charges for. No cost is claimed (RULES §10.1): the run was local, with no billed or modeled launch, so the launch shape, rates and running interval are missing inputs.
+
+<a id="from-a-plans-planning-cycle-to-the-statement-that-runs-it--2026-12-18"></a>
+**From a plan's planning cycle to the statement that runs it · 2026-12-18.**
+Under `dynamic` the planner loads every table it estimates, and the
+statement that ran the plan used to load each one again: 2T load-table
+requests for T tables. Now a planning walk keeps each answer — the
+metadata pointer, the table's load-table configuration and the storage
+options the catalog configuration merged — under the key an executor's
+observation of the table is kept under: the catalog endpoint, warehouse
+and token, the storage credentials, and the namespace and table
+(`session.rs`, `stats_head`; `scope.rs`, `remember_plan_load`). Only a
+sharing planning cycle run with no statement running keeps them. When its
+outermost cycle ends they are pending, and the next executor to start
+either adopts them or drops them (`reader_scope.c`). It adopts them only
+when all three of these hold (`fdw_stats.c`, `lakehouse_plan_is_fresh`):
+
+- the cycle was the last one to plan;
+- this executor is the first to start since, in the same client message
+  (`GetCurrentStatementStartTimestamp`);
+- its plan reads the same relations (`relationOids`). A plan cache copies
+  the plan it builds, so the identity is not the plan's address.
+
+A statement that adopted them takes each answer once, at its first scan of
+that table, and reads `metadata.json` at that pointer through its own
+handle: every first read still reaches the provider (I1). A pointer whose
+metadata can no longer be read is loaded afresh. A statement over T tables
+thus makes T load-table requests.
+
+Nothing is adopted by:
+
+- an `EXPLAIN` without `ANALYZE`;
+- a cached plan run again, which plans nothing: its executor loads afresh
+  and sees a commit made since;
+- a cycle run while a statement executes, such as a function's query;
+- a parallel worker, which imports the leader's plan;
+- another catalog token, other storage credentials or another table,
+  each of which is another key;
+- a statement that does not share, or a cycle that did not
+  (`lakehouse.reuse_scope = off`).
+
+The statement reads the table at the pointer the catalog answered while
+its plan was made, moments earlier in the same client message, much as
+PostgreSQL takes a statement's snapshot when the statement starts. A commit
+by another engine in between is seen by the next statement.
+`fdw-dynamic-stats-check.py` holds a query over one table and a join over
+two to one load-table request per table. It also holds a prepared generic
+plan: its first `EXECUTE` makes one load, by planning, and its second
+`EXECUTE` makes one load, by its executor, which sees a row committed
+between the two.
 
 ### Scoped PostgreSQL reads · proposed 2026-12-13
 
@@ -670,7 +724,13 @@ may start much later, including after a role change or object replacement.
 Reuse the bytes under the existing authority and object key. Never import
 a planner handle, grant or statistics memo as proof for reading rows.
 A fresh executor handle still visits the catalog and checks each retained
-object under its own credentials. Within a handle the normal block cache
+object under its own credentials. *(Amended 2026-12-18: the first
+statement to run a plan, in the client message that planned it, takes the
+load-table answer its planning cycle received under the identical catalog
+token, storage credentials and table instead of visiting the catalog again
+([§4](#from-a-plans-planning-cycle-to-the-statement-that-runs-it--2026-12-18));
+its handle still reads the metadata and checks each retained object under
+its own credentials. A plan run later visits the catalog as before.)* Within a handle the normal block cache
 can satisfy subsequent reads.
 
 On paths where small responses stall, compare `reuse_metadata = auto_prefix`
@@ -1647,6 +1707,18 @@ handle from its checked mapping and validates the retained candidate
 under that handle. Recorded direct S3 uses a separate opted-in host
 budget and an independent lease on each open. Preserve §4 statement
 scope and the per-handle block cache lifetime.
+
+## Superseded · 2026-12-18
+
+§4's “Across statements nothing changes: the first scan of each statement
+observes the catalog afresh”, its “The scope holds configurations only: no
+table observation and no storage handle enters it, and nothing of it
+survives the cycle”, and §6's “A fresh executor handle still visits the
+catalog” held for every statement. Since 2026-12-18 the first statement to
+run a plan, in the client message that planned it, takes the load-table
+answer of each table its planning cycle loaded instead of asking again
+(§4, "From a plan's planning cycle to the statement that runs it"); it
+still reads the metadata and the manifests under its own handle.
 
 ## Superseded · 2026-12-17
 

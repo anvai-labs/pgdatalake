@@ -677,6 +677,39 @@ def main():
                     ledger(one_table, (1, 0), "and its capacity restored")
                     receipt["memo_requests"].update(rollback=[1, 23], rollback_hit=[1, 0])
 
+                    # The statement that runs the plan its own planning cycle
+                    # just made starts from the load-table answers planning
+                    # received (spec 23 §4): each table is loaded once, by
+                    # the planner, and the executor reads the metadata at
+                    # that pointer. A cached plan run again plans nothing:
+                    # its executor loads afresh and sees a commit made since.
+                    def catalog_ledger(statement):
+                        before = len(catalog_requests)
+                        out = run(statement)
+                        got = catalog_requests[before:]
+                        return (sum("/config" in path for _, path in got),
+                                sum("/tables/" in path for _, path in got)), out
+
+                    probe = "SELECT item_sk FROM pdim ORDER BY item_sk DESC LIMIT 1"
+                    (configs, loads), out = catalog_ledger(probe)
+                    assert loads == 1 and configs <= 1, ("one table, one load", configs, loads)
+                    assert "1000" in out, out
+                    join = "SELECT count(*) FROM pwide p JOIN pdim ON pdim.item_sk = p.n"
+                    (configs, loads), _ = catalog_ledger(join)
+                    assert loads == 2 and configs <= 1, ("two tables, two loads", configs, loads)
+                    run("SET plan_cache_mode = force_generic_plan")
+                    run(f"PREPARE handoff AS {probe}")
+                    (configs, loads), out = catalog_ledger("EXECUTE handoff")
+                    assert loads == 1 and "1000" in out, ("planned and run", loads, out)
+                    trino(f"INSERT INTO {dim} VALUES (5000, 'new')")
+                    (configs, loads), out = catalog_ledger("EXECUTE handoff")
+                    assert loads == 1, ("a cached plan's executor loads itself", loads)
+                    assert "5000" in out, ("it sees the commit made since planning", out)
+                    run("DEALLOCATE handoff")
+                    run("RESET plan_cache_mode")
+                    receipt["plan_handoff_loads"] = {"one_table": 1, "two_tables": 2,
+                                                     "cached_plan_again": 1}
+
                 # The metadata moved with that commit; the recording did not.
                 assert scan_rows(name, RECORDED, "SELECT k FROM wide") == ROWS
                 within(scan_rows(name, DYNAMIC, "SELECT k FROM wide"), ROWS + ROWS_PER_FILE, 0.001,

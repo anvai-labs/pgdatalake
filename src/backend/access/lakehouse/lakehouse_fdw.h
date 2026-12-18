@@ -227,6 +227,7 @@ extern bool lakehouse_trivial_count_shape(Query *parse);
 extern bool lakehouse_is_managed_scan(PlanState *node);
 #endif
 extern int	lakehouse_scan_worker_limit(void);
+extern bool lakehouse_plan_is_fresh(PlannedStmt *stmt);
 extern Cost lakehouse_foreign_scan_cost(double rows, BlockNumber pages);
 extern double lakehouse_parallel_divisor(Path *path);
 

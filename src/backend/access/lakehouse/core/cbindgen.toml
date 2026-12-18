@@ -10,6 +10,8 @@ include_guard = "PGDATALAKE_CORE_H"
 include = [
     "pg_datalake_core_plan_scope_enter",
     "pg_datalake_core_plan_scope_leave",
+    "pg_datalake_core_plan_loads_adopt",
+    "pg_datalake_core_plan_loads_drop",
     "pg_datalake_core_catalog_config_cache_set",
     "pg_datalake_instance_permit",
     "pg_datalake_instance_attach",
