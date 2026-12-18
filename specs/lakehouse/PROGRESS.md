@@ -271,8 +271,9 @@ requests after #421. Every result matched.
 No time or cost is claimed (RULES §10.1): the 2026-12-18 run shared the
 workstation with other sessions' work, the 2026-12-17 times were not
 tested for a change, and neither run had a billed or modeled launch. A
-later change the same day made every foreign count plan no statistics
-walk, so the two count cursors agree
+later change the same day made a count through a subquery or a view plan
+no statistics walk, as the direct count does, so the two count cursors
+agree
 ([#438](https://github.com/anvai-labs/pgdatalake/pull/438)). Bounds: a
 managed table's count is rewritten only in its direct shape; through a
 pulled-up subquery it is an ordinary scan, sized and handed the planner's

@@ -548,19 +548,33 @@ of that table opens, and reads `metadata.json` at that pointer through its
 own handle: every first read still reaches the provider (I1). A foreign
 scan of rows opens at executor start, and so does the parallel-aware
 leader of a managed scan; a serial managed scan opens at its first fetch,
-and so does a foreign table's whole-table count. A foreign count plans no
-statistics walk, whatever its range table holds: since 2026-12-18 the
-foreign face's sizing declines every statement the count path serves,
-which keys on the FROM clause (`fdw_plan.c`, `fdw_trivial_count_of`), so
-a count through a pulled-up subquery or through a view plans none, as the
-direct `SELECT count(*) FROM t` always did. Nothing is handed to a count,
-and it loads the table when it opens. A table is not sized dynamically,
-and nothing is handed to its scans, unless its user is no role or the
-current role exactly: the owner of the innermost view naming it, or no
-role when that view is security-invoker. A managed table's count through
-a pulled-up subquery is an ordinary scan: `managed_count.c` rewrites the
-direct shape only, so the table is sized and handed to its scan as any
-scan is.
+and so does a foreign table's whole-table count. A count the count path
+serves plans no statistics walk, whatever its range table holds: since
+2026-12-18 the foreign face's sizing declines every statement that path
+serves, and it keys on the FROM clause (`fdw_plan.c`,
+`fdw_trivial_count_of`), so a count through a pulled-up subquery or
+through a view plans none, as the direct `SELECT count(*) FROM t` always
+did. Nothing is handed to such a count, and it loads the table when it
+opens. Any other count over a foreign table runs a scan, and is sized
+like any scan: `count(*)` with a `FILTER`, with `OFFSET`, inside an
+expression, under `DISTINCT` or under `GROUP BY ()`, and a count with a
+qual. Until #438 the range-table test declined the first five of those
+too, and left their scan to the estimate without a walk: `pg_class`'s,
+else the 1,000-row default. They now plan a walk. A bare `EXPLAIN` of one
+of them costs that request. An execution in the client message that
+planned it does not, because planning's load replaces the executor's;
+where the executor adopts nothing (for example a function's query
+planned while a statement runs, `lakehouse.reuse_scope = off`, or a DML
+statement planned at Bind and started at Execute), the statement loads
+again. In the operator's metadata mode, whose estimate is not handed
+over, an execution of one of them makes one request more than before
+#438.
+A table is not sized dynamically, and nothing is handed to its scans,
+unless its user is no role or the current role exactly: the owner of the
+innermost view naming it, or no role when that view is security-invoker.
+A managed table's count through a pulled-up subquery is an ordinary scan:
+`managed_count.c` rewrites the direct shape only, so the table is sized
+and handed to its scan as any scan is.
 So a cursor DECLAREd in one client message and first fetched in a later
 one, and a portal bound in one and executed in a later one, read each
 table they were handed at the pointer the DECLARE or the Bind planned; a
@@ -614,10 +628,12 @@ an INSERT … SELECT two. A DO block whose caught error follows a planning
 cycle makes its cached plan load afresh. A cursor over rows makes one load,
 at DECLARE, and none at its FETCH in a later message. A cursor over a
 count, direct or through a subquery, makes none at DECLARE and one at its
-FETCH, counting the rows committed in between. Planning a count, direct,
-through a subquery or through a view the role owns, makes no load-table
-request, in dynamic statistics and in the operator's metadata mode; an
-aggregate that reads the rows makes one.
+FETCH, counting the rows committed in between. Planning a count the count
+path serves, direct, through a subquery or through a view the role owns,
+makes no load-table request, in dynamic statistics and in the operator's
+metadata mode. Under dynamic statistics, `count(label)`, a count with a
+qual, and `count(*)` with a `FILTER`, with `OFFSET`, inside an expression,
+under `DISTINCT` and under `GROUP BY ()` each make one.
 `managed-parallel-check.py` pins a parallel managed portal, bound in one
 message and executed in later ones, to the planning's loads only, which a
 take at executor start satisfies. It also pins a serial one: bound in one
@@ -804,10 +820,12 @@ load-table answer its planning cycle received under the identical catalog
 token, storage credentials and table instead of visiting the catalog again
 ([§4](#from-a-plans-planning-cycle-to-the-statement-that-runs-it--2026-12-18));
 its handle still reads the metadata and checks each retained object under
-its own credentials. A scan of a cursor or a portal that opens at its first
-fetch, a serial managed scan or a foreign count, takes that answer then,
-however much later in its transaction; a plan run again visits the catalog
-as before.)* Within a handle the normal block cache
+its own credentials. A serial managed scan of a cursor or a portal opens
+at its first fetch and takes that answer then, however much later in its
+transaction. A count the count path serves is handed nothing and loads
+the table at its first fetch; any other count over a foreign table is a
+scan like any other, and takes that answer at executor start. A plan run
+again visits the catalog as before.)* Within a handle the normal block cache
 can satisfy subsequent reads.
 
 On paths where small responses stall, compare `reuse_metadata = auto_prefix`
@@ -1801,11 +1819,25 @@ still reads the metadata and the manifests under its own handle.
 
 §4's “The same count through a pulled-up subquery is walked, and so is one
 through a view the querying role owns or a security-invoker view: handed
-the answer, it takes it at that fetch” (#425, worded so by #433) held
+the answer, it takes it at that fetch”, its “a count cursor sees a commit
+made in between only when nothing was handed to it”, and its test
+paragraph's “A cursor over the same count through a subquery makes one at
+DECLARE and none at its FETCH, and does not count that row; run as one
+statement, that count makes one load”, and §6's “A scan of a cursor or a
+portal that opens at its first fetch, a serial managed scan or a foreign
+count, takes that answer then” (#425, the first worded so by #433) held
 until #438: the foreign face's sizing declined a trivial count by its
 range table, while the count path keys on the FROM clause, so two
-equivalent count cursors disagreed. Since then no foreign count plans a
-statistics walk, and each loads the table at its first fetch.
+equivalent count cursors disagreed. Since then no count the count path
+serves plans a statistics walk, and each loads the table at its first
+fetch.
+
+The same range-table test also declined, until #438, five near-direct
+shapes that the count path does not serve: `count(*)` with a `FILTER`,
+with `OFFSET`, inside an expression, under `DISTINCT` and under
+`GROUP BY ()`. Each runs a scan, which the decline left to the estimate
+without a walk: `pg_class`'s, else the 1,000-row default. Since #438 they
+plan a statistics walk and are sized like any scan.
 
 ## Superseded · 2026-12-17
 

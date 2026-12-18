@@ -613,6 +613,7 @@ lakehouse_fdw_plan_guc_init(void)
 	lakehouse_agg_pullup_guc_init();
 }
 
+#ifndef LAKEHOUSE_STOCK_FDW
 static bool
 count_aggregate_walker(Node *node, void *context)
 {
@@ -629,14 +630,18 @@ count_aggregate_walker(Node *node, void *context)
 
 /*
  * Is this parse a trivial SELECT count(*) over exactly one relation with
- * no quals? The FDW count-elision upper path sizes that shape as one row
- * itself, and its fixture pins the catalog LOAD count during count
- * fallback (spec 16): a plan-time metadata session would consume the
- * first stale LOAD and shift the observed reload sequence. Skip sizing
- * for that shape — the metadata is dead weight there. A managed table's
- * size (lakehouse_managed_rel_size) keys on this range-table test; the
- * foreign face's sizing keys on fdw_trivial_count_of, the FROM clause the
- * count path keys on (spec 23 §4).
+ * no quals, by its range table? Its one caller is a managed table's size
+ * (lakehouse_managed_rel_size). A managed count of that shape is usually
+ * rewritten before it is planned (managed_count.c). The size is reached
+ * where the rewrite is absent: the fallback that runs the ordinary
+ * aggregate through SPI with the rewrite suppressed, an extension whose
+ * count functions are not resolved, and a relation under row-level
+ * security, whose security quals keep the count from being rewritten.
+ * There a statistics walk would add a load-table request to a plan whose
+ * request counts spec 16 has the count checks validate, so the shape is
+ * declined. The foreign face's sizing keys on fdw_trivial_count_of
+ * instead, the FROM clause the count path keys on (spec 23 §4). The
+ * stock package builds neither the managed size nor this test.
  */
 static bool
 parse_is_trivial_count(Query *parse)
@@ -655,6 +660,7 @@ parse_is_trivial_count(Query *parse)
 	return expression_returns_set((Node *) parse->targetList) == false &&
 		count_aggregate_walker((Node *) parse->targetList, NULL);
 }
+#endif							/* !LAKEHOUSE_STOCK_FDW */
 
 /*
  * Collect an operator's estimate without retaining credential options or a
