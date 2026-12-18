@@ -139,6 +139,13 @@ EXCEPTION WHEN OTHERS THEN
     END IF;
 END $$;
 
+-- create_remote creates a catalog table: refused in a read-only
+-- transaction, which is every transaction on a hot standby (06i), before
+-- the ownership and identity checks
+SET default_transaction_read_only TO on;
+SELECT lakehouse.create_remote('lakehouse_mt2'::regclass);
+RESET default_transaction_read_only;
+
 -- managed CREATE via WITH-options (slice 28): the WITH block IS the
 -- identity — no attach_table needed. Offline anchors use an unreachable
 -- endpoint; the live pure-SQL cycle ran against the fixture stack.
