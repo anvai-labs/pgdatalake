@@ -270,9 +270,13 @@ requests after #421. Every result matched.
 ([2026-12-18](modules/fixtures/catalog-request-budget-2026-12-18.json)).
 No time or cost is claimed (RULES §10.1): the 2026-12-18 run shared the
 workstation with other sessions' work, the 2026-12-17 times were not
-tested for a change, and neither run had a billed or modeled launch.
-Bounds: a count cursor through a pulled-up subquery reads the table as
-DECLARE planned it, while the direct count cursor loads at its FETCH.
+tested for a change, and neither run had a billed or modeled launch. A
+later change the same day made every foreign count plan no statistics
+walk, so the two count cursors agree
+([#438](https://github.com/anvai-labs/pgdatalake/pull/438)). Bounds: a
+managed table's count is rewritten only in its direct shape; through a
+pulled-up subquery it is an ordinary scan, sized and handed the planner's
+answer as any scan.
 
 2026-12-15 UTC · [Correlated-aggregate pullup through query wrappers (#356)](https://github.com/anvai-labs/pgdatalake/pull/356).
 After a statement-wide volatility check, the rewrite descends through

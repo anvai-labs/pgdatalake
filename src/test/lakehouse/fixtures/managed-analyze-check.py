@@ -155,7 +155,8 @@ FILES, ROWS_PER_FILE = 5, 20000
 BIG_FILES, BIG_ROWS_PER_FILE = 4, 250000	# 1M rows = 10,000 pages > the 1000-block cap
 
 
-def materialize(directory, location, table_uuid, files=FILES, rows_per_file=ROWS_PER_FILE):
+def materialize(directory, location, table_uuid, files=FILES, rows_per_file=ROWS_PER_FILE, *,
+               snapshot=HEAD):
     arrow_schema = parquet_schema(FIELDS)
     paths = []
     for n in range(files):
@@ -165,11 +166,14 @@ def materialize(directory, location, table_uuid, files=FILES, rows_per_file=ROWS
         pq.write_table(pa.Table.from_arrays([scores, labels], schema=arrow_schema), path,
                        store_schema=False)
         paths.append(path)
-    write_snapshot(directory, location, table_uuid, FIELDS, paths, rows_per_file)
+    write_snapshot(directory, location, table_uuid, FIELDS, paths, rows_per_file,
+                   snapshot=snapshot)
 
 
-def write_snapshot(directory, location, table_uuid, fields, paths, rows_per_file, *, metrics=None):
-    """Write v2 metadata for equal-size files produced by the caller."""
+def write_snapshot(directory, location, table_uuid, fields, paths, rows_per_file, *, metrics=None,
+                   snapshot=HEAD):
+    """Write v2 metadata for equal-size files produced by the caller, under
+    snapshot id `snapshot`: a table committed again gets a later one."""
     files = len(paths)
     schema = {"type": "struct", "schema-id": 0, "fields": fields}
     # One manifest listing all files keeps the manifest-list simple.
@@ -179,7 +183,7 @@ def write_snapshot(directory, location, table_uuid, fields, paths, rows_per_file
         "schema": json.dumps(schema), "schema-id": "0", "partition-spec": "[]",
         "partition-spec-id": "0", "format-version": "2", "content": "data",
     }, [{
-        "status": 1, "snapshot_id": HEAD,
+        "status": 1, "snapshot_id": snapshot,
         "data_file": {"content": 0, "file_path": f"{location}/{path.name}",
                       "file_format": "PARQUET", "record_count": rows_per_file, "partition": {},
                       "file_size_in_bytes": path.stat().st_size,
@@ -188,13 +192,13 @@ def write_snapshot(directory, location, table_uuid, fields, paths, rows_per_file
     entry = {
         "manifest_path": f"{location}/{manifest.name}", "manifest_length": manifest.stat().st_size,
         "partition_spec_id": 0, "content": 0, "sequence_number": 1, "min_sequence_number": 1,
-        "added_snapshot_id": HEAD, "added_files_count": files, "existing_files_count": 0,
+        "added_snapshot_id": snapshot, "added_files_count": files, "existing_files_count": 0,
         "deleted_files_count": 0, "added_rows_count": files * rows_per_file, "existing_rows_count": 0,
         "deleted_rows_count": 0,
     }
     listing = directory / "snap.avro"
     write_avro(listing, MANIFEST_LIST_SCHEMA, {
-        "snapshot-id": str(HEAD), "parent-snapshot-id": "null",
+        "snapshot-id": str(snapshot), "parent-snapshot-id": "null",
         "sequence-number": "1", "format-version": "2",
     }, [entry])
     (directory / "metadata.json").write_text(json.dumps({
@@ -203,11 +207,11 @@ def write_snapshot(directory, location, table_uuid, fields, paths, rows_per_file
         "schemas": [schema], "current-schema-id": 0,
         "partition-specs": [{"spec-id": 0, "fields": []}], "default-spec-id": 0,
         "last-partition-id": 999, "sort-orders": [{"order-id": 0, "fields": []}],
-        "default-sort-order-id": 0, "current-snapshot-id": HEAD,
-        "refs": {"main": {"type": "branch", "snapshot-id": HEAD}},
-        "snapshots": [{"snapshot-id": HEAD, "sequence-number": 1, "schema-id": 0, "timestamp-ms": 1,
+        "default-sort-order-id": 0, "current-snapshot-id": snapshot,
+        "refs": {"main": {"type": "branch", "snapshot-id": snapshot}},
+        "snapshots": [{"snapshot-id": snapshot, "sequence-number": 1, "schema-id": 0, "timestamp-ms": 1,
                        "manifest-list": f"{location}/{listing.name}", "summary": {"operation": "append"}}],
-        "snapshot-log": [{"snapshot-id": HEAD, "timestamp-ms": 1}],
+        "snapshot-log": [{"snapshot-id": snapshot, "timestamp-ms": 1}],
     }))
 
 

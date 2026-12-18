@@ -42,7 +42,10 @@ immutable task list).  Observable contract:
     already executed or is asked to stop early (a cursor's FETCH, a portal
     resumed by Execute with a row limit) to run without parallelism, so a
     cursor and a portal suspended across many Execute messages are served by
-    the leader's own scan — every row exactly once, no extra catalog load.
+    the leader's own scan — every row exactly once, no extra catalog load;
+  * a serial managed portal, bound in one message and first executed in a
+    later one, opens at that Execute and takes the planning's load-table
+    answer there: one load, Bind's, and the table as Bind planned it.
 
 Run with PG* and psql pointing to a disposable fork cluster.
 """
@@ -650,7 +653,9 @@ def exercise(db, directory):
         later = directory / "later"
         later.mkdir()
         later_location = f"s3://warehouse/{db}-later"
-        analyze.materialize(later, later_location, table_uuid, files=files + 1, rows_per_file=rows_per_file)
+        # a commit advances the snapshot id, as a real one does
+        analyze.materialize(later, later_location, table_uuid, files=files + 1,
+                            rows_per_file=rows_per_file, snapshot=analyze.HEAD + 1)
         objects.update({f"/warehouse/{db}-later/{p.name}": p.read_bytes() for p in later.iterdir()})
         committed = json.dumps({"metadata-location": f"{later_location}/metadata.json",
                                 "metadata": json.loads((later / "metadata.json").read_bytes())}).encode()
