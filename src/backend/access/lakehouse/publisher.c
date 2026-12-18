@@ -105,6 +105,16 @@ pg_lakehouse_start_publisher(PG_FUNCTION_ARGS)
 	int			running = 0;
 	int			ret;
 
+	/*
+	 * A standby never needs a publisher started here: the preloaded worker
+	 * starts when recovery ends, and one registered now would start at
+	 * promotion, before the operator's hold after a lost tail (06i). The
+	 * setting alone does not say so: without the preload it keeps its default
+	 * on a standby.
+	 */
+	if (RecoveryInProgress())
+		PG_RETURN_BOOL(false);
+
 	if (!lakehouse_publisher_enabled)
 		PG_RETURN_BOOL(false);
 

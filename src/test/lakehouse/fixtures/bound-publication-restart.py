@@ -528,6 +528,34 @@ def run(db, namespace, data, worker, reply_loss, capture_adapter, admitted_trans
             if admitted_transport:
                 assert set(requests) == {route}, requests
                 assert catalog_auth[restart_requests:] == [("GET", "Bearer fixture-lookup")] * (3 + raced)
+            carried = admitted_transport and reply_loss == "crash"
+            if carried:
+                # 04b, "A lost tail on a bound table", with the Rust worker:
+                # recovery loses the attempt and the verification while the
+                # catalog keeps the carrier. The worker records the carrier's
+                # proposal, sends nothing, and verifies it by lookup.
+                sql(db, f"""
+                    DELETE FROM {MEM} WHERE operation_id = '{next_operation}';
+                    DELETE FROM {HDR} WHERE operation_id = '{next_operation}';
+                    ALTER TABLE lakehouse.publication_attempts DISABLE TRIGGER guard_publication_attempt;
+                    DELETE FROM lakehouse.publication_attempts WHERE operation_id = '{operation}';
+                    ALTER TABLE lakehouse.publication_attempts ENABLE TRIGGER guard_publication_attempt;
+                    UPDATE {HDR} SET verified_snapshot_id = NULL WHERE operation_id = '{operation}';
+                    UPDATE {SEG} SET published = false, published_snapshot_id = NULL WHERE seg_id = {first};
+                """)
+                before = (len(posts), len(requests))
+                outcome = subprocess.check_output([worker], input=wake("send"), text=True, timeout=30).strip()
+                assert outcome == f"verified {proposed_snapshot} 1", outcome
+                assert len(posts) == before[0] == 1, posts
+                assert len(requests) > before[1]
+                assert sql(db, f"SELECT expected_parent || '|' || proposed_snapshot_id FROM "
+                               f"lakehouse.publication_attempts WHERE operation_id='{operation}'") == (
+                    f"{parent}|{proposed_snapshot}")
+                assert sql(db, f"SELECT verified_snapshot_id FROM {HDR} "
+                               f"WHERE operation_id='{operation}'") == str(proposed_snapshot)
+                assert sql(db, f"SELECT published_snapshot_id FROM {SEG} "
+                               f"WHERE seg_id={first}") == str(proposed_snapshot)
+                assert set(trino(snaps).splitlines()) == initial_snapshots | {str(proposed_snapshot)}
             capture_source = "seeded" if capture_adapter is None else "ordinary_sql"
             transport = "admitted" if admitted_transport else "legacy_fixture"
             driver = "native" if native_lookup else "rust-fixture"
@@ -538,6 +566,7 @@ def run(db, namespace, data, worker, reply_loss, capture_adapter, admitted_trans
                   f"catalog_posts={len(posts)} catalog_gets={len(requests)-len(posts)} "
                   f"wal_intent_commit_flushed=true completed_members=[{first}] late_members_pending=[{late}] "
                   f"send_grant_revoked={str(revoke_after_acceptance).lower()} "
+                  f"lost_tail_carried_by_rust_worker={str(carried).lower()} "
                   f"restart_ms={restart_ms:.1f} verify_and_finalize_ms={recovery_ms:.1f} samples=1")
         finally:
             release.set()

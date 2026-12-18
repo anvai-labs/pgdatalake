@@ -72,6 +72,25 @@ still lose such a commit. Scenario M of the
 [marker fixture](../../src/test/lakehouse/fixtures/legacy-publish-marker-check.py)
 pins it; without the flush the scenario fails.
 
+2026-12-18 · A bound operation whose carrier already holds its members is
+confirmed at that carrier instead of being sent again, and a carrier it
+cannot attribute refuses the send
+(#437; [04b, "A lost tail on a bound table"](modules/04b-scoped-send-admission.md#a-lost-tail-on-a-bound-table);
+the [chain fixture](../../src/test/lakehouse/fixtures/publication-chain-check.py),
+the lost-tail scenario of the
+[native dispatch fixture](../../src/test/lakehouse/fixtures/native-managed-dispatch-check.py)
+and the [standby fixture](../../src/test/lakehouse/fixtures/publisher-standby-check.sh)).
+A restore or a lossy promotion can take the claim or the attempt while the
+catalog keeps the carrier. Before its first attempt the dispatcher judges
+the carriers the bound transport stamped, walking down to the newest
+snapshot its lineage verified, by sequence number. One whose input digest
+is the claim's has its proposal rebuilt and recorded like any proposal,
+never sent, and the lookup role confirms it against the catalog. Any other
+refuses the send by name, and a carrier the transport did not stamp is
+passed over. This is the first upgrade script after 0.1, so the extension
+moves to 0.2. `lakehouse.start_publisher()` returns false on a standby and
+is revoked from PUBLIC.
+
 ## Portable file planning
 
 2026-12-16 · [Range checks](modules/fixtures/portable-plan.md#touching-ranges--2026-12-16)

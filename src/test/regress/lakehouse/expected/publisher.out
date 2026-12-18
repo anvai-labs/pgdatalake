@@ -30,6 +30,24 @@ SELECT count(*) >= 1 AS publisher_running
  t
 (1 row)
 
+-- lakehouse.start_publisher() is an operator action: it registers the worker
+-- that publishes every staged table with stored credentials, so it is not
+-- granted to PUBLIC (0.2). A standby needs none and gets false there;
+-- publisher-standby-check.sh pins that path, which a regress run cannot.
+SELECT has_function_privilege('public', 'lakehouse.start_publisher()', 'EXECUTE') AS public_exec;
+ public_exec 
+-------------
+ f
+(1 row)
+
+CREATE ROLE publisher_outsider;
+GRANT USAGE ON SCHEMA lakehouse TO publisher_outsider;
+SET ROLE publisher_outsider;
+SELECT lakehouse.start_publisher();
+ERROR:  permission denied for function start_publisher
+RESET ROLE;
+REVOKE USAGE ON SCHEMA lakehouse FROM publisher_outsider;
+DROP ROLE publisher_outsider;
 -- the knobs exist and are postmaster-fixed
 SHOW lakehouse.publisher_enabled;
 ERROR:  unrecognized configuration parameter "lakehouse.publisher_enabled"

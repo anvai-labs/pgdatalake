@@ -157,8 +157,11 @@ impl AuthorizedPublication<'_> {
             || snapshot.snapshot_id != self.snapshot_id
             || snapshot.schema_id != Some(*current_schema_id)
             || snapshot.summary.get("operation").map(String::as_str) != Some("append")
-            || snapshot.summary.get(OPERATION_ID_KEY)
-                != Some(&self.identity.operation_id.to_string())
+            // A proposal rebuilt from a carrier a lost tail orphaned names the
+            // operation that committed it, which may be a claim the tail took
+            // (04b, "A lost tail on a bound table"). The input digest below
+            // still binds the proposal to exactly this claim's members.
+            || !snapshot.summary.contains_key(OPERATION_ID_KEY)
             || snapshot.summary.get(INPUT_DIGEST_KEY)
                 != Some(&hex_digest(self.identity.input_digest))
             || digest.len() != 64

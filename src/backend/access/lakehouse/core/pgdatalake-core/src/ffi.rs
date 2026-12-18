@@ -8467,6 +8467,7 @@ pub unsafe extern "C" fn pg_datalake_lookup_managed_publication(
                 request_digest: intent.request_digest,
                 request_body: Some(intent.request_body.to_vec()),
             }),
+            chain: None,
         };
         let Ok(publisher) = ScopedPublisher::new(
             request.target,

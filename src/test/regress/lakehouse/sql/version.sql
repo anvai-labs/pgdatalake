@@ -16,10 +16,11 @@ SELECT lakehouse.version() = lakehouse.version() AS stable;
 -- Fresh-install schema completeness (TDD for the stale-default bug): a plain
 -- CREATE EXTENSION must land on the CURRENT version, carrying the newest
 -- SQL objects. default_version in lakehouse.control tracks the highest
--- version a script reaches (0.1 since the pre-release versions 1.0-1.48
--- were collapsed into lakehouse--0.1.sql, 2026-12-17); bump it in the same
--- commit that adds lakehouse--<v>--<v+1>.sql. The "1.3x's newest objects"
--- comments below name the experimental version that first carried them.
+-- version a script reaches (0.1 when the pre-release versions 1.0-1.48 were
+-- collapsed into lakehouse--0.1.sql, 2026-12-17; 0.2 with
+-- lakehouse--0.1--0.2.sql, 2026-12-18); bump it in the same commit that adds
+-- lakehouse--<v>--<v+1>.sql. The "1.3x's newest objects" comments below name
+-- the experimental version that first carried them.
 SELECT extversion FROM pg_extension WHERE extname = 'lakehouse';
 
 SELECT count(DISTINCT routine_name) AS newest_sql_objects
@@ -28,6 +29,19 @@ SELECT count(DISTINCT routine_name) AS newest_sql_objects
    AND routine_name IN ('shadow_integer_join_rows', 'shadow_integer_join_sample', 'shadow_plan_nodes',
                          'table_auto_publish', 'legacy_publish_pending',
                          'ledger_drop_legacy_segments', 'refresh_distinct', 'cache_memory_stats');
+
+-- 0.2's newest objects: the ledger's knowledge of main, ordered by the
+-- sequence numbers of the verified proposals (04b, "A lost tail on a bound
+-- table"), all restricted from PUBLIC, and the table the trigger fills.
+SELECT proname, has_function_privilege('public', oid, 'EXECUTE') AS public_exec
+  FROM pg_proc
+ WHERE oid IN ('lakehouse.load_managed_publication_chain(uuid)'::regprocedure,
+               'lakehouse.proposal_sequence_number(bytea, bigint)'::regprocedure,
+               'lakehouse.record_publication_verified_recency()'::regprocedure)
+ ORDER BY proname;
+SELECT tgname, tgenabled FROM pg_trigger
+ WHERE tgrelid = 'lakehouse.publication_claims'::regclass
+   AND tgname = 'publication_verified_recency';
 
 -- 1.32's newest objects: the ledger identity (spec 15 §4.3.1) and its
 -- accessor. A configuration SEQUENCE the script mints: the identity must
