@@ -37,7 +37,7 @@ SKIP = (SPECS + "retro/", SPECS + "handoffs/", SPECS + "upstream/", SPECS + "HAN
 # A path starts at one of the repository's root directories. A `$` before it
 # makes it a shell variable's value, as in "$core/Cargo.toml", and a "." or
 # "/" before it makes it relative to something else, as in "./src/lib.rs".
-TOKEN = re.compile(r"(?<![A-Za-z0-9_./$-])((?:\.github|src|core|scripts|specs|contrib|doc|config)"
+TOKEN = re.compile(r"(?<![A-Za-z0-9_./$-])((?:\.github|\.githooks|src|core|scripts|specs|contrib|doc|config)"
                    r"/[A-Za-z0-9_./-]+)")
 # A link title is in double or single quotes or in parentheses.
 TITLE = r"""(?:\s+(?:"[^"]*"|'[^']*'|\([^)]*\)))?"""
@@ -105,13 +105,20 @@ def prose(text):
     commands in them cite files, but they open no section and no note.
     """
     section, note = None, False
-    for line in markdown_blocks.lines(text):
+    blocks = markdown_blocks.lines(text)
+    refused = markdown_blocks.unsupported(blocks)
+    if refused is not None:
+        raise CannotRun(f"line {refused.number} is a raw HTML block or a setext heading; "
+                        "write Markdown with ATX headings")
+    for line in blocks:
         if line.kind == "heading":
             note = False
             if section is not None and line.level <= section:
                 section = None
             if section is None and SUPERSEDED_HEADING.match(line.heading):
                 section = line.level
+        if line.kind == "comment":
+            note = False
         if section is not None or line.kind == "comment":
             continue
         if line.kind == "fence":
@@ -128,13 +135,19 @@ def prose(text):
                     break  # the note runs on past this line
                 rest, note = rest[end + 2:], False
             else:
-                start = NOTE.search(rest)
+                start = next((match for match in NOTE.finditer(rest)
+                              if not in_code_span(rest, match.start())), None)
                 if start is None:
                     kept, rest = kept + rest, ""
                 else:
                     kept = kept + rest[:start.start()] + " "
                     rest, note = rest[start.end():], True
         yield line.number, kept, False
+
+
+def in_code_span(text, offset):
+    """Whether `offset` falls inside a code span of `text`."""
+    return any(span.start() < offset < span.end() for span in CODE_SPAN.finditer(text))
 
 
 def citations(lines):
@@ -174,9 +187,13 @@ def check(root):
     problems, used, count = [], set(), 0
     for spec in specs:
         try:
-            lines = prose((root / spec).read_bytes().decode("utf-8"))
+            text = (root / spec).read_bytes().decode("utf-8")
         except (OSError, UnicodeDecodeError) as error:
             raise CannotRun(f"{spec} cannot be read as UTF-8 text: {error}") from None
+        try:
+            lines = list(prose(text))
+        except CannotRun as error:
+            raise CannotRun(f"{spec}: {error}") from None
         for number, kind, citation in citations(lines):
             count += 1
             if kind == "link":

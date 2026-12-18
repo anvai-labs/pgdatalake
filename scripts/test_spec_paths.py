@@ -24,6 +24,7 @@ CODE = {  # what the tree holds
     "src/test/lakehouse/fixtures/check.py": "x\n",
     "scripts/tool.py": "x\n",
     ".github/postgres-base": "0" * 40 + "\n",
+    ".githooks/pre-commit": "x\n",
     "contrib/README": "x\n",
     "doc/src/sgml/intro.sgml": "x\n",
 }
@@ -39,7 +40,8 @@ SPECS_TEXT = f"""# Goals
 
 Code lives in `src/backend/access/lakehouse/` and in `{HERE}`.
 Run `scripts/tool.py` (see [the fixture](../../src/test/lakehouse/fixtures/check.py)).
-The base is `.github/postgres-base`; see `contrib/README` and `doc/src/sgml/intro.sgml`.
+The base is `.github/postgres-base`, the hook `.githooks/pre-commit`; see `contrib/README`
+and `doc/src/sgml/intro.sgml`.
 Build output: `src/backend/access/lakehouse/core/target/release/examples/probe`.
 Another repository: `src/datafusion/native_tiles/mod.rs`.
 Not paths: `config/credentials`, `config/infra`, `config/loadTable`.
@@ -184,7 +186,7 @@ class SpecPathsTest(unittest.TestCase):
         result = self.check()
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(result.stdout.strip(),
-                         "spec paths: 35 citations resolve (8 exceptions in use)")
+                         "spec paths: 36 citations resolve (8 exceptions in use)")
 
     def test_records_and_proposals_are_not_read(self):
         # RECORDS name four paths that are not in the tree, and none is reported.
@@ -297,6 +299,26 @@ class SpecPathsTest(unittest.TestCase):
                 self.setUp()
                 self.fails_on(line, "src/gone/after-a-fence.c")
 
+    def test_a_note_marker_inside_a_code_span_is_not_a_note(self):
+        result = self.other("The form is `*(Superseded 2026-12-17: …` and `src/gone/after-a-span.c`.")
+        self.assertEqual(result.returncode, 1, result.stdout)
+        self.assertIn(self.cited("src/gone/after-a-span.c"), result.stderr)
+
+    def test_a_comment_block_ends_a_note(self):
+        result = self.other("*(Superseded 2026-12-17: never closed\n<!-- a comment -->\n"
+                            "After `src/gone/after-a-comment-note.c`.")
+        self.assertEqual(result.returncode, 1, result.stdout)
+        self.assertIn(self.cited("src/gone/after-a-comment-note.c", 7), result.stderr)
+
+    def test_raw_html_and_setext_headings_are_refused(self):
+        for body, number in (("<div>\n\n## Superseded\n\n</div>", 5), ("Live\n====", 6)):
+            with self.subTest(body=body):
+                self.setUp()
+                result = self.other(body)
+                self.assertEqual(result.returncode, 2, result.stderr)
+                self.assertIn(f"{OTHER}: line {number} is a raw HTML block or a setext heading",
+                              result.stderr)
+
     def test_a_comment_ends_at_its_closer(self):
         self.fails_on(f"After the comment `{HERE}` is read.", "src/gone/after-a-comment.c")
 
@@ -310,7 +332,8 @@ class SpecPathsTest(unittest.TestCase):
             "  " + self.cited("src/backend/nope.c")]) + "\n")
 
     def test_each_root_directory_is_checked(self):
-        for path in (".github/workflows/gone.yml", "contrib/gone", "doc/gone.sgml", "src/gone",
+        for path in (".github/workflows/gone.yml", ".githooks/gone", "contrib/gone",
+                     "doc/gone.sgml", "src/gone",
                      "core/gone", "scripts/gone.py", "specs/gone.md", "config/gone"):
             with self.subTest(path=path):
                 self.setUp()

@@ -29,6 +29,7 @@ class FenceTest(unittest.TestCase):
                          ["fence", "fence", "fence", "fence", "text"])
         self.assertEqual(kinds("```\n``` x\nb\n```\nc"),
                          ["fence", "fence", "fence", "fence", "text"])
+        self.assertEqual(kinds("```\nb\n```\t\nc"), ["fence", "fence", "fence", "text"])
 
     def test_a_closer_uses_the_opener_s_character(self):
         self.assertEqual(kinds("```\n~~~\n```\nc"), ["fence", "fence", "fence", "text"])
@@ -56,7 +57,9 @@ class HeadingTest(unittest.TestCase):
     def test_atx_headings(self):
         for text, expected in (("# A", (1, "A")), ("###### F", (6, "F")), ("   ## B", (2, "B")),
                                ("##\tTab", (2, "Tab")), ("#", (1, "")), ("## C ##", (2, "C")),
-                               ("## D #  ", (2, "D")), ("## E#", (2, "E#"))):
+                               ("## D #  ", (2, "D")), ("## E#", (2, "E#")),
+                               ("## #412 Superseded", (2, "#412 Superseded")),
+                               ("## C\t##", (2, "C")), ("## G ##\t", (2, "G"))):
             with self.subTest(text=text):
                 self.assertEqual(markdown_blocks.heading(text), expected)
 
@@ -85,8 +88,50 @@ class CommentTest(unittest.TestCase):
         self.assertEqual(kinds("text <!-- not a block\nb"), ["text", "text"])
         self.assertEqual(kinds("    <!-- code\nb"), ["text", "text"])
 
+    def test_text_lines_carry_no_level(self):
+        line, = markdown_blocks.lines("plain")
+        self.assertEqual((line.kind, line.level, line.heading), ("text", 0, ""))
+
     def test_line_numbers_start_at_one(self):
         self.assertEqual([line.number for line in markdown_blocks.lines("a\n# b\nc")], [1, 2, 3])
+
+
+
+class RefusedTest(unittest.TestCase):
+    """Blocks a check refuses: their lines must not be read as text."""
+
+    def test_html_blocks_other_than_comments(self):
+        for text in ("<div>", "</div>", "<details>", "<DIV class='x'>", "<script>x", "<?php",
+                     "<!DOCTYPE html>", "<![CDATA[x]]>", "   <div>", "<span>", "<b class='x'>"):
+            with self.subTest(text=text):
+                self.assertEqual(kinds(text), ["html"])
+
+    def test_a_lone_tag_cannot_interrupt_a_paragraph(self):
+        self.assertEqual(kinds("a\n<span>"), ["text", "text"])
+        self.assertEqual(kinds("a\n<div>"), ["text", "html"])  # a type 6 tag can
+        self.assertEqual(kinds("a\n<DIV>"), ["text", "html"])  # in any case
+
+    def test_not_html_blocks(self):
+        for text in ("<https://example.invalid>", "    <div>", "<b> bold </b> text", "a < b"):
+            with self.subTest(text=text):
+                self.assertEqual(kinds(text), ["text"])
+
+    def test_setext_underlines(self):
+        self.assertEqual(kinds("Title\n====="), ["text", "setext"])
+        self.assertEqual(kinds("Title\n  ---  "), ["text", "setext"])
+        self.assertEqual(kinds("a\n\n---"), ["text", "text", "text"])        # a thematic break
+        self.assertEqual(kinds("- item\n---"), ["text", "text"])             # after a list item
+        self.assertEqual(kinds("> quote\n==="), ["text", "text"])
+        self.assertEqual(kinds("1. item\n---"), ["text", "text"])
+        self.assertEqual(kinds("# h\n---"), ["heading", "text"])
+        self.assertEqual(kinds("Title\n    ==="), ["text", "text"])         # indented four
+        self.assertEqual(kinds("Title\n=-="), ["text", "text"])             # mixed
+        self.assertEqual(kinds("Title\n-=-"), ["text", "text"])
+
+    def test_unsupported_returns_the_first_refused_line(self):
+        found = markdown_blocks.unsupported(markdown_blocks.lines("a\n\n<div>\nT\n==="))
+        self.assertEqual((found.number, found.kind), (3, "html"))
+        self.assertIsNone(markdown_blocks.unsupported(markdown_blocks.lines("a\n\nb")))
 
 
 if __name__ == "__main__":

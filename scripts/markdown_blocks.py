@@ -15,9 +15,14 @@ module follows CommonMark for the three block kinds they depend on:
   starts with `<!--`, and ends on the first line, the opener's included, that
   holds `-->`.
 
+Two more block kinds are recognised only so that a check can refuse them,
+since reading them as text could hide or expose lines GitHub shows otherwise:
+an HTML block other than a comment (CommonMark's block types 1 and 3 to 7) and
+a setext heading's underline. The specs contain neither.
+
 Container blocks (block quotes and list items) are not modelled: a fence or a
-heading inside one is read as if it stood alone. Setext headings are not
-recognised; the specs use none.
+heading inside one is read as if it stood alone. A check that must not depend
+on that refuses such shapes where it reads them.
 """
 
 import re
@@ -27,6 +32,23 @@ OPENER = re.compile(r"^( {0,3})(`{3,}|~{3,})(.*)$")
 HEADING = re.compile(r"^ {0,3}(#{1,6})(?:[ \t]+(.*?))?[ \t]*$")
 CLOSING_HASHES = re.compile(r"(?:^|[ \t]+)#+[ \t]*$")
 COMMENT = re.compile(r"^ {0,3}<!--")
+BLOCK_TAGS = (
+    "address|article|aside|base|basefont|blockquote|body|caption|center|col|colgroup|dd|"
+    "details|dialog|dir|div|dl|dt|fieldset|figcaption|figure|footer|form|frame|frameset|h1|"
+    "h2|h3|h4|h5|h6|head|header|hr|html|iframe|legend|li|link|main|menu|menuitem|nav|"
+    "noframes|ol|optgroup|option|p|param|search|section|summary|table|tbody|td|tfoot|th|"
+    "thead|title|tr|track|ul")
+HTML = re.compile(
+    r"^ {0,3}(?:<(?:script|pre|style|textarea)(?:[\s>]|$)"    # type 1
+    r"|<\?|<![A-Za-z]|<!\[CDATA\["                         # types 3 to 5
+    r"|</?(?:" + BLOCK_TAGS + r")(?:[\s/>]|$))",            # type 6
+    re.IGNORECASE)
+# Type 7, a tag alone on its line, cannot interrupt a paragraph.
+LONE_TAG = re.compile(r"^ {0,3}</?[A-Za-z][A-Za-z0-9-]*(?:\s+[^<>]*)?/?>[ \t]*$")
+UNDERLINE = re.compile(r"^ {0,3}(?:=+|-+)[ \t]*$")
+# A list item or a block quote holds its own paragraph: an underline after one
+# is a thematic break, not a setext heading.
+CONTAINER = re.compile(r"^ {0,3}(?:>|[-+*](?:[ \t]|$)|[0-9]{1,9}[.)](?:[ \t]|$))")
 
 
 class Line:
@@ -34,7 +56,9 @@ class Line:
 
     kind is "fence" for a line that opens, closes or lies inside a fenced code
     block, "comment" for a line of an HTML comment block, "heading" for an ATX
-    heading (then level and heading hold its level and text), else "text".
+    heading (then level and heading hold its level and text), "html" for a line
+    that starts any other HTML block, "setext" for a setext heading's
+    underline, else "text".
     """
 
     __slots__ = ("number", "text", "kind", "level", "heading")
@@ -99,5 +123,18 @@ def lines(text):
         if found:
             result.append(Line(number, line, "heading", *found))
             continue
+        previous = result[-1] if result else None
+        in_paragraph = previous is not None and previous.kind == "text" and previous.text.strip()
+        if HTML.match(line) or (LONE_TAG.match(line) and not in_paragraph):
+            result.append(Line(number, line, "html"))
+            continue
+        if UNDERLINE.match(line) and in_paragraph and not CONTAINER.match(previous.text):
+            result.append(Line(number, line, "setext"))
+            continue
         result.append(Line(number, line, "text"))
     return result
+
+
+def unsupported(lines_):
+    """Return the first Line a check must refuse to read: an HTML or a setext line."""
+    return next((line for line in lines_ if line.kind in ("html", "setext")), None)

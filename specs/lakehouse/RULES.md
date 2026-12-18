@@ -135,7 +135,13 @@ specs/lakehouse/…` reference.
 | build | `Makefile`, `meson_options.txt`, `src/backend/access/meson.build` | The lakehouse make targets, the `datalake` build option and the lakehouse subdirectory. |
 
 An entry is a file, or a directory ending in `/`, and the table must match
-the tree in both directions. This section does not govern the lakehouse
+the tree in both directions. The table keeps its plain form: the header and
+delimiter lines above, each at the start of its line after a blank line, then
+one row per line up to a blank line. A row has three cells: the area, the
+backticked paths separated by commas, and what the change does; no cell holds
+a pipe, backslash, angle bracket or tab. The check refuses any other line
+with a pipe in this section, rather than read a shape GitHub might render
+differently. This section does not govern the lakehouse
 directories (`src/backend/access/lakehouse/`, `src/test/lakehouse/`,
 `src/test/regress/lakehouse/`) or this repository's own files (`specs/`,
 `scripts/`, `.github/`, `.githooks/`, `.gitignore`, `AGENTS.md`,
@@ -385,9 +391,13 @@ with `*(Superseded` and its date on the same line (`*(Superseded 2026-12-17:
 it.
 
 A spec cites a repository path only where the path exists in the tree, and
-so must each of its relative links. The check lists the few exceptions, each
-with its reason: a planned path, a former name, a path in another
-repository, or a name that is not a path. Outside them, a former path
+so must each of its relative links. This holds for the Markdown files under
+`specs/lakehouse/` except the session records (`retro/`, `handoffs/`,
+`HANDOFF-*.md`) and the upstream proposals and patches (`upstream/`), which
+describe their own moment or another repository. The specs use no raw HTML
+blocks and no setext headings, and the check refuses both. The check lists
+the few exceptions, each with its reason: a planned path, a former name, a
+path in another repository, or a name that is not a path. Outside them, a former path
 appears only in text marked superseded. `docs-sentinel` checks this with
 [`scripts/check_spec_paths.py`](../../scripts/check_spec_paths.py).
 

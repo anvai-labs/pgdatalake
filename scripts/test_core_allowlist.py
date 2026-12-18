@@ -240,15 +240,6 @@ class CoreAllowlistTest(unittest.TestCase):
 
     # RULES §3 that cannot be read.
 
-    def test_prose_in_the_files_cell_is_rejected(self):
-        row = GRAMMAR.replace("`src/backend/parser/gram.y`",
-                              "`src/backend/parser/gram.y` `if a new node is needed`")
-        text = rules(ROWS.replace(GRAMMAR, row))
-        result = self.check(text=text)
-        self.assertEqual(result.returncode, 2)
-        self.assertIn("specs/lakehouse/RULES.md:%d: 'if a new node is needed' is not a path or a "
-                      "directory" % line_of(text, row), result.stderr)
-
     def test_a_bare_name_is_a_root_file_not_a_basename(self):
         row = GRAMMAR.replace("`src/backend/parser/gram.y`", "`gram.y`")
         result = self.check(text=rules(ROWS.replace(GRAMMAR, row)))
@@ -256,6 +247,120 @@ class CoreAllowlistTest(unittest.TestCase):
         self.assertEqual(result.stderr, self.disagreement(
             ["src/backend/parser/gram.y"], ["gram.y (grammar, specs/lakehouse/RULES.md:%d)"
                                             % line_of(rules(row), row)]))
+
+    def test_a_row_in_any_but_the_plain_form_is_refused(self):
+        # Each shape is one GitHub renders differently from a plain row, or could;
+        # the check refuses them all rather than model how each renders.
+        path = "`src/backend/catalog/index.c`"
+        for row in ("| grammar | `src/backend/parser/gram.y` \\| `src/include/parser/kwlist.h` | t |",
+                    "| grammar | `src/backend/parser/gram.y|kwlist.h` | t |",
+                    "| grammar | `src/backend/parser/gram.y` | t | an extra cell |",
+                    "| grammar | `src/backend/parser/gram.y` |",
+                    "| src/backend/parser/gram.y |",
+                    "| commands | | options |",
+                    "| grammar | `src/backend/parser/gram.y` `src/include/parser/kwlist.h` | t |",
+                    "| b \\| %s | w |" % path,
+                    "| b | <!-- %s --> | w |" % path,
+                    "| <b>x</b> | %s | w |" % path,
+                    "| b | %s | a <b>bold</b> note |" % path,
+                    "| `b` | %s | w |" % path,
+                    "   | b | %s | w |" % path,
+                    "    | b | %s | w |" % path,
+                    "\t| b | %s | w |" % path,
+                    "b | %s | w" % path,
+                    "- b | %s | w" % path,
+                    "1. b | %s | w" % path,
+                    "> b | %s | w |" % path,
+                    "<div> | %s | w" % path,
+                    "| gram\\mar | %s | w |" % path,
+                    "| gram\tmar | %s | w |" % path):
+            with self.subTest(row=row):
+                text = rules(ROWS + "\n" + row)
+                result = self.check(text=text)
+                self.assertEqual(result.returncode, 2, result.stderr)
+                if row.startswith("<div>"):
+                    self.assertIn("a raw HTML block or a setext heading", result.stderr)
+                else:
+                    self.assertIn("specs/lakehouse/RULES.md:%d: a table row must have the form"
+                                  % line_of(text, row), result.stderr)
+
+    def test_the_header_and_delimiter_are_exact(self):
+        head = "| Area | Files | What the change does |"
+        for old, new, message in (
+                (head, "| Area | Paths | What the change does |", "must begin with the header"),
+                (head, "Area | Files | What the change does", "must begin with the header"),
+                (head, "  " + head, "must begin with the header"),
+                (head, "| Area | Files | Why |", "must begin with the header"),
+                ("|---|---|---|", "|:---|---|---|", "followed by its delimiter row"),
+                ("|---|---|---|", "    |---|---|---|", "followed by its delimiter row"),
+                ("|---|---|---|", "| --- | --- | --- |", "followed by its delimiter row")):
+            with self.subTest(new=new):
+                result = self.check(text=rules().replace(old, new, 1))
+                self.assertEqual(result.returncode, 2, result.stderr)
+                self.assertIn(message, result.stderr)
+
+    def test_a_pipe_line_before_the_header_is_refused(self):
+        head = "| Area | Files | What the change does |"
+        text = rules().replace(head, COMMANDS + "\n\n" + head)
+        result = self.check(text=text)
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("specs/lakehouse/RULES.md:%d: the table must begin with the header"
+                      % line_of(text, COMMANDS), result.stderr)
+
+    def test_the_table_must_follow_a_blank_line(self):
+        # A table straight after a list or quote line is not a table on GitHub.
+        head = "| Area | Files | What the change does |"
+        for before in ("- an item", "> a quote", "prose"):
+            with self.subTest(before=before):
+                result = self.check(text=rules().replace("\n" + head, "\n" + before + "\n" + head))
+                self.assertEqual(result.returncode, 2, result.stderr)
+                self.assertIn("the table must follow a blank line", result.stderr)
+
+    def test_code_or_a_comment_ends_the_table(self):
+        # GitHub ends a table at a fence or an HTML block; a row after it is prose.
+        for block in ("<!-- a note -->", "```\nz\n```"):
+            with self.subTest(block=block):
+                text = rules(ROWS + "\n" + block + "\n" + COMMANDS.replace("commands", "more")
+                             .replace("tablecmds.c", "indexcmds.c"))
+                result = self.check(text=text)
+                self.assertEqual(result.returncode, 2, result.stderr)
+                self.assertIn("a line with a pipe outside the table", result.stderr)
+
+    def test_prose_between_the_header_and_its_delimiter_is_refused(self):
+        head = "| Area | Files | What the change does |"
+        result = self.check(text=rules().replace(head + "\n", head + "\nprose\n", 1))
+        self.assertEqual(result.returncode, 2, result.stderr)
+        self.assertIn("the header must be followed by its delimiter row", result.stderr)
+
+    def test_the_governing_sentence_must_list_paths(self):
+        for old in ("(`src/backend/access/lakehouse/`)", "(`specs/`, `scripts/`, `.github/`, "
+                    "`.githooks/`, `.gitignore`, `AGENTS.md`, `CLAUDE.md`, `GEMINI.md`)"):
+            with self.subTest(old=old[:20]):
+                result = self.check(text=rules().replace(old, "(the files named elsewhere)"))
+                self.assertEqual(result.returncode, 2, result.stderr)
+                self.assertIn("lists no path", result.stderr)
+
+    def test_a_second_header_is_rejected(self):
+        head = "| Area | Files | What the change does |"
+        result = self.check(text=rules(ROWS + "\n" + head))
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("a second header", result.stderr)
+
+    def test_a_token_that_is_not_a_path_is_rejected(self):
+        row = GRAMMAR.replace("`src/backend/parser/gram.y`",
+                              "`src/backend/parser/gram.y`, `if a new node is needed`")
+        text = rules(ROWS.replace(GRAMMAR, row))
+        result = self.check(text=text)
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("specs/lakehouse/RULES.md:%d: 'if a new node is needed' is not a path or a "
+                      "directory" % line_of(text, row), result.stderr)
+
+    def test_raw_html_and_setext_headings_are_refused_anywhere_in_rules(self):
+        for extra in ("<div>\n\n## Superseded\n\n</div>", "Old title\n========="):
+            with self.subTest(extra=extra):
+                result = self.check(text=rules(ROWS, extra + "\n"))
+                self.assertEqual(result.returncode, 2, result.stderr)
+                self.assertIn("a raw HTML block or a setext heading", result.stderr)
 
     def test_wildcard_entry_is_rejected(self):
         row = "| nodes | `src/backend/nodes/*` | output support |"
@@ -282,64 +387,6 @@ class CoreAllowlistTest(unittest.TestCase):
                 self.assertEqual(result.returncode, 2)
                 self.assertIn("specs/lakehouse/RULES.md:%d: %s lies in a directory §3 does not "
                               "govern" % (line_of(text, row), token), result.stderr)
-
-    def test_second_column_must_hold_the_files(self):
-        result = self.check(text=rules().replace("| Area | Files |", "| Area | Paths |"))
-        self.assertEqual(result.returncode, 2)
-        self.assertIn("specs/lakehouse/RULES.md:9: the table must begin with a header whose "
-                      "second column is 'Files'", result.stderr)
-
-    def test_a_row_must_have_the_header_s_number_of_cells(self):
-        # Markdown keeps an escaped pipe, or a pipe inside a code span, within
-        # one cell. Splitting the row on it would drop an entry from the check,
-        # so a row with another number of cells is refused.
-        grammar = "`src/backend/parser/gram.y`"
-        for files in (grammar + " \\| `src/include/parser/kwlist.h`",
-                      "`src/backend/parser/gram.y|kwlist.h`",
-                      grammar + " | an extra cell"):
-            with self.subTest(files=files):
-                row = "| grammar | %s | time travel |" % files
-                text = rules(ROWS.replace(GRAMMAR, row))
-                result = self.check(text=text)
-                self.assertEqual(result.returncode, 2)
-                self.assertIn("specs/lakehouse/RULES.md:%d: a table row must have 3 cells; "
-                              "write no pipe inside a cell" % line_of(text, row), result.stderr)
-
-    def test_a_row_with_one_cell_is_rejected(self):
-        row = "| src/backend/parser/gram.y |"
-        result = self.check(text=rules(ROWS + "\n" + row))
-        self.assertEqual(result.returncode, 2)
-        self.assertIn("a table row must have 3 cells", result.stderr)
-
-    def test_a_row_before_the_header_is_rejected(self):
-        head = "| Area | Files | What the change does |\n|---|---|---|\n"
-        text = rules(ROWS.replace(COMMANDS + "\n", "")).replace(head, COMMANDS + "\n" + head)
-        result = self.check(text=text)
-        self.assertEqual(result.returncode, 2)
-        self.assertIn("the table must begin with a header whose second column is 'Files'",
-                      result.stderr)
-
-    def test_a_second_header_is_rejected(self):
-        head = "| Area | Files | What the change does |"
-        result = self.check(text=rules(ROWS + "\n" + head))
-        self.assertEqual(result.returncode, 2)
-        self.assertIn("a second header", result.stderr)
-
-    def test_a_row_indented_by_up_to_three_spaces_is_read(self):
-        # Markdown renders such a row as part of the table, so the check reads it.
-        rows = "\n".join(("   " if row == GRAMMAR else "") + row
-                         for row in (GRAMMAR, COMMANDS, BUILD, TESTS))
-        self.change({"src/backend/parser/gram.y": BASE["src/backend/parser/gram.y"]})
-        result = self.check(text=rules(rows))
-        self.assertEqual(result.stderr, self.disagreement([], [self.entry(GRAMMAR)]))
-
-    def test_a_row_without_its_leading_pipe_is_read(self):
-        # GitHub renders a row that omits its leading pipe, so the check reads it.
-        rows = "\n".join(row.lstrip("| ") if row == BUILD else row
-                         for row in (GRAMMAR, COMMANDS, BUILD, TESTS))
-        self.change({"Makefile": BASE["Makefile"]})
-        result = self.check(text=rules(rows))
-        self.assertEqual(result.stderr, self.disagreement([], [self.entry(BUILD)]))
 
     def test_a_table_inside_a_code_block_is_not_read(self):
         block = "```\n| illustration | `not a path` | an example |\n```\n"
@@ -431,11 +478,6 @@ class CoreAllowlistTest(unittest.TestCase):
                 self.assertEqual(result.returncode, 2, result.stderr)
                 self.assertIn("the header must be followed by its delimiter row", result.stderr)
 
-    def test_a_header_without_its_leading_pipe_is_read(self):
-        head = "| Area | Files | What the change does |"
-        result = self.check(text=rules().replace(head, "Area | Files | What the change does"))
-        self.assertEqual(result.returncode, 0, result.stderr)
-
     def test_a_fence_indented_as_code_does_not_open(self):
         # Four spaces make the line code, not a fence, so the table that follows
         # is read: a stale entry in it is reported.
@@ -461,11 +503,6 @@ class CoreAllowlistTest(unittest.TestCase):
         self.assertEqual(result.returncode, 1, result.stdout)
         self.assertIn("no changed file: src/backend/parser/gram.y", result.stderr)
 
-    def test_a_row_indented_as_code_is_not_read(self):
-        row = "    | example | `not a path` | an illustration inside a code block |"
-        result = self.check(text=rules(ROWS + "\n" + row))
-        self.assertEqual(result.returncode, 0, result.stderr)
-
     def test_a_missing_rules_file_is_reported(self):
         (self.repo / RULES).unlink()
         result = self.check()
@@ -478,12 +515,6 @@ class CoreAllowlistTest(unittest.TestCase):
         self.assertEqual(result.returncode, 2)
         self.assertIn("specs/lakehouse/RULES.md is not UTF-8 text", result.stderr)
 
-
-    def test_a_row_without_files_is_rejected(self):
-        row = "| commands | | options |"
-        result = self.check(text=rules(ROWS + "\n" + row))
-        self.assertEqual(result.returncode, 2)
-        self.assertIn("the Files cell lists no path", result.stderr)
 
     def test_exemptions_must_be_stated(self):
         result = self.check(text=rules().replace(EXEMPT, "Section 3 governs every other file."))

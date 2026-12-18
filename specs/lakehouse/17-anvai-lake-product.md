@@ -80,8 +80,8 @@ COW UPDATE/DELETE on the qualified profile, whose rewrite debt is an
 operator-managed fragmentation trade ([routing contract and
 caveat](18-anvai-lake-dml.md#3a-direct-cow-routing-contract-qualified-profile--implemented-boundary-tested));
 the FDW is reads-only today, and its future direct-write mode would commit
-**without** publication coalescing — simpler, not cheaper. *(Superseded
-2026-12-04, [module 05b](modules/05b-fdw-direct-writes.md): the commit unit
+**without** publication coalescing — simpler, not cheaper.
+*(Superseded 2026-12-04, [module 05b](modules/05b-fdw-direct-writes.md): the commit unit
 is one catalog commit per transaction per table at `PRE_COMMIT`, not "per
 statement" — a literal per-statement catalog commit could not honor
 `ROLLBACK`; "no publication coalescing" means there is no publisher to wait
