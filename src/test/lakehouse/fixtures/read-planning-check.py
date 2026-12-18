@@ -19,11 +19,11 @@ function (`lakehouse_read_cost`).  Pinned here on each face:
     the template declines none.  The count path serves the bare aggregate,
     keyed on the FROM clause (#438): the foreign face declines it, a count
     through a pulled-up view or subquery included, in dynamic statistics and
-    in metadata mode (fdw-dynamic-stats-check.py pins that), and sizes a
-    wrapped count (count(*) + 1, a cast, a FILTER, DISTINCT, OFFSET), which
-    reads the rows.  The managed face keys on the range table: it declines
-    the wrapped counts too, and sizes a count through a subquery, an
-    ordinary scan there;
+    in metadata mode (fdw-dynamic-stats-check.py pins that), and sizes every
+    other count, which runs a scan (#440): count(*) with a FILTER, with
+    OFFSET, inside an expression, under DISTINCT or under GROUP BY ().  The
+    managed face keys on the range table: it declines those shapes too, and
+    sizes a count through a subquery, an ordinary scan there;
   * an empty snapshot still costs one page;
   * a partial read divides rows and run cost by the parallel divisor,
     workers + (1 - 0.3 * workers) with the leader participating (2.4 for the
@@ -237,14 +237,15 @@ def exercise_face(db, face, table, reader, receipt, calls):
 
     # Which counts are not sized is each face's own rule, and the two rules
     # are not nested; the template declines no count of its own.  The count
-    # path serves the bare aggregate, keyed on the FROM clause (#438): a
-    # wrapped count reads the rows and is sized on the foreign face, and a
-    # count through a pulled-up subquery is not.  The managed face keys on
-    # the range table: a count through a subquery is an ordinary scan and is
-    # sized, and the wrapped counts take the shape's decline.  Sized: the
-    # snapshot's rows on the scan, from one load-table request to plan.
-    # Declined: no such request, and either no scan is planned (the count
-    # path answers it) or the scan carries another estimate.
+    # path serves the bare aggregate, keyed on the FROM clause (#438): on
+    # the foreign face a count through a pulled-up subquery is declined, and
+    # every other count, which runs a scan, is sized (#440).  The managed
+    # face keys on the range table: a count through a subquery is an
+    # ordinary scan and is sized, and the wrapped counts keep the shape's
+    # decline.  Sized: the snapshot's rows on the scan, from one load-table
+    # request to plan.  Declined: no such request, and either no scan is
+    # planned (the count path answers it) or the scan carries another
+    # estimate.
     def how_sized(query):
         try:
             rows = scan(db, query, table)[1]
@@ -263,9 +264,11 @@ def exercise_face(db, face, table, reader, receipt, calls):
               "SELECT count(*) FILTER (WHERE score > 0) FROM {t}",
               "SELECT count(*) + 1 FROM {t} OFFSET 0",
               "SELECT DISTINCT count(*) FROM {t}",
+              "SELECT count(*) FROM {t} GROUP BY ()",
               "SELECT count(*) FROM (SELECT * FROM {t}) s")
     states = [how_sized(shape.format(t=table)) for shape in counts]
-    want = ["declined"] * 6 + ["sized"] if face == "managed" else ["sized"] * 6 + ["declined"]
+    wrapped = len(counts) - 1
+    want = ["declined"] * wrapped + ["sized"] if face == "managed" else ["sized"] * wrapped + ["declined"]
     assert states == want, (face, "counts: sized from the snapshot or declined", states)
     receipt[f"{face}_counts_sized"] = [state == "sized" for state in states]
 

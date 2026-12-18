@@ -509,18 +509,26 @@ count_aggregate_walker(Node *node, void *context)
 }
 
 /*
- * Is this parse a trivial SELECT count(*) over exactly one relation with no
- * quals, judged by its range table? The managed face's sizing declines that
- * shape: a direct count is answered from the manifests, so the table's size
- * is dead weight in it. Keyed on the range TABLE, the test needs exactly one
- * entry: a pulled-up subquery or view leaves its dead entry behind, so a count
- * through one of those is an ordinary scan here, and is sized. The test also
- * takes a target list that merely holds a count(*) (count(*) + 1, a cast, a
- * FILTER, DISTINCT, OFFSET), and those read the rows: this face's rule as it
- * has stood. The foreign face declines by the count path's own test
- * (fdw_trivial_count_of), which is not nested in this one: it takes the count
- * through the subquery, and not the wrapped count. So the shared template
- * declines no count, and each face declines its own.
+ * Is this parse a trivial SELECT count(*) over exactly one relation with
+ * no quals, by its range table? Its one caller is this face's sizing
+ * strategy (managed_size_eligible). A managed count of that shape is
+ * usually rewritten before it is planned (managed_count.c). The size is
+ * reached where the rewrite is absent: the fallback that runs the
+ * ordinary aggregate through SPI with the rewrite suppressed, an
+ * extension whose count functions are not resolved, and a relation under
+ * row-level security, whose security quals keep the count from being
+ * rewritten. There a statistics walk would add a load-table request to a
+ * plan whose request counts spec 16 has the count checks validate, so the
+ * shape is declined.
+ *
+ * The foreign face's sizing keys on fdw_trivial_count_of instead, the FROM
+ * clause the count path keys on (spec 23 §4). The two tests are not
+ * nested, so the shared template declines no count and each face applies
+ * its own: this one also takes a target list that merely holds a count(*)
+ * (count(*) + 1, a cast, a FILTER, DISTINCT, OFFSET, GROUP BY ()), and
+ * does not take a count through a pulled-up subquery, an ordinary scan
+ * here; the foreign face's does the reverse. The stock package builds
+ * neither the managed size nor this test.
  */
 static bool
 managed_is_trivial_count(Query *parse)
