@@ -48,7 +48,10 @@ table after each recovery:
                           K4 the same against carriers stamped before
                           per-segment digests (judged by their whole list).
                           L. a segment committed while the publisher waits
-                          for the table's lock is read with its rows.
+                          for the table's lock is read with its rows. M. a
+                          segment staged under synchronous_commit = off is
+                          flushed to disk before the publisher sends it, so a
+                          crash cannot lose rows the catalog already holds.
 
 Environment: PGHOST/PGPORT/PGUSER/PGDATABASE/PSQL for a postgres with the
 lakehouse extension (created here); the docker fixture stack (Lakekeeper on
@@ -160,6 +163,11 @@ class Gateway(BaseHTTPRequestHandler):
             payload = json.dumps(body).encode()
         if self.command == "POST" and self.path.endswith(st["table_path"]):
             st["posts"] += 1
+            if st["scenario"] == "flush_at_send":
+                # what the server had flushed when the commit reached the
+                # catalog: the publisher is blocked on this reply
+                st["flushed_at_send"].append(
+                    psql("SELECT pg_current_wal_flush_lsn();").stdout.strip())
             if st["posts"] == 1 and st["scenario"] == "lose_first":
                 status, body = self._upstream(self.command, payload, headers)
                 st["landed"].append(status)
@@ -190,7 +198,7 @@ def run_gateway(scenario, table_path):
     Gateway.state = {
         "scenario": scenario, "table_path": table_path, "posts": 0,
         "landed": [], "held": None, "held_forwarded": False,
-        "table_gets_after_hold": 0, "stripped": 0,
+        "table_gets_after_hold": 0, "stripped": 0, "flushed_at_send": [],
     }
     server = ThreadingHTTPServer(("127.0.0.1", 0), Gateway)
     thread = threading.Thread(target=server.serve_forever, daemon=True)
@@ -701,8 +709,8 @@ COMMIT;""")
 
     # ------------------------------------------------------------ K
     # module 03, "A ledger rewound under its identity": an archive restore,
-    # a promotion that loses the tail of the WAL, or a crash under
-    # asynchronous commit rewinds the segment identity, while what the lost
+    # or a promotion that loses the tail of the WAL rewinds the segment
+    # identity (a crash under asynchronous commit no longer can: M), while what the lost
     # stretch published stays in the catalog. The ledger then issues those
     # segment ids again, to other rows. Simulated here exactly as recovery
     # leaves it: the lost stretch's ledger rows and base pointer are gone and
@@ -993,6 +1001,46 @@ COMMIT;""")
             drop_remote_table(prefix, ns)
     results.append("L: a segment committed during the publisher's lock wait -> reconciled to a lost-flip "
                    "carrier (L1) or emitted (L2), read with its rows either way")
+
+    # ------------------------------------------------------------ M
+    # A segment staged under synchronous_commit = off can be visible, and
+    # selected, before its commit record is flushed. The publisher sends its
+    # rows to the catalog before its own transaction commits, so a crash in
+    # that window would lose the staging commit while the catalog keeps the
+    # rows: the ledger rewound under its identity (module 03). The publisher
+    # therefore flushes the WAL before it sends. The WAL writer is slowed for
+    # the scenario so that only the publisher's flush can cover the commit.
+    ns = "lpmm_" + uuid.uuid4().hex[:10]
+    table = f"{ns}.events"
+    create_remote_table(prefix, ns)
+    gateway = None
+    try:
+        psql("ALTER SYSTEM SET wal_writer_delay = '10s'; SELECT pg_reload_conf();")
+        gateway, state = run_gateway("flush_at_send", f"/namespaces/{ns}/tables/events")
+        setup(ns, gateway.server_port, table)
+        time.sleep(0.5)     # let the reload reach the WAL writer
+        committed = psql(f"SET synchronous_commit = off; SET lakehouse.write_mode = 'staged'; "
+                         f"INSERT INTO {ns}_t VALUES (1, 'async'); "
+                         f"SELECT pg_current_wal_insert_lsn();").stdout.split()[-1]
+        # Without this the scenario proves nothing: an earlier flush (WAL
+        # writer, checkpoint, autovacuum) would make it pass silently.
+        unflushed = psql(f"SELECT pg_current_wal_flush_lsn() < '{committed}'::pg_lsn;").stdout.strip()
+        assert unflushed == "t", "inconclusive: the staging commit was flushed before the publish"
+        published, snap, outcome = publish_table_receipt(f"{ns}_t")
+        assert (published, outcome) == ("1", "published"), (published, snap, outcome)
+        assert len(state["flushed_at_send"]) == 1, state["flushed_at_send"]
+        covered = psql(f"SELECT '{state['flushed_at_send'][0]}'::pg_lsn >= '{committed}'::pg_lsn;").stdout.strip()
+        assert covered == "t", ("the staging commit was not flushed when the publisher sent its rows",
+                                state["flushed_at_send"][0], committed)
+        rows = psql(f"SELECT string_agg(id::text, ',' ORDER BY id) FROM {ns}_t;").stdout.strip()
+        assert rows == "1", rows
+        results.append("M: a segment staged under synchronous_commit = off is flushed before the publisher sends it")
+    finally:
+        if gateway is not None:
+            gateway.shutdown()
+        psql("ALTER SYSTEM RESET wal_writer_delay; SELECT pg_reload_conf();", check=False)
+        drop_local(ns)
+        drop_remote_table(prefix, ns)
 
     for line in results:
         print(line)

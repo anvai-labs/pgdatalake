@@ -526,11 +526,14 @@ a helper is asked for:
 ### A ledger rewound under its identity (2026-12-17)
 
 A database can lose a stretch of its own history while what that stretch
-published stays in the catalog: an archive restore to an earlier point, a
-promoted standby that had not received the primary's last WAL, or a crash
-restart under `synchronous_commit = off`. The legacy publisher sends before
-its own transaction commits, so a carrier can list segments whose ledger
-rows recovery never sees. The ledger identity survives all three (it is a
+published stays in the catalog: an archive restore to an earlier point, or
+a promoted standby that had not received the primary's last WAL. The legacy
+publisher sends before its own transaction commits, so a carrier can list
+segments whose ledger rows recovery never sees. (A crash restart under
+`synchronous_commit = off` was a third cause until 2026-12-17: the
+publisher now flushes the WAL before it sends, so every segment it sends is
+on disk first, assuming `fsync = on`; scenario M of the marker fixture pins it.) The ledger
+identity survives both (it is a
 configuration sequence, replayed like any other), and the segment identity
 (`seg_id`, `GENERATED ALWAYS AS IDENTITY`) is rewound with the rest. The
 ledger then issues the lost stretch's segment ids again, to other rows.
@@ -1177,6 +1180,12 @@ predicate hint. Projection of an admitted cut can still be valid on its own.
 [Loopback SQL checks](../../../src/test/lakehouse/fixtures/managed-projection-check.py)
 
 ## Superseded
+
+2026-12-17. "A ledger rewound under its identity" named a crash restart
+under `synchronous_commit = off` as a third way to lose a stretch of
+history that the catalog keeps. The legacy publisher now flushes the WAL
+before it sends a batch, so a crash can no longer lose a staging commit
+whose rows the catalog holds; archive restore and lossy promotion remain.
 
 2026-12-17. "Logical dump and restore" said that a restored database's
 first publish under the carried ledger identity is reconciled against the

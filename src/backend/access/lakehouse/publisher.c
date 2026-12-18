@@ -8,6 +8,7 @@
 #include "postgres.h"
 
 #include "access/xact.h"
+#include "access/xlog.h"
 #include "access/table.h"
 #include "access/relation.h"
 #include "catalog/namespace.h"
@@ -1035,6 +1036,24 @@ restart:
 						char	   *loc;
 						int64		snap_id;
 						int64		verified;
+
+						/*
+						 * The batch's segments were committed by other
+						 * transactions, possibly under synchronous_commit =
+						 * off, so their commit records may not be on disk
+						 * yet. A crash after the catalog commit would lose
+						 * them while the catalog keeps their rows: a ledger
+						 * rewound under its identity (module 03). Flush
+						 * everything inserted so far, which covers every
+						 * commit this transaction's snapshot sees, before
+						 * sending, as the bound path does (04a step 3). The
+						 * end of the last record, not the insert position: at
+						 * a page boundary the insert position lies past the
+						 * next page header, which no flush can reach until
+						 * more WAL is written. Durability against an OS crash
+						 * assumes fsync = on.
+						 */
+						XLogFlush(GetXLogInsertEndRecPtr());
 
 						/* ONE append snapshot for the batch, under its marker */
 						loc = pg_datalake_write_commit(entry->ws,

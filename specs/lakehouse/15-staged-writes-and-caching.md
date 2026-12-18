@@ -589,9 +589,8 @@ or catalog side) must run after reconciliation of that table's open
 publishes.
 
 A segment id alone does not make a carrier ours (2026-12-17). A ledger
-whose history was rewound under its identity (an archive restore, a
-promotion that lost the tail of the WAL, a crash under asynchronous
-commit) issues the lost stretch's segment ids again, to other rows, while
+whose history was rewound under its identity (an archive restore, or a
+promotion that lost the tail of the WAL) issues the lost stretch's segment ids again, to other rows, while
 the lost stretch's carriers stay in the catalog. Rule 1 therefore maps a
 segment only to a carrier whose digest of that segment
 (`pgdatalake.segment-digests`) this ledger's row reproduces; a carrier
@@ -1174,6 +1173,11 @@ written and failing (RULES §8).
 
 
 ## Superseded
+
+2026-12-17 · §4.3.1 listed a crash under asynchronous commit among the ways
+a ledger's history is rewound under its identity. The legacy publisher now
+flushes the WAL before it sends a batch (module 03), so a crash can no
+longer lose a staging commit whose rows the catalog holds.
 
 2026-12-17 · §4.3.1 let a database at extension 1.31 or below (its binary
 newer than its installed SQL) publish without the operation marker: no
