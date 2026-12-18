@@ -644,6 +644,36 @@ spool(double rows)
         finally:
             guard.REPO = repo
 
+    def test_a_core_coster_is_found_wherever_its_parenthesis_lies(self):
+        line = MANAGED.count("\n") + 2
+        self.append("managed_scan.c", "\n\tcost_seqscan\n\t\t(path, root, rel, NULL);\n")
+        self.assert_flagged(f"managed_scan.c:{line}: calls cost_seqscan")
+        self.write("managed_scan.c", MANAGED)
+        self.write("lakehouse.h", "static inline void\nshave(Path *p)\n{\n\tcost_seqscan\n\t\t(p, 0, 0, 0);\n}\n")
+        self.assert_flagged("lakehouse.h:4: calls cost_seqscan; a header must not carry a scan cost")
+        # Two on one line are two problems, and a name that merely ends in a
+        # core name is not one.
+        self.write("lakehouse.h", "static inline Cost mine(void) { return my_cost_seqscan(xcpu_tuple_cost); }\n")
+        self.assertEqual(self.problems(), [])
+
+    def test_a_header_holds_no_model_value_and_the_model_makes_its_own(self):
+        self.write("lakehouse.h", "static LakehouseReadCost g_cost;\n")
+        self.assert_flagged("lakehouse.h:1: declares a LakehouseReadCost outside a function")
+        self.write("lakehouse.h", "static inline Cost total(void)\n{\n\tLakehouseReadCost c = {0.0, 1.0};\n\n"
+                                  "\treturn c.total_cost;\n}\n")
+        self.assert_flagged("lakehouse.h:3: builds a LakehouseReadCost by hand")
+        # The model's own header states the type and names the function that
+        # makes one; its file makes the value, so it is the one file not held
+        # to the rule.
+        self.write("lakehouse.h", "/* cpu_tuple_cost is core's */\n")
+        self.write(guard.SHARED[1], SHARED_H + "typedef struct LakehouseReadCost\n{\n\tCost\t\tstartup_cost;\n"
+                   "\tCost\t\ttotal_cost;\n} LakehouseReadCost;\nextern LakehouseReadCost "
+                   "lakehouse_read_cost(double rows, BlockNumber pages);\n")
+        self.write(guard.SHARED[0], SHARED_C + "LakehouseReadCost\nlakehouse_read_cost(double rows, "
+                   "BlockNumber pages)\n{\n\tLakehouseReadCost cost;\n\n\tcost.startup_cost = 0.0;\n"
+                   "\tcost.total_cost = 10.0 * pages;\n\treturn cost;\n}\n")
+        self.assertEqual(self.problems(), [])
+
     def test_main_exits_nonzero_exactly_when_there_are_problems(self):
         with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()) as err:
             self.assertEqual(guard.main(["--root", str(self.root)]), 0)

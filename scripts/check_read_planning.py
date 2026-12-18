@@ -12,7 +12,8 @@ types. It fails when:
   - a face, or any lakehouse header, names a core cost setting (seq_page_cost,
     cpu_tuple_cost, ...) or calls a core coster. The costers are the cost_*,
     initial_cost_* and final_cost_* functions declared in core's
-    src/include/optimizer/cost.h, so the list follows the tree;
+    src/include/optimizer/cost.h, so the list follows the tree, and a call is
+    found wherever its parenthesis lies;
   - a face builds a path with any core constructor (create_seqscan_path(),
     create_tidscan_path(), ...). The constructors are the create_*_path
     functions declared in core's src/include/optimizer/pathnode.h, so a
@@ -30,8 +31,9 @@ types. It fails when:
     is never initialized from anything else, no compound literal of the type
     exists, each declaration of the type declares one variable, and none is
     declared outside a function. The rule follows declarations of the type,
-    so a local named `cost` of another type is not touched. Every other
-    lakehouse source is held to the same rule;
+    so a local named `cost` of another type is not touched. Every lakehouse
+    source but the model's own file, read_planning.c, which makes the value,
+    is held to the same rule, headers included;
   - a face adjusts the model's inputs: it calls lakehouse_read_cost with
     anything but `x->rows` and `x->pages` of one `x` that is a pointer
     parameter of its function, or it writes `x->rows`, `x->pages` or
@@ -53,8 +55,9 @@ types. It fails when:
     cost names (its body is just `total_cost`), builds a path with a core
     constructor, pastes tokens (`##`), or, taking parameters, contains any
     assignment or an increment;
-  - a lakehouse header writes a cost member or builds a path with a core
-    constructor, in an inline function or anywhere else;
+  - a lakehouse header writes a cost member, builds a path with a core
+    constructor, or holds a model value, in an inline function or anywhere
+    else;
   - any other lakehouse source prices something (names a cost setting, calls
     a core coster, builds a path with a core constructor or writes a member
     named startup_cost or total_cost) outside a function listed in
@@ -297,6 +300,15 @@ def writes_to(variable):
         rf"|(\+\+|--)\s*{variable}\s*{member}")							# 4: a member incremented
 
 
+def named_cost_tokens(code):
+    """Every core cost setting named or core coster called in `code`, over the
+    whole text: a call's parenthesis may lie on another line."""
+    tokens = []
+    for pattern, kind in ((COST_PARAMETERS, "names"), (CORE_COSTERS, "calls")):
+        tokens += [(m.start(), kind, m.group(1)) for m in pattern.finditer(code)]
+    return sorted(tokens)
+
+
 def pricing_tokens(code):
     """Every place `code` prices something: (offset, kind, token)."""
     tokens = []
@@ -401,12 +413,9 @@ def check_model_values(name, code, found, problems):
 
 
 def check_face(name, code, problems):
-    for number, line in enumerate(code.splitlines(), 1):
-        for pattern, what in ((COST_PARAMETERS, "names"), (CORE_COSTERS, "calls")):
-            match = pattern.search(line)
-            if match:
-                problems.append(f"{name}:{number}: {what} {match.group(1)}; read costs "
-                                f"come from {MODEL} in read_planning.c")
+    for offset, kind, token in named_cost_tokens(code):
+        problems.append(f"{name}:{line_of(code, offset)}: {kind} {token}; read costs "
+                        f"come from {MODEL} in read_planning.c")
     check_macros(name, code, problems)
     code = without_macros(code)
 
@@ -568,18 +577,16 @@ def check(root):
 
     for header in sorted(lake.glob("*.h")):
         code = code_only(header.read_text())
-        for number, line in enumerate(code.splitlines(), 1):
-            for pattern, what in ((COST_PARAMETERS, "names"), (CORE_COSTERS, "calls")):
-                match = pattern.search(line)
-                if match:
-                    problems.append(f"{header.name}:{number}: {what} {match.group(1)}; a "
-                                    f"header must not carry a scan cost (use read_planning.c)")
+        for offset, kind, token in named_cost_tokens(code):
+            problems.append(f"{header.name}:{line_of(code, offset)}: {kind} {token}; a "
+                            f"header must not carry a scan cost (use read_planning.c)")
         check_macros(header.name, code, problems)
         statements = without_macros(code)
         for offset, kind, token in pricing_tokens(statements):
             if kind in ("builds", "writes"):
                 problems.append(f"{header.name}:{line_of(code, offset)}: {kind} {token}; a "
                                 f"header must not carry a scan cost (use read_planning.c)")
+        check_model_values(header.name, statements, functions(statements), problems)
 
     for name in SHARED:
         shared = lake / name
