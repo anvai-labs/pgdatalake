@@ -7349,6 +7349,11 @@ lakehouse_rel_is_managed(Oid relid)
  * The schema comes from the relation's own tupdesc — one definition, one
  * catalog, one visibility. Idempotent: a 409 (table exists) reports
  * 'exists' instead of erroring.
+ *
+ * Creating a catalog table writes published state (06i S1), so a
+ * read-only transaction refuses it first: every transaction on a hot
+ * standby is read-only, and a standby replicates the user mapping this
+ * call takes its credentials from.
  */
 PG_FUNCTION_INFO_V1(lakehouse_create_remote);
 
@@ -7363,6 +7368,7 @@ lakehouse_create_remote(PG_FUNCTION_ARGS)
 	char		errbuf[1024];
 	int			err_kind = 0;
 
+	PreventCommandIfReadOnly("lakehouse.create_remote");
 	if (!object_ownercheck(RelationRelationId, relid, GetUserId()))
 		ereport(ERROR,
 				(errcode(ERRCODE_INSUFFICIENT_PRIVILEGE),
