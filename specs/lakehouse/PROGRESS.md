@@ -1,5 +1,34 @@
 # Lakehouse progress and release gates
 
+## Publication safety and extension packaging
+
+2026-12-17 · A legacy publish reconciles a staged segment only to a carrier
+whose digest of that segment the ledger's row reproduces (#412;
+[module 03](modules/03-managed-visibility.md#a-ledger-rewound-under-its-identity-2026-12-17),
+[15 §4.3.1](15-staged-writes-and-caching.md#431-legacy-publish-protocol-content-derived-operation-marker)).
+A ledger rewound by an archive restore, a promotion that lost the end of
+the WAL, or a crash under asynchronous commit now publishes the reissued
+segment ids as new rows instead of losing them. Scenarios K, K4 and L of the
+[marker fixture](../../src/test/lakehouse/fixtures/legacy-publish-marker-check.py)
+and steps 5–8 of the
+[dump-restore fixture](../../src/test/lakehouse/fixtures/managed-dump-restore-check.py)
+pin it. Bounds: a carrier stamped before per-segment digests is judged by
+its whole list, and the bound transport (04b) is not covered.
+
+2026-12-17 · The pre-release extension versions 1.0 through 1.48 (stock
+1.0-fdw through 1.5-fdw) are one version, 0.1 (0.1-fdw) (#418;
+[Extension SQL](../../src/backend/access/lakehouse/README.md#extension-sql-migrations--behavior)).
+A fresh 0.1 install builds the same catalog as a fresh 1.48 install,
+members, rows and sequences included, and the empty 1.48 → 0.1 bridge
+leaves it unchanged; the stock package matches the same way. The
+comparison is recorded on #418. An installation below 1.48 has no update
+path in this build. The
+[hygiene check](../../src/test/lakehouse/fixtures/extension-script-hygiene-check.sh)
+installs 0.1, runs every later upgrade script under
+`default_table_access_method = lakehouse`, and reads every script with
+the [statement reader](../../src/test/lakehouse/fixtures/extension_script_tables.py)
+and its self-test (#422).
+
 ## Portable file planning
 
 2026-12-16 · [Range checks](modules/fixtures/portable-plan.md#touching-ranges--2026-12-16)
