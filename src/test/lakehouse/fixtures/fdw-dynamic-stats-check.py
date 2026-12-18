@@ -714,11 +714,11 @@ def main():
                     # a later client message, and loads afresh, as its
                     # PostgreSQL snapshot is taken there too.
                     (configs, loads), out = catalog_ledger(
-                        "SELECT max(item_sk) FROM pdim \\bind")
+                        "SELECT max(item_sk) FROM pdim \\bind\n")
                     assert loads == 1 and "5000" in out, ("Bind plans and starts", loads, out)
                     run("CREATE TEMP TABLE handoff_sink (v bigint)")
                     (configs, loads), _ = catalog_ledger(
-                        "INSERT INTO handoff_sink SELECT item_sk FROM pdim \\bind")
+                        "INSERT INTO handoff_sink SELECT item_sk FROM pdim \\bind\n")
                     assert loads == 2, ("an executor started in a later message loads itself", loads)
                     assert run("SELECT count(*) FROM handoff_sink") == run(
                         "SELECT count(*) FROM pdim"), "the insert read every row"
