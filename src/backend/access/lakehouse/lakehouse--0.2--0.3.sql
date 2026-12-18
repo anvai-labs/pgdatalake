@@ -19,9 +19,9 @@
 \echo Use "ALTER EXTENSION lakehouse UPDATE TO '0.3'" to load this file. \quit
 
 -- The update refuses on no publication's shape. A bound claim of more than
--- 256 members can exist only where a 0.2 database made it, and it is sent
--- unstamped, as then, so nothing strands it: not a claim holding an attempt,
--- and not one a later lost tail returns to unsent.
+-- 256 members can exist only where a database below 0.3 made it, and it is
+-- sent unstamped, as then, so nothing strands it: not a claim holding an
+-- attempt, and not one a later lost tail returns to unsent.
 --
 -- Which claims carry stamps: every bound claim, except one of more than 256
 -- members, which is sent unstamped and judged by its whole-list input digest.
@@ -34,7 +34,9 @@ REVOKE ALL ON FUNCTION lakehouse.publication_stamp_ledger(uuid) FROM PUBLIC;
 
 -- Both claim entry points share this function, so the 256-member cap of a
 -- bound claim holds for an owner's direct call too. An unbound claim keeps
--- 1,024.
+-- 1,024. The cap binds a new claim only: re-claiming an operation with its
+-- own members returns its digest whatever their number, so a claim made
+-- below 0.3 is still retryable after the update.
 CREATE OR REPLACE FUNCTION lakehouse.claim_publication_inputs(
     op uuid, authority uuid, remote_table uuid, source_rel oid, segments bigint[], binding uuid)
 RETURNS bytea LANGUAGE plpgsql VOLATILE SET search_path = pg_catalog, pg_temp AS $$
@@ -47,8 +49,7 @@ DECLARE
 BEGIN
     most := CASE WHEN binding IS NULL THEN 1024 ELSE 256 END;
     IF op IS NULL OR authority IS NULL OR remote_table IS NULL OR source_rel IS NULL
-        OR segments IS NULL OR cardinality(segments) NOT BETWEEN 1 AND most
-        OR array_ndims(segments) <> 1 THEN
+        OR segments IS NULL OR cardinality(segments) < 1 OR array_ndims(segments) <> 1 THEN
         RAISE EXCEPTION 'claim requires a binding and 1 to % segment IDs', most
             USING ERRCODE = '22023';
     END IF;
@@ -71,6 +72,10 @@ BEGIN
                 USING ERRCODE = '55000';
         END IF;
         RETURN stored.input_digest;
+    END IF;
+    IF cardinality(segments) > most THEN
+        RAISE EXCEPTION 'claim requires a binding and 1 to % segment IDs', most
+            USING ERRCODE = '22023';
     END IF;
 
     -- Capture sealed each payload. Only IDs, counts and hashes are read
@@ -112,8 +117,12 @@ DECLARE
     source lakehouse.managed_capture_bindings%ROWTYPE;
     digest bytea;
 BEGIN
-    IF op IS NULL OR segments IS NULL OR cardinality(segments) NOT BETWEEN 1 AND 256
-       OR array_ndims(segments) <> 1 THEN
+    -- The cap binds a new claim: re-claiming an operation with its own
+    -- members is the scheduler's retry, whatever their number.
+    IF op IS NULL OR segments IS NULL OR cardinality(segments) < 1
+       OR array_ndims(segments) <> 1
+       OR (cardinality(segments) > 256 AND NOT EXISTS (
+           SELECT FROM lakehouse.publication_claims c WHERE c.operation_id = op)) THEN
         RAISE EXCEPTION 'claim requires an operation and 1 to 256 segment IDs'
             USING ERRCODE = '22023';
     END IF;
@@ -243,7 +252,8 @@ BEGIN
            OR NOT EXISTS (
                SELECT FROM lakehouse.publication_native_send_grants g
                JOIN pg_catalog.pg_roles r ON r.oid = g.worker_role
-               WHERE g.binding_id = claim.capture_binding_id AND r.rolname = session_user);
+               WHERE g.binding_id = claim.capture_binding_id AND r.rolname = session_user
+                 AND g.expires_at > clock_timestamp());
         IF locked THEN
             UPDATE lakehouse.publication_claims SET refused_snapshot_id = snapshot
             WHERE operation_id = op AND refused_snapshot_id IS NULL;

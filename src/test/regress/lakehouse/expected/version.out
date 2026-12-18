@@ -108,16 +108,18 @@ SELECT pg_get_functiondef('lakehouse.discover_managed_publication_claims(uuid, i
        pg_get_functiondef('lakehouse.record_publication_refusal(uuid, bigint, bigint)'::regprocedure)
          LIKE '%SET LOCAL synchronous_commit TO local%' AS refusal_record_flushes_locally,
        pg_get_functiondef('lakehouse.claim_publication_inputs(uuid, uuid, uuid, oid, bigint[], uuid)'::regprocedure)
-         LIKE '%most := CASE WHEN binding IS NULL THEN 1024 ELSE 256 END%' AS claim_entry_caps_bound;
- discovery_holds_refusals | scope_names_the_ledger | refusal_record_flushes_locally | claim_entry_caps_bound 
---------------------------+------------------------+--------------------------------+------------------------
- t                        | t                      | t                              | t
+         LIKE '%most := CASE WHEN binding IS NULL THEN 1024 ELSE 256 END%' AS claim_entry_caps_bound,
+       pg_get_functiondef('lakehouse.record_publication_refusal(uuid, bigint, bigint)'::regprocedure)
+         LIKE '%g.expires_at > clock_timestamp()%' AS recorder_requires_current_grant;
+ discovery_holds_refusals | scope_names_the_ledger | refusal_record_flushes_locally | claim_entry_caps_bound | recorder_requires_current_grant 
+--------------------------+------------------------+--------------------------------+------------------------+---------------------------------
+ t                        | t                      | t                              | t                      | t
 (1 row)
 
 SELECT lakehouse.claim_managed_publication('00000000-0000-0000-0000-000000000001',
                                           array(SELECT generate_series(1, 257)::bigint));
 ERROR:  claim requires an operation and 1 to 256 segment IDs
-CONTEXT:  PL/pgSQL function lakehouse.claim_managed_publication(uuid,bigint[]) line 10 at RAISE
+CONTEXT:  PL/pgSQL function lakehouse.claim_managed_publication(uuid,bigint[]) line 14 at RAISE
 -- 1.32's newest objects: the ledger identity (spec 15 §4.3.1) and its
 -- accessor. A configuration SEQUENCE the script mints: the identity must
 -- exist before the first publish, and pg_dump carries a configuration

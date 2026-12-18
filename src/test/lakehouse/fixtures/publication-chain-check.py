@@ -190,6 +190,12 @@ def run(db):
     sql(db, f"SELECT lakehouse.claim_managed_publication('{edge}', "
             "ARRAY(SELECT 8600 + i FROM generate_series(1, 256) i)::bigint[])")
     assert stamp(edge) == ledger, (stamp(edge), ledger)
+    # Re-claiming a wide claim with its own members returns its digest: the
+    # cap binds a new claim only, so the scheduler's claim-then-dispatch retry
+    # still works for a claim made below 0.3.
+    wide_digest = sql(db, f"SELECT encode(input_digest, 'hex') FROM {HDR} WHERE operation_id = '{wide}'")
+    assert sql(db, f"SELECT encode(lakehouse.claim_managed_publication('{wide}', "
+                   "ARRAY(SELECT 8000 + i FROM generate_series(1, 257) i)::bigint[]), 'hex')") == wide_digest
     # Both claim entry points share one function, so an owner's direct call
     # is capped like the scheduler's.
     direct = subprocess.run(PSQL + ["-d", db], capture_output=True, text=True, timeout=35,

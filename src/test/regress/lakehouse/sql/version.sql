@@ -66,7 +66,9 @@ SELECT pg_get_functiondef('lakehouse.discover_managed_publication_claims(uuid, i
        pg_get_functiondef('lakehouse.record_publication_refusal(uuid, bigint, bigint)'::regprocedure)
          LIKE '%SET LOCAL synchronous_commit TO local%' AS refusal_record_flushes_locally,
        pg_get_functiondef('lakehouse.claim_publication_inputs(uuid, uuid, uuid, oid, bigint[], uuid)'::regprocedure)
-         LIKE '%most := CASE WHEN binding IS NULL THEN 1024 ELSE 256 END%' AS claim_entry_caps_bound;
+         LIKE '%most := CASE WHEN binding IS NULL THEN 1024 ELSE 256 END%' AS claim_entry_caps_bound,
+       pg_get_functiondef('lakehouse.record_publication_refusal(uuid, bigint, bigint)'::regprocedure)
+         LIKE '%g.expires_at > clock_timestamp()%' AS recorder_requires_current_grant;
 SELECT lakehouse.claim_managed_publication('00000000-0000-0000-0000-000000000001',
                                           array(SELECT generate_series(1, 257)::bigint));
 

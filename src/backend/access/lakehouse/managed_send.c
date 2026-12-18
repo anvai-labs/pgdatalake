@@ -381,14 +381,26 @@ load_prepare_work(ManagedSendHold *request, ManagedSendWork *work,
 }
 
 /*
+ * Whether a carrier refusal was recorded. The prepare-only diagnostic and a
+ * database below 0.3 never attempt it; the recorder declines once the
+ * operation has moved on. Only a decline is a race the operator should read.
+ */
+typedef enum CarrierRefusalRecord
+{
+	REFUSAL_NOT_ATTEMPTED,
+	REFUSAL_HELD,
+	REFUSAL_DECLINED,
+} CarrierRefusalRecord;
+
+/*
  * Record a carrier refusal in its own transaction before it is raised, so the
  * operation stays held (04b, "A lost tail on a bound table", stage 2):
  * discovery reports it as 'hold' and the send scope refuses it until the
  * operator releases it. Below extension 0.3 the function does not exist and
- * the refusal is raised unrecorded, as before. Returns whether a hold was
- * recorded: the recorder declines once the operation has moved on.
+ * the refusal is raised unrecorded, as before. Returns whether the hold was
+ * recorded, declined, or never attempted.
  */
-static bool
+static CarrierRefusalRecord
 record_carrier_refusal(ManagedSendHold *hold, int64 snapshot)
 {
 	Oid			types[] = {UUIDOID, INT8OID, INT8OID};
@@ -423,7 +435,9 @@ record_carrier_refusal(ManagedSendHold *hold, int64 snapshot)
 	SPI_finish();
 	PopActiveSnapshot();
 	CommitTransactionCommand();
-	return recorded;
+	if (!records)
+		return REFUSAL_NOT_ATTEMPTED;
+	return recorded ? REFUSAL_HELD : REFUSAL_DECLINED;
 }
 
 static void
@@ -441,19 +455,19 @@ prepare_send_work(ManagedSendHold *hold, ManagedSendWork *work,
 		CHECK_FOR_INTERRUPTS();
 		if (proposal->refused)
 		{
-			bool		held;
+			CarrierRefusalRecord recorded = REFUSAL_NOT_ATTEMPTED;
 
 			/* The diagnostic records nothing; a dispatch holds the operation. */
-			held = hold->mode == SEND_DISPATCH &&
-				record_carrier_refusal(hold, proposal->snapshot);
+			if (hold->mode == SEND_DISPATCH)
+				recorded = record_carrier_refusal(hold, proposal->snapshot);
 			ereport(ERROR,
 					(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
 					 errmsg("managed publication is not sent: snapshot %s on main holds rows this ledger cannot attribute",
 							psprintf(INT64_FORMAT, proposal->snapshot)),
 					 errdetail("A lost WAL tail may have left a carrier this ledger cannot name. %s",
-							   held ?
-							   "The publication stays unsent until the operator recovers the table." :
-							   "The operation changed during the dispatch, so no hold was recorded; the publication stays unsent until the operator recovers the table.")));
+							   recorded == REFUSAL_DECLINED ?
+							   "The operation changed during the dispatch, so no hold was recorded; the publication stays unsent until the operator recovers the table." :
+							   "The publication stays unsent until the operator recovers the table.")));
 		}
 		ereport(ERROR,
 				(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),

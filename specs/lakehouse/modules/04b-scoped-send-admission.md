@@ -533,12 +533,15 @@ carries it.
   bound claim and 1 to 1,024 for an unbound one. 256 members at the widest
   ids keep the stamps near 9.5 KiB of summary, in metadata every reader of
   the table loads, and the request under half its 64 KiB cap. A bound claim
-  of more than 256 members can exist only where a `0.2` database made it.
+  of more than 256 members can exist only where a database below `0.3` made
+  it.
   The update refuses on no publication's shape: such a claim, with an
   attempt or without one, comes through it, names no ledger
   (`lakehouse.publication_stamp_ledger`) and is sent unstamped, judged by
   its whole-list input digest as at `0.2`. So a tail that returns it to
-  unsent strands nothing. A stamped job with more than 256 members is still
+  unsent strands nothing, and re-claiming it with its own members returns
+  its digest whatever their number, so the scheduler's claim-then-dispatch
+  retry still works after the update. A stamped job with more than 256 members is still
   refused before the catalog is read; no SQL produces one, so that refusal
   is defensive.
 - **A refusal holds its operation.** At `0.2` a refusal rolled back with
@@ -554,9 +557,11 @@ carries it.
   send grant names for the claim's binding, judged by the session user, at
   the owning generation, before any attempt; it returns false for anyone
   else, and it takes no lock on the claim until it has read that the
-  caller holds such a grant. When it declines because the operation has
-  moved on since the dispatch began, the refusal's detail says that no hold
-  was recorded. Any role may call it, so no deployment needs
+  caller holds such a grant, and the grant must be unexpired. When it
+  declines because the operation has moved on since the dispatch began, the
+  refusal's detail says that no hold was recorded; the prepare-only
+  diagnostic and a database below `0.3` never attempt a record and say
+  nothing of a race. Any role may call it, so no deployment needs
   a new grant for a refusal to hold. Discovery reports a held operation as
   `hold`. The send scope refuses a dispatch of one ("managed publication is
   held: snapshot N on main refused it") before any catalog request, and

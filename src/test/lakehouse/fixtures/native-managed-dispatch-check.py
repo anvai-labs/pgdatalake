@@ -384,6 +384,13 @@ def lost_tail(db, role, lookup, op, first, late, binding, generation, snapshot, 
                               input=f"SELECT lakehouse.record_publication_refusal('{third}', 1, {snapshot});")
     assert outsider.returncode == 0 and outsider.stdout.strip() == "f", outsider.stderr
     assert held() == "-"
+    # The prepare-only diagnostic records nothing, so its refusal must not
+    # claim a race that never happened.
+    diagnostic = subprocess.run(PSQL + ["-d", db], text=True, capture_output=True, timeout=35,
+                                input=f"SET ROLE {role}; SELECT {prepare.PREPARE}('{third}', 1);")
+    assert diagnostic.returncode and "ERROR:  55000:" in diagnostic.stderr, diagnostic.stderr
+    assert f"snapshot {snapshot} on main holds rows this ledger cannot attribute" in diagnostic.stderr
+    assert "no hold was recorded" not in diagnostic.stderr, diagnostic.stderr
     refuse(third)
     # 0.3: the refusal holds the operation. Discovery reports it as 'hold',
     # and a dispatch is refused as held before any catalog request.
@@ -415,8 +422,10 @@ def lost_tail(db, role, lookup, op, first, late, binding, generation, snapshot, 
     sends = [bearer for _, bearer in reads[loaded:] if bearer == "Bearer fixture-send"]
     lookups = [bearer for _, bearer in reads[loaded:] if bearer == "Bearer fixture-lookup"]
     # Per carried claim: one metadata load to prepare only, one to dispatch,
-    # one lookup. One load for each refused send, none for the held one.
-    assert (len(sends), len(lookups), len(reads) - loaded) == (6, 2, 8), reads[loaded:]
+    # one lookup. One load for each refused send and for the prepare-only
+    # diagnostic, none for the held one.
+    assert (len(sends), len(lookups), len(reads) - loaded) == (7, 2, 9), (
+        len(sends), len(lookups), len(reads) - loaded)
     # The table is exactly as the first send left it: the carrier the ledger
     # confirmed is still its head, and nothing was appended beside it.
     table = table_of(db)
