@@ -180,14 +180,17 @@ END $$;
 -- judges main again. Returns the snapshot that held it, or NULL when the
 -- operation was not held.
 CREATE FUNCTION lakehouse.release_publication_refusal(op uuid)
-RETURNS bigint
-LANGUAGE sql VOLATILE STRICT SET search_path = pg_catalog, pg_temp AS $$
-    UPDATE lakehouse.publication_claims c SET refused_snapshot_id = NULL
-    FROM lakehouse.publication_claims old
-    WHERE c.operation_id = op AND old.operation_id = c.operation_id
-      AND old.refused_snapshot_id IS NOT NULL
-    RETURNING old.refused_snapshot_id
-$$;
+RETURNS bigint LANGUAGE plpgsql VOLATILE STRICT SET search_path = pg_catalog, pg_temp AS $$
+DECLARE
+    held bigint;
+BEGIN
+    SELECT refused_snapshot_id INTO held FROM lakehouse.publication_claims
+    WHERE operation_id = op AND refused_snapshot_id IS NOT NULL
+    FOR UPDATE;
+    UPDATE lakehouse.publication_claims SET refused_snapshot_id = NULL
+    WHERE operation_id = op AND refused_snapshot_id IS NOT NULL;
+    RETURN held;
+END $$;
 REVOKE ALL ON FUNCTION lakehouse.release_publication_refusal(uuid) FROM PUBLIC;
 COMMENT ON FUNCTION lakehouse.release_publication_refusal(uuid)
 IS 'Release an operation a carrier refusal holds; the next dispatch judges main again';
