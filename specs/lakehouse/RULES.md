@@ -404,12 +404,19 @@ way, so that it never passes text GitHub shows differently:
 - a line that starts an HTML block other than a comment, and a line of text in
   which a comment starts; other inline HTML is not examined;
 - a setext heading's underline (use ATX headings) and a carriage return;
-- a heading, code fence or HTML comment that starts indented or after a list or
-  block-quote marker. Lists and block quotes are not modelled: they hold
-  paragraph text only, and each heading, fence and comment starts at column 0
-  on a line of its own;
+- a heading, code fence, HTML block or comment that starts indented or after a
+  list or block-quote marker, and a block quote that is indented, follows a
+  list marker or holds a list item. Lists and block quotes are not modelled:
+  they hold paragraph text only, and each heading, fence, comment and block
+  quote starts at column 0 on a line of its own;
 - a link that runs over two lines: write its brackets, target and title on one
-  line.
+  line;
+- a line whose reading would depend on the indentation of a list item the
+  check does not track, such as an ordered item numbered other than 1, or a
+  line indented four columns, after a paragraph line. The message names the
+  line: write it at column 0, or leave a blank line before it.
+
+A superseded note lasts no longer than its paragraph.
 
 The check lists the few exceptions, each with its reason: a planned path, a
 former name, a path in another repository, or a name that is not a path.

@@ -28,9 +28,14 @@ reading them as text could hide or expose lines GitHub shows otherwise:
 * a heading, fence, comment or HTML block that starts indented, or after a
   block-quote or list marker. List items and block quotes are not modelled: a
   block inside one can end where this module does not see it end, so none may
-  start there. A list item or a block quote holds paragraph text only, and
-  each heading, fence, comment and HTML block starts at column 0, on a line
-  that begins with no marker.
+  start there;
+* a block quote that does not stand at column 0, on a line of its own: its
+  marker is indented, follows a list marker, or has one after it. So a list
+  item and a block quote never lie inside one another.
+
+A list item or a block quote holds paragraph text only, and each heading,
+fence, comment, HTML block and block quote starts at column 0, on a line that
+begins with no marker.
 The specs contain none of these.
 
 Only a space or a tab makes a line blank, as in CommonMark.
@@ -67,6 +72,29 @@ UNDERLINE = re.compile(r"(?:=+|-+)[ \t]*$")
 CONTAINER = re.compile(r"^ {0,3}(?:>|[-+*](?:[ \t]|$)|[0-9]{1,9}[.)](?:[ \t]|$))")
 # A block-quote marker, or a list marker with the space that must follow it.
 MARKER = re.compile(r">[ \t]?|[-+*][ \t]+|[0-9]{1,9}[.)][ \t]+")
+# A list marker, with the space that must follow it.
+LIST_MARKER = r"(?:[-+*]|[0-9]{1,9}[.)])[ \t]+"
+# A block quote that does not stand at column 0 on a line of its own: its marker
+# is indented, follows a list marker, or has one after it.
+NESTED_QUOTE = re.compile(r"^[ \t]+>|^ {0,3}(?:>[ \t]?)+(?:" + LIST_MARKER + r")"
+                          r"|^ {0,3}(?:" + LIST_MARKER + r")+>")
+# A marker with the spaces that follow it: a block-quote marker's are optional,
+# a list marker's first one is required.
+MARKED = re.compile(r">([ \t]*)|(?:[-+*]|[0-9]{1,9}[.)])([ \t]+)")
+# A thematic break: three or more of one character, asterisk, underscore or
+# hyphen, with spaces between, and nothing else. A run of hyphens alone that
+# follows a paragraph line is a setext underline instead, which is refused.
+THEMATIC = re.compile(r"(?:(?:\*[ \t]*){3,}|(?:_[ \t]*){3,}|(?:-[ \t]*){3,})$")
+# The start of any list item, and of one that can interrupt a paragraph: a
+# bullet, or an ordered item whose number is 1.
+ITEM = re.compile(r"(?:[-+*][ \t]+|[0-9]{1,9}[.)][ \t]+)")
+INTERRUPTING_ITEM = re.compile(r"(?:[-+*][ \t]+|0*1[.)][ \t]+)")
+# The block-quote markers a line begins with.
+QUOTES = re.compile(r" {0,3}((?:>[ \t]?)+)")
+# A list marker with nothing after it.
+BARE_MARKER = re.compile(r"(?:[-+*]|[0-9]{1,9}[.)])[ \t]*$")
+# A table's delimiter row: cells of hyphens, with optional colons, between pipes.
+DELIMITER_ROW = re.compile(r"\|?[ \t]*:?-+:?[ \t]*(?:\|[ \t]*:?-+:?[ \t]*)*\|?[ \t]*")
 
 
 class Line:
@@ -77,9 +105,10 @@ class Line:
     heading (then level and heading hold its level and text), "html" for a line
     that starts any other HTML block, "setext" for a setext heading's
     underline, "cr" for a line holding a carriage return, "nested" for a line
-    that starts a heading, fence, comment or HTML block indented or after a
-    block-quote or list marker, else "text". A comment block's closing line
-    with text after its closer is "html".
+    that starts a heading, fence or comment indented or after a block-quote or
+    list marker, an HTML block after one, or a block quote that does not stand
+    at column 0 on a line of its own, else "text". A comment block's closing
+    line with text after its closer is "html".
     """
 
     __slots__ = ("number", "text", "kind", "level", "heading")
@@ -90,6 +119,19 @@ class Line:
 
     def __repr__(self):
         return f"Line({self.number}, {self.kind}, {self.text!r})"
+
+
+def columns(text):
+    """The width of a run of spaces and tabs, a tab ending at the next fourth column."""
+    width = 0
+    for character in text:
+        if character == " ":
+            width += 1
+        elif character == "\t":
+            width += 4 - width % 4
+        else:
+            break
+    return width
 
 
 def blank(text):
@@ -105,9 +147,11 @@ def after_closer(text):
 def unindented(text):
     """The line without its leading spaces, when it has at most three; else None.
 
-    A line indented further is indented code, where no block starts. Only
-    spaces count: a tab stays, and no block starts with one.
+    A line indented further, or starting with a tab, is indented code, where
+    no block starts.
     """
+    if text.startswith("\t"):
+        return None
     stripped = text.lstrip(" ")
     return stripped if len(text) - len(stripped) <= 3 else None
 
@@ -128,6 +172,86 @@ def after_markers(text):
             break
         end = found.end()
     return unindented(rest[end:]) if end else None
+
+
+def thematic(text):
+    """Whether a line's content is a thematic break."""
+    content = unindented(text)
+    return content is not None and THEMATIC.fullmatch(content) is not None
+
+
+def list_item(text):
+    """Whether a line's content begins a list item, of any number."""
+    content = unindented(text)
+    return content is not None and ITEM.match(content) is not None
+
+
+def interrupting_item(text):
+    """Whether a line's content begins a list item that interrupts a paragraph."""
+    content = unindented(text)
+    return content is not None and INTERRUPTING_ITEM.match(content) is not None
+
+
+def bare_marker(text):
+    """Whether a line's content is a list marker with nothing after it."""
+    content = unindented(text)
+    return content is not None and BARE_MARKER.fullmatch(content) is not None
+
+
+def after_quotes(text):
+    """The content of a line past its block-quote markers, or None.
+
+    None when the line is indented as code, past its markers or altogether:
+    then it starts no block. A line with no marker gives its own content.
+    """
+    rest = unindented(text)
+    if rest is None:
+        return None
+    end = 0
+    while True:
+        found = re.match(r">[ \t]?", rest[end:])
+        if not found:
+            break
+        end += found.end()
+    return unindented(rest[end:])
+
+
+def quote_prefix(text):
+    """The block-quote markers a line begins with, each with the space that may follow."""
+    found = QUOTES.match(text)
+    return found.group(0) if found else ""
+
+
+def quote_markers(text):
+    """The number of block-quote markers a line begins with; 0 when it begins with none."""
+    return quote_prefix(text).count(">")
+
+
+def code_after_marker(text):
+    """Whether a line's content is indented code past its marker.
+
+    Four columns or more beyond the one a marker calls its own make the rest
+    of the line code, in a list item or in a block quote. A line that begins
+    with no marker cannot be told apart this way, and gives False.
+    """
+    rest = unindented(text)
+    if rest is None:
+        return False
+    end = 0
+    while True:
+        found = MARKED.match(rest, end)
+        if not found:
+            return False
+        spaces = found.group(1) if found.group(1) is not None else found.group(2)
+        if columns(spaces) - 1 >= 4:            # past the one space a marker calls its own
+            return True
+        end = found.end()
+
+
+def delimiter_row(text):
+    """Whether a line is a table's delimiter row."""
+    content = unindented(text)
+    return content is not None and DELIMITER_ROW.fullmatch(content) is not None
 
 
 def opener(text):
@@ -188,7 +312,9 @@ def lines(text):
         content = unindented(line)
         found = starts(content) if content is not None else None
         inside = after_markers(line)
-        if found == "html":
+        if NESTED_QUOTE.match(line):
+            kind = "nested"                    # a block quote inside a list item, or the reverse
+        elif found == "html":
             kind = "html"                      # wherever it stands in the first four columns
         elif inside is not None and starts(inside):
             kind = "nested"                    # after a block-quote or list marker
@@ -235,7 +361,7 @@ def unsupported(lines_):
 def refusal(line):
     """Why a refused line cannot be read, and what to write instead."""
     if line.kind == "nested":
-        return ("starts a heading, code fence, HTML block or comment indented or after a list "
-                "or block-quote marker; start each at column 0 on a line of its own")
+        return ("starts a heading, code fence, HTML block, comment or block quote indented or "
+                "after a list or block-quote marker; start each at column 0 on a line of its own")
     return ("holds raw HTML, a setext heading or a carriage return; write Markdown with ATX "
             "headings and LF line endings")

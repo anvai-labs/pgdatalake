@@ -465,8 +465,8 @@ class CoreAllowlistTest(unittest.TestCase):
                 text = rules().replace(head, (block % stale) + "\n\n" + head)
                 result = self.check(text=text)
                 self.assertEqual(result.returncode, 2, result.stderr)
-                self.assertIn("starts a heading, code fence, HTML block or comment indented or after "
-                              "a list or block-quote marker", result.stderr)
+                self.assertIn("starts a heading, code fence, HTML block, comment or block quote "
+                              "indented or after a list or block-quote marker", result.stderr)
 
     def test_a_fence_closes_only_on_a_long_enough_bare_run_of_its_character(self):
         # Each block holds a row for a changed file the table does not list. On
