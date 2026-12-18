@@ -10,6 +10,17 @@ SELECT count(*) >= 1 AS publisher_running
     FROM pg_stat_activity
     WHERE backend_type = 'lakehouse publisher';
 
+-- lakehouse.start_publisher() is an operator action: it registers the worker
+-- that publishes every staged table with stored credentials, so it is not
+-- granted to PUBLIC (0.2). A standby needs none and gets false there; a
+-- regress run has no standby, so that path is not pinned here.
+SELECT has_function_privilege('public', 'lakehouse.start_publisher()', 'EXECUTE') AS public_exec;
+CREATE ROLE publisher_outsider;
+GRANT USAGE ON SCHEMA lakehouse TO publisher_outsider;
+SET ROLE publisher_outsider;
+SELECT lakehouse.start_publisher();
+RESET ROLE;
+
 -- the knobs exist and are postmaster-fixed
 SHOW lakehouse.publisher_enabled;
 SHOW lakehouse.publish_database;

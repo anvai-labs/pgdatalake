@@ -171,3 +171,9 @@ BEGIN
 END $$;
 
 REVOKE ALL ON FUNCTION lakehouse.load_managed_publication_chain(uuid) FROM PUBLIC;
+
+-- lakehouse.start_publisher() is an operator action: it registers the worker
+-- that publishes every staged table with stored credentials. 0.1 left it
+-- executable by PUBLIC. The C function returns false in recovery, so a
+-- standby session cannot pre-register a worker that would start at promotion.
+REVOKE ALL ON FUNCTION lakehouse.start_publisher() FROM PUBLIC;
