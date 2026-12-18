@@ -132,4 +132,4 @@ These ports carry the same meaning for anvailake and anvaiops. Each service's im
 | Read-your-write by receipt | 03a | proposed, staged writes only | gap | routes receipts once implemented | gap | Proposed |
 | Fan-out on ScanUnits | 06h, 01k | parallel workers in one instance | ADR-103 (proposed) | reader pool consumes host-issued split tickets, never mints | coordinator consumes, never mints | Proposed |
 | Shared commercial ports | 06i | none | none | implements | would implement | Proposed |
-| Bound recovery after a lost tail | 04b | confirm, refuse and stamps landed; per-member adoption and re-enrolment proposed | not applicable | the operator decides under the hold; the re-enrolment is not designed yet | none | Proposed |
+| Bound recovery after a lost tail | 04b | confirm, refuse, stamps and per-member adoption landed; re-enrolment proposed | not applicable | the operator decides under the hold; the re-enrolment is not designed yet | none | Proposed |

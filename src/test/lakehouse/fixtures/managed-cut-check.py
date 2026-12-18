@@ -173,9 +173,11 @@ def check(worker, name, expected, scope, catalog, candidates, observation, **pro
 
 
 @contextmanager
-def dropped_catalog_reply(route):
+def dropped_catalog_reply(route, allowed_posts=1):
     # Use the real catalog for metadata and commit. Withhold success only
-    # after the exact allowed POST has reached it and was accepted.
+    # after the exact allowed POST has reached it and was accepted. A caller
+    # that sends again afterwards may allow more POSTs: the first still loses
+    # its reply, and a later one is answered normally.
     posts, lookups = [], []
 
     class Gateway(BaseHTTPRequestHandler):
@@ -200,14 +202,20 @@ def dropped_catalog_reply(route):
                 self.send_error(403)
                 return
             payload = self.rfile.read(int(self.headers["Content-Length"]))
-            if posts:
+            if len(posts) >= allowed_posts:
                 posts.append((409, payload))
                 self.send_error(409)
                 return
-            status, _ = trino_fixture.catalog_request(
+            status, response = trino_fixture.catalog_request(
                 "POST", self.path, payload, {"Content-Type": "application/json"})
             posts.append((status, payload))
-            self.reply(504 if 200 <= status < 300 else status, b"")
+            # The first accepted POST loses its reply. A later one is answered
+            # with the catalog's own status and body, so the caller can confirm
+            # it: an empty body is not an acceptance it can prove.
+            if len(posts) == 1 and 200 <= status < 300:
+                self.reply(504, b"")
+            else:
+                self.reply(status, response)
 
         def reply(self, status, body):
             self.send_response(status)

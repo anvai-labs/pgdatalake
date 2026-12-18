@@ -312,6 +312,14 @@ def lost_tail(db, role, lookup, op, first, late, binding, generation, snapshot, 
     admission.acquire(db, second)
     carried(second, 1)
 
+    # A carrier another ledger published. The ledger identity is what makes a
+    # carrier ours, so moving the sequence to another value simulates exactly
+    # that: the carrier on main keeps the stamps it was sent with, and this
+    # database no longer names them. It is restored below, where the same
+    # carrier is this ledger's own and is judged member by member.
+    own_ledger = sql(db, "SELECT lakehouse.ledger_identity()::text")
+    sql(db, f"SELECT setval('lakehouse.ledger_identity_seq', {int(own_ledger) + 1})")
+
     # Other members above a carrier this ledger cannot attribute: refused by
     # name, and nothing is authorized or sent.
     rewind(db, second, [first], drop_claim=True)
@@ -419,15 +427,7 @@ def lost_tail(db, role, lookup, op, first, late, binding, generation, snapshot, 
     assert staged == "false:-,false:-", (staged, first, late)
     assert sql(db, "SELECT coalesce(anchor_snapshot::text, '') || '|' || verified_snapshots::text "
                    f"FROM lakehouse.load_managed_publication_chain('{third}')") == "|{}"
-
     assert len(posts) == shipped, posts
-    sends = [bearer for _, bearer in reads[loaded:] if bearer == "Bearer fixture-send"]
-    lookups = [bearer for _, bearer in reads[loaded:] if bearer == "Bearer fixture-lookup"]
-    # Per carried claim: one metadata load to prepare only, one to dispatch,
-    # one lookup. One load for each refused send and for the prepare-only
-    # diagnostic, none for the held one.
-    assert (len(sends), len(lookups), len(reads) - loaded) == (7, 2, 9), (
-        len(sends), len(lookups), len(reads) - loaded)
 
     # The recorder requires an unexpired grant, as the send scope does: a
     # retired dispatcher role records nothing.
@@ -473,20 +473,74 @@ def lost_tail(db, role, lookup, op, first, late, binding, generation, snapshot, 
     assert held() == "-"
     assert sql(db, f"SELECT count(*) FROM {ATTEMPTS} WHERE operation_id = '{third}'") == "0"
     assert len(reads) - before_decline == 1, reads[before_decline:]
-    # The table is exactly as the first send left it: the carrier the ledger
-    # confirmed is still its head, and nothing was appended beside it.
-    table = table_of(db)
-    head = restart.trino(f"SELECT id FROM {table} ORDER BY id")
-    assert head == "10\n20\n20" and restart.trino(
-        f"SELECT id FROM {table} FOR VERSION AS OF {snapshot} ORDER BY id") == head, head
+
+    # 04b stage 3: the same carrier, now this ledger's own, is judged member
+    # by member. It holds `first` and not `late`, so `first` is adopted there
+    # and the claim is released for `late` to be claimed and sent again. The
+    # decline left the claim at its second generation and unheld.
+    sql(db, f"SELECT setval('lakehouse.ledger_identity_seq', {own_ledger})")
+    assert sql(db, "SELECT lakehouse.ledger_identity()::text") == own_ledger
+    before_adopt = (len(posts), len(reads))
+    recency = "SELECT count(*) FROM lakehouse.publication_verified_recency"
+    recency_before = sql(db, recency)
+    receipt = json.loads(sql(db, dispatch(third, 2)))
+    assert receipt == {"status": "adopted", "snapshot_id": str(snapshot), "members": 1}, receipt
+    # The adopted member is published at the carrier; the other is still
+    # staged. The claim is gone, and no attempt was written: the carrier also
+    # holds rows this restore undid, so it is never certified.
+    assert sql(db, f"SELECT published::text || ':' || coalesce(published_snapshot_id::text, '-') FROM {SEG} "
+                   f"WHERE seg_id = {first}") == f"true:{snapshot}"
+    assert sql(db, f"SELECT published::text || ':' || coalesce(published_snapshot_id::text, '-') "
+                   f"FROM {SEG} WHERE seg_id = {late}") == "false:-"
+    assert sql(db, f"SELECT count(*) FROM {HDR} WHERE operation_id = '{third}'") == "0"
+    assert sql(db, f"SELECT count(*) FROM {MEM} WHERE operation_id = '{third}'") == "0"
+    assert sql(db, f"SELECT count(*) FROM {ATTEMPTS} WHERE operation_id = '{third}'") == "0"
+    # The adoption certifies nothing: the recency table is exactly as the
+    # earlier carried verification left it.
+    assert sql(db, recency) == recency_before
+    # One metadata load to judge, and no catalog write.
+    assert len(posts) == before_adopt[0], posts
+    assert len(reads) - before_adopt[1] == 1, reads[before_adopt[1]:]
+
+    # The remainder is unclaimed, so discovery offers it and a new claim
+    # sends it. Its walk passes the carrier over: it holds none of it.
+    assert sql(db, "SELECT eligible::text FROM lakehouse.discover_managed_publication_segments"
+                   f"(NULL, 1024) WHERE segment_id = {late}") == "true"
+    fourth = admission.identifier()
+    sql(db, admission.managed_claim(fourth, late))
+    admission.acquire(db, fourth)
+    sent = json.loads(sql(db, dispatch(fourth, 1)))
+    assert sent["status"] == "acknowledged", sent
+    child = int(sent["snapshot_id"])
+    owner = int(sql(db, f"SELECT owner_generation FROM {HDR} WHERE operation_id = '{fourth}'"))
+    verified = json.loads(sql(db, f"SET ROLE {lookup}; SELECT {restart.NATIVE_LOOKUP}('{fourth}', {owner})"))
+    assert verified == {"status": "verified", "owner_generation": str(owner + 1),
+                        "snapshot_id": str(child), "members": 1}, verified
+    assert sql(db, f"SELECT published_snapshot_id FROM {SEG} WHERE seg_id = {late}") == str(child)
     sends = [bearer for _, bearer in reads[loaded:] if bearer == "Bearer fixture-send"]
     lookups = [bearer for _, bearer in reads[loaded:] if bearer == "Bearer fixture-lookup"]
-    print(json.dumps({"case": "lost_tail", "catalog_posts": shipped, "catalog_gets_send": len(sends),
+    # Per carried claim: one metadata load to prepare only, one to dispatch,
+    # one lookup. One load for each refused send and for the prepare-only
+    # diagnostic, none for the held one and none for the expired-grant probe,
+    # one for the decline, one for the adoption, and one for the remainder's
+    # send, which loads once and posts once.
+    assert (len(sends), len(lookups), len(reads) - loaded) == (10, 3, 13), (
+        len(sends), len(lookups), len(reads) - loaded)
+    assert len(posts) == shipped + 1, posts
+    # Each row is in the table once: the adopted member came from the carrier
+    # the ledger confirmed, and only the remainder was appended beside it.
+    table = table_of(db)
+    head = restart.trino(f"SELECT id FROM {table} ORDER BY id")
+    assert head == "10\n20\n20\n30", head
+    assert restart.trino(f"SELECT id FROM {table} FOR VERSION AS OF {snapshot} ORDER BY id") == "10\n20\n20"
+    assert restart.trino(f"SELECT id FROM {table} FOR VERSION AS OF {child} ORDER BY id") == head
+    print(json.dumps({"case": "lost_tail", "catalog_posts": len(posts), "catalog_gets_send": len(sends),
                       "catalog_gets_lookup": len(lookups), "carried_receipts": 2, "prepare_only_carried": 2,
                       "refusal_names_snapshot": True, "refusal_held": True,
                       "standalone_authorization_refused": True, "outsider_locks_nothing": True,
                       "expired_grant_records_nothing": True, "decline_names_race": True,
-                      "carrier_stamped": True, "sample_count": 1}, sort_keys=True), flush=True)
+                      "carrier_stamped": True, "cut_adopted_members": 1, "remainder_sent_once": True,
+                      "sample_count": 1}, sort_keys=True), flush=True)
 
 
 def table_of(db):
@@ -511,16 +565,22 @@ def exercise(db, directory, role, lookup, *, lose_authorization, temporary):
 
     def audited(method, path, body=b"", headers=None):
         if method == "POST":
-            observed = read_retained()
-            assert observed["expected_parent"] == parent
-            assert observed["binding"] == binding
-            assert bytes.fromhex(observed["body"]) == body
+            # The audit pins the exact retained bytes of the operation this
+            # case lost the reply for. A later operation's send (the remainder
+            # a cut carrier left) passes through unaudited.
+            document = json.loads(body)
+            stamped = document["updates"][0]["snapshot"]["summary"].get("pgdatalake.operation-id")
+            if stamped == str(op):
+                observed = read_retained()
+                assert observed["expected_parent"] == parent
+                assert observed["binding"] == binding
+                assert bytes.fromhex(observed["body"]) == body
         return original_request(method, path, body, headers)
 
     restart.catalog_request = audited
     store = scoped_session_store(root) if temporary else nullcontext(("http://127.0.0.1:9000", []))
     try:
-        with cut.dropped_catalog_reply(route) as (endpoint, posts, reads), store as (object_endpoint, objects):
+        with cut.dropped_catalog_reply(route, allowed_posts=2) as (endpoint, posts, reads), store as (object_endpoint, objects):
             target = prepare.approved_target(db, endpoint, prefix, authority, remote, root, binding, incarnation)
             target["object_endpoint"] = object_endpoint
             send_server = "session_send" if temporary else "prepare_credentials"

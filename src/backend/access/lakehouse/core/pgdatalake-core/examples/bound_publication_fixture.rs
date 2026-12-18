@@ -31,10 +31,10 @@ use pgdatalake_core::{
     },
     publication_worker::{
         dispatch_publication_lookup, dispatch_publication_send, drive_publication,
-        reconcile_publication, CapturedMember, ClaimState, LedgerResult, PendingReason,
-        PublicationBindingIdentity, PublicationCatalog, PublicationChain, PublicationClaim,
-        PublicationDispatchHint, PublicationDispatchMode, PublicationLedger, RetainedAttempt,
-        SendPreparation, WorkerOutcome,
+        reconcile_publication, CapturedMember, CarrierAdopted, ClaimState, LedgerResult,
+        PendingReason, PublicationBindingIdentity, PublicationCatalog, PublicationChain,
+        PublicationClaim, PublicationDispatchHint, PublicationDispatchMode, PublicationLedger,
+        RetainedAttempt, SendPreparation, WorkerOutcome,
     },
     session::{CatalogClient, S3ClientOptions},
     snapshot_write::NewDataFile,
@@ -894,7 +894,55 @@ fn main() -> FixtureResult<()> {
             return Err("invalid scheduled publication fixture request".into());
         }
         let outcome = match hint.mode {
-            PublicationDispatchMode::Send => dispatch_publication_send(&fixture, &catalog, hint)?,
+            PublicationDispatchMode::Send => {
+                match dispatch_publication_send(&fixture, &catalog, hint) {
+                    Ok(outcome) => outcome,
+                    Err(failure) => {
+                        // 04b, "A lost tail on a bound table", stage 3: the
+                        // library reports the members a carrier of this
+                        // ledger already holds and sends nothing. The ledger
+                        // adopts them there and releases the claim, so the
+                        // remainder is claimed again. The generation is the
+                        // one the dispatch acquired.
+                        let Some(adopted) = failure.source.downcast_ref::<CarrierAdopted>() else {
+                            return Err(failure.into());
+                        };
+                        // The adoption is recorded by the ledger, through the
+                        // SQL the native dispatcher calls. A database below 0.4
+                        // has no such function. The probe is its own statement:
+                        // a call guarded inside one statement is still resolved
+                        // at parse analysis, and would fail there.
+                        if fixture.sql(
+                            "SELECT to_regprocedure('lakehouse.adopt_carried_members(uuid,bigint,bigint,bigint[])') IS NOT NULL",
+                        )? != "t"
+                        {
+                            return Err(
+                                "managed publication adoption requires extension 0.4".into(),
+                            );
+                        }
+                        let claim = fixture.load(hint.operation_id)?;
+                        let done = fixture.sql(&format!(
+                            "SELECT lakehouse.adopt_carried_members('{}', {}, {}, ARRAY[{}]::bigint[])",
+                            hint.operation_id,
+                            claim.generation,
+                            adopted.snapshot,
+                            adopted
+                                .carried
+                                .iter()
+                                .map(i64::to_string)
+                                .collect::<Vec<_>>()
+                                .join(",")
+                        ))?;
+                        println!(
+                            "adopted {} {} {}",
+                            adopted.snapshot,
+                            adopted.carried.len(),
+                            done
+                        );
+                        return Ok(());
+                    }
+                }
+            }
             PublicationDispatchMode::Lookup => {
                 dispatch_publication_lookup(&fixture, hint, |claim, intent| {
                     catalog.lookup(claim, intent)

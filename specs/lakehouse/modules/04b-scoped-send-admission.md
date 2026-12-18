@@ -357,14 +357,15 @@ A bound send writes locally in this order:
 | L4 | Finalization: the claim verifies and its members turn published |
 
 Where a lost tail ends decides the rest. Installations at `0.1` behave as
-the third column says; from `0.2`, stage 1 below, as the fourth:
+the third column says; from `0.2`, stage 1 below, as the fourth; from `0.4`,
+stage 3 below, as the fifth:
 
-| The tail ends | The ledger afterwards | Outcome at `0.1` | Outcome from `0.2` |
-| --- | --- | --- | --- |
-| before L1 | The segments are gone with the tail and their ids are issued again | The carrier has no local evidence; the rows are sent again only if the application re-applies them | Every later send to the table is refused by name until the operator recovers it |
-| between L1 and L2 | The segments are present and unclaimed | A new claim sends them again: duplicate rows | A new claim of exactly the carrier's members is confirmed at the carrier with no send; any other claim is refused by name |
-| between L2 and L3 | The claim is present and its attempt is not | The dispatcher sends the operation again: duplicate rows | The claim is confirmed at the carrier with no send |
-| between L3 and L4 | The attempt is present | Lookup reconciliation finalizes it | Unchanged |
+| The tail ends | The ledger afterwards | Outcome at `0.1` | Outcome from `0.2` | Outcome from `0.4` |
+| --- | --- | --- | --- | --- |
+| before L1 | The segments are gone with the tail and their ids are issued again | The carrier has no local evidence; the rows are sent again only if the application re-applies them | Every later send to the table is refused by name until the operator recovers it | A member the carrier lists with its own digest is adopted there; a claim of rows the carrier does not hold is sent, building on it |
+| between L1 and L2 | The segments are present and unclaimed | A new claim sends them again: duplicate rows | A new claim of exactly the carrier's members is confirmed at the carrier with no send; any other claim is refused by name | A claim of exactly the carrier's members is confirmed there; a cut claim has the members the carrier holds adopted there and is released, and the remainder is claimed and sent beside it |
+| between L2 and L3 | The claim is present and its attempt is not | The dispatcher sends the operation again: duplicate rows | The claim is confirmed at the carrier with no send | Unchanged |
+| between L3 and L4 | The attempt is present | Lookup reconciliation finalizes it | Unchanged | Unchanged |
 
 A bound carrier carries its operation id, `pgdatalake.input-sha256` (the
 digest of its whole member list) and
@@ -444,7 +445,8 @@ after a lost-tail recovery stands.
 3. **Adopt per member.** Each member is judged on its own, as the legacy
    rule 1 judges a segment. A claim has exact members, so a partly carried
    claim is released while it has no attempt, because nothing has escaped,
-   and the remainder is claimed again.
+   and the remainder is claimed again. *(Landed at `0.4`; see "Stage 3 as
+   built" below.)*
 4. **Re-enrolment.** A member that a carrier of this ledger lists and the
    ledger no longer holds has no local row and cannot be certified, so
    reads stay below that carrier until the table is re-enrolled. The
@@ -574,6 +576,42 @@ carries it.
   a refusal and leaves recording to the ledger built on it. The reference
   ledger honours a recorded hold and does not drive the claim.
 
+**Stage 3 as built (2026-12-18).** The `0.3` to `0.4` upgrade script
+carries it.
+
+- **The judge.** When the walk meets a stamped carrier whose whole-list
+  input digest is not the claim's, it reads the carrier's stage-2 stamps.
+  A carrier with no `pgdatalake.send-ledger-id`, with another ledger's, or
+  with malformed lists is refused as before: there is nothing to judge it
+  by. A carrier of this ledger with well-formed lists is judged member by
+  member: a claim member it lists with that member's own digest is already
+  in the lake. If it holds none of them the walk passes it over and
+  continues; if it holds some or all, the preparation is an adoption.
+- **The adoption.** `lakehouse.adopt_carried_members(op, generation,
+  snapshot, members)` marks those members published at that carrier and
+  releases the claim: its member rows and the claim row go, so discovery
+  offers the remainder unclaimed and a new claim sends it. Its walk passes
+  the carrier over, because the carrier holds none of the remainder. The
+  function acts only for a superuser session or the role a native send
+  grant names for the claim's binding, at the owning generation, for a
+  claim with no attempt and no hold; it takes no lock until it has read
+  that the caller is entitled, and it flushes locally like every durable
+  record of the ledger. Any role may call it, so no deployment needs a new
+  grant for a cut carrier to be resolved.
+- **No attempt, no certification.** The carrier also holds rows the restore
+  undid, so certifying it would show rows the local table no longer has.
+  Adoption writes no attempt and verifies nothing: reads stay below that
+  carrier, on the overlay, until the table is re-enrolled (stage 4). The
+  overlay is bounded, so stage 4 is still owed.
+- **The dispatcher.** The native dispatch records the adoption in its own
+  transaction and receipts `{"status":"adopted","snapshot_id":C,
+  "members":n}`; the prepare-only diagnostic reports the same and records
+  nothing. The Rust worker library reports the members and leaves the
+  adoption to the ledger built on it; the reference ledger performs it.
+- **A hold from before `0.4`.** A cut carrier refused at `0.3` left its
+  operation held. After the update the operator releases it with
+  `lakehouse.release_publication_refusal`, and the next dispatch adopts.
+
 Acceptance. The
 [chain fixture](../../../src/test/lakehouse/fixtures/publication-chain-check.py)
 pins, without a catalog, 601 verified publications whose newest has the
@@ -616,7 +654,16 @@ claims of 257 members made at `0.2` come through it, and neither names a
 ledger; a claim of exactly 256 does; and an owner's direct claim of 257
 bound members is refused like the scheduler's. The version test pins the
 256-member claim refusal, the new functions' privileges and the shared
-claim function's cap.
+claim function's cap. For stage 3 the
+[native dispatch fixture](../../../src/test/lakehouse/fixtures/native-managed-dispatch-check.py)
+turns the same carrier into this ledger's own and pins the cut: one of the
+claim's two members is adopted at the carrier, the claim is released with
+no attempt and no recency row, discovery offers the remainder, a new claim
+sends it beside the carrier, and the table holds each row once. The Rust
+tests pin the judge itself: a member listed with its own digest is
+adopted, one listed with another digest is not, a carrier holding none of
+the claim's members is passed over and the walk continues, and a carrier
+without this ledger's well-formed stamps is refused.
 
 What stays open in every stage: a carrier whose snapshot has left the
 retained metadata; a database that shares one ledger by copy before a

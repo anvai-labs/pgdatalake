@@ -100,7 +100,39 @@ pub enum SendPreparation {
     /// anchor, holds rows this ledger cannot attribute. The operator decides
     /// (06i's hold); the claim stays unsent.
     Refused { snapshot: i64 },
+    /// A carrier this ledger stamped above everything it verified and its
+    /// anchor already holds some or all of the claim's members, and others
+    /// too (04b, "A lost tail on a bound table", stage 3): a cut a lost tail
+    /// left. Nothing is sent. The ledger adopts the listed members at that
+    /// carrier and releases the claim; the remainder is claimed again, and
+    /// its walk passes the carrier over. The carrier gets no attempt and is
+    /// never certified, because it also holds rows the restore undid.
+    Adopted { snapshot: i64, carried: Vec<i64> },
 }
+
+/// A carrier this ledger stamped holds some or all of an unsent claim's
+/// members (04b, "A lost tail on a bound table", stage 3). The send stops
+/// here; the ledger adopts the listed members at the carrier and releases
+/// the claim, and the remainder is claimed again.
+#[derive(Debug, PartialEq, Eq)]
+pub struct CarrierAdopted {
+    pub snapshot: i64,
+    pub carried: Vec<i64>,
+}
+
+impl fmt::Display for CarrierAdopted {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "snapshot {} on main already holds {} of this claim's members; \
+             adopt them there and claim the remainder again",
+            self.snapshot,
+            self.carried.len()
+        )
+    }
+}
+
+impl Error for CarrierAdopted {}
 
 /// A carrier this ledger cannot attribute is on `main` above everything it
 /// verified, so the send is refused.
@@ -634,6 +666,12 @@ fn prepare_unsent(
             return stage(
                 Err::<_, CarrierAhead>(CarrierAhead { snapshot }),
                 "carrier_ahead",
+            );
+        }
+        SendPreparation::Adopted { snapshot, carried } => {
+            return stage(
+                Err::<_, CarrierAdopted>(CarrierAdopted { snapshot, carried }),
+                "carrier_adoption",
             );
         }
         SendPreparation::Ready(request) => (request, false),

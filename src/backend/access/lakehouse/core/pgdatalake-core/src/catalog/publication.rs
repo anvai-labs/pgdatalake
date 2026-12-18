@@ -388,6 +388,60 @@ impl BoundMemberStamps {
         })
     }
 
+    /// Read a carrier's stamps. Strict: a valid ledger id, 1 to
+    /// [`MAX_BOUND_MEMBERS`] strictly ascending positive ids and exactly one
+    /// well-formed digest per id, else None. A judge then has no per-member
+    /// evidence from this carrier.
+    pub(crate) fn parse(summary: &std::collections::BTreeMap<String, String>) -> Option<Self> {
+        let ledger_id = summary.get(SEND_LEDGER_ID_KEY)?;
+        if !valid_ledger_id(ledger_id) {
+            return None;
+        }
+        let segment_ids = summary
+            .get(SEND_SEGMENT_IDS_KEY)?
+            .split(',')
+            .map(|part| {
+                if part.is_empty()
+                    || part.starts_with('0')
+                    || !part.bytes().all(|b| b.is_ascii_digit())
+                {
+                    return None;
+                }
+                part.parse::<i64>().ok()
+            })
+            .collect::<Option<Vec<i64>>>()?;
+        if segment_ids.is_empty()
+            || segment_ids.len() > MAX_BOUND_MEMBERS
+            || segment_ids.windows(2).any(|pair| pair[0] >= pair[1])
+        {
+            return None;
+        }
+        let segment_digests: Vec<String> = summary
+            .get(SEND_SEGMENT_DIGESTS_KEY)?
+            .split(',')
+            .map(str::to_owned)
+            .collect();
+        if segment_digests.len() != segment_ids.len()
+            || !segment_digests
+                .iter()
+                .all(|d| d.len() == 16 && d.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')))
+        {
+            return None;
+        }
+        Some(Self {
+            ledger_id: ledger_id.clone(),
+            segment_ids,
+            segment_digests,
+        })
+    }
+
+    /// Whether the carrier lists `segment_id` with exactly `digest`.
+    pub(crate) fn carries(&self, segment_id: i64, digest: &str) -> bool {
+        self.segment_ids
+            .binary_search(&segment_id)
+            .is_ok_and(|index| self.segment_digests[index] == digest)
+    }
+
     /// Write the three keys onto the snapshot about to be proposed.
     pub(crate) fn stamp(&self, snapshot: &mut Snapshot) {
         let ids = self

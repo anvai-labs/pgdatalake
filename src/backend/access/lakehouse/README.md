@@ -105,7 +105,9 @@ build first (or drops and re-creates the extension). Version 0.2
 orphaned, or refuses one it cannot attribute, and 0.3
 (`lakehouse--0.2--0.3.sql`) stamps each member of a new bound carrier, caps
 a bound claim at 256 members and holds a refused operation until the
-operator releases it (04b, "A lost tail on a bound table"). The next SQL change adds the
+operator releases it, and 0.4 (`lakehouse--0.3--0.4.sql`) adopts the members
+a carrier of this ledger already holds and releases the claim for the
+remainder (04b, "A lost tail on a bound table"). The next SQL change adds the
 next upgrade script and moves `default_version`, as before. The stock
 package did the same: `stock/lakehouse--0.1-fdw.sql` is what 1.5-fdw
 created, with the bridge `lakehouse--1.5-fdw--0.1-fdw.sql`. Key objects:

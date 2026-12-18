@@ -13,9 +13,9 @@ use crate::publication_transport::{
     PublicationLimits, PublicationPurpose, PublicationTarget, ScopedPublisher,
 };
 use crate::publication_worker::{
-    prepare_publication_send, CapturedMember, CarrierAhead, ClaimState, NativeSendAuthorization,
-    PreparedManagedSend, PublicationChain, PublicationClaim, PublicationDispatchHint,
-    WorkerFailure, MAX_PUBLICATION_MEMBERS,
+    prepare_publication_send, CapturedMember, CarrierAdopted, CarrierAhead, ClaimState,
+    NativeSendAuthorization, PreparedManagedSend, PublicationChain, PublicationClaim,
+    PublicationDispatchHint, WorkerFailure, MAX_PUBLICATION_MEMBERS,
 };
 
 pub const PG_DATALAKE_NATIVE_SEND_MAX_BYTES: usize = 8 * 1024 * 1024;
@@ -71,6 +71,10 @@ pub struct PgDatalakeNativeSendInputs {
 /// refuses to submit it. A lookup confirms it.
 /// With `refused` the owner is NULL and `snapshot` names a carrier this
 /// ledger cannot attribute: nothing is sent.
+/// With `adopted` the owner is NULL, `snapshot` names a carrier this ledger
+/// stamped, and `adopted_segments[..adopted_len]` the claim's members it
+/// already holds (04b, "A lost tail on a bound table", stage 3): nothing is
+/// sent, and the ledger adopts them there.
 #[repr(C)]
 pub struct PgDatalakeNativeSendProposal {
     pub parent_is_null: bool,
@@ -81,7 +85,14 @@ pub struct PgDatalakeNativeSendProposal {
     pub body_len: usize,
     pub carried: bool,
     pub refused: bool,
+    pub adopted: bool,
+    pub adopted_len: usize,
+    pub adopted_segments: [i64; 256],
 }
+
+// The fixed array above is MAX_BOUND_MEMBERS wide. The literal is what the
+// generated C header can name; this ties the two at compile time.
+const _: () = assert!(crate::catalog::publication::MAX_BOUND_MEMBERS == 256);
 
 /// Opaque Rust-allocated owner. Keep in the preparing process.
 pub struct PgDatalakePreparedSend(PreparedManagedSend);
@@ -247,6 +258,18 @@ pub unsafe extern "C" fn pg_datalake_prepare_managed_send(
                         refused: true,
                         ..empty_proposal()
                     });
+                } else if let Some(adopted) = failure.source.downcast_ref::<CarrierAdopted>() {
+                    let mut adopted_segments = [0; crate::catalog::publication::MAX_BOUND_MEMBERS];
+                    for (slot, member) in adopted_segments.iter_mut().zip(&adopted.carried) {
+                        *slot = *member;
+                    }
+                    view.write(PgDatalakeNativeSendProposal {
+                        snapshot: adopted.snapshot,
+                        adopted: true,
+                        adopted_len: adopted.carried.len(),
+                        adopted_segments,
+                        ..empty_proposal()
+                    });
                 }
                 return None;
             }
@@ -262,6 +285,9 @@ pub unsafe extern "C" fn pg_datalake_prepare_managed_send(
             body_len: proposal.request_body().len(),
             carried: prepared.0.carried(),
             refused: false,
+            adopted: false,
+            adopted_len: 0,
+            adopted_segments: [0; crate::catalog::publication::MAX_BOUND_MEMBERS],
         });
         Some(Box::into_raw(prepared))
     })
@@ -280,6 +306,9 @@ fn empty_proposal() -> PgDatalakeNativeSendProposal {
         body_len: 0,
         carried: false,
         refused: false,
+        adopted: false,
+        adopted_len: 0,
+        adopted_segments: [0; crate::catalog::publication::MAX_BOUND_MEMBERS],
     }
 }
 
