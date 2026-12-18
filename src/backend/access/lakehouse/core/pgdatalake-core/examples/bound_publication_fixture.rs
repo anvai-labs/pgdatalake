@@ -318,6 +318,13 @@ impl PublicationLedger for Fixture {
             } else {
                 None
             },
+            // 04b stage 2: the bound transport stamps each member under the
+            // ledger's identity, as the native job does from 0.3.
+            ledger_id: if self.admitted_transport {
+                Some(self.sql("SELECT lakehouse.ledger_identity()::text")?)
+            } else {
+                None
+            },
         })
     }
 

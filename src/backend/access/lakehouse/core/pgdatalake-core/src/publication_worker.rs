@@ -80,6 +80,11 @@ pub struct PublicationClaim {
     /// `None` for a job from an installation below 0.2, which carries no
     /// chain: the walk is skipped and the send proceeds as before.
     pub chain: Option<PublicationChain>,
+    /// The ledger's identity as decimal text (extension 0.3). With it, a new
+    /// proposal carries per-member stamps and the claim holds at most 256
+    /// members (04b, "A lost tail on a bound table", stage 2). `None` for a
+    /// job from an installation below 0.3: the proposal is sent unstamped.
+    pub ledger_id: Option<String>,
 }
 
 /// What a catalog found for an unsent claim.
@@ -768,6 +773,7 @@ mod tests {
             generation: hint.owner_generation,
             state,
             chain: None,
+            ledger_id: None,
         }
     }
 

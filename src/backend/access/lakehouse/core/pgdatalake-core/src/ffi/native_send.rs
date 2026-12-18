@@ -97,6 +97,10 @@ struct NativeSendRequest {
     /// installation below 0.2 carries none: the walk is skipped.
     #[serde(default)]
     chain: Option<PublicationChain>,
+    /// The ledger's identity (extension 0.3). A job from an installation
+    /// below 0.3 carries none: the proposal is sent unstamped.
+    #[serde(default)]
+    ledger_id: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -127,6 +131,13 @@ unsafe fn prepare_native_send(
     {
         return None;
     }
+    if request
+        .ledger_id
+        .as_deref()
+        .is_some_and(|ledger| !crate::catalog::publication::valid_ledger_id(ledger))
+    {
+        return None;
+    }
     let columns: Vec<NativeSendColumn> =
         bounded_json(input.schema, input.schema_len, MAX_SCHEMA_BYTES)?;
     let credentials = input.credentials.as_ref()?;
@@ -150,6 +161,7 @@ unsafe fn prepare_native_send(
         generation: request.owner_generation,
         state: ClaimState::Unsent,
         chain: request.chain,
+        ledger_id: request.ledger_id,
     };
     let purpose = PublicationPurpose::Send;
     let publisher = ScopedPublisher::new(

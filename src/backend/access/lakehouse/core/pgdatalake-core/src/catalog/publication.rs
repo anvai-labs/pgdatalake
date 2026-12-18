@@ -315,6 +315,98 @@ pub(crate) const LEDGER_ID_KEY: &str = "pgdatalake.ledger-id";
 /// kept one. Eight bytes keep a 256-segment batch near 4 KiB of summary.
 pub(crate) const SEGMENT_DIGESTS_KEY: &str = "pgdatalake.segment-digests";
 
+/// Summary keys the BOUND transport stamps per member (04b, "A lost tail on
+/// a bound table", stage 2): the ledger's identity, the member segment ids
+/// in ascending order and one 16-hex-digit digest per member. The names
+/// differ from the legacy keys on purpose: a bound carrier carrying
+/// `pgdatalake.ledger-id` would read as a legacy carrier to every reader
+/// that judges legacy carriers, and stage 1's walk skips such a snapshot.
+pub(crate) const SEND_LEDGER_ID_KEY: &str = "pgdatalake.send-ledger-id";
+pub(crate) const SEND_SEGMENT_IDS_KEY: &str = "pgdatalake.send-segment-ids";
+pub(crate) const SEND_SEGMENT_DIGESTS_KEY: &str = "pgdatalake.send-segment-digests";
+
+/// The most members a bound claim holds (extension 0.3; 1,024 before).
+/// 256 keeps a carrier's stamps near 9.5 KiB at the widest ids and near
+/// 4 KiB typically, in the metadata every reader of the table loads.
+pub(crate) const MAX_BOUND_MEMBERS: usize = 256;
+
+/// A bound carrier's per-member stamps. Each digest is the first 8 bytes,
+/// as 16 hex digits, of SHA-256 over the member's 44-byte input:
+/// `int8send(seg_id) || int4send(row_count) || sha256(payload)`, the exact
+/// bytes `claim_publication_inputs` folds into the claim's input digest, so
+/// a later judge recomputes each from the rows it holds.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct BoundMemberStamps {
+    pub ledger_id: String,
+    pub segment_ids: Vec<i64>,
+    pub segment_digests: Vec<String>,
+}
+
+/// A ledger identity as `lakehouse.ledger_identity()` renders it: a
+/// positive integer within `bigint`, in plain decimal.
+pub(crate) fn valid_ledger_id(text: &str) -> bool {
+    !text.is_empty()
+        && text.len() <= 19
+        && !text.starts_with('0')
+        && text.bytes().all(|b| b.is_ascii_digit())
+        && text.parse::<i64>().is_ok()
+}
+
+impl BoundMemberStamps {
+    /// One member's stamp from its 44-byte input.
+    pub(crate) fn member_digest(
+        segment_id: i64,
+        row_count: i32,
+        payload_sha256: &[u8; 32],
+    ) -> String {
+        let mut input = Vec::with_capacity(44);
+        input.extend_from_slice(&segment_id.to_be_bytes());
+        input.extend_from_slice(&row_count.to_be_bytes());
+        input.extend_from_slice(payload_sha256);
+        hex_digest(super::digest::sha256(&input))[..16].to_owned()
+    }
+
+    /// Stamps for `(seg_id, row_count, sha256(payload))` members, which must
+    /// be strictly ascending by id, positive, and at most
+    /// [`MAX_BOUND_MEMBERS`]; None otherwise, or for a malformed ledger id.
+    pub(crate) fn from_members(ledger_id: &str, members: &[(i64, i32, [u8; 32])]) -> Option<Self> {
+        if !valid_ledger_id(ledger_id)
+            || members.is_empty()
+            || members.len() > MAX_BOUND_MEMBERS
+            || members.iter().any(|(id, rows, _)| *id <= 0 || *rows <= 0)
+            || members.windows(2).any(|pair| pair[0].0 >= pair[1].0)
+        {
+            return None;
+        }
+        Some(Self {
+            ledger_id: ledger_id.to_owned(),
+            segment_ids: members.iter().map(|(id, _, _)| *id).collect(),
+            segment_digests: members
+                .iter()
+                .map(|(id, rows, payload)| Self::member_digest(*id, *rows, payload))
+                .collect(),
+        })
+    }
+
+    /// Write the three keys onto the snapshot about to be proposed.
+    pub(crate) fn stamp(&self, snapshot: &mut Snapshot) {
+        let ids = self
+            .segment_ids
+            .iter()
+            .map(i64::to_string)
+            .collect::<Vec<_>>()
+            .join(",");
+        snapshot
+            .summary
+            .insert(SEND_LEDGER_ID_KEY.into(), self.ledger_id.clone());
+        snapshot.summary.insert(SEND_SEGMENT_IDS_KEY.into(), ids);
+        snapshot.summary.insert(
+            SEND_SEGMENT_DIGESTS_KEY.into(),
+            self.segment_digests.join(","),
+        );
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LegacyMarker {
     pub operation_id: uuid::Uuid,
@@ -799,6 +891,80 @@ mod legacy_marker_tests {
     /// A marker stamps one 16-hex-digit digest per segment, in id order;
     /// a carrier's list is read back only when it is well formed and as long
     /// as the carrier's segment list.
+    /// 04b stage 2: each bound stamp is the first 8 bytes of SHA-256 over
+    /// the member's 44-byte claim input, never the legacy triple.
+    #[test]
+    fn a_bound_stamp_digests_the_claims_own_member_input() {
+        use super::{
+            hex_digest, sha256, BoundMemberStamps, LEDGER_ID_KEY, MAX_BOUND_MEMBERS,
+            SEND_LEDGER_ID_KEY, SEND_SEGMENT_DIGESTS_KEY, SEND_SEGMENT_IDS_KEY,
+        };
+        use crate::catalog::metadata::Snapshot;
+        let payload = sha256(b"[[20]]");
+        let mut input = Vec::new();
+        input.extend_from_slice(&11_i64.to_be_bytes());
+        input.extend_from_slice(&1_i32.to_be_bytes());
+        input.extend_from_slice(&payload);
+        let expected = hex_digest(sha256(&input))[..16].to_owned();
+        assert_eq!(BoundMemberStamps::member_digest(11, 1, &payload), expected);
+        // The legacy triple folds the payload's length, not its row count.
+        let mut legacy = Vec::new();
+        legacy.extend_from_slice(&11_i64.to_be_bytes());
+        legacy.extend_from_slice(&6_i64.to_be_bytes());
+        legacy.extend_from_slice(&payload);
+        let legacy = hex_digest(sha256(&legacy))[..16].to_owned();
+        assert_ne!(expected, legacy);
+
+        let stamps = BoundMemberStamps::from_members(
+            "42",
+            &[(11, 1, payload), (12, 3, sha256(b"[[1],[2],[3]]"))],
+        )
+        .unwrap();
+        let mut snapshot = Snapshot {
+            snapshot_id: 1,
+            parent_snapshot_id: None,
+            sequence_number: None,
+            timestamp_ms: 0,
+            manifest_list: String::new(),
+            summary: std::collections::BTreeMap::new(),
+            schema_id: None,
+            first_row_id: None,
+        };
+        stamps.stamp(&mut snapshot);
+        assert_eq!(snapshot.summary[SEND_LEDGER_ID_KEY], "42");
+        assert_eq!(snapshot.summary[SEND_SEGMENT_IDS_KEY], "11,12");
+        assert_eq!(
+            snapshot.summary[SEND_SEGMENT_DIGESTS_KEY],
+            format!(
+                "{expected},{}",
+                BoundMemberStamps::member_digest(12, 3, &sha256(b"[[1],[2],[3]]"))
+            )
+        );
+        // A bound carrier never takes a legacy key.
+        assert_eq!(snapshot.summary.len(), 3);
+        assert!(!snapshot.summary.contains_key(LEDGER_ID_KEY));
+        assert!(!snapshot.summary.contains_key(SEGMENT_IDS_KEY));
+        assert!(!snapshot.summary.contains_key(SEGMENT_DIGESTS_KEY));
+
+        let member = |id: i64| (id, 1, payload);
+        let full: Vec<_> = (1..=MAX_BOUND_MEMBERS as i64).map(member).collect();
+        assert!(BoundMemberStamps::from_members("42", &full).is_some());
+        let over: Vec<_> = (1..=MAX_BOUND_MEMBERS as i64 + 1).map(member).collect();
+        assert!(BoundMemberStamps::from_members("42", &over).is_none());
+        assert!(BoundMemberStamps::from_members("42", &[]).is_none());
+        assert!(BoundMemberStamps::from_members("42", &[member(12), member(11)]).is_none());
+        assert!(BoundMemberStamps::from_members("42", &[member(11), member(11)]).is_none());
+        assert!(BoundMemberStamps::from_members("42", &[member(0)]).is_none());
+        assert!(BoundMemberStamps::from_members("42", &[(11, 0, payload)]).is_none());
+        for ledger in ["", "0", "042", "-1", "4x", "9223372036854775808", " 42"] {
+            assert!(
+                BoundMemberStamps::from_members(ledger, &[member(11)]).is_none(),
+                "{ledger:?}"
+            );
+        }
+        assert!(BoundMemberStamps::from_members("9223372036854775807", &[member(11)]).is_some());
+    }
+
     #[test]
     fn segment_digests_stamp_and_parse() {
         let mut marker = LegacyMarker::from_digest([9; 32], vec![5, 4], "L".into());

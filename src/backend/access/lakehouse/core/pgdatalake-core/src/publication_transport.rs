@@ -9,8 +9,9 @@ use uuid::Uuid;
 use crate::catalog::commit::validate_staged_base;
 use crate::catalog::metadata::{FormatVersion, IcebergType, Snapshot, TableMetadata};
 use crate::catalog::publication::{
-    hex_digest, main_ancestry, scoped_manifest_location, AuthorizedPublication,
-    PublicationIdentity, PublicationLookup, INPUT_DIGEST_KEY, LEDGER_ID_KEY, OPERATION_ID_KEY,
+    hex_digest, main_ancestry, scoped_manifest_location, sha256, AuthorizedPublication,
+    BoundMemberStamps, PublicationIdentity, PublicationLookup, INPUT_DIGEST_KEY, LEDGER_ID_KEY,
+    OPERATION_ID_KEY,
 };
 use crate::catalog::rest::{RestCatalog, RestError, TokenProvider};
 use crate::catalog::types::LoadTableResult;
@@ -444,6 +445,27 @@ impl PublicationCatalog for ScopedPublisher {
         }
         self.check_claim(claim).map_err(storage_error)?;
         self.check_member_budget(members)?;
+        // 04b stage 2: a job from 0.3 names its ledger, and the proposal
+        // carries one stamp per member. The members were matched to the
+        // claim's input digest before this call, so each stamp is bound to
+        // the claim. A stamped claim holds at most 256 members.
+        let stamps = match claim.ledger_id.as_deref() {
+            None => None,
+            Some(ledger) => {
+                let inputs: Vec<(i64, i32, [u8; 32])> = members
+                    .iter()
+                    .map(|member| (member.segment_id, member.row_count, sha256(&member.payload)))
+                    .collect();
+                Some(
+                    BoundMemberStamps::from_members(ledger, &inputs).ok_or_else(|| {
+                        StorageError::Conflict(
+                            "a stamped publication holds 1 to 256 ascending members".into(),
+                        )
+                    })?,
+                )
+            }
+        };
+
         let base = self
             .target_metadata(self.load().map_err(storage_error)?)
             .map_err(storage_error)?;
@@ -541,12 +563,16 @@ impl PublicationCatalog for ScopedPublisher {
             Some(self.limits.manifest_bytes),
         )?;
         self.check_send_lease()?;
+        let mut snapshot = written.snapshot;
+        if let Some(stamps) = &stamps {
+            stamps.stamp(&mut snapshot);
+        }
         self.catalog
             .prepare_staged_append(
                 &self.namespace(),
                 &self.target.table_name,
                 &base,
-                written.snapshot,
+                snapshot,
                 claim.identity,
                 written.manifest_list_digest,
             )
