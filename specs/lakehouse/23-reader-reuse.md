@@ -534,17 +534,38 @@ when all three of these hold (`fdw_stats.c`, `lakehouse_plan_is_fresh`):
 - its plan reads the same relations (`relationOids`). A plan cache copies
   the plan it builds, so the identity is not the plan's address.
 
+These bound the answers' age to one client message; they are not plan
+identity. A rule-expanded statement plans all its queries before it runs
+the first, which may then take an answer the last one's planning received,
+as fresh as its own. A subtransaction abort and the end of the transaction
+drop the answers and forget the cycle (`reader_scope.c`): a plan made
+before an error that a DO block or a procedure caught never hands its
+answers to the cached plan that runs next.
+
 A statement that adopted them takes each answer once, at its first scan of
-that table, and reads `metadata.json` at that pointer through its own
-handle: every first read still reaches the provider (I1). A pointer whose
-metadata can no longer be read is loaded afresh. A statement over T tables
-thus makes T load-table requests.
+that table, whenever that scan opens, and reads `metadata.json` at that
+pointer through its own handle: every first read still reaches the
+provider (I1). A cursor DECLAREd in one client message and first fetched in
+a later one, and a portal bound in one and executed in a later one, read
+the table at the pointer the DECLARE or the Bind planned. PostgreSQL takes
+such a statement's snapshot there too, and the answers end with the
+statement, at the latest with its transaction. A pointer whose metadata can
+no longer be read is loaded afresh, whatever the error; a failure a fresh
+load cannot cure (refused storage credentials, a corrupt file) thus costs
+one more load-table request and a second read, and the second error is the
+one reported. Data files expired between the planning and the first fetch
+fail the read as they would fail any reader of that snapshot. A statement
+over T tables thus makes T load-table requests.
 
 Nothing is adopted by:
 
 - an `EXPLAIN` without `ANALYZE`;
 - a cached plan run again, which plans nothing: its executor loads afresh
   and sees a commit made since;
+- a statement whose executor starts in a later client message than its
+  planning: through the extended protocol a DML statement is planned at
+  Bind and started at Execute, where PostgreSQL takes its snapshot;
+- a plan made before an error a subtransaction caught;
 - a cycle run while a statement executes, such as a function's query;
 - a parallel worker, which imports the leader's plan;
 - another catalog token, other storage credentials or another table,
@@ -553,14 +574,19 @@ Nothing is adopted by:
   (`lakehouse.reuse_scope = off`).
 
 The statement reads the table at the pointer the catalog answered while
-its plan was made, moments earlier in the same client message, much as
-PostgreSQL takes a statement's snapshot when the statement starts. A commit
-by another engine in between is seen by the next statement.
+its plan was made: moments earlier in the same client message, or at a
+cursor's DECLARE or a portal's Bind, much as PostgreSQL takes a statement's
+snapshot when the statement starts. A commit by another engine in between
+is seen by the next statement.
 `fdw-dynamic-stats-check.py` holds a query over one table and a join over
 two to one load-table request per table. It also holds a prepared generic
 plan: its first `EXECUTE` makes one load, by planning, and its second
 `EXECUTE` makes one load, by its executor, which sees a row committed
-between the two.
+between the two. Through the extended protocol a SELECT makes one load and
+an INSERT … SELECT two. A DO block whose caught error follows a planning
+cycle makes its cached plan load afresh. A cursor makes one load at DECLARE
+and none at its FETCH in a later message, and reads the table as DECLARE
+planned it.
 
 **Measured** (2026-12-18, [receipt](modules/fixtures/catalog-request-budget-2026-12-18.json),
 `scripts/perf/catalog_request_budget.py`). The same 7 TPC-DS queries as
@@ -741,7 +767,9 @@ load-table answer its planning cycle received under the identical catalog
 token, storage credentials and table instead of visiting the catalog again
 ([§4](#from-a-plans-planning-cycle-to-the-statement-that-runs-it--2026-12-18));
 its handle still reads the metadata and checks each retained object under
-its own credentials. A plan run later visits the catalog as before.)* Within a handle the normal block cache
+its own credentials. A cursor or a portal takes that answer at its first
+fetch, however much later in its transaction; a plan run again visits the
+catalog as before.)* Within a handle the normal block cache
 can satisfy subsequent reads.
 
 On paths where small responses stall, compare `reuse_metadata = auto_prefix`
@@ -1724,7 +1752,9 @@ scope and the per-handle block cache lifetime.
 §4's “Across statements nothing changes: the first scan of each statement
 observes the catalog afresh”, its “The scope holds configurations only: no
 table observation and no storage handle enters it, and nothing of it
-survives the cycle”, and §6's “A fresh executor handle still visits the
+survives the cycle”, its “What a statement does for itself is unchanged:
+its first scan of a table loads the table and reads the metadata and the
+manifests afresh”, and §6's “A fresh executor handle still visits the
 catalog” held for every statement. Since 2026-12-18 the first statement to
 run a plan, in the client message that planned it, takes the load-table
 answer of each table its planning cycle loaded instead of asking again

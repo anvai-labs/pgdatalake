@@ -707,8 +707,54 @@ def main():
                     assert "5000" in out, ("it sees the commit made since planning", out)
                     run("DEALLOCATE handoff")
                     run("RESET plan_cache_mode")
+
+                    # Through the extended protocol a query is planned at
+                    # Bind. A SELECT's executor starts there too, and takes
+                    # planning's load; a DML statement's starts at Execute,
+                    # a later client message, and loads afresh, as its
+                    # PostgreSQL snapshot is taken there too.
+                    (configs, loads), out = catalog_ledger(
+                        "SELECT max(item_sk) FROM pdim \\bind")
+                    assert loads == 1 and "5000" in out, ("Bind plans and starts", loads, out)
+                    run("CREATE TEMP TABLE handoff_sink (v bigint)")
+                    (configs, loads), _ = catalog_ledger(
+                        "INSERT INTO handoff_sink SELECT item_sk FROM pdim \\bind")
+                    assert loads == 2, ("an executor started in a later message loads itself", loads)
+                    assert run("SELECT count(*) FROM handoff_sink") == run(
+                        "SELECT count(*) FROM pdim"), "the insert read every row"
+
+                    # A caught error after planning ends what that cycle
+                    # loaded: the cached plan that runs next, in the same
+                    # client message, loads afresh. The cursor is planned
+                    # (one load) and refused before it starts.
+                    (configs, loads), _ = catalog_ledger(
+                        "DO $$ DECLARE n bigint; c refcursor; BEGIN "
+                        "FOR i IN 1..2 LOOP "
+                        "IF i = 2 THEN BEGIN "
+                        "OPEN c SCROLL FOR SELECT item_sk FROM pdim FOR SHARE; "
+                        "EXCEPTION WHEN feature_not_supported THEN NULL; END; END IF; "
+                        "SELECT count(*) INTO n FROM pdim; "
+                        "END LOOP; END $$")
+                    assert loads == 3, ("plan and run, the refused cursor's plan, "
+                                        "then the cached plan's own load", loads)
+
+                    # A cursor takes the answer at its first FETCH, in a later
+                    # message, and reads the table as it was when DECLARE
+                    # planned it: where PostgreSQL takes the cursor's snapshot.
+                    run("BEGIN")
+                    (configs, declared), _ = catalog_ledger(
+                        "DECLARE handoff_c CURSOR FOR SELECT max(item_sk) FROM pdim")
+                    trino(f"INSERT INTO {dim} VALUES (6000, 'later')")
+                    (configs, fetched), out = catalog_ledger("FETCH handoff_c")
+                    run("COMMIT")
+                    assert (declared, fetched) == (1, 0), ("DECLARE plans, FETCH takes", declared, fetched)
+                    assert "5000" in out and "6000" not in out, ("the pointer DECLARE planned", out)
+                    (configs, loads), out = catalog_ledger(probe)
+                    assert loads == 1 and "6000" in out, ("the next statement sees the commit", out)
                     receipt["plan_handoff_loads"] = {"one_table": 1, "two_tables": 2,
-                                                     "cached_plan_again": 1}
+                                                     "cached_plan_again": 1, "bind_select": 1,
+                                                     "bind_dml": 2, "caught_error": 3,
+                                                     "cursor": [1, 0]}
 
                 # The metadata moved with that commit; the recording did not.
                 assert scan_rows(name, RECORDED, "SELECT k FROM wide") == ROWS

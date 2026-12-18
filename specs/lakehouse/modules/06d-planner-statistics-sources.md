@@ -67,7 +67,10 @@ Since 2026-12-18 the statement that runs a plan first, in the client
 message that planned it, starts from the load-table answers the plan's
 statistics heads received ([spec 23 §4](../23-reader-reuse.md#from-a-plans-planning-cycle-to-the-statement-that-runs-it--2026-12-18));
 its executor still reads the metadata and rechecks retained manifests as
-above. A prepared plan run again loads afresh.
+above. A prepared plan run again, a statement started in a later client
+message than its planning, and the plan made before an error a
+subtransaction caught load afresh; a cursor takes the answer at its
+first fetch.
 
 ## What a table's attribute receives
 

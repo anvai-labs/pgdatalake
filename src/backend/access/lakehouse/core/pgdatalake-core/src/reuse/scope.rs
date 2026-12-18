@@ -6,16 +6,20 @@
 //! ends (R2). A scan opened then finds the table's observation in that
 //! scope, or makes one and leaves it there. A scan opened at any other
 //! time, in ANALYZE or planning or between the fetches of a cursor, joins
-//! nothing: it gets a scope that ends with the call that opened it. So
-//! nothing is shared beyond one statement's own run.
+//! nothing: it gets a scope that ends with the call that opened it. So no
+//! observation is shared beyond one statement's own run.
 //!
-//! One thing is shared wider than a call and narrower than a statement: the
-//! catalog's configuration response inside one planning cycle. The host
-//! enters a planning scope around a cycle; the table walks the planner
-//! makes for its statistics then take the config the first of them fetched,
-//! and a cycle nested in another shares the outer one's scope. The scope
-//! holds configurations only: no table observation and no storage handle
+//! The planning cycle has a scope too. The host enters it around a cycle;
+//! the table walks the planner makes for its statistics take the catalog
+//! configuration the first of them fetched, and a cycle nested in another
+//! shares the outer one's scope. It holds configurations and the load-table
+//! answers those walks received; no table observation and no storage handle
 //! ever enters it, and it ends with the cycle, before any executor starts.
+//! Only the answers outlive it: pending until the next executor starts,
+//! which adopts them when the host finds it runs the plan that cycle made
+//! (one client message, the first executor since), and drops them
+//! otherwise. A statement that adopted them takes each once, at its first
+//! scan of that table, and reads the metadata itself (spec 23 §4).
 
 pub(crate) use super::identity::{bound_handle_key, fingerprint, handle_key};
 use std::cell::{Cell, RefCell};
@@ -54,8 +58,8 @@ thread_local! {
     /// The planning cycles the host is in: how many nest, and the scope of
     /// the outermost. A nested cycle shares that scope, as it shares the
     /// outer cycle's statistics. It is not a statement and never runs:
-    /// configurations, and nothing else, are kept in it for the table walks
-    /// the planner makes with no statement running.
+    /// configurations and load-table answers are kept in it for the table
+    /// walks the planner makes with no statement running.
     static PLAN: RefCell<Option<Scope>> = const { RefCell::new(None) };
     static PLAN_DEPTH: Cell<u32> = const { Cell::new(0) };
     /// The load-table answers of the planning cycle that ended last, for the

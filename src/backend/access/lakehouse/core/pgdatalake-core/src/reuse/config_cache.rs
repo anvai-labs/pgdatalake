@@ -3,9 +3,10 @@
 //! for one catalog endpoint, warehouse and bearer token, kept from one
 //! statement to the next.
 //!
-//! A statement's first scan always loads its table afresh, and reads the
-//! metadata and manifests itself; only the warehouse's configuration is
-//! kept. It is not kept when it carries storage keys: a catalog that vends
+//! A statement's first scan loads its table afresh, or takes the answer its
+//! own planning cycle received moments before (spec 23 §4), and reads the
+//! metadata and manifests itself; across statements only the warehouse's
+//! configuration is kept. It is not kept when it carries storage keys: a catalog that vends
 //! credentials ends their life on its own schedule, and the client cannot
 //! see it. A kept configuration is used for [`MAX_AGE`] at most. A table the
 //! catalog refuses or no longer knows under it drops it, and the walk asks

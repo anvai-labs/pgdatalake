@@ -1568,9 +1568,11 @@ lakehouse_stats_planner(Query *parse, const char *query_string,
 		/*
 		 * One planning cycle, one scope for the walks its statistics heads
 		 * make (spec 23 §4): they share each catalog's configuration
-		 * response among themselves. The scope holds configurations only and
-		 * ends with the cycle, before any executor starts; it is left when
-		 * the planner threw too.
+		 * response among themselves. The scope holds configurations and the
+		 * load-table answers of those walks, and ends with the cycle, before
+		 * any executor starts; it is left when the planner threw too. Only
+		 * the answers outlive it, pending for the executor that runs this
+		 * plan (lakehouse_plan_is_fresh).
 		 */
 		pg_datalake_core_plan_scope_enter();
 	}
@@ -1607,11 +1609,14 @@ lakehouse_stats_planner(Query *parse, const char *query_string,
 }
 
 /*
- * Whether the executor starting now runs the plan the last planning cycle
- * of `dynamic` made, for the first time, in the client message that made
- * it (spec 23 §4): the first executor to start after the cycle, in that
- * message, over the relations that plan reads. Asked once per executor
- * start: the answer is true once at most per plan.
+ * Whether the executor starting now may take the load-table answers the
+ * last planning cycle of `dynamic` received (spec 23 §4): it is the first
+ * executor to start since that cycle, in the client message that ran it,
+ * and its plan reads the same relations. This bounds the answers' age to
+ * one client message; it is not plan identity (a rule-expanded statement
+ * plans all its queries before it runs the first). A subtransaction abort
+ * or the end of the transaction forgets the cycle (reader_scope.c). Asked
+ * once per executor start: true at most once per cycle.
  */
 bool
 lakehouse_plan_is_fresh(PlannedStmt *stmt)

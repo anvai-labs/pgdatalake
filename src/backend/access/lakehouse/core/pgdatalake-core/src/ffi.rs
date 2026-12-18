@@ -4127,8 +4127,10 @@ pub extern "C" fn pg_datalake_core_read_scope_clear() {
 /// Enter the scope of the planning cycle the host begins (spec 23 §4):
 /// until `pg_datalake_core_plan_scope_leave` the table walks the planner
 /// makes, with no statement running, take the configuration response the
-/// first of them fetched. The scope holds configurations only, and it ends
-/// with the cycle, before any executor starts.
+/// first of them fetched. The scope holds configurations and the walks'
+/// load-table answers, and it ends with the cycle, before any executor
+/// starts; the answers stay pending for the executor that runs the plan
+/// (`pg_datalake_core_plan_loads_adopt`).
 ///
 /// # Safety
 /// No pointers; always safe.
@@ -4149,10 +4151,12 @@ pub extern "C" fn pg_datalake_core_plan_scope_leave() {
 
 /// Hand the load-table answers of the planning cycle that ended last to the
 /// statement whose scope the host just entered (spec 23 §4). The host calls
-/// it when that statement runs the plan the cycle made, for the first time,
-/// in the client message that planned it; the statement's first scan of
-/// each such table then reads the metadata at the pointer the planner was
-/// answered and makes no load-table request.
+/// it for the first executor to start since that cycle, in the client
+/// message that ran it, over the relations that plan reads; a subtransaction
+/// abort or the end of the transaction drops them first. The statement's
+/// first scan of each such table, whenever it opens, then reads the metadata
+/// at the pointer the planner was answered and makes no load-table request;
+/// a pointer whose metadata cannot be read is loaded afresh.
 ///
 /// # Safety
 /// No pointers; always safe.
