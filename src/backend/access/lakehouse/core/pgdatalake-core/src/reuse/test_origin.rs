@@ -344,6 +344,23 @@ impl Origin {
         self.routes.lock().unwrap().remove(route);
     }
 
+    /// One statistics-head walk of `analytics.<table>`, as a planner makes
+    /// it (module 06d), through a client of its own, with the catalog
+    /// requests it issued; `None` when the walk fails.
+    pub(crate) fn stats_named(
+        &self,
+        token: &str,
+        secret: &str,
+        table: &str,
+    ) -> Option<RequestCounters> {
+        crate::reuse::meter::begin_capture();
+        let walked = self
+            .client_in(DEFAULT_WAREHOUSE, DEFAULT_KEY, token, secret)
+            .stats_head(&["analytics"], table, None, [7; 32]);
+        let counters = crate::reuse::meter::end_capture();
+        walked.ok().map(|_| counters)
+    }
+
     /// One scan of `analytics.<table>`, through a client of its own, with
     /// the catalog requests it issued; `None` when the walk fails.
     pub(crate) fn scan_named(

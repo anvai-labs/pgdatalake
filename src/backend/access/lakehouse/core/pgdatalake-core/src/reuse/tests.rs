@@ -9,7 +9,7 @@ use crate::catalog::metadata::SnapshotSelector;
 use crate::reuse::meter::RequestCounters;
 use crate::reuse::scope::{self, ReuseScope};
 use crate::reuse::test_origin::{
-    counted, table_objects, Origin, DEFAULT_ROUTE, METADATA, METADATA_V2, WALK,
+    counted, object_path, table_objects, Origin, DEFAULT_ROUTE, METADATA, METADATA_V2, WALK,
 };
 use crate::storage::S3Options;
 
@@ -722,5 +722,229 @@ fn a_thread_that_never_ran_set_shares() {
         second,
         catalog(0, 0),
         "the initial mode must be the GUC's default"
+    );
+}
+
+/// The planner's load-table answer reaches the statement that runs the
+/// plan (spec 23 §4): the executor's first scan of the table reads the
+/// metadata at the pointer the planning walk was answered, and asks the
+/// catalog nothing; its second scan takes the observation.
+#[test]
+fn a_planning_load_serves_the_statement_that_adopts_it() {
+    let origin = Origin::start(table_objects(), METADATA);
+    scope::set_mode(ReuseScope::Statement);
+
+    scope::enter_plan();
+    let planned = origin.stats_named("", "secret-a", "events");
+    scope::leave_plan();
+    scope::enter(1);
+    scope::adopt_plan_loads();
+    let first = origin.scan("", "secret-a", None);
+    let second = origin.scan("", "secret-a", None);
+    scope::leave(1);
+
+    assert_eq!(planned, Some(catalog(1, 1)));
+    assert_eq!(
+        (first.0, first.2),
+        (42, catalog(0, 0)),
+        "no request: the plan's load"
+    );
+    assert_eq!(second.2, catalog(0, 0));
+}
+
+/// What a planning cycle loaded serves one statement at most: dropped, or
+/// adopted by the statement before, it serves no later one; nor one after
+/// another planning cycle, which hands over its own loads.
+#[test]
+fn a_planning_load_serves_one_statement_at_most() {
+    let origin = Origin::start(table_objects(), METADATA);
+    scope::set_mode(ReuseScope::Statement);
+    let walk = |origin: &Origin| {
+        scope::enter_plan();
+        origin
+            .stats_named("", "secret-a", "events")
+            .expect("planned");
+        scope::leave_plan();
+    };
+
+    walk(&origin);
+    scope::drop_plan_loads();
+    scope::enter(1);
+    scope::adopt_plan_loads();
+    let dropped = origin.scan("", "secret-a", None).2;
+    scope::leave(1);
+
+    walk(&origin);
+    scope::enter(2);
+    scope::adopt_plan_loads();
+    let adopted = origin.scan("", "secret-a", None).2;
+    scope::leave(2);
+    scope::enter(3);
+    scope::adopt_plan_loads();
+    let later = origin.scan("", "secret-a", None).2;
+    scope::leave(3);
+
+    walk(&origin);
+    scope::enter_plan();
+    scope::leave_plan();
+    scope::enter(4);
+    scope::adopt_plan_loads();
+    let replanned = origin.scan("", "secret-a", None).2;
+    scope::leave(4);
+
+    assert_eq!(dropped, catalog(1, 1), "dropped");
+    assert_eq!(adopted, catalog(0, 0), "adopted");
+    assert_eq!(later, catalog(1, 1), "the next statement loads itself");
+    assert_eq!(replanned, catalog(1, 1), "another cycle hands over its own");
+}
+
+/// A load belongs to one catalog, token, storage credentials and table:
+/// another token or another table never finds it.
+#[test]
+fn a_planning_load_serves_only_its_own_key() {
+    let routes = BTreeMap::from([
+        (DEFAULT_ROUTE.to_string(), METADATA.to_string()),
+        (OTHER_ROUTE.to_string(), METADATA.to_string()),
+    ]);
+    let origin = Origin::with_warehouses(table_objects(), routes, BTreeMap::new());
+    scope::set_mode(ReuseScope::Statement);
+
+    scope::enter_plan();
+    origin
+        .stats_named("token-a", "secret-a", "events")
+        .expect("planned");
+    scope::leave_plan();
+    scope::enter(1);
+    scope::adopt_plan_loads();
+    let other_token = origin
+        .scan_named("token-b", "secret-a", "events")
+        .expect("b")
+        .2;
+    let other_secret = origin
+        .scan_named("token-a", "secret-b", "events")
+        .expect("s")
+        .2;
+    let other_table = origin
+        .scan_named("token-a", "secret-a", "other")
+        .expect("o")
+        .2;
+    let own = origin
+        .scan_named("token-a", "secret-a", "events")
+        .expect("own")
+        .2;
+    scope::leave(1);
+
+    assert_eq!(other_token, catalog(1, 1));
+    assert_eq!(other_secret.load_table, 1);
+    assert_eq!(other_table.load_table, 1);
+    assert_eq!(own.load_table, 0, "the plan's load serves its own key");
+}
+
+/// With `lakehouse.reuse_scope = off` a planning cycle shares nothing, so
+/// it hands nothing over; nor does a statement that does not share take
+/// what a sharing cycle loaded.
+#[test]
+fn a_planning_load_is_not_handed_over_without_sharing() {
+    let origin = Origin::start(table_objects(), METADATA);
+
+    scope::set_mode(ReuseScope::Off);
+    scope::enter_plan();
+    origin
+        .stats_named("", "secret-a", "events")
+        .expect("planned");
+    scope::leave_plan();
+    scope::set_mode(ReuseScope::Statement);
+    scope::enter(1);
+    scope::adopt_plan_loads();
+    let unshared_plan = origin.scan("", "secret-a", None).2;
+    scope::leave(1);
+
+    scope::enter_plan();
+    origin
+        .stats_named("", "secret-a", "events")
+        .expect("planned");
+    scope::leave_plan();
+    scope::set_mode(ReuseScope::Off);
+    scope::enter(2);
+    scope::adopt_plan_loads();
+    let unshared_statement = origin.scan("", "secret-a", None).2;
+    scope::leave(2);
+    scope::set_mode(ReuseScope::Statement);
+
+    assert_eq!(unshared_plan, catalog(1, 1));
+    assert_eq!(unshared_statement, catalog(1, 1));
+}
+
+/// A planning cycle run by an executor (a function planned while a
+/// statement runs) hands nothing over: only a cycle with no statement
+/// running plans the statement that starts next.
+#[test]
+fn a_planning_cycle_inside_a_statement_hands_nothing_over() {
+    let origin = Origin::start(table_objects(), METADATA);
+    scope::set_mode(ReuseScope::Statement);
+
+    scope::enter(1);
+    scope::enter_plan();
+    origin
+        .stats_named("", "secret-a", "events")
+        .expect("planned");
+    scope::leave_plan();
+    scope::leave(1);
+    scope::enter(2);
+    scope::adopt_plan_loads();
+    let next = origin.scan("", "secret-a", None).2;
+    scope::leave(2);
+
+    assert_eq!(next, catalog(1, 1));
+}
+
+/// A new planning cycle ends what the last one left pending at once: a
+/// statement a planner runs while it evaluates a function, inside that new
+/// cycle, takes nothing an earlier plan loaded.
+#[test]
+fn a_new_planning_cycle_ends_what_the_last_one_left() {
+    let origin = Origin::start(table_objects(), METADATA);
+    scope::set_mode(ReuseScope::Statement);
+
+    scope::enter_plan();
+    origin
+        .stats_named("", "secret-a", "events")
+        .expect("planned");
+    scope::leave_plan();
+    scope::enter_plan();
+    scope::enter(1);
+    scope::adopt_plan_loads();
+    let inside = origin.scan("", "secret-a", None).2;
+    scope::leave(1);
+    scope::leave_plan();
+
+    assert_eq!(inside, catalog(1, 1));
+}
+
+/// A handed-over pointer whose metadata cannot be read is not the end:
+/// the scan asks the catalog afresh, as it did before the handover, and
+/// reads the table where the catalog points now.
+#[test]
+fn a_planning_load_that_fails_to_read_falls_back_to_a_fresh_load() {
+    let origin = Origin::start(table_objects(), METADATA);
+    scope::set_mode(ReuseScope::Statement);
+
+    scope::enter_plan();
+    origin
+        .stats_named("", "secret-a", "events")
+        .expect("planned");
+    scope::leave_plan();
+    // another engine commits and expires the planned metadata meanwhile
+    origin.point(DEFAULT_ROUTE, METADATA_V2);
+    origin.remove(&object_path(METADATA));
+    scope::enter(1);
+    scope::adopt_plan_loads();
+    let read = origin.scan("", "secret-a", None);
+    scope::leave(1);
+
+    assert_eq!(read.0, 43, "the table where the catalog points now");
+    assert_eq!(
+        read.2.load_table, 1,
+        "one fresh load after the plan's pointer failed"
     );
 }

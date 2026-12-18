@@ -1016,14 +1016,15 @@ impl CatalogClient {
         Ok(config)
     }
 
-    /// The table as this statement observed it, from a walk already loaded:
-    /// metadata.json read at the pointer, as `fetch_metadata` reads it.
+    /// The table as this statement observed it, from a load already made:
+    /// metadata.json read at the load's metadata pointer, as `fetch_metadata`
+    /// reads it.
     fn observe_loaded(
-        lt: &crate::catalog::types::LoadTableResult,
+        metadata_location: &str,
         s3: &S3Options,
         key: Option<[u8; 32]>,
     ) -> Result<Arc<scope::TableObservation>, crate::storage::StorageError> {
-        let (io, location, authority) = scope::storage_handle(&lt.metadata_location, s3)?;
+        let (io, location, authority) = scope::storage_handle(metadata_location, s3)?;
         // metadata.json, the pointer's target (spec 23 §6): with the setting
         // off a GET on every read, as `fetch_metadata` reads it; with
         // `lakehouse.reuse_metadata = validate` the provider is asked, for
@@ -1044,10 +1045,29 @@ impl CatalogClient {
         namespace: &[&str],
         table: &str,
     ) -> Result<Arc<scope::TableObservation>, crate::storage::StorageError> {
-        // An observation belongs to one catalog and token, one set of
-        // storage credentials, and one table.
+        let key = self.observation_key(namespace, table);
+        if let Some(observation) = key.as_ref().and_then(scope::observation) {
+            return Ok(observation);
+        }
+        // The statement's first scan of the table: the load-table answer
+        // its own planning cycle received, when the host handed it over
+        // (spec 23 §4); the metadata is read here all the same. A pointer
+        // that cannot be read any more is asked for afresh.
+        if let Some(planned) = key.as_ref().and_then(scope::take_plan_load) {
+            if let Ok(observation) = Self::observe_loaded(&planned.pointer, &planned.s3, key) {
+                return Ok(observation);
+            }
+        }
+        let (lt, s3) = self.load(namespace, table)?;
+        Self::observe_loaded(&lt.metadata_location, &s3, key)
+    }
+
+    /// The key an observation of `namespace.table` is kept under: one
+    /// catalog and token, one set of storage credentials, and one table.
+    /// None for a client that shares nothing (a token provider).
+    fn observation_key(&self, namespace: &[&str], table: &str) -> Option<[u8; 32]> {
         let s3 = &self.s3_client;
-        let key = self.statement_key.map(|catalog| {
+        self.statement_key.map(|catalog| {
             let mut hex = String::with_capacity(2 * catalog.len());
             for byte in catalog {
                 let _ = write!(hex, "{byte:02x}");
@@ -1061,12 +1081,7 @@ impl CatalogClient {
                 &namespace.join("\x1f"),
                 table,
             ])
-        });
-        if let Some(observation) = key.as_ref().and_then(scope::observation) {
-            return Ok(observation);
-        }
-        let (lt, s3) = self.load(namespace, table)?;
-        Self::observe_loaded(&lt, &s3, key)
+        })
     }
 
     /// The table's planner statistics for the snapshot `selector` names
@@ -1091,13 +1106,19 @@ impl CatalogClient {
         // Outside the executor this scope ends with the call.
         let _scope = scope::implicit();
         let (lt, s3) = self.load(namespace, table)?;
+        // The statement that runs this plan may start from this answer: the
+        // pointer and the storage options. It reads the metadata itself, so
+        // the answer's copy of the metadata is not kept.
+        if let Some(observed) = self.observation_key(namespace, table) {
+            scope::remember_plan_load(observed, lt.metadata_location.clone(), s3.clone());
+        }
         // A catalog that carries the metadata in its answer names the table
         // here; one that does not leaves the pointer to decide.
         let table_uuid = lt.metadata.as_ref().map(|m| m.table_uuid);
         if let Some(stats) = crate::stats_head::lookup(&key, &lt.metadata_location, table_uuid) {
             return Ok((stats, true));
         }
-        let observation = Self::observe_loaded(&lt, &s3, None)?;
+        let observation = Self::observe_loaded(&lt.metadata_location, &s3, None)?;
         let plan = observation.plan(selector, None)?;
         plan.validate_task_readers(false)?;
         let schema = observation.schema()?;

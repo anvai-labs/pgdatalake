@@ -53,6 +53,7 @@
 
 #include "access/htup_details.h"
 #include "access/table.h"
+#include "access/xact.h"
 #include "catalog/pg_class.h"
 #include "catalog/pg_inherits.h"
 #include "catalog/pg_statistic.h"
@@ -177,6 +178,26 @@ static List *lakehouse_stats_proofs = NIL;	/* exactness proofs of the cycle */
 static List *lakehouse_stats_memo = NIL;
 static List *lakehouse_stats_ours = NIL;	/* foreign tables confirmed ours */
 static int	lakehouse_stats_depth = 0;	/* nested planning cycles */
+
+/*
+ * The plan the last outermost planning cycle of `dynamic` made — the
+ * relations it reads, kept in TopMemoryContext, since a plan cache copies
+ * the plan it builds before its executor starts — and the start of the
+ * client message that made it: the executor that starts next, in that
+ * message, over those relations starts from the load-table answers the
+ * cycle's statistics heads received (spec 23 §4).
+ */
+static bool lakehouse_planned = false;
+static List *lakehouse_planned_relations = NIL;
+static TimestampTz lakehouse_planned_at = 0;
+
+static void
+lakehouse_planned_forget(void)
+{
+	lakehouse_planned = false;
+	list_free(lakehouse_planned_relations);
+	lakehouse_planned_relations = NIL;
+}
 static planner_hook_type prev_stats_planner_hook = NULL;
 static get_relation_stats_hook_type prev_stats_hook = NULL;
 static bool stats_provider_installed = false;
@@ -1534,6 +1555,11 @@ lakehouse_stats_planner(Query *parse, const char *query_string,
 {
 	PlannedStmt *result = NULL;
 	bool		active = lakehouse_stats_source == LAKEHOUSE_STATS_DYNAMIC;
+	bool		outermost = lakehouse_stats_depth == 0;
+
+	/* whatever plan was made before, this cycle's is the one made last */
+	if (outermost)
+		lakehouse_planned_forget();
 
 	if (active)
 	{
@@ -1542,9 +1568,11 @@ lakehouse_stats_planner(Query *parse, const char *query_string,
 		/*
 		 * One planning cycle, one scope for the walks its statistics heads
 		 * make (spec 23 §4): they share each catalog's configuration
-		 * response among themselves. The scope holds configurations only and
-		 * ends with the cycle, before any executor starts; it is left when
-		 * the planner threw too.
+		 * response among themselves. The scope holds configurations and the
+		 * load-table answers of those walks, and ends with the cycle, before
+		 * any executor starts; it is left when the planner threw too. Only
+		 * the answers outlive it, pending for the executor that runs this
+		 * plan (lakehouse_plan_is_fresh).
 		 */
 		pg_datalake_core_plan_scope_enter();
 	}
@@ -1568,7 +1596,37 @@ lakehouse_stats_planner(Query *parse, const char *query_string,
 	}
 	PG_END_TRY();
 
+	if (active && outermost && result != NULL)
+	{
+		MemoryContext oldcxt = MemoryContextSwitchTo(TopMemoryContext);
+
+		lakehouse_planned_relations = list_copy(result->relationOids);
+		MemoryContextSwitchTo(oldcxt);
+		lakehouse_planned_at = GetCurrentStatementStartTimestamp();
+		lakehouse_planned = true;
+	}
 	return result;
+}
+
+/*
+ * Whether the executor starting now may take the load-table answers the
+ * last planning cycle of `dynamic` received (spec 23 §4): it is the first
+ * executor to start since that cycle, in the client message that ran it,
+ * and its plan reads the same relations. This bounds the answers' age to
+ * one client message; it is not plan identity (a rule-expanded statement
+ * plans all its queries before it runs the first). A subtransaction abort
+ * or the end of the transaction forgets the cycle (reader_scope.c). Asked
+ * once per executor start: true at most once per cycle.
+ */
+bool
+lakehouse_plan_is_fresh(PlannedStmt *stmt)
+{
+	bool		fresh = lakehouse_planned && stmt != NULL &&
+		lakehouse_planned_at == GetCurrentStatementStartTimestamp() &&
+		equal(stmt->relationOids, lakehouse_planned_relations);
+
+	lakehouse_planned_forget();
+	return fresh;
 }
 
 /*

@@ -166,6 +166,7 @@ reader_scope_xact_callback(XactEvent event, void *arg)
 			 * observes afresh.)
 			 */
 			pg_datalake_core_read_scope_clear();
+			(void) lakehouse_plan_is_fresh(NULL);
 			n_tracked_scopes = 0;
 			lakehouse_origin_stats_flush();
 			break;
@@ -188,6 +189,15 @@ reader_scope_subxact_callback(SubXactEvent event, SubTransactionId mySubid,
 {
 	if (event != SUBXACT_EVENT_ABORT_SUB)
 		return;
+
+	/*
+	 * A plan made before the error may never run, and what runs next is not
+	 * it: a caught error in a DO block or a procedure can be followed by a
+	 * cached plan over the same tables, in the same client message, any time
+	 * later. The planning cycle's load-table answers end here (spec 23 §4).
+	 */
+	(void) lakehouse_plan_is_fresh(NULL);
+	pg_datalake_core_plan_loads_drop();
 	while (n_tracked_scopes > 0 &&
 		   tracked_scopes[n_tracked_scopes - 1].subxact >= mySubid)
 		leave_scope(tracked_scopes[n_tracked_scopes - 1].id);
@@ -260,6 +270,19 @@ reader_scope_exec_start(QueryDesc *queryDesc, int eflags)
 		statement = ++next_statement_id;
 		pg_datalake_core_read_scope_enter(statement);
 		track_scope(queryDesc, statement);
+	}
+
+	/*
+	 * The statement that runs the plan its own planning cycle just made, in
+	 * the same client message, starts from the load-table answers that cycle
+	 * received (spec 23 §4); any other executor start ends them.
+	 */
+	if (statement != 0 && lakehouse_plan_is_fresh(queryDesc->plannedstmt))
+		pg_datalake_core_plan_loads_adopt();
+	else
+	{
+		(void) lakehouse_plan_is_fresh(NULL);
+		pg_datalake_core_plan_loads_drop();
 	}
 	PG_TRY();
 	{

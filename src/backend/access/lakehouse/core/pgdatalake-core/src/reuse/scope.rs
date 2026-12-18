@@ -6,16 +6,20 @@
 //! ends (R2). A scan opened then finds the table's observation in that
 //! scope, or makes one and leaves it there. A scan opened at any other
 //! time, in ANALYZE or planning or between the fetches of a cursor, joins
-//! nothing: it gets a scope that ends with the call that opened it. So
-//! nothing is shared beyond one statement's own run.
+//! nothing: it gets a scope that ends with the call that opened it. So no
+//! observation is shared beyond one statement's own run.
 //!
-//! One thing is shared wider than a call and narrower than a statement: the
-//! catalog's configuration response inside one planning cycle. The host
-//! enters a planning scope around a cycle; the table walks the planner
-//! makes for its statistics then take the config the first of them fetched,
-//! and a cycle nested in another shares the outer one's scope. The scope
-//! holds configurations only: no table observation and no storage handle
+//! The planning cycle has a scope too. The host enters it around a cycle;
+//! the table walks the planner makes for its statistics take the catalog
+//! configuration the first of them fetched, and a cycle nested in another
+//! shares the outer one's scope. It holds configurations and the load-table
+//! answers those walks received; no table observation and no storage handle
 //! ever enters it, and it ends with the cycle, before any executor starts.
+//! Only the answers outlive it: pending until the next executor starts,
+//! which adopts them when the host finds it runs the plan that cycle made
+//! (one client message, the first executor since), and drops them
+//! otherwise. A statement that adopted them takes each once, at its first
+//! scan of that table, and reads the metadata itself (spec 23 §4).
 
 pub(crate) use super::identity::{bound_handle_key, fingerprint, handle_key};
 use std::cell::{Cell, RefCell};
@@ -54,10 +58,23 @@ thread_local! {
     /// The planning cycles the host is in: how many nest, and the scope of
     /// the outermost. A nested cycle shares that scope, as it shares the
     /// outer cycle's statistics. It is not a statement and never runs:
-    /// configurations, and nothing else, are kept in it for the table walks
-    /// the planner makes with no statement running.
+    /// configurations and load-table answers are kept in it for the table
+    /// walks the planner makes with no statement running.
     static PLAN: RefCell<Option<Scope>> = const { RefCell::new(None) };
     static PLAN_DEPTH: Cell<u32> = const { Cell::new(0) };
+    /// The load-table answers of the planning cycle that ended last, for the
+    /// statement that runs its plan (spec 23 §4): the host hands them to
+    /// that statement or drops them when the next executor starts.
+    static PENDING: RefCell<BTreeMap<[u8; 32], Arc<PlannedLoad>>> =
+        const { RefCell::new(BTreeMap::new()) };
+}
+
+/// What a planning walk keeps of one table's load-table answer, with the
+/// storage options its catalog configuration merged: the metadata pointer.
+/// The statement that takes it reads the metadata at that pointer itself.
+pub(crate) struct PlannedLoad {
+    pub(crate) pointer: String,
+    pub(crate) s3: S3Options,
 }
 
 /// The most a statement keeps of each kind. Past it a scan still runs; it
@@ -75,6 +92,9 @@ struct Scope {
     configs: BTreeMap<[u8; 32], Arc<CatalogBootstrap>>,
     observations: BTreeMap<[u8; 32], Arc<TableObservation>>,
     handles: BTreeMap<[u8; 32], StorageIo>,
+    /// In a planning cycle, what its walks loaded; in a statement, what the
+    /// cycle that planned it loaded and no scan has taken yet.
+    loads: BTreeMap<[u8; 32], Arc<PlannedLoad>>,
 }
 
 /// What the first scan through a catalog learned from it.
@@ -174,6 +194,7 @@ impl Scope {
             configs: BTreeMap::new(),
             observations: BTreeMap::new(),
             handles: BTreeMap::new(),
+            loads: BTreeMap::new(),
         }
     }
 }
@@ -277,6 +298,7 @@ pub(crate) fn clear() {
     STACK.with(|stack| stack.borrow_mut().clear());
     PLAN.with(|slot| *slot.borrow_mut() = None);
     PLAN_DEPTH.with(|depth| depth.set(0));
+    drop_plan_loads();
 }
 
 /// Join the scope of the statement being run. A scan opened with no
@@ -312,11 +334,15 @@ pub(crate) fn enter_plan() {
     if PLAN_DEPTH.with(|depth| depth.replace(depth.get() + 1)) > 0 {
         return;
     }
+    // what an earlier cycle loaded serves no plan of this one
+    drop_plan_loads();
     PLAN.with(|slot| *slot.borrow_mut() = Some(Scope::start(0)));
 }
 
 /// Leave the innermost planning cycle. The outermost ends with its scope,
-/// before any executor starts, so nothing of it reaches a statement.
+/// before any executor starts: of it only the load-table answers its walks
+/// received remain, pending, for the host to hand to the statement that
+/// runs the plan or to drop ([`adopt_plan_loads`]).
 pub(crate) fn leave_plan() {
     let outermost = PLAN_DEPTH.with(|depth| {
         let open = depth.get();
@@ -324,10 +350,53 @@ pub(crate) fn leave_plan() {
         open == 1
     });
     if outermost {
-        PLAN.with(|slot| {
-            slot.borrow_mut().take();
-        });
+        let ended = PLAN.with(|slot| slot.borrow_mut().take());
+        let loads = ended.map_or_else(BTreeMap::new, |scope| scope.loads);
+        PENDING.with(|pending| *pending.borrow_mut() = loads);
     }
+}
+
+/// Keep a planning walk's load-table answer, its metadata pointer, under
+/// the table's observation key (spec 23 §4): only in a sharing planning
+/// cycle the host runs with no statement running, the one that plans the
+/// statement that starts next.
+pub(crate) fn remember_plan_load(key: [u8; 32], pointer: String, s3: S3Options) {
+    if in_a_statement() || !plan_open() {
+        return;
+    }
+    let load = Arc::new(PlannedLoad { pointer, s3 });
+    with_plan(|scope| {
+        if scope.loads.len() < CAPACITY {
+            scope.loads.insert(key, load);
+        }
+    });
+}
+
+/// Hand the loads of the planning cycle that ended last to the statement
+/// being run: the host found that this statement runs the plan that cycle
+/// made, for the first time, in the command that planned it. A statement
+/// that does not share takes nothing. They are pending no longer either way.
+pub(crate) fn adopt_plan_loads() {
+    let loads = PENDING.with(|pending| std::mem::take(&mut *pending.borrow_mut()));
+    if loads.is_empty() || !in_a_statement() {
+        return;
+    }
+    with_scope(|scope| scope.loads = loads);
+}
+
+/// Drop the loads of the planning cycle that ended last: the statement
+/// that starts does not run its plan, or not for the first time.
+pub(crate) fn drop_plan_loads() {
+    PENDING.with(|pending| pending.borrow_mut().clear());
+}
+
+/// Take the load-table answer the statement's planning cycle received for
+/// the table under `key`, once: the statement's first scan of it.
+pub(crate) fn take_plan_load(key: &[u8; 32]) -> Option<Arc<PlannedLoad>> {
+    if !in_a_statement() {
+        return None;
+    }
+    with_scope(|scope| scope.loads.remove(key)).flatten()
 }
 
 /// The sharing scope of the planning cycles the host is in, if it shares.

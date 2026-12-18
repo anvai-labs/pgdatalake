@@ -677,6 +677,119 @@ def main():
                     ledger(one_table, (1, 0), "and its capacity restored")
                     receipt["memo_requests"].update(rollback=[1, 23], rollback_hit=[1, 0])
 
+                    # The statement that runs the plan its own planning cycle
+                    # just made starts from the load-table answers planning
+                    # received (spec 23 §4): each table is loaded once, by
+                    # the planner, and the executor reads the metadata at
+                    # that pointer. A cached plan run again plans nothing:
+                    # its executor loads afresh and sees a commit made since.
+                    def catalog_ledger(statement):
+                        before = len(catalog_requests)
+                        out = run(statement)
+                        got = catalog_requests[before:]
+                        return (sum("/config" in path for _, path in got),
+                                sum("/tables/" in path for _, path in got)), out
+
+                    probe = "SELECT item_sk FROM pdim ORDER BY item_sk DESC LIMIT 1"
+                    (configs, loads), out = catalog_ledger(probe)
+                    assert loads == 1 and configs <= 1, ("one table, one load", configs, loads)
+                    assert "1000" in out, out
+                    join = "SELECT count(*) FROM pwide p JOIN pdim ON pdim.item_sk = p.n"
+                    (configs, loads), _ = catalog_ledger(join)
+                    assert loads == 2 and configs <= 1, ("two tables, two loads", configs, loads)
+                    run("SET plan_cache_mode = force_generic_plan")
+                    run(f"PREPARE handoff AS {probe}")
+                    (configs, loads), out = catalog_ledger("EXECUTE handoff")
+                    assert loads == 1 and "1000" in out, ("planned and run", loads, out)
+                    trino(f"INSERT INTO {dim} VALUES (5000, 'new')")
+                    (configs, loads), out = catalog_ledger("EXECUTE handoff")
+                    assert loads == 1, ("a cached plan's executor loads itself", loads)
+                    assert "5000" in out, ("it sees the commit made since planning", out)
+                    run("DEALLOCATE handoff")
+                    run("RESET plan_cache_mode")
+
+                    # Through the extended protocol a query is planned at
+                    # Bind. A SELECT's executor starts there too, and takes
+                    # planning's load; a DML statement's starts at Execute,
+                    # a later client message, and loads afresh, as its
+                    # PostgreSQL snapshot is taken there too.
+                    (configs, loads), out = catalog_ledger(
+                        "SELECT max(item_sk) FROM pdim \\bind\n")
+                    assert loads == 1 and "5000" in out, ("Bind plans and starts", loads, out)
+                    run("CREATE TEMP TABLE handoff_sink (v bigint)")
+                    (configs, loads), _ = catalog_ledger(
+                        "INSERT INTO handoff_sink SELECT item_sk FROM pdim \\bind\n")
+                    assert loads == 2, ("an executor started in a later message loads itself", loads)
+                    assert run("SELECT count(*) FROM handoff_sink") == run(
+                        "SELECT count(*) FROM pdim"), "the insert read every row"
+
+                    # A caught error after planning ends what that cycle
+                    # loaded: the cached plan that runs next, in the same
+                    # client message, loads afresh. The cursor is planned
+                    # (one load) and refused before it starts.
+                    (configs, loads), _ = catalog_ledger(
+                        "DO $$ DECLARE n bigint; c refcursor; BEGIN "
+                        "FOR i IN 1..2 LOOP "
+                        "IF i = 2 THEN BEGIN "
+                        "OPEN c SCROLL FOR SELECT item_sk FROM pdim FOR SHARE; "
+                        "EXCEPTION WHEN feature_not_supported THEN NULL; END; END IF; "
+                        "SELECT count(*) INTO n FROM pdim; "
+                        "END LOOP; END $$")
+                    assert loads == 3, ("plan and run, the refused cursor's plan, "
+                                        "then the cached plan's own load", loads)
+
+                    # A scan takes the answer when it opens. A foreign scan
+                    # of rows opens at DECLARE, in the message that planned
+                    # it: one load there, none at a FETCH in a later message,
+                    # and the table as DECLARE planned it.
+                    run("BEGIN")
+                    (configs, declared), _ = catalog_ledger(
+                        "DECLARE handoff_c CURSOR FOR SELECT max(item_sk) FROM pdim")
+                    trino(f"INSERT INTO {dim} VALUES (6000, 'later')")
+                    (configs, fetched), out = catalog_ledger("FETCH handoff_c")
+                    run("COMMIT")
+                    assert (declared, fetched) == (1, 0), ("a rows cursor takes at DECLARE",
+                                                          declared, fetched)
+                    assert "5000" in out and "6000" not in out, ("the pointer DECLARE planned", out)
+
+                    # A whole-table count opens at its first FETCH. The direct
+                    # shape plans no statistics walk, so nothing is handed to
+                    # it: the FETCH, in a later message, loads afresh and
+                    # counts the row committed since DECLARE.
+                    rows = int(run("SELECT count(*) FROM pdim")[0])
+                    counted = "SELECT count(*) FROM pdim"
+                    run("BEGIN")
+                    (configs, declared), _ = catalog_ledger(f"DECLARE handoff_c CURSOR FOR {counted}")
+                    trino(f"INSERT INTO {dim} VALUES (7000, 'later')")
+                    (configs, fetched), out = catalog_ledger("FETCH handoff_c")
+                    run("COMMIT")
+                    assert (declared, fetched) == (0, 1), ("the direct count is handed nothing",
+                                                          declared, fetched)
+                    assert out == [str(rows + 1)], ("it counts the row committed since DECLARE", rows, out)
+
+                    # The same count through a subquery is walked: its range
+                    # table keeps the pulled-up subquery's entry. It is handed
+                    # the answer and takes it at its FETCH, in a later
+                    # message: it counts the table as DECLARE planned it. Run
+                    # as one statement, it makes planning's one load.
+                    through = "SELECT count(*) FROM (SELECT * FROM pdim) s"
+                    run("BEGIN")
+                    (configs, declared), _ = catalog_ledger(f"DECLARE handoff_c CURSOR FOR {through}")
+                    trino(f"INSERT INTO {dim} VALUES (8000, 'later')")
+                    (configs, fetched), out = catalog_ledger("FETCH handoff_c")
+                    run("COMMIT")
+                    assert (declared, fetched) == (1, 0), ("a count through a subquery takes at FETCH",
+                                                          declared, fetched)
+                    assert out == [str(rows + 1)], ("the pointer DECLARE planned", rows, out)
+                    (configs, loads), out = catalog_ledger(through)
+                    assert loads == 1 and out == [str(rows + 2)], ("one statement, one load, the commit seen",
+                                                                   loads, out)
+                    receipt["plan_handoff_loads"] = {"one_table": 1, "two_tables": 2,
+                                                     "cached_plan_again": 1, "bind_select": 1,
+                                                     "bind_dml": 2, "caught_error": 3,
+                                                     "cursor_rows": [1, 0], "count_cursor": [0, 1],
+                                                     "count_cursor_subquery": [1, 0]}
+
                 # The metadata moved with that commit; the recording did not.
                 assert scan_rows(name, RECORDED, "SELECT k FROM wide") == ROWS
                 within(scan_rows(name, DYNAMIC, "SELECT k FROM wide"), ROWS + ROWS_PER_FILE, 0.001,
