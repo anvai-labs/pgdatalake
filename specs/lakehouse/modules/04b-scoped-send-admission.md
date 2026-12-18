@@ -376,9 +376,11 @@ whose members hash to the claim's input digest
 (`get_managed_read_additions`). The carried snapshot has no attempt, so the
 chain breaks there and `select_compatible_pin` reads at the newest certified
 pin below it. From then on every bound publish lands in the overlay only,
-up to the managed read's visible-segment limit, as [15 §4.3.2](../15-staged-writes-and-caching.md#432-legacy-segments-beside-bound-relations-the-two-remaining-gaps-201)
-says of an uncertified carrier. Rows whose segments left with the tail are
-committed in the table and absent from reads. The read anchor is
+as [15 §4.3.2](../15-staged-writes-and-caching.md#432-legacy-segments-beside-bound-relations-the-two-remaining-gaps-201) says
+of an uncertified carrier, until the overlay passes a limit: the managed
+read's 16,384 visible segments, or the 65,536 rows and 8 MiB an executor may
+load. Past either, a read fails with `54000`. Rows whose segments left with
+the tail are in the remote table and absent from reads. The read anchor is
 immutable, so the chain is not healed. Today recovery is the operator's
 decision [06i](06i-lake-compute-topology.md#writer-sequence) names, and no
 procedure performs it.
@@ -391,19 +393,21 @@ recovery stands.
    table metadata `prepare` has already loaded, the dispatcher walks
    `main`'s ancestry from the head. The walk stops at the first snapshot
    this ledger has verified in this lineage, or at the enrollment anchor,
-   whichever it meets first. Only a carrier the bound transport stamped is
+   whichever it meets first; when it meets neither, it ends where the
+   retained ancestry ends. Only a carrier the bound transport stamped is
    judged, because that is what a lost tail orphans. One whose
    `pgdatalake.input-sha256` equals the claim's input digest already holds
    exactly these members: the dispatcher finalizes against it with no POST,
    records the evidence the tail took, and the pin becomes certified. Any
-   other on the way refuses the send with a named error. A carrier another
-   writer left is passed over, as the send builds on it today ([15 §4.3.2](../15-staged-writes-and-caching.md#432-legacy-segments-beside-bound-relations-the-two-remaining-gaps-201)).
-   With one writer of bound carriers per table, 04a's prerequisite, the
-   head is this ledger's own last publication or the anchor, so the walk
-   stops at once and the refusal cannot fire. A fixture must show that an
-   ordinary send is never refused, that another writer's carrier is passed
-   over, and that a bound carrier this ledger cannot attribute is refused.
-   This stage adds SQL and ships as the first `0.1` to `0.2` upgrade
+   other on the way refuses the send with a named error. A carrier the
+   bound transport did not stamp is passed over, as the send builds on it
+   today ([15 §4.3.2](../15-staged-writes-and-caching.md#432-legacy-segments-beside-bound-relations-the-two-remaining-gaps-201)).
+   With one writer of bound carriers per table, 04a's prerequisite, every
+   bound carrier on the way is this ledger's own, so the refusal cannot
+   fire. A fixture must show that an ordinary send is never refused, that a
+   carrier the transport did not stamp is passed over, and that a bound
+   carrier this ledger cannot attribute is refused. This stage adds SQL and
+   ships as the first `0.1` to `0.2` upgrade
    script.
 2. **Stamps.** A new bound carrier also carries
    `pgdatalake.send-ledger-id`, `pgdatalake.send-segment-ids` and
@@ -431,8 +435,9 @@ recovery stands.
    it carries staged rows that no carrier holds into the new generation;
    without that, those rows can no longer be published. Landing it
    supersedes [03](03-managed-visibility.md)'s "Online re-anchoring remains
-   a separate prerequisite" and [15 §4.3.2](../15-staged-writes-and-caching.md#432-legacy-segments-beside-bound-relations-the-two-remaining-gaps-201)'s "there is no re-anchoring above a
-   poisoned edge".
+   a separate prerequisite" and the [15 §4.3.2](../15-staged-writes-and-caching.md#432-legacy-segments-beside-bound-relations-the-two-remaining-gaps-201)
+   bullet "Recovery is not offered today, and this design does not invent
+   it".
 
 What stays open in every stage: a carrier whose snapshot has left the
 retained metadata; a database that shares one ledger by copy before a
