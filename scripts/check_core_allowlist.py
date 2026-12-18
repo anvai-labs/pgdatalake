@@ -137,18 +137,19 @@ def parse_rules(text):
     """Return the directories an entry may not lie in, and the entries, from RULES §3.
 
     §3 holds one table in a plain form, which this check refuses to read in any
-    other: the header line HEADER and the delimiter line DELIMITER, each alone
-    at the start of its line and after a blank line, then rows of the form
+    other: the header line HEADER after a blank line, the delimiter line
+    DELIMITER on the next line, each alone at the start of its line, then rows of the form
     `| area | `path`, `path` | what the change does |` up to a blank line. A
     cell holds no pipe, backslash, angle bracket or tab, and the area no
     backtick. Any other line with a pipe in §3, outside code and comments, is
-    refused, and so is RULES.md holding a raw HTML block or a setext heading.
+    refused, and so is RULES.md holding raw HTML, a setext heading or a carriage
+    return.
     """
     blocks = markdown_blocks.lines(text)
     refused = markdown_blocks.unsupported(blocks)
     if refused is not None:
-        raise CannotRun(f"{RULES}:{refused.number}: a raw HTML block or a setext heading; "
-                        "write Markdown with ATX headings")
+        raise CannotRun(f"{RULES}:{refused.number} holds {markdown_blocks.REFUSAL}; "
+                        "write Markdown with ATX headings and LF line endings")
     start = next((i for i, line in enumerate(blocks)
                   if line.kind == "heading" and line.text.startswith(SECTION)), None)
     if start is None:
@@ -179,11 +180,14 @@ def parse_rules(text):
     for line in section:
         number, text = line.number, line.text
         if line.kind != "text":
+            if state == "header":
+                raise CannotRun(f"{RULES}:{number}: the header must be followed by its "
+                                f"delimiter row, {DELIMITER}")
             if state == "in":
                 state = "after"  # code, a comment or another block ends the table
             previous = line
             continue
-        if state == "in" and not text.strip():
+        if state == "in" and markdown_blocks.blank(text):
             state = "after"
         elif state == "in" and text == HEADER:
             raise CannotRun(f"{RULES}:{number}: a second header; §3 holds one table")
@@ -214,7 +218,7 @@ def parse_rules(text):
                 if text != HEADER:
                     raise CannotRun(f"{RULES}:{number}: the table must begin with the header "
                                     f"{HEADER}")
-                if previous is not None and previous.text.strip():
+                if previous is not None and not markdown_blocks.blank(previous.text):
                     raise CannotRun(f"{RULES}:{number}: the table must follow a blank line")
                 state = "header"
         elif state == "header":

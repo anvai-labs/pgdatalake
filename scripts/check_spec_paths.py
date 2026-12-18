@@ -14,6 +14,12 @@ tree, or that is not a path, is an exception. EXCEPTIONS lists each with its
 reason, and an exception that no longer occurs fails the check, so the list
 cannot go stale.
 
+Markdown is read through markdown_blocks: a spec holding raw HTML other than a
+whole-line comment, a setext heading or a carriage return cannot be checked
+(exit 2). Lists and block quotes are not modelled, so a fence inside one that
+GitHub closes at a deeper indentation hides the rest of the file here; RULES
+§7 asks for such fences to close within three spaces.
+
 Exit status: 0 every citation resolves, 1 one does not or an exception is
 unused, 2 the check could not run.
 """
@@ -108,8 +114,8 @@ def prose(text):
     blocks = markdown_blocks.lines(text)
     refused = markdown_blocks.unsupported(blocks)
     if refused is not None:
-        raise CannotRun(f"line {refused.number} is a raw HTML block or a setext heading; "
-                        "write Markdown with ATX headings")
+        raise CannotRun(f"line {refused.number} holds {markdown_blocks.REFUSAL}; "
+                        "write Markdown with ATX headings and LF line endings")
     for line in blocks:
         if line.kind == "heading":
             note = False
@@ -125,7 +131,7 @@ def prose(text):
             note = False
             yield line.number, line.text, True
             continue
-        if not line.text.strip():
+        if markdown_blocks.blank(line.text):
             note = False
         rest, kept = line.text, ""
         while rest:

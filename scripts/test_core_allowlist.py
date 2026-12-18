@@ -279,7 +279,7 @@ class CoreAllowlistTest(unittest.TestCase):
                 result = self.check(text=text)
                 self.assertEqual(result.returncode, 2, result.stderr)
                 if row.startswith("<div>"):
-                    self.assertIn("a raw HTML block or a setext heading", result.stderr)
+                    self.assertIn("holds raw HTML, a setext heading or a carriage return", result.stderr)
                 else:
                     self.assertIn("specs/lakehouse/RULES.md:%d: a table row must have the form"
                                   % line_of(text, row), result.stderr)
@@ -306,6 +306,16 @@ class CoreAllowlistTest(unittest.TestCase):
         self.assertEqual(result.returncode, 2)
         self.assertIn("specs/lakehouse/RULES.md:%d: the table must begin with the header"
                       % line_of(text, COMMANDS), result.stderr)
+
+    def test_a_no_break_space_line_is_not_blank(self):
+        head = "| Area | Files | What the change does |"
+        for text, message in (
+                (rules(ROWS + "\n\u00a0"), "a table row must have the form"),
+                (rules().replace("\n" + head, "\u00a0\n" + head), "must follow a blank line")):
+            with self.subTest(message=message):
+                result = self.check(text=text)
+                self.assertEqual(result.returncode, 2, result.stderr)
+                self.assertIn(message, result.stderr)
 
     def test_the_table_must_follow_a_blank_line(self):
         # A table straight after a list or quote line is not a table on GitHub.
@@ -355,12 +365,30 @@ class CoreAllowlistTest(unittest.TestCase):
         self.assertIn("specs/lakehouse/RULES.md:%d: 'if a new node is needed' is not a path or a "
                       "directory" % line_of(text, row), result.stderr)
 
-    def test_raw_html_and_setext_headings_are_refused_anywhere_in_rules(self):
-        for extra in ("<div>\n\n## Superseded\n\n</div>", "Old title\n========="):
+    def test_raw_html_setext_and_carriage_returns_are_refused_anywhere_in_rules(self):
+        for extra in ("<div>\n\n## Superseded\n\n</div>", "Old title\n=========",
+                      "<!-- a --> text", "a\r"):
             with self.subTest(extra=extra):
                 result = self.check(text=rules(ROWS, extra + "\n"))
                 self.assertEqual(result.returncode, 2, result.stderr)
-                self.assertIn("a raw HTML block or a setext heading", result.stderr)
+                self.assertIn("holds raw HTML, a setext heading or a carriage return", result.stderr)
+
+    def test_a_carriage_return_is_refused_in_a_row_or_as_a_line_ending(self):
+        for text in (rules(ROWS + "\n| x\r | `src/backend/catalog/index.c` | w |"),
+                     rules().replace("\n", "\r\n"),
+                     rules().replace("| Area |", "text\r```\n\n| Area |", 1)):
+            with self.subTest(text=text[:40]):
+                result = self.check(text=text)
+                self.assertEqual(result.returncode, 2, result.stderr)
+                self.assertIn("holds raw HTML, a setext heading or a carriage return", result.stderr)
+
+    def test_a_block_between_the_header_and_its_delimiter_is_refused(self):
+        head = "| Area | Files | What the change does |"
+        for block in ("<!-- note -->", "### Note", "```\nx\n```"):
+            with self.subTest(block=block):
+                result = self.check(text=rules().replace(head + "\n", head + "\n" + block + "\n", 1))
+                self.assertEqual(result.returncode, 2, result.stderr)
+                self.assertIn("the header must be followed by its delimiter row", result.stderr)
 
     def test_wildcard_entry_is_rejected(self):
         row = "| nodes | `src/backend/nodes/*` | output support |"

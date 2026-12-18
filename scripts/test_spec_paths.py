@@ -304,20 +304,30 @@ class SpecPathsTest(unittest.TestCase):
         self.assertEqual(result.returncode, 1, result.stdout)
         self.assertIn(self.cited("src/gone/after-a-span.c"), result.stderr)
 
+    def test_a_no_break_space_line_does_not_end_a_note(self):
+        # CommonMark counts only spaces and tabs as blank, so the note's paragraph goes on.
+        result = self.other("*(Superseded 2026-12-17: old\n\u00a0\nsrc/gone/in-the-note.c)*")
+        self.assertEqual(result.returncode, 0, result.stderr)
+
     def test_a_comment_block_ends_a_note(self):
         result = self.other("*(Superseded 2026-12-17: never closed\n<!-- a comment -->\n"
                             "After `src/gone/after-a-comment-note.c`.")
         self.assertEqual(result.returncode, 1, result.stdout)
         self.assertIn(self.cited("src/gone/after-a-comment-note.c", 7), result.stderr)
 
-    def test_raw_html_and_setext_headings_are_refused(self):
-        for body, number in (("<div>\n\n## Superseded\n\n</div>", 5), ("Live\n====", 6)):
+    def test_raw_html_setext_and_carriage_returns_are_refused(self):
+        for body, number in (("<div>\n\n## Superseded\n\n</div>", 5), ("Live\n====", 6),
+                             ("text\n<source>\n## Superseded\nsrc/gone/x.c", 6),
+                             ("---\n<custom-tag>\n## Superseded\nsrc/gone/x.c", 6),
+                             ('<a title=">">\n## Superseded\nsrc/gone/x.c', 5),
+                             ("<!-- note --> See src/gone/x.c here.", 5),
+                             ("```\r\ncode\r\n```\r\nSee [the plan](gone.md) here.", 5)):
             with self.subTest(body=body):
                 self.setUp()
                 result = self.other(body)
                 self.assertEqual(result.returncode, 2, result.stderr)
-                self.assertIn(f"{OTHER}: line {number} is a raw HTML block or a setext heading",
-                              result.stderr)
+                self.assertIn(f"{OTHER}: line {number} holds raw HTML, a setext heading or "
+                              "a carriage return", result.stderr)
 
     def test_a_comment_ends_at_its_closer(self):
         self.fails_on(f"After the comment `{HERE}` is read.", "src/gone/after-a-comment.c")

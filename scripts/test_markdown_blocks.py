@@ -77,7 +77,7 @@ class HeadingTest(unittest.TestCase):
 class CommentTest(unittest.TestCase):
     def test_a_comment_block_ends_on_the_line_with_its_closer(self):
         self.assertEqual(kinds("<!-- one line -->\nb"), ["comment", "text"])
-        self.assertEqual(kinds("<!--\n| a | b |\n -->x\nc"), ["comment"] * 3 + ["text"])
+        self.assertEqual(kinds("<!--\n| a | b |\n -->\nc"), ["comment"] * 3 + ["text"])
         self.assertEqual(kinds("   <!-- a\nb -->\nc"), ["comment", "comment", "text"])
 
     def test_a_comment_whose_opener_holds_its_closer_is_one_line(self):
@@ -106,13 +106,61 @@ class RefusedTest(unittest.TestCase):
             with self.subTest(text=text):
                 self.assertEqual(kinds(text), ["html"])
 
-    def test_a_lone_tag_cannot_interrupt_a_paragraph(self):
-        self.assertEqual(kinds("a\n<span>"), ["text", "text"])
-        self.assertEqual(kinds("a\n<div>"), ["text", "html"])  # a type 6 tag can
-        self.assertEqual(kinds("a\n<DIV>"), ["text", "html"])  # in any case
+    def test_every_type_1_and_type_6_tag_interrupts_a_paragraph(self):
+        # Each tag bare, with nothing after its name, so only its own rule can match.
+        tags = ("script pre style textarea address article aside base basefont blockquote "
+                "body caption center col colgroup dd details dialog dir div dl dt fieldset "
+                "figcaption figure footer form frame frameset h1 h2 h3 h4 h5 h6 head header "
+                "hr html iframe legend li link main menu menuitem nav noframes ol optgroup "
+                "option p param search section source summary table tbody td tfoot th thead "
+                "title tr track ul").split()
+        for tag in tags:
+            for line in (f"<{tag}", f"<{tag.upper()}", f"</{tag}"):
+                if line.startswith("</") and tag in ("script", "pre", "style", "textarea"):
+                    continue  # type 1 starts with an opening tag only
+                with self.subTest(line=line):
+                    self.assertEqual(kinds("a\n" + line), ["text", "html"])
+
+    def test_a_lone_tag_is_refused_even_inside_a_paragraph(self):
+        # CommonMark reads it as paragraph text there; refusing it is stricter.
+        for text in ("a\n<span>", "a\n</span>", "a\n<custom-tag x=1/>"):
+            with self.subTest(text=text):
+                self.assertEqual(kinds(text)[-1], "html")
+
+    def test_a_lone_tag_after_a_break_a_definition_or_code(self):
+        for before in ("---", "[r]: http://example.invalid", "    code"):
+            with self.subTest(before=before):
+                self.assertEqual(kinds(before + "\n<custom-tag>")[-1], "html")
+
+    def test_a_quoted_attribute_may_hold_angle_brackets(self):
+        for text in ('<a title=">">', "<a title='<'>", '<a href="x" title=">"/>'):
+            with self.subTest(text=text):
+                self.assertEqual(kinds(text), ["html"])
+
+    def test_a_comment_with_text_after_its_closer_is_refused(self):
+        self.assertEqual(kinds("<!-- note --> See src/x.c"), ["html"])
+        self.assertEqual(kinds("<!--\nnote\n--> after"), ["comment", "comment", "html"])
+        self.assertEqual(kinds("<!-- a --> \t\nb"), ["comment", "text"])
+        self.assertEqual(kinds("<!-- a --> b -->"), ["html"])  # the first closer ends it
+
+    def test_a_carriage_return_is_refused(self):
+        self.assertEqual(kinds("a\r\nb"), ["cr", "text"])
+        self.assertEqual(kinds("```\r\ncode\n```"), ["cr", "text", "fence"])
+        self.assertEqual(kinds("| x\r | y |"), ["cr"])
+        self.assertEqual(markdown_blocks.unsupported(markdown_blocks.lines("a\n\rb")).number, 2)
+
+    def test_only_spaces_and_tabs_make_a_line_blank(self):
+        # A line of U+00A0 is paragraph text, so the next underline is setext.
+        self.assertEqual(kinds("\u00a0\n---"), ["text", "setext"])
+        self.assertEqual(kinds(" \t\n---"), ["text", "text"])
+
+    def test_heading_text_keeps_a_no_break_space(self):
+        self.assertEqual(markdown_blocks.heading("# A\u00a0"), (1, "A\u00a0"))
+        self.assertEqual(markdown_blocks.heading("# A \t"), (1, "A"))
 
     def test_not_html_blocks(self):
-        for text in ("<https://example.invalid>", "    <div>", "<b> bold </b> text", "a < b"):
+        for text in ("<https://example.invalid>", "    <div>", "<b> bold </b> text", "a < b",
+                     "<a title=\">\"> text", "<a b>c>", "<textareax>x"):
             with self.subTest(text=text):
                 self.assertEqual(kinds(text), ["text"])
 
