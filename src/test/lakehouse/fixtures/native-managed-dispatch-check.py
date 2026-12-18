@@ -10,6 +10,7 @@ from http.client import HTTPConnection
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 import re
+import select
 import subprocess
 from threading import Event, Thread
 import time
@@ -315,7 +316,7 @@ def lost_tail(db, role, lookup, op, first, late, binding, generation, snapshot, 
     # name, and nothing is authorized or sent.
     rewind(db, second, [first], drop_claim=True)
     third = admission.identifier()
-    sql(db, admission.managed_claim(third, first, late))
+    third_digest = sql(db, admission.managed_claim(third, first, late))
     admission.acquire(db, third)
 
     def mode(operation):
@@ -333,14 +334,66 @@ def lost_tail(db, role, lookup, op, first, late, binding, generation, snapshot, 
         return sql(db, f"SELECT coalesce(refused_snapshot_id::text, '-') FROM {HDR} WHERE operation_id = '{third}'")
 
     assert (mode(third), held()) == ("send", "-")
-    # Any role may call the recorder; it acts only for the send grant's role.
-    assert sql(db, f"SET ROLE {lookup}; SELECT lakehouse.record_publication_refusal("
-                   f"'{third}', 1, {snapshot})") == "f"
+
+    def open_session(user, statement):
+        session = subprocess.Popen(PSQL + ["-d", db, "-U", user], stdin=subprocess.PIPE,
+                                   stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                                   env=dict(os.environ, PGCONNECT_TIMEOUT="5"))
+        session.stdin.write("BEGIN;\n" + statement)
+        session.stdin.flush()
+        return session
+
+    def printed(session):
+        ready, _, _ = select.select([session.stdout], [], [], 30)
+        assert ready, "an open session printed nothing in time"
+        return session.stdout.readline()
+
+    def close(session):
+        # The session's streams end only once it has exited: read them after.
+        session.stdin.write("\\q\n")
+        session.stdin.flush()
+        assert session.wait(timeout=10) == 0
+        assert session.stderr.read() == ""
+
+    row = f"SELECT operation_id FROM {HDR} WHERE operation_id = '{third}'"
+    # The recorder refuses a caller the send grant does not name without
+    # locking the claim, so such a caller cannot block the dispatcher.
+    # Control first: a session that does hold the row makes NOWAIT fail.
+    for user, statement, output, locked in [
+        ("postgres", f"{row} FOR UPDATE;\n", third, True),
+        (lookup, f"SELECT lakehouse.record_publication_refusal('{third}', 1, {snapshot});\n", "f", False),
+    ]:
+        session = open_session(user, statement)
+        try:
+            assert printed(session).strip() == output, (user, statement)
+            probe = subprocess.run(PSQL + ["-d", db], text=True, capture_output=True, timeout=35,
+                                   input=f"{row} FOR UPDATE NOWAIT")
+            if locked:
+                assert probe.returncode and "55P03" in probe.stderr, probe.stderr
+            else:
+                assert probe.returncode == 0 and probe.stdout.strip() == third, probe.stderr
+        finally:
+            close(session)
+    assert held() == "-"
+    # Any role may call the recorder, but it acts only for the role the send
+    # grant names, judged by the session user: a session that logs in as the
+    # lookup role holds no grant and records nothing. (A SET ROLE from the
+    # superuser's session would not do: its session user is the superuser.)
+    outsider = subprocess.run(PSQL + ["-d", db, "-U", lookup], text=True, capture_output=True,
+                              timeout=35, env=dict(os.environ, PGCONNECT_TIMEOUT="5"),
+                              input=f"SELECT lakehouse.record_publication_refusal('{third}', 1, {snapshot});")
+    assert outsider.returncode == 0 and outsider.stdout.strip() == "f", outsider.stderr
     assert held() == "-"
     refuse(third)
     # 0.3: the refusal holds the operation. Discovery reports it as 'hold',
     # and a dispatch is refused as held before any catalog request.
     assert (mode(third), held()) == ("hold", str(snapshot))
+    # Nor can a body prepared before the hold be authorized on its own.
+    call, _ = admission.authorization(third, third_digest, 9_000)
+    standalone = subprocess.run(PSQL + ["-d", db], text=True, capture_output=True, timeout=35, input=call)
+    assert standalone.returncode and "ERROR:  55000:" in standalone.stderr, standalone.stderr
+    assert f"managed publication is held: snapshot {snapshot} on main refused it" in standalone.stderr, standalone.stderr
+    assert sql(db, f"SELECT count(*) FROM {ATTEMPTS} WHERE operation_id = '{third}'") == "0"
     before_held = len(reads)
     sql(db, dispatch(third, 1), error="55000")
     assert len(reads) == before_held, reads[before_held:]
@@ -373,6 +426,7 @@ def lost_tail(db, role, lookup, op, first, late, binding, generation, snapshot, 
     print(json.dumps({"case": "lost_tail", "catalog_posts": shipped, "catalog_gets_send": len(sends),
                       "catalog_gets_lookup": len(lookups), "carried_receipts": 2, "prepare_only_carried": 2,
                       "refusal_names_snapshot": True, "refusal_held": True,
+                      "standalone_authorization_refused": True, "outsider_locks_nothing": True,
                       "carrier_stamped": True, "sample_count": 1}, sort_keys=True), flush=True)
 
 

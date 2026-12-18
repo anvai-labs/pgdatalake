@@ -556,6 +556,33 @@ def run(db, namespace, data, worker, reply_loss, capture_adapter, admitted_trans
                 assert sql(db, f"SELECT published_snapshot_id FROM {SEG} "
                                f"WHERE seg_id={first}") == str(proposed_snapshot)
                 assert set(trino(snaps).splitlines()) == initial_snapshots | {str(proposed_snapshot)}
+                # The reference ledger honours a recorded hold (04b, stage 2).
+                # The tail took the late member's claim with it, so claim the
+                # member again. With a hold recorded on that claim, the worker
+                # refuses to drive it and makes no catalog request. The hold
+                # is set directly: this fixture has no native dispatcher to
+                # record it.
+                assert claim_member(next_operation, late), "late row was not claimable"
+                mode = (f"SELECT mode FROM lakehouse.discover_managed_publication_claims(NULL, 16) c "
+                        f"WHERE c.operation_id = '{next_operation}'")
+                assert sql(db, mode) == "send"
+                hint = json.loads(sql(db, "SELECT row_to_json(c) FROM "
+                                          "lakehouse.discover_managed_publication_claims(NULL, 16) c "
+                                          f"WHERE c.operation_id = '{next_operation}'"))
+                sql(db, f"UPDATE {HDR} SET refused_snapshot_id = {proposed_snapshot} "
+                        f"WHERE operation_id = '{next_operation}'")
+                assert sql(db, mode) == "hold"
+                before = (len(posts), len(requests))
+                held = subprocess.run([worker], text=True, capture_output=True, timeout=30,
+                                      input=json.dumps(worker_input | {
+                                          "operation_id": next_operation, "dispatch_hint": hint}))
+                assert held.returncode, held
+                # The ledger's own refusal, before any catalog request: the
+                # authorization procedure refuses a held claim too, but only
+                # after a prepare, which is the wrong place for it.
+                assert "the ledger does not drive a held publication" in held.stderr, held.stderr
+                assert "authorization" not in held.stderr, held.stderr
+                assert (len(posts), len(requests)) == before, (before, len(posts), len(requests))
             capture_source = "seeded" if capture_adapter is None else "ordinary_sql"
             transport = "admitted" if admitted_transport else "legacy_fixture"
             driver = "native" if native_lookup else "rust-fixture"
@@ -567,6 +594,7 @@ def run(db, namespace, data, worker, reply_loss, capture_adapter, admitted_trans
                   f"wal_intent_commit_flushed=true completed_members=[{first}] late_members_pending=[{late}] "
                   f"send_grant_revoked={str(revoke_after_acceptance).lower()} "
                   f"lost_tail_carried_by_rust_worker={str(carried).lower()} "
+                  f"held_claim_not_driven={str(carried).lower()} "
                   f"restart_ms={restart_ms:.1f} verify_and_finalize_ms={recovery_ms:.1f} samples=1")
         finally:
             release.set()

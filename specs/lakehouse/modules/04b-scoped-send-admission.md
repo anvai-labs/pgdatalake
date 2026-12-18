@@ -533,28 +533,35 @@ carries it.
   summary, in metadata every reader of the table loads, and the request
   under half its 64 KiB cap. An unstamped job keeps the 1,024 bound, so a
   `0.3` build still sends what a `0.2` database claimed before its update.
-  The upgrade refuses, naming the operation, while an open bound claim
-  holds more than 256 members: let the publisher finish it first.
+  The upgrade refuses, naming the operation, while an unsent bound claim
+  holds more than 256 members: let the publisher finish it first. A claim
+  that already holds an attempt is lookup-only, is never prepared again and
+  does not block.
 - **A refusal holds its operation.** At `0.2` a refusal rolled back with
   the dispatch, and discovery kept reporting the claim as `send`, so a
   scheduler retried it, and a retry after the carrier left the retained
-  metadata would have published its rows again. From `0.3` the dispatcher
-  records the carrier in `publication_claims.refused_snapshot_id`, in its
-  own transaction before it raises the refusal, through
+  metadata would have published its rows again. From `0.3` the native
+  dispatcher, `lakehouse.dispatch_managed_publication_send`, records the
+  carrier in `publication_claims.refused_snapshot_id`, in its own
+  transaction before it raises the refusal, through
   `lakehouse.record_publication_refusal`; like every durable record of the
   ledger, it is flushed locally first, whatever the dispatcher's role sets
-  for `synchronous_commit`. It acts only for the role a
-  native send grant names for the claim's binding, at the owning
-  generation, before any attempt, and returns false for anyone else. Any
-  role may call it, so no deployment needs a new grant for a refusal to
-  hold. Discovery
-  reports a held operation as `hold`, and the send scope refuses it
-  ("managed publication is held: snapshot N on main refused it") before
-  any catalog request. Only the operator releases it, with
+  for `synchronous_commit`. The recorder acts only for the role a native
+  send grant names for the claim's binding, judged by the session user, at
+  the owning generation, before any attempt; it returns false for anyone
+  else, and it takes no lock on the claim until it has read that the
+  caller holds such a grant. Any role may call it, so no deployment needs
+  a new grant for a refusal to hold. Discovery reports a held operation as
+  `hold`. The send scope refuses a dispatch of one ("managed publication is
+  held: snapshot N on main refused it") before any catalog request, and
+  `lakehouse.authorize_publication_send` refuses one too, so a body
+  prepared before the hold cannot create an attempt on its own. Only the
+  operator releases it, with
   `lakehouse.release_publication_refusal(op)`, which returns the snapshot
   that held it; the next dispatch judges `main` again. The prepare-only
-  diagnostic records nothing.
-
+  diagnostic records nothing. So does the Rust worker library: it reports
+  a refusal and leaves recording to the ledger built on it. The reference
+  ledger honours a recorded hold and does not drive the claim.
 Acceptance. The
 [chain fixture](../../../src/test/lakehouse/fixtures/publication-chain-check.py)
 pins, without a catalog, 601 verified publications whose newest has the
@@ -571,8 +578,10 @@ receipts `carried`, the claim stays unverified, and the lookup role
 verifies it, with no catalog write. A claim of other members is then
 refused by name. At `0.3` that refusal holds the operation: discovery
 reports `hold`, a second dispatch is refused as held with no catalog
-request, the dispatcher's role cannot release it, and once the operator
-releases it the next dispatch is refused again by the walk. The carrier
+request, a body cannot be authorized on it while it is held, the
+recorder leaves no lock for a session that logs in as the lookup role,
+the dispatcher's role cannot release it, and once the operator releases it
+the next dispatch is refused again by the walk. The carrier
 the first dispatch sent holds the three stamps, with the digest SQL
 derives from the sealed member inputs. The
 [restart fixture](../../../src/test/lakehouse/fixtures/bound-publication-restart.py)
@@ -591,8 +600,10 @@ pins the chain's bound from stage 1: a job naming 513 verified snapshots
 is refused before any I/O, and the same job with 512 prepares. The
 [chain fixture](../../../src/test/lakehouse/fixtures/publication-chain-check.py)
 pins that the update to `0.3` is refused, naming the operation, while an
-open bound claim holds more than 256 members. The version test pins the
-256-member claim refusal and the new functions' privileges.
+unsent bound claim holds more than 256 members, and that a claim of that
+size which already holds an attempt passes through it as lookup-only. The
+version test pins the 256-member claim refusal and the new functions'
+privileges.
 
 What stays open in every stage: a carrier whose snapshot has left the
 retained metadata; a database that shares one ledger by copy before a

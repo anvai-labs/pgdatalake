@@ -279,6 +279,22 @@ impl PublicationLedger for Fixture {
              FROM ({source}) j;"
         ))?)?;
         if self.admitted_transport {
+            // 04b, "A lost tail on a bound table", stage 2: the native
+            // dispatcher records a carrier refusal as a hold on the claim.
+            // This ledger honours it and does not drive the claim; the
+            // library reports a refusal and records nothing itself. Read
+            // through to_jsonb, so a database below extension 0.3, which has
+            // no such column, loads as before.
+            let held = self.sql(&format!(
+                "SELECT coalesce(to_jsonb(c) ->> 'refused_snapshot_id', '') \
+                 FROM lakehouse.publication_claims c WHERE c.operation_id = '{operation}'"
+            ))?;
+            if !held.is_empty() {
+                return Err(format!(
+                    "the ledger does not drive a held publication: snapshot {held} on main refused its send"
+                )
+                .into());
+            }
             let scope = claim
                 .binding
                 .as_ref()

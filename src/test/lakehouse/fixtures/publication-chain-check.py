@@ -12,11 +12,14 @@ name an endpoint that is never opened.
 """
 
 import argparse
+import importlib
 import os
 import subprocess
 import uuid
 
 from publication_fixture import HDR, MEM, PSQL, SEG, sql
+
+admission = importlib.import_module("publication-admission-check")
 
 ENDPOINT = "http://127.0.0.1:9/catalog"
 TOP = 9_000_000_000_000_000_000  # snapshot ids are 19 digits in practice
@@ -146,6 +149,23 @@ def run(db):
     wide = str(uuid.uuid4())
     sql(db, f"SELECT lakehouse.claim_managed_publication('{wide}', "
             "ARRAY(SELECT 8000 + i FROM generate_series(1, 257) i)::bigint[])")
+    # A 257-member claim that already holds an attempt is lookup-only: it is
+    # never prepared again, needs no stamps, and does not block the update.
+    pend_authority, pend_table = str(uuid.uuid4()), str(uuid.uuid4())
+    pend_incarnation, pend_binding = str(uuid.uuid4()), str(uuid.uuid4())
+    enroll(db, "events4", pend_incarnation, pend_binding, pend_authority, pend_table, anchor)
+    sql(db, f"INSERT INTO {SEG} (seg_id, relid, payload, row_count, authority_id, table_uuid, "
+            "capture_binding_id) OVERRIDING SYSTEM VALUE "
+            f"SELECT 8300 + i, 'events4'::regclass, '[[1]]', 1, '{pend_authority}', '{pend_table}', "
+            f"'{pend_binding}' FROM generate_series(1, 257) i")
+    pending = str(uuid.uuid4())
+    sql(db, f"SELECT lakehouse.claim_managed_publication('{pending}', "
+            "ARRAY(SELECT 8300 + i FROM generate_series(1, 257) i)::bigint[])")
+    admission.acquire(db, pending)
+    sql(db, f"INSERT INTO lakehouse.publication_attempts (operation_id, owner_generation, "
+            f"expected_parent, proposed_snapshot_id, proposal_digest, proposal_body, capture_binding_id) "
+            f"VALUES ('{pending}', 1, {anchor}, 8300, decode(repeat('ab', 32), 'hex'), "
+            f"decode('7b7d', 'hex'), '{pend_binding}')")
     refused = subprocess.run(PSQL + ["-d", db], input="ALTER EXTENSION lakehouse UPDATE TO '0.3'",
                              capture_output=True, text=True, timeout=35)
     assert refused.returncode and "ERROR:  55000:" in refused.stderr, refused.stderr
@@ -155,12 +175,18 @@ def run(db):
             f"DELETE FROM {HDR} WHERE operation_id = '{wide}'")
     sql(db, "ALTER EXTENSION lakehouse UPDATE TO '0.3'")
     assert sql(db, "SELECT extversion FROM pg_extension WHERE extname = 'lakehouse'") == "0.3"
+    # The lookup-only claim came through the update untouched, and discovery
+    # offers it as a lookup, never as a send.
+    assert sql(db, "SELECT count(*) FROM lakehouse.publication_attempts "
+                   f"WHERE operation_id = '{pending}'") == "1"
+    assert sql(db, "SELECT mode FROM lakehouse.discover_managed_publication_claims(NULL, 1024) "
+                   f"WHERE operation_id = '{pending}'") == "lookup"
     # The chain is unchanged by the update.
     assert sql(db, chain) == expected, (sql(db, chain), expected)
 
     print(f"chain: verified=601 kept={KEPT} newest={newest} smallest_id_first=yes chain_bytes={rendered} "
           "backfilled=301 unordered_last=yes other_lineage_excluded=yes index_order=yes "
-          "wide_claim_blocks_0.3=yes catalog_requests=0")
+          "wide_claim_blocks_0.3=yes attempted_wide_claim_passes=yes catalog_requests=0")
 
 
 if __name__ == "__main__":
