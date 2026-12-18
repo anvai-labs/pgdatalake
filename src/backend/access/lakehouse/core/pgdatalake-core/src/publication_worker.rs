@@ -61,12 +61,69 @@ pub struct PublicationBindingIdentity {
     pub binding_generation: i64,
 }
 
+/// What the ledger knows about `main` for one operation's remote table:
+/// the enrollment anchor of the claim's lineage and the most recent
+/// snapshots that lineage verified there. A dispatcher walks `main`'s
+/// ancestry from the head and stops at the first of them it meets
+/// (04b, "A lost tail on a bound table").
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Deserialize)]
+pub struct PublicationChain {
+    pub anchor: Option<i64>,
+    pub verified: Vec<i64>,
+}
+
 pub struct PublicationClaim {
     pub identity: PublicationIdentity,
     pub binding: Option<PublicationBindingIdentity>,
     pub generation: i64,
     pub state: ClaimState,
+    /// `None` for a job from an installation below 0.2, which carries no
+    /// chain: the walk is skipped and the send proceeds as before.
+    pub chain: Option<PublicationChain>,
 }
+
+/// A carrier on `main` that already holds exactly one operation's members,
+/// with the evidence the tail took (04b, "A lost tail on a bound table").
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CarriedPublication {
+    pub snapshot: i64,
+    pub parent: Option<i64>,
+    /// The operation the carrier names, which a lost claim may have taken.
+    pub carrier_operation: Option<Uuid>,
+}
+
+/// What a catalog found for an unsent claim.
+pub enum SendPreparation {
+    /// A new proposal, ready for the standalone authorization.
+    Ready(PreparedPublication),
+    /// A carrier on `main` already holds exactly these members. Nothing is
+    /// sent; the ledger adopts it.
+    Carried(CarriedPublication),
+    /// A carrier on `main`, above everything this ledger verified and its
+    /// anchor, holds rows this ledger cannot attribute. The operator decides
+    /// (06i's hold); the claim stays unsent.
+    Refused { snapshot: i64 },
+}
+
+/// A carrier this ledger cannot attribute is on `main` above everything it
+/// verified, so the send is refused.
+#[derive(Debug, PartialEq, Eq)]
+pub struct CarrierAhead {
+    pub snapshot: i64,
+}
+
+impl fmt::Display for CarrierAhead {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "snapshot {} on main holds rows this ledger cannot attribute; \
+             the publication stays unsent until the operator recovers the table",
+            self.snapshot
+        )
+    }
+}
+
+impl Error for CarrierAhead {}
 
 /// The mode reported by the ledger's bounded, read-only discovery query.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize)]
@@ -107,6 +164,12 @@ pub trait PublicationLedger {
         claim: &PublicationClaim,
         intent: AuthorizedPublication<'_>,
     ) -> LedgerResult<usize>;
+
+    /// Record that a carrier on `main` already holds exactly this
+    /// operation's members: the attempt the tail took, the members published
+    /// at the carrier and the claim verified there. Nothing is sent. Returns
+    /// the member count.
+    fn adopt(&self, claim: &PublicationClaim, carried: &CarriedPublication) -> LedgerResult<usize>;
 }
 
 /// The operator supplies this adapter with the claim's approved route and
@@ -116,7 +179,7 @@ pub trait PublicationCatalog {
         &self,
         claim: &PublicationClaim,
         members: &[CapturedMember],
-    ) -> Result<PreparedPublication, StorageError>;
+    ) -> Result<SendPreparation, StorageError>;
 
     fn lookup(
         &self,
@@ -298,6 +361,22 @@ fn hint_matches_claim(hint: PublicationDispatchHint, claim: &PublicationClaim) -
             .is_some_and(|binding| binding.binding_id == hint.binding_id)
 }
 
+/// What preparing an unsent claim produced: a proposal to authorize, or a
+/// carrier on `main` that already holds the members.
+pub enum UnsentPreparation {
+    Proposal(Box<PreparedManagedSend>),
+    Carried(CarriedPublication),
+}
+
+impl fmt::Debug for UnsentPreparation {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Proposal(_) => write!(f, "UnsentPreparation::Proposal(..)"),
+            Self::Carried(carried) => write!(f, "UnsentPreparation::Carried({carried:?})"),
+        }
+    }
+}
+
 /// An owned process-local proposal. A shared view exposes the exact bytes for
 /// WAL authorization. The proposal exposes no submit operation at this boundary.
 pub struct PreparedManagedSend {
@@ -367,13 +446,16 @@ impl PreparedManagedSend {
 /// call may read the catalog and create immutable objects. Cancellation before
 /// or after transport preparation discards any local proposal. No commit POST
 /// occurs and a cancellation never promotes prepared objects into a snapshot.
+/// A carrier on `main` that already holds the members yields
+/// `UnsentPreparation::Carried` and writes nothing; a carrier this ledger
+/// cannot attribute fails with `CarrierAhead` at stage `carrier_ahead`.
 pub fn prepare_publication_send(
     catalog: &ScopedPublisher,
     admitted: PublicationDispatchHint,
     claim: &PublicationClaim,
     members: &[CapturedMember],
     cancelled: &AtomicBool,
-) -> Result<PreparedManagedSend, WorkerFailure> {
+) -> Result<UnsentPreparation, WorkerFailure> {
     if admitted.mode != PublicationDispatchMode::Send || !hint_matches_claim(admitted, claim) {
         return stage(
             Err::<_, &str>("publication prepare observation does not match the acquired owner"),
@@ -495,7 +577,18 @@ fn drive_unsent(
     claim: &PublicationClaim,
 ) -> Result<WorkerOutcome, WorkerFailure> {
     let members = stage(ledger.members(claim), "load_members")?;
-    let prepared = prepare_unsent(catalog, claim, &members, || false)?;
+    let prepared = match prepare_unsent(catalog, claim, &members, || false)? {
+        // 04b, "A lost tail on a bound table": the catalog already holds
+        // these rows. Record the evidence and send nothing.
+        UnsentPreparation::Carried(carried) => {
+            let adopted = stage(ledger.adopt(claim, &carried), "adopt_carried")?;
+            return Ok(WorkerOutcome::Verified {
+                snapshot_id: carried.snapshot,
+                members: adopted,
+            });
+        }
+        UnsentPreparation::Proposal(prepared) => *prepared,
+    };
     let intent = prepared.intent();
     stage(ledger.authorize(claim, intent), "authorization_unconfirmed")?;
     let body = intent.request_body.to_vec();
@@ -519,7 +612,7 @@ fn prepare_unsent(
     claim: &PublicationClaim,
     members: &[CapturedMember],
     cancelled: impl Fn() -> bool,
-) -> Result<PreparedManagedSend, WorkerFailure> {
+) -> Result<UnsentPreparation, WorkerFailure> {
     if claim.generation <= 0
         || claim.identity.operation_id.is_nil()
         || !matches!(claim.state, ClaimState::Unsent)
@@ -541,7 +634,16 @@ fn prepare_unsent(
             "load_members",
         );
     }
-    let request = stage(catalog.prepare(claim, members), "prepare_unsent")?;
+    let request = match stage(catalog.prepare(claim, members), "prepare_unsent")? {
+        SendPreparation::Carried(carried) => return Ok(UnsentPreparation::Carried(carried)),
+        SendPreparation::Refused { snapshot } => {
+            return stage(
+                Err::<_, CarrierAhead>(CarrierAhead { snapshot }),
+                "carrier_ahead",
+            );
+        }
+        SendPreparation::Ready(request) => request,
+    };
     if cancelled() {
         return stage(
             Err::<_, &str>("publication preparation cancelled"),
@@ -560,12 +662,15 @@ fn prepare_unsent(
             "prepare_unsent",
         );
     }
-    Ok(prepared)
+    Ok(UnsentPreparation::Proposal(Box::new(prepared)))
 }
 
 #[cfg(test)]
 mod tests {
-    use std::{cell::RefCell, collections::VecDeque};
+    use std::{
+        cell::{Cell, RefCell},
+        collections::VecDeque,
+    };
 
     use super::*;
 
@@ -626,6 +731,14 @@ mod tests {
         ) -> LedgerResult<usize> {
             panic!("dispatch must not finalize without verification")
         }
+
+        fn adopt(
+            &self,
+            _claim: &PublicationClaim,
+            _carried: &CarriedPublication,
+        ) -> LedgerResult<usize> {
+            panic!("dispatch must not adopt")
+        }
     }
 
     struct NoCatalog;
@@ -635,7 +748,7 @@ mod tests {
             &self,
             _claim: &PublicationClaim,
             _members: &[CapturedMember],
-        ) -> Result<PreparedPublication, StorageError> {
+        ) -> Result<SendPreparation, StorageError> {
             panic!("dispatch must not prepare")
         }
 
@@ -672,7 +785,162 @@ mod tests {
             }),
             generation: hint.owner_generation,
             state,
+            chain: None,
         }
+    }
+
+    /// One captured member, segment 11, whose triples hash to `ONE_MEMBER`.
+    fn one_member() -> CapturedMember {
+        CapturedMember {
+            segment_id: 11,
+            row_count: 1,
+            payload: b"[[20]]".to_vec(),
+        }
+    }
+
+    const ONE_MEMBER: [u8; 32] = [
+        0xc2, 0x80, 0x8a, 0xc4, 0xad, 0x23, 0x61, 0x15, 0xd6, 0x2c, 0x85, 0xff, 0xd4, 0x83, 0x32,
+        0x63, 0xd2, 0x02, 0x0e, 0x97, 0xcf, 0xec, 0x41, 0x77, 0x5b, 0xe6, 0x1b, 0x3e, 0xa6, 0x85,
+        0x67, 0xcc,
+    ];
+
+    /// A ledger that hands out an unsent claim at generation 3, then at 4
+    /// after acquisition, loads its members and records an adoption.
+    struct AdoptingLedger {
+        loads: Cell<u8>,
+        calls: RefCell<Vec<&'static str>>,
+    }
+
+    impl AdoptingLedger {
+        fn new() -> Self {
+            Self {
+                loads: Cell::new(0),
+                calls: RefCell::new(Vec::new()),
+            }
+        }
+    }
+
+    impl PublicationLedger for AdoptingLedger {
+        fn load(&self, _operation: Uuid) -> LedgerResult<PublicationClaim> {
+            let mut claim = unsent_with_members();
+            if self.loads.get() > 0 {
+                claim.generation += 1;
+            }
+            self.loads.set(self.loads.get() + 1);
+            Ok(claim)
+        }
+
+        fn acquire(&self, claim: &PublicationClaim) -> LedgerResult<i64> {
+            Ok(claim.generation + 1)
+        }
+
+        fn members(&self, _claim: &PublicationClaim) -> LedgerResult<Vec<CapturedMember>> {
+            self.calls.borrow_mut().push("members");
+            Ok(vec![one_member()])
+        }
+
+        fn authorize(
+            &self,
+            _claim: &PublicationClaim,
+            _intent: AuthorizedPublication<'_>,
+        ) -> LedgerResult<()> {
+            self.calls.borrow_mut().push("authorize");
+            Ok(())
+        }
+
+        fn finalize(
+            &self,
+            _claim: &PublicationClaim,
+            _intent: AuthorizedPublication<'_>,
+        ) -> LedgerResult<usize> {
+            unreachable!("an adoption is verified by the ledger itself")
+        }
+
+        fn adopt(
+            &self,
+            _claim: &PublicationClaim,
+            carried: &CarriedPublication,
+        ) -> LedgerResult<usize> {
+            self.calls.borrow_mut().push("adopt");
+            assert_eq!(carried.snapshot, 5001);
+            Ok(1)
+        }
+    }
+
+    /// A catalog that finds one carrier on `main` and writes nothing.
+    struct FoundCarrier(SendPreparation);
+
+    impl PublicationCatalog for FoundCarrier {
+        fn prepare(
+            &self,
+            _claim: &PublicationClaim,
+            _members: &[CapturedMember],
+        ) -> Result<SendPreparation, StorageError> {
+            match &self.0 {
+                SendPreparation::Carried(carried) => Ok(SendPreparation::Carried(*carried)),
+                SendPreparation::Refused { snapshot } => Ok(SendPreparation::Refused {
+                    snapshot: *snapshot,
+                }),
+                SendPreparation::Ready(_) => unreachable!("no proposal is prepared here"),
+            }
+        }
+
+        fn lookup(
+            &self,
+            _claim: &PublicationClaim,
+            _intent: AuthorizedPublication<'_>,
+        ) -> Result<PublicationLookup, RestError> {
+            unreachable!("an adopted publication needs no lookup")
+        }
+    }
+
+    fn unsent_with_members() -> PublicationClaim {
+        let mut claim = hinted_claim(
+            discovered(PublicationDispatchMode::Send),
+            ClaimState::Unsent,
+        );
+        claim.identity.input_digest = ONE_MEMBER;
+        claim
+    }
+
+    /// 04b, "A lost tail on a bound table": a carrier that already holds the
+    /// members is adopted. No authorization, no proposal and no POST.
+    #[test]
+    fn a_carrier_holding_the_members_is_adopted_without_a_send() {
+        let ledger = AdoptingLedger::new();
+        let carried = SendPreparation::Carried(CarriedPublication {
+            snapshot: 5001,
+            parent: Some(5000),
+            carrier_operation: Some(Uuid::from_u128(7)),
+        });
+        let outcome =
+            drive_publication(&ledger, &FoundCarrier(carried), Uuid::from_u128(1)).unwrap();
+        let WorkerOutcome::Verified {
+            snapshot_id,
+            members,
+        } = outcome
+        else {
+            panic!("an adoption verifies at the carrier: {outcome:?}");
+        };
+        assert_eq!((snapshot_id, members), (5001, 1));
+        assert_eq!(*ledger.calls.borrow(), ["members", "adopt"]);
+    }
+
+    /// A carrier this ledger cannot attribute refuses the send by name, and
+    /// nothing is authorized, adopted or sent.
+    #[test]
+    fn a_carrier_this_ledger_cannot_attribute_refuses_the_send() {
+        let ledger = AdoptingLedger::new();
+        let refused = SendPreparation::Refused { snapshot: 100 };
+        let failure = drive_publication(&ledger, &FoundCarrier(refused), Uuid::from_u128(1))
+            .expect_err("the send must be refused");
+        assert_eq!(failure.stage, "carrier_ahead");
+        let ahead = failure
+            .source
+            .downcast_ref::<CarrierAhead>()
+            .expect("the refusal names the carrier");
+        assert_eq!(ahead.snapshot, 100);
+        assert_eq!(*ledger.calls.borrow(), ["members"]);
     }
 
     #[test]

@@ -49,13 +49,14 @@ $$;
 -- Record that a carrier on main already holds exactly this operation's
 -- members. One transaction: the attempt the tail took, the members published
 -- at the carrier's snapshot, and the claim verified there. The managed read
--- then certifies that pin. The evidence body stands in for the request the
--- tail took; nothing is sent. A repeated call with the same snapshot returns
--- the member count, so a lost reply changes nothing.
+-- then certifies that pin. The dispatcher judged the carrier against the
+-- claim's own input digest before calling; the evidence body stands in for
+-- the request the tail took, and nothing is sent. A repeated call with the
+-- same snapshot returns the member count, so a lost reply changes nothing.
+-- It runs as its owner: grant EXECUTE to the dispatcher's role alone.
 CREATE FUNCTION lakehouse.adopt_carried_publication(
-    op uuid, generation bigint, authority uuid, remote_table uuid,
-    snapshot bigint, parent bigint, input_hash bytea, carrier_operation uuid)
-RETURNS integer LANGUAGE plpgsql VOLATILE SET search_path = pg_catalog, pg_temp AS $$
+    op uuid, generation bigint, snapshot bigint, parent bigint, carrier_operation uuid)
+RETURNS integer LANGUAGE plpgsql VOLATILE SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
 DECLARE
     claim lakehouse.publication_claims%ROWTYPE;
     members integer;
@@ -72,11 +73,6 @@ BEGIN
         RAISE EXCEPTION 'a carried publication needs its snapshot, parent and carrier operation'
             USING ERRCODE = '22023';
     END IF;
-    IF (authority, remote_table, input_hash) IS DISTINCT FROM
-       (claim.authority_id, claim.table_uuid, claim.input_digest) THEN
-        RAISE EXCEPTION 'carried publication evidence does not match the claim'
-            USING ERRCODE = '22023';
-    END IF;
     SELECT count(*) INTO members FROM lakehouse.publication_members WHERE operation_id = op;
     IF claim.verified_snapshot_id = snapshot THEN
         RETURN members;
@@ -87,7 +83,7 @@ BEGIN
     END IF;
     evidence := jsonb_build_object(
         'adopted', true, 'carrier-operation', carrier_operation,
-        'input-sha256', encode(input_hash, 'hex'), 'snapshot', snapshot, 'parent', parent);
+        'input-sha256', encode(claim.input_digest, 'hex'), 'snapshot', snapshot, 'parent', parent);
     INSERT INTO lakehouse.publication_attempts
         (operation_id, owner_generation, expected_parent, proposed_snapshot_id, proposal_digest,
          proposal_body, capture_binding_id)
@@ -98,7 +94,7 @@ BEGIN
        SET published = true, published_snapshot_id = snapshot
       FROM lakehouse.publication_members AS member
      WHERE member.operation_id = op AND member.seg_id = segment.seg_id
-       AND segment.authority_id = authority AND segment.table_uuid = remote_table
+       AND segment.authority_id = claim.authority_id AND segment.table_uuid = claim.table_uuid
        AND segment.relid = claim.relid AND NOT segment.published;
     GET DIAGNOSTICS completed = ROW_COUNT;
     IF members = 0 OR completed <> members THEN
@@ -109,6 +105,69 @@ BEGIN
     RETURN members;
 END $$;
 
+REVOKE ALL ON FUNCTION lakehouse.adopt_carried_publication(uuid, bigint, bigint, bigint, uuid)
+    FROM PUBLIC;
+
+-- The native dispatcher's job carries the chain: the scope function as 0.1
+-- defines it, with what the ledger knows about main added to the job. Both
+-- loads of one dispatch read it, so a chain that changes in between fails
+-- the scope comparison like any other change.
+CREATE OR REPLACE FUNCTION lakehouse.load_native_send_scope(op uuid, generation bigint)
+RETURNS TABLE(job_json jsonb, approved_target jsonb, source_relid oid, mapping_id oid,
+              server_id oid, expires_unix_seconds bigint, claim_digest bytea)
+LANGUAGE plpgsql VOLATILE STRICT SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
+DECLARE
+    claim lakehouse.publication_claims%ROWTYPE;
+    approval record;
+    binding lakehouse.publication_binding_descriptor;
+    target jsonb;
+    chain record;
+BEGIN
+    SELECT c.* INTO claim FROM lakehouse.publication_claims c
+    WHERE c.operation_id = op AND c.capture_binding_id IS NOT NULL;
+    IF NOT FOUND THEN
+        RAISE EXCEPTION 'managed send requires an approved role-specific credential mapping'
+            USING ERRCODE = '42501';
+    END IF;
+    SELECT g.approved_target, g.mapping_id, m.umserver,
+           floor(extract(epoch FROM g.expires_at))::bigint AS expiry
+    INTO approval
+    FROM lakehouse.publication_native_send_grants g
+    JOIN pg_catalog.pg_user_mapping m ON m.oid = g.mapping_id AND m.umuser = g.worker_role
+    JOIN pg_catalog.pg_foreign_server srv ON srv.oid = m.umserver
+    JOIN pg_catalog.pg_roles r ON r.oid = g.worker_role
+    WHERE g.binding_id = claim.capture_binding_id AND r.rolname = session_user
+      AND g.expires_at > clock_timestamp()
+    FOR SHARE OF g, m, srv;
+    IF NOT FOUND THEN
+        RAISE EXCEPTION 'managed send requires an approved role-specific credential mapping'
+            USING ERRCODE = '42501';
+    END IF;
+    SELECT d.* INTO binding FROM lakehouse.get_publication_send_binding(op, generation) d;
+    IF NOT FOUND THEN
+        RAISE EXCEPTION 'managed send has no acquired operation' USING ERRCODE = '55000';
+    END IF;
+    target := jsonb_build_object(
+        'binding', jsonb_build_object('authority_id', binding.authority_id, 'binding_id', binding.binding_id,
+            'incarnation_id', binding.incarnation_id, 'binding_generation', binding.binding_generation),
+        'table_uuid', binding.table_uuid, 'table_root', binding.storage_root,
+        'schema_id', binding.schema_id, 'spec_id', binding.spec_id, 'ref_name', binding.ref_name,
+        'catalog_endpoint', binding.catalog_endpoint, 'catalog_prefix', binding.catalog_prefix,
+        'namespace', binding.namespace_components, 'table_name', binding.table_name,
+        'object_endpoint', binding.object_endpoint, 's3_region', binding.s3_region);
+    IF approval.approved_target IS DISTINCT FROM target THEN
+        RAISE EXCEPTION 'managed send approval disagrees with the exact target' USING ERRCODE = '42501';
+    END IF;
+    SELECT * INTO chain FROM lakehouse.load_managed_publication_chain(op);
+    RETURN QUERY SELECT jsonb_build_object(
+        'target', target, 'operation_id', claim.operation_id, 'owner_generation', claim.owner_generation,
+        'input_digest', encode(claim.input_digest, 'hex'),
+        'chain', jsonb_build_object('anchor', chain.anchor_snapshot,
+                                    'verified', to_jsonb(chain.verified_snapshots)),
+        'observation', jsonb_build_object(
+            'mode', 'send', 'operation_id', op, 'binding_id', claim.capture_binding_id, 'owner_generation', generation)),
+        approval.approved_target, claim.relid, approval.mapping_id, approval.umserver, approval.expiry,
+        claim.input_digest;
+END $$;
+
 REVOKE ALL ON FUNCTION lakehouse.load_managed_publication_chain(uuid) FROM PUBLIC;
-REVOKE ALL ON FUNCTION lakehouse.adopt_carried_publication(
-    uuid, bigint, uuid, uuid, bigint, bigint, bytea, uuid) FROM PUBLIC;

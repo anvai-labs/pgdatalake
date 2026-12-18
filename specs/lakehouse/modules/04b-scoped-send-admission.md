@@ -386,8 +386,8 @@ decision [06i](06i-lake-compute-topology.md#writer-sequence) names, and no
 procedure performs it.
 
 **Proposed decision (2026-12-18).** Four stages, each landing on its own
-and useful alone. Until the last lands, 06i's hold after a lost-tail
-recovery stands.
+and useful alone. Stage 1 has landed. Until the last lands, 06i's hold
+after a lost-tail recovery stands.
 
 1. **Adopt or refuse.** Before an operation's first attempt, with the
    table metadata `prepare` has already loaded, the dispatcher walks
@@ -438,6 +438,37 @@ recovery stands.
    a separate prerequisite" and the [15 §4.3.2](../15-staged-writes-and-caching.md#432-legacy-segments-beside-bound-relations-the-two-remaining-gaps-201)
    bullet "Recovery is not offered today, and this design does not invent
    it".
+
+**Stage 1 as built (2026-12-18).** Two functions in the `0.1` to `0.2`
+upgrade script carry it, and neither contacts the catalog.
+`lakehouse.load_managed_publication_chain(op)` returns the anchor of the
+claim's lineage and the most recent 512 snapshots that lineage verified on
+the table; the native job carries them, so both loads of one dispatch read
+the same chain. `lakehouse.adopt_carried_publication(op, generation,
+snapshot, parent, carrier_operation)` records, in one transaction, the
+attempt the tail took (an evidence body and its digest), the members
+published at the carrier and the claim verified there. It runs as its
+owner: grant EXECUTE to the dispatcher's role alone. The dispatcher's
+receipt is `adopted`, with the snapshot and the member count, and the
+prepare-only diagnostic reports `carried` and records nothing. A refusal is
+SQLSTATE `55000`, "managed publication is not sent: snapshot N on main
+holds rows this ledger cannot attribute", and the claim stays unsent. The
+judgment sits where `prepare` has loaded the table and before it writes an
+object, so an adoption costs one metadata read and no object write. A job
+from an installation below `0.2` carries no chain and is not judged.
+
+Acceptance. The
+[adoption fixture](../../../src/test/lakehouse/fixtures/publication-adopt-check.py)
+pins, without a catalog: six refusals that leave the operation unsent; the
+adoption and its idempotent repeat; the managed read certifying the carried
+pin, which read as unknown before it; and another lineage's publication on
+the same table staying out of the chain. The lost-tail scenario of the
+[native dispatch fixture](../../../src/test/lakehouse/fixtures/native-managed-dispatch-check.py)
+rewinds a published table as a tail does, twice over: the native dispatcher
+adopts the carrier with the attempt lost and again with the claim lost, one
+metadata read each and no catalog write, and refuses a claim of other
+members by name. The Rust tests pin the judgment itself: an ordinary send
+and another writer's carrier are never refused.
 
 What stays open in every stage: a carrier whose snapshot has left the
 retained metadata; a database that shares one ledger by copy before a

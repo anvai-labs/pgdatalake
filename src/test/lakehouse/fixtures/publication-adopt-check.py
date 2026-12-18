@@ -40,16 +40,12 @@ def run(db):
                      f"'{op}', ARRAY[7001, 7002]::bigint[]), 'hex')")
     assert sql(db, f"SELECT lakehouse.advance_publication_generation('{op}', 0)") == "1"
 
-    def adopt_sql(generation="1", auth=None, snapshot=None, par=None,
-                  evidence=None, operation=None):
-        auth = f"'{authority}'" if auth is None else auth
+    def adopt_sql(generation="1", snapshot=None, par=None, operation=None):
         snapshot = str(carried) if snapshot is None else snapshot
         par = str(parent) if par is None else par
-        evidence = f"decode('{digest}', 'hex')" if evidence is None else evidence
         operation = f"'{carrier}'" if operation is None else operation
         return ("SELECT lakehouse.adopt_carried_publication("
-                f"'{op}', {generation}, {auth}, '{table}', {snapshot}, {par}, "
-                f"{evidence}, {operation})")
+                f"'{op}', {generation}, {snapshot}, {par}, {operation})")
 
     def adopt(**kwargs):
         return sql(db, adopt_sql(**kwargs))
@@ -68,14 +64,12 @@ def run(db):
             f"'events'::regclass, '{binding}'::uuid, ARRAY[{carried}, {anchor}]::bigint[])")
     assert sql(db, walk) == f"{anchor}|{{}}\n{carried}|", sql(db, walk)
 
-    # Refused: a stale generation, evidence that is not the claim's, and an
-    # invalid identity. Each leaves the operation unsent.
+    # Refused: a stale generation and an invalid identity. Each leaves the
+    # operation unsent.
     refused = 0
     for statement, code in (
             (adopt_sql(generation="0"), "40001"),
             (adopt_sql(generation="2"), "40001"),
-            (adopt_sql(auth=f"'{uuid.uuid4()}'"), "22023"),
-            (adopt_sql(evidence="sha256('other'::bytea)"), "22023"),
             (adopt_sql(snapshot="0"), "22023"),
             (adopt_sql(par=str(carried)), "22023"),
             (adopt_sql(par="NULL"), "22023"),

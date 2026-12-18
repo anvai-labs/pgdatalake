@@ -14,7 +14,7 @@ import subprocess
 from threading import Event, Thread
 import time
 
-from publication_fixture import HDR, MEM, SEG, sql
+from publication_fixture import HDR, MEM, PSQL, SEG, sql
 
 admission = importlib.import_module("publication-admission-check")
 hold = importlib.import_module("native-managed-send-hold-check")
@@ -128,6 +128,7 @@ def install(db, role, lookup):
             lakehouse.lock_publication_send_grant(uuid,oid),
             lakehouse.lock_active_publication_binding(uuid,oid) TO {role};
         GRANT EXECUTE ON PROCEDURE lakehouse.authorize_publication_send({hold.SEND_ARGS}) TO {role};
+        GRANT EXECUTE ON FUNCTION lakehouse.adopt_carried_publication(uuid,bigint,bigint,bigint,uuid) TO {role};
         GRANT SELECT ON {HDR}, {MEM}, {SEG}, {ATTEMPTS}, lakehouse.publication_send_grants,
             lakehouse.managed_capture_bindings, lakehouse.managed_capture_state,
             lakehouse.publication_binding_descriptors TO {role};
@@ -211,6 +212,104 @@ def retain_dispatch_wal(db):
         yield
     finally:
         sql(db, f"SELECT pg_drop_replication_slot('{db}')")
+
+
+def rewind(db, op, members, *, drop_claim=False):
+    """Leave the ledger as a lost tail does: the attempt the carrier proves is
+    gone, the claim is unsent and its members are staged again. With
+    `drop_claim` the claim left with the tail too."""
+    lost = f"DELETE FROM {MEM} WHERE operation_id='{op}'; DELETE FROM {HDR} WHERE operation_id='{op}';" \
+        if drop_claim else ""
+    sql(db, f"""
+        ALTER TABLE lakehouse.publication_attempts DISABLE TRIGGER guard_publication_attempt;
+        DELETE FROM {ATTEMPTS} WHERE operation_id = '{op}';
+        ALTER TABLE lakehouse.publication_attempts ENABLE TRIGGER guard_publication_attempt;
+        UPDATE {HDR} SET verified_snapshot_id = NULL WHERE operation_id = '{op}';
+        {lost}
+        UPDATE {SEG} SET published = false, published_snapshot_id = NULL
+         WHERE seg_id = ANY(ARRAY[{",".join(str(member) for member in members)}]::bigint[]);
+    """)
+
+
+def lost_tail(db, role, lookup, op, first, late, binding, generation, snapshot, parent,
+              posts, reads, send_server, target):
+    """04b, "A lost tail on a bound table": the catalog keeps a carrier while
+    recovery loses the claim's attempt, then the claim itself. The native
+    dispatcher adopts it and sends nothing. A claim of other members above
+    it is refused by name."""
+    shipped, loaded = len(posts), len(reads)
+    sql(db, f"""
+        INSERT INTO {prepare.GRANTS}
+        SELECT '{binding}', umuser, umid, clock_timestamp() + interval '5 minutes',
+            '{json.dumps(target)}'::jsonb
+        FROM pg_user_mappings WHERE usename='{role}' AND srvname='{send_server}';
+    """)
+
+    def dispatch(operation, owner):
+        return f"SET ROLE {role}; SELECT {DISPATCH}('{operation}', {owner});"
+
+    def evidence(operation):
+        return sql(db, f"SELECT expected_parent || '|' || proposed_snapshot_id || '|' || "
+                       f"(convert_from(proposal_body, 'UTF8')::jsonb->>'adopted') || '|' || "
+                       f"(convert_from(proposal_body, 'UTF8')::jsonb->>'carrier-operation') "
+                       f"FROM {ATTEMPTS} WHERE operation_id = '{operation}'")
+
+    # The attempt left with the tail; the claim survived.
+    rewind(db, op, [first])
+    assert json.loads(sql(db, dispatch(op, generation))) == {
+        "status": "adopted", "snapshot_id": str(snapshot), "members": "1"}
+    assert evidence(op) == f"{parent}|{snapshot}|true|{op}", evidence(op)
+    assert sql(db, f"SELECT published_snapshot_id FROM {SEG} WHERE seg_id={first}") == str(snapshot)
+    assert sql(db, f"SELECT verified_snapshot_id FROM {HDR} WHERE operation_id='{op}'") == str(snapshot)
+    # The claim is complete. A stray lookup wake is refused like any complete
+    # operation's, and makes no catalog request.
+    settled = len(reads)
+    sql(db, f"SET ROLE {lookup}; SELECT {restart.NATIVE_LOOKUP}('{op}', {generation})", error="55000")
+    assert len(reads) == settled, reads[settled:]
+
+    # The claim left with the tail too: a new claim of the same member.
+    rewind(db, op, [first], drop_claim=True)
+    second = admission.identifier()
+    sql(db, admission.managed_claim(second, first))
+    admission.acquire(db, second)
+    assert json.loads(sql(db, dispatch(second, 1))) == {
+        "status": "adopted", "snapshot_id": str(snapshot), "members": "1"}
+    assert evidence(second) == f"{parent}|{snapshot}|true|{op}", evidence(second)
+
+    # Other members above a carrier this ledger cannot attribute: refused by
+    # name, and nothing is authorized or sent.
+    rewind(db, second, [first], drop_claim=True)
+    third = admission.identifier()
+    sql(db, admission.managed_claim(third, first, late))
+    admission.acquire(db, third)
+    refused = subprocess.run(PSQL + ["-d", db], text=True, capture_output=True, timeout=35,
+                             input=dispatch(third, 1), env=dict(os.environ, PGAPPNAME="lost_tail"))
+    assert refused.returncode and "ERROR:  55000:" in refused.stderr, refused.stderr
+    assert f"snapshot {snapshot} on main holds rows this ledger cannot attribute" in refused.stderr, refused.stderr
+    assert sql(db, f"SELECT count(*) FROM {ATTEMPTS} WHERE operation_id = '{third}'") == "0"
+    staged = sql(db, f"SELECT string_agg(published::text || ':' || coalesce(published_snapshot_id::text, '-'), "
+                     f"',' ORDER BY seg_id) FROM {SEG} WHERE seg_id IN ({first}, {late})")
+    assert staged == "false:-,false:-", (staged, first, late)
+    assert sql(db, "SELECT coalesce(anchor_snapshot::text, '') || '|' || verified_snapshots::text "
+                   f"FROM lakehouse.load_managed_publication_chain('{third}')") == "|{}"
+
+    assert len(posts) == shipped, posts
+    adopted = len(reads) - loaded
+    # One metadata load for each adoption, and one for the refused send.
+    assert adopted == 3 and all(bearer == "Bearer fixture-send" for _, bearer in reads[loaded:]), reads[loaded:]
+    # The table is exactly as the first send left it: the carrier the ledger
+    # adopted is still its head, and nothing was appended beside it.
+    table = table_of(db)
+    head = restart.trino(f"SELECT id FROM {table} ORDER BY id")
+    assert head == "10\n20\n20" and restart.trino(
+        f"SELECT id FROM {table} FOR VERSION AS OF {snapshot} ORDER BY id") == head, head
+    print(json.dumps({"case": "lost_tail", "catalog_posts": shipped, "catalog_gets_for_adoption": 2,
+                      "catalog_gets_for_refusal": 1,
+                      "refusal_names_snapshot": True, "sample_count": 1}, sort_keys=True), flush=True)
+
+
+def table_of(db):
+    return f"iceberg.{db}.events"
 
 
 def exercise(db, directory, role, lookup, *, lose_authorization, temporary):
@@ -393,6 +492,9 @@ def exercise(db, directory, role, lookup, *, lose_authorization, temporary):
                               "credential_profile": "temporary_session" if temporary else "static",
                               "storage_calls": objects},
                              sort_keys=True), flush=True)
+            if not lose_authorization:
+                lost_tail(db, role, lookup, op, first, late, binding, generation + 1, int(snapshot),
+                          parent, posts, reads, send_server, target)
     finally:
         restart.catalog_request = original_request
 

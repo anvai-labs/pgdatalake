@@ -109,7 +109,7 @@ created, with the bridge `lakehouse--1.5-fdw--0.1-fdw.sql`. Key objects:
 
 - `managed_capture_state` / `managed_capture_bindings` / `managed_read_anchors` — enrollment ledger (active binding + generation, lineage, anchor snapshot)
 - `lakehouse_delta_segments` — staged, **sealed** segments awaiting publication (payload immutable)
-- `publication_attempts` / claims — durable publication state machine
+- `publication_attempts` / claims — durable publication state machine; `adopt_carried_publication` / `load_managed_publication_chain` (0.2) adopt a bound carrier that a lost WAL tail orphaned instead of sending its rows again (04b, "A lost tail on a bound table") — the adoption runs as its owner, so grant EXECUTE on it to the dispatcher's role alone
 - `managed_read_grants` + `grant/revoke_managed_read` + `admit_managed_read(regclass, regrole)` — operator read grants and executor admission (SECURITY DEFINER; the `reader` argument is the CHECKED role, so a definer view cannot widen admission)
 - STABLE helper functions that are snapshot-exact under pushed snapshots: `get_managed_read_scope`, `get_managed_read_visible_segments`, `get_managed_read_additions`, `get_managed_read_pending_head`, `load_managed_read_overlay`, `get_managed_read_segment_retention`
 

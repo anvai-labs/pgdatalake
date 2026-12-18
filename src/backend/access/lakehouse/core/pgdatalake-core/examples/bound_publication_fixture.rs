@@ -11,7 +11,6 @@ use std::{
 
 use pgdatalake_core::{
     catalog::{
-        commit::PreparedPublication,
         metadata::{IcebergType, TableMetadata},
         publication::{
             AuthorizedPublication, PublicationIdentity, PublicationLookup, PublicationStorage,
@@ -32,9 +31,10 @@ use pgdatalake_core::{
     },
     publication_worker::{
         dispatch_publication_lookup, dispatch_publication_send, drive_publication,
-        reconcile_publication, CapturedMember, ClaimState, LedgerResult, PendingReason,
-        PublicationBindingIdentity, PublicationCatalog, PublicationClaim, PublicationDispatchHint,
-        PublicationDispatchMode, PublicationLedger, RetainedAttempt, WorkerOutcome,
+        reconcile_publication, CapturedMember, CarriedPublication, ClaimState, LedgerResult,
+        PendingReason, PublicationBindingIdentity, PublicationCatalog, PublicationChain,
+        PublicationClaim, PublicationDispatchHint, PublicationDispatchMode, PublicationLedger,
+        RetainedAttempt, SendPreparation, WorkerOutcome,
     },
     session::{CatalogClient, S3ClientOptions},
     snapshot_write::NewDataFile,
@@ -222,6 +222,31 @@ impl Fixture {
     }
 }
 
+impl Fixture {
+    /// The ledger's knowledge of `main` for an admitted operation.
+    fn chain(&self, operation: Uuid) -> LedgerResult<PublicationChain> {
+        let row = self.sql(&format!(
+            "SELECT coalesce(anchor_snapshot::text, '') || '|' || verified_snapshots::text
+             FROM lakehouse.load_managed_publication_chain('{operation}')"
+        ))?;
+        let (anchor, verified) = row.split_once('|').ok_or("chain row has no divider")?;
+        Ok(PublicationChain {
+            anchor: if anchor.is_empty() {
+                None
+            } else {
+                Some(anchor.parse()?)
+            },
+            verified: verified
+                .trim_matches('{')
+                .trim_matches('}')
+                .split(',')
+                .filter(|id| !id.is_empty())
+                .map(str::parse)
+                .collect::<Result<_, _>>()?,
+        })
+    }
+}
+
 impl PublicationLedger for Fixture {
     fn load(&self, operation: Uuid) -> LedgerResult<PublicationClaim> {
         let source = if self.admitted_transport {
@@ -288,7 +313,39 @@ impl PublicationLedger for Fixture {
             binding: claim.binding.map(Into::into),
             generation: claim.owner_generation,
             state,
+            chain: if self.admitted_transport {
+                Some(self.chain(operation)?)
+            } else {
+                None
+            },
         })
+    }
+
+    fn adopt(&self, claim: &PublicationClaim, carried: &CarriedPublication) -> LedgerResult<usize> {
+        let authority = claim
+            .binding
+            .as_ref()
+            .ok_or("adoption requires an admitted binding")?
+            .authority_id;
+        let carrier = carried
+            .carrier_operation
+            .ok_or("a carried publication names its carrier")?;
+        let parent = carried.parent.ok_or("a bound carrier has a parent")?;
+        Ok(self
+            .sql(&format!(
+                "SET synchronous_commit = local;
+             SELECT lakehouse.adopt_carried_publication(
+                '{}', {}, '{}', '{}', {}, {}, decode('{}', 'hex'), '{}');",
+                claim.identity.operation_id,
+                claim.generation,
+                authority,
+                claim.identity.table_uuid,
+                carried.snapshot,
+                parent,
+                hex(&claim.identity.input_digest),
+                carrier,
+            ))?
+            .parse()?)
     }
 
     fn acquire(&self, claim: &PublicationClaim) -> LedgerResult<i64> {
@@ -424,7 +481,7 @@ impl PublicationCatalog for FixtureCatalog<'_> {
         &self,
         claim: &PublicationClaim,
         members: &[CapturedMember],
-    ) -> Result<PreparedPublication, StorageError> {
+    ) -> Result<SendPreparation, StorageError> {
         if self.target.admitted_transport {
             let catalog = self
                 .admitted_publisher(
@@ -486,19 +543,21 @@ impl PublicationCatalog for FixtureCatalog<'_> {
             writer.push(&[CellValue::Int64(value)])?;
         }
         let file = writer.write_file(&store, &format!("{key}/data"), 0)?;
-        writer_client.prepare_staged_append(
-            &pin,
-            namespace,
-            "events",
-            &[NewDataFile {
-                file_path: format!("s3://{bucket}/{}", file.key),
-                record_count: file.record_count,
-                file_size_in_bytes: file.file_size_in_bytes,
-                ..NewDataFile::default()
-            }],
-            claim.identity,
-            MANIFEST_BUDGET,
-        )
+        writer_client
+            .prepare_staged_append(
+                &pin,
+                namespace,
+                "events",
+                &[NewDataFile {
+                    file_path: format!("s3://{bucket}/{}", file.key),
+                    record_count: file.record_count,
+                    file_size_in_bytes: file.file_size_in_bytes,
+                    ..NewDataFile::default()
+                }],
+                claim.identity,
+                MANIFEST_BUDGET,
+            )
+            .map(SendPreparation::Ready)
     }
 
     fn lookup(

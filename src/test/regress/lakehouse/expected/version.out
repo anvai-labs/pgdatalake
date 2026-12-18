@@ -54,7 +54,7 @@ SELECT count(DISTINCT routine_name) AS newest_sql_objects
 -- table"), both restricted from PUBLIC.
 SELECT proname, has_function_privilege('public', oid, 'EXECUTE') AS public_exec
   FROM pg_proc
- WHERE oid IN ('lakehouse.adopt_carried_publication(uuid, bigint, uuid, uuid, bigint, bigint, bytea, uuid)'::regprocedure,
+ WHERE oid IN ('lakehouse.adopt_carried_publication(uuid, bigint, bigint, bigint, uuid)'::regprocedure,
                'lakehouse.load_managed_publication_chain(uuid)'::regprocedure)
  ORDER BY proname;
             proname             | public_exec 

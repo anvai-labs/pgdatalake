@@ -6,16 +6,17 @@ use std::{collections::HashSet, sync::Arc};
 use object_store::aws::{AwsCredential, AwsCredentialProvider};
 use uuid::Uuid;
 
-use crate::catalog::commit::{validate_staged_base, PreparedPublication};
+use crate::catalog::commit::validate_staged_base;
 use crate::catalog::metadata::{FormatVersion, IcebergType, TableMetadata};
 use crate::catalog::publication::{
-    scoped_manifest_location, AuthorizedPublication, PublicationLookup,
+    hex_digest, main_ancestry, scoped_manifest_location, AuthorizedPublication,
+    PublicationIdentity, PublicationLookup, INPUT_DIGEST_KEY, LEDGER_ID_KEY, OPERATION_ID_KEY,
 };
 use crate::catalog::rest::{RestCatalog, RestError, TokenProvider};
 use crate::catalog::types::LoadTableResult;
 use crate::publication_worker::{
-    CapturedMember, ClaimState, PublicationBindingIdentity, PublicationCatalog, PublicationClaim,
-    MAX_PUBLICATION_MEMBERS,
+    CapturedMember, CarriedPublication, ClaimState, PublicationBindingIdentity, PublicationCatalog,
+    PublicationChain, PublicationClaim, SendPreparation, MAX_PUBLICATION_MEMBERS,
 };
 use crate::read_binding::{checked_endpoint, valid_component, valid_path, ScopedReadRoot};
 use crate::snapshot_write::{write_table_snapshot, NewDataFile, SnapshotParams};
@@ -377,12 +378,67 @@ fn storage_error(error: RestError) -> StorageError {
     }
 }
 
+/// What `main`'s ancestry holds for an unsent claim
+/// (04b, "A lost tail on a bound table").
+#[derive(Debug, PartialEq, Eq)]
+enum CarrierOnMain {
+    /// Nothing above what the ledger knows needs judging.
+    Clear,
+    /// A carrier whose input digest is the claim's: it already holds exactly
+    /// these members.
+    Carried(CarriedPublication),
+    /// A carrier the bound transport stamped holds rows this ledger cannot
+    /// attribute.
+    Refused { snapshot: i64 },
+}
+
+/// Judge `main` for an unsent claim. The dispatcher's walk starts at the
+/// head and stops at the first snapshot this ledger verified in this
+/// lineage, or at the enrollment anchor, whichever it meets first. Only a
+/// carrier the bound transport stamped is judged, because that is what a
+/// lost tail orphans: one whose `pgdatalake.input-sha256` is the claim's
+/// input digest already holds exactly these members (the tail took the
+/// claim or its attempt), and any other holds rows this ledger cannot
+/// attribute. A carrier another writer left is passed over, as the send
+/// builds on it today.
+fn carrier_on_main(
+    identity: &PublicationIdentity,
+    md: &TableMetadata,
+    chain: &PublicationChain,
+) -> CarrierOnMain {
+    let digest = hex_digest(identity.input_digest);
+    for snapshot in main_ancestry(md) {
+        let id = snapshot.snapshot_id;
+        if chain.verified.contains(&id) || chain.anchor == Some(id) {
+            return CarrierOnMain::Clear;
+        }
+        let summary = &snapshot.summary;
+        if !summary.contains_key(OPERATION_ID_KEY)
+            || !summary.contains_key(INPUT_DIGEST_KEY)
+            || summary.contains_key(LEDGER_ID_KEY)
+        {
+            continue;
+        }
+        if summary.get(INPUT_DIGEST_KEY) == Some(&digest) {
+            return CarrierOnMain::Carried(CarriedPublication {
+                snapshot: id,
+                parent: snapshot.parent_snapshot_id,
+                carrier_operation: summary
+                    .get(OPERATION_ID_KEY)
+                    .and_then(|operation| operation.parse().ok()),
+            });
+        }
+        return CarrierOnMain::Refused { snapshot: id };
+    }
+    CarrierOnMain::Clear
+}
+
 impl PublicationCatalog for ScopedPublisher {
     fn prepare(
         &self,
         claim: &PublicationClaim,
         members: &[CapturedMember],
-    ) -> Result<PreparedPublication, StorageError> {
+    ) -> Result<SendPreparation, StorageError> {
         self.check_send_lease()?;
         if claim.generation <= 0
             || claim.identity.operation_id.is_nil()
@@ -402,6 +458,19 @@ impl PublicationCatalog for ScopedPublisher {
             return Err(StorageError::Conflict(
                 "publication schema or spec changed".into(),
             ));
+        }
+
+        // 04b, "A lost tail on a bound table": judge what main already holds
+        // before any object is written. A job from an installation below 0.2
+        // carries no chain and is not judged.
+        if let Some(chain) = &claim.chain {
+            match carrier_on_main(&claim.identity, &base, chain) {
+                CarrierOnMain::Clear => {}
+                CarrierOnMain::Carried(carried) => return Ok(SendPreparation::Carried(carried)),
+                CarrierOnMain::Refused { snapshot } => {
+                    return Ok(SendPreparation::Refused { snapshot });
+                }
+            }
         }
 
         let mut writer = self.writer(&base, members)?;
@@ -475,6 +544,7 @@ impl PublicationCatalog for ScopedPublisher {
                 claim.identity,
                 written.manifest_list_digest,
             )
+            .map(SendPreparation::Ready)
             .map_err(storage_error)
     }
 

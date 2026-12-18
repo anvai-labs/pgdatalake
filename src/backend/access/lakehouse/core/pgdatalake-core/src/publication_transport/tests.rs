@@ -10,9 +10,28 @@ use tiny_http::{Header, Method, Response, Server};
 use super::*;
 use crate::catalog::publication::{sha256, PublicationIdentity};
 use crate::publication_worker::{
-    prepare_publication_send, ClaimState, PublicationDispatchHint, PublicationDispatchMode,
-    RetainedAttempt,
+    prepare_publication_send, CarriedPublication, CarrierAhead, ClaimState, PreparedManagedSend,
+    PublicationChain, PublicationDispatchHint, PublicationDispatchMode, RetainedAttempt,
+    UnsentPreparation,
 };
+
+/// The proposal of a preparation that must not have found a carrier.
+fn proposal(prepared: UnsentPreparation) -> PreparedManagedSend {
+    match prepared {
+        UnsentPreparation::Proposal(prepared) => *prepared,
+        UnsentPreparation::Carried(_) => panic!("the fixture's carrier is not this claim's"),
+    }
+}
+
+/// The request of a preparation that must not have found a carrier.
+fn ready(preparation: SendPreparation) -> crate::catalog::commit::PreparedPublication {
+    match preparation {
+        SendPreparation::Ready(preparation) => preparation,
+        SendPreparation::Carried(_) | SendPreparation::Refused { .. } => {
+            panic!("the fixture's head is not a carrier of this claim")
+        }
+    }
+}
 
 const ROUTE: &str = "/catalog/v1/enrolled/namespaces/nested%1Forders/tables/events";
 const ROOT: &str = "s3://fixture/warehouse/events";
@@ -177,6 +196,7 @@ fn claim() -> PublicationClaim {
         binding: Some(target.binding),
         generation: 9,
         state: ClaimState::Unsent,
+        chain: None,
     }
 }
 
@@ -549,14 +569,16 @@ fn dropping_owned_preparation_keeps_only_create_only_objects() {
     let (hint, claim) = acquired_send();
     let prepared = {
         let publisher = publisher(target(&remote.endpoint())).unwrap();
-        prepare_publication_send(
-            &publisher,
-            hint,
-            &claim,
-            &[member()],
-            &AtomicBool::new(false),
+        proposal(
+            prepare_publication_send(
+                &publisher,
+                hint,
+                &claim,
+                &[member()],
+                &AtomicBool::new(false),
+            )
+            .unwrap(),
         )
-        .unwrap()
     };
     // The proposal outlives the transport, and its view is read-only.
     let request = prepared.request();
@@ -828,7 +850,7 @@ fn refuses_route_changes_and_redirects() {
         state.post_redirect = true;
         assert_eq!(state.object_writes.len(), 0);
     }
-    let prepared = publisher.prepare(&claim(), &[member()]).unwrap();
+    let prepared = ready(publisher.prepare(&claim(), &[member()]).unwrap());
     assert!(matches!(
         prepared.submit(),
         Err(RestError::CommitStateUnknown(_))
@@ -845,7 +867,7 @@ fn one_pinned_post_and_read_only_exact_recovery() {
     let publisher = publisher(target(&remote.endpoint())).unwrap();
     let verifier = publisher_for(target(&remote.endpoint()), PublicationPurpose::Lookup).unwrap();
     let mut claim = claim();
-    let prepared = publisher.prepare(&claim, &[member()]).unwrap();
+    let prepared = ready(publisher.prepare(&claim, &[member()]).unwrap());
     let body = prepared.request_body().to_vec();
     let snapshot = prepared.snapshot_id();
     assert_eq!(prepared.expected_parent(), Some(100));
@@ -923,4 +945,302 @@ fn one_pinned_post_and_read_only_exact_recovery() {
         state.object_reads[1],
         format!("/{}", manifest.strip_prefix("s3://").unwrap())
     );
+}
+
+/// Stamp the fixture's head, snapshot 100, as a bound carrier.
+fn stamp_head(remote: &FakeProviders, digest: &str) {
+    remote.state.lock().unwrap().catalog["metadata"]["snapshots"][0]["summary"] = json!({
+        "operation": "append",
+        "pgdatalake.operation-id": Uuid::from_u128(77).to_string(),
+        "pgdatalake.input-sha256": digest,
+        "pgdatalake.manifest-list-sha256": "00".repeat(32),
+    });
+}
+
+/// 04b, "A lost tail on a bound table": a carrier on main whose input digest
+/// is the claim's already holds these members. Preparation reports it after
+/// the one load, and writes no object and makes no POST.
+#[test]
+fn a_carrier_holding_the_members_is_reported_without_object_io() {
+    let remote = FakeProviders::start();
+    let (hint, mut claim) = acquired_send();
+    stamp_head(&remote, &hex_digest(claim.identity.input_digest));
+    claim.chain = Some(PublicationChain::default());
+    let publisher = publisher(target(&remote.endpoint())).unwrap();
+    let found = prepare_publication_send(
+        &publisher,
+        hint,
+        &claim,
+        &[member()],
+        &AtomicBool::new(false),
+    )
+    .unwrap();
+    let UnsentPreparation::Carried(carried) = found else {
+        panic!("the head already holds these members: {found:?}");
+    };
+    assert_eq!(
+        carried,
+        CarriedPublication {
+            snapshot: 100,
+            parent: None,
+            carrier_operation: Some(Uuid::from_u128(77)),
+        }
+    );
+    let state = remote.state.lock().unwrap();
+    assert_eq!(state.reads, [ROUTE]);
+    assert_eq!(state.object_reads, [] as [String; 0]);
+    assert_eq!(state.object_writes, [] as [String; 0]);
+    assert_eq!(state.posts, [] as [Value; 0]);
+}
+
+/// A carrier this ledger can neither verify nor attribute refuses the send
+/// before any object is written, and the refusal names it.
+#[test]
+fn a_carrier_this_ledger_cannot_attribute_refuses_before_any_write() {
+    let remote = FakeProviders::start();
+    let (hint, mut claim) = acquired_send();
+    stamp_head(&remote, &"11".repeat(32));
+    claim.chain = Some(PublicationChain::default());
+    let publisher = publisher(target(&remote.endpoint())).unwrap();
+    let failure = prepare_publication_send(
+        &publisher,
+        hint,
+        &claim,
+        &[member()],
+        &AtomicBool::new(false),
+    )
+    .expect_err("nothing is known, so the head is judged and refused");
+    assert_eq!(failure.stage, "carrier_ahead");
+    let ahead = failure
+        .source
+        .downcast_ref::<CarrierAhead>()
+        .expect("the refusal names the carrier");
+    assert_eq!(ahead.snapshot, 100);
+    let state = remote.state.lock().unwrap();
+    assert_eq!(state.reads, [ROUTE]);
+    assert_eq!(state.object_reads, [] as [String; 0]);
+    assert_eq!(state.object_writes, [] as [String; 0]);
+    assert_eq!(state.posts, [] as [Value; 0]);
+}
+
+/// In ordinary operation the head is this ledger's own last publication, the
+/// anchor of a fresh enrollment, or a carrier another writer left. None
+/// refuses: the proposal is prepared exactly as without the walk.
+#[test]
+fn a_verified_head_the_anchor_or_another_writers_carrier_never_refuses() {
+    for (chain, stamped) in [
+        (
+            PublicationChain {
+                anchor: None,
+                verified: vec![100],
+            },
+            true,
+        ),
+        (
+            PublicationChain {
+                anchor: Some(100),
+                verified: Vec::new(),
+            },
+            true,
+        ),
+        (PublicationChain::default(), false),
+    ] {
+        let remote = FakeProviders::start();
+        let (hint, mut claim) = acquired_send();
+        if stamped {
+            stamp_head(&remote, &"11".repeat(32));
+        }
+        claim.chain = Some(chain.clone());
+        let publisher = publisher(target(&remote.endpoint())).unwrap();
+        let prepared = proposal(
+            prepare_publication_send(
+                &publisher,
+                hint,
+                &claim,
+                &[member()],
+                &AtomicBool::new(false),
+            )
+            .unwrap(),
+        );
+        assert_eq!(prepared.request().expected_parent(), Some(100));
+        let state = remote.state.lock().unwrap();
+        assert_eq!(state.reads, [ROUTE]);
+        assert_eq!(state.object_writes.len(), 3);
+        assert_eq!(state.posts, [] as [Value; 0]);
+    }
+}
+
+/// main holds 44, whose parent is 43, whose parent is 42. Each snapshot's
+/// summary is given per test.
+fn chained(summaries: &[Option<Value>; 3]) -> TableMetadata {
+    serde_json::from_value(json!({
+        "format-version": 2, "table-uuid": Uuid::from_u128(1),
+        "location": "s3://w/t", "current-schema-id": 0,
+        "schemas": [{"type": "struct", "schema-id": 0, "fields": []}],
+        "last-sequence-number": 3, "current-snapshot-id": 44,
+        "snapshots": (0..3).map(|index| {
+            let mut snapshot = json!({
+                "snapshot-id": 44 - index as i64, "timestamp-ms": index, "sequence-number": 3 - index,
+                "manifest-list": format!("s3://w/t/metadata/snap-{}.avro", 44 - index as i64),
+            });
+            if index < 2 {
+                snapshot["parent-snapshot-id"] = json!(43 - index as i64);
+            }
+            if let Some(summary) = &summaries[index] {
+                snapshot["summary"] = summary.clone();
+            }
+            snapshot
+        }).collect::<Vec<_>>()
+    }))
+    .unwrap()
+}
+
+fn bound_carrier(operation: u128, digest: [u8; 32]) -> Value {
+    json!({"operation": "append", "pgdatalake.operation-id": Uuid::from_u128(operation).to_string(),
+           "pgdatalake.input-sha256": hex_digest(digest), "pgdatalake.manifest-list-sha256": "00"})
+}
+
+/// 04b, "A lost tail on a bound table": the dispatcher's walk starts at the
+/// head and stops at the first snapshot verified in this lineage or at the
+/// anchor, whichever it meets first. Only a carrier the bound transport
+/// stamped is judged; another writer's is passed over.
+#[test]
+fn the_walk_starts_at_the_head_and_stops_at_what_the_ledger_knows() {
+    let identity = PublicationIdentity {
+        operation_id: Uuid::from_u128(6),
+        table_uuid: Uuid::from_u128(5),
+        input_digest: [3; 32],
+    };
+    let foreign = || bound_carrier(77, [7; 32]);
+    let mine = || bound_carrier(6, [3; 32]);
+    let chain = |anchor: Option<i64>, verified: &[i64]| PublicationChain {
+        anchor,
+        verified: verified.to_vec(),
+    };
+    let clear = CarrierOnMain::Clear;
+
+    // Nothing is known: a bound carrier at the head is judged.
+    assert_eq!(
+        carrier_on_main(
+            &identity,
+            &chained(&[Some(foreign()), None, None]),
+            &chain(None, &[])
+        ),
+        CarrierOnMain::Refused { snapshot: 44 }
+    );
+    // The head is this ledger's: clear, whatever lies below it.
+    assert_eq!(
+        carrier_on_main(
+            &identity,
+            &chained(&[Some(foreign()), Some(foreign()), Some(foreign())]),
+            &chain(None, &[44])
+        ),
+        clear
+    );
+    // So is the anchor of a fresh enrollment.
+    assert_eq!(
+        carrier_on_main(
+            &identity,
+            &chained(&[Some(foreign()), None, None]),
+            &chain(Some(44), &[])
+        ),
+        clear
+    );
+    // A verified snapshot below a foreign head does not save the head.
+    assert_eq!(
+        carrier_on_main(
+            &identity,
+            &chained(&[Some(foreign()), None, Some(foreign())]),
+            &chain(None, &[42])
+        ),
+        CarrierOnMain::Refused { snapshot: 44 }
+    );
+    // The lost carrier is the head: adopted, also under a new anchor below it.
+    for chain in [chain(None, &[]), chain(Some(43), &[42])] {
+        assert_eq!(
+            carrier_on_main(&identity, &chained(&[Some(mine()), None, None]), &chain),
+            CarrierOnMain::Carried(CarriedPublication {
+                snapshot: 44,
+                parent: Some(43),
+                carrier_operation: Some(Uuid::from_u128(6)),
+            })
+        );
+    }
+    // The tail took the claim as well: the carrier names another operation.
+    assert_eq!(
+        carrier_on_main(
+            &identity,
+            &chained(&[Some(bound_carrier(99, [3; 32])), None, None]),
+            &chain(None, &[])
+        ),
+        CarrierOnMain::Carried(CarriedPublication {
+            snapshot: 44,
+            parent: Some(43),
+            carrier_operation: Some(Uuid::from_u128(99)),
+        })
+    );
+    // Naming the operation is not evidence: the digest must match.
+    assert_eq!(
+        carrier_on_main(
+            &identity,
+            &chained(&[Some(bound_carrier(6, [9; 32])), None, None]),
+            &chain(None, &[])
+        ),
+        CarrierOnMain::Refused { snapshot: 44 }
+    );
+    // A legacy carrier is not the bound transport's: passed over, as the
+    // send builds on it today.
+    let mut legacy = bound_carrier(77, [3; 32]);
+    legacy["pgdatalake.ledger-id"] = json!("L");
+    assert_eq!(
+        carrier_on_main(
+            &identity,
+            &chained(&[Some(legacy), None, None]),
+            &chain(None, &[])
+        ),
+        clear
+    );
+    // Neither is a snapshot another writer left, even above a lost carrier
+    // of this ledger: the walk passes it over and finds the carrier below.
+    for other in [json!({"operation": "append"}), json!({})] {
+        let unstamped: TableMetadata = serde_json::from_value(json!({
+            "format-version": 2, "table-uuid": Uuid::from_u128(1),
+            "location": "s3://w/t", "current-schema-id": 0,
+            "schemas": [{"type": "struct", "schema-id": 0, "fields": []}],
+            "last-sequence-number": 3, "current-snapshot-id": 44,
+            "snapshots": [
+                {"snapshot-id": 44, "timestamp-ms": 0, "sequence-number": 3,
+                 "manifest-list": "s3://w/t/metadata/snap-44.avro",
+                 "parent-snapshot-id": 43, "summary": other},
+                {"snapshot-id": 43, "timestamp-ms": 1, "sequence-number": 2,
+                 "manifest-list": "s3://w/t/metadata/snap-43.avro",
+                 "parent-snapshot-id": 42, "summary": mine()},
+                {"snapshot-id": 42, "timestamp-ms": 2, "sequence-number": 1,
+                 "manifest-list": "s3://w/t/metadata/snap-42.avro"}
+            ]
+        }))
+        .unwrap();
+        assert_eq!(
+            carrier_on_main(&identity, &unstamped, &chain(None, &[])),
+            CarrierOnMain::Carried(CarriedPublication {
+                snapshot: 43,
+                parent: Some(42),
+                carrier_operation: Some(Uuid::from_u128(6)),
+            })
+        );
+        assert_eq!(
+            carrier_on_main(&identity, &unstamped, &chain(None, &[43])),
+            clear,
+            "a lost carrier this lineage verified ends the walk"
+        );
+    }
+    // An empty table has nothing to judge.
+    let empty: TableMetadata = serde_json::from_value(json!({
+        "format-version": 2, "table-uuid": Uuid::from_u128(1),
+        "location": "s3://w/t", "current-schema-id": 0,
+        "schemas": [{"type": "struct", "schema-id": 0, "fields": []}],
+        "last-sequence-number": 0, "current-snapshot-id": null, "snapshots": []
+    }))
+    .unwrap();
+    assert_eq!(carrier_on_main(&identity, &empty, &chain(None, &[])), clear);
 }
