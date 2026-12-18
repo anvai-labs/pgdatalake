@@ -391,18 +391,19 @@ recovery stands.
    table metadata `prepare` has already loaded, the dispatcher walks
    `main`'s ancestry from the head. The walk stops at the first snapshot
    this ledger has verified in this lineage, or at the enrollment anchor,
-   whichever it meets first. A certified carrier on the way whose
+   whichever it meets first. Only a carrier the bound transport stamped is
+   judged, because that is what a lost tail orphans. One whose
    `pgdatalake.input-sha256` equals the claim's input digest already holds
    exactly these members: the dispatcher finalizes against it with no POST,
    records the evidence the tail took, and the pin becomes certified. Any
-   other carrier on the way refuses the send with a named error.
-   With one writer per table, 04a's prerequisite, the head is this ledger's
-   own last publication or the anchor, so the walk stops at once and the
-   refusal cannot fire. A carrier that another writer lands on the table
-   is not attributable: from then on every send refuses, where [15 §4.3.2](../15-staged-writes-and-caching.md#432-legacy-segments-beside-bound-relations-the-two-remaining-gaps-201)
-   today lets the carrier through and freezes the reader. A fixture must
-   show that an ordinary send is never refused and that a foreign carrier
-   is. This stage adds SQL and ships as the first `0.1` to `0.2` upgrade
+   other on the way refuses the send with a named error. A carrier another
+   writer left is passed over, as the send builds on it today ([15 §4.3.2](../15-staged-writes-and-caching.md#432-legacy-segments-beside-bound-relations-the-two-remaining-gaps-201)).
+   With one writer of bound carriers per table, 04a's prerequisite, the
+   head is this ledger's own last publication or the anchor, so the walk
+   stops at once and the refusal cannot fire. A fixture must show that an
+   ordinary send is never refused, that another writer's carrier is passed
+   over, and that a bound carrier this ledger cannot attribute is refused.
+   This stage adds SQL and ships as the first `0.1` to `0.2` upgrade
    script.
 2. **Stamps.** A new bound carrier also carries
    `pgdatalake.send-ledger-id`, `pgdatalake.send-segment-ids` and
