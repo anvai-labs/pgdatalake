@@ -54,6 +54,7 @@
 #include "batch_fill.h"
 #include "cte_pred_pushdown.h"
 #include "pg_datalake_core.h"
+#include "read_planning.h"
 
 /*
  * COUNT(*) elision (spec 15 §6.6) is GATED OFF (spec 16, "COUNT must be
@@ -288,14 +289,11 @@ static int	lakehouse_reuse_metadata = PG_DATALAKE_REUSE_METADATA_AUTO;
 static bool lakehouse_cache_catalog_config = true;
 static int	lakehouse_reuse_max_bytes = PG_DATALAKE_REUSE_MAX_BYTES_DEFAULT;
 bool		lakehouse_parallel_small_ranges = false;
-static int	scan_parallelism = 4;
 int			lakehouse_range_prefetch_concurrency = 4;
 static int	lakehouse_decode_batch_rows = PG_DATALAKE_BATCH_ROWS_DEFAULT;
 int			lakehouse_read_window_growth = PG_DATALAKE_WINDOW_BUDGETED;
 bool		lakehouse_read_profile_enabled = false;
 bool		lakehouse_rowgroup_pruning = true;
-static double lakehouse_plan_rows_scale = 1.0;
-static double lakehouse_plan_rows_max = 1e12;
 
 static void
 assign_cache_capacity(int kb, void *extra)
@@ -501,7 +499,7 @@ lakehouse_fdw_plan_guc_init(void)
 	DefineCustomIntVariable("lakehouse.scan_parallelism",
 							"Maximum lakehouse scan participants including the leader.",
 							"Reserve one available CPU. Zero uses all remaining CPUs, one selects serial scans.",
-							&scan_parallelism, 4, 0, 1025,
+							&lakehouse_scan_parallelism, 4, 0, 1025,
 							PGC_USERSET, GUC_EXPLAIN, NULL, NULL, NULL);
 	DefineCustomIntVariable("lakehouse.range_prefetch_concurrency",
 							"Maximum concurrent bounded Parquet range-window requests per open file after continuation.",
@@ -613,55 +611,6 @@ lakehouse_fdw_plan_guc_init(void)
 	lakehouse_agg_pullup_guc_init();
 }
 
-#ifndef LAKEHOUSE_STOCK_FDW
-static bool
-count_aggregate_walker(Node *node, void *context)
-{
-	if (node == NULL)
-		return false;
-	if (IsA(node, Aggref))
-	{
-		Aggref	   *agg = (Aggref *) node;
-
-		return agg->aggstar;
-	}
-	return expression_tree_walker(node, count_aggregate_walker, context);
-}
-
-/*
- * Is this parse a trivial SELECT count(*) over exactly one relation with
- * no quals, by its range table? Its one caller is a managed table's size
- * (lakehouse_managed_rel_size). A managed count of that shape is usually
- * rewritten before it is planned (managed_count.c). The size is reached
- * where the rewrite is absent: the fallback that runs the ordinary
- * aggregate through SPI with the rewrite suppressed, an extension whose
- * count functions are not resolved, and a relation under row-level
- * security, whose security quals keep the count from being rewritten.
- * There a statistics walk would add a load-table request to a plan whose
- * request counts spec 16 has the count checks validate, so the shape is
- * declined. The foreign face's sizing keys on fdw_trivial_count_of
- * instead, the FROM clause the count path keys on (spec 23 §4). The
- * stock package builds neither the managed size nor this test.
- */
-static bool
-parse_is_trivial_count(Query *parse)
-{
-	if (parse->commandType != CMD_SELECT || parse->hasAggs == false)
-		return false;
-	if (list_length(parse->rtable) != 1 || parse->jointree == NULL ||
-		list_length(parse->jointree->fromlist) != 1 ||
-		parse->jointree->quals != NULL ||
-		parse->groupClause != NIL || parse->havingQual != NULL)
-		return false;
-	if (!IsA(linitial(parse->jointree->fromlist), RangeTblRef))
-		return false;
-	if (list_length(parse->targetList) != 1)
-		return false;
-	return expression_returns_set((Node *) parse->targetList) == false &&
-		count_aggregate_walker((Node *) parse->targetList, NULL);
-}
-#endif							/* !LAKEHOUSE_STOCK_FDW */
-
 /*
  * Collect an operator's estimate without retaining credential options or a
  * relation-only cache across plans. Provider unavailability and a missing
@@ -731,41 +680,82 @@ planner_metadata_rows(Oid foreigntableid, const char *selector, int64 *rows_out)
 	return available;
 }
 
+/*
+ * The foreign face's sizing strategies (read_planning.h).  The argument is
+ * the foreign table's OID; the snapshot is the query's selector for it.
+ *
+ * Dynamic statistics (spec 19 §6.5, stats tiering): the snapshot's own
+ * record count sizes the table, analyzed or not, so a table ANALYZE never
+ * touched is sized for a parallel scan too.
+ */
+static bool
+fdw_stats_rows(PlannerInfo *root, RelOptInfo *baserel, void *arg, int64 *rows)
+{
+	return lakehouse_stats_rel_rows(*(Oid *) arg,
+									query_snapshot_selector(root, baserel),
+									rows);
+}
+
+/*
+ * A count the count path serves plans no statistics walk and no metadata
+ * estimate: that path answers from the manifests, so the table's size is
+ * dead weight in either mode (spec 23 §4). fdw_trivial_count_of keys on the
+ * FROM clause, as the count path does, so a count through a pulled-up view
+ * or subquery is skipped too. The shared template's own decline
+ * (lakehouse_read_trivial_count) is narrower: a managed table's count
+ * through a subquery is an ordinary scan, and is sized.
+ */
+static bool
+fdw_count_elides(PlannerInfo *root, RelOptInfo *baserel)
+{
+	return fdw_trivial_count_of(root, baserel);
+}
+
+static bool
+fdw_dynamic_eligible(PlannerInfo *root, RelOptInfo *baserel, void *arg)
+{
+	return !fdw_count_elides(root, baserel);
+}
+
+static const LakehouseReadSizer fdw_dynamic_sizer = {
+	.eligible = fdw_dynamic_eligible,
+	.snapshot_rows = fdw_stats_rows,
+};
+
+/*
+ * The operator's metadata mode: a superuser's isolated profiling estimate,
+ * fetched from the provider at plan time.
+ */
+static bool
+fdw_metadata_eligible(PlannerInfo *root, RelOptInfo *baserel, void *arg)
+{
+	return superuser() && !fdw_count_elides(root, baserel);
+}
+
+static bool
+fdw_metadata_rows(PlannerInfo *root, RelOptInfo *baserel, void *arg,
+				  int64 *rows)
+{
+	return planner_metadata_rows(*(Oid *) arg,
+								 query_snapshot_selector(root, baserel), rows);
+}
+
+static const LakehouseReadSizer fdw_metadata_sizer = {
+	.eligible = fdw_metadata_eligible,
+	.snapshot_rows = fdw_metadata_rows,
+};
+
 void
 lakehouse_GetForeignRelSize(PlannerInfo *root, RelOptInfo *baserel,
 							Oid foreigntableid)
 {
 	bool		dynamic = lakehouse_stats_dynamic();
 
-	/*
-	 * Dynamic statistics (spec 19 §6.5, stats tiering): the snapshot's own
-	 * record count sizes the table, analyzed or not, so a table ANALYZE never
-	 * touched is sized for a parallel scan too. Same exclusions as the
-	 * operator's metadata mode below. A count the count path serves plans no
-	 * walk: that path answers from the manifests, and it keys on the FROM
-	 * clause, so a count through a pulled-up view or subquery is skipped too
-	 * (spec 23 §4).
-	 */
 	if (dynamic &&
-		baserel->reloptkind == RELOPT_BASEREL &&
-		(!OidIsValid(baserel->userid) || baserel->userid == GetUserId()) &&
-		!fdw_trivial_count_of(root, baserel))
+		lakehouse_read_size(root, baserel, &fdw_dynamic_sizer, &foreigntableid))
 	{
-		int64		rows;
-
-		if (lakehouse_stats_rel_rows(foreigntableid,
-									 query_snapshot_selector(root, baserel),
-									 &rows) &&
-			rows >= 0 && (double) rows <= lakehouse_plan_rows_max)
-		{
-			double		scaled = (double) rows * lakehouse_plan_rows_scale;
-
-			baserel->tuples = scaled;
-			baserel->pages = Max(1, (int) Min(scaled / 100.0,
-											  (double) INT_MAX));
-			set_baserel_size_estimates(root, baserel);
-			return;
-		}
+		set_baserel_size_estimates(root, baserel);
+		return;
 	}
 
 	/* Serving plans use the PostgreSQL catalog without origin I/O. */
@@ -776,34 +766,15 @@ lakehouse_GetForeignRelSize(PlannerInfo *root, RelOptInfo *baserel,
 	}
 
 	/*
-	 * Both optional estimates would fetch the same unfiltered inventory. The
-	 * metadata mode skips the counts the count path serves, as above.
+	 * Both optional estimates would fetch the same unfiltered inventory, so
+	 * metadata mode is consulted only when dynamic statistics are off.  A
+	 * declined or failed fetch keeps core's rows=1000 default (fail-safe).
 	 */
-	if (!dynamic && lakehouse_plan_rows_mode == PLAN_ROWS_METADATA && superuser() &&
-		baserel->reloptkind == RELOPT_BASEREL &&
-		(!OidIsValid(baserel->userid) || baserel->userid == GetUserId()) &&
-		!fdw_trivial_count_of(root, baserel))
+	if (!dynamic && lakehouse_plan_rows_mode == PLAN_ROWS_METADATA &&
+		lakehouse_read_size(root, baserel, &fdw_metadata_sizer, &foreigntableid))
 	{
-		int64		rows;
-
-		if (planner_metadata_rows(foreigntableid,
-								  query_snapshot_selector(root, baserel), &rows) &&
-			(double) rows <= lakehouse_plan_rows_max)
-		{
-			double		scaled = (double) rows * lakehouse_plan_rows_scale;
-
-			/*
-			 * tuples drives set_baserel_size_estimates (quals selectivity
-			 * applies on top); pages feeds the foreign-scan cost in
-			 * GetForeignPaths (~100 rows per page-equivalent)
-			 */
-			baserel->tuples = scaled;
-			baserel->pages = Max(1, (int) Min(scaled / 100.0,
-											  (double) INT_MAX));
-			set_baserel_size_estimates(root, baserel);
-			return;
-		}
-		/* fall through: fail-safe keeps core's rows=1000 default */
+		set_baserel_size_estimates(root, baserel);
+		return;
 	}
 
 	/*
@@ -814,107 +785,16 @@ lakehouse_GetForeignRelSize(PlannerInfo *root, RelOptInfo *baserel,
 	 */
 }
 
-#ifndef LAKEHOUSE_STOCK_FDW
-/*
- * Dynamic statistics for a managed table (spec 19 §6.5, stats tiering): its
- * data is Iceberg, so the snapshot's record count sizes it exactly as
- * lakehouse_GetForeignRelSize sizes a foreign table, analyzed or not. Called
- * from build_simple_rel_hook, after core took pg_class's count (or the access
- * method's unanalyzed default of 1,000 rows) and before
- * set_baserel_size_estimates applies the quals. The same exclusions as the
- * foreign table's. The snapshot is the scan's: the attach row's pin when it
- * has one, else the current snapshot (a managed table takes no time-travel
- * selector). Whatever the snapshot cannot answer keeps core's estimate.
- */
-void
-lakehouse_managed_rel_size(PlannerInfo *root, RelOptInfo *rel,
-						   RangeTblEntry *rte)
-{
-	int64		rows;
-
-	if (rel->reloptkind != RELOPT_BASEREL ||
-		rte->inh || rte->tablesample != NULL ||
-		(OidIsValid(rel->userid) && rel->userid != GetUserId()) ||
-		parse_is_trivial_count(root->parse))
-		return;
-	if (lakehouse_stats_rel_rows(rte->relid, NULL, &rows) &&
-		rows >= 0 && (double) rows <= lakehouse_plan_rows_max)
-	{
-		double		scaled = (double) rows * lakehouse_plan_rows_scale;
-
-		rel->tuples = scaled;
-		rel->pages = Max(1, (int) Min(scaled / 100.0, (double) INT_MAX));
-	}
-}
-#endif
-
-/*
- * Compute the limit once per partial scan candidate. A PostgreSQL setting
- * supplied by an operator keeps its worker-count semantics, even when
- * explicitly set to the built-in default. Never modify the core GUC.
- */
-int
-lakehouse_scan_worker_limit(void)
-{
-	bool		explicit_pg;
-	int			participants;
-	int			workers;
-
-	if (max_parallel_workers_per_gather == 0 || scan_parallelism == 1)
-		return 0;
-
-	explicit_pg = find_option("max_parallel_workers_per_gather", false, false, ERROR)->source != PGC_S_DEFAULT;
-
-	/* Reserve one CPU for the OS and one participant for the leader. */
-	participants = pg_datalake_available_parallelism() - 1;
-	participants = Max(1, participants);
-	if (scan_parallelism > 0)
-		participants = Min(participants, scan_parallelism);
-	workers = Min(participants - 1, max_parallel_workers);
-	if (explicit_pg)
-		workers = Min(workers, max_parallel_workers_per_gather);
-	return workers;
-}
-
-/*
- * The number of processes a partial path's work is spread over.  Mirrors
- * core's get_parallel_divisor (costsize.c), which is not exported: the
- * leader's share shrinks as workers are added.  Shared with managed_scan.c.
- */
-double
-lakehouse_parallel_divisor(Path *path)
-{
-	double		parallel_divisor = path->parallel_workers;
-
-	if (parallel_leader_participation)
-	{
-		double		leader_contribution = 1.0 - (0.3 * path->parallel_workers);
-
-		if (leader_contribution > 0)
-			parallel_divisor += leader_contribution;
-	}
-	return parallel_divisor;
-}
-
-/* Serial foreign scan, also used before paths exist for CTE costing. */
-Cost
-lakehouse_foreign_scan_cost(double rows, BlockNumber pages)
-{
-	return 10.0 * pages + 10.0 * rows * cpu_operator_cost;
-}
-
 void
 lakehouse_GetForeignPaths(PlannerInfo *root, RelOptInfo *baserel,
 						  Oid foreigntableid)
 {
 	ForeignPath *path;
-	Cost		total_cost;
+	LakehouseReadCost cost;
+	LakehousePartialShape shape;
 
-	/*
-	 * One simple scan path; no pushdown yet (quals evaluated locally by the
-	 * executor — doc 06 §4 pushdown lands as its own slice).
-	 */
-	total_cost = lakehouse_foreign_scan_cost(baserel->rows, baserel->pages);
+	/* The shared read model prices the scan (read_planning.h). */
+	cost = lakehouse_read_cost(baserel->rows, baserel->pages);
 
 	/*
 	 * Parameterized by the relation's lateral references, as core's SeqScan
@@ -927,7 +807,7 @@ lakehouse_GetForeignPaths(PlannerInfo *root, RelOptInfo *baserel,
 
 		path = create_foreignscan_path(root, baserel, NULL,
 									   ppi ? ppi->ppi_rows : baserel->rows, 0,
-									   0.0, total_cost,
+									   cost.startup_cost, cost.total_cost,
 									   NIL, baserel->lateral_relids, NULL,
 									   NIL, NIL);
 	}
@@ -974,57 +854,23 @@ lakehouse_GetForeignPaths(PlannerInfo *root, RelOptInfo *baserel,
 	if (fdw_trivial_count_of(root, baserel))
 		return;
 
+	/*
+	 * The shared model decides whether and how wide (a small table still gets
+	 * one worker for Parallel Hash; read_planning.c).  The serial path above
+	 * stays parallel_safe = false, so workers never run without the leader's
+	 * DSM plan export.  parallel_aware: workers get the DSM hook and claim
+	 * tasks atomically.
+	 */
+	if (lakehouse_read_partial_shape(baserel, &shape))
 	{
-		int			worker_limit = lakehouse_scan_worker_limit();
-		int			parallel_workers;
-		bool		small_partial = false;
+		ForeignPath *partial;
 
-		parallel_workers = compute_parallel_worker(baserel, baserel->pages, -1,
-												   worker_limit);
-		if (parallel_workers == 0 &&
-			worker_limit > 0 &&
-			baserel->rel_parallel_workers != 0)
-		{
-			/*
-			 * Small foreign tables (below min_parallel_table_scan_size) still
-			 * need a parallel-aware partial path so a larger parallel fact
-			 * scan can join them via Parallel Hash Join (joinpath.c requires
-			 * innerrel->partial_pathlist != NIL for Parallel Hash, while the
-			 * serial path above must stay parallel_safe = false so workers
-			 * never run without the leader's DSM plan export).
-			 *
-			 * Keep total_cost undivided by parallel_divisor: a standalone
-			 * scan or aggregate on this small table then strictly prefers the
-			 * serial path (Gather adds parallel_setup_cost on top of the full
-			 * scan cost), while dividing rows by divisor lets
-			 * final_cost_hashjoin recover the exact full inner row count for
-			 * ExecChooseHashTableSize().
-			 */
-			parallel_workers = 1;
-			small_partial = true;
-		}
-		if (parallel_workers > 0)
-		{
-			ForeignPath *partial;
-			double		divisor;
-
-			partial = create_foreignscan_path(root, baserel, NULL,
-											  baserel->rows, 0,
-											  0.0, total_cost,
-											  NIL, NULL, NULL, NIL, NIL);
-			partial->path.parallel_workers = parallel_workers;
-
-			/*
-			 * parallel_aware: workers get the DSM hook and claim tasks
-			 * atomically
-			 */
-			partial->path.parallel_aware = true;
-			divisor = lakehouse_parallel_divisor(&partial->path);
-			partial->path.rows = clamp_row_est(baserel->rows / divisor);
-			partial->path.total_cost = small_partial ? total_cost :
-				total_cost / divisor;
-			add_partial_path(baserel, &partial->path);
-		}
+		partial = create_foreignscan_path(root, baserel, NULL,
+										  baserel->rows, 0,
+										  cost.startup_cost, cost.total_cost,
+										  NIL, NULL, NULL, NIL, NIL);
+		lakehouse_read_cost_partial(&partial->path, baserel, cost, &shape);
+		add_partial_path(baserel, &partial->path);
 	}
 }
 
@@ -1386,19 +1232,6 @@ TranslateQual(Expr *expr, TupleDesc tupdesc, Index bound_relid)
 		return psprintf("{\"op\":\"%s\",\"field\":%s,\"value\":%s}",
 						json_op, buf.data, value_buf);
 	}
-}
-
-/*
- * Single shared rows -> relpages heuristic (100 rows/page, clamped to
- * INT_MAX because pg_class.relpages is int32).  Used by fdw_plan.c,
- * fdw_analyze.c, and tableam.c.
- */
-BlockNumber
-lakehouse_relpages_from_rows(double rows)
-{
-	if (rows <= 0)
-		return 0;
-	return (BlockNumber) Max(1, (int) Min(rows / 100.0, (double) INT_MAX));
 }
 
 /*

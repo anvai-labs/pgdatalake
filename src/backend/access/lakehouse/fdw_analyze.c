@@ -50,6 +50,7 @@
 #include "batch_fill.h"
 #include "lakehouse_fdw.h"
 #include "pg_datalake_core.h"
+#include "read_planning.h"
 
 #define ANALYZE_BUDGET_DEFAULT_MB 64
 #define ANALYZE_BUDGET_MIN_MB 1

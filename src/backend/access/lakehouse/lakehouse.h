@@ -185,7 +185,6 @@ extern List *lakehouse_clauses_of_rel(List *clauses, Index relid);
 extern char *lakehouse_build_predicate_json(TupleDesc tupdesc,
 											List *scan_clauses, Index bound_relid);
 extern List *lakehouse_projection_attrs(Bitmapset *used_attrs);
-extern BlockNumber lakehouse_relpages_from_rows(double rows);
 
 /*
  * Executor-checked role for managed-table admission (managed_identity.c):

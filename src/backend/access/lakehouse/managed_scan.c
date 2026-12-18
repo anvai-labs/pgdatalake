@@ -41,6 +41,7 @@
 #include "lakehouse.h"
 #include "lakehouse_fdw.h"
 #include "lakehouse_tableam.h"
+#include "read_planning.h"
 
 static set_rel_pathlist_hook_type prev_set_rel_pathlist_hook = NULL;
 static bool lakehouse_managed_scan_registered = false;
@@ -98,12 +99,13 @@ static void lakehouse_managed_explain_custom_scan(CustomScanState *node,
 												  ExplainState *es);
 static CustomPath *lakehouse_managed_make_path(PlannerInfo *root,
 											   RelOptInfo *rel,
-											   Cost startup_cost,
-											   Cost total_cost,
+											   LakehouseReadCost cost,
 											   char *pred_json,
 											   List *projection_attrs,
 											   bool cut_candidate);
 static void lakehouse_managed_confine_parallel(RelOptInfo *rel);
+static void lakehouse_managed_price_plain_reads(RelOptInfo *rel);
+static void lakehouse_managed_retire_dominated_reads(RelOptInfo *rel);
 static Size lakehouse_managed_estimate_dsm(CustomScanState *node,
 										   ParallelContext *pcxt);
 static void lakehouse_managed_initialize_dsm(CustomScanState *node,
@@ -186,8 +188,8 @@ lakehouse_managed_set_rel_pathlist(PlannerInfo *root,
 	int			n_visible = 0;
 	int			i;
 	CustomPath *cpath;
-	Cost		startup_cost = 0.0;
-	Cost		total_cost;
+	LakehouseReadCost cost;
+	LakehousePartialShape shape;
 	bool		narrows;
 	bool		parallel_ok;
 	bool		bound;
@@ -225,6 +227,14 @@ lakehouse_managed_set_rel_pathlist(PlannerInfo *root,
 	 * instead of running.
 	 */
 	lakehouse_managed_confine_parallel(rel);
+
+	/*
+	 * Every read of a managed table is priced by the shared model, the plain
+	 * TableAM scan included, before any decline below keeps it as the only
+	 * read: join costing above this relation then sees what the foreign face
+	 * would show for the same snapshot.
+	 */
+	lakehouse_managed_price_plain_reads(rel);
 
 	/*
 	 * An appendrel member (a UNION ALL arm, an inheritance or partition
@@ -351,10 +361,10 @@ lakehouse_managed_set_rel_pathlist(PlannerInfo *root,
 	}
 
 	/*
-	 * Prefer CustomScan over unpruned SeqScan by discounting I/O & CPU.
+	 * The shared read model prices the scan exactly as it prices the foreign
+	 * face's (read_planning.h): the same snapshot read costs the same.
 	 */
-	total_cost = (rel->pages * seq_page_cost * 0.9) +
-		(rel->tuples * cpu_tuple_cost * 0.9);
+	cost = lakehouse_read_cost(rel->rows, rel->pages);
 
 	/*
 	 * The parallel twin (spec 22 follow-up Slice 2): the same read, claimed
@@ -363,59 +373,22 @@ lakehouse_managed_set_rel_pathlist(PlannerInfo *root,
 	 * run alongside the main query, so writes to this table can appear while
 	 * the scan is under way, and only the leader would see them.
 	 */
-	if (parallel_ok)
+	if (parallel_ok && lakehouse_read_partial_shape(rel, &shape))
 	{
-		int			worker_limit = lakehouse_scan_worker_limit();
-		int			parallel_workers =
-			compute_parallel_worker(rel, rel->pages, -1,
-									worker_limit);
-		bool		small_partial = false;
+		CustomPath *ppath = lakehouse_managed_make_path(root, rel, cost,
+														pred_json,
+														projection_attrs, false);
 
-		if (parallel_workers == 0 &&
-			worker_limit > 0 &&
-			rel->rel_parallel_workers != 0)
-		{
-			/*
-			 * Mirror fdw_plan.c: a small managed table below
-			 * min_parallel_table_scan_size still needs a 1-worker
-			 * parallel-aware partial path so a larger parallel scan can join
-			 * it via Parallel Hash Join without exposing a parallel-unsafe
-			 * plain scan inside a Gather.  Keep total_cost undivided so
-			 * standalone scans and aggregates stay serial.
-			 */
-			parallel_workers = 1;
-			small_partial = true;
-		}
-		if (parallel_workers > 0)
-		{
-			CustomPath *ppath = lakehouse_managed_make_path(root, rel, startup_cost,
-															total_cost, pred_json,
-															projection_attrs, false);
-			double		divisor;
-
-			ppath->path.parallel_aware = true;
-			ppath->path.parallel_safe = true;
-			ppath->path.parallel_workers = parallel_workers;
-
-			/*
-			 * A partial path is costed per process, as core's own scan
-			 * costers do: divide rows by the parallel divisor so
-			 * final_cost_hashjoin recovers exact full inner rows, and divide
-			 * run cost only when compute_parallel_worker sized the table
-			 * above min_parallel_table_scan_size.
-			 */
-			divisor = lakehouse_parallel_divisor(&ppath->path);
-			ppath->path.rows = clamp_row_est(rel->rows / divisor);
-			ppath->path.total_cost = small_partial ? total_cost :
-				startup_cost + (total_cost - startup_cost) / divisor;
-			add_partial_path(rel, &ppath->path);
-		}
+		ppath->path.parallel_safe = true;
+		lakehouse_read_cost_partial(&ppath->path, rel, cost, &shape);
+		add_partial_path(rel, &ppath->path);
 	}
 
 	if (narrows)
 	{
-		cpath = lakehouse_managed_make_path(root, rel, startup_cost, total_cost,
+		cpath = lakehouse_managed_make_path(root, rel, cost,
 											pred_json, projection_attrs, bound);
+		lakehouse_managed_retire_dominated_reads(rel);
 		add_path(rel, &cpath->path);
 	}
 
@@ -429,7 +402,7 @@ lakehouse_managed_set_rel_pathlist(PlannerInfo *root,
  */
 static CustomPath *
 lakehouse_managed_make_path(PlannerInfo *root, RelOptInfo *rel,
-							Cost startup_cost, Cost total_cost,
+							LakehouseReadCost cost,
 							char *pred_json, List *projection_attrs, bool cut_candidate)
 {
 	CustomPath *cpath = makeNode(CustomPath);
@@ -453,14 +426,113 @@ lakehouse_managed_make_path(PlannerInfo *root, RelOptInfo *rel,
 	cpath->path.rows = cpath->path.param_info ?
 		cpath->path.param_info->ppi_rows : rel->rows;
 	cpath->path.pathkeys = NIL;
-	cpath->path.startup_cost = startup_cost;
-	cpath->path.total_cost = total_cost;
+	cpath->path.startup_cost = cost.startup_cost;
+	cpath->path.total_cost = cost.total_cost;
 	cpath->flags = 0;
 	cpath->custom_paths = NIL;
 	cpath->custom_private = list_make3(makeString(pred_json ? pred_json : ""),
 									   projection_attrs, makeBoolean(cut_candidate));
 	cpath->methods = &lakehouse_managed_path_methods;
 	return cpath;
+}
+
+/*
+ * Owner policy (read_planning.h): the plain TableAM scan of a managed table
+ * is the same snapshot read through the same core reader as the CustomScan
+ * and the foreign face's scan, only unprojected and unpruned, so it costs
+ * what the shared model says rather than core's heap-page estimate (which
+ * priced it below any lakehouse read and forced the CustomScan to be
+ * discounted to compete).  The list is rebuilt through add_path because it
+ * is ordered by cost.  Other plain paths (TID point and range scans) keep
+ * core's estimate: they do not read the whole snapshot.
+ */
+static void
+lakehouse_managed_price_plain_reads(RelOptInfo *rel)
+{
+	List	   *paths = rel->pathlist;
+	LakehouseReadCost cost = lakehouse_read_cost(rel->rows, rel->pages);
+	ListCell   *lc;
+
+	rel->pathlist = NIL;
+	foreach(lc, paths)
+	{
+		Path	   *path = (Path *) lfirst(lc);
+
+		if (path->pathtype == T_SeqScan)
+		{
+			path->startup_cost = cost.startup_cost;
+			path->total_cost = cost.total_cost;
+		}
+		add_path(rel, path);
+	}
+	list_free(paths);
+}
+
+/*
+ * Owner policy: a narrowing CustomScan dominates the plain scan it narrows.
+ * Both read the same snapshot at the same shared-model cost, but the
+ * CustomScan projects and prunes, so it never does more work; at equal cost
+ * add_path would keep whichever came first, so the plain scan is retired
+ * explicitly.  Both carry the relation's lateral references as their only
+ * parameterization, so the retired scan is never the sole path for an outer
+ * relation set.
+ */
+static void
+lakehouse_managed_retire_dominated_reads(RelOptInfo *rel)
+{
+	List	   *kept = NIL;
+	ListCell   *lc;
+
+	foreach(lc, rel->pathlist)
+	{
+		Path	   *path = (Path *) lfirst(lc);
+
+		if (path->pathtype != T_SeqScan)
+			kept = lappend(kept, path);
+	}
+	list_free(rel->pathlist);
+	rel->pathlist = kept;
+}
+
+/*
+ * The managed face's sizing strategy (read_planning.h, spec 19 §6.5): its
+ * data is Iceberg, so the snapshot's record count sizes it exactly as the
+ * foreign face's is sized, analyzed or not.  The snapshot is the scan's: the
+ * attach row's pin when it has one, else the current snapshot (a managed
+ * table takes no time-travel selector).  An inheritance parent and a
+ * TABLESAMPLE read are declined.  The argument is the range-table entry.
+ */
+static bool
+managed_size_eligible(PlannerInfo *root, RelOptInfo *rel, void *arg)
+{
+	RangeTblEntry *rte = (RangeTblEntry *) arg;
+
+	return !rte->inh && rte->tablesample == NULL;
+}
+
+static bool
+managed_snapshot_rows(PlannerInfo *root, RelOptInfo *rel, void *arg,
+					  int64 *rows)
+{
+	return lakehouse_stats_rel_rows(((RangeTblEntry *) arg)->relid, NULL, rows);
+}
+
+static const LakehouseReadSizer managed_sizer = {
+	.eligible = managed_size_eligible,
+	.snapshot_rows = managed_snapshot_rows,
+};
+
+/*
+ * Called from build_simple_rel_hook (fdw_stats.c), after core took pg_class's
+ * count (or the access method's unanalyzed default of 1,000 rows) and before
+ * set_baserel_size_estimates applies the quals.  Whatever the snapshot cannot
+ * answer keeps core's estimate.
+ */
+void
+lakehouse_managed_rel_size(PlannerInfo *root, RelOptInfo *rel,
+						   RangeTblEntry *rte)
+{
+	(void) lakehouse_read_size(root, rel, &managed_sizer, rte);
 }
 
 /*

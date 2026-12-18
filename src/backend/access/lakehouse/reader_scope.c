@@ -45,6 +45,7 @@
 #include "utils/guc.h"
 
 #include "lakehouse_fdw.h"
+#include "read_planning.h"
 
 typedef struct ReaderScope
 {

@@ -8,6 +8,8 @@
 #define LAKEHOUSE_TABLEAM_H
 
 #include "postgres.h"
+#include "nodes/parsenodes.h"
+#include "nodes/pathnodes.h"
 #include "nodes/primnodes.h"
 #include "port/atomics.h"
 #include "utils/relcache.h"
@@ -223,6 +225,10 @@ extern char *lakehouse_export_scan_plan(TableScanDesc scan, bool *has_session,
 										char *errbuf, size_t errlen);
 extern bool lakehouse_scan_parallel_capable(TableScanDesc scan);
 extern bool lakehouse_table_needs_serial_read(Oid relid);
+
+/* managed_scan.c: the managed face's sizing strategy (read_planning.h) */
+extern void lakehouse_managed_rel_size(PlannerInfo *root, RelOptInfo *rel,
+									   RangeTblEntry *rte);
 extern void lakehouse_scan_set_claim(TableScanDesc scan, pg_atomic_uint32 *claim_next);
 extern TableScanDesc lakehouse_begin_managed_custom_scan(Relation rel,
 														 Snapshot snapshot,

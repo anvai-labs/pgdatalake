@@ -293,6 +293,62 @@ SELECT id FROM parity_cow WHERE id > 5 FOR UPDATE;
 EXPLAIN (COSTS OFF)
 SELECT id, grp, val FROM parity_cow;
 
+-- ============================================================
+-- Shared read model (read_planning.h): a read of a managed table is priced
+-- exactly as a read of a foreign table, 10 * pages + 10 * rows *
+-- cpu_operator_cost, by the one function both faces call.  That holds for
+-- the CustomScan and for the plain TableAM Seq Scan the managed face keeps
+-- (both read the same snapshot through the same reader); core's heap terms
+-- (seq_page_cost, cpu_tuple_cost) do not enter it.  With equal costs the
+-- narrowing CustomScan still replaces the plain scan (the Slice 4 plans
+-- above), because the managed face retires the scan it dominates.
+-- ============================================================
+CREATE FUNCTION parity_read_cost(q text, OUT node text, OUT plan_rows numeric,
+                                 OUT total numeric)
+LANGUAGE plpgsql AS $$
+DECLARE
+    plan json;
+BEGIN
+    EXECUTE 'EXPLAIN (FORMAT JSON) ' || q INTO plan;
+    node := plan->0->'Plan'->>'Node Type';
+    plan_rows := (plan->0->'Plan'->>'Plan Rows')::numeric;
+    total := (plan->0->'Plan'->>'Total Cost')::numeric;
+END $$;
+
+CREATE TEMP TABLE parity_reads (label text, q text);
+INSERT INTO parity_reads VALUES
+    ('custom scan', 'SELECT * FROM parity_cow WHERE id = 1'),
+    ('plain scan',  'SELECT id FROM parity_staged WHERE id > 5');
+
+-- The model at the defaults.
+CREATE TEMP TABLE parity_at_default AS
+SELECT r.label, c.node, c.plan_rows, c.total
+FROM parity_reads r, parity_read_cost(r.q) c;
+SELECT * FROM parity_at_default ORDER BY label;
+
+-- Its per-row term: raising cpu_operator_cost by 0.0975 (0.0025 -> 0.1)
+-- moves each total by exactly 10 * rows * 0.0975 (EXPLAIN rounds costs to
+-- two decimals, so the model's figure is rounded the same way).
+SET cpu_operator_cost = 0.1;
+SELECT d.label, c.total - d.total AS moved,
+       c.total - d.total = round(10 * d.plan_rows * 0.0975, 2) AS as_modelled
+FROM parity_at_default d
+JOIN parity_reads r USING (label), parity_read_cost(r.q) c
+ORDER BY d.label;
+RESET cpu_operator_cost;
+
+-- Core's heap terms are not part of it: the totals do not move.
+SET seq_page_cost = 7;
+SET cpu_tuple_cost = 0.5;
+SELECT r.label, c.node, c.total
+FROM parity_reads r, parity_read_cost(r.q) c ORDER BY r.label;
+RESET seq_page_cost;
+RESET cpu_tuple_cost;
+
+DROP TABLE parity_at_default;
+DROP TABLE parity_reads;
+DROP FUNCTION parity_read_cost(text);
+
 
 -- Slice 2: FDW IMPORT FOREIGN SCHEMA wiring (not 0A000)
 -- ============================================================
