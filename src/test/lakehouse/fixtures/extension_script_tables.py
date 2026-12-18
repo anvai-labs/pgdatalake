@@ -8,12 +8,13 @@ check; this static pass covers the install script too.
 
 The reader keeps statement text only. It drops line comments, nested block
 comments, standard and E'' strings (with doubled quotes, backslash escapes,
-and an E'' string's continuation across a newline), dollar-quoted bodies
-(tags may contain digits and non-ASCII letters) and psql
+and an E'' string's continuation, by the lexer's quotecontinue rule),
+dollar-quoted bodies (tags may contain digits and non-ASCII letters) and psql
 meta-commands (from a backslash outside a literal to the end of its line,
 as psql reads them), leaving a placeholder for each so that neighbouring
 tokens never join. A double-quoted identifier is kept as a placeholder
-identifier. An unterminated string, identifier, comment or dollar body is
+identifier; a plain identifier is read whole, by the lexer's ident_start and
+ident_cont classes, so that a $ or a quote inside one starts nothing. An unterminated string, identifier, comment or dollar body is
 an error, never a silent pass.
 
 Not covered statically: a CREATE TABLE inside CREATE SCHEMA ... or inside a
@@ -29,8 +30,12 @@ import re
 import sys
 
 TAG = re.compile(r"\$(?:[A-Za-z_\u0080-\U0010ffff][A-Za-z0-9_\u0080-\U0010ffff]*)?\$")
-# a string constant continues after whitespace that holds a newline
-CONTINUATION = re.compile(r"[ \t\r\f]*\n\s*'")
+# scan.l's quotecontinue: whitespace or -- comments, a newline, then spaces,
+# newlines or whole comment lines, then the next part's quote
+CONTINUATION = re.compile(r"(?:[ \t\f\v]|--[^\n\r]*)*[\n\r]"
+                          r"(?:[ \t\n\r\f\v]|--[^\n\r]*[\n\r])*'")
+# scan.l's ident_start and ident_cont (any non-ASCII character counts)
+IDENT = re.compile(r"[A-Za-z_\u0080-\U0010ffff][A-Za-z0-9_$\u0080-\U0010ffff]*")
 CREATE_TABLE = re.compile(
     r"\s*CREATE\s+(?:(?:GLOBAL|LOCAL)\s+)?(?:(?:UNLOGGED|TEMPORARY|TEMP)\s+)?"
     r"TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?([^\s(]+)", re.I)
@@ -39,10 +44,6 @@ USING_HEAP = re.compile(r"\bUSING\s+heap\b", re.I)
 
 class Unterminated(ValueError):
     pass
-
-
-def _word_char(c):
-    return c.isalnum() or c == "_"
 
 
 def statement_text(s):
@@ -68,7 +69,7 @@ def statement_text(s):
                 else:
                     i += 1
             out.append(" ")
-        elif c in "eE" and s[i + 1:i + 2] == "'" and not (i and _word_char(s[i - 1])):
+        elif c in "eE" and s[i + 1:i + 2] == "'":
             i += 2
             while True:
                 if i >= n:
@@ -112,7 +113,7 @@ def statement_text(s):
                 else:
                     i += 1
             out.append(' "q" ')
-        elif c == "$" and not (i and _word_char(s[i - 1])) and TAG.match(s, i):
+        elif c == "$" and TAG.match(s, i):
             tag = TAG.match(s, i).group(0)
             j = s.find(tag, i + len(tag))
             if j < 0:
@@ -123,6 +124,10 @@ def statement_text(s):
             j = s.find("\n", i)
             i = n if j < 0 else j
             out.append(" ")
+        elif IDENT.match(s, i) and not (c in "eE" and s[i + 1:i + 2] == "'"):
+            word = IDENT.match(s, i).group(0)   # an E'' prefix is a word of its own
+            out.append(word)
+            i += len(word)
         else:
             out.append(c)
             i += 1
@@ -180,6 +185,21 @@ CASES = [
     ("SELECT a$b$c FROM t; CREATE TABLE u (x int);", 1, 1),
     ("COMMENT ON TABLE a IS E'a'\n'\\''; CREATE TABLE t (x int);", 1, 1),
     ("COMMENT ON TABLE a IS 'a'\n'b;c'; CREATE TABLE t (x int) USING heap;", 1, 0),
+    ("COMMENT ON TABLE a IS E'a' -- c\n'\\''; CREATE TABLE t (x int);", 1, 1),
+    ("COMMENT ON TABLE a IS E'a'\n-- c\n'\\''; CREATE TABLE t (x int);", 1, 1),
+    ("COMMENT ON TABLE a IS E'a'\r'\\''; CREATE TABLE t (x int);", 1, 1),
+    ("COMMENT ON TABLE a IS E'a'\v\n'\\''; CREATE TABLE t (x int);", 1, 1),
+    ("COMMENT ON TABLE a IS E'a' -- c\n\n  -- d\n  '\\''; CREATE TABLE t (x int);", 1, 1),
+    ("COMMENT ON TABLE a IS E'a'\n    '\\''; CREATE TABLE t (x int);", 1, 1),
+    ("COMMENT ON TABLE a IS E'a'\n\n'\\''; CREATE TABLE t (x int);", 1, 1),
+    ("COMMENT ON TABLE a IS E'a'   \n'\\''; CREATE TABLE t (x int);", 1, 1),
+    ("COMMENT ON TABLE a IS E'a' /* c */\n'b'; CREATE TABLE t (x int);", 1, 1),
+    ("SELECT a$$b$$ FROM t; CREATE TABLE u (x int);", 1, 1),
+    ("SELECT x\u20ac$a$ FROM t; CREATE TABLE u (x int);", 1, 1),
+    ("SELECT $$a$$$$b$$; CREATE TABLE t (x int) USING heap;", 1, 0),
+    ("CREATE FUNCTION f() RETURNS void AS $a\u00e9$ SELECT 1; CREATE TABLE x (y int); $a\u00e9$"
+     " LANGUAGE sql; CREATE TABLE t (x int) USING heap;", 1, 0),
+    ("SELECT U&'d\\0061t\\+000061'; CREATE TABLE t (x int);", 1, 1),
     ("CREATE FUNCTION f() RETURNS void AS $\u00e9$ SELECT 1; CREATE TABLE x (y int); $\u00e9$"
      " LANGUAGE sql; CREATE TABLE t (x int) USING heap;", 1, 0),
 ]
@@ -189,6 +209,8 @@ UNTERMINATED = [
     "CREATE TABLE \"open (x int);",
     "/* open /* nested */ CREATE TABLE t (x int);",
     "CREATE FUNCTION f() AS $fn$ body; CREATE TABLE t (x int);",
+    # a block comment ends a continuation (scan.l), so the escape is not one
+    "COMMENT ON TABLE a IS E'a' /* c */\n'\\''; CREATE TABLE t (x int);",
 ]
 
 
