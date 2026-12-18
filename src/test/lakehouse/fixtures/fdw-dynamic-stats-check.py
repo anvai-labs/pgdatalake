@@ -770,6 +770,21 @@ def main():
                     (configs, loads), _ = catalog_ledger("EXPLAIN SELECT count(label) FROM pdim")
                     assert loads == 1, ("an aggregate that reads the rows is walked", loads)
 
+                    # A count the count path does not serve runs a scan, and
+                    # is sized like any scan. Until #438 the range-table test
+                    # also declined the first five of these, and left their
+                    # scan to the estimate without a walk (pg_class's, else
+                    # the 1,000-row default).
+                    unserved = ("SELECT count(*) FILTER (WHERE true) FROM pdim",
+                                "SELECT count(*) FROM pdim OFFSET 1",
+                                "SELECT count(*) + 1 FROM pdim",
+                                "SELECT DISTINCT count(*) FROM pdim",
+                                "SELECT count(*) FROM pdim GROUP BY ()",
+                                "SELECT count(*) FROM pdim WHERE label = 'x'")
+                    for shape in unserved:
+                        (configs, loads), _ = catalog_ledger(f"EXPLAIN {shape}")
+                        assert loads == 1, ("a count that runs a scan is sized", shape, loads)
+
                     # The operator's metadata mode skips the same counts: its
                     # estimate is a superuser's, and no count the count path
                     # serves is estimated, while a plain read's table is.
@@ -806,7 +821,8 @@ def main():
                                                      "bind_dml": 2, "caught_error": 3,
                                                      "cursor_rows": [1, 0], "count_cursor": [0, 1],
                                                      "count_cursor_subquery": [0, 1],
-                                                     "count_plans_no_walk": 0}
+                                                     "count_plans_no_walk": 0,
+                                                     "counts_that_scan_are_sized": 6}
 
                 # The metadata moved with that commit; the recording did not.
                 assert scan_rows(name, RECORDED, "SELECT k FROM wide") == ROWS
