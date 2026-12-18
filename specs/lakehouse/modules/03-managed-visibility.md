@@ -590,7 +590,9 @@ Bounds:
   one. That kept segment is then sent again and its rows read twice.
 - The check is the legacy path's. A bound-transport attempt (04b) whose
   claim was lost with the tail is not covered: its carriers name no ledger
-  and no segments, and a new claim sends the segments again.
+  and no segments, and a new claim sends the segments again. The bound read
+  then stays at its last certified pin below that carrier
+  ([04b, "A lost tail on a bound table"](04b-scoped-send-admission.md#a-lost-tail-on-a-bound-table)).
 - Recovery does not move the segment identity past the lost stretch's ids.
   Reissued ids keep meeting the lost carriers until the identity passes
   them; each such publish hashes the ledger rows the carrier lists and
