@@ -38,6 +38,7 @@ discoverability): [catalog definition and admission](01a-catalog-contract.md) (0
 [Arrow transformations and host responsibilities](06g-arrow-transforms.md) (01/02/05/06/08),
 [Lake I/O layering, Arrow contract and partition transforms](06h-lake-io-frame.md) (01/02/05/06/08),
 [lake compute topology: writer, readers and fan-out](06i-lake-compute-topology.md) (03/04/06),
+[elastic warehouse execution: cache scope, affinity and the process boundary](06j-elastic-warehouse-execution.md) (01/02/06/08),
 [release contract](06a-release-contract.md) (06),
 [scoped read handoff](06b-scoped-read-handoff.md) (06),
 [governed published read](06c-governed-published-read.md) (06),
