@@ -142,14 +142,14 @@ def parse_rules(text):
     `| area | `path`, `path` | what the change does |` up to a blank line. A
     cell holds no pipe, backslash, angle bracket or tab, and the area no
     backtick. Any other line with a pipe in §3, outside code and comments, is
-    refused, and so is RULES.md holding raw HTML, a setext heading or a carriage
-    return.
+    refused, and so is RULES.md holding a line markdown_blocks refuses: raw
+    HTML, a setext heading, a carriage return, or a block that starts indented
+    or after a list or block-quote marker.
     """
     blocks = markdown_blocks.lines(text)
     refused = markdown_blocks.unsupported(blocks)
     if refused is not None:
-        raise CannotRun(f"{RULES}:{refused.number} holds {markdown_blocks.REFUSAL}; "
-                        "write Markdown with ATX headings and LF line endings")
+        raise CannotRun(f"{RULES}:{refused.number} {markdown_blocks.refusal(refused)}")
     start = next((i for i, line in enumerate(blocks)
                   if line.kind == "heading" and line.text.startswith(SECTION)), None)
     if start is None:

@@ -36,9 +36,12 @@ class FenceTest(unittest.TestCase):
         self.assertEqual(kinds("~~~\n```\n~~~\nc"), ["fence", "fence", "fence", "text"])
 
     def test_indentation_of_up_to_three_spaces(self):
-        self.assertEqual(kinds("   ```\nb\n   ```\nc"), ["fence", "fence", "fence", "text"])
-        self.assertEqual(kinds("    ```\nb\n    ```"), ["text", "text", "text"])
+        # A fence must start at column 0: indented, it may lie in a list item.
+        self.assertEqual(kinds("   ```\nb\n   ```\nc"), ["nested", "text", "nested", "text"])
+        self.assertEqual(kinds("    ```\nb\n    ```"), ["text", "text", "text"])  # indented code
         self.assertEqual(kinds("```\nb\n    ```\nc\n```"), ["fence"] * 5)  # an indented closer
+        self.assertEqual(kinds("```\nb\n\t```\nc\n```"), ["fence"] * 5)  # a tab-indented closer
+        self.assertEqual(kinds("\t```\nb"), ["text", "text"])
 
     def test_a_backtick_info_string_may_not_hold_a_backtick(self):
         self.assertEqual(kinds("``` a`b\nc"), ["text", "text"])
@@ -55,7 +58,7 @@ class FenceTest(unittest.TestCase):
 
 class HeadingTest(unittest.TestCase):
     def test_atx_headings(self):
-        for text, expected in (("# A", (1, "A")), ("###### F", (6, "F")), ("   ## B", (2, "B")),
+        for text, expected in (("# A", (1, "A")), ("###### F", (6, "F")), ("## B", (2, "B")),
                                ("##\tTab", (2, "Tab")), ("#", (1, "")), ("## C ##", (2, "C")),
                                ("## D #  ", (2, "D")), ("## E#", (2, "E#")),
                                ("## #412 Superseded", (2, "#412 Superseded")),
@@ -78,14 +81,14 @@ class CommentTest(unittest.TestCase):
     def test_a_comment_block_ends_on_the_line_with_its_closer(self):
         self.assertEqual(kinds("<!-- one line -->\nb"), ["comment", "text"])
         self.assertEqual(kinds("<!--\n| a | b |\n -->\nc"), ["comment"] * 3 + ["text"])
-        self.assertEqual(kinds("   <!-- a\nb -->\nc"), ["comment", "comment", "text"])
+        self.assertEqual(kinds("<!-- a\nb -->\nc"), ["comment", "comment", "text"])
 
     def test_a_comment_whose_opener_holds_its_closer_is_one_line(self):
         self.assertEqual(kinds("<!-->\nb\n-->\nc"), ["comment", "text", "text", "text"])
         self.assertEqual(kinds("<!--->\nb"), ["comment", "text"])
 
     def test_a_comment_opener_must_start_the_line(self):
-        self.assertEqual(kinds("text <!-- not a block\nb"), ["text", "text"])
+        self.assertEqual(kinds("text <!-- not a block\nb"), ["html", "text"])  # refused
         self.assertEqual(kinds("    <!-- code\nb"), ["text", "text"])
 
     def test_text_lines_carry_no_level(self):
@@ -99,6 +102,17 @@ class CommentTest(unittest.TestCase):
 
 class RefusedTest(unittest.TestCase):
     """Blocks a check refuses: their lines must not be read as text."""
+
+    def test_a_type_6_start_needs_only_its_tag(self):
+        # "/>" and text follow at once, or three spaces precede: still a block start.
+        for text in ("<div/>text", "   <div/>x", "<p/>", "   <table class='x'>", "   <DIV>"):
+            with self.subTest(text=text):
+                self.assertEqual(kinds(text), ["html"])
+
+    def test_a_lone_tag_indented_or_with_trailing_whitespace(self):
+        for text in ("   <custom-tag>", "<custom-tag> \t", "  </custom-tag>", "   <a b='c'>"):
+            with self.subTest(text=text):
+                self.assertEqual(kinds(text), ["html"])
 
     def test_html_blocks_other_than_comments(self):
         for text in ("<div>", "</div>", "<details>", "<DIV class='x'>", "<script>x", "<?php",
@@ -158,9 +172,52 @@ class RefusedTest(unittest.TestCase):
         self.assertEqual(markdown_blocks.heading("# A\u00a0"), (1, "A\u00a0"))
         self.assertEqual(markdown_blocks.heading("# A \t"), (1, "A"))
 
+    def test_a_block_start_indented_or_after_a_marker_is_refused(self):
+        # Each start bare, so only its own rule can match. Inside a list item or a
+        # block quote a block can end where this module does not see it end.
+        for start in ("```", "~~~", "# h", "###### h", "<!-- c", "<div>", "</div>", "<custom-tag>",
+                      "<script>", "<?php"):
+            for prefix in (" ", "  ", "   ", "- ", "1. ", "> ", "> > ", "- > ", "* ", "10. ", "> - "):
+                alone = kinds(start)[0]
+                self.assertIn(alone, ("fence", "heading", "comment", "html"))
+                for prefix in (" ", "  ", "   ", "- ", "1. ", "> ", "> > ", "- > ", "* ", "10. ",
+                               "> - ", "-    "):
+                    with self.subTest(line=prefix + start):
+                        # indented: an HTML block is "html" either way; all else is "nested"
+                        self.assertEqual(kinds(prefix + start)[0],
+                                         "html" if alone == "html" and not prefix.strip() else "nested")
+        # A continuation line indented four past the item's content is code inside it.
+        self.assertEqual(kinds("- item\n\n      ```\nlive"), ["text", "text", "text", "text"])
+        self.assertEqual(kinds("- item\n\n  ```\n  code\nlive"), ["text", "text", "nested", "text", "text"])
+
+    def test_text_after_a_marker_is_text(self):
+        for text in ("- item with `code`", "> quoted `x`", "1. <https://example.invalid>",
+                     "- <b>bold</b> text", "> ", "-", "2026.12 notes",
+                     "-x", ">emphasised*", "1.of a kind", "+ item", "-```", ">     ```", ">#h",
+                     "2026. notes", "1.  x"):
+            with self.subTest(text=text):
+                self.assertEqual(kinds(text), ["text"])
+
+    def test_markerless_lines_are_not_nested(self):
+        # after_markers gives None without a marker, and for content indented as code.
+        for text in ("text", "  text", "      code", "    - item", "\t- item", "a > b", "x - y",
+                     "-", "1.x"):
+            self.assertIsNone(markdown_blocks.after_markers(text), text)
+        self.assertEqual(markdown_blocks.after_markers("> - 1. ### h"), "### h")
+        self.assertEqual(markdown_blocks.after_markers("-     code"), "code")   # a wide marker
+        self.assertIsNone(markdown_blocks.after_markers(">     ```"))          # code in a quote
+
+    def test_a_comment_inside_a_line_of_text_is_refused(self):
+        # GitHub hides what follows, up to the closer.
+        for text in ("text <!-- hidden", "a <!-- b --> c", "- text <!-- x", "`<!--` in a span",
+                     "1. text <!-- x", "> text <!-- x"):
+            with self.subTest(text=text):
+                self.assertEqual(kinds(text), ["html"])
+
     def test_not_html_blocks(self):
         for text in ("<https://example.invalid>", "    <div>", "<b> bold </b> text", "a < b",
-                     "<a title=\">\"> text", "<a b>c>", "<textareax>x"):
+                     "<a title=\">\"> text", "<a b>c>", "<textareax>x", "<custom-tag> text",
+                     "<a b='c'> text", "</custom-tag> x", "x --> y", "<!- x", "- x --> y"):
             with self.subTest(text=text):
                 self.assertEqual(kinds(text), ["text"])
 
@@ -175,10 +232,23 @@ class RefusedTest(unittest.TestCase):
         self.assertEqual(kinds("Title\n    ==="), ["text", "text"])         # indented four
         self.assertEqual(kinds("Title\n=-="), ["text", "text"])             # mixed
         self.assertEqual(kinds("Title\n-=-"), ["text", "text"])
+        self.assertEqual(kinds("Title\n-"), ["text", "setext"])       # one character is enough
+        self.assertEqual(kinds("Title\n="), ["text", "setext"])
+        self.assertEqual(kinds("Title\n   ---"), ["text", "setext"])  # indented three
+        self.assertEqual(kinds("Title\n___"), ["text", "text"])       # other characters
+        self.assertEqual(kinds("Title\n***"), ["text", "text"])
+        self.assertEqual(kinds("Title\n=-"), ["text", "text"])
+        self.assertEqual(kinds("- item\n   ---"), ["text", "text"])
+        self.assertEqual(kinds("Title\n---\t"), ["text", "setext"])  # a trailing tab
 
     def test_unsupported_returns_the_first_refused_line(self):
         found = markdown_blocks.unsupported(markdown_blocks.lines("a\n\n<div>\nT\n==="))
         self.assertEqual((found.number, found.kind), (3, "html"))
+        for kind, text in (("nested", "x\n  ```"), ("cr", "x\na\r"), ("setext", "T\n-")):
+            found = markdown_blocks.unsupported(markdown_blocks.lines(text))
+            self.assertEqual((found.number, found.kind), (2, kind))
+        self.assertIn("column 0", markdown_blocks.refusal(markdown_blocks.lines("- ```")[0]))
+        self.assertIn("ATX headings", markdown_blocks.refusal(markdown_blocks.lines("<div>")[0]))
         self.assertIsNone(markdown_blocks.unsupported(markdown_blocks.lines("a\n\nb")))
 
 

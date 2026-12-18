@@ -150,7 +150,7 @@ class SpecPathsTest(unittest.TestCase):
         self.commit()
 
     def check(self, root=None):
-        result = subprocess.run([sys.executable, str(CHECK), "--root", str(root or self.root)],
+        result = subprocess.run([sys.executable, "-B", str(CHECK), "--root", str(root or self.root)],
                                 capture_output=True, text=True)
         self.assertIn(result.returncode, (0, 1, 2), result.stderr)
         return result
@@ -174,6 +174,10 @@ class SpecPathsTest(unittest.TestCase):
 
     def cited(self, path, number=5):
         return f"{OTHER}:{number}: {path}, which is not in the tree"
+
+    def problems(self, result):
+        """The problem lines of a failing run, without their indentation."""
+        return [line.strip() for line in result.stderr.splitlines()[1:]]
 
     def other(self, body):
         """Make OTHER '# Other', a blank line, 'Text.', a blank line and `body` (line 5)."""
@@ -314,6 +318,178 @@ class SpecPathsTest(unittest.TestCase):
                             "After `src/gone/after-a-comment-note.c`.")
         self.assertEqual(result.returncode, 1, result.stdout)
         self.assertIn(self.cited("src/gone/after-a-comment-note.c", 7), result.stderr)
+
+    NESTED = ("starts a heading, code fence, HTML block or comment indented or after a list "
+              "or block-quote marker; start each at column 0 on a line of its own")
+
+    def refused(self, body, number, reason):
+        """Make OTHER hold `body` from line 5 and require the check to refuse it."""
+        result = self.other(body)
+        self.assertEqual(result.returncode, 2, result.stdout)
+        self.assertIn(f"{OTHER}: line {number} {reason}", result.stderr)
+
+    def test_a_block_start_indented_or_after_a_marker_is_refused(self):
+        # GitHub ends such a block with its list item or block quote; the check
+        # reads lines one at a time, so it refuses the start rather than guess.
+        for body, number in (("- <div>\n  ## Superseded\nsrc/gone/x.c", 5),
+                             ("- a\n  ## Superseded\nsrc/gone/x.c", 6),
+                             ("- ```\n  code\n  ```\nsrc/gone/x.c", 5),
+                             ("- a\n\n  <!-- c\nsrc/gone/x.c", 7),
+                             ("  ```\ncode\n  ```", 5), ("  ## h", 5), ("   <!-- c", 5),
+                             ("> # h", 5), ("1. ~~~", 5), ("- > <!-- c", 5)):
+            with self.subTest(body=body):
+                self.setUp()
+                self.refused(body, number, self.NESTED)
+
+    def test_paragraph_text_in_a_list_item_or_a_block_quote_is_read(self):
+        result = self.other("- item cites `src/gone/in-an-item.c`\n> and `src/gone/in-a-quote.c`\n"
+                            "  lazy `src/gone/lazy.c`\n\n  continued `src/gone/continued.c`")
+        self.assertEqual(result.returncode, 1, result.stdout)
+        self.assertEqual(self.problems(result), [self.cited("src/gone/in-an-item.c", 5),
+                         self.cited("src/gone/in-a-quote.c", 6), self.cited("src/gone/lazy.c", 7),
+                         self.cited("src/gone/continued.c", 9)])
+
+    def test_a_note_opens_in_paragraph_text_only(self):
+        # A marker in a heading, in indented code, after a backslash or inside
+        # a code span that runs over two lines is text GitHub shows.
+        for body, number, gone in (
+                ("## *(Superseded 2026-12-17: old)\nsrc/gone/in-a-heading.c", 6, "in-a-heading.c"),
+                ("Text.\n\n    *(Superseded 2026-12-17: code\nsrc/gone/after-code.c", 8, "after-code.c"),
+                ("Text.\n\n    code\n    *(Superseded 2026-12-17: more\nsrc/gone/after-code.c", 9,
+                 "after-code.c"),
+                ("\\*(Superseded 2026-12-17: old) src/gone/escaped.c", 5, "escaped.c"),
+                ("see `a *(Superseded 2026-12-17: b\nc` src/gone/after-a-span.c", 6, "after-a-span.c")):
+            with self.subTest(body=body):
+                self.setUp()
+                result = self.other(body)
+                self.assertEqual(result.returncode, 1, result.stdout)
+                self.assertIn(self.cited("src/gone/" + gone, number), result.stderr)
+
+    def test_a_note_on_a_continuation_line_still_opens(self):
+        for first, continued in (("- step", "      *(Superseded 2026-12-17: old) src/gone/in-note.c"),
+                                 ("Text", "    *(Superseded 2026-12-17: old) src/gone/in-note.c")):
+            with self.subTest(first=first):
+                self.setUp()
+                result = self.other(first + "\n" + continued + "\n\nsrc/gone/after-it.c")
+                self.assertEqual(result.returncode, 1, result.stdout)
+                self.assertEqual(self.problems(result), [self.cited("src/gone/after-it.c", 8)])
+
+    def test_a_code_span_runs_over_the_lines_of_one_paragraph_only(self):
+        # The backtick of another list item, or of another paragraph, closes nothing.
+        for body, number in (("- `a\n- [l](gone.md) `", 6), ("> `a\n\n> [l](gone.md) `", 7),
+                             ("`a\n## h\n[l](gone.md) `", 7), ("`a\n\n[l](gone.md) `", 7),
+                             ("`a\n> [l](gone.md) `", 6)):
+            with self.subTest(body=body):
+                self.setUp()
+                result = self.other(body)
+                self.assertEqual(result.returncode, 1, result.stdout)
+                self.assertEqual(self.problems(result),
+                                 [f"{OTHER}:{number}: link to gone.md, which is not in the tree"])
+
+    def test_a_code_span_pairs_runs_of_equal_length_only(self):
+        # A run of another length in between is content; an escaped backtick
+        # is no run at all.
+        # The marker is left open, so the next line shows whether it was read.
+        for body in ("``a ` *(Superseded 2026-12-17: n ` b``\nsrc/gone/after-span.c",
+                     "a \\`b` *(Superseded 2026-12-17: n ` c\nsrc/gone/after-escaped.c"):
+            with self.subTest(body=body):
+                self.setUp()
+                result = self.other(body)
+                self.assertEqual(result.returncode, 1, result.stdout)
+                self.assertIn(self.cited("src/gone/after-" + ("span" if "``" in body else "escaped")
+                                         + ".c", 6), result.stderr)
+
+    def test_a_code_span_covers_the_whole_of_its_later_lines(self):
+        for body, number in ("`a\nb *(Superseded 2026-12-17: n\nc` src/gone/after-a-span.c", 7), \
+                             ("`a\n*(Superseded 2026-12-17: n c` src/gone/after-a-span.c", 6), \
+                             ("> `a *(Superseded 2026-12-17: b\n> c` src/gone/after-a-quote-span.c", 6):
+            with self.subTest(body=body):
+                self.setUp()
+                result = self.other(body)
+                self.assertEqual(result.returncode, 1, result.stdout)
+                self.assertIn(self.cited("src/gone/after-a-span.c" if "quote" not in body
+                                         else "src/gone/after-a-quote-span.c", number), result.stderr)
+
+    def test_a_marker_inside_link_text_is_not_a_note(self):
+        # GitHub shows it as the text of a link.
+        for body in ("[*(Superseded 2026-12-17: old](gone.md)\nsrc/gone/after-link-text.c",
+                     "![*(Superseded 2026-12-17: old](gone.md)\nsrc/gone/after-image-text.c",
+                     "[[nested *(Superseded 2026-12-17: old](gone.md)\nsrc/gone/after-link-text.c"):
+            with self.subTest(body=body):
+                self.setUp()
+                result = self.other(body)
+                self.assertEqual(result.returncode, 1, result.stdout)
+                self.assertIn(f"{OTHER}:5: link to gone.md, which is not in the tree", result.stderr)
+                self.assertEqual(self.problems(result)[-1].split(": ", 1)[1].split(",")[0],
+                                 "src/gone/" + ("after-image-text.c" if "image" in body
+                                                else "after-link-text.c"))
+
+    def test_an_escaped_bracket_is_not_link_text(self):
+        self.assertEqual(self.other("a \\[ *(Superseded 2026-12-17: old\nsrc/gone/in-the-note.c")
+                         .returncode, 0)
+
+    def test_indented_code_is_read(self):
+        result = self.other("To reproduce:\n\n    python3 scripts/perf/gone.py --set a=b\n"
+                            "        --output specs/gone.json")
+        self.assertEqual(result.returncode, 1, result.stdout)
+        self.assertEqual(self.problems(result), [f"{OTHER}:7: scripts/perf/gone.py, which is not in the tree",
+                                                 f"{OTHER}:8: specs/gone.json, which is not in the tree"])
+
+    def test_a_comment_inside_a_line_of_text_is_refused(self):
+        self.refused("a <!-- *(Superseded 2026-12-17: hidden --> b\nsrc/gone/x.c", 5,
+                     "holds raw HTML, a setext heading or a carriage return")
+
+    def test_a_marker_before_a_span_on_its_line_opens_a_note(self):
+        for body in ("*(Superseded 2026-12-17: open `a` src/gone/in-note.c\nsrc/gone/next-line.c",
+                     "`a`*(Superseded 2026-12-17: n) `src/gone/in-note.c`"):
+            with self.subTest(body=body):
+                self.setUp()
+                self.assertEqual(self.other(body).returncode, 0, body)
+
+    def test_a_note_is_blanked_in_place(self):
+        # Offsets after a note keep their meaning, so a code span there hides
+        # nothing but itself.
+        sys.path.insert(0, str(Path(__file__).resolve().parent))
+        import check_spec_paths
+        note = "*(Superseded 2026-12-17: n)*"
+        original = "before " + note + " after `x`"
+        number, kept, fenced, spans = next(check_spec_paths.prose(original + "\n"))
+        self.assertEqual((number, fenced), (1, False))
+        self.assertEqual(spans, [(original.index("`"), original.rindex("`") + 1)])
+        self.assertEqual(kept, "before " + " " * len(note) + " after `x`")
+
+    def test_a_note_is_blanked_where_it_stands(self):
+        # Offsets after a note must keep their meaning: the code span that
+        # follows hides nothing but itself.
+        result = self.other("*(Superseded 2026-12-17: n)* `a` [l](gone.md)")
+        self.assertEqual(result.returncode, 1, result.stdout)
+        self.assertEqual(self.problems(result), [f"{OTHER}:5: link to gone.md, which is not in the tree"])
+
+    def test_a_link_that_runs_over_two_lines_is_refused(self):
+        # Lines are read one at a time, so a link split over two cannot be.
+        for body, reason in (
+                ("[a](\ngone.md)", "opens a link it does not close; write a link's brackets, "
+                                    "target and title on one line"),
+                ("[a](gone.md\n\"t\")", "opens a link it does not close; write a link's brackets, "
+                                          "target and title on one line"),
+                ("[a](b(c)", "opens a link it does not close; write a link's brackets, target and "
+                             "title on one line"),
+                ("[plan]:\ngone.md", "names a reference without its target; write a definition on one line")):
+            with self.subTest(body=body):
+                self.setUp()
+                self.refused(body, 5, reason)
+
+    def test_what_is_not_a_split_link_is_not_refused(self):
+        # Each text closes what it opens on its line; the first three are links.
+        for text in ("[a](gone.md)", "[plan]: gone.md", "[a](<b(c).md>)", "[a](see the next section)",
+                     "`a[b](c`", "\\](unclosed", "[a] \n(b)", "    [plan]:", "[plan]: gone.md (t)"):
+            with self.subTest(text=text):
+                self.setUp()
+                result = self.other(text)
+                self.assertIn(result.returncode, (0, 1), result.stderr)
+                self.assertEqual("link to" in result.stderr, text in ("[a](gone.md)", "[plan]: gone.md",
+                                                                     "[a](<b(c).md>)",
+                                                                     "[plan]: gone.md (t)"), text)
 
     def test_raw_html_setext_and_carriage_returns_are_refused(self):
         for body, number in (("<div>\n\n## Superseded\n\n</div>", 5), ("Live\n====", 6),
@@ -478,7 +654,7 @@ class SpecPathsTest(unittest.TestCase):
         self.assertIn(self.cited("src/backend/uncommitted.c"), result.stderr)
 
     def test_the_repositorys_specs_resolve(self):
-        result = subprocess.run([sys.executable, str(CHECK)], capture_output=True, text=True)
+        result = subprocess.run([sys.executable, "-B", str(CHECK)], capture_output=True, text=True)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("citations resolve (8 exceptions in use)", result.stdout)
 

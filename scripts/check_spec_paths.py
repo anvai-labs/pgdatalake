@@ -14,11 +14,13 @@ tree, or that is not a path, is an exception. EXCEPTIONS lists each with its
 reason, and an exception that no longer occurs fails the check, so the list
 cannot go stale.
 
-Markdown is read through markdown_blocks: a spec holding raw HTML other than a
-whole-line comment, a setext heading or a carriage return cannot be checked
-(exit 2). Lists and block quotes are not modelled, so a fence inside one that
-GitHub closes at a deeper indentation hides the rest of the file here; RULES
-§7 asks for such fences to close within three spaces.
+Markdown is read through markdown_blocks. A spec cannot be checked (exit 2)
+while it holds a line that starts an HTML block other than a comment, a setext
+heading, a carriage return, or a heading, fence, comment or HTML block that is
+indented or follows a list or block-quote marker: lists and block quotes are
+not modelled, so they hold paragraph text only. So is a line of text in which
+an HTML comment starts. A link must be written on one line, since lines are
+read one at a time. Other inline HTML is not examined.
 
 Exit status: 0 every citation resolves, 1 one does not or an exception is
 unused, 2 the check could not run.
@@ -51,13 +53,24 @@ TITLE = r"""(?:\s+(?:"[^"]*"|'[^']*'|\([^)]*\)))?"""
 LINK = re.compile(r"\]\(\s*(?:<([^>]+)>|([^\s)]+))" + TITLE + r"\s*\)")
 # The definition of a reference-style link; a label starting "^" is a footnote.
 DEFINITION = re.compile(r"^ {0,3}\[(?!\^)[^\]]+\]:\s*(?:<([^>]+)>|(\S+))" + TITLE + r"\s*$")
-CODE_SPAN = re.compile(r"(`+)(?:(?!\1).)+?\1")
+# A definition whose target is on the next line, and the "(" that opens an
+# inline link: neither can be read one line at a time when its link runs on.
+DEFINITION_OPEN = re.compile(r"^ {0,3}\[(?!\^)[^\]]+\]:[ \t]*$")
+OPEN_LINK = re.compile(r"(?<!\\)\]\(")   # a backslash makes the bracket literal
+# A backtick string: one or more backticks, neither preceded nor followed by one.
+BACKTICKS = re.compile(r"(?<!`)(`+)(?!`)")
+# A bracket, or an escaped character, which is no bracket.
+BRACKET = re.compile(r"\\.|[\[\]]")
+# A line that starts a list item, and one that starts or continues a block quote.
+LIST_ITEM = re.compile(r"^ {0,3}(?:[-+*][ \t]+|[0-9]{1,9}[.)][ \t]+)")
+QUOTE = re.compile(r"^ {0,3}>")
 SCHEME = re.compile(r"[a-z][a-z0-9+.-]*:", re.IGNORECASE)
 # The conventions of RULES §7: a superseded section's heading begins with
 # "Superseded" after an optional section number, and a superseded note opens
-# with "*(Superseded" and its date on the same line.
+# with "*(Superseded" and its date on the same line; a backslash before the
+# asterisk makes it literal text.
 SUPERSEDED_HEADING = re.compile(r"(?:[0-9]+(?:\.[0-9]+)*\.?\s+)?Superseded\b")
-NOTE = re.compile(r"\*\(Superseded [0-9]{4}-[0-9]{2}-[0-9]{2}")
+NOTE = re.compile(r"(?<!\\)\*\(Superseded [0-9]{4}-[0-9]{2}-[0-9]{2}")
 
 EXCEPTIONS = [
     (r"src/backend/access/lakehouse/core/target/.*",
@@ -100,72 +113,178 @@ def tracked(root):
     return files, directories
 
 
+def code_spans(blocks):
+    """Return {line number: [(start, end), …]}: where each text line lies inside a code span.
+
+    A code span opens with a backtick string and closes with the next backtick
+    string of the same length; it may run over the lines of one paragraph. A
+    paragraph is a run of text lines with no blank line. It also ends where a
+    list item or a block quote starts, since neither continues the paragraph
+    before it.
+    """
+    spans, paragraph, quoted = {}, [], False
+    for line in [*blocks, None]:
+        if line is None or line.kind != "text" or markdown_blocks.blank(line.text) or (
+                LIST_ITEM.match(line.text) or (QUOTE.match(line.text) and not quoted)):
+            runs = [(number, found.start(), len(found.group(1)), found.end())
+                    for number, item in enumerate(paragraph)
+                    for found in BACKTICKS.finditer(item.text)
+                    if item.text[found.start() - 1:found.start()] != "\\"]
+            opened = 0
+            while opened < len(runs):
+                closed = next((k for k in range(opened + 1, len(runs))
+                               if runs[k][2] == runs[opened][2]), None)
+                if closed is None:
+                    opened += 1
+                    continue
+                first, last = runs[opened], runs[closed]
+                for k in range(first[0], last[0] + 1):
+                    spans.setdefault(paragraph[k].number, []).append(
+                        (first[1] if k == first[0] else 0,
+                         last[3] if k == last[0] else len(paragraph[k].text)))
+                opened = closed + 1
+            paragraph, quoted = [], False
+        if line is None:
+            break
+        paragraph.append(line)
+        quoted = QUOTE.match(line.text) is not None
+    return spans
+
+
+def in_brackets(text):
+    """Whether `text` leaves a "[" open, so that what follows it is link text."""
+    depth = 0
+    for found in BRACKET.finditer(text):
+        depth += (found.group() == "[") - (found.group() == "]")
+    return depth > 0
+
+
+def inside(spans, offset):
+    """Whether `offset` lies inside one of the code spans of a line.
+
+    A span that began on an earlier line starts at column 0, so its start counts;
+    its end is the column after its closing backtick, so that one does not.
+    """
+    return any(start <= offset < end for start, end in spans)
+
+
+def blank_spans(text, spans):
+    """The line with its code spans blanked, in place."""
+    for start, end in spans:
+        text = text[:start] + " " * (end - start) + text[end:]
+    return text
+
+
+def broken_link(text):
+    """Why the links of a line cannot be read, or None.
+
+    An inline link whose ")" is not on the line runs on over the next lines,
+    as does a reference whose target is on the next line.
+    """
+    for opened in OPEN_LINK.finditer(text):
+        depth, offset = 1, opened.end()
+        while depth and offset < len(text):
+            if text[offset] == "\\":
+                offset += 2
+                continue
+            depth += (text[offset] == "(") - (text[offset] == ")")
+            offset += 1
+        if depth:
+            return ("opens a link it does not close; write a link's brackets, target and "
+                    "title on one line")
+    if DEFINITION_OPEN.match(text):
+        return "names a reference without its target; write a definition on one line"
+    return None
+
+
+def opens_note(line, offset, spans):
+    """Whether the note marker at `offset` of a text line opens a note.
+
+    It does not inside a code span or inside the brackets of a link, whose
+    text GitHub shows as it is.
+    """
+    if inside(spans.get(line.number, ()), offset):
+        return False
+    return not in_brackets(blank_spans(line.text[:offset], spans.get(line.number, ())))
+
+
 def prose(text):
-    """Yield (1-based line number, line, fenced) for the text a reader takes as current.
+    """Yield (1-based line number, text, fenced, code spans) for the text a reader takes
+    as current.
 
     Left out: a superseded section, from its heading to the next heading of the
     same or a higher level; HTML comment blocks; and a superseded note, from
     "*(Superseded <date>" to the next ")*". A note ends at a blank line, a
-    heading or a fence, whatever its closer. What precedes or follows a note
-    on its line is read. A fenced code block's lines are yielded, since the
-    commands in them cite files, but they open no section and no note.
+    heading, a fence or a comment block, whatever its closer. What precedes or
+    follows a note on its line is read; the note is blanked where it stands, so
+    offsets into the line keep their meaning. A note opens in paragraph text
+    only: not in a heading, in indented code, inside a code span or inside
+    the brackets of a link. A fenced
+    code block's lines are yielded, since the commands in them cite files, but
+    they open no section and no note. The spans are the (start, end) offsets of
+    the line that lie inside code spans.
     """
-    section, note = None, False
     blocks = markdown_blocks.lines(text)
     refused = markdown_blocks.unsupported(blocks)
     if refused is not None:
-        raise CannotRun(f"line {refused.number} holds {markdown_blocks.REFUSAL}; "
-                        "write Markdown with ATX headings and LF line endings")
-    for line in blocks:
+        raise CannotRun(f"line {refused.number} {markdown_blocks.refusal(refused)}")
+    spans = code_spans(blocks)
+    section, note, code_chunk = None, False, False
+    for position, line in enumerate(blocks):
+        previous = blocks[position - 1] if position else None
+        indented = line.kind == "text" and line.text.startswith(("\t", "    "))
+        code_chunk = indented and (previous is None or previous.kind != "text"
+                                   or markdown_blocks.blank(previous.text) or code_chunk)
         if line.kind == "heading":
             note = False
             if section is not None and line.level <= section:
                 section = None
             if section is None and SUPERSEDED_HEADING.match(line.heading):
                 section = line.level
-        if line.kind == "comment":
+        elif line.kind == "comment":
             note = False
         if section is not None or line.kind == "comment":
             continue
+        if line.kind == "heading":
+            yield line.number, line.text, False, ()
+            continue
         if line.kind == "fence":
             note = False
-            yield line.number, line.text, True
+            yield line.number, line.text, True, ()
             continue
         if markdown_blocks.blank(line.text):
             note = False
-        rest, kept = line.text, ""
-        while rest:
+        kept, rest, at = line.text if code_chunk else "", line.text, 0
+        while rest and not code_chunk:  # indented code opens no note, and is read whole
             if note:
                 end = rest.find(")*")
                 if end < 0:
                     break  # the note runs on past this line
-                rest, note = rest[end + 2:], False
+                kept, rest, at, note = kept + " " * (end + 2), rest[end + 2:], at + end + 2, False
+                continue
+            start = next((found for found in NOTE.finditer(rest)
+                          if opens_note(line, at + found.start(), spans)), None)
+            if start is None:
+                kept, rest = kept + rest, ""
             else:
-                start = next((match for match in NOTE.finditer(rest)
-                              if not in_code_span(rest, match.start())), None)
-                if start is None:
-                    kept, rest = kept + rest, ""
-                else:
-                    kept = kept + rest[:start.start()] + " "
-                    rest, note = rest[start.end():], True
-        yield line.number, kept, False
-
-
-def in_code_span(text, offset):
-    """Whether `offset` falls inside a code span of `text`."""
-    return any(span.start() < offset < span.end() for span in CODE_SPAN.finditer(text))
+                kept = kept + rest[:start.start()] + " " * (start.end() - start.start())
+                at, rest, note = at + start.end(), rest[start.end():], True
+        problem = broken_link(blank_spans(kept, spans.get(line.number, ())))
+        if problem is not None:
+            raise CannotRun(f"line {line.number} {problem}")
+        yield line.number, kept, False, spans.get(line.number, ())
 
 
 def citations(lines):
     """Yield (line number, kind, citation) for every rooted path and relative link."""
-    for number, line, fenced in lines:
+    for number, line, fenced, spans in lines:
         for match in TOKEN.finditer(line):
             yield number, "path", match.group(1).rstrip(".").rstrip("/")
         if fenced:
             continue  # code: its brackets are not links
-        outside_code = CODE_SPAN.sub(" ", line)
-        targets = [match.group(1) or match.group(2) for match in LINK.finditer(outside_code)]
-        defined = DEFINITION.match(outside_code)
+        text = blank_spans(line, spans)
+        targets = [match.group(1) or match.group(2) for match in LINK.finditer(text)]
+        defined = DEFINITION.match(text)
         if defined:
             targets.append(defined.group(1) or defined.group(2))
         for target in targets:

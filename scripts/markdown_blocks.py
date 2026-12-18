@@ -20,25 +20,31 @@ reading them as text could hide or expose lines GitHub shows otherwise:
 * a line that starts an HTML block other than a comment (CommonMark's block
   types 1 and 3 to 7). A type 7 tag is refused even where CommonMark would read
   it as paragraph text;
-* a comment block's closing line with text after its `-->`, which GitHub shows;
+* a comment block's closing line with text after its `-->`, which GitHub shows,
+  and a comment that starts inside a line of text, which GitHub hides up to
+  its closer;
 * a setext heading's underline;
-* a line holding a carriage return, which CommonMark reads as a line ending.
+* a line holding a carriage return, which CommonMark reads as a line ending;
+* a heading, fence, comment or HTML block that starts indented, or after a
+  block-quote or list marker. List items and block quotes are not modelled: a
+  block inside one can end where this module does not see it end, so none may
+  start there. A list item or a block quote holds paragraph text only, and
+  each heading, fence, comment and HTML block starts at column 0, on a line
+  that begins with no marker.
 The specs contain none of these.
 
 Only a space or a tab makes a line blank, as in CommonMark.
-
-Container blocks (block quotes and list items) are not modelled: a fence or a
-heading inside one is read as if it stood alone. A check that must not depend
-on that refuses such shapes where it reads them.
 """
 
 import re
 
 
-OPENER = re.compile(r"^( {0,3})(`{3,}|~{3,})(.*)$")
-HEADING = re.compile(r"^ {0,3}(#{1,6})(?:[ \t]+(.*?))?[ \t]*$")
+# The patterns below match the content of a line: what follows its indentation
+# and its block-quote or list markers.
+OPENER = re.compile(r"(`{3,}|~{3,})(.*)$")
+HEADING = re.compile(r"(#{1,6})(?:[ \t]+(.*?))?[ \t]*$")
 CLOSING_HASHES = re.compile(r"(?:^|[ \t]+)#+[ \t]*$")
-COMMENT = re.compile(r"^ {0,3}<!--")
+COMMENT = re.compile(r"<!--")
 BLOCK_TAGS = (
     "address|article|aside|base|basefont|blockquote|body|caption|center|col|colgroup|dd|"
     "details|dialog|dir|div|dl|dt|fieldset|figcaption|figure|footer|form|frame|frameset|h1|"
@@ -46,19 +52,21 @@ BLOCK_TAGS = (
     "noframes|ol|optgroup|option|p|param|search|section|source|summary|table|tbody|td|tfoot|th|"
     "thead|title|tr|track|ul")
 HTML = re.compile(
-    r"^ {0,3}(?:<(?:script|pre|style|textarea)(?:[\s>]|$)"    # type 1
+    r"(?:<(?:script|pre|style|textarea)(?:[\s>]|$)"    # type 1
     r"|<\?|<![A-Za-z]|<!\[CDATA\["                         # types 3 to 5
     r"|</?(?:" + BLOCK_TAGS + r")(?:[\s/>]|$))",            # type 6
     re.IGNORECASE)
 # Type 7: one open or closing tag alone on its line. CommonMark lets it start a
 # block only outside a paragraph; it is refused everywhere, which is stricter.
 LONE_TAG = re.compile(
-    r"""^ {0,3}(?:<[A-Za-z][A-Za-z0-9-]*(?:\s+[A-Za-z_:][A-Za-z0-9_.:-]*"""
+    r"""(?:<[A-Za-z][A-Za-z0-9-]*(?:\s+[A-Za-z_:][A-Za-z0-9_.:-]*"""
     r"""(?:\s*=\s*(?:[^\s"'=<>`]+|'[^']*'|"[^"]*"))?)*\s*/?>|</[A-Za-z][A-Za-z0-9-]*\s*>)[ \t]*$""")
-UNDERLINE = re.compile(r"^ {0,3}(?:=+|-+)[ \t]*$")
+UNDERLINE = re.compile(r"(?:=+|-+)[ \t]*$")
 # A list item or a block quote holds its own paragraph: an underline after one
 # is a thematic break, not a setext heading.
 CONTAINER = re.compile(r"^ {0,3}(?:>|[-+*](?:[ \t]|$)|[0-9]{1,9}[.)](?:[ \t]|$))")
+# A block-quote marker, or a list marker with the space that must follow it.
+MARKER = re.compile(r">[ \t]?|[-+*][ \t]+|[0-9]{1,9}[.)][ \t]+")
 
 
 class Line:
@@ -68,8 +76,10 @@ class Line:
     block, "comment" for a line of an HTML comment block, "heading" for an ATX
     heading (then level and heading hold its level and text), "html" for a line
     that starts any other HTML block, "setext" for a setext heading's
-    underline, "cr" for a line holding a carriage return, else "text". A
-    comment block's closing line with text after its closer is "html".
+    underline, "cr" for a line holding a carriage return, "nested" for a line
+    that starts a heading, fence, comment or HTML block indented or after a
+    block-quote or list marker, else "text". A comment block's closing line
+    with text after its closer is "html".
     """
 
     __slots__ = ("number", "text", "kind", "level", "heading")
@@ -92,12 +102,40 @@ def after_closer(text):
     return not blank(text.split("-->", 1)[1])
 
 
+def unindented(text):
+    """The line without its leading spaces, when it has at most three; else None.
+
+    A line indented further is indented code, where no block starts. Only
+    spaces count: a tab stays, and no block starts with one.
+    """
+    stripped = text.lstrip(" ")
+    return stripped if len(text) - len(stripped) <= 3 else None
+
+
+def after_markers(text):
+    """The content of a line that begins with block-quote or list markers, or None.
+
+    The content follows the markers and the spaces up to them. A line with no
+    marker, or whose content is indented as code, gives None.
+    """
+    rest = unindented(text)
+    if rest is None:
+        return None
+    end = 0
+    while True:
+        found = MARKER.match(rest, end)
+        if not found:
+            break
+        end = found.end()
+    return unindented(rest[end:]) if end else None
+
+
 def opener(text):
-    """Return (character, length) if the line opens a fenced code block, else None."""
+    """Return (character, length) if the line's content opens a fence, else None."""
     match = OPENER.match(text)
     if not match:
         return None
-    run, info = match.group(2), match.group(3)
+    run, info = match.group(1), match.group(2)
     if run[0] == "`" and "`" in info:
         return None  # a backtick fence's info string may not hold a backtick
     return run[0], len(run)
@@ -105,17 +143,29 @@ def opener(text):
 
 def closes(text, character, length):
     """Whether the line closes a fence opened with `length` of `character`."""
-    match = re.match(r"^ {0,3}(%s{%d,})[ \t]*$" % (re.escape(character), length), text)
-    return match is not None
+    content = unindented(text)
+    return content is not None and re.fullmatch(
+        r"(%s{%d,})[ \t]*" % (re.escape(character), length), content) is not None
 
 
 def heading(text):
-    """Return (level, text) if the line is an ATX heading, else None."""
+    """Return (level, text) if the line's content is an ATX heading, else None."""
     match = HEADING.match(text)
     if not match:
         return None
     content = CLOSING_HASHES.sub("", match.group(2) or "")
     return len(match.group(1)), content.strip(" \t")
+
+
+def starts(text):
+    """What a line's content starts: "fence", "comment", "heading" or "html"; else None."""
+    if opener(text):
+        return "fence"
+    if COMMENT.match(text):
+        return "comment"
+    if heading(text):
+        return "heading"
+    return "html" if HTML.match(text) or LONE_TAG.match(text) else None
 
 
 def lines(text):
@@ -135,35 +185,57 @@ def lines(text):
             result.append(Line(number, line, "comment" if comment or not after_closer(line)
                                else "html"))
             continue
-        opened = opener(line)
-        if opened:
-            fence = opened
+        content = unindented(line)
+        found = starts(content) if content is not None else None
+        inside = after_markers(line)
+        if found == "html":
+            kind = "html"                      # wherever it stands in the first four columns
+        elif inside is not None and starts(inside):
+            kind = "nested"                    # after a block-quote or list marker
+        elif found and content != line:
+            kind = "nested"                    # indented by one to three spaces
+        elif found:
+            kind = found                       # at column zero
+        elif content is not None and "<!--" in content:
+            kind = "html"                      # a comment inside a line of text
+        else:
+            kind = None
+        if kind in ("html", "nested"):
+            result.append(Line(number, line, kind))
+            continue
+        if kind == "fence":
+            fence = opener(content)
             result.append(Line(number, line, "fence"))
             continue
-        if COMMENT.match(line):
+        if kind == "comment":
             comment = "-->" not in line  # "<!-->" and "<!--->" end where they open
             result.append(Line(number, line, "comment" if comment or not after_closer(line)
                                else "html"))
             continue
-        found = heading(line)
-        if found:
-            result.append(Line(number, line, "heading", *found))
+        if kind == "heading":
+            result.append(Line(number, line, "heading", *heading(content)))
             continue
         previous = result[-1] if result else None
         in_paragraph = previous is not None and previous.kind == "text" and not blank(previous.text)
-        if HTML.match(line) or LONE_TAG.match(line):
-            result.append(Line(number, line, "html"))
-            continue
-        if UNDERLINE.match(line) and in_paragraph and not CONTAINER.match(previous.text):
+        if in_paragraph and UNDERLINE.match(content or "") and not CONTAINER.match(previous.text):
             result.append(Line(number, line, "setext"))
             continue
         result.append(Line(number, line, "text"))
     return result
 
 
-REFUSAL = "raw HTML, a setext heading or a carriage return"
+REFUSED = ("html", "setext", "cr", "nested")
 
 
 def unsupported(lines_):
-    """Return the first Line a check must refuse to read: an html, setext or cr line."""
-    return next((line for line in lines_ if line.kind in ("html", "setext", "cr")), None)
+    """Return the first Line a check must refuse to read, or None."""
+    return next((line for line in lines_ if line.kind in REFUSED), None)
+
+
+def refusal(line):
+    """Why a refused line cannot be read, and what to write instead."""
+    if line.kind == "nested":
+        return ("starts a heading, code fence, HTML block or comment indented or after a list "
+                "or block-quote marker; start each at column 0 on a line of its own")
+    return ("holds raw HTML, a setext heading or a carriage return; write Markdown with ATX "
+            "headings and LF line endings")
