@@ -16,10 +16,16 @@ function (`lakehouse_read_cost`).  Pinned here on each face:
     answer the face elides: that plan sends no load-table request, where a
     plain read's plan sends one for its statistics;
   * an empty snapshot still costs one page;
-  * a partial read divides rows and run cost by the parallel divisor
-    (two workers plus the leader: 2.4);
+  * a partial read divides rows and run cost by the parallel divisor,
+    workers + (1 - 0.3 * workers) with the leader participating (2.4 for the
+    two workers a host with four or more CPUs plans).  CI exports
+    LAKEHOUSE_TEST_VCPUS and must plan exactly the workers that count
+    allows; elsewhere a host that plans no worker skips this pin and says so;
   * the managed face also declines TABLESAMPLE (the sample scales core's
-    estimate, not the snapshot's).
+    estimate, not the snapshot's) and an inheritance parent.  Core leaves an
+    appendrel parent's pages at zero, so it is not counted twice in
+    total_table_pages, which prices every index scan of the query; a parent
+    sized from the snapshot would move another table's index scan cost.
 
 Run with PG*, PSQL pointing to a disposable fork cluster with the library
 preloaded.
@@ -51,17 +57,28 @@ def model(rows, pages):
     return round(10.0 * pages + 10.0 * rows * 0.0025, 2)
 
 
-def scan(db, query, relation, prefix=SERIAL):
-    """The plan node that reads `relation`: (node type, rows, total cost, parallel)."""
+def scan(db, query, relation, prefix=SERIAL, workers=None):
+    """The plan node that reads `relation`: (node type, rows, total cost, parallel).
+    With `workers` (a list), the Gather's planned workers are appended to it."""
     plan = json.loads(sql(db, prefix + "EXPLAIN (FORMAT JSON) " + query))[0]["Plan"]
     stack = [plan]
     while stack:
         node = stack.pop()
+        if workers is not None and "Workers Planned" in node:
+            workers.append(node["Workers Planned"])
         if node.get("Relation Name") == relation:
             return (node["Node Type"], node["Plan Rows"], node["Total Cost"],
                     node.get("Parallel Aware", False))
         stack.extend(node.get("Plans", []))
     raise AssertionError(f"no scan of {relation} in {json.dumps(plan)}")
+
+
+def expected_workers():
+    """Workers CI's host must plan: the leader and one reserved CPU come off
+    the CPU count, under lakehouse.scan_parallelism's default 4 participants
+    and this fixture's max_parallel_workers_per_gather = 2."""
+    vcpus = os.environ.get("LAKEHOUSE_TEST_VCPUS")
+    return None if not vcpus else max(0, min(min(int(vcpus) - 1, 4) - 1, 2))
 
 
 def publish(objects, db, name, directory, files, rows_per_file):
@@ -173,12 +190,24 @@ def exercise_face(db, face, table, reader, receipt, calls):
     assert total == model(rows, 1), (face, "empty", rows, total)
     receipt[f"{face}_empty"] = [rows, total]
 
-    # A partial read: rows and run cost divided by 2 + (1 - 0.3 * 2) = 2.4.
-    node, rows, total, parallel = scan(db, query, table, PARALLEL)
+    # A partial read: rows and run cost divided by the parallel divisor.
+    planned = []
+    node, rows, total, parallel = scan(db, query, table, PARALLEL, planned)
+    expected = expected_workers()
+    if expected is not None:
+        assert planned == ([expected] if expected else []), (face, "workers", planned, expected)
+    if not planned:
+        assert not parallel, (face, "a partial read without a Gather", node)
+        print(f"{face}: the server plans no worker here; the partial pin needs one",
+              file=sys.stderr, flush=True)
+        receipt[f"{face}_partial"] = "skipped: no worker"
+        return
+    workers = planned[0]
+    divisor = workers + max(0.0, 1.0 - 0.3 * workers)
     assert parallel, (face, "no partial read", node)
-    assert (rows, total) == (round(ROWS / 2.4), round(model(ROWS, ROWS // 100) / 2.4, 2)), \
-        (face, "partial", node, rows, total)
-    receipt[f"{face}_partial"] = [node, rows, total]
+    assert (rows, total) == (round(ROWS / divisor), round(model(ROWS, ROWS // 100) / divisor, 2)), \
+        (face, "partial", workers, node, rows, total)
+    receipt[f"{face}_partial"] = [node, workers, rows, total]
 
 
 def exercise_managed(db, receipt):
@@ -186,6 +215,36 @@ def exercise_managed(db, receipt):
     _, rows, _, _ = scan(db, "SELECT score FROM events TABLESAMPLE SYSTEM (50)", "events")
     assert rows != ROWS // 2, ("managed TABLESAMPLE sized from the snapshot", rows)
     receipt["managed_tablesample_rows"] = rows
+
+    # An inheritance parent is never sized from the snapshot, so declining all
+    # snapshot sizing (plan_rows_max = 1, below every snapshot here) leaves the
+    # index scan of h unchanged.  The same setting does move it with ONLY,
+    # where the table is a plain base relation sized from the snapshot: the
+    # measurement sees sizing.
+    sql(db, """
+        CREATE TABLE h AS
+            SELECT (g::bigint * 7919) % 300000 AS id, g AS v FROM generate_series(1, 300000) g;
+        CREATE INDEX ON h (id);
+        ANALYZE h;
+        CREATE TABLE kid () INHERITS (events) USING heap;
+    """)
+    pinned = ("SET enable_seqscan = off; SET enable_bitmapscan = off; "
+              "SET enable_hashjoin = off; SET enable_mergejoin = off; "
+              "SET effective_cache_size = '20MB'; " + SERIAL)
+    declined = pinned + "SET lakehouse.plan_rows_max = 1; "
+
+    def index_scan(relation, prefix):
+        node, _, total, _ = scan(db, "SELECT h.v, e.score FROM h, " + relation +
+                                 " e WHERE h.id < 20000 AND e.score = 1", "h", prefix)
+        assert node == "Index Scan", (relation, node)
+        return total
+
+    only = (index_scan("ONLY events", pinned), index_scan("ONLY events", declined))
+    assert only[0] != only[1], ("snapshot sizing does not reach total_table_pages", only)
+    parent = (index_scan("events", pinned), index_scan("events", declined))
+    assert parent[0] == parent[1], ("an inheritance parent was sized from the snapshot", parent)
+    receipt["managed_inh_index_scan_cost"] = {"only": list(only), "parent": list(parent)}
+    sql(db, "DROP TABLE kid; DROP TABLE h")
 
 
 if __name__ == "__main__":

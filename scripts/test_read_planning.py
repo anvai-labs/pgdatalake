@@ -154,7 +154,7 @@ class ReadPlanningGuardTest(unittest.TestCase):
             (self.lake / "managed_scan.c").write_text(
                 MANAGED.replace("\tcpath = make_path(root, rel, cost);\n",
                                 built + "\tcpath = make_path(root, rel, cost);\n"))
-            self.assertTrue(any("builds a LakehouseReadCost by hand" in p
+            self.assertTrue(any("LakehouseReadCost by hand" in p
                                 for p in self.problems()), built)
 
     def test_an_entry_point_that_stops_calling_the_model_fails(self):
@@ -180,6 +180,78 @@ class ReadPlanningGuardTest(unittest.TestCase):
             MANAGED.replace("lakehouse_managed_price_plain_reads", "renamed_pricing"))
         self.assertIn("managed_scan.c: entry point lakehouse_managed_price_plain_reads not found",
                       self.problems())
+
+    def test_compound_writes_to_a_path_cost_fail(self):
+        for write in ("\tpath->total_cost *= 0.9;\n", "\tpath->total_cost += 1;\n",
+                      "\tpath->startup_cost /= 2;\n", "\tpath->total_cost++;\n",
+                      "\t--path->total_cost;\n"):
+            (self.lake / "managed_scan.c").write_text(MANAGED.replace(
+                "\tpath->total_cost = cost.total_cost;\n",
+                "\tpath->total_cost = cost.total_cost;\n" + write))
+            self.assertTrue(any("lakehouse_managed_price_plain_reads changes" in p
+                                for p in self.problems()), write)
+
+    def test_a_compound_write_to_a_partial_foreign_path_fails(self):
+        self.edit("fdw_plan.c", "\t\tlakehouse_read_cost_partial(&path->path, rel, cost, &shape);\n",
+                  "\t\tlakehouse_read_cost_partial(&path->path, rel, cost, &shape);\n"
+                  "\tpartial->path.total_cost *= 0.5;\n")
+        problems = self.problems()
+        self.assertTrue(any("lakehouse_GetForeignPaths changes total_cost with '*='" in p
+                            for p in problems), problems)
+
+    def test_changing_the_model_cost_after_the_call_fails(self):
+        for change in ("\tcost = own_discount(cost);\n", "\tcost.total_cost *= 0.9;\n",
+                       "\tcost.total_cost++;\n"):
+            (self.lake / "managed_scan.c").write_text(MANAGED.replace(
+                "\tcpath = make_path(root, rel, cost);\n",
+                change + "\tcpath = make_path(root, rel, cost);\n"))
+            problems = self.problems()
+            self.assertTrue(any("assigns cost from something other than" in p
+                                or "by hand" in p for p in problems), (change, problems))
+
+    def test_a_wrapped_model_declaration_passes(self):
+        # pgindent wraps a long declaration after the '='.
+        self.edit("managed_scan.c",
+                  "\tLakehouseReadCost cost = lakehouse_read_cost(rel->rows, rel->pages);\n",
+                  "\tLakehouseReadCost cost =\n\t\tlakehouse_read_cost(rel->rows, rel->pages);\n")
+        self.assertEqual(self.problems(), [])
+
+    def test_a_macro_assigning_a_path_cost_fails(self):
+        macro = "#define PRICE(p) ((p)->total_cost = (p)->parent->pages * 0.9)\n"
+        (self.lake / "managed_scan.c").write_text(macro + MANAGED)
+        self.assertIn("managed_scan.c:1: a macro assigns a path cost; read costs come from "
+                      "lakehouse_read_cost in read_planning.c", self.problems())
+        (self.lake / "managed_scan.c").write_text(MANAGED)
+        (self.lake / "lakehouse.h").write_text("#define PRICE(p) \\\n\t((p)->startup_cost += 1)\n")
+        self.assertEqual(self.problems(), [
+            "lakehouse.h:1: a macro assigns a path cost; read costs come from "
+            "lakehouse_read_cost in read_planning.c"])
+
+    def test_pricing_in_another_lakehouse_source_fails_unless_registered(self):
+        helper = ("static void\ndiscount(Path *path)\n{\n"
+                  "\tpath->total_cost = path->rows * seq_page_cost;\n}\n")
+        (self.lake / "helpers.c").write_text(helper)
+        self.assertEqual(len(self.problems()), 1)
+        self.assertIn("helpers.c:2: discount prices work outside the read model",
+                      self.problems()[0])
+        for body in ("\tcost_seqscan(path, root, rel, NULL);\n", "\tpath->total_cost *= 0.9;\n"):
+            (self.lake / "helpers.c").write_text(
+                "static void\ndiscount(Path *path)\n{\n" + body + "}\n")
+            self.assertEqual(len(self.problems()), 1, body)
+
+        registered = dict(guard.PRICES_OTHER_WORK)
+        self.addCleanup(lambda: setattr(guard, "PRICES_OTHER_WORK", registered))
+        guard.PRICES_OTHER_WORK = {("helpers.c", "discount"): "a test site"}
+        self.assertEqual(self.problems(), [])
+
+    def test_a_stale_registry_entry_fails(self):
+        (self.lake / "helpers.c").write_text("static void\nidle(void)\n{\n}\n")
+        registered = dict(guard.PRICES_OTHER_WORK)
+        self.addCleanup(lambda: setattr(guard, "PRICES_OTHER_WORK", registered))
+        guard.PRICES_OTHER_WORK = {("helpers.c", "discount"): "a test site"}
+        self.assertEqual(self.problems(), [
+            "helpers.c: discount is registered in PRICES_OTHER_WORK but prices nothing "
+            "(or is gone); remove the entry"])
 
     def test_the_model_including_a_face_fails(self):
         (self.lake / guard.SHARED).write_text(SHARED + '#include "lakehouse_fdw.h"\n')
