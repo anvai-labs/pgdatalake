@@ -385,16 +385,18 @@ and useful alone. Until the last lands, 06i's hold after a lost-tail
 recovery stands.
 
 1. **Adopt or refuse.** Before an operation's first attempt, with the
-   table metadata `prepare` has already loaded, the dispatcher reads
-   `main`'s ancestry. A certified carrier that names the operation, or
-   whose `pgdatalake.input-sha256` equals the claim's input digest, already
-   holds exactly these members: the dispatcher finalizes against it with
-   no POST, records the evidence the tail took, and the pin becomes
-   certified. Any other carrier above the newest locally verified
-   publication refuses the send with a named error. In ordinary operation
-   every carrier there is this ledger's own, so the refusal cannot fire; a
-   fixture must show that. This stage adds SQL and ships as the first
-   `0.1` to `0.2` upgrade script.
+   table metadata `prepare` has already loaded, the dispatcher walks
+   `main`'s ancestry from the head. The walk stops at the first snapshot
+   this ledger has verified, or at the enrollment anchor when it has
+   verified none. A certified carrier on the way that names the operation,
+   or whose `pgdatalake.input-sha256` equals the claim's input digest,
+   already holds exactly these members: the dispatcher finalizes against it
+   with no POST, records the evidence the tail took, and the pin becomes
+   certified. Any other carrier on the way refuses the send with a named
+   error. In ordinary operation the head is this ledger's own last
+   publication, or the anchor, so the walk stops at once and the refusal
+   cannot fire; a fixture must show that. This stage adds SQL and ships as
+   the first `0.1` to `0.2` upgrade script.
 2. **Stamps.** A new bound carrier also carries
    `pgdatalake.send-ledger-id`, `pgdatalake.send-segment-ids` and
    `pgdatalake.send-segment-digests`: the ledger's identity, its members,
