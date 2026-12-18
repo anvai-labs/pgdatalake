@@ -566,7 +566,8 @@ lakehouse_fdw_plan_guc_init(void)
 							 "Off, every scan that finds no configuration in its statement's or planning cycle's scope asks the catalog for it. On, a backend asks "
 							 "once per catalog, endpoint, warehouse and bearer token and uses the answer for ten minutes at most: the first scan of a "
 							 "statement still loads its table afresh. A configuration that carries storage keys is never kept; a load-table request "
-							 "that fails under a kept configuration drops it and asks again at once. A change of the catalog's storage settings "
+							 "that fails drops what was kept; when it failed under a kept or lent configuration with 404, the walk asks again at once "
+							 "and loads once more. A change of the catalog's storage settings "
 							 "is seen when the kept answer expires. Changing the setting drops everything kept.",
 							 &lakehouse_cache_catalog_config,
 							 true,

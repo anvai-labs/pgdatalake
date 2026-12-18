@@ -1730,7 +1730,7 @@ setting. `lakehouse.cache_catalog_config` ([spec 23](23-reader-reuse.md)
 §4) is on by default since 2026-12-17, by the owner's decision on measured
 evidence ([spec 23](23-reader-reuse.md) §9): a statement under the default
 statistics source asked the catalog for its configuration T + 1 times over
-T tables, and asks none once its backend keeps it; it adds no request. A
+T tables, and asks none once its backend keeps it; it adds no request while a table's route is unchanged; a 404 under a kept configuration costs one more load-table request ([spec 23](23-reader-reuse.md) §4). A
 session sets it off. I4 binds every setting after it.
 
 

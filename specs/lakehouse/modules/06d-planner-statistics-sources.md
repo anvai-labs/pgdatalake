@@ -90,7 +90,7 @@ With `dynamic` as the default, for a foreign table an unbound server serves:
 
 - every plan makes one load-table request per table; its walks share one configuration response, and a backend that keeps the catalog's configuration asks for none until the kept answer is ten minutes old (spec 23 §4, 2026-12-17), and a backend's first look at a catalog pointer reads metadata and the manifests once;
 - a table `ANALYZE` never touched is estimated from its metadata — row count, null fraction, bounds — and is sized for a parallel scan, so plans for such tables differ from what the 1,000-row default produced;
-- an origin that cannot be reached while planning costs the failed attempts and nothing more (a table route the catalog no longer knows, under a kept configuration, costs one more configuration and load-table request, spec 23 §4): the statement plans as `recorded` would plan it (Conduct, fail open);
+- an origin that cannot be reached while planning costs the failed attempts and nothing more (a table route the catalog no longer knows, under a kept or lent configuration, costs one more configuration and load-table request, spec 23 §4): the statement plans as `recorded` would plan it (Conduct, fail open);
 - a backend that has not loaded the library plans its first statement without the hooks, on `recorded` statistics (Limitation).
 
 `recorded` restores the earlier conduct wherever it is set: a session (`SET`), a role (`ALTER ROLE … SET`), a database (`ALTER DATABASE … SET`) or the cluster (`postgresql.conf`).

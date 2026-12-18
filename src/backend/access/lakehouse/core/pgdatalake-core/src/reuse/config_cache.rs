@@ -309,6 +309,33 @@ mod tests {
         }
     }
 
+    /// A table the catalog does not know, under a config the walk asked for
+    /// itself, fails at once: asking again would bring the same answer.
+    /// Setting off or on, nothing kept, the walk costs what it always did.
+    #[test]
+    fn a_missing_table_under_a_fresh_config_is_not_retried() {
+        for on in [false, true] {
+            let origin = Origin::start(table_objects(), METADATA);
+            scope::set_mode(ReuseScope::Statement);
+            set_enabled(!on);
+            set_enabled(on);
+            origin.drop_route(DEFAULT_ROUTE);
+            let mark = origin.mark();
+            scope::enter(1);
+            let failed = origin.scan_named("", "secret-a", "events");
+            scope::leave(1);
+            let served = origin.since(mark);
+            let configs = served
+                .iter()
+                .filter(|s| s.path.starts_with("/v1/config"))
+                .count();
+            let loads = served.iter().filter(|s| s.path == DEFAULT_ROUTE).count();
+
+            assert!(failed.is_none(), "the table is gone (setting {on})");
+            assert_eq!((configs, loads), (1, 1), "no retry (setting {on})");
+        }
+    }
+
     /// A missing route whose second config request fails reports the
     /// catalog's first answer, the missing table, not the config failure.
     #[test]

@@ -563,5 +563,5 @@
    "result_check": "rows"
   }
  ],
- "cost": "No execution cost receipt (RULES §10.1): a local workstation run with no billed or modeled launch, so its vCPU and memory shape, rates and running interval are missing inputs and no cost is claimed. The record is the request counts; the times only show that no query slowed."
+ "cost": "No execution cost receipt (RULES §10.1): a local workstation run with no billed or modeled launch, so its vCPU and memory shape, rates and running interval are missing inputs and no cost is claimed. The record is the request counts; the times, three samples per arm, were not tested for a change and support no claim either way."
 }

@@ -480,12 +480,17 @@ configuration the walk did not ask for itself — kept by the backend or lent
 by the statement or the planning cycle — and the catalog answered that it
 does not know the route (404), the walk asks for the configuration again
 and loads once more: a catalog that moved its route (a warehouse recreated
-under a new prefix, or no prefix) is followed at once, and a table the
+under a new prefix, or no prefix) is followed at once when the catalog
+answers the old route with 404, and a table the
 catalog no longer knows costs that walk one configuration and one more
 load-table request before it fails as before, with the catalog's first
 answer if the second configuration request fails. A refusal, a timeout and
 a failing catalog are not retried: asking again would double the wait the
-statement cannot cancel (module 06d), and they cost what they cost before. A fresh answer
+statement cannot cancel (module 06d), and they cost what they cost before.
+A catalog that answers an unknown route prefix with another status (400,
+403) is not followed: the walk fails, the backend's copy is dropped, and
+the next statement asks afresh; under `dynamic` the planning walk fails
+open (module 06d) and the executor's walk then asks for itself. A fresh answer
 sets the client's route prefix, also to none. A change of the catalog's
 storage settings (`s3.endpoint`, `s3.region`, path style) shows in no
 load-table answer, so a kept configuration is used for ten minutes at
@@ -501,7 +506,7 @@ every walk that finds no configuration in a scope asks, as before; the baseline
 formula of §2 (S configuration and S load-table requests per statement) is
 that shape, and the smoke pins it (`SETTINGS`).
 
-**Measured** (2026-12-17, [receipt](modules/fixtures/catalog-request-budget-2026-12-17.json), `scripts/perf/catalog_request_budget.py`). 7 TPC-DS queries (q4, q14, q72 and q96 at SF10; q4, q68 and q73 at SF1, every one returning rows), one backend per scale, default settings, EXPLAIN and then three executions each, tip `19aab52b86e` against this change, the change's arm first. Planning alone: 44 configuration and 44 load-table requests before, 2 and 44 after (the first plan of each backend asks once). The 21 executions, their own planning included: 153 configuration and 264 load-table requests before, 0 and 264 after. A statement over T tables went from T + 1 configuration and 2T load-table requests to none and 2T. Median times are unchanged within the samples' spread: this catalog answers in milliseconds, so the change is in requests, which a remote or metered catalog charges for. No cost is claimed (RULES §10.1): the run was local, with no billed or modeled launch, so the launch shape, rates and running interval are missing inputs.
+**Measured** (2026-12-17, [receipt](modules/fixtures/catalog-request-budget-2026-12-17.json), `scripts/perf/catalog_request_budget.py`). 7 TPC-DS queries (q4, q14, q72 and q96 at SF10; q4, q68 and q73 at SF1, every one returning rows), one backend per scale, default settings, EXPLAIN and then three executions each, tip `19aab52b86e` against this change, the change's arm first. Planning alone: 44 configuration and 44 load-table requests before, 2 and 44 after (the first plan of each backend asks once). The 21 executions, their own planning included: 153 configuration and 264 load-table requests before, 0 and 264 after. A statement over T tables went from T + 1 configuration and 2T load-table requests to none and 2T. The times, three samples per arm, were not tested for a change; the medians lie within or next to the other arm's range: this catalog answers in milliseconds, so the change is in requests, which a remote or metered catalog charges for. No cost is claimed (RULES §10.1): the run was local, with no billed or modeled launch, so the launch shape, rates and running interval are missing inputs.
 
 ### Scoped PostgreSQL reads · proposed 2026-12-13
 
@@ -1242,7 +1247,9 @@ below. A session that wants the earlier behavior sets one or both off.
 by the owner's decision of 2026-12-17 on its own evidence: the
 [receipt](modules/fixtures/catalog-request-budget-2026-12-17.json) of §4,
 where 21 statements made 153 configuration requests before and none after,
-the same load-table requests and the same rows. It adds no request. A
+the same load-table requests and the same rows. It adds no request while a
+table's route is unchanged; a 404 under a kept configuration costs one more
+load-table request (§4). A
 session sets it off. Its ways back to the default — `RESET`,
 `SET ... = DEFAULT`, and the end of a transaction that set it off locally,
 by a rollback or by a commit — are each held to an empty memory that is in
