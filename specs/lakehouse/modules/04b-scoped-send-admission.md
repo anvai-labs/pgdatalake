@@ -402,9 +402,9 @@ after a lost-tail recovery stands.
    other on the way refuses the send with a named error. A carrier the
    bound transport did not stamp is passed over, as the send builds on it
    today ([15 §4.3.2](../15-staged-writes-and-caching.md#432-legacy-segments-beside-bound-relations-the-two-remaining-gaps-201)).
-   With one writer of bound carriers per table, 04a's prerequisite, every
-   bound carrier on the way is this ledger's own, so the refusal cannot
-   fire. A fixture must show that an ordinary send is never refused, that a
+   With one writer of bound carriers per table, 04a's prerequisite, and
+   no lost tail, every bound carrier above the anchor is verified in this
+   lineage and stops the walk, so the refusal cannot fire. A fixture must show that an ordinary send is never refused, that a
    carrier the transport did not stamp is passed over, and that a bound
    carrier this ledger cannot attribute is refused. This stage adds SQL and
    ships as the first `0.1` to `0.2` upgrade
