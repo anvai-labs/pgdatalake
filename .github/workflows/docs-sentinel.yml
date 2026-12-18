@@ -25,6 +25,11 @@ jobs:
         run: |
           python3 -B -m unittest discover -s scripts -p test_core_allowlist.py -v
           python3 scripts/check_core_allowlist.py
+      - name: Check that the paths the specs cite exist
+        run: |
+          python3 -B -m unittest discover -s scripts -p test_markdown_blocks.py -v
+          python3 -B -m unittest discover -s scripts -p test_spec_paths.py -v
+          python3 scripts/check_spec_paths.py
       - name: Check pinned performance receipt rules
         if: github.event_name != 'push'
         run: |

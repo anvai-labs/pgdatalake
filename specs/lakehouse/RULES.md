@@ -135,7 +135,13 @@ specs/lakehouse/…` reference.
 | build | `Makefile`, `meson_options.txt`, `src/backend/access/meson.build` | The lakehouse make targets, the `datalake` build option and the lakehouse subdirectory. |
 
 An entry is a file, or a directory ending in `/`, and the table must match
-the tree in both directions. This section does not govern the lakehouse
+the tree in both directions. The table keeps its plain form: the header line
+above, after a blank line, and the delimiter line straight after it, each at
+the start of its line, then one row per line up to a blank line. A row has three cells: the area, the
+backticked paths separated by commas, and what the change does; no cell holds
+a pipe, backslash, angle bracket or tab. The check refuses any other line
+with a pipe in this section, rather than read a shape GitHub might render
+differently. This section does not govern the lakehouse
 directories (`src/backend/access/lakehouse/`, `src/test/lakehouse/`,
 `src/test/regress/lakehouse/`) or this repository's own files (`specs/`,
 `scripts/`, `.github/`, `.githooks/`, `.gitignore`, `AGENTS.md`,
@@ -376,6 +382,27 @@ tree as having passed CI.
 Material deviations from specs/lakehouse require: update the doc, note the old
 decision as superseded with date and reason in a `## Superseded` section (never
 delete history of a decision), reference in the commit message.
+
+A superseded section is one whose heading begins with `Superseded`, after an
+optional section number (`## Superseded`, `## 9. Superseded · 2026-12-13`); it
+runs to the next heading of the same or a higher level. An inline note opens
+with `*(Superseded` and its date on the same line (`*(Superseded 2026-12-17:
+…)*`) and closes with `)*`; a blank line, a heading, a code fence or an HTML
+comment also ends it.
+
+A spec cites a repository path only where the path exists in the tree, and
+so must each of its relative links. This holds for the Markdown files under
+`specs/lakehouse/` except the session records (`retro/`, `handoffs/`,
+`HANDOFF-*.md`) and the upstream proposals and patches (`upstream/`), which
+describe their own moment or another repository. The specs use no raw HTML
+(other than whole-line comments), no setext headings and no carriage returns,
+and the check refuses each. It does not model lists or block quotes: a fence
+inside one is read as if it stood alone, so a fence there must close on a
+line indented by at most three spaces. The check lists
+the few exceptions, each with its reason: a planned path, a former name, a
+path in another repository, or a name that is not a path. Outside them, a former path
+appears only in text marked superseded. `docs-sentinel` checks this with
+[`scripts/check_spec_paths.py`](../../scripts/check_spec_paths.py).
 
 ## 8. TDD discipline (mandatory, every feature/bugfix — no exceptions)
 

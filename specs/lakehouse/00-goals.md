@@ -83,13 +83,20 @@
 3. **Honest semantics.** Any place Iceberg behavior differs from heap (visibility,
    durability windows, conflict behavior) is surfaced in docs, `EXPLAIN`, and where
    feasible in SQL-visible state (e.g., `pg_lakehouse.snapshot_of(rel)`).
-4. **Small core delta.** New code lives in `src/backend/access/lakehouse/` +
-   `src/include/access/iceberg/` + a linked Rust core library; core-file patches are
-   confined to a reviewed allowlist (see [RULES.md](RULES.md)).
+4. **Small core delta.** New code lives in `src/backend/access/lakehouse/`: the C
+   sources with their headers, and the Rust core in
+   `src/backend/access/lakehouse/core/`. Core-file patches are confined to a
+   reviewed allowlist (see [RULES.md](RULES.md)).
 5. **MinIO is the CI baseline.** Every feature must pass against MinIO first; cloud
    SDK behaviors are layered on top.
 
 ## Superseded
+
+On 2026-12-17 principle 4's record of where new code lives was corrected.
+It named `src/include/access/iceberg/` and a linked Rust core library. The
+headers sit beside the C sources in `src/backend/access/lakehouse/`, and the
+Rust core is under `src/backend/access/lakehouse/core/`. The principle is
+unchanged.
 
 On 2026-12-17 the non-goal "No query engine replacement" gained a scope
 note. It could be read as excluding the extension's planner rewrites. The

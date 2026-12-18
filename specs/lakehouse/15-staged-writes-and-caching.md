@@ -425,7 +425,8 @@ it, and every later publisher reads it before acting.
 #### 4.3.1 Legacy publish protocol: content-derived operation marker
 
 Implementation (#196): the marker and the per-attempt base check live
-in `core/pgdatalake-core/src/catalog/publication.rs` and `session.rs`
+in `src/backend/access/lakehouse/core/pgdatalake-core/src/catalog/publication.rs`
+and `session.rs` of the same crate
 (`commit_append_marked`); the reconcile / emit / verify flow is
 `publish_staged_core` in `publisher.c`; the acceptance is
 `fixtures/legacy-publish-marker-check.py`.

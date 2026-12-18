@@ -189,6 +189,10 @@ codec matrix, "Trino reads a table we wrote" (M2).)*
 - isolation tests (`src/test/isolation/lakehouse/`) — concurrent DML commit races
   (AssertRefSnapshotId retry paths), RR pinning, overlay visibility, compaction
   vs DML.
+  *(Not in the tree as of 2026-12-17. Related interleavings are exercised by
+  the fixture drills under `src/test/lakehouse/fixtures/`, for example
+  `legacy-publish-marker-check.py`: a lost catalog reply, a set that grows
+  between attempts, and a commit that lands after a later attempt's lookup.)*
 - `TAP` tests for bgworker maintenance, crash recovery (kill -9 between commit
   stages from doc 07 §2, verify orphan/reconcile outcomes).
 

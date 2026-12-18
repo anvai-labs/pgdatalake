@@ -25,6 +25,9 @@ import subprocess
 import sys
 import tempfile
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import markdown_blocks  # noqa: E402
+
 
 UPSTREAM = "https://github.com/postgres/postgres.git"
 PIN = ".github/postgres-base"
@@ -34,6 +37,13 @@ SECTION = "## 3. Core-allowlist"
 BASE_ID = re.compile(rb"[0-9a-f]{40}\n?")
 # A path, or a directory written with a trailing slash. No wildcards.
 ENTRY = re.compile(r"[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)*/?")
+# RULES §3's table has one plain form, so that no line can be rendered as a row
+# by GitHub but read otherwise here, or the reverse.
+HEADER = "| Area | Files | What the change does |"
+DELIMITER = "|---|---|---|"
+PLAIN = r"[^|\\<>\t`]"          # no pipe, backslash, angle bracket, tab or backtick
+ROW = re.compile(r"\| (" + PLAIN + r"+?) \| (`[^`|\\<>\t]+`(?:, `[^`|\\<>\t]+`)*) \| "
+                 r"([^|\\<>\t]+?) \|")
 GOVERNED = re.compile(
     r"does not govern the lakehouse directories \((?P<lakehouse>[^()]*)\)"
     r" or this repository's own files \((?P<repository>[^()]*)\)")
@@ -124,13 +134,30 @@ def changed_paths(store, base, head):
 
 
 def parse_rules(text):
-    """Return the directories an entry may not lie in, and the entries, from RULES §3."""
-    lines = text.split("\n")
-    start = next((i for i, line in enumerate(lines) if line.startswith(SECTION)), None)
+    """Return the directories an entry may not lie in, and the entries, from RULES §3.
+
+    §3 holds one table in a plain form, which this check refuses to read in any
+    other: the header line HEADER after a blank line, the delimiter line
+    DELIMITER on the next line, each alone at the start of its line, then rows of the form
+    `| area | `path`, `path` | what the change does |` up to a blank line. A
+    cell holds no pipe, backslash, angle bracket or tab, and the area no
+    backtick. Any other line with a pipe in §3, outside code and comments, is
+    refused, and so is RULES.md holding raw HTML, a setext heading or a carriage
+    return.
+    """
+    blocks = markdown_blocks.lines(text)
+    refused = markdown_blocks.unsupported(blocks)
+    if refused is not None:
+        raise CannotRun(f"{RULES}:{refused.number} holds {markdown_blocks.REFUSAL}; "
+                        "write Markdown with ATX headings and LF line endings")
+    start = next((i for i, line in enumerate(blocks)
+                  if line.kind == "heading" and line.text.startswith(SECTION)), None)
     if start is None:
         raise CannotRun(f"{RULES} has no '{SECTION}' section")
-    end = next((i for i in range(start + 1, len(lines)) if lines[i].startswith("## ")), len(lines))
-    lines = lines[start:end]
+    level = blocks[start].level
+    end = next((i for i in range(start + 1, len(blocks))
+                if blocks[i].kind == "heading" and blocks[i].level <= level), len(blocks))
+    section = blocks[start + 1:end]
 
     def listed(group, what, number):
         tokens = re.findall(r"`([^`]+)`", group)
@@ -141,43 +168,66 @@ def parse_rules(text):
                 raise CannotRun(f"{RULES}:{number}: {token!r} is not a path or a directory")
         return tokens
 
-    flat = " ".join(line.strip() for line in lines)
+    flat = " ".join(line.text.strip() for line in section if line.kind == "text")
     governed = GOVERNED.search(flat)
     if not governed:
         raise CannotRun(f"{RULES} §3 must say which directories it does not govern")
-    exempt = (listed(governed["lakehouse"], "the lakehouse directories", start + 1)
-              + listed(governed["repository"], "the repository's own files", start + 1))
+    number = blocks[start].number
+    exempt = (listed(governed["lakehouse"], "the lakehouse directories", number)
+              + listed(governed["repository"], "the repository's own files", number))
 
-    entries, width = [], None
-    for index, line in enumerate(lines):
-        body = line.lstrip(" ")
-        number = start + index + 1
-        # A table row may be indented by up to three spaces; more makes it code.
-        if not body.startswith("|") or len(line) - len(body) > 3:
+    entries, state, previous = [], "before", None
+    for line in section:
+        number, text = line.number, line.text
+        if line.kind != "text":
+            if state == "header":
+                raise CannotRun(f"{RULES}:{number}: the header must be followed by its "
+                                f"delimiter row, {DELIMITER}")
+            if state == "in":
+                state = "after"  # code, a comment or another block ends the table
+            previous = line
             continue
-        cells = [cell.strip() for cell in body.strip().strip("|").split("|")]
-        if width is None:  # the header names the columns and fixes their number
-            if len(cells) < 3 or cells[:2] != ["Area", "Files"]:
-                raise CannotRun(f"{RULES}:{number}: the table must begin with a header whose "
-                                "second column is 'Files'")
-            width = len(cells)
-            continue
-        # Markdown does not split a cell on an escaped pipe or on a pipe inside
-        # a code span, and this does, so such a row is refused rather than
-        # read with an entry missing.
-        if len(cells) != width:
-            raise CannotRun(f"{RULES}:{number}: a table row must have {width} cells; "
-                            "write no pipe inside a cell")
-        if all(cell and set(cell) <= set("-:") for cell in cells):
-            continue  # the separator row
-        if cells[0] == "Area":
+        if state == "in" and markdown_blocks.blank(text):
+            state = "after"
+        elif state == "in" and text == HEADER:
             raise CannotRun(f"{RULES}:{number}: a second header; §3 holds one table")
-        for token in listed(cells[1], "the Files cell", number):
-            if any(covers(token.rstrip("/"), path) for path in exempt):
-                raise CannotRun(f"{RULES}:{number}: {token} lies in a directory §3 does not govern")
-            if token in [entry for entry, _, _ in entries]:
-                raise CannotRun(f"{RULES}:{number}: {token} is listed twice")
-            entries.append((token, cells[0], number))
+        elif state == "in":
+            row = ROW.fullmatch(text)
+            if row is None:
+                raise CannotRun(f"{RULES}:{number}: a table row must have the form "
+                                "| area | `path`, `path` | what the change does |, "
+                                "with no pipe, backslash, angle bracket or tab in a cell")
+            area, files = row.group(1), row.group(2)
+            for token in listed(files, "the Files cell", number):
+                if any(covers(token.rstrip("/"), path) for path in exempt):
+                    raise CannotRun(f"{RULES}:{number}: {token} lies in a directory "
+                                    "§3 does not govern")
+                if token in [entry for entry, _, _ in entries]:
+                    raise CannotRun(f"{RULES}:{number}: {token} is listed twice")
+                entries.append((token, area, number))
+        elif "|" in text:
+            if state == "after":
+                raise CannotRun(f"{RULES}:{number}: a line with a pipe outside the table; "
+                                "§3 holds one table")
+            if state == "header":
+                if text != DELIMITER:
+                    raise CannotRun(f"{RULES}:{number}: the header must be followed by "
+                                    f"its delimiter row, {DELIMITER}")
+                state = "in"
+            else:
+                if text != HEADER:
+                    raise CannotRun(f"{RULES}:{number}: the table must begin with the header "
+                                    f"{HEADER}")
+                if previous is not None and not markdown_blocks.blank(previous.text):
+                    raise CannotRun(f"{RULES}:{number}: the table must follow a blank line")
+                state = "header"
+        elif state == "header":
+            raise CannotRun(f"{RULES}:{number}: the header must be followed by its "
+                            f"delimiter row, {DELIMITER}")
+        previous = line
+    if state == "header":
+        raise CannotRun(f"{RULES}: the header must be followed by its delimiter row, "
+                        f"{DELIMITER}")
     if not entries:
         raise CannotRun(f"{RULES} §3 lists no files")
     return exempt, entries
