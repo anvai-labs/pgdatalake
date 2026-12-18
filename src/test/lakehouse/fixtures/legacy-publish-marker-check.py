@@ -1019,13 +1019,31 @@ COMMIT;""")
         gateway, state = run_gateway("flush_at_send", f"/namespaces/{ns}/tables/events")
         setup(ns, gateway.server_port, table)
         time.sleep(0.5)     # let the reload reach the WAL writer
+        # A WAL writer that has been idle for a delay flushes the next
+        # asynchronous commit as soon as it wakes, which would leave nothing
+        # for the publisher's flush to cover. Give it one to flush now and
+        # wait until that flush is on disk: for a delay after it, the writer
+        # writes an asynchronous commit but does not flush it, so only the
+        # publisher's flush can cover the staged commit below. Scenarios A
+        # to L happen to keep the writer busy; M alone can be inconclusive
+        # without this (the review of #428 saw it after 40 and 70 s idle).
+        before = psql("SELECT pg_current_wal_flush_lsn();").stdout.strip()
+        psql("SET synchronous_commit = off; SELECT pg_current_xact_id();")
+        # The warm-up record is never empty, so its flush always moves past
+        # the position read before it. Its insert position could lie past a
+        # page header, where no flush reaches until more WAL is written.
+        deadline = time.monotonic() + 30
+        while psql(f"SELECT pg_current_wal_flush_lsn() <= '{before}'::pg_lsn;").stdout.strip() == "t":
+            assert time.monotonic() < deadline, "the WAL writer did not flush the warm-up commit"
+            time.sleep(0.05)
         committed = psql(f"SET synchronous_commit = off; SET lakehouse.write_mode = 'staged'; "
                          f"INSERT INTO {ns}_t VALUES (1, 'async'); "
                          f"SELECT pg_current_wal_insert_lsn();").stdout.split()[-1]
         # Without this the scenario proves nothing: an earlier flush (WAL
         # writer, checkpoint, autovacuum) would make it pass silently.
         unflushed = psql(f"SELECT pg_current_wal_flush_lsn() < '{committed}'::pg_lsn;").stdout.strip()
-        assert unflushed == "t", "inconclusive: the staging commit was flushed before the publish"
+        assert unflushed == "t", ("inconclusive: the staging commit was flushed before the publish",
+                                  psql("SELECT pg_current_wal_flush_lsn();").stdout.strip(), committed)
         published, snap, outcome = publish_table_receipt(f"{ns}_t")
         assert (published, outcome) == ("1", "published"), (published, snap, outcome)
         assert len(state["flushed_at_send"]) == 1, state["flushed_at_send"]
