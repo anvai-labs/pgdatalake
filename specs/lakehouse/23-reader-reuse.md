@@ -393,8 +393,8 @@ the table afresh (its metadata and manifests, and the catalog's answer:
 since 2026-12-17 the configuration response may be the backend's, and
 since 2026-12-18 the load-table answer may be the one the statement's own
 planning cycle received in the same client message, moments before or, for
-a scan that opens at its first fetch, earlier; see below), and nothing that runs between a cursor's fetches changes what the cursor
-reads.
+a scan that opens at its first fetch, earlier; see below), and nothing that
+runs between a cursor's fetches changes what the cursor reads.
 
 **Measured.** Same drill, same origin, the reuse setting the only
 difference. The two settings were measured in pairs in one backend, which
@@ -552,14 +552,18 @@ and so does a foreign table's whole-table count. The direct
 `SELECT count(*) FROM t` plans no statistics walk (the planner's skip for
 a trivial count keys on a range table of one entry, `fdw_plan.c`), so
 nothing is handed to it and it loads the table when it opens. The same
-count through a pulled-up view or subquery is walked, handed the answer,
-and takes it at that fetch. So a cursor DECLAREd in one client message and
-first fetched in a later one, and a portal bound in one and executed in a
-later one, read each table they were handed at the pointer the DECLARE or
-the Bind planned; a count cursor sees a commit made in between only when
-nothing was handed to it. PostgreSQL takes such a
-statement's snapshot there too, and the answers end with the statement, at
-the latest with its transaction. A pointer whose metadata can
+count through a pulled-up subquery is walked, and so is one through a view
+the querying role owns or a security-invoker view: handed the answer, it
+takes it at that fetch. A view owned by another role is not sized
+dynamically (the planner's walk requires the table's user to be the
+current one), so it is handed nothing and loads the table when it opens.
+So a cursor DECLAREd in one client message and first fetched in a later
+one, and a portal bound in one and executed in a later one, read each
+table they were handed at the pointer the DECLARE or the Bind planned; a
+count cursor sees a commit made in between only when nothing was handed
+to it. PostgreSQL takes such a statement's snapshot there too, and the
+answers end with the statement, at the latest with its transaction. A
+pointer whose metadata can
 no longer be read is loaded afresh, whatever the error; a failure a fresh
 load cannot cure (refused storage credentials, a corrupt file) thus costs
 one more load-table request and a second read, and the second error is the
@@ -609,7 +613,9 @@ committed in between. A cursor over the same count through a subquery
 makes one at DECLARE and none at its FETCH, and does not count that row;
 run as one statement, that count makes one load.
 `managed-parallel-check.py` pins a managed portal bound in one message and
-executed in later ones: it makes the planning's loads only.
+executed in later ones to the planning's loads only; a take at executor
+start satisfies that pin, and no fixture yet pins a serial managed scan
+taking the answer at its first fetch in a later message.
 
 **Measured** (2026-12-18, [receipt](modules/fixtures/catalog-request-budget-2026-12-18.json),
 `scripts/perf/catalog_request_budget.py`). The same 7 TPC-DS queries as

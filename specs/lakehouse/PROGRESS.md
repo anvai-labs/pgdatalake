@@ -236,6 +236,25 @@ cover detached packaging and explicit-root integration.
 
 ## Reader and planner performance
 
+2026-12-18 UTC · [Fewer catalog requests per statement (#421, #425)](23-reader-reuse.md#from-a-plans-planning-cycle-to-the-statement-that-runs-it--2026-12-18).
+A plan asks its catalog for the configuration once, and a backend keeps a
+configuration for ten minutes while it carries no storage keys and its
+loads succeed ([#421](https://github.com/anvai-labs/pgdatalake/pull/421)).
+The first statement to run a plan, in the client message that planned it,
+takes the planner's load-table answers instead of loading each table again
+([#425](https://github.com/anvai-labs/pgdatalake/pull/425)). Over 21
+executions of 7 TPC-DS queries, 4 at SF10 and 3 at SF1, configuration
+requests went from 153 to 0 and load-table requests from 264 to 132;
+planning made 44 load-table requests throughout, and 2 configuration
+requests after #421. Every result matched.
+[Receipts](modules/fixtures/catalog-request-budget-2026-12-17.json)
+([2026-12-18](modules/fixtures/catalog-request-budget-2026-12-18.json)).
+No time or cost is claimed: both runs shared the workstation with other
+work. Bounds: a count cursor through a pulled-up subquery reads the table
+as DECLARE planned it, while the direct count cursor loads at its FETCH;
+no fixture yet pins a serial managed scan taking the answer at its first
+fetch in a later message.
+
 2026-12-15 UTC · [Correlated-aggregate pullup through query wrappers (#356)](https://github.com/anvai-labs/pgdatalake/pull/356).
 After a statement-wide volatility check, the rewrite descends through
 wrappers with one subquery in `FROM` and no `WHERE` clause of their own.
