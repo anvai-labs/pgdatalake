@@ -7,16 +7,22 @@ table. Upgrade scripts are also executed under that setting by the shell
 check; this static pass covers the install script too.
 
 The reader keeps statement text only. It drops line comments, nested block
-comments, standard and E'' strings (with doubled quotes and backslash
-escapes), dollar-quoted bodies (tags may contain digits) and psql
+comments, standard and E'' strings (with doubled quotes, backslash escapes,
+and an E'' string's continuation, by the lexer's quotecontinue rule),
+dollar-quoted bodies (tags may contain digits and non-ASCII letters) and psql
 meta-commands (from a backslash outside a literal to the end of its line,
 as psql reads them), leaving a placeholder for each so that neighbouring
 tokens never join. A double-quoted identifier is kept as a placeholder
-identifier. An unterminated string, identifier, comment or dollar body is
-an error, never a silent pass.
+identifier; a plain identifier is read whole, by the lexer's ident_start and
+ident_cont classes, so that a $ inside one starts no dollar body and a word
+ending in e or E before a quote is no E'' prefix. A line comment ends at a
+carriage return or a newline, as in the lexer. An unterminated string,
+identifier, comment or dollar body is an error, never a silent pass.
 
-Not covered: a CREATE TABLE inside CREATE SCHEMA ... or inside a DO body,
-and SELECT ... INTO. The scripts use none of them.
+Not covered statically: a CREATE TABLE inside CREATE SCHEMA ... or inside a
+DO body, and SELECT ... INTO. The scripts use none of them, and the shell
+check's update under the setting catches such a table in an upgrade script:
+it counts every table the extension owns, in any schema.
 
 Usage: extension_script_tables.py --self-test
        extension_script_tables.py SCRIPT...
@@ -25,7 +31,17 @@ Usage: extension_script_tables.py --self-test
 import re
 import sys
 
-TAG = re.compile(r"\$(?:[A-Za-z_][A-Za-z0-9_]*)?\$")
+TAG = re.compile(r"\$(?:[A-Za-z_\u0080-\U0010ffff][A-Za-z0-9_\u0080-\U0010ffff]*)?\$")
+# scan.l's quotecontinue: whitespace or -- comments, a newline, then spaces,
+# newlines or whole comment lines, then the next part's quote
+# A comment before the newline must run to the line end, so that the regex
+# cannot split one comment into many and backtrack exponentially on a long
+# one (a "------..." ruler).
+CONTINUATION = re.compile(r"(?:[ \t\f\v]|--[^\n\r]*(?=[\n\r]))*[\n\r]"
+                          r"(?:[ \t\n\r\f\v]|--[^\n\r]*[\n\r])*'")
+LINE_END = re.compile(r"[\n\r]")
+# scan.l's ident_start and ident_cont (any non-ASCII character counts)
+IDENT = re.compile(r"[A-Za-z_\u0080-\U0010ffff][A-Za-z0-9_$\u0080-\U0010ffff]*")
 CREATE_TABLE = re.compile(
     r"\s*CREATE\s+(?:(?:GLOBAL|LOCAL)\s+)?(?:(?:UNLOGGED|TEMPORARY|TEMP)\s+)?"
     r"TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?([^\s(]+)", re.I)
@@ -36,10 +52,6 @@ class Unterminated(ValueError):
     pass
 
 
-def _word_char(c):
-    return c.isalnum() or c == "_"
-
-
 def statement_text(s):
     """The script with every comment, literal and quoted name replaced."""
     out = []
@@ -48,8 +60,8 @@ def statement_text(s):
         c = s[i]
         two = s[i:i + 2]
         if two == "--":
-            j = s.find("\n", i)
-            i = n if j < 0 else j
+            m = LINE_END.search(s, i)
+            i = n if m is None else m.start()
             out.append(" ")
         elif two == "/*":
             depth, i = 1, i + 2
@@ -63,7 +75,7 @@ def statement_text(s):
                 else:
                     i += 1
             out.append(" ")
-        elif c in "eE" and s[i + 1:i + 2] == "'" and not (i and _word_char(s[i - 1])):
+        elif c in "eE" and s[i + 1:i + 2] == "'":
             i += 2
             while True:
                 if i >= n:
@@ -74,7 +86,10 @@ def statement_text(s):
                     i += 2
                 elif s[i] == "'":
                     i += 1
-                    break
+                    more = CONTINUATION.match(s, i)
+                    if not more:
+                        break
+                    i = more.end()      # the continuation keeps the escapes
                 else:
                     i += 1
             out.append(" '' ")
@@ -104,7 +119,7 @@ def statement_text(s):
                 else:
                     i += 1
             out.append(' "q" ')
-        elif c == "$" and not (i and _word_char(s[i - 1])) and TAG.match(s, i):
+        elif c == "$" and TAG.match(s, i):
             tag = TAG.match(s, i).group(0)
             j = s.find(tag, i + len(tag))
             if j < 0:
@@ -115,6 +130,12 @@ def statement_text(s):
             j = s.find("\n", i)
             i = n if j < 0 else j
             out.append(" ")
+        elif IDENT.match(s, i):
+            # read whole: only a lone e or E before a quote (the branch
+            # above) is an E'' prefix
+            word = IDENT.match(s, i).group(0)
+            out.append(word)
+            i += len(word)
         else:
             out.append(c)
             i += 1
@@ -166,6 +187,39 @@ CASES = [
     ("CREATE TABLE t AS SELECT 1;", 1, 1),
     ("CREATE TABLE p (x int) PARTITION BY RANGE (x);", 1, 1),
     ("CREATE TEMP TABLE t (x int);", 1, 1),
+    ("CREATE/* c */TABLE lakehouse.bad (x int);", 1, 1),
+    ("CREATE TABLE t (x int) USING/**/heap;", 1, 0),
+    ("SELECT date'x\\'; CREATE TABLE t (x int);", 1, 1),
+    ("SELECT a$b$c FROM t; CREATE TABLE u (x int);", 1, 1),
+    ("COMMENT ON TABLE a IS E'a'\n'\\''; CREATE TABLE t (x int);", 1, 1),
+    ("COMMENT ON TABLE a IS 'a'\n'b;c'; CREATE TABLE t (x int) USING heap;", 1, 0),
+    ("COMMENT ON TABLE a IS E'a' -- c\n'\\''; CREATE TABLE t (x int);", 1, 1),
+    ("COMMENT ON TABLE a IS E'a'\n-- c\n'\\''; CREATE TABLE t (x int);", 1, 1),
+    ("COMMENT ON TABLE a IS E'a'\r'\\''; CREATE TABLE t (x int);", 1, 1),
+    ("COMMENT ON TABLE a IS E'a'\v\n'\\''; CREATE TABLE t (x int);", 1, 1),
+    ("COMMENT ON TABLE a IS E'a' -- c\n\n  -- d\n  '\\''; CREATE TABLE t (x int);", 1, 1),
+    ("COMMENT ON TABLE a IS E'a'\n    '\\''; CREATE TABLE t (x int);", 1, 1),
+    ("COMMENT ON TABLE a IS E'a'\n\n'\\''; CREATE TABLE t (x int);", 1, 1),
+    ("COMMENT ON TABLE a IS E'a'   \n'\\''; CREATE TABLE t (x int);", 1, 1),
+    ("COMMENT ON TABLE a IS E'a' /* c */\n'b'; CREATE TABLE t (x int);", 1, 1),
+    ("SELECT a$$b$$ FROM t; CREATE TABLE u (x int);", 1, 1),
+    ("SELECT x\u20ac$a$ FROM t; CREATE TABLE u (x int);", 1, 1),
+    ("SELECT $$a$$$$b$$; CREATE TABLE t (x int) USING heap;", 1, 0),
+    ("CREATE FUNCTION f() RETURNS void AS $a\u00e9$ SELECT 1; CREATE TABLE x (y int); $a\u00e9$"
+     " LANGUAGE sql; CREATE TABLE t (x int) USING heap;", 1, 0),
+    ("SELECT U&'d\\0061t\\+000061'; CREATE TABLE t (x int);", 1, 1),
+    ("COMMENT ON TABLE a IS e'it\\'s'; CREATE TABLE t (x int);", 1, 1),
+    ("SELECT \u00e9E'a\\'; CREATE TABLE t (x int);", 1, 1),
+    ("SELECT _e'a\\'; CREATE TABLE t (x int);", 1, 1),
+    ("SELECT e1e'a\\'; CREATE TABLE t (x int);", 1, 1),
+    ("COMMENT ON TABLE a IS E'a'\t\n'\\''; CREATE TABLE t (x int);", 1, 1),
+    ("COMMENT ON TABLE a IS E'a'\n\f'\\''; CREATE TABLE t (x int);", 1, 1),
+    ("COMMENT ON TABLE a IS E'a'\n\v'\\''; CREATE TABLE t (x int);", 1, 1),
+    ("COMMENT ON TABLE a IS E'a'\n-- c\r'\\''; CREATE TABLE t (x int);", 1, 1),
+    ("SELECT 1 -- c\r, 2;\nCREATE TABLE lakehouse.bad (x int);", 1, 1),
+    ("COMMENT ON TABLE a IS E'a' -- " + "-" * 70 + "\n;\nCREATE TABLE t (x int);", 1, 1),
+    ("CREATE FUNCTION f() RETURNS void AS $\u00e9$ SELECT 1; CREATE TABLE x (y int); $\u00e9$"
+     " LANGUAGE sql; CREATE TABLE t (x int) USING heap;", 1, 0),
 ]
 UNTERMINATED = [
     "COMMENT ON TABLE a IS 'open; CREATE TABLE t (x int);",
@@ -173,14 +227,36 @@ UNTERMINATED = [
     "CREATE TABLE \"open (x int);",
     "/* open /* nested */ CREATE TABLE t (x int);",
     "CREATE FUNCTION f() AS $fn$ body; CREATE TABLE t (x int);",
+    # a block comment ends a continuation (scan.l), so the escape is not one
+    "COMMENT ON TABLE a IS E'a' /* c */\n'\\''; CREATE TABLE t (x int);",
 ]
+
+
+def _timed(script, seconds=5):
+    """tables_without_heap within a time budget: a pathological regex fails
+    the self-test instead of stalling the CI job."""
+    import signal
+
+    def expired(signum, frame):
+        raise TimeoutError("over %d s" % seconds)
+
+    old = signal.signal(signal.SIGALRM, expired)
+    signal.alarm(seconds)
+    try:
+        return tables_without_heap(script)
+    finally:
+        signal.alarm(0)
+        signal.signal(signal.SIGALRM, old)
 
 
 def self_test():
     failures = []
     for script, total, missing in CASES:
         try:
-            got = tables_without_heap(script)
+            got = _timed(script)
+        except TimeoutError as e:
+            failures.append("%r: %s" % (script[:60], e))
+            continue
         except Unterminated as e:
             failures.append("%r: read as unterminated %s" % (script, e))
             continue
@@ -193,10 +269,27 @@ def self_test():
             failures.append("%r: an unterminated construct was accepted" % script)
         except Unterminated:
             pass
+    import contextlib
+    import io
+    import os
+    import tempfile
+    for script, want in [("CREATE TABLE t (x int) USING heap;", 0),
+                         ("CREATE TABLE t (x int);", 1),
+                         ("COMMENT ON TABLE a IS 'open;", 1)]:
+        fd, path = tempfile.mkstemp(suffix=".sql")
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                f.write(script)
+            with contextlib.redirect_stdout(io.StringIO()):
+                got = main([path])
+        finally:
+            os.unlink(path)
+        if got != want:
+            failures.append("main on %r: exit %r, want %r" % (script, got, want))
     for line in failures:
         print("self-test:", line)
     print("extension_script_tables self-test: %d cases, %d failures"
-          % (len(CASES) + len(UNTERMINATED), len(failures)))
+          % (len(CASES) + len(UNTERMINATED) + 3, len(failures)))
     return not failures
 
 
