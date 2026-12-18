@@ -9,15 +9,16 @@ whose digest of that segment the ledger's row reproduces (#412;
 After an archive restore, a promotion that lost the end of the WAL, or a
 crash under asynchronous commit, a reissued segment id's rows are sent in a
 new snapshot instead of being lost. After a logical restore under the
-carried identity, the loaded rows publish beside the source's rows, read
-twice rather than lost; rotating the identity after a restore stays the
-rule. Scenarios K and K4 of the
+carried identity, the load publishes beside the source's snapshots instead
+of being lost, so the rows the source had already published are read
+twice; rotating the identity after a restore stays the rule. Scenarios K and K4 of the
 [marker fixture](../../src/test/lakehouse/fixtures/legacy-publish-marker-check.py)
 pin the rewound ledger, and its scenario L pins that a segment committed
 during the publisher's lock wait is judged and sent with its rows. Steps
-5–7 and the hand-made lost flip of the
+5–7 of the
 [dump-restore fixture](../../src/test/lakehouse/fixtures/managed-dump-restore-check.py)
-pin the logical-restore outcome. Bounds: a segment kept beside a lost one
+pin the logical-restore outcome, and its hand-made lost flip pins that a
+carrier whose digests match still reconciles, with no snapshot added. Bounds: a segment kept beside a lost one
 of a carrier stamped before per-segment digests is sent again, so its rows
 are read twice; the bound transport (04b) is not covered.
 
