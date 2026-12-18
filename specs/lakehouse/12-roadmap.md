@@ -81,6 +81,9 @@ every item one of three states, as the records support it:
 - **Partial.** Part of the item has landed, and the table names what has not.
 - **Open.** No record was found that the item has landed. It stays planned.
 
+A state may be narrowed by the words after it, as in "Landed for reads": the
+item has landed to that extent and no further.
+
 The states rest on the [2026-11-27 audit](20-foundation-audit.md#milestones-and-specification-conformance),
 the pull requests merged into `lakehouse-dev` since it, and each work stream's
 own record in the [progress tracker](PROGRESS.md). A gate passes only on the
@@ -146,11 +149,11 @@ is a statement about those sources.
 
 | Item | State | Record |
 |---|---|---|
-| `lakehouse` TableAM: `CREATE`, `ALTER`, `DROP` | Landed | `lakehouse.lakehouse_tableam_handler` is defined by the extension script. Column DDL guards: #199, #214. |
-| Write path: batch accumulator, Parquet writer, commit protocol with retry, own-writes overlay | Landed for staged append | Staged reads as published base plus unpublished delta under one snapshot (#164); `lakehouse.commit_retries` bounds every append commit (#229); the writer's column-type check (#227); bounded staging for large appends (#239); the legacy publish's durable claim (#150, #196). |
+| `lakehouse` TableAM: `CREATE`, `ALTER`, `DROP` | Landed | `lakehouse.lakehouse_tableam_handler` is defined by the extension script. `DROP TABLE` takes its legacy ledger rows (#214). |
+| Write path: batch accumulator, Parquet writer, commit protocol with retry, own-writes overlay | Landed for staged append | Staged reads as published base plus unpublished delta under one snapshot (#164); `lakehouse.commit_retries` bounds every append commit (#229); the writer's column-type check (#227); bounded staging for large appends (#239); the legacy publish's durable claim (#196; #150 is the issue that recorded the gap). |
 | `INSERT`, `UPDATE` (COW), `DELETE` (COW), `TRUNCATE`, `MERGE` | Partial | `INSERT`: staged append, and opt-in direct append on foreign tables (#223). `TRUNCATE`: transactional (#167). `UPDATE` and `DELETE` by COW: a separately qualified direct-COW profile (audit). One local v3 `DELETE` is captured in WAL behind a superuser setting (#140); the audit recorded its publication as open, and no later record of it was found. `MERGE`: no record found. |
-| Managed type matrix, `NOT NULL`, defaults, schema evolution | Partial | A managed table's column layout is fixed once it has rows: #199, #214, #219. Reads handle a file-absent optional column (#226) and an initial default (#273). The type matrix with partition transforms at the release revision has no receipt; the audit keeps write-mode qualifications specific to each path. |
-| **Gate** | Partial | The audit found the core join qualified on the fixture: WAL-backed capture, exact send admission, one-shot dispatch and lookup-only recovery survive the reply-loss drill, and the fixture covers held RR and RC cases. Still open per the audit: portal retention, the production scheduler, the provider credential lifecycle, backlog and restart objectives, promoted-primary recovery and user-facing receipts. |
+| Managed type matrix, `NOT NULL`, defaults, schema evolution | Partial | A managed table's column layout is fixed once it has rows (#199). While a v3 tombstone is pending, the column changes that would change the capture source's schema are refused too (#219). Reads handle a file-absent optional column (#226) and an initial default (#273). The type matrix with partition transforms at the release revision has no receipt; the audit keeps write-mode qualifications specific to each path. |
+| **Gate** | Partial | The audit found the core join qualified on the fixture: WAL-backed capture, exact send admission, one-shot dispatch and lookup-only recovery survive the reply-loss drill, and the fixture covers held RR and RC cases. Of the evidence the gate names, no record was found of PyIceberg reading a managed table, of the write, read, update and read round trip, or of the [doc 10 §4](10-testing.md#4-property-based--adversarial) crash-point suite. Still open per the audit: portal retention, the production scheduler, the provider credential lifecycle, backlog and restart objectives, promoted-primary recovery and user-facing receipts. |
 
 ## M3 — Semantics & cloud parity
 - `lakehouse.mvcc` models, RR/SERIALIZABLE conflict semantics, journal two-phase
