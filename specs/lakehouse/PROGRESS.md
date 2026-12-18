@@ -797,8 +797,11 @@ Base `8ed4cbab0b0`. On upstream PG19.0 (`5c839a2a08b`), the original planner fai
 
 ## Milestone status
 
-The [current milestone matrix and Gantt/PERT schedule](20-foundation-audit.md#milestones-and-specification-conformance)
-track implementation, acceptance and ETA ranges from M0 through M5.
+The [milestone status tables](12-roadmap.md#milestone-status) give each
+roadmap item's state from M0 through M5, with the record behind it. The
+[2026-11-27 audit](20-foundation-audit.md#milestones-and-specification-conformance)
+is the review they were measured against. Each section above is the dated
+record of its work stream.
 
 ## Historical milestone evidence and work queue
 
