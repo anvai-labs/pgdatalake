@@ -26,7 +26,8 @@
  *
  * Cost and lifecycle: one statistics head per table per planning cycle,
  * copied into a memory context that dies when planning ends and released at
- * once. The head costs the catalog's configuration and load-table requests;
+ * once. The head costs a load-table request, and the catalog's configuration
+ * when neither this planning cycle nor the backend has it (spec 23 §4);
  * metadata and the manifests are read only when the backend has no
  * statistics for the pointer the catalog answers (module 06d: the core's
  * per-backend memo, `lakehouse.stats_memo_tables` tables, first in first
@@ -922,7 +923,7 @@ stats_form_tuple(Oid relid, AttrNumber attnum, Form_pg_attribute attr,
 
 /*
  * The table's planner statistics through the core's statistics head: the
- * two catalog requests, and the backend's memo when the catalog still
+ * catalog requests, and the backend's memo when the catalog still
  * answers the pointer the statistics were composed at. NULL, with a DEBUG1
  * line, when the statistics would need an unsupported codec (an unfiltered
  * estimate can need one the real scan prunes); an error otherwise, as a
@@ -1535,7 +1536,18 @@ lakehouse_stats_planner(Query *parse, const char *query_string,
 	bool		active = lakehouse_stats_source == LAKEHOUSE_STATS_DYNAMIC;
 
 	if (active)
+	{
 		lakehouse_stats_begin();
+
+		/*
+		 * One planning cycle, one scope for the walks its statistics heads
+		 * make (spec 23 §4): they share each catalog's configuration
+		 * response among themselves. The scope holds configurations only and
+		 * ends with the cycle, before any executor starts; it is left when
+		 * the planner threw too.
+		 */
+		pg_datalake_core_plan_scope_enter();
+	}
 
 	PG_TRY();
 	{
@@ -1549,7 +1561,10 @@ lakehouse_stats_planner(Query *parse, const char *query_string,
 	PG_FINALLY();
 	{
 		if (active)
+		{
+			pg_datalake_core_plan_scope_leave();
 			lakehouse_stats_end();
+		}
 	}
 	PG_END_TRY();
 
@@ -1891,7 +1906,7 @@ lakehouse_stats_provider_init(void)
 
 	DefineCustomEnumVariable("lakehouse.stats_source",
 							 "Planner statistics of lakehouse foreign and managed tables.",
-							 "\"dynamic\" reads the snapshot's manifest metrics while planning, at two catalog requests per table, and falls back to recorded statistics for what they cannot supply; \"recorded\" uses pg_statistic as ANALYZE wrote it and makes no request while planning.",
+							 "\"dynamic\" reads the snapshot's manifest metrics while planning, at one load-table request per table and the catalog's configuration once per plan or, kept by the backend, at most once per ten minutes, and falls back to recorded statistics for what they cannot supply; \"recorded\" uses pg_statistic as ANALYZE wrote it and makes no request while planning.",
 							 &lakehouse_stats_source,
 							 LAKEHOUSE_STATS_DYNAMIC,
 							 stats_source_options,
@@ -1900,7 +1915,7 @@ lakehouse_stats_provider_init(void)
 
 	DefineCustomIntVariable("lakehouse.stats_memo_tables",
 							"Tables whose planner statistics this backend keeps.",
-							"A \"dynamic\" plan costs two catalog requests per table while the catalog answers the pointer the statistics were composed at; a commit moves the pointer and they are read again. Zero keeps nothing.",
+							"A \"dynamic\" plan costs its catalog requests (one load-table request per table, and the configuration when neither the plan nor the backend has it), and no metadata read, while the catalog answers the pointer the statistics were composed at; a commit moves the pointer and they are read again. Zero keeps nothing.",
 							&lakehouse_stats_memo_tables,
 							STATS_MEMO_DEFAULT_TABLES, 0, 65536,
 							PGC_USERSET, 0,

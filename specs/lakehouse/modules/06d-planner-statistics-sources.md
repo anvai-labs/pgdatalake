@@ -4,12 +4,12 @@ Where the planner's statistics for a lakehouse foreign or managed table come fro
 
 | Source | Supplies | Plan-time cost | Drifts |
 |---|---|---|---|
-| `dynamic` (default) | the snapshot's manifest metrics: row count, null fraction, bounds, and the distinct count of a dense integer or date column; recorded statistics for everything else | two catalog requests per table per plan (configuration, load-table); metadata, the manifest list and the manifests once per catalog pointer per backend (`lakehouse.stats_memo_tables`, default 64 tables, first in first out) | not for what the metadata supplies: it is the metadata of the snapshot being planned |
+| `dynamic` (default) | the snapshot's manifest metrics: row count, null fraction, bounds, and the distinct count of a dense integer or date column; recorded statistics for everything else | one load-table request per table per plan and one configuration request per plan (the walks of a planning cycle share it; since 2026-12-17, with `lakehouse.cache_catalog_config` on by default, a backend asks a catalog for its configuration at most once per ten minutes, spec 23 §4); metadata, the manifest list and the manifests once per catalog pointer per backend (`lakehouse.stats_memo_tables`, default 64 tables, first in first out) | not for what the metadata supplies: it is the metadata of the snapshot being planned |
 | `recorded` | `pg_statistic` as `ANALYZE` wrote it (spec 19 §6.5) | no request to the table's origin | with the table, until the next `ANALYZE` |
 
 The statistics are a planning input only (spec 19 §6.1): they change estimates, never rows.
 
-Why two requests are the floor: a plan must learn which snapshot the catalog points at. Everything the statistics take beyond that — metadata, the manifest list, the manifests — depends only on the `metadata-location` the load-table answer names, so it is read once per pointer and kept. A commit moves the pointer, so every commit is a miss by construction and the statistics can never describe a snapshot the catalog no longer answers.
+Why a load-table request is the floor: a plan must learn which snapshot the catalog points at. The configuration is the warehouse's, not the table's: one planning cycle asks for it once (2026-12-17, spec 23 §4). Everything the statistics take beyond that — metadata, the manifest list, the manifests — depends only on the `metadata-location` the load-table answer names, so it is read once per pointer and kept. A commit moves the pointer, so every commit is a miss by construction and the statistics can never describe a snapshot the catalog no longer answers.
 
 The pointer's path is the one name a writer may use again (spec 23 §1): a table dropped and recreated where metadata names are reused answers it as another table. An entry is therefore served only to the table whose UUID the metadata at the pointer named, wherever the catalog's answer names the table (it carries the metadata; a catalog that does not leaves the pointer to decide).
 
@@ -88,9 +88,9 @@ A format layer that cannot supply column metrics reports no file with metrics, a
 
 With `dynamic` as the default, for a foreign table an unbound server serves:
 
-- every plan makes two catalog requests per table, and a backend's first look at a catalog pointer reads metadata and the manifests once;
+- every plan makes one load-table request per table; its walks share one configuration response, and a backend that keeps the catalog's configuration asks for none until the kept answer is ten minutes old (spec 23 §4, 2026-12-17), and a backend's first look at a catalog pointer reads metadata and the manifests once;
 - a table `ANALYZE` never touched is estimated from its metadata — row count, null fraction, bounds — and is sized for a parallel scan, so plans for such tables differ from what the 1,000-row default produced;
-- an origin that cannot be reached while planning costs the failed attempts and nothing more: the statement plans as `recorded` would plan it (Conduct, fail open);
+- an origin that cannot be reached while planning costs the failed attempts and nothing more (a table route the catalog no longer knows, under a kept or lent configuration, costs one more configuration and load-table request, spec 23 §4): the statement plans as `recorded` would plan it (Conduct, fail open);
 - a backend that has not loaded the library plans its first statement without the hooks, on `recorded` statistics (Limitation).
 
 `recorded` restores the earlier conduct wherever it is set: a session (`SET`), a role (`ALTER ROLE … SET`), a database (`ALTER DATABASE … SET`) or the cluster (`postgresql.conf`).
@@ -112,7 +112,7 @@ The correlated aggregate pullup (spec 19 entry 1) admits the extension's managed
 ## Conduct
 
 - **Fetch once per table per plan.** Statistics are held for one planning cycle in a memory context of their own, keyed by relation and snapshot selector, so a table referenced six times costs one fetch. The fetch goes through the core's statistics head and its answer is copied and released at once.
-- **Memoized per backend.** The core keeps a table's statistics under digests of the catalog endpoint, warehouse and token and the storage credentials (never the values), the namespace, the table and the snapshot selector, valid for exactly the `metadata-location` they were composed at and for the table whose UUID the metadata there named. While the catalog answers that pointer, a plan's fetch is the two catalog requests and nothing else; after a commit it reads again and keeps the new answer. Only a `dynamic` plan asks the memo. `lakehouse.stats_memo_tables` bounds it (`USERSET`, default 64, first in first out; 0 keeps nothing, so every plan reads).
+- **Memoized per backend.** The core keeps a table's statistics under digests of the catalog endpoint, warehouse and token and the storage credentials (never the values), the namespace, the table and the snapshot selector, valid for exactly the `metadata-location` they were composed at and for the table whose UUID the metadata there named. While the catalog answers that pointer, a plan's fetch is its catalog requests (the load-table, and the configuration when neither the planning cycle nor the backend has it, spec 23 §4) and nothing else; after a commit it reads again and keeps the new answer. Only a `dynamic` plan asks the memo. `lakehouse.stats_memo_tables` bounds it (`USERSET`, default 64, first in first out; 0 keeps nothing, so every plan reads).
 - **Fail open.** An unreachable origin, a missing object or a missing user mapping (SQLSTATE classes 08 and `42704`) leaves the table with the statistics `recorded` would give. An inventory the reader cannot admit — a file format the scan would refuse — leaves the estimate unavailable too: the head validates the unfiltered inventory as the scan open does, before any manifest count is consumed, and remembers nothing for that table. Required row scans, COUNT and explicit statistics inspection enforce their own admission checks. PostgreSQL privilege errors and pending cancellation propagate. Unscoped remote errors retain the legacy transport classification. A pending cancel during an unscoped origin call is checked when control returns to PostgreSQL.
 - **Decline** whole-row references, system columns, CTE and subquery outputs, sampled or security-barriered relations, inheritance parents, and bound or scoped attachments, which planning never contacts. *(Note: `cte_stats_hook` sits below this hook on `get_relation_stats_hook` and handles `RTE_CTE` discriminator literals and grouped/flattened `UNION ALL` CTE group keys, including un-analyzed `text` self-join keys under `dynamic` stats — see [spec 19 §6.5](../19-query-shape-taxonomy-and-cost-model.md#65-l1-seam--planner-visible-foreign-table-cardinality-landed-2026-11-26).)*
 - **Release under core's rule for `pg_statistic`.** A caller may read the values only if it may select every row of the column (`all_rows_selectable`); otherwise only leakproof operators see them. A column the caller may not reference is refused by the permission check itself, and behind a security-barrier view the base relation is checked as the view owner, as core checks it. The fetch itself runs with the calling user's server options and user mapping, as the scan will; a caller without a mapping plans on the recorded path.
@@ -145,20 +145,21 @@ The stock and fork FDWs exercise optional-estimate fallback on a pinned mixed-fo
 - a second table for `smallint`, `time`, `timestamptz` and a decimal running negative: bounds of 0…99, 00:00:01…00:16:40, a session-spelled timestamp range and −499.00…500.00, with equality and range estimates within tolerance;
 - a 4-byte bound written before its column was widened to `bigint`;
 - a file without finite bounds: the bounds decline and the default selectivity returns;
-- the request ledger, as exact tuples: no request while planning under `recorded`; under `dynamic` 2 catalog and 22 object requests for one table, the same for a table referenced twice, 4 and 25 for two;
+- the request ledger, as exact tuples: no request while planning under `recorded`; under `dynamic` 2 catalog and 22 object requests for one table, the same for a table referenced twice, 3 and 25 for two (one configuration per plan);
 - a dead origin planning as `recorded` does; a planning error leaving no context behind and the next statement served;
 - statistics only for what a role may read: a granted column is estimated from the metadata, an ungranted one is refused (`42501`);
 - recorded most common values standing in for the text column under `dynamic`; the exact null fraction with recorded statistics present;
 - beside recorded most common values, the recorded histogram: a range over the non-common values of a skewed column estimates 1,020 rows under `dynamic` for a truth of 1,020 (the recorded source gives 1,029; the synthesized full-range histogram beside the common values gave 524);
 - a file committed after `ANALYZE`: the metadata moves, the recording does not;
-- the memo, in one backend: a plan's first look at a table costs 2 catalog and 22 object requests and the next costs 2 and 0; two tables cost 4 and 3, then 4 and 0; a commit makes the next look 2 and 23, then 2 and 0 again; with `lakehouse.stats_memo_tables = 0` every look reads, 2 and 23 twice;
-- a pinned snapshot, through the table's `snapshot_id` option: its own entry in the memo, 2 and 22 then 2 and 0, and 100,000 rows estimated for the twenty files it has while the table is at 105,000.
+- the memo, in one backend: a plan's first look at a table costs 2 catalog and 22 object requests and the next costs 1 and 0 (the load-table; the configuration is the backend's, spec 23 §4); two tables cost 2 and 3, then 2 and 0; with `lakehouse.cache_catalog_config = off` the configuration is asked for again, 2 and 0 for one table and 3 and 0 for two, and with it on again the memory starts empty, 2 and 0 and then 1 and 0; a commit makes the next look 1 and 23, then 1 and 0 again; with `lakehouse.stats_memo_tables = 0` every look reads, 1 and 23 twice;
+- a pinned snapshot, through the table's `snapshot_id` option: its own entry in the memo, 1 and 22 then 1 and 0, and 100,000 rows estimated for the twenty files it has while the table is at 105,000.
 
 Two pins live in the fixtures that own those tables. `fdw-count-check.py`'s mixed-format inventory estimates the same rows under `recorded` and `dynamic` with either row-estimate mode: an inventory the reader cannot admit gives no dynamic estimate (module 02f). `scoped-read-check.py` plans a scoped attachment under `dynamic` with no catalog and no object request.
 
 The default itself is pinned beside the fixtures that noticed it change:
 
-- `gucs`: `SHOW lakehouse.stats_source` answers `dynamic`, `recorded` is accepted, and `RESET` returns to `dynamic`;
+- `gucs`: `SHOW lakehouse.stats_source` answers `dynamic`, `recorded` is accepted, and `RESET` returns to `dynamic`; `SHOW lakehouse.cache_catalog_config` answers `on`, `off` is accepted, and `RESET` returns to `on`;
+- `reader-reuse-smoke.py` (`probe_config_memory`), with the statement scope off and the configuration memory on: a backend's first statement costs 1 configuration and 1 load-table request, the statement after it 0 and 1, two tables of one warehouse in one statement 0 and 2, a table of another warehouse 1 and 1 and then 0 and 1; with the memory off 1 and 1, and 2 and 2;
 - `analyze-check.py`: before `ANALYZE`, an equality on a 5,000-row table estimates 25 rows under the default and 1,000 under `recorded`;
 - `relsize-check.py`: before `ANALYZE`, 5,000 rows under the default with the operator's mode at its default, and 1,000 under `recorded`; the operator's row clamp declines the default's rows as it declines the metadata mode's;
 - `fdw-parallel-check.py`: a table `ANALYZE` never touched plans a `Gather` under the default, and planning costs exactly the configuration and the load-table (the statement loads the library first: on the stock package a backend has not loaded it before its first statement, Limitation);
@@ -173,6 +174,11 @@ The qualification rig is re-baselined under the new default and against `recorde
 [Provider](../../../src/backend/access/lakehouse/fdw_stats.c) · [Core export](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/stat_bounds.rs) · [Fixture](../../../src/test/lakehouse/fixtures/fdw-dynamic-stats-check.py)
 
 ## Superseded
+
+2026-12-17 · A plan made two catalog requests per table (configuration,
+load-table). The walks of one planning cycle now share one configuration
+response, and a backend keeps a catalog's configuration across its
+statements unless `lakehouse.cache_catalog_config` is off (spec 23 §4).
 
 2026-12-15 · The early membership cost check previously declined on
 every missing dynamic head. A scoped UUID-bound pin deliberately lacks

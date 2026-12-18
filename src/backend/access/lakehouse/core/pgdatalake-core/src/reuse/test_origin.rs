@@ -1,7 +1,7 @@
 //! A loopback origin for reuse tests: the REST catalog and the object
 //! store in one server, recording every request it serves.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -105,10 +105,16 @@ pub(crate) struct Origin {
     /// What the catalog's loadTable answers, by table route.
     routes: Arc<Mutex<BTreeMap<String, String>>>,
     /// Each warehouse's table-route prefix.
-    prefixes: Arc<BTreeMap<String, String>>,
+    prefixes: Arc<Mutex<BTreeMap<String, String>>>,
     objects: Arc<Mutex<BTreeMap<String, Vec<u8>>>>,
     scripts: Arc<Mutex<BTreeMap<String, VecDeque<Answer>>>>,
     revoked: Arc<AtomicBool>,
+    /// Warehouses whose config response carries storage keys with the
+    /// prefix: a catalog that vends credentials.
+    vend: Arc<Mutex<BTreeSet<String>>>,
+    /// Table routes the catalog answers with an error status: 403 for a
+    /// refused grant, 5xx for a catalog in trouble.
+    refused: Arc<Mutex<BTreeMap<String, u16>>>,
     pub(crate) requests: Arc<Mutex<Vec<Served>>>,
 }
 
@@ -149,18 +155,22 @@ impl Origin {
         let origin = Self {
             endpoint,
             routes: Arc::new(Mutex::new(routes)),
-            prefixes: Arc::new(prefixes),
+            prefixes: Arc::new(Mutex::new(prefixes)),
             objects: Arc::new(Mutex::new(objects)),
             scripts: Arc::new(Mutex::new(BTreeMap::new())),
             revoked: Arc::new(AtomicBool::new(false)),
+            vend: Arc::new(Mutex::new(BTreeSet::new())),
+            refused: Arc::new(Mutex::new(BTreeMap::new())),
             requests: Arc::new(Mutex::new(Vec::new())),
         };
-        let (routes, prefixes, objects, scripts, revoked, requests) = (
+        let (routes, prefixes, objects, scripts, revoked, vend, refused, requests) = (
             Arc::clone(&origin.routes),
             Arc::clone(&origin.prefixes),
             Arc::clone(&origin.objects),
             Arc::clone(&origin.scripts),
             Arc::clone(&origin.revoked),
+            Arc::clone(&origin.vend),
+            Arc::clone(&origin.refused),
             Arc::clone(&origin.requests),
         );
         std::thread::spawn(move || {
@@ -201,20 +211,35 @@ impl Origin {
                     Vec<u8>,
                     Option<String>,
                     Option<String>,
-                ) = if path == "/v1/config" {
+                ) = if let (true, Some(Answer::Status(status))) =
+                    (path.starts_with("/v1/"), &answer)
+                {
+                    // a scripted catalog failure
+                    (*status, Vec::new(), None, None)
+                } else if path == "/v1/config" {
                     let warehouse = query
                         .split('&')
                         .find_map(|pair| pair.strip_prefix("warehouse="))
                         .unwrap_or_default();
-                    let body = match prefixes.get(warehouse) {
-                        Some(prefix) => {
+                    let prefix = prefixes.lock().unwrap().get(warehouse).cloned();
+                    let body = match (vend.lock().unwrap().contains(warehouse), prefix) {
+                        // storage keys travel with the config: their life is
+                        // the server's to end, and no client can tell when
+                        (true, Some(prefix)) => format!(
+                            r#"{{"defaults": {{}}, "overrides": {{ "prefix": "{prefix}", "s3.access-key-id": "vended", "s3.secret-access-key": "vended" }}}}"#
+                        ),
+                        (true, None) => r#"{"defaults": {}, "overrides": { "s3.access-key-id": "vended", "s3.secret-access-key": "vended" }}"#
+                            .to_string(),
+                        (false, Some(prefix)) => {
                             format!(
                                 r#"{{"defaults": {{}}, "overrides": {{"prefix": "{prefix}"}}}}"#
                             )
                         }
-                        None => r#"{"defaults": {}, "overrides": {}}"#.to_string(),
+                        (false, None) => r#"{"defaults": {}, "overrides": {}}"#.to_string(),
                     };
                     (200, body.into_bytes(), None, None)
+                } else if let Some(status) = refused.lock().unwrap().get(&path).copied() {
+                    (status, Vec::new(), None, None)
                 } else if let Some(pointer) = routes.lock().unwrap().get(&path).cloned() {
                     (
                         200,
@@ -278,6 +303,64 @@ impl Origin {
             .lock()
             .unwrap()
             .insert(route.to_string(), pointer.to_string());
+    }
+
+    /// The catalog answers `warehouse`'s config with storage keys: a
+    /// catalog that vends credentials.
+    pub(crate) fn vend(&self, warehouse: &str) {
+        self.vend.lock().unwrap().insert(warehouse.to_string());
+    }
+
+    /// The catalog refuses the table route with 403, as a revoked grant.
+    pub(crate) fn refuse(&self, route: &str) {
+        self.fail(route, 403);
+    }
+
+    /// The catalog answers the table route with `status`.
+    pub(crate) fn fail(&self, route: &str, status: u16) {
+        self.refused
+            .lock()
+            .unwrap()
+            .insert(route.to_string(), status);
+    }
+
+    /// The catalog answers the table route again.
+    pub(crate) fn admit(&self, route: &str) {
+        self.refused.lock().unwrap().remove(route);
+    }
+
+    /// Make the catalog name another table-route prefix for `warehouse`, or
+    /// none: a warehouse recreated or renamed behind one endpoint.
+    pub(crate) fn set_prefix(&self, warehouse: &str, prefix: Option<&str>) {
+        let mut prefixes = self.prefixes.lock().unwrap();
+        match prefix {
+            Some(prefix) => prefixes.insert(warehouse.to_string(), prefix.to_string()),
+            None => prefixes.remove(warehouse),
+        };
+    }
+
+    /// The catalog stops answering a table route: the table is gone (404).
+    pub(crate) fn drop_route(&self, route: &str) {
+        self.routes.lock().unwrap().remove(route);
+    }
+
+    /// One scan of `analytics.<table>`, through a client of its own, with
+    /// the catalog requests it issued; `None` when the walk fails.
+    pub(crate) fn scan_named(
+        &self,
+        token: &str,
+        secret: &str,
+        table: &str,
+    ) -> Option<(i64, usize, RequestCounters)> {
+        crate::reuse::meter::begin_capture();
+        let walked = self
+            .client_in(DEFAULT_WAREHOUSE, DEFAULT_KEY, token, secret)
+            .scan_table(&["analytics"], table, None, None)
+            .map(|(plan, _, _)| (plan.snapshot_id, plan.tasks.len()));
+        let counters = crate::reuse::meter::end_capture();
+        walked
+            .ok()
+            .map(|(snapshot, tasks)| (snapshot, tasks, counters))
     }
 
     /// Replace an object in place, under the name it had: what Iceberg

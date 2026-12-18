@@ -285,6 +285,195 @@ fn leaving_one_scope_leaves_exactly_that_scope() {
     scope::leave(4);
 }
 
+/// The route of a second table at the same single-warehouse origin.
+const OTHER_ROUTE: &str = "/v1/namespaces/analytics/tables/other";
+
+/// One planning cycle over two tables: the second walk takes the config the
+/// first one fetched, and loads its table itself.
+#[test]
+fn a_planning_scope_shares_the_catalog_config_across_its_table_walks() {
+    let routes = BTreeMap::from([
+        (DEFAULT_ROUTE.to_string(), METADATA.to_string()),
+        (OTHER_ROUTE.to_string(), METADATA.to_string()),
+    ]);
+    let origin = Origin::with_warehouses(table_objects(), routes, BTreeMap::new());
+    scope::set_mode(ReuseScope::Statement);
+
+    let mark = origin.mark();
+    scope::enter_plan();
+    let first = origin
+        .scan_named("", "secret-a", "events")
+        .expect("the first walk");
+    let second = origin
+        .scan_named("", "secret-a", "other")
+        .expect("the second walk");
+    scope::leave_plan();
+
+    assert_eq!((first.0, first.2), (42, catalog(1, 1)));
+    assert_eq!(
+        second.2,
+        catalog(0, 1),
+        "the second table is loaded under the config the first walk fetched"
+    );
+    assert_eq!(counted(&origin.since(mark), "/v1/config"), 1);
+}
+
+/// The planning scope ends with the cycle: the statement that follows
+/// learns the config itself, and no table observation crossed to it.
+#[test]
+fn a_planning_scope_leaves_nothing_to_the_statement_that_follows() {
+    let origin = Origin::start(table_objects(), METADATA);
+    scope::set_mode(ReuseScope::Statement);
+
+    scope::enter_plan();
+    assert_eq!(origin.scan("", "secret-a", None).2, catalog(1, 1));
+    scope::leave_plan();
+
+    scope::enter(1);
+    assert_eq!(
+        origin.scan("", "secret-a", None).2,
+        catalog(1, 1),
+        "the statement neither finds a config nor an observation from planning"
+    );
+    scope::leave(1);
+}
+
+/// With sharing off, a planning cycle shares nothing either.
+#[test]
+fn a_planning_scope_shares_nothing_when_the_setting_is_off() {
+    let routes = BTreeMap::from([
+        (DEFAULT_ROUTE.to_string(), METADATA.to_string()),
+        (OTHER_ROUTE.to_string(), METADATA.to_string()),
+    ]);
+    let origin = Origin::with_warehouses(table_objects(), routes, BTreeMap::new());
+    scope::set_mode(ReuseScope::Off);
+
+    scope::enter_plan();
+    assert_eq!(
+        origin.scan_named("", "secret-a", "events").unwrap().2,
+        catalog(1, 1)
+    );
+    assert_eq!(
+        origin.scan_named("", "secret-a", "other").unwrap().2,
+        catalog(1, 1)
+    );
+    scope::leave_plan();
+}
+
+/// Planning inside a running statement (a cursor's fetch that plans): the
+/// walks take the statement's config; the statement keeps its own afterwards.
+#[test]
+fn a_planning_scope_inside_a_running_statement_takes_the_statement_s_config() {
+    let routes = BTreeMap::from([
+        (DEFAULT_ROUTE.to_string(), METADATA.to_string()),
+        (OTHER_ROUTE.to_string(), METADATA.to_string()),
+    ]);
+    let origin = Origin::with_warehouses(table_objects(), routes, BTreeMap::new());
+    scope::set_mode(ReuseScope::Statement);
+
+    scope::enter(1);
+    assert_eq!(origin.scan("", "secret-a", None).2, catalog(1, 1));
+    scope::enter_plan();
+    assert_eq!(
+        origin.scan_named("", "secret-a", "other").unwrap().2,
+        catalog(0, 1)
+    );
+    scope::leave_plan();
+    assert_eq!(origin.scan("", "secret-a", None).2, catalog(0, 0));
+    scope::leave(1);
+}
+
+/// Planning cycles nest as the host counts them: an inner cycle shares the
+/// outer one's scope, takes what the outer cycle learned and leaves what it
+/// learns for the outer cycle's later walks. Nothing survives the outermost.
+#[test]
+fn nested_planning_cycles_share_the_outer_scope() {
+    let routes = BTreeMap::from([
+        (DEFAULT_ROUTE.to_string(), METADATA.to_string()),
+        (OTHER_ROUTE.to_string(), METADATA.to_string()),
+    ]);
+    let origin = Origin::with_warehouses(table_objects(), routes, BTreeMap::new());
+
+    let mark = origin.mark();
+    scope::enter_plan();
+    let outer_first = origin
+        .scan_named("", "secret-a", "events")
+        .expect("the outer cycle's first walk");
+    scope::enter_plan();
+    let inner = origin
+        .scan_named("", "secret-a", "other")
+        .expect("the inner cycle's walk");
+    scope::leave_plan();
+    scope::leave_plan();
+    scope::enter_plan();
+    scope::enter_plan();
+    let inner_first = origin
+        .scan_named("", "secret-a", "events")
+        .expect("a walk of a cycle nested before any other");
+    scope::leave_plan();
+    let outer_after = origin
+        .scan_named("", "secret-a", "other")
+        .expect("the outer cycle's walk after the inner cycle ended");
+    scope::leave_plan();
+    let later = origin.scan("", "secret-a", None);
+
+    assert_eq!(
+        (outer_first.0, outer_first.2),
+        (42, catalog(1, 1)),
+        "the outer cycle's first walk fetches the configuration"
+    );
+    assert_eq!(
+        inner.2,
+        catalog(0, 1),
+        "an inner cycle takes the configuration the outer cycle fetched"
+    );
+    assert_eq!(
+        inner_first.2,
+        catalog(1, 1),
+        "the next outermost cycle fetches for itself"
+    );
+    assert_eq!(
+        outer_after.2,
+        catalog(0, 1),
+        "the outer cycle's walks take what its inner cycle fetched"
+    );
+    assert_eq!(
+        later.2,
+        catalog(1, 1),
+        "nothing of a cycle reaches the walk after the outermost ended"
+    );
+    assert_eq!(counted(&origin.since(mark), "/v1/config"), 3);
+}
+
+/// A statement executed while a planner evaluates a function: its executor
+/// never takes the planning scope's config, and neither does one that
+/// started with sharing off.
+#[test]
+fn an_executor_inside_a_planning_cycle_does_not_find_its_scope() {
+    let origin = Origin::start(table_objects(), METADATA);
+    scope::set_mode(ReuseScope::Statement);
+
+    scope::enter_plan();
+    let planned = origin.scan("", "secret-a", None).2;
+    scope::enter(7);
+    let executed = origin.scan("", "secret-a", None).2;
+    scope::leave(7);
+    scope::set_mode(ReuseScope::Off);
+    scope::enter(8);
+    let unshared = origin.scan("", "secret-a", None).2;
+    scope::leave(8);
+    scope::set_mode(ReuseScope::Statement);
+    scope::leave_plan();
+
+    assert_eq!(planned, catalog(1, 1));
+    assert_eq!(executed, catalog(1, 1), "the executor asks for itself");
+    assert_eq!(
+        unshared,
+        catalog(1, 1),
+        "a statement that shares nothing asks too"
+    );
+}
+
 /// A scope ends with its statement: a commit by another engine between two
 /// statements is visible to the second one.
 #[test]

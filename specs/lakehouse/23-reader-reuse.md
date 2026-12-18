@@ -274,8 +274,9 @@ alters plans, rows or results; digests are identical across settings), I3
 (every performance claim carries the counters and the paired protocol) and
 I4 (every reuse behavior is behind a GUC that defaults to today's behavior).
 The two settings of slices 1 and 2 left that default by the owner's decision
-(§9; spec 21's Superseded section has the entry); I4 binds every later
-setting.
+(§9; spec 21's Superseded section has the entry), and so did
+`lakehouse.cache_catalog_config` on 2026-12-17 (§4, §9; a second entry
+there); I4 binds every later setting.
 
 Three rules make the reuse tiers satisfy them:
 
@@ -305,7 +306,9 @@ manifest fetch, and one storage handle. The handle is one object-store client
 and one `scope_id`, so the existing `BlockCache` serves what the statement
 already read whenever a later scan reads it again; there is no new cache.
 Scans through one catalog endpoint, warehouse and token share its config
-response and its HTTP client. A write session takes that client too and
+response and its HTTP client. (Since 2026-12-17 the walks of one planning
+cycle share it too, and with `lakehouse.cache_catalog_config` the statements
+of one backend: [below](#the-catalogs-configuration-across-planning-and-statements--2026-12-17).) A write session takes that client too and
 always asks the catalog afresh. A selector (`FOR … AS OF`) resolves inside
 the observation.
 
@@ -386,8 +389,10 @@ defines the per-open checks and the limits on request savings.
 observes one snapshot. Before, a commit by another engine between two scans
 of one statement could be seen by the later scan and not by the earlier one.
 Across statements nothing changes: the first scan of each statement observes
-the catalog afresh, and nothing that runs between a cursor's fetches changes
-what the cursor reads.
+the catalog afresh (its table, metadata and manifests; the catalog's
+configuration response may be the backend's since 2026-12-17, see below),
+and nothing that runs between a cursor's fetches changes what the cursor
+reads.
 
 **Measured.** Same drill, same origin, the reuse setting the only
 difference. The two settings were measured in pairs in one backend, which
@@ -435,6 +440,73 @@ What this establishes:
    statement makes its own walk as well: two scans of one table, two walks.
 6. **A single-scan statement is unchanged.** There is nothing for it to
    share, and every HEAD remains: that is slice 2.
+
+### The catalog's configuration across planning and statements · 2026-12-17
+
+Two things above are widened, and nothing else is.
+
+**Inside one planning cycle.** The host opens a planning scope when a
+planning cycle of the default statistics source begins and closes it when
+the cycle ends, on error too (`fdw_stats.c`, `lakehouse_stats_planner`). The
+table walks the planner makes with no statement running — the statistics
+heads of `dynamic` — take from it the configuration response the first of
+them fetched. A cycle nested in another (the planning of a query inside
+a function the planner evaluates) shares the outer cycle's scope, as it
+shares its statistics memo. A plan over T tables costs one configuration
+request and T load-table requests; before it cost T of each. The scope
+holds configurations only: no table observation and no storage handle
+enters it, and nothing of it survives the cycle. No executor finds it,
+including one a planner runs while it evaluates a function: a running
+statement takes only its own scope's configuration. With
+`lakehouse.reuse_scope = off` it shares nothing, as a scan outside the
+executor shares nothing.
+
+**Across the statements of one backend.** `lakehouse.cache_catalog_config`
+(`USERSET`, default `on`) lets a backend keep each catalog's configuration
+response — for one catalog endpoint, warehouse and bearer token — from one
+statement to the next. A walk that finds no configuration in its
+statement's scope or its planning cycle's takes what the backend learned
+instead of asking: the first statement of a backend asks once, later
+statements of that backend do not. The memory is the backend's own: no
+other backend, and no parallel worker, reads it. Changing the setting, off
+or on, empties it: off, no walk routes by an older answer; on again, what
+it held may be old. What a statement does for itself is unchanged: its
+first scan of a table loads the table and reads the metadata and the
+manifests afresh ("What changes for rows" above).
+
+A kept answer can go stale, and two rules bound that. A load-table request
+that fails drops what the backend kept. When it failed under a
+configuration the walk did not ask for itself — kept by the backend or lent
+by the statement or the planning cycle — and the catalog answered that it
+does not know the route (404), the walk asks for the configuration again
+and loads once more: a catalog that moved its route (a warehouse recreated
+under a new prefix, or no prefix) is followed at once when the catalog
+answers the old route with 404, and a table the
+catalog no longer knows costs that walk one configuration and one more
+load-table request before it fails as before, with the catalog's first
+answer if the second configuration request fails. A refusal, a timeout and
+a failing catalog are not retried: asking again would double the wait the
+statement cannot cancel (module 06d), and they cost what they cost before.
+A catalog that answers an unknown route prefix with another status (400,
+403) is not followed: the walk fails, the backend's copy is dropped, and
+the next statement asks afresh; under `dynamic` the planning walk fails
+open (module 06d) and the executor's walk then asks for itself. A fresh answer
+sets the client's route prefix, also to none. A change of the catalog's
+storage settings (`s3.endpoint`, `s3.region`, path style) shows in no
+load-table answer, so a kept configuration is used for ten minutes at
+most (`config_cache.rs`, `MAX_AGE`); until it expires, reads under the old
+settings fail and reconnecting or changing the setting picks up the new
+ones. A configuration that carries storage keys (`s3.access-key-id`,
+`s3.secret-access-key`, `s3.session-token`) is never kept: a catalog that
+vends credentials ends their life on its own schedule, and the client does
+not read `s3.expiration`. The key is the client's statement key, so another
+token, warehouse or endpoint never finds an entry. A client made with a
+token provider shares nothing, here as everywhere. With the setting off
+every walk that finds no configuration in a scope asks, as before; the baseline
+formula of §2 (S configuration and S load-table requests per statement) is
+that shape, and the smoke pins it (`SETTINGS`).
+
+**Measured** (2026-12-17, [receipt](modules/fixtures/catalog-request-budget-2026-12-17.json), `scripts/perf/catalog_request_budget.py`). 7 TPC-DS queries (q4, q14, q72 and q96 at SF10; q4, q68 and q73 at SF1, every one returning rows), one backend per scale, default settings, EXPLAIN and then three executions each, tip `19aab52b86e` against this change, the change's arm first. Planning alone: 44 configuration and 44 load-table requests before, 2 and 44 after (the first plan of each backend asks once). The 21 executions, their own planning included: 153 configuration and 264 load-table requests before, 0 and 264 after. A statement over T tables went from T + 1 configuration and 2T load-table requests to none and 2T. The times, three samples per arm, were not tested for a change; the medians lie within or next to the other arm's range: this catalog answers in milliseconds, so the change is in requests, which a remote or metered catalog charges for. No cost is claimed (RULES §10.1): the run was local, with no billed or modeled launch, so the launch shape, rates and running interval are missing inputs.
 
 ### Scoped PostgreSQL reads · proposed 2026-12-13
 
@@ -1158,7 +1230,9 @@ observation under REPEATABLE READ.
   the off arm set explicitly against the defaults, measured on the commit of
   an identical patch before the branch's later rebases
 - The way back to the defaults and the `default` arm's premise (§9): the
-  smoke's w13 and its `default` arm, both in CI
+  smoke's w13 and its `default` arm, both in CI;
+  for `lakehouse.cache_catalog_config`, `fdw-dynamic-stats-check.py`'s four
+  ways back, in CI
 - A table of 56 small files, scanned once and twice (§9):
   [paired receipt](modules/fixtures/reader-reuse-many-files-paired.json);
   the drill's own premise check and its no-probe assertion, in CI
@@ -1168,6 +1242,20 @@ observation under REPEATABLE READ.
 `lakehouse.reuse_scope` is `statement` and `lakehouse.skip_file_head` is `on`
 in a session that sets neither. The owner decided this on the evidence
 below. A session that wants the earlier behavior sets one or both off.
+
+`lakehouse.cache_catalog_config` is `on` in a session that does not set it,
+by the owner's decision of 2026-12-17 on its own evidence: the
+[receipt](modules/fixtures/catalog-request-budget-2026-12-17.json) of §4,
+where 21 statements made 153 configuration requests before and none after,
+the same load-table requests and the same rows. It adds no request while a
+table's route is unchanged; a 404 under a kept configuration costs one more
+load-table request (§4). A
+session sets it off. Its ways back to the default — `RESET`,
+`SET ... = DEFAULT`, and the end of a transaction that set it off locally,
+by a rollback or by a commit — are each held to an empty memory that is in
+use again on the next plan (`fdw-dynamic-stats-check.py`, in CI); the
+smoke pins it off in every arm through `SETTINGS`, so the paragraphs below
+cover the two older settings only.
 
 Three ways back need no restart, and each must return to the defaults in the
 core as well as in the setting: `RESET`, `SET ... = DEFAULT` (one path in
@@ -1559,6 +1647,17 @@ handle from its checked mapping and validates the retained candidate
 under that handle. Recorded direct S3 uses a separate opted-in host
 budget and an independent lease on each open. Preserve §4 statement
 scope and the per-handle block cache lifetime.
+
+## Superseded · 2026-12-17
+
+§2's per-statement formula, “S config GETs, S loadTable GETs”, and, in
+module 06d, “two catalog requests per table per plan (configuration,
+load-table)”: a walk that found no configuration in its statement's scope
+asked the catalog for it. Since 2026-12-17 the walks of one planning cycle share one configuration
+response, and a backend keeps a catalog's configuration across its
+statements unless `lakehouse.cache_catalog_config` is off (§4, "The catalog's
+configuration across planning and statements"). The load-table request of
+every walk is unchanged.
 
 ## Superseded · 2026-12-15
 

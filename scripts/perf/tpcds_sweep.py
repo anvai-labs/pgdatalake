@@ -10,10 +10,13 @@ records:
   window.
 - the arm's proof that it is in effect: the session's
   ``lakehouse.stats_source``, and that planning made at least one
-  configuration and one load-table request under ``dynamic`` (tables whose
-  columns enter no restriction or join, such as unrestricted UNION ALL legs,
-  do not invoke ``get_relation_stats_hook``) and no catalog request under
-  ``recorded``. A backend that has not loaded the library plans on ``recorded``
+  load-table request and no second configuration request under ``dynamic``
+  (tables whose columns enter no restriction or join, such as unrestricted
+  UNION ALL legs, do not invoke ``get_relation_stats_hook``; a planning
+  cycle shares one configuration response and a backend that keeps the
+  catalog's configuration asks for none, spec 23 §4; an arm whose session
+  has ``lakehouse.reuse_scope = off`` may ask once per load) and no catalog
+  request under ``recorded``. A backend that has not loaded the library plans on ``recorded``
   under either setting (module 06d, Limitation); a query that disproves its
   arm is recorded ``ARM_INVALID``.
 - ``samples``: one timed execution, then, when that finished under
@@ -77,7 +80,7 @@ SETTINGS = ("work_mem", "hash_mem_multiplier", "max_parallel_workers_per_gather"
             "lakehouse.disk_cache_max_bytes", "lakehouse.cross_execution_cache", "lakehouse.reuse_metadata",
             "lakehouse.manifest_validation_concurrency", "lakehouse.range_validation_prefix",
             "lakehouse.cache_enabled", "lakehouse.read_window_growth",
-            "lakehouse.reuse_scope", "lakehouse.skip_file_head",
+            "lakehouse.reuse_scope", "lakehouse.cache_catalog_config", "lakehouse.skip_file_head",
             "lakehouse.stats_source", "lakehouse.stats_memo_tables",
             "lakehouse.telemetry", "lakehouse.telemetry_storage_attempts",
             "lakehouse.telemetry_plan_rows", "lakehouse.scan_stats_sample_rate")
@@ -149,18 +152,23 @@ def plan_shape(plan_lines):
     return "\n".join(shape)
 
 
-def arm_defect(source, plan_catalog, relations):
+def arm_defect(source, plan_catalog, relations, scope_off=False):
     """Why the arm is not in effect for this query, or None. Under ``dynamic``
-    planning makes at least one configuration and one load-table request
-    (tables whose columns enter no restriction, join or group-by — such as
-    unrestricted UNION ALL legs — do not call ``get_relation_stats_hook``);
-    under ``recorded`` it makes no catalog request of any kind."""
+    planning makes at least one load-table request (tables whose columns
+    enter no restriction, join or group-by — such as unrestricted UNION ALL
+    legs — do not call ``get_relation_stats_hook``) and one configuration
+    request at most: a planning cycle shares one configuration response, and
+    a backend that keeps the catalog's configuration asks for none (spec 23
+    §4). Only when the session's ``lakehouse.reuse_scope`` is off
+    (``scope_off``) may planning ask once per load: nothing is shared then,
+    and a walk asks unless the backend kept the configuration. Under
+    ``recorded`` planning makes no catalog request of any kind."""
     if source is None or not relations:
         return None
     loads = plan_catalog["catalog_load_table_gets"]
     configs = plan_catalog["catalog_config_gets"]
     if source == "dynamic":
-        if loads < 1 or configs < 1:
+        if loads < 1 or configs > (loads if scope_off else 1):
             return (f"{source}: planning made {configs} configuration and {loads} "
                     f"load-table requests for {len(relations)} planned table(s)")
     else:
@@ -291,6 +299,10 @@ class Arm:
                          "to_regprocedure('lakehouse.cache_delivery_stats(boolean)'), 'EXECUTE')")
         self.has_delivery = self.cur.fetchone()[0]
 
+    def scope_off(self):
+        """Whether the session plans with ``lakehouse.reuse_scope = off``."""
+        return (self.settings.get("lakehouse.reuse_scope") or [None])[0] == "off"
+
     def identity(self):
         statements = [s if not s.lower().startswith("set lakehouse.instance_cache_dirs ")
                       else "SET lakehouse.instance_cache_dirs (see settings)" for s in self.set_statements]
@@ -413,7 +425,7 @@ def measure(arm, sql, opts, samples_for=None):
     rec["plan_shape"] = plan_shape(plan)
     rec["relations"] = foreign_scan_relations(plan)
     rec["workers"] = sorted(int(x) for x in re.findall(r"Workers Planned: (\d+)", "\n".join(plan)))
-    defect = arm_defect(arm.source, c1, rec["relations"])
+    defect = arm_defect(arm.source, c1, rec["relations"], arm.scope_off())
     if defect:
         rec["status"] = f"ARM_INVALID: {defect}"
         return rec
@@ -521,7 +533,7 @@ def explain_plan_arm(arm, sql, retry_cap):
         arm.cur.execute("EXPLAIN (COSTS ON, SETTINGS ON) " + sql)
         plan = [line for (line,) in arm.cur.fetchall()]
         origin, server, catalog, delivery = arm.ledgers()
-        defect = arm_defect(arm.source, catalog, foreign_scan_relations(plan))
+        defect = arm_defect(arm.source, catalog, foreign_scan_relations(plan), arm.scope_off())
         source = None
         if arm.source is not None:
             arm.cur.execute("SELECT current_setting('lakehouse.stats_source')")

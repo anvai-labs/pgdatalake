@@ -283,6 +283,9 @@ bool		lakehouse_read_coalescing = true;
 bool		lakehouse_skip_file_head = true;
 static int	manifest_validation_concurrency = 1;
 static int	lakehouse_reuse_metadata = PG_DATALAKE_REUSE_METADATA_AUTO;
+
+/* Whether a backend keeps each catalog's configuration response (spec 23 §4). */
+static bool lakehouse_cache_catalog_config = true;
 static int	lakehouse_reuse_max_bytes = PG_DATALAKE_REUSE_MAX_BYTES_DEFAULT;
 bool		lakehouse_parallel_small_ranges = false;
 static int	scan_parallelism = 4;
@@ -369,6 +372,12 @@ static void
 assign_reuse_max_bytes(int bytes, void *extra)
 {
 	pg_datalake_core_reuse_max_bytes_set(bytes);
+}
+
+static void
+assign_catalog_config_cache(bool enabled, void *extra)
+{
+	pg_datalake_core_catalog_config_cache_set(enabled);
 }
 
 static void
@@ -552,6 +561,18 @@ lakehouse_fdw_plan_guc_init(void)
 	 * is applied by the hook. Either way the cap is the setting's now.
 	 */
 	pg_datalake_core_reuse_max_bytes_set(lakehouse_reuse_max_bytes);
+	DefineCustomBoolVariable("lakehouse.cache_catalog_config",
+							 "Whether a backend keeps each catalog's configuration response from one statement to the next.",
+							 "Off, every scan that finds no configuration in its statement's or planning cycle's scope asks the catalog for it. On, a backend asks "
+							 "once per catalog, endpoint, warehouse and bearer token and uses the answer for ten minutes at most: the first scan of a "
+							 "statement still loads its table afresh. A configuration that carries storage keys is never kept; a load-table request "
+							 "that fails drops what was kept; when it failed under a kept or lent configuration with 404, the walk asks again at once "
+							 "and loads once more. A change of the catalog's storage settings "
+							 "is seen when the kept answer expires. Changing the setting drops everything kept.",
+							 &lakehouse_cache_catalog_config,
+							 true,
+							 PGC_USERSET, 0,
+							 NULL, assign_catalog_config_cache, NULL);
 	lakehouse_file_open_guc_init();
 	DefineCustomIntVariable("lakehouse.decode_batch_rows",
 							"Target rows in a Parquet decode batch for new scans.",

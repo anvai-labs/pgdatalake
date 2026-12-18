@@ -258,8 +258,10 @@ timeline
   *(2026-12-06)* Two gates left that default by the owner's decision on
   measured evidence: `lakehouse.reuse_scope` and `lakehouse.skip_file_head`
   are on by default ([spec 23](23-reader-reuse.md) §9). A/B stays
-  restart-free, since a session sets either off. The invariant binds every
-  later setting.
+  restart-free, since a session sets either off.
+  *(2026-12-17)* A third, by the owner's decision on this date:
+  `lakehouse.cache_catalog_config` is on by default ([spec 23](23-reader-reuse.md)
+  §4 and §9). The invariant binds every later setting.
 
 ## 3. Slice A (LANDED): provider-origin attribution
 
@@ -1721,6 +1723,15 @@ owner's decision on measured evidence ([spec 23](23-reader-reuse.md) §9).
 Neither adds a request, and against both off the defaults issued 31% fewer
 requests on average over five workloads. The decision covers those two
 gates only: I4 binds every later setting, and a session sets either off.
+
+**I4's default, for a third gate (2026-12-17).** “The decision covers
+those two gates only: I4 binds every later setting” is superseded for one
+setting. `lakehouse.cache_catalog_config` ([spec 23](23-reader-reuse.md)
+§4) is on by default since 2026-12-17, by the owner's decision on measured
+evidence ([spec 23](23-reader-reuse.md) §9): a statement under the default
+statistics source asked the catalog for its configuration T + 1 times over
+T tables, and asks none once its backend keeps it; it adds no request while a table's route is unchanged; a 404 under a kept configuration costs one more load-table request ([spec 23](23-reader-reuse.md) §4). A
+session sets it off. I4 binds every setting after it.
 
 
 ## 16. Growth-mode paired suite receipts (read_window_growth=auto vs off, 2026-12-03)

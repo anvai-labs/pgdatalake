@@ -13,6 +13,12 @@ SHOW lakehouse.write_mode;
 SHOW lakehouse.target_file_size;
 SHOW lakehouse.publish_max_lag;
 SHOW lakehouse.cache_max_bytes;
+-- a backend's memory of each catalog's configuration (spec 23 §4)
+SHOW lakehouse.cache_catalog_config;
+SET lakehouse.cache_catalog_config = off;
+SHOW lakehouse.cache_catalog_config;
+RESET lakehouse.cache_catalog_config;
+SHOW lakehouse.cache_catalog_config;
 -- the append commit's retry bound (module 05b §8): attempts after the first
 SHOW lakehouse.commit_retries;
 SET lakehouse.commit_retries = 0;

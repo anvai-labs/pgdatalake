@@ -8,6 +8,14 @@
 //! time, in ANALYZE or planning or between the fetches of a cursor, joins
 //! nothing: it gets a scope that ends with the call that opened it. So
 //! nothing is shared beyond one statement's own run.
+//!
+//! One thing is shared wider than a call and narrower than a statement: the
+//! catalog's configuration response inside one planning cycle. The host
+//! enters a planning scope around a cycle; the table walks the planner
+//! makes for its statistics then take the config the first of them fetched,
+//! and a cycle nested in another shares the outer one's scope. The scope
+//! holds configurations only: no table observation and no storage handle
+//! ever enters it, and it ends with the cycle, before any executor starts.
 
 pub(crate) use super::identity::{bound_handle_key, fingerprint, handle_key};
 use std::cell::{Cell, RefCell};
@@ -43,6 +51,13 @@ thread_local! {
     /// The scopes whose statements the host is running, the one it took up
     /// last on top: that is the statement executing now.
     static RUNNING: RefCell<Vec<u64>> = const { RefCell::new(Vec::new()) };
+    /// The planning cycles the host is in: how many nest, and the scope of
+    /// the outermost. A nested cycle shares that scope, as it shares the
+    /// outer cycle's statistics. It is not a statement and never runs:
+    /// configurations, and nothing else, are kept in it for the table walks
+    /// the planner makes with no statement running.
+    static PLAN: RefCell<Option<Scope>> = const { RefCell::new(None) };
+    static PLAN_DEPTH: Cell<u32> = const { Cell::new(0) };
 }
 
 /// The most a statement keeps of each kind. Past it a scan still runs; it
@@ -148,6 +163,21 @@ impl TableObservation {
     }
 }
 
+impl Scope {
+    /// A scope that shares if the setting is on now. Whether it does was
+    /// decided when it started: a statement that started with it off never
+    /// shares, whatever a function does to the setting meanwhile.
+    fn start(id: u64) -> Self {
+        Self {
+            id,
+            enabled: MODE.with(Cell::get) == ReuseScope::Statement,
+            configs: BTreeMap::new(),
+            observations: BTreeMap::new(),
+            handles: BTreeMap::new(),
+        }
+    }
+}
+
 /// Set what a statement may share. Read when a statement starts.
 pub(crate) fn set_mode(mode: ReuseScope) {
     MODE.with(|cell| cell.set(mode));
@@ -159,16 +189,7 @@ pub(crate) fn set_mode(mode: ReuseScope) {
 /// has a scope of its own and never joins a paused cursor's or a dead
 /// statement's; whether it shares was decided by the setting at start.
 pub(crate) fn enter(id: u64) {
-    let enabled = MODE.with(Cell::get) == ReuseScope::Statement;
-    STACK.with(|stack| {
-        stack.borrow_mut().push(Scope {
-            id,
-            enabled,
-            configs: BTreeMap::new(),
-            observations: BTreeMap::new(),
-            handles: BTreeMap::new(),
-        });
-    });
+    STACK.with(|stack| stack.borrow_mut().push(Scope::start(id)));
     set_running(id, true);
 }
 
@@ -254,6 +275,8 @@ pub(crate) fn paused() -> usize {
 pub(crate) fn clear() {
     RUNNING.with(|stack| stack.borrow_mut().clear());
     STACK.with(|stack| stack.borrow_mut().clear());
+    PLAN.with(|slot| *slot.borrow_mut() = None);
+    PLAN_DEPTH.with(|depth| depth.set(0));
 }
 
 /// Join the scope of the statement being run. A scan opened with no
@@ -277,6 +300,45 @@ pub(crate) fn implicit() -> ImplicitScope {
     ImplicitScope(Some(IMPLICIT))
 }
 
+/// Enter the planning cycle the host begins: until
+/// [`leave_plan`] the table walks made with no statement running share the
+/// configuration response of each catalog among themselves. Cycles nest as
+/// the host counts them (`lakehouse_stats_depth`): a nested cycle shares
+/// the scope of the outermost one, so what any of them learned is there for
+/// the walks of all the others until the outermost ends.
+/// Whether the scope shares was decided by the setting as the outermost
+/// cycle began, as it is for a scan opened outside the executor.
+pub(crate) fn enter_plan() {
+    if PLAN_DEPTH.with(|depth| depth.replace(depth.get() + 1)) > 0 {
+        return;
+    }
+    PLAN.with(|slot| *slot.borrow_mut() = Some(Scope::start(0)));
+}
+
+/// Leave the innermost planning cycle. The outermost ends with its scope,
+/// before any executor starts, so nothing of it reaches a statement.
+pub(crate) fn leave_plan() {
+    let outermost = PLAN_DEPTH.with(|depth| {
+        let open = depth.get();
+        depth.set(open.saturating_sub(1));
+        open == 1
+    });
+    if outermost {
+        PLAN.with(|slot| {
+            slot.borrow_mut().take();
+        });
+    }
+}
+
+/// The sharing scope of the planning cycles the host is in, if it shares.
+fn with_plan<R>(f: impl FnOnce(&mut Scope) -> R) -> Option<R> {
+    PLAN.with(|slot| {
+        let mut slot = slot.borrow_mut();
+        let scope = slot.as_mut()?;
+        scope.enabled.then(|| f(scope))
+    })
+}
+
 /// The scope of the statement being run, when it shares: the one taken up
 /// last. A statement that does not share is still the statement being run,
 /// so nothing reaches a sharing statement below it.
@@ -289,36 +351,57 @@ fn with_scope<R>(f: impl FnOnce(&mut Scope) -> R) -> Option<R> {
     })
 }
 
-/// The catalog config the statement already learned under `key`.
+/// The catalog config the statement already learned under `key`; outside a
+/// statement, the one the planning cycle learned.
 pub(crate) fn config(key: &[u8; 32]) -> Option<CatalogConfig> {
-    let mut config = None;
-    with_scope(|scope| {
-        if let Some(known) = scope.configs.get(key) {
-            config = Some(known.config.clone());
-        }
-    });
-    config
+    bootstrap(key).map(|known| known.config.clone())
 }
 
-/// The catalog client the statement already uses under `key`.
+/// The catalog client the statement already uses under `key`; outside a
+/// statement, the one the planning cycle uses.
 pub(crate) fn catalog(key: &[u8; 32]) -> Option<RestCatalog> {
-    let mut rest = None;
-    with_scope(|scope| {
-        if let Some(known) = scope.configs.get(key) {
-            rest = Some(known.rest.clone());
-        }
-    });
-    rest
+    bootstrap(key).map(|known| known.rest.clone())
 }
 
+fn bootstrap(key: &[u8; 32]) -> Option<Arc<CatalogBootstrap>> {
+    let in_scope = |scope: &mut Scope| scope.configs.get(key).cloned();
+    if in_a_statement() {
+        // an executor never finds the planning scope, even one that runs
+        // while a planner evaluates a function
+        return with_scope(in_scope).flatten();
+    }
+    with_scope(in_scope)
+        .flatten()
+        .or_else(|| with_plan(in_scope).flatten())
+}
+
+/// Whether the host is running a statement's executor now: a scope other
+/// than the one of a scan opened outside the executor is on top.
+fn in_a_statement() -> bool {
+    RUNNING.with(|stack| stack.borrow().last().is_some_and(|id| *id != IMPLICIT))
+}
+
+/// Keep a configuration response where the walks that follow look for it:
+/// the scope of the statement being run; outside a statement, the planning
+/// cycle's scope, else the scope that ends with the scan. A key already kept
+/// is replaced: a walk that found the kept response stale asked again.
 pub(crate) fn remember_config(key: [u8; 32], config: CatalogConfig, rest: RestCatalog) {
-    with_scope(|scope| {
-        if scope.configs.len() < CAPACITY {
-            scope
-                .configs
-                .insert(key, Arc::new(CatalogBootstrap { config, rest }));
+    let known = Arc::new(CatalogBootstrap { config, rest });
+    let keep = |scope: &mut Scope| {
+        if scope.configs.len() < CAPACITY || scope.configs.contains_key(&key) {
+            scope.configs.insert(key, Arc::clone(&known));
         }
-    });
+    };
+    if !in_a_statement() && plan_open() {
+        with_plan(keep);
+    } else {
+        with_scope(keep);
+    }
+}
+
+/// Whether a planning cycle is open and shares.
+fn plan_open() -> bool {
+    PLAN.with(|slot| slot.borrow().as_ref().is_some_and(|scope| scope.enabled))
 }
 
 pub(crate) fn observation(key: &[u8; 32]) -> Option<Arc<TableObservation>> {

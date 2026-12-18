@@ -87,13 +87,16 @@ class SampleRecordTests(unittest.TestCase):
 class ArmDefectTests(unittest.TestCase):
     relations = ["catalog_sales", "item", "date_dim"]
 
-    def test_dynamic_requires_at_least_one_table_load_and_configuration(self):
+    def test_dynamic_requires_at_least_one_table_load(self):
         catalog = {"catalog_config_gets": 1, "catalog_load_table_gets": 3}
         self.assertIsNone(arm_defect("dynamic", catalog, self.relations))
         # unrestricted UNION ALL legs (e.g. TPC-DS q2, q58) do not trigger
         # get_relation_stats_hook: fewer loads than planned tables is valid as
-        # long as at least one table and configuration were loaded
+        # long as at least one table was loaded
         self.assertIsNone(arm_defect("dynamic", {"catalog_config_gets": 1, "catalog_load_table_gets": 1},
+                                     self.relations))
+        # a backend that keeps the catalog's configuration asks for none (spec 23 §4)
+        self.assertIsNone(arm_defect("dynamic", {"catalog_config_gets": 0, "catalog_load_table_gets": 3},
                                      self.relations))
 
     def test_dynamic_without_a_table_load_is_not_in_effect(self):
@@ -101,10 +104,27 @@ class ArmDefectTests(unittest.TestCase):
         defect = arm_defect("dynamic", catalog, self.relations)
         self.assertIn("0 load-table requests for 3 planned table(s)", defect)
 
-    def test_dynamic_without_a_configuration_request_is_not_in_effect(self):
-        defect = arm_defect("dynamic", {"catalog_config_gets": 0, "catalog_load_table_gets": 3},
+    def test_dynamic_with_a_second_configuration_request_is_not_in_effect(self):
+        # a planning cycle shares one configuration response (spec 23 §4)
+        defect = arm_defect("dynamic", {"catalog_config_gets": 2, "catalog_load_table_gets": 3},
                             self.relations)
-        self.assertIn("0 configuration", defect)
+        self.assertIn("2 configuration and 3 load-table requests for 3 planned table(s)", defect)
+
+    def test_dynamic_with_the_scope_off_asks_once_per_walk(self):
+        # lakehouse.reuse_scope = off: a planning cycle shares nothing, so
+        # every walk may ask for the configuration and loads its table
+        self.assertIsNone(arm_defect("dynamic", {"catalog_config_gets": 2, "catalog_load_table_gets": 2},
+                                     self.relations, scope_off=True))
+        defect = arm_defect("dynamic", {"catalog_config_gets": 3, "catalog_load_table_gets": 2},
+                            self.relations, scope_off=True)
+        self.assertIn("3 configuration and 2 load-table requests", defect)
+
+    def test_dynamic_with_the_scope_on_refuses_a_request_per_walk(self):
+        # one configuration request per walk with the scope on is the
+        # planning scope failing to share (spec 23 §4)
+        defect = arm_defect("dynamic", {"catalog_config_gets": 3, "catalog_load_table_gets": 3},
+                            self.relations)
+        self.assertIn("3 configuration and 3 load-table requests", defect)
 
     def test_recorded_makes_no_catalog_request(self):
         self.assertIsNone(arm_defect("recorded", dict(NO_CATALOG), self.relations))
@@ -385,6 +405,9 @@ class _FakeArm:
         self._catalog = {k: 0 for k in CATALOG_KEYS}
         self._last = None
         self.cur = self
+
+    def scope_off(self):
+        return False
 
     def timeout(self, seconds):
         self.timeouts.append(seconds)

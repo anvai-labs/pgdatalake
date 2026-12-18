@@ -4124,6 +4124,41 @@ pub extern "C" fn pg_datalake_core_read_scope_clear() {
     crate::memory::front::flush_all();
 }
 
+/// Enter the scope of the planning cycle the host begins (spec 23 §4):
+/// until `pg_datalake_core_plan_scope_leave` the table walks the planner
+/// makes, with no statement running, take the configuration response the
+/// first of them fetched. The scope holds configurations only, and it ends
+/// with the cycle, before any executor starts.
+///
+/// # Safety
+/// No pointers; always safe.
+#[no_mangle]
+pub extern "C" fn pg_datalake_core_plan_scope_enter() {
+    crate::reuse::scope::enter_plan();
+}
+
+/// Leave the planning scope. The host calls it once per
+/// `pg_datalake_core_plan_scope_enter`, including after an error.
+///
+/// # Safety
+/// No pointers; always safe.
+#[no_mangle]
+pub extern "C" fn pg_datalake_core_plan_scope_leave() {
+    crate::reuse::scope::leave_plan();
+}
+
+/// Whether this backend keeps each catalog's configuration response from one
+/// statement to the next (spec 23 §4): the setting
+/// `lakehouse.cache_catalog_config`. Read whenever a scan needs a
+/// configuration, so it takes effect at once.
+///
+/// # Safety
+/// No pointers; always safe.
+#[no_mangle]
+pub extern "C" fn pg_datalake_core_catalog_config_cache_set(enabled: bool) {
+    crate::reuse::config_cache::set_enabled(enabled);
+}
+
 /// Metadata reuse policy codes (spec 23 §6). `root`, which would serve the
 /// objects a validated metadata names without a request of their own, has
 /// no code: it amends invariant I1 and is not implemented.

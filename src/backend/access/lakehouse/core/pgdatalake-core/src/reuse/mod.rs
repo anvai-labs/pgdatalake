@@ -7,6 +7,8 @@
 //! today's behavior, and each file here arrives with the slice that needs it.
 
 pub(crate) mod authority;
+#[cfg(feature = "host-integration")]
+pub(crate) mod config_cache;
 pub(crate) mod identity;
 pub(crate) mod inventory;
 pub(crate) mod meter;
