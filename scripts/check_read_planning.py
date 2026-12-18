@@ -21,9 +21,10 @@ What this check is: a lexical tripwire over the C sources. It reads the text
     write to a member startup_cost or total_cost through `->` or `.` into
     the member that holds a path, a plan, a scan or a join, or through a
     variable the function declares as a Plan or as a type named `...Path`,
-    `...Scan` or `...Join`, and anything the text does not show to be
-    something else. A bookkeeping struct with a member of that name is not
-    a path;
+    `...Scan` or `...Join` or as an alias of one that the file defines
+    (`typedef Path LakehouseNote;`), and anything the text does not show to
+    be something else. A bookkeeping struct with a member of that name is
+    not a path;
   - a face writes a LakehouseReadCost: a variable of that type is assigned
     only by `= lakehouse_read_cost(...)`, its members are never assigned, it
     is never initialized from anything else, and no compound literal of the
@@ -35,8 +36,12 @@ What this check is: a lexical tripwire over the C sources. It reads the text
     A call elsewhere in the file, or in dead code, does not count. Dead code
     is a conditional directive whose condition is a constant false (`#if 0`),
     the branch after the `#else` of one whose condition is a constant true,
-    and the body of an `if`, `while` or `for` whose condition is a constant
-    false (`0`, `false`, `0 == 1`, `!1`), braced or not.
+    the body of an `if`, `while` or `for` whose condition is a constant
+    false (`0`, `false`, `0 == 1`, `!1`), braced or not, and the `else`
+    branch of an `if` whose condition is a constant true. A condition is
+    read when it is built only from integer literals, `true`, `false`,
+    parentheses, the comparison, logical, bitwise and arithmetic operators
+    and the conditional operator, with C's integer semantics.
     lakehouse_GetForeignRelSize and
     lakehouse_managed_rel_size must call lakehouse_read_size;
     lakehouse_GetForeignPaths and lakehouse_managed_set_rel_pathlist must
@@ -61,9 +66,12 @@ What it is not: a proof. Text cannot see through a pointer or memcpy to a
 cost, a name built at run time, a macro that expands into another file's
 macro, or code reached by an edit to a core header (which the core allowlist
 guards separately). It reads a condition only when it is constant: one that
-names anything (`0 && x`, `sizeof(int) == 0`) is live text to it, and so are
-an `#ifdef` and code that control flow makes unreachable (an early return, a
-goto). It also finds a function by PostgreSQL's layout (the
+names anything (`0 && x`, `sizeof(int) == 0`), a `switch`, and code that
+control flow makes unreachable (an early return, a goto) are live text to
+it. A path or a plan is recognised by name: one held in a member with
+another name of a struct the file defines, or typed by an alias declared in
+another file or made by a macro, is not seen as a path. It also finds a
+function by PostgreSQL's layout (the
 name at the start of a line, the brace after the parameters), which the
 pre-commit pgindent check enforces. The behavioural proof of the model is in
 the tests: managed_fdw_parity (regress) and read-planning-check.py (CI) hold
@@ -71,7 +79,6 @@ both faces to the model's numbers.
 """
 
 import argparse
-import ast
 from pathlib import Path
 import re
 import sys
@@ -185,9 +192,6 @@ PATH_LIKE = ("Path", "Plan", "Scan", "Join")
 PATH_LIKE_LOWER = tuple(word.lower() for word in PATH_LIKE)
 # A variable followed by nothing but member links and subscripts.
 CHAIN = re.compile(r"\s*(?:[A-Za-z_]\w*)?\s*(?:(?:->|\.)\s*[A-Za-z_]\w+\s*|\[\s*[^\]]*\]\s*)*")
-OPERATORS = (ast.And, ast.Or, ast.Not, ast.USub, ast.UAdd, ast.Invert, ast.Add, ast.Sub,
-             ast.Mult, ast.Div, ast.FloorDiv, ast.Mod, ast.BitAnd, ast.BitOr, ast.BitXor,
-             ast.LShift, ast.RShift, ast.Eq, ast.NotEq, ast.Lt, ast.LtE, ast.Gt, ast.GtE)
 TOKEN = re.compile(
     r'//[^\n]*|/\*.*?\*/|"(?:\\.|[^"\\\n])*"|\'(?:\\.|[^\'\\\n])*\'',
     re.DOTALL,
@@ -225,55 +229,205 @@ def matching(code, start, opener, closer):
     return len(code)
 
 
+INT64 = 2 ** 63
+
+
+class _Unknown(Exception):
+    """The condition is not one this reader can value."""
+
+
+C_TOKEN = re.compile(r"""(?x)\s*(?:
+      (?P<number>0[xX][0-9a-fA-F]+|0[bB][01]+|0[0-7]*|[1-9][0-9]*)(?P<suffix>[uU](?:ll|LL|[lL])?|(?:ll|LL|[lL])[uU]?)?
+    | (?P<word>[A-Za-z_]\w*)
+    | (?P<op>&&|\|\||<<|>>|<=|>=|==|!=|[-+*/%&|^~!()<>?:,])
+)""")
+
+
+def in_range(value):
+    return -INT64 <= value < INT64
+
+
+def _tokens(expression):
+    """An integer's value, `true` and `false` as 1 and 0, and the operators;
+    any other word or character is unknown."""
+    tokens, at = [], 0
+    while expression[at:].strip():
+        found = C_TOKEN.match(expression, at)
+        if found is None:
+            raise _Unknown
+        at = found.end()
+        if found.group("number") is not None:
+            digits = found.group("number")
+            base = {"0x": 16, "0b": 2}.get(digits[:2].lower(),
+                                          8 if digits[0] == "0" and len(digits) > 1 else 10)
+            value = int(digits, base)
+            if not in_range(value):
+                raise _Unknown
+            tokens.append(("number", value))
+        elif found.group("word") is not None:
+            if found.group("word") not in ("true", "false"):
+                raise _Unknown
+            tokens.append(("number", int(found.group("word") == "true")))
+        else:
+            tokens.append(("op", found.group("op")))
+    return tokens
+
+
+def _parse(tokens):
+    """The expression as nested tuples, by C's own precedence: (?, :, ||, &&,
+    |, ^, &, == !=, < > <= >=, << >>, + -, * / %, unary, primary), every
+    binary operator left-associative, as in C. Each leaf is an int."""
+    pos = 0
+
+    def peek():
+        return tokens[pos][1] if pos < len(tokens) and tokens[pos][0] == "op" else None
+
+    def take(operator=None):
+        nonlocal pos
+        if operator is not None and peek() != operator:
+            raise _Unknown
+        pos += 1
+
+    def primary():
+        nonlocal pos
+        if pos >= len(tokens):
+            raise _Unknown
+        kind, value = tokens[pos]
+        pos += 1
+        if kind == "number":
+            return value
+        if value == "(":
+            inner = conditional()
+            take(")")
+            return inner
+        raise _Unknown
+
+    def unary():
+        if peek() in ("!", "~", "+", "-"):
+            operator = peek()
+            take()
+            return ("u" + operator, unary())
+        return primary()
+
+    def level(operators, operand):
+        def parse():
+            nonlocal pos
+            node = operand()
+            while peek() in operators:
+                operator = peek()
+                take()
+                node = (operator, node, operand())
+            return node
+        return parse
+
+    multiply = level(("*", "/", "%"), unary)
+    add = level(("+", "-"), multiply)
+    shift = level(("<<", ">>"), add)
+    relate = level(("<", ">", "<=", ">="), shift)
+    equal = level(("==", "!="), relate)
+    bit_and = level(("&",), equal)
+    bit_xor = level(("^",), bit_and)
+    bit_or = level(("|",), bit_xor)
+    log_and = level(("&&",), bit_or)
+    log_or = level(("||",), log_and)
+
+    def conditional():
+        nonlocal pos
+        test = log_or()
+        if peek() == "?":
+            take()
+            yes = conditional()
+            take(":")
+            return ("?:", test, yes, conditional())
+        return test
+
+    tree = conditional()
+    if pos != len(tokens):
+        raise _Unknown
+    return tree
+
+
+def _apply(operator, left, right):
+    """A binary operation with C's integer semantics; anything C leaves
+    undefined, or that leaves the 64-bit signed range, is unknown."""
+    if operator in ("/", "%"):
+        if right == 0:
+            raise _Unknown
+        quotient = abs(left) // abs(right)		# C truncates toward zero
+        if (left < 0) != (right < 0):
+            quotient = -quotient
+        value = quotient if operator == "/" else left - quotient * right
+    elif operator in ("<<", ">>"):
+        if not 0 <= right < 64:
+            raise _Unknown
+        value = left << right if operator == "<<" else left >> right
+    else:
+        value = {"*": lambda: left * right, "+": lambda: left + right, "-": lambda: left - right,
+                 "&": lambda: left & right, "|": lambda: left | right, "^": lambda: left ^ right,
+                 "==": lambda: int(left == right), "!=": lambda: int(left != right),
+                 "<": lambda: int(left < right), ">": lambda: int(left > right),
+                 "<=": lambda: int(left <= right), ">=": lambda: int(left >= right)}[operator]()
+    if not in_range(value):
+        raise _Unknown
+    return value
+
+
+def _value(node):
+    if isinstance(node, int):
+        return node
+    if node[0] == "&&":						# C stops at a false left operand
+        return 0 if _value(node[1]) == 0 else int(_value(node[2]) != 0)
+    if node[0] == "||":						# ... and at a true one
+        return 1 if _value(node[1]) != 0 else int(_value(node[2]) != 0)
+    if node[0] == "?:":
+        return _value(node[2] if _value(node[1]) else node[3])
+    if node[0].startswith("u"):
+        operand = _value(node[1])
+        value = {"u!": int(not operand), "u~": ~operand, "u+": operand, "u-": -operand}[node[0]]
+        if not in_range(value):
+            raise _Unknown
+        return value
+    return _apply(node[0], _value(node[1]), _value(node[2]))
+
+
 def constant(expression):
     """The value of a condition built only from integer literals, true and
-    false, parentheses, and comparison, boolean and arithmetic operators.
-    None when it names anything: an identifier, a call, a sizeof."""
-    text = re.sub(r"\btrue\b", "True", expression)
-    text = re.sub(r"\bfalse\b", "False", text)
-    text = re.sub(r"(?<=\d)[uUlL]+\b", "", text)          # a literal's suffix
-    text = text.replace("&&", " and ").replace("||", " or ")
-    text = re.sub(r"!(?!=)", " not ", text)
-    bare = re.sub(r"\b0[xX][0-9a-fA-F]+\b", "", text)
-    bare = re.sub(r"\b(?:True|False|and|or|not)\b", "", bare)
-    if re.search(r"[A-Za-z_]", bare):
-        return None
+    false, parentheses, and C's comparison, logical, bitwise, arithmetic and
+    conditional operators, with C's integer semantics: every `/` and `%` is
+    an integer division truncating toward zero, and comparisons do not
+    chain but associate left. None when it names anything (an identifier, a
+    call, a sizeof), uses another construct (a comma at the top level), does
+    what C leaves undefined (a division by zero, a shift of 64 or more), or
+    leaves the 64-bit signed range."""
     try:
-        tree = ast.parse(text.strip(), mode="eval")
-        value = eval(compile(tree, "<condition>", "eval"), {"__builtins__": {}}, {})
-    except (SyntaxError, ValueError, ZeroDivisionError, TypeError):
+        tokens = _tokens(expression)
+        if not tokens:
+            raise _Unknown
+        return bool(_value(_parse(tokens)))
+    except _Unknown:
         return None
-    for node in ast.walk(tree):
-        if isinstance(node, (ast.boolop, ast.operator, ast.unaryop, ast.cmpop)):
-            continue							# an operator, checked with its node
-        if isinstance(node, (ast.BoolOp, ast.UnaryOp)):
-            if not isinstance(node.op, OPERATORS):
-                return None
-        elif isinstance(node, ast.BinOp):
-            if not isinstance(node.op, OPERATORS):
-                return None
-        elif isinstance(node, ast.Compare):
-            if any(not isinstance(op, OPERATORS) for op in node.ops):
-                return None
-        elif isinstance(node, ast.Constant):
-            if not isinstance(node.value, (int, bool)):
-                return None
-        elif not isinstance(node, ast.Expression):
-            return None
-    return bool(value)
 
 
 def blank_dead_directives(code):
     """Blank the lines of every conditional-directive branch that cannot run:
     after an `#if` whose condition is a constant false, and after the `#else`
-    of one whose condition is a constant true."""
+    of one whose condition is a constant true. A directive continued onto the
+    next lines is read as one."""
     lines = code.split("\n")
     live = []
     stack = []							# per open directive: parent live, a branch surely taken, this live
-    for line in lines:
+    index = 0
+    while index < len(lines):
+        line = lines[index]
         directive = CONDITIONAL.match(line)
         if directive:
             kind, rest = directive.group(1), directive.group(2)
+            while line.rstrip().endswith("\\") and index + 1 < len(lines):
+                index += 1
+                line = lines[index]
+                rest += " " + line
+                live.append(True)		# still the directive, not code
+            rest = rest.replace("\\", " ")
             if kind in ("if", "ifdef", "ifndef"):
                 parent = all(entry[2] for entry in stack)
                 value = constant(rest) if kind == "if" else None
@@ -290,6 +444,7 @@ def blank_dead_directives(code):
                 else:					# endif
                     stack.pop()
         live.append(all(entry[2] for entry in stack))
+        index += 1
     return "\n".join(line if runs else re.sub(r"[^\n]", " ", line)
                      for line, runs in zip(lines, live))
 
@@ -311,10 +466,16 @@ def split_top_level(text, separator):
     return parts
 
 
-def statement_end(code, start):
-    """Offset just past the statement that starts at `start`."""
-    if code[start] == "{":
-        return matching(code, start, "{", "}")
+COMPOUND = re.compile(r"(if|for|while|switch|do)\b")
+
+
+def skip_space(code, at):
+    return at + (len(code[at:]) - len(code[at:].lstrip()))
+
+
+def expression_end(code, start):
+    """Offset just past the expression statement that starts at `start`: its
+    first semicolon outside every bracket."""
     depth = 0
     for index in range(start, len(code)):
         if code[index] in "([{":
@@ -326,28 +487,103 @@ def statement_end(code, start):
     return len(code)
 
 
+def statement_end(code, start):
+    """Offset just past the statement that starts at `start`: a block, a
+    selection or loop statement together with the statements it is made of,
+    or an expression statement up to its semicolon. `else if` chains and a
+    `do` loop are one statement each, as they are in C."""
+    if start >= len(code):
+        return start
+    if code[start] == "{":
+        return matching(code, start, "{", "}")
+    keyword = COMPOUND.match(code, start)
+    if keyword is None:
+        return expression_end(code, start)
+    word = keyword.group(1)
+    at = keyword.end()
+    if word != "do":
+        paren = code.find("(", at)
+        if paren < 0:
+            return len(code)
+        at = matching(code, paren, "(", ")")
+    end = statement_end(code, skip_space(code, at))
+    after = skip_space(code, end)
+    if word == "if" and re.match(r"else(?![A-Za-z_0-9])", code[end:after + 4] if False else code[after:]):
+        end = statement_end(code, skip_space(code, after + 4))
+    elif word == "do" and code.startswith("while", after):
+        paren = code.find("(", after)
+        if paren < 0:
+            return len(code)
+        end = matching(code, paren, "(", ")")
+        end += 1 if code[end:end + 1] == ";" else 0
+    return end
+
+
+def do_tail(code, at):
+    """Whether the `while` at `at` ends a do statement: the brace before it
+    closes a block that the keyword `do` opens."""
+    before = code[:at].rstrip()
+    if not before.endswith("}"):
+        return False
+    depth = 0
+    for index in range(len(before) - 1, -1, -1):
+        if before[index] == "}":
+            depth += 1
+        elif before[index] == "{":
+            depth -= 1
+            if depth == 0:
+                return re.search(r"\bdo\s*$", before[:index]) is not None
+    return False
+
+
+def simple_statement(code, start):
+    """Whether the statement at `start` can take no `else` of its own: not
+    braced, and not an if, a loop or a switch."""
+    return re.match(r"(?!(?:if|for|while|do|switch)\b)", code[start:]) is not None
+
+
+def blank_else(code, end):
+    """Blank the else-branch that follows the statement ending at `end`."""
+    rest = code[end:]
+    stripped = rest.lstrip()
+    if not re.match(r"else(?![A-Za-z_0-9])", stripped):
+        return code
+    branch = skip_space(code, end + (len(rest) - len(stripped)) + 4)
+    return blank(code, branch, statement_end(code, branch)) if branch < len(code) else code
+
+
 def blank_dead_statements(code):
-    """Blank the body of every `if`, `while` and `for` whose condition is a
-    constant false, braced or not. A `do` statement's body runs once: its
-    `while (0)` is left alone. The conditions are visited from the end, so
-    that blanking a body moves nothing an earlier one refers to."""
+    """Blank what cannot run among `if`, `while` and `for`: the body of one
+    whose condition is a constant false, braced or not, and the `else`
+    branch of an `if` whose condition is a constant true. A `do`
+    statement's body runs once: its `while (0)` is left alone.
+
+    The statements are visited from the outside in, so that each one's
+    extent is measured while its own text is intact; a condition inside
+    blanked code is then blanked too, and is not read."""
     conditions = sorted(list(CONDITION.finditer(code)) + list(FOR.finditer(code)),
-                        key=lambda match: match.start(), reverse=True)
+                        key=lambda match: match.start())
     for match in conditions:
+        kind = match.group(1)
         open_paren = match.end() - 1
         close = matching(code, open_paren, "(", ")") - 1
         condition = code[open_paren + 1:close]
-        if match.group(1) == "for":
+        if kind == "for":
             header = split_top_level(condition, ";")
             if len(header) != 3:
                 continue
             condition = header[1]
-        elif match.group(1) == "while" and code[:match.start()].rstrip().endswith("}"):
-            continue						# the tail of a do statement
-        if constant(condition) is not False:
+        value = constant(condition)
+        if value is None:
             continue
         start = close + 1 + (len(code[close + 1:]) - len(code[close + 1:].lstrip()))
-        if start < len(code):
+        if value:
+            if kind == "if" and start < len(code) and (
+                    code[start] == "{" or simple_statement(code, start)):
+                code = blank_else(code, statement_end(code, start))
+        elif kind == "while" and do_tail(code, match.start()):
+            pass							# the tail of a do statement
+        elif start < len(code):
             code = blank(code, start, statement_end(code, start))
     return code
 
@@ -355,6 +591,12 @@ def blank_dead_statements(code):
 def without_dead_code(code):
     """Blank the code that cannot run (see `constant`)."""
     return blank_dead_statements(blank_dead_directives(code))
+
+
+def kept_statements(code):
+    """The calls that remain once the dead code is blanked: for tests."""
+    kept = without_dead_code(code_only(code))
+    return re.findall(r"\b[A-Za-z_]\w*\s*\(\s*\)", kept)
 
 
 def functions(code):
@@ -423,11 +665,36 @@ def where_it_declares(params, body):
     return params + ")\n" + body
 
 
-def writes_path_or_plan(code, offset, types):
+TYPEDEF = re.compile(r"\btypedef\s+(?:(?:const|struct|union)\s+)?([A-Za-z_]\w*)\s*\**\s*([A-Za-z_]\w*)\s*;")
+
+
+def path_type(type_name, aliases):
+    """Whether a type's name is a path's or a plan's: `Plan`, a name ending
+    in `Path`, `Scan` or `Join`, or one of the file's own aliases of those."""
+    return (type_name in aliases or type_name == "Plan"
+            or type_name.endswith(PATH_LIKE))
+
+
+def path_type_names(code):
+    """The types of this file that alias a path's or a plan's type, through
+    any number of typedefs: `typedef Path LakehouseNote;`."""
+    aliases = set()
+    while True:
+        grown = False
+        for type_name, alias in TYPEDEF.findall(code):
+            if alias not in aliases and path_type(type_name, aliases):
+                aliases.add(alias)
+                grown = True
+        if not grown:
+            return frozenset(aliases)
+
+
+def writes_path_or_plan(code, offset, types, aliases=frozenset()):
     """Whether the cost-member write at `offset` is made into a path or a
     plan: through the member that holds one (a path, a plan, a scan or a
-    join), or through a variable this function declares as one. Anything the
-    text does not show to be something else counts."""
+    join), or through a variable this function declares as one, by name or
+    by an alias the file defines. Anything the text does not show to be
+    something else counts."""
     start = max(code.rfind(char, 0, offset) for char in ";{}") + 1
     prefix = code[start:offset].strip()
     if not CHAIN.fullmatch(prefix):
@@ -439,20 +706,19 @@ def writes_path_or_plan(code, offset, types):
     declared = types.get(base.group(1)) if base else None
     if not declared:
         return True					# not a variable this function declares
-    return any(type_name == "Plan" or type_name.endswith(PATH_LIKE)
-               for type_name in declared)
+    return any(path_type(type_name, aliases) for type_name in declared)
 
 
-def pricing_tokens(code, types=None):
+def pricing_tokens(code, types=None, aliases=frozenset()):
     """Every place `code` prices something: (offset, kind, token). With
     `types`, a cost member written through something that is neither a path
-    nor a plan is not a write."""
+    nor a plan is not a write; `aliases` are the file's path types."""
     tokens = []
     for pattern, kind in ((COST_PARAMETERS, "names"), (CORE_COSTERS, "calls"),
                           (PATH_CONSTRUCTOR, "builds")):
         tokens += [(m.start(), kind, m.group(1)) for m in pattern.finditer(code)]
     tokens += [(m.start(), "writes", "path cost write") for m in COST_WRITE.finditer(code)
-               if types is None or writes_path_or_plan(code, m.start(), types)]
+               if types is None or writes_path_or_plan(code, m.start(), types, aliases)]
     return sorted(tokens)
 
 
@@ -520,6 +786,7 @@ def check_face(name, code, problems):
             problems.append(f"{name}:{line}: builds a path core prices ({constructor}); a "
                             f"read's cost comes from {MODEL}")
 
+    aliases = path_type_names(code)
     spans = [(start, end, declared_types(where_it_declares(params, body)))
              for start, end, params, _, body in found.values()]
     for match in COST_WRITE.finditer(code):
@@ -528,7 +795,7 @@ def check_face(name, code, problems):
             if start <= match.start() < end:
                 for variable, names in types.items():
                     enclosing.setdefault(variable, []).extend(names)
-        if not writes_path_or_plan(code, match.start(), enclosing):
+        if not writes_path_or_plan(code, match.start(), enclosing, aliases):
             continue
         field = match.group(1) or match.group(6)
         operator = match.group(2) or match.group(4) or match.group(5)
@@ -584,6 +851,7 @@ def params_of(function, found):
 
 
 def check_other(name, code, problems, registered):
+    aliases = path_type_names(code)
     for macro in MACRO.finditer(code):
         if COST_WRITE.search(macro.group(0)):
             problems.append(f"{name}:{line_of(code, macro.start())}: a macro assigns a "
@@ -591,7 +859,7 @@ def check_other(name, code, problems, registered):
     found = functions(code)
     rest = code
     for function, (start, end, _, body_start, body) in found.items():
-        tokens = pricing_tokens(body, declared_types(params_of(function, found)))
+        tokens = pricing_tokens(body, declared_types(params_of(function, found)), aliases)
         rest = blank(rest, start, end)
         if not tokens:
             continue
@@ -616,7 +884,7 @@ def check_other(name, code, problems, registered):
         for token in sorted(allowed - used):
             problems.append(f"{name}: {function} no longer uses {token}; remove it from "
                             f"PRICES_OTHER_WORK")
-    for offset, kind, token in pricing_tokens(rest):
+    for offset, kind, token in pricing_tokens(rest, None, aliases):
         problems.append(f"{name}:{line_of(code, offset)}: {kind} {token} at file scope; "
                         f"a read's cost comes from {MODEL}")
 
