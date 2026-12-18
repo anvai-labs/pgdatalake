@@ -25,13 +25,25 @@ function (`lakehouse_read_cost`).  Pinned here on each face:
     estimate, not the snapshot's) and an inheritance parent.  Core leaves an
     appendrel parent's pages at zero, so it is not counted twice in
     total_table_pages, which prices every index scan of the query; a parent
-    sized from the snapshot would move another table's index scan cost.
+    sized from the snapshot would move another table's index scan cost;
+  * an appendrel member's plain read is priced by the model as well: each
+    arm of a full-width UNION ALL is a plain Seq Scan through the access
+    method (nothing narrows it into a CustomScan), and costs what the model
+    says for the member's own estimate (core's default: a member is not a
+    base relation, so the template does not size it from its snapshot);
+  * the operator's metadata mode (lakehouse.plan_rows_mode = 'metadata')
+    is a superuser's: a login the administrator gave the setting to cannot
+    set it itself and keeps core's default where a superuser gets the
+    provider's count; and a bound attachment is sized from nowhere in either
+    mode, with no request.
 
 Run with PG*, PSQL pointing to a disposable fork cluster with the library
 preloaded.
 """
 import json
 import os
+import re
+import subprocess
 import sys
 from importlib import import_module
 from pathlib import Path
@@ -39,7 +51,7 @@ from tempfile import TemporaryDirectory
 from uuid import uuid4
 
 sys.path.insert(0, os.path.dirname(__file__))
-from publication_fixture import sql  # noqa: E402
+from publication_fixture import PSQL, sql  # noqa: E402
 
 analyze = import_module("managed-analyze-check")
 
@@ -82,25 +94,54 @@ def expected_workers():
 
 
 def publish(objects, db, name, directory, files, rows_per_file):
+    """Serve one snapshot as the table `name`; return its Iceberg table uuid."""
     location = f"s3://warehouse/{db}{name}"
+    table_uuid = uuid4()
     directory.mkdir()
-    analyze.materialize(directory, location, uuid4(), files=files, rows_per_file=rows_per_file)
+    analyze.materialize(directory, location, table_uuid, files=files, rows_per_file=rows_per_file)
     for item in directory.iterdir():
         objects[f"/warehouse/{db}{name}/{item.name}"] = item.read_bytes()
     objects[f"/v1/enrolled/namespaces/{db}/tables/{name}"] = json.dumps({
         "metadata-location": f"{location}/metadata.json",
         "metadata": json.loads((directory / "metadata.json").read_bytes())}).encode()
+    return table_uuid
+
+
+def plan_rows(text):
+    rows = re.findall(r"rows=(\d+)", text)
+    assert rows, text
+    return [int(r) for r in rows]
+
+
+def as_role(db, role, statement, error=None):
+    """`sql`, in a session that logs in as `role` (a local trust connection):
+    the session's user, which SET ROLE does not make of a superuser."""
+    result = subprocess.run(PSQL + ["-w", "-d", db, "-U", role], input=statement,
+                            capture_output=True, text=True, timeout=35,
+                            env=dict(os.environ, PGAPPNAME="read_planning_check", PGCONNECT_TIMEOUT="5"))
+    if error:
+        assert result.returncode and f"ERROR:  {error}:" in result.stderr, result.stderr
+        return None
+    assert not result.returncode, result.stderr
+    return result.stdout.strip()
+
+
+def walk(node):
+    yield node
+    for child in node.get("Plans", []):
+        yield from walk(child)
 
 
 def exercise(db, directory):
     objects = {"/v1/config?warehouse=smoke":
                b'{"defaults": {}, "overrides": {"prefix": "enrolled"}}'}
-    publish(objects, db, "", directory / "events", FILES, ROWS_PER_FILE)
+    table_uuid = publish(objects, db, "", directory / "events", FILES, ROWS_PER_FILE)
     objects[f"/v1/enrolled/namespaces/{db}/tables/events"] = \
         objects.pop(f"/v1/enrolled/namespaces/{db}/tables/")
     publish(objects, db, "empty", directory / "empty", 1, 0)
     receipt = {"case": "read-planning", "rows": ROWS}
-    reader, owner = f"{db}_reader", f"{db}_owner"
+    reader, owner, login = f"{db}_reader", f"{db}_owner", f"{db}_login"
+    bound = f"{db}_bound"
 
     with analyze.origins(objects) as (endpoint, calls):
         analyze.attach(db, endpoint)
@@ -128,6 +169,7 @@ def exercise(db, directory):
             for face, table in FACES.items():
                 exercise_face(db, face, table, reader, receipt, calls)
             exercise_managed(db, receipt)
+            exercise_metadata(db, endpoint, calls, table_uuid, login, bound, receipt)
         finally:
             sql(db, f"""
                 DROP VIEW IF EXISTS vevents; DROP VIEW IF EXISTS vfevents;
@@ -216,6 +258,20 @@ def exercise_managed(db, receipt):
     assert rows != ROWS // 2, ("managed TABLESAMPLE sized from the snapshot", rows)
     receipt["managed_tablesample_rows"] = rows
 
+    # An appendrel member's plain read is priced by the model too: each arm
+    # of a full-width UNION ALL is a plain Seq Scan through the access method
+    # (nothing narrows it into a CustomScan).  A member is not a base
+    # relation, so the template leaves it at core's default estimate (1000
+    # rows on the access method's one page); priced by the model that is
+    # 10 * 1 + 10 * 1000 * 0.0025 = 35.00, where core's own terms would give
+    # 1 * 1 + 1000 * 0.01 = 11.00.
+    plan = json.loads(sql(db, SERIAL + "EXPLAIN (FORMAT JSON) "
+                         "SELECT * FROM events UNION ALL SELECT * FROM empty"))[0]["Plan"]
+    arms = sorted((n["Relation Name"], n["Plan Rows"], n["Total Cost"])
+                  for n in walk(plan) if n.get("Node Type") == "Seq Scan")
+    assert arms == [("empty", 1000, 35.0), ("events", 1000, 35.0)], arms
+    receipt["managed_appendrel_member_costs"] = arms
+
     # An inheritance parent is never sized from the snapshot, so declining all
     # snapshot sizing (plan_rows_max = 1, below every snapshot here) leaves the
     # index scan of h unchanged.  The same setting does move it with ONLY,
@@ -245,6 +301,81 @@ def exercise_managed(db, receipt):
     assert parent[0] == parent[1], ("an inheritance parent was sized from the snapshot", parent)
     receipt["managed_inh_index_scan_cost"] = {"only": list(only), "parent": list(parent)}
     sql(db, "DROP TABLE kid; DROP TABLE h")
+
+
+def exercise_metadata(db, endpoint, calls, table_uuid, login, bound, receipt):
+    """The operator's metadata mode sizes a foreign table from the provider.
+    A plan prints its rows only with its costs on."""
+    query = "SELECT score FROM fevents"
+    mode = "SET lakehouse.stats_source = 'recorded'; SET lakehouse.plan_rows_mode = 'metadata'; "
+
+    # A superuser's plan takes the provider's count in metadata mode.
+    assert plan_rows(sql(db, mode + "EXPLAIN " + query)) == [ROWS]
+
+    # The gate is the session's user.  A login the administrator gave both
+    # settings to has them, cannot change the mode itself, and is left at
+    # core's default: the same settings give a superuser the provider's count.
+    sql(db, f"""
+        CREATE ROLE {login} LOGIN;
+        GRANT SELECT ON fevents TO {login};
+        CREATE USER MAPPING FOR {login} SERVER catalog OPTIONS
+            (s3_access_key 'fixture', s3_secret_key 'fixture-secret');
+        ALTER ROLE {login} SET lakehouse.stats_source = 'recorded';
+        ALTER ROLE {login} SET lakehouse.plan_rows_mode = 'metadata';
+    """)
+    try:
+        shown = as_role(db, login, "SHOW lakehouse.stats_source; SHOW lakehouse.plan_rows_mode; ")
+        assert shown.split() == ["recorded", "metadata"], shown
+        as_role(db, login, "SET lakehouse.plan_rows_mode = 'default'; ", error="42501")
+        before = len(calls)
+        gate = plan_rows(as_role(db, login, "EXPLAIN " + query))
+        assert gate == [1000], gate
+        assert len(calls) == before, ("the login's plan contacted the origin", calls[before:])
+        receipt["metadata_mode_gate_rows"] = {"superuser": ROWS, "login": gate[0]}
+    finally:
+        # DROP ROLE drops the login's per-role settings with it.
+        sql(db, f"""
+            DROP USER MAPPING IF EXISTS FOR {login} SERVER catalog;
+            REVOKE ALL ON fevents FROM {login};
+            DROP ROLE {login};
+        """)
+
+    # A bound attachment (a server carrying expected_table_uuid) is sized from
+    # nowhere, in either mode: planning never contacts the origin of such an
+    # attachment, and neither estimate answers for it.  That is also why
+    # "metadata mode only when dynamic statistics are off" has no plan of its
+    # own to show: under dynamic statistics the dynamic sizer declines only a
+    # bound or scoped attachment, an inventory the reader cannot admit, or a
+    # user without privileges on the table, and each leaves the metadata
+    # estimate no answer either (the estimate is a scan session, and its gate
+    # is the superuser, who holds every privilege).
+    sql(db, f"""
+        CREATE SERVER {bound} FOREIGN DATA WRAPPER lakehouse_fdw OPTIONS
+            (endpoint '{endpoint}', warehouse 'smoke', s3_endpoint '{endpoint}',
+             expected_table_uuid '{table_uuid}');
+        CREATE USER MAPPING FOR CURRENT_USER SERVER {bound} OPTIONS
+            (s3_access_key 'fixture', s3_secret_key 'fixture-secret');
+        CREATE FOREIGN TABLE fevents_bound (score bigint, label text) SERVER {bound}
+            OPTIONS (table '{db}.events');
+    """)
+    try:
+        bound_query = "SELECT score FROM fevents_bound"
+        for label, prefix in (("recorded+metadata", mode),
+                              ("recorded", "SET lakehouse.stats_source = 'recorded'; "),
+                              ("dynamic+metadata", "SET lakehouse.plan_rows_mode = 'metadata'; "),
+                              ("dynamic", "")):
+            before = len(calls)
+            sized = plan_rows(sql(db, prefix + "EXPLAIN " + bound_query))
+            assert sized == [1000] and len(calls) == before, \
+                ("a bound attachment was sized, or its plan contacted the origin",
+                 label, sized, calls[before:])
+        receipt["bound_attachment_rows_and_requests"] = 0
+    finally:
+        sql(db, f"""
+            DROP FOREIGN TABLE IF EXISTS fevents_bound;
+            DROP USER MAPPING IF EXISTS FOR CURRENT_USER SERVER {bound};
+            DROP SERVER {bound};
+        """)
 
 
 if __name__ == "__main__":
