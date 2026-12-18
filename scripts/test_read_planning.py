@@ -1,5 +1,7 @@
 """Exercise the read-planning guard on the real tree and on small fixtures."""
 
+import contextlib
+import io
 from pathlib import Path
 import tempfile
 import unittest
@@ -271,230 +273,61 @@ spool(double rows)
             "managed_scan.c: lakehouse_managed_rel_size does not call lakehouse_read_size "
             "(read_planning.c)"])
 
-    def test_dead_code_satisfies_nothing_and_breaks_nothing(self):
-        dead = ("\t#if 0\n\tlakehouse_read_size(root, rel, &sizer, &id);\n#endif\n"
-                "\tif (0)\n\t{\n\t\tlakehouse_read_size(root, rel, &sizer, &id);\n\t}\n\treturn;\n")
-        self.write("fdw_plan.c", FDW.replace("\tif (lakehouse_read_size(root, rel, &sizer, &id))\n\t\treturn;\n", dead))
-        self.assertEqual(self.problems(), [
-            "fdw_plan.c: lakehouse_GetForeignRelSize does not call lakehouse_read_size "
-            "(read_planning.c)"])
-        self.write("fdw_plan.c", FDW)
-        # A discounted call that is compiled out is not a cost; the #else branch is live.
-        branches = ("#if 0\n\tcost = lakehouse_read_cost(rel->rows * 0.9, rel->pages);\n"
-                    "#else\n\tcost = lakehouse_read_cost(rel->rows, rel->pages);\n#endif\n")
-        self.write("managed_scan.c", MANAGED.replace(MODEL_CALL, branches))
-        self.assertEqual(self.problems(), [])
-        self.write("managed_scan.c", MANAGED.replace(MODEL_CALL, branches.replace(
-            "rel->rows * 0.9, rel->pages);\n#else", "rel->rows, rel->pages);\n#else").replace(
-            "#else\n\tcost = lakehouse_read_cost(rel->rows, rel->pages);", "#else\n\tcost = lakehouse_read_cost(rel->rows * 0.9, rel->pages);")))
-        self.assert_flagged("calls lakehouse_read_cost with ['rel->rows * 0.9', 'rel->pages']")
-
-    def test_dead_bodies_of_every_shape_satisfy_no_entry_point(self):
-        dead = [
-            "\twhile (0)\n\t{\n" + CALL_SIZE + "\t}\n",
-            "\twhile (false)\n" + CALL_SIZE,
-            "\tfor (; 0;)\n\t{\n" + CALL_SIZE + "\t}\n",
-            "\tfor (i = 0; 1 == 1 && 0; i++)\n" + CALL_SIZE,
-            "\tif (0)\n" + CALL_SIZE,
-            "\tif (0 == 1)\n\t{\n" + CALL_SIZE + "\t}\n",
-            "\tif (!1)\n" + CALL_SIZE,
-            "\tif (false)\n\t\t{\n" + CALL_SIZE + "\t\t}\n\telse\n\t\treturn;\n",
-            "#if 1\n\treturn;\n#else\n" + CALL_SIZE + "#endif\n",
-            "#if 0 == 1\n" + CALL_SIZE + "#endif\n",
-            "#if 0\n" + CALL_SIZE + "#else\n\treturn;\n#endif\n",
-            "#if 1\n\treturn;\n#elif 1\n\treturn;\n#else\n" + CALL_SIZE + "#endif\n",
-            "#if 0\n\t;\n#elif 0\n" + CALL_SIZE + "#endif\n",
-            "#if 0\n\t;\n#elif 1 == 2\n" + CALL_SIZE + "#else\n\treturn;\n#endif\n",
-            "#if 0\n\t;\n#elif 1\n\treturn;\n#else\n" + CALL_SIZE + "#endif\n",
-            "#if 0\n\t;\n#elif 1\n\treturn;\n#else\n" + CALL_SIZE + "#endif\n",
-            "#if 1\n\treturn;\n#elif 1\n\treturn;\n#else\n" + CALL_SIZE + "#endif\n",
-            "#if 1 \\\n\t&& 1\n\treturn;\n#else\n" + CALL_SIZE + "#endif\n",
-            "#if 0 \\\n\t&& 1\n" + CALL_SIZE + "#endif\n",
-            "\tif (x)\n\t{\n\t\t;\n\t}\n\twhile (0)\n\t{\n" + CALL_SIZE + "\t}\n",
-            "\tif (1)\n\t{\n\t\treturn;\n\t}\n\telse\n\t{\n" + CALL_SIZE + "\t}\n",
-            "\tif (0 == 0)\n\t\treturn;\n\telse\n" + CALL_SIZE,
-            "\tif (1)\n\t\treturn;\n\telse if (x)\n\t{\n" + CALL_SIZE + "\t}\n",
-            "\tif (1)\n\t\treturn;\n\telse\n\t\tif (x)\n\t\t\treturn;\n\t\telse\n" + CALL_SIZE,
-        ]
-        for body in dead:
-            self.write("fdw_plan.c", FDW.replace(SIZED, body))
-            self.assertEqual(self.problems(), [
-                "fdw_plan.c: lakehouse_GetForeignRelSize does not call lakehouse_read_size "
-                "(read_planning.c)"], body)
-
-    def test_what_is_not_known_to_be_dead_still_counts(self):
-        live = [
-            "\twhile (x)\n\t{\n" + CALL_SIZE + "\t}\n",
-            "\tfor (;;)\n\t{\n" + CALL_SIZE + "\t}\n",
-            "\tif (0 && x)\n\t{\n" + CALL_SIZE + "\t}\n",
-            "\tif (sizeof(int) == 0)\n" + CALL_SIZE,
-            "\tdo {\n" + CALL_SIZE + "\t} while (0);\n",
-            "#ifdef X\n" + CALL_SIZE + "#endif\n",
-            "#ifdef X\n#else\n" + CALL_SIZE + "#endif\n",
-            "#if X\n#elif Y\n#else\n" + CALL_SIZE + "#endif\n",
-            "#if 1\n" + CALL_SIZE + "#endif\n",
-            "#if 0\n\t;\n#elif X\n" + CALL_SIZE + "#endif\n",
-            "#if 0\n\t;\n#elif 0\n\t;\n#else\n" + CALL_SIZE + "#endif\n",
-            "\tif (x) { }\n\tdo {\n" + CALL_SIZE + "\t} while (0);\n",
-            "\tif (1 / 2 == 0)\n" + CALL_SIZE,
-            "\tif (1000 / 1024 == 0)\n\t{\n" + CALL_SIZE + "\t}\n",
-            "\tif (0)\n\t\treturn;\n\telse\n" + CALL_SIZE,
-            "\tif (1)\n\t\tif (x)\n\t\t\treturn;\n\t\telse\n" + CALL_SIZE,
-            "\tif (1) do { return; } while (0); else\n" + CALL_SIZE,
-            "\tswitch (0)\n\t{\n\tcase 1:\n" + CALL_SIZE + "\t}\n",
-            "\tif (x ? 1 : 0)\n" + CALL_SIZE,
-            "\tif (0 ? 1 : x)\n" + CALL_SIZE,
-            "\twhile (x ? 0 : 1)\n" + CALL_SIZE,
-            "#if X \\\n\t&& 1\n\treturn;\n#else\n" + CALL_SIZE + "#endif\n",
-            "#if 1 \\\n\t&& 0\n\treturn;\n#else\n" + CALL_SIZE + "#endif\n",
-            "#if 0 \\\n\t|| x\n\treturn;\n#else\n" + CALL_SIZE + "#endif\n",
-        ]
-        for body in live:
+    def test_dead_text_is_read_as_live(self):
+        # The guard reads text, not control flow: these limits are declared,
+        # and pinned so that a change to them is a choice.
+        for body in ("#if 0\n" + CALL_SIZE + "#endif\n\treturn;\n",
+                     "\tif (0)\n" + CALL_SIZE,
+                     "\tif (-1 > 0u)\n\t{\n" + CALL_SIZE + "\t}\n",
+                     "\treturn;\n" + CALL_SIZE,
+                     "\t(void) sizeof(lakehouse_read_size(root, rel, &sizer, &id));\n",
+                     "\t(void) (0 ? lakehouse_read_size(root, rel, &sizer, &id) : 0);\n"):
             self.write("fdw_plan.c", FDW.replace(SIZED, body))
             self.assertEqual(self.problems(), [], body)
+        # Pricing is refused wherever it sits, compiled or not.
+        for dead in ("#if 0\n\tpath->total_cost *= 0.9;\n#endif\n",
+                     "\tif (0)\n\t\tpath->total_cost *= 0.9;\n",
+                     "\tif (-1 < 0u)\n\t\tpath->total_cost *= 0.9;\n"):
+            self.write("managed_scan.c", MANAGED.replace(PLAIN_WRITE, PLAIN_WRITE + dead))
+            self.assert_flagged("changes total_cost with '*='")
+        self.write("managed_scan.c", MANAGED.replace(
+            MODEL_CALL, "#if 0\n\tcost = lakehouse_read_cost(rel->rows * 0.9, rel->pages);\n#endif\n" + MODEL_CALL))
+        self.assert_flagged("calls lakehouse_read_cost with ['rel->rows * 0.9', 'rel->pages']")
 
-    def kept_statements(code):
-        return guard.kept_statements(code)
-
-    def test_blanked_statements_take_nothing_live_with_them(self):
-        # (what it checks, the code, the calls that must remain)
-        for code, want in (
-                # chain after a constant-true if
-                ("void\nf(void)\n{\n\tif (1) { a(); } else if (x) { b(); } else { c(); }\n\td();\n}\n", ["a()", "d()"]),
-                # chain, then a false if with a live else
-                ("void\nf(int x)\n{\n\tif (1) { p(); } else if (x) { q(); } else { r(); }\n\tif (0) s(); else t();\n}\n", ["p()", "t()"]),
-                # else of a true if with a braceless body
-                ("void\nf(void)\n{\n\tif (1) a(); else if (x) b(); else c();\n\td();\n}\n", ["a()", "d()"]),
-                # else of a true if, simple
-                ("void\nf(void)\n{\n\tif (1) { a(); } else b();\n\tc();\n}\n", ["a()", "c()"]),
-                # a dead braceless body that is a braced if-else
-                ("void\nf(void)\n{\n\tif (0) if (x) { a(); } else { b(); }\n\tc();\n}\n", ["c()"]),
-                # a dead loop body that is a braced if-else
-                ("void\nf(void)\n{\n\twhile (0) if (x) { a(); } else { b(); }\n\tc();\n}\n", ["c()"]),
-                # dangling else stays live
-                ("void\nf(int x)\n{\n\tif (1) if (x) a(); else b();\n\tc();\n}\n", ["a()", "b()", "c()"]),
-                # else-if whose inner if is true
-                ("void\nf(void)\n{\n\tif (1) { a(); } else if (1) b(); else c();\n\td();\n}\n", ["a()", "d()"]),
-                # a false if with a chain: its else is live
-                ("void\nf(void)\n{\n\tif (0) { a(); } else if (1) b(); else c();\n\td();\n}\n", ["b()", "d()"]),
-                # a false if with a chain: all live but the first body
-                ("void\nf(void)\n{\n\tif (0) { a(); } else if (x) b(); else c();\n\td();\n}\n", ["b()", "c()", "d()"]),
-                # do loop left alone
-                ("void\nf(void)\n{\n\tdo { a(); } while (x);\n\tb();\n}\n", ["a()", "b()"]),
-                # a do body after a true if: its else is left live
-                ("void\nf(void)\n{\n\tif (1) do { a(); } while (0); else b();\n\tc();\n}\n", ["a()", "b()", "c()"]),
-                # empty statement bodies
-                ("void\nf(void)\n{\n\tif (1) ; else b();\n\tc();\n\tif (0) ; else e();\n}\n", ["c()", "e()"]),
-                # while (0) after a closed block is a loop, not a do tail
-                ("void\nf(void)\n{\n\tif (x) { a(); }\n\twhile (0) { b(); }\n\tc();\n}\n", ["a()", "c()"]),
-                # a do tail after a closed block stays
-                ("void\nf(void)\n{\n\tif (x) { a(); } do { b(); } while (0);\n\tc();\n}\n", ["a()", "b()", "c()"]),
-                # a braceless do
-                ("void\nf(void)\n{\n\tdo a(); while (0);\n\tb();\n}\n", ["a()", "b()"]),
-                # C integer division is not float division
-                ("void\nf(void)\n{\n\tif (1 / 2 == 0) a(); else b();\n\tif (1000 / 1024 == 0) c();\n}\n", ["a()", "c()"]),
-                # the conditional operator
-                ("void\nf(void)\n{\n\tif (0 ? 1 : 0) a();\n\tif (1 ? 0 : 1) b();\n\tc();\n}\n", ["c()"]),
-                # C octal and suffixes
-                ("void\nf(void)\n{\n\tif (010 == 8) a(); else b();\n\tif (0x0) c();\n}\n", ["a()"]),
-                # what stays live: names, sizeof, switch
-                ("void\nf(int x)\n{\n\tif (0 && x) a();\n\tif (sizeof(int) == 0) b();\n\tswitch (0) { case 1: c(); }\n\tif (x) d(); else e();\n}\n", ["a()", "b()", "c()", "d()", "e()"]),
-        ):
-            self.assertEqual(guard.kept_statements(code), want, code)
-
-    def test_the_condition_reader_uses_c_integer_semantics(self):
-        for condition, value in (
-                ("0", False), ("false", False), ("!1", False), ("1 == 1 && 0", False), ("0 || 0", False),
-                ("0 ? 1 : 0", False), ("1 ? 0 : 1", False), ("0 ? 1 : 0 ? 1 : 0", False), ("0x0", False),
-                ("010 == 8", True), ("0b101 == 5", True), ("0x1FUL == 31", True), ("1ULL == 1", True),
-                ("1", True), ("true", True), ("!!5", True), ("1 && 2", True), ("0 || 1", True),
-                ("1 ? 1 : 0", True), ("1 ? 1 : 0 ? 0 : 1", True), ("2 * 3 == 6 && 1", True),
-                # integer division truncates toward zero, as in C
-                ("1 / 2 == 0", True), ("1000 / 1024 == 0", True), ("-7 / 2 == -3", True), ("7 % -2 == 1", True),
-                ("-7 % 2 == -1", True), ("10 / 3 / 2 == 1", True),
-                # comparisons associate left and do not chain
-                ("0 < 1 < 0", False), ("0 < 1 < 2", True), ("6 & 3 == 2", False),
-                # C stops at a short circuit
-                ("0 && 1 / 0", False), ("1 || 1 / 0", True),
-                # unknown: a name, another construct, or undefined in C
-                ("x", None), ("0 && x", None), ("sizeof(int) == 0", None), ("defined(X)", None),
-                ("1 / 0", None), ("1 << 64", None), ("9223372036854775807 + 1 > 0", None),
-                ("9223372036854775808 > 0", None), ("0, 0", None), ("0LUL", None), ("08", None),
-                ("", None), ("()", None), ("0 0", None), ("1 --", None)):
-            self.assertEqual(guard.constant(condition), value, condition)
-
-    def test_an_alias_of_a_path_type_is_a_path_type(self):
-        for typedefs, pointer in (
-                ("typedef Path LakehouseNote;\n", "LakehouseNote *path"),
-                ("typedef CustomPath *LakehouseHandle;\n", "LakehouseHandle path"),
-                ("typedef Path LakehouseAlias;\ntypedef LakehouseAlias LakehouseNote;\n",
-                 "LakehouseNote *path")):
-            self.write("managed_scan.c", MANAGED + "\n" + typedefs + """
-static void
-annotate(""" + pointer + """)
-{
-\tpath->total_cost = 1;
-}
-""")
-            problems = self.problems()
-            self.assertTrue(problems and all("sets total_cost from '1'" in p for p in problems),
-                            (typedefs, problems))
-        # An alias of something else is not a path.
-        self.write("managed_scan.c", MANAGED + """
-typedef struct
-{
-\tdouble\t\ttotal_cost;
-} LakehouseCost;
-typedef LakehouseCost LakehouseNote;
-
-static void
-annotate(LakehouseNote *note)
-{
-\tnote.total_cost = 3;
-}
-""")
-        self.assertEqual(self.problems(), [])
-
-    def test_a_bookkeeping_member_named_like_a_cost_is_not_a_path(self):
-        self.append("managed_scan.c", """
-typedef struct
-{
-\tdouble\t\ttotal_cost;
-\tint\t\t\tnote;
-} LakehouseNote;
-
-static void
-annotate(LakehouseManagedScanState *state, RelOptInfo *rel)
-{
-\tLakehouseNote\tnote;
-\tLakehouseNote\t*held = &note;
-
-\tnote.total_cost = 3;
-\tstate->notes.total_cost += 1;
-\trel->notes.total_cost++;
-}
-""")
-        self.assertEqual(self.problems(), [])
-
-    def test_a_cost_written_into_any_path_or_plan_is_a_path_cost(self):
+    def test_every_member_named_like_a_cost_is_a_path_cost(self):
+        # No member of these names is exempt, whatever holds it: a face names
+        # its own bookkeeping members otherwise.
         target = "\tcpath = make_path(root, rel, cost);\n"
-        prelude = ("\tCustomPath *cpath = makeNode(CustomPath);\n"
-                   "\tCustomScan *cscan = makeNode(CustomScan);\n"
-                   "\tRelOptInfo *rel = root->simple_rel_array[1];\n"
-                   "\tPlan *plan = &cscan->scan.plan;\n"
-                   "\tScan *scan = &cscan->scan;\n")
-        line = MANAGED[:MANAGED.index(target)].count("\n") + prelude.count("\n") + 1
+        line = MANAGED[:MANAGED.index(target)].count("\n") + 1
         for write, fragment in (
                 ("\tcpath->path.total_cost *= 0.9;\n", "changes total_cost with '*='"),
                 ("\t((Path *) lfirst(lc))->total_cost = 1;\n", "sets total_cost from '1'"),
                 ("\tget_path(rel)->total_cost = 1;\n", "sets total_cost from '1'"),
                 ("\trel->cheapest_total_path->total_cost = 1;\n", "sets total_cost from '1'"),
                 ("\tcscan->scan.plan.total_cost = 1;\n", "sets total_cost from '1'"),
-                ("\tcscan->scan.total_cost = 1;\n", "sets total_cost from '1'"),
-                ("\tplan->total_cost = 1;\n", "sets total_cost from '1'"),
-                ("\tscan->startup_cost = 1;\n", "sets startup_cost from '1'")):
-            self.write("managed_scan.c", MANAGED.replace(target, prelude + write + target))
+                ("\tscan->startup_cost = 1;\n", "sets startup_cost from '1'"),
+                # bookkeeping, whatever its type or member is called
+                ("\tnote.total_cost = 3;\n", "sets total_cost from '3'"),
+                ("\tstate->notes.total_cost += 1;\n", "changes total_cost with '+='"),
+                ("\trel->notes.total_cost++;\n", "changes total_cost with '++'"),
+                ("\th->planned.total_cost = 1.0;\n", "sets total_cost from '1.0'"),
+                ("\tb->total_cost = 1.0;\n", "sets total_cost from '1.0'")):
+            self.write("managed_scan.c", MANAGED.replace(target, write + target))
             self.assert_flagged(f"managed_scan.c:{line}: {fragment}")
+        # An alias, of any declarator form, changes nothing.
+        self.append("managed_scan.c", "\ntypedef Path LakehouseNote, *LakehouseNotePtr;\n\n"
+                    "static void\nprobe(LakehouseNotePtr p)\n{\n\tp->total_cost = 1.0;\n}\n")
+        self.assert_flagged("sets total_cost from '1.0', not from the model's cost")
+
+    def test_each_model_value_is_declared_on_its_own(self):
+        self.edit("managed_scan.c", MADE,
+                  "\tLakehouseReadCost cost = lakehouse_read_cost(rel->rows, rel->pages), other;\n")
+        self.assert_flagged("managed_scan.c:10: declares more than one LakehouseReadCost")
+        # Parameters of a definition or a prototype are not declarations, and
+        # a comma inside the model's call is not a second variable.
+        self.write("managed_scan.c", "static CustomPath *make_path(PlannerInfo *root,\n"
+                   "\t\t\t\t\t\t\t LakehouseReadCost cost,\n\t\t\t\t\t\t\t RelOptInfo *rel);\n" + MANAGED)
+        self.assertEqual(self.problems(), [])
 
     def test_pointer_aliasing_passes_and_pins_the_declared_limit(self):
         # The docstring says text cannot see through a pointer to a cost. This
@@ -589,13 +422,14 @@ annotate(LakehouseManagedScanState *state, RelOptInfo *rel)
     def test_a_registry_entry_allows_exactly_its_tokens(self):
         registered = dict(guard.PRICES_OTHER_WORK)
         self.addCleanup(lambda: setattr(guard, "PRICES_OTHER_WORK", registered))
+        # The refused token sits on its own line, so the report names its line.
         self.write("helpers.c", "static void\ndiscount(Path *path)\n{\n"
-                  "\tpath->total_cost = path->rows * seq_page_cost;\n}\n")
+                  "\tpath->total_cost = path->rows;\n\tpath->rows *= seq_page_cost;\n}\n")
         guard.PRICES_OTHER_WORK = {("helpers.c", "discount"): ("a test site", ("seq_page_cost", "path cost write"))}
         self.assertEqual(self.problems(), [])
         guard.PRICES_OTHER_WORK = {("helpers.c", "discount"): ("a test site", ("path cost write",))}
         self.assertEqual(self.problems(), [
-            "helpers.c:4: discount may not use seq_page_cost (PRICES_OTHER_WORK allows ['path cost write'])"])
+            "helpers.c:5: discount may not use seq_page_cost (PRICES_OTHER_WORK allows ['path cost write'])"])
         guard.PRICES_OTHER_WORK = {("helpers.c", "discount"): ("a test site", ("seq_page_cost", "cpu_tuple_cost", "path cost write"))}
         self.assertEqual(self.problems(), [
             "helpers.c: discount no longer uses cpu_tuple_cost; remove it from PRICES_OTHER_WORK"])
@@ -604,6 +438,12 @@ annotate(LakehouseManagedScanState *state, RelOptInfo *rel)
         self.write("helpers.c", "static double *knob = &cpu_operator_cost;\n")
         self.assertEqual(self.problems(), [
             "helpers.c:1: names cpu_operator_cost at file scope; a read's cost comes from lakehouse_read_cost"])
+        # A bookkeeping member of a cost's name is pricing too, outside the registry.
+        self.write("helpers.c", "static void\ntally(Tally *t)\n{\n\tt->total_cost = 1;\n}\n")
+        self.assertEqual(self.problems(), [
+            "helpers.c:4: tally prices work outside the read model (writes path cost write); a read's "
+            "cost comes from lakehouse_read_cost, and other work is registered in PRICES_OTHER_WORK "
+            "(scripts/check_read_planning.py)"])
         self.write("helpers.c", "#define PRICE(p) ((p)->total_cost = 3)\n")
         self.assert_flagged("helpers.c:1: a macro assigns a path cost")
 
@@ -615,6 +455,11 @@ annotate(LakehouseManagedScanState *state, RelOptInfo *rel)
         self.assertEqual(self.problems(), [
             "helpers.c: discount is registered in PRICES_OTHER_WORK but prices nothing (or is gone); "
             "remove the entry"])
+        # A registered function that still exists but prices nothing is stale too.
+        guard.PRICES_OTHER_WORK = {("helpers.c", "idle"): ("a test site", ("seq_page_cost",))}
+        self.assertEqual(self.problems(), [
+            "helpers.c: idle is registered in PRICES_OTHER_WORK but prices nothing (or is gone); "
+            "remove the entry"])
 
     def test_the_model_including_a_face_fails_from_either_of_its_files(self):
         for name in guard.SHARED:
@@ -624,6 +469,31 @@ annotate(LakehouseManagedScanState *state, RelOptInfo *rel)
                 header = "lakehouse_fdw.h" if '"' in form else "lakehouse_tableam.h"
                 self.write(name, (SHARED_C if name.endswith(".c") else SHARED_H) + form + "\n")
                 self.assertEqual(self.problems(), [f"{name}: includes face header {header}"], form)
+
+    def test_a_face_header_is_refused_by_any_path_and_only_in_live_text(self):
+        name = guard.SHARED[1]
+        for form, header in (('#include "./lakehouse_fdw.h"', "lakehouse_fdw.h"),
+                             ('#include "../lakehouse/lakehouse_fdw.h"', "lakehouse_fdw.h"),
+                             ("#  include <lakehouse/lakehouse_tableam.h>", "lakehouse_tableam.h"),
+                             ('#if 0\n#include "lakehouse_fdw.h"\n#endif', "lakehouse_fdw.h")):
+            self.write(name, SHARED_H + form + "\n")
+            self.assertEqual(self.problems(), [f"{name}: includes face header {header}"], form)
+        for comment in ('/*\n#include "lakehouse_fdw.h"\n */', '// #include "lakehouse_fdw.h"'):
+            self.write(name, SHARED_H + comment + "\n")
+            self.assertEqual(self.problems(), [], comment)
+        # A name the guard cannot read is refused, not resolved.
+        self.write(name, SHARED_H + '#define FACE_H "lakehouse_fdw.h"\n#include FACE_H\n')
+        self.assertEqual(self.problems(), [
+            f"{name}:3: includes something other than a quoted or bracketed header name; "
+            "name the header"])
+
+    def test_main_exits_nonzero_exactly_when_there_are_problems(self):
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()) as err:
+            self.assertEqual(guard.main(["--root", str(self.root)]), 0)
+            self.write("lakehouse.h", "#define TC total_cost\n")
+            self.assertEqual(guard.main(["--root", str(self.root)]), 1)
+        self.assertIn("1 problems", err.getvalue())
+
 
 
 if __name__ == "__main__":
