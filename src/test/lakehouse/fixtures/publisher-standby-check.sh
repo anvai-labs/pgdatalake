@@ -21,6 +21,7 @@ DIR=${1:?usage: publisher-standby-check.sh <empty directory> <first port>}
 PORT=${2:?usage: publisher-standby-check.sh <empty directory> <first port>}
 STANDBY_PORT=$((PORT + 1))
 WAIT=${PUBLISHER_WAIT:-6}
+DB_USER=${PGUSER:-postgres}
 
 mkdir -m 700 "$DIR/socket"
 cleanup() {
@@ -30,18 +31,18 @@ cleanup() {
 trap cleanup EXIT
 
 q() {
-    psql -X -A -t -v ON_ERROR_STOP=1 -h "$DIR/socket" -p "$1" -U postgres -d postgres -c "$2"
+    psql -X -A -t -v ON_ERROR_STOP=1 -h "$DIR/socket" -p "$1" -U "$DB_USER" -d postgres -c "$2"
 }
 
 publishers() {
     q "$1" "SELECT count(*) FROM pg_stat_activity WHERE backend_type = 'lakehouse publisher'"
 }
 
-initdb -D "$DIR/primary" -A trust -U postgres --no-locale >/dev/null
+initdb -D "$DIR/primary" -A trust -U "$DB_USER" --no-locale >/dev/null
 pg_ctl -D "$DIR/primary" -l "$DIR/primary.log" \
     -o "-k $DIR/socket -p $PORT -c listen_addresses=''" -w start >/dev/null
 q "$PORT" "CREATE EXTENSION lakehouse" >/dev/null
-pg_basebackup -h "$DIR/socket" -p "$PORT" -U postgres -D "$DIR/standby" -R -X stream
+pg_basebackup -h "$DIR/socket" -p "$PORT" -U "$DB_USER" -D "$DIR/standby" -R -X stream
 chmod 700 "$DIR/standby"
 pg_ctl -D "$DIR/standby" -l "$DIR/standby.log" \
     -o "-k $DIR/socket -p $STANDBY_PORT -c listen_addresses=''" -w start >/dev/null

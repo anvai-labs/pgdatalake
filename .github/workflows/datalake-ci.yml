@@ -347,6 +347,9 @@ jobs:
           pg_ctl -D "$SCOPE_PGHOST/data" -l "$SCOPE_PGHOST/server.log" -o "-k $SCOPE_PGHOST -p $PGPORT -c listen_addresses='' -c shared_preload_libraries=lakehouse -c lakehouse.publisher_enabled=on -c lakehouse.publish_max_lag=2 -c lakehouse.publish_database=postgres" -w start
           SERVER_LOG="$SCOPE_PGHOST/server.log" sh src/test/lakehouse/fixtures/publisher-scope-check.sh
           pg_ctl -D "$SCOPE_PGHOST/data" -m fast -w stop
+          # a standby session cannot register the publisher (04b, 06i's hold)
+          mkdir -m 700 "$RUNNER_TEMP/standby-smoke"
+          sh src/test/lakehouse/fixtures/publisher-standby-check.sh "$RUNNER_TEMP/standby-smoke" 52597
           export PGHOST="$RUNNER_TEMP/cow-smoke" PGPORT=52592
           rust_target="$PWD/build/src/backend/access/lakehouse/rust-target"
           (

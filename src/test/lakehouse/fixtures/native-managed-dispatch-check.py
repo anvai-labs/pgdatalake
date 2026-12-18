@@ -308,6 +308,7 @@ def lost_tail(db, role, lookup, op, first, late, binding, generation, snapshot, 
                              input=dispatch(third, 1), env=dict(os.environ, PGAPPNAME="lost_tail"))
     assert refused.returncode and "ERROR:  55000:" in refused.stderr, refused.stderr
     assert f"snapshot {snapshot} on main holds rows this ledger cannot attribute" in refused.stderr, refused.stderr
+    assert "DETAIL:  A lost WAL tail may have left a carrier this ledger cannot name." in refused.stderr, refused.stderr
     assert sql(db, f"SELECT count(*) FROM {ATTEMPTS} WHERE operation_id = '{third}'") == "0"
     staged = sql(db, f"SELECT string_agg(published::text || ':' || coalesce(published_snapshot_id::text, '-'), "
                      f"',' ORDER BY seg_id) FROM {SEG} WHERE seg_id IN ({first}, {late})")

@@ -30,14 +30,18 @@ SELECT count(DISTINCT routine_name) AS newest_sql_objects
                          'table_auto_publish', 'legacy_publish_pending',
                          'ledger_drop_legacy_segments', 'refresh_distinct', 'cache_memory_stats');
 
--- 0.2's newest objects: adopt a bound carrier that a lost WAL tail orphaned,
--- and read the ledger's knowledge of main (04b, "A lost tail on a bound
--- table"), both restricted from PUBLIC.
+-- 0.2's newest objects: the ledger's knowledge of main, ordered by the
+-- sequence numbers of the verified proposals (04b, "A lost tail on a bound
+-- table"), all restricted from PUBLIC, and the table the trigger fills.
 SELECT proname, has_function_privilege('public', oid, 'EXECUTE') AS public_exec
   FROM pg_proc
- WHERE oid IN ('lakehouse.adopt_carried_publication(uuid, bigint, bigint, bigint, uuid)'::regprocedure,
-               'lakehouse.load_managed_publication_chain(uuid)'::regprocedure)
+ WHERE oid IN ('lakehouse.load_managed_publication_chain(uuid)'::regprocedure,
+               'lakehouse.proposal_sequence_number(bytea, bigint)'::regprocedure,
+               'lakehouse.record_publication_verified_recency()'::regprocedure)
  ORDER BY proname;
+SELECT tgname, tgenabled FROM pg_trigger
+ WHERE tgrelid = 'lakehouse.publication_claims'::regclass
+   AND tgname = 'publication_verified_recency';
 
 -- 1.32's newest objects: the ledger identity (spec 15 §4.3.1) and its
 -- accessor. A configuration SEQUENCE the script mints: the identity must

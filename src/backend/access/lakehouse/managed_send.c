@@ -86,7 +86,24 @@ typedef struct ManagedSendHold
 	int			sqlstate;
 	TransactionId intent_xid;
 	char		error[512];		/* the worker's refusal, for the launcher */
+	char		detail[512];	/* and its detail */
 } ManagedSendHold;
+
+/* Copy at most a buffer's worth of a message, whole characters only. */
+static void
+copy_message(char *buffer, Size size, const char *message)
+{
+	int			length;
+
+	if (message == NULL)
+	{
+		buffer[0] = '\0';
+		return;
+	}
+	length = pg_mbcliplen(message, strlen(message), size - 1);
+	memcpy(buffer, message, length);
+	buffer[length] = '\0';
+}
 
 typedef struct ManagedSendWork
 {
@@ -566,7 +583,8 @@ lakehouse_managed_send_hold_main(Datum main_arg)
 		MemoryContextSwitchTo(context);
 		edata = CopyErrorData();
 		hold->sqlstate = geterrcode();
-		strlcpy(hold->error, edata->message ? edata->message : "", sizeof(hold->error));
+		copy_message(hold->error, sizeof(hold->error), edata->message);
+		copy_message(hold->detail, sizeof(hold->detail), edata->detail);
 		FreeErrorData(edata);
 		FlushErrorState();
 		/* The worker's context is deleted below; do not sit in it. */
@@ -714,7 +732,8 @@ launch_managed_send_worker(FunctionCallInfo fcinfo, ManagedSendMode mode)
 		ereport(ERROR,
 				(errcode(hold->sqlstate),
 				 errmsg("%s", hold->error[0] ? hold->error :
-						"managed publication send worker refused the request")));
+						"managed publication send worker refused the request"),
+				 hold->detail[0] ? errdetail("%s", hold->detail) : 0));
 
 	if (mode == SEND_PREPARE && outcome == MANAGED_SEND_CARRIED)
 		result = DirectFunctionCall1(jsonb_in, CStringGetDatum(

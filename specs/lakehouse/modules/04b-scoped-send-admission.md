@@ -354,22 +354,29 @@ A bound send writes locally in this order:
 | — | The catalog commit: a carrier |
 | L4 | Finalization: the claim verifies and its members turn published |
 
-Where a lost tail ends decides the rest:
+Where a lost tail ends decides the rest. Installations at `0.1` behave as
+the third column says; from `0.2`, stage 1 below, as the fourth:
 
-| The tail ends | The ledger afterwards | Outcome today |
-| --- | --- | --- |
-| before L1 | The segments are gone with the tail and their ids are issued again | The carrier has no local evidence; the rows are sent again only if the application re-applies them |
-| between L1 and L2 | The segments are present and unclaimed | A new claim sends them again: duplicate rows |
-| between L2 and L3 | The claim is present and its attempt is not | The dispatcher sends the operation again: duplicate rows |
-| between L3 and L4 | The attempt is present | Lookup reconciliation finalizes it |
+| The tail ends | The ledger afterwards | Outcome at `0.1` | Outcome from `0.2` |
+| --- | --- | --- | --- |
+| before L1 | The segments are gone with the tail and their ids are issued again | The carrier has no local evidence; the rows are sent again only if the application re-applies them | Every later send to the table is refused by name until the operator recovers it |
+| between L1 and L2 | The segments are present and unclaimed | A new claim sends them again: duplicate rows | A new claim of exactly the carrier's members is confirmed at the carrier with no send; any other claim is refused by name |
+| between L2 and L3 | The claim is present and its attempt is not | The dispatcher sends the operation again: duplicate rows | The claim is confirmed at the carrier with no send |
+| between L3 and L4 | The attempt is present | Lookup reconciliation finalizes it | Unchanged |
 
 A bound carrier carries its operation id, `pgdatalake.input-sha256` (the
 digest of its whole member list) and
-`pgdatalake.manifest-list-sha256`, and no ledger and no segment. So in the
-first three cases nothing tells the dispatcher that the catalog already
-holds these rows.
+`pgdatalake.manifest-list-sha256`, and no ledger and no segment. So at
+`0.1` nothing in the first three cases tells the dispatcher that the
+catalog already holds these rows. From `0.2` the input digest does when a
+claim holds exactly the carrier's members, and otherwise the carrier is
+refused; stages 2 and 3 judge a carrier member by member.
 
-**Reads stop advancing in the same three cases.** The managed read
+**Reads stop advancing in the same three cases** at `0.1`, and from
+`0.2` in the cases the dispatcher refuses. A claim confirmed at a carrier
+verifies there with an attempt whose expected parent is the carrier's
+parent, so the managed read certifies that pin as it certifies any other.
+The managed read
 certifies each pin against local rows: exactly one attempt whose claim
 verified at that snapshot, whose expected parent is the pin before it and
 whose members hash to the claim's input digest
@@ -397,14 +404,17 @@ after a lost-tail recovery stands.
    retained ancestry ends. Only a carrier the bound transport stamped is
    judged, because that is what a lost tail orphans. One whose
    `pgdatalake.input-sha256` equals the claim's input digest already holds
-   exactly these members: the dispatcher finalizes against it with no POST,
-   records the evidence the tail took, and the pin becomes certified. Any
+   exactly these members: the dispatcher records the proposal that carrier
+   committed, as it records any proposal, and sends nothing; the lookup
+   role confirms it against the catalog, and the pin becomes certified. Any
    other on the way refuses the send with a named error. A carrier the
    bound transport did not stamp is passed over, as the send builds on it
    today ([15 §4.3.2](../15-staged-writes-and-caching.md#432-legacy-segments-beside-bound-relations-the-two-remaining-gaps-201)).
-   With one writer of bound carriers per table, 04a's prerequisite, and
-   no lost tail, every bound carrier above the anchor is verified in this
-   lineage and stops the walk, so the refusal cannot fire. A fixture must show that an ordinary send is never refused, that a
+   With one writer of bound carriers per table, 04a's prerequisite, no
+   lost tail, and a lineage enrolled with its anchor at or above every
+   earlier lineage's bound carriers, every bound carrier above the anchor
+   is verified in this lineage and stops the walk, so the refusal cannot
+   fire. A fixture must show that an ordinary send is never refused, that a
    carrier the transport did not stamp is passed over, and that a bound
    carrier this ledger cannot attribute is refused. This stage adds SQL and
    ships as the first `0.1` to `0.2` upgrade
@@ -439,36 +449,81 @@ after a lost-tail recovery stands.
    bullet "Recovery is not offered today, and this design does not invent
    it".
 
-**Stage 1 as built (2026-12-18).** Two functions in the `0.1` to `0.2`
-upgrade script carry it, and neither contacts the catalog.
-`lakehouse.load_managed_publication_chain(op)` returns the anchor of the
-claim's lineage and the most recent 512 snapshots that lineage verified on
-the table; the native job carries them, so both loads of one dispatch read
-the same chain. `lakehouse.adopt_carried_publication(op, generation,
-snapshot, parent, carrier_operation)` records, in one transaction, the
-attempt the tail took (an evidence body and its digest), the members
-published at the carrier and the claim verified there. It runs as its
-owner: grant EXECUTE to the dispatcher's role alone. The dispatcher's
-receipt is `adopted`, with the snapshot and the member count, and the
-prepare-only diagnostic reports `carried` and records nothing. A refusal is
-SQLSTATE `55000`, "managed publication is not sent: snapshot N on main
-holds rows this ledger cannot attribute", and the claim stays unsent. The
-judgment sits where `prepare` has loaded the table and before it writes an
-object, so an adoption costs one metadata read and no object write. A job
-from an installation below `0.2` carries no chain and is not judged.
+**Stage 1 as built (2026-12-18).** The `0.1` to `0.2` upgrade script
+carries it, and nothing in it contacts the catalog or grants a new
+privilege.
+
+- **The chain.** `lakehouse.load_managed_publication_chain(op)` returns
+  the anchor of the claim's lineage and the 512 most recent snapshots that
+  lineage verified on the table, ordered by their Iceberg sequence number
+  on `main`; snapshot ids are random and give no order. The table
+  `lakehouse.publication_verified_recency` holds one row per verified
+  publication: its lineage, its snapshot, and the sequence number of the
+  snapshot its retained proposal adds. A trigger writes it when
+  `finalize_publication` verifies a claim, and the upgrade backfills it
+  from the retained proposals of every claim verified before `0.2`. A
+  proposal that names no sequence number ranks last, and a row counts only
+  while its claim is still verified at that snapshot. The native job
+  carries the chain, so both loads of one dispatch read the same one.
+- **A carrier that holds the members.** `prepare` rebuilds the proposal
+  that committed the carrier: the staged-append request with the carrier
+  as its snapshot and the carrier's parent as the expected head. The
+  dispatcher records it through `lakehouse.authorize_publication_send`,
+  with that procedure's generation, send-binding, grant and fsync checks,
+  and never submits it; the Rust owner refuses to. The native receipt is
+  `carried`, with the intent's transaction id and the snapshot, and
+  `lookup_only`; the prepare-only diagnostic reports `carried` with the
+  snapshot and records nothing. The claim stays unverified until the
+  lookup role confirms the proposal against the catalog and the carrier's
+  manifest list, exactly as it confirms an attempt whose reply was lost.
+  The lookup accepts a proposal whose `pgdatalake.operation-id` names
+  another operation, which happens when the tail took the claim, because
+  `pgdatalake.input-sha256` must still equal this claim's input digest.
+- **A carrier this ledger cannot attribute.** The send is refused with
+  SQLSTATE `55000`, "managed publication is not sent: snapshot N on main
+  holds rows this ledger cannot attribute", and the claim stays unsent.
+
+The judgment sits where `prepare` has loaded the table and before it
+writes an object, so a carried claim costs the dispatcher one metadata
+read and no object write, and the lookup one metadata read and one
+manifest-list read. A job from an installation below `0.2` carries no
+chain and is not judged.
+
+**Changed at `0.2` (2026-12-18).** A lineage enrolled without an anchor on
+a table that already carries an earlier lineage's bound carriers sent its
+first publication on top of them at `0.1`. From `0.2` the walk meets those
+carriers, which nothing in this lineage verified and no anchor stops, and
+refuses the send: they cannot be told apart from carriers a lost tail
+orphaned. Enrol such a table with
+`enroll_managed_capture_with_anchor` at the current head.
+
+`0.2` also revokes `lakehouse.start_publisher()` from `PUBLIC`, and the
+function returns false while recovery is in progress, so a standby session
+cannot register a worker that would start at promotion, before 06i's hold.
 
 Acceptance. The
-[adoption fixture](../../../src/test/lakehouse/fixtures/publication-adopt-check.py)
-pins, without a catalog: six refusals that leave the operation unsent; the
-adoption and its idempotent repeat; the managed read certifying the carried
-pin, which read as unknown before it; and another lineage's publication on
-the same table staying out of the chain. The lost-tail scenario of the
+[chain fixture](../../../src/test/lakehouse/fixtures/publication-chain-check.py)
+pins, without a catalog, 601 verified publications whose newest has the
+smallest id: 301 verified at `0.1` and ordered by the upgrade, 300 at
+`0.2`, and one proposal with no sequence number. The chain keeps the
+newest 512 in order through its index, and another lineage's newer
+publication on the same table stays out of it. The lost-tail scenario of
+the
 [native dispatch fixture](../../../src/test/lakehouse/fixtures/native-managed-dispatch-check.py)
-rewinds a published table as a tail does, twice over: the native dispatcher
-adopts the carrier with the attempt lost and again with the claim lost, one
-metadata read each and no catalog write, and refuses a claim of other
-members by name. The Rust tests pin the judgment itself: an ordinary send
-and another writer's carrier are never refused.
+rewinds a published table as a tail does, twice over, with the attempt
+lost and again with the claim lost. Each time the prepare-only diagnostic
+reports `carried`, the dispatcher records the carrier's proposal and
+receipts `carried`, the claim stays unverified, and the lookup role
+verifies it, with no catalog write. A claim of other members is then
+refused by name. The
+[restart fixture](../../../src/test/lakehouse/fixtures/bound-publication-restart.py)
+runs the same recovery with the Rust worker. The
+[standby fixture](../../../src/test/lakehouse/fixtures/publisher-standby-check.sh)
+shows `start_publisher()` returning false on a standby with no worker
+before or after promotion, and true once promoted. The Rust tests pin the
+judgment itself: an ordinary send and another writer's carrier are never
+refused, and a carried proposal can be recorded and confirmed but not
+submitted.
 
 What stays open in every stage: a carrier whose snapshot has left the
 retained metadata; a database that shares one ledger by copy before a
