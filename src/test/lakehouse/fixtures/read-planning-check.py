@@ -15,12 +15,15 @@ function (`lakehouse_read_cost`).  Pinned here on each face:
     owner would read with other credentials) and a bare count(*), whose
     answer the face elides: that plan sends no load-table request, where a
     plain read's plan sends one for its statistics;
-  * the foreign face's strategies decline more than that on a count: every
-    count the count path serves, a count through a pulled-up view or
-    subquery included, in dynamic statistics and in metadata mode (#438;
-    fdw-dynamic-stats-check.py pins it).  The managed face keeps the
-    template's range-table test, so its count through a subquery is an
-    ordinary scan, sized like any other;
+  * a count is declined by each face's own test, and the two are not nested;
+    the template declines none.  The count path serves the bare aggregate,
+    keyed on the FROM clause (#438): the foreign face declines it, a count
+    through a pulled-up view or subquery included, in dynamic statistics and
+    in metadata mode (fdw-dynamic-stats-check.py pins that), and sizes a
+    wrapped count (count(*) + 1, a cast, a FILTER, DISTINCT, OFFSET), which
+    reads the rows.  The managed face keys on the range table: it declines
+    the wrapped counts too, and sizes a count through a subquery, an
+    ordinary scan there;
   * an empty snapshot still costs one page;
   * a partial read divides rows and run cost by the parallel divisor,
     workers + (1 - 0.3 * workers) with the leader participating (2.4 for the
@@ -232,6 +235,40 @@ def exercise_face(db, face, table, reader, receipt, calls):
     assert loads == (1, 0), (face, "planning loads: plain read, count(*)", loads)
     receipt[f"{face}_planning_loads_read_count"] = list(loads)
 
+    # Which counts are not sized is each face's own rule, and the two rules
+    # are not nested; the template declines no count of its own.  The count
+    # path serves the bare aggregate, keyed on the FROM clause (#438): a
+    # wrapped count reads the rows and is sized on the foreign face, and a
+    # count through a pulled-up subquery is not.  The managed face keys on
+    # the range table: a count through a subquery is an ordinary scan and is
+    # sized, and the wrapped counts take the shape's decline.  Sized: the
+    # snapshot's rows on the scan, from one load-table request to plan.
+    # Declined: no such request, and either no scan is planned (the count
+    # path answers it) or the scan carries another estimate.
+    def how_sized(query):
+        try:
+            rows = scan(db, query, table)[1]
+        except AssertionError:
+            rows = None
+        loads = planning_loads(db, calls, query)
+        if rows == ROWS and loads == 1:
+            return "sized"
+        if loads == 0 and rows != ROWS:
+            return "declined"
+        return rows, loads
+
+    counts = ("SELECT count(*) + 1 FROM {t}",
+              "SELECT coalesce(count(*), 0) FROM {t}",
+              "SELECT count(*)::text FROM {t}",
+              "SELECT count(*) FILTER (WHERE score > 0) FROM {t}",
+              "SELECT count(*) + 1 FROM {t} OFFSET 0",
+              "SELECT DISTINCT count(*) FROM {t}",
+              "SELECT count(*) FROM (SELECT * FROM {t}) s")
+    states = [how_sized(shape.format(t=table)) for shape in counts]
+    want = ["declined"] * 6 + ["sized"] if face == "managed" else ["sized"] * 6 + ["declined"]
+    assert states == want, (face, "counts: sized from the snapshot or declined", states)
+    receipt[f"{face}_counts_sized"] = [state == "sized" for state in states]
+
     # An empty snapshot still costs one page.
     empty = "empty" if face == "managed" else "fempty"
     _, rows, total, _ = scan(db, f"SELECT score FROM {empty}", empty)
@@ -351,11 +388,12 @@ def exercise_metadata(db, endpoint, calls, table_uuid, login, bound, receipt):
     # attachment, and neither estimate answers for it.  That is also why
     # "metadata mode only when dynamic statistics are off" has no plan of its
     # own to show: under dynamic statistics the dynamic sizer declines only a
-    # bound or scoped attachment, an inventory the reader cannot admit, a
-    # user without privileges on the table, or a count the count path serves.
-    # The first three leave the metadata estimate no answer either (the
-    # estimate is a scan session, and its gate is the superuser, who holds
-    # every privilege); the metadata sizer declines the fourth as well.
+    # count the count path serves, or, with the template's two, a bound or
+    # scoped attachment and a user without privileges on the table; the
+    # row source itself fails on an inventory the reader cannot admit.  The
+    # last three leave the metadata estimate no answer either (the estimate
+    # is a scan session, and its gate is the superuser, who holds every
+    # privilege); the metadata sizer declines the first as well.
     sql(db, f"""
         CREATE SERVER {bound} FOREIGN DATA WRAPPER lakehouse_fdw OPTIONS
             (endpoint '{endpoint}', warehouse 'smoke', s3_endpoint '{endpoint}',

@@ -11,7 +11,6 @@
 #include <limits.h>
 
 #include "miscadmin.h"
-#include "nodes/nodeFuncs.h"
 #include "optimizer/cost.h"
 #include "optimizer/optimizer.h"
 #include "optimizer/paths.h"
@@ -24,50 +23,6 @@
 double		lakehouse_plan_rows_scale = 1.0;
 double		lakehouse_plan_rows_max = 1e12;
 int			lakehouse_scan_parallelism = 4;
-
-static bool
-count_aggregate_walker(Node *node, void *context)
-{
-	if (node == NULL)
-		return false;
-	if (IsA(node, Aggref))
-	{
-		Aggref	   *agg = (Aggref *) node;
-
-		return agg->aggstar;
-	}
-	return expression_tree_walker(node, count_aggregate_walker, context);
-}
-
-/*
- * Is this parse a trivial SELECT count(*) over exactly one relation with
- * no quals? The FDW count-elision upper path sizes that shape as one row
- * itself, and its fixture pins the catalog LOAD count during count
- * fallback (spec 16): a plan-time metadata session would consume the
- * first stale LOAD and shift the observed reload sequence. Skip sizing
- * for that shape — the metadata is dead weight there. The managed face's
- * size (lakehouse_managed_rel_size) keys on this range-table test, through
- * the template's shared decline; the foreign face's sizers decline in
- * addition on fdw_trivial_count_of, the FROM clause the count path keys on
- * (spec 23 §4).
- */
-bool
-lakehouse_read_trivial_count(Query *parse)
-{
-	if (parse->commandType != CMD_SELECT || parse->hasAggs == false)
-		return false;
-	if (list_length(parse->rtable) != 1 || parse->jointree == NULL ||
-		list_length(parse->jointree->fromlist) != 1 ||
-		parse->jointree->quals != NULL ||
-		parse->groupClause != NIL || parse->havingQual != NULL)
-		return false;
-	if (!IsA(linitial(parse->jointree->fromlist), RangeTblRef))
-		return false;
-	if (list_length(parse->targetList) != 1)
-		return false;
-	return expression_returns_set((Node *) parse->targetList) == false &&
-		count_aggregate_walker((Node *) parse->targetList, NULL);
-}
 
 /*
  * Single shared rows -> relpages heuristic (100 rows/page, clamped to
@@ -88,13 +43,15 @@ lakehouse_relpages_from_rows(double rows)
  * template every face's sizing runs through.
  *
  * Shared declines: only a plain base relation, planned as the current user
- * (a view's owner would read with other credentials), and never for the
- * trivial count(*) shape (see lakehouse_read_trivial_count).  Then the
- * face's own declines and its row source; a count the operator's sanity cap
- * rejects keeps core's estimate.  On success rel->tuples and rel->pages are
- * set (~100 rows per page-equivalent); applying the quals is the face's
- * step, because core calls set_baserel_size_estimates at a different point
- * for each.
+ * (a view's owner would read with other credentials).  A count is not among
+ * them: each face declines the counts its own plan serves without a read,
+ * in its strategy's eligible step, because the two faces' count tests are
+ * not nested (the managed face's also takes a wrapped count, the foreign
+ * face's also a count through a pulled-up subquery).  Then the face's row
+ * source; a count the operator's sanity cap rejects keeps core's estimate.
+ * On success rel->tuples and rel->pages are set (~100 rows per
+ * page-equivalent); applying the quals is the face's step, because core
+ * calls set_baserel_size_estimates at a different point for each.
  */
 bool
 lakehouse_read_size(PlannerInfo *root, RelOptInfo *rel,
@@ -104,8 +61,7 @@ lakehouse_read_size(PlannerInfo *root, RelOptInfo *rel,
 	double		scaled;
 
 	if (rel->reloptkind != RELOPT_BASEREL ||
-		(OidIsValid(rel->userid) && rel->userid != GetUserId()) ||
-		lakehouse_read_trivial_count(root->parse))
+		(OidIsValid(rel->userid) && rel->userid != GetUserId()))
 		return false;
 	if (sizer->eligible != NULL && !sizer->eligible(root, rel, arg))
 		return false;

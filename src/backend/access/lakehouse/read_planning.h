@@ -9,7 +9,7 @@
  * read of the same snapshot must be sized and costed the same way whichever
  * face offers it; otherwise the planner picks different plans for identical
  * work.  This module owns that shared model.  Each face owns how a read is
- * offered (its path types), which relations it declines, where its row
+ * offered (its path types), which relations and counts it declines, where its row
  * count comes from (its snapshot rule), and its lifecycle (catalog sessions,
  * count elision; managed cut, staged rows, the copy-on-write overlay).
  *
@@ -49,9 +49,11 @@ extern int	lakehouse_scan_parallelism;
 /*
  * A face's sizing strategy.  Both callbacks receive the face's own argument.
  *
- * eligible		  Optional.  The face's declines beyond the shared ones (for
- *				  example a selector it cannot honour); false keeps core's
- *				  estimate.
+ * eligible		  Optional.  The face's declines beyond the shared ones: the
+ *				  counts its plan serves without a read (each face's own test;
+ *				  the template declines no count, and the two faces' tests are
+ *				  not nested), for example a selector it cannot honour; false
+ *				  keeps core's estimate.
  * snapshot_rows  Required.  The row count of the snapshot this face would
  *				  read; false when it cannot be answered without I/O the face
  *				  does not allow, which keeps core's estimate.
@@ -91,7 +93,6 @@ extern void lakehouse_read_cost_partial(Path *path, RelOptInfo *rel,
 										LakehouseReadCost cost,
 										const LakehousePartialShape *shape);
 
-extern bool lakehouse_read_trivial_count(Query *parse);
 extern BlockNumber lakehouse_relpages_from_rows(double rows);
 extern int	lakehouse_scan_worker_limit(void);
 extern double lakehouse_parallel_divisor(Path *path);

@@ -701,9 +701,12 @@ fdw_stats_rows(PlannerInfo *root, RelOptInfo *baserel, void *arg, int64 *rows)
  * estimate: that path answers from the manifests, so the table's size is
  * dead weight in either mode (spec 23 §4). fdw_trivial_count_of keys on the
  * FROM clause, as the count path does, so a count through a pulled-up view
- * or subquery is skipped too. The shared template's own decline
- * (lakehouse_read_trivial_count) is narrower: a managed table's count
- * through a subquery is an ordinary scan, and is sized.
+ * or subquery is skipped too. This is the foreign face's whole count
+ * decline: the shared template takes none. The managed face's
+ * (managed_is_trivial_count, the range-table test) is not nested in this
+ * one: it takes the count through a subquery, and not a wrapped count
+ * (count(*) + 1, a cast, a FILTER), which reads the rows and is sized
+ * here.
  */
 static bool
 fdw_count_elides(PlannerInfo *root, RelOptInfo *baserel)

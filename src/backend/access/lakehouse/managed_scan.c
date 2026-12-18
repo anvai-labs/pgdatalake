@@ -494,20 +494,68 @@ lakehouse_managed_retire_dominated_reads(RelOptInfo *rel)
 	rel->pathlist = kept;
 }
 
+static bool
+count_aggregate_walker(Node *node, void *context)
+{
+	if (node == NULL)
+		return false;
+	if (IsA(node, Aggref))
+	{
+		Aggref	   *agg = (Aggref *) node;
+
+		return agg->aggstar;
+	}
+	return expression_tree_walker(node, count_aggregate_walker, context);
+}
+
+/*
+ * Is this parse a trivial SELECT count(*) over exactly one relation with no
+ * quals, judged by its range table? The managed face's sizing declines that
+ * shape: a direct count is answered from the manifests, so the table's size
+ * is dead weight in it. Keyed on the range TABLE, the test needs exactly one
+ * entry: a pulled-up subquery or view leaves its dead entry behind, so a count
+ * through one of those is an ordinary scan here, and is sized. The test also
+ * takes a target list that merely holds a count(*) (count(*) + 1, a cast, a
+ * FILTER, DISTINCT, OFFSET), and those read the rows: this face's rule as it
+ * has stood. The foreign face declines by the count path's own test
+ * (fdw_trivial_count_of), which is not nested in this one: it takes the count
+ * through the subquery, and not the wrapped count. So the shared template
+ * declines no count, and each face declines its own.
+ */
+static bool
+managed_is_trivial_count(Query *parse)
+{
+	if (parse->commandType != CMD_SELECT || parse->hasAggs == false)
+		return false;
+	if (list_length(parse->rtable) != 1 || parse->jointree == NULL ||
+		list_length(parse->jointree->fromlist) != 1 ||
+		parse->jointree->quals != NULL ||
+		parse->groupClause != NIL || parse->havingQual != NULL)
+		return false;
+	if (!IsA(linitial(parse->jointree->fromlist), RangeTblRef))
+		return false;
+	if (list_length(parse->targetList) != 1)
+		return false;
+	return expression_returns_set((Node *) parse->targetList) == false &&
+		count_aggregate_walker((Node *) parse->targetList, NULL);
+}
+
 /*
  * The managed face's sizing strategy (read_planning.h, spec 19 §6.5): its
  * data is Iceberg, so the snapshot's record count sizes it exactly as the
  * foreign face's is sized, analyzed or not.  The snapshot is the scan's: the
  * attach row's pin when it has one, else the current snapshot (a managed
- * table takes no time-travel selector).  An inheritance parent and a
- * TABLESAMPLE read are declined.  The argument is the range-table entry.
+ * table takes no time-travel selector).  An inheritance parent, a
+ * TABLESAMPLE read and the trivial count(*) shape are declined.  The
+ * argument is the range-table entry.
  */
 static bool
 managed_size_eligible(PlannerInfo *root, RelOptInfo *rel, void *arg)
 {
 	RangeTblEntry *rte = (RangeTblEntry *) arg;
 
-	return !rte->inh && rte->tablesample == NULL;
+	return !rte->inh && rte->tablesample == NULL &&
+		!managed_is_trivial_count(root->parse);
 }
 
 static bool
