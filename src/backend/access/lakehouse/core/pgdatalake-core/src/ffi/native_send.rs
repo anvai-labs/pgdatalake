@@ -23,7 +23,7 @@ pub const PG_DATALAKE_NATIVE_SEND_MAX_ROWS: usize = 65_536;
 const MAX_DESCRIPTOR_BYTES: usize = 16 * 1024;
 /// The verified snapshots `lakehouse.load_managed_publication_chain` returns
 /// at most (its `LIMIT 512`).
-const MAX_CHAIN_ENTRIES: usize = 512;
+pub(crate) const MAX_CHAIN_ENTRIES: usize = 512;
 /// A full chain as jsonb renders it: every id at its widest, 20 characters,
 /// with its `", "` separator, the anchor, and the keys. 513 x 22 bytes is
 /// 11,286, so 12 KiB holds it with room.
@@ -32,7 +32,7 @@ const MAX_CHAIN_BYTES: usize = 12 * 1024;
 /// `MAX_DESCRIPTOR_BYTES`, and the chain; its other fields (operation id,
 /// generation, input digest, observation) take a few hundred bytes. A full
 /// chain therefore never crowds out a target that passes its own bound.
-const MAX_JOB_BYTES: usize = MAX_DESCRIPTOR_BYTES + MAX_CHAIN_BYTES + 1024;
+pub(crate) const MAX_JOB_BYTES: usize = MAX_DESCRIPTOR_BYTES + MAX_CHAIN_BYTES + 1024;
 const MAX_SCHEMA_BYTES: usize = 64 * 1024;
 
 /// Purpose-specific material copied from an independently approved send grant.

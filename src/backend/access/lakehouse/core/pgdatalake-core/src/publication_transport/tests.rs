@@ -9,6 +9,7 @@ use tiny_http::{Header, Method, Response, Server};
 
 use super::*;
 use crate::catalog::publication::{sha256, PublicationIdentity};
+use crate::ffi::{MAX_CHAIN_ENTRIES, MAX_JOB_BYTES};
 use crate::publication_worker::{
     prepare_publication_send, CarrierAhead, ClaimState, NativeSendAuthorization,
     PreparedManagedSend, PublicationChain, PublicationDispatchHint, PublicationDispatchMode,
@@ -746,6 +747,20 @@ fn native_prepare_owner_requires_exact_authorization_and_submits_once() {
     }
     input.request = request_bytes.as_ptr();
     input.request_len = request_bytes.len();
+    // The ledger names at most the 512 most recent snapshots its lineage
+    // verified; a job naming more is refused. The widest 513 still fit the
+    // job's byte bound, so the count is what refuses.
+    let mut oversized_chain = request.clone();
+    oversized_chain["chain"] = json!({
+        "verified": vec![i64::MIN; MAX_CHAIN_ENTRIES + 1],
+    });
+    let oversized_chain = serde_json::to_vec(&oversized_chain).unwrap();
+    assert!(oversized_chain.len() <= MAX_JOB_BYTES);
+    input.request = oversized_chain.as_ptr();
+    input.request_len = oversized_chain.len();
+    assert!(prepare(&input, &credentials).0.is_null());
+    input.request = request_bytes.as_ptr();
+    input.request_len = request_bytes.len();
     {
         let state = remote.state.lock().unwrap();
         assert!(state.reads.is_empty() && state.object_reads.is_empty());
@@ -802,6 +817,22 @@ fn native_prepare_owner_requires_exact_authorization_and_submits_once() {
     assert_eq!(refused, PgDatalakeNativeSendStatus::ManagedSendRefused);
     assert!(mismatched.is_null());
     assert_eq!(remote.state.lock().unwrap().posts, [] as [Value; 0]);
+
+    // Control for the chain bound: the same job with 512 prepares, because
+    // none of those snapshots is on main and nothing the ledger verified or
+    // its anchor stops the walk.
+    let mut bounded_chain = request.clone();
+    bounded_chain["chain"] = json!({
+        "verified": vec![i64::MIN; MAX_CHAIN_ENTRIES],
+    });
+    let bounded_chain = serde_json::to_vec(&bounded_chain).unwrap();
+    input.request = bounded_chain.as_ptr();
+    input.request_len = bounded_chain.len();
+    let (mut control, _) = prepare(&input, &credentials);
+    assert!(!control.is_null());
+    unsafe { pg_datalake_drop_managed_send(&raw mut control) };
+    input.request = request_bytes.as_ptr();
+    input.request_len = request_bytes.len();
 
     let (mut owner, exact) = prepare(&input, &credentials);
     assert!(!owner.is_null());
