@@ -8,10 +8,13 @@ make no claim that the two faces run at the same speed.
 
 ## Method
 
-- One database holds both faces of the 29 SF10 TPC-DS tables. Schema `fdw`
-  holds the foreign tables. Schema `managed` holds managed twins created
-  with the exact column types (`format_type(atttypid, atttypmod)`, 451
-  columns, none differing) and attached with `lakehouse.attach_table`.
+- One database holds both faces of the rig's 29 SF10 foreign tables: the 24
+  TPC-DS tables, plus five rig-only variants that these queries do not read
+  (`catalog_returns_cr2`, `customer_c`, `date_dim_d`, `store_sales_full`,
+  `web_returns_wr2`). Schema `fdw` holds the foreign tables. Schema `managed`
+  holds managed twins created with the exact column types
+  (`format_type(atttypid, atttypmod)`; 451 columns across the 29 tables,
+  none differing) and attached with `lakehouse.attach_table`.
   Neither is analyzed; `stats_source = dynamic` sizes both from the
   snapshot.
 - Two arms differ only in `search_path`. `tpcds_sweep.py` interleaves them

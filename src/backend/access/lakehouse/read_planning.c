@@ -121,8 +121,9 @@ lakehouse_read_size(PlannerInfo *root, RelOptInfo *rel,
 
 /*
  * The cost of one serial read of a relation: the only scan cost formula.
- * It is also used before paths exist, for CTE costing.  Startup is free (the
- * read streams); the run is page-equivalents of I/O plus a per-row decode.
+ * Besides the two faces' path builders, prefer_grouping (grouped_membership.c)
+ * prices a producer's read with it.  Startup is free (the read streams); the
+ * run is page-equivalents of I/O plus a per-row decode.
  */
 LakehouseReadCost
 lakehouse_read_cost(double rows, BlockNumber pages)
