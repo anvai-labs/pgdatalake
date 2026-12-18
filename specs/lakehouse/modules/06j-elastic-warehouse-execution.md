@@ -59,8 +59,10 @@ documentation. Four findings carry the decision.
    ([cgroup v2](https://docs.kernel.org/admin-guide/cgroup-v2.html)).
    ECS on Fargate does not support `sharedMemorySize`
    ([ECS LinuxParameters](https://docs.aws.amazon.com/AmazonECS/latest/APIReference/API_LinuxParameters.html))
-   and documents only ephemeral task storage of 20–200 GiB, with no
-   instance store ([Fargate task storage](https://docs.aws.amazon.com/AmazonECS/latest/developerguide/fargate-task-storage.html)).
+   and offers no instance store: a task has 20–200 GiB of ephemeral
+   storage ([Fargate task storage](https://docs.aws.amazon.com/AmazonECS/latest/developerguide/fargate-task-storage.html))
+   plus at most one new EBS volume, deleted when the task exits by default
+   ([ECS EBS volumes](https://docs.aws.amazon.com/AmazonECS/latest/developerguide/ebs-volumes.html)).
    Whether ECS on EC2 group-kills on OOM is not documented; the
    measurements below include it.
 
@@ -150,9 +152,12 @@ gates decide it; **Deferred** means decided after a named measurement.
    pool port would gain a class per member: `holder` (local NVMe or a
    sized volume, in the affinity ring, with `lakehouse.memory_budget` on)
    and `cold` (no retained cache, never in the ring). The warm floor is made
-   of holders; burst capacity may be cold. On ECS and EKS, holders run on
-   EC2-backed capacity with instance storage; cold readers may run on
-   Fargate. Until 06i adopts this, the port's liveness-only guarantee
+   of holders; burst capacity may be cold. On ECS and EKS, the warm floor
+   prefers EC2-backed capacity with instance storage. A Fargate task with
+   an attached EBS volume meets the holder definition, but the volume is
+   new and empty at task start, so a replacement holder starts cold; the
+   start-cost measurement decides whether Fargate holders join the floor.
+   Cold readers may run on Fargate. Until 06i adopts this, the port's liveness-only guarantee
    stands.
 4. **Container-derived totals (seam 9).** A holder starts only if its
    configured cache totals plus a declared reserve for untracked memory
@@ -203,7 +208,7 @@ backend or moves to one per-node reader service.
 | What does a shared hit cost? | 200 KiB range hits through today's socket copy, through a shared mapping and from a process heap, at 1, 4 and 16 concurrent readers. |
 | Does a decoded-batch cache earn its memory? | Intra-statement reuse ratio of decoded batches in workers against leaders on the SF10 set. |
 | How far does hit rate drop on resize? | Hit rate per minute across N→N+1 and N→N−1 holders with lazy refill, including units spanning several holders. |
-| What does a new reader cost to start? | Time to ready, catalog, manifest and footer fetch, and data fill, on Fargate and on EC2. |
+| What does a new reader cost to start? | Time to ready, catalog, manifest and footer fetch, and data fill, on Fargate (ephemeral and attached EBS) and on EC2 with instance storage. |
 | What is the blast radius? | An induced OOM in one backend on ECS on EC2, on Fargate and on EKS: processes killed, cache tiers surviving, disk-tier re-index time. |
 | Can parallel query run within Fargate's `/dev/shm`? | `/dev/shm` size per platform version; parallel hash join under `posix` and `sysv`. |
 
