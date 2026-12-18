@@ -57,20 +57,20 @@ documentation. Four findings carry the decision.
    after any backend is killed ([PostgreSQL](https://www.postgresql.org/docs/current/kernel-resources.html)).
    Shared memory is charged to the cgroup that creates it
    ([cgroup v2](https://docs.kernel.org/admin-guide/cgroup-v2.html)).
-   ECS on Fargate rejects `sharedMemorySize` and `tmpfs`
+   ECS on Fargate does not support `sharedMemorySize`
    ([ECS LinuxParameters](https://docs.aws.amazon.com/AmazonECS/latest/APIReference/API_LinuxParameters.html))
-   and offers ephemeral storage without instance-store NVMe
-   ([Fargate task storage](https://docs.aws.amazon.com/AmazonECS/latest/developerguide/fargate-task-storage.html)).
+   and documents only ephemeral task storage of 20–200 GiB, with no
+   instance store ([Fargate task storage](https://docs.aws.amazon.com/AmazonECS/latest/developerguide/fargate-task-storage.html)).
    Whether ECS on EC2 group-kills on OOM is not documented; the
    measurements below include it.
 
 PostgreSQL's process model remains a compatibility boundary: its executor,
 memory contexts, error handling and catalogs are not thread-safe, and no
-threaded PostgreSQL has been committed. pg_duckdb runs every call back
-into PostgreSQL on the backend's main thread under a lock, and since its
-[PR #1155](https://github.com/duckdb/pg_duckdb/pull/1155) DuckDB threads
-queue such calls rather than make them
-([CONTRIBUTING](https://github.com/duckdb/pg_duckdb/blob/main/CONTRIBUTING.md)).
+threaded PostgreSQL has been committed. pg_duckdb dispatches every call
+into PostgreSQL to the backend's main thread
+([CONTRIBUTING](https://github.com/duckdb/pg_duckdb/blob/main/CONTRIBUTING.md));
+before its [PR #1155](https://github.com/duckdb/pg_duckdb/pull/1155), its
+Postgres scans called PostgreSQL directly from worker threads.
 21a's rule, that only the backend main thread touches PostgreSQL APIs, is
 the boundary this module keeps.
 
@@ -103,7 +103,9 @@ the boundary this module keeps.
 
 Each seam is a place where the product shape crosses a contract. Status:
 **Built** means in code; **Specified** means in a Proposed module, not
-built; **Missing** means no module holds it.
+built; **Missing** means no module holds it; **Refine** means a module
+holds it but this module changes it; **Gated** means another module's
+gates decide it; **Deferred** means decided after a named measurement.
 
 | # | Seam | Status | Where | What remains |
 | --- | --- | --- | --- | --- |
@@ -118,7 +120,7 @@ built; **Missing** means no module holds it.
 | 9 | Container-derived memory totals | **Missing** | 21a sizes from settings | Check totals against `memory.max`. |
 | 10 | Platform check of shared memory and local storage | **Missing** | none | Entrypoint check before the postmaster starts. |
 | 11 | Process, thread and reader-service arms | Refine | 21a Experiment | Add a per-node service arm and container metrics. |
-| 12 | Decoded-batch cache above the byte cache | Refine | none specified | Admit only under the ledger and on measured reuse. |
+| 12 | Decoded-batch cache above the byte cache | Refine | 06h F5 (retained batches outside the cap) | Admit only under the ledger and on measured reuse. |
 | 13 | Shared cache tier across nodes | Deferred | none | Decide after seam 7 is measured. |
 | 14 | Exchange between executors | Gated | 01k gates, ProximaDB ADR-103 | No change. |
 
@@ -154,9 +156,11 @@ built; **Missing** means no module holds it.
    stands.
 4. **Container-derived totals (seam 9).** A holder starts only if its
    configured cache totals plus a declared reserve for untracked memory
-   fit inside the container's `memory.max`; otherwise the host refuses to
-   start it and logs the applied totals against the limit. A cold reader
-   logs the same comparison and starts.
+   fit inside the container's `memory.max`; otherwise the image entrypoint
+   or the operator refuses to start it. The extension only logs the
+   applied totals against `memory.max` at start and never refuses there,
+   because a preloaded library must not fail the postmaster. A cold
+   reader starts after the same comparison.
 5. **Platform check (seam 10).** `dynamic_shared_memory_type` is fixed at
    postmaster start, so the image entrypoint or the operator checks the
    size of `/dev/shm` before starting PostgreSQL. Where it cannot hold the
@@ -181,8 +185,9 @@ built; **Missing** means no module holds it.
    its epoch or minting a new unit under a new attempt epoch, and the host
    still certifies exactly-once coverage (06i, 01k). With Decision 4 in
    force, a holder's tracked cache memory cannot by itself push the
-   container past `memory.max`; untracked memory remains bounded only by
-   its declared reserve.
+   container past `memory.max`. Untracked memory is not enforced: the
+   declared reserve is an estimate checked at start, so untracked use can
+   still OOM-kill a holder (the blast-radius measurement covers it).
 
 ## Measurements that settle the open choices
 
@@ -209,7 +214,7 @@ backend or moves to one per-node reader service.
 | Warm floor plus burst; no per-query functions for PostgreSQL hosts | 06j | none | ADR-103 D6/D11 warm worker pool | sizes the floor | would size the floor | Proposed |
 | Affinity routing by a projection of 21a identity | 06j | key and host routing | would key on ScanUnit objects | implements in wake and admission | would implement in its coordinator | Proposed |
 | Holder and cold reader classes | 06i on adoption | none | none | implements in the stateless pool | would implement | Proposed amendment |
-| Container-derived totals; entrypoint shared-memory check | 06j | start-time check | own runtime | entrypoint and limits | own runtime | Proposed |
+| Container-derived totals and shared-memory check, refused by the entrypoint | 06j | start-time log | own runtime | entrypoint and limits | own runtime | Proposed |
 | Executor stays in processes; helpers behind 21a gates | 21a | 21a gates | own threads | none | none | Proposed |
 | Decoded-batch cache only under the ledger | 06h F5, 21a on adoption | 21a ledger | none | none | none | Proposed amendment |
 | Shared cache tier across nodes | 06j | deferred | deferred | deferred | deferred | Deferred |
