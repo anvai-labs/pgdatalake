@@ -29,10 +29,12 @@ reflect different sequences in this history.
 | **M4 Maintenance, scalability and observability** · 08, 10, 15, 16, 19 and modules 02a, 08 | **Partial.** Query, table and column telemetry, cache counters, conditional pruning, sampling and two correlated-aggregate rewrites exist. The performance runner can retain DNF results. Local read-node qualification reached four pods under controlled workloads. | Close cancellation and memory accounting, retention-aware expiry and compaction, telemetry attribution and ingest pressure. Qualify the complete pinned comparison and the seven-day mixed-load soak. Fleet capacity needs sustained load with useful completion and cost. |
 | **M5 Additional integrations** · 11, 12, 14 and modules 07, 09a, 10 | **Design and backlog.** Heap CDC and marketplace bindings have module contracts. V3 DV consumption has fixture evidence. | Verify consumer checkpoints, supported V3 writes, engine boundaries and marketplace artifact promotion on their own profiles. Order proposals after the preceding correctness and capacity work. |
 
-The earlier implementation review and reassessment retain evidence about
-their historical baselines. Use this matrix and the module specifications
-for current scope. Keep the module acceptance cases and their receipts
-linked to the runtime revision. [Original review](13-implementation-review.md) ·
+The matrix above is the 2026-11-27 review's observation. The
+[milestone status tables](12-roadmap.md#milestone-status) hold the current
+state. The earlier implementation review and reassessment retain evidence
+about their historical baselines. Use the module specifications for scope,
+and keep the module acceptance cases and their receipts linked to the
+runtime revision. [Original review](13-implementation-review.md) ·
 [Historical reassessment](16-release-reassessment-and-scale.md) ·
 [Owners and integration contracts](modules/README.md)
 
@@ -90,8 +92,11 @@ for parallel admission.
 
 ## Gantt planning view
 
-Durations below are planning estimates in working days, starting on
-2026-11-30 for illustration. They assume two engineers can work on reader
+The Gantt chart, and the PERT graph with its table below, are the
+2026-11-27 review's illustration. They are kept as that record and are no
+longer maintained ([roadmap](12-roadmap.md#superseded)). Durations below are
+planning estimates in working days, starting on 2026-11-30 for illustration.
+They assume two engineers can work on reader
 and publisher foundations concurrently, the local fixture stack remains
 available, and a hosted test environment is approved before the external
 drill. Hosted access and production SLOs have no committed date. The
@@ -156,3 +161,5 @@ complete comparable measurements. [Core release gates](modules/08a-core-release-
 ## Superseded
 
 2026-12-17 · The analytics row asked for p95/p99 with sample counts. RULES §10 caps timing runs at three samples per arm; p95/p99 apply to operational distributions only.
+
+2026-12-18 · This audit called its matrix the current scope and its schedule the delivery schedule. Both record the 2026-11-27 review. The [roadmap's milestone status tables](12-roadmap.md#milestone-status) hold the current state, and calendar estimates were retired there.

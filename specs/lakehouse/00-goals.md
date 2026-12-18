@@ -36,7 +36,10 @@
    detectable, never silent.
 5. **All four storage targets are first-class:** S3 (and S3-compatible: **MinIO**,
    R2 via endpoint override), Azure ADLS Gen2, GCS. Same feature set everywhere;
-   MinIO is the default dev/test target.
+   MinIO is the default dev/test target. *(State on 2026-12-18: S3 and
+   S3-compatible storage are the qualified target. ADLS Gen2 and GCS are
+   proposed adapters, and the core builds no transport for them yet.
+   [Milestone status](12-roadmap.md#milestone-status))*
 6. **Upstream-forkable.** The delta against upstream postgres stays as small,
    reviewable, and rebase-friendly as possible (see [RULES.md](RULES.md)).
 7. **Strict Iceberg conformance.** Target the current Iceberg **v3** table spec
