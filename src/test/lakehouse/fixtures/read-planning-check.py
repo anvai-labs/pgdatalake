@@ -12,9 +12,10 @@ function (`lakehouse_read_cost`).  Pinned here on each face:
   * lakehouse.plan_rows_scale scales the rows (and the pages with them);
   * lakehouse.plan_rows_max declines a snapshot ABOVE it, and only above it;
   * the template declines a relation planned as another user (a view's
-    owner would read with other credentials) and a bare count(*), whose
-    answer the face elides: that plan sends no load-table request, where a
-    plain read's plan sends one for its statistics;
+    owner would read with other credentials); a bare count(*) is declined
+    by each face's own test (the next bullet) and its answer elided: that
+    plan sends no load-table request, where a plain read's plan sends one
+    for its statistics;
   * a count is declined by each face's own test, and the two are not nested;
     the template declines none.  The count path serves the bare aggregate,
     keyed on the FROM clause (#438): the foreign face declines it, a count

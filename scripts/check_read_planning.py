@@ -51,10 +51,11 @@ types. It fails when:
     lakehouse_read_cost_partial; lakehouse_managed_price_plain_reads must
     call lakehouse_read_cost;
   - a macro in a face or in a lakehouse header assigns a path cost, names a
-    cost member (`startup_cost`, `total_cost`) at all, aliases one of the
-    cost names (its body is just `total_cost`), builds a path with a core
-    constructor, pastes tokens (`##`), or, taking parameters, contains any
-    assignment or an increment;
+    cost member (`startup_cost`, `total_cost`) or a core coster at all (an
+    object-like macro could alias a coster and call it through the alias),
+    aliases one of the cost names (its body is just `total_cost`), builds a
+    path with a core constructor, pastes tokens (`##`), or, taking
+    parameters, contains any assignment or an increment;
   - a lakehouse header writes a cost member, builds a path with a core
     constructor, or holds a model value, in an inline function or anywhere
     else;
@@ -100,7 +101,7 @@ MODEL = "lakehouse_read_cost"
 COST_FIELDS = ("startup_cost", "total_cost")
 
 
-def _core_costers():
+def _core_coster_names():
     """The costers core declares in its cost header."""
     try:
         text = (REPO / COST_HEADER).read_text()
@@ -111,10 +112,15 @@ def _core_costers():
         r"\b((?:cost|initial_cost|final_cost)_[a-z_0-9]+)\s*\(", text, re.M)))
     if len(names) < 20:
         raise SystemExit(f"check_read_planning: cannot read core's costers from {COST_HEADER}")
-    return re.compile(r"\b(" + "|".join(names) + r")\s*\(")
+    return names
 
 
-CORE_COSTERS = _core_costers()
+_CORE_COSTER_NAMES = _core_coster_names()
+CORE_COSTERS = re.compile(r"\b(" + "|".join(_CORE_COSTER_NAMES) + r")\s*\(")
+# A coster's name without its parenthesis: an object-like macro can alias one
+# (`#define C cost_seqscan`) and call it through the alias, where the call rule
+# sees no coster. A macro body may not name one at all.
+CORE_COST_NAMES = re.compile(r"\b(" + "|".join(_CORE_COSTER_NAMES) + r")\b")
 
 
 def _core_constructors():
@@ -352,6 +358,10 @@ def check_macros(name, code, problems):
         if constructor:
             problems.append(f"{where}: a macro builds a path core prices "
                             f"({constructor.group(1)})")
+        coster = CORE_COST_NAMES.search(body)
+        if coster:
+            problems.append(f"{where}: a macro names a core coster ({coster.group(1)}); "
+                            f"read costs come from {MODEL} in read_planning.c")
         if "##" in text:
             problems.append(f"{where}: a macro pastes tokens; a cost name cannot be "
                             f"assembled here")
@@ -521,6 +531,11 @@ def check_other(name, code, problems, registered):
         if COST_WRITE.search(macro.group(0)):
             problems.append(f"{name}:{line_of(code, macro.start())}: a macro assigns a "
                             f"path cost; read costs come from {MODEL} in read_planning.c")
+        coster = CORE_COST_NAMES.search(macro.group(0))
+        if coster:
+            problems.append(f"{name}:{line_of(code, macro.start())}: a macro names a core "
+                            f"coster ({coster.group(1)}); read costs come from {MODEL} in "
+                            f"read_planning.c")
     found = functions(code)
     check_model_values(name, without_macros(code), functions(without_macros(code)), problems)
     rest = code

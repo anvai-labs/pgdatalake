@@ -674,6 +674,26 @@ spool(double rows)
                    "\tcost.total_cost = 10.0 * pages;\n\treturn cost;\n}\n")
         self.assertEqual(self.problems(), [])
 
+    def test_a_macro_may_not_name_a_core_coster(self):
+        # An object-like macro aliases a coster; the call through the alias
+        # shows no coster name, so the macro body itself is refused.
+        line = MANAGED.count("\n") + 2
+        self.write("managed_scan.c", MANAGED + "\n#define C cost_seqscan\nC\n\t(path, NULL, NULL, NULL);\n")
+        self.assert_flagged(f"managed_scan.c:{line}: a macro names a core coster (cost_seqscan)")
+        self.write("managed_scan.c", MANAGED)
+        self.write("lakehouse.h", "#define C cost_seqscan\n")
+        self.assert_flagged("lakehouse.h:1: a macro names a core coster (cost_seqscan)")
+        self.write("lakehouse.h", "/* cpu_tuple_cost is core's */\n")
+        self.write("helpers.c", "#define C initial_cost_hashjoin\n")
+        self.assert_flagged("helpers.c:1: a macro names a core coster (initial_cost_hashjoin)")
+        (self.lake / "helpers.c").unlink()
+        # A function-like macro whose body calls one is refused too, and a
+        # lookalike name is not a core coster.
+        self.write("managed_scan.c", MANAGED + "\n#define C(x) cost_seqscan(x)\n")
+        self.assert_flagged("a macro names a core coster (cost_seqscan)")
+        self.write("managed_scan.c", MANAGED + "\n#define C my_cost_seqscan\n")
+        self.assertEqual(self.problems(), [])
+
     def test_main_exits_nonzero_exactly_when_there_are_problems(self):
         with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()) as err:
             self.assertEqual(guard.main(["--root", str(self.root)]), 0)
