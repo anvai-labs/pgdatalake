@@ -21,6 +21,18 @@ use crate::publication_worker::{
 pub const PG_DATALAKE_NATIVE_SEND_MAX_BYTES: usize = 8 * 1024 * 1024;
 pub const PG_DATALAKE_NATIVE_SEND_MAX_ROWS: usize = 65_536;
 const MAX_DESCRIPTOR_BYTES: usize = 16 * 1024;
+/// The verified snapshots `lakehouse.load_managed_publication_chain` returns
+/// at most (its `LIMIT 512`).
+const MAX_CHAIN_ENTRIES: usize = 512;
+/// A full chain as jsonb renders it: every id at its widest, 20 characters,
+/// with its `", "` separator, the anchor, and the keys. 513 x 22 bytes is
+/// 11,286, so 12 KiB holds it with room.
+const MAX_CHAIN_BYTES: usize = 12 * 1024;
+/// The job embeds the target the grant approved, bounded on its own by
+/// `MAX_DESCRIPTOR_BYTES`, and the chain; its other fields (operation id,
+/// generation, input digest, observation) take a few hundred bytes. A full
+/// chain therefore never crowds out a target that passes its own bound.
+const MAX_JOB_BYTES: usize = MAX_DESCRIPTOR_BYTES + MAX_CHAIN_BYTES + 1024;
 const MAX_SCHEMA_BYTES: usize = 64 * 1024;
 
 /// Purpose-specific material copied from an independently approved send grant.
@@ -107,8 +119,14 @@ unsafe fn bounded_json<T: serde::de::DeserializeOwned>(
 unsafe fn prepare_native_send(
     input: &PgDatalakeNativeSendInputs,
 ) -> Option<Result<PreparedManagedSend, WorkerFailure>> {
-    let request: NativeSendRequest =
-        bounded_json(input.request, input.request_len, MAX_DESCRIPTOR_BYTES)?;
+    let request: NativeSendRequest = bounded_json(input.request, input.request_len, MAX_JOB_BYTES)?;
+    if request
+        .chain
+        .as_ref()
+        .is_some_and(|chain| chain.verified.len() > MAX_CHAIN_ENTRIES)
+    {
+        return None;
+    }
     let columns: Vec<NativeSendColumn> =
         bounded_json(input.schema, input.schema_len, MAX_SCHEMA_BYTES)?;
     let credentials = input.credentials.as_ref()?;
@@ -346,4 +364,25 @@ pub unsafe extern "C" fn pg_datalake_submit_managed_send(
         }
     }))
     .unwrap_or(ManagedSendUnknown)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{MAX_CHAIN_BYTES, MAX_CHAIN_ENTRIES};
+    use crate::publication_worker::PublicationChain;
+
+    /// The widest chain the SQL can return, rendered as jsonb renders it,
+    /// fits its stated bound and parses back whole.
+    #[test]
+    fn a_full_chain_of_the_widest_ids_fits_its_bound() {
+        let widest = i64::MIN.to_string();
+        let verified = vec![widest.as_str(); MAX_CHAIN_ENTRIES].join(", ");
+        let rendered = format!(r#"{{"anchor": {widest}, "verified": [{verified}]}}"#);
+        assert!(rendered.len() <= MAX_CHAIN_BYTES, "{}", rendered.len());
+        let chain: PublicationChain = serde_json::from_str(&rendered).unwrap();
+        assert_eq!(
+            (chain.anchor, chain.verified.len()),
+            (Some(i64::MIN), MAX_CHAIN_ENTRIES)
+        );
+    }
 }

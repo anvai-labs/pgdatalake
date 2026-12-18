@@ -1017,6 +1017,64 @@ mod tests {
         );
     }
 
+    /// 04b, "A lost tail on a bound table": a proposal rebuilt from a carrier
+    /// may name the operation a lost tail took, so the operation id no longer
+    /// binds it to the claim. The input digest does, and alone: a claim of
+    /// another operation accepts the proposal with the same digest and refuses
+    /// it with any other.
+    #[test]
+    fn retained_proposal_binds_to_the_claim_by_input_digest() {
+        use crate::catalog::publication::{sha256, AuthorizedPublication};
+
+        let mock = Mock::new(vec![]);
+        let catalog = mock.catalog();
+        let mut base = load_result(100).metadata.unwrap();
+        base.partition_specs
+            .push(crate::catalog::metadata::PartitionSpec {
+                spec_id: 0,
+                fields: vec![],
+            });
+        let digest = [7; 32];
+        let carrier_operation = PublicationIdentity {
+            operation_id: uuid::Uuid::from_u128(43),
+            table_uuid: base.table_uuid,
+            input_digest: digest,
+        };
+        let mut snapshot = snap(101, Some(100));
+        snapshot.sequence_number = Some(2);
+        let prepared = catalog
+            .prepare_staged_append(
+                &["ns"],
+                "t",
+                &base,
+                snapshot,
+                carrier_operation,
+                sha256(b"sealed manifest list"),
+            )
+            .unwrap();
+        let claim = |input_digest: [u8; 32]| AuthorizedPublication {
+            identity: PublicationIdentity {
+                operation_id: uuid::Uuid::from_u128(44),
+                input_digest,
+                ..carrier_operation
+            },
+            expected_parent: Some(100),
+            snapshot_id: 101,
+            request_digest: prepared.request_digest(),
+            request_body: prepared.request_body(),
+        };
+        assert!(claim(digest).matches_retained_request());
+        assert!(claim(digest).decode().is_some());
+        for other in [[0; 32], [8; 32], {
+            let mut near = digest;
+            near[31] ^= 1;
+            near
+        }] {
+            assert!(!claim(other).matches_retained_request(), "{other:?}");
+            assert!(claim(other).decode().is_none(), "{other:?}");
+        }
+    }
+
     #[test]
     fn staged_lookup_keeps_nonmatching_evidence_unresolved() {
         use crate::catalog::publication::{sha256, AuthorizedPublication, PublicationLookup};

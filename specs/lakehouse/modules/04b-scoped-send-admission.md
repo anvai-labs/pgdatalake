@@ -419,6 +419,18 @@ after a lost-tail recovery stands.
    carrier this ledger cannot attribute is refused. This stage adds SQL and
    ships as the first `0.1` to `0.2` upgrade
    script.
+   *(Superseded 2026-12-18, two sentences of the decision merged in #432.
+   It read "the dispatcher finalizes against it with no POST, records the
+   evidence the tail took, and the pin becomes certified", and "With one
+   writer of bound carriers per table, 04a's prerequisite, every bound
+   carrier on the way is this ledger's own, so the refusal cannot fire".
+   Review of the first build (#437) found that finalizing on the
+   dispatcher's word certified a pin with no catalog evidence: any role
+   able to record the adoption could certify a snapshot the catalog does
+   not hold. Confirmation therefore stays with the lookup role, as for a
+   lost reply. The second sentence missed a lineage enrolled with no
+   anchor on a table that already carries an earlier lineage's bound
+   carriers; its first send is refused.)*
 2. **Stamps.** A new bound carrier also carries
    `pgdatalake.send-ledger-id`, `pgdatalake.send-segment-ids` and
    `pgdatalake.send-segment-digests`: the ledger's identity, its members,

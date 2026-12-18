@@ -18,7 +18,7 @@ import uuid
 from publication_fixture import HDR, SEG, sql
 
 ENDPOINT = "http://127.0.0.1:9/catalog"
-TOP = 1_000_000
+TOP = 9_000_000_000_000_000_000  # snapshot ids are 19 digits in practice
 KEPT = 512
 
 
@@ -106,21 +106,35 @@ def run(db):
     order = (f"SELECT verified_snapshots = ARRAY(SELECT ({TOP} - s)::bigint FROM generate_series(599, "
              f"{600 - KEPT}, -1) s) FROM lakehouse.load_managed_publication_chain('{op}')")
     assert sql(db, order) == "t"
+    # The job carries the chain as load_native_send_scope renders it; a full
+    # chain of 19-digit ids stays inside the 12 KiB the native parse allows
+    # it (MAX_CHAIN_BYTES), beside the target's own bound.
+    rendered = int(sql(db, "SELECT length(jsonb_build_object('anchor', anchor_snapshot, "
+                           "'verified', to_jsonb(verified_snapshots))::text) "
+                           f"FROM lakehouse.load_managed_publication_chain('{op}')"))
+    assert rendered <= 12 * 1024, rendered
 
     # The other lineage's view, read through its verified publication's claim.
     other = ("SELECT anchor_snapshot || '|' || verified_snapshots::text "
              f"FROM lakehouse.load_managed_publication_chain('{other_op}')")
     assert sql(db, other) == f"{anchor}|{{6001}}", sql(db, other)
 
-    # The chain reads its index, not every verified publication.
-    plan = sql(db, "EXPLAIN (COSTS OFF) SELECT snapshot_id FROM "
+    # The index can supply the chain's order without a sort, so a ledger
+    # of any size need not read every verified publication. Statistics
+    # decide whether the planner prefers it on a small table, so the check
+    # analyses first and takes the alternatives away; it is the same on
+    # every run, whatever autovacuum has done.
+    plan = sql(db, "ANALYZE lakehouse.publication_verified_recency;\n"
+                   "SET enable_seqscan = off; SET enable_bitmapscan = off; SET enable_sort = off;\n"
+                   "EXPLAIN (COSTS OFF) SELECT snapshot_id FROM "
                    "lakehouse.publication_verified_recency r "
                    f"WHERE authority_id = '{authority}' AND table_uuid = '{table}' "
                    f"AND incarnation_id = '{incarnation}' "
                    "ORDER BY sequence_number DESC NULLS LAST LIMIT 512")
-    assert "publication_verified_recent" in plan, plan
-    print(f"chain: verified=601 kept={KEPT} newest={newest} smallest_id_first=yes "
-          "backfilled=301 unordered_last=yes other_lineage_excluded=yes catalog_requests=0")
+    assert "Index Scan using publication_verified_recent" in plan and "Sort" not in plan, plan
+    print(f"chain: verified=601 kept={KEPT} newest={newest} smallest_id_first=yes chain_bytes={rendered} "
+          "backfilled=301 unordered_last=yes other_lineage_excluded=yes index_order=yes "
+          "catalog_requests=0")
 
 
 if __name__ == "__main__":
