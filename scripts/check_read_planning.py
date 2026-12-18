@@ -16,9 +16,14 @@ What this check is: a lexical tripwire over the C sources. It reads the text
     rules: create_foreignscan_path must be given cost.startup_cost and
     cost.total_cost, and create_foreign_upper_path, the count path's flat
     cost, exactly the pair registered in FLAT_PATH_COSTS;
-  - a face writes a path cost (a member startup_cost or total_cost) in any
-    way other than a plain `=` from the model's value. `*=`, `+=` and `++`
-    count as writes;
+  - a face writes a path cost in any way other than a plain `=` from the
+    model's value. `*=`, `+=` and `++` count as writes. A path cost is a
+    write to a member startup_cost or total_cost through `->` or `.` into
+    the member that holds a path, a plan, a scan or a join, or through a
+    variable the function declares as a Plan or as a type named `...Path`,
+    `...Scan` or `...Join`, and anything the text does not show to be
+    something else. A bookkeeping struct with a member of that name is not
+    a path;
   - a face writes a LakehouseReadCost: a variable of that type is assigned
     only by `= lakehouse_read_cost(...)`, its members are never assigned, it
     is never initialized from anything else, and no compound literal of the
@@ -26,9 +31,13 @@ What this check is: a lexical tripwire over the C sources. It reads the text
     `cost` of another type is not touched;
   - a face calls lakehouse_read_cost with anything but a relation's own
     `x->rows` and `x->pages`: the model's inputs are not adjusted per face;
-  - a face's entry point stops going through the model, in its own live body:
-    a call elsewhere in the file, inside `#if 0` or inside `if (0) { ... }`
-    does not count. lakehouse_GetForeignRelSize and
+  - a face's entry point stops going through the model, in its own live body.
+    A call elsewhere in the file, or in dead code, does not count. Dead code
+    is a conditional directive whose condition is a constant false (`#if 0`),
+    the branch after the `#else` of one whose condition is a constant true,
+    and the body of an `if`, `while` or `for` whose condition is a constant
+    false (`0`, `false`, `0 == 1`, `!1`), braced or not.
+    lakehouse_GetForeignRelSize and
     lakehouse_managed_rel_size must call lakehouse_read_size;
     lakehouse_GetForeignPaths and lakehouse_managed_set_rel_pathlist must
     call lakehouse_read_cost, lakehouse_read_partial_shape and
@@ -44,13 +53,17 @@ What this check is: a lexical tripwire over the C sources. It reads the text
     token a listed function is not allowed, or at file scope. Each listed
     function's allowed tokens must all still be used, so the registry stays
     exact;
-  - read_planning.c or read_planning.h includes a face's header
-    (dependencies point from the faces to the model, never back).
+  - read_planning.c or read_planning.h includes a face's header, in the
+    quoted or the angle-bracket form (dependencies point from the faces to
+    the model, never back).
 
 What it is not: a proof. Text cannot see through a pointer or memcpy to a
 cost, a name built at run time, a macro that expands into another file's
 macro, or code reached by an edit to a core header (which the core allowlist
-guards separately). It also finds a function by PostgreSQL's layout (the
+guards separately). It reads a condition only when it is constant: one that
+names anything (`0 && x`, `sizeof(int) == 0`) is live text to it, and so are
+an `#ifdef` and code that control flow makes unreachable (an early return, a
+goto). It also finds a function by PostgreSQL's layout (the
 name at the start of a line, the brace after the parameters), which the
 pre-commit pgindent check enforces. The behavioural proof of the model is in
 the tests: managed_fdw_parity (regress) and read-planning-check.py (CI) hold
@@ -58,6 +71,7 @@ both faces to the model's numbers.
 """
 
 import argparse
+import ast
 from pathlib import Path
 import re
 import sys
@@ -158,9 +172,22 @@ COMPOUND_LITERAL = re.compile(r"\(\s*LakehouseReadCost\s*\)\s*\{")
 MODEL_CALL = re.compile(r"\s*" + MODEL + r"\s*\(")
 MACRO = re.compile(r"^[ \t]*#[ \t]*define\b(?:[^\n\\]|\\.)*", re.M | re.S)
 DIRECTIVE = re.compile(r"^[ \t]*#[^\n]*(?:\\\n[^\n]*)*", re.M)
-DEAD_IF = re.compile(r"^[ \t]*#[ \t]*if[ \t]+(?:0|false)[ \t]*$", re.M)
-CONDITIONAL = re.compile(r"^[ \t]*#[ \t]*(if|ifdef|ifndef|elif|else|endif)\b", re.M)
-DEAD_BLOCK = re.compile(r"\bif\s*\(\s*(?:0|false)\s*\)\s*\{")
+CONDITIONAL = re.compile(r"^[ \t]*#[ \t]*(if|ifdef|ifndef|elif|else|endif)\b([^\n]*)", re.M)
+CONDITION = re.compile(r"\b(if|while)\s*\(")
+FOR = re.compile(r"\b(for)\s*\(")
+INCLUDE = re.compile(r'^[ \t]*#[ \t]*include\s*[<"]([^>"]+)[>"]', re.M)
+# A declaration: a type name, an optional star, a variable, then one of these.
+# Each name is a whole word: `note;` is not a type `not` and a variable `e`.
+DECLARATION = re.compile(r"(?<![\w.>])([A-Za-z_]\w*)\b\s*\*?\s*([A-Za-z_]\w*)\s*(?=[=;,)\[])")
+# A path, a plan, a scan or a join: in the name of a type or of the member
+# that holds it.
+PATH_LIKE = ("Path", "Plan", "Scan", "Join")
+PATH_LIKE_LOWER = tuple(word.lower() for word in PATH_LIKE)
+# A variable followed by nothing but member links and subscripts.
+CHAIN = re.compile(r"\s*(?:[A-Za-z_]\w*)?\s*(?:(?:->|\.)\s*[A-Za-z_]\w+\s*|\[\s*[^\]]*\]\s*)*")
+OPERATORS = (ast.And, ast.Or, ast.Not, ast.USub, ast.UAdd, ast.Invert, ast.Add, ast.Sub,
+             ast.Mult, ast.Div, ast.FloorDiv, ast.Mod, ast.BitAnd, ast.BitOr, ast.BitXor,
+             ast.LShift, ast.RShift, ast.Eq, ast.NotEq, ast.Lt, ast.LtE, ast.Gt, ast.GtE)
 TOKEN = re.compile(
     r'//[^\n]*|/\*.*?\*/|"(?:\\.|[^"\\\n])*"|\'(?:\\.|[^\'\\\n])*\'',
     re.DOTALL,
@@ -198,31 +225,136 @@ def matching(code, start, opener, closer):
     return len(code)
 
 
-def without_dead_code(code):
-    """Blank `#if 0 ... #endif` (up to its #else) and `if (0) { ... }` blocks."""
-    pos = 0
-    while True:
-        opened = DEAD_IF.search(code, pos)
-        if opened is None:
-            break
-        depth, end = 1, len(code)
-        for directive in CONDITIONAL.finditer(code, opened.end()):
-            kind = directive.group(1)
+def constant(expression):
+    """The value of a condition built only from integer literals, true and
+    false, parentheses, and comparison, boolean and arithmetic operators.
+    None when it names anything: an identifier, a call, a sizeof."""
+    text = re.sub(r"\btrue\b", "True", expression)
+    text = re.sub(r"\bfalse\b", "False", text)
+    text = re.sub(r"(?<=\d)[uUlL]+\b", "", text)          # a literal's suffix
+    text = text.replace("&&", " and ").replace("||", " or ")
+    text = re.sub(r"!(?!=)", " not ", text)
+    bare = re.sub(r"\b0[xX][0-9a-fA-F]+\b", "", text)
+    bare = re.sub(r"\b(?:True|False|and|or|not)\b", "", bare)
+    if re.search(r"[A-Za-z_]", bare):
+        return None
+    try:
+        tree = ast.parse(text.strip(), mode="eval")
+        value = eval(compile(tree, "<condition>", "eval"), {"__builtins__": {}}, {})
+    except (SyntaxError, ValueError, ZeroDivisionError, TypeError):
+        return None
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.boolop, ast.operator, ast.unaryop, ast.cmpop)):
+            continue							# an operator, checked with its node
+        if isinstance(node, (ast.BoolOp, ast.UnaryOp)):
+            if not isinstance(node.op, OPERATORS):
+                return None
+        elif isinstance(node, ast.BinOp):
+            if not isinstance(node.op, OPERATORS):
+                return None
+        elif isinstance(node, ast.Compare):
+            if any(not isinstance(op, OPERATORS) for op in node.ops):
+                return None
+        elif isinstance(node, ast.Constant):
+            if not isinstance(node.value, (int, bool)):
+                return None
+        elif not isinstance(node, ast.Expression):
+            return None
+    return bool(value)
+
+
+def blank_dead_directives(code):
+    """Blank the lines of every conditional-directive branch that cannot run:
+    after an `#if` whose condition is a constant false, and after the `#else`
+    of one whose condition is a constant true."""
+    lines = code.split("\n")
+    live = []
+    stack = []							# per open directive: parent live, a branch surely taken, this live
+    for line in lines:
+        directive = CONDITIONAL.match(line)
+        if directive:
+            kind, rest = directive.group(1), directive.group(2)
             if kind in ("if", "ifdef", "ifndef"):
-                depth += 1
-            elif kind == "endif":
-                depth -= 1
-                if depth == 0:
-                    end = directive.end()
-                    break
-            elif depth == 1:						# elif or else: live again
-                end = directive.start()
-                break
-        code = blank(code, opened.start(), end)
-        pos = end
-    for dead in reversed(list(DEAD_BLOCK.finditer(code))):
-        code = blank(code, dead.start(), matching(code, dead.end() - 1, "{", "}"))
+                parent = all(entry[2] for entry in stack)
+                value = constant(rest) if kind == "if" else None
+                stack.append([parent, value is True, parent if value is None else value])
+            elif stack:
+                parent, taken, _ = stack[-1]
+                if kind == "elif":
+                    value = constant(rest) if parent and not taken else None
+                    stack[-1][2] = parent and not taken and (value is None or value)
+                    stack[-1][1] = taken or value is True
+                elif kind == "else":
+                    stack[-1][2] = parent and not taken
+                    stack[-1][1] = True
+                else:					# endif
+                    stack.pop()
+        live.append(all(entry[2] for entry in stack))
+    return "\n".join(line if runs else re.sub(r"[^\n]", " ", line)
+                     for line, runs in zip(lines, live))
+
+
+def split_top_level(text, separator):
+    """`text` cut at each `separator` that sits outside every bracket."""
+    parts, depth, current = [], 0, ""
+    for char in text:
+        if char in "([{":
+            depth += 1
+        elif char in ")]}":
+            depth -= 1
+        if char == separator and depth == 0:
+            parts.append(current)
+            current = ""
+        else:
+            current += char
+    parts.append(current)
+    return parts
+
+
+def statement_end(code, start):
+    """Offset just past the statement that starts at `start`."""
+    if code[start] == "{":
+        return matching(code, start, "{", "}")
+    depth = 0
+    for index in range(start, len(code)):
+        if code[index] in "([{":
+            depth += 1
+        elif code[index] in ")]}":
+            depth -= 1
+        elif code[index] == ";" and depth == 0:
+            return index + 1
+    return len(code)
+
+
+def blank_dead_statements(code):
+    """Blank the body of every `if`, `while` and `for` whose condition is a
+    constant false, braced or not. A `do` statement's body runs once: its
+    `while (0)` is left alone. The conditions are visited from the end, so
+    that blanking a body moves nothing an earlier one refers to."""
+    conditions = sorted(list(CONDITION.finditer(code)) + list(FOR.finditer(code)),
+                        key=lambda match: match.start(), reverse=True)
+    for match in conditions:
+        open_paren = match.end() - 1
+        close = matching(code, open_paren, "(", ")") - 1
+        condition = code[open_paren + 1:close]
+        if match.group(1) == "for":
+            header = split_top_level(condition, ";")
+            if len(header) != 3:
+                continue
+            condition = header[1]
+        elif match.group(1) == "while" and code[:match.start()].rstrip().endswith("}"):
+            continue						# the tail of a do statement
+        if constant(condition) is not False:
+            continue
+        start = close + 1 + (len(code[close + 1:]) - len(code[close + 1:].lstrip()))
+        if start < len(code):
+            code = blank(code, start, statement_end(code, start))
     return code
+
+
+def without_dead_code(code):
+    """Blank the code that cannot run (see `constant`)."""
+    return blank_dead_statements(blank_dead_directives(code))
 
 
 def functions(code):
@@ -275,13 +407,52 @@ def writes_to(variable):
         rf"|(\+\+|--)\s*{variable}\s*{member}")							# 4: a member incremented
 
 
-def pricing_tokens(code):
-    """Every place `code` prices something: (offset, kind, token)."""
+def declared_types(text):
+    """The variables a function declares, each with every type name it is
+    declared with in that function."""
+    types = {}
+    for type_name, variable in DECLARATION.findall(text):
+        types.setdefault(variable, []).append(type_name)
+    return types
+
+
+def where_it_declares(params, body):
+    """A function's parameters and its body, as text to read declarations
+    from. The closing parenthesis is put back, so that the last parameter
+    does not run into the body's brace."""
+    return params + ")\n" + body
+
+
+def writes_path_or_plan(code, offset, types):
+    """Whether the cost-member write at `offset` is made into a path or a
+    plan: through the member that holds one (a path, a plan, a scan or a
+    join), or through a variable this function declares as one. Anything the
+    text does not show to be something else counts."""
+    start = max(code.rfind(char, 0, offset) for char in ";{}") + 1
+    prefix = code[start:offset].strip()
+    if not CHAIN.fullmatch(prefix):
+        return True					# a cast, a call, an index: nothing says this is not a path
+    links = re.findall(r"(?:->|\.)\s*([A-Za-z_]\w*)", prefix)
+    if links and any(word in links[-1].lower() for word in PATH_LIKE_LOWER):
+        return True					# cpath->path, cscan->scan.plan, rel->cheapest_total_path
+    base = re.match(r"\s*([A-Za-z_]\w*)", prefix)
+    declared = types.get(base.group(1)) if base else None
+    if not declared:
+        return True					# not a variable this function declares
+    return any(type_name == "Plan" or type_name.endswith(PATH_LIKE)
+               for type_name in declared)
+
+
+def pricing_tokens(code, types=None):
+    """Every place `code` prices something: (offset, kind, token). With
+    `types`, a cost member written through something that is neither a path
+    nor a plan is not a write."""
     tokens = []
     for pattern, kind in ((COST_PARAMETERS, "names"), (CORE_COSTERS, "calls"),
                           (PATH_CONSTRUCTOR, "builds")):
         tokens += [(m.start(), kind, m.group(1)) for m in pattern.finditer(code)]
-    tokens += [(m.start(), "writes", "path cost write") for m in COST_WRITE.finditer(code)]
+    tokens += [(m.start(), "writes", "path cost write") for m in COST_WRITE.finditer(code)
+               if types is None or writes_path_or_plan(code, m.start(), types)]
     return sorted(tokens)
 
 
@@ -349,7 +520,16 @@ def check_face(name, code, problems):
             problems.append(f"{name}:{line}: builds a path core prices ({constructor}); a "
                             f"read's cost comes from {MODEL}")
 
+    spans = [(start, end, declared_types(where_it_declares(params, body)))
+             for start, end, params, _, body in found.values()]
     for match in COST_WRITE.finditer(code):
+        enclosing = {}
+        for start, end, types in spans:
+            if start <= match.start() < end:
+                for variable, names in types.items():
+                    enclosing.setdefault(variable, []).extend(names)
+        if not writes_path_or_plan(code, match.start(), enclosing):
+            continue
         field = match.group(1) or match.group(6)
         operator = match.group(2) or match.group(4) or match.group(5)
         line = line_of(code, match.start())
@@ -397,6 +577,12 @@ def check_face(name, code, problems):
                 problems.append(f"{name}: {function} does not call {call} (read_planning.c)")
 
 
+def params_of(function, found):
+    """The parameters and the body of `function`, where its variables are declared."""
+    _, _, params, _, body = found[function]
+    return where_it_declares(params, body)
+
+
 def check_other(name, code, problems, registered):
     for macro in MACRO.finditer(code):
         if COST_WRITE.search(macro.group(0)):
@@ -405,7 +591,7 @@ def check_other(name, code, problems, registered):
     found = functions(code)
     rest = code
     for function, (start, end, _, body_start, body) in found.items():
-        tokens = pricing_tokens(body)
+        tokens = pricing_tokens(body, declared_types(params_of(function, found)))
         rest = blank(rest, start, end)
         if not tokens:
             continue
@@ -470,7 +656,7 @@ def check(root):
         if not shared.is_file():
             problems.append(f"{name}: shared read-planning module missing")
             continue
-        for header in re.findall(r'^\s*#\s*include\s+"([^"]+)"', shared.read_text(), re.M):
+        for header in INCLUDE.findall(shared.read_text()):
             if header in FACE_HEADERS:
                 problems.append(f"{name}: includes face header {header}")
     return problems

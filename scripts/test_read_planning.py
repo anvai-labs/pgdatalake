@@ -76,6 +76,8 @@ SHARED_C = '#include "postgres.h"\n#include "read_planning.h"\n'
 SHARED_H = '#include "postgres.h"\n'
 PLAIN_WRITE = "\tpath->total_cost = cost.total_cost;\n"
 MODEL_CALL = "\tcost = lakehouse_read_cost(rel->rows, rel->pages);\n"
+SIZED = "\tif (lakehouse_read_size(root, rel, &sizer, &id))\n\t\treturn;\n"
+CALL_SIZE = "\t\tlakehouse_read_size(root, rel, &sizer, &id);\n"
 MADE = "\tLakehouseReadCost cost = lakehouse_read_cost(rel->rows, rel->pages);\n"
 
 
@@ -287,6 +289,108 @@ spool(double rows)
             "#else\n\tcost = lakehouse_read_cost(rel->rows, rel->pages);", "#else\n\tcost = lakehouse_read_cost(rel->rows * 0.9, rel->pages);")))
         self.assert_flagged("calls lakehouse_read_cost with ['rel->rows * 0.9', 'rel->pages']")
 
+    def test_dead_bodies_of_every_shape_satisfy_no_entry_point(self):
+        dead = [
+            "\twhile (0)\n\t{\n" + CALL_SIZE + "\t}\n",
+            "\twhile (false)\n" + CALL_SIZE,
+            "\tfor (; 0;)\n\t{\n" + CALL_SIZE + "\t}\n",
+            "\tfor (i = 0; 1 == 1 && 0; i++)\n" + CALL_SIZE,
+            "\tif (0)\n" + CALL_SIZE,
+            "\tif (0 == 1)\n\t{\n" + CALL_SIZE + "\t}\n",
+            "\tif (!1)\n" + CALL_SIZE,
+            "\tif (false)\n\t\t{\n" + CALL_SIZE + "\t\t}\n\telse\n\t\treturn;\n",
+            "#if 1\n\treturn;\n#else\n" + CALL_SIZE + "#endif\n",
+            "#if 0 == 1\n" + CALL_SIZE + "#endif\n",
+            "#if 0\n" + CALL_SIZE + "#else\n\treturn;\n#endif\n",
+            "#if 1\n\treturn;\n#elif 1\n\treturn;\n#else\n" + CALL_SIZE + "#endif\n",
+            "#if 0\n\t;\n#elif 0\n" + CALL_SIZE + "#endif\n",
+            "#if 0\n\t;\n#elif 1 == 2\n" + CALL_SIZE + "#else\n\treturn;\n#endif\n",
+            "#if 0\n\t;\n#elif 1\n\treturn;\n#else\n" + CALL_SIZE + "#endif\n",
+            "#if 0\n#if 1\n" + CALL_SIZE + "#endif\n#endif\n",
+        ]
+        for body in dead:
+            self.write("fdw_plan.c", FDW.replace(SIZED, body))
+            self.assertEqual(self.problems(), [
+                "fdw_plan.c: lakehouse_GetForeignRelSize does not call lakehouse_read_size "
+                "(read_planning.c)"], body)
+
+    def test_what_is_not_known_to_be_dead_still_counts(self):
+        live = [
+            "\twhile (x)\n\t{\n" + CALL_SIZE + "\t}\n",
+            "\tfor (;;)\n\t{\n" + CALL_SIZE + "\t}\n",
+            "\tif (0 && x)\n\t{\n" + CALL_SIZE + "\t}\n",
+            "\tif (sizeof(int) == 0)\n" + CALL_SIZE,
+            "\tdo {\n" + CALL_SIZE + "\t} while (0);\n",
+            "#ifdef X\n" + CALL_SIZE + "#endif\n",
+            "#ifdef X\n#else\n" + CALL_SIZE + "#endif\n",
+            "#if X\n#elif Y\n#else\n" + CALL_SIZE + "#endif\n",
+            "#if 1\n" + CALL_SIZE + "#endif\n",
+            "#if 0\n\t;\n#elif X\n" + CALL_SIZE + "#endif\n",
+            "#if 0\n\t;\n#elif 0\n\t;\n#else\n" + CALL_SIZE + "#endif\n",
+        ]
+        for body in live:
+            self.write("fdw_plan.c", FDW.replace(SIZED, body))
+            self.assertEqual(self.problems(), [], body)
+
+    def test_a_bookkeeping_member_named_like_a_cost_is_not_a_path(self):
+        self.append("managed_scan.c", """
+typedef struct
+{
+\tdouble\t\ttotal_cost;
+\tint\t\t\tnote;
+} LakehouseNote;
+
+static void
+annotate(LakehouseManagedScanState *state, RelOptInfo *rel)
+{
+\tLakehouseNote\tnote;
+\tLakehouseNote\t*held = &note;
+
+\tnote.total_cost = 3;
+\tstate->notes.total_cost += 1;
+\trel->notes.total_cost++;
+}
+""")
+        self.assertEqual(self.problems(), [])
+
+    def test_a_cost_written_into_any_path_or_plan_is_a_path_cost(self):
+        target = "\tcpath = make_path(root, rel, cost);\n"
+        prelude = ("\tCustomPath *cpath = makeNode(CustomPath);\n"
+                   "\tCustomScan *cscan = makeNode(CustomScan);\n"
+                   "\tRelOptInfo *rel = root->simple_rel_array[1];\n"
+                   "\tPlan *plan = &cscan->scan.plan;\n"
+                   "\tScan *scan = &cscan->scan;\n")
+        line = MANAGED[:MANAGED.index(target)].count("\n") + prelude.count("\n") + 1
+        for write, fragment in (
+                ("\tcpath->path.total_cost *= 0.9;\n", "changes total_cost with '*='"),
+                ("\t((Path *) lfirst(lc))->total_cost = 1;\n", "sets total_cost from '1'"),
+                ("\tget_path(rel)->total_cost = 1;\n", "sets total_cost from '1'"),
+                ("\trel->cheapest_total_path->total_cost = 1;\n", "sets total_cost from '1'"),
+                ("\tcscan->scan.plan.total_cost = 1;\n", "sets total_cost from '1'"),
+                ("\tcscan->scan.total_cost = 1;\n", "sets total_cost from '1'"),
+                ("\tplan->total_cost = 1;\n", "sets total_cost from '1'"),
+                ("\tscan->startup_cost = 1;\n", "sets startup_cost from '1'")):
+            self.write("managed_scan.c", MANAGED.replace(target, prelude + write + target))
+            self.assert_flagged(f"managed_scan.c:{line}: {fragment}")
+
+    def test_pointer_aliasing_passes_and_pins_the_declared_limit(self):
+        # The docstring says text cannot see through a pointer to a cost. This
+        # is that limit, pinned so that a tightening of the guard is a choice.
+        self.edit("managed_scan.c", PLAIN_WRITE,
+                  "\t\tdouble *alias = &path->total_cost;\n\n" + PLAIN_WRITE +
+                  "\t\t*alias = cost.total_cost * 0.5;\n")
+        self.assertEqual(self.problems(), [])
+
+    def test_a_missing_face_or_module_is_reported(self):
+        (self.lake / "fdw_plan.c").unlink()
+        self.assertIn("fdw_plan.c: face planning file missing", self.problems())
+        self.write("fdw_plan.c", FDW)
+        (self.lake / guard.SHARED[0]).unlink()
+        (self.lake / guard.SHARED[1]).unlink()
+        self.assertEqual(self.problems(), [
+            "read_planning.c: shared read-planning module missing",
+            "read_planning.h: shared read-planning module missing"])
+
     def test_a_function_with_its_brace_on_the_signature_line_is_checked(self):
         self.append("managed_scan.c", "\nstatic void shave(Path *p) { p->total_cost *= 0.9; }\n")
         self.assert_flagged("managed_scan.c:36: changes total_cost with '*='")
@@ -391,10 +495,12 @@ spool(double rows)
 
     def test_the_model_including_a_face_fails_from_either_of_its_files(self):
         for name in guard.SHARED:
-            self.write(guard.SHARED[0], SHARED_C)
-            self.write(guard.SHARED[1], SHARED_H)
-            self.write(name, (SHARED_C if name.endswith(".c") else SHARED_H) + '#include "lakehouse_fdw.h"\n')
-            self.assertEqual(self.problems(), [f"{name}: includes face header lakehouse_fdw.h"])
+            for form in ('#include "lakehouse_fdw.h"', "#include <lakehouse_tableam.h>"):
+                self.write(guard.SHARED[0], SHARED_C)
+                self.write(guard.SHARED[1], SHARED_H)
+                header = "lakehouse_fdw.h" if '"' in form else "lakehouse_tableam.h"
+                self.write(name, (SHARED_C if name.endswith(".c") else SHARED_H) + form + "\n")
+                self.assertEqual(self.problems(), [f"{name}: includes face header {header}"], form)
 
 
 if __name__ == "__main__":
