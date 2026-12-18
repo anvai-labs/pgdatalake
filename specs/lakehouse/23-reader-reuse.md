@@ -1203,6 +1203,145 @@ in a quiescent window. A [local fixture](modules/fixtures/cache-delivery-v1.json
 checks workers and independent connections. The per-object q35 qualification
 above remains a separate gate before W1. No change to bound read eligibility.
 
+## Validation transport and switch · proposed 2026-12-17
+
+**Status: design, not implemented.** Two settings are proposed; both keep I1–I4
+as written until the owner decides, and both default to today's behavior
+(I4). The measurements below are the SF10 rig's (`c13b9d8256c`, dynamic
+arm, 103 queries); the prices are S3 Standard's published list prices at
+design time (GET and HEAD $0.0004 per 1,000 requests; LIST $0.005 per 1,000
+requests, 1,000 keys per page; data transfer within a region at no charge) and
+must be re-verified before any default moves. Garage, the rig's store, has no
+request price, so on the rig the transport choice is a latency choice only.
+
+### What a probe proves, and what it costs
+
+Cross-statement reuse validates before it serves (R3): a handle's first read
+of an object it did not read itself costs one provider request under its own
+credentials, and the stored bytes are served only on that request's answer.
+Today that request is a one-byte ranged GET (`auto`) or a 2 KiB `If-Match`
+range (`auto_prefix`). It establishes two things at once:
+
+- **P — the proof.** The object is the one the catalog named: length and
+  strong ETag as expected, and a body (one byte, or the prefix) from it.
+- **A — the access decision.** The provider answered this handle's
+  credentials for this object's body (I1). A 304 can be produced before the
+  body's permission is checked (`reuse/validate.rs`: no reliance on 304), so
+  a conditional request proves P but not A; a `HEAD` proves P and not A.
+  A `LIST` proves P for up to 1,000 keys per request (key, ETag, size) and
+  not A: permission to list a bucket or prefix is not permission to read
+  every key under it.
+
+| Request | Price (S3 Standard) | Round trips | Proves P | Proves A |
+|---|---|---:|---|---|
+| one-byte ranged GET (`auto`) | 1 GET | 1 | yes | yes |
+| 2 KiB `If-Match` GET (`auto_prefix`) | 1 GET | 1 | yes | yes |
+| `HEAD` | 1 GET (billed as a GET) | 1 | yes | no |
+| `If-None-Match` → 304 (`validate`) | 1 GET | 1 | yes | no |
+| `ListObjectsV2` | 12.5 GETs per page | 1 per page | yes, per key | no |
+
+On price, the ETag routes save nothing: a `HEAD` costs what the GET costs.
+The only cheaper request is `LIST`, by 12.5 GETs per 1,000 keys, and it
+buys that with A.
+
+### The two settings
+
+**`lakehouse.reuse_validation`**, enum `on` (default) | `off`, `PGC_SUSET`.
+With `on`, every reuse path validates exactly as today (R3, I1). With
+`off`, stored bytes are served without the probe — metadata objects through
+the metadata store, data ranges through the private pool and the instance
+cache — and a cold miss is fetched and kept as today without any later
+check. The catalog pointer is still re-read every statement. This is the
+administrator's explicit waiver of A (and of P against a replaced object):
+it is correct only where the catalog's authorization of the snapshot is the
+authority and objects are immutable as Iceberg requires. R1 still holds (a
+key not yet read in the handle is a miss and reaches the provider). The
+delivery statistics gain `validation_waived`, the count of serves that would
+have probed under `on` (I3); the probe counters read zero.
+
+**`lakehouse.reuse_validation_transport`**, enum `get` (default) | `list`
+| `auto`, `PGC_SUSET`, read when `reuse_validation` is `on`.
+`get` is today's one request per object per handle, probes in parallel
+under the existing concurrency settings. `list` replaces the per-object
+probes of a handle with one `ListObjectsV2` per page per object prefix,
+matching the needed keys by name and comparing ETag and length per key; a
+key absent from the page, or a page that does not cover it, falls back to
+the per-object GET for that key alone. `auto` chooses between the two from
+what the cache already knows before the first probe is sent: the number N
+of objects the handle must validate (its plan's objects the cache holds and
+this handle has not yet proven) and the prior key count K per prefix, which
+the cache records from the last listing it made.
+
+Decision for `auto`: use `list` for a prefix when N ≥ 12.5 × ⌈K / 1,000⌉
+(the listing is cheaper than the GETs it replaces) and K is known; use `get`
+otherwise, and for every prefix whose prior is missing. The rule favors
+`get` when in doubt: it is the route that proves A.
+
+`list` rests on a deployment assertion the administrator makes by choosing
+it: whenever a principal may list a prefix, it may read every key under it
+(bucket- or prefix-scoped authorization, as on Garage or a single-tenant
+store). The assertion is recorded in the receipt and telemetry alongside the
+transport used, so a dataset that cannot make it never runs `list` by
+accident. It is not made by default.
+
+### Thought experiments
+
+A handle's probes run under the configured probe concurrency P; the round
+trips are ⌈N / P⌉ for `get` and ⌈K / 1,000⌉ per prefix for `list`. Per
+query at SF10 (analyzed `smoke10`): cold 71 probes, warm 47; one prefix
+per table touched, K ≈ N (one snapshot).
+
+| Workload | N per handle | K | `get`: price, round trips | `list`: price, round trips | Cheaper | Fewer round trips | A proven |
+|---|---:|---:|---|---|---|---|---|
+| SF10 query, 1 table, warm | 47 | 47 | 47 GETs, ⌈47/P⌉ | 12.5 GETs, 1 | list, 3.8× | list (P=8: 6 → 1) | get only |
+| SF10 query, cold | 71 | 71 | 71 GETs, ⌈71/P⌉ | 12.5 GETs, 1 | list, 5.7× | list (P=8: 9 → 1) | get only |
+| SF100 scan of one large table | ~300 | ~300 | 300 GETs, 38 | 12.5 GETs, 1 | list, 24× | list (P=8: 38 → 1) | get only |
+| dimension lookup, few files | 5 | 5 | 5 GETs, 1 | 12.5 GETs, 1 | get, 2.5× | equal | get only |
+| table with 5,000 keys under its prefix (old snapshots kept), query touches 20 | 20 | 5,000 | 20 GETs, 3 | 62.5 GETs, 5 | get, 3.1× | get (P=8: 3 → 5) | get only |
+| join of 8 tables, 12 files each | 96 | 12 each | 96 GETs, 12 | 100 GETs, 8 | equal | list (P=8: 12 → 8) | get only |
+
+Reading: `list` wins on price once a handle touches more than about thirteen
+objects per prefix page, which is every SF10 and SF100 scan and no small
+lookup; it wins on round trips whenever N exceeds P. The prior count K keeps
+`auto` from listing a prefix with many more keys than the handle needs. On
+the rig the price column is void (Garage) and only the round-trip column
+remains: the warm SF10 pass would send 103 listings instead of 4,789 probes.
+
+### Recommended, and the alternatives
+
+| Choice | Recommendation | Why |
+|---|---|---|
+| `reuse_validation` | `on` by default; `off` offered as the explicit waiver | I1 is the law (§3); the waiver is the owner's to make per deployment, and the counters show when it is in force (I3) |
+| transport default | `get` | the only route that proves A; it is also cheaper than `list` for the small-N lookups that dominate OLTP-shaped work |
+| transport at scale | `auto` once measured; `list` explicitly for single-tenant stores | the price and round-trip gains at SF10 and SF100 are the whole point of a cache; the deployment assertion must be made knowingly, which `auto` with a logged decision allows |
+| `HEAD` for ETag | rejected | same price as the GET, proves no A, returns no bytes: dominated by `auto` |
+| `If-None-Match`/304 as default | rejected (stays as `validate`) | can precede the body's permission check (§6) |
+| `LIST` as default | rejected | proves no A; costs 2.5× the GETs for a 5-file lookup |
+| the prior count from the cache | recommended | K is already known to whatever listed last; the rule is one comparison, hysteresis-free because K moves only when files are added |
+
+**Not in this design, measured next.** A probe that is also the read: the
+Parquet footer is a suffix range every handle fetches once per file, so a
+probe of the last N bytes under `If-Match` validates and fetches the footer in
+one request, removing one GET per file per handle on the `get` route whenever
+the footer fits N. It changes which bytes a probe returns and belongs with
+the M2 measurement matrix, where the rig's per-file footer sizes decide N.
+
+### What the implementation must keep
+
+- I2: rows, plans and digests do not depend on either setting; the smoke's
+  `default` arm checks both at their default from the default source.
+- I1 on the `get` route and on every cold miss; the waiver is visible in
+  `pg_settings`, the delivery statistics and the receipt.
+- R3's refusal paths unchanged: 401 and 403 fail closed and drop the entry,
+  404 drops and raises, a changed object is re-fetched whole.
+- `list` never widens a handle's reach: a key the plan does not name is
+  never requested or served because a listing returned it.
+- The counts that prove each claim (I3): probes by transport, pages,
+  fallbacks, served-without-probe under the waiver.
+- Every setting defaults to today's behavior (I4); the owner moves the
+  transport default from `get` to `auto` on the measurements of M2, not here.
+
+
 ## 7. Original exclusions, superseded for private spill on 2026-12-13
 
 Data-byte reuse across statements (spec 21 Slice D; the store and validator in
