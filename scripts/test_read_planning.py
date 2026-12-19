@@ -1381,6 +1381,12 @@ spool(double rows)
         self.append(guard.SHARED[1], '#include <../backend/access/read_probe.h>\n')
         self.assert_flagged('includes ../backend/access/read_probe.h, which is not one')
 
+    def test_ungroup_only_complete_model_calls(self):
+        name = 'lakehouse_read_cost'
+        for source in (name, f'({name})', f'(q\u0301{name})(0, 0)', f'({name}\u0301)(0, 0)'):
+            self.assertEqual(guard.ungroup_model_calls(source), source)
+        self.assertEqual(guard.ungroup_model_calls(f'({name} ) (0, 0)'), f' {name}   (0, 0)')
+
     def test_pointer_shadow_ends_at_its_enclosing_block_not_an_earlier_block(self):
         shadow = 'bool (*const size)(int) = other; size(1);'
         self.assertFalse(guard.has_call('{ if (ready) { work(); } ' + shadow + ' }', 'size'))

@@ -596,7 +596,7 @@ def prefix_cost_writes(code, offset=0):
     outer = "".join(chunks) + code[start:]
     # Grouped pointer arithmetic is a receiver, like the equivalent subscript.
     # Keep the original offsets so the prefix/postfix check sees the real tokens.
-    outer = re.sub(r'\([^(){};]*[+-][^(){};]*\)(?=\s*->)',
+    outer = re.sub(r'\([^(){};]*?(?<![+-])[+-](?![+>\-])[^(){};]*\)(?=\s*->)',
                    lambda group: '(_' + ' ' * (len(group.group()) - 3) + ')', outer)
     for match in PREFIX_COST_WRITE.finditer(outer):
         if is_postfix_increment(code, match.start()):
@@ -741,8 +741,8 @@ def ungroup_model_calls(code):
     """Give argument, initialization and write checks the same direct call spelling."""
     unwrapped = None
     for token in re.finditer(rf'\b(?:{MODEL}|{PARTIAL_COST}|{PARTIAL_SHAPE})\b', code):
-        if not whole_identifier(code, token):
-            continue
+        # Require parentheses on both sides of the entire token; an adjacent
+        # identifier continuation cannot be mistaken for grouping whitespace.
         left, right = token.span()
         pairs = []
         while True:
@@ -774,8 +774,12 @@ def declared_model_values(code, found, offset):
                     # Record braces are not a block. Its object declarator may
                     # hide a model value until the enclosing block closes.
                     cursor = matching(body, cursor - 1, '{', '}')
+                    if inside_parameter_list(body, token.start()):
+                        continue
                     if obj := DECL_WORD.match(body[cursor:offset - body_start].lstrip()):
                         scopes[-1].discard(obj.group())
+                elif token.group() not in ('{', '}') and inside_parameter_list(body, token.start()):
+                    continue
                 elif token.lastgroup == 'object':
                     scopes[-1].discard(token.group('object'))
                 elif token.group() == '{':
@@ -1010,6 +1014,12 @@ def statement_start(body, offset):
     return 0
 
 
+def inside_parameter_list(body, offset):
+    """An object declarator inside a prototype cannot bind in the enclosing block."""
+    prefix = body[statement_start(body, offset):offset]
+    return prefix.count('(') > prefix.count(')')
+
+
 def has_call(body, name):
     """Recognize a call, not a block-local prototype under the same name."""
     body = re.sub(r"\b__extension__\b", " ", without_decl_attributes(body))
@@ -1023,7 +1033,7 @@ def has_call(body, name):
             # Only the first unmatched close after a declaration ends its
             # scope. Earlier completed blocks have no bearing on visibility.
             start = declaration.start()
-            if start >= hidden_until:
+            if start >= hidden_until and not inside_parameter_list(body, start):
                 hidden_until = start + matching('{' + body[start:], 0, '{', '}') - 1
             declaration = next(declarations, None)
         if offset < hidden_until:
@@ -1106,7 +1116,11 @@ def tag_pattern(text):
     return rf"\b(?:struct|union|enum)\s+({identifier_pattern(text)})"
 
 
-DECL_ATTRIBUTE = re.compile(r"\b(?:__attribute__|__declspec|_Alignas|alignas|asm|__asm|__asm__|pg_attribute_\w+|"
+# Function-like annotations from src/include/c.h, not arbitrary functions
+# that happen to start with pg_attribute_.
+PG_DECL_ATTRIBUTES = (r"pg_attribute_(?:unused|no_sanitize_(?:address|alignment|function)|nonnull|"
+                      r"strict_flex_array|target|counted_by|format_arg|printf|aligned|packed)")
+DECL_ATTRIBUTE = re.compile(r"\b(?:__attribute__|__declspec|_Alignas|alignas|asm|__asm|__asm__|" + PG_DECL_ATTRIBUTES + r"|"
                             r"_Atomic|(?:__)?typeof(?:__|_unqual)?)\s*\(|\[\[")
 DECL_WORD = re.compile(r"[^\W\d]\w*")
 
