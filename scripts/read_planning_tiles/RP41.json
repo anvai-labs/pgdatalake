@@ -1,0 +1,68 @@
+{
+  "title": "Loop objects and nested callback parameters",
+  "severity": "Medium",
+  "issue": 443,
+  "cases": {
+    "price": {
+      "reason": "A loop price remains a model object.",
+      "status": "promoted",
+      "edits": [
+        {
+          "file": "managed_scan.c",
+          "probe": "\nstatic void\nprobe(RelOptInfo *rel, LakehouseReadCost replacement)\n{\n\tfor (LakehouseReadCost price = lakehouse_read_cost(rel->rows, rel->pages); ; )\n\t{\n\t\tprice = replacement;\n\t\tbreak;\n\t}\n}\n",
+          "control": "\nstatic void\nprobe(RelOptInfo *rel, LakehouseReadCost replacement)\n{\n\tLakehouseReadCost price = lakehouse_read_cost(rel->rows, rel->pages); for (;; )\n\t{\n\t\tprice = replacement;\n\t\tbreak;\n\t}\n}\n"
+        }
+      ],
+      "known": [],
+      "desired": [
+        "probe: writes price ('price ='), and a LakehouseReadCost is assigned only by = lakehouse_read_cost(...)"
+      ]
+    },
+    "shape": {
+      "reason": "A loop shape remains a protected object.",
+      "status": "promoted",
+      "edits": [
+        {
+          "file": "managed_scan.c",
+          "probe": "\nstatic void\nprobe(RelOptInfo *rel, LakehouseReadCost replacement)\n{\n\tfor (LakehousePartialShape shape; ; )\n\t{\n\t\tshape.workers = 2;\n\t\tbreak;\n\t}\n}\n",
+          "control": "\nstatic void\nprobe(RelOptInfo *rel, LakehouseReadCost replacement)\n{\n\tLakehousePartialShape shape; for (;; )\n\t{\n\t\tshape.workers = 2;\n\t\tbreak;\n\t}\n}\n"
+        }
+      ],
+      "known": [],
+      "desired": [
+        "probe: writes the partial shape shape ('shape.workers ='); only lakehouse_read_partial_shape fills it"
+      ]
+    },
+    "source": {
+      "reason": "Callback parameter names cannot supply the outer model price.",
+      "status": "promoted",
+      "edits": [
+        {
+          "file": "managed_scan.c",
+          "probe": "\nstatic const struct { double total_cost; } fake = {42};\nstatic void\nprobe(Path *p, void (*callback)(LakehouseReadCost fake))\n{\n p->total_cost = fake.total_cost;\n}\n",
+          "control": "\nstatic const struct { double total_cost; } fake = {42};\nstatic void\nprobe(Path *p, void (*callback)(LakehouseReadCost other))\n{\n p->total_cost = fake.total_cost;\n}\n"
+        }
+      ],
+      "known": [],
+      "desired": [
+        "managed_scan.c:40: sets total_cost from 'fake.total_cost', but fake is no LakehouseReadCost this function takes from the model"
+      ]
+    },
+    "write": {
+      "reason": "A callback parameter does not make an integer a model object.",
+      "status": "promoted",
+      "edits": [
+        {
+          "file": "managed_scan.c",
+          "probe": "\nstatic void\nprobe(void (*callback)(LakehouseReadCost count))\n{\n int count = 0; count = 1;\n}\n",
+          "control": "\nstatic void\nprobe(void (*callback)(LakehouseReadCost other))\n{\n int count = 0; count = 1;\n}\n"
+        }
+      ],
+      "known": [
+        "probe: writes count ('count ='), and a LakehouseReadCost is assigned only by = lakehouse_read_cost(...)",
+        "probe: writes count ('count ='), and a LakehouseReadCost is assigned only by = lakehouse_read_cost(...)"
+      ],
+      "desired": []
+    }
+  }
+}

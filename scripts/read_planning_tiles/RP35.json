@@ -5,7 +5,7 @@
   "cases": {
     "dollar": {
       "reason": "An unrelated GNU helper in the fixture has the model name as a suffix.",
-      "status": "deferred",
+      "status": "promoted",
       "edits": [
         {
           "file": "managed_scan.c",

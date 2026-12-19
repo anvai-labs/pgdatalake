@@ -337,8 +337,7 @@ def code_only(text):
                 chunks.append(token.group())
         elif token.group("probe"):
             probe = HEADER_PROBE.match(text, token.start()) if conditional else None
-            continuation = token.start() and ("A" + text[token.start() - 1]).isidentifier()
-            if probe and not continuation:
+            if probe and whole_identifier(text, token):
                 start = probe.end()
                 chunks.append(" " * (start - token.start()))
             else:
@@ -471,9 +470,12 @@ def writes_to(variable):
 
 
 def whole_identifier(code, match):
-    """Regex word boundaries alone split identifiers at combining marks."""
-    return not ((match.start() and ('A' + code[match.start() - 1]).isidentifier())
-                or (match.end() < len(code) and ('A' + code[match.end()]).isidentifier()))
+    """Regex word boundaries split identifiers at combining marks and GNU '$'."""
+    def continues(char):
+        return char == '$' or ('A' + char).isidentifier()
+
+    return not ((match.start() and continues(code[match.start() - 1]))
+                or (match.end() < len(code) and continues(code[match.end()])))
 
 
 def core_name_tokens(code, patterns):
@@ -771,7 +773,7 @@ def declared_model_values(code, found, offset):
     for _, end, params, body_start, body in found.values():
         if body_start <= offset < end:
             body = without_decl_attributes(body, preserve_offsets=True)
-            scopes = [set(READ_COST_DECL.findall(without_decl_attributes(params)))]
+            scopes = [set(local_declarators(READ_COST_DECL, without_decl_attributes(params), ''))]
             cursor = 0
             while token := MODEL_SCOPE.search(body, cursor, offset - body_start):
                 cursor = token.end()
@@ -1044,15 +1046,19 @@ def statement_start(body, offset):
 def inside_parameter_list(body, offset):
     """An object declarator inside a prototype cannot bind in the enclosing block."""
     prefix = body[statement_start(body, offset):offset]
+    # The outer for parenthesis encloses a statement, not a prototype.
+    # Nested callback declarations in its initializer still add depth.
+    prefix = re.sub(r'\bfor\s*\(', '', prefix, count=1)
     return prefix.count('(') > prefix.count(')')
 
 
 def local_declarators(pattern, params, body):
     """Function parameters and local declarations, excluding prototype arguments."""
-    names = set(pattern.findall(params))
-    for declaration in pattern.finditer(body):
-        if not inside_parameter_list(body, declaration.start()):
-            names.add(declaration.group(1) if pattern.groups == 1 else declaration.groups())
+    names = set()
+    for text in (params, body):
+        for declaration in pattern.finditer(text):
+            if not inside_parameter_list(text, declaration.start()):
+                names.add(declaration.group(1) if pattern.groups == 1 else declaration.groups())
     return sorted(names)
 
 
@@ -1473,7 +1479,7 @@ def file_scope_includes(text, code):
     # Record definitions do not introduce block scope for member tags.
     statements = without_decl_attributes(statements, preserve_offsets=True)
     braces = re.finditer(rf'(?P<record>\b(?:struct|union|enum)(?:\s+{identifier_pattern(statements)})?\s*\{{)'
-                         r'|(?P<operand>\b(?:sizeof|_Alignof|alignof|__alignof__?)\s*\((?:\s*\()*)|[(){}]', statements)
+                         r'|(?P<operand>\b(?:sizeof|_Alignof|alignof|__alignof__?|_Generic)\s*\((?:\s*\()*)|[(){}]', statements)
     brace = next(braces, None)
     scopes = [True]
     for spec in includes_of(text, code):
