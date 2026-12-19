@@ -1381,12 +1381,46 @@ spool(double rows)
         self.append(guard.SHARED[1], '#include <../backend/access/read_probe.h>\n')
         self.assert_flagged('includes ../backend/access/read_probe.h, which is not one')
 
+    def test_stock_include_search_respects_shared_source_manifest(self):
+        core = self.root / 'src/include/review'
+        core.mkdir(parents=True)
+        (core / 'namesake.h').write_text('/* core */\n')
+        (self.lake / 'stock').mkdir()
+        (self.lake / 'review').mkdir()
+        self.write('stock/SHARED_SOURCES', 'fdw_plan.c\nread_planning.c\n')
+        self.write('review/namesake.h', '/* nested */\n')
+        operand = '\n#include <review/namesake.h>\n'
+        self.append('managed_scan.c', operand)
+        self.assertEqual(self.problems(), [])
+        self.append('fdw_plan.c', operand)
+        self.assert_flagged('fdw_plan.c:', 'includes review/namesake.h, which is not one')
+
+    def test_typeof_local_tags_and_initializer_enumerators(self):
+        helper = 'static inline void probe(void) { (void)sizeof(__typeof__(sizeof(struct LocalTag *))); }\n'
+        self.append(guard.SHARED[1], helper + 'static const int limits[] = {sizeof(enum { LIMIT = 7 })};\n')
+        self.assertEqual(guard._model_names(self.root), {'probe', 'limits', 'LIMIT'})
+        self.write('helper.h', helper)
+        self.write(guard.SHARED[1], SHARED_H + '#include "helper.h"\nextern struct LocalTag *tag;\n')
+        self.assertIn('LocalTag', guard._model_names(self.root))
+
+    def test_parenthesized_later_model_value_is_still_a_value(self):
+        self.append('managed_scan.c', '\nvoid make(void) { LakehouseReadCost *view = NULL, (invented) = {0, 1}; }\n')
+        self.assert_flagged('declares more than one')
+
+    def test_grouped_slot_assignment_and_distinct_macro_identifier(self):
+        self.append('managed_scan.c', '\nvoid set(Path *p) { (*slot_for(p->total_cost)) = 1; }\n')
+        self.write('different.h', 'typedef int LakehouseReadCost\u0332;\n#define STORAGE_TYPE LakehouseReadCost\u0332\n')
+        self.assertEqual(self.problems(), [])
+        self.append('managed_scan.c', '\nvoid change(Path *p) { (p->total_cost) = 1; }\n')
+        self.assert_flagged('sets total_cost')
+
     def test_fork_import_does_not_hide_stock_tag(self):
         core = self.root / 'src/include'
         core.mkdir()
         (core / 'tag_support.h').write_text('struct ModelHandle;\n')
-        self.write('tag_support.h', '/* stock */\n')
         self.append(guard.SHARED[1], '#include <tag_support.h>\nextern struct ModelHandle *handle;\n')
+        self.assertIn('ModelHandle', guard._model_names(self.root))
+        self.write('tag_support.h', '/* stock */\n')
         self.assertIn('ModelHandle', guard._model_names(self.root))
 
     def test_bit_fields_typeof_and_nested_prototype_scope(self):
@@ -1398,6 +1432,11 @@ spool(double rows)
     def test_extension_declarations_and_comma_expressions(self):
         self.assertFalse(guard.has_call('__extension__ extern bool size(int);', 'size'))
         self.assertTrue(guard.has_call('sizeof (int), size(root);', 'size'))
+        self.assertTrue(guard.has_call('int x = 1, y = size(root);', 'size'))
+
+    def test_enum_names_can_be_read_without_tracking_imports(self):
+        _, names = guard.strip_braces('enum Mode { ACTIVE = 1, IDLE };')
+        self.assertEqual(names, {'Mode', 'ACTIVE', 'IDLE'})
 
     def test_mixed_cost_declarations_and_packed_members(self):
         self.append('managed_scan.c', '\nvoid make(void) { LakehouseReadCost *other, fake = {0, 1}; '
@@ -1434,6 +1473,8 @@ spool(double rows)
     def test_include_search_preserves_angle_precedence(self):
         core = self.root / "src/include"
         core.mkdir()
+        self.assertEqual(list(guard.include_candidates(self.lake, self.root, 'lakehouse_fdw.h', False)),
+                         [str(self.lake / 'lakehouse_fdw.h')])
         (core / "lakehouse_fdw.h").write_text("/* no face dependency */\n")
         self.write(guard.SHARED[1], SHARED_H + '#include <lakehouse_fdw.h>\n')
         # Fork Meson sees the core namesake, but stock PGXS still sees the face.
@@ -1511,9 +1552,10 @@ spool(double rows)
         entry = include / "support/entry.h"
         self.append(guard.SHARED[1], '#include <support/entry.h>\nextern struct ModelOpaque *object;\n')
         entry.write_text('#include <tagtypes.h>\n')
-        self.assertIn("ModelOpaque", guard._model_names(self.root))
+        self.assertIn("ModelOpaque", guard._model_names(self.root, builds=(False,)))
         entry.write_text('#include "tagtypes.h"\n')
-        self.assertNotIn("ModelOpaque", guard._model_names(self.root))
+        self.assertNotIn("ModelOpaque", guard._model_names(self.root, builds=(False,)))
+        self.assertIn("ModelOpaque", guard._model_names(self.root))
 
     def test_prefix_scan_distinguishes_incremented_receiver_from_member(self):
         self.append("managed_scan.c", "\nstatic Cost\nread(Path *p)\n{\n"

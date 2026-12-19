@@ -466,6 +466,12 @@ def writes_to(variable):
         rf"|(\+\+|--)\s*{variable}\s*{member}")							# 4: a member incremented
 
 
+def whole_identifier(code, match):
+    """Regex word boundaries alone split identifiers at combining marks."""
+    return not ((match.start() and ('A' + code[match.start() - 1]).isidentifier())
+                or (match.end() < len(code) and ('A' + code[match.end()]).isidentifier()))
+
+
 def core_name_tokens(code, patterns):
     """(offset, kind, name) for each of core's names in `code`, wherever its
     parenthesis lies. The kind is the pattern's call kind when the name is
@@ -473,8 +479,7 @@ def core_name_tokens(code, patterns):
     tokens = []
     for pattern, called in patterns:
         for found in pattern.finditer(code):
-            if ((found.start() and ('A' + code[found.start() - 1]).isidentifier())
-                    or (found.end() < len(code) and ('A' + code[found.end()]).isidentifier())):
+            if not whole_identifier(code, found):
                 continue
             is_called = code[found.end():].lstrip().startswith("(")
             tokens.append((found.start(), called if is_called else "names", found.group(1)))
@@ -526,6 +531,16 @@ def follows_call_or_control(code, operator):
     before = code[:operator].rstrip()
     if not before.endswith(")"):
         return False
+    # Check every enclosing group. A call argument stays a read even when
+    # its result is dereferenced and the entire lvalue is parenthesized.
+    while before.endswith(')'):
+        if closes_call_or_control(before):
+            return True
+        before = before[:-1].rstrip()
+    return False
+
+
+def closes_call_or_control(before):
     index = opening_parenthesis(before)
     if index is None:
         return False
@@ -655,7 +670,7 @@ def check_macros(name, code, problems, model_names, setters=True):
             continue  # A leading universal character name is diagnosed separately.
         macro_name, parameters, body = declaration.groups()
         where = f"{name}:{line}"
-        if READ_COST_TYPE_RE.search(body):
+        if any(whole_identifier(body, token) for token in READ_COST_TYPE_RE.finditer(body)):
             problems.append(f"{where}: a macro names the LakehouseReadCost type; spell the model type directly")
         if macro_name in model_names:
             problems.append(f"{where}: a macro is named like the model's {macro_name}; a use "
@@ -735,7 +750,7 @@ def check_model_values(name, code, found, problems, *, header=False):
     for pointer in re.finditer(rf"{READ_COST_TYPE}\s*{TYPE_QUALIFIER}\*", initializers):
         end = initializers.find(';', pointer.end())
         parts = split_top_level(initializers[pointer.end():end], ',')
-        if any(re.match(rf"\s*{TYPE_QUALIFIER}(?!{QUALIFIER_WORD})\w+\s*(?:=|\[|$)", part)
+        if any(re.match(rf"\s*{TYPE_QUALIFIER}(?:\(\s*)*(?!{QUALIFIER_WORD})\w+(?:\s*\))*\s*(?:=|\[|$)", part)
                for part in parts[1:]):
             problems.append(f"{name}:{line_of(code, pointer.start())}: declares more than one "
                             "LakehouseReadCost in one declaration; declare each on its own")
@@ -1009,7 +1024,7 @@ DECL_MODIFIERS = {"const", "volatile", "restrict", "__restrict", "__restrict__",
 DECL_KEYWORDS = DECL_BUILTINS | DECL_MODIFIERS
 
 
-def without_decl_attributes(text, *, preserve_offsets=False, references=None, names=None):
+def without_decl_attributes(text, *, preserve_offsets=False, keep_operands=False):
     """Remove balanced attribute groups without hiding the declarator."""
     chunks, start = [], 0
     while found := DECL_ATTRIBUTE.search(text, start):
@@ -1019,10 +1034,13 @@ def without_decl_attributes(text, *, preserve_offsets=False, references=None, na
                        opener, "]" if opener == "[" else ")")
         if specifier.startswith(("_Atomic", "typeof", "__typeof")):
             operand = text[found.end():end - 1].strip()
-            if references is not None and not re.match(r"(?:struct|union|enum)\b", operand):
-                references.update(expression_tags(operand, names))
-            # Keep direct tag types intact, including nested member declarations.
-            substitute = operand + " " if re.match(r"(?:struct|union|enum)\b", operand) else "int "
+            if re.match(r"(?:struct|union|enum)\b", operand):
+                substitute = operand + " "
+            elif keep_operands:
+                # Defer expression scanning until block and prototype scopes are gone.
+                substitute = text[found.start():end]
+            else:
+                substitute = "int "
         else:
             substitute = " "
         if preserve_offsets:
@@ -1083,6 +1101,8 @@ def strip_braces(code, references=None):
                 current.clear()
                 has_parens = False
             else:
+                if not tag and references is not None:
+                    references.update(expression_tags(code[start + 1:end - 1], names))
                 current.append(" ")
             start = end
             continue
@@ -1135,11 +1155,9 @@ def header_declarations(code):
     """Collect declarations written in a header, without expanding macros."""
     text = DIRECTIVE.sub(" ", code)
     references = set()
-    operand_names = set()
-    text = without_decl_attributes(text, references=references, names=operand_names)
+    text = without_decl_attributes(text, keep_operands=True)
     declarations, names = strip_braces(text, references)
-    names.update(operand_names)
-    return declarations, names, references
+    return [without_decl_attributes(decl) for decl in declarations], names, references
 
 
 def file_scope_tags(declarations, names):
@@ -1166,7 +1184,7 @@ def declarator_tags(declarator, names):
             break
         start = matching(declarator, at, char, "]" if char == "[" else ")")
         content = declarator[at + 1:start - 1]
-        if char == "[":
+        if char == "[" or re.search(r"\b(?:_Atomic|(?:__)?typeof(?:__|_unqual)?)\s*$", declarator[:at]):
             tags.update(expression_tags(content, names))
         elif (content.lstrip().startswith(("*", "("))
               or (re.match(r"\s*\w+\s*\[", content)
@@ -1206,9 +1224,8 @@ def imported_tags(root, model_header, include_specs, wanted, visited, cache, *, 
     This resolves the distinction between an opaque tag first declared by
     an object declaration and a reference to a tag from an included header.
     """
-    roots = (root / "src/include", root / LAKE)
-    if stock:
-        roots = roots[::-1]  # Local overrides precede the core-header fallback.
+    # Installed PostgreSQL headers are not the fork's checked-in headers.
+    roots = (root / LAKE,) if stock else (root / "src/include", root / LAKE)
     allowed = tuple(path.resolve() for path in roots)
     imported = set()
     pending = [(model_header, include_specs)]
@@ -1241,7 +1258,7 @@ def imported_tags(root, model_header, include_specs, wanted, visited, cache, *, 
     return imported
 
 
-def _model_names(root):
+def _model_names(root, *, builds=(False, True)):
     """Names read_planning.h declares, excluding directives and attributes."""
     path = root / LAKE / "read_planning.h"
     if path.is_symlink() or not path.is_file():
@@ -1253,7 +1270,7 @@ def _model_names(root):
         names.update(_declared_names(declaration))
     wanted = references - names
     cache = {}
-    for stock in (False, True):
+    for stock in builds:
         imported, visited = set(), {(path.resolve(), path.parent.resolve())}
         for spec in includes_of(text, code):
             if not wanted - imported:
@@ -1332,7 +1349,11 @@ def check_includes(root, lake, sources, problems, *, stock=False):
     real_directory = os.path.realpath(lake)
     checkout_path = {lake, *lake.parents}
     graph = {}
+    manifest = lake / 'stock/SHARED_SOURCES'
+    shared = set(manifest.read_text().split()) if stock and manifest.is_file() else None
     for name, (text, code) in sources.items():
+        if shared is not None and name.endswith('.c') and name not in shared:
+            continue
         edges = []
         for offset, keyword, header, quoted in includes_of(text, code):
             if header is None:
