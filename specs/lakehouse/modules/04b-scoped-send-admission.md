@@ -166,6 +166,9 @@ does the same and sets `adopted`, with the carrier's snapshot, the count
 in `adopted_len` and those members' ids in `adopted_segments`, an array of
 256 that a constant assertion ties to the library's stamped-member cap; the
 native caller records the adoption with the ledger before it reports one.
+The worker library's failure for the same preparation, `CarrierAdopted`,
+also carries the generation the call acquired the claim at, which the
+ledger is given for its adoption.
 On success, the
 view borrows the exact request bytes and exposes the parent, proposed
 snapshot and SHA-256 digest. Copy what authorization needs while the
@@ -655,7 +658,10 @@ carries it.
   Adoption writes no attempt and verifies nothing: reads stay below that
   carrier, on the overlay, until the table is re-enrolled (stage 4). The
   overlay is bounded, so the operator re-enrols the table before it
-  fills.
+  fills. The adopted member is served from the overlay alone, so its
+  payload must stay retained while any read depends on that overlay: no
+  path reclaims a payload today, and one keyed on `published` would turn
+  every read of such a table into `NoCompatiblePin`.
 - **What a pass-over changes.** A carrier of this ledger that holds none
   of the claim's members is passed over for the remainder's sake: a new
   claim of it would otherwise meet the carrier it was cut from and be
@@ -681,9 +687,10 @@ carries it.
   adoption a dispatch would make,
   `{"status":"adopted","carried_snapshot":C,"members":n}`, and records
   nothing; below `0.4` it raises the same `42883` and records nothing. The
-  Rust worker library reports the members and leaves the adoption to the
-  ledger built on it; the reference ledger performs it and fails the
-  dispatch when the ledger declines.
+  Rust worker library reports the members and the generation the dispatch
+  acquired the claim at, and leaves the adoption to the ledger built on
+  it; the reference ledger performs it and fails the dispatch when the
+  ledger declines.
 - **A hold from before `0.4`.** A cut carrier refused at `0.3`, by binaries
   at `0.3` or by later binaries ahead of the extension, left its operation
   held. After the update the operator releases it with
@@ -791,8 +798,11 @@ claim advanced during the judge's catalog read reports the decline with
 the claim unchanged. The
 [restart fixture](../../../src/test/lakehouse/fixtures/bound-publication-restart.py)
 drives the reference ledger in its crash-recovery case on the admitted
-transport: a cut claim is adopted at the carrier with no catalog write and
-no attempt, and the remainder is offered unclaimed. The Rust
+transport. A cut claim another owner advanced while the judge's catalog
+read was paused has its adoption declined: the dispatch fails, nothing is
+adopted and nothing is sent. A dispatch that then acquires the claim at
+its new generation adopts with one metadata read, no catalog write and no
+attempt, and the remainder is offered unclaimed. The Rust
 tests pin the judge itself: a member listed with its own digest is
 adopted, one listed with another digest is not, a carrier holding none of
 the claim's members is passed over and the walk continues, and a carrier

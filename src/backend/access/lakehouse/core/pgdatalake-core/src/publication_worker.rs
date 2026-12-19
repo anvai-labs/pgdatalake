@@ -113,11 +113,16 @@ pub enum SendPreparation {
 /// A carrier this ledger stamped holds some or all of an unsent claim's
 /// members (04b, "A lost tail on a bound table", stage 3). The send stops
 /// here; the ledger adopts the listed members at the carrier and releases
-/// the claim, and the remainder is claimed again.
+/// the claim, and the remainder is claimed again. `generation` is the one
+/// this preparation acquired the claim at. The ledger is given that one, as
+/// the native dispatcher gives its own: a claim another owner advanced
+/// meanwhile is declined and left to that owner, where the claim's current
+/// generation would adopt under a dispatch that no longer owns it.
 #[derive(Debug, PartialEq, Eq)]
 pub struct CarrierAdopted {
     pub snapshot: i64,
     pub carried: Vec<i64>,
+    pub generation: i64,
 }
 
 impl fmt::Display for CarrierAdopted {
@@ -481,8 +486,8 @@ impl PreparedManagedSend {
 /// ledger cannot attribute fails with `CarrierAhead` at stage
 /// `carrier_ahead`; a carrier of this ledger that holds some of the members
 /// fails with `CarrierAdopted` at stage `carrier_adoption`, naming that
-/// carrier and those members for the ledger to adopt before the remainder
-/// is claimed again.
+/// carrier, those members and the generation this call acquired the claim
+/// at, for the ledger to adopt before the remainder is claimed again.
 pub fn prepare_publication_send(
     catalog: &ScopedPublisher,
     admitted: PublicationDispatchHint,
@@ -673,7 +678,11 @@ fn prepare_unsent(
         }
         SendPreparation::Adopted { snapshot, carried } => {
             return stage(
-                Err::<_, CarrierAdopted>(CarrierAdopted { snapshot, carried }),
+                Err::<_, CarrierAdopted>(CarrierAdopted {
+                    snapshot,
+                    carried,
+                    generation: claim.generation,
+                }),
                 "carrier_adoption",
             );
         }
