@@ -36,6 +36,7 @@
 #include "utils/rel.h"
 
 #include "lakehouse_fdw.h"
+#include "read_planning.h"
 
 /* Require a flat comma list, without hidden join aliases or other readers. */
 static bool
@@ -489,7 +490,7 @@ prefer_grouping(RangeTblEntry *rte, Var *key, Var *value, int width, int readers
 		(measured ? comparisons : pairs.output_rows) * cpu_tuple_cost;
 	if (measured)
 	{
-		pairs.producer_cost += lakehouse_foreign_scan_cost(n, lakehouse_relpages_from_rows(n));
+		pairs.producer_cost += lakehouse_read_cost(n, lakehouse_relpages_from_rows(n)).total_cost;
 		pairs.producer_cost += self_hash_input_cost(n, input_width);
 	}
 	grouped.sort_rows = n;

@@ -226,10 +226,7 @@ extern bool lakehouse_trivial_count_shape(Query *parse);
 #ifndef LAKEHOUSE_STOCK_FDW
 extern bool lakehouse_is_managed_scan(PlanState *node);
 #endif
-extern int	lakehouse_scan_worker_limit(void);
 extern bool lakehouse_plan_is_fresh(PlannedStmt *stmt);
-extern Cost lakehouse_foreign_scan_cost(double rows, BlockNumber pages);
-extern double lakehouse_parallel_divisor(Path *path);
 
 /* file_inventory.c */
 extern void lakehouse_inventory_check_server(Oid serverid);
@@ -251,10 +248,6 @@ extern bool lakehouse_parallel_small_ranges;
 extern int	lakehouse_range_prefetch_concurrency;
 extern void lakehouse_GetForeignRelSize(PlannerInfo *root, RelOptInfo *baserel,
 										Oid foreigntableid);
-#ifndef LAKEHOUSE_STOCK_FDW
-extern void lakehouse_managed_rel_size(PlannerInfo *root, RelOptInfo *rel,
-									   RangeTblEntry *rte);
-#endif
 extern void lakehouse_GetForeignPaths(PlannerInfo *root, RelOptInfo *baserel,
 									  Oid foreigntableid);
 extern void lakehouse_GetForeignUpperPaths(PlannerInfo *root,

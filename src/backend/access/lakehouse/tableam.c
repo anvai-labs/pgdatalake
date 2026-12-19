@@ -88,6 +88,7 @@
 #include "lakehouse_fdw.h"
 #include "lakehouse_tid.h"
 #include "managed_credentials.h"
+#include "read_planning.h"
 
 /*
  * Only the extension-owned, permanent heap tables can supply capture policy

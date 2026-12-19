@@ -148,6 +148,23 @@ Both faces must provide:
 2. Column projection and conservative `Var op Const` Iceberg pruning pushdown with exact PostgreSQL local recheck.
 3. Standard PostgreSQL DDL ergonomics (`IMPORT FOREIGN SCHEMA` for FDW; `COPY FROM` and `TRUNCATE` for Managed TableAM). *(Amended 2026-12-08:)* and column DDL that never loses a row — where the storage cannot carry a change, the statement is refused with its reason before anything moves (#199; module 03, "Column layout of staged rows").
 4. Consistent `EXPLAIN` observability (pruning, tasks, cache deltas, and overlay/cut status).
+5. *(Added 2026-12-17.)* One read-planning model: a read of the same snapshot is sized and costed identically on either face, so the planner chooses the same plan for the same work (see "Read planning" below).
+
+### Read planning: one model, two owners (2026-12-17)
+
+A rig A/B on SF10 (release build, quiet box, three samples per arm, identical result digests) measured managed twins 2.5–3.4× slower than their foreign tables on q22, q30, q60, q68 and q72. Both faces read through the same core. One of the three causes is planning: the foreign scan was costed `10·pages + 10·rows·cpu_operator_cost`, while the managed CustomScan was costed `0.9·pages·seq_page_cost + 0.9·tuples·cpu_tuple_cost`, about a seventh as much. Identical row estimates therefore produced different plans. The other two causes are execution-side and have their own slices: a serial managed scan makes the whole statement serial, and the managed scan has no completed join bound.
+
+Sizing and costing now live once, in `read_planning.{c,h}`, a face-neutral module in `stock/SHARED_SOURCES`. Each face plugs into it and keeps everything that comes from its own lifecycle:
+
+| Concern | Shared model (`read_planning.c`) | Foreign face (`fdw_plan.c`) | Managed face (`managed_scan.c`) |
+|---|---|---|---|
+| Sizing | Template `lakehouse_read_size`: base relation, current user; `plan_rows_max` cap, `plan_rows_scale`, 100 rows per page. It declines no count: each face's strategy declines its own, and the two tests are not nested | Strategies: dynamic (stats tier with the query's snapshot selector), metadata (superuser, `lakehouse.plan_rows_mode = 'metadata'`); both decline the counts the count path serves (#438: the bare aggregate, by the FROM clause, a count through a pulled-up view or subquery included) and size every other count, which runs a scan (`count(*)` with a `FILTER`, with `OFFSET`, inside an expression, under `DISTINCT` or under `GROUP BY ()`; spec 23 §4) | Strategy: stats tier at the scan's snapshot (attach pin or current); declines inheritance parents, `TABLESAMPLE` and the range-table count shape (a wrapped count too); a count through a subquery is an ordinary scan there, and is sized |
+| Scan cost | `lakehouse_read_cost`: `10·pages + 10·rows·cpu_operator_cost`, the only scan formula | Serial and partial `ForeignPath` | CustomScan, its parallel twin, **and** the plain TableAM Seq Scan (the same snapshot read, unprojected) |
+| Parallel shape | `lakehouse_read_partial_shape` (small table: one worker, undivided cost) and `lakehouse_read_cost_partial` | Builds its partial path | Builds its parallel twin |
+| Path choice | — | No competitor | Dominance: a narrowing CustomScan retires the plain Seq Scan it narrows (equal cost, never more work) |
+| Lifecycle | — | Catalog sessions, count elision | Managed cut, staged rows, copy-on-write overlay, snapshot capture |
+
+For sizing and costing, dependencies point from a face to the model, never back, and neither face sizes or costs a read itself. Both faces still share the predicate and projection translators in `fdw_plan.c` (`lakehouse_build_predicate_json`, `lakehouse_clauses_of_rel`, `lakehouse_projection_attrs`, and the `lakehouse.rowgroup_pruning` switch). Moving those into a neutral module is a later slice; until then, a change to them changes managed pushdown too. `scripts/check_read_planning.py`, run by docs-sentinel, fails if a face's planning file names a core cost parameter in code, stops calling `lakehouse_read_cost` or `lakehouse_read_size`, or if the model includes a face's header. The `managed_fdw_parity` regress test pins the model on both managed reads: the CustomScan and the plain Seq Scan. Each total moves by exactly `10·rows·Δcpu_operator_cost`, and does not move with `seq_page_cost` or `cpu_tuple_cost`.
 
 ---
 
