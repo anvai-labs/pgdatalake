@@ -6,7 +6,8 @@ from pathlib import Path
 import re
 import subprocess
 
-TILES = Path(__file__).with_name('read_planning_tiles')
+ROOT = Path(__file__).resolve().parents[1]
+TILES = ROOT / 'scripts/read_planning_tiles'
 
 
 def unique_keys(pairs):
@@ -69,7 +70,7 @@ def load_tiles(base=None):
         # visible. A base that already has the checker cannot bootstrap again.
         checker = 'scripts/check_read_planning_ratchet.py'
         rows = subprocess.check_output(['git', 'ls-tree', '-r', base, '--', checker,
-                                        'scripts/read_planning_tiles'], text=True).splitlines()
+                                        'scripts/read_planning_tiles'], cwd=ROOT, text=True).splitlines()
         if not rows:
             return None
         paths = []
@@ -84,7 +85,7 @@ def load_tiles(base=None):
             paths.append(path)
         if not paths:
             raise ValueError('existing ratchet has no base tiles')
-        sources = ((Path(p).stem, subprocess.check_output(['git', 'show', f'{base}:{p}']))
+        sources = ((Path(p).stem, subprocess.check_output(['git', 'show', f'{base}:{p}'], cwd=ROOT))
                    for p in paths)
     registry = {}
     for category, text in sources:

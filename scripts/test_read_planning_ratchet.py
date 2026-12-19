@@ -43,6 +43,14 @@ class RatchetTest(unittest.TestCase):
             with self.assertRaises(ValueError):
                 load_tiles('a' * 40)
 
+    def test_base_commands_are_anchored_to_the_checkout(self):
+        row = '100644 blob abc\tscripts/read_planning_tiles/RP01.json\n'
+        with mock.patch.object(ratchet.subprocess, 'check_output',
+                               side_effect=[row, (ratchet.TILES / 'RP01.json').read_bytes()]) as git:
+            load_tiles('a' * 40)
+        for call in git.call_args_list:
+            self.assertEqual(call.kwargs.get('cwd'), Path(__file__).resolve().parents[1])
+
     def test_regular_tile_modes_round_trip_as_a_base(self):
         tile = ratchet.TILES / 'RP01.json'
         for mode in ('100644', '100755'):
