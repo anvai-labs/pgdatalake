@@ -843,12 +843,14 @@ lineage at its first generation, anchored at the attested head, with two
 read grants, one lookup approval and the send grant carried and the
 retired lineage's send grant revoked; a third read grant whose mapping
 is no longer a reader's is named in the receipt and left where it was,
-and it is processed before the grants that are carried, so the loop goes
-on past a reported grant under either order; a revoked and an expired
-read grant do not follow, an expired lookup approval does not follow,
-what follows keeps its expiry, of two native send approvals the receipt
-counts one to repeat, and another table's approvals are neither counted
-nor carried. The same role without EXECUTE is
+and it is read before the grants that are carried, so the loop goes on
+past a reported grant; with the first two roles swapped, the pin still
+holds. A revoked and an expired read grant do not follow, an expired
+lookup approval does not follow, what follows keeps its expiry (the
+carried readers' grants run for two hours, so a carry that grants the
+default fifteen minutes is seen), of two native send approvals the
+receipt counts one to repeat, and another table's read grant, native
+send approval and lookup approval are neither carried nor counted. The same role without EXECUTE is
 refused with `42501` before the table is locked or read, and with EXECUTE
 alone it later receives the refusal that the publication server is gone.
 The old row keeps its binding and is absent from the new lineage's visible
