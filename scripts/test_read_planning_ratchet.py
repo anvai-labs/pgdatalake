@@ -23,6 +23,10 @@ class RatchetTest(unittest.TestCase):
         step = text.split('      - name: Reject growth or reopening of read-planning exceptions\n')[1]
         self.assertTrue(step.startswith('        if: ' + event + '\n'))
         self.assertIn('check_read_planning_ratchet.py --base "$BASE_SHA"', step.split('      - name:')[0])
+        # Compare with the merge commit's base parent, which fetch-depth 2
+        # provides; pull_request.base.sha can be an older, unfetched commit.
+        self.assertIn('BASE_SHA=$(git rev-parse HEAD^1)', step.split('      - name:')[0])
+        self.assertNotIn('pull_request.base.sha', text)
 
     def test_only_promotion_can_change_a_case(self):
         original = load_tiles()

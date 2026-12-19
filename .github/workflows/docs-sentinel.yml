@@ -40,9 +40,11 @@ jobs:
           python3 -B -m unittest discover -s scripts -p test_read_planning_ratchet.py -v
       - name: Reject growth or reopening of read-planning exceptions
         if: github.event_name == 'pull_request'
-        env:
-          BASE_SHA: ${{ github.event.pull_request.base.sha }}
-        run: python3 -B scripts/check_read_planning_ratchet.py --base "$BASE_SHA"
+        # The merge commit's first parent is the target branch tip this PR is
+        # tested against; fetch-depth 2 above provides it.
+        run: |
+          BASE_SHA=$(git rev-parse HEAD^1)
+          python3 -B scripts/check_read_planning_ratchet.py --base "$BASE_SHA"
       - name: Check pinned performance receipt rules
         if: github.event_name != 'push'
         run: |
