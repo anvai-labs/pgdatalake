@@ -523,11 +523,16 @@ def follows_call_or_control(code, operator):
     prefix = before[:index].rstrip()
     if prefix.endswith(")"):
         previous = opening_parenthesis(prefix)
-        return previous is None or not spells_cast(prefix[previous + 1:-1], prefix[:previous])
+        return previous is None or not (spells_cast(prefix[previous + 1:-1], prefix[:previous])
+                                        or ends_in_control_keyword(prefix[:previous]))
     if prefix.endswith("]"):
         return True
     word = re.search(r"\w+$", prefix)
     return bool(word and word.group() not in {"return", "case", "else", "do"})
+
+
+def ends_in_control_keyword(text):
+    return re.search(r"\b(?:if|while|for|switch)\s*$", text) is not None
 
 
 def is_postfix_increment(code, operator):
@@ -541,8 +546,8 @@ def is_postfix_increment(code, operator):
         return True
     if before.endswith(")"):
         index = opening_parenthesis(before)
-        return index is None or not (spells_cast(before[index + 1:-1], before[:index]) or re.search(
-            r"\b(?:if|while|for|switch)\s*$", before[:index]))
+        return index is None or not (spells_cast(before[index + 1:-1], before[:index])
+                                     or ends_in_control_keyword(before[:index]))
     word = re.search(r"\w+$", before)
     return bool(word and word.group() not in {"return", "case", "else", "do", "sizeof", "_Alignof"})
 
@@ -635,7 +640,8 @@ def check_macros(name, code, problems, model_names, setters=True):
     for macro in MACRO.finditer(code):
         text = macro.group(0)
         line = line_of(code, macro.start("mark"))
-        declaration = re.search(r"\bdefine\s+(\w+)(\([^)]*\))?(.*)", text, re.S)
+        identifier = identifier_pattern(text)
+        declaration = re.search(rf"\bdefine\s+({identifier})(\([^)]*\))?(.*)", text, re.S)
         if declaration is None:
             continue  # A leading universal character name is diagnosed separately.
         macro_name, parameters, body = declaration.groups()
@@ -731,7 +737,8 @@ def check_model_values(name, code, found, problems, *, header=False):
         if len(split_top_level(code[match.start():end if end >= 0 else len(code)], ",")) > 1:
             problems.append(f"{name}:{line_of(code, match.start())}: declares more than one "
                             f"LakehouseReadCost in one declaration; declare each on its own")
-    for match in list(BAD_INIT.finditer(code)) + list(COMPOUND_LITERAL.finditer(code)):
+    initializers = without_decl_attributes(code, preserve_offsets=True)
+    for match in list(BAD_INIT.finditer(initializers)) + list(COMPOUND_LITERAL.finditer(initializers)):
         problems.append(f"{name}:{line_of(code, match.start())}: builds a "
                         f"LakehouseReadCost by hand; only {MODEL} (read_planning.c) "
                         f"makes one")
@@ -871,12 +878,13 @@ def check_face(name, code, problems, model_names):
 
 def has_call(body, name):
     """Recognize a call, not a block-local prototype under the same name."""
+    body = without_decl_attributes(body)
     for occurrence in re.finditer(rf"\b{name}\s*\(", body):
         offset = occurrence.start()
         boundary = max(body.rfind(delimiter, 0, offset) for delimiter in ";{}") + 1
         prefix = body[boundary:offset]
         declared = re.fullmatch(r"\s*(?:[^\W\d]\w*\s+)+\**\s*", prefix)
-        if not declared or re.match(r"\s*(?:return|case|else|do)\b", prefix):
+        if not declared or re.match(r"\s*(?:return|case|else|do|__extension__)\b", prefix):
             return True
     return False
 
@@ -942,6 +950,17 @@ REFERENCED_TAG = re.compile(r"\s*(?:[^\W\d]\w*\s+)*?" + TAG_NAME)
 DECL_ATTRIBUTE = re.compile(r"\b(?:__attribute__|__declspec|_Alignas|alignas|asm|__asm|__asm__|pg_attribute_\w+|"
                             r"_Atomic|(?:__)?typeof(?:__|_unqual)?)\s*\(|\[\[")
 DECL_WORD = re.compile(r"[^\W\d]\w*")
+
+
+def identifier_pattern(text):
+    """Extend regex word continuations to identifier marks present in the text."""
+    if text.isascii():
+        return DECL_WORD.pattern
+    marks = "".join(sorted({char for char in text if not char.isalnum() and char != "_"
+                            and ("A" + char).isidentifier()}))
+    return rf"[^\W\d][\w{re.escape(marks)}]*"
+
+
 DECL_BUILTINS = {"struct", "union", "enum", "void", "char", "int", "float", "double",
                  "signed", "unsigned", "short", "long", "_Bool", "_Complex"}
 DECL_MODIFIERS = {"const", "volatile", "restrict", "__restrict", "__restrict__", "_Atomic",
@@ -950,7 +969,7 @@ DECL_MODIFIERS = {"const", "volatile", "restrict", "__restrict", "__restrict__",
 DECL_KEYWORDS = DECL_BUILTINS | DECL_MODIFIERS
 
 
-def without_decl_attributes(text):
+def without_decl_attributes(text, *, preserve_offsets=False):
     """Remove balanced attribute groups without hiding the declarator."""
     chunks, start = [], 0
     while found := DECL_ATTRIBUTE.search(text, start):
@@ -963,6 +982,8 @@ def without_decl_attributes(text):
             substitute = f"struct {tag.group(1)} " if tag else "int "
         else:
             substitute = "int " if specifier.startswith(("typeof", "__typeof")) else " "
+        if preserve_offsets:
+            substitute = re.sub(r"[^\n]", " ", text[found.start():end])
         chunks.append(text[start:found.start()] + substitute)
         start = end
     return "".join(chunks) + text[start:]
@@ -1028,7 +1049,7 @@ def strip_braces(code, references=None):
             current.append(char)
         start += 1
     if references is not None:
-        references.update(file_scope_tags(declarations))
+        references.update(file_scope_tags(declarations, names))
     return declarations, names
 
 
@@ -1036,7 +1057,7 @@ def _declarator_name(text, typed=True):
     """Read the direct declarator, not its parameter list or array bound."""
     suffix = re.search(r"[\[(]", text)
     prefix = text[:suffix.start()] if suffix else text
-    words = DECL_WORD.findall(prefix)
+    words = re.findall(identifier_pattern(prefix), prefix)
     identifiers = [word for word in words if word not in DECL_KEYWORDS]
     if suffix and suffix.group() == "(":
         end = matching(text, suffix.start(), "(", ")")
@@ -1046,7 +1067,7 @@ def _declarator_name(text, typed=True):
         tagged = any(word in {"struct", "union", "enum"} for word in words)
         built_in = any(word in DECL_BUILTINS for word in words)
         only_type = typed and len(identifiers) <= int(tagged or not built_in)
-        grouped_name = re.match(DECL_WORD.pattern + r"(?:\s*[\[(]|\s*$)", inner)
+        grouped_name = re.match(identifier_pattern(inner) + r"(?:\s*[\[(]|\s*$)", inner)
         if inner.startswith(("*", "(")) or ((only_type or not identifiers) and grouped_name):
             return _declarator_name(inner, typed=False)
     return identifiers[-1] if identifiers else None
@@ -1073,38 +1094,39 @@ def header_declarations(code):
     return declarations, names, references
 
 
-def file_scope_tags(declarations):
+def file_scope_tags(declarations, names):
     tags = set()
     for declaration in declarations:
         if match := REFERENCED_TAG.match(declaration):
             tags.add(match.group(1))
         if re.match(r"\s*(?:_Static_assert|static_assert|StaticAssertDecl)\s*\(", declaration):
-            tags.update(expression_tags(declaration))
+            tags.update(expression_tags(declaration, names))
         else:
             for declarator in split_top_level(declaration, ","):
-                tags.update(declarator_tags(declarator))
+                tags.update(declarator_tags(declarator, names))
     return tags
 
 
-def declarator_tags(declarator):
+def declarator_tags(declarator, names):
     """Bounds and initializers can declare tags; prototype parameters do not."""
     tags, start = set(), 0
     while suffix := re.search(r"[\[(=]", declarator[start:]):
         char = suffix.group()
         at = start + suffix.start()
         if char == "=":
-            tags.update(expression_tags(declarator[at + 1:]))
+            tags.update(expression_tags(declarator[at + 1:], names))
             break
         start = matching(declarator, at, char, "]" if char == "[" else ")")
         content = declarator[at + 1:start - 1]
         if char == "[":
-            tags.update(expression_tags(content))
-        elif re.match(r"\s*(?:\(\s*)*\*", content):
-            tags.update(declarator_tags(content))
+            tags.update(expression_tags(content, names))
+        elif (content.lstrip().startswith(("*", "("))
+              or (re.match(r"\s*\w+\s*\[", content) and not _declarator_name(declarator[:at]))):
+            tags.update(declarator_tags(content, names))
     return tags
 
 
-def expression_tags(expression):
+def expression_tags(expression, names):
     """Tags in type operands, excluding parameters of function pointer types."""
     chunks, start = [], 0
     search = 0
@@ -1118,13 +1140,13 @@ def expression_tags(expression):
             chunks.append(expression[start:parameters])
             start = search = matching(expression, parameters, "(", ")")
     scan = "".join(chunks) + expression[start:]
-    names = set(re.findall(TAG_NAME, scan))
+    tags = set(re.findall(TAG_NAME, scan))
     for enum in re.finditer(r"\benum(?:\s+[^\W\d]\w*)?\s*\{", scan):
         end = matching(scan, enum.end() - 1, "{", "}")
         for item in split_top_level(scan[enum.end():end - 1], ","):
             if name := DECL_WORD.match(item.lstrip()):
                 names.add(name.group())
-    return names
+    return tags
 
 
 def imported_tags(root, model_header, include_specs, wanted, visited):
@@ -1133,7 +1155,7 @@ def imported_tags(root, model_header, include_specs, wanted, visited):
     This resolves the distinction between an opaque tag first declared by
     an object declaration and a reference to a tag from an included header.
     """
-    roots = (root / LAKE, root / "src/include")
+    roots = (root / "src/include", root / LAKE)
     allowed = tuple(path.resolve() for path in roots)
     imported = set()
     pending = [(model_header, include_specs)]
@@ -1223,19 +1245,22 @@ def traverses_directory(path, directory):
     return False
 
 
-def include_candidates(lake, root, header):
-    """Read the literal path from the lakehouse directory first.
+def include_candidates(lake, root, header, quoted):
+    """Resolve literal paths using the known Meson include-root order.
 
     Also recognize explicit lakehouse paths as spelled from an ancestor.
     Do not guess at arbitrary directories on the compiler's include path.
     """
-    yield os.path.join(lake, header)
+    if quoted or os.path.isabs(header):
+        yield os.path.join(lake, header)
     if not os.path.isabs(header):
         core_target = os.path.join(root, "src/include", header)
         if os.path.isfile(core_target):
             if traverses_directory(core_target, lake.resolve()):
                 yield core_target
             return
+        if not quoted:
+            yield os.path.join(lake, header)
         for parent in lake.parents:
             if not parent.is_relative_to(root):
                 break
@@ -1258,7 +1283,7 @@ def check_includes(root, lake, sources, problems):
     graph = {}
     for name, (text, code) in sources.items():
         edges = []
-        for offset, keyword, header, _ in includes_of(text, code):
+        for offset, keyword, header, quoted in includes_of(text, code):
             if header is None:
                 problems.append(f"{name}:{line_of(code, offset)}: includes something other than "
                                 f"a quoted or bracketed header name; name the header")
@@ -1266,7 +1291,7 @@ def check_includes(root, lake, sources, problems):
             # The next include-directory search is intentionally not modeled.
             if keyword == "include_next":
                 continue
-            for target in include_candidates(lake, Path(os.path.abspath(root)), header):
+            for target in include_candidates(lake, Path(os.path.abspath(root)), header, quoted):
                 named = os.path.relpath(target, lake)
                 if os.path.isfile(target) or os.path.islink(target):
                     if (named in sources

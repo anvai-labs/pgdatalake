@@ -1316,10 +1316,49 @@ spool(double rows)
         self.assert_flagged("a macro pastes tokens")
 
     def test_required_call_is_not_satisfied_by_its_prototype(self):
-        self.write("managed_scan.c", MANAGED.replace(
-            "(void) lakehouse_read_size(root, rel, &managed_sizer, rte);",
-            "extern bool lakehouse_read_size(PlannerInfo *, RelOptInfo *, const LakehouseReadSizer *, void *);"))
-        self.assert_flagged("lakehouse_managed_rel_size does not call lakehouse_read_size")
+        original = "(void) lakehouse_read_size(root, rel, &managed_sizer, rte);"
+        for attribute in ("", "__attribute__((warn_unused_result)) "):
+            with self.subTest(attribute=attribute):
+                self.write("managed_scan.c", MANAGED.replace(original,
+                    f"extern bool {attribute}lakehouse_read_size(PlannerInfo *, "
+                    "RelOptInfo *, const LakehouseReadSizer *, void *);"))
+                self.assert_flagged("lakehouse_managed_rel_size does not call lakehouse_read_size")
+        self.write("managed_scan.c", MANAGED.replace(original, original.replace("(void)", "__extension__")))
+        self.assertEqual(self.problems(), [])
+
+    def test_include_search_preserves_angle_precedence(self):
+        core = self.root / "src/include"
+        core.mkdir()
+        (core / "lakehouse_fdw.h").write_text("/* no face dependency */\n")
+        self.write(guard.SHARED[1], SHARED_H + '#include <lakehouse_fdw.h>\n')
+        self.assertEqual(self.problems(), [])
+        self.write(guard.SHARED[1], SHARED_H + '#include "lakehouse_fdw.h"\n')
+        self.assert_flagged("includes face header lakehouse_fdw.h")
+        self.write("probe_relay.h", "/* harmless */\n")
+        (core / "probe_relay.h").symlink_to(self.lake / "lakehouse_fdw.h")
+        self.write(guard.SHARED[1], SHARED_H + '#include <probe_relay.h>\n')
+        self.assert_flagged("includes probe_relay.h, which is not one")
+
+    def test_attributes_do_not_hide_a_fabricated_cost(self):
+        for attribute in ("pg_attribute_unused()", "__attribute__((unused))"):
+            self.write("managed_scan.c", MANAGED.replace(
+                "LakehouseReadCost cost = lakehouse_read_cost(rel->rows, rel->pages);",
+                f"LakehouseReadCost cost {attribute} = {{0.0, 1.0}};\n"
+                "\t(void) lakehouse_read_cost(rel->rows, rel->pages);"))
+            self.assert_flagged("builds a LakehouseReadCost by hand")
+
+    def test_combining_characters_remain_in_macro_and_declaration_names(self):
+        name = "model_q\u0301_hook"
+        self.append(guard.SHARED[1], f"extern int {name};\n")
+        self.write("helpers.c", f"#define {name} 1\n#define _hook 2\n")
+        self.assert_flagged(f"a macro is named like the model's {name}")
+        self.assertFalse(any("model's _hook" in problem for problem in self.problems()))
+
+    def test_imported_tag_does_not_mask_a_model_enumerator(self):
+        self.write("tags.h", "struct MODEL_WIDTH;\n")
+        self.append(guard.SHARED[1], '#include "tags.h"\n'
+                    'extern int extent[sizeof(enum { MODEL_WIDTH = 4 })];\n')
+        self.assertIn("MODEL_WIDTH", guard._model_names(self.root))
 
     def test_model_value_pointer_qualifier_does_not_declare_a_value(self):
         self.write("lakehouse.h", "extern const LakehouseReadCost *model_pointer;\n"
@@ -1344,11 +1383,12 @@ spool(double rows)
                     'extern int wrapped[sizeof(void ((*))(struct AlsoPrototypeOnly *))];\n'
                     'extern int enum_extent[sizeof(enum { MODEL_WIDTH = 4 })];\n'
                     'extern void (*hooks[sizeof(struct GroupedTag *)])(void);\n'
+                    'extern int (extent2[sizeof(struct GroupedArrayTag *)]);\n'
                     '_Static_assert(sizeof(struct AssertTag *) > 0, "nonzero");\n'
                     'extern int deep[sizeof(void (*[sizeof(int)])(struct BoundPrototypeOnly *))];\n')
         self.assertEqual(guard._model_names(self.root), {
             "ModelSeed", "model_width", "extent", "LateBound", "wrapped", "MODEL_WIDTH", "enum_extent",
-            "hooks", "GroupedTag", "AssertTag", "deep",
+            "hooks", "GroupedTag", "extent2", "GroupedArrayTag", "AssertTag", "deep",
         })
 
     def test_incrementing_relation_pointer_does_not_write_its_fields(self):
@@ -1475,6 +1515,10 @@ spool(double rows)
                    "\tif (rel->tuples) ++rel->pages;\n\tif (shape.workers) ++shape.workers;\n"
                    "\tif (lakehouse_read_partial_shape"))
         self.assert_flagged("writes rel->pages, an input", "writes the partial shape shape")
+        self.write("managed_scan.c", MANAGED.replace("\tif (lakehouse_read_partial_shape",
+                   "\tif (rel) (rel->pages)++;\n\tif (rel) (path->total_cost)++;\n"
+                   "\tif (lakehouse_read_partial_shape"))
+        self.assert_flagged("writes rel->pages, an input", "changes total_cost with '++'")
 
     def test_splicing_does_not_join_separate_logical_directives(self):
         self.append(guard.SHARED[1], 'extern int model_option;\n')
