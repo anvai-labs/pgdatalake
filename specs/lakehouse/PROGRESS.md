@@ -82,8 +82,11 @@ The dispatcher reads the stage-2 stamps of a carrier whose whole-list digest
 is not the claim's: a member it lists with that member's own digest is
 already in the lake, so it is adopted there instead of being sent again, and
 the claim is released so the remainder is claimed and sent beside it. A
-carrier holding none of the claim's members is passed over; one without this
-ledger's well-formed stamps is still refused. The carrier gets no attempt
+carrier holding none of the claim's members is passed over, whichever
+lineage of this database left it, so two lineages of one database on one
+remote table are no longer parted by a refusal; one without this ledger's
+well-formed stamps is still refused. A dispatch reports an adoption only
+once the ledger made it. The carrier gets no attempt
 and is never certified, because it also holds rows the restore undid: reads
 stay below it until the table is re-enrolled. The extension moves to 0.4.
 

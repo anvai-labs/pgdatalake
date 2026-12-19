@@ -921,7 +921,7 @@ fn main() -> FixtureResult<()> {
                             );
                         }
                         let claim = fixture.load(hint.operation_id)?;
-                        let done = fixture.sql(&format!(
+                        let adopted_here = fixture.sql(&format!(
                             "SELECT lakehouse.adopt_carried_members('{}', {}, {}, ARRAY[{}]::bigint[])",
                             hint.operation_id,
                             claim.generation,
@@ -932,13 +932,18 @@ fn main() -> FixtureResult<()> {
                                 .map(i64::to_string)
                                 .collect::<Vec<_>>()
                                 .join(",")
-                        ))?;
-                        println!(
-                            "adopted {} {} {}",
-                            adopted.snapshot,
-                            adopted.carried.len(),
-                            done
-                        );
+                        ))? == "t";
+                        if !adopted_here {
+                            // The ledger declined: the operation moved on
+                            // since the dispatch began, or the caller's
+                            // grant no longer stands. Nothing was adopted,
+                            // so the dispatch is a failure the scheduler
+                            // retries.
+                            let declined =
+                                "managed publication adoption was declined: nothing was adopted";
+                            return Err(declined.into());
+                        }
+                        println!("adopted {} {}", adopted.snapshot, adopted.carried.len());
                         return Ok(());
                     }
                 }

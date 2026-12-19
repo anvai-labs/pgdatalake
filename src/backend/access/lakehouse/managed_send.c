@@ -448,16 +448,71 @@ record_carrier_refusal(ManagedSendHold *hold, int64 snapshot)
 }
 
 /*
+ * Whether an adoption reached the ledger. A database below extension 0.4 has
+ * no function to adopt with, so nothing is attempted and the dispatcher
+ * reports that. The ledger declines once the operation has moved on or the
+ * caller's grant no longer stands.
+ */
+typedef enum CarrierAdoptionRecord
+{
+	ADOPTION_UNAVAILABLE,
+	ADOPTION_RECORDED,
+	ADOPTION_DECLINED,
+} CarrierAdoptionRecord;
+
+#define ADOPTION_FUNCTION \
+	"SELECT to_regprocedure('lakehouse.adopt_carried_members(uuid,bigint,bigint,bigint[])') IS NOT NULL"
+
+/* Below 0.4 no dispatch can adopt, so neither reports an adoption. */
+static void
+raise_adoption_unavailable(const PgDatalakeNativeSendProposal *proposal)
+{
+	ereport(ERROR,
+			(errcode(ERRCODE_UNDEFINED_FUNCTION),
+			 errmsg("managed publication adoption requires extension 0.4"),
+			 errdetail("Snapshot %s on main already holds %zu member(s) of this claim, so nothing is sent. "
+					   "The database has no lakehouse.adopt_carried_members: nothing was adopted; "
+					   "update the extension and dispatch again.",
+					   psprintf(INT64_FORMAT, proposal->snapshot), proposal->adopted_len)));
+}
+
+/* Whether the database is at extension 0.4 or later. Records nothing. */
+static bool
+adoption_available(void)
+{
+	bool		isnull;
+	bool		available;
+
+	SetCurrentStatementStartTimestamp();
+	StartTransactionCommand();
+	set_config_option("search_path", "pg_catalog, pg_temp",
+					  PGC_USERSET, PGC_S_SESSION, GUC_ACTION_LOCAL, true, 0, false);
+	PushActiveSnapshot(GetTransactionSnapshot());
+	if (SPI_connect() != SPI_OK_CONNECT)
+		elog(ERROR, "managed publication could not connect to SPI to look up its adoption record");
+	if (SPI_execute(ADOPTION_FUNCTION, true, 1) != SPI_OK_SELECT || SPI_processed != 1)
+		elog(ERROR, "managed publication could not look up its adoption record");
+	/* The probe sets isnull before it is read; nothing may test it earlier. */
+	available = DatumGetBool(SPI_getbinval(SPI_tuptable->vals[0], SPI_tuptable->tupdesc, 1, &isnull));
+	if (isnull)
+		available = false;
+	SPI_finish();
+	PopActiveSnapshot();
+	CommitTransactionCommand();
+	return available;
+}
+
+/*
  * Adopt the members a carrier of this ledger already holds (04b, "A lost tail
  * on a bound table", stage 3), in its own transaction before the dispatcher
  * reports the adoption: those members turn published at that carrier and the
  * claim is released, so the scheduler claims the remainder again. Nothing is
  * sent and no attempt is written, because the carrier also holds rows the
- * restore undid and is never certified. Below extension 0.4 the function does
- * not exist and the adoption is reported unrecorded. Returns whether the
- * ledger adopted them: it declines once the operation has moved on.
+ * restore undid and is never certified. Returns whether the ledger adopted
+ * them, declined, or has no function to adopt with (extension below 0.4):
+ * the dispatcher reports an adoption only when one was recorded.
  */
-static bool
+static CarrierAdoptionRecord
 record_carrier_adoption(ManagedSendHold *hold,
 						const PgDatalakeNativeSendProposal *proposal)
 {
@@ -485,8 +540,7 @@ record_carrier_adoption(ManagedSendHold *hold,
 	PushActiveSnapshot(GetTransactionSnapshot());
 	if (SPI_connect() != SPI_OK_CONNECT)
 		elog(ERROR, "managed publication could not connect to SPI to record an adoption");
-	if (SPI_execute("SELECT to_regprocedure('lakehouse.adopt_carried_members(uuid,bigint,bigint,bigint[])') IS NOT NULL",
-					true, 1) != SPI_OK_SELECT || SPI_processed != 1)
+	if (SPI_execute(ADOPTION_FUNCTION, true, 1) != SPI_OK_SELECT || SPI_processed != 1)
 		elog(ERROR, "managed publication could not look up its adoption record");
 	/* The probe sets isnull before it is read; nothing may test it earlier. */
 	records = DatumGetBool(SPI_getbinval(SPI_tuptable->vals[0], SPI_tuptable->tupdesc, 1, &isnull));
@@ -503,7 +557,9 @@ record_carrier_adoption(ManagedSendHold *hold,
 	SPI_finish();
 	PopActiveSnapshot();
 	CommitTransactionCommand();
-	return adopted;
+	if (!records)
+		return ADOPTION_UNAVAILABLE;
+	return adopted ? ADOPTION_RECORDED : ADOPTION_DECLINED;
 }
 
 static void
@@ -706,7 +762,18 @@ lakehouse_managed_send_hold_main(Datum main_arg)
 				CHECK_FOR_INTERRUPTS();
 				if (proposal.adopted)
 				{
-					record_carrier_adoption(hold, &proposal);
+					CarrierAdoptionRecord recorded = record_carrier_adoption(hold, &proposal);
+
+					/* The receipt names an adoption only the ledger made. */
+					if (recorded == ADOPTION_UNAVAILABLE)
+						raise_adoption_unavailable(&proposal);
+					if (recorded == ADOPTION_DECLINED)
+						ereport(ERROR,
+								(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
+								 errmsg("managed publication adoption was declined: nothing was adopted"),
+								 errdetail("The operation or its approval changed during the dispatch, "
+										   "or the role's send grant no longer stands. The publication "
+										   "stays unsent; the next dispatch judges main again.")));
 					outcome = MANAGED_SEND_ADOPTED;
 				}
 				else
@@ -718,6 +785,9 @@ lakehouse_managed_send_hold_main(Datum main_arg)
 				if (work->owner != NULL)
 					pg_datalake_drop_managed_send(&work->owner);
 				CHECK_FOR_INTERRUPTS();
+				/* Below 0.4 no dispatch could adopt: the diagnostic says so. */
+				if (proposal.adopted && !adoption_available())
+					raise_adoption_unavailable(&proposal);
 				outcome = proposal.carried ? MANAGED_SEND_CARRIED :
 					proposal.adopted ? MANAGED_SEND_ADOPTED :
 					MANAGED_SEND_PREPARED_DISCARDED;

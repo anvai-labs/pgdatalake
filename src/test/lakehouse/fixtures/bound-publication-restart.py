@@ -583,6 +583,44 @@ def run(db, namespace, data, worker, reply_loss, capture_adapter, admitted_trans
                 assert "the ledger does not drive a held publication" in held.stderr, held.stderr
                 assert "authorization" not in held.stderr, held.stderr
                 assert (len(posts), len(requests)) == before, (before, len(posts), len(requests))
+                # 04b stage 3, with the Rust worker. The tail now takes the
+                # claim of both members as well, while the catalog keeps a
+                # carrier this ledger stamped that holds one of them. The
+                # worker reports the cut and sends nothing; the reference
+                # ledger adopts that member at the carrier, releases the
+                # claim and writes no attempt, so the remainder is offered
+                # unclaimed for a new claim to send above the carrier.
+                sql(db, f"""
+                    DELETE FROM {MEM} WHERE operation_id = '{next_operation}';
+                    DELETE FROM {HDR} WHERE operation_id = '{next_operation}';
+                    ALTER TABLE lakehouse.publication_attempts DISABLE TRIGGER guard_publication_attempt;
+                    DELETE FROM lakehouse.publication_attempts WHERE operation_id = '{operation}';
+                    ALTER TABLE lakehouse.publication_attempts ENABLE TRIGGER guard_publication_attempt;
+                    DELETE FROM {MEM} WHERE operation_id = '{operation}';
+                    DELETE FROM {HDR} WHERE operation_id = '{operation}';
+                    UPDATE {SEG} SET published = false, published_snapshot_id = NULL WHERE seg_id = {first};
+                """)
+                cut_operation = str(uuid.uuid4())
+                sql(db, managed_claim(cut_operation, f"{first},{late}"))
+                cut_hint = json.loads(sql(db, "SELECT row_to_json(c) FROM "
+                                          "lakehouse.discover_managed_publication_claims(NULL, 16) c "
+                                          f"WHERE c.operation_id = '{cut_operation}'"))
+                assert cut_hint["mode"] == "send", cut_hint
+                before = (len(posts), len(requests))
+                adopted = subprocess.run([worker], text=True, capture_output=True, timeout=30,
+                                         input=json.dumps(worker_input | {
+                                           "operation_id": cut_operation, "dispatch_hint": cut_hint}))
+                assert (adopted.returncode, adopted.stdout.strip()) == (
+                    0, f"adopted {proposed_snapshot} 1"), (adopted.stdout, adopted.stderr)
+                assert len(posts) == before[0] == 1 and len(requests) > before[1], (before, posts, requests)
+                assert sql(db, f"SELECT published::text || ':' || published_snapshot_id FROM {SEG} "
+                               f"WHERE seg_id = {first}") == f"true:{proposed_snapshot}"
+                assert sql(db, f"SELECT published::text || ':' || coalesce(published_snapshot_id::text, '-') "
+                               f"FROM {SEG} WHERE seg_id = {late}") == "false:-"
+                for ledger in (HDR, MEM, "lakehouse.publication_attempts"):
+                    assert sql(db, f"SELECT count(*) FROM {ledger} WHERE operation_id = '{cut_operation}'") == "0"
+                assert sql(db, f"SELECT eligible::text FROM lakehouse.discover_managed_publication_segments"
+                               f"(NULL, 1024) WHERE segment_id = {late}") == "true"
             capture_source = "seeded" if capture_adapter is None else "ordinary_sql"
             transport = "admitted" if admitted_transport else "legacy_fixture"
             driver = "native" if native_lookup else "rust-fixture"
@@ -595,6 +633,7 @@ def run(db, namespace, data, worker, reply_loss, capture_adapter, admitted_trans
                   f"send_grant_revoked={str(revoke_after_acceptance).lower()} "
                   f"lost_tail_carried_by_rust_worker={str(carried).lower()} "
                   f"held_claim_not_driven={str(carried).lower()} "
+                  f"cut_adopted_by_rust_worker={str(carried).lower()} "
                   f"restart_ms={restart_ms:.1f} verify_and_finalize_ms={recovery_ms:.1f} samples=1")
         finally:
             release.set()

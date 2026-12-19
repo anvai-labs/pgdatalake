@@ -480,10 +480,90 @@ def lost_tail(db, role, lookup, op, first, late, binding, generation, snapshot, 
     # decline left the claim at its second generation and unheld.
     sql(db, f"SELECT setval('lakehouse.ledger_identity_seq', {own_ledger})")
     assert sql(db, "SELECT lakehouse.ledger_identity()::text") == own_ledger
+    untouched = ("false:-,false:-", "1|2|0")
+
+    def pending():
+        """Both members unpublished, and the claim with its two members."""
+        staged = sql(db, f"SELECT string_agg(published::text || ':' || coalesce(published_snapshot_id::text, '-'), "
+                         f"',' ORDER BY seg_id) FROM {SEG} WHERE seg_id IN ({first}, {late})")
+        rows = sql(db, f"SELECT (SELECT count(*) FROM {HDR} WHERE operation_id = '{third}') || '|' || "
+                       f"(SELECT count(*) FROM {MEM} WHERE operation_id = '{third}') || '|' || "
+                       f"(SELECT count(*) FROM {ATTEMPTS} WHERE operation_id = '{third}')")
+        return staged, rows
+
+    # A database still at 0.3, with these binaries, has no function to adopt
+    # with. Neither the prepare-only diagnostic nor a dispatch reports an
+    # adoption there: both say the extension is short, and the ledger is as
+    # it was until the extension is updated.
+    assert sql(db, "SELECT extversion FROM pg_extension WHERE extname = 'lakehouse'") == "0.3"
+    assert pending() == untouched, pending()
+    before_short = len(reads)
+    short = subprocess.run(PSQL + ["-d", db], text=True, capture_output=True, timeout=35,
+                           input=f"SET ROLE {role}; SELECT {prepare.PREPARE}('{third}', 2);")
+    assert short.returncode, short.stdout
+    assert "ERROR:  42883: managed publication adoption requires extension 0.4" in short.stderr, short.stderr
+    assert f"DETAIL:  Snapshot {snapshot} on main already holds 1 member(s) of this claim" in short.stderr, short.stderr
+    assert pending() == untouched, pending()
+    sql(db, dispatch(third, 2), error="42883")
+    assert pending() == untouched, pending()
+    assert len(reads) - before_short == 2, reads[before_short:]
+    sql(db, "ALTER EXTENSION lakehouse UPDATE TO '0.4'")
+    assert sql(db, "SELECT extversion FROM pg_extension WHERE extname = 'lakehouse'") == "0.4"
+
+    # The adoption requires an unexpired grant, as the recorder does. It
+    # verifies nothing, so that check is its only fence. Control first, in a
+    # transaction that is rolled back: with its grant standing the role's
+    # call adopts. With the grant expired the same call adopts nothing.
+    adopt = (f"SELECT lakehouse.adopt_carried_members('{third}', 2, {snapshot}, "
+             f"ARRAY[{first}]::bigint[]);")
+    control = subprocess.run(PSQL + ["-d", db, "-U", role], text=True, capture_output=True,
+                             timeout=35, env=dict(os.environ, PGCONNECT_TIMEOUT="5"),
+                             input=f"BEGIN;\n{adopt}\nROLLBACK;")
+    assert control.returncode == 0 and "t" in control.stdout.split(), control.stderr + control.stdout
+    assert pending() == untouched, pending()
+    sql(db, f"UPDATE {prepare.GRANTS} SET expires_at = clock_timestamp() - interval '1 minute' "
+            f"WHERE binding_id = '{binding}'")
+    try:
+        expired = subprocess.run(PSQL + ["-d", db, "-U", role], text=True, capture_output=True,
+                                 timeout=35, env=dict(os.environ, PGCONNECT_TIMEOUT="5"),
+                                 input=adopt)
+        assert expired.returncode == 0 and "f" in expired.stdout.split(), expired.stderr + expired.stdout
+        assert pending() == untouched, pending()
+    finally:
+        sql(db, f"UPDATE {prepare.GRANTS} SET expires_at = clock_timestamp() + interval '5 minutes' "
+                f"WHERE binding_id = '{binding}'")
+
+    # A genuine decline: the generation advances while the judge's catalog
+    # read is paused, so the ledger adopts nothing, and the dispatch reports
+    # the decline instead of an adoption.
+    gate, release = Event(), Event()
+    before_decline = len(reads)
+    restart.catalog_request = paused
+    try:
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            launch = pool.submit(subprocess.run, PSQL + ["-d", db], text=True, capture_output=True,
+                                 timeout=35, input=dispatch(third, 2),
+                                 env=dict(os.environ, PGAPPNAME="lost_tail_adoption_decline"))
+            assert gate.wait(10), "the adoption dispatch did not reach the catalog"
+            assert sql(db, f"SELECT lakehouse.advance_publication_generation('{third}', 2)") == "3"
+            release.set()
+            declined = launch.result(timeout=20)
+    finally:
+        restart.catalog_request = forward
+    hold.wait_for(db, f"NOT {WORKER})")
+    assert declined.returncode, declined.stdout
+    assert "ERROR:  55000: managed publication adoption was declined: nothing was adopted" \
+        in declined.stderr, declined.stderr
+    assert "The publication stays unsent; the next dispatch judges main again" in declined.stderr, declined.stderr
+    assert pending() == untouched, pending()
+    assert sql(db, f"SELECT owner_generation FROM {HDR} WHERE operation_id = '{third}'") == "3"
+    assert len(reads) - before_decline == 1, reads[before_decline:]
+
     before_adopt = (len(posts), len(reads))
     recency = "SELECT count(*) FROM lakehouse.publication_verified_recency"
     recency_before = sql(db, recency)
-    receipt = json.loads(sql(db, dispatch(third, 2)))
+    # The decline left the claim at its third generation.
+    receipt = json.loads(sql(db, dispatch(third, 3)))
     assert receipt == {"status": "adopted", "snapshot_id": str(snapshot), "members": 1}, receipt
     # The adopted member is published at the carrier; the other is still
     # staged. The claim is gone, and no attempt was written: the carrier also
@@ -521,10 +601,12 @@ def lost_tail(db, role, lookup, op, first, late, binding, generation, snapshot, 
     lookups = [bearer for _, bearer in reads[loaded:] if bearer == "Bearer fixture-lookup"]
     # Per carried claim: one metadata load to prepare only, one to dispatch,
     # one lookup. One load for each refused send and for the prepare-only
-    # diagnostic, none for the held one and none for the expired-grant probe,
-    # one for the decline, one for the adoption, and one for the remainder's
-    # send, which loads once and posts once.
-    assert (len(sends), len(lookups), len(reads) - loaded) == (10, 3, 13), (
+    # diagnostic, none for the held one and none for the expired-grant probes,
+    # one for the refusal's decline, one each for the diagnostic and the
+    # dispatch that found the extension short of 0.4, one for the adoption's
+    # decline, one for the adoption, and one for the remainder's send, which
+    # loads once and posts once.
+    assert (len(sends), len(lookups), len(reads) - loaded) == (13, 3, 16), (
         len(sends), len(lookups), len(reads) - loaded)
     assert len(posts) == shipped + 1, posts
     # Each row is in the table once: the adopted member came from the carrier
@@ -539,7 +621,9 @@ def lost_tail(db, role, lookup, op, first, late, binding, generation, snapshot, 
                       "refusal_names_snapshot": True, "refusal_held": True,
                       "standalone_authorization_refused": True, "outsider_locks_nothing": True,
                       "expired_grant_records_nothing": True, "decline_names_race": True,
-                      "carrier_stamped": True, "cut_adopted_members": 1, "remainder_sent_once": True,
+                      "carrier_stamped": True, "extension_short_not_adopted": True,
+                      "expired_grant_adopts_nothing": True, "adoption_decline_reported": True,
+                      "cut_adopted_members": 1, "remainder_sent_once": True,
                       "sample_count": 1}, sort_keys=True), flush=True)
 
 
@@ -759,7 +843,9 @@ def main():
         role, lookup = f"{db}_send", f"{db}_lookup"
         sql(admin, f"CREATE DATABASE {db}")
         try:
-            sql(db, "CREATE EXTENSION lakehouse; CREATE EXTENSION pg_walinspect;")
+            # At 0.3: the lost-tail scenario updates the extension to 0.4 where
+            # a cut carrier is adopted, as a deployment does.
+            sql(db, "CREATE EXTENSION lakehouse VERSION '0.3'; CREATE EXTENSION pg_walinspect;")
             install(db, role, lookup)
             if temporary:
                 install_session_mappings(db, role, lookup)

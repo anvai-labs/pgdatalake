@@ -226,8 +226,10 @@ unsafe fn prepare_native_send(
 
 /// Prepare outside a PostgreSQL transaction, write an exact borrowed view,
 /// and return its unique owner. Failure returns NULL with an empty view,
-/// except for a refusal, which names its carrier. A proposal rebuilt from a
-/// carrier on `main` that already holds the members sets `carried`.
+/// except for a refusal, which names its carrier, and for an adoption, which
+/// names the carrier and the members it holds through `adopted`,
+/// `adopted_len` and `adopted_segments` and has no owner. A proposal rebuilt
+/// from a carrier on `main` that already holds the members sets `carried`.
 /// An unconfirmed owner can be dropped without I/O. Preparation may finish
 /// immutable PUTs while the caller's cancellation is pending.
 ///

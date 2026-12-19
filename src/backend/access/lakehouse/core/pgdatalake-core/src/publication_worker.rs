@@ -479,7 +479,10 @@ impl PreparedManagedSend {
 /// A carrier on `main` that already holds the members yields a proposal
 /// rebuilt from it, marked `carried`, with no object written; a carrier this
 /// ledger cannot attribute fails with `CarrierAhead` at stage
-/// `carrier_ahead`.
+/// `carrier_ahead`; a carrier of this ledger that holds some of the members
+/// fails with `CarrierAdopted` at stage `carrier_adoption`, naming that
+/// carrier and those members for the ledger to adopt before the remainder
+/// is claimed again.
 pub fn prepare_publication_send(
     catalog: &ScopedPublisher,
     admitted: PublicationDispatchHint,

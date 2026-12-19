@@ -12,11 +12,13 @@
 \echo Use "ALTER EXTENSION lakehouse UPDATE TO '0.4'" to load this file. \quit
 
 -- The dispatcher calls this, in its own transaction, before it reports an
--- adoption. It acts only for a superuser session or the role a native send
--- grant names for the claim's binding, at the owning generation, for a claim
+-- adoption. It acts only for a superuser session or the role an unexpired
+-- native send grant names for the claim's binding, as the refusal recorder
+-- does, at the owning generation, for a claim
 -- with no attempt and no hold; for anyone else it returns false. It takes no
 -- lock until it has read that the caller is entitled, so a caller it refuses
--- cannot block the dispatcher.
+-- cannot block the dispatcher. Nothing here is verified, so that check is
+-- the adoption's only fence.
 --
 -- The members named must belong to this claim and still be unpublished.
 -- They turn published at the carrier, and the claim is released: its member
@@ -60,7 +62,8 @@ BEGIN
                OR EXISTS (
                    SELECT FROM lakehouse.publication_native_send_grants g
                    JOIN pg_catalog.pg_roles r ON r.oid = g.worker_role
-                   WHERE g.binding_id = claim.capture_binding_id AND r.rolname = session_user));
+                   WHERE g.binding_id = claim.capture_binding_id AND r.rolname = session_user
+                     AND g.expires_at > clock_timestamp()));
         IF locked THEN
             UPDATE lakehouse.lakehouse_delta_segments AS segment
                SET published = true, published_snapshot_id = snapshot

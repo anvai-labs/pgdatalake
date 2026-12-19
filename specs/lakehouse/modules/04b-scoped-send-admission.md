@@ -159,7 +159,14 @@ accepts at most 1,024 members, 65,536 rows and 8 MiB of capture payload; a
 job that names its ledger, which the proposal stamps, at most 256 members
 ([A lost tail on a bound table](#a-lost-tail-on-a-bound-table), stage 2).
 The member payloads use the existing UTF-8 JSON capture format. A refused
-preparation clears the result view and returns no owner. On success, the
+preparation clears the result view and returns no owner. A preparation
+that adopts
+([A lost tail on a bound table](#a-lost-tail-on-a-bound-table), stage 3)
+does the same and sets `adopted`, with the carrier's snapshot, the count
+in `adopted_len` and those members' ids in `adopted_segments`, an array of
+256 that a constant assertion ties to the library's stamped-member cap; the
+native caller records the adoption with the ledger before it reports one.
+On success, the
 view borrows the exact request bytes and exposes the parent, proposed
 snapshot and SHA-256 digest. Copy what authorization needs while the
 owner lives. Drop consumes the owner in the preparing process and clears
@@ -400,7 +407,7 @@ decision [06i](06i-lake-compute-topology.md#writer-sequence) names, and no
 procedure performs it.
 
 **Proposed decision (2026-12-18).** Four stages, each landing on its own
-and useful alone. Stages 1 and 2 have landed. Until the last lands, 06i's hold
+and useful alone. Stages 1 to 3 have landed. Until the last lands, 06i's hold
 after a lost-tail recovery stands.
 
 1. **Adopt or refuse.** Before an operation's first attempt, with the
@@ -624,11 +631,13 @@ carries it.
   releases the claim: its member rows and the claim row go, so discovery
   offers the remainder unclaimed and a new claim sends it. Its walk passes
   the carrier over, because the carrier holds none of the remainder. The
-  function acts only for a superuser session or the role a native send
-  grant names for the claim's binding, at the owning generation, for a
+  function acts only for a superuser session or the role an unexpired
+  native send grant names for the claim's binding, as the refusal recorder
+  does, at the owning generation, for a
   claim with no attempt and no hold; it takes no lock until it has read
   that the caller is entitled, and it flushes locally like every durable
-  record of the ledger. Any role may call it, so no deployment needs a new
+  record of the ledger. It verifies nothing, so that check is its only
+  fence. Any role may call it, so no deployment needs a new
   grant for a cut carrier to be resolved.
 - **No attempt, no certification.** The carrier also holds rows the restore
   undid, so certifying it would show rows the local table no longer has.
@@ -644,9 +653,19 @@ carries it.
   no longer parted by a refusal ("Changed at `0.4`", above).
 - **The dispatcher.** The native dispatch records the adoption in its own
   transaction and receipts `{"status":"adopted","snapshot_id":C,
-  "members":n}`; the prepare-only diagnostic reports the same and records
-  nothing. The Rust worker library reports the members and leaves the
-  adoption to the ledger built on it; the reference ledger performs it.
+  "members":n}` only once the ledger has made it. A database still at
+  `0.3` has no function to adopt with, so there the dispatch raises
+  `42883`, "managed publication adoption requires extension 0.4", names
+  the carrier in its detail and changes nothing; the update to `0.4` and a
+  new dispatch adopt. When the ledger declines, because the operation or
+  its approval changed during the dispatch or the role's grant expired, the
+  dispatch raises `55000`, "managed publication adoption was declined:
+  nothing was adopted", and the next dispatch judges `main` again. The
+  prepare-only diagnostic reports the adoption a dispatch would make and
+  records nothing, and raises the `42883` error below `0.4`. The Rust
+  worker library reports the members and leaves the adoption to the ledger
+  built on it; the reference ledger performs it and fails the dispatch when
+  the ledger declines.
 - **A hold from before `0.4`.** A cut carrier refused at `0.3` left its
   operation held. After the update the operator releases it with
   `lakehouse.release_publication_refusal`, and the next dispatch adopts.
@@ -698,7 +717,17 @@ claim function's cap. For stage 3 the
 turns the same carrier into this ledger's own and pins the cut: one of the
 claim's two members is adopted at the carrier, the claim is released with
 no attempt and no recency row, discovery offers the remainder, a new claim
-sends it beside the carrier, and the table holds each row once. The Rust
+sends it beside the carrier, and the table holds each row once. The same
+scenario stays at `0.3` until the cut: there the diagnostic and a dispatch
+raise `42883` and the claim is as it was, and the update to `0.4` lets the
+dispatch adopt. After the update a role whose grant expired adopts nothing
+where the same call with the grant standing adopts, and a dispatch whose
+claim advanced during the judge's catalog read reports the decline with
+the claim unchanged. The
+[restart fixture](../../../src/test/lakehouse/fixtures/bound-publication-restart.py)
+drives the reference ledger in its crash-recovery case on the admitted
+transport: a cut claim is adopted at the carrier with no catalog write and
+no attempt, and the remainder is offered unclaimed. The Rust
 tests pin the judge itself: a member listed with its own digest is
 adopted, one listed with another digest is not, a carrier holding none of
 the claim's members is passed over and the walk continues, and a carrier

@@ -89,6 +89,9 @@ SELECT pg_get_functiondef('lakehouse.adopt_carried_members(uuid, bigint, bigint,
          NOT LIKE '%INSERT INTO lakehouse.publication_attempts%' AS adoption_writes_no_attempt,
        pg_get_functiondef('lakehouse.adopt_carried_members(uuid, bigint, bigint, bigint[])'::regprocedure)
          NOT LIKE '%verified_snapshot_id = snapshot%' AS adoption_verifies_nothing;
+-- The adoption verifies nothing, so an unexpired send grant is its only fence.
+SELECT pg_get_functiondef('lakehouse.adopt_carried_members(uuid, bigint, bigint, bigint[])'::regprocedure)
+         LIKE '%g.expires_at > clock_timestamp()%' AS adoption_requires_unexpired_grant;
 
 -- 1.32's newest objects: the ledger identity (spec 15 §4.3.1) and its
 -- accessor. A configuration SEQUENCE the script mints: the identity must
