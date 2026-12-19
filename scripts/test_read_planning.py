@@ -1284,6 +1284,46 @@ spool(double rows)
                     'extern struct ModelState *model_state;\n')
         self.assertIn("ModelState", guard._model_names(self.root))
 
+    def test_type_operands_preserve_nested_model_names_and_imports(self):
+        types = ('extern _Atomic(struct Outer { struct Inner *item; enum { ATOMIC_MODE = 1 } mode; } *) model_atomic;\n'
+                 'extern __typeof__(struct ModelTag *) typed;\n')
+        self.append(guard.SHARED[1], types)
+        self.assertEqual(guard._model_names(self.root),
+                         {'Outer', 'Inner', 'ATOMIC_MODE', 'model_atomic', 'ModelTag', 'typed'})
+        self.write('tags.h', types)
+        self.write(guard.SHARED[1], SHARED_H + '#include "tags.h"\nextern struct Inner *obj;\n'
+                   'extern struct ModelTag *obj2;\n')
+        self.assertEqual(guard._model_names(self.root), {'obj', 'obj2'})
+
+    def test_grouped_bound_with_typedef_and_combining_marks(self):
+        self.append(guard.SHARED[1], 'typedef int Span; extern Span (spans[sizeof(struct SpanBound *)]);\n'
+                    'extern struct Model_q\u0301tag *obj; enum { Model_q\u0301enum = 1 };\n')
+        self.append(guard.SHARED[1], 'extern void probe(Span [sizeof(struct PrototypeOnly *)]);\n')
+        self.assertEqual(guard._model_names(self.root),
+                         {'Span', 'spans', 'SpanBound', 'Model_q\u0301tag', 'obj', 'Model_q\u0301enum', 'probe'})
+
+    def test_whitespace_continuations_preserve_include_offsets_and_line_comments(self):
+        for gap in (' ', '\t  '):
+            continuation = chr(92) + gap + '\n'
+            self.write(guard.SHARED[1], SHARED_H + '#inc' + continuation + 'lude "lakehouse_fdw.h"\n')
+            self.assert_flagged('includes face header lakehouse_fdw.h')
+            self.write(guard.SHARED[1], SHARED_H + '// comment' + continuation + '#include "lakehouse_fdw.h"\n')
+            self.assertEqual(self.problems(), [])
+
+    def test_missing_nested_link_does_not_shadow_core_header(self):
+        core = self.root / 'src/include/probe'
+        core.mkdir(parents=True)
+        (core / 'support.h').write_text('/* unrelated */\n')
+        (self.lake / 'probe').mkdir()
+        (self.lake / 'probe/support.h').symlink_to('missing.h')
+        self.append(guard.SHARED[1], '#include "probe/support.h"\n')
+        self.assertEqual(self.problems(), [])
+
+    def test_typeof_cannot_alias_the_model_type(self):
+        self.append('managed_scan.c', '\nvoid make(void) { typedef __typeof__(LakehouseReadCost) CostAlias; '
+                    'CostAlias fabricated = {0.0, 123.0}; }\n')
+        self.assert_flagged('may not alias the LakehouseReadCost type')
+
     def test_atomic_tag_declaration_is_not_erased(self):
         self.write(guard.SHARED[1], SHARED_H + 'extern _Atomic(struct ModelState *) model_state;\n')
         self.assertEqual(guard._model_names(self.root), {"ModelState", "model_state"})
@@ -1323,6 +1363,9 @@ spool(double rows)
                     f"extern bool {attribute}lakehouse_read_size(PlannerInfo *, "
                     "RelOptInfo *, const LakehouseReadSizer *, void *);"))
                 self.assert_flagged("lakehouse_managed_rel_size does not call lakehouse_read_size")
+        self.write("managed_scan.c", MANAGED.replace(original,
+            "extern bool (lakehouse_read_size(PlannerInfo *, RelOptInfo *, const LakehouseReadSizer *, void *));"))
+        self.assert_flagged("lakehouse_managed_rel_size does not call lakehouse_read_size")
         self.write("managed_scan.c", MANAGED.replace(original, original.replace("(void)", "__extension__")))
         self.assertEqual(self.problems(), [])
 
@@ -1524,6 +1567,11 @@ spool(double rows)
         self.append(guard.SHARED[1], 'extern int model_option;\n')
         self.write("helpers.c", '#define UNUSED ' + '\\' * 2 + '\n\n#define model_option other_option\n')
         self.assert_flagged("helpers.c:3: a macro is named like the model's model_option")
+
+    def test_member_at_start_of_aggregate_is_not_a_file_scope_object(self):
+        self.write("helpers.c", "struct Holder {LakehouseReadCost cost;};\n")
+        self.assertEqual(self.problems(), [
+            "helpers.c:1: may not embed a LakehouseReadCost in an aggregate"])
 
     def test_macros_and_aggregates_cannot_hide_the_model_type(self):
         self.append("managed_scan.c", "\n#define ReadAlias LakehouseReadCost\n")

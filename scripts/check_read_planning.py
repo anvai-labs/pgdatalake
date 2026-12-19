@@ -268,7 +268,8 @@ INCLUDE = re.compile(DIRECTIVE_START + r"(?P<keyword>" + HEADER_KEYWORD + r")", 
 # A backslash-newline is a splice to C, which deletes it before tokenizing:
 # in a name, in an operator, between a macro's lines. The text is read with
 # every splice removed before any rule runs, so no rule has to know of one.
-SPLICE = re.compile(r"\\\n")
+# GCC and Clang also splice horizontal whitespace after the backslash.
+SPLICE = re.compile(r"\\[ \t\v\f]*\n")
 # A name written with a universal character name does not read as the name it
 # is, and a trigraph sequence is another character to a compiler told to read
 # it (C23 removed trigraphs).
@@ -347,6 +348,7 @@ def code_only(text):
     masked = re.sub(r"%:%:|<:|:>|<%|%>", lambda token: spellings[token.group()], "".join(chunks))
     code = Spliced(masked)
     code.cuts = getattr(text, "cuts", ())
+    code.removed = getattr(text, "removed", (0,))
     code.newlines = tuple(found.start() for found in re.finditer("\n", text))
     return code
 
@@ -360,22 +362,25 @@ class Spliced(str):
     at which a newline was taken out with its backslash: what follows there
     is on the next line of the file."""
     cuts = ()
+    removed = (0,)
     newlines = None
 
 
 def splice(code):
     """`code` as C reads it once phase 2 has run: every backslash-newline
     removed, wherever it fell."""
-    if "\\\n" not in code:
+    if not SPLICE.search(code):
         return code
-    out, cuts, at = [], [], 0
+    out, cuts, removed, at = [], [], [0], 0
     for found in SPLICE.finditer(code):
         out.append(code[at:found.start()])
-        cuts.append(found.start() - 2 * len(cuts))
+        cuts.append(found.start() - removed[-1])
+        removed.append(removed[-1] + len(found.group()))
         at = found.end()
     out.append(code[at:])
     spliced = Spliced("".join(out))
     spliced.cuts = tuple(cuts)
+    spliced.removed = tuple(removed)
     return spliced
 
 
@@ -389,9 +394,9 @@ def line_of(code, offset):
 
 def raw_of(code, offset):
     """`offset`, a position in the spliced `code`, as the position of the same
-    character in the file's text: each splice before it took two characters
-    out of the code."""
-    return offset + 2 * bisect.bisect_right(getattr(code, "cuts", ()), offset)
+    character in the file's text, accounting for variable-width splices."""
+    count = bisect.bisect_right(getattr(code, "cuts", ()), offset)
+    return offset + getattr(code, "removed", (0,))[count]
 
 
 def matching(code, start, opener, closer):
@@ -686,6 +691,7 @@ def keep_cuts(text, source):
     """`text`, which is as long as `source`: it remembers `source`'s cuts."""
     kept = Spliced(text)
     kept.cuts = source.cuts
+    kept.removed = source.removed
     kept.newlines = source.newlines
     return kept
 
@@ -708,6 +714,9 @@ def declared_model_values(code, found, offset):
 def check_model_values(name, code, found, problems, *, header=False):
     """A LakehouseReadCost is made only by the model, one per declaration, inside
     a function, and never changed."""
+    for alias in re.finditer(rf"\btypedef\b[^;{{}}]*\b(?:__)?typeof(?:__|_unqual)?\s*\(\s*"
+                             rf"{TYPE_QUALIFIER}{READ_COST_TYPE}\s*{TYPE_QUALIFIER}\)", code):
+        problems.append(f"{name}:{line_of(code, alias.start())}: may not alias the LakehouseReadCost type")
     aggregates = [(body.end(), matching(code, body.end() - 1, "{", "}"))
                   for body in AGGREGATE_BODY.finditer(code)]
     for match in READ_COST_DECL.finditer(code):
@@ -835,8 +844,8 @@ def check_face(name, code, problems, model_names):
                             rf"({ASSIGNMENT}|\+\+|--)|(?:\+\+|--)[\s(]*{reference}"
                             rf"(rows|pages|tuples)\b)")
         for write in inputs.finditer(code):
-            if write.group(3) and is_postfix_increment(code, write.start()):
-                continue
+            # A postfix increment cannot be followed directly by another
+            # identifier or a grouped lvalue. The prefix arm admits only these.
             receiver = code[write.start():write.end(3)] if write.group(3) else ""
             if receiver.count(")") > receiver.count("("):
                 continue  # (++rel)->pages changes the receiver, not the field.
@@ -860,8 +869,7 @@ def check_face(name, code, problems, model_names):
                                  rf"|(?:\+\+|--)[\s(]*{shape}\b))")
             for write in written.finditer(params + body):
                 op = write.group("op")
-                if (op and follows_call_or_control(params + body, write.start("op"))
-                        or not op and is_postfix_increment(params + body, write.start())):
+                if op and follows_call_or_control(params + body, write.start("op")):
                     continue
                 problems.append(f"{function}: writes the partial shape {shape} "
                                 f"('{' '.join(write.group('write').split())}'); only "
@@ -883,8 +891,8 @@ def has_call(body, name):
         offset = occurrence.start()
         boundary = max(body.rfind(delimiter, 0, offset) for delimiter in ";{}") + 1
         prefix = body[boundary:offset]
-        declared = re.fullmatch(r"\s*(?:[^\W\d]\w*\s+)+\**\s*", prefix)
-        if not declared or re.match(r"\s*(?:return|case|else|do|__extension__)\b", prefix):
+        declared = re.fullmatch(r"\s*(?:[^\W\d]\w*\s+)+(?:[*(]\s*)*", prefix)
+        if not declared or re.match(r"\s*(?:if|while|for|switch|return|case|else|do|__extension__)\b", prefix):
             return True
     return False
 
@@ -944,9 +952,10 @@ def check_header(name, code, problems, model_names):
     check_model_values(name, statements, functions(statements), problems, header=True)
 
 
-TAG_NAME = r"\b(?:struct|union|enum)\s+([^\W\d]\w*)\b"
-DECL_TAG = re.compile(r"\b(struct|union|enum)(?:\s+([^\W\d]\w*))?\s*$")
-REFERENCED_TAG = re.compile(r"\s*(?:[^\W\d]\w*\s+)*?" + TAG_NAME)
+def tag_pattern(text):
+    return rf"\b(?:struct|union|enum)\s+({identifier_pattern(text)})"
+
+
 DECL_ATTRIBUTE = re.compile(r"\b(?:__attribute__|__declspec|_Alignas|alignas|asm|__asm|__asm__|pg_attribute_\w+|"
                             r"_Atomic|(?:__)?typeof(?:__|_unqual)?)\s*\(|\[\[")
 DECL_WORD = re.compile(r"[^\W\d]\w*")
@@ -977,11 +986,12 @@ def without_decl_attributes(text, *, preserve_offsets=False):
         opener = found.group()[-1]
         end = matching(text, found.start() if opener == "[" else found.end() - 1,
                        opener, "]" if opener == "[" else ")")
-        if specifier == "_Atomic":
-            tag = REFERENCED_TAG.match(text[found.end():end - 1])
-            substitute = f"struct {tag.group(1)} " if tag else "int "
+        if specifier.startswith(("_Atomic", "typeof", "__typeof")):
+            operand = text[found.end():end - 1].strip()
+            # Keep direct tag types intact, including nested member declarations.
+            substitute = operand + " " if re.match(r"(?:struct|union|enum)\b", operand) else "int "
         else:
-            substitute = "int " if specifier.startswith(("typeof", "__typeof")) else " "
+            substitute = " "
         if preserve_offsets:
             substitute = re.sub(r"[^\n]", " ", text[found.start():end])
         chunks.append(text[start:found.start()] + substitute)
@@ -1009,7 +1019,7 @@ def strip_braces(code, references=None):
         if char == "{":
             end = matching(code, start, "{", "}")
             prefix = "".join(current)
-            tag = DECL_TAG.search(prefix)
+            tag = re.search(rf"\b(struct|union|enum)(?:\s+({identifier_pattern(prefix)}))?\s*$", prefix)
             if tag:
                 if tag.group(2):
                     names.add(tag.group(2))
@@ -1020,7 +1030,7 @@ def strip_braces(code, references=None):
                 body = code[start + 1:end - 1]
                 if tag.group(1) == "enum":
                     for element in split_top_level(body, ","):
-                        name = DECL_WORD.match(element.lstrip())
+                        name = re.match(identifier_pattern(element), element.lstrip())
                         if name:
                             names.add(name.group())
                 else:
@@ -1097,7 +1107,7 @@ def header_declarations(code):
 def file_scope_tags(declarations, names):
     tags = set()
     for declaration in declarations:
-        if match := REFERENCED_TAG.match(declaration):
+        if match := re.match(r"\s*(?:[^\W\d]\w*\s+)*?" + tag_pattern(declaration), declaration):
             tags.add(match.group(1))
         if re.match(r"\s*(?:_Static_assert|static_assert|StaticAssertDecl)\s*\(", declaration):
             tags.update(expression_tags(declaration, names))
@@ -1121,7 +1131,8 @@ def declarator_tags(declarator, names):
         if char == "[":
             tags.update(expression_tags(content, names))
         elif (content.lstrip().startswith(("*", "("))
-              or (re.match(r"\s*\w+\s*\[", content) and not _declarator_name(declarator[:at]))):
+              or (re.match(r"\s*\w+\s*\[", content)
+                  and _declarator_name(declarator) == _declarator_name(content, typed=False))):
             tags.update(declarator_tags(content, names))
     return tags
 
@@ -1140,11 +1151,11 @@ def expression_tags(expression, names):
             chunks.append(expression[start:parameters])
             start = search = matching(expression, parameters, "(", ")")
     scan = "".join(chunks) + expression[start:]
-    tags = set(re.findall(TAG_NAME, scan))
+    tags = set(re.findall(tag_pattern(scan), scan))
     for enum in re.finditer(r"\benum(?:\s+[^\W\d]\w*)?\s*\{", scan):
         end = matching(scan, enum.end() - 1, "{", "}")
         for item in split_top_level(scan[enum.end():end - 1], ","):
-            if name := DECL_WORD.match(item.lstrip()):
+            if name := re.match(identifier_pattern(item), item.lstrip()):
                 names.add(name.group())
     return tags
 
@@ -1293,7 +1304,7 @@ def check_includes(root, lake, sources, problems):
                 continue
             for target in include_candidates(lake, Path(os.path.abspath(root)), header, quoted):
                 named = os.path.relpath(target, lake)
-                if os.path.isfile(target) or os.path.islink(target):
+                if os.path.isfile(target):
                     if (named in sources
                             and os.path.realpath(target) == os.path.join(real_directory, named)
                             and not any(parent.is_symlink() for parent in Path(target).parents
