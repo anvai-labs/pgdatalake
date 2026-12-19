@@ -1269,6 +1269,15 @@ spool(double rows)
         self.append(guard.SHARED[1], f"#if __has_include(<{prefix}>)\n#include <{prefix}>\n#endif\n")
         self.assertEqual(self.problems(), [])
 
+    def test_cli_root_symlink_and_parent_component_keep_the_real_tree(self):
+        alt = self.root / "alt"
+        child = self.root / "child"
+        alt.mkdir()
+        child.mkdir()
+        (alt / "link").symlink_to(child, target_is_directory=True)
+        self.append(guard.SHARED[1], '#include "lakehouse_fdw.h"\n')
+        self.assertEqual(guard.check(alt / "link" / ".."), ["read_planning.h: includes face header lakehouse_fdw.h"])
+
     def test_tag_import_does_not_normalize_an_invalid_literal_operand(self):
         self.write("tags.h", "struct ModelState;\n")
         self.append(guard.SHARED[1], '#if __has_include("tags.h/")\n#include "tags.h/"\n#endif\n'
@@ -1281,6 +1290,16 @@ spool(double rows)
         self.write("tags.h", 'extern _Atomic(struct ModelState *) tag_value;\n')
         self.write(guard.SHARED[1], SHARED_H + '#include "tags.h"\nextern struct ModelState *model_state;\n')
         self.assertEqual(guard._model_names(self.root), {"model_state"})
+
+    def test_array_bound_tags_and_unicode_tags_keep_their_names(self):
+        self.write("tags.h", "extern int support_extent[sizeof(struct SupportOpaque *)];\n")
+        self.append(guard.SHARED[1], '#include "tags.h"\n'
+                    'extern int extent[sizeof(struct ModelOpaque *)];\n'
+                    'extern int test(struct PrototypeOnly *value);\n'
+                    'extern struct SupportOpaque *support;\nstruct ΔModel { int a; } object;\n')
+        self.assertEqual(guard._model_names(self.root), {
+            "ModelOpaque", "extent", "support", "test", "ΔModel", "object",
+        })
 
     def test_imported_tag_lookup_distinguishes_quote_and_angle_headers(self):
         include = self.root / "src/include"
@@ -1303,6 +1322,14 @@ spool(double rows)
                        f"\t{code}\n}}\n")
             self.assert_flagged("changes total_cost with '++'")
 
+    def test_postfix_multiplication_and_void_cast_are_distinct(self):
+        self.append("managed_scan.c", "\nstatic Cost\nread(Path *p, int n)\n{\n"
+                    "\treturn n++ * p->total_cost;\n}\n")
+        self.assertEqual(self.problems(), [])
+        self.append("managed_scan.c", "\nstatic void\nwrite_cost(Path *p)\n{\n"
+                    "\t(void) (p->total_cost)++;\n}\n")
+        self.assert_flagged("changes total_cost with '++'")
+
     def test_an_increment_can_write_a_call_result_but_not_its_arguments(self):
         self.append("managed_scan.c", "\nstatic void\nupdate(Path *p)\n{\n"
                     "\t*counter_for(p->total_cost) += 1;\n}\n")
@@ -1315,7 +1342,8 @@ spool(double rows)
         for declaration in ("LakehouseReadCost const fabricated = {1.0, 2.0};",
                             "return ((const LakehouseReadCost){1.0, 2.0}).total_cost;",
                             "LakehouseReadCost fabricated[1] = {{1.0, 2.0}};",
-                            "return ((LakehouseReadCost)<%0, 1%>).total_cost;"):
+                            "return ((LakehouseReadCost)<%0, 1%>).total_cost;",
+                            "return ((struct LakehouseReadCost){0, 1}).total_cost;"):
             self.write("managed_scan.c", MANAGED + "\nstatic Cost\nfabricate(void)\n{\n"
                        f"\t{declaration}\n}}\n")
             self.assert_flagged("builds a LakehouseReadCost by hand")
@@ -1352,6 +1380,12 @@ spool(double rows)
                    "\t(rel->pages)++;\n\t(cost.total_cost)++;\n"))
         self.assert_flagged("writes rel->pages, an input", "writes cost ('cost.total_cost)++')")
 
+    def test_parenthesized_model_cost_receiver_is_not_writable(self):
+        self.write("managed_scan.c", MANAGED.replace(PLAIN_WRITE, PLAIN_WRITE +
+                   "\tLakehouseReadCost other = lakehouse_read_cost(rel->rows, rel->pages);\n"
+                   "\t(cost).total_cost = other.total_cost;\n"))
+        self.assert_flagged("writes cost ('cost).total_cost =')")
+
     def test_parenthesized_direct_lvalues_are_writes(self):
         self.write("managed_scan.c", MANAGED.replace(PLAIN_WRITE, PLAIN_WRITE +
                    "\t(rel->pages) |= 1;\n\t(path->total_cost) = 0;\n\t(rel)->pages = 0;\n"
@@ -1380,6 +1414,7 @@ extern int model_digraph<:GuardCount:>;
 extern int Δmodel_hook;
 __extension__ extern int (model_extension);
 extern int model_setting __asm__("other_symbol");
+extern PGDLLIMPORT int (model_option);
 CATALOG(lakehouse, 1247) BKI_BOOTSTRAP { int col; } FormData_lakehouse;
 extern int model_braced[sizeof((int[]){1, 2})];
 #include "lakehouse.h"
@@ -1407,7 +1442,7 @@ extern double model_after;
         self.assertEqual(guard._model_names(self.root), {
             "model_flag", "model_other", "model_counts", "model_abort", "model_hook",
             "model_value", "model_get", "model_tick", "model_state", "model_aligned", "FormData_lakehouse",
-            "model_alignas", "model_digraph", "Δmodel_hook", "model_extension", "model_setting",
+            "model_alignas", "model_digraph", "Δmodel_hook", "model_extension", "model_setting", "model_option",
             "model_braced", "model_record", "model_limit", "model_deprecated",
             "ModelOpaque", "model_opaque", "model_probe", "model_points", "model_nested",
             "MODEL_EMPTY", "MODEL_READY", "model_state_fn", "MODEL_OK", "model_enum_fn",

@@ -241,13 +241,14 @@ PREFIX_COST_WRITE = re.compile(
     rf"(\+\+|--)[\s(*]*{PREFIX_RECEIVER}(?:\s*(?:->|\.)\s*{PREFIX_RECEIVER})*?"
     r"\s*(?:->|\.)\s*(startup_cost|total_cost)\b")
 TYPE_QUALIFIER = r"(?:(?:const|volatile|restrict|_Atomic)\b\s*)*"
-READ_COST_DECLARATOR = rf"\bLakehouseReadCost\b\s*{TYPE_QUALIFIER}(?:\(\s*)*(\w+)(?:\s*\))*"
+READ_COST_TYPE = r"\b(?:struct\s+)?LakehouseReadCost\b"
+READ_COST_DECLARATOR = rf"{READ_COST_TYPE}\s*{TYPE_QUALIFIER}(?:\(\s*)*(\w+)(?:\s*\))*"
 READ_COST_DECL = re.compile(READ_COST_DECLARATOR)
 SHAPE_DECL = re.compile(rf"\bLakehousePartialShape\b\s*{TYPE_QUALIFIER}\**\s*{TYPE_QUALIFIER}(\w+)")
 PARTIAL_COST = "lakehouse_read_cost_partial"
 PARTIAL_SHAPE = "lakehouse_read_partial_shape"
 BAD_INIT = re.compile(READ_COST_DECLARATOR + r"(?:\s*\[[^\]]*\])*\s*=(?!=)(?!\s*" + MODEL + r"\s*\()")
-COMPOUND_LITERAL = re.compile(rf"\(\s*{TYPE_QUALIFIER}LakehouseReadCost\b\s*{TYPE_QUALIFIER}\)\s*\{{")
+COMPOUND_LITERAL = re.compile(rf"\(\s*{TYPE_QUALIFIER}{READ_COST_TYPE}\s*{TYPE_QUALIFIER}\)\s*\{{")
 MODEL_CALL = re.compile(r"\s*" + MODEL + r"\s*\(")
 # A directive starts with `#`, its digraph `%:` or its trigraph `??=`.
 DIRECTIVE_MARK = r"(?:#|%:|\?\?=)"
@@ -446,7 +447,7 @@ def call_arguments(code, start):
 
 def writes_to(variable):
     """Every write to `variable`, or to a cost member of it: (offset, kind)."""
-    member = r"(?:->\s*|\.\s*)(?:startup_cost|total_cost)\b"
+    member = r"(?:\s*\))*\s*(?:->\s*|\.\s*)(?:startup_cost|total_cost)\b"
     return re.compile(
         rf"(?<![\w.>\-]){variable}\b(?:\s*\))*\s*({ASSIGNMENT})"					# 1: = or op=
         rf"|(?<![\w.>\-]){variable}\b(?:\s*{member})?(?:\s*\))*\s*(\+\+|--)"	# 2: post-increment
@@ -484,24 +485,55 @@ def constructor_tokens(code):
     return sorted(core_name_tokens(code, (CONSTRUCTOR_NAMES,)))
 
 
+def opening_parenthesis(text):
+    """Find the opening parenthesis for the ')' at the end of `text`."""
+    depth = 0
+    for index in range(len(text) - 1, -1, -1):
+        if text[index] == ")":
+            depth += 1
+        elif text[index] == "(":
+            depth -= 1
+            if depth == 0:
+                return index
+    return None
+
+
+def spells_cast(text):
+    """Recognize a cast with visibly built-in or tagged type specifiers."""
+    words = DECL_WORD.findall(text)
+    return (bool(words) and words[0] in DECL_BUILTINS | DECL_MODIFIERS
+            and (len(words) <= 2 or set(words).issubset(DECL_KEYWORDS)))
+
+
 def follows_call_or_control(code, operator):
     """The previous ')' closes a call or control header, not a grouped lvalue."""
     before = code[:operator].rstrip()
     if not before.endswith(")"):
         return False
-    depth = 0
-    for index in range(len(before) - 1, -1, -1):
-        if before[index] == ")":
-            depth += 1
-        elif before[index] == "(":
-            depth -= 1
-            if depth == 0:
-                prefix = before[:index].rstrip()
-                if prefix.endswith((")", "]")):
-                    return True
-                word = re.search(r"\w+$", prefix)
-                return bool(word and word.group() not in {"return", "case", "else", "do"})
-    return False
+    index = opening_parenthesis(before)
+    if index is None:
+        return False
+    prefix = before[:index].rstrip()
+    if prefix.endswith(")"):
+        previous = opening_parenthesis(prefix)
+        return previous is None or not spells_cast(prefix[previous + 1:-1])
+    if prefix.endswith("]"):
+        return True
+    word = re.search(r"\w+$", prefix)
+    return bool(word and word.group() not in {"return", "case", "else", "do"})
+
+
+def is_postfix_increment(code, operator):
+    """Do not treat a postfix ++ followed by binary '*' as a prefix write."""
+    before = code[:operator].rstrip()
+    if before.endswith("]"):
+        return True
+    if before.endswith(")"):
+        index = opening_parenthesis(before)
+        return index is None or not (spells_cast(before[index + 1:-1]) or re.search(
+            r"\b(?:if|while|for|switch)\s*$", before[:index]))
+    word = re.search(r"\w+$", before)
+    return bool(word and word.group() not in {"return", "case", "else", "do", "sizeof", "_Alignof"})
 
 
 def prefix_cost_writes(code, offset=0):
@@ -519,6 +551,8 @@ def prefix_cost_writes(code, offset=0):
         chunks.append(padding if indexed else "(" + padding[2:] + ")")
     outer = "".join(chunks) + code[start:]
     for match in PREFIX_COST_WRITE.finditer(outer):
+        if is_postfix_increment(code, match.start()):
+            continue
         receiver = outer[match.end(1):match.start(2)]
         if receiver.count(")") > receiver.count("("):
             continue  # e.g. (++p)->field increments p, not field.
@@ -865,8 +899,9 @@ def check_header(name, code, problems, model_names):
     check_model_values(name, statements, functions(statements), problems, header=True)
 
 
-DECL_TAG = re.compile(r"\b(struct|union|enum)(?:\s+([A-Za-z_]\w*))?\s*$")
-REFERENCED_TAG = re.compile(r"\s*(?:[A-Za-z_]\w*\s+)*?(?:struct|union|enum)\s+([A-Za-z_]\w*)\b")
+TAG_NAME = r"\b(?:struct|union|enum)\s+([^\W\d]\w*)\b"
+DECL_TAG = re.compile(r"\b(struct|union|enum)(?:\s+([^\W\d]\w*))?\s*$")
+REFERENCED_TAG = re.compile(r"\s*(?:[^\W\d]\w*\s+)*?" + TAG_NAME)
 DECL_ATTRIBUTE = re.compile(r"\b(?:__attribute__|__declspec|_Alignas|alignas|asm|__asm|__asm__|pg_attribute_\w+|"
                             r"_Atomic|(?:__)?typeof(?:__|_unqual)?)\s*\(|\[\[")
 DECL_WORD = re.compile(r"[^\W\d]\w*")
@@ -874,7 +909,7 @@ DECL_BUILTINS = {"struct", "union", "enum", "void", "char", "int", "float", "dou
                  "signed", "unsigned", "short", "long", "_Bool", "_Complex"}
 DECL_MODIFIERS = {"const", "volatile", "restrict", "__restrict", "__restrict__", "_Atomic",
                   "typedef", "extern", "static", "inline", "auto", "register", "_Thread_local",
-                  "pg_nodiscard", "pg_noinline", "_Noreturn", "__extension__"}
+                  "pg_nodiscard", "pg_noinline", "PGDLLIMPORT", "PGDLLEXPORT", "_Noreturn", "__extension__"}
 DECL_KEYWORDS = DECL_BUILTINS | DECL_MODIFIERS
 
 
@@ -1002,8 +1037,21 @@ def header_declarations(code):
 
 
 def file_scope_tags(declarations):
-    return {match.group(1) for declaration in declarations
-            if (match := REFERENCED_TAG.match(declaration))}
+    tags = set()
+    for declaration in declarations:
+        if match := REFERENCED_TAG.match(declaration):
+            tags.add(match.group(1))
+        # Bounds on a file-scope array are outside parameter-list scope.
+        start = 0
+        while suffix := re.search(r"[\[(=]", declaration[start:]):
+            char = suffix.group()
+            if char == "=":
+                break
+            at = start + suffix.start()
+            start = matching(declaration, at, char, "]" if char == "[" else ")")
+            if char == "[":
+                tags.update(re.findall(TAG_NAME, declaration[at + 1:start - 1]))
+    return tags
 
 
 def imported_tags(root, model_header, include_specs, wanted, visited):
@@ -1161,6 +1209,7 @@ def check_includes(root, lake, sources, problems):
 
 
 def check(root):
+    root = root.resolve()
     lake = root / LAKE
     problems = []
     sources = {}
