@@ -36,7 +36,8 @@ or an operator is whole wherever its line was broken. It fails when:
     defined;
   - a name is written with a universal character name, or a trigraph sequence
     appears, in any lakehouse file: neither reads as the character it would
-    be to a compiler told to read it;
+    be to a compiler told to read it. A raw string literal or a digit
+    separator is refused the same way: C11 and C23 tokenize each differently;
   - a cost member's name is passed as an argument, in a face, a lakehouse
     header or another lakehouse source (how a setter macro could be given
     one);
@@ -302,8 +303,9 @@ INCLUDED = re.compile(HEADER_OPERAND.pattern + INCLUDE_SPACE + r"(?://[^\n]*)?(?
 TOKEN = re.compile(
     r'(?P<comment>//[^\n]*|/\*.*?\*/)|(?P<marker>' + DIRECTIVE_MARK
     + r')|(?P<probe>' + HAS_INCLUDE + r')'
-    # GNU raw strings end only at )delimiter"; C23 digit separators are part
-    # of a pp-number, not the start of a character literal.
+    # A GNU raw string ends only at )delimiter"; a C23 digit separator is part
+    # of a pp-number. Neither reads so under C11/C17, so dialect_tokens refuses
+    # both; this reading only keeps the rest of the file in step.
     + r'|(?P<raw>(?<![\w$])(?:u8|[uUL])?R"(?P<delim>[^ ()\\\t\n"]{0,16})\(.*?\)(?P=delim)")'
     + r"|(?P<number>(?<![\w$])\.?\d(?:[eEpP][+-]|'(?=\w)|[\w.])*)"
     + r'|"(?:\\.|[^"\\\n])*"|\'(?:\\.|[^\'\\\n])*\'',
@@ -656,6 +658,21 @@ def pricing_tokens(code):
 def argument_tokens(code):
     """Every cost member's name passed as an argument in `code`."""
     return [(m.start(), "passes", m.group(1)) for m in COST_MEMBER_ARGUMENT.finditer(code)]
+
+
+def dialect_tokens(text):
+    """Spellings whose tokens depend on the C dialect the build selects.
+
+    The build takes the compiler's default from C11 on (gnu17 before GCC 15,
+    gnu23 since), so a raw string or a digit separator would be read one way
+    here and another by the compiler. Each is refused, like a trigraph."""
+    found = []
+    for token in TOKEN.finditer(text):
+        if token.group("raw"):
+            found.append((token.start(), "a raw string literal"))
+        elif token.group("number") and "'" in token.group():
+            found.append((token.start(), "a digit separator"))
+    return found
 
 
 def check_name_shapes(name, code, problems):
@@ -1718,7 +1735,11 @@ def check(root):
             for found in TRIGRAPH.finditer(text):
                 problems.append(f"{path.name}:{line_of(text, found.start())}: a trigraph sequence; "
                                 "names are read as written")
-            sources[path.name] = (text, code_only(splice(text)))
+            spliced = splice(text)
+            for offset, kind in dialect_tokens(spliced):
+                problems.append(f"{path.name}:{line_of(spliced, offset)}: {kind}, which C11 "
+                                "and C23 read differently; spell it portably")
+            sources[path.name] = (text, code_only(spliced))
     model_names = _model_names(root)
 
     for name in FACES:

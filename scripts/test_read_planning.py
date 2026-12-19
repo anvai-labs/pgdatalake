@@ -1091,6 +1091,31 @@ spool(double rows)
         self.assert_flagged(f"managed_scan.c:{line}: a trigraph sequence",
                             f"managed_scan.c:{line + 1}: a trigraph sequence")
 
+    def test_dialect_dependent_literals_are_refused_in_every_lakehouse_file(self):
+        # gnu17 and gnu23 tokenize these differently, so neither reading is
+        # trusted to hide or expose the text after them.
+        line = MANAGED.count("\n") + 2
+        probes = {
+            'const char *a = R"x(")x"; path->total_cost = 0;': "a raw string literal",
+            "double c = 1'0 + cpu_tuple_cost;": "a digit separator",
+            "const char *s = CppAsString(1'a'); path->total_cost = 0; s = CppAsString('b');": "a digit separator",
+            'const char *s = CppAsString(R"x("); path->total_cost = 0; s = CppAsString(")x");': "a raw string literal",
+        }
+        for statement, kind in probes.items():
+            with self.subTest(statement=statement):
+                self.write("managed_scan.c", MANAGED + f"\nstatic void probe(Path *path) {{ {statement} }}\n")
+                self.assert_flagged(f"managed_scan.c:{line}: {kind}, which C11 and C23 read differently")
+        self.write("managed_scan.c", MANAGED)
+        for refused in ("static int n = 1'000;", "static int n = 0x1'a';"):
+            with self.subTest(refused=refused):
+                self.write("helpers.c", refused + "\n")
+                self.assert_flagged("helpers.c:1: a digit separator")
+        for portable in ("static int n = 1000; static char c = '0';", "static int n = 1 + '0';",
+                         'static const char *r = "R\\"x(";', "static char q = 'R'; static int z = 0;"):
+            with self.subTest(portable=portable):
+                self.write("helpers.c", portable + "\n")
+                self.assertEqual([p for p in self.problems() if "read differently" in p], [])
+
     def test_include_does_not_invent_a_missing_face_dependency(self):
         self.write(guard.SHARED[1], SHARED_H + '#include <lakehouse_fdw.h>\n')
         (self.lake / "lakehouse_fdw.h").unlink()
