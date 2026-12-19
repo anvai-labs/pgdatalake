@@ -1387,6 +1387,12 @@ spool(double rows)
             self.assertEqual(guard.ungroup_model_calls(source), source)
         self.assertEqual(guard.ungroup_model_calls(f'({name} ) (0, 0)'), f' {name}   (0, 0)')
 
+    def test_indexed_shape_is_a_pointee_for_postfix_and_assignment(self):
+        for statement in ('p[0].workers++;', 'p[0].workers = 3;', 'p[0] = *other;'):
+            self.write('managed_scan.c', MANAGED + '\nstatic void\nprobe(LakehousePartialShape *p, '
+                       'LakehousePartialShape *other)\n{\n\t' + statement + '\n}\n')
+            self.assert_flagged('writes the partial shape p')
+
     def test_pointer_shadow_ends_at_its_enclosing_block_not_an_earlier_block(self):
         shadow = 'bool (*const size)(int) = other; size(1);'
         self.assertFalse(guard.has_call('{ if (ready) { work(); } ' + shadow + ' }', 'size'))

@@ -934,6 +934,9 @@ def check_face(name, code, problems, model_names):
 
     check_model_values(name, code, found, problems)
 
+    # Check live branch text without treating conditional lines as arguments.
+    # Keep source offsets for the enclosing-function and line-number lookups.
+    code = keep_cuts(CONDITIONAL_LINE.sub(lambda m: ' ' * len(m.group()), code), code)
     for match in re.finditer(rf"\b{MODEL}\s*\(", code):
         if match.start() and ('A' + code[match.start() - 1]).isidentifier():
             continue
@@ -980,18 +983,19 @@ def check_face(name, code, problems, model_names):
                             f"takes from the model")
     for function, (_, _, params, _, body) in found.items():
         for pointer, shape in local_declarators(SHAPE_DECL, params, body):
-            written = re.compile(rf"(?=(?P<write>(?<![\w.>]){shape}\b(?:\s*\))*\s*(?:(?:\.|->)\s*\w+\s*)?"
+            written = re.compile(rf"(?=(?P<write>(?<![\w.>]){shape}\b(?:\s*\))*\s*"
+                                 rf"(?:\[[^\[\];]*\]\s*)*(?:(?:\.|->)\s*\w+\s*)?"
                                  rf"(?:\s*\))*\s*(?P<op>{ASSIGNMENT}|\+\+|--)"
                                  rf"|(?:\+\+|--)[\s(]*{shape}\b))")
             for write in written.finditer(params + body):
                 op = write.group("op")
-                if pointer and op in ('++', '--') and '->' not in write.group('write'):
+                if pointer and op in ('++', '--') and not re.search(r'->|\[', write.group('write')):
                     continue  # Postfix pointer movement does not write the pointee.
                 if pointer and not op:
                     # (++(ptr))->field increments the pointer; ++(ptr)->field writes the field.
                     suffix = (params + body)[write.end('write'):]
                     closes = write.group('write').count('(')
-                    if not re.match(rf"(?:\s*\)){{0,{closes}}}\s*->", suffix):
+                    if not re.match(rf"(?:\s*\)){{0,{closes}}}\s*(?:->|\[)", suffix):
                         continue
                 if op and follows_call_or_control(params + body, write.start("op")):
                     continue
@@ -1408,6 +1412,20 @@ def imported_tags(root, model_header, include_specs, wanted, visited, cache, *, 
     return imported
 
 
+def tags_before_include(prefix):
+    """Finish only the open delimiters, never a declaration after the include."""
+    text = DIRECTIVE.sub(' ', prefix)
+    closers = {'(': ')', '[': ']', '{': '}'}
+    pending = []
+    for char in text:
+        if char in closers:
+            pending.append(closers[char])
+        elif pending and char == pending[-1]:
+            pending.pop()
+    _, _, references = header_declarations(text + ''.join(reversed(pending)) + ';')
+    return references
+
+
 def _model_names(root, *, builds=(False, True)):
     """Names read_planning.h declares, excluding directives and attributes."""
     path = root / LAKE / "read_planning.h"
@@ -1426,7 +1444,7 @@ def _model_names(root, *, builds=(False, True)):
             if not wanted - imported:
                 break
             offset, _, _, _ = spec
-            _, _, earlier = header_declarations(code[:offset])
+            earlier = tags_before_include(code[:offset])
             imported.update(imported_tags(root, path, [spec], wanted - imported - earlier, visited, cache, stock=stock))
         names.update(wanted - imported)
     return frozenset(names)
@@ -1437,7 +1455,8 @@ def file_scope_includes(text, code):
     statements = DIRECTIVE.sub(lambda match: ' ' * len(match.group()), code)
     # Record definitions do not introduce block scope for member tags.
     statements = without_decl_attributes(statements, preserve_offsets=True)
-    braces = re.finditer(rf'(?P<record>{AGGREGATE_BODY.pattern})|(?P<operand>\bsizeof\s*\()|[(){{}}]', statements)
+    braces = re.finditer(rf'(?P<record>\b(?:struct|union|enum)(?:\s+{identifier_pattern(statements)})?\s*\{{)'
+                         r'|(?P<operand>\bsizeof\s*\()|[(){}]', statements)
     brace = next(braces, None)
     scopes = [True]
     for spec in includes_of(text, code):
