@@ -75,7 +75,7 @@ pins it; without the flush the scenario fails.
 2026-12-18 · A cut a lost tail left no longer stops a bound table: the
 members a carrier of this ledger already holds are adopted there and the
 claim is released for the remainder
-(#PR; [04b, "A lost tail on a bound table"](modules/04b-scoped-send-admission.md#a-lost-tail-on-a-bound-table), stage 3;
+(#441; [04b, "A lost tail on a bound table"](modules/04b-scoped-send-admission.md#a-lost-tail-on-a-bound-table), stage 3;
 the lost-tail scenario of the
 [native dispatch fixture](../../src/test/lakehouse/fixtures/native-managed-dispatch-check.py)).
 The dispatcher reads the stage-2 stamps of a carrier whose whole-list digest
