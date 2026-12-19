@@ -14,6 +14,9 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
+        with:
+          # A pull_request checkout is the merge commit; include its base parent.
+          fetch-depth: ${{ github.event_name == 'pull_request' && 2 || 1 }}
       - name: Check shared source list and PostgreSQL sync fixtures
         if: github.event_name == 'push'
         run: |
@@ -34,6 +37,12 @@ jobs:
         run: |
           python3 -B -m unittest discover -s scripts -p test_read_planning.py -v
           python3 -B scripts/check_read_planning.py
+          python3 -B -m unittest discover -s scripts -p test_read_planning_ratchet.py -v
+      - name: Reject growth or reopening of read-planning exceptions
+        if: github.event_name == 'pull_request'
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: python3 -B scripts/check_read_planning_ratchet.py --base "$BASE_SHA"
       - name: Check pinned performance receipt rules
         if: github.event_name != 'push'
         run: |

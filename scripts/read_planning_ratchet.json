@@ -1,0 +1,10 @@
+{
+  "RP01-call": {"status": "deferred", "severity": "Medium", "issue": 443, "reason": "Null directives split a synthetic wrong-argument call; the ordinary spelling is rejected."},
+  "RP01-write": {"status": "deferred", "severity": "Medium", "issue": 443, "reason": "A null directive splits a synthetic cost assignment; the ordinary spelling is rejected."},
+  "RP02-local": {"status": "deferred", "severity": "Medium", "issue": 443, "reason": "Leading alignment hides a fixture-only tag collision."},
+  "RP02-import": {"status": "deferred", "severity": "Medium", "issue": 443, "reason": "Alignment in an imported fixture creates a spurious collision."},
+  "RP03-member": {"status": "deferred", "severity": "Low", "issue": 443, "reason": "A member include in a fixture is mistaken for a block-local import."},
+  "RP04-attribute": {"status": "deferred", "severity": "Medium", "issue": 443, "reason": "A GNU attribute hides a synthetic file-scope object, not present on either face."},
+  "RP05-setting": {"status": "deferred", "severity": "Medium", "issue": 443, "reason": "A combining mark in a fixture macro creates a spurious cost setting."},
+  "RP05-call": {"status": "deferred", "severity": "Medium", "issue": 443, "reason": "A combining mark in a fixture identifier mimics a call; the real entry point calls the model."}
+}

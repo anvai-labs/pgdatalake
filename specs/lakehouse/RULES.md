@@ -224,7 +224,8 @@ outside the table, stop and redesign — or raise it in a spec revision first.
   numbered, file:line findings. **Merge only when the verdict is CLEAN
   and CI is green on the head. Otherwise address EVERY identified item —
   code, spec, or doc — rerun the affected verification, and repeat review
-  until both gates hold.** The author does not review their own diff;
+  until both gates hold.** The narrow fixture exception below defines when
+  a preventive guard finding counts as addressed. The author does not review their own diff;
   review context must not include the author's reasoning. Merge
   mechanics: a pull request into `lakehouse-dev`, squash-merged with the
   `(#NN)` title convention once both gates hold (§1a). *(Corrected
@@ -278,6 +279,29 @@ outside the table, stop and redesign — or raise it in a spec revision first.
   description, or failing that the coordinator's report, says the
   record is missing.
 - Never force-push `main` or `lakehouse-dev` after they're shared.
+
+### Read-planning guard ratchet (2026-12-19)
+
+For the preventive lexical guard in PR #423 only, a Medium or Low finding
+about a **synthetic C spelling** counts as addressed when independently
+verified and enrolled in the [fixture ledger](../../scripts/read_planning_ratchet.json).
+This is not a waiver for a failing real-tree check, an existing regression,
+a Critical or High finding, or a production correctness, security, data
+integrity, parity or performance issue. Those remain blocking at any
+severity. No diagnostic is suppressed in the guard itself.
+
+Each exception needs a stable ID, severity, reason, tracking issue and an
+executable reproducer paired with a passing control in
+[the ratchet tests](../../scripts/test_read_planning_ratchet.py). Reviewers
+must verify the classification, the exact current and desired diagnostics,
+and that neither real face depends on the limitation. A new finding is not
+automatically deferred. Before initial enrollment, additions require explicit
+triage and independent review. Once landed, PR CI compares to the base and
+permits only `deferred` → `promoted`; no new exemptions, removals or resets.
+A changed failure, unexpected pass or regression fails CI. Promote a fixed
+case in the same commit and retain it as a permanent test. Follow
+[issue #443](https://github.com/anvai-labs/pgdatalake/issues/443) through retirement.
+The independent exact-head CLEAN verdict and required green CI still apply.
 
 ### Reusing green CI and a CLEAN review
 
@@ -556,6 +580,11 @@ the same workload, resource limits and verification criteria. Local timings
 at public prices remain a model under §10.
 
 ## Superseded
+
+2026-12-19 · §5 previously required fixing every preventive lexical edge
+case before merge. For #423 only, the ratchet above replaces that requirement
+for tracked synthetic Medium/Low limitations: extending a lexical guard into
+a C compiler is not the acceptance criterion for shared read planning.
 
 2026-12-17 · §3's table listed patches that are not in the tree, and
 omitted the ones it carries. Of the 36 PostgreSQL files that then differed
