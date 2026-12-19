@@ -1301,6 +1301,26 @@ spool(double rows)
             "ModelOpaque", "extent", "support", "test", "ΔModel", "object",
         })
 
+    def test_tag_lookup_does_not_fallback_after_an_existing_out_of_scope_file(self):
+        root = self.root / "src"
+        for directory in (root / "include/support", root / "access/lakehouse"):
+            directory.mkdir(parents=True)
+        (root / "include/support/model-entry.h").write_text('#include "../../access/lakehouse/tags.h"\n')
+        (root / "access/lakehouse/tags.h").write_text("/* no declaration */\n")
+        self.write("tags.h", "struct ModelTag;\n")
+        self.append(guard.SHARED[1], '#include <support/model-entry.h>\nextern struct ModelTag *model_state;\n')
+        self.assertIn("ModelTag", guard._model_names(self.root))
+
+    def test_expression_tags_exclude_nested_prototype_scope(self):
+        self.append(guard.SHARED[1], 'static const int model_width = sizeof(struct ModelSeed *);\n'
+                    'extern int extent[sizeof(void (*)(struct PrototypeOnly *))];\n')
+        self.assertEqual(guard._model_names(self.root), {"ModelSeed", "model_width", "extent"})
+
+    def test_incrementing_relation_pointer_does_not_write_its_fields(self):
+        self.append("managed_scan.c", "\nstatic BlockNumber\ninspect(RelOptInfo *rel)\n{\n"
+                    "\treturn (++rel)->pages;\n}\n")
+        self.assertEqual(self.problems(), [])
+
     def test_imported_tag_lookup_distinguishes_quote_and_angle_headers(self):
         include = self.root / "src/include"
         (include / "support").mkdir(parents=True)
@@ -1363,6 +1383,9 @@ spool(double rows)
             "\tif (lakehouse_read_partial_shape(rel, &shape))",
             "\t(shape.workers) = 1;\n\tif (lakehouse_read_partial_shape(rel, &shape))"))
         self.assert_flagged("writes the partial shape shape")
+        self.write("managed_scan.c", MANAGED.replace("\tif (lakehouse_read_partial_shape",
+                   "\t(shape).workers = 1;\n\tif (lakehouse_read_partial_shape"))
+        self.assert_flagged("writes the partial shape shape")
         self.write("managed_scan.c", MANAGED.replace("LakehousePartialShape shape;", "LakehousePartialShape volatile shape;")
                    .replace("\tif (lakehouse_read_partial_shape", "\tshape.workers = 1;\n\tif (lakehouse_read_partial_shape"))
         self.assert_flagged("writes the partial shape shape")
@@ -1380,11 +1403,26 @@ spool(double rows)
                    "\t(rel->pages)++;\n\t(cost.total_cost)++;\n"))
         self.assert_flagged("writes rel->pages, an input", "writes cost ('cost.total_cost)++')")
 
+    def test_prefix_typedef_cast_and_grouped_pointer_are_distinct(self):
+        self.assertEqual(list(guard.cost_writes('value = (++p)->total_cost;')), [])
+        self.append("managed_scan.c", "\nstatic void\nupdate(Path *p)\n{\n"
+                    "\t(void) (Cost) ++p->total_cost;\n}\n")
+        self.assert_flagged("changes total_cost with '++'")
+
+    def test_ignored_call_argument_does_not_hide_nested_cost_write(self):
+        self.append("managed_scan.c", "\nstatic void\nupdate(Path *a, Path *b)\n{\n"
+                    "\t*slot_for(a->startup_cost) = (b->total_cost = 0.0);\n}\n")
+        self.assert_flagged("sets total_cost from '0.0)'")
+
     def test_parenthesized_model_cost_receiver_is_not_writable(self):
         self.write("managed_scan.c", MANAGED.replace(PLAIN_WRITE, PLAIN_WRITE +
                    "\tLakehouseReadCost other = lakehouse_read_cost(rel->rows, rel->pages);\n"
                    "\t(cost).total_cost = other.total_cost;\n"))
         self.assert_flagged("writes cost ('cost).total_cost =')")
+        self.write("managed_scan.c", MANAGED.replace(PLAIN_WRITE, PLAIN_WRITE +
+                   "\tLakehouseReadCost other = lakehouse_read_cost(rel->rows, rel->pages);\n"
+                   "\t(cost.total_cost) = other.total_cost;\n"))
+        self.assert_flagged("writes cost ('cost.total_cost) =')")
 
     def test_parenthesized_direct_lvalues_are_writes(self):
         self.write("managed_scan.c", MANAGED.replace(PLAIN_WRITE, PLAIN_WRITE +

@@ -233,8 +233,8 @@ COMPOUND_OPERATOR = r"(?:<<|>>|[-+*/%&|^])"
 ASSIGNMENT = rf"{COMPOUND_OPERATOR}?=(?!=)"
 # A write to a member named startup_cost or total_cost, through -> or '.'.
 COST_WRITE = re.compile(
-    r"(?:->\s*|\.\s*)(startup_cost|total_cost)\b(?:\s*\))*\s*"
-    rf"(?:({ASSIGNMENT})\s*([^;]*);?|(\+\+|--))", re.S)
+    r"(?=(?:->\s*|\.\s*)(startup_cost|total_cost)\b(?:\s*\))*\s*"
+    rf"(?:({ASSIGNMENT})\s*([^;]*);?|(\+\+|--)))", re.S)
 PREFIX_RECEIVER = r"[^\W\d]\w*(?:\s*\(\s*\))?(?:\s*\))*"
 PREFIX_NESTED = re.compile(r"\[|(?<=\w)\s*\(")
 PREFIX_COST_WRITE = re.compile(
@@ -447,7 +447,7 @@ def call_arguments(code, start):
 
 def writes_to(variable):
     """Every write to `variable`, or to a cost member of it: (offset, kind)."""
-    member = r"(?:\s*\))*\s*(?:->\s*|\.\s*)(?:startup_cost|total_cost)\b"
+    member = r"(?:\s*\))*\s*(?:->\s*|\.\s*)(?:startup_cost|total_cost)\b(?:\s*\))*"
     return re.compile(
         rf"(?<![\w.>\-]){variable}\b(?:\s*\))*\s*({ASSIGNMENT})"					# 1: = or op=
         rf"|(?<![\w.>\-]){variable}\b(?:\s*{member})?(?:\s*\))*\s*(\+\+|--)"	# 2: post-increment
@@ -501,8 +501,8 @@ def opening_parenthesis(text):
 def spells_cast(text):
     """Recognize a cast with visibly built-in or tagged type specifiers."""
     words = DECL_WORD.findall(text)
-    return (bool(words) and words[0] in DECL_BUILTINS | DECL_MODIFIERS
-            and (len(words) <= 2 or set(words).issubset(DECL_KEYWORDS)))
+    return (words == ["Cost"] or (bool(words) and words[0] in DECL_BUILTINS | DECL_MODIFIERS
+            and (len(words) <= 2 or set(words).issubset(DECL_KEYWORDS))))
 
 
 def follows_call_or_control(code, operator):
@@ -810,6 +810,8 @@ def check_face(name, code, problems, model_names):
                             rf"({ASSIGNMENT}|\+\+|--)|(?:\+\+|--)[\s(]*{reference}"
                             rf"(rows|pages|tuples)\b")
         for write in inputs.finditer(code):
+            if write.group(3) and write.group().count(")") > write.group().count("("):
+                continue  # (++rel)->pages changes the receiver, not the field.
             if write.group(2) and follows_call_or_control(code, write.start(2)):
                 continue
             problems.append(f"{name}:{line_of(code, write.start())}: writes "
@@ -825,7 +827,7 @@ def check_face(name, code, problems, model_names):
                             f"takes from the model")
     for function, (_, _, params, _, body) in found.items():
         for shape in set(SHAPE_DECL.findall(params + body)):
-            written = re.compile(rf"(?<![\w.>]){shape}\s*(?:(?:\.|->)\s*\w+\s*)?"
+            written = re.compile(rf"(?<![\w.>]){shape}\b(?:\s*\))*\s*(?:(?:\.|->)\s*\w+\s*)?"
                                  rf"(?:\s*\))*\s*({ASSIGNMENT}|\+\+|--)"
                                  rf"|(?:\+\+|--)[\s(]*{shape}\b")
             for write in written.finditer(params + body):
@@ -1042,16 +1044,29 @@ def file_scope_tags(declarations):
         if match := REFERENCED_TAG.match(declaration):
             tags.add(match.group(1))
         # Bounds on a file-scope array are outside parameter-list scope.
-        start = 0
-        while suffix := re.search(r"[\[(=]", declaration[start:]):
-            char = suffix.group()
-            if char == "=":
-                break
-            at = start + suffix.start()
-            start = matching(declaration, at, char, "]" if char == "[" else ")")
-            if char == "[":
-                tags.update(re.findall(TAG_NAME, declaration[at + 1:start - 1]))
+        for declarator in split_top_level(declaration, ","):
+            start = 0
+            while suffix := re.search(r"[\[(=]", declarator[start:]):
+                char = suffix.group()
+                at = start + suffix.start()
+                if char == "=":
+                    tags.update(expression_tags(declarator[at + 1:]))
+                    break
+                start = matching(declarator, at, char, "]" if char == "[" else ")")
+                if char == "[":
+                    tags.update(expression_tags(declarator[at + 1:start - 1]))
     return tags
+
+
+def expression_tags(expression):
+    """Tags in type operands, excluding parameters of function pointer types."""
+    chunks, start = [], 0
+    while prototype := re.search(r"\(\s*\*[^()]*\)\s*\(", expression[start:]):
+        parameters = start + prototype.end() - 1
+        chunks.append(expression[start:parameters])
+        start = matching(expression, parameters, "(", ")")
+        chunks.append(" ")
+    return set(re.findall(TAG_NAME, "".join(chunks) + expression[start:]))
 
 
 def imported_tags(root, model_header, include_specs, wanted, visited):
@@ -1076,7 +1091,7 @@ def imported_tags(root, model_header, include_specs, wanted, visited):
                     continue
                 resolved = Path(target).resolve()
                 if not any(resolved.is_relative_to(base) for base in allowed):
-                    continue
+                    break  # This existing header won; do not read a different file.
                 if resolved not in visited:
                     visited.add(resolved)
                     text = resolved.read_text(encoding="utf-8-sig")
