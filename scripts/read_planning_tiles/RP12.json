@@ -5,7 +5,7 @@
   "cases": {
     "write": {
       "reason": "A line directive separates the tokens of a synthetic path assignment.",
-      "status": "deferred",
+      "status": "promoted",
       "edits": [
         {
           "file": "managed_scan.c",

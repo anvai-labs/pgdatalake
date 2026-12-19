@@ -5,7 +5,7 @@
   "cases": {
     "object": {
       "reason": "The fixture atomic type spelling hides a file-scope cost object; no atomic model values in production.",
-      "status": "deferred",
+      "status": "promoted",
       "edits": [
         {
           "file": "managed_scan.c",

@@ -5,7 +5,7 @@
   "cases": {
     "inputs": {
       "reason": "Grouped pricing syntax in a fixture bypasses argument validation. Both real faces use direct calls.",
-      "status": "deferred",
+      "status": "promoted",
       "edits": [
         {
           "file": "managed_scan.c",
@@ -20,7 +20,7 @@
     },
     "initializer": {
       "reason": "Grouping a fixture call produces spurious fabrication and write diagnostics.",
-      "status": "deferred",
+      "status": "promoted",
       "edits": [
         {
           "file": "managed_scan.c",

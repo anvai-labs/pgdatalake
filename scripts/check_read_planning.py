@@ -248,7 +248,7 @@ READ_COST_TYPE_RE = re.compile(READ_COST_TYPE)
 AGGREGATE_BODY = re.compile(r"\b(?:struct|union)(?:\s+[^\W\d]\w*)?\s*\{")
 READ_COST_DECLARATOR = rf"{READ_COST_TYPE}\s*{TYPE_QUALIFIER}(?:\(\s*)*(?!{QUALIFIER_WORD})(\w+)(?:\s*\))*"
 READ_COST_DECL = re.compile(READ_COST_DECLARATOR)
-MODEL_SCOPE = re.compile(READ_COST_DECLARATOR + r'|[{}]')
+MODEL_SCOPE = re.compile(READ_COST_DECLARATOR + rf'|(?P<record>{AGGREGATE_BODY.pattern})|[{{}}]')
 SHAPE_DECL = re.compile(rf"\bLakehousePartialShape\b\s*{TYPE_QUALIFIER}(?:\(\s*)*(\**)[\s(]*{TYPE_QUALIFIER}(\w+)")
 PARTIAL_COST = "lakehouse_read_cost_partial"
 PARTIAL_SHAPE = "lakehouse_read_partial_shape"
@@ -593,6 +593,10 @@ def prefix_cost_writes(code, offset=0):
         padding = " " * (start - opener)
         chunks.append(padding if indexed else "(" + padding[2:] + ")")
     outer = "".join(chunks) + code[start:]
+    # Grouped pointer arithmetic is a receiver, like the equivalent subscript.
+    # Keep the original offsets so the prefix/postfix check sees the real tokens.
+    outer = re.sub(r'\([^(){};]*[+-][^(){};]*\)(?=\s*->)',
+                   lambda group: '(_' + ' ' * (len(group.group()) - 3) + ')', outer)
     for match in PREFIX_COST_WRITE.finditer(outer):
         if is_postfix_increment(code, match.start()):
             continue
@@ -600,6 +604,8 @@ def prefix_cost_writes(code, offset=0):
         if receiver.count(")") > receiver.count("("):
             continue  # e.g. (++p)->field increments p, not field.
         operator, field = match.groups()
+        if match.end() < len(outer) and ('A' + outer[match.end()]).isidentifier():
+            continue
         yield offset + match.start(), field, operator, None
 
 
@@ -685,7 +691,8 @@ def check_macros(name, code, problems, model_names, setters=True):
         elif COST_MEMBER.search(body) and not ALIAS.fullmatch(body):
             problems.append(f"{where}: a macro names a cost member; read costs come from "
                             f"{MODEL} in read_planning.c")
-        constructor = PATH_CONSTRUCTOR_NAMES.search(body)
+        constructor = next((token for token in PATH_CONSTRUCTOR_NAMES.finditer(body)
+                            if whole_identifier(body, token)), None)
         if constructor:
             called = body[constructor.end():].lstrip().startswith("(")
             problems.append(f"{where}: a macro "
@@ -722,9 +729,35 @@ def without_macros(code):
     """`code` with every macro blanked, keeping line numbers: the macro rules
     judge macros, the statement rules judge statements."""
     masked = MACRO.sub(lambda m: re.sub(r"[^\n]", " ", m.group(0)), code)
-    # A null preprocessing directive emits no token between adjacent expressions.
-    masked = re.sub(DIRECTIVE_START + '$', lambda m: ' ' * len(m.group()), masked, flags=re.M)
-    return keep_cuts(masked, code)
+    # Null and line-control directives emit no C expression tokens.
+    masked = re.sub(DIRECTIVE_START + r'(?:line\b[^\n]*|\d+\b[^\n]*)?$',
+                    lambda m: ' ' * len(m.group()), masked, flags=re.M)
+    return keep_cuts(ungroup_model_calls(masked), code)
+
+
+def ungroup_model_calls(code):
+    """Give argument, initialization and write checks the same direct call spelling."""
+    unwrapped = None
+    for token in re.finditer(rf'\b(?:{MODEL}|{PARTIAL_COST}|{PARTIAL_SHAPE})\b', code):
+        if not whole_identifier(code, token):
+            continue
+        left, right = token.span()
+        pairs = []
+        while True:
+            while left and code[left - 1].isspace():
+                left -= 1
+            while right < len(code) and code[right].isspace():
+                right += 1
+            if not left or code[left - 1] != '(' or not code.startswith(')', right):
+                break
+            pairs.append((left - 1, right))
+            left, right = left - 1, right + 1
+        if pairs and code.startswith('(', right):
+            if unwrapped is None:
+                unwrapped = list(code)
+            for start, end in pairs:
+                unwrapped[start] = unwrapped[end] = ' '
+    return ''.join(unwrapped) if unwrapped is not None else code
 
 
 def declared_model_values(code, found, offset):
@@ -732,15 +765,23 @@ def declared_model_values(code, found, offset):
     for _, end, params, body_start, body in found.values():
         if body_start <= offset < end:
             scopes = [set(READ_COST_DECL.findall(params))]
-            for token in MODEL_SCOPE.finditer(body, 0, offset - body_start):
-                if token.group() == '{':
-                    scopes.append(set())
+            cursor = 0
+            while token := MODEL_SCOPE.search(body, cursor, offset - body_start):
+                cursor = token.end()
+                if token.lastgroup == 'record':
+                    # Record braces are not a block. Its object declarator may
+                    # hide a model value until the enclosing block closes.
+                    cursor = matching(body, cursor - 1, '{', '}')
+                    if obj := DECL_WORD.match(body[cursor:offset - body_start].lstrip()):
+                        scopes[-1].discard(obj.group())
+                elif token.group() == '{':
+                    scopes.append(scopes[-1].copy())
                 elif token.group() == '}':
                     if len(scopes) > 1:
                         scopes.pop()
                 else:
                     scopes[-1].add(token.group(1))
-            return set().union(*scopes)
+            return scopes[-1]
     return set()
 
 
@@ -749,7 +790,7 @@ def check_model_values(name, code, found, problems, *, header=False):
     a function, and never changed."""
     # An explicit typeof(type) is the same type, not an inferred expression.
     # Blank only the wrapper so function offsets and physical lines survive.
-    wrapped = re.compile(rf"\b(?:__)?typeof(?:__|_unqual)?\s*\(\s*"
+    wrapped = re.compile(rf"\b(?:_Atomic|(?:__)?typeof(?:__|_unqual)?)\s*\(\s*"
                          rf"({TYPE_QUALIFIER}{READ_COST_TYPE}\s*{TYPE_QUALIFIER})\)")
     if wrapped.search(code):
         def unwrap(match):
@@ -878,6 +919,8 @@ def check_face(name, code, problems, model_names):
     check_model_values(name, code, found, problems)
 
     for match in re.finditer(rf"\b{MODEL}\s*\(", code):
+        if match.start() and ('A' + code[match.start() - 1]).isidentifier():
+            continue
         args = call_arguments(code, match.start())
         line = line_of(code, match.start())
         rows = re.fullmatch(r"(\w+)->rows", args[0]) if args else None
@@ -966,10 +1009,23 @@ def statement_start(body, offset):
 def has_call(body, name):
     """Recognize a call, not a block-local prototype under the same name."""
     body = re.sub(r"\b__extension__\b", " ", without_decl_attributes(body))
+    pointer = re.compile(rf'\b\w+\s*\(\s*\*\s*{TYPE_QUALIFIER}{name}\s*\)\s*\(')
+    hidden_until = 0
+    declarations = iter(pointer.finditer(body))
+    declaration = next(declarations, None)
     for occurrence in re.finditer(rf"\b{name}\b", body):
+        offset = occurrence.start()
+        while declaration and declaration.start() <= offset:
+            # Only the first unmatched close after a declaration ends its
+            # scope. Earlier completed blocks have no bearing on visibility.
+            start = declaration.start()
+            if start >= hidden_until:
+                hidden_until = start + matching('{' + body[start:], 0, '{', '}') - 1
+            declaration = next(declarations, None)
+        if offset < hidden_until:
+            continue
         if not whole_identifier(body, occurrence):
             continue
-        offset = occurrence.start()
         before, after = body[:offset].rstrip(), body[occurrence.end():].lstrip()
         while before.endswith('(') and after.startswith(')'):
             before, after = before[:-1].rstrip(), after[1:].lstrip()
@@ -1243,8 +1299,20 @@ def declarator_tags(declarator, names):
 
 def expression_tags(expression, names):
     """Tags in type operands, excluding parameters of function pointer types."""
-    chunks, start = [], 0
     nested = set()
+    # Parse inline definitions with the same record/enum scope rules as a
+    # standalone declaration, before looking for abstract pointer types.
+    if '{' in expression:
+        definition = re.compile(rf'\b(?:struct|union|enum)(?:\s+{identifier_pattern(expression)})?\s*\{{')
+        pieces, start = [], 0
+        while record := definition.search(expression, start):
+            end = matching(expression, record.end() - 1, '{', '}')
+            _, declared = strip_braces(expression[record.start():end] + ';', nested)
+            names.update(declared)
+            pieces.append(expression[start:record.start()] + ' int ')
+            start = end
+        expression = ''.join(pieces) + expression[start:]
+    chunks, start = [], 0
     search = 0
     while pointer := re.search(r"\(\s*(?:\(\s*)*\*", expression[search:]):
         opener = search + pointer.start()
@@ -1261,13 +1329,7 @@ def expression_tags(expression, names):
             parameters = len(expression) - len(after)
             start = search = matching(expression, parameters, "(", ")")
     scan = "".join(chunks) + expression[start:]
-    tags = nested | set(re.findall(tag_pattern(scan), scan))
-    for enum in re.finditer(r"\benum(?:\s+[^\W\d]\w*)?\s*\{", scan):
-        end = matching(scan, enum.end() - 1, "{", "}")
-        for item in split_top_level(scan[enum.end():end - 1], ","):
-            if name := re.match(identifier_pattern(item), item.lstrip()):
-                names.add(name.group())
-    return tags
+    return nested | set(re.findall(tag_pattern(scan), scan))
 
 
 def imported_tags(root, model_header, include_specs, wanted, visited, cache, *, stock=False):
@@ -1338,12 +1400,13 @@ def file_scope_includes(text, code):
     """Block-local includes contribute dependencies but not visible file tags."""
     statements = DIRECTIVE.sub(lambda match: ' ' * len(match.group()), code)
     # Record definitions do not introduce block scope for member tags.
-    braces = re.finditer(rf'(?P<record>{AGGREGATE_BODY.pattern})|[{{}}]', statements)
+    statements = without_decl_attributes(statements, preserve_offsets=True)
+    braces = re.finditer(rf'(?P<record>{AGGREGATE_BODY.pattern})|[(){{}}]', statements)
     brace = next(braces, None)
     scopes = [True]
     for spec in includes_of(text, code):
         while brace and brace.start() < spec[0]:
-            if brace.group().endswith('{'):
+            if brace.group().endswith(('{', '(')):
                 scopes.append(scopes[-1] and brace.lastgroup == 'record')
             elif len(scopes) > 1:
                 scopes.pop()

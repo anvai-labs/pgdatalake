@@ -5,7 +5,7 @@
   "cases": {
     "object": {
       "reason": "Fixture shadows the outer price with a different inner object; neither checked-in face does so.",
-      "status": "deferred",
+      "status": "promoted",
       "edits": [
         {
           "file": "managed_scan.c",
@@ -32,7 +32,7 @@
     },
     "function": {
       "reason": "A synthetic local function pointer shadows a required sizing function; real entry points call the model.",
-      "status": "deferred",
+      "status": "promoted",
       "edits": [
         {
           "file": "managed_scan.c",

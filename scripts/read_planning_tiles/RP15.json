@@ -5,7 +5,7 @@
   "cases": {
     "constructor": {
       "reason": "An identifier mark in a fixture creates a spurious constructor diagnostic.",
-      "status": "deferred",
+      "status": "promoted",
       "edits": [
         {
           "file": "managed_scan.c",
@@ -20,7 +20,7 @@
     },
     "pricing": {
       "reason": "An identifier mark in a fixture creates a spurious pricing diagnostic.",
-      "status": "deferred",
+      "status": "promoted",
       "edits": [
         {
           "file": "managed_scan.c",
@@ -35,7 +35,7 @@
     },
     "field": {
       "reason": "An identifier mark in a fixture creates a spurious field diagnostic.",
-      "status": "deferred",
+      "status": "promoted",
       "edits": [
         {
           "file": "managed_scan.c",

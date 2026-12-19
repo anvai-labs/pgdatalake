@@ -77,7 +77,8 @@ def load_tiles(base=None):
             metadata, path = row.split('\t', 1)
             if path == checker:
                 continue
-            if not metadata.startswith('100644 blob ') or not re.fullmatch(
+            # JSON is data: Git's executable bit has no effect on loading it.
+            if not metadata.startswith(('100644 blob ', '100755 blob ')) or not re.fullmatch(
                     r'scripts/read_planning_tiles/RP[0-9]{2,}\.json', path):
                 raise ValueError(f'invalid base tile: {path}')
             paths.append(path)

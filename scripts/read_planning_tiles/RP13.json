@@ -5,7 +5,7 @@
   "cases": {
     "packed": {
       "reason": "An attributed fixture record loses a member tag import.",
-      "status": "deferred",
+      "status": "promoted",
       "edits": [
         {
           "file": "read_planning.h",
@@ -32,7 +32,7 @@
     },
     "prototype": {
       "reason": "A header included as a parameter is treated as file scope in the fixture.",
-      "status": "deferred",
+      "status": "promoted",
       "edits": [
         {
           "file": "read_planning.h",

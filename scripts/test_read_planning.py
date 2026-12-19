@@ -1381,6 +1381,12 @@ spool(double rows)
         self.append(guard.SHARED[1], '#include <../backend/access/read_probe.h>\n')
         self.assert_flagged('includes ../backend/access/read_probe.h, which is not one')
 
+    def test_pointer_shadow_ends_at_its_enclosing_block_not_an_earlier_block(self):
+        shadow = 'bool (*const size)(int) = other; size(1);'
+        self.assertFalse(guard.has_call('{ if (ready) { work(); } ' + shadow + ' }', 'size'))
+        self.assertTrue(guard.has_call('{ { ' + shadow + ' } size(1); }', 'size'))
+        self.assertTrue(guard.has_call('{ (*size)(1); size(2); }', 'size'))
+
     def test_compound_literal_in_bound_does_not_split_a_prototype(self):
         self.assertFalse(guard.has_call('extern bool sizes[sizeof((int[]){0})], size(int);', 'size'))
         self.assertTrue(guard.has_call('int sizes[] = {0}, value = size(root);', 'size'))

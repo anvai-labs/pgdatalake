@@ -44,6 +44,13 @@ class RatchetTest(unittest.TestCase):
             with self.assertRaises(ValueError):
                 load_tiles('a' * 40)
 
+    def test_regular_tile_modes_round_trip_as_a_base(self):
+        tile = ratchet.TILES / 'RP01.json'
+        for mode in ('100644', '100755'):
+            row = f'{mode} blob abc\tscripts/read_planning_tiles/RP01.json\n'
+            with mock.patch.object(ratchet.subprocess, 'check_output', side_effect=[row, tile.read_bytes()]):
+                self.assertEqual(load_tiles('a' * 40), parse_tile('RP01', tile.read_bytes()))
+
     def test_schema_and_duplicate_keys(self):
         with self.assertRaises(ValueError):
             parse_tile('RP01', '{"cases": {}, "cases": {}}')
