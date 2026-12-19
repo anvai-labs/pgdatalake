@@ -178,6 +178,8 @@ def run(db):
     # none and it is sent unstamped; one of a single member is stamped.
     assert (stamp(wide), stamp(pending)) == ("-", "-"), (stamp(wide), stamp(pending))
     assert stamp(op) == ledger, (stamp(op), ledger)
+    # A missing operation names no ledger either.
+    assert stamp(str(uuid.uuid4())) == "-"
     # The boundary: a claim of exactly 256 members is stamped.
     edge_authority, edge_table = str(uuid.uuid4()), str(uuid.uuid4())
     edge_incarnation, edge_binding = str(uuid.uuid4()), str(uuid.uuid4())

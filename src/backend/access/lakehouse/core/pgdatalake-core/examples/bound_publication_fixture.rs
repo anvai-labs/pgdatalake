@@ -339,11 +339,20 @@ impl PublicationLedger for Fixture {
             // The same rule the native job uses from 0.3: only a claim of 1
             // to 256 members names the ledger, so a wider one is sent
             // unstamped instead of being refused. Below 0.3 the function does
-            // not exist and no claim names a ledger.
+            // not exist and no claim names a ledger. The probe is its own
+            // statement: a call guarded inside one statement is still resolved
+            // at parse analysis, and would fail there.
             ledger_id: if self.admitted_transport {
-                let named = self.sql(&format!(
-                    "SELECT CASE WHEN to_regprocedure('lakehouse.publication_stamp_ledger(uuid)') IS NOT NULL THEN coalesce(lakehouse.publication_stamp_ledger('{operation}'), '') ELSE '' END"
-                ))?;
+                let named = if self.sql(
+                    "SELECT to_regprocedure('lakehouse.publication_stamp_ledger(uuid)') IS NOT NULL",
+                )? == "t"
+                {
+                    self.sql(&format!(
+                        "SELECT coalesce(lakehouse.publication_stamp_ledger('{operation}'), '')"
+                    ))?
+                } else {
+                    String::new()
+                };
                 if named.is_empty() {
                     None
                 } else {
