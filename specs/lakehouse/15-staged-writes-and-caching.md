@@ -670,6 +670,12 @@ What closes the gap is prevention, with an honest statement of recovery:
   designed first. Writers this fork cannot refuse (other engines, pre-1.32
   binaries, this fork's direct mode) keep today's behavior: their carrier
   freezes the certified reader exactly as before.
+  *(Superseded 2026-12-19 in part: an owner's decision to accept the
+  uncertified history is now a procedure for a bound table.
+  `lakehouse.reenrol_managed_capture` enrols a drained table again at the
+  lake head the operator attests and carries its read grants, leaving every
+  row where it is ([04b, "A lost tail on a bound table"](modules/04b-scoped-send-admission.md#a-lost-tail-on-a-bound-table),
+  stage 4). It is not an online re-anchor.)*
 
 **Gap (c), a restored legacy segment on a bound relation.** A dump or a
 physical copy can put `authority_id IS NULL` rows back into the ledger of a

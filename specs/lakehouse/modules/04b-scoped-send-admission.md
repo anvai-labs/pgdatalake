@@ -402,13 +402,15 @@ of an uncertified carrier, until the overlay passes a limit: the managed
 read's 16,384 visible segments, or the 65,536 rows and 8 MiB an executor may
 load. Past either, a read fails with `54000`. Rows whose segments left with
 the tail are in the remote table and absent from reads. The read anchor is
-immutable, so the chain is not healed. Today recovery is the operator's
-decision [06i](06i-lake-compute-topology.md#writer-sequence) names, and no
-procedure performs it.
+immutable, so the chain is not healed. Recovery is the operator's decision
+[06i](06i-lake-compute-topology.md#writer-sequence) names: from `0.5`,
+`lakehouse.reenrol_managed_capture` enrols a drained table again at the
+lake's head (stage 4 as built).
 
 **Proposed decision (2026-12-18).** Four stages, each landing on its own
-and useful alone. Stages 1 to 3 have landed. Until the last lands, 06i's hold
-after a lost-tail recovery stands.
+and useful alone. All four have landed, as the upgrade scripts `0.2` to
+`0.5` carry them. 06i's hold after a lost-tail recovery stands until the
+operator has re-enrolled each affected table.
 
 1. **Adopt or refuse.** Before an operation's first attempt, with the
    table metadata `prepare` has already loaded, the dispatcher walks
@@ -470,11 +472,15 @@ after a lost-tail recovery stands.
    to the binding that captured it, which it cannot change. So a procedure
    that re-enrols a table with its anchor at the current head must say how
    it carries staged rows that no carrier holds into the new generation;
-   without that, those rows can no longer be published. Landing it
-   supersedes [03](03-managed-visibility.md)'s "Online re-anchoring remains
+   without that, those rows can no longer be published. *(Landed at `0.5`
+   with a different shape: stage 3 lets the publisher drain the table, so
+   the procedure requires no unpublished row instead of carrying rows; see
+   "Stage 4 as built" below.)* It answers, in part,
+   [03](03-managed-visibility.md)'s "Online re-anchoring remains
    a separate prerequisite" and the [15 §4.3.2](../15-staged-writes-and-caching.md#432-legacy-segments-beside-bound-relations-the-two-remaining-gaps-201)
    bullet "Recovery is not offered today, and this design does not invent
-   it".
+   it": a drained table is enrolled again under an exclusive lock, and an
+   online re-anchor while a cut runs is still not offered.
 
 **Stage 1 as built (2026-12-18).** The `0.1` to `0.2` upgrade script
 carries it, and nothing in it contacts the catalog or grants a new
@@ -552,9 +558,9 @@ Until [04a](04a-publisher-recovery.md)'s prerequisite holds, a ledger with
 all send intents and single-writer fencing, the table keeps one writer by
 the operator's discipline: every
 other lineage drains its staged rows and stops publishing to it before a
-new one is enrolled with its anchor at the current head. Stage 4 below,
-re-enrolment, is proposed to retire the old lineage itself; it is not
-built here. A
+new one is enrolled with its anchor at the current head. From `0.5`,
+`lakehouse.reenrol_managed_capture` retires the old lineage itself (stage
+4 as built). A
 carrier without the stamps, with another ledger's, or with malformed
 lists is refused as before.
 
@@ -648,7 +654,8 @@ carries it.
   undid, so certifying it would show rows the local table no longer has.
   Adoption writes no attempt and verifies nothing: reads stay below that
   carrier, on the overlay, until the table is re-enrolled (stage 4). The
-  overlay is bounded, so stage 4 is still owed.
+  overlay is bounded, so the operator re-enrols the table before it
+  fills.
 - **What a pass-over changes.** A carrier of this ledger that holds none
   of the claim's members is passed over for the remainder's sake: a new
   claim of it would otherwise meet the carrier it was cut from and be
@@ -681,6 +688,49 @@ carries it.
   at `0.3` or by later binaries ahead of the extension, left its operation
   held. After the update the operator releases it with
   `lakehouse.release_publication_refusal`, and the next dispatch adopts.
+
+**Stage 4 as built (2026-12-19).** The `0.4` to `0.5` upgrade script
+carries it.
+
+- **The procedure.** `lakehouse.reenrol_managed_capture(target,
+  incarnation_id, binding_id, expected_head)` enrols a table again as a new
+  lineage at its first generation and anchors its reads at the lake head the
+  operator attests, in one transaction with the table locked exclusively, so
+  nothing captures or publishes meanwhile. The publication server is the old
+  binding's, never the caller's, so a table cannot be enrolled somewhere
+  else by mistake. The function is revoked from PUBLIC and runs as its
+  owner under a fixed `search_path`, as enrolment does: an operator who is
+  neither a superuser nor the extension's owner needs EXECUTE and nothing
+  else. Under the caller's privileges that operator would need the right
+  to update the staged table, which the lock requires, a privilege on each
+  ledger table and function the body uses, and the right to read
+  `pg_user_mapping`, a system catalog, for each reader grant carried.
+- **The drain.** It refuses while any bound row of the table is unpublished,
+  and while any publication of any of the table's bindings is open: a claim
+  unverified, an attempt pending or a refusal held. Stage 3 makes the drain
+  possible, because the publisher sends a cut claim's remainder above the
+  carrier.
+- **What stays.** The old lineage is revoked and retired with its send
+  grant, and is never enrolled again: only the same lineage, generation
+  after generation, could have been, and retirement removes it. Its rows
+  keep their binding, and its anchor and claim history stay. Nothing is
+  copied, rebound or deleted. Reads see only the new lineage's rows, since
+  `get_managed_read_visible_segments` filters by incarnation, so the old
+  rows are invisible to them and the lake at the head serves them.
+- **What follows the table.** Each unrevoked, unexpired read grant of the
+  old binding, and its send grant if it stood. Native send approvals carry
+  credentials and expiry and are not carried: the procedure reports how
+  many the old binding held, and the operator approves them again.
+- **The decision.** Rows a restore undid are in the lake at or below the
+  head, and naming the head is the decision to serve them again. Reads at
+  snapshots older than the head are no longer served with an overlay,
+  because a pin must end at the lineage's enrollment snapshot. This is not
+  an online re-anchor: the table is locked while the procedure runs.
+- **Why the anchor is not moved in place.** The read gives the anchor an
+  empty member list, so every row published below a moved anchor would read
+  as absent from it and be overlaid on its own copy in the lake. Counting
+  those rows as present would change the reader's contract. A new lineage
+  owns no older row, so the contract holds.
 
 Acceptance. The
 [chain fixture](../../../src/test/lakehouse/fixtures/publication-chain-check.py)
@@ -748,7 +798,23 @@ adopted, one listed with another digest is not, a carrier holding none of
 the claim's members is passed over and the walk continues, and a carrier
 without this ledger's well-formed stamps is refused. The judge reads the
 ledger and the members and is told no lineage, so that pass-over holds
-whichever lineage of this database left the carrier ("Changed at `0.4`").
+whichever lineage of this database left the carrier ("Changed at `0.4`"). The
+[re-enrolment fixture](../../../src/test/lakehouse/fixtures/publication-reenrol-check.py)
+pins stage 4 without a catalog: each precondition refused by name (an
+unpublished row, an open claim, a missing attestation, a lineage or binding
+already in use, a table with no active binding, a publication server that no
+longer exists); then one call, by an operator role that holds EXECUTE and
+no privilege on the table or a ledger table, leaves a new
+lineage at its first generation, anchored at the attested head, with the
+read grant and the send grant carried and the retired lineage's send grant
+revoked. The same role without EXECUTE is refused with `42501` before the
+table is locked or read, and with EXECUTE alone it later receives the
+refusal that the publication server is gone.
+The old row keeps its binding and is absent from the new lineage's
+visible segments, a pin below the new anchor is refused, a new capture lands
+on the new lineage and claims with the carried grant, a table with a row
+unpublished cannot be enrolled twice, and the retired lineage is never
+enrolled again while the new one continues at a second generation.
 
 What stays open in every stage: a carrier whose snapshot has left the
 retained metadata; a database that shares one ledger by copy before a

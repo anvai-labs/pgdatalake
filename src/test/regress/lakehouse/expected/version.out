@@ -30,13 +30,14 @@ SELECT lakehouse.version() = lakehouse.version() AS stable;
 -- version a script reaches (0.1 when the pre-release versions 1.0-1.48 were
 -- collapsed into lakehouse--0.1.sql, 2026-12-17; 0.2 with
 -- lakehouse--0.1--0.2.sql, 2026-12-18; 0.3 with lakehouse--0.2--0.3.sql,
--- 2026-12-18; 0.4 with lakehouse--0.3--0.4.sql, 2026-12-18); bump it in the same commit that adds
+-- 2026-12-18; 0.4 with lakehouse--0.3--0.4.sql, 2026-12-18; 0.5 with
+-- lakehouse--0.4--0.5.sql, 2026-12-19); bump it in the same commit that adds
 -- lakehouse--<v>--<v+1>.sql. The "1.3x's newest objects" comments below name
 -- the experimental version that first carried them.
 SELECT extversion FROM pg_extension WHERE extname = 'lakehouse';
  extversion 
 ------------
- 0.4
+ 0.5
 (1 row)
 
 SELECT count(DISTINCT routine_name) AS newest_sql_objects
@@ -153,6 +154,48 @@ SELECT pg_get_functiondef('lakehouse.adopt_carried_members(uuid, bigint, bigint,
  adoption_requires_unexpired_grant 
 -----------------------------------
  t
+(1 row)
+
+-- 0.5's newest object (04b, "A lost tail on a bound table", stage 4): a
+-- drained table is enrolled again as a new lineage anchored at the lake head
+-- the operator attests. Operator-only: it reads the staged rows to check the
+-- drain and writes none, and the old lineage keeps its rows, anchor and history.
+SELECT proname, has_function_privilege('public', oid, 'EXECUTE') AS public_exec
+  FROM pg_proc
+ WHERE oid = 'lakehouse.reenrol_managed_capture(regclass, uuid, uuid, bigint)'::regprocedure;
+         proname         | public_exec 
+-------------------------+-------------
+ reenrol_managed_capture | f
+(1 row)
+
+SELECT pg_get_functiondef('lakehouse.reenrol_managed_capture(regclass, uuid, uuid, bigint)'::regprocedure)
+         LIKE '%re-enrollment requires every bound row of the table to be published%'
+             AS reenrol_requires_drain,
+       pg_get_functiondef('lakehouse.reenrol_managed_capture(regclass, uuid, uuid, bigint)'::regprocedure)
+         LIKE '%re-enrollment requires no open publication for the table%'
+             AS reenrol_requires_no_open_claim,
+       pg_get_functiondef('lakehouse.reenrol_managed_capture(regclass, uuid, uuid, bigint)'::regprocedure)
+         NOT LIKE '%UPDATE lakehouse.lakehouse_delta_segments%'
+         AND pg_get_functiondef('lakehouse.reenrol_managed_capture(regclass, uuid, uuid, bigint)'::regprocedure)
+         NOT LIKE '%DELETE FROM lakehouse.lakehouse_delta_segments%'
+         AND pg_get_functiondef('lakehouse.reenrol_managed_capture(regclass, uuid, uuid, bigint)'::regprocedure)
+         NOT LIKE '%INSERT INTO lakehouse.lakehouse_delta_segments%' AS reenrol_writes_no_row,
+       pg_get_functiondef('lakehouse.reenrol_managed_capture(regclass, uuid, uuid, bigint)'::regprocedure)
+         LIKE '%INSERT INTO lakehouse.managed_read_anchors%' AS reenrol_anchors_the_head;
+ reenrol_requires_drain | reenrol_requires_no_open_claim | reenrol_writes_no_row | reenrol_anchors_the_head 
+------------------------+--------------------------------+-----------------------+--------------------------
+ t                      | t                              | t                     | t
+(1 row)
+
+-- The procedure runs as its owner under a fixed search_path, as enrolment
+-- does: an operator who is neither a superuser nor the extension's owner
+-- needs EXECUTE and nothing else (the re-enrolment fixture pins the calls).
+SELECT proname, prosecdef, coalesce(proconfig, '{}') AS config
+  FROM pg_proc
+ WHERE oid = 'lakehouse.reenrol_managed_capture(regclass, uuid, uuid, bigint)'::regprocedure;
+         proname         | prosecdef |               config                
+-------------------------+-----------+-------------------------------------
+ reenrol_managed_capture | t         | {"search_path=pg_catalog, pg_temp"}
 (1 row)
 
 -- 1.32's newest objects: the ledger identity (spec 15 §4.3.1) and its

@@ -72,6 +72,22 @@ still lose such a commit. Scenario M of the
 [marker fixture](../../src/test/lakehouse/fixtures/legacy-publish-marker-check.py)
 pins it; without the flush the scenario fails.
 
+2026-12-19 · A table whose reads stopped below a carrier a lost tail left is
+enrolled again, so its reads start from the lake's head
+(#PR; [04b, "A lost tail on a bound table"](modules/04b-scoped-send-admission.md#a-lost-tail-on-a-bound-table), stage 4;
+the [re-enrolment fixture](../../src/test/lakehouse/fixtures/publication-reenrol-check.py)).
+`lakehouse.reenrol_managed_capture` enrols a drained table as a new lineage
+at its first generation, anchored at the head the operator attests, in one
+transaction with the table locked. It refuses while a bound row is
+unpublished or a publication of the table is open. The old lineage is retired
+with its send grant and is never enrolled again; its rows, anchor and claim
+history stay, and nothing is copied, rebound or deleted. Read grants and the
+send grant follow the table. The procedure is revoked from PUBLIC and runs
+as its owner, so an operator's role needs EXECUTE and nothing else. Reads at
+snapshots older than the head are no
+longer served with an overlay. The extension moves to 0.5. This closes the
+four stages: sends are safe from stage 3 and reads recover from stage 4.
+
 2026-12-18 · A cut a lost tail left no longer stops a bound table: the
 members a carrier of this ledger already holds are adopted there and the
 claim is released for the remainder
