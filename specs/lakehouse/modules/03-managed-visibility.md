@@ -728,7 +728,10 @@ payload digests, including locally published rows. A fresh ledger observation
 supplies edge additions for the independently certified chain. An edge is
 complete only when one exact retained attempt agrees with the certified parent,
 the verified snapshot and the digest of all its sealed published members.
-The current bounds are 512 pins, 1,024 members per publication, and 16,384
+The current bounds are 512 pins, 1,024 members per publication (256 for a
+bound claim from extension `0.3`;
+[04b, "A lost tail on a bound table"](04b-scoped-send-admission.md#a-lost-tail-on-a-bound-table)),
+and 16,384
 visible segments or cumulatively proved members. Indexed pin and segment
 lookups serve these private accessors. The executor will still need to retain
 actual payloads and protect object retention for the selected pin.
@@ -764,7 +767,8 @@ get neither publication evidence nor payloads through these entry points.
 
 The caller runs `get_managed_read_pending_head` with a fresh committed ledger
 snapshot after observing the certified catalog head. It returns the one scoped
-pending attempt and up to 1,024 sealed member identities, or NULL when the
+pending attempt and up to 1,024 sealed member identities (a claim first
+made from extension `0.3` holds at most 256), or NULL when the
 edge has no unique evidence. It supplies bytes to the read-only verifier and
 does not prove remote acceptance. The caller, rather than the stable SQL
 function, supplies snapshot freshness.

@@ -18,7 +18,8 @@ SELECT lakehouse.version() = lakehouse.version() AS stable;
 -- SQL objects. default_version in lakehouse.control tracks the highest
 -- version a script reaches (0.1 when the pre-release versions 1.0-1.48 were
 -- collapsed into lakehouse--0.1.sql, 2026-12-17; 0.2 with
--- lakehouse--0.1--0.2.sql, 2026-12-18); bump it in the same commit that adds
+-- lakehouse--0.1--0.2.sql, 2026-12-18; 0.3 with lakehouse--0.2--0.3.sql,
+-- 2026-12-18); bump it in the same commit that adds
 -- lakehouse--<v>--<v+1>.sql. The "1.3x's newest objects" comments below name
 -- the experimental version that first carried them.
 SELECT extversion FROM pg_extension WHERE extname = 'lakehouse';
@@ -42,6 +43,36 @@ SELECT proname, has_function_privilege('public', oid, 'EXECUTE') AS public_exec
 SELECT tgname, tgenabled FROM pg_trigger
  WHERE tgrelid = 'lakehouse.publication_claims'::regclass
    AND tgname = 'publication_verified_recency';
+
+-- 0.3's newest objects (04b, "A lost tail on a bound table", stage 2): a
+-- carrier refusal holds its operation. The dispatcher records it (any role
+-- may call the recorder, which acts only for the send grant's role), only
+-- the operator releases it, which PUBLIC cannot; discovery
+-- reports a held refusal as 'hold'; a bound claim holds 1 to 256 members at
+-- both claim entry points, and only such a claim is stamped.
+SELECT proname, has_function_privilege('public', oid, 'EXECUTE') AS public_exec
+  FROM pg_proc
+ WHERE oid IN ('lakehouse.publication_stamp_ledger(uuid)'::regprocedure,
+               'lakehouse.record_publication_refusal(uuid, bigint, bigint)'::regprocedure,
+               'lakehouse.release_publication_refusal(uuid)'::regprocedure)
+ ORDER BY proname;
+SELECT format_type(atttypid, atttypmod) AS refused_snapshot_type
+  FROM pg_attribute
+ WHERE attrelid = 'lakehouse.publication_claims'::regclass AND attname = 'refused_snapshot_id';
+SELECT pg_get_functiondef('lakehouse.discover_managed_publication_claims(uuid, integer)'::regprocedure)
+         LIKE '%WHEN c.refused_snapshot_id IS NOT NULL THEN ''hold''%' AS discovery_holds_refusals,
+       pg_get_functiondef('lakehouse.load_native_send_scope(uuid, bigint)'::regprocedure)
+         LIKE '%''ledger_id'', lakehouse.publication_stamp_ledger(op)%' AS scope_names_the_ledger,
+       pg_get_functiondef('lakehouse.load_native_send_scope(uuid, bigint)'::regprocedure)
+         NOT LIKE '%''ledger_id'', lakehouse.ledger_identity()%' AS scope_leaves_wide_claims_unstamped,
+       pg_get_functiondef('lakehouse.record_publication_refusal(uuid, bigint, bigint)'::regprocedure)
+         LIKE '%SET LOCAL synchronous_commit TO local%' AS refusal_record_flushes_locally,
+       pg_get_functiondef('lakehouse.claim_publication_inputs(uuid, uuid, uuid, oid, bigint[], uuid)'::regprocedure)
+         LIKE '%most := CASE WHEN binding IS NULL THEN 1024 ELSE 256 END%' AS claim_entry_caps_bound,
+       pg_get_functiondef('lakehouse.record_publication_refusal(uuid, bigint, bigint)'::regprocedure)
+         LIKE '%g.expires_at > clock_timestamp()%' AS recorder_requires_current_grant;
+SELECT lakehouse.claim_managed_publication('00000000-0000-0000-0000-000000000001',
+                                          array(SELECT generate_series(1, 257)::bigint));
 
 -- 1.32's newest objects: the ledger identity (spec 15 §4.3.1) and its
 -- accessor. A configuration SEQUENCE the script mints: the identity must

@@ -279,6 +279,22 @@ impl PublicationLedger for Fixture {
              FROM ({source}) j;"
         ))?)?;
         if self.admitted_transport {
+            // 04b, "A lost tail on a bound table", stage 2: the native
+            // dispatcher records a carrier refusal as a hold on the claim.
+            // This ledger honours it and does not drive the claim; the
+            // library reports a refusal and records nothing itself. Read
+            // through to_jsonb, so a database below extension 0.3, which has
+            // no such column, loads as before.
+            let held = self.sql(&format!(
+                "SELECT coalesce(to_jsonb(c) ->> 'refused_snapshot_id', '') \
+                 FROM lakehouse.publication_claims c WHERE c.operation_id = '{operation}'"
+            ))?;
+            if !held.is_empty() {
+                return Err(format!(
+                    "the ledger does not drive a held publication: snapshot {held} on main refused its send"
+                )
+                .into());
+            }
             let scope = claim
                 .binding
                 .as_ref()
@@ -315,6 +331,33 @@ impl PublicationLedger for Fixture {
             state,
             chain: if self.admitted_transport {
                 Some(self.chain(operation)?)
+            } else {
+                None
+            },
+            // 04b stage 2: the bound transport stamps each member under the
+            // ledger's identity, as the native job does from 0.3.
+            // The same rule the native job uses from 0.3: only a claim of 1
+            // to 256 members names the ledger, so a wider one is sent
+            // unstamped instead of being refused. Below 0.3 the function does
+            // not exist and no claim names a ledger. The probe is its own
+            // statement: a call guarded inside one statement is still resolved
+            // at parse analysis, and would fail there.
+            ledger_id: if self.admitted_transport {
+                let named = if self.sql(
+                    "SELECT to_regprocedure('lakehouse.publication_stamp_ledger(uuid)') IS NOT NULL",
+                )? == "t"
+                {
+                    self.sql(&format!(
+                        "SELECT coalesce(lakehouse.publication_stamp_ledger('{operation}'), '')"
+                    ))?
+                } else {
+                    String::new()
+                };
+                if named.is_empty() {
+                    None
+                } else {
+                    Some(named)
+                }
             } else {
                 None
             },

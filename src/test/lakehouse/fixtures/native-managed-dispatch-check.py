@@ -10,6 +10,7 @@ from http.client import HTTPConnection
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 import re
+import select
 import subprocess
 from threading import Event, Thread
 import time
@@ -272,6 +273,19 @@ def lost_tail(db, role, lookup, op, first, late, binding, generation, snapshot, 
         assert int(receipt.pop("intent_xid")) >= 3, receipt
         assert receipt == {"status": "carried", "snapshot_id": str(snapshot), "lookup_only": True}, receipt
         assert recorded(operation) == f"{parent}|{snapshot}|{snapshot}|{op}|true", recorded(operation)
+        # 04b stage 2: the carrier the first dispatch sent stamps its member
+        # under this ledger, with the digest SQL derives from the sealed
+        # member inputs the claim folded.
+        summary = "convert_from(proposal_body, 'UTF8')::jsonb #> '{updates,0,snapshot,summary}'"
+        stamps = sql(db, f"SELECT ({summary} ->> 'pgdatalake.send-ledger-id') || '|' || "
+                         f"({summary} ->> 'pgdatalake.send-segment-ids') || '|' || "
+                         f"({summary} ->> 'pgdatalake.send-segment-digests') || '|' || "
+                         f"({summary} ? 'pgdatalake.ledger-id') "
+                         f"FROM {ATTEMPTS} WHERE operation_id = '{operation}'")
+        expected = sql(db, "SELECT lakehouse.ledger_identity()::text || '|' || seg_id || '|' || "
+                           "encode(substr(sha256(int8send(seg_id) || int4send(row_count) || payload_digest), 1, 8), 'hex') "
+                           f"|| '|false' FROM {SEG} WHERE seg_id = {first}")
+        assert stamps == expected, (stamps, expected)
         # Recorded is not verified: the members stay staged until lookup.
         assert unverified(operation) == "-"
         assert sql(db, f"SELECT published FROM {SEG} WHERE seg_id={first}") == "f"
@@ -302,13 +316,103 @@ def lost_tail(db, role, lookup, op, first, late, binding, generation, snapshot, 
     # name, and nothing is authorized or sent.
     rewind(db, second, [first], drop_claim=True)
     third = admission.identifier()
-    sql(db, admission.managed_claim(third, first, late))
+    third_digest = sql(db, admission.managed_claim(third, first, late))
     admission.acquire(db, third)
-    refused = subprocess.run(PSQL + ["-d", db], text=True, capture_output=True, timeout=35,
-                             input=dispatch(third, 1), env=dict(os.environ, PGAPPNAME="lost_tail"))
-    assert refused.returncode and "ERROR:  55000:" in refused.stderr, refused.stderr
-    assert f"snapshot {snapshot} on main holds rows this ledger cannot attribute" in refused.stderr, refused.stderr
-    assert "DETAIL:  A lost WAL tail may have left a carrier this ledger cannot name." in refused.stderr, refused.stderr
+
+    def mode(operation):
+        return sql(db, "SELECT mode FROM lakehouse.discover_managed_publication_claims(NULL, 1024) "
+                       f"WHERE operation_id = '{operation}'")
+
+    def refuse(operation):
+        refused = subprocess.run(PSQL + ["-d", db], text=True, capture_output=True, timeout=35,
+                                 input=dispatch(operation, 1), env=dict(os.environ, PGAPPNAME="lost_tail"))
+        assert refused.returncode and "ERROR:  55000:" in refused.stderr, refused.stderr
+        assert f"snapshot {snapshot} on main holds rows this ledger cannot attribute" in refused.stderr, refused.stderr
+        assert "DETAIL:  A lost WAL tail may have left a carrier this ledger cannot name." in refused.stderr, refused.stderr
+        # A recorded hold is not a race: only a genuine decline says so.
+        assert "no hold was recorded" not in refused.stderr, refused.stderr
+
+    def held():
+        return sql(db, f"SELECT coalesce(refused_snapshot_id::text, '-') FROM {HDR} WHERE operation_id = '{third}'")
+
+    assert (mode(third), held()) == ("send", "-")
+
+    def open_session(user, statement):
+        session = subprocess.Popen(PSQL + ["-d", db, "-U", user], stdin=subprocess.PIPE,
+                                   stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                                   env=dict(os.environ, PGCONNECT_TIMEOUT="5"))
+        session.stdin.write("BEGIN;\n" + statement)
+        session.stdin.flush()
+        return session
+
+    def printed(session):
+        ready, _, _ = select.select([session.stdout], [], [], 30)
+        assert ready, "an open session printed nothing in time"
+        return session.stdout.readline()
+
+    def close(session):
+        # The session's streams end only once it has exited: read them after.
+        session.stdin.write("\\q\n")
+        session.stdin.flush()
+        assert session.wait(timeout=10) == 0
+        assert session.stderr.read() == ""
+
+    row = f"SELECT operation_id FROM {HDR} WHERE operation_id = '{third}'"
+    # The recorder refuses a caller the send grant does not name without
+    # locking the claim, so such a caller cannot block the dispatcher.
+    # Control first: a session that does hold the row makes NOWAIT fail.
+    for user, statement, output, locked in [
+        ("postgres", f"{row} FOR UPDATE;\n", third, True),
+        (lookup, f"SELECT lakehouse.record_publication_refusal('{third}', 1, {snapshot});\n", "f", False),
+    ]:
+        session = open_session(user, statement)
+        try:
+            assert printed(session).strip() == output, (user, statement)
+            probe = subprocess.run(PSQL + ["-d", db], text=True, capture_output=True, timeout=35,
+                                   input=f"{row} FOR UPDATE NOWAIT")
+            if locked:
+                assert probe.returncode and "55P03" in probe.stderr, probe.stderr
+            else:
+                assert probe.returncode == 0 and probe.stdout.strip() == third, probe.stderr
+        finally:
+            close(session)
+    assert held() == "-"
+    # Any role may call the recorder, but it acts only for the role the send
+    # grant names, judged by the session user: a session that logs in as the
+    # lookup role holds no grant and records nothing. (A SET ROLE from the
+    # superuser's session would not do: its session user is the superuser.)
+    outsider = subprocess.run(PSQL + ["-d", db, "-U", lookup], text=True, capture_output=True,
+                              timeout=35, env=dict(os.environ, PGCONNECT_TIMEOUT="5"),
+                              input=f"SELECT lakehouse.record_publication_refusal('{third}', 1, {snapshot});")
+    assert outsider.returncode == 0 and outsider.stdout.strip() == "f", outsider.stderr
+    assert held() == "-"
+    # The prepare-only diagnostic records nothing, so its refusal must not
+    # claim a race that never happened.
+    diagnostic = subprocess.run(PSQL + ["-d", db], text=True, capture_output=True, timeout=35,
+                                input=f"SET ROLE {role}; SELECT {prepare.PREPARE}('{third}', 1);")
+    assert diagnostic.returncode and "ERROR:  55000:" in diagnostic.stderr, diagnostic.stderr
+    assert f"snapshot {snapshot} on main holds rows this ledger cannot attribute" in diagnostic.stderr
+    assert "no hold was recorded" not in diagnostic.stderr, diagnostic.stderr
+    refuse(third)
+    # 0.3: the refusal holds the operation. Discovery reports it as 'hold',
+    # and a dispatch is refused as held before any catalog request.
+    assert (mode(third), held()) == ("hold", str(snapshot))
+    # Nor can a body prepared before the hold be authorized on its own.
+    call, _ = admission.authorization(third, third_digest, 9_000)
+    standalone = subprocess.run(PSQL + ["-d", db], text=True, capture_output=True, timeout=35, input=call)
+    assert standalone.returncode and "ERROR:  55000:" in standalone.stderr, standalone.stderr
+    assert f"managed publication is held: snapshot {snapshot} on main refused it" in standalone.stderr, standalone.stderr
+    assert sql(db, f"SELECT count(*) FROM {ATTEMPTS} WHERE operation_id = '{third}'") == "0"
+    before_held = len(reads)
+    sql(db, dispatch(third, 1), error="55000")
+    assert len(reads) == before_held, reads[before_held:]
+    # Only the operator releases it; the next dispatch judges main again.
+    sql(db, f"SET ROLE {role}; SELECT lakehouse.release_publication_refusal('{third}')", error="42501")
+    assert sql(db, f"SELECT lakehouse.release_publication_refusal('{third}')") == str(snapshot)
+    assert sql(db, f"SELECT coalesce(lakehouse.release_publication_refusal('{third}')::text, '-')") == "-"
+    assert (mode(third), held()) == ("send", "-")
+    refuse(third)
+    assert (mode(third), held()) == ("hold", str(snapshot))
     assert sql(db, f"SELECT count(*) FROM {ATTEMPTS} WHERE operation_id = '{third}'") == "0"
     staged = sql(db, f"SELECT string_agg(published::text || ':' || coalesce(published_snapshot_id::text, '-'), "
                      f"',' ORDER BY seg_id) FROM {SEG} WHERE seg_id IN ({first}, {late})")
@@ -320,17 +424,69 @@ def lost_tail(db, role, lookup, op, first, late, binding, generation, snapshot, 
     sends = [bearer for _, bearer in reads[loaded:] if bearer == "Bearer fixture-send"]
     lookups = [bearer for _, bearer in reads[loaded:] if bearer == "Bearer fixture-lookup"]
     # Per carried claim: one metadata load to prepare only, one to dispatch,
-    # one lookup. One load for the refused send.
-    assert (len(sends), len(lookups), len(reads) - loaded) == (5, 2, 7), reads[loaded:]
+    # one lookup. One load for each refused send and for the prepare-only
+    # diagnostic, none for the held one.
+    assert (len(sends), len(lookups), len(reads) - loaded) == (7, 2, 9), (
+        len(sends), len(lookups), len(reads) - loaded)
+
+    # The recorder requires an unexpired grant, as the send scope does: a
+    # retired dispatcher role records nothing.
+    sql(db, f"SELECT lakehouse.release_publication_refusal('{third}')")
+    sql(db, f"UPDATE {prepare.GRANTS} SET expires_at = clock_timestamp() - interval '1 minute' "
+            f"WHERE binding_id = '{binding}'")
+    expired = subprocess.run(PSQL + ["-d", db, "-U", role], text=True, capture_output=True,
+                             timeout=35, env=dict(os.environ, PGCONNECT_TIMEOUT="5"),
+                             input=f"SELECT lakehouse.record_publication_refusal('{third}', 1, {snapshot});")
+    assert expired.returncode == 0 and expired.stdout.strip() == "f", expired.stderr
+    assert held() == "-"
+    sql(db, f"UPDATE {prepare.GRANTS} SET expires_at = clock_timestamp() + interval '5 minutes' "
+            f"WHERE binding_id = '{binding}'")
+
+    # A genuine decline: the generation advances while the catalog read is
+    # paused, so the recorder refuses to hold and the detail says so.
+    gate, release = Event(), Event()
+    forward = restart.catalog_request
+
+    def paused(method, path, body=b"", headers=None):
+        if method == "GET" and not gate.is_set():
+            gate.set()
+            assert release.wait(15)
+        return forward(method, path, body, headers)
+
+    before_decline = len(reads)
+    restart.catalog_request = paused
+    try:
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            launch = pool.submit(subprocess.run, PSQL + ["-d", db], text=True, capture_output=True,
+                                 timeout=35, input=dispatch(third, 1),
+                                 env=dict(os.environ, PGAPPNAME="lost_tail_decline"))
+            assert gate.wait(10), "the refused dispatch did not reach the catalog"
+            assert sql(db, f"SELECT lakehouse.advance_publication_generation('{third}', 1)") == "2"
+            release.set()
+            declined = launch.result(timeout=20)
+    finally:
+        restart.catalog_request = forward
+    hold.wait_for(db, f"NOT {WORKER})")
+    assert declined.returncode and "ERROR:  55000:" in declined.stderr, declined.stderr
+    assert "The operation or its approval changed during the dispatch, so no hold was recorded" \
+        in declined.stderr, declined.stderr
+    assert held() == "-"
+    assert sql(db, f"SELECT count(*) FROM {ATTEMPTS} WHERE operation_id = '{third}'") == "0"
+    assert len(reads) - before_decline == 1, reads[before_decline:]
     # The table is exactly as the first send left it: the carrier the ledger
     # confirmed is still its head, and nothing was appended beside it.
     table = table_of(db)
     head = restart.trino(f"SELECT id FROM {table} ORDER BY id")
     assert head == "10\n20\n20" and restart.trino(
         f"SELECT id FROM {table} FOR VERSION AS OF {snapshot} ORDER BY id") == head, head
+    sends = [bearer for _, bearer in reads[loaded:] if bearer == "Bearer fixture-send"]
+    lookups = [bearer for _, bearer in reads[loaded:] if bearer == "Bearer fixture-lookup"]
     print(json.dumps({"case": "lost_tail", "catalog_posts": shipped, "catalog_gets_send": len(sends),
                       "catalog_gets_lookup": len(lookups), "carried_receipts": 2, "prepare_only_carried": 2,
-                      "refusal_names_snapshot": True, "sample_count": 1}, sort_keys=True), flush=True)
+                      "refusal_names_snapshot": True, "refusal_held": True,
+                      "standalone_authorization_refused": True, "outsider_locks_nothing": True,
+                      "expired_grant_records_nothing": True, "decline_names_race": True,
+                      "carrier_stamped": True, "sample_count": 1}, sort_keys=True), flush=True)
 
 
 def table_of(db):

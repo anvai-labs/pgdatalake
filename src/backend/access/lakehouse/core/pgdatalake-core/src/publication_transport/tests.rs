@@ -9,6 +9,7 @@ use tiny_http::{Header, Method, Response, Server};
 
 use super::*;
 use crate::catalog::publication::{sha256, PublicationIdentity};
+use crate::ffi::{MAX_CHAIN_ENTRIES, MAX_JOB_BYTES};
 use crate::publication_worker::{
     prepare_publication_send, CarrierAhead, ClaimState, NativeSendAuthorization,
     PreparedManagedSend, PublicationChain, PublicationDispatchHint, PublicationDispatchMode,
@@ -198,6 +199,7 @@ fn claim() -> PublicationClaim {
         generation: 9,
         state: ClaimState::Unsent,
         chain: None,
+        ledger_id: None,
     }
 }
 
@@ -649,6 +651,7 @@ fn native_prepare_owner_requires_exact_authorization_and_submits_once() {
         "operation_id": claim.identity.operation_id,
         "owner_generation": claim.generation,
         "input_digest": input_digest,
+        "ledger_id": "77",
         "observation": {
             "mode": "send", "operation_id": hint.operation_id, "binding_id": hint.binding_id,
             "owner_generation": hint.owner_generation,
@@ -714,7 +717,7 @@ fn native_prepare_owner_requires_exact_authorization_and_submits_once() {
     credentials.target = target_bytes.as_ptr();
     credentials.target_len = target_bytes.len();
 
-    let mut stale = request;
+    let mut stale = request.clone();
     stale["observation"]["owner_generation"] = json!(hint.owner_generation - 1);
     let stale = serde_json::to_vec(&stale).unwrap();
     input.request = stale.as_ptr();
@@ -734,6 +737,30 @@ fn native_prepare_owner_requires_exact_authorization_and_submits_once() {
     credentials.material.catalog_token = span(&oversized_token);
     assert!(prepare(&input, &credentials).0.is_null());
     credentials.material.catalog_token = approved_token;
+    for ledger in ["", "0", "042", "-7", "18446744073709551615", "4 2"] {
+        let mut malformed = request.clone();
+        malformed["ledger_id"] = json!(ledger);
+        let malformed = serde_json::to_vec(&malformed).unwrap();
+        input.request = malformed.as_ptr();
+        input.request_len = malformed.len();
+        assert!(prepare(&input, &credentials).0.is_null(), "{ledger:?}");
+    }
+    input.request = request_bytes.as_ptr();
+    input.request_len = request_bytes.len();
+    // The ledger names at most the 512 most recent snapshots its lineage
+    // verified; a job naming more is refused. The widest 513 still fit the
+    // job's byte bound, so the count is what refuses.
+    let mut oversized_chain = request.clone();
+    oversized_chain["chain"] = json!({
+        "verified": vec![i64::MIN; MAX_CHAIN_ENTRIES + 1],
+    });
+    let oversized_chain = serde_json::to_vec(&oversized_chain).unwrap();
+    assert!(oversized_chain.len() <= MAX_JOB_BYTES);
+    input.request = oversized_chain.as_ptr();
+    input.request_len = oversized_chain.len();
+    assert!(prepare(&input, &credentials).0.is_null());
+    input.request = request_bytes.as_ptr();
+    input.request_len = request_bytes.len();
     {
         let state = remote.state.lock().unwrap();
         assert!(state.reads.is_empty() && state.object_reads.is_empty());
@@ -753,6 +780,11 @@ fn native_prepare_owner_requires_exact_authorization_and_submits_once() {
         request_body: &exact_body,
     };
     assert!(exact.matches_retained_request());
+    // The job names its ledger (0.3), so the proposal carries the stamps.
+    let body: Value = serde_json::from_slice(&exact_body).unwrap();
+    let summary = &body["updates"][0]["snapshot"]["summary"];
+    assert_eq!(summary["pgdatalake.send-ledger-id"], "77");
+    assert_eq!(summary["pgdatalake.send-segment-ids"], "11");
     unsafe {
         pg_datalake_drop_managed_send(&raw mut handle);
         pg_datalake_drop_managed_send(&raw mut handle);
@@ -785,6 +817,22 @@ fn native_prepare_owner_requires_exact_authorization_and_submits_once() {
     assert_eq!(refused, PgDatalakeNativeSendStatus::ManagedSendRefused);
     assert!(mismatched.is_null());
     assert_eq!(remote.state.lock().unwrap().posts, [] as [Value; 0]);
+
+    // Control for the chain bound: the same job with 512 prepares, because
+    // none of those snapshots is on main and nothing the ledger verified or
+    // its anchor stops the walk.
+    let mut bounded_chain = request.clone();
+    bounded_chain["chain"] = json!({
+        "verified": vec![i64::MIN; MAX_CHAIN_ENTRIES],
+    });
+    let bounded_chain = serde_json::to_vec(&bounded_chain).unwrap();
+    input.request = bounded_chain.as_ptr();
+    input.request_len = bounded_chain.len();
+    let (mut control, _) = prepare(&input, &credentials);
+    assert!(!control.is_null());
+    unsafe { pg_datalake_drop_managed_send(&raw mut control) };
+    input.request = request_bytes.as_ptr();
+    input.request_len = request_bytes.len();
 
     let (mut owner, exact) = prepare(&input, &credentials);
     assert!(!owner.is_null());
@@ -946,6 +994,103 @@ fn one_pinned_post_and_read_only_exact_recovery() {
         state.object_reads[1],
         format!("/{}", manifest.strip_prefix("s3://").unwrap())
     );
+}
+
+/// 04b stage 2: a job that names its ledger stamps every member onto the
+/// proposal, with the digests the claim's own inputs give; a job that does
+/// not (below 0.3) proposes exactly what it did before.
+#[test]
+fn a_claim_naming_its_ledger_stamps_each_member_on_the_proposal() {
+    use crate::catalog::publication::{
+        BoundMemberStamps, LEDGER_ID_KEY, SEND_LEDGER_ID_KEY, SEND_SEGMENT_DIGESTS_KEY,
+        SEND_SEGMENT_IDS_KEY,
+    };
+    let remote = FakeProviders::start();
+    let publisher = publisher(target(&remote.endpoint())).unwrap();
+    let second = CapturedMember {
+        segment_id: 12,
+        row_count: 2,
+        payload: b"[[21],[22]]".to_vec(),
+    };
+    let members = [member(), second];
+    let summary = |claim: &PublicationClaim| -> BTreeMap<String, String> {
+        let prepared = ready(publisher.prepare(claim, &members).unwrap());
+        let body: Value = serde_json::from_slice(prepared.request_body()).unwrap();
+        serde_json::from_value(body["updates"][0]["snapshot"]["summary"].clone()).unwrap()
+    };
+
+    let mut stamped = claim();
+    stamped.ledger_id = Some("4611686018427387903".into());
+    let with = summary(&stamped);
+    assert_eq!(with[SEND_LEDGER_ID_KEY], "4611686018427387903");
+    assert_eq!(with[SEND_SEGMENT_IDS_KEY], "11,12");
+    assert_eq!(
+        with[SEND_SEGMENT_DIGESTS_KEY],
+        format!(
+            "{},{}",
+            BoundMemberStamps::member_digest(11, 1, &sha256(b"[[20]]")),
+            BoundMemberStamps::member_digest(12, 2, &sha256(b"[[21],[22]]"))
+        )
+    );
+    assert!(!with.contains_key(LEDGER_ID_KEY));
+
+    let without = summary(&claim());
+    for key in [
+        SEND_LEDGER_ID_KEY,
+        SEND_SEGMENT_IDS_KEY,
+        SEND_SEGMENT_DIGESTS_KEY,
+    ] {
+        assert!(!without.contains_key(key), "{key}");
+    }
+    let mut stripped = with.clone();
+    for key in [
+        SEND_LEDGER_ID_KEY,
+        SEND_SEGMENT_IDS_KEY,
+        SEND_SEGMENT_DIGESTS_KEY,
+    ] {
+        stripped.remove(key);
+    }
+    assert_eq!(
+        stripped.keys().collect::<Vec<_>>(),
+        without.keys().collect::<Vec<_>>()
+    );
+}
+
+/// A stamped claim holds 1 to 256 ascending members; anything else is
+/// refused before the catalog is read or an object written.
+#[test]
+fn a_stamped_claim_beyond_256_members_is_refused_before_any_io() {
+    let remote = FakeProviders::start();
+    let mut publisher = publisher(target(&remote.endpoint())).unwrap();
+    // Room for 257 one-row members, so only the stamp cap can refuse.
+    publisher.limits.captured_rows = 4096;
+    publisher.limits.captured_bytes = 64 * 1024;
+    let mut claim = claim();
+    claim.ledger_id = Some("42".into());
+    let members = |count: i64| -> Vec<CapturedMember> {
+        (1..=count)
+            .map(|segment_id| CapturedMember {
+                segment_id,
+                row_count: 1,
+                payload: b"[[1]]".to_vec(),
+            })
+            .collect()
+    };
+    let over = members(257);
+    assert!(matches!(
+        publisher.prepare(&claim, &over),
+        Err(StorageError::Conflict(message)) if message.contains("1 to 256")
+    ));
+    let mut unordered = members(2);
+    unordered.reverse();
+    assert!(matches!(
+        publisher.prepare(&claim, &unordered),
+        Err(StorageError::Conflict(message)) if message.contains("1 to 256")
+    ));
+    let state = remote.state.lock().unwrap();
+    assert_eq!(state.reads, [] as [String; 0]);
+    assert_eq!(state.object_writes, [] as [String; 0]);
+    assert_eq!(state.posts, [] as [Value; 0]);
 }
 
 /// Stamp the fixture's head, snapshot 100, as a bound carrier of operation

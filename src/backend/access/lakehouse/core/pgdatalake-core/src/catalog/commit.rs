@@ -1017,6 +1017,70 @@ mod tests {
         );
     }
 
+    /// 04b stage 2: 256 members at the widest ids `bigint` allows fit the
+    /// request cap with their stamps, and the stamps reach the body intact.
+    #[test]
+    fn the_widest_stamped_claim_fits_the_request_cap() {
+        use crate::catalog::publication::{
+            sha256, BoundMemberStamps, MAX_BOUND_MEMBERS, SEND_LEDGER_ID_KEY,
+            SEND_SEGMENT_DIGESTS_KEY, SEND_SEGMENT_IDS_KEY,
+        };
+
+        let mock = Mock::new(vec![]);
+        let catalog = mock.catalog();
+        let mut base = load_result(100).metadata.unwrap();
+        base.partition_specs
+            .push(crate::catalog::metadata::PartitionSpec {
+                spec_id: 0,
+                fields: vec![],
+            });
+        let members: Vec<(i64, i32, [u8; 32])> = (0..MAX_BOUND_MEMBERS as i64)
+            .map(|i| {
+                (
+                    i64::MAX - MAX_BOUND_MEMBERS as i64 + 1 + i,
+                    i32::MAX,
+                    [0xff; 32],
+                )
+            })
+            .collect();
+        let stamps = BoundMemberStamps::from_members(&i64::MAX.to_string(), &members).unwrap();
+        let mut snapshot = snap(101, Some(100));
+        snapshot.sequence_number = Some(2);
+        stamps.stamp(&mut snapshot);
+        let prepared = catalog
+            .prepare_staged_append(
+                &["ns"],
+                "t",
+                &base,
+                snapshot,
+                PublicationIdentity {
+                    operation_id: uuid::Uuid::from_u128(44),
+                    table_uuid: base.table_uuid,
+                    input_digest: [9; 32],
+                },
+                sha256(b"sealed manifest list"),
+            )
+            .unwrap();
+        let body: serde_json::Value = serde_json::from_slice(prepared.request_body()).unwrap();
+        let summary = &body["updates"][0]["snapshot"]["summary"];
+        assert_eq!(summary[SEND_LEDGER_ID_KEY], i64::MAX.to_string());
+        assert_eq!(
+            summary[SEND_SEGMENT_IDS_KEY]
+                .as_str()
+                .unwrap()
+                .split(',')
+                .count(),
+            MAX_BOUND_MEMBERS
+        );
+        assert_eq!(
+            summary[SEND_SEGMENT_DIGESTS_KEY].as_str().unwrap(),
+            stamps.segment_digests.join(",")
+        );
+        // The widest stamps leave more than half the 64 KiB cap free.
+        assert!(prepared.request_body().len() < 32 * 1024);
+        assert_eq!(mock.requests().len(), 0);
+    }
+
     /// 04b, "A lost tail on a bound table": a proposal rebuilt from a carrier
     /// may name the operation a lost tail took, so the operation id no longer
     /// binds it to the claim. The input digest does, and alone: a claim of
