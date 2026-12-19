@@ -4,23 +4,40 @@ Both faces of a lakehouse table, the foreign table (fdw_plan.c) and the
 managed table (managed_scan.c), must size and cost a read through the shared
 model, so that the same snapshot read gets the same plan on either face.
 
-What this check is: a lexical tripwire over the C sources. It reads the text
-(it does not compile it), ignores comments and literals, and refuses rather
-than models: it does not evaluate conditions, follow control flow or infer
-types. It fails when:
+What this check is: a lexical tripwire over the C sources of the lakehouse
+directory. It reads the text (it does not compile it), ignores comments and
+literals, and refuses rather than models: it does not evaluate conditions,
+follow control flow or infer types. It reads the directory's top-level .c and
+.h files, and names as they are written in them. It fails when:
 
   - a face, or any lakehouse header, names a core cost setting (seq_page_cost,
-    cpu_tuple_cost, ...) or calls a core coster. The costers are the cost_*,
-    initial_cost_* and final_cost_* functions declared in core's
-    src/include/optimizer/cost.h, so the list follows the tree, and a call is
-    found wherever its parenthesis lies;
-  - a face builds a path with any core constructor (create_seqscan_path(),
-    create_tidscan_path(), ...). The constructors are the create_*_path
-    functions declared in core's src/include/optimizer/pathnode.h, so a
-    face's own helper is not one. The two a face may call have their own
-    rules: create_foreignscan_path must be given cost.startup_cost and
+    cpu_tuple_cost, ...) or a core coster, called or not. A name is found
+    wherever its parenthesis lies, and an address taken is not a call. The
+    costers are the cost_*, initial_cost_* and final_cost_* functions declared
+    in core's src/include/optimizer/cost.h, so the list follows the tree;
+  - a face calls a core path constructor (create_seqscan_path(),
+    create_tidscan_path(), ...) other than the two it may, or names one
+    without calling it. The constructors are the create_*_path functions
+    declared in core's src/include/optimizer/pathnode.h, so a face's own
+    helper is not one. The two a face may call have their own rules:
+    create_foreignscan_path must be given cost.startup_cost and
     cost.total_cost, and create_foreign_upper_path, the count path's flat
     cost, exactly the pair registered in FLAT_PATH_COSTS;
+  - any lakehouse file defines a macro whose body names a cost member
+    (startup_cost, total_cost), a core cost setting, a core coster or a core
+    path constructor, calls a core path constructor, is just a cost name,
+    pastes tokens (`##`) or assigns a path cost; no macro is named like one of
+    the model's functions or types (`lakehouse_read_cost`,
+    `LakehouseReadCost`, ...), since a call to that name would then not reach
+    the model; and, in a face or a lakehouse header, a macro that takes
+    parameters contains any assignment or an increment. A macro is found with
+    `#`, its digraph `%:` or its trigraph `??=`, wherever in the file it is
+    defined;
+  - a name is spliced across lines by a backslash-newline, or written with a
+    universal character name, in any lakehouse file;
+  - a cost member's name is passed as an argument, in a face, a lakehouse
+    header or another lakehouse source (how a setter macro could be given
+    one);
   - a face writes a member named startup_cost or total_cost, through `->` or
     `.`, in any way other than a plain `=` from the same member of a
     LakehouseReadCost its function takes from the model. `*=`, `+=` and `++`
@@ -32,8 +49,8 @@ types. It fails when:
     exists, each declaration of the type declares one variable, and none is
     declared outside a function. The rule follows declarations of the type,
     so a local named `cost` of another type is not touched. Every lakehouse
-    source but the model's own file, read_planning.c, which makes the value,
-    is held to the same rule, headers included;
+    source and header but the model's own file, read_planning.c, which makes
+    the value, is held to the same rule;
   - a face adjusts the model's inputs: it calls lakehouse_read_cost with
     anything but `x->rows` and `x->pages` of one `x` that is a pointer
     parameter of its function, or it writes `x->rows`, `x->pages` or
@@ -50,18 +67,11 @@ types. It fails when:
     call lakehouse_read_cost, lakehouse_read_partial_shape and
     lakehouse_read_cost_partial; lakehouse_managed_price_plain_reads must
     call lakehouse_read_cost;
-  - a macro in a face or in a lakehouse header assigns a path cost, names a
-    cost member (`startup_cost`, `total_cost`) or a core coster at all (an
-    object-like macro could alias a coster and call it through the alias),
-    aliases one of the cost names (its body is just `total_cost`), builds a
-    path with a core constructor, pastes tokens (`##`), or, taking
-    parameters, contains any assignment or an increment;
-  - a lakehouse header writes a cost member, builds a path with a core
-    constructor, or holds a model value, in an inline function or anywhere
-    else;
-  - any other lakehouse source prices something (names a cost setting, calls
-    a core coster, builds a path with a core constructor or writes a member
-    named startup_cost or total_cost) outside a function listed in
+  - a lakehouse header writes a cost member, names a core path constructor
+    or holds a model value, in an inline function or anywhere else;
+  - any other lakehouse source prices something (names a cost setting, a
+    core coster or a core path constructor, or writes a member named
+    startup_cost or total_cost) outside a function listed in
     PRICES_OTHER_WORK, or uses a cost token a listed function is not
     allowed, or at file scope. Each listed function's allowed tokens must
     all still be used, so the registry stays exact;
@@ -73,18 +83,31 @@ types. It fails when:
 
 What it is not: a proof. Text that is never compiled or never run is read as
 live: a call inside `#if 0`, `if (0)`, `sizeof(...)` or after an early return
-satisfies an entry point, and pricing there is refused like any other. Text
-cannot see through a pointer or memcpy to a cost or to the model's inputs, an
-input changed in another file, a name built at run time, a macro defined
-outside the lakehouse directory (in core's or a system header), or code
-reached by an edit to a core header (which the core allowlist guards
-separately). It finds a function by PostgreSQL's layout (at the top level,
-the name at the start of a line, the brace after the parameters), which the
-pre-commit pgindent check enforces. The behavioural
-proof of the model is in the tests: managed_fdw_parity (regress) and
-read-planning-check.py (CI) hold both faces to the model's numbers.
+satisfies an entry point, and pricing there is refused like any other. Out of
+its reach, and for code review:
+  - a pointer or memcpy to a cost or to the model's inputs (a data pointer:
+    a function's address is its name, and is refused);
+  - which relation a model value was computed for: a cost is followed by its
+    name and its members only, so a path can be given the model's cost of
+    another relation;
+  - an input changed in another file;
+  - a name built at run time, or supplied by another module;
+  - a macro defined in a file it does not read: anything but the lakehouse
+    directory's top-level .c and .h files, so a core header, a system header
+    or a subdirectory of the lakehouse directory;
+  - code reached by an edit outside the lakehouse directory (which the core
+    allowlist guards separately).
+
+It finds a function by PostgreSQL's layout (at the top level, the name at the
+start of a line, the brace after the parameters), which the pre-commit
+pgindent check enforces. The model's own file, read_planning.c, is held to
+the macro, name-shape and include rules only: the model itself names
+cpu_operator_cost. The behavioural proof of the model is in the tests:
+managed_fdw_parity (regress) and read-planning-check.py (CI) hold both faces
+to the model's numbers.
 """
 
+import argparse
 import argparse
 from pathlib import Path
 import re
@@ -115,15 +138,7 @@ def _core_coster_names():
     return names
 
 
-_CORE_COSTER_NAMES = _core_coster_names()
-CORE_COSTERS = re.compile(r"\b(" + "|".join(_CORE_COSTER_NAMES) + r")\s*\(")
-# A coster's name without its parenthesis: an object-like macro can alias one
-# (`#define C cost_seqscan`) and call it through the alias, where the call rule
-# sees no coster. A macro body may not name one at all.
-CORE_COST_NAMES = re.compile(r"\b(" + "|".join(_CORE_COSTER_NAMES) + r")\b")
-
-
-def _core_constructors():
+def _core_constructor_names():
     """The path constructors core declares in its pathnode header."""
     try:
         text = (REPO / PATH_HEADER).read_text()
@@ -134,10 +149,15 @@ def _core_constructors():
     if len(names) < 20 or "create_foreignscan_path" not in names:
         raise SystemExit(f"check_read_planning: cannot read core's path constructors from "
                          f"{PATH_HEADER}")
-    return re.compile(r"\b(" + "|".join(names) + r")\s*\(")
+    return names
 
 
-PATH_CONSTRUCTOR = _core_constructors()
+# Core's names, each wherever it is written and whatever follows it: a call's
+# parenthesis may lie on another line, and an address taken or an alias is the
+# name without one. Whether a name is called is decided where it is found.
+CORE_COST_NAMES = re.compile(r"\b(" + "|".join(_core_coster_names()) + r")\b")
+PATH_CONSTRUCTOR_NAMES = re.compile(r"\b(" + "|".join(_core_constructor_names()) + r")\b")
+
 
 # Per face: the functions that must go through the model, and the model calls
 # each must make.
@@ -209,12 +229,29 @@ PARTIAL_SHAPE = "lakehouse_read_partial_shape"
 BAD_INIT = re.compile(r"\bLakehouseReadCost\s+\w+\s*=(?!=)(?!\s*" + MODEL + r"\s*\()")
 COMPOUND_LITERAL = re.compile(r"\(\s*LakehouseReadCost\s*\)\s*\{")
 MODEL_CALL = re.compile(r"\s*" + MODEL + r"\s*\(")
-MACRO = re.compile(r"^[ \t]*#[ \t]*define\b(?:[^\n\\]|\\.)*", re.M | re.S)
+# A directive starts with `#`, its digraph `%:` or its trigraph `??=`.
+DIRECTIVE_START = r"^[ \t]*(?:#|%:|\?\?=)"
+MACRO = re.compile(DIRECTIVE_START + r"[ \t]*define\b(?:[^\n\\]|\\.)*", re.M | re.S)
 ALIAS = re.compile(r"[\s()\d]*(?:startup_cost|total_cost|cost)[\s()]*")
 COST_MEMBER = re.compile(r"\b(startup_cost|total_cost)\b")
 PLAIN_ASSIGNMENT = re.compile(r"(?<![=!<>+\-*/%&|^])=(?!=)")
-DIRECTIVE = re.compile(r"^[ \t]*#[^\n]*(?:\\\n[^\n]*)*", re.M)
-INCLUDE = re.compile(r"^[ \t]*(?:#|%:|\?\?=)[ \t]*include\b", re.M)
+DIRECTIVE = re.compile(DIRECTIVE_START + r"[^\n]*(?:\\\n[^\n]*)*", re.M)
+INCLUDE = re.compile(DIRECTIVE_START + r"[ \t]*include\b", re.M)
+# A name spliced across lines by a backslash-newline (no whitespace follows
+# the newline, so C joins the two halves into one token), or written with a
+# universal character name: neither reads as the name it is.
+SPLICED_NAME = re.compile(r"[A-Za-z0-9_]\\\n[A-Za-z0-9_]")
+ENCODED_NAME = re.compile(r"[A-Za-z0-9_](?:\\u[0-9a-fA-F]{4}|\\U[0-9a-fA-F]{8})")
+# A cost member's name as an argument: how a setter macro that assigns
+# through a parameter could be given one.
+# The delimiters are looked around, not consumed, so two adjacent arguments
+# of those names are two findings.
+COST_MEMBER_ARGUMENT = re.compile(r"(?<=[(,])\s*(startup_cost|total_cost)\s*(?=[,)])")
+# The model's own names: the functions its rules rely on, and their types. A
+# macro of such a name would turn a face's call to the model into a call to
+# something else, while the text still names the model.
+MODEL_NAMES = (PARTIAL_SHAPE, MODEL, PARTIAL_COST, "lakehouse_read_size",
+               "LakehouseReadCost", "LakehousePartialShape", "LakehouseReadSizer")
 COMMENT = re.compile(r"/\*.*?\*/|//.*")
 INCLUDED = re.compile(r'\s*(?:"([^"\n]+)"|<([^>\n]+)>)\s*$')
 TOKEN = re.compile(
@@ -306,23 +343,59 @@ def writes_to(variable):
         rf"|(\+\+|--)\s*{variable}\s*{member}")							# 4: a member incremented
 
 
-def named_cost_tokens(code):
-    """Every core cost setting named or core coster called in `code`, over the
-    whole text: a call's parenthesis may lie on another line."""
+def core_name_tokens(code, patterns):
+    """(offset, kind, name) for each of core's names in `code`, wherever its
+    parenthesis lies. The kind is the pattern's call kind when the name is
+    followed by `(`, and "names" when it is not: an address taken, an alias."""
     tokens = []
-    for pattern, kind in ((COST_PARAMETERS, "names"), (CORE_COSTERS, "calls")):
-        tokens += [(m.start(), kind, m.group(1)) for m in pattern.finditer(code)]
-    return sorted(tokens)
+    for pattern, called in patterns:
+        for found in pattern.finditer(code):
+            is_called = code[found.end():].lstrip().startswith("(")
+            tokens.append((found.start(), called if is_called else "names", found.group(1)))
+    return tokens
+
+
+# Core's names, each with the kind of a call to it.
+COST_SETTING_NAMES = (COST_PARAMETERS, "names")
+COSTER_NAMES = (CORE_COST_NAMES, "calls")
+CONSTRUCTOR_NAMES = (PATH_CONSTRUCTOR_NAMES, "builds")
+
+
+def named_cost_tokens(code):
+    """Every core cost setting and coster named in `code`, called or not, over
+    the whole text."""
+    return sorted(core_name_tokens(code, (COST_SETTING_NAMES, COSTER_NAMES)))
+
+
+def constructor_tokens(code):
+    """Every core path constructor named in `code`, called or not."""
+    return sorted(core_name_tokens(code, (CONSTRUCTOR_NAMES,)))
+
+
+def write_tokens(code):
+    """Every write to a cost member in `code`."""
+    return [(m.start(), "writes", "path cost write") for m in COST_WRITE.finditer(code)]
 
 
 def pricing_tokens(code):
     """Every place `code` prices something: (offset, kind, token)."""
-    tokens = []
-    for pattern, kind in ((COST_PARAMETERS, "names"), (CORE_COSTERS, "calls"),
-                          (PATH_CONSTRUCTOR, "builds")):
-        tokens += [(m.start(), kind, m.group(1)) for m in pattern.finditer(code)]
-    tokens += [(m.start(), "writes", "path cost write") for m in COST_WRITE.finditer(code)]
-    return sorted(tokens)
+    return sorted(named_cost_tokens(code) + constructor_tokens(code) + write_tokens(code))
+
+
+def argument_tokens(code):
+    """Every cost member's name passed as an argument in `code`."""
+    return [(m.start(), "passes", m.group(1)) for m in COST_MEMBER_ARGUMENT.finditer(code)]
+
+
+def check_name_shapes(name, code, problems):
+    """A name is read as written: none is spliced across lines by a
+    backslash-newline, or written with a universal character name."""
+    for found in SPLICED_NAME.finditer(code):
+        problems.append(f"{name}:{line_of(code, found.start())}: a name spliced across "
+                        f"lines; names are read as written")
+    for found in ENCODED_NAME.finditer(code):
+        problems.append(f"{name}:{line_of(code, found.start())}: a name written with a "
+                        f"universal character name; names are read as written")
 
 
 def split_top_level(text, separator):
@@ -341,36 +414,48 @@ def split_top_level(text, separator):
     return parts + [current]
 
 
-def check_macros(name, code, problems):
+def check_macros(name, code, problems, setters=True):
+    """The macro rules, over the whole text of a file. With `setters` (a face
+    or a lakehouse header) a macro that takes parameters may not assign or
+    increment at all; in any other lakehouse source only what a macro names
+    is judged."""
     for macro in MACRO.finditer(code):
         text = macro.group(0)
         line = line_of(code, macro.start())
-        _, parameters, body = re.search(r"\bdefine\s+(\w+)(\([^)]*\))?(.*)", text,
-                                           re.S).groups()
+        macro_name, parameters, body = re.search(r"\bdefine\s+(\w+)(\([^)]*\))?(.*)", text,
+                                                  re.S).groups()
+        body = body.replace("\\\n", "")			# C joins a continued line
         where = f"{name}:{line}"
+        if macro_name in MODEL_NAMES:
+            problems.append(f"{where}: a macro is named like the model's {macro_name}; a call "
+                            f"to that name would not reach the model")
         if COST_WRITE.search(text):
             problems.append(f"{where}: a macro assigns a path cost; read costs come from "
                             f"{MODEL} in read_planning.c")
         elif COST_MEMBER.search(body) and not ALIAS.fullmatch(body):
             problems.append(f"{where}: a macro names a cost member; read costs come from "
                             f"{MODEL} in read_planning.c")
-        constructor = PATH_CONSTRUCTOR.search(body)
+        constructor = PATH_CONSTRUCTOR_NAMES.search(body)
         if constructor:
-            problems.append(f"{where}: a macro builds a path core prices "
+            called = body[constructor.end():].lstrip().startswith("(")
+            problems.append(f"{where}: a macro "
+                            f"{'builds a path core prices' if called else 'names a core path constructor'} "
                             f"({constructor.group(1)})")
-        coster = CORE_COST_NAMES.search(body)
-        if coster:
-            problems.append(f"{where}: a macro names a core coster ({coster.group(1)}); "
-                            f"read costs come from {MODEL} in read_planning.c")
+        for pattern, what in ((CORE_COST_NAMES, "a core coster"),
+                              (COST_PARAMETERS, "a core cost setting")):
+            found = pattern.search(body)
+            if found:
+                problems.append(f"{where}: a macro names {what} ({found.group(1)}); "
+                                f"read costs come from {MODEL} in read_planning.c")
         if "##" in text:
             problems.append(f"{where}: a macro pastes tokens; a cost name cannot be "
                             f"assembled here")
         if ALIAS.fullmatch(body):
             problems.append(f"{where}: a macro aliases a cost name")
-        if parameters and re.search(r"[-+*/%]=|\+\+|--", body):
+        if setters and parameters and re.search(r"[-+*/%]=|\+\+|--", body):
             problems.append(f"{where}: a macro that takes parameters contains a compound "
                             f"assignment or an increment")
-        elif parameters and PLAIN_ASSIGNMENT.search(body) and not COST_WRITE.search(text):
+        elif setters and parameters and PLAIN_ASSIGNMENT.search(body) and not COST_WRITE.search(text):
             problems.append(f"{where}: a macro that takes parameters contains an assignment")
 
 
@@ -423,21 +508,25 @@ def check_model_values(name, code, found, problems):
 
 
 def check_face(name, code, problems):
+    check_name_shapes(name, code, problems)
+    check_macros(name, code, problems)
+    code = without_macros(code)			# statements are judged without the macros
     for offset, kind, token in named_cost_tokens(code):
         problems.append(f"{name}:{line_of(code, offset)}: {kind} {token}; read costs "
                         f"come from {MODEL} in read_planning.c")
-    check_macros(name, code, problems)
-    code = without_macros(code)
 
     found = functions(code)
-    for match in PATH_CONSTRUCTOR.finditer(code):
-        constructor = match.group(1)
-        line = line_of(code, match.start())
-        args = call_arguments(code, match.start())
+    for offset, kind, constructor in constructor_tokens(code):
+        line = line_of(code, offset)
+        if kind == "names":
+            problems.append(f"{name}:{line}: names a core path constructor ({constructor}) "
+                            f"without calling it; a read's cost comes from {MODEL}")
+            continue
+        args = call_arguments(code, offset)
         if constructor == "create_foreignscan_path":
             # create_foreignscan_path(root, rel, target, rows, disabled_nodes,
             #                         startup_cost, total_cost, ...)
-            values = declared_model_values(code, found, match.start())
+            values = declared_model_values(code, found, offset)
             costs = args[5:7]
             sources = [re.fullmatch(r"(\w+)\.(startup_cost|total_cost)", cost) for cost in costs]
             ok = (len(sources) == 2 and all(sources)
@@ -472,6 +561,10 @@ def check_face(name, code, problems):
             problems.append(f"{name}:{line}: sets {field} from '{value}', but "
                             f"{source.group(1)} is no LakehouseReadCost this function "
                             f"takes from the model")
+
+    for offset, kind, member in argument_tokens(code):
+        problems.append(f"{name}:{line_of(code, offset)}: passes the cost member's name "
+                        f"{member} as an argument; a path cost is set from the model's cost")
 
     check_model_values(name, code, found, problems)
 
@@ -527,20 +620,14 @@ def check_face(name, code, problems):
 
 
 def check_other(name, code, problems, registered):
-    for macro in MACRO.finditer(code):
-        if COST_WRITE.search(macro.group(0)):
-            problems.append(f"{name}:{line_of(code, macro.start())}: a macro assigns a "
-                            f"path cost; read costs come from {MODEL} in read_planning.c")
-        coster = CORE_COST_NAMES.search(macro.group(0))
-        if coster:
-            problems.append(f"{name}:{line_of(code, macro.start())}: a macro names a core "
-                            f"coster ({coster.group(1)}); read costs come from {MODEL} in "
-                            f"read_planning.c")
+    """Another lakehouse source: names, macros and the registry."""
+    check_name_shapes(name, code, problems)
+    check_macros(name, code, problems, setters=False)
     found = functions(code)
     check_model_values(name, without_macros(code), functions(without_macros(code)), problems)
     rest = code
     for function, (start, end, _, body_start, body) in found.items():
-        tokens = pricing_tokens(body)
+        tokens = sorted(pricing_tokens(body) + argument_tokens(body))
         rest = blank(rest, start, end)
         if not tokens:
             continue
@@ -565,9 +652,26 @@ def check_other(name, code, problems, registered):
         for token in sorted(allowed - used):
             problems.append(f"{name}: {function} no longer uses {token}; remove it from "
                             f"PRICES_OTHER_WORK")
-    for offset, kind, token in pricing_tokens(rest):
+    rest = without_macros(rest)
+    for offset, kind, token in sorted(pricing_tokens(rest) + argument_tokens(rest)):
         problems.append(f"{name}:{line_of(code, offset)}: {kind} {token} at file scope; "
                         f"a read's cost comes from {MODEL}")
+
+
+def check_header(name, code, problems):
+    """A lakehouse header: names, macros and model values; a cost member is
+    not written and a core path constructor is not named in one."""
+    check_name_shapes(name, code, problems)
+    check_macros(name, code, problems)
+    statements = without_macros(code)		# statements are judged without the macros
+    for offset, kind, token in named_cost_tokens(statements):
+        problems.append(f"{name}:{line_of(code, offset)}: {kind} {token}; a "
+                        f"header must not carry a scan cost (use read_planning.c)")
+    for offset, kind, token in sorted(constructor_tokens(statements) + write_tokens(statements)
+                                      + argument_tokens(statements)):
+        problems.append(f"{name}:{line_of(code, offset)}: {kind} {token}; a "
+                        f"header must not carry a scan cost (use read_planning.c)")
+    check_model_values(name, statements, functions(statements), problems)
 
 
 def check(root):
@@ -591,17 +695,7 @@ def check(root):
                         f"nothing (or is gone); remove the entry")
 
     for header in sorted(lake.glob("*.h")):
-        code = code_only(header.read_text())
-        for offset, kind, token in named_cost_tokens(code):
-            problems.append(f"{header.name}:{line_of(code, offset)}: {kind} {token}; a "
-                            f"header must not carry a scan cost (use read_planning.c)")
-        check_macros(header.name, code, problems)
-        statements = without_macros(code)
-        for offset, kind, token in pricing_tokens(statements):
-            if kind in ("builds", "writes"):
-                problems.append(f"{header.name}:{line_of(code, offset)}: {kind} {token}; a "
-                                f"header must not carry a scan cost (use read_planning.c)")
-        check_model_values(header.name, statements, functions(statements), problems)
+        check_header(header.name, code_only(header.read_text()), problems)
 
     for name in SHARED:
         shared = lake / name
@@ -610,6 +704,11 @@ def check(root):
             continue
         text = shared.read_text()
         code = code_only(text)
+        if name.endswith(".c"):
+            # The model's own file: it names cpu_operator_cost, so only the
+            # macro and name-shape rules reach it. Its header is a header.
+            check_name_shapes(name, code, problems)
+            check_macros(name, code, problems, setters=False)
         for match in INCLUDE.finditer(code):
             line = line_of(code, match.start())
             operand = INCLUDED.match(COMMENT.sub(" ", text[match.end():].split("\n", 1)[0]))

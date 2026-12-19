@@ -134,8 +134,8 @@ class ReadPlanningGuardTest(unittest.TestCase):
     def test_the_costers_come_from_cores_cost_header(self):
         for coster in ("cost_seqscan", "cost_qual_eval", "initial_cost_hashjoin",
                        "final_cost_nestloop"):
-            self.assertRegex(guard.CORE_COSTERS.pattern, coster)
-        self.assertNotIn("cost_label", guard.CORE_COSTERS.pattern)
+            self.assertRegex(guard.CORE_COST_NAMES.pattern, coster)
+        self.assertNotIn("cost_label", guard.CORE_COST_NAMES.pattern)
 
     def test_a_cost_parameter_in_a_face_fails(self):
         self.edit("managed_scan.c", PLAIN_WRITE, "\tpath->total_cost = cost.total_cost * seq_page_cost;\n")
@@ -368,8 +368,8 @@ spool(double rows)
     def test_a_header_may_not_name_a_cost_setting_or_call_a_coster(self):
         self.write("lakehouse.h", "#define OWN_COST(r) ((r)->pages * seq_page_cost)\n")
         self.assertEqual(self.problems(), [
-            "lakehouse.h:1: names seq_page_cost; a header must not carry a scan cost "
-            "(use read_planning.c)"])
+            "lakehouse.h:1: a macro names a core cost setting (seq_page_cost); read costs come "
+            "from lakehouse_read_cost in read_planning.c"])
         self.write("lakehouse.h", "/* a comment may say cost_sort */\n")
         self.assertEqual(self.problems(), [])
         self.write("lakehouse.h", "static Cost sort_it(void);\nstatic Cost sort_it(void) { return cost_sort(NULL, NIL, false, 0, 0, 0, 0, 0.0, 0.0); }\n")
@@ -579,8 +579,8 @@ spool(double rows)
         self.append("managed_scan.c", "\nstatic CustomPath *\ncreate_managed_scan_path(PlannerInfo *root)\n"
                     "{\n\treturn my_create_seqscan_path(root, xcost_sort(my_seq_page_cost));\n}\n")
         self.assertEqual(self.problems(), [])
-        self.assertIn("create_foreignscan_path", guard.PATH_CONSTRUCTOR.pattern)
-        self.assertNotIn("create_managed_scan_path", guard.PATH_CONSTRUCTOR.pattern)
+        self.assertIn("create_foreignscan_path", guard.PATH_CONSTRUCTOR_NAMES.pattern)
+        self.assertNotIn("create_managed_scan_path", guard.PATH_CONSTRUCTOR_NAMES.pattern)
         self.edit("managed_scan.c", PLAIN_WRITE,
                   "\tinitial_cost_hashjoin(root, &w, j, o, i, x, false);\n" + PLAIN_WRITE)
         self.assert_flagged("managed_scan.c:13: calls initial_cost_hashjoin")
@@ -635,12 +635,12 @@ spool(double rows)
         try:
             header.write_text(names)
             with self.assertRaises(SystemExit):		# no create_foreignscan_path
-                guard._core_constructors()
+                guard._core_constructor_names()
             header.write_text("extern ForeignPath *create_foreignscan_path(void);\n")
             with self.assertRaises(SystemExit):		# too few to be core's header
-                guard._core_constructors()
+                guard._core_constructor_names()
             header.write_text(names + "extern ForeignPath *create_foreignscan_path(void);\n")
-            self.assertIn("create_foreignscan_path", guard._core_constructors().pattern)
+            self.assertIn("create_foreignscan_path", guard._core_constructor_names())
         finally:
             guard.REPO = repo
 
@@ -692,6 +692,155 @@ spool(double rows)
         self.write("managed_scan.c", MANAGED + "\n#define C(x) cost_seqscan(x)\n")
         self.assert_flagged("a macro names a core coster (cost_seqscan)")
         self.write("managed_scan.c", MANAGED + "\n#define C my_cost_seqscan\n")
+        self.assertEqual(self.problems(), [])
+
+    def test_a_macro_may_not_name_a_core_path_constructor(self):
+        # A constructor aliased by a macro: the call through the alias would
+        # escape the constructor rules, so the macro's body is refused.
+        line = MANAGED.count("\n") + 2
+        for macro, constructor in (
+                ("#define C create_seqscan_path\n", "create_seqscan_path"),
+                ("#define FS create_foreignscan_path\n", "create_foreignscan_path"),
+                ("#define U create_foreign_upper_path\n", "create_foreign_upper_path"),
+                ("%:define C create_seqscan_path\n", "create_seqscan_path"),
+                ("??=define C create_seqscan_path\n", "create_seqscan_path")):
+            self.write("managed_scan.c", MANAGED + "\n" + macro + "add_path(rel, C(root, rel, NULL, 0));\n")
+            self.assert_flagged(f"managed_scan.c:{line}: a macro names a core path constructor "
+                                f"({constructor})")
+        self.write("managed_scan.c", MANAGED)
+        for name in ("lakehouse.h", "helpers.c"):
+            self.write(name, "#define C create_seqscan_path\n")
+            self.assert_flagged(f"{name}:1: a macro names a core path constructor (create_seqscan_path)")
+        # A macro that calls one is refused as a build, as before.
+        self.write("helpers.c", "#define MAKE(r) create_seqscan_path(r, r, NULL, 0)\n")
+        self.assert_flagged("helpers.c:1: a macro builds a path core prices (create_seqscan_path)")
+
+    def test_a_core_name_is_refused_without_a_call(self):
+        # An address taken is a name without its parenthesis: in a face, ...
+        pointer = "static void shave(void)\n{\n\tvoid\t\t(*coster) (void) = &cost_seqscan;\n\n\t(void) coster;\n}\n"
+        self.append("managed_scan.c", "\n" + pointer)
+        self.assert_flagged("names cost_seqscan; read costs come from")
+        self.write("managed_scan.c", MANAGED + "\nstatic void shave(void)\n{\n\t(&cost_seqscan) ();\n}\n")
+        self.assert_flagged("names cost_seqscan; read costs come from")
+        # ... in a lakehouse header, ...
+        self.write("managed_scan.c", MANAGED)
+        self.write("lakehouse.h", pointer)
+        self.assert_flagged("names cost_seqscan; a header must not carry a scan cost")
+        # ... and in another lakehouse source, outside the registry.
+        self.write("lakehouse.h", "/* cpu_tuple_cost is core's */\n")
+        self.write("helpers.c", pointer)
+        self.assert_flagged("shave prices work outside the read model (names cost_seqscan)")
+        self.write("helpers.c", "static inline Path *make(void);\nstatic inline Path *make(void)\n{\n"
+                  "\tPath *(*build) (void) = &create_seqscan_path;\n\n\treturn build();\n}\n")
+        self.assert_flagged("make prices work outside the read model (names create_seqscan_path)")
+
+    def test_a_face_does_not_name_a_constructor_without_calling_it(self):
+        line = MANAGED.count("\n") + 4
+        self.append("managed_scan.c", "\nstatic void shave(void)\n{\n\tPath\t\t*(*make) (void) = &create_seqscan_path;\n\n"
+                                      "\t(void) make;\n}\n")
+        self.assertEqual(self.problems(), [
+            f"managed_scan.c:{line}: names a core path constructor (create_seqscan_path) without "
+            f"calling it; a read's cost comes from lakehouse_read_cost"])
+        # A face's own helper whose name merely holds a core one is not one.
+        self.write("managed_scan.c", MANAGED + "\nstatic Path *my_create_seqscan_path(void);\n"
+                  "static Path *my_create_seqscan_path(void)\n{\n\treturn NULL;\n}\n")
+        self.assertEqual(self.problems(), [])
+
+    def test_macros_in_another_source_are_judged_by_what_they_name(self):
+        # Wherever in the file the macro is defined.
+        self.write("helpers.c", "static double\ndiscount(double rows)\n{\n#define P cpu_tuple_cost\n\n"
+                  "\treturn rows * P;\n}\n")
+        self.assertEqual(self.problems(), [
+            "helpers.c:4: a macro names a core cost setting (cpu_tuple_cost); read costs come "
+            "from lakehouse_read_cost in read_planning.c"])
+        self.write("helpers.c", "#define GLUE(a, b) a##b\n\nstatic void\ndiscount(void)\n{\n"
+                  "\tGLUE(cost_, seqscan) (NULL, NULL, NULL, NULL);\n}\n")
+        self.assertEqual(self.problems(), [
+            "helpers.c:1: a macro pastes tokens; a cost name cannot be assembled here"])
+        # A parameterized macro that assigns through its parameter is for a
+        # face and a header to refuse: elsewhere it is ordinary code, as long
+        # as it names no cost.
+        self.write("helpers.c", "#define ADD(field) total.field += other.field - flushed.field;\n\n"
+                  "static void note(void)\n{\n\tADD(x);\n}\n")
+        self.assertEqual(self.problems(), [])
+
+    def test_names_are_read_as_written(self):
+        spliced = "static void shave(void)\n{\n\tcost_\\\nseqscan(NULL, NULL, NULL, NULL);\n}\n"
+        self.append("managed_scan.c", "\n" + spliced)
+        self.assert_flagged("managed_scan.c:38: a name spliced across lines")
+        self.write("managed_scan.c", MANAGED + "\nstatic void shave(void)\n{\n"
+                  "\tcost_seqsc\\u0061n(NULL, NULL, NULL, NULL);\n}\n")
+        self.assert_flagged("a name written with a universal character name")
+        self.write("managed_scan.c", MANAGED)
+        for name in ("lakehouse.h", "helpers.c"):
+            self.write(name, spliced)
+            self.assert_flagged(f"{name}:3: a name spliced across lines")
+        # A continued macro line is not a splice: whitespace follows the newline.
+        (self.lake / "helpers.c").unlink()
+        self.write("lakehouse.h", "#define TWICE(x) \\\n\t((x) * 2)\n")
+        self.assertEqual(self.problems(), [])
+
+    def test_a_cost_member_s_name_is_not_passed_as_an_argument(self):
+        # In a face, a cost carried by hand under a member's name.
+        self.append("managed_scan.c", "\nstatic void set_costs(Path *p, Cost startup_cost, Cost total_cost);\n\n"
+                                      "static void shave(Path *p, Cost startup_cost, Cost total_cost)\n{\n"
+                                      "\tset_costs(p, startup_cost, total_cost);\n}\n")
+        self.assert_flagged("passes the cost member's name startup_cost as an argument",
+                            "passes the cost member's name total_cost as an argument")
+        # In another source, a setter macro that assigns through a parameter.
+        self.write("managed_scan.c", MANAGED)
+        self.write("helpers.c", "#define SETF(p, f, v) ((p)->f = (v))\n\nstatic void\ndiscount(Path *path)\n"
+                  "{\n\tSETF(path, total_cost, 1.0);\n}\n")
+        self.assert_flagged("discount prices work outside the read model (passes total_cost)")
+
+    def test_a_macro_in_a_file_the_guard_does_not_read_passes_and_pins_the_declared_limit(self):
+        # The guard reads the lakehouse directory's top-level .c and .h files.
+        # A macro defined anywhere else is out of its reach: the docstring
+        # says so, and this pins it so that a change is a choice.
+        (self.lake / "sub").mkdir()
+        (self.lake / "sub" / "aliases.h").write_text("#define C cost_seqscan\n")
+        self.append("managed_scan.c", "\n#include \"sub/aliases.h\"\nstatic void shave(void)\n{\n"
+                                      "\tC(NULL, NULL, NULL, NULL);\n}\n")
+        self.assertEqual(self.problems(), [])
+
+    def test_the_models_own_file_is_held_to_the_macro_and_name_shape_rules(self):
+        # read_planning.c names cpu_operator_cost by design, so the name rules
+        # do not reach it; what a macro names, and how a name is written,
+        # still do. Its header is a header.
+        spliced = "static void shave(void)\n{\n\tcost_\\\nseqscan();\n}\n"
+        for name, base in ((guard.SHARED[0], SHARED_C), (guard.SHARED[1], SHARED_H)):
+            line = base.count("\n") + 1
+            self.write(name, base + "#define C cost_seqscan\n")
+            self.assert_flagged(f"{name}:{line}: a macro names a core coster (cost_seqscan)")
+            self.write(name, base + spliced)
+            self.assert_flagged(f"{name}:{line + 2}: a name spliced across lines")
+        # In read_planning.c alone, that splice is the one finding.
+        self.write(guard.SHARED[0], SHARED_C + spliced)
+        self.write(guard.SHARED[1], SHARED_H)
+        self.assertEqual(self.problems(), [
+            f"{guard.SHARED[0]}:{SHARED_C.count(chr(10)) + 3}: a name spliced across lines; names are "
+            f"read as written"])
+
+    def test_a_macro_may_not_be_named_like_the_model(self):
+        # The text would still name the model while the call went elsewhere.
+        line = MANAGED.count("\n") + 2
+        for macro_name in ("lakehouse_read_cost", "lakehouse_read_size", "LakehouseReadCost"):
+            self.write("managed_scan.c", MANAGED + f"\n#define {macro_name} my_cost\n")
+            self.assert_flagged(f"managed_scan.c:{line}: a macro is named like the model's {macro_name}")
+        # A name that merely holds one of the model's is not the model's.
+        self.write("managed_scan.c", MANAGED + "\n#define lakehouse_read_costs my_cost\n")
+        self.assertEqual(self.problems(), [])
+
+    def test_a_cost_of_another_relation_passes_and_pins_the_declared_limit(self):
+        # The guard follows a cost by its name and its members, not by the
+        # relation it was computed for. The docstring says so.
+        other = MANAGED.replace(
+            "lakehouse_managed_set_rel_pathlist(PlannerInfo *root, RelOptInfo *rel)",
+            "lakehouse_managed_set_rel_pathlist(PlannerInfo *root, RelOptInfo *rel, RelOptInfo *other)"
+            ).replace("\tcost = lakehouse_read_cost(rel->rows, rel->pages);\n",
+                      "\tcost = lakehouse_read_cost(other->rows, other->pages);\n")
+        self.assertNotEqual(other, MANAGED)
+        self.write("managed_scan.c", other)
         self.assertEqual(self.problems(), [])
 
     def test_main_exits_nonzero_exactly_when_there_are_problems(self):
