@@ -814,13 +814,13 @@ def check_model_values(name, code, found, problems, *, header=False):
     aggregates = [(body.end(), matching(initializers, body.end() - 1, "{", "}"))
                   for body in AGGREGATE_BODY.finditer(initializers)]
     # A pointer first in a declaration does not make later declarators pointers.
-    for pointer in re.finditer(rf"{READ_COST_TYPE}\s*{TYPE_QUALIFIER}\*", initializers):
+    for pointer in re.finditer(rf"{READ_COST_TYPE}\s*{TYPE_QUALIFIER}(?:\(\s*)*\*", initializers):
         boundary = max(initializers.rfind(char, 0, pointer.start()) for char in ';{}')
         prefix = initializers[boundary + 1:pointer.start()]
         if prefix.count('(') > prefix.count(')'):
             continue  # Commas here separate parameters, not object declarators.
         end = initializers.find(';', pointer.end())
-        parts = split_top_level(initializers[pointer.end():end], ',')
+        parts = split_top_level(initializers[pointer.start():end], ',')
         if any(re.match(rf"\s*{TYPE_QUALIFIER}(?:\(\s*)*(?!{QUALIFIER_WORD})\w+(?:\s*\))*\s*(?:=|\[|$)", part)
                for part in parts[1:]):
             problems.append(f"{name}:{line_of(code, pointer.start())}: declares more than one "
@@ -883,6 +883,10 @@ def check_face(name, code, problems, model_names):
         problems.append(f"{name}:{line_of(code, offset)}: {kind} {token}; read costs "
                         f"come from {MODEL} in read_planning.c")
 
+    # Use one statement projection for grouped callees, constructors and
+    # pricing arguments. Keep token checks above on the original spelling.
+    statements = CONDITIONAL_LINE.sub(lambda m: ' ' * len(m.group()), code)
+    code = keep_cuts(ungroup_model_calls(statements), code)
     found = functions(code)
     for offset, kind, constructor in constructor_tokens(code):
         line = line_of(code, offset)
@@ -934,9 +938,6 @@ def check_face(name, code, problems, model_names):
 
     check_model_values(name, code, found, problems)
 
-    # Check live branch text without treating conditional lines as arguments.
-    # Keep source offsets for the enclosing-function and line-number lookups.
-    code = keep_cuts(CONDITIONAL_LINE.sub(lambda m: ' ' * len(m.group()), code), code)
     for match in re.finditer(rf"\b{MODEL}\s*\(", code):
         if match.start() and ('A' + code[match.start() - 1]).isidentifier():
             continue
@@ -983,24 +984,9 @@ def check_face(name, code, problems, model_names):
                             f"takes from the model")
     for function, (_, _, params, _, body) in found.items():
         for pointer, shape in local_declarators(SHAPE_DECL, params, body):
-            written = re.compile(rf"(?=(?P<write>(?<![\w.>]){shape}\b(?:\s*\))*\s*"
-                                 rf"(?:\[[^\[\];]*\]\s*)*(?:(?:\.|->)\s*\w+\s*)?"
-                                 rf"(?:\s*\))*\s*(?P<op>{ASSIGNMENT}|\+\+|--)"
-                                 rf"|(?:\+\+|--)[\s(]*{shape}\b))")
-            for write in written.finditer(params + body):
-                op = write.group("op")
-                if pointer and op in ('++', '--') and not re.search(r'->|\[', write.group('write')):
-                    continue  # Postfix pointer movement does not write the pointee.
-                if pointer and not op:
-                    # (++(ptr))->field increments the pointer; ++(ptr)->field writes the field.
-                    suffix = (params + body)[write.end('write'):]
-                    closes = write.group('write').count('(')
-                    if not re.match(rf"(?:\s*\)){{0,{closes}}}\s*(?:->|\[)", suffix):
-                        continue
-                if op and follows_call_or_control(params + body, write.start("op")):
-                    continue
+            for write in shape_writes(params + body, shape, pointer):
                 problems.append(f"{function}: writes the partial shape {shape} "
-                                f"('{' '.join(write.group('write').split())}'); only "
+                                f"('{' '.join(write.split())}'); only "
                                 f"{PARTIAL_SHAPE} fills it")
 
     for function, calls in ENTRY_POINTS[name].items():
@@ -1010,6 +996,32 @@ def check_face(name, code, problems, model_names):
         for call in calls:
             if not has_call(found[function][4], call):
                 problems.append(f"{name}: {function} does not call {call} (read_planning.c)")
+
+
+def shape_writes(code, shape, pointer):
+    """Scan each reference, including references inside balanced subscripts."""
+    receiver = re.compile(rf'(?=(?P<prefix>(?:\+\+|--)[\s(]*{shape}\b)|(?<![\w.>]){shape}\b(?P<tail>(?:\s*\))*\s*))')
+    suffix = re.compile(rf'\s*(?:(?:\.|->)\s*\w+)?(?:\s*\))*\s*(?P<op>{ASSIGNMENT}|\+\+|--)')
+    for match in receiver.finditer(code):
+        prefix = match.group('prefix')
+        if prefix:
+            # (++(ptr))->field moves the pointer; ++(ptr)->field writes a member.
+            closes = prefix.count('(')
+            if not pointer or re.match(rf'(?:\s*\)){{0,{closes}}}\s*(?:->|\[)', code[match.end('prefix'):]):
+                yield prefix
+            continue
+        at = match.end('tail')
+        while code.startswith('[', at):
+            at = matching(code, at, '[', ']')
+            while at < len(code) and code[at].isspace():
+                at += 1
+        operation = suffix.match(code, at)
+        if not operation or follows_call_or_control(code, operation.start('op')):
+            continue
+        write = code[match.start():operation.end()]
+        if pointer and operation.group('op') in ('++', '--') and not re.search(r'->|\[', write):
+            continue
+        yield write
 
 
 def statement_start(body, offset):
@@ -1074,6 +1086,10 @@ def has_call(body, name):
         if len(parts) > 1 and re.fullmatch(r"[\s*(]*", parts[-1]):
             # A later declarator shares the first one's type specifiers.
             declared = re.match(r"\s*(?:[^\W\d]\w*\s+)+[*(\s]*[^\W\d]\w*", parts[0])
+        # A lone identifier before '(' may be a wrapper call with whitespace,
+        # not a type. Grouped declarators of a prototype require a type context.
+        if re.fullmatch(r'\s*[^\W\d]\w*\s+\(\s*', prefix) and prefix.split('(')[0].strip() not in DECL_KEYWORDS:
+            declared = False
         if not declared or re.match(r"\s*(?:if|while|for|switch|return|case|else|do|sizeof|_Alignof)\b", prefix):
             return True
     return False
@@ -1149,11 +1165,11 @@ DECL_WORD = re.compile(r"[^\W\d]\w*")
 
 def identifier_pattern(text):
     """Extend regex word continuations to identifier marks present in the text."""
-    if text.isascii():
+    if text.isascii() and '$' not in text:
         return DECL_WORD.pattern
     marks = "".join(sorted({char for char in text if not char.isalnum() and char != "_"
                             and ("A" + char).isidentifier()}))
-    return rf"[^\W\d][\w{re.escape(marks)}]*"
+    return rf"(?:[^\W\d]|\$)[\w${re.escape(marks)}]*"
 
 
 DECL_BUILTINS = {"struct", "union", "enum", "void", "char", "int", "float", "double",
@@ -1331,7 +1347,7 @@ def declarator_tags(declarator, names):
         if char == "[" or re.search(r"\b(?:_Alignas|alignas|_Atomic|(?:__)?typeof(?:__|_unqual)?)\s*$", declarator[:at]):
             tags.update(expression_tags(content, names))
         elif (content.lstrip().startswith(("*", "("))
-              or (re.match(r"\s*\w+\s*\[", content)
+              or (re.match(rf"\s*{identifier_pattern(content)}\s*\[", content)
                   and _declarator_name(declarator) == _declarator_name(content, typed=False))):
             tags.update(declarator_tags(content, names))
     return tags
@@ -1456,13 +1472,16 @@ def file_scope_includes(text, code):
     # Record definitions do not introduce block scope for member tags.
     statements = without_decl_attributes(statements, preserve_offsets=True)
     braces = re.finditer(rf'(?P<record>\b(?:struct|union|enum)(?:\s+{identifier_pattern(statements)})?\s*\{{)'
-                         r'|(?P<operand>\bsizeof\s*\()|[(){}]', statements)
+                         r'|(?P<operand>\bsizeof\s*\((?:\s*\()*)|[(){}]', statements)
     brace = next(braces, None)
     scopes = [True]
     for spec in includes_of(text, code):
         while brace and brace.start() < spec[0]:
             if brace.group().endswith(('{', '(')):
-                scopes.append(scopes[-1] and brace.lastgroup in ('record', 'operand'))
+                if brace.lastgroup == 'operand':
+                    scopes.extend([scopes[-1]] * brace.group().count('('))
+                else:
+                    scopes.append(scopes[-1] and brace.lastgroup == 'record')
             elif len(scopes) > 1:
                 scopes.pop()
             brace = next(braces, None)

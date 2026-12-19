@@ -1,0 +1,54 @@
+{
+  "title": "Nested and conditional calls",
+  "severity": "Medium",
+  "issue": 443,
+  "cases": {
+    "argument": {
+      "reason": "Whitespace at an outer call cannot turn its argument into a prototype.",
+      "status": "promoted",
+      "edits": [
+        {
+          "file": "managed_scan.c",
+          "probe": "consume (lakehouse_read_size(root, rel, &managed_sizer, rte));",
+          "control": "consume(lakehouse_read_size(root, rel, &managed_sizer, rte));",
+          "replace": "(void) lakehouse_read_size(root, rel, &managed_sizer, rte);"
+        }
+      ],
+      "known": [
+        "managed_scan.c: lakehouse_managed_rel_size does not call lakehouse_read_size (read_planning.c)"
+      ],
+      "desired": []
+    },
+    "price": {
+      "reason": "A synthetic grouped callee spans a directive boundary.",
+      "status": "promoted",
+      "edits": [
+        {
+          "file": "managed_scan.c",
+          "probe": "\nLakehouseReadCost\nprobe(void)\n{\n\treturn (lakehouse_read_cost\n#if 1\n)(0, 0)\n#endif\n;\n}\n",
+          "control": "\nLakehouseReadCost\nprobe(void)\n{\n\treturn (lakehouse_read_cost)(0, 0);\n}\n"
+        }
+      ],
+      "known": [],
+      "desired": [
+        "managed_scan.c:39: calls lakehouse_read_cost with ['0', '0'], not a relation's own x->rows and x->pages"
+      ]
+    },
+    "constructor": {
+      "reason": "A conditional argument is still a model price.",
+      "status": "promoted",
+      "edits": [
+        {
+          "file": "fdw_plan.c",
+          "probe": "\n#if 1\ncost.total_cost,\n#endif\n",
+          "control": "cost.total_cost,",
+          "replace": "cost.total_cost,"
+        }
+      ],
+      "known": [
+        "fdw_plan.c:17: passes create_foreignscan_path costs ['cost.startup_cost', '#if 1 cost.total_cost'], not the model's cost"
+      ],
+      "desired": []
+    }
+  }
+}

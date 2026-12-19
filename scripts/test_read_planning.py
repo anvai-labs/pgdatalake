@@ -1387,6 +1387,17 @@ spool(double rows)
             self.assertEqual(guard.ungroup_model_calls(source), source)
         self.assertEqual(guard.ungroup_model_calls(f'({name} ) (0, 0)'), f' {name}   (0, 0)')
 
+    def test_gnu_dollar_identifier_is_one_model_name(self):
+        self.append(guard.SHARED[1], 'extern int Model$State;\n')
+        self.write('other.h', '#define Model$State replacement\n')
+        self.assert_flagged("a macro is named like the model's Model$State")
+
+    def test_nested_index_does_not_hide_shape_assignment(self):
+        for index in ('i[0]', 'i[i[i[0]]]'):
+            self.write('managed_scan.c', MANAGED + '\nvoid\nprobe(LakehousePartialShape *s, int *i)\n{\n'
+                       f'\ts[{index}].workers = 3;\n}}\n')
+            self.assert_flagged(f"writes the partial shape s ('s[{index}].workers =')")
+
     def test_indexed_shape_is_a_pointee_for_postfix_and_assignment(self):
         for statement in ('p[0].workers++;', 'p[0].workers = 3;', 'p[0] = *other;'):
             self.write('managed_scan.c', MANAGED + '\nstatic void\nprobe(LakehousePartialShape *p, '
