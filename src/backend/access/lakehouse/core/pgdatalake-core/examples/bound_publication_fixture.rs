@@ -902,8 +902,10 @@ fn main() -> FixtureResult<()> {
                         // library reports the members a carrier of this
                         // ledger already holds and sends nothing. The ledger
                         // adopts them there and releases the claim, so the
-                        // remainder is claimed again. The generation is the
-                        // one the dispatch acquired.
+                        // remainder is claimed again. The failure carries
+                        // the generation the dispatch acquired the claim at,
+                        // the one the native dispatcher passes: the ledger
+                        // declines a claim another owner advanced meanwhile.
                         let Some(adopted) = failure.source.downcast_ref::<CarrierAdopted>() else {
                             return Err(failure.into());
                         };
@@ -920,11 +922,10 @@ fn main() -> FixtureResult<()> {
                                 "managed publication adoption requires extension 0.4".into(),
                             );
                         }
-                        let claim = fixture.load(hint.operation_id)?;
                         let adopted_here = fixture.sql(&format!(
                             "SELECT lakehouse.adopt_carried_members('{}', {}, {}, ARRAY[{}]::bigint[])",
                             hint.operation_id,
-                            claim.generation,
+                            adopted.generation,
                             adopted.snapshot,
                             adopted
                                 .carried

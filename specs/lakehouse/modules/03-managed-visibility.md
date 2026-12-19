@@ -804,6 +804,10 @@ durable membership checkpoint. Before enabling expiry, serialize every
 binding and anchor mutation including initial enrollment under the UUID
 publication key and revalidate after acquisition. Online re-anchoring
 remains a separate prerequisite for retiring an anchor during a cut.
+*(Superseded 2026-12-19 in part: a bound table whose reads stopped below a
+carrier a lost tail left is enrolled again, under an exclusive lock, at the
+lake head the operator attests, by [04b, "A lost tail on a bound table"](04b-scoped-send-admission.md#a-lost-tail-on-a-bound-table)
+stage 4. Re-anchoring while a cut runs is still not offered.)*
 
 TableAM must additionally integrate own-command visibility and prove the whole
 statement pin vector before first output. The baseline `0A000` from the bound

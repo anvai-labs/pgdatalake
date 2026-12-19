@@ -72,6 +72,26 @@ still lose such a commit. Scenario M of the
 [marker fixture](../../src/test/lakehouse/fixtures/legacy-publish-marker-check.py)
 pins it; without the flush the scenario fails.
 
+2026-12-19 · A table whose reads stopped below a carrier a lost tail left is
+enrolled again, so its reads start from the lake's head
+(#442; [04b, "A lost tail on a bound table"](modules/04b-scoped-send-admission.md#a-lost-tail-on-a-bound-table), stage 4;
+the [re-enrolment fixture](../../src/test/lakehouse/fixtures/publication-reenrol-check.py)).
+`lakehouse.reenrol_managed_capture` enrols a drained table as a new lineage
+at its first generation, anchored at `main`'s head read after the drain, in
+one transaction with the table locked. It refuses while a bound row is
+unpublished or a publication of the table is open, and a head this ledger
+published above. The old lineage is retired
+with its send grant and is never enrolled again; its rows, anchor and claim
+history stay, and nothing is copied, rebound or deleted. Read grants, lookup
+approvals and the send grant follow the table; a read grant that can no
+longer be given is named in the receipt. The procedure is revoked from
+PUBLIC and runs under a fixed `search_path`, as enrolment does, and unlike
+enrolment as its owner, so an operator's role needs USAGE on the schema and
+EXECUTE, and nothing else. Reads at
+snapshots older than the head are no
+longer served with an overlay. The extension moves to 0.5. This closes the
+four stages: sends are safe from stage 3 and reads recover from stage 4.
+
 2026-12-18 · A cut a lost tail left no longer stops a bound table: the
 members a carrier of this ledger already holds are adopted there and the
 claim is released for the remainder
@@ -86,8 +106,8 @@ carrier holding none of the claim's members is passed over, whichever
 lineage of this database left it, so two lineages of one database on one
 remote table are no longer parted by a refusal; one without this ledger's
 well-formed stamps is still refused. A dispatch reports an adoption only
-once the ledger made it: below 0.4 it adopts nothing and holds the
-operation, as a refusal at 0.3 does, until the extension is updated and
+once the ledger made it: at 0.3 it adopts nothing and holds the
+operation, as a refusal does, until the extension is updated and
 the operator releases it. The carrier gets no attempt
 and is never certified, because it also holds rows the restore undid: reads
 stay below it until the table is re-enrolled. The extension moves to 0.4.

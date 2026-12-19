@@ -602,17 +602,68 @@ def run(db, namespace, data, worker, reply_loss, capture_adapter, admitted_trans
                 """)
                 cut_operation = str(uuid.uuid4())
                 sql(db, managed_claim(cut_operation, f"{first},{late}"))
-                cut_hint = json.loads(sql(db, "SELECT row_to_json(c) FROM "
-                                          "lakehouse.discover_managed_publication_claims(NULL, 16) c "
-                                          f"WHERE c.operation_id = '{cut_operation}'"))
+
+                def hint_of(operation):
+                    return json.loads(sql(db, "SELECT row_to_json(c) FROM "
+                                              "lakehouse.discover_managed_publication_claims(NULL, 16) c "
+                                              f"WHERE c.operation_id = '{operation}'"))
+
+                cut_hint = hint_of(cut_operation)
                 assert cut_hint["mode"] == "send", cut_hint
+
+                def cut_dispatch():
+                    return subprocess.run([worker], text=True, capture_output=True, timeout=30,
+                                          input=json.dumps(worker_input | {
+                                            "operation_id": cut_operation, "dispatch_hint": cut_hint}))
+
+                cut_state = (f"SELECT (SELECT count(*) FROM {HDR} WHERE operation_id = '{cut_operation}') || '|' || "
+                             f"(SELECT count(*) FROM {MEM} WHERE operation_id = '{cut_operation}') || '|' || "
+                             f"(SELECT owner_generation FROM {HDR} WHERE operation_id = '{cut_operation}') || '|' || "
+                             f"(SELECT count(*) FROM lakehouse.publication_attempts "
+                             f"WHERE operation_id = '{cut_operation}')")
+
+                # The ledger takes the generation the dispatch acquired the
+                # claim at, as the native dispatcher passes its own. Another
+                # owner advances the claim while the judge's catalog read is
+                # paused: the ledger declines the adoption, the worker fails
+                # the dispatch, and nothing is adopted or sent.
+                adopt_gate, adopt_release = threading.Event(), threading.Event()
+                forward = catalog_request
+
+                def paused(method, path, body=b"", headers=None):
+                    if method == "GET" and not adopt_gate.is_set():
+                        adopt_gate.set()
+                        assert adopt_release.wait(15)
+                    return forward(method, path, body, headers)
+
                 before = (len(posts), len(requests))
-                adopted = subprocess.run([worker], text=True, capture_output=True, timeout=30,
-                                         input=json.dumps(worker_input | {
-                                           "operation_id": cut_operation, "dispatch_hint": cut_hint}))
+                globals()["catalog_request"] = paused
+                try:
+                    with ThreadPoolExecutor(max_workers=1) as pool:
+                        launch = pool.submit(cut_dispatch)
+                        assert adopt_gate.wait(10), "the adoption dispatch did not reach the catalog"
+                        assert sql(db, f"SELECT lakehouse.advance_publication_generation("
+                                       f"'{cut_operation}', 1)") == "2"
+                        adopt_release.set()
+                        raced_adoption = launch.result(timeout=20)
+                finally:
+                    globals()["catalog_request"] = forward
+                assert raced_adoption.returncode, raced_adoption.stdout
+                assert ("managed publication adoption was declined: nothing was adopted"
+                        in raced_adoption.stderr), raced_adoption.stderr
+                assert sql(db, cut_state) == "1|2|2|0", sql(db, cut_state)
+                assert (len(posts), len(requests)) == (before[0], before[1] + 1), (before, posts, requests)
+
+                # The claim is at its second generation. A dispatch that
+                # acquires it there adopts with one metadata read: the worker
+                # sends nothing, and the reference ledger adopts that member
+                # at the carrier, releases the claim and writes no attempt.
+                cut_hint = hint_of(cut_operation)
+                before = (len(posts), len(requests))
+                adopted = cut_dispatch()
                 assert (adopted.returncode, adopted.stdout.strip()) == (
                     0, f"adopted {proposed_snapshot} 1"), (adopted.stdout, adopted.stderr)
-                assert len(posts) == before[0] == 1 and len(requests) > before[1], (before, posts, requests)
+                assert (len(posts), len(requests)) == (before[0], before[1] + 1), (before, posts, requests)
                 assert sql(db, f"SELECT published::text || ':' || published_snapshot_id FROM {SEG} "
                                f"WHERE seg_id = {first}") == f"true:{proposed_snapshot}"
                 assert sql(db, f"SELECT published::text || ':' || coalesce(published_snapshot_id::text, '-') "
@@ -634,6 +685,7 @@ def run(db, namespace, data, worker, reply_loss, capture_adapter, admitted_trans
                   f"lost_tail_carried_by_rust_worker={str(carried).lower()} "
                   f"held_claim_not_driven={str(carried).lower()} "
                   f"cut_adopted_by_rust_worker={str(carried).lower()} "
+                  f"stale_adoption_declined={str(carried).lower()} "
                   f"restart_ms={restart_ms:.1f} verify_and_finalize_ms={recovery_ms:.1f} samples=1")
         finally:
             release.set()

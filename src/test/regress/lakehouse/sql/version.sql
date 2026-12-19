@@ -19,7 +19,8 @@ SELECT lakehouse.version() = lakehouse.version() AS stable;
 -- version a script reaches (0.1 when the pre-release versions 1.0-1.48 were
 -- collapsed into lakehouse--0.1.sql, 2026-12-17; 0.2 with
 -- lakehouse--0.1--0.2.sql, 2026-12-18; 0.3 with lakehouse--0.2--0.3.sql,
--- 2026-12-18; 0.4 with lakehouse--0.3--0.4.sql, 2026-12-18); bump it in the same commit that adds
+-- 2026-12-18; 0.4 with lakehouse--0.3--0.4.sql, 2026-12-18; 0.5 with
+-- lakehouse--0.4--0.5.sql, 2026-12-19); bump it in the same commit that adds
 -- lakehouse--<v>--<v+1>.sql. The "1.3x's newest objects" comments below name
 -- the experimental version that first carried them.
 SELECT extversion FROM pg_extension WHERE extname = 'lakehouse';
@@ -92,6 +93,51 @@ SELECT pg_get_functiondef('lakehouse.adopt_carried_members(uuid, bigint, bigint,
 -- The adoption verifies nothing, so an unexpired send grant is its only fence.
 SELECT pg_get_functiondef('lakehouse.adopt_carried_members(uuid, bigint, bigint, bigint[])'::regprocedure)
          LIKE '%g.expires_at > clock_timestamp()%' AS adoption_requires_unexpired_grant;
+
+-- 0.5's newest object (04b, "A lost tail on a bound table", stage 4): a
+-- drained table is enrolled again as a new lineage anchored at the lake head
+-- the operator attests. Operator-only: it reads the staged rows to check the
+-- drain and writes none, and the old lineage keeps its rows, anchor and history.
+SELECT proname, has_function_privilege('public', oid, 'EXECUTE') AS public_exec
+  FROM pg_proc
+ WHERE oid = 'lakehouse.reenrol_managed_capture(regclass, uuid, uuid, bigint)'::regprocedure;
+SELECT pg_get_functiondef('lakehouse.reenrol_managed_capture(regclass, uuid, uuid, bigint)'::regprocedure)
+         LIKE '%re-enrollment requires every bound row of the table to be published%'
+             AS reenrol_requires_drain,
+       pg_get_functiondef('lakehouse.reenrol_managed_capture(regclass, uuid, uuid, bigint)'::regprocedure)
+         LIKE '%re-enrollment requires no open publication for the table%'
+             AS reenrol_requires_no_open_claim,
+       pg_get_functiondef('lakehouse.reenrol_managed_capture(regclass, uuid, uuid, bigint)'::regprocedure)
+         NOT LIKE '%UPDATE lakehouse.lakehouse_delta_segments%'
+         AND pg_get_functiondef('lakehouse.reenrol_managed_capture(regclass, uuid, uuid, bigint)'::regprocedure)
+         NOT LIKE '%DELETE FROM lakehouse.lakehouse_delta_segments%'
+         AND pg_get_functiondef('lakehouse.reenrol_managed_capture(regclass, uuid, uuid, bigint)'::regprocedure)
+         NOT LIKE '%INSERT INTO lakehouse.lakehouse_delta_segments%' AS reenrol_writes_no_row,
+       pg_get_functiondef('lakehouse.reenrol_managed_capture(regclass, uuid, uuid, bigint)'::regprocedure)
+         LIKE '%INSERT INTO lakehouse.managed_read_anchors%' AS reenrol_anchors_the_head;
+-- The procedure runs under a fixed search_path, as enrolment does, and,
+-- unlike enrolment, as its owner: an operator who is neither a superuser nor
+-- the extension's owner needs USAGE on the schema and EXECUTE, and nothing
+-- else (the re-enrolment fixture pins the calls).
+SELECT proname, prosecdef, coalesce(proconfig, '{}') AS config
+  FROM pg_proc
+ WHERE oid = 'lakehouse.reenrol_managed_capture(regclass, uuid, uuid, bigint)'::regprocedure;
+-- A head this ledger published above is refused, by its attempts and by its
+-- record of what it verified; a lookup approval follows the table, a read
+-- grant that can no longer be given is reported, and the record is flushed
+-- locally like every ledger record.
+SELECT pg_get_functiondef('lakehouse.reenrol_managed_capture(regclass, uuid, uuid, bigint)'::regprocedure)
+         LIKE '%this ledger published snapshot % above the attested snapshot%'
+             AS reenrol_requires_current_head,
+       pg_get_functiondef('lakehouse.reenrol_managed_capture(regclass, uuid, uuid, bigint)'::regprocedure)
+         LIKE '%verified a publication of the table after the attested snapshot%'
+             AS reenrol_requires_newest_verified,
+       pg_get_functiondef('lakehouse.reenrol_managed_capture(regclass, uuid, uuid, bigint)'::regprocedure)
+         LIKE '%INSERT INTO lakehouse.publication_lookup_grants%' AS reenrol_carries_lookup_grants,
+       pg_get_functiondef('lakehouse.reenrol_managed_capture(regclass, uuid, uuid, bigint)'::regprocedure)
+         LIKE '%read_grants_not_carried%' AS reenrol_reports_uncarried_grants,
+       pg_get_functiondef('lakehouse.reenrol_managed_capture(regclass, uuid, uuid, bigint)'::regprocedure)
+         LIKE '%SET LOCAL synchronous_commit TO local%' AS reenrol_flushes_locally;
 
 -- 1.32's newest objects: the ledger identity (spec 15 §4.3.1) and its
 -- accessor. A configuration SEQUENCE the script mints: the identity must

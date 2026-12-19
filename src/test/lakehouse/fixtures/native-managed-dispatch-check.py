@@ -473,6 +473,14 @@ def lost_tail(db, role, lookup, op, first, late, binding, generation, snapshot, 
     assert held() == "-"
     assert sql(db, f"SELECT count(*) FROM {ATTEMPTS} WHERE operation_id = '{third}'") == "0"
     assert len(reads) - before_decline == 1, reads[before_decline:]
+    # Where the refusal block ends, so that the stage-3 steps below can
+    # neither borrow a read from it nor lend it one: per carried claim one
+    # load to prepare only, one to dispatch and one lookup; one load for each
+    # refused send, for the prepare-only diagnostic and for the decline.
+    block = reads[loaded:]
+    assert ([bearer for _, bearer in block].count("Bearer fixture-send"),
+            [bearer for _, bearer in block].count("Bearer fixture-lookup"),
+            len(block)) == (8, 2, 10), block
 
     # 04b stage 3: the same carrier, now this ledger's own, is judged member
     # by member. It holds `first` and not `late`, so `first` is adopted there
