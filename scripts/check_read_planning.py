@@ -32,7 +32,9 @@ or an operator is whole wherever its line was broken. It fails when:
     `lakehouse_plan_rows_max`, `LakehouseReadCost`, ...), since a use of that
     name would then not reach the model, and no lakehouse file renames a
     symbol at link time (an asm label on a declarator, a redefine_extname
-    pragma) for the same reason; and, in a face or a lakehouse header,
+    pragma) for the same reason. A _Pragma operator, a macro naming asm and
+    an #embed directive are refused outright: each could rename a symbol or
+    put tokens the guard does not read inside a statement; and, in a face or a lakehouse header,
     a macro that takes parameters contains any assignment or an increment. A
     macro is found with `#` or its digraph `%:`, wherever in the file it is
     defined;
@@ -277,8 +279,9 @@ DIRECTIVE = re.compile(DIRECTIVE_START + r"[^\n]*", re.M)
 # Every directive line but an include or a macro definition contributes no
 # text to the statement around it: conditionals (C23 #elifdef/#elifndef too),
 # #warning, #ident, #line, #pragma, a null directive. An include's text is
-# not known here; the macro rules read #define and #undef lines themselves.
-CONDITIONAL_LINE = re.compile(DIRECTIVE_START + r"(?!" + HEADER_KEYWORD + r"|(?:define|undef)\b)[^\n]*", re.M)
+# not known here; the macro rules read #define and #undef lines themselves,
+# and #embed, whose bytes the guard does not read, is refused.
+CONDITIONAL_LINE = re.compile(DIRECTIVE_START + r"(?!" + HEADER_KEYWORD + r"|(?:define|undef|embed)\b)[^\n]*", re.M)
 INCLUDE = re.compile(DIRECTIVE_START + r"(?P<keyword>" + HEADER_KEYWORD + r")", re.M)
 # A backslash-newline is a splice to C, which deletes it before tokenizing:
 # in a name, in an operator, between a macro's lines. The text is read with
@@ -302,7 +305,7 @@ HEADER_NAME = r'(?:"([^"\n]+)"|<([^>\n]+)>)'
 HEADER_DIRECTIVE = re.compile(DIRECTIVE_MARK + INCLUDE_SPACE + r"(?P<keyword>" + HEADER_KEYWORD + r")", re.S)
 HEADER_OPERAND = re.compile(INCLUDE_SPACE + HEADER_NAME, re.S)
 CONDITIONAL_DIRECTIVE = re.compile(DIRECTIVE_MARK + INCLUDE_SPACE + r"(?:if|elif)\b", re.S)
-HAS_INCLUDE = r"\b__has_include(?:_next)?\b"
+HAS_INCLUDE = r"\b__has_(?:include(?:_next)?|embed)\b"
 HEADER_PROBE = re.compile(HAS_INCLUDE + INCLUDE_SPACE + r"\(" + INCLUDE_SPACE
                           + HEADER_NAME + INCLUDE_SPACE + r"\)", re.S)
 INCLUDED = re.compile(HEADER_OPERAND.pattern + INCLUDE_SPACE + r"(?://[^\n]*)?(?=\n|$)", re.S)
@@ -683,7 +686,10 @@ def dialect_tokens(text):
 
 ASM_LABEL = re.compile(r"\b(?:__asm__|__asm|asm)\s*\(")
 RENAME_PRAGMA = re.compile(r"\bredefine_extname\b")
-PRAGMA = re.compile(DIRECTIVE_START + r"pragma\b[^\n]*|\b_Pragma\s*\(", re.M)
+PRAGMA = re.compile(DIRECTIVE_START + r"pragma\b[^\n]*", re.M)
+PRAGMA_OPERATOR = re.compile(r"\b_Pragma\b")
+ASM_WORD = re.compile(r"\b(?:__asm__|__asm|asm)\b")
+EMBED = re.compile(DIRECTIVE_START + r"embed\b", re.M)
 STATEMENT_KEYWORDS = {"else", "do", "return", "case", "default", "goto"}
 
 
@@ -715,16 +721,31 @@ def rename_tokens(code, text):
             continue  # an asm statement or a file-scope asm block
         yield found.start(), "an asm label"
     for found in PRAGMA.finditer(code):
-        end = (matching(code, found.end() - 1, "(", ")") if found.group().rstrip().endswith("(")
-               else found.end())
-        if RENAME_PRAGMA.search(text[found.start():end]):
+        if RENAME_PRAGMA.search(found.group()):
             yield found.start(), "a redefine_extname pragma"
 
 
-def check_renames(name, code, text, problems):
+def refused_tokens(code, text):
+    """Spellings the guard refuses rather than reads, with their findings."""
+    rename = "renames a symbol at link time; a use of the model's names would not reach the model"
     for offset, kind in rename_tokens(code, text):
-        problems.append(f"{name}:{line_of(code, offset)}: {kind} renames a symbol at link "
-                        "time; a use of the model's names would not reach the model")
+        yield offset, f"{kind} {rename}"
+    for found in PRAGMA_OPERATOR.finditer(code):
+        if whole_identifier(code, found):
+            yield found.start(), ("a _Pragma operator, which can rename a symbol or sit inside "
+                                  "a statement; write a #pragma line")
+    for macro in MACRO.finditer(code):
+        if any(whole_identifier(code, word) for word in ASM_WORD.finditer(code, macro.start(), macro.end())):
+            yield macro.start("mark"), ("a macro naming asm, which could label a declaration "
+                                        "out of sight; write asm where it is used")
+    for found in EMBED.finditer(code):
+        yield found.start("mark"), ("an #embed directive; the guard does not read the bytes or "
+                                    "tokens it puts into a statement")
+
+
+def check_renames(name, code, text, problems):
+    for offset, finding in sorted(refused_tokens(code, text)):
+        problems.append(f"{name}:{line_of(code, offset)}: {finding}")
 
 
 def check_name_shapes(name, code, problems):

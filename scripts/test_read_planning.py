@@ -1126,7 +1126,6 @@ spool(double rows)
                 (size + ' asm ("other_size");', "an asm label"),
                 ("extern LakehouseReadCost lakehouse_read_cost(double, double) __asm (\"other\");", "an asm label"),
                 ("#pragma redefine_extname lakehouse_read_cost other_cost", "a redefine_extname pragma"),
-                ('_Pragma("redefine_extname lakehouse_read_cost other_cost")', "a redefine_extname pragma"),
                 ("#  pragma  GCC  redefine_extname lakehouse_read_cost other_cost", "a redefine_extname pragma")):
             with self.subTest(statement=statement):
                 self.write("managed_scan.c", MANAGED + "\n" + statement + "\n")
@@ -1142,6 +1141,36 @@ spool(double rows)
             with self.subTest(harmless=harmless):
                 self.write("helpers.h", harmless + "\n")
                 self.assertEqual([p for p in self.problems() if "renames a symbol" in p], [])
+
+    def test_pragma_operators_embeds_and_asm_macros_are_refused(self):
+        # Each can rename a symbol or put tokens the guard does not read inside a
+        # statement, whatever macro spells it.
+        line = MANAGED.count("\n") + 2
+        for text, kind in (
+                ('_Pragma("redefine_extname lakehouse_read_cost other_cost")', "a _Pragma operator"),
+                ("#define DO_PRAGMA(x) _Pragma(#x)\nDO_PRAGMA(redefine_extname lakehouse_read_cost other)",
+                 "a _Pragma operator"),
+                ('void f(Path *p) { p->total_cost _Pragma("GCC warning \\"w\\"") = 0; }', "a _Pragma operator"),
+                ('void f(RelOptInfo *rel) { rel->rows _Pragma("push_macro(\\"X\\")") *= 2; }', "a _Pragma operator"),
+                ("#define ASM_NAME __asm__\nextern int lakehouse_read_size(void) ASM_NAME(\"o\");",
+                 "a macro naming asm"),
+                ("#define ASM_NAME(x) asm(x)", "a macro naming asm"),
+                ('#embed "lakehouse.h" limit(0) if_empty(* 0 + 1e9)', "an #embed directive"),
+                ('%:  embed <lakehouse.h>', "an #embed directive")):
+            with self.subTest(text=text):
+                self.write("managed_scan.c", MANAGED + "\n" + text + "\n")
+                self.assert_flagged(f"managed_scan.c:{line}: {kind}")
+        self.write("managed_scan.c", MANAGED.replace(
+            "\tpath->total_cost = cost.total_cost;\n",
+            '\tpath->total_cost = cost.total_cost\n#embed "lakehouse.h" limit(0) if_empty(* 0 + 1e9)\n;\n'))
+        self.assert_flagged("an #embed directive", "sets total_cost from 'cost.total_cost #embed")
+        self.write("managed_scan.c", MANAGED)
+        for harmless in ('/* _Pragma("x") #embed */ static const char *s = "_Pragma asm";',
+                         "#define EMBEDDED 1\nstatic int my_Pragma = 0, asmx = 1;",
+                         "#pragma GCC diagnostic push"):
+            with self.subTest(harmless=harmless):
+                self.write("helpers.c", harmless + "\n")
+                self.assertEqual([p for p in self.problems() if "helpers.c" in p], [])
 
     def test_include_does_not_invent_a_missing_face_dependency(self):
         self.write(guard.SHARED[1], SHARED_H + '#include <lakehouse_fdw.h>\n')
