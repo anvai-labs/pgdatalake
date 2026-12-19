@@ -475,10 +475,11 @@ operator has re-enrolled each affected table.
    to the binding that captured it, which it cannot change. So a procedure
    that re-enrols a table with its anchor at the current head must say how
    it carries staged rows that no carrier holds into the new generation;
-   without that, those rows can no longer be published. *(Landed at `0.5`
-   with a different shape: stage 3 lets the publisher drain the table, so
-   the procedure requires no unpublished row instead of carrying rows; see
-   "Stage 4 as built" below.)* It answers, in part,
+   without that, those rows can no longer be published. *(Superseded
+   2026-12-19 in part: it landed at `0.5` with a different shape, because
+   stage 3 lets the publisher drain the table, so the procedure requires no
+   unpublished row instead of carrying rows; see "Stage 4 as built"
+   below.)* It answers, in part,
    [03](03-managed-visibility.md)'s "Online re-anchoring remains
    a separate prerequisite" and the [15 §4.3.2](../15-staged-writes-and-caching.md#432-legacy-segments-beside-bound-relations-the-two-remaining-gaps-201)
    bullet "Recovery is not offered today, and this design does not invent
@@ -705,31 +706,49 @@ carries it.
   operator attests, in one transaction with the table locked exclusively, so
   nothing captures or publishes meanwhile. The publication server is the old
   binding's, never the caller's, so a table cannot be enrolled somewhere
-  else by mistake. The function is revoked from PUBLIC and runs as its
-  owner under a fixed `search_path`, as enrolment does: an operator who is
-  neither a superuser nor the extension's owner needs EXECUTE and nothing
-  else. Under the caller's privileges that operator would need the right
-  to update the staged table, which the lock requires, a privilege on each
-  ledger table and function the body uses, and the right to read
-  `pg_user_mapping`, a system catalog, for each reader grant carried.
-- **The drain.** It refuses while any bound row of the table is unpublished,
-  and while any publication of any of the table's bindings is open: a claim
-  unverified, an attempt pending or a refusal held. Stage 3 makes the drain
-  possible, because the publisher sends a cut claim's remainder above the
-  carrier.
-- **What stays.** The old lineage is revoked and retired with its send
-  grant, and is never enrolled again: only the same lineage, generation
-  after generation, could have been, and retirement removes it. Its rows
+  else by mistake. The function is revoked from PUBLIC and runs under a
+  fixed `search_path`, as enrolment does. Unlike enrolment it runs as its
+  owner: an operator who is neither a superuser nor the extension's owner
+  needs USAGE on the schema and EXECUTE, and nothing else. Under the
+  caller's privileges that operator would need the right to update the
+  staged table, which the lock requires, a privilege on each ledger table
+  and function the body uses, and the right to read `pg_user_mapping`, a
+  system catalog, for each reader grant carried. The record is durable
+  like every ledger record: it is flushed locally first.
+- **The drain and the head.** It refuses while any bound row of the table is
+  unpublished, and while any publication of any of the table's bindings is
+  open: a claim unverified, an attempt pending or a refusal held. Stage 3
+  makes the drain possible, because the publisher sends a cut claim's
+  remainder above the carrier. The head is `main`'s, read after the drain.
+  The procedure reads no catalog, so it takes a head it cannot place as
+  attested; but it refuses one this ledger published above, whether a
+  publication of the table was built on it or the ledger's own record
+  shows a publication it verified for the table after it, because
+  anchored there the rows above it would be served by neither the lake
+  nor the overlay. A wrong head it cannot place lasts until the table is
+  enrolled again: one behind `main`'s head leaves the rows published after
+  it in no read, with no error, and one off `main`'s retained ancestry
+  fails every read.
+- **What stays.** The old lineage is retired with its send grant and is
+  never enrolled again: only the same lineage, generation after
+  generation, could have been, and retirement removes it. Its rows
   keep their binding, and its anchor and claim history stay. Nothing is
   copied, rebound or deleted. Reads see only the new lineage's rows, since
   `get_managed_read_visible_segments` filters by incarnation, so the old
   rows are invisible to them and the lake at the head serves them.
 - **What follows the table.** Each unrevoked, unexpired read grant of the
-  old binding, and its send grant if it stood. Native send approvals carry
-  credentials and expiry and are not carried: the procedure reports how
-  many the old binding held, and the operator approves them again.
+  old binding, each unexpired lookup approval, and its send grant if it
+  stood. A lookup approval follows because a send of the new lineage that
+  loses its catalog reply needs one to be confirmed. A read grant that can
+  no longer be given, because its role or its mapping is gone or is no
+  longer a reader's, does not stop the table: the receipt's
+  `read_grants_not_carried` names it, and the operator decides. Native
+  send approvals carry credentials and expiry and are not carried: the
+  procedure reports how many the old binding held, and the operator
+  approves them again.
 - **The decision.** Rows a restore undid are in the lake at or below the
-  head, and naming the head is the decision to serve them again. Reads at
+  head, and naming the head, `main`'s head read after the drain, is the
+  decision to serve them again. Reads at
   snapshots older than the head are no longer served with an overlay,
   because a pin must end at the lineage's enrollment snapshot. This is not
   an online re-anchor: the table is locked while the procedure runs.
@@ -813,18 +832,23 @@ whichever lineage of this database left the carrier ("Changed at `0.4`"). The
 pins stage 4 without a catalog: each precondition refused by name (an
 unpublished row, an open claim, a missing attestation, a lineage or binding
 already in use, a table with no active binding, a publication server that no
-longer exists); then one call, by an operator role that holds EXECUTE and
-no privilege on the table or a ledger table, leaves a new
-lineage at its first generation, anchored at the attested head, with the
-read grant and the send grant carried and the retired lineage's send grant
-revoked. The same role without EXECUTE is refused with `42501` before the
-table is locked or read, and with EXECUTE alone it later receives the
-refusal that the publication server is gone.
-The old row keeps its binding and is absent from the new lineage's
-visible segments, a pin below the new anchor is refused, a new capture lands
-on the new lineage and claims with the carried grant, a table with a row
-unpublished cannot be enrolled twice, and the retired lineage is never
-enrolled again while the new one continues at a second generation.
+longer exists). A head this ledger published above is refused by name, and
+the ledger is untouched. Then one call, by an operator role that holds
+EXECUTE and no privilege on the table or a ledger table, leaves a new
+lineage at its first generation, anchored at the attested head, with one
+read grant, one lookup approval and the send grant carried and the retired
+lineage's send grant revoked; a second read grant whose mapping is no
+longer a reader's is named in the receipt and left where it was, and an
+expired lookup approval does not follow. The same role without EXECUTE is
+refused with `42501` before the table is locked or read, and with EXECUTE
+alone it later receives the refusal that the publication server is gone.
+The old row keeps its binding and is absent from the new lineage's visible
+segments, a pin below the new anchor is refused, a new capture lands on the
+new lineage and claims with the carried grant, and a table with a row
+unpublished cannot be enrolled twice. A retired lineage is not the next
+generation of the one that replaced it; and once the state holds no
+lineage, the rule that an incarnation which already has a binding is never
+enrolled again refuses it, where a fresh one is enrolled.
 
 What stays open in every stage: a carrier whose snapshot has left the
 retained metadata; a database that shares one ledger by copy before a

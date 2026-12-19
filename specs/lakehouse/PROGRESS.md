@@ -77,13 +77,17 @@ enrolled again, so its reads start from the lake's head
 (#442; [04b, "A lost tail on a bound table"](modules/04b-scoped-send-admission.md#a-lost-tail-on-a-bound-table), stage 4;
 the [re-enrolment fixture](../../src/test/lakehouse/fixtures/publication-reenrol-check.py)).
 `lakehouse.reenrol_managed_capture` enrols a drained table as a new lineage
-at its first generation, anchored at the head the operator attests, in one
-transaction with the table locked. It refuses while a bound row is
-unpublished or a publication of the table is open. The old lineage is retired
+at its first generation, anchored at `main`'s head read after the drain, in
+one transaction with the table locked. It refuses while a bound row is
+unpublished or a publication of the table is open, and a head this ledger
+published above. The old lineage is retired
 with its send grant and is never enrolled again; its rows, anchor and claim
-history stay, and nothing is copied, rebound or deleted. Read grants and the
-send grant follow the table. The procedure is revoked from PUBLIC and runs
-as its owner, so an operator's role needs EXECUTE and nothing else. Reads at
+history stay, and nothing is copied, rebound or deleted. Read grants, lookup
+approvals and the send grant follow the table; a read grant that can no
+longer be given is named in the receipt. The procedure is revoked from
+PUBLIC and runs under a fixed `search_path`, as enrolment does, and unlike
+enrolment as its owner, so an operator's role needs USAGE on the schema and
+EXECUTE, and nothing else. Reads at
 snapshots older than the head are no
 longer served with an overlay. The extension moves to 0.5. This closes the
 four stages: sends are safe from stage 3 and reads recover from stage 4.

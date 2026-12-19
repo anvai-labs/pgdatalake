@@ -4,15 +4,12 @@ overlay. The old lineage's rows, anchor and claim history stay, and the new
 lineage owns no older row. Nothing here contacts a catalog.
 """
 import argparse
-import importlib
 import json
 import os
 import subprocess
 import uuid
 
 from publication_fixture import HDR, MEM, PSQL, SEG, sql
-
-chain = importlib.import_module("publication-chain-check")
 
 ENDPOINT = "http://127.0.0.1:9/catalog"
 ROOT = "s3://reenrol/events"
@@ -22,6 +19,7 @@ IDENTITY = "reenrol.events"
 ANCHOR = 5000
 HEAD = 7000
 EMPTY_BODY = "convert_to('{\"updates\":[]}', 'UTF8')"
+ROLES = "reenrol_reader, reenrol_stale_reader, reenrol_lookup, reenrol_lookup_old, reenrol_operator"
 
 
 def attempt(db, statement):
@@ -42,7 +40,7 @@ def as_operator(db, statement):
                           text=True, capture_output=True, timeout=35)
 
 
-def published(db, seg, binding, authority, table, snapshot):
+def published(db, seg, binding, authority, table, snapshot, parent="NULL"):
     """Leave one bound row as a finished publication leaves it: a verified
     claim with its attempt, and the row published at its snapshot."""
     op = str(uuid.uuid4())
@@ -55,7 +53,7 @@ def published(db, seg, binding, authority, table, snapshot):
         INSERT INTO lakehouse.publication_attempts
             (operation_id, owner_generation, expected_parent, proposed_snapshot_id,
              proposal_digest, proposal_body, capture_binding_id)
-        VALUES ('{op}', 1, NULL, {snapshot}, sha256({EMPTY_BODY}), {EMPTY_BODY}, '{binding}');
+        VALUES ('{op}', 1, {parent}, {snapshot}, sha256({EMPTY_BODY}), {EMPTY_BODY}, '{binding}');
         UPDATE {HDR} SET verified_snapshot_id = {snapshot} WHERE operation_id = '{op}';
         UPDATE {SEG} SET published = true, published_snapshot_id = {snapshot} WHERE seg_id = {seg};
     """)
@@ -81,13 +79,33 @@ def run(db):
             '{incarnation}', '{first}', '{authority}', '{table}', '{ROOT}', 0, 0, {ANCHOR});
         SELECT lakehouse.grant_publication_send('{first}', '{PREFIX}', 'us-east-1');
         CREATE ROLE reenrol_reader LOGIN;
-        GRANT USAGE ON SCHEMA lakehouse TO reenrol_reader;
+        CREATE ROLE reenrol_stale_reader LOGIN;
         CREATE SERVER reenrol_credentials FOREIGN DATA WRAPPER lakehouse_publication_credentials;
         CREATE USER MAPPING FOR reenrol_reader SERVER reenrol_credentials OPTIONS (
+            purpose 'read', token 'fixture', s3_access_key 'fixture', s3_secret_key 'fixture-secret');
+        CREATE USER MAPPING FOR reenrol_stale_reader SERVER reenrol_credentials OPTIONS (
             purpose 'read', token 'fixture', s3_access_key 'fixture', s3_secret_key 'fixture-secret');
         SELECT lakehouse.grant_managed_read('{first}', 'reenrol_reader', umid, '{PREFIX}')
           FROM pg_user_mappings WHERE srvname = 'reenrol_credentials'
             AND usename = 'reenrol_reader';
+        SELECT lakehouse.grant_managed_read('{first}', 'reenrol_stale_reader', umid, '{PREFIX}')
+          FROM pg_user_mappings WHERE srvname = 'reenrol_credentials'
+            AND usename = 'reenrol_stale_reader';
+        CREATE ROLE reenrol_lookup LOGIN;
+        CREATE ROLE reenrol_lookup_old LOGIN;
+        CREATE SERVER reenrol_lookup_credentials FOREIGN DATA WRAPPER lakehouse_publication_credentials;
+        CREATE USER MAPPING FOR reenrol_lookup SERVER reenrol_lookup_credentials OPTIONS (
+            purpose 'lookup', token 'fixture', s3_access_key 'fixture', s3_secret_key 'fixture-secret');
+        CREATE USER MAPPING FOR reenrol_lookup_old SERVER reenrol_lookup_credentials OPTIONS (
+            purpose 'lookup', token 'fixture', s3_access_key 'fixture', s3_secret_key 'fixture-secret');
+        INSERT INTO lakehouse.publication_lookup_grants
+        SELECT '{first}', umuser, umid, clock_timestamp() + interval '1 hour'
+          FROM pg_user_mappings WHERE srvname = 'reenrol_lookup_credentials'
+            AND usename = 'reenrol_lookup';
+        INSERT INTO lakehouse.publication_lookup_grants
+        SELECT '{first}', umuser, umid, clock_timestamp() - interval '1 hour'
+          FROM pg_user_mappings WHERE srvname = 'reenrol_lookup_credentials'
+            AND usename = 'reenrol_lookup_old';
         CREATE TABLE other(id bigint) USING lakehouse WITH (write_mode='staged');
         SELECT lakehouse.attach_table('other', 'reenrol.other', '{SERVER}');
         SELECT lakehouse.enroll_managed_capture_with_anchor('other', 'reenrol.other', '{SERVER}',
@@ -98,6 +116,8 @@ def run(db):
     """)
     reenrol = "SELECT lakehouse.reenrol_managed_capture('events', '{}', '{}', {})"
     fresh, binding = str(uuid.uuid4()), str(uuid.uuid4())
+    state = ("SELECT active_binding_id || '|' || incarnation_id || '|' || generation "
+             "FROM lakehouse.managed_capture_state WHERE relid = 'events'::regclass")
 
     # Nothing may move while a row the ledger still holds is unpublished: the
     # publisher drains the table first.
@@ -105,7 +125,16 @@ def run(db):
     first_row = captured(db)
     refuses(db, reenrol.format(fresh, binding, HEAD), "55000",
             "re-enrollment requires every bound row of the table to be published")
-    published(db, first_row, first, authority, table, 6000)
+    # The finished publication was built on the lineage's anchor.
+    published(db, first_row, first, authority, table, 6000, parent=ANCHOR)
+
+    # A second publication of the table, built on a snapshot another writer
+    # left. The ledger's record orders the two by main's sequence numbers.
+    sql(db, "INSERT INTO events VALUES (2)")
+    second_row = captured(db)
+    published(db, second_row, first, authority, table, 6500, parent=9000)
+    sql(db, "UPDATE lakehouse.publication_verified_recency SET sequence_number = 10 WHERE snapshot_id = 6000; "
+            "UPDATE lakehouse.publication_verified_recency SET sequence_number = 20 WHERE snapshot_id = 6500")
 
     # Nor while any publication of the table is open: here a claim a refusal
     # holds, with no attempt.
@@ -120,6 +149,21 @@ def run(db):
             "re-enrollment requires no open publication for the table")
     sql(db, f"DELETE FROM {HDR} WHERE operation_id = '{held}'")
 
+    # The head must be main's, read after the drain. The procedure reads no
+    # catalog, but this ledger published 6000 on the attested 5000, so it
+    # refuses that head: anchored there, the rows published at 6000 would be
+    # served by neither the lake nor the overlay.
+    refuses(db, reenrol.format(fresh, binding, ANCHOR), "55000",
+            "re-enrollment requires main's current head: "
+            "this ledger published snapshot 6000 above the attested snapshot 5000")
+    # And one followed by a later publication through another writer's
+    # snapshot: no attempt was built on 6000, but the ledger's record shows
+    # it verified 6500 after 6000.
+    refuses(db, reenrol.format(fresh, binding, 6000), "55000",
+            "re-enrollment requires main's current head: "
+            "this ledger verified a publication of the table after the attested snapshot 6000")
+    assert sql(db, state) == f"{first}|{incarnation}|1", sql(db, state)
+
     # The head is attested, and the lineage and the binding are new.
     refuses(db, reenrol.format(fresh, binding, 0), "22023",
             "re-enrollment requires the lake head the operator attests")
@@ -127,31 +171,38 @@ def run(db):
             "re-enrollment requires a new lineage and a new binding")
     refuses(db, reenrol.format(incarnation, binding, HEAD), "22023",
             "re-enrollment requires a new lineage and a new binding")
+    refuses(db, reenrol.format(fresh, fresh, HEAD), "22023",
+            "re-enrollment requires a new lineage and a new binding")
     # Capture transitions run in READ COMMITTED, and on an enrolled table.
     refuses(db, f"BEGIN ISOLATION LEVEL REPEATABLE READ; {reenrol.format(fresh, binding, HEAD)}",
             "25001", "managed capture transitions require READ COMMITTED")
     refuses(db, f"SELECT lakehouse.reenrol_managed_capture('other', '{fresh}', '{binding}', {HEAD})",
             "55000", "managed capture has no active binding to re-enrol")
 
-    # The procedure runs as its owner, as enrolment does. An operator who is
-    # neither a superuser nor the extension's owner holds USAGE on the schema
-    # and EXECUTE, and nothing else: no privilege on the staged table, on a
-    # ledger table, or on the reader's mapping. Without EXECUTE the call is
-    # refused before the table is locked or read; with EXECUTE alone this
-    # operator performs the re-enrolment the rest of the fixture inspects.
+    # The procedure runs under a fixed search_path, as enrolment does, and,
+    # unlike enrolment, as its owner. An operator who is neither a superuser
+    # nor the extension's owner holds USAGE on the schema and EXECUTE, and
+    # nothing else: no privilege on the staged table, on a ledger table, or
+    # on a reader's mapping. Without EXECUTE the call is refused before the
+    # table is locked or read; with EXECUTE alone this operator performs the
+    # re-enrolment the rest of the fixture inspects.
     call = reenrol.format(fresh, binding, HEAD)
-    state = ("SELECT active_binding_id || '|' || incarnation_id || '|' || generation "
-             "FROM lakehouse.managed_capture_state WHERE relid = 'events'::regclass")
     sql(db, "CREATE ROLE reenrol_operator LOGIN; GRANT USAGE ON SCHEMA lakehouse TO reenrol_operator")
     denied = as_operator(db, call)
     assert denied.returncode, denied.stdout
     assert "ERROR:  42501: permission denied for function reenrol_managed_capture" in denied.stderr, denied.stderr
     assert sql(db, state) == f"{first}|{incarnation}|1", sql(db, state)
+    # One standing read grant can no longer be given: its mapping is no
+    # longer a reader's. It is reported, and does not stop the table.
+    sql(db, "ALTER USER MAPPING FOR reenrol_stale_reader SERVER reenrol_credentials "
+            "OPTIONS (SET purpose 'send')")
     sql(db, "GRANT EXECUTE ON FUNCTION lakehouse.reenrol_managed_capture(regclass, uuid, uuid, bigint) "
             "TO reenrol_operator")
     done = as_operator(db, call)
     assert done.returncode == 0, done.stderr
     receipt = json.loads(done.stdout.strip())
+    (uncarried,) = receipt.pop("read_grants_not_carried")
+    assert uncarried["reader_role"] == "reenrol_stale_reader" and "purpose=read" in uncarried["reason"], uncarried
     assert receipt == {
         "retired_binding": first,
         "retired_incarnation": incarnation,
@@ -160,16 +211,16 @@ def run(db):
         "incarnation_id": fresh,
         "anchor": HEAD,
         "read_grants_carried": 1,
+        "lookup_grants_carried": 1,
         "send_grant_carried": True,
         "native_approvals_to_repeat": 0,
     }, receipt
 
     # The table is a new lineage at its first generation, anchored at the
     # attested head; the operator's standing decisions followed it, and the
-    # retired lineage's send grant went with it.
-    state = sql(db, "SELECT active_binding_id || '|' || incarnation_id || '|' || generation "
-                    "FROM lakehouse.managed_capture_state WHERE relid = 'events'::regclass")
-    assert state == f"{binding}|{fresh}|1", state
+    # retired lineage's send grant went with it. The grant that could not be
+    # given stayed where it was, and so did the expired lookup approval.
+    assert sql(db, state) == f"{binding}|{fresh}|1", sql(db, state)
     anchors = sql(db, "SELECT binding_id || '|' || snapshot_id FROM lakehouse.managed_read_anchors "
                       f"WHERE binding_id IN ('{first}', '{binding}') ORDER BY binding_id")
     assert anchors.split("\n") == sorted([f"{first}|{ANCHOR}", f"{binding}|{HEAD}"]), anchors
@@ -177,7 +228,18 @@ def run(db):
                      "FROM lakehouse.managed_read_grants "
                      f"WHERE binding_id IN ('{first}', '{binding}') ORDER BY binding_id")
     assert grants.split("\n") == sorted([
-        f"{first}|reenrol_reader|false", f"{binding}|reenrol_reader|false"]), grants
+        f"{first}|reenrol_reader|false", f"{first}|reenrol_stale_reader|false",
+        f"{binding}|reenrol_reader|false"]), grants
+    lookups = sql(db, "SELECT binding_id || '|' || worker_role::regrole::text || '|' || "
+                      "(expires_at > clock_timestamp())::text FROM lakehouse.publication_lookup_grants "
+                      f"WHERE binding_id IN ('{first}', '{binding}')")
+    assert sorted(lookups.split("\n")) == sorted([
+        f"{first}|reenrol_lookup|true", f"{first}|reenrol_lookup_old|false",
+        f"{binding}|reenrol_lookup|true"]), lookups
+    carried = sql(db, f"SELECT mapping_id = (SELECT mapping_id FROM lakehouse.publication_lookup_grants "
+                      f"WHERE binding_id = '{first}' AND worker_role = 'reenrol_lookup'::regrole) "
+                      f"FROM lakehouse.publication_lookup_grants WHERE binding_id = '{binding}'")
+    assert carried == "t", carried
     sends = sql(db, "SELECT capture_binding_id || '|' || revoked::text "
                     f"FROM lakehouse.publication_send_grants WHERE capture_binding_id IN "
                     f"('{first}', '{binding}') ORDER BY capture_binding_id")
@@ -203,7 +265,7 @@ def run(db):
 
     # New rows are captured for the new lineage, published with the carried
     # send grant, and judged from the new anchor.
-    sql(db, "INSERT INTO events VALUES (2)")
+    sql(db, "INSERT INTO events VALUES (3)")
     row = captured(db)
     assert sql(db, f"SELECT capture_binding_id FROM {SEG} WHERE seg_id = {row}") == binding
     assert sql(db, visible.format(binding)) == "1"
@@ -218,11 +280,12 @@ def run(db):
                 f"'{uuid.uuid4()}', {HEAD})", "55000",
             "re-enrollment requires every bound row of the table to be published")
 
-    # A retired lineage is never enrolled again. The new one continues as any
-    # lineage does, and keeps its first generation's anchor.
+    # A retired lineage is never the next generation of the one that
+    # replaced it. At generation 2 only the lineage's continuity refuses: the
+    # state holds no active binding and the generation follows.
     sql(db, f"SELECT lakehouse.revoke_managed_capture('events', '{binding}', 1)")
     refuses(db, f"SELECT lakehouse.enroll_managed_capture('events', '{IDENTITY}', '{SERVER}', "
-                f"'{incarnation}', '{uuid.uuid4()}', 3, '{authority}', '{table}', '{ROOT}', 0, 0)",
+                f"'{incarnation}', '{uuid.uuid4()}', 2, '{authority}', '{table}', '{ROOT}', 0, 0)",
             "55000", "revoke the active binding before enrolling the next generation")
     second = str(uuid.uuid4())
     sql(db, f"SELECT lakehouse.enroll_managed_capture('events', '{IDENTITY}', '{SERVER}', "
@@ -230,6 +293,19 @@ def run(db):
     assert sql(db, "SELECT s.anchor_snapshot || '|' || b.generation "
                    f"FROM lakehouse.get_managed_read_scope('events', '{second}') s "
                    f"JOIN lakehouse.managed_capture_bindings b ON b.binding_id = '{second}'") == f"{HEAD}|2"
+    # And a retired lineage is never enrolled again once the state holds no
+    # lineage, which is where the procedure leaves it: the rule that refuses
+    # an incarnation which already has a binding. A fresh one is enrolled.
+    sql(db, f"SELECT lakehouse.revoke_managed_capture('events', '{second}', 2)")
+    sql(db, "UPDATE lakehouse.managed_capture_state "
+            "SET incarnation_id = NULL, generation = 0, active_binding_id = NULL "
+            "WHERE relid = 'events'::regclass")
+    refuses(db, f"SELECT lakehouse.enroll_managed_capture('events', '{IDENTITY}', '{SERVER}', "
+                f"'{incarnation}', '{uuid.uuid4()}', 1, '{authority}', '{table}', '{ROOT}', 0, 0)",
+            "55000", "revoke the active binding before enrolling the next generation")
+    third = str(uuid.uuid4())
+    sql(db, f"SELECT lakehouse.enroll_managed_capture('events', '{IDENTITY}', '{SERVER}', "
+            f"'{third}', '{uuid.uuid4()}', 1, '{authority}', '{table}', '{ROOT}', 0, 0)")
     # The new binding keeps the old binding's publication server, never one
     # the caller names. With that server gone the table is not enrolled
     # against anything else, even when it is drained.
@@ -248,8 +324,10 @@ def run(db):
     assert gone.returncode, gone.stdout
     assert "ERROR:  55000: re-enrollment requires the table's publication server to exist" in gone.stderr, gone.stderr
     print(json.dumps({"case": "reenrol", "anchor": HEAD, "read_grants_carried": 1,
-                      "send_grant_carried": True, "old_rows_kept": True,
-                      "old_rows_invisible": True, "new_capture_on_new_lineage": True,
+                      "lookup_grants_carried": 1, "send_grant_carried": True,
+                      "old_rows_kept": True, "old_rows_invisible": True,
+                      "new_capture_on_new_lineage": True, "stale_head_refused": True,
+                      "uncarried_read_grant_reported": True,
                       "operator_with_execute_only": True, "public_refused": True,
                       "retired_lineage_never_reenrolled": True, "server_required": True,
                       "catalog_requests": 0}, sort_keys=True))
@@ -266,4 +344,4 @@ if __name__ == "__main__":
         # A failure before the operator role exists must not be masked by
         # the teardown: report the first error, not a missing role.
         sql(admin, f"DROP DATABASE {name} WITH (FORCE)")
-        sql(admin, "DROP ROLE IF EXISTS reenrol_reader, reenrol_operator")
+        sql(admin, f"DROP ROLE IF EXISTS {ROLES}")
