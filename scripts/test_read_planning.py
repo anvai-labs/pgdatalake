@@ -1521,6 +1521,23 @@ spool(double rows)
             '\twrapper (lakehouse_read_size(root, rel, &managed_sizer, rte));'))
         self.assertNotIn('managed_scan.c: lakehouse_managed_rel_size does not call lakehouse_read_size '
                          '(read_planning.c)', self.problems())
+        # A typedef in an open block makes a grouped prototype; an expired or
+        # shadowed one leaves a wrapper call.
+        params = 'PlannerInfo *, RelOptInfo *, const LakehouseReadSizer *, void *'
+        real = 'lakehouse_read_size(root, rel, &managed_sizer, rte)'
+        nocall = ('managed_scan.c: lakehouse_managed_rel_size does not call lakehouse_read_size '
+                  '(read_planning.c)')
+        wrap = 'static bool\nwrap(bool b)\n{\n\treturn b;\n}\nvoid\nlakehouse_managed_rel_size'
+        for body, refused in (
+                (f'typedef bool Ret; Ret (lakehouse_read_size({params}));', True),
+                (f'typedef bool Ret; {{ Ret (lakehouse_read_size({params})); }}', True),
+                (f'{{ typedef int wrap; (void) sizeof(wrap); }}\n\t(void) 0;\n\twrap ({real});', False),
+                (f'typedef int W; (void) sizeof(W); {{ bool (*W)(bool) = wrap; W ({real}); }}', False),
+                (f'typedef int W; (void) sizeof(W); {{ bool W = 0; (void) W; }} {{ W ({real}); }}', True)):
+            with self.subTest(body=body):
+                self.write('managed_scan.c', MANAGED.replace('void\nlakehouse_managed_rel_size', wrap).replace(
+                    '(void) lakehouse_read_size(root, rel, &managed_sizer, rte);', body))
+                self.assertEqual(nocall in self.problems(), refused)
         # Wrapper calls with a space are still calls.
         original = '(void) lakehouse_read_size(root, rel, &managed_sizer, rte);'
         for wrapper in ('wrapper (', 'Assert ('):

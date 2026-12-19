@@ -1225,6 +1225,30 @@ def local_declarators(pattern, params, body):
     return sorted(names)
 
 
+def typedef_in_scope(body, word, offset):
+    """Whether `word` names a typedef visible at `offset` in this body.
+
+    Follows blocks: a typedef in a closed block has expired, and an object
+    or function pointer declared under the same name in an open block hides
+    it. A typedef at file scope is not consulted (a tracked limit)."""
+    name = re.escape(word)
+    events = re.compile(
+        rf"(?P<open>\{{)|(?P<close>\}})"
+        rf"|(?P<type>\btypedef\b[^;{{}}]*\b{name}\b[^;{{}}]*;)"
+        rf"|(?P<object>\(\s*\*\s*{name}\s*\)"
+        rf"|\b(?!(?:typedef|return|sizeof|case|goto)\b)[^\W\d]\w*\s*\**\s*\b{name}\s*(?=[=;,\[]))")
+    scopes = [False]
+    for event in events.finditer(body, 0, offset):
+        if event.lastgroup == "open":
+            scopes.append(scopes[-1])
+        elif event.lastgroup == "close":
+            if len(scopes) > 1:
+                scopes.pop()
+        else:
+            scopes[-1] = event.lastgroup == "type"
+    return scopes[-1]
+
+
 def has_call(body, name):
     """Recognize a call, not a block-local prototype under the same name."""
     body = re.sub(r"\b__extension__\b", " ", without_decl_attributes(body))
@@ -1260,7 +1284,7 @@ def has_call(body, name):
         # A lone identifier before '(' may be a wrapper call with whitespace,
         # not a type. Grouped declarators of a prototype require a type context.
         if re.fullmatch(r'\s*[^\W\d]\w*\s+\(\s*', prefix) and prefix.split('(')[0].strip() not in DECL_KEYWORDS:
-            declared = False
+            declared = typedef_in_scope(body, prefix.split('(')[0].strip(), boundary)
         if not declared or re.match(r"\s*(?:if|while|for|switch|return|case|else|do|sizeof|_Alignof)\b", prefix):
             return True
     return False
