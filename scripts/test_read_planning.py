@@ -1311,13 +1311,44 @@ spool(double rows)
         self.append(guard.SHARED[1], '#include <support/model-entry.h>\nextern struct ModelTag *model_state;\n')
         self.assertIn("ModelTag", guard._model_names(self.root))
 
+    def test_macro_paste_digraph_is_not_split_by_adjacent_bracket(self):
+        self.write("helpers.c", "#define ARROW(x) x %:%:>\n")
+        self.assert_flagged("a macro pastes tokens")
+
+    def test_required_call_is_not_satisfied_by_its_prototype(self):
+        self.write("managed_scan.c", MANAGED.replace(
+            "(void) lakehouse_read_size(root, rel, &managed_sizer, rte);",
+            "extern bool lakehouse_read_size(PlannerInfo *, RelOptInfo *, const LakehouseReadSizer *, void *);"))
+        self.assert_flagged("lakehouse_managed_rel_size does not call lakehouse_read_size")
+
+    def test_model_value_pointer_qualifier_does_not_declare_a_value(self):
+        self.write("lakehouse.h", "extern const LakehouseReadCost *model_pointer;\n"
+                   "extern LakehouseReadCost const *qualified_pointer;\n")
+        self.assertEqual(self.problems(), [])
+
+    def test_tag_imports_keep_the_path_of_the_including_alias(self):
+        root = self.root / "src/include"
+        (root / "entry").mkdir(parents=True)
+        (root / "shared").mkdir()
+        (root / "entry/alias.h").symlink_to("../shared/entry.h")
+        (root / "shared/entry.h").write_text('#include "tagtypes.h"\n')
+        (root / "shared/tagtypes.h").write_text("struct ModelOpaque;\n")
+        (root / "entry/tagtypes.h").write_text("/* no declaration here */\n")
+        self.append(guard.SHARED[1], '#include <entry/alias.h>\nextern struct ModelOpaque *model_state;\n')
+        self.assertIn("ModelOpaque", guard._model_names(self.root))
+
     def test_expression_tags_exclude_nested_prototype_scope(self):
         self.append(guard.SHARED[1], 'static const int model_width = sizeof(struct ModelSeed *);\n'
-                    'extern int extent[sizeof(void (*)(struct PrototypeOnly *))];\n'
+                    'extern int extent[sizeof(int) + sizeof(struct LateBound *)\n'
+                    '                  + sizeof(void (*)(struct PrototypeOnly *))];\n'
                     'extern int wrapped[sizeof(void ((*))(struct AlsoPrototypeOnly *))];\n'
-                    'extern int enum_extent[sizeof(enum { MODEL_WIDTH = 4 })];\n')
+                    'extern int enum_extent[sizeof(enum { MODEL_WIDTH = 4 })];\n'
+                    'extern void (*hooks[sizeof(struct GroupedTag *)])(void);\n'
+                    '_Static_assert(sizeof(struct AssertTag *) > 0, "nonzero");\n'
+                    'extern int deep[sizeof(void (*[sizeof(int)])(struct BoundPrototypeOnly *))];\n')
         self.assertEqual(guard._model_names(self.root), {
-            "ModelSeed", "model_width", "extent", "wrapped", "MODEL_WIDTH", "enum_extent",
+            "ModelSeed", "model_width", "extent", "LateBound", "wrapped", "MODEL_WIDTH", "enum_extent",
+            "hooks", "GroupedTag", "AssertTag", "deep",
         })
 
     def test_incrementing_relation_pointer_does_not_write_its_fields(self):
@@ -1346,6 +1377,18 @@ spool(double rows)
                        f"\t{code}\n}}\n")
             self.assert_flagged("changes total_cost with '++'")
 
+    def test_cast_and_postfix_classifier_controls(self):
+        self.assertFalse(guard.spells_cast(""))
+        self.assertFalse(guard.spells_cast("value"))
+        self.assertTrue(guard.spells_cast("unsigned long long"))
+        self.assertFalse(guard.spells_cast("const int variable"))
+        call = "(*slot_for)(p->total_cost) += 1"
+        self.assertTrue(guard.follows_call_or_control(call, call.index("+=")))
+        for source in ("if (ready) ++*ptr", "(void) ++*ptr"):
+            self.assertFalse(guard.is_postfix_increment(source, source.index("++")))
+        source = "(value)++ * p->total_cost"
+        self.assertTrue(guard.is_postfix_increment(source, source.index("++")))
+
     def test_postfix_multiplication_and_void_cast_are_distinct(self):
         self.append("managed_scan.c", "\nstatic Cost\nread(Path *p, int n)\n{\n"
                     "\treturn n++ * p->total_cost;\n}\n")
@@ -1353,6 +1396,12 @@ spool(double rows)
         self.append("managed_scan.c", "\nstatic void\nwrite_cost(Path *p)\n{\n"
                     "\t(void) (p->total_cost)++;\n}\n")
         self.assert_flagged("changes total_cost with '++'")
+
+    def test_grouped_call_receivers_and_typedef_casts_are_direct_writes(self):
+        for code in ("++(read_path)()->total_cost;", "(void) (LocalCost) (p->total_cost)++;"):
+            self.write("managed_scan.c", MANAGED + "\nstatic void\nwrite_cost(Path *p)\n{\n"
+                       f"\ttypedef double LocalCost;\n\t{code}\n}}\n")
+            self.assert_flagged("changes total_cost with '++'")
 
     def test_an_increment_can_write_a_call_result_but_not_its_arguments(self):
         self.append("managed_scan.c", "\nstatic void\nupdate(Path *p)\n{\n"
@@ -1367,7 +1416,8 @@ spool(double rows)
                             "return ((const LakehouseReadCost){1.0, 2.0}).total_cost;",
                             "LakehouseReadCost fabricated[1] = {{1.0, 2.0}};",
                             "return ((LakehouseReadCost)<%0, 1%>).total_cost;",
-                            "return ((struct LakehouseReadCost){0, 1}).total_cost;"):
+                            "return ((struct LakehouseReadCost){0, 1}).total_cost;",
+                            "return ((LakehouseReadCost[1]){{0.0, 1.0}})[0].total_cost;"):
             self.write("managed_scan.c", MANAGED + "\nstatic Cost\nfabricate(void)\n{\n"
                        f"\t{declaration}\n}}\n")
             self.assert_flagged("builds a LakehouseReadCost by hand")
@@ -1415,6 +1465,10 @@ spool(double rows)
         (self.lake.parent / "neighbor.h").write_text('#include "lakehouse/lakehouse_fdw.h"\n')
         self.append(guard.SHARED[1], '#include <bridge/../../neighbor.h>\n')
         self.assert_flagged("includes bridge/../../neighbor.h, which is not one")
+        (core / "bridge").unlink()
+        (core / "bridge").symlink_to("../backend/access/lakehouse/stock/../..", target_is_directory=True)
+        self.write(guard.SHARED[1], SHARED_H + '#include <bridge/neighbor.h>\n')
+        self.assert_flagged("includes bridge/neighbor.h, which is not one")
 
     def test_bare_control_conditions_cannot_hide_prefix_writes(self):
         self.write("managed_scan.c", MANAGED.replace("\tif (lakehouse_read_partial_shape",

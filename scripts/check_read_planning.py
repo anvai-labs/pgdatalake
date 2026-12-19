@@ -121,6 +121,7 @@ to the model's numbers.
 
 import argparse
 import bisect
+from collections import deque
 import os
 from pathlib import Path
 import re
@@ -235,22 +236,24 @@ ASSIGNMENT = rf"{COMPOUND_OPERATOR}?=(?!=)"
 COST_WRITE = re.compile(
     r"(?=(?:->\s*|\.\s*)(startup_cost|total_cost)\b(?:\s*\))*\s*"
     rf"(?:({ASSIGNMENT})\s*([^;]*);?|(\+\+|--)))", re.S)
-PREFIX_RECEIVER = r"[^\W\d]\w*(?:\s*\(\s*\))?(?:\s*\))*"
+PREFIX_RECEIVER = r"[^\W\d]\w*(?:\s*\(\s*\)|\s*\))*"
 PREFIX_NESTED = re.compile(r"\[|(?<=\w)\s*\(")
 PREFIX_COST_WRITE = re.compile(
     rf"(\+\+|--)[\s(*]*{PREFIX_RECEIVER}(?:\s*(?:->|\.)\s*{PREFIX_RECEIVER})*?"
     r"\s*(?:->|\.)\s*(startup_cost|total_cost)\b")
-TYPE_QUALIFIER = r"(?:(?:const|volatile|restrict|_Atomic)\b\s*)*"
+QUALIFIER_WORD = r"(?:const|volatile|restrict|_Atomic)\b"
+TYPE_QUALIFIER = rf"(?:{QUALIFIER_WORD}\s*)*"
 READ_COST_TYPE = r"\b(?:struct\s+)?LakehouseReadCost\b"
 READ_COST_TYPE_RE = re.compile(READ_COST_TYPE)
 AGGREGATE_BODY = re.compile(r"\b(?:struct|union)(?:\s+[^\W\d]\w*)?\s*\{")
-READ_COST_DECLARATOR = rf"{READ_COST_TYPE}\s*{TYPE_QUALIFIER}(?:\(\s*)*(\w+)(?:\s*\))*"
+READ_COST_DECLARATOR = rf"{READ_COST_TYPE}\s*{TYPE_QUALIFIER}(?:\(\s*)*(?!{QUALIFIER_WORD})(\w+)(?:\s*\))*"
 READ_COST_DECL = re.compile(READ_COST_DECLARATOR)
 SHAPE_DECL = re.compile(rf"\bLakehousePartialShape\b\s*{TYPE_QUALIFIER}\**\s*{TYPE_QUALIFIER}(\w+)")
 PARTIAL_COST = "lakehouse_read_cost_partial"
 PARTIAL_SHAPE = "lakehouse_read_partial_shape"
 BAD_INIT = re.compile(READ_COST_DECLARATOR + r"(?:\s*\[[^\]]*\])*\s*=(?!=)(?!\s*" + MODEL + r"\s*\()")
-COMPOUND_LITERAL = re.compile(rf"\(\s*{TYPE_QUALIFIER}{READ_COST_TYPE}\s*{TYPE_QUALIFIER}\)\s*\{{")
+COMPOUND_LITERAL = re.compile(
+    rf"\(\s*{TYPE_QUALIFIER}{READ_COST_TYPE}\s*{TYPE_QUALIFIER}(?:\[[^\]]*\]\s*)*\)\s*\{{")
 MODEL_CALL = re.compile(r"\s*" + MODEL + r"\s*\(")
 # A directive starts with `#`, its digraph `%:` or its trigraph `??=`.
 DIRECTIVE_MARK = r"(?:#|%:|\?\?=)"
@@ -340,9 +343,8 @@ def code_only(text):
             chunks.append("@" + " " * (len(token.group()) - 1))
         at_line_start = False
     chunks.append(text[start:])
-    masked = "".join(chunks)
-    for digraph, spelling in (("<:", "[ "), (":>", " ]"), ("<%", "{ "), ("%>", " }")):
-        masked = masked.replace(digraph, spelling)
+    spellings = {"<:": "[ ", ":>": " ]", "<%": "{ ", "%>": " }", "%:%:": "%:%:"}
+    masked = re.sub(r"%:%:|<:|:>|<%|%>", lambda token: spellings[token.group()], "".join(chunks))
     code = Spliced(masked)
     code.cuts = getattr(text, "cuts", ())
     code.newlines = tuple(found.start() for found in re.finditer("\n", text))
@@ -500,11 +502,14 @@ def opening_parenthesis(text):
     return None
 
 
-def spells_cast(text):
-    """Recognize a cast with visibly built-in or tagged type specifiers."""
+def spells_cast(text, earlier=""):
+    """Recognize built-in, tagged, and directly visible typedef spellings."""
     words = DECL_WORD.findall(text)
-    return (words == ["Cost"] or (bool(words) and words[0] in DECL_BUILTINS | DECL_MODIFIERS
-            and (len(words) <= 2 or set(words).issubset(DECL_KEYWORDS))))
+    if len(words) == 1 and (words[0] == "Cost" or re.search(
+            rf"\btypedef\b[^;{{}}]*\b{re.escape(words[0])}\s*;", earlier)):
+        return True
+    return (bool(words) and words[0] in DECL_BUILTINS | DECL_MODIFIERS
+            and (len(words) <= 2 or set(words).issubset(DECL_KEYWORDS)))
 
 
 def follows_call_or_control(code, operator):
@@ -518,7 +523,7 @@ def follows_call_or_control(code, operator):
     prefix = before[:index].rstrip()
     if prefix.endswith(")"):
         previous = opening_parenthesis(prefix)
-        return previous is None or not spells_cast(prefix[previous + 1:-1])
+        return previous is None or not spells_cast(prefix[previous + 1:-1], prefix[:previous])
     if prefix.endswith("]"):
         return True
     word = re.search(r"\w+$", prefix)
@@ -536,7 +541,7 @@ def is_postfix_increment(code, operator):
         return True
     if before.endswith(")"):
         index = opening_parenthesis(before)
-        return index is None or not (spells_cast(before[index + 1:-1]) or re.search(
+        return index is None or not (spells_cast(before[index + 1:-1], before[:index]) or re.search(
             r"\b(?:if|while|for|switch)\s*$", before[:index]))
     word = re.search(r"\w+$", before)
     return bool(word and word.group() not in {"return", "case", "else", "do", "sizeof", "_Alignof"})
@@ -860,8 +865,20 @@ def check_face(name, code, problems, model_names):
             problems.append(f"{name}: entry point {function} not found")
             continue
         for call in calls:
-            if not re.search(rf"\b{call}\s*\(", found[function][4]):
+            if not has_call(found[function][4], call):
                 problems.append(f"{name}: {function} does not call {call} (read_planning.c)")
+
+
+def has_call(body, name):
+    """Recognize a call, not a block-local prototype under the same name."""
+    for occurrence in re.finditer(rf"\b{name}\s*\(", body):
+        offset = occurrence.start()
+        boundary = max(body.rfind(delimiter, 0, offset) for delimiter in ";{}") + 1
+        prefix = body[boundary:offset]
+        declared = re.fullmatch(r"\s*(?:[^\W\d]\w*\s+)+\**\s*", prefix)
+        if not declared or re.match(r"\s*(?:return|case|else|do)\b", prefix):
+            return True
+    return False
 
 
 def check_other(name, code, problems, registered, model_names):
@@ -1061,29 +1078,45 @@ def file_scope_tags(declarations):
     for declaration in declarations:
         if match := REFERENCED_TAG.match(declaration):
             tags.add(match.group(1))
-        # Bounds on a file-scope array are outside parameter-list scope.
-        for declarator in split_top_level(declaration, ","):
-            start = 0
-            while suffix := re.search(r"[\[(=]", declarator[start:]):
-                char = suffix.group()
-                at = start + suffix.start()
-                if char == "=":
-                    tags.update(expression_tags(declarator[at + 1:]))
-                    break
-                start = matching(declarator, at, char, "]" if char == "[" else ")")
-                if char == "[":
-                    tags.update(expression_tags(declarator[at + 1:start - 1]))
+        if re.match(r"\s*(?:_Static_assert|static_assert|StaticAssertDecl)\s*\(", declaration):
+            tags.update(expression_tags(declaration))
+        else:
+            for declarator in split_top_level(declaration, ","):
+                tags.update(declarator_tags(declarator))
+    return tags
+
+
+def declarator_tags(declarator):
+    """Bounds and initializers can declare tags; prototype parameters do not."""
+    tags, start = set(), 0
+    while suffix := re.search(r"[\[(=]", declarator[start:]):
+        char = suffix.group()
+        at = start + suffix.start()
+        if char == "=":
+            tags.update(expression_tags(declarator[at + 1:]))
+            break
+        start = matching(declarator, at, char, "]" if char == "[" else ")")
+        content = declarator[at + 1:start - 1]
+        if char == "[":
+            tags.update(expression_tags(content))
+        elif re.match(r"\s*(?:\(\s*)*\*", content):
+            tags.update(declarator_tags(content))
     return tags
 
 
 def expression_tags(expression):
     """Tags in type operands, excluding parameters of function pointer types."""
     chunks, start = [], 0
-    while prototype := re.search(r"\(\s*(?:\(\s*)*\*[^()]*\)(?:\s*\))*\s*\(", expression[start:]):
-        parameters = start + prototype.end() - 1
-        chunks.append(expression[start:parameters])
-        start = matching(expression, parameters, "(", ")")
-        chunks.append(" ")
+    search = 0
+    while pointer := re.search(r"\(\s*(?:\(\s*)*\*", expression[search:]):
+        opener = search + pointer.start()
+        end = matching(expression, opener, "(", ")")
+        after = expression[end:].lstrip()
+        search = end
+        if after.startswith("("):
+            parameters = len(expression) - len(after)
+            chunks.append(expression[start:parameters])
+            start = search = matching(expression, parameters, "(", ")")
     scan = "".join(chunks) + expression[start:]
     names = set(re.findall(TAG_NAME, scan))
     for enum in re.finditer(r"\benum(?:\s+[^\W\d]\w*)?\s*\{", scan):
@@ -1117,13 +1150,15 @@ def imported_tags(root, model_header, include_specs, wanted, visited):
                 resolved = Path(target).resolve()
                 if not any(resolved.is_relative_to(base) for base in allowed):
                     break  # This existing header won; do not read a different file.
-                if resolved not in visited:
-                    visited.add(resolved)
+                path = Path(target)
+                identity = (resolved, path.parent.resolve())
+                if identity not in visited:
+                    visited.add(identity)
                     text = resolved.read_text(encoding="utf-8-sig")
                     code = code_only(splice(text))
                     _, _, references = header_declarations(code)
                     imported.update(references & wanted)
-                    pending.append((resolved, includes_of(text, code)))
+                    pending.append((path, includes_of(text, code)))
                 break
     return imported
 
@@ -1139,7 +1174,7 @@ def _model_names(root):
     for declaration in declarations:
         names.update(_declared_names(declaration))
     wanted = references - names
-    imported, visited = set(), {path.resolve()}
+    imported, visited = set(), {(path.resolve(), path.parent.resolve())}
     for spec in includes_of(text, code):
         if not wanted - imported:
             break
@@ -1165,6 +1200,29 @@ def includes_of(text, code):
     return found
 
 
+def traverses_directory(path, directory):
+    """Walk an existing path, preserving traversal inside symlink targets."""
+    root, *parts = Path(path).parts
+    pending, current = deque(parts), Path(root)
+    while pending:
+        part = pending.popleft()
+        if part == "..":
+            current = current.parent
+        else:
+            child = current / part
+            if child.is_symlink():
+                target = child.readlink()
+                parts = target.parts
+                if target.is_absolute():
+                    current, parts = Path(parts[0]), parts[1:]
+                pending.extendleft(reversed(parts))
+            else:
+                current = child
+        if current.is_relative_to(directory):
+            return True
+    return False
+
+
 def include_candidates(lake, root, header):
     """Read the literal path from the lakehouse directory first.
 
@@ -1175,9 +1233,7 @@ def include_candidates(lake, root, header):
     if not os.path.isabs(header):
         core_target = os.path.join(root, "src/include", header)
         if os.path.isfile(core_target):
-            real_lake = lake.resolve()
-            path = Path(core_target)
-            if any(Path(os.path.realpath(part)).is_relative_to(real_lake) for part in (path, *path.parents)):
+            if traverses_directory(core_target, lake.resolve()):
                 yield core_target
             return
         for parent in lake.parents:
