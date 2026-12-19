@@ -263,6 +263,7 @@ if __name__ == "__main__":
     try:
         run(name)
     finally:
+        # A failure before the operator role exists must not be masked by
+        # the teardown: report the first error, not a missing role.
         sql(admin, f"DROP DATABASE {name} WITH (FORCE)")
-        sql(admin, "DROP ROLE reenrol_reader")
-        sql(admin, "DROP ROLE reenrol_operator")
+        sql(admin, "DROP ROLE IF EXISTS reenrol_reader, reenrol_operator")

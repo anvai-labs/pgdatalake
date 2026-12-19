@@ -74,7 +74,7 @@ pins it; without the flush the scenario fails.
 
 2026-12-19 · A table whose reads stopped below a carrier a lost tail left is
 enrolled again, so its reads start from the lake's head
-(#PR; [04b, "A lost tail on a bound table"](modules/04b-scoped-send-admission.md#a-lost-tail-on-a-bound-table), stage 4;
+(#442; [04b, "A lost tail on a bound table"](modules/04b-scoped-send-admission.md#a-lost-tail-on-a-bound-table), stage 4;
 the [re-enrolment fixture](../../src/test/lakehouse/fixtures/publication-reenrol-check.py)).
 `lakehouse.reenrol_managed_capture` enrols a drained table as a new lineage
 at its first generation, anchored at the head the operator attests, in one
