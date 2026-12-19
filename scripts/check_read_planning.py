@@ -105,8 +105,8 @@ its reach, and for code review:
     allowlist guards separately) or a system header. An include's path is
     read from the lakehouse directory; the guard does not run the compiler's
     include search or resolve a literal `include_next` dependency. It consults
-    the checked-in core include root to avoid guessing an ancestor-relative
-    edge that would shadow a real header. For model tags only, literal local
+    the checked-in core include root for the fork, not arbitrary ancestor
+    directories. Stock searches the lakehouse directory separately. For model tags only, literal local
     includes can establish that a tag was already declared; this does not
     bring the imported code under the cost rules.
 
@@ -473,6 +473,9 @@ def core_name_tokens(code, patterns):
     tokens = []
     for pattern, called in patterns:
         for found in pattern.finditer(code):
+            if ((found.start() and ('A' + code[found.start() - 1]).isidentifier())
+                    or (found.end() < len(code) and ('A' + code[found.end()]).isidentifier())):
+                continue
             is_called = code[found.end():].lstrip().startswith("(")
             tokens.append((found.start(), called if is_called else "names", found.group(1)))
     return tokens
@@ -534,7 +537,7 @@ def follows_call_or_control(code, operator):
     if prefix.endswith("]"):
         return True
     word = re.search(r"\w+$", prefix)
-    return bool(word and word.group() not in {"return", "case", "else", "do", "_Generic"})
+    return bool(word and word.group() not in {"return", "case", "else", "do", "_Generic", "__extension__"})
 
 
 def ends_in_control_keyword(text):
@@ -725,8 +728,17 @@ def check_model_values(name, code, found, problems, *, header=False):
             return re.sub(r"[^\n]", " ", prefix) + match.group(1) + " "
         code = keep_cuts(wrapped.sub(unwrap, code), code)
         found = functions(code)
-    aggregates = [(body.end(), matching(code, body.end() - 1, "{", "}"))
-                  for body in AGGREGATE_BODY.finditer(code)]
+    initializers = without_decl_attributes(code, preserve_offsets=True)
+    aggregates = [(body.end(), matching(initializers, body.end() - 1, "{", "}"))
+                  for body in AGGREGATE_BODY.finditer(initializers)]
+    # A pointer first in a declaration does not make later declarators pointers.
+    for pointer in re.finditer(rf"{READ_COST_TYPE}\s*{TYPE_QUALIFIER}\*", initializers):
+        end = initializers.find(';', pointer.end())
+        parts = split_top_level(initializers[pointer.end():end], ',')
+        if any(re.match(rf"\s*{TYPE_QUALIFIER}(?!{QUALIFIER_WORD})\w+\s*(?:=|\[|$)", part)
+               for part in parts[1:]):
+            problems.append(f"{name}:{line_of(code, pointer.start())}: declares more than one "
+                            "LakehouseReadCost in one declaration; declare each on its own")
     for match in READ_COST_DECL.finditer(code):
         statement = code[max(code.rfind(char, 0, match.start()) for char in ";{}") + 1:match.start()]
         if any(start <= match.start() < end for start, end in aggregates):
@@ -754,7 +766,6 @@ def check_model_values(name, code, found, problems, *, header=False):
         if len(split_top_level(code[match.start():end if end >= 0 else len(code)], ",")) > 1:
             problems.append(f"{name}:{line_of(code, match.start())}: declares more than one "
                             f"LakehouseReadCost in one declaration; declare each on its own")
-    initializers = without_decl_attributes(code, preserve_offsets=True)
     for match in list(BAD_INIT.finditer(initializers)) + list(COMPOUND_LITERAL.finditer(initializers)):
         problems.append(f"{name}:{line_of(code, match.start())}: builds a "
                         f"LakehouseReadCost by hand; only {MODEL} (read_planning.c) "
@@ -875,8 +886,16 @@ def check_face(name, code, problems, model_names):
             written = re.compile(rf"(?=(?P<write>(?<![\w.>]){shape}\b(?:\s*\))*\s*(?:(?:\.|->)\s*\w+\s*)?"
                                  rf"(?:\s*\))*\s*(?P<op>{ASSIGNMENT}|\+\+|--)"
                                  rf"|(?:\+\+|--)[\s(]*{shape}\b))")
+            pointer = re.search(rf"\bLakehousePartialShape\s*{TYPE_QUALIFIER}\*+\s*{TYPE_QUALIFIER}{shape}\b",
+                                params + body)
             for write in written.finditer(params + body):
                 op = write.group("op")
+                if pointer and not op:
+                    # (++(ptr))->field increments the pointer; ++(ptr)->field writes the field.
+                    suffix = (params + body)[write.end('write'):]
+                    closes = write.group('write').count('(')
+                    if not re.match(rf"(?:\s*\)){{0,{closes}}}\s*->", suffix):
+                        continue
                 if op and follows_call_or_control(params + body, write.start("op")):
                     continue
                 problems.append(f"{function}: writes the partial shape {shape} "
@@ -894,7 +913,7 @@ def check_face(name, code, problems, model_names):
 
 def has_call(body, name):
     """Recognize a call, not a block-local prototype under the same name."""
-    body = without_decl_attributes(body)
+    body = re.sub(r"\b__extension__\b", " ", without_decl_attributes(body))
     for occurrence in re.finditer(rf"\b{name}\s*\(", body):
         offset = occurrence.start()
         boundary = max(body.rfind(delimiter, 0, offset) for delimiter in ";{}") + 1
@@ -904,7 +923,7 @@ def has_call(body, name):
         if len(parts) > 1 and re.fullmatch(r"[\s*(]*", parts[-1]):
             # A later declarator shares the first one's type specifiers.
             declared = re.match(r"\s*(?:[^\W\d]\w*\s+)+[*(\s]*[^\W\d]\w*", parts[0])
-        if not declared or re.match(r"\s*(?:if|while|for|switch|return|case|else|do|__extension__)\b", prefix):
+        if not declared or re.match(r"\s*(?:if|while|for|switch|return|case|else|do|sizeof|_Alignof)\b", prefix):
             return True
     return False
 
@@ -990,7 +1009,7 @@ DECL_MODIFIERS = {"const", "volatile", "restrict", "__restrict", "__restrict__",
 DECL_KEYWORDS = DECL_BUILTINS | DECL_MODIFIERS
 
 
-def without_decl_attributes(text, *, preserve_offsets=False):
+def without_decl_attributes(text, *, preserve_offsets=False, references=None, names=None):
     """Remove balanced attribute groups without hiding the declarator."""
     chunks, start = [], 0
     while found := DECL_ATTRIBUTE.search(text, start):
@@ -1000,6 +1019,8 @@ def without_decl_attributes(text, *, preserve_offsets=False):
                        opener, "]" if opener == "[" else ")")
         if specifier.startswith(("_Atomic", "typeof", "__typeof")):
             operand = text[found.end():end - 1].strip()
+            if references is not None and not re.match(r"(?:struct|union|enum)\b", operand):
+                references.update(expression_tags(operand, names))
             # Keep direct tag types intact, including nested member declarations.
             substitute = operand + " " if re.match(r"(?:struct|union|enum)\b", operand) else "int "
         else:
@@ -1114,7 +1135,10 @@ def header_declarations(code):
     """Collect declarations written in a header, without expanding macros."""
     text = DIRECTIVE.sub(" ", code)
     references = set()
-    declarations, names = strip_braces(without_decl_attributes(text), references)
+    operand_names = set()
+    text = without_decl_attributes(text, references=references, names=operand_names)
+    declarations, names = strip_braces(text, references)
+    names.update(operand_names)
     return declarations, names, references
 
 
@@ -1134,10 +1158,10 @@ def file_scope_tags(declarations, names):
 def declarator_tags(declarator, names):
     """Bounds and initializers can declare tags; prototype parameters do not."""
     tags, start = set(), 0
-    while suffix := re.search(r"[\[(=]", declarator[start:]):
+    while suffix := re.search(r"[\[(=:]", declarator[start:]):
         char = suffix.group()
         at = start + suffix.start()
-        if char == "=":
+        if char in "=:":
             tags.update(expression_tags(declarator[at + 1:], names))
             break
         start = matching(declarator, at, char, "]" if char == "[" else ")")
@@ -1154,18 +1178,20 @@ def declarator_tags(declarator, names):
 def expression_tags(expression, names):
     """Tags in type operands, excluding parameters of function pointer types."""
     chunks, start = [], 0
+    nested = set()
     search = 0
     while pointer := re.search(r"\(\s*(?:\(\s*)*\*", expression[search:]):
         opener = search + pointer.start()
         end = matching(expression, opener, "(", ")")
+        nested.update(expression_tags(expression[opener + 1:end - 1], names))
+        chunks.append(expression[start:opener])
         after = expression[end:].lstrip()
-        search = end
+        start = search = end
         if after.startswith("("):
             parameters = len(expression) - len(after)
-            chunks.append(expression[start:parameters])
             start = search = matching(expression, parameters, "(", ")")
     scan = "".join(chunks) + expression[start:]
-    tags = set(re.findall(tag_pattern(scan), scan))
+    tags = nested | set(re.findall(tag_pattern(scan), scan))
     for enum in re.finditer(r"\benum(?:\s+[^\W\d]\w*)?\s*\{", scan):
         end = matching(scan, enum.end() - 1, "{", "}")
         for item in split_top_level(scan[enum.end():end - 1], ","):
@@ -1174,13 +1200,15 @@ def expression_tags(expression, names):
     return tags
 
 
-def imported_tags(root, model_header, include_specs, wanted, visited):
+def imported_tags(root, model_header, include_specs, wanted, visited, cache, *, stock=False):
     """Find already visible tags through local literal includes only.
 
     This resolves the distinction between an opaque tag first declared by
     an object declaration and a reference to a tag from an included header.
     """
     roots = (root / "src/include", root / LAKE)
+    if stock:
+        roots = roots[::-1]  # Local overrides precede the core-header fallback.
     allowed = tuple(path.resolve() for path in roots)
     imported = set()
     pending = [(model_header, include_specs)]
@@ -1201,11 +1229,14 @@ def imported_tags(root, model_header, include_specs, wanted, visited):
                 identity = (resolved, path.parent.resolve())
                 if identity not in visited:
                     visited.add(identity)
-                    text = resolved.read_text(encoding="utf-8-sig")
-                    code = code_only(splice(text))
-                    _, _, references = header_declarations(code)
+                    if resolved not in cache:
+                        text = resolved.read_text(encoding="utf-8-sig")
+                        code = code_only(splice(text))
+                        _, _, references = header_declarations(code)
+                        cache[resolved] = references, tuple(includes_of(text, code))
+                    references, nested = cache[resolved]
                     imported.update(references & wanted)
-                    pending.append((path, includes_of(text, code)))
+                    pending.append((path, nested))
                 break
     return imported
 
@@ -1221,14 +1252,17 @@ def _model_names(root):
     for declaration in declarations:
         names.update(_declared_names(declaration))
     wanted = references - names
-    imported, visited = set(), {(path.resolve(), path.parent.resolve())}
-    for spec in includes_of(text, code):
-        if not wanted - imported:
-            break
-        offset, _, _, _ = spec
-        _, _, earlier = header_declarations(code[:offset])
-        imported.update(imported_tags(root, path, [spec], wanted - imported - earlier, visited))
-    return frozenset(names | (wanted - imported))
+    cache = {}
+    for stock in (False, True):
+        imported, visited = set(), {(path.resolve(), path.parent.resolve())}
+        for spec in includes_of(text, code):
+            if not wanted - imported:
+                break
+            offset, _, _, _ = spec
+            _, _, earlier = header_declarations(code[:offset])
+            imported.update(imported_tags(root, path, [spec], wanted - imported - earlier, visited, cache, stock=stock))
+        names.update(wanted - imported)
+    return frozenset(names)
 
 
 def includes_of(text, code):
@@ -1273,7 +1307,6 @@ def traverses_directory(path, directory):
 def include_candidates(lake, root, header, quoted):
     """Resolve literal paths using the known Meson include-root order.
 
-    Also recognize explicit lakehouse paths as spelled from an ancestor.
     Do not guess at arbitrary directories on the compiler's include path.
     """
     if quoted or os.path.isabs(header):
@@ -1281,19 +1314,12 @@ def include_candidates(lake, root, header, quoted):
     if not os.path.isabs(header):
         core_target = os.path.join(root, "src/include", header)
         if os.path.isfile(core_target):
-            if traverses_directory(core_target, lake.resolve()):
+            if (not Path(core_target).resolve().is_relative_to((root / 'src/include').resolve())
+                    or traverses_directory(core_target, lake.resolve())):
                 yield core_target
             return
         if not quoted:
             yield os.path.join(lake, header)
-        for parent in lake.parents:
-            if not parent.is_relative_to(root):
-                break
-            candidate = os.path.join(parent, header)
-            prefix = lake.relative_to(parent).parts
-            if (Path(header).parts[:len(prefix)] == prefix
-                    or Path(os.path.normpath(candidate)).is_relative_to(lake)):
-                yield candidate
 
 
 def check_includes(root, lake, sources, problems, *, stock=False):

@@ -479,7 +479,7 @@ spool(double rows)
         name = guard.SHARED[1]
         for form, header in (('#include "./lakehouse_fdw.h"', "lakehouse_fdw.h"),
                              ('#include "../lakehouse/lakehouse_fdw.h"', "lakehouse_fdw.h"),
-                             ("#  include <lakehouse/lakehouse_tableam.h>", "lakehouse_tableam.h"),
+                             ("#  include <../lakehouse/lakehouse_tableam.h>", "lakehouse_tableam.h"),
                              ('#if 0\n#include "lakehouse_fdw.h"\n#endif', "lakehouse_fdw.h")):
             self.write(name, SHARED_H + form + "\n")
             self.assertEqual(self.problems(), [f"{name}: includes face header {header}"], form)
@@ -1015,16 +1015,15 @@ spool(double rows)
             self.assertEqual(len(problems), 1, (form, problems))
             self.assertTrue(problems[0].endswith("which is not one of the lakehouse directory's top-level files; this check reads only those"), (form, problems))
         self.write("managed_scan.c", MANAGED)
-        # Through the directory's own name, as an include path one level up
-        # resolves it, a top-level file is reached: the model still does not.
-        for form in ("#include <lakehouse/lakehouse_tableam.h>\n",
-                     "#include <access/lakehouse/lakehouse_fdw.h>\n"):
+        # Explicitly reach the ancestor from a real include root.
+        for form in ("#include <../lakehouse/lakehouse_tableam.h>\n",
+                     "#include <../../access/lakehouse/lakehouse_fdw.h>\n"):
             self.write(guard.SHARED[1], SHARED_H + form)
             target = "lakehouse_tableam.h" if "tableam" in form else "lakehouse_fdw.h"
             self.assertEqual(self.problems(), [f"read_planning.h: includes face header {target}"], form)
         # Through another top-level file, reached the same way.
         self.write("lakehouse_mid.h", '#include "lakehouse_fdw.h"\n')
-        for form in ("#include <lakehouse/lakehouse_mid.h>\n", "#include <access/lakehouse/lakehouse_mid.h>\n",
+        for form in ("#include <../lakehouse/lakehouse_mid.h>\n", "#include <../../access/lakehouse/lakehouse_mid.h>\n",
                      "#include \"./lakehouse_mid.h\"\n", "#include \"lakehouse_mid.h\"\n"):
             self.write(guard.SHARED[1], SHARED_H + form)
             self.assertEqual(self.problems(), [
@@ -1063,7 +1062,7 @@ spool(double rows)
             with self.subTest(operand=operand):
                 self.write(guard.SHARED[1], SHARED_H + f"#include {operand}\n")
                 self.assert_flagged(f"includes {operand[1:-1]}, which is not one")
-        self.write(guard.SHARED[1], SHARED_H + '#include <access/lakehouse/stock/../lakehouse_fdw.h>\n')
+        self.write(guard.SHARED[1], SHARED_H + '#include <../../access/lakehouse/stock/../lakehouse_fdw.h>\n')
         self.assert_flagged("includes face header lakehouse_fdw.h")
         (self.lake / "face_alias.h").unlink()
         self.write(guard.SHARED[1], SHARED_H + '#include "lakehouse_fdw.h/"\n')
@@ -1121,8 +1120,8 @@ spool(double rows)
     def test_ancestor_include_checks_symlinks_before_lexical_normalization(self):
         (self.lake / "stock" / "deep").mkdir(parents=True)
         (self.lake / "alias").symlink_to("stock/deep", target_is_directory=True)
-        self.append(guard.SHARED[1], "#include <lakehouse/alias/../../lakehouse_fdw.h>\n")
-        self.assert_flagged("includes lakehouse/alias/../../lakehouse_fdw.h, which is not one")
+        self.append(guard.SHARED[1], "#include <../lakehouse/alias/../../lakehouse_fdw.h>\n")
+        self.assert_flagged("includes ../lakehouse/alias/../../lakehouse_fdw.h, which is not one")
 
     def test_core_include_root_takes_precedence_over_ancestor_guess(self):
         core_header = self.root / "src/include/access/lakehouse/lakehouse_fdw.h"
@@ -1372,6 +1371,48 @@ spool(double rows)
         self.assert_flagged("lakehouse_managed_rel_size does not call lakehouse_read_size")
         self.write("managed_scan.c", MANAGED.replace(original, original.replace("(void)", "__extension__")))
         self.assertEqual(self.problems(), [])
+
+    def test_only_real_roots_resolve_includes_and_core_relays_cannot_escape(self):
+        (self.root / 'src/include').mkdir()
+        self.append(guard.SHARED[1], '#if __has_include("lakehouse/lakehouse_fdw.h")\n'
+                    '#include "lakehouse/lakehouse_fdw.h"\n#endif\n')
+        self.assertEqual(self.problems(), [])
+        (self.lake.parent / 'read_probe.h').write_text('#include "lakehouse/lakehouse_fdw.h"\n')
+        self.append(guard.SHARED[1], '#include <../backend/access/read_probe.h>\n')
+        self.assert_flagged('includes ../backend/access/read_probe.h, which is not one')
+
+    def test_fork_import_does_not_hide_stock_tag(self):
+        core = self.root / 'src/include'
+        core.mkdir()
+        (core / 'tag_support.h').write_text('struct ModelHandle;\n')
+        self.write('tag_support.h', '/* stock */\n')
+        self.append(guard.SHARED[1], '#include <tag_support.h>\nextern struct ModelHandle *handle;\n')
+        self.assertIn('ModelHandle', guard._model_names(self.root))
+
+    def test_bit_fields_typeof_and_nested_prototype_scope(self):
+        self.append(guard.SHARED[1], 'struct Container { unsigned flag : (sizeof(struct ModelWidth *) > 0); };\n'
+                    'extern __typeof__(sizeof(struct WidthTag *)) width;\n'
+                    'extern int extent[sizeof(void (*[sizeof(void (*)(struct PrototypeOnly *))])(void))];\n')
+        self.assertEqual(guard._model_names(self.root), {'Container', 'ModelWidth', 'WidthTag', 'width', 'extent'})
+
+    def test_extension_declarations_and_comma_expressions(self):
+        self.assertFalse(guard.has_call('__extension__ extern bool size(int);', 'size'))
+        self.assertTrue(guard.has_call('sizeof (int), size(root);', 'size'))
+
+    def test_mixed_cost_declarations_and_packed_members(self):
+        self.append('managed_scan.c', '\nvoid make(void) { LakehouseReadCost *other, fake = {0, 1}; '
+                    'struct __attribute__((packed)) Holder { LakehouseReadCost value; } holder = {{0, 1}}; }\n')
+        self.assert_flagged('declares more than one', 'may not embed a LakehouseReadCost')
+
+    def test_extension_write_and_shape_pointer_read(self):
+        self.append('managed_scan.c', '\nstatic int\nprobe(LakehousePartialShape *shapes)\n{\n'
+                    '\tstatic double cpu_tuple_cost\u0332;\n\treturn (++(shapes))->workers;\n}\n')
+        self.assertEqual(self.problems(), [])
+        self.append('managed_scan.c', '\nstatic void\nchange(LakehousePartialShape *shapes)\n{\n'
+                    '\t++(shapes)->workers;\n}\n')
+        self.assert_flagged('writes the partial shape shapes')
+        self.append('managed_scan.c', '\nvoid increment(Path *p) { __extension__ (p->total_cost)++; }\n')
+        self.assert_flagged("changes total_cost with '++'")
 
     def test_enumerator_expressions_declare_tags_and_nested_enumerators(self):
         declaration = 'enum ModelMode { MODEL_MODE = sizeof(struct ModeExtent *) + sizeof(enum { MODEL_UNIT = 1 }) };\n'
