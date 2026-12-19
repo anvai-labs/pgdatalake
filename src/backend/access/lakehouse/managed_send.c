@@ -463,17 +463,42 @@ typedef enum CarrierAdoptionRecord
 #define ADOPTION_FUNCTION \
 	"SELECT to_regprocedure('lakehouse.adopt_carried_members(uuid,bigint,bigint,bigint[])') IS NOT NULL"
 
-/* Below 0.4 no dispatch can adopt, so neither reports an adoption. */
+/*
+ * Below 0.4 no dispatch can adopt, so neither reports an adoption. A
+ * dispatch holds the operation first, through the recorder 0.3 already has:
+ * left dispatchable, a retry after the carrier expired would send the claim
+ * whole, the hazard a refusal's hold closed. `held` says whether it did; the
+ * diagnostic records nothing and passes REFUSAL_NOT_ATTEMPTED.
+ */
 static void
-raise_adoption_unavailable(const PgDatalakeNativeSendProposal *proposal)
+raise_adoption_unavailable(const PgDatalakeNativeSendProposal *proposal,
+						   CarrierRefusalRecord held)
 {
+	const char *what_next;
+
+	switch (held)
+	{
+		case REFUSAL_HELD:
+			what_next = "The operation is held, as a refusal at 0.3 holds it, "
+				"until the extension is updated and "
+				"lakehouse.release_publication_refusal releases it.";
+			break;
+		case REFUSAL_DECLINED:
+			what_next = "The operation or its approval changed during the "
+				"dispatch, so no hold was recorded.";
+			break;
+		default:
+			what_next = "Nothing was recorded.";
+			break;
+	}
 	ereport(ERROR,
 			(errcode(ERRCODE_UNDEFINED_FUNCTION),
 			 errmsg("managed publication adoption requires extension 0.4"),
 			 errdetail("Snapshot %s on main already holds %zu member(s) of this claim, so nothing is sent. "
-					   "The database has no lakehouse.adopt_carried_members: nothing was adopted; "
-					   "update the extension and dispatch again.",
-					   psprintf(INT64_FORMAT, proposal->snapshot), proposal->adopted_len)));
+					   "The database has no lakehouse.adopt_carried_members, so nothing was adopted. "
+					   "%s Update the extension and dispatch again.",
+					   psprintf(INT64_FORMAT, proposal->snapshot), proposal->adopted_len,
+					   what_next)));
 }
 
 /* Whether the database is at extension 0.4 or later. Records nothing. */
@@ -766,7 +791,16 @@ lakehouse_managed_send_hold_main(Datum main_arg)
 
 					/* The receipt names an adoption only the ledger made. */
 					if (recorded == ADOPTION_UNAVAILABLE)
-						raise_adoption_unavailable(&proposal);
+					{
+						/*
+						 * The cut stays a refusal: 0.3's recorder holds the
+						 * operation, so a retry cannot send the claim whole
+						 * once the carrier has expired.
+						 */
+						CarrierRefusalRecord held = record_carrier_refusal(hold, proposal.snapshot);
+
+						raise_adoption_unavailable(&proposal, held);
+					}
 					if (recorded == ADOPTION_DECLINED)
 						ereport(ERROR,
 								(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
@@ -787,7 +821,7 @@ lakehouse_managed_send_hold_main(Datum main_arg)
 				CHECK_FOR_INTERRUPTS();
 				/* Below 0.4 no dispatch could adopt: the diagnostic says so. */
 				if (proposal.adopted && !adoption_available())
-					raise_adoption_unavailable(&proposal);
+					raise_adoption_unavailable(&proposal, REFUSAL_NOT_ATTEMPTED);
 				outcome = proposal.carried ? MANAGED_SEND_CARRIED :
 					proposal.adopted ? MANAGED_SEND_ADOPTED :
 					MANAGED_SEND_PREPARED_DISCARDED;

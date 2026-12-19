@@ -369,7 +369,7 @@ stage 3 below, as the fifth:
 
 | The tail ends | The ledger afterwards | Outcome at `0.1` | Outcome from `0.2` | Outcome from `0.4` |
 | --- | --- | --- | --- | --- |
-| before L1 | The segments are gone with the tail and their ids are issued again | The carrier has no local evidence; the rows are sent again only if the application re-applies them | Every later send to the table is refused by name until the operator recovers it | A member the carrier lists with its own digest is adopted there; a claim of rows the carrier does not hold is sent, building on it |
+| before L1 | The segments are gone with the tail and their ids are issued again | The carrier has no local evidence; the rows are sent again only if the application re-applies them | Every later send to the table is refused by name until the operator recovers it | A member the carrier lists with its own digest is adopted there; a claim of members the carrier does not list is sent, building on it, and rows the application re-applies under a new segment id go to the lake again |
 | between L1 and L2 | The segments are present and unclaimed | A new claim sends them again: duplicate rows | A new claim of exactly the carrier's members is confirmed at the carrier with no send; any other claim is refused by name | A claim of exactly the carrier's members is confirmed there; a cut claim has the members the carrier holds adopted there and is released, and the remainder is claimed and sent beside it |
 | between L2 and L3 | The claim is present and its attempt is not | The dispatcher sends the operation again: duplicate rows | The claim is confirmed at the carrier with no send | Unchanged |
 | between L3 and L4 | The attempt is present | Lookup reconciliation finalizes it | Unchanged | Unchanged |
@@ -537,9 +537,13 @@ lineages of one database on one remote table, which stamp with one
 ledger: a lineage enrolled without an anchor on a table that carries an
 earlier lineage's stamped carriers sends its first publication on top of
 them, as it did at `0.1`, and a lineage that still publishes below a
-later lineage's carriers keeps publishing above them. No row is sent
+later lineage's carriers keeps publishing above them. No member is sent
 twice, because a carrier that holds none of the claim's members holds
-none of its rows. Nothing refuses or reports it. Once either lineage
+none of them. Rows are not the measure: after a restore an application
+that re-applies the same rows under a new segment id makes members the
+carrier does not list, and they are sent again as new rows, as
+[03](03-managed-visibility.md#a-ledger-rewound-under-its-identity-2026-12-17)
+says of a reissued id. Nothing refuses or reports it. Once either lineage
 publishes above the other's carrier, a lineage with an
 anchor reads below it, on the overlay, until the
 overlay passes a limit (the paragraph on reads, above). Two lineages
@@ -548,8 +552,9 @@ Until [04a](04a-publisher-recovery.md)'s prerequisite holds, a ledger with
 all send intents and single-writer fencing, the table keeps one writer by
 the operator's discipline: every
 other lineage drains its staged rows and stops publishing to it before a
-new one is enrolled with its anchor at the current head, and from `0.5`
-`lakehouse.reenrol_managed_capture` retires the old lineage itself. A
+new one is enrolled with its anchor at the current head. Stage 4 below,
+re-enrolment, is proposed to retire the old lineage itself; it is not
+built here. A
 carrier without the stamps, with another ledger's, or with malformed
 lists is refused as before.
 
@@ -654,20 +659,27 @@ carries it.
 - **The dispatcher.** The native dispatch records the adoption in its own
   transaction and receipts `{"status":"adopted","snapshot_id":C,
   "members":n}` only once the ledger has made it. A database still at
-  `0.3` has no function to adopt with, so there the dispatch raises
-  `42883`, "managed publication adoption requires extension 0.4", names
-  the carrier in its detail and changes nothing; the update to `0.4` and a
-  new dispatch adopt. When the ledger declines, because the operation or
-  its approval changed during the dispatch or the role's grant expired, the
-  dispatch raises `55000`, "managed publication adoption was declined:
-  nothing was adopted", and the next dispatch judges `main` again. The
-  prepare-only diagnostic reports the adoption a dispatch would make and
-  records nothing, and raises the `42883` error below `0.4`. The Rust
-  worker library reports the members and leaves the adoption to the ledger
-  built on it; the reference ledger performs it and fails the dispatch when
-  the ledger declines.
-- **A hold from before `0.4`.** A cut carrier refused at `0.3` left its
-  operation held. After the update the operator releases it with
+  `0.3` has no function to adopt with, so there a dispatch adopts nothing:
+  it raises `42883`, "managed publication adoption requires extension
+  0.4", names the carrier in its detail, and holds the operation through
+  the recorder `0.3` already has. Left dispatchable, a retry after the
+  carrier left the retained metadata would send the claim whole, the
+  hazard a refusal's hold closed. The hold outlives the update to `0.4`:
+  the operator releases it with `lakehouse.release_publication_refusal`,
+  and the next dispatch adopts. When the ledger declines, because the
+  operation or its approval changed during the dispatch or the role's
+  grant expired, the dispatch raises `55000`, "managed publication
+  adoption was declined: nothing was adopted", and the next dispatch
+  judges `main` again. The prepare-only diagnostic at `0.4` reports the
+  adoption a dispatch would make,
+  `{"status":"adopted","carried_snapshot":C,"members":n}`, and records
+  nothing; below `0.4` it raises the same `42883` and records nothing. The
+  Rust worker library reports the members and leaves the adoption to the
+  ledger built on it; the reference ledger performs it and fails the
+  dispatch when the ledger declines.
+- **A hold from before `0.4`.** A cut carrier refused at `0.3`, by binaries
+  at `0.3` or by later binaries ahead of the extension, left its operation
+  held. After the update the operator releases it with
   `lakehouse.release_publication_refusal`, and the next dispatch adopts.
 
 Acceptance. The
@@ -719,8 +731,11 @@ claim's two members is adopted at the carrier, the claim is released with
 no attempt and no recency row, discovery offers the remainder, a new claim
 sends it beside the carrier, and the table holds each row once. The same
 scenario stays at `0.3` until the cut: there the diagnostic and a dispatch
-raise `42883` and the claim is as it was, and the update to `0.4` lets the
-dispatch adopt. After the update a role whose grant expired adopts nothing
+raise `42883` and nothing is adopted, the dispatch holds the claim as a
+refusal at `0.3` does, and after the update to `0.4` the hold refuses a
+dispatch with no catalog request until the operator releases it. At `0.4`
+the diagnostic reports the adoption a dispatch would make and records
+nothing. After the update a role whose grant expired adopts nothing
 where the same call with the grant standing adopts, and a dispatch whose
 claim advanced during the judge's catalog read reports the decline with
 the claim unchanged. The

@@ -86,7 +86,9 @@ carrier holding none of the claim's members is passed over, whichever
 lineage of this database left it, so two lineages of one database on one
 remote table are no longer parted by a refusal; one without this ledger's
 well-formed stamps is still refused. A dispatch reports an adoption only
-once the ledger made it. The carrier gets no attempt
+once the ledger made it: below 0.4 it adopts nothing and holds the
+operation, as a refusal at 0.3 does, until the extension is updated and
+the operator releases it. The carrier gets no attempt
 and is never certified, because it also holds rows the restore undid: reads
 stay below it until the table is re-enrolled. The extension moves to 0.4.
 

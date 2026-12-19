@@ -589,9 +589,13 @@ Bounds:
   digests) is foreign for a segment recovery kept when the batch also lost
   one. That kept segment is then sent again and its rows read twice.
 - The check is the legacy path's. A bound-transport attempt (04b) whose
-  claim was lost with the tail is not covered: its carriers name no ledger
-  and no segments, and a new claim sends the segments again. The bound read
-  then stays at its last certified pin below that carrier
+  claim was lost with the tail has its own rule: its carrier is judged
+  before the operation's first attempt, so a claim of exactly the
+  carrier's members is confirmed there with no send, and from extension
+  `0.4` a cut claim has the members the carrier holds adopted there and
+  only its remainder sent. A member a carrier of this ledger lists is not
+  sent again. The bound read still stays at its last certified pin below a
+  carrier no attempt certifies
   ([04b, "A lost tail on a bound table"](04b-scoped-send-admission.md#a-lost-tail-on-a-bound-table)).
 - Recovery does not move the segment identity past the lost stretch's ids.
   Reissued ids keep meeting the lost carriers until the identity passes

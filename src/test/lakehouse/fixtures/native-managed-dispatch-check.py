@@ -493,8 +493,7 @@ def lost_tail(db, role, lookup, op, first, late, binding, generation, snapshot, 
 
     # A database still at 0.3, with these binaries, has no function to adopt
     # with. Neither the prepare-only diagnostic nor a dispatch reports an
-    # adoption there: both say the extension is short, and the ledger is as
-    # it was until the extension is updated.
+    # adoption there: both say the extension is short and nothing is adopted.
     assert sql(db, "SELECT extversion FROM pg_extension WHERE extname = 'lakehouse'") == "0.3"
     assert pending() == untouched, pending()
     before_short = len(reads)
@@ -503,12 +502,46 @@ def lost_tail(db, role, lookup, op, first, late, binding, generation, snapshot, 
     assert short.returncode, short.stdout
     assert "ERROR:  42883: managed publication adoption requires extension 0.4" in short.stderr, short.stderr
     assert f"DETAIL:  Snapshot {snapshot} on main already holds 1 member(s) of this claim" in short.stderr, short.stderr
+    assert "Nothing was recorded." in short.stderr and "is held" not in short.stderr, short.stderr
     assert pending() == untouched, pending()
-    sql(db, dispatch(third, 2), error="42883")
+    # A dispatch is held there, as a refusal at 0.3 holds it. Left
+    # dispatchable, a retry after the carrier expired would send the claim
+    # whole: the cut must stay the hazard 0.3 closed, not become a new one,
+    # until the extension is updated.
+    held_dispatch = subprocess.run(PSQL + ["-d", db], text=True, capture_output=True, timeout=35,
+                                   input=dispatch(third, 2), env=dict(os.environ, PGAPPNAME="lost_tail"))
+    assert held_dispatch.returncode, held_dispatch.stdout
+    assert "ERROR:  42883: managed publication adoption requires extension 0.4" in held_dispatch.stderr, held_dispatch.stderr
+    assert (f"DETAIL:  Snapshot {snapshot} on main already holds 1 member(s) of this claim, so nothing is sent. "
+            "The database has no lakehouse.adopt_carried_members, so nothing was adopted. The operation is "
+            "held, as a refusal at 0.3 holds it, until the extension is updated and "
+            "lakehouse.release_publication_refusal releases it. Update the extension and dispatch again."
+            ) in held_dispatch.stderr, held_dispatch.stderr
     assert pending() == untouched, pending()
+    assert (mode(third), held()) == ("hold", str(snapshot))
     assert len(reads) - before_short == 2, reads[before_short:]
     sql(db, "ALTER EXTENSION lakehouse UPDATE TO '0.4'")
     assert sql(db, "SELECT extversion FROM pg_extension WHERE extname = 'lakehouse'") == "0.4"
+    # The hold outlives the update: a dispatch is refused as held before any
+    # catalog request, and only the operator's release lets the next dispatch
+    # adopt.
+    before_release = len(reads)
+    sql(db, dispatch(third, 2), error="55000")
+    assert len(reads) == before_release, reads[before_release:]
+    assert sql(db, f"SELECT lakehouse.release_publication_refusal('{third}')") == str(snapshot)
+    assert (mode(third), held()) == ("send", "-")
+
+    # At 0.4 the prepare-only diagnostic reports the adoption a dispatch would
+    # make, and records nothing.
+    before_diagnostic = len(reads)
+    diagnostic = subprocess.run(PSQL + ["-d", db], text=True, capture_output=True, timeout=35,
+                                input=f"SET ROLE {role}; SELECT {prepare.PREPARE}('{third}', 2);")
+    assert diagnostic.returncode == 0, diagnostic.stderr
+    assert json.loads(diagnostic.stdout) == {"status": "adopted", "carried_snapshot": str(snapshot),
+                                             "members": 1}, diagnostic.stdout
+    assert pending() == untouched, pending()
+    assert (mode(third), held()) == ("send", "-")
+    assert len(reads) - before_diagnostic == 1, reads[before_diagnostic:]
 
     # The adoption requires an unexpired grant, as the recorder does. It
     # verifies nothing, so that check is its only fence. Control first, in a
@@ -603,10 +636,11 @@ def lost_tail(db, role, lookup, op, first, late, binding, generation, snapshot, 
     # one lookup. One load for each refused send and for the prepare-only
     # diagnostic, none for the held one and none for the expired-grant probes,
     # one for the refusal's decline, one each for the diagnostic and the
-    # dispatch that found the extension short of 0.4, one for the adoption's
-    # decline, one for the adoption, and one for the remainder's send, which
-    # loads once and posts once.
-    assert (len(sends), len(lookups), len(reads) - loaded) == (13, 3, 16), (
+    # dispatch that found the extension short of 0.4, one for the diagnostic's
+    # report at 0.4 and none for the dispatch refused as held after the
+    # update, one for the adoption's decline, one for the adoption, and one
+    # for the remainder's send, which loads once and posts once.
+    assert (len(sends), len(lookups), len(reads) - loaded) == (14, 3, 17), (
         len(sends), len(lookups), len(reads) - loaded)
     assert len(posts) == shipped + 1, posts
     # Each row is in the table once: the adopted member came from the carrier
@@ -622,6 +656,7 @@ def lost_tail(db, role, lookup, op, first, late, binding, generation, snapshot, 
                       "standalone_authorization_refused": True, "outsider_locks_nothing": True,
                       "expired_grant_records_nothing": True, "decline_names_race": True,
                       "carrier_stamped": True, "extension_short_not_adopted": True,
+                      "extension_short_holds": True, "diagnostic_reports_adoption": True,
                       "expired_grant_adopts_nothing": True, "adoption_decline_reported": True,
                       "cut_adopted_members": 1, "remainder_sent_once": True,
                       "sample_count": 1}, sort_keys=True), flush=True)
