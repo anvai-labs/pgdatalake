@@ -78,9 +78,10 @@ re-enrolment change found unpinned
 the [re-enrolment fixture](../../src/test/lakehouse/fixtures/publication-reenrol-check.py)).
 A revoked and an expired read grant do not follow the table, of two native
 send approvals the receipt counts one to repeat, and a grant that cannot be
-given is processed before two grants that are carried, so the procedure goes
-on past a reported grant under either order. What follows keeps its expiry,
-and another table's approvals are neither counted nor carried. 04b and 06i
+given is read before two grants that are carried, so the procedure goes on
+past a reported grant; the pin still holds with the first two roles swapped.
+What follows keeps its expiry, and another table's read grant and approvals
+are neither carried nor counted. 04b and 06i
 say that the record's refusal of a stale head cannot order a proposal that
 names no sequence number, which the transport's own never do. No behaviour
 changes.

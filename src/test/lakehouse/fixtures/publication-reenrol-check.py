@@ -82,9 +82,9 @@ def run(db):
         SELECT lakehouse.grant_publication_send('{first}', '{PREFIX}', 'us-east-1');
         CREATE SERVER reenrol_credentials FOREIGN DATA WRAPPER lakehouse_publication_credentials;
         -- The stale reader is created first, so that its grant, which cannot
-        -- be given, is processed before the others. Two more grants are
-        -- carried after it whether or not that order holds: the loop must go
-        -- on past a reported grant, and past a carried one.
+        -- be given, is read before the others. Two more grants are carried
+        -- after it: the loop must go on past a reported grant, and past a
+        -- carried one. With the first two roles swapped the pin still holds.
         CREATE ROLE reenrol_stale_reader LOGIN;
         CREATE ROLE reenrol_reader LOGIN;
         CREATE ROLE reenrol_reader_two LOGIN;
@@ -109,10 +109,14 @@ def run(db):
         SELECT lakehouse.grant_managed_read('{first}', 'reenrol_stale_reader', umid, '{PREFIX}')
           FROM pg_user_mappings WHERE srvname = 'reenrol_credentials'
             AND usename = 'reenrol_stale_reader';
-        SELECT lakehouse.grant_managed_read('{first}', 'reenrol_reader', umid, '{PREFIX}')
+        -- The carried readers' grants run for two hours: a carry that gave
+        -- them the grant function's default of fifteen minutes is seen.
+        SELECT lakehouse.grant_managed_read('{first}', 'reenrol_reader', umid, '{PREFIX}',
+                                           'us-east-1', interval '2 hours')
           FROM pg_user_mappings WHERE srvname = 'reenrol_credentials'
             AND usename = 'reenrol_reader';
-        SELECT lakehouse.grant_managed_read('{first}', 'reenrol_reader_two', umid, '{PREFIX}')
+        SELECT lakehouse.grant_managed_read('{first}', 'reenrol_reader_two', umid, '{PREFIX}',
+                                           'us-east-1', interval '2 hours')
           FROM pg_user_mappings WHERE srvname = 'reenrol_credentials'
             AND usename = 'reenrol_reader_two';
         -- A revoked grant and an expired one must not follow the table.
@@ -154,10 +158,14 @@ def run(db):
         SELECT lakehouse.enroll_managed_capture_with_anchor('other', 'reenrol.other', '{SERVER}',
             '{uuid.uuid4()}', '{other}', '{uuid.uuid4()}', '{uuid.uuid4()}',
             's3://reenrol/other', 0, 0, {ANCHOR});
-        -- Another table's approvals stand beside these: the count and the
-        -- carry read this table's old binding alone. Its lookup approval is
-        -- another role's: the carry's key would swallow a duplicate of the
-        -- first table's role and hide a carry that reads every binding.
+        -- Another table's read grant and approvals stand beside these: each
+        -- carry and the count read this table's old binding alone. Its
+        -- lookup approval is another role's: the carry's key would swallow a
+        -- duplicate of the first table's role and hide a carry that reads
+        -- every binding.
+        SELECT lakehouse.grant_managed_read('{other}', 'reenrol_revoked_reader', umid, '{PREFIX}')
+          FROM pg_user_mappings WHERE srvname = 'reenrol_credentials'
+            AND usename = 'reenrol_revoked_reader';
         INSERT INTO lakehouse.publication_native_send_grants
         SELECT '{other}', umuser, umid, clock_timestamp() + interval '1 hour', '{{}}'::jsonb
           FROM pg_user_mappings WHERE srvname = 'reenrol_credentials' AND usename = 'reenrol_sender';
@@ -312,10 +320,13 @@ def run(db):
                       f"WHERE binding_id = '{first}' AND worker_role = 'reenrol_lookup'::regrole) "
                       f"FROM lakehouse.publication_lookup_grants WHERE binding_id = '{binding}'")
     assert carried == "t", carried
-    others = sql(db, f"SELECT (SELECT count(*) FROM lakehouse.publication_native_send_grants "
-                     f"WHERE binding_id = '{other}') + (SELECT count(*) FROM lakehouse.publication_lookup_grants "
+    others = sql(db, f"SELECT (SELECT count(*) FROM lakehouse.managed_read_grants "
+                     f"WHERE binding_id = '{other}' AND NOT revoked) "
+                     f"+ (SELECT count(*) FROM lakehouse.publication_native_send_grants "
+                     f"WHERE binding_id = '{other}') "
+                     f"+ (SELECT count(*) FROM lakehouse.publication_lookup_grants "
                      f"WHERE binding_id = '{other}')")
-    assert others == "2", others
+    assert others == "3", others
     sends = sql(db, "SELECT capture_binding_id || '|' || revoked::text "
                     f"FROM lakehouse.publication_send_grants WHERE capture_binding_id IN "
                     f"('{first}', '{binding}') ORDER BY capture_binding_id")
@@ -403,6 +414,7 @@ def run(db):
                       "lookup_grants_carried": 1, "send_grant_carried": True,
                       "revoked_and_expired_grants_left": True, "native_approvals_to_repeat": 1,
                       "two_grants_carried_past_a_reported_one": True, "expiry_kept": True,
+                      "other_binding_left_alone": True,
                       "old_rows_kept": True, "old_rows_invisible": True,
                       "new_capture_on_new_lineage": True, "stale_head_refused": True,
                       "uncarried_read_grant_reported": True,
