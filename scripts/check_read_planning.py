@@ -230,9 +230,9 @@ COMPOUND_OPERATOR = r"(?:<<|>>|[-+*/%&|^])"
 ASSIGNMENT = rf"{COMPOUND_OPERATOR}?=(?!=)"
 # A write to a member named startup_cost or total_cost, through -> or '.'.
 COST_WRITE = re.compile(
-    r"(?:->\s*|\.\s*)(startup_cost|total_cost)\s*"
+    r"(?:->\s*|\.\s*)(startup_cost|total_cost)\b(?:\s*\))*\s*"
     rf"(?:({ASSIGNMENT})\s*([^;]*);?|(\+\+|--))"
-    r"|(\+\+|--)\s*[\w.>\-\[\]]*?(?:->\s*|\.\s*)(startup_cost|total_cost)\b",
+    r"|(\+\+|--)[\s(]*[\w.>\-\[\]]*?(?:->\s*|\.\s*)(startup_cost|total_cost)\b",
     re.S)
 READ_COST_DECL = re.compile(r"\bLakehouseReadCost\s+(\w+)")
 SHAPE_DECL = re.compile(r"\bLakehousePartialShape\s+\**\s*(\w+)")
@@ -243,13 +243,13 @@ COMPOUND_LITERAL = re.compile(r"\(\s*LakehouseReadCost\s*\)\s*\{")
 MODEL_CALL = re.compile(r"\s*" + MODEL + r"\s*\(")
 # A directive starts with `#`, its digraph `%:` or its trigraph `??=`.
 DIRECTIVE_MARK = r"(?:#|%:|\?\?=)"
-DIRECTIVE_START = r"^[^\S\n]*(?P<mark>" + DIRECTIVE_MARK + r")"
-MACRO = re.compile(DIRECTIVE_START + r"[ \t]*define\b(?:[^\n\\]|\\.)*", re.M | re.S)
+DIRECTIVE_START = r"^[^\S\n]*(?P<mark>" + DIRECTIVE_MARK + r")[^\S\n]*"
+MACRO = re.compile(DIRECTIVE_START + r"define\b(?:[^\n\\]|\\.)*", re.M | re.S)
 ALIAS = re.compile(r"[\s()\d]*(?:startup_cost|total_cost|cost)[\s()]*")
 COST_MEMBER = re.compile(r"\b(startup_cost|total_cost)\b")
 PLAIN_ASSIGNMENT = re.compile(r"(?<![=!<>+\-*/%&|^])=(?!=)")
 DIRECTIVE = re.compile(DIRECTIVE_START + r"[^\n]*(?:\\\n[^\n]*)*", re.M)
-INCLUDE = re.compile(DIRECTIVE_START + r"[ \t]*include\b", re.M)
+INCLUDE = re.compile(DIRECTIVE_START + r"include\b", re.M)
 # A backslash-newline is a splice to C, which deletes it before tokenizing:
 # in a name, in an operator, between a macro's lines. The text is read with
 # every splice removed before any rule runs, so no rule has to know of one.
@@ -270,10 +270,14 @@ INCLUDE_SPACE = r"(?:[^\S\n]|/\*(?:[^*]|\*(?!/))*\*/)*"
 HEADER_NAME = r'(?:"([^"\n]+)"|<([^>\n]+)>)'
 HEADER_DIRECTIVE = re.compile(DIRECTIVE_MARK + INCLUDE_SPACE + r"include\b", re.S)
 HEADER_OPERAND = re.compile(INCLUDE_SPACE + HEADER_NAME, re.S)
+CONDITIONAL_DIRECTIVE = re.compile(DIRECTIVE_MARK + INCLUDE_SPACE + r"(?:if|elif)\b", re.S)
+HAS_INCLUDE = r"\b__has_include(?:_next)?\b"
+HEADER_PROBE = re.compile(HAS_INCLUDE + INCLUDE_SPACE + r"\(" + INCLUDE_SPACE
+                          + HEADER_NAME + INCLUDE_SPACE + r"\)", re.S)
 INCLUDED = re.compile(HEADER_OPERAND.pattern + INCLUDE_SPACE + r"(?://[^\n]*)?(?=\n|$)", re.S)
 TOKEN = re.compile(
     r'(?P<comment>//[^\n]*|/\*.*?\*/)|(?P<marker>' + DIRECTIVE_MARK
-    + r')|"(?:\\.|[^"\\\n])*"|\'(?:\\.|[^\'\\\n])*\'',
+    + r')|(?P<probe>' + HAS_INCLUDE + r')|"(?:\\.|[^"\\\n])*"|\'(?:\\.|[^\'\\\n])*\'',
     re.DOTALL,
 )
 # A function definition: the name, at the start of its line or after its
@@ -288,23 +292,33 @@ def code_only(text):
     Block comments are whitespace on the logical line, even when they span
     physical lines. Header-name tokens are recognized only in directives.
     """
-    chunks, start, at_line_start = [], 0, True
+    chunks, start, at_line_start, conditional = [], 0, True, False
     while token := TOKEN.search(text, start):
         before = text[start:token.start()]
         chunks.append(before)
         _, newline, tail = before.rpartition("\n")
         at_line_start = (bool(newline) or at_line_start) and not tail.strip()
+        conditional = conditional and not newline
         start = token.end()
         if token.group("comment"):
             chunks.append(" " * len(token.group()))
             continue
         if token.group("marker"):
+            if at_line_start:
+                conditional = bool(CONDITIONAL_DIRECTIVE.match(text, token.start()))
             header = HEADER_DIRECTIVE.match(text, token.start()) if at_line_start else None
             operand = HEADER_OPERAND.match(text, header.end()) if header else None
             if operand:
                 gap = header.end() - len("include") - start
                 chunks.append(token.group() + " " * gap + "include" + " " * (operand.end() - header.end()))
                 start = operand.end()
+            else:
+                chunks.append(token.group())
+        elif token.group("probe"):
+            probe = HEADER_PROBE.match(text, token.start()) if conditional else None
+            if probe:
+                start = probe.end()
+                chunks.append(" " * (start - token.start()))
             else:
                 chunks.append(token.group())
         else:
@@ -533,7 +547,7 @@ def check_macros(name, code, problems, model_names, setters=True):
             if found:
                 problems.append(f"{where}: a macro names {what} ({found.group(1)}); "
                                 f"read costs come from {MODEL} in read_planning.c")
-        if "##" in text:
+        if "##" in text or "%:%:" in text:
             problems.append(f"{where}: a macro pastes tokens; a cost name cannot be "
                             f"assembled here")
         if ALIAS.fullmatch(body):
@@ -679,8 +693,8 @@ def check_face(name, code, problems, model_names):
             problems.append(f"{name}:{line}: calls {MODEL} on {relation}, which is not a "
                             f"pointer parameter of its function; the model reads the "
                             f"relation the planner passed in")
-        inputs = re.compile(rf"(?<![\w.>]){relation}\s*->\s*(rows|pages|tuples)\s*"
-                            rf"(?:{ASSIGNMENT}|\+\+|--)|(?:\+\+|--)\s*{relation}\s*->\s*"
+        inputs = re.compile(rf"(?<![\w.>]){relation}\s*->\s*(rows|pages|tuples)\b(?:\s*\))*\s*"
+                            rf"(?:{ASSIGNMENT}|\+\+|--)|(?:\+\+|--)[\s(]*{relation}\s*->\s*"
                             rf"(rows|pages|tuples)\b")
         for write in inputs.finditer(code):
             problems.append(f"{name}:{line_of(code, write.start())}: writes "
@@ -769,7 +783,8 @@ def check_header(name, code, problems, model_names):
 
 
 DECL_TAG = re.compile(r"\b(struct|union|enum)(?:\s+([A-Za-z_]\w*))?\s*$")
-DECL_ATTRIBUTE = re.compile(r"\b(?:__attribute__|__declspec)\s*\(|\[\[")
+DECL_ATTRIBUTE = re.compile(r"\b(?:__attribute__|__declspec|pg_attribute_\w+|"
+                            r"_Atomic|(?:__)?typeof(?:__|_unqual)?)\s*\(|\[\[")
 DECL_WORD = re.compile(r"[A-Za-z_]\w*")
 DECL_BUILTINS = {"struct", "union", "enum", "void", "char", "int", "float", "double",
                  "signed", "unsigned", "short", "long", "_Bool", "_Complex"}
@@ -782,7 +797,9 @@ def without_decl_attributes(text):
     """Remove balanced attribute groups without hiding the declarator."""
     chunks, start = [], 0
     while found := DECL_ATTRIBUTE.search(text, start):
-        chunks.append(text[start:found.start()] + " ")
+        specifier = found.group().split("(")[0].strip()
+        substitute = "int " if specifier.startswith(("_Atomic", "typeof", "__typeof")) else " "
+        chunks.append(text[start:found.start()] + substitute)
         opener = found.group()[-1]
         start = matching(text, found.start() if opener == "[" else found.end() - 1,
                          opener, "]" if opener == "[" else ")")
@@ -824,7 +841,12 @@ def strip_braces(code):
                     # or enum constant defined in a member's type can be.
                     _, nested_names = strip_braces(body)
                     names.update(nested_names)
-            if not tag and has_parens and len(split_top_level(prefix, "=")) == 1:
+            if re.match(r"\s*CATALOG\s*\(", prefix):
+                # genbki.h supplies the struct specifier; its trailing
+                # typedef declarator is written after the catalog body.
+                current.clear()
+                has_parens = False
+            elif not tag and has_parens and len(split_top_level(prefix, "=")) == 1:
                 declarations.append(prefix)
                 current.clear()
                 has_parens = False
@@ -856,7 +878,7 @@ def _declarator_name(text, typed=True):
         tagged = any(word in {"struct", "union", "enum"} for word in words)
         built_in = any(word in DECL_BUILTINS for word in words)
         only_type = typed and len(identifiers) <= int(tagged or not built_in)
-        if inner.startswith(("*", "(")) or (only_type and DECL_WORD.fullmatch(inner)):
+        if inner.startswith(("*", "(")) or ((only_type or not identifiers) and DECL_WORD.fullmatch(inner)):
             return _declarator_name(inner, typed=False)
     return identifiers[-1] if identifiers else None
 
@@ -867,8 +889,8 @@ def _declared_names(declaration):
     declaration = declaration.strip()
     if re.match(r"(?:_Static_assert|static_assert|StaticAssertDecl)\s*\(", declaration):
         return names
-    for declarator in split_top_level(declaration, ","):
-        name = _declarator_name(split_top_level(declarator, "=")[0])
+    for index, declarator in enumerate(split_top_level(declaration, ",")):
+        name = _declarator_name(split_top_level(declarator, "=")[0], typed=index == 0)
         if name:
             names.add(name)
     return names
@@ -912,7 +934,9 @@ def include_candidates(lake, header):
     if not os.path.isabs(header):
         for parent in lake.parents:
             candidate = os.path.join(parent, header)
-            if Path(os.path.normpath(candidate)).is_relative_to(lake):
+            prefix = lake.relative_to(parent).parts
+            if (Path(header).parts[:len(prefix)] == prefix
+                    or Path(os.path.normpath(candidate)).is_relative_to(lake)):
                 yield candidate
 
 
@@ -977,7 +1001,9 @@ def check(root):
     problems = []
     sources = {}
     for path in sorted(lake.glob("*.c")) + sorted(lake.glob("*.h")):
-        if not path.is_symlink() and path.is_file():
+        if path.is_symlink():
+            problems.append(f"{path.name}: top-level lakehouse source is a symlink; only real files are read")
+        elif path.is_file():
             text = path.read_text()
             # Trigraphs are interpreted before splices, comments and strings.
             for found in TRIGRAPH.finditer(text):

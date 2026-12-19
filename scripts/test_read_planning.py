@@ -1064,6 +1064,7 @@ spool(double rows)
                 self.assert_flagged(f"includes {operand[1:-1]}, which is not one")
         self.write(guard.SHARED[1], SHARED_H + '#include <access/lakehouse/stock/../lakehouse_fdw.h>\n')
         self.assert_flagged("includes face header lakehouse_fdw.h")
+        (self.lake / "face_alias.h").unlink()
         self.write(guard.SHARED[1], SHARED_H + '#include "lakehouse_fdw.h/"\n')
         self.assertEqual(self.problems(), [])
 
@@ -1099,7 +1100,7 @@ spool(double rows)
         (self.lake / "stock").mkdir()
         (self.lake / "alias").symlink_to("stock", target_is_directory=True)
         (self.lake / "broken.h").symlink_to("not-present.h")
-        self.assertEqual(self.problems(), [])
+        self.assert_flagged("broken.h: top-level lakehouse source is a symlink")
         self.append(guard.SHARED[0], '#include "alias/../lakehouse.h"\n')
         self.assert_flagged("includes alias/../lakehouse.h, which is not one")
 
@@ -1109,6 +1110,39 @@ spool(double rows)
         (alternate / "src").symlink_to(self.root / "src", target_is_directory=True)
         self.append("managed_scan.c", '\n#include "lakehouse.h"\n')
         self.assertEqual(guard.check(alternate), [])
+
+    def test_build_inputs_cannot_be_symlinked(self):
+        (self.lake / "sub").mkdir()
+        self.write("sub/analyze_impl.c", "static double x = cpu_tuple_cost;\n")
+        (self.lake / "fdw_analyze.c").symlink_to("sub/analyze_impl.c")
+        self.assert_flagged("fdw_analyze.c: top-level lakehouse source is a symlink")
+
+    def test_ancestor_include_checks_symlinks_before_lexical_normalization(self):
+        (self.lake / "stock" / "deep").mkdir(parents=True)
+        (self.lake / "alias").symlink_to("stock/deep", target_is_directory=True)
+        self.append(guard.SHARED[1], "#include <lakehouse/alias/../../lakehouse_fdw.h>\n")
+        self.assert_flagged("includes lakehouse/alias/../../lakehouse_fdw.h, which is not one")
+
+    def test_include_probes_keep_header_operands_out_of_c_tokens(self):
+        self.write("cpu_tuple_cost.h", "/* harmless */\n")
+        self.append("managed_scan.c", "\n#if __has_include(<cpu_tuple_cost.h>)\n#endif\n")
+        self.assertEqual(self.problems(), [])
+        self.append(guard.SHARED[1], '#if __has_include(<absent/*pool/header.h>)\n#endif\n'
+                    '#include "lakehouse_fdw.h"\n/* ordinary comment */\n')
+        self.assertEqual(self.problems(), ["read_planning.h: includes face header lakehouse_fdw.h"])
+
+    def test_directive_whitespace_and_token_paste_digraph(self):
+        self.append(guard.SHARED[1], '#define PICK "lakehouse_fdw.h"\n#\finclude PICK\n'
+                    'extern int model_hook;\n')
+        self.append("managed_scan.c", "\n#\vdefine model_hook replacement\n"
+                    "#define JOIN(x, y) x %:%: y\n")
+        self.assert_flagged("includes something other than a quoted or bracketed header name",
+                            "a macro is named like the model's model_hook", "a macro pastes tokens")
+
+    def test_parenthesized_direct_lvalues_are_writes(self):
+        self.write("managed_scan.c", MANAGED.replace(PLAIN_WRITE, PLAIN_WRITE +
+                   "\t(rel->pages) |= 1;\n\t(path->total_cost) = 0;\n"))
+        self.assert_flagged("writes rel->pages, an input", "sets total_cost from '0'")
 
     def test_bitwise_and_shift_assignment_are_writes(self):
         for operator in ("<<=", ">>=", "&=", "|=", "^="):
@@ -1121,6 +1155,10 @@ spool(double rows)
 %:define irrelevant ignored
 static const bool model_flag = true, model_other = false;
 extern int model_counts[Max(3, 4)];
+extern int model_value, model_get(Oid), model_tick(void);
+extern _Atomic(int) model_state;
+pg_attribute_aligned(16) extern int model_aligned;
+CATALOG(lakehouse, 1247) BKI_BOOTSTRAP { int col; } FormData_lakehouse;
 extern int model_braced[sizeof((int[]){1, 2})];
 extern const struct ModelRecord *model_record;
 extern PlanningLimit (model_limit);
@@ -1139,6 +1177,7 @@ extern double model_after;
 """)
         self.assertEqual(guard._model_names(self.root), {
             "model_flag", "model_other", "model_counts", "model_abort", "model_hook",
+            "model_value", "model_get", "model_tick", "model_state", "model_aligned", "FormData_lakehouse",
             "model_braced", "model_record", "model_limit", "model_deprecated",
             "ModelContainer", "MODEL_MODE", "ModelDistinct", "ModelDistinctType",
             "model_function", "ModelTag", "MODEL_FIRST", "MODEL_SECOND", "ModelEnum",
