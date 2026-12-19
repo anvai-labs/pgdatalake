@@ -96,6 +96,8 @@ class ReadPlanningGuardTest(unittest.TestCase):
         self.write(guard.SHARED[0], SHARED_C)
         self.write(guard.SHARED[1], SHARED_H)
         self.write("lakehouse.h", "/* cpu_tuple_cost is core's */\n")
+        for header in guard.FACE_HEADERS:
+            self.write(header, "/* face header */\n")
         # The real registry describes the real tree (test_real_tree_passes
         # holds it exact); a miniature tree starts with none.
         self.registry = guard.PRICES_OTHER_WORK
@@ -1065,6 +1067,48 @@ spool(double rows)
         self.write(guard.SHARED[1], SHARED_H + '#include "lakehouse_fdw.h/"\n')
         self.assertEqual(self.problems(), [])
 
+    def test_include_recognition_respects_logical_directive_boundaries(self):
+        self.append("managed_scan.c", "\n#define PROBE(include) (sizeof #include < cpu_tuple_cost > 0)\n")
+        self.assert_flagged("a macro names a core cost setting (cpu_tuple_cost)")
+        self.write("managed_scan.c", MANAGED + "\n# /* gap\n*/ define lakehouse_read_size replace_size\n")
+        self.write(guard.SHARED[1], SHARED_H + "extern void lakehouse_read_size(void);\n")
+        self.assert_flagged("a macro is named like the model's lakehouse_read_size")
+        self.write("managed_scan.c", MANAGED)
+        self.write("cpu_tuple_cost.h", "/* harmless */\n")
+        (self.lake / "sub" / "*pool").mkdir(parents=True)
+        self.write(guard.SHARED[1], SHARED_H + "#/**/include <cpu_tuple_cost.h>\n"
+                   "#/**/include <sub/*pool/../../lakehouse.h>\n"
+                   '# /* gap\n*/ include "lakehouse_fdw.h"\n/* separate comment */\n')
+        self.assertEqual(self.problems(), ["read_planning.h: includes face header lakehouse_fdw.h"])
+        self.write(guard.SHARED[1], SHARED_H + '# /* gap\n*/ include <sub/*pool/file.h>\n')
+        self.write("sub/*pool/file.h", "/* unscanned file */\n")
+        self.assert_flagged("read_planning.h:2: includes sub/*pool/file.h")
+
+    def test_trigraphs_are_checked_before_comment_and_literal_masking(self):
+        self.append("managed_scan.c", '\n/* ??/ */\n#include <??!name.h>\n')
+        line = MANAGED.count("\n") + 2
+        self.assert_flagged(f"managed_scan.c:{line}: a trigraph sequence",
+                            f"managed_scan.c:{line + 1}: a trigraph sequence")
+
+    def test_include_does_not_invent_a_missing_face_dependency(self):
+        self.write(guard.SHARED[1], SHARED_H + '#include <lakehouse_fdw.h>\n')
+        (self.lake / "lakehouse_fdw.h").unlink()
+        self.assertEqual(self.problems(), [])
+
+    def test_include_checks_each_component_of_a_symlink_path(self):
+        (self.lake / "stock").mkdir()
+        (self.lake / "alias").symlink_to("stock", target_is_directory=True)
+        (self.lake / "broken.h").symlink_to("not-present.h")
+        self.assertEqual(self.problems(), [])
+        self.append(guard.SHARED[0], '#include "alias/../lakehouse.h"\n')
+        self.assert_flagged("includes alias/../lakehouse.h, which is not one")
+
+    def test_bitwise_and_shift_assignment_are_writes(self):
+        for operator in ("<<=", ">>=", "&=", "|=", "^="):
+            self.write("managed_scan.c", MANAGED.replace(
+                PLAIN_WRITE, PLAIN_WRITE + f"\trel->pages {operator} 1;\n"))
+            self.assert_flagged("writes rel->pages, an input")
+
     def test_model_names_exclude_bounds_initializers_and_attributes(self):
         self.write(guard.SHARED[1], SHARED_H + """
 %:define irrelevant ignored
@@ -1072,6 +1116,10 @@ static const bool model_flag = true, model_other = false;
 extern int model_counts[Max(3, 4)];
 extern int model_braced[sizeof((int[]){1, 2})];
 extern const struct ModelRecord *model_record;
+extern PlanningLimit (model_limit);
+[[deprecated]] extern int model_deprecated;
+typedef struct ModelContainer{enum { MODEL_MODE = 1 } mode;}ModelContainer;
+typedef struct ModelDistinct{int field;}ModelDistinctType;
 extern __attribute__((noreturn)) void model_abort(void);
 extern void (*const model_hook)(void);
 extern int (model_function)(void);
@@ -1084,7 +1132,8 @@ extern double model_after;
 """)
         self.assertEqual(guard._model_names(self.root), {
             "model_flag", "model_other", "model_counts", "model_abort", "model_hook",
-            "model_braced", "ModelRecord", "model_record",
+            "model_braced", "model_record", "model_limit", "model_deprecated",
+            "ModelContainer", "MODEL_MODE", "ModelDistinct", "ModelDistinctType",
             "model_function", "ModelTag", "MODEL_FIRST", "MODEL_SECOND", "ModelEnum",
             "model_inline", "model_after",
         })
@@ -1119,7 +1168,7 @@ extern double model_after;
         names = guard._model_names(self.root)
         self.assertEqual(names, {
             "lakehouse_plan_rows_scale", "lakehouse_plan_rows_max", "lakehouse_read_cost", "LakehousePages",
-            "LakehouseCounts", "LakehouseSizerFn", "LakehouseReadCost", "LakehouseNote", "LakehouseNotePtr",
+            "LakehouseCounts", "LakehouseSizerFn", "LakehouseReadCost", "LakehouseNotePtr",
             "lakehouse_size_hook", "lakehouse_str", "lakehouse_extra", "lakehouse_cmp", "lakehouse_int",
             "lakehouse_inline", "LakehouseOuter", "LakehouseTag", "lakehouse_no_extern", "lakehouse_get"})
         self.assertEqual(self.problems(), [])
