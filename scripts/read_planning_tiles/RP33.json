@@ -5,7 +5,7 @@
   "cases": {
     "parameter": {
       "reason": "A synthetic include forms an abstract prototype parameter.",
-      "status": "deferred",
+      "status": "promoted",
       "edits": [
         {
           "file": "read_planning.h",

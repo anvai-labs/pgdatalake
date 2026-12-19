@@ -1,5 +1,5 @@
 {
-  "title": "Face-local model definitions and whole-object writes",
+  "title": "Face-local model definitions",
   "severity": "Low",
   "issue": 443,
   "cases": {
@@ -23,39 +23,6 @@
       "known": [],
       "desired": [
         "managed_scan.c: lakehouse_managed_rel_size does not call lakehouse_read_size (read_planning.c)"
-      ]
-    },
-    "path": {
-      "reason": "A fixture assigns a whole path, costs included.",
-      "status": "deferred",
-      "edits": [
-        {
-          "file": "managed_scan.c",
-          "probe": "\tcpath->path = *other_path;\n\tcpath->path.startup_cost = cost.startup_cost;\n\tcpath->path.total_cost = cost.total_cost;\n",
-          "control": "\tcpath->path.total_cost = other_path->total_cost;\n\tcpath->path.startup_cost = cost.startup_cost;\n\tcpath->path.total_cost = cost.total_cost;\n",
-          "replace": "\tcpath->path.startup_cost = cost.startup_cost;\n\tcpath->path.total_cost = cost.total_cost;\n"
-        }
-      ],
-      "known": [],
-      "desired": [
-        "managed_scan.c:31: sets total_cost from 'other_path->total_cost', not from the model's cost"
-      ]
-    },
-    "relation": {
-      "reason": "A fixture assigns a whole relation, inputs included.",
-      "status": "deferred",
-      "edits": [
-        {
-          "file": "managed_scan.c",
-          "probe": "\t*rel = *other_rel;\n\tLakehouseReadCost cost = lakehouse_read_cost(rel->rows, rel->pages);\n",
-          "control": "\trel->rows = other_rel->rows;\n\tLakehouseReadCost cost = lakehouse_read_cost(rel->rows, rel->pages);\n",
-          "replace": "\tLakehouseReadCost cost = lakehouse_read_cost(rel->rows, rel->pages);\n"
-        }
-      ],
-      "known": [],
-      "desired": [
-        "managed_scan.c:10: writes rel->rows, an input of lakehouse_read_cost; the model reads the relation's own estimate",
-        "managed_scan.c:10: writes rel->rows, an input of lakehouse_read_cost; the model reads the relation's own estimate"
       ]
     }
   }

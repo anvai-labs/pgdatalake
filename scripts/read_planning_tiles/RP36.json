@@ -20,7 +20,7 @@
     },
     "inline": {
       "reason": "A GNU inline specifier is not the model function name.",
-      "status": "deferred",
+      "status": "promoted",
       "edits": [
         {
           "file": "read_planning.h",

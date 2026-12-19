@@ -5,7 +5,7 @@
   "cases": {
     "group": {
       "reason": "A grouped fixture designator resembles an abstract prototype and hides a tag.",
-      "status": "deferred",
+      "status": "promoted",
       "edits": [
         {
           "file": "read_planning.h",

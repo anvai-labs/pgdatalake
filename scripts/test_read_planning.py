@@ -1485,6 +1485,34 @@ spool(double rows)
             self.assertEqual(guard.ungroup_model_calls(source), source)
         self.assertEqual(guard.ungroup_model_calls(f'({name} ) (0, 0)'), f' {name}   (0, 0)')
 
+    def test_d6cf49b_restorations_keep_their_precise_boundaries(self):
+        # Prototype-scope tags stay out; a call through (*(&fn)) is not a type.
+        for extent, owned in (('sizeof(int (*)(struct Fresh *))', False),
+                              ('sizeof((int (*)(struct Fresh *))0)', False),
+                              ('sizeof((*(&fn))((struct Fresh *)0))', True)):
+            with self.subTest(extent=extent):
+                self.write(guard.SHARED[1], f'extern int (*fn)(void *);\nextern char extent[{extent}];\n')
+                self.assertEqual('Fresh' in guard._model_names(self.root), owned)
+        # GNU inline spellings are specifiers, not the declared name.
+        self.write(guard.SHARED[1], 'static __inline__ int (ReviewTag)(void) { return 0; }\n'
+                   'static __inline int (lakehouse_g)(void) { return 0; }\n')
+        names = guard._model_names(self.root)
+        self.assertTrue({'ReviewTag', 'lakehouse_g'} <= names)
+        self.assertFalse({'__inline__', '__inline'} & names)
+        # A fragment at file scope still declares its tag there.
+        self.write(guard.SHARED[1], '#include "helper.h"\nextern struct ProbeTag *model_hook;\n')
+        self.write('helper.h', 'extern int x;\n#include "param.h"\n y;\n')
+        self.write('param.h', 'struct ProbeTag { int n; } *\n')
+        self.write('other.h', '#define ProbeTag replacement\n')
+        self.assertEqual([p for p in self.problems() if 'ProbeTag' in p], [])
+        # Wrapper calls with a space are still calls when no typedef is in view.
+        original = '(void) lakehouse_read_size(root, rel, &managed_sizer, rte);'
+        for wrapper in ('wrapper (', 'Assert ('):
+            with self.subTest(wrapper=wrapper):
+                self.write('managed_scan.c', MANAGED.replace(original, wrapper + original[7:-1] + ');'))
+                self.assertNotIn('managed_scan.c: lakehouse_managed_rel_size does not call lakehouse_read_size '
+                                 '(read_planning.c)', self.problems())
+
     def test_gnu_dollar_identifier_is_one_model_name(self):
         self.append(guard.SHARED[1], 'extern int Model$State;\n')
         self.write('other.h', '#define Model$State replacement\n')

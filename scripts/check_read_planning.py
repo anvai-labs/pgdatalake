@@ -99,7 +99,9 @@ live: a call inside `#if 0`, `if (0)`, `sizeof(...)` or after an early return
 satisfies an entry point, and pricing there is refused like any other. Out of
 its reach, and for code review:
   - a pointer or memcpy to a cost or to the model's inputs (a data pointer:
-    a function's address is its name, and is refused);
+    a function's address is its name, and is refused), or an assignment of a
+    whole Path or RelOptInfo, which writes its cost or input members without
+    naming them;
   - which relation a model value was computed for: a cost is followed by its
     name and its members only, so a path can be given the model's cost of
     another relation;
@@ -1258,7 +1260,10 @@ def has_call(body, name):
         # A lone identifier before '(' may be a wrapper call with whitespace,
         # not a type. Grouped declarators of a prototype require a type context.
         if re.fullmatch(r'\s*[^\W\d]\w*\s+\(\s*', prefix) and prefix.split('(')[0].strip() not in DECL_KEYWORDS:
-            declared = False
+            word = prefix.split('(')[0].strip()
+            # A typedef name visible earlier in the body still declares.
+            typedef = re.search(rf"\btypedef\b[^;{{}}]*\b{re.escape(word)}\s*;", body[:offset])
+            declared = bool(typedef)
         if not declared or re.match(r"\s*(?:if|while|for|switch|return|case|else|do|sizeof|_Alignof)\b", prefix):
             return True
     return False
@@ -1344,7 +1349,7 @@ def identifier_pattern(text):
 DECL_BUILTINS = {"struct", "union", "enum", "void", "char", "int", "float", "double",
                  "signed", "unsigned", "short", "long", "_Bool", "_Complex"}
 DECL_MODIFIERS = {"const", "volatile", "restrict", "__restrict", "__restrict__", "_Atomic",
-                  "typedef", "extern", "static", "inline", "auto", "register", "_Thread_local",
+                  "typedef", "extern", "static", "inline", "__inline__", "__inline", "auto", "register", "_Thread_local",
                   "pg_attribute_returns_nonnull", "pg_attribute_hot", "pg_attribute_cold", "pg_always_inline", "pg_nodiscard", "pg_noinline", "pg_noreturn", "PGDLLIMPORT", "PGDLLEXPORT", "_Noreturn", "__extension__"}
 DECL_KEYWORDS = DECL_BUILTINS | DECL_MODIFIERS
 
@@ -1374,7 +1379,7 @@ def without_decl_attributes(text, *, preserve_offsets=False, keep_operands=False
             substitute = text[found.start():end]
         else:
             substitute = " "
-        if preserve_offsets:
+        if preserve_offsets and substitute != text[found.start():end]:
             substitute = re.sub(r"[^\n]", " ", text[found.start():end])
         chunks.append(text[start:found.start()] + substitute)
         start = end
@@ -1551,7 +1556,7 @@ def expression_tags(expression, names):
         # In an abstract type the pointer has no designator. (*fn)(args)
         # instead calls fn; declarations inside its arguments remain visible.
         inner = expression[opener + 1:end - 1]
-        designator = re.match(r"[\s(*]*\*\s*([^\W\d]\w*)", inner)
+        designator = re.match(r"[\s(*]*\*[\s(&*]*([^\W\d]\w*)", inner)
         if after.startswith("(") and (not designator or designator.group(1) in DECL_MODIFIERS):
             parameters = len(expression) - len(after)
             start = matching(expression, parameters, "(", ")")
@@ -1643,9 +1648,9 @@ def file_scope_includes(text, code):
     """Block-local includes contribute dependencies but not visible file tags."""
     statements = DIRECTIVE.sub(lambda match: ' ' * len(match.group()), code)
     # Record definitions do not introduce block scope for member tags.
-    statements = without_decl_attributes(statements, preserve_offsets=True)
+    statements = without_decl_attributes(statements, preserve_offsets=True, keep_operands=True)
     braces = re.finditer(rf'(?P<record>\b(?:struct|union|enum)(?:\s+{identifier_pattern(statements)})?\s*\{{)'
-                         r'|(?P<operand>\b(?:sizeof|_Alignof|alignof|__alignof__?|_Generic)\s*\((?:\s*\()*)|[(){}]', statements)
+                         r'|(?P<operand>\b(?:sizeof|_Alignof|alignof|__alignof__?|_Generic|(?:__)?typeof(?:__|_unqual)?)\s*\((?:\s*\()*)|[(){}]', statements)
     brace = next(braces, None)
     scopes = [True]
     for spec in includes_of(text, code):
