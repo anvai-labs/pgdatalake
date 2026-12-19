@@ -1264,6 +1264,24 @@ spool(double rows)
         self.assertEqual(opened.count("common.h"), 1)
         self.assertNotIn("outside.h", opened)
 
+    def test_include_edges_do_not_guess_the_checkout_parent(self):
+        prefix = f"{self.root.name}/{guard.LAKE}/lakehouse_fdw.h"
+        self.append(guard.SHARED[1], f"#if __has_include(<{prefix}>)\n#include <{prefix}>\n#endif\n")
+        self.assertEqual(self.problems(), [])
+
+    def test_tag_import_does_not_normalize_an_invalid_literal_operand(self):
+        self.write("tags.h", "struct ModelState;\n")
+        self.append(guard.SHARED[1], '#if __has_include("tags.h/")\n#include "tags.h/"\n#endif\n'
+                    'extern struct ModelState *model_state;\n')
+        self.assertIn("ModelState", guard._model_names(self.root))
+
+    def test_atomic_tag_declaration_is_not_erased(self):
+        self.write(guard.SHARED[1], SHARED_H + 'extern _Atomic(struct ModelState *) model_state;\n')
+        self.assertEqual(guard._model_names(self.root), {"ModelState", "model_state"})
+        self.write("tags.h", 'extern _Atomic(struct ModelState *) tag_value;\n')
+        self.write(guard.SHARED[1], SHARED_H + '#include "tags.h"\nextern struct ModelState *model_state;\n')
+        self.assertEqual(guard._model_names(self.root), {"model_state"})
+
     def test_imported_tag_lookup_distinguishes_quote_and_angle_headers(self):
         include = self.root / "src/include"
         (include / "support").mkdir(parents=True)
@@ -1285,16 +1303,28 @@ spool(double rows)
                        f"\t{code}\n}}\n")
             self.assert_flagged("changes total_cost with '++'")
 
+    def test_an_increment_can_write_a_call_result_but_not_its_arguments(self):
+        self.append("managed_scan.c", "\nstatic void\nupdate(Path *p)\n{\n"
+                    "\t*counter_for(p->total_cost) += 1;\n}\n")
+        self.assertEqual(self.problems(), [])
+        self.append("managed_scan.c", "\nstatic void\nupdate_cost(void)\n{\n"
+                    "\t++choose_path(get_index())->total_cost;\n}\n")
+        self.assert_flagged("changes total_cost with '++'")
+
     def test_constructing_costs_cannot_hide_behind_qualifiers_or_arrays(self):
         for declaration in ("LakehouseReadCost const fabricated = {1.0, 2.0};",
                             "return ((const LakehouseReadCost){1.0, 2.0}).total_cost;",
-                            "LakehouseReadCost fabricated[1] = {{1.0, 2.0}};"):
+                            "LakehouseReadCost fabricated[1] = {{1.0, 2.0}};",
+                            "return ((LakehouseReadCost)<%0, 1%>).total_cost;"):
             self.write("managed_scan.c", MANAGED + "\nstatic Cost\nfabricate(void)\n{\n"
                        f"\t{declaration}\n}}\n")
             self.assert_flagged("builds a LakehouseReadCost by hand")
+        self.append("managed_scan.c", "\nstatic void\narray_cost(void)\n{\n"
+                    "\tLakehouseReadCost made_up<:1:>;\n}\n")
+        self.assert_flagged("may not declare an array of model values")
         self.write("managed_scan.c", MANAGED)
         self.write("lakehouse.h", "typedef LakehouseReadCost ReadCostAlias;\n")
-        self.assert_flagged("may not alias the LakehouseReadCost type")
+        self.assertEqual(self.problems(), ["lakehouse.h:1: may not alias the LakehouseReadCost type"])
         self.write("lakehouse.h", "static inline Cost\nheader_cost(RelOptInfo *rel)\n{\n"
                    "\tLakehouseReadCost cost = lakehouse_read_cost(rel->rows, rel->pages);\n"
                    "\treturn cost.total_cost;\n}\n")
@@ -1304,6 +1334,15 @@ spool(double rows)
         self.write("managed_scan.c", MANAGED.replace(
             "\tif (lakehouse_read_partial_shape(rel, &shape))",
             "\t(shape.workers) = 1;\n\tif (lakehouse_read_partial_shape(rel, &shape))"))
+        self.assert_flagged("writes the partial shape shape")
+        self.write("managed_scan.c", MANAGED.replace("LakehousePartialShape shape;", "LakehousePartialShape volatile shape;")
+                   .replace("\tif (lakehouse_read_partial_shape", "\tshape.workers = 1;\n\tif (lakehouse_read_partial_shape"))
+        self.assert_flagged("writes the partial shape shape")
+        self.write("managed_scan.c", MANAGED.replace("\tif (lakehouse_read_partial_shape",
+                   "\tif (shape.workers)\n\t\t++count;\n\tif (lakehouse_read_partial_shape"))
+        self.assertEqual(self.problems(), [])
+        self.write("managed_scan.c", MANAGED.replace("\tif (lakehouse_read_partial_shape",
+                   "\t(shape.workers)++;\n\tif (lakehouse_read_partial_shape"))
         self.assert_flagged("writes the partial shape shape")
 
     def test_write_detection_keeps_offsets_and_real_postfix_writes(self):
@@ -1340,6 +1379,7 @@ extern _Alignas(GuardAlignment) int model_alignas;
 extern int model_digraph<:GuardCount:>;
 extern int Δmodel_hook;
 __extension__ extern int (model_extension);
+extern int model_setting __asm__("other_symbol");
 CATALOG(lakehouse, 1247) BKI_BOOTSTRAP { int col; } FormData_lakehouse;
 extern int model_braced[sizeof((int[]){1, 2})];
 #include "lakehouse.h"
@@ -1367,7 +1407,7 @@ extern double model_after;
         self.assertEqual(guard._model_names(self.root), {
             "model_flag", "model_other", "model_counts", "model_abort", "model_hook",
             "model_value", "model_get", "model_tick", "model_state", "model_aligned", "FormData_lakehouse",
-            "model_alignas", "model_digraph", "Δmodel_hook", "model_extension",
+            "model_alignas", "model_digraph", "Δmodel_hook", "model_extension", "model_setting",
             "model_braced", "model_record", "model_limit", "model_deprecated",
             "ModelOpaque", "model_opaque", "model_probe", "model_points", "model_nested",
             "MODEL_EMPTY", "MODEL_READY", "model_state_fn", "MODEL_OK", "model_enum_fn",

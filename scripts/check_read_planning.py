@@ -235,14 +235,15 @@ ASSIGNMENT = rf"{COMPOUND_OPERATOR}?=(?!=)"
 COST_WRITE = re.compile(
     r"(?:->\s*|\.\s*)(startup_cost|total_cost)\b(?:\s*\))*\s*"
     rf"(?:({ASSIGNMENT})\s*([^;]*);?|(\+\+|--))", re.S)
-PREFIX_RECEIVER = r"[A-Za-z_]\w*(?:\s*\))*"
+PREFIX_RECEIVER = r"[^\W\d]\w*(?:\s*\(\s*\))?(?:\s*\))*"
+PREFIX_NESTED = re.compile(r"\[|(?<=\w)\s*\(")
 PREFIX_COST_WRITE = re.compile(
     rf"(\+\+|--)[\s(*]*{PREFIX_RECEIVER}(?:\s*(?:->|\.)\s*{PREFIX_RECEIVER})*?"
     r"\s*(?:->|\.)\s*(startup_cost|total_cost)\b")
 TYPE_QUALIFIER = r"(?:(?:const|volatile|restrict|_Atomic)\b\s*)*"
 READ_COST_DECLARATOR = rf"\bLakehouseReadCost\b\s*{TYPE_QUALIFIER}(?:\(\s*)*(\w+)(?:\s*\))*"
 READ_COST_DECL = re.compile(READ_COST_DECLARATOR)
-SHAPE_DECL = re.compile(r"\bLakehousePartialShape\s+\**\s*(\w+)")
+SHAPE_DECL = re.compile(rf"\bLakehousePartialShape\b\s*{TYPE_QUALIFIER}\**\s*{TYPE_QUALIFIER}(\w+)")
 PARTIAL_COST = "lakehouse_read_cost_partial"
 PARTIAL_SHAPE = "lakehouse_read_partial_shape"
 BAD_INIT = re.compile(READ_COST_DECLARATOR + r"(?:\s*\[[^\]]*\])*\s*=(?!=)(?!\s*" + MODEL + r"\s*\()")
@@ -336,7 +337,10 @@ def code_only(text):
             chunks.append("@" + " " * (len(token.group()) - 1))
         at_line_start = False
     chunks.append(text[start:])
-    code = Spliced("".join(chunks))
+    masked = "".join(chunks)
+    for digraph, spelling in (("<:", "[ "), (":>", " ]"), ("<%", "{ "), ("%>", " }")):
+        masked = masked.replace(digraph, spelling)
+    code = Spliced(masked)
     code.cuts = getattr(text, "cuts", ())
     code.newlines = tuple(found.start() for found in re.finditer("\n", text))
     return code
@@ -480,8 +484,8 @@ def constructor_tokens(code):
     return sorted(core_name_tokens(code, (CONSTRUCTOR_NAMES,)))
 
 
-def follows_control_condition(code, operator):
-    """An operator following the closing parenthesis of a control header."""
+def follows_call_or_control(code, operator):
+    """The previous ')' closes a call or control header, not a grouped lvalue."""
     before = code[:operator].rstrip()
     if not before.endswith(")"):
         return False
@@ -492,19 +496,27 @@ def follows_control_condition(code, operator):
         elif before[index] == "(":
             depth -= 1
             if depth == 0:
-                return bool(re.search(r"\b(?:if|while|for|switch)\s*$", before[:index]))
+                prefix = before[:index].rstrip()
+                if prefix.endswith((")", "]")):
+                    return True
+                word = re.search(r"\w+$", prefix)
+                return bool(word and word.group() not in {"return", "case", "else", "do"})
     return False
 
 
 def prefix_cost_writes(code, offset=0):
     """Scan the outer lvalue and its index expressions independently."""
-    code = code.replace("<:", "[ ").replace(":>", " ]")
+    if "++" not in code and "--" not in code:
+        return
     chunks, start = [], 0
-    while (opener := code.find("[", start)) >= 0:
+    while nested := PREFIX_NESTED.search(code, start):
+        opener = nested.end() - 1
         chunks.append(code[start:opener])
-        start = matching(code, opener, "[", "]")
+        indexed = code[opener] == "["
+        start = matching(code, opener, "[" if indexed else "(", "]" if indexed else ")")
         yield from prefix_cost_writes(code[opener + 1:start - 1], offset + opener + 1)
-        chunks.append(" " * (start - opener))
+        padding = " " * (start - opener)
+        chunks.append(padding if indexed else "(" + padding[2:] + ")")
     outer = "".join(chunks) + code[start:]
     for match in PREFIX_COST_WRITE.finditer(outer):
         receiver = outer[match.end(1):match.start(2)]
@@ -518,7 +530,7 @@ def cost_writes(code):
     """Yield (offset, field, operator, value) for direct member writes."""
     for match in COST_WRITE.finditer(code):
         field, assign, value, postfix = match.groups()
-        if postfix and follows_control_condition(code, match.start(4)):
+        if follows_call_or_control(code, match.start(2) if assign else match.start(4)):
             continue
         yield match.start(), field, assign or postfix, value
     yield from prefix_cost_writes(code)
@@ -674,7 +686,7 @@ def check_model_values(name, code, found, problems, *, header=False):
     for function, (_, _, params, _, body) in found.items():
         for variable in set(READ_COST_DECL.findall(params + body)):
             for write in writes_to(variable).finditer(params + body):
-                if write.group(2) and follows_control_condition(params + body, write.start(2)):
+                if write.group(2) and follows_call_or_control(params + body, write.start(2)):
                     continue
                 made = write.group(1) == "=" and MODEL_CALL.match(params + body, write.end())
                 if not made:
@@ -764,7 +776,7 @@ def check_face(name, code, problems, model_names):
                             rf"({ASSIGNMENT}|\+\+|--)|(?:\+\+|--)[\s(]*{reference}"
                             rf"(rows|pages|tuples)\b")
         for write in inputs.finditer(code):
-            if write.group(2) in ("++", "--") and follows_control_condition(code, write.start(2)):
+            if write.group(2) and follows_call_or_control(code, write.start(2)):
                 continue
             problems.append(f"{name}:{line_of(code, write.start())}: writes "
                             f"{relation}->{write.group(1) or write.group(3)}, an input of "
@@ -783,7 +795,7 @@ def check_face(name, code, problems, model_names):
                                  rf"(?:\s*\))*\s*({ASSIGNMENT}|\+\+|--)"
                                  rf"|(?:\+\+|--)[\s(]*{shape}\b")
             for write in written.finditer(params + body):
-                if write.group(1) in ("++", "--") and follows_control_condition(params + body, write.start(1)):
+                if write.group(1) and follows_call_or_control(params + body, write.start(1)):
                     continue
                 problems.append(f"{function}: writes the partial shape {shape} "
                                 f"('{' '.join(write.group(0).split())}'); only "
@@ -855,7 +867,7 @@ def check_header(name, code, problems, model_names):
 
 DECL_TAG = re.compile(r"\b(struct|union|enum)(?:\s+([A-Za-z_]\w*))?\s*$")
 REFERENCED_TAG = re.compile(r"\s*(?:[A-Za-z_]\w*\s+)*?(?:struct|union|enum)\s+([A-Za-z_]\w*)\b")
-DECL_ATTRIBUTE = re.compile(r"\b(?:__attribute__|__declspec|_Alignas|alignas|pg_attribute_\w+|"
+DECL_ATTRIBUTE = re.compile(r"\b(?:__attribute__|__declspec|_Alignas|alignas|asm|__asm|__asm__|pg_attribute_\w+|"
                             r"_Atomic|(?:__)?typeof(?:__|_unqual)?)\s*\(|\[\[")
 DECL_WORD = re.compile(r"[^\W\d]\w*")
 DECL_BUILTINS = {"struct", "union", "enum", "void", "char", "int", "float", "double",
@@ -871,11 +883,16 @@ def without_decl_attributes(text):
     chunks, start = [], 0
     while found := DECL_ATTRIBUTE.search(text, start):
         specifier = found.group().split("(")[0].strip()
-        substitute = "int " if specifier.startswith(("_Atomic", "typeof", "__typeof")) else " "
-        chunks.append(text[start:found.start()] + substitute)
         opener = found.group()[-1]
-        start = matching(text, found.start() if opener == "[" else found.end() - 1,
-                         opener, "]" if opener == "[" else ")")
+        end = matching(text, found.start() if opener == "[" else found.end() - 1,
+                       opener, "]" if opener == "[" else ")")
+        if specifier == "_Atomic":
+            tag = REFERENCED_TAG.match(text[found.end():end - 1])
+            substitute = f"struct {tag.group(1)} " if tag else "int "
+        else:
+            substitute = "int " if specifier.startswith(("typeof", "__typeof")) else " "
+        chunks.append(text[start:found.start()] + substitute)
+        start = end
     return "".join(chunks) + text[start:]
 
 
@@ -979,8 +996,6 @@ def _declared_names(declaration):
 def header_declarations(code):
     """Collect declarations written in a header, without expanding macros."""
     text = DIRECTIVE.sub(" ", code)
-    for digraph, delimiter in (("<:", "["), (":>", "]"), ("<%", "{"), ("%>", "}")):
-        text = text.replace(digraph, delimiter)
     references = set()
     declarations, names = strip_braces(without_decl_attributes(text), references)
     return declarations, names, references
@@ -1008,10 +1023,10 @@ def imported_tags(root, model_header, include_specs, wanted, visited):
                 continue
             search = (current.parent, *roots) if quoted else roots
             for directory in search:
-                target = directory / header
-                if not target.is_file():
+                target = os.path.join(directory, header)
+                if not os.path.isfile(target):
                     continue
-                resolved = target.resolve()
+                resolved = Path(target).resolve()
                 if not any(resolved.is_relative_to(base) for base in allowed):
                     continue
                 if resolved not in visited:
@@ -1062,7 +1077,7 @@ def includes_of(text, code):
     return found
 
 
-def include_candidates(lake, core_include, header):
+def include_candidates(lake, root, header):
     """Read the literal path from the lakehouse directory first.
 
     Also recognize explicit lakehouse paths as spelled from an ancestor.
@@ -1070,13 +1085,15 @@ def include_candidates(lake, core_include, header):
     """
     yield os.path.join(lake, header)
     if not os.path.isabs(header):
-        core_target = os.path.join(core_include, header)
+        core_target = os.path.join(root, "src/include", header)
         if os.path.isfile(core_target):
             if (Path(os.path.realpath(core_target)).is_relative_to(lake.resolve())
                     or any(Path(os.path.abspath(parent)) == lake for parent in Path(core_target).parents)):
                 yield core_target
             return
         for parent in lake.parents:
+            if not parent.is_relative_to(root):
+                break
             candidate = os.path.join(parent, header)
             prefix = lake.relative_to(parent).parts
             if (Path(header).parts[:len(prefix)] == prefix
@@ -1104,7 +1121,7 @@ def check_includes(root, lake, sources, problems):
             # The next include-directory search is intentionally not modeled.
             if keyword == "include_next":
                 continue
-            for target in include_candidates(lake, root / "src/include", header):
+            for target in include_candidates(lake, Path(os.path.abspath(root)), header):
                 named = os.path.relpath(target, lake)
                 if os.path.isfile(target) or os.path.islink(target):
                     if (named in sources
