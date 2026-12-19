@@ -1033,6 +1033,65 @@ spool(double rows)
                                              "#include <lakehouse/lakehouse.h>\n")
         self.assertEqual(self.problems(), [])
 
+    def test_include_operands_preserve_comment_like_path_components(self):
+        directory = self.lake / "sub" / "*aliases*"
+        directory.mkdir(parents=True)
+        (directory / "cost.h").write_text("#define C cost_seqscan\n")
+        for operand in ('"sub/*aliases*/cost.h"', '<sub/*aliases*/cost.h>'):
+            with self.subTest(operand=operand):
+                self.write("managed_scan.c", MANAGED + f"\n#include /* before */ {operand} /* after */\n")
+                self.assert_flagged("includes sub/*aliases*/cost.h, which is not one")
+        self.write("managed_scan.c", MANAGED + '\n#include ".//lakehouse.h"\n')
+        self.assertEqual(self.problems(), [])
+        self.write(guard.SHARED[1], SHARED_H + '// continued comment ' + '\\' + '\n'
+                   '#include IGNORED_IN_COMMENT\n#include <missing/*not-a-comment.h>\n'
+                   '/* real comment */ #include "lakehouse_fdw.h"\n')
+        self.assertEqual(self.problems(), ["read_planning.h: includes face header lakehouse_fdw.h"])
+
+    def test_include_cannot_reach_an_unread_file_through_a_symlink(self):
+        outside = self.lake.parent / "outside"
+        (outside / "child").mkdir(parents=True)
+        (outside / "lakehouse.h").write_text("#define C cost_seqscan\n")
+        (self.lake / "alias").symlink_to(outside / "child", target_is_directory=True)
+        (self.lake / "stock").mkdir()
+        (self.lake / "face_alias.h").symlink_to(self.lake / "lakehouse_fdw.h")
+        self.write("lakehouse_fdw.h", "/* face */\n")
+        for operand in ('"alias/../lakehouse.h"', '"face_alias.h"'):
+            with self.subTest(operand=operand):
+                self.write(guard.SHARED[1], SHARED_H + f"#include {operand}\n")
+                self.assert_flagged(f"includes {operand[1:-1]}, which is not one")
+        self.write(guard.SHARED[1], SHARED_H + '#include <access/lakehouse/stock/../lakehouse_fdw.h>\n')
+        self.assert_flagged("includes face header lakehouse_fdw.h")
+        self.write(guard.SHARED[1], SHARED_H + '#include "lakehouse_fdw.h/"\n')
+        self.assertEqual(self.problems(), [])
+
+    def test_model_names_exclude_bounds_initializers_and_attributes(self):
+        self.write(guard.SHARED[1], SHARED_H + """
+%:define irrelevant ignored
+static const bool model_flag = true, model_other = false;
+extern int model_counts[Max(3, 4)];
+extern int model_braced[sizeof((int[]){1, 2})];
+extern const struct ModelRecord *model_record;
+extern __attribute__((noreturn)) void model_abort(void);
+extern void (*const model_hook)(void);
+extern int (model_function)(void);
+typedef enum ModelTag { MODEL_FIRST = 1, MODEL_SECOND } ModelEnum;
+static inline void model_inline(void) pg_attribute_unused()
+{
+    (void) 0;
+}
+extern double model_after;
+""")
+        self.assertEqual(guard._model_names(self.root), {
+            "model_flag", "model_other", "model_counts", "model_abort", "model_hook",
+            "model_braced", "ModelRecord", "model_record",
+            "model_function", "ModelTag", "MODEL_FIRST", "MODEL_SECOND", "ModelEnum",
+            "model_inline", "model_after",
+        })
+        self.append("managed_scan.c", "\n#define model_flag 0\n#define MODEL_SECOND 20\n")
+        self.assert_flagged("a macro is named like the model's model_flag",
+                            "a macro is named like the model's MODEL_SECOND")
+
     def test_the_models_names_are_read_from_every_declaration_form(self):
         # Functions, with or without `extern`, split across lines, defined in
         # the header; comma-separated declarators after any declarator;
@@ -1060,7 +1119,7 @@ spool(double rows)
         names = guard._model_names(self.root)
         self.assertEqual(names, {
             "lakehouse_plan_rows_scale", "lakehouse_plan_rows_max", "lakehouse_read_cost", "LakehousePages",
-            "LakehouseCounts", "LakehouseSizerFn", "LakehouseReadCost", "LakehouseNotePtr",
+            "LakehouseCounts", "LakehouseSizerFn", "LakehouseReadCost", "LakehouseNote", "LakehouseNotePtr",
             "lakehouse_size_hook", "lakehouse_str", "lakehouse_extra", "lakehouse_cmp", "lakehouse_int",
             "lakehouse_inline", "LakehouseOuter", "LakehouseTag", "lakehouse_no_extern", "lakehouse_get"})
         self.assertEqual(self.problems(), [])

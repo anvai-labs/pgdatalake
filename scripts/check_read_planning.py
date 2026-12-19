@@ -261,9 +261,15 @@ TRIGRAPH = re.compile(r"\?\?[-=/'()<>!|]")
 # The delimiters are looked around, not consumed, so two adjacent arguments
 # of those names are two findings.
 COST_MEMBER_ARGUMENT = re.compile(r"(?<=[(,])\s*(startup_cost|total_cost)\s*(?=[,)])")
-INCLUDED = re.compile(r'\s*(?:"([^"\n]+)"|<([^>\n]+)>)\s*$')
+# Comments are whitespace around a header-name token, not inside it.
+# Stop at the first closing delimiter even if the rest of the line fails.
+INCLUDE_SPACE = r"(?:[^\S\n]|/\*(?:[^*]|\*(?!/))*\*/)*"
+HEADER_NAME = r'(?:"([^"\n]+)"|<([^>\n]+)>)'
+INCLUDED = re.compile(INCLUDE_SPACE + HEADER_NAME
+                      + INCLUDE_SPACE + r"(?://[^\n]*)?(?=\n|$)", re.S)
 TOKEN = re.compile(
-    r'//[^\n]*|/\*.*?\*/|"(?:\\.|[^"\\\n])*"|\'(?:\\.|[^\'\\\n])*\'',
+    r'(?P<include>(?:#|%:|\?\?=)[ \t]*include\b)' + INCLUDE_SPACE + HEADER_NAME
+    + r'|//[^\n]*|/\*.*?\*/|"(?:\\.|[^"\\\n])*"|\'(?:\\.|[^\'\\\n])*\'',
     re.DOTALL,
 )
 # A function definition: the name, at the start of its line or after its
@@ -274,7 +280,11 @@ NOT_FUNCTIONS = {"if", "while", "for", "switch", "return", "sizeof", "else", "do
 
 def code_only(text):
     """Blank out comments and literals, keeping line numbers."""
-    return TOKEN.sub(lambda m: re.sub(r"[^\n]", " ", m.group(0)), text)
+    def hide_token(match):
+        prefix = match.group("include") or ""
+        return prefix + re.sub(r"[^\n]", " ", match.group()[len(prefix):])
+
+    return TOKEN.sub(hide_token, text)
 
 
 def blank(text, start, end):
@@ -730,55 +740,110 @@ def check_header(name, code, problems, model_names):
     check_model_values(name, statements, functions(statements), problems)
 
 
+DECL_TAG = re.compile(r"\b(struct|union|enum)(?:\s+[A-Za-z_]\w*)?\s*$")
+DECL_TAG_PREFIX = re.compile(r"(?:[A-Za-z_]\w*\s+)*?\b(?:struct|union|enum)\s+([A-Za-z_]\w*)")
+DECL_ATTRIBUTE = re.compile(r"\b(?:__attribute__|__declspec)\s*\(|\[\[")
+DECL_WORD = re.compile(r"[A-Za-z_]\w*")
+DECL_QUALIFIERS = {"const", "volatile", "restrict", "__restrict", "__restrict__", "_Atomic"}
+
+
+def without_decl_attributes(text):
+    """Remove balanced attribute groups without hiding the declarator."""
+    chunks, start = [], 0
+    while found := DECL_ATTRIBUTE.search(text, start):
+        chunks.append(text[start:found.start()])
+        opener = found.group()[-1]
+        start = matching(text, found.start() if opener == "[" else found.end() - 1,
+                         opener, "]" if opener == "[" else ")")
+        chunks.append(" ")
+    return "".join(chunks) + text[start:]
+
+
 def strip_braces(code):
-    """`code` with every brace-enclosed group, nested ones included, taken
-    out: a struct's members and a function's statements are not declarations.
-    A function's body ends its definition, which has no semicolon after it,
-    so the declaration is cut there; a struct's body is followed by its
-    declarator, so it is not."""
-    out, depth = [], 0
-    for char in code:
+    """Separate declarations and collect enumerators, not struct members.
+
+    A function body ends its declaration; a braced initializer or a type
+    definition leaves the surrounding declaration in progress.
+    """
+    names, declarations, current = set(), [], []
+    start = 0
+    has_parens = False
+    while start < len(code):
+        char = code[start]
+        if char in "([":
+            end = matching(code, start, char, ")" if char == "(" else "]")
+            current.append(code[start:end])
+            has_parens |= char == "("
+            start = end
+            continue
         if char == "{":
-            if not depth and "".join(out).rstrip().endswith(")"):
-                out.append(";")
-            depth += 1
-        elif char == "}":
-            depth -= 1
-        elif not depth:
-            out.append(char)
-    return "".join(out)
+            end = matching(code, start, "{", "}")
+            prefix = "".join(current)
+            tag = DECL_TAG.search(prefix)
+            if tag and tag.group(1) == "enum":
+                for element in split_top_level(code[start + 1:end - 1], ","):
+                    name = DECL_WORD.match(element.lstrip())
+                    if name:
+                        names.add(name.group())
+            if not tag and has_parens and len(split_top_level(prefix, "=")) == 1:
+                declarations.append(prefix)
+                current.clear()
+                has_parens = False
+            else:
+                current.append(" ")
+            start = end
+            continue
+        if char == ";":
+            declarations.append("".join(current))
+            current.clear()
+            has_parens = False
+        else:
+            current.append(char)
+        start += 1
+    declarations.append("".join(current))
+    return declarations, names
+
+
+def _declarator_name(text):
+    """Read the direct declarator, not its parameter list or array bound."""
+    suffix = re.search(r"[\[(]", text)
+    prefix = text[:suffix.start()] if suffix else text
+    words = DECL_WORD.findall(prefix)
+    if suffix and suffix.group() == "(":
+        end = matching(text, suffix.start(), "(", ")")
+        inner = text[suffix.start() + 1:end - 1].strip()
+        if inner.startswith(("*", "(")) or (
+                DECL_WORD.fullmatch(inner) and text[end:].lstrip().startswith(("(", "["))):
+            return _declarator_name(inner)
+    return next((word for word in reversed(words)
+                 if word not in DECL_QUALIFIERS and word not in {"struct", "union", "enum"}), None)
 
 
 def _declared_names(declaration):
-    """The names a declaration declares, one per top-level declarator: the
-    identifier after a `(*` when its first parenthesis opens a
-    function-pointer declarator; else the identifier before a function's
-    parameter list; else the last identifier, an array's size left out."""
+    """Names of declarators and their type tag, excluding initializers."""
     names = set()
+    declaration = declaration.strip()
+    if re.match(r"(?:_Static_assert|static_assert|StaticAssertDecl)\s*\(", declaration):
+        return names
+    tag = DECL_TAG_PREFIX.match(declaration)
+    if tag:
+        names.add(tag.group(1))
     for declarator in split_top_level(declaration, ","):
-        pointer = re.match(r"\s*[^(]*\(\*\s*([A-Za-z_]\w*)", declarator)
-        if pointer:
-            names.add(pointer.group(1))
-            continue
-        paren = declarator.find("(")
-        words = re.findall(r"[A-Za-z_]\w*", declarator[:paren] if paren >= 0 else declarator.split("[")[0])
-        if words:
-            names.add(words[-1])
+        name = _declarator_name(split_top_level(declarator, "=")[0])
+        if name:
+            names.add(name)
     return names
 
 
 def _model_names(root):
-    """Every name read_planning.h declares at its top level: its functions,
-    its variables and its types. A macro of such a name, in a file that uses
-    it, would turn that use into something else while the text still names
-    the model. Directives are left out first, then brace groups, nested ones
-    included; a declaration need not start with any particular keyword."""
+    """Names read_planning.h declares, excluding directives and attributes."""
     path = root / LAKE / "read_planning.h"
-    text = splice(code_only(path.read_text())) if path.is_file() else ""
-    declarations = strip_braces(re.sub(r"(?m)^[ \t]*#[^\n]*", " ", text))
-    names = set()
-    for declaration in declarations.split(";"):
-        names |= _declared_names(declaration)
+    if path.is_symlink() or not path.is_file():
+        return frozenset()
+    text = DIRECTIVE.sub(" ", code_only(splice(path.read_text())))
+    declarations, names = strip_braces(without_decl_attributes(text))
+    for declaration in declarations:
+        names.update(_declared_names(declaration))
     return frozenset(names)
 
 
@@ -792,11 +857,24 @@ def includes_of(text, code):
     found = []
     for match in INCLUDE.finditer(code):
         rest = splice(text[raw_of(code, match.end()):])
-        line = re.sub(r"/\*.*?(?:\*/|$)|//[^\n]*", " ", rest, flags=re.S).split("\n", 1)[0]
-        operand = INCLUDED.match(line)
+        operand = INCLUDED.match(rest)
         header = None if operand is None else (operand.group(1) or operand.group(2))
         found.append((match.start(), header))
     return found
+
+
+def include_candidates(lake, header):
+    """Read the literal path from the lakehouse directory first.
+
+    Also recognize explicit lakehouse paths as spelled from an ancestor.
+    Do not guess at arbitrary directories on the compiler's include path.
+    """
+    yield os.path.join(lake, header)
+    if not os.path.isabs(header):
+        for parent in lake.parents:
+            candidate = os.path.join(parent, header)
+            if Path(os.path.normpath(candidate)).is_relative_to(lake):
+                yield candidate
 
 
 def check_includes(lake, sources, problems):
@@ -805,7 +883,8 @@ def check_includes(lake, sources, problems):
     the lakehouse directory's top-level files, by its own name or through the
     directory's own name, or names nothing that is there: only those files
     are read, so anything else the path leads to is refused."""
-    directory = os.path.normpath(lake)
+    lake = lake.absolute()
+    real_directory = os.path.realpath(lake)
     graph = {}
     for name, (text, code) in sources.items():
         edges = []
@@ -814,17 +893,24 @@ def check_includes(lake, sources, problems):
                 problems.append(f"{name}:{line_of(code, offset)}: includes something other than "
                                 f"a quoted or bracketed header name; name the header")
                 continue
-            target = lake / header
-            named = os.path.relpath(os.path.normpath(target), directory)
-            if named in sources or named in FACE_HEADERS:
-                edges.append(named)
-            elif target.is_file():
-                problems.append(f"{name}:{line_of(code, offset)}: includes {header}, which is "
-                                f"not one of the lakehouse directory's top-level files; this "
-                                f"check reads only those")
-            elif (len(Path(header).parts) >= 2 and Path(header).parts[-2] == lake.name
-                  and (Path(header).parts[-1] in sources or Path(header).parts[-1] in FACE_HEADERS)):
-                edges.append(Path(header).parts[-1])		# `<lakehouse/x.h>`: the directory's own name
+            for target in include_candidates(lake, header):
+                named = os.path.relpath(target, lake)
+                if os.path.isfile(target) or os.path.islink(target):
+                    if (named in sources
+                            and os.path.realpath(target) == os.path.join(real_directory, named)):
+                        edges.append(named)
+                    else:
+                        problems.append(f"{name}:{line_of(code, offset)}: includes {header}, which is "
+                                        f"not one of the lakehouse directory's top-level files; this "
+                                        f"check reads only those")
+                    break
+                # Miniature trees can omit face headers. Keep their names
+                # reserved, but not spellings that cannot refer to a file.
+                if (named in FACE_HEADERS and named not in sources
+                        and os.path.basename(target) == named
+                        and os.path.isdir(os.path.dirname(target))):
+                    edges.append(named)
+                    break
         graph[name] = edges
     for start in SHARED:
         if start in sources:
@@ -856,9 +942,10 @@ def check(root):
     problems = []
     sources = {}
     for path in sorted(lake.glob("*.c")) + sorted(lake.glob("*.h")):
-        if path.is_file():
+        if not path.is_symlink() and path.is_file():
             text = path.read_text()
-            sources[path.name] = (text, splice(code_only(text)))
+            spliced = splice(text)
+            sources[path.name] = (text, keep_cuts(code_only(spliced), spliced))
     model_names = _model_names(root)
 
     for name in FACES:
