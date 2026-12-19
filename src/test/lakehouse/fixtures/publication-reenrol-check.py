@@ -201,8 +201,10 @@ def run(db):
     done = as_operator(db, call)
     assert done.returncode == 0, done.stderr
     receipt = json.loads(done.stdout.strip())
-    (uncarried,) = receipt.pop("read_grants_not_carried")
-    assert uncarried["reader_role"] == "reenrol_stale_reader" and "purpose=read" in uncarried["reason"], uncarried
+    # Named, and only that one: every other grant was carried.
+    uncarried = receipt.pop("read_grants_not_carried")
+    assert [grant["reader_role"] for grant in uncarried] == ["reenrol_stale_reader"], (uncarried, receipt)
+    assert "purpose=read" in uncarried[0]["reason"], uncarried
     assert receipt == {
         "retired_binding": first,
         "retired_incarnation": incarnation,
