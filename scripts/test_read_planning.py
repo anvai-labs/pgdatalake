@@ -1123,6 +1123,33 @@ spool(double rows)
         self.append(guard.SHARED[1], "#include <lakehouse/alias/../../lakehouse_fdw.h>\n")
         self.assert_flagged("includes lakehouse/alias/../../lakehouse_fdw.h, which is not one")
 
+    def test_core_include_root_takes_precedence_over_ancestor_guess(self):
+        core_header = self.root / "src/include/access/lakehouse/lakehouse_fdw.h"
+        core_header.parent.mkdir(parents=True)
+        core_header.write_text("/* unrelated header in a real include root */\n")
+        self.append(guard.SHARED[1], '#include <access/lakehouse/lakehouse_fdw.h>\n')
+        self.assertEqual(self.problems(), [])
+
+    def test_ordinary_tokens_do_not_start_preprocessor_header_operands(self):
+        self.assertIn("cpu_tuple_cost", guard.code_only('"literal" #include <cpu_tuple_cost.h>'))
+        self.assertIn("__has_include(<cpu_tuple_cost.h>)",
+                      guard.code_only('#define TEXT __has_include(<cpu_tuple_cost.h>)'))
+        self.assertIn("__has_include(<cpu_tuple_cost.h>)", guard.code_only(
+            '#if 1\nDISCARD(__has_include(<cpu_tuple_cost.h>))\n#endif\n'))
+
+    def test_model_declaration_helpers_preserve_token_boundaries(self):
+        self.assertEqual(guard.without_decl_attributes('[[deprecated]] extern int count;'),
+                         '  extern int count;')
+        declarations, _ = guard.strip_braces('int pair[] = {1, 2}, other;')
+        self.assertEqual(declarations, ['int pair[] =  , other'])
+
+    def test_include_next_reads_literal_operands_but_not_macros(self):
+        self.append(guard.SHARED[1], '#include "relay.h"\n')
+        self.write("relay.h", '#include_next <cpu_tuple_cost.h>\n')
+        self.assertEqual(self.problems(), [])
+        self.append("relay.h", '#define NEXT "harmless.h"\n#include_next NEXT\n')
+        self.assert_flagged("relay.h:3: includes something other than a quoted or bracketed header name")
+
     def test_include_probes_keep_header_operands_out_of_c_tokens(self):
         self.write("cpu_tuple_cost.h", "/* harmless */\n")
         self.append("managed_scan.c", "\n#if __has_include(<cpu_tuple_cost.h>)\n#endif\n")
@@ -1153,13 +1180,16 @@ spool(double rows)
         self.append("managed_scan.c", "\nstatic void\nupdate_cost(Path *p)\n{\n"
                     "\t++(p->total_cost);\n}\n")
         self.assert_flagged("changes total_cost with '++'")
+        self.write("managed_scan.c", MANAGED + "\nstatic void\nupdate(Path *p, int *bins)\n{\n"
+                   "\t++(bins[p->total_cost++ > 0]);\n}\n")
+        self.assert_flagged("changes total_cost with '++'")
 
     def test_parenthesized_direct_lvalues_are_writes(self):
         self.write("managed_scan.c", MANAGED.replace(PLAIN_WRITE, PLAIN_WRITE +
                    "\t(rel->pages) |= 1;\n\t(path->total_cost) = 0;\n\t(rel)->pages = 0;\n"
-                   "\tLakehouseReadCost (made_up) = {0, 0};\n"))
+                   "\tLakehouseReadCost (made_up) = {0, 0};\n\t(cost) = made_up;\n"))
         problems = self.assert_flagged("writes rel->pages, an input", "sets total_cost from '0'",
-                                       "builds a LakehouseReadCost by hand")
+                                       "builds a LakehouseReadCost by hand", "writes cost ('cost) =')")
         self.assertGreaterEqual(sum("writes rel->pages" in p for p in problems), 2)
 
     def test_bitwise_and_shift_assignment_are_writes(self):
@@ -1169,6 +1199,7 @@ spool(double rows)
             self.assert_flagged("writes rel->pages, an input")
 
     def test_model_names_exclude_bounds_initializers_and_attributes(self):
+        self.write("lakehouse.h", "struct ModelRecord;\n")
         self.write(guard.SHARED[1], SHARED_H + """
 %:define irrelevant ignored
 static const bool model_flag = true, model_other = false;
@@ -1180,7 +1211,10 @@ extern _Alignas(GuardAlignment) int model_alignas;
 extern int model_digraph<:GuardCount:>;
 CATALOG(lakehouse, 1247) BKI_BOOTSTRAP { int col; } FormData_lakehouse;
 extern int model_braced[sizeof((int[]){1, 2})];
+#include "lakehouse.h"
 extern const struct ModelRecord *model_record;
+extern struct ModelOpaque *model_opaque;
+pg_nodiscard extern BlockNumber (model_probe)(void);
 extern PlanningLimit (model_limit);
 [[deprecated]] extern int model_deprecated;
 typedef struct ModelContainer{enum { MODEL_MODE = 1 } mode;}ModelContainer;
@@ -1200,6 +1234,7 @@ extern double model_after;
             "model_value", "model_get", "model_tick", "model_state", "model_aligned", "FormData_lakehouse",
             "model_alignas", "model_digraph",
             "model_braced", "model_record", "model_limit", "model_deprecated",
+            "ModelOpaque", "model_opaque", "model_probe",
             "ModelContainer", "MODEL_MODE", "ModelDistinct", "ModelDistinctType",
             "model_function", "ModelTag", "MODEL_FIRST", "MODEL_SECOND", "ModelEnum",
             "model_inline", "model_after",
@@ -1235,7 +1270,7 @@ extern double model_after;
         names = guard._model_names(self.root)
         self.assertEqual(names, {
             "lakehouse_plan_rows_scale", "lakehouse_plan_rows_max", "lakehouse_read_cost", "LakehousePages",
-            "LakehouseCounts", "LakehouseSizerFn", "LakehouseReadCost", "LakehouseNotePtr",
+            "LakehouseCounts", "LakehouseSizerFn", "LakehouseReadCost", "LakehouseNote", "LakehouseNotePtr",
             "lakehouse_size_hook", "lakehouse_str", "lakehouse_extra", "lakehouse_cmp", "lakehouse_int",
             "lakehouse_inline", "LakehouseOuter", "LakehouseTag", "lakehouse_no_extern", "lakehouse_get"})
         self.assertEqual(self.problems(), [])

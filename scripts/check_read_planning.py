@@ -102,10 +102,12 @@ its reach, and for code review:
   - code in a file it does not read: anything but the lakehouse directory's
     top-level .c and .h files, so a core header (an edit to which the core
     allowlist guards separately) or a system header. An include's path is
-    read from the lakehouse directory; the guard does not follow the
-    compiler's include path, so a bare name, or a path that names nothing
-    there, is resolved by the compiler wherever that path says, and is out
-    of reach.
+    read from the lakehouse directory; the guard does not run the compiler's
+    include search or resolve a literal `include_next` dependency. It consults
+    the checked-in core include root to avoid guessing an ancestor-relative
+    edge that would shadow a real header. For model tags only, literal local
+    includes can establish that a tag was already declared; this does not
+    bring the imported code under the cost rules.
 
 It finds a function by PostgreSQL's layout (at the top level, the name at the
 start of a line, the brace after the parameters), which the pre-commit
@@ -232,7 +234,7 @@ ASSIGNMENT = rf"{COMPOUND_OPERATOR}?=(?!=)"
 COST_WRITE = re.compile(
     r"(?:->\s*|\.\s*)(startup_cost|total_cost)\b(?:\s*\))*\s*"
     rf"(?:({ASSIGNMENT})\s*([^;]*);?|(\+\+|--))"
-    r"|(\+\+|--)[\s(]*[\w.>\-\[\]]*?(?:->\s*|\.\s*)(startup_cost|total_cost)\b",
+    r"|(?=(\+\+|--)[\s(]*[\w.>\-\[\]]*?(?:->\s*|\.\s*)(startup_cost|total_cost)\b)",
     re.S)
 READ_COST_DECLARATOR = r"\bLakehouseReadCost\b\s*(?:\(\s*)*(\w+)(?:\s*\))*"
 READ_COST_DECL = re.compile(READ_COST_DECLARATOR)
@@ -250,8 +252,8 @@ ALIAS = re.compile(r"[\s()\d]*(?:startup_cost|total_cost|cost)[\s()]*")
 COST_MEMBER = re.compile(r"\b(startup_cost|total_cost)\b")
 PLAIN_ASSIGNMENT = re.compile(r"(?<![=!<>+\-*/%&|^])=(?!=)")
 DIRECTIVE = re.compile(DIRECTIVE_START + r"[^\n]*(?:\\\n[^\n]*)*", re.M)
-HEADER_KEYWORD = r"(?:include|import)\b"
-INCLUDE = re.compile(DIRECTIVE_START + HEADER_KEYWORD, re.M)
+HEADER_KEYWORD = r"(?:include(?:_next)?|import)\b"
+INCLUDE = re.compile(DIRECTIVE_START + r"(?P<keyword>" + HEADER_KEYWORD + r")", re.M)
 # A backslash-newline is a splice to C, which deletes it before tokenizing:
 # in a name, in an operator, between a macro's lines. The text is read with
 # every splice removed before any rule runs, so no rule has to know of one.
@@ -438,8 +440,8 @@ def writes_to(variable):
     """Every write to `variable`, or to a cost member of it: (offset, kind)."""
     member = r"(?:->\s*|\.\s*)(?:startup_cost|total_cost)\b"
     return re.compile(
-        rf"(?<![\w.>\-]){variable}\s*({ASSIGNMENT})"					# 1: = or op=
-        rf"|(?<![\w.>\-]){variable}\s*(\+\+|--)"						# 2: post-increment
+        rf"(?<![\w.>\-]){variable}\b(?:\s*\))*\s*({ASSIGNMENT})"					# 1: = or op=
+        rf"|(?<![\w.>\-]){variable}\b(?:\s*\))*\s*(\+\+|--)"						# 2: post-increment
         rf"|(\+\+|--)\s*{variable}\b(?!\s*(?:->|\.|\[|\())"				# 3: pre-increment
         rf"|(?<![\w.>\-]){variable}\s*{member}\s*{ASSIGNMENT}"	# a member assigned
         rf"|(\+\+|--)\s*{variable}\s*{member}")							# 4: a member incremented
@@ -800,13 +802,15 @@ def check_header(name, code, problems, model_names):
 
 
 DECL_TAG = re.compile(r"\b(struct|union|enum)(?:\s+([A-Za-z_]\w*))?\s*$")
+REFERENCED_TAG = re.compile(r"\s*(?:[A-Za-z_]\w*\s+)*?(?:struct|union|enum)\s+([A-Za-z_]\w*)\b")
 DECL_ATTRIBUTE = re.compile(r"\b(?:__attribute__|__declspec|_Alignas|alignas|pg_attribute_\w+|"
                             r"_Atomic|(?:__)?typeof(?:__|_unqual)?)\s*\(|\[\[")
 DECL_WORD = re.compile(r"[A-Za-z_]\w*")
 DECL_BUILTINS = {"struct", "union", "enum", "void", "char", "int", "float", "double",
                  "signed", "unsigned", "short", "long", "_Bool", "_Complex"}
 DECL_MODIFIERS = {"const", "volatile", "restrict", "__restrict", "__restrict__", "_Atomic",
-                  "typedef", "extern", "static", "inline", "auto", "register", "_Thread_local"}
+                  "typedef", "extern", "static", "inline", "auto", "register", "_Thread_local",
+                  "pg_nodiscard", "pg_noinline", "_Noreturn"}
 DECL_KEYWORDS = DECL_BUILTINS | DECL_MODIFIERS
 
 
@@ -913,22 +917,68 @@ def _declared_names(declaration):
     return names
 
 
+def header_declarations(code):
+    """Collect declarations written in a header, without expanding macros."""
+    text = DIRECTIVE.sub(" ", code)
+    for digraph, delimiter in (("<:", "["), (":>", "]"), ("<%", "{"), ("%>", "}")):
+        text = text.replace(digraph, delimiter)
+    return strip_braces(without_decl_attributes(text))
+
+
+def file_scope_tags(declarations):
+    return {match.group(1) for declaration in declarations
+            if (match := REFERENCED_TAG.match(declaration))}
+
+
+def imported_tags(root, model_header, include_specs, wanted):
+    """Find already visible tags through local literal includes only.
+
+    This resolves the distinction between an opaque tag first declared by
+    an object declaration and a reference to a tag from an included header.
+    """
+    roots = (root / LAKE, root / "src/include")
+    allowed = tuple(path.resolve() for path in roots)
+    visited, imported = {model_header.resolve()}, set()
+    pending = [(model_header, include_specs)]
+    while pending and wanted - imported:
+        current, includes = pending.pop()
+        for _, keyword, header in includes:
+            if keyword == "include_next" or header is None:
+                continue
+            for directory in (current.parent, *roots):
+                target = directory / header
+                if not target.is_file():
+                    continue
+                resolved = target.resolve()
+                if not any(resolved.is_relative_to(base) for base in allowed):
+                    continue
+                if resolved not in visited:
+                    visited.add(resolved)
+                    text = resolved.read_text()
+                    code = code_only(splice(text))
+                    declarations, _ = header_declarations(code)
+                    imported.update(file_scope_tags(declarations) & wanted)
+                    pending.append((resolved, includes_of(text, code)))
+                break
+    return imported
+
+
 def _model_names(root):
     """Names read_planning.h declares, excluding directives and attributes."""
     path = root / LAKE / "read_planning.h"
     if path.is_symlink() or not path.is_file():
         return frozenset()
-    text = DIRECTIVE.sub(" ", code_only(splice(path.read_text())))
-    for digraph, delimiter in (("<:", "["), (":>", "]"), ("<%", "{"), ("%>", "}")):
-        text = text.replace(digraph, delimiter)
-    declarations, names = strip_braces(without_decl_attributes(text))
+    text = path.read_text()
+    code = code_only(splice(text))
+    declarations, names = header_declarations(code)
     for declaration in declarations:
         names.update(_declared_names(declaration))
-    return frozenset(names)
+    wanted = file_scope_tags(declarations) - names
+    return frozenset(names | (wanted - imported_tags(root, path, includes_of(text, code), wanted)))
 
 
 def includes_of(text, code):
-    """(offset, header) for each include of a file, in order. `header` is the
+    """(offset, keyword, header) for each include in a file, in order. `header` is the
     name as written, or None when it cannot be read as one. It is
     read from the file's text, where literals are whole, at the place the
     spliced `code` maps to, with the file's own splices removed too: an
@@ -939,18 +989,18 @@ def includes_of(text, code):
         rest = splice(text[raw_of(code, match.end()):])
         operand = INCLUDED.match(rest)
         header = None if operand is None else (operand.group(1) or operand.group(2))
-        found.append((match.start("mark"), header))
+        found.append((match.start("mark"), match.group("keyword"), header))
     return found
 
 
-def include_candidates(lake, header):
+def include_candidates(lake, core_include, header):
     """Read the literal path from the lakehouse directory first.
 
     Also recognize explicit lakehouse paths as spelled from an ancestor.
     Do not guess at arbitrary directories on the compiler's include path.
     """
     yield os.path.join(lake, header)
-    if not os.path.isabs(header):
+    if not os.path.isabs(header) and not (core_include / header).is_file():
         for parent in lake.parents:
             candidate = os.path.join(parent, header)
             prefix = lake.relative_to(parent).parts
@@ -959,7 +1009,7 @@ def include_candidates(lake, header):
                 yield candidate
 
 
-def check_includes(lake, sources, problems):
+def check_includes(root, lake, sources, problems):
     """The dependency rules. The model includes no face file, directly or
     through other lakehouse files. And an include's path either names one of
     the lakehouse directory's top-level files, by its own name or through the
@@ -971,12 +1021,15 @@ def check_includes(lake, sources, problems):
     graph = {}
     for name, (text, code) in sources.items():
         edges = []
-        for offset, header in includes_of(text, code):
+        for offset, keyword, header in includes_of(text, code):
             if header is None:
                 problems.append(f"{name}:{line_of(code, offset)}: includes something other than "
                                 f"a quoted or bracketed header name; name the header")
                 continue
-            for target in include_candidates(lake, header):
+            # The next include-directory search is intentionally not modeled.
+            if keyword == "include_next":
+                continue
+            for target in include_candidates(lake, root / "src/include", header):
                 named = os.path.relpath(target, lake)
                 if os.path.isfile(target) or os.path.islink(target):
                     if (named in sources
@@ -1060,7 +1113,7 @@ def check(root):
             check_name_shapes(name, sources[name][1], problems)
             check_macros(name, sources[name][1], problems, model_names, setters=False)
 
-    check_includes(lake, sources, problems)
+    check_includes(root, lake, sources, problems)
     return problems
 
 
