@@ -1,0 +1,45 @@
+{
+  "title": "Direct model call identity",
+  "severity": "Medium",
+  "issue": 443,
+  "cases": {
+    "dollar": {
+      "reason": "An unrelated GNU helper in the fixture has the model name as a suffix.",
+      "status": "deferred",
+      "edits": [
+        {
+          "file": "managed_scan.c",
+          "probe": "static bool probe$lakehouse_read_size(PlannerInfo *r, RelOptInfo *l, const LakehouseReadSizer *s, void *v) { return false; }\nvoid\nlakehouse_managed_rel_size",
+          "control": "static bool probe_lakehouse_read_size(PlannerInfo *r, RelOptInfo *l, const LakehouseReadSizer *s, void *v) { return false; }\nvoid\nlakehouse_managed_rel_size",
+          "replace": "void\nlakehouse_managed_rel_size"
+        },
+        {
+          "file": "managed_scan.c",
+          "probe": "(void) probe$lakehouse_read_size(",
+          "control": "(void) probe_lakehouse_read_size(",
+          "replace": "(void) lakehouse_read_size("
+        }
+      ],
+      "known": [],
+      "desired": [
+        "managed_scan.c: lakehouse_managed_rel_size does not call lakehouse_read_size (read_planning.c)"
+      ]
+    },
+    "condition": {
+      "reason": "A fixture uses the model result as a condition rather than the assigned value.",
+      "status": "deferred",
+      "edits": [
+        {
+          "file": "managed_scan.c",
+          "probe": "\nstatic void\nprobe(RelOptInfo *rel, LakehouseReadCost received)\n{\n\tLakehouseReadCost price = lakehouse_read_cost(rel->rows, rel->pages).total_cost ? received : received;\n}\n",
+          "control": "\nstatic void\nprobe(RelOptInfo *rel, LakehouseReadCost received)\n{\n\tLakehouseReadCost price = received;\n}\n"
+        }
+      ],
+      "known": [],
+      "desired": [
+        "managed_scan.c:39: builds a LakehouseReadCost by hand; only lakehouse_read_cost (read_planning.c) makes one",
+        "probe: writes price ('price ='), and a LakehouseReadCost is assigned only by = lakehouse_read_cost(...)"
+      ]
+    }
+  }
+}
