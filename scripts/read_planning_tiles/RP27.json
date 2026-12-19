@@ -1,0 +1,72 @@
+{
+  "title": "Nonbinding declaration contexts",
+  "severity": "Low",
+  "issue": 443,
+  "cases": {
+    "address": {
+      "reason": "A condition testing a function address is not a call.",
+      "status": "promoted",
+      "edits": [
+        {
+          "file": "managed_scan.c",
+          "probe": "\nvoid probe(void) { if (lakehouse_read_cost) ((void) 0); }\n",
+          "control": "\nvoid probe(void) { if (&lakehouse_read_cost) ((void) 0); }\n"
+        }
+      ],
+      "known": [
+        "managed_scan.c:36: calls lakehouse_read_cost with ['(void) 0'], not a relation's own x->rows and x->pages"
+      ],
+      "desired": []
+    },
+    "cost": {
+      "reason": "Prototype parameter names are not model objects in the caller.",
+      "status": "promoted",
+      "edits": [
+        {
+          "file": "managed_scan.c",
+          "probe": "\nstatic void\nprobe(void)\n{\n\textern void hook(LakehouseReadCost count); int count = 0; count = 1;\n}\n",
+          "control": "\nstatic void\nprobe(void)\n{\n\textern void hook(LakehouseReadCost other); int count = 0; count = 1;\n}\n"
+        }
+      ],
+      "known": [
+        "probe: writes count ('count ='), and a LakehouseReadCost is assigned only by = lakehouse_read_cost(...)",
+        "probe: writes count ('count ='), and a LakehouseReadCost is assigned only by = lakehouse_read_cost(...)"
+      ],
+      "desired": []
+    },
+    "shape": {
+      "reason": "A shape prototype name cannot bind an unrelated object.",
+      "status": "promoted",
+      "edits": [
+        {
+          "file": "managed_scan.c",
+          "probe": "\nstatic void\nprobe(void)\n{\n\textern void hook(LakehousePartialShape shape); struct Example { int n; } shape; shape.n = 1;\n}\n",
+          "control": "\nstatic void\nprobe(void)\n{\n\textern void hook(LakehousePartialShape other); struct Example { int n; } shape; shape.n = 1;\n}\n"
+        }
+      ],
+      "known": [
+        "probe: writes the partial shape shape ('shape.n ='); only lakehouse_read_partial_shape fills it"
+      ],
+      "desired": []
+    },
+    "annotation": {
+      "reason": "A grouped function keeps its name after a noreturn annotation.",
+      "status": "promoted",
+      "edits": [
+        {
+          "file": "read_planning.h",
+          "probe": "extern pg_noreturn void (ModelStop)(void);\n",
+          "control": "extern void (ModelStop)(void);\n"
+        },
+        {
+          "file": "other.h",
+          "text": "#define ModelStop replacement\n#include \"read_planning.h\"\n"
+        }
+      ],
+      "known": [],
+      "desired": [
+        "other.h:1: a macro is named like the model's ModelStop; a use of that name would not reach the model"
+      ]
+    }
+  }
+}

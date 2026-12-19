@@ -1,0 +1,38 @@
+{
+  "title": "Alternate model declarators",
+  "severity": "Medium",
+  "issue": 443,
+  "cases": {
+    "second": {
+      "reason": "A second function pointer still shadows the sizing function.",
+      "status": "promoted",
+      "edits": [
+        {
+          "file": "managed_scan.c",
+          "probe": "bool (*alt)(PlannerInfo *, RelOptInfo *, const LakehouseReadSizer *, void *) = other_size, (*lakehouse_read_size)(PlannerInfo *, RelOptInfo *, const LakehouseReadSizer *, void *) = other_size;\n(void) lakehouse_read_size(root, rel, &managed_sizer, rte);",
+          "control": "bool (*alt)(PlannerInfo *, RelOptInfo *, const LakehouseReadSizer *, void *) = other_size; bool (*lakehouse_read_size)(PlannerInfo *, RelOptInfo *, const LakehouseReadSizer *, void *) = other_size;\n(void) lakehouse_read_size(root, rel, &managed_sizer, rte);",
+          "replace": "(void) lakehouse_read_size(root, rel, &managed_sizer, rte);"
+        }
+      ],
+      "known": [],
+      "desired": [
+        "managed_scan.c: lakehouse_managed_rel_size does not call lakehouse_read_size (read_planning.c)"
+      ]
+    },
+    "write": {
+      "reason": "A declaration attribute cannot hide a reassignment.",
+      "status": "promoted",
+      "edits": [
+        {
+          "file": "managed_scan.c",
+          "probe": "\nstatic void\nprobe(RelOptInfo *rel)\n{\n\tLakehouseReadCost __attribute__((unused)) price = lakehouse_read_cost(rel->rows, rel->pages);\n\tLakehouseReadCost replacement = lakehouse_read_cost(rel->rows, rel->pages);\n\tprice = replacement;\n}\n",
+          "control": "\nstatic void\nprobe(RelOptInfo *rel)\n{\n\tLakehouseReadCost price = lakehouse_read_cost(rel->rows, rel->pages);\n\tLakehouseReadCost replacement = lakehouse_read_cost(rel->rows, rel->pages);\n\tprice = replacement;\n}\n"
+        }
+      ],
+      "known": [],
+      "desired": [
+        "probe: writes price ('price ='), and a LakehouseReadCost is assigned only by = lakehouse_read_cost(...)"
+      ]
+    }
+  }
+}

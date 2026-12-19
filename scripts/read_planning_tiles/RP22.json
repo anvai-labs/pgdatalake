@@ -5,7 +5,7 @@
   "cases": {
     "attributed": {
       "reason": "A valid attributed fixture price causes spurious diagnostics at its uses.",
-      "status": "deferred",
+      "status": "promoted",
       "edits": [
         {
           "file": "managed_scan.c",
@@ -22,7 +22,7 @@
     },
     "partial": {
       "reason": "An unrelated Unicode fixture call resembles partial costing.",
-      "status": "deferred",
+      "status": "promoted",
       "edits": [
         {
           "file": "managed_scan.c",
@@ -37,7 +37,7 @@
     },
     "type": {
       "reason": "An unrelated Unicode fixture typedef resembles a model alias.",
-      "status": "deferred",
+      "status": "promoted",
       "edits": [
         {
           "file": "managed_scan.c",

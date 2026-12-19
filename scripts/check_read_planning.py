@@ -265,6 +265,7 @@ ALIAS = re.compile(r"[\s()\d]*(?:startup_cost|total_cost|cost)[\s()]*")
 COST_MEMBER = re.compile(r"\b(startup_cost|total_cost)\b")
 PLAIN_ASSIGNMENT = re.compile(r"(?<![=!<>+\-*/%&|^])=(?!=)")
 DIRECTIVE = re.compile(DIRECTIVE_START + r"[^\n]*", re.M)
+CONDITIONAL_LINE = re.compile(DIRECTIVE_START + r"(?:if|ifdef|ifndef|elif|else|endif)\b[^\n]*", re.M)
 HEADER_KEYWORD = r"(?:include(?:_next)?|import)\b"
 INCLUDE = re.compile(DIRECTIVE_START + r"(?P<keyword>" + HEADER_KEYWORD + r")", re.M)
 # A backslash-newline is a splice to C, which deletes it before tokenizing:
@@ -577,7 +578,7 @@ def is_postfix_increment(code, operator):
         return index is None or not (spells_cast(before[index + 1:-1], before[:index])
                                      or ends_in_control_keyword(before[:index]))
     word = re.search(r"\w+$", before)
-    return bool(word and word.group() not in {"return", "case", "else", "do", "sizeof", "_Alignof"})
+    return bool(word and word.group() not in {"return", "case", "else", "do", "sizeof", "_Alignof", "__extension__"})
 
 
 def prefix_cost_writes(code, offset=0):
@@ -612,6 +613,8 @@ def prefix_cost_writes(code, offset=0):
 
 def cost_writes(code):
     """Yield (offset, field, operator, value) for direct member writes."""
+    # Preserve branch contents without treating conditional directives as C tokens.
+    code = CONDITIONAL_LINE.sub(lambda m: ' ' * len(m.group()), code)
     for match in COST_WRITE.finditer(code):
         field, assign, value, postfix = match.groups()
         if follows_call_or_control(code, match.start(2) if assign else match.start(4)):
@@ -737,10 +740,10 @@ def without_macros(code):
     return keep_cuts(ungroup_model_calls(masked), code)
 
 
-def ungroup_model_calls(code):
+def ungroup_model_calls(code, names=f'{MODEL}|{PARTIAL_COST}|{PARTIAL_SHAPE}'):
     """Give argument, initialization and write checks the same direct call spelling."""
     unwrapped = None
-    for token in re.finditer(rf'\b(?:{MODEL}|{PARTIAL_COST}|{PARTIAL_SHAPE})\b', code):
+    for token in re.finditer(rf'\b(?:{names})\b', code):
         # Require parentheses on both sides of the entire token; an adjacent
         # identifier continuation cannot be mistaken for grouping whitespace.
         left, right = token.span()
@@ -754,7 +757,7 @@ def ungroup_model_calls(code):
                 break
             pairs.append((left - 1, right))
             left, right = left - 1, right + 1
-        if pairs and code.startswith('(', right):
+        if pairs and code.startswith('(', right) and not closes_call_or_control(code[:pairs[-1][1] + 1]):
             if unwrapped is None:
                 unwrapped = list(code)
             for start, end in pairs:
@@ -766,7 +769,8 @@ def declared_model_values(code, found, offset):
     """Model parameters and preceding declarations in still-open blocks."""
     for _, end, params, body_start, body in found.values():
         if body_start <= offset < end:
-            scopes = [set(READ_COST_DECL.findall(params))]
+            body = without_decl_attributes(body, preserve_offsets=True)
+            scopes = [set(READ_COST_DECL.findall(without_decl_attributes(params)))]
             cursor = 0
             while token := MODEL_SCOPE.search(body, cursor, offset - body_start):
                 cursor = token.end()
@@ -822,6 +826,8 @@ def check_model_values(name, code, found, problems, *, header=False):
             problems.append(f"{name}:{line_of(code, pointer.start())}: declares more than one "
                             "LakehouseReadCost in one declaration; declare each on its own")
     for match in READ_COST_DECL.finditer(initializers):
+        if match.start() and ('A' + initializers[match.start() - 1]).isidentifier():
+            continue
         statement = code[max(code.rfind(char, 0, match.start()) for char in ";{}") + 1:match.start()]
         if any(start <= match.start() < end for start, end in aggregates):
             problems.append(f"{name}:{line_of(code, match.start())}: may not embed a LakehouseReadCost in an aggregate")
@@ -855,7 +861,9 @@ def check_model_values(name, code, found, problems, *, header=False):
                         f"LakehouseReadCost by hand; only {MODEL} (read_planning.c) "
                         f"makes one")
     for function, (_, _, params, _, body) in found.items():
-        for variable in set(READ_COST_DECL.findall(params + body)):
+        params = without_decl_attributes(params, preserve_offsets=True)
+        body = without_decl_attributes(body, preserve_offsets=True)
+        for variable in local_declarators(READ_COST_DECL, params, body):
             for write in writes_to(variable).finditer(params + body):
                 op = 1 if write.group(1) else 2
                 if write.group(op) and follows_call_or_control(params + body, write.start(op)):
@@ -962,6 +970,8 @@ def check_face(name, code, problems, model_names):
                             f"{MODEL}; the model reads the relation's own estimate")
 
     for match in re.finditer(rf"\b{PARTIAL_COST}\s*\(", code):
+        if match.start() and ('A' + code[match.start() - 1]).isidentifier():
+            continue
         args = call_arguments(code, match.start())
         values = declared_model_values(code, found, match.start())
         if len(args) != 4 or args[2] not in values:
@@ -969,7 +979,7 @@ def check_face(name, code, problems, model_names):
                             f"the cost {args[2:3]}, not a LakehouseReadCost its function "
                             f"takes from the model")
     for function, (_, _, params, _, body) in found.items():
-        for pointer, shape in sorted(set(SHAPE_DECL.findall(params + body))):
+        for pointer, shape in local_declarators(SHAPE_DECL, params, body):
             written = re.compile(rf"(?=(?P<write>(?<![\w.>]){shape}\b(?:\s*\))*\s*(?:(?:\.|->)\s*\w+\s*)?"
                                  rf"(?:\s*\))*\s*(?P<op>{ASSIGNMENT}|\+\+|--)"
                                  rf"|(?:\+\+|--)[\s(]*{shape}\b))")
@@ -1020,10 +1030,20 @@ def inside_parameter_list(body, offset):
     return prefix.count('(') > prefix.count(')')
 
 
+def local_declarators(pattern, params, body):
+    """Function parameters and local declarations, excluding prototype arguments."""
+    names = set(pattern.findall(params))
+    for declaration in pattern.finditer(body):
+        if not inside_parameter_list(body, declaration.start()):
+            names.add(declaration.group(1) if pattern.groups == 1 else declaration.groups())
+    return sorted(names)
+
+
 def has_call(body, name):
     """Recognize a call, not a block-local prototype under the same name."""
     body = re.sub(r"\b__extension__\b", " ", without_decl_attributes(body))
-    pointer = re.compile(rf'\b\w+\s*(?:\(\s*)+\*\s*{TYPE_QUALIFIER}{name}\s*(?:\)\s*)+\(')
+    body = ungroup_model_calls(body, name)
+    pointer = re.compile(rf'(?:\b\w+|,)\s*(?:\(\s*)+\*\s*{TYPE_QUALIFIER}{name}\s*(?:\)\s*)+\(')
     hidden_until = 0
     declarations = iter(pointer.finditer(body))
     declaration = next(declarations, None)
@@ -1041,8 +1061,6 @@ def has_call(body, name):
         if not whole_identifier(body, occurrence):
             continue
         before, after = body[:offset].rstrip(), body[occurrence.end():].lstrip()
-        while before.endswith('(') and after.startswith(')'):
-            before, after = before[:-1].rstrip(), after[1:].lstrip()
         if before.endswith(('.', '->')) or not after.startswith('('):
             continue
         boundary = statement_start(body, offset)
@@ -1138,7 +1156,7 @@ DECL_BUILTINS = {"struct", "union", "enum", "void", "char", "int", "float", "dou
                  "signed", "unsigned", "short", "long", "_Bool", "_Complex"}
 DECL_MODIFIERS = {"const", "volatile", "restrict", "__restrict", "__restrict__", "_Atomic",
                   "typedef", "extern", "static", "inline", "auto", "register", "_Thread_local",
-                  "pg_nodiscard", "pg_noinline", "PGDLLIMPORT", "PGDLLEXPORT", "_Noreturn", "__extension__"}
+                  "pg_nodiscard", "pg_noinline", "pg_noreturn", "PGDLLIMPORT", "PGDLLEXPORT", "_Noreturn", "__extension__"}
 DECL_KEYWORDS = DECL_BUILTINS | DECL_MODIFIERS
 
 
@@ -1379,7 +1397,9 @@ def imported_tags(root, model_header, include_specs, wanted, visited, cache, *, 
                     if resolved not in cache:
                         text = resolved.read_text(encoding="utf-8-sig")
                         code = code_only(splice(text))
-                        _, _, references = header_declarations(code)
+                        # Literal type fragments (e.g. inside sizeof) need not
+                        # supply their own terminating semicolon.
+                        _, _, references = header_declarations(code + '\n;')
                         cache[resolved] = references, tuple(file_scope_includes(text, code))
                     references, nested = cache[resolved]
                     imported.update(references & wanted)
@@ -1417,13 +1437,13 @@ def file_scope_includes(text, code):
     statements = DIRECTIVE.sub(lambda match: ' ' * len(match.group()), code)
     # Record definitions do not introduce block scope for member tags.
     statements = without_decl_attributes(statements, preserve_offsets=True)
-    braces = re.finditer(rf'(?P<record>{AGGREGATE_BODY.pattern})|[(){{}}]', statements)
+    braces = re.finditer(rf'(?P<record>{AGGREGATE_BODY.pattern})|(?P<operand>\bsizeof\s*\()|[(){{}}]', statements)
     brace = next(braces, None)
     scopes = [True]
     for spec in includes_of(text, code):
         while brace and brace.start() < spec[0]:
             if brace.group().endswith(('{', '(')):
-                scopes.append(scopes[-1] and brace.lastgroup == 'record')
+                scopes.append(scopes[-1] and brace.lastgroup in ('record', 'operand'))
             elif len(scopes) > 1:
                 scopes.pop()
             brace = next(braces, None)

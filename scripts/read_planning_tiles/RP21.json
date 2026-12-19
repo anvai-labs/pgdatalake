@@ -24,7 +24,7 @@
     },
     "fragment": {
       "reason": "A fixture imports a fragment inside sizeof rather than an entire header.",
-      "status": "deferred",
+      "status": "promoted",
       "edits": [
         {
           "file": "tag_fragment.h",

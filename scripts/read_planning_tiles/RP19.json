@@ -5,7 +5,7 @@
   "cases": {
     "selector": {
       "reason": "A fixture passes the sizing callback to a selector rather than calling it. The real sizing entry points call directly.",
-      "status": "deferred",
+      "status": "promoted",
       "edits": [
         {
           "file": "managed_scan.c",
