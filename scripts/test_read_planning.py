@@ -1264,6 +1264,55 @@ spool(double rows)
         self.assertEqual(opened.count("common.h"), 1)
         self.assertNotIn("outside.h", opened)
 
+    def test_imported_tag_lookup_distinguishes_quote_and_angle_headers(self):
+        include = self.root / "src/include"
+        (include / "support").mkdir(parents=True)
+        (include / "tagtypes.h").write_text("/* unrelated */\n")
+        (include / "support/tagtypes.h").write_text("struct ModelOpaque;\n")
+        entry = include / "support/entry.h"
+        self.append(guard.SHARED[1], '#include <support/entry.h>\nextern struct ModelOpaque *object;\n')
+        entry.write_text('#include <tagtypes.h>\n')
+        self.assertIn("ModelOpaque", guard._model_names(self.root))
+        entry.write_text('#include "tagtypes.h"\n')
+        self.assertNotIn("ModelOpaque", guard._model_names(self.root))
+
+    def test_prefix_scan_distinguishes_incremented_receiver_from_member(self):
+        self.append("managed_scan.c", "\nstatic Cost\nread(Path *p)\n{\n"
+                    "\treturn (++p)->total_cost;\n}\n")
+        self.assertEqual(self.problems(), [])
+        for code in ("++(*p).total_cost;", "++p<:i:>.total_cost;"):
+            self.write("managed_scan.c", MANAGED + "\nstatic void\nwrite_cost(Path *p, int i)\n{\n"
+                       f"\t{code}\n}}\n")
+            self.assert_flagged("changes total_cost with '++'")
+
+    def test_constructing_costs_cannot_hide_behind_qualifiers_or_arrays(self):
+        for declaration in ("LakehouseReadCost const fabricated = {1.0, 2.0};",
+                            "return ((const LakehouseReadCost){1.0, 2.0}).total_cost;",
+                            "LakehouseReadCost fabricated[1] = {{1.0, 2.0}};"):
+            self.write("managed_scan.c", MANAGED + "\nstatic Cost\nfabricate(void)\n{\n"
+                       f"\t{declaration}\n}}\n")
+            self.assert_flagged("builds a LakehouseReadCost by hand")
+        self.write("managed_scan.c", MANAGED)
+        self.write("lakehouse.h", "typedef LakehouseReadCost ReadCostAlias;\n")
+        self.assert_flagged("may not alias the LakehouseReadCost type")
+        self.write("lakehouse.h", "static inline Cost\nheader_cost(RelOptInfo *rel)\n{\n"
+                   "\tLakehouseReadCost cost = lakehouse_read_cost(rel->rows, rel->pages);\n"
+                   "\treturn cost.total_cost;\n}\n")
+        self.assert_flagged("a header cannot hold a model value")
+
+    def test_parenthesized_partial_shape_member_is_a_write(self):
+        self.write("managed_scan.c", MANAGED.replace(
+            "\tif (lakehouse_read_partial_shape(rel, &shape))",
+            "\t(shape.workers) = 1;\n\tif (lakehouse_read_partial_shape(rel, &shape))"))
+        self.assert_flagged("writes the partial shape shape")
+
+    def test_write_detection_keeps_offsets_and_real_postfix_writes(self):
+        code = "bins[13];\n++p->total_cost;"
+        self.assertEqual(list(guard.cost_writes(code)), [(code.index("++"), "total_cost", "++", None)])
+        self.write("managed_scan.c", MANAGED.replace(PLAIN_WRITE, PLAIN_WRITE +
+                   "\t(rel->pages)++;\n\t(cost.total_cost)++;\n"))
+        self.assert_flagged("writes rel->pages, an input", "writes cost ('cost.total_cost)++')")
+
     def test_parenthesized_direct_lvalues_are_writes(self):
         self.write("managed_scan.c", MANAGED.replace(PLAIN_WRITE, PLAIN_WRITE +
                    "\t(rel->pages) |= 1;\n\t(path->total_cost) = 0;\n\t(rel)->pages = 0;\n"
@@ -1289,6 +1338,8 @@ extern _Atomic(int) model_state;
 pg_attribute_aligned(16) extern int model_aligned;
 extern _Alignas(GuardAlignment) int model_alignas;
 extern int model_digraph<:GuardCount:>;
+extern int Δmodel_hook;
+__extension__ extern int (model_extension);
 CATALOG(lakehouse, 1247) BKI_BOOTSTRAP { int col; } FormData_lakehouse;
 extern int model_braced[sizeof((int[]){1, 2})];
 #include "lakehouse.h"
@@ -1316,7 +1367,7 @@ extern double model_after;
         self.assertEqual(guard._model_names(self.root), {
             "model_flag", "model_other", "model_counts", "model_abort", "model_hook",
             "model_value", "model_get", "model_tick", "model_state", "model_aligned", "FormData_lakehouse",
-            "model_alignas", "model_digraph",
+            "model_alignas", "model_digraph", "Δmodel_hook", "model_extension",
             "model_braced", "model_record", "model_limit", "model_deprecated",
             "ModelOpaque", "model_opaque", "model_probe", "model_points", "model_nested",
             "MODEL_EMPTY", "MODEL_READY", "model_state_fn", "MODEL_OK", "model_enum_fn",

@@ -46,7 +46,8 @@ or an operator is whole wherever its line was broken. It fails when:
     count as writes. Every member of those names is held to this, whatever
     holds it: a face names its own bookkeeping members otherwise;
   - a face writes a LakehouseReadCost: a variable of that type is assigned
-    only by `= lakehouse_read_cost(...)`, its members are never assigned, it
+    only by `= lakehouse_read_cost(...)`. The type is named directly, never
+    hidden behind an alias or an array. Its members are never assigned, it
     is never initialized from anything else, no compound literal of the type
     exists, each declaration of the type declares one variable, and none is
     declared outside a function. The rule follows declarations of the type,
@@ -236,15 +237,16 @@ COST_WRITE = re.compile(
     rf"(?:({ASSIGNMENT})\s*([^;]*);?|(\+\+|--))", re.S)
 PREFIX_RECEIVER = r"[A-Za-z_]\w*(?:\s*\))*"
 PREFIX_COST_WRITE = re.compile(
-    rf"(\+\+|--)[\s(]*{PREFIX_RECEIVER}(?:\s*(?:->|\.)\s*{PREFIX_RECEIVER})*?"
+    rf"(\+\+|--)[\s(*]*{PREFIX_RECEIVER}(?:\s*(?:->|\.)\s*{PREFIX_RECEIVER})*?"
     r"\s*(?:->|\.)\s*(startup_cost|total_cost)\b")
-READ_COST_DECLARATOR = r"\bLakehouseReadCost\b\s*(?:\(\s*)*(\w+)(?:\s*\))*"
+TYPE_QUALIFIER = r"(?:(?:const|volatile|restrict|_Atomic)\b\s*)*"
+READ_COST_DECLARATOR = rf"\bLakehouseReadCost\b\s*{TYPE_QUALIFIER}(?:\(\s*)*(\w+)(?:\s*\))*"
 READ_COST_DECL = re.compile(READ_COST_DECLARATOR)
 SHAPE_DECL = re.compile(r"\bLakehousePartialShape\s+\**\s*(\w+)")
 PARTIAL_COST = "lakehouse_read_cost_partial"
 PARTIAL_SHAPE = "lakehouse_read_partial_shape"
-BAD_INIT = re.compile(READ_COST_DECLARATOR + r"\s*=(?!=)(?!\s*" + MODEL + r"\s*\()")
-COMPOUND_LITERAL = re.compile(r"\(\s*LakehouseReadCost\s*\)\s*\{")
+BAD_INIT = re.compile(READ_COST_DECLARATOR + r"(?:\s*\[[^\]]*\])*\s*=(?!=)(?!\s*" + MODEL + r"\s*\()")
+COMPOUND_LITERAL = re.compile(rf"\(\s*{TYPE_QUALIFIER}LakehouseReadCost\b\s*{TYPE_QUALIFIER}\)\s*\{{")
 MODEL_CALL = re.compile(r"\s*" + MODEL + r"\s*\(")
 # A directive starts with `#`, its digraph `%:` or its trigraph `??=`.
 DIRECTIVE_MARK = r"(?:#|%:|\?\?=)"
@@ -443,7 +445,7 @@ def writes_to(variable):
     member = r"(?:->\s*|\.\s*)(?:startup_cost|total_cost)\b"
     return re.compile(
         rf"(?<![\w.>\-]){variable}\b(?:\s*\))*\s*({ASSIGNMENT})"					# 1: = or op=
-        rf"|(?<![\w.>\-]){variable}\b(?:\s*\))*\s*(\+\+|--)"						# 2: post-increment
+        rf"|(?<![\w.>\-]){variable}\b(?:\s*{member})?(?:\s*\))*\s*(\+\+|--)"	# 2: post-increment
         rf"|(\+\+|--)\s*{variable}\b(?!\s*(?:->|\.|\[|\())"				# 3: pre-increment
         rf"|(?<![\w.>\-]){variable}\s*{member}\s*{ASSIGNMENT}"	# a member assigned
         rf"|(\+\+|--)\s*{variable}\s*{member}")							# 4: a member incremented
@@ -496,13 +498,18 @@ def follows_control_condition(code, operator):
 
 def prefix_cost_writes(code, offset=0):
     """Scan the outer lvalue and its index expressions independently."""
+    code = code.replace("<:", "[ ").replace(":>", " ]")
     chunks, start = [], 0
     while (opener := code.find("[", start)) >= 0:
         chunks.append(code[start:opener])
         start = matching(code, opener, "[", "]")
         yield from prefix_cost_writes(code[opener + 1:start - 1], offset + opener + 1)
         chunks.append(" " * (start - opener))
-    for match in PREFIX_COST_WRITE.finditer("".join(chunks) + code[start:]):
+    outer = "".join(chunks) + code[start:]
+    for match in PREFIX_COST_WRITE.finditer(outer):
+        receiver = outer[match.end(1):match.start(2)]
+        if receiver.count(")") > receiver.count("("):
+            continue  # e.g. (++p)->field increments p, not field.
         operator, field = match.groups()
         yield offset + match.start(), field, operator, None
 
@@ -633,14 +640,20 @@ def declared_model_values(code, found, offset):
     return names
 
 
-def check_model_values(name, code, found, problems):
+def check_model_values(name, code, found, problems, *, header=False):
     """A LakehouseReadCost is made only by the model, one per declaration, inside
     a function, and never changed."""
     for match in READ_COST_DECL.finditer(code):
         statement = code[max(code.rfind(char, 0, match.start()) for char in ";{}") + 1:match.start()]
+        if re.search(r"\btypedef\b", statement):
+            problems.append(f"{name}:{line_of(code, match.start())}: may not alias the LakehouseReadCost type")
+            continue
+        declarator_tail = code[match.end():].lstrip()
+        if declarator_tail.startswith("["):
+            problems.append(f"{name}:{line_of(code, match.start())}: may not declare an array of model values")
         if statement.count("(") > statement.count(")"):
             continue						# a parameter, of a definition or a prototype
-        if code[match.end():].lstrip().startswith("("):
+        if declarator_tail.startswith("("):
             continue						# a function's return type
         if not any(body_start <= match.start() < end
                    for _, end, _, body_start, _ in found.values()):
@@ -648,6 +661,8 @@ def check_model_values(name, code, found, problems):
                             f"LakehouseReadCost outside a function; a model value lives in "
                             f"the function that takes it from the model")
             continue
+        if header:
+            problems.append(f"{name}:{line_of(code, match.start())}: a header cannot hold a model value")
         end = code.find(";", match.end())
         if len(split_top_level(code[match.start():end if end >= 0 else len(code)], ",")) > 1:
             problems.append(f"{name}:{line_of(code, match.start())}: declares more than one "
@@ -765,9 +780,11 @@ def check_face(name, code, problems, model_names):
     for function, (_, _, params, _, body) in found.items():
         for shape in set(SHAPE_DECL.findall(params + body)):
             written = re.compile(rf"(?<![\w.>]){shape}\s*(?:(?:\.|->)\s*\w+\s*)?"
-                                 rf"(?:{ASSIGNMENT}|\+\+|--)"
-                                 rf"|(?:\+\+|--)\s*{shape}\b")
+                                 rf"(?:\s*\))*\s*({ASSIGNMENT}|\+\+|--)"
+                                 rf"|(?:\+\+|--)[\s(]*{shape}\b")
             for write in written.finditer(params + body):
+                if write.group(1) in ("++", "--") and follows_control_condition(params + body, write.start(1)):
+                    continue
                 problems.append(f"{function}: writes the partial shape {shape} "
                                 f"('{' '.join(write.group(0).split())}'); only "
                                 f"{PARTIAL_SHAPE} fills it")
@@ -833,19 +850,19 @@ def check_header(name, code, problems, model_names):
                                       + argument_tokens(statements)):
         problems.append(f"{name}:{line_of(code, offset)}: {kind} {token}; a "
                         f"header must not carry a scan cost (use read_planning.c)")
-    check_model_values(name, statements, functions(statements), problems)
+    check_model_values(name, statements, functions(statements), problems, header=True)
 
 
 DECL_TAG = re.compile(r"\b(struct|union|enum)(?:\s+([A-Za-z_]\w*))?\s*$")
 REFERENCED_TAG = re.compile(r"\s*(?:[A-Za-z_]\w*\s+)*?(?:struct|union|enum)\s+([A-Za-z_]\w*)\b")
 DECL_ATTRIBUTE = re.compile(r"\b(?:__attribute__|__declspec|_Alignas|alignas|pg_attribute_\w+|"
                             r"_Atomic|(?:__)?typeof(?:__|_unqual)?)\s*\(|\[\[")
-DECL_WORD = re.compile(r"[A-Za-z_]\w*")
+DECL_WORD = re.compile(r"[^\W\d]\w*")
 DECL_BUILTINS = {"struct", "union", "enum", "void", "char", "int", "float", "double",
                  "signed", "unsigned", "short", "long", "_Bool", "_Complex"}
 DECL_MODIFIERS = {"const", "volatile", "restrict", "__restrict", "__restrict__", "_Atomic",
                   "typedef", "extern", "static", "inline", "auto", "register", "_Thread_local",
-                  "pg_nodiscard", "pg_noinline", "_Noreturn"}
+                  "pg_nodiscard", "pg_noinline", "_Noreturn", "__extension__"}
 DECL_KEYWORDS = DECL_BUILTINS | DECL_MODIFIERS
 
 
@@ -940,7 +957,7 @@ def _declarator_name(text, typed=True):
         tagged = any(word in {"struct", "union", "enum"} for word in words)
         built_in = any(word in DECL_BUILTINS for word in words)
         only_type = typed and len(identifiers) <= int(tagged or not built_in)
-        grouped_name = re.match(r"[A-Za-z_]\w*(?:\s*[\[(]|\s*$)", inner)
+        grouped_name = re.match(DECL_WORD.pattern + r"(?:\s*[\[(]|\s*$)", inner)
         if inner.startswith(("*", "(")) or ((only_type or not identifiers) and grouped_name):
             return _declarator_name(inner, typed=False)
     return identifiers[-1] if identifiers else None
@@ -986,10 +1003,11 @@ def imported_tags(root, model_header, include_specs, wanted, visited):
     pending = [(model_header, include_specs)]
     while pending and wanted - imported:
         current, includes = pending.pop()
-        for _, keyword, header in includes:
+        for _, keyword, header, quoted in includes:
             if keyword == "include_next" or header is None:
                 continue
-            for directory in (current.parent, *roots):
+            search = (current.parent, *roots) if quoted else roots
+            for directory in search:
                 target = directory / header
                 if not target.is_file():
                     continue
@@ -1022,14 +1040,14 @@ def _model_names(root):
     for spec in includes_of(text, code):
         if not wanted - imported:
             break
-        offset, _, _ = spec
+        offset, _, _, _ = spec
         _, _, earlier = header_declarations(code[:offset])
         imported.update(imported_tags(root, path, [spec], wanted - imported - earlier, visited))
     return frozenset(names | (wanted - imported))
 
 
 def includes_of(text, code):
-    """(offset, keyword, header) for each include in a file, in order. `header` is the
+    """(offset, keyword, header, quoted) for each include in a file, in order. `header` is the
     name as written, or None when it cannot be read as one. It is
     read from the file's text, where literals are whole, at the place the
     spliced `code` maps to, with the file's own splices removed too: an
@@ -1040,7 +1058,7 @@ def includes_of(text, code):
         rest = splice(text[raw_of(code, match.end()):])
         operand = INCLUDED.match(rest)
         header = None if operand is None else (operand.group(1) or operand.group(2))
-        found.append((match.start("mark"), match.group("keyword"), header))
+        found.append((match.start("mark"), match.group("keyword"), header, bool(operand and operand.group(1))))
     return found
 
 
@@ -1078,7 +1096,7 @@ def check_includes(root, lake, sources, problems):
     graph = {}
     for name, (text, code) in sources.items():
         edges = []
-        for offset, keyword, header in includes_of(text, code):
+        for offset, keyword, header, _ in includes_of(text, code):
             if header is None:
                 problems.append(f"{name}:{line_of(code, offset)}: includes something other than "
                                 f"a quoted or bracketed header name; name the header")
