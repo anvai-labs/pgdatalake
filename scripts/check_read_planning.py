@@ -1472,7 +1472,7 @@ def file_scope_includes(text, code):
     # Record definitions do not introduce block scope for member tags.
     statements = without_decl_attributes(statements, preserve_offsets=True)
     braces = re.finditer(rf'(?P<record>\b(?:struct|union|enum)(?:\s+{identifier_pattern(statements)})?\s*\{{)'
-                         r'|(?P<operand>\bsizeof\s*\((?:\s*\()*)|[(){}]', statements)
+                         r'|(?P<operand>\b(?:sizeof|_Alignof|alignof|__alignof__?)\s*\((?:\s*\()*)|[(){}]', statements)
     brace = next(braces, None)
     scopes = [True]
     for spec in includes_of(text, code):
