@@ -83,6 +83,10 @@ class RatchetTest(unittest.TestCase):
         registry = load_tiles()
         self.assertTrue(registry)
         self.assertEqual(list(cases(registry)), sorted(registry))
+        # Inspect actual methods with an unfiltered loader even under -k.
+        discovered = unittest.TestLoader().getTestCaseNames(type(self))
+        self.assertCountEqual([name for name in discovered if name.startswith('test_RP')],
+                              ['test_' + key.replace('-', '_') for key in registry])
         for category in {key.partition('-')[0] for key in registry}:
             self.assertEqual(list(cases(registry, category)),
                              sorted(key for key in registry if key.startswith(category + '-')))

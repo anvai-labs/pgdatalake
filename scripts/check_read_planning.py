@@ -136,6 +136,7 @@ SHARED = ("read_planning.c", "read_planning.h")
 FACE_HEADERS = ("lakehouse_fdw.h", "lakehouse_tableam.h")
 MODEL = "lakehouse_read_cost"
 COST_FIELDS = ("startup_cost", "total_cost")
+PRICE_SOURCE = re.compile(r"(\w+)\s*\.\s*(startup_cost|total_cost)")
 
 
 def _core_coster_names():
@@ -900,7 +901,7 @@ def check_face(name, code, problems, model_names):
             #                         startup_cost, total_cost, ...)
             values = declared_model_values(code, found, offset)
             costs = args[5:7]
-            sources = [re.fullmatch(r"(\w+)\.(startup_cost|total_cost)", cost) for cost in costs]
+            sources = [PRICE_SOURCE.fullmatch(cost) for cost in costs]
             ok = (len(sources) == 2 and all(sources)
                   and [source.group(2) for source in sources] == list(COST_FIELDS)
                   and all(source.group(1) in values for source in sources))
@@ -923,7 +924,7 @@ def check_face(name, code, problems, model_names):
                             f"cost is set once, from the model's cost")
             continue
         value = " ".join(rhs.split()).rstrip(";").strip()
-        source = re.fullmatch(r"(\w+)\.(startup_cost|total_cost)", value)
+        source = PRICE_SOURCE.fullmatch(value)
         if not source or source.group(2) != field:
             problems.append(f"{name}:{line}: sets {field} from '{value}', not from the "
                             f"model's cost")
@@ -1481,7 +1482,11 @@ def file_scope_includes(text, code):
                 if brace.lastgroup == 'operand':
                     scopes.extend([scopes[-1]] * brace.group().count('('))
                 else:
-                    scopes.append(scopes[-1] and brace.lastgroup == 'record')
+                    # Grouping at the start of an array bound or after an
+                    # arithmetic operator does not open a prototype scope.
+                    grouped = (brace.group() == '(' and
+                               statements[:brace.start()].rstrip().endswith(('[', '+', '-', '/', '%')))
+                    scopes.append(scopes[-1] and (brace.lastgroup == 'record' or grouped))
             elif len(scopes) > 1:
                 scopes.pop()
             brace = next(braces, None)
