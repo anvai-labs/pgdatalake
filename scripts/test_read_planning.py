@@ -913,19 +913,117 @@ spool(double rows)
             "read_planning.h: includes face header lakehouse_fdw.h through "
             "read_planning.h -> lakehouse_mid.h"])
 
-    def test_a_pointer_parameter_may_carry_its_qualifiers(self):
-        # `RelOptInfo *__restrict rel` is a pointer parameter, as a const or a
-        # pg_restrict one is; the model may be called on each.
+    def test_a_pointer_parameter_may_be_written_any_of_its_ways(self):
+        # One or more type words, one star wherever the spaces are, qualifier
+        # words, then the name: a pointer parameter in each of these.
+        for parameter, is_pointer in (
+                ("RelOptInfo *rel", True), ("RelOptInfo*rel", True), ("RelOptInfo* rel", True),
+                ("RelOptInfo * rel", True), ("RelOptInfo*\trel", True), ("RelOptInfo *\n\t\trel", True),
+                ("RelOptInfo *__restrict rel", True), ("const RelOptInfo *rel", True),
+                ("RelOptInfo * const rel", True), ("RelOptInfo *pg_restrict rel", True),
+                ("struct RelOptInfo *rel", True),
+                ("RelOptInfo **rel", False), ("RelOptInfo* *rel", False), ("RelOptInfo ** rel", False),
+                ("RelOptInfo * const * rel", False), ("RelOptInfo rel", False),
+                ("void (*cb)(RelOptInfo *rel)", False), ("RelOptInfo *relname", False),
+                ("RelOptInfo *rel[4]", False), ("", False)):
+            self.assertIs(bool(guard.pointer_parameter(parameter, "rel")), is_pointer, parameter)
+        # Through a face: the star against the type is still a pointer's.
         signature = "lakehouse_managed_set_rel_pathlist(PlannerInfo *root, RelOptInfo *rel)"
-        for qualifier in ("", "__restrict ", "const ", "pg_restrict "):
+        for parameter in ("RelOptInfo*rel", "RelOptInfo* rel", "RelOptInfo*\trel", "RelOptInfo * __restrict rel"):
             self.write("managed_scan.c", MANAGED.replace(
-                signature, f"lakehouse_managed_set_rel_pathlist(PlannerInfo *root, RelOptInfo *{qualifier}rel)"))
-            self.assertEqual(self.problems(), [], qualifier)
-        # Two stars are not one pointer, and a value is not a pointer.
-        for parameter in ("RelOptInfo **rel", "RelOptInfo rel"):
+                signature, f"lakehouse_managed_set_rel_pathlist(PlannerInfo *root, {parameter})"))
+            self.assertEqual(self.problems(), [], parameter)
+        for parameter in ("RelOptInfo **rel", "RelOptInfo* *rel", "RelOptInfo * const * rel"):
             self.write("managed_scan.c", MANAGED.replace(
                 signature, f"lakehouse_managed_set_rel_pathlist(PlannerInfo *root, {parameter})"))
             self.assert_flagged("calls lakehouse_read_cost on rel, which is not a pointer parameter")
+
+    def test_the_include_reader_reads_the_file_through_the_splices(self):
+        # A continued macro above an include shifts the spliced text by two
+        # characters; the include's name is still read from the file.
+        continued = "#define MAXW(a, b) \\\n\t((a) > (b) ? (a) : (b))\n"
+        self.write(guard.SHARED[0], SHARED_C + continued + "#include <math.h>\n")
+        self.write(guard.SHARED[1], SHARED_H)
+        self.assertEqual(self.problems(), [])			# no false accusation in the model's file
+        # The include is still found where it is refused: a file from below
+        # the top level, in a face.
+        (self.lake / "sub").mkdir()
+        (self.lake / "sub" / "aliases.h").write_text("#define C cost_seqscan\n")
+        self.write(guard.SHARED[0], SHARED_C)
+        line = MANAGED.count("\n") + 4
+        self.write("managed_scan.c", MANAGED + "\n" + continued + '#include "sub/aliases.h"\n')
+        self.assert_flagged(f"managed_scan.c:{line}: includes sub/aliases.h, a file of the lakehouse "
+                            "directory that is not at its top level")
+        # ... and an intermediary cannot hide the model's reach of a face file.
+        self.write("managed_scan.c", MANAGED)
+        self.write("lakehouse_mid.h", continued + '#include "lakehouse_fdw.h"\n')
+        self.write(guard.SHARED[1], SHARED_H + '#include "lakehouse_mid.h"\n')
+        self.assert_flagged("read_planning.h: includes face header lakehouse_fdw.h through "
+                            "read_planning.h -> lakehouse_mid.h")
+        # A direct one in the model's header, after the same continued macro.
+        self.write("lakehouse_mid.h", "")
+        self.write(guard.SHARED[1], SHARED_H + continued + '#include "lakehouse_fdw.h"\n')
+        self.assertEqual(self.problems(), ["read_planning.h: includes face header lakehouse_fdw.h"])
+
+    def test_an_include_the_guard_cannot_read_is_refused_in_every_lakehouse_file(self):
+        # A name through a macro is refused wherever it is written: it could
+        # otherwise let the model reach a face file, or a face reach an
+        # unread one, without being seen.
+        macro = '#define FACE_H "lakehouse_fdw.h"\n#include FACE_H\n'
+        for name, base in (("lakehouse_mid.h", ""), ("managed_scan.c", MANAGED), ("helpers.c", ""),
+                           (guard.SHARED[1], SHARED_H)):
+            self.write(name, base + macro)
+            self.assert_flagged(f"{name}:{base.count(chr(10)) + 2}: includes something other than a "
+                                "quoted or bracketed header name; name the header")
+        # And through it the model still does not reach a face file unseen.
+        self.write("lakehouse_mid.h", macro)
+        self.write("managed_scan.c", MANAGED)
+        self.write("helpers.c", "")
+        self.write(guard.SHARED[1], SHARED_H + '#include "lakehouse_mid.h"\n')
+        problems = self.problems()
+        self.assertTrue(problems and all(p.startswith("lakehouse_mid.h:2:") for p in problems), problems)
+        self.assertFalse(any("through" in p for p in problems), problems)
+
+    def test_the_models_names_are_read_from_every_declaration_form(self):
+        # Functions (a prototype split across lines), comma-separated
+        # variables, typedefs of every kind; a struct's members are not names.
+        header = ("#ifndef LAKEHOUSE_READ_PLANNING_H\n#define LAKEHOUSE_READ_PLANNING_H\n"
+                  "extern double lakehouse_plan_rows_scale, lakehouse_plan_rows_max;\n"
+                  "extern bool lakehouse_re\\\nad_cost(double, unsigned);\n"
+                  "typedef unsigned long LakehousePages;\n"
+                  "typedef int LakehouseCounts[4];\n"
+                  "typedef bool (*LakehouseSizerFn) (void);\n"
+                  "typedef struct\n{\n\tCost\t\ttotal_cost;\n} LakehouseReadCost;\n"
+                  "typedef struct LakehouseNote *LakehouseNotePtr;\n"
+                  "extern bool lakehouse_size_hook(void);\n"
+                  "#endif\n")
+        self.write(guard.SHARED[1], header)
+        self.assertEqual(guard._model_names(self.root), {
+            "lakehouse_plan_rows_scale", "lakehouse_plan_rows_max", "lakehouse_read_cost", "LakehousePages",
+            "LakehouseCounts", "LakehouseSizerFn", "LakehouseReadCost", "LakehouseNotePtr",
+            "lakehouse_size_hook"})
+        self.assertEqual(self.problems(), [])
+        # So a macro named like the spliced one is refused.
+        line = MANAGED.count("\n") + 2
+        for macro_name in ("lakehouse_read_cost", "LakehousePages", "lakehouse_size_hook"):
+            self.write("managed_scan.c", MANAGED + f"\n#define {macro_name} my_cost\n")
+            self.assert_flagged(f"managed_scan.c:{line}: a macro is named like the model's {macro_name}")
+
+    def test_a_bracketed_path_below_the_top_level_is_refused_and_a_bare_name_is_a_limit(self):
+        # The quoting of the path does not matter: the file is the directory's.
+        (self.lake / "sub").mkdir()
+        (self.lake / "sub" / "aliases.h").write_text("#define C cost_seqscan\n")
+        line = MANAGED.count("\n") + 2
+        for form in ("#include <sub/aliases.h>\n", "#include \"./sub/aliases.h\"\n", "#include <./sub/aliases.h>\n"):
+            self.write("managed_scan.c", MANAGED + "\n" + form)
+            problems = self.problems()
+            self.assertEqual(len(problems), 1, form)
+            self.assertTrue(problems[0].startswith(f"managed_scan.c:{line}: includes "), (form, problems))
+        # A bare name that only the compiler's include path would find there
+        # is out of reach: the guard does not follow that path. The docstring
+        # says so, and this pins it.
+        self.write("managed_scan.c", MANAGED + "\n#include <aliases.h>\n")
+        self.assertEqual(self.problems(), [])
 
     def test_a_cost_member_s_name_is_not_passed_as_an_argument(self):
         # In a face, a cost carried by hand under a member's name.
@@ -953,6 +1051,30 @@ spool(double rows)
         self.assertNotEqual(other, MANAGED)
         self.write("managed_scan.c", other)
         self.assertEqual(self.problems(), [])
+
+    def test_an_include_is_read_however_it_is_written(self):
+        # An include continued onto the next line, a splice around its keyword,
+        # a comment opened on its line and closed below: all legal, and read.
+        for text in ('#include \\\n"math.h"\n', "# \\\ninclude <math.h>\n", "#inc\\\nlude <math.h>\n",
+                     '#include "nodes/nodes.h" /* a\n   comment */\n', "#include <math.h> // fine\n",
+                     "#define A(x) \\\n\t((x) + 1)\n#define B(x) \\\n\t((x) + 2)\n#include <math.h>\n"):
+            for name, base in ((guard.SHARED[1], SHARED_H), (guard.SHARED[0], SHARED_C),
+                               ("managed_scan.c", MANAGED), ("helpers.c", "")):
+                self.write(name, base + "\n" + text)
+                self.assertEqual(self.problems(), [], (name, text))
+        (self.lake / "helpers.c").unlink()
+        # The same spellings are refused where they include what may not be included.
+        (self.lake / "sub").mkdir()
+        (self.lake / "sub" / "aliases.h").write_text("#define C cost_seqscan\n")
+        self.write("managed_scan.c", MANAGED + '\n#include \\\n\t"sub/aliases.h"\n')
+        self.assert_flagged("managed_scan.c:36: includes sub/aliases.h, a file of the lakehouse directory "
+                            "that is not at its top level")
+        self.write("managed_scan.c", MANAGED)
+        for text in ('#include \\\n"lakehouse_fdw.h"\n', "# \\\ninclude <lakehouse_tableam.h>\n",
+                     '#include "lakehouse_fdw.h" /* a\n   comment */\n'):
+            self.write(guard.SHARED[1], SHARED_H + "\n" + text)
+            self.assertEqual(len(self.problems()), 1, text)
+            self.assertIn("includes face header", self.problems()[0])
 
     def test_main_exits_nonzero_exactly_when_there_are_problems(self):
         with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()) as err:

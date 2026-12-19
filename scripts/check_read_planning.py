@@ -78,10 +78,11 @@ or an operator is whole wherever its line was broken. It fails when:
     allowed, or at file scope. Each listed function's allowed tokens must
     all still be used, so the registry stays exact;
   - a lakehouse file includes a file of the lakehouse directory that is not
-    at its top level (only those are read); or read_planning.c or
-    read_planning.h includes a face's file, directly or through other
-    lakehouse files, by any path (`"lakehouse_fdw.h"`, `"./lakehouse_fdw.h"`,
-    `<...>`), or includes anything it cannot read as a quoted or bracketed
+    at its top level (only those are read), by a quoted or a bracketed path
+    read from that directory; or read_planning.c or read_planning.h includes
+    a face's file, directly or through other lakehouse files, by any path
+    (`"lakehouse_fdw.h"`, `"./lakehouse_fdw.h"`, `<...>`); or any lakehouse
+    file includes something the guard cannot read as a quoted or bracketed
     name, such as a macro (a trailing comment is not part of the name). The
     dependencies point from the faces to the model, never back.
 
@@ -99,8 +100,10 @@ its reach, and for code review:
   - code in a file it does not read: anything but the lakehouse directory's
     top-level .c and .h files, so a core header (an edit to which the core
     allowlist guards separately) or a system header; a lakehouse file cannot
-    pull in a file from below the lakehouse directory's top level, which the
-    include rule refuses.
+    pull in a file from below the lakehouse directory's top level by a path
+    that names it, which the include rule refuses, but the guard does not
+    follow the compiler's include path: a bare name that resolves into a
+    subdirectory is out of reach.
 
 It finds a function by PostgreSQL's layout (at the top level, the name at the
 start of a line, the brace after the parameters), which the pre-commit
@@ -255,7 +258,6 @@ TRIGRAPH = re.compile(r"\?\?[-=/'()<>!|]")
 # The delimiters are looked around, not consumed, so two adjacent arguments
 # of those names are two findings.
 COST_MEMBER_ARGUMENT = re.compile(r"(?<=[(,])\s*(startup_cost|total_cost)\s*(?=[,)])")
-COMMENT = re.compile(r"/\*.*?\*/|//.*")
 INCLUDED = re.compile(r'\s*(?:"([^"\n]+)"|<([^>\n]+)>)\s*$')
 TOKEN = re.compile(
     r'//[^\n]*|/\*.*?\*/|"(?:\\.|[^"\\\n])*"|\'(?:\\.|[^\'\\\n])*\'',
@@ -303,6 +305,13 @@ def line_of(code, offset):
     """The line of `offset` in the file: a splice takes a newline out of the
     text, not out of the file."""
     return code.count("\n", 0, offset) + bisect.bisect_right(getattr(code, "cuts", ()), offset) + 1
+
+
+def raw_of(code, offset):
+    """`offset`, a position in the spliced `code`, as the position of the same
+    character in the file's text: each splice before it took two characters
+    out of the code."""
+    return offset + 2 * bisect.bisect_right(getattr(code, "cuts", ()), offset)
 
 
 def matching(code, start, opener, closer):
@@ -424,6 +433,14 @@ def check_name_shapes(name, code, problems):
     for found in TRIGRAPH.finditer(code):
         problems.append(f"{name}:{line_of(code, found.start())}: a trigraph sequence; names "
                         f"are read as written")
+
+
+def pointer_parameter(parameter, relation):
+    """Whether one parameter of a function's list is `relation`, declared a
+    pointer: one or more type words, one star (wherever the spaces are),
+    qualifier words, then the name."""
+    return re.fullmatch(rf"\s*[A-Za-z_]\w*(?:\s+[A-Za-z_]\w*)*\s*\*\s*(?:[A-Za-z_]\w*\s+)*{relation}\s*",
+                        parameter) is not None
 
 
 def split_top_level(text, separator):
@@ -616,9 +633,8 @@ def check_face(name, code, problems, model_names):
         relation = rows.group(1)
         enclosing = [params for start, end, params, _, _ in found.values()
                      if start <= match.start() < end]
-        if not any(re.search(rf"(?<![\w*])\*\s*(?:[A-Za-z_]\w*\s+)*{relation}\s*(?:,|$)",
-                             params.strip() + ",")
-                   for params in enclosing):
+        if not any(pointer_parameter(parameter, relation)
+                   for params in enclosing for parameter in split_top_level(params, ",")):
             problems.append(f"{name}:{line}: calls {MODEL} on {relation}, which is not a "
                             f"pointer parameter of its function; the model reads the "
                             f"relation the planner passed in")
@@ -711,26 +727,58 @@ def check_header(name, code, problems, model_names):
     check_model_values(name, statements, functions(statements), problems)
 
 
+def _declared_names(declaration):
+    """The names a declaration declares. The identifier after a `(*` when the
+    first parenthesis opens a function-pointer declarator; else the
+    identifier before a function's parameter list; else the last identifier
+    of each top-level declarator, an array's size left out."""
+    pointer = re.match(r"[^(]*\(\*\s*([A-Za-z_]\w*)", declaration)
+    if pointer:
+        return {pointer.group(1)}
+    first = split_top_level(declaration, ",")[0]
+    paren = first.find("(")
+    if paren >= 0:
+        words = re.findall(r"[A-Za-z_]\w*", first[:paren])
+        return {words[-1]} if words else set()
+    names = set()
+    for declarator in split_top_level(declaration, ","):
+        words = re.findall(r"[A-Za-z_]\w*", declarator.split("[")[0])
+        if words:
+            names.add(words[-1])
+    return names
+
+
 def _model_names(root):
     """Every name read_planning.h declares: its functions, its variables and
     its types. A macro of such a name, in a file that uses it, would turn
     that use into something else while the text still names the model."""
     path = root / LAKE / "read_planning.h"
-    text = code_only(path.read_text()) if path.is_file() else ""
-    names = set(re.findall(r"^\s*extern\s+[^(;]*?\b([A-Za-z_]\w*)\s*(?:\(|;)", text, re.M))
-    names |= set(re.findall(r"^\s*typedef\s+(?:struct\s+)?([A-Za-z_]\w*)", text, re.M))
-    names |= set(re.findall(r"^\s*\}\s*([A-Za-z_]\w*)\s*;", text, re.M))
+    text = splice(code_only(path.read_text())) if path.is_file() else ""
+    flat = re.sub(r"\{.*?\}", " ", text, flags=re.S)		# a struct's members are not declared names
+    names = set()
+    for piece in flat.split(";"):
+        # A piece may carry what precedes its declaration (the first one
+        # carries the include guard and the includes); the keyword starts a line.
+        declaration = re.search(r"(?m)^[ \t]*(?:extern|typedef)\b(.*)", piece, re.S)
+        if declaration:
+            names |= _declared_names(declaration.group(1))
     return frozenset(names)
 
 
 def includes_of(text, code):
-    """(offset, header, quoted) for each include of a file, in order. `header`
-    is the name as written, or None when it cannot be read as one."""
+    """(offset, header) for each include of a file, in order. `header` is the
+    name as written, or None when it cannot be read as one. It is
+    read from the file's text, where literals are whole, at the place the
+    spliced `code` maps to, with the file's own splices removed too: an
+    include may be continued onto the next line, and a comment opened on its
+    line may end below."""
     found = []
     for match in INCLUDE.finditer(code):
-        operand = INCLUDED.match(COMMENT.sub(" ", text[match.end():].split("\n", 1)[0]))
+        rest = splice(text[raw_of(code, match.end()):])
+        line = re.sub(r"/\*.*?(?:\*/|$)|//[^\n]*", " ", rest, flags=re.S).split("\n", 1)[0]
+        operand = INCLUDED.match(line)
         header = None if operand is None else (operand.group(1) or operand.group(2))
-        found.append((match.start(), header, operand is not None and operand.group(1) is not None))
+        found.append((match.start(), header))
     return found
 
 
@@ -744,14 +792,13 @@ def check_includes(lake, sources, problems):
     graph = {}
     for name, (text, code) in sources.items():
         edges = []
-        for offset, header, quoted in includes_of(text, code):
+        for offset, header in includes_of(text, code):
             if header is None:
-                if name in SHARED:
-                    problems.append(f"{name}:{line_of(code, offset)}: includes something other "
-                                    f"than a quoted or bracketed header name; name the header")
+                problems.append(f"{name}:{line_of(code, offset)}: includes something other than "
+                                f"a quoted or bracketed header name; name the header")
                 continue
             inside = lake / header
-            if (quoted and Path(header).name not in top and inside.is_file()
+            if (Path(header).name not in top and inside.is_file()
                     and inside.resolve().is_relative_to(directory)):
                 problems.append(f"{name}:{line_of(code, offset)}: includes {header}, a file of "
                                 f"the lakehouse directory that is not at its top level; this "
