@@ -764,21 +764,168 @@ spool(double rows)
                   "static void note(void)\n{\n\tADD(x);\n}\n")
         self.assertEqual(self.problems(), [])
 
-    def test_names_are_read_as_written(self):
-        spliced = "static void shave(void)\n{\n\tcost_\\\nseqscan(NULL, NULL, NULL, NULL);\n}\n"
-        self.append("managed_scan.c", "\n" + spliced)
-        self.assert_flagged("managed_scan.c:38: a name spliced across lines")
-        self.write("managed_scan.c", MANAGED + "\nstatic void shave(void)\n{\n"
-                  "\tcost_seqsc\\u0061n(NULL, NULL, NULL, NULL);\n}\n")
-        self.assert_flagged("a name written with a universal character name")
-        self.write("managed_scan.c", MANAGED)
-        for name in ("lakehouse.h", "helpers.c"):
-            self.write(name, spliced)
-            self.assert_flagged(f"{name}:3: a name spliced across lines")
-        # A continued macro line is not a splice: whitespace follows the newline.
+    def test_the_text_is_read_with_its_splices_removed(self):
+        # A backslash-newline is a splice to C, so it is one here: in a name,
+        # in an operator, wherever it falls. Nothing hides behind one.
+        # In a name: the core coster is seen, and called.
+        self.append("managed_scan.c", "\nstatic void shave(void)\n{\n"
+                                      "\tcost_\\\nseqscan(NULL, NULL, NULL, NULL);\n}\n")
+        self.assert_flagged(f"managed_scan.c:{MANAGED.count(chr(10)) + 4}: calls cost_seqscan; "
+                            "read costs come from")
+        # In the member-access operator: a write is a write, in a face ...
+        for write, fragment in (("\tpath->\\\n\ttotal_cost = 1;\n", "sets total_cost from '1'"),
+                                ("\tpath.\\\n\ttotal_cost = 2;\n", "sets total_cost from '2'"),
+                                # the next line begins at its first character: indented, `-` and
+                                # `>` would be two tokens, and no member access
+                                ("\tpath -\\\n>total_cost = 3;\n", "sets total_cost from '3'")):
+            self.write("managed_scan.c", MANAGED.replace(PLAIN_WRITE, PLAIN_WRITE + write))
+            self.assert_flagged(fragment)
+        # ... in another source, on a model input and on a partial shape.
+        self.write("helpers.c", "static void discount(Path *path)\n{\n"
+                  "\tpath->\\\n\t\ttotal_cost *= 0.9;\n}\n")
+        self.assert_flagged("discount prices work outside the read model (writes path cost write)")
+        self.write("managed_scan.c", MANAGED.replace(
+            "\tcost = lakehouse_read_cost(rel->rows, rel->pages);\n",
+            "\trel->\\\n\t\trows *= 0.9;\n\tcost = lakehouse_read_cost(rel->rows, rel->pages);\n"))
+        self.assert_flagged("writes rel->rows, an input of lakehouse_read_cost")
+        self.write("managed_scan.c", MANAGED.replace(
+            "\tif (lakehouse_read_partial_shape(rel, &shape))\n",
+            "\tshape.\\\n\t\tworkers = 2;\n\tif (lakehouse_read_partial_shape(rel, &shape))\n"))
+        self.assert_flagged("lakehouse_managed_set_rel_pathlist: writes the partial shape shape")
         (self.lake / "helpers.c").unlink()
-        self.write("lakehouse.h", "#define TWICE(x) \\\n\t((x) * 2)\n")
+        # A line number is still the file's: what follows a splice is on the
+        # next line of the file.
+        self.write("managed_scan.c", MANAGED.replace(
+            PLAIN_WRITE, PLAIN_WRITE + "\tpath\\\n\t->total_cost = 1;\n"))
+        line = MANAGED[:MANAGED.index(PLAIN_WRITE)].count("\n") + 3
+        self.assert_flagged(f"managed_scan.c:{line}: sets total_cost from '1'")
+        # A name is not written with a universal character name, and no
+        # trigraph sequence appears: neither reads as the character it would
+        # be to a compiler told to read it. In any lakehouse file.
+        shapes = (("static void shave(void)\n{\n\tcost_seqsc\\u0061n(NULL, NULL, NULL, NULL);\n}\n",
+                   "a name written with a universal character name"),
+                  ("static void shave(void)\n{\n\treturn 1??!2;\n}\n", "a trigraph sequence"))
+        for text, fragment in shapes:
+            for name, base in (("managed_scan.c", MANAGED), ("lakehouse.h", ""), ("helpers.c", ""),
+                               (guard.SHARED[0], SHARED_C), (guard.SHARED[1], SHARED_H)):
+                self.write(name, base + "\n" + text)
+                self.assert_flagged(f"{name}:{base.count(chr(10)) + 4}: {fragment}")
+
+    def test_the_models_own_file_is_held_to_the_macro_and_name_shape_rules(self):
+        # read_planning.c names cpu_operator_cost by design, so the name rules
+        # do not reach it; what a macro names, and how a name is written,
+        # still do. Its header is a header.
+        encoded = "static void shave(void)\n{\n\tcost_seqsc\\u0061n();\n}\n"
+        for name, base in ((guard.SHARED[0], SHARED_C), (guard.SHARED[1], SHARED_H)):
+            line = base.count("\n") + 1
+            self.write(name, base + "#define C cost_seqscan\n")
+            self.assert_flagged(f"{name}:{line}: a macro names a core coster (cost_seqscan)")
+            self.write(name, base + "\n" + encoded)
+            self.assert_flagged(f"{name}:{line + 3}: a name written with a universal character name")
+        # In read_planning.c alone, that name is the one finding.
+        self.write(guard.SHARED[0], SHARED_C + "\n" + encoded)
+        self.write(guard.SHARED[1], SHARED_H)
+        self.assertEqual(self.problems(), [
+            f"{guard.SHARED[0]}:{SHARED_C.count(chr(10)) + 4}: a name written with a universal "
+            "character name; names are read as written"])
+
+    def test_a_macro_may_not_be_named_like_anything_the_model_declares(self):
+        # The text would still name the model while the use went elsewhere.
+        # The names are whatever read_planning.h declares: its functions, its
+        # variables and its types.
+        self.write(guard.SHARED[1], SHARED_H + "extern double lakehouse_plan_rows_max;\n"
+                   "extern BlockNumber lakehouse_relpages_from_rows(double rows);\n"
+                   "typedef struct LakehouseReadCost\n{\n\tCost\t\ttotal_cost;\n} LakehouseReadCost;\n")
+        self.assertEqual(guard._model_names(self.root),
+                         {"lakehouse_plan_rows_max", "lakehouse_relpages_from_rows",
+                          "LakehouseReadCost"})
+        line = MANAGED.count("\n") + 2
+        for macro_name in ("lakehouse_plan_rows_max", "lakehouse_relpages_from_rows",
+                           "LakehouseReadCost"):
+            self.write("managed_scan.c", MANAGED + f"\n#define {macro_name} my_cost\n")
+            self.assert_flagged(f"managed_scan.c:{line}: a macro is named like the model's "
+                                f"{macro_name}")
+        # A name that merely holds one of the model's is not one of them.
+        self.write("managed_scan.c", MANAGED + "\n#define lakehouse_plan_rows_maximum my_cost\n")
         self.assertEqual(self.problems(), [])
+
+    def test_the_models_names_are_what_its_header_declares_on_the_real_tree(self):
+        names = guard._model_names(guard.REPO)
+        for name in ("lakehouse_read_size", "lakehouse_read_cost", "lakehouse_read_partial_shape",
+                     "lakehouse_read_cost_partial", "lakehouse_relpages_from_rows",
+                     "lakehouse_scan_worker_limit", "lakehouse_parallel_divisor",
+                     "lakehouse_plan_rows_scale", "lakehouse_plan_rows_max",
+                     "lakehouse_scan_parallelism", "LakehouseReadCost", "LakehousePartialShape",
+                     "LakehouseReadSizer"):
+            self.assertIn(name, names)
+        for not_a_name in ("Cost", "PlannerInfo", "RelOptInfo", "Query", "Path", "BlockNumber",
+                           "bool", "double", "int", "extern"):
+            self.assertNotIn(not_a_name, names)
+
+    def test_no_lakehouse_file_includes_one_from_below_the_top_level(self):
+        # Only the lakehouse directory's top-level .c and .h files are read, so
+        # none may include a lakehouse file from below it: that file's macros
+        # and code would reach a face unread.
+        (self.lake / "sub").mkdir()
+        (self.lake / "sub" / "aliases.h").write_text("#define C cost_seqscan\n")
+        line = MANAGED.count("\n") + 2
+        self.append("managed_scan.c", "\n#include \"sub/aliases.h\"\nstatic void shave(void)\n{\n"
+                                      "\tC(NULL, NULL, NULL, NULL);\n}\n")
+        self.assertEqual(self.problems(), [
+            f"managed_scan.c:{line}: includes sub/aliases.h, a file of the lakehouse directory "
+            "that is not at its top level; this check reads only those"])
+        # From a header, and written with a path of its own.
+        self.write("managed_scan.c", MANAGED)
+        self.write("lakehouse.h", "#include \"./sub/aliases.h\"\n")
+        self.assertEqual(self.problems(), [
+            "lakehouse.h:1: includes ./sub/aliases.h, a file of the lakehouse directory that is "
+            "not at its top level; this check reads only those"])
+        # A file outside the lakehouse directory is out of reach, as the
+        # docstring says. This pins that limit.
+        (self.lake / "sub" / "aliases.h").unlink()
+        (self.lake / "sub").rmdir()
+        (self.root / "elsewhere").mkdir()
+        (self.root / "elsewhere" / "aliases.h").write_text("#define C cost_seqscan\n")
+        self.write("lakehouse.h", "#include \"../elsewhere/aliases.h\"\n")
+        self.assertEqual(self.problems(), [])
+
+    def test_the_model_reaches_no_face_file_through_another_lakehouse_header(self):
+        self.write("lakehouse_mid.h", "#include \"lakehouse_fdw.h\"\n")
+        self.write(guard.SHARED[1], SHARED_H + "#include \"lakehouse_mid.h\"\n")
+        self.assertEqual(self.problems(), [
+            "read_planning.h: includes face header lakehouse_fdw.h through "
+            "read_planning.h -> lakehouse_mid.h"])
+        # Through two, and from the model's own file.
+        self.write("lakehouse_mid.h", "#include \"lakehouse_last.h\"\n")
+        self.write("lakehouse_last.h", "#include \"lakehouse_fdw.h\"\n")
+        self.assert_flagged("includes face header lakehouse_fdw.h through read_planning.h -> "
+                            "lakehouse_mid.h -> lakehouse_last.h")
+        self.write("lakehouse_mid.h", "#include \"fdw_plan.c\"\n")
+        self.write(guard.SHARED[1], SHARED_H)
+        self.write(guard.SHARED[0], SHARED_C + "#include \"lakehouse_mid.h\"\n")
+        self.assert_flagged("read_planning.c: includes face file fdw_plan.c through "
+                            "read_planning.c -> lakehouse_mid.h")
+        # The model's other file reports its own include: once, not twice.
+        self.write("lakehouse_mid.h", "#include \"lakehouse_fdw.h\"\n")
+        self.write(guard.SHARED[0], SHARED_C)
+        self.write(guard.SHARED[1], SHARED_H + "#include \"lakehouse_mid.h\"\n")
+        self.assertEqual(self.problems(), [
+            "read_planning.h: includes face header lakehouse_fdw.h through "
+            "read_planning.h -> lakehouse_mid.h"])
+
+    def test_a_pointer_parameter_may_carry_its_qualifiers(self):
+        # `RelOptInfo *__restrict rel` is a pointer parameter, as a const or a
+        # pg_restrict one is; the model may be called on each.
+        signature = "lakehouse_managed_set_rel_pathlist(PlannerInfo *root, RelOptInfo *rel)"
+        for qualifier in ("", "__restrict ", "const ", "pg_restrict "):
+            self.write("managed_scan.c", MANAGED.replace(
+                signature, f"lakehouse_managed_set_rel_pathlist(PlannerInfo *root, RelOptInfo *{qualifier}rel)"))
+            self.assertEqual(self.problems(), [], qualifier)
+        # Two stars are not one pointer, and a value is not a pointer.
+        for parameter in ("RelOptInfo **rel", "RelOptInfo rel"):
+            self.write("managed_scan.c", MANAGED.replace(
+                signature, f"lakehouse_managed_set_rel_pathlist(PlannerInfo *root, {parameter})"))
+            self.assert_flagged("calls lakehouse_read_cost on rel, which is not a pointer parameter")
 
     def test_a_cost_member_s_name_is_not_passed_as_an_argument(self):
         # In a face, a cost carried by hand under a member's name.
@@ -793,43 +940,7 @@ spool(double rows)
                   "{\n\tSETF(path, total_cost, 1.0);\n}\n")
         self.assert_flagged("discount prices work outside the read model (passes total_cost)")
 
-    def test_a_macro_in_a_file_the_guard_does_not_read_passes_and_pins_the_declared_limit(self):
-        # The guard reads the lakehouse directory's top-level .c and .h files.
-        # A macro defined anywhere else is out of its reach: the docstring
-        # says so, and this pins it so that a change is a choice.
-        (self.lake / "sub").mkdir()
-        (self.lake / "sub" / "aliases.h").write_text("#define C cost_seqscan\n")
-        self.append("managed_scan.c", "\n#include \"sub/aliases.h\"\nstatic void shave(void)\n{\n"
-                                      "\tC(NULL, NULL, NULL, NULL);\n}\n")
-        self.assertEqual(self.problems(), [])
 
-    def test_the_models_own_file_is_held_to_the_macro_and_name_shape_rules(self):
-        # read_planning.c names cpu_operator_cost by design, so the name rules
-        # do not reach it; what a macro names, and how a name is written,
-        # still do. Its header is a header.
-        spliced = "static void shave(void)\n{\n\tcost_\\\nseqscan();\n}\n"
-        for name, base in ((guard.SHARED[0], SHARED_C), (guard.SHARED[1], SHARED_H)):
-            line = base.count("\n") + 1
-            self.write(name, base + "#define C cost_seqscan\n")
-            self.assert_flagged(f"{name}:{line}: a macro names a core coster (cost_seqscan)")
-            self.write(name, base + spliced)
-            self.assert_flagged(f"{name}:{line + 2}: a name spliced across lines")
-        # In read_planning.c alone, that splice is the one finding.
-        self.write(guard.SHARED[0], SHARED_C + spliced)
-        self.write(guard.SHARED[1], SHARED_H)
-        self.assertEqual(self.problems(), [
-            f"{guard.SHARED[0]}:{SHARED_C.count(chr(10)) + 3}: a name spliced across lines; names are "
-            f"read as written"])
-
-    def test_a_macro_may_not_be_named_like_the_model(self):
-        # The text would still name the model while the call went elsewhere.
-        line = MANAGED.count("\n") + 2
-        for macro_name in ("lakehouse_read_cost", "lakehouse_read_size", "LakehouseReadCost"):
-            self.write("managed_scan.c", MANAGED + f"\n#define {macro_name} my_cost\n")
-            self.assert_flagged(f"managed_scan.c:{line}: a macro is named like the model's {macro_name}")
-        # A name that merely holds one of the model's is not the model's.
-        self.write("managed_scan.c", MANAGED + "\n#define lakehouse_read_costs my_cost\n")
-        self.assertEqual(self.problems(), [])
 
     def test_a_cost_of_another_relation_passes_and_pins_the_declared_limit(self):
         # The guard follows a cost by its name and its members, not by the

@@ -5,10 +5,11 @@ managed table (managed_scan.c), must size and cost a read through the shared
 model, so that the same snapshot read gets the same plan on either face.
 
 What this check is: a lexical tripwire over the C sources of the lakehouse
-directory. It reads the text (it does not compile it), ignores comments and
-literals, and refuses rather than models: it does not evaluate conditions,
-follow control flow or infer types. It reads the directory's top-level .c and
-.h files, and names as they are written in them. It fails when:
+directory. It reads the top-level .c and .h files as text (it does not compile
+them), ignores comments and literals, and refuses rather than models: it does
+not evaluate conditions, follow control flow or infer types. It reads the text
+as C does before it tokenizes, with every backslash-newline removed, so a name
+or an operator is whole wherever its line was broken. It fails when:
 
   - a face, or any lakehouse header, names a core cost setting (seq_page_cost,
     cpu_tuple_cost, ...) or a core coster, called or not. A name is found
@@ -26,15 +27,16 @@ follow control flow or infer types. It reads the directory's top-level .c and
   - any lakehouse file defines a macro whose body names a cost member
     (startup_cost, total_cost), a core cost setting, a core coster or a core
     path constructor, calls a core path constructor, is just a cost name,
-    pastes tokens (`##`) or assigns a path cost; no macro is named like one of
-    the model's functions or types (`lakehouse_read_cost`,
-    `LakehouseReadCost`, ...), since a call to that name would then not reach
-    the model; and, in a face or a lakehouse header, a macro that takes
-    parameters contains any assignment or an increment. A macro is found with
-    `#`, its digraph `%:` or its trigraph `??=`, wherever in the file it is
+    pastes tokens (`##`) or assigns a path cost; no macro is named like
+    anything the model's header declares (`lakehouse_read_cost`,
+    `lakehouse_plan_rows_max`, `LakehouseReadCost`, ...), since a use of that
+    name would then not reach the model; and, in a face or a lakehouse header,
+    a macro that takes parameters contains any assignment or an increment. A
+    macro is found with `#` or its digraph `%:`, wherever in the file it is
     defined;
-  - a name is spliced across lines by a backslash-newline, or written with a
-    universal character name, in any lakehouse file;
+  - a name is written with a universal character name, or a trigraph sequence
+    appears, in any lakehouse file: neither reads as the character it would
+    be to a compiler told to read it;
   - a cost member's name is passed as an argument, in a face, a lakehouse
     header or another lakehouse source (how a setter macro could be given
     one);
@@ -75,11 +77,13 @@ follow control flow or infer types. It reads the directory's top-level .c and
     PRICES_OTHER_WORK, or uses a cost token a listed function is not
     allowed, or at file scope. Each listed function's allowed tokens must
     all still be used, so the registry stays exact;
-  - read_planning.c or read_planning.h includes a face's header, by any
-    path (`"lakehouse_fdw.h"`, `"./lakehouse_fdw.h"`, `<...>`), with `#`
-    or the digraph `%:`, or includes anything it cannot read as a quoted or
-    bracketed name, such as a macro (a trailing comment is not part of the
-    name). The dependencies point from the faces to the model, never back.
+  - a lakehouse file includes a file of the lakehouse directory that is not
+    at its top level (only those are read); or read_planning.c or
+    read_planning.h includes a face's file, directly or through other
+    lakehouse files, by any path (`"lakehouse_fdw.h"`, `"./lakehouse_fdw.h"`,
+    `<...>`), or includes anything it cannot read as a quoted or bracketed
+    name, such as a macro (a trailing comment is not part of the name). The
+    dependencies point from the faces to the model, never back.
 
 What it is not: a proof. Text that is never compiled or never run is read as
 live: a call inside `#if 0`, `if (0)`, `sizeof(...)` or after an early return
@@ -92,11 +96,11 @@ its reach, and for code review:
     another relation;
   - an input changed in another file;
   - a name built at run time, or supplied by another module;
-  - a macro defined in a file it does not read: anything but the lakehouse
-    directory's top-level .c and .h files, so a core header, a system header
-    or a subdirectory of the lakehouse directory;
-  - code reached by an edit outside the lakehouse directory (which the core
-    allowlist guards separately).
+  - code in a file it does not read: anything but the lakehouse directory's
+    top-level .c and .h files, so a core header (an edit to which the core
+    allowlist guards separately) or a system header; a lakehouse file cannot
+    pull in a file from below the lakehouse directory's top level, which the
+    include rule refuses.
 
 It finds a function by PostgreSQL's layout (at the top level, the name at the
 start of a line, the brace after the parameters), which the pre-commit
@@ -108,7 +112,7 @@ to the model's numbers.
 """
 
 import argparse
-import argparse
+import bisect
 from pathlib import Path
 import re
 import sys
@@ -237,21 +241,20 @@ COST_MEMBER = re.compile(r"\b(startup_cost|total_cost)\b")
 PLAIN_ASSIGNMENT = re.compile(r"(?<![=!<>+\-*/%&|^])=(?!=)")
 DIRECTIVE = re.compile(DIRECTIVE_START + r"[^\n]*(?:\\\n[^\n]*)*", re.M)
 INCLUDE = re.compile(DIRECTIVE_START + r"[ \t]*include\b", re.M)
-# A name spliced across lines by a backslash-newline (no whitespace follows
-# the newline, so C joins the two halves into one token), or written with a
-# universal character name: neither reads as the name it is.
-SPLICED_NAME = re.compile(r"[A-Za-z0-9_]\\\n[A-Za-z0-9_]")
+# A backslash-newline is a splice to C, which deletes it before tokenizing:
+# in a name, in an operator, between a macro's lines. The text is read with
+# every splice removed before any rule runs, so no rule has to know of one.
+SPLICE = re.compile(r"\\\n")
+# A name written with a universal character name does not read as the name it
+# is, and a trigraph sequence is another character to a compiler told to read
+# it (C23 removed trigraphs).
 ENCODED_NAME = re.compile(r"[A-Za-z0-9_](?:\\u[0-9a-fA-F]{4}|\\U[0-9a-fA-F]{8})")
+TRIGRAPH = re.compile(r"\?\?[-=/'()<>!|]")
 # A cost member's name as an argument: how a setter macro that assigns
 # through a parameter could be given one.
 # The delimiters are looked around, not consumed, so two adjacent arguments
 # of those names are two findings.
 COST_MEMBER_ARGUMENT = re.compile(r"(?<=[(,])\s*(startup_cost|total_cost)\s*(?=[,)])")
-# The model's own names: the functions its rules rely on, and their types. A
-# macro of such a name would turn a face's call to the model into a call to
-# something else, while the text still names the model.
-MODEL_NAMES = (PARTIAL_SHAPE, MODEL, PARTIAL_COST, "lakehouse_read_size",
-               "LakehouseReadCost", "LakehousePartialShape", "LakehouseReadSizer")
 COMMENT = re.compile(r"/\*.*?\*/|//.*")
 INCLUDED = re.compile(r'\s*(?:"([^"\n]+)"|<([^>\n]+)>)\s*$')
 TOKEN = re.compile(
@@ -273,8 +276,33 @@ def blank(text, start, end):
     return text[:start] + re.sub(r"[^\n]", " ", text[start:end]) + text[end:]
 
 
+class Spliced(str):
+    """Text with every splice removed. `cuts` are the offsets, in this text,
+    at which a newline was taken out with its backslash: what follows there
+    is on the next line of the file."""
+    cuts = ()
+
+
+def splice(code):
+    """`code` as C reads it once phase 2 has run: every backslash-newline
+    removed, wherever it fell."""
+    if "\\\n" not in code:
+        return code
+    out, cuts, at = [], [], 0
+    for found in SPLICE.finditer(code):
+        out.append(code[at:found.start()])
+        cuts.append(found.start() - 2 * len(cuts))
+        at = found.end()
+    out.append(code[at:])
+    spliced = Spliced("".join(out))
+    spliced.cuts = tuple(cuts)
+    return spliced
+
+
 def line_of(code, offset):
-    return code.count("\n", 0, offset) + 1
+    """The line of `offset` in the file: a splice takes a newline out of the
+    text, not out of the file."""
+    return code.count("\n", 0, offset) + bisect.bisect_right(getattr(code, "cuts", ()), offset) + 1
 
 
 def matching(code, start, opener, closer):
@@ -388,14 +416,14 @@ def argument_tokens(code):
 
 
 def check_name_shapes(name, code, problems):
-    """A name is read as written: none is spliced across lines by a
-    backslash-newline, or written with a universal character name."""
-    for found in SPLICED_NAME.finditer(code):
-        problems.append(f"{name}:{line_of(code, found.start())}: a name spliced across "
-                        f"lines; names are read as written")
+    """A name is read as written: none is written with a universal character
+    name, and no trigraph sequence appears."""
     for found in ENCODED_NAME.finditer(code):
         problems.append(f"{name}:{line_of(code, found.start())}: a name written with a "
                         f"universal character name; names are read as written")
+    for found in TRIGRAPH.finditer(code):
+        problems.append(f"{name}:{line_of(code, found.start())}: a trigraph sequence; names "
+                        f"are read as written")
 
 
 def split_top_level(text, separator):
@@ -414,7 +442,7 @@ def split_top_level(text, separator):
     return parts + [current]
 
 
-def check_macros(name, code, problems, setters=True):
+def check_macros(name, code, problems, model_names, setters=True):
     """The macro rules, over the whole text of a file. With `setters` (a face
     or a lakehouse header) a macro that takes parameters may not assign or
     increment at all; in any other lakehouse source only what a macro names
@@ -424,11 +452,10 @@ def check_macros(name, code, problems, setters=True):
         line = line_of(code, macro.start())
         macro_name, parameters, body = re.search(r"\bdefine\s+(\w+)(\([^)]*\))?(.*)", text,
                                                   re.S).groups()
-        body = body.replace("\\\n", "")			# C joins a continued line
         where = f"{name}:{line}"
-        if macro_name in MODEL_NAMES:
-            problems.append(f"{where}: a macro is named like the model's {macro_name}; a call "
-                            f"to that name would not reach the model")
+        if macro_name in model_names:
+            problems.append(f"{where}: a macro is named like the model's {macro_name}; a use "
+                            f"of that name would not reach the model")
         if COST_WRITE.search(text):
             problems.append(f"{where}: a macro assigns a path cost; read costs come from "
                             f"{MODEL} in read_planning.c")
@@ -459,10 +486,19 @@ def check_macros(name, code, problems, setters=True):
             problems.append(f"{where}: a macro that takes parameters contains an assignment")
 
 
+def keep_cuts(text, source):
+    """`text`, which is as long as `source`: it remembers `source`'s cuts."""
+    if not getattr(source, "cuts", ()):
+        return text
+    kept = Spliced(text)
+    kept.cuts = source.cuts
+    return kept
+
+
 def without_macros(code):
-    """`code` with every #define blanked, keeping line numbers: the macro
-    rules judge macros, the statement rules judge statements."""
-    return MACRO.sub(lambda m: re.sub(r"[^\n]", " ", m.group(0)), code)
+    """`code` with every macro blanked, keeping line numbers: the macro rules
+    judge macros, the statement rules judge statements."""
+    return keep_cuts(MACRO.sub(lambda m: re.sub(r"[^\n]", " ", m.group(0)), code), code)
 
 
 def declared_model_values(code, found, offset):
@@ -507,9 +543,9 @@ def check_model_values(name, code, found, problems):
                         f"a LakehouseReadCost is assigned only by = {MODEL}(...)")
 
 
-def check_face(name, code, problems):
+def check_face(name, code, problems, model_names):
     check_name_shapes(name, code, problems)
-    check_macros(name, code, problems)
+    check_macros(name, code, problems, model_names)
     code = without_macros(code)			# statements are judged without the macros
     for offset, kind, token in named_cost_tokens(code):
         problems.append(f"{name}:{line_of(code, offset)}: {kind} {token}; read costs "
@@ -580,7 +616,8 @@ def check_face(name, code, problems):
         relation = rows.group(1)
         enclosing = [params for start, end, params, _, _ in found.values()
                      if start <= match.start() < end]
-        if not any(re.search(rf"\*\s*{relation}\s*(?:,|$)", params.strip() + ",")
+        if not any(re.search(rf"(?<![\w*])\*\s*(?:[A-Za-z_]\w*\s+)*{relation}\s*(?:,|$)",
+                             params.strip() + ",")
                    for params in enclosing):
             problems.append(f"{name}:{line}: calls {MODEL} on {relation}, which is not a "
                             f"pointer parameter of its function; the model reads the "
@@ -619,10 +656,10 @@ def check_face(name, code, problems):
                 problems.append(f"{name}: {function} does not call {call} (read_planning.c)")
 
 
-def check_other(name, code, problems, registered):
+def check_other(name, code, problems, registered, model_names):
     """Another lakehouse source: names, macros and the registry."""
     check_name_shapes(name, code, problems)
-    check_macros(name, code, problems, setters=False)
+    check_macros(name, code, problems, model_names, setters=False)
     found = functions(code)
     check_model_values(name, without_macros(code), functions(without_macros(code)), problems)
     rest = code
@@ -658,11 +695,11 @@ def check_other(name, code, problems, registered):
                         f"a read's cost comes from {MODEL}")
 
 
-def check_header(name, code, problems):
+def check_header(name, code, problems, model_names):
     """A lakehouse header: names, macros and model values; a cost member is
     not written and a core path constructor is not named in one."""
     check_name_shapes(name, code, problems)
-    check_macros(name, code, problems)
+    check_macros(name, code, problems, model_names)
     statements = without_macros(code)		# statements are judged without the macros
     for offset, kind, token in named_cost_tokens(statements):
         problems.append(f"{name}:{line_of(code, offset)}: {kind} {token}; a "
@@ -674,51 +711,119 @@ def check_header(name, code, problems):
     check_model_values(name, statements, functions(statements), problems)
 
 
+def _model_names(root):
+    """Every name read_planning.h declares: its functions, its variables and
+    its types. A macro of such a name, in a file that uses it, would turn
+    that use into something else while the text still names the model."""
+    path = root / LAKE / "read_planning.h"
+    text = code_only(path.read_text()) if path.is_file() else ""
+    names = set(re.findall(r"^\s*extern\s+[^(;]*?\b([A-Za-z_]\w*)\s*(?:\(|;)", text, re.M))
+    names |= set(re.findall(r"^\s*typedef\s+(?:struct\s+)?([A-Za-z_]\w*)", text, re.M))
+    names |= set(re.findall(r"^\s*\}\s*([A-Za-z_]\w*)\s*;", text, re.M))
+    return frozenset(names)
+
+
+def includes_of(text, code):
+    """(offset, header, quoted) for each include of a file, in order. `header`
+    is the name as written, or None when it cannot be read as one."""
+    found = []
+    for match in INCLUDE.finditer(code):
+        operand = INCLUDED.match(COMMENT.sub(" ", text[match.end():].split("\n", 1)[0]))
+        header = None if operand is None else (operand.group(1) or operand.group(2))
+        found.append((match.start(), header, operand is not None and operand.group(1) is not None))
+    return found
+
+
+def check_includes(lake, sources, problems):
+    """The dependency rules. The model includes no face file, directly or
+    through other lakehouse files. And no lakehouse file includes a file of
+    the lakehouse directory from below its top level, since only those are
+    read."""
+    top = set(sources)
+    directory = lake.resolve()
+    graph = {}
+    for name, (text, code) in sources.items():
+        edges = []
+        for offset, header, quoted in includes_of(text, code):
+            if header is None:
+                if name in SHARED:
+                    problems.append(f"{name}:{line_of(code, offset)}: includes something other "
+                                    f"than a quoted or bracketed header name; name the header")
+                continue
+            inside = lake / header
+            if (quoted and Path(header).name not in top and inside.is_file()
+                    and inside.resolve().is_relative_to(directory)):
+                problems.append(f"{name}:{line_of(code, offset)}: includes {header}, a file of "
+                                f"the lakehouse directory that is not at its top level; this "
+                                f"check reads only those")
+            if Path(header).name in top or Path(header).name in FACE_HEADERS:
+                edges.append(Path(header).name)
+        graph[name] = edges
+    for start in SHARED:
+        if start in sources:
+            came_from = {start: None}
+            queue = [start]
+            while queue:
+                name = queue.pop(0)
+                for target in graph.get(name, []):
+                    if target in came_from or target in SHARED:
+                        continue				# the model's other file reports its own includes
+                    came_from[target] = name
+                    if target not in FACES and target not in FACE_HEADERS:
+                        queue.append(target)
+                        continue
+                    chain = [target]
+                    while chain[-1] != start:
+                        chain.append(came_from[chain[-1]])
+                    chain.reverse()
+                    kind = "header" if target in FACE_HEADERS else "file"
+                    if len(chain) == 2:
+                        problems.append(f"{start}: includes face {kind} {target}")
+                    else:
+                        problems.append(f"{start}: includes face {kind} {target} through "
+                                        f"{' -> '.join(chain[:-1])}")
+
+
 def check(root):
     lake = root / LAKE
     problems = []
+    sources = {}
+    for path in sorted(lake.glob("*.c")) + sorted(lake.glob("*.h")):
+        if path.is_file():
+            text = path.read_text()
+            sources[path.name] = (text, splice(code_only(text)))
+    model_names = _model_names(root)
+
     for name in FACES:
-        path = lake / name
-        if not path.is_file():
+        if name not in sources:
             problems.append(f"{name}: face planning file missing")
             continue
-        check_face(name, code_only(path.read_text()), problems)
+        check_face(name, sources[name][1], problems, model_names)
 
     registered = set()
-    for source in sorted(lake.glob("*.c")):
-        if source.name in FACES or source.name in SHARED:
+    for name in sorted(sources):
+        if not name.endswith(".c") or name in FACES or name in SHARED:
             continue
-        check_other(source.name, code_only(source.read_text()), problems,
-                    registered)
+        check_other(name, sources[name][1], problems, registered, model_names)
     for site in sorted(set(PRICES_OTHER_WORK) - registered):
         problems.append(f"{site[0]}: {site[1]} is registered in PRICES_OTHER_WORK but prices "
                         f"nothing (or is gone); remove the entry")
 
-    for header in sorted(lake.glob("*.h")):
-        check_header(header.name, code_only(header.read_text()), problems)
+    for name in sorted(sources):
+        if name.endswith(".h"):
+            check_header(name, sources[name][1], problems, model_names)
 
     for name in SHARED:
-        shared = lake / name
-        if not shared.is_file():
+        if name not in sources:
             problems.append(f"{name}: shared read-planning module missing")
             continue
-        text = shared.read_text()
-        code = code_only(text)
         if name.endswith(".c"):
             # The model's own file: it names cpu_operator_cost, so only the
             # macro and name-shape rules reach it. Its header is a header.
-            check_name_shapes(name, code, problems)
-            check_macros(name, code, problems, setters=False)
-        for match in INCLUDE.finditer(code):
-            line = line_of(code, match.start())
-            operand = INCLUDED.match(COMMENT.sub(" ", text[match.end():].split("\n", 1)[0]))
-            if operand is None:
-                problems.append(f"{name}:{line}: includes something other than a quoted or "
-                                f"bracketed header name; name the header")
-                continue
-            header = Path(operand.group(1) or operand.group(2)).name
-            if header in FACE_HEADERS:
-                problems.append(f"{name}: includes face header {header}")
+            check_name_shapes(name, sources[name][1], problems)
+            check_macros(name, sources[name][1], problems, model_names, setters=False)
+
+    check_includes(lake, sources, problems)
     return problems
 
 
