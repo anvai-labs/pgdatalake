@@ -326,7 +326,7 @@ class SpecPathsTest(unittest.TestCase):
         """Make OTHER hold `body` from line 5 and require the check to refuse it."""
         result = self.other(body)
         self.assertEqual(result.returncode, 2, result.stdout)
-        self.assertIn(f"{OTHER}: line {number} {reason}", result.stderr)
+        self.assertIn(f"{OTHER}: line {number}: {reason}", result.stderr)
 
     def test_a_block_start_indented_or_after_a_marker_is_refused(self):
         # GitHub ends such a block with its list item or block quote; the check
@@ -584,12 +584,7 @@ class SpecPathsTest(unittest.TestCase):
                              ('- text `a\n> [l](gone.md) `', 6),
                              ('- - text `a\n  2. [l](gone.md) `', 6),
                              ('- - text `a\n      ***\n  [l](gone.md) `', 7),
-                             ('- - text `a\n      ## h\n  [l](gone.md) `', 7),
                              ('- - text `a\n      - b\n  [l](gone.md) `', 7),
-                             ('- - text `a\n      ```\n      y `\n      ```\n[l](gone.md) `', 9),
-                             ('- - text `a\n      <!-- c `x -->\n  [l](gone.md) `', 7),
-                             ('- text `a\n    ```\n[l](gone.md) `', 7),
-                             ('- text `a\n    ## h\n[l](gone.md) `', 7),
                              ('- crit **v1 (off by default\n  until validated):**\n  | Signal | Threshold | Action |\n  |---|---|---|\n  | ratio | > 0.5 | [l](gone.md) |', 9),
                              ('- crit **v1 (off by `\n  until validated):**\n  | Signal | Threshold |\n  |---|---|\n  | ratio [l](gone.md) |', 9),
                              ('- a `x\n  b\n  | h | k |\n  |---|---|\n  | [l](gone.md) | b ` |', 9),
@@ -599,8 +594,6 @@ class SpecPathsTest(unittest.TestCase):
                              ('| `h | k |\n|---|---|\n| [l](gone.md) | b ` |', 7),
                              ('| h | k |\n|---|---|\n| `a | b |\n| [l](gone.md) | c ` |', 8),
                              ('- a `x\n-\n[l](gone.md) `', 7),
-                             ('- a\n  - b `x\n      ```\n      y\n      ```\ntext `a\n| h | k |\n|---|---|\n| [l](gone.md) | b ` |', 13),
-                             ('- text `a\n      <!-- c `x -->\n  [l](gone.md) `', 7),
                              ('- text `a\n  ***\n  [l](gone.md) `', 7),
                              ('-     text `a\n  x [l](gone.md) `', 6),
                              ('>     text `a\n> x [l](gone.md) `', 6),
@@ -614,9 +607,59 @@ class SpecPathsTest(unittest.TestCase):
                              ('- item\n\n## h\n\n    code `\n[l](gone.md) `', 10),
                              ('text\n>     text `a\n> [l](gone.md) `', 7),
                              ('[r]: <http://example.invalid/`x>\n[l](gone.md) y`', 6),
-                             ('- - text\n\n      ## h `\n  [l](gone.md) `', 8),
-                             ('- - a `x\n      - b `y\n\n\tcode\n10.      text `a\n[l](gone.md) `', 10),
+                             ('x\n\n===\n[l](gone.md)', 8),
+                             ('x ``` y\n``a ` M`` b\ntext `a\n2. [l](gone.md) `', 8),
+                             ('x ` y\n``a M`` b\ntext `a\n2. [l](gone.md) `', 8),
+                             ('x `` y\n``a ` M`` b\ntext `a\n2. [l](gone.md) `', 8),
+                             ('x ```` y\n``a ` M`` b\ntext `a\n2. [l](gone.md) `', 8),
+                             ('`\ntext `a\n2. [l](gone.md) `', 7),
+                             ('code M\n       ```\n``a ` M`` b\ntext `a\n2. [l](gone.md) `', 9),
+                             ('x ``` y\n``a ` M`` b\ntext `a\n1. [l](gone.md) `', 8),
+                             ('- ---\n    `\nword [l](gone.md) `', 7),
+                             ('   - a `x\n    - b` [l](gone.md) `', 6),
+                             ('- - a `x\n      - b [l](gone.md) `\n       10. M\n`a [y](gone2.md) M` b', 6),
+                             ('- - a `x\n      - b [l](gone.md) `\n      10. M\n`a [y](gone2.md) M` b', 6),
+                             ('>---\n     ``\n[l](gone.md)\n``', 7),
+                             ('> ***\n     ``\n[l](gone.md)\n``', 7),
+                             ('- `\n    -     ``\n[l](gone.md)\n``', 7),
+                             ('-     a `\n  b` [l](gone.md)', 6),
+                             ('- a `\n  * ***\n  b` [l](gone.md)', 7),
+                             ('   + *(Superseded 2026-12-17: x\n    * ***\n  word [l](gone.md) `', 7),
+                             ('- item\n\n  ---\n[l](gone.md)', 8),
+                             ('- a `x\n---\n[l](gone.md) `', 7),
+                             ('> a `x\n---\n[l](gone.md) `', 7),
+                             ('| a ` [l](gone.md) | b ` |\n|---|---|\n| c | d |', 5),
+                             ('> | h | k |\n> |---|---|\n> | a ` [l](gone.md) | b ` |', 7),
+                             ('- | h | k |\n  |---|---|\n  | a ` [l](gone.md) | b ` |', 7),
+                             ('+ `\nx \\` [l](gone.md) `', 6),
+                             ('x ` \\\\` [l](gone.md) `', 5),
+                             ('[l][r]\n\n- [r]: gone.md', 7),
+                             ('> [r]: gone.md\n\n[l][r]', 5),
+                             ('- [r]: `\n  [l](gone.md) `', 6),
+                             ('> [r]: `\n> [l](gone.md) `', 6),
+                             ('- - [r]: gone.md\n\n[l][r]', 5),
+                             ('1. word\n word\n| h | k |\n   |---|---|\n | a ` [l](gone.md) | b ` |', 9),
+                             ('>> `a\n> b` [l](gone.md)', 6),
+                             ('| a [x](gone.md) | `bc` |\n|---|---|\n| c | d |', 5),
+                             ('| h | k |\n|---|---|\n| *(Superseded 2026-12-17: x | [l](gone.md) `', 7),
+                             ('[r]: gone2.md\nword\n"Just a `quote`." [l](gone.md)', 7),
+                             ('> a `x\n> >     b\n> > [l](gone.md) `', 7),
+                             ('>\n    x`\n[l](gone.md) `', 7),
+                             ('   - a `x\n    ---\n[l](gone.md) `', 7),
+                             ('- `a\n  ***\n  x [l](gone.md)\n    y `', 7),
+                             ('[r]: gone2.md\n\n"Just a quote." [l](gone.md)', 7),
+                             ('[l][r]\n>  [r]: gone.md', 6),
+                             ('2. [l][r]\n    - [r]: gone.md', 6),
+                             ('- - - [r]: gone.md\n\n[l][r]', 5),
+                             ('*   \n      a `\n  [l](gone.md) b`', 7),
+                             ('*\n\n    a `\n[l](gone.md) b`', 8),
+                             ('> ---\n>     a `\n> [l](gone.md) `', 7),
                              (' - - item\n\n    code\n     text `a\n[l](gone.md) b`', 9),
+                             ('-  ---\n    word [l](gone.md) `\nword y `', 6),
+                             ('- - ---\n    [l](gone.md) `', 6),
+                             ('    - a `x\n     - b` [l](gone.md) `', 6),
+                             ('   - a `x\n    -\n[l](gone.md) `', 7),
+                             ('\n    <i title="`"> [l](gone.md)', 6),
         ):
             with self.subTest(body=body):
                 self.setUp()
@@ -643,19 +686,73 @@ class SpecPathsTest(unittest.TestCase):
                      '| h | k |\n|---|---|\n> text `a\n> [l](gone.md) b`',
                      '> text `a\n| h | k |\n|---|---|\n[l](gone.md) | b ` |',
                      'text `a\nh\n:-:\n[l](gone.md) b`',
+                     '- a `x\n===\n[l](gone.md) `',
+                     '> a `x\n===\n> [l](gone.md) `',
+                     '- a `x\n  === x\n  [l](gone.md) `',
+                     '- a `x\n  = =\n  [l](gone.md) `',
+                     'x ` y\n``a ` M`` b\ntext `a\n2. [l](gone.md) `',
+                     '| h | k |\n|---|---|\n| `a [l](gone.md) b` | c |',
+                     '| `a [l](gone.md) b` | c |',
+                     '| c | `a [l](gone.md) b` |',
+                     'x \\\\` [l](gone.md) `',
+                     '- a\n| h | k |\n|---|---|\n| a ` [l](gone.md) | b ` |',
+                     '>> `a\n> [l](gone.md) b`',
+                     '| h | k |\n> |-|-|\n| a ` [l](gone.md) | b ` |',
+                     '| `a [l](gone.md) b` | k |\n|---|---|\n| c | d |',
+                     '>> `a\n>  2. b` [l](gone.md) `',
+                     '*\n    a `\n  [l](gone.md) b`',
+                     '*\n   +\n    a `\n  [l](gone.md) b`',
+                     '\n    [r]: gone.md\n\n[l][r]',
         ):
             with self.subTest(body=body):
                 self.setUp()
                 self.assertEqual(self.other(body).returncode, 0, body)
 
-    def test_shapes_whose_list_item_is_not_known_are_refused(self):
-        # The answer would depend on the indentation of a list item this check
-        # does not track; the line is refused rather than guessed at.
+    def test_shapes_this_check_cannot_read_are_refused(self):
+        # The reading would depend on what the check does not track: the indentation of a
+        # list item, a tab's width inside one, a block inside one. The line is refused rather
+        # than guessed at.
         for body, line, reason in (
                 ('   text `a\n2. x', 6, 'an ordered list item with a number other than 1'),
                 ('- item\n\n      text\nlazy `a\n2. x', 9, 'an ordered list item with a number other than 1'),
                 ('  text `a\n  | h | k |\n  |---|---|', 7, "a table's header row follows a paragraph line"),
                 ('   text `a\n    x [l](gone.md) `', 6, 'a line indented four spaces or more'),
+                ('> text `a\n    - b [l](gone.md) `', 6, 'a line indented four spaces or more that begins a block follows a paragraph line under a block quote'),
+                ('> text `a\n    ## h [l](gone.md) `', 6, 'a line indented four spaces or more that begins a block follows a paragraph line under a block quote'),
+                ('>>` [l](gone.md)\n      ```\n``a `', 6, 'a line indented four spaces or more that begins a block follows a paragraph line under a block quote'),
+                ('- a\n\tb [l](gone.md)', 6, "a tab in the indentation of a list item's line"),
+                ('-\ta [l](gone.md)', 5, "a tab in the indentation of a list item's line"),
+                ('2. ` [l](gone.md)\n\t-  `a', 6, "a tab in the indentation of a list item's line"),
+                ('1. `\n    -\t- [l](gone.md)', 6, "a tab in the indentation of a list item's line"),
+                ('- word\n    <!-- c\n[l](gone.md)', 6, 'a heading, code fence, HTML block or comment inside a list item'),
+                ('- - text\n      <!-- c `x -->\n  after [l](gone.md)', 6, 'a heading, code fence, HTML block or comment inside a list item'),
+                ('- item\n\n    ```\n[l](gone.md)', 7, 'a heading, code fence, HTML block or comment inside a list item'),
+                ('- item\n\n    <div>\n[l](gone.md)', 7, 'a heading, code fence, HTML block or comment inside a list item'),
+                ('1. x\n    # h [l](gone.md)', 6, 'a heading, code fence, HTML block or comment inside a list item'),
+                ('10. word\n    - |---|---|\n    ```\n    *(Superseded 2026-12-17: y\nword [l](gone.md)', 7, 'a heading, code fence, HTML block or comment inside a list item'),
+                ('1) ---\n       `\n`', 5, 'a list item whose first line holds'),
+                ('- -', 5, 'a list item whose first line holds'),
+                ('- - ', 5, 'a list item whose first line holds'),
+                ('1. word\n      + ```\n       - y', 6, 'a list item whose first line holds'),
+                ('> \t``a ` [l](gone.md)` b`', 5, 'a block quote begins with indented code'),
+                ('>  1) ***', 5, 'a block quote begins with a list item'),
+                ('>  - [l](gone.md)', 5, 'a block quote begins with a list item'),
+                ('> 1)', 5, 'a block quote begins with a list item'),
+                ('- a `x\n  ---', 6, 'a line of hyphens or of equals signs after a paragraph line'),
+                ('> a `x\n> ---', 6, 'a line of hyphens or of equals signs after a paragraph line'),
+                ('- - a `x\n    ---', 6, 'a line of hyphens or of equals signs after a paragraph line'),
+                ('text `a\n2. b\n===', 7, 'a line of hyphens or of equals signs after a paragraph line'),
+                ('+ *(Superseded 2026-12-17: x [l](gone.md)\n  -', 6, 'a line of hyphens or of equals signs after a paragraph line'),
+                ('<i title="`"> [l](gone.md) `', 5, 'holds a backtick inside an HTML tag or an autolink'),
+                ('<http://x.org/`> [l](gone.md) `', 5, 'holds a backtick inside an HTML tag or an autolink'),
+                ('- x\n      <!-- c `x -->\n  [l](gone.md) `', 6, 'holds an HTML comment inside a paragraph'),
+                ('> `a\n> <!-- c --> [l](gone.md) `', 6, 'starts a heading, code fence, HTML block, comment or block quote'),
+                ('[r]: gone.md\n"t`"\n[l](gone.md) `', 6, 'the title of a link reference definition on the line after it'),
+                ('- [r]: gone.md\n  "t`"\n  [l](gone.md) `', 6, 'the title of a link reference definition on the line after it'),
+                ('> [r]: gone.md\n> "*(Superseded 2026-12-17: t"\n> [l](gone.md) `', 6, 'the title of a link reference definition on the line after it'),
+                ('- [r]:\n  gone.md\n\n[l][r]', 5, 'names a reference without its target'),
+                ('[l][r]\n>  [r]:\n gone.md', 6, 'names a reference without its target'),
+                ('[r]: gone.md\n\n"Just a title."', 7, 'the title of a link reference definition on the line after it'),
         ):
             with self.subTest(body=body):
                 self.setUp()
@@ -716,16 +813,10 @@ class SpecPathsTest(unittest.TestCase):
                 self.assertEqual(self.problems(result), [self.cited("src/gone/live.c", number)])
 
     def test_each_branch_of_the_paragraph_model(self):
-        # A comment inside an item is not read; nested items have their own
-        # indentation; a lazy line outside them begins a block. markdown-it settles
-        # which link of a body is live and which lies inside code.
+        # Nested items have their own indentation; a lazy line outside them
+        # begins a block. markdown-it settles which link of a body is live and
+        # which lies inside code.
         for body, problems in (
-                ("- - text\n      <!-- c `x -->\n  after `src/gone/live.c`",
-                 [self.cited("src/gone/live.c", 7)]),
-                ("- - text\n      <!-- c `src/gone/in-comment.c`\n      -->\n  after `src/gone/live.c`",
-                 [self.cited("src/gone/live.c", 8)]),
-                ("- - text\n      <!-- c\n      `src/gone/in-comment.c` -->\n  after `src/gone/live.c`",
-                 [self.cited("src/gone/live.c", 8)]),
                 ("- - a `x\n      - b [l](gone.md) `\n        2. [l2](gone2.md) `",
                  [f"{OTHER}:6: link to gone.md, which is not in the tree"]),
                 ("- - a `x\n      - b [l](gone.md) `\n      2. [l2](gone2.md) `",
@@ -789,8 +880,65 @@ class SpecPathsTest(unittest.TestCase):
                 self.setUp()
                 result = self.other(body)
                 self.assertEqual(result.returncode, 2, result.stderr)
-                self.assertIn(f"{OTHER}: line {number} holds raw HTML, a setext heading or "
+                self.assertIn(f"{OTHER}: line {number}: holds raw HTML, a setext heading or "
                               "a carriage return", result.stderr)
+
+    def test_an_equals_line_after_a_paragraph_is_refused_inside_a_container(self):
+        # GitHub ends the paragraph at the underline, so the link on the next line
+        # is live; reading the underline as text would keep the code span open and
+        # hide it. The module does not track the container, so it refuses the line.
+        for body, number in (("- a `\n  ===\n  [x](gone.md) b`", 6),
+                             ("> a `\n> ===\n> [x](gone.md) b`", 6),
+                             ("> a `\n>===\n>[x](gone.md) b`", 6),
+                             ("- a `\n\t===\n\t[x](gone.md) b`", 6),
+                             ("1. a `\n   ===\n   [x](gone.md) b`", 6),
+                             ("- - a `\n    ===\n    [x](gone.md) b`", 6),
+                             ("- a\n  b `\n  ===\n  [x](gone.md) c`", 7),
+                             ("- a `\n  ===\n  [x](gone.md) b`\n  more [y](gone2.md)", 6),
+                             ("Title\n    ===", 6)):
+            with self.subTest(body=body):
+                self.setUp()
+                result = self.other(body)
+                self.assertEqual(result.returncode, 2, result.stderr)
+                self.assertIn(f"{OTHER}: line {number}: holds raw HTML, a setext heading or "
+                              "a carriage return", result.stderr)
+
+    def test_a_lazy_equals_line_at_column_zero_is_read_as_text(self):
+        # At column zero with no marker the line continues the paragraph lazily,
+        # as GitHub reads it: the span stays open and the link inside it is hidden.
+        for body in ("- a `\n===\n[x](gone.md) b`", "> a `\n===\n> [x](gone.md) b`"):
+            with self.subTest(body=body):
+                self.setUp()
+                result = self.other(body)
+                self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_code_spans_pair_through_githubs_scan_cache(self):
+        # A backtick string that finds no closer marks its paragraph scanned, and
+        # a later string is literal when the scan's cache last saw its length at or
+        # before it. A span's own scan refreshes the cache with the shorter strings
+        # it passes, so after an unmatched string two backticks that a plain
+        # same-length pairing would join are literal in GitHub, and the link between
+        # them is live. Each line of each body is one paragraph line in markdown-it.
+        for body in ("x ``` y\n``a ` M`` b\ntext `a\n2. [x](gone.md) `",
+                     "x `` y\n``a ` M`` b\ntext `a\n2. [x](gone.md) `",
+                     "x ` y\n``a M`` b\ntext `a\n2. [x](gone.md) `",
+                     "`\ntext `a\n2. [x](gone.md) `",
+                     "code M\n       ```\n``a ` M`` b\ntext `a\n2. [x](gone.md) `"):
+            with self.subTest(body=body):
+                self.setUp()
+                result = self.other(body)
+                self.assertEqual(result.returncode, 1, result.stdout)
+                self.assertEqual(self.problems(result), [f"{OTHER}:{4 + len(body.splitlines())}: link to "
+                                                       "gone.md, which is not in the tree"])
+        # Where every string is matched, or the cache still sees the closer, the
+        # span holds and the link inside it is not read.
+        for body in ("text `a\n2. [x](gone.md) `", "x ` y\n``a ` M`` b\ntext `a\n2. [x](gone.md) `",
+                     "x `` y\n``a M`` b\ntext `a\n2. [x](gone.md) `",
+                     "x ``` y\n``a M`` b\ntext `a\n2. [x](gone.md) `",
+                     "x ``` y\n`a M` b\ntext `a\n2. [x](gone.md) `"):
+            with self.subTest(body=body):
+                self.setUp()
+                self.assertEqual(self.other(body).returncode, 0, body)
 
     def test_a_comment_ends_at_its_closer(self):
         self.fails_on(f"After the comment `{HERE}` is read.", "src/gone/after-a-comment.c")

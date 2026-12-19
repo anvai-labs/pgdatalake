@@ -23,7 +23,11 @@ reading them as text could hide or expose lines GitHub shows otherwise:
 * a comment block's closing line with text after its `-->`, which GitHub shows,
   and a comment that starts inside a line of text, which GitHub hides up to
   its closer;
-* a setext heading's underline;
+* a setext heading's underline, and an indented or block-quoted line of only
+  `=` characters after a paragraph line: inside a list item or a block quote
+  it is a setext heading's underline too, and reading it as text would keep a
+  paragraph open that GitHub ends. At column zero with no marker it is a lazy
+  continuation line instead, and is read as text;
 * a line holding a carriage return, which CommonMark reads as a line ending;
 * a heading, fence, comment or HTML block that starts indented, or after a
   block-quote or list marker. List items and block quotes are not modelled: a
@@ -67,6 +71,17 @@ LONE_TAG = re.compile(
     r"""(?:<[A-Za-z][A-Za-z0-9-]*(?:\s+[A-Za-z_:][A-Za-z0-9_.:-]*"""
     r"""(?:\s*=\s*(?:[^\s"'=<>`]+|'[^']*'|"[^"]*"))?)*\s*/?>|</[A-Za-z][A-Za-z0-9-]*\s*>)[ \t]*$""")
 UNDERLINE = re.compile(r"(?:=+|-+)[ \t]*$")
+# A line of only `=` characters: a setext underline wherever a paragraph is
+# open. Unlike hyphens it is never a thematic break, and inside a list item
+# or a block quote it ends the paragraph as it does at top level. At column
+# zero with no marker it is a lazy continuation line instead, which the
+# hyphen rule below already leaves as text; indented or quoted, it may be an
+# underline, and this module does not track the container that decides, so
+# it is refused.
+EQUALS = re.compile(r"=+[ \t]*")
+# Leading whitespace and block-quote markers in any mix, which an underline
+# may follow inside a container.
+LEADING = re.compile(r"(?:[ \t]|>)*")
 # A list item or a block quote holds its own paragraph: an underline after one
 # is a thematic break, not a setext heading.
 CONTAINER = re.compile(r"^ {0,3}(?:>|[-+*](?:[ \t]|$)|[0-9]{1,9}[.)](?:[ \t]|$))")
@@ -104,7 +119,8 @@ class Line:
     block, "comment" for a line of an HTML comment block, "heading" for an ATX
     heading (then level and heading hold its level and text), "html" for a line
     that starts any other HTML block, "setext" for a setext heading's
-    underline, "cr" for a line holding a carriage return, "nested" for a line
+    underline or a line of only `=` after a paragraph line, "cr" for a line
+    holding a carriage return, "nested" for a line
     that starts a heading, fence or comment indented or after a block-quote or
     list marker, an HTML block after one, or a block quote that does not stand
     at column 0 on a line of its own, else "text". A comment block's closing
@@ -343,6 +359,10 @@ def lines(text):
             continue
         previous = result[-1] if result else None
         in_paragraph = previous is not None and previous.kind == "text" and not blank(previous.text)
+        if (in_paragraph and EQUALS.fullmatch(line[LEADING.match(line).end():])
+                and (line[:1] in (" ", "\t") or quote_prefix(line))):
+            result.append(Line(number, line, "setext"))   # an underline inside a container too
+            continue
         if in_paragraph and UNDERLINE.match(content or "") and not CONTAINER.match(previous.text):
             result.append(Line(number, line, "setext"))
             continue

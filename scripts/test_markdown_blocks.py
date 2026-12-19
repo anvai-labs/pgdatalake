@@ -313,7 +313,28 @@ class RefusedTest(unittest.TestCase):
         self.assertEqual(kinds("> quote\n==="), ["text", "text"])
         self.assertEqual(kinds("1. item\n---"), ["text", "text"])
         self.assertEqual(kinds("# h\n---"), ["heading", "text"])
-        self.assertEqual(kinds("Title\n    ==="), ["text", "text"])         # indented four
+        # Indented four: GitHub reads it as lazy text, but an equals line after a
+        # paragraph may be an underline inside a list item or a block quote, which
+        # this module does not track, so it is refused rather than read.
+        self.assertEqual(kinds("Title\n    ==="), ["text", "setext"])
+        self.assertEqual(kinds("- a `\n  ===\n  b`"), ["text", "setext", "text"])
+        self.assertEqual(kinds("> a `\n> ===\n> b`"), ["text", "setext", "text"])
+        self.assertEqual(kinds("> a `\n>===\n>b`"), ["text", "setext", "text"])
+        self.assertEqual(kinds("- a `\n\t===\n\tb`"), ["text", "setext", "text"])
+        self.assertEqual(kinds("- a\n  b `\n  ===\n  c`"), ["text", "text", "setext", "text"])
+        self.assertEqual(kinds("1. a `\n   ===\n   b`"), ["text", "setext", "text"])
+        self.assertEqual(kinds("- - a `\n    ===\n    b`"), ["text", "setext", "text"])
+        self.assertEqual(kinds("- a `\n===\nb`"), ["text", "text", "text"])   # lazy, at column 0
+        self.assertEqual(kinds("> a `\n===\n> b`"), ["text", "text", "text"])
+        self.assertEqual(kinds("x\n\n==="), ["text", "text", "text"])         # no paragraph open
+        self.assertEqual(kinds("x\n\n  ==="), ["text", "text", "text"])
+        self.assertEqual(kinds("> a\n\n> ==="), ["text", "text", "text"])
+        self.assertEqual(kinds("  - ==="), ["text"])                          # an item, indented
+        self.assertEqual(kinds("text\n  - ==="), ["text", "text"])            # an item after a paragraph
+        self.assertEqual(kinds("===\nx"), ["text", "text"])
+        self.assertEqual(kinds("- ==="), ["text"])                            # an item, not an underline
+        self.assertEqual(kinds("- a `\n  === x\n  b`"), ["text", "text", "text"])
+        self.assertEqual(kinds("- a `\n  = =\n  b`"), ["text", "text", "text"])
         self.assertEqual(kinds("Title\n=-="), ["text", "text"])             # mixed
         self.assertEqual(kinds("Title\n-=-"), ["text", "text"])
         self.assertEqual(kinds("Title\n-"), ["text", "setext"])       # one character is enough
