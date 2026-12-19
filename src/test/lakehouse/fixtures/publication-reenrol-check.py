@@ -155,14 +155,16 @@ def run(db):
             '{uuid.uuid4()}', '{other}', '{uuid.uuid4()}', '{uuid.uuid4()}',
             's3://reenrol/other', 0, 0, {ANCHOR});
         -- Another table's approvals stand beside these: the count and the
-        -- carry read this table's old binding alone.
+        -- carry read this table's old binding alone. Its lookup approval is
+        -- another role's: the carry's key would swallow a duplicate of the
+        -- first table's role and hide a carry that reads every binding.
         INSERT INTO lakehouse.publication_native_send_grants
         SELECT '{other}', umuser, umid, clock_timestamp() + interval '1 hour', '{{}}'::jsonb
           FROM pg_user_mappings WHERE srvname = 'reenrol_credentials' AND usename = 'reenrol_sender';
         INSERT INTO lakehouse.publication_lookup_grants
         SELECT '{other}', umuser, umid, clock_timestamp() + interval '1 hour'
           FROM pg_user_mappings WHERE srvname = 'reenrol_lookup_credentials'
-            AND usename = 'reenrol_lookup';
+            AND usename = 'reenrol_lookup_old';
         SELECT lakehouse.revoke_managed_capture('other',
             (SELECT active_binding_id FROM lakehouse.managed_capture_state WHERE relid = 'other'::regclass), 1);
     """)
