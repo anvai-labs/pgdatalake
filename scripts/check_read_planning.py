@@ -234,8 +234,10 @@ ASSIGNMENT = rf"{COMPOUND_OPERATOR}?=(?!=)"
 COST_WRITE = re.compile(
     r"(?:->\s*|\.\s*)(startup_cost|total_cost)\b(?:\s*\))*\s*"
     rf"(?:({ASSIGNMENT})\s*([^;]*);?|(\+\+|--))", re.S)
+PREFIX_RECEIVER = r"[A-Za-z_]\w*(?:\s*\))*"
 PREFIX_COST_WRITE = re.compile(
-    r"(\+\+|--)[\s(]*[\w.>\-\s]*?(?:->\s*|\.\s*)(startup_cost|total_cost)\b")
+    rf"(\+\+|--)[\s(]*{PREFIX_RECEIVER}(?:\s*(?:->|\.)\s*{PREFIX_RECEIVER})*?"
+    r"\s*(?:->|\.)\s*(startup_cost|total_cost)\b")
 READ_COST_DECLARATOR = r"\bLakehouseReadCost\b\s*(?:\(\s*)*(\w+)(?:\s*\))*"
 READ_COST_DECL = re.compile(READ_COST_DECLARATOR)
 SHAPE_DECL = re.compile(r"\bLakehousePartialShape\s+\**\s*(\w+)")
@@ -657,6 +659,8 @@ def check_model_values(name, code, found, problems):
     for function, (_, _, params, _, body) in found.items():
         for variable in set(READ_COST_DECL.findall(params + body)):
             for write in writes_to(variable).finditer(params + body):
+                if write.group(2) and follows_control_condition(params + body, write.start(2)):
+                    continue
                 made = write.group(1) == "=" and MODEL_CALL.match(params + body, write.end())
                 if not made:
                     problems.append(
@@ -885,7 +889,7 @@ def strip_braces(code, references=None):
                 else:
                     # No tag precedes this body. A following identifier is
                     # an object/member declarator, not a tag name.
-                    current = [prefix[:tag.start()]]
+                    current = [prefix[:tag.start()] + "int "]
                 body = code[start + 1:end - 1]
                 if tag.group(1) == "enum":
                     for element in split_top_level(body, ","):
@@ -970,7 +974,7 @@ def file_scope_tags(declarations):
             if (match := REFERENCED_TAG.match(declaration))}
 
 
-def imported_tags(root, model_header, include_specs, wanted):
+def imported_tags(root, model_header, include_specs, wanted, visited):
     """Find already visible tags through local literal includes only.
 
     This resolves the distinction between an opaque tag first declared by
@@ -978,7 +982,7 @@ def imported_tags(root, model_header, include_specs, wanted):
     """
     roots = (root / LAKE, root / "src/include")
     allowed = tuple(path.resolve() for path in roots)
-    visited, imported = {model_header.resolve()}, set()
+    imported = set()
     pending = [(model_header, include_specs)]
     while pending and wanted - imported:
         current, includes = pending.pop()
@@ -994,7 +998,7 @@ def imported_tags(root, model_header, include_specs, wanted):
                     continue
                 if resolved not in visited:
                     visited.add(resolved)
-                    text = resolved.read_text()
+                    text = resolved.read_text(encoding="utf-8-sig")
                     code = code_only(splice(text))
                     _, _, references = header_declarations(code)
                     imported.update(references & wanted)
@@ -1008,19 +1012,19 @@ def _model_names(root):
     path = root / LAKE / "read_planning.h"
     if path.is_symlink() or not path.is_file():
         return frozenset()
-    text = path.read_text()
+    text = path.read_text(encoding="utf-8-sig")
     code = code_only(splice(text))
     declarations, names, references = header_declarations(code)
     for declaration in declarations:
         names.update(_declared_names(declaration))
     wanted = references - names
-    imported = set()
+    imported, visited = set(), {path.resolve()}
     for spec in includes_of(text, code):
         if not wanted - imported:
             break
         offset, _, _ = spec
         _, _, earlier = header_declarations(code[:offset])
-        imported.update(imported_tags(root, path, [spec], wanted - imported - earlier))
+        imported.update(imported_tags(root, path, [spec], wanted - imported - earlier, visited))
     return frozenset(names | (wanted - imported))
 
 
@@ -1050,7 +1054,8 @@ def include_candidates(lake, core_include, header):
     if not os.path.isabs(header):
         core_target = os.path.join(core_include, header)
         if os.path.isfile(core_target):
-            if Path(os.path.realpath(core_target)).is_relative_to(lake.resolve()):
+            if (Path(os.path.realpath(core_target)).is_relative_to(lake.resolve())
+                    or any(Path(os.path.abspath(parent)) == lake for parent in Path(core_target).parents)):
                 yield core_target
             return
         for parent in lake.parents:
@@ -1128,7 +1133,7 @@ def check(root):
         if path.is_symlink():
             problems.append(f"{path.name}: top-level lakehouse source is a symlink; only real files are read")
         elif path.is_file():
-            text = path.read_text()
+            text = path.read_text(encoding="utf-8-sig")
             # Trigraphs are interpreted before splices, comments and strings.
             for found in TRIGRAPH.finditer(text):
                 problems.append(f"{path.name}:{line_of(text, found.start())}: a trigraph sequence; "

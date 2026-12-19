@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import tempfile
 import unittest
+from unittest import mock
 
 import check_read_planning as guard
 
@@ -1145,12 +1146,29 @@ spool(double rows)
         declarations, _ = guard.strip_braces('int pair[] = {1, 2}, other;')
         self.assertEqual(declarations, ['int pair[] =  , other'])
 
+    def test_core_include_root_cannot_route_through_an_unread_relay(self):
+        (self.root / "src/include").mkdir()
+        other = self.lake.parent / "other"
+        other.mkdir()
+        (other / "relay.h").write_text('#include "../lakehouse/lakehouse_fdw.h"\n')
+        (self.lake / "alias").symlink_to("../other", target_is_directory=True)
+        self.append(guard.SHARED[1], '#include <../backend/access/lakehouse/alias/relay.h>\n')
+        self.assert_flagged("includes ../backend/access/lakehouse/alias/relay.h, which is not one")
+
+    def test_utf8_signature_before_a_directive_is_not_a_token(self):
+        self.write(guard.SHARED[1], '\ufeff#include "lakehouse_fdw.h"\nextern int model_option;\n')
+        self.write("managed_scan.c", '\ufeff#define model_option replacement\n' + MANAGED)
+        self.assert_flagged("includes face header lakehouse_fdw.h",
+                            "managed_scan.c:1: a macro is named like the model's model_option")
+
     def test_include_next_reads_literal_operands_but_not_macros(self):
         self.append(guard.SHARED[1], '#include "relay.h"\n')
         self.write("relay.h", '#include_next <cpu_tuple_cost.h>\n')
         self.assertEqual(self.problems(), [])
+        self.append("relay.h", '#include_next "lakehouse_fdw.h"\n')
+        self.assertEqual(self.problems(), [])
         self.append("relay.h", '#define NEXT "harmless.h"\n#include_next NEXT\n')
-        self.assert_flagged("relay.h:3: includes something other than a quoted or bracketed header name")
+        self.assert_flagged("relay.h:4: includes something other than a quoted or bracketed header name")
 
     def test_include_probes_keep_header_operands_out_of_c_tokens(self):
         self.write("cpu_tuple_cost.h", "/* harmless */\n")
@@ -1192,10 +1210,19 @@ spool(double rows)
                    "\t++bins[(int) ++p->total_cost];\n}\n")
         self.assert_flagged("changes total_cost with '++'")
 
+    def test_prefix_increment_stops_at_operators_and_accepts_grouped_receivers(self):
+        self.append("managed_scan.c", "\nstatic int\nread_cost(Path *path, int n)\n{\n"
+                    "\treturn ++n - path->total_cost;\n}\n")
+        self.assertEqual(self.problems(), [])
+        self.append("managed_scan.c", "\nstatic void\nchange_cost(Path *path)\n{\n"
+                    "\t++(path)->total_cost;\n}\n")
+        self.assert_flagged("changes total_cost with '++'")
+
     def test_control_conditions_are_not_postfix_writes(self):
         self.write("managed_scan.c", MANAGED.replace(PLAIN_WRITE, PLAIN_WRITE +
                    "\tif (path->total_cost)\n\t\t++count;\n"
-                   "\tif (rel->pages)\n\t\t++count;\n"))
+                   "\tif (rel->pages)\n\t\t++count;\n"
+                   "\tif (interesting(cost))\n\t\t++count;\n"))
         self.assertEqual(self.problems(), [])
 
     def test_leading_universal_character_name_does_not_crash_macro_reader(self):
@@ -1212,6 +1239,30 @@ spool(double rows)
         self.assertEqual(guard._model_names(self.root), {
             "outside", "FirstHere", "first", "Owner", "MemberTag",
         })
+
+    def test_model_tags_only_import_through_supported_literal_paths(self):
+        self.write("left.h", '#include "common.h"\n')
+        self.write("right.h", '#include "common.h"\n')
+        self.write("common.h", 'struct ViaBoth;\nstruct Defined;\n')
+        self.write("next.h", 'struct NextTag;\n')
+        (self.lake.parent / "outside.h").write_text('struct OutsideTag;\n')
+        self.append(guard.SHARED[1], '#include "left.h"\n#include "right.h"\n'
+                    '#include_next "next.h"\n#include UNRESOLVED\n#include "../outside.h"\n'
+                    'extern struct ViaBoth *both;\nextern struct NextTag *next;\n'
+                    'extern struct OutsideTag *outside;\nstruct Defined { int a; } defined;\n')
+        read_text = Path.read_text
+        opened = []
+
+        def observed(path, *args, **kwargs):
+            opened.append(path.name)
+            return read_text(path, *args, **kwargs)
+
+        with mock.patch.object(Path, "read_text", observed):
+            self.assertEqual(guard._model_names(self.root), {
+                "both", "NextTag", "next", "OutsideTag", "outside", "Defined", "defined",
+            })
+        self.assertEqual(opened.count("common.h"), 1)
+        self.assertNotIn("outside.h", opened)
 
     def test_parenthesized_direct_lvalues_are_writes(self):
         self.write("managed_scan.c", MANAGED.replace(PLAIN_WRITE, PLAIN_WRITE +
@@ -1246,6 +1297,8 @@ extern struct ModelOpaque *model_opaque;
 pg_nodiscard extern BlockNumber (model_probe)(void);
 extern ImportedCount (model_points[2]);
 extern int (model_nested(void));
+extern enum { MODEL_EMPTY, MODEL_READY } model_state_fn(ExternalArg);
+static inline enum { MODEL_OK } model_enum_fn(void) { return MODEL_OK; }
 extern PlanningLimit (model_limit);
 [[deprecated]] extern int model_deprecated;
 typedef struct ModelContainer{enum { MODEL_MODE = 1 } mode;}ModelContainer;
@@ -1266,6 +1319,7 @@ extern double model_after;
             "model_alignas", "model_digraph",
             "model_braced", "model_record", "model_limit", "model_deprecated",
             "ModelOpaque", "model_opaque", "model_probe", "model_points", "model_nested",
+            "MODEL_EMPTY", "MODEL_READY", "model_state_fn", "MODEL_OK", "model_enum_fn",
             "ModelContainer", "MODEL_MODE", "ModelDistinct", "ModelDistinctType",
             "model_function", "ModelTag", "MODEL_FIRST", "MODEL_SECOND", "ModelEnum",
             "model_inline", "model_after",
