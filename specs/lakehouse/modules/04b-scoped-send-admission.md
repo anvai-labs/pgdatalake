@@ -726,8 +726,9 @@ carries it.
   shows a publication it verified for the table after it, because
   anchored there the rows above it would be served by neither the lake
   nor the overlay. The record cannot order a proposal that names no
-  sequence number, so it lets such a head through; the transport's own
-  proposals always carry one, so it takes a foreign or unparseable
+  sequence number, so it lets a head through when either proposal, the
+  attested one or the later publication's, names none; the transport's
+  own proposals always carry one, so it takes a foreign or unparseable
   proposal. A wrong head it cannot place lasts until the table is
   enrolled again: one behind `main`'s head leaves the rows published after
   it in no read, with no error, and one off `main`'s retained ancestry
@@ -838,14 +839,16 @@ already in use, a table with no active binding, a publication server that no
 longer exists). A head this ledger published above is refused by name, and
 the ledger is untouched. Then one call, by an operator role that holds
 EXECUTE and no privilege on the table or a ledger table, leaves a new
-lineage at its first generation, anchored at the attested head, with one
-read grant, one lookup approval and the send grant carried and the retired
-lineage's send grant revoked; a second read grant whose mapping is no
-longer a reader's is named in the receipt and left where it was, and it
-is processed before the grant that is carried, so the loop goes on past
-a reported grant; a revoked and an expired read grant do not follow, an
-expired lookup approval does not follow, and of two native send
-approvals the receipt counts one to repeat. The same role without EXECUTE is
+lineage at its first generation, anchored at the attested head, with two
+read grants, one lookup approval and the send grant carried and the
+retired lineage's send grant revoked; a third read grant whose mapping
+is no longer a reader's is named in the receipt and left where it was,
+and it is processed before the grants that are carried, so the loop goes
+on past a reported grant under either order; a revoked and an expired
+read grant do not follow, an expired lookup approval does not follow,
+what follows keeps its expiry, of two native send approvals the receipt
+counts one to repeat, and another table's approvals are neither counted
+nor carried. The same role without EXECUTE is
 refused with `42501` before the table is locked or read, and with EXECUTE
 alone it later receives the refusal that the publication server is gone.
 The old row keeps its binding and is absent from the new lineage's visible
