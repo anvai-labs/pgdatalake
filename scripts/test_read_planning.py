@@ -1139,10 +1139,28 @@ spool(double rows)
         self.assert_flagged("includes something other than a quoted or bracketed header name",
                             "a macro is named like the model's model_hook", "a macro pastes tokens")
 
+    def test_literal_before_directive_marker_and_import(self):
+        self.append(guard.SHARED[1], '\n#define DISCARD(...)\nDISCARD(\n'
+                    '    "not a directive" #include "lakehouse_fdw.h"\n)\n')
+        self.assertEqual(self.problems(), [])
+        self.append(guard.SHARED[1], '#import "lakehouse_fdw.h"\n')
+        self.assert_flagged("includes face header lakehouse_fdw.h")
+
+    def test_increment_of_an_array_element_only_reads_its_index(self):
+        self.append("managed_scan.c", "\nstatic void\nupdate(Path *p, int *bins)\n{\n"
+                    "\t++(bins[p->total_cost > 0]);\n}\n")
+        self.assertEqual(self.problems(), [])
+        self.append("managed_scan.c", "\nstatic void\nupdate_cost(Path *p)\n{\n"
+                    "\t++(p->total_cost);\n}\n")
+        self.assert_flagged("changes total_cost with '++'")
+
     def test_parenthesized_direct_lvalues_are_writes(self):
         self.write("managed_scan.c", MANAGED.replace(PLAIN_WRITE, PLAIN_WRITE +
-                   "\t(rel->pages) |= 1;\n\t(path->total_cost) = 0;\n"))
-        self.assert_flagged("writes rel->pages, an input", "sets total_cost from '0'")
+                   "\t(rel->pages) |= 1;\n\t(path->total_cost) = 0;\n\t(rel)->pages = 0;\n"
+                   "\tLakehouseReadCost (made_up) = {0, 0};\n"))
+        problems = self.assert_flagged("writes rel->pages, an input", "sets total_cost from '0'",
+                                       "builds a LakehouseReadCost by hand")
+        self.assertGreaterEqual(sum("writes rel->pages" in p for p in problems), 2)
 
     def test_bitwise_and_shift_assignment_are_writes(self):
         for operator in ("<<=", ">>=", "&=", "|=", "^="):
@@ -1158,6 +1176,8 @@ extern int model_counts[Max(3, 4)];
 extern int model_value, model_get(Oid), model_tick(void);
 extern _Atomic(int) model_state;
 pg_attribute_aligned(16) extern int model_aligned;
+extern _Alignas(GuardAlignment) int model_alignas;
+extern int model_digraph<:GuardCount:>;
 CATALOG(lakehouse, 1247) BKI_BOOTSTRAP { int col; } FormData_lakehouse;
 extern int model_braced[sizeof((int[]){1, 2})];
 extern const struct ModelRecord *model_record;
@@ -1178,6 +1198,7 @@ extern double model_after;
         self.assertEqual(guard._model_names(self.root), {
             "model_flag", "model_other", "model_counts", "model_abort", "model_hook",
             "model_value", "model_get", "model_tick", "model_state", "model_aligned", "FormData_lakehouse",
+            "model_alignas", "model_digraph",
             "model_braced", "model_record", "model_limit", "model_deprecated",
             "ModelContainer", "MODEL_MODE", "ModelDistinct", "ModelDistinctType",
             "model_function", "ModelTag", "MODEL_FIRST", "MODEL_SECOND", "ModelEnum",

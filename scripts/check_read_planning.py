@@ -234,11 +234,12 @@ COST_WRITE = re.compile(
     rf"(?:({ASSIGNMENT})\s*([^;]*);?|(\+\+|--))"
     r"|(\+\+|--)[\s(]*[\w.>\-\[\]]*?(?:->\s*|\.\s*)(startup_cost|total_cost)\b",
     re.S)
-READ_COST_DECL = re.compile(r"\bLakehouseReadCost\s+(\w+)")
+READ_COST_DECLARATOR = r"\bLakehouseReadCost\b\s*(?:\(\s*)*(\w+)(?:\s*\))*"
+READ_COST_DECL = re.compile(READ_COST_DECLARATOR)
 SHAPE_DECL = re.compile(r"\bLakehousePartialShape\s+\**\s*(\w+)")
 PARTIAL_COST = "lakehouse_read_cost_partial"
 PARTIAL_SHAPE = "lakehouse_read_partial_shape"
-BAD_INIT = re.compile(r"\bLakehouseReadCost\s+\w+\s*=(?!=)(?!\s*" + MODEL + r"\s*\()")
+BAD_INIT = re.compile(READ_COST_DECLARATOR + r"\s*=(?!=)(?!\s*" + MODEL + r"\s*\()")
 COMPOUND_LITERAL = re.compile(r"\(\s*LakehouseReadCost\s*\)\s*\{")
 MODEL_CALL = re.compile(r"\s*" + MODEL + r"\s*\(")
 # A directive starts with `#`, its digraph `%:` or its trigraph `??=`.
@@ -249,7 +250,8 @@ ALIAS = re.compile(r"[\s()\d]*(?:startup_cost|total_cost|cost)[\s()]*")
 COST_MEMBER = re.compile(r"\b(startup_cost|total_cost)\b")
 PLAIN_ASSIGNMENT = re.compile(r"(?<![=!<>+\-*/%&|^])=(?!=)")
 DIRECTIVE = re.compile(DIRECTIVE_START + r"[^\n]*(?:\\\n[^\n]*)*", re.M)
-INCLUDE = re.compile(DIRECTIVE_START + r"include\b", re.M)
+HEADER_KEYWORD = r"(?:include|import)\b"
+INCLUDE = re.compile(DIRECTIVE_START + HEADER_KEYWORD, re.M)
 # A backslash-newline is a splice to C, which deletes it before tokenizing:
 # in a name, in an operator, between a macro's lines. The text is read with
 # every splice removed before any rule runs, so no rule has to know of one.
@@ -268,7 +270,7 @@ COST_MEMBER_ARGUMENT = re.compile(r"(?<=[(,])\s*(startup_cost|total_cost)\s*(?=[
 # Stop at the first closing delimiter even if the rest of the line fails.
 INCLUDE_SPACE = r"(?:[^\S\n]|/\*(?:[^*]|\*(?!/))*\*/)*"
 HEADER_NAME = r'(?:"([^"\n]+)"|<([^>\n]+)>)'
-HEADER_DIRECTIVE = re.compile(DIRECTIVE_MARK + INCLUDE_SPACE + r"include\b", re.S)
+HEADER_DIRECTIVE = re.compile(DIRECTIVE_MARK + INCLUDE_SPACE + r"(?P<keyword>" + HEADER_KEYWORD + r")", re.S)
 HEADER_OPERAND = re.compile(INCLUDE_SPACE + HEADER_NAME, re.S)
 CONDITIONAL_DIRECTIVE = re.compile(DIRECTIVE_MARK + INCLUDE_SPACE + r"(?:if|elif)\b", re.S)
 HAS_INCLUDE = r"\b__has_include(?:_next)?\b"
@@ -309,8 +311,9 @@ def code_only(text):
             header = HEADER_DIRECTIVE.match(text, token.start()) if at_line_start else None
             operand = HEADER_OPERAND.match(text, header.end()) if header else None
             if operand:
-                gap = header.end() - len("include") - start
-                chunks.append(token.group() + " " * gap + "include" + " " * (operand.end() - header.end()))
+                gap = header.start("keyword") - start
+                chunks.append(token.group() + " " * gap + header.group("keyword")
+                              + " " * (operand.end() - header.end()))
                 start = operand.end()
             else:
                 chunks.append(token.group())
@@ -322,7 +325,9 @@ def code_only(text):
             else:
                 chunks.append(token.group())
         else:
-            chunks.append(" " * len(token.group()))
+            # A literal is still a preprocessing token: keep its place so
+            # a later '#' cannot become the first token on this line.
+            chunks.append("@" + " " * (len(token.group()) - 1))
         at_line_start = False
     chunks.append(text[start:])
     code = Spliced("".join(chunks))
@@ -469,9 +474,19 @@ def constructor_tokens(code):
     return sorted(core_name_tokens(code, (CONSTRUCTOR_NAMES,)))
 
 
+def cost_writes(code):
+    """Cost member writes, excluding prefix increments of an indexed value."""
+    for match in COST_WRITE.finditer(code):
+        if match.group(5):
+            prefix = code[match.end(5):match.start(6)]
+            if prefix.count("[") != prefix.count("]"):
+                continue
+        yield match
+
+
 def write_tokens(code):
     """Every write to a cost member in `code`."""
-    return [(m.start(), "writes", "path cost write") for m in COST_WRITE.finditer(code)]
+    return [(m.start(), "writes", "path cost write") for m in cost_writes(code)]
 
 
 def pricing_tokens(code):
@@ -529,7 +544,8 @@ def check_macros(name, code, problems, model_names, setters=True):
         if macro_name in model_names:
             problems.append(f"{where}: a macro is named like the model's {macro_name}; a use "
                             f"of that name would not reach the model")
-        if COST_WRITE.search(text):
+        writes_cost = next(cost_writes(text), None) is not None
+        if writes_cost:
             problems.append(f"{where}: a macro assigns a path cost; read costs come from "
                             f"{MODEL} in read_planning.c")
         elif COST_MEMBER.search(body) and not ALIAS.fullmatch(body):
@@ -555,7 +571,7 @@ def check_macros(name, code, problems, model_names, setters=True):
         if setters and parameters and re.search(rf"{COMPOUND_OPERATOR}=|\+\+|--", body):
             problems.append(f"{where}: a macro that takes parameters contains a compound "
                             f"assignment or an increment")
-        elif setters and parameters and PLAIN_ASSIGNMENT.search(body) and not COST_WRITE.search(text):
+        elif setters and parameters and PLAIN_ASSIGNMENT.search(body) and not writes_cost:
             problems.append(f"{where}: a macro that takes parameters contains an assignment")
 
 
@@ -652,7 +668,7 @@ def check_face(name, code, problems, model_names):
             problems.append(f"{name}:{line}: builds a path core prices ({constructor}); a "
                             f"read's cost comes from {MODEL}")
 
-    for match in COST_WRITE.finditer(code):
+    for match in cost_writes(code):
         field = match.group(1) or match.group(6)
         operator = match.group(2) or match.group(4) or match.group(5)
         line = line_of(code, match.start())
@@ -693,8 +709,9 @@ def check_face(name, code, problems, model_names):
             problems.append(f"{name}:{line}: calls {MODEL} on {relation}, which is not a "
                             f"pointer parameter of its function; the model reads the "
                             f"relation the planner passed in")
-        inputs = re.compile(rf"(?<![\w.>]){relation}\s*->\s*(rows|pages|tuples)\b(?:\s*\))*\s*"
-                            rf"(?:{ASSIGNMENT}|\+\+|--)|(?:\+\+|--)[\s(]*{relation}\s*->\s*"
+        reference = rf"{relation}(?:\s*\))*\s*->\s*"
+        inputs = re.compile(rf"(?<![\w.>]){reference}(rows|pages|tuples)\b(?:\s*\))*\s*"
+                            rf"(?:{ASSIGNMENT}|\+\+|--)|(?:\+\+|--)[\s(]*{reference}"
                             rf"(rows|pages|tuples)\b")
         for write in inputs.finditer(code):
             problems.append(f"{name}:{line_of(code, write.start())}: writes "
@@ -783,7 +800,7 @@ def check_header(name, code, problems, model_names):
 
 
 DECL_TAG = re.compile(r"\b(struct|union|enum)(?:\s+([A-Za-z_]\w*))?\s*$")
-DECL_ATTRIBUTE = re.compile(r"\b(?:__attribute__|__declspec|pg_attribute_\w+|"
+DECL_ATTRIBUTE = re.compile(r"\b(?:__attribute__|__declspec|_Alignas|alignas|pg_attribute_\w+|"
                             r"_Atomic|(?:__)?typeof(?:__|_unqual)?)\s*\(|\[\[")
 DECL_WORD = re.compile(r"[A-Za-z_]\w*")
 DECL_BUILTINS = {"struct", "union", "enum", "void", "char", "int", "float", "double",
@@ -902,6 +919,8 @@ def _model_names(root):
     if path.is_symlink() or not path.is_file():
         return frozenset()
     text = DIRECTIVE.sub(" ", code_only(splice(path.read_text())))
+    for digraph, delimiter in (("<:", "["), (":>", "]"), ("<%", "{"), ("%>", "}")):
+        text = text.replace(digraph, delimiter)
     declarations, names = strip_braces(without_decl_attributes(text))
     for declaration in declarations:
         names.update(_declared_names(declaration))
