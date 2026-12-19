@@ -15,7 +15,7 @@
       ],
       "known": [],
       "desired": [
-        "managed_scan.c: declares a LakehouseReadCost outside a function; a model value lives in the function that takes it from the model"
+        "managed_scan.c:36: declares a LakehouseReadCost outside a function; a model value lives in the function that takes it from the model"
       ]
     }
   }

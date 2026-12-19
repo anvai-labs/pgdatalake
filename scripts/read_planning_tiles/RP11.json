@@ -3,6 +3,26 @@
   "severity": "Medium",
   "issue": 443,
   "cases": {
+    "grouped_pointer": {
+      "reason": "Extra parentheses do not remove a local sizing pointer shadow.",
+      "status": "promoted",
+      "edits": [
+        {"file":"managed_scan.c", "replace":"void\nlakehouse_managed_rel_size", "text":"static bool no_size(PlannerInfo *r, RelOptInfo *l, const LakehouseReadSizer *s, void *v) { return false; }\nvoid\nlakehouse_managed_rel_size"},
+        {"file":"managed_scan.c", "replace":"(void) lakehouse_read_size(root, rel, &managed_sizer, rte);", "probe":"bool ((*lakehouse_read_size))(PlannerInfo *, RelOptInfo *, const LakehouseReadSizer *, void *) = no_size;\n(void) lakehouse_read_size(root, rel, &managed_sizer, rte);", "control":"bool (*lakehouse_read_size)(PlannerInfo *, RelOptInfo *, const LakehouseReadSizer *, void *) = no_size;\n(void) lakehouse_read_size(root, rel, &managed_sizer, rte);"}
+      ],
+      "known": [],
+      "desired": ["managed_scan.c: lakehouse_managed_rel_size does not call lakehouse_read_size (read_planning.c)"]
+    },
+    "named_record": {
+      "reason": "A separately defined record hides an outer price in the same way as an inline record.",
+      "status": "promoted",
+      "edits": [
+        {"file":"managed_scan.c", "replace":"void\nlakehouse_managed_rel_size", "text":"struct ReviewCost { Cost total_cost; };\nvoid\nlakehouse_managed_rel_size"},
+        {"file":"managed_scan.c", "replace":"path->total_cost = cost.total_cost;", "probe":"{ static const struct ReviewCost cost; path->total_cost = cost.total_cost; }", "control":"{ static const struct { Cost total_cost; } cost; path->total_cost = cost.total_cost; }"}
+      ],
+      "known": [],
+      "desired": ["managed_scan.c:14: sets total_cost from 'cost.total_cost', but cost is no LakehouseReadCost this function takes from the model"]
+    },
     "object": {
       "reason": "Fixture shadows the outer price with a different inner object; neither checked-in face does so.",
       "status": "promoted",
@@ -27,7 +47,7 @@
       ],
       "known": [],
       "desired": [
-        "managed_scan.c: sets total_cost from 'cost.total_cost', but cost is no LakehouseReadCost this function takes from the model"
+        "managed_scan.c:13: sets total_cost from 'cost.total_cost', but cost is no LakehouseReadCost this function takes from the model"
       ]
     },
     "function": {

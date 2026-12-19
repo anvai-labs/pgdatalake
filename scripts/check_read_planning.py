@@ -248,7 +248,8 @@ READ_COST_TYPE_RE = re.compile(READ_COST_TYPE)
 AGGREGATE_BODY = re.compile(r"\b(?:struct|union)(?:\s+[^\W\d]\w*)?\s*\{")
 READ_COST_DECLARATOR = rf"{READ_COST_TYPE}\s*{TYPE_QUALIFIER}(?:\(\s*)*(?!{QUALIFIER_WORD})(\w+)(?:\s*\))*"
 READ_COST_DECL = re.compile(READ_COST_DECLARATOR)
-MODEL_SCOPE = re.compile(READ_COST_DECLARATOR + rf'|(?P<record>{AGGREGATE_BODY.pattern})|[{{}}]')
+MODEL_SCOPE = re.compile(READ_COST_DECLARATOR + rf'|(?P<record>{AGGREGATE_BODY.pattern})'
+                         + rf'|\b(?:struct|union)\s+\w+\s+{TYPE_QUALIFIER}(?P<object>\w+)\b|[{{}}]')
 SHAPE_DECL = re.compile(rf"\bLakehousePartialShape\b\s*{TYPE_QUALIFIER}(?:\(\s*)*(\**)[\s(]*{TYPE_QUALIFIER}(\w+)")
 PARTIAL_COST = "lakehouse_read_cost_partial"
 PARTIAL_SHAPE = "lakehouse_read_partial_shape"
@@ -688,7 +689,8 @@ def check_macros(name, code, problems, model_names, setters=True):
         if writes_cost:
             problems.append(f"{where}: a macro assigns a path cost; read costs come from "
                             f"{MODEL} in read_planning.c")
-        elif COST_MEMBER.search(body) and not ALIAS.fullmatch(body):
+        elif (any(whole_identifier(body, token) for token in COST_MEMBER.finditer(body))
+              and not ALIAS.fullmatch(body)):
             problems.append(f"{where}: a macro names a cost member; read costs come from "
                             f"{MODEL} in read_planning.c")
         constructor = next((token for token in PATH_CONSTRUCTOR_NAMES.finditer(body)
@@ -729,8 +731,8 @@ def without_macros(code):
     """`code` with every macro blanked, keeping line numbers: the macro rules
     judge macros, the statement rules judge statements."""
     masked = MACRO.sub(lambda m: re.sub(r"[^\n]", " ", m.group(0)), code)
-    # Null and line-control directives emit no C expression tokens.
-    masked = re.sub(DIRECTIVE_START + r'(?:line\b[^\n]*|\d+\b[^\n]*)?$',
+    # Non-conditional control directives emit no C expression tokens.
+    masked = re.sub(DIRECTIVE_START + r'(?:(?:line|undef|pragma)\b[^\n]*|\d+\b[^\n]*)?$',
                     lambda m: ' ' * len(m.group()), masked, flags=re.M)
     return keep_cuts(ungroup_model_calls(masked), code)
 
@@ -774,6 +776,8 @@ def declared_model_values(code, found, offset):
                     cursor = matching(body, cursor - 1, '{', '}')
                     if obj := DECL_WORD.match(body[cursor:offset - body_start].lstrip()):
                         scopes[-1].discard(obj.group())
+                elif token.lastgroup == 'object':
+                    scopes[-1].discard(token.group('object'))
                 elif token.group() == '{':
                     scopes.append(scopes[-1].copy())
                 elif token.group() == '}':
@@ -1009,7 +1013,7 @@ def statement_start(body, offset):
 def has_call(body, name):
     """Recognize a call, not a block-local prototype under the same name."""
     body = re.sub(r"\b__extension__\b", " ", without_decl_attributes(body))
-    pointer = re.compile(rf'\b\w+\s*\(\s*\*\s*{TYPE_QUALIFIER}{name}\s*\)\s*\(')
+    pointer = re.compile(rf'\b\w+\s*(?:\(\s*)+\*\s*{TYPE_QUALIFIER}{name}\s*(?:\)\s*)+\(')
     hidden_until = 0
     declarations = iter(pointer.finditer(body))
     declaration = next(declarations, None)
@@ -1300,34 +1304,32 @@ def declarator_tags(declarator, names):
 def expression_tags(expression, names):
     """Tags in type operands, excluding parameters of function pointer types."""
     nested = set()
-    # Parse inline definitions with the same record/enum scope rules as a
-    # standalone declaration, before looking for abstract pointer types.
-    if '{' in expression:
-        definition = re.compile(rf'\b(?:struct|union|enum)(?:\s+{identifier_pattern(expression)})?\s*\{{')
-        pieces, start = [], 0
-        while record := definition.search(expression, start):
-            end = matching(expression, record.end() - 1, '{', '}')
-            _, declared = strip_braces(expression[record.start():end] + ';', nested)
-            names.update(declared)
-            pieces.append(expression[start:record.start()] + ' int ')
-            start = end
-        expression = ''.join(pieces) + expression[start:]
+    # Process the outermost construct first: a prototype hides its parameters,
+    # while a record definition delegates member scopes to strip_braces.
+    construct = re.compile(rf'(?P<definition>\b(?:struct|union|enum)(?:\s+{identifier_pattern(expression)})?\s*\{{)'
+                           r'|\(\s*(?:\(\s*)*\*')
     chunks, start = [], 0
-    search = 0
-    while pointer := re.search(r"\(\s*(?:\(\s*)*\*", expression[search:]):
-        opener = search + pointer.start()
+    while token := construct.search(expression, start):
+        opener = token.start()
+        if token.lastgroup == 'definition':
+            end = matching(expression, token.end() - 1, '{', '}')
+            _, declared = strip_braces(expression[opener:end] + ';', nested)
+            names.update(declared)
+            chunks.append(expression[start:opener] + ' int ')
+            start = end
+            continue
         end = matching(expression, opener, "(", ")")
         nested.update(expression_tags(expression[opener + 1:end - 1], names))
         chunks.append(expression[start:opener])
         after = expression[end:].lstrip()
-        start = search = end
+        start = end
         # In an abstract type the pointer has no designator. (*fn)(args)
         # instead calls fn; declarations inside its arguments remain visible.
         inner = expression[opener + 1:end - 1]
         designator = re.match(r"[\s(*]*\*\s*([^\W\d]\w*)", inner)
         if after.startswith("(") and (not designator or designator.group(1) in DECL_MODIFIERS):
             parameters = len(expression) - len(after)
-            start = search = matching(expression, parameters, "(", ")")
+            start = matching(expression, parameters, "(", ")")
     scan = "".join(chunks) + expression[start:]
     return nested | set(re.findall(tag_pattern(scan), scan))
 

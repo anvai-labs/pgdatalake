@@ -12,7 +12,7 @@
         "control": "\nvoid\nstep(Path *p)\n{\n\t++p[1].total_cost;\n}\n"
       }],
       "known": [],
-      "desired": ["managed_scan.c: changes total_cost with '++'; a path cost is set once, from the model's cost"]
+      "desired": ["managed_scan.c:39: changes total_cost with '++'; a path cost is set once, from the model's cost"]
     }
   }
 }

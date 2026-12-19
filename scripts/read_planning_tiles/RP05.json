@@ -14,7 +14,7 @@
         }
       ],
       "known": [
-        "managed_scan.c: a macro names a core cost setting (cpu_tuple_cost); read costs come from lakehouse_read_cost in read_planning.c"
+        "managed_scan.c:36: a macro names a core cost setting (cpu_tuple_cost); read costs come from lakehouse_read_cost in read_planning.c"
       ],
       "desired": []
     },

@@ -21,8 +21,8 @@
       ],
       "known": [],
       "desired": [
-        "managed_scan.c: sets startup_cost from 'cost.startup_cost', but cost is no LakehouseReadCost this function takes from the model",
-        "managed_scan.c: sets total_cost from 'cost.total_cost', but cost is no LakehouseReadCost this function takes from the model"
+        "managed_scan.c:15: sets startup_cost from 'cost.startup_cost', but cost is no LakehouseReadCost this function takes from the model",
+        "managed_scan.c:16: sets total_cost from 'cost.total_cost', but cost is no LakehouseReadCost this function takes from the model"
       ]
     }
   }

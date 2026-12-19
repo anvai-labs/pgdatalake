@@ -16,7 +16,7 @@
         }
       ],
       "known": [],
-      "desired": ["other.h: a macro is named like the model's ProbeTag; a use of that name would not reach the model"]
+      "desired": ["other.h:1: a macro is named like the model's ProbeTag; a use of that name would not reach the model"]
     },
     "callback": {
       "reason": "Moving the record into sizeof does not export a callback parameter tag.",
@@ -29,7 +29,7 @@
           "control": "struct Outer { int (*cb)(struct ProbeTag *); };\nextern char bound[sizeof(struct Outer)];\n"
         }
       ],
-      "known": ["other.h: a macro is named like the model's ProbeTag; a use of that name would not reach the model"],
+      "known": ["other.h:1: a macro is named like the model's ProbeTag; a use of that name would not reach the model"],
       "desired": []
     },
     "enumerator": {
@@ -44,7 +44,7 @@
         }
       ],
       "known": [],
-      "desired": ["other.h: a macro is named like the model's MODEL_FLAG; a use of that name would not reach the model"]
+      "desired": ["other.h:1: a macro is named like the model's MODEL_FLAG; a use of that name would not reach the model"]
     }
   }
 }

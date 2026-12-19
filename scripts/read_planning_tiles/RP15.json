@@ -3,6 +3,13 @@
   "severity": "Low",
   "issue": 443,
   "cases": {
+    "macro_field": {
+      "reason": "A combining suffix distinguishes an unrelated member in a macro body.",
+      "status": "promoted",
+      "edits": [{"file":"managed_scan.c", "probe":"\n#define RP_LOCAL(p) ((p)->total_cost\u0301)\n", "control":"\n#define RP_LOCAL(p) ((p)->total_costx)\n"}],
+      "known": ["managed_scan.c:36: a macro names a cost member; read costs come from lakehouse_read_cost in read_planning.c"],
+      "desired": []
+    },
     "constructor": {
       "reason": "An identifier mark in a fixture creates a spurious constructor diagnostic.",
       "status": "promoted",
@@ -14,7 +21,7 @@
         }
       ],
       "known": [
-        "managed_scan.c: a macro names a core path constructor (create_seqscan_path)"
+        "managed_scan.c:36: a macro names a core path constructor (create_seqscan_path)"
       ],
       "desired": []
     },
@@ -29,7 +36,7 @@
         }
       ],
       "known": [
-        "managed_scan.c: calls lakehouse_read_cost with ['0', '0'], not a relation's own x->rows and x->pages"
+        "managed_scan.c:36: calls lakehouse_read_cost with ['0', '0'], not a relation's own x->rows and x->pages"
       ],
       "desired": []
     },
@@ -44,7 +51,7 @@
         }
       ],
       "known": [
-        "managed_scan.c: changes total_cost with '++'; a path cost is set once, from the model's cost"
+        "managed_scan.c:36: changes total_cost with '++'; a path cost is set once, from the model's cost"
       ],
       "desired": []
     }

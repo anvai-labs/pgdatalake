@@ -2,7 +2,6 @@
 
 import copy
 import json
-import re
 import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -73,6 +72,14 @@ class RatchetTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             list(cases(registry, 'missing'))
 
+    def test_changed_line_is_not_the_same_diagnostic(self):
+        key = 'RP01-write'
+        case = registry[key]
+        actual = probe(case, 'probe')
+        self.assertIn('managed_scan.c:36:', actual[0])
+        with self.assertRaisesRegex(AssertionError, 'regressed'):
+            self.check_result(key, case, [actual[0].replace(':36:', ':999:')])
+
     def test_unexpected_results_fail_closed(self):
         sample = {'known': [], 'desired': ['diagnostic'], 'status': 'deferred'}
         with self.assertRaisesRegex(AssertionError, 'promote'):
@@ -113,7 +120,7 @@ def probe(case, variant):
                 tree.append(edit['file'], text)
             else:
                 tree.write(edit['file'], text)
-        return [re.sub(r'^([^:]+):\d+:', r'\1:', item) for item in tree.problems()]
+        return tree.problems()
     finally:
         tree.doCleanups()
 

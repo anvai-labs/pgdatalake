@@ -15,7 +15,7 @@
       ],
       "known": [],
       "desired": [
-        "managed_scan.c: calls lakehouse_read_cost with ['0', '0'], not a relation's own x->rows and x->pages"
+        "managed_scan.c:36: calls lakehouse_read_cost with ['0', '0'], not a relation's own x->rows and x->pages"
       ]
     },
     "initializer": {
@@ -30,7 +30,7 @@
         }
       ],
       "known": [
-        "managed_scan.c: builds a LakehouseReadCost by hand; only lakehouse_read_cost (read_planning.c) makes one",
+        "managed_scan.c:10: builds a LakehouseReadCost by hand; only lakehouse_read_cost (read_planning.c) makes one",
         "lakehouse_managed_price_plain_reads: writes cost ('cost ='), and a LakehouseReadCost is assigned only by = lakehouse_read_cost(...)"
       ],
       "desired": []

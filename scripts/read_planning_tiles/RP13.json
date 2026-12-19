@@ -26,7 +26,7 @@
         }
       ],
       "known": [
-        "other.h: a macro is named like the model's NewTag; a use of that name would not reach the model"
+        "other.h:1: a macro is named like the model's NewTag; a use of that name would not reach the model"
       ],
       "desired": []
     },
@@ -54,7 +54,7 @@
       ],
       "known": [],
       "desired": [
-        "other.h: a macro is named like the model's NewTag; a use of that name would not reach the model"
+        "other.h:1: a macro is named like the model's NewTag; a use of that name would not reach the model"
       ]
     }
   }

@@ -3,6 +3,20 @@
   "severity": "Medium",
   "issue": 443,
   "cases": {
+    "undef": {
+      "reason": "An undef directive cannot hide a direct assignment.",
+      "status": "promoted",
+      "edits": [{"file": "managed_scan.c", "replace": "path->total_cost = cost.total_cost;", "probe": "path->total_cost\n#undef UNUSED\n = 0;", "control": "path->total_cost = 0;"}],
+      "known": [],
+      "desired": ["managed_scan.c:13: sets total_cost from '0', not from the model's cost"]
+    },
+    "pragma": {
+      "reason": "Diagnostic pragmas do not interrupt an assignment.",
+      "status": "promoted",
+      "edits": [{"file": "managed_scan.c", "replace": "path->total_cost = cost.total_cost;", "probe": "path->total_cost\n#pragma GCC diagnostic push\n#pragma GCC diagnostic pop\n = 0;", "control": "path->total_cost = 0;"}],
+      "known": [],
+      "desired": ["managed_scan.c:13: sets total_cost from '0', not from the model's cost"]
+    },
     "write": {
       "reason": "A line directive separates the tokens of a synthetic path assignment.",
       "status": "promoted",
@@ -15,7 +29,7 @@
       ],
       "known": [],
       "desired": [
-        "managed_scan.c: sets total_cost from '0', not from the model's cost"
+        "managed_scan.c:36: sets total_cost from '0', not from the model's cost"
       ]
     }
   }
