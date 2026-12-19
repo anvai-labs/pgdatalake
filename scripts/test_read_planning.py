@@ -1103,6 +1103,13 @@ spool(double rows)
         self.append(guard.SHARED[0], '#include "alias/../lakehouse.h"\n')
         self.assert_flagged("includes alias/../lakehouse.h, which is not one")
 
+    def test_include_does_not_treat_the_checkout_path_as_an_include_alias(self):
+        alternate = self.root / "alternate"
+        alternate.mkdir()
+        (alternate / "src").symlink_to(self.root / "src", target_is_directory=True)
+        self.append("managed_scan.c", '\n#include "lakehouse.h"\n')
+        self.assertEqual(guard.check(alternate), [])
+
     def test_bitwise_and_shift_assignment_are_writes(self):
         for operator in ("<<=", ">>=", "&=", "|=", "^="):
             self.write("managed_scan.c", MANAGED.replace(

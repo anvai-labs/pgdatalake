@@ -922,8 +922,9 @@ def check_includes(lake, sources, problems):
     the lakehouse directory's top-level files, by its own name or through the
     directory's own name, or names nothing that is there: only those files
     are read, so anything else the path leads to is refused."""
-    lake = lake.absolute()
+    lake = Path(os.path.abspath(lake))
     real_directory = os.path.realpath(lake)
+    checkout_path = {lake, *lake.parents}
     graph = {}
     for name, (text, code) in sources.items():
         edges = []
@@ -937,7 +938,8 @@ def check_includes(lake, sources, problems):
                 if os.path.isfile(target) or os.path.islink(target):
                     if (named in sources
                             and os.path.realpath(target) == os.path.join(real_directory, named)
-                            and not any(parent.is_symlink() for parent in Path(target).parents)):
+                            and not any(parent.is_symlink() for parent in Path(target).parents
+                                        if parent not in checkout_path)):
                         edges.append(named)
                     else:
                         problems.append(f"{name}:{line_of(code, offset)}: includes {header}, which is "
