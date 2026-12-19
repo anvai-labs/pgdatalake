@@ -1372,6 +1372,23 @@ spool(double rows)
         self.write("managed_scan.c", MANAGED.replace(original, original.replace("(void)", "__extension__")))
         self.assertEqual(self.problems(), [])
 
+    def test_loop_shadow_spans_its_whole_unbraced_body_and_no_further(self):
+        original = "(void) lakehouse_read_size(root, rel, &managed_sizer, rte);"
+        fallback = ("static bool fallback(PlannerInfo *r, RelOptInfo *l, const LakehouseReadSizer *s, "
+                    "void *v) { return false; }\nvoid\nlakehouse_managed_rel_size")
+        loop = ("for (bool (*lakehouse_read_size)(PlannerInfo *, RelOptInfo *, "
+                "const LakehouseReadSizer *, void *) = fallback; rte; rte = NULL)\n\t")
+        shadowed = MANAGED.replace("void\nlakehouse_managed_rel_size", fallback)
+        for body in (f"do {original} while (0);", f"while (rel) {original}",
+                     f"switch (1) case 1: {original}", f"if (rel) (void) 0; else if (!rel) {original}"):
+            with self.subTest(body=body):
+                self.write("managed_scan.c", shadowed.replace(original, loop + body))
+                self.assert_flagged("lakehouse_managed_rel_size does not call lakehouse_read_size")
+        for body in ("do (void) 0; while (0);", "if (rel) (void) 0; else (void) 1;"):
+            with self.subTest(after=body):
+                self.write("managed_scan.c", shadowed.replace(original, loop + body + "\n\t" + original))
+                self.assertEqual(self.problems(), [])
+
     def test_only_real_roots_resolve_includes_and_core_relays_cannot_escape(self):
         (self.root / 'src/include').mkdir()
         self.append(guard.SHARED[1], '#if __has_include("lakehouse/lakehouse_fdw.h")\n'

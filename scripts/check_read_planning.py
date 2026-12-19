@@ -108,7 +108,11 @@ its reach, and for code review:
     the checked-in core include root for the fork, not arbitrary ancestor
     directories. Stock searches the lakehouse directory separately. For model tags only, literal local
     includes can establish that a tag was already declared; this does not
-    bring the imported code under the cost rules.
+    bring the imported code under the cost rules;
+  - the synthetic spellings recorded as deferred in read_planning_tiles/ and
+    tracked in #443. The rules above are lexical, not a C compiler. Each
+    deferred case is pinned to its known result, so CI fails if one changes
+    or a new one appears without review (RULES.md section 5).
 
 It finds a function by PostgreSQL's layout (at the top level, the name at the
 start of a line, the brace after the parameters), which the pre-commit
@@ -297,7 +301,12 @@ HEADER_PROBE = re.compile(HAS_INCLUDE + INCLUDE_SPACE + r"\(" + INCLUDE_SPACE
 INCLUDED = re.compile(HEADER_OPERAND.pattern + INCLUDE_SPACE + r"(?://[^\n]*)?(?=\n|$)", re.S)
 TOKEN = re.compile(
     r'(?P<comment>//[^\n]*|/\*.*?\*/)|(?P<marker>' + DIRECTIVE_MARK
-    + r')|(?P<probe>' + HAS_INCLUDE + r')|"(?:\\.|[^"\\\n])*"|\'(?:\\.|[^\'\\\n])*\'',
+    + r')|(?P<probe>' + HAS_INCLUDE + r')'
+    # GNU raw strings end only at )delimiter"; C23 digit separators are part
+    # of a pp-number, not the start of a character literal.
+    + r'|(?P<raw>(?<![\w$])(?:u8|[uUL])?R"(?P<delim>[^ ()\\\t\n"]{0,16})\(.*?\)(?P=delim)")'
+    + r"|(?P<number>(?<![\w$])\.?\d(?:[eEpP][+-]|'(?=\w)|[\w.])*)"
+    + r'|"(?:\\.|[^"\\\n])*"|\'(?:\\.|[^\'\\\n])*\'',
     re.DOTALL,
 )
 # A function definition: the name, at the start of its line or after its
@@ -322,6 +331,14 @@ def code_only(text):
         start = token.end()
         if token.group("comment"):
             chunks.append(" " * len(token.group()))
+            continue
+        if token.group("number"):
+            chunks.append(token.group().replace("'", " "))
+            at_line_start = False
+            continue
+        if token.group("raw"):
+            chunks.append("@" + re.sub(r"[^\n]", " ", token.group()[1:]))
+            at_line_start = False
             continue
         if token.group("marker"):
             if at_line_start:
@@ -780,6 +797,9 @@ def declared_model_values(code, found, offset):
                 if token.group() not in ('{', '}'):
                     expires = loop_binding_end(body, token.start())
                     if expires is not None and expires <= offset - body_start:
+                        if token.lastgroup == 'record':
+                            # Skip the record body too: its brace is no block.
+                            cursor = matching(body, cursor - 1, '{', '}')
                         continue
                 if token.lastgroup == 'record':
                     # Record braces are not a block. Its object declarator may
@@ -1047,19 +1067,51 @@ def statement_start(body, offset):
     return 0
 
 
+def statement_end(body, at):
+    """End of the C statement starting at `at`, including unbraced bodies."""
+    while at < len(body) and body[at].isspace():
+        at += 1
+    if body.startswith('{', at):
+        return matching(body, at, '{', '}')
+    keyword = re.match(r'(if|for|while|switch|do|else)\b', body[at:])
+    if keyword and keyword.group(1) != 'do' and keyword.group(1) != 'else':
+        paren = body.find('(', at)
+        end = statement_end(body, matching(body, paren, '(', ')'))
+        if keyword.group(1) == 'if':
+            following = re.match(r'\s*else\b', body[end:])
+            if following:
+                end = statement_end(body, end + following.end())
+        return end
+    if keyword:
+        end = statement_end(body, at + keyword.end())
+        if keyword.group(1) == 'do':
+            tail = re.match(r'\s*while\s*\(', body[end:])
+            if tail:
+                end = matching(body, end + tail.end() - 1, '(', ')')
+                semicolon = body.find(';', end)
+                end = len(body) if semicolon < 0 else semicolon + 1
+        return end
+    depth = 0
+    for index in range(at, len(body)):
+        char = body[index]
+        if char in '([{':
+            depth += 1
+        elif char in ')]}':
+            if depth == 0:
+                return index
+            depth -= 1
+        elif char == ';' and depth == 0:
+            return index + 1
+    return len(body)
+
+
 def loop_binding_end(body, offset):
     """A for initializer binds through the controlled statement, not the block."""
     start = statement_start(body, offset)
     loop = re.search(r'\bfor\s*\(', body[start:offset])
     if not loop:
         return None
-    at = matching(body, start + loop.end() - 1, '(', ')')
-    while at < len(body) and body[at].isspace():
-        at += 1
-    if body.startswith('{', at):
-        return matching(body, at, '{', '}')
-    end = body.find(';', at)
-    return len(body) if end < 0 else end + 1
+    return statement_end(body, matching(body, start + loop.end() - 1, '(', ')'))
 
 
 def inside_parameter_list(body, offset):
@@ -1203,7 +1255,7 @@ DECL_BUILTINS = {"struct", "union", "enum", "void", "char", "int", "float", "dou
                  "signed", "unsigned", "short", "long", "_Bool", "_Complex"}
 DECL_MODIFIERS = {"const", "volatile", "restrict", "__restrict", "__restrict__", "_Atomic",
                   "typedef", "extern", "static", "inline", "auto", "register", "_Thread_local",
-                  "pg_attribute_returns_nonnull", "pg_nodiscard", "pg_noinline", "pg_noreturn", "PGDLLIMPORT", "PGDLLEXPORT", "_Noreturn", "__extension__"}
+                  "pg_attribute_returns_nonnull", "pg_attribute_hot", "pg_attribute_cold", "pg_always_inline", "pg_nodiscard", "pg_noinline", "pg_noreturn", "PGDLLIMPORT", "PGDLLEXPORT", "_Noreturn", "__extension__"}
 DECL_KEYWORDS = DECL_BUILTINS | DECL_MODIFIERS
 
 

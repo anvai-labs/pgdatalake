@@ -1,0 +1,121 @@
+{
+  "title": "Further PostgreSQL annotations",
+  "severity": "Low",
+  "issue": 443,
+  "cases": {
+    "hot": {
+      "reason": "pg_attribute_hot must not hide a grouped declarator.",
+      "status": "promoted",
+      "edits": [
+        {
+          "file": "read_planning.h",
+          "probe": "extern pg_attribute_hot void * (model_ptr)(void);\n",
+          "control": "extern void * (model_ptr)(void);\n"
+        },
+        {
+          "file": "other.h",
+          "text": "#define model_ptr replacement\n"
+        }
+      ],
+      "known": [],
+      "desired": [
+        "other.h:1: a macro is named like the model's model_ptr; a use of that name would not reach the model"
+      ]
+    },
+    "hotword": {
+      "reason": "pg_attribute_hot is not a declared model name.",
+      "status": "promoted",
+      "edits": [
+        {
+          "file": "read_planning.h",
+          "probe": "extern pg_attribute_hot void * (model_ptr)(void);\n",
+          "control": "extern void * (model_ptr)(void);\n"
+        },
+        {
+          "file": "other.h",
+          "text": "#define pg_attribute_hot replacement\n"
+        }
+      ],
+      "known": [
+        "other.h:1: a macro is named like the model's pg_attribute_hot; a use of that name would not reach the model"
+      ],
+      "desired": []
+    },
+    "cold": {
+      "reason": "pg_attribute_cold must not hide a grouped declarator.",
+      "status": "promoted",
+      "edits": [
+        {
+          "file": "read_planning.h",
+          "probe": "extern pg_attribute_cold void * (model_ptr)(void);\n",
+          "control": "extern void * (model_ptr)(void);\n"
+        },
+        {
+          "file": "other.h",
+          "text": "#define model_ptr replacement\n"
+        }
+      ],
+      "known": [],
+      "desired": [
+        "other.h:1: a macro is named like the model's model_ptr; a use of that name would not reach the model"
+      ]
+    },
+    "coldword": {
+      "reason": "pg_attribute_cold is not a declared model name.",
+      "status": "promoted",
+      "edits": [
+        {
+          "file": "read_planning.h",
+          "probe": "extern pg_attribute_cold void * (model_ptr)(void);\n",
+          "control": "extern void * (model_ptr)(void);\n"
+        },
+        {
+          "file": "other.h",
+          "text": "#define pg_attribute_cold replacement\n"
+        }
+      ],
+      "known": [
+        "other.h:1: a macro is named like the model's pg_attribute_cold; a use of that name would not reach the model"
+      ],
+      "desired": []
+    },
+    "always": {
+      "reason": "pg_always_inline must not hide a grouped declarator.",
+      "status": "promoted",
+      "edits": [
+        {
+          "file": "read_planning.h",
+          "probe": "extern pg_always_inline void * (model_ptr)(void);\n",
+          "control": "extern void * (model_ptr)(void);\n"
+        },
+        {
+          "file": "other.h",
+          "text": "#define model_ptr replacement\n"
+        }
+      ],
+      "known": [],
+      "desired": [
+        "other.h:1: a macro is named like the model's model_ptr; a use of that name would not reach the model"
+      ]
+    },
+    "alwaysword": {
+      "reason": "pg_always_inline is not a declared model name.",
+      "status": "promoted",
+      "edits": [
+        {
+          "file": "read_planning.h",
+          "probe": "extern pg_always_inline void * (model_ptr)(void);\n",
+          "control": "extern void * (model_ptr)(void);\n"
+        },
+        {
+          "file": "other.h",
+          "text": "#define pg_always_inline replacement\n"
+        }
+      ],
+      "known": [
+        "other.h:1: a macro is named like the model's pg_always_inline; a use of that name would not reach the model"
+      ],
+      "desired": []
+    }
+  }
+}

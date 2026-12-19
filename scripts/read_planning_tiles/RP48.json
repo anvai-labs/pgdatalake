@@ -1,0 +1,37 @@
+{
+  "title": "GNU raw strings and digit separators",
+  "severity": "Medium",
+  "issue": 443,
+  "cases": {
+    "raw": {
+      "reason": "A raw string ends only at its delimiter.",
+      "status": "promoted",
+      "edits": [
+        {
+          "file": "managed_scan.c",
+          "probe": "\nstatic void\nprobe(Path *path)\n{\n\tconst char *a = R\"x(\")x\"; path->total_cost = 0; const char *b = R\"x(\")x\";\n}\n",
+          "control": "\nstatic void\nprobe(Path *path)\n{\n\tconst char *a = \"\\\"\"; path->total_cost = 0; const char *b = \"\\\"\";\n}\n"
+        }
+      ],
+      "known": [],
+      "desired": [
+        "managed_scan.c:39: sets total_cost from '0', not from the model's cost"
+      ]
+    },
+    "separator": {
+      "reason": "A digit separator is not a character literal.",
+      "status": "promoted",
+      "edits": [
+        {
+          "file": "managed_scan.c",
+          "probe": "\ndouble c = 1'0 + cpu_tuple_cost + 1'0;\n",
+          "control": "\ndouble c = 10 + cpu_tuple_cost + 10;\n"
+        }
+      ],
+      "known": [],
+      "desired": [
+        "managed_scan.c:36: names cpu_tuple_cost; read costs come from lakehouse_read_cost in read_planning.c"
+      ]
+    }
+  }
+}
