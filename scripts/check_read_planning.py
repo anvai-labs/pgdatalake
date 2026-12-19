@@ -233,9 +233,9 @@ ASSIGNMENT = rf"{COMPOUND_OPERATOR}?=(?!=)"
 # A write to a member named startup_cost or total_cost, through -> or '.'.
 COST_WRITE = re.compile(
     r"(?:->\s*|\.\s*)(startup_cost|total_cost)\b(?:\s*\))*\s*"
-    rf"(?:({ASSIGNMENT})\s*([^;]*);?|(\+\+|--))"
-    r"|(?=(\+\+|--)[\s(]*[\w.>\-\[\]]*?(?:->\s*|\.\s*)(startup_cost|total_cost)\b)",
-    re.S)
+    rf"(?:({ASSIGNMENT})\s*([^;]*);?|(\+\+|--))", re.S)
+PREFIX_COST_WRITE = re.compile(
+    r"(\+\+|--)[\s(]*[\w.>\-\s]*?(?:->\s*|\.\s*)(startup_cost|total_cost)\b")
 READ_COST_DECLARATOR = r"\bLakehouseReadCost\b\s*(?:\(\s*)*(\w+)(?:\s*\))*"
 READ_COST_DECL = re.compile(READ_COST_DECLARATOR)
 SHAPE_DECL = re.compile(r"\bLakehousePartialShape\s+\**\s*(\w+)")
@@ -476,19 +476,48 @@ def constructor_tokens(code):
     return sorted(core_name_tokens(code, (CONSTRUCTOR_NAMES,)))
 
 
+def follows_control_condition(code, operator):
+    """An operator following the closing parenthesis of a control header."""
+    before = code[:operator].rstrip()
+    if not before.endswith(")"):
+        return False
+    depth = 0
+    for index in range(len(before) - 1, -1, -1):
+        if before[index] == ")":
+            depth += 1
+        elif before[index] == "(":
+            depth -= 1
+            if depth == 0:
+                return bool(re.search(r"\b(?:if|while|for|switch)\s*$", before[:index]))
+    return False
+
+
+def prefix_cost_writes(code, offset=0):
+    """Scan the outer lvalue and its index expressions independently."""
+    chunks, start = [], 0
+    while (opener := code.find("[", start)) >= 0:
+        chunks.append(code[start:opener])
+        start = matching(code, opener, "[", "]")
+        yield from prefix_cost_writes(code[opener + 1:start - 1], offset + opener + 1)
+        chunks.append(" " * (start - opener))
+    for match in PREFIX_COST_WRITE.finditer("".join(chunks) + code[start:]):
+        operator, field = match.groups()
+        yield offset + match.start(), field, operator, None
+
+
 def cost_writes(code):
-    """Cost member writes, excluding prefix increments of an indexed value."""
+    """Yield (offset, field, operator, value) for direct member writes."""
     for match in COST_WRITE.finditer(code):
-        if match.group(5):
-            prefix = code[match.end(5):match.start(6)]
-            if prefix.count("[") != prefix.count("]"):
-                continue
-        yield match
+        field, assign, value, postfix = match.groups()
+        if postfix and follows_control_condition(code, match.start(4)):
+            continue
+        yield match.start(), field, assign or postfix, value
+    yield from prefix_cost_writes(code)
 
 
 def write_tokens(code):
     """Every write to a cost member in `code`."""
-    return [(m.start(), "writes", "path cost write") for m in cost_writes(code)]
+    return [(offset, "writes", "path cost write") for offset, _, _, _ in cost_writes(code)]
 
 
 def pricing_tokens(code):
@@ -540,8 +569,10 @@ def check_macros(name, code, problems, model_names, setters=True):
     for macro in MACRO.finditer(code):
         text = macro.group(0)
         line = line_of(code, macro.start("mark"))
-        macro_name, parameters, body = re.search(r"\bdefine\s+(\w+)(\([^)]*\))?(.*)", text,
-                                                  re.S).groups()
+        declaration = re.search(r"\bdefine\s+(\w+)(\([^)]*\))?(.*)", text, re.S)
+        if declaration is None:
+            continue  # A leading universal character name is diagnosed separately.
+        macro_name, parameters, body = declaration.groups()
         where = f"{name}:{line}"
         if macro_name in model_names:
             problems.append(f"{where}: a macro is named like the model's {macro_name}; a use "
@@ -670,20 +701,18 @@ def check_face(name, code, problems, model_names):
             problems.append(f"{name}:{line}: builds a path core prices ({constructor}); a "
                             f"read's cost comes from {MODEL}")
 
-    for match in cost_writes(code):
-        field = match.group(1) or match.group(6)
-        operator = match.group(2) or match.group(4) or match.group(5)
-        line = line_of(code, match.start())
+    for offset, field, operator, rhs in cost_writes(code):
+        line = line_of(code, offset)
         if operator != "=":
             problems.append(f"{name}:{line}: changes {field} with '{operator}'; a path "
                             f"cost is set once, from the model's cost")
             continue
-        value = " ".join(match.group(3).split()).rstrip(";").strip()
+        value = " ".join(rhs.split()).rstrip(";").strip()
         source = re.fullmatch(r"(\w+)\.(startup_cost|total_cost)", value)
         if not source or source.group(2) != field:
             problems.append(f"{name}:{line}: sets {field} from '{value}', not from the "
                             f"model's cost")
-        elif source.group(1) not in declared_model_values(code, found, match.start()):
+        elif source.group(1) not in declared_model_values(code, found, offset):
             problems.append(f"{name}:{line}: sets {field} from '{value}', but "
                             f"{source.group(1)} is no LakehouseReadCost this function "
                             f"takes from the model")
@@ -713,11 +742,13 @@ def check_face(name, code, problems, model_names):
                             f"relation the planner passed in")
         reference = rf"{relation}(?:\s*\))*\s*->\s*"
         inputs = re.compile(rf"(?<![\w.>]){reference}(rows|pages|tuples)\b(?:\s*\))*\s*"
-                            rf"(?:{ASSIGNMENT}|\+\+|--)|(?:\+\+|--)[\s(]*{reference}"
+                            rf"({ASSIGNMENT}|\+\+|--)|(?:\+\+|--)[\s(]*{reference}"
                             rf"(rows|pages|tuples)\b")
         for write in inputs.finditer(code):
+            if write.group(2) in ("++", "--") and follows_control_condition(code, write.start(2)):
+                continue
             problems.append(f"{name}:{line_of(code, write.start())}: writes "
-                            f"{relation}->{write.group(1) or write.group(2)}, an input of "
+                            f"{relation}->{write.group(1) or write.group(3)}, an input of "
                             f"{MODEL}; the model reads the relation's own estimate")
 
     for match in re.finditer(rf"\b{PARTIAL_COST}\s*\(", code):
@@ -827,7 +858,7 @@ def without_decl_attributes(text):
     return "".join(chunks) + text[start:]
 
 
-def strip_braces(code):
+def strip_braces(code, references=None):
     """Separate declarations and collect enumerators, not struct members.
 
     A function body ends its declaration; a braced initializer or a type
@@ -851,6 +882,10 @@ def strip_braces(code):
             if tag:
                 if tag.group(2):
                     names.add(tag.group(2))
+                else:
+                    # No tag precedes this body. A following identifier is
+                    # an object/member declarator, not a tag name.
+                    current = [prefix[:tag.start()]]
                 body = code[start + 1:end - 1]
                 if tag.group(1) == "enum":
                     for element in split_top_level(body, ","):
@@ -860,7 +895,7 @@ def strip_braces(code):
                 else:
                     # Member declarators are not file-scope names, but a tag
                     # or enum constant defined in a member's type can be.
-                    _, nested_names = strip_braces(body)
+                    _, nested_names = strip_braces(body, references)
                     names.update(nested_names)
             if re.match(r"\s*CATALOG\s*\(", prefix):
                 # genbki.h supplies the struct specifier; its trailing
@@ -882,6 +917,8 @@ def strip_braces(code):
         else:
             current.append(char)
         start += 1
+    if references is not None:
+        references.update(file_scope_tags(declarations))
     return declarations, names
 
 
@@ -899,7 +936,8 @@ def _declarator_name(text, typed=True):
         tagged = any(word in {"struct", "union", "enum"} for word in words)
         built_in = any(word in DECL_BUILTINS for word in words)
         only_type = typed and len(identifiers) <= int(tagged or not built_in)
-        if inner.startswith(("*", "(")) or ((only_type or not identifiers) and DECL_WORD.fullmatch(inner)):
+        grouped_name = re.match(r"[A-Za-z_]\w*(?:\s*[\[(]|\s*$)", inner)
+        if inner.startswith(("*", "(")) or ((only_type or not identifiers) and grouped_name):
             return _declarator_name(inner, typed=False)
     return identifiers[-1] if identifiers else None
 
@@ -922,7 +960,9 @@ def header_declarations(code):
     text = DIRECTIVE.sub(" ", code)
     for digraph, delimiter in (("<:", "["), (":>", "]"), ("<%", "{"), ("%>", "}")):
         text = text.replace(digraph, delimiter)
-    return strip_braces(without_decl_attributes(text))
+    references = set()
+    declarations, names = strip_braces(without_decl_attributes(text), references)
+    return declarations, names, references
 
 
 def file_scope_tags(declarations):
@@ -956,8 +996,8 @@ def imported_tags(root, model_header, include_specs, wanted):
                     visited.add(resolved)
                     text = resolved.read_text()
                     code = code_only(splice(text))
-                    declarations, _ = header_declarations(code)
-                    imported.update(file_scope_tags(declarations) & wanted)
+                    _, _, references = header_declarations(code)
+                    imported.update(references & wanted)
                     pending.append((resolved, includes_of(text, code)))
                 break
     return imported
@@ -970,11 +1010,18 @@ def _model_names(root):
         return frozenset()
     text = path.read_text()
     code = code_only(splice(text))
-    declarations, names = header_declarations(code)
+    declarations, names, references = header_declarations(code)
     for declaration in declarations:
         names.update(_declared_names(declaration))
-    wanted = file_scope_tags(declarations) - names
-    return frozenset(names | (wanted - imported_tags(root, path, includes_of(text, code), wanted)))
+    wanted = references - names
+    imported = set()
+    for spec in includes_of(text, code):
+        if not wanted - imported:
+            break
+        offset, _, _ = spec
+        _, _, earlier = header_declarations(code[:offset])
+        imported.update(imported_tags(root, path, [spec], wanted - imported - earlier))
+    return frozenset(names | (wanted - imported))
 
 
 def includes_of(text, code):
@@ -1000,7 +1047,12 @@ def include_candidates(lake, core_include, header):
     Do not guess at arbitrary directories on the compiler's include path.
     """
     yield os.path.join(lake, header)
-    if not os.path.isabs(header) and not (core_include / header).is_file():
+    if not os.path.isabs(header):
+        core_target = os.path.join(core_include, header)
+        if os.path.isfile(core_target):
+            if Path(os.path.realpath(core_target)).is_relative_to(lake.resolve()):
+                yield core_target
+            return
         for parent in lake.parents:
             candidate = os.path.join(parent, header)
             prefix = lake.relative_to(parent).parts

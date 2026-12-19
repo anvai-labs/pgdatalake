@@ -1129,6 +1129,8 @@ spool(double rows)
         core_header.write_text("/* unrelated header in a real include root */\n")
         self.append(guard.SHARED[1], '#include <access/lakehouse/lakehouse_fdw.h>\n')
         self.assertEqual(self.problems(), [])
+        self.append(guard.SHARED[1], '#include <../backend/access/lakehouse/lakehouse_fdw.h>\n')
+        self.assert_flagged("includes face header lakehouse_fdw.h")
 
     def test_ordinary_tokens_do_not_start_preprocessor_header_operands(self):
         self.assertIn("cpu_tuple_cost", guard.code_only('"literal" #include <cpu_tuple_cost.h>'))
@@ -1183,6 +1185,33 @@ spool(double rows)
         self.write("managed_scan.c", MANAGED + "\nstatic void\nupdate(Path *p, int *bins)\n{\n"
                    "\t++(bins[p->total_cost++ > 0]);\n}\n")
         self.assert_flagged("changes total_cost with '++'")
+        self.write("managed_scan.c", MANAGED + "\nstatic void\nupdate(Path *paths, Slot *slot)\n{\n"
+                   "\t++paths[slot->startup_cost].total_cost;\n}\n")
+        self.assert_flagged("changes total_cost with '++'")
+        self.write("managed_scan.c", MANAGED + "\nstatic void\nupdate(Path *p, int *bins)\n{\n"
+                   "\t++bins[(int) ++p->total_cost];\n}\n")
+        self.assert_flagged("changes total_cost with '++'")
+
+    def test_control_conditions_are_not_postfix_writes(self):
+        self.write("managed_scan.c", MANAGED.replace(PLAIN_WRITE, PLAIN_WRITE +
+                   "\tif (path->total_cost)\n\t\t++count;\n"
+                   "\tif (rel->pages)\n\t\t++count;\n"))
+        self.assertEqual(self.problems(), [])
+
+    def test_leading_universal_character_name_does_not_crash_macro_reader(self):
+        self.write("helpers.c", "#define \\u03b1 1\n")
+        self.assert_flagged("helpers.c:1: a name written with a universal character name")
+
+    def test_model_tags_keep_member_types_and_include_order(self):
+        self.write("support.h", "struct Outside;\nstruct FirstHere;\n")
+        self.write("earlier.h", "struct Outside;\n")
+        self.append(guard.SHARED[1], '#include "earlier.h"\n'
+                    'extern struct Outside *outside;\nextern struct FirstHere *first;\n'
+                    'typedef struct Owner { struct MemberTag *item; } Owner;\n'
+                    '#include "support.h"\n')
+        self.assertEqual(guard._model_names(self.root), {
+            "outside", "FirstHere", "first", "Owner", "MemberTag",
+        })
 
     def test_parenthesized_direct_lvalues_are_writes(self):
         self.write("managed_scan.c", MANAGED.replace(PLAIN_WRITE, PLAIN_WRITE +
@@ -1215,6 +1244,8 @@ extern int model_braced[sizeof((int[]){1, 2})];
 extern const struct ModelRecord *model_record;
 extern struct ModelOpaque *model_opaque;
 pg_nodiscard extern BlockNumber (model_probe)(void);
+extern ImportedCount (model_points[2]);
+extern int (model_nested(void));
 extern PlanningLimit (model_limit);
 [[deprecated]] extern int model_deprecated;
 typedef struct ModelContainer{enum { MODEL_MODE = 1 } mode;}ModelContainer;
@@ -1234,7 +1265,7 @@ extern double model_after;
             "model_value", "model_get", "model_tick", "model_state", "model_aligned", "FormData_lakehouse",
             "model_alignas", "model_digraph",
             "model_braced", "model_record", "model_limit", "model_deprecated",
-            "ModelOpaque", "model_opaque", "model_probe",
+            "ModelOpaque", "model_opaque", "model_probe", "model_points", "model_nested",
             "ModelContainer", "MODEL_MODE", "ModelDistinct", "ModelDistinctType",
             "model_function", "ModelTag", "MODEL_FIRST", "MODEL_SECOND", "ModelEnum",
             "model_inline", "model_after",
