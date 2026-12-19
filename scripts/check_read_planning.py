@@ -30,7 +30,9 @@ or an operator is whole wherever its line was broken. It fails when:
     pastes tokens (`##`) or assigns a path cost; no macro is named like
     anything the model's header declares (`lakehouse_read_cost`,
     `lakehouse_plan_rows_max`, `LakehouseReadCost`, ...), since a use of that
-    name would then not reach the model; and, in a face or a lakehouse header,
+    name would then not reach the model, and no lakehouse file renames a
+    symbol at link time (an asm label on a declarator, a redefine_extname
+    pragma) for the same reason; and, in a face or a lakehouse header,
     a macro that takes parameters contains any assignment or an increment. A
     macro is found with `#` or its digraph `%:`, wherever in the file it is
     defined;
@@ -270,9 +272,13 @@ MACRO = re.compile(DIRECTIVE_START + r"define\b[^\n]*", re.M)
 ALIAS = re.compile(r"[\s()\d]*(?:startup_cost|total_cost|cost)[\s()]*")
 COST_MEMBER = re.compile(r"\b(startup_cost|total_cost)\b")
 PLAIN_ASSIGNMENT = re.compile(r"(?<![=!<>+\-*/%&|^])=(?!=)")
-DIRECTIVE = re.compile(DIRECTIVE_START + r"[^\n]*", re.M)
-CONDITIONAL_LINE = re.compile(DIRECTIVE_START + r"(?:if|ifdef|ifndef|elif|else|endif)\b[^\n]*", re.M)
 HEADER_KEYWORD = r"(?:include(?:_next)?|import)\b"
+DIRECTIVE = re.compile(DIRECTIVE_START + r"[^\n]*", re.M)
+# Every directive line but an include or a macro definition contributes no
+# text to the statement around it: conditionals (C23 #elifdef/#elifndef too),
+# #warning, #ident, #line, #pragma, a null directive. An include's text is
+# not known here; the macro rules read #define and #undef lines themselves.
+CONDITIONAL_LINE = re.compile(DIRECTIVE_START + r"(?!" + HEADER_KEYWORD + r"|(?:define|undef)\b)[^\n]*", re.M)
 INCLUDE = re.compile(DIRECTIVE_START + r"(?P<keyword>" + HEADER_KEYWORD + r")", re.M)
 # A backslash-newline is a splice to C, which deletes it before tokenizing:
 # in a name, in an operator, between a macro's lines. The text is read with
@@ -673,6 +679,52 @@ def dialect_tokens(text):
         elif token.group("number") and "'" in token.group():
             found.append((token.start(), "a digit separator"))
     return found
+
+
+ASM_LABEL = re.compile(r"\b(?:__asm__|__asm|asm)\s*\(")
+RENAME_PRAGMA = re.compile(r"\bredefine_extname\b")
+PRAGMA = re.compile(DIRECTIVE_START + r"pragma\b[^\n]*|\b_Pragma\s*\(", re.M)
+STATEMENT_KEYWORDS = {"else", "do", "return", "case", "default", "goto"}
+
+
+def rename_tokens(code, text):
+    """Link-time renames: an asm label on a declarator, or redefine_extname.
+
+    `code` is the masked text and `text` the spliced source at the same
+    offsets, so a _Pragma's string operand can be read. A rename sends a use
+    of a name elsewhere, as a macro named like it would."""
+    for found in ASM_LABEL.finditer(code):
+        before = code[:found.start()].rstrip()
+        if not before:
+            continue
+        if before[-1] == ")":
+            opener, depth = len(before) - 1, 0
+            while opener >= 0:
+                depth += {")": 1, "(": -1}.get(before[opener], 0)
+                if depth == 0:
+                    break
+                opener -= 1
+            head = re.search(r"(\w+)\s*$", before[:max(opener, 0)])
+            if head and head.group(1) in {"if", "while", "for", "switch"}:
+                continue  # asm statement as the body of a control statement
+        elif before[-1] == "]" or before[-1] == "$" or ("A" + before[-1]).isidentifier():
+            word = re.search(r"[\w$]+$", before)
+            if word and word.group() in STATEMENT_KEYWORDS:
+                continue
+        else:
+            continue  # an asm statement or a file-scope asm block
+        yield found.start(), "an asm label"
+    for found in PRAGMA.finditer(code):
+        end = (matching(code, found.end() - 1, "(", ")") if found.group().rstrip().endswith("(")
+               else found.end())
+        if RENAME_PRAGMA.search(text[found.start():end]):
+            yield found.start(), "a redefine_extname pragma"
+
+
+def check_renames(name, code, text, problems):
+    for offset, kind in rename_tokens(code, text):
+        problems.append(f"{name}:{line_of(code, offset)}: {kind} renames a symbol at link "
+                        "time; a use of the model's names would not reach the model")
 
 
 def check_name_shapes(name, code, problems):
@@ -1740,6 +1792,7 @@ def check(root):
                 problems.append(f"{path.name}:{line_of(spliced, offset)}: {kind}, which C11 "
                                 "and C23 read differently; spell it portably")
             sources[path.name] = (text, code_only(spliced))
+            check_renames(path.name, sources[path.name][1], spliced, problems)
     model_names = _model_names(root)
 
     for name in FACES:

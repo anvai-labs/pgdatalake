@@ -1116,6 +1116,33 @@ spool(double rows)
                 self.write("helpers.c", portable + "\n")
                 self.assertEqual([p for p in self.problems() if "read differently" in p], [])
 
+    def test_link_time_renames_are_refused_in_every_lakehouse_file(self):
+        # A rename sends a use of a model name elsewhere, like a macro would.
+        size = ("extern bool lakehouse_read_size(PlannerInfo *root, RelOptInfo *rel, "
+                "const LakehouseReadSizer *sizer, void *arg)")
+        line = MANAGED.count("\n") + 2
+        for statement, kind in (
+                (size + ' __asm__("other_size");', "an asm label"),
+                (size + ' asm ("other_size");', "an asm label"),
+                ("extern LakehouseReadCost lakehouse_read_cost(double, double) __asm (\"other\");", "an asm label"),
+                ("#pragma redefine_extname lakehouse_read_cost other_cost", "a redefine_extname pragma"),
+                ('_Pragma("redefine_extname lakehouse_read_cost other_cost")', "a redefine_extname pragma"),
+                ("#  pragma  GCC  redefine_extname lakehouse_read_cost other_cost", "a redefine_extname pragma")):
+            with self.subTest(statement=statement):
+                self.write("managed_scan.c", MANAGED + "\n" + statement + "\n")
+                self.assert_flagged(f"managed_scan.c:{line}: {kind} renames a symbol")
+        self.write("managed_scan.c", MANAGED)
+        self.write("helpers.h", "extern int helper(void) __asm__(\"h2\");\n")
+        self.assert_flagged("helpers.h:1: an asm label renames a symbol")
+        # An asm statement is not a rename, nor is text in a comment or string.
+        for harmless in ('static void f(void) { __asm__ volatile("" ::: "memory"); }',
+                         'static void f(int x) { if (x) __asm__("nop"); else asm("nop"); }',
+                         '/* x __asm__("y") */ static const char *s = "redefine_extname a b";',
+                         '#pragma GCC diagnostic push'):
+            with self.subTest(harmless=harmless):
+                self.write("helpers.h", harmless + "\n")
+                self.assertEqual([p for p in self.problems() if "renames a symbol" in p], [])
+
     def test_include_does_not_invent_a_missing_face_dependency(self):
         self.write(guard.SHARED[1], SHARED_H + '#include <lakehouse_fdw.h>\n')
         (self.lake / "lakehouse_fdw.h").unlink()
