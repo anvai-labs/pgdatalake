@@ -328,14 +328,15 @@ global CPU reservation across concurrent statements.
 - Skew handling: repartition pass re-enqueues tasks when a worker finishes 80% of
   its claimed set (v2).
 - EXPLAIN (ANALYZE on scans):
-  ```
-  Iceberg Scan on analytics.events  (snapshot 8995…317, branch main)
-    Files: 412/1500 planned, 38 row-groups pruned by stats
-    Partition pruning: 88/120 manifests kept
-    Pushdown: cols [at,uid], quals [uid = $1 → partition col: no, metrics: yes]
-    Deletes: 3 DVs, bloom-filtered, 12k rows suppressed
-    Batches: 2048 × 16384 rows
-  ```
+
+```
+Iceberg Scan on analytics.events  (snapshot 8995…317, branch main)
+  Files: 412/1500 planned, 38 row-groups pruned by stats
+  Partition pruning: 88/120 manifests kept
+  Pushdown: cols [at,uid], quals [uid = $1 → partition col: no, metrics: yes]
+  Deletes: 3 DVs, bloom-filtered, 12k rows suppressed
+  Batches: 2048 × 16384 rows
+```
 
 ## 6. Indexes
 

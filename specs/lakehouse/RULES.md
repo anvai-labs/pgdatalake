@@ -12,7 +12,8 @@ Binding rules for all work in this repository.
   of `upstream/master`, but the fork was created with a default `master` branch
   that already carried the specs commits. Renamed `master` → `main` instead of
   maintaining a separate mirror branch; HANDOFF.md delegated this decision.)*
-- `origin` = `anvai-labs/pgdatalake` (public open-core repository). `upstream` = `postgres/postgres`.
+- `origin` = `anvai-labs/pgdatalake` (public open-core repository).
+  `upstream` = `postgres/postgres`.
 - `lakehouse-dev` = integration branch. Carry each upstream sync from
   `main` into it before starting the next milestone.
 - Feature work: `feature/<milestone>-<topic>` off `lakehouse-dev`
@@ -388,20 +389,53 @@ optional section number (`## Superseded`, `## 9. Superseded · 2026-12-13`); it
 runs to the next heading of the same or a higher level. An inline note opens
 with `*(Superseded` and its date on the same line (`*(Superseded 2026-12-17:
 …)*`) and closes with `)*`; a blank line, a heading, a code fence or an HTML
-comment also ends it.
+comment also ends it. A note opens in paragraph text only: not in a heading, in
+indented code, inside a code span or inside the brackets of a link.
 
 A spec cites a repository path only where the path exists in the tree, and
 so must each of its relative links. This holds for the Markdown files under
 `specs/lakehouse/` except the session records (`retro/`, `handoffs/`,
 `HANDOFF-*.md`) and the upstream proposals and patches (`upstream/`), which
-describe their own moment or another repository. The specs use no raw HTML
-(other than whole-line comments), no setext headings and no carriage returns,
-and the check refuses each. It does not model lists or block quotes: a fence
-inside one is read as if it stood alone, so a fence there must close on a
-line indented by at most three spaces. The check lists
-the few exceptions, each with its reason: a planned path, a former name, a
-path in another repository, or a name that is not a path. Outside them, a former path
-appears only in text marked superseded. `docs-sentinel` checks this with
+describe their own moment or another repository.
+
+The check reads Markdown line by line and refuses what it cannot read that
+way, so that it never passes text GitHub shows differently:
+
+- a line that starts an HTML block other than a comment, and a line of text in
+  which a comment starts, inside a list item as well; a backtick inside an
+  HTML tag or an autolink in paragraph text. Other inline HTML is not
+  examined;
+- a setext heading's underline (use ATX headings), a run of hyphens or of
+  equals signs after a paragraph line inside a list item or a block quote,
+  which GitHub reads as one, an indented or block-quoted line of only `=`
+  after a paragraph line, and a carriage return;
+- a heading, code fence, HTML block or comment that starts inside a list item
+  or a block quote, indented by one to three columns, or after a list or
+  block-quote marker, and a block quote that is indented, follows a list
+  marker or holds a list item. Lists and block quotes hold paragraph text
+  only: each heading, fence, comment and block quote starts at column 0, on a
+  line of its own;
+- a tab in the indentation of a list item's text, or after its marker;
+- a list item whose first line holds a thematic break, nothing but markers or
+  the start of a block, and a block quote whose first line holds indented
+  code or a list item;
+- a link that runs over two lines: write its brackets, target and title on one
+  line. So is the title of a link reference definition that stands on the line
+  after it. A definition is read wherever a block starts, past list or
+  block-quote markers too;
+- a line whose reading would depend on the indentation of a list item the
+  check does not track, such as an ordered item numbered other than 1, or a
+  line indented four columns, after a paragraph line, and a line indented
+  four columns or more that begins a block after a paragraph line under a
+  block quote. The message names the line: write it at column 0, or leave a
+  blank line before it.
+
+A superseded note lasts no longer than its paragraph.
+
+The check lists the few exceptions, each with its reason: a planned path, a
+former name, a path in another repository, or a name that is not a path.
+Outside them, a former path appears only in text marked superseded.
+`docs-sentinel` checks this with
 [`scripts/check_spec_paths.py`](../../scripts/check_spec_paths.py).
 
 ## 8. TDD discipline (mandatory, every feature/bugfix — no exceptions)
