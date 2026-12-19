@@ -284,7 +284,7 @@ outside the table, stop and redesign — or raise it in a spec revision first.
 
 For the preventive lexical guard in PR #423 only, a Medium or Low finding
 about a **synthetic C spelling** counts as addressed when independently
-verified and enrolled in the [fixture ledger](../../scripts/read_planning_ratchet.json).
+verified and enrolled in the [fixture tiles](../../scripts/read_planning_tiles/).
 This is not a waiver for a failing real-tree check, an existing regression,
 a Critical or High finding, or a production correctness, security, data
 integrity, parity or performance issue. Those remain blocking at any
@@ -297,11 +297,24 @@ must verify the classification, the exact current and desired diagnostics,
 and that neither real face depends on the limitation. A new finding is not
 automatically deferred. Before initial enrollment, additions require explicit
 triage and independent review. Once landed, PR CI compares to the base and
-permits only `deferred` → `promoted`; no new exemptions, removals or resets.
-A changed failure, unexpected pass or regression fails CI. Promote a fixed
+permits only `deferred` → `promoted` for existing IDs. New categories and
+subcases must start promoted. No new exemptions, removals, fixture or
+expectation substitutions, or resets. A changed failure, unexpected pass
+or regression fails CI. Promote a fixed
 case in the same commit and retain it as a permanent test. Follow
 [issue #443](https://github.com/anvai-labs/pgdatalake/issues/443) through retirement.
 The independent exact-head CLEAN verdict and required green CI still apply.
+
+Each tile is a titled JSON map of related subcases. The file stem and subcase
+key form the stable ID, e.g. `RP06-member`. Each ordered edit appends to or
+creates a top-level C/header fixture, or replaces one exact fragment. Shared
+setup uses `text`; paired spellings use `control` and `probe`. `known` records
+the prior failure, `desired` the required result. The dispatcher rejects
+ambiguous keys and enumerates IDs in sorted order without loading plugins.
+The tiles run only in Python tests, never in the database. List them with
+`python3 -B scripts/check_read_planning_ratchet.py`; run one category with
+`python3 -B -m unittest discover -s scripts -p test_read_planning_ratchet.py -k RP06 -v`.
+Omit `-k RP06` to run the full suite, as CI does.
 
 ### Reusing green CI and a CLEAN review
 

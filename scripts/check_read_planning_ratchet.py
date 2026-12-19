@@ -1,4 +1,4 @@
-"""Guard the PR #423 fixture ledger against growth or reopened exceptions."""
+"""Load, enumerate and compare immutable read-planning fixture tiles."""
 
 import argparse
 import json
@@ -6,38 +6,107 @@ from pathlib import Path
 import re
 import subprocess
 
-LEDGER = Path(__file__).with_name('read_planning_ratchet.json')
+TILES = Path(__file__).with_name('read_planning_tiles')
+
+
+def unique_keys(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError(f'duplicate tile key: {key}')
+        result[key] = value
+    return result
+
+
+def valid_edit(edit):
+    if not isinstance(edit, dict) or not all(isinstance(s, str) for s in edit.values()):
+        return False
+    if not re.fullmatch(r'[A-Za-z0-9_]+\.[ch]', edit.get('file', '')):
+        return False
+    if 'replace' in edit and not edit['replace']:
+        return False
+    return set(edit) - {'file', 'replace'} in ({'text'}, {'probe', 'control'})
+
+
+def parse_tile(category, text):
+    tile = json.loads(text, object_pairs_hook=unique_keys)
+    if (not re.fullmatch(r'RP[0-9]{2,}', category)
+            or not isinstance(tile, dict) or set(tile) != {'title', 'severity', 'issue', 'cases'}
+            or tile['severity'] not in ('Low', 'Medium')
+            or type(tile['issue']) is not int or tile['issue'] <= 0
+            or not isinstance(tile['title'], str) or not tile['title'].strip()
+            or not isinstance(tile['cases'], dict) or not tile['cases']):
+        raise ValueError(f'{category}: invalid fixture tile')
+    result = {}
+    for name, case in tile.pop('cases').items():
+        key = f'{category}-{name}'
+        if (not re.fullmatch(r'[a-z][a-z0-9_]*', name)
+                or not isinstance(case, dict) or set(case) != {'reason', 'status', 'edits', 'known', 'desired'}
+                or not isinstance(case['reason'], str) or not case['reason'].strip()
+                or case['status'] not in ('deferred', 'promoted')
+                or not isinstance(case['edits'], list) or not all(map(valid_edit, case['edits']))
+                or not any(edit.get('probe') != edit.get('control') for edit in case['edits'])
+                or case['known'] == case['desired']
+                or not all(isinstance(items, list) and all(isinstance(s, str) and s for s in items)
+                           for items in (case['known'], case['desired']))):
+            raise ValueError(f'{key}: invalid fixture case')
+        result[key] = {**tile, **case}
+    return result
+
+
+def load_tiles(base=None):
+    if base is None:
+        paths = sorted(TILES.glob('*.json'))
+        if not paths or any(not p.is_file() or p.is_symlink() for p in paths):
+            raise ValueError('missing or invalid read-planning tiles')
+        sources = ((p.stem, p.read_bytes()) for p in paths)
+    else:
+        if not re.fullmatch('[0-9a-f]{40}', base):
+            raise ValueError('expected the full PR base SHA')
+        # ls-tree fails for a missing commit. Only the initial PR lacks this directory.
+        paths = subprocess.check_output(['git', 'ls-tree', '-r', '--name-only', base, '--',
+                                         'scripts/read_planning_tiles/'], text=True).splitlines()
+        if not paths:
+            return None
+        sources = ((Path(p).stem, subprocess.check_output(['git', 'show', f'{base}:{p}']))
+                   for p in paths if p.endswith('.json'))
+    registry = {}
+    for category, text in sources:
+        entries = parse_tile(category, text)
+        if registry.keys() & entries.keys():
+            raise ValueError(f'duplicate category: {category}')
+        registry.update(entries)
+    return registry
+
+
+def cases(registry, category=None):
+    selected = sorted(key for key in registry if category is None or key.partition('-')[0] == category)
+    if not selected:
+        raise ValueError(f'no cases for {category}')
+    return selected
 
 
 def check_transition(base, current):
-    if not isinstance(current, dict) or not current:
-        raise ValueError('missing read-planning ratchet cases')
-    if base is not None and current.keys() != base.keys():
-        raise ValueError('do not add or delete cases: promote resolved cases in place')
-    for case, entry in current.items():
-        if (not re.fullmatch(r'RP[0-9]+-[a-z]+', case)
-                or set(entry) != {'severity', 'issue', 'reason', 'status'}
-                or entry['severity'] not in ('Low', 'Medium')
-                or type(entry['issue']) is not int or entry['issue'] <= 0
-                or not isinstance(entry['reason'], str) or not entry['reason'].strip()
-                or entry['status'] not in ('deferred', 'promoted')):
-            raise ValueError(f'{case}: invalid preventive guard exception')
-        if base is not None and entry != base[case] and entry != dict(base[case], status='promoted'):
-            raise ValueError(f'{case}: only promotion is permitted')
-
-
-def read_base(sha):
-    if not re.fullmatch('[0-9a-f]{40}', sha):
-        raise ValueError('expected the full PR base SHA')
-    path = 'scripts/' + LEDGER.name
-    # A missing commit must fail, not look like the initial enrollment PR.
-    if not subprocess.check_output(['git', 'ls-tree', sha, '--', path]):
-        return None
-    return json.loads(subprocess.check_output(['git', 'show', f'{sha}:{path}']))
+    if base is None:
+        return
+    if base.keys() - current.keys():
+        raise ValueError('do not delete cases: promote resolved cases in place')
+    for key in current.keys() - base.keys():
+        if current[key]['status'] != 'promoted':
+            raise ValueError(f'{key}: new coverage must already pass')
+    for key, prior in base.items():
+        if current[key] not in (prior, dict(prior, status='promoted')):
+            raise ValueError(f'{key}: only promotion is permitted; fixtures and diagnostics are frozen')
 
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--base', required=True)
+    parser.add_argument('--base', help='compare the complete registry against this PR base SHA')
+    parser.add_argument('--category', help='restrict the listing, not the transition check')
     args = parser.parse_args()
-    check_transition(read_base(args.base), json.loads(LEDGER.read_text()))
+    registry = load_tiles()
+    if args.base is not None:
+        check_transition(load_tiles(args.base), registry)
+    for key in cases(registry, args.category):
+        entry = registry[key]
+        print(f"{key}: {entry['title']} | {entry['severity']} | {entry['status']} | #{entry['issue']}")

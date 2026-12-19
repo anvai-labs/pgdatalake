@@ -1,0 +1,34 @@
+{
+  "title": "Includes within record definitions",
+  "severity": "Low",
+  "issue": 443,
+  "cases": {
+    "member": {
+      "reason": "A member include in a fixture is mistaken for a block-local import.",
+      "status": "promoted",
+      "edits": [
+        {
+          "file": "other.h",
+          "text": "#define ProbeTag replacement\n"
+        },
+        {
+          "file": "members.h",
+          "text": "struct ProbeTag *member;\n"
+        },
+        {
+          "file": "helper.h",
+          "probe": "struct Helper {\n#include \"members.h\"\n};\n",
+          "control": "struct Helper {\nstruct ProbeTag *member;\n};\n"
+        },
+        {
+          "file": "read_planning.h",
+          "text": "#include \"helper.h\"\nextern struct ProbeTag *obj;\n"
+        }
+      ],
+      "known": [
+        "other.h: a macro is named like the model's ProbeTag; a use of that name would not reach the model"
+      ],
+      "desired": []
+    }
+  }
+}

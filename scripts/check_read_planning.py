@@ -248,7 +248,8 @@ READ_COST_TYPE_RE = re.compile(READ_COST_TYPE)
 AGGREGATE_BODY = re.compile(r"\b(?:struct|union)(?:\s+[^\W\d]\w*)?\s*\{")
 READ_COST_DECLARATOR = rf"{READ_COST_TYPE}\s*{TYPE_QUALIFIER}(?:\(\s*)*(?!{QUALIFIER_WORD})(\w+)(?:\s*\))*"
 READ_COST_DECL = re.compile(READ_COST_DECLARATOR)
-SHAPE_DECL = re.compile(rf"\bLakehousePartialShape\b\s*{TYPE_QUALIFIER}\**\s*{TYPE_QUALIFIER}(\w+)")
+MODEL_SCOPE = re.compile(READ_COST_DECLARATOR + r'|[{}]')
+SHAPE_DECL = re.compile(rf"\bLakehousePartialShape\b\s*{TYPE_QUALIFIER}(?:\(\s*)*(\**)[\s(]*{TYPE_QUALIFIER}(\w+)")
 PARTIAL_COST = "lakehouse_read_cost_partial"
 PARTIAL_SHAPE = "lakehouse_read_partial_shape"
 BAD_INIT = re.compile(READ_COST_DECLARATOR + r"(?:\s*\[[^\]]*\])*\s*=(?!=)(?!\s*" + MODEL + r"\s*\()")
@@ -692,7 +693,7 @@ def check_macros(name, code, problems, model_names, setters=True):
                             f"({constructor.group(1)})")
         for pattern, what in ((CORE_COST_NAMES, "a core coster"),
                               (COST_PARAMETERS, "a core cost setting")):
-            found = pattern.search(body)
+            found = next((token for token in pattern.finditer(body) if whole_identifier(body, token)), None)
             if found:
                 problems.append(f"{where}: a macro names {what} ({found.group(1)}); "
                                 f"read costs come from {MODEL} in read_planning.c")
@@ -720,16 +721,27 @@ def keep_cuts(text, source):
 def without_macros(code):
     """`code` with every macro blanked, keeping line numbers: the macro rules
     judge macros, the statement rules judge statements."""
-    return keep_cuts(MACRO.sub(lambda m: re.sub(r"[^\n]", " ", m.group(0)), code), code)
+    masked = MACRO.sub(lambda m: re.sub(r"[^\n]", " ", m.group(0)), code)
+    # A null preprocessing directive emits no token between adjacent expressions.
+    masked = re.sub(DIRECTIVE_START + '$', lambda m: ' ' * len(m.group()), masked, flags=re.M)
+    return keep_cuts(masked, code)
 
 
 def declared_model_values(code, found, offset):
-    """Names declared LakehouseReadCost in the functions enclosing `offset`."""
-    names = set()
-    for start, end, params, _, body in found.values():
-        if start <= offset < end:
-            names.update(READ_COST_DECL.findall(params + body))
-    return names
+    """Model parameters and preceding declarations in still-open blocks."""
+    for _, end, params, body_start, body in found.values():
+        if body_start <= offset < end:
+            scopes = [set(READ_COST_DECL.findall(params))]
+            for token in MODEL_SCOPE.finditer(body, 0, offset - body_start):
+                if token.group() == '{':
+                    scopes.append(set())
+                elif token.group() == '}':
+                    if len(scopes) > 1:
+                        scopes.pop()
+                else:
+                    scopes[-1].add(token.group(1))
+            return set().union(*scopes)
+    return set()
 
 
 def check_model_values(name, code, found, problems, *, header=False):
@@ -760,7 +772,7 @@ def check_model_values(name, code, found, problems, *, header=False):
                for part in parts[1:]):
             problems.append(f"{name}:{line_of(code, pointer.start())}: declares more than one "
                             "LakehouseReadCost in one declaration; declare each on its own")
-    for match in READ_COST_DECL.finditer(code):
+    for match in READ_COST_DECL.finditer(initializers):
         statement = code[max(code.rfind(char, 0, match.start()) for char in ";{}") + 1:match.start()]
         if any(start <= match.start() < end for start, end in aggregates):
             problems.append(f"{name}:{line_of(code, match.start())}: may not embed a LakehouseReadCost in an aggregate")
@@ -768,7 +780,7 @@ def check_model_values(name, code, found, problems, *, header=False):
         if re.search(r"\btypedef\b", statement):
             problems.append(f"{name}:{line_of(code, match.start())}: may not alias the LakehouseReadCost type")
             continue
-        declarator_tail = code[match.end():].lstrip()
+        declarator_tail = initializers[match.end():].lstrip()
         if declarator_tail.startswith("["):
             problems.append(f"{name}:{line_of(code, match.start())}: may not declare an array of model values")
         if statement.count("(") > statement.count(")"):
@@ -906,14 +918,14 @@ def check_face(name, code, problems, model_names):
                             f"the cost {args[2:3]}, not a LakehouseReadCost its function "
                             f"takes from the model")
     for function, (_, _, params, _, body) in found.items():
-        for shape in set(SHAPE_DECL.findall(params + body)):
+        for pointer, shape in sorted(set(SHAPE_DECL.findall(params + body))):
             written = re.compile(rf"(?=(?P<write>(?<![\w.>]){shape}\b(?:\s*\))*\s*(?:(?:\.|->)\s*\w+\s*)?"
                                  rf"(?:\s*\))*\s*(?P<op>{ASSIGNMENT}|\+\+|--)"
                                  rf"|(?:\+\+|--)[\s(]*{shape}\b))")
-            pointer = re.search(rf"\bLakehousePartialShape\s*{TYPE_QUALIFIER}\*+\s*{TYPE_QUALIFIER}{shape}\b",
-                                params + body)
             for write in written.finditer(params + body):
                 op = write.group("op")
+                if pointer and op in ('++', '--') and '->' not in write.group('write'):
+                    continue  # Postfix pointer movement does not write the pointee.
                 if pointer and not op:
                     # (++(ptr))->field increments the pointer; ++(ptr)->field writes the field.
                     suffix = (params + body)[write.end('write'):]
@@ -954,8 +966,15 @@ def statement_start(body, offset):
 def has_call(body, name):
     """Recognize a call, not a block-local prototype under the same name."""
     body = re.sub(r"\b__extension__\b", " ", without_decl_attributes(body))
-    for occurrence in re.finditer(rf"\b{name}\s*\(", body):
+    for occurrence in re.finditer(rf"\b{name}\b", body):
+        if not whole_identifier(body, occurrence):
+            continue
         offset = occurrence.start()
+        before, after = body[:offset].rstrip(), body[occurrence.end():].lstrip()
+        while before.endswith('(') and after.startswith(')'):
+            before, after = before[:-1].rstrip(), after[1:].lstrip()
+        if before.endswith(('.', '->')) or not after.startswith('('):
+            continue
         boundary = statement_start(body, offset)
         prefix = body[boundary:offset]
         parts = split_top_level(prefix, ",")
@@ -1191,7 +1210,8 @@ def header_declarations(code):
 def file_scope_tags(declarations, names):
     tags = set()
     for declaration in declarations:
-        if match := re.match(r"\s*(?:[^\W\d]\w*\s+)*?" + tag_pattern(declaration), declaration):
+        specifiers = without_decl_attributes(declaration)
+        if match := re.match(r"\s*(?:[^\W\d]\w*\s+)*?" + tag_pattern(specifiers), specifiers):
             tags.add(match.group(1))
         if re.match(r"\s*(?:_Static_assert|static_assert|StaticAssertDecl)\s*\(", declaration):
             tags.update(expression_tags(declaration, names))
@@ -1317,12 +1337,18 @@ def _model_names(root, *, builds=(False, True)):
 def file_scope_includes(text, code):
     """Block-local includes contribute dependencies but not visible file tags."""
     statements = DIRECTIVE.sub(lambda match: ' ' * len(match.group()), code)
-    start = depth = 0
+    # Record definitions do not introduce block scope for member tags.
+    braces = re.finditer(rf'(?P<record>{AGGREGATE_BODY.pattern})|[{{}}]', statements)
+    brace = next(braces, None)
+    scopes = [True]
     for spec in includes_of(text, code):
-        offset = spec[0]
-        depth += statements.count('{', start, offset) - statements.count('}', start, offset)
-        start = offset
-        if depth == 0:
+        while brace and brace.start() < spec[0]:
+            if brace.group().endswith('{'):
+                scopes.append(scopes[-1] and brace.lastgroup == 'record')
+            elif len(scopes) > 1:
+                scopes.pop()
+            brace = next(braces, None)
+        if scopes[-1]:
             yield spec
 
 

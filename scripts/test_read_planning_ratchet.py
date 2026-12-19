@@ -1,4 +1,4 @@
-"""Exact synthetic guard limitations. No suppression applies to the real tree."""
+"""Exercise every synthetic case and control; never filter real-tree results."""
 
 import copy
 import json
@@ -6,99 +6,98 @@ import re
 import unittest
 
 import test_read_planning as fixtures
-from check_read_planning_ratchet import LEDGER, check_transition
+from check_read_planning_ratchet import cases, check_transition, load_tiles, parse_tile
 
 
 class RatchetTest(unittest.TestCase):
-    def test_transition(self):
-        original = {'RP01-call': {'severity': 'Medium', 'issue': 443, 'reason': 'test', 'status': 'deferred'}}
+    def test_only_promotion_can_change_a_case(self):
+        original = load_tiles()
+        case_id = next(iter(original))
+        original[case_id]['status'] = 'deferred'
         promoted = copy.deepcopy(original)
-        promoted['RP01-call']['status'] = 'promoted'
-        check_transition(original, original)
+        promoted[case_id]['status'] = 'promoted'
         check_transition(original, promoted)
-        for old, new in [(original, {}), (promoted, original), (original, {**original, 'extra': {}})]:
+        check_transition(promoted, promoted)
+        check_transition(original, {**original, 'RP10-new': promoted[case_id]})
+        for old, new in [(original, {}), (promoted, original), (original, {**original, 'RP10-new': original[case_id]})]:
             with self.assertRaises(ValueError):
                 check_transition(old, new)
-        for key, value in [('severity', 'High'), ('issue', None), ('reason', ''), ('status', 'skip')]:
-            bad = copy.deepcopy(original)
-            bad['RP01-call'][key] = value
+        for old in (original, promoted):
+            for key in ('known', 'desired', 'edits', 'reason', 'severity', 'issue'):
+                changed = copy.deepcopy(old)
+                changed[case_id][key] = 'substitution'
+                with self.assertRaises(ValueError):
+                    check_transition(old, changed)
+
+    def test_schema_and_duplicate_keys(self):
+        with self.assertRaises(ValueError):
+            parse_tile('RP01', '{"cases": {}, "cases": {}}')
+        for key, value in [('severity', 'High'), ('issue', None), ('title', '')]:
+            tile = {'severity': 'Low', 'issue': 443, 'title': 'Example', 'cases': {'probe': {
+                'reason': 'test', 'status': 'deferred', 'known': [], 'desired': ['message'],
+                'edits': [{'file': 'probe.c', 'control': 'x', 'probe': 'y'}]}}}
+            parse_tile('RP01', json.dumps(tile))
+            tile[key] = value
             with self.assertRaises(ValueError):
-                check_transition(None, bad)
+                parse_tile('RP01', json.dumps(tile))
+
+    def test_dispatch_is_complete_and_ordered(self):
+        registry = load_tiles()
+        self.assertTrue(registry)
+        self.assertEqual(list(cases(registry)), sorted(registry))
+        for category in {key.partition('-')[0] for key in registry}:
+            self.assertEqual(list(cases(registry, category)),
+                             sorted(key for key in registry if key.startswith(category + '-')))
+        with self.assertRaises(ValueError):
+            list(cases(registry, 'missing'))
 
     def test_unexpected_results_fail_closed(self):
-        broken, desired = CASES['RP01-call']
+        sample = {'known': [], 'desired': ['diagnostic'], 'status': 'deferred'}
         with self.assertRaisesRegex(AssertionError, 'promote'):
-            self.check_result('RP01-call', 'deferred', desired)
-        with self.assertRaisesRegex(AssertionError, 'unreviewed'):
-            self.check_result('RP01-call', 'deferred', ['some other failure'])
+            self.check_result('sample', sample, sample['desired'])
+        with self.assertRaisesRegex(AssertionError, 'changed failure'):
+            self.check_result('sample', sample, ['some other failure'])
+        sample['status'] = 'promoted'
         with self.assertRaisesRegex(AssertionError, 'regressed'):
-            self.check_result('RP01-call', 'promoted', broken)
-        self.check_result('RP01-call', 'promoted', desired)
+            self.check_result('sample', sample, sample['known'])
+        self.check_result('sample', sample, sample['desired'])
 
-    def check_result(self, case, status, actual):
-        broken, desired = CASES[case]
-        if status == 'deferred':
-            self.assertNotEqual(actual, desired, f'{case} fixed: promote it in {LEDGER.name}')
-            self.assertEqual(actual, broken, 'unreviewed change to the known failure')
+    def check_result(self, key, case, actual):
+        if case['status'] == 'deferred':
+            self.assertNotEqual(actual, case['desired'], f'{key} fixed: promote it in its tile')
+            self.assertEqual(actual, case['known'], 'changed failure')
         else:
-            self.assertEqual(actual, desired, 'promoted case regressed')
-
-    def test_probes(self):
-        ledger = json.loads(LEDGER.read_text())
-        check_transition(None, ledger)
-        self.assertEqual(set(ledger), set(CASES))
-        for case, (broken, desired) in CASES.items():
-            with self.subTest(case=case):
-                self.assertNotEqual(broken, desired)
-                self.assertEqual(probe(case, control=True), desired, 'ordinary spelling regressed')
-                self.check_result(case, ledger[case]['status'], probe(case, control=False))
+            self.assertEqual(actual, case['desired'], 'promoted case regressed')
 
 
-COLLISION = ["other.h: a macro is named like the model's ProbeTag; a use of that name would not reach the model"]
-CASES = {
-    'RP01-call': ([], ["managed_scan.c: calls lakehouse_read_cost with ['0', '0'], not a relation's own x->rows and x->pages"]),
-    'RP01-write': ([], ["managed_scan.c: sets total_cost from '0', not from the model's cost"]),
-    'RP02-local': ([], COLLISION),
-    'RP02-import': (COLLISION, []),
-    'RP03-member': (COLLISION, []),
-    'RP04-attribute': ([], ['managed_scan.c: declares a LakehouseReadCost outside a function; a model value lives in the function that takes it from the model']),
-    'RP05-setting': (['managed_scan.c: a macro names a core cost setting (cpu_tuple_cost); read costs come from lakehouse_read_cost in read_planning.c'], []),
-    'RP05-call': ([], ['managed_scan.c: lakehouse_managed_rel_size does not call lakehouse_read_size (read_planning.c)']),
-}
+
+def tile_test(key, case):
+    def run(self):
+        self.assertEqual(probe(case, 'control'), case['desired'], 'ordinary spelling regressed')
+        self.check_result(key, case, probe(case, 'probe'))
+    run.__doc__ = f"{key}: {case['title']} ({case['status']})"
+    return run
 
 
-def probe(case, *, control):
+def probe(case, variant):
     tree = fixtures.ReadPlanningGuardTest()
     try:
         tree.setUp()
-        face, header = 'managed_scan.c', 'read_planning.h'
-        gap = ' ' if control else '\n#\n'
-        mark = 'x' if control else '\u0301'
-        if case == 'RP01-call':
-            tree.edit(face, fixtures.MADE, fixtures.MADE + f'cost{gap}= lakehouse_read_cost{gap}(0, 0);\n')
-        elif case == 'RP01-write':
-            tree.append(face, f'\nvoid f(Path *p) {{ p->total_cost{gap}= 0; }}\n')
-        elif case in ('RP02-local', 'RP02-import', 'RP03-member'):
-            tree.write('other.h', '#define ProbeTag replacement\n')
-            tag = 'extern ' + ('' if control else '_Alignas(16) ') + 'struct ProbeTag *model_hook;\n'
-            if case == 'RP02-local':
-                tree.append(header, tag)
+        for edit in case['edits']:
+            text = edit[variant] if variant in edit else edit['text']
+            if 'replace' in edit:
+                tree.edit(edit['file'], edit['replace'], text)
+            elif (tree.lake / edit['file']).exists():
+                tree.append(edit['file'], text)
             else:
-                if case == 'RP03-member':
-                    member = 'struct ProbeTag *member;\n'
-                    tree.write('members.h', member)
-                    tag = 'struct Helper {\n' + (member if control else '#include "members.h"\n') + '};\n'
-                tree.write('helper.h', tag)
-                tree.append(header, '#include "helper.h"\nextern struct ProbeTag *obj;\n')
-        elif case == 'RP04-attribute':
-            attribute = '' if control else '__attribute__((unused)) '
-            tree.append(face, f'\nstatic LakehouseReadCost {attribute}fabricated;\n')
-        elif case == 'RP05-setting':
-            tree.append(face, f'\n#define PROBE_RATE q{mark}cpu_tuple_cost\n')
-        elif case == 'RP05-call':
-            tree.edit(face, 'lakehouse_read_size(', f'q{mark}lakehouse_read_size(')
-        else:
-            raise AssertionError(case)
+                tree.write(edit['file'], text)
         return [re.sub(r'^([^:]+):\d+:', r'\1:', item) for item in tree.problems()]
     finally:
         tree.doCleanups()
+
+
+# Register one discoverable unittest per immutable ID. -k RP06 selects a tile;
+# CI uses standard discovery without a filter, including every subcase.
+registry = load_tiles()
+for key in cases(registry):
+    setattr(RatchetTest, 'test_' + key.replace('-', '_'), tile_test(key, registry[key]))

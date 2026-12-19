@@ -1,0 +1,22 @@
+{
+  "title": "Attributed cost objects",
+  "severity": "Medium",
+  "issue": 443,
+  "cases": {
+    "attribute": {
+      "reason": "A GNU attribute hides a synthetic file-scope object, not present on either face.",
+      "status": "promoted",
+      "edits": [
+        {
+          "file": "managed_scan.c",
+          "probe": "\nstatic LakehouseReadCost __attribute__((unused)) fabricated;\n",
+          "control": "\nstatic LakehouseReadCost fabricated;\n"
+        }
+      ],
+      "known": [],
+      "desired": [
+        "managed_scan.c: declares a LakehouseReadCost outside a function; a model value lives in the function that takes it from the model"
+      ]
+    }
+  }
+}
