@@ -4,6 +4,11 @@ import copy
 import json
 import re
 import unittest
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from unittest import mock
+
+import check_read_planning_ratchet as ratchet
 
 import test_read_planning as fixtures
 from check_read_planning_ratchet import cases, check_transition, load_tiles, parse_tile
@@ -28,6 +33,16 @@ class RatchetTest(unittest.TestCase):
                 changed[case_id][key] = 'substitution'
                 with self.assertRaises(ValueError):
                     check_transition(old, changed)
+
+    def test_directory_alias_cannot_reopen_enrollment(self):
+        with TemporaryDirectory() as tmp:
+            alias = Path(tmp) / 'tiles'
+            alias.symlink_to(ratchet.TILES, target_is_directory=True)
+            with mock.patch.object(ratchet, 'TILES', alias), self.assertRaises(ValueError):
+                load_tiles()
+        with mock.patch.object(ratchet.subprocess, 'check_output', return_value='120000 blob abc\tscripts/read_planning_tiles\n'):
+            with self.assertRaises(ValueError):
+                load_tiles('a' * 40)
 
     def test_schema_and_duplicate_keys(self):
         with self.assertRaises(ValueError):

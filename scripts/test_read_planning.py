@@ -1384,6 +1384,7 @@ spool(double rows)
     def test_compound_literal_in_bound_does_not_split_a_prototype(self):
         self.assertFalse(guard.has_call('extern bool sizes[sizeof((int[]){0})], size(int);', 'size'))
         self.assertTrue(guard.has_call('int sizes[] = {0}, value = size(root);', 'size'))
+        self.assertFalse(guard.has_call('probe(); extern bool size(int);', 'size'))
 
     def test_typeof_literal_and_implicit_static_initialization_are_fabrications(self):
         self.append('managed_scan.c', '\nvoid make(void) { typedef __typeof__((LakehouseReadCost){0, 1}) Alias; '

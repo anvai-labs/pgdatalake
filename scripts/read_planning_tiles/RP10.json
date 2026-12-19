@@ -1,0 +1,39 @@
+{
+  "title": "Grouped pricing calls",
+  "severity": "Medium",
+  "issue": 443,
+  "cases": {
+    "inputs": {
+      "reason": "Grouped pricing syntax in a fixture bypasses argument validation. Both real faces use direct calls.",
+      "status": "deferred",
+      "edits": [
+        {
+          "file": "managed_scan.c",
+          "probe": "\nvoid price(void) { (void) (lakehouse_read_cost)(0, 0); }\n",
+          "control": "\nvoid price(void) { (void) lakehouse_read_cost(0, 0); }\n"
+        }
+      ],
+      "known": [],
+      "desired": [
+        "managed_scan.c: calls lakehouse_read_cost with ['0', '0'], not a relation's own x->rows and x->pages"
+      ]
+    },
+    "initializer": {
+      "reason": "Grouping a fixture call produces spurious fabrication and write diagnostics.",
+      "status": "deferred",
+      "edits": [
+        {
+          "file": "managed_scan.c",
+          "replace": "\tLakehouseReadCost cost = lakehouse_read_cost(rel->rows, rel->pages);\n",
+          "probe": "\tLakehouseReadCost cost = (lakehouse_read_cost)(rel->rows, rel->pages);\n",
+          "control": "\tLakehouseReadCost cost = lakehouse_read_cost(rel->rows, rel->pages);\n"
+        }
+      ],
+      "known": [
+        "managed_scan.c: builds a LakehouseReadCost by hand; only lakehouse_read_cost (read_planning.c) makes one",
+        "lakehouse_managed_price_plain_reads: writes cost ('cost ='), and a LakehouseReadCost is assigned only by = lakehouse_read_cost(...)"
+      ],
+      "desired": []
+    }
+  }
+}

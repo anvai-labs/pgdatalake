@@ -1,0 +1,22 @@
+{
+  "title": "Atomic type operands",
+  "severity": "Low",
+  "issue": 443,
+  "cases": {
+    "object": {
+      "reason": "The fixture atomic type spelling hides a file-scope cost object; no atomic model values in production.",
+      "status": "deferred",
+      "edits": [
+        {
+          "file": "managed_scan.c",
+          "probe": "\nstatic _Atomic(LakehouseReadCost) fabricated;\n",
+          "control": "\nstatic _Atomic LakehouseReadCost fabricated;\n"
+        }
+      ],
+      "known": [],
+      "desired": [
+        "managed_scan.c: declares a LakehouseReadCost outside a function; a model value lives in the function that takes it from the model"
+      ]
+    }
+  }
+}

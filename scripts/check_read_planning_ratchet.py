@@ -56,20 +56,35 @@ def parse_tile(category, text):
 
 def load_tiles(base=None):
     if base is None:
-        paths = sorted(TILES.glob('*.json'))
-        if not paths or any(not p.is_file() or p.is_symlink() for p in paths):
+        if TILES.is_symlink():
+            raise ValueError('the tile directory cannot be a symlink')
+        paths = sorted(TILES.iterdir())
+        if not paths or any(not p.is_file() or p.is_symlink() or p.suffix != '.json' for p in paths):
             raise ValueError('missing or invalid read-planning tiles')
         sources = ((p.stem, p.read_bytes()) for p in paths)
     else:
         if not re.fullmatch('[0-9a-f]{40}', base):
             raise ValueError('expected the full PR base SHA')
-        # ls-tree fails for a missing commit. Only the initial PR lacks this directory.
-        paths = subprocess.check_output(['git', 'ls-tree', '-r', '--name-only', base, '--',
-                                         'scripts/read_planning_tiles/'], text=True).splitlines()
-        if not paths:
+        # No trailing slash: a blob or symlink at the directory path must be
+        # visible. A base that already has the checker cannot bootstrap again.
+        checker = 'scripts/check_read_planning_ratchet.py'
+        rows = subprocess.check_output(['git', 'ls-tree', '-r', base, '--', checker,
+                                        'scripts/read_planning_tiles'], text=True).splitlines()
+        if not rows:
             return None
+        paths = []
+        for row in rows:
+            metadata, path = row.split('\t', 1)
+            if path == checker:
+                continue
+            if not metadata.startswith('100644 blob ') or not re.fullmatch(
+                    r'scripts/read_planning_tiles/RP[0-9]{2,}\.json', path):
+                raise ValueError(f'invalid base tile: {path}')
+            paths.append(path)
+        if not paths:
+            raise ValueError('existing ratchet has no base tiles')
         sources = ((Path(p).stem, subprocess.check_output(['git', 'show', f'{base}:{p}']))
-                   for p in paths if p.endswith('.json'))
+                   for p in paths)
     registry = {}
     for category, text in sources:
         entries = parse_tile(category, text)

@@ -1,0 +1,52 @@
+{
+  "title": "Combining marks in cost tokens",
+  "severity": "Low",
+  "issue": 443,
+  "cases": {
+    "constructor": {
+      "reason": "An identifier mark in a fixture creates a spurious constructor diagnostic.",
+      "status": "deferred",
+      "edits": [
+        {
+          "file": "managed_scan.c",
+          "probe": "\n#define MY_FN q\u0301create_seqscan_path\n",
+          "control": "\n#define MY_FN qxcreate_seqscan_path\n"
+        }
+      ],
+      "known": [
+        "managed_scan.c: a macro names a core path constructor (create_seqscan_path)"
+      ],
+      "desired": []
+    },
+    "pricing": {
+      "reason": "An identifier mark in a fixture creates a spurious pricing diagnostic.",
+      "status": "deferred",
+      "edits": [
+        {
+          "file": "managed_scan.c",
+          "probe": "\nvoid f(void) { q\u0301lakehouse_read_cost(0, 0); }\n",
+          "control": "\nvoid f(void) { qxlakehouse_read_cost(0, 0); }\n"
+        }
+      ],
+      "known": [
+        "managed_scan.c: calls lakehouse_read_cost with ['0', '0'], not a relation's own x->rows and x->pages"
+      ],
+      "desired": []
+    },
+    "field": {
+      "reason": "An identifier mark in a fixture creates a spurious field diagnostic.",
+      "status": "deferred",
+      "edits": [
+        {
+          "file": "managed_scan.c",
+          "probe": "\nvoid f(Path *p) { ++p->total_cost\u0301; }\n",
+          "control": "\nvoid f(Path *p) { ++p->total_costx; }\n"
+        }
+      ],
+      "known": [
+        "managed_scan.c: changes total_cost with '++'; a path cost is set once, from the model's cost"
+      ],
+      "desired": []
+    }
+  }
+}
