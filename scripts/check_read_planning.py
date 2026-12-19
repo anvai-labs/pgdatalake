@@ -120,6 +120,9 @@ its reach, and for code review:
     tracked in #443. The rules above are lexical, not a C compiler. Each
     deferred case is pinned to its known result, so CI fails if one changes
     or a new one appears without review (RULES.md section 5).
+    check_read_planning_ast.py, run by datalake-ci after the build, re-checks
+    the call, write and value rules against clang's AST, which decides
+    those spellings among them.
 
 It finds a function by PostgreSQL's layout (at the top level, the name at the
 start of a line, the brace after the parameters), which the pre-commit
