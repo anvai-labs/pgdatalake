@@ -19,8 +19,9 @@ IDENTITY = "reenrol.events"
 ANCHOR = 5000
 HEAD = 7000
 EMPTY_BODY = "convert_to('{\"updates\":[]}', 'UTF8')"
-ROLES = ("reenrol_stale_reader, reenrol_reader, reenrol_revoked_reader, reenrol_expired_reader, "
-          "reenrol_sender, reenrol_sender_old, reenrol_lookup, reenrol_lookup_old, reenrol_operator")
+ROLES = ("reenrol_stale_reader, reenrol_reader, reenrol_reader_two, reenrol_revoked_reader, "
+          "reenrol_expired_reader, reenrol_sender, reenrol_sender_old, "
+          "reenrol_lookup, reenrol_lookup_old, reenrol_operator")
 
 
 def attempt(db, statement):
@@ -69,7 +70,7 @@ def captured(db):
 
 
 def run(db):
-    authority, table, first, incarnation = (str(uuid.uuid4()) for _ in range(4))
+    authority, table, first, incarnation, other = (str(uuid.uuid4()) for _ in range(5))
     sql(db, f"""
         CREATE EXTENSION lakehouse;
         CREATE SERVER {SERVER} FOREIGN DATA WRAPPER lakehouse_fdw OPTIONS (
@@ -81,9 +82,12 @@ def run(db):
         SELECT lakehouse.grant_publication_send('{first}', '{PREFIX}', 'us-east-1');
         CREATE SERVER reenrol_credentials FOREIGN DATA WRAPPER lakehouse_publication_credentials;
         -- The stale reader is created first, so that its grant, which cannot
-        -- be given, is carried before the others: the loop must go on past it.
+        -- be given, is processed before the others. Two more grants are
+        -- carried after it whether or not that order holds: the loop must go
+        -- on past a reported grant, and past a carried one.
         CREATE ROLE reenrol_stale_reader LOGIN;
         CREATE ROLE reenrol_reader LOGIN;
+        CREATE ROLE reenrol_reader_two LOGIN;
         CREATE ROLE reenrol_revoked_reader LOGIN;
         CREATE ROLE reenrol_expired_reader LOGIN;
         CREATE ROLE reenrol_sender LOGIN;
@@ -91,6 +95,8 @@ def run(db):
         CREATE USER MAPPING FOR reenrol_stale_reader SERVER reenrol_credentials OPTIONS (
             purpose 'read', token 'fixture', s3_access_key 'fixture', s3_secret_key 'fixture-secret');
         CREATE USER MAPPING FOR reenrol_reader SERVER reenrol_credentials OPTIONS (
+            purpose 'read', token 'fixture', s3_access_key 'fixture', s3_secret_key 'fixture-secret');
+        CREATE USER MAPPING FOR reenrol_reader_two SERVER reenrol_credentials OPTIONS (
             purpose 'read', token 'fixture', s3_access_key 'fixture', s3_secret_key 'fixture-secret');
         CREATE USER MAPPING FOR reenrol_revoked_reader SERVER reenrol_credentials OPTIONS (
             purpose 'read', token 'fixture', s3_access_key 'fixture', s3_secret_key 'fixture-secret');
@@ -106,6 +112,9 @@ def run(db):
         SELECT lakehouse.grant_managed_read('{first}', 'reenrol_reader', umid, '{PREFIX}')
           FROM pg_user_mappings WHERE srvname = 'reenrol_credentials'
             AND usename = 'reenrol_reader';
+        SELECT lakehouse.grant_managed_read('{first}', 'reenrol_reader_two', umid, '{PREFIX}')
+          FROM pg_user_mappings WHERE srvname = 'reenrol_credentials'
+            AND usename = 'reenrol_reader_two';
         -- A revoked grant and an expired one must not follow the table.
         SELECT lakehouse.grant_managed_read('{first}', 'reenrol_revoked_reader', umid, '{PREFIX}')
           FROM pg_user_mappings WHERE srvname = 'reenrol_credentials'
@@ -143,8 +152,17 @@ def run(db):
         CREATE TABLE other(id bigint) USING lakehouse WITH (write_mode='staged');
         SELECT lakehouse.attach_table('other', 'reenrol.other', '{SERVER}');
         SELECT lakehouse.enroll_managed_capture_with_anchor('other', 'reenrol.other', '{SERVER}',
-            '{uuid.uuid4()}', '{uuid.uuid4()}', '{uuid.uuid4()}', '{uuid.uuid4()}',
+            '{uuid.uuid4()}', '{other}', '{uuid.uuid4()}', '{uuid.uuid4()}',
             's3://reenrol/other', 0, 0, {ANCHOR});
+        -- Another table's approvals stand beside these: the count and the
+        -- carry read this table's old binding alone.
+        INSERT INTO lakehouse.publication_native_send_grants
+        SELECT '{other}', umuser, umid, clock_timestamp() + interval '1 hour', '{{}}'::jsonb
+          FROM pg_user_mappings WHERE srvname = 'reenrol_credentials' AND usename = 'reenrol_sender';
+        INSERT INTO lakehouse.publication_lookup_grants
+        SELECT '{other}', umuser, umid, clock_timestamp() + interval '1 hour'
+          FROM pg_user_mappings WHERE srvname = 'reenrol_lookup_credentials'
+            AND usename = 'reenrol_lookup';
         SELECT lakehouse.revoke_managed_capture('other',
             (SELECT active_binding_id FROM lakehouse.managed_capture_state WHERE relid = 'other'::regclass), 1);
     """)
@@ -246,7 +264,7 @@ def run(db):
         "binding_id": binding,
         "incarnation_id": fresh,
         "anchor": HEAD,
-        "read_grants_carried": 1,
+        "read_grants_carried": 2,
         "lookup_grants_carried": 1,
         "send_grant_carried": True,
         "native_approvals_to_repeat": 1,
@@ -256,7 +274,8 @@ def run(db):
     # attested head; the operator's standing decisions followed it, and the
     # retired lineage's send grant went with it. The grant that could not be
     # given stayed where it was, and so did the revoked one, the expired one
-    # and the expired lookup approval.
+    # and the expired lookup approval. What follows the table keeps its
+    # expiry, and another table's approvals are left alone.
     assert sql(db, state) == f"{binding}|{fresh}|1", sql(db, state)
     anchors = sql(db, "SELECT binding_id || '|' || snapshot_id FROM lakehouse.managed_read_anchors "
                       f"WHERE binding_id IN ('{first}', '{binding}') ORDER BY binding_id")
@@ -267,7 +286,16 @@ def run(db):
     assert sorted(grants.split("\n")) == sorted([
         f"{first}|reenrol_reader|false", f"{first}|reenrol_stale_reader|false",
         f"{first}|reenrol_revoked_reader|true", f"{first}|reenrol_expired_reader|false",
-        f"{binding}|reenrol_reader|false"]), grants
+        f"{first}|reenrol_reader_two|false",
+        f"{binding}|reenrol_reader|false", f"{binding}|reenrol_reader_two|false"]), grants
+    # A carried read grant expires when the old one would have, to the second;
+    # a carried lookup approval at the old one's instant.
+    kept = sql(db, f"SELECT abs(extract(epoch FROM (carried.expires_at - old.expires_at))) < 1 "
+                   f"FROM lakehouse.managed_read_grants carried "
+                   f"JOIN lakehouse.managed_read_grants old ON old.binding_id = '{first}' "
+                   f"  AND old.reader_role = carried.reader_role "
+                   f"WHERE carried.binding_id = '{binding}'")
+    assert kept == "t\nt", kept
     lookups = sql(db, "SELECT binding_id || '|' || worker_role::regrole::text || '|' || "
                       "(expires_at > clock_timestamp())::text FROM lakehouse.publication_lookup_grants "
                       f"WHERE binding_id IN ('{first}', '{binding}')")
@@ -278,6 +306,14 @@ def run(db):
                       f"WHERE binding_id = '{first}' AND worker_role = 'reenrol_lookup'::regrole) "
                       f"FROM lakehouse.publication_lookup_grants WHERE binding_id = '{binding}'")
     assert carried == "t", carried
+    carried = sql(db, f"SELECT expires_at = (SELECT expires_at FROM lakehouse.publication_lookup_grants "
+                      f"WHERE binding_id = '{first}' AND worker_role = 'reenrol_lookup'::regrole) "
+                      f"FROM lakehouse.publication_lookup_grants WHERE binding_id = '{binding}'")
+    assert carried == "t", carried
+    others = sql(db, f"SELECT (SELECT count(*) FROM lakehouse.publication_native_send_grants "
+                     f"WHERE binding_id = '{other}') + (SELECT count(*) FROM lakehouse.publication_lookup_grants "
+                     f"WHERE binding_id = '{other}')")
+    assert others == "2", others
     sends = sql(db, "SELECT capture_binding_id || '|' || revoked::text "
                     f"FROM lakehouse.publication_send_grants WHERE capture_binding_id IN "
                     f"('{first}', '{binding}') ORDER BY capture_binding_id")
@@ -361,10 +397,10 @@ def run(db):
                            f"'{uuid.uuid4()}', {HEAD})")
     assert gone.returncode, gone.stdout
     assert "ERROR:  55000: re-enrollment requires the table's publication server to exist" in gone.stderr, gone.stderr
-    print(json.dumps({"case": "reenrol", "anchor": HEAD, "read_grants_carried": 1,
+    print(json.dumps({"case": "reenrol", "anchor": HEAD, "read_grants_carried": 2,
                       "lookup_grants_carried": 1, "send_grant_carried": True,
                       "revoked_and_expired_grants_left": True, "native_approvals_to_repeat": 1,
-                      "reported_grant_carried_first": True,
+                      "two_grants_carried_past_a_reported_one": True, "expiry_kept": True,
                       "old_rows_kept": True, "old_rows_invisible": True,
                       "new_capture_on_new_lineage": True, "stale_head_refused": True,
                       "uncarried_read_grant_reported": True,
