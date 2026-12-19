@@ -777,6 +777,10 @@ def declared_model_values(code, found, offset):
             cursor = 0
             while token := MODEL_SCOPE.search(body, cursor, offset - body_start):
                 cursor = token.end()
+                if token.group() not in ('{', '}'):
+                    expires = loop_binding_end(body, token.start())
+                    if expires is not None and expires <= offset - body_start:
+                        continue
                 if token.lastgroup == 'record':
                     # Record braces are not a block. Its object declarator may
                     # hide a model value until the enclosing block closes.
@@ -1043,6 +1047,21 @@ def statement_start(body, offset):
     return 0
 
 
+def loop_binding_end(body, offset):
+    """A for initializer binds through the controlled statement, not the block."""
+    start = statement_start(body, offset)
+    loop = re.search(r'\bfor\s*\(', body[start:offset])
+    if not loop:
+        return None
+    at = matching(body, start + loop.end() - 1, '(', ')')
+    while at < len(body) and body[at].isspace():
+        at += 1
+    if body.startswith('{', at):
+        return matching(body, at, '{', '}')
+    end = body.find(';', at)
+    return len(body) if end < 0 else end + 1
+
+
 def inside_parameter_list(body, offset):
     """An object declarator inside a prototype cannot bind in the enclosing block."""
     prefix = body[statement_start(body, offset):offset]
@@ -1077,7 +1096,8 @@ def has_call(body, name):
             # scope. Earlier completed blocks have no bearing on visibility.
             start = declaration.start()
             if start >= hidden_until and not inside_parameter_list(body, start):
-                hidden_until = start + matching('{' + body[start:], 0, '{', '}') - 1
+                hidden_until = (loop_binding_end(body, start) or
+                                start + matching('{' + body[start:], 0, '{', '}') - 1)
             declaration = next(declarations, None)
         if offset < hidden_until:
             continue
@@ -1183,7 +1203,7 @@ DECL_BUILTINS = {"struct", "union", "enum", "void", "char", "int", "float", "dou
                  "signed", "unsigned", "short", "long", "_Bool", "_Complex"}
 DECL_MODIFIERS = {"const", "volatile", "restrict", "__restrict", "__restrict__", "_Atomic",
                   "typedef", "extern", "static", "inline", "auto", "register", "_Thread_local",
-                  "pg_nodiscard", "pg_noinline", "pg_noreturn", "PGDLLIMPORT", "PGDLLEXPORT", "_Noreturn", "__extension__"}
+                  "pg_attribute_returns_nonnull", "pg_nodiscard", "pg_noinline", "pg_noreturn", "PGDLLIMPORT", "PGDLLEXPORT", "_Noreturn", "__extension__"}
 DECL_KEYWORDS = DECL_BUILTINS | DECL_MODIFIERS
 
 
@@ -1191,6 +1211,10 @@ def without_decl_attributes(text, *, preserve_offsets=False, keep_operands=False
     """Remove balanced attribute groups without hiding the declarator."""
     chunks, start = [], 0
     while found := DECL_ATTRIBUTE.search(text, start):
+        if found.start() and text[found.start() - 1] == '$' and not found.group().startswith('[['):
+            chunks.append(text[start:found.end()])
+            start = found.end()
+            continue
         specifier = found.group().split("(")[0].strip()
         opener = found.group()[-1]
         end = matching(text, found.start() if opener == "[" else found.end() - 1,

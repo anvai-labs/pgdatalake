@@ -18,7 +18,8 @@ class RatchetTest(unittest.TestCase):
         workflow = Path(__file__).resolve().parents[1] / '.github/workflows/docs-sentinel.yml'
         text = workflow.read_text(encoding='utf-8')
         event = "github.event_name == 'pull_request'"
-        self.assertIn("    name: ${{ " + event + " && 'sentinel' || 'contract-smoke' }}\n", text)
+        self.assertIn("    name: ${{ " + event + " && 'sentinel' || "
+                      "github.event_name == 'push' && 'contract-smoke' || 'manual-docs' }}\n", text)
         step = text.split('      - name: Reject growth or reopening of read-planning exceptions\n')[1]
         self.assertTrue(step.startswith('        if: ' + event + '\n'))
         self.assertIn('check_read_planning_ratchet.py --base "$BASE_SHA"', step.split('      - name:')[0])

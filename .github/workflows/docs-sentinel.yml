@@ -10,7 +10,7 @@ on:
 
 jobs:
   sentinel:
-    name: ${{ github.event_name == 'pull_request' && 'sentinel' || 'contract-smoke' }}
+    name: ${{ github.event_name == 'pull_request' && 'sentinel' || github.event_name == 'push' && 'contract-smoke' || 'manual-docs' }}
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4

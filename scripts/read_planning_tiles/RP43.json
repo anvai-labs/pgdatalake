@@ -1,0 +1,38 @@
+{
+  "title": "Loop scope and prototype provenance",
+  "severity": "Medium",
+  "issue": 443,
+  "cases": {
+    "price": {
+      "reason": "A loop binding cannot validate a file object after the loop.",
+      "status": "promoted",
+      "edits": [
+        {
+          "file": "managed_scan.c",
+          "probe": "\nstatic const struct { double total_cost; } price = {42};\nstatic void\nprobe(Path *path, RelOptInfo *rel)\n{\n for (LakehouseReadCost price = lakehouse_read_cost(rel->rows, rel->pages); false; ) {}\n path->total_cost = price.total_cost;\n}\n",
+          "control": "\nstatic const struct { double total_cost; } price = {42};\nstatic void\nprobe(Path *path, RelOptInfo *rel)\n{\n { for (LakehouseReadCost price = lakehouse_read_cost(rel->rows, rel->pages); false; ) {} }\n path->total_cost = price.total_cost;\n}\n"
+        }
+      ],
+      "known": [],
+      "desired": [
+        "managed_scan.c:41: sets total_cost from 'price.total_cost', but price is no LakehouseReadCost this function takes from the model"
+      ]
+    },
+    "prototype": {
+      "reason": "A grouped prototype in a synthetic function is not an invocation.",
+      "status": "deferred",
+      "edits": [
+        {
+          "file": "managed_scan.c",
+          "probe": "typedef bool Result; Result (lakehouse_read_size(PlannerInfo *, RelOptInfo *, const LakehouseReadSizer *, void *));",
+          "control": "typedef bool Result; Result lakehouse_read_size(PlannerInfo *, RelOptInfo *, const LakehouseReadSizer *, void *);",
+          "replace": "(void) lakehouse_read_size(root, rel, &managed_sizer, rte);"
+        }
+      ],
+      "known": [],
+      "desired": [
+        "managed_scan.c: lakehouse_managed_rel_size does not call lakehouse_read_size (read_planning.c)"
+      ]
+    }
+  }
+}

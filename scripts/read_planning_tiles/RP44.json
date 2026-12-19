@@ -1,0 +1,38 @@
+{
+  "title": "Loop shadow expiry and pointer reassignment",
+  "severity": "Low",
+  "issue": 443,
+  "cases": {
+    "shadow": {
+      "reason": "A loop pointer cannot shadow a subsequent genuine call.",
+      "status": "promoted",
+      "edits": [
+        {
+          "file": "managed_scan.c",
+          "probe": "for (bool (*lakehouse_read_size)(PlannerInfo *, RelOptInfo *, const LakehouseReadSizer *, void *) = NULL; false; ) {}\n(void) lakehouse_read_size(root, rel, &managed_sizer, rte);",
+          "control": "{ for (bool (*lakehouse_read_size)(PlannerInfo *, RelOptInfo *, const LakehouseReadSizer *, void *) = NULL; false; ) {} }\n(void) lakehouse_read_size(root, rel, &managed_sizer, rte);",
+          "replace": "(void) lakehouse_read_size(root, rel, &managed_sizer, rte);"
+        }
+      ],
+      "known": [
+        "managed_scan.c: lakehouse_managed_rel_size does not call lakehouse_read_size (read_planning.c)"
+      ],
+      "desired": []
+    },
+    "pointer": {
+      "reason": "A synthetic local pointer changes its target without writing through it.",
+      "status": "deferred",
+      "edits": [
+        {
+          "file": "managed_scan.c",
+          "probe": "\nstatic int probe(LakehousePartialShape *p, LakehousePartialShape *s) { p = s; return p->workers; }\n",
+          "control": "\nstatic int probe(LakehousePartialShape *p, LakehousePartialShape *s) { p++; return p->workers; }\n"
+        }
+      ],
+      "known": [
+        "probe: writes the partial shape p ('p ='); only lakehouse_read_partial_shape fills it"
+      ],
+      "desired": []
+    }
+  }
+}
