@@ -1381,6 +1381,41 @@ spool(double rows)
         self.append(guard.SHARED[1], '#include <../backend/access/read_probe.h>\n')
         self.assert_flagged('includes ../backend/access/read_probe.h, which is not one')
 
+    def test_stock_reaches_included_sources_outside_manifest(self):
+        core = self.root / 'src/include'
+        core.mkdir()
+        (core / 'lakehouse_fdw.h').write_text('/* unrelated */\n')
+        (self.lake / 'stock').mkdir()
+        self.write('stock/SHARED_SOURCES', 'read_planning.c\n')
+        self.append(guard.SHARED[0], '#include "relay.c"\n')
+        self.write('relay.c', '#include <lakehouse_fdw.h>\n')
+        self.assert_flagged('includes face header lakehouse_fdw.h through read_planning.c -> relay.c')
+
+    def test_type_operands_keep_the_declared_object_and_alignment_tag(self):
+        self.write('types.h', 'struct Imported;\n')
+        self.append(guard.SHARED[1], '#include "types.h"\nextern __typeof__(struct Imported *[2]) slots;\n'
+                    'extern _Alignas(struct Alignment *) int aligned;\n')
+        self.assertEqual(guard._model_names(self.root), {'slots', 'Alignment', 'aligned'})
+        self.write('types.h', 'extern _Alignas(struct Alignment *) int other;\n')
+        self.write(guard.SHARED[1], SHARED_H + '#include "types.h"\nextern struct Alignment *obj;\n')
+        self.assertEqual(guard._model_names(self.root), {'obj'})
+
+    def test_block_include_does_not_import_a_file_scope_tag(self):
+        self.write('types.h', 'struct LocalTag;\n')
+        self.append(guard.SHARED[1], 'static inline void helper(void) {\n#include "types.h"\n}\n'
+                    'extern struct LocalTag *obj;\n')
+        self.assertIn('LocalTag', guard._model_names(self.root))
+
+    def test_directive_is_not_an_expression_before_a_write(self):
+        self.append('managed_scan.c', '\nvoid bump(Path *p) {\n#if 1\n(p->total_cost)++;\n#endif\n}\n')
+        self.assert_flagged("changes total_cost with '++'")
+
+    def test_cost_arguments_and_unnamed_array_parameters_are_not_writes_or_objects(self):
+        self.write('lakehouse.h', 'extern void publish(LakehouseReadCost *cost, int [4]);\n')
+        self.append('managed_scan.c', '\nstatic void\ncount(LakehouseReadCost cost)\n{\n'
+                    '\t*counter_for(cost) = 1;\n}\n')
+        self.assertEqual(self.problems(), [])
+
     def test_stock_include_search_respects_shared_source_manifest(self):
         core = self.root / 'src/include/review'
         core.mkdir(parents=True)

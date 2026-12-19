@@ -531,6 +531,8 @@ def follows_call_or_control(code, operator):
     before = code[:operator].rstrip()
     if not before.endswith(")"):
         return False
+    # Preprocessing tokens do not participate in C expression grouping.
+    before = DIRECTIVE.sub(' ', before)
     # Check every enclosing group. A call argument stays a read even when
     # its result is dereferenced and the entire lvalue is parenthesized.
     while before.endswith(')'):
@@ -748,6 +750,10 @@ def check_model_values(name, code, found, problems, *, header=False):
                   for body in AGGREGATE_BODY.finditer(initializers)]
     # A pointer first in a declaration does not make later declarators pointers.
     for pointer in re.finditer(rf"{READ_COST_TYPE}\s*{TYPE_QUALIFIER}\*", initializers):
+        boundary = max(initializers.rfind(char, 0, pointer.start()) for char in ';{}')
+        prefix = initializers[boundary + 1:pointer.start()]
+        if prefix.count('(') > prefix.count(')'):
+            continue  # Commas here separate parameters, not object declarators.
         end = initializers.find(';', pointer.end())
         parts = split_top_level(initializers[pointer.end():end], ',')
         if any(re.match(rf"\s*{TYPE_QUALIFIER}(?:\(\s*)*(?!{QUALIFIER_WORD})\w+(?:\s*\))*\s*(?:=|\[|$)", part)
@@ -788,7 +794,8 @@ def check_model_values(name, code, found, problems, *, header=False):
     for function, (_, _, params, _, body) in found.items():
         for variable in set(READ_COST_DECL.findall(params + body)):
             for write in writes_to(variable).finditer(params + body):
-                if write.group(2) and follows_call_or_control(params + body, write.start(2)):
+                op = 1 if write.group(1) else 2
+                if write.group(op) and follows_call_or_control(params + body, write.start(op)):
                     continue
                 made = write.group(1) == "=" and MODEL_CALL.match(params + body, write.end())
                 if not made:
@@ -1034,13 +1041,15 @@ def without_decl_attributes(text, *, preserve_offsets=False, keep_operands=False
                        opener, "]" if opener == "[" else ")")
         if specifier.startswith(("_Atomic", "typeof", "__typeof")):
             operand = text[found.end():end - 1].strip()
-            if re.match(r"(?:struct|union|enum)\b", operand):
+            if re.match(r"(?:struct|union|enum)\b", operand) and '{' in operand:
                 substitute = operand + " "
             elif keep_operands:
                 # Defer expression scanning until block and prototype scopes are gone.
                 substitute = text[found.start():end]
             else:
                 substitute = "int "
+        elif keep_operands and specifier in {'alignas', '_Alignas'}:
+            substitute = text[found.start():end]
         else:
             substitute = " "
         if preserve_offsets:
@@ -1184,7 +1193,7 @@ def declarator_tags(declarator, names):
             break
         start = matching(declarator, at, char, "]" if char == "[" else ")")
         content = declarator[at + 1:start - 1]
-        if char == "[" or re.search(r"\b(?:_Atomic|(?:__)?typeof(?:__|_unqual)?)\s*$", declarator[:at]):
+        if char == "[" or re.search(r"\b(?:_Alignas|alignas|_Atomic|(?:__)?typeof(?:__|_unqual)?)\s*$", declarator[:at]):
             tags.update(expression_tags(content, names))
         elif (content.lstrip().startswith(("*", "("))
               or (re.match(r"\s*\w+\s*\[", content)
@@ -1250,7 +1259,7 @@ def imported_tags(root, model_header, include_specs, wanted, visited, cache, *, 
                         text = resolved.read_text(encoding="utf-8-sig")
                         code = code_only(splice(text))
                         _, _, references = header_declarations(code)
-                        cache[resolved] = references, tuple(includes_of(text, code))
+                        cache[resolved] = references, tuple(file_scope_includes(text, code))
                     references, nested = cache[resolved]
                     imported.update(references & wanted)
                     pending.append((path, nested))
@@ -1272,7 +1281,7 @@ def _model_names(root, *, builds=(False, True)):
     cache = {}
     for stock in builds:
         imported, visited = set(), {(path.resolve(), path.parent.resolve())}
-        for spec in includes_of(text, code):
+        for spec in file_scope_includes(text, code):
             if not wanted - imported:
                 break
             offset, _, _, _ = spec
@@ -1280,6 +1289,18 @@ def _model_names(root, *, builds=(False, True)):
             imported.update(imported_tags(root, path, [spec], wanted - imported - earlier, visited, cache, stock=stock))
         names.update(wanted - imported)
     return frozenset(names)
+
+
+def file_scope_includes(text, code):
+    """Block-local includes contribute dependencies but not visible file tags."""
+    statements = DIRECTIVE.sub(lambda match: ' ' * len(match.group()), code)
+    start = depth = 0
+    for spec in includes_of(text, code):
+        offset = spec[0]
+        depth += statements.count('{', start, offset) - statements.count('}', start, offset)
+        start = offset
+        if depth == 0:
+            yield spec
 
 
 def includes_of(text, code):
@@ -1350,10 +1371,16 @@ def check_includes(root, lake, sources, problems, *, stock=False):
     checkout_path = {lake, *lake.parents}
     graph = {}
     manifest = lake / 'stock/SHARED_SOURCES'
-    shared = set(manifest.read_text().split()) if stock and manifest.is_file() else None
-    for name, (text, code) in sources.items():
-        if shared is not None and name.endswith('.c') and name not in shared:
+    # The manifest lists translation units, not the transitive include closure.
+    roots = sources.keys()
+    if stock and manifest.is_file():
+        roots = dict.fromkeys([*manifest.read_text().split(), *SHARED]).keys()
+    pending = deque(name for name in roots if name in sources)
+    while pending:
+        name = pending.popleft()
+        if name in graph:
             continue
+        text, code = sources[name]
         edges = []
         for offset, keyword, header, quoted in includes_of(text, code):
             if header is None:
@@ -1381,6 +1408,7 @@ def check_includes(root, lake, sources, problems, *, stock=False):
                                         f"check reads only those")
                     break
         graph[name] = edges
+        pending.extend(edges)
     for start in SHARED:
         if start in sources:
             came_from = {start: None}
