@@ -395,7 +395,7 @@ decision [06i](06i-lake-compute-topology.md#writer-sequence) names, and no
 procedure performs it.
 
 **Proposed decision (2026-12-18).** Four stages, each landing on its own
-and useful alone. Stage 1 has landed. Until the last lands, 06i's hold
+and useful alone. Stages 1 and 2 have landed. Until the last lands, 06i's hold
 after a lost-tail recovery stands.
 
 1. **Adopt or refuse.** Before an operation's first attempt, with the
@@ -559,9 +559,9 @@ carries it.
   else, and it takes no lock on the claim until it has read that the
   caller holds such a grant, and the grant must be unexpired. When it
   declines because the operation has moved on since the dispatch began, the
-  refusal's detail says that no hold was recorded; the prepare-only
-  diagnostic and a database below `0.3` never attempt a record and say
-  nothing of a race. Any role may call it, so no deployment needs
+  refusal's detail says that the operation or its approval changed during
+  the dispatch and no hold was recorded; the prepare-only diagnostic and a
+  database below `0.3` never attempt a record and say nothing of a race. Any role may call it, so no deployment needs
   a new grant for a refusal to hold. Discovery reports a held operation as
   `hold`. The send scope refuses a dispatch of one ("managed publication is
   held: snapshot N on main refused it") before any catalog request, and

@@ -336,8 +336,19 @@ impl PublicationLedger for Fixture {
             },
             // 04b stage 2: the bound transport stamps each member under the
             // ledger's identity, as the native job does from 0.3.
+            // The same rule the native job uses from 0.3: only a claim of 1
+            // to 256 members names the ledger, so a wider one is sent
+            // unstamped instead of being refused. Below 0.3 the function does
+            // not exist and no claim names a ledger.
             ledger_id: if self.admitted_transport {
-                Some(self.sql("SELECT lakehouse.ledger_identity()::text")?)
+                let named = self.sql(&format!(
+                    "SELECT CASE WHEN to_regprocedure('lakehouse.publication_stamp_ledger(uuid)') IS NOT NULL THEN coalesce(lakehouse.publication_stamp_ledger('{operation}'), '') ELSE '' END"
+                ))?;
+                if named.is_empty() {
+                    None
+                } else {
+                    Some(named)
+                }
             } else {
                 None
             },

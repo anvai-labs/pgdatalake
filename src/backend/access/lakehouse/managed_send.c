@@ -466,7 +466,7 @@ prepare_send_work(ManagedSendHold *hold, ManagedSendWork *work,
 							psprintf(INT64_FORMAT, proposal->snapshot)),
 					 errdetail("A lost WAL tail may have left a carrier this ledger cannot name. %s",
 							   recorded == REFUSAL_DECLINED ?
-							   "The operation changed during the dispatch, so no hold was recorded; the publication stays unsent until the operator recovers the table." :
+							   "The operation or its approval changed during the dispatch, so no hold was recorded; the publication stays unsent until the operator recovers the table." :
 							   "The publication stays unsent until the operator recovers the table.")));
 		}
 		ereport(ERROR,

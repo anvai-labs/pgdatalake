@@ -63,6 +63,8 @@ SELECT pg_get_functiondef('lakehouse.discover_managed_publication_claims(uuid, i
          LIKE '%WHEN c.refused_snapshot_id IS NOT NULL THEN ''hold''%' AS discovery_holds_refusals,
        pg_get_functiondef('lakehouse.load_native_send_scope(uuid, bigint)'::regprocedure)
          LIKE '%''ledger_id'', lakehouse.publication_stamp_ledger(op)%' AS scope_names_the_ledger,
+       pg_get_functiondef('lakehouse.load_native_send_scope(uuid, bigint)'::regprocedure)
+         NOT LIKE '%''ledger_id'', lakehouse.ledger_identity()%' AS scope_leaves_wide_claims_unstamped,
        pg_get_functiondef('lakehouse.record_publication_refusal(uuid, bigint, bigint)'::regprocedure)
          LIKE '%SET LOCAL synchronous_commit TO local%' AS refusal_record_flushes_locally,
        pg_get_functiondef('lakehouse.claim_publication_inputs(uuid, uuid, uuid, oid, bigint[], uuid)'::regprocedure)

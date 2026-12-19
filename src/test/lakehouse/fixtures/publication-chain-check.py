@@ -17,7 +17,7 @@ import os
 import subprocess
 import uuid
 
-from publication_fixture import HDR, MEM, PSQL, SEG, sql
+from publication_fixture import HDR, PSQL, SEG, sql
 
 admission = importlib.import_module("publication-admission-check")
 

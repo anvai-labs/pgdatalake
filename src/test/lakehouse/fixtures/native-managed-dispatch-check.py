@@ -329,6 +329,8 @@ def lost_tail(db, role, lookup, op, first, late, binding, generation, snapshot, 
         assert refused.returncode and "ERROR:  55000:" in refused.stderr, refused.stderr
         assert f"snapshot {snapshot} on main holds rows this ledger cannot attribute" in refused.stderr, refused.stderr
         assert "DETAIL:  A lost WAL tail may have left a carrier this ledger cannot name." in refused.stderr, refused.stderr
+        # A recorded hold is not a race: only a genuine decline says so.
+        assert "no hold was recorded" not in refused.stderr, refused.stderr
 
     def held():
         return sql(db, f"SELECT coalesce(refused_snapshot_id::text, '-') FROM {HDR} WHERE operation_id = '{third}'")
@@ -426,16 +428,64 @@ def lost_tail(db, role, lookup, op, first, late, binding, generation, snapshot, 
     # diagnostic, none for the held one.
     assert (len(sends), len(lookups), len(reads) - loaded) == (7, 2, 9), (
         len(sends), len(lookups), len(reads) - loaded)
+
+    # The recorder requires an unexpired grant, as the send scope does: a
+    # retired dispatcher role records nothing.
+    sql(db, f"SELECT lakehouse.release_publication_refusal('{third}')")
+    sql(db, f"UPDATE {prepare.GRANTS} SET expires_at = clock_timestamp() - interval '1 minute' "
+            f"WHERE binding_id = '{binding}'")
+    expired = subprocess.run(PSQL + ["-d", db, "-U", role], text=True, capture_output=True,
+                             timeout=35, env=dict(os.environ, PGCONNECT_TIMEOUT="5"),
+                             input=f"SELECT lakehouse.record_publication_refusal('{third}', 1, {snapshot});")
+    assert expired.returncode == 0 and expired.stdout.strip() == "f", expired.stderr
+    assert held() == "-"
+    sql(db, f"UPDATE {prepare.GRANTS} SET expires_at = clock_timestamp() + interval '5 minutes' "
+            f"WHERE binding_id = '{binding}'")
+
+    # A genuine decline: the generation advances while the catalog read is
+    # paused, so the recorder refuses to hold and the detail says so.
+    gate, release = Event(), Event()
+    forward = restart.catalog_request
+
+    def paused(method, path, body=b"", headers=None):
+        if method == "GET" and not gate.is_set():
+            gate.set()
+            assert release.wait(15)
+        return forward(method, path, body, headers)
+
+    before_decline = len(reads)
+    restart.catalog_request = paused
+    try:
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            launch = pool.submit(subprocess.run, PSQL + ["-d", db], text=True, capture_output=True,
+                                 timeout=35, input=dispatch(third, 1),
+                                 env=dict(os.environ, PGAPPNAME="lost_tail_decline"))
+            assert gate.wait(10), "the refused dispatch did not reach the catalog"
+            assert sql(db, f"SELECT lakehouse.advance_publication_generation('{third}', 1)") == "2"
+            release.set()
+            declined = launch.result(timeout=20)
+    finally:
+        restart.catalog_request = forward
+    hold.wait_for(db, f"NOT {WORKER})")
+    assert declined.returncode and "ERROR:  55000:" in declined.stderr, declined.stderr
+    assert "The operation or its approval changed during the dispatch, so no hold was recorded" \
+        in declined.stderr, declined.stderr
+    assert held() == "-"
+    assert sql(db, f"SELECT count(*) FROM {ATTEMPTS} WHERE operation_id = '{third}'") == "0"
+    assert len(reads) - before_decline == 1, reads[before_decline:]
     # The table is exactly as the first send left it: the carrier the ledger
     # confirmed is still its head, and nothing was appended beside it.
     table = table_of(db)
     head = restart.trino(f"SELECT id FROM {table} ORDER BY id")
     assert head == "10\n20\n20" and restart.trino(
         f"SELECT id FROM {table} FOR VERSION AS OF {snapshot} ORDER BY id") == head, head
+    sends = [bearer for _, bearer in reads[loaded:] if bearer == "Bearer fixture-send"]
+    lookups = [bearer for _, bearer in reads[loaded:] if bearer == "Bearer fixture-lookup"]
     print(json.dumps({"case": "lost_tail", "catalog_posts": shipped, "catalog_gets_send": len(sends),
                       "catalog_gets_lookup": len(lookups), "carried_receipts": 2, "prepare_only_carried": 2,
                       "refusal_names_snapshot": True, "refusal_held": True,
                       "standalone_authorization_refused": True, "outsider_locks_nothing": True,
+                      "expired_grant_records_nothing": True, "decline_names_race": True,
                       "carrier_stamped": True, "sample_count": 1}, sort_keys=True), flush=True)
 
 
