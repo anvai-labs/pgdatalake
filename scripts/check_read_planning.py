@@ -77,9 +77,11 @@ or an operator is whole wherever its line was broken. It fails when:
     PRICES_OTHER_WORK, or uses a cost token a listed function is not
     allowed, or at file scope. Each listed function's allowed tokens must
     all still be used, so the registry stays exact;
-  - a lakehouse file includes a file of the lakehouse directory that is not
-    at its top level (only those are read), by a quoted or a bracketed path
-    read from that directory; or read_planning.c or read_planning.h includes
+  - an include's path, read from the lakehouse directory, names a file that
+    is not one of the directory's top-level .c and .h files (one below the
+    top level, one reached through a symlink, one outside the directory by a
+    relative path): only those files are read; or read_planning.c or
+    read_planning.h includes
     a face's file, directly or through other lakehouse files, by any path
     (`"lakehouse_fdw.h"`, `"./lakehouse_fdw.h"`, `<...>`); or any lakehouse
     file includes something the guard cannot read as a quoted or bracketed
@@ -99,11 +101,11 @@ its reach, and for code review:
   - a name built at run time, or supplied by another module;
   - code in a file it does not read: anything but the lakehouse directory's
     top-level .c and .h files, so a core header (an edit to which the core
-    allowlist guards separately) or a system header; a lakehouse file cannot
-    pull in a file from below the lakehouse directory's top level by a path
-    that names it, which the include rule refuses, but the guard does not
-    follow the compiler's include path: a bare name that resolves into a
-    subdirectory is out of reach.
+    allowlist guards separately) or a system header. An include's path is
+    read from the lakehouse directory; the guard does not follow the
+    compiler's include path, so a bare name, or a path that names nothing
+    there, is resolved by the compiler wherever that path says, and is out
+    of reach.
 
 It finds a function by PostgreSQL's layout (at the top level, the name at the
 start of a line, the brace after the parameters), which the pre-commit
@@ -116,6 +118,7 @@ to the model's numbers.
 
 import argparse
 import bisect
+import os
 from pathlib import Path
 import re
 import sys
@@ -727,41 +730,55 @@ def check_header(name, code, problems, model_names):
     check_model_values(name, statements, functions(statements), problems)
 
 
+def strip_braces(code):
+    """`code` with every brace-enclosed group, nested ones included, taken
+    out: a struct's members and a function's statements are not declarations.
+    A function's body ends its definition, which has no semicolon after it,
+    so the declaration is cut there; a struct's body is followed by its
+    declarator, so it is not."""
+    out, depth = [], 0
+    for char in code:
+        if char == "{":
+            if not depth and "".join(out).rstrip().endswith(")"):
+                out.append(";")
+            depth += 1
+        elif char == "}":
+            depth -= 1
+        elif not depth:
+            out.append(char)
+    return "".join(out)
+
+
 def _declared_names(declaration):
-    """The names a declaration declares. The identifier after a `(*` when the
-    first parenthesis opens a function-pointer declarator; else the
-    identifier before a function's parameter list; else the last identifier
-    of each top-level declarator, an array's size left out."""
-    pointer = re.match(r"[^(]*\(\*\s*([A-Za-z_]\w*)", declaration)
-    if pointer:
-        return {pointer.group(1)}
-    first = split_top_level(declaration, ",")[0]
-    paren = first.find("(")
-    if paren >= 0:
-        words = re.findall(r"[A-Za-z_]\w*", first[:paren])
-        return {words[-1]} if words else set()
+    """The names a declaration declares, one per top-level declarator: the
+    identifier after a `(*` when its first parenthesis opens a
+    function-pointer declarator; else the identifier before a function's
+    parameter list; else the last identifier, an array's size left out."""
     names = set()
     for declarator in split_top_level(declaration, ","):
-        words = re.findall(r"[A-Za-z_]\w*", declarator.split("[")[0])
+        pointer = re.match(r"\s*[^(]*\(\*\s*([A-Za-z_]\w*)", declarator)
+        if pointer:
+            names.add(pointer.group(1))
+            continue
+        paren = declarator.find("(")
+        words = re.findall(r"[A-Za-z_]\w*", declarator[:paren] if paren >= 0 else declarator.split("[")[0])
         if words:
             names.add(words[-1])
     return names
 
 
 def _model_names(root):
-    """Every name read_planning.h declares: its functions, its variables and
-    its types. A macro of such a name, in a file that uses it, would turn
-    that use into something else while the text still names the model."""
+    """Every name read_planning.h declares at its top level: its functions,
+    its variables and its types. A macro of such a name, in a file that uses
+    it, would turn that use into something else while the text still names
+    the model. Directives are left out first, then brace groups, nested ones
+    included; a declaration need not start with any particular keyword."""
     path = root / LAKE / "read_planning.h"
     text = splice(code_only(path.read_text())) if path.is_file() else ""
-    flat = re.sub(r"\{.*?\}", " ", text, flags=re.S)		# a struct's members are not declared names
+    declarations = strip_braces(re.sub(r"(?m)^[ \t]*#[^\n]*", " ", text))
     names = set()
-    for piece in flat.split(";"):
-        # A piece may carry what precedes its declaration (the first one
-        # carries the include guard and the includes); the keyword starts a line.
-        declaration = re.search(r"(?m)^[ \t]*(?:extern|typedef)\b(.*)", piece, re.S)
-        if declaration:
-            names |= _declared_names(declaration.group(1))
+    for declaration in declarations.split(";"):
+        names |= _declared_names(declaration)
     return frozenset(names)
 
 
@@ -784,11 +801,11 @@ def includes_of(text, code):
 
 def check_includes(lake, sources, problems):
     """The dependency rules. The model includes no face file, directly or
-    through other lakehouse files. And no lakehouse file includes a file of
-    the lakehouse directory from below its top level, since only those are
-    read."""
-    top = set(sources)
-    directory = lake.resolve()
+    through other lakehouse files. And an include's path either names one of
+    the lakehouse directory's top-level files, by its own name or through the
+    directory's own name, or names nothing that is there: only those files
+    are read, so anything else the path leads to is refused."""
+    directory = os.path.normpath(lake)
     graph = {}
     for name, (text, code) in sources.items():
         edges = []
@@ -797,14 +814,17 @@ def check_includes(lake, sources, problems):
                 problems.append(f"{name}:{line_of(code, offset)}: includes something other than "
                                 f"a quoted or bracketed header name; name the header")
                 continue
-            inside = lake / header
-            if (Path(header).name not in top and inside.is_file()
-                    and inside.resolve().is_relative_to(directory)):
-                problems.append(f"{name}:{line_of(code, offset)}: includes {header}, a file of "
-                                f"the lakehouse directory that is not at its top level; this "
+            target = lake / header
+            named = os.path.relpath(os.path.normpath(target), directory)
+            if named in sources or named in FACE_HEADERS:
+                edges.append(named)
+            elif target.is_file():
+                problems.append(f"{name}:{line_of(code, offset)}: includes {header}, which is "
+                                f"not one of the lakehouse directory's top-level files; this "
                                 f"check reads only those")
-            if Path(header).name in top or Path(header).name in FACE_HEADERS:
-                edges.append(Path(header).name)
+            elif (len(Path(header).parts) >= 2 and Path(header).parts[-2] == lake.name
+                  and (Path(header).parts[-1] in sources or Path(header).parts[-1] in FACE_HEADERS)):
+                edges.append(Path(header).parts[-1])		# `<lakehouse/x.h>`: the directory's own name
         graph[name] = edges
     for start in SHARED:
         if start in sources:

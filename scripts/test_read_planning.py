@@ -2,6 +2,7 @@
 
 import contextlib
 import io
+import os
 from pathlib import Path
 import tempfile
 import unittest
@@ -872,22 +873,24 @@ spool(double rows)
         self.append("managed_scan.c", "\n#include \"sub/aliases.h\"\nstatic void shave(void)\n{\n"
                                       "\tC(NULL, NULL, NULL, NULL);\n}\n")
         self.assertEqual(self.problems(), [
-            f"managed_scan.c:{line}: includes sub/aliases.h, a file of the lakehouse directory "
-            "that is not at its top level; this check reads only those"])
+            f"managed_scan.c:{line}: includes sub/aliases.h, which is not one of the lakehouse directory's "
+            "top-level files; this check reads only those"])
         # From a header, and written with a path of its own.
         self.write("managed_scan.c", MANAGED)
         self.write("lakehouse.h", "#include \"./sub/aliases.h\"\n")
         self.assertEqual(self.problems(), [
-            "lakehouse.h:1: includes ./sub/aliases.h, a file of the lakehouse directory that is "
-            "not at its top level; this check reads only those"])
-        # A file outside the lakehouse directory is out of reach, as the
-        # docstring says. This pins that limit.
-        (self.lake / "sub" / "aliases.h").unlink()
-        (self.lake / "sub").rmdir()
-        (self.root / "elsewhere").mkdir()
-        (self.root / "elsewhere" / "aliases.h").write_text("#define C cost_seqscan\n")
-        self.write("lakehouse.h", "#include \"../elsewhere/aliases.h\"\n")
-        self.assertEqual(self.problems(), [])
+            "lakehouse.h:1: includes ./sub/aliases.h, which is not one of the lakehouse directory's "
+            "top-level files; this check reads only those"])
+        # A path that climbs out of the directory and back in names a top-level
+        # file; a path that leads to a file outside it is refused the same way.
+        (self.lake.parent / "elsewhere").mkdir()
+        (self.lake.parent / "elsewhere" / "aliases.h").write_text("#define C cost_seqscan\n")
+        self.write("lakehouse.h", '#include "../elsewhere/aliases.h"\n')
+        self.assertEqual(self.problems(), [
+            "lakehouse.h:1: includes ../elsewhere/aliases.h, " + "which is not one of the lakehouse directory's top-level files; this check reads only those"])
+        self.write("lakehouse.h", "/* cpu_tuple_cost is core's */\n")
+        self.write(guard.SHARED[1], SHARED_H + '#include "../lakehouse/lakehouse_fdw.h"\n')
+        self.assertEqual(self.problems(), ["read_planning.h: includes face header lakehouse_fdw.h"])
 
     def test_the_model_reaches_no_face_file_through_another_lakehouse_header(self):
         self.write("lakehouse_mid.h", "#include \"lakehouse_fdw.h\"\n")
@@ -952,8 +955,8 @@ spool(double rows)
         self.write(guard.SHARED[0], SHARED_C)
         line = MANAGED.count("\n") + 4
         self.write("managed_scan.c", MANAGED + "\n" + continued + '#include "sub/aliases.h"\n')
-        self.assert_flagged(f"managed_scan.c:{line}: includes sub/aliases.h, a file of the lakehouse "
-                            "directory that is not at its top level")
+        self.assert_flagged(f"managed_scan.c:{line}: includes sub/aliases.h, which is not one of the lakehouse directory's "
+                            "top-level files")
         # ... and an intermediary cannot hide the model's reach of a face file.
         self.write("managed_scan.c", MANAGED)
         self.write("lakehouse_mid.h", continued + '#include "lakehouse_fdw.h"\n')
@@ -984,9 +987,57 @@ spool(double rows)
         self.assertTrue(problems and all(p.startswith("lakehouse_mid.h:2:") for p in problems), problems)
         self.assertFalse(any("through" in p for p in problems), problems)
 
+    def test_an_include_is_judged_by_the_file_its_path_leads_to(self):
+        # Not by the last word of the path. A subdirectory file that shares a
+        # top-level file's name is not that file: it is unread, and refused.
+        (self.lake / "stock").mkdir()
+        (self.lake / "stock" / "lakehouse.h").write_text("#define LAKEHOUSE_PRICE(p) ((p)->total_cost *= 0.9)\n")
+        (self.lake / "stock" / "lakehouse_fdw.h").write_text("#define FACE 1\n")
+        self.write("managed_scan.c", MANAGED + '\n#include "stock/lakehouse.h"\nLAKEHOUSE_PRICE(path);\n')
+        self.assertEqual(self.problems(), ["managed_scan.c:36: includes stock/lakehouse.h, " + "which is not one of the lakehouse directory's top-level files; this check reads only those"])
+        # So, for the model, the namesake of a face header is an unread file.
+        self.write("managed_scan.c", MANAGED)
+        self.write(guard.SHARED[1], SHARED_H + '#include "stock/lakehouse_fdw.h"\n')
+        self.assertEqual(self.problems(), ["read_planning.h:2: includes stock/lakehouse_fdw.h, " + "which is not one of the lakehouse directory's top-level files; this check reads only those"])
+        # A symlink from inside the directory, to a file outside it or to a
+        # top-level file: the path is from below the top level, and is refused.
+        (self.root / "outside.h").write_text("#define C cost_seqscan\n")
+        (self.lake / "sub").mkdir()
+        os.symlink(self.root / "outside.h", self.lake / "sub" / "aliases.h")
+        os.symlink(self.lake / "lakehouse.h", self.lake / "sub" / "same.h")
+        self.write(guard.SHARED[1], SHARED_H)
+        for form in ('#include "sub/aliases.h"\n', '#include "sub/same.h"\n', "#include <sub/aliases.h>\n"):
+            self.write("managed_scan.c", MANAGED + "\n" + form)
+            problems = self.problems()
+            self.assertEqual(len(problems), 1, (form, problems))
+            self.assertTrue(problems[0].endswith("which is not one of the lakehouse directory's top-level files; this check reads only those"), (form, problems))
+        self.write("managed_scan.c", MANAGED)
+        # Through the directory's own name, as an include path one level up
+        # resolves it, a top-level file is reached: the model still does not.
+        for form in ("#include <lakehouse/lakehouse_tableam.h>\n",
+                     "#include <access/lakehouse/lakehouse_fdw.h>\n"):
+            self.write(guard.SHARED[1], SHARED_H + form)
+            target = "lakehouse_tableam.h" if "tableam" in form else "lakehouse_fdw.h"
+            self.assertEqual(self.problems(), [f"read_planning.h: includes face header {target}"], form)
+        # Through another top-level file, reached the same way.
+        self.write("lakehouse_mid.h", '#include "lakehouse_fdw.h"\n')
+        for form in ("#include <lakehouse/lakehouse_mid.h>\n", "#include <access/lakehouse/lakehouse_mid.h>\n",
+                     "#include \"./lakehouse_mid.h\"\n", "#include \"lakehouse_mid.h\"\n"):
+            self.write(guard.SHARED[1], SHARED_H + form)
+            self.assertEqual(self.problems(), [
+                "read_planning.h: includes face header lakehouse_fdw.h through "
+                "read_planning.h -> lakehouse_mid.h"], form)
+        # In a face, the same spellings are ordinary includes of files that are read.
+        self.write(guard.SHARED[1], SHARED_H)
+        self.write("managed_scan.c", MANAGED + "\n#include <lakehouse/lakehouse_tableam.h>\n"
+                                             "#include <lakehouse/lakehouse.h>\n")
+        self.assertEqual(self.problems(), [])
+
     def test_the_models_names_are_read_from_every_declaration_form(self):
-        # Functions (a prototype split across lines), comma-separated
-        # variables, typedefs of every kind; a struct's members are not names.
+        # Functions, with or without `extern`, split across lines, defined in
+        # the header; comma-separated declarators after any declarator;
+        # typedefs of every kind, nested braces included; a struct's members
+        # and a function's statements are not names.
         header = ("#ifndef LAKEHOUSE_READ_PLANNING_H\n#define LAKEHOUSE_READ_PLANNING_H\n"
                   "extern double lakehouse_plan_rows_scale, lakehouse_plan_rows_max;\n"
                   "extern bool lakehouse_re\\\nad_cost(double, unsigned);\n"
@@ -996,18 +1047,33 @@ spool(double rows)
                   "typedef struct\n{\n\tCost\t\ttotal_cost;\n} LakehouseReadCost;\n"
                   "typedef struct LakehouseNote *LakehouseNotePtr;\n"
                   "extern bool lakehouse_size_hook(void);\n"
+                  "extern char *lakehouse_str(int c), lakehouse_extra;\n"
+                  "typedef int (*lakehouse_cmp)(const void *, const void *), lakehouse_int;\n"
+                  "static inline bool lakehouse_inline(void)\n{\n\treturn lakehouse_extra != NULL;\n}\n"
+                  "typedef struct LakehouseOuter\n{\n\tstruct\n\t{\n\t\tint\t\tx;\n\t} lakehouse_inner;\n"
+                  "\tint\t\ty;\n} LakehouseOuter;\n"
+                  "struct LakehouseTag;\n"
+                  "bool lakehouse_no_extern(void);\n"
+                  "extern int (*lakehouse_get(void)) (int);\n"
                   "#endif\n")
         self.write(guard.SHARED[1], header)
-        self.assertEqual(guard._model_names(self.root), {
+        names = guard._model_names(self.root)
+        self.assertEqual(names, {
             "lakehouse_plan_rows_scale", "lakehouse_plan_rows_max", "lakehouse_read_cost", "LakehousePages",
             "LakehouseCounts", "LakehouseSizerFn", "LakehouseReadCost", "LakehouseNotePtr",
-            "lakehouse_size_hook"})
+            "lakehouse_size_hook", "lakehouse_str", "lakehouse_extra", "lakehouse_cmp", "lakehouse_int",
+            "lakehouse_inline", "LakehouseOuter", "LakehouseTag", "lakehouse_no_extern", "lakehouse_get"})
         self.assertEqual(self.problems(), [])
-        # So a macro named like the spliced one is refused.
+        # So a macro named like any of them is refused, and one named like a
+        # struct's member is not.
         line = MANAGED.count("\n") + 2
-        for macro_name in ("lakehouse_read_cost", "LakehousePages", "lakehouse_size_hook"):
+        for macro_name in ("lakehouse_read_cost", "LakehousePages", "lakehouse_size_hook", "lakehouse_extra",
+                           "lakehouse_cmp", "lakehouse_inline", "LakehouseOuter", "LakehouseTag",
+                           "lakehouse_get"):
             self.write("managed_scan.c", MANAGED + f"\n#define {macro_name} my_cost\n")
             self.assert_flagged(f"managed_scan.c:{line}: a macro is named like the model's {macro_name}")
+        self.write("managed_scan.c", MANAGED + "\n#define lakehouse_inner my_cost\n#define x my_cost\n")
+        self.assertEqual(self.problems(), [])
 
     def test_a_bracketed_path_below_the_top_level_is_refused_and_a_bare_name_is_a_limit(self):
         # The quoting of the path does not matter: the file is the directory's.
@@ -1067,8 +1133,8 @@ spool(double rows)
         (self.lake / "sub").mkdir()
         (self.lake / "sub" / "aliases.h").write_text("#define C cost_seqscan\n")
         self.write("managed_scan.c", MANAGED + '\n#include \\\n\t"sub/aliases.h"\n')
-        self.assert_flagged("managed_scan.c:36: includes sub/aliases.h, a file of the lakehouse directory "
-                            "that is not at its top level")
+        self.assert_flagged("managed_scan.c:36: includes sub/aliases.h, which is not one of the lakehouse directory's "
+                            "top-level files")
         self.write("managed_scan.c", MANAGED)
         for text in ('#include \\\n"lakehouse_fdw.h"\n', "# \\\ninclude <lakehouse_tableam.h>\n",
                      '#include "lakehouse_fdw.h" /* a\n   comment */\n'):
