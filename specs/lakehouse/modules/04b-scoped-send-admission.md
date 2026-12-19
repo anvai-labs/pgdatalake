@@ -475,11 +475,11 @@ operator has re-enrolled each affected table.
    to the binding that captured it, which it cannot change. So a procedure
    that re-enrols a table with its anchor at the current head must say how
    it carries staged rows that no carrier holds into the new generation;
-   without that, those rows can no longer be published. *(Superseded
-   2026-12-19 in part: it landed at `0.5` with a different shape, because
-   stage 3 lets the publisher drain the table, so the procedure requires no
-   unpublished row instead of carrying rows; see "Stage 4 as built"
-   below.)* It answers, in part,
+   without that, those rows can no longer be published.
+   *(Superseded 2026-12-19 in part: it landed at `0.5` with a different
+   shape, because stage 3 lets the publisher drain the table, so the
+   procedure requires no unpublished row instead of carrying rows; see
+   "Stage 4 as built" below.)* It answers, in part,
    [03](03-managed-visibility.md)'s "Online re-anchoring remains
    a separate prerequisite" and the [15 §4.3.2](../15-staged-writes-and-caching.md#432-legacy-segments-beside-bound-relations-the-two-remaining-gaps-201)
    bullet "Recovery is not offered today, and this design does not invent
@@ -725,7 +725,10 @@ carries it.
   publication of the table was built on it or the ledger's own record
   shows a publication it verified for the table after it, because
   anchored there the rows above it would be served by neither the lake
-  nor the overlay. A wrong head it cannot place lasts until the table is
+  nor the overlay. The record cannot order a proposal that names no
+  sequence number, so it lets such a head through; the transport's own
+  proposals always carry one, so it takes a foreign or unparseable
+  proposal. A wrong head it cannot place lasts until the table is
   enrolled again: one behind `main`'s head leaves the rows published after
   it in no read, with no error, and one off `main`'s retained ancestry
   fails every read.
@@ -838,8 +841,11 @@ EXECUTE and no privilege on the table or a ledger table, leaves a new
 lineage at its first generation, anchored at the attested head, with one
 read grant, one lookup approval and the send grant carried and the retired
 lineage's send grant revoked; a second read grant whose mapping is no
-longer a reader's is named in the receipt and left where it was, and an
-expired lookup approval does not follow. The same role without EXECUTE is
+longer a reader's is named in the receipt and left where it was, and it
+is processed before the grant that is carried, so the loop goes on past
+a reported grant; a revoked and an expired read grant do not follow, an
+expired lookup approval does not follow, and of two native send
+approvals the receipt counts one to repeat. The same role without EXECUTE is
 refused with `42501` before the table is locked or read, and with EXECUTE
 alone it later receives the refusal that the publication server is gone.
 The old row keeps its binding and is absent from the new lineage's visible

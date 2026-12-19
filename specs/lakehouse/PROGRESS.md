@@ -72,6 +72,17 @@ still lose such a commit. Scenario M of the
 [marker fixture](../../src/test/lakehouse/fixtures/legacy-publish-marker-check.py)
 pins it; without the flush the scenario fails.
 
+2026-12-19 · The re-enrolment fixture pins what the second review of the
+re-enrolment change found unpinned
+(#444; [04b, "A lost tail on a bound table"](modules/04b-scoped-send-admission.md#a-lost-tail-on-a-bound-table), stage 4;
+the [re-enrolment fixture](../../src/test/lakehouse/fixtures/publication-reenrol-check.py)).
+A revoked and an expired read grant do not follow the table, of two native
+send approvals the receipt counts one to repeat, and a grant that cannot be
+given is processed before the grant that is carried, so the procedure goes
+on past a reported grant. 04b and 06i say that the record's refusal of a
+stale head cannot order a proposal that names no sequence number, which the
+transport's own never do. No behaviour changes.
+
 2026-12-19 · A table whose reads stopped below a carrier a lost tail left is
 enrolled again, so its reads start from the lake's head
 (#442; [04b, "A lost tail on a bound table"](modules/04b-scoped-send-admission.md#a-lost-tail-on-a-bound-table), stage 4;
