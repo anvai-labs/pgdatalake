@@ -376,14 +376,18 @@ claim holds exactly the carrier's members, and otherwise the carrier is
 refused; stages 2 and 3 judge a carrier member by member.
 
 **Reads stop advancing in the same three cases** at `0.1`, and from
-`0.2` in the cases the dispatcher refuses. A claim confirmed at a carrier
-verifies there with an attempt whose expected parent is the carrier's
-parent, so the managed read certifies that pin as it certifies any other.
+`0.2` wherever the carrier is left without an attempt: where the
+dispatcher refuses the send, and from `0.4` where it adopts members at a
+carrier or passes a carrier of this ledger over, since an adoption writes
+no attempt. A claim confirmed at a carrier verifies there with an attempt
+whose expected parent is the carrier's parent, so the managed read
+certifies that pin as it certifies any other.
 The managed read
 certifies each pin against local rows: exactly one attempt whose claim
 verified at that snapshot, whose expected parent is the pin before it and
 whose members hash to the claim's input digest
-(`get_managed_read_additions`). The carried snapshot has no attempt, so the
+(`get_managed_read_additions`). A carrier no claim confirmed has no
+attempt, so the
 chain breaks there and `select_compatible_pin` reads at the newest certified
 pin below it. From then on every bound publish lands in the overlay only,
 as [15 §4.3.2](../15-staged-writes-and-caching.md#432-legacy-segments-beside-bound-relations-the-two-remaining-gaps-201) says
@@ -513,6 +517,34 @@ carriers, which nothing in this lineage verified and no anchor stops, and
 refuses the send: they cannot be told apart from carriers a lost tail
 orphaned. Enrol such a table with
 `enroll_managed_capture_with_anchor` at the current head.
+*(Superseded 2026-12-19 in part: from `0.4` the refusal stands for a
+carrier that is not this ledger's stamped one; "Changed at `0.4`" below.)*
+
+**Changed at `0.4` (2026-12-19).** The stamps let the walk tell a cut of
+this ledger from a carrier it cannot attribute, so it no longer refuses
+every stamped carrier it meets above the lineage's last verified snapshot
+or anchor. A carrier of this ledger with well-formed stamps that holds
+none of the claim's members is passed over, and the send lands above it.
+A cut claim's remainder needs that (stage 3 as built). It also reaches two
+lineages of one database on one remote table, which stamp with one
+ledger: a lineage enrolled without an anchor on a table that carries an
+earlier lineage's stamped carriers sends its first publication on top of
+them, as it did at `0.1`, and a lineage that still publishes below a
+later lineage's carriers keeps publishing above them. No row is sent
+twice, because a carrier that holds none of the claim's members holds
+none of its rows. Nothing refuses or reports it. Once either lineage
+publishes above the other's carrier, a lineage with an
+anchor reads below it, on the overlay, until the
+overlay passes a limit (the paragraph on reads, above). Two lineages
+publishing to one remote table are two writers of its bound carriers.
+Until [04a](04a-publisher-recovery.md)'s prerequisite holds, a ledger with
+all send intents and single-writer fencing, the table keeps one writer by
+the operator's discipline: every
+other lineage drains its staged rows and stops publishing to it before a
+new one is enrolled with its anchor at the current head, and from `0.5`
+`lakehouse.reenrol_managed_capture` retires the old lineage itself. A
+carrier without the stamps, with another ledger's, or with malformed
+lists is refused as before.
 
 `0.2` also revokes `lakehouse.start_publisher()` from `PUBLIC`, and the
 function returns false while recovery is in progress, so a standby session
@@ -603,6 +635,13 @@ carries it.
   Adoption writes no attempt and verifies nothing: reads stay below that
   carrier, on the overlay, until the table is re-enrolled (stage 4). The
   overlay is bounded, so stage 4 is still owed.
+- **What a pass-over changes.** A carrier of this ledger that holds none
+  of the claim's members is passed over for the remainder's sake: a new
+  claim of it would otherwise meet the carrier it was cut from and be
+  refused again. The judge knows the ledger and the members, not the
+  lineage, so the same rule meets a carrier another lineage of this
+  database left, and two lineages of one database on one remote table are
+  no longer parted by a refusal ("Changed at `0.4`", above).
 - **The dispatcher.** The native dispatch records the adoption in its own
   transaction and receipts `{"status":"adopted","snapshot_id":C,
   "members":n}`; the prepare-only diagnostic reports the same and records
@@ -663,7 +702,9 @@ sends it beside the carrier, and the table holds each row once. The Rust
 tests pin the judge itself: a member listed with its own digest is
 adopted, one listed with another digest is not, a carrier holding none of
 the claim's members is passed over and the walk continues, and a carrier
-without this ledger's well-formed stamps is refused.
+without this ledger's well-formed stamps is refused. The judge reads the
+ledger and the members and is told no lineage, so that pass-over holds
+whichever lineage of this database left the carrier ("Changed at `0.4`").
 
 What stays open in every stage: a carrier whose snapshot has left the
 retained metadata; a database that shares one ledger by copy before a
