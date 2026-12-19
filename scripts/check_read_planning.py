@@ -242,6 +242,8 @@ PREFIX_COST_WRITE = re.compile(
     r"\s*(?:->|\.)\s*(startup_cost|total_cost)\b")
 TYPE_QUALIFIER = r"(?:(?:const|volatile|restrict|_Atomic)\b\s*)*"
 READ_COST_TYPE = r"\b(?:struct\s+)?LakehouseReadCost\b"
+READ_COST_TYPE_RE = re.compile(READ_COST_TYPE)
+AGGREGATE_BODY = re.compile(r"\b(?:struct|union)(?:\s+[^\W\d]\w*)?\s*\{")
 READ_COST_DECLARATOR = rf"{READ_COST_TYPE}\s*{TYPE_QUALIFIER}(?:\(\s*)*(\w+)(?:\s*\))*"
 READ_COST_DECL = re.compile(READ_COST_DECLARATOR)
 SHAPE_DECL = re.compile(rf"\bLakehousePartialShape\b\s*{TYPE_QUALIFIER}\**\s*{TYPE_QUALIFIER}(\w+)")
@@ -253,11 +255,11 @@ MODEL_CALL = re.compile(r"\s*" + MODEL + r"\s*\(")
 # A directive starts with `#`, its digraph `%:` or its trigraph `??=`.
 DIRECTIVE_MARK = r"(?:#|%:|\?\?=)"
 DIRECTIVE_START = r"^[^\S\n]*(?P<mark>" + DIRECTIVE_MARK + r")[^\S\n]*"
-MACRO = re.compile(DIRECTIVE_START + r"define\b(?:[^\n\\]|\\.)*", re.M | re.S)
+MACRO = re.compile(DIRECTIVE_START + r"define\b[^\n]*", re.M)
 ALIAS = re.compile(r"[\s()\d]*(?:startup_cost|total_cost|cost)[\s()]*")
 COST_MEMBER = re.compile(r"\b(startup_cost|total_cost)\b")
 PLAIN_ASSIGNMENT = re.compile(r"(?<![=!<>+\-*/%&|^])=(?!=)")
-DIRECTIVE = re.compile(DIRECTIVE_START + r"[^\n]*(?:\\\n[^\n]*)*", re.M)
+DIRECTIVE = re.compile(DIRECTIVE_START + r"[^\n]*", re.M)
 HEADER_KEYWORD = r"(?:include(?:_next)?|import)\b"
 INCLUDE = re.compile(DIRECTIVE_START + r"(?P<keyword>" + HEADER_KEYWORD + r")", re.M)
 # A backslash-newline is a splice to C, which deletes it before tokenizing:
@@ -525,6 +527,10 @@ def follows_call_or_control(code, operator):
 
 def is_postfix_increment(code, operator):
     """Do not treat a postfix ++ followed by binary '*' as a prefix write."""
+    # Another identifier immediately after '++' cannot follow a postfix
+    # expression here; this also handles casts with opaque typedef names.
+    if DECL_WORD.match(code[operator + 2:].lstrip()):
+        return False
     before = code[:operator].rstrip()
     if before.endswith("]"):
         return True
@@ -629,6 +635,8 @@ def check_macros(name, code, problems, model_names, setters=True):
             continue  # A leading universal character name is diagnosed separately.
         macro_name, parameters, body = declaration.groups()
         where = f"{name}:{line}"
+        if READ_COST_TYPE_RE.search(body):
+            problems.append(f"{where}: a macro names the LakehouseReadCost type; spell the model type directly")
         if macro_name in model_names:
             problems.append(f"{where}: a macro is named like the model's {macro_name}; a use "
                             f"of that name would not reach the model")
@@ -689,8 +697,13 @@ def declared_model_values(code, found, offset):
 def check_model_values(name, code, found, problems, *, header=False):
     """A LakehouseReadCost is made only by the model, one per declaration, inside
     a function, and never changed."""
+    aggregates = [(body.end(), matching(code, body.end() - 1, "{", "}"))
+                  for body in AGGREGATE_BODY.finditer(code)]
     for match in READ_COST_DECL.finditer(code):
         statement = code[max(code.rfind(char, 0, match.start()) for char in ";{}") + 1:match.start()]
+        if any(start <= match.start() < end for start, end in aggregates):
+            problems.append(f"{name}:{line_of(code, match.start())}: may not embed a LakehouseReadCost in an aggregate")
+            continue
         if re.search(r"\btypedef\b", statement):
             problems.append(f"{name}:{line_of(code, match.start())}: may not alias the LakehouseReadCost type")
             continue
@@ -806,11 +819,14 @@ def check_face(name, code, problems, model_names):
                             f"pointer parameter of its function; the model reads the "
                             f"relation the planner passed in")
         reference = rf"{relation}(?:\s*\))*\s*->\s*"
-        inputs = re.compile(rf"(?<![\w.>]){reference}(rows|pages|tuples)\b(?:\s*\))*\s*"
+        inputs = re.compile(rf"(?=(?<![\w.>]){reference}(rows|pages|tuples)\b(?:\s*\))*\s*"
                             rf"({ASSIGNMENT}|\+\+|--)|(?:\+\+|--)[\s(]*{reference}"
-                            rf"(rows|pages|tuples)\b")
+                            rf"(rows|pages|tuples)\b)")
         for write in inputs.finditer(code):
-            if write.group(3) and write.group().count(")") > write.group().count("("):
+            if write.group(3) and is_postfix_increment(code, write.start()):
+                continue
+            receiver = code[write.start():write.end(3)] if write.group(3) else ""
+            if receiver.count(")") > receiver.count("("):
                 continue  # (++rel)->pages changes the receiver, not the field.
             if write.group(2) and follows_call_or_control(code, write.start(2)):
                 continue
@@ -827,14 +843,16 @@ def check_face(name, code, problems, model_names):
                             f"takes from the model")
     for function, (_, _, params, _, body) in found.items():
         for shape in set(SHAPE_DECL.findall(params + body)):
-            written = re.compile(rf"(?<![\w.>]){shape}\b(?:\s*\))*\s*(?:(?:\.|->)\s*\w+\s*)?"
-                                 rf"(?:\s*\))*\s*({ASSIGNMENT}|\+\+|--)"
-                                 rf"|(?:\+\+|--)[\s(]*{shape}\b")
+            written = re.compile(rf"(?=(?P<write>(?<![\w.>]){shape}\b(?:\s*\))*\s*(?:(?:\.|->)\s*\w+\s*)?"
+                                 rf"(?:\s*\))*\s*(?P<op>{ASSIGNMENT}|\+\+|--)"
+                                 rf"|(?:\+\+|--)[\s(]*{shape}\b))")
             for write in written.finditer(params + body):
-                if write.group(1) and follows_call_or_control(params + body, write.start(1)):
+                op = write.group("op")
+                if (op and follows_call_or_control(params + body, write.start("op"))
+                        or not op and is_postfix_increment(params + body, write.start())):
                     continue
                 problems.append(f"{function}: writes the partial shape {shape} "
-                                f"('{' '.join(write.group(0).split())}'); only "
+                                f"('{' '.join(write.group('write').split())}'); only "
                                 f"{PARTIAL_SHAPE} fills it")
 
     for function, calls in ENTRY_POINTS[name].items():
@@ -1061,12 +1079,19 @@ def file_scope_tags(declarations):
 def expression_tags(expression):
     """Tags in type operands, excluding parameters of function pointer types."""
     chunks, start = [], 0
-    while prototype := re.search(r"\(\s*\*[^()]*\)\s*\(", expression[start:]):
+    while prototype := re.search(r"\(\s*(?:\(\s*)*\*[^()]*\)(?:\s*\))*\s*\(", expression[start:]):
         parameters = start + prototype.end() - 1
         chunks.append(expression[start:parameters])
         start = matching(expression, parameters, "(", ")")
         chunks.append(" ")
-    return set(re.findall(TAG_NAME, "".join(chunks) + expression[start:]))
+    scan = "".join(chunks) + expression[start:]
+    names = set(re.findall(TAG_NAME, scan))
+    for enum in re.finditer(r"\benum(?:\s+[^\W\d]\w*)?\s*\{", scan):
+        end = matching(scan, enum.end() - 1, "{", "}")
+        for item in split_top_level(scan[enum.end():end - 1], ","):
+            if name := DECL_WORD.match(item.lstrip()):
+                names.add(name.group())
+    return names
 
 
 def imported_tags(root, model_header, include_specs, wanted, visited):
@@ -1150,8 +1175,9 @@ def include_candidates(lake, root, header):
     if not os.path.isabs(header):
         core_target = os.path.join(root, "src/include", header)
         if os.path.isfile(core_target):
-            if (Path(os.path.realpath(core_target)).is_relative_to(lake.resolve())
-                    or any(Path(os.path.abspath(parent)) == lake for parent in Path(core_target).parents)):
+            real_lake = lake.resolve()
+            path = Path(core_target)
+            if any(Path(os.path.realpath(part)).is_relative_to(real_lake) for part in (path, *path.parents)):
                 yield core_target
             return
         for parent in lake.parents:

@@ -1313,8 +1313,12 @@ spool(double rows)
 
     def test_expression_tags_exclude_nested_prototype_scope(self):
         self.append(guard.SHARED[1], 'static const int model_width = sizeof(struct ModelSeed *);\n'
-                    'extern int extent[sizeof(void (*)(struct PrototypeOnly *))];\n')
-        self.assertEqual(guard._model_names(self.root), {"ModelSeed", "model_width", "extent"})
+                    'extern int extent[sizeof(void (*)(struct PrototypeOnly *))];\n'
+                    'extern int wrapped[sizeof(void ((*))(struct AlsoPrototypeOnly *))];\n'
+                    'extern int enum_extent[sizeof(enum { MODEL_WIDTH = 4 })];\n')
+        self.assertEqual(guard._model_names(self.root), {
+            "ModelSeed", "model_width", "extent", "wrapped", "MODEL_WIDTH", "enum_extent",
+        })
 
     def test_incrementing_relation_pointer_does_not_write_its_fields(self):
         self.append("managed_scan.c", "\nstatic BlockNumber\ninspect(RelOptInfo *rel)\n{\n"
@@ -1403,10 +1407,38 @@ spool(double rows)
                    "\t(rel->pages)++;\n\t(cost.total_cost)++;\n"))
         self.assert_flagged("writes rel->pages, an input", "writes cost ('cost.total_cost)++')")
 
+    def test_core_include_alias_cannot_leave_lakehouse_after_entering_it(self):
+        core = self.root / "src/include"
+        core.mkdir()
+        (self.lake / "stock").mkdir()
+        (core / "bridge").symlink_to(self.lake / "stock", target_is_directory=True)
+        (self.lake.parent / "neighbor.h").write_text('#include "lakehouse/lakehouse_fdw.h"\n')
+        self.append(guard.SHARED[1], '#include <bridge/../../neighbor.h>\n')
+        self.assert_flagged("includes bridge/../../neighbor.h, which is not one")
+
+    def test_bare_control_conditions_cannot_hide_prefix_writes(self):
+        self.write("managed_scan.c", MANAGED.replace("\tif (lakehouse_read_partial_shape",
+                   "\tif (rel->tuples) ++rel->pages;\n\tif (shape.workers) ++shape.workers;\n"
+                   "\tif (lakehouse_read_partial_shape"))
+        self.assert_flagged("writes rel->pages, an input", "writes the partial shape shape")
+
+    def test_splicing_does_not_join_separate_logical_directives(self):
+        self.append(guard.SHARED[1], 'extern int model_option;\n')
+        self.write("helpers.c", '#define UNUSED ' + '\\' * 2 + '\n\n#define model_option other_option\n')
+        self.assert_flagged("helpers.c:3: a macro is named like the model's model_option")
+
+    def test_macros_and_aggregates_cannot_hide_the_model_type(self):
+        self.append("managed_scan.c", "\n#define ReadAlias LakehouseReadCost\n")
+        self.assert_flagged("a macro names the LakehouseReadCost type")
+        self.write("managed_scan.c", MANAGED + "\nstatic Cost\nfabricate(void)\n{\n"
+                   "\tstruct Holder { LakehouseReadCost value; } holder = {{0, 1}};\n"
+                   "\treturn holder.value.total_cost;\n}\n")
+        self.assert_flagged("may not embed a LakehouseReadCost in an aggregate")
+
     def test_prefix_typedef_cast_and_grouped_pointer_are_distinct(self):
         self.assertEqual(list(guard.cost_writes('value = (++p)->total_cost;')), [])
         self.append("managed_scan.c", "\nstatic void\nupdate(Path *p)\n{\n"
-                    "\t(void) (Cost) ++p->total_cost;\n}\n")
+                    "\ttypedef double LocalCost;\n\t(void) (LocalCost) ++p->total_cost;\n}\n")
         self.assert_flagged("changes total_cost with '++'")
 
     def test_ignored_call_argument_does_not_hide_nested_cost_write(self):
