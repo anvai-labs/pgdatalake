@@ -1381,6 +1381,44 @@ spool(double rows)
         self.append(guard.SHARED[1], '#include <../backend/access/read_probe.h>\n')
         self.assert_flagged('includes ../backend/access/read_probe.h, which is not one')
 
+    def test_compound_literal_in_bound_does_not_split_a_prototype(self):
+        self.assertFalse(guard.has_call('extern bool sizes[sizeof((int[]){0})], size(int);', 'size'))
+        self.assertTrue(guard.has_call('int sizes[] = {0}, value = size(root);', 'size'))
+
+    def test_typeof_literal_and_implicit_static_initialization_are_fabrications(self):
+        self.append('managed_scan.c', '\nvoid make(void) { typedef __typeof__((LakehouseReadCost){0, 1}) Alias; '
+                    'Alias fabricated = {0, 1}; }\n')
+        self.assert_flagged('builds a LakehouseReadCost by hand')
+        self.write('managed_scan.c', MANAGED.replace(MADE, '\tstatic LakehouseReadCost cost;\n'
+                   '\t(void) lakehouse_read_cost(rel->rows, rel->pages);\n'))
+        self.assert_flagged('static storage')
+
+    def test_annotation_and_indirect_call_keep_file_scope_names(self):
+        self.append(guard.SHARED[1], 'static int option PG_USED_FOR_ASSERTS_ONLY = 1;\n'
+                    'extern int (*probe_fn)(unsigned long);\n'
+                    'extern char extent[sizeof((*probe_fn)(sizeof(struct ProbeTag *)))];\n'
+                    'extern int nested[sizeof(void (*[sizeof(struct Width *)])(struct Local *))];\n')
+        self.assertEqual(guard._model_names(self.root), {'option', 'probe_fn', 'extent', 'ProbeTag', 'Width', 'nested'})
+
+    def test_recursive_tag_includes_terminate_with_unresolved_name(self):
+        self.write('left.h', '#include "right.h"\n')
+        self.write('right.h', '#include "left.h"\n')
+        self.append(guard.SHARED[1], '#include "left.h"\nextern struct Unresolved *obj;\n')
+        isfile = os.path.isfile
+        def bounded(path):
+            self.assertLess(probe.call_count, 30)
+            return isfile(path)
+        with mock.patch.object(os.path, 'isfile', side_effect=bounded) as probe:
+            self.assertEqual(guard._model_names(self.root), {'Unresolved', 'obj'})
+
+    def test_core_path_can_pass_through_lakehouse_and_return_to_core(self):
+        core = self.root / 'src/include'
+        core.mkdir()
+        (core / 'safe.h').write_text('/* core */\n')
+        (core / 'bridge').symlink_to('../backend/access/lakehouse/../../../include', target_is_directory=True)
+        self.append(guard.SHARED[1], '#include <bridge/safe.h>\n')
+        self.assert_flagged('includes bridge/safe.h, which is not one')
+
     def test_stock_reaches_included_sources_outside_manifest(self):
         core = self.root / 'src/include'
         core.mkdir()
@@ -1408,6 +1446,8 @@ spool(double rows)
 
     def test_directive_is_not_an_expression_before_a_write(self):
         self.append('managed_scan.c', '\nvoid bump(Path *p) {\n#if 1\n(p->total_cost)++;\n#endif\n}\n')
+        self.assert_flagged("changes total_cost with '++'")
+        self.edit('managed_scan.c', '(p->total_cost)++;', '++(*p).total_cost;')
         self.assert_flagged("changes total_cost with '++'")
 
     def test_cost_arguments_and_unnamed_array_parameters_are_not_writes_or_objects(self):
@@ -1508,8 +1548,10 @@ spool(double rows)
     def test_include_search_preserves_angle_precedence(self):
         core = self.root / "src/include"
         core.mkdir()
-        self.assertEqual(list(guard.include_candidates(self.lake, self.root, 'lakehouse_fdw.h', False)),
-                         [str(self.lake / 'lakehouse_fdw.h')])
+        local = str(self.lake / 'lakehouse_fdw.h')
+        for header in ('lakehouse_fdw.h', local):
+            for quoted in (True, False):
+                self.assertEqual(list(guard.include_candidates(self.lake, self.root, header, quoted)), [local])
         (core / "lakehouse_fdw.h").write_text("/* no face dependency */\n")
         self.write(guard.SHARED[1], SHARED_H + '#include <lakehouse_fdw.h>\n')
         # Fork Meson sees the core namesake, but stock PGXS still sees the face.

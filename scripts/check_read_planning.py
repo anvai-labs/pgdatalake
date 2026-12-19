@@ -567,7 +567,7 @@ def is_postfix_increment(code, operator):
     # expression here; this also handles casts with opaque typedef names.
     if DECL_WORD.match(code[operator + 2:].lstrip()):
         return False
-    before = code[:operator].rstrip()
+    before = DIRECTIVE.sub(' ', code[:operator]).rstrip()
     if before.endswith("]"):
         return True
     if before.endswith(")"):
@@ -781,13 +781,15 @@ def check_model_values(name, code, found, problems, *, header=False):
                             f"LakehouseReadCost outside a function; a model value lives in "
                             f"the function that takes it from the model")
             continue
+        if re.search(r"\b(?:static|_Thread_local|thread_local|__thread)\b", statement + match.group()):
+            problems.append(f"{name}:{line_of(code, match.start())}: a model value cannot have static storage")
         if header:
             problems.append(f"{name}:{line_of(code, match.start())}: a header cannot hold a model value")
         end = code.find(";", match.end())
         if len(split_top_level(code[match.start():end if end >= 0 else len(code)], ",")) > 1:
             problems.append(f"{name}:{line_of(code, match.start())}: declares more than one "
                             f"LakehouseReadCost in one declaration; declare each on its own")
-    for match in list(BAD_INIT.finditer(initializers)) + list(COMPOUND_LITERAL.finditer(initializers)):
+    for match in list(BAD_INIT.finditer(initializers)) + list(COMPOUND_LITERAL.finditer(code)):
         problems.append(f"{name}:{line_of(code, match.start())}: builds a "
                         f"LakehouseReadCost by hand; only {MODEL} (read_planning.c) "
                         f"makes one")
@@ -933,12 +935,28 @@ def check_face(name, code, problems, model_names):
                 problems.append(f"{name}: {function} does not call {call} (read_planning.c)")
 
 
+def statement_start(body, offset):
+    """Find the current statement without splitting inside a compound literal."""
+    depth = 0
+    for at in range(offset - 1, -1, -1):
+        char = body[at]
+        if char == ';' and not depth:
+            return at + 1
+        if char == '}':
+            depth += 1
+        elif char == '{':
+            if not depth:
+                return at + 1
+            depth -= 1
+    return 0
+
+
 def has_call(body, name):
     """Recognize a call, not a block-local prototype under the same name."""
     body = re.sub(r"\b__extension__\b", " ", without_decl_attributes(body))
     for occurrence in re.finditer(rf"\b{name}\s*\(", body):
         offset = occurrence.start()
-        boundary = max(body.rfind(delimiter, 0, offset) for delimiter in ";{}") + 1
+        boundary = statement_start(body, offset)
         prefix = body[boundary:offset]
         parts = split_top_level(prefix, ",")
         declared = re.fullmatch(r"\s*(?:[^\W\d]\w*\s+)+(?:[*(]\s*)*", prefix)
@@ -1163,6 +1181,7 @@ def _declared_names(declaration):
 def header_declarations(code):
     """Collect declarations written in a header, without expanding macros."""
     text = DIRECTIVE.sub(" ", code)
+    text = re.sub(r"\bPG_USED_FOR_ASSERTS_ONLY\b", " ", text)
     references = set()
     text = without_decl_attributes(text, keep_operands=True)
     declarations, names = strip_braces(text, references)
@@ -1214,7 +1233,11 @@ def expression_tags(expression, names):
         chunks.append(expression[start:opener])
         after = expression[end:].lstrip()
         start = search = end
-        if after.startswith("("):
+        # In an abstract type the pointer has no designator. (*fn)(args)
+        # instead calls fn; declarations inside its arguments remain visible.
+        inner = expression[opener + 1:end - 1]
+        designator = re.match(r"[\s(*]*\*\s*([^\W\d]\w*)", inner)
+        if after.startswith("(") and (not designator or designator.group(1) in DECL_MODIFIERS):
             parameters = len(expression) - len(after)
             start = search = matching(expression, parameters, "(", ")")
     scan = "".join(chunks) + expression[start:]
@@ -1330,11 +1353,8 @@ def traverses_directory(path, directory):
         else:
             child = current / part
             if child.is_symlink():
-                target = child.readlink()
-                parts = target.parts
-                if target.is_absolute():
-                    current, parts = Path(parts[0]), parts[1:]
-                pending.extendleft(reversed(parts))
+                # An absolute target's first component resets the base on join.
+                pending.extendleft(reversed(child.readlink().parts))
             else:
                 current = child
         if current.is_relative_to(directory):
