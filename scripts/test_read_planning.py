@@ -1505,7 +1505,23 @@ spool(double rows)
         self.write('param.h', 'struct ProbeTag { int n; } *\n')
         self.write('other.h', '#define ProbeTag replacement\n')
         self.assertEqual([p for p in self.problems() if 'ProbeTag' in p], [])
-        # Wrapper calls with a space are still calls when no typedef is in view.
+        # A fragment inside a file-scope _Atomic or _Alignas operand is at file
+        # scope; inside a prototype in that operand it is not.
+        for helper, owned in (('extern _Atomic(\n#include "param.h"\n) helper_ptr;\n', False),
+                              ('extern _Alignas(\n#include "param.h"\n) char helper_bytes;\n', False),
+                              ('extern _Atomic(int (*)(\n#include "param.h"\n)) helper_callback;\n', True)):
+            with self.subTest(helper=helper):
+                self.write('helper.h', helper)
+                self.assertEqual(bool([p for p in self.problems() if 'ProbeTag' in p]), owned)
+        # An out-of-scope typedef does not turn a later wrapper call into a declaration.
+        self.write('managed_scan.c', MANAGED.replace('void\nlakehouse_managed_rel_size',
+            'static bool\nwrapper(bool b)\n{\n\treturn b;\n}\nvoid\nlakehouse_managed_rel_size').replace(
+            '(void) lakehouse_read_size(root, rel, &managed_sizer, rte);',
+            '{ typedef int wrapper; (void) sizeof(wrapper); }\n\t(void) 0;\n'
+            '\twrapper (lakehouse_read_size(root, rel, &managed_sizer, rte));'))
+        self.assertNotIn('managed_scan.c: lakehouse_managed_rel_size does not call lakehouse_read_size '
+                         '(read_planning.c)', self.problems())
+        # Wrapper calls with a space are still calls.
         original = '(void) lakehouse_read_size(root, rel, &managed_sizer, rte);'
         for wrapper in ('wrapper (', 'Assert ('):
             with self.subTest(wrapper=wrapper):

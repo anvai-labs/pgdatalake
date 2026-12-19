@@ -1260,10 +1260,7 @@ def has_call(body, name):
         # A lone identifier before '(' may be a wrapper call with whitespace,
         # not a type. Grouped declarators of a prototype require a type context.
         if re.fullmatch(r'\s*[^\W\d]\w*\s+\(\s*', prefix) and prefix.split('(')[0].strip() not in DECL_KEYWORDS:
-            word = prefix.split('(')[0].strip()
-            # A typedef name visible earlier in the body still declares.
-            typedef = re.search(rf"\btypedef\b[^;{{}}]*\b{re.escape(word)}\s*;", body[:offset])
-            declared = bool(typedef)
+            declared = False
         if not declared or re.match(r"\s*(?:if|while|for|switch|return|case|else|do|sizeof|_Alignof)\b", prefix):
             return True
     return False
@@ -1650,7 +1647,7 @@ def file_scope_includes(text, code):
     # Record definitions do not introduce block scope for member tags.
     statements = without_decl_attributes(statements, preserve_offsets=True, keep_operands=True)
     braces = re.finditer(rf'(?P<record>\b(?:struct|union|enum)(?:\s+{identifier_pattern(statements)})?\s*\{{)'
-                         r'|(?P<operand>\b(?:sizeof|_Alignof|alignof|__alignof__?|_Generic|(?:__)?typeof(?:__|_unqual)?)\s*\((?:\s*\()*)|[(){}]', statements)
+                         r'|(?P<operand>\b(?:sizeof|_Alignof|alignof|__alignof__?|_Generic|(?:__)?typeof(?:__|_unqual)?|_Atomic|_Alignas|alignas)\s*\((?:\s*\()*)|[(){}]', statements)
     brace = next(braces, None)
     scopes = [True]
     for spec in includes_of(text, code):

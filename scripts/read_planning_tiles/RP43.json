@@ -20,7 +20,7 @@
     },
     "prototype": {
       "reason": "A grouped prototype in a synthetic function is not an invocation.",
-      "status": "promoted",
+      "status": "deferred",
       "edits": [
         {
           "file": "managed_scan.c",
