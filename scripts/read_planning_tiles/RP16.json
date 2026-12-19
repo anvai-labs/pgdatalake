@@ -1,0 +1,18 @@
+{
+  "title": "Computed path receivers",
+  "severity": "Medium",
+  "issue": 443,
+  "cases": {
+    "offset": {
+      "reason": "A pointer offset and equivalent array index must expose the same direct cost write.",
+      "status": "promoted",
+      "edits": [{
+        "file": "managed_scan.c",
+        "probe": "\nvoid\nstep(Path *p)\n{\n\t++(p + 1)->total_cost;\n}\n",
+        "control": "\nvoid\nstep(Path *p)\n{\n\t++p[1].total_cost;\n}\n"
+      }],
+      "known": [],
+      "desired": ["managed_scan.c:39: changes total_cost with '++'; a path cost is set once, from the model's cost"]
+    }
+  }
+}

@@ -1,0 +1,41 @@
+{
+  "title": "Distinct member and inline function names",
+  "severity": "Low",
+  "issue": 443,
+  "cases": {
+    "member": {
+      "reason": "A fixture member shares the pricing function name without invoking it.",
+      "status": "deferred",
+      "edits": [
+        {
+          "file": "managed_scan.c",
+          "probe": "\nstatic int example_cb(int x) { return x; }\nvoid f(void) { struct { int (*lakehouse_read_cost)(int); } hooks = {example_cb}; hooks.lakehouse_read_cost(1); }\n",
+          "control": "\nstatic int example_cb(int x) { return x; }\nvoid f(void) { struct { int (*probe_cost)(int); } hooks = {example_cb}; hooks.probe_cost(1); }\n"
+        }
+      ],
+      "known": [
+        "managed_scan.c:37: calls lakehouse_read_cost with ['1'], not a relation's own x->rows and x->pages"
+      ],
+      "desired": []
+    },
+    "inline": {
+      "reason": "A GNU inline specifier is not the model function name.",
+      "status": "promoted",
+      "edits": [
+        {
+          "file": "read_planning.h",
+          "probe": "static __inline__ int (ReviewTag)(void) { return 0; }\n",
+          "control": "static inline int (ReviewTag)(void) { return 0; }\n"
+        },
+        {
+          "file": "other.h",
+          "text": "#define ReviewTag ReplacementTag\n#include \"read_planning.h\"\n"
+        }
+      ],
+      "known": [],
+      "desired": [
+        "other.h:1: a macro is named like the model's ReviewTag; a use of that name would not reach the model"
+      ]
+    }
+  }
+}

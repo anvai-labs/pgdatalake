@@ -1,0 +1,39 @@
+{
+  "title": "Required calls",
+  "severity": "Medium",
+  "issue": 443,
+  "cases": {
+    "member": {
+      "reason": "A same-named member in a fixture is not the model.",
+      "status": "promoted",
+      "edits": [
+        {
+          "file": "managed_scan.c",
+          "replace": "lakehouse_read_size(",
+          "probe": "hooks.lakehouse_read_size(",
+          "control": "hooks.other_size("
+        }
+      ],
+      "known": [],
+      "desired": [
+        "managed_scan.c: lakehouse_managed_rel_size does not call lakehouse_read_size (read_planning.c)"
+      ]
+    },
+    "group": {
+      "reason": "A parenthesized direct call in a fixture is still a call.",
+      "status": "promoted",
+      "edits": [
+        {
+          "file": "managed_scan.c",
+          "replace": "lakehouse_read_size(",
+          "probe": "(lakehouse_read_size)(",
+          "control": "lakehouse_read_size("
+        }
+      ],
+      "known": [
+        "managed_scan.c: lakehouse_managed_rel_size does not call lakehouse_read_size (read_planning.c)"
+      ],
+      "desired": []
+    }
+  }
+}

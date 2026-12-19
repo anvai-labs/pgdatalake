@@ -1,0 +1,22 @@
+{
+  "title": "Pointer movement",
+  "severity": "Low",
+  "issue": 443,
+  "cases": {
+    "postfix": {
+      "reason": "Postfix movement of a fixture pointer does not mutate its shape.",
+      "status": "promoted",
+      "edits": [
+        {
+          "file": "managed_scan.c",
+          "probe": "\nvoid\nprobe(LakehousePartialShape *p)\n{\n\tp++;\n}\n",
+          "control": "\nvoid\nprobe(LakehousePartialShape *p)\n{\n\t++p;\n}\n"
+        }
+      ],
+      "known": [
+        "probe: writes the partial shape p ('p++'); only lakehouse_read_partial_shape fills it"
+      ],
+      "desired": []
+    }
+  }
+}

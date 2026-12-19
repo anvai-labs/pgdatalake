@@ -1,0 +1,53 @@
+{
+  "title": "Tags inside indirect calls and fragments",
+  "severity": "Low",
+  "issue": 443,
+  "cases": {
+    "group": {
+      "reason": "A grouped fixture designator resembles an abstract prototype and hides a tag.",
+      "status": "promoted",
+      "edits": [
+        {
+          "file": "read_planning.h",
+          "probe": "extern int (*fn)(void *);\nextern char extent[sizeof((*(&fn))((struct Fresh *)0))];\n",
+          "control": "extern int (*fn)(void *);\nextern char extent[sizeof((*fn)((struct Fresh *)0))];\n"
+        },
+        {
+          "file": "other.h",
+          "text": "#define Fresh replacement\n"
+        }
+      ],
+      "known": [],
+      "desired": [
+        "other.h:1: a macro is named like the model's Fresh; a use of that name would not reach the model"
+      ]
+    },
+    "fragment": {
+      "reason": "A fixture imports a fragment inside sizeof rather than an entire header.",
+      "status": "promoted",
+      "edits": [
+        {
+          "file": "tag_fragment.h",
+          "text": "struct ImportTag *\n"
+        },
+        {
+          "file": "helper.h",
+          "probe": "extern char b[sizeof(\n#include \"tag_fragment.h\"\n)];\n",
+          "control": "extern char b[sizeof(\nstruct ImportTag *\n)];\n"
+        },
+        {
+          "file": "read_planning.h",
+          "text": "#include \"helper.h\"\nextern struct ImportTag *model_obj;\n"
+        },
+        {
+          "file": "other.h",
+          "text": "#define ImportTag replacement\n"
+        }
+      ],
+      "known": [
+        "other.h:1: a macro is named like the model's ImportTag; a use of that name would not reach the model"
+      ],
+      "desired": []
+    }
+  }
+}

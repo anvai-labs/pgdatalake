@@ -1,0 +1,61 @@
+{
+  "title": "Tag imports through declaration fragments",
+  "severity": "Low",
+  "issue": 443,
+  "cases": {
+    "packed": {
+      "reason": "An attributed fixture record loses a member tag import.",
+      "status": "promoted",
+      "edits": [
+        {
+          "file": "read_planning.h",
+          "text": "#include \"owner.h\"\nextern struct NewTag *model_hook;\n"
+        },
+        {
+          "file": "other.h",
+          "text": "#define NewTag substitute\n"
+        },
+        {
+          "file": "member.h",
+          "text": "struct NewTag *field;\n"
+        },
+        {
+          "file": "owner.h",
+          "probe": "struct __attribute__((packed)) Owner {\n#include \"member.h\"\n};\n",
+          "control": "struct Owner {\n#include \"member.h\"\n};\n"
+        }
+      ],
+      "known": [
+        "other.h:1: a macro is named like the model's NewTag; a use of that name would not reach the model"
+      ],
+      "desired": []
+    },
+    "prototype": {
+      "reason": "A header included as a parameter is treated as file scope in the fixture.",
+      "status": "promoted",
+      "edits": [
+        {
+          "file": "read_planning.h",
+          "text": "#include \"owner.h\"\nextern struct NewTag *model_hook;\n"
+        },
+        {
+          "file": "other.h",
+          "text": "#define NewTag substitute\n"
+        },
+        {
+          "file": "member.h",
+          "text": "struct Owner { struct NewTag *field; } *param"
+        },
+        {
+          "file": "owner.h",
+          "probe": "extern void use(\n#include \"member.h\"\n);\n",
+          "control": "extern void use(\nstruct Owner { struct NewTag *field; } *param\n);\n"
+        }
+      ],
+      "known": [],
+      "desired": [
+        "other.h:1: a macro is named like the model's NewTag; a use of that name would not reach the model"
+      ]
+    }
+  }
+}

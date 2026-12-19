@@ -1,0 +1,38 @@
+{
+  "title": "Null preprocessing directives",
+  "severity": "Medium",
+  "issue": 443,
+  "cases": {
+    "call": {
+      "reason": "Null directives split a synthetic wrong-argument call; the ordinary spelling is rejected.",
+      "status": "promoted",
+      "edits": [
+        {
+          "file": "managed_scan.c",
+          "replace": "\tLakehouseReadCost cost = lakehouse_read_cost(rel->rows, rel->pages);\n",
+          "probe": "\tLakehouseReadCost cost = lakehouse_read_cost(rel->rows, rel->pages);\ncost\n#\n= lakehouse_read_cost\n#\n(0, 0);\n",
+          "control": "\tLakehouseReadCost cost = lakehouse_read_cost(rel->rows, rel->pages);\n\n\ncost = lakehouse_read_cost (0, 0);\n"
+        }
+      ],
+      "known": [],
+      "desired": [
+        "managed_scan.c:13: calls lakehouse_read_cost with ['0', '0'], not a relation's own x->rows and x->pages"
+      ]
+    },
+    "write": {
+      "reason": "A null directive splits a synthetic cost assignment; the ordinary spelling is rejected.",
+      "status": "promoted",
+      "edits": [
+        {
+          "file": "managed_scan.c",
+          "probe": "\nvoid f(Path *p) { p->total_cost\n#\n= 0; }\n",
+          "control": "\nvoid f(Path *p) { p->total_cost = 0; }\n"
+        }
+      ],
+      "known": [],
+      "desired": [
+        "managed_scan.c:36: sets total_cost from '0', not from the model's cost"
+      ]
+    }
+  }
+}

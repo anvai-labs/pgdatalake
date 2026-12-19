@@ -1,0 +1,69 @@
+{
+  "title": "Directive lines that produce no text",
+  "severity": "Medium",
+  "issue": 443,
+  "cases": {
+    "elifdef": {
+      "reason": "A C23 conditional between a cost member and its assignment.",
+      "status": "promoted",
+      "edits": [
+        {
+          "file": "managed_scan.c",
+          "probe": "\nvoid f(Path *p) { p->total_cost\n#ifdef A\n#elifdef B\n#endif\n= 0; }\n",
+          "control": "\nvoid f(Path *p) { p->total_cost\n#ifdef A\n#elif defined(B)\n#endif\n= 0; }\n"
+        }
+      ],
+      "known": [],
+      "desired": [
+        "managed_scan.c:36: sets total_cost from '0', not from the model's cost"
+      ]
+    },
+    "warning": {
+      "reason": "A diagnostic directive between a cost member and its assignment.",
+      "status": "promoted",
+      "edits": [
+        {
+          "file": "managed_scan.c",
+          "probe": "\nvoid f(Path *p) { p->total_cost\n#warning \"w\"\n= 0; }\n",
+          "control": "\nvoid f(Path *p) { p->total_cost\n#if 1\n#endif\n= 0; }\n"
+        }
+      ],
+      "known": [],
+      "desired": [
+        "managed_scan.c:36: sets total_cost from '0', not from the model's cost"
+      ]
+    },
+    "ident": {
+      "reason": "An ident directive between a cost member and its assignment.",
+      "status": "promoted",
+      "edits": [
+        {
+          "file": "managed_scan.c",
+          "probe": "\nvoid f(Path *p) { p->total_cost\n#ident \"v\"\n= 0; }\n",
+          "control": "\nvoid f(Path *p) { p->total_cost\n#if 1\n#endif\n= 0; }\n"
+        }
+      ],
+      "known": [],
+      "desired": [
+        "managed_scan.c:36: sets total_cost from '0', not from the model's cost"
+      ]
+    },
+    "input": {
+      "reason": "A C23 conditional between a model input and its write.",
+      "status": "promoted",
+      "edits": [
+        {
+          "file": "managed_scan.c",
+          "probe": "rel->rows\n#ifdef A\n#elifdef B\n#endif\n*= 2;\n\tLakehouseReadCost cost = lakehouse_read_cost(rel->rows, rel->pages);\n",
+          "control": "rel->rows\n#ifdef A\n#elif defined(B)\n#endif\n*= 2;\n\tLakehouseReadCost cost = lakehouse_read_cost(rel->rows, rel->pages);\n",
+          "replace": "\tLakehouseReadCost cost = lakehouse_read_cost(rel->rows, rel->pages);\n"
+        }
+      ],
+      "known": [],
+      "desired": [
+        "managed_scan.c:10: writes rel->rows, an input of lakehouse_read_cost; the model reads the relation's own estimate",
+        "managed_scan.c:10: writes rel->rows, an input of lakehouse_read_cost; the model reads the relation's own estimate"
+      ]
+    }
+  }
+}

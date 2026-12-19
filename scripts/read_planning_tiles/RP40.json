@@ -1,0 +1,82 @@
+{
+  "title": "Expression and identifier boundaries",
+  "severity": "Low",
+  "issue": 443,
+  "cases": {
+    "fragment": {
+      "reason": "A grouped arithmetic expression encloses a synthetic include.",
+      "status": "promoted",
+      "edits": [
+        {
+          "file": "read_planning.h",
+          "text": "#include \"bridge.h\"\nextern struct ImportedTag *model_obj;\n"
+        },
+        {
+          "file": "other.h",
+          "text": "#define ImportedTag Unrelated\n"
+        },
+        {
+          "file": "part.h",
+          "text": "struct ImportedTag *\n"
+        },
+        {
+          "file": "bridge.h",
+          "probe": "extern char extent[(1 + sizeof(\n#include \"part.h\"\n))];\n",
+          "control": "extern char extent[(1 + sizeof(struct ImportedTag *))];\n"
+        }
+      ],
+      "known": [
+        "other.h:1: a macro is named like the model's ImportedTag; a use of that name would not reach the model"
+      ],
+      "desired": []
+    },
+    "price": {
+      "reason": "Whitespace in a synthetic price is not a change in provenance.",
+      "status": "promoted",
+      "edits": [
+        {
+          "file": "managed_scan.c",
+          "probe": "\tpath->total_cost = cost . total_cost;\n",
+          "control": "\tpath->total_cost = cost.total_cost;\n",
+          "replace": "\tpath->total_cost = cost.total_cost;\n"
+        }
+      ],
+      "known": [
+        "managed_scan.c:13: sets total_cost from 'cost . total_cost', not from the model's cost"
+      ],
+      "desired": []
+    },
+    "constructor": {
+      "reason": "Whitespace in an FDW price does not change its origin.",
+      "status": "promoted",
+      "edits": [
+        {
+          "file": "fdw_plan.c",
+          "probe": "cost . total_cost,",
+          "control": "cost.total_cost,",
+          "replace": "cost.total_cost,"
+        }
+      ],
+      "known": [
+        "fdw_plan.c:17: passes create_foreignscan_path costs ['cost.startup_cost', 'cost . total_cost'], not the model's cost"
+      ],
+      "desired": []
+    },
+    "mark": {
+      "reason": "A combining mark joins a fixture typedef prefix to the model spelling.",
+      "status": "deferred",
+      "edits": [
+        {
+          "file": "managed_scan.c",
+          "probe": "\ntypedef int q\u0301LakehouseReadCost;\nvoid\nprobe(void)\n{\n q\u0301LakehouseReadCost p = {0};\n}\n",
+          "control": "\ntypedef int qxLakehouseReadCost;\nvoid\nprobe(void)\n{\n qxLakehouseReadCost p = {0};\n}\n"
+        }
+      ],
+      "known": [
+        "managed_scan.c:40: builds a LakehouseReadCost by hand; only lakehouse_read_cost (read_planning.c) makes one",
+        "probe: writes p ('p ='), and a LakehouseReadCost is assigned only by = lakehouse_read_cost(...)"
+      ],
+      "desired": []
+    }
+  }
+}

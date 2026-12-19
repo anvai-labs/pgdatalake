@@ -10,10 +10,13 @@ on:
 
 jobs:
   sentinel:
-    name: ${{ github.event_name == 'push' && 'contract-smoke' || 'sentinel' }}
+    name: ${{ github.event_name == 'pull_request' && 'sentinel' || github.event_name == 'push' && 'contract-smoke' || 'manual-docs' }}
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
+        with:
+          # A pull_request checkout is the merge commit; include its base parent.
+          fetch-depth: ${{ github.event_name == 'pull_request' && 2 || 1 }}
       - name: Check shared source list and PostgreSQL sync fixtures
         if: github.event_name == 'push'
         run: |
@@ -30,6 +33,18 @@ jobs:
           python3 -B -m unittest discover -s scripts -p test_markdown_blocks.py -v
           python3 -B -m unittest discover -s scripts -p test_spec_paths.py -v
           python3 scripts/check_spec_paths.py
+      - name: Check both table faces plan reads through the shared model
+        run: |
+          python3 -B -m unittest discover -s scripts -p test_read_planning.py -v
+          python3 -B scripts/check_read_planning.py
+          python3 -B -m unittest discover -s scripts -p test_read_planning_ratchet.py -v
+      - name: Reject growth or reopening of read-planning exceptions
+        if: github.event_name == 'pull_request'
+        # The merge commit's first parent is the target branch tip this PR is
+        # tested against; fetch-depth 2 above provides it.
+        run: |
+          BASE_SHA=$(git rev-parse HEAD^1)
+          python3 -B scripts/check_read_planning_ratchet.py --base "$BASE_SHA"
       - name: Check pinned performance receipt rules
         if: github.event_name != 'push'
         run: |

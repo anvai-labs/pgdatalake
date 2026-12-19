@@ -1,0 +1,38 @@
+{
+  "title": "Prototype parameters and cast receivers",
+  "severity": "Medium",
+  "issue": 443,
+  "cases": {
+    "parameter": {
+      "reason": "A synthetic prototype parameter is not a call.",
+      "status": "deferred",
+      "edits": [
+        {
+          "file": "managed_scan.c",
+          "probe": "extern void take_sizer(bool lakehouse_read_size(PlannerInfo *, RelOptInfo *, const LakehouseReadSizer *, void *));",
+          "control": "extern void take_sizer(bool unrelated(PlannerInfo *, RelOptInfo *, const LakehouseReadSizer *, void *));",
+          "replace": "(void) lakehouse_read_size(root, rel, &managed_sizer, rte);"
+        }
+      ],
+      "known": [],
+      "desired": [
+        "managed_scan.c: lakehouse_managed_rel_size does not call lakehouse_read_size (read_planning.c)"
+      ]
+    },
+    "receiver": {
+      "reason": "A redundant cast in a synthetic helper hides a prefix write.",
+      "status": "deferred",
+      "edits": [
+        {
+          "file": "managed_scan.c",
+          "probe": "\nstatic void probe(Path *p) { ++((Path *) p)->total_cost; }\n",
+          "control": "\nstatic void probe(Path *p) { ++p->total_cost; }\n"
+        }
+      ],
+      "known": [],
+      "desired": [
+        "managed_scan.c:36: changes total_cost with '++'; a path cost is set once, from the model's cost"
+      ]
+    }
+  }
+}

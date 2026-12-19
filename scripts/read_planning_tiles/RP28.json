@@ -1,0 +1,37 @@
+{
+  "title": "Indexed shapes and interrupted pricing calls",
+  "severity": "Medium",
+  "issue": 443,
+  "cases": {
+    "index": {
+      "reason": "A prefix write through an index changes a member, not the pointer.",
+      "status": "promoted",
+      "edits": [
+        {
+          "file": "managed_scan.c",
+          "probe": "\nstatic void\nprobe(LakehousePartialShape *p)\n{\n\t++p[0].workers;\n}\n",
+          "control": "\nstatic void\nprobe(LakehousePartialShape *p)\n{\n\t++p->workers;\n}\n"
+        }
+      ],
+      "known": [],
+      "desired": [
+        "probe: writes the partial shape p ('++p'); only lakehouse_read_partial_shape fills it"
+      ]
+    },
+    "price": {
+      "reason": "Conditional directive tokens must not interrupt a direct pricing call.",
+      "status": "promoted",
+      "edits": [
+        {
+          "file": "managed_scan.c",
+          "probe": "\nstatic void\nf(RelOptInfo *rel)\n{\n\t(void) lakehouse_read_cost\n#if 1\n(0, 0)\n#endif\n;\n}\n",
+          "control": "\nstatic void\nf(RelOptInfo *rel)\n{\n\t(void) lakehouse_read_cost(0, 0);\n}\n"
+        }
+      ],
+      "known": [],
+      "desired": [
+        "managed_scan.c:39: calls lakehouse_read_cost with ['0', '0'], not a relation's own x->rows and x->pages"
+      ]
+    }
+  }
+}

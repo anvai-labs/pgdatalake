@@ -394,6 +394,8 @@ jobs:
           # the leader's exported plan; one catalog load per scan
           python3 src/test/lakehouse/fixtures/fdw-parallel-check.py
           python3 src/test/lakehouse/fixtures/managed-parallel-check.py
+          # shared read planning: both faces sized and priced by one model
+          python3 src/test/lakehouse/fixtures/read-planning-check.py
           # appendrel members (UNION ALL arms, inheritance children) read through
           # the serial managed CustomScan with their own projection and pruning
           python3 src/test/lakehouse/fixtures/managed-appendrel-scan-check.py

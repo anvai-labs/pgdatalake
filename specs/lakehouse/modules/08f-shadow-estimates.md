@@ -129,9 +129,11 @@ evidence, keep the ordinary native path. PostgreSQL can estimate relational
 rows and groups from ANALYZE independently of this physical I/O estimate.
 The portable reader can present expected operations and bytes to any host,
 which can then price them for its deployment. This qualification exercises
-the forecast outside the serving planner. The current managed CustomPath still
-applies its 0.9 factor to PostgreSQL page and tuple costs.
-[Managed path costing](../../../src/backend/access/lakehouse/managed_scan.c) · [Statistics sources](06d-planner-statistics-sources.md) · [Reader and host dependencies](02f-file-reader-dispatch.md#delivery-dependencies)
+the forecast outside the serving planner. The serving planner prices a managed
+read, like a foreign one, with the shared read model
+(`10·pages + 10·rows·cpu_operator_cost`; spec 22, "Read planning"), not with
+this forecast.
+[Shared read model](../../../src/backend/access/lakehouse/read_planning.c) · [Statistics sources](06d-planner-statistics-sources.md) · [Reader and host dependencies](02f-file-reader-dispatch.md#delivery-dependencies)
 
 ## Whole-file forecast and partial demand
 

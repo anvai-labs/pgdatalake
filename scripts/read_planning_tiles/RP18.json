@@ -1,0 +1,28 @@
+{
+  "title": "Prototype-local type definitions",
+  "severity": "Medium",
+  "issue": 443,
+  "cases": {
+    "local": {
+      "reason": "A prototype tag definition does not escape into the model namespace.",
+      "status": "promoted",
+      "edits": [
+        {"file":"read_planning.h", "probe":"extern char probe[sizeof(int (*)(struct ReviewTag { int n; } *))];\n", "control":"extern char probe[sizeof(int (*)(struct ReviewTag *))];\n"},
+        {"file":"other.h", "text":"#define ReviewTag Replacement\n"}
+      ],
+      "known": ["other.h:1: a macro is named like the model's ReviewTag; a use of that name would not reach the model"],
+      "desired": []
+    },
+    "import": {
+      "reason": "An imported prototype tag does not predeclare a later file-scope tag.",
+      "status": "promoted",
+      "edits": [
+        {"file":"probe_tags.h", "probe":"extern char probe[sizeof(int (*)(struct ReviewTag { int n; } *))];\n", "control":"extern char probe[sizeof(int (*)(struct ReviewTag *))];\n"},
+        {"file":"read_planning.h", "text":"#include \"probe_tags.h\"\nextern struct ReviewTag *review_hook;\n"},
+        {"file":"other.h", "text":"#define ReviewTag Replacement\n"}
+      ],
+      "known": [],
+      "desired": ["other.h:1: a macro is named like the model's ReviewTag; a use of that name would not reach the model"]
+    }
+  }
+}

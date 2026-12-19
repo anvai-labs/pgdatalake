@@ -1,0 +1,22 @@
+{
+  "title": "Nested declarators and indices",
+  "severity": "Medium",
+  "issue": 443,
+  "cases": {
+    "pointer": {
+      "reason": "A grouped pointer can have a by-value sibling.",
+      "status": "promoted",
+      "edits": [
+        {
+          "file": "managed_scan.c",
+          "probe": "\nstatic LakehouseReadCost (*ref), fabricated = {0, 42};\n",
+          "control": "\nstatic LakehouseReadCost *ref, fabricated = {0, 42};\n"
+        }
+      ],
+      "known": [],
+      "desired": [
+        "managed_scan.c:36: declares more than one LakehouseReadCost in one declaration; declare each on its own"
+      ]
+    }
+  }
+}

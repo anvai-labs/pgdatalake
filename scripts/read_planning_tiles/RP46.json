@@ -1,0 +1,109 @@
+{
+  "title": "Unbraced loop bodies and loop-header records",
+  "severity": "Medium",
+  "issue": 443,
+  "cases": {
+    "call": {
+      "reason": "A shadow covers an unbraced if/else loop body.",
+      "status": "promoted",
+      "edits": [
+        {
+          "file": "managed_scan.c",
+          "replace": "void\nlakehouse_managed_rel_size",
+          "text": "static bool fallback(PlannerInfo *r, RelOptInfo *l, const LakehouseReadSizer *s, void *v) { return false; }\nvoid\nlakehouse_managed_rel_size"
+        },
+        {
+          "file": "managed_scan.c",
+          "probe": "for (bool (*lakehouse_read_size)(PlannerInfo *, RelOptInfo *, const LakehouseReadSizer *, void *) = fallback; rte; rte = NULL)\n\tif (!rel)\n\t{\n\t\t(void) 0;\n\t}\n\telse\n\t\t(void) lakehouse_read_size(root, rel, &managed_sizer, rte);",
+          "control": "for (bool (*lakehouse_read_size)(PlannerInfo *, RelOptInfo *, const LakehouseReadSizer *, void *) = fallback; rte; rte = NULL)\n\t{ if (!rel)\n\t{\n\t\t(void) 0;\n\t}\n\telse\n\t\t(void) lakehouse_read_size(root, rel, &managed_sizer, rte); }",
+          "replace": "(void) lakehouse_read_size(root, rel, &managed_sizer, rte);"
+        }
+      ],
+      "known": [],
+      "desired": [
+        "managed_scan.c: lakehouse_managed_rel_size does not call lakehouse_read_size (read_planning.c)"
+      ]
+    },
+    "nested": {
+      "reason": "A shadow covers a nested unbraced loop body.",
+      "status": "promoted",
+      "edits": [
+        {
+          "file": "managed_scan.c",
+          "replace": "void\nlakehouse_managed_rel_size",
+          "text": "static bool fallback(PlannerInfo *r, RelOptInfo *l, const LakehouseReadSizer *s, void *v) { return false; }\nvoid\nlakehouse_managed_rel_size"
+        },
+        {
+          "file": "managed_scan.c",
+          "probe": "for (bool (*lakehouse_read_size)(PlannerInfo *, RelOptInfo *, const LakehouseReadSizer *, void *) = fallback; rte; rte = NULL)\n\tfor (int i = 0; i < 1; i++) (void) lakehouse_read_size(root, rel, &managed_sizer, rte);",
+          "control": "for (bool (*lakehouse_read_size)(PlannerInfo *, RelOptInfo *, const LakehouseReadSizer *, void *) = fallback; rte; rte = NULL)\n\t{ for (int i = 0; i < 1; i++) (void) lakehouse_read_size(root, rel, &managed_sizer, rte); }",
+          "replace": "(void) lakehouse_read_size(root, rel, &managed_sizer, rte);"
+        }
+      ],
+      "known": [],
+      "desired": [
+        "managed_scan.c: lakehouse_managed_rel_size does not call lakehouse_read_size (read_planning.c)"
+      ]
+    },
+    "source": {
+      "reason": "A loop-local shadow covers an unbraced else branch.",
+      "status": "promoted",
+      "edits": [
+        {
+          "file": "managed_scan.c",
+          "probe": "\nstruct Fake { Cost startup_cost; Cost total_cost; };\nextern void fill_fake(struct Fake *fake);\nstatic void\nprobe(RelOptInfo *rel, Path *path, int flag)\n{\n\tLakehouseReadCost cost = lakehouse_read_cost(rel->rows, rel->pages);\n\tfor (struct Fake cost; fill_fake(&cost), flag; flag--)\n\tif (!rel)\n\t{\n\t\t(void) 0;\n\t}\n\telse\n\t\tpath->total_cost = cost.total_cost;\n}\n",
+          "control": "\nstruct Fake { Cost startup_cost; Cost total_cost; };\nextern void fill_fake(struct Fake *fake);\nstatic void\nprobe(RelOptInfo *rel, Path *path, int flag)\n{\n\tLakehouseReadCost cost = lakehouse_read_cost(rel->rows, rel->pages);\n\tfor (struct Fake cost; fill_fake(&cost), flag; flag--)\n\t{ if (!rel)\n\t{\n\t\t(void) 0;\n\t}\n\telse\n\t\tpath->total_cost = cost.total_cost; }\n}\n"
+        }
+      ],
+      "known": [],
+      "desired": [
+        "managed_scan.c:48: sets total_cost from 'cost.total_cost', but cost is no LakehouseReadCost this function takes from the model"
+      ]
+    },
+    "price": {
+      "reason": "A loop-local model value covers an unbraced else branch.",
+      "status": "promoted",
+      "edits": [
+        {
+          "file": "managed_scan.c",
+          "probe": "\nstatic void\nprobe(RelOptInfo *rel, Path *path, int flag)\n{\n\tfor (LakehouseReadCost c = lakehouse_read_cost(rel->rows, rel->pages); flag; flag--)\n\tif (!rel)\n\t{\n\t\t(void) 0;\n\t}\n\telse\n\t\tpath->total_cost = c.total_cost;\n}\n",
+          "control": "\nstatic void\nprobe(RelOptInfo *rel, Path *path, int flag)\n{\n\tfor (LakehouseReadCost c = lakehouse_read_cost(rel->rows, rel->pages); flag; flag--)\n\t{ if (!rel)\n\t{\n\t\t(void) 0;\n\t}\n\telse\n\t\tpath->total_cost = c.total_cost; }\n}\n"
+        }
+      ],
+      "known": [
+        "managed_scan.c:45: sets total_cost from 'c.total_cost', but c is no LakehouseReadCost this function takes from the model"
+      ],
+      "desired": []
+    },
+    "record": {
+      "reason": "A record in a loop header does not close the enclosing block.",
+      "status": "promoted",
+      "edits": [
+        {
+          "file": "managed_scan.c",
+          "probe": "\nstatic void\nprobe(RelOptInfo *rel, Path *path, int flag)\n{\n\tLakehouseReadCost cost = lakehouse_read_cost(rel->rows, rel->pages);\n\tint i;\n\t{\n\t\tstatic const struct { Cost startup_cost; Cost total_cost; } cost;\n\t\tfor (i = (int) sizeof(struct { int n; }); i < flag; i++)\n\t\t\t;\n\t\tpath->total_cost = cost.total_cost;\n\t}\n}\n",
+          "control": "\nstatic void\nprobe(RelOptInfo *rel, Path *path, int flag)\n{\n\tLakehouseReadCost cost = lakehouse_read_cost(rel->rows, rel->pages);\n\tint i;\n\t{\n\t\tstatic const struct { Cost startup_cost; Cost total_cost; } cost;\n\t\tfor (i = 0; i < flag; i++)\n\t\t\t;\n\t\tpath->total_cost = cost.total_cost;\n\t}\n}\n"
+        }
+      ],
+      "known": [],
+      "desired": [
+        "managed_scan.c:45: sets total_cost from 'cost.total_cost', but cost is no LakehouseReadCost this function takes from the model"
+      ]
+    },
+    "outer": {
+      "reason": "A record in a loop header does not end the function scope.",
+      "status": "promoted",
+      "edits": [
+        {
+          "file": "managed_scan.c",
+          "probe": "\nstatic void\nprobe(RelOptInfo *rel, Path *path, int flag)\n{\n\tLakehouseReadCost cost = lakehouse_read_cost(rel->rows, rel->pages);\n\tint i;\n\tfor (i = (int) sizeof(struct { int n; }); i < flag; i++)\n\t\t;\n\tpath->total_cost = cost.total_cost;\n}\n",
+          "control": "\nstatic void\nprobe(RelOptInfo *rel, Path *path, int flag)\n{\n\tLakehouseReadCost cost = lakehouse_read_cost(rel->rows, rel->pages);\n\tint i;\n\tfor (i = 0; i < flag; i++)\n\t\t;\n\tpath->total_cost = cost.total_cost;\n}\n"
+        }
+      ],
+      "known": [
+        "managed_scan.c:43: sets total_cost from 'cost.total_cost', but cost is no LakehouseReadCost this function takes from the model"
+      ],
+      "desired": []
+    }
+  }
+}

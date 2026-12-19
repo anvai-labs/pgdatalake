@@ -1,0 +1,61 @@
+{
+  "title": "Include fragments in type expressions",
+  "severity": "Low",
+  "issue": 443,
+  "cases": {
+    "parameter": {
+      "reason": "A synthetic include forms an abstract prototype parameter.",
+      "status": "promoted",
+      "edits": [
+        {
+          "file": "read_planning.h",
+          "text": "#include \"helper.h\"\nextern struct ProbeTag *model_hook;\n"
+        },
+        {
+          "file": "other.h",
+          "text": "#define ProbeTag replacement\n"
+        },
+        {
+          "file": "param.h",
+          "text": "struct ProbeTag { int n; } *\n"
+        },
+        {
+          "file": "helper.h",
+          "probe": "extern __typeof__(int (*)(\n#include \"param.h\"\n)) helper_callback;\n",
+          "control": "extern __typeof__(int (*)(struct ProbeTag { int n; } *)) helper_callback;\n"
+        }
+      ],
+      "known": [],
+      "desired": [
+        "other.h:1: a macro is named like the model's ProbeTag; a use of that name would not reach the model"
+      ]
+    },
+    "cast": {
+      "reason": "A synthetic include forms a cast inside sizeof.",
+      "status": "promoted",
+      "edits": [
+        {
+          "file": "read_planning.h",
+          "text": "#include \"helper.h\"\nextern struct ProbeTag *model_hook;\n"
+        },
+        {
+          "file": "other.h",
+          "text": "#define ProbeTag replacement\n"
+        },
+        {
+          "file": "tag.h",
+          "text": "struct ProbeTag *\n"
+        },
+        {
+          "file": "helper.h",
+          "probe": "extern char b[sizeof((\n#include \"tag.h\"\n)0)];\n",
+          "control": "extern char b[sizeof((struct ProbeTag *)0)];\n"
+        }
+      ],
+      "known": [
+        "other.h:1: a macro is named like the model's ProbeTag; a use of that name would not reach the model"
+      ],
+      "desired": []
+    }
+  }
+}

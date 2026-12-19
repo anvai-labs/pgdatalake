@@ -334,6 +334,15 @@ managed table's count is rewritten only in its direct shape; through a
 pulled-up subquery it is an ordinary scan, sized and handed the planner's
 answer as any scan.
 
+2026-12-18 UTC · [One read-planning model for both table faces](22-managed-vs-fdw-shapes.md#read-planning-one-model-two-owners-2026-12-17).
+Managed tables and their foreign twins are now sized and costed by one
+shared model. On the SF10 rig, the plans of q60, q68 and q72 now match the
+foreign face's; before, 14, 88 and 60 plan lines differed. Managed q60 went
+from 2.6× to 1.4× the foreign time and q72 from 2.9× to 1.2×, because
+their Gathers now launch workers. q22, q30 and q68 keep their gaps:
+execution-side causes with their own slices.
+[Rig receipt](modules/fixtures/read-planning-faces.md).
+
 2026-12-15 UTC · [Correlated-aggregate pullup through query wrappers (#356)](https://github.com/anvai-labs/pgdatalake/pull/356).
 After a statement-wide volatility check, the rewrite descends through
 wrappers with one subquery in `FROM` and no `WHERE` clause of their own.

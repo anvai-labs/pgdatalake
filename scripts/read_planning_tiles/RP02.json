@@ -1,0 +1,49 @@
+{
+  "title": "Alignment and tag ownership",
+  "severity": "Medium",
+  "issue": 443,
+  "cases": {
+    "local": {
+      "reason": "Leading alignment hides a fixture-only tag collision.",
+      "status": "promoted",
+      "edits": [
+        {
+          "file": "other.h",
+          "text": "#define ProbeTag replacement\n"
+        },
+        {
+          "file": "read_planning.h",
+          "probe": "extern _Alignas(16) struct ProbeTag *model_hook;\n",
+          "control": "extern struct ProbeTag *model_hook;\n"
+        }
+      ],
+      "known": [],
+      "desired": [
+        "other.h:1: a macro is named like the model's ProbeTag; a use of that name would not reach the model"
+      ]
+    },
+    "import": {
+      "reason": "Alignment in an imported fixture creates a spurious collision.",
+      "status": "promoted",
+      "edits": [
+        {
+          "file": "other.h",
+          "text": "#define ProbeTag replacement\n"
+        },
+        {
+          "file": "helper.h",
+          "probe": "extern _Alignas(16) struct ProbeTag *model_hook;\n",
+          "control": "extern struct ProbeTag *model_hook;\n"
+        },
+        {
+          "file": "read_planning.h",
+          "text": "#include \"helper.h\"\nextern struct ProbeTag *obj;\n"
+        }
+      ],
+      "known": [
+        "other.h:1: a macro is named like the model's ProbeTag; a use of that name would not reach the model"
+      ],
+      "desired": []
+    }
+  }
+}

@@ -1,0 +1,28 @@
+{
+  "title": "Shape declarators",
+  "severity": "Medium",
+  "issue": 443,
+  "cases": {
+    "group": {
+      "reason": "Grouping a fixture declarator hides a write to its shape.",
+      "status": "promoted",
+      "edits": [
+        {
+          "file": "managed_scan.c",
+          "replace": "LakehousePartialShape shape;",
+          "probe": "LakehousePartialShape (shape);",
+          "control": "LakehousePartialShape shape;"
+        },
+        {
+          "file": "managed_scan.c",
+          "replace": "\t\tlakehouse_read_cost_partial(&ppath->path, rel, cost, &shape);",
+          "text": "\t{\n\t\tshape.workers = 3;\n\t\tlakehouse_read_cost_partial(&ppath->path, rel, cost, &shape);\n\t}"
+        }
+      ],
+      "known": [],
+      "desired": [
+        "lakehouse_managed_set_rel_pathlist: writes the partial shape shape ('shape.workers ='); only lakehouse_read_partial_shape fills it"
+      ]
+    }
+  }
+}

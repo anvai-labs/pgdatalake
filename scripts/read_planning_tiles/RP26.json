@@ -1,0 +1,37 @@
+{
+  "title": "Control tokens at write boundaries",
+  "severity": "Medium",
+  "issue": 443,
+  "cases": {
+    "conditional": {
+      "reason": "An active preprocessor branch cannot hide a direct assignment.",
+      "status": "promoted",
+      "edits": [
+        {
+          "file": "managed_scan.c",
+          "probe": "\nvoid f(Path *p) { p->total_cost\n#if 1\n= 42\n#endif\n; }\n",
+          "control": "\nvoid f(Path *p) { p->total_cost = 42; }\n"
+        }
+      ],
+      "known": [],
+      "desired": [
+        "managed_scan.c:36: sets total_cost from '42', not from the model's cost"
+      ]
+    },
+    "extension": {
+      "reason": "An extension prefix does not change a member increment.",
+      "status": "promoted",
+      "edits": [
+        {
+          "file": "managed_scan.c",
+          "probe": "\nvoid f(Path *p) { __extension__ ++(p->total_cost); }\n",
+          "control": "\nvoid f(Path *p) { ++(p->total_cost); }\n"
+        }
+      ],
+      "known": [],
+      "desired": [
+        "managed_scan.c:36: changes total_cost with '++'; a path cost is set once, from the model's cost"
+      ]
+    }
+  }
+}
