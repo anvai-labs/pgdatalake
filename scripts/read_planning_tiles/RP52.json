@@ -1,0 +1,22 @@
+{
+  "title": "Renames through macro arguments",
+  "severity": "Medium",
+  "issue": 443,
+  "cases": {
+    "asm": {
+      "reason": "A fixture asm label is passed through a macro argument.",
+      "status": "deferred",
+      "edits": [
+        {
+          "file": "managed_scan.c",
+          "probe": "\n#define ID(x) x\nextern bool lakehouse_read_size(PlannerInfo *root, RelOptInfo *rel, const LakehouseReadSizer *sizer, void *arg) ID(__asm__(\"fake_size\"));\n",
+          "control": "\n#define ID(x) x\nextern bool lakehouse_read_size(PlannerInfo *root, RelOptInfo *rel, const LakehouseReadSizer *sizer, void *arg) __asm__(\"fake_size\");\n"
+        }
+      ],
+      "known": [],
+      "desired": [
+        "managed_scan.c:37: an asm label renames a symbol at link time; a use of the model's names would not reach the model"
+      ]
+    }
+  }
+}
