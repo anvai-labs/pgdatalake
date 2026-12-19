@@ -391,6 +391,10 @@ enum CarrierOnMain {
     /// A carrier the bound transport stamped holds rows this ledger cannot
     /// attribute.
     Refused { snapshot: i64 },
+    /// A carrier this ledger stamped holds some or all of the claim's
+    /// members beside others: a cut a lost tail left (04b, stage 3). The
+    /// listed members are already in the lake at that carrier.
+    Adopted { snapshot: i64, carried: Vec<i64> },
 }
 
 /// Judge `main` for an unsent claim. The dispatcher's walk starts at the
@@ -402,10 +406,18 @@ enum CarrierOnMain {
 /// claim or its attempt), and any other holds rows this ledger cannot
 /// attribute. A carrier another writer left is passed over, as the send
 /// builds on it today.
+///
+/// Stage 3 judges a carrier of another input digest member by member when
+/// the job names the ledger and the carrier carries this ledger's stamps: a
+/// member the carrier lists with its own digest is already in the lake. A
+/// carrier holding none of the claim's members is passed over. One without
+/// the stamps, with another ledger's, or with malformed lists, is refused:
+/// there is nothing to judge it by.
 fn carrier_on_main(
     identity: &PublicationIdentity,
     md: &TableMetadata,
     chain: &PublicationChain,
+    stamps: Option<&BoundMemberStamps>,
 ) -> CarrierOnMain {
     let digest = hex_digest(identity.input_digest);
     for snapshot in main_ancestry(md) {
@@ -423,7 +435,30 @@ fn carrier_on_main(
         if summary.get(INPUT_DIGEST_KEY) == Some(&digest) {
             return CarrierOnMain::Carried(snapshot.clone());
         }
-        return CarrierOnMain::Refused { snapshot: id };
+        let refused = || CarrierOnMain::Refused { snapshot: id };
+        let Some(stamps) = stamps else {
+            return refused();
+        };
+        let Some(carrier) = BoundMemberStamps::parse(summary) else {
+            return refused();
+        };
+        if carrier.ledger_id != stamps.ledger_id {
+            return refused();
+        }
+        let carried: Vec<i64> = stamps
+            .segment_ids
+            .iter()
+            .zip(&stamps.segment_digests)
+            .filter(|(member, stamp)| carrier.carries(**member, stamp))
+            .map(|(member, _)| *member)
+            .collect();
+        if carried.is_empty() {
+            continue;
+        }
+        return CarrierOnMain::Adopted {
+            snapshot: id,
+            carried,
+        };
     }
     CarrierOnMain::Clear
 }
@@ -480,8 +515,11 @@ impl PublicationCatalog for ScopedPublisher {
         // before any object is written. A job from an installation below 0.2
         // carries no chain and is not judged.
         if let Some(chain) = &claim.chain {
-            match carrier_on_main(&claim.identity, &base, chain) {
+            match carrier_on_main(&claim.identity, &base, chain, stamps.as_ref()) {
                 CarrierOnMain::Clear => {}
+                CarrierOnMain::Adopted { snapshot, carried } => {
+                    return Ok(SendPreparation::Adopted { snapshot, carried });
+                }
                 CarrierOnMain::Carried(carrier) => {
                     return self
                         .catalog

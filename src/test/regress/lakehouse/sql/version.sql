@@ -19,7 +19,7 @@ SELECT lakehouse.version() = lakehouse.version() AS stable;
 -- version a script reaches (0.1 when the pre-release versions 1.0-1.48 were
 -- collapsed into lakehouse--0.1.sql, 2026-12-17; 0.2 with
 -- lakehouse--0.1--0.2.sql, 2026-12-18; 0.3 with lakehouse--0.2--0.3.sql,
--- 2026-12-18); bump it in the same commit that adds
+-- 2026-12-18; 0.4 with lakehouse--0.3--0.4.sql, 2026-12-18); bump it in the same commit that adds
 -- lakehouse--<v>--<v+1>.sql. The "1.3x's newest objects" comments below name
 -- the experimental version that first carried them.
 SELECT extversion FROM pg_extension WHERE extname = 'lakehouse';
@@ -73,6 +73,25 @@ SELECT pg_get_functiondef('lakehouse.discover_managed_publication_claims(uuid, i
          LIKE '%g.expires_at > clock_timestamp()%' AS recorder_requires_current_grant;
 SELECT lakehouse.claim_managed_publication('00000000-0000-0000-0000-000000000001',
                                           array(SELECT generate_series(1, 257)::bigint));
+
+-- 0.4's newest object (04b, "A lost tail on a bound table", stage 3): the
+-- members a carrier of this ledger already holds are adopted there and the
+-- claim is released for the remainder. Any role may call it, it flushes
+-- locally, and it writes no attempt and verifies nothing.
+SELECT proname, has_function_privilege('public', oid, 'EXECUTE') AS public_exec
+  FROM pg_proc
+ WHERE oid = 'lakehouse.adopt_carried_members(uuid, bigint, bigint, bigint[])'::regprocedure;
+SELECT pg_get_functiondef('lakehouse.adopt_carried_members(uuid, bigint, bigint, bigint[])'::regprocedure)
+         LIKE '%SET LOCAL synchronous_commit TO local%' AS adoption_flushes_locally,
+       pg_get_functiondef('lakehouse.adopt_carried_members(uuid, bigint, bigint, bigint[])'::regprocedure)
+         LIKE '%DELETE FROM lakehouse.publication_claims WHERE operation_id = op%' AS adoption_releases_claim,
+       pg_get_functiondef('lakehouse.adopt_carried_members(uuid, bigint, bigint, bigint[])'::regprocedure)
+         NOT LIKE '%INSERT INTO lakehouse.publication_attempts%' AS adoption_writes_no_attempt,
+       pg_get_functiondef('lakehouse.adopt_carried_members(uuid, bigint, bigint, bigint[])'::regprocedure)
+         NOT LIKE '%verified_snapshot_id = snapshot%' AS adoption_verifies_nothing;
+-- The adoption verifies nothing, so an unexpired send grant is its only fence.
+SELECT pg_get_functiondef('lakehouse.adopt_carried_members(uuid, bigint, bigint, bigint[])'::regprocedure)
+         LIKE '%g.expires_at > clock_timestamp()%' AS adoption_requires_unexpired_grant;
 
 -- 1.32's newest objects: the ledger identity (spec 15 §4.3.1) and its
 -- accessor. A configuration SEQUENCE the script mints: the identity must

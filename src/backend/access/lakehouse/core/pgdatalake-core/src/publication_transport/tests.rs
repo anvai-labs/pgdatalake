@@ -29,7 +29,9 @@ fn proposal(prepared: PreparedManagedSend) -> PreparedManagedSend {
 fn ready(preparation: SendPreparation) -> crate::catalog::commit::PreparedPublication {
     match preparation {
         SendPreparation::Ready(preparation) => preparation,
-        SendPreparation::Carried(_) | SendPreparation::Refused { .. } => {
+        SendPreparation::Carried(_)
+        | SendPreparation::Refused { .. }
+        | SendPreparation::Adopted { .. } => {
             panic!("the fixture's head is not a carrier of this claim")
         }
     }
@@ -1345,7 +1347,8 @@ fn the_walk_starts_at_the_head_and_stops_at_what_the_ledger_knows() {
         carrier_on_main(
             &identity,
             &chained(&[Some(foreign()), None, None]),
-            &chain(None, &[])
+            &chain(None, &[]),
+            None,
         ),
         CarrierOnMain::Refused { snapshot: 44 }
     );
@@ -1354,7 +1357,8 @@ fn the_walk_starts_at_the_head_and_stops_at_what_the_ledger_knows() {
         carrier_on_main(
             &identity,
             &chained(&[Some(foreign()), Some(foreign()), Some(foreign())]),
-            &chain(None, &[44])
+            &chain(None, &[44]),
+            None,
         ),
         clear
     );
@@ -1363,7 +1367,8 @@ fn the_walk_starts_at_the_head_and_stops_at_what_the_ledger_knows() {
         carrier_on_main(
             &identity,
             &chained(&[Some(foreign()), None, None]),
-            &chain(Some(44), &[])
+            &chain(Some(44), &[]),
+            None,
         ),
         clear
     );
@@ -1372,7 +1377,8 @@ fn the_walk_starts_at_the_head_and_stops_at_what_the_ledger_knows() {
         carrier_on_main(
             &identity,
             &chained(&[Some(foreign()), None, Some(foreign())]),
-            &chain(None, &[42])
+            &chain(None, &[42]),
+            None,
         ),
         CarrierOnMain::Refused { snapshot: 44 }
     );
@@ -1382,7 +1388,8 @@ fn the_walk_starts_at_the_head_and_stops_at_what_the_ledger_knows() {
             carried_at(carrier_on_main(
                 &identity,
                 &chained(&[Some(mine()), None, None]),
-                &chain
+                &chain,
+                None,
             )),
             Some((44, Some(43)))
         );
@@ -1392,7 +1399,8 @@ fn the_walk_starts_at_the_head_and_stops_at_what_the_ledger_knows() {
         carried_at(carrier_on_main(
             &identity,
             &chained(&[Some(bound_carrier(99, [3; 32])), None, None]),
-            &chain(None, &[])
+            &chain(None, &[]),
+            None,
         )),
         Some((44, Some(43)))
     );
@@ -1401,7 +1409,8 @@ fn the_walk_starts_at_the_head_and_stops_at_what_the_ledger_knows() {
         carrier_on_main(
             &identity,
             &chained(&[Some(bound_carrier(6, [9; 32])), None, None]),
-            &chain(None, &[])
+            &chain(None, &[]),
+            None,
         ),
         CarrierOnMain::Refused { snapshot: 44 }
     );
@@ -1413,7 +1422,8 @@ fn the_walk_starts_at_the_head_and_stops_at_what_the_ledger_knows() {
         carrier_on_main(
             &identity,
             &chained(&[Some(legacy), None, None]),
-            &chain(None, &[])
+            &chain(None, &[]),
+            None,
         ),
         clear
     );
@@ -1438,11 +1448,16 @@ fn the_walk_starts_at_the_head_and_stops_at_what_the_ledger_knows() {
         }))
         .unwrap();
         assert_eq!(
-            carried_at(carrier_on_main(&identity, &unstamped, &chain(None, &[]))),
+            carried_at(carrier_on_main(
+                &identity,
+                &unstamped,
+                &chain(None, &[]),
+                None
+            )),
             Some((43, Some(42)))
         );
         assert_eq!(
-            carrier_on_main(&identity, &unstamped, &chain(None, &[43])),
+            carrier_on_main(&identity, &unstamped, &chain(None, &[43]), None),
             clear,
             "a lost carrier this lineage verified ends the walk"
         );
@@ -1455,5 +1470,145 @@ fn the_walk_starts_at_the_head_and_stops_at_what_the_ledger_knows() {
         "last-sequence-number": 0, "current-snapshot-id": null, "snapshots": []
     }))
     .unwrap();
-    assert_eq!(carrier_on_main(&identity, &empty, &chain(None, &[])), clear);
+    assert_eq!(
+        carrier_on_main(&identity, &empty, &chain(None, &[]), None),
+        clear
+    );
+}
+
+/// 04b, "A lost tail on a bound table", stage 3: a carrier this ledger
+/// stamped is judged member by member. A member it lists with that member's
+/// own digest is already in the lake and is adopted there; one it does not
+/// list still has to be sent. A carrier without this ledger's well-formed
+/// stamps is refused, as before, because there is nothing to judge it by.
+#[test]
+fn a_carrier_of_this_ledger_is_judged_member_by_member() {
+    use crate::catalog::publication::{
+        sha256, BoundMemberStamps, SEND_LEDGER_ID_KEY, SEND_SEGMENT_DIGESTS_KEY,
+        SEND_SEGMENT_IDS_KEY,
+    };
+
+    let identity = PublicationIdentity {
+        operation_id: Uuid::from_u128(6),
+        table_uuid: Uuid::from_u128(5),
+        input_digest: [3; 32],
+    };
+    let chain = PublicationChain {
+        anchor: None,
+        verified: vec![],
+    };
+    let first = sha256(b"[[20]]");
+    let second = sha256(b"[[21],[22]]");
+    let stamps = BoundMemberStamps::from_members("42", &[(11, 1, first), (12, 2, second)]).unwrap();
+    let d11 = BoundMemberStamps::member_digest(11, 1, &first);
+    let d12 = BoundMemberStamps::member_digest(12, 2, &second);
+    let zeros = "0".repeat(16);
+
+    // A carrier summary of this ledger, listing the given ids and digests.
+    let carrier = |ledger: &str, ids: &str, digests: String| {
+        let mut summary = bound_carrier(77, [7; 32]);
+        summary[SEND_LEDGER_ID_KEY] = json!(ledger);
+        summary[SEND_SEGMENT_IDS_KEY] = json!(ids);
+        summary[SEND_SEGMENT_DIGESTS_KEY] = json!(digests);
+        summary
+    };
+    let judge = |head: Value, below: Option<Value>| {
+        carrier_on_main(
+            &identity,
+            &chained(&[Some(head), below, None]),
+            &chain,
+            Some(&stamps),
+        )
+    };
+
+    // One of the two members is already in the lake, beside a segment this
+    // claim does not name: that member is adopted, the other still goes.
+    assert_eq!(
+        judge(carrier("42", "11,99", format!("{d11},{zeros}")), None),
+        CarrierOnMain::Adopted {
+            snapshot: 44,
+            carried: vec![11]
+        }
+    );
+    // Both members, under a whole-list digest that is not this claim's: the
+    // cut took a member's row, so the claim is smaller than the carrier.
+    assert_eq!(
+        judge(carrier("42", "11,12", format!("{d11},{d12}")), None),
+        CarrierOnMain::Adopted {
+            snapshot: 44,
+            carried: vec![11, 12]
+        }
+    );
+    // None of this claim's members: the carrier is passed over, and with
+    // nothing below it the send proceeds.
+    assert_eq!(
+        judge(carrier("42", "99,100", format!("{zeros},{zeros}")), None),
+        CarrierOnMain::Clear
+    );
+    // Passing over is not stopping: a carrier below it is still judged.
+    assert_eq!(
+        judge(
+            carrier("42", "99,100", format!("{zeros},{zeros}")),
+            Some(carrier("42", "12", d12.clone()))
+        ),
+        CarrierOnMain::Adopted {
+            snapshot: 43,
+            carried: vec![12]
+        }
+    );
+    // The right id with the wrong digest is not this member's row.
+    assert_eq!(
+        judge(carrier("42", "11", zeros.clone()), None),
+        CarrierOnMain::Clear
+    );
+    // Another ledger's carrier, an unstamped one, and malformed lists are
+    // refused: none of them can be judged member by member.
+    for head in [
+        carrier("43", "11", d11.clone()),
+        bound_carrier(77, [7; 32]),
+        carrier("42", "11,11", format!("{d11},{d11}")),
+        carrier("42", "12,11", format!("{d12},{d11}")),
+        carrier("42", "11", d11.to_uppercase()),
+        carrier("42", "11,12", d11.clone()),
+        carrier("42", "011", d11.clone()),
+        carrier("0", "11", d11.clone()),
+    ] {
+        assert_eq!(
+            judge(head, None),
+            CarrierOnMain::Refused { snapshot: 44 },
+            "a carrier that cannot be judged member by member is refused"
+        );
+    }
+    // A job that names no ledger is not judged member by member at all.
+    assert_eq!(
+        carrier_on_main(
+            &identity,
+            &chained(&[Some(carrier("42", "11", d11.clone())), None, None]),
+            &chain,
+            None
+        ),
+        CarrierOnMain::Refused { snapshot: 44 }
+    );
+    // What the ledger already verified, and its anchor, still stop the walk
+    // before any carrier is judged.
+    for known in [
+        PublicationChain {
+            anchor: None,
+            verified: vec![44],
+        },
+        PublicationChain {
+            anchor: Some(44),
+            verified: vec![],
+        },
+    ] {
+        assert_eq!(
+            carrier_on_main(
+                &identity,
+                &chained(&[Some(carrier("43", "11", d11.clone())), None, None]),
+                &known,
+                Some(&stamps)
+            ),
+            CarrierOnMain::Clear
+        );
+    }
 }

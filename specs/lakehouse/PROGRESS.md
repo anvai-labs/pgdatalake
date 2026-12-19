@@ -72,6 +72,26 @@ still lose such a commit. Scenario M of the
 [marker fixture](../../src/test/lakehouse/fixtures/legacy-publish-marker-check.py)
 pins it; without the flush the scenario fails.
 
+2026-12-18 · A cut a lost tail left no longer stops a bound table: the
+members a carrier of this ledger already holds are adopted there and the
+claim is released for the remainder
+(#441; [04b, "A lost tail on a bound table"](modules/04b-scoped-send-admission.md#a-lost-tail-on-a-bound-table), stage 3;
+the lost-tail scenario of the
+[native dispatch fixture](../../src/test/lakehouse/fixtures/native-managed-dispatch-check.py)).
+The dispatcher reads the stage-2 stamps of a carrier whose whole-list digest
+is not the claim's: a member it lists with that member's own digest is
+already in the lake, so it is adopted there instead of being sent again, and
+the claim is released so the remainder is claimed and sent beside it. A
+carrier holding none of the claim's members is passed over, whichever
+lineage of this database left it, so two lineages of one database on one
+remote table are no longer parted by a refusal; one without this ledger's
+well-formed stamps is still refused. A dispatch reports an adoption only
+once the ledger made it: below 0.4 it adopts nothing and holds the
+operation, as a refusal at 0.3 does, until the extension is updated and
+the operator releases it. The carrier gets no attempt
+and is never certified, because it also holds rows the restore undid: reads
+stay below it until the table is re-enrolled. The extension moves to 0.4.
+
 2026-12-18 · Every member of a new bound publication is stamped on its
 carrier, a bound claim holds at most 256 members, and a carrier refusal
 holds its operation until the operator releases it

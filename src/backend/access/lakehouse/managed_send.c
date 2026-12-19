@@ -42,6 +42,8 @@
 #define MANAGED_SEND_DISPATCH_NAME "lakehouse managed send dispatch"
 #define SEND_DIGEST_BYTES 32
 #define MAX_SEND_REQUEST 65536
+/* The members one adoption may name: MAX_BOUND_MEMBERS in the Rust core. */
+#define MAX_ADOPTED_MEMBERS 256
 #define SEND_HOLD_TIMEOUT_MS 10000
 #define SEND_PREPARE_TIMEOUT_MS 20000
 
@@ -61,6 +63,9 @@ typedef enum ManagedSendOutcome
 								 * members */
 	MANAGED_SEND_RECORDED,		/* dispatch: the carrier's proposal is
 								 * recorded for lookup, nothing sent */
+	MANAGED_SEND_ADOPTED,		/* a carrier of this ledger already holds some
+								 * members: they are adopted there and the
+								 * claim is released, nothing sent */
 	MANAGED_SEND_ACKNOWLEDGED,
 	MANAGED_SEND_REFUSED,
 	MANAGED_SEND_UNKNOWN,
@@ -82,6 +87,8 @@ typedef struct ManagedSendHold
 	char		input_digest[SEND_DIGEST_BYTES];
 	char		proposal_digest[SEND_DIGEST_BYTES];
 	char		body[MAX_SEND_REQUEST];
+	Size		adopted_len;
+	int64		adopted_segments[MAX_ADOPTED_MEMBERS];
 	pg_atomic_uint32 outcome;
 	int			sqlstate;
 	TransactionId intent_xid;
@@ -440,6 +447,146 @@ record_carrier_refusal(ManagedSendHold *hold, int64 snapshot)
 	return recorded ? REFUSAL_HELD : REFUSAL_DECLINED;
 }
 
+/*
+ * Whether an adoption reached the ledger. A database below extension 0.4 has
+ * no function to adopt with, so nothing is attempted and the dispatcher
+ * reports that. The ledger declines once the operation has moved on or the
+ * caller's grant no longer stands.
+ */
+typedef enum CarrierAdoptionRecord
+{
+	ADOPTION_UNAVAILABLE,
+	ADOPTION_RECORDED,
+	ADOPTION_DECLINED,
+} CarrierAdoptionRecord;
+
+#define ADOPTION_FUNCTION \
+	"SELECT to_regprocedure('lakehouse.adopt_carried_members(uuid,bigint,bigint,bigint[])') IS NOT NULL"
+
+/*
+ * Below 0.4 no dispatch can adopt, so neither reports an adoption. A
+ * dispatch holds the operation first, through the recorder 0.3 already has:
+ * left dispatchable, a retry after the carrier expired would send the claim
+ * whole, the hazard a refusal's hold closed. `held` says whether it did; the
+ * diagnostic records nothing and passes REFUSAL_NOT_ATTEMPTED.
+ */
+static void
+raise_adoption_unavailable(const PgDatalakeNativeSendProposal *proposal,
+						   CarrierRefusalRecord held)
+{
+	const char *what_next;
+
+	switch (held)
+	{
+		case REFUSAL_HELD:
+			what_next = "The operation is held, as a refusal at 0.3 holds it, "
+				"until the extension is updated and "
+				"lakehouse.release_publication_refusal releases it.";
+			break;
+		case REFUSAL_DECLINED:
+			what_next = "The operation or its approval changed during the "
+				"dispatch, so no hold was recorded.";
+			break;
+		default:
+			what_next = "Nothing was recorded.";
+			break;
+	}
+	ereport(ERROR,
+			(errcode(ERRCODE_UNDEFINED_FUNCTION),
+			 errmsg("managed publication adoption requires extension 0.4"),
+			 errdetail("Snapshot %s on main already holds %zu member(s) of this claim, so nothing is sent. "
+					   "The database has no lakehouse.adopt_carried_members, so nothing was adopted. "
+					   "%s Update the extension and dispatch again.",
+					   psprintf(INT64_FORMAT, proposal->snapshot), proposal->adopted_len,
+					   what_next)));
+}
+
+/* Whether the database is at extension 0.4 or later. Records nothing. */
+static bool
+adoption_available(void)
+{
+	bool		isnull;
+	bool		available;
+
+	SetCurrentStatementStartTimestamp();
+	StartTransactionCommand();
+	set_config_option("search_path", "pg_catalog, pg_temp",
+					  PGC_USERSET, PGC_S_SESSION, GUC_ACTION_LOCAL, true, 0, false);
+	PushActiveSnapshot(GetTransactionSnapshot());
+	if (SPI_connect() != SPI_OK_CONNECT)
+		elog(ERROR, "managed publication could not connect to SPI to look up its adoption record");
+	if (SPI_execute(ADOPTION_FUNCTION, true, 1) != SPI_OK_SELECT || SPI_processed != 1)
+		elog(ERROR, "managed publication could not look up its adoption record");
+	/* The probe sets isnull before it is read; nothing may test it earlier. */
+	available = DatumGetBool(SPI_getbinval(SPI_tuptable->vals[0], SPI_tuptable->tupdesc, 1, &isnull));
+	if (isnull)
+		available = false;
+	SPI_finish();
+	PopActiveSnapshot();
+	CommitTransactionCommand();
+	return available;
+}
+
+/*
+ * Adopt the members a carrier of this ledger already holds (04b, "A lost tail
+ * on a bound table", stage 3), in its own transaction before the dispatcher
+ * reports the adoption: those members turn published at that carrier and the
+ * claim is released, so the scheduler claims the remainder again. Nothing is
+ * sent and no attempt is written, because the carrier also holds rows the
+ * restore undid and is never certified. Returns whether the ledger adopted
+ * them, declined, or has no function to adopt with (extension below 0.4):
+ * the dispatcher reports an adoption only when one was recorded.
+ */
+static CarrierAdoptionRecord
+record_carrier_adoption(ManagedSendHold *hold,
+						const PgDatalakeNativeSendProposal *proposal)
+{
+	Oid			types[] = {UUIDOID, INT8OID, INT8OID, INT8ARRAYOID};
+	Datum		values[4];
+	Datum		members[MAX_ADOPTED_MEMBERS];
+	bool		isnull;
+	bool		records;
+	bool		adopted = false;
+	int			count = (int) proposal->adopted_len;
+
+	if (count < 1 || count > MAX_ADOPTED_MEMBERS)
+		elog(ERROR, "managed publication adoption exceeds its member bound");
+	for (int i = 0; i < count; i++)
+		members[i] = Int64GetDatum(proposal->adopted_segments[i]);
+
+	SetCurrentStatementStartTimestamp();
+	StartTransactionCommand();
+	set_config_option("search_path", "pg_catalog, pg_temp",
+					  PGC_USERSET, PGC_S_SESSION, GUC_ACTION_LOCAL, true, 0, false);
+	values[0] = UUIDPGetDatum(&hold->operation);
+	values[1] = Int64GetDatum(hold->generation);
+	values[2] = Int64GetDatum(proposal->snapshot);
+	values[3] = PointerGetDatum(construct_array_builtin(members, count, INT8OID));
+	PushActiveSnapshot(GetTransactionSnapshot());
+	if (SPI_connect() != SPI_OK_CONNECT)
+		elog(ERROR, "managed publication could not connect to SPI to record an adoption");
+	if (SPI_execute(ADOPTION_FUNCTION, true, 1) != SPI_OK_SELECT || SPI_processed != 1)
+		elog(ERROR, "managed publication could not look up its adoption record");
+	/* The probe sets isnull before it is read; nothing may test it earlier. */
+	records = DatumGetBool(SPI_getbinval(SPI_tuptable->vals[0], SPI_tuptable->tupdesc, 1, &isnull));
+	if (!isnull && records)
+	{
+		if (SPI_execute_with_args("SELECT lakehouse.adopt_carried_members($1, $2, $3, $4)",
+								  lengthof(types), types, values, NULL, false, 1) != SPI_OK_SELECT ||
+			SPI_processed != 1)
+			elog(ERROR, "managed publication could not record its carrier adoption");
+		adopted = DatumGetBool(SPI_getbinval(SPI_tuptable->vals[0], SPI_tuptable->tupdesc, 1, &isnull));
+		if (isnull)
+			adopted = false;
+	}
+	SPI_finish();
+	PopActiveSnapshot();
+	CommitTransactionCommand();
+	if (!records)
+		return ADOPTION_UNAVAILABLE;
+	return adopted ? ADOPTION_RECORDED : ADOPTION_DECLINED;
+}
+
 static void
 prepare_send_work(ManagedSendHold *hold, ManagedSendWork *work,
 				  PgDatalakeNativeSendProposal *proposal, MemoryContext context)
@@ -453,6 +600,8 @@ prepare_send_work(ManagedSendHold *hold, ManagedSendWork *work,
 	if (work->owner == NULL)
 	{
 		CHECK_FOR_INTERRUPTS();
+		if (proposal->adopted)
+			return;
 		if (proposal->refused)
 		{
 			CarrierRefusalRecord recorded = REFUSAL_NOT_ATTEMPTED;
@@ -628,17 +777,53 @@ lakehouse_managed_send_hold_main(Datum main_arg)
 			hold->parent = proposal.parent;
 			hold->snapshot = proposal.snapshot;
 			hold->body_len = proposal.body_len;
+			hold->adopted_len = proposal.adopted ? proposal.adopted_len : 0;
+			if (hold->adopted_len > MAX_ADOPTED_MEMBERS)
+				elog(ERROR, "managed publication adoption exceeds its member bound");
+			for (Size i = 0; i < hold->adopted_len; i++)
+				hold->adopted_segments[i] = proposal.adopted_segments[i];
 			if (hold->mode == SEND_DISPATCH)
 			{
 				CHECK_FOR_INTERRUPTS();
-				outcome = dispatch_prepared(hold, work, &proposal, context);
+				if (proposal.adopted)
+				{
+					CarrierAdoptionRecord recorded = record_carrier_adoption(hold, &proposal);
+
+					/* The receipt names an adoption only the ledger made. */
+					if (recorded == ADOPTION_UNAVAILABLE)
+					{
+						/*
+						 * The cut stays a refusal: 0.3's recorder holds the
+						 * operation, so a retry cannot send the claim whole
+						 * once the carrier has expired.
+						 */
+						CarrierRefusalRecord held = record_carrier_refusal(hold, proposal.snapshot);
+
+						raise_adoption_unavailable(&proposal, held);
+					}
+					if (recorded == ADOPTION_DECLINED)
+						ereport(ERROR,
+								(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
+								 errmsg("managed publication adoption was declined: nothing was adopted"),
+								 errdetail("The operation or its approval changed during the dispatch, "
+										   "or the role's send grant no longer stands. The publication "
+										   "stays unsent; the next dispatch judges main again.")));
+					outcome = MANAGED_SEND_ADOPTED;
+				}
+				else
+					outcome = dispatch_prepared(hold, work, &proposal, context);
 			}
 			else
 			{
 				/* The diagnostic records nothing; a carrier is reported. */
-				pg_datalake_drop_managed_send(&work->owner);
+				if (work->owner != NULL)
+					pg_datalake_drop_managed_send(&work->owner);
 				CHECK_FOR_INTERRUPTS();
+				/* Below 0.4 no dispatch could adopt: the diagnostic says so. */
+				if (proposal.adopted && !adoption_available())
+					raise_adoption_unavailable(&proposal, REFUSAL_NOT_ATTEMPTED);
 				outcome = proposal.carried ? MANAGED_SEND_CARRIED :
+					proposal.adopted ? MANAGED_SEND_ADOPTED :
 					MANAGED_SEND_PREPARED_DISCARDED;
 			}
 		}
@@ -809,6 +994,16 @@ launch_managed_send_worker(FunctionCallInfo fcinfo, ManagedSendMode mode)
 		result = DirectFunctionCall1(jsonb_in, CStringGetDatum(
 															   psprintf("{\"status\":\"carried\",\"carried_snapshot\":\"" INT64_FORMAT "\"}",
 																		hold->snapshot)));
+
+	/*
+	 * An adoption writes no intent: the receipt names the carrier and how
+	 * many of the claim's members it already holds.
+	 */
+	else if (outcome == MANAGED_SEND_ADOPTED)
+		result = DirectFunctionCall1(jsonb_in, CStringGetDatum(
+															   psprintf("{\"status\":\"adopted\",\"%s\":\"" INT64_FORMAT "\",\"members\":%zu}",
+																		mode == SEND_PREPARE ? "carried_snapshot" : "snapshot_id",
+																		hold->snapshot, hold->adopted_len)));
 	else if (mode == SEND_PREPARE)
 		result = DirectFunctionCall1(jsonb_in, CStringGetDatum(
 															   psprintf("{\"status\":\"prepared_discarded\",\"expected_parent\":%s,"

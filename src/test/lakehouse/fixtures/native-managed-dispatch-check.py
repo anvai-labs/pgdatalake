@@ -312,6 +312,14 @@ def lost_tail(db, role, lookup, op, first, late, binding, generation, snapshot, 
     admission.acquire(db, second)
     carried(second, 1)
 
+    # A carrier another ledger published. The ledger identity is what makes a
+    # carrier ours, so moving the sequence to another value simulates exactly
+    # that: the carrier on main keeps the stamps it was sent with, and this
+    # database no longer names them. It is restored below, where the same
+    # carrier is this ledger's own and is judged member by member.
+    own_ledger = sql(db, "SELECT lakehouse.ledger_identity()::text")
+    sql(db, f"SELECT setval('lakehouse.ledger_identity_seq', {int(own_ledger) + 1})")
+
     # Other members above a carrier this ledger cannot attribute: refused by
     # name, and nothing is authorized or sent.
     rewind(db, second, [first], drop_claim=True)
@@ -419,15 +427,7 @@ def lost_tail(db, role, lookup, op, first, late, binding, generation, snapshot, 
     assert staged == "false:-,false:-", (staged, first, late)
     assert sql(db, "SELECT coalesce(anchor_snapshot::text, '') || '|' || verified_snapshots::text "
                    f"FROM lakehouse.load_managed_publication_chain('{third}')") == "|{}"
-
     assert len(posts) == shipped, posts
-    sends = [bearer for _, bearer in reads[loaded:] if bearer == "Bearer fixture-send"]
-    lookups = [bearer for _, bearer in reads[loaded:] if bearer == "Bearer fixture-lookup"]
-    # Per carried claim: one metadata load to prepare only, one to dispatch,
-    # one lookup. One load for each refused send and for the prepare-only
-    # diagnostic, none for the held one.
-    assert (len(sends), len(lookups), len(reads) - loaded) == (7, 2, 9), (
-        len(sends), len(lookups), len(reads) - loaded)
 
     # The recorder requires an unexpired grant, as the send scope does: a
     # retired dispatcher role records nothing.
@@ -473,20 +473,193 @@ def lost_tail(db, role, lookup, op, first, late, binding, generation, snapshot, 
     assert held() == "-"
     assert sql(db, f"SELECT count(*) FROM {ATTEMPTS} WHERE operation_id = '{third}'") == "0"
     assert len(reads) - before_decline == 1, reads[before_decline:]
-    # The table is exactly as the first send left it: the carrier the ledger
-    # confirmed is still its head, and nothing was appended beside it.
-    table = table_of(db)
-    head = restart.trino(f"SELECT id FROM {table} ORDER BY id")
-    assert head == "10\n20\n20" and restart.trino(
-        f"SELECT id FROM {table} FOR VERSION AS OF {snapshot} ORDER BY id") == head, head
+
+    # 04b stage 3: the same carrier, now this ledger's own, is judged member
+    # by member. It holds `first` and not `late`, so `first` is adopted there
+    # and the claim is released for `late` to be claimed and sent again. The
+    # decline left the claim at its second generation and unheld.
+    sql(db, f"SELECT setval('lakehouse.ledger_identity_seq', {own_ledger})")
+    assert sql(db, "SELECT lakehouse.ledger_identity()::text") == own_ledger
+    untouched = ("false:-,false:-", "1|2|0")
+
+    def pending():
+        """Both members unpublished, and the claim with its two members."""
+        staged = sql(db, f"SELECT string_agg(published::text || ':' || coalesce(published_snapshot_id::text, '-'), "
+                         f"',' ORDER BY seg_id) FROM {SEG} WHERE seg_id IN ({first}, {late})")
+        rows = sql(db, f"SELECT (SELECT count(*) FROM {HDR} WHERE operation_id = '{third}') || '|' || "
+                       f"(SELECT count(*) FROM {MEM} WHERE operation_id = '{third}') || '|' || "
+                       f"(SELECT count(*) FROM {ATTEMPTS} WHERE operation_id = '{third}')")
+        return staged, rows
+
+    # A database still at 0.3, with these binaries, has no function to adopt
+    # with. Neither the prepare-only diagnostic nor a dispatch reports an
+    # adoption there: both say the extension is short and nothing is adopted.
+    assert sql(db, "SELECT extversion FROM pg_extension WHERE extname = 'lakehouse'") == "0.3"
+    assert pending() == untouched, pending()
+    before_short = len(reads)
+    short = subprocess.run(PSQL + ["-d", db], text=True, capture_output=True, timeout=35,
+                           input=f"SET ROLE {role}; SELECT {prepare.PREPARE}('{third}', 2);")
+    assert short.returncode, short.stdout
+    assert "ERROR:  42883: managed publication adoption requires extension 0.4" in short.stderr, short.stderr
+    assert f"DETAIL:  Snapshot {snapshot} on main already holds 1 member(s) of this claim" in short.stderr, short.stderr
+    assert "Nothing was recorded." in short.stderr and "is held" not in short.stderr, short.stderr
+    assert pending() == untouched, pending()
+    # A dispatch is held there, as a refusal at 0.3 holds it. Left
+    # dispatchable, a retry after the carrier expired would send the claim
+    # whole: the cut must stay the hazard 0.3 closed, not become a new one,
+    # until the extension is updated.
+    held_dispatch = subprocess.run(PSQL + ["-d", db], text=True, capture_output=True, timeout=35,
+                                   input=dispatch(third, 2), env=dict(os.environ, PGAPPNAME="lost_tail"))
+    assert held_dispatch.returncode, held_dispatch.stdout
+    assert "ERROR:  42883: managed publication adoption requires extension 0.4" in held_dispatch.stderr, held_dispatch.stderr
+    assert (f"DETAIL:  Snapshot {snapshot} on main already holds 1 member(s) of this claim, so nothing is sent. "
+            "The database has no lakehouse.adopt_carried_members, so nothing was adopted. The operation is "
+            "held, as a refusal at 0.3 holds it, until the extension is updated and "
+            "lakehouse.release_publication_refusal releases it. Update the extension and dispatch again."
+            ) in held_dispatch.stderr, held_dispatch.stderr
+    assert pending() == untouched, pending()
+    assert (mode(third), held()) == ("hold", str(snapshot))
+    assert len(reads) - before_short == 2, reads[before_short:]
+    sql(db, "ALTER EXTENSION lakehouse UPDATE TO '0.4'")
+    assert sql(db, "SELECT extversion FROM pg_extension WHERE extname = 'lakehouse'") == "0.4"
+    # The hold outlives the update: a dispatch is refused as held before any
+    # catalog request, and only the operator's release lets the next dispatch
+    # adopt.
+    before_release = len(reads)
+    sql(db, dispatch(third, 2), error="55000")
+    assert len(reads) == before_release, reads[before_release:]
+    assert sql(db, f"SELECT lakehouse.release_publication_refusal('{third}')") == str(snapshot)
+    assert (mode(third), held()) == ("send", "-")
+
+    # At 0.4 the prepare-only diagnostic reports the adoption a dispatch would
+    # make, and records nothing.
+    before_diagnostic = len(reads)
+    diagnostic = subprocess.run(PSQL + ["-d", db], text=True, capture_output=True, timeout=35,
+                                input=f"SET ROLE {role}; SELECT {prepare.PREPARE}('{third}', 2);")
+    assert diagnostic.returncode == 0, diagnostic.stderr
+    assert json.loads(diagnostic.stdout) == {"status": "adopted", "carried_snapshot": str(snapshot),
+                                             "members": 1}, diagnostic.stdout
+    assert pending() == untouched, pending()
+    assert (mode(third), held()) == ("send", "-")
+    assert len(reads) - before_diagnostic == 1, reads[before_diagnostic:]
+
+    # The adoption requires an unexpired grant, as the recorder does. It
+    # verifies nothing, so that check is its only fence. Control first, in a
+    # transaction that is rolled back: with its grant standing the role's
+    # call adopts. With the grant expired the same call adopts nothing.
+    adopt = (f"SELECT lakehouse.adopt_carried_members('{third}', 2, {snapshot}, "
+             f"ARRAY[{first}]::bigint[]);")
+    control = subprocess.run(PSQL + ["-d", db, "-U", role], text=True, capture_output=True,
+                             timeout=35, env=dict(os.environ, PGCONNECT_TIMEOUT="5"),
+                             input=f"BEGIN;\n{adopt}\nROLLBACK;")
+    assert control.returncode == 0 and "t" in control.stdout.split(), control.stderr + control.stdout
+    assert pending() == untouched, pending()
+    sql(db, f"UPDATE {prepare.GRANTS} SET expires_at = clock_timestamp() - interval '1 minute' "
+            f"WHERE binding_id = '{binding}'")
+    try:
+        expired = subprocess.run(PSQL + ["-d", db, "-U", role], text=True, capture_output=True,
+                                 timeout=35, env=dict(os.environ, PGCONNECT_TIMEOUT="5"),
+                                 input=adopt)
+        assert expired.returncode == 0 and "f" in expired.stdout.split(), expired.stderr + expired.stdout
+        assert pending() == untouched, pending()
+    finally:
+        sql(db, f"UPDATE {prepare.GRANTS} SET expires_at = clock_timestamp() + interval '5 minutes' "
+                f"WHERE binding_id = '{binding}'")
+
+    # A genuine decline: the generation advances while the judge's catalog
+    # read is paused, so the ledger adopts nothing, and the dispatch reports
+    # the decline instead of an adoption.
+    gate, release = Event(), Event()
+    before_decline = len(reads)
+    restart.catalog_request = paused
+    try:
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            launch = pool.submit(subprocess.run, PSQL + ["-d", db], text=True, capture_output=True,
+                                 timeout=35, input=dispatch(third, 2),
+                                 env=dict(os.environ, PGAPPNAME="lost_tail_adoption_decline"))
+            assert gate.wait(10), "the adoption dispatch did not reach the catalog"
+            assert sql(db, f"SELECT lakehouse.advance_publication_generation('{third}', 2)") == "3"
+            release.set()
+            declined = launch.result(timeout=20)
+    finally:
+        restart.catalog_request = forward
+    hold.wait_for(db, f"NOT {WORKER})")
+    assert declined.returncode, declined.stdout
+    assert "ERROR:  55000: managed publication adoption was declined: nothing was adopted" \
+        in declined.stderr, declined.stderr
+    assert "The publication stays unsent; the next dispatch judges main again" in declined.stderr, declined.stderr
+    assert pending() == untouched, pending()
+    assert sql(db, f"SELECT owner_generation FROM {HDR} WHERE operation_id = '{third}'") == "3"
+    assert len(reads) - before_decline == 1, reads[before_decline:]
+
+    before_adopt = (len(posts), len(reads))
+    recency = "SELECT count(*) FROM lakehouse.publication_verified_recency"
+    recency_before = sql(db, recency)
+    # The decline left the claim at its third generation.
+    receipt = json.loads(sql(db, dispatch(third, 3)))
+    assert receipt == {"status": "adopted", "snapshot_id": str(snapshot), "members": 1}, receipt
+    # The adopted member is published at the carrier; the other is still
+    # staged. The claim is gone, and no attempt was written: the carrier also
+    # holds rows this restore undid, so it is never certified.
+    assert sql(db, f"SELECT published::text || ':' || coalesce(published_snapshot_id::text, '-') FROM {SEG} "
+                   f"WHERE seg_id = {first}") == f"true:{snapshot}"
+    assert sql(db, f"SELECT published::text || ':' || coalesce(published_snapshot_id::text, '-') "
+                   f"FROM {SEG} WHERE seg_id = {late}") == "false:-"
+    assert sql(db, f"SELECT count(*) FROM {HDR} WHERE operation_id = '{third}'") == "0"
+    assert sql(db, f"SELECT count(*) FROM {MEM} WHERE operation_id = '{third}'") == "0"
+    assert sql(db, f"SELECT count(*) FROM {ATTEMPTS} WHERE operation_id = '{third}'") == "0"
+    # The adoption certifies nothing: the recency table is exactly as the
+    # earlier carried verification left it.
+    assert sql(db, recency) == recency_before
+    # One metadata load to judge, and no catalog write.
+    assert len(posts) == before_adopt[0], posts
+    assert len(reads) - before_adopt[1] == 1, reads[before_adopt[1]:]
+
+    # The remainder is unclaimed, so discovery offers it and a new claim
+    # sends it. Its walk passes the carrier over: it holds none of it.
+    assert sql(db, "SELECT eligible::text FROM lakehouse.discover_managed_publication_segments"
+                   f"(NULL, 1024) WHERE segment_id = {late}") == "true"
+    fourth = admission.identifier()
+    sql(db, admission.managed_claim(fourth, late))
+    admission.acquire(db, fourth)
+    sent = json.loads(sql(db, dispatch(fourth, 1)))
+    assert sent["status"] == "acknowledged", sent
+    child = int(sent["snapshot_id"])
+    owner = int(sql(db, f"SELECT owner_generation FROM {HDR} WHERE operation_id = '{fourth}'"))
+    verified = json.loads(sql(db, f"SET ROLE {lookup}; SELECT {restart.NATIVE_LOOKUP}('{fourth}', {owner})"))
+    assert verified == {"status": "verified", "owner_generation": str(owner + 1),
+                        "snapshot_id": str(child), "members": 1}, verified
+    assert sql(db, f"SELECT published_snapshot_id FROM {SEG} WHERE seg_id = {late}") == str(child)
     sends = [bearer for _, bearer in reads[loaded:] if bearer == "Bearer fixture-send"]
     lookups = [bearer for _, bearer in reads[loaded:] if bearer == "Bearer fixture-lookup"]
-    print(json.dumps({"case": "lost_tail", "catalog_posts": shipped, "catalog_gets_send": len(sends),
+    # Per carried claim: one metadata load to prepare only, one to dispatch,
+    # one lookup. One load for each refused send and for the prepare-only
+    # diagnostic, none for the held one and none for the expired-grant probes,
+    # one for the refusal's decline, one each for the diagnostic and the
+    # dispatch that found the extension short of 0.4, one for the diagnostic's
+    # report at 0.4 and none for the dispatch refused as held after the
+    # update, one for the adoption's decline, one for the adoption, and one
+    # for the remainder's send, which loads once and posts once.
+    assert (len(sends), len(lookups), len(reads) - loaded) == (14, 3, 17), (
+        len(sends), len(lookups), len(reads) - loaded)
+    assert len(posts) == shipped + 1, posts
+    # Each row is in the table once: the adopted member came from the carrier
+    # the ledger confirmed, and only the remainder was appended beside it.
+    table = table_of(db)
+    head = restart.trino(f"SELECT id FROM {table} ORDER BY id")
+    assert head == "10\n20\n20\n30", head
+    assert restart.trino(f"SELECT id FROM {table} FOR VERSION AS OF {snapshot} ORDER BY id") == "10\n20\n20"
+    assert restart.trino(f"SELECT id FROM {table} FOR VERSION AS OF {child} ORDER BY id") == head
+    print(json.dumps({"case": "lost_tail", "catalog_posts": len(posts), "catalog_gets_send": len(sends),
                       "catalog_gets_lookup": len(lookups), "carried_receipts": 2, "prepare_only_carried": 2,
                       "refusal_names_snapshot": True, "refusal_held": True,
                       "standalone_authorization_refused": True, "outsider_locks_nothing": True,
                       "expired_grant_records_nothing": True, "decline_names_race": True,
-                      "carrier_stamped": True, "sample_count": 1}, sort_keys=True), flush=True)
+                      "carrier_stamped": True, "extension_short_not_adopted": True,
+                      "extension_short_holds": True, "diagnostic_reports_adoption": True,
+                      "expired_grant_adopts_nothing": True, "adoption_decline_reported": True,
+                      "cut_adopted_members": 1, "remainder_sent_once": True,
+                      "sample_count": 1}, sort_keys=True), flush=True)
 
 
 def table_of(db):
@@ -511,16 +684,22 @@ def exercise(db, directory, role, lookup, *, lose_authorization, temporary):
 
     def audited(method, path, body=b"", headers=None):
         if method == "POST":
-            observed = read_retained()
-            assert observed["expected_parent"] == parent
-            assert observed["binding"] == binding
-            assert bytes.fromhex(observed["body"]) == body
+            # The audit pins the exact retained bytes of the operation this
+            # case lost the reply for. A later operation's send (the remainder
+            # a cut carrier left) passes through unaudited.
+            document = json.loads(body)
+            stamped = document["updates"][0]["snapshot"]["summary"].get("pgdatalake.operation-id")
+            if stamped == str(op):
+                observed = read_retained()
+                assert observed["expected_parent"] == parent
+                assert observed["binding"] == binding
+                assert bytes.fromhex(observed["body"]) == body
         return original_request(method, path, body, headers)
 
     restart.catalog_request = audited
     store = scoped_session_store(root) if temporary else nullcontext(("http://127.0.0.1:9000", []))
     try:
-        with cut.dropped_catalog_reply(route) as (endpoint, posts, reads), store as (object_endpoint, objects):
+        with cut.dropped_catalog_reply(route, allowed_posts=2) as (endpoint, posts, reads), store as (object_endpoint, objects):
             target = prepare.approved_target(db, endpoint, prefix, authority, remote, root, binding, incarnation)
             target["object_endpoint"] = object_endpoint
             send_server = "session_send" if temporary else "prepare_credentials"
@@ -699,7 +878,9 @@ def main():
         role, lookup = f"{db}_send", f"{db}_lookup"
         sql(admin, f"CREATE DATABASE {db}")
         try:
-            sql(db, "CREATE EXTENSION lakehouse; CREATE EXTENSION pg_walinspect;")
+            # At 0.3: the lost-tail scenario updates the extension to 0.4 where
+            # a cut carrier is adopted, as a deployment does.
+            sql(db, "CREATE EXTENSION lakehouse VERSION '0.3'; CREATE EXTENSION pg_walinspect;")
             install(db, role, lookup)
             if temporary:
                 install_session_mappings(db, role, lookup)
