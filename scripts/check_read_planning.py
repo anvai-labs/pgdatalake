@@ -333,7 +333,8 @@ def code_only(text):
                 chunks.append(token.group())
         elif token.group("probe"):
             probe = HEADER_PROBE.match(text, token.start()) if conditional else None
-            if probe:
+            continuation = token.start() and ("A" + text[token.start() - 1]).isidentifier()
+            if probe and not continuation:
                 start = probe.end()
                 chunks.append(" " * (start - token.start()))
             else:
@@ -533,7 +534,7 @@ def follows_call_or_control(code, operator):
     if prefix.endswith("]"):
         return True
     word = re.search(r"\w+$", prefix)
-    return bool(word and word.group() not in {"return", "case", "else", "do"})
+    return bool(word and word.group() not in {"return", "case", "else", "do", "_Generic"})
 
 
 def ends_in_control_keyword(text):
@@ -714,9 +715,16 @@ def declared_model_values(code, found, offset):
 def check_model_values(name, code, found, problems, *, header=False):
     """A LakehouseReadCost is made only by the model, one per declaration, inside
     a function, and never changed."""
-    for alias in re.finditer(rf"\btypedef\b[^;{{}}]*\b(?:__)?typeof(?:__|_unqual)?\s*\(\s*"
-                             rf"{TYPE_QUALIFIER}{READ_COST_TYPE}\s*{TYPE_QUALIFIER}\)", code):
-        problems.append(f"{name}:{line_of(code, alias.start())}: may not alias the LakehouseReadCost type")
+    # An explicit typeof(type) is the same type, not an inferred expression.
+    # Blank only the wrapper so function offsets and physical lines survive.
+    wrapped = re.compile(rf"\b(?:__)?typeof(?:__|_unqual)?\s*\(\s*"
+                         rf"({TYPE_QUALIFIER}{READ_COST_TYPE}\s*{TYPE_QUALIFIER})\)")
+    if wrapped.search(code):
+        def unwrap(match):
+            prefix = code[match.start():match.start(1)]
+            return re.sub(r"[^\n]", " ", prefix) + match.group(1) + " "
+        code = keep_cuts(wrapped.sub(unwrap, code), code)
+        found = functions(code)
     aggregates = [(body.end(), matching(code, body.end() - 1, "{", "}"))
                   for body in AGGREGATE_BODY.finditer(code)]
     for match in READ_COST_DECL.finditer(code):
@@ -891,7 +899,11 @@ def has_call(body, name):
         offset = occurrence.start()
         boundary = max(body.rfind(delimiter, 0, offset) for delimiter in ";{}") + 1
         prefix = body[boundary:offset]
+        parts = split_top_level(prefix, ",")
         declared = re.fullmatch(r"\s*(?:[^\W\d]\w*\s+)+(?:[*(]\s*)*", prefix)
+        if len(parts) > 1 and re.fullmatch(r"[\s*(]*", parts[-1]):
+            # A later declarator shares the first one's type specifiers.
+            declared = re.match(r"\s*(?:[^\W\d]\w*\s+)+[*(\s]*[^\W\d]\w*", parts[0])
         if not declared or re.match(r"\s*(?:if|while|for|switch|return|case|else|do|__extension__)\b", prefix):
             return True
     return False
@@ -1033,6 +1045,8 @@ def strip_braces(code, references=None):
                         name = re.match(identifier_pattern(element), element.lstrip())
                         if name:
                             names.add(name.group())
+                        if references is not None and "=" in element:
+                            references.update(expression_tags(element.partition("=")[2], names))
                 else:
                     # Member declarators are not file-scope names, but a tag
                     # or enum constant defined in a member's type can be.
@@ -1282,7 +1296,7 @@ def include_candidates(lake, root, header, quoted):
                 yield candidate
 
 
-def check_includes(root, lake, sources, problems):
+def check_includes(root, lake, sources, problems, *, stock=False):
     """The dependency rules. The model includes no face file, directly or
     through other lakehouse files. And an include's path either names one of
     the lakehouse directory's top-level files, by its own name or through the
@@ -1302,7 +1316,11 @@ def check_includes(root, lake, sources, problems):
             # The next include-directory search is intentionally not modeled.
             if keyword == "include_next":
                 continue
-            for target in include_candidates(lake, Path(os.path.abspath(root)), header, quoted):
+            # Stock PGXS searches the lakehouse directory without this fork's
+            # core headers. Keep the graphs separate: never chain edges across builds.
+            candidates = ((os.path.join(lake, header),) if stock else
+                          include_candidates(lake, Path(os.path.abspath(root)), header, quoted))
+            for target in candidates:
                 named = os.path.relpath(target, lake)
                 if os.path.isfile(target):
                     if (named in sources
@@ -1388,6 +1406,9 @@ def check(root):
             check_macros(name, sources[name][1], problems, model_names, setters=False)
 
     check_includes(root, lake, sources, problems)
+    stock_problems = []
+    check_includes(root, lake, sources, stock_problems, stock=True)
+    problems.extend(problem for problem in stock_problems if problem not in problems)
     return problems
 
 

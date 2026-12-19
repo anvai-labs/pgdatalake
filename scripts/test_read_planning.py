@@ -1366,15 +1366,38 @@ spool(double rows)
         self.write("managed_scan.c", MANAGED.replace(original,
             "extern bool (lakehouse_read_size(PlannerInfo *, RelOptInfo *, const LakehouseReadSizer *, void *));"))
         self.assert_flagged("lakehouse_managed_rel_size does not call lakehouse_read_size")
+        self.write("managed_scan.c", MANAGED.replace(original,
+            "extern bool size_probe(void), lakehouse_read_size(PlannerInfo *, RelOptInfo *, "
+            "const LakehouseReadSizer *, void *);"))
+        self.assert_flagged("lakehouse_managed_rel_size does not call lakehouse_read_size")
         self.write("managed_scan.c", MANAGED.replace(original, original.replace("(void)", "__extension__")))
         self.assertEqual(self.problems(), [])
+
+    def test_enumerator_expressions_declare_tags_and_nested_enumerators(self):
+        declaration = 'enum ModelMode { MODEL_MODE = sizeof(struct ModeExtent *) + sizeof(enum { MODEL_UNIT = 1 }) };\n'
+        self.append(guard.SHARED[1], declaration)
+        self.assertEqual(guard._model_names(self.root), {'ModelMode', 'MODEL_MODE', 'ModeExtent', 'MODEL_UNIT'})
+        self.write('tags.h', declaration)
+        self.write(guard.SHARED[1], SHARED_H + '#include "tags.h"\nextern struct ModeExtent *obj;\n')
+        self.assertEqual(guard._model_names(self.root), {'obj'})
+
+    def test_typeof_initializer_and_generic_lvalue_are_not_calls(self):
+        self.append('managed_scan.c', '\nvoid make(Path *path) { __typeof__(LakehouseReadCost) value = {0, 99}; '
+                    '_Generic(0, default: path->total_cost)++; }\n')
+        self.assert_flagged('builds a LakehouseReadCost by hand', "changes total_cost with '++'")
+
+    def test_header_probe_cannot_start_after_an_identifier_mark(self):
+        code = guard.code_only('#if q\u0301__has_include(<cpu_tuple_cost.h>)\n#endif\n')
+        self.assertIn('cpu_tuple_cost', code)
 
     def test_include_search_preserves_angle_precedence(self):
         core = self.root / "src/include"
         core.mkdir()
         (core / "lakehouse_fdw.h").write_text("/* no face dependency */\n")
         self.write(guard.SHARED[1], SHARED_H + '#include <lakehouse_fdw.h>\n')
-        self.assertEqual(self.problems(), [])
+        # Fork Meson sees the core namesake, but stock PGXS still sees the face.
+        self.assertEqual(list(guard.include_candidates(self.lake, self.root, 'lakehouse_fdw.h', False)), [])
+        self.assert_flagged('includes face header lakehouse_fdw.h')
         self.write(guard.SHARED[1], SHARED_H + '#include "lakehouse_fdw.h"\n')
         self.assert_flagged("includes face header lakehouse_fdw.h")
         self.write("probe_relay.h", "/* harmless */\n")
