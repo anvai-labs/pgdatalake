@@ -106,10 +106,10 @@ interval, idle included:
 | 00:29:17 | 00:30:15 | 58 | rig restored to the branch tip |
 | **00:15:32** | **00:30:15** | **883** | **one launch, charged** |
 
-The two sweep processes alone span 00:16:53 to 00:29:17, 744 s. The model
-charges 883 s, the outer interval from the first switch to the end of the
-restore: quiet-gate waits (421 s), the two switch builds and the restore
-(196 s) and the sweeps (265 s).
+The sweeps themselves ran for 265 s (167 s plus 98 s). The interval from
+00:16:53 to 00:29:17 spans both sweeps, both quiet-gate waits and the switch
+between builds (744 s). The model charges 883 s, from the first switch to
+the end of the restore, including idle time.
 
 | Billed interval | Compute, Spot | Compute, On-Demand | Estimated S3 requests | Root volume | Subtotal, Spot | Subtotal, On-Demand |
 |---:|---:|---:|---:|---:|---:|---:|

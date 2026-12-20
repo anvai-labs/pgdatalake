@@ -1056,8 +1056,9 @@ lakehouse_managed_open_scan(LakehouseManagedScanState *state, EState *estate)
  * the end of the walk, its init plans and sub plans are walked like any
  * other node's.  And a managed read in an init plan or a sub plan keeps the
  * statement out of parallel mode: such a plan may be evaluated inside the
- * parallel section, or never evaluated at all.  Left serial, a scan in one
- * opens at its first fetch, or not at all.
+ * parallel section, or never evaluated at all.  A non-parallel-aware scan
+ * in one stays demand-opened; executor-start opens of parallel-aware nodes
+ * are not affected.
  *
  * A serial managed CustomScan of the main plan is different: the walk below
  * opens it before the run whether or not execution reaches it.  Its open may
@@ -1076,16 +1077,13 @@ lakehouse_managed_open_scan(LakehouseManagedScanState *state, EState *estate)
  * opened first (lakehouse_managed_open_serial_scans): its begin does the
  * same SPI and snapshot work as a plain scan's, and would fail the same way
  * at its first fetch.  Only a run that enters parallel mode needs that, so a
- * run core executes locally anyway keeps the first-demand open: a cursor
- * keeps the snapshot of its first fetch, and a LIMIT 0 of a serial statement
- * opens nothing (a LIMIT 0 of a parallel statement opens its serial scans
- * and reads none).  The parallel-aware leader's scan has been open since
- * executor start (BeginCustomScan).  Made with the statement's scope
- * running, the open takes the load-table answer the statement's planning
- * received (spec 23 §4) and adds no request when planning loaded the table,
- * as the dynamic statistics source does; under recorded statistics or a
- * cached plan, where planning loaded nothing, the open is the statement's
- * one load of that table.
+ * run core executes locally anyway keeps the demand open for serial scans:
+ * a cursor does not open such a scan before its first fetch, and a LIMIT 0
+ * in a local run need not open it at all.  The parallel-aware leader's scan
+ * has been open since executor start (BeginCustomScan).  Made with the
+ * statement's scope running, the early open can reuse a matching load-table
+ * answer from planning (spec 23 §4), avoiding another request.  If reuse
+ * is disabled or there is no matching observation, the open loads the table.
  *
  * Between that open and a first fetch core permits no write of this
  * transaction: an operation that enters parallel mode is read-only in the
@@ -1094,13 +1092,12 @@ lakehouse_managed_open_scan(LakehouseManagedScanState *state, EState *estate)
  * guarantee.  CREATE TABLE AS writes its new, unread table inside the
  * parallel section; a function mislabelled PARALLEL SAFE can still be
  * planned in parallel and its SQL write is refused only when executed there;
- * and a commit by another session (through dblink, say) between the two
- * moments is not seen by a scan opened early, which read the capture policy
- * and the ledger at its begin, where a first-fetch open, made after the
- * commit, would have seen it.  Short of another session's commit in
- * between, a scan opened early reads what a first-fetch open would have
- * read.  The parallel-aware leader's scan has had the same window since
- * Slice 2: it opens at executor start.
+ * an observation already taken by an early open cannot see a subsequent
+ * commit by another session.  A later demand open may see it if that open
+ * makes a fresh observation.  Opening on demand need not mean a new
+ * snapshot or catalog load: the ledger uses the active snapshot, and a
+ * matching planning answer can be reused.  The parallel-aware leader's
+ * scan has opened at executor start since Slice 2.
  *
  */
 /*
@@ -1184,8 +1181,8 @@ lakehouse_managed_plan_needs_serial(PlanState *node, void *context)
 	 * statement out of parallel mode: such a plan may be evaluated inside the
 	 * parallel section, or never evaluated at all, and an early open would
 	 * then load a table the statement never reads, or fail on one it would
-	 * never touch.  Left serial, the scan opens at its first fetch, or not at
-	 * all.
+	 * never touch.  A non-parallel-aware scan opens on demand or not at all;
+	 * this decision does not undo any parallel-aware executor-start open.
 	 */
 	foreach(lc, node->initPlan)
 		if (lakehouse_managed_subplan_has_read(((SubPlanState *) lfirst(lc))->planstate, context))
@@ -1204,9 +1201,8 @@ lakehouse_managed_plan_needs_serial(PlanState *node, void *context)
  * parallel-aware nodes are open since executor start, and a worker never
  * receives a serial node.  The scans are opened with the statement's scope
  * running (lakehouse_reader_scope_as_running): the run hook that marks it
- * so runs later than this one, and a scan opened outside the scope would
- * load its table again instead of taking the answer its planning received,
- * and share nothing with the statement.
+ * so runs later than this one.  A scan opened outside the scope could not
+ * reuse a matching answer from the statement's planning.
  */
 static bool
 lakehouse_managed_open_serial_scans(PlanState *node, void *context)

@@ -294,15 +294,15 @@ parallel part. The walks that decide and that open reach every managed read
 of the plan, the init plans and sub plans under a managed node included. A
 managed read in an init plan or a sub plan keeps the statement out of
 parallel mode: such a plan may be evaluated inside the parallel section or
-never evaluated, and a scan in one opens at its first fetch or not at all. A
-serial managed `CustomScan` of the main plan is opened before the run whether
-or not execution reaches it, as the parallel-aware twin is at executor start.
-The
-open is made with the statement's scope running and takes the load-table
-answer its planning received (spec 23 §4); it adds no request of its own
-when planning loaded the table, and under `recorded` statistics or a cached
-plan it is the statement's one load of that table. A run core executes
-locally keeps the first-demand open. See the
+never evaluated. A non-parallel-aware scan in one opens on demand or not at
+all; a parallel-aware managed `CustomScan` still opens at executor start.
+In a parallel run the hook opens serial managed `CustomScan` nodes of the
+main plan whether or not execution reaches them. It does so with the
+statement's scope running, so an enabled scope with a matching planning
+observation can avoid another load-table request (spec 23 §4). Without
+that observation or with reuse disabled, this open loads the table. A run
+core executes locally keeps the demand open for non-parallel-aware scans.
+See the
 [reader contract](modules/02-iceberg-reader.md#fdw-scan-ownership).
 
 ### Lakehouse scan budget · 2026-12-13

@@ -490,10 +490,19 @@ def exercise(db, directory):
             assert launched and int(launched.group(1)) >= 1, viewed[-700:]
             assert "Parallel Custom Scan" in viewed and "Parallel" not in " ".join(
                 l for l in viewed.splitlines() if "eventssmall" in l), viewed
-            creds = [a for (_, _, a) in auth_headers[n_auth:] if a]
-            signatures = [a for a in creds if a.startswith("AWS4-HMAC-SHA256")]
-            assert creds and all("intruder" not in a for a in creds), creds
-            assert signatures and all("Credential=fixture/" in a for a in signatures), signatures[:2]
+            requests = auth_headers[n_auth:]
+            creds = [auth for _, _, auth in requests if auth]
+            signatures = [auth for auth in creds if auth.startswith("AWS4-HMAC-SHA256 ")]
+            assert creds and all("intruder" not in auth for auth in creds), creds
+            assert all("Credential=fixture/" in auth for auth in signatures), signatures[:2]
+            # Only a data GET for the serial side proves what signed its read.
+            # The origin records unsigned requests too; do not drop those here.
+            small_data_auth = [auth for method, path, auth in requests
+                               if method == "GET" and path.startswith(f"/warehouse/{db}small/")
+                               and path.partition("?")[0].endswith(".parquet")]
+            assert small_data_auth and all(
+                auth and auth.startswith("AWS4-HMAC-SHA256 ") and "Credential=fixture/" in auth
+                for auth in small_data_auth), "serial scan data GETs must be signed by the checked role"
             assert sql(db, as_reader + via_views + "; RESET ROLE;") == str(total * 100)
             receipt["serial_custom_scan_beside_parallel"]["admits_as_the_checked_role"] = True
         finally:

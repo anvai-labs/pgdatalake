@@ -349,12 +349,12 @@ cover detached packaging and explicit-root integration.
 2026-12-20 UTC · [A serial managed scan beside a parallel one](22-managed-vs-fdw-shapes.md#follow-up-slices-2026-12-04).
 A statement whose plan holds a serial managed `CustomScan` beside a parallel
 one no longer runs without workers. Before a run enters parallel mode the
-executor hook opens those scans, in the statement's own scope, so each takes
-the load-table answer its planning received. On the SF10 rig the managed
+executor hook opens those scans in the statement's own scope, where they
+can reuse matching load-table answers from planning. On the SF10 rig the managed
 face's q30 went from 3.45× to 1.15× the foreign time, its Gather launching
 0 → 3 workers, and q68 from 2.60× to 1.14×, with 0, 0 → 2, 3. About 1.15×
-remains on both queries, in the parallel scan itself; the second pass ran
-on a busier host.
+remains on both queries. The second pass ran on a busier host, so these
+measurements do not isolate the cause of that gap.
 [Receipt](modules/fixtures/serial-managed-scan-beside-parallel.md).
 
 2026-12-18 UTC · [Fewer catalog requests per statement (#421, #425)](23-reader-reuse.md#from-a-plans-planning-cycle-to-the-statement-that-runs-it--2026-12-18).
