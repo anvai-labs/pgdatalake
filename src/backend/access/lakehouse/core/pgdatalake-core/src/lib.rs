@@ -48,6 +48,8 @@ mod retained_batch;
 mod reuse;
 mod row_file;
 pub mod scan;
+#[cfg(all(test, feature = "host-integration"))]
+mod scan_helpers;
 #[cfg(feature = "host-integration")]
 pub mod session;
 #[cfg(feature = "host-integration")]

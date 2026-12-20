@@ -1,0 +1,155 @@
+//! Prerequisites for the thread experiment in module 21a. These tests
+//! exercise existing reader paths without starting helpers in PostgreSQL.
+
+use crate::storage::{Location, ReadCancellation, S3Options, StorageError, StorageIo};
+use std::sync::mpsc;
+use std::time::Duration;
+use tiny_http::{Header, Request, Response, Server};
+
+const TIMEOUT: Duration = Duration::from_secs(10);
+
+fn origin() -> (StorageIo, Server) {
+    let server = Server::http("127.0.0.1:0").unwrap();
+    let s3 = S3Options {
+        endpoint: Some(format!("http://{}", server.server_addr())),
+        region: Some("us-east-1".into()),
+        access_key_id: Some("fixture".into()),
+        secret_access_key: Some("fixture-secret".into()),
+        path_style: true,
+    };
+    let io = StorageIo::open(
+        &Location::S3 {
+            bucket: "fixture".into(),
+            key: "table".into(),
+        },
+        Some(&s3),
+    )
+    .unwrap();
+    (io, server)
+}
+
+fn receive(server: &Server, key: &str) -> Request {
+    let request = server.recv_timeout(TIMEOUT).unwrap().expect("missing GET");
+    assert_eq!(request.method(), &tiny_http::Method::Get);
+    assert!(request.url().ends_with(key), "{}", request.url());
+    request
+}
+
+fn reply(request: Request, body: &str) {
+    let modified = Header::from_bytes("Last-Modified", "Sat, 21 Nov 2026 00:00:00 GMT").unwrap();
+    request
+        .respond(Response::from_string(body).with_header(modified))
+        .unwrap();
+}
+
+#[test]
+fn a_slow_read_on_one_thread_does_not_hold_another() {
+    // R1. Withhold the first response until the second reader has its
+    // bytes. The timeout only bounds failure on a serialized runtime.
+    let (io, server) = origin();
+    let first = io.clone();
+    let slow = std::thread::spawn(move || first.get_bytes("table/slow"));
+    let pending = receive(&server, "/table/slow");
+    let (send, done) = mpsc::channel();
+    let fast = std::thread::spawn(move || send.send(io.get_bytes("table/fast")).unwrap());
+    reply(receive(&server, "/table/fast"), "second");
+    assert_eq!(done.recv_timeout(TIMEOUT).unwrap().unwrap(), b"second");
+    reply(pending, "first");
+    fast.join().unwrap();
+    assert_eq!(slow.join().unwrap().unwrap(), b"first");
+}
+
+#[test]
+fn a_helper_can_finish_a_read_after_the_original_handle_drops() {
+    // R3. The clone owns the transport for the lifetime of its request.
+    let (io, server) = origin();
+    let handle = io.clone();
+    let reader = std::thread::spawn(move || handle.get_bytes("table/data"));
+    let pending = receive(&server, "/table/data");
+    drop(io);
+    reply(pending, "data");
+    assert_eq!(reader.join().unwrap().unwrap(), b"data");
+}
+
+#[test]
+fn a_helper_thread_read_stops_when_the_token_flips() {
+    // R1 and D6. No origin response can wake the reader before cancellation.
+    let (io, server) = origin();
+    let token = ReadCancellation::default();
+    let handle = io.with_cancellation(token.clone());
+    let (send, done) = mpsc::channel();
+    let reader = std::thread::spawn(move || send.send(handle.get_bytes("table/data")).unwrap());
+    let pending = receive(&server, "/table/data");
+    token.cancel();
+    let result = done.recv_timeout(TIMEOUT).unwrap();
+    assert!(
+        matches!(result, Err(StorageError::ReadInterrupted)),
+        "{result:?}"
+    );
+    reader.join().unwrap();
+    drop(pending);
+}
+
+#[test]
+fn the_memory_front_is_thread_local() {
+    // R2. The budget's on-switch is thread-local: a helper begins with
+    // it off and with no owner address, so a pool must give each helper
+    // both, or its allocations go unbudgeted and its retention is
+    // declined.
+    crate::memory::front::set_enabled(true);
+    let helper = std::thread::spawn(move || {
+        let before = crate::memory::front::enabled();
+        crate::memory::front::set_enabled(true);
+        let credit = crate::memory::front::acquire(1024);
+        crate::memory::front::set_enabled(false);
+        (before, credit)
+    });
+    let (before, credit) = helper.join().unwrap();
+    assert!(!before, "a new thread began with the budget on");
+    assert_eq!(
+        credit,
+        crate::memory::front::Credit::Refused,
+        "a helper with no owner address on its own thread"
+    );
+    assert!(
+        crate::memory::front::enabled(),
+        "the helper's switch changed the test thread's"
+    );
+    crate::memory::front::set_enabled(false);
+}
+
+#[test]
+fn a_release_returns_to_the_queue_of_the_thread_that_took_the_credit() {
+    // R2. A buffer's last owner may drop on any thread; its release goes
+    // back to the queue of the thread that acquired. A helper's queue
+    // must therefore be taken over before the helper exits.
+    use crate::memory::front::{has_pending_releases, set_enabled, ReleaseOnDrop};
+    set_enabled(true);
+    assert!(!has_pending_releases());
+    let permit = ReleaseOnDrop::new(7);
+    std::thread::spawn(move || drop(permit)).join().unwrap();
+    assert!(
+        has_pending_releases(),
+        "the release did not come back to the acquiring thread"
+    );
+    set_enabled(false);
+}
+
+fn is_send<T: Send + 'static>() {}
+
+fn is_sync<T: Sync + 'static>() {}
+
+#[test]
+fn the_inputs_a_helper_needs_can_move_to_another_thread() {
+    // R4. Stated to the compiler: a handle, a plan and a cursor may
+    // cross to a helper thread, and the two plans may be shared by
+    // reference between the main thread and the helpers. One that
+    // cannot fails to build here.
+    is_send::<StorageIo>();
+    is_send::<crate::scan::ScanPlan>();
+    is_send::<crate::read_binding::PreparedReadPlan>();
+    is_send::<crate::parquet::ParquetRows>();
+    is_send::<crate::parquet::RowDeletes>();
+    is_sync::<crate::scan::ScanPlan>();
+    is_sync::<crate::read_binding::PreparedReadPlan>();
+}
