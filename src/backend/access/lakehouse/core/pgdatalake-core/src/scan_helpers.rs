@@ -1,5 +1,7 @@
 //! Thread experiment in module 21a. Only Rust tests start helpers.
 
+mod pool;
+pub(crate) use pool::{Limits, ScanPool};
 mod unit;
 pub(crate) use unit::{FileBatch, HelperPlan, UnitError};
 

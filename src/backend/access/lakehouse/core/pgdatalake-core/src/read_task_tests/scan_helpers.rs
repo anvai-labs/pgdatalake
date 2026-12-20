@@ -450,3 +450,85 @@ fn uncached_replay_and_worker_import_cannot_enter_the_helper() {
         .iter()
         .all(|r| !matches!(r.name, FIRST | LATER)));
 }
+
+#[test]
+fn pool_delivers_every_signed_file_in_order_and_can_stop_after_one_batch() {
+    use crate::scan_helpers::{Limits, ScanPool};
+    let fixture = SignedFixture::new(lookahead_objects(), ProviderResponse::Available);
+    let plan = unit(
+        &fixture,
+        &["score", "score"],
+        ReadTaskOptions::default(),
+        ReadCancellation::default(),
+    );
+    let limits = Limits {
+        workers: 2,
+        batches: 2,
+        bytes: BYTE_BUDGET,
+    };
+    let mut pool = ScanPool::start(plan, limits).unwrap();
+    let mut files = Vec::new();
+    while let Some(b) = pool.next().unwrap() {
+        assert_eq!(b.start_abs, 0);
+        assert_eq!(b.data.column(0), b.data.column(1));
+        if b.file == 0 {
+            assert_eq!(b.live_idx, [1, 2]);
+        } else {
+            assert_eq!(b.live_idx, [0, 1, 2]);
+        }
+        files.push(b.file);
+    }
+    assert_eq!(files, [0, 1, 2, 3]);
+
+    let wide = wide_file();
+    let token = ReadCancellation::default();
+    let plan = unit(
+        &wide,
+        &["prefix"],
+        ReadTaskOptions::default(),
+        token.clone(),
+    );
+    let mut pool = ScanPool::start(plan, limits).unwrap();
+    let first = pool.next().unwrap().unwrap();
+    pool.stop();
+    assert!(token.is_cancelled());
+    assert!(pool.next().unwrap().is_none());
+    assert_eq!(
+        first
+            .data
+            .column(0)
+            .as_any()
+            .downcast_ref::<arrow::array::BinaryArray>()
+            .unwrap()
+            .value(17),
+        17_usize.to_le_bytes()
+    );
+}
+
+#[test]
+fn pool_cancels_a_held_get_before_the_response() {
+    use crate::scan_helpers::{Limits, ScanPool};
+    let token = ReadCancellation::default();
+    let (release, held) = mpsc::channel();
+    let fixture = SignedFixture::new(
+        fixture_objects(Some(7)),
+        ProviderResponse::Held {
+            object: FIRST,
+            cancellation: token.clone(),
+            release: Some(held),
+        },
+    );
+    let plan = unit(&fixture, &["score"], ReadTaskOptions::default(), token);
+    let mut pool = ScanPool::start(
+        plan,
+        Limits {
+            workers: 2,
+            batches: 2,
+            bytes: BYTE_BUDGET,
+        },
+    )
+    .unwrap();
+    let result = pool.next();
+    release.send(()).unwrap();
+    assert!(matches!(result, Err(UnitError::Cancelled)));
+}

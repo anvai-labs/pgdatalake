@@ -1108,6 +1108,50 @@ origin replies. A sink can stop delivery, a denied read returns a task
 error and an unwinding panic returns a distinct failure. These checks do
 not cover pool scheduling, blocking queues, host admission or SQL execution.
 
+### Ordered Rust helper pool (S2)
+
+The [pool](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/scan_helpers/pool.rs)
+runs only in host-integration tests. Start it on first demand with one
+admitted S1 plan, a fresh cancellation token and positive limits on
+workers, queued batches and queued payload bytes. No file opens until
+all threads have started. An empty inventory starts no threads. Partial
+startup cancels and joins the threads that did start.
+
+Each active worker has a private FIFO for one file. The width is the
+minimum of the file count and all three limits. Divide both queue limits
+equally among these workers and round down. A batch too large for its
+share fails the scan even when other shares are idle. A later file can
+fill only its own share, so the next file always has space to make
+progress as the caller drains it. Worker *i* starts at file *i* and
+advances by the width only after the consumer has drained that file.
+The consumer visits files in inventory order, including empty files.
+Completion and failure signals take no queue space.
+
+Charge the capacity of the live index vector and the Arrow buffers,
+including validity buffers and child arrays. Count each backing pointer
+and capacity pair once per batch. Use at least the end offset of the
+visible slice if the reported capacity is smaller. Check additions for
+overflow. This bounds queued payload as reported by Arrow. It excludes
+allocator overhead, hidden allocations of external owners, decoder
+scratch, a producer's pending batch and results already transferred to
+the caller. The separate host budget must cover retained memory through
+the last reference before backend use.
+
+An error cancels the scan and wakes producers and the consumer. Waiters
+also check for external token cancellation at least once per timed wait
+(10 ms, excluding scheduling). Stop and drop cancel, wake, join outside
+the queue lock and discard queued results. The consumer joins before
+reporting failure or EOF. A terminal failure is returned once. Further
+pulls return EOF and repeated stops are harmless.
+
+The [queue tests](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/scan_helpers/pool/tests.rs)
+force out-of-order completion, fill each bound separately, recycle
+capacity, and exercise cancellation, failed startup, worker errors and
+panic during execution or teardown. Signed reads also exercise early
+stop and cancellation with a GET outstanding. These are Rust tests.
+SQL interrupt polling, backend signals, resource admission and the
+foreign function interface remain separate gates.
+
 ### Decision evidence
 
 Independently verify row bags or ordered results and SQL types. Include
