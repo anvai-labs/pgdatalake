@@ -1056,9 +1056,16 @@ lakehouse_managed_open_scan(LakehouseManagedScanState *state, EState *estate)
  * the end of the walk, its init plans and sub plans are walked like any
  * other node's.  And a managed read in an init plan or a sub plan keeps the
  * statement out of parallel mode: such a plan may be evaluated inside the
- * parallel section, or never evaluated at all.  Left serial, its scan opens
- * at its first fetch, or not at all: no table the statement never reads is
- * opened, loaded or allowed to fail.
+ * parallel section, or never evaluated at all.  Left serial, a scan in one
+ * opens at its first fetch, or not at all.
+ *
+ * A serial managed CustomScan of the main plan is different: the walk below
+ * opens it before the run whether or not execution reaches it.  Its open may
+ * load a table the statement never reads (under recorded statistics or a
+ * cached plan), or fail on one without an identity, where before this change
+ * a scan execution never reached was never opened.  The parallel-aware twin
+ * has made the same choice since Slice 2: it opens at executor start, even
+ * for LIMIT 0.
  *
  * A statement that may not runs WITHOUT parallelism for this execution: core
  * executes the plan's local copy in the leader alone, exactly as it does for
@@ -1088,9 +1095,13 @@ lakehouse_managed_open_scan(LakehouseManagedScanState *state, EState *estate)
  * parallel section; a function mislabelled PARALLEL SAFE can still be
  * planned in parallel and its SQL write is refused only when executed there;
  * and a commit by another session (through dblink, say) between the two
- * moments is seen by a scan opened early and would not have been seen at its
- * first fetch.  Short of another session's commit in between, a scan opened
- * early reads what a first-fetch open would have read.
+ * moments is not seen by a scan opened early, which read the capture policy
+ * and the ledger at its begin, where a first-fetch open, made after the
+ * commit, would have seen it.  Short of another session's commit in
+ * between, a scan opened early reads what a first-fetch open would have
+ * read.  The parallel-aware leader's scan has had the same window since
+ * Slice 2: it opens at executor start.
+ *
  */
 /*
  * Does a sub plan's state tree hold a managed read: a managed CustomScan, or

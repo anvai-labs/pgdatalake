@@ -294,7 +294,10 @@ parallel part. The walks that decide and that open reach every managed read
 of the plan, the init plans and sub plans under a managed node included. A
 managed read in an init plan or a sub plan keeps the statement out of
 parallel mode: such a plan may be evaluated inside the parallel section or
-never evaluated, and its scan opens at its first fetch or not at all. The
+never evaluated, and a scan in one opens at its first fetch or not at all. A
+serial managed `CustomScan` of the main plan is opened before the run whether
+or not execution reaches it, as the parallel-aware twin is at executor start.
+The
 open is made with the statement's scope running and takes the load-table
 answer its planning received (spec 23 §4); it adds no request of its own
 when planning loaded the table, and under `recorded` statistics or a cached

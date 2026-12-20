@@ -28,7 +28,8 @@ immutable task list).  Observable contract:
   * a serial managed CustomScan beside a parallel one does not: the
     ExecutorRun hook opens it just before a run that uses workers, so the
     statement launches them and the leader alone reads that table; a staged
-    row still keeps it serial, a cursor keeps the first-demand open, the
+    row still keeps it serial, a cursor keeps the first-demand open, and so
+    does a row-limited portal until the run that reaches the scan (1c8); the
     open takes the load-table answer its planning received and admits as
     the role core checked; a managed read in an init plan or a sub plan
     keeps the statement serial (a sub plan may run inside the parallel
@@ -127,13 +128,19 @@ PORTAL_SERIAL_OPTIONS = "-c max_parallel_workers_per_gather=0"
 
 
 def suspended_portal_values(db, sql_text, rows_per_execute, max_executes,
-                            options=PORTAL_PARALLEL_OPTIONS, before_first_execute=None):
+                            options=PORTAL_PARALLEL_OPTIONS, before_first_execute=None,
+                            after_execute=None):
     """Run one SELECT of a single integer column through the extended protocol,
     suspended by Execute with a row limit (inside an explicit transaction, on
-    a named portal), and return every value the server delivered. `options`
-    are the connection's startup settings. `before_first_execute`, when
-    given, runs between the message that binds the portal and the first
-    Execute, where another engine's commit would fall."""
+    a named portal), and return every value the server delivered, with how
+    each Execute ended ("suspended", "complete", or "error:" and the
+    SQLSTATE). `rows_per_execute` is one row limit for every Execute, or
+    one per Execute. `options` are the connection's startup settings.
+    `before_first_execute`, when given, runs between the message that binds
+    the portal and the first Execute, where another engine's commit would
+    fall.  `after_execute`, when given, runs after each Execute's round trip,
+    with that Execute's index and how it ended."""
+
     def msg(t, body):
         return t + struct.pack("!I", len(body) + 4) + body
 
@@ -175,7 +182,15 @@ def suspended_portal_values(db, sql_text, rows_per_execute, max_executes,
             elif t == b"s":
                 end = "suspended"
             elif t == b"E":
-                raise AssertionError("server error: " + repr(body[:200]))
+                # The error's fields: a type byte, then a C string each; C is
+                # the SQLSTATE (S is the severity).
+                fields, at = {}, 0
+                while at < len(body) and body[at:at + 1] != b"\0":
+                    stop = body.index(b"\0", at + 1)
+                    fields[body[at:at + 1]] = body[at + 1:stop].decode("utf-8", "replace")
+                    at = stop + 1
+                return values, "error:" + fields.get(b"C", "unknown")
+
 
     drain()                                     # parameter status, ReadyForQuery
     sock.sendall(msg(b"Q", cstr("BEGIN")))
@@ -188,18 +203,24 @@ def suspended_portal_values(db, sql_text, rows_per_execute, max_executes,
         before_first_execute()
     values, ends = [], []
     for _ in range(max_executes):
-        sock.sendall(msg(b"E", cstr("p") + struct.pack("!I", rows_per_execute)) + msg(b"S", b""))
+        limits = ([rows_per_execute] * max_executes if isinstance(rows_per_execute, int)
+                  else list(rows_per_execute))
+        sock.sendall(msg(b"E", cstr("p") + struct.pack("!I", limits[len(ends)])) + msg(b"S", b""))
         got, end = drain()
         values.extend(got)
         ends.append(end)
-        if end == "complete":
-            break
+        if after_execute is not None:
+            after_execute(len(ends) - 1, end)
+        if end != "suspended":
+            break                           # complete, or an error
     else:
         raise AssertionError("portal never completed")
-    sock.sendall(msg(b"Q", cstr("COMMIT")))
-    drain()
+    if not ends[-1].startswith("error:"):
+        sock.sendall(msg(b"Q", cstr("COMMIT")))
+        drain()
     sock.close()
     return values, ends
+
 
 
 def exercise(db, directory):
@@ -554,15 +575,23 @@ def exercise(db, directory):
         nested_plan = sql(db, PARALLEL + "EXPLAIN (COSTS OFF) " + nested_read)
         #     The planner keeps the function's qual, which names no column, as
         #     a one-time filter on a Result node of the parallel part: the
-        #     leader evaluates it while it is in the parallel section.
+        #     leader and every worker evaluate their own copy of it inside
+        #     the parallel section.  The leader's evaluation is refused where
+        #     the scan's begin reads the capture policy; a worker's where it
+        #     asks for a managed scan without the leader's plan.  Which of the
+        #     two the client is told is a race between the processes (under a
+        #     loaded host the workers' error came first), so both are
+        #     accepted: each is a 0A000, and neither harms the server.
         assert nested_plan.index("Gather") < nested_plan.index("One-Time Filter: (par_inner() IS NOT NULL)"), \
             nested_plan
         assert sql(db, SERIAL + nested_read) == sql(db, SERIAL + nested_read.replace(
             "AND par_inner() IS NOT NULL", "")), "outside a parallel section the function reads the table"
         inside = subprocess.run(PSQL + ["-d", db], input=PARALLEL + nested_read + "; SELECT 1;",
                                 capture_output=True, text=True, timeout=60, env=os.environ)
-        assert inside.returncode and "ERROR:  0A000: lakehouse: capture binding policy cannot be read " \
-            "during a parallel statement" in inside.stderr, inside.stderr[-600:]
+        assert inside.returncode and "ERROR:  0A000: lakehouse: " in inside.stderr, inside.stderr[-600:]
+        assert ("capture binding policy cannot be read during a parallel statement" in inside.stderr or
+                "a managed scan cannot run in a parallel worker without the leader's plan" in inside.stderr), \
+            inside.stderr[-600:]
         assert "terminator" not in inside.stderr and "closed the connection" not in inside.stderr, \
             inside.stderr[-600:]
         assert sql(db, "SELECT 1") == "1", "the server came through it"
@@ -638,6 +667,64 @@ def exercise(db, directory):
         assert portal_ends[-1] == "complete" and "suspended" in portal_ends, portal_ends[:3]
         receipt["serial_custom_scan_beside_parallel"][
             "row_limited_portal_over_never_evaluated_read"] = True
+
+        # 1c8. When a row-limited portal opens its serial scan.  A run core
+        #      executes locally keeps the first-demand open, so a portal that
+        #      waits between its Execute messages opens nothing until the run
+        #      that reaches the scan.  The plan holds a parallel part under a
+        #      Limit and the serial managed CustomScan of eventssmall as the
+        #      other arm; under recorded statistics, where planning loads no
+        #      table, that arm's load-table request is the open.  The first
+        #      Execute takes its three rows from the Limit arm and opens
+        #      nothing; the resumed run opens the scan at its first demand.
+        arm_route = f"/v1/enrolled/namespaces/{db}/tables/eventssmall"
+        arm_options = PORTAL_PARALLEL_OPTIONS + " -c lakehouse.stats_source=recorded"
+        arm_mark = [0]
+        union_rows = ("(SELECT a.score FROM events a WHERE a.label = 'g0' LIMIT 5) "
+                      "UNION ALL (SELECT s.score FROM eventssmall s)")
+        union_plan = sql(db, "SET lakehouse.stats_source = 'recorded'; " + PARALLEL +
+                         "EXPLAIN (COSTS OFF) " + union_rows)
+        assert "Gather" in union_plan and "Limit" in union_plan \
+            and "LakehouseManagedScan" in union_plan, union_plan
+
+        def mark_arm():
+            arm_mark[0] = len(calls)
+
+        def loads_so_far(sink):
+            # An after-Execute hook: the serial arm's loads since the mark.
+            def after(index, end):
+                sink.append(sum(1 for (m, p) in calls[arm_mark[0]:]
+                                if m == "GET" and p == arm_route))
+            return after
+
+        arm_loads = []
+        arm_values, arm_ends = suspended_portal_values(
+            db, union_rows, (3, 0), 3, options=arm_options, before_first_execute=mark_arm,
+            after_execute=loads_so_far(arm_loads))
+        assert arm_ends == ["suspended", "complete"], arm_ends
+        assert arm_loads == [0, 1], ("the first Execute reaches no row of the serial arm and "
+                                     "opens nothing; the resumed run opens the scan at its "
+                                     "first demand", arm_loads)
+        assert [int(v) for v in sql(db, SERIAL + "SET lakehouse.stats_source = 'recorded'; "
+                             + union_rows).split()] == arm_values
+        #      A resumed run that fails before it reaches the serial arm opens
+        #      nothing either: the fourth row of the Limit arm divides by zero.
+        failing_rows = ("(SELECT a.score / (row_number() OVER () - 4) FROM events a "
+                        "WHERE a.label = 'g0' LIMIT 4) UNION ALL (SELECT s.score FROM eventssmall s)")
+        failing_plan = sql(db, "SET lakehouse.stats_source = 'recorded'; " + PARALLEL +
+                           "EXPLAIN (COSTS OFF) " + failing_rows)
+        assert "Gather" in failing_plan and "LakehouseManagedScan" in failing_plan, failing_plan
+        sql(db, SERIAL + failing_rows, error="22012")
+        fail_loads = []
+        fail_values, fail_ends = suspended_portal_values(
+            db, failing_rows, (3, 0), 3, options=arm_options, before_first_execute=mark_arm,
+            after_execute=loads_so_far(fail_loads))
+        assert fail_ends == ["suspended", "error:22012"], (fail_ends, failing_plan)
+        assert len(fail_values) == 3 and fail_loads == [0, 0], (
+            "a resumed run that fails before the serial arm opens nothing", fail_loads, failing_plan)
+        receipt["serial_custom_scan_beside_parallel"][
+            "row_limited_portal_opens_its_serial_scan_at_its_first_demand"] = True
+
         # 1c2. Small-dimension Parallel Hash unlock (Gap 1): with default
         #      min_parallel_table_scan_size (8MB = 1024 pages) and default
         #      parallel costs, eventssmall (3 pages) gets a 1-worker
