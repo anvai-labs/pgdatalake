@@ -219,7 +219,11 @@ fn a_successor_owner_admits_against_the_book_before_registration() {
     let grant = {
         let client = first.client();
         client.register();
-        client.reserve(GrantClass::Retention, 8 * MIB).unwrap()
+        // The raw request below uses key 2. Keep both fixture keys
+        // independent of reservations made by other tests in this process.
+        client
+            .reserve_with_key(GrantClass::Retention, 8 * MIB, 1)
+            .unwrap()
     };
     drop(first);
     // The previous owner exited cleanly; its successor finds the grant
