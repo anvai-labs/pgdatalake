@@ -139,17 +139,40 @@ class RefusedTest(unittest.TestCase):
                 self.assertFalse(markdown_blocks.bare_marker(text))
 
     def test_content_past_block_quote_markers(self):
+        # As CommonMark has it, up to three spaces may stand before a marker inside another.
         for text, content in {"> a": "a", ">> a": "a", "  > > a": "a", ">a": "a", "a": "a", "> ": "",
-                              "> -": "-", ">": ""}.items():
+                              "> -": "-", ">": "", ">  > a": "a", ">   > a": "a", ">    > a": "a",
+                              ">  >  > a": "a"}.items():
             with self.subTest(text=text):
                 self.assertEqual(markdown_blocks.after_quotes(text), content)
-        for text in (">     code", "    code", "\t> a"):
+        for text in (">     code", "    code", "\t> a", ">     > a", ">  >     a"):
             with self.subTest(text=text):
                 self.assertIsNone(markdown_blocks.after_quotes(text))
 
+    def test_a_line_blank_past_its_quote_markers_is_blank(self):
+        # However wide the line is indented past its markers, it is a blank line inside the
+        # quote: no paragraph stands open after it, so an equals line or a break is no underline.
+        for text in (">   ", ">> \t", ">", ">          ", "  >     "):
+            with self.subTest(text=text):
+                self.assertTrue(markdown_blocks.quote_blank(text))
+        for text in ("> a", "a", "   ", "", ">     a", "    > a", "> > a"):
+            with self.subTest(text=text):
+                self.assertFalse(markdown_blocks.quote_blank(text))
+        for text in (">           \n===", ">     \n---", ">\n***"):
+            with self.subTest(text=text):
+                self.assertEqual(kinds(text), ["text"] * 2)
+        self.assertEqual(kinds("word\n> a\n==="), ["text", "text", "text"])
+        # So an equals line after it is a paragraph, not a setext heading's underline.
+        for text in (">     \n> ===", "> text\n>     \n> ===", ">     \n    ==="):
+            with self.subTest(text=text):
+                self.assertEqual(kinds(text), ["text"] * (text.count("\n") + 1))
+
     def test_quote_markers_are_counted(self):
+        # The counts are markdown-it-py's: `>  > a`, `>   > a` and `>    > a` each open two
+        # block quotes, and `>     > a` opens one that holds code.
         for text, count in {"> a": 1, ">> a": 2, "  > > a": 2, ">>>a": 3, " >	a": 1, "a > b": 0,
-                            "    > a": 0, "": 0}.items():
+                            "    > a": 0, "": 0, ">  > a": 2, ">   > a": 2, ">    > a": 2, ">     > a": 1,
+                            ">  >  > a": 3, "> >   > a": 3, "  >  > a": 2}.items():
             with self.subTest(text=text):
                 self.assertEqual(markdown_blocks.quote_markers(text), count)
 
@@ -174,15 +197,20 @@ class RefusedTest(unittest.TestCase):
     def test_a_block_quote_never_lies_in_a_list_item_or_holds_one(self):
         # RULES §7: each block quote stands at column 0 on a line of its own.
         for text in ("> - x", "> 1. x", ">> - x", "> > 10. x", "- > x", "* > x", "10. > x", "- - > x",
-                     "  > x", "   > x", "    > x", "\t> x", "x\n  > x", "- >x", "-\t>x"):
+                     "  > x", "   > x", "    > x", "\t> x", "x\n  > x", "- >x", "-\t>x",
+                     ">  - x", ">   - x", ">    - x", ">  2. x", ">  > ```", ">    > # h", ">  > <!-- c",
+                     "> > x", ">> x", ">>>a", ">  > x", ">   > x", ">    > x", "> >  > x"):
             with self.subTest(text=text):
                 self.assertEqual(kinds(text)[-1], "nested")
-        for text in ("> x", ">> x", "> > x", "- x", "a > b", "x -> y", ">x", "->"):
+        for text in ("> x", "- x", "a > b", "x -> y", ">x", "->", ">     > x", ">     >> x"):
             with self.subTest(text=text):
                 self.assertEqual(kinds(text), ["text"])
 
     def test_quote_prefixes_and_items(self):
         self.assertEqual(markdown_blocks.quote_prefix("> > x"), "> > ")
+        self.assertEqual(markdown_blocks.quote_prefix("> a"), "> ")
+        self.assertEqual(markdown_blocks.quote_prefix(">    > x"), ">    > ")
+        self.assertEqual(markdown_blocks.quote_prefix("    > x"), "")
         self.assertEqual(markdown_blocks.quote_prefix(">>x"), ">>")
         self.assertEqual(markdown_blocks.quote_prefix("  >x"), "  >")
         self.assertEqual(markdown_blocks.quote_prefix("x > y"), "")
@@ -345,6 +373,15 @@ class RefusedTest(unittest.TestCase):
         self.assertEqual(kinds("Title\n=-"), ["text", "text"])
         self.assertEqual(kinds("- item\n   ---"), ["text", "text"])
         self.assertEqual(kinds("Title\n---\t"), ["text", "setext"])  # a trailing tab
+        # A setext heading's underline follows a paragraph line only: not indented code,
+        # which starts where no paragraph stands open, nor a thematic break.
+        self.assertEqual(kinds("---\n==="), ["text", "text"])
+        self.assertEqual(kinds("***\n==="), ["text", "text"])
+        self.assertEqual(kinds("    code\n  ="), ["text", "text"])
+        self.assertEqual(kinds("text\n***\n==="), ["text", "text", "text"])
+        self.assertEqual(kinds("- item\n\n      code\n  ==="), ["text"] * 4)
+        self.assertEqual(kinds("text\n    code\n==="), ["text", "text", "setext"])
+        self.assertEqual(kinds("\tcode\n="), ["text", "text"])
 
     def test_unsupported_returns_the_first_refused_line(self):
         found = markdown_blocks.unsupported(markdown_blocks.lines("a\n\n<div>\nT\n==="))

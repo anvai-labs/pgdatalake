@@ -434,8 +434,13 @@ way, so that it never passes text GitHub shows differently:
 
 - a line that starts an HTML block other than a comment, and a line of text in
   which a comment starts, inside a list item as well; a backtick inside an
-  HTML tag or an autolink in paragraph text. Other inline HTML is not
-  examined;
+  HTML tag, an autolink, or the target or the title of a link or image, or
+  after the `(` of a link that does not close on its line, in paragraph text;
+  a code span inside a link; a `[`, a code span and then a backtick string
+  that pairs with none, in one paragraph; a superseded
+  note's marker inside an HTML tag; a line with a backtick or such a marker
+  after a line of its paragraph that ends inside an HTML tag. Other inline
+  HTML is not examined;
 - a setext heading's underline (use ATX headings), a run of hyphens or of
   equals signs after a paragraph line inside a list item or a block quote,
   which GitHub reads as one, an indented or block-quoted line of only `=`
@@ -443,17 +448,23 @@ way, so that it never passes text GitHub shows differently:
 - a heading, code fence, HTML block or comment that starts inside a list item
   or a block quote, indented by one to three columns, or after a list or
   block-quote marker, and a block quote that is indented, follows a list
-  marker or holds a list item. Lists and block quotes hold paragraph text
+  or block-quote marker, or holds a list item. Lists and block quotes hold paragraph text
   only: each heading, fence, comment and block quote starts at column 0, on a
   line of its own;
-- a tab in the indentation of a list item's text, or after its marker;
+- a tab in the indentation of a list item's text, or after a list or
+  block-quote marker;
 - a list item whose first line holds a thematic break, nothing but markers or
-  the start of a block, and a block quote whose first line holds indented
-  code or a list item;
+  the start of a block, and a block quote whose first line holds a list item;
 - a link that runs over two lines: write its brackets, target and title on one
   line. So is the title of a link reference definition that stands on the line
   after it. A definition is read wherever a block starts, past list or
-  block-quote markers too;
+  block-quote markers too. A target may hold a `>` or a `<` after its first
+  character, as in CommonMark; a bare one may not begin with `<`, and GitHub
+  reads no link there. A definition whose label holds a bracket, a backslash
+  or a backtick is refused, since GitHub and the check may not agree whether
+  the line is one, and so is a footnote definition (`[^1]: text`), wherever
+  the line stands: GitHub ends a paragraph with it, and the stand-in does
+  not read it so;
 - a line whose reading would depend on the indentation of a list item the
   check does not track, such as an ordered item numbered other than 1, or a
   line indented four columns, after a paragraph line, and a line indented
@@ -461,7 +472,9 @@ way, so that it never passes text GitHub shows differently:
   block quote. The message names the line: write it at column 0, or leave a
   blank line before it.
 
-A superseded note lasts no longer than its paragraph.
+A superseded note lasts no longer than its paragraph. A link reference
+definition in a superseded section still defines its link, and its target is
+checked.
 
 The check lists the few exceptions, each with its reason: a planned path, a
 former name, a path in another repository, or a name that is not a path.

@@ -86,12 +86,16 @@ LEADING = re.compile(r"(?:[ \t]|>)*")
 # is a thematic break, not a setext heading.
 CONTAINER = re.compile(r"^ {0,3}(?:>|[-+*](?:[ \t]|$)|[0-9]{1,9}[.)](?:[ \t]|$))")
 # A block-quote marker, or a list marker with the space that must follow it.
-MARKER = re.compile(r">[ \t]?|[-+*][ \t]+|[0-9]{1,9}[.)][ \t]+")
+# As CommonMark has it, up to three spaces may stand before a block-quote
+# marker that lies inside another, and before a list marker past quote markers.
+QUOTE_MARKER = r" {0,3}>[ \t]?"
+MARKER = re.compile(QUOTE_MARKER + r"|[-+*][ \t]+|[0-9]{1,9}[.)][ \t]+")
 # A list marker, with the space that must follow it.
 LIST_MARKER = r"(?:[-+*]|[0-9]{1,9}[.)])[ \t]+"
 # A block quote that does not stand at column 0 on a line of its own: its marker
-# is indented, follows a list marker, or has one after it.
-NESTED_QUOTE = re.compile(r"^[ \t]+>|^ {0,3}(?:>[ \t]?)+(?:" + LIST_MARKER + r")"
+# is indented, follows a list marker, or has one after it. A second marker on the
+# line, whatever stands between the two, is a quote inside a quote: refused below.
+NESTED_QUOTE = re.compile(r"^[ \t]+>|^ {0,3}(?:" + QUOTE_MARKER + r")+(?: {0,3}" + LIST_MARKER + r")"
                           r"|^ {0,3}(?:" + LIST_MARKER + r")+>")
 # A marker with the spaces that follow it: a block-quote marker's are optional,
 # a list marker's first one is required.
@@ -104,8 +108,9 @@ THEMATIC = re.compile(r"(?:(?:\*[ \t]*){3,}|(?:_[ \t]*){3,}|(?:-[ \t]*){3,})$")
 # bullet, or an ordered item whose number is 1.
 ITEM = re.compile(r"(?:[-+*][ \t]+|[0-9]{1,9}[.)][ \t]+)")
 INTERRUPTING_ITEM = re.compile(r"(?:[-+*][ \t]+|0*1[.)][ \t]+)")
-# The block-quote markers a line begins with.
-QUOTES = re.compile(r" {0,3}((?:>[ \t]?)+)")
+# The block-quote markers a line begins with: the first may be indented by up
+# to three spaces, and each one inside another by up to three more.
+QUOTES = re.compile(r" {0,3}>[ \t]?(?:" + QUOTE_MARKER + r")*")
 # A list marker with nothing after it.
 BARE_MARKER = re.compile(r"(?:[-+*]|[0-9]{1,9}[.)])[ \t]*$")
 # A table's delimiter row: cells of hyphens, with optional colons, between pipes.
@@ -225,11 +230,27 @@ def after_quotes(text):
         return None
     end = 0
     while True:
-        found = re.match(r">[ \t]?", rest[end:])
+        found = re.match(QUOTE_MARKER, rest[end:])
         if not found:
             break
         end += found.end()
     return unindented(rest[end:])
+
+
+def quote_blank(text):
+    """Whether a line holds block-quote markers and then spaces or tabs only: a blank line
+    inside the quote, which ends a paragraph as a blank line does, however wide its
+    indentation is."""
+    rest = unindented(text)
+    if rest is None:
+        return False
+    end = 0
+    while True:
+        found = re.match(QUOTE_MARKER, rest[end:])
+        if not found:
+            break
+        end += found.end()
+    return bool(end) and not rest[end:].strip(" \t")
 
 
 def quote_prefix(text):
@@ -310,26 +331,31 @@ def starts(text):
 
 def lines(text):
     """Return the Lines of a Markdown text, in order."""
-    result, fence, comment = [], None, False
+    result, fence, comment, paragraph = [], None, False, []
+
+    def add(line, opens):
+        result.append(line)
+        paragraph.append(opens)           # whether a paragraph stands open after this line
+
     for number, line in enumerate(text.split("\n"), 1):
         if "\r" in line:
-            result.append(Line(number, line, "cr"))
+            add(Line(number, line, "cr"), False)
             continue
         if fence:
-            result.append(Line(number, line, "fence"))
+            add(Line(number, line, "fence"), False)
             if closes(line, *fence):
                 fence = None
             continue
         if comment:
             comment = "-->" not in line
-            result.append(Line(number, line, "comment" if comment or not after_closer(line)
-                               else "html"))
+            add(Line(number, line, "comment" if comment or not after_closer(line) else "html"),
+                False)
             continue
         content = unindented(line)
         found = starts(content) if content is not None else None
         inside = after_markers(line)
-        if NESTED_QUOTE.match(line):
-            kind = "nested"                    # a block quote inside a list item, or the reverse
+        if NESTED_QUOTE.match(line) or quote_markers(line) > 1:
+            kind = "nested"                    # a quote inside a list item or another quote, or the reverse
         elif found == "html":
             kind = "html"                      # wherever it stands in the first four columns
         elif inside is not None and starts(inside):
@@ -343,30 +369,41 @@ def lines(text):
         else:
             kind = None
         if kind in ("html", "nested"):
-            result.append(Line(number, line, kind))
+            add(Line(number, line, kind), False)
             continue
         if kind == "fence":
             fence = opener(content)
-            result.append(Line(number, line, "fence"))
+            add(Line(number, line, "fence"), False)
             continue
         if kind == "comment":
             comment = "-->" not in line  # "<!-->" and "<!--->" end where they open
-            result.append(Line(number, line, "comment" if comment or not after_closer(line)
-                               else "html"))
+            add(Line(number, line, "comment" if comment or not after_closer(line) else "html"),
+                False)
             continue
         if kind == "heading":
-            result.append(Line(number, line, "heading", *heading(content)))
+            add(Line(number, line, "heading", *heading(content)), False)
             continue
-        previous = result[-1] if result else None
-        in_paragraph = previous is not None and previous.kind == "text" and not blank(previous.text)
+        in_paragraph = paragraph[-1] if paragraph else False
+        # An indented or block-quoted line of only `=` after a paragraph line is a setext
+        # heading's underline inside a list item or a block quote as well.
         if (in_paragraph and EQUALS.fullmatch(line[LEADING.match(line).end():])
                 and (line[:1] in (" ", "\t") or quote_prefix(line))):
-            result.append(Line(number, line, "setext"))   # an underline inside a container too
+            add(Line(number, line, "setext"), False)
             continue
+        # Another setext heading's underline follows a paragraph line: a line of paragraph
+        # text, or one that continues such a paragraph lazily. It does not follow indented
+        # code, which starts only where no paragraph stands open, nor a thematic break.
+        previous = result[-1] if result else None
         if in_paragraph and UNDERLINE.match(content or "") and not CONTAINER.match(previous.text):
-            result.append(Line(number, line, "setext"))
+            add(Line(number, line, "setext"), False)
             continue
-        result.append(Line(number, line, "text"))
+        # A blank line opens no paragraph. A line indented four columns, or beginning with a
+        # tab, opens one only where a paragraph already stands open, which it then continues;
+        # elsewhere it is code. A thematic break opens none.
+        opens = (not blank(line) and not quote_blank(line)
+                 and not (content is not None and thematic(content))
+                 and (in_paragraph or content is not None))
+        add(Line(number, line, "text"), opens)
     return result
 
 
