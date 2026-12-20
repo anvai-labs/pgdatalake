@@ -181,14 +181,22 @@ def exercise(ready, directory, stream_host=None):
                  published_root=target["StorageDescriptor"]["Location"])
     check_decode_batches(sample, decode_host, "catalog", "manifest_list_sha256", digest, scan_glue, **route)
 
-    terminal = exercise_stream(vector, directory.parent / "stream", s3, glue, account,
-                               publish_fixture, options, stream_host)
+    from unittest.mock import patch
+    import pgdatalake_embedded as package
+
+    # The two-group fixture can pass even if the reader inherits budgeted.
+    # Check the actual native configuration on failure, cancellation and retry.
+    with patch.object(package._native, "Worker", wraps=package._native.Worker) as workers:
+        terminal = exercise_stream(vector, directory.parent / "stream", s3, glue, account,
+                                   publish_fixture, options, stream_host)
+    assert workers.call_count == len(terminal["python"]) == 3
+    for call in workers.call_args_list:
+        assert json.loads(call.args[0]).get("read_window_growth") == "off"
+
     options["reader_cache"] = ReaderCache(memory_bytes=1 << 20)
     cold = []
     read(lambda: 1, cold.append)
     assert exact_score_receipt(run, cold) == receipt
-    from unittest.mock import patch
-    import pgdatalake_embedded as package
 
     def binding(**limits):
         with patch.object(package._native, "Worker") as worker:

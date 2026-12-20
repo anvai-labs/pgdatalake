@@ -894,7 +894,9 @@ requires its own physical vector in every host claiming it.
 
 **2026-12-15 · Same-file terminal checks.** Publish the stream vector as
 a distinct v2 snapshot with one file and no deletes. Use the recorded
-Reader with one batch slot, growth off and no retained ranges. Check
+Reader with one batch slot and no retained ranges. Both the Rust and
+Python drivers explicitly select `off` for read-window growth. Check the
+Python worker configuration on error, cancellation and fresh retry. Check
 actual group byte spans from the Parquet footer. Group one must stay
 untouched through delivery of group zero. Corrupt only the second page
 header for the decode case. In the cancellation case withhold the

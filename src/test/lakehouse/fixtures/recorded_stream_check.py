@@ -35,7 +35,7 @@ def python_attempt(_mode, route, enrollment, run, groups, first, interrupt):
 
     try:
         report = scan_glue(enrollment, run, **route, authorize=lambda: 1, on_batch=receive,
-                           admission=owner, cancellation=token, observe=True)
+                           read_window_growth="off", admission=owner, cancellation=token, observe=True)
     except RuntimeError as error:
         if "storage read interrupted" in str(error):
             status = "cancelled"
