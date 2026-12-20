@@ -726,10 +726,12 @@ carries it.
   shows a publication it verified for the table after it, because
   anchored there the rows above it would be served by neither the lake
   nor the overlay. The record cannot order a proposal that names no
-  sequence number, so it lets a head through when either proposal, the
-  attested one or the later publication's, names none; the transport's
-  own proposals always carry one, so it takes a foreign or unparseable
-  proposal. A wrong head it cannot place lasts until the table is
+  sequence number. The attested head's own proposal naming none lets
+  that head through, and a later publication whose proposal names none
+  is never the one that refuses a head, though a numbered one beside it
+  still does. The transport's own proposals always carry one, so this
+  takes a foreign or unparseable proposal. A wrong head it cannot place
+  lasts until the table is
   enrolled again: one behind `main`'s head leaves the rows published after
   it in no read, with no error, and one off `main`'s retained ancestry
   fails every read.
@@ -748,8 +750,8 @@ carries it.
   longer a reader's, does not stop the table: the receipt's
   `read_grants_not_carried` names it, and the operator decides. Native
   send approvals carry credentials and expiry and are not carried: the
-  procedure reports how many the old binding held, and the operator
-  approves them again.
+  procedure reports how many unexpired ones the old binding holds, and
+  the operator approves them again.
 - **The decision.** Rows a restore undid are in the lake at or below the
   head, and naming the head, `main`'s head read after the drain, is the
   decision to serve them again. Reads at
