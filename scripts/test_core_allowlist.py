@@ -134,7 +134,7 @@ class CoreAllowlistTest(unittest.TestCase):
 
     def check_on(self, repo, *options):
         result = subprocess.run(
-            [sys.executable, str(CHECK), "--root", str(repo), *options],
+            [sys.executable, "-B", str(CHECK), "--root", str(repo), *options],
             capture_output=True, text=True)
         self.assertIn(result.returncode, (0, 1, 2), result.stderr)
         return result
@@ -273,12 +273,15 @@ class CoreAllowlistTest(unittest.TestCase):
                     "> b | %s | w |" % path,
                     "<div> | %s | w" % path,
                     "| gram\\mar | %s | w |" % path,
-                    "| gram\tmar | %s | w |" % path):
+                    "| gram\tmar | %s | w |" % path,
+                    "| b | %s | a\\b |" % path,
+                    "| b | %s | a<b> |" % path,
+                    "| b | %s | a\tb |" % path):
             with self.subTest(row=row):
                 text = rules(ROWS + "\n" + row)
                 result = self.check(text=text)
                 self.assertEqual(result.returncode, 2, result.stderr)
-                if row.startswith("<div>"):
+                if row.startswith(("<div>", "| b | <!--")):
                     self.assertIn("holds raw HTML, a setext heading or a carriage return", result.stderr)
                 else:
                     self.assertIn("specs/lakehouse/RULES.md:%d: a table row must have the form"
@@ -349,6 +352,23 @@ class CoreAllowlistTest(unittest.TestCase):
                 result = self.check(text=rules().replace(old, "(the files named elsewhere)"))
                 self.assertEqual(result.returncode, 2, result.stderr)
                 self.assertIn("lists no path", result.stderr)
+
+    def test_prose_with_a_pipe_before_the_header_is_refused(self):
+        head = "| Area | Files | What the change does |"
+        text = rules().replace(head, "prose | with a pipe\n\n" + head)
+        result = self.check(text=text)
+        self.assertEqual(result.returncode, 2, result.stderr)
+        self.assertIn("specs/lakehouse/RULES.md:%d: the table must begin with the header"
+                      % line_of(text, "prose | with a pipe"), result.stderr)
+
+    def test_a_heading_that_only_contains_the_section_title_is_not_the_section(self):
+        # It must begin with the title; one that merely holds it is another section.
+        decoy = "## See ## 3. Core-allowlist for the table"
+        text = rules().replace("## 3. Core-allowlist", decoy + "\n\nNo pipes here.\n\n## 3. Core-allowlist")
+        self.assertIn(decoy, text)
+        result = self.check(text=text)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.count("match 4 table entries"), 1, result.stdout)
 
     def test_a_second_header_is_rejected(self):
         head = "| Area | Files | What the change does |"
@@ -426,14 +446,27 @@ class CoreAllowlistTest(unittest.TestCase):
         # table after the blocks still is, so each fence also closes.
         stale = "| illustration | `src/not/a/path.c` | an example |"
         for block in ("```text | with a pipe in its info string\n%s\n```" % stale,
-                      "~~~\n```\n%s\n~~~" % stale,
-                      "   ```\n%s\n   ```" % stale):
+                      "~~~\n```\n%s\n~~~" % stale):
             with self.subTest(block=block):
                 head = "| Area | Files | What the change does |"
                 text = rules().replace(head, block + "\n\n" + head)
                 result = self.check(text=text)
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertEqual(result.stdout.count("match 4 table entries"), 1, result.stdout)
+
+    def test_a_block_that_starts_indented_or_after_a_marker_is_refused(self):
+        # It may lie in a list item or a block quote, where GitHub can end it
+        # where the check does not look.
+        for block in ("   ```\n%s\n   ```", "- ```\n%s\n  ```", "> # a note\n\n%s", "  ## a note\n\n%s",
+                      "- <!-- a note -->\n\n%s"):
+            with self.subTest(block=block):
+                stale = "| illustration | `src/not/a/path.c` | an example |"
+                head = "| Area | Files | What the change does |"
+                text = rules().replace(head, (block % stale) + "\n\n" + head)
+                result = self.check(text=text)
+                self.assertEqual(result.returncode, 2, result.stderr)
+                self.assertIn("starts a heading, code fence, HTML block, comment or block quote "
+                              "indented or after a list or block-quote marker", result.stderr)
 
     def test_a_fence_closes_only_on_a_long_enough_bare_run_of_its_character(self):
         # Each block holds a row for a changed file the table does not list. On
@@ -623,7 +656,7 @@ class CoreAllowlistTest(unittest.TestCase):
         (wrapper / "git").chmod(0o755)
         env = dict(os.environ, PATH="%s:%s" % (wrapper, os.environ["PATH"]), GIT_LOG=str(log))
         result = subprocess.run(
-            [sys.executable, str(CHECK), "--root", str(where or self.repo), *options],
+            [sys.executable, "-B", str(CHECK), "--root", str(where or self.repo), *options],
             capture_output=True, text=True, env=env)
         self.assertIn(result.returncode, (0, 1, 2), result.stderr)
         return result, log.read_text().splitlines()
@@ -634,7 +667,7 @@ class CoreAllowlistTest(unittest.TestCase):
                   self.output("for-each-ref", where=fork))
         with tempfile.TemporaryDirectory() as scratch:
             result = subprocess.run(
-                [sys.executable, str(CHECK), "--root", str(fork), "--base-url", url],
+                [sys.executable, "-B", str(CHECK), "--root", str(fork), "--base-url", url],
                 capture_output=True, text=True, env=dict(os.environ, TMPDIR=scratch))
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertEqual(os.listdir(scratch), [])  # the throwaway store was removed
@@ -689,7 +722,7 @@ class CoreAllowlistTest(unittest.TestCase):
                          "core allowlist: RULES §3 lists 4 entries in 4 areas")
 
     def test_the_repositorys_rules_parse(self):
-        result = subprocess.run([sys.executable, str(CHECK), "--rules-only"],
+        result = subprocess.run([sys.executable, "-B", str(CHECK), "--rules-only"],
                                 capture_output=True, text=True)
         self.assertEqual(result.returncode, 0, result.stderr)
 

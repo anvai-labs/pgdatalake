@@ -135,11 +135,11 @@ are documented in the
   check the PR run and the separate required `sentinel` on the same head.
   Upstream "CI for PostgreSQL" runs are no-ops here.
 
-  ```sh
-  export GH_REPO=anvai-labs/pgdatalake
-  gh run list --workflow datalake-ci --event pull_request --commit "$(git rev-parse HEAD)"
-  gh pr checks --required
-  ```
+```sh
+export GH_REPO=anvai-labs/pgdatalake
+gh run list --workflow datalake-ci --event pull_request --commit "$(git rev-parse HEAD)"
+gh pr checks --required
+```
 
 ## 2. Conformance suite (the acceptance bar)
 
