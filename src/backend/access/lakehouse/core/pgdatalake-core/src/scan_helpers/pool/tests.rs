@@ -445,3 +445,50 @@ fn externally_owned_arrow_slices_are_charged_at_least_to_their_end() {
     b.data = RecordBatch::try_from_iter([("slice", Arc::new(array) as ArrayRef)]).unwrap();
     assert!(b.charge().unwrap() >= 403 + b.live_idx.capacity() * size_of::<u32>());
 }
+
+#[test]
+fn all_valid_slices_still_retain_the_original_validity_buffer() {
+    use arrow::array::{Array, StructArray};
+    use arrow::datatypes::{DataType, Field};
+
+    let values = Int64Array::from(vec![Some(1), None]).slice(0, 1);
+    let mask = values.nulls().unwrap().buffer().capacity();
+    assert!(mask > 0);
+    assert_eq!(values.null_count(), 0);
+    let expected = values.values().inner().capacity() + mask;
+    let leaf = Arc::new(values) as ArrayRef;
+    let nested = Arc::new(StructArray::from(vec![(
+        Arc::new(Field::new("n", DataType::Int64, true)),
+        leaf.clone(),
+    )])) as ArrayRef;
+    for column in [leaf, nested] {
+        let mut b = batch(0, 0);
+        b.data = RecordBatch::try_from_iter([("a", column.clone()), ("b", column)]).unwrap();
+        let bytes = expected + b.live_idx.capacity() * size_of::<u32>();
+        assert_eq!(b.charge().unwrap(), bytes);
+        let start = |limit| {
+            let data = b.data.clone();
+            ScanPool::launch(
+                1,
+                ReadCancellation::default(),
+                Limits {
+                    bytes: limit,
+                    ..limits(1)
+                },
+                move |file, emit| {
+                    let mut item = batch(file, 0);
+                    item.data = data.clone();
+                    emit(item)
+                },
+                spawn,
+            )
+            .unwrap()
+        };
+        assert_eq!(drain(start(bytes)), [(0, 0)]);
+        assert!(matches!(
+            start(bytes - 1).next(),
+            Err(UnitError::BatchTooLarge { bytes: required, limit })
+                if required == bytes && limit == bytes - 1
+        ));
+    }
+}

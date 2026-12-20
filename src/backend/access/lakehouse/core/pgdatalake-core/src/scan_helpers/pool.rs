@@ -12,8 +12,8 @@ use std::time::Duration;
 mod tests;
 
 impl FileBatch {
-    /// Count Arrow backing capacities once per batch, including validity
-    /// buffers and children. A sliced buffer retains the entire allocation.
+    /// Charge retained buffers, including the backing of a sliced array.
+    /// Repeated projections of the same array share one charge.
     fn charge(&self) -> Result<usize, UnitError> {
         let mut seen = HashSet::new();
         let mut bytes = self
@@ -21,21 +21,31 @@ impl FileBatch {
             .capacity()
             .checked_mul(size_of::<u32>())
             .ok_or(UnitError::ByteOverflow)?;
+        let mut columns = HashSet::new();
         for column in self.data.columns() {
+            if !columns.insert(Arc::as_ptr(column).cast::<()>()) {
+                continue;
+            }
+            // Arrow's to_data() can omit a retained validity bitmap when
+            // the slice has no nulls. Ask the live array for its bitmap.
+            // For children use Arrow's recursive live-array accounting,
+            // even if siblings conservatively charge a shared buffer twice.
             let data = column.to_data();
-            let mut stack = vec![&data];
-            while let Some(array) = stack.pop() {
-                stack.extend(array.child_data());
-                let validity = array.nulls().map(|n| n.inner().inner());
-                for buffer in array.buffers().iter().chain(validity) {
-                    let extent = buffer
-                        .ptr_offset()
-                        .checked_add(buffer.len())
-                        .ok_or(UnitError::ByteOverflow)?;
-                    let capacity = buffer.capacity().max(extent);
-                    if seen.insert((buffer.data_ptr(), capacity)) {
-                        bytes = bytes.checked_add(capacity).ok_or(UnitError::ByteOverflow)?;
-                    }
+            if !data.child_data().is_empty() {
+                bytes = bytes
+                    .checked_add(column.get_buffer_memory_size())
+                    .ok_or(UnitError::ByteOverflow)?;
+                continue;
+            }
+            let validity = column.nulls().map(arrow::buffer::NullBuffer::buffer);
+            for buffer in data.buffers().iter().chain(validity) {
+                let extent = buffer
+                    .ptr_offset()
+                    .checked_add(buffer.len())
+                    .ok_or(UnitError::ByteOverflow)?;
+                let capacity = buffer.capacity().max(extent);
+                if seen.insert((buffer.data_ptr(), capacity)) {
+                    bytes = bytes.checked_add(capacity).ok_or(UnitError::ByteOverflow)?;
                 }
             }
         }

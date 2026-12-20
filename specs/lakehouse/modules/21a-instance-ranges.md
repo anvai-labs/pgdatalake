@@ -1128,10 +1128,13 @@ The consumer visits files in inventory order, including empty files.
 Completion and failure signals take no queue space.
 
 Charge the capacity of the live index vector and the Arrow buffers,
-including validity buffers and child arrays. Count each backing pointer
-and capacity pair once per batch. Use at least the end offset of the
-visible slice if the reported capacity is smaller. Check additions for
-overflow. This bounds queued payload as reported by Arrow. It excludes
+including validity buffers and child arrays. A slice with no nulls can
+still retain the original bitmap. Read it from the live array. Repeated
+projections of one array share one charge. For flat columns count each
+backing pointer and capacity pair once per batch, using at least the end
+offset of the slice. For nested columns use Arrow's recursive live buffer
+size, which can count shared child buffers more than once. Check the
+sum for overflow. This bounds queued payload as reported by Arrow. It excludes
 allocator overhead, hidden allocations of external owners, decoder
 scratch, a producer's pending batch and results already transferred to
 the caller. The separate host budget must cover retained memory through
