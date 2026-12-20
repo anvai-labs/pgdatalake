@@ -288,13 +288,18 @@ without parallelism for that execution; inside a parallel-aware parent the
 leader is merely one participant, so no "workers idle, leader serial"
 fallback exists. A serial managed `CustomScan` outside every `Gather` is not
 a reason to run without workers: no scan may begin inside a parallel
-section, so the hook opens those just before a run that will enter one, and
-the leader alone reads them while the workers read the parallel part. The
-walks that decide and that open reach every managed read of the plan, the
-init plans and sub plans under a managed node included. The open is made
-with the statement's scope running and takes the load-table answer its
-planning received, so the statement loads each table once. A run core
-executes locally keeps the first-demand open. See the
+section, so the hook opens those of the main plan just before a run that will
+enter one, and the leader alone reads them while the workers read the
+parallel part. The walks that decide and that open reach every managed read
+of the plan, the init plans and sub plans under a managed node included. A
+managed read in an init plan or a sub plan keeps the statement out of
+parallel mode: such a plan may be evaluated inside the parallel section or
+never evaluated, and its scan opens at its first fetch or not at all. The
+open is made with the statement's scope running and takes the load-table
+answer its planning received (spec 23 §4); it adds no request of its own
+when planning loaded the table, and under `recorded` statistics or a cached
+plan it is the statement's one load of that table. A run core executes
+locally keeps the first-demand open. See the
 [reader contract](modules/02-iceberg-reader.md#fdw-scan-ownership).
 
 ### Lakehouse scan budget · 2026-12-13

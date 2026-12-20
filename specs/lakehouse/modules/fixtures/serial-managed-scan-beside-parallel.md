@@ -5,15 +5,16 @@ The same SF10 rig twice: a release build of `lakehouse-dev` `0fca8c60d4a`
 (before), which holds the squash of shared read planning (#423), and a
 release build of this change's code on it (after; its commit was
 `9420892f7af` before the branch was later rebased). The two commits differ
-by this change alone. The code was corrected once after the measurement, in
-the two places its first review named: the walks of the `ExecutorRun` hook
-now continue under a managed node, and the early open's assertion covers
-only what all its callers keep. Neither plan below holds an init plan or a
-sub plan under a managed node, and an assertion has no effect in a release
-build, so both plans read the same on the corrected code. [Shared read
-planning](read-planning-faces.md) had made the two faces' plans equal. This
-receipt measures what the change does to the two queries whose plans still
-ran without workers on the managed face.
+by this change alone. The code was corrected after the measurement, as its
+first two reviews named: the walks of the `ExecutorRun` hook continue under
+a managed node; the early open's assertion covers only what all its callers
+keep; and a managed read in an init plan or a sub plan keeps the statement
+out of parallel mode. Neither plan below holds an init plan or a sub plan,
+nor an early-open error in an untaken branch, and an assertion has no
+effect in a release build, so both plans read the same on the corrected
+code. [Shared read planning](read-planning-faces.md) had made the two
+faces' plans equal. This receipt measures what the change does to the two
+queries whose plans still ran without workers on the managed face.
 
 ## Method
 
@@ -88,27 +89,44 @@ open costs no request of its own.
 
 ## Cost
 
-RULES §10.1. The runner models each pass as one Linux EC2 start at its
-frozen public rates for us-east-1 (the reference instance `r8id.4xlarge`,
-16 vCPU and 128 GiB: Spot 0.464 and On-Demand 1.33056 USD an hour), charged
-over the pass's whole interval:
+RULES §10.1. The two passes ran on the same host inside one continuous run,
+so they are billed as one Linux EC2 start at the model's frozen public rates
+for us-east-1 (the reference instance `r8id.4xlarge`, 16 vCPU and 128 GiB:
+Spot 0.464 and On-Demand 1.33056 USD an hour), over the whole running
+interval, idle included:
 
-| Pass | Billed interval | Compute, Spot | Compute, On-Demand | Estimated S3 requests | Root volume | Subtotal, Spot | Subtotal, On-Demand |
-|---|---:|---:|---:|---:|---:|---:|---:|
-| first (before) | 167 s | 0.021524 USD | 0.061723 USD | 0.001206 USD | 0.000165 USD | 0.0229 USD | 0.0631 USD |
-| second (after) | 99 s | 0.012760 USD | 0.036590 USD | 0.001206 USD | 0.000098 USD | 0.0141 USD | 0.0379 USD |
+| From (UTC) | To | Seconds | What ran |
+|---|---|---:|---|
+| 00:15:32 | 00:16:52 | 80 | rig switched to the first build |
+| 00:16:53 | 00:20:13 | 200 | first pass's quiet-gate wait |
+| 00:20:13 | 00:23:00 | 167 | first pass's sweep |
+| 00:23:00 | 00:23:58 | 58 | rig switched to the second build |
+| 00:23:58 | 00:27:39 | 221 | second pass's quiet-gate wait |
+| 00:27:39 | 00:29:17 | 98 | second pass's sweep |
+| 00:29:17 | 00:30:15 | 58 | rig restored to the branch tip |
+| **00:15:32** | **00:30:15** | **883** | **one launch, charged** |
 
-The S3 requests are an estimate: one GET per logical read (3,015 in each
-pass) at 0.0004 USD per thousand. The route is the model's, private to
-same-region S3 Standard through a gateway endpoint, with no transfer charge.
+The two sweep processes alone span 00:16:53 to 00:29:17, 744 s. The model
+charges 883 s, the outer interval from the first switch to the end of the
+restore: quiet-gate waits (421 s), the two switch builds and the restore
+(196 s) and the sweeps (265 s).
+
+| Billed interval | Compute, Spot | Compute, On-Demand | Estimated S3 requests | Root volume | Subtotal, Spot | Subtotal, On-Demand |
+|---:|---:|---:|---:|---:|---:|---:|
+| 883 s | 0.113809 USD | 0.326357 USD | 0.002412 USD | 0.000872 USD | 0.1171 USD | 0.3296 USD |
+
+The S3 requests are an estimate: one GET per logical read, 3,015 in each
+pass (6,030 together), at 0.0004 USD per thousand. The route is the model's,
+private to same-region S3 Standard through a gateway endpoint, with no
+transfer charge.
 
 **Missing inputs, and the claims withheld for them.** The runner recorded no
 wire attempts (its `GET`, `HEAD` and `LIST` counts are missing), so retries
 and metadata requests beyond the logical reads are not priced. The stored
 volume is unknown, so S3 storage is not priced. The catalog, logs, extra
 IOPS and taxes are outside the model. The instance is the model's reference
-and not a declared allocation (`shape=reference_only`): the passes ran on a
-workstation under WSL, whose timings at these prices are a model. The two
-intervals differ in length because the second pass's managed arm was
-faster, so the two subtotals are not a like-for-like cost of the two builds,
-and no cost claim is made from them.
+and not a declared allocation (`shape=reference_only`): the comparison ran on
+a workstation under WSL, whose timings at these prices are a model. One
+launch is charged for both builds, so the figure prices the comparison as a
+whole and not either build alone; the two arms' intervals also differ in
+length, so no cost claim is made from it for the change.
