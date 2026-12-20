@@ -554,12 +554,12 @@ count_foreign_scan_walker(PlanState *node, void *context)
 						if (!attr->attnotnull)
 							nullable++;
 					}
-					if (scan->join_deps != NIL)
+					if (scan->join.join_deps != NIL)
 						snprintf(bound, sizeof(bound),
 								 "{\"complete\":%s,\"active\":%s,\"before_first_pull\":%s,\"empty_probe_retried\":%s,\"observed_nonnull_keys\":" UINT64_FORMAT "}",
-								 scan->build_completed ? "true" : "false", scan->join_bound_active ? "true" : "false",
-								 !scan->build_completed ? "null" : scan->bound_before_probe ? "true" : "false",
-								 scan->empty_probe_retried ? "true" : "false", scan->observed_build_keys);
+								 scan->join.build_completed ? "true" : "false", scan->join.join_bound_active ? "true" : "false",
+								 !scan->join.build_completed ? "null" : scan->join.bound_before_probe ? "true" : "false",
+								 scan->empty_probe_retried ? "true" : "false", scan->join.observed_build_keys);
 					if (g->scans.len)
 						appendStringInfoChar(&g->scans, ',');
 					appendStringInfo(&g->scans,
@@ -587,7 +587,7 @@ count_foreign_scan_walker(PlanState *node, void *context)
 									 scan->window_mode == PG_DATALAKE_WINDOW_ON ? "on" : "off",
 									 scan->parallel_ranges ? "true" : "false", scan->cache_enabled ? "true" : "false",
 									 scan->join_pruning_enabled ? "true" : "false", scan->rowgroup_pruning_enabled ? "true" : "false",
-									 scan->read_coalescing ? "true" : "false", scan->opened_manifest_bytes, scan->task_count, scan->files_opened, scan->join_files_skipped,
+									 scan->read_coalescing ? "true" : "false", scan->opened_manifest_bytes, scan->task_count, scan->files_opened, scan->join.join_files_skipped,
 									 scan->groups_considered, scan->groups_pruned,
 									 scan->file_open.requested, scan->file_open.peak_grant, scan->file_open.waits,
 									 bound);

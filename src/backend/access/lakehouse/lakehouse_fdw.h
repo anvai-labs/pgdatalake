@@ -15,38 +15,14 @@
 #include "utils/palloc.h"
 #include "pg_datalake_core.h"
 #include "lakehouse.h"
+#include "join_filter.h"
+#include "reader_quals.h"
 #include "batch_fill.h"
 #include "lib/stringinfo.h"
 
 extern void lakehouse_writer_guc_init(void);
 extern bool lakehouse_write_option(const char *key, const char *value, StringInfo policy);
 extern char *lakehouse_write_policy_json(Oid relid, bool foreign_table, bool publishing, int64 target_override);
-
-/*
- * Runtime join filter (join_bound.c): the smallest and largest non-NULL key
- * of one hash clause's build, as merged by every process that read build
- * rows.  An empty slot holds INT64_MAX / INT64_MIN and no keys.
- */
-typedef struct LakehouseJoinFilterSlot
-{
-	pg_atomic_uint64 lo;		/* int64: smallest key seen */
-	pg_atomic_uint64 hi;		/* int64: largest key seen */
-	pg_atomic_uint64 keys;		/* non-NULL keys merged */
-	pg_atomic_uint64 poisoned;	/* non-zero: non-finite date seen, do not
-								 * prune */
-} LakehouseJoinFilterSlot;
-
-/* Per-slot binding signature verified between leader and every worker. */
-typedef struct LakehouseJoinFilterMeta
-{
-	int			build_node;
-	AttrNumber	build_att;
-	AttrNumber	probe_att;
-	Oid			build_type;
-	bool		is_date;
-} LakehouseJoinFilterMeta;
-
-#define LAKEHOUSE_JOIN_FILTERS_MAX 8
 
 /*
  * parallel-scan coordination state (slice 17, 13-review #7): the DSM
@@ -65,20 +41,10 @@ typedef struct LakehouseShared
 	uint64		snapshot_id;
 
 	/*
-	 * Join filters of a parallel-aware probe (join_bound.c): each participant
-	 * merges its [min, max] here before PHJ_BUILD_HASH_INNER and every
-	 * participant reads the union after it.  dsm_epoch increments on every
-	 * InitializeDSM / ReInitializeDSM pass.  If any worker disagrees with
-	 * n_join_filters or slot_meta[], join_disagreed is set and every
-	 * participant retains ordinary coverage.
+	 * Join filters of a parallel-aware probe (join_filter.c): the block its
+	 * participants merge into, embedded here as this face's shared state.
 	 */
-	uint64		dsm_epoch;
-	uint32		n_join_filters;
-	pg_atomic_uint64 join_disagreed;
-	pg_atomic_uint64 join_files_skipped;
-	pg_atomic_uint64 join_bound_mask;	/* one bit per installed slot */
-	LakehouseJoinFilterMeta slot_meta[LAKEHOUSE_JOIN_FILTERS_MAX];
-	LakehouseJoinFilterSlot join_filters[LAKEHOUSE_JOIN_FILTERS_MAX];
+	LakehouseJoinFilterShared join;
 
 	/*
 	 * The leader's authorized immutable task list (spec 02-iceberg-reader): a
@@ -118,14 +84,10 @@ typedef struct LakehouseExecState
 	RowsHandle *rows;
 	PgDatalakeCacheStats cache_at_begin;	/* block-cache counters at Begin */
 	LakehouseSlotProfile slot_profile;
-	uint64		observed_build_keys;
-	bool		build_completed;
-	bool		bound_before_probe;
 	uint64		groups_considered;
 	uint64		groups_pruned;
 	uint64		files_opened;
 	uint64		rescan_calls;
-	uint64		join_files_skipped;
 	int			projected_fields;
 	int			window_mode;
 	bool		parallel_ranges;
@@ -134,33 +96,10 @@ typedef struct LakehouseExecState
 	bool		rowgroup_pruning_enabled;
 	bool		read_coalescing;
 	uint64		opened_manifest_bytes;
-	bool		probe_started;
-	bool		join_bound_active;
-	bool		preserve_first_slot;
 	bool		empty_probe_retried;
 
-	/*
-	 * Runtime join filter (join_bound.c).  A scan that is the build side of
-	 * an eligible hash join carries build_hook; a scan that is the probe of
-	 * one or more eligible joins lists them in join_deps.  local_filters is
-	 * used whenever the scan has no shared memory (serial plans or parallel
-	 * plans running without DSM).
-	 */
-	LakehouseJoinBuild *build_hook;
-	List	   *join_deps;		/* LakehouseJoinBuild *, in es_query_cxt */
-	int			n_join_filters;
-	bool		join_bound_done;	/* all join_deps already checked for this
-									 * pass */
-	bool		join_projection_checked;	/* serial set admission, once per
-											 * probe */
-	bool		join_projection_exact;
-	uint64		join_projection_checks;
-	bool		join_retired;	/* rescanned without fresh DSM: never pruned
-								 * again */
-	uint64		dsm_epoch;		/* leader: monotonic InitializeDSM pass number */
-	uint64		dsm_accounted;	/* counters banked by the leader */
-	uint64		consumed_epoch; /* dsm_epoch last pulled from shared memory */
-	LakehouseJoinFilterSlot local_filters[LAKEHOUSE_JOIN_FILTERS_MAX];
+	/* The runtime join filter (join_filter.c), this scan's own. */
+	LakehouseJoinFilter join;
 	uint64		current_task;
 	LakehouseFileOpen file_open;
 	uint64		task_count;
@@ -213,13 +152,8 @@ typedef struct LakehouseExecState
 
 extern bool lakehouse_scan_projection_exact(LakehouseExecState *scan, TupleDesc desc);
 extern void lakehouse_join_bound_init(void);
-extern void lakehouse_join_bound_rescan(LakehouseExecState *state);
-extern void lakehouse_join_bound_pull(LakehouseExecState *state, TupleDesc desc);
-extern void lakehouse_join_bound_dsm_init(LakehouseExecState *state,
-										  LakehouseShared *shared);
-extern void lakehouse_join_bound_dsm_worker(LakehouseExecState *state,
-											LakehouseShared *shared);
-extern void lakehouse_join_bound_dsm_shutdown(LakehouseExecState *state);
+extern void lakehouse_join_bound_new_scan(LakehouseJoinFilter *filter,
+										  ForeignScanState *node);
 extern void lakehouse_join_guard_init(void);
 
 extern bool lakehouse_trivial_count_shape(Query *parse);
@@ -322,7 +256,6 @@ extern PlannedStmt *lakehouse_plan_with_pivot(planner_hook_type previous, Query 
 											  ExplainState *es);
 extern void lakehouse_agg_pullup_guc_init(void);
 extern void lakehouse_agg_pullup(Query *parse);
-extern bool lakehouse_safe_reader_predicate(Node *node);
 extern void lakehouse_rewrite_count_exists(Query *parse);
 #ifdef LAKEHOUSE_STOCK_FDW
 extern void lakehouse_fdw_install_planner_hook(void);

@@ -166,6 +166,19 @@ Sizing and costing now live once, in `read_planning.{c,h}`, a face-neutral modul
 
 For sizing and costing, dependencies point from a face to the model, never back, and neither face sizes or costs a read itself. Both faces still share the predicate and projection translators in `fdw_plan.c` (`lakehouse_build_predicate_json`, `lakehouse_clauses_of_rel`, `lakehouse_projection_attrs`, and the `lakehouse.rowgroup_pruning` switch). Moving those into a neutral module is a later slice; until then, a change to them changes managed pushdown too. `scripts/check_read_planning.py`, run by docs-sentinel, fails if a face's planning file names a core cost parameter in code, stops calling `lakehouse_read_cost` or `lakehouse_read_size`, or if the model includes a face's header. The guard reads literal include operands without rewriting their path characters and checks the local target before following a dependency. It does not search the compiler's include path. It is a lexical check, not a C compiler: the deferred cases in `scripts/read_planning_tiles`, tracked in #443, are synthetic spellings it does not yet decide correctly, and CI fails if one changes or a new one is added without review (RULES.md §5). `scripts/check_read_planning_ast.py` is its fallback for spellings a text check cannot decide: after the build, datalake-ci re-checks both faces against clang's AST with the build's own flags (entry-point calls, cost and input writes, model-call arguments, foreign-path costs, link-time renames), so types, typedefs and macros are resolved as the compiler resolves them. The `managed_fdw_parity` regress test pins the model on both managed reads: the CustomScan and the plain Seq Scan. Each total moves by exactly `10·rows·Δcpu_operator_cost`, and does not move with `seq_page_cost` or `cpu_tuple_cost`.
 
+### The join filter: one module, two plugs (2026-12-20)
+
+The third cause named above is the managed scan's missing completed join bound: on SF10 q22 the foreign scan skips 132 of 145 files through one, and the managed scan reads them all. The runtime join filter now lives once, in `join_filter.{c,h}`, a face-neutral module in `stock/SHARED_SOURCES`, on the pattern of the read-planning model:
+
+| Concern | Shared module (`join_filter.c`) | Foreign face (`join_bound.c`, `fdw_exec.c`) | Managed face |
+|---|---|---|---|
+| Eligibility | The statement, the join type, the hash clauses, the pass-through joins and the parameter rule | Which of its scans take part: no row security, no `checkAsUser`, no count path, not already a build | Not registered yet |
+| The probe's columns | The built-in types a pruning may hide nothing of | Which columns the scan projects | Not registered yet |
+| Attach, merge, install | The `ExecutorStart` hook, `observe_build`, the pull, rescan and DSM moments | The scan's relation, session and shared block, through callbacks | Not registered yet |
+| A complete serial integer build | Admission by set needs a proof that every projected column converts losslessly | The proof (`lakehouse_scan_projection_exact`) | Not registered yet |
+
+Dependencies point from a face to the module, never back, and a face never reaches into another's scan state. The foreign face is a pure move: its plans, the files it skips and its EXPLAIN lines are unchanged, and [`fdw-join-pruning-check.py`](../../src/test/lakehouse/fixtures/fdw-join-pruning-check.py) pins the files each of its shapes skips. The managed face does not register yet. Adopting the filter there, within what a managed table's staged rows and capture binding allow, is the next slice.
+
 ---
 
 ## 4. Phased Delivery Roadmap

@@ -234,6 +234,9 @@ in that directory is authoritative. In outline:
   managed COUNT) and `publisher.c` (the staged publication worker).
 - `fdw.c`, `fdw_plan.c` and `fdw_exec.c` are the foreign data wrapper's
   handler, plan and execution paths.
+- `read_planning.c` and `join_filter.c` are the two modules both table faces
+  share: how a read is sized and costed, and the runtime join-key filter.
+  Each face plugs into them and keeps its own lifecycle.
 - `agg_pullup.c`, `count_exists.c`, `reader_quals.c`, `cte_pivot.c`,
   `grouped_membership.c` and `planner_rewrites.c` are the planner rewrites.
 - `batch_fill.c` turns a batch from the Rust core into tuple slots.

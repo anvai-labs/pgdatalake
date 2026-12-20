@@ -519,6 +519,12 @@ builds. The administrator switch `lakehouse.join_key_pruning` defaults to
 `on`. Either that switch or `lakehouse.rowgroup_pruning` set to `off`
 disables attachment. The adapter does no extra scan to produce keys.
 Managed base-plus-overlay cuts still require a separate proof.
+
+2026-12-20 · The filter moved to `join_filter.c`, one module for both table
+faces; `join_bound.c` is now the foreign face's plug and answers for its own
+scans. For the foreign face the rules, the safety properties and the counts
+below are unchanged.
+[The two plugs](../22-managed-vs-fdw-shapes.md#the-join-filter-one-module-two-plugs-2026-12-20).
 [Event scope and training features](../19-query-shape-taxonomy-and-cost-model.md#reader-event-and-training-columns)
 
 - **Admission.** Require SELECT with no modifying CTE, row marks or role
