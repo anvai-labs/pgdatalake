@@ -67,6 +67,7 @@ The foreign face launched the same workers in both passes.
 - **q30, q68: 0 workers.** The managed executor hook runs a statement without
   parallelism when any managed scan in its plan is serial. Both plans still
   hold one. q60 and q72 no longer do, so their Gathers launch.
+  [Their workers now launch.](serial-managed-scan-beside-parallel.md)
 - **q22: no completed join bound.** The foreign scan of `inventory` skips
   132 of 145 files with the join keys the hash side observed. The managed
   scan reads all 145, about 33.3 million rows per process against 3.0
