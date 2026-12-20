@@ -3,6 +3,7 @@
 use super::{Id, ReaderCache, Tier};
 use crate::memory::admission::Class;
 use std::cell::RefCell;
+use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
 use std::sync::Arc;
 
 #[derive(Clone, Debug)]
@@ -169,10 +170,13 @@ enum ReserveOutcome {
     Unresolved,
 }
 
+// The owner identifies the backend process, so all its threads share one
+// replay namespace. Only uniqueness is required; the key publishes no data.
+static NEXT_KEY: AtomicU32 = AtomicU32::new(1);
+
 thread_local! {
     // Do not issue another key while a discarded request could own credit.
     static UNRESOLVED: std::cell::Cell<Option<ReserveRequest>> = const { std::cell::Cell::new(None) };
-    static NEXT_KEY: std::cell::Cell<u32> = const { std::cell::Cell::new(1) };
     /// The owner's epoch as this backend last observed it. Zero before the
     /// first contact: the owner then treats a request as its own.
     static EPOCH: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
@@ -347,12 +351,9 @@ impl Client {
         if !self.resolve_abandoned() {
             return None;
         }
-        let key = NEXT_KEY.with(|next| {
-            let key = next.get();
-            let following = key.checked_add(1)?;
-            next.set(following);
-            Some(key)
-        })?;
+        let key = NEXT_KEY
+            .try_update(Relaxed, Relaxed, |key| key.checked_add(1))
+            .ok()?;
         let request = ReserveRequest { class, bytes, key };
         match self.request_reservation(request) {
             ReserveOutcome::Granted(grant) => Some(grant),

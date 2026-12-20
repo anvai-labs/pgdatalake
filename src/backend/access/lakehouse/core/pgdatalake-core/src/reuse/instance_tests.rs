@@ -138,6 +138,35 @@ fn a_client_registers_reserves_and_releases_under_its_own_generation() {
 }
 
 #[test]
+fn scan_helpers_charge_equal_buffers_separately_under_one_backend() {
+    use crate::memory::front::{flush_all, set_enabled, ExecutionPermit};
+
+    let table = Table::new();
+    let server = Server::start(1, 8 * MIB, 2 * MIB, table.bytes(), &table);
+    super::set_owner(Some(&server.path));
+    set_enabled(true);
+    let main = ExecutionPermit::take(4 * MIB).unwrap();
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            assert!(!crate::memory::front::enabled());
+            super::set_owner(Some(&server.path));
+            set_enabled(true);
+            let helper = ExecutionPermit::take(4 * MIB).unwrap();
+            assert_eq!(server.memory()["execution_bytes"], 8 * MIB);
+            assert!(ExecutionPermit::take(1).is_err());
+            drop(helper);
+            flush_all();
+        });
+    });
+    assert_eq!(server.memory()["execution_bytes"], 4 * MIB);
+    drop(main);
+    flush_all();
+    assert_eq!(server.memory()["records"], 0);
+    set_enabled(false);
+    super::set_owner(None);
+}
+
+#[test]
 fn a_retry_after_a_lost_reply_returns_the_first_grant() {
     let table = Table::new();
     let server = Server::start(1, 100 * MIB, 25 * MIB, table.bytes(), &table);

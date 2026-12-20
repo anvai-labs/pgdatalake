@@ -211,6 +211,11 @@ reads its start time itself: nothing on the wire names a holder. A `Reserve`
 carries the owner's epoch as the client last observed it and a replay key; a
 retry after a lost reply returns the first reservation and books nothing
 twice, and a retry of another class or size is a mismatch, never granted.
+New backend execution and retention requests draw replay keys from one
+checked sequence across the process. The owner identifies a backend by
+process generation, so equal allocations on different threads must have
+different keys. Exhaustion refuses new requests without wrapping. Retries
+keep the original key.
 Every answer is explicit: a grant, a completed refusal, a retry the client
 repeats under the current epoch (a stale epoch or a fenced table), or a
 receipt that can never succeed (another holder's). The
@@ -1042,6 +1047,34 @@ the same snapshot and semantics are supported. Report unsupported cells.
   under proven semantics. Test empty inputs, NULL, errors, overflow, ordering,
   early stop and cancellation with full queues. Leave unsupported operations
   in PostgreSQL. No restart that duplicates previously delivered rows.
+
+### Prerequisite proofs for the helper arm · 2026-12-20
+
+The [reader tests](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/scan_helpers.rs)
+and [owner socket test](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/reuse/instance_tests.rs)
+exercise Rust threads only. PostgreSQL still starts no scan helpers.
+
+* **R1.** Two loopback GETs share the existing current-thread Tokio runtime.
+  The second finishes while the first response is withheld. A separate
+  read returns `ReadInterrupted` on token cancellation with its response
+  still withheld. Use this runtime for the first helper experiment.
+* **R2.** A new thread starts without an enabled budget. With the owner
+  address and budget flag set, two live 4 MiB execution permits in one
+  process fill an 8 MiB budget. Another byte is refused. Dropping and
+  flushing the permits separately returns usage to 4 MiB and then zero.
+  A cross-thread drop queues release on the acquiring thread.
+* **R3.** Clones of one storage handle can issue overlapping GETs. A clone
+  can finish after the original handle drops. This covers the transport.
+  Cache admission and reuse on a helper still need their own checks.
+* **R4.** Compile-time checks cover moving the handle, scan and prepared
+  plans, Parquet cursor and delete state between threads and sharing
+  references to both plans. A movable plan can still contain a host probe.
+
+Before enabling helpers, pass the budget and authorized cache context from
+the main thread, keep host callbacks there even on owner replacement, and
+coordinate abandoned requests across the backend. Preserve pending releases
+through helper exit, including buffers whose last reference dies later.
+The safety and admission gates above still apply.
 
 ### Decision evidence
 
