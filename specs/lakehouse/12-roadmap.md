@@ -52,9 +52,9 @@ spill diagnosis in the host. The [thread experiment](modules/21a-instance-ranges
 follows these controls. This work neither blocks packaging nor changes
 runtime defaults.
 
-The [current milestone status and estimates](20-foundation-audit.md) reconcile this roadmap with the merged runtime and qualification receipts.
+The [milestone status](#milestone-status) tables give each item's state. The [foundation audit](20-foundation-audit.md) records the 2026-11-27 review they were measured against.
 
-Each milestone has its own acceptance gate. Work can proceed concurrently once its prerequisites hold. The current schedule states its staffing and access assumptions.
+Each milestone has its own acceptance gate. Work can proceed concurrently once its prerequisites hold.
 
 Use the [milestone TDD and smoke protocol](10-testing.md#milestone-tdd-and-smoke-receipts)
 for each acceptance gate. The [progress tracker](PROGRESS.md) describes
@@ -68,6 +68,27 @@ Use the [module briefs](modules/README.md) to plan implementation slices and
 parallel work on short-lived changes. The
 [shared contracts](modules/00-integration-contracts.md) and fixture vectors
 define the seam tests that must pass before production wiring.
+
+## Milestone status
+
+The pre-release extension versions became one version, 0.1, on 2026-12-17 (#418).
+That is the baseline these tables describe. They were read on 2026-12-18.
+
+Each milestone below keeps its scope and its gate. The table under it gives
+every item one of three states, as the records support it:
+
+- **Landed.** A pull request or receipt in the table records the item.
+- **Partial.** Part of the item has landed, and the table names what has not.
+- **Open.** No record was found that the item has landed. It stays planned.
+
+A state may be narrowed by the words after it, as in "Landed for reads": the
+item has landed to that extent and no further.
+
+The states rest on the [2026-11-27 audit](20-foundation-audit.md#milestones-and-specification-conformance),
+the pull requests merged into `lakehouse-dev` since it, and each work stream's
+own record in the [progress tracker](PROGRESS.md). A gate passes only on the
+evidence it names: a landed item is not a passed gate. "No record was found"
+is a statement about those sources.
 
 ## M0 — Repo & build foundation (days) — DONE 2026-11-19, tag `milestone/m0`
 - [x] `main` as fork base (upstream `master` at fork creation `61f6021b110`,
@@ -83,7 +104,12 @@ define the seam tests that must pass before production wiring.
   runs unchanged under `meson test`); `SELECT lakehouse.version()`
   returns from a stub catalog module.
 
-## M1 — Read path, external tables (2–4 weeks)
+| Item | State | Record |
+|---|---|---|
+| Fresh-install and upgrade receipts from every supported predecessor | Landed | The pre-release versions are one version, 0.1. A fresh 0.1 install builds what a fresh 1.48 install builds (stock: 1.5-fdw), and the empty 1.48 → 0.1 bridge changes nothing. An installation below 1.48 has no update path in this build. A hygiene check installs 0.1 and runs every later upgrade script (#418, #422). [Record](PROGRESS.md#publication-safety-and-extension-packaging) |
+| Signed release artifact provenance | Open | The audit asked for it before a hosted rollout. No record of it was found. |
+
+## M1 — Read path, external tables
 - REST catalog client (config/loadTable, OAuth2 + token refresh, SigV4)
 - Metadata model v2+v3 (schema, snapshots, manifests, partition specs)
 - MinIO/S3 file IO (read only), range GETs, footer parsing
@@ -94,7 +120,16 @@ define the seam tests that must pass before production wiring.
   queryable; TPC-DS subset (q1–q10) runs against a 10GB fixture-S3 table with EXPLAIN
   showing file/row-group pruning.
 
-## M2 — Managed tables, writes (3–5 weeks)
+| Item | State | Record |
+|---|---|---|
+| REST catalog client: `config` and `loadTable`, OAuth2 token refresh, SigV4 | Partial | Scoped catalog outcomes are qualified through the stock FDW (#99), and the catalog's configuration is read once per plan and once per backend (#421). OAuth token refresh is implemented ([04 §7](04-storage.md#7-transport-policy-2026-11-20-13-review-blocker-6)). The qualified profile is Lakekeeper with S3-compatible storage (audit). SigV4 and the other catalog profiles have no qualification receipt. |
+| Metadata model, v2 and v3 | Landed for reads | Pinned v2 and v3 read through one scoped Rust interface (#131); managed v3 anchor reads (#137); deletion vectors across evolved specs (#251); v3 reads across identity partition evolution (#253). |
+| MinIO/S3 file IO (read only), range GETs, footer parsing | Landed | The core builds the S3, HTTP and local filesystem transports ([workspace manifest](../../src/backend/access/lakehouse/core/pgdatalake-core/Cargo.toml)). Range receipts: bounded conditional ranges (#110), bounded prefetch (#169), coalesced reads (#114), ranges shared across workers and embedded scans (#314). |
+| `lakehouse_fdw`: `CREATE FOREIGN TABLE`, projection and qual pushdown, parallel scans, batch to slot conversion | Landed | Projection (#106), cardinality and manifest page estimates (#111), parallel scans from the leader's plan (#172), bound integer predicate pruning (#307). `IMPORT FOREIGN SCHEMA` is implemented in [fdw.c](../../src/backend/access/lakehouse/fdw.c). |
+| Type matrix, read side, with v2 equality and position deletes | Partial | Stock CI compares with Trino through position deletes and schema-only restore; fork and Rust fixtures cover more combinations, including v3 deletion-vector reads (audit). Delete keys bind to Parquet field IDs (#103), and equality deletes survive dropped columns (#298). Still missing: the supported delete and schema combinations at the release revision (audit). |
+| **Gate** | Partial | The SF1 99-query qualification apparatus is banked (#115). At SF10 there are 99 timed pairs, 68 with equal counts and digests, and the pinned rerun remains open ([record](PROGRESS.md#sf10-performance-qualification)). The audit found the hosted isolation and external TLS gate not run; no later record of it was found. |
+
+## M2 — Managed tables, writes
 - `lakehouse` TableAM: CREATE/ALTER/DROP; the access method is registered by
   the extension, and RULES §3 lists the core patches *(2026-12-17: this said
   "`pg_am` bootstrap row + allowlist patches". No bootstrap row is in the
@@ -112,7 +147,15 @@ define the seam tests that must pass before production wiring.
   round-trip write→read→update→read green; crash-point fuzz suite (doc 10 §4)
   shows zero partial-visibility violations.
 
-## M3 — Semantics & cloud parity (2–4 weeks)
+| Item | State | Record |
+|---|---|---|
+| `lakehouse` TableAM: `CREATE`, `ALTER`, `DROP` | Landed | `lakehouse.lakehouse_tableam_handler` is defined by the extension script. `DROP TABLE` takes its legacy ledger rows (#214). |
+| Write path: batch accumulator, Parquet writer, commit protocol with retry, own-writes overlay | Landed for staged append | Staged reads as published base plus unpublished delta under one snapshot (#164); `lakehouse.commit_retries` bounds every append commit (#229); the writer's column-type check (#227); bounded staging for large appends (#239); the legacy publish's durable claim (#196; #150 is the issue that recorded the gap). |
+| `INSERT`, `UPDATE` (COW), `DELETE` (COW), `TRUNCATE`, `MERGE` | Partial | `INSERT`: staged append, and opt-in direct append on foreign tables (#223). `TRUNCATE`: transactional (#167). `UPDATE` and `DELETE` by COW: a separately qualified direct-COW profile (audit). One local v3 `DELETE` is captured in WAL behind a superuser setting (#140); the audit recorded its publication as open, and no later record of it was found. `MERGE`: no record found. |
+| Managed type matrix, `NOT NULL`, defaults, schema evolution | Partial | A managed table's column layout is fixed once it has rows (#199). While a v3 tombstone is pending, the column changes that would change the capture source's schema are refused too (#219). Reads handle a file-absent optional column (#226) and an initial default (#273). The type matrix with partition transforms at the release revision has no receipt; the audit keeps write-mode qualifications specific to each path. |
+| **Gate** | Partial | The audit found the core join qualified on the fixture: WAL-backed capture, exact send admission, one-shot dispatch and lookup-only recovery survive the reply-loss drill, and the fixture covers held RR and RC cases. Of the evidence the gate names, no record was found of PyIceberg reading a managed table, of the write, read, update and read round trip, or of the [doc 10 §4](10-testing.md#4-property-based--adversarial) crash-point suite. Still open per the audit: portal retention, the production scheduler, the provider credential lifecycle, backlog and restart objectives, promoted-primary recovery and user-facing receipts. |
+
+## M3 — Semantics & cloud parity
 - `lakehouse.mvcc` models, RR/SERIALIZABLE conflict semantics, journal two-phase
   commit for non-REST catalogs, mixed heap+iceberg transactions
 - ADLS Gen2 + GCS IO paths, full auth chains (doc 09), Azurite + fake-gcs parity
@@ -121,7 +164,15 @@ define the seam tests that must pass before production wiring.
 - **Gate**: CI-matrix green on all four stores; isolation tests for commit races;
   nightly cloud run green against real S3/ADLS/GCS.
 
-## M4 — Maintenance & production hardening (2–3 weeks)
+| Item | State | Record |
+|---|---|---|
+| `lakehouse.mvcc`, RR and `SERIALIZABLE` conflict semantics, two-phase commit for non-REST catalogs, mixed heap and Iceberg transactions | Partial | Exact pins, prepared-execution refresh and time-travel deparse exist, and local scan and publication cases qualify parts of the isolation contract (audit). The compatible-pin selector is qualified under three PostgreSQL snapshots (#80). Two-phase commit for non-REST catalogs: no record found. |
+| ADLS Gen2 and GCS IO, full auth chains, Azurite and fake-gcs parity | Open | The core builds the S3, HTTP and local filesystem transports only ([workspace manifest](../../src/backend/access/lakehouse/core/pgdatalake-core/Cargo.toml)). The AWS Emulator is qualified in CI (#386). ADLS Gen2 and GCS remain proposed adapters ([04-storage](04-storage.md)). |
+| Time travel (`FOR TIMESTAMP`, `VERSION`, `TAG`), branches, tags, rollback | Partial | Time-travel deparse and restore exist (audit). `lakehouse.write_to_branch` and `lakehouse.rollback` are designed in [02](02-sql-surface.md) and are not defined by the extension script. |
+| Logical-replication decision implemented (v1: clear error), documentation finalised | Open | The decision is recorded in [07](07-transactions.md): a publication on an Iceberg table errors in v1. No implementation of that error was found in the lakehouse sources. |
+| **Gate** | Open | The audit lists what is missing: the isolation, mixed-delete and evolution matrices; each production catalog; ADLS and GCS transports; one live governed row and column policy. The isolation suite that [10-testing §3](10-testing.md#3-postgresql-regression-suites) requires is not in the tree. |
+
+## M4 — Maintenance & production hardening
 - Autovacuum integration, compaction (binpack+sort), expire_snapshots,
   remove_orphan_files, ANALYZE two-phase statistics
 - `lakehouse.optimize` orchestrator (doc 08 §2.1, designed 2026-11-19):
@@ -140,6 +191,15 @@ define the seam tests that must pass before production wiring.
   major-tier `optimize` run on an intentionally de-optimized layout measurably
   restores pruning (files examined→tasks ratio ≥ 10×) and byte reduction.
 
+| Item | State | Record |
+|---|---|---|
+| Compaction (binpack and sort), snapshot expiry, orphan-file removal, autovacuum integration, two-phase statistics | Partial | Pinned binpack replaces small files at a fenced snapshot (#308), as an explicit owner action, with receipts on the fork and the stock package. Shared emission, marker isolation and the owner file inventory have local qualification (#304). [Record](PROGRESS.md#writer-and-maintenance). Snapshot expiry, orphan-file removal and repair remain separate milestones ([retention status](modules/retention.md)). ANALYZE samples across the whole table (#235), and dynamic planner statistics are the default (#238, #275, #415). Autovacuum integration: no record found. |
+| `lakehouse.optimize` orchestrator with its analyze, plan and exec modes | Open | `lakehouse.rewrite_data_files` is defined by the extension script. `lakehouse.optimize` is designed in [08](08-maintenance.md) and is not. |
+| `pg_lakehouse` metadata views and `lakehouse.table_health` | Partial | `lakehouse.table_health` is defined by the extension script. The `pg_lakehouse` views are designed in [02](02-sql-surface.md); the script creates one view, `lakehouse.publication_binding_descriptors`. |
+| Glue catalog, native Nessie, REST profiles (Polaris, Unity, S3 Tables) | Open | Glue appears in local and emulated reader receipts (#343, #353), not as a qualified SQL catalog. The other profiles are proposals in the [provider matrix](modules/09b-catalog-integration-profiles.md). |
+| oss-fuzz metadata targets; performance gates measured and passing | Partial | The SF1 99-query qualification apparatus is banked (#115). At SF10, 68 of 99 timed pairs matched on counts and digests, and the pinned rerun is open. No record of an oss-fuzz target was found. |
+| **Gate** | Open | The seven-day soak, the `small_files_pct` bound under load and the major-tier `optimize` proof have no record. The audit also lists cancellation and memory accounting (an admission ledger landed since: #369, #377, #381), retention-aware expiry and compaction, telemetry attribution and ingest pressure, and the complete pinned comparison. |
+
 ## M5 — The seamless layer (ongoing)
 - Deletion vectors as managed write mode (merge-on-read), bloom-filtered DV
   reads *(v3 conformance slices V1–V5: specs/lakehouse/14-v3-conformance.md
@@ -150,9 +210,33 @@ define the seam tests that must pass before production wiring.
 - Upstream PR extraction of `[core-allowlist]` patches (the fork's exit strategy:
   everything that can move upstream, does)
 
+| Item | State | Record |
+|---|---|---|
+| Deletion vectors as a managed write mode, bloom-filtered deletion-vector reads | Partial | Deletion-vector reads are qualified across evolved specs (#251), and v3 cut pruning at SF1 and SF10 (#259). One managed v3 `DELETE` is captured locally behind a superuser setting (#140); see M2. No record of deletion vectors as the managed write mode was found. |
+| `metadata_only` plans (`count`, `min`, `max` from Parquet statistics), metadata cache tuning | Partial | A managed `count(*)` agrees with a scan of the table (#179) and costs nothing on the extension's schema (#197); the FDW's trivial `count(*)` keeps its path (#182). Table-wide manifest bounds (#234) feed the dynamic statistics (#238). Reader request reuse is [spec 23](23-reader-reuse.md) (#173 onward). `min` and `max` plans from statistics: no record found. |
+| Variant type, `lakehouse.map` and `struct` domain types | Open | No record found. |
+| Logical decoding from the commit journal; `lakehouse.migrate_table` GA | Open | No record found. `lakehouse.migrate_table` is not defined by the extension script. |
+| Upstream extraction of the core-allowlist patches | Open | [RULES §3](RULES.md#3-core-allowlist-files-outside-the-lakehouse-directories) lists the changed PostgreSQL files, and `scripts/check_core_allowlist.py` keeps that list equal to the tree. |
+
 ## Out-of-roadmap backlog (documented, unprioritized)
 - Hive/JDBC catalogs, Lake Formation credential vending, v1 table reads,
   envelope encryption (v3), `ALTER TABLE EXECUTE` syntax, zorder compaction,
   Spark-connect-style remote plan pushdown, foreign-data-wrapper write batching
   across servers, pg_dump of managed tables (metadata-only dumps), tiered
   storage (S3 + cache disk).
+
+## Superseded
+
+2026-12-18 · Milestones M1 to M4 carried estimates in weeks: two to four,
+three to five, two to four and two to three. The audit carried a Gantt chart,
+a PERT graph and completion ranges in working days that started on 2026-11-30.
+This roadmap pointed at them for "current milestone status and estimates" and
+said that "the current schedule states its staffing and access assumptions".
+They were the November plan's illustrations and did not follow the merge
+record: M1 was estimated at two to four weeks and is still partial. The
+milestone status tables replace them with the state each record supports.
+
+2026-12-18 · Status lived in three places: the dated notes inside the
+milestone bullets, the audit's matrix and the progress tracker's pointers.
+The table under each milestone is now the one status surface. The notes inside
+the bullets stay as the record of what each bullet first said.

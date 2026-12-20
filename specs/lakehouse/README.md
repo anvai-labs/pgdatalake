@@ -18,7 +18,7 @@ The [run-input foundation](modules/01d-run-input-foundation.md) specifies the sh
 
 For work on reusable Iceberg execution start at the [embedded reader contract and dependency order](modules/02d-embedded-published-reader.md). The released PostgreSQL reader provides the recovery baseline. Python and native Rust adapters are proposed consumers.
 
-The [foundation audit and delivery schedule](20-foundation-audit.md) records the current implementation, release evidence and dependencies.
+The [roadmap's milestone status](12-roadmap.md#milestone-status) gives each item's state and the record behind it. The [foundation audit](20-foundation-audit.md) records the 2026-11-27 review.
 
 **Reader performance and planner policy.** The q35 aggregate rewrite runs in
 the PostgreSQL extension. The bounded range policy runs in the shared Rust
@@ -85,7 +85,7 @@ and [shared contracts](modules/00-integration-contracts.md).
 | [09-security.md](09-security.md) | Credentials, auth per cloud, RBAC mapping |
 | [10-testing.md](10-testing.md) | Test strategy: MinIO/Azurite/fake-gcs, regression suites |
 | [11-related-work.md](11-related-work.md) | Prior art: pg_lake, pg_duckdb, Aurora, PXF, DuckDB Iceberg |
-| [12-roadmap.md](12-roadmap.md) | Phased milestones M0–M5 with acceptance criteria (live status in [PROGRESS.md](PROGRESS.md)) |
+| [12-roadmap.md](12-roadmap.md) | Phased milestones M0–M5 with acceptance criteria, and a status table under each |
 | [13-implementation-review.md](13-implementation-review.md) | Original review baseline (archived; current gates in 16 and modules/08a) |
 | [14-v3-conformance.md](14-v3-conformance.md) | Iceberg v3 policy: single authority for DV/variant slices and migrations |
 | [15-staged-writes-and-caching.md](15-staged-writes-and-caching.md) | Staged-delta/WAL/caching design (implemented; modules own per-slice status) |
@@ -96,7 +96,7 @@ and [shared contracts](modules/00-integration-contracts.md).
 | [21-cache-performance-plan.md](21-cache-performance-plan.md) | Reader attribution, per-handle authorization, and performance measurement controls |
 | [22-managed-vs-fdw-shapes.md](22-managed-vs-fdw-shapes.md) | Managed Cut (TableAM) vs FDW shapes, ecosystem best-practices alignment, and parity roadmap |
 | [23-reader-reuse.md](23-reader-reuse.md) | Reader request reuse: measured request baseline, statement scope, manifest-length open and validated cross-statement reuse |
-| [PROGRESS.md](PROGRESS.md) | **Live** progress tracker: dependency order, evidence, milestone status |
+| [PROGRESS.md](PROGRESS.md) | **Live** progress tracker: dated receipts by work stream, and dependency order |
 | [Core release contracts](modules/06a-release-contract.md) | Self-hosting, versioned artifacts and downstream compatibility |
 | [Cloud profiles](modules/09-cloud-profiles.md) | AWS, Azure and Google Cloud data-plane contracts and independent qualification |
 | [RULES.md](RULES.md) | Fork discipline: branching, upstream sync, patch rules, code style |
@@ -114,3 +114,11 @@ and [shared contracts](modules/00-integration-contracts.md).
 - Historical M0 plan: meson `-Ddatalake` feature, `pgdatalake-core` Rust workspace,
   `lakehouse` extension with `lakehouse.version()`, docker fixtures, CI.
   Start at [12-roadmap.md](12-roadmap.md) M0.
+- 2026-12-18: **0.1 baseline.** The pre-release extension versions are one
+  version, 0.1, since 2026-12-17 (#418). Qualified with receipts: reads of
+  Iceberg tables through a REST catalog (Lakekeeper) and S3-compatible
+  storage, on stock PostgreSQL 19 and on the fork, and staged managed append
+  on the fixture. Designed and not landed: the ADLS Gen2 and GCS transports,
+  the other catalogs, `lakehouse.create_catalog`, and the `FORMAT` reloption
+  and `CATALOG` clause of the SQL above.
+  [Milestone status](12-roadmap.md#milestone-status)
