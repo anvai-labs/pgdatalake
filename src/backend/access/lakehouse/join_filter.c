@@ -21,7 +21,7 @@
  *	The end of the build, in each process that read build rows, merges that
  *	process's [min, max] into the probe's filter slot: shared memory for a
  *	parallel hash join, the probe's own memory otherwise.
-	 * Every probe pull (lakehouse_join_filter_pull) installs the completed hints
+ *	Every probe pull (lakehouse_join_filter_pull) installs the completed hints
  *	into its scan session (fast-pathed out via join_bound_done once every
  *	attached build has completed for this pass).  Files are then skipped by
  *	their manifest bounds and row groups by their Parquet statistics.
@@ -41,8 +41,8 @@
  *	pruning hides every row so a sibling build is never skipped on a false EOF.
  *	A rescan ends pruning for the pass.  A serial scan is never pruned again:
  *	a rebuilt build may hold other keys.  A parallel scan re-arms only when
-	 * the face's DSM re-initialization advances dsm_epoch and resets the shared slots
- *	for a new Gather pass.
+ *	the face's DSM re-initialization advances dsm_epoch and resets the shared
+ *	slots for a new Gather pass.
  *
  * What is eligible (everything else keeps the ordinary scan):
  *	- the statement is a SELECT without a modifying CTE, row marks or a
@@ -53,10 +53,10 @@
  *	  operand types, or both are plain Vars of date with date's default btree
  *	  equality (converted from PG epoch 2000-01-01 to Iceberg Unix epoch
  *	  1970-01-01; a non-finite date poisons the slot and skips pruning);
-	 * - the build side is one lakehouse scan (no row security, no
+ *	- the build side is one lakehouse scan (no row security, no
  *	  checkAsUser, pure targetlist/qual; InitPlan/external params are allowed
  *	  because rescans retire or re-initialize cleanly);
-	 * - the probe is a lakehouse scan reached from the outer side only
+ *	- the probe is a lakehouse scan reached from the outer side only
  *	  through pass-through inner/semi hash joins of the same parallel mode,
  *	  with no parameter, no row security, no checkAsUser, native projected
  *	  column types, and pure targetlist/qual;
@@ -233,6 +233,24 @@ pure_expressions(List *expressions)
 {
 	return !contain_mutable_functions((Node *) expressions) &&
 		!contain_subplans((Node *) expressions);
+}
+
+/*
+ * Whether a column of this type is converted without a user-defined
+ * function.  A scan's column can invoke its type's SQL input function while
+ * a slot is built, and a user-defined one may be volatile: pruning must not
+ * change how often it runs.  The list is the module's, so that each face asks
+ * the same question of the columns it projects.
+ */
+bool
+lakehouse_join_filter_column_native(Oid typid)
+{
+	return typid == BOOLOID || typid == INT2OID || typid == INT4OID ||
+		typid == INT8OID || typid == FLOAT4OID || typid == FLOAT8OID ||
+		typid == NUMERICOID || typid == DATEOID || typid == TIMEOID ||
+		typid == TIMESTAMPOID || typid == TIMESTAMPTZOID ||
+		typid == TEXTOID || typid == VARCHAROID || typid == BPCHAROID ||
+		typid == NAMEOID || typid == BYTEAOID || typid == UUIDOID;
 }
 
 /*

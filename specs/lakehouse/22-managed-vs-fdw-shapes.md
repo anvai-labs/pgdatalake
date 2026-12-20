@@ -173,7 +173,7 @@ The third cause named above is the managed scan's missing completed join bound: 
 | Concern | Shared module (`join_filter.c`) | Foreign face (`join_bound.c`, `fdw_exec.c`) | Managed face |
 |---|---|---|---|
 | Eligibility | The statement, the join type, the hash clauses, the pass-through joins and the parameter rule | Which of its scans take part: no row security, no `checkAsUser`, no count path, not already a build | Not registered yet |
-| The probe's columns | The built-in types a pruning may hide nothing of | Which columns the scan projects | Not registered yet |
+| The probe's columns | Which column types are converted without a user-defined function (`lakehouse_join_filter_column_native`), the list a pruning may hide nothing of | Which columns the scan projects, through `columns_native`, each asked of the module | Not registered yet |
 | Attach, merge, install | The `ExecutorStart` hook, `observe_build`, the pull, rescan and DSM moments | The scan's relation, session and shared block, through callbacks | Not registered yet |
 | A complete serial integer build | Admission by set needs a proof that every projected column converts losslessly | The proof (`lakehouse_scan_projection_exact`) | Not registered yet |
 

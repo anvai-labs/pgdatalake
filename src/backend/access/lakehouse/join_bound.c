@@ -14,7 +14,7 @@
  */
 #include "postgres.h"
 
-#include "catalog/pg_type_d.h"
+
 #include "foreign/fdwapi.h"
 #include "utils/rel.h"
 
@@ -83,10 +83,9 @@ foreign_shared_of(PlanState *node)
 }
 
 /*
- * The probe's own restriction: every projected column is of a type whose
- * input function is built in.  A foreign column can invoke its declared SQL
- * input function during slot conversion, and a user-defined one may be
- * volatile; pruning must not change how often it runs.
+ * The probe's own restriction: every column this scan projects is of a type
+ * the filter converts without a user-defined function.  The module holds the
+ * list and is asked for each column.
  */
 static bool
 foreign_columns_native(PlanState *node)
@@ -97,19 +96,13 @@ foreign_columns_native(PlanState *node)
 
 	for (int i = 0; i < desc->natts; i++)
 	{
-		Oid			typid = TupleDescAttr(desc, i)->atttypid;
-
 		if (scan->slot_index[i] >= 0 &&
-			!(typid == BOOLOID || typid == INT2OID || typid == INT4OID ||
-			  typid == INT8OID || typid == FLOAT4OID || typid == FLOAT8OID ||
-			  typid == NUMERICOID || typid == DATEOID || typid == TIMEOID ||
-			  typid == TIMESTAMPOID || typid == TIMESTAMPTZOID ||
-			  typid == TEXTOID || typid == VARCHAROID || typid == BPCHAROID ||
-			  typid == NAMEOID || typid == BYTEAOID || typid == UUIDOID))
+			!lakehouse_join_filter_column_native(TupleDescAttr(desc, i)->atttypid))
 			return false;
 	}
 	return true;
 }
+
 
 static bool
 foreign_projection_exact(PlanState *node, TupleDesc desc)

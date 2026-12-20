@@ -154,6 +154,13 @@ struct LakehouseJoinFilter
 
 extern bool lakehouse_join_key_pruning;
 
+/*
+ * Whether a column of this type is converted without a user-defined
+ * function: the list is the module's, and a face asks it for each column its
+ * scan projects.
+ */
+extern bool lakehouse_join_filter_column_native(Oid typid);
+
 extern void lakehouse_join_filter_init(void);
 extern void lakehouse_join_filter_register(const LakehouseJoinFilterFace *face);
 extern void lakehouse_join_filter_set_scan(LakehouseJoinFilter *filter,
