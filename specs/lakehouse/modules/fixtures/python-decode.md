@@ -31,6 +31,8 @@ a keyword without passing it to the Reader.
 (SHA-256 `218b0bc7ea950893d474e711278c252eb9b0d3830124f9b6a96409394c6573a6`,
 core workspace tree `e5ef27d3ff07296d12529ee27176ec70af16a6b0`) in both invocations. Reproduce with the
 [paired protocol](embedded-pairs.md) on the same trusted bindings.
+Both reader runs used the wheel’s default read-window growth policy,
+`off`. The harness pins `read_window_growth="off"` for both decode targets.
 Keep the host consumer at one million rows in both engines. The first
 invocation omits the decoder option. The second requests 65,536 rows
 from the embedded reader. DuckDB runs with its original settings in both.

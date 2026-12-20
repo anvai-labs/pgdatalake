@@ -9,6 +9,23 @@ import embedded_projection as demo
 
 
 class ProjectionTests(unittest.TestCase):
+    def test_reader_keeps_recorded_window_policy_for_both_decode_targets(self):
+        from unittest.mock import Mock, patch
+
+        pin = dict(root=".", published_root="file:///table", metadata_uri="file:///table/v1",
+                   metadata_sha256="a" * 64, table_uuid="t", snapshot_id="1", schema_id=2)
+        for target in (None, 65536):
+            reader = Mock()
+            with self.subTest(target=target), patch.dict("sys.modules", pgdatalake_embedded=reader):
+                demo.embedded(pin, 7, sink=lambda stream: stream(None), decode_batch_rows=target)
+                reader.scan_local.assert_called_once()
+                options = reader.scan_local.call_args.kwargs
+                self.assertEqual(options.get("read_window_growth"), "off")
+                if target is None:
+                    self.assertNotIn("decode_batch_rows", options)
+                else:
+                    self.assertEqual(options["decode_batch_rows"], target)
+
     def test_pin_requires_exact_bytes_and_current_identity(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp).resolve()

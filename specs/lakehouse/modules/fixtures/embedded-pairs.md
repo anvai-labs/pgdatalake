@@ -26,6 +26,8 @@ from the core workspace. Use separate installs with matching Python,
 PyIceberg, PyArrow and DuckDB versions from the receipt. Preinstall the
 matching DuckDB Iceberg and Avro extensions. Set the two shell variables
 to trusted binding files as in the [projection control](../06f-portable-planning.md#first-correctness-control--2026-12-16).
+The reader used the original wheels’ default read-window growth policy,
+`off`. The harness pins `read_window_growth="off"` for every consumer window.
 Run the two default jobs for each wheel, then the million-row control for each wheel.
 
 ```sh
