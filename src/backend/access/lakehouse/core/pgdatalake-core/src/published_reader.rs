@@ -141,7 +141,14 @@ impl From<ReadError> for VisibleReadError {
             Status::ReadPinUnavailable => Self::PinUnavailable(error.1),
             Status::ReadCatalogNotFound => Self::CatalogNotFound(error.1),
             Status::ReadUnsupported => Self::Unsupported(error.1),
-            Status::ReadOk | Status::ReadUnavailable => Self::Unavailable(error.1),
+            // The published reader keeps its own error surface; these three
+            // stay distinguishable on the ReadError path that crosses the
+            // ABI, and collapse to Unavailable only here.
+            Status::ReadObservationFailed
+            | Status::ReadObjectAbsent
+            | Status::ReadObjectVersionMismatch
+            | Status::ReadOk
+            | Status::ReadUnavailable => Self::Unavailable(error.1),
         }
     }
 }

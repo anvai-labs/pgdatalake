@@ -485,6 +485,12 @@ HV00L    E    ERRCODE_FDW_UNABLE_TO_CREATE_EXECUTION                         fdw
 HV00M    E    ERRCODE_FDW_UNABLE_TO_CREATE_REPLY                             fdw_unable_to_create_reply
 HV00N    E    ERRCODE_FDW_UNABLE_TO_ESTABLISH_CONNECTION                     fdw_unable_to_establish_connection
 
+Section: Class LD - Lakehouse retention
+
+# (Anvai Lake specific error class)
+LD000    E    ERRCODE_RETENTION_UNPROVED                                   retention_unproved
+LD001    E    ERRCODE_RETENTION_LOST                                      retention_lost
+
 Section: Class P0 - PL/pgSQL Error
 
 # (PostgreSQL-specific error class)

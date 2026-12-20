@@ -13,7 +13,7 @@ use crate::managed_visibility::{
     ManagedAncestry, ManagedCatalogObservation, ManagedPinCandidate, ManagedReadError,
     ManagedReadScope, ManagedV3PartitionLayout, PinMembership,
 };
-use crate::read_binding::{BoundReadObservation, ReadBinding, ReadError};
+use crate::read_binding::{observation_error, BoundReadObservation, ReadBinding, ReadError};
 use crate::session::S3ClientOptions;
 
 /// One operator-approved route, table incarnation and enrollment anchor.
@@ -192,19 +192,22 @@ unsafe fn observe(
     )?;
     let namespace = borrow_string(request.namespace);
     let namespace: Vec<_> = namespace.split('.').collect();
-    let observed = binding.observe(
-        &namespace,
-        &borrow_string(request.table),
-        S3ClientOptions {
-            endpoint: Some(borrow_string(request.s3_endpoint)).filter(|value| !value.is_empty()),
-            access_key_id: Some(borrow_string(request.s3_access_key))
-                .filter(|value| !value.is_empty()),
-            secret_access_key: Some(borrow_string(request.s3_secret_key))
-                .filter(|value| !value.is_empty()),
-            ..Default::default()
-        },
-        None,
-    )?;
+    let observed = binding
+        .observe(
+            &namespace,
+            &borrow_string(request.table),
+            S3ClientOptions {
+                endpoint: Some(borrow_string(request.s3_endpoint))
+                    .filter(|value| !value.is_empty()),
+                access_key_id: Some(borrow_string(request.s3_access_key))
+                    .filter(|value| !value.is_empty()),
+                secret_access_key: Some(borrow_string(request.s3_secret_key))
+                    .filter(|value| !value.is_empty()),
+                ..Default::default()
+            },
+            None,
+        )
+        .map_err(observation_error)?;
     let scope = ManagedReadScope {
         authority_id,
         table_uuid: observed.metadata().table_uuid,

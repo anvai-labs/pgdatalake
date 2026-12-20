@@ -1013,6 +1013,13 @@ open_scan_session(LakehouseOptions *opts, const char *rte_selector,
 				case ReadUnsupported:
 					sqlstate = ERRCODE_FEATURE_NOT_SUPPORTED;
 					break;
+				case ReadObservationFailed:
+					sqlstate = ERRCODE_FEATURE_NOT_SUPPORTED;
+					break;
+				case ReadObjectAbsent:
+				case ReadObjectVersionMismatch:
+					sqlstate = LAKEHOUSE_SQLSTATE_RETENTION_LOST;
+					break;
 				default:
 					break;
 			}
