@@ -13,7 +13,7 @@ removal is deleting.
 | `LD000` / `LD001` | Registered in `errcodes.txt`. `retention_unproved` is not raised, because no profile source exists. |
 | Absent and version-mismatch read outcomes | In `PgDatalakeReadStatus`, appended. A storage 404 maps to absent, and a failed observation to its own outcome. A refused precondition does not map to version mismatch yet: `StorageError::Precondition` also carries local integrity and transport failures, so it stays `ReadUnavailable` until the storage layer separates a provider 412 from the rest. |
 | A conditional open | `get_bytes_with_meta` can bind a whole-object GET to an ETag, and `validate` binds a one-byte range probe to one; a ranged data read carries no version proof, and no profile requires one. |
-| What a missing object raises | Path-dependent. `LD001` from FDW scan start (`fdw.c`) for a storage 404, `0A000` from a failed observation, `55000` from the selection and exact-plan steps (`tableam.c`), `08000` from FDW statistics planning (`fdw_stats.c`), `58030` from a managed scan's task open (`tableam.c`) and from an FDW scan's task open (`fdw_exec.c`), and `22000` from a row read after the task is open or from a foreign table's ANALYZE (`tableam.c`, `fdw_exec.c`, `fdw_analyze.c`). No managed resolution step reaches `LD001` yet: the observe remap turns an absent metadata object into an observation failure, the pending proof collapses its failures, and the exact-plan step raises `55000`. The task-open and row-read paths still collapse a missing object; the next slice carries the status through them. |
+| What a missing object raises | Path-dependent. A bound FDW scan start (`fdw.c`) raises `LD001` for an absent manifest list or manifest, and `0A000` when the metadata object is absent; an unbound FDW scan start raises `08000` for either (`fdw.c`). A managed cut raises `0A000` when the metadata object is absent at its observe step, and `55000` when it plans over an absent manifest list or manifest (`tableam.c`). `55000` comes from the selection and exact-plan steps (`tableam.c`), `08000` from FDW statistics planning (`fdw_stats.c`), `58030` from a managed scan's task open (`tableam.c`) and from an FDW scan's task open (`fdw_exec.c`), and `22000` from a row read after the task is open or from a foreign table's ANALYZE (`tableam.c`, `fdw_exec.c`, `fdw_analyze.c`). No managed step reaches `LD001`: the observe remap turns an absent metadata object into an observation failure, the exact-plan step raises `55000` over an absent manifest list or manifest, and the pending proof collapses its failures. The task-open and row-read paths still collapse a missing object; the next slice carries the status through them. The [read outcome fixture](../../../src/test/lakehouse/fixtures/read-outcome-check.py) pins each of these on a loopback origin. |
 | A profile flag for version proof | No binding-record column and no profile source. Enrollment hardcodes `s3://`. |
 | An "unleased" receipt field | Does not exist. |
 | The publication key | The legacy staged publisher takes `pg_advisory_xact_lock(relid)` (`publisher.c`). No path takes `publication_key`: the bound publisher and the FDW direct writer take no publication-key lock, and compaction is not implemented. |
@@ -100,8 +100,8 @@ lock key.
 Acquire immediately after pin selection and before the first open after it.
 Selection can be preceded by two reads outside the hold: the observe step
 opens the metadata object and raises `0A000` if it is missing — that 404 is a
-failed observation, not a lost object; today it is `ReadUnavailable`, and the
-first slice must keep it out of `LD001` — and, when the
+failed observation, not a lost object: it is `ReadObservationFailed`, which
+the status mapping keeps out of `LD001` — and, when the
 cut has a pending head, the pending-head proof
 (`pg_datalake_managed_read_prove_pending`) opens the pending head's manifest
 list. A proof that returns unknown does not raise: the candidate is skipped
@@ -175,11 +175,14 @@ The observe step's metadata-object 404 is the exception:
 it is an observation failure, not a lost object, and must never become
 `LD001`. The ABI has a distinct observation-failed outcome for it, because the
 C mapping is by status alone and one status cannot keep the observe 404 out
-of `LD001` while an absent data object is in it. The resolution paths now
-carry the distinction; the task-open and row-read paths still collapse it
-(see Status). Carry the typed result through task open and batch reads
-as well as scan start. The current null handle and integer plus error text
-in `ffi.rs` cannot carry the distinction reliably. Version those entry
+of `LD001` while an absent data object is in it. The managed observe step and
+a bound FDW scan start carry the distinction; the task-open and row-read
+paths still collapse it (see Status). The fork's
+[read outcome fixture](../../../src/test/lakehouse/fixtures/read-outcome-check.py)
+pins the outcome of each face for an absent metadata object, manifest list,
+manifest and data file. Carry the typed result through task open and batch
+reads as well as scan start. The current null handle and integer plus error
+text in `ffi.rs` cannot carry the distinction reliably. Version those entry
 points and update every C consumer before enabling the mapping.
 
 ## Refusals
@@ -195,11 +198,15 @@ requires a new statement, pin selection and hold.
 | `retention_lost` | `LD001` | A required object is absent, its version differs, or the provider definitively refused the version precondition |
 
 An unknown object state must surface `08000`. A permission failure must
-surface `42501`: today the scoped FDW scan start and the managed resolution
-steps do; the unscoped FDW attachment raises `08000`, the scan's task open
-raises `58030`, a row read after the task is open raises `22000`, ANALYZE of a
-foreign table raises `22000` while a managed table's raises `58030`, and the
-selection and exact-plan steps raise `55000`. The task-open and row-read
+surface `42501`: today the scoped FDW scan start and the managed observe step
+do, for a catalog pointer outside the approved root and for a catalog that
+refuses the table. A provider that refuses the metadata object itself is
+reported there as an I/O failure, `08000` at the scan start and `0A000` at
+the observe step. The unscoped FDW attachment raises `08000`, the scan's task
+open raises `58030`, a row read after the task is open raises `22000`,
+ANALYZE of a foreign table raises `22000` while a managed table's raises
+`58030`, and the managed selection and exact-plan steps raise `55000`. The
+task-open and row-read
 paths are the next slice. A permission failure during the pending-head proof
 is different: the proof catches it and returns unknown, so the cut falls back
 instead of
@@ -455,4 +462,4 @@ slice that defines one lands.
 The lock, delete-without-key, outage and denied-read cases are red today;
 the removal, key-ordering, key-taking-path and profile cases are blocked,
 and `WITH HOLD` is unqualified: no test in the tree covers it. No lock is
-taken and the two codes are unregistered.
+taken.

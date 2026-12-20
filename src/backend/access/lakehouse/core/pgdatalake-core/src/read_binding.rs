@@ -1189,7 +1189,11 @@ impl ReadBinding {
                 "bound reads require an explicit snapshot ID",
             ));
         };
-        self.observe(namespace, table, client, interrupt)?
+        // The observation is one step with its own outcome: a missing
+        // metadata object is not a lost held object, on this path any more
+        // than on the managed one.
+        self.observe(namespace, table, client, interrupt)
+            .map_err(observation_error)?
             .plan_snapshot(*value, predicate)
     }
 
@@ -1334,6 +1338,128 @@ mod tests {
             observation_error(unusable).0,
             PgDatalakeReadStatus::ReadUnavailable
         );
+    }
+
+    #[test]
+    fn a_bound_scan_keeps_a_failed_observation_from_a_lost_object() {
+        use serde_json::json;
+        use tiny_http::{Header, Response, Server};
+
+        const UUID: &str = "2a830328-da37-4b0b-a867-78912e62c620";
+        const ROOT: &str = "s3://warehouse/ns/events";
+        const PIN: i64 = 9_007_199_254_740_993;
+        // What the origin withholds, what a bound scan reports for it, and
+        // whether the observation succeeded and planning began.
+        for (without, expected, planned) in [
+            (
+                "metadata object",
+                PgDatalakeReadStatus::ReadObservationFailed,
+                false,
+            ),
+            (
+                "manifest list",
+                PgDatalakeReadStatus::ReadObjectAbsent,
+                true,
+            ),
+        ] {
+            let server = Server::http("127.0.0.1:0").unwrap();
+            let endpoint = format!("http://{}", server.server_addr().to_ip().unwrap());
+            let worker = std::thread::spawn(move || {
+                let recv = || {
+                    server
+                        .recv_timeout(Duration::from_secs(3))
+                        .unwrap()
+                        .unwrap()
+                };
+                let header = |name: &str, value: &str| Header::from_bytes(name, value).unwrap();
+                let catalog = recv();
+                assert_eq!(catalog.url(), "/v1/site/namespaces/ns/tables/events");
+                catalog
+                    .respond(Response::from_string(
+                        json!({"metadata-location": format!("{ROOT}/metadata/current.json")})
+                            .to_string(),
+                    ))
+                    .unwrap();
+                let object = recv();
+                assert_eq!(object.url(), "/warehouse/ns/events/metadata/current.json");
+                let withheld = || Response::from_string("NoSuchKey").with_status_code(404);
+                if planned {
+                    let metadata = json!({
+                        "format-version": 2,
+                        "table-uuid": UUID,
+                        "location": ROOT,
+                        "schemas": [
+                            {"type": "struct", "schema-id": 0, "fields": [
+                                {"id": 1, "name": "id", "required": true, "type": "long"}
+                            ]}
+                        ],
+                        "current-schema-id": 0,
+                        "current-snapshot-id": PIN,
+                        "snapshots": [
+                            {"snapshot-id": PIN, "schema-id": 0, "timestamp-ms": 1000,
+                             "manifest-list": format!("{ROOT}/metadata/retained.avro")}
+                        ]
+                    })
+                    .to_string();
+                    let content_range =
+                        format!("bytes 0-{}/{}", metadata.len() - 1, metadata.len());
+                    object
+                        .respond(
+                            Response::from_string(metadata)
+                                .with_status_code(206)
+                                .with_header(header("Content-Range", &content_range))
+                                .with_header(header("ETag", r#""fixture""#))
+                                .with_header(header(
+                                    "Last-Modified",
+                                    "Mon, 01 Jan 2024 00:00:00 GMT",
+                                )),
+                        )
+                        .unwrap();
+                    let manifest = recv();
+                    assert_eq!(
+                        manifest.url(),
+                        "/warehouse/ns/events/metadata/retained.avro"
+                    );
+                    manifest.respond(withheld()).unwrap();
+                } else {
+                    object.respond(withheld()).unwrap();
+                }
+                // A failed observation opens nothing else, and a refused plan
+                // retries nothing.
+                assert!(server
+                    .recv_timeout(Duration::from_millis(200))
+                    .unwrap()
+                    .is_none());
+            });
+
+            let binding = ReadBinding::new(
+                UUID,
+                ROOT.into(),
+                "site".into(),
+                "us-east-1".into(),
+                &endpoint,
+                "fixture".into(),
+            )
+            .unwrap();
+            let selector = SnapshotSelector::Id { value: PIN };
+            let Err(error) = binding.scan(
+                &["ns"],
+                "events",
+                crate::storage::S3ClientOptions {
+                    endpoint: Some(endpoint),
+                    access_key_id: Some("test-key".into()),
+                    secret_access_key: Some("test-secret".into()),
+                    ..Default::default()
+                },
+                None,
+                Some(&selector),
+                None,
+            ) else {
+                panic!("a bound scan over an origin without its {without} must fail");
+            };
+            assert_eq!(error.0, expected, "without the {without}");
+            worker.join().unwrap();
+        }
     }
 
     #[test]

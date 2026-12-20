@@ -134,7 +134,7 @@ specs/lakehouse/…` reference.
 | table AM reloptions docs | `doc/src/sgml/tableam.sgml`, `doc/src/sgml/ref/alter_table.sgml` | Document the callbacks and the option check of `SET ACCESS METHOD`. |
 | table AM reloptions tests | `src/test/modules/dummy_table_am/`, `src/test/modules/Makefile`, `src/test/modules/meson.build` | A test table access method, and its registration. |
 | build | `Makefile`, `meson_options.txt`, `src/backend/access/meson.build` | The lakehouse make targets, the `datalake` build option and the lakehouse subdirectory. |
-| error codes | `src/backend/utils/errcodes.txt` | Register the Lakehouse retention class: `LD001` `retention_lost` for a required object that is absent, changed or refused, and `LD000` `retention_unproved` for an object opened without a version proof a cut must give ([retention](modules/retention.md#proof-and-loss)). |
+| error codes | `src/backend/utils/errcodes.txt` | Register the Lakehouse retention class ([retention, "Proof and loss"](modules/retention.md#proof-and-loss)): `LD001` `retention_lost` for a required object that is absent, whose version differs, or whose version precondition the provider definitively refused, and `LD000` `retention_unproved` for an object a cut opens without the version proof it must give. |
 
 An entry is a file, or a directory ending in `/`, and the table must match
 the tree in both directions. The table keeps its plain form: the header line
