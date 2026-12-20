@@ -1,0 +1,418 @@
+"""Clang-AST fallback for the read-planning guard (check_read_planning.py).
+
+The lexical guard reads C as text: it runs everywhere, needs no build, and
+stays the primary check. Some spellings are undecidable without types and
+macros: whether `T (f(...))` is a call or a prototype, which declaration a
+name binds to after a typedef or a macro alias, whether a cost reaches a path
+through a whole-struct assignment. This check re-states the guard's core rules
+on the translation units clang parses with the build's own flags, so those
+spellings are decided by C semantics rather than by spelling.
+
+For each face (the guard's ENTRY_POINTS) it fails when:
+  - an entry point has no direct call to a model function its translation
+    unit declares in read_planning.h (a call through a same-named pointer, a
+    prototype or a face-local definition does not count);
+  - a model function is renamed at link time by an asm label;
+  - a startup_cost or total_cost member is written other than by `=` from the
+    same member of a model value: a parameter of type LakehouseReadCost, or a
+    local that only `lakehouse_read_cost(...)` ever assigns;
+  - a LakehouseReadCost is declared at file scope, initialized or assigned
+    from anything but `lakehouse_read_cost(...)`, written through a member,
+    or has its address taken;
+  - rows, pages or tuples of a RelOptInfo is written, or a whole Path or
+    RelOptInfo is assigned;
+  - lakehouse_read_cost is called with anything but `x->rows` and `x->pages`
+    of one pointer parameter `x` of its function;
+  - create_foreignscan_path is given costs other than the startup_cost and
+    total_cost members of one model value.
+
+Only code whose spelling location (macro expansions at their use site) lies
+in the face is judged; headers are read for types. A rule this check does
+not restate stays with the lexical guard.
+
+Usage: check_read_planning_ast.py --build BUILD_DIR [--require]
+BUILD_DIR holds compile_commands.json (meson writes one; run after the build
+generates its headers). Without libclang the check reports that it was
+skipped and exits 0, unless --require is given.
+"""
+
+import argparse
+import json
+import os
+import re
+from pathlib import Path
+import shlex
+import shutil
+import subprocess
+import sys
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from check_read_planning import ENTRY_POINTS, LAKE, MODEL  # noqa: E402
+
+COST_FIELDS = ("startup_cost", "total_cost")
+INPUT_FIELDS = ("rows", "pages", "tuples")
+WHOLE_RECORDS = ("Path", "RelOptInfo")
+MODEL_HEADER = "read_planning.h"
+COST_TYPE = "LakehouseReadCost"
+FOREIGN_PATH = "create_foreignscan_path"
+# Flags of GCC's command line that clang's parser rejects or need not see.
+# An assignment operator after optional blanks, comments and splices.
+# Matched on bytes: clang's offsets count bytes, not characters.
+OPERATOR = re.compile(rb"(?:\s|\\\n|/\*.*?\*/|//[^\n]*\n)*(<<=|>>=|[-+*/%&|^]=|=(?!=))", re.S)
+DROP_FLAGS = {"-c", "-MD", "-fpch-deps"}
+DROP_WITH_VALUE = {"-o", "-MF", "-MQ", "-MT"}
+
+
+def bindings():
+    """clang.cindex, or None with the reason it is unavailable."""
+    try:
+        import clang.cindex as cindex
+    except ImportError as error:
+        return None, f"python clang bindings not installed ({error})"
+    library = os.environ.get("CLANG_LIBRARY_FILE")
+    if library:
+        cindex.Config.set_library_file(library)
+    try:
+        cindex.Index.create()
+    except Exception as error:  # the bindings load libclang lazily
+        return None, f"libclang not loadable ({error})"
+    return cindex, None
+
+
+def resource_dir():
+    """Clang's builtin headers (stddef.h, stdalign.h), which a pip-installed
+    libclang does not ship."""
+    explicit = os.environ.get("CLANG_RESOURCE_DIR")
+    if explicit:
+        return explicit
+    for compiler in ("clang", "clang-18", "clang-19", "clang-17"):
+        if shutil.which(compiler):
+            return subprocess.check_output([compiler, "-print-resource-dir"], text=True).strip()
+    return None
+
+
+def compile_args(entry):
+    """Parser arguments for one compile_commands.json entry."""
+    raw = entry["arguments"][1:] if "arguments" in entry else shlex.split(entry["command"])[1:]
+    args, skip = [], False
+    for arg in raw:
+        if skip:
+            skip = False
+        elif arg in DROP_WITH_VALUE:
+            skip = True
+        elif arg in DROP_FLAGS or arg.startswith("-W") or arg == entry["file"]:
+            continue
+        else:
+            args.append(arg)
+    resources = resource_dir()
+    return args + (["-resource-dir", resources] if resources else []) + ["-w"]
+
+
+class Face:
+    """The rules over one parsed face."""
+
+    def __init__(self, cindex, name, tu, path, directory=None):
+        self.ci, self.name, self.tu = cindex, name, tu
+        self.directory = directory or os.getcwd()
+        self.path = self.real(str(path))
+        self.kind = cindex.CursorKind
+        self.problems = []
+
+    # -- cursor helpers -------------------------------------------------
+
+    def real(self, name):
+        """A file name as clang reports it, relative to the parse directory."""
+        return os.path.realpath(os.path.join(self.directory, name))
+
+    def in_face(self, cursor):
+        location = cursor.location
+        return location.file is not None and self.real(location.file.name) == self.path
+
+    def where(self, cursor):
+        return f"{self.name}:{cursor.location.line}"
+
+    def unwrap(self, cursor):
+        """Strip parentheses and implicit conversions, never a written cast."""
+        while cursor is not None and cursor.kind in (self.kind.PAREN_EXPR, self.kind.UNEXPOSED_EXPR):
+            children = list(cursor.get_children())
+            if len(children) != 1:
+                break
+            cursor = children[0]
+        return cursor
+
+    def declared_in_model(self, decl):
+        canonical = decl.canonical if decl is not None else None
+        location = canonical.location if canonical is not None else None
+        return location is not None and location.file is not None and \
+            os.path.basename(location.file.name) == MODEL_HEADER
+
+    def record_name(self, type_):
+        declaration = type_.get_canonical().get_declaration()
+        return declaration.spelling if declaration is not None else ""
+
+    def is_cost_type(self, type_):
+        declaration = type_.get_canonical().get_declaration()
+        return declaration.spelling == COST_TYPE and self.declared_in_model(declaration)
+
+    def operator(self, cursor):
+        """The operator token of an assignment or increment, or None when the
+        expression comes from a macro body and its tokens are not at hand."""
+        children = list(cursor.get_children())
+        tokens = list(cursor.get_tokens())
+        if cursor.kind == self.kind.UNARY_OPERATOR:
+            spellings = [token.spelling for token in tokens]
+            for candidate in ("++", "--"):
+                if spellings[:1] == [candidate] or spellings[-1:] == [candidate]:
+                    return candidate
+            return None
+        if not children:
+            return None
+        # Read the operator from the face's text right after the target; an
+        # include or a macro may supply the value, but not the operator here.
+        end = children[0].extent.end
+        if end.file is None or self.real(end.file.name) != self.path:
+            return None
+        found = OPERATOR.match(self.source(), end.offset)
+        return found.group(1).decode() if found else ""
+
+    def source(self):
+        if not hasattr(self, "_source"):
+            self._source = Path(self.path).read_bytes()
+        return self._source
+
+    def writes(self, root):
+        """(target, operator, value, cursor) for each assignment or increment
+        under `root`; value is None for increments and compound operators."""
+        for cursor in root.walk_preorder():
+            if not self.in_face(cursor):
+                continue
+            children = list(cursor.get_children())
+            if cursor.kind == self.kind.BINARY_OPERATOR and len(children) == 2:
+                op = self.operator(cursor)
+                # None: the operator came from a macro body, so judge any cost
+                # member it touches; "": not an assignment.
+                if op == "=" or (op is None and self.mentions_cost_field(children[0])):
+                    yield children[0], op or "a macro's write", children[1], cursor
+            elif cursor.kind == self.kind.COMPOUND_ASSIGNMENT_OPERATOR and children:
+                yield children[0], self.operator(cursor) or "compound", None, cursor
+            elif cursor.kind == self.kind.UNARY_OPERATOR and children:
+                op = self.operator(cursor)
+                if op in ("++", "--"):
+                    yield children[0], op, None, cursor
+
+    def mentions_cost_field(self, cursor):
+        target = self.unwrap(cursor)
+        return target is not None and target.kind == self.kind.MEMBER_REF_EXPR and \
+            target.spelling in COST_FIELDS
+
+    def member(self, cursor):
+        """(field name, record name, base expression) of a member access."""
+        target = self.unwrap(cursor)
+        if target is None or target.kind != self.kind.MEMBER_REF_EXPR:
+            return None
+        field = target.referenced
+        record = field.semantic_parent.spelling if field is not None and field.semantic_parent else ""
+        base = next(iter(target.get_children()), None)
+        return target.spelling, record, self.unwrap(base)
+
+    def referenced_variable(self, cursor):
+        target = self.unwrap(cursor)
+        if target is not None and target.kind == self.kind.DECL_REF_EXPR:
+            decl = target.referenced
+            if decl is not None and decl.kind in (self.kind.VAR_DECL, self.kind.PARM_DECL):
+                return decl
+        return None
+
+    def callee(self, cursor):
+        """The function a call names directly, through any grouping; None for
+        a call through a pointer or an expression."""
+        call = self.unwrap(cursor)
+        if call is None or call.kind != self.kind.CALL_EXPR:
+            return None
+        callee = self.unwrap(next(iter(call.get_children()), None))
+        decl = callee.referenced if callee is not None and callee.kind == self.kind.DECL_REF_EXPR else None
+        return decl if decl is not None and decl.kind == self.kind.FUNCTION_DECL else None
+
+    def is_model_call(self, cursor, name=MODEL):
+        decl = self.callee(cursor)
+        return decl is not None and decl.spelling == name and self.declared_in_model(decl)
+
+    # -- rules ----------------------------------------------------------
+
+    def functions(self):
+        return [cursor for cursor in self.tu.cursor.get_children()
+                if cursor.kind == self.kind.FUNCTION_DECL and cursor.is_definition() and self.in_face(cursor)]
+
+    def check(self):
+        found = {function.spelling: function for function in self.functions()}
+        self.check_renames()
+        self.check_model_values(found)
+        for function in found.values():
+            self.check_writes(function)
+            self.check_model_calls(function)
+            self.check_foreign_paths(function)
+        for entry, calls in ENTRY_POINTS[self.name].items():
+            if entry not in found:
+                self.problems.append(f"{self.name}: entry point {entry} not found")
+                continue
+            for call in calls:
+                if not any(self.is_model_call(cursor, call) for cursor in found[entry].walk_preorder()
+                           if cursor.kind == self.kind.CALL_EXPR):
+                    self.problems.append(f"{self.name}: {entry} does not call {call} "
+                                         f"({MODEL_HEADER}) [ast]")
+        return self.problems
+
+    def check_renames(self):
+        models = {call for calls in ENTRY_POINTS[self.name].values() for call in calls}
+        for cursor in self.tu.cursor.walk_preorder():
+            if cursor.kind == self.kind.FUNCTION_DECL and cursor.spelling in models and any(
+                    child.kind == self.kind.ASM_LABEL_ATTR for child in cursor.get_children()):
+                self.problems.append(f"{self.where(cursor)}: {cursor.spelling} is renamed at link "
+                                     f"time by an asm label [ast]")
+
+    def model_value(self, decl, function):
+        """A LakehouseReadCost parameter of `function`, or a local of it that
+        only the model assigns (checked in check_model_values)."""
+        if decl is None or not self.is_cost_type(decl.type):
+            return False
+        return decl.semantic_parent is not None and decl.semantic_parent == function
+
+    def check_model_values(self, found):
+        values = [cursor for cursor in self.tu.cursor.walk_preorder()
+                  if cursor.kind == self.kind.VAR_DECL and self.in_face(cursor)
+                  and self.is_cost_type(cursor.type)]
+        for value in values:
+            parent = value.semantic_parent
+            if parent is None or parent.kind != self.kind.FUNCTION_DECL:
+                self.problems.append(f"{self.where(value)}: declares {COST_TYPE} {value.spelling} "
+                                     f"outside a function [ast]")
+                continue
+            init = [child for child in value.get_children() if child.kind != self.kind.TYPE_REF]
+            if init and not self.is_model_call(init[-1]):
+                self.problems.append(f"{self.where(value)}: initializes {value.spelling} from "
+                                     f"something other than {MODEL}(...) [ast]")
+        for function in found.values():
+            for cursor in function.walk_preorder():
+                if cursor.kind == self.kind.UNARY_OPERATOR and self.in_face(cursor):
+                    tokens = [token.spelling for token in cursor.get_tokens()]
+                    operand = self.referenced_variable(next(iter(cursor.get_children()), None))
+                    if tokens[:1] == ["&"] and operand is not None and self.is_cost_type(operand.type):
+                        self.problems.append(f"{self.where(cursor)}: takes the address of "
+                                             f"{operand.spelling}, a {COST_TYPE} [ast]")
+            for target, op, value, cursor in self.writes(function):
+                variable = self.referenced_variable(target)
+                if variable is not None and self.is_cost_type(variable.type):
+                    if op != "=" or not self.is_model_call(value):
+                        self.problems.append(f"{self.where(cursor)}: writes {variable.spelling} "
+                                             f"('{op}'), and a {COST_TYPE} is assigned only by "
+                                             f"= {MODEL}(...) [ast]")
+                member = self.member(target)
+                if member and member[1] == COST_TYPE:
+                    self.problems.append(f"{self.where(cursor)}: writes member {member[0]} of a "
+                                         f"{COST_TYPE} [ast]")
+
+    def check_writes(self, function):
+        for target, op, value, cursor in self.writes(function):
+            member = self.member(target)
+            if member and member[0] in COST_FIELDS and member[1] != COST_TYPE:
+                if op != "=":
+                    self.problems.append(f"{self.where(cursor)}: changes {member[0]} with '{op}' [ast]")
+                elif not self.is_model_member(value, member[0], function):
+                    self.problems.append(f"{self.where(cursor)}: sets {member[0]} from a value that "
+                                         f"is not the same member of a model cost [ast]")
+            if member and member[0] in INPUT_FIELDS and member[1] == "RelOptInfo":
+                self.problems.append(f"{self.where(cursor)}: writes {member[0]} of a RelOptInfo, "
+                                     f"an input of {MODEL} [ast]")
+            whole = self.record_name(self.unwrap(target).type) if self.unwrap(target) else ""
+            if op == "=" and whole in WHOLE_RECORDS:
+                self.problems.append(f"{self.where(cursor)}: assigns a whole {whole}, which sets "
+                                     f"its costs or the model's inputs unnamed [ast]")
+
+    def is_model_member(self, value, field, function):
+        member = self.member(value)
+        if not member or member[0] != field:
+            return False
+        return self.model_value(self.referenced_variable(member[2]), function)
+
+    def check_model_calls(self, function):
+        parameters = {cursor.hash for cursor in function.get_children() if cursor.kind == self.kind.PARM_DECL}
+        for cursor in function.walk_preorder():
+            if not (cursor.kind == self.kind.CALL_EXPR and self.in_face(cursor) and self.is_model_call(cursor)):
+                continue
+            args = list(cursor.get_arguments())
+            members = [self.member(arg) for arg in args]
+            bases = [self.referenced_variable(member[2]) if member else None for member in members]
+            ok = (len(args) == 2 and all(members) and [member[0] for member in members] == ["rows", "pages"]
+                  and all(base is not None and base.hash in parameters for base in bases)
+                  and bases[0] == bases[1])
+            if not ok:
+                self.problems.append(f"{self.where(cursor)}: calls {MODEL} with something other than "
+                                     f"x->rows and x->pages of one parameter x [ast]")
+
+    def check_foreign_paths(self, function):
+        for cursor in function.walk_preorder():
+            decl = self.callee(cursor) if cursor.kind == self.kind.CALL_EXPR else None
+            if not (decl is not None and decl.spelling == FOREIGN_PATH and self.in_face(cursor)):
+                continue
+            args = list(cursor.get_arguments())
+            members = [self.member(arg) for arg in args[5:7]]
+            values = [self.referenced_variable(member[2]) if member else None for member in members]
+            ok = (len(members) == 2 and all(members) and [m[0] for m in members] == list(COST_FIELDS)
+                  and values[0] == values[1] and self.model_value(values[0], function))
+            if not ok:
+                self.problems.append(f"{self.where(cursor)}: passes {FOREIGN_PATH} costs that are "
+                                     f"not one model cost's members [ast]")
+
+
+def check_source(cindex, name, path, args, directory=None):
+    """Problems for one face, parsed with `args` from `directory`."""
+    previous = os.getcwd()
+    try:
+        if directory:
+            os.chdir(directory)
+        tu = cindex.Index.create().parse(str(path), args=args)
+    finally:
+        os.chdir(previous)
+    errors = [d for d in tu.diagnostics if d.severity >= cindex.Diagnostic.Error]
+    if errors:
+        return [f"{name}: clang cannot parse it: {errors[0].spelling} "
+                f"(line {errors[0].location.line}) [ast]"]
+    return Face(cindex, name, tu, path, directory).check()
+
+
+def check_build(cindex, root, build):
+    entries = json.loads((build / "compile_commands.json").read_text())
+    problems = []
+    for name in ENTRY_POINTS:
+        wanted = (root / LAKE / name).resolve()
+        entry = next((e for e in entries
+                      if (Path(e["directory"]) / e["file"]).resolve() == wanted), None)
+        if entry is None:
+            problems.append(f"{name}: not in {build}/compile_commands.json [ast]")
+            continue
+        problems += check_source(cindex, name, wanted, compile_args(entry), entry["directory"])
+    return problems
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("--build", type=Path, required=True)
+    parser.add_argument("--root", type=Path, default=Path(__file__).resolve().parents[1])
+    parser.add_argument("--require", action="store_true",
+                        help="fail instead of skipping when libclang is unavailable")
+    args = parser.parse_args()
+    cindex, reason = bindings()
+    if cindex is None:
+        print(f"read planning (ast): skipped: {reason}")
+        return 1 if args.require else 0
+    problems = check_build(cindex, args.root.resolve(), args.build.resolve())
+    for problem in problems:
+        print(problem)
+    if problems:
+        return 1
+    print(f"read planning (ast): {len(ENTRY_POINTS)} faces checked against clang's AST")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

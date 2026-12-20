@@ -63,6 +63,10 @@ jobs:
               - 'scripts/*shared_sources.py'
               - 'scripts/*reader_conformance.py'
               - 'scripts/check_core_symbol_bindings.py'
+              # The read-planning guard: its clang-AST fallback runs after ninja.
+              - 'scripts/*read_planning*'
+              - 'scripts/requirements-read-planning-ast.txt'
+              - 'scripts/read_planning_tiles/**'
               # Top-level Meson subdirectories outside src/. The SGML
               # build reads inputs even on a documentation-disabled run.
               - 'config/**'
@@ -222,6 +226,17 @@ jobs:
 
       - name: ninja
         run: ninja -C build
+
+      - name: Check both faces against clang's AST (read-planning fallback)
+        # The lexical guard in docs-sentinel is primary; this re-checks its core
+        # rules with the build's own flags, where types and macros are known.
+        run: |
+          python3 -m venv "$RUNNER_TEMP/read-planning-ast"
+          "$RUNNER_TEMP/read-planning-ast/bin/pip" install --require-hashes --only-binary=:all: \
+            -r scripts/requirements-read-planning-ast.txt
+          "$RUNNER_TEMP/read-planning-ast/bin/python" -B scripts/check_read_planning_ast.py --build build --require
+          READ_PLANNING_BUILD=build "$RUNNER_TEMP/read-planning-ast/bin/python" -B -m unittest \
+            discover -s scripts -p test_read_planning_ast.py -v
 
       - name: Upstream regress suite (must stay green)
         run: |

@@ -38,6 +38,18 @@ jobs:
           python3 -B -m unittest discover -s scripts -p test_read_planning.py -v
           python3 -B scripts/check_read_planning.py
           python3 -B -m unittest discover -s scripts -p test_read_planning_ratchet.py -v
+      - name: Check the clang-AST fallback of the read-planning guard
+        run: |
+          python3 -m venv "$RUNNER_TEMP/read-planning-ast"
+          "$RUNNER_TEMP/read-planning-ast/bin/pip" install --require-hashes --only-binary=:all: \
+            -r scripts/requirements-read-planning-ast.txt
+          # Fail, never skip, if the bindings do not load: a green run must
+          # have run the AST tests.
+          "$RUNNER_TEMP/read-planning-ast/bin/python" -B -c \
+            "import sys; sys.path.insert(0, 'scripts'); import check_read_planning_ast as g; \
+             _, reason = g.bindings(); sys.exit('libclang unavailable: ' + reason) if _ is None else 0"
+          "$RUNNER_TEMP/read-planning-ast/bin/python" -B -m unittest discover -s scripts \
+            -p test_read_planning_ast.py -v
       - name: Reject growth or reopening of read-planning exceptions
         if: github.event_name == 'pull_request'
         # The merge commit's first parent is the target branch tip this PR is

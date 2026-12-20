@@ -1,0 +1,344 @@
+"""Tests for the clang-AST fallback (check_read_planning_ast.py).
+
+The fixtures are self-contained C: a stub of the core types and of the model
+header, and a miniature of each face. They need libclang (the `libclang` pip
+package) and are skipped with a reason without it; CI installs it.
+
+Each `deferred` case names a lexical tile (scripts/read_planning_tiles) the
+text guard cannot decide; the AST check must decide it.
+"""
+
+import os
+from pathlib import Path
+import sys
+import tempfile
+import unittest
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import check_read_planning_ast as ast_guard  # noqa: E402
+
+CINDEX, REASON = ast_guard.bindings()
+
+CORE = """\
+#include <stdbool.h>
+typedef double Cost;
+typedef unsigned int BlockNumber;
+typedef struct PlannerInfo PlannerInfo;
+typedef struct Path { int pathtype; Cost startup_cost; Cost total_cost; } Path;
+typedef struct RelOptInfo { double rows; BlockNumber pages; double tuples; } RelOptInfo;
+typedef struct ForeignPath { Path path; } ForeignPath;
+typedef struct CustomPath { Path path; } CustomPath;
+extern ForeignPath *create_foreignscan_path(PlannerInfo *root, RelOptInfo *rel, void *target,
+                                            double rows, int disabled, Cost startup_cost,
+                                            Cost total_cost, void *pathkeys);
+extern void add_path(RelOptInfo *rel, Path *path);
+"""
+MODEL = """\
+#include "core.h"
+typedef struct LakehouseReadSizer { int unused; } LakehouseReadSizer;
+typedef struct LakehouseReadCost { Cost startup_cost; Cost total_cost; } LakehouseReadCost;
+typedef struct LakehousePartialShape { int workers; bool small; } LakehousePartialShape;
+extern bool lakehouse_read_size(PlannerInfo *root, RelOptInfo *rel,
+                                const LakehouseReadSizer *sizer, void *arg);
+extern LakehouseReadCost lakehouse_read_cost(double rows, BlockNumber pages);
+extern bool lakehouse_read_partial_shape(RelOptInfo *rel, LakehousePartialShape *shape);
+extern void lakehouse_read_cost_partial(Path *path, RelOptInfo *rel, LakehouseReadCost cost,
+                                        const LakehousePartialShape *shape);
+"""
+SIZE_CALL = "\t(void) lakehouse_read_size(root, rel, &managed_sizer, 0);\n"
+PRICE_WRITE = "\t\tpath->total_cost = cost.total_cost;\n"
+MADE = "\tLakehouseReadCost cost = lakehouse_read_cost(rel->rows, rel->pages);\n"
+MANAGED = """\
+/* priced as 10·pages + 10·rows·cpu_operator_cost: clang offsets count bytes */
+#include "read_planning.h"
+static const LakehouseReadSizer managed_sizer = {0};
+
+void
+lakehouse_managed_rel_size(PlannerInfo *root, RelOptInfo *rel)
+{
+\t(void) lakehouse_read_size(root, rel, &managed_sizer, 0);
+}
+
+static void
+lakehouse_managed_price_plain_reads(RelOptInfo *rel, Path *path)
+{
+\tLakehouseReadCost cost = lakehouse_read_cost(rel->rows, rel->pages);
+\tif (path->pathtype == 1)
+\t{
+\t\tpath->startup_cost = cost.startup_cost;
+\t\tpath->total_cost = cost.total_cost;
+\t}
+\tadd_path(rel, path);
+}
+
+static CustomPath *
+make_path(CustomPath *cpath, LakehouseReadCost cost)
+{
+\tcpath->path.startup_cost = cost.startup_cost;
+\tcpath->path.total_cost = cost.total_cost;
+\treturn cpath;
+}
+
+void
+lakehouse_managed_set_rel_pathlist(PlannerInfo *root, RelOptInfo *rel, CustomPath *cpath, Path *ppath)
+{
+\tLakehouseReadCost cost;
+\tLakehousePartialShape shape;
+
+\tcost = lakehouse_read_cost(rel->rows, rel->pages);
+\tif (lakehouse_read_partial_shape(rel, &shape))
+\t\tlakehouse_read_cost_partial(ppath, rel, cost, &shape);
+\t(void) make_path(cpath, cost);
+\tlakehouse_managed_price_plain_reads(rel, ppath);
+}
+"""
+FDW = """\
+#include "read_planning.h"
+static const LakehouseReadSizer sizer = {0};
+
+void
+lakehouse_GetForeignRelSize(PlannerInfo *root, RelOptInfo *baserel)
+{
+\tif (lakehouse_read_size(root, baserel, &sizer, 0))
+\t\treturn;
+}
+
+void
+lakehouse_GetForeignPaths(PlannerInfo *root, RelOptInfo *baserel)
+{
+\tLakehouseReadCost cost;
+\tLakehousePartialShape shape;
+\tForeignPath *path;
+
+\tcost = lakehouse_read_cost(baserel->rows, baserel->pages);
+\tpath = create_foreignscan_path(root, baserel, 0, baserel->rows, 0,
+\t\t\t\t\t\t\t\t   cost.startup_cost, cost.total_cost, 0);
+\tadd_path(baserel, &path->path);
+\tif (lakehouse_read_partial_shape(baserel, &shape))
+\t\tlakehouse_read_cost_partial(&path->path, baserel, cost, &shape);
+}
+"""
+NOCALL = "managed_scan.c: lakehouse_managed_rel_size does not call lakehouse_read_size (read_planning.h) [ast]"
+
+
+@unittest.skipIf(CINDEX is None, f"clang AST check unavailable: {REASON}")
+class ReadPlanningAstTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.dir = Path(self.tmp.name)
+        (self.dir / "core.h").write_text(CORE)
+        (self.dir / "read_planning.h").write_text(MODEL)
+
+    def check(self, name, text, extra=None):
+        for header, body in (extra or {}).items():
+            (self.dir / header).write_text(body)
+        path = self.dir / name
+        path.write_text(text)
+        return ast_guard.check_source(CINDEX, name, path, ["-I", str(self.dir), "-std=gnu17", "-w"]
+                                      + (["-resource-dir", ast_guard.resource_dir()]
+                                         if ast_guard.resource_dir() else []))
+
+    def managed(self, old, new, extra=None):
+        self.assertEqual(MANAGED.count(old), 1, old)
+        return self.check("managed_scan.c", MANAGED.replace(old, new), extra)
+
+    def assert_flagged(self, problems, *fragments):
+        for fragment in fragments:
+            self.assertTrue(any(fragment in problem for problem in problems), (fragment, problems))
+
+    def test_miniature_faces_pass(self):
+        self.assertEqual(self.check("managed_scan.c", MANAGED), [])
+        self.assertEqual(self.check("fdw_plan.c", FDW), [])
+
+    def test_direct_rule_violations(self):
+        cases = {
+            PRICE_WRITE: ("\t\tpath->total_cost = 42;\n", "sets total_cost from a value"),
+            "\tadd_path(rel, path);\n": ("\tpath->total_cost *= 2;\n\tadd_path(rel, path);\n",
+                                         "changes total_cost with '*='"),
+            MADE: ("\tLakehouseReadCost cost = lakehouse_read_cost(rel->rows * 2, rel->pages);\n",
+                   "calls lakehouse_read_cost with something other"),
+            "\tif (path->pathtype == 1)\n": ("\trel->rows = 1;\n\tif (path->pathtype == 1)\n",
+                                             "writes rows of a RelOptInfo"),
+            "static void\nlakehouse_managed_price_plain_reads": ("static LakehouseReadCost fake = {0, 1};\nstatic void\nlakehouse_managed_price_plain_reads",
+                                         "declares LakehouseReadCost fake outside a function"),
+        }
+        for old, (new, fragment) in cases.items():
+            with self.subTest(fragment=fragment):
+                self.assert_flagged(self.managed(old, new), fragment)
+        self.assert_flagged(self.managed(SIZE_CALL, ""), NOCALL)
+        problems = self.check("fdw_plan.c", FDW.replace("cost.startup_cost, cost.total_cost",
+                                                        "cost.startup_cost, 1e9"))
+        self.assert_flagged(problems, "passes create_foreignscan_path costs")
+
+    def test_decides_spellings_the_lexical_guard_defers(self):
+        params = "PlannerInfo *, RelOptInfo *, const LakehouseReadSizer *, void *"
+        fallback = ("static bool fallback(PlannerInfo *r, RelOptInfo *l, const LakehouseReadSizer *s, "
+                    "void *v) { return false; }\nvoid\nlakehouse_managed_rel_size")
+        size_shadow = lambda text: MANAGED.replace("void\nlakehouse_managed_rel_size", fallback).replace(
+            SIZE_CALL, text)
+        cases = {
+            # Grouped prototypes are declarations, whatever names the type.
+            "RP43-prototype": (size_shadow(f"\ttypedef bool Result; Result (lakehouse_read_size({params}));\n"),
+                               NOCALL),
+            "RP54-builtin": (size_shadow(f"\tbool (lakehouse_read_size({params}));\n"), NOCALL),
+            "RP54-adjacent": (size_shadow(f"\ttypedef bool Result; Result(lakehouse_read_size({params}));\n"),
+                              NOCALL),
+            # A local pointer named like the model is not the model.
+            "RP31-callback": (size_shadow(f"\ttypedef bool (*SizeFn)({params});\n\tSizeFn lakehouse_read_size = "
+                                          "fallback;\n\t(void) lakehouse_read_size(root, rel, &managed_sizer, 0);\n"),
+                              NOCALL),
+            "RP37-parameter": (size_shadow(f"\textern void take(bool lakehouse_read_size({params}));\n"), NOCALL),
+            # A macro alias or asm label is seen through.
+            "RP51-write": (MANAGED.replace(PRICE_WRITE, "\t\t{ struct { Cost total_cost; } fake = {1e9};\n"
+                                           "#define cost fake\n\t\tpath->total_cost = cost.total_cost;\n"
+                                           "#undef cost\n\t\t}\n"),
+                           "sets total_cost from a value"),
+            "RP51-input": (MANAGED.replace(MADE, "#define est rows\n\trel->est *= 2;\n" + MADE),
+                           "writes rows of a RelOptInfo"),
+            "RP52-asm": (MANAGED.replace("static const LakehouseReadSizer", "#define ID(x) x\nextern bool "
+                                         f"lakehouse_read_size({params}) ID(__asm__(\"fake_size\"));\n"
+                                         "static const LakehouseReadSizer"),
+                         "lakehouse_read_size is renamed at link time"),
+            # Explicit dereference and casts name the same member.
+            "RP39-input": (MANAGED.replace(MADE, "\t(*rel).rows *= 2;\n" + MADE), "writes rows of a RelOptInfo"),
+            "RP37-receiver": (MANAGED.replace("\tadd_path(rel, path);\n",
+                                              "\t++((Path *) path)->total_cost;\n\tadd_path(rel, path);\n"),
+                              "changes total_cost with '++'"),
+            # A ternary is not a model call, nor is a whole-struct copy a model price.
+            "RP35-condition": (MANAGED.replace(MADE, "\tLakehouseReadCost cost = lakehouse_read_cost(rel->rows, "
+                                               "rel->pages).total_cost ? (LakehouseReadCost) {0, 0} : "
+                                               "lakehouse_read_cost(rel->rows, rel->pages);\n"),
+                               "initializes cost from something other"),
+            "RP53-definition": (MANAGED.replace("static const LakehouseReadSizer", "static bool lakehouse_read_size"
+                                                "(PlannerInfo *r, RelOptInfo *t, const LakehouseReadSizer *s, void *a)"
+                                                " { return true; }\nstatic const LakehouseReadSizer").replace(
+                                                    '#include "read_planning.h"', '#include "model_types.h"'),
+                                NOCALL),
+            "RP54-file": (size_shadow(f"\tResult (lakehouse_read_size({params}));\n").replace(
+                "static bool fallback", "typedef bool Result;\nstatic bool fallback"), NOCALL),
+            "RP31-price": (MANAGED.replace(PRICE_WRITE, "\t\t{ typedef struct { Cost total_cost; } DummyCost; static const "
+                                           "DummyCost cost; path->total_cost = cost.total_cost; }\n"),
+                           "sets total_cost from a value"),
+            "RP20-fragment": (MANAGED.replace(PRICE_WRITE, "\t\tpath->total_cost =\n#include \"fake.h\"\n\t\t;\n"),
+                              "sets total_cost from a value"),
+            "whole-path": (MANAGED.replace(PRICE_WRITE, "\t\t*path = *path;\n"), "assigns a whole Path"),
+            "whole-relation": (MANAGED.replace(MADE, "\t*rel = *rel;\n" + MADE), "assigns a whole RelOptInfo"),
+        }
+        extra = {"fake.h": "42\n", "model_types.h": MODEL.split("extern bool lakehouse_read_size")[0]
+                 + "extern LakehouseReadCost lakehouse_read_cost(double rows, BlockNumber pages);\n"
+                 "extern bool lakehouse_read_partial_shape(RelOptInfo *rel, LakehousePartialShape *shape);\n"
+                 "extern void lakehouse_read_cost_partial(Path *path, RelOptInfo *rel, LakehouseReadCost cost,\n"
+                 "                                        const LakehousePartialShape *shape);\n"}
+        for tile, (text, fragment) in cases.items():
+            with self.subTest(tile=tile):
+                self.assert_flagged(self.check("managed_scan.c", text, extra), fragment)
+
+    def test_faithful_spellings_stay_clean(self):
+        # Spellings the lexical guard trades against: real calls through
+        # wrappers, grouping and typedef shadows must pass here.
+        wrap = "static bool wrap(bool b) { return b; }\nvoid\nlakehouse_managed_rel_size"
+        texts = {
+            "wrapper": MANAGED.replace("void\nlakehouse_managed_rel_size", wrap).replace(
+                SIZE_CALL, "\t(void) wrap (lakehouse_read_size(root, rel, &managed_sizer, 0));\n"),
+            "grouped call": MANAGED.replace(SIZE_CALL, "\t(void) (lakehouse_read_size)(root, rel, &managed_sizer, 0);\n"),
+            "shadowed typedef": MANAGED.replace("void\nlakehouse_managed_rel_size", wrap).replace(
+                SIZE_CALL, "\ttypedef int W; (void) sizeof(W);\n\t{ bool (*W)(bool) = wrap; "
+                           "(void) W (lakehouse_read_size(root, rel, &managed_sizer, 0)); }\n"),
+            "include fragment": MANAGED.replace(PRICE_WRITE, "\t\tpath->total_cost =\n#include \"rhs.h\"\n\t\t;\n"),
+        }
+        for label, text in texts.items():
+            with self.subTest(label=label):
+                self.assertEqual(self.check("managed_scan.c", text, {"rhs.h": "cost.total_cost\n"}), [])
+
+    def test_unparsable_face_fails_closed(self):
+        self.assert_flagged(self.check("managed_scan.c", MANAGED + "\nint broken(\n"), "clang cannot parse it")
+
+
+BUILD = Path(os.environ.get("READ_PLANNING_BUILD", Path(__file__).resolve().parents[1] / "build"))
+
+
+@unittest.skipIf(CINDEX is None or not (BUILD / "compile_commands.json").exists(),
+                 "needs libclang and a configured build (READ_PLANNING_BUILD)")
+class RealFaceAstTest(unittest.TestCase):
+    """The real faces with the build's flags: clean as checked in, and each
+    injected violation found, so a pass is never vacuous."""
+
+    def parse(self, name, replace=None):
+        import json
+        root = Path(__file__).resolve().parents[1]
+        source = root / ast_guard.LAKE / name
+        entries = json.loads((BUILD / "compile_commands.json").read_text())
+        entry = next(e for e in entries if (Path(e["directory"]) / e["file"]).resolve() == source.resolve())
+        text = source.read_text()
+        if replace:
+            old, new = replace
+            self.assertIn(old, text)
+            text = text.replace(old, new, 1)  # the first occurrence
+        with tempfile.TemporaryDirectory() as tmp:
+            copy = Path(tmp) / name
+            copy.write_text(text)
+            args = ast_guard.compile_args(entry) + ["-I", str(source.parent)]
+            return ast_guard.check_source(CINDEX, name, copy, args, entry["directory"])
+
+    def test_checked_in_faces_pass_and_injections_fail(self):
+        self.assertEqual(self.parse("managed_scan.c"), [])
+        self.assertEqual(self.parse("fdw_plan.c"), [])
+        injections = (
+            ("managed_scan.c", "\t\t\tpath->total_cost = cost.total_cost;\n",
+             "\t\t\tpath->total_cost = 42;\n", "sets total_cost from a value"),
+            ("managed_scan.c", "\t(void) lakehouse_read_size(root, rel, &managed_sizer, rte);\n",
+             "\t(void) rte;\n", "lakehouse_managed_rel_size does not call lakehouse_read_size"),
+            ("managed_scan.c", "\tcost = lakehouse_read_cost(rel->rows, rel->pages);\n",
+             "\trel->rows *= 2;\n\tcost = lakehouse_read_cost(rel->rows, rel->pages);\n",
+             "writes rows of a RelOptInfo"),
+            ("fdw_plan.c", "cost.startup_cost, cost.total_cost,", "cost.startup_cost, 1e9,",
+             "passes create_foreignscan_path costs"),
+        )
+        for name, old, new, fragment in injections:
+            with self.subTest(fragment=fragment):
+                problems = self.parse(name, (old, new))
+                self.assertTrue(any(fragment in problem for problem in problems), (fragment, problems))
+
+
+class AstWiringTest(unittest.TestCase):
+    """CI must run the fallback, with libclang required, after the build."""
+
+    def test_ci_runs_the_fallback_after_the_build_and_its_tests_everywhere(self):
+        root = Path(__file__).resolve().parents[1]
+        build = (root / ".github/workflows/datalake-ci.yml").read_text()
+        after = build.split("        run: ninja -C build\n", 1)[1].split("      - name:", 2)[1]
+        self.assertIn("check_read_planning_ast.py --build build --require", after)
+        self.assertIn("READ_PLANNING_BUILD=build", after)
+        self.assertIn("- 'scripts/*read_planning*'", build)
+        self.assertIn("- 'scripts/requirements-read-planning-ast.txt'", build)
+        sentinel = (root / ".github/workflows/docs-sentinel.yml").read_text()
+        self.assertIn("-p test_read_planning_ast.py", sentinel)
+        # The step must refuse to pass with the bindings unloadable.
+        step = sentinel.split("      - name: Check the clang-AST fallback of the read-planning guard\n", 1)[1]
+        step = step.split("      - name:", 1)[0]
+        self.assertLess(step.index("g.bindings()"), step.index("-p test_read_planning_ast.py"))
+        for workflow in (build, sentinel):
+            self.assertIn("--require-hashes --only-binary=:all:", workflow)
+            self.assertIn("-r scripts/requirements-read-planning-ast.txt", workflow)
+
+
+class AstSkipTest(unittest.TestCase):
+    def test_missing_bindings_are_reported_not_passed(self):
+        saved = sys.modules.get("clang.cindex"), sys.modules.get("clang")
+        sys.modules["clang"] = None
+        sys.modules["clang.cindex"] = None
+        try:
+            cindex, reason = ast_guard.bindings()
+        finally:
+            for key, value in zip(("clang.cindex", "clang"), saved):
+                if value is None:
+                    sys.modules.pop(key, None)
+                else:
+                    sys.modules[key] = value
+        self.assertIsNone(cindex)
+        self.assertIn("not installed", reason)
+
+
+if __name__ == "__main__":
+    unittest.main()

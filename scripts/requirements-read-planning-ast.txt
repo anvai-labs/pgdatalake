@@ -1,0 +1,5 @@
+# The clang-AST fallback of the read-planning guard (check_read_planning_ast.py).
+# A prebuilt libclang with its Python bindings; CI's ubuntu-24.04 runners
+# supply clang's builtin headers (clang -print-resource-dir).
+libclang==18.1.1 \
+    --hash=sha256:c533091d8a3bbf7460a00cb6c1a71da93bffe148f172c7d03b1c31fbf8aa2a0b
