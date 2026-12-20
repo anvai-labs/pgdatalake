@@ -207,19 +207,12 @@ outside the table, stop and redesign — or raise it in a spec revision first.
   change that contradicts a spec must update the spec in the same commit.
 - CI must be green before merge into `lakehouse-dev` (fast tier, doc 10 §1) —
   verified via `gh run list --workflow datalake-ci` (§1a CI validity rule).
-- **Adversarial review gate (binding, amended 2026-12-17).**
+- **Adversarial review gate (binding, amended 2026-12-20).**
   Every PR or merge candidate into `lakehouse-dev` gets an **adversarial
-  review by a clean-context subagent at xhigh effort** before it can
-  merge. A PR is reviewed at **high** effort when every file it changes
-  is Markdown prose or a recorded receipt **and** passes this test: no
-  `datalake-ci` path filter matches its path, and no test, script, kit
-  builder or workflow opens it. Anything else is reviewed at xhigh,
-  including Markdown that code reads (such as `reader-conformance.md`,
-  packed into the conformance kits, and the `fixtures/*.md` tables that
-  tests compare with JSON), files under `src/`, `core/` or
-  `doc/src/sgml/`, contract vectors, pins, schemas, manifests,
-  `.github/**` and agent instruction files (`AGENTS.md`, `CLAUDE.md`,
-  `GEMINI.md`). When in doubt, the review is xhigh. The reviewer must
+  review by a clean-context subagent at high effort** before it can merge.
+  This effort level applies to all artifacts, including source code, tests,
+  workflows, contracts, agent instructions, documentation and receipts.
+  The reviewer must
   attempt to falsify the diff's claims against the code, run the
   affected fixtures/suites empirically, and report a verdict
   ("CLEAN — merge approved" / "NOT CLEAN — findings") with
@@ -628,6 +621,13 @@ the same workload, resource limits and verification criteria. Local timings
 at public prices remain a model under §10.
 
 ## Superseded
+
+2026-12-20 · §5 distinguished prose-only and recorded-receipt PRs that no
+code consumed (`high`) from all other changes (`xhigh`). All artifacts
+now use `high`, so the required effort does not depend on file type,
+workflow path filters, or whether code reads a document. The independent
+adversarial review, empirical verification, CLEAN verdict, and green CI
+requirements are unchanged.
 
 2026-12-19 · §5 previously required fixing every preventive lexical edge
 case before merge. For #423 only, the ratchet above replaces that requirement
