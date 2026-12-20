@@ -3668,3 +3668,13 @@ fn vector_open_requires_an_admitted_puffin_task_before_io() {
     assert!(plan.open_delete_vector(usize::MAX).is_err());
     assert_eq!(fixture.requests().len(), before);
 }
+
+#[test]
+fn read_task_default_keeps_speculative_io_off() {
+    let options = ReadTaskOptions::default();
+    assert_eq!(options.window_growth, ReadWindowGrowth::Off);
+    assert_eq!(
+        options.decode_batch_rows,
+        crate::parquet::DecodeBatchRows::default()
+    );
+}

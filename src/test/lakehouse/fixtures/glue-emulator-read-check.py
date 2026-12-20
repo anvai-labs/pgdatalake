@@ -181,16 +181,37 @@ def exercise(ready, directory, stream_host=None):
                  published_root=target["StorageDescriptor"]["Location"])
     check_decode_batches(sample, decode_host, "catalog", "manifest_list_sha256", digest, scan_glue, **route)
 
-    terminal = exercise_stream(vector, directory.parent / "stream", s3, glue, account,
-                               publish_fixture, options, stream_host)
+    from unittest.mock import patch
+    import pgdatalake_embedded as package
+
+    # The two-group fixture can pass even if the reader inherits budgeted.
+    # Check the actual native configuration on failure, cancellation and retry.
+    with patch.object(package._native, "Worker", wraps=package._native.Worker) as workers:
+        terminal = exercise_stream(vector, directory.parent / "stream", s3, glue, account,
+                                   publish_fixture, options, stream_host)
+    assert workers.call_count == len(terminal["python"]) == 3
+    for call in workers.call_args_list:
+        assert json.loads(call.args[0]).get("read_window_growth") == "off"
+
     options["reader_cache"] = ReaderCache(memory_bytes=1 << 20)
     cold = []
     read(lambda: 1, cold.append)
     assert exact_score_receipt(run, cold) == receipt
-    bulk = []
-    scan_glue(host, run, **options, authorize=lambda: 1, on_batch=bulk.append,
-              read_window_growth="bulk")
-    assert exact_score_receipt(run, bulk) == receipt
+
+    def binding(**limits):
+        with patch.object(package._native, "Worker") as worker:
+            scan_glue(host, run, **options, authorize=lambda: 1,
+                      on_batch=lambda batch: None, **limits)
+        return json.loads(worker.call_args.args[0])
+
+    assert "read_window_growth" not in binding()
+    assert "read_window_growth" not in binding(read_window_growth=None)
+    for mode in ("off", "on", "auto", "budgeted", "bulk"):
+        assert binding(read_window_growth=mode)["read_window_growth"] == mode
+        policy_batches = []
+        scan_glue(host, run, **options, authorize=lambda: 1, on_batch=policy_batches.append,
+                  read_window_growth=mode)
+        assert exact_score_receipt(run, policy_batches) == receipt
     release_checks(s3, REGION)
     cases = ["exact_rows", "reopened_with_cache", "signed_release_selection"]
     check_recorded_coverage(read, 1, receipt["rows"])
@@ -198,6 +219,7 @@ def exercise(ready, directory, stream_host=None):
     from pgdatalake_embedded import ReaderAdmission, ReadCancellation
     from unittest import TestCase
     raises = TestCase().assertRaisesRegex
+    bulk = []
     owner = ReaderAdmission(1, 4, 4096)
     stop = ReadCancellation()
 

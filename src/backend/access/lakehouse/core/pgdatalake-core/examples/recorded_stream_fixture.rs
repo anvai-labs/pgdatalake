@@ -8,7 +8,8 @@ use pgdatalake_core::{
     published_reader::{
         run::{RecordedRun, RunAccess, RunEnrollment, RunReadLimits, RunStream},
         s3_run::S3PublishedTable,
-        ReadCancellation, ReaderAdmission, S3RequestMeter, StorageCredentials, VisibleReadError,
+        ReadCancellation, ReadWindowGrowth, ReaderAdmission, S3RequestMeter, StorageCredentials,
+        VisibleReadError,
     },
     storage::StorageError,
 };
@@ -113,6 +114,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             cancellation: cancel.clone(),
         }
         .with_integer_pruning(vec![])
+        .with_read_window_growth(ReadWindowGrowth::Off)
         .with_admission(&owner),
         || {
             grants.set(grants.get() + 1);

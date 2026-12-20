@@ -291,7 +291,7 @@ static int	lakehouse_reuse_max_bytes = PG_DATALAKE_REUSE_MAX_BYTES_DEFAULT;
 bool		lakehouse_parallel_small_ranges = false;
 int			lakehouse_range_prefetch_concurrency = 4;
 static int	lakehouse_decode_batch_rows = PG_DATALAKE_BATCH_ROWS_DEFAULT;
-int			lakehouse_read_window_growth = PG_DATALAKE_WINDOW_BUDGETED;
+int			lakehouse_read_window_growth;
 bool		lakehouse_read_profile_enabled = false;
 bool		lakehouse_rowgroup_pruning = true;
 
@@ -579,11 +579,12 @@ lakehouse_fdw_plan_guc_init(void)
 							PG_DATALAKE_BATCH_ROWS_DEFAULT,
 							PG_DATALAKE_BATCH_ROWS_DEFAULT, PG_DATALAKE_BATCH_ROWS_MAX,
 							PGC_SUSET, 0, NULL, assign_decode_batch_rows, NULL);
+	lakehouse_read_window_growth = pg_datalake_core_read_window_growth_default();
 	DefineCustomEnumVariable("lakehouse.read_window_growth",
 							 "Choose bounded Parquet read windows. Bulk favors full scans and can read ahead on the first file.",
 							 NULL,
 							 &lakehouse_read_window_growth,
-							 PG_DATALAKE_WINDOW_BUDGETED,
+							 pg_datalake_core_read_window_growth_default(),
 							 read_window_modes,
 							 PGC_USERSET, 0,
 							 NULL, assign_read_window_growth, NULL);

@@ -2,7 +2,7 @@
 
 ## PostgreSQL default and measurement evidence
 
-PostgreSQL packages built from `lakehouse-dev` default to `lakehouse.read_window_growth=budgeted`. The earlier tagged reader prerelease predates that change. The Rust reader grows eligible windows after the consumer requests another physical batch. It limits retained growth-window payloads to 4 MiB per open file. The embedded Rust request starts at `Off` and lets its host choose a policy. Work on a preference-driven selector builds on this policy. [PostgreSQL setting](../../../src/backend/access/lakehouse/fdw_plan.c) · [Embedded request](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/published_reader.rs)
+PostgreSQL packages built from `lakehouse-dev` default to `lakehouse.read_window_growth=budgeted`. The earlier tagged reader prerelease predates that change. The Rust reader grows eligible windows after the consumer requests another physical batch. It limits retained growth-window payloads to 4 MiB per open file. `ReadWindowGrowth::default()` in the shared pgdatalake reader owns the inherited policy and is `Budgeted` at this revision. Direct Rust requests, recorded runs, Python calls that omit the option or pass `None`, and PostgreSQL boot and RESET values all use it. Work on a preference-driven selector builds on this policy. [PostgreSQL setting](../../../src/backend/access/lakehouse/fdw_plan.c) · [Embedded request](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/published_reader.rs)
 
 With `lakehouse.memory_budget=on`, growth uses a separate
 [admission policy](21a-instance-ranges.md#memory-budget--2026-12-15).
@@ -30,6 +30,36 @@ The signed runs give independent checks on the policy's mechanism and results.
 - On pinned SF1, three completed trials per mode matched native PostgreSQL and the signed request recorder. For q7, AUTO → budgeted moved from 2,241 to 489 requests and 30.18 to 10.61 s median. For q18 it moved from 1,619 to 499 and 22.71 to 10.09 s. For q28 it moved from 1,663 to 550 and 26.29 to 13.65 s. All three transferred fewer body bytes. q9 and q35 had identical request and byte counts across these modes. [q7 and q18 trials](fixtures/tpcds-join-cardinality/ranked-read-window-screen.zip) · [q28 and controls](fixtures/tpcds-join-cardinality/read-window-rollout-diagnostic.zip)
 - The signed six-field aggregate reduced range GETs from 1,267 to 279 on SF1 and 12,530 to 2,555 on SF10. Within each scale the two completed arms had identical typed digests and examined the same row groups. Each scale's `LIMIT 1` pair also matched on requests and bytes. [Signed first-pull and full-drain pairs](fixtures/tpcds-join-cardinality/budgeted-window-qualification.json)
 - SF10 q7 completed under budgeted with native parity. SF10 q28 matched native on a separate budgeted retry after the first attempt returned `08000` before any object request. Both extended AUTO runs reached the 240-second cap. Use the observed prefix for cost through cancellation and leave AUTO's completion cost unknown. The ranked trials used the earlier 5–8-leaf budgeted policy. The 9–64-leaf extension, concurrent service and other hosts have separate qualification scopes. [SF10 q7](fixtures/tpcds-join-cardinality/ranked-read-window-screen.zip) · [SF10 q28](fixtures/tpcds-join-cardinality/read-window-rollout-diagnostic.zip)
+
+## Shared default and caller overrides (2026-12-17)
+
+`ReadWindowGrowth::DEFAULT` is the sole host-facing policy default. It is
+`Budgeted` at this revision, so first-pull behavior remains conservative and
+later continuation can use bounded growth. Only public host requests inherit
+that value. `StorageIo` keeps `Off` for raw internal handles, including
+copy-on-write and `rewrite_data_files`. Those paths do not consume the
+PostgreSQL scan GUC and need separate interrupt, memory and I/O qualification
+before enabling growth. A read without a cancellation or interrupt hook still
+forces `Off` before speculative I/O. An invalid C policy code fails closed
+to `Off`.
+
+| Caller | Inherited default | Explicit override |
+|---|---|---|
+| Direct visible Rust request or recorded run | `ReadWindowGrowth::default()` | `VisibleScanRequest::read_window_growth` or `RunReadOptions::with_read_window_growth` |
+| Embedded Python local and Glue | Omit `read_window_growth` or pass `None` | Pass `off`, `on`, `auto`, `budgeted` or `bulk` |
+| Stock FDW and fork PostgreSQL | Boot value from the shared C function | `lakehouse.read_window_growth`, including `SET LOCAL` and `RESET` |
+| ProximaDB native adapter | Omit the adapter preference | `AnvaiReaderScan::with_read_window_growth` before execution |
+| Raw StorageIo, copy-on-write and rewrite | Internal `Off`, outside the PostgreSQL scan GUC | Host builder only after separate interrupt, memory and I/O qualification |
+
+The qualification host's `PROXIMADB_ANVAI_WINDOW_GROWTH` is an enrollment
+boundary for that executable, not a new SQL session setting. A pin made before
+this section has its historical `Off` default and needs a deliberate reader pin
+update. Policy names share semantics only where the pinned reader is shared;
+file layout, projection, concurrency, coalescing and validation still determine
+requests and bytes. Growth-window retention is separate from owned-output
+`max_bytes` and `ReaderAdmission`; it can add up to 4 MiB per open file.
+Size host memory for both budgets. `lakehouse.memory_budget` is a separate
+admission policy.
 
 ## Explicit bulk consumption (2026-12-13)
 
@@ -74,8 +104,10 @@ PG session / worker         Rust visible stream        recorded run (local, S3)
   preparation. Never pass a completion flag, handle or cached bytes via DSM.
 * PostgreSQL uses `SET LOCAL lakehouse.read_window_growth = bulk` (ABI 4).
   Rust uses `ReadWindowGrowth::Bulk` on a visible request or recorded-run
-  options. Python local and Glue callbacks can set `read_window_growth="bulk"`. Embedded
-  defaults remain off. A host with unknown demand should keep its default.
+  options. Python local and Glue callbacks can set `read_window_growth="bulk"`.
+  All hosts inherit the shared default unless the caller selects a policy.
+  A host with unknown demand keeps that adaptive default. `off` remains an
+  explicit request to disable growth.
   Grant checks, cancellation, file queue width and per-handle eviction remain
   independent. A non-interruptible open cannot enable speculative reads.
 
@@ -93,7 +125,7 @@ metadata deduplication a separate experiment.
 
 ## Deterministic auto mode
 
-PostgreSQL exposes `lakehouse.read_window_growth` with `off`, `on`, `auto`, `budgeted` and `bulk`. The PostgreSQL packages default to `budgeted` with `lakehouse.read_coalescing=on`. Embedded callers may override their request default of `Off`. Explicit `on` allows bounded growth immediately on observed continuation within an eligible projected chunk. Explicit `auto` starts each file with the ordinary reader. A request for another physical batch after a successful first physical batch can enable the same bounded growth for that file. A new file or new open starts over. The row and batch consumers share this decision in the Rust decoder. The PostgreSQL adapter snapshots the mode once per scan session and requires its existing interrupt callback for speculative IO.
+PostgreSQL exposes `lakehouse.read_window_growth` with `off`, `on`, `auto`, `budgeted` and `bulk`. The PostgreSQL packages default to `budgeted` with `lakehouse.read_coalescing=on`. The generated C function `pg_datalake_core_read_window_growth_default()` supplies their boot and RESET value from the same reader constant. Python omission and new direct or recorded Rust requests inherit it too. Explicit `on` allows bounded growth immediately on observed continuation within an eligible projected chunk. Explicit `auto` starts each file with the ordinary reader. A request for another physical batch after a successful first physical batch can enable the same bounded growth for that file. A new file or new open starts over. The row and batch consumers share this decision in the Rust decoder. The PostgreSQL adapter snapshots the mode once per scan session and requires its existing interrupt callback for speculative IO.
 
 The `budgeted` mode uses the same continuation signal. For five through
 eight projected physical leaves, including hidden columns, the leaf count
@@ -570,6 +602,17 @@ executable arms at both scales. These runs hold the historical
 `off` setting as their matched baseline.
 
 ## Superseded
+
+2026-12-17 · Host-facing embedded Rust and Python requests moved their
+inherited default from `Off` to `ReadWindowGrowth::DEFAULT` (`Budgeted`) to
+align direct, recorded, local Python, Glue, stock/fork PostgreSQL and the
+downstream ProximaDB adapter. PostgreSQL's existing `budgeted` GUC is
+unchanged; its boot and RESET values now come from the shared C function.
+Python omission and `None` inherit the same policy. Raw `StorageIo`,
+`ReadTaskOptions`, copy-on-write, rewrite and non-interruptible paths remain
+`Off`. The recorded terminal fixture explicitly keeps its historical `Off`
+policy so its cancellation proof stays unchanged. Historical tables above
+retain their original pinned settings.
 
 PR #169 merged on 2026-12-06 and changed the PostgreSQL packages’ built-in growth
 default from `off` to `budgeted` and enabled zero-gap coalescing. The

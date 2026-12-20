@@ -353,7 +353,13 @@ Tokio runtime. Scheduling and multi-tenant admission belong to the host.
   error ends the stream, drops the active reader and prepared plan, and all
   later pulls repeat the error without I/O. Previously delivered output keeps
   its owner. Clean EOF is sticky. To retry, establish a new authorized open.
-  The embedded request defaults to `Off`. A host can also select `Auto`, `On`, `Budgeted` or [`Bulk` for full scans](02e-read-window-policy.md#explicit-bulk-consumption-2026-12-13). Recorded runs accept the same policy through `RunReadOptions::with_read_window_growth`. Owned-output storage accounting is independent of
+  The embedded request inherits `ReadWindowGrowth::default()`, currently
+  `Budgeted`, from the shared reader. Python omission or `None` and PostgreSQL
+  boot/RESET values use the same default. A host can explicitly select
+  `Off`, `Auto`, `On`, `Budgeted` or [`Bulk` for full scans](02e-read-window-policy.md#explicit-bulk-consumption-2026-12-13).
+  Recorded runs accept the same policy through
+  `RunReadOptions::with_read_window_growth`; see [the override matrix](02e-read-window-policy.md#shared-default-and-caller-overrides-2026-12-17).
+  Owned-output storage accounting is independent of
   Parquet read-ahead and PostgreSQL `work_mem`.
 
 The optional `VisibleBatchStream::with_parallel_small_ranges(true)` policy
@@ -888,7 +894,9 @@ requires its own physical vector in every host claiming it.
 
 **2026-12-15 · Same-file terminal checks.** Publish the stream vector as
 a distinct v2 snapshot with one file and no deletes. Use the recorded
-Reader with one batch slot, growth off and no retained ranges. Check
+Reader with one batch slot and no retained ranges. Both the Rust and
+Python drivers explicitly select `off` for read-window growth. Check the
+Python worker configuration on error, cancellation and fresh retry. Check
 actual group byte spans from the Parquet footer. Group one must stay
 untouched through delivery of group zero. Corrupt only the second page
 header for the decode case. In the cancellation case withhold the
@@ -1158,6 +1166,15 @@ validator policy, Arrow leases and cache scope unchanged. A caller that
 requires retry equivalence must bind the exact predicate to its job.
 
 ## Superseded
+
+2026-12-17 · The embedded Rust request and Python local/Glue adapters moved
+from a fixed `Off` default to `ReadWindowGrowth::DEFAULT` (`Budgeted`).
+Python omission and `None` now inherit that value; every explicit policy,
+including `Off`, remains available. Raw `StorageIo` and `ReadTaskOptions`
+defaults remain `Off` for internal and non-interruptible readers. PostgreSQL
+keeps `budgeted` and uses the shared C function for boot and RESET. The
+recorded terminal fixture explicitly pins `Off` to preserve its historical
+cancellation contract.
 
 2026-12-16 · The original runtime join filter retained only extrema.
 A range cannot exclude interior gaps. Reuse bounded integer membership

@@ -96,7 +96,7 @@ pub(crate) struct PlanExport {
     worker_bucket: Option<String>,
 }
 
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy)]
 pub(crate) struct ReadTaskOptions<'a> {
     #[cfg(feature = "host-integration")]
     pub(crate) interrupt: Option<ReadInterruptProbe>,
@@ -109,6 +109,24 @@ pub(crate) struct ReadTaskOptions<'a> {
     pub(crate) decode_batch_rows: crate::parquet::DecodeBatchRows,
     pub(crate) window_growth: ReadWindowGrowth,
     pub(crate) join_predicate: Option<&'a ScanPredicate>,
+}
+
+impl Default for ReadTaskOptions<'_> {
+    fn default() -> Self {
+        Self {
+            #[cfg(feature = "host-integration")]
+            interrupt: None,
+            cancellation: None,
+            coalescing: false,
+            continued_file: false,
+            group_read_policy: GroupReadPolicy::default(),
+            parallel_small_ranges: false,
+            range_prefetch_concurrency: 0,
+            decode_batch_rows: crate::parquet::DecodeBatchRows::default(),
+            window_growth: ReadWindowGrowth::Off,
+            join_predicate: None,
+        }
+    }
 }
 
 impl PreparedReadPlan {
