@@ -398,6 +398,9 @@ pub(crate) struct BoundReadObservation {
 }
 
 pub(crate) struct BoundSnapshotPlan {
+    // Replay is an admission property even when no data cache is configured.
+    #[cfg(all(test, feature = "host-integration"))]
+    recorded: bool,
     format_version: FormatVersion,
     plan: ScanPlan,
     s3: S3Options,
@@ -555,6 +558,12 @@ impl BoundSnapshotPlan {
             return Err(ReadError::unsupported(
                 "managed v3 reads require Puffin deletion vectors for delete files",
             ));
+        }
+        #[cfg(test)]
+        if !self.recorded {
+            let mut read = self.prepare()?;
+            read.direct_managed = true;
+            return Ok(read);
         }
         self.prepare()
     }
@@ -1117,6 +1126,8 @@ impl BoundReadObservation {
         let schema = schema.clone();
         let format_version = md.format_version;
         Ok(BoundSnapshotPlan {
+            #[cfg(all(test, feature = "host-integration"))]
+            recorded: recorded.is_some(),
             format_version,
             plan,
             s3: self.s3,

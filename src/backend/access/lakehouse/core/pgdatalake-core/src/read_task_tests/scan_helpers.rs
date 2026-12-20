@@ -403,3 +403,50 @@ fn a_sink_can_stop_after_one_batch() {
     .unwrap();
     assert!(matches!(result, Err(UnitError::Cancelled)));
 }
+
+#[test]
+fn uncached_replay_and_worker_import_cannot_enter_the_helper() {
+    use crate::catalog::publication::{hex_digest, sha256};
+    let objects = fixture_objects(Some(7));
+    let witness = hex_digest(sha256(&objects["list.avro"]));
+    let fixture = SignedFixture::new(objects, ProviderResponse::Available);
+    let binding = ReadBinding::new(
+        UUID,
+        ROOT.into(),
+        "site".into(),
+        "us-east-1".into(),
+        &fixture.endpoint,
+        "fixture".into(),
+    )
+    .unwrap();
+    let recorded = || {
+        binding
+            .observe(&["ns"], "events", fixture.client(), None)
+            .unwrap()
+            .plan_recorded(PIN, 0, Some(&witness), None)
+            .unwrap()
+    };
+    let direct = fixture.plan(None).prepare_managed().unwrap();
+    let worker = PreparedReadPlan::from_export(direct.to_export()).unwrap();
+    for (source, read) in [
+        ("recorded", recorded().prepare().unwrap()),
+        ("managed replay", recorded().prepare_managed().unwrap()),
+        ("worker", worker),
+        ("generic preparation", fixture.plan(None).prepare().unwrap()),
+    ] {
+        assert!(
+            HelperPlan::new(
+                read,
+                &["score"],
+                ReadTaskOptions::default(),
+                ReadCancellation::default()
+            )
+            .is_none(),
+            "admitted {source}"
+        );
+    }
+    assert!(fixture
+        .requests()
+        .iter()
+        .all(|r| !matches!(r.name, FIRST | LATER)));
+}

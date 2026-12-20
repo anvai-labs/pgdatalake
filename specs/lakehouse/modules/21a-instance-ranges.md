@@ -1091,10 +1091,14 @@ before a future backend can use the results.
 
 Admission replaces the root's host probe before any helper open and
 removes the task probe. The same Rust token covers the root, storage I/O
-and the checks around each pull. The runner declines unscoped plans,
-recorded reads, existing cancellation tokens, static cache grants or
-instance clients, and hosts with an enabled memory budget. Keep these
-paths serial until their admission and lifetime requirements are met.
+and the checks around each pull. Only direct managed preparation can
+admit a helper. Recorded replay is identified at snapshot selection,
+including when the caller uses no cache. Generic preparation, owned
+streams and imported worker plans never inherit eligibility. The runner
+also declines unscoped plans, existing cancellation tokens, recorded
+caches, static cache grants or instance clients, and hosts with an
+enabled memory budget. Keep these paths serial until their admission
+and lifetime requirements are met.
 
 The [signed fixture tests](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/read_task_tests/scan_helpers.rs)
 compare the serial cursor's live positions and values, including nulls,

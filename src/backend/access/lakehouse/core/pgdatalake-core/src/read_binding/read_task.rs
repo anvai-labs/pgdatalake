@@ -38,6 +38,9 @@ struct TaskScope {
 /// The file inventory and delete membership for one authorized scan.
 /// Task indexes refer only to this plan; each open has its own decoder and windows.
 pub(crate) struct PreparedReadPlan {
+    // Only direct managed admission sets this. Never export it to workers.
+    #[cfg(all(test, feature = "host-integration"))]
+    pub(super) direct_managed: bool,
     plan: ScanPlan,
     schema: Schema,
     scope: Option<TaskScope>,
@@ -142,6 +145,8 @@ impl PreparedReadPlan {
             absent,
             dropped,
             format_version: _,
+            #[cfg(all(test, feature = "host-integration"))]
+                recorded: _,
         } = bound;
         let fields = scoped_fields(&schema, &dropped);
         Self::prepare(
@@ -178,7 +183,8 @@ impl PreparedReadPlan {
         use crate::storage::ReadInterrupt;
 
         let scope = self.scope.as_mut()?;
-        if scope.recorded_cache.is_some()
+        if !self.direct_managed
+            || scope.recorded_cache.is_some()
             || matches!(scope.root.interrupt, Some(ReadInterrupt::Token(_)))
             || self.static_data_grant
             || self.instance.is_some()
@@ -396,6 +402,8 @@ impl PreparedReadPlan {
             deletes: e.deletes,
             authority: ReadAuthority::PerOpen,
             static_data_grant: false,
+            #[cfg(all(test, feature = "host-integration"))]
+            direct_managed: false,
             instance: None,
             skip_file_head: e.skip_file_head,
         })
@@ -434,6 +442,8 @@ impl PreparedReadPlan {
             deletes,
             #[cfg(feature = "host-integration")]
             static_data_grant: false,
+            #[cfg(all(test, feature = "host-integration"))]
+            direct_managed: false,
             #[cfg(feature = "host-integration")]
             instance: None,
             authority,
@@ -972,6 +982,8 @@ mod v3_position_tests {
             deletes,
             authority: ReadAuthority::PerOpen,
             static_data_grant: false,
+            #[cfg(all(test, feature = "host-integration"))]
+            direct_managed: false,
             instance: None,
             skip_file_head: false,
         }
