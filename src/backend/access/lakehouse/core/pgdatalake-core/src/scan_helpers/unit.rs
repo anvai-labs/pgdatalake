@@ -1,0 +1,104 @@
+//! One file per call, with a private cursor. The pool will own scheduling,
+//! backpressure and joining. No thread is started by this module.
+
+use crate::read_binding::{PreparedReadPlan, ReadTaskOptions, TaskOpenError};
+use crate::scan::ScanPredicate;
+use crate::storage::{ReadCancellation, StorageError};
+use arrow::record_batch::RecordBatch;
+use std::panic::{catch_unwind, AssertUnwindSafe};
+
+/// Preserve physical row numbers. Only `live_idx` is eligible for delivery.
+/// These arrays own their buffers, including binary values. No `BatchSpan`
+/// or other view into the cursor crosses the thread boundary.
+pub(crate) struct FileBatch {
+    pub(crate) file: u64,
+    pub(crate) start_abs: u64,
+    pub(crate) live_idx: Vec<u32>,
+    pub(crate) data: RecordBatch,
+}
+
+#[derive(Debug)]
+pub(crate) enum UnitError {
+    Cancelled,
+    Task(TaskOpenError),
+    Panicked,
+}
+
+impl From<TaskOpenError> for UnitError {
+    fn from(error: TaskOpenError) -> Self {
+        match error {
+            TaskOpenError::Storage(StorageError::ReadInterrupted) => Self::Cancelled,
+            other => Self::Task(other),
+        }
+    }
+}
+
+impl From<StorageError> for UnitError {
+    fn from(error: StorageError) -> Self {
+        TaskOpenError::from(error).into()
+    }
+}
+
+/// All per-scan inputs are owned. Helpers may share this immutable plan
+/// within one admission. The caller chooses the file at dispatch.
+pub(crate) struct HelperPlan {
+    read: PreparedReadPlan,
+    projection: Vec<String>,
+    options: ReadTaskOptions<'static>,
+    join: Option<ScanPredicate>,
+    token: ReadCancellation,
+}
+
+impl HelperPlan {
+    pub(crate) fn new(
+        read: PreparedReadPlan,
+        projection: &[&str],
+        options: ReadTaskOptions<'_>,
+        token: ReadCancellation,
+    ) -> Option<Self> {
+        // No host budget handoff yet. Never silently drop an existing token.
+        if crate::memory::front::enabled() || options.cancellation.is_some() {
+            return None;
+        }
+        Some(Self {
+            read: read.into_helper_read(&token)?,
+            projection: projection.iter().map(|name| (*name).to_owned()).collect(),
+            join: options.join_predicate.cloned(),
+            options: ReadTaskOptions {
+                interrupt: None,
+                cancellation: None,
+                join_predicate: None,
+                ..options
+            },
+            token,
+        })
+    }
+
+    pub(crate) fn run_file(
+        &self,
+        file: u64,
+        mut emit: impl FnMut(FileBatch) -> Result<(), UnitError>,
+    ) -> Result<(), UnitError> {
+        // The cursor is local to the unwind boundary and is never resumed.
+        catch_unwind(AssertUnwindSafe(|| {
+            self.token.check()?;
+            let projection: Vec<_> = self.projection.iter().map(String::as_str).collect();
+            let options = ReadTaskOptions {
+                cancellation: Some(&self.token),
+                join_predicate: self.join.as_ref(),
+                ..self.options
+            };
+            let mut rows = self.read.open_task(file, &projection, options)?;
+            loop {
+                self.token.check()?;
+                let batch = rows.next_file_batch(file)?;
+                self.token.check()?;
+                let Some(batch) = batch else { return Ok(()) };
+                if !batch.live_idx.is_empty() {
+                    emit(batch)?;
+                }
+            }
+        }))
+        .unwrap_or(Err(UnitError::Panicked))
+    }
+}

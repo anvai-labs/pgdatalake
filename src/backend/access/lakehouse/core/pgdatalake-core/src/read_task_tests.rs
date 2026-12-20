@@ -33,6 +33,7 @@ mod embedded_cache;
 mod integer_filter;
 mod optional_bloom;
 mod partitioned_join;
+mod scan_helpers;
 
 const UUID: &str = "2a830328-da37-4b0b-a867-78912e62c620";
 const ROOT: &str = "s3://warehouse/ns/events";
@@ -1216,11 +1217,7 @@ fn a_thread_that_never_ran_set_opens_without_a_head() {
     assert_eq!(heads, 0, "the initial value must be the GUC's default");
 }
 
-/// Which opens send a HEAD (spec 23 §5): only data files do. Parquet
-/// position-delete and equality-delete files are read whole, one GET each,
-/// under either setting; a declared length removes the data file's HEAD.
-#[test]
-fn parquet_delete_files_are_read_whole_and_never_sent_a_head() {
+fn add_position_delete(objects: &mut BTreeMap<&'static str, Vec<u8>>, row: i64) {
     let position = parquet(vec![
         (
             "file_path",
@@ -1230,26 +1227,35 @@ fn parquet_delete_files_are_read_whole_and_never_sent_a_head() {
         (
             "pos",
             Some(2_147_483_545),
-            Arc::new(Int64Array::from(vec![0])),
+            Arc::new(Int64Array::from(vec![row])),
         ),
     ]);
+    let length = position.len();
+    objects.insert(POSITION, position);
+    let mut entries = crate::manifest::parse_manifest(&objects["deletes.avro"]).unwrap();
+    let mut delete = entries[0].clone();
+    delete.data_file.file_path = format!("{ROOT}/{POSITION}");
+    delete.data_file.content = DataContent::PositionDeletes;
+    delete.data_file.file_size_in_bytes = length as i64;
+    delete.data_file.equality_ids = None;
+    entries.push(delete);
+    let bytes = build_manifest_bytes_entries(&entries).unwrap();
+    let mut list = crate::manifest::parse_manifest_list(&objects["list.avro"]).unwrap();
+    list[1].manifest_length = bytes.len() as i64;
+    list[1].added_files_count = Some(2);
+    objects.insert("deletes.avro", bytes);
+    objects.insert("list.avro", build_manifest_list_bytes(&list).unwrap());
+}
+
+/// Which opens send a HEAD (spec 23 §5): only data files do. Parquet
+/// position-delete and equality-delete files are read whole, one GET each,
+/// under either setting; a declared length removes the data file's HEAD.
+#[test]
+fn parquet_delete_files_are_read_whole_and_never_sent_a_head() {
     for skip_file_head in [false, true] {
         let _forced = crate::read_parallel::test_skip_file_head(skip_file_head);
         let mut objects = fixture_objects(Some(7));
-        objects.insert(POSITION, position.clone());
-        let mut entries = crate::manifest::parse_manifest(&objects["deletes.avro"]).unwrap();
-        let mut delete = entries[0].clone();
-        delete.data_file.file_path = format!("{ROOT}/{POSITION}");
-        delete.data_file.content = DataContent::PositionDeletes;
-        delete.data_file.file_size_in_bytes = position.len() as i64;
-        delete.data_file.equality_ids = None;
-        entries.push(delete);
-        let bytes = build_manifest_bytes_entries(&entries).unwrap();
-        let mut list = crate::manifest::parse_manifest_list(&objects["list.avro"]).unwrap();
-        list[1].manifest_length = bytes.len() as i64;
-        list[1].added_files_count = Some(2);
-        objects.insert("deletes.avro", bytes);
-        objects.insert("list.avro", build_manifest_list_bytes(&list).unwrap());
+        add_position_delete(&mut objects, 0);
 
         let fixture = SignedFixture::new(objects, ProviderResponse::Available);
         let prepared = fixture.plan(None).prepare().unwrap();

@@ -1,5 +1,7 @@
-//! Prerequisites for the thread experiment in module 21a. These tests
-//! exercise existing reader paths without starting helpers in PostgreSQL.
+//! Thread experiment in module 21a. Only Rust tests start helpers.
+
+mod unit;
+pub(crate) use unit::{FileBatch, HelperPlan, UnitError};
 
 use crate::storage::{Location, ReadCancellation, S3Options, StorageError, StorageIo};
 use std::sync::mpsc;
