@@ -1,0 +1,405 @@
+//! Exercise the helper on the same signed Iceberg fixture as the SQL reader.
+use super::*;
+use crate::scan_helpers::{FileBatch, HelperPlan, UnitError};
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+fn unit(
+    fixture: &SignedFixture,
+    columns: &[&str],
+    options: ReadTaskOptions<'_>,
+    token: ReadCancellation,
+) -> HelperPlan {
+    HelperPlan::new(
+        fixture.plan(None).prepare_managed().unwrap(),
+        columns,
+        options,
+        token,
+    )
+    .unwrap()
+}
+
+// Return the owned buffers only after both the cursor and helper have gone.
+fn collect(plan: HelperPlan, file: u64) -> Vec<FileBatch> {
+    std::thread::spawn(move || {
+        let mut batches = Vec::new();
+        plan.run_file(file, |batch| {
+            batches.push(batch);
+            Ok(())
+        })
+        .unwrap();
+        batches
+    })
+    .join()
+    .unwrap()
+}
+
+#[test]
+fn only_admission_may_call_the_host_probe() {
+    static CALLS: AtomicUsize = AtomicUsize::new(0);
+    extern "C" fn probe() -> bool {
+        CALLS.fetch_add(1, Ordering::Relaxed);
+        false
+    }
+    let fixture = SignedFixture::ordinary();
+    let read = fixture
+        .plan_with_interrupt(None, Some(probe))
+        .prepare_managed()
+        .unwrap();
+    let options = ReadTaskOptions {
+        interrupt: Some(probe),
+        ..Default::default()
+    };
+    let plan = HelperPlan::new(read, &["score"], options, ReadCancellation::default()).unwrap();
+    assert!(CALLS.swap(0, Ordering::Relaxed) > 0);
+    let batches = collect(plan, 0);
+    assert_eq!(CALLS.load(Ordering::Relaxed), 0);
+    assert_eq!(batches.len(), 1);
+    assert_eq!(batches[0].live_idx, [1, 2]);
+    assert!(fixture.requests().iter().all(|r| r.name != LATER));
+}
+
+#[test]
+fn one_file_preserves_serial_positions_filters_and_projected_values() {
+    let fixture = SignedFixture::ordinary();
+    for file in 0..=1 {
+        let projection = ["label", "score", "score"];
+        let predicate = ScanPredicate::Eq {
+            field: "score".into(),
+            value: json!(20),
+        };
+        let options = ReadTaskOptions {
+            join_predicate: Some(&predicate),
+            window_growth: ReadWindowGrowth::Budgeted,
+            ..Default::default()
+        };
+        let read = fixture.plan(None).prepare_managed().unwrap();
+        let mut serial = read.open_task(file, &projection, options).unwrap();
+        let reference = serial.next_batch().unwrap().unwrap();
+        assert_eq!(reference.live_idx, [1, 2]);
+        let batches = collect(
+            unit(&fixture, &projection, options, ReadCancellation::default()),
+            file,
+        );
+        assert_eq!(batches.len(), 1);
+        let b = &batches[0];
+        assert_eq!(b.file, file);
+        assert_eq!(b.start_abs, reference.start_abs);
+        assert_eq!(b.live_idx, reference.live_idx);
+        assert_eq!(b.data.num_rows(), reference.rows);
+        assert_eq!(b.data.num_columns(), 3);
+        let labels = b
+            .data
+            .column(0)
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .unwrap();
+        assert_eq!(
+            labels.iter().skip(1).collect::<Vec<_>>(),
+            [None, Some("keep")]
+        );
+        for &row in &reference.live_idx {
+            let i = row as usize;
+            let col = &reference.cols[0];
+            assert_eq!(
+                labels.iter().nth(i).unwrap(),
+                (col.nulls[i] == 0).then(|| col.rendered[i].as_str())
+            );
+        }
+        for c in [1, 2] {
+            let scores = b
+                .data
+                .column(c)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .unwrap();
+            let col = &reference.cols[c];
+            for &row in &reference.live_idx {
+                let i = row as usize;
+                assert_eq!(
+                    scores.iter().nth(i).unwrap(),
+                    (col.nulls[i] == 0).then(|| col.i64s[i])
+                );
+            }
+            let values: Vec<_> = scores.iter().skip(1).collect();
+            assert_eq!(values, [Some(20), (file == 0).then_some(20)]);
+        }
+        assert!(serial.next_batch().unwrap().is_none());
+    }
+    let batches = collect(
+        unit(
+            &fixture,
+            &[],
+            ReadTaskOptions::default(),
+            ReadCancellation::default(),
+        ),
+        0,
+    );
+    assert_eq!(batches[0].data.num_columns(), 0);
+    assert_eq!(batches[0].data.num_rows(), 3);
+    assert_eq!(batches[0].live_idx, [1, 2]);
+}
+
+fn wide_file() -> SignedFixture {
+    use arrow::array::BinaryArray;
+    let count = 2_051;
+    let first = parquet(vec![
+        (
+            "old_label",
+            Some(11),
+            Arc::new(StringArray::from(vec!["keep"; count])),
+        ),
+        (
+            "old_score",
+            Some(7),
+            Arc::new(Int64Array::from_iter_values(0..count as i64)),
+        ),
+        (
+            "old_prefix",
+            Some(17),
+            Arc::new(BinaryArray::from_iter_values(
+                (0..count).map(usize::to_le_bytes),
+            )),
+        ),
+    ]);
+    let mut objects = with_label_delete(first, Vec::new(), "long", "binary");
+    let mut entries = crate::manifest::parse_manifest(&objects["data.avro"]).unwrap();
+    entries[0].data_file.record_count = count as i64;
+    let bytes = build_manifest_bytes_entries(&entries[..1]).unwrap();
+    let mut list = crate::manifest::parse_manifest_list(&objects["list.avro"]).unwrap();
+    list[0].manifest_length = bytes.len() as i64;
+    list[0].added_files_count = Some(1);
+    list[0].added_rows_count = Some(count as i64);
+    objects.insert("data.avro", bytes);
+    objects.insert("list.avro", build_manifest_list_bytes(&list).unwrap());
+    SignedFixture::new(objects, ProviderResponse::Available)
+}
+
+#[test]
+fn owned_batches_keep_binary_bytes_and_absolute_offsets_after_join() {
+    use arrow::array::BinaryArray;
+    let fixture = wide_file();
+    let batches = collect(
+        unit(
+            &fixture,
+            &["prefix"],
+            ReadTaskOptions::default(),
+            ReadCancellation::default(),
+        ),
+        0,
+    );
+    assert_eq!(batches.len(), 3);
+    let mut next = 0_usize;
+    for b in batches {
+        assert_eq!(b.start_abs, next as u64);
+        assert_eq!(b.data.num_columns(), 1);
+        let values = b
+            .data
+            .column(0)
+            .as_any()
+            .downcast_ref::<BinaryArray>()
+            .unwrap();
+        for index in b.live_idx {
+            assert_eq!(b.start_abs + u64::from(index), next as u64);
+            assert_eq!(values.value(index as usize), next.to_le_bytes());
+            next += 1;
+        }
+    }
+    assert_eq!(next, 2_051);
+}
+
+#[test]
+fn a_cancel_after_first_delivery_stops_even_buffered_batches() {
+    let fixture = wide_file();
+    let token = ReadCancellation::default();
+    let plan = unit(
+        &fixture,
+        &["score"],
+        ReadTaskOptions::default(),
+        token.clone(),
+    );
+    let (send, recv) = mpsc::sync_channel(0);
+    let (resume, wait) = mpsc::channel();
+    let task = std::thread::spawn(move || {
+        plan.run_file(0, |batch| {
+            send.send(batch.start_abs).unwrap();
+            wait.recv_timeout(Duration::from_secs(5)).unwrap();
+            Ok(())
+        })
+    });
+    assert_eq!(recv.recv_timeout(Duration::from_secs(5)).unwrap(), 0);
+    token.cancel();
+    resume.send(()).unwrap();
+    drop(recv);
+    assert!(matches!(task.join().unwrap(), Err(UnitError::Cancelled)));
+}
+
+#[test]
+fn cancelling_a_held_file_read_precedes_the_origin_response() {
+    let token = ReadCancellation::default();
+    let (release, held) = mpsc::channel();
+    let fixture = SignedFixture::new(
+        fixture_objects(Some(7)),
+        ProviderResponse::Held {
+            object: FIRST,
+            cancellation: token.clone(),
+            release: Some(held),
+        },
+    );
+    let plan = unit(&fixture, &["score"], ReadTaskOptions::default(), token);
+    let result = std::thread::spawn(move || plan.run_file(0, |_| panic!("unexpected delivery")))
+        .join()
+        .unwrap();
+    release.send(()).unwrap();
+    assert!(matches!(result, Err(UnitError::Cancelled)), "{result:?}");
+}
+
+#[test]
+fn a_panic_is_a_typed_failure_and_a_bad_index_never_opens_data() {
+    let fixture = SignedFixture::ordinary();
+    let plan = unit(
+        &fixture,
+        &["score"],
+        ReadTaskOptions::default(),
+        ReadCancellation::default(),
+    );
+    let before = fixture.requests();
+    let task = std::thread::spawn(move || {
+        let bad = plan.run_file(2, |_| panic!("out-of-range delivery"));
+        (bad, plan)
+    });
+    let (bad, plan) = task.join().unwrap();
+    assert!(matches!(
+        bad,
+        Err(UnitError::Task(TaskOpenError::IndexOutOfRange(2)))
+    ));
+    assert_eq!(fixture.requests(), before);
+    let result = std::thread::spawn(move || plan.run_file(0, |_| panic!("injected sink panic")))
+        .join()
+        .unwrap();
+    assert!(matches!(result, Err(UnitError::Panicked)));
+}
+
+#[test]
+fn positions_survive_both_delete_kinds_and_empty_filters_emit_nothing() {
+    let mut objects = fixture_objects(Some(7));
+    add_position_delete(&mut objects, 1);
+    let fixture = SignedFixture::new(objects, ProviderResponse::Available);
+    let batches = collect(
+        unit(
+            &fixture,
+            &["score"],
+            ReadTaskOptions::default(),
+            ReadCancellation::default(),
+        ),
+        0,
+    );
+    assert_eq!(batches.len(), 1);
+    assert_eq!(batches[0].start_abs, 0);
+    assert_eq!(batches[0].live_idx, [2]);
+    let predicate = ScanPredicate::Eq {
+        field: "score".into(),
+        value: json!(99),
+    };
+    let filtered = unit(
+        &fixture,
+        &["score"],
+        ReadTaskOptions {
+            join_predicate: Some(&predicate),
+            ..Default::default()
+        },
+        ReadCancellation::default(),
+    );
+    assert!(collect(filtered, 0).is_empty());
+}
+
+#[test]
+fn cancellation_before_dispatch_opens_nothing() {
+    let fixture = SignedFixture::ordinary();
+    let token = ReadCancellation::default();
+    let plan = unit(
+        &fixture,
+        &["score"],
+        ReadTaskOptions::default(),
+        token.clone(),
+    );
+    let before = fixture.requests();
+    token.cancel();
+    let result = std::thread::spawn(move || plan.run_file(0, |_| panic!("cancelled delivery")))
+        .join()
+        .unwrap();
+    assert!(matches!(result, Err(UnitError::Cancelled)));
+    assert_eq!(fixture.requests(), before);
+}
+
+#[test]
+fn admission_declines_recorded_reads_budgeted_hosts_and_conflicting_tokens() {
+    let fixture = SignedFixture::ordinary();
+    let read = || fixture.plan(None).prepare_managed().unwrap();
+    let admit = |read, options| HelperPlan::new(read, &[], options, ReadCancellation::default());
+    let mut recorded = read();
+    recorded
+        .set_recorded_cache(crate::reuse::ranges::RecordedData {
+            owner: crate::ReaderCache::new(0, 0),
+            domain: [0; 32],
+            validators: None,
+        })
+        .unwrap();
+    assert!(admit(recorded, ReadTaskOptions::default()).is_none());
+    let other = ReadCancellation::default();
+    assert!(admit(
+        read(),
+        ReadTaskOptions {
+            cancellation: Some(&other),
+            ..Default::default()
+        }
+    )
+    .is_none());
+    let budgeted = read();
+    crate::memory::front::set_enabled(true);
+    let result = admit(budgeted, ReadTaskOptions::default());
+    crate::memory::front::set_enabled(false);
+    assert!(result.is_none());
+}
+
+#[test]
+fn a_denied_range_is_a_task_error_and_never_advances_to_the_next_file() {
+    let fixture = SignedFixture::new(fixture_objects(Some(7)), ProviderResponse::DenyRange(FIRST));
+    let plan = unit(
+        &fixture,
+        &["score"],
+        ReadTaskOptions::default(),
+        ReadCancellation::default(),
+    );
+    let result = std::thread::spawn(move || plan.run_file(0, |_| panic!("denied delivery")))
+        .join()
+        .unwrap();
+    assert!(
+        matches!(result, Err(UnitError::Task(TaskOpenError::Storage(_)))),
+        "{result:?}"
+    );
+    let requests = fixture.requests();
+    assert!(requests
+        .iter()
+        .any(|r| r.name == FIRST && r.method == Method::Get));
+    assert!(requests.iter().all(|r| r.name != LATER));
+}
+
+#[test]
+fn a_sink_can_stop_after_one_batch() {
+    let fixture = wide_file();
+    let plan = unit(
+        &fixture,
+        &["score"],
+        ReadTaskOptions::default(),
+        ReadCancellation::default(),
+    );
+    let result = std::thread::spawn(move || {
+        plan.run_file(0, |batch| {
+            assert_eq!(batch.start_abs, 0);
+            Err(UnitError::Cancelled)
+        })
+    })
+    .join()
+    .unwrap();
+    assert!(matches!(result, Err(UnitError::Cancelled)));
+}

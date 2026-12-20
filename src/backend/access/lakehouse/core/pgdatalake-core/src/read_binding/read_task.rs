@@ -171,6 +171,24 @@ impl PreparedReadPlan {
         Ok(prepared)
     }
 
+    /// The root checks for interrupts before the task can attach its token.
+    /// Replace the admission probe here, while still on the admitting thread.
+    #[cfg(all(test, feature = "host-integration"))]
+    pub(crate) fn into_helper_read(mut self, token: &ReadCancellation) -> Option<Self> {
+        use crate::storage::ReadInterrupt;
+
+        let scope = self.scope.as_mut()?;
+        if scope.recorded_cache.is_some()
+            || matches!(scope.root.interrupt, Some(ReadInterrupt::Token(_)))
+            || self.static_data_grant
+            || self.instance.is_some()
+        {
+            return None;
+        }
+        scope.root.interrupt = Some(ReadInterrupt::Token(token.clone()));
+        Some(self)
+    }
+
     pub(crate) fn set_recorded_cache(
         &mut self,
         data: crate::reuse::ranges::RecordedData,

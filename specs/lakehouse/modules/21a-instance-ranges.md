@@ -1076,6 +1076,34 @@ coordinate abandoned requests across the backend. Preserve pending releases
 through helper exit, including buffers whose last reference dies later.
 The safety and admission gates above still apply.
 
+### One file on a Rust helper (S1)
+
+The [unit runner](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/scan_helpers/unit.rs)
+is compiled only in Rust tests with host integration. A caller supplies one
+file index in an admitted, scoped plan. The runner owns the projection and
+join predicate, opens a private cursor on the existing runtime and calls
+the SQL reader's batch path. Only the projected Arrow arrays, file index,
+absolute batch start and live row indices cross the thread boundary.
+Only live indices identify results. A row's file position is the batch
+start plus that index. Private delete columns and borrowed spans stay on
+the helper. The receiving thread still needs to build its own SQL views
+before a future backend can use the results.
+
+Admission replaces the root's host probe before any helper open and
+removes the task probe. The same Rust token covers the root, storage I/O
+and the checks around each pull. The runner declines unscoped plans,
+recorded reads, existing cancellation tokens, static cache grants or
+instance clients, and hosts with an enabled memory budget. Keep these
+paths serial until their admission and lifetime requirements are met.
+
+The [signed fixture tests](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/read_task_tests/scan_helpers.rs)
+compare the serial cursor's live positions and values, including nulls,
+duplicates, filters and deletes. Binary buffers survive cursor drop and
+thread exit across three batches. Cancellation stops a held GET before the
+origin replies. A sink can stop delivery, a denied read returns a task
+error and an unwinding panic returns a distinct failure. These checks do
+not cover pool scheduling, blocking queues, host admission or SQL execution.
+
 ### Decision evidence
 
 Independently verify row bags or ordered results and SQL types. Include

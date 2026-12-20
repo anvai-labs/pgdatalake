@@ -4259,6 +4259,30 @@ impl ParquetRows {
         }
     }
 
+    /// Keep the SQL cursor's deletion, predicate and conversion checks, but
+    /// send only owned projected arrays. Private equality keys stay here.
+    #[cfg(all(test, feature = "host-integration"))]
+    pub(crate) fn next_file_batch(
+        &mut self,
+        file: u64,
+    ) -> Result<Option<crate::scan_helpers::FileBatch>, StorageError> {
+        let Some(view) = self.next_batch()? else {
+            return Ok(None);
+        };
+        let data = self
+            .current
+            .as_ref()
+            .expect("current batch")
+            .project(&self.column_indices[..self.projection_len])
+            .map_err(|error| StorageError::Decode(error.to_string()))?;
+        Ok(Some(crate::scan_helpers::FileBatch {
+            file,
+            start_abs: view.start_abs,
+            live_idx: view.live_idx,
+            data,
+        }))
+    }
+
     /// A validated replacement writes directly to Arrow. PostgreSQL's
     /// bytea text rendering belongs only to the SQL reader.
     #[cfg(feature = "host-integration")]
