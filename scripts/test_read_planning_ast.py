@@ -311,8 +311,13 @@ class AstWiringTest(unittest.TestCase):
         self.assertIn("check_read_planning_ast.py --build build --require", after)
         self.assertIn("READ_PLANNING_BUILD=build", after)
         self.assertIn("- 'scripts/*read_planning*'", build)
+        self.assertIn("- 'scripts/requirements-read-planning-ast.txt'", build)
         sentinel = (root / ".github/workflows/docs-sentinel.yml").read_text()
         self.assertIn("-p test_read_planning_ast.py", sentinel)
+        # The step must refuse to pass with the bindings unloadable.
+        step = sentinel.split("      - name: Check the clang-AST fallback of the read-planning guard\n", 1)[1]
+        step = step.split("      - name:", 1)[0]
+        self.assertLess(step.index("g.bindings()"), step.index("-p test_read_planning_ast.py"))
         for workflow in (build, sentinel):
             self.assertIn("--require-hashes --only-binary=:all:", workflow)
             self.assertIn("-r scripts/requirements-read-planning-ast.txt", workflow)

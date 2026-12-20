@@ -65,6 +65,7 @@ jobs:
               - 'scripts/check_core_symbol_bindings.py'
               # The read-planning guard: its clang-AST fallback runs after ninja.
               - 'scripts/*read_planning*'
+              - 'scripts/requirements-read-planning-ast.txt'
               - 'scripts/read_planning_tiles/**'
               # Top-level Meson subdirectories outside src/. The SGML
               # build reads inputs even on a documentation-disabled run.
