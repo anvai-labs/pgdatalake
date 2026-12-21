@@ -215,3 +215,12 @@ commit authority. Do not retry an unsuccessful Iceberg operation through
 the direct sink. A later Delta operation must establish its own version,
 mapping, feature and log-commit evidence even when its data files share
 the same encoder.
+
+### Export to standalone Parquet · 2026-12-21
+
+The logical export in [06e](06e-lake-io-transition.md) terminates in
+a direct dataset. Feed the writer only visible Arrow results after
+snapshot mapping, deletes and residuals. An Arrow relay is valid for
+qualification. Server-side CTAS must prove that same visibility with
+a deleted-row fixture before bypassing the relay. Creating an Iceberg
+table still requires its own metadata and catalog commit.

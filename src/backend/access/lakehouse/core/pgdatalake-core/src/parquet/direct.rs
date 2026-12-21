@@ -2,19 +2,12 @@
 //! The direct adapter owns no table state or source of credentials.
 use super::{
     file_batches, validate_read_field, ArrowReaderOptions, BatchReader, Bytes, DecodeBatchRows,
-    ParquetRecordBatchReaderBuilder, PhysicalProjection, RecordBatch, SchemaRef, StorageError,
+    DirectFilePin, DirectInventory, DirectPart, ParquetRecordBatchReaderBuilder,
+    PhysicalProjection, RecordBatch, SchemaRef, StorageError,
 };
 use crate::storage::ReadCancellation;
 use std::collections::BTreeMap;
 use std::sync::Arc;
-
-/// The host supplies both values from trusted evidence for the granted object.
-/// This names file content. It does not authorize access or identify a table.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct DirectFilePin {
-    pub length: u64,
-    pub sha256: [u8; 32],
-}
 
 /// Physical rows from a single immutable file. Never use this as a fallback
 /// for a table scan. It does not apply table deletes, mapping or policies.
@@ -36,6 +29,17 @@ impl DirectParquet {
         rows: DecodeBatchRows,
         cancellation: ReadCancellation,
     ) -> Result<Self, StorageError> {
+        Self::open_checked(bytes, pin, projection, rows, cancellation, None)
+    }
+
+    fn open_checked(
+        bytes: Vec<u8>,
+        pin: DirectFilePin,
+        projection: &[&str],
+        rows: DecodeBatchRows,
+        cancellation: ReadCancellation,
+        expected: Option<(&SchemaRef, u64)>,
+    ) -> Result<Self, StorageError> {
         cancellation.check()?;
         if pin.length != bytes.len() as u64 {
             return Err(StorageError::Precondition("Parquet length changed".into()));
@@ -54,7 +58,21 @@ impl DirectParquet {
             ArrowReaderOptions::new().with_skip_arrow_metadata(true),
         )
         .map_err(|e| StorageError::Decode(format!("parquet open: {e}")))?;
-        let (schema, columns, reorder) = select(builder.schema(), projection)?;
+        // Use the generation schema for set batches, including its trusted
+        // schema-level metadata. Never restore annotations from file bytes.
+        let source = if let Some((physical, count)) = expected {
+            if builder.schema().fields() != physical.fields()
+                || u64::try_from(builder.metadata().file_metadata().num_rows()) != Ok(count)
+            {
+                return Err(StorageError::Precondition(
+                    "direct file schema or count changed".into(),
+                ));
+            }
+            physical
+        } else {
+            builder.schema()
+        };
+        let (schema, columns, reorder) = select(source, projection)?;
         let rows = columns.batch_rows(builder.schema(), false, rows);
         let batches = file_batches(
             builder.with_batch_size(rows.get()),
@@ -140,3 +158,112 @@ impl Iterator for DirectParquet {
 }
 
 impl std::iter::FusedIterator for DirectParquet {}
+
+/// An ordered scan over one fixed inventory. The host binds the full
+/// physical Arrow schema to that same generation. Retained batches and
+/// admission of the current whole object are the host's responsibility.
+pub struct DirectSetReader<'a, F> {
+    remaining: std::slice::Iter<'a, DirectPart>,
+    physical: &'a SchemaRef,
+    projection: &'a [&'a str],
+    schema: SchemaRef,
+    rows: DecodeBatchRows,
+    cancellation: ReadCancellation,
+    load: F,
+    current: Option<DirectParquet>,
+    left: u64,
+    done: bool,
+}
+
+impl<'a, F> DirectSetReader<'a, F>
+where
+    F: FnMut(&DirectPart) -> Result<Vec<u8>, StorageError>,
+{
+    /// Authorize each complete object in load, including cached content.
+    /// Abort use of the entire result on any error, including after a prefix.
+    pub fn open(
+        inventory: &'a DirectInventory,
+        physical: &'a SchemaRef,
+        projection: &'a [&'a str],
+        rows: DecodeBatchRows,
+        cancellation: ReadCancellation,
+        load: F,
+    ) -> Result<Self, StorageError> {
+        cancellation.check()?;
+        let (schema, _, _) = select(physical, projection)?;
+        Ok(Self {
+            remaining: inventory.parts().iter(),
+            physical,
+            projection,
+            schema,
+            rows,
+            cancellation,
+            load,
+            current: None,
+            left: 0,
+            done: false,
+        })
+    }
+
+    #[must_use]
+    pub fn schema(&self) -> &SchemaRef {
+        &self.schema
+    }
+
+    fn pull(&mut self) -> Result<Option<RecordBatch>, StorageError> {
+        loop {
+            self.cancellation.check()?;
+            if let Some(file) = &mut self.current {
+                if let Some(batch) = file.next() {
+                    let batch = batch?;
+                    self.left = self
+                        .left
+                        .checked_sub(batch.num_rows() as u64)
+                        .ok_or_else(|| StorageError::Decode("extra direct rows".into()))?;
+                    return Ok(Some(batch));
+                }
+                self.current = None;
+                if self.left != 0 {
+                    return Err(StorageError::Decode("missing direct rows".into()));
+                }
+            }
+            let Some(part) = self.remaining.next() else {
+                return Ok(None);
+            };
+            let bytes = (self.load)(part)?;
+            self.current = Some(DirectParquet::open_checked(
+                bytes,
+                part.pin,
+                self.projection,
+                self.rows,
+                self.cancellation.clone(),
+                Some((self.physical, part.rows)),
+            )?);
+            self.left = part.rows;
+        }
+    }
+}
+
+impl<F> Iterator for DirectSetReader<'_, F>
+where
+    F: FnMut(&DirectPart) -> Result<Vec<u8>, StorageError>,
+{
+    type Item = Result<RecordBatch, StorageError>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.done {
+            return None;
+        }
+        let result = self.pull().transpose();
+        if !matches!(result, Some(Ok(_))) {
+            self.current = None;
+            self.done = true;
+        }
+        result
+    }
+}
+
+impl<F> std::iter::FusedIterator for DirectSetReader<'_, F> where
+    F: FnMut(&DirectPart) -> Result<Vec<u8>, StorageError>
+{
+}

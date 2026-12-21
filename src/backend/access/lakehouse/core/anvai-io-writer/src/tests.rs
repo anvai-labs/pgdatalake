@@ -305,3 +305,94 @@ fn direct_parquet_does_not_invent_or_relax_iceberg_ids() {
         assert_eq!(actual.columns(), input.columns());
     }
 }
+
+#[test]
+fn standalone_set_requires_complete_distinct_acknowledgements() {
+    let b = source(8);
+    let mut policy = WritePolicy::resolve("{}", &BTreeMap::new()).unwrap();
+    policy.group_rows = 4;
+    policy.target_bytes = 1;
+    let limits = DirectLimits {
+        max_files: 2,
+        max_file_bytes: 1 << 20,
+    };
+    let mut stored = Vec::new();
+    let inventory = emit_parquet_set(
+        b.schema(),
+        policy,
+        [Ok(b.clone())],
+        limits,
+        |i, len, src| {
+            let mut buf = Vec::new();
+            src.read_to_end(&mut buf).unwrap();
+            assert_eq!(buf.len() as u64, len);
+            stored.push(buf);
+            Ok(format!("object-{i}"))
+        },
+    )
+    .unwrap();
+    assert_eq!(inventory.parts().len(), 2);
+    for (i, p) in inventory.parts().iter().enumerate() {
+        assert_eq!(p.rows, 4);
+        assert_eq!(p.object, format!("object-{i}"));
+        assert_eq!(
+            p.pin.sha256.as_slice(),
+            ring::digest::digest(&ring::digest::SHA256, &stored[i]).as_ref()
+        );
+    }
+    // One part isolates a short read from duplicate identity rejection.
+    let error = emit_parquet_set(
+        b.schema(),
+        policy,
+        [Ok(b.slice(0, 4))],
+        limits,
+        |_, _, src| {
+            src.read_exact(&mut [0]).unwrap();
+            Ok("short".into())
+        },
+    )
+    .unwrap_err();
+    assert_eq!(error, "incomplete direct upload");
+    let mut calls = 0;
+    let mut sink = |_: usize, _: u64, r: &mut dyn std::io::Read| {
+        calls += 1;
+        std::io::copy(r, &mut std::io::sink()).unwrap();
+        Ok("same".into())
+    };
+    assert!(emit_parquet_set(b.schema(), policy, [Ok(b.clone())], limits, &mut sink).is_err());
+    assert!(emit_parquet_set(
+        b.schema(),
+        policy,
+        [Ok(b.slice(0, 4)), Err("late".into())],
+        limits,
+        &mut sink
+    )
+    .is_err());
+    assert!(emit_parquet_set(
+        b.schema(),
+        policy,
+        [Ok(b.clone())],
+        DirectLimits {
+            max_files: 1,
+            ..limits
+        },
+        &mut sink
+    )
+    .is_err());
+    assert!(emit_parquet_set(
+        b.schema(),
+        policy,
+        [Ok(b.clone())],
+        DirectLimits {
+            max_file_bytes: 1,
+            ..limits
+        },
+        &mut sink
+    )
+    .is_err());
+    assert!(emit_parquet_set(b.schema(), policy, [], limits, &mut sink)
+        .unwrap()
+        .parts()
+        .is_empty());
+    assert_eq!(calls, 4);
+}
