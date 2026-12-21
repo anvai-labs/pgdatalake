@@ -685,13 +685,13 @@ def exercise(db, directory):
                 assert node.get("Iceberg completed join bound") is False, ("rescan must retire pruning", node)
 
         # 8. What the foreign face declines, and the probe's own restriction.
-        #    Each shape takes part the moment its one rule is removed, so each
-        #    rule is pinned by a plan that reaches it.
+        #    Check the excluded shapes, not that each depends on only one rule.
         def pruned(plan):
             return [n.get("Relation Name") for n in iter_plans(plan)
                     if n.get("Node Type") == "Foreign Scan" and n.get("Iceberg completed join bound") is True]
 
-        # 8a. The count path is one row answered on first demand: no build.
+        # 8a. The upper count path must not be observed as a build; both
+        #     its missing relation and count flag are grounds to decline.
         q_count_build = ("SELECT d.k FROM dim2 d "
                          "JOIN (SELECT count(*) AS c FROM fact2) x ON d.k = x.c")
         want_count_build = sql(db, serial + off + q_count_build)
