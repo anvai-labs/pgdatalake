@@ -1,5 +1,8 @@
 # 05d · Parquet file emission
 
+**2026-12-21 · Proposed [Parquet fetch planning](02h-parquet-fetch-planning.md).**
+Physical layout and index evidence inform reads across table formats.
+
 **Boundary · 2026-12-13.** This emission contract is the starting point
 for the proposed [Anvai Lake I/O Writer](06a-release-contract.md). Keep
 one implementation across host write paths. The Reader kit cannot qualify

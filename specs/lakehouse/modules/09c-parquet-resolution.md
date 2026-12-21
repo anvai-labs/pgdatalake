@@ -1,5 +1,8 @@
 # Resolving a named Parquet dataset
 
+**2026-12-21 · Proposed [Parquet fetch planning](02h-parquet-fetch-planning.md).**
+Pass admitted membership into the same physical selector as table-backed data.
+
 **Design and qualification gates · 2026-12-21.** A catalog can name
 a plain Parquet dataset. Treat name resolution, permission to read,
 membership and decoding as four separate decisions. Reuse
