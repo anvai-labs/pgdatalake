@@ -451,3 +451,90 @@ source distributions that reconstruct the workspace. The PostgreSQL
 host feature selects the dependency. A Reader-only build excludes it.
 The Writer has no Reader, SQL host, object store or catalog dependency.
 It is unpublished. No Reader version, consumer pin or authority changes.
+
+## Composition at the file boundary · 2026-12-21
+
+Use **protocol adapters over shared file codecs**. Decide authority and
+visibility once, before dispatch. Select a codec by physical encoding
+and a consumer by role. Neither a filename suffix nor field IDs tell us
+that an object is a table, a live member or safe to expose.
+
+```text
+  authorized input        protocol adapter             file role
+  single file + pin  -->  direct, physical schema  -->  data
+  Iceberg snapshot   -->  manifests + sequences    -->  data / deletes
+  Delta version *    -->  checkpoint + log replay  -->  data / checkpoint
+                                      |                 (* future only)
+                            role-specific evidence
+                                      |
+                           shared Parquet I/O
+                           /                \
+              decoded Arrow batches      provisional files
+                        |                       |
+             apply visibility rules      prepare publication
+                        |                       |
+               host residuals           host conditional commit
+```
+
+* **Direct.** A whole-file grant covers every physical row, including
+  rows a table might hide. An independent pin binds length and content.
+  Project physical names. Publishing one file or an ordered file set
+  requires separate destination authority.
+* **Iceberg.** The table planner resolves the snapshot, tasks, field IDs,
+  schema evolution, sequence rules and applicable deletes. The Writer
+  requires a bound schema. The host commits manifests and metadata under
+  the table preconditions. Keep the [05d](05d-parquet-emission.md)
+  encoder independent of the catalog.
+* **Delta (design only).** Bind the table identity, version, reader and
+  writer features. Reconstruct active files from a valid checkpoint and
+  ordered subsequent log actions, or the full necessary history. Respect
+  removes, partitions, column mapping and deletion vectors. A checkpoint
+  encoded as Parquet feeds log replay only. A data file uses the same
+  physical decoder with Delta's own mapping and visibility rules. Prepare
+  log actions and perform conflict detection in the Delta adapter. Require
+  separate read and write qualification. Refuse missing history or
+  unsupported features without a directory-scan fallback.
+
+### Why this boundary
+
+1. Use one file in two contexts. A direct grant must see a deleted row
+   that an Iceberg snapshot excludes. Share validated physical bytes
+   only under compatible grants. Never reuse a decoded table result by
+   path or content hash alone.
+2. Rename a column without rewriting its file. A physical projection,
+   Iceberg field ID and Delta physical mapping can yield different logical
+   names. A single inherited table reader would embed one protocol's
+   assumptions in the others. Bind the mapping in the adapter.
+3. Fail after closing the last file. Encoding proves neither publication
+   nor ownership. The direct publisher, Iceberg catalog and Delta log
+   have different commit and recovery evidence. Keep them outside the
+   file sink and never retry an ambiguous commit as a direct write.
+
+Prefer a small explicit entry point per admitted operation to a generic
+format switch in each wrapper. Avoid a second Parquet implementation or
+a speculative universal table trait. Extract further common interfaces
+when a second qualified protocol demonstrates the same invariant.
+[02f](02f-file-reader-dispatch.md) owns read admission and
+[06k](06k-arrow-table-writes.md) owns table actions.
+
+### Qualification order and failure cases
+
+The embedded [file consumer](../../../src/test/lakehouse/fixtures/direct_parquet_consumer.rs)
+shows the initial boundary. A host can link the Reader without PostgreSQL
+and add the Writer independently. The [PyArrow fixture](../../../src/test/lakehouse/fixtures/direct-parquet-check.py)
+checks schema, projection, data, grouping and compression on tagged and
+untagged files. The first Reader takes an owned byte vector. The Writer
+takes a stream of batches. This qualifies neither a remote dataset API
+nor publication.
+
+| Next gate | Evidence required before enabling it |
+|---|---|
+| Immutable file set | A closed ordered inventory with independent object grants. Reject a replaced object after eviction. Hold a reader on the prior inventory across publication. |
+| Shared remote reads | Admit a pinned range source through existing reader budgets. Prove the same visible rows with cache on and off, including table deletes. A direct grant must never be inferred from a warm cache hit. |
+| Table write | Qualify [06k](06k-arrow-table-writes.md) against Iceberg first. Fail after file upload and before commit. Prove that the previous pin stays readable and retries cannot duplicate an effect. |
+| Second protocol | Use independently generated Delta histories. Compare full and checkpoint-based replay at the same version, including column renames, replaced files and deletion vectors. Refuse incomplete checkpoints, missing required sidecars, log gaps and unknown required features. Verify that no checkpoint rows appear as data. |
+
+Protocol references are the [Iceberg specification](https://iceberg.apache.org/spec/)
+and the Delta transaction log's [checkpoints](https://github.com/delta-io/delta/blob/master/PROTOCOL.md#checkpoints),
+[column mapping](https://github.com/delta-io/delta/blob/master/PROTOCOL.md#column-mapping)
+and [deletion vectors](https://github.com/delta-io/delta/blob/master/PROTOCOL.md#deletion-vectors).

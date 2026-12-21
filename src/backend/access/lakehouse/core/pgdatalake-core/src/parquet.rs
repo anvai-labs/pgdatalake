@@ -34,6 +34,10 @@ use crate::read_profile::{self, ParquetRangePath};
 use crate::storage::{StorageError, StorageIo};
 
 mod coalescing;
+mod direct;
+pub use direct::{DirectFilePin, DirectParquet};
+#[cfg(test)]
+mod direct_tests;
 mod group_ranges;
 
 /// Bound the pull size, independently of compressed range windows and cache entries.
@@ -2774,6 +2778,70 @@ fn validate_read_field(
 
 type BatchReader = Box<dyn Iterator<Item = Result<RecordBatch, StorageError>> + Send>;
 
+/// Protocol adapters resolve names, evolution and delete keys first.
+/// The physical projection reads each selected root once in file order.
+struct PhysicalProjection {
+    roots: Vec<usize>,
+}
+
+impl PhysicalProjection {
+    fn new(mut roots: Vec<usize>) -> Self {
+        roots.sort_unstable();
+        roots.dedup();
+        Self { roots }
+    }
+
+    fn mask(&self, schema: &parquet::schema::types::SchemaDescriptor) -> ProjectionMask {
+        ProjectionMask::roots(schema, self.roots.iter().copied())
+    }
+
+    fn batch_rows(
+        &self,
+        schema: &SchemaRef,
+        missing: bool,
+        rows: DecodeBatchRows,
+    ) -> DecodeBatchRows {
+        rows.for_projection(
+            missing,
+            self.roots.iter().map(|&i| schema.field(i).data_type()),
+        )
+    }
+
+    fn rank(&self, field: usize) -> usize {
+        self.roots
+            .binary_search(&field)
+            .expect("field index is in the selected set by construction")
+    }
+}
+
+// One physical byte decoder for whole objects. Each adapter binds its
+// projection and visibility before handing us physical column ordinals.
+fn file_batches(
+    builder: ParquetRecordBatchReaderBuilder<Bytes>,
+    columns: &PhysicalProjection,
+    cancellation: Option<&crate::storage::ReadCancellation>,
+) -> Result<BatchReader, StorageError> {
+    let projection = columns.mask(builder.parquet_schema());
+    let builder = builder.with_projection(projection);
+    let mut reader = builder
+        .build()
+        .map_err(|e| StorageError::Decode(format!("parquet reader: {e}")))?
+        .map(|batch| batch.map_err(|e| StorageError::Decode(format!("parquet read: {e}"))));
+    let batches: BatchReader = if let Some(token) = cancellation.cloned() {
+        // Check cancellation on demand, including the pull that observes EOF.
+        Box::new(std::iter::from_fn(move || {
+            if let Err(error) = token.check() {
+                return Some(Err(error));
+            }
+            reader.next()
+        }))
+    } else {
+        let batches = reader.collect::<Result<Vec<_>, _>>()?;
+        Box::new(batches.into_iter().map(Ok))
+    };
+    Ok(batches)
+}
+
 enum BatchSource {
     Reading(BatchReader),
     Pruned(BatchReader, row_positions::SelectedRows),
@@ -3258,20 +3326,14 @@ impl ParquetRows {
             (own, None) => own,
         };
 
-        // The mask reads each physical field once in file order. Keep the
-        // requested output order and repeats in the column index maps below.
-        let mut physical_indices = read_field_indices.clone();
-        physical_indices.sort_unstable();
-        physical_indices.dedup();
-        ranged.io.decode_batch_rows = ranged.io.decode_batch_rows.for_projection(
+        let physical = PhysicalProjection::new(read_field_indices.clone());
+        ranged.io.decode_batch_rows = physical.batch_rows(
+            &arrow_schema,
             !missing.is_empty(),
-            physical_indices
-                .iter()
-                .map(|&index| arrow_schema.field(index).data_type()),
+            ranged.io.decode_batch_rows,
         );
         let io = &ranged.io;
-        let proj_mask =
-            ProjectionMask::roots(builder.parquet_schema(), physical_indices.iter().copied());
+        let proj_mask = physical.mask(builder.parquet_schema());
         let (chunks, chunk_groups) = ranged.ahead.footer_start.get().map_or_else(
             || (Vec::new(), Vec::new()),
             |&end| projected_chunks_with_groups(builder.metadata(), &proj_mask, end),
@@ -3525,19 +3587,13 @@ impl ParquetRows {
             }))
         };
 
-        let rank = |field_idx: usize| -> usize {
-            physical_indices
-                .binary_search(&field_idx)
-                .expect("field index is in the selected set by construction")
-        };
-
         // a column's position in the masked batch: its own when the file
         // carries it, else the column `augment_batch` appends after the
         // file's columns, in `missing` order
-        let base = physical_indices.len();
+        let base = physical.roots.len();
         let null_columns = missing.len();
         let resolve = |name: &str| match read_names.iter().position(|n| n == name) {
-            Some(p) => rank(read_field_indices[p]),
+            Some(p) => physical.rank(read_field_indices[p]),
             None => {
                 base + missing
                     .iter()
@@ -3569,7 +3625,7 @@ impl ParquetRows {
             // the masked batch's fields (the file's, in its order), then
             // one field of the column's own type per absent name
             let mut fields = Vec::with_capacity(base + null_columns);
-            for &index in &physical_indices {
+            for &index in &physical.roots {
                 fields.push(arrow_schema.field(index).clone());
             }
             for (name, absence) in missing.iter().zip(&absent_as) {
@@ -3677,26 +3733,8 @@ impl ParquetRows {
             names.push(name.to_owned());
             columns.push(i);
         }
-        let projection = ProjectionMask::roots(builder.parquet_schema(), columns);
-        let builder = builder.with_projection(projection);
         let indices: Vec<usize> = (0..names.len()).collect();
-        let mut reader = builder
-            .build()
-            .map_err(|e| StorageError::Decode(format!("parquet reader: {e}")))?
-            .map(|batch| batch.map_err(|e| StorageError::Decode(format!("parquet read: {e}"))));
-        let batches: BatchReader = if let Some(token) = cancellation.cloned() {
-            // Decode only when the delete membership loop asks for another
-            // physical batch. This also checks after membership for the final batch.
-            Box::new(std::iter::from_fn(move || {
-                if let Err(error) = token.check() {
-                    return Some(Err(error));
-                }
-                reader.next()
-            }))
-        } else {
-            let batches = reader.collect::<Result<Vec<_>, _>>()?;
-            Box::new(batches.into_iter().map(Ok))
-        };
+        let batches = file_batches(builder, &PhysicalProjection::new(columns), cancellation)?;
         Ok(Self {
             num_rows_in_current: 0,
             batches: BatchSource::Reading(batches),

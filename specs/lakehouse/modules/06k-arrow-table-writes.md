@@ -206,3 +206,12 @@ The host still owns durable operation identity, commit preconditions,
 unknown-outcome recovery and any required local transaction logging.
 One statement targeting one table has one publication decision across
 its files. Several CTAS statements do not acquire cross-table atomicity.
+
+### File selection cannot authorize a table action · 2026-12-21
+
+Follow the [06e adapter boundary](06e-lake-io-transition.md). A standalone
+Parquet output carries no target-table identity, manifest metrics or
+commit authority. Do not retry an unsuccessful Iceberg operation through
+the direct sink. A later Delta operation must establish its own version,
+mapping, feature and log-commit evidence even when its data files share
+the same encoder.

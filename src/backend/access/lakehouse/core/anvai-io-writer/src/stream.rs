@@ -1,7 +1,7 @@
 //! Preserve group boundaries across transport batches. Keep one partial
 //! group, the current input batch and one open file per lane.
 use super::assemble::Fragments;
-use super::{Encoded, GroupWriter, WritePolicy};
+use super::{Encoded, GroupWriter, ParquetFile, Target, WritePolicy};
 use arrow::array::{Array, BinaryArray, StringArray};
 use arrow::datatypes::{DataType, SchemaRef};
 use arrow::record_batch::RecordBatch;
@@ -109,9 +109,36 @@ pub fn emit_batches(
     schema: SchemaRef,
     policy: WritePolicy,
     input: impl IntoIterator<Item = Result<RecordBatch, String>>,
+    receive: impl FnMut(Encoded) -> Result<(), String>,
+) -> Result<u64, String> {
+    emit(GroupWriter::new(schema, policy)?, input, receive)
+}
+
+/// Standalone Parquet. Untagged schemas stay untagged. Preserve a complete
+/// set of supplied field IDs without inferring table membership. As with
+/// [`emit_batches`], all received files are provisional until success.
+pub fn emit_parquet(
+    schema: SchemaRef,
+    policy: WritePolicy,
+    input: impl IntoIterator<Item = Result<RecordBatch, String>>,
+    mut receive: impl FnMut(ParquetFile) -> Result<(), String>,
+) -> Result<u64, String> {
+    let writer = GroupWriter::for_target(schema, policy, Target::Direct)?;
+    emit(writer, input, |file| {
+        receive(ParquetFile {
+            spool: file.spool,
+            rows: file.rows,
+            bytes: file.bytes,
+        })
+    })
+}
+
+fn emit(
+    mut writer: GroupWriter,
+    input: impl IntoIterator<Item = Result<RecordBatch, String>>,
     mut receive: impl FnMut(Encoded) -> Result<(), String>,
 ) -> Result<u64, String> {
-    let mut writer = GroupWriter::new(schema, policy)?;
+    let policy = writer.policy;
     let mut group = Group::default();
     let mut fragments = Fragments::default();
     let mut rows = 0u64;

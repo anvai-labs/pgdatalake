@@ -1,5 +1,17 @@
 # Lakehouse progress and release gates
 
+## Direct Parquet in Anvai Lake I/O
+
+2026-12-21 · [06e](modules/06e-lake-io-transition.md) separates file
+encoding from table visibility and commit. The embedded Rust
+[reader tests](../../src/backend/access/lakehouse/core/pgdatalake-core/src/parquet/direct_tests.rs)
+cover pinned input, cancellation, projection and physical rows beside
+a position-delete mask. The [writer tests](../../src/backend/access/lakehouse/core/anvai-io-writer/src/tests.rs)
+keep Iceberg IDs mandatory on the table path. The [PyArrow check](../../src/test/lakehouse/fixtures/direct-parquet-check.py)
+runs an independent embedded consumer over both file shapes. This slice
+requires a resident input file and returns provisional output. No table
+protocol, host SQL syntax or release selection changes.
+
 ## Anvai Lake I/O Writer
 
 2026-12-21 · The [05d](modules/05d-parquet-emission.md) Parquet encoder

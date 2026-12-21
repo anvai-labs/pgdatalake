@@ -253,3 +253,55 @@ fn charge_bytes_hidden_by_null_validity_before_group_assembly() {
     })
     .unwrap();
 }
+
+#[test]
+fn direct_parquet_does_not_invent_or_relax_iceberg_ids() {
+    let tagged = source(11);
+    let fields = vec![
+        Field::new("id", DataType::Int64, false),
+        Field::new("label", DataType::Utf8, true),
+    ];
+    let bare = Arc::new(Schema::new(fields.clone()));
+    let batch = RecordBatch::try_new(bare.clone(), tagged.columns().to_vec()).unwrap();
+    let policy = WritePolicy::resolve(r#"{"parquet_row_group_rows":5}"#, &BTreeMap::new()).unwrap();
+    assert!(emit_batches(bare.clone(), policy, [], |_| panic!()).is_err());
+    let mixed = Arc::new(Schema::new(vec![
+        fields[0].clone(),
+        tagged.schema().field(1).clone(),
+    ]));
+    assert!(emit_parquet(mixed, policy, [], |_| panic!()).is_err());
+    for (input, ids) in [(batch, false), (tagged, true)] {
+        let mut output = Vec::new();
+        let rows = emit_parquet(
+            input.schema(),
+            policy,
+            [Ok(input.slice(0, 3)), Ok(input.slice(3, 8))],
+            |file| {
+                output.push(file);
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!((rows, output.len()), (11, 1));
+        let mut file = output.pop().unwrap();
+        assert_eq!(file.spool.stream_position().unwrap(), 0);
+        assert_eq!(file.rows, 11);
+        assert_eq!(file.bytes as u64, file.spool.metadata().unwrap().len());
+        let reader = ParquetRecordBatchReaderBuilder::try_new(file.spool).unwrap();
+        assert_eq!(reader.metadata().num_row_groups(), 3);
+        for (idx, field) in reader
+            .parquet_schema()
+            .root_schema()
+            .get_fields()
+            .iter()
+            .enumerate()
+        {
+            assert_eq!(field.get_basic_info().has_id(), ids);
+            if ids {
+                assert_eq!(field.get_basic_info().id(), 7 + idx as i32);
+            }
+        }
+        let actual = reader.build().unwrap().next().unwrap().unwrap();
+        assert_eq!(actual.columns(), input.columns());
+    }
+}
