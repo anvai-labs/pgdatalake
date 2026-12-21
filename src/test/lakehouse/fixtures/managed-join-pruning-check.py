@@ -45,9 +45,8 @@ Pins (the numbers are those of the comments in exercise()):
       all: the staged write mode, on either side (8b).
   8e. Owner-rights views decline on either input. A narrowing integer
       conversion preserves errors with either file or row-group bounds (8f).
-  9.  A serial plan that reads every column of a managed table uses the
-      access method's own sequential scan, which carries no filter: not
-      pruned.
+  9.  A full-width serial scan without a pushed predicate stays a plain
+      SeqScan. With a pushed predicate a full-width CustomScan can prune.
   10. A bound that hides every row of a probe which owes its first row: the
       scan reads again without the bound, and the sibling build executes.
       A DELETE after DECLARE and before FETCH can remove the files' last
@@ -553,13 +552,23 @@ def exercise(db, directory):
         # Each decline is gone and the same plan is pruned again.
         assert pruned(json.loads(sql(db, serial + ex + q_par))[0]["Plan"]) == ["managed:fact"]
 
-        # 9. A read of every column of a managed table is the access
-        #    method's own sequential scan in a serial plan.  It carries no
-        #    filter: it is read in full and answers the same.
+        # 9. A full-width serial scan without a pushed predicate keeps
+        #    the ordinary SeqScan. Predicate pushdown can enable a
+        #    full-width CustomScan that takes the same join filter.
         full = json.loads(sql(db, serial + ex + q_union))[0]["Plan"]
         assert len(scans(full, "Seq Scan", "fact2")) == 1, full
         assert pruned(full) == [], full
         assert sql(db, serial + q_union) == want_union
+
+        full_predicate = (
+            "SELECT count(*), sum(f.v) FROM fact2 f JOIN dim2 d ON f.k = d.k "
+            "WHERE f.v >= 0 AND d.k BETWEEN 250 AND 450"
+        )
+        assert sql(db, serial + on + full_predicate) == sql(db, serial + off + full_predicate)
+        plan = json.loads(sql(db, serial + on + ex + full_predicate))[0]["Plan"]
+        node = one(plan, MANAGED, "fact2")
+        assert node.get("Iceberg completed join bound") is True, node
+        assert node.get("Iceberg files skipped by join", 0) > 0, node
 
         # 10. A sibling build must still execute when a bound hides every
         #     probe row.  The upper join builds dim_throw, whose one key lies

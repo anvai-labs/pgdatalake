@@ -66,8 +66,10 @@ The driver's logical reads from the object store fell with the files: 812 GETs o
   losslessly before installing a range. A file inside the range is read even
   when it holds no key, as the fixture shows with three hundred single-key
   files.
-- **Other scan paths.** A serial plan that reads every column of a managed
-  table uses the access method's own sequential scan. A parallel-aware join
+- **Other scan paths.** A full-width serial read without an eligible pushed
+  predicate uses the access method's sequential scan. A pushed predicate can
+  enable a full-width `CustomScan` that participates in the filter.
+  A parallel-aware join
   without DSM keeps ordinary coverage on both faces, including the fixture's
   managed InitPlan. With DSM and zero workers launched, the leader can
   complete the shared build and prune. Reads through an owner-rights view,
@@ -111,3 +113,30 @@ ran on a workstation under WSL, whose timings at these prices are a model.
 One launch is charged for both builds, so the figure prices the comparison
 as a whole and not either build alone; no cost claim is made from it for the
 change.
+
+
+## SF10 q22 after the review fixes
+
+A separate replay built `85d7fd354df3b3aebc4673a555ceff3c0adcd846`, which
+includes the conversion, view and cursor fixes. One warm-up per face
+preceded three measured pairs on the same build and SF10 data. Pair order
+was foreign then managed, managed then foreign, and foreign then managed.
+Every sample returned the same 100 rows, with result digest
+`fb9566c6910f9d1a22ff70f6ac0c0a01d118391e370aecf1d365ba87ebf30684`.
+Both faces recorded 28 logical range GETs per execution, including workers.
+
+| Face | Samples, seconds | Median, seconds |
+|---|---|---:|
+| Foreign | 1.743, 0.848, 0.812 | 0.848 |
+| Managed | 1.673, 0.921, 0.892 | 0.921 |
+
+This replay covers q22. The follow-up changing this receipt and the fixture
+leaves the benchmark's production build inputs identical to the measured
+commit. The earlier sections describe the original paired before/after run.
+
+RULES §10.1. The replay's cost model rounds compute to 60 billed seconds
+at the frozen us-east-1 reference rates above. It counts 248 logical GETs,
+including the warm-ups and planning, at an estimated $0.0000992 in S3
+requests. The modeled subtotals are $0.00789 Spot and $0.02233 On-Demand.
+The model has logical operations only and omits storage with unknown
+volume. These subtotals use the reference instance rates.
