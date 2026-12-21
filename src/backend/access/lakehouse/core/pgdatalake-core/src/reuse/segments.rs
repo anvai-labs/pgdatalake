@@ -140,7 +140,7 @@ pub(crate) struct Config {
     pub mounts: Vec<Mount>,
     pub system_id: u64,
     pub data_dir: PathBuf,
-    refused_default: Option<PathBuf>,
+    refused_default: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -174,37 +174,75 @@ pub(crate) fn default_limit(volume: u64) -> u64 {
     }
 }
 
-/// Resolve existing ancestors while leaving the final component for adoption.
-fn resolved_directory(dir: &Path) -> PathBuf {
-    match (dir.parent(), dir.file_name()) {
-        (Some(parent), Some(name)) => {
-            fs::canonicalize(parent).map_or_else(|_| dir.to_path_buf(), |real| real.join(name))
+/// Peel off only absent names. A dangling link exists according to lstat,
+/// so canonicalizing the remaining prefix fails instead of hiding the link.
+/// Never fold a parent step across a missing name.
+fn resolved_directory(dir: &Path, reject_final_link: bool) -> io::Result<PathBuf> {
+    let mut prefix = dir;
+    let mut missing = Vec::new();
+    let meta = loop {
+        match fs::symlink_metadata(prefix) {
+            Ok(meta) => break meta,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                let Some((parent, name)) = prefix.parent().zip(prefix.file_name()) else {
+                    return Err(error);
+                };
+                missing.push(name);
+                prefix = parent;
+            }
+            Err(error) => return Err(error),
         }
-        _ => fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf()),
+    };
+    if reject_final_link && missing.is_empty() && meta.is_symlink() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "a symbolic link is not a cache directory",
+        ));
     }
+    let mut real = fs::canonicalize(prefix)?;
+    real.extend(missing.into_iter().rev());
+    Ok(real)
 }
 
-fn inside(dir: &Path, data_dir: &Path) -> bool {
-    let data = fs::canonicalize(data_dir).unwrap_or_else(|_| data_dir.to_path_buf());
-    resolved_directory(dir).starts_with(&data)
+fn cache_directory(dir: &Path, data_dir: &Path) -> Result<PathBuf, String> {
+    // Strip trailing separators and dot components before inspecting the
+    // final name. Ancestor links and parent steps retain filesystem order.
+    let dir: PathBuf = dir.components().collect();
+    let real = resolved_directory(&dir, true)
+        .map_err(|error| format!("cannot resolve the cache directory: {error}"))?;
+    let data = resolved_directory(data_dir, false)
+        .map_err(|error| format!("cannot resolve the data directory: {error}"))?;
+    if real.starts_with(data) {
+        return Err("the directory is inside the data directory".into());
+    }
+    Ok(real)
 }
 
 /// Read the setting: empty selects the default directory under the rule,
 /// `none` disables the tier, otherwise `dir[:limit]` entries.
 pub(crate) fn parse(spec: &str, system_id: u64, data_dir: &Path) -> Result<Config, String> {
+    parse_with_default(spec, system_id, data_dir, &default_dir())
+}
+
+fn parse_with_default(
+    spec: &str,
+    system_id: u64,
+    data_dir: &Path,
+    default: &Path,
+) -> Result<Config, String> {
     let text = spec.trim();
     let mut refused_default = None;
     let mounts = if text.is_empty() {
-        let dir = resolved_directory(&default_dir());
-        if inside(&dir, data_dir) {
-            // The boot value must remain valid when an explicit setting is loaded.
-            refused_default = Some(dir);
-            Vec::new()
-        } else {
-            vec![Mount {
+        match cache_directory(default, data_dir) {
+            Ok(dir) => vec![Mount {
                 dir,
                 limit: Limit::Rule,
-            }]
+            }],
+            Err(reason) => {
+                // The boot value must remain valid when an explicit setting is loaded.
+                refused_default = Some(format!("{}: {reason}", default.display()));
+                Vec::new()
+            }
         }
     } else if text == "none" {
         Vec::new()
@@ -221,12 +259,8 @@ pub(crate) fn parse(spec: &str, system_id: u64, data_dir: &Path) -> Result<Confi
             if !dir.is_absolute() {
                 return Err(format!("{entry}: the directory must be absolute"));
             }
-            let dir = resolved_directory(&dir);
-            if inside(&dir, data_dir) {
-                return Err(format!(
-                    "{entry}: the directory is inside the data directory"
-                ));
-            }
+            let dir =
+                cache_directory(&dir, data_dir).map_err(|reason| format!("{entry}: {reason}"))?;
             let limit = match fields.next() {
                 None => Limit::Whole,
                 Some(field) => parse_limit(field)?,
@@ -1943,10 +1977,9 @@ impl Store {
     }
 
     fn note_refused_default(&mut self, cfg: &Config) {
-        if let Some(dir) = &cfg.refused_default {
+        if let Some(reason) = &cfg.refused_default {
             self.note(format!(
-                "{}: the temporary directory is inside the data directory; disk tier disabled. Set lakehouse.instance_cache_dirs",
-                dir.display()
+                "{reason}; disk tier disabled. Set lakehouse.instance_cache_dirs"
             ));
         }
     }
@@ -2152,13 +2185,13 @@ mod tests {
             automatic_directory(Path::new("relative")),
             Path::new("/tmp/lakehouse-cache")
         );
-        let empty = parse("", 7, data).unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let default = automatic_directory(tmp.path());
+        let empty = parse_with_default("", 7, data, &default).unwrap();
         assert_eq!(
             empty.mounts,
             vec![Mount {
-                // The parent resolved, as parse does: the temporary directory
-                // may sit behind a symlink (macOS: /var is /private/var).
-                dir: resolved_directory(&default_dir()),
+                dir: automatic_directory(&fs::canonicalize(tmp.path()).unwrap()),
                 limit: Limit::Rule,
             }]
         );
@@ -2187,14 +2220,16 @@ mod tests {
         );
         assert!(parse("/pg/database", 7, data).is_ok());
         // The unconfigured default is a directory too: never inside the data directory.
-        // As a data directory, the default resolved the way parse resolves it:
-        // the temporary directory may sit behind a symlink (macOS: /var).
-        let refused = parse("", 7, &resolved_directory(&default_dir())).unwrap();
-        assert_eq!(refused.mounts, Vec::<Mount>::new());
         assert_eq!(
-            refused.refused_default,
-            Some(resolved_directory(&default_dir()))
+            parse("", 7, &default_dir()).unwrap().mounts,
+            Vec::<Mount>::new()
         );
+        let refused = parse_with_default("", 7, &default, &default).unwrap();
+        assert_eq!(refused.mounts, Vec::<Mount>::new());
+        assert!(refused
+            .refused_default
+            .unwrap()
+            .contains("inside the data directory"));
         for bad in [
             "relative:1GB",
             "/a:20XB",
@@ -2401,6 +2436,90 @@ mod tests {
             "the returning mount was refused"
         );
         assert!(store.candidate(&id(5)).is_some());
+    }
+
+    #[test]
+    fn cache_path_refuses_a_linked_default_without_failing_startup() {
+        let tmp = tempfile::tempdir().unwrap();
+        let default = automatic_directory(tmp.path());
+        std::os::unix::fs::symlink("missing", &default).unwrap();
+        let cfg = parse_with_default("", SYSTEM, tmp.path(), &default).unwrap();
+        assert_eq!(cfg.mounts, Vec::<Mount>::new());
+        let mut store = Store::open(&cfg, Arc::new(FakeSpace::default()));
+        let warning = store.take_warning().unwrap();
+        assert!(warning.contains("symbolic link") && warning.contains("disk tier disabled"));
+        assert!(default.is_symlink());
+    }
+
+    #[test]
+    fn cache_path_resolves_existing_prefixes_on_both_sides() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(tmp.path()).unwrap();
+        let alias = root.join("alias");
+        std::os::unix::fs::symlink(&root, &alias).unwrap();
+        let data = root.join("data");
+        fs::create_dir(&data).unwrap();
+        let data_link = root.join("data-link");
+        std::os::unix::fs::symlink(&data, &data_link).unwrap();
+        assert!(parse(data.to_str().unwrap(), 7, &data_link).is_err());
+        let cache = alias.join("data/missing/deeper/cache");
+        assert!(parse(cache.to_str().unwrap(), 7, &data).is_err());
+        let outside = alias.join("database/missing/cache");
+        let real = root.join("database/missing/cache");
+        let cfg = parse(outside.to_str().unwrap(), 7, &data).unwrap();
+        assert_eq!(cfg.mounts[0].dir, real);
+        assert!(!root.join("database").exists());
+        let both = format!("{},{}", outside.display(), real.display());
+        assert!(parse(&both, 7, &data).unwrap_err().contains("duplicate"));
+        assert!(parse(real.to_str().unwrap(), 7, &alias.join("database")).is_err());
+    }
+
+    #[test]
+    fn cache_path_requires_resolvable_parent_steps() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let data = root.join("data");
+        let inner = data.join("inner");
+        fs::create_dir_all(&inner).unwrap();
+        std::os::unix::fs::symlink(&inner, root.join("link")).unwrap();
+        for name in ["link/../cache", "missing/../data/cache", "missing/.."] {
+            assert!(
+                parse(root.join(name).to_str().unwrap(), 7, &data).is_err(),
+                "{name}"
+            );
+        }
+        let outside = root.join("link/../../cache");
+        let cfg = parse(outside.to_str().unwrap(), 7, &data).unwrap();
+        assert_eq!(
+            cfg.mounts[0].dir,
+            fs::canonicalize(root).unwrap().join("cache")
+        );
+    }
+
+    #[test]
+    fn cache_path_refuses_final_links_and_unresolvable_ancestors() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let data = root.join("data");
+        fs::create_dir(&data).unwrap();
+        for (name, target) in [
+            ("link", "data"),
+            ("outside", "."),
+            ("dangling", "gone"),
+            ("cycle", "cycle"),
+        ] {
+            std::os::unix::fs::symlink(target, root.join(name)).unwrap();
+            for suffix in ["", "/", "/."] {
+                let path = root.join(format!("{name}{suffix}"));
+                assert!(parse(path.to_str().unwrap(), 7, &data).is_err(), "{path:?}");
+            }
+        }
+        for name in ["dangling/missing/cache", "cycle/cache"] {
+            assert!(
+                parse(root.join(name).to_str().unwrap(), 7, &data).is_err(),
+                "{name}"
+            );
+        }
     }
 
     #[test]
