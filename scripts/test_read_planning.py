@@ -524,6 +524,46 @@ spool(double rows)
         self.write("managed_scan.c", MANAGED + "\n#define SAME(a, b) ((a) == (b) && (a) <= (b))\n")
         self.assertEqual(self.problems(), [])
 
+    def test_member_named_like_relation_is_not_a_model_input(self):
+        helper = ('\nstruct Holder { RelOptInfo *rel; };\nvoid\n'
+                  'probe(struct Holder box, struct Holder *ref)\n{\n\t%s\n}\n')
+        for statement in ('ref->rel->rows++;', 'ref-> rel->rows++;',
+                          'box. rel->pages = 1;', 'ref->\n\trel->tuples++;'):
+            with self.subTest(statement=statement):
+                self.write('managed_scan.c', MANAGED + helper % statement)
+                self.assertEqual(self.problems(), [])
+
+    def test_conditional_member_selector_cannot_hide_relation_write(self):
+        self.append('managed_scan.c', '\nstruct Holder { RelOptInfo *rel; };\nvoid\n'
+                    'probe(RelOptInfo *rel, struct Holder box)\n{\n'
+                    '#if MEMBER\n\tbox.\n#endif\n\trel->rows++;\n}\n')
+        self.assert_flagged('writes rel->rows, an input')
+
+    def test_selector_at_end_of_directive_is_not_a_member_token(self):
+        for selector in ('->', '.'):
+            for statement, field in (('rel->rows++;', 'rows'), ('++rel->tuples;', 'tuples')):
+                with self.subTest(selector=selector, statement=statement):
+                    original = '\t' + statement + '\n' + MADE
+                    directive = f'#define UNUSED_SELECTOR {selector}\n'
+                    self.write('managed_scan.c', MANAGED.replace(MADE, '\n' + original))
+                    control = self.problems()  # Preserve the diagnostic line numbers below.
+                    self.assertTrue(any(f'writes rel->{field}, an input' in p for p in control))
+                    self.write('managed_scan.c', MANAGED.replace(MADE, directive + original))
+                    self.assertEqual(self.problems(), control)
+
+    def test_decrement_before_comparison_is_not_a_member_selector(self):
+        helper = '\nvoid\nprobe(RelOptInfo *rel, long n)\n{\n\t(void) (%s);\n}\n'
+        for expression in ('n--> rel->rows++', 'n-- > rel->rows++'):
+            with self.subTest(expression=expression):
+                self.write('managed_scan.c', MANAGED + helper % expression)
+                self.assert_flagged('writes rel->rows, an input')
+
+    def test_adjacent_comparison_does_not_broaden_relation_matching(self):
+        self.append('managed_scan.c', '\nstruct Counter { int rows; };\nvoid\n'
+                    'probe(struct Counter *rel, int n)\n{\n'
+                    '\t(void) (n>rel->rows++);\n\t(void) (n-->rel->rows++);\n}\n')
+        self.assertEqual(self.problems(), [])
+
     def test_the_models_inputs_are_not_adjusted(self):
         partial = "\tif (lakehouse_read_partial_shape(rel, &shape))\n"
         for change, where, fragment in (
