@@ -278,9 +278,7 @@ impl ScanSession {
     }
 
     fn join_keeps_task(&self, index: usize) -> bool {
-        self.join_hint
-            .as_ref()
-            .is_none_or(|hint| self.read.plan().may_match(index, self.read.schema(), hint))
+        self.read.join_keeps_task(index, self.join_hint.as_ref())
     }
 
     fn from_read_plan(read: PreparedReadPlan) -> Self {

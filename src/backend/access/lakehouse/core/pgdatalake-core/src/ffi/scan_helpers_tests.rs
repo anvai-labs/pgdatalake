@@ -694,3 +694,74 @@ pub(crate) fn cancel_live_view(
     assert_eq!(err.stop(id), 0);
     assert_eq!(err.stop(id), 1);
 }
+
+#[test]
+fn join_skip_matches_serial_ordinals_and_spends_only_kept_grants() {
+    let (read, requests) = crate::read_task_tests::scan_helpers::join_gap_fixture();
+    let mut session = ScanSession::from_read_plan(read);
+    let mut err = Error::default();
+    // SAFETY: the test owns a live session and the name is a C literal.
+    let serial = unsafe {
+        assert!(pg_datalake_join_add_range(
+            &raw mut session,
+            c"prefix".as_ptr(),
+            10,
+            12,
+            false
+        ));
+        let mut kept = Vec::new();
+        let mut next = 0;
+        loop {
+            next = pg_datalake_join_next_task_before(&raw const session, next, 10);
+            if next == 10 {
+                break;
+            }
+            kept.push(next);
+            next += 1;
+        }
+        kept
+    };
+    assert_eq!(serial, [1, 4, 5, 6, 8]);
+    let id = err.begin(&session, c"[\"prefix\",\"prefix\"]", None);
+    assert_ne!(id, 0, "{}", err.text());
+    // The pool owns the admitted hint. Rewinding the caller must not change it.
+    unsafe {
+        pg_datalake_scan_file_open_rewind(&raw mut session);
+        assert_eq!(pg_datalake_join_next_task(&raw const session, 0), 0);
+    }
+    drop(session);
+    assert_eq!(requests(), [] as [&str; 0]);
+    let mut files = Vec::new();
+    for (ask, grant) in [(1, 1), (2, 1), (2, 2), (1, 1)] {
+        for _ in 0..2 {
+            assert!(matches!(err.pull(id), Err(n) if n == -ask));
+        }
+        assert_eq!(
+            err.open(id, grant),
+            0,
+            "opened excluded file: {}",
+            err.text()
+        );
+        for _ in 0..grant {
+            let (file, batch) = err.pull(id).unwrap();
+            files.push(file);
+            assert_eq!((batch.start_abs, batch.n_cols, batch.rows), (0, 2, 3));
+            // SAFETY: inspect the borrowed columns and positions before the next pull.
+            unsafe {
+                let live = std::slice::from_raw_parts(batch.live_idx, batch.live_count as usize);
+                assert_eq!(live, if file == 1 { &[2][..] } else { &[1, 2][..] });
+                for column in std::slice::from_raw_parts(batch.cols, 2) {
+                    assert_eq!(*column.values.cast::<i64>().add(2), 12);
+                }
+            }
+        }
+    }
+    assert!(matches!(err.pull(id), Err(1)));
+    assert_eq!(err.stop(id), 0);
+    assert_eq!(files, serial);
+    let reads = requests();
+    assert!(reads.contains(&"keep5.parquet"));
+    assert!(reads
+        .iter()
+        .all(|name| *name != "later.parquet" && !name.starts_with("skip")));
+}

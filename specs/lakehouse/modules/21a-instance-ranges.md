@@ -1294,7 +1294,8 @@ only when the pool asks and releases them before returning a batch.
   `pg_datalake_scan_helpers_open`. It accepts one through N exactly
   once per request. Invalid grants return 2 without authorizing work.
   Repeating a pull before a grant repeats the request.
-* Until a nonempty batch has been delivered, request one file at a time.
+* Until a nonempty batch has been delivered, request one eligible file
+  at a time.
   Empty or filtered files do not enable speculation. Drain a wave in
   inventory order before requesting the next. After visible output,
   request at most one file per worker and at most 32 files, stopping at
@@ -1556,6 +1557,40 @@ session can start and pull after the budget is disabled in the fixture.
 This guard leaves scripted funding tests, the serial ABI and published
 Reader admission unchanged. Real budgeted plans still require bounds
 before their first allocation. SQL helpers stay disabled.
+
+### Skipping files before helper opens (S4m)
+
+The [Reader](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/read_binding/read_task.rs)
+uses the same manifest and partition evidence for serial task checks and
+helper scheduling. An absent hint keeps every task. Where the evidence
+cannot exclude a file, keep it. A [helper plan](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/scan_helpers/unit.rs)
+uses its snapshot of the join predicate at begin, including at file open.
+Keep the shared inventory intact. Output file indexes, delete positions
+and row offsets still refer to the original scan.
+
+* Before requesting a permit, the calling thread skips excluded tasks.
+  Poll for interruption at most 128 skipped tasks apart and at the end
+  of an excluded tail, outside the queue lock. A skipped task consumes
+  no permit, sends no storage request and cannot enable speculation.
+* Each [pool](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/scan_helpers/pool.rs)
+  requests one eligible file until visible output. Later requests end
+  at the first exclusion, tile boundary, format change or concurrency
+  limit. Repeated pulls preserve the request. Dispatch publishes only the
+  contiguous range actually granted. A worker advances over gaps to its
+  next original file index. After a skipped tail, wake the waiting
+  workers with an empty range and join without another grant.
+* The [signed fixtures](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/read_task_tests/scan_helpers.rs)
+  exercise idle workers, cancellation and an entirely excluded inventory.
+  The [ABI test](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/ffi/scan_helpers_tests.rs)
+  compares serial and helper indexes across a session rewind, missing
+  bounds, partial grants, repeated projections and both delete kinds.
+
+A session rewind cannot update an existing pool's snapshot. PostgreSQL
+owns build completion, hint retirement, skip counters and the unpruned
+retry when a probe still owes its first slot. Before SQL use, stop and
+join before replacing a hint or rescanning, and prove those host
+decisions with helper observations. SQL helpers and real budgeted plans
+stay disabled.
 
 ### Decision evidence
 
