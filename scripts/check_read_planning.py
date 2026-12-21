@@ -617,6 +617,22 @@ def is_postfix_increment(code, operator):
     return bool(word and word.group() not in {"return", "case", "else", "do", "sizeof", "_Alignof", "__extension__"})
 
 
+def follows_member_selector(source, offset):
+    """Check the preceding source token without crossing a directive."""
+    while offset and source[offset - 1].isspace():
+        offset -= 1
+    if source.endswith('.', 0, offset):
+        return True
+    if not source.endswith('>', 0, offset):
+        return False
+    # C consumes pairs of '-' as '--' before the final '>'. In 'n-->' the
+    # final token is '>', not '->'.
+    start = offset - 1
+    while start and source[start - 1] == '-':
+        start -= 1
+    return (offset - 1 - start) % 2 == 1
+
+
 def prefix_cost_writes(code, offset=0):
     """Scan the outer lvalue and its index expressions independently."""
     if "++" not in code and "--" not in code:
@@ -1000,6 +1016,7 @@ def check_model_values(name, code, found, problems, *, header=False):
 def check_face(name, code, problems, model_names):
     check_name_shapes(name, code, problems)
     check_macros(name, code, problems, model_names)
+    unprojected = code
     code = without_macros(code)			# statements are judged without the macros
     for offset, kind, token in named_cost_tokens(code):
         problems.append(f"{name}:{line_of(code, offset)}: {kind} {token}; read costs "
@@ -1080,10 +1097,14 @@ def check_face(name, code, problems, model_names):
                             f"pointer parameter of its function; the model reads the "
                             f"relation the planner passed in")
         reference = rf"{relation}(?:\s*\))*\s*->\s*"
-        inputs = re.compile(rf"(?=(?<![\w.>]){reference}(rows|pages|tuples)\b(?:\s*\))*\s*"
+        inputs = re.compile(rf"(?=(?<!\w){reference}(rows|pages|tuples)\b(?:\s*\))*\s*"
                             rf"({ASSIGNMENT}|\+\+|--)|(?:\+\+|--)[\s(]*{reference}"
                             rf"(rows|pages|tuples)\b)")
         for write in inputs.finditer(code):
+            # A namesake member is not the relation parameter. A selector
+            # separated from it by a directive may be conditionally absent.
+            if follows_member_selector(unprojected, write.start()):
+                continue
             # A postfix increment cannot be followed directly by another
             # identifier or a grouped lvalue. The prefix arm admits only these.
             receiver = code[write.start():write.end(3)] if write.group(3) else ""
