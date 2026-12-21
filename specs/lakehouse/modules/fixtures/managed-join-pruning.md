@@ -114,29 +114,38 @@ One launch is charged for both builds, so the figure prices the comparison
 as a whole and not either build alone; no cost claim is made from it for the
 change.
 
-
 ## SF10 q22 after the review fixes
 
-A separate replay built `85d7fd354df3b3aebc4673a555ceff3c0adcd846`, which
+A local SF10 replay built `85d7fd354df3b3aebc4673a555ceff3c0adcd846`, which
 includes the conversion, view and cursor fixes. One warm-up per face
-preceded three measured pairs on the same build and SF10 data. Pair order
-was foreign then managed, managed then foreign, and foreign then managed.
+preceded three measured pairs on the same build and SF10 data, with dynamic
+statistics. Pair order was foreign then managed, managed then foreign,
+and foreign then managed.
 Every sample returned the same 100 rows, with result digest
 `fb9566c6910f9d1a22ff70f6ac0c0a01d118391e370aecf1d365ba87ebf30684`.
 Both faces recorded 28 logical range GETs per execution, including workers.
 
-| Face | Samples, seconds | Median, seconds |
-|---|---|---:|
-| Foreign | 1.743, 0.848, 0.812 | 0.848 |
-| Managed | 1.673, 0.921, 0.892 | 0.921 |
+| Face | Samples, seconds | Median, seconds | Min–max, seconds |
+|---|---|---:|---:|
+| Foreign | 1.743, 0.848, 0.812 | 0.848 | 0.812–1.743 |
+| Managed | 1.673, 0.921, 0.892 | 0.921 | 0.892–1.673 |
 
-This replay covers q22. The follow-up changing this receipt and the fixture
-leaves the benchmark's production build inputs identical to the measured
-commit. The earlier sections describe the original paired before/after run.
+The recorded host load averages were 23.16–24.40. This replay covers q22
+result and read-count parity under that load. The follow-up changing this
+receipt and the fixture leaves the benchmark's production build inputs
+identical to the measured commit. The earlier sections describe the original
+paired before/after run.
 
-RULES §10.1. The replay's cost model rounds compute to 60 billed seconds
-at the frozen us-east-1 reference rates above. It counts 248 logical GETs,
-including the warm-ups and planning, at an estimated $0.0000992 in S3
-requests. The modeled subtotals are $0.00789 Spot and $0.02233 On-Demand.
-The model has logical operations only and omits storage with unknown
-volume. These subtotals use the reference instance rates.
+RULES §10.1. The recorded replay pass ran for 17.747 s, including planning,
+warm-ups and all six measured queries. The model prices that interval as one
+start with the 60-second minimum at the frozen us-east-1 reference rates
+above. The modeled subtotals for that interval are $0.00789 Spot and
+$0.02233 On-Demand. They include an estimated $0.0000992 for 248 logical
+GETs. Wire GET, HEAD and LIST attempt counts are unavailable.
+
+The model uses a 32 GiB gp3 root volume, instance NVMe for cache and a
+private route to same-region S3 Standard through a gateway endpoint.
+Stored volume, unmetered requests, catalog, encryption, logs, control
+plane, extra IOPS and throughput, cross-AZ traffic, client egress and taxes
+are unpriced. Setup, teardown and idle time outside the recorded pass
+are unavailable, so the receipt withholds full-run cost.
