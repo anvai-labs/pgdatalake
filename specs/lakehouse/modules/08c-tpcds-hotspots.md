@@ -528,7 +528,7 @@ Track the original q15 separately from the two-column controls.
 ### P2 · qualify the shipped path across hosts
 
 The [current SQL contract](../02-sql-surface.md#5-gucs) already enables
-[completed build bounds](../../../src/backend/access/lakehouse/join_filter.c)
+[completed build bounds](../../../src/backend/access/lakehouse/join_bound.c)
 for eligible serial and parallel inner/semi hash joins including int4.
 Start with q22 and q40 inventory plus q16 and q17 catalog_sales. Use
 the [partial traffic ledger](fixtures/sf10-gap/diagnostics.md#completed-timing-passes-and-interrupted-proxy-pass--2026-12-13)
