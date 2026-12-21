@@ -52,6 +52,34 @@ spill diagnosis in the host. The [thread experiment](modules/21a-instance-ranges
 follows these controls. This work neither blocks packaging nor changes
 runtime defaults.
 
+**Reader delivery checkpoint · 2026-12-20**
+
+On `lakehouse-dev` through #456, PostgreSQL's managed and foreign scans
+share a read-planning model (#423), and public reader requests inherit
+the kernel's budgeted read-window default (#401). Use these as the
+baseline for the next pinned comparison. Record the effective window
+policy and actual scan loops on each table face. Among the 68 archived
+SF10 pairs with matching row counts and digests, q15 has the largest
+elapsed-time gap against four-thread DuckDB (183.093 s versus 11.463 s).
+Check the inner aggregate's loops and its input in an instrumented
+q15 plan on the current build. The local heap control reproduced a repeated
+aggregate, while the measured q31 improvement came from fetching fewer
+columns on each of six scans. Each observation tests a different cause.
+[Planning receipts](modules/fixtures/read-planning-faces.md) · [Window policy](modules/02e-read-window-policy.md) · [SF10 controls](modules/fixtures/sf10-gap/diagnostics.md) · [q31 receipts](modules/08c-tpcds-hotspots.md#original-q31-on-stable-v2-managed-cuts)
+
+In parallel, the Rust tests now cover a single-file helper (#454) and
+an ordered pool with limits on workers, queued batches and queued bytes
+(#455). The C interface can start, drain and stop the pool (#456).
+Only direct managed preparation in tests grants admission. Before an SQL
+scan can use the pool, qualify file-open permits, charge the plan copy
+and retained buffers through their last reference, and prove backend
+cancellation and teardown.
+Then compare serial execution, PostgreSQL workers and helpers on the
+same pins under equal CPU and memory limits. Use observed worker launches
+and signed request counts to distinguish scheduling gains from changes
+in pruning or range selection.
+[Helper admission gates](modules/21a-instance-ranges.md#safety-and-admission-gates) · [Helper C interface](modules/21a-instance-ranges.md#scan-helper-c-interface-s3) · [Warehouse measurements](modules/06j-elastic-warehouse-execution.md#measurements-that-settle-the-open-choices)
+
 The [milestone status](#milestone-status) tables give each item's state. The [foundation audit](20-foundation-audit.md) records the 2026-11-27 review they were measured against.
 
 Each milestone has its own acceptance gate. Work can proceed concurrently once its prerequisites hold.
