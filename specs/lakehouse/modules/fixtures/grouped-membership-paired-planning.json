@@ -1,0 +1,700 @@
+{
+  "postgres": "19.0",
+  "extension": "0.1-fdw",
+  "module_sha256": "6b3832a7a6ede5a5e27804d48fa15e2e5f8424e8cc9c55bcbf42a631adcb1e8c",
+  "truth": {
+    "sparse": {
+      "comparisons": 8194,
+      "unequal": 2,
+      "groups": 1,
+      "result": 2
+    },
+    "hot_mixed": {
+      "comparisons": 597248,
+      "unequal": 505562,
+      "groups": 1,
+      "result": 668
+    },
+    "hot_single": {
+      "comparisons": 597248,
+      "unequal": 0,
+      "groups": 0,
+      "result": 0
+    }
+  },
+  "phases": [
+    {
+      "phase": "fresh",
+      "geometry": "sparse",
+      "stats_source": "dynamic",
+      "group_estimates": true,
+      "client_elapsed_ms": 14.309,
+      "requests": {
+        "object_get": 0,
+        "object_head": 0,
+        "object_list": 0,
+        "catalog_get": 0,
+        "object_body_bytes": 0
+      },
+      "pair_counts": null,
+      "producer_rows": null,
+      "shape": "pairs"
+    },
+    {
+      "phase": "fresh",
+      "geometry": "hot_mixed",
+      "stats_source": "dynamic",
+      "group_estimates": true,
+      "client_elapsed_ms": 8.649,
+      "requests": {
+        "object_get": 0,
+        "object_head": 0,
+        "object_list": 0,
+        "catalog_get": 0,
+        "object_body_bytes": 0
+      },
+      "pair_counts": null,
+      "producer_rows": null,
+      "shape": "pairs"
+    },
+    {
+      "phase": "fresh",
+      "geometry": "hot_single",
+      "stats_source": "dynamic",
+      "group_estimates": true,
+      "client_elapsed_ms": 7.196,
+      "requests": {
+        "object_get": 0,
+        "object_head": 0,
+        "object_list": 0,
+        "catalog_get": 0,
+        "object_body_bytes": 0
+      },
+      "pair_counts": null,
+      "producer_rows": null,
+      "shape": "pairs"
+    },
+    {
+      "phase": "refresh",
+      "geometry": "hot_mixed",
+      "stats_source": "dynamic",
+      "group_estimates": true,
+      "client_elapsed_ms": 6.444,
+      "requests": {
+        "object_get": 0,
+        "object_head": 0,
+        "object_list": 0,
+        "catalog_get": 0,
+        "object_body_bytes": 0
+      },
+      "expected_sqlstate": "55000"
+    },
+    {
+      "phase": "analyze",
+      "geometry": null,
+      "stats_source": "dynamic",
+      "group_estimates": true,
+      "client_elapsed_ms": 803.305,
+      "requests": {
+        "object_get": 26,
+        "object_head": 0,
+        "object_list": 0,
+        "catalog_get": 2,
+        "object_body_bytes": 155893
+      }
+    },
+    {
+      "phase": "analyze_only",
+      "geometry": "sparse",
+      "stats_source": "dynamic",
+      "group_estimates": true,
+      "client_elapsed_ms": 7.751,
+      "requests": {
+        "object_get": 0,
+        "object_head": 0,
+        "object_list": 0,
+        "catalog_get": 0,
+        "object_body_bytes": 0
+      },
+      "pair_counts": null,
+      "producer_rows": [
+        2,
+        8191
+      ],
+      "shape": "pairs"
+    },
+    {
+      "phase": "analyze_only",
+      "geometry": "hot_mixed",
+      "stats_source": "dynamic",
+      "group_estimates": true,
+      "client_elapsed_ms": 7.135,
+      "requests": {
+        "object_get": 0,
+        "object_head": 0,
+        "object_list": 0,
+        "catalog_get": 0,
+        "object_body_bytes": 0
+      },
+      "pair_counts": null,
+      "producer_rows": [
+        504905,
+        7425
+      ],
+      "shape": "grouped"
+    },
+    {
+      "phase": "analyze_only",
+      "geometry": "hot_single",
+      "stats_source": "dynamic",
+      "group_estimates": true,
+      "client_elapsed_ms": 7.679,
+      "requests": {
+        "object_get": 0,
+        "object_head": 0,
+        "object_list": 0,
+        "catalog_get": 0,
+        "object_body_bytes": 0
+      },
+      "pair_counts": null,
+      "producer_rows": [
+        504905,
+        7425
+      ],
+      "shape": "grouped"
+    },
+    {
+      "phase": "refresh",
+      "geometry": "sparse",
+      "stats_source": "dynamic",
+      "group_estimates": true,
+      "client_elapsed_ms": 1808.739,
+      "requests": {
+        "object_get": 12,
+        "object_head": 0,
+        "object_list": 0,
+        "catalog_get": 1,
+        "object_body_bytes": 58909
+      }
+    },
+    {
+      "phase": "refreshed",
+      "geometry": "sparse",
+      "stats_source": "dynamic",
+      "group_estimates": false,
+      "client_elapsed_ms": 7.345,
+      "requests": {
+        "object_get": 0,
+        "object_head": 0,
+        "object_list": 0,
+        "catalog_get": 0,
+        "object_body_bytes": 0
+      },
+      "pair_counts": null,
+      "producer_rows": [
+        2,
+        8191
+      ],
+      "shape": "pairs"
+    },
+    {
+      "phase": "refreshed",
+      "geometry": "sparse",
+      "stats_source": "dynamic",
+      "group_estimates": true,
+      "client_elapsed_ms": 8.311,
+      "requests": {
+        "object_get": 0,
+        "object_head": 0,
+        "object_list": 0,
+        "catalog_get": 0,
+        "object_body_bytes": 0
+      },
+      "pair_counts": [
+        8194,
+        2
+      ],
+      "producer_rows": [
+        2,
+        1
+      ],
+      "shape": "grouped"
+    },
+    {
+      "phase": "refreshed",
+      "geometry": "sparse",
+      "stats_source": "recorded",
+      "group_estimates": false,
+      "client_elapsed_ms": 6.684,
+      "requests": {
+        "object_get": 0,
+        "object_head": 0,
+        "object_list": 0,
+        "catalog_get": 0,
+        "object_body_bytes": 0
+      },
+      "pair_counts": null,
+      "producer_rows": [
+        2,
+        8191
+      ],
+      "shape": "pairs"
+    },
+    {
+      "phase": "refreshed",
+      "geometry": "sparse",
+      "stats_source": "recorded",
+      "group_estimates": true,
+      "client_elapsed_ms": 6.31,
+      "requests": {
+        "object_get": 0,
+        "object_head": 0,
+        "object_list": 0,
+        "catalog_get": 0,
+        "object_body_bytes": 0
+      },
+      "pair_counts": [
+        8194,
+        2
+      ],
+      "producer_rows": [
+        2,
+        1
+      ],
+      "shape": "grouped"
+    },
+    {
+      "phase": "execute",
+      "geometry": "sparse",
+      "stats_source": "dynamic",
+      "group_estimates": false,
+      "client_elapsed_ms": 28.611,
+      "requests": {
+        "object_get": 20,
+        "object_head": 0,
+        "object_list": 0,
+        "catalog_get": 3,
+        "object_body_bytes": 111345
+      },
+      "result": 2
+    },
+    {
+      "phase": "execute",
+      "geometry": "sparse",
+      "stats_source": "dynamic",
+      "group_estimates": true,
+      "client_elapsed_ms": 23.067,
+      "requests": {
+        "object_get": 18,
+        "object_head": 0,
+        "object_list": 0,
+        "catalog_get": 2,
+        "object_body_bytes": 108222
+      },
+      "result": 2
+    },
+    {
+      "phase": "refresh",
+      "geometry": "hot_mixed",
+      "stats_source": "dynamic",
+      "group_estimates": true,
+      "client_elapsed_ms": 23.039,
+      "requests": {
+        "object_get": 12,
+        "object_head": 0,
+        "object_list": 0,
+        "catalog_get": 1,
+        "object_body_bytes": 54599
+      }
+    },
+    {
+      "phase": "refreshed",
+      "geometry": "hot_mixed",
+      "stats_source": "dynamic",
+      "group_estimates": false,
+      "client_elapsed_ms": 6.993,
+      "requests": {
+        "object_get": 0,
+        "object_head": 0,
+        "object_list": 0,
+        "catalog_get": 0,
+        "object_body_bytes": 0
+      },
+      "pair_counts": null,
+      "producer_rows": [
+        504905,
+        7425
+      ],
+      "shape": "grouped"
+    },
+    {
+      "phase": "refreshed",
+      "geometry": "hot_mixed",
+      "stats_source": "dynamic",
+      "group_estimates": true,
+      "client_elapsed_ms": 6.665,
+      "requests": {
+        "object_get": 0,
+        "object_head": 0,
+        "object_list": 0,
+        "catalog_get": 0,
+        "object_body_bytes": 0
+      },
+      "pair_counts": [
+        597248,
+        505562
+      ],
+      "producer_rows": [
+        505562,
+        1
+      ],
+      "shape": "grouped"
+    },
+    {
+      "phase": "refreshed",
+      "geometry": "hot_mixed",
+      "stats_source": "recorded",
+      "group_estimates": false,
+      "client_elapsed_ms": 6.841,
+      "requests": {
+        "object_get": 0,
+        "object_head": 0,
+        "object_list": 0,
+        "catalog_get": 0,
+        "object_body_bytes": 0
+      },
+      "pair_counts": null,
+      "producer_rows": [
+        504905,
+        7425
+      ],
+      "shape": "grouped"
+    },
+    {
+      "phase": "refreshed",
+      "geometry": "hot_mixed",
+      "stats_source": "recorded",
+      "group_estimates": true,
+      "client_elapsed_ms": 6.483,
+      "requests": {
+        "object_get": 0,
+        "object_head": 0,
+        "object_list": 0,
+        "catalog_get": 0,
+        "object_body_bytes": 0
+      },
+      "pair_counts": [
+        597248,
+        505562
+      ],
+      "producer_rows": [
+        505562,
+        1
+      ],
+      "shape": "grouped"
+    },
+    {
+      "phase": "execute",
+      "geometry": "hot_mixed",
+      "stats_source": "dynamic",
+      "group_estimates": false,
+      "client_elapsed_ms": 24.625,
+      "requests": {
+        "object_get": 18,
+        "object_head": 0,
+        "object_list": 0,
+        "catalog_get": 2,
+        "object_body_bytes": 103912
+      },
+      "result": 668
+    },
+    {
+      "phase": "execute",
+      "geometry": "hot_mixed",
+      "stats_source": "dynamic",
+      "group_estimates": true,
+      "client_elapsed_ms": 23.03,
+      "requests": {
+        "object_get": 18,
+        "object_head": 0,
+        "object_list": 0,
+        "catalog_get": 2,
+        "object_body_bytes": 103912
+      },
+      "result": 668
+    },
+    {
+      "phase": "refresh",
+      "geometry": "hot_single",
+      "stats_source": "dynamic",
+      "group_estimates": true,
+      "client_elapsed_ms": 21.797,
+      "requests": {
+        "object_get": 12,
+        "object_head": 0,
+        "object_list": 0,
+        "catalog_get": 1,
+        "object_body_bytes": 51528
+      }
+    },
+    {
+      "phase": "refreshed",
+      "geometry": "hot_single",
+      "stats_source": "dynamic",
+      "group_estimates": false,
+      "client_elapsed_ms": 6.621,
+      "requests": {
+        "object_get": 0,
+        "object_head": 0,
+        "object_list": 0,
+        "catalog_get": 0,
+        "object_body_bytes": 0
+      },
+      "pair_counts": null,
+      "producer_rows": [
+        504905,
+        7425
+      ],
+      "shape": "grouped"
+    },
+    {
+      "phase": "refreshed",
+      "geometry": "hot_single",
+      "stats_source": "dynamic",
+      "group_estimates": true,
+      "client_elapsed_ms": 6.609,
+      "requests": {
+        "object_get": 0,
+        "object_head": 0,
+        "object_list": 0,
+        "catalog_get": 0,
+        "object_body_bytes": 0
+      },
+      "pair_counts": [
+        597248,
+        0
+      ],
+      "producer_rows": [
+        0,
+        0
+      ],
+      "shape": "grouped"
+    },
+    {
+      "phase": "refreshed",
+      "geometry": "hot_single",
+      "stats_source": "recorded",
+      "group_estimates": false,
+      "client_elapsed_ms": 6.638,
+      "requests": {
+        "object_get": 0,
+        "object_head": 0,
+        "object_list": 0,
+        "catalog_get": 0,
+        "object_body_bytes": 0
+      },
+      "pair_counts": null,
+      "producer_rows": [
+        504905,
+        7425
+      ],
+      "shape": "grouped"
+    },
+    {
+      "phase": "refreshed",
+      "geometry": "hot_single",
+      "stats_source": "recorded",
+      "group_estimates": true,
+      "client_elapsed_ms": 6.791,
+      "requests": {
+        "object_get": 0,
+        "object_head": 0,
+        "object_list": 0,
+        "catalog_get": 0,
+        "object_body_bytes": 0
+      },
+      "pair_counts": [
+        597248,
+        0
+      ],
+      "producer_rows": [
+        0,
+        0
+      ],
+      "shape": "grouped"
+    },
+    {
+      "phase": "execute",
+      "geometry": "hot_single",
+      "stats_source": "dynamic",
+      "group_estimates": false,
+      "client_elapsed_ms": 21.689,
+      "requests": {
+        "object_get": 14,
+        "object_head": 0,
+        "object_list": 0,
+        "catalog_get": 2,
+        "object_body_bytes": 54651
+      },
+      "result": 0
+    },
+    {
+      "phase": "profile",
+      "geometry": "hot_single",
+      "stats_source": "dynamic",
+      "group_estimates": false,
+      "client_elapsed_ms": 20.955,
+      "requests": {
+        "object_get": 14,
+        "object_head": 0,
+        "object_list": 0,
+        "catalog_get": 2,
+        "object_body_bytes": 54651
+      },
+      "scans": [
+        {
+          "node": "Foreign Scan",
+          "alias": "a",
+          "loops": 1,
+          "rows_per_loop": 8192.0
+        },
+        {
+          "node": "Foreign Scan",
+          "alias": "signals",
+          "loops": 0,
+          "rows_per_loop": 0
+        },
+        {
+          "node": "CTE Scan",
+          "alias": "pairs",
+          "loops": 0,
+          "rows_per_loop": 0
+        },
+        {
+          "node": "CTE Scan",
+          "alias": "pairs_1",
+          "loops": 1,
+          "rows_per_loop": 0.0
+        }
+      ]
+    },
+    {
+      "phase": "execute",
+      "geometry": "hot_single",
+      "stats_source": "dynamic",
+      "group_estimates": true,
+      "client_elapsed_ms": 23.616,
+      "requests": {
+        "object_get": 18,
+        "object_head": 0,
+        "object_list": 0,
+        "catalog_get": 2,
+        "object_body_bytes": 100841
+      },
+      "result": 0
+    },
+    {
+      "phase": "profile",
+      "geometry": "hot_single",
+      "stats_source": "dynamic",
+      "group_estimates": true,
+      "client_elapsed_ms": 22.884,
+      "requests": {
+        "object_get": 18,
+        "object_head": 0,
+        "object_list": 0,
+        "catalog_get": 2,
+        "object_body_bytes": 100841
+      },
+      "scans": [
+        {
+          "node": "Foreign Scan",
+          "alias": "a",
+          "loops": 1,
+          "rows_per_loop": 8192.0
+        },
+        {
+          "node": "Foreign Scan",
+          "alias": "signals",
+          "loops": 1,
+          "rows_per_loop": 1.0
+        },
+        {
+          "node": "CTE Scan",
+          "alias": "pairs",
+          "loops": 1,
+          "rows_per_loop": 0.0
+        },
+        {
+          "node": "CTE Scan",
+          "alias": "pairs_1",
+          "loops": 0,
+          "rows_per_loop": 0
+        }
+      ]
+    },
+    {
+      "phase": "replaced_pair",
+      "geometry": "hot_mixed",
+      "stats_source": "dynamic",
+      "group_estimates": true,
+      "client_elapsed_ms": 6.847,
+      "requests": {
+        "object_get": 0,
+        "object_head": 0,
+        "object_list": 0,
+        "catalog_get": 0,
+        "object_body_bytes": 0
+      },
+      "pair_counts": null,
+      "producer_rows": [
+        504905,
+        7425
+      ],
+      "shape": "grouped"
+    },
+    {
+      "phase": "different_pin",
+      "geometry": "hot_single",
+      "stats_source": "dynamic",
+      "group_estimates": true,
+      "client_elapsed_ms": 5.807,
+      "requests": {
+        "object_get": 0,
+        "object_head": 0,
+        "object_list": 0,
+        "catalog_get": 0,
+        "object_body_bytes": 0
+      },
+      "pair_counts": null,
+      "producer_rows": [
+        504905,
+        7425
+      ],
+      "shape": "grouped"
+    },
+    {
+      "phase": "restored_pin",
+      "geometry": "hot_single",
+      "stats_source": "dynamic",
+      "group_estimates": true,
+      "client_elapsed_ms": 6.779,
+      "requests": {
+        "object_get": 0,
+        "object_head": 0,
+        "object_list": 0,
+        "catalog_get": 0,
+        "object_body_bytes": 0
+      },
+      "pair_counts": [
+        597248,
+        0
+      ],
+      "producer_rows": [
+        0,
+        0
+      ],
+      "shape": "grouped"
+    }
+  ]
+}
