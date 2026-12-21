@@ -1161,3 +1161,97 @@ fn a_spill_retry_cannot_replace_a_file_with_partial_credit() {
     assert_eq!(dead, [7]);
     assert_eq!(owner.memory_stats().charged, 0);
 }
+
+#[test]
+#[cfg(feature = "host-integration")]
+fn validation_age_shadow_observes_without_serving() {
+    let origin = source();
+    let shadow = ValidationAgeShadow::default();
+    set_shadow(Some(shadow.clone()));
+    let read = || open(&origin, "a", 42).get_range(KEY, 0, 8);
+    let original = read().unwrap();
+    let mark = origin.mark();
+    assert_eq!(read().unwrap(), original);
+    assert_eq!(read().unwrap(), original);
+    assert_eq!(origin.since(mark).len(), 2);
+    let stats = shadow.stats();
+    assert_eq!((stats.probes, stats.hits_300s, stats.hits_600s), (2, 1, 1));
+    origin.script(DATA, Answer::Status(403));
+    assert!(read().is_err());
+    assert_eq!(origin.since(mark).last().unwrap().status, 403);
+    let stats = shadow.stats();
+    assert_eq!(
+        (stats.failures, stats.conflicts_300s, stats.conflicts_600s),
+        (1, 1, 1)
+    );
+    set_shadow(None);
+}
+
+#[test]
+#[cfg(feature = "host-integration")]
+fn validation_age_distinguishes_origin_evidence_from_incomplete_proof() {
+    for (answer, conflict) in [
+        (Answer::Status(412), 1),
+        (Answer::Status(404), 1),
+        (
+            Answer::Tag(Some(r#""00000000000000000000000000000000""#)),
+            1,
+        ),
+        (Answer::Partial("bytes 0-0/999999", vec![1]), 1),
+        (Answer::Tag(None), 0),
+        (Answer::SignedRange, 0),
+    ] {
+        let origin = source();
+        let shadow = ValidationAgeShadow::default();
+        set_shadow(Some(shadow.clone()));
+        let read = || open(&origin, "a", 42).get_range(KEY, 0, 8);
+        read().unwrap();
+        read().unwrap();
+        origin.script(DATA, answer);
+        assert!(read().is_err());
+        let stats = shadow.stats();
+        assert_eq!((stats.probes, stats.failures), (2, 1));
+        assert_eq!(
+            (stats.conflicts_300s, stats.conflicts_600s),
+            (conflict, conflict)
+        );
+        assert_eq!(stats.inconclusive, 1 - conflict);
+        set_shadow(None);
+    }
+}
+
+#[test]
+#[cfg(feature = "host-integration")]
+fn dropping_an_inflight_probe_invalidates_both_windows() {
+    let origin = source();
+    let shadow = ValidationAgeShadow::default();
+    set_shadow(Some(shadow.clone()));
+    let read = || open(&origin, "a", 42).get_range(KEY, 0, 8);
+    let expected = read().unwrap();
+    assert_eq!(read().unwrap(), expected);
+    let (entered, held) = std::sync::mpsc::channel();
+    origin.script(DATA, Answer::Hold(entered));
+    let handle = open(&origin, "a", 42);
+    handle.read(async {
+        let mut probe = Box::pin(handle.get_range_async(KEY, 0, 8));
+        let release = tokio::select! {
+            result = &mut probe => panic!("expected an inflight probe: {result:?}"),
+            release = tokio::task::spawn_blocking(move || held.recv_timeout(std::time::Duration::from_secs(5))) =>
+                release.unwrap().unwrap(),
+        };
+        drop(probe);
+        release.send(()).unwrap();
+        Ok(())
+    }).unwrap();
+    assert_eq!(read().unwrap(), expected);
+    assert_eq!(
+        shadow.stats(),
+        ValidationAgeStats {
+            probes: 3,
+            failures: 1,
+            inconclusive: 1,
+            ..Default::default()
+        }
+    );
+    set_shadow(None);
+}

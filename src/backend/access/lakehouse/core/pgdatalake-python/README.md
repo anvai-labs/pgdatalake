@@ -160,6 +160,12 @@ for run in assigned_runs:
 
 Each open repeats the Glue lookup, checks the manifest witness and loads deletes. Before serving a cached file the reader issues a signed conditional S3 request and checks the object length. A denial or changed object fails that read. Omitting `reader_cache` leaves cross-open reuse disabled. Local scans use the operating system page cache.
 
+For a single-authority workload study, construct the cache with
+`validation_age_shadow=True` and difference `cache.validation_age_stats()`
+around scans. The `hits_300s` and `hits_600s` fields count successful probes
+that would fall inside each fixed window. Every real validation still runs.
+A cache created with the default returns `None` for this diagnostic.
+
 The default checks one byte. On a connection where tiny responses are measurably slow, construct the cache with `range_validation_prefix=True` to check 2 KiB on eligible files larger than 2 KiB. This transfers 2047 more bytes per such validation for the same request count. The proof body is discarded. Metadata and grant checks are unchanged.
 
 On Linux amd64, fetch the version used in CI into a fresh temporary directory. All accounts, credentials, buckets and requests used by the smoke belong to a disposable emulator process.

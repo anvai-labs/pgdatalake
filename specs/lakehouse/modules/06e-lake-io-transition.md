@@ -433,3 +433,12 @@ PostgreSQL worker lifecycle and publisher scheduling remain host concerns.
 Catalog retention and the [seven physical read preferences](02e-read-window-policy.md#physical-read-preferences-2026-12-21)
 now follow this model. Hosts expose different subsets of the settings.
 The other rows guide subsequent migrations.
+
+### Measuring retained Parquet validation
+
+The host owns grant, role and snapshot admission. Anvai Lake I/O owns the
+fixed-window observation over actual provider probes and the bounded
+per-study state. PostgreSQL exposes the two windows through a diagnostic
+setting; an embedded host can attach the same observer to its reader cache.
+The qualification and future access-lease gates are recorded in
+[reader reuse](../23-reader-reuse.md#measuring-validation-age-on-retained-parquet-data).

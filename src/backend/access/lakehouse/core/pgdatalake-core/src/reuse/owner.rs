@@ -11,6 +11,7 @@ use std::sync::Arc;
 #[derive(Clone)]
 pub struct ReaderCache {
     pub(super) pool: Pool,
+    pub(super) shadow: Option<super::ValidationAgeShadow>,
     pub(super) meter: Option<RangeWaitMeter>,
     /// A backend-private pool asks the owner for credit before it retains
     /// (memory plan M1); the owner's own pool is funded through its ledger.
@@ -47,6 +48,7 @@ impl ReaderCache {
         cold(&index.disk).resize(disk);
         Self {
             pool: Arc::new(std::sync::Mutex::new(index)),
+            shadow: None,
             meter: None,
             budgeted: false,
             promotes_on_read: true,
@@ -63,6 +65,22 @@ impl ReaderCache {
         owner
     }
 
+    /// Observe real Parquet validation probes across clones of this view.
+    /// Use a fresh observer per authority and experiment; it cannot authorize reads.
+    #[must_use]
+    pub fn with_validation_age_shadow(&self, shadow: super::ValidationAgeShadow) -> Self {
+        Self {
+            shadow: Some(shadow),
+            ..self.clone()
+        }
+    }
+
+    /// Current counters for this view's study, when enabled.
+    #[must_use]
+    pub fn validation_age_stats(&self) -> Option<super::ValidationAgeStats> {
+        self.shadow.as_ref().map(super::ValidationAgeShadow::stats)
+    }
+
     /// Return a view of this same cache with a fresh range-wait meter.
     /// Call once per opening, then clone the view across that opening's tasks.
     /// The original handle and previous meters are unchanged. This does
@@ -73,6 +91,7 @@ impl ReaderCache {
         (
             Self {
                 pool: self.pool.clone(),
+                shadow: self.shadow.clone(),
                 meter: Some(meter.clone()),
                 budgeted: self.budgeted,
                 promotes_on_read: self.promotes_on_read,
@@ -96,6 +115,7 @@ impl ReaderCache {
         };
         Self {
             pool: Arc::new(std::sync::Mutex::new(index)),
+            shadow: None,
             meter: None,
             budgeted: false,
             promotes_on_read: true,
@@ -105,6 +125,7 @@ impl ReaderCache {
     pub(super) fn from_pool(pool: &Pool) -> Self {
         Self {
             pool: pool.clone(),
+            shadow: None,
             meter: None,
             budgeted: true,
             promotes_on_read: false,

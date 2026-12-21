@@ -1358,6 +1358,88 @@ in a quiescent window. A [local fixture](modules/fixtures/cache-delivery-v1.json
 checks workers and independent connections. The per-object q35 qualification
 above remains a separate gate before W1. No change to bound read eligibility.
 
+## Measuring validation age on retained Parquet data
+
+A new handle still checks the object with the provider. To study the cost of
+repeating that check, set `lakehouse.validation_age_shadow = on` on a
+dedicated PostgreSQL connection. Read `SHOW lakehouse.validation_age_stats`
+before and after a query and difference the JSON counters. PostgreSQL enables
+the study per backend with a superuser-settable GUC, off by default. Use one
+effective principal per study and serial execution for a complete query
+measurement. Parallel workers have independent counters. Assigning the GUC
+starts a fresh study or detaches it. A disabled study returns `{}`. In a
+Rust host attach one `ValidationAgeShadow` to a `ReaderCache` view with
+`with_validation_age_shadow`; reuse the view across openings in one
+authorization domain and read its `stats()`. Python exposes the same study through
+`ReaderCache(..., validation_age_shadow=True).validation_age_stats()`. A new owner or study starts
+without observations.
+
+Version 1 covers attempted provider validation probes on retained Parquet
+data. The two independent windows start at the beginning of each successful
+probe that would have renewed that window. A hypothetical hit never extends
+the deadline. At exactly 300 or 600 seconds the corresponding window is
+expired. The key uses the reader's existing range identity plus the expected
+strong validator and length. The first observed probe for a generation
+establishes the baseline. Ordinary reads, manifests, HEADs, catalog
+requests and handle-local hits are outside the denominator.
+
+`probes` and `failures` are real observations. `hits_300s` and `hits_600s`
+count successful probes that each hypothetical window would skip.
+`conflicts_300s` and `conflicts_600s` count in-window attempts for which the provider
+reported denial, object absence or a refused condition (HTTP 412), or a
+complete response proved a different length or strong validator.
+`inconclusive` counts other failed attempts, including cancellation before
+dispatch, abandonment of an in-flight request, transport errors and incomplete
+response proof. An observer attached when the probe starts records the attempt
+exactly once, including when the host drops the pending read.
+They earn no hit or conflict credit. Every failure discards both anchors. Overlapping samples
+that cannot use the preceding completed observation clear both windows and
+increment `overlaps`. The observer drops its history when a new key would
+exceed 4,096 entries and increments `capacity_resets`. No keys, credentials
+or validators leave the observer. Hits are a counterfactual request count;
+query latency and charged dollars require separate measurements.
+
+**Serving decision.** Prefer a fixed 300-second maximum for a future
+qualified lease. Keep provider validation for current profiles. An Iceberg
+snapshot identifies its files; an enforced immutable namespace or trusted
+version binding establishes their identity across opens. Neither establishes
+that the next caller still has body-read access. Before omitting any probe,
+require an explicit host grant for this object and principal, a grant
+generation and expiry, and either revocation delivery or a deployment policy
+that accepts the specified authorization lag. Bound reuse by the earlier of
+grant expiry and the fixed maximum age. A changed grant, scope, object or
+pin requires fresh admission. A zero identity-check frequency on immutable
+data must never disable the access check. Use 600 seconds only where the
+grant contract allows it and observed revisit intervals justify it. Continue
+resolving the current catalog pointer under its own policy. The shadow
+counters never authorize a read.
+
+**A commit inside the window.** For a current-head scan, the next statement
+resolves the catalog pointer even one second after the last scan. A reader
+already pinned to snapshot S1 keeps S1. If the head now names S2, follow
+S2's metadata, manifest list and delete membership. An immutable manifest
+that S2 carries forward can supply cached bytes after its applicable access
+and identity checks. A new manifest or data file needs its own read. An
+unreferenced file appearing in storage does not publish a snapshot. Never
+reuse S1's assembled scan inventory as though it were S2's.
+
+On the current automatic S3 path, the first observation of qualified manifest
+bytes fetches the body. A later independent opening can still send a one-byte
+GET for that body. `reuse_metadata = off` turns off cross-statement metadata
+reuse and can fetch the full body again. A future fixed access lease would
+bound how long a successful access check may be reused. The Parquet shadow
+does not change any manifest request. The [append fixture](../../src/test/lakehouse/fixtures/reader-reuse-smoke.py)
+exercises a catalog commit that carries one manifest forward and adds another.
+
+In a serial stock-FDW study on the same SF1 and SF10 tables as the
+source rig, a web-sales/date join reached 4 and 28 data validation probes
+per execution. An immediate repeat fell inside both windows for every
+probe. A revisit after 310 seconds fell inside only the 600-second window
+for every probe. All six results matched their source digests. The interval
+was chosen to distinguish the windows. Production revisit frequencies,
+provider revocations, and realized savings require separate evidence.
+[Development receipt](modules/fixtures/validation-age-sf1-sf10.json).
+
 ## Validation transport and switch · proposed 2026-12-17
 
 **Status: design, not implemented.** Two settings are proposed; both keep I1–I4

@@ -17,7 +17,10 @@ pub mod cache;
 /// Tracked memory counters per component (memory plan M0).
 pub mod memory;
 pub use reuse::inventory::{InventoryCache, InventoryPolicy, InventoryStats};
-pub use reuse::ranges::{RangeWaitMeter, RangeWaitStats, ReaderCache, ValidationProbe};
+pub use reuse::ranges::{
+    RangeWaitMeter, RangeWaitStats, ReaderCache, ValidationAgeShadow, ValidationAgeStats,
+    ValidationProbe,
+};
 pub mod catalog;
 pub mod ffi;
 pub mod join_estimate;

@@ -266,7 +266,7 @@ def exercise(ready, directory, stream_host=None):
         restart_cases(__file__, ready, directory, host, run, origin, REGION, objects,
                       (large, small), preconditions, probes, traffic, table, ROOT)
         cases.extend(["validator_restart", "local_winner_race", "dispatch_rollback"])
-        default = ReaderCache(memory_bytes=1 << 20)
+        default = ReaderCache(memory_bytes=1 << 20, validation_age_shadow=True)
         prefix = ReaderCache(memory_bytes=1 << 20, range_validation_prefix=True)
 
         def observed_read(cache):
@@ -281,6 +281,9 @@ def exercise(ready, directory, stream_host=None):
         observed_read(prefix)
         for cache, size in ((default, 1), (prefix, 2048), (default, 1)):
             assert observed_read(cache) == sorted([(large, True, size), (small, True, 1)])
+        stats = default.validation_age_stats()
+        assert (stats["probes"], stats["hits_300s"], stats["hits_600s"]) == (4, 2, 2), stats
+        assert prefix.validation_age_stats() is None
         interrupt[(large, "bytes=0-2047")] = 1024
         try:
             observed_read(prefix)

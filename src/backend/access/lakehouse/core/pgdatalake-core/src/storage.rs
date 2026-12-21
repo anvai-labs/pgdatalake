@@ -121,6 +121,32 @@ impl StorageError {
     }
 }
 
+/// Retain definitive generation evidence until the probe observer has seen it.
+/// Existing range callers receive the original storage error.
+pub(crate) struct RangeFailure {
+    pub(crate) error: StorageError,
+    pub(crate) generation_conflict: bool,
+}
+
+impl From<StorageError> for RangeFailure {
+    fn from(error: StorageError) -> Self {
+        Self {
+            error,
+            generation_conflict: false,
+        }
+    }
+}
+
+impl RangeFailure {
+    fn from_provider(error: object_store::Error) -> Self {
+        let generation_conflict = matches!(error, object_store::Error::Precondition { .. });
+        Self {
+            error: StorageError::from_provider_read(error),
+            generation_conflict,
+        }
+    }
+}
+
 /// A parsed table/file location.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Location {
@@ -1158,7 +1184,9 @@ impl StorageIo {
         len: u64,
         if_match: Option<&str>,
     ) -> Result<(Vec<u8>, ObjectMetadata), StorageError> {
-        self.request_range(key, offset, len, if_match, None).await
+        self.request_range(key, offset, len, if_match, None)
+            .await
+            .map_err(|failure| failure.error)
     }
 
     pub(crate) async fn validate_prefix(
@@ -1178,6 +1206,18 @@ impl StorageIo {
         len: u64,
         tag: &str,
     ) -> Result<(Vec<u8>, ObjectMetadata), StorageError> {
+        self.checked_range_evidence(key, offset, len, tag)
+            .await
+            .map_err(|failure| failure.error)
+    }
+
+    pub(crate) async fn checked_range_evidence(
+        &self,
+        key: &str,
+        offset: u64,
+        len: u64,
+        tag: &str,
+    ) -> Result<(Vec<u8>, ObjectMetadata), RangeFailure> {
         let proof = Some(SingleResponse::default());
         self.request_range(key, offset, len, Some(tag), proof).await
     }
@@ -1189,7 +1229,7 @@ impl StorageIo {
         len: u64,
         if_match: Option<&str>,
         proof: Option<SingleResponse>,
-    ) -> Result<(Vec<u8>, ObjectMetadata), StorageError> {
+    ) -> Result<(Vec<u8>, ObjectMetadata), RangeFailure> {
         use object_store::{GetOptions, GetRange};
         #[cfg(feature = "host-integration")]
         let _request = self.helper_request().await?;
@@ -1207,25 +1247,21 @@ impl StorageIo {
             self.store
                 .get_opts(&path, opts)
                 .await
-                .map_err(StorageError::from_provider_read)?
+                .map_err(RangeFailure::from_provider)?
         };
         // Fail closed if a connector ever stops forwarding the extension.
         if proof.is_some_and(|permit| !permit.observed()) {
-            return Err(StorageError::Precondition(
-                "missing data validation proof".into(),
-            ));
+            return Err(StorageError::Precondition("missing data validation proof".into()).into());
         }
         if (self.data_lease.is_some() || if_match.is_some())
             && response.range != (offset..offset.saturating_add(len))
         {
-            return Err(StorageError::Precondition("unexpected data range".into()));
+            return Err(StorageError::Precondition("unexpected data range".into()).into());
         }
         if crate::memory::front::enabled()
             && response.range.end.saturating_sub(response.range.start) > len
         {
-            return Err(StorageError::Decode(
-                "object range exceeds its funded size".into(),
-            ));
+            return Err(StorageError::Decode("object range exceeds its funded size".into()).into());
         }
         let meta = ObjectMetadata {
             size: response.meta.size,

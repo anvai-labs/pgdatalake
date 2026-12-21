@@ -71,6 +71,57 @@ def wait_for_backend(sql, app):
     raise AssertionError(f"{app} did not wait for file admission")
 
 
+def check_validation_age(sql, catalog, objects, data_paths, pin, expected):
+    # The enrolled server uses a scoped grant. Only the separate, static
+    # attachment qualifies for retained Parquet ranges in this fixture.
+    conditional = []
+
+    def static_catalog(method, path, headers):
+        if method == "GET" and path.split("?")[0] == "/v1/config":
+            return 200, [("Content-Length", "2")], b"{}"
+        if path == "/v1/namespaces/ns/tables/events":
+            return catalog(method, catalog_route, headers)
+        return 404, [], b""
+
+    def static_objects(method, path, headers):
+        status, response, body = objects(method, path, headers)
+        if status in (200, 206):
+            tag = '"123456789abcdef0123456789abcdef0"'
+            response = [(key, tag if key == "ETag" else value) for key, value in response]
+            if method == "GET" and path in data_paths and headers.get("If-Match") == tag:
+                if headers.get("Range") == "bytes=0-0" and status == 206:
+                    conditional.append(path)
+        return status, response, body
+
+    with recorder(static_catalog) as endpoint, recorder(static_objects) as storage:
+        sql(f"""
+            CREATE SERVER age_source FOREIGN DATA WRAPPER lakehouse_fdw OPTIONS (
+                endpoint '{endpoint}', warehouse 'smoke', s3_endpoint '{storage}');
+            CREATE USER MAPPING FOR batch SERVER age_source OPTIONS
+                (s3_access_key 'fixture-key', s3_secret_key 'fixture-secret');
+            GRANT USAGE ON FOREIGN SERVER age_source TO batch;
+            CREATE FOREIGN TABLE age_events(score bigint, customer_key text, disjoint_key bigint)
+                SERVER age_source OPTIONS (table 'ns.events', snapshot_id '{pin}');
+            ALTER FOREIGN TABLE age_events OWNER TO batch;
+        """)
+        turn = ("SET ROLE batch; SELECT json_agg(score ORDER BY score) FROM age_events; "
+                "RESET ROLE; SHOW lakehouse.validation_age_stats; ")
+        lines = sql("SET max_parallel_workers_per_gather=0; SET lakehouse.instance_cache=off; "
+                    "SET lakehouse.skip_file_head=on; SET lakehouse.cross_execution_cache=256000; "
+                    "SET lakehouse.file_open_concurrency=1; SET lakehouse.stats_source=dynamic; "
+                    "SET lakehouse.validation_age_shadow=on; " + turn * 3 +
+                    "SET lakehouse.validation_age_shadow=on; SHOW lakehouse.validation_age_stats; "
+                    "SET lakehouse.validation_age_shadow=off; SHOW lakehouse.validation_age_stats;").splitlines()
+        assert len(lines) == 8 and all(json.loads(row) == expected for row in lines[:6:2]), lines
+        cold, first, repeat, reset, disabled = map(json.loads, lines[1:6:2] + lines[-2:])
+        assert cold["probes"] == 0 and first["probes"] == len(data_paths), (cold, first)
+        assert first["hits_300s"] == first["hits_600s"] == 0, first
+        assert repeat["hits_300s"] == repeat["hits_600s"] == first["probes"], repeat
+        assert repeat["probes"] == 2 * first["probes"] == len(conditional), (repeat, conditional)
+        assert set(conditional) == data_paths and repeat["failures"] == 0, repeat
+        assert reset == cold and disabled == {}, (reset, disabled)
+
+
 def check(args, directory):
     vector = json.loads(VECTOR_PATH.read_text())
     managed = args.module.name == "lakehouse.so"
@@ -156,6 +207,12 @@ def check(args, directory):
             GRANT USAGE ON FOREIGN SERVER enrolled TO batch;
             GRANT USAGE ON SCHEMA lakehouse TO batch;
         """)
+        check_validation_age(sql, catalog, objects, data_paths, vector["table"]["snapshot_id"], expected)
+        assert sql("SHOW lakehouse.validation_age_shadow") == "off"
+        assert sql("SHOW lakehouse.validation_age_stats") == "{}"
+        sql("SET lakehouse.validation_age_shadow=on", user="batch", error="42501")
+        study = json.loads(sql("SET lakehouse.validation_age_shadow=on; SHOW lakehouse.validation_age_stats"))
+        assert study["version"] == 1 and all(n == 0 for k, n in study.items() if k != "version")
         sql("SET lakehouse.file_open_server_limit=128", user="batch", error="55P02")
         assert sql("SHOW lakehouse.file_open_concurrency; BEGIN; SET LOCAL lakehouse.file_open_concurrency=1;"
                    "SHOW lakehouse.file_open_concurrency; COMMIT; SHOW lakehouse.file_open_concurrency;",

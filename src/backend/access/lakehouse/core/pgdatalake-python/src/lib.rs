@@ -199,13 +199,40 @@ struct ReaderCache(pgdatalake_core::ReaderCache);
 #[pymethods]
 impl ReaderCache {
     #[new]
-    #[pyo3(signature = (memory_bytes, disk_bytes=0, *, range_validation_prefix=false))]
-    fn new(memory_bytes: u64, disk_bytes: u64, range_validation_prefix: bool) -> Self {
-        Self(pgdatalake_core::ReaderCache::new_with_probe(
+    #[pyo3(signature = (memory_bytes, disk_bytes=0, *, range_validation_prefix=false, validation_age_shadow=false))]
+    fn new(
+        memory_bytes: u64,
+        disk_bytes: u64,
+        range_validation_prefix: bool,
+        validation_age_shadow: bool,
+    ) -> Self {
+        let cache = pgdatalake_core::ReaderCache::new_with_probe(
             memory_bytes,
             disk_bytes,
             pgdatalake_core::ValidationProbe::from_prefix(range_validation_prefix),
-        ))
+        );
+        Self(if validation_age_shadow {
+            cache.with_validation_age_shadow(pgdatalake_core::ValidationAgeShadow::default())
+        } else {
+            cache
+        })
+    }
+
+    /// Aggregate observations for this owner, or None when the study is disabled.
+    fn validation_age_stats(&self) -> Option<std::collections::BTreeMap<&'static str, u64>> {
+        let s = self.0.validation_age_stats()?;
+        Some(std::collections::BTreeMap::from([
+            ("version", 1),
+            ("probes", s.probes),
+            ("failures", s.failures),
+            ("inconclusive", s.inconclusive),
+            ("hits_300s", s.hits_300s),
+            ("hits_600s", s.hits_600s),
+            ("conflicts_300s", s.conflicts_300s),
+            ("conflicts_600s", s.conflicts_600s),
+            ("overlaps", s.overlaps),
+            ("capacity_resets", s.capacity_resets),
+        ]))
     }
 }
 
