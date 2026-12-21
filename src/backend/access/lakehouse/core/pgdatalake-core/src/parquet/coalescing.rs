@@ -89,10 +89,12 @@ impl CoalescedRead {
         let mut bytes = 0;
         for range in &ranges {
             bytes += range.end - range.start;
-            if bytes > MAX_COMPRESSED_BYTES {
+            if bytes > MAX_COMPRESSED_BYTES || range.end - range.start > reader.io.range_ceiling() {
                 return None;
             }
-            if let Some(last) = windows.last_mut().filter(|last| last.end == range.start) {
+            if let Some(last) = windows.last_mut().filter(|last| {
+                last.end == range.start && range.end - last.start <= reader.io.range_ceiling()
+            }) {
                 last.end = range.end;
             } else if windows.is_empty()
                 || (parallel_small_ranges && windows.len() < MAX_PARALLEL_RANGES)

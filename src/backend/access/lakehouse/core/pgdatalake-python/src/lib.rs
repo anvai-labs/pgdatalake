@@ -16,9 +16,9 @@ use pgdatalake_core::{
             S3DataValidatorLimits, S3DataValidators,
         },
         s3_run::S3PublishedTable,
-        IntegerComparison, IntegerCondition, IntegerPredicate, IntegerSet, ReadCancellation,
-        ReadProfileV1, ReaderAdmission as CoreAdmission, RetainedBatch, StorageCredentials,
-        VisibleReadError,
+        IntegerComparison, IntegerCondition, IntegerPredicate, IntegerSet, RangeAdmission,
+        ReadCancellation, ReadProfileV1, ReaderAdmission as CoreAdmission, RetainedBatch,
+        StorageCredentials, VisibleReadError,
     },
     storage::StorageError,
 };
@@ -370,8 +370,54 @@ struct ReaderAdmission(CoreAdmission);
 #[pymethods]
 impl ReaderAdmission {
     #[new]
-    fn new(max_streams: usize, max_batches: usize, max_bytes: usize) -> Self {
-        Self(CoreAdmission::new(max_streams, max_batches, max_bytes))
+    #[pyo3(signature=(max_streams,max_batches,max_bytes,*,max_range_requests=None,max_range_bytes=None))]
+    fn new(
+        max_streams: usize,
+        max_batches: usize,
+        max_bytes: usize,
+        max_range_requests: Option<&Bound<'_, PyAny>>,
+        max_range_bytes: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<Self> {
+        let owner = CoreAdmission::new(max_streams, max_batches, max_bytes);
+        let invalid = || {
+            PyValueError::new_err(
+                "provide valid positive max_range_requests and max_range_bytes together",
+            )
+        };
+        let number = |value: &Bound<'_, PyAny>| {
+            if value.is_instance_of::<PyBool>() {
+                return Err(invalid());
+            }
+            value.extract::<usize>().map_err(|_| invalid())
+        };
+        match (max_range_requests, max_range_bytes) {
+            (None, None) => Ok(Self(owner)),
+            (Some(slots), Some(bytes)) => {
+                let ranges =
+                    RangeAdmission::new(number(slots)?, number(bytes)?).ok_or_else(invalid)?;
+                Ok(Self(owner.with_range_admission(&ranges)))
+            }
+            _ => Err(invalid()),
+        }
+    }
+
+    #[getter]
+    fn range_requests_admitted(&self) -> Option<u64> {
+        self.0.range_admission().map(|owner| owner.stats().admitted)
+    }
+
+    #[getter]
+    fn peak_range_requests(&self) -> Option<usize> {
+        self.0
+            .range_admission()
+            .map(|owner| owner.stats().peak_requests)
+    }
+
+    #[getter]
+    fn peak_range_bytes(&self) -> Option<usize> {
+        self.0
+            .range_admission()
+            .map(|owner| owner.stats().peak_bytes)
     }
 
     #[getter]

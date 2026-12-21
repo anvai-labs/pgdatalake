@@ -35,6 +35,7 @@ pub struct GroupPlan {
 pub struct GroupPolicy {
     gap: u64,
     coverage: u64,
+    max_range_bytes: u64,
 }
 
 impl Default for GroupPolicy {
@@ -42,6 +43,7 @@ impl Default for GroupPolicy {
         Self {
             gap: 0,
             coverage: OFF,
+            max_range_bytes: WINDOW_BYTES,
         }
     }
 }
@@ -58,7 +60,16 @@ impl GroupPolicy {
                 .ok()
                 .filter(|v| *v <= OFF)
                 .unwrap_or(OFF),
+            ..Self::default()
         }
+    }
+
+    /// Intersect the per-request ceiling with the reader limit. The
+    /// independent total payload limit still applies to the entire group.
+    #[must_use]
+    pub fn bounded_by(mut self, bytes: u64) -> Self {
+        self.max_range_bytes = self.max_range_bytes.min(bytes);
+        self
     }
 
     #[must_use]
@@ -103,7 +114,7 @@ impl GroupPolicy {
             }
             // Disjoint intervals sum to at most the span.
             useful += leaf.end - leaf.start;
-            if useful > WINDOW_BYTES {
+            if useful > WINDOW_BYTES || leaf.end - leaf.start > self.max_range_bytes {
                 return None;
             }
             previous = leaf.end;
@@ -114,6 +125,7 @@ impl GroupPolicy {
             if let Some(last) = windows.last_mut() {
                 let gap = leaf.start - last.end;
                 if (zero_gap || self.gap != 0)
+                    && leaf.end - last.start <= self.max_range_bytes
                     && gap <= self.gap
                     && extra + gap <= MAX_EXTRA_BYTES
                     && useful + extra + gap <= WINDOW_BYTES
@@ -134,7 +146,7 @@ impl GroupPolicy {
             WholeGroup::Disabled
         } else if windows.len() == 1 {
             WholeGroup::Redundant
-        } else if len > WINDOW_BYTES {
+        } else if len > self.max_range_bytes {
             WholeGroup::WindowLimit
         } else if len - useful > MAX_EXTRA_BYTES {
             WholeGroup::ExtraLimit

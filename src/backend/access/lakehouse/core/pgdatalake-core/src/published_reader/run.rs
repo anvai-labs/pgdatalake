@@ -566,6 +566,9 @@ pub(super) fn open_recorded<'a>(
         plan.set_recorded_cache(data)?;
     }
     if let Some(owner) = admission {
+        if let Some(ranges) = owner.range_admission() {
+            prepared = prepared.with_range_admission(ranges);
+        }
         std::sync::Arc::get_mut(&mut prepared.budget)
             .ok_or_else(|| {
                 VisibleReadError::Unsupported("recorded budget was shared before admission".into())

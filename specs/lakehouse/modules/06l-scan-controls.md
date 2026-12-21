@@ -240,6 +240,67 @@ epoch. An exposed stream cannot replay its prefix transparently. Keep
 [writer publication](06k-arrow-table-writes.md) and its durable winner
 separate from reader completion.
 
+## Process-local range admission (2026-12-21)
+
+One host may give several prepared plans, their file tiles and recorded
+runs the same `RangeAdmission`. Bind it before issuing the assignments.
+The range owner contains capacity and counters only. Tile opens still
+take independent cancellation tokens, even when scans share one
+storage handle. A cache hit needs no range reservation. A miss or
+validation that reaches the storage range boundary takes a reservation
+irrespective of window mode, width, cache tier or file count.
+
+```text
+          owner (2 operations, 8 bytes)
+           /                       \
+    tile A, fetch 5            tile B, fetch 4
+    holds 1 and 5              holds slot, waiting for 4
+           |                       |
+        finish                  acquires 4 bytes
+           +--------+--------------+
+                    |
+        provider attempts metered separately
+```
+
+Charge the requested compressed length, including any gap, before
+issuing a range. A conditional one-byte check costs one byte. Require a
+positive slot and byte limit within the semaphore representation.
+Clip optional footer tails and ordinary window growth to the same
+static limit. When a touching run or small batch cannot fit, keep
+smaller legal reads. For a continued Parquet group, constrain each
+union and whole-group candidate by the static parent byte ceiling. Preserve smaller viable
+unions. Never use a momentary count of free bytes to change geometry.
+The final gate still checks every physical range. An individual range
+larger than the entire allowance must fail before dispatch. A caller with a smaller budget can choose smaller windows
+before starting a new scan. Do not replay an exposed prefix. This
+slice defers splitting a single fetch.
+
+All requests acquire a slot then bytes, in the same order. A queued
+byte waiter may hold a slot. No issued request waits for a further
+permit to collect its own body. Keep both until body consumption,
+error or cancellation drops the local future. Recheck cancellation
+after waiting. Reject a larger declared response before collecting it.
+The gate bounds requested bytes in active local range operations.
+Provider retries, an already transmitted request after cancellation,
+network buffers, whole objects, HEAD, catalog traffic, retained windows,
+decoders and Arrow output have separate accounting. Never equate an
+admission with an HTTP attempt or a cache hit.
+
+Use this gate for data ranges after preparing an embedded published
+plan. Rust can attach it directly or through `ReaderAdmission`.
+Local and Glue Python runs use the same optional pair on their
+`ReaderAdmission`. Omitting both retains existing behavior. Supplying
+one alone is invalid. Keep PostgreSQL's existing helper and server
+admission, standalone full-object verification, and distributed grants
+separate. A local counter cannot enforce a cross-process ceiling.
+
+The [signed loopback test](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/parquet.rs)
+`range_parent_constrains_bulk_runs_before_issuing_demand` fixes the
+file, projection and row group and varies the allowance. It checks
+every returned value and the longest request. [Provider failures](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/storage/conditional_tests.rs)
+cover cancellation, malformed bodies and cache hits. [Disjoint file tiles](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/read_task_tests.rs)
+share the same grant while retaining duplicate keys, deletes and NULLs.
+
 ## Delivery gates
 
 1. **Replay geometry first.** Compare exact and expanded compressed ranges

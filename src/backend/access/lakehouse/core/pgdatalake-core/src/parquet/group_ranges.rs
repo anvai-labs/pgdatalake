@@ -100,7 +100,10 @@ pub(super) fn continued_groups(
     metadata: ArrowReaderMetadata,
     projection: ProjectionMask,
 ) -> Option<BatchReader> {
-    let policy = reader.io.group_read_policy;
+    let policy = reader
+        .io
+        .group_read_policy
+        .bounded_by(reader.io.range_ceiling());
     // Never split the first pull just to enter the continued-group path.
     if usize::try_from(metadata.metadata().row_groups().first()?.num_rows()).ok()?
         < reader.io.decode_batch_rows.get()

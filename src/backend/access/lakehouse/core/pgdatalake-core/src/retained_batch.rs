@@ -99,6 +99,7 @@ pub struct VisibleBatchStats {
 /// counts only. Cache authority and cancellation stay with each caller.
 #[derive(Clone, Debug)]
 pub struct ReaderAdmission {
+    ranges: Option<crate::range_admission::RangeAdmission>,
     streams: Arc<StreamLimit>,
     output: RetentionLimit,
 }
@@ -114,12 +115,25 @@ impl ReaderAdmission {
     #[must_use]
     pub fn new(max_streams: usize, max_batches: usize, max_bytes: usize) -> Self {
         Self {
+            ranges: None,
             streams: Arc::new(StreamLimit {
                 max: max_streams,
                 active: AtomicUsize::new(0),
             }),
             output: RetentionLimit::new(max_batches, max_bytes),
         }
+    }
+
+    /// Bind before cloning the owner for recorded runs.
+    #[must_use]
+    pub fn with_range_admission(mut self, ranges: &crate::range_admission::RangeAdmission) -> Self {
+        self.ranges = Some(ranges.clone());
+        self
+    }
+
+    #[must_use]
+    pub fn range_admission(&self) -> Option<&crate::range_admission::RangeAdmission> {
+        self.ranges.as_ref()
     }
 
     #[must_use]

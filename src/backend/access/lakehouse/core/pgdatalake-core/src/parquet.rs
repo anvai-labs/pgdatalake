@@ -292,12 +292,14 @@ fn touching_pairs(
     chunks: &[Range<u64>],
     footer_start: u64,
     ordinary: &mut WindowBudget,
+    max_range_bytes: u64,
 ) -> Vec<TouchingPair> {
     let Some(plan) = plan_touching(
         chunks,
         footer_start,
         ordinary.slots,
         ordinary.bytes_per_slot,
+        max_range_bytes,
     ) else {
         return Vec::new();
     };
@@ -1685,7 +1687,10 @@ impl StdRead for RangedSeqRead {
                     )
                     .map_err(io::Error::other)?
             } else if let Some(end) = self.readahead_end.filter(|end| self.pos < *end) {
-                let window_end = self.pos + PARQUET_READ_AHEAD.min(end - self.pos);
+                let window_end = self.pos
+                    + PARQUET_READ_AHEAD
+                        .min(end - self.pos)
+                        .min(self.reader.io.range_ceiling());
                 let demand = self.pos..window_end;
                 if let Some(bytes) = self
                     .reader
@@ -3374,6 +3379,7 @@ impl ParquetRows {
                 .take(PARQUET_MAX_BUDGETED_SLOTS + 1)
                 .count();
             WindowBudget::for_projection(io.read_window_growth, leaf_count).map(|mut budget| {
+                budget.bytes_per_slot = budget.bytes_per_slot.min(io.range_ceiling());
                 // In an unfiltered (or pruning-only) single row group, each
                 // selected chunk is consumed in order. Once continuation is
                 // observed (batch 1+ of file 1, or at open on a later file),
@@ -3426,7 +3432,7 @@ impl ParquetRows {
             if let (Some(&footer), Some(ordinary)) =
                 (ranged.ahead.footer_start.get(), budget.as_mut())
             {
-                let mut runs = touching_pairs(&chunks, footer, ordinary);
+                let mut runs = touching_pairs(&chunks, footer, ordinary, io.range_ceiling());
                 if let Some(prefix) = prefix {
                     for run in &mut runs {
                         if let Some((_, bytes)) = prefix.intersection(run.range.clone()) {
@@ -10365,7 +10371,7 @@ mod pos_delete_applicability_tests {
         ];
         let initial = WindowBudget::for_projection(ReadWindowGrowth::Budgeted, 6).unwrap();
         let mut ordinary = initial;
-        let pairs = touching_pairs(&chunks, 8 * mib, &mut ordinary);
+        let pairs = touching_pairs(&chunks, 8 * mib, &mut ordinary, u64::MAX);
         assert_eq!(pairs.len(), 1);
         assert_eq!(pairs[0].range, 4..end);
         assert_eq!(ordinary.slots, 4);
@@ -10377,7 +10383,13 @@ mod pos_delete_applicability_tests {
         );
 
         let mut ordinary = initial;
-        assert!(touching_pairs(&[4..4 + mib, 4 + mib..end + 1], 8 * mib, &mut ordinary).is_empty());
+        assert!(touching_pairs(
+            &[4..4 + mib, 4 + mib..end + 1],
+            8 * mib,
+            &mut ordinary,
+            u64::MAX
+        )
+        .is_empty());
         assert_eq!(ordinary, initial);
     }
 
@@ -11395,6 +11407,56 @@ mod pos_delete_applicability_tests {
         let mut writer = ArrowWriter::try_new(Vec::new(), batch.schema(), Some(props)).unwrap();
         writer.write(&batch).unwrap();
         writer.into_inner().unwrap()
+    }
+
+    #[test]
+    fn range_parent_constrains_bulk_runs_before_issuing_demand() {
+        use crate::published_reader::{RangeAdmission, ReadCancellation};
+        let data = narrow_scan_data();
+        let len = data.len() as u64;
+        let fixture = RangeFixture::new(data);
+        let cache = Box::leak(Box::new(BlockCache::new(0)));
+        for kb in [1024, 192, 64] {
+            let before = fixture.ranges().len();
+            let owner = RangeAdmission::new(2, kb * 1024).unwrap();
+            let mut io = fixture
+                .io
+                .clone()
+                .with_declared_len(len)
+                .with_read_window_growth(ReadWindowGrowth::Bulk)
+                .with_cancellation(ReadCancellation::default().with_range_admission(&owner));
+            io.read_coalescing = true;
+            let mut rows = ParquetRows::open_internal(
+                &io,
+                "data",
+                &["c0", "gap0"],
+                RowDeletes::default(),
+                None,
+                cache,
+                None,
+            )
+            .unwrap();
+            let mut count = 0;
+            while let Some(view) = rows.next_batch().unwrap() {
+                for &idx in &view.live_idx {
+                    assert_eq!(view.cols[0].i64s[idx as usize], count);
+                    assert_eq!(view.cols[1].i64s[idx as usize], 100_000 + count);
+                    count += 1;
+                }
+            }
+            assert_eq!(count, 16_384);
+            let seen = fixture.ranges();
+            let ranges = &seen[before..];
+            assert_eq!(owner.stats().admitted, ranges.len() as u64);
+            let largest = ranges.iter().map(Range::len).max().unwrap();
+            assert!(largest <= kb * 1024);
+            assert_eq!(owner.stats().peak_requests, 1);
+            eprintln!(
+                "budget_kib={kb} signed_ranges={} range_bytes={} max_range={largest} rows={count}",
+                ranges.len(),
+                ranges.iter().map(Range::len).sum::<usize>()
+            );
+        }
     }
 
     // Fixed assignment simulates independent scan sessions. Only the first

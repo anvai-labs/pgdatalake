@@ -122,3 +122,25 @@ fn exact_threshold_and_independent_gap_limits() {
         just_over
     );
 }
+
+#[test]
+fn parent_ceiling_keeps_the_legal_subset_of_merges() {
+    let leaves = [4..9, 10..14, 15..20];
+    let policy = GroupPolicy::from_settings(2, 7000);
+    let plan = |p: GroupPolicy| p.plan(&leaves, 4..21, 21, false);
+    assert_eq!(plan(policy).unwrap().windows, vec![4..20]);
+    let constrained = policy.bounded_by(10);
+    let smaller = plan(constrained.bounded_by(20)).unwrap();
+    assert_eq!(smaller.windows, vec![4..14, 15..20]);
+    assert_eq!(smaller.whole, WholeGroup::WindowLimit);
+    assert_eq!(
+        smaller.union,
+        RangeQuote {
+            ranges: 2,
+            bytes: 15
+        }
+    );
+    assert_eq!(plan(constrained.bounded_by(9)).unwrap().windows, leaves);
+    assert!(plan(constrained.bounded_by(4)).is_none());
+    assert_eq!(plan(policy.bounded_by(u64::MAX)), plan(policy));
+}
