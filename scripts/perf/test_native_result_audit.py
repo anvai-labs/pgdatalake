@@ -255,6 +255,80 @@ class NativeResultAuditTest(unittest.TestCase):
         for result, index in zip(rows, (100, 99, 99, 99, 100)):
             self.assertEqual(Counter(result), before + Counter([prefix[index][:6]]))
 
+    def test_sf10_q82(self):
+        gap = HOTSPOTS.parent / "sf10-gap"
+        with (gap / "cohorts.csv").open() as source:
+            historical, = (r for r in csv.DictReader(source) if r["q"] == "82")
+        self.assertEqual(historical["pg_status"], "TIMEOUT")
+
+        def decode(obj):
+            return Decimal(obj["numeric"]) if set(obj) == {"numeric"} else obj
+
+        with zipfile.ZipFile(gap / "q82-runtime.zip") as archive:
+            dynamic, recorded, duck = [
+                json.loads(archive.read(f"{name}.json"), object_hook=decode)
+                for name in ("dynamic", "recorded", "duck")]
+        for run in (dynamic, recorded, duck):
+            self.assertEqual(result_digest(run["result"]), (100, run["sha256"]))
+            self.assertEqual(run["rows"], 100)
+        self.assertEqual(duck["sha256"], historical["duck_digest"])
+        statement = query_texts(REPO / "scripts/perf/tpcds/queries99", [82])[82]
+        self.assertEqual(duck["sql_sha256"], hashlib.sha256(statement.encode()).hexdigest())
+        for key in ("inputs", "pins", "module_sha256", "sha256", "type_oids"):
+            self.assertEqual(dynamic[key], recorded[key])
+        self.assertEqual(len(dynamic["inputs"]), 7)
+        for name, table in dynamic["inputs"].items():
+            self.assertEqual(table["snapshot_id"], dynamic["pins"][name]["pin"])
+            self.assertEqual(table["rows"], duck["inputs"][name]["rows"])
+        for mode, run in (("dynamic", dynamic), ("recorded", recorded)):
+            self.assertEqual(run["sql_sha256"], sql_hash(82))
+            self.assertEqual(run["settings"]["lakehouse.stats_source"], mode)
+            self.assertEqual(run["status"], "captured")
+            self.check_q82_plan(run, mode == "dynamic")
+            differences = Counter(i for pg, other in zip(run["result"], duck["result"])
+                                  for i, (x, y) in enumerate(zip(pg, other)) if x != y)
+            self.assertEqual(differences, {1: 94})
+            for pg, other in zip(run["result"], duck["result"]):
+                self.assertEqual([pg[0], float(pg[1]), *pg[2:]], other)
+
+    def check_q82_plan(self, run, dynamic):
+        def walk(node):
+            yield node
+            for child in node.get("Plans", []):
+                yield from walk(child)
+
+        root = run["explain"]["Plan"]
+        nodes = list(walk(root))
+        kinds = Counter(n["Node Type"] for n in nodes)
+        self.assertEqual(kinds["Nested Loop"], 0)
+        self.assertEqual(kinds["Foreign Scan"], 9)
+        self.assertEqual(kinds["Hash Join"], 6 if dynamic else 8)
+        self.assertEqual(kinds["Merge Join"], 2 if dynamic else 0)
+        aggregates = [n for n in nodes if n["Node Type"] == "Aggregate"]
+        self.assertEqual(len(aggregates), 5 if dynamic else 3)
+        mode = "Finalize" if dynamic else "Simple"
+        store, = (n for n in aggregates if n["Partial Mode"] == mode
+                  and "store_sales.ss_item_sk" in n["Group Key"])
+        self.assertEqual(store["Plan Rows"], 41244 if dynamic else 200)
+        self.assertEqual(store["Actual Rows"], 4830296)
+        for node in aggregates:
+            self.assertEqual(node["Actual Loops"], 3 if node["Partial Mode"] == "Partial" else 1)
+        scans = [n for n in nodes if n["Node Type"] == "Foreign Scan"]
+        self.assertTrue(all(n["Iceberg rescan calls"] == 0 for n in scans))
+        catalog, = (n for n in scans if n["Relation Name"] == "catalog_sales")
+        if dynamic:
+            self.assertEqual(catalog["Iceberg files skipped by join"], 269)
+            self.assertEqual(catalog["Iceberg files examined"], 340)
+        self.assertEqual((root["Temp Read Blocks"], root["Temp Written Blocks"]),
+                         (398261, 453329) if dynamic else (760327, 825796))
+        io = run["observed_io"]
+        self.assertEqual(io["tables"].keys(), run["pins"].keys())
+        for key, total in io["statement"].items():
+            self.assertEqual(total, sum(t["all"][key] for t in io["tables"].values()))
+        self.assertEqual(io["statement"], {
+            "gets": 4255 if dynamic else 5724, "heads": 0,
+            "response_bytes": 468572261 if dynamic else 604483166})
+
     def test_lakekeeper_results(self):
         for scale, query, expected in (("sf1", 22, []), ("sf10", 35, [(Decimal("241680.96"),)])):
             receipt = read_json(AUDIT / f"{scale}-lakekeeper-q{query}.json")
