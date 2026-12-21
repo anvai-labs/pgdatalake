@@ -3722,7 +3722,7 @@ impl ParquetRows {
                 None => io.stat_len(key)?,
             };
             let permit = BufferPermit::exact(len)?;
-            permit.into_bytes(io.get_parquet_bytes_exact(key, len)?)
+            permit.into_bytes(io.get_parquet_bytes_exact(key, len, None)?)
         } else {
             Bytes::from(io.get_bytes(key)?)
         };

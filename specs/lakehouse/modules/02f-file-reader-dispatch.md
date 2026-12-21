@@ -370,3 +370,10 @@ or append checked network chunks. Refuse truncation and excess before
 decode. This applies with and without the PostgreSQL memory ledger.
 Charge transport chunks, decoder scratch and batches separately. Never
 reserve a provider-selected length solely because it appears in a header.
+
+A published scan must observe both the original handle's interrupt and
+its own cancellation while awaiting the provider, including during body
+delivery. Cancellation ends the wait on the caller's thread. Return one
+interruption and then EOF. Opening the manifest precedes the scan and
+retains its own deadline. Local synchronous reads and CPU work observe
+cancellation at cooperative boundaries.

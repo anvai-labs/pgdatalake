@@ -118,9 +118,8 @@ impl Dataset<'_> {
             stop,
             move |part| {
                 authorize(part)?;
-                token.check()?;
                 self.io
-                    .get_parquet_bytes_exact(&part.object, part.pin.length)
+                    .get_parquet_bytes_exact(&part.object, part.pin.length, Some(&token))
             },
         )
     }

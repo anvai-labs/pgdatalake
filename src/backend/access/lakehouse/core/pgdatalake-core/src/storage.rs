@@ -934,8 +934,13 @@ impl StorageIo {
         &self,
         key: &str,
         len: u64,
+        scan: Option<&ReadCancellation>,
     ) -> Result<Vec<u8>, StorageError> {
-        self.whole_with_meta(key, None, None, Some(len))
+        // Keep the handle's interrupt and any request semaphore. A scan can
+        // end independently while queued or awaiting headers or body bytes.
+        let interrupt = scan.cloned().map(ReadInterrupt::Token);
+        let request = self.whole_async(key, None, None, Some(len));
+        self.read(wait_for_read(interrupt.as_ref(), request))?
             .map(|(bytes, _)| bytes)
     }
 

@@ -302,7 +302,9 @@ fn exact_parquet_body_fits_one_resident_file() {
             .unwrap()
     };
     let initial = high_water();
-    let bytes = io.get_parquet_bytes_exact("part.parquet", SIZE).unwrap();
+    let bytes = io
+        .get_parquet_bytes_exact("part.parquet", SIZE, None)
+        .unwrap();
     assert_eq!(bytes.len() as u64, SIZE);
     let growth = high_water().saturating_sub(initial);
     eprintln!("peak growth {growth} KiB");

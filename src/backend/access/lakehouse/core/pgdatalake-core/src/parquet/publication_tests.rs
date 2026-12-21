@@ -256,3 +256,75 @@ fn direct_publication_admits_only_canonical_columns_and_pinned_versions() {
         assert!(gen.open(&io, pin, limits()).is_err());
     }
 }
+
+#[test]
+fn direct_publication_interrupts_a_blocked_part_get() {
+    use crate::storage::S3Options;
+    use std::time::Duration;
+    use tiny_http::{Header, Response, Server};
+
+    let (_dir, local) = local();
+    let gen = Generation::new("published", Uuid::new_v4()).unwrap();
+    let staged = gen
+        .stage(&local, batch().schema(), policy(), [Ok(batch())], limits())
+        .unwrap();
+    staged.commit().unwrap();
+    let manifest = local.get_bytes(&gen.manifest_key()).unwrap();
+    let server = Server::http("127.0.0.1:0").unwrap();
+    let remote = StorageIo::open(
+        &Location::S3 {
+            bucket: "fixture".into(),
+            key: "published".into(),
+        },
+        Some(&S3Options {
+            region: Some("us-east-1".into()),
+            endpoint: Some(format!("http://{}", server.server_addr())),
+            access_key_id: Some("test".into()),
+            secret_access_key: Some("test".into()),
+            path_style: true,
+        }),
+    )
+    .unwrap();
+    let stop = ReadCancellation::default();
+    let trigger = stop.clone();
+    let (release, waiting) = std::sync::mpsc::channel();
+    let responder = std::thread::spawn(move || {
+        let receive = || {
+            server
+                .recv_timeout(Duration::from_secs(5))
+                .unwrap()
+                .unwrap()
+        };
+        let first = receive();
+        assert!(first.url().ends_with("/manifest.json"));
+        let range = format!("bytes 0-{}/{}", manifest.len() - 1, manifest.len());
+        let mut response = Response::from_data(manifest).with_status_code(206);
+        for (key, value) in [
+            ("Content-Range", range.as_str()),
+            ("ETag", "\"manifest\""),
+            ("Last-Modified", "Sat, 21 Nov 2026 14:00:00 GMT"),
+        ] {
+            response.add_header(Header::from_bytes(key, value).unwrap());
+        }
+        first.respond(response).unwrap();
+        let part = receive();
+        assert!(part.url().ends_with("/part-00000.parquet"));
+        trigger.cancel();
+        if waiting.recv_timeout(Duration::from_secs(3)).is_err() {
+            let _ = part.respond(Response::empty(403));
+        }
+    });
+    let dataset = gen.open(&remote, staged.pin(), limits()).unwrap();
+    let mut reader = dataset
+        .scan(&[], super::DecodeBatchRows::default(), stop, |_| Ok(()))
+        .unwrap();
+    let first = reader.next();
+    let released = release.send(());
+    responder.join().unwrap();
+    assert!(
+        matches!(first, Some(Err(StorageError::ReadInterrupted))),
+        "{first:?}"
+    );
+    released.unwrap();
+    assert!(reader.next().is_none());
+}
