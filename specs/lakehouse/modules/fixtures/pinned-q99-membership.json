@@ -1,0 +1,427 @@
+{
+  "schema_version": 1,
+  "query": "scripts/perf/tpcds/queries99/query99.sql",
+  "sql_sha256": "3f896ac79a4a08da5183e908a8d9ca4ee8f92d1959e8cb45654af19e8471daac",
+  "measured_head": "9c9c543ce8020cbcd175cbcad1088c1ffac189be",
+  "stock_module_sha256": "341734e8d0d62b3b3310b02c890c5c8a93d24e92d279e85c5f3dd49699a31944",
+  "extension_version": "0.1-fdw",
+  "reference_revision": "9d1a0129ed3b",
+  "host": "PostgreSQL 19.0, CREATE EXTENSION lakehouse, one private stock FDW backend per scale",
+  "settings": {
+    "lakehouse.stats_source": "dynamic",
+    "lakehouse.cross_execution_cache": "256MB",
+    "lakehouse.instance_cache": "off",
+    "lakehouse.validation_age_shadow": "on",
+    "max_parallel_workers_per_gather": 0,
+    "statement_timeout": "120s"
+  },
+  "method": "Install with CREATE EXTENSION lakehouse and explicitly LOAD the measured anvai_lake_fdw module in each backend before planning any statement under test. Fresh private foreign relations with explicit snapshot_id on all five inputs. No local ANALYZE. Capture EXPLAIN (FORMAT JSON) for all four arms. Warm off, auto, grouped in that order. Time three cyclic permutations (off/auto/grouped, auto/grouped/off, grouped/off/auto). Wall time includes fetchall. Compare duplicate-sensitive result digest and row count with the archived original and check result type OIDs across arms.",
+  "arms": {
+    "off": "Original SQL, grouped_membership=off",
+    "auto": "Original SQL, grouped_membership=auto",
+    "force": "Original SQL, grouped_membership=force, EXPLAIN only",
+    "grouped": "grouped_membership=off; replace the body of ws_wh with SELECT ws_order_number FROM web_sales WHERE ws_order_number IS NOT NULL GROUP BY ws_order_number HAVING min(ws_warehouse_sk) < max(ws_warehouse_sk); retain both positive IN consumers."
+  },
+  "counter_scope": "Per-backend Parquet validation attempts and window hits, including planning during timed execution. Memory bytes are cache-delivered bytes. Total GET/HEAD/LIST attempts and origin bytes were not captured. The local host has no measured cloud tariff or billable launch interval. Compute, storage, network and request cost cannot be inferred from these counters.",
+  "scales": {
+    "sf1": {
+      "pins": {
+        "web_sales": "7346893877444957780",
+        "web_returns": "4557700234123965001",
+        "customer_address": "5169322683372603122",
+        "web_site": "7387484638645448771",
+        "date_dim": "242371473853207646"
+      },
+      "settings_before_warmup": {
+        "server_version": "19.0",
+        "lakehouse.grouped_membership": "off",
+        "work_mem": "4MB",
+        "jit": "off",
+        "lakehouse.stats_source": "dynamic",
+        "lakehouse.cross_execution_cache": "256MB",
+        "lakehouse.instance_cache": "off",
+        "max_parallel_workers_per_gather": "0"
+      },
+      "result": {
+        "values": [
+          [
+            "51",
+            "88724.05",
+            "-22632.65"
+          ]
+        ],
+        "rows": 1,
+        "digest": "d11c72b53e83200b74af06be8b5798edce8f00ec9a0073ab73b29925e69c10d5",
+        "type_oids": [
+          20,
+          1700,
+          1700
+        ]
+      },
+      "plans": {
+        "off": {
+          "foreign_scans": 7,
+          "pair_join_filters": [
+            "(ws1_1.ws_warehouse_sk <> ws2.ws_warehouse_sk)"
+          ],
+          "group_filters": []
+        },
+        "auto": {
+          "foreign_scans": 6,
+          "pair_join_filters": [],
+          "group_filters": [
+            {
+              "strategy": "Sorted",
+              "filter": "(count(DISTINCT ws1_1.ws_warehouse_sk) > '1'::bigint)"
+            }
+          ]
+        },
+        "force": {
+          "foreign_scans": 6,
+          "pair_join_filters": [],
+          "group_filters": [
+            {
+              "strategy": "Sorted",
+              "filter": "(count(DISTINCT ws1_1.ws_warehouse_sk) > '1'::bigint)"
+            }
+          ]
+        },
+        "grouped": {
+          "foreign_scans": 6,
+          "pair_join_filters": [],
+          "group_filters": [
+            {
+              "strategy": "Hashed",
+              "filter": "(min(web_sales.ws_warehouse_sk) < max(web_sales.ws_warehouse_sk))"
+            }
+          ]
+        }
+      },
+      "samples": [
+        {
+          "arm": "off",
+          "warmup": true,
+          "wall_s": 3.817143,
+          "probes": 0,
+          "hits_300s": 0,
+          "hits_600s": 0,
+          "failures": 0,
+          "cache_memory_bytes": 748714
+        },
+        {
+          "arm": "auto",
+          "warmup": true,
+          "wall_s": 0.903112,
+          "probes": 7,
+          "hits_300s": 0,
+          "hits_600s": 0,
+          "failures": 0,
+          "cache_memory_bytes": 8880016
+        },
+        {
+          "arm": "grouped",
+          "warmup": true,
+          "wall_s": 0.880642,
+          "probes": 7,
+          "hits_300s": 7,
+          "hits_600s": 7,
+          "failures": 0,
+          "cache_memory_bytes": 8880016
+        },
+        {
+          "arm": "off",
+          "warmup": false,
+          "wall_s": 3.065776,
+          "probes": 7,
+          "hits_300s": 7,
+          "hits_600s": 7,
+          "failures": 0,
+          "cache_memory_bytes": 9377210
+        },
+        {
+          "arm": "auto",
+          "warmup": false,
+          "wall_s": 0.928511,
+          "probes": 7,
+          "hits_300s": 7,
+          "hits_600s": 7,
+          "failures": 0,
+          "cache_memory_bytes": 8880016
+        },
+        {
+          "arm": "grouped",
+          "warmup": false,
+          "wall_s": 0.888279,
+          "probes": 7,
+          "hits_300s": 7,
+          "hits_600s": 7,
+          "failures": 0,
+          "cache_memory_bytes": 8880016
+        },
+        {
+          "arm": "auto",
+          "warmup": false,
+          "wall_s": 0.920614,
+          "probes": 7,
+          "hits_300s": 7,
+          "hits_600s": 7,
+          "failures": 0,
+          "cache_memory_bytes": 8880016
+        },
+        {
+          "arm": "grouped",
+          "warmup": false,
+          "wall_s": 0.885464,
+          "probes": 7,
+          "hits_300s": 7,
+          "hits_600s": 7,
+          "failures": 0,
+          "cache_memory_bytes": 8880016
+        },
+        {
+          "arm": "off",
+          "warmup": false,
+          "wall_s": 3.066219,
+          "probes": 7,
+          "hits_300s": 7,
+          "hits_600s": 7,
+          "failures": 0,
+          "cache_memory_bytes": 9377210
+        },
+        {
+          "arm": "grouped",
+          "warmup": false,
+          "wall_s": 0.880511,
+          "probes": 7,
+          "hits_300s": 7,
+          "hits_600s": 7,
+          "failures": 0,
+          "cache_memory_bytes": 8880016
+        },
+        {
+          "arm": "off",
+          "warmup": false,
+          "wall_s": 3.097066,
+          "probes": 7,
+          "hits_300s": 7,
+          "hits_600s": 7,
+          "failures": 0,
+          "cache_memory_bytes": 9377210
+        },
+        {
+          "arm": "auto",
+          "warmup": false,
+          "wall_s": 0.944758,
+          "probes": 7,
+          "hits_300s": 7,
+          "hits_600s": 7,
+          "failures": 0,
+          "cache_memory_bytes": 8880016
+        }
+      ]
+    },
+    "sf10": {
+      "pins": {
+        "web_sales": "9170420233320273276",
+        "web_returns": "8898703620189360826",
+        "customer_address": "2302188698582503303",
+        "web_site": "5470357211137517483",
+        "date_dim": "4331476042592330844"
+      },
+      "settings_before_warmup": {
+        "server_version": "19.0",
+        "lakehouse.grouped_membership": "off",
+        "work_mem": "4MB",
+        "jit": "off",
+        "lakehouse.stats_source": "dynamic",
+        "lakehouse.cross_execution_cache": "256MB",
+        "lakehouse.instance_cache": "off",
+        "max_parallel_workers_per_gather": "0"
+      },
+      "result": {
+        "values": [
+          [
+            "496",
+            "834014.14",
+            "-159932.33"
+          ]
+        ],
+        "rows": 1,
+        "digest": "af8068cbbadf3163e3bee702803a62a6e3135e9774bd391d5f388fe57cb899ff",
+        "type_oids": [
+          20,
+          1700,
+          1700
+        ]
+      },
+      "plans": {
+        "off": {
+          "foreign_scans": 7,
+          "pair_join_filters": [
+            "(ws1_1.ws_warehouse_sk <> ws2.ws_warehouse_sk)"
+          ],
+          "group_filters": []
+        },
+        "auto": {
+          "foreign_scans": 6,
+          "pair_join_filters": [],
+          "group_filters": [
+            {
+              "strategy": "Sorted",
+              "filter": "(count(DISTINCT ws1_1.ws_warehouse_sk) > '1'::bigint)"
+            }
+          ]
+        },
+        "force": {
+          "foreign_scans": 6,
+          "pair_join_filters": [],
+          "group_filters": [
+            {
+              "strategy": "Sorted",
+              "filter": "(count(DISTINCT ws1_1.ws_warehouse_sk) > '1'::bigint)"
+            }
+          ]
+        },
+        "grouped": {
+          "foreign_scans": 6,
+          "pair_join_filters": [],
+          "group_filters": [
+            {
+              "strategy": "Hashed",
+              "filter": "(min(web_sales.ws_warehouse_sk) < max(web_sales.ws_warehouse_sk))"
+            }
+          ]
+        }
+      },
+      "samples": [
+        {
+          "arm": "off",
+          "warmup": true,
+          "wall_s": 32.198348,
+          "probes": 0,
+          "hits_300s": 0,
+          "hits_600s": 0,
+          "failures": 0,
+          "cache_memory_bytes": 8054366
+        },
+        {
+          "arm": "auto",
+          "warmup": true,
+          "wall_s": 4.707508,
+          "probes": 32,
+          "hits_300s": 0,
+          "hits_600s": 0,
+          "failures": 0,
+          "cache_memory_bytes": 84393400
+        },
+        {
+          "arm": "grouped",
+          "warmup": true,
+          "wall_s": 4.586787,
+          "probes": 32,
+          "hits_300s": 32,
+          "hits_600s": 32,
+          "failures": 0,
+          "cache_memory_bytes": 84393400
+        },
+        {
+          "arm": "off",
+          "warmup": false,
+          "wall_s": 29.406316,
+          "probes": 32,
+          "hits_300s": 32,
+          "hits_600s": 32,
+          "failures": 0,
+          "cache_memory_bytes": 89967060
+        },
+        {
+          "arm": "auto",
+          "warmup": false,
+          "wall_s": 4.605321,
+          "probes": 32,
+          "hits_300s": 32,
+          "hits_600s": 32,
+          "failures": 0,
+          "cache_memory_bytes": 84393400
+        },
+        {
+          "arm": "grouped",
+          "warmup": false,
+          "wall_s": 4.617505,
+          "probes": 32,
+          "hits_300s": 32,
+          "hits_600s": 32,
+          "failures": 0,
+          "cache_memory_bytes": 84393400
+        },
+        {
+          "arm": "auto",
+          "warmup": false,
+          "wall_s": 4.586214,
+          "probes": 32,
+          "hits_300s": 32,
+          "hits_600s": 32,
+          "failures": 0,
+          "cache_memory_bytes": 84393400
+        },
+        {
+          "arm": "grouped",
+          "warmup": false,
+          "wall_s": 4.5481,
+          "probes": 32,
+          "hits_300s": 32,
+          "hits_600s": 32,
+          "failures": 0,
+          "cache_memory_bytes": 84393400
+        },
+        {
+          "arm": "off",
+          "warmup": false,
+          "wall_s": 29.260627,
+          "probes": 32,
+          "hits_300s": 32,
+          "hits_600s": 32,
+          "failures": 0,
+          "cache_memory_bytes": 89967060
+        },
+        {
+          "arm": "grouped",
+          "warmup": false,
+          "wall_s": 4.653256,
+          "probes": 32,
+          "hits_300s": 32,
+          "hits_600s": 32,
+          "failures": 0,
+          "cache_memory_bytes": 84393400
+        },
+        {
+          "arm": "off",
+          "warmup": false,
+          "wall_s": 29.855285,
+          "probes": 32,
+          "hits_300s": 32,
+          "hits_600s": 32,
+          "failures": 0,
+          "cache_memory_bytes": 89967060
+        },
+        {
+          "arm": "auto",
+          "warmup": false,
+          "wall_s": 4.637571,
+          "probes": 32,
+          "hits_300s": 32,
+          "hits_600s": 32,
+          "failures": 0,
+          "cache_memory_bytes": 84393400
+        }
+      ]
+    }
+  },
+  "sql_sha256_normalization": "Read the source query as UTF-8 text, strip leading and trailing whitespace with Python str.strip(), then hash the UTF-8 encoding.",
+  "fixture": {
+    "evidence": "Local PostgreSQL runtime with networked self-hosted Lakekeeper and Garage",
+    "catalog_image": "quay.io/lakekeeper/catalog@sha256:2512eb398e30289b42259d9d24971a109619bd762ecb21b22c1d667d9e4bf0ed",
+    "storage_image": "dxflrs/garage@sha256:fdb8272fcbe643eef830ee17874d5d4ed623a86501f1acbac8012583113b1c26",
+    "storage_tag": "v1.1.0"
+  }
+}

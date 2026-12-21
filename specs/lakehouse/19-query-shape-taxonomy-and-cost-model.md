@@ -1079,6 +1079,35 @@ checks both hosts, mixed widths, NULLs, duplicates, deletes, role changes,
 request counts, absent statistics, a hot key and plan reversals. Future producers
 can reuse the same work comparison only after their own proof.
 
+**Pinned q99 on the stock FDW.** With explicit snapshot IDs on all five
+inputs, the stock PostgreSQL 19 backend explicitly loaded `anvai_lake_fdw`
+before its first EXPLAIN. With the hook active, `auto` selected the grouped
+producer at SF1 and SF10. The original pair join had seven foreign scan
+nodes. The selected plan had six and used sorted `count(DISTINCT v)`.
+A diagnostic SQL alternative used hash aggregation with `min(v) < max(v)`.
+The three executed arms matched the archived row count and result digest at each scale
+and returned the same PostgreSQL types. The `force` setting contributed
+an EXPLAIN plan only. The local rig used one backend per scale,
+dynamic statistics, fresh foreign relations and a warm private range cache.
+The table gives medians and min–max ranges in seconds for three cyclic
+timed samples per arm. The final column counts retained Parquet validation
+attempts per timed execution.
+
+| Scale | Original (off) | Planner (auto) | Explicit extrema | Probes in each arm |
+|---|---:|---:|---:|---:|
+| SF1 | 3.066 (3.066–3.097) | 0.929 (0.921–0.945) | 0.885 (0.881–0.888) | 7 |
+| SF10 | 29.406 (29.261–29.855) | 4.605 (4.586–4.638) | 4.618 (4.548–4.653) | 32 |
+
+The rig used Lakekeeper for the catalog and Garage for S3-compatible storage.
+Conditional validation probes reached Garage in every timed arm.
+At SF10 the two grouped timing ranges overlapped. Keep the existing
+grouped producer for this geometry. Before widening `auto` by default,
+test its choice on sparse and skewed keys under concurrent reads, and
+compare total request counts and spill at a fixed memory budget.
+These timings cover explicit pins and a serial reader. Total object-store
+cost and the effect of an access lease require separate measurements.
+[Execution receipt, plan evidence and result identities](modules/fixtures/pinned-q99-membership.json).
+
 ### Paired group estimates
 
 The number of distinct keys and the frequency of each value do not
