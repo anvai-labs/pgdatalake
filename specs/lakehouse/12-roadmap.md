@@ -90,6 +90,14 @@ The measured q31 improvement came from fetching fewer columns on each
 of six scans. Each observation tests a different cause.
 [Planning receipts](modules/fixtures/read-planning-faces.md) · [Window policy](modules/02e-read-window-policy.md) · [SF10 controls](modules/fixtures/sf10-gap/diagnostics.md) · [q31 receipts](modules/08c-tpcds-hotspots.md#original-q31-on-stable-v2-managed-cuts)
 
+The joined-cut qualification extends projection to eligible inner joins.
+On the original SF10 q15, ten additional scans applied projection at the
+same 472 row groups. GETs fell from 58,282 to 16,631 with the same typed
+result. Two semi-join branches still used full-width scans. Compare those
+branches independently before extending admission. On scoped FDW, price
+worker choices against signed requests, repeated bytes and actual launches
+at fixed statistics. [Runtime evidence and follow-up](modules/fixtures/sf10-gap/managed-join-qualification.md)
+
 In parallel, the Rust tests now cover a single-file helper (#454) and
 an ordered pool with limits on workers, queued batches and queued bytes
 (#455). The C interface can start, drain and stop the pool (#456).
