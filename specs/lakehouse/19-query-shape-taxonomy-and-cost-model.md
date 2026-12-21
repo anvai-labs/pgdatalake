@@ -1108,8 +1108,9 @@ cost and the effect of an access lease require separate measurements.
 [Execution receipt, plan evidence and result identities](modules/fixtures/pinned-q99-membership.json).
 
 **Default qualification on the fork.** In the release build, explicitly pinned
-SF10 q99 took 27.821 s with the pair plan and 2.747 s with automatic grouping
-(medians of three with the same one-row result). Across one warmup and three
+SF10 q99 took 27.821 s (27.364–27.862) with the pair plan and 2.747 s
+(2.721–2.797) with automatic grouping. These are medians and min–max ranges
+of three, with the same one-row result. Across one warmup and three
 timed runs per arm, logical range reads rose from 267 to 299. Each read
 delivered one byte. The gain was in elapsed time. Under the reference price
 profile the entire two-arm pass modeled $0.02069 Spot or $0.05848 On-Demand.
