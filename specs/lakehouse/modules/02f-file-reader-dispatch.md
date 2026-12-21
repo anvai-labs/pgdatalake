@@ -331,3 +331,13 @@ profile avoids a second full copy for already resident jobs. It cannot
 prune remote transfers or bound the host's input allocation. Streaming
 remote admission, file-set selection and cross-open caching remain
 separate gates under [06e](06e-lake-io-transition.md).
+
+### One object per data-file handle · 2026-12-21
+
+Before decoding a direct file or table row file, reject a nonempty
+[Parquet column chunk path](https://github.com/apache/parquet-format/blob/master/src/main/thrift/parquet.thrift)
+in any row group, including a later or unprojected chunk. Relative
+offsets in another file can coincide with valid bytes in this object.
+Neither applying those offsets locally nor opening the referenced path
+is safe. A metadata summary needs a separate metadata role and grants
+for its data members. An absent or empty path names no other object.

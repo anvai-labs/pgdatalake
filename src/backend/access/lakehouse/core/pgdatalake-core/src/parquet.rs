@@ -2791,8 +2791,24 @@ impl PhysicalProjection {
         Self { roots }
     }
 
-    fn mask(&self, schema: &parquet::schema::types::SchemaDescriptor) -> ProjectionMask {
-        ProjectionMask::roots(schema, self.roots.iter().copied())
+    fn single_file_mask(&self, metadata: &ParquetMetaData) -> Result<ProjectionMask, StorageError> {
+        // Summary footers may refer to other files. The decoder would
+        // otherwise apply their offsets to this handle and return local
+        // values. Validate every group before any rows can escape.
+        if metadata
+            .row_groups()
+            .iter()
+            .flat_map(parquet::file::metadata::RowGroupMetaData::columns)
+            .any(|column| column.file_path().is_some_and(|path| !path.is_empty()))
+        {
+            return Err(StorageError::Decode(
+                "external column chunks require separate file grants".into(),
+            ));
+        }
+        Ok(ProjectionMask::roots(
+            metadata.file_metadata().schema_descr(),
+            self.roots.iter().copied(),
+        ))
     }
 
     fn batch_rows(
@@ -2821,7 +2837,7 @@ fn file_batches(
     columns: &PhysicalProjection,
     cancellation: Option<&crate::storage::ReadCancellation>,
 ) -> Result<BatchReader, StorageError> {
-    let projection = columns.mask(builder.parquet_schema());
+    let projection = columns.single_file_mask(builder.metadata())?;
     let builder = builder.with_projection(projection);
     let mut reader = builder
         .build()
@@ -3333,7 +3349,7 @@ impl ParquetRows {
             ranged.io.decode_batch_rows,
         );
         let io = &ranged.io;
-        let proj_mask = physical.mask(builder.parquet_schema());
+        let proj_mask = physical.single_file_mask(builder.metadata())?;
         let (chunks, chunk_groups) = ranged.ahead.footer_start.get().map_or_else(
             || (Vec::new(), Vec::new()),
             |&end| projected_chunks_with_groups(builder.metadata(), &proj_mask, end),

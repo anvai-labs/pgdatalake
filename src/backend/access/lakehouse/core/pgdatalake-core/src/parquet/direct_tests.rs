@@ -136,3 +136,76 @@ fn direct_parquet_does_not_inherit_a_table_delete_mask() {
         0
     );
 }
+
+// A legal offset in a different file can also point to real local bytes.
+// Treating it as local would silently duplicate the first physical group.
+fn external_group() -> (Vec<u8>, DirectFilePin) {
+    use parquet::file::metadata::{FileMetaData, ParquetMetaDataWriter};
+    let (mut bytes, _) = sample();
+    let builder = ParquetRecordBatchReaderBuilder::try_new(Bytes::copy_from_slice(&bytes)).unwrap();
+    let local = builder.metadata().row_group(0).clone();
+    let mut external = local.clone();
+    for col in external.columns_mut() {
+        *col = col
+            .clone()
+            .into_builder()
+            .set_file_path("other.parquet".into())
+            .build()
+            .unwrap();
+    }
+    let file = FileMetaData::new(
+        1,
+        2 * local.num_rows(),
+        None,
+        None,
+        local.schema_descr_ptr(),
+        None,
+    );
+    let metadata = ParquetMetaData::new(file, vec![local, external]);
+    // Keep the data pages and replace the footer.
+    let end = bytes.len() - 8;
+    let len = u32::from_le_bytes(bytes[end..end + 4].try_into().unwrap());
+    bytes.truncate(end - len as usize);
+    ParquetMetaDataWriter::new(&mut bytes, &metadata)
+        .finish()
+        .unwrap();
+    let pin = DirectFilePin {
+        length: bytes.len() as u64,
+        sha256: crate::catalog::digest::sha256(&bytes),
+    };
+    (bytes, pin)
+}
+
+#[test]
+fn direct_parquet_rejects_external_offsets_before_delivery() {
+    let (bytes, pin) = external_group();
+    let direct = DirectParquet::open(
+        bytes,
+        pin,
+        &["id"],
+        DecodeBatchRows::default(),
+        ReadCancellation::default(),
+    );
+    assert!(
+        matches!(direct,Err(StorageError::Decode(message)) if message.contains("external column"))
+    );
+}
+
+#[test]
+fn table_file_rejects_external_offsets_on_ranged_and_eager_reads() {
+    let (bytes, _) = external_group();
+    crate::storage::test_allow_local_stores();
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("data.parquet"), bytes).unwrap();
+    let location =
+        crate::storage::parse_location(&format!("file://{}", dir.path().display())).unwrap();
+    let io = StorageIo::open(&location, None).unwrap();
+    for result in [
+        ParquetRows::open(&io, "data.parquet", &["id"]),
+        ParquetRows::open_all(&io, "data.parquet"),
+    ] {
+        assert!(
+            matches!(result,Err(StorageError::Decode(message)) if message.contains("external column"))
+        );
+    }
+}
