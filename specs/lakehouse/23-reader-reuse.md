@@ -1374,7 +1374,7 @@ authorization domain and read its `stats()`. Python exposes the same study throu
 `ReaderCache(..., validation_age_shadow=True).validation_age_stats()`. A new owner or study starts
 without observations.
 
-Version 1 covers completed provider validation probes on retained Parquet
+Version 1 covers attempted provider validation probes on retained Parquet
 data. The two independent windows start at the beginning of each successful
 probe that would have renewed that window. A hypothetical hit never extends
 the deadline. At exactly 300 or 600 seconds the corresponding window is
@@ -1385,8 +1385,11 @@ requests and handle-local hits are outside the denominator.
 
 `probes` and `failures` are real observations. `hits_300s` and `hits_600s`
 count successful probes that each hypothetical window would skip.
-`conflicts_300s` and `conflicts_600s` count failed probes that a window
-would also have skipped. Errors discard both anchors. Overlapping samples
+`conflicts_300s` and `conflicts_600s` count in-window attempts for which the provider
+reported denial or object absence. `inconclusive` counts other failed attempts,
+including cancellation before dispatch, transport errors and precondition
+errors (the storage API also uses these for incomplete response proof).
+They earn no hit or conflict credit. Every failure discards both anchors. Overlapping samples
 that cannot use the preceding completed observation clear both windows and
 increment `overlaps`. The observer drops its history when a new key would
 exceed 4,096 entries and increments `capacity_resets`. No keys, credentials
@@ -1407,6 +1410,23 @@ data must never disable the access check. Use 600 seconds only where the
 grant contract allows it and observed revisit intervals justify it. Continue
 resolving the current catalog pointer under its own policy. The shadow
 counters never authorize a read.
+
+**A commit inside the window.** For a current-head scan, the next statement
+resolves the catalog pointer even one second after the last scan. A reader
+already pinned to snapshot S1 keeps S1. If the head now names S2, follow
+S2's metadata, manifest list and delete membership. An immutable manifest
+that S2 carries forward can supply cached bytes after its applicable access
+and identity checks. A new manifest or data file needs its own read. An
+unreferenced file appearing in storage does not publish a snapshot. Never
+reuse S1's assembled scan inventory as though it were S2's.
+
+On the current automatic S3 path, the first observation of qualified manifest
+bytes fetches the body. A later independent opening can still send a one-byte
+GET for that body. `reuse_metadata = off` turns off cross-statement metadata
+reuse and can fetch the full body again. A future fixed access lease would
+bound how long a successful access check may be reused. The Parquet shadow
+does not change any manifest request. The [append fixture](../../src/test/lakehouse/fixtures/reader-reuse-smoke.py)
+exercises a catalog commit that carries one manifest forward and adds another.
 
 In a serial stock-FDW study on the same SF1 and SF10 tables as the
 source rig, a web-sales/date join reached 4 and 28 data validation probes

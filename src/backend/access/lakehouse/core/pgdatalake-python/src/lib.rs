@@ -225,6 +225,7 @@ impl ReaderCache {
             ("version", 1),
             ("probes", s.probes),
             ("failures", s.failures),
+            ("inconclusive", s.inconclusive),
             ("hits_300s", s.hits_300s),
             ("hits_600s", s.hits_600s),
             ("conflicts_300s", s.conflicts_300s),

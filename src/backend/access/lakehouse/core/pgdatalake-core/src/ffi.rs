@@ -3851,7 +3851,7 @@ pub extern "C" fn pg_datalake_instance_stop() {
     crate::reuse::ranges::instance::local::stop();
 }
 
-/// Start or end a backend-local diagnostic. An old handle keeps its detached observer.
+/// Start or end a backend-local diagnostic. Old handles hold weak references and cannot retain a detached observer.
 #[no_mangle]
 pub extern "C" fn pg_datalake_validation_age_enable(enabled: bool) {
     crate::reuse::ranges::set_shadow(enabled.then(crate::ValidationAgeShadow::default));

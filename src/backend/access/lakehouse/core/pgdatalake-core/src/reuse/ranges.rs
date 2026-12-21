@@ -813,7 +813,7 @@ impl Lease {
                 &tag,
                 start,
                 std::time::Instant::now(),
-                result.is_ok(),
+                validation_age::ProbeOutcome::classify(&result),
             );
         }
         match &result {

@@ -121,11 +121,12 @@ show_validation_age_stats(void)
 	if (!pg_datalake_validation_age_stats(&s))
 		return "{}";
 	return psprintf("{\"version\":1,\"probes\":" UINT64_FORMAT
-					",\"failures\":" UINT64_FORMAT ",\"hits_300s\":" UINT64_FORMAT
+					",\"failures\":" UINT64_FORMAT ",\"inconclusive\":" UINT64_FORMAT
+					",\"hits_300s\":" UINT64_FORMAT
 					",\"hits_600s\":" UINT64_FORMAT ",\"conflicts_300s\":" UINT64_FORMAT
 					",\"conflicts_600s\":" UINT64_FORMAT ",\"overlaps\":" UINT64_FORMAT
 					",\"capacity_resets\":" UINT64_FORMAT "}",
-					s.probes, s.failures, s.hits_300s, s.hits_600s,
+					s.probes, s.failures, s.inconclusive, s.hits_300s, s.hits_600s,
 					s.conflicts_300s, s.conflicts_600s, s.overlaps, s.capacity_resets);
 }
 

@@ -4,18 +4,38 @@ use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
 /// Counts for one observer. A hit is a successful probe inside a modeled
-/// window. A conflict is a failed probe that the window would have skipped.
+/// window. A conflict is a confirmed provider refusal inside that window.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ValidationAgeStats {
     pub probes: u64,
     pub failures: u64,
+    pub inconclusive: u64,
     pub hits_300s: u64,
     pub hits_600s: u64,
     pub conflicts_300s: u64,
     pub conflicts_600s: u64,
     pub overlaps: u64,
     pub capacity_resets: u64,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum ProbeOutcome {
+    Verified,
+    Refused,
+    Inconclusive,
+}
+
+impl ProbeOutcome {
+    pub(super) fn classify(result: &Result<(), super::StorageError>) -> Self {
+        use super::StorageError;
+        match result {
+            Ok(()) => Self::Verified,
+            Err(StorageError::ReadDenied(_) | StorageError::NotFound(_)) => Self::Refused,
+            // Precondition also represents missing or malformed response proof.
+            Err(_) => Self::Inconclusive,
+        }
+    }
 }
 
 /// Bounded counterfactual for one host authorization domain. No read path consults its answers.
@@ -64,7 +84,7 @@ impl ValidationAgeShadow {
         tag: &Arc<str>,
         start: Instant,
         end: Instant,
-        ok: bool,
+        outcome: ProbeOutcome,
     ) {
         let mut study = self
             .0
@@ -72,7 +92,9 @@ impl ValidationAgeShadow {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let Study { entries, stats } = &mut *study;
         stats.probes += 1;
-        stats.failures += u64::from(!ok);
+        let verified = outcome == ProbeOutcome::Verified;
+        stats.failures += u64::from(!verified);
+        stats.inconclusive += u64::from(outcome == ProbeOutcome::Inconclusive);
         // A sample can complete out of order. Give overlapping observations
         // no savings credit and discard both anchors until a serial success.
         if let Some(entry) = entries.get_mut(&id).filter(|entry| start < entry.end) {
@@ -107,13 +129,13 @@ impl ValidationAgeShadow {
             let valid = entry.anchors[i]
                 .is_some_and(|anchor| start.duration_since(anchor) < Duration::from_secs(seconds));
             if valid {
-                if ok {
+                if verified {
                     *hits += 1;
-                } else {
+                } else if outcome == ProbeOutcome::Refused {
                     *conflicts += 1;
                 }
             }
-            if !ok {
+            if !verified {
                 entry.anchors[i] = None;
             } else if !valid {
                 entry.anchors[i] = Some(start);
