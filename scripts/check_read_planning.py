@@ -260,6 +260,18 @@ QUALIFIER_WORD = r"(?:const|volatile|restrict|_Atomic)\b"
 TYPE_QUALIFIER = rf"(?:{QUALIFIER_WORD}\s*)*"
 READ_COST_TYPE = r"\b(?:struct\s+)?LakehouseReadCost\b"
 READ_COST_TYPE_RE = re.compile(READ_COST_TYPE)
+# C11 Annex D.1 (WG14 N1570), BMP identifier continuation ranges. D.2
+# restricts only initial characters, not a character bordering a type name.
+C11_IDENTIFIER_BMP = (
+    (0x00A8, 0x00A8), (0x00AA, 0x00AA), (0x00AD, 0x00AD), (0x00AF, 0x00AF),
+    (0x00B2, 0x00B5), (0x00B7, 0x00BA), (0x00BC, 0x00BE), (0x00C0, 0x00D6),
+    (0x00D8, 0x00F6), (0x00F8, 0x00FF), (0x0100, 0x167F), (0x1681, 0x180D),
+    (0x180F, 0x1FFF), (0x200B, 0x200D), (0x202A, 0x202E), (0x203F, 0x2040),
+    (0x2054, 0x2054), (0x2060, 0x206F), (0x2070, 0x218F), (0x2460, 0x24FF),
+    (0x2776, 0x2793), (0x2C00, 0x2DFF), (0x2E80, 0x2FFF), (0x3004, 0x3007),
+    (0x3021, 0x302F), (0x3031, 0x303F), (0x3040, 0xD7FF), (0xF900, 0xFD3D),
+    (0xFD40, 0xFDCF), (0xFDF0, 0xFE44), (0xFE47, 0xFFFD),
+)
 AGGREGATE_BODY = re.compile(r"\b(?:struct|union)(?:\s+[^\W\d]\w*)?\s*\{")
 READ_COST_DECLARATOR = rf"{READ_COST_TYPE}\s*{TYPE_QUALIFIER}(?:\(\s*)*(?!{QUALIFIER_WORD})(\w+)(?:\s*\))*"
 READ_COST_DECL = re.compile(READ_COST_DECLARATOR)
@@ -507,10 +519,24 @@ def whole_identifier(code, match):
     return whole_identifier_span(code, match.start(), match.end())
 
 
-def whole_identifier_span(code, start, end):
-    def continues(char):
-        return char == '$' or ('A' + char).isidentifier()
+def identifier_continues(char):
+    return char == '$' or ('A' + char).isidentifier()
 
+
+def c11_identifier_continues(char):
+    """Also recognize the C11 continuations outside Python's Unicode XID set."""
+    if identifier_continues(char):
+        return True
+    point = ord(char)
+    if point < 0x80:
+        return False
+    if point >= 0x10000:
+        return point <= 0xEFFFD and (point & 0xFFFF) <= 0xFFFD
+    index = bisect.bisect_right(C11_IDENTIFIER_BMP, (point, 0xFFFF)) - 1
+    return index >= 0 and point <= C11_IDENTIFIER_BMP[index][1]
+
+
+def whole_identifier_span(code, start, end, continues=identifier_continues):
     return not ((start and continues(code[start - 1]))
                 or (end < len(code) and continues(code[end])))
 
@@ -519,7 +545,7 @@ def read_cost_type_is_whole(code, match):
     """A type-bearing match can include qualifiers, names and initializers."""
     name = 'LakehouseReadCost'
     start = code.index(name, match.start(), match.end())
-    return whole_identifier_span(code, start, start + len(name))
+    return whole_identifier_span(code, start, start + len(name), c11_identifier_continues)
 
 
 def core_name_tokens(code, patterns):
@@ -825,7 +851,8 @@ def check_macros(name, code, problems, model_names, setters=True):
             continue  # A leading universal character name is diagnosed separately.
         macro_name, parameters, body = declaration.groups()
         where = f"{name}:{line}"
-        if any(whole_identifier(body, token) for token in READ_COST_TYPE_RE.finditer(body)):
+        if any(whole_identifier_span(body, token.start(), token.end(), c11_identifier_continues)
+               for token in READ_COST_TYPE_RE.finditer(body)):
             problems.append(f"{where}: a macro names the LakehouseReadCost type; spell the model type directly")
         if macro_name in model_names:
             problems.append(f"{where}: a macro is named like the model's {macro_name}; a use "
