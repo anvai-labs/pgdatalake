@@ -1660,6 +1660,37 @@ exercise cancellation at the final snapshot and independent grants.
 The SQL scans still use their existing paths. End-to-end helper rescans,
 managed overlays and per-file telemetry remain gates before activation.
 
+### Remembering the statement's parallel plan (S4p)
+
+A serial managed scan can sit beside a Gather. A staged row, a
+suspended portal or an executor decision can keep the whole run local.
+The absence of launched workers cannot turn that original plan into a
+serial statement for helper admission.
+
+At [managed scan initialization](../../../src/backend/access/lakehouse/managed_scan.c)
+classify the original statement and node together, before the executor
+run hook can suppress workers. Keep the answer on the execution
+state across pulls and rescans. For a local run, clear `parallelModeNeeded`
+only on a shallow copy of the statement header in the query context.
+Restore the `QueryDesc` pointer even on error. The executor state and
+recursive executions of the same cached plan retain the original flag.
+Capture alone opens no file and reserves no helpers. A future SQL
+caller must pass that saved decision at first demand.
+
+The [permit check](../../../src/backend/access/lakehouse/scan_helper_admission.c)
+accepts only an explicitly serial classification. A missing statement or
+node fails closed. The existing checks for a parallel worker or active
+parallel mode remain in force. When `lakehouse.scan_helpers` is positive,
+`EXPLAIN (ANALYZE, VERBOSE)` reports `Lakehouse Helper Plan` on managed
+custom scans. It describes the original plan only. SQL helper execution
+remains disabled.
+
+The [admission fixture](../../../src/test/lakehouse/fixtures/scan-helper-admission.c)
+masks the statement flag after classification and checks the actual
+permit count. The [managed SQL fixture](../../../src/test/lakehouse/fixtures/managed-parallel-check.py)
+exercises mixed plans, staged rows with zero workers, recursive generic plans,
+LIMIT 0 and suspended portals with helpers requested.
+
 ### Decision evidence
 
 Independently verify row bags or ordered results and SQL types. Include

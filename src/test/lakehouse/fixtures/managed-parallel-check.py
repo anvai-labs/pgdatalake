@@ -291,6 +291,19 @@ def exercise(db, directory):
                         "result_matches_serial": actual == serial,
                         "pushed_result_matches_serial": pushed == serial_pushed})
 
+        # The helper plan describes the original execution, regardless of
+        # how many workers actually ran. A serial plan still needs all the
+        # non-planner admission checks before it could start a helper.
+        helper_on = "SET lakehouse.scan_helpers = 2; "
+        verbose = "EXPLAIN (ANALYZE, VERBOSE, COSTS OFF, TIMING OFF, SUMMARY OFF) "
+        helper_field = "Lakehouse Helper Plan"
+        assert helper_field not in sql(db, SERIAL + verbose + SCAN)
+        assert helper_field not in sql(db, SERIAL + helper_on + "EXPLAIN (VERBOSE) " + SCAN)
+        prepared = sql(db, SERIAL + helper_on + "SET plan_cache_mode = force_generic_plan; "
+                       "PREPARE scan_plan AS " + SCAN + "; " +
+                       verbose + "EXECUTE scan_plan; " + verbose + "EXECUTE scan_plan")
+        assert prepared.count(helper_field + ": serial") == 2, prepared
+
         # 1e. #177's plan-time lakehouse.skip_file_head travels with the
         #     exported plan, both ways. On, the default (spec 23 §9), no
         #     process sends a HEAD for a data file. Off in the leader, a HEAD
@@ -363,18 +376,14 @@ def exercise(db, directory):
                      "SET min_parallel_table_scan_size = 0; ")
         small_route = f"/v1/enrolled/namespaces/{db}/tables/eventssmall"
 
-        def analyzed(statement):
-            return sql(db, realistic + statement.replace(
-                "SELECT count(*)", "EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF) SELECT count(*)"))
-
         def small_loads():
             return sum(1 for (m, p) in calls if m == "GET" and p == small_route)
 
         def assert_mixed_plan(plan):
             assert "Gather" in plan, plan
-            assert any(re.search(r"Parallel Custom Scan \(LakehouseManagedScan\) on events\b", line)
+            assert any(re.search(r"Parallel Custom Scan \(LakehouseManagedScan\) on (?:public\.)?events\b", line)
                        for line in plan.splitlines()), plan
-            assert any(re.search(r"(?<!Parallel )Custom Scan \(LakehouseManagedScan\) on eventssmall\b", line)
+            assert any(re.search(r"(?<!Parallel )Custom Scan \(LakehouseManagedScan\) on (?:public\.)?eventssmall\b", line)
                        for line in plan.splitlines()), plan
 
         non_aware_serial = sql(db, SERIAL + non_aware)
@@ -397,7 +406,8 @@ def exercise(db, directory):
 
         planned = planning_loads(realistic + nested, beside, (small_route,))
         before = small_loads()
-        non_aware_analyzed = analyzed(non_aware)
+        non_aware_analyzed = sql(db, realistic + nested + helper_on + verbose + beside)
+        assert non_aware_analyzed.count(helper_field + ": parallel") == 2, non_aware_analyzed
         launched = re.search(r"Workers Launched: (\d+)", non_aware_analyzed)
         assert launched and int(launched.group(1)) >= 1, non_aware_analyzed
         assert small_loads() - before == planned, \
@@ -419,10 +429,46 @@ def exercise(db, directory):
             for settings in (SERIAL, realistic):
                 assert sql(db, settings + nested + "BEGIN; " + staged + beside + "; ROLLBACK;") == want, \
                     (staged, settings)
-            staged_plan = sql(db, realistic + nested + "BEGIN; " + staged +
-                              "EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF) " + beside + "; ROLLBACK;")
+            staged_plan = sql(db, realistic + nested + helper_on + "BEGIN; " + staged +
+                              verbose + beside + "; ROLLBACK;")
+            assert staged_plan.count(helper_field + ": parallel") == 2, staged_plan
             assert_mixed_plan(staged_plan)
             assert "Workers Launched: 0" in staged_plan, (staged, staged_plan)
+
+        # Re-enter the same generic plan while a staged row keeps the
+        # outer execution local. The serial sibling must still see Gather's
+        # original statement flag, even during the outer run hook.
+        recursive = sql(db, realistic + nested + helper_on + f"""
+            SET plan_cache_mode = force_generic_plan;
+            BEGIN;
+            CREATE FUNCTION explain_nested(reenter boolean) RETURNS text
+            LANGUAGE plpgsql PARALLEL RESTRICTED AS $body$
+            DECLARE
+                line record;
+                result text := '';
+            BEGIN
+                IF reenter THEN
+                    FOR line IN EXECUTE '{verbose}EXECUTE mixed(false)' LOOP
+                        result := result || chr(10) || line."QUERY PLAN";
+                    END LOOP;
+                END IF;
+                RETURN result;
+            END;
+            $body$;
+            PREPARE mixed(boolean) AS
+                SELECT count(*), explain_nested($1)
+                FROM events a JOIN eventssmall s ON a.label = s.label;
+            {into_serial}
+            {verbose}EXECUTE mixed(false);
+            EXECUTE mixed(true);
+            SELECT generic_plans, custom_plans FROM pg_prepared_statements WHERE name = 'mixed';
+            ROLLBACK;
+        """)
+        assert recursive.endswith("3|0"), recursive
+        assert recursive.count("Workers Planned: 2") == 2, recursive
+        assert recursive.count("Workers Launched: 0") == 2, recursive
+        assert recursive.count(helper_field + ": parallel") == 4, recursive
+        receipt["nested_generic_plan_preserves_parallel_class"] = True
 
         # 1c2a. SQL DECLARE does not request a parallel plan. Check the cursor
         #      returns the same count, not when it opens the scan (see 1c8).
@@ -437,7 +483,7 @@ def exercise(db, directory):
         for settings in (realistic, SERIAL):
             baseline = planning_loads(settings + nested, limit0, (small_route,))
             before = small_loads()
-            sql(db, settings + nested + limit0)
+            sql(db, settings + nested + helper_on + limit0)
             assert small_loads() - before == baseline, \
                 ("LIMIT 0 must not add a serial-table catalog load", settings, small_loads() - before, baseline)
 
@@ -691,7 +737,7 @@ def exercise(db, directory):
         # 1c7. A row-limited portal over that plan executes locally, one
         #      Execute at a time. The unattached arm is never evaluated;
         #      check total cardinality and suspension/completion behavior.
-        portal_options = (PORTAL_PARALLEL_OPTIONS +
+        portal_options = (PORTAL_PARALLEL_OPTIONS + " -c lakehouse.scan_helpers=2" +
                           " -c enable_hashjoin=off -c enable_mergejoin=off")
         portal_rows = ("SELECT coalesce(a.score, 0) FROM events a JOIN eventssmall s "
                        "ON a.label = s.label WHERE s.label = 'g0' AND (CASE WHEN s.score < 0 THEN "
@@ -717,7 +763,7 @@ def exercise(db, directory):
         #      catalog GET marks the serial arm's open. Observe Bind as well
         #      as each Execute so a prior open cannot be hidden by resetting
         #      the counter.
-        arm_options = (PORTAL_PARALLEL_OPTIONS + " -c min_parallel_index_scan_size=0"
+        arm_options = (PORTAL_PARALLEL_OPTIONS + " -c min_parallel_index_scan_size=0 -c lakehouse.scan_helpers=2"
                        " -c lakehouse.stats_source=recorded -c lakehouse.reuse_scope=off")
         arm_settings = "SET lakehouse.stats_source = 'recorded'; SET lakehouse.reuse_scope = off; " + PARALLEL
         union_rows = ("(SELECT a.score FROM events a WHERE a.label = 'g0' LIMIT 5) "

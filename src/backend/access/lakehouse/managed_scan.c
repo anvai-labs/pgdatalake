@@ -45,6 +45,7 @@
 #include "lakehouse_fdw.h"
 #include "lakehouse_tableam.h"
 #include "read_planning.h"
+#include "scan_helper_admission.h"
 
 static set_rel_pathlist_hook_type prev_set_rel_pathlist_hook = NULL;
 static bool lakehouse_managed_scan_registered = false;
@@ -89,6 +90,7 @@ typedef struct LakehouseManagedScanState
 
 	/* parallel execution (spec 22 follow-up Slice 2) */
 
+	LakehouseHelperPlan helper_plan;
 	LakehouseManagedShared *shared; /* DSM state, once the plan is parallel */
 	char	   *plan_json;		/* leader: its exported plan */
 
@@ -938,6 +940,12 @@ lakehouse_managed_begin_custom_scan(CustomScanState *node,
 	LakehouseManagedScanState *state = (LakehouseManagedScanState *) node;
 	CustomScan *cscan = (CustomScan *) node->ss.ps.plan;
 
+	/*
+	 * The run hook can suppress worker launch for the entire statement,
+	 * including this scan's serial siblings. Keep the original decision on
+	 * the executor state, never on the cached plan.
+	 */
+	state->helper_plan = lakehouse_scan_helper_plan(estate->es_plannedstmt, &cscan->scan.plan);
 	state->pred_json = strVal(linitial(cscan->custom_private));
 	state->projection_attrs = (List *) lsecond(cscan->custom_private);
 	state->cut_candidate = boolVal(lthird(cscan->custom_private));
@@ -1067,6 +1075,13 @@ lakehouse_managed_explain_custom_scan(CustomScanState *node,
 	uint64		files_pruned = 0;
 	int			projected = 0;
 
+	if (es->analyze && es->verbose)
+	{
+		const char *plan = lakehouse_scan_helper_plan_name(state->helper_plan);
+
+		if (plan)
+			ExplainPropertyText("Lakehouse Helper Plan", plan, es);
+	}
 	if (state->pred_json != NULL && state->pred_json[0] != '\0')
 		ExplainPropertyText(state->cut_candidate
 							? "Lakehouse Cut Pruning Candidate" : "Lakehouse Pushdown",
@@ -1333,8 +1348,7 @@ lakehouse_managed_open_scan(LakehouseManagedScanState *state, EState *estate)
  *
  * A statement that may not runs WITHOUT parallelism for this execution: core
  * executes the plan's local copy in the leader alone, exactly as it does for
- * a resumed portal.  The cached plan itself is untouched (the flag is
- * restored after the run).
+ * a resumed portal.  Only the running QueryDesc sees the override.
  *
  * A statement that may has every serial managed CustomScan of its main plan
  * opened first (lakehouse_managed_open_serial_scans): its begin does the
@@ -1518,7 +1532,6 @@ lakehouse_managed_exec_run(QueryDesc *queryDesc, ScanDirection direction,
 {
 	PlannedStmt *pstmt = queryDesc->plannedstmt;
 	LakehouseManagedRunOpen run_open;
-	bool		saved;
 
 	/*
 	 * standard_ExecutorRun enters parallel mode only for the complete
@@ -1541,13 +1554,19 @@ lakehouse_managed_exec_run(QueryDesc *queryDesc, ScanDirection direction,
 
 	if (lakehouse_managed_plan_needs_serial(queryDesc->planstate, NULL))
 	{
+		PlannedStmt *local;
+
 		/*
-		 * standard_ExecutorRun reads parallelModeNeeded once, before it
-		 * enters parallel mode; cleared for this run, the Gather launches no
-		 * workers and the leader executes the plan alone.
+		 * standard_ExecutorRun checks the QueryDesc before entering parallel
+		 * mode.  A nested EXECUTE can reuse the same cached statement during
+		 * this run, so even a temporary edit of the original would hide its
+		 * parallel flag.  Copy just the header for this query and leave the
+		 * executor state's original plan and the shared plan tree alone.
 		 */
-		saved = pstmt->parallelModeNeeded;
-		pstmt->parallelModeNeeded = false;
+		local = MemoryContextAlloc(queryDesc->estate->es_query_cxt, sizeof(*local));
+		*local = *pstmt;
+		local->parallelModeNeeded = false;
+		queryDesc->plannedstmt = local;
 		PG_TRY();
 		{
 			if (prev_exec_run_hook)
@@ -1557,7 +1576,7 @@ lakehouse_managed_exec_run(QueryDesc *queryDesc, ScanDirection direction,
 		}
 		PG_FINALLY();
 		{
-			pstmt->parallelModeNeeded = saved;
+			queryDesc->plannedstmt = pstmt;
 		}
 		PG_END_TRY();
 		return;

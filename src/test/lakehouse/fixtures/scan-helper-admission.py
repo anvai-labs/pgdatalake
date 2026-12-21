@@ -107,6 +107,8 @@ def check(bindir, module):
                   "AS %s, 'probe_opens' LANGUAGE C STRICT", (str(module),))
         a.execute("CREATE FUNCTION probe_finish(boolean) RETURNS boolean "
                   "AS %s, 'probe_finish' LANGUAGE C STRICT", (str(module),))
+        a.execute("CREATE FUNCTION probe_plan(boolean, boolean) RETURNS int "
+                  "AS %s, 'probe_plan' LANGUAGE C STRICT", (str(module),))
         first.commit()
         check_opens(params, a, b, first.get_backend_pid(), log)
         expect(a, "(5,16,postmaster)", "SELECT ROW(setting, boot_val, context)::text "
@@ -122,6 +124,10 @@ def check(bindir, module):
         a.execute("RESET max_parallel_workers_per_gather")
         expect(a, 0, "SELECT probe_helpers(0, false, false)")
         expect(a, 0, "SELECT probe_helpers(10, true, false)")
+        expect(a, 0, "SELECT probe_plan(true, false)")
+        expect(a, 0, "SELECT probe_plan(false, true)")
+        expect(a, 0, "SELECT probe_plan(true, true)")
+        expect(a, 1, "SELECT probe_plan(false, false)")
         expect(a, True, "SELECT probe_release()")
         acquire(a, "independent", 2, 2)
         expect(a, True, "SELECT probe_finish(false)")
