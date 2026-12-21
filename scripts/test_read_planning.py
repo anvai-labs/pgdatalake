@@ -524,6 +524,46 @@ spool(double rows)
         self.write("managed_scan.c", MANAGED + "\n#define SAME(a, b) ((a) == (b) && (a) <= (b))\n")
         self.assertEqual(self.problems(), [])
 
+    def test_member_named_like_relation_is_not_a_model_input(self):
+        helper = ('\nstruct Holder { RelOptInfo *rel; };\nvoid\n'
+                  'probe(struct Holder box, struct Holder *ref)\n{\n\t%s\n}\n')
+        for statement in ('ref->rel->rows++;', 'ref-> rel->rows++;',
+                          'box. rel->pages = 1;', 'ref->\n\trel->tuples++;'):
+            with self.subTest(statement=statement):
+                self.write('managed_scan.c', MANAGED + helper % statement)
+                self.assertEqual(self.problems(), [])
+
+    def test_conditional_member_selector_cannot_hide_relation_write(self):
+        self.append('managed_scan.c', '\nstruct Holder { RelOptInfo *rel; };\nvoid\n'
+                    'probe(RelOptInfo *rel, struct Holder box)\n{\n'
+                    '#if MEMBER\n\tbox.\n#endif\n\trel->rows++;\n}\n')
+        self.assert_flagged('writes rel->rows, an input')
+
+    def test_selector_at_end_of_directive_is_not_a_member_token(self):
+        for selector in ('->', '.'):
+            for statement, field in (('rel->rows++;', 'rows'), ('++rel->tuples;', 'tuples')):
+                with self.subTest(selector=selector, statement=statement):
+                    original = '\t' + statement + '\n' + MADE
+                    directive = f'#define UNUSED_SELECTOR {selector}\n'
+                    self.write('managed_scan.c', MANAGED.replace(MADE, '\n' + original))
+                    control = self.problems()  # Preserve the diagnostic line numbers below.
+                    self.assertTrue(any(f'writes rel->{field}, an input' in p for p in control))
+                    self.write('managed_scan.c', MANAGED.replace(MADE, directive + original))
+                    self.assertEqual(self.problems(), control)
+
+    def test_decrement_before_comparison_is_not_a_member_selector(self):
+        helper = '\nvoid\nprobe(RelOptInfo *rel, long n)\n{\n\t(void) (%s);\n}\n'
+        for expression in ('n--> rel->rows++', 'n-- > rel->rows++'):
+            with self.subTest(expression=expression):
+                self.write('managed_scan.c', MANAGED + helper % expression)
+                self.assert_flagged('writes rel->rows, an input')
+
+    def test_adjacent_comparison_does_not_broaden_relation_matching(self):
+        self.append('managed_scan.c', '\nstruct Counter { int rows; };\nvoid\n'
+                    'probe(struct Counter *rel, int n)\n{\n'
+                    '\t(void) (n>rel->rows++);\n\t(void) (n-->rel->rows++);\n}\n')
+        self.assertEqual(self.problems(), [])
+
     def test_the_models_inputs_are_not_adjusted(self):
         partial = "\tif (lakehouse_read_partial_shape(rel, &shape))\n"
         for change, where, fragment in (
@@ -1760,6 +1800,40 @@ spool(double rows)
                 f"LakehouseReadCost cost {attribute} = {{0.0, 1.0}};\n"
                 "\t(void) lakehouse_read_cost(rel->rows, rel->pages);"))
             self.assert_flagged("builds a LakehouseReadCost by hand")
+
+    def test_model_cost_type_spelling_inside_an_identifier_is_not_a_type(self):
+        for face, source in (('managed_scan.c', MANAGED), ('fdw_plan.c', FDW)):
+            for type_name in ('q\u0301LakehouseReadCost', 'q$LakehouseReadCost',
+                              'q\u20ddLakehouseReadCost', 'q\u00a8LakehouseReadCost',
+                              'q\U0001f600LakehouseReadCost'):
+                with self.subTest(face=face, type_name=type_name):
+                    self.write(face, source + f'\ntypedef int {type_name};\nvoid\nprobe(void)\n'
+                               f'{{\n {type_name} value = {{0}};\n}}\n')
+                    problems = self.problems()
+                    self.write(face, source)
+                    self.assertEqual(problems, [])
+        self.append('managed_scan.c', '\nvoid\nprobe(void)\n{\n LakehouseReadCost value = {0};\n}\n')
+        self.assert_flagged('builds a LakehouseReadCost by hand', "probe: writes value ('value =')")
+
+    def test_macro_type_boundary_uses_c_continuations(self):
+        for face, source in (('managed_scan.c', MANAGED), ('fdw_plan.c', FDW)):
+            self.write(face, source + '\n#define LOOKALIKE q\u20ddLakehouseReadCost\n')
+            self.assertEqual(self.problems(), [])
+            for replacement in ('struct LakehouseReadCost', 'q\u20ddstruct LakehouseReadCost'):
+                with self.subTest(face=face, replacement=replacement):
+                    self.write(face, source + f'\n#define MODEL_TYPE_ALIAS(q\u20ddstruct) {replacement}\n')
+                    self.assert_flagged('a macro names the LakehouseReadCost type')
+                    self.write(face, source)
+            self.write(face, source)
+
+    def test_model_cost_lookalike_does_not_prove_a_price_source(self):
+        for type_name in ('q\u0301LakehouseReadCost', 'q\u20ddLakehouseReadCost'):
+            for params, declaration in ((f', {type_name} value', ''),
+                                        ('', f' {type_name} value = {{0}};\n')):
+                with self.subTest(parameter=bool(params), type_name=type_name):
+                    self.write('managed_scan.c', MANAGED + f'\ntypedef struct {{ double total_cost; }} {type_name};\n'
+                               f'void\nprobe(Path *p{params})\n{{\n{declaration} p->total_cost = value.total_cost;\n}}\n')
+                    self.assert_flagged('value is no LakehouseReadCost this function takes from the model')
 
     def test_combining_characters_remain_in_macro_and_declaration_names(self):
         name = "model_q\u0301_hook"

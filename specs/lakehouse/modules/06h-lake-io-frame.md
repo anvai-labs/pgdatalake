@@ -380,3 +380,12 @@ sections.
 bounded file emission and the visibility tests for CTAS, append and full
 overwrite. This extends the proposed F9 contract. Existing owners of
 transaction, publication and recovery remain unchanged.
+
+## F9 implementation status · 2026-12-21
+
+The [05d file encoder](05d-parquet-emission.md) is an internal part of
+group 5. It accepts ordered Arrow batches independently of the eventual
+Frame API. Group 5 still requires its host and conformance gates.
+[06k](06k-arrow-table-writes.md) owns table-action acceptance, including
+checks on failed attempts and pinned reads, before group 8F exposes
+Frame write operations.

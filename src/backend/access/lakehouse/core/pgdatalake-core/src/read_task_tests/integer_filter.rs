@@ -454,3 +454,52 @@ fn published_partition_proof_precedes_file_open_but_preserves_deletes() {
         assert_eq!(object_requests(&fixture, 0, LATER), []);
     }
 }
+
+#[test]
+fn helper_snapshots_prevent_late_pruning_and_keep_private_pruning_in_place() {
+    let fixture = SignedFixture::new(filter_objects(true), ProviderResponse::Available);
+    let mut read = fixture.plan(None).prepare_managed().unwrap();
+    let hint = ScanPredicate::PruningOnly(Box::new(ScanPredicate::Ge {
+        field: "prefix".into(),
+        value: json!(20),
+    }));
+    let before = read.plan().clone();
+    let tasks = read.plan().tasks.as_ptr();
+    let token = ReadCancellation::default();
+    let first = read.helper_read(&ReadCancellation::default()).unwrap();
+    let second = read.helper_read(&ReadCancellation::default()).unwrap();
+    drop(first);
+    assert!(
+        matches!(
+            read.restrict_coverage(hint.clone(), &token),
+            Err(StorageError::Config(_))
+        ),
+        "pruned an inventory with a live helper"
+    );
+    assert_eq!(read.plan(), &before);
+    assert_eq!(second.plan(), &before);
+    drop(second);
+    let cancelled = ReadCancellation::default();
+    cancelled.cancel();
+    assert!(matches!(
+        read.restrict_coverage(hint.clone(), &cancelled),
+        Err(StorageError::ReadInterrupted)
+    ));
+    assert_eq!(read.plan(), &before);
+    read.restrict_coverage(hint, &token).unwrap();
+    let plan = read.plan();
+    assert_eq!(plan.tasks.as_ptr(), tasks);
+    assert_eq!(plan.tasks, before.tasks[1..]);
+    // The manifest count includes the retained equality delete file.
+    assert_eq!(plan.delete_tasks, before.delete_tasks);
+    assert_eq!(
+        (plan.data_files, plan.files_after_pruning, plan.total_rows),
+        (1, 2, 3)
+    );
+    let next = read.helper_read(&ReadCancellation::default()).unwrap();
+    assert!(std::ptr::eq(plan, next.plan()));
+    assert_eq!(
+        next.plan().tasks[0].entry.data_file.file_path,
+        format!("{ROOT}/{LATER}")
+    );
+}

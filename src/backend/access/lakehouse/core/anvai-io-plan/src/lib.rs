@@ -2,6 +2,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod direct;
 pub mod parquet;
 
 use std::{num::NonZeroUsize, ops::Range};

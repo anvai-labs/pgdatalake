@@ -468,6 +468,7 @@ fn pool_delivers_every_signed_file_in_order_and_can_stop_after_one_batch() {
         workers: 2,
         batches: 2,
         bytes: BYTE_BUDGET,
+        caller_bytes: 0,
         execution_bytes: 0,
     };
     let mut pool = ScanPool::start(plan, limits).unwrap();
@@ -529,6 +530,7 @@ fn pool_cancels_a_held_get_before_the_response() {
             workers: 2,
             batches: 2,
             bytes: BYTE_BUDGET,
+            caller_bytes: 0,
             execution_bytes: 0,
         },
     )
@@ -575,6 +577,7 @@ fn opens_follow_demand_and_partial_grants_without_reusing_a_permit() {
             workers: 3,
             batches: 3,
             bytes: BYTE_BUDGET,
+            caller_bytes: 0,
             execution_bytes: 0,
         },
     )
@@ -632,6 +635,7 @@ fn a_held_open_keeps_its_grant_until_the_caller_cancels_and_joins() {
             workers: 2,
             batches: 2,
             bytes: BYTE_BUDGET,
+            caller_bytes: 0,
             execution_bytes: 0,
         },
     )
@@ -675,6 +679,7 @@ fn a_filtered_file_does_not_enable_speculative_opens() {
             workers: 3,
             batches: 3,
             bytes: BYTE_BUDGET,
+            caller_bytes: 0,
             execution_bytes: 0,
         },
     )
@@ -687,4 +692,31 @@ fn a_filtered_file_does_not_enable_speculative_opens() {
         pool.open(1, || false).unwrap();
     }
     assert!(matches!(pool.next_interruptible(|| false), Ok(Pull::End)));
+}
+
+#[test]
+fn helper_snapshots_keep_both_delete_kinds_after_session_exit_and_cancel_independently() {
+    let mut objects = fixture_objects(Some(7));
+    add_position_delete(&mut objects, 1);
+    let fixture = SignedFixture::new(objects, ProviderResponse::Available);
+    let read = fixture.plan(None).prepare_managed().unwrap();
+    let cancelled = ReadCancellation::default();
+    let options = ReadTaskOptions::default();
+    let first = HelperPlan::new(&read, &["score"], options, cancelled.clone()).unwrap();
+    let second = HelperPlan::new(&read, &["score"], options, ReadCancellation::default()).unwrap();
+    cancelled.cancel();
+    let mut serial = read.open_task(0, &["score"], options).unwrap();
+    let reference = serial.next_batch().unwrap().unwrap();
+    assert_eq!(reference.live_idx, [2]);
+    drop(serial);
+    drop(read);
+    assert!(matches!(
+        first.run_file(0, |_| panic!("cancelled scan emitted rows")),
+        Err(UnitError::Cancelled)
+    ));
+    drop(first);
+    let batches = collect(second, 0);
+    assert_eq!(batches.len(), 1);
+    assert_eq!(batches[0].live_idx, reference.live_idx);
+    assert_eq!(batches[0].start_abs, reference.start_abs);
 }

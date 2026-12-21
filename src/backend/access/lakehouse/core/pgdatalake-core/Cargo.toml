@@ -8,7 +8,7 @@ license.workspace = true
 
 [features]
 default = ["host-integration"]
-host-integration = ["rustix/net", "dep:libc"]
+host-integration = ["rustix/net", "dep:libc", "dep:anvai-io-writer"]
 
 [lints]
 workspace = true
@@ -21,6 +21,7 @@ crate-type = ["staticlib", "rlib"]
 
 [dependencies]
 anvai-io-plan = { path = "../anvai-io-plan" }
+anvai-io-writer = { path = "../anvai-io-writer", optional = true }
 tempfile = "3"
 serde = { version = "1", features = ["derive"] }
 # The staged row codec must round-trip every finite float bit pattern.

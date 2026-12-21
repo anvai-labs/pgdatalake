@@ -310,3 +310,48 @@ PostgreSQL's dynamic statistics provider owns table-wide estimates, its planning
 ## Superseded
 
 2026-12-17 · The pruning comparison ran six timed rounds over all six arm orders, and the profile comparison eight balanced rounds. RULES §10 caps a run at three timed samples per arm: pruning now runs the three cyclic orders, and profiling one balanced block of four, the named exception.
+
+## Direct Parquet input · 2026-12-21
+
+First embedded profile, one independently authorized in-memory object.
+The host grants **all physical rows**, funds the complete input and
+supplies an expected length and SHA-256 from trusted evidence. The
+Reader takes ownership of the byte vector, checks the pin before
+parsing the footer and retains the immutable bytes for the stream.
+No pathname, catalog, shared cache entry or table pin grants access.
+Reopening a replaced object requires fresh evidence. A checksum of
+untrusted input supplied alongside it cannot establish authorization.
+
+Use the shared physical Parquet batch decoder, ignore embedded Arrow
+schema hints, and expose a flat name projection in request order. An
+empty projection list here selects all fields. Reject ambiguous names,
+missing projections and unsupported types. Honor the existing decode
+batch setting and cancellation. A failed stream cannot resume. This
+profile avoids a second full copy for already resident jobs. It cannot
+prune remote transfers or bound the host's input allocation. Streaming
+remote admission, file-set selection and cross-open caching remain
+separate gates under [06e](06e-lake-io-transition.md).
+
+### One object per data-file handle · 2026-12-21
+
+Before decoding a direct file or table row file, reject a nonempty
+[Parquet column chunk path](https://github.com/apache/parquet-format/blob/master/src/main/thrift/parquet.thrift)
+in any row group, including a later or unprojected chunk. Relative
+offsets in another file can coincide with valid bytes in this object.
+Neither applying those offsets locally nor opening the referenced path
+is safe. A metadata summary needs a separate metadata role and grants
+for its data members. An absent or empty path names no other object.
+
+### Standalone set reads · 2026-12-21
+
+Use the [06e inventory](06e-lake-io-transition.md) and a fixed expected
+physical schema. Validate projection before loading. Open one resident
+file at a time through a host callback that checks the current grant even
+on a cache hit. Check its pin, full field list (including unselected
+columns) and footer count before delivery. Check decoded counts as well.
+Use the projected generation schema for the stream contract. Every returned
+batch must have that schema, including host-bound schema metadata. Never
+recover those annotations from a file's embedded Arrow schema.
+Stop permanently on cancellation, denied access, replacement or schema
+drift. The host owns in-flight callback cancellation and retained batches.
+An empty set issues no load. No listing or table fallback is permitted.

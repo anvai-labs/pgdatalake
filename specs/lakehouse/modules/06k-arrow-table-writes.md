@@ -190,3 +190,37 @@ queue peaks, spill, input/output bytes and files, logical commit and
 physical request counts, retries and [cost](08b-io-cost.md). Separate
 local fixtures, shared-storage runs and distributed evidence. Compare
 against client relay, ordinary server-side SQL and the one-lane control.
+
+## Implementation boundary · 2026-12-21
+
+[05d](05d-parquet-emission.md) provides the one-lane **file** component
+inside Anvai Lake I/O. The host can feed final Arrow batches directly
+and receive provisional Parquet files before input EOF. This is a
+prerequisite for gates 1 and 2 above. Neither gate is closed by a local
+file test. Next bind actual uploads to the authorized target and attempt,
+check the complete set of receipts, then qualify a filtered append.
+Keep fan-out, CTAS and overwrite behind their respective gates.
+
+Bulk immutable files need no second copy of each row in a Writer WAL.
+The host still owns durable operation identity, commit preconditions,
+unknown-outcome recovery and any required local transaction logging.
+One statement targeting one table has one publication decision across
+its files. Several CTAS statements do not acquire cross-table atomicity.
+
+### File selection cannot authorize a table action · 2026-12-21
+
+Follow the [06e adapter boundary](06e-lake-io-transition.md). A standalone
+Parquet output carries no target-table identity, manifest metrics or
+commit authority. Do not retry an unsuccessful Iceberg operation through
+the direct sink. A later Delta operation must establish its own version,
+mapping, feature and log-commit evidence even when its data files share
+the same encoder.
+
+### Export to standalone Parquet · 2026-12-21
+
+The logical export in [06e](06e-lake-io-transition.md) terminates in
+a direct dataset. Feed the writer only visible Arrow results after
+snapshot mapping, deletes and residuals. An Arrow relay is valid for
+qualification. Server-side CTAS must prove that same visibility with
+a deleted-row fixture before bypassing the relay. Creating an Iceberg
+table still requires its own metadata and catalog commit.

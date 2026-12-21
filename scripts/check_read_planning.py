@@ -258,8 +258,21 @@ PREFIX_COST_WRITE = re.compile(
     r"\s*(?:->|\.)\s*(startup_cost|total_cost)\b")
 QUALIFIER_WORD = r"(?:const|volatile|restrict|_Atomic)\b"
 TYPE_QUALIFIER = rf"(?:{QUALIFIER_WORD}\s*)*"
-READ_COST_TYPE = r"\b(?:struct\s+)?LakehouseReadCost\b"
-READ_COST_TYPE_RE = re.compile(READ_COST_TYPE)
+READ_COST_NAME = 'LakehouseReadCost'
+READ_COST_TYPE = rf"\b(?:struct\s+)?{READ_COST_NAME}\b"
+READ_COST_TOKEN = re.compile(rf"\b{READ_COST_NAME}\b")
+# C11 Annex D.1 (WG14 N1570), BMP identifier continuation ranges. D.2
+# restricts only initial characters, not a character bordering a type name.
+C11_IDENTIFIER_BMP = (
+    (0x00A8, 0x00A8), (0x00AA, 0x00AA), (0x00AD, 0x00AD), (0x00AF, 0x00AF),
+    (0x00B2, 0x00B5), (0x00B7, 0x00BA), (0x00BC, 0x00BE), (0x00C0, 0x00D6),
+    (0x00D8, 0x00F6), (0x00F8, 0x00FF), (0x0100, 0x167F), (0x1681, 0x180D),
+    (0x180F, 0x1FFF), (0x200B, 0x200D), (0x202A, 0x202E), (0x203F, 0x2040),
+    (0x2054, 0x2054), (0x2060, 0x206F), (0x2070, 0x218F), (0x2460, 0x24FF),
+    (0x2776, 0x2793), (0x2C00, 0x2DFF), (0x2E80, 0x2FFF), (0x3004, 0x3007),
+    (0x3021, 0x302F), (0x3031, 0x303F), (0x3040, 0xD7FF), (0xF900, 0xFD3D),
+    (0xFD40, 0xFDCF), (0xFDF0, 0xFE44), (0xFE47, 0xFFFD),
+)
 AGGREGATE_BODY = re.compile(r"\b(?:struct|union)(?:\s+[^\W\d]\w*)?\s*\{")
 READ_COST_DECLARATOR = rf"{READ_COST_TYPE}\s*{TYPE_QUALIFIER}(?:\(\s*)*(?!{QUALIFIER_WORD})(\w+)(?:\s*\))*"
 READ_COST_DECL = re.compile(READ_COST_DECLARATOR)
@@ -504,11 +517,35 @@ def writes_to(variable):
 
 def whole_identifier(code, match):
     """Regex word boundaries split identifiers at combining marks and GNU '$'."""
-    def continues(char):
-        return char == '$' or ('A' + char).isidentifier()
+    return whole_identifier_span(code, match.start(), match.end())
 
-    return not ((match.start() and continues(code[match.start() - 1]))
-                or (match.end() < len(code) and continues(code[match.end()])))
+
+def identifier_continues(char):
+    return char == '$' or ('A' + char).isidentifier()
+
+
+def c11_identifier_continues(char):
+    """Also recognize the C11 continuations outside Python's Unicode XID set."""
+    if identifier_continues(char):
+        return True
+    point = ord(char)
+    if point < 0x80:
+        return False
+    if point >= 0x10000:
+        return point <= 0xEFFFD and (point & 0xFFFF) <= 0xFFFD
+    index = bisect.bisect_right(C11_IDENTIFIER_BMP, (point, 0xFFFF)) - 1
+    return index >= 0 and point <= C11_IDENTIFIER_BMP[index][1]
+
+
+def whole_identifier_span(code, start, end, continues=identifier_continues):
+    return not ((start and continues(code[start - 1]))
+                or (end < len(code) and continues(code[end])))
+
+
+def read_cost_type_is_whole(code, match):
+    """A type-bearing match can include qualifiers, names and initializers."""
+    start = code.index(READ_COST_NAME, match.start(), match.end())
+    return whole_identifier_span(code, start, start + len(READ_COST_NAME), c11_identifier_continues)
 
 
 def core_name_tokens(code, patterns):
@@ -615,6 +652,22 @@ def is_postfix_increment(code, operator):
                                      or ends_in_control_keyword(before[:index]))
     word = re.search(r"\w+$", before)
     return bool(word and word.group() not in {"return", "case", "else", "do", "sizeof", "_Alignof", "__extension__"})
+
+
+def follows_member_selector(source, offset):
+    """Check the preceding source token without crossing a directive."""
+    while offset and source[offset - 1].isspace():
+        offset -= 1
+    if source.endswith('.', 0, offset):
+        return True
+    if not source.endswith('>', 0, offset):
+        return False
+    # C consumes pairs of '-' as '--' before the final '>'. In 'n-->' the
+    # final token is '>', not '->'.
+    start = offset - 1
+    while start and source[start - 1] == '-':
+        start -= 1
+    return (offset - 1 - start) % 2 == 1
 
 
 def prefix_cost_writes(code, offset=0):
@@ -798,7 +851,8 @@ def check_macros(name, code, problems, model_names, setters=True):
             continue  # A leading universal character name is diagnosed separately.
         macro_name, parameters, body = declaration.groups()
         where = f"{name}:{line}"
-        if any(whole_identifier(body, token) for token in READ_COST_TYPE_RE.finditer(body)):
+        if any(whole_identifier_span(body, token.start(), token.end(), c11_identifier_continues)
+               for token in READ_COST_TOKEN.finditer(body)):
             problems.append(f"{where}: a macro names the LakehouseReadCost type; spell the model type directly")
         if macro_name in model_names:
             problems.append(f"{where}: a macro is named like the model's {macro_name}; a use "
@@ -885,10 +939,13 @@ def declared_model_values(code, found, offset):
     for _, end, params, body_start, body in found.values():
         if body_start <= offset < end:
             body = without_decl_attributes(body, preserve_offsets=True)
-            scopes = [set(local_declarators(READ_COST_DECL, without_decl_attributes(params), ''))]
+            scopes = [set(local_declarators(READ_COST_DECL, without_decl_attributes(params), '',
+                                            type_is_whole=read_cost_type_is_whole))]
             cursor = 0
             while token := MODEL_SCOPE.search(body, cursor, offset - body_start):
                 cursor = token.end()
+                if token.group(1) and not read_cost_type_is_whole(body, token):
+                    continue
                 if token.group() not in ('{', '}'):
                     expires = loop_binding_end(body, token.start())
                     if expires is not None and expires <= offset - body_start:
@@ -928,6 +985,8 @@ def check_model_values(name, code, found, problems, *, header=False):
                          rf"({TYPE_QUALIFIER}{READ_COST_TYPE}\s*{TYPE_QUALIFIER})\)")
     if wrapped.search(code):
         def unwrap(match):
+            if not read_cost_type_is_whole(code, match):
+                return match.group()
             prefix = code[match.start():match.start(1)]
             return re.sub(r"[^\n]", " ", prefix) + match.group(1) + " "
         code = keep_cuts(wrapped.sub(unwrap, code), code)
@@ -937,6 +996,8 @@ def check_model_values(name, code, found, problems, *, header=False):
                   for body in AGGREGATE_BODY.finditer(initializers)]
     # A pointer first in a declaration does not make later declarators pointers.
     for pointer in re.finditer(rf"{READ_COST_TYPE}\s*{TYPE_QUALIFIER}(?:\(\s*)*\*", initializers):
+        if not read_cost_type_is_whole(initializers, pointer):
+            continue
         boundary = max(initializers.rfind(char, 0, pointer.start()) for char in ';{}')
         prefix = initializers[boundary + 1:pointer.start()]
         if prefix.count('(') > prefix.count(')'):
@@ -948,7 +1009,7 @@ def check_model_values(name, code, found, problems, *, header=False):
             problems.append(f"{name}:{line_of(code, pointer.start())}: declares more than one "
                             "LakehouseReadCost in one declaration; declare each on its own")
     for match in READ_COST_DECL.finditer(initializers):
-        if match.start() and ('A' + initializers[match.start() - 1]).isidentifier():
+        if not read_cost_type_is_whole(initializers, match):
             continue
         statement = code[max(code.rfind(char, 0, match.start()) for char in ";{}") + 1:match.start()]
         if any(start <= match.start() < end for start, end in aggregates):
@@ -978,14 +1039,16 @@ def check_model_values(name, code, found, problems, *, header=False):
         if len(split_top_level(code[match.start():end if end >= 0 else len(code)], ",")) > 1:
             problems.append(f"{name}:{line_of(code, match.start())}: declares more than one "
                             f"LakehouseReadCost in one declaration; declare each on its own")
-    for match in list(BAD_INIT.finditer(initializers)) + list(COMPOUND_LITERAL.finditer(code)):
+    hand_built = (match for text, pattern in ((initializers, BAD_INIT), (code, COMPOUND_LITERAL))
+                  for match in pattern.finditer(text) if read_cost_type_is_whole(text, match))
+    for match in hand_built:
         problems.append(f"{name}:{line_of(code, match.start())}: builds a "
                         f"LakehouseReadCost by hand; only {MODEL} (read_planning.c) "
                         f"makes one")
     for function, (_, _, params, _, body) in found.items():
         params = without_decl_attributes(params, preserve_offsets=True)
         body = without_decl_attributes(body, preserve_offsets=True)
-        for variable in local_declarators(READ_COST_DECL, params, body):
+        for variable in local_declarators(READ_COST_DECL, params, body, type_is_whole=read_cost_type_is_whole):
             for write in writes_to(variable).finditer(params + body):
                 op = 1 if write.group(1) else 2
                 if write.group(op) and follows_call_or_control(params + body, write.start(op)):
@@ -1000,6 +1063,9 @@ def check_model_values(name, code, found, problems, *, header=False):
 def check_face(name, code, problems, model_names):
     check_name_shapes(name, code, problems)
     check_macros(name, code, problems, model_names)
+    # For receiver lookbehind, a directive is a boundary, not whitespace
+    # or source tokens. Keep offsets aligned with the statement projection.
+    selector_source = DIRECTIVE.sub(lambda m: '#' * len(m.group()), code)
     code = without_macros(code)			# statements are judged without the macros
     for offset, kind, token in named_cost_tokens(code):
         problems.append(f"{name}:{line_of(code, offset)}: {kind} {token}; read costs "
@@ -1084,6 +1150,10 @@ def check_face(name, code, problems, model_names):
                             rf"({ASSIGNMENT}|\+\+|--)|(?:\+\+|--)[\s(]*{reference}"
                             rf"(rows|pages|tuples)\b)")
         for write in inputs.finditer(code):
+            # A namesake member is not the relation parameter. A selector
+            # separated from it by a directive may be conditionally absent.
+            if follows_member_selector(selector_source, write.start()):
+                continue
             # A postfix increment cannot be followed directly by another
             # identifier or a grouped lvalue. The prefix arm admits only these.
             receiver = code[write.start():write.end(3)] if write.group(3) else ""
@@ -1218,11 +1288,13 @@ def inside_parameter_list(body, offset):
     return prefix.count('(') > prefix.count(')')
 
 
-def local_declarators(pattern, params, body):
+def local_declarators(pattern, params, body, *, type_is_whole=None):
     """Function parameters and local declarations, excluding prototype arguments."""
     names = set()
     for text in (params, body):
         for declaration in pattern.finditer(text):
+            if type_is_whole is not None and not type_is_whole(text, declaration):
+                continue
             if not inside_parameter_list(text, declaration.start()):
                 names.add(declaration.group(1) if pattern.groups == 1 else declaration.groups())
     return sorted(names)

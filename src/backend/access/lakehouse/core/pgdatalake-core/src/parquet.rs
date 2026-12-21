@@ -34,6 +34,11 @@ use crate::read_profile::{self, ParquetRangePath};
 use crate::storage::{StorageError, StorageIo};
 
 mod coalescing;
+mod direct;
+pub use anvai_io_plan::direct::{DirectFilePin, DirectInventory, DirectLimits, DirectPart};
+pub use direct::{DirectParquet, DirectSetReader};
+#[cfg(test)]
+mod direct_tests;
 mod group_ranges;
 
 /// Bound the pull size, independently of compressed range windows and cache entries.
@@ -2774,6 +2779,86 @@ fn validate_read_field(
 
 type BatchReader = Box<dyn Iterator<Item = Result<RecordBatch, StorageError>> + Send>;
 
+/// Protocol adapters resolve names, evolution and delete keys first.
+/// The physical projection reads each selected root once in file order.
+struct PhysicalProjection {
+    roots: Vec<usize>,
+}
+
+impl PhysicalProjection {
+    fn new(mut roots: Vec<usize>) -> Self {
+        roots.sort_unstable();
+        roots.dedup();
+        Self { roots }
+    }
+
+    fn single_file_mask(&self, metadata: &ParquetMetaData) -> Result<ProjectionMask, StorageError> {
+        // Summary footers may refer to other files. The decoder would
+        // otherwise apply their offsets to this handle and return local
+        // values. Validate every group before any rows can escape.
+        if metadata
+            .row_groups()
+            .iter()
+            .flat_map(parquet::file::metadata::RowGroupMetaData::columns)
+            .any(|column| column.file_path().is_some_and(|path| !path.is_empty()))
+        {
+            return Err(StorageError::Decode(
+                "external column chunks require separate file grants".into(),
+            ));
+        }
+        Ok(ProjectionMask::roots(
+            metadata.file_metadata().schema_descr(),
+            self.roots.iter().copied(),
+        ))
+    }
+
+    fn batch_rows(
+        &self,
+        schema: &SchemaRef,
+        missing: bool,
+        rows: DecodeBatchRows,
+    ) -> DecodeBatchRows {
+        rows.for_projection(
+            missing,
+            self.roots.iter().map(|&i| schema.field(i).data_type()),
+        )
+    }
+
+    fn rank(&self, field: usize) -> usize {
+        self.roots
+            .binary_search(&field)
+            .expect("field index is in the selected set by construction")
+    }
+}
+
+// One physical byte decoder for whole objects. Each adapter binds its
+// projection and visibility before handing us physical column ordinals.
+fn file_batches(
+    builder: ParquetRecordBatchReaderBuilder<Bytes>,
+    columns: &PhysicalProjection,
+    cancellation: Option<&crate::storage::ReadCancellation>,
+) -> Result<BatchReader, StorageError> {
+    let projection = columns.single_file_mask(builder.metadata())?;
+    let builder = builder.with_projection(projection);
+    let mut reader = builder
+        .build()
+        .map_err(|e| StorageError::Decode(format!("parquet reader: {e}")))?
+        .map(|batch| batch.map_err(|e| StorageError::Decode(format!("parquet read: {e}"))));
+    let batches: BatchReader = if let Some(token) = cancellation.cloned() {
+        // Check cancellation on demand, including the pull that observes EOF.
+        Box::new(std::iter::from_fn(move || {
+            if let Err(error) = token.check() {
+                return Some(Err(error));
+            }
+            reader.next()
+        }))
+    } else {
+        let batches = reader.collect::<Result<Vec<_>, _>>()?;
+        Box::new(batches.into_iter().map(Ok))
+    };
+    Ok(batches)
+}
+
 enum BatchSource {
     Reading(BatchReader),
     Pruned(BatchReader, row_positions::SelectedRows),
@@ -3258,20 +3343,14 @@ impl ParquetRows {
             (own, None) => own,
         };
 
-        // The mask reads each physical field once in file order. Keep the
-        // requested output order and repeats in the column index maps below.
-        let mut physical_indices = read_field_indices.clone();
-        physical_indices.sort_unstable();
-        physical_indices.dedup();
-        ranged.io.decode_batch_rows = ranged.io.decode_batch_rows.for_projection(
+        let physical = PhysicalProjection::new(read_field_indices.clone());
+        ranged.io.decode_batch_rows = physical.batch_rows(
+            &arrow_schema,
             !missing.is_empty(),
-            physical_indices
-                .iter()
-                .map(|&index| arrow_schema.field(index).data_type()),
+            ranged.io.decode_batch_rows,
         );
         let io = &ranged.io;
-        let proj_mask =
-            ProjectionMask::roots(builder.parquet_schema(), physical_indices.iter().copied());
+        let proj_mask = physical.single_file_mask(builder.metadata())?;
         let (chunks, chunk_groups) = ranged.ahead.footer_start.get().map_or_else(
             || (Vec::new(), Vec::new()),
             |&end| projected_chunks_with_groups(builder.metadata(), &proj_mask, end),
@@ -3525,19 +3604,13 @@ impl ParquetRows {
             }))
         };
 
-        let rank = |field_idx: usize| -> usize {
-            physical_indices
-                .binary_search(&field_idx)
-                .expect("field index is in the selected set by construction")
-        };
-
         // a column's position in the masked batch: its own when the file
         // carries it, else the column `augment_batch` appends after the
         // file's columns, in `missing` order
-        let base = physical_indices.len();
+        let base = physical.roots.len();
         let null_columns = missing.len();
         let resolve = |name: &str| match read_names.iter().position(|n| n == name) {
-            Some(p) => rank(read_field_indices[p]),
+            Some(p) => physical.rank(read_field_indices[p]),
             None => {
                 base + missing
                     .iter()
@@ -3569,7 +3642,7 @@ impl ParquetRows {
             // the masked batch's fields (the file's, in its order), then
             // one field of the column's own type per absent name
             let mut fields = Vec::with_capacity(base + null_columns);
-            for &index in &physical_indices {
+            for &index in &physical.roots {
                 fields.push(arrow_schema.field(index).clone());
             }
             for (name, absence) in missing.iter().zip(&absent_as) {
@@ -3677,26 +3750,8 @@ impl ParquetRows {
             names.push(name.to_owned());
             columns.push(i);
         }
-        let projection = ProjectionMask::roots(builder.parquet_schema(), columns);
-        let builder = builder.with_projection(projection);
         let indices: Vec<usize> = (0..names.len()).collect();
-        let mut reader = builder
-            .build()
-            .map_err(|e| StorageError::Decode(format!("parquet reader: {e}")))?
-            .map(|batch| batch.map_err(|e| StorageError::Decode(format!("parquet read: {e}"))));
-        let batches: BatchReader = if let Some(token) = cancellation.cloned() {
-            // Decode only when the delete membership loop asks for another
-            // physical batch. This also checks after membership for the final batch.
-            Box::new(std::iter::from_fn(move || {
-                if let Err(error) = token.check() {
-                    return Some(Err(error));
-                }
-                reader.next()
-            }))
-        } else {
-            let batches = reader.collect::<Result<Vec<_>, _>>()?;
-            Box::new(batches.into_iter().map(Ok))
-        };
+        let batches = file_batches(builder, &PhysicalProjection::new(columns), cancellation)?;
         Ok(Self {
             num_rows_in_current: 0,
             batches: BatchSource::Reading(batches),
@@ -4084,6 +4139,7 @@ impl ParquetRows {
                         view.decimal_scale = i32::from(*scale);
                         view.i64s = i64s.into();
                     } else {
+                        drop(i64s);
                         view.kind = BatchKind::Rendered;
                         view.rendered = (0..nrows)
                             .map(|r| {
@@ -4156,7 +4212,7 @@ impl ParquetRows {
                         .as_any()
                         .downcast_ref::<arrow::array::StringArray>()
                         .expect("utf8");
-                    view.rendered.reserve(nrows);
+                    view.rendered.reserve_exact(nrows);
                     for r in 0..nrows {
                         let s = if view.nulls[r] != 0 { "" } else { a.value(r) };
                         if s.contains('\0') {
@@ -4184,7 +4240,7 @@ impl ParquetRows {
                         .as_any()
                         .downcast_ref::<arrow::array::LargeStringArray>()
                         .expect("large utf8");
-                    view.rendered.reserve(nrows);
+                    view.rendered.reserve_exact(nrows);
                     for r in 0..nrows {
                         let s = if view.nulls[r] != 0 { "" } else { a.value(r) };
                         if s.contains('\0') {
@@ -4634,26 +4690,28 @@ fn cell_from_arrow(col: &dyn arrow::array::Array, row: usize) -> CellValue {
     }
 }
 
+/// Exact UTF-8 length, including sign, leading zero and decimal point.
+pub(crate) fn decimal128_len(v: i128, scale: i8) -> usize {
+    let digits = v.unsigned_abs().checked_ilog10().unwrap_or(0) as usize + 1;
+    let scale = scale.max(0) as usize;
+    digits.max(scale + 1) + usize::from(scale > 0) + usize::from(v < 0)
+}
+
 /// Canonical decimal TEXT from an unscaled i128 and scale (trailing scale
 /// digits always shown: 12345/2 -> "123.45", -500/2 -> "-5.00").
 pub(crate) fn format_decimal128(v: i128, scale: i8) -> String {
-    let neg = v < 0;
-    let mut digits = v.unsigned_abs().to_string();
+    use std::fmt::Write;
+    let mut result = String::with_capacity(decimal128_len(v, scale));
     let scale = scale.max(0) as usize;
-    let body = if scale == 0 {
-        digits
-    } else {
-        while digits.len() <= scale {
-            digits.insert(0, '0');
-        }
-        let split = digits.len() - scale;
-        format!("{}.{}", &digits[..split], &digits[split..])
-    };
-    if neg {
-        format!("-{body}")
-    } else {
-        body
+    let width = scale + 1;
+    if v < 0 {
+        result.push('-');
     }
+    write!(result, "{:0width$}", v.unsigned_abs()).expect("writing to String");
+    if scale > 0 {
+        result.insert(result.len() - scale, '.');
+    }
+    result
 }
 
 /// `HH:MM:SS.<f-width>` from a time value in microseconds.
@@ -6799,6 +6857,23 @@ mod tests {
             }
         }
         assert_eq!(seen, vec!["a", "b", "d", "e"]);
+    }
+
+    #[test]
+    fn decimal_rendering_uses_one_exact_allocation_even_at_extremes() {
+        for (v, scale, expected) in [
+            (0, 2, "0.00"),
+            (-1, 5, "-0.00001"),
+            (12345, 2, "123.45"),
+            (-500, 2, "-5.00"),
+            (7, -1, "7"),
+            (i128::MIN, 0, "-170141183460469231731687303715884105728"),
+            (i128::MAX, 38, "1.70141183460469231731687303715884105727"),
+        ] {
+            let text = super::format_decimal128(v, scale);
+            assert_eq!(text, expected);
+            assert_eq!(text.capacity(), expected.len());
+        }
     }
 
     /// TDD anchor (M1 slice 21, conformance gate): decimal128 columns

@@ -733,6 +733,7 @@ fn helper(bytes: u64, run: impl Fn() + Send + Sync + 'static) -> crate::scan_hel
         1,
         crate::storage::ReadCancellation::default(),
         QueueLimits {
+            caller_bytes: 0,
             execution_bytes: bytes,
             workers: 1,
             batches: 1,

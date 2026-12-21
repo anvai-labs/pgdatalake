@@ -43,7 +43,7 @@
     },
     "member": {
       "reason": "A fixture member shares the input name after whitespace.",
-      "status": "deferred",
+      "status": "promoted",
       "edits": [
         {
           "file": "managed_scan.c",

@@ -1108,6 +1108,77 @@ These timings cover explicit pins and a serial reader. Total object-store
 cost and the effect of an access lease require separate measurements.
 [Execution receipt, plan evidence and result identities](modules/fixtures/pinned-q99-membership.json).
 
+#### Sparse and skewed keys under concurrent reads
+
+On the same 8,192 live rows, one integer column had a single duplicated key
+and another had 768 rows sharing one key. Both columns spanned 0–8191.
+For the hot key, one discriminator cycled over seven values and a second
+assigned the same value to every row of that key. The two discriminators
+had identical value histograms over the table. The outer count was 2 for
+the sparse key, 668 for the mixed hot key and 0 for the single-value hot
+key. Every reader matched its independent DuckDB result.
+The pinned Iceberg v2 fixture at snapshot 501 position-deleted a duplicate
+of row 512. A preflight read saw one copy. With the extra copy present,
+the sparse and mixed reference counts increased to 3 and 669.
+
+The stock PostgreSQL 19.0 FDW was preloaded on a disposable server. It used
+dynamic planning statistics, 4 MB `work_mem` per operation, hash memory
+multiplier 2, and zero parallel workers per gather. Reader sessions set
+`lakehouse.skip_file_head=on` to use the normal manifest-length file open
+and `lakehouse.instance_cache=off` with a 16 MB private range cache. One or two independent
+backends executed the same query. Each arm received one warmup, followed
+by three cyclic timed batches. Times below are median (min–max) batch wall
+milliseconds, from the first client starting to the last returning its rows.
+All timed two-reader intervals overlapped. The spill column reports batch
+temporary-file bytes with `auto`, from isolated database counter deltas.
+
+| Key | Local stats | Readers | Off | Auto | Force | Auto plan | Auto spill (bytes) |
+|---|---|---:|---:|---:|---:|---|---:|
+| sparse | fresh | 1 | 13.1 (13.0–13.6) | 12.6 (12.4–13.0) | 12.2 (12.1–12.3) | pairs | 0 |
+| sparse | fresh | 2 | 18.0 (17.7–18.7) | 18.4 (17.2–19.0) | 18.4 (17.9–20.1) | pairs | 0 |
+| sparse | analyzed | 1 | 15.0 (14.4–15.8) | 14.9 (13.9–15.1) | 13.5 (13.2–14.4) | pairs | 0 |
+| sparse | analyzed | 2 | 21.6 (20.8–21.8) | 21.0 (20.8–23.3) | 21.7 (21.0–22.8) | pairs | 0 |
+| hot mixed | fresh | 1 | 161.8 (161.4–172.9) | 167.4 (167.1–176.5) | 14.2 (12.4–14.2) | pairs | 31,485,796 |
+| hot mixed | fresh | 2 | 173.6 (169.9–175.2) | 172.4 (167.5–178.2) | 20.4 (19.4–20.4) | pairs | 62,971,592 |
+| hot mixed | analyzed | 1 | 230.4 (228.9–241.8) | 15.7 (14.4–18.7) | 14.5 (13.9–14.8) | grouped | 0 |
+| hot mixed | analyzed | 2 | 344.4 (312.9–426.2) | 40.5 (36.3–45.6) | 43.1 (36.3–74.3) | grouped | 0 |
+| hot single | fresh | 1 | 28.8 (27.9–30.2) | 29.3 (28.8–29.4) | 11.8 (11.7–12.7) | pairs | 0 |
+| hot single | fresh | 2 | 33.4 (31.1–35.0) | 33.9 (31.7–34.2) | 15.9 (15.4–17.1) | pairs | 0 |
+| hot single | analyzed | 1 | 70.6 (39.9–85.0) | 19.1 (12.2–25.1) | 12.5 (10.7–31.7) | grouped | 0 |
+| hot single | analyzed | 2 | 37.9 (35.7–58.5) | 17.3 (16.6–23.1) | 16.4 (16.3–22.2) | grouped | 0 |
+
+On a fresh table, `auto` kept the pair join for all three geometries.
+With two readers on the mixed hot key, forcing grouping reduced median
+batch time from 172.4 to 20.4 ms and eliminated 62,971,592 bytes of spill.
+After `ANALYZE`, `auto` selected grouping on both hot-key queries.
+The single-value hot key produced no unequal pairs; even the original
+join spilled zero bytes. The sparse-key timing ranges do not establish
+a general crossover.
+
+For the mixed hot key, two pair-plan readers issued 36 object GETs
+and received 204,318 object payload bytes. Two grouped readers issued
+34 GETs and received 202,948 bytes. The single-value control used 28
+and 26 GETs respectively. Every timed batch issued one REST catalog GET
+per reader and zero object HEADs or LISTs. These object counts include
+metadata, data and delete files.
+
+Keep automatic group selection opt-in. Row count and key bounds alone
+cannot distinguish the sparse and hot keys. The [paired planning check](#paired-group-estimates)
+below tests existing pin-bound statistics and accounts separately for
+collection, planning and execution.
+
+The [runner](../../scripts/perf/grouped_membership_matrix.py) uses the
+repository’s local REST and object fixture at base commit `b3065271134`
+with the response meter added alongside this receipt. The stock module
+SHA-256 was `2ef2e33090802ffba762bca537fa575107ddbff0ea8fd7390822acca959a796b`.
+DuckDB 1.4.4 supplied the result oracle; PyArrow 20.0.0 and Avro 1.10.2
+wrote the fixture. Run the script with the stock installation’s `--bindir`,
+installed FDW `--module`, and a CSV `--output`. The
+[batch receipt](modules/fixtures/grouped-membership-contention.csv) records
+warmups, results, plans, elapsed times, client overlap, spill and requests.
+Object bytes count accepted response payloads. Cloud compute, storage,
+network and request charges are unpriced for this local process and fixture.
+
 ### Paired group estimates
 
 The number of distinct keys and the frequency of each value do not
@@ -1121,6 +1192,130 @@ overflow but still counts as a success for group survival. All-NULL values
 contribute no success. The rank cutoff only falls, so a key present at EOF
 has been tracked since its first occurrence. Repeated rows and repeated
 files containing the same key give it no extra votes.
+
+**Pin-bound planning and request accounting.** A stock PostgreSQL 19.0
+experiment reused the 8,192 live rows above, with a UUID-scoped foreign
+server and an explicit table pin. Each command ran in a new backend with
+the FDW preloaded. A newly created relation had no paired evidence.
+Calling `refresh_distinct` before `ANALYZE` returned SQLSTATE 55000
+without contacting either origin. After `ANALYZE`, a two-column refresh
+provided the following inputs to the existing `auto` dispatcher.
+
+| Geometry | Equal-key comparisons | Unequal pairs, marginal / paired | Qualifying keys, marginal / paired | Plan, marginal / paired |
+|---|---:|---:|---:|---|
+| Sparse | 8,194 | 2 / 2 | 8,191 / 1 | pairs / grouped |
+| Hot, mixed values | 597,248 | 504,905 / 505,562 | 7,425 / 1 | grouped / grouped |
+| Hot, single value | 597,248 | 504,905 / 0 | 7,425 / 0 | grouped / grouped |
+
+The marginal and paired arms used the same refreshed columns, with
+`group_estimates` off and on respectively. DuckDB independently counted
+the comparisons, unequal pairs and qualifying keys. Every paired count
+matched on this small domain. All 21 planning-only EXPLAINs made zero
+catalog and object requests, including separate dynamic and recorded
+controls. Replacing the pair on the same key discarded the old pair.
+Appending one row made the previously single-valued hot key qualify on
+snapshot 502. Planning at that pin discarded the pair collected on 501.
+Execution returned 669 on the child and zero after restoring the parent,
+matching both oracle counts. The parent plan again used its stored pair.
+
+Collection and execution have separate costs. `ANALYZE` used 26 object
+GETs and two catalog GETs. Each subsequent pair refresh used 12 object
+GETs plus one catalog GET. With dynamic statistics, one matched execution
+per arm used the following object GET counts and response payloads.
+
+| Geometry | GETs, marginal / paired | Bytes, marginal / paired | Result count in both arms |
+|---|---:|---:|---:|
+| Sparse | 20 / 18 | 111,345 / 108,222 | 2 |
+| Hot, mixed values | 18 / 18 | 103,912 / 103,912 | 668 |
+| Hot, single value | 14 / 18 | 54,651 / 100,841 | 0 |
+
+For the single-value case, separate EXPLAIN ANALYZE runs showed that
+both plans scanned all producer rows. The marginal plan never opened
+the outer `signals` scan. The paired plan opened it and returned one
+row from that scan. Both queries returned the correct count of zero.
+An estimate of zero cannot authorize skipping the exact predicate.
+Keep paired refresh explicit and budgeted. Before promoting it, qualify
+a plan that checks the built membership set before opening an expensive
+outer scan, with nonempty controls and total request costs. There is no
+automatic fresh-table bootstrap from these measurements.
+
+The [replay](../../scripts/perf/grouped_membership_pair_evidence.py) uses
+the local HTTP and Iceberg fixtures at commit `a2b5c419f28`, DuckDB
+1.4.4, PyArrow 20.0.0 and Avro 1.10.2. The [phase receipt](modules/fixtures/grouped-membership-paired-planning.json)
+identifies the stock module, oracle counts, EXPLAIN inputs, observed
+requests and execution results. Client elapsed time includes connection and
+session setup for each command. No cloud launch, storage, network or
+billed request costs were observed.
+
+**Checking for an empty membership set before the outer scan.** The
+[scale replay](../../scripts/perf/pinned_membership_guard.py) holds the grouped
+producer, both positive membership consumers and the final aggregate fixed.
+One arm adds an uncorrelated `EXISTS` on the shared set to the outer WHERE.
+The ordinary q99 producer returns keys. An empty control restricts its
+input to one warehouse before applying `count(DISTINCT warehouse) > 1`.
+Both plans must still compute the aggregate. Its result on empty input is
+one row containing `(0, NULL, NULL)`.
+
+The stock PostgreSQL 19 FDW read the ten table pins from the earlier q99
+qualification through Lakekeeper and Garage. The running containers on the
+rig’s configured catalog and storage ports were inspected for this replay.
+The observed digests matched the [reference fixture](modules/fixtures/pinned-q99-membership.json)
+for Lakekeeper `quay.io/lakekeeper/catalog@sha256:2512eb398e30289b42259d9d24971a109619bd762ecb21b22c1d667d9e4bf0ed`
+and Garage `dxflrs/garage@sha256:fdb8272fcbe643eef830ee17874d5d4ed623a86501f1acbac8012583113b1c26`.
+Each scale used one backend, fresh foreign tables, dynamic statistics,
+a 256 MB backend cache and 4 MB `work_mem`. A dedicated HTTP observer counted signed object requests and
+response bytes, including validation reads. Catalog traffic, compute and
+cloud charges were outside its scope. After one warmup per arm, three
+timed pairs placed the grouped arm first, then the guarded arm, then the
+grouped arm. A 120-second statement timeout retired that arm for the case.
+Incomplete traces retain response counts and bytes
+by operation, HTTP status and signing status, including responses visible
+at cancellation. Attempts without an observed response are unmeasured.
+Separate EXPLAIN ANALYZE runs for completed arms
+recorded foreign scan loops, join rows and temporary blocks. The elapsed
+times include execution and fetching the result.
+
+| Scale and producer | Grouped median (min–max), s | With guard (min–max), s | Object GETs, grouped → guard |
+|---|---:|---:|---:|
+| SF1 q99 | 0.514 (0.501–0.527) | 4.392 (3.434–4.613) | 22 → 22 |
+| SF10 q99 | 3.418 (3.376–3.426) | warmup timed out at 120 s | 50 → 50 observed before cancellation |
+| SF1 empty control | 0.260 (0.260–1.302) | 0.255 (0.215–1.254) | 21 → 18 |
+| SF10 empty control | 0.738 (0.728–0.745) | 0.677 (0.671–0.690) | 48 → 45 |
+
+In every completed timed sample the signed object response bytes equaled
+the GET count. The observer saw zero HEADs or LISTs in those samples.
+All completed results matched the expected digest and PostgreSQL types.
+The timed-out warmup has neither a result nor a latency median. Latency
+on the empty controls is sensitive to run-to-run variation. Three fewer
+GETs per empty execution reproduced at both scales. At the repository’s
+[frozen S3 Standard GET rate](../../scripts/perf/aws-cost.md#price-snapshot-and-assumptions),
+three fewer GETs would save $1.20 per million such empty executions. This
+models only the observed successful object GETs. The local rig has no
+cloud allocation, billed launch interval, measured storage residency, or
+network tariff. Catalog requests, retries and full request attempts across
+setup, warmup, cancellation, profiles and teardown have incomplete coverage.
+Neither Spot nor On-Demand total cost or cost per correct result is known.
+
+At SF1 the ordinary producer returned 60,000 keys. Its guarded plan
+had an inner nested loop returning 240,000 rows. Both arms wrote 2,299
+temporary blocks and read the same object bytes. The SF10 grouped plan
+returned 600,000 producer keys. After the timeout, planning-only EXPLAIN
+estimated one row from each of two inner nested loops in the guarded plan.
+Their actual cardinalities on SF10 are unknown. On empty inputs the guarded plan checked
+the built set and skipped every outer foreign scan at both scales.
+
+Keep the general SQL guard out of the automatic rewrite. A next candidate
+is to check exact emptiness when the executor already builds the membership
+set before its probe. Qualify that path against the same nonempty inputs
+and require that it preserve their join order and latency. A zero estimate
+alone cannot skip an outer scan.
+
+The [SF1 receipt](modules/fixtures/membership-guard-sf1.json) and
+[SF10 receipt](modules/fixtures/membership-guard-sf10.json) record every
+sample and the separate profiles. The stock module was built at
+`b1e667abe7a` and the runner was synchronized to `109a31399c4`. The reader
+sources, fixture dependencies, q99 SQL and reference pins were identical
+across the two revisions.
 
 Let S count retained keys, P count successes and D be the refreshed key
 distinct estimate. Use P for an exact domain, including D = S = P = 0. For a truncated domain

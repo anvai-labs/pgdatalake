@@ -509,6 +509,7 @@ pub(crate) fn check_funded_output(
     let (file, batch) = err.pull(id).unwrap();
     assert_eq!((file, batch.start_abs, batch.live_count), (0, 17, 1));
     assert_eq!(batch.n_cols, expected_columns);
+    scan_helpers::check_caller_storage(id, true);
     check(true);
     // SAFETY: the handle is live and has not been advanced.
     unsafe {
@@ -539,7 +540,66 @@ pub(crate) fn check_failed_output(pool: crate::scan_helpers::ScanPool, check: im
     let mut err = Error::default();
     assert!(matches!(err.pull(id), Err(2)));
     assert!(err.text().contains("column"), "{}", err.text());
+    scan_helpers::check_caller_storage(id, false);
     check();
     assert!(matches!(err.pull(id), Err(2)));
     assert_eq!(err.stop(id), 0);
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn check_view_limit(pool: crate::scan_helpers::ScanPool, successes: usize, short: bool) {
+    let id = scan_helpers::register_output_test(pool);
+    let mut err = Error::default();
+    let mut out = PgDatalakeRowBatch::default();
+    for _ in 0..successes {
+        out = err.pull(id).unwrap().1;
+        scan_helpers::check_caller_storage(id, true);
+        assert_eq!(out.live_count, 1);
+        assert!(!out.live_idx.is_null());
+    }
+    for _ in 0..2 {
+        let mut file = 0;
+        // SAFETY: all outputs are disjoint writable locals. Reusing the
+        // previous result checks that refusal clears its pointers.
+        let status = unsafe {
+            pg_datalake_scan_helpers_next_batch(
+                id,
+                &raw mut file,
+                &raw mut out,
+                err.0.as_mut_ptr(),
+                err.0.len(),
+            )
+        };
+        scan_helpers::check_caller_storage(id, false);
+        assert_eq!(status, if short { 2 } else { 1 }, "view admission");
+        if short {
+            assert!(err.text().contains("view"), "{}", err.text());
+        }
+        assert_eq!(file, u64::MAX);
+        assert!(out.cols.is_null() && out.live_idx.is_null());
+        assert_eq!((out.rows, out.n_cols, out.live_count), (0, 0, 0));
+    }
+    assert_eq!(err.stop(id), 0);
+    assert_eq!(err.stop(id), 1);
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn cancel_live_view(
+    pool: crate::scan_helpers::ScanPool,
+    token: &ReadCancellation,
+    full: &std::sync::mpsc::Receiver<()>,
+) {
+    let id = scan_helpers::register_output_test(pool);
+    let mut err = Error::default();
+    assert!(err.pull(id).is_ok());
+    scan_helpers::check_caller_storage(id, true);
+    // The next batch now fills the only queue slot behind the live view.
+    full.recv_timeout(std::time::Duration::from_secs(5))
+        .unwrap();
+    token.cancel();
+    assert!(matches!(err.pull(id), Err(2)));
+    assert!(err.text().contains("cancelled"));
+    scan_helpers::check_caller_storage(id, false);
+    assert_eq!(err.stop(id), 0);
+    assert_eq!(err.stop(id), 1);
 }

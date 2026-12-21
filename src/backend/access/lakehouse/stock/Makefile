@@ -28,8 +28,8 @@ include $(PGXS)
 vpath %.c $(lake_dir)
 $(OBJS) $(OBJS:.o=.bc): $(header) $(addprefix $(lake_dir)/,lakehouse.h lakehouse_fdw.h batch_fill.h cte_pivot.h cte_pred_pushdown.h read_planning.h join_filter.h reader_quals.h)
 $(shlib): $(archive)
-$(header) $(archive) &: $(shell find $(lake_dir)/core/pgdatalake-core/src $(lake_dir)/core/anvai-io-plan/src -name '*.rs') \
-    $(lake_dir)/core/anvai-io-plan/Cargo.toml \
+$(header) $(archive) &: $(shell find $(lake_dir)/core/pgdatalake-core/src $(lake_dir)/core/anvai-io-plan/src $(lake_dir)/core/anvai-io-writer/src -name '*.rs') \
+    $(lake_dir)/core/anvai-io-writer/Cargo.toml $(lake_dir)/core/anvai-io-plan/Cargo.toml \
     $(lake_dir)/core/pgdatalake-core/Cargo.toml $(lake_dir)/core/Cargo.toml \
     $(lake_dir)/core/Cargo.lock $(lake_dir)/core/cbindgen.toml \
     $(lake_dir)/core/pgdatalake-core/src/reuse/inventory_defaults.json \

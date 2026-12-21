@@ -1177,9 +1177,10 @@ Neither replay nor a worker import inherits that flag.
   as a JSON array (null pointer for no columns), positive worker, batch
   and byte limits, and an optional interrupt probe. Zero means refusal
   or error. A nonzero ID belongs to the calling thread and is never reused
-  in the process. The caller keeps its session. One owned copy of the
-  authorized plan per pool supplies all workers. Admission replaces the
-  root probe on the copy. The probe passed to begin must stay callable
+  in the process. The caller keeps its session. Each pool has its own
+  root and shares the admitted file inventory and delete membership
+  with the caller (S4j). Admission replaces the root probe on the pool's
+  copy. The probe passed to begin must stay callable
   through stop and must never raise an error or unwind.
 * `pg_datalake_scan_helpers_next_batch` returns 0 for a nonempty result,
   1 for EOF and 2 for an error. S4c adds a negative return for an open
@@ -1200,7 +1201,7 @@ cover a probe interrupting a held GET, stream errors, ownership after
 session drop, file positions, nulls, duplicates, empty projections,
 binary spans, timestamp and decimal conversion, stale handles and
 repeated stops. Before a backend can opt in, apply the safety and
-admission gates above. Account for the plan copy, avoid duplicate
+admission gates above. Account for all plan storage, avoid duplicate
 conversion, reconcile the continued-file flag and per-task join pruning,
 and preserve the SQL fallback for cell text. These entry points alone
 do not provide a backend exit hook or file-open permits.
@@ -1351,7 +1352,7 @@ after both pools exit, replace the owner, lose a grant reply and a release,
 and check that a competing pool can recover the credit. These tests cover
 allocations that already use the budget interface. Ordinary managed and
 foreign scans still start no helpers. Keep budgeted read plans ineligible
-until the plan copy, decoder scratch, queued batches and retained results
+until the plan, decoder scratch, queued batches and retained results
 are all covered through final release.
 
 ### Helper output credit through the last consumer (S4e)
@@ -1384,10 +1385,8 @@ for the real reader. Neither SQL reader starts a helper.
 
 The [output tests](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/reuse/helper_output_tests.rs)
 exercise these lifetimes and the one-byte-short limits. This covers the
-transferred payload only. The original decoder allocations, plan copy,
-temporary and metadata allocations and additional conversion storage on
-the caller still need their own bounds. Measure the extra copy before
-drawing performance conclusions.
+transferred payload only. S4i below accounts separately for the caller's
+column views. Measure the extra copy before drawing performance conclusions.
 
 ### Sharing retained Arrow storage with the Reader (S4f)
 
@@ -1443,9 +1442,72 @@ before launch take no grant.
 The [Linux fixtures](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/reuse/helper_output_tests.rs)
 check funding at spawn, competing debits, cancellation on a full queue,
 partial startup and final release across pools. Keep real budgeted plans
-and SQL helpers disabled. Plan, decoder, temporary and conversion storage
-still need separate bounds. Public Reader output stays under
+and SQL helpers disabled. Public Reader output stays under
 `ReaderAdmission`.
+
+### Caller column views in funded pools (S4i)
+
+Before starting a funded pool, set aside part of its execution grant for
+one borrowed PostgreSQL batch view. Refuse a caller share larger than the
+grant before contacting the owner. Producers cannot spend this share,
+even when a later file fills its queue before the head file finishes.
+A zero-column view needs no additional bytes for column storage.
+
+The [PostgreSQL adapter](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/ffi/column_budget.rs)
+checks the full view before building any column. Count each occurrence of
+a projected field and all physical rows, including rows absent from the
+live index. Check each allocation size and the sum for overflow.
+
+* Include the Rust and C column descriptor vectors, null flags, expanded
+  booleans, widened values and timestamp conversions. Count binary spans
+  while borrowing their bytes. Already funded Arrow backing and the live
+  index keep their existing charge.
+* Include string descriptors, spans and copied UTF-8 or rendered decimal
+  bytes. A decimal column switches to text if any non-null value cannot
+  fit the narrow representation. Release the speculative integer vector
+  before allocating the larger representation.
+* Refuse a shortfall or a renderer without a bound. The
+  [caller](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/ffi/scan_helpers.rs)
+  frees vector capacity and invalidates prior pointers on the next pull
+  or stop. On failure, return no batch, join workers and keep the error
+  terminal. Reuse the reserved share across successful pulls.
+
+These bounds cover the requested capacities of column vectors and string
+contents in the scripted path. Allocator overhead, error messages, the
+plan storage, metadata, worker conversion, decoder scratch, other temporary
+storage and PostgreSQL slot conversion remain outside this calculation.
+The worker still checks conversion before its row filter. Keep both SQL
+faces and real budgeted helper plans ineligible pending the remaining gates.
+
+### Sharing one admitted inventory with helpers (S4j)
+
+The [Reader](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/read_binding/read_task.rs)
+keeps the ordered scan plan and loaded delete membership together.
+A caller and its local helper pools reference one inventory for the
+lifetime of that admission. Independent admissions get separate inventories.
+The original session may close first. The last reference releases the
+inventory. Individual opens still derive the deletes applicable to that
+file and sequence. Standalone [published tiles](02d-embedded-published-reader.md)
+already share their prepared plan and keep the inventory inside it.
+
+* Decide physical coverage before issuing work. Only an exclusively
+  owned inventory can be pruned in place. Reject a late restriction while
+  another plan holds the inventory, preserving task indexes, row totals,
+  delete membership and predicates. Do not copy the inventory to apply it.
+* Give each helper pool its own root with its Rust cancellation token.
+  Keep host probes, storage credentials and cache clients outside the
+  shared inventory. Preserve the serial fallback and existing eligibility
+  checks. Parallel PostgreSQL processes still use the owned plan export
+  and supply their own credentials. Import grants no helper eligibility.
+* The [signed fixture](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/read_task_tests/scan_helpers.rs)
+  checks position and equality deletes after session exit and independent
+  cancellation. The [pruning tests](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/read_task_tests/integer_filter.rs)
+  cover late refusal and private in-place selection.
+
+Sharing removes the per-pool copy of tasks and loaded deletes. It does
+not bound their storage. Before enabling budgeted plans, charge the
+inventory through its last reference and bound remaining copies, including
+schema, projection, predicates and root state. SQL helpers stay disabled.
 
 ### Decision evidence
 
