@@ -48,7 +48,7 @@ impl From<StorageError> for UnitError {
 /// within one admission. The caller chooses the file at dispatch.
 pub(crate) struct HelperPlan {
     read: PreparedReadPlan,
-    projection: Vec<String>,
+    pub(super) projection: Vec<String>,
     options: ReadTaskOptions<'static>,
     join: Option<ScanPredicate>,
     token: ReadCancellation,
@@ -57,7 +57,7 @@ pub(crate) struct HelperPlan {
 impl HelperPlan {
     pub(crate) fn new(
         read: &PreparedReadPlan,
-        projection: &[&str],
+        projection: Vec<String>,
         options: ReadTaskOptions<'_>,
         token: ReadCancellation,
     ) -> Option<Self> {
@@ -67,7 +67,7 @@ impl HelperPlan {
         }
         Some(Self {
             read: read.helper_read(&token)?,
-            projection: projection.iter().map(|name| (*name).to_owned()).collect(),
+            projection,
             join: options.join_predicate.cloned(),
             options: ReadTaskOptions {
                 interrupt: None,

@@ -98,7 +98,10 @@ fn null_bad_foreign_and_stale_handles_never_alias_or_double_free() {
     }
     let (read, _server) = ffi_fixture(false, None);
     let session = ScanSession::from_read_plan(read);
-    assert_eq!(err.begin(&session, c"not JSON", None), 0);
+    for invalid in [c"not JSON", c"", c"null", c"[1]", c"[\"score\",]"] {
+        assert_eq!(err.begin(&session, invalid, None), 0);
+        assert_eq!(err.text(), "invalid scan helper projection");
+    }
     let first = err.begin(&session, c"[]", None);
     assert_ne!(first, 0, "{}", err.text());
     std::thread::spawn(move || {
@@ -126,7 +129,9 @@ fn live_columns_and_file_positions_remain_valid_without_the_session() {
     let (read, _server) = ffi_fixture(false, None);
     let session = ScanSession::from_read_plan(read);
     let mut err = Error::default();
-    let id = err.begin(&session, c"[\"label\",\"score\",\"score\"]", None);
+    let projection = CString::new(r#"["lab\u0065l","score","\u0073core"]"#).unwrap();
+    let id = err.begin(&session, &projection, None);
+    drop(projection);
     assert_ne!(id, 0, "{}", err.text());
     drop(session);
     for file in 0..2 {

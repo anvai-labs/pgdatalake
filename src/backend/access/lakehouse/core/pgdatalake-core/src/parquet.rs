@@ -4219,7 +4219,7 @@ impl ParquetRows {
                             let error = StorageError::Decode(format!(
                                 "column {:?} value contains an interior NUL byte and \
                                      cannot be returned as text",
-                                names.get(c).cloned().unwrap_or_default()
+                                names.get(c).map_or("", String::as_str)
                             ));
                             return Err(error);
                         }
@@ -4247,7 +4247,7 @@ impl ParquetRows {
                             let error = StorageError::Decode(format!(
                                 "column {:?} value contains an interior NUL byte and \
                                      cannot be returned as text",
-                                names.get(c).cloned().unwrap_or_default()
+                                names.get(c).map_or("", String::as_str)
                             ));
                             return Err(error);
                         }
@@ -4307,7 +4307,7 @@ impl ParquetRows {
                                 let error = StorageError::Decode(format!(
                                     "batch render: unexpected cell {:?} for column {:?}",
                                     other,
-                                    names.get(c).cloned().unwrap_or_default()
+                                    names.get(c).map_or("", String::as_str)
                                 ));
                                 return Err(error);
                             }

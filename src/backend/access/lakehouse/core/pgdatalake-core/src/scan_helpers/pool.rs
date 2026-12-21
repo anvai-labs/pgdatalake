@@ -465,6 +465,13 @@ impl ScanPool {
         }
     }
 
+    /// Scripted queue tests have no plan and supply no diagnostic names.
+    pub(crate) fn projection(&self) -> &[String] {
+        self.plan
+            .as_ref()
+            .map_or(&[], |plan| plan.projection.as_slice())
+    }
+
     pub(crate) fn caller_limit(&self) -> Option<usize> {
         self.caller.as_ref().map(|(bytes, _)| *bytes)
     }
