@@ -3707,6 +3707,11 @@ thread_local! {
         const { std::cell::Cell::new(None) };
 }
 
+#[cfg(all(test, target_os = "linux", feature = "host-integration"))]
+pub(crate) fn set_test_memory_refresh(refresh: PublishedMemoryAddress) {
+    PUBLISHED_MEMORY_ADDRESS.set(Some(refresh));
+}
+
 #[cfg(target_os = "linux")]
 pub(crate) fn published_memory_address() -> Option<String> {
     let read = PUBLISHED_MEMORY_ADDRESS.get()?;
@@ -4134,7 +4139,7 @@ pub extern "C" fn pg_datalake_core_read_scope_set_running(statement: u64, runnin
 }
 
 /// Leave the scope of `statement`, and no other: each ends with its own
-/// statement. True when a release still needs an owner after the flush.
+/// statement. True when a release or unanswered reserve still needs an owner.
 ///
 /// # Safety
 /// No pointers; always safe.

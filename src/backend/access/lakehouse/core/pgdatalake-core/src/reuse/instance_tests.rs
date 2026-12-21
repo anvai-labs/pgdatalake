@@ -725,3 +725,233 @@ fn retained_projection_credit_follows_the_decoder_slice_and_protects_execution()
     flush_all();
     assert_eq!(server.memory()["records"], 0);
 }
+
+// Run one scripted task through the same startup and join as a scan.
+fn helper(run: impl Fn() + Send + Sync + 'static) -> crate::scan_helpers::ScanPool {
+    use crate::scan_helpers::{Limits as QueueLimits, ScanPool};
+    ScanPool::launch(
+        1,
+        crate::storage::ReadCancellation::default(),
+        QueueLimits {
+            workers: 1,
+            batches: 1,
+            bytes: 1,
+        },
+        move |_, _| {
+            run();
+            Ok(())
+        },
+        |worker| std::thread::Builder::new().spawn(worker),
+    )
+    .unwrap()
+}
+
+#[test]
+fn scan_helpers_return_final_slice_credit_after_worker_exit() {
+    use crate::memory::front::{flush_all, has_pending_releases, set_enabled, MINIMUM_WINDOW};
+    use crate::memory::read::ReadBudget;
+
+    let table = Table::new();
+    let first = Server::start(1, 2 * MINIMUM_WINDOW, 0, table.bytes(), &table);
+    super::set_owner(Some(&first.path));
+    set_enabled(true);
+    let (send, slices) = std::sync::mpsc::channel();
+    let open = || {
+        let send = send.clone();
+        helper(move || {
+            let budget = ReadBudget::start(None).unwrap().expect("worker budget");
+            let data =
+                budget
+                    .claim(MINIMUM_WINDOW)
+                    .unwrap()
+                    .into_bytes(vec![0; MINIMUM_WINDOW as usize]);
+            send.send(data.slice(64..)).unwrap();
+        })
+    };
+    let mut a = open();
+    let mut b = open();
+    assert!(a.next().unwrap().is_none());
+    assert!(b.next().unwrap().is_none());
+    drop((a, b));
+    let a = slices.try_recv().unwrap();
+    let b = slices.try_recv().unwrap();
+    flush_all();
+    assert_eq!(first.memory()["execution_bytes"], 2 * MINIMUM_WINDOW);
+    std::thread::spawn(move || drop(a)).join().unwrap();
+    flush_all();
+    assert_eq!(first.memory()["execution_bytes"], MINIMUM_WINDOW);
+    drop(first);
+    drop(b);
+    flush_all();
+    assert!(has_pending_releases());
+    let second = Server::start(2, 2 * MINIMUM_WINDOW, 0, table.bytes(), &table);
+    super::set_owner(Some(&second.path));
+    assert_eq!(second.memory()["execution_bytes"], MINIMUM_WINDOW);
+    flush_all();
+    assert_eq!(second.memory()["records"], 0);
+    assert!(!has_pending_releases());
+}
+
+#[test]
+fn scan_helpers_refuse_unfunded_work_without_inheriting_a_refresh_callback() {
+    use crate::memory::front::{acquire, Credit, ExecutionPermit};
+    static CALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    extern "C" fn refresh(_: *mut u8, _: usize) -> usize {
+        CALLS.fetch_add(1, Ordering::Relaxed);
+        0
+    }
+    // Install the host callback on this thread only.
+    crate::ffi::set_test_memory_refresh(refresh);
+    crate::memory::front::set_enabled(true);
+    let mut pool = helper(|| {
+        assert!(ExecutionPermit::take(1).is_err());
+        assert_eq!(acquire(1), Credit::Refused);
+        assert!(!super::PERMITTED.get());
+        assert!(super::current_client().is_none());
+    });
+    assert!(pool.next().unwrap().is_none());
+    assert_eq!(CALLS.load(Ordering::Relaxed), 0);
+    assert!(ExecutionPermit::take(1).is_err());
+    assert_eq!(CALLS.load(Ordering::Relaxed), 1);
+}
+
+// Forward a single reserve to the real owner. Close the listener before
+// replying so retries (and any follow-up release) cannot reach this path.
+fn one_reserve(server: &Server, lose_reply: bool, run: impl FnOnce(Client)) -> u32 {
+    use std::io::{Read, Write};
+    use std::os::unix::net::UnixListener;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("relay");
+    let socket = UnixListener::bind(&path).unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let owner = server.path.clone();
+    let relay = std::thread::spawn(move || {
+        let (mut stream, _) = socket.accept().unwrap();
+        drop(socket);
+        let mut len = [0; 2];
+        stream.read_exact(&mut len).unwrap();
+        let mut body = vec![0; usize::from(u16::from_be_bytes(len))];
+        stream.read_exact(&mut body).unwrap();
+        let request: super::Request = serde_json::from_slice(&body).unwrap();
+        assert!(request.op == super::Operation::Reserve);
+        let reply = super::local::exchange(&owner, &request, &[]).unwrap();
+        assert_eq!(reply[0], super::reply::GRANTED);
+        if !lose_reply {
+            stream
+                .write_all(&(reply.len() as u32).to_be_bytes())
+                .unwrap();
+            stream.write_all(&reply).unwrap();
+        }
+        tx.send(request.key).unwrap();
+    });
+    run(Client {
+        path: Some(path.to_str().unwrap().into()),
+        partition: [0; 32],
+    });
+    let key = rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("no reservation");
+    relay.join().unwrap();
+    key
+}
+
+#[test]
+fn scan_helpers_resolve_a_lost_grant_before_a_sibling_takes_the_last_byte() {
+    use crate::memory::front::{flush_all, has_pending_releases, set_enabled, ExecutionPermit};
+    let table = Table::new();
+    let server = Server::start(1, MIB, 0, table.bytes(), &table);
+    super::set_owner(Some(&server.path));
+    set_enabled(true);
+    one_reserve(&server, true, |client| {
+        let mut pool = helper(move || {
+            assert!(client.reserve(GrantClass::Execution, MIB).is_none());
+        });
+        assert!(pool.next().unwrap().is_none());
+    });
+    assert_eq!(server.memory()["execution_bytes"], MIB);
+    assert!(has_pending_releases(), "backend must notice a lost grant");
+    let mut sibling = helper(|| {
+        drop(ExecutionPermit::take(MIB).expect("resolve before reserving"));
+    });
+    assert!(sibling.next().unwrap().is_none());
+    flush_all();
+    assert_eq!(server.memory()["records"], 0);
+    assert!(!has_pending_releases());
+}
+
+#[test]
+fn scan_helpers_queue_the_sixteenth_release_without_recursive_resolution() {
+    use crate::memory::front::{flush_all, has_pending_releases, set_enabled, ReleaseOnDrop};
+    let table = Table::new();
+    let server = Server::start(1, MIB, 0, table.bytes(), &table);
+    super::set_owner(Some(&server.path));
+    set_enabled(true);
+    let receipt = server
+        .client()
+        .reserve(GrantClass::Execution, 1)
+        .unwrap()
+        .id;
+    assert_eq!(
+        server.client().release(receipt),
+        Some(ReleaseOutcome::Released)
+    );
+    let first = one_reserve(&server, true, |client| {
+        assert!(client.reserve(GrantClass::Execution, 64).is_none());
+    });
+    // Already acknowledged receipts are safe to replay.
+    for _ in 0..15 {
+        drop(ReleaseOnDrop::new(receipt));
+    }
+    let replay = one_reserve(&server, false, |client| {
+        let (sent, done) = std::sync::mpsc::channel();
+        let mut pool = helper(move || {
+            client.flush_all();
+            sent.send(()).unwrap();
+        });
+        let Ok(()) = done.recv_timeout(Duration::from_secs(5)) else {
+            std::mem::forget(pool); // Joining a deadlocked worker would stall the suite.
+            panic!("reservation replay stalled");
+        };
+        assert!(pool.next().unwrap().is_none());
+    });
+    assert_eq!(first, replay);
+    assert!(has_pending_releases());
+    assert_eq!(server.memory()["execution_bytes"], 64);
+    flush_all();
+    assert_eq!(server.memory()["records"], 0);
+    assert!(!has_pending_releases());
+}
+
+#[test]
+fn scan_helpers_keep_a_release_visible_until_the_owner_acknowledges() {
+    use crate::memory::front::{flush_all, has_pending_releases, set_enabled, ExecutionPermit};
+    use std::os::unix::net::UnixListener;
+    let table = Table::new();
+    let server = Server::start(1, MIB, 0, table.bytes(), &table);
+    super::set_owner(Some(&server.path));
+    set_enabled(true);
+    drop(ExecutionPermit::take(MIB).unwrap());
+
+    // Pause one pool's release before the owner has received it.
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("stale");
+    let socket = UnixListener::bind(&path).unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let listener = std::thread::spawn(move || tx.send(socket.accept().unwrap().0).unwrap());
+    let mut retiring = helper(move || {
+        super::set_owner(path.to_str());
+        flush_all();
+    });
+    let stream = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    let visible = has_pending_releases();
+    let mut sibling = helper(|| {
+        drop(ExecutionPermit::take(MIB).expect("retry the earlier release first"));
+    });
+    drop(stream);
+    listener.join().unwrap();
+    assert!(retiring.next().unwrap().is_none());
+    assert!(visible, "the retiring pool hid the unacknowledged release");
+    assert!(sibling.next().unwrap().is_none());
+    flush_all();
+    assert_eq!(server.memory()["records"], 0);
+}

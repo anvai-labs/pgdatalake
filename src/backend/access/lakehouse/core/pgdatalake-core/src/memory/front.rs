@@ -14,14 +14,10 @@
 //! owner, until one completes it.
 
 #[cfg(feature = "host-integration")]
-use crate::reuse::ranges::instance::{owner_client, Budget, Client, GrantClass, ReleaseOutcome};
-
-#[cfg(feature = "host-integration")]
-type ReleaseQueue = std::sync::Arc<std::sync::Mutex<Vec<u64>>>;
+use crate::reuse::ranges::instance::{ledger, owner_client, Budget, Client, GrantClass, Ledger};
 
 #[cfg(feature = "host-integration")]
 thread_local! {
-    static PENDING: ReleaseQueue = std::sync::Arc::default();
     static STATE: std::cell::Cell<State> = const { std::cell::Cell::new(State::Unknown) };
     /// The server's word that the budget is on, kept apart from the owner's
     /// address: an enabled budget with no owner declines retention, it does
@@ -100,8 +96,6 @@ fn reserve(class: GrantClass, bytes: u64) -> Option<u64> {
             return None;
         }
     }
-    // A dead cursor may hold the last available record or last bytes.
-    flush(&client);
     let grant = client.reserve(class, bytes);
     if grant.is_none() {
         STATE.set(State::Unknown);
@@ -129,12 +123,7 @@ pub(crate) fn acquire(bytes: u64) -> Credit {
 /// An entry died: its reservation goes back at the next flush.
 #[cfg(feature = "host-integration")]
 pub(crate) fn release(reservation: u64) {
-    let ready = PENDING.with(|pending| {
-        let mut pending = pending.lock().unwrap();
-        pending.push(reservation);
-        pending.len() >= BATCH
-    });
-    if ready {
+    if ledger().enqueue(reservation) >= BATCH {
         flush_all();
     }
 }
@@ -148,14 +137,14 @@ pub(crate) fn release(reservation: u64) {
 /// The minimum usable demand window for a projected open.
 pub(crate) const MINIMUM_WINDOW: u64 = 256 * 1024;
 
-/// Returns credit to the queue of the thread that acquired it. A buffer's
+/// Returns credit to the backend that acquired it. A buffer's
 /// final owner may drop elsewhere. This destructor does no socket I/O.
 #[derive(Debug)]
 pub(crate) struct ReleaseOnDrop {
     #[cfg(feature = "host-integration")]
     id: u64,
     #[cfg(feature = "host-integration")]
-    queue: ReleaseQueue,
+    ledger: std::sync::Arc<Ledger>,
 }
 
 impl ReleaseOnDrop {
@@ -163,7 +152,7 @@ impl ReleaseOnDrop {
         #[cfg(feature = "host-integration")]
         return Self {
             id,
-            queue: PENDING.with(std::sync::Arc::clone),
+            ledger: ledger(),
         };
         #[cfg(not(feature = "host-integration"))]
         {
@@ -176,7 +165,7 @@ impl ReleaseOnDrop {
 #[cfg(feature = "host-integration")]
 impl Drop for ReleaseOnDrop {
     fn drop(&mut self) {
-        self.queue.lock().unwrap().push(self.id);
+        self.ledger.enqueue(self.id);
     }
 }
 
@@ -218,38 +207,15 @@ impl ExecutionPermit {
 pub(crate) fn flush_all() {
     #[cfg(feature = "host-integration")]
     if let Some(client) = client() {
-        client.resolve_abandoned();
-        flush(&client);
+        client.flush_all();
     }
 }
 
 /// A successful PostgreSQL statement end can arrange a successor when its
-/// releases could not reach an owner.
+/// releases or an unanswered reserve could not reach an owner.
 #[cfg(feature = "host-integration")]
 pub(crate) fn has_pending_releases() -> bool {
-    enabled() && PENDING.with(|pending| !pending.lock().unwrap().is_empty())
-}
-
-#[cfg(feature = "host-integration")]
-fn flush(client: &Client) {
-    let mut pending = PENDING.with(|pending| std::mem::take(&mut *pending.lock().unwrap()));
-    let sent = pending
-        .iter()
-        .take_while(|&&reservation| {
-            !matches!(
-                client.release(reservation),
-                None | Some(ReleaseOutcome::Retry)
-            )
-        })
-        .count();
-    // What no owner completed stays at the front, older than anything
-    // released meanwhile.
-    pending.drain(..sent);
-    PENDING.with(|rest| {
-        let mut rest = rest.lock().unwrap();
-        pending.append(&mut rest);
-        *rest = pending;
-    });
+    enabled() && ledger().has_pending()
 }
 
 #[cfg(all(test, feature = "host-integration"))]
@@ -262,10 +228,6 @@ mod tests {
         assert_eq!(super::acquire(1024), super::Credit::Unbudgeted);
         super::release(7);
         super::flush_all();
-        assert_eq!(
-            super::PENDING.with(|pending| pending.lock().unwrap().len()),
-            1,
-            "kept for an owner"
-        );
+        assert_eq!(super::ledger().pending_count(), 1, "kept for an owner");
     }
 }

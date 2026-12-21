@@ -4,7 +4,7 @@ use super::{Id, ReaderCache, Tier};
 use crate::memory::admission::Class;
 use std::cell::RefCell;
 use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 #[derive(Clone, Debug)]
 pub(crate) struct Client {
@@ -157,7 +157,7 @@ pub(crate) struct Grant {
     pub id: u64,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 struct ReserveRequest {
     class: GrantClass,
     bytes: u64,
@@ -174,9 +174,92 @@ enum ReserveOutcome {
 // replay namespace. Only uniqueness is required; the key publishes no data.
 static NEXT_KEY: AtomicU32 = AtomicU32::new(1);
 
+/// One backend owns the ledger client state across all its pools. Keep
+/// drops independent of the lock held during a reservation exchange.
+#[derive(Debug, Default)]
+pub(crate) struct Ledger {
+    pending: Mutex<Vec<u64>>,
+    abandoned: Mutex<Option<ReserveRequest>>,
+}
+
+impl Ledger {
+    fn reservation(&self) -> std::sync::MutexGuard<'_, Option<ReserveRequest>> {
+        self.abandoned
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Destructors and recovered receipts only append. Never start a
+    /// recursive flush while a reservation is being resolved.
+    pub(crate) fn enqueue(&self, id: u64) -> usize {
+        let mut pending = self.pending.lock().unwrap();
+        pending.push(id);
+        pending.len()
+    }
+
+    pub(crate) fn pending_count(&self) -> usize {
+        self.pending.lock().unwrap().len()
+    }
+
+    pub(crate) fn has_pending(&self) -> bool {
+        if self.pending_count() != 0 {
+            return true;
+        }
+        let slot = self.reservation();
+        slot.is_some() || self.pending_count() != 0
+    }
+
+    /// Only the holder of the reservation lock drains receipts. Keep the
+    /// prefix visible until acknowledged and leave later drops for the
+    /// next flush. Never hold the queue lock across a socket operation.
+    fn flush(&self, client: &Client) {
+        let count = self.pending_count();
+        let mut sent = 0;
+        while sent < count {
+            let id = self.pending.lock().unwrap()[sent];
+            if matches!(client.release(id), None | Some(ReleaseOutcome::Retry)) {
+                break;
+            }
+            sent += 1;
+        }
+        if sent != 0 {
+            self.pending.lock().unwrap().drain(..sent);
+        }
+    }
+}
+
+pub(crate) fn ledger() -> Arc<Ledger> {
+    LEDGER.with_borrow(Arc::clone)
+}
+
+/// Only the backend may refresh the socket through PostgreSQL. A fresh
+/// worker gets an address snapshot and no authority to use the cache.
+#[derive(Clone)]
+pub(crate) struct HelperBudget {
+    enabled: bool,
+    owner: Option<Arc<str>>,
+    ledger: Arc<Ledger>,
+}
+
+impl HelperBudget {
+    pub(crate) fn capture() -> Self {
+        Self {
+            enabled: crate::memory::front::enabled(),
+            owner: OWNER.with_borrow(Clone::clone),
+            ledger: ledger(),
+        }
+    }
+
+    pub(crate) fn install(self) {
+        permit(false);
+        OWNER.set(self.owner);
+        LEDGER.set(self.ledger);
+        crate::memory::front::set_enabled(self.enabled);
+    }
+}
+
 thread_local! {
-    // Do not issue another key while a discarded request could own credit.
-    static UNRESOLVED: std::cell::Cell<Option<ReserveRequest>> = const { std::cell::Cell::new(None) };
+    static LEDGER: RefCell<Arc<Ledger>> = RefCell::default();
     /// The owner's epoch as this backend last observed it. Zero before the
     /// first contact: the owner then treats a request as its own.
     static EPOCH: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
@@ -348,39 +431,56 @@ impl Client {
 
     /// Fund a new allocation after resolving any earlier abandoned request.
     pub(crate) fn reserve(&self, class: GrantClass, bytes: u64) -> Option<Grant> {
-        if !self.resolve_abandoned() {
+        let ledger = ledger();
+        let mut slot = ledger.reservation();
+        // A dead cursor may hold the last available record or last bytes.
+        ledger.flush(self);
+        if !self.resolve_locked(&mut slot) {
             return None;
         }
         let key = NEXT_KEY
             .try_update(Relaxed, Relaxed, |key| key.checked_add(1))
             .ok()?;
         let request = ReserveRequest { class, bytes, key };
-        match self.request_reservation(request) {
-            ReserveOutcome::Granted(grant) => Some(grant),
-            ReserveOutcome::Refused => None,
-            ReserveOutcome::Unresolved => {
-                UNRESOLVED.set(Some(request));
-                None
-            }
+        // Save the shape before sending. Even an unwind can leave a
+        // booked grant whose reply the caller never received.
+        *slot = Some(request);
+        let answer = self.request_reservation(request);
+        if matches!(answer, ReserveOutcome::Unresolved) {
+            return None;
+        }
+        *slot = None;
+        if let ReserveOutcome::Granted(grant) = answer {
+            Some(grant)
+        } else {
+            None
         }
     }
 
-    /// Resolve a reservation whose caller received no usable answer.
+    pub(crate) fn flush_all(&self) {
+        let ledger = ledger();
+        let mut slot = ledger.reservation();
+        self.resolve_locked(&mut slot);
+        ledger.flush(self);
+    }
+
     /// A recovered grant is released because no allocation used it.
-    pub(crate) fn resolve_abandoned(&self) -> bool {
-        let Some(request) = UNRESOLVED.get() else {
+    fn resolve_locked(&self, slot: &mut Option<ReserveRequest>) -> bool {
+        let Some(request) = *slot else {
             return true;
         };
         match self.request_reservation(request) {
             ReserveOutcome::Unresolved => return false,
             ReserveOutcome::Granted(grant) => {
-                UNRESOLVED.set(None);
                 if matches!(self.release(grant.id), None | Some(ReleaseOutcome::Retry)) {
-                    crate::memory::front::release(grant.id);
+                    // A normal batched release could re-enter resolution
+                    // while this thread still owns the reservation lock.
+                    ledger().enqueue(grant.id);
                 }
             }
-            ReserveOutcome::Refused => UNRESOLVED.set(None),
+            ReserveOutcome::Refused => {}
         }
+        *slot = None;
         true
     }
 

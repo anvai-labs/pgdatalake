@@ -131,10 +131,9 @@ fn the_memory_front_is_thread_local() {
 }
 
 #[test]
-fn a_release_returns_to_the_queue_of_the_thread_that_took_the_credit() {
+fn a_release_returns_to_the_backend_that_took_the_credit() {
     // R2. A buffer's last owner may drop on any thread; its release goes
-    // back to the queue of the thread that acquired. A helper's queue
-    // must therefore be taken over before the helper exits.
+    // back to the acquiring backend even on an unrelated thread.
     use crate::memory::front::{has_pending_releases, set_enabled, ReleaseOnDrop};
     set_enabled(true);
     assert!(!has_pending_releases());
@@ -142,7 +141,7 @@ fn a_release_returns_to_the_queue_of_the_thread_that_took_the_credit() {
     std::thread::spawn(move || drop(permit)).join().unwrap();
     assert!(
         has_pending_releases(),
-        "the release did not come back to the acquiring thread"
+        "the release did not come back to the acquiring backend"
     );
     set_enabled(false);
 }
