@@ -38,6 +38,12 @@ writes it. Both sources consult the same local statistics on scoped pins.
 PostgreSQL owns the slot lifetime. Normal ANALYZE replaces the key row.
 No sampled key or discriminator values are persisted by this feature.
 
+On two UUID-scoped SF10 workloads, the existing ANALYZE path reduced spill
+and execution time. Only q35 also reduced storage requests. The pinned
+comparison meters the owner’s collection separately and records the number
+of executions required to amortize it.
+[Scoped FDW statistics controls](fixtures/sf10-gap/pinned-plan-controls.md#scoped-fdw-statistics)
+
 ### Scoped membership costs
 
 A scoped table with an expected UUID and a positive table snapshot pin

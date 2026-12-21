@@ -1192,6 +1192,11 @@ applied. Turning off row-group pruning after preparing a plan disables the
 predicate hint. Projection of an admitted cut can still be valid on its own.
 [Serving costs and scale qualification](08f-shadow-estimates.md#managed-cut-projection)
 [Loopback SQL checks](../../../src/test/lakehouse/fixtures/managed-projection-check.py)
+The multi-relation projection fallback has paired SF1 and SF10 measurements
+for two sales tables at fixed row-group coverage. Qualify unparameterized
+inner joins on the identical joined SQL before widening this gate.
+[Projection controls](fixtures/sf10-gap/pinned-plan-controls.md#managed-join-projection)
+
 
 ## Superseded
 
