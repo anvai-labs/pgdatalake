@@ -94,6 +94,7 @@ extern void lakehouse_read_cost_partial(Path *path, RelOptInfo *rel,
 										const LakehousePartialShape *shape);
 
 extern BlockNumber lakehouse_relpages_from_rows(double rows);
+extern int	lakehouse_scan_participant_limit(void);
 extern int	lakehouse_scan_worker_limit(void);
 extern double lakehouse_parallel_divisor(Path *path);
 

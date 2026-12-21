@@ -13,6 +13,18 @@ SHOW lakehouse.write_mode;
 SHOW lakehouse.target_file_size;
 SHOW lakehouse.publish_max_lag;
 SHOW lakehouse.cache_max_bytes;
+-- Scan helper requests default off. Only preload can set the host limit.
+DO $$ BEGIN
+    IF current_setting('lakehouse.scan_helpers') <> '0'
+        OR current_setting('lakehouse.scan_helper_server_limit')::int < 2
+        OR (SELECT context FROM pg_settings WHERE name = 'lakehouse.scan_helper_server_limit') <> 'internal' THEN
+        RAISE EXCEPTION 'unexpected scan helper defaults';
+    END IF;
+END $$;
+SET lakehouse.scan_helpers = 3;
+SHOW lakehouse.scan_helpers;
+RESET lakehouse.scan_helpers;
+SHOW lakehouse.scan_helpers;
 -- a backend's memory of each catalog's configuration (spec 23 §4)
 SHOW lakehouse.cache_catalog_config;
 SET lakehouse.cache_catalog_config = off;

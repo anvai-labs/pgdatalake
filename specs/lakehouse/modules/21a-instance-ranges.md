@@ -1225,6 +1225,51 @@ admission remains closed. PostgreSQL signal delivery, fork boundaries,
 registration of an exit callback and the remaining resource and SQL
 gates still need backend tests.
 
+### PostgreSQL helper admission (S4b)
+
+The fork registers two settings. SQL scans still use their existing
+readers at every setting. Only the admission fixture requests permits.
+
+| Setting | Scope | Default | Range |
+|---|---|---|---|
+| `lakehouse.scan_helpers` | User, requested helpers per scan | 0 | 0 to 1024 |
+| `lakehouse.scan_helper_server_limit` | Postmaster when preloaded, otherwise internal | Twice the available CPUs at module load, capped at 2147483646 | 1 to 2147483647 |
+
+[Process workers and helpers](../../../src/backend/access/lakehouse/read_planning.c)
+share the participant calculation. Reserve one CPU for the OS with
+a floor of one participant. Apply a positive `lakehouse.scan_parallelism`
+cap and count the backend itself. Both serial overrides still apply.
+Positive PostgreSQL worker caps limit process workers. A parallel
+plan, a parallel worker or a backend in parallel mode gets no helpers.
+The caller must identify a parallel plan even if no worker launched.
+
+[Admission](../../../src/backend/access/lakehouse/scan_helper_admission.c)
+counts all outstanding helper grants in a backend together, including
+other portals and nested statements. At acquisition take the minimum
+of the request, file count, remaining participant budget and free
+helper permits in the instance. A named DSM segment holds the limit
+from first attachment across databases. Do not wait for permits.
+Zero means continue serially. Changing a session setting affects new
+requests and leaves existing grants in place.
+
+Each zero-initialized grant belongs to a scan memory context. Store
+the pool handle immediately after a successful begin. Release on
+refusal, rescan or scan end. Stop and join before returning permits.
+A failed stop leaves the grant charged for retry. A reset callback
+covers an abandoned scan. Before DSM detach the backend exit callback
+drains remaining pools before returning outstanding permits. If the
+final drain cannot confirm shutdown, log the failure and keep those
+permits unavailable until restart.
+
+The [two-session fixture](../../../src/test/lakehouse/fixtures/scan-helper-admission.py)
+loads the production admission and planning code with a [test module](../../../src/test/lakehouse/fixtures/scan-helper-admission.c)
+that supplies the CPU count and simulates Rust pool stops. It covers
+a launched Gather, overlapping cursors, a statement timeout, stop
+failure and retry, and termination while the final join is held.
+This tests PostgreSQL permit ownership. Real helper signal delivery,
+fork safety, file-open and memory admission, planner selection and
+managed row and TID equivalence remain prerequisites for activation.
+
 ### Decision evidence
 
 Independently verify row bags or ordered results and SQL types. Include
