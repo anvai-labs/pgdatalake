@@ -349,6 +349,9 @@ physical schema. Validate projection before loading. Open one resident
 file at a time through a host callback that checks the current grant even
 on a cache hit. Check its pin, full field list (including unselected
 columns) and footer count before delivery. Check decoded counts as well.
+Use the projected generation schema for the stream contract. Every returned
+batch must have that schema, including host-bound schema metadata. Never
+recover those annotations from a file's embedded Arrow schema.
 Stop permanently on cancellation, denied access, replacement or schema
 drift. The host owns in-flight callback cancellation and retained batches.
 An empty set issues no load. No listing or table fallback is permitted.

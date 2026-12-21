@@ -231,6 +231,15 @@ fn direct_set_holds_membership_and_rechecks_each_open() {
     .unwrap()
     .schema()
     .clone();
+    let schema = Arc::new(
+        schema
+            .as_ref()
+            .clone()
+            .with_metadata(std::collections::HashMap::from([(
+                "source".into(),
+                "table".into(),
+            )])),
+    );
     let limits = DirectLimits {
         max_files: 2,
         max_file_bytes: pin.length,
@@ -252,10 +261,20 @@ fn direct_set_holds_membership_and_rechecks_each_open() {
     )
     .unwrap();
     published = Arc::new(generation("c", "d"));
+    let projected = scan.schema().clone();
+    assert_eq!(projected.metadata()["source"], "table");
     let first = scan.next().unwrap().unwrap();
+    assert_eq!(first.schema(), projected);
     assert_eq!(first.schema().field(0).name(), "label");
     assert_eq!(
-        first.num_rows() + scan.map(|b| b.unwrap().num_rows()).sum::<usize>(),
+        first.num_rows()
+            + scan
+                .map(|b| {
+                    let b = b.unwrap();
+                    assert_eq!(b.schema(), projected);
+                    b.num_rows()
+                })
+                .sum::<usize>(),
         4200
     );
     assert_eq!(calls, ["b", "a"]);

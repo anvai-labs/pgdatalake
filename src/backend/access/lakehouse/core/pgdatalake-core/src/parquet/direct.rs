@@ -58,7 +58,9 @@ impl DirectParquet {
             ArrowReaderOptions::new().with_skip_arrow_metadata(true),
         )
         .map_err(|e| StorageError::Decode(format!("parquet open: {e}")))?;
-        if let Some((physical, count)) = expected {
+        // Use the generation schema for set batches, including its trusted
+        // schema-level metadata. Never restore annotations from file bytes.
+        let source = if let Some((physical, count)) = expected {
             if builder.schema().fields() != physical.fields()
                 || u64::try_from(builder.metadata().file_metadata().num_rows()) != Ok(count)
             {
@@ -66,8 +68,11 @@ impl DirectParquet {
                     "direct file schema or count changed".into(),
                 ));
             }
-        }
-        let (schema, columns, reorder) = select(builder.schema(), projection)?;
+            physical
+        } else {
+            builder.schema()
+        };
+        let (schema, columns, reorder) = select(source, projection)?;
         let rows = columns.batch_rows(builder.schema(), false, rows);
         let batches = file_batches(
             builder.with_batch_size(rows.get()),

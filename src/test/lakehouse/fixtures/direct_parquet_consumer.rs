@@ -1,6 +1,6 @@
 //! Detached Rust side of direct-parquet-check.py.
 #![forbid(unsafe_code)]
-use anvai_io_writer::{emit_parquet_set, DirectLimits, WritePolicy};
+use anvai_io_writer::{emit_parquet, emit_parquet_set, DirectLimits, WritePolicy};
 use pgdatalake_core::parquet::{DirectFilePin, DirectParquet, DirectSetReader};
 use std::fs::{read, File};
 
@@ -37,10 +37,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             Ok("output.parquet".into())
         },
     )?;
-    let mut reader = DirectSetReader::open(
+    // The host binds generation metadata separately from physical fields.
+    // A relay freezes the advertised projection before pulling any batches.
+    let schema = std::sync::Arc::new(schema.as_ref().clone().with_metadata(
+        std::collections::HashMap::from([("source".into(), "table".into())]),
+    ));
+    let reader = DirectSetReader::open(
         &inventory,
         &schema,
-        &[],
+        &["id", "label"],
         Default::default(),
         Default::default(),
         |part| {
@@ -49,9 +54,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         },
     )
     .map_err(|e| e.to_string())?;
-    let count = reader
-        .try_fold(0u64, |n, b| b.map(|batch| n + batch.num_rows() as u64))
-        .map_err(|e| e.to_string())?;
+    if reader.schema().metadata() != schema.metadata() {
+        return Err("lost generation metadata".into());
+    }
+    let count = emit_parquet(
+        reader.schema().clone(),
+        policy,
+        reader.map(|b| b.map_err(|e| e.to_string())),
+        |_| Ok(()),
+    )?;
     if count != inventory.rows() {
         return Err("wrong readback count".into());
     }
