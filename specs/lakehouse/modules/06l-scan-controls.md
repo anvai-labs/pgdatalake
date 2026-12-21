@@ -4,8 +4,9 @@
 resources. Anvai Lake I/O chooses local physical work. The host schedules
 the result. A change in transfer strategy must leave ownership of visible
 rows unchanged. The [v1 profile](#first-boundary--physical-preferences-v1)
-implements the preference handoff. The parent scheduling rules below
-remain a design target.
+implements the preference handoff. [Process-local range admission](#process-local-range-admission-2026-12-21)
+bounds active requests and requested bytes across participating tiles.
+Distributed grants remain a design target.
 
 The [current file tile](02d-embedded-published-reader.md#file-tiles-for-host-scheduling)
 is the unit a prepared published plan can hand to a host. The
@@ -268,11 +269,13 @@ positive slot and byte limit within the semaphore representation.
 Clip optional footer tails and ordinary window growth to the same
 static limit. When a touching run or small batch cannot fit, keep
 smaller legal reads. For a continued Parquet group, constrain each
-union and whole-group candidate by the static parent byte ceiling. Preserve smaller viable
-unions. Never use a momentary count of free bytes to change geometry.
+union and whole-group candidate by the static parent byte ceiling. Preserve
+smaller viable unions. Momentary changes in free capacity must leave
+range geometry unchanged.
 The final gate still checks every physical range. An individual range
-larger than the entire allowance must fail before dispatch. A caller with a smaller budget can choose smaller windows
-before starting a new scan. Do not replay an exposed prefix. This
+larger than the entire allowance must fail before dispatch. A caller with a
+smaller budget can choose smaller windows before starting a new scan.
+Do not replay an exposed prefix. This
 slice defers splitting a single fetch.
 
 All requests acquire a slot then bytes, in the same order. A queued

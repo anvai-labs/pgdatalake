@@ -11416,7 +11416,9 @@ mod pos_delete_applicability_tests {
         let len = data.len() as u64;
         let fixture = RangeFixture::new(data);
         let cache = Box::leak(Box::new(BlockCache::new(0)));
-        for kb in [1024, 192, 64] {
+        // At 224 KiB the prefetch budget can hold both adjacent chunks.
+        // Only the request ceiling prevents a single oversized merge.
+        for (kb, expected_ranges) in [(1024, 2), (224, 3), (192, 3), (64, 7)] {
             let before = fixture.ranges().len();
             let owner = RangeAdmission::new(2, kb * 1024).unwrap();
             let mut io = fixture
@@ -11447,6 +11449,7 @@ mod pos_delete_applicability_tests {
             assert_eq!(count, 16_384);
             let seen = fixture.ranges();
             let ranges = &seen[before..];
+            assert_eq!(ranges.len(), expected_ranges, "budget {kb} KiB");
             assert_eq!(owner.stats().admitted, ranges.len() as u64);
             let largest = ranges.iter().map(Range::len).max().unwrap();
             assert!(largest <= kb * 1024);
