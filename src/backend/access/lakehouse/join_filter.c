@@ -957,6 +957,18 @@ lakehouse_join_filter_next_tasks(LakehouseJoinFilter *filter, ScanSession *sessi
 	return !(next == end && end < task_count);
 }
 
+/* An open face may discover that its scan no longer serves a plain base. */
+void
+lakehouse_join_filter_retire(LakehouseJoinFilter *filter)
+{
+	if (filter->build_hook != NULL)
+		filter->build_hook->stopped = true;
+	if (filter->join_bound_active)
+		pg_datalake_join_clear(filter->face->session_of(filter->node));
+	filter->join_bound_active = false;
+	filter->join_retired = true;
+}
+
 bool
 lakehouse_join_filter_retry_unpruned(LakehouseJoinFilter *filter,
 									 bool row_groups_pruned)

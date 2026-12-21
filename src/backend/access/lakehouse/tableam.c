@@ -3263,7 +3263,15 @@ lakehouse_scan_getnextslot(TableScanDesc bscan, ScanDirection direction,
 	 */
 	if (scan->join != NULL)
 	{
-		lakehouse_join_filter_pull(scan->join, tupdesc);
+		/*
+		 * A cursor can acquire transaction-local rows or tombstones after
+		 * ExecutorStart. Check the descriptor before it produces build keys
+		 * or accepts a bound.
+		 */
+		if (!lakehouse_scan_parallel_capable(bscan))
+			lakehouse_join_filter_retire(scan->join);
+		else
+			lakehouse_join_filter_pull(scan->join, tupdesc);
 		scan->join->probe_started = true;
 	}
 
@@ -3476,8 +3484,6 @@ lakehouse_scan_getnextslot(TableScanDesc bscan, ScanDirection direction,
 				}
 				scan->batch_valid = true;
 				scan->batch_cursor = 0;
-				if (scan->join != NULL)
-					scan->join->preserve_first_slot = false;
 				for (i = 0; i < tupdesc->natts; i++)
 				{
 					int			pcol = scan->slot_index[i];
@@ -3584,6 +3590,9 @@ lakehouse_scan_getnextslot(TableScanDesc bscan, ScanDirection direction,
 				lakehouse_slot_profile_record(&scan->slot_profile, slot_start);
 				scan->batch_cursor++;
 				scan->row_in_task = r;
+				/* The batch may have contained only tombstoned rows. */
+				if (scan->join != NULL)
+					scan->join->preserve_first_slot = false;
 				return true;
 			}
 		}

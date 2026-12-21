@@ -764,7 +764,7 @@ lakehouse_managed_plan_custom_path(PlannerInfo *root,
 	cscan->custom_plans = custom_plans;
 	cscan->custom_exprs = NIL;
 	cscan->custom_private = lappend(list_copy(best_path->custom_private),
-								   makeBoolean(managed_uses_checked_role(root, rel->relid)));
+									makeBoolean(managed_uses_checked_role(root, rel->relid)));
 	if (lsecond(cscan->custom_private) != NIL)
 	{
 		Bitmapset  *used = NULL;
@@ -883,8 +883,9 @@ managed_columns_native(PlanState *node)
 static bool
 managed_range_projection_exact(PlanState *node)
 {
-	return lakehouse_scan_range_projection_exact(
-		((LakehouseManagedScanState *) node)->scan);
+	LakehouseManagedScanState *state = (LakehouseManagedScanState *) node;
+
+	return lakehouse_scan_range_projection_exact(state->scan);
 }
 
 /* The session of the open scan; NULL before the open. */

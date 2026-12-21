@@ -50,6 +50,8 @@ Pins (the numbers are those of the comments in exercise()):
       pruned.
   10. A bound that hides every row of a probe which owes its first row: the
       scan reads again without the bound, and the sibling build executes.
+      A DELETE after DECLARE and before FETCH can remove the files' last
+      visible rows. The cursor still evaluates an erroring sibling build.
   11. More tasks than one window of the task step (128), on both faces: a
       serial scan that finds no kept task in a window asks again, and opens
       nothing the bounds drop.
@@ -81,6 +83,7 @@ COLUMNS = {
     "dim2": "k int",
     "fact3": "k int, v int, w int",
     "dim_throw": "k int, pad text",
+    "dim_keep": "k int, pad text",
     "fact_wide": "k int, v int, w int",
     "dim_wide": "k int, pad text",
 }
@@ -90,9 +93,7 @@ KEY_OF_FILE = {0: 250, 5: 250, 11: 250, 1: 450, 6: 450, 7: 450,
 
 
 def extra_tables(root, db, objects):
-    """Two tables the pruning fixture does not have: fact3, every file
-    bounded on k and holding none of the build's key, and dim_throw, one key
-    (6001) outside every file of fact3."""
+    """Add the probe and single-key builds used by the first-row guards."""
     import pyarrow as pa
     from uuid import uuid4
 
@@ -117,6 +118,11 @@ def extra_tables(root, db, objects):
                       [("dt-0.parquet", [pa.array([6001], type=pa.int32()),
                                          pa.array(["x"], type=pa.string())], None)]),
     }
+    fields, schema, _ = tables["dim_throw"]
+    tables["dim_keep"] = (fields, schema, [
+        ("dk-0.parquet", [pa.array([250], type=pa.int32()),
+                         pa.array(["x"], type=pa.string())], None),
+    ])
     # fact_wide: three hundred files of one key each (file f holds key f), so a
     # serial scan meets a second window of the task step; dim_wide holds two keys.
     wide_files = [(f"part-{f:03d}.parquet",
@@ -574,6 +580,17 @@ def exercise(db, directory):
 
                    for n in pruning.iter_plans(guarded_plan)), guarded_plan
 
+
+        # A cursor's CustomScan opens after DECLARE. DELETE tombstones all
+        # rows of the files kept by the upper hash bound. The lower build
+        # still has to run and raise its division-by-zero error.
+        cursor_guarded = guarded.replace("max(k)", "max(1/(k-k))").replace(
+            "JOIN dim_throw", "JOIN dim_keep")
+        for mode in (off, on):
+            sql(db, fixed + mode + "BEGIN; "
+                f"DECLARE c CURSOR FOR {cursor_guarded}; "
+                "DELETE FROM fact3 WHERE k = 250 OR k IS NULL; "
+                "FETCH ALL FROM c; ROLLBACK;", error="22012")
 
         # 11. More tasks than one window of the task step (128): a serial
         #     scan that finds no kept task in a window asks again, and opens

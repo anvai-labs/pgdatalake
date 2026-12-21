@@ -175,6 +175,7 @@ extern void lakehouse_join_filter_set_scan(LakehouseJoinFilter *filter,
 										   const LakehouseJoinFilterFace *face,
 										   PlanState *node);
 extern void lakehouse_join_filter_pull(LakehouseJoinFilter *filter, TupleDesc desc);
+extern void lakehouse_join_filter_retire(LakehouseJoinFilter *filter);
 extern void lakehouse_join_filter_rescan(LakehouseJoinFilter *filter);
 extern void lakehouse_join_filter_dsm_init(LakehouseJoinFilter *filter,
 										   LakehouseJoinFilterShared *shared);

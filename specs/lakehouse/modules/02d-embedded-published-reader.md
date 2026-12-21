@@ -568,7 +568,10 @@ prunes by range only and declines every table that is not a plain base read.
   without local qualifiers. An empty probe can suppress a sibling build.
   If pruning excluded files or groups and no visible tuple reached the
   executor, retry the same pinned scan once without the hint, including its
-  deletes. Count excluded work on the first pass separately from savings.
+  deletes. A managed cursor checks for a transaction-local overlay when
+  reading, including writes between `DECLARE` and `FETCH`. A row discarded
+  by a tombstone does not count as a visible tuple. Count excluded work on
+  the first pass separately from savings.
 - **Measurement.** EXPLAIN ANALYZE reports `Iceberg completed join bound`,
   `Iceberg observed join keys`, `Iceberg files skipped by join` and
   `Iceberg retried empty bound probe`. The last two counters describe
