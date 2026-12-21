@@ -1,12 +1,20 @@
 //! Retained Arrow output for the owned reader.
 
-use arrow::array::{make_array, ArrayData, ArrayRef};
-use arrow::buffer::{BooleanBuffer, Buffer, NullBuffer};
+#[cfg_attr(
+    not(any(test, feature = "host-integration")),
+    expect(
+        dead_code,
+        reason = "The embedded stream only consumes compact output. Exercise indexed transport in its tests."
+    )
+)]
+mod payload;
+
 use arrow::datatypes::DataType;
 use arrow::error::ArrowError;
-use arrow::record_batch::{RecordBatch, RecordBatchOptions};
-use bytes::Bytes;
-use std::collections::{HashMap, HashSet};
+use arrow::record_batch::RecordBatch;
+#[cfg(any(test, feature = "host-integration"))]
+pub(crate) use payload::retain_indexed;
+use payload::Projection;
 use std::fmt;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -230,63 +238,9 @@ impl RetainedBatchBudget {
     /// The owned reader supplies compact, Arrow-allocated transport arrays.
     /// Charge full backing capacities once per batch, even for projected slices.
     pub(crate) fn retain(&self, batch: RecordBatch) -> Result<RetainedBatch, RetainedBatchError> {
-        let (schema, columns, num_rows) = batch.into_parts();
-        let mut projections = HashMap::new();
-        let mut backing_buffers = HashSet::new();
-        let mut column_indices = Vec::with_capacity(columns.len());
-        let mut arrays = Vec::new();
-        let mut bytes = 0_usize;
-        let mut delivered_bytes = 0_u64;
-
-        for column in &columns {
-            let identity = Arc::as_ptr(column).cast::<()>();
-            if let Some(&index) = projections.get(&identity) {
-                column_indices.push(index);
-                continue;
-            }
-
-            let data = column.to_data();
-            if !matches!(
-                data.data_type(),
-                DataType::Boolean
-                    | DataType::Int32
-                    | DataType::Int64
-                    | DataType::Date32
-                    | DataType::Decimal128(_, _)
-                    | DataType::Utf8
-            ) {
-                return Err(RetainedBatchError::UnsupportedType(
-                    data.data_type().clone(),
-                ));
-            }
-            let null_buffer = data.nulls().map(|nulls| nulls.inner().inner());
-            for buffer in data.buffers().iter().chain(null_buffer) {
-                delivered_bytes = delivered_bytes.saturating_add(buffer.len() as u64);
-                let capacity = buffer.capacity();
-                if backing_buffers.insert((buffer.data_ptr(), capacity)) {
-                    bytes = bytes
-                        .checked_add(capacity)
-                        .ok_or(RetainedBatchError::ByteCountOverflow)?;
-                }
-            }
-
-            let index = arrays.len();
-            projections.insert(identity, index);
-            column_indices.push(index);
-            arrays.push(data);
-        }
-
-        let reservation = self.reserve(bytes)?;
-        let arrays = arrays
-            .into_iter()
-            .map(|data| retain_array(data, &reservation))
-            .collect::<Result<Vec<_>, _>>()?;
-        let retained_columns = column_indices
-            .into_iter()
-            .map(|index| arrays[index].clone())
-            .collect();
-        let options = RecordBatchOptions::new().with_row_count(Some(num_rows));
-        let batch = RecordBatch::try_new_with_options(schema, retained_columns, &options)?;
+        let projection = Projection::compact(batch)?;
+        let delivered_bytes = projection.delivered_bytes;
+        let (batch, reservation) = projection.fund(|bytes| self.reserve(bytes))?;
         {
             let mut usage = self
                 .local
@@ -314,7 +268,7 @@ impl RetainedBatchBudget {
         Ok(())
     }
 
-    fn reserve(&self, bytes: usize) -> Result<Arc<Reservation>, RetainedBatchError> {
+    fn reserve(&self, bytes: usize) -> Result<Reservation, RetainedBatchError> {
         // Always lock private then shared. Check both before updating either,
         // including the plan's peak. A preflight slot check alone can race.
         let mut local = self
@@ -338,56 +292,12 @@ impl RetainedBatchBudget {
             usage.retained_bytes += bytes;
             usage.peak_retained_bytes = usage.peak_retained_bytes.max(usage.retained_bytes);
         }
-        Ok(Arc::new(Reservation {
+        Ok(Reservation {
             usage: self.local.usage.clone(),
             shared: self.shared.as_ref().map(|pool| pool.usage.clone()),
             bytes,
-        }))
+        })
     }
-}
-
-fn retain_array(
-    data: ArrayData,
-    reservation: &Arc<Reservation>,
-) -> Result<ArrayRef, RetainedBatchError> {
-    let nulls = data.nulls().map(|nulls| {
-        NullBuffer::new(BooleanBuffer::new(
-            retain_buffer(nulls.inner().inner().clone(), reservation),
-            nulls.offset(),
-            nulls.len(),
-        ))
-    });
-    let buffers = data
-        .buffers()
-        .iter()
-        .map(|buffer| retain_buffer(buffer.clone(), reservation))
-        .collect();
-    let retained = data.into_builder().buffers(buffers).nulls(nulls).build()?;
-    Ok(make_array(retained))
-}
-
-struct BufferOwner<T> {
-    buffer: Buffer,
-    _reservation: Arc<T>,
-}
-
-impl<T> AsRef<[u8]> for BufferOwner<T> {
-    fn as_ref(&self) -> &[u8] {
-        self.buffer.as_slice()
-    }
-}
-
-pub(crate) fn retain_buffer<T: Send + Sync + 'static>(
-    buffer: Buffer,
-    reservation: &Arc<T>,
-) -> Buffer {
-    // The owner follows Arrow's shared allocation through any shallow clone or
-    // slice. Each buffer shares the whole batch reservation to bound retained
-    // batches even when callers keep just one buffer from each.
-    Buffer::from(Bytes::from_owner(BufferOwner {
-        buffer,
-        _reservation: reservation.clone(),
-    }))
 }
 
 #[cfg(test)]
@@ -594,3 +504,6 @@ mod tests {
         assert!(budget.retain(empty).is_ok());
     }
 }
+
+#[cfg(test)]
+mod ownership_tests;

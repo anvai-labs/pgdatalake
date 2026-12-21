@@ -1391,6 +1391,37 @@ temporary and metadata allocations and additional conversion storage on
 the caller still need their own bounds. Measure the extra copy before
 drawing performance conclusions.
 
+### Sharing retained Arrow storage with the Reader (S4f)
+
+The [shared Reader code](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/retained_batch/payload.rs)
+plans the projected arrays and invokes a reservation function once,
+before building the retained buffers. Each distinct projected array
+appears once in the plan. Reconstruct column order and repeated fields
+after attaching the same reservation to each data and validity buffer.
+The caller chooses which budget can grant the bytes. Keep owner discovery,
+registration, queue limits and the PostgreSQL ledger outside this operation.
+
+* [Public visible output](02d-embedded-published-reader.md#host-admission-for-recorded-reads--2026-12-14)
+  already contains compact live rows. Preserve its supported type set,
+  charge shared Arrow backing capacity once, and count initialized bytes
+  separately. Its wrapper carries the batch slot for zero columns. Keep
+  per-plan and optional shared Reader admission independent of 21a.
+* Private indexed output can still contain deleted rows. Never expose it
+  as a public visible batch. Detach flat buffers from decoder storage and
+  charge each copy, even when different arrays overlap. Move the existing
+  live indices and fund their full capacity through the last slice.
+  The [helper adapter](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/scan_helpers/output.rs)
+  checks the lane limit before requesting the experimental execution grant.
+  Leave the unbudgeted queue on its existing path.
+
+Run the [ownership tests](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/retained_batch/ownership_tests.rs)
+also without host integration. The Linux owner tests still exercise the
+scripted PostgreSQL adapter. The [06h threading contract](06h-lake-io-frame.md#decision)
+requires backend-issued credit and local worker allocation before
+production use. The experiment still contacts the owner on workers.
+Keep budgeted plans and SQL helpers disabled. Plan, decoder, temporary
+and conversion storage still need separate bounds.
+
 ### Decision evidence
 
 Independently verify row bags or ordered results and SQL types. Include
