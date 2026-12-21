@@ -231,6 +231,92 @@ fn main_thread_probe_cancels_a_held_read_and_the_error_sticks() {
 }
 
 #[test]
+fn budgeted_begin_refuses_before_projection_and_request_setup() {
+    use crate::memory::front;
+    use scan_helpers::BEGIN_STEPS;
+
+    extern "C" fn cancelled() -> bool {
+        true
+    }
+    let (read, requests) = ffi_fixture(false, None);
+    let session = ScanSession::from_read_plan(read);
+    let mut err = Error::default();
+    let before = requests();
+    front::set_enabled(true);
+    #[cfg(target_os = "linux")]
+    thread_local! {
+        static LOOKUPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+    #[cfg(target_os = "linux")]
+    {
+        extern "C" fn refresh(_: *mut u8, _: usize) -> usize {
+            LOOKUPS.set(LOOKUPS.get() + 1);
+            0
+        }
+        // With no cached address every owner claim needs a lookup.
+        crate::reuse::ranges::instance::set_owner(None);
+        set_test_memory_refresh(refresh);
+        assert_eq!(front::acquire(1), front::Credit::Refused);
+        assert_eq!(LOOKUPS.replace(0), 1);
+    }
+    // SAFETY: no live session, no projection and a writable error buffer.
+    unsafe {
+        assert_eq!(
+            pg_datalake_scan_helpers_begin(
+                ptr::null(),
+                ptr::null(),
+                1,
+                1,
+                1,
+                Some(cancelled),
+                err.0.as_mut_ptr(),
+                err.0.len()
+            ),
+            0
+        );
+    }
+    assert_eq!(err.text(), "NULL scan session");
+    assert_eq!(err.begin(&session, c"not JSON", Some(cancelled)), 0);
+    assert_eq!(err.text(), "scan helper cancelled");
+    for input in [c"[\"score\"]", c"[]", c"not JSON"] {
+        assert_eq!(err.begin(&session, input, None), 0);
+        assert_eq!(err.text(), "scan helper admission refused");
+        assert_eq!(
+            BEGIN_STEPS.take(),
+            [] as [&str; 0],
+            "did setup before refusing"
+        );
+    }
+    // A conflicting limit must also lose to the budget check.
+    let limit = session.preferences.resolve(true).range_prefetch_concurrency;
+    let other = ReadCancellation::for_helpers(if limit == 1 { 2 } else { 1 }).unwrap();
+    assert_eq!(err.begin(&session, c"[]", None), 0);
+    assert_eq!(err.text(), "scan helper admission refused");
+    assert_eq!(BEGIN_STEPS.take(), [] as [&str; 0]);
+    assert_eq!(requests(), before);
+    #[cfg(target_os = "linux")]
+    {
+        assert_eq!(LOOKUPS.get(), 0);
+        PUBLISHED_MEMORY_ADDRESS.set(None);
+    }
+
+    front::set_enabled(false);
+    assert_eq!(err.begin(&session, c"not JSON", None), 0);
+    assert_eq!(err.text(), "invalid scan helper projection");
+    assert_eq!(BEGIN_STEPS.take(), ["decode"]);
+    assert_eq!(err.begin(&session, c"[]", None), 0);
+    assert!(err.text().starts_with("incompatible helper request"));
+    assert_eq!(BEGIN_STEPS.take(), ["decode", "token"]);
+    drop(other);
+    let id = err.begin(&session, c"[\"score\"]", None);
+    assert_ne!(id, 0, "{}", err.text());
+    assert_eq!(BEGIN_STEPS.take(), ["decode", "token", "pool"]);
+    assert!(err.next(id).is_ok());
+    assert_eq!(err.stop(id), 0);
+    assert!(requests() > before);
+}
+
+#[test]
 fn refused_begins_preserve_the_session_and_capacity_errors_are_terminal() {
     let (read, _server) = ffi_fixture(false, None);
     let imported = PreparedReadPlan::from_export(read.to_export()).unwrap();

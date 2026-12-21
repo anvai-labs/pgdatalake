@@ -55,14 +55,19 @@ pub(crate) struct HelperPlan {
 }
 
 impl HelperPlan {
+    /// Plan and decoder memory still lack bounds. Check before preparing
+    /// inputs at the host boundary and again for direct Rust callers.
+    pub(crate) fn budget_allows_start() -> bool {
+        !crate::memory::front::enabled()
+    }
+
     pub(crate) fn new(
         read: &PreparedReadPlan,
         projection: Vec<String>,
         options: ReadTaskOptions<'_>,
         token: ReadCancellation,
     ) -> Option<Self> {
-        // Plan and decoder memory still lack bounds. Preserve existing tokens.
-        if crate::memory::front::enabled() || options.cancellation.is_some() {
+        if !Self::budget_allows_start() || options.cancellation.is_some() {
             return None;
         }
         Some(Self {

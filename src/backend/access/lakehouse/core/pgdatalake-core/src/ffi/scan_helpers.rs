@@ -7,6 +7,7 @@ use super::{
 use crate::parquet::{BatchColumnView, ParquetRows};
 use crate::scan_helpers::{HelperPlan, Limits, OutputBatch, Pull, ScanPool, UnitError};
 use crate::storage::{ReadCancellation, ReadInterruptProbe};
+use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::ffi::{c_char, CStr};
@@ -52,6 +53,11 @@ pub(crate) fn with_helper_signals(
 static NEXT: AtomicU64 = AtomicU64::new(1);
 thread_local! {
     static SCANS: RefCell<HashMap<u64, Scan>> = RefCell::default();
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(super) static BEGIN_STEPS: RefCell<Vec<&'static str>> = const { RefCell::new(Vec::new()) };
 }
 
 struct Scan {
@@ -190,7 +196,8 @@ pub unsafe extern "C" fn pg_datalake_scan_helpers_begin(
     err_buf: *mut c_char,
     err_len: usize,
 ) -> u64 {
-    let result = catch_unwind(AssertUnwindSafe(|| -> Result<u64, String> {
+    const REFUSED: &str = "scan helper admission refused";
+    let result = catch_unwind(AssertUnwindSafe(|| -> Result<u64, Cow<'static, str>> {
         let session = session.as_ref().ok_or("NULL scan session")?;
         let limits = Limits {
             caller_bytes: 0,
@@ -200,14 +207,21 @@ pub unsafe extern "C" fn pg_datalake_scan_helpers_begin(
             bytes: usize::try_from(bytes).map_err(|_| "scan helper byte limit out of range")?,
         };
         if probe.is_some_and(|f| f()) {
-            return Err(describe(UnitError::Cancelled));
+            return Err(describe(UnitError::Cancelled).into());
+        }
+        if !HelperPlan::budget_allows_start() {
+            return Err(REFUSED.into());
         }
         let names: Vec<String> = if projection.is_null() {
             Vec::new()
         } else {
+            #[cfg(test)]
+            BEGIN_STEPS.with_borrow_mut(|steps| steps.push("decode"));
             serde_json::from_slice(CStr::from_ptr(projection).to_bytes())
                 .map_err(|_| "invalid scan helper projection")?
         };
+        #[cfg(test)]
+        BEGIN_STEPS.with_borrow_mut(|steps| steps.push("token"));
         let plan = HelperPlan::new(
             &session.read,
             names,
@@ -217,17 +231,20 @@ pub unsafe extern "C" fn pg_datalake_scan_helpers_begin(
             )
             .ok_or("incompatible helper request limit")?,
         )
-        .ok_or("scan helper admission refused")?;
+        .ok_or(REFUSED)?;
         let id = NEXT
             .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
             .map_err(|_| "scan helper handles exhausted")?;
         registry(|scans| {
+            #[cfg(test)]
+            BEGIN_STEPS.with_borrow_mut(|steps| steps.push("pool"));
             let pool = ScanPool::start(plan, limits).map_err(describe)?;
             scans.insert(id, Scan::new(pool, probe));
             Ok(id)
         })
+        .map_err(Into::into)
     }))
-    .unwrap_or_else(|panic| Err(panic_message(&panic)));
+    .unwrap_or_else(|panic| Err(panic_message(&panic).into()));
     result.unwrap_or_else(|message| {
         set_err(err_buf, err_len, &message);
         0
