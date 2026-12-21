@@ -15,6 +15,8 @@
 use std::ffi::{c_char, CStr, CString};
 
 mod managed_read;
+mod scan_helpers;
+pub use scan_helpers::*;
 mod rewrite;
 #[cfg(test)]
 mod rewrite_tests;
@@ -23,6 +25,8 @@ pub use rewrite::*;
 mod managed_read_tests;
 #[cfg(test)]
 mod physical_row_tests;
+#[cfg(test)]
+mod scan_helpers_tests;
 #[cfg(test)]
 mod stat_tests;
 pub use managed_read::*;
@@ -240,6 +244,25 @@ pub struct ScanSession {
 }
 
 impl ScanSession {
+    fn read_options<'a>(
+        &self,
+        read_interrupt: Option<extern "C" fn() -> bool>,
+        join_predicate: Option<&'a crate::scan::ScanPredicate>,
+    ) -> ReadTaskOptions<'a> {
+        ReadTaskOptions {
+            interrupt: read_interrupt,
+            cancellation: None,
+            coalescing: self.read_coalescing,
+            continued_file: self.completed_visible_file.load(Ordering::Relaxed),
+            group_read_policy: self.group_read_policy,
+            parallel_small_ranges: self.parallel_small_ranges,
+            range_prefetch_concurrency: self.range_prefetch_concurrency,
+            decode_batch_rows: self.decode_batch_rows,
+            window_growth: self.read_window_growth,
+            join_predicate,
+        }
+    }
+
     fn join_keeps_task(&self, index: usize) -> bool {
         self.join_hint
             .as_ref()
@@ -1859,46 +1882,53 @@ impl RowsHandle {
                     h.complete_file();
                     return Ok(None);
                 };
-                h.batch_cols.reserve(view.cols.len());
-                for c in &view.cols {
-                    let (values, spans) = match c.kind {
-                        crate::parquet::BatchKind::Bool => (
-                            c.bools.as_ptr().cast::<std::ffi::c_void>(),
-                            std::ptr::null(),
-                        ),
-                        crate::parquet::BatchKind::Int64
-                        | crate::parquet::BatchKind::TimestampUs
-                        | crate::parquet::BatchKind::Date32
-                        | crate::parquet::BatchKind::Decimal64 => {
-                            (c.i64s.as_ptr().cast::<std::ffi::c_void>(), std::ptr::null())
-                        }
-                        crate::parquet::BatchKind::Float64 => {
-                            (c.f64s.as_ptr().cast::<std::ffi::c_void>(), std::ptr::null())
-                        }
-                        _ => (std::ptr::null(), c.spans.as_ptr()),
-                    };
-                    h.batch_cols.push(PgDatalakeBatchColumn {
-                        kind: c.kind as i32,
-                        decimal_scale: c.decimal_scale,
-                        values,
-                        nulls: c.nulls.as_ptr(),
-                        spans,
-                    });
-                }
-                let batch = PgDatalakeRowBatch {
-                    rows: view.rows as u64,
-                    live_count: view.live_idx.len() as u64,
-                    live_idx: view.live_idx.as_ptr(),
-                    start_abs: view.start_abs,
-                    n_cols: view.cols.len() as u64,
-                    cols: h.batch_cols.as_ptr(),
-                };
+                let batch = batch_for_c(&view, &mut h.batch_cols);
                 h.current_batch = Some(view);
                 h.emitted_row |= batch.live_count != 0;
                 Ok(Some(batch))
             },
             panic_message,
         )
+    }
+}
+
+fn batch_for_c(
+    view: &crate::parquet::BatchView,
+    columns: &mut Vec<PgDatalakeBatchColumn>,
+) -> PgDatalakeRowBatch {
+    columns.reserve(view.cols.len());
+    for c in &view.cols {
+        let (values, spans) = match c.kind {
+            crate::parquet::BatchKind::Bool => (
+                c.bools.as_ptr().cast::<std::ffi::c_void>(),
+                std::ptr::null(),
+            ),
+            crate::parquet::BatchKind::Int64
+            | crate::parquet::BatchKind::TimestampUs
+            | crate::parquet::BatchKind::Date32
+            | crate::parquet::BatchKind::Decimal64 => {
+                (c.i64s.as_ptr().cast::<std::ffi::c_void>(), std::ptr::null())
+            }
+            crate::parquet::BatchKind::Float64 => {
+                (c.f64s.as_ptr().cast::<std::ffi::c_void>(), std::ptr::null())
+            }
+            _ => (std::ptr::null(), c.spans.as_ptr()),
+        };
+        columns.push(PgDatalakeBatchColumn {
+            kind: c.kind as i32,
+            decimal_scale: c.decimal_scale,
+            values,
+            nulls: c.nulls.as_ptr(),
+            spans,
+        });
+    }
+    PgDatalakeRowBatch {
+        rows: view.rows as u64,
+        live_count: view.live_idx.len() as u64,
+        live_idx: view.live_idx.as_ptr(),
+        start_abs: view.start_abs,
+        n_cols: view.cols.len() as u64,
+        cols: columns.as_ptr(),
     }
 }
 
@@ -1922,6 +1952,7 @@ pub struct PgDatalakeBatchColumn {
 /// ascending live-row list (deletes applied in Rust), and one column
 /// entry per projected column.
 #[repr(C)]
+#[derive(Default)]
 pub struct PgDatalakeRowBatch {
     pub rows: u64,
     pub live_count: u64,
@@ -2096,18 +2127,7 @@ unsafe fn rows_open_impl(
                 .iter()
                 .map(std::string::String::as_str)
                 .collect();
-            let options = ReadTaskOptions {
-                interrupt: read_interrupt,
-                cancellation: None,
-                coalescing: s.read_coalescing,
-                continued_file: s.completed_visible_file.load(Ordering::Relaxed),
-                group_read_policy: s.group_read_policy,
-                parallel_small_ranges: s.parallel_small_ranges,
-                range_prefetch_concurrency: s.range_prefetch_concurrency,
-                decode_batch_rows: s.decode_batch_rows,
-                window_growth: s.read_window_growth,
-                join_predicate: s.join_hint.as_ref(),
-            };
+            let options = s.read_options(read_interrupt, s.join_hint.as_ref());
             let rows = if let Some(end) = lookahead_end.and_then(|end| usize::try_from(end).ok()) {
                 s.read.open_task_with_lookahead(
                     task_idx,

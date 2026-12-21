@@ -33,7 +33,7 @@ mod embedded_cache;
 mod integer_filter;
 mod optional_bloom;
 mod partitioned_join;
-mod scan_helpers;
+pub(crate) mod scan_helpers;
 
 const UUID: &str = "2a830328-da37-4b0b-a867-78912e62c620";
 const ROOT: &str = "s3://warehouse/ns/events";

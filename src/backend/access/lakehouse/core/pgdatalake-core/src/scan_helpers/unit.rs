@@ -55,7 +55,7 @@ pub(crate) struct HelperPlan {
 
 impl HelperPlan {
     pub(crate) fn new(
-        read: PreparedReadPlan,
+        read: &PreparedReadPlan,
         projection: &[&str],
         options: ReadTaskOptions<'_>,
         token: ReadCancellation,
@@ -65,7 +65,7 @@ impl HelperPlan {
             return None;
         }
         Some(Self {
-            read: read.into_helper_read(&token)?,
+            read: read.helper_read(&token)?,
             projection: projection.iter().map(|name| (*name).to_owned()).collect(),
             join: options.join_predicate.cloned(),
             options: ReadTaskOptions {

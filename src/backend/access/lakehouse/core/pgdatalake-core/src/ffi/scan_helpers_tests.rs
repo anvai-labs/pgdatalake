@@ -1,0 +1,334 @@
+use super::*;
+use crate::read_task_tests::scan_helpers::ffi_fixture;
+use crate::storage::ReadCancellation;
+use std::mem::MaybeUninit;
+use std::ptr;
+
+#[derive(Default)]
+struct Error([c_char; 32]);
+
+impl Error {
+    fn text(&self) -> &str {
+        unsafe { CStr::from_ptr(self.0.as_ptr()) }.to_str().unwrap()
+    }
+
+    fn begin(
+        &mut self,
+        session: &ScanSession,
+        projection: &CStr,
+        probe: Option<extern "C" fn() -> bool>,
+    ) -> u64 {
+        unsafe {
+            pg_datalake_scan_helpers_begin(
+                session,
+                projection.as_ptr(),
+                2,
+                2,
+                1 << 20,
+                probe,
+                self.0.as_mut_ptr(),
+                self.0.len(),
+            )
+        }
+    }
+
+    fn next(&mut self, id: u64) -> Result<(u64, PgDatalakeRowBatch), i32> {
+        let mut out = MaybeUninit::uninit();
+        let mut file = u64::MAX;
+        unsafe {
+            let status = pg_datalake_scan_helpers_next_batch(
+                id,
+                &raw mut file,
+                out.as_mut_ptr(),
+                self.0.as_mut_ptr(),
+                self.0.len(),
+            );
+            if status == 0 {
+                Ok((file, out.assume_init()))
+            } else {
+                Err(status)
+            }
+        }
+    }
+
+    fn stop(&mut self, id: u64) -> i32 {
+        unsafe { pg_datalake_scan_helpers_stop(id, self.0.as_mut_ptr(), self.0.len()) }
+    }
+}
+
+#[test]
+fn null_bad_foreign_and_stale_handles_never_alias_or_double_free() {
+    let mut err = Error::default();
+    unsafe {
+        assert_eq!(
+            pg_datalake_scan_helpers_begin(
+                ptr::null(),
+                ptr::null(),
+                1,
+                1,
+                1,
+                None,
+                err.0.as_mut_ptr(),
+                err.0.len()
+            ),
+            0
+        );
+    }
+    assert!(err.text().contains("session"));
+    for invalid in [0, u64::MAX] {
+        assert!(matches!(err.next(invalid), Err(2)));
+        assert_eq!(err.stop(invalid), 1);
+    }
+    let (read, _server) = ffi_fixture(false, None);
+    let session = ScanSession::from_read_plan(read);
+    assert_eq!(err.begin(&session, c"not JSON", None), 0);
+    let first = err.begin(&session, c"[]", None);
+    assert_ne!(first, 0, "{}", err.text());
+    std::thread::spawn(move || {
+        let mut other = Error::default();
+        assert!(matches!(other.next(first), Err(2)));
+        assert_eq!(other.stop(first), 1);
+    })
+    .join()
+    .unwrap();
+    let (_, batch) = err.next(first).unwrap();
+    assert_eq!((batch.n_cols, batch.live_count), (0, 2));
+    assert_eq!(err.stop(first), 0);
+    assert_eq!(err.stop(first), 1);
+    let second = err.begin(&session, c"[]", None);
+    assert_ne!(second, 0);
+    assert_ne!(second, first);
+    assert!(matches!(err.next(first), Err(2)));
+    assert_eq!(err.stop(first), 1);
+    assert!(err.next(second).is_ok());
+    assert_eq!(err.stop(second), 0);
+}
+
+#[test]
+fn live_columns_and_file_positions_remain_valid_without_the_session() {
+    let (read, _server) = ffi_fixture(false, None);
+    let session = ScanSession::from_read_plan(read);
+    let mut err = Error::default();
+    let id = err.begin(&session, c"[\"label\",\"score\",\"score\"]", None);
+    assert_ne!(id, 0, "{}", err.text());
+    drop(session);
+    for file in 0..2 {
+        let (actual, batch) = err.next(id).unwrap();
+        assert_eq!(
+            (actual, batch.start_abs, batch.rows, batch.n_cols),
+            (file, 0, 3, 3)
+        );
+        unsafe {
+            let live = std::slice::from_raw_parts(batch.live_idx, batch.live_count as usize);
+            assert_eq!(
+                live,
+                if file == 0 {
+                    &[1, 2][..]
+                } else {
+                    &[0, 1, 2][..]
+                }
+            );
+            let columns = std::slice::from_raw_parts(batch.cols, 3);
+            let text = &columns[0];
+            assert_eq!(*text.nulls.add(1), 1);
+            let keep = *text.spans.add(2);
+            assert_eq!(
+                std::slice::from_raw_parts(keep.ptr, keep.len as usize),
+                b"keep"
+            );
+            for c in &columns[1..] {
+                assert_eq!(*c.values.cast::<i64>().add(1), 20);
+                assert_eq!(*c.nulls.add(2), u8::from(file == 1));
+            }
+        }
+    }
+    assert!(matches!(err.next(id), Err(1)));
+    assert!(matches!(err.next(id), Err(1)));
+    assert_eq!(err.stop(id), 0);
+}
+
+#[test]
+fn binary_spans_survive_until_the_next_pull() {
+    let (read, _server) = ffi_fixture(true, None);
+    let mut err = Error::default();
+    let id = err.begin(&ScanSession::from_read_plan(read), c"[\"prefix\"]", None);
+    assert_ne!(id, 0);
+    let mut pos = 0usize;
+    while let Ok((file, b)) = err.next(id) {
+        assert_eq!((file, b.start_abs), (0, pos as u64));
+        for i in 0..b.rows as usize {
+            unsafe {
+                let span = *(*b.cols).spans.add(i);
+                assert_eq!(
+                    std::slice::from_raw_parts(span.ptr, span.len as usize),
+                    pos.to_le_bytes()
+                );
+            }
+            pos += 1;
+        }
+    }
+    assert_eq!(pos, 2051);
+    assert!(matches!(err.next(id), Err(1)));
+    assert_eq!(err.stop(id), 0);
+}
+
+#[test]
+fn main_thread_probe_cancels_a_held_read_and_the_error_sticks() {
+    thread_local! {
+        static HELD: ReadCancellation = ReadCancellation::default();
+    }
+    static FOREIGN: AtomicBool = AtomicBool::new(false);
+    thread_local! {
+        static HOST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+        static POLLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+    extern "C" fn probe() -> bool {
+        if !HOST.get() {
+            FOREIGN.store(true, Ordering::Relaxed);
+        }
+        POLLS.set(POLLS.get() + 1);
+        POLLS.get() >= 3 && HELD.with(ReadCancellation::is_cancelled)
+    }
+    HOST.set(true);
+    let (release, held) = std::sync::mpsc::channel();
+    let (read, _server) = ffi_fixture(false, Some((HELD.with(Clone::clone), held)));
+    let session = ScanSession::from_read_plan(read);
+    let mut err = Error::default();
+    let id = err.begin(&session, c"[\"score\"]", Some(probe));
+    assert_ne!(id, 0);
+    assert!(matches!(err.next(id), Err(2)));
+    release.send(()).unwrap();
+    let message = err.text().to_owned();
+    assert!(message.contains("cancel"), "{message}");
+    assert!(matches!(err.next(id), Err(2)));
+    assert_eq!(message, err.text());
+    assert_eq!(err.stop(id), 0);
+    assert!(!FOREIGN.load(Ordering::Relaxed));
+    assert_eq!(err.begin(&session, c"[]", Some(probe)), 0);
+    assert!(err.text().contains("cancel"));
+}
+
+#[test]
+fn refused_begins_preserve_the_session_and_capacity_errors_are_terminal() {
+    let (read, _server) = ffi_fixture(false, None);
+    let imported = PreparedReadPlan::from_export(read.to_export()).unwrap();
+    let mut err = Error::default();
+    assert_eq!(
+        err.begin(&ScanSession::from_read_plan(imported), c"[]", None),
+        0
+    );
+    assert!(err.text().contains("refused"));
+    let session = ScanSession::from_read_plan(read);
+    let begin = |workers, err: &mut Error| unsafe {
+        pg_datalake_scan_helpers_begin(
+            &raw const session,
+            c"[\"score\"]".as_ptr(),
+            workers,
+            1,
+            1,
+            None,
+            err.0.as_mut_ptr(),
+            err.0.len(),
+        )
+    };
+    assert_eq!(begin(0, &mut err), 0);
+    assert!(err.text().contains("limits"));
+    let id = begin(1, &mut err);
+    assert_ne!(id, 0);
+    let mut output = PgDatalakeRowBatch {
+        rows: 10,
+        ..Default::default()
+    };
+    let mut file = 1;
+    unsafe {
+        assert_eq!(
+            pg_datalake_scan_helpers_next_batch(
+                id,
+                ptr::null_mut(),
+                &raw mut output,
+                ptr::null_mut(),
+                0
+            ),
+            2
+        );
+        assert_eq!(
+            pg_datalake_scan_helpers_next_batch(
+                id,
+                &raw mut file,
+                ptr::null_mut(),
+                ptr::null_mut(),
+                0
+            ),
+            2
+        );
+        assert_eq!(
+            pg_datalake_scan_helpers_next_batch(
+                id,
+                &raw mut file,
+                &raw mut output,
+                err.0.as_mut_ptr(),
+                err.0.len()
+            ),
+            2
+        );
+    }
+    assert_eq!((file, output.rows), (u64::MAX, 0));
+    assert!(output.cols.is_null() && output.live_idx.is_null());
+    let message = err.text().to_owned();
+    assert!(message.contains("batch needs"));
+    assert!(matches!(err.next(id), Err(2)));
+    assert_eq!(message, err.text());
+    assert_eq!(err.stop(id), 0);
+    let mut serial = session
+        .read
+        .open_task(0, &["score"], ReadTaskOptions::default())
+        .unwrap();
+    assert_eq!(serial.next_batch().unwrap().unwrap().live_idx, [1, 2]);
+}
+
+#[test]
+fn shared_batch_builder_preserves_scaled_and_rendered_values() {
+    use crate::parquet::{BatchKind, BatchView, ParquetRows};
+    use arrow::array::{ArrayRef, Decimal128Array, TimestampMillisecondArray};
+    use arrow::record_batch::RecordBatch;
+    let decimal = |n| {
+        Arc::new(
+            Decimal128Array::from(vec![n])
+                .with_precision_and_scale(30, 2)
+                .unwrap(),
+        ) as ArrayRef
+    };
+    let data = RecordBatch::try_from_iter([
+        (
+            "ts",
+            Arc::new(TimestampMillisecondArray::from(vec![123])) as ArrayRef,
+        ),
+        ("small", decimal(789)),
+        ("wide", decimal(10_i128.pow(22))),
+    ])
+    .unwrap();
+    let view = BatchView {
+        rows: 1,
+        start_abs: 10,
+        live_idx: vec![0],
+        cols: ParquetRows::batch_columns(&data, 0..3, &[]).unwrap(),
+    };
+    let mut columns = Vec::new();
+    let batch = batch_for_c(&view, &mut columns);
+    unsafe {
+        let cols = std::slice::from_raw_parts(batch.cols, 3);
+        assert_eq!(cols[0].kind, BatchKind::TimestampUs as i32);
+        assert_eq!(*cols[0].values.cast::<i64>(), 123_000);
+        assert_eq!(cols[1].kind, BatchKind::Decimal64 as i32);
+        assert_eq!(
+            (cols[1].decimal_scale, *cols[1].values.cast::<i64>()),
+            (2, 789)
+        );
+        assert_eq!(cols[2].kind, BatchKind::Rendered as i32);
+        let span = *cols[2].spans;
+        assert_eq!(
+            std::slice::from_raw_parts(span.ptr, span.len as usize),
+            b"100000000000000000000.00"
+        );
+    }
+}

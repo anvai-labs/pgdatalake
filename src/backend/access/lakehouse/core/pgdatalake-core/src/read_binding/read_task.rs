@@ -38,8 +38,10 @@ struct TaskScope {
 /// The file inventory and delete membership for one authorized scan.
 /// Task indexes refer only to this plan; each open has its own decoder and windows.
 pub(crate) struct PreparedReadPlan {
-    // Only direct managed admission sets this. Never export it to workers.
-    #[cfg(all(test, feature = "host-integration"))]
+    // Only direct managed admission in tests sets this. Keep production
+    // admission closed until the backend safety gates in 21a are met.
+    // Never export eligibility to workers.
+    #[cfg(feature = "host-integration")]
     pub(super) direct_managed: bool,
     plan: ScanPlan,
     schema: Schema,
@@ -178,11 +180,11 @@ impl PreparedReadPlan {
 
     /// The root checks for interrupts before the task can attach its token.
     /// Replace the admission probe here, while still on the admitting thread.
-    #[cfg(all(test, feature = "host-integration"))]
-    pub(crate) fn into_helper_read(mut self, token: &ReadCancellation) -> Option<Self> {
+    #[cfg(feature = "host-integration")]
+    pub(crate) fn helper_read(&self, token: &ReadCancellation) -> Option<Self> {
         use crate::storage::ReadInterrupt;
 
-        let scope = self.scope.as_mut()?;
+        let scope = self.scope.as_ref()?;
         if !self.direct_managed
             || scope.recorded_cache.is_some()
             || matches!(scope.root.interrupt, Some(ReadInterrupt::Token(_)))
@@ -191,8 +193,31 @@ impl PreparedReadPlan {
         {
             return None;
         }
-        scope.root.interrupt = Some(ReadInterrupt::Token(token.clone()));
-        Some(self)
+        // One owned copy per pool keeps the session available for serial
+        // fallback and task identity. Workers share the copy.
+        let mut root = scope.root.clone();
+        root.interrupt = Some(ReadInterrupt::Token(token.clone()));
+        Some(Self {
+            direct_managed: false,
+            plan: self.plan.clone(),
+            schema: self.schema.clone(),
+            scope: Some(TaskScope {
+                recorded_cache: None,
+                root,
+                field_mode: scope.field_mode,
+                fields: scope.fields.clone(),
+                absent: scope.absent.clone(),
+                dropped: scope.dropped.clone(),
+            }),
+            s3: self.s3.clone(),
+            predicate: self.predicate.clone(),
+            guarded_row_groups: self.guarded_row_groups.clone(),
+            deletes: self.deletes.clone(),
+            authority: self.authority.clone(),
+            skip_file_head: self.skip_file_head,
+            static_data_grant: false,
+            instance: None,
+        })
     }
 
     pub(crate) fn set_recorded_cache(
@@ -402,7 +427,7 @@ impl PreparedReadPlan {
             deletes: e.deletes,
             authority: ReadAuthority::PerOpen,
             static_data_grant: false,
-            #[cfg(all(test, feature = "host-integration"))]
+            #[cfg(feature = "host-integration")]
             direct_managed: false,
             instance: None,
             skip_file_head: e.skip_file_head,
@@ -442,7 +467,7 @@ impl PreparedReadPlan {
             deletes,
             #[cfg(feature = "host-integration")]
             static_data_grant: false,
-            #[cfg(all(test, feature = "host-integration"))]
+            #[cfg(feature = "host-integration")]
             direct_managed: false,
             #[cfg(feature = "host-integration")]
             instance: None,

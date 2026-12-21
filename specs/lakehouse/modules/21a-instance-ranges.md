@@ -1079,7 +1079,7 @@ The safety and admission gates above still apply.
 ### One file on a Rust helper (S1)
 
 The [unit runner](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/scan_helpers/unit.rs)
-is compiled only in Rust tests with host integration. A caller supplies one
+runs only in Rust tests with host integration. A caller supplies one
 file index in an admitted, scoped plan. The runner owns the projection and
 join predicate, opens a private cursor on the existing runtime and calls
 the SQL reader's batch path. Only the projected Arrow arrays, file index,
@@ -1154,6 +1154,45 @@ panic during execution or teardown. Signed reads also exercise early
 stop and cancellation with a GET outstanding. These are Rust tests.
 SQL interrupt polling, backend signals, resource admission and the
 foreign function interface remain separate gates.
+
+### Scan helper C interface (S3)
+
+The [host ABI](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/ffi/scan_helpers.rs)
+exports three new names. Only direct managed preparation in a Rust test
+sets the admission flag. In production a valid session still declines
+helper execution and both SQL readers keep their existing pull loops.
+Neither replay nor a worker import inherits that flag.
+
+* `pg_datalake_scan_helpers_begin` takes a live session, projection names
+  as a JSON array (null pointer for no columns), positive worker, batch
+  and byte limits, and an optional interrupt probe. Zero means refusal
+  or error. A nonzero ID belongs to the calling thread and is never reused
+  in the process. The caller keeps its session. One owned copy of the
+  authorized plan per pool supplies all workers. Admission replaces the
+  root probe on the copy. The probe passed to begin must stay callable
+  through stop and must never raise an error or unwind.
+* `pg_datalake_scan_helpers_next_batch` returns 0 for a nonempty result,
+  1 for EOF and 2 for an error. Only success supplies a file index and a
+  `PgDatalakeRowBatch`. The caller thread polls its probe outside the
+  queue lock, including between timed waits. It retains the Arrow data
+  and builds the same column views as the serial cursor. Pointers expire
+  on the next pull or stop. A terminal read or conversion error joins
+  the pool and persists through subsequent pulls. Invalid handles and
+  null output arguments report an error without advancing any cursor.
+* `pg_datalake_scan_helpers_stop` removes the handle and joins any
+  remaining threads. It returns 0 on removal, 1 for an absent handle
+  (including a repeated stop or a different thread) and 2 on error.
+  Always stop a successful begin, including after EOF or error.
+
+The [interface tests](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/ffi/scan_helpers_tests.rs)
+cover a probe interrupting a held GET, stream errors, ownership after
+session drop, file positions, nulls, duplicates, empty projections,
+binary spans, timestamp and decimal conversion, stale handles and
+repeated stops. Before a backend can opt in, apply the safety and
+admission gates above. Account for the plan copy, avoid duplicate
+conversion, reconcile the continued-file flag and per-task join pruning,
+and preserve the SQL fallback for cell text. These entry points alone
+do not provide a backend exit hook or file-open permits.
 
 ### Decision evidence
 

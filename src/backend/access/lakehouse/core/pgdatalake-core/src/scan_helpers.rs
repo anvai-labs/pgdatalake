@@ -5,13 +5,19 @@ pub(crate) use pool::{Limits, ScanPool};
 mod unit;
 pub(crate) use unit::{FileBatch, HelperPlan, UnitError};
 
+#[cfg(test)]
 use crate::storage::{Location, ReadCancellation, S3Options, StorageError, StorageIo};
+#[cfg(test)]
 use std::sync::mpsc;
+#[cfg(test)]
 use std::time::Duration;
+#[cfg(test)]
 use tiny_http::{Header, Request, Response, Server};
 
+#[cfg(test)]
 const TIMEOUT: Duration = Duration::from_secs(10);
 
+#[cfg(test)]
 fn origin() -> (StorageIo, Server) {
     let server = Server::http("127.0.0.1:0").unwrap();
     let s3 = S3Options {
@@ -32,6 +38,7 @@ fn origin() -> (StorageIo, Server) {
     (io, server)
 }
 
+#[cfg(test)]
 fn receive(server: &Server, key: &str) -> Request {
     let request = server.recv_timeout(TIMEOUT).unwrap().expect("missing GET");
     assert_eq!(request.method(), &tiny_http::Method::Get);
@@ -39,6 +46,7 @@ fn receive(server: &Server, key: &str) -> Request {
     request
 }
 
+#[cfg(test)]
 fn reply(request: Request, body: &str) {
     let modified = Header::from_bytes("Last-Modified", "Sat, 21 Nov 2026 00:00:00 GMT").unwrap();
     request
@@ -139,8 +147,10 @@ fn a_release_returns_to_the_queue_of_the_thread_that_took_the_credit() {
     set_enabled(false);
 }
 
+#[cfg(test)]
 fn is_send<T: Send + 'static>() {}
 
+#[cfg(test)]
 fn is_sync<T: Sync + 'static>() {}
 
 #[test]

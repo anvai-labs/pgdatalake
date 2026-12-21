@@ -10,7 +10,7 @@ fn unit(
     token: ReadCancellation,
 ) -> HelperPlan {
     HelperPlan::new(
-        fixture.plan(None).prepare_managed().unwrap(),
+        &fixture.plan(None).prepare_managed().unwrap(),
         columns,
         options,
         token,
@@ -49,7 +49,7 @@ fn only_admission_may_call_the_host_probe() {
         interrupt: Some(probe),
         ..Default::default()
     };
-    let plan = HelperPlan::new(read, &["score"], options, ReadCancellation::default()).unwrap();
+    let plan = HelperPlan::new(&read, &["score"], options, ReadCancellation::default()).unwrap();
     assert!(CALLS.swap(0, Ordering::Relaxed) > 0);
     let batches = collect(plan, 0);
     assert_eq!(CALLS.load(Ordering::Relaxed), 0);
@@ -335,7 +335,7 @@ fn cancellation_before_dispatch_opens_nothing() {
 fn admission_declines_recorded_reads_budgeted_hosts_and_conflicting_tokens() {
     let fixture = SignedFixture::ordinary();
     let read = || fixture.plan(None).prepare_managed().unwrap();
-    let admit = |read, options| HelperPlan::new(read, &[], options, ReadCancellation::default());
+    let admit = |read, options| HelperPlan::new(&read, &[], options, ReadCancellation::default());
     let mut recorded = read();
     recorded
         .set_recorded_cache(crate::reuse::ranges::RecordedData {
@@ -436,7 +436,7 @@ fn uncached_replay_and_worker_import_cannot_enter_the_helper() {
     ] {
         assert!(
             HelperPlan::new(
-                read,
+                &read,
                 &["score"],
                 ReadTaskOptions::default(),
                 ReadCancellation::default()
@@ -531,4 +531,25 @@ fn pool_cancels_a_held_get_before_the_response() {
     let result = pool.next();
     release.send(()).unwrap();
     assert!(matches!(result, Err(UnitError::Cancelled)));
+}
+
+pub(crate) fn ffi_fixture(
+    wide: bool,
+    held: Option<(ReadCancellation, mpsc::Receiver<()>)>,
+) -> (PreparedReadPlan, impl Drop) {
+    let fixture = if let Some((cancellation, release)) = held {
+        SignedFixture::new(
+            fixture_objects(Some(7)),
+            ProviderResponse::Held {
+                object: FIRST,
+                cancellation,
+                release: Some(release),
+            },
+        )
+    } else if wide {
+        wide_file()
+    } else {
+        SignedFixture::ordinary()
+    };
+    (fixture.plan(None).prepare_managed().unwrap(), fixture)
 }
