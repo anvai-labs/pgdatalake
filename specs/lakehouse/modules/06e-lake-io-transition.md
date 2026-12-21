@@ -442,3 +442,12 @@ per-study state. PostgreSQL exposes the two windows through a diagnostic
 setting; an embedded host can attach the same observer to its reader cache.
 The qualification and future access-lease gates are recorded in
 [reader reuse](../23-reader-reuse.md#measuring-validation-age-on-retained-parquet-data).
+
+## Writer extraction status · 2026-12-21
+
+The first [05d](05d-parquet-emission.md) file encoder lives in the
+in-tree Rust workspace as `anvai-io-writer`. Keep its manifest in both
+source distributions that reconstruct the workspace. The PostgreSQL
+host feature selects the dependency. A Reader-only build excludes it.
+The Writer has no Reader, SQL host, object store or catalog dependency.
+It is unpublished. No Reader version, consumer pin or authority changes.

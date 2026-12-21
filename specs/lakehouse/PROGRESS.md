@@ -1,5 +1,15 @@
 # Lakehouse progress and release gates
 
+## Anvai Lake I/O Writer
+
+2026-12-21 · The [05d](modules/05d-parquet-emission.md) Parquet encoder
+now accepts Arrow streams and PostgreSQL row groups in the same internal
+crate. [Stream tests](../../src/backend/access/lakehouse/core/anvai-io-writer/src/tests.rs)
+check filtered readback, invalid inputs, receiver failure and spool limits.
+[Adapter tests](../../src/backend/access/lakehouse/core/pgdatalake-core/src/writer/emission.rs)
+compare the emitted layouts. [06k](modules/06k-arrow-table-writes.md)
+tracks the remaining upload and publication gates.
+
 ## Publication safety and extension packaging
 
 2026-12-17 · A legacy publish reconciles a staged segment only to a carrier

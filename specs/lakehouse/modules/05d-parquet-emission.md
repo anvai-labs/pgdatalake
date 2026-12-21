@@ -259,3 +259,32 @@ encoders for fixtures lacking a table definition do not synthesize one.
 The proposed [06k sink](06k-arrow-table-writes.md) consumes batches under
 the same emission policy. Parallel lanes share the operation's byte and
 file limits. Only the host can commit the resulting file set.
+
+### In-tree Writer boundary · 2026-12-21
+
+The internal [anvai-io-writer crate](../../../src/backend/access/lakehouse/core/anvai-io-writer/src/lib.rs)
+owns policy resolution, group validation, encoding, rolling, the private
+spool and Iceberg metrics. Two entry points feed the same encoder.
+
+* PostgreSQL adapts typed cells to complete groups. `GroupWriter` checks
+  their limits before accepting them. Failure invalidates the writer.
+* [emit_batches](../../../src/backend/access/lakehouse/core/anvai-io-writer/src/stream.rs)
+  pulls a fallible stream of flat Arrow batches. The host supplies a frozen
+  output schema, including field IDs, and performs casts and assignments.
+  Reject missing, nonpositive or repeated IDs and schema drift, even on an
+  empty batch. A valid empty stream emits no file. Process contiguous slices
+  in order. Continue a partial group across input batches so transport
+  batch size does not determine group cuts. Parquet still encodes values.
+
+The sink charges logical bytes using the row adapter's slot sizes and
+enforces the same 128 MiB single-row admission limit. It keeps one current
+input batch, an encoder and one open spool per lane. A slice can retain its
+whole backing allocation. Host admission must cover that allocation,
+encoder scratch, metrics, spool space and any retained or queued outputs.
+The group limit alone does not bound resident memory.
+
+Deliver each closed spool at offset zero with rows, encoded length and
+metrics. A synchronous receiver can stop the stream before another pull.
+An input, encoding or receiver error invalidates the entire attempt,
+including previously delivered files. The host tracks these objects for
+reconciliation. A spool proves neither upload nor authority to commit.
