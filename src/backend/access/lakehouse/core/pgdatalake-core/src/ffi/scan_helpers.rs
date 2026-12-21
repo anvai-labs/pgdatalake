@@ -13,6 +13,40 @@ use std::ffi::{c_char, CStr};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicU64, Ordering};
 
+/// Mask on the creating thread. Doing this inside the worker would leave
+/// even its runtime startup eligible for `PostgreSQL` signal handlers.
+/// The caller must record a successful spawn in its pool before returning
+/// so that a restoration error also cancels and joins the new worker.
+#[cfg(unix)]
+pub(crate) fn with_helper_signals(
+    start: impl FnOnce() -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    use std::{io, mem::MaybeUninit, panic::resume_unwind, ptr};
+
+    let mut all = MaybeUninit::uninit();
+    let mut old = MaybeUninit::uninit();
+    // SAFETY: both sets are disjoint writable sigset_t storage. The input
+    // is initialized before use and old is only read after a successful
+    // mask change. pthread_sigmask returns error numbers directly.
+    unsafe {
+        if libc::sigfillset(all.as_mut_ptr()) != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let error = libc::pthread_sigmask(libc::SIG_BLOCK, all.as_ptr(), old.as_mut_ptr());
+        if error != 0 {
+            return Err(io::Error::from_raw_os_error(error));
+        }
+    }
+    let result = catch_unwind(AssertUnwindSafe(start));
+    // SAFETY: restore the saved mask on this same thread before propagating
+    // a failure or resuming an unwind. We need no second saved mask.
+    let error = unsafe { libc::pthread_sigmask(libc::SIG_SETMASK, old.as_ptr(), ptr::null_mut()) };
+    if error != 0 {
+        return Err(io::Error::from_raw_os_error(error));
+    }
+    result.unwrap_or_else(|payload| resume_unwind(payload))
+}
+
 // Never use a caller-supplied integer as a pointer. IDs are unique across
 // threads, but the table and all borrowed SQL views belong to one thread.
 static NEXT: AtomicU64 = AtomicU64::new(1);
@@ -232,4 +266,28 @@ pub unsafe extern "C" fn pg_datalake_scan_helpers_stop(
         set_err(err_buf, err_len, &message);
         2
     })
+}
+
+#[cfg(test)]
+pub(super) fn release_probe(id: u64) -> impl Fn() -> bool {
+    SCANS.with(|table| table.borrow()[&id].pool.release_probe())
+}
+
+/// Cancel and join all scans on the calling thread, invalidating every
+/// handle and borrowed batch. For backend exit outside any helper call.
+/// Returns false for a busy or unavailable registry or an internal panic.
+#[no_mangle]
+pub extern "C" fn pg_datalake_scan_helpers_stop_all() -> bool {
+    catch_unwind(|| {
+        registry(|scans| {
+            // Stop dispatch everywhere before waiting for any one pool.
+            for scan in scans.values() {
+                scan.pool.cancel();
+            }
+            scans.clear();
+            Ok(())
+        })
+        .is_ok()
+    })
+    .unwrap_or(false)
 }

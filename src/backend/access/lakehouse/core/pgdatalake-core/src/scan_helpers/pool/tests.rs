@@ -492,3 +492,77 @@ fn all_valid_slices_still_retain_the_original_validity_buffer() {
         ));
     }
 }
+
+// Exercise both sides of thread creation. A worker that masks itself on
+// entry would pass the second check but leave a signal delivery race.
+#[cfg(unix)]
+#[test]
+fn signals_are_blocked_at_spawn_and_in_every_worker() {
+    use crate::ffi::scan_helpers_tests::{blocked_signals, with_mixed_mask, HOST_SIGNALS};
+    with_mixed_mask(|original| {
+        let (send, observations) = mpsc::channel();
+        let mut creating = Vec::new();
+        let pool = ScanPool::launch(
+            3,
+            ReadCancellation::default(),
+            limits(3),
+            move |_, _| {
+                send.send(blocked_signals()).unwrap();
+                Ok(())
+            },
+            |worker| {
+                creating.push(blocked_signals());
+                spawn(worker)
+            },
+        )
+        .unwrap();
+        assert_eq!(blocked_signals(), original);
+        let observed: Vec<_> = (0..3)
+            .map(|_| observations.recv_timeout(TIMEOUT).unwrap())
+            .collect();
+        assert_eq!(drain(pool), [] as [(u64, u64); 0]);
+        assert_eq!(creating, vec![HOST_SIGNALS; 3], "mask before spawn");
+        assert_eq!(observed, vec![HOST_SIGNALS; 3], "inherited worker mask");
+    });
+}
+
+#[cfg(unix)]
+#[test]
+fn signals_are_restored_on_partial_start_failure_and_unwind() {
+    use crate::ffi::scan_helpers_tests::{blocked_signals, with_mixed_mask, HOST_SIGNALS};
+    with_mixed_mask(|original| {
+        for unwind in [false, true] {
+            let (send, stopped) = mpsc::channel();
+            let mut first = true;
+            let mut on_failure = Vec::new();
+            let outcome = catch_unwind(AssertUnwindSafe(|| {
+                ScanPool::launch(
+                    2,
+                    ReadCancellation::default(),
+                    limits(2),
+                    |_, _| unreachable!(),
+                    |worker| {
+                        if std::mem::take(&mut first) {
+                            let send = send.clone();
+                            return spawn(Box::new(move || {
+                                worker();
+                                send.send(blocked_signals()).unwrap();
+                            }));
+                        }
+                        on_failure = blocked_signals();
+                        assert!(!unwind, "injected spawn panic");
+                        Err(std::io::Error::other("injected spawn failure"))
+                    },
+                )
+            }));
+            assert_eq!(blocked_signals(), original);
+            if unwind {
+                assert!(outcome.is_err());
+            } else {
+                assert!(matches!(outcome, Ok(Err(UnitError::Start(_)))));
+            }
+            assert_eq!(on_failure, HOST_SIGNALS);
+            assert_eq!(stopped.try_recv().unwrap(), HOST_SIGNALS);
+        }
+    });
+}
