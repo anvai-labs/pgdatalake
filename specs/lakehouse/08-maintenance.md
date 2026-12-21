@@ -287,8 +287,9 @@ DISCARD PLANS;
 ```
 
 Compare aggregate rows and downstream plans with the setting off and
-on. A better estimate can still lead to a slower plan. The setting
-does not enable the separate `lakehouse.grouped_membership` rewrite.
+on. A better estimate can still lead to a slower plan. The separate `lakehouse.grouped_membership` setting defaults to `auto`.
+It can cost an eligible pinned self-join with ordinary column statistics
+while paired collection remains off.
 An administrator can set a role default with
 `ALTER ROLE analyst SET lakehouse.group_estimates = on` and remove it
 with `ALTER ROLE analyst RESET lakehouse.group_estimates` for new sessions.

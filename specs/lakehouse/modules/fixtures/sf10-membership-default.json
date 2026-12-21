@@ -1,0 +1,474 @@
+{
+  "source_sha": "d305109fe26561709dcd7ebf52a3fb765d99673a",
+  "package_sha256": "1f5aa211886dcf96904f4e6aa9110bd8d54e41c94f71ef415526dc91ad9e5a17",
+  "sql_sha256": "3f896ac79a4a08da5183e908a8d9ca4ee8f92d1959e8cb45654af19e8471daac",
+  "oracle": {
+    "rows": 1,
+    "digest": "af8068cbbadf3163e3bee702803a62a6e3135e9774bd391d5f388fe57cb899ff"
+  },
+  "engine": "Release fork, PostgreSQL 20devel, SF10",
+  "query": "scripts/perf/tpcds/queries99/query99.sql",
+  "stats_source": "dynamic",
+  "conditions": "Five fresh explicitly pinned FDW attachments. One persistent backend per arm, JIT off. EXPLAIN each arm, warm each arm once, then three timed pairs alternating which arm executes first. Wall time covers execute and fetchall. Result digesting is outside the timer. Storage counters are completed logical reads including workers, captured after each execution. Instance cache and host load uncontrolled.",
+  "pins": {
+    "web_sales": "9170420233320273276",
+    "web_returns": "8898703620189360826",
+    "customer_address": "2302188698582503303",
+    "web_site": "5470357211137517483",
+    "date_dim": "4331476042592330844"
+  },
+  "sequence": [
+    [
+      "warmup",
+      "off"
+    ],
+    [
+      "warmup",
+      "auto"
+    ],
+    [
+      "pair-1",
+      "off"
+    ],
+    [
+      "pair-1",
+      "auto"
+    ],
+    [
+      "pair-2",
+      "auto"
+    ],
+    [
+      "pair-2",
+      "off"
+    ],
+    [
+      "pair-3",
+      "off"
+    ],
+    [
+      "pair-3",
+      "auto"
+    ]
+  ],
+  "arms": {
+    "off": {
+      "median_s": 32.043,
+      "workers_planned_per_gather": [
+        3
+      ],
+      "producer": "pairs",
+      "warmups": [
+        {
+          "wall_s": 35.745,
+          "rows": 1,
+          "digest": "af8068cbbadf3163e3bee702803a62a6e3135e9774bd391d5f388fe57cb899ff",
+          "origin": {
+            "head_gets": 0,
+            "whole_gets": 0,
+            "whole_bytes": 0,
+            "range_gets": 69,
+            "range_bytes": 69,
+            "stream_gets": 0,
+            "stream_bytes": 0
+          },
+          "loadavg": "14.36"
+        }
+      ],
+      "samples": [
+        {
+          "wall_s": 33.234,
+          "rows": 1,
+          "digest": "af8068cbbadf3163e3bee702803a62a6e3135e9774bd391d5f388fe57cb899ff",
+          "origin": {
+            "head_gets": 0,
+            "whole_gets": 0,
+            "whole_bytes": 0,
+            "range_gets": 67,
+            "range_bytes": 67,
+            "stream_gets": 0,
+            "stream_bytes": 0
+          },
+          "loadavg": "12.08"
+        },
+        {
+          "wall_s": 30.549,
+          "rows": 1,
+          "digest": "af8068cbbadf3163e3bee702803a62a6e3135e9774bd391d5f388fe57cb899ff",
+          "origin": {
+            "head_gets": 0,
+            "whole_gets": 0,
+            "whole_bytes": 0,
+            "range_gets": 67,
+            "range_bytes": 67,
+            "stream_gets": 0,
+            "stream_bytes": 0
+          },
+          "loadavg": "9.14"
+        },
+        {
+          "wall_s": 32.043,
+          "rows": 1,
+          "digest": "af8068cbbadf3163e3bee702803a62a6e3135e9774bd391d5f388fe57cb899ff",
+          "origin": {
+            "head_gets": 0,
+            "whole_gets": 0,
+            "whole_bytes": 0,
+            "range_gets": 67,
+            "range_bytes": 67,
+            "stream_gets": 0,
+            "stream_bytes": 0
+          },
+          "loadavg": "6.83"
+        }
+      ]
+    },
+    "auto": {
+      "median_s": 2.806,
+      "workers_planned_per_gather": [
+        3,
+        3
+      ],
+      "producer": "grouped",
+      "warmups": [
+        {
+          "wall_s": 3.186,
+          "rows": 1,
+          "digest": "af8068cbbadf3163e3bee702803a62a6e3135e9774bd391d5f388fe57cb899ff",
+          "origin": {
+            "head_gets": 0,
+            "whole_gets": 0,
+            "whole_bytes": 0,
+            "range_gets": 76,
+            "range_bytes": 76,
+            "stream_gets": 0,
+            "stream_bytes": 0
+          },
+          "loadavg": "14.36"
+        }
+      ],
+      "samples": [
+        {
+          "wall_s": 3.133,
+          "rows": 1,
+          "digest": "af8068cbbadf3163e3bee702803a62a6e3135e9774bd391d5f388fe57cb899ff",
+          "origin": {
+            "head_gets": 0,
+            "whole_gets": 0,
+            "whole_bytes": 0,
+            "range_gets": 73,
+            "range_bytes": 73,
+            "stream_gets": 0,
+            "stream_bytes": 0
+          },
+          "loadavg": "12.15"
+        },
+        {
+          "wall_s": 2.806,
+          "rows": 1,
+          "digest": "af8068cbbadf3163e3bee702803a62a6e3135e9774bd391d5f388fe57cb899ff",
+          "origin": {
+            "head_gets": 0,
+            "whole_gets": 0,
+            "whole_bytes": 0,
+            "range_gets": 76,
+            "range_bytes": 76,
+            "stream_gets": 0,
+            "stream_bytes": 0
+          },
+          "loadavg": "12.15"
+        },
+        {
+          "wall_s": 2.74,
+          "rows": 1,
+          "digest": "af8068cbbadf3163e3bee702803a62a6e3135e9774bd391d5f388fe57cb899ff",
+          "origin": {
+            "head_gets": 0,
+            "whole_gets": 0,
+            "whole_bytes": 0,
+            "range_gets": 77,
+            "range_bytes": 77,
+            "stream_gets": 0,
+            "stream_bytes": 0
+          },
+          "loadavg": "6.83"
+        }
+      ]
+    }
+  },
+  "full_pass_cost": {
+    "model": "aws-linux-single-start-v1",
+    "profile": {
+      "region": "us-east-1",
+      "instance": "r8id.4xlarge",
+      "vcpu": 16,
+      "memory_gib": 128,
+      "on_demand_usd_hour": 1.33056,
+      "spot_usd_hour": 0.464,
+      "spot_observed_utc": "2026-12-16T05:38:27Z",
+      "spot_source": "https://website.spot.ec2.aws.a2z.com/spot.json",
+      "ec2_offer": "20261214215958",
+      "s3_offer": "20261214230727",
+      "get_head_usd_per_1000": 0.0004,
+      "list_usd_per_1000": 0.005,
+      "os_gib": 32,
+      "cache_gib": 32,
+      "cache_medium": "instance_nvme",
+      "instance_nvme_gb": 950,
+      "gp3_usd_gib_month": 0.08,
+      "standard_usd_gib_month": 0.023
+    },
+    "measured_ns": 146214509508,
+    "route": "private EC2 to same-region S3 Standard via gateway endpoint",
+    "observed_attempts": {
+      "get": null,
+      "head": null,
+      "list": null
+    },
+    "logical_operations": {
+      "get": 608,
+      "head": 0,
+      "list": null
+    },
+    "observed_attempts_usd": 0.0,
+    "logical_operations_usd": 0.0002432,
+    "scope": "modeled subtotal, one estimated request per logical operation",
+    "exclusions": [
+      "launch time outside the pass unless supplied",
+      "unmetered requests",
+      "catalog, encryption, logs, control plane, extra IOPS and throughput",
+      "cross-AZ traffic, client egress and taxes"
+    ],
+    "extra_seconds": 0,
+    "billed_seconds": 147,
+    "unallocated_ns": 410139111,
+    "os_volume_usd": 0.00014518518518518518,
+    "cache_volume_usd": 0.0,
+    "gp3_usd": 0.00014518518518518518,
+    "stored_gib": null,
+    "month_seconds": 2592000,
+    "s3_storage_usd": null,
+    "gateway_and_transfer_usd": 0,
+    "s3_requests_usd": 0.0002432,
+    "missing_request_counts": [
+      "get",
+      "head",
+      "list"
+    ],
+    "blocks": [
+      {
+        "q": 99,
+        "arm": "off",
+        "phase": "explain",
+        "status": "ok",
+        "elapsed_ns": 198752867,
+        "basis": "logical",
+        "get": 18,
+        "head": 0,
+        "list": null,
+        "missing_logical_phases": null,
+        "intervals_complete": null,
+        "parallel_workers_included": null,
+        "get_usd": 7.2e-06,
+        "head_usd": 0.0,
+        "list_usd": null,
+        "spot_usd": 3.3152009172435784e-05,
+        "on_demand_usd": 8.125104852989623e-05
+      },
+      {
+        "q": 99,
+        "arm": "auto",
+        "phase": "explain",
+        "status": "ok",
+        "elapsed_ns": 161274395,
+        "basis": "logical",
+        "get": 18,
+        "head": 0,
+        "list": null,
+        "missing_logical_phases": null,
+        "intervals_complete": null,
+        "parallel_workers_included": null,
+        "get_usd": 7.2e-06,
+        "head_usd": 0.0,
+        "list_usd": null,
+        "spot_usd": 2.825828530422674e-05,
+        "on_demand_usd": 6.728737499507191e-05
+      },
+      {
+        "q": 99,
+        "arm": "off",
+        "phase": "warmup",
+        "status": "ok",
+        "elapsed_ns": 35996514049,
+        "basis": "logical",
+        "get": 69,
+        "head": 0,
+        "list": null,
+        "missing_logical_phases": null,
+        "intervals_complete": null,
+        "parallel_workers_included": true,
+        "get_usd": 2.76e-05,
+        "head_usd": 0.0,
+        "list_usd": null,
+        "spot_usd": 0.004727818300626383,
+        "on_demand_usd": 0.013439127838486931
+      },
+      {
+        "q": 99,
+        "arm": "auto",
+        "phase": "warmup",
+        "status": "ok",
+        "elapsed_ns": 3437566611,
+        "basis": "logical",
+        "get": 76,
+        "head": 0,
+        "list": null,
+        "missing_logical_phases": null,
+        "intervals_complete": null,
+        "parallel_workers_included": true,
+        "get_usd": 3.04e-05,
+        "head_usd": 0.0,
+        "list_usd": null,
+        "spot_usd": 0.0004792577275191255,
+        "on_demand_usd": 0.0013111634716328994
+      },
+      {
+        "q": 99,
+        "arm": "off",
+        "phase": "pair-1",
+        "status": "ok",
+        "elapsed_ns": 33485108510,
+        "basis": "logical",
+        "get": 67,
+        "head": 0,
+        "list": null,
+        "missing_logical_phases": null,
+        "intervals_complete": null,
+        "parallel_workers_included": true,
+        "get_usd": 2.68e-05,
+        "head_usd": 0.0,
+        "list_usd": null,
+        "spot_usd": 0.004399093372711587,
+        "on_demand_usd": 0.012502632085998796
+      },
+      {
+        "q": 99,
+        "arm": "auto",
+        "phase": "pair-1",
+        "status": "ok",
+        "elapsed_ns": 3383576764,
+        "basis": "logical",
+        "get": 73,
+        "head": 0,
+        "list": null,
+        "missing_logical_phases": null,
+        "intervals_complete": null,
+        "parallel_workers_included": true,
+        "get_usd": 2.92e-05,
+        "head_usd": 0.0,
+        "list_usd": null,
+        "spot_usd": 0.00047100804302545524,
+        "on_demand_usd": 0.0012898480144791734
+      },
+      {
+        "q": 99,
+        "arm": "auto",
+        "phase": "pair-2",
+        "status": "ok",
+        "elapsed_ns": 3056642499,
+        "basis": "logical",
+        "get": 76,
+        "head": 0,
+        "list": null,
+        "missing_logical_phases": null,
+        "intervals_complete": null,
+        "parallel_workers_included": true,
+        "get_usd": 3.04e-05,
+        "head_usd": 0.0,
+        "list_usd": null,
+        "spot_usd": 0.0004295188422499839,
+        "on_demand_usd": 0.001169239330715125
+      },
+      {
+        "q": 99,
+        "arm": "off",
+        "phase": "pair-2",
+        "status": "ok",
+        "elapsed_ns": 30800221470,
+        "basis": "logical",
+        "get": 67,
+        "head": 0,
+        "list": null,
+        "missing_logical_phases": null,
+        "intervals_complete": null,
+        "parallel_workers_included": true,
+        "get_usd": 2.68e-05,
+        "head_usd": 0.0,
+        "list_usd": null,
+        "spot_usd": 0.004048516225620502,
+        "on_demand_usd": 0.011502300853059502
+      },
+      {
+        "q": 99,
+        "arm": "off",
+        "phase": "pair-3",
+        "status": "ok",
+        "elapsed_ns": 32293440966,
+        "basis": "logical",
+        "get": 67,
+        "head": 0,
+        "list": null,
+        "missing_logical_phases": null,
+        "intervals_complete": null,
+        "parallel_workers_included": true,
+        "get_usd": 2.68e-05,
+        "head_usd": 0.0,
+        "list_usd": null,
+        "spot_usd": 0.004243492261144316,
+        "on_demand_usd": 0.012058642359137416
+      },
+      {
+        "q": 99,
+        "arm": "auto",
+        "phase": "pair-3",
+        "status": "ok",
+        "elapsed_ns": 2991272266,
+        "basis": "logical",
+        "get": 77,
+        "head": 0,
+        "list": null,
+        "missing_logical_phases": null,
+        "intervals_complete": null,
+        "parallel_workers_included": true,
+        "get_usd": 3.08e-05,
+        "head_usd": 0.0,
+        "list_usd": null,
+        "spot_usd": 0.00042138317223914444,
+        "on_demand_usd": 0.001145283786217276
+      }
+    ],
+    "spot": {
+      "compute_usd": 0.018946666666666667,
+      "unallocated_usd": 5.355361223869368e-05,
+      "subtotal_usd": 0.019335051851851852
+    },
+    "on_demand": {
+      "compute_usd": 0.0543312,
+      "unallocated_usd": 0.00015280902193309996,
+      "subtotal_usd": 0.05471958518518519
+    },
+    "shape_basis": "reference_only"
+  },
+  "catalog_current_plan_comparison": {
+    "dynamic": {
+      "explain_pairs": 103,
+      "changed": 0
+    },
+    "recorded": {
+      "explain_pairs": 103,
+      "changed": 0
+    },
+    "source_sha": "b3d2d1b529f3f16fab22d67656dec9d650597074",
+    "method": "EXPLAIN COSTS OFF FORMAT JSON for the same 103 SQL statements with off and auto on existing analyzed catalog-current SF10 foreign tables, each pair in one read-only transaction."
+  }
+}

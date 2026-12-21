@@ -43,10 +43,11 @@ can run it. A later ANALYZE can replace the estimates.
 
 ## Test the grouped membership planner rule
 
-The rule defaults to **off**. On stock PG19, an administrator must
+The rule defaults to **auto** on both hosts. On stock PG19, an administrator must
 [preload the module or run `LOAD 'anvai_lake_fdw'` in the session](stock/README.md#opt-in-cte-pivot)
 before planning the first statement. A setting alone cannot install the hook.
-On either host, compare a fresh plan with `SET LOCAL lakehouse.grouped_membership = auto` inside a transaction.
+Compare the default plan with a freshly planned control using
+`SET LOCAL lakehouse.grouped_membership = off` inside a transaction.
 Look for a grouped CTE with `count(DISTINCT …) > 1` in place of a pair-producing
 self-join. `client_min_messages = debug1` shows the cost comparison. Use
 `force` only to measure a legal alternative. Neither collector is required.

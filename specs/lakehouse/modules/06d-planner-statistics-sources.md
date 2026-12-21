@@ -47,7 +47,7 @@ of executions required to amortize it.
 ### Scoped membership costs
 
 A scoped table with an expected UUID and a positive table snapshot pin
-has no dynamic planning head. For the opt-in grouped membership cost
+has no dynamic planning head. For the grouped membership cost
 comparison only, use the same local row count and column statistics as
 recorded planning. Require table SELECT and all existing admission checks.
 Keep the original plan on missing evidence, a missing mapping, a query
