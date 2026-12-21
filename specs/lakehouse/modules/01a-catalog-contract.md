@@ -1,5 +1,9 @@
 # Catalog discovery, table definitions and read admission
 
+**2026-12-21 · Proposed extension.** [Plain Parquet resolution](09c-parquet-resolution.md)
+separates a named dataset from an already pinned file set. The existing
+Iceberg reader retains responsibility for snapshots and deletes.
+
 **Proposed contract v1.0, 2026-12-10.** Keep the catalog interfaces and the published Iceberg reader in public `pgdatalake`. A Python job, PostgreSQL backend or ProximaDB worker should be able to link that reader locally. The private `anvailake` operator consumes the same release to deliver a marketplace service. The first deliverable is a read-only vertical slice from a catalog name to independently verified rows at one snapshot. [Provider research and pilot choices](09b-catalog-integration-profiles.md) · [Existing reader contract](02d-embedded-published-reader.md)
 
 ## One table from discovery to rows
