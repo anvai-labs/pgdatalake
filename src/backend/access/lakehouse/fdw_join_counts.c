@@ -1,0 +1,431 @@
+/*-------------------------------------------------------------------------
+ * fdw_join_counts.c
+ *    Transaction-local join sizing experiment (spec 19 section 6.5).
+ *
+ * One complete integer frequency table and one small dimension, from
+ * explicit full-file refreshes. Never open a scan in the planner.
+ *-------------------------------------------------------------------------
+ */
+#include "postgres.h"
+
+#include "access/stratnum.h"
+#include "access/xact.h"
+#include "catalog/pg_opfamily_d.h"
+#include "catalog/pg_type_d.h"
+#include "miscadmin.h"
+#include "nodes/nodeFuncs.h"
+#include "optimizer/optimizer.h"
+#include "optimizer/pathnode.h"
+#include "parser/parse_relation.h"
+#include "utils/guc.h"
+#include "utils/hsearch.h"
+#include "utils/inval.h"
+#include "utils/lsyscache.h"
+#include "utils/memutils.h"
+#include "utils/rel.h"
+#include "utils/syscache.h"
+
+#include "lakehouse_fdw.h"
+
+/* Match the integer diagnostic limits, plus a cap before filtering. */
+#define MAX_FACT_GROUPS 10001
+#define MAX_BUILD_KEYS 4096
+#define MAX_DIM_ROWS 100000
+
+typedef struct CountEntry
+{
+	int64		key;
+	int64		frequency;
+} CountEntry;
+
+typedef struct DimensionRow
+{
+	int64		key;
+	int64		value;
+} DimensionRow;
+
+struct LakehouseJoinCounts
+{
+	MemoryContext context;
+	MemoryContextCallback cleanup;
+	Oid			role;
+	Oid			relid;
+	AttrNumber	key;
+	AttrNumber	filter;
+	uint64		generation;
+	HTAB	   *groups;
+	int64		nulls;
+	DimensionRow *rows;
+	int			used;
+	bool		overflow;
+	char	   *prefix;
+};
+
+static bool enabled;
+static LakehouseJoinCounts *fact;
+static LakehouseJoinCounts *dimension;
+static uint64 generation;
+static joinrel_setup_hook_type previous_hook;
+
+/*
+ * Both scans require a UUID and positive snapshot pin. refresh_distinct
+ * holds ShareUpdateExclusiveLock until transaction end. Fence even local
+ * DDL, and invalidate both sides on changes to shared server bindings.
+ */
+static void
+binding_changed(Datum arg, int cacheid, uint32 hashvalue)
+{
+	generation++;
+}
+
+static void
+forget_counts(void *ptr)
+{
+	if (fact == ptr)
+		fact = NULL;
+	if (dimension == ptr)
+		dimension = NULL;
+}
+
+static bool
+counts_allowed(void)
+{
+	return enabled && IsTransactionBlock() && !IsSubTransaction() && superuser();
+}
+
+LakehouseJoinCounts *
+lakehouse_counts_start(Relation rel, int ncols)
+{
+	LakehouseJoinCounts *c;
+	MemoryContext context;
+	MemoryContext old;
+	HASHCTL		ctl = {0};
+
+	if (ncols > 2 || !counts_allowed())
+		return NULL;
+	context = AllocSetContextCreate(CurrentMemoryContext, "lakehouse join counts", ALLOCSET_DEFAULT_SIZES);
+	old = MemoryContextSwitchTo(context);
+	c = palloc0_object(LakehouseJoinCounts);
+	c->context = context;
+	c->generation = generation;
+	c->role = GetUserId();
+	c->relid = RelationGetRelid(rel);
+	if (ncols == 2)
+	{
+		c->rows = palloc_array(DimensionRow, MAX_DIM_ROWS);
+	}
+	else
+	{
+		ctl.keysize = sizeof(int64);
+		ctl.entrysize = sizeof(CountEntry);
+		ctl.hcxt = context;
+		c->groups = hash_create("fact key counts", MAX_FACT_GROUPS, &ctl,
+								HASH_ELEM | HASH_BLOBS | HASH_CONTEXT);
+	}
+	MemoryContextSwitchTo(old);
+	return c;
+}
+
+/*
+ * Resolve each name in the scan's pinned schema. A physical field ID
+ * needs only one lookup: neither the pin nor the attribute mapping may
+ * change between this refresh and use of the counts.
+ */
+static int64
+physical_field(ScanSession *session, Form_pg_attribute attr)
+{
+	uint64		n = pg_datalake_scan_field_count(session);
+	int64		id = 0;
+
+	for (uint64 i = 0; i < n; i++)
+	{
+		const char *name = pg_datalake_scan_field_name(session, i);
+
+		if (name && strcmp(NameStr(attr->attname), name) == 0)
+		{
+			if (id != 0)
+				return 0;
+			id = pg_datalake_scan_field_id(session, i);
+			if (id <= 0)
+				return 0;
+		}
+	}
+	return id;
+}
+
+bool
+lakehouse_counts_bind(LakehouseJoinCounts *c, ScanSession *session,
+					  Form_pg_attribute key, Form_pg_attribute filter)
+{
+	int64		key_id = physical_field(session, key);
+	int64		filter_id = filter ? physical_field(session, filter) : 0;
+
+	c->key = key->attnum;
+	if (filter)
+		c->filter = filter->attnum;
+	return key_id > 0 && (!filter || (filter_id > 0 && key_id != filter_id));
+}
+
+/* Called only after distinct_batch has validated both physical columns. */
+void
+lakehouse_counts_add(LakehouseJoinCounts *c, const PgDatalakeRowBatch *batch)
+{
+	const PgDatalakeBatchColumn *cols = batch->cols;
+
+	for (uint64 j = 0; !c->overflow && j < batch->live_count; j++)
+	{
+		uint32		r = batch->live_idx[j];
+		int64		key;
+
+		if (cols[0].nulls[r])
+		{
+			c->nulls++;
+			continue;
+		}
+		key = ((const int64 *) cols[0].values)[r];
+		if (c->groups)
+		{
+			bool		found;
+			CountEntry *entry = hash_search(c->groups, &key, HASH_ENTER, &found);
+
+			if (!found)
+				entry->frequency = 0;
+			entry->frequency++;
+			c->overflow = hash_get_num_entries(c->groups) > MAX_FACT_GROUPS;
+		}
+		else if (!cols[1].nulls[r])
+		{
+			if (c->used == MAX_DIM_ROWS)
+				c->overflow = true;
+			else
+				c->rows[c->used++] = (DimensionRow)
+			{
+				key, ((const int64 *) cols[1].values)[r]
+			};
+		}
+	}
+}
+
+/* Serialize once at refresh. Only filtered keys remain to append at plan time. */
+static char *
+fact_prefix(LakehouseJoinCounts *c, int64 live)
+{
+	StringInfoData buf;
+	HASH_SEQ_STATUS seq;
+	CountEntry *entry;
+	const char *separator = "";
+
+	initStringInfo(&buf);
+	appendStringInfo(&buf, "{\"fact_rows\":" INT64_FORMAT ",\"complete_counts\":[", live);
+	hash_seq_init(&seq, c->groups);
+	while ((entry = hash_seq_search(&seq)) != NULL)
+	{
+		appendStringInfo(&buf, "%s[" INT64_FORMAT "," INT64_FORMAT "]", separator, entry->key, entry->frequency);
+		separator = ",";
+	}
+	if (c->nulls)
+		appendStringInfo(&buf, "%s[null," INT64_FORMAT "]", separator, c->nulls);
+	appendStringInfoString(&buf, "],\"build_keys\":[");
+	return buf.data;
+}
+
+void
+lakehouse_counts_finish(LakehouseJoinCounts *c, int64 live)
+{
+	LakehouseJoinCounts **slot = c->groups ? &fact : &dimension;
+	MemoryContext old;
+
+	if (*slot)
+		MemoryContextDelete((*slot)->context);
+	if (c->overflow || c->generation != generation ||
+		(c->groups && hash_get_num_entries(c->groups) + (c->nulls > 0) > MAX_FACT_GROUPS))
+		return;
+	if (c->groups)
+	{
+		old = MemoryContextSwitchTo(c->context);
+		c->prefix = fact_prefix(c, live);
+		hash_destroy(c->groups);
+		c->groups = NULL;
+		MemoryContextSwitchTo(old);
+	}
+	MemoryContextSetParent(c->context, TopTransactionContext);
+	c->cleanup.func = forget_counts;
+	c->cleanup.arg = c;
+	MemoryContextRegisterResetCallback(c->context, &c->cleanup);
+	*slot = c;
+}
+
+static bool
+matches_input(PlannerInfo *root, RelOptInfo *rel, LakehouseJoinCounts *c)
+{
+	RangeTblEntry *rte = root->simple_rte_array[rel->relid];
+
+	if (rte->rtekind != RTE_RELATION || rte->relid != c->relid ||
+		rte->relkind != RELKIND_FOREIGN_TABLE || !rte->inFromCl ||
+		rte->inh || rte->lateral || rte->tablesample || rte->securityQuals ||
+		rel->lateral_relids || !rte->perminfoindex ||
+		OidIsValid(getRTEPermissionInfo(root->parse->rteperminfos, rte)->checkAsUser))
+		return false;
+#ifndef LAKEHOUSE_STOCK_FDW
+	if (rte->lakehouse_snapshot)
+		return false;
+#endif
+	return GetUserId() == c->role && c->generation == generation;
+}
+
+static bool
+matches_column(Node *node, Index relid, AttrNumber attnum)
+{
+	Var		   *var;
+
+	if (!IsA(node, Var))
+		return false;
+	var = (Var *) node;
+	return (Index) var->varno == relid && var->varattno == attnum &&
+		!var->varlevelsup && !var->varnullingrels;
+}
+
+static OpExpr *
+integer_equality(List *clauses)
+{
+	RestrictInfo *ri;
+	OpExpr	   *op;
+	Oid			left,
+				right;
+
+	if (list_length(clauses) != 1)
+		return NULL;
+	ri = linitial_node(RestrictInfo, clauses);
+	if (ri->security_level || ri->pseudoconstant || !IsA(ri->clause, OpExpr))
+		return NULL;
+	op = (OpExpr *) ri->clause;
+	if (list_length(op->args) != 2)
+		return NULL;
+	left = exprType(linitial(op->args));
+	right = exprType(lsecond(op->args));
+	if (op->opno != get_opfamily_member(INTEGER_BTREE_FAM_OID, left, right, BTEqualStrategyNumber))
+		return NULL;
+	return op;
+}
+
+static void
+size_join(PlannerInfo *root, RelOptInfo *join, RelOptInfo *outer, RelOptInfo *inner,
+		  SpecialJoinInfo *sjinfo, List *clauses)
+{
+	RelOptInfo *f = outer;
+	RelOptInfo *d = inner;
+	OpExpr	   *eq;
+	OpExpr	   *filter;
+	Node	   *a;
+	Node	   *b;
+	Const	   *constant;
+	int64		value;
+	int			selected = 0;
+	StringInfoData input;
+	double		estimate;
+	Query	   *q = root->parse;
+
+	if (previous_hook)
+		previous_hook(root, join, outer, inner, sjinfo, clauses);
+
+	/*
+	 * The role dependency below prevents cached estimates from crossing
+	 * roles. It also disqualifies a plan from runtime join-key pruning. Only
+	 * compare sizes when the caller has opted out of that pruning.
+	 */
+	if (!enabled || lakehouse_join_key_pruning || !fact || !dimension || !counts_allowed() ||
+		join->reloptkind != RELOPT_JOINREL || sjinfo->jointype != JOIN_INNER ||
+		f->reloptkind != RELOPT_BASEREL || d->reloptkind != RELOPT_BASEREL ||
+		fact->relid == dimension->relid || root->query_level != 1 ||
+		q->commandType != CMD_SELECT || q->hasRowSecurity || q->hasSubLinks ||
+		q->cteList || q->rowMarks || root->glob->boundParams ||
+		!bms_equal(join->relids, root->all_baserels) || list_length(q->rtable) > 3)
+		return;
+	foreach_node(RangeTblEntry, rte, q->rtable)
+		if (rte->rtekind != RTE_RELATION &&
+			(rte->rtekind != RTE_JOIN || rte->jointype != JOIN_INNER))
+		return;
+	if (root->simple_rte_array[inner->relid]->relid == fact->relid)
+	{
+		f = inner;
+		d = outer;
+	}
+	if (!matches_input(root, f, fact) || !matches_input(root, d, dimension) ||
+		f->baserestrictinfo || contain_volatile_functions((Node *) q))
+		return;
+	eq = integer_equality(clauses);
+	filter = integer_equality(d->baserestrictinfo);
+	if (!eq || !filter)
+		return;
+	a = linitial(eq->args);
+	b = lsecond(eq->args);
+	if (!((matches_column(a, f->relid, fact->key) && matches_column(b, d->relid, dimension->key)) ||
+		  (matches_column(b, f->relid, fact->key) && matches_column(a, d->relid, dimension->key))))
+		return;
+	a = linitial(filter->args);
+	b = lsecond(filter->args);
+	if (IsA(a, Const))
+	{
+		a = lsecond(filter->args);
+		b = linitial(filter->args);
+	}
+	if (!matches_column(a, d->relid, dimension->filter) || !IsA(b, Const))
+		return;
+	constant = (Const *) b;
+	if (constant->constisnull)
+		return;
+	switch (constant->consttype)
+	{
+		case INT2OID:
+			value = DatumGetInt16(constant->constvalue);
+			break;
+		case INT4OID:
+			value = DatumGetInt32(constant->constvalue);
+			break;
+		case INT8OID:
+			value = DatumGetInt64(constant->constvalue);
+			break;
+		default:
+			return;
+	}
+
+	initStringInfo(&input);
+	appendStringInfoString(&input, fact->prefix);
+	for (int i = 0; i < dimension->used; i++)
+	{
+		DimensionRow *row = &dimension->rows[i];
+
+		if (row->value != value)
+			continue;
+		if (++selected > MAX_BUILD_KEYS)
+		{
+			pfree(input.data);
+			return;
+		}
+		appendStringInfo(&input, "%s" INT64_FORMAT, selected == 1 ? "" : ",", row->key);
+	}
+	appendStringInfoString(&input, "]}");
+	estimate = pg_datalake_shadow_integer_join(input.data);
+	pfree(input.data);
+	if (estimate >= 0 && fact->generation == generation && dimension->generation == generation)
+	{
+		join->rows = clamp_row_est(estimate);
+		root->glob->dependsOnRole = true;
+	}
+}
+
+void
+lakehouse_join_counts_init(void)
+{
+	DefineCustomBoolVariable("lakehouse.join_count_estimates",
+							 "Size eligible integer joins from transaction-local complete frequencies.",
+							 "Requires lakehouse.join_key_pruning off when planning.", &enabled, false, PGC_SUSET, 0, NULL, NULL, NULL);
+	CacheRegisterSyscacheCallback(ATTNUM, binding_changed, (Datum) 0);
+	CacheRegisterSyscacheCallback(RELOID, binding_changed, (Datum) 0);
+	CacheRegisterSyscacheCallback(FOREIGNTABLEREL, binding_changed, (Datum) 0);
+	CacheRegisterSyscacheCallback(FOREIGNSERVEROID, binding_changed, (Datum) 0);
+	CacheRegisterSyscacheCallback(FOREIGNDATAWRAPPEROID, binding_changed, (Datum) 0);
+	CacheRegisterSyscacheCallback(USERMAPPINGOID, binding_changed, (Datum) 0);
+	previous_hook = joinrel_setup_hook;
+	joinrel_setup_hook = size_join;
+}

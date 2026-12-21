@@ -619,6 +619,7 @@ pg_lakehouse_refresh_distinct(PG_FUNCTION_ARGS)
 	RowsHandle *volatile rows = NULL;
 	StringInfoData projection;
 	DistinctColumn *columns;
+	LakehouseJoinCounts *volatile counts;
 	int64		snapshot;
 	uint64		files;
 	int64		live = 0;
@@ -638,6 +639,7 @@ pg_lakehouse_refresh_distinct(PG_FUNCTION_ARGS)
 	if (rel->rd_rel->relkind != RELKIND_FOREIGN_TABLE)
 		ereport(ERROR, (errcode(ERRCODE_WRONG_OBJECT_TYPE),
 						errmsg("distinct refresh requires a lakehouse foreign table")));
+	counts = lakehouse_counts_start(rel, ncols);
 	lakehouse_inventory_options(rel, &opts, false);
 	distinct_check_import(rel);
 	if (opts.read_binding.expected_table_uuid == NULL || opts.snapshot_id == NULL ||
@@ -657,6 +659,9 @@ pg_lakehouse_refresh_distinct(PG_FUNCTION_ARGS)
 		if (pg_datalake_scan_snapshot_id(session) != snapshot)
 			ereport(ERROR, (errcode(ERRCODE_DATA_EXCEPTION),
 							errmsg("lakehouse distinct snapshot does not match the pin")));
+		if (counts && !lakehouse_counts_bind(counts, session, columns[0].attr,
+											 ncols == 2 ? columns[1].attr : NULL))
+			counts = NULL;
 		files = pg_datalake_scan_task_count(session);
 		for (uint64 i = 0; i < files; i++)
 		{
@@ -694,6 +699,8 @@ pg_lakehouse_refresh_distinct(PG_FUNCTION_ARGS)
 									errmsg("lakehouse distinct batch read failed: %s", errbuf)));
 				live += batch.live_count;
 				distinct_batch(columns, ncols, &batch);
+				if (counts)
+					lakehouse_counts_add(counts, &batch);
 			}
 			pg_datalake_rows_close(rows);
 			rows = NULL;
@@ -710,6 +717,8 @@ pg_lakehouse_refresh_distinct(PG_FUNCTION_ARGS)
 
 	distinct_publish(rel, columns, ncols, opts.read_binding.expected_table_uuid, snapshot, files, live,
 					 (ReturnSetInfo *) fcinfo->resultinfo);
+	if (counts)
+		lakehouse_counts_finish(counts, live);
 	relation_close(rel, NoLock);
 	PG_RETURN_NULL();
 }
