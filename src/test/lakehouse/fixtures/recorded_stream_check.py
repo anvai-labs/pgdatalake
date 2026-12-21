@@ -14,7 +14,7 @@ from validation_origin import revocable_origins
 
 
 def python_attempt(_mode, route, enrollment, run, groups, first, interrupt):
-    from pgdatalake_embedded import ReaderAdmission, ReadCancellation
+    from pgdatalake_embedded import ReaderAdmission, ReadCancellation, ReadPreferences
     from pgdatalake_embedded.glue import scan_glue
 
     token = ReadCancellation()
@@ -35,7 +35,8 @@ def python_attempt(_mode, route, enrollment, run, groups, first, interrupt):
 
     try:
         report = scan_glue(enrollment, run, **route, authorize=lambda: 1, on_batch=receive,
-                           read_window_growth="off", admission=owner, cancellation=token, observe=True)
+                           read_preferences=ReadPreferences(window_growth="off"),
+                           admission=owner, cancellation=token, observe=True)
     except RuntimeError as error:
         if "storage read interrupted" in str(error):
             status = "cancelled"

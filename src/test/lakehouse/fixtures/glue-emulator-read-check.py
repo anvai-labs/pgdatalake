@@ -202,7 +202,7 @@ def exercise(ready, directory, stream_host=None):
                                    publish_fixture, options, stream_host)
     assert workers.call_count == len(terminal["python"]) == 3
     for call in workers.call_args_list:
-        assert json.loads(call.args[0]).get("read_window_growth") == "off"
+        assert json.loads(call.args[0])["read_preferences"]["window_growth"] == "off"
 
     options["reader_cache"] = ReaderCache(memory_bytes=1 << 20)
     cold = []
@@ -215,13 +215,14 @@ def exercise(ready, directory, stream_host=None):
                       on_batch=lambda batch: None, **limits)
         return json.loads(worker.call_args.args[0])
 
-    assert "read_window_growth" not in binding()
-    assert "read_window_growth" not in binding(read_window_growth=None)
+    assert "read_preferences" not in binding()
+    assert "read_preferences" not in binding(read_preferences=None)
     for mode in ("off", "on", "auto", "budgeted", "bulk"):
-        assert binding(read_window_growth=mode)["read_window_growth"] == mode
+        assert binding(read_preferences=package.ReadPreferences(window_growth=mode))["read_preferences"] == {
+            "version": 1, "window_growth": mode}
         policy_batches = []
         scan_glue(host, run, **options, authorize=lambda: 1, on_batch=policy_batches.append,
-                  read_window_growth=mode)
+                  read_preferences=package.ReadPreferences(window_growth=mode))
         assert exact_score_receipt(run, policy_batches) == receipt
     release_checks(s3, REGION)
     cases = ["exact_rows", "reopened_with_cache", "signed_release_selection"]

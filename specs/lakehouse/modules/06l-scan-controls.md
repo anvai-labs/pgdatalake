@@ -186,7 +186,7 @@ policy selector.
 | Controller | Existing seam | Target exposure and verification |
 |---|---|---|
 | Fork and stock PostgreSQL | GUC snapshot, scan ABI and host admission | Both packages translate once. Parallel workers consume the same settings with their own authorized handles. Test SET LOCAL rollback and zero-worker fallback. Keep the managed cut separate. |
-| Rust and embedded Python | Prepared plan or recorded run, optional owner and cancellation | Use Rust partial preferences. Add optional keyword fields only where a binding lacks them. Test omission, explicit false, zero, early close and a retained Arrow batch. No daemon required. |
+| Rust and embedded Python | Prepared plan or recorded run, optional owner and cancellation | Use Rust partial preferences. Expose one optional profile. Test omission, explicit false, zero, early close and a retained Arrow batch. No daemon required. |
 | ProximaDB | Pinned adapter, typed filter, native or DataFusion consumer | Bind the same partial preferences at query open. Forward residuals and resource grants. Test the exact dependency revision before promoting it. Never duplicate byte scoring in either engine. |
 | Hosted or distributed controller | Host assignment and live authority ports | Negotiate semantics and limits at admission. Keep credentials, private cache keys and process-local pointers outside tickets. Verify the same scan locally before remote qualification. |
 
@@ -286,7 +286,7 @@ never performs I/O or promises delivery.
 
 ```text
 Rust builder       Python local / Glue        PostgreSQL GUCs
-     |                sparse v1 + call               |
+     |                sparse v1               |
      +-----------------------+-----------------------+
                              |
                ReadPreferences.resolve(true)
@@ -318,8 +318,8 @@ downgrade negotiation in v1.
   on each worker. Do not transport a cache entry or grant. Keep both
   PostgreSQL packages on the same export and import functions.
 * **Python.** Local and Glue scans accept a sparse `ReadPreferences`
-  object. Existing explicit growth and decode arguments override those
-  fields at the call. None inherits. Pass the resulting intent through
+  object per call. Use one keyword, `read_preferences`. None inherits.
+  Remove the standalone growth and decode keywords. Pass intent through
   the same Rust parser before authorization or provider access.
 * **Other Rust hosts.** Keep the existing typed builder. New bindings
   can consume the checked record without reimplementing defaults.

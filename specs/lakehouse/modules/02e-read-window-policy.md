@@ -128,7 +128,7 @@ to `Off`.
 | Caller | Inherited default | Explicit override |
 |---|---|---|
 | Direct visible Rust request or recorded run | `ReadWindowGrowth::default()` | `VisibleScanRequest::read_window_growth` or `RunReadOptions::with_read_window_growth` |
-| Embedded Python local and Glue | Omit `read_window_growth` or pass `None` | Pass `off`, `on`, `auto`, `budgeted` or `bulk` |
+| Embedded Python local and Glue | Omit `read_preferences` or its `window_growth` field | Set `ReadPreferences(window_growth=mode)` with `off`, `on`, `auto`, `budgeted` or `bulk` |
 | Stock FDW and fork PostgreSQL | Boot value from the shared C function | `lakehouse.read_window_growth`, including `SET LOCAL` and `RESET` |
 | ProximaDB native adapter | Omit the adapter preference | `AnvaiReaderScan::with_read_window_growth` before execution |
 | Raw StorageIo, copy-on-write and rewrite | Internal `Off`, outside the PostgreSQL scan GUC | Host builder only after separate interrupt, memory and I/O qualification |
@@ -186,7 +186,7 @@ PG session / worker         Rust visible stream        recorded run (local, S3)
   preparation. Never pass a completion flag, handle or cached bytes via DSM.
 * PostgreSQL uses `SET LOCAL lakehouse.read_window_growth = bulk` (ABI 4).
   Rust uses `ReadWindowGrowth::Bulk` on a visible request or recorded-run
-  options. Python local and Glue callbacks can set `read_window_growth="bulk"`.
+  options. Python local and Glue callbacks can set `read_preferences=ReadPreferences(window_growth="bulk")`.
   All hosts inherit the shared default unless the caller selects a policy.
   A host with unknown demand keeps that adaptive default. `off` remains an
   explicit request to disable growth.
@@ -685,9 +685,11 @@ executable arms at both scales. These runs hold the historical
 
 ## Superseded
 
-2026-12-21 · The Python host originally exposed growth and decode rows,
-integer pruning, admission and cache options. It now accepts the other
-five physical preferences as well. PostgreSQL workers formerly sampled
+2026-12-21 · Python callers could pass `read_window_growth` and
+`decode_batch_rows` as standalone keywords. A single `read_preferences`
+object now carries both fields and the other five hints. This removes
+duplicate validation and conflicting sources before release.
+PostgreSQL workers formerly sampled
 their process defaults on import. Transferring the complete leader
 snapshot prevents drift when the host and worker defaults differ.
 
@@ -803,7 +805,8 @@ The two Rust builders accept all seven physical fields. The PostgreSQL
 adapter snapshots them once per prepared scan and passes all seven
 to parallel workers. The local and Glue Python hosts expose the
 [checked profile](06l-scan-controls.md#first-boundary--physical-preferences-v1)
-alongside integer pruning, admission and cache options.
+alongside integer pruning and admission. Only Glue takes the optional
+reader and inventory cache owners.
 ProximaDB's pinned adapter can pass growth and decode rows, a scan filter,
 admission and reusable state. Neither wrapper gets a copy of the range
 algorithm. Qualify additional settings by forwarding typed partial

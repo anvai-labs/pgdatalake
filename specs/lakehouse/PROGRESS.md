@@ -5,7 +5,7 @@
 2026-12-21 · [06l](modules/06l-scan-controls.md) carries seven physical
 hints through a checked Rust record. The [worker regression](../../src/backend/access/lakehouse/core/pgdatalake-core/src/ffi.rs)
 compares the imported settings and provider count. The [wheel fixture](../../src/test/lakehouse/fixtures/embedded_reader_fixture.py)
-checks matching Arrow output, explicit overrides and refusal before
+checks matching Arrow output, explicit hints and refusal before
 authorization on local and emulated Glue routes. Parent limits and
 downstream dependency pins remain separate work.
 

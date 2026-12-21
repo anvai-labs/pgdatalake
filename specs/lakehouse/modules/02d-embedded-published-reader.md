@@ -1,7 +1,8 @@
 # Embedded published Iceberg reader
 
-**Python decode target · 2026-12-16.** Both `scan_local` and `scan_glue`
-take an optional keyword `decode_batch_rows` per scan. Omission or `None`
+**Python decode target · 2026-12-21.** Both `scan_local` and `scan_glue`
+take `read_preferences=ReadPreferences(decode_batch_rows=rows)`.
+[06l](06l-scan-controls.md) defines the shared profile. Omission or `None`
 delegates to the [shared reader policy](../23-reader-reuse.md#parquet-decode-batches).
 Validate an explicit integer with Rust's `DecodeBatchRows::new` before
 authorization or I/O. Apply it to `RunReadOptions` only. Keep the recorded
@@ -1194,6 +1195,10 @@ validator policy, Arrow leases and cache scope unchanged. A caller that
 requires retry equivalence must bind the exact predicate to its job.
 
 ## Superseded
+
+2026-12-21 · The 2026-12-16 API took an optional keyword
+`decode_batch_rows` per scan. Before release, move this choice inside
+the only physical profile so it cannot disagree with another input.
 
 2026-12-17 · The embedded Rust request and Python local/Glue adapters moved
 from a fixed `Off` default to `ReadWindowGrowth::DEFAULT` (`Budgeted`).
