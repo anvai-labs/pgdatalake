@@ -1062,7 +1062,7 @@ exercise Rust threads only. PostgreSQL still starts no scan helpers.
   address and budget flag set, two live 4 MiB execution permits in one
   process fill an 8 MiB budget. Another byte is refused. Dropping and
   flushing the permits separately returns usage to 4 MiB and then zero.
-  A cross-thread drop queues release on the acquiring thread.
+  A cross-thread drop queues release for the acquiring backend.
 * **R3.** Clones of one storage handle can issue overlapping GETs. A clone
   can finish after the original handle drops. This covers the transport.
   Cache admission and reuse on a helper still need their own checks.
@@ -1070,11 +1070,9 @@ exercise Rust threads only. PostgreSQL still starts no scan helpers.
   plans, Parquet cursor and delete state between threads and sharing
   references to both plans. A movable plan can still contain a host probe.
 
-Before enabling helpers, pass the budget and authorized cache context from
-the main thread, keep host callbacks there even on owner replacement, and
-coordinate abandoned requests across the backend. Preserve pending releases
-through helper exit, including buffers whose last reference dies later.
-The safety and admission gates above still apply.
+S4d covers settlement across worker exit for funded allocations.
+Before enabling helpers, account for all retained memory and provide the
+authorized cache context. The safety and admission gates above still apply.
 
 ### One file on a Rust helper (S1)
 
@@ -1313,6 +1311,38 @@ admission code to test suspension, errors and cancellation while a
 synchronous reader waits. End-to-end signal and fork tests with live
 pools, memory and cache authority, task pruning, planner eligibility
 and managed row and TID parity remain prerequisites for SQL use.
+
+### Memory credit across helper lifetimes (S4d)
+
+The [ledger client](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/reuse/instance.rs)
+shares a release queue and one reservation record between the backend
+thread and all its scan pools. Before worker code runs, install a snapshot
+of the budget enable flag and the owner's address. Keep the address
+refresh callback on the backend thread. A missing owner with an enabled
+budget refuses credit. Each worker registers independently. The snapshot
+grants no instance cache access.
+
+* Serialize new reservations, recovery and receipt delivery within this
+  backend. Record the key, class and byte count before sending. If a
+  worker loses a reply and exits, the next caller must resolve the same
+  request before assigning a new key. Release a recovered grant that no
+  allocation used. If that release fails, queue it without re-entering
+  recovery, even at the normal batch threshold.
+* A [funded buffer](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/memory/front.rs)
+  retains the backend's queue through its final slice. A destructor can
+  append a receipt without waiting for socket I/O. Keep unacknowledged
+  receipts visible during delivery. Only remove the completed prefix.
+  An unanswered reservation alone also signals pending work at statement
+  end so that the backend can arrange a successor owner.
+
+The [Linux socket tests](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/reuse/instance_tests.rs)
+run scripted pool tasks with the real owner and ledger. They drop slices
+after both pools exit, replace the owner, lose a grant reply and a release,
+and check that a competing pool can recover the credit. These tests cover
+allocations that already use the budget interface. Ordinary managed and
+foreign scans still start no helpers. Keep budgeted read plans ineligible
+until the plan copy, decoder scratch, queued batches and retained results
+are all covered through final release.
 
 ### Decision evidence
 

@@ -237,7 +237,7 @@ impl ScanPool {
 
     // Queue-only tests run scripted producers without any storage opens.
     #[cfg(test)]
-    fn launch(
+    pub(crate) fn launch(
         files: usize,
         token: ReadCancellation,
         limits: Limits,
@@ -298,11 +298,14 @@ impl ScanPool {
             files,
         };
         let run = Arc::new(run);
+        let budget = crate::reuse::ranges::instance::HelperBudget::capture();
         for index in 0..width {
+            let budget = budget.clone();
             let shared = pool.shared.clone();
             let run = run.clone();
             let worker = move || {
                 let result = catch_unwind(AssertUnwindSafe(|| {
+                    budget.install();
                     shared.work(index, width, files, run.as_ref())
                 }));
                 if let Err(error) = result.unwrap_or(Err(UnitError::Panicked)) {
