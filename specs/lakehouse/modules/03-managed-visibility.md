@@ -1152,16 +1152,24 @@ and pin selection still run at execution.
 An integer predicate is independent of the ability to read fewer columns.
 When no pruning hint is available, allow projection for a single managed
 relation in a read-only query block, including a set-operation input. A
-residual such as `IS NULL` still runs in PostgreSQL. An independent base scan
-in a read-only inner join can use the same path, including joins to a heap,
-another managed alias or a foreign table. Each alias supplies its own required
-fields. For this extension the block must have multiple base relations, no
-remaining outer, semi or anti join, lateral input, row lock, row security,
-sublink, or parameterized or volatile WHERE or JOIN condition. Check the
-preprocessed join tree once per planner root, including equalities
-absorbed into equivalence classes. Whole rows, system columns and full-width
-reads retain their existing paths. The planner flag gates new paths. A prepared
-projection rechecks the cut and descriptor each time.
+residual such as `IS NULL` still runs in PostgreSQL. An independent base
+scan in a read-only inner join or a pulled-up positive semi join can use the
+same path. Each alias supplies its own fields. The block must contain multiple
+base relations. Exclude remaining outer or anti joins, lateral inputs, row
+locks, row security, volatile join-tree conditions and parameterized base
+restrictions. The pure inner-join gate continues to exclude sublinks and
+parameters. A semi-join block can retain the parse-time sublink flag after
+PostgreSQL has already pulled the subquery up. Inspect its preprocessed
+join tree, target list and HAVING expression. Decline surviving SubPlans
+and parameters there, except a locally registered scalar InitPlan output
+with a single output and no direct input parameters. A relation with a
+parameterized base restriction still declines projection-only admission.
+PostgreSQL evaluates the scalar and the exact joins. The reader receives
+only required fields from this optimization. The planner checks block-wide
+eligibility once per root. Whole rows, system columns and full-width reads
+retain their existing paths. An overlay or incompatible descriptor can
+still force full-width execution on a prepared plan.
+[Switch and scale qualification](fixtures/sf10-gap/managed-semi-qualification.md)
 
 The TableAM delays building the candidate's slot map until the exact pin is
 selected. Narrowing requires a delete-free inventory, no local tombstone or
@@ -1204,6 +1212,10 @@ selection of Parquet ranges.
 
 
 ## Superseded
+
+2026-12-20. The multi-relation projection gate admitted only inner joins.
+The semi-join qualification above admits independent scans after pull-up
+and preserves exact PostgreSQL evaluation for duplicate and NULL keys.
 
 2026-12-20. Projection without a pruning hint previously required one
 range-table entry. The inner-join qualification above extends this admission

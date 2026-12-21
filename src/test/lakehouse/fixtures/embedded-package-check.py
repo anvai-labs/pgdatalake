@@ -140,6 +140,26 @@ def check_local_batches(root):
                          metadata_sha256=digest)
 
 
+def check_host_semijoin(enrollment, pin, pointer, scan):
+    from pgdatalake_embedded import RecordedRun
+
+    # The host owns SQL membership. Field 11 also participates in Iceberg
+    # equality deletes, including when it is absent from the returned batch.
+    build_keys = {key for key in (20, 20, None, 99) if key is not None}
+    for fields in ([7], [7, 11]):
+        assignment = RecordedRun.exact(
+            enrollment, run_id="projected-semi", alias="orders", source="static_metadata",
+            snapshot_id=pin["snapshot_id"], schema_id=pin["schema_id"], field_ids=fields,
+            witness_kind="sha256", witness=sha256(pointer.read_bytes()).hexdigest())
+        rows = []
+        def accept(batch):
+            assert batch.num_columns == len(fields)
+            rows.extend(batch.column(0).to_pylist())
+        scan(lambda: enrollment.generation, accept, assignment=assignment)
+        assert sorted(value for value in rows if value is not None) == [10, 12, 20, 20, 30]
+        assert rows.count(None) == 1 and [value for value in rows if value in build_keys] == [20, 20]
+
+
 def read(root, published_root, pointer):
     from pgdatalake_embedded import Enrollment, RecordedRun, S3DataValidatorLimits, scan_local
 
@@ -156,6 +176,8 @@ def read(root, published_root, pointer):
         return scan_local(enrollment, assignment, directory=directory, published_root=published_root,
                           metadata_uri=f"{published_root}/metadata/{pointer.name}", metadata_sha256=digest,
                           authorize=permit, on_batch=receive, **limits)
+
+    check_host_semijoin(enrollment, pin, pointer, scan)
 
     for enrolled, assigned in (
         (replace(enrollment, validator_limits=S3DataValidatorLimits(2, 4096)), run),

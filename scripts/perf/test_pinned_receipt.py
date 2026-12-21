@@ -1187,5 +1187,79 @@ class ManagedJoinQualification(unittest.TestCase):
                 self.assertGreaterEqual(metrics["repeated_bytes"], 0)
 
 
+class ManagedSemiQualification(unittest.TestCase):
+    fixtures = Path(__file__).resolve().parents[2] / "specs/lakehouse/modules/fixtures"
+
+    @classmethod
+    def setUpClass(cls):
+        with ZipFile(cls.fixtures / "sf10-gap/managed-semi-qualification.zip") as archive:
+            cls.arms = {Path(name).stem: json.loads(archive.read(name)) for name in archive.namelist()}
+
+    def test_default_semijoin_and_off_on_exact_q15(self):
+        for scale, old in (("sf1", "base-sf1"), ("sf10", "original")):
+            baseline, candidate, off = (self.arms[k] for k in (old, "new-" + scale, "off-" + scale))
+            census = json.loads((self.fixtures / "tpcds-hotspots" /
+                                 f"managed-projection-screen-{scale}.json").read_text())
+            self.assertEqual(candidate["sql_sha256"], census["queries"]["15"]["sql_sha256"])
+            self.assertNotEqual(baseline["module_sha256"], candidate["module_sha256"])
+            self.assertEqual(off["module_sha256"], candidate["module_sha256"])
+            self.assertEqual((candidate["pruning_source"], off["pruning_source"]), ("default", "session"))
+            self.assertEqual(candidate["settings"]["lakehouse.rowgroup_pruning"], "on")
+            self.assertEqual(off["settings"]["lakehouse.rowgroup_pruning"], "off")
+            baseline_coverage = baseline["reader_events"][0]["coverage"]["managed_published"]
+            self.assertEqual(candidate["reader_events"][0]["coverage"]["managed_published"], baseline_coverage)
+            for arm in (baseline, candidate, off):
+                self.assertEqual(arm["status"], "matched")
+                observed = arm["observed_io"]["statement"]
+                event, = arm["reader_events"]
+                self.assertFalse(event["coverage"]["parallel_plan"])
+                self.assertEqual(event["storage"]["scoped_s3"]["attempts"], observed["gets"] + observed["heads"])
+                for key in ("sql_sha256", "pins", "rows", "sha256", "type_oids"):
+                    self.assertEqual(arm[key], candidate[key])
+                if scale == "sf1":
+                    for key in ("rows", "sha256", "type_oids"):
+                        self.assertEqual(arm[key], arm["scoped_fdw_reference"][key])
+                else:
+                    with (self.fixtures / "sf10-gap/cohorts.csv").open() as stream:
+                        oracle, = [r for r in csv.DictReader(stream) if r["q"] == "15"]
+                    self.assertEqual((arm["rows"], arm["sha256"]), (int(oracle["pg_rows"]), oracle["pg_digest"]))
+            for table, pin in candidate["pins"].items():
+                self.assertEqual(pin, {k: census["pins"][table][k] for k in ("uuid", "pin")})
+            for arm, widths in ((baseline, [0, 0, 2, 3]), (candidate, [2, 3, 4, 4]), (off, [0]*4)):
+                scans = ManagedJoinQualification.fact_scans(arm["explain"]["Plan"], "store_sales")
+                self.assertEqual(sorted(n.get("Lakehouse Cut Projected Columns Applied", 0) for n in scans), widths)
+            for other in (baseline, off):
+                for metric in ("gets", "response_bytes"):
+                    self.assertLess(candidate["observed_io"]["statement"][metric], other["observed_io"]["statement"][metric])
+
+    def test_scope_and_switch_receipts(self):
+        for label, baseline in (("attributed", "original"), ("new-attributed", "new-sf10")):
+            tagged, control = self.arms[label], self.arms[baseline]
+            for key in ("pins", "module_sha256", "rows", "sha256", "type_oids", "settings"):
+                self.assertEqual(tagged[key], control[key])
+            self.assertEqual(tagged["control_sql_sha256"], control["sql_sha256"])
+            self.assertNotEqual(tagged["instrumented_sql_sha256"], control["sql_sha256"])
+            self.assertEqual(tagged["matches_control_io"], tagged["observed_io"] == control["observed_io"])
+            scans = tagged["sales_scans"]
+            self.assertEqual(set(scans), {"sales_cross_items", "sales_average", "sales_this_year", "sales_last_year"})
+            for metric in ("gets", "heads", "response_bytes"):
+                self.assertEqual(sum(s["io"]["all"][metric] for s in scans.values()),
+                                 tagged["observed_io"]["tables"]["store_sales"]["all"][metric])
+        for scale in ("sf1", "sf10"):
+            switch = self.arms["switch-" + scale]
+            self.assertEqual(switch["module_sha256"], self.arms["new-" + scale]["module_sha256"])
+            self.assertEqual(set(switch["results"]), {"catalog_sales", "store_sales"})
+            for table, arms in switch["results"].items():
+                self.assertEqual(switch["pins"][table], self.arms["new-" + scale]["pins"][table])
+                default, off = arms["default"], arms["off"]
+                self.assertEqual(default["sql_sha256"], off["sql_sha256"])
+                self.assertEqual((default["pruning_source"], off["pruning_source"]), ("default", "session"))
+                for key in ("rows", "sha256", "type_oids"):
+                    self.assertEqual(default[key], off[key])
+                    self.assertEqual(default[key], arms["reference"][key])
+                for metric in ("gets", "response_bytes"):
+                    self.assertLess(default["observed_io"]["statement"][metric], off["observed_io"]["statement"][metric])
+
+
 if __name__ == "__main__":
     unittest.main()

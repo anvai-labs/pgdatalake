@@ -93,8 +93,12 @@ of six scans. Each observation tests a different cause.
 The joined-cut qualification extends projection to eligible inner joins.
 On the original SF10 q15, ten additional scans applied projection at the
 same 472 row groups. GETs fell from 58,282 to 16,631 with the same typed
-result. Two semi-join branches still used full-width scans. Compare those
-branches independently before extending admission. On scoped FDW, price
+result. Two semi-join branches still used full-width scans on that build.
+The [follow-up qualification](modules/fixtures/sf10-gap/managed-semi-qualification.md)
+isolates those aliases and qualifies positive semi joins at both scales.
+Original q15 reached 274 GETs at SF1 and 1,125 at SF10. The
+[consumer mapping](modules/06f-portable-planning.md#join-projection-across-lake-io-consumers)
+tracks where each host supplies the fields. On scoped FDW, price
 worker choices against signed requests, repeated bytes and actual launches
 at fixed statistics. [Runtime evidence and follow-up](modules/fixtures/sf10-gap/managed-join-qualification.md)
 

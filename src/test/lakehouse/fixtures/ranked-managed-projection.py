@@ -69,6 +69,53 @@ def sql_type(ice_type):
     raise ValueError(f"unqualified fixture type {ice_type}")
 
 
+def enroll_relation(cur, name, remote, server, role, prefix, md):
+    (schema,) = [s for s in md["schemas"] if s["schema-id"] == md["current-schema-id"]]
+    fields = schema["fields"]
+    columns = sql.SQL(", ").join(
+        sql.SQL("{} {}").format(sql.Identifier(f["name"]), sql_type(f["type"])) for f in fields
+    )
+    cur.execute(
+        sql.SQL("CREATE TABLE {} ({}) USING lakehouse WITH (write_mode='staged')").format(
+            sql.Identifier(name), columns
+        )
+    )
+    binding = str(uuid4())
+    cur.execute("SELECT lakehouse.attach_table(%s::regclass, %s, %s)", (name, remote, server))
+    cur.execute(
+        "SELECT lakehouse.enroll_managed_capture_with_anchor(%s::regclass,%s,%s, "
+        "%s,%s,%s,%s,%s,%s,%s,%s)",
+        (
+            name,
+            remote,
+            server,
+            str(uuid4()),
+            binding,
+            str(uuid4()),
+            md["table-uuid"],
+            md["location"],
+            schema["schema-id"],
+            md["default-spec-id"],
+            md["current-snapshot-id"],
+        ),
+    )
+    cur.execute(
+        "SELECT lakehouse.grant_managed_read(%s, %s::regrole, umid, %s) FROM pg_user_mappings "
+        "WHERE srvname='reader' AND usename=%s",
+        (binding, role, prefix, role),
+    )
+    assert cur.rowcount == 1
+    return {
+        "uuid": md["table-uuid"],
+        "pin": str(md["current-snapshot-id"]),
+        "version": md["format-version"],
+        "schema_id": schema["schema-id"],
+        "spec_id": md["default-spec-id"],
+        "columns": len(fields),
+        "type_counts": dict(sorted(Counter(f["type"] for f in fields).items())),
+    }
+
+
 def prepare(cur, ns, role, catalog, storage):
     cur.execute("CREATE EXTENSION lakehouse")
     cur.execute(
@@ -101,49 +148,7 @@ def prepare(cur, ns, role, catalog, storage):
             missing.append(name)
             continue
         md = load["metadata"]
-        (schema,) = [s for s in md["schemas"] if s["schema-id"] == md["current-schema-id"]]
-        fields = schema["fields"]
-        columns = sql.SQL(", ").join(
-            sql.SQL("{} {}").format(sql.Identifier(f["name"]), sql_type(f["type"])) for f in fields
-        )
-        cur.execute(
-            sql.SQL("CREATE TABLE {} ({}) USING lakehouse WITH (write_mode='staged')").format(
-                sql.Identifier(name), columns
-            )
-        )
-        binding = str(uuid4())
-        cur.execute("SELECT lakehouse.attach_table(%s::regclass, %s, 'enrolled')", (name, f"{ns}.{name}"))
-        cur.execute(
-            "SELECT lakehouse.enroll_managed_capture_with_anchor(%s::regclass,%s,'enrolled', "
-            "%s,%s,%s,%s,%s,%s,%s,%s)",
-            (
-                name,
-                f"{ns}.{name}",
-                str(uuid4()),
-                binding,
-                str(uuid4()),
-                md["table-uuid"],
-                md["location"],
-                schema["schema-id"],
-                md["default-spec-id"],
-                md["current-snapshot-id"],
-            ),
-        )
-        cur.execute(
-            "SELECT lakehouse.grant_managed_read(%s, %s::regrole, umid, %s) FROM pg_user_mappings "
-            "WHERE srvname='reader' AND usename=%s",
-            (binding, role, prefix, role),
-        )
-        assert cur.rowcount == 1
-        tables[name] = {
-            "uuid": md["table-uuid"],
-            "pin": str(md["current-snapshot-id"]),
-            "version": md["format-version"],
-            "schema_id": schema["schema-id"],
-            "spec_id": md["default-spec-id"],
-            "columns": len(fields),
-            "type_counts": dict(sorted(Counter(f["type"] for f in fields).items())),
-        }
+        tables[name] = enroll_relation(cur, name, f"{ns}.{name}", "enrolled", role, prefix, md)
     assert len(tables) + len(missing) == 24
     cur.execute(sql.SQL("GRANT SELECT ON ALL TABLES IN SCHEMA public TO {}").format(sql.Identifier(role)))
     cur.execute(sql.SQL("GRANT USAGE ON SCHEMA lakehouse TO {}").format(sql.Identifier(role)))

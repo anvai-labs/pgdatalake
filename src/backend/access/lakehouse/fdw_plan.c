@@ -596,7 +596,7 @@ lakehouse_fdw_plan_guc_init(void)
 							 PGC_SUSET, 0,
 							 NULL, assign_read_profile, NULL);
 	DefineCustomBoolVariable("lakehouse.rowgroup_pruning",
-							 "Predicate-based pruning (file bounds/partitions AND row-group stats) when a translated predicate exists; rows are always re-checked locally. Off = no plan-time pruning at all.",
+							 "Enable predicate-based file and row-group pruning and eligible projection paths on certified managed cuts. Rows are rechecked locally.",
 							 NULL,
 							 &lakehouse_rowgroup_pruning,
 							 true,
