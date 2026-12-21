@@ -35,6 +35,7 @@ discoverability): [catalog definition and admission](01a-catalog-contract.md) (0
 [FDW bounded staging — implemented](05c-fdw-bounded-staging.md) (05/07),
 [Anvai Lake I/O transition and switch gates](06e-lake-io-transition.md) (01/02/06/08),
 [portable planning and embedded comparison](06f-portable-planning.md) (02/06/08),
+[scan controls and disjoint tile ownership](06l-scan-controls.md) (01/02/06/08/21/23),
 [Arrow transformations and host responsibilities](06g-arrow-transforms.md) (01/02/05/06/08),
 [Lake I/O layering, Arrow contract and partition transforms](06h-lake-io-frame.md) (01/02/05/06/08),
 [lake compute topology: writer, readers and fan-out](06i-lake-compute-topology.md) (03/04/06),

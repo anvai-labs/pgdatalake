@@ -189,6 +189,9 @@ flowchart TB
 
 ## Foundational items
 
+[06l](06l-scan-controls.md) applies F2 and F5 to reader controls. Keep
+assignment identity, physical range choices and retained credits separate.
+
 Each item lists the failure its first test exercises. Each has an
 acceptance vector below.
 

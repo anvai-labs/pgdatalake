@@ -399,6 +399,10 @@ outside both retention decisions.
 
 ### Control ownership across hosts
 
+[06l](06l-scan-controls.md) applies this order to disjoint work, shared
+byte coverage and controller compatibility. It distinguishes an advisory
+preference from a resource limit that must survive every delegation.
+
 Put every portable I/O behavior behind a typed control in Anvai Lake I/O.
 Only the controller knows whether a value came from SQL, a deployment
 profile, command line, environment or a Python argument. A host can offer an
