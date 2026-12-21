@@ -79,6 +79,7 @@ typedef struct LakehouseManagedScanState
 	/* parallel execution (spec 22 follow-up Slice 2) */
 	LakehouseManagedShared *shared; /* DSM state, once the plan is parallel */
 	char	   *plan_json;		/* leader: its exported plan */
+
 } LakehouseManagedScanState;
 
 static Plan *lakehouse_managed_plan_custom_path(PlannerInfo *root,
@@ -88,6 +89,18 @@ static Plan *lakehouse_managed_plan_custom_path(PlannerInfo *root,
 												List *clauses,
 												List *custom_plans);
 static Node *lakehouse_managed_create_scan_state(CustomScan *cscan);
+
+/*
+ * Open the leader's read of this node's table.  Begin reads the capture
+ * binding under the latest snapshot and the attach ledger under a copy of
+ * the active snapshot when present.  The capture policy read is refused
+ * inside a parallel section, so a scan that might need it there opens at
+ * executor start (parallel-aware) or before the run (serial main-plan
+ * scan).  Otherwise the serial scan opens on demand.
+ */
+static void lakehouse_managed_open_scan(LakehouseManagedScanState *state, EState *estate);
+static void lakehouse_managed_refuse_leader_state(Relation rel);
+
 static void lakehouse_managed_begin_custom_scan(CustomScanState *node,
 												EState *estate,
 												int eflags);
@@ -710,15 +723,16 @@ lakehouse_managed_begin_custom_scan(CustomScanState *node,
 	 * parallel plan therefore opens at executor start even for LIMIT 0 —
 	 * and when the ExecutorRun hook then runs the statement without
 	 * parallelism, the scan opened here is simply read serially.
+	 *
+	 * A serial plan opens here for no one.  It keeps its first-demand open
+	 * (lakehouse_managed_scan_next) unless its statement is about to run with
+	 * workers, when the ExecutorRun hook opens it just before
+	 * (lakehouse_managed_open_serial_scans).
 	 */
 	if (cscan->scan.plan.parallel_aware && !state->explain_only &&
 		!IsParallelWorker())
 	{
-		state->scan = lakehouse_begin_managed_custom_scan(
-														  node->ss.ss_currentRelation,
-														  estate->es_snapshot,
-														  state->pred_json,
-														  state->projection_attrs, state->cut_candidate);
+		lakehouse_managed_open_scan(state, estate);
 		state->plan_json = lakehouse_managed_export_plan(state);
 	}
 }
@@ -756,11 +770,7 @@ lakehouse_managed_scan_next(ScanState *node)
 
 	if (state->scan == NULL)
 	{
-		state->scan = lakehouse_begin_managed_custom_scan(
-														  node->ss_currentRelation,
-														  node->ps.state->es_snapshot,
-														  state->pred_json,
-														  state->projection_attrs, state->cut_candidate);
+		lakehouse_managed_open_scan(state, node->ps.state);
 	}
 
 	if (!table_scan_getnextslot(state->scan, ForwardScanDirection, slot))
@@ -941,12 +951,18 @@ static void
 lakehouse_managed_check_parallel(LakehouseManagedScanState *state)
 {
 	if (!lakehouse_scan_parallel_capable(state->scan))
-		ereport(ERROR,
-				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
-				 errmsg("lakehouse: managed table %s acquired state only this backend can see while a parallel scan was under way",
-						RelationGetRelationName(state->scan->rs_rd)),
-				 errdetail("Rows staged, deleted or updated in this transaction, or a truncate, cannot be read consistently by parallel workers."),
-				 errhint("Keep such writes out of a parallel statement, or run it with max_parallel_workers_per_gather = 0.")));
+		lakehouse_managed_refuse_leader_state(state->scan->rs_rd);
+}
+
+static void
+lakehouse_managed_refuse_leader_state(Relation rel)
+{
+	ereport(ERROR,
+			(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+			 errmsg("lakehouse: managed table %s acquired state only this backend can see while a parallel scan was under way",
+					RelationGetRelationName(rel)),
+			 errdetail("Rows staged, deleted or updated in this transaction, or a truncate, cannot be read consistently by parallel workers."),
+			 errhint("Keep such writes out of a parallel statement, or run it with max_parallel_workers_per_gather = 0.")));
 }
 
 static void
@@ -989,32 +1005,136 @@ lakehouse_is_managed_scan(PlanState *node)
 }
 
 /*
- * ExecutorRun hook (spec 22 follow-up Slice 2): does this statement hold a
- * managed scan that must not run inside a parallel section?
+ * Open the leader's read of this node's table, in the executor's query
+ * context: it lives until the executor ends, and the scan is released with
+ * it should an ERROR discard the plan before EndCustomScan.  Three callers
+ * reach it, and the ExecutorRun hook keeps the parallel section out of only
+ * its own: BeginCustomScan and the first fetch also run for a statement
+ * nested in another one, which may sit inside that other's parallel section.
+ * So this asserts what all three keep, never in a worker and never twice
+ * for one node, and leaves a parallel section to the guard in tableam.c
+ * (lookup_capture_binding), which refuses the read there with 0A000 as it
+ * did before any scan was opened early.
+ */
+static void
+lakehouse_managed_open_scan(LakehouseManagedScanState *state, EState *estate)
+{
+	MemoryContext oldcxt = MemoryContextSwitchTo(estate->es_query_cxt);
+
+	Assert(state->scan == NULL && !IsParallelWorker());
+	state->scan = lakehouse_begin_managed_custom_scan(
+													  state->css.ss.ss_currentRelation,
+													  estate->es_snapshot,
+													  state->pred_json,
+													  state->projection_attrs, state->cut_candidate);
+	MemoryContextSwitchTo(oldcxt);
+}
+
+/*
+ * ExecutorRun hook (spec 22 follow-up Slice 2).  Before a run enters
+ * parallel mode it settles two things for every managed read in the plan:
+ * may the statement use workers at all, and which of its scans must be
+ * opened first, because none may BEGIN inside a parallel section.
  *
- *  - the parallel-aware CustomScan: when its table carries state only the
- *    leader can see (this transaction's staged rows, tombstones or a
- *    truncate intent), or is not a plain base read at execution time (the
- *    session GUC switched a reloption-less table to staged; a cached plan
- *    outlives the state it was planned in).  Inside a parallel-aware parent
- *    the leader is merely one participant: there is no "leader reads
- *    serially while workers idle".
- *  - every other managed scan (the plain TableAM scan — sequential, sample,
- *    TID point or TID range — or the serial CustomScan): it starts at its
- *    first fetch, i.e. already inside parallel
- *    mode, where its begin cannot take the latest snapshot the capture
- *    policy read needs.  Such statements failed on core's snapshot rule
- *    before parallel scans existed on this AM.
+ * May it:
  *
- * When so, the statement runs WITHOUT parallelism for this execution: core
+ *  - the managed CustomScan, parallel-aware or serial: not when its table
+ *    carries state only the leader can see (this transaction's staged rows,
+ *    tombstones or a truncate intent), or is not a plain base read at
+ *    execution time (the session GUC switched a reloption-less table to
+ *    staged; a cached plan outlives the state it was planned in).  Inside a
+ *    parallel-aware parent the leader is merely one participant: there is no
+ *    "leader reads serially while workers idle".
+ *  - a plain managed scan (the TableAM's sequential, sample, TID point or
+ *    TID range scan): never.  It starts at its first fetch, i.e. already
+ *    inside parallel mode, where its begin cannot take the latest snapshot
+ *    the capture policy read needs.  Such statements failed on core's
+ *    snapshot rule before parallel scans existed on this AM.
+ *
+ * Every managed read of the plan is reached, the ones under a managed node
+ * included: a managed node whose own table may be read in parallel is not
+ * the end of the walk, its init plans and sub plans are walked like any
+ * other node's.  And a managed read in an init plan or a sub plan keeps the
+ * statement out of parallel mode: such a plan may be evaluated inside the
+ * parallel section, or never evaluated at all.  A non-parallel-aware scan
+ * in one stays demand-opened; executor-start opens of parallel-aware nodes
+ * are not affected.
+ *
+ * A serial managed CustomScan of the main plan is different: the walk below
+ * opens it before the run whether or not execution reaches it.  Its open may
+ * load a table the statement never reads (under recorded statistics or a
+ * cached plan), or fail on one without an identity, where before this change
+ * a scan execution never reached was never opened.  The parallel-aware twin
+ * has made the same choice since Slice 2: it opens at executor start, even
+ * for LIMIT 0.
+ *
+ * A statement that may not runs WITHOUT parallelism for this execution: core
  * executes the plan's local copy in the leader alone, exactly as it does for
  * a resumed portal.  The cached plan itself is untouched (the flag is
- * restored after the run).  A plan with no such scan keeps its workers.
+ * restored after the run).
+ *
+ * A statement that may has every serial managed CustomScan of its main plan
+ * opened first (lakehouse_managed_open_serial_scans): its begin does the
+ * same SPI and snapshot work as a plain scan's, and would fail the same way
+ * at its first fetch.  Only a run that enters parallel mode needs that, so a
+ * run core executes locally anyway keeps the demand open for serial scans:
+ * a cursor does not open such a scan before its first fetch, and a LIMIT 0
+ * in a local run need not open it at all.  The parallel-aware leader's scan
+ * has been open since executor start (BeginCustomScan).  Made with the
+ * statement's scope running, the early open can reuse a matching usable
+ * load-table answer from planning (spec 23 §4) or an earlier read.  Without
+ * one, including when reuse is disabled, the open loads the table.
+ *
+ * Between that open and a first fetch core permits no write of this
+ * transaction: an operation that enters parallel mode is read-only in the
+ * SQL sense, so another command, nextval(), a temporary table or a
+ * data-modifying CTE refuses or runs serially.  That is not an absolute
+ * guarantee.  CREATE TABLE AS writes its new, unread table inside the
+ * parallel section; a function mislabelled PARALLEL SAFE can still be
+ * planned in parallel and its SQL write is refused only when executed there;
+ * an observation already taken by an early open cannot see a subsequent
+ * commit by another session.  A later demand open may see it if that open
+ * makes a fresh observation.  Opening on demand need not mean a new
+ * snapshot or catalog load: the ledger uses the active snapshot, and a
+ * matching planning answer can be reused.  The parallel-aware leader's
+ * scan has opened at executor start since Slice 2.
+ *
  */
+/*
+ * Does a sub plan's state tree hold a managed read: a managed CustomScan, or
+ * a plain TableAM scan of a managed table?  The decision walk keeps the whole
+ * statement out of parallel mode when one is there: a sub plan may be
+ * evaluated inside the parallel section, where no scan may begin, and it may
+ * never be evaluated at all, where an early open would load a table the
+ * statement never reads.
+ */
+static bool
+lakehouse_managed_subplan_has_read(PlanState *node, void *context)
+{
+	Relation	rel;
+
+	if (node == NULL)
+		return false;
+	if (lakehouse_is_managed_scan(node))
+		return true;
+	if (IsA(node, SeqScanState) || IsA(node, SampleScanState) ||
+		IsA(node, TidScanState) || IsA(node, TidRangeScanState))
+	{
+		Oid			amoid = lakehouse_am_oid_if_exists();
+
+		rel = ((ScanState *) node)->ss_currentRelation;
+		if (rel != NULL && OidIsValid(amoid) &&
+			RelationGetForm(rel)->relam == amoid)
+			return true;
+	}
+	return planstate_tree_walker(node, lakehouse_managed_subplan_has_read, context);
+}
+
 static bool
 lakehouse_managed_plan_needs_serial(PlanState *node, void *context)
 {
 	Relation	rel;
+	ListCell   *lc;
 
 	if (node == NULL)
 		return false;
@@ -1023,17 +1143,16 @@ lakehouse_managed_plan_needs_serial(PlanState *node, void *context)
 	{
 		CustomScanState *css = (CustomScanState *) node;
 
-		if (lakehouse_is_managed_scan(node))
-		{
-			if (!css->ss.ps.plan->parallel_aware)
-				return true;
-			return lakehouse_table_needs_serial_read(
-													 RelationGetRelid(css->ss.ss_currentRelation));
-		}
+		if (lakehouse_is_managed_scan(node) &&
+			lakehouse_table_needs_serial_read(
+											  RelationGetRelid(css->ss.ss_currentRelation)))
+			return true;
 
 		/*
-		 * Another provider's node: nothing of ours to decide here, but its
-		 * custom_ps children are still walked below.
+		 * A managed node whose table may be read in parallel, or another
+		 * provider's node: nothing more to decide for the node itself.  Its
+		 * init plans and sub plans are checked below, as any node's are: a
+		 * managed read there keeps the statement out of parallel mode.
 		 */
 	}
 
@@ -1057,7 +1176,75 @@ lakehouse_managed_plan_needs_serial(PlanState *node, void *context)
 			return true;
 	}
 
+	/*
+	 * A managed read in this node's init plans or sub plans keeps the
+	 * statement out of parallel mode: such a plan may be evaluated inside the
+	 * parallel section, or never evaluated at all, and an early open would
+	 * then load a table the statement never reads, or fail on one it would
+	 * never touch.  A non-parallel-aware scan opens on demand or not at all;
+	 * this decision does not undo any parallel-aware executor-start open.
+	 */
+	foreach(lc, node->initPlan)
+		if (lakehouse_managed_subplan_has_read(((SubPlanState *) lfirst(lc))->planstate, context))
+		return true;
+	foreach(lc, node->subPlan)
+		if (lakehouse_managed_subplan_has_read(((SubPlanState *) lfirst(lc))->planstate, context))
+		return true;
+
 	return planstate_tree_walker(node, lakehouse_managed_plan_needs_serial, context);
+}
+
+/*
+ * Open every serial managed CustomScan of a plan state the run is about to
+ * execute in parallel mode: these run in the leader alone, and each would
+ * otherwise begin at its first fetch, inside the parallel section.  The
+ * parallel-aware nodes are open since executor start, and a worker never
+ * receives a serial node.  The scans are opened with the statement's scope
+ * running (lakehouse_reader_scope_as_running): the run hook that marks it
+ * so runs later than this one.  A scan opened outside the scope could not
+ * reuse a matching answer from the statement's planning.
+ */
+static bool
+lakehouse_managed_open_serial_scans(PlanState *node, void *context)
+{
+	EState	   *estate = (EState *) context;
+
+	if (node == NULL)
+		return false;
+
+	if (lakehouse_is_managed_scan(node))
+	{
+		CustomScanState *css = (CustomScanState *) node;
+		LakehouseManagedScanState *state = (LakehouseManagedScanState *) node;
+
+		if (!css->ss.ps.plan->parallel_aware && !state->explain_only &&
+			state->scan == NULL)
+			lakehouse_managed_open_scan(state, estate);
+
+		/*
+		 * The node's own scan is settled: open since executor start for a
+		 * parallel-aware node, just opened or not wanted for a serial one. A
+		 * statement that gets here holds no managed read in an init plan or a
+		 * sub plan (the decision kept it serial), so the walks below meet
+		 * none there; they still recurse like any walker.
+		 */
+	}
+
+	return planstate_tree_walker(node, lakehouse_managed_open_serial_scans, context);
+}
+
+typedef struct LakehouseManagedRunOpen
+{
+	PlanState  *planstate;
+	EState	   *estate;
+} LakehouseManagedRunOpen;
+
+static void
+lakehouse_managed_open_serial_scans_for_run(void *argument)
+{
+	LakehouseManagedRunOpen *open = argument;
+
+	lakehouse_managed_open_serial_scans(open->planstate, open->estate);
 }
 
 static ExecutorRun_hook_type prev_exec_run_hook = NULL;
@@ -1067,11 +1254,20 @@ lakehouse_managed_exec_run(QueryDesc *queryDesc, ScanDirection direction,
 						   uint64 count)
 {
 	PlannedStmt *pstmt = queryDesc->plannedstmt;
+	LakehouseManagedRunOpen run_open;
 	bool		saved;
 
+	/*
+	 * standard_ExecutorRun enters parallel mode only for the complete
+	 * execution of a plan it has not executed before: a run asked to stop
+	 * early (a cursor's FETCH, a portal resumed by Execute with a row limit)
+	 * or a second run of the same plan is executed locally.  A no-movement
+	 * run (e.g. EXPLAIN ANALYZE on CREATE TABLE AS WITH NO DATA) does not
+	 * execute the plan at all, so it must not open serial scans.
+	 */
 	if (pstmt == NULL || !pstmt->parallelModeNeeded ||
-		queryDesc->planstate == NULL ||
-		!lakehouse_managed_plan_needs_serial(queryDesc->planstate, NULL))
+		queryDesc->planstate == NULL || queryDesc->already_executed ||
+		direction == NoMovementScanDirection || count != 0)
 	{
 		if (prev_exec_run_hook)
 			prev_exec_run_hook(queryDesc, direction, count);
@@ -1080,25 +1276,38 @@ lakehouse_managed_exec_run(QueryDesc *queryDesc, ScanDirection direction,
 		return;
 	}
 
-	/*
-	 * standard_ExecutorRun reads parallelModeNeeded once, before it enters
-	 * parallel mode; cleared for this run, the Gather launches no workers and
-	 * the leader executes the plan alone.
-	 */
-	saved = pstmt->parallelModeNeeded;
-	pstmt->parallelModeNeeded = false;
-	PG_TRY();
+	if (lakehouse_managed_plan_needs_serial(queryDesc->planstate, NULL))
 	{
-		if (prev_exec_run_hook)
-			prev_exec_run_hook(queryDesc, direction, count);
-		else
-			standard_ExecutorRun(queryDesc, direction, count);
+		/*
+		 * standard_ExecutorRun reads parallelModeNeeded once, before it
+		 * enters parallel mode; cleared for this run, the Gather launches no
+		 * workers and the leader executes the plan alone.
+		 */
+		saved = pstmt->parallelModeNeeded;
+		pstmt->parallelModeNeeded = false;
+		PG_TRY();
+		{
+			if (prev_exec_run_hook)
+				prev_exec_run_hook(queryDesc, direction, count);
+			else
+				standard_ExecutorRun(queryDesc, direction, count);
+		}
+		PG_FINALLY();
+		{
+			pstmt->parallelModeNeeded = saved;
+		}
+		PG_END_TRY();
+		return;
 	}
-	PG_FINALLY();
-	{
-		pstmt->parallelModeNeeded = saved;
-	}
-	PG_END_TRY();
+
+	run_open.planstate = queryDesc->planstate;
+	run_open.estate = queryDesc->estate;
+	lakehouse_reader_scope_as_running(queryDesc, lakehouse_managed_open_serial_scans_for_run,
+									  &run_open);
+	if (prev_exec_run_hook)
+		prev_exec_run_hook(queryDesc, direction, count);
+	else
+		standard_ExecutorRun(queryDesc, direction, count);
 }
 
 void

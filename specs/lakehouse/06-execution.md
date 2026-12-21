@@ -280,12 +280,30 @@ for exact hash-table sizing while keeping `total_cost` undivided so standalone
 scans and aggregates on small tables remain serial. Partial execution never runs in parallel: core
 forces a plan that was already executed or is asked to stop early to run
 without parallelism. On the managed face an `ExecutorRun` hook applies the
-same lever — a statement that holds a plain managed scan, or a managed table
-with state only the leader can see (staged rows, tombstones, a truncate
-intent) or a non-base read shape at execution time (staged mode, a bound
-cut), runs without parallelism for that execution; inside a parallel-aware
-parent the leader is merely one participant, so no "workers idle, leader
-serial" fallback exists. See the
+same lever — a statement that holds a plain managed scan (the access
+method's sequential, sample or TID scan), or a managed table with state only
+the leader can see (staged rows, tombstones, a truncate intent) or a
+non-base read shape at execution time (staged mode, a bound cut), runs
+without parallelism for that execution; inside a parallel-aware parent the
+leader is merely one participant, so no "workers idle, leader serial"
+fallback exists. A serial managed `CustomScan` outside every `Gather` is not
+a reason to run without workers: no scan may begin inside a parallel
+section, so the hook opens those of the main plan just before a run that will
+enter one, and the leader alone reads them while the workers read the
+parallel part. The walks that decide and that open reach every managed read
+of the plan, the init plans and sub plans under a managed node included. A
+managed read in an init plan or a sub plan keeps the statement out of
+parallel mode: such a plan may be evaluated inside the parallel section or
+never evaluated. A non-parallel-aware scan in one opens on demand or not at
+all; a parallel-aware managed `CustomScan` still opens at executor start.
+In a parallel run the hook opens serial managed `CustomScan` nodes of the
+main plan whether or not execution reaches them. It does so with the
+statement's scope running, so an enabled scope can reuse a matching,
+usable observation from planning or an earlier read (spec 23 §4). It
+can reload if reuse is disabled or no usable observation is available. A run
+core executes locally keeps the demand open for non-parallel-aware scans.
+A no-movement run, such as `EXPLAIN ANALYZE` of `CREATE TABLE AS … WITH NO
+DATA`, does not open a serial scan through this hook. See the
 [reader contract](modules/02-iceberg-reader.md#fdw-scan-ownership).
 
 ### Lakehouse scan budget · 2026-12-13

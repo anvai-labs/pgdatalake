@@ -346,6 +346,18 @@ cover detached packaging and explicit-root integration.
 
 ## Reader and planner performance
 
+2026-12-20 UTC · [A serial managed scan beside a parallel one](22-managed-vs-fdw-shapes.md#follow-up-slices-2026-12-04).
+A statement whose plan holds a serial managed `CustomScan` beside a parallel
+one no longer runs without workers. Before a run enters parallel mode the
+executor hook opens those scans in the statement's own scope, where they
+can reuse matching load-table answers. On the SF10 rig, an earlier build
+brought managed q30 from 3.45× to 1.15× the foreign time (0 → 3 workers).
+That measured q30 shape has no managed init plan. The q68 result from the
+same build (2.60× → 1.14×) is historical only: the code now keeps its
+recorded managed init-plan shape serial. Neither timing was remeasured
+with that restriction.
+[Receipt](modules/fixtures/serial-managed-scan-beside-parallel.md).
+
 2026-12-18 UTC · [Fewer catalog requests per statement (#421, #425)](23-reader-reuse.md#from-a-plans-planning-cycle-to-the-statement-that-runs-it--2026-12-18).
 A plan asks its catalog for the configuration once, and a backend keeps a
 configuration for ten minutes while it carries no storage keys and its
