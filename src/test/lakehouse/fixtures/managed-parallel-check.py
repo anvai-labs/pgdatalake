@@ -712,12 +712,11 @@ def exercise(db, directory):
         # 1c8. When a row-limited portal opens its serial scan.  A run core
         #      executes locally leaves the serial arm unopened until demand.
         #      The plan holds a parallel part under a Limit and the serial
-        #      managed CustomScan of eventssmall as the other arm. Pin that
-        #      arm as non-parallel-aware. With recorded stats and reuse off,
-        #      a catalog GET marks the serial arm's open. Observe Bind as
-        #      well as each Execute so an open before the first Execute is
-        #      not hidden by resetting the counter.
-        sql(db, "ALTER TABLE eventssmall SET (parallel_workers = 0)")
+        #      managed CustomScan of eventssmall as the other arm. Check that
+        #      shape in both plans. With recorded stats and reuse off a
+        #      catalog GET marks the serial arm's open. Observe Bind as well
+        #      as each Execute so a prior open cannot be hidden by resetting
+        #      the counter.
         arm_options = (PORTAL_PARALLEL_OPTIONS + " -c min_parallel_index_scan_size=0"
                        " -c lakehouse.stats_source=recorded -c lakehouse.reuse_scope=off")
         arm_settings = "SET lakehouse.stats_source = 'recorded'; SET lakehouse.reuse_scope = off; " + PARALLEL
@@ -757,7 +756,6 @@ def exercise(db, directory):
         assert len(fail_values) == 3 and fail_loads == [0, 0, 0], (
             "a resumed run that fails before reaching the serial arm leaves it unopened",
             fail_loads, failing_plan)
-        sql(db, "ALTER TABLE eventssmall RESET (parallel_workers)")
         receipt["serial_custom_scan_beside_parallel"][
             "row_limited_portal_opens_its_serial_scan_at_its_first_demand"] = True
 
