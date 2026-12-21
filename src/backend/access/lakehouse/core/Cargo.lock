@@ -60,8 +60,10 @@ version = "0.1.0"
 name = "anvai-io-writer"
 version = "0.1.0"
 dependencies = [
+ "anvai-io-plan",
  "arrow",
  "parquet",
+ "ring",
  "serde",
  "serde_json",
  "tempfile",

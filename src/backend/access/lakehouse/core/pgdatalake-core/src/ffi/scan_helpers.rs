@@ -56,7 +56,6 @@ thread_local! {
 
 struct Scan {
     probe: Option<ReadInterruptProbe>,
-    projection: Vec<String>,
     // Field drop order also applies to stop, stop-all and registry teardown.
     columns: Vec<PgDatalakeBatchColumn>,
     view: Vec<BatchColumnView>,
@@ -81,11 +80,10 @@ fn describe(error: UnitError) -> String {
 }
 
 impl Scan {
-    fn new(pool: ScanPool, probe: Option<ReadInterruptProbe>, projection: Vec<String>) -> Self {
+    fn new(pool: ScanPool, probe: Option<ReadInterruptProbe>) -> Self {
         Self {
             pool,
             probe,
-            projection,
             output: None,
             view: Vec::new(),
             columns: Vec::new(),
@@ -118,15 +116,20 @@ impl Scan {
             Pull::End => return Ok(Pull::End),
             Pull::Batch(batch) => batch,
         };
+        self.present(batch).map(Pull::Batch)
+    }
+
+    fn present(&mut self, batch: OutputBatch) -> Result<(u64, PgDatalakeRowBatch), String> {
         let output = self.output.insert(batch);
         let arrays = &output.data;
         if let Some(limit) = self.pool.caller_limit() {
             super::column_budget::admit(arrays, limit)?;
             self.columns = Vec::with_capacity(arrays.num_columns());
         }
-        self.view = ParquetRows::batch_columns(arrays, 0..arrays.num_columns(), &self.projection)
-            .map_err(|e| e.to_string())?;
-        Ok(Pull::Batch((
+        self.view =
+            ParquetRows::batch_columns(arrays, 0..arrays.num_columns(), self.pool.projection())
+                .map_err(|e| e.to_string())?;
+        Ok((
             output.file,
             batch_parts_for_c(
                 arrays.num_rows(),
@@ -135,7 +138,7 @@ impl Scan {
                 &self.view,
                 &mut self.columns,
             ),
-        )))
+        ))
     }
 
     fn run<T>(
@@ -205,10 +208,9 @@ pub unsafe extern "C" fn pg_datalake_scan_helpers_begin(
             serde_json::from_slice(CStr::from_ptr(projection).to_bytes())
                 .map_err(|_| "invalid scan helper projection")?
         };
-        let fields: Vec<_> = names.iter().map(String::as_str).collect();
         let plan = HelperPlan::new(
             &session.read,
-            &fields,
+            names,
             session.read_options(None, session.join_hint.as_ref()),
             ReadCancellation::for_helpers(
                 session.preferences.resolve(true).range_prefetch_concurrency,
@@ -221,7 +223,7 @@ pub unsafe extern "C" fn pg_datalake_scan_helpers_begin(
             .map_err(|_| "scan helper handles exhausted")?;
         registry(|scans| {
             let pool = ScanPool::start(plan, limits).map_err(describe)?;
-            scans.insert(id, Scan::new(pool, probe, names));
+            scans.insert(id, Scan::new(pool, probe));
             Ok(id)
         })
     }))
@@ -381,7 +383,7 @@ pub(super) fn abandon_open(id: u64) {
 pub(super) fn register_output_test(pool: ScanPool) -> u64 {
     let id = NEXT.fetch_add(1, Ordering::Relaxed);
     registry(|scans| {
-        scans.insert(id, Scan::new(pool, None, Vec::new()));
+        scans.insert(id, Scan::new(pool, None));
         Ok(id)
     })
     .unwrap()
@@ -403,4 +405,58 @@ pub(super) fn check_caller_storage(id: u64, live: bool) {
             assert!(scan.pool.caller_limit().is_none());
         }
     });
+}
+
+#[test]
+fn caller_conversion_names_the_original_escaped_field_after_input_release() {
+    use arrow::array::{ArrayRef, StringArray};
+    use arrow::record_batch::RecordBatch;
+    use std::ffi::CString;
+    use std::sync::Arc;
+
+    let (read, _server) = crate::read_task_tests::scan_helpers::ffi_fixture(false, None);
+    let session = ScanSession::from_read_plan(read);
+    let names = CString::new(r#"["label","caf\u00e9,\"quoted\""]"#).unwrap();
+    // SAFETY: the input pointers are live for begin. No callback or error buffer.
+    let id = unsafe {
+        pg_datalake_scan_helpers_begin(
+            &raw const session,
+            names.as_ptr(),
+            1,
+            1,
+            1024,
+            None,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    assert_ne!(id, 0);
+    drop(names);
+    drop(session);
+
+    // The real worker checks text before emitting it. Supply a bad second
+    // column directly to exercise the caller's own conversion error.
+    let mut scan = registry(|scans| Ok(scans.remove(&id).unwrap())).unwrap();
+    scan.pool.stop();
+    let data = RecordBatch::try_from_iter([
+        ("a", Arc::new(StringArray::from(vec!["ok"])) as ArrayRef),
+        (
+            "b",
+            Arc::new(StringArray::from(vec!["bad\0text"])) as ArrayRef,
+        ),
+    ])
+    .unwrap();
+    let batch = OutputBatch {
+        file: 0,
+        start_abs: 0,
+        live_idx: vec![0].into(),
+        data,
+    };
+    let Err(message) = scan.present(batch) else {
+        panic!("accepted invalid text")
+    };
+    assert_eq!(
+        message,
+        r#"storage decode error: column "café,\"quoted\"" value contains an interior NUL byte and cannot be returned as text"#
+    );
 }

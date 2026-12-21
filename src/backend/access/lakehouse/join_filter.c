@@ -84,6 +84,8 @@
 #include "catalog/pg_type_d.h"
 #include "datatype/timestamp.h"
 #include "executor/executor.h"
+#include "miscadmin.h"
+
 #include "nodes/nodeFuncs.h"
 #include "optimizer/clauses.h"
 #include "optimizer/optimizer.h"
@@ -865,7 +867,8 @@ lakehouse_join_filter_pull(LakehouseJoinFilter *filter, TupleDesc desc)
 			lo = (int64) pg_atomic_read_u64(&slots[k->slot].lo);
 			hi = (int64) pg_atomic_read_u64(&slots[k->slot].hi);
 			/* Never offer a prefix, or one participant's subset of a build. */
-			complete_set = k->values && keys == k->keys &&
+			complete_set = filter->face->projection_exact != NULL &&
+				k->values && keys == k->keys &&
 				keys <= PG_DATALAKE_INTEGER_SET_MAX && lo < hi;
 
 			/*
@@ -873,13 +876,19 @@ lakehouse_join_filter_pull(LakehouseJoinFilter *filter, TupleDesc desc)
 			 * expose. Check once on demand. Only a serial probe can offer a
 			 * set and its first rescan permanently retires pruning.
 			 */
-			if (complete_set && !filter->join_projection_checked)
+			if ((complete_set || filter->face->range_projection_exact != NULL) &&
+				!filter->join_projection_checked)
 			{
 				filter->join_projection_exact =
+					filter->face->range_projection_exact != NULL ?
+					filter->face->range_projection_exact(filter->node) :
 					filter->face->projection_exact(filter->node, desc);
 				filter->join_projection_checked = true;
 				filter->join_projection_checks++;
 			}
+			if (filter->face->range_projection_exact != NULL &&
+				!filter->join_projection_exact)
+				continue;
 			if (complete_set && filter->join_projection_exact)
 				installed = pg_datalake_join_add_keys(session, k->probe_column,
 													  k->values, keys);
@@ -902,6 +911,84 @@ lakehouse_join_filter_pull(LakehouseJoinFilter *filter, TupleDesc desc)
 		filter->join_bound_done = true;
 	if (filter->join_bound_active && before_first_pull)
 		filter->bound_before_probe = true;
+}
+
+/*
+ * The task step of a face's scan loop.  Each face walks its own scan's tasks
+ * and opens the ones it keeps; at the three points where the filter has a say
+ * it asks here, so the rule and the skipped-task count are written once.  A
+ * scan without a filter keeps every task.
+ */
+bool
+lakehouse_join_filter_keeps_task(LakehouseJoinFilter *filter, uint64 task)
+{
+	ScanSession *session;
+	LakehouseJoinFilterShared *shared;
+
+	if (filter == NULL || !filter->join_bound_active)
+		return true;
+	session = filter->face->session_of(filter->node);
+	shared = filter->face->shared_of(filter->node);
+	if (pg_datalake_join_keeps_task(session, task))
+		return true;
+	pg_atomic_fetch_add_u64(&shared->join_files_skipped, 1);
+	return false;
+}
+
+/* One ask of the core covers at most this many tasks of a serial scan. */
+#define LAKEHOUSE_JOIN_TASK_WINDOW 128
+
+bool
+lakehouse_join_filter_next_tasks(LakehouseJoinFilter *filter, ScanSession *session,
+								 uint64 *task, uint64 task_count)
+{
+	uint64		end;
+	uint64		next;
+
+	if (filter == NULL || !filter->join_bound_active)
+		return true;
+	end = *task + Min(task_count - *task, LAKEHOUSE_JOIN_TASK_WINDOW);
+	next = pg_datalake_join_next_task_before(session, *task, end);
+
+	CHECK_FOR_INTERRUPTS();
+
+	filter->join_files_skipped += next - *task;
+	*task = next;
+	return !(next == end && end < task_count);
+}
+
+/* An open face may discover that its scan no longer serves a plain base. */
+void
+lakehouse_join_filter_retire(LakehouseJoinFilter *filter)
+{
+	if (filter->build_hook != NULL)
+		filter->build_hook->stopped = true;
+	if (filter->join_bound_active)
+		pg_datalake_join_clear(filter->face->session_of(filter->node));
+	filter->join_bound_active = false;
+	filter->join_retired = true;
+}
+
+bool
+lakehouse_join_filter_retry_unpruned(LakehouseJoinFilter *filter,
+									 bool row_groups_pruned)
+{
+	if (filter == NULL || !filter->preserve_first_slot ||
+		!filter->join_bound_active ||
+		!(filter->join_files_skipped || row_groups_pruned))
+		return false;
+
+	/*
+	 * A serial hash join may peek at this scan and skip its entire sibling on
+	 * EOF.  If pruning hid every visible slot, the ordinary scan decides
+	 * emptiness: the face reads again with no bound, and never prunes this
+	 * scan again.
+	 */
+	filter->preserve_first_slot = false;
+	filter->join_bound_active = false;
+	filter->join_retired = true;
+	filter->join_retried_unpruned = true;
+	return true;
 }
 
 /*
@@ -984,7 +1071,7 @@ lakehouse_join_filter_register(const LakehouseJoinFilterFace *face)
 		   face->owns != NULL && face->may_take_part != NULL &&
 		   face->filter_of != NULL && face->relation_of != NULL &&
 		   face->scanrelid_of != NULL && face->columns_native != NULL &&
-		   face->projection_exact != NULL && face->session_of != NULL &&
+		   face->session_of != NULL &&
 		   face->shared_of != NULL);
 	for (i = 0; i < n_join_faces; i++)
 		if (join_faces[i].filter_of == face->filter_of)

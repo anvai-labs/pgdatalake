@@ -11,7 +11,7 @@ fn unit(
 ) -> HelperPlan {
     HelperPlan::new(
         &fixture.plan(None).prepare_managed().unwrap(),
-        columns,
+        columns.iter().map(|name| (*name).to_owned()).collect(),
         options,
         token,
     )
@@ -49,7 +49,13 @@ fn only_admission_may_call_the_host_probe() {
         interrupt: Some(probe),
         ..Default::default()
     };
-    let plan = HelperPlan::new(&read, &["score"], options, ReadCancellation::default()).unwrap();
+    let plan = HelperPlan::new(
+        &read,
+        vec!["score".into()],
+        options,
+        ReadCancellation::default(),
+    )
+    .unwrap();
     assert!(CALLS.swap(0, Ordering::Relaxed) > 0);
     let batches = collect(plan, 0);
     assert_eq!(CALLS.load(Ordering::Relaxed), 0);
@@ -338,7 +344,8 @@ fn cancellation_before_dispatch_opens_nothing() {
 fn admission_declines_recorded_reads_budgeted_hosts_and_conflicting_tokens() {
     let fixture = SignedFixture::ordinary();
     let read = || fixture.plan(None).prepare_managed().unwrap();
-    let admit = |read, options| HelperPlan::new(&read, &[], options, ReadCancellation::default());
+    let admit =
+        |read, options| HelperPlan::new(&read, Vec::new(), options, ReadCancellation::default());
     let mut recorded = read();
     recorded
         .set_recorded_cache(crate::reuse::ranges::RecordedData {
@@ -440,7 +447,7 @@ fn uncached_replay_and_worker_import_cannot_enter_the_helper() {
         assert!(
             HelperPlan::new(
                 &read,
-                &["score"],
+                vec!["score".into()],
                 ReadTaskOptions::default(),
                 ReadCancellation::default()
             )
@@ -702,8 +709,14 @@ fn helper_snapshots_keep_both_delete_kinds_after_session_exit_and_cancel_indepen
     let read = fixture.plan(None).prepare_managed().unwrap();
     let cancelled = ReadCancellation::default();
     let options = ReadTaskOptions::default();
-    let first = HelperPlan::new(&read, &["score"], options, cancelled.clone()).unwrap();
-    let second = HelperPlan::new(&read, &["score"], options, ReadCancellation::default()).unwrap();
+    let first = HelperPlan::new(&read, vec!["score".into()], options, cancelled.clone()).unwrap();
+    let second = HelperPlan::new(
+        &read,
+        vec!["score".into()],
+        options,
+        ReadCancellation::default(),
+    )
+    .unwrap();
     cancelled.cancel();
     let mut serial = read.open_task(0, &["score"], options).unwrap();
     let reference = serial.next_batch().unwrap().unwrap();
@@ -719,4 +732,50 @@ fn helper_snapshots_keep_both_delete_kinds_after_session_exit_and_cancel_indepen
     assert_eq!(batches.len(), 1);
     assert_eq!(batches[0].live_idx, reference.live_idx);
     assert_eq!(batches[0].start_abs, reference.start_abs);
+}
+
+#[test]
+fn helper_projection_keeps_the_original_name_storage_through_join() {
+    use crate::scan_helpers::{Limits, ScanPool};
+    let (read, _server) = ffi_fixture(false, None);
+    let names: Vec<String> = serde_json::from_str(r#"["label","score","score"]"#).unwrap();
+    let vector = names.as_ptr();
+    let strings = names.iter().map(|name| name.as_ptr()).collect::<Vec<_>>();
+    let plan = HelperPlan::new(
+        &read,
+        names,
+        ReadTaskOptions::default(),
+        ReadCancellation::default(),
+    )
+    .unwrap();
+    drop(read);
+    let mut pool = ScanPool::start(
+        plan,
+        Limits {
+            workers: 2,
+            batches: 2,
+            bytes: BYTE_BUDGET,
+            caller_bytes: 0,
+            execution_bytes: 0,
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        pool.projection().as_ptr(),
+        vector,
+        "copied projection vector"
+    );
+    for file in 0..2 {
+        let batch = pool.next().unwrap().unwrap();
+        assert_eq!(batch.file, file);
+        assert_eq!(batch.data.num_columns(), 3);
+    }
+    assert!(pool.next().unwrap().is_none());
+    assert_eq!(pool.projection().as_ptr(), vector);
+    assert_eq!(pool.projection(), ["label", "score", "score"]);
+    assert!(pool
+        .projection()
+        .iter()
+        .map(|name| name.as_ptr())
+        .eq(strings));
 }

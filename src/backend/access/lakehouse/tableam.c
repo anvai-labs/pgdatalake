@@ -72,6 +72,7 @@
 #include "utils/syscache.h"
 
 #include "port/atomics.h"
+#include "join_filter.h"
 #include "lakehouse.h"
 
 #include "utils/json.h"
@@ -2240,6 +2241,16 @@ typedef struct LakehouseTableScanDescData
 	 * it needs a file, so every task is read by exactly one process.
 	 */
 	pg_atomic_uint32 *claim_next;
+
+	/*
+	 * The runtime join filter of the CustomScan this descriptor serves
+	 * (managed_scan.c's plug for join_filter.c), or NULL for every other scan
+	 * of this access method.  The task loop asks it at each pull and at each
+	 * task step.  row_groups_pruned counts what the opened files' statistics
+	 * hid, for the filter's emptiness rule.
+	 */
+	LakehouseJoinFilter *join;
+	uint64		row_groups_pruned;
 	char	   *projection_csv;
 	int			natts;
 	FmgrInfo   *in_funcs;
@@ -3038,6 +3049,41 @@ lakehouse_scan_set_claim(TableScanDesc bscan, pg_atomic_uint32 *claim_next)
 	((LakehouseTableScanDesc) bscan)->claim_next = claim_next;
 }
 
+void
+lakehouse_scan_set_join_filter(TableScanDesc bscan, LakehouseJoinFilter *filter)
+{
+	((LakehouseTableScanDesc) bscan)->join = filter;
+}
+
+ScanSession *
+lakehouse_scan_session(TableScanDesc bscan)
+{
+	return bscan == NULL ? NULL : ((LakehouseTableScanDesc) bscan)->session;
+}
+
+/* Use the descriptor's actual projection, including any full-width fallback. */
+bool
+lakehouse_scan_range_projection_exact(TableScanDesc bscan)
+{
+	LakehouseTableScanDesc scan = (LakehouseTableScanDesc) bscan;
+	TupleDesc	desc = RelationGetDescr(bscan->rs_rd);
+	int		   *attnos = palloc_array(int, desc->natts);
+	int			count = 0;
+	bool		exact;
+
+	for (int i = 0; i < desc->natts; i++)
+	{
+		if (!TupleDescAttr(desc, i)->attisdropped &&
+			(scan->projection_bms == NULL ||
+			 bms_is_member(i + 1, scan->projection_bms)))
+			attnos[count++] = i;
+	}
+
+	exact = lakehouse_session_projection_exact(scan->session, desc, attnos, count);
+	pfree(attnos);
+	return exact;
+}
+
 /*
  * The leader's planned read as a JSON document for its parallel workers
  * (spec 22 follow-up Slice 2): task inventory, delete membership, schema,
@@ -3210,6 +3256,25 @@ lakehouse_scan_getnextslot(TableScanDesc bscan, ScanDirection direction,
 			install_staged_read(scan, tupdesc);
 	}
 
+	/*
+	 * The join filter installs the bounds a completed build left: after the
+	 * demand-time installs, which make the session this scan reads, and
+	 * before the task loop asks about its tasks.
+	 */
+	if (scan->join != NULL)
+	{
+		/*
+		 * A cursor can acquire transaction-local rows or tombstones after
+		 * ExecutorStart. Check the descriptor before it produces build keys
+		 * or accepts a bound.
+		 */
+		if (!lakehouse_scan_parallel_capable(bscan))
+			lakehouse_join_filter_retire(scan->join);
+		else
+			lakehouse_join_filter_pull(scan->join, tupdesc);
+		scan->join->probe_started = true;
+	}
+
 	for (;;)
 	{
 		if (scan->rows == NULL)
@@ -3221,10 +3286,28 @@ lakehouse_scan_getnextslot(TableScanDesc bscan, ScanDirection direction,
 			 * Parallel scan: claim the next task before testing for
 			 * exhaustion.  A claimed index past the last task means this
 			 * process is done; the leader resets the counter before any
-			 * process starts a new pass (rescan).
+			 * process starts a new pass (rescan).  A task the join bounds
+			 * drop is claimed and not read.
 			 */
 			if (scan->claim_next != NULL)
+			{
 				scan->current_task = pg_atomic_fetch_add_u32(scan->claim_next, 1);
+				if (scan->current_task < scan->task_count &&
+					!lakehouse_join_filter_keeps_task(scan->join, scan->current_task))
+				{
+					CHECK_FOR_INTERRUPTS();
+					continue;
+				}
+			}
+
+			/*
+			 * A serial scan moves past the tasks the join bounds drop.  A
+			 * window that ended with tasks after it is not the end.
+			 */
+			else if (!lakehouse_join_filter_next_tasks(scan->join, scan->session,
+													   &scan->current_task,
+													   scan->task_count))
+				continue;
 
 			/*
 			 * own-writes overlay (doc 07 §2): after the snapshot's files
@@ -3233,6 +3316,20 @@ lakehouse_scan_getnextslot(TableScanDesc bscan, ScanDirection direction,
 			 * tombstone skip can drain the last task mid-loop, and the staged
 			 * rows must still be served.
 			 */
+
+			/*
+			 * A probe that still owes its first row reads again without the
+			 * bounds: pruning must not pass for an empty table.
+			 */
+			if (scan->current_task >= scan->task_count &&
+				lakehouse_join_filter_retry_unpruned(scan->join,
+													 scan->row_groups_pruned != 0))
+			{
+				pg_datalake_scan_file_open_rewind(scan->session);
+				scan->current_task = 0;
+				CHECK_FOR_INTERRUPTS();
+				continue;
+			}
 			if (scan->current_task >= scan->task_count)
 			{
 				LakehouseWriteEntry *entry = scan->entry;
@@ -3345,6 +3442,8 @@ lakehouse_scan_getnextslot(TableScanDesc bscan, ScanDirection direction,
 								(unsigned long long) scan->current_task,
 								file, errbuf)));
 			lakehouse_telemetry_managed_file_open(scan->rows);
+			if (scan->join != NULL)
+				scan->row_groups_pruned += pg_datalake_rows_row_groups_pruned(scan->rows);
 			scan->row_in_task = 0;
 			scan->cur_task_path = file;
 			scan->batch_valid = false;
@@ -3491,6 +3590,9 @@ lakehouse_scan_getnextslot(TableScanDesc bscan, ScanDirection direction,
 				lakehouse_slot_profile_record(&scan->slot_profile, slot_start);
 				scan->batch_cursor++;
 				scan->row_in_task = r;
+				/* The batch may have contained only tombstoned rows. */
+				if (scan->join != NULL)
+					scan->join->preserve_first_slot = false;
 				return true;
 			}
 		}

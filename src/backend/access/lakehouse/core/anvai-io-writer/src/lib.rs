@@ -4,6 +4,9 @@
 #![forbid(unsafe_code)]
 
 mod assemble;
+mod direct;
+pub use anvai_io_plan::direct::{DirectFilePin, DirectInventory, DirectLimits, DirectPart};
+pub use direct::emit_parquet_set;
 mod metrics;
 mod policy;
 mod stream;

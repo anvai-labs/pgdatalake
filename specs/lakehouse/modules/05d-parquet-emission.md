@@ -314,3 +314,13 @@ Only the table path needs Iceberg metric maps. A successful empty
 stream emits no files. Failure invalidates every provisional file.
 Publication and table visibility follow the [06e](06e-lake-io-transition.md)
 adapter contract.
+
+### Standalone set emission · 2026-12-21
+
+The optional set sink wraps direct emission. Supply a sequential reader
+of each closed spool and its exact length to the authorized host. Hash
+the bytes as the host drains them. Require full consumption and a distinct
+canonical object identity from each successful write. Return the ordered
+[06e inventory](06e-lake-io-transition.md) only after clean source EOF
+and all acknowledgments. Short reads, limits, duplicate identities and
+late errors yield no inventory. No second encoder or table commit.

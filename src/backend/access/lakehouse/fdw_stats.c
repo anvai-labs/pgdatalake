@@ -1712,23 +1712,30 @@ stat_conversion_exact(Form_pg_attribute attr, int32 type_code, uint32 precision,
  * function can still raise an error, including on a non-key attribute.
  */
 bool
-lakehouse_scan_projection_exact(LakehouseExecState *scan, TupleDesc desc)
+lakehouse_session_projection_exact(ScanSession *session, TupleDesc desc,
+								   const int *attnos, int count)
 {
 	PgDatalakeProjectedType *columns;
 	bool		exact;
-	int			count = scan->projected_fields;
 
 	if (count == 0)
 		return false;
 	columns = palloc0_array(PgDatalakeProjectedType, count);
 	for (int p = 0; p < count; p++)
-		columns[p].name = NameStr(TupleDescAttr(desc, scan->proj_attnos[p])->attname);
-	exact = pg_datalake_scan_projection_types(scan->session, columns, count);
+		columns[p].name = NameStr(TupleDescAttr(desc, attnos[p])->attname);
+	exact = pg_datalake_scan_projection_types(session, columns, count);
 	for (int p = 0; exact && p < count; p++)
-		exact = stat_conversion_exact(TupleDescAttr(desc, scan->proj_attnos[p]),
+		exact = stat_conversion_exact(TupleDescAttr(desc, attnos[p]),
 									  columns[p].type_code, columns[p].precision, columns[p].scale);
 	pfree(columns);
 	return exact;
+}
+
+bool
+lakehouse_scan_projection_exact(LakehouseExecState *scan, TupleDesc desc)
+{
+	return lakehouse_session_projection_exact(scan->session, desc,
+											  scan->proj_attnos, scan->projected_fields);
 }
 
 /*

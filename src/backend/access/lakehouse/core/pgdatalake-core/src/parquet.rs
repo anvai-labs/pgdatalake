@@ -35,7 +35,8 @@ use crate::storage::{StorageError, StorageIo};
 
 mod coalescing;
 mod direct;
-pub use direct::{DirectFilePin, DirectParquet};
+pub use anvai_io_plan::direct::{DirectFilePin, DirectInventory, DirectLimits, DirectPart};
+pub use direct::{DirectParquet, DirectSetReader};
 #[cfg(test)]
 mod direct_tests;
 mod group_ranges;
@@ -4218,7 +4219,7 @@ impl ParquetRows {
                             let error = StorageError::Decode(format!(
                                 "column {:?} value contains an interior NUL byte and \
                                      cannot be returned as text",
-                                names.get(c).cloned().unwrap_or_default()
+                                names.get(c).map_or("", String::as_str)
                             ));
                             return Err(error);
                         }
@@ -4246,7 +4247,7 @@ impl ParquetRows {
                             let error = StorageError::Decode(format!(
                                 "column {:?} value contains an interior NUL byte and \
                                      cannot be returned as text",
-                                names.get(c).cloned().unwrap_or_default()
+                                names.get(c).map_or("", String::as_str)
                             ));
                             return Err(error);
                         }
@@ -4306,7 +4307,7 @@ impl ParquetRows {
                                 let error = StorageError::Decode(format!(
                                     "batch render: unexpected cell {:?} for column {:?}",
                                     other,
-                                    names.get(c).cloned().unwrap_or_default()
+                                    names.get(c).map_or("", String::as_str)
                                 ));
                                 return Err(error);
                             }
