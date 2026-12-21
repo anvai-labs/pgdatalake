@@ -1,0 +1,143 @@
+{
+  "evidence_class": "local runtime, untimed SQL result control",
+  "scale_factor": 10,
+  "source_sha": "95a9d6426922f4087345a68af6467dad1fc59bdd",
+  "postgres_version": "19.0 (Homebrew)",
+  "postgres_sha256": "97be0c5fd424d252875fc16016884727388c12aa57d3d4a00021d90ebec8c5a9",
+  "duckdb_version": "2.0.1",
+  "duckdb_module_sha256": "625cd5778e1b2f104d518f5d240b4cfe5ef9308e09afbf573bab5abcc9a27ced",
+  "duckdb_threads": 4,
+  "ddl_sha256": "391d5410a7a359426b03308e99287950fe44b98ebbe4f57448bb7875757620c3",
+  "rewrite_file_sha256": "2d5449992c905b642f5397dab9aba341f851e980c9a6f91cffc9ff8fd13b5ea8",
+  "inputs": {
+    "customer": {
+      "rows": 500000,
+      "schema": "c_customer_sk bigint, c_last_name text, c_first_name text, c_salutation text, c_preferred_cust_flag text",
+      "csv_sha256": "ab26b7644406efdd6b91efb423bee903fcfd9eff46d575562a5c773dcd8ea52c"
+    },
+    "date_dim": {
+      "rows": 73049,
+      "schema": "d_date_sk bigint, d_dom bigint, d_year bigint",
+      "csv_sha256": "04d650b1c79ffe25f274f017fdb2af08a10bf9000a3f10f27b89f25308c84e77"
+    },
+    "store": {
+      "rows": 102,
+      "schema": "s_store_sk bigint, s_county text",
+      "csv_sha256": "0f2a91e67b5ad7da6d1ba98b07a351311a07072a06ebd28a1800c0855f9aa60d"
+    },
+    "household_demographics": {
+      "rows": 7200,
+      "schema": "hd_demo_sk bigint, hd_dep_count bigint, hd_vehicle_count integer, hd_buy_potential text",
+      "csv_sha256": "e5b3fecf6df3d88bf7d30ce1e4fbe4aa6a4cdaa1356fdd7e92e31ebea923251a"
+    },
+    "store_sales": {
+      "rows": 28800991,
+      "schema": "ss_customer_sk bigint, ss_store_sk bigint, ss_hdemo_sk bigint, ss_ticket_number bigint, ss_sold_date_sk bigint",
+      "csv_sha256": "35b67fca0c3bddbf0953b488481783609724297d0fe22d6fa66c77eaa78a6701"
+    }
+  },
+  "queries": {
+    "37": {
+      "pg_types": [
+        25,
+        25,
+        25,
+        25,
+        20,
+        20
+      ],
+      "postgres": {
+        "rows": 1216,
+        "digest": "302dd7c508af6ffa6eb9996e2a79efa262ac09d96716f0b2fcfb5e6e299b0436",
+        "matches_archive_pg": true
+      },
+      "original": {
+        "rows": 1538,
+        "digest": "d0bc58ea5603a5886a2cfa44cbe1aa3b635639dd4187f3a07923a9a50905a2bf",
+        "sql_sha256": "53ea44e27d842e3a091e3dc84a9421ad435acf34bd10b27f118bddd101a43197",
+        "substitutions": 0,
+        "duck_types": [
+          "VARCHAR",
+          "VARCHAR",
+          "VARCHAR",
+          "VARCHAR",
+          "BIGINT",
+          "BIGINT"
+        ],
+        "postgres_only": 0,
+        "duckdb_only": 322,
+        "postgres_multiset_equal": false,
+        "matches_archive_duck": true
+      },
+      "integer": {
+        "rows": 1216,
+        "digest": "302dd7c508af6ffa6eb9996e2a79efa262ac09d96716f0b2fcfb5e6e299b0436",
+        "sql_sha256": "8413e64a38919f3d51a28ad9d524425cddd74fcf771e7fd5fca354317d4e5fde",
+        "substitutions": 1,
+        "duck_types": [
+          "VARCHAR",
+          "VARCHAR",
+          "VARCHAR",
+          "VARCHAR",
+          "BIGINT",
+          "BIGINT"
+        ],
+        "postgres_only": 0,
+        "duckdb_only": 0,
+        "postgres_multiset_equal": true,
+        "matches_archive_pg": true
+      }
+    },
+    "77": {
+      "pg_types": [
+        25,
+        25,
+        25,
+        25,
+        20,
+        20
+      ],
+      "postgres": {
+        "rows": 11,
+        "digest": "fda092b0877e7de28a37efe68a17bc0a5fe5172fea766e1593d2ab4112f05418",
+        "matches_archive_pg": true
+      },
+      "original": {
+        "rows": 15,
+        "digest": "ceb37b81a29e6e0287637d5b6051cf7192c2d163d032fb06c97cad35cca33ca9",
+        "sql_sha256": "8a477784eb471953c4c69dd91970057468cae136303d1ec2c1c70bb3fce748ca",
+        "substitutions": 0,
+        "duck_types": [
+          "VARCHAR",
+          "VARCHAR",
+          "VARCHAR",
+          "VARCHAR",
+          "BIGINT",
+          "BIGINT"
+        ],
+        "postgres_only": 0,
+        "duckdb_only": 4,
+        "postgres_multiset_equal": false,
+        "matches_archive_duck": true
+      },
+      "integer": {
+        "rows": 11,
+        "digest": "fda092b0877e7de28a37efe68a17bc0a5fe5172fea766e1593d2ab4112f05418",
+        "sql_sha256": "5896dca5cc1b635a7f527632e6cefeb153dd859a165098e501ea8544694d8530",
+        "substitutions": 1,
+        "duck_types": [
+          "VARCHAR",
+          "VARCHAR",
+          "VARCHAR",
+          "VARCHAR",
+          "BIGINT",
+          "BIGINT"
+        ],
+        "postgres_only": 0,
+        "duckdb_only": 0,
+        "postgres_multiset_equal": true,
+        "matches_archive_pg": true
+      }
+    }
+  }
+}
