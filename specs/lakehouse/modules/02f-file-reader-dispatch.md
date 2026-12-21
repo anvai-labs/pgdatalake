@@ -363,3 +363,10 @@ host-supplied generation, independent pin and limits. Bind the expected
 root before loading any member. Validate the complete ordered inventory
 before decoding data. Part names are derived locally. A manifest cannot
 request another storage route or an arbitrary object name.
+
+For an admitted whole Parquet file, reserve one exact input buffer after
+the response length matches the grant. Read local bytes into it directly
+or append checked network chunks. Refuse truncation and excess before
+decode. This applies with and without the PostgreSQL memory ledger.
+Charge transport chunks, decoder scratch and batches separately. Never
+reserve a provider-selected length solely because it appears in a header.

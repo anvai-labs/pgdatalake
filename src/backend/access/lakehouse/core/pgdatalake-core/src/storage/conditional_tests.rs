@@ -251,3 +251,61 @@ fn ranged_read_returns_the_object_length_and_etag() {
     assert_eq!(parts.len(), 3, "{etag}");
     assert_eq!(parts[2], "10", "{etag}");
 }
+
+// The process high-water mark is only attributable in a fresh test process.
+// Use a sparse object so the fixture itself never allocates a payload buffer.
+#[cfg(target_os = "linux")]
+#[test]
+fn exact_parquet_body_fits_one_resident_file() {
+    const CHILD: &str = "ANVAI_TEST_EXACT_BODY_CHILD";
+    const SIZE: u64 = 32 << 20;
+    if std::env::var_os(CHILD).is_none() {
+        let result = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "storage::conditional_tests::exact_parquet_body_fits_one_resident_file",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        let log = String::from_utf8_lossy(&result.stderr);
+        assert!(
+            result.status.success() && log.contains("peak growth"),
+            "{log}"
+        );
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::File::create_new(dir.path().join("part.parquet"))
+        .unwrap()
+        .set_len(SIZE)
+        .unwrap();
+    super::test_allow_local_stores();
+    let io = StorageIo::open(
+        &Location::Local {
+            root: dir.path().display().to_string(),
+        },
+        None,
+    )
+    .unwrap();
+    let high_water = || {
+        std::fs::read_to_string("/proc/self/status")
+            .unwrap()
+            .lines()
+            .find(|line| line.starts_with("VmHWM:"))
+            .unwrap()
+            .split_whitespace()
+            .nth(1)
+            .unwrap()
+            .parse::<u64>()
+            .unwrap()
+    };
+    let initial = high_water();
+    let bytes = io.get_parquet_bytes_exact("part.parquet", SIZE).unwrap();
+    assert_eq!(bytes.len() as u64, SIZE);
+    let growth = high_water().saturating_sub(initial);
+    eprintln!("peak growth {growth} KiB");
+    // Allow half a file of headroom for runtime overhead, never a second file.
+    assert!(growth < 48 * 1024);
+}

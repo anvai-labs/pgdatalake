@@ -1035,8 +1035,12 @@ impl StorageIo {
         if let Some(stop) = self.read_interrupt() {
             stop.check()?;
         }
-        let bytes = if expected.is_some() && crate::memory::front::enabled() {
-            measure(|p| &mut p.whole_body_ns, collect_range_body(response)).await?
+        // An exact Parquet read has caller admission even outside the PG
+        // ledger. The SDK's bytes().to_vec() would keep two full copies.
+        // Recorded manifests retain their separate proof and funding rules.
+        let admitted = expected.is_some() && (!checked || crate::memory::front::enabled());
+        let bytes = if admitted {
+            measure(|p| &mut p.whole_body_ns, collect_body(response, true)).await?
         } else {
             measure(|p| &mut p.whole_body_ns, response.bytes())
                 .await
@@ -1448,17 +1452,35 @@ impl StorageIo {
 
 /// Validate the delivered body before it can become a cache entry.
 async fn collect_range_body(result: object_store::GetResult) -> Result<Vec<u8>, StorageError> {
+    collect_body(result, crate::memory::front::enabled()).await
+}
+
+// Only reserve an exact buffer after the caller has checked the provider's
+// range against an admitted length. Otherwise keep the demand-grown path.
+async fn collect_body(
+    result: object_store::GetResult,
+    admitted: bool,
+) -> Result<Vec<u8>, StorageError> {
+    let length = result
+        .range
+        .end
+        .checked_sub(result.range.start)
+        .ok_or_else(|| StorageError::Decode("invalid object range".into()))?;
+    let mut bytes = Vec::new();
+    if admitted {
+        let len = usize::try_from(length)
+            .map_err(|_| StorageError::Decode("object range exceeds addressable size".into()))?;
+        bytes
+            .try_reserve_exact(len)
+            .map_err(|_| StorageError::Config("could not reserve admitted object buffer".into()))?;
+    }
     if matches!(&result.payload, object_store::GetResultPayload::File(..)) {
-        if crate::memory::front::enabled() {
+        if admitted {
             use std::io::{Read, Seek, SeekFrom};
             let object_store::GetResultPayload::File(mut file, _) = result.payload else {
                 unreachable!("payload matched File");
             };
-            let len = usize::try_from(result.range.end.saturating_sub(result.range.start))
-                .map_err(|_| {
-                    StorageError::Decode("object range exceeds addressable size".into())
-                })?;
-            let mut bytes = vec![0; len];
+            bytes.resize(length as usize, 0);
             file.seek(SeekFrom::Start(result.range.start))
                 .and_then(|_| file.read_exact(&mut bytes))
                 .map_err(|error| StorageError::Http(error.to_string()))?;
@@ -1477,15 +1499,8 @@ async fn collect_range_body(result: object_store::GetResult) -> Result<Vec<u8>, 
 
     // The SDK validates Content-Range and handles EOF clipping. Its bytes()
     // uses the resulting range as a size hint without enforcing body length.
-    let mut remaining = result.range.end - result.range.start;
+    let mut remaining = length;
     let mut stream = result.into_stream();
-    let mut bytes = if crate::memory::front::enabled() {
-        let len = usize::try_from(remaining)
-            .map_err(|_| StorageError::Decode("object range exceeds addressable size".into()))?;
-        Vec::with_capacity(len)
-    } else {
-        Vec::new()
-    };
     while let Some(chunk) = std::future::poll_fn(|cx| stream.as_mut().poll_next(cx)).await {
         let chunk = chunk.map_err(StorageError::from_provider_read)?;
         remaining = remaining
