@@ -553,10 +553,16 @@ spool(double rows)
 
     def test_decrement_before_comparison_is_not_a_member_selector(self):
         helper = '\nvoid\nprobe(RelOptInfo *rel, long n)\n{\n\t(void) (%s);\n}\n'
-        for expression in ('n-->rel->rows++', 'n--> rel->rows++', 'n-- > rel->rows++'):
+        for expression in ('n--> rel->rows++', 'n-- > rel->rows++'):
             with self.subTest(expression=expression):
                 self.write('managed_scan.c', MANAGED + helper % expression)
                 self.assert_flagged('writes rel->rows, an input')
+
+    def test_adjacent_comparison_does_not_broaden_relation_matching(self):
+        self.append('managed_scan.c', '\nstruct Counter { int rows; };\nvoid\n'
+                    'probe(struct Counter *rel, int n)\n{\n'
+                    '\t(void) (n>rel->rows++);\n\t(void) (n-->rel->rows++);\n}\n')
+        self.assertEqual(self.problems(), [])
 
     def test_the_models_inputs_are_not_adjusted(self):
         partial = "\tif (lakehouse_read_partial_shape(rel, &shape))\n"

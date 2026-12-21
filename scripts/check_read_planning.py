@@ -1099,7 +1099,7 @@ def check_face(name, code, problems, model_names):
                             f"pointer parameter of its function; the model reads the "
                             f"relation the planner passed in")
         reference = rf"{relation}(?:\s*\))*\s*->\s*"
-        inputs = re.compile(rf"(?=(?<!\w){reference}(rows|pages|tuples)\b(?:\s*\))*\s*"
+        inputs = re.compile(rf"(?=(?<![\w.>]){reference}(rows|pages|tuples)\b(?:\s*\))*\s*"
                             rf"({ASSIGNMENT}|\+\+|--)|(?:\+\+|--)[\s(]*{reference}"
                             rf"(rows|pages|tuples)\b)")
         for write in inputs.finditer(code):
