@@ -192,6 +192,24 @@ impl CountBatchLease {
     }
 }
 
+/// Host-issued permission for one effective principal and grant generation.
+#[pyclass(frozen)]
+struct ValidationGrant(pgdatalake_core::ValidationGrant);
+
+#[pymethods]
+impl ValidationGrant {
+    #[new]
+    fn new(remaining_seconds: u32) -> Self {
+        let expires = std::time::Instant::now()
+            + std::time::Duration::from_secs(u64::from(remaining_seconds));
+        Self(pgdatalake_core::ValidationGrant::new(expires))
+    }
+
+    fn revoke(&self) {
+        self.0.revoke();
+    }
+}
+
 /// Host-owned budget for validated data ranges across recorded S3 scans.
 #[pyclass(frozen)]
 struct ReaderCache(pgdatalake_core::ReaderCache);
@@ -199,33 +217,61 @@ struct ReaderCache(pgdatalake_core::ReaderCache);
 #[pymethods]
 impl ReaderCache {
     #[new]
-    #[pyo3(signature = (memory_bytes, disk_bytes=0, *, range_validation_prefix=false, validation_age_shadow=false))]
+    #[pyo3(signature = (memory_bytes, disk_bytes=0, *, range_validation_prefix=false, validation_age_shadow=false, validation_max_age=None))]
     fn new(
         memory_bytes: u64,
         disk_bytes: u64,
         range_validation_prefix: bool,
         validation_age_shadow: bool,
+        validation_max_age: Option<u32>,
     ) -> Self {
+        let age = pgdatalake_core::ValidationMaxAge::resolve(validation_max_age, None);
         let cache = pgdatalake_core::ReaderCache::new_with_probe(
             memory_bytes,
             disk_bytes,
             pgdatalake_core::ValidationProbe::from_prefix(range_validation_prefix),
-        );
+        )
+        .with_validation_max_age(age);
         Self(if validation_age_shadow {
-            cache.with_validation_age_shadow(pgdatalake_core::ValidationAgeShadow::default())
+            cache
+                .with_validation_age_shadow(pgdatalake_core::ValidationAgeShadow::with_max_age(age))
         } else {
             cache
         })
     }
 
+    #[getter]
+    fn validation_max_age(&self) -> u32 {
+        self.0.validation_max_age().seconds()
+    }
+
+    /// An invocation may override the host default without changing sibling views.
+    fn with_validation_max_age(&self, seconds: u32) -> Self {
+        Self(
+            self.0
+                .with_validation_max_age(pgdatalake_core::ValidationMaxAge::resolve(
+                    None,
+                    Some(seconds),
+                )),
+        )
+    }
+
+    /// Attach an expiring grant, supplied by the host after checking the caller.
+    fn with_validation_grant(&self, grant: &ValidationGrant) -> Self {
+        Self(self.0.with_validation_grant(&grant.0))
+    }
+
     /// Aggregate observations for this owner, or None when the study is disabled.
     fn validation_age_stats(&self) -> Option<std::collections::BTreeMap<&'static str, u64>> {
         let s = self.0.validation_age_stats()?;
+        let (hits, conflicts) = self.0.validation_selected_stats()?;
         Some(std::collections::BTreeMap::from([
             ("version", 1),
             ("probes", s.probes),
             ("failures", s.failures),
             ("inconclusive", s.inconclusive),
+            ("hits_configured", hits),
+            ("conflicts_configured", conflicts),
             ("hits_300s", s.hits_300s),
             ("hits_600s", s.hits_600s),
             ("conflicts_300s", s.conflicts_300s),
@@ -614,6 +660,7 @@ fn native(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<ReaderAdmission>()?;
     module.add_class::<Cancellation>()?;
     module.add_class::<ReaderCache>()?;
+    module.add_class::<ValidationGrant>()?;
     module.add_class::<InventoryPolicy>()?;
     module.add_class::<InventoryCache>()?;
     module.add_class::<Worker>()

@@ -461,19 +461,30 @@ pub(super) fn open_recorded<'a>(
     }
     let io_token = limits.cancellation;
     let grant_token = io_token.clone();
+    let validation_grant = reader_cache
+        .as_ref()
+        .and_then(ReaderCache::validation_grant)
+        .cloned();
     let mut check = move || {
         grant_token.check()?;
-        match authorize()? {
-            RunAccess::Direct {
-                generation: current,
-            } if generation == current => grant_token.check().map_err(VisibleReadError::from),
-            RunAccess::Direct { .. } => Err(VisibleReadError::BindingChanged(
-                "current grant generation differs".into(),
-            )),
-            RunAccess::Governed => Err(VisibleReadError::Unsupported(
-                "grant requires governed execution".into(),
-            )),
-        }
+        authorize()
+            .and_then(|access| match access {
+                RunAccess::Direct {
+                    generation: current,
+                } if generation == current => Ok(()),
+                RunAccess::Direct { .. } => Err(VisibleReadError::BindingChanged(
+                    "current grant generation differs".into(),
+                )),
+                RunAccess::Governed => Err(VisibleReadError::Unsupported(
+                    "grant requires governed execution".into(),
+                )),
+            })
+            .inspect_err(|_| {
+                if let Some(grant) = &validation_grant {
+                    grant.revoke();
+                }
+            })?;
+        grant_token.check().map_err(VisibleReadError::from)
     };
     check()?;
     if let Some(budget) = required_validators {

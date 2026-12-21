@@ -1,4 +1,5 @@
 use super::*;
+use std::time::Duration;
 use ProbeOutcome::{Conflict, Verified};
 
 #[test]
@@ -69,5 +70,36 @@ fn inconclusive_attempts_clear_windows_without_a_provider_conflict() {
                 ..Default::default()
             }
         );
+    }
+}
+
+#[test]
+fn invokers_can_override_the_host_or_library_age_without_renewing_on_hits() {
+    let start = Instant::now();
+    let seconds = Duration::from_secs;
+    let policy = ValidationMaxAge::resolve(None, None);
+    assert_eq!(policy.seconds(), 300);
+    assert!(policy.contains(start, start + seconds(299)));
+    assert!(!policy.contains(start, start + seconds(300)));
+    assert!(!policy.contains(start + seconds(1), start));
+    let policy = ValidationMaxAge::resolve(Some(600), None);
+    assert!(policy.contains(start, start + seconds(599)));
+    assert_eq!(ValidationMaxAge::resolve(Some(600), Some(15)).seconds(), 15);
+    assert!(!ValidationMaxAge::resolve(Some(600), Some(0)).contains(start, start));
+}
+
+#[test]
+fn configured_windows_leave_both_reference_studies_intact() {
+    let at = Instant::now();
+    for (seconds, hits) in [(0, 0), (1, 0), (2, 1), (300, 1)] {
+        let observer =
+            ValidationAgeShadow::with_max_age(ValidationMaxAge::resolve(None, Some(seconds)));
+        for elapsed in 0..=1 {
+            let t = at + Duration::from_secs(elapsed);
+            observer.observe([0; 32], 20, &Arc::from("a"), t, t, Verified);
+        }
+        assert_eq!(observer.selected_stats(), (hits, 0));
+        assert_eq!(observer.stats().hits_300s, 1);
+        assert_eq!(observer.stats().hits_600s, 1);
     }
 }

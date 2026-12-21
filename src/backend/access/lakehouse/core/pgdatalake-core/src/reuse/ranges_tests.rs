@@ -1255,3 +1255,39 @@ fn dropping_an_inflight_probe_invalidates_both_windows() {
     );
     set_shadow(None);
 }
+
+#[test]
+#[cfg(feature = "host-integration")]
+fn verified_cached_reads_need_a_live_grant_and_use_the_fixed_max_age() {
+    use std::time::{Duration, Instant};
+    let origin = source();
+    origin.replace(DATA, vec![9; 4096]);
+    let cache = ReaderCache::new(65536, 0);
+    let expires = Instant::now() + Duration::from_secs(300);
+    let grant = ValidationGrant::new(expires);
+    let allowed = cache.with_validation_grant(&grant);
+    let read = |view: &ReaderCache, domain: u8| {
+        verified_handle(&origin, view, [domain; 32])
+            .get_range(KEY, 0, 16)
+            .unwrap()
+    };
+    assert_eq!(read(&allowed, 1), vec![9; 16]);
+    let mark = origin.mark();
+    assert_eq!(read(&allowed, 1), vec![9; 16]);
+    assert_eq!(origin.since(mark).len(), 0);
+    assert_eq!(read(&cache, 1), vec![9; 16]);
+    assert_eq!(
+        read(
+            &allowed.with_validation_max_age(ValidationMaxAge::resolve(None, Some(0))),
+            1
+        ),
+        vec![9; 16]
+    );
+    assert_eq!(read(&allowed, 2), vec![9; 16]);
+    assert_eq!(origin.since(mark).len(), 3);
+    let active = verified_handle(&origin, &allowed, [1; 32]);
+    assert_eq!(active.get_range(KEY, 0, 16).unwrap(), vec![9; 16]);
+    grant.revoke();
+    assert_eq!(active.get_range(KEY, 0, 16).unwrap(), vec![9; 16]);
+    assert_eq!(origin.since(mark).len(), 4);
+}

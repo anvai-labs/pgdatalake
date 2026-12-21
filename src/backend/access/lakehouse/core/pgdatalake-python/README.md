@@ -163,8 +163,30 @@ Each open repeats the Glue lookup, checks the manifest witness and loads deletes
 For a single-authority workload study, construct the cache with
 `validation_age_shadow=True` and difference `cache.validation_age_stats()`
 around scans. The `hits_300s` and `hits_600s` fields count successful probes
-that would fall inside each fixed window. Every real validation still runs.
+that would fall inside each fixed window. A view with the shadow study enabled
+issues every ordinary validation probe, even with a serving grant attached.
 A cache created with the default returns `None` for this diagnostic.
+
+For recorded S3 data with a trusted per-file validator map, a host can
+pass a cache view scoped to an expiring grant. Issue a separate grant after
+authorizing each principal and grant generation. Forward early revocations
+to `grant.revoke()`. Supply the grant's **remaining** lifetime at issuance.
+The stream's live authorization callback still runs. A denial or changed
+generation retires the grant across views.
+
+```python
+from pgdatalake_embedded import ReaderCache, ValidationGrant
+
+cache = ReaderCache(memory_bytes=64 << 20)  # shared fallback: 300 seconds
+grant = ValidationGrant(remaining_seconds=remaining_authorized_seconds)
+view = cache.with_validation_grant(grant).with_validation_max_age(60)
+```
+
+A host can set its default using the `validation_max_age` keyword on
+`ReaderCache`. Zero refreshes on each independent opening. Views share the
+data budget, and changing an invocation's preference leaves sibling views
+alone. A cache hit never renews a lease. Without a grant the reader checks
+the provider at every independent opening as before.
 
 The default checks one byte. On a connection where tiny responses are measurably slow, construct the cache with `range_validation_prefix=True` to check 2 KiB on eligible files larger than 2 KiB. This transfers 2047 more bytes per such validation for the same request count. The proof body is discarded. Metadata and grant checks are unchanged.
 

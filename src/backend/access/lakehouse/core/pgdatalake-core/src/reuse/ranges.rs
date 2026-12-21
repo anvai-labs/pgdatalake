@@ -29,6 +29,11 @@ mod owner;
 pub use owner::ReaderCache;
 #[path = "validation_age.rs"]
 mod validation_age;
+#[path = "validation_lease.rs"]
+mod validation_lease;
+pub use validation_lease::{
+    ValidationGrant, ValidationMaxAge, PG_DATALAKE_VALIDATION_MAX_AGE_DEFAULT_SECONDS,
+};
 #[path = "wait_meter.rs"]
 mod wait_meter;
 pub use validation_age::{ValidationAgeShadow, ValidationAgeStats};
@@ -43,6 +48,10 @@ pub(crate) fn set_shadow(observer: Option<ValidationAgeShadow>) {
 #[cfg(feature = "host-integration")]
 pub(crate) fn shadow_stats() -> Option<ValidationAgeStats> {
     SHADOW.with_borrow(|observer| observer.as_ref().map(ValidationAgeShadow::stats))
+}
+#[cfg(feature = "host-integration")]
+pub(crate) fn shadow_selected() -> Option<(u64, u64)> {
+    SHADOW.with_borrow(|observer| observer.as_ref().map(ValidationAgeShadow::selected_stats))
 }
 pub use wait_meter::{RangeWaitMeter, RangeWaitStats};
 
@@ -509,6 +518,8 @@ pub(crate) struct RecordedData {
 }
 
 pub(crate) struct Lease {
+    validation_grant: Option<ValidationGrant>,
+    max_age: ValidationMaxAge,
     coalesce: bool,
     shadow: Option<validation_age::WeakShadow>,
     meter: Option<RangeWaitMeter>,
@@ -543,6 +554,8 @@ pub(crate) fn bind(
         (table, snapshot, schema),
         STORE.with(Clone::clone),
         Binding {
+            validation_grant: None,
+            max_age: ValidationMaxAge::default(),
             shadow: SHADOW.with_borrow(Clone::clone),
             meter: None,
             partition: instance.as_ref().map_or(RangeDomain::Unscoped, |c| {
@@ -564,6 +577,8 @@ enum Backend {
 }
 
 struct Binding<'a> {
+    validation_grant: Option<ValidationGrant>,
+    max_age: ValidationMaxAge,
     shadow: Option<ValidationAgeShadow>,
     meter: Option<RangeWaitMeter>,
     partition: RangeDomain,
@@ -592,6 +607,8 @@ pub(crate) fn bind_embedded(
         identity,
         data.owner.pool.clone(),
         Binding {
+            validation_grant: required.and(data.owner.validation_grant.clone()),
+            max_age: data.owner.max_age,
             shadow: data.owner.shadow.clone(),
             meter: data.owner.meter.clone(),
             partition: if required.is_some() {
@@ -660,6 +677,8 @@ fn bind_in(
     binding: Binding<'_>,
 ) -> Result<(), StorageError> {
     let Binding {
+        validation_grant,
+        max_age,
         shadow,
         meter,
         partition,
@@ -722,6 +741,8 @@ fn bind_in(
     let make_lease = || {
         let disk = locked(&pool).disk.clone();
         Arc::new(Lease {
+            validation_grant,
+            max_age,
             coalesce,
             shadow: shadow.as_ref().map(ValidationAgeShadow::downgrade),
             meter,
@@ -826,6 +847,27 @@ impl Lease {
         result.map(|()| tag)
     }
 
+    /// A full conditional data response proves the same identity and body
+    /// access as a probe. Only successful provider I/O renews the interval.
+    async fn checked_data(
+        &self,
+        io: &StorageIo,
+        key: &str,
+        start: u64,
+        size: u64,
+        tag: &Arc<str>,
+    ) -> Result<Reply, StorageError> {
+        let check = self.validation_grant.as_ref().map(ValidationGrant::begin);
+        let response = io.checked_range(key, start, size, tag).await?;
+        if self.check(&response, size)? != &**tag {
+            return Err(mismatch());
+        }
+        if let Some(check) = check {
+            check.verified(self.id, self.len, tag);
+        }
+        Ok(response)
+    }
+
     fn may_reuse(&self) -> bool {
         if !crate::cache::enabled() {
             return false;
@@ -844,6 +886,9 @@ impl Lease {
         self.read_pinned(io, key, start, size)
             .await
             .inspect_err(|error| {
+                if let Some(grant) = &self.validation_grant {
+                    grant.revoke();
+                }
                 // An instance lease borrows the local policy gate only. Its
                 // failure must not evict a private copy with the same ID.
                 #[cfg(feature = "host-integration")]
@@ -871,7 +916,13 @@ impl Lease {
             })
     }
 
-    fn cached(&self, pin: &Arc<str>, start: u64, size: u64) -> Option<Reply> {
+    fn cached(
+        &self,
+        pin: &Arc<str>,
+        start: u64,
+        size: u64,
+        can_deliver: impl FnOnce() -> bool,
+    ) -> Option<Reply> {
         if self.may_reuse() {
             let hit = match &self.backend {
                 #[cfg(feature = "host-integration")]
@@ -879,7 +930,7 @@ impl Lease {
                 Backend::Local => ReaderCache::from_pool(&self.pool)
                     .lookup_tier(&self.id, self.len, pin, start, size),
             };
-            if let Some((tier, bytes)) = hit {
+            if let Some((tier, bytes)) = hit.filter(|_| can_deliver()) {
                 crate::storage::delivery_record(|d| match tier {
                     Tier::Memory => {
                         d.memory_hits += 1;
@@ -915,6 +966,20 @@ impl Lease {
         {
             return Err(mismatch());
         }
+        // This shortcut never pins a handle. Check grant and time again after
+        // fetching the retained span; a miss goes through ordinary admission.
+        if let (Some(grant), Some(tag)) = (&self.validation_grant, &self.required) {
+            if self.shadow.is_none()
+                && self.pin.get().is_none()
+                && grant.permits(self.max_age, &self.id, self.len, tag)
+            {
+                if let Some(hit) = self.cached(tag, start, size, || {
+                    grant.permits(self.max_age, &self.id, self.len, tag)
+                }) {
+                    return Ok(hit);
+                }
+            }
+        }
         let mut first = None;
         let pin = self
             .pin
@@ -934,16 +999,17 @@ impl Lease {
                     {
                         return Err(mismatch());
                     }
-                    return self.probe(io, key, tag).await.map(Some);
+                    let check = self.validation_grant.as_ref().map(ValidationGrant::begin);
+                    let tag = self.probe(io, key, tag).await?;
+                    if let Some(check) = check {
+                        check.verified(self.id, self.len, &tag);
+                    }
+                    return Ok(Some(tag));
                 }
                 if let Some(tag) = &self.required {
                     // A concurrent fill cannot substitute for this handle's
                     // first provider decision, even on a cold candidate miss.
-                    let response = io.checked_range(key, start, size, tag).await?;
-                    if self.check(&response, size)? != &**tag {
-                        return Err(mismatch());
-                    }
-                    first = Some(response);
+                    first = Some(self.checked_data(io, key, start, size, tag).await?);
                     return Ok(Some(tag.clone()));
                 }
                 let response = io.fetch_range(key, start, size, None).await?;
@@ -973,7 +1039,7 @@ impl Lease {
         let response = if let Some(response) = first {
             response
         } else {
-            if let Some(hit) = self.cached(pin, start, size) {
+            if let Some(hit) = self.cached(pin, start, size, || true) {
                 return Ok(hit);
             }
             if self.coalesce && self.may_reuse() {
@@ -998,7 +1064,7 @@ impl Lease {
                 }
                 // Also close the race between the first miss and claiming
                 // a just-completed key. No bytes travel on the wakeup.
-                let hit = self.cached(pin, start, size);
+                let hit = self.cached(pin, start, size, || true);
                 if let Some(meter) = followed {
                     meter.recheck(hit.is_some());
                 }
@@ -1006,15 +1072,15 @@ impl Lease {
                     return Ok(hit);
                 }
             }
-            let response = if self.required.is_some() {
-                io.checked_range(key, start, size, pin).await?
+            if self.required.is_some() {
+                self.checked_data(io, key, start, size, pin).await?
             } else {
-                io.fetch_range(key, start, size, Some(pin)).await?
-            };
-            if self.check(&response, size)? != &**pin {
-                return Err(mismatch());
+                let response = io.fetch_range(key, start, size, Some(pin)).await?;
+                if self.check(&response, size)? != &**pin {
+                    return Err(mismatch());
+                }
+                response
             }
-            response
         };
         if self.may_reuse() {
             match &self.backend {

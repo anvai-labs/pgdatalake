@@ -7,10 +7,12 @@ use super::{
 use std::sync::Arc;
 
 /// One budget per host. Clone this handle into independent reader threads.
-/// The owner stores immutable bytes only, never credentials or access grants.
+/// The shared pool stores immutable bytes. Each view carries its own validation policy.
 #[derive(Clone)]
 pub struct ReaderCache {
     pub(super) pool: Pool,
+    pub(super) validation_grant: Option<super::ValidationGrant>,
+    pub(super) max_age: super::ValidationMaxAge,
     pub(super) shadow: Option<super::ValidationAgeShadow>,
     pub(super) meter: Option<RangeWaitMeter>,
     /// A backend-private pool asks the owner for credit before it retains
@@ -48,6 +50,8 @@ impl ReaderCache {
         cold(&index.disk).resize(disk);
         Self {
             pool: Arc::new(std::sync::Mutex::new(index)),
+            validation_grant: None,
+            max_age: super::ValidationMaxAge::default(),
             shadow: None,
             meter: None,
             budgeted: false,
@@ -63,6 +67,48 @@ impl ReaderCache {
         let owner = Self::new_with_probe(memory, disk, probe);
         locked(&owner.pool).flights = Some(super::flights::Flights::default());
         owner
+    }
+
+    /// A caller-specific view of the same byte cache. Only enrolled recorded
+    /// reads with trusted per-file validators can consult the grant.
+    #[must_use]
+    pub fn with_validation_grant(&self, grant: &super::ValidationGrant) -> Self {
+        Self {
+            validation_grant: Some(grant.clone()),
+            ..self.clone()
+        }
+    }
+
+    pub(crate) fn validation_grant(&self) -> Option<&super::ValidationGrant> {
+        self.validation_grant.as_ref()
+    }
+
+    /// Override the revalidation interval without extending the host grant.
+    #[must_use]
+    pub fn with_validation_max_age(&self, age: super::ValidationMaxAge) -> Self {
+        let shadow = self
+            .shadow
+            .as_ref()
+            .map(|_| super::ValidationAgeShadow::with_max_age(age));
+        Self {
+            max_age: age,
+            shadow,
+            ..self.clone()
+        }
+    }
+
+    /// Effective host or call-specific revalidation interval.
+    #[must_use]
+    pub fn validation_max_age(&self) -> super::ValidationMaxAge {
+        self.max_age
+    }
+
+    /// Counterfactual hits and conflicts under the observer's configured window.
+    #[must_use]
+    pub fn validation_selected_stats(&self) -> Option<(u64, u64)> {
+        self.shadow
+            .as_ref()
+            .map(super::ValidationAgeShadow::selected_stats)
     }
 
     /// Observe real Parquet validation probes across clones of this view.
@@ -90,11 +136,8 @@ impl ReaderCache {
         let meter = RangeWaitMeter::default();
         (
             Self {
-                pool: self.pool.clone(),
-                shadow: self.shadow.clone(),
                 meter: Some(meter.clone()),
-                budgeted: self.budgeted,
-                promotes_on_read: self.promotes_on_read,
+                ..self.clone()
             },
             meter,
         )
@@ -115,6 +158,8 @@ impl ReaderCache {
         };
         Self {
             pool: Arc::new(std::sync::Mutex::new(index)),
+            validation_grant: None,
+            max_age: super::ValidationMaxAge::default(),
             shadow: None,
             meter: None,
             budgeted: false,
@@ -125,6 +170,8 @@ impl ReaderCache {
     pub(super) fn from_pool(pool: &Pool) -> Self {
         Self {
             pool: pool.clone(),
+            validation_grant: None,
+            max_age: super::ValidationMaxAge::default(),
             shadow: None,
             meter: None,
             budgeted: true,

@@ -9,6 +9,7 @@ from ._native import ReaderAdmission as ReaderAdmission
 from ._native import InventoryPolicy as InventoryPolicy
 from ._native import InventoryCache as InventoryCache
 from ._native import ReaderCache as ReaderCache
+from ._native import ValidationGrant as ValidationGrant
 from ._native import ReleasePin as ReleasePin
 
 

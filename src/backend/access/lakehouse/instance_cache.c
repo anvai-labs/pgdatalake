@@ -91,6 +91,7 @@ init_memory_table(void *ptr, void *arg)
 static bool instance_cache = true;
 static bool range_validation_prefix;
 static bool validation_age_shadow;
+static int	validation_max_age = PG_DATALAKE_VALIDATION_MAX_AGE_DEFAULT_SECONDS;
 static char *validation_age_stats;
 static int	instance_memory_kb = INSTANCE_MEMORY_KB;
 static char *instance_cache_dirs;
@@ -110,7 +111,14 @@ assign_instance_cache(bool enabled, void *extra)
 static void
 assign_validation_age_shadow(bool enabled, void *extra)
 {
-	pg_datalake_validation_age_enable(enabled);
+	pg_datalake_validation_shadow_configure(enabled, validation_max_age);
+}
+
+static void
+assign_validation_max_age(int seconds, void *extra)
+{
+	if (validation_age_shadow && seconds != validation_max_age)
+		pg_datalake_validation_shadow_configure(true, seconds);
 }
 
 static const char *
@@ -125,9 +133,12 @@ show_validation_age_stats(void)
 					",\"hits_300s\":" UINT64_FORMAT
 					",\"hits_600s\":" UINT64_FORMAT ",\"conflicts_300s\":" UINT64_FORMAT
 					",\"conflicts_600s\":" UINT64_FORMAT ",\"overlaps\":" UINT64_FORMAT
-					",\"capacity_resets\":" UINT64_FORMAT "}",
+					",\"capacity_resets\":" UINT64_FORMAT
+					",\"hits_configured\":" UINT64_FORMAT ",\"conflicts_configured\":" UINT64_FORMAT "}",
 					s.probes, s.failures, s.inconclusive, s.hits_300s, s.hits_600s,
-					s.conflicts_300s, s.conflicts_600s, s.overlaps, s.capacity_resets);
+					s.conflicts_300s, s.conflicts_600s, s.overlaps, s.capacity_resets,
+					pg_datalake_validation_shadow_selected(false),
+					pg_datalake_validation_shadow_selected(true));
 }
 
 static void
@@ -221,6 +232,11 @@ lakehouse_instance_cache_guc_init(void)
 							"Zero purges private entries and bypasses all validated range retention for this backend.",
 							&data_cache_kb, PRIVATE_MEMORY_KB, 0, PRIVATE_MAX_CACHE_KB,
 							PGC_SUSET, GUC_UNIT_KB, NULL, assign_data_cache, NULL);
+	DefineCustomIntVariable("lakehouse.validation_max_age",
+							"Maximum age of a successful retained-data validation, in seconds.",
+							"Zero requests fresh validation. Plain foreign tables have no host-issued access lease; the shadow study measures this window.",
+							&validation_max_age, PG_DATALAKE_VALIDATION_MAX_AGE_DEFAULT_SECONDS,
+							0, INT_MAX, PGC_USERSET, GUC_UNIT_S, NULL, assign_validation_max_age, NULL);
 	DefineCustomBoolVariable("lakehouse.validation_age_shadow",
 							 "Observe fixed 300- and 600-second Parquet validation windows in this backend.",
 							 "All provider checks still run. Assigning the setting starts or ends a study.",

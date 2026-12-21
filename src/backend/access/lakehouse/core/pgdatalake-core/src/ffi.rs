@@ -3858,6 +3858,22 @@ pub extern "C" fn pg_datalake_validation_age_enable(enabled: bool) {
     crate::reuse::ranges::set_shadow(enabled.then(crate::ValidationAgeShadow::default));
 }
 
+/// Configure the study using the effective host preference.
+#[no_mangle]
+pub extern "C" fn pg_datalake_validation_shadow_configure(enabled: bool, seconds: u32) {
+    let age = crate::ValidationMaxAge::resolve(None, Some(seconds));
+    crate::reuse::ranges::set_shadow(
+        enabled.then(|| crate::ValidationAgeShadow::with_max_age(age)),
+    );
+}
+
+/// Selected-window counters. The original C statistics struct keeps its layout.
+#[no_mangle]
+pub extern "C" fn pg_datalake_validation_shadow_selected(conflicts: bool) -> u64 {
+    crate::reuse::ranges::shadow_selected()
+        .map_or(0, |(hit, conflict)| if conflicts { conflict } else { hit })
+}
+
 /// Copy aggregate counters for the current observer.
 /// # Safety
 /// A non-null output must point to a writable `ValidationAgeStats`.

@@ -126,11 +126,11 @@ def exercise(ready, directory, stream_host=None):
     from botocore.stub import Stubber
     from embedded_reader_fixture import (VECTOR_PATH, alternate_generation, check_recorded_coverage, exact_score_receipt,
                                          materialize, write_parquet)
-    from pgdatalake_embedded import Enrollment, ReaderCache, RecordedRun
+    from pgdatalake_embedded import Enrollment, ReaderCache, RecordedRun, S3DataValidatorLimits, ValidationGrant
     from pgdatalake_embedded.glue import GlueTable, scan_glue
     from validation_origin import revocable_origins
 
-    from validator_restart import restart_cases
+    from validator_restart import publication, restart_cases
     from release_selection import exercise as release_checks
 
     from recorded_stream_check import exercise_stream
@@ -269,13 +269,56 @@ def exercise(ready, directory, stream_host=None):
         default = ReaderCache(memory_bytes=1 << 20, validation_age_shadow=True)
         prefix = ReaderCache(memory_bytes=1 << 20, range_validation_prefix=True)
 
-        def observed_read(cache):
+        def observed_read(cache, enrollment=host, assignment=run, **extra):
             traffic.clear()
             out = []
             route = dict(options, storage_endpoint=origin, reader_cache=cache)
-            scan_glue(host, run, **route, authorize=lambda: 1, on_batch=out.append)
+            scan_glue(enrollment, assignment, **route, **extra, authorize=lambda: 1, on_batch=out.append)
             assert exact_score_receipt(run, out) == receipt
             return sorted((p, part, n) for p, part, n in traffic if p in (large, small))
+
+        assert default.validation_max_age == 300
+        lease_host = replace(host, validator_limits=S3DataValidatorLimits(2, 4096))
+        sidecar = publication(lease_host, run, origin, REGION, objects, (large, small))
+        lease_run = replace(run, validator_sha256=sha256(sidecar).digest())
+        grant = ValidationGrant(remaining_seconds=300)
+        leased = ReaderCache(memory_bytes=1 << 20, validation_max_age=600).with_validation_grant(grant)
+        strict = leased.with_validation_max_age(0)
+        assert (leased.validation_max_age, strict.validation_max_age) == (600, 0)
+
+        def read_verified(view):
+            return observed_read(view, lease_host, lease_run, validator_sidecar=sidecar)
+
+        assert read_verified(leased)
+        assert read_verified(leased) == []
+        expected_probes = sorted([(large, True, 1), (small, True, 1)])
+        assert read_verified(strict) == expected_probes
+        grant.revoke()
+        assert read_verified(leased) == expected_probes
+        active = leased.with_validation_grant(ValidationGrant(300))
+        assert read_verified(active) == expected_probes
+        assert read_verified(active) == []
+        delivered = []
+        try:
+            scan_glue(lease_host, lease_run,
+                      **dict(options, storage_endpoint=origin, reader_cache=active),
+                      validator_sidecar=sidecar, authorize=lambda: None if delivered else 1,
+                      on_batch=delivered.append)
+        except PermissionError:
+            assert len(delivered) == 1
+        else:
+            raise AssertionError("expected live authorization to refuse")
+        assert read_verified(active) == expected_probes
+        assert read_verified(active) == expected_probes
+
+        study = ReaderCache(memory_bytes=1 << 20, validation_age_shadow=True).with_validation_grant(
+            ValidationGrant(300))
+        assert read_verified(study)
+        for _ in range(2):
+            assert read_verified(study) == expected_probes
+        stats = study.validation_age_stats()
+        assert (stats["probes"], stats["hits_configured"]) == (4, 2), stats
+        cases.append("host_validation_max_age")
 
         observed_read(default)
         observed_read(prefix)
