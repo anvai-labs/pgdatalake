@@ -18,7 +18,7 @@ For each face (the guard's ENTRY_POINTS) it fails when:
     local that only `lakehouse_read_cost(...)` ever assigns;
   - a LakehouseReadCost is declared at file scope, initialized or assigned
     from anything but `lakehouse_read_cost(...)`, written through a member,
-    or has its address taken;
+    or exposed by taking the address of the value or one of its members;
   - rows, pages or tuples of a RelOptInfo is written, or a whole Path or
     RelOptInfo is assigned;
   - lakehouse_read_cost is called with anything but `x->rows` and `x->pages`
@@ -37,6 +37,7 @@ skipped and exits 0, unless --require is given.
 """
 
 import argparse
+from ctypes import c_uint
 import json
 import os
 import re
@@ -54,6 +55,10 @@ INPUT_FIELDS = ("rows", "pages", "tuples")
 WHOLE_RECORDS = ("Path", "RelOptInfo")
 MODEL_HEADER = "read_planning.h"
 COST_TYPE = "LakehouseReadCost"
+# CXUnaryOperatorKind in clang-c/Index.h (libclang 18.1.1).
+UNARY_ADDRESS_OF = 5
+UNARY_REAL = 11
+UNARY_EXTENSION = 13
 FOREIGN_PATH = "create_foreignscan_path"
 # Flags of GCC's command line that clang's parser rejects or need not see.
 # An assignment operator after optional blanks, comments and splices.
@@ -76,6 +81,12 @@ def bindings():
         cindex.Index.create()
     except Exception as error:  # the bindings load libclang lazily
         return None, f"libclang not loadable ({error})"
+    try:
+        unary = cindex.conf.lib.clang_getCursorUnaryOperatorKind
+    except AttributeError:
+        return None, "libclang lacks the unary operator API (use the pinned libclang)"
+    unary.argtypes = [cindex.Cursor]
+    unary.restype = c_uint
     return cindex, None
 
 
@@ -111,10 +122,11 @@ def compile_args(entry):
 class Face:
     """The rules over one parsed face."""
 
-    def __init__(self, cindex, name, tu, path, directory=None):
+    def __init__(self, cindex, name, tu, path, directory=None, model_header=None):
         self.ci, self.name, self.tu = cindex, name, tu
         self.directory = directory or os.getcwd()
         self.path = self.real(str(path))
+        self.model_header = self.real(model_header or Path(self.path).with_name(MODEL_HEADER))
         self.kind = cindex.CursorKind
         self.problems = []
 
@@ -247,6 +259,7 @@ class Face:
         found = {function.spelling: function for function in self.functions()}
         self.check_renames()
         self.check_model_values(found)
+        self.check_model_addresses()
         for function in found.values():
             self.check_writes(function)
             self.check_model_calls(function)
@@ -292,13 +305,6 @@ class Face:
                 self.problems.append(f"{self.where(value)}: initializes {value.spelling} from "
                                      f"something other than {MODEL}(...) [ast]")
         for function in found.values():
-            for cursor in function.walk_preorder():
-                if cursor.kind == self.kind.UNARY_OPERATOR and self.in_face(cursor):
-                    tokens = [token.spelling for token in cursor.get_tokens()]
-                    operand = self.referenced_variable(next(iter(cursor.get_children()), None))
-                    if tokens[:1] == ["&"] and operand is not None and self.is_cost_type(operand.type):
-                        self.problems.append(f"{self.where(cursor)}: takes the address of "
-                                             f"{operand.spelling}, a {COST_TYPE} [ast]")
             for target, op, value, cursor in self.writes(function):
                 variable = self.referenced_variable(target)
                 if variable is not None and self.is_cost_type(variable.type):
@@ -310,6 +316,86 @@ class Face:
                 if member and member[1] == COST_TYPE:
                     self.problems.append(f"{self.where(cursor)}: writes member {member[0]} of a "
                                          f"{COST_TYPE} [ast]")
+
+    def model_cost_record(self):
+        # The typedef in the actual model header fixes the record identity
+        # even if its first tag declaration was in another file.
+        for cursor in self.tu.cursor.get_children():
+            if cursor.kind == self.kind.TYPEDEF_DECL and cursor.spelling == COST_TYPE:
+                location = cursor.location.file
+                if location is not None and self.real(location.name) == self.model_header:
+                    return cursor.underlying_typedef_type.get_canonical().get_declaration().canonical
+        return None
+
+    def choose_expr_values(self, cursor):
+        """Clang exposes GNU choose expressions without a distinct cursor kind."""
+        if cursor.kind != self.kind.UNEXPOSED_EXPR:
+            return ()
+        children = list(cursor.get_children())
+        if len(children) != 3 or not all(child.kind.is_expression() for child in children):
+            return ()
+        tokens = (token.spelling for token in cursor.get_tokens() if token.kind != self.ci.TokenKind.COMMENT)
+        if next(tokens, None) != '__builtin_choose_expr' or next(tokens, None) != '(':
+            return ()
+        depth = 1
+        for token in tokens:
+            if token == '(':
+                depth += 1
+            elif token == ')':
+                depth -= 1
+                if depth == 0:
+                    return children[1:] if next(tokens, None) is None else ()
+        return ()
+
+    def address_operands(self, cursor, unary_kind):
+        """Yield possible addressed lvalues; leave unproved wrappers opaque."""
+        pending = [next(iter(cursor.get_children()), None)]
+        while pending:
+            operand = self.unwrap(pending.pop())
+            if (operand is not None and operand.kind == self.kind.UNARY_OPERATOR
+                    and unary_kind(operand) in (UNARY_REAL, UNARY_EXTENSION)):
+                # In a valid address expression __real__ preserves the
+                # underlying lvalue (the model's Cost is a real scalar).
+                pending.append(next(iter(operand.get_children()), None))
+                continue
+            if operand is not None and operand.kind == self.kind.GENERIC_SELECTION_EXPR:
+                children = list(operand.get_children())
+                # libclang exposes associations, not the selected index. A
+                # valid expression with only one association must select it.
+                if len(children) == 2 and children[1].kind.is_expression():
+                    pending.append(children[1])
+                    continue
+            if operand is not None and (choices := self.choose_expr_values(operand)):
+                pending.extend(choices)
+                continue
+            yield operand
+
+    def model_address_name(self, operand, model_record):
+        variable = self.referenced_variable(operand)
+        if variable is not None and variable.type.get_canonical().get_declaration().canonical == model_record:
+            return f"{variable.spelling}, a {COST_TYPE}"
+        if operand is not None and operand.kind == self.kind.MEMBER_REF_EXPR:
+            field = operand.referenced
+            record = field.semantic_parent if field is not None else None
+            if record is not None and record.canonical == model_record:
+                return f"member {field.spelling} of a {COST_TYPE}"
+        return None
+
+    def check_model_addresses(self):
+        model_record = self.model_cost_record()
+        if model_record is None:
+            return
+        unary_kind = self.ci.conf.lib.clang_getCursorUnaryOperatorKind
+        for cursor in self.tu.cursor.walk_preorder():
+            if (cursor.kind != self.kind.UNARY_OPERATOR or not self.in_face(cursor)
+                    or unary_kind(cursor) != UNARY_ADDRESS_OF):
+                continue
+            names = {self.model_address_name(operand, model_record)
+                     for operand in self.address_operands(cursor, unary_kind)}
+            if names and None not in names:
+                # A choice is a violation only when every exposed arm is one.
+                name = names.pop() if len(names) == 1 else f"a {COST_TYPE} value or member"
+                self.problems.append(f"{self.where(cursor)}: takes the address of {name} [ast]")
 
     def check_writes(self, function):
         for target, op, value, cursor in self.writes(function):
@@ -364,7 +450,7 @@ class Face:
                                      f"not one model cost's members [ast]")
 
 
-def check_source(cindex, name, path, args, directory=None):
+def check_source(cindex, name, path, args, directory=None, *, model_header=None):
     """Problems for one face, parsed with `args` from `directory`."""
     previous = os.getcwd()
     try:
@@ -377,7 +463,7 @@ def check_source(cindex, name, path, args, directory=None):
     if errors:
         return [f"{name}: clang cannot parse it: {errors[0].spelling} "
                 f"(line {errors[0].location.line}) [ast]"]
-    return Face(cindex, name, tu, path, directory).check()
+    return Face(cindex, name, tu, path, directory, model_header).check()
 
 
 def check_build(cindex, root, build):

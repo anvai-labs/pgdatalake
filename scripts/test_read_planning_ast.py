@@ -132,7 +132,9 @@ class ReadPlanningAstTest(unittest.TestCase):
 
     def check(self, name, text, extra=None):
         for header, body in (extra or {}).items():
-            (self.dir / header).write_text(body)
+            target = self.dir / header
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(body)
         path = self.dir / name
         path.write_text(text)
         return ast_guard.check_source(CINDEX, name, path, ["-I", str(self.dir), "-std=gnu17", "-w"]
@@ -234,6 +236,71 @@ class ReadPlanningAstTest(unittest.TestCase):
             with self.subTest(tile=tile):
                 self.assert_flagged(self.check("managed_scan.c", text, extra), fragment)
 
+    def test_model_cost_members_cannot_escape_by_address(self):
+        for face, source in (('managed_scan.c', MANAGED), ('fdw_plan.c', FDW)):
+            for field, address in (('total_cost', '&((cost).total_cost)'),
+                                   ('startup_cost', 'ADDRESS(cost.startup_cost)'),
+                                   ('total_cost', '&pointer->total_cost'),
+                                   ('total_cost', '&FIELD(cost)'),
+                                   ('total_cost', '&__real__ cost.total_cost'),
+                                   ('total_cost', '&__builtin_choose_expr(1, cost.total_cost, cost.total_cost)'),
+                                   ('startup_cost', '&_Generic(0, int: cost.startup_cost)')):
+                with self.subTest(face=face, address=address):
+                    tail = ('\n#include "address.h"\nextern void tweak(Cost *);\n'
+                            'typedef LakehouseReadCost Price;\nvoid\nprobe(Price cost, Price *pointer)\n'
+                            f'{{\n tweak({address});\n}}\n')
+                    problems = self.check(face, source + tail, {'address.h': '#define ADDRESS(x) (&(x))\n'
+                                                               '#define FIELD(x) (__extension__ ((x).total_cost))\n'})
+                    self.assert_flagged(problems, f'takes the address of member {field} of a LakehouseReadCost')
+
+    def test_whole_model_cost_address_still_fails(self):
+        tail = ('\n#define ADDRESS(x) (&(x))\nextern void tweak(LakehouseReadCost *);\n'
+                'void\nprobe(LakehouseReadCost cost)\n{ tweak(ADDRESS(cost)); }\n')
+        self.assert_flagged(self.check('managed_scan.c', MANAGED + tail),
+                            'takes the address of cost, a LakehouseReadCost')
+
+    def test_address_of_unrelated_cost_fields_stays_clean(self):
+        tail = ('\nstruct Other { Cost total_cost; };\nextern void inspect(Cost *);\n'
+                'void\nprobe(struct Other *other)\n{\n'
+                ' struct LakehouseReadCost { Cost total_cost; } local;\n'
+                ' inspect(&other->total_cost);\n inspect(&local.total_cost);\n'
+                ' inspect(&__real__ other->total_cost);\n'
+                ' inspect(&__builtin_choose_expr(1, other->total_cost, local.total_cost));\n}\n')
+        for face, source in (('managed_scan.c', MANAGED), ('fdw_plan.c', FDW)):
+            with self.subTest(face=face):
+                self.assertEqual(self.check(face, source + tail), [])
+
+    def test_model_member_address_uses_the_actual_header_record(self):
+        tail = ('\nextern void tweak(Cost *);\nvoid\nprobe(LakehouseReadCost value)\n'
+                '{ tweak(&value.total_cost); }\n')
+        shadow = ('\nextern void tweak(Cost *);\nvoid\nprobe(void)\n{\n'
+                  '#include "shadow/read_planning.h"\n'
+                  ' struct LakehouseReadCost other;\n tweak(&other.total_cost);\n}\n')
+        for face, source in (('managed_scan.c', MANAGED), ('fdw_plan.c', FDW)):
+            with self.subTest(face=face, spelling='forward declaration'):
+                self.assert_flagged(self.check(face, 'struct LakehouseReadCost;\n' + source + tail),
+                                    'takes the address of member total_cost of a LakehouseReadCost')
+            with self.subTest(face=face, spelling='unrelated same-named header'):
+                self.assertEqual(self.check(face, source + shadow, {
+                    'shadow/read_planning.h': 'struct LakehouseReadCost { Cost total_cost; };\n'}), [])
+
+    def test_model_cost_member_address_at_file_scope(self):
+        tail = ('\n#define ADDRESS(x) (&(x))\nstatic struct { LakehouseReadCost cost; } cached;\n'
+                'Cost *alias = ADDRESS(cached.cost.total_cost);\n')
+        for face, source in (('managed_scan.c', MANAGED), ('fdw_plan.c', FDW)):
+            with self.subTest(face=face):
+                self.assert_flagged(self.check(face, source + tail),
+                                    'takes the address of member total_cost of a LakehouseReadCost')
+
+    def test_address_of_unselected_model_member_stays_clean(self):
+        for expression in ('_Generic(0, float: value.total_cost, default: other->total_cost)',
+                           '__builtin_choose_expr(0, value.total_cost, other->total_cost)'):
+            with self.subTest(expression=expression):
+                tail = ('\nstruct Other { Cost total_cost; };\nextern void tweak(Cost *);\n'
+                        'void\nprobe(LakehouseReadCost value, struct Other *other)\n'
+                        f'{{ tweak(&{expression}); }}\n')
+                self.assertEqual(self.check('managed_scan.c', MANAGED + tail), [])
+
     def test_faithful_spellings_stay_clean(self):
         # Spellings the lexical guard trades against: real calls through
         # wrappers, grouping and typedef shadows must pass here.
@@ -279,7 +346,8 @@ class RealFaceAstTest(unittest.TestCase):
             copy = Path(tmp) / name
             copy.write_text(text)
             args = ast_guard.compile_args(entry) + ["-I", str(source.parent)]
-            return ast_guard.check_source(CINDEX, name, copy, args, entry["directory"])
+            return ast_guard.check_source(CINDEX, name, copy, args, entry["directory"],
+                                          model_header=source.with_name(ast_guard.MODEL_HEADER))
 
     def test_checked_in_faces_pass_and_injections_fail(self):
         self.assertEqual(self.parse("managed_scan.c"), [])
