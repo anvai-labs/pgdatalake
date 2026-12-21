@@ -63,6 +63,8 @@ values can make the estimate inaccurate.
 | `fdw_plan.c` | FDW plan path: importable foreign tables, COUNT elision hooks, `lakehouse` reloption parsing |
 | `fdw.c` | FDW handler, scan state lifetime, session open/close wiring |
 | `fdw_exec.c` | FDW execution: scan startup, batch iteration, explain-only handling, demand-time upper COUNT |
+| `read_planning.c` | The read-planning model both table faces size and cost a read through (`read_planning.h`): one sizing template with a strategy per face, the one scan cost, the parallel shape |
+| `join_filter.c` | The runtime join-key filter of lakehouse scans, for both table faces: eligibility, attach at `ExecutorStart`, merge at build end, the pull, rescan and DSM moments, and the list of column types a pruning may hide nothing of (`lakehouse_join_filter_column_native`). A face registers a `LakehouseJoinFilterFace` (`join_filter.h`), embeds the filter in its scan state and asks the module for each column it projects; `join_bound.c` is the foreign face's plug |
 | `batch_fill.c` | FFI batch → TupleTableSlot conversion (physical ordinals, delete filtering) |
 | `tableam.c` | **The managed TableAM** (~4.6k lines): scan lifecycle, bound-table gate, executor admission, the demand-time managed-cut install, staged/delta row serving, rescan, DML staging, evidence function |
 | `managed_credentials.c` | Loads credential material from a role's user mapping on the `lakehouse_publication_credentials` wrapper; purposes are exact-matched (`send` / `lookup` / `read`) — one purpose never serves another |

@@ -143,6 +143,7 @@ lakehouse_create_foreign_scan_state(ForeignScanState *node)
 	state->cleanup.arg = state;
 	MemoryContextRegisterResetCallback(context, &state->cleanup);
 	node->fdw_state = state;
+	lakehouse_join_bound_new_scan(&state->join, node);
 	return state;
 }
 
@@ -531,8 +532,8 @@ lakehouse_IterateForeignScan(ForeignScanState *node)
 	}
 
 	tupdesc = node->ss.ss_currentRelation->rd_att;
-	lakehouse_join_bound_pull(state, tupdesc);
-	state->probe_started = true;
+	lakehouse_join_filter_pull(&state->join, tupdesc);
+	state->join.probe_started = true;
 
 	for (;;)
 	{
@@ -556,10 +557,10 @@ lakehouse_IterateForeignScan(ForeignScanState *node)
 
 					if (claimed >= state->task_count)
 						return ExecClearTuple(slot);
-					if (state->join_bound_active &&
+					if (state->join.join_bound_active &&
 						!pg_datalake_join_keeps_task(state->session, claimed))
 					{
-						pg_atomic_fetch_add_u64(&state->shared->join_files_skipped,
+						pg_atomic_fetch_add_u64(&state->shared->join.join_files_skipped,
 												1);
 						CHECK_FOR_INTERRUPTS();
 						continue;
@@ -570,14 +571,14 @@ lakehouse_IterateForeignScan(ForeignScanState *node)
 			}
 			else
 			{
-				if (state->join_bound_active)
+				if (state->join.join_bound_active)
 				{
 					uint64		end = state->current_task + Min(state->task_count - state->current_task, 128);
 					uint64		next = pg_datalake_join_next_task_before(state->session, state->current_task, end);
 
 					CHECK_FOR_INTERRUPTS();
 
-					state->join_files_skipped += next - state->current_task;
+					state->join.join_files_skipped += next - state->current_task;
 					state->current_task = next;
 					if (next == end && end < state->task_count)
 						continue;
@@ -589,13 +590,13 @@ lakehouse_IterateForeignScan(ForeignScanState *node)
 					 * entire sibling on EOF. If pruning hid every visible
 					 * slot, let the ordinary pinned scan decide emptiness.
 					 */
-					if (state->preserve_first_slot && state->join_bound_active &&
-						(state->join_files_skipped || state->groups_pruned))
+					if (state->join.preserve_first_slot && state->join.join_bound_active &&
+						(state->join.join_files_skipped || state->groups_pruned))
 					{
 						state->empty_probe_retried = true;
-						state->preserve_first_slot = false;
-						state->join_bound_active = false;
-						state->join_retired = true;
+						state->join.preserve_first_slot = false;
+						state->join.join_bound_active = false;
+						state->join.join_retired = true;
 						pg_datalake_scan_file_open_rewind(state->session);
 						state->current_task = 0;
 						CHECK_FOR_INTERRUPTS();
@@ -653,7 +654,7 @@ lakehouse_IterateForeignScan(ForeignScanState *node)
 					state->current_task++;
 					continue;
 				}
-				state->preserve_first_slot = false;
+				state->join.preserve_first_slot = false;
 				state->batch_valid = true;
 				state->batch_cursor = 0;
 				/* per-batch fast/fallback decision for every attribute */
@@ -757,13 +758,13 @@ lakehouse_ExplainForeignScan(ForeignScanState *node, ExplainState *es)
 		ExplainPropertyUInteger("Iceberg row groups pruned", NULL, state->groups_pruned, es);
 		if (state->exact_schema_changed)
 			ExplainPropertyBool("Lakehouse exact-scan schema changed", true, es);
-		if (state->join_deps != NIL)
+		if (state->join.join_deps != NIL)
 		{
 			ExplainPropertyBool("Iceberg retried empty bound probe", state->empty_probe_retried, es);
-			ExplainPropertyUInteger("Iceberg observed join keys", NULL, state->observed_build_keys, es);
-			ExplainPropertyBool("Iceberg completed join bound", state->join_bound_active, es);
-			ExplainPropertyUInteger("Iceberg sparse projection checks", NULL, state->join_projection_checks, es);
-			ExplainPropertyUInteger("Iceberg files skipped by join", NULL, state->join_files_skipped, es);
+			ExplainPropertyUInteger("Iceberg observed join keys", NULL, state->join.observed_build_keys, es);
+			ExplainPropertyBool("Iceberg completed join bound", state->join.join_bound_active, es);
+			ExplainPropertyUInteger("Iceberg sparse projection checks", NULL, state->join.join_projection_checks, es);
+			ExplainPropertyUInteger("Iceberg files skipped by join", NULL, state->join.join_files_skipped, es);
 		}
 	}
 	if (es->analyze && state->file_open.peak_grant > 0 &&
@@ -887,7 +888,7 @@ lakehouse_ReScanForeignScan(ForeignScanState *node)
 	}
 
 	state->rescan_calls++;
-	lakehouse_join_bound_rescan(state);
+	lakehouse_join_filter_rescan(&state->join);
 
 	/*
 	 * Rewind only: the planned session is REUSED. Merge/NestLoop join inner
@@ -971,7 +972,7 @@ lakehouse_InitializeDSMForeignScan(ForeignScanState *node,
 		return;
 
 	state->shared = shared;
-	lakehouse_join_bound_dsm_init(state, shared);
+	lakehouse_join_filter_dsm_init(&state->join, &shared->join);
 
 	if (state->plan_json != NULL)
 	{
@@ -1000,7 +1001,7 @@ lakehouse_InitializeWorkerForeignScan(ForeignScanState *node, shm_toc *toc,
 	if (state == NULL)
 		state = lakehouse_create_foreign_scan_state(node);
 	state->shared = shared;
-	lakehouse_join_bound_dsm_worker(state, shared);
+	lakehouse_join_filter_dsm_worker(&state->join, &shared->join);
 
 	/*
 	 * Import the leader's plan: zero catalog requests, the same task
@@ -1049,7 +1050,7 @@ lakehouse_ShutdownForeignScan(ForeignScanState *node)
 
 	if (state != NULL)
 	{
-		lakehouse_join_bound_dsm_shutdown(state);
+		lakehouse_join_filter_dsm_shutdown(&state->join);
 		state->shared = NULL;
 	}
 	lakehouse_origin_stats_flush();

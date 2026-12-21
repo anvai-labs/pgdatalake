@@ -35,6 +35,10 @@ Pins:
   6. Empty and all-NULL builds.
   7. A serial rescan retires pruning; serial and Gather rescans with a
      changing parameter return each pass's own rows.
+  8. What the foreign face declines and the probe's own restriction: the
+     count path is no build; a scan under a not-security-invoker view is not
+     pruned while a security-invoker view of the same table is; a projected
+     column of a user-defined type (a domain) keeps the ordinary scan.
 """
 from contextlib import contextmanager
 from datetime import date, timedelta
@@ -679,6 +683,49 @@ def exercise(db, directory):
             if label == "serial":
                 # A serial rescan retires pruning for the rest of the scan.
                 assert node.get("Iceberg completed join bound") is False, ("rescan must retire pruning", node)
+
+        # 8. What the foreign face declines, and the probe's own restriction.
+        #    Check the excluded shapes, not that each depends on only one rule.
+        def pruned(plan):
+            return [n.get("Relation Name") for n in iter_plans(plan)
+                    if n.get("Node Type") == "Foreign Scan" and n.get("Iceberg completed join bound") is True]
+
+        # 8a. The upper count path must not be observed as a build; both
+        #     its missing relation and count flag are grounds to decline.
+        q_count_build = ("SELECT d.k FROM dim2 d "
+                         "JOIN (SELECT count(*) AS c FROM fact2) x ON d.k = x.c")
+        want_count_build = sql(db, serial + off + q_count_build)
+        assert sql(db, serial + on + q_count_build) == want_count_build
+        count_plan = json.loads(sql(db, serial + on + ex + q_count_build))[0]["Plan"]
+        assert any(n.get("Node Type") == "Foreign Scan" and "Relation Name" not in n
+                   for n in iter_plans(count_plan)), ("the count path is not there", count_plan)
+        assert pruned(count_plan) == [], ("the count path was observed as a build", count_plan)
+
+        # 8b. A scan under another identity: a view that is not security
+        #     invoker has its rows read as the view's owner (checkAsUser),
+        #     its owner's current user included.  A security-invoker view
+        #     reads as the caller and is pruned like the table.
+        for label, options in (("invoker", "security_invoker = true"), ("definer", "security_invoker = false")):
+            view = f"jp_v_{label}"
+            sql(db, f"CREATE VIEW {view} WITH ({options}) AS SELECT k, v FROM fact2")
+            q_view = q_union.replace("fact2 f", f"{view} f")
+            assert sql(db, serial + off + q_view) == sql(db, serial + on + q_view), label
+            view_plan = json.loads(sql(db, serial + on + ex + q_view))[0]["Plan"]
+            assert bool(pruned(view_plan)) == (label == "invoker"), (label, view_plan)
+
+        # 8c. A projected column of a type that is not built in can run its
+        #     declared input function while the row is converted; a user-defined
+        #     one may be volatile, so rows are never hidden from it.
+        sql(db, "CREATE DOMAIN jp_dom AS int; "
+                f"CREATE FOREIGN TABLE fact_dom (d_date_sk int, item_sk bigint, sale_date date, "
+                f"amt jp_dom, pad text) SERVER catalog OPTIONS (table '{db}.fact')")
+        q_dom = q_par.replace("fact f", "fact_dom f").replace("sum(f.amt)", "sum(f.amt::int)")
+        assert sql(db, serial + off + q_dom) == want_par
+        assert sql(db, serial + on + q_dom) == want_par, "the domain-typed probe lost rows"
+        dom_plan = json.loads(sql(db, serial + on + ex + q_dom))[0]["Plan"]
+        assert pruned(dom_plan) == [], ("a probe with a user-defined column type was pruned", dom_plan)
+        # The same Iceberg table declared with the built-in type is pruned.
+        assert pruned(json.loads(sql(db, serial + on + ex + q_par))[0]["Plan"]) == ["fact"]
 
         print(json.dumps({
             "case": "fdw-join-pruning",
