@@ -1,0 +1,99 @@
+{
+  "title": "Balanced destinations",
+  "severity": "Medium",
+  "issue": 449,
+  "cases": {
+    "nested_parens": {
+      "reason": "nested parens",
+      "status": "promoted",
+      "edits": [
+        {
+          "probe": "# T\n\n[x](gone((ne)).md)\n",
+          "control": "# T\n\n[x](#ok)\n"
+        }
+      ],
+      "known": [
+        [3, "link", "gone((ne)).md"]
+      ],
+      "desired": [
+        [3, "link", "gone((ne)).md"]
+      ]
+    },
+    "nested_deeper": {
+      "reason": "nested deeper",
+      "status": "promoted",
+      "edits": [
+        {
+          "probe": "# T\n\n[x](gone(((ne))x).md) y\n",
+          "control": "# T\n\n[x](#ok) y\n"
+        }
+      ],
+      "known": [
+        [3, "link", "gone(((ne))x).md"]
+      ],
+      "desired": [
+        [3, "link", "gone(((ne))x).md"]
+      ]
+    },
+    "two_pairs": {
+      "reason": "two pairs",
+      "status": "promoted",
+      "edits": [
+        {
+          "probe": "# T\n\n[x](gone(ne)(o).md)\n",
+          "control": "# T\n\n[x](#ok)\n"
+        }
+      ],
+      "known": [
+        [3, "link", "gone(ne)(o).md"]
+      ],
+      "desired": [
+        [3, "link", "gone(ne)(o).md"]
+      ]
+    },
+    "unbalanced": {
+      "reason": "unbalanced",
+      "status": "promoted",
+      "edits": [
+        {
+          "probe": "# T\n\n[x](gone((ne).md)\n",
+          "control": "# T\n\n[x](#ok)\n"
+        }
+      ],
+      "known": "line 3: opens a link it does not close; write a link's brackets, target and title on one line",
+      "desired": "line 3: opens a link it does not close; write a link's brackets, target and title on one line"
+    },
+    "nested_in_a_definition": {
+      "reason": "nested in a definition",
+      "status": "promoted",
+      "edits": [
+        {
+          "probe": "# T\n\n[r]: gone((ne)).md\n\n[l][r]\n",
+          "control": "# T\n\n[r]: #ok\n\n[l][r]\n"
+        }
+      ],
+      "known": [
+        [3, "link", "gone((ne)).md"]
+      ],
+      "desired": [
+        [3, "link", "gone((ne)).md"]
+      ]
+    },
+    "nested_in_a_titleless_title": {
+      "reason": "nested in a titleless title",
+      "status": "promoted",
+      "edits": [
+        {
+          "probe": "# T\n\n[x](gone.md \"t (n)\")\n",
+          "control": "[x](#ok)"
+        }
+      ],
+      "known": [
+        [3, "link", "gone.md"]
+      ],
+      "desired": [
+        [3, "link", "gone.md"]
+      ]
+    }
+  }
+}

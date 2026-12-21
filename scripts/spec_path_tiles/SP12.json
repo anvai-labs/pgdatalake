@@ -1,0 +1,147 @@
+{
+  "title": "Lazy lines",
+  "severity": "Medium",
+  "issue": 449,
+  "cases": {
+    "lazy_item_outside_every_item": {
+      "reason": "lazy item outside every item",
+      "status": "promoted",
+      "edits": [
+        {
+          "probe": "# T\n\n  *   - item\n    1. word `a\n text\n     [x](gone.md) `\n",
+          "control": "- item\n  `[x](gone.md)`"
+        }
+      ],
+      "known": "line 6: a line indented four spaces or more follows a paragraph line, where this check cannot tell whether it continues the paragraph; write it at column 0, or leave a blank line before it",
+      "desired": "line 6: a line indented four spaces or more follows a paragraph line, where this check cannot tell whether it continues the paragraph; write it at column 0, or leave a blank line before it",
+      "github": [
+        [],
+        false,
+        false
+      ]
+    },
+    "lazy_bullet_two_spaces": {
+      "reason": "lazy bullet, two spaces",
+      "status": "promoted",
+      "edits": [
+        {
+          "probe": "# T\n\n  10.  - item\n     - `a\n[x](gone.md) b`\n",
+          "control": "# T\n\n  10.  - item\n     - `a\n[x](#ok) b`\n"
+        }
+      ],
+      "known": [
+        [5, "link", "gone.md"]
+      ],
+      "desired": [
+        [5, "link", "gone.md"]
+      ],
+      "github": [
+        [],
+        false,
+        false
+      ]
+    },
+    "lazy_item_ordered_not_1": {
+      "reason": "lazy item, ordered not 1",
+      "status": "promoted",
+      "edits": [
+        {
+          "probe": "# T\n\n  *   - item\n    2. word `a\ntext\n  [x](gone.md) `\n",
+          "control": "# T\n\n  *   - item\n    2. word `a\ntext\n  [x](#ok) `\n"
+        }
+      ],
+      "known": [
+        [6, "link", "gone.md"]
+      ],
+      "desired": [
+        [6, "link", "gone.md"]
+      ],
+      "github": [
+        [],
+        false,
+        false
+      ]
+    },
+    "tab_fence_after_an_item": {
+      "reason": "tab fence after an item",
+      "status": "promoted",
+      "edits": [
+        {
+          "probe": "# T\n\n   * 10. word ` word\n\t```\nword [x](gone.md) ` word\n",
+          "control": "# T\n\n   * 10. word ` word\n\t```\nword [x](#ok) ` word\n"
+        }
+      ],
+      "known": [
+        [5, "link", "gone.md"]
+      ],
+      "desired": [
+        [5, "link", "gone.md"]
+      ],
+      "github": [
+        [],
+        false,
+        false
+      ]
+    },
+    "space_tab_fence": {
+      "reason": "space, tab, fence",
+      "status": "promoted",
+      "edits": [
+        {
+          "probe": "# T\n\n  10. word `a\n \t```\nword [x](gone.md) `\n",
+          "control": "# T\n\n  10. word `a\n \t```\nword [x](#ok) `\n"
+        }
+      ],
+      "known": [
+        [5, "link", "gone.md"]
+      ],
+      "desired": [
+        [5, "link", "gone.md"]
+      ],
+      "github": [
+        [],
+        false,
+        false
+      ]
+    },
+    "tab_heading": {
+      "reason": "tab heading",
+      "status": "promoted",
+      "edits": [
+        {
+          "probe": "# T\n\n  10. word `a\n\t# h\nword [x](gone.md) `\n",
+          "control": "# T\n\n  10. word `a\n\t# h\nword [x](#ok) `\n"
+        }
+      ],
+      "known": [
+        [5, "link", "gone.md"]
+      ],
+      "desired": [
+        [5, "link", "gone.md"]
+      ],
+      "github": [
+        [],
+        false,
+        false
+      ]
+    },
+    "item_line_code_inside_the_outer_item": {
+      "reason": "item line, code inside the outer item",
+      "status": "promoted",
+      "edits": [
+        {
+          "probe": "# T\n\n- word\n    *   - item\n      10.  - *(Superseded 2026-12-01: x src/gone/x.c\n [x](gone.md)\n",
+          "control": "# T\n\n- word\n    *   - item\n      10.  - *(Superseded 2026-12-01: x local\n [x](#ok)\n"
+        }
+      ],
+      "known": [
+        [5, "path", "src/gone/x.c"],
+        [6, "link", "gone.md"]
+      ],
+      "desired": [
+        [5, "path", "src/gone/x.c"],
+        [6, "link", "gone.md"]
+      ]
+    }
+  }
+}

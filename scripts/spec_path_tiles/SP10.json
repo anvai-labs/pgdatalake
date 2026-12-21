@@ -1,0 +1,71 @@
+{
+  "title": "Empty items",
+  "severity": "Medium",
+  "issue": 449,
+  "cases": {
+    "bare_marker_five_spaces": {
+      "reason": "bare marker, five spaces",
+      "status": "promoted",
+      "edits": [
+        {
+          "probe": "# T\n\n-     \n\n      src/gone/x.c\n    text `a\n   [x](gone.md) b`\n",
+          "control": "# T\n\n-     \n\n      local\n    text `a\n   [x](#ok) b`\n"
+        }
+      ],
+      "known": [
+        [5, "path", "src/gone/x.c"],
+        [7, "link", "gone.md"]
+      ],
+      "desired": [
+        [5, "path", "src/gone/x.c"],
+        [7, "link", "gone.md"]
+      ]
+    },
+    "bare_marker_code_then_paragraph": {
+      "reason": "bare marker, code then paragraph",
+      "status": "promoted",
+      "edits": [
+        {
+          "probe": "# T\n\n-     \n\n    [x](gone.md) b`\n  [y](gone2.md)\ntext `a\n",
+          "control": "# T\n\n-     \n\n    [x](#ok) b`\n  [y](#ok)\ntext `a\n"
+        }
+      ],
+      "known": [
+        [5, "link", "gone.md"],
+        [6, "link", "gone2.md"]
+      ],
+      "desired": [
+        [5, "link", "gone.md"],
+        [6, "link", "gone2.md"]
+      ]
+    },
+    "bare_marker_two_blank_lines": {
+      "reason": "bare marker, two blank lines",
+      "status": "promoted",
+      "edits": [
+        {
+          "probe": "# T\n\n-     \n\n\n  text `a\n[x](gone.md) `\n",
+          "control": "# T\n\n-     \n\n\n  text `a\n[x](#ok) `\n"
+        }
+      ],
+      "known": [],
+      "desired": []
+    },
+    "bare_marker_no_blank": {
+      "reason": "bare marker, no blank",
+      "status": "promoted",
+      "edits": [
+        {
+          "probe": "# T\n\n-     \n  [x](gone.md)\n",
+          "control": "# T\n\n-     \n  [x](#ok)\n"
+        }
+      ],
+      "known": [
+        [4, "link", "gone.md"]
+      ],
+      "desired": [
+        [4, "link", "gone.md"]
+      ]
+    }
+  }
+}

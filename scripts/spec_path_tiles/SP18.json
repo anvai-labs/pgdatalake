@@ -1,0 +1,119 @@
+{
+  "title": "Titles and escapes",
+  "severity": "Medium",
+  "issue": 449,
+  "cases": {
+    "angle_bracket_in_a_bare_target": {
+      "reason": "angle bracket in a bare target",
+      "status": "promoted",
+      "edits": [
+        {
+          "probe": "# T\n\n[x](go<md) a > b\n",
+          "control": "[r]: #ok \"title\"\n\n[x][r]"
+        }
+      ],
+      "known": [
+        [3, "link", "go<md"]
+      ],
+      "desired": [
+        [3, "link", "go<md"]
+      ]
+    },
+    "angle_bracket_in_a_title": {
+      "reason": "angle bracket in a title",
+      "status": "promoted",
+      "edits": [
+        {
+          "probe": "# T\n\n[x](go.md \"t <) x> (y\")\n",
+          "control": "[r]: #ok \"title\"\n\n[x][r]"
+        }
+      ],
+      "known": [
+        [3, "link", "go.md"]
+      ],
+      "desired": [
+        [3, "link", "go.md"]
+      ]
+    },
+    "tab_in_angle_target": {
+      "reason": "tab in angle target",
+      "status": "promoted",
+      "edits": [
+        {
+          "probe": "# T\n\n[x](<a\tb.md>)\n",
+          "control": "[r]: #ok \"title\"\n\n[x][r]"
+        }
+      ],
+      "known": [
+        [3, "link", "a\tb.md"]
+      ],
+      "desired": [
+        [3, "link", "a\tb.md"]
+      ]
+    },
+    "no_break_space_in_bare_target": {
+      "reason": "no-break space in bare target",
+      "status": "promoted",
+      "edits": [
+        {
+          "probe": "# T\n\n[x](a b.md)\n",
+          "control": "[r]: #ok \"title\"\n\n[x][r]"
+        }
+      ],
+      "known": [
+        [3, "link", "a b.md"]
+      ],
+      "desired": [
+        [3, "link", "a b.md"]
+      ]
+    },
+    "definition_title_over_two_lines": {
+      "reason": "definition title over two lines",
+      "status": "promoted",
+      "edits": [
+        {
+          "probe": "# T\n\n[r]: gone.md \"t\nx\"\n\n[x][r]\n",
+          "control": "[r]: #ok \"title\"\n\n[x][r]"
+        }
+      ],
+      "known": "line 3: the title of a link reference definition runs over two lines; write the definition on one line",
+      "desired": "line 3: the title of a link reference definition runs over two lines; write the definition on one line"
+    },
+    "definition_title_hides_a_link": {
+      "reason": "definition title hides a link",
+      "status": "promoted",
+      "edits": [
+        {
+          "probe": "# T\n\n[r]: gone.md \"t\n*(Superseded 2026-12-17: x\"\n[l](gone2.md)\n",
+          "control": "[r]: #ok \"title\"\n\n[x][r]"
+        }
+      ],
+      "known": "line 3: the title of a link reference definition runs over two lines; write the definition on one line",
+      "desired": "line 3: the title of a link reference definition runs over two lines; write the definition on one line"
+    },
+    "two_backslashes_before_bracket": {
+      "reason": "two backslashes before bracket",
+      "status": "promoted",
+      "edits": [
+        {
+          "probe": "# T\n\n[a\\\\](gone.md \"t)\ny\")\n",
+          "control": "[r]: #ok \"title\"\n\n[x][r]"
+        }
+      ],
+      "known": "line 3: opens a link it does not close; write a link's brackets, target and title on one line",
+      "desired": "line 3: opens a link it does not close; write a link's brackets, target and title on one line"
+    },
+    "backtick_link_behind_a_backtick": {
+      "reason": "backtick link behind a backtick",
+      "status": "promoted",
+      "edits": [
+        {
+          "probe": "# T\n\n[` [b](a`b.md \"t`x\")\n",
+          "control": "[r]: #ok \"title\"\n\n[x][r]"
+        }
+      ],
+      "known": "line 3: holds a backtick inside the target or title of a link or image, where GitHub reads it as part of the link; take it out",
+      "desired": "line 3: holds a backtick inside the target or title of a link or image, where GitHub reads it as part of the link; take it out"
+    }
+  }
+}

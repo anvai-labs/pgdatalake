@@ -1,0 +1,51 @@
+{
+  "title": "Blank quote lines",
+  "severity": "Medium",
+  "issue": 449,
+  "cases": {
+    "blank_inside_the_quote": {
+      "reason": "blank inside the quote",
+      "status": "promoted",
+      "edits": [
+        {
+          "probe": "# T\n\n> `a [x](gone.md)\n>           \nword `\n",
+          "control": "# T\n\n> `a [x](#ok)\n>           \nword `\n"
+        }
+      ],
+      "known": [
+        [3, "link", "gone.md"]
+      ],
+      "desired": [
+        [3, "link", "gone.md"]
+      ]
+    },
+    "wide_blank_two_markers": {
+      "reason": "wide blank, two markers",
+      "status": "promoted",
+      "edits": [
+        {
+          "probe": "# T\n\n> > `a [x](gone.md)\n>>         \n>> b`\n",
+          "control": "> text `a\n> [x](gone.md) b`"
+        }
+      ],
+      "known": "line 3: starts a heading, code fence, HTML block, comment or block quote indented or after a list or block-quote marker; start each at column 0 on a line of its own",
+      "desired": "line 3: starts a heading, code fence, HTML block, comment or block quote indented or after a list or block-quote marker; start each at column 0 on a line of its own"
+    },
+    "note_ends_at_the_blank": {
+      "reason": "note ends at the blank",
+      "status": "promoted",
+      "edits": [
+        {
+          "probe": "# T\n\n> *(Superseded 2026-12-01: x src/gone/x.c\n>          \n[x](gone.md)\n",
+          "control": "# T\n\n> *(Superseded 2026-12-01: x local\n>          \n[x](#ok)\n"
+        }
+      ],
+      "known": [
+        [5, "link", "gone.md"]
+      ],
+      "desired": [
+        [5, "link", "gone.md"]
+      ]
+    }
+  }
+}

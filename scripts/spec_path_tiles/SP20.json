@@ -1,0 +1,62 @@
+{
+  "title": "Footnotes",
+  "severity": "Medium",
+  "issue": 449,
+  "cases": {
+    "footnote": {
+      "reason": "Footnote after a paragraph",
+      "status": "promoted",
+      "edits": [
+        {
+          "probe": "before `\n[^1]: [x](gone.md) `\n\nSee [^1].",
+          "control": "before\nSee [1]."
+        }
+      ],
+      "known": "line 2: a footnote definition, with which GitHub ends a paragraph wherever the line stands; this check cannot read the note; write it in the text",
+      "desired": "line 2: a footnote definition, with which GitHub ends a paragraph wherever the line stands; this check cannot read the note; write it in the text",
+      "github": [
+        [
+          "gone.md"
+        ],
+        false,
+        true
+      ]
+    },
+    "footlazy": {
+      "reason": "Footnote after a lazy list line",
+      "status": "promoted",
+      "edits": [
+        {
+          "probe": "- before `\n[^1]: [x](gone.md) `\n\nSee [^1].",
+          "control": "- before\nSee [1]."
+        }
+      ],
+      "known": "line 2: a footnote definition, with which GitHub ends a paragraph wherever the line stands; this check cannot read the note; write it in the text",
+      "desired": "line 2: a footnote definition, with which GitHub ends a paragraph wherever the line stands; this check cannot read the note; write it in the text",
+      "github": [
+        [
+          "gone.md"
+        ],
+        false,
+        true
+      ]
+    },
+    "footunref": {
+      "reason": "Unreferenced footnote",
+      "status": "promoted",
+      "edits": [
+        {
+          "probe": "before `\n[^1]: [x](gone.md) `",
+          "control": "before `x`"
+        }
+      ],
+      "known": "line 2: a footnote definition, with which GitHub ends a paragraph wherever the line stands; this check cannot read the note; write it in the text",
+      "desired": "line 2: a footnote definition, with which GitHub ends a paragraph wherever the line stands; this check cannot read the note; write it in the text",
+      "github": [
+        [],
+        false,
+        false
+      ]
+    }
+  }
+}

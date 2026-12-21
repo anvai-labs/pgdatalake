@@ -1,0 +1,163 @@
+{
+  "title": "Destination grammar",
+  "severity": "Medium",
+  "issue": 449,
+  "cases": {
+    "bare_target_with_gt": {
+      "reason": "bare target with >",
+      "status": "promoted",
+      "edits": [
+        {
+          "probe": "# T\n\n[x](gone>a.md)\n",
+          "control": "# T\n\n[x](#ok)\n"
+        }
+      ],
+      "known": [
+        [3, "link", "gone>a.md"]
+      ],
+      "desired": [
+        [3, "link", "gone>a.md"]
+      ]
+    },
+    "bare_target_with_lt": {
+      "reason": "bare target with <",
+      "status": "promoted",
+      "edits": [
+        {
+          "probe": "# T\n\n[x](gone<a.md)\n",
+          "control": "# T\n\n[x](#ok)\n"
+        }
+      ],
+      "known": [
+        [3, "link", "gone<a.md"]
+      ],
+      "desired": [
+        [3, "link", "gone<a.md"]
+      ]
+    },
+    "bare_target_starting_with": {
+      "reason": "bare target starting with >",
+      "status": "promoted",
+      "edits": [
+        {
+          "probe": "# T\n\n[x](>gone.md)\n",
+          "control": "[x](#ok \"title\")"
+        }
+      ],
+      "known": [
+        [3, "link", ">gone.md"]
+      ],
+      "desired": [
+        [3, "link", ">gone.md"]
+      ]
+    },
+    "target_with_in_a_directory": {
+      "reason": "target with < in a directory",
+      "status": "promoted",
+      "edits": [
+        {
+          "probe": "# T\n\n[x](gone<a/gone.md)\n",
+          "control": "# T\n\n[x](#ok)\n"
+        }
+      ],
+      "known": [
+        [3, "link", "gone<a/gone.md"]
+      ],
+      "desired": [
+        [3, "link", "gone<a/gone.md"]
+      ]
+    },
+    "target_with_and_a_title": {
+      "reason": "target with > and a title",
+      "status": "promoted",
+      "edits": [
+        {
+          "probe": "# T\n\n[x](gone>a.md \"t > u\")\n",
+          "control": "[x](#ok \"title\")"
+        }
+      ],
+      "known": [
+        [3, "link", "gone>a.md"]
+      ],
+      "desired": [
+        [3, "link", "gone>a.md"]
+      ]
+    },
+    "definition_with": {
+      "reason": "definition with >",
+      "status": "promoted",
+      "edits": [
+        {
+          "probe": "# T\n\n[r]: gone>a.md\n\n[l][r]\n",
+          "control": "# T\n\n[r]: #ok\n\n[l][r]\n"
+        }
+      ],
+      "known": [
+        [3, "link", "gone>a.md"]
+      ],
+      "desired": [
+        [3, "link", "gone>a.md"]
+      ]
+    },
+    "backtick_in_a_target": {
+      "reason": "backtick in a target",
+      "status": "promoted",
+      "edits": [
+        {
+          "probe": "# T\n\n[x](gone`a.md) `\n",
+          "control": "# T\n\n[x](#ok) `\n"
+        }
+      ],
+      "known": "line 3: holds a backtick inside the target or title of a link or image, where GitHub reads it as part of the link; take it out",
+      "desired": "line 3: holds a backtick inside the target or title of a link or image, where GitHub reads it as part of the link; take it out"
+    },
+    "backtick_in_a_title": {
+      "reason": "backtick in a title",
+      "status": "promoted",
+      "edits": [
+        {
+          "probe": "# T\n\n[x](gone.md \"t ` u\") [y](gone2.md)\n",
+          "control": "# T\n\n[x](#ok)\n"
+        }
+      ],
+      "known": "line 3: holds a backtick inside the target or title of a link or image, where GitHub reads it as part of the link; take it out",
+      "desired": "line 3: holds a backtick inside the target or title of a link or image, where GitHub reads it as part of the link; take it out"
+    },
+    "title_runs_over_two_lines": {
+      "reason": "title runs over two lines",
+      "status": "promoted",
+      "edits": [
+        {
+          "probe": "# T\n\n[x](gone.md 'title\n[y](gone.md)\n",
+          "control": "[x](#ok \"title\")"
+        }
+      ],
+      "known": "line 3: opens a link it does not close; write a link's brackets, target and title on one line",
+      "desired": "line 3: opens a link it does not close; write a link's brackets, target and title on one line"
+    },
+    "angle_target_title_over_two_lines": {
+      "reason": "angle target, title over two lines",
+      "status": "promoted",
+      "edits": [
+        {
+          "probe": "# T\n\n[x](<))> '> (t (x)))\n[y](gone.md)\n",
+          "control": "[x](#ok \"title\")"
+        }
+      ],
+      "known": "line 3: opens a link it does not close; write a link's brackets, target and title on one line",
+      "desired": "line 3: opens a link it does not close; write a link's brackets, target and title on one line"
+    },
+    "link_across_a_code_span": {
+      "reason": "link across a code span",
+      "status": "promoted",
+      "edits": [
+        {
+          "probe": "# T\n\n](\\)` `)\n",
+          "control": "[x](#ok \"title\")"
+        }
+      ],
+      "known": "line 3: holds a code span inside a link, where this check cannot say what GitHub reads; write the code span outside the link",
+      "desired": "line 3: holds a code span inside a link, where this check cannot say what GitHub reads; write the code span outside the link"
+    }
+  }
+}

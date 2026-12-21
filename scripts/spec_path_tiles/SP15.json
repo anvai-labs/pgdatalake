@@ -1,0 +1,47 @@
+{
+  "title": "Lists before quotes",
+  "severity": "Medium",
+  "issue": 449,
+  "cases": {
+    "quote_line_ends_the_list": {
+      "reason": "quote line ends the list",
+      "status": "promoted",
+      "edits": [
+        {
+          "probe": "# T\n\n- a\n> q\n    text `a\n[x](gone.md) `\n",
+          "control": "# T\n\n- a\n> q\n    text `a\n[x](#ok) `\n"
+        }
+      ],
+      "known": [],
+      "desired": []
+    },
+    "blank_quote_line_ends_the_list": {
+      "reason": "blank quote line ends the list",
+      "status": "promoted",
+      "edits": [
+        {
+          "probe": "# T\n\n10. a\n>  \n       text `a\n[x](gone.md) `\n",
+          "control": "# T\n\n10. a\n>  \n       text `a\n[x](#ok) `\n"
+        }
+      ],
+      "known": [
+        [6, "link", "gone.md"]
+      ],
+      "desired": [
+        [6, "link", "gone.md"]
+      ]
+    },
+    "quote_after_a_nested_item": {
+      "reason": "quote after a nested item",
+      "status": "promoted",
+      "edits": [
+        {
+          "probe": "# T\n\n  - a\n> b\n    text `a\n[x](gone.md) `\n",
+          "control": "# T\n\n  - a\n> b\n    text `a\n[x](#ok) `\n"
+        }
+      ],
+      "known": [],
+      "desired": []
+    }
+  }
+}

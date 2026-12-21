@@ -482,6 +482,17 @@ Outside them, a former path appears only in text marked superseded.
 `docs-sentinel` checks this with
 [`scripts/check_spec_paths.py`](../../scripts/check_spec_paths.py).
 
+### Spec path fixtures
+
+The [fixture tiles](../../scripts/spec_path_tiles/) freeze the exact ordered
+citations or line refusal of each probe and require an empty result for its
+control. Only the initial registry may enroll deferred cases. A deferred
+case must reproduce its known result until its fix promotes it in place.
+A new case starts promoted. PR CI compares the full registry with the
+merge commit's first parent. Existing cases may only change status from
+deferred to promoted. Fixtures never exempt a real citation. See the
+[decision and replay commands](ADR-spec-path-tiles.md).
+
 ## 8. TDD discipline (mandatory, every feature/bugfix — no exceptions)
 
 The Red–Green–Clean loop is the unit of work. Religious observance:

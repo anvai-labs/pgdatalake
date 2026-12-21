@@ -1,0 +1,126 @@
+{
+  "title": "Link boundaries",
+  "severity": "Medium",
+  "issue": 449,
+  "cases": {
+    "bracket": {
+      "reason": "Bracket lookahead with a stray backtick",
+      "status": "promoted",
+      "edits": [
+        {
+          "probe": "[ `a` `` [x](gone.md)",
+          "control": "[ `a` [x](#ok)"
+        }
+      ],
+      "known": "line 1: holds a \"[\", then a code span, then a backtick string that pairs with none; GitHub reads a bracket's link text ahead of the code spans after it and may leave that span unformed, where this check would form it; take the stray backtick out or escape it",
+      "desired": "line 1: holds a \"[\", then a code span, then a backtick string that pairs with none; GitHub reads a bracket's link text ahead of the code spans after it and may leave that span unformed, where this check would form it; take the stray backtick out or escape it",
+      "github": [
+        [
+          "gone.md"
+        ],
+        false,
+        false
+      ]
+    },
+    "mixed": {
+      "reason": "Nested bracket in a definition label",
+      "status": "promoted",
+      "edits": [
+        {
+          "probe": "[a[b]: x `\n[x](gone.md) `",
+          "control": "[ab]: #ok\n[x][ab]"
+        }
+      ],
+      "known": "line 1: a link reference definition whose label holds a bracket, a backslash or a backtick, which GitHub and this check may not read as a definition alike; write plain text in the label",
+      "desired": "line 1: a link reference definition whose label holds a bracket, a backslash or a backtick, which GitHub and this check may not read as a definition alike; write plain text in the label",
+      "github": [
+        [],
+        false,
+        false
+      ]
+    },
+    "bare": {
+      "reason": "Angle bracket inside a bare target",
+      "status": "promoted",
+      "edits": [
+        {
+          "probe": "[a](go>ne.md)",
+          "control": "[a](#ok)"
+        }
+      ],
+      "known": [
+        [1, "link", "go>ne.md"]
+      ],
+      "desired": [
+        [1, "link", "go>ne.md"]
+      ],
+      "github": [
+        [
+          "go>ne.md"
+        ],
+        false,
+        false
+      ]
+    },
+    "multiline": {
+      "reason": "Backtick in a target with a multiline title",
+      "status": "promoted",
+      "edits": [
+        {
+          "probe": "[x](go`ne.md \"title\nend\") [y](gone.md) `",
+          "control": "[x](#ok \"title\") [y](#ok)"
+        }
+      ],
+      "known": "line 1: holds a backtick after the \"(\" of a link that does not close on the line, where GitHub may read it as part of the link; write the link on one line or take the backtick out",
+      "desired": "line 1: holds a backtick after the \"(\" of a link that does not close on the line, where GitHub may read it as part of the link; write the link on one line or take the backtick out",
+      "github": [
+        [
+          "go`ne.md",
+          "gone.md"
+        ],
+        false,
+        false
+      ]
+    },
+    "retired": {
+      "reason": "Retired lookahead cannot mask a later refusal",
+      "status": "promoted",
+      "edits": [
+        {
+          "probe": "## Superseded\n\n[ `b` c `d\n\n## Current\n\n[ `a` `` [x](gone.md)",
+          "control": "## Superseded\n\n[ `b` c `d\n\n## Current\n\n[x](#ok)"
+        }
+      ],
+      "known": "line 7: holds a \"[\", then a code span, then a backtick string that pairs with none; GitHub reads a bracket's link text ahead of the code spans after it and may leave that span unformed, where this check would form it; take the stray backtick out or escape it",
+      "desired": "line 7: holds a \"[\", then a code span, then a backtick string that pairs with none; GitHub reads a bracket's link text ahead of the code spans after it and may leave that span unformed, where this check would form it; take the stray backtick out or escape it",
+      "github": [
+        [
+          "gone.md"
+        ],
+        false,
+        false
+      ]
+    },
+    "unused": {
+      "reason": "Unused definitions still count",
+      "status": "promoted",
+      "edits": [
+        {
+          "probe": "[r]: gone.md",
+          "control": "[r]: #ok"
+        }
+      ],
+      "known": [
+        [1, "link", "gone.md"]
+      ],
+      "desired": [
+        [1, "link", "gone.md"]
+      ],
+      "github": [
+        [],
+        false,
+        false
+      ]
+    }
+  }
+}

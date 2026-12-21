@@ -1,0 +1,28 @@
+{
+  "title": "Reference destinations",
+  "severity": "High",
+  "issue": 449,
+  "cases": {
+    "backslash": {
+      "reason": "A final backslash is literal in a bare destination",
+      "status": "deferred",
+      "edits": [
+        {
+          "probe": "[r]: gone.md\\\n[y][r]",
+          "control": "[r]: #ok\n[y][r]"
+        }
+      ],
+      "known": [],
+      "desired": [
+        [1, "link", "gone.md\\"]
+      ],
+      "github": [
+        [
+          "gone.md\\"
+        ],
+        false,
+        false
+      ]
+    }
+  }
+}

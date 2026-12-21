@@ -56,21 +56,26 @@ def parse_tile(category, text):
 
 
 def load_tiles(base=None):
+    return load_registry(base, TILES, 'scripts/check_read_planning_ratchet.py', parse_tile)
+
+
+def load_registry(base, directory, checker, parse):
+    """Read fixture data only, even when comparing with another revision."""
     if base is None:
-        if TILES.is_symlink():
+        if directory.is_symlink():
             raise ValueError('the tile directory cannot be a symlink')
-        paths = sorted(TILES.iterdir())
+        paths = sorted(directory.iterdir())
         if not paths or any(not p.is_file() or p.is_symlink() or p.suffix != '.json' for p in paths):
-            raise ValueError('missing or invalid read-planning tiles')
+            raise ValueError('missing or invalid fixture tiles')
         sources = ((p.stem, p.read_bytes()) for p in paths)
     else:
         if not re.fullmatch('[0-9a-f]{40}', base):
             raise ValueError('expected the full PR base SHA')
         # No trailing slash: a blob or symlink at the directory path must be
         # visible. A base that already has the checker cannot bootstrap again.
-        checker = 'scripts/check_read_planning_ratchet.py'
+        folder = directory.relative_to(ROOT).as_posix()
         rows = subprocess.check_output(['git', 'ls-tree', '-r', base, '--', checker,
-                                        'scripts/read_planning_tiles'], cwd=ROOT, text=True).splitlines()
+                                        folder], cwd=ROOT, text=True).splitlines()
         if not rows:
             return None
         paths = []
@@ -80,7 +85,7 @@ def load_tiles(base=None):
                 continue
             # JSON is data: Git's executable bit has no effect on loading it.
             if not metadata.startswith(('100644 blob ', '100755 blob ')) or not re.fullmatch(
-                    r'scripts/read_planning_tiles/RP[0-9]{2,}\.json', path):
+                    re.escape(folder) + r'/[A-Z]+[0-9]+\.json', path):
                 raise ValueError(f'invalid base tile: {path}')
             paths.append(path)
         if not paths:
@@ -89,7 +94,7 @@ def load_tiles(base=None):
                    for p in paths)
     registry = {}
     for category, text in sources:
-        entries = parse_tile(category, text)
+        entries = parse(category, text)
         if registry.keys() & entries.keys():
             raise ValueError(f'duplicate category: {category}')
         registry.update(entries)

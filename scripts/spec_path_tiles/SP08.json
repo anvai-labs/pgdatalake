@@ -1,0 +1,83 @@
+{
+  "title": "Wide list gaps",
+  "severity": "Medium",
+  "issue": 449,
+  "cases": {
+    "wide_gap_marker_in_code": {
+      "reason": "wide gap, marker in code",
+      "status": "promoted",
+      "edits": [
+        {
+          "probe": "# T\n\n-     - item\n\n      text `a\n[x](gone.md) b`\n",
+          "control": "# T\n\n-     - item\n\n      text `a\n[x](#ok) b`\n"
+        }
+      ],
+      "known": [
+        [6, "link", "gone.md"]
+      ],
+      "desired": [
+        [6, "link", "gone.md"]
+      ]
+    },
+    "wide_gap_note_in_code": {
+      "reason": "wide gap, note in code",
+      "status": "promoted",
+      "edits": [
+        {
+          "probe": "# T\n\n-     - item\n\n      *(Superseded 2026-12-01: x\n[x](gone.md)\n",
+          "control": "# T\n\n-     - item\n\n      *(Superseded 2026-12-01: x\n[x](#ok)\n"
+        }
+      ],
+      "known": [
+        [6, "link", "gone.md"]
+      ],
+      "desired": [
+        [6, "link", "gone.md"]
+      ]
+    },
+    "wide_gap_ordered_item": {
+      "reason": "wide gap, ordered item",
+      "status": "promoted",
+      "edits": [
+        {
+          "probe": "# T\n\n10.     - item\n\n           text `a\n[x](gone.md) b`\n",
+          "control": "# T\n\n10.     - item\n\n           text `a\n[x](#ok) b`\n"
+        }
+      ],
+      "known": [
+        [6, "link", "gone.md"]
+      ],
+      "desired": [
+        [6, "link", "gone.md"]
+      ]
+    },
+    "wide_gap_path_after": {
+      "reason": "wide gap, path after",
+      "status": "promoted",
+      "edits": [
+        {
+          "probe": "# T\n\n-     - item\n\n      *(Superseded 2026-12-01: x\nsrc/gone/x.c\n",
+          "control": "# T\n\n-     - item\n\n      *(Superseded 2026-12-01: x\nlocal\n"
+        }
+      ],
+      "known": [
+        [6, "path", "src/gone/x.c"]
+      ],
+      "desired": [
+        [6, "path", "src/gone/x.c"]
+      ]
+    },
+    "four_spaces_nest": {
+      "reason": "four spaces nest",
+      "status": "promoted",
+      "edits": [
+        {
+          "probe": "# T\n\n-    - item\n\n   text `a\n[x](gone.md) b`\n",
+          "control": "# T\n\n-    - item\n\n   text `a\n[x](#ok) b`\n"
+        }
+      ],
+      "known": [],
+      "desired": []
+    }
+  }
+}
