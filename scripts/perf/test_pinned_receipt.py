@@ -1,4 +1,5 @@
 from copy import deepcopy
+import csv
 import hashlib
 import io
 import json
@@ -12,6 +13,7 @@ from io import StringIO
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock, Mock, patch
+from zipfile import ZipFile
 
 from pinned_receipt import (
     TPCDS_IO_TABLES,
@@ -1032,6 +1034,64 @@ class Q35DeliveryEvidence(unittest.TestCase):
                 change(*records)
                 with self.assertRaises(ValueError):
                     delivery.verify(*records)
+
+
+class PinnedPlanControlArchive(unittest.TestCase):
+    fixtures = Path(__file__).resolve().parents[2] / "specs/lakehouse/modules/fixtures"
+
+    def load_run(self, archive, name):
+        run = json.loads(archive.read(name))
+        self.assertEqual(name, f"{run['experiment']}-{run['scale']}.json")
+        census = json.loads((self.fixtures / "tpcds-hotspots" /
+                             f"managed-projection-screen-{run['scale']}.json").read_text())
+        tables = {"store_sales", "catalog_sales"}
+        if name.startswith("statistics-"):
+            tables.update(("date_dim", "item", "web_sales"))
+        self.assertEqual(set(run["pins"]), tables)
+        for table, binding in run["pins"].items():
+            self.assertEqual(binding, {k: census["pins"][table][k] for k in ("uuid", "pin")})
+        return run
+
+    def test_managed_projection_at_fixed_coverage(self):
+        with ZipFile(self.fixtures / "sf10-gap/pinned-plan-controls.zip") as archive:
+            for scale in ("sf1", "sf10"):
+                run = self.load_run(archive, f"projection-{scale}.json")
+                self.assertEqual(set(run["results"]), {"store_sales", "catalog_sales"})
+                for table, arms in run["results"].items():
+                    with self.subTest(scale=scale, table=table):
+                        reference, single, join = (arms[k] for k in ("reference", "single", "join"))
+                        for arm in (single, join):
+                            self.assertEqual(arm["status"], "matched")
+                            for key in ("rows", "sha256", "type_oids"):
+                                self.assertEqual(arm[key], reference[key])
+                        coverage = [arm["reader_events"][0]["coverage"]["managed_published"]
+                                    for arm in (single, join)]
+                        self.assertEqual(coverage[0], coverage[1])
+                        self.assertGreater(coverage[0]["file_opens"], 0)
+                        self.assertEqual(coverage[0]["row_groups_pruned"], 0)
+                        self.assertEqual(single["observed_io"], reference["observed_io"])
+                        for metric in ("gets", "response_bytes"):
+                            self.assertLess(single["observed_io"]["statement"][metric],
+                                            join["observed_io"]["statement"][metric])
+
+    def test_scoped_analyze_ranking_uses_pinned_results(self):
+        with ZipFile(self.fixtures / "sf10-gap/pinned-plan-controls.zip") as archive:
+            run = self.load_run(archive, "statistics-sf10.json")
+        with (self.fixtures / "sf10-gap/cohorts.csv").open() as stream:
+            oracle = {row["q"]: row for row in csv.DictReader(stream)}
+        results = run["results"]
+        self.assertEqual(set(results["maintenance"]), set(run["pins"]))
+        self.assertEqual(set(results["runs"]), {"15", "35"})
+        census = json.loads((self.fixtures / "tpcds-hotspots" /
+                             "managed-projection-screen-sf10.json").read_text())
+        for q, runs in results["runs"].items():
+            self.assertEqual([r["schema"] for r in runs],
+                             ["source", "sampled", "sampled", "source", "source", "sampled"])
+            for r in runs:
+                self.assertEqual(r["status"], "matched")
+                self.assertEqual(r["sql_sha256"], census["queries"][q]["sql_sha256"])
+                self.assertEqual((r["rows"], r["sha256"]),
+                                 (int(oracle[q]["pg_rows"]), oracle[q]["pg_digest"]))
 
 
 if __name__ == "__main__":

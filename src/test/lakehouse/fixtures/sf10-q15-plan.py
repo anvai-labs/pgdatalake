@@ -52,7 +52,20 @@ def compact(node):
     return result
 
 
-def measure(args, cur, admin, role, statement, requests, roots, expected):
+def measure(
+    args,
+    cur,
+    admin,
+    role,
+    statement,
+    requests,
+    roots,
+    expected,
+    *,
+    tables=TABLES,
+    schema=None,
+    workers=2,
+):
     face = args.face
     settings = {
         "lakehouse.stats_source": "dynamic",
@@ -62,7 +75,7 @@ def measure(args, cur, admin, role, statement, requests, roots, expected):
         "lakehouse.telemetry_storage_attempts": "on",
         "lakehouse.rowgroup_pruning": "on",
         "work_mem": "4MB",
-        "max_parallel_workers_per_gather": "2",
+        "max_parallel_workers_per_gather": str(workers),
         "jit": "off",
         "statement_timeout": f"{args.timeout}s",
         "temp_file_limit": f"{args.temp_gib}GB",
@@ -70,7 +83,8 @@ def measure(args, cur, admin, role, statement, requests, roots, expected):
     for name, value in settings.items():
         cur.execute(sql.SQL("SET {} TO {}").format(sql.SQL(name), sql.Literal(value)))
     cur.execute(sql.SQL("SET ROLE {}").format(sql.Identifier(role)))
-    cur.execute("SET search_path TO " + ("public" if face == "managed" else "source"))
+    schema = schema or ("public" if face == "managed" else "source")
+    cur.execute(sql.SQL("SET search_path TO {}").format(sql.Identifier(schema)))
     cur.execute(
         "SELECT name,current_setting(name) FROM pg_settings WHERE name=ANY(%s)",
         (list(settings),),
@@ -89,9 +103,11 @@ def measure(args, cur, admin, role, statement, requests, roots, expected):
     expected_scans = (
         {"Foreign Scan"} if face != "managed" else {"Seq Scan", "Custom Scan"}
     )
-    scans = [n for n in ranked.nodes(plain) if n.get("Relation Name") in TABLES]
-    assert {n["Relation Name"] for n in scans} == set(TABLES)
-    assert all(n["Node Type"] in expected_scans for n in scans)
+    scans = [n for n in ranked.nodes(plain) if n.get("Relation Name") in tables]
+    assert {n["Relation Name"] for n in scans} == set(tables)
+    assert all(
+        n["Node Type"] in expected_scans and n["Schema"] == schema for n in scans
+    )
     admin.execute("SELECT clock_timestamp()")
     (since,) = admin.fetchone()
     requests.clear()
@@ -131,15 +147,16 @@ def measure(args, cur, admin, role, statement, requests, roots, expected):
         for (event,) in admin.fetchall()
         if event is not None
     ]
-    assert set(io["tables"]) == set(TABLES)
+    assert set(io["tables"]) == set(tables)
     cur.execute("SELECT * FROM pg_temp.measured_q15")
     count, digest = result_digest(cur.fetchall())
-    assert (count, digest) == expected
+    if expected is not None:
+        assert (count, digest) == expected
     for node in ranked.nodes(plan["Plan"]):
         if "Lakehouse endpoint" in node:
             node["Lakehouse endpoint"] = "<fixture catalog>"
     return {
-        "status": "matched",
+        "status": "captured" if expected is None else "matched",
         "rows": count,
         "sha256": digest,
         "reader_events": events,
