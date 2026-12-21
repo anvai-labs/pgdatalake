@@ -1509,6 +1509,29 @@ not bound their storage. Before enabling budgeted plans, charge the
 inventory through its last reference and bound remaining copies, including
 schema, projection, predicates and root state. SQL helpers stay disabled.
 
+### Owning projection names once (S4k)
+
+The [PostgreSQL interface](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/ffi/scan_helpers.rs)
+parses the projection during begin. The input C string may be released
+when begin returns. Move the vector and its decoded strings into the
+[helper plan](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/scan_helpers/unit.rs).
+The pool retains this plan through the last caller conversion, even if
+the session has closed and the workers have joined. Borrow the names
+from that plan when reporting a column error. Preserve order, duplicates,
+empty projections and escaped UTF-8 names. The serial ABI and published
+Reader's field-ID selection are unchanged.
+
+The [ownership test](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/read_task_tests/scan_helpers.rs)
+checks that the vector and its strings keep their original storage
+through a two-file scan. A separate caller test injects invalid text
+after worker shutdown to check the precise decoded name in the error.
+
+Input length alone cannot bound parser scratch or the retained vector
+and string capacities. Each file open still builds a list of borrowed
+names. A funded path must check bounds before parsing or allocating
+and account for these lifetimes separately. Real budgeted plans remain
+ineligible and SQL helpers stay disabled.
+
 ### Decision evidence
 
 Independently verify row bags or ordered results and SQL types. Include
