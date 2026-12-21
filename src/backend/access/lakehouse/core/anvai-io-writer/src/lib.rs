@@ -1,0 +1,263 @@
+//! Anvai Lake I/O Writer. One ordered Parquet encoder shared by Arrow
+//! streams and hosts that already build bounded row groups. No catalog,
+//! SQL, upload, runtime or reader dependency. Output files are provisional.
+#![forbid(unsafe_code)]
+
+mod assemble;
+mod metrics;
+mod policy;
+mod stream;
+use arrow::{
+    datatypes::{DataType, SchemaRef, TimeUnit},
+    record_batch::RecordBatch,
+};
+pub use metrics::ColumnStats;
+use parquet::arrow::ArrowWriter;
+use parquet::file::properties::WriterProperties;
+pub use policy::{inventory_target, WritePolicy};
+use std::fs::File;
+pub use stream::emit_batches;
+#[cfg(test)]
+mod tests;
+
+// The file target is soft. This quota is hard, including indexes and footer.
+// Allow a full 4 GiB target plus a final group and its closing metadata.
+struct Spool {
+    file: File,
+    remaining: u64,
+}
+
+impl std::io::Write for Spool {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        if bytes.len() as u64 > self.remaining {
+            return Err(std::io::Error::other(
+                "Parquet spool exceeds single-upload quota",
+            ));
+        }
+        let actual = self.file.write(bytes)?;
+        self.remaining -= actual as u64;
+        Ok(actual)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.file.flush()
+    }
+}
+
+struct OpenFile {
+    writer: ArrowWriter<Spool>,
+    rows: usize,
+    stats: ColumnStats,
+}
+
+/// A closed provisional data file. The spool is ready to read from offset zero.
+pub struct Encoded {
+    pub spool: File,
+    pub rows: usize,
+    pub bytes: usize,
+    pub stats: ColumnStats,
+}
+
+fn field_id(field: &arrow::datatypes::Field) -> Option<i64> {
+    let id = field
+        .metadata()
+        .get("PARQUET:field_id")?
+        .parse::<i32>()
+        .ok()?;
+    (id > 0).then_some(i64::from(id))
+}
+
+/// A host that already forms row groups may drive the same file encoder
+/// directly. The target schema must be bound before opening the stream.
+pub struct GroupWriter {
+    schema: SchemaRef,
+    policy: WritePolicy,
+    previous: Option<(usize, usize)>,
+    open: Option<OpenFile>,
+    failed: bool,
+}
+
+impl GroupWriter {
+    pub fn new(schema: SchemaRef, policy: WritePolicy) -> Result<Self, String> {
+        let mut ids = std::collections::BTreeSet::new();
+        let mut names = std::collections::BTreeSet::new();
+        let fields = schema.fields();
+        if fields.is_empty() || fields.len() > 32768 {
+            return Err("invalid Parquet column count".into());
+        }
+        for field in fields {
+            if !field_id(field).is_some_and(|id| ids.insert(id))
+                || field.name().is_empty()
+                || !names.insert(field.name())
+            {
+                return Err("expected unique column names and positive Iceberg field IDs".into());
+            }
+            match field.data_type() {
+                DataType::Boolean
+                | DataType::Int32
+                | DataType::Int64
+                | DataType::Float32
+                | DataType::Float64
+                | DataType::Date32
+                | DataType::Time64(TimeUnit::Microsecond)
+                | DataType::Timestamp(TimeUnit::Microsecond, None)
+                | DataType::Utf8
+                | DataType::Binary
+                | DataType::FixedSizeBinary(16) => (),
+                DataType::Timestamp(TimeUnit::Microsecond, Some(tz)) if tz.as_ref() == "UTC" => (),
+                DataType::Decimal128(p, s) if (1..=38).contains(p) && *s >= 0 && *s as u8 <= *p => {
+                }
+                _ => return Err("unsupported Arrow type in Parquet writer".into()),
+            }
+        }
+        Ok(Self {
+            schema,
+            policy,
+            previous: None,
+            open: None,
+            failed: false,
+        })
+    }
+
+    #[must_use]
+    pub fn pending_rows(&self) -> usize {
+        self.open.as_ref().map_or(0, |f| f.rows)
+    }
+
+    fn check(&self, batch: &RecordBatch) -> Result<(), String> {
+        if batch.schema() != self.schema {
+            return Err("Arrow batch does not match frozen target schema".into());
+        }
+        for (field, col) in self.schema.fields().iter().zip(batch.columns()) {
+            // Arrow's precision annotation alone does not check values.
+            // Parquet can narrow a small decimal to a physical INT32.
+            if let DataType::Decimal128(precision, _) = field.data_type() {
+                col.as_any()
+                    .downcast_ref::<arrow::array::Decimal128Array>()
+                    .ok_or("invalid decimal array")?
+                    .validate_decimal_precision(*precision)
+                    .map_err(|_| "decimal exceeds target precision")?;
+            }
+            if !field.is_nullable() && col.null_count() != 0 {
+                return Err("missing required value".into());
+            }
+        }
+        Ok(())
+    }
+
+    /// Accept one complete pre-sized group from a row adapter. An error
+    /// poisons this writer. Discard all provisional outputs on failure.
+    pub fn push_group(&mut self, batch: &RecordBatch) -> Result<Option<Encoded>, String> {
+        if self.failed {
+            return Err("writer already failed".into());
+        }
+        self.failed = true;
+        self.check(batch)?;
+        stream::validate_group(batch, self.policy)?;
+        self.write(batch)?;
+        let result = self.flush(batch.num_rows())?;
+        self.failed = false;
+        Ok(result)
+    }
+
+    fn write(&mut self, batch: &RecordBatch) -> Result<(), String> {
+        if self.open.is_none() {
+            let props = WriterProperties::builder()
+                .set_compression(self.policy.codec)
+                .set_max_row_group_row_count(Some(self.policy.group_rows))
+                .build();
+            let file = tempfile::tempfile().map_err(|e| format!("Parquet spool: {e}"))?;
+            let writer = ArrowWriter::try_new(
+                Spool {
+                    file,
+                    remaining: 5_u64 << 30,
+                },
+                batch.schema(),
+                Some(props),
+            )
+            .map_err(|e| e.to_string())?;
+            self.open = Some(OpenFile {
+                writer,
+                rows: 0,
+                stats: ColumnStats::default(),
+            });
+        }
+        let f = self.open.as_mut().expect("opened above");
+        f.writer.write(batch).map_err(|e| e.to_string())?;
+        f.rows += batch.num_rows();
+        f.stats.observe(batch);
+        Ok(())
+    }
+
+    fn flush(&mut self, group_rows: usize) -> Result<Option<Encoded>, String> {
+        let f = self.open.as_mut().expect("nonempty group");
+        f.writer.flush().map_err(|e| e.to_string())?;
+        let groups = f.writer.flushed_row_groups().len();
+        let chunks = groups * self.schema.fields().len();
+        let payload = f.writer.bytes_written() as u128;
+        // The first real group is the probe. Limit the previous file's
+        // influence to one group as the current file accumulates evidence.
+        let n = group_rows as u128;
+        let (prior, weight) = self.previous.map_or((0, 0), |(size, rows)| {
+            let w = n.min(rows as u128);
+            (size as u128 * w / rows as u128, w)
+        });
+        let predicted = (payload + prior) * n / (f.rows as u128 + weight);
+        let estimated = payload + 256 + 128 * chunks as u128;
+        if chunks + self.schema.fields().len() > 32768
+            || estimated + predicted / 2 >= self.policy.target_bytes as u128
+        {
+            return self.close().map(Some);
+        }
+        Ok(None)
+    }
+
+    fn close(&mut self) -> Result<Encoded, String> {
+        let mut f = self.open.take().expect("close a nonempty file");
+        let payload = f.writer.bytes_written();
+        let footer = f.writer.finish().map_err(|e| e.to_string())?;
+        for group in footer.row_groups() {
+            for (col, meta) in self.schema.fields().iter().zip(group.columns()) {
+                if let Some(id) = field_id(col) {
+                    *f.stats.column_sizes.entry(id).or_default() += meta.compressed_size();
+                }
+            }
+        }
+        let mut spool = f
+            .writer
+            .inner()
+            .file
+            .try_clone()
+            .map_err(|e| e.to_string())?;
+        std::io::Seek::rewind(&mut spool).map_err(|e| e.to_string())?;
+        let bytes = usize::try_from(spool.metadata().map_err(|e| e.to_string())?.len())
+            .map_err(|e| e.to_string())?;
+        self.previous = Some((payload, f.rows));
+        Ok(Encoded {
+            spool,
+            bytes,
+            rows: f.rows,
+            stats: f.stats,
+        })
+    }
+
+    /// End a file at a successful ownership boundary. Keep this session's
+    /// size estimate. Discard the writer entirely on rollback.
+    pub fn flush_file(&mut self) -> Result<Option<Encoded>, String> {
+        if self.failed {
+            return Err("writer already failed".into());
+        }
+        if self.open.is_none() {
+            return Ok(None);
+        }
+        self.failed = true;
+        let file = self.close()?;
+        self.failed = false;
+        Ok(Some(file))
+    }
+
+    /// Close the nonempty tail, if present.
+    pub fn finish(mut self) -> Result<Option<Encoded>, String> {
+        self.flush_file()
+    }
+}

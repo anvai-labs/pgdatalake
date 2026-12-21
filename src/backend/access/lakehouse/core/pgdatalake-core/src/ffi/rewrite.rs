@@ -455,7 +455,7 @@ fn prepare(
             report.status = "planned";
             report.bytes_out = report.bytes_in;
             report.files_out =
-                (report.bytes_in as u64).div_ceil(ws.writer.policy.target_bytes as u64) as usize;
+                (report.bytes_in as u64).div_ceil(ws.writer.policy.target_bytes() as u64) as usize;
         } else {
             report.encode(ws, &md, &deleted, dry)?;
             if report.files_out > 0 && report.files_out < report.files_in {
@@ -594,7 +594,7 @@ pub unsafe extern "C" fn pg_datalake_rewrite_prepare(
                 min_files,
                 min_bytes,
                 max_file: if max_file == 0 {
-                    ws.writer.policy.target_bytes as i64 / 4
+                    ws.writer.policy.target_bytes() as i64 / 4
                 } else {
                     max_file
                 },

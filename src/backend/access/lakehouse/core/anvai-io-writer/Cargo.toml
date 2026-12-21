@@ -1,0 +1,17 @@
+[package]
+name = "anvai-io-writer"
+description = "Parquet file emission for Anvai Lake I/O"
+publish = false
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+tempfile = "3"
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["float_roundtrip"] }
+parquet = { version = "60", default-features = false, features = ["arrow", "snap", "zstd", "arrow_canonical_extension_types"] }
+arrow = { version = "60", default-features = false }
