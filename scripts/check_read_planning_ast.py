@@ -16,9 +16,9 @@ For each face (the guard's ENTRY_POINTS) it fails when:
   - a startup_cost or total_cost member is written other than by `=` from the
     same member of a model value: a parameter of type LakehouseReadCost, or a
     local that only `lakehouse_read_cost(...)` ever assigns;
-  - a LakehouseReadCost is declared at file scope, initialized or assigned
-    from anything but `lakehouse_read_cost(...)`, written through a member,
-    or exposed by taking the address of the value or one of its members;
+  - a LakehouseReadCost is declared at file scope, built as a compound
+    literal, initialized or assigned from anything but `lakehouse_read_cost(...)`,
+    written through a member, or exposed by taking its address or a member's address;
   - rows, pages or tuples of a RelOptInfo is written, or a whole Path or
     RelOptInfo is assigned;
   - lakehouse_read_cost is called with anything but `x->rows` and `x->pages`
@@ -258,8 +258,9 @@ class Face:
     def check(self):
         found = {function.spelling: function for function in self.functions()}
         self.check_renames()
-        self.check_model_values(found)
-        self.check_model_addresses()
+        model_record = self.model_cost_record()
+        self.check_model_values(found, model_record)
+        self.check_model_addresses(model_record)
         for function in found.values():
             self.check_writes(function)
             self.check_model_calls(function)
@@ -290,11 +291,17 @@ class Face:
             return False
         return decl.semantic_parent is not None and decl.semantic_parent == function
 
-    def check_model_values(self, found):
-        values = [cursor for cursor in self.tu.cursor.walk_preorder()
-                  if cursor.kind == self.kind.VAR_DECL and self.in_face(cursor)
-                  and self.is_cost_type(cursor.type)]
-        for value in values:
+    def check_model_values(self, found, model_record):
+        for value in self.tu.cursor.walk_preorder():
+            if value.kind not in (self.kind.COMPOUND_LITERAL_EXPR, self.kind.VAR_DECL) or not self.in_face(value):
+                continue
+            if value.kind == self.kind.COMPOUND_LITERAL_EXPR:
+                if (model_record is not None
+                        and value.type.get_canonical().get_declaration().canonical == model_record):
+                    self.problems.append(f"{self.where(value)}: constructs a {COST_TYPE} compound literal [ast]")
+                continue
+            if not self.is_cost_type(value.type):
+                continue
             parent = value.semantic_parent
             if parent is None or parent.kind != self.kind.FUNCTION_DECL:
                 self.problems.append(f"{self.where(value)}: declares {COST_TYPE} {value.spelling} "
@@ -381,8 +388,7 @@ class Face:
                 return f"member {field.spelling} of a {COST_TYPE}"
         return None
 
-    def check_model_addresses(self):
-        model_record = self.model_cost_record()
+    def check_model_addresses(self, model_record):
         if model_record is None:
             return
         unary_kind = self.ci.conf.lib.clang_getCursorUnaryOperatorKind
