@@ -288,6 +288,10 @@ span and the reservation at the transport boundary on every attempt,
 including conditional validation and resumed reads. A contradictory
 length must free capacity even when the server never sends the body.
 A conditional 304 has no body to charge beyond its probe reservation.
+For unsuccessful funded requests, retain the status and headers for
+retry and failure classification. Discard error bodies before the SDK
+can collect them as diagnostic text. A denial, failed precondition or
+missing object must release its reservation even if no body arrives.
 The gate bounds requested bytes in active local range operations.
 Provider retries, an already transmitted request after cancellation,
 network buffers, whole objects, HEAD, catalog traffic, retained windows,

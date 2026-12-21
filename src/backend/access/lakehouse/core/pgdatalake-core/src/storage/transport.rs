@@ -114,7 +114,13 @@ impl HttpService for ProofService {
         let status = response.status().as_u16();
         if status == 206 {
             validate_range(&response, proof.is_some(), funded)?;
-        } else if funded.is_some() && response.status().is_success() {
+        } else if funded.is_some() {
+            if !response.status().is_success() {
+                // The SDK collects error text even for a one-byte probe.
+                // Preserve status and headers for retries and classification,
+                // but never poll an unfunded diagnostic body.
+                return Ok(response.map(|_| Vec::new().into()));
+            }
             // A resumed body may bypass the SDK's initial status check.
             return Err(HttpError::new(
                 HttpErrorKind::Decode,
