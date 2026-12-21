@@ -6,6 +6,8 @@ import json
 from . import _native
 from ._native import ReadCancellation as ReadCancellation
 from ._native import ReaderAdmission as ReaderAdmission
+from ._native import InventoryPolicy as InventoryPolicy
+from ._native import InventoryCache as InventoryCache
 from ._native import ReaderCache as ReaderCache
 from ._native import ReleasePin as ReleasePin
 
@@ -134,7 +136,7 @@ def scan_local(enrollment, run, *, directory, published_root, metadata_uri, meta
 
 def _worker(enrollment, run, published_root, authorize, on_batch, max_batches, max_bytes,
             read_window_growth, reader_cache=None, native_catalog=None, *,
-            admission=None, cancellation=None, integer_pruning=(), observe=False, decode_batch_rows=None):
+            inventory_cache=None, admission=None, cancellation=None, integer_pruning=(), observe=False, decode_batch_rows=None):
     if (type(integer_pruning) not in (list, tuple) or len(integer_pruning) > 64
             or any(type(term) not in (IntegerComparison, IntegerIn) for term in integer_pruning)):
         raise ValueError("expected a list or tuple of at most 64 IntegerComparison or IntegerIn terms")
@@ -147,4 +149,4 @@ def _worker(enrollment, run, published_root, authorize, on_batch, max_batches, m
     if decode_batch_rows is not None:
         config["decode_batch_rows"] = decode_batch_rows
     return _native.Worker(json.dumps(config), run.request, run.record, authorize, on_batch,
-                          reader_cache, (admission, cancellation))
+                          reader_cache, (admission, cancellation, inventory_cache))

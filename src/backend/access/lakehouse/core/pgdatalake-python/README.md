@@ -306,3 +306,37 @@ recover with the original receipt. The adapter requires a definitive
 NoSuchKey response on first use. An access denial is terminal for that
 attempt. A worker needs no ability to resolve or write a winner. This
 profile has local emulator coverage only.
+
+## Reuse a pinned Glue inventory
+
+Create an owner once within an authorization domain and pass it to
+`scan_glue(..., inventory_cache=owner)` on each read. The native reader
+uses its default 10-second lifetime and 32 MiB payload budget when
+options are omitted. For example, to shorten retention for a job
+
+```python
+from pgdatalake_embedded import InventoryCache
+
+owner = InventoryCache(ttl_ms=2000)
+```
+
+Set `enabled=False`, `ttl_ms=0` or `max_bytes=0` to bypass retention.
+Replace the owner when changing settings. Inspect `owner.enabled`,
+`owner.hits` and `owner.fills`. Each opening still resolves Glue and
+validates the metadata and manifests under the live grant. Parquet data
+ranges use the separate `ReaderCache`. Local directories have no enrolled
+catalog identity and do not accept this option.
+
+To layer preferences and then apply a mandatory ceiling, use the native
+policy. Omitted fields of a new policy inherit the I/O defaults, including
+on a ceiling. Use `with_overrides` to inherit from a different profile.
+
+```python
+from pgdatalake_embedded import InventoryPolicy
+
+caller = InventoryPolicy(ttl_ms=30000)
+session = caller.with_overrides(max_bytes=8 << 20)
+server_limit = InventoryPolicy(ttl_ms=15000, max_bytes=16 << 20)
+owner = InventoryCache(defaults=session, ceiling=server_limit)
+assert (owner.policy.ttl_ms, owner.policy.max_bytes) == (15000, 8 << 20)
+```

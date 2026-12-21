@@ -34,7 +34,7 @@ thread_local! {
     /// What was learned, by statement key, and when.
     static KEPT: RefCell<BTreeMap<[u8; 32], (Instant, CatalogConfig)>> =
         const { RefCell::new(BTreeMap::new()) };
-    /// [`MAX_AGE`]; the crate's tests shorten it.
+    /// The host may shorten the lifetime up to [`MAX_AGE`].
     static AGE: Cell<Duration> = const { Cell::new(MAX_AGE) };
 }
 
@@ -67,13 +67,15 @@ pub(crate) fn set_enabled(on: bool) {
     }
 }
 
-#[cfg(test)]
 pub(crate) fn set_max_age(age: Duration) {
-    AGE.with(|cell| cell.set(age));
+    let age = age.min(MAX_AGE);
+    if AGE.with(|cell| cell.replace(age)) != age {
+        KEPT.with(|kept| kept.borrow_mut().clear());
+    }
 }
 
 pub(crate) fn enabled() -> bool {
-    ENABLED.with(Cell::get)
+    ENABLED.with(Cell::get) && !AGE.with(Cell::get).is_zero()
 }
 
 /// Whether a configuration response may be kept: nothing in it is a
@@ -555,6 +557,36 @@ mod tests {
         assert_eq!(unprefixed.2, catalog(1, 2));
     }
 
+    #[test]
+    fn config_ttl_changes_fence_old_answers_and_respect_the_switch() {
+        use crate::ffi::pg_datalake_core_catalog_config_ttl_set as ttl;
+        let origin = Origin::start(table_objects(), METADATA);
+        scope::set_mode(ReuseScope::Statement);
+        set_enabled(true);
+        let scan = |n| {
+            scope::enter(n);
+            let counters = origin.scan("", "secret-a", None).2;
+            scope::leave(n);
+            counters
+        };
+        assert_eq!(scan(1), catalog(1, 1));
+        assert_eq!(scan(2), catalog(0, 1));
+        ttl(10_000);
+        assert_eq!(scan(3), catalog(1, 1));
+        ttl(10_000);
+        assert_eq!(scan(4), catalog(0, 1));
+        ttl(0);
+        assert_eq!(scan(5), catalog(1, 1));
+        assert_eq!(scan(6), catalog(1, 1));
+        ttl(600_000);
+        assert_eq!(scan(7), catalog(1, 1));
+        set_enabled(false);
+        ttl(30_000);
+        assert_eq!(scan(8), catalog(1, 1));
+        assert_eq!(scan(9), catalog(1, 1));
+        set_max_age(MAX_AGE);
+    }
+
     /// A kept config is used for `MAX_AGE` at most: past it the next
     /// statement asks again.
     #[test]
@@ -562,11 +594,18 @@ mod tests {
         let origin = Origin::start(table_objects(), METADATA);
         scope::set_mode(ReuseScope::Statement);
         set_enabled(true);
-        set_max_age(std::time::Duration::ZERO);
+        set_max_age(Duration::from_secs(30));
 
         scope::enter(1);
         let first = origin.scan("", "secret-a", None).2;
         scope::leave(1);
+        KEPT.with(|kept| {
+            let mut entries = kept.borrow_mut();
+            assert_eq!(entries.len(), 1);
+            for (born, _) in entries.values_mut() {
+                *born -= Duration::from_secs(31);
+            }
+        });
         scope::enter(2);
         let second = origin.scan("", "secret-a", None).2;
         scope::leave(2);

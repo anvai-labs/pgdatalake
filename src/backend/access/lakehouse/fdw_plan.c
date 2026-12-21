@@ -286,7 +286,8 @@ static int	manifest_validation_concurrency = 1;
 static int	lakehouse_reuse_metadata = PG_DATALAKE_REUSE_METADATA_AUTO;
 
 /* Whether a backend keeps each catalog's configuration response (spec 23 §4). */
-static bool lakehouse_cache_catalog_config = true;
+static bool lakehouse_cache_catalog_config;
+static int	lakehouse_catalog_config_ttl;
 static int	lakehouse_reuse_max_bytes = PG_DATALAKE_REUSE_MAX_BYTES_DEFAULT;
 bool		lakehouse_parallel_small_ranges = false;
 int			lakehouse_range_prefetch_concurrency = 4;
@@ -370,6 +371,12 @@ static void
 assign_reuse_max_bytes(int bytes, void *extra)
 {
 	pg_datalake_core_reuse_max_bytes_set(bytes);
+}
+
+static void
+assign_catalog_config_ttl(int ms, void *extra)
+{
+	pg_datalake_core_catalog_config_ttl_set(ms);
 }
 
 static void
@@ -568,9 +575,15 @@ lakehouse_fdw_plan_guc_init(void)
 							 "and loads once more. A change of the catalog's storage settings "
 							 "is seen when the kept answer expires. Changing the setting drops everything kept.",
 							 &lakehouse_cache_catalog_config,
-							 true,
+							 PG_DATALAKE_CATALOG_CONFIG_DEFAULT,
 							 PGC_USERSET, 0,
 							 NULL, assign_catalog_config_cache, NULL);
+	DefineCustomIntVariable("lakehouse.catalog_config_ttl",
+							"Maximum time to reuse a REST catalog configuration across statements.",
+							"Zero disables retention. Changes clear this backend's configurations. Table loads and statement sharing are independent.",
+							&lakehouse_catalog_config_ttl,
+							pg_datalake_core_catalog_config_max_ms(), 0, pg_datalake_core_catalog_config_max_ms(),
+							PGC_USERSET, GUC_UNIT_MS, NULL, assign_catalog_config_ttl, NULL);
 	lakehouse_file_open_guc_init();
 	DefineCustomIntVariable("lakehouse.decode_batch_rows",
 							"Target rows in a Parquet decode batch for new scans.",

@@ -44,7 +44,7 @@ class GlueTable:
 
 def scan_glue(enrollment, run, *, table, published_root, storage_endpoint, region, access_key_id,
               secret_access_key, authorize, on_batch, max_batches=16, max_bytes=64 * 1024 * 1024,
-              read_window_growth=None, reader_cache=None, validator_sidecar=None,
+              read_window_growth=None, reader_cache=None, inventory_cache=None, validator_sidecar=None,
               admission=None, cancellation=None, integer_pruning=(), observe=False, decode_batch_rows=None):
     """Resolve the table once under the current grant and stream its recorded pin.
 
@@ -52,6 +52,8 @@ def scan_glue(enrollment, run, *, table, published_root, storage_endpoint, regio
     storage route. The native reader checks the metadata pointer and all objects.
     Reuse one ReaderCache per authorized principal across calls to opt into
     validated Parquet data ranges. Each call rechecks the grant and pin.
+    Pass an InventoryCache within one authorization domain for validated
+    task reuse. Each call still resolves Glue and validates every contributor.
     When enrolled for S3 validators, supply the bounded sidecar bytes and
     recover run.validator_sha256 from the independent trusted winner.
     Apply the full filter in the host even when offering integer_pruning hints.
@@ -71,10 +73,11 @@ def scan_glue(enrollment, run, *, table, published_root, storage_endpoint, regio
                 or type(validator_sidecar) is not bytes):
             raise ValueError("S3 validation requires limits, trusted digest and sidecar bytes")
         evidence = (run.validator_sha256, validator_sidecar)
-    if reader_cache is not None or evidence is not None:
+    if (reader_cache is not None or evidence is not None
+            or (inventory_cache is not None and inventory_cache.enabled)):
         identity = table.identity()
     worker = _worker(enrollment, run, published_root, authorize, on_batch, max_batches, max_bytes,
-                     read_window_growth, reader_cache, native_catalog=identity,
+                     read_window_growth, reader_cache, native_catalog=identity, inventory_cache=inventory_cache,
                      admission=admission, cancellation=cancellation,
                      integer_pruning=integer_pruning, observe=observe, decode_batch_rows=decode_batch_rows)
     report = worker.scan_s3(storage_endpoint, region, (access_key_id, secret_access_key),

@@ -385,3 +385,50 @@ for partition-local transforms, with its own release line. Reader and
 Writer stay independently selectable. Reason: partition-local transforms
 belong in one shared layer rather than in each host, and a Frame inside
 the Reader would make every Reader consumer take it.
+
+## Catalog reuse controls (2026-12-20)
+
+[23a](23a-published-inventory.md#shared-controls-and-ownership-2026-12-20)
+owns the portable inventory policy. Host controllers translate their
+settings once at owner creation. [23](../23-reader-reuse.md) owns the
+backend REST configuration lifetime. Keep grants and live pointers
+outside both retention decisions.
+
+### Control ownership across hosts
+
+Put every portable I/O behavior behind a typed control in Anvai Lake I/O.
+Only the controller knows whether a value came from SQL, a deployment
+profile, command line, environment or a Python argument. A host can offer an
+opinionated profile by specifying just the fields it wants to change.
+
+```
+I/O defaults -> caller profile -> system/server settings -> session -> call
+                                                            |
+               mandatory resource limits and grants --------+--> I/O owner
+```
+
+An omitted field inherits. Explicit false and zero remain meaningful.
+Preferences resolve from left to right, then I/O applies hard limits.
+A server preference can be overridden. An administrator ceiling cannot.
+PostgreSQL handles variable scope, permissions and rollback. Schedulers
+supply resource grants. Neither implements a second eviction or admission
+algorithm. Resolve before sharing an owner. Share the same owner for
+concurrent requests in the same domain under the same policy, charge its
+capacity once and retire it when a policy changes. A caller with a tighter
+budget cannot silently borrow a larger owner's entries.
+
+| Existing family | Portable responsibility | Controller responsibility |
+|---|---|---|
+| Catalog, metadata and inventory | Lifetime, evidence, eligibility, invalidation and capacity | Supply the current grant, table identity and optional owner |
+| Range cache, transport and validation | Keys, tier policy, coalescing, prefix size and validator checks | Provision directories, process or instance service and isolation domain |
+| File opening, prefetch, windows and decode | Enforce reader limits, choose defaults, account for batches | Grant CPU and memory, translate cancellation and backpressure |
+| Predicates and pruning | Interpret portable evidence and retain unknowns | Prove expression semantics and evaluate residual SQL |
+| Write layout and retries | Resolve table properties and emission limits, check replay eligibility | Supply transaction scope, durable identity and host preferences |
+| Metering | Report requests, retained bytes and work | Select reporting and account for deployment cost |
+
+Migrate one family at a time with omitted, explicit override, bypass and
+hard-limit controls in the consuming host. Keep existing public names.
+Do not add a second parser for host variables in I/O. SQL join planning,
+PostgreSQL worker lifecycle and publisher scheduling remain host concerns.
+This change implements catalog retention. The remaining rows describe
+ownership for subsequent migrations, not a claim of existing API parity.

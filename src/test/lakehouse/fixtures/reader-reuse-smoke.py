@@ -1150,6 +1150,12 @@ def probe_config_memory(backend, origin, objects, relation, other, elsewhere, ar
         assert shape(pair) == (0, 2), pair["requests"]
         assert shape(other_warehouse) == (1, 1), other_warehouse["requests"]
         assert shape(other_again) == (0, 1), other_again["requests"]
+        backend.must("BEGIN; SET LOCAL lakehouse.catalog_config_ttl = 0;")
+        assert shape(measure(backend, origin, objects, one)) == (1, 1)
+        assert shape(measure(backend, origin, objects, one)) == (1, 1)
+        backend.must("ROLLBACK;")
+        assert shape(measure(backend, origin, objects, one)) == (1, 1)
+        assert shape(measure(backend, origin, objects, one)) == (0, 1)
         backend.must("SET lakehouse.cache_catalog_config = off;")
         single = measure(backend, origin, objects, one)
         pair_off = measure(backend, origin, objects, two)

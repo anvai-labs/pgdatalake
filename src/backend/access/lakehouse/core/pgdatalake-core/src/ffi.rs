@@ -4241,6 +4241,22 @@ pub extern "C" fn pg_datalake_core_catalog_config_cache_set(enabled: bool) {
     crate::reuse::config_cache::set_enabled(enabled);
 }
 
+/// Boot policy for a host that opts into configuration reuse.
+pub const PG_DATALAKE_CATALOG_CONFIG_DEFAULT: bool = true;
+
+/// Maximum route retention, also the initial PostgreSQL setting.
+#[no_mangle]
+pub extern "C" fn pg_datalake_core_catalog_config_max_ms() -> i32 {
+    crate::reuse::config_cache::MAX_AGE.as_millis() as i32
+}
+
+#[no_mangle]
+pub extern "C" fn pg_datalake_core_catalog_config_ttl_set(ms: i32) {
+    crate::reuse::config_cache::set_max_age(std::time::Duration::from_millis(
+        u64::try_from(ms).unwrap_or_default(),
+    ));
+}
+
 /// Metadata reuse policy codes (spec 23 §6). `root`, which would serve the
 /// objects a validated metadata names without a request of their own, has
 /// no code: it amends invariant I1 and is not implemented.

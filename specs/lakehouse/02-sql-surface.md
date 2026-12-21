@@ -558,6 +558,7 @@ Disk space is claimed only as data is evicted from RAM.
 | cache_enabled | on | Statement blocks and automatic cross-statement data and metadata |
 | cache_max_bytes | 256 MiB | Existing handle-scoped block LRU |
 | cache_catalog_config | on | A backend keeps each catalog's configuration response across its statements; never one that carries storage keys. [spec 23 §4](23-reader-reuse.md#the-catalogs-configuration-across-planning-and-statements--2026-12-17) |
+| catalog_config_ttl | 10min | Maximum REST config age, 0 to 600000 ms. Zero bypasses retention. SET LOCAL and RESET clear retained answers when the value changes. [spec 23](23-reader-reuse.md#rest-configuration-lifetime-2026-12-20) |
 | cross_execution_cache | 64 MiB | Independently validated Parquet ranges, zero purges memory and spill |
 | range_validation_prefix | off | Administrator (SUSET) option to validate retained eligible S3 data objects larger than 2,048 bytes with a 2 KiB prefix. Objects up to 2,048 bytes keep one byte. Metadata has a separate policy |
 | disk_cache_max_bytes | 4 GiB | Maximum Linux backend-private spill, zero closes the file |

@@ -184,6 +184,17 @@ def exercise(ready, directory, stream_host=None):
     from unittest.mock import patch
     import pgdatalake_embedded as package
 
+    for owner, expected in ((package.InventoryCache(), (1, 1)),
+                            (package.InventoryCache(ttl_ms=0), (0, 0))):
+        with patch.object(glue, "get_table", wraps=glue.get_table) as calls:
+            for _ in range(2):
+                rows = []
+                read(lambda: 1, rows.append, inventory_cache=owner)
+                assert exact_score_receipt(run, rows) == receipt
+            assert calls.call_count == 2
+        assert (owner.fills, owner.hits) == expected, (owner.fills, owner.hits)
+
+
     # The two-group fixture can pass even if the reader inherits budgeted.
     # Check the actual native configuration on failure, cancellation and retry.
     with patch.object(package._native, "Worker", wraps=package._native.Worker) as workers:

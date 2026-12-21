@@ -32,6 +32,7 @@ $(header) $(archive) &: $(shell find $(lake_dir)/core/pgdatalake-core/src $(lake
     $(lake_dir)/core/anvai-io-plan/Cargo.toml \
     $(lake_dir)/core/pgdatalake-core/Cargo.toml $(lake_dir)/core/Cargo.toml \
     $(lake_dir)/core/Cargo.lock $(lake_dir)/core/cbindgen.toml \
+    $(lake_dir)/core/pgdatalake-core/src/reuse/inventory_defaults.json \
     $(lake_dir)/core/pgdatalake-core/src/read_pricing_defaults.json \
     $(lake_dir)/core/rust-toolchain.toml $(lake_dir)/rust_build.py
 	mkdir -p "$(rust_dir)"
