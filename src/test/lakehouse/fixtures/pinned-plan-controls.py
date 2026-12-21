@@ -25,7 +25,19 @@ SCANS = {15: q15.TABLES, 35: ("catalog_sales", "date_dim", "item")}
 
 
 def capture(
-    db, admin, role, requests, roots, statement, expected, tables, face, schema, workers
+    db,
+    admin,
+    role,
+    requests,
+    roots,
+    statement,
+    expected,
+    tables,
+    face,
+    schema,
+    workers,
+    *,
+    pruning="on",
 ):
     args = SimpleNamespace(face=face, disable_nestloop=False, timeout=300, temp_gib=16)
     with closing(connect(dbname=db)) as conn, conn.cursor() as cur:
@@ -42,12 +54,13 @@ def capture(
             tables=tables,
             schema=schema,
             workers=workers,
+            pruning=pruning,
         )
     receipt["sql_sha256"] = sha256(statement.encode()).hexdigest()
     return receipt
 
 
-def managed(db, admin, role, requests, roots):
+def managed(db, admin, role, requests, roots, *, pruning_control=False):
     # Each signed remainder has one bucket. NULL maps to the zero bucket.
     admin.execute("CREATE TABLE buckets (bucket bigint PRIMARY KEY)")
     admin.execute("INSERT INTO buckets SELECT generate_series(-15,15)")
@@ -65,7 +78,12 @@ def managed(db, admin, role, requests, roots):
         assert reference["status"] == "captured"
         expected = (reference["rows"], reference["sha256"])
         results[table] = {"reference": reference}
-        for name, statement in (("single", base), ("join", joined)):
+        arms = (
+            (("default", joined, None), ("off", joined, "off"))
+            if pruning_control
+            else (("single", base, "on"), ("join", joined, "on"))
+        )
+        for name, statement, pruning in arms:
             r = capture(
                 db,
                 admin,
@@ -78,15 +96,29 @@ def managed(db, admin, role, requests, roots):
                 "managed",
                 "public",
                 0,
+                pruning=pruning,
             )
             assert r["status"] == "matched" and r["type_oids"] == reference["type_oids"]
             nodes = list(ranked.nodes(r["explain"]["Plan"]))
             (fact,) = [n for n in nodes if n.get("Relation Name") == table]
             assert fact["Actual Loops"] == 1 and fact["Actual Rows"] > 0
-            if name == "single":
+            if pruning_control:
+                assert fact["Alias"] == table and fact["Schema"] == "public"
+                assert fact["Node Type"] == (
+                    "Custom Scan" if name == "default" else "Seq Scan"
+                )
+                assert r["settings"]["lakehouse.rowgroup_pruning"] == (
+                    "on" if name == "default" else "off"
+                )
+                assert r["pruning_source"] == (
+                    "default" if name == "default" else "session"
+                )
+            if name in {"single", "default"}:
                 assert fact["Lakehouse Cut Projection Candidate Columns"] == 2
                 assert fact["Lakehouse Cut Projected Columns Applied"] == 2
-            assert any(n.get("Join Type") == "Inner" for n in nodes) == (name == "join")
+            assert any(n.get("Join Type") == "Inner" for n in nodes) == (
+                name != "single"
+            )
             (event,) = r["reader_events"]
             coverage = event["coverage"]["managed_published"]
             assert (
@@ -101,8 +133,13 @@ def managed(db, admin, role, requests, roots):
             results[table][name] = r
         two = [
             results[table][k]["reader_events"][0]["coverage"]["managed_published"]
-            for k in ("single", "join")
+            for k, _, _ in arms
         ]
+        if pruning_control:
+            assert (
+                results[table]["default"]["sql_sha256"]
+                == results[table]["off"]["sql_sha256"]
+            )
         for key in ("file_opens", "row_groups_examined"):
             assert two[0][key] == two[1][key]
         # Both managed aggregates have now matched this FDW result.
@@ -299,7 +336,8 @@ def run(args):
     census = json.loads(
         (ranked.archive / f"managed-projection-screen-{args.scale}.json").read_text()
     )
-    tables = q15.TABLES if args.experiment != "projection" else FACTS
+    projection = args.experiment in {"projection", "pruning-default"}
+    tables = FACTS if projection else q15.TABLES
     data = {n: runtime.metadata(namespace, n, {}) for n in tables}
     pins = {
         n: {"uuid": md["table-uuid"], "pin": str(pin)}
@@ -315,7 +353,7 @@ def run(args):
     role, owner = db + "_reader", db + "_maintenance"
     catalog = os.getenv("LH_CATALOG", "http://127.0.0.1:8181/catalog").rstrip("/")
     with ExitStack() as stack:
-        if args.experiment != "projection":
+        if not projection:
             scale.sql("postgres", "CREATE ROLE " + owner)
             stack.callback(scale.sql, "postgres", "DROP ROLE " + owner)
         admin, server = stack.enter_context(
@@ -325,7 +363,7 @@ def run(args):
             scale.fdw.observe_object_store(tcp_nodelay=True)
         )
         storage = f"http://127.0.0.1:{port}"
-        if args.experiment == "projection":
+        if projection:
             enrolled, _ = ranked.prepare(admin, namespace, role, catalog, storage)
             for n, pin in pins.items():
                 assert all(enrolled[n][k] == v for k, v in pin.items())
@@ -342,8 +380,15 @@ def run(args):
                 sql.Identifier(role)
             )
         )
-        if args.experiment == "projection":
-            results = managed(db, admin, role, requests, roots)
+        if projection:
+            results = managed(
+                db,
+                admin,
+                role,
+                requests,
+                roots,
+                pruning_control=args.experiment == "pruning-default",
+            )
         else:
             attach_stats_control(admin, owner, role, namespace, data)
             results = statistics(
@@ -370,14 +415,18 @@ def run(args):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
-        "--experiment", choices=("statistics", "projection", "workers"), required=True
+        "--experiment",
+        choices=("statistics", "projection", "pruning-default", "workers"),
+        required=True,
     )
     parser.add_argument("--scale", choices=("sf1", "sf10"), required=True)
     parser.add_argument("--pairs", type=int, choices=(1, 2, 3), default=3)
     parser.add_argument("--module-sha256", required=True)
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
-    if not __debug__ or (args.experiment != "projection" and args.scale != "sf10"):
+    if not __debug__ or (
+        args.experiment in {"statistics", "workers"} and args.scale != "sf10"
+    ):
         parser.error(
             "assertions required; ranked statistics receipts use the SF10 oracle"
         )

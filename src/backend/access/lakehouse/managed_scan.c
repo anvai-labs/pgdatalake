@@ -168,7 +168,15 @@ projection_has_parameter(Node *node, void *context)
 {
 	if (node == NULL)
 		return false;
-	if (IsA(node, Param) || IsA(node, SubPlan))
+	if (IsA(node, Param))
+	{
+		const Param *param = (const Param *) node;
+		const Bitmapset *scalar_outputs = context;
+
+		return param->paramkind != PARAM_EXEC ||
+			!bms_is_member(param->paramid, scalar_outputs);
+	}
+	if (IsA(node, SubPlan))
 		return true;
 	return expression_tree_walker(node, projection_has_parameter, context);
 }
@@ -186,24 +194,56 @@ projection_has_parameterized_filter(RelOptInfo *rel)
 }
 
 /*
- * Without a pruning hint, a bound scan can still narrow an independent
- * input of an inner join.  At path construction join_info_list contains
- * the remaining outer, semi and anti joins.  A non-singleton rtable alone
- * is not proof of a join (for example, a flattened append parent).
+ * Core leaves hasSubLinks set after pulling IN or EXISTS into a semijoin.
+ * Admit only inner and semi joins here. A scalar InitPlan output may be
+ * used elsewhere in the block. It is never a scan filter or a pruning
+ * hint from this path. Keep all ordinary SubPlans and other Params out.
  */
+static bool
+cut_join_block_can_project(PlannerInfo *root)
+{
+	Node	   *tree = (Node *) root->parse->jointree;
+	Bitmapset  *scalar_outputs = NULL;
+	bool		semi = root->join_info_list != NIL;
+	bool		eligible;
+
+	foreach_node(SpecialJoinInfo, join, root->join_info_list)
+	{
+		if (join->jointype != JOIN_SEMI)
+			return false;
+	}
+	if (root->parse->hasSubLinks && !semi)
+		return false;
+	if (semi)
+	{
+		foreach_node(SubPlan, plan, root->init_plans)
+		{
+			if (plan->isInitPlan && plan->subLinkType == EXPR_SUBLINK &&
+				plan->parParam == NIL && list_length(plan->setParam) == 1)
+				scalar_outputs = bms_add_member(scalar_outputs, linitial_int(plan->setParam));
+		}
+	}
+	eligible = !projection_has_parameter(tree, scalar_outputs) &&
+		!contain_volatile_functions(tree) &&
+		(!semi || (!projection_has_parameter((Node *) root->processed_tlist, scalar_outputs) &&
+				   !projection_has_parameter(root->parse->havingQual, scalar_outputs)));
+	bms_free(scalar_outputs);
+	return eligible;
+}
+
 static bool
 cut_projection_without_predicate(PlannerInfo *root, RelOptInfo *rel)
 {
 	static int	extension_id = -1;
 	bool	   *eligible;
 
-	if (root->parse->hasSubLinks || projection_has_parameterized_filter(rel))
+	if (projection_has_parameterized_filter(rel))
 		return false;
 	if (list_length(root->parse->rtable) == 1)
-		return true;
+		return !root->parse->hasSubLinks;
 
 	if (bms_membership(root->all_baserels) != BMS_MULTIPLE ||
-		root->join_info_list != NIL || root->hasLateralRTEs ||
+		root->hasLateralRTEs ||
 		root->rowMarks != NIL || root->parse->hasRowSecurity ||
 		!bms_is_empty(rel->lateral_relids))
 		return false;
@@ -218,11 +258,8 @@ cut_projection_without_predicate(PlannerInfo *root, RelOptInfo *rel)
 	eligible = GetPlannerInfoExtensionState(root, extension_id);
 	if (eligible == NULL)
 	{
-		Node	   *tree = (Node *) root->parse->jointree;
-
 		eligible = MemoryContextAlloc(root->planner_cxt, sizeof(*eligible));
-		*eligible = !projection_has_parameter(tree, NULL) &&
-			!contain_volatile_functions(tree);
+		*eligible = cut_join_block_can_project(root);
 		SetPlannerInfoExtensionState(root, extension_id, eligible);
 	}
 	return *eligible;

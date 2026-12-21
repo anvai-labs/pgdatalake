@@ -517,7 +517,7 @@ q15 and fell on q35. The subsequent worker rotation measured 962, 1,926
 and 2,165 median GETs on analyzed q15 at zero, one and two workers per Gather. On the managed face independent
 inner joins now apply the certified projection at fixed row-group coverage.
 Track the original q15 separately from the two-column controls.
-[Paired qualification and worker measurements](fixtures/sf10-gap/managed-join-qualification.md)
+[Paired qualification and worker measurements](fixtures/sf10-gap/managed-join-qualification.md) · [Semi-join attribution and default/off controls](fixtures/sf10-gap/managed-semi-qualification.md)
 
 ### P2 · qualify the shipped path across hosts
 

@@ -195,6 +195,46 @@ def inner_join_projection():
         print("passed pure inner join, mixed cut and prepared overlay projection", flush=True)
 
 
+def semi_join_projection():
+    with enrolled() as (db, role, run, _):
+        run("SET max_parallel_workers_per_gather=0")
+        # A duplicate matching RHS key, a NULL on each side and an unmatched key.
+        sql(db, "CREATE TABLE semi_keys(k integer); INSERT INTO semi_keys VALUES (-2),(-2),(NULL),(9),(1),(1)")
+        sql(db, f"GRANT SELECT ON semi_keys TO {role}")
+        base = "SELECT extra FROM managed WHERE pad IN (SELECT k FROM semi_keys)"
+        scalar = base + " AND id = (SELECT max(k)-7 FROM semi_keys)"
+        for query in (base, scalar):
+            for mode in ("off", "on"):
+                run(f"SET lakehouse.rowgroup_pruning={mode}")
+                assert run(query) == ["13"]
+            scan, = scans(run, query)
+            # 'scalar' has a parameterized base restriction, which retains the ordinary path.
+            if query == base:
+                assert scan.get("Lakehouse Cut Projected Columns Applied") == 2, scan
+            else:
+                assert scan["Node Type"] == "Seq Scan", scan
+        repeated = "SELECT id FROM managed WHERE id IN (SELECT k FROM semi_keys) ORDER BY id"
+        assert run(repeated) == ["1", "1"]
+        scan, = scans(run, repeated)
+        assert scan["Lakehouse Cut Projected Columns Applied"] == 1
+        independent = ("SELECT a.extra FROM managed a JOIN semi_keys d ON a.id=d.k "
+                       "WHERE a.id IN (SELECT k FROM semi_keys) "
+                       "AND d.k+1 = (SELECT max(k)-7 FROM semi_keys) ORDER BY a.extra")
+        assert run(independent) == ["11", "11", "12", "12"]
+        scan, = scans(run, independent)
+        assert scan["Lakehouse Cut Projected Columns Applied"] == 2, scan
+        run("SET plan_cache_mode=force_generic_plan")
+        run("PREPARE semi_parameter(integer) AS " + base.replace("SELECT k FROM", "SELECT k + $1 FROM"))
+        for query in ("EXECUTE semi_parameter(0)", base.replace("pad IN", "pad NOT IN"),
+                      "SELECT extra FROM managed a WHERE NOT EXISTS (SELECT 1 FROM semi_keys WHERE k=a.pad)",
+                      "SELECT extra, (SELECT sum(k) FROM semi_keys WHERE k=a.id) FROM managed a "
+                      "WHERE a.pad IN (SELECT k FROM semi_keys)"):
+            scan, = scans(run, query, execute=False)
+            assert scan["Node Type"] == "Seq Scan", scan
+        assert not run(base.replace("pad IN", "pad NOT IN"))
+        print("passed semi-join duplicate and NULL semantics and parameter fallback", flush=True)
+
+
 def bounds(lo, hi, field=1):
     return {name: [{"key": field, "value": v.to_bytes(8, "little", signed=True)}]
             for name, v in (("lower_bounds", lo), ("upper_bounds", hi))}
@@ -383,6 +423,7 @@ if __name__ == "__main__":
     v3_conversion()
     projection_only()
     inner_join_projection()
+    semi_join_projection()
     v2_coverage()
     domain("smallint", "int", pa.int32(), 40000, ("22003", "40000", "smallint"))
     domain("varchar(4)", "string", pa.string(), "toolong", ("22001", "too long"))

@@ -553,7 +553,7 @@ Disk space is claimed only as data is evicted from RAM.
 
 | Setting in lakehouse | Default | Effect |
 |---|---|---|
-| rowgroup_pruning | on | Use sound static bounds and enable eligible runtime filters |
+| rowgroup_pruning | on | Use sound static bounds, enable eligible runtime filters and admit [certified managed projection paths](modules/03-managed-visibility.md#column-projection-on-a-certified-cut) when planning |
 | join_key_pruning | on | Completed-build bounds for eligible inner and semi hash joins |
 | cache_enabled | on | Statement blocks and automatic cross-statement data and metadata |
 | cache_max_bytes | 256 MiB | Existing handle-scoped block LRU |

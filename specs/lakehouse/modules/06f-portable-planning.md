@@ -108,6 +108,41 @@ offsets would add a service dependency to every local job.
   validator, actual retained memory, prefetch queue and owner lifetime
   in the reader. No new callback, format claim or read default.
 
+## Join projection across Lake I/O consumers
+
+For each scan, its host supplies the fields required by outputs, join keys,
+residual filters, rechecks and its conversion contract. It owns the exact
+join and result multiplicities. Carry the request under the existing pin,
+grant and field binding. The Rust reader owns safe physical projection,
+footer validation, deletes and bounded delivery. Its Parquet path calls
+`anvai-io-plan` for eligible range geometry. Keeping the PostgreSQL join
+recognizer in the PostgreSQL adapter avoids embedding a PostgreSQL planner,
+GUC or managed overlay model in the portable library.
+[Parquet planner](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/parquet.rs) · [Managed cut contract](03-managed-visibility.md#column-projection-on-a-certified-cut)
+
+| Consumer | How fields reach the reader | Qualification boundary |
+| --- | --- | --- |
+| PostgreSQL managed cuts | A planner path records fields per relation. Execution revalidates the cut, descriptor and physical columns. The planner switch is `lakehouse.rowgroup_pruning`, default on. | Inspect candidate and applied column counts separately. Compare original SQL with matched rows and signed I/O at both scales. |
+| PostgreSQL FDW | Its foreign path already requests projected fields. PostgreSQL executes the join and rechecks residuals. | A matched FDW result controls correctness. Worker-count and I/O tradeoffs have their own [measurements](fixtures/sf10-gap/managed-join-qualification.md#sampled-scoped-fdw-worker-counts). |
+| Embedded Python | The host passes ordered Iceberg field IDs in an enrolled scan. Its ordinary reader inherits budgeted range growth. A caller performing a join supplies the needed fields for each input. | The [wheel projection controls](fixtures/python-decode.md#local-projection) used explicit growth off. They establish reads on that build and workload. Replaying an equivalent join is a separate performance gate. |
+| ProximaDB | The opt-in published reader adapter uses an enrolled run and validates Arrow output against the host schema. Adoption follows the adapter's own core dependency pin. | The [current adapter replay](fixtures/sf10-gap/managed-semi-qualification.md#reproduce) checks projected rows and deletes on its own pin. Requalify fields, authorization, duplicates, NULLs and physical I/O on each promoted pin. [Consumer qualification](fixtures/lake-io-switch/common-source.md) |
+
+The [transition and pin contract](06h-lake-io-frame.md) governs the
+AnvaiLake release. A PostgreSQL planner change can reduce the bytes it
+asks the same reader to fetch without changing any other host's request.
+The installed Python wheel also exercised the host-side positive membership
+case on a v2 snapshot with position and equality deletes. Assigning score
+alone or score plus customer key returned the same six visible scores with
+one NULL. A host build side containing two 20s, NULL and 99 returned two
+20s in each arm. This tests portable projection and result semantics; only
+the PostgreSQL rig measured SF1/SF10 I/O for this change.
+[Wheel smoke](../../../src/test/lakehouse/fixtures/embedded-package-check.py)
+
+Before recording a gain for another consumer, capture its selected fields,
+effective policy, reader revision, exact results, request classes and bytes.
+Collect alias-level measurements with their authorization and cache scope.
+[Join measurements](fixtures/sf10-gap/managed-semi-qualification.md)
+
 ## Embedded demonstration contract
 
 Use the same immutable Iceberg snapshot, projected IDs, physical layout
