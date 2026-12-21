@@ -1219,3 +1219,39 @@ fn validation_age_distinguishes_origin_evidence_from_incomplete_proof() {
         set_shadow(None);
     }
 }
+
+#[test]
+#[cfg(feature = "host-integration")]
+fn dropping_an_inflight_probe_invalidates_both_windows() {
+    let origin = source();
+    let shadow = ValidationAgeShadow::default();
+    set_shadow(Some(shadow.clone()));
+    let read = || open(&origin, "a", 42).get_range(KEY, 0, 8);
+    let expected = read().unwrap();
+    assert_eq!(read().unwrap(), expected);
+    let (entered, held) = std::sync::mpsc::channel();
+    origin.script(DATA, Answer::Hold(entered));
+    let handle = open(&origin, "a", 42);
+    handle.read(async {
+        let mut probe = Box::pin(handle.get_range_async(KEY, 0, 8));
+        let release = tokio::select! {
+            result = &mut probe => panic!("expected an inflight probe: {result:?}"),
+            release = tokio::task::spawn_blocking(move || held.recv_timeout(std::time::Duration::from_secs(5))) =>
+                release.unwrap().unwrap(),
+        };
+        drop(probe);
+        release.send(()).unwrap();
+        Ok(())
+    }).unwrap();
+    assert_eq!(read().unwrap(), expected);
+    assert_eq!(
+        shadow.stats(),
+        ValidationAgeStats {
+            probes: 3,
+            failures: 1,
+            inconclusive: 1,
+            ..Default::default()
+        }
+    );
+    set_shadow(None);
+}

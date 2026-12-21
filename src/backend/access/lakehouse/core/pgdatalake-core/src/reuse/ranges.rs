@@ -792,11 +792,10 @@ impl Lease {
     ) -> Result<Arc<str>, StorageError> {
         store::record(store::Event::Probe);
         crate::storage::delivery_record(|d| d.validation_probes += 1);
-        let observer = self
+        let observation = self
             .shadow
             .as_ref()
-            .and_then(validation_age::WeakShadow::upgrade);
-        let started = observer.as_ref().map(|_| std::time::Instant::now());
+            .and_then(|shadow| shadow.begin(self.id, self.len, &tag));
         let result = io
             .checked_range_evidence(key, 0, self.probe_bytes, &tag)
             .await
@@ -811,15 +810,8 @@ impl Lease {
                 }
                 Ok(())
             });
-        if let (Some(shadow), Some(start)) = (&observer, started) {
-            shadow.observe(
-                self.id,
-                self.len,
-                &tag,
-                start,
-                std::time::Instant::now(),
-                validation_age::ProbeOutcome::classify(&result),
-            );
+        if let Some(observation) = observation {
+            observation.finish(&result);
         }
         let result = result.map_err(|failure| failure.error);
         match &result {

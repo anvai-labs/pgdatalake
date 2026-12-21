@@ -53,8 +53,45 @@ pub struct ValidationAgeShadow(Arc<Mutex<Study>>);
 pub(super) struct WeakShadow(Weak<Mutex<Study>>);
 
 impl WeakShadow {
-    pub(super) fn upgrade(&self) -> Option<ValidationAgeShadow> {
-        self.0.upgrade().map(ValidationAgeShadow)
+    pub(super) fn begin(&self, id: [u8; 32], len: u64, tag: &Arc<str>) -> Option<ProbeObservation> {
+        Some(ProbeObservation {
+            shadow: ValidationAgeShadow(self.0.upgrade()?),
+            id,
+            len,
+            tag: tag.clone(),
+            start: Instant::now(),
+            outcome: ProbeOutcome::Inconclusive,
+        })
+    }
+}
+
+/// Dropping a pending read future is also a completed observation. Its
+/// outcome stays inconclusive unless the provider result has arrived.
+pub(super) struct ProbeObservation {
+    shadow: ValidationAgeShadow,
+    id: [u8; 32],
+    len: u64,
+    tag: Arc<str>,
+    start: Instant,
+    outcome: ProbeOutcome,
+}
+
+impl ProbeObservation {
+    pub(super) fn finish(mut self, result: &Result<(), crate::storage::RangeFailure>) {
+        self.outcome = ProbeOutcome::classify(result);
+    }
+}
+
+impl Drop for ProbeObservation {
+    fn drop(&mut self) {
+        self.shadow.observe(
+            self.id,
+            self.len,
+            &self.tag,
+            self.start,
+            Instant::now(),
+            self.outcome,
+        );
     }
 }
 

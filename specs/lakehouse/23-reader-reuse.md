@@ -1389,7 +1389,9 @@ count successful probes that each hypothetical window would skip.
 reported denial, object absence or a refused condition (HTTP 412), or a
 complete response proved a different length or strong validator.
 `inconclusive` counts other failed attempts, including cancellation before
-dispatch, transport errors and incomplete response proof.
+dispatch, abandonment of an in-flight request, transport errors and incomplete
+response proof. An observer attached when the probe starts records the attempt
+exactly once, including when the host drops the pending read.
 They earn no hit or conflict credit. Every failure discards both anchors. Overlapping samples
 that cannot use the preceding completed observation clear both windows and
 increment `overlaps`. The observer drops its history when a new key would
