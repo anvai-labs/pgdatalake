@@ -84,6 +84,8 @@
 #include "catalog/pg_type_d.h"
 #include "datatype/timestamp.h"
 #include "executor/executor.h"
+#include "miscadmin.h"
+
 #include "nodes/nodeFuncs.h"
 #include "optimizer/clauses.h"
 #include "optimizer/optimizer.h"
@@ -902,6 +904,72 @@ lakehouse_join_filter_pull(LakehouseJoinFilter *filter, TupleDesc desc)
 		filter->join_bound_done = true;
 	if (filter->join_bound_active && before_first_pull)
 		filter->bound_before_probe = true;
+}
+
+/*
+ * The task step of a face's scan loop.  Each face walks its own scan's tasks
+ * and opens the ones it keeps; at the three points where the filter has a say
+ * it asks here, so the rule and the skipped-task count are written once.  A
+ * scan without a filter keeps every task.
+ */
+bool
+lakehouse_join_filter_keeps_task(LakehouseJoinFilter *filter, uint64 task)
+{
+	ScanSession *session;
+	LakehouseJoinFilterShared *shared;
+
+	if (filter == NULL || !filter->join_bound_active)
+		return true;
+	session = filter->face->session_of(filter->node);
+	shared = filter->face->shared_of(filter->node);
+	if (pg_datalake_join_keeps_task(session, task))
+		return true;
+	pg_atomic_fetch_add_u64(&shared->join_files_skipped, 1);
+	return false;
+}
+
+/* One ask of the core covers at most this many tasks of a serial scan. */
+#define LAKEHOUSE_JOIN_TASK_WINDOW 128
+
+bool
+lakehouse_join_filter_next_tasks(LakehouseJoinFilter *filter, ScanSession *session,
+								 uint64 *task, uint64 task_count)
+{
+	uint64		end;
+	uint64		next;
+
+	if (filter == NULL || !filter->join_bound_active)
+		return true;
+	end = *task + Min(task_count - *task, LAKEHOUSE_JOIN_TASK_WINDOW);
+	next = pg_datalake_join_next_task_before(session, *task, end);
+
+	CHECK_FOR_INTERRUPTS();
+
+	filter->join_files_skipped += next - *task;
+	*task = next;
+	return !(next == end && end < task_count);
+}
+
+bool
+lakehouse_join_filter_retry_unpruned(LakehouseJoinFilter *filter,
+									 bool row_groups_pruned)
+{
+	if (filter == NULL || !filter->preserve_first_slot ||
+		!filter->join_bound_active ||
+		!(filter->join_files_skipped || row_groups_pruned))
+		return false;
+
+	/*
+	 * A serial hash join may peek at this scan and skip its entire sibling on
+	 * EOF.  If pruning hid every visible slot, the ordinary scan decides
+	 * emptiness: the face reads again with no bound, and never prunes this
+	 * scan again.
+	 */
+	filter->preserve_first_slot = false;
+	filter->join_bound_active = false;
+	filter->join_retired = true;
+	filter->join_retried_unpruned = true;
+	return true;
 }
 
 /*

@@ -39,6 +39,7 @@
 #include "utils/lsyscache.h"
 #include "utils/rel.h"
 
+#include "join_filter.h"
 #include "lakehouse.h"
 #include "lakehouse_fdw.h"
 #include "lakehouse_tableam.h"
@@ -64,6 +65,7 @@ static bool lakehouse_managed_scan_registered = false;
 typedef struct LakehouseManagedShared
 {
 	pg_atomic_uint32 next_task;
+	LakehouseJoinFilterShared join; /* the runtime join filter's block */
 	Size		plan_len;
 	char		plan[FLEXIBLE_ARRAY_MEMBER];
 } LakehouseManagedShared;
@@ -77,7 +79,14 @@ typedef struct LakehouseManagedScanState
 	bool		explain_only;
 	bool		cut_candidate;
 
+	/*
+	 * The runtime join filter (join_filter.c): this scan is the build of an
+	 * eligible hash join, the probe of one or more, or neither.
+	 */
+	LakehouseJoinFilter join;
+
 	/* parallel execution (spec 22 follow-up Slice 2) */
+
 	LakehouseManagedShared *shared; /* DSM state, once the plan is parallel */
 	char	   *plan_json;		/* leader: its exported plan */
 
@@ -761,6 +770,126 @@ lakehouse_managed_plan_custom_path(PlannerInfo *root,
 	return &cscan->scan.plan;
 }
 
+/*
+ * The managed face's plug for the runtime join filter (join_filter.c).
+ *
+ * The filter itself, its eligibility rules and the reasons its pruning cannot
+ * change a result live once, in join_filter.c, for both table faces.  This
+ * answers, for a managed CustomScan, what that module asks a face: which of
+ * its scans take part, and how to reach a scan's filter, relation, session
+ * and shared block.  The scan's tasks are walked by the access method
+ * (lakehouse_scan_getnextslot), which asks the filter through the descriptor
+ * this plug arms at the open.
+ */
+static bool
+managed_owns(PlanState *node)
+{
+	return lakehouse_is_managed_scan(node);
+}
+
+/*
+ * A managed scan that may take part reads a plain base of its table: never
+ * one under row security, whose policy a hidden row would not evaluate, and
+ * never one with state only the leader can see.  It asks
+ * lakehouse_table_needs_serial_read, the ExecutorRun hook's rule: rows this
+ * transaction staged, tombstones, a truncate intent, a staged-mode read and
+ * a capture-bound cut.  The plug takes that rule whole, by design.  Whether
+ * pruning is sound beside an overlay or a certified pin is not proved; the
+ * plug widens only with a test.  A scan already observed as the build of a
+ * join is no probe.
+ */
+static bool
+managed_may_take_part(PlanState *node)
+{
+	LakehouseManagedScanState *state = (LakehouseManagedScanState *) node;
+	Relation	rel = state->css.ss.ss_currentRelation;
+
+	return rel != NULL &&
+		!rel->rd_rel->relrowsecurity &&
+		state->join.build_hook == NULL &&
+		!lakehouse_table_needs_serial_read(RelationGetRelid(rel));
+}
+
+static LakehouseJoinFilter *
+managed_filter_of(PlanState *node)
+{
+	return &((LakehouseManagedScanState *) node)->join;
+}
+
+static Relation
+managed_relation_of(PlanState *node)
+{
+	return ((CustomScanState *) node)->ss.ss_currentRelation;
+}
+
+static Index
+managed_scanrelid_of(PlanState *node)
+{
+	return ((CustomScan *) node->plan)->scan.scanrelid;
+}
+
+/*
+ * The probe's own restriction: every column this scan projects is of a type
+ * the filter converts without a user-defined function.  A scan projects
+ * every column of its table unless the plan names the ones it reads.
+ */
+static bool
+managed_columns_native(PlanState *node)
+{
+	LakehouseManagedScanState *state = (LakehouseManagedScanState *) node;
+	TupleDesc	desc = RelationGetDescr(state->css.ss.ss_currentRelation);
+
+	for (int i = 0; i < desc->natts; i++)
+	{
+		if ((state->projection_attrs == NIL ||
+			 list_member_int(state->projection_attrs, i + 1)) &&
+			!lakehouse_join_filter_column_native(TupleDescAttr(desc, i)->atttypid))
+			return false;
+	}
+	return true;
+}
+
+/*
+ * Whether every projected column converts losslessly is the admission of a
+ * complete serial integer build, whose set coverage skips gaps a range would
+ * read: a gap can hold a conversion error the range would have raised.  The
+ * foreign face proves it against its open probe (fdw_stats.c).  This face
+ * has no such proof, so it never offers a set and prunes by range only.
+ */
+static bool
+managed_projection_exact(PlanState *node, TupleDesc desc)
+{
+	return false;
+}
+
+/* The session of the open scan; NULL before the open. */
+static ScanSession *
+managed_session_of(PlanState *node)
+{
+	return lakehouse_scan_session(((LakehouseManagedScanState *) node)->scan);
+}
+
+static LakehouseJoinFilterShared *
+managed_shared_of(PlanState *node)
+{
+	LakehouseManagedScanState *state = (LakehouseManagedScanState *) node;
+
+	return state->shared == NULL ? NULL : &state->shared->join;
+}
+
+static const LakehouseJoinFilterFace managed_join_face = {
+	.name = "managed",
+	.owns = managed_owns,
+	.may_take_part = managed_may_take_part,
+	.filter_of = managed_filter_of,
+	.relation_of = managed_relation_of,
+	.scanrelid_of = managed_scanrelid_of,
+	.columns_native = managed_columns_native,
+	.projection_exact = managed_projection_exact,
+	.session_of = managed_session_of,
+	.shared_of = managed_shared_of,
+};
+
 static Node *
 lakehouse_managed_create_scan_state(CustomScan *cscan)
 {
@@ -769,7 +898,10 @@ lakehouse_managed_create_scan_state(CustomScan *cscan)
 	NodeSetTag(state, T_CustomScanState);
 	state->css.flags = cscan->flags;
 	state->css.methods = &lakehouse_managed_exec_methods;
+	lakehouse_join_filter_set_scan(&state->join, &managed_join_face,
+								   &state->css.ss.ps);
 	return (Node *) state;
+
 }
 
 static void
@@ -843,6 +975,7 @@ lakehouse_managed_scan_next(ScanState *node)
 															  state->projection_attrs,
 															  state->shared->plan,
 															  &state->shared->next_task);
+		lakehouse_scan_set_join_filter(state->scan, &state->join);
 	}
 
 	if (state->scan == NULL)
@@ -889,9 +1022,11 @@ lakehouse_managed_rescan_custom_scan(CustomScanState *node)
 {
 	LakehouseManagedScanState *state = (LakehouseManagedScanState *) node;
 
+	lakehouse_join_filter_rescan(&state->join);
 	if (state->scan != NULL)
 		table_rescan(state->scan, NULL);
 	ExecScanReScan(&node->ss);
+
 }
 
 static void
@@ -928,6 +1063,18 @@ lakehouse_managed_explain_custom_scan(CustomScanState *node,
 							   (int64) files_examined, es);
 		ExplainPropertyInteger("Lakehouse Files Pruned", NULL,
 							   (int64) files_pruned, es);
+		if (state->join.join_deps != NIL)
+		{
+			ExplainPropertyUInteger("Iceberg observed join keys", NULL,
+									state->join.observed_build_keys, es);
+			ExplainPropertyBool("Iceberg completed join bound",
+								state->join.join_bound_active, es);
+			ExplainPropertyUInteger("Iceberg files skipped by join", NULL,
+									state->join.join_files_skipped, es);
+			ExplainPropertyBool("Iceberg retried empty bound probe",
+								state->join.join_retried_unpruned, es);
+		}
+
 	}
 }
 
@@ -993,6 +1140,7 @@ lakehouse_managed_initialize_dsm(CustomScanState *node,
 		shared->plan[0] = '\0';
 	pg_atomic_init_u32(&shared->next_task, 0);
 	state->shared = shared;
+	lakehouse_join_filter_dsm_init(&state->join, &shared->join);
 	lakehouse_scan_set_claim(state->scan, &shared->next_task);
 }
 
@@ -1015,6 +1163,7 @@ lakehouse_managed_reinitialize_dsm(CustomScanState *node,
 	lakehouse_managed_check_parallel(state);
 	pg_atomic_write_u32(&shared->next_task, 0);
 	state->shared = shared;
+	lakehouse_join_filter_dsm_init(&state->join, &shared->join);
 	lakehouse_scan_set_claim(state->scan, &shared->next_task);
 }
 
@@ -1049,8 +1198,13 @@ lakehouse_managed_initialize_worker(CustomScanState *node,
 {
 	LakehouseManagedScanState *state = (LakehouseManagedScanState *) node;
 
-	state->shared = (LakehouseManagedShared *) coordinate;
+	LakehouseManagedShared *shared = (LakehouseManagedShared *) coordinate;
+
+	state->shared = shared;
+	lakehouse_join_filter_dsm_worker(&state->join, &shared->join);
+
 	/* the worker's scan is built from the leader's plan at the first fetch */
+
 }
 
 /*
@@ -1068,6 +1222,7 @@ lakehouse_managed_shutdown(CustomScanState *node)
 {
 	LakehouseManagedScanState *state = (LakehouseManagedScanState *) node;
 
+	lakehouse_join_filter_dsm_shutdown(&state->join);
 	if (state->scan != NULL)
 		lakehouse_scan_set_claim(state->scan, NULL);
 	state->shared = NULL;
@@ -1084,6 +1239,7 @@ lakehouse_is_managed_scan(PlanState *node)
 /*
  * Open the leader's read of this node's table, in the executor's query
  * context: it lives until the executor ends, and the scan is released with
+ *
  * it should an ERROR discard the plan before EndCustomScan.  Three callers
  * reach it, and the ExecutorRun hook keeps the parallel section out of only
  * its own: BeginCustomScan and the first fetch also run for a statement
@@ -1104,7 +1260,10 @@ lakehouse_managed_open_scan(LakehouseManagedScanState *state, EState *estate)
 													  estate->es_snapshot,
 													  state->pred_json,
 													  state->projection_attrs, state->cut_candidate);
+	lakehouse_scan_set_join_filter(state->scan, &state->join);
+
 	MemoryContextSwitchTo(oldcxt);
+
 }
 
 /*
@@ -1399,6 +1558,12 @@ install_lakehouse_managed_scan(void)
 	if (!lakehouse_managed_scan_registered)
 	{
 		RegisterCustomScanMethods(&lakehouse_managed_scan_methods);
+
+		/*
+		 * The runtime join filter takes this face's scans from the first
+		 * statement on; registering twice is a no-op there.
+		 */
+		lakehouse_join_filter_register(&managed_join_face);
 		lakehouse_managed_scan_registered = true;
 	}
 	prev_set_rel_pathlist_hook = set_rel_pathlist_hook;

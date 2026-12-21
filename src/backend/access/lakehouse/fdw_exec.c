@@ -557,11 +557,8 @@ lakehouse_IterateForeignScan(ForeignScanState *node)
 
 					if (claimed >= state->task_count)
 						return ExecClearTuple(slot);
-					if (state->join.join_bound_active &&
-						!pg_datalake_join_keeps_task(state->session, claimed))
+					if (!lakehouse_join_filter_keeps_task(&state->join, claimed))
 					{
-						pg_atomic_fetch_add_u64(&state->shared->join.join_files_skipped,
-												1);
 						CHECK_FOR_INTERRUPTS();
 						continue;
 					}
@@ -571,32 +568,21 @@ lakehouse_IterateForeignScan(ForeignScanState *node)
 			}
 			else
 			{
-				if (state->join.join_bound_active)
-				{
-					uint64		end = state->current_task + Min(state->task_count - state->current_task, 128);
-					uint64		next = pg_datalake_join_next_task_before(state->session, state->current_task, end);
-
-					CHECK_FOR_INTERRUPTS();
-
-					state->join.join_files_skipped += next - state->current_task;
-					state->current_task = next;
-					if (next == end && end < state->task_count)
-						continue;
-				}
+				/*
+				 * The filter moves the scan past the tasks the completed
+				 * bounds drop; a window that ended with tasks after it is not
+				 * the end of the scan.
+				 */
+				if (!lakehouse_join_filter_next_tasks(&state->join, state->session,
+													  &state->current_task,
+													  state->task_count))
+					continue;
 				if (state->current_task >= state->task_count)
 				{
-					/*
-					 * A serial hash join may peek at this scan and skip its
-					 * entire sibling on EOF. If pruning hid every visible
-					 * slot, let the ordinary pinned scan decide emptiness.
-					 */
-					if (state->join.preserve_first_slot && state->join.join_bound_active &&
-						(state->join.join_files_skipped || state->groups_pruned))
+					if (lakehouse_join_filter_retry_unpruned(&state->join,
+															 state->groups_pruned != 0))
 					{
 						state->empty_probe_retried = true;
-						state->join.preserve_first_slot = false;
-						state->join.join_bound_active = false;
-						state->join.join_retired = true;
 						pg_datalake_scan_file_open_rewind(state->session);
 						state->current_task = 0;
 						CHECK_FOR_INTERRUPTS();

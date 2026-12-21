@@ -518,7 +518,7 @@ The stock and fork PostgreSQL adapters observe existing inner and semi hash
 builds. The administrator switch `lakehouse.join_key_pruning` defaults to
 `on`. Either that switch or `lakehouse.rowgroup_pruning` set to `off`
 disables attachment. The adapter does no extra scan to produce keys.
-Managed base-plus-overlay cuts still require a separate proof.
+Managed base-plus-overlay cuts still require a separate proof; until they have one, a managed scan takes part only as a plain base read.
 
 2026-12-20 · The filter moved to `join_filter.c`, one module for both table
 faces; `join_bound.c` is now the foreign face's plug and answers for its own
@@ -528,7 +528,7 @@ below are unchanged.
 [Event scope and training features](../19-query-shape-taxonomy-and-cost-model.md#reader-event-and-training-columns)
 
 - **Admission.** Require SELECT with no modifying CTE, row marks or role
-  dependency. Both ends are lakehouse foreign scans, enrolled or unscoped,
+  dependency. Both ends are lakehouse scans, enrolled or unscoped,
   without row security or `checkAsUser`. The build can use an external or
   InitPlan parameter. Only a Gather's generated rescan dependency is allowed
   on a parallel probe. Require native probe input types, plain column or

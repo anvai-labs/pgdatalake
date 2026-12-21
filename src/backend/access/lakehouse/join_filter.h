@@ -151,6 +151,10 @@ struct LakehouseJoinFilter
 	bool		probe_started;
 	bool		join_bound_active;
 	bool		preserve_first_slot;
+	bool		join_retried_unpruned;	/* an empty probe that owed its first
+										 * row was read again without the
+										 * bound */
+
 	LakehouseJoinFilterSlot local_filters[LAKEHOUSE_JOIN_FILTERS_MAX];
 };
 
@@ -175,5 +179,33 @@ extern void lakehouse_join_filter_dsm_init(LakehouseJoinFilter *filter,
 extern void lakehouse_join_filter_dsm_worker(LakehouseJoinFilter *filter,
 											 LakehouseJoinFilterShared *shared);
 extern void lakehouse_join_filter_dsm_shutdown(LakehouseJoinFilter *filter);
+
+/*
+ * The task step of a face's scan loop.  A face walks its scan's tasks itself
+ * and asks these at the three points where the filter has a say; the decision
+ * and the skipped-task count live here, once.  A scan without a filter (NULL)
+ * keeps every task.
+ */
+
+/* May a parallel scan read the task it just claimed? */
+extern bool lakehouse_join_filter_keeps_task(LakehouseJoinFilter *filter, uint64 task);
+
+/*
+ * A serial scan is at *task of task_count.  The filter moves it past the
+ * tasks of one window that the completed bounds drop, and returns false when
+ * the window ended and tasks remain: the face asks again.
+ */
+extern bool lakehouse_join_filter_next_tasks(LakehouseJoinFilter *filter,
+											 ScanSession *session,
+											 uint64 *task, uint64 task_count);
+
+/*
+ * A serial scan reached its end while it still owes its first row (a serial
+ * probe under intermediate hash joins: a sibling build must not be skipped on
+ * an empty read that pruning caused).  Returns true when the face must read
+ * the scan again without pruning; the filter then retires for the pass.
+ */
+extern bool lakehouse_join_filter_retry_unpruned(LakehouseJoinFilter *filter,
+												 bool row_groups_pruned);
 
 #endif							/* LAKEHOUSE_JOIN_FILTER_H */

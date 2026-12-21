@@ -230,6 +230,14 @@ extern bool lakehouse_table_needs_serial_read(Oid relid);
 extern void lakehouse_managed_rel_size(PlannerInfo *root, RelOptInfo *rel,
 									   RangeTblEntry *rte);
 extern void lakehouse_scan_set_claim(TableScanDesc scan, pg_atomic_uint32 *claim_next);
+
+/* join_filter.h: the runtime join filter a managed CustomScan's scan asks */
+struct LakehouseJoinFilter;
+
+/* NULL clears it */
+extern void lakehouse_scan_set_join_filter(TableScanDesc scan,
+										   struct LakehouseJoinFilter *filter);
+extern ScanSession *lakehouse_scan_session(TableScanDesc scan);
 extern TableScanDesc lakehouse_begin_managed_custom_scan(Relation rel,
 														 Snapshot snapshot,
 														 const char *pred_json,

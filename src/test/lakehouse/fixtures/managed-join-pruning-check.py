@@ -1,0 +1,602 @@
+#!/usr/bin/env python3
+"""The managed face takes the runtime join filter (managed ⇄ foreign parity, PR 3b).
+
+The tables, the fake origin and its delay knob are those of
+fdw-join-pruning-check.py, which this file loads as a module: none of that
+fixture's builders or helpers is written a second time.  Each table is read
+through a managed twin (USING lakehouse); four of them also through a foreign
+table, for the two faces mixed (case 6) and for the window case on both faces
+(case 11).  The filter is written once (join_filter.c); this pins that the
+managed face's plug and the access method's task loop give it what the foreign
+executor gives it, and decline where the managed lifecycle asks.
+
+Pins (the numbers are those of the comments in exercise()):
+  1.  A parallel hash join over INT4: nine of the probe's twelve bounded
+      files lie outside the merged range and are not read in any process;
+      the leader's EXPLAIN shows the totals.
+  1b. With the leader out of the build and the probe, the workers alone
+      prune, and the leader's EXPLAIN shows their totals.
+  1c. Three participants each read one delayed build file: only the merged
+      range keeps all nine files of the probe.
+  2.  A serial hash join over INT4, both cross-width integer equalities and
+      DATE keys: pruned by range.  The managed face has no proof that every
+      projected column converts losslessly, so it offers no integer set: a
+      file inside the range that holds neither key is read, where the
+      foreign face skips it.  Two hash clauses from one build both apply,
+      and turning static row-group pruning off opts out.
+  2b. A managed twin whose column order differs from its file's: the read
+      and the bounds both go by column name, so it is pruned as the twin in
+      the file's order is.
+  3.  A two-level star join: two ranges AND on one probe.  JOIN_SEMI prunes;
+      JOIN_LEFT and JOIN_ANTI keep the ordinary scan.
+  4.  An InitPlan parameter on the build, in a serial plan.  The same query
+      in a parallel-aware plan that launches no worker is not pruned.  Empty
+      and all-NULL builds match nothing.
+  5.  A rescan: a serial one retires pruning; a Gather rescan re-arms it and
+      each pass skips its own files.
+  6.  The faces mixed: a managed probe over a foreign build, and the reverse.
+  7.  A cursor over a pruned plan.
+  8.  What the managed face declines, each scan read in full and answering
+      the same.  Through a managed CustomScan, each on a plan that is pruned
+      once the decline is gone: a row this transaction staged in either
+      table, a row it deleted (8a), row security (8c), a column of a
+      user-defined type (8d).  The same with or without the decline, since
+      its scan installs no base: a truncate intent (8a).  No CustomScan at
+      all: the staged write mode, on either side (8b).
+  9.  A serial plan that reads every column of a managed table uses the
+      access method's own sequential scan, which carries no filter: not
+      pruned.
+  10. A bound that hides every row of a probe which owes its first row: the
+      scan reads again without the bound, and the sibling build executes.
+  11. More tasks than one window of the task step (128), on both faces: a
+      serial scan that finds no kept task in a window asks again, and opens
+      nothing the bounds drop.
+"""
+
+import importlib.util
+import json
+import os
+import re
+import sys
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
+sys.path.insert(0, os.path.dirname(__file__))
+from publication_fixture import sql  # noqa: E402
+
+_spec = importlib.util.spec_from_file_location(
+    "fdw_join_pruning", Path(__file__).with_name("fdw-join-pruning-check.py"))
+pruning = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(pruning)
+
+MANAGED = "Custom Scan"
+FOREIGN = "Foreign Scan"
+COLUMNS = {
+    "fact": "d_date_sk int, item_sk bigint, sale_date date, amt int, pad text",
+    "dim_date": "d_date_sk int, d_date_sk_i8 bigint, d_date date, d_month int",
+    "dim_item": "i_item_sk bigint, i_item_sk_i4 int, i_cat int",
+    "fact2": "k int, v int",
+    "dim2": "k int",
+    "fact3": "k int, v int, w int",
+    "dim_throw": "k int, pad text",
+    "fact_wide": "k int, v int, w int",
+    "dim_wide": "k int, pad text",
+}
+# fact3's files: the keys of fact2's, each file bounded on k alone
+KEY_OF_FILE = {0: 250, 5: 250, 11: 250, 1: 450, 6: 450, 7: 450,
+               2: 950, 3: 950, 8: 950, 4: 1300, 9: 1300, 10: 1300}
+
+
+def extra_tables(root, db, objects):
+    """Two tables the pruning fixture does not have: fact3, every file
+    bounded on k and holding none of the build's key, and dim_throw, one key
+    (6001) outside every file of fact3."""
+    import pyarrow as pa
+    from uuid import uuid4
+
+    files = []
+    for f in range(12):
+        key = KEY_OF_FILE[f]
+        files.append((f"part-{f:02d}.parquet", [
+            pa.array([key] * 10 + [None] * 10, type=pa.int32()),
+            pa.array([f * 1000 + r for r in range(10)] + [f * 1000 + 10 + r for r in range(10)],
+                     type=pa.int32()),
+            pa.array([r % 7 for r in range(20)], type=pa.int32()),
+        ], ({1: pruning.enc_i32(key)}, {1: pruning.enc_i32(key)})))
+    tables = {
+        "fact3": ([pruning.fid("k", pa.int32(), 1), pruning.fid("v", pa.int32(), 2),
+                   pruning.fid("w", pa.int32(), 3)],
+                  [{"id": 1, "name": "k", "required": False, "type": "int"},
+                   {"id": 2, "name": "v", "required": False, "type": "int"},
+                   {"id": 3, "name": "w", "required": False, "type": "int"}], files),
+        "dim_throw": ([pruning.fid("k", pa.int32(), 1), pruning.fid("pad", pa.string(), 2)],
+                      [{"id": 1, "name": "k", "required": False, "type": "int"},
+                       {"id": 2, "name": "pad", "required": False, "type": "string"}],
+                      [("dt-0.parquet", [pa.array([6001], type=pa.int32()),
+                                         pa.array(["x"], type=pa.string())], None)]),
+    }
+    # fact_wide: three hundred files of one key each (file f holds key f), so a
+    # serial scan meets a second window of the task step; dim_wide holds two keys.
+    wide_files = [(f"part-{f:03d}.parquet",
+                   [pa.array([f, f], type=pa.int32()),
+                    pa.array([f * 10, f * 10 + 1], type=pa.int32()),
+                    pa.array([0, 1], type=pa.int32())],
+                   ({1: pruning.enc_i32(f)}, {1: pruning.enc_i32(f)})) for f in range(300)]
+    tables["fact_wide"] = ([pruning.fid("k", pa.int32(), 1), pruning.fid("v", pa.int32(), 2),
+                            pruning.fid("w", pa.int32(), 3)],
+                           [{"id": 1, "name": "k", "required": False, "type": "int"},
+                            {"id": 2, "name": "v", "required": False, "type": "int"},
+                            {"id": 3, "name": "w", "required": False, "type": "int"}], wide_files)
+    tables["dim_wide"] = ([pruning.fid("k", pa.int32(), 1), pruning.fid("pad", pa.string(), 2)],
+                          [{"id": 1, "name": "k", "required": False, "type": "int"},
+                           {"id": 2, "name": "pad", "required": False, "type": "string"}],
+                          [("dw-0.parquet", [pa.array([200, 250], type=pa.int32()),
+                                             pa.array(["a", "b"], type=pa.string())], None)])
+    for name, (fields, ice, files) in tables.items():
+        directory = root / name
+        directory.mkdir()
+        location = f"s3://warehouse/{db}/{name}"
+        pruning.write_iceberg_table(directory, location, uuid4(), fields, ice, files)
+        for path in directory.iterdir():
+            objects[f"/warehouse/{db}/{name}/{path.name}"] = path.read_bytes()
+        objects[f"/v1/enrolled/namespaces/{db}/tables/{name}"] = json.dumps({
+            "metadata-location": f"{location}/metadata.json",
+            "metadata": json.loads((directory / "metadata.json").read_bytes()),
+        }).encode()
+
+
+def scans(plan, node_type, relation):
+    return [n for n in pruning.iter_plans(plan)
+            if n.get("Node Type") == node_type and n.get("Relation Name") == relation]
+
+
+def one(plan, node_type, relation):
+    found = scans(plan, node_type, relation)
+    assert len(found) == 1, (relation, node_type, found)
+    return found[0]
+
+
+def pruned(plan):
+    """The scans a completed build bounds, as 'face:relation'."""
+    return sorted(f"{'managed' if n['Node Type'] == MANAGED else 'foreign'}:{n['Relation Name']}"
+                  for n in pruning.iter_plans(plan)
+                  if n.get("Node Type") in (MANAGED, FOREIGN)
+                  and n.get("Iceberg completed join bound") is True)
+
+
+def parallel_shapes(plan, label):
+    nodes = list(pruning.iter_plans(plan))
+    assert any(n["Node Type"] == "Hash Join" and n.get("Parallel Aware") for n in nodes), (label, plan)
+    gather = [n for n in nodes if n["Node Type"] == "Gather"]
+    assert gather and gather[0].get("Workers Launched", 0) >= 1, (label, plan)
+
+
+def exercise(db, directory):
+    objects, fact2_sum = pruning.build_tables(directory, db)
+    extra_tables(directory, db, objects)
+    delays = {}
+    with pruning.delayed_origins(objects, delays) as (endpoint, calls):
+        sql(db, f"""
+            CREATE EXTENSION lakehouse;
+            CREATE SERVER catalog FOREIGN DATA WRAPPER lakehouse_fdw OPTIONS
+                (endpoint '{endpoint}', warehouse 'smoke', s3_endpoint '{endpoint}');
+            CREATE USER MAPPING FOR CURRENT_USER SERVER catalog OPTIONS
+                (s3_access_key 'fixture', s3_secret_key 'fixture-secret');
+        """)
+        for name, columns in COLUMNS.items():
+            sql(db, f"CREATE TABLE {name} ({columns}) USING lakehouse WITH (write_mode='cow'); "
+                    f"SELECT lakehouse.attach_table('{name}', '{db}.{name}', 'catalog');")
+        for name in ("fact", "dim_date", "fact_wide", "dim_wide"):
+            sql(db, f"CREATE FOREIGN TABLE f_{name} ({COLUMNS[name]}) SERVER catalog "
+                    f"OPTIONS (table '{db}.{name}');")
+        sql(db, "ANALYZE")
+
+
+        ex = "EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, FORMAT JSON) "
+        # The foreign fixture's settings: estimates only, so small dimensions
+        # drive a real parallel hash build.
+        preload = "DO $$ BEGIN PERFORM lakehouse.version(); END $$; "
+        estimate = preload + "SET lakehouse.stats_source=dynamic; SET lakehouse.plan_rows_scale=128; "
+        parallel = estimate + (
+            "SET enable_nestloop = off; SET enable_mergejoin = off; "
+            "SET enable_parallel_hash = on; SET max_parallel_workers_per_gather = 2; "
+            "SET parallel_setup_cost = 0; SET parallel_tuple_cost = 0; "
+            "SET min_parallel_table_scan_size = 0; "
+        )
+        serial = estimate + (
+            "SET enable_nestloop = off; SET enable_mergejoin = off; "
+            "SET max_parallel_workers_per_gather = 0; "
+        )
+        assert sql(db, preload + "SHOW lakehouse.join_key_pruning") == "on"
+        off, on = "SET lakehouse.join_key_pruning = off; ", ""
+        serial_skipped = rescan_skipped = None
+        q_par = ("SELECT count(*), sum(f.amt), min(f.d_date_sk), max(f.d_date_sk) "
+
+                 "FROM fact f JOIN dim_date d ON f.d_date_sk = d.d_date_sk "
+                 "WHERE d.d_month IN (1, 2)")
+        want_par = "6|1566403|250|450"
+        dd = {f"/warehouse/{db}/dim_date/dd-0.parquet": 0.25,
+              f"/warehouse/{db}/dim_date/dd-1.parquet": 0.60}
+
+        # 1. Parallel Hash Join over INT4.  Each dim_date file is read by one
+        #    participant and the 450 file is the late producer: files 0, 1 and
+        #    5..11 lie outside the union [250, 450]; file 3 lies inside it.
+        calls.clear()
+        assert sql(db, parallel + off + q_par) == want_par
+        gets_off = pruning.count_data_gets(calls, db, "fact")
+        delays.update(dd)
+        try:
+            assert sql(db, parallel + on + q_par) == want_par, "parallel union lost rows"
+            par_plan = json.loads(sql(db, parallel + on + ex + q_par))[0]["Plan"]
+        finally:
+            delays.clear()
+        parallel_shapes(par_plan, "parallel")
+        node = one(par_plan, MANAGED, "fact")
+        assert node.get("Iceberg completed join bound") is True, node
+        assert node.get("Iceberg files skipped by join") == 9, node
+        assert "Iceberg sparse projection checks" not in node, node
+        calls.clear()
+        assert sql(db, parallel + on + q_par) == want_par
+        gets_on = pruning.count_data_gets(calls, db, "fact")
+        assert gets_on * 2 < gets_off, (gets_on, gets_off)
+
+        # 1b. The leader stays out of the build and the probe: the workers
+        #     alone prune, and the leader's EXPLAIN shows their totals.
+        delays.update(dd)
+        try:
+            no_leader = parallel + "SET parallel_leader_participation = off; "
+            assert sql(db, no_leader + on + q_par) == want_par
+            no_lead = json.loads(sql(db, no_leader + on + ex + q_par))[0]["Plan"]
+        finally:
+            delays.clear()
+        parallel_shapes(no_lead, "workers only")
+        node = one(no_lead, MANAGED, "fact")
+        assert node.get("Iceberg observed join keys") == 2, node
+        assert node.get("Iceberg completed join bound") is True, node
+        assert node.get("Iceberg files skipped by join") == 9, node
+
+        # 1c. Three participants read one delayed build file each: only the
+        #     merged range keeps all nine files of fact2.
+        q_union = "SELECT count(*), sum(f.v) FROM fact2 f JOIN dim2 d ON f.k = d.k WHERE d.k >= 250"
+        want_union = f"90|{fact2_sum}"
+        assert sql(db, parallel + off + q_union) == want_union
+        for path, delay in ((f"/warehouse/{db}/dim2/d2-0.parquet", 0.05),
+                            (f"/warehouse/{db}/dim2/d2-1.parquet", 0.20),
+                            (f"/warehouse/{db}/dim2/d2-2.parquet", 0.40)):
+            delays[path] = delay
+        try:
+            for _ in range(3):
+                assert sql(db, parallel + on + q_union) == want_union, ("three-way union lost rows",)
+            union_plan = json.loads(sql(db, parallel + on + ex + q_union))[0]["Plan"]
+            assert sql(db, parallel + "SET parallel_leader_participation = off; "
+                      + on + q_union) == want_union
+        finally:
+            delays.clear()
+        parallel_shapes(union_plan, "union")
+        node = one(union_plan, MANAGED, "fact2")
+        assert node.get("Iceberg completed join bound") is True, node
+        assert node.get("Iceberg files skipped by join") == 3, node
+
+        # 2. Serial Hash Join: INT4, both cross-width integer equalities, DATE.
+        #    A range keeps every file it overlaps: 9 of the 12 bounded files
+        #    of fact lie outside it, and file 3, inside it and holding
+        #    neither key, is read.  A serial hash join may pull the probe's
+        #    first row before its build ends.  That pull cannot use this
+        #    join's bound, and the query has no other, so the file it opens
+        #    is read unpruned: 8 or 9 are skipped.
+        for label, q, want in [
+            ("serial_int4", q_par, "6|1566403|250|450"),
+            ("serial_int4_eq_int8",
+             "SELECT count(*), sum(f.amt) FROM fact f JOIN dim_date d "
+             "ON f.d_date_sk = d.d_date_sk_i8 WHERE d.d_month IN (1, 2)",
+             "6|1566403"),
+            ("serial_int8_eq_int4",
+             "SELECT count(*), sum(f.amt) FROM fact f JOIN dim_item i "
+             "ON f.item_sk = i.i_item_sk_i4 WHERE i.i_cat = 10",
+             "14|1626783"),
+            ("serial_date",
+             "SELECT count(*), sum(f.amt), min(f.sale_date)::text, max(f.sale_date)::text "
+             "FROM fact f JOIN dim_date d ON f.sale_date = d.d_date "
+             "WHERE d.d_month IN (1, 2)",
+             "10|1578803|1969-07-10|1969-10-18"),
+        ]:
+
+            assert sql(db, serial + off + q) == want, label
+            calls.clear()
+            assert sql(db, serial + on + q) == want, label
+            if label in ("serial_int4", "serial_int4_eq_int8"):
+                assert ("GET", f"/warehouse/{db}/fact/part-03.parquet") in calls, (
+                    label, "a range keeps the file inside it")
+            node = one(json.loads(sql(db, serial + on + ex + q))[0]["Plan"], MANAGED, "fact")
+            assert node.get("Iceberg completed join bound") is True, (label, node)
+            assert node.get("Iceberg files skipped by join") in (8, 9), (label, node)
+            if label == "serial_int4":
+                serial_skipped = node["Iceberg files skipped by join"]
+
+
+        # Two hash clauses from one build: both hints apply.
+        multi = ("SELECT count(*), sum(f.amt) FROM fact f JOIN dim_date d "
+                 "ON f.d_date_sk = d.d_date_sk AND f.sale_date = d.d_date "
+                 "WHERE d.d_month IN (1,2)")
+        for label, gucs in (("serial", serial), ("parallel", parallel)):
+            assert sql(db, gucs + off + multi) == sql(db, gucs + multi) == "2|1554003", label
+            node = one(json.loads(sql(db, gucs + ex + multi))[0]["Plan"], MANAGED, "fact")
+            assert node.get("Iceberg completed join bound") is True, (label, node)
+            assert node.get("Iceberg observed join keys") == 4, (label, node)
+        # Turning off static row-group pruning opts out of runtime narrowing.
+        node = one(json.loads(sql(db, parallel + "SET lakehouse.rowgroup_pruning = off; "
+                              + ex + q_par))[0]["Plan"], MANAGED, "fact")
+        assert "Iceberg completed join bound" not in node, node
+
+        # 2b. A managed twin whose column order differs from its file's: the
+        #     read and the bounds both go by column name, so it is pruned as
+        #     the twin in the file's order is, and answers the same.
+        sql(db, "CREATE TABLE fact_ord (item_sk bigint, d_date_sk int, amt int, pad text, sale_date date) "
+                f"USING lakehouse WITH (write_mode='cow'); "
+                f"SELECT lakehouse.attach_table('fact_ord', '{db}.fact', 'catalog');")
+        q_ord = q_par.replace("fact f", "fact_ord f")
+        assert sql(db, serial + off + q_ord) == sql(db, serial + q_ord) == want_par
+        node = one(json.loads(sql(db, serial + ex + q_ord))[0]["Plan"], MANAGED, "fact_ord")
+        assert node.get("Iceberg completed join bound") is True, node
+        assert node.get("Iceberg files skipped by join") in (8, 9), node
+
+        # 3. A two-level star join: the upper key reaches fact through one
+        #    intermediate hash join, and the two ranges AND on one probe.
+        q_star = (
+            "SELECT count(*), sum(s.amt) "
+            "FROM (SELECT f.item_sk, f.amt FROM fact f "
+            "      JOIN dim_date d ON f.d_date_sk = d.d_date_sk "
+            "      WHERE d.d_month IN (1, 2)) s "
+            "JOIN dim_item i ON s.item_sk = i.i_item_sk "
+            "WHERE i.i_cat = 10"
+        )
+        for label, gucs, skipped in (("star_parallel", parallel, 11), ("star_serial", serial, 10)):
+            fixed = gucs + "SET join_collapse_limit = 1; "
+            assert sql(db, fixed + off + q_star) == sql(db, fixed + q_star) == "2|1554003", label
+            plan = json.loads(sql(db, fixed + ex + q_star))[0]["Plan"]
+            node = one(plan, MANAGED, "fact")
+            assert node.get("Iceberg completed join bound") is True, (label, node)
+            assert node.get("Iceberg files skipped by join") >= skipped, (label, node)
+
+        # JOIN_SEMI prunes; LEFT and ANTI keep the ordinary scan.
+        q_semi = ("SELECT count(*), sum(f.amt) FROM fact f "
+                  "WHERE EXISTS (SELECT 1 FROM dim_date d "
+                  "              WHERE d.d_date_sk = f.d_date_sk AND d.d_month = 1)")
+        assert sql(db, parallel + off + q_semi) == sql(db, parallel + q_semi) == "3|781201"
+        semi = json.loads(sql(db, parallel + ex + q_semi))[0]["Plan"]
+        assert any(n.get("Join Type") == "Semi" for n in pruning.iter_plans(semi)), semi
+        assert pruned(semi) == ["managed:fact"], semi
+        for label, q in [
+            ("left", "SELECT count(*), count(d.d_date_sk) FROM fact f "
+                     "LEFT JOIN dim_date d ON f.d_date_sk = d.d_date_sk AND d.d_month = 1"),
+            ("anti", "SELECT count(*) FROM fact f "
+                     "WHERE NOT EXISTS (SELECT 1 FROM dim_date d "
+                     "                  WHERE d.d_date_sk = f.d_date_sk AND d.d_month = 1)"),
+        ]:
+            want = sql(db, parallel + off + q)
+            assert sql(db, parallel + q) == want, (label, want)
+            assert pruned(json.loads(sql(db, parallel + ex + q))[0]["Plan"]) == [], label
+
+        # 4. An InitPlan parameter on the build scan, in a serial plan.
+        q_init = ("SELECT count(*), sum(f.amt) FROM fact f "
+                  "JOIN dim_date d ON f.d_date_sk = d.d_date_sk "
+                  "WHERE d.d_month = (SELECT min(d_month) FROM dim_date WHERE d_month > 0)")
+        assert sql(db, serial + off + q_init) == sql(db, serial + q_init) == "3|781201"
+        init_plan = json.loads(sql(db, serial + ex + q_init))[0]["Plan"]
+        assert pruned(init_plan) == ["managed:fact"], init_plan
+        # A parallel-aware plan that runs without its workers is not pruned:
+        # here the init plan holds a managed read, which keeps the whole
+        # statement out of parallel mode, and without shared memory one
+        # process's build is no complete build.
+        assert sql(db, parallel + q_init) == "3|781201"
+        no_workers = json.loads(sql(db, parallel + ex + q_init))[0]["Plan"]
+        assert all(n.get("Workers Launched", 0) == 0 for n in pruning.iter_plans(no_workers)
+                   if n["Node Type"] == "Gather"), no_workers
+        assert pruned(no_workers) == [], no_workers
+
+        # Empty and all-NULL builds match nothing.
+        for pred in ("d.d_month = -1", "d.d_month = 3"):
+            empty = ("SELECT count(*) FROM fact f JOIN dim_date d ON f.d_date_sk = d.d_date_sk "
+                     f"WHERE {pred}")
+            for gucs in (parallel, serial):
+                assert sql(db, gucs + off + empty) == sql(db, gucs + empty) == "0", pred
+
+        # 5. Each pass of a rescan must use its own parameter's keys.
+        q_rescan = (
+            "SELECT m.mo, r.tot FROM (VALUES (1), (2)) m(mo) CROSS JOIN LATERAL ("
+            "  SELECT coalesce(sum(f.amt), 0) AS tot FROM fact f "
+            "  JOIN dim_date d ON f.d_date_sk = d.d_date_sk "
+            "  WHERE d.d_month = (SELECT m.mo OFFSET 0) LIMIT 1) r ORDER BY m.mo"
+        )
+        want_rescan = "1|781201\n2|785202"
+        for label, gucs in (("serial", serial), ("parallel", parallel)):
+            gucs += "SET enable_material=off; "
+            assert sql(db, gucs + off + q_rescan) == want_rescan, label
+            assert sql(db, gucs + q_rescan) == want_rescan, label
+            plan = json.loads(sql(db, gucs + ex + q_rescan))[0]["Plan"]
+            node = one(plan, MANAGED, "fact")
+            if label == "parallel":
+                parallel_shapes(plan, "rescan")
+                assert node.get("Iceberg completed join bound") is True, node
+                assert node.get("Iceberg files skipped by join") == 22, node
+                assert node.get("Iceberg observed join keys") == 2, node
+                rescan_skipped = node["Iceberg files skipped by join"]
+
+                assert any(n["Node Type"] == "Gather" and n["Actual Loops"] == 2
+                           for n in pruning.iter_plans(plan)), plan
+            else:
+                # A serial rescan retires pruning for the rest of the scan.
+                assert node.get("Iceberg completed join bound") is False, ("rescan must retire", node)
+
+        # 6. The faces mixed: the filter is written once, so a build of one
+        #    face bounds a probe of the other.
+        for label, q, expected in (
+                ("managed probe, foreign build", q_par.replace("dim_date d", "f_dim_date d"),
+                 ["managed:fact"]),
+                ("foreign probe, managed build", q_par.replace("fact f", "f_fact f"),
+                 ["foreign:f_fact"])):
+            assert sql(db, serial + off + q) == sql(db, serial + q) == want_par, label
+            plan = json.loads(sql(db, serial + ex + q))[0]["Plan"]
+            assert pruned(plan) == expected, (label, plan)
+
+        # 7. A cursor over a pruned plan answers the same.
+        cursor = "BEGIN; DECLARE c CURSOR FOR " + q_par + "; FETCH ALL c; CLOSE c; COMMIT;"
+        assert sql(db, serial + cursor) == sql(db, serial + off + cursor) == want_par
+
+        # 8. What the managed face declines.  The query is one whose managed
+        #    probe is pruned (case 2); each decline is read in full.  A
+        #    statement that opens a transaction leaves it for ROLLBACK.
+        def declined(label, q, before="", probe=("fact",)):
+            end = "; ROLLBACK;" if before else ""
+            want = sql(db, serial + off + before + q + end)
+            assert sql(db, serial + before + q + end) == want, (label, want)
+            plan = json.loads(sql(db, serial + before + ex + q + end))[0]["Plan"]
+            # the plan reads the probe through the CustomScan that carries the filter
+            assert any(scans(plan, MANAGED, name) for name in probe), (label, plan)
+            assert pruned(plan) == [], (label, plan)
+
+
+        # 8a. A row this transaction staged or deleted, in either table, or a
+        #     truncate this transaction: state only the leader can see.
+        declined("a staged row in the probe", q_par,
+                 "BEGIN; INSERT INTO fact VALUES (950, 2010, '1970-01-01', 1, 'x'); ")
+        declined("a staged row in the build", q_par,
+                 "BEGIN; INSERT INTO dim_date VALUES (950, 950, '1970-01-01', 1); ")
+        declined("a deleted row in the probe", q_par,
+                 "BEGIN; DELETE FROM fact WHERE d_date_sk = 250; ")
+        declined("a truncate of the probe's table", q_par, "BEGIN; TRUNCATE fact; ")
+
+        # 8b. The staged write mode, on either side.  A table of that mode is
+        #     no managed CustomScan here: the planner hook leaves it the
+        #     access method's own sequential scan, which carries no filter.  So
+        #     a build of that mode is no build, and the probe is read in full;
+        #     a probe of that mode is not pruned.
+        sql(db, f"CREATE TABLE dim_staged (d_date_sk int, d_date_sk_i8 bigint, d_date date, d_month int) "
+                f"USING lakehouse WITH (write_mode='staged'); "
+                f"SELECT lakehouse.attach_table('dim_staged', '{db}.dim_staged', 'catalog'); "
+                "INSERT INTO dim_staged VALUES (250, 250, '1969-07-10', 1), (450, 450, '1969-10-18', 2);")
+        declined("staged write mode, the build", q_par.replace("dim_date d", "dim_staged d"))
+        assert sql(db, serial + off + q_par.replace("dim_date d", "dim_staged d")) == want_par
+        sql(db, f"CREATE TABLE fact_staged (d_date_sk int, item_sk bigint, sale_date date, "
+                f"amt int, pad text) USING lakehouse WITH (write_mode='staged'); "
+                f"SELECT lakehouse.attach_table('fact_staged', '{db}.fact_staged', 'catalog'); "
+                "INSERT INTO fact_staged VALUES (250, 2010, '1970-01-01', 5, 'x'), "
+                "(450, 2011, '1970-01-02', 7, 'y'), (999, 2012, '1970-01-03', 11, 'z');")
+        q_staged = q_par.replace("fact f", "fact_staged f")
+        assert sql(db, serial + off + q_staged) == "2|12|250|450"
+        assert sql(db, serial + q_staged) == "2|12|250|450"
+        staged_plan = json.loads(sql(db, serial + ex + q_staged))[0]["Plan"]
+        assert len(scans(staged_plan, "Seq Scan", "fact_staged")) == 1, staged_plan
+        assert pruned(staged_plan) == [], staged_plan
+
+
+        # 8c. Row security: a policy is not evaluated on a hidden row.
+        sql(db, "ALTER TABLE fact ENABLE ROW LEVEL SECURITY; CREATE POLICY jp_all ON fact USING (true)")
+        declined("row security", q_par)
+        sql(db, "DROP POLICY jp_all ON fact; ALTER TABLE fact DISABLE ROW LEVEL SECURITY;")
+
+
+        # 8d. A column of a type that is not built in can run its declared
+        #     input function while a row is converted.
+        sql(db, "CREATE DOMAIN jp_dom AS int; "
+                f"CREATE TABLE fact_dom (d_date_sk int, item_sk bigint, sale_date date, amt jp_dom, pad text) "
+                f"USING lakehouse WITH (write_mode='cow'); "
+                f"SELECT lakehouse.attach_table('fact_dom', '{db}.fact', 'catalog');")
+        declined("user-defined column type",
+                 q_par.replace("fact f", "fact_dom f").replace("sum(f.amt)", "sum(f.amt::int)"),
+                 probe=("fact_dom",))
+
+        # Each decline is gone and the same plan is pruned again.
+        assert pruned(json.loads(sql(db, serial + ex + q_par))[0]["Plan"]) == ["managed:fact"]
+
+        # 9. A read of every column of a managed table is the access
+        #    method's own sequential scan in a serial plan.  It carries no
+        #    filter: it is read in full and answers the same.
+        full = json.loads(sql(db, serial + ex + q_union))[0]["Plan"]
+        assert len(scans(full, "Seq Scan", "fact2")) == 1, full
+        assert pruned(full) == [], full
+        assert sql(db, serial + q_union) == want_union
+
+        # 10. A sibling build must still execute when a bound hides every
+        #     probe row.  The upper join builds dim_throw, whose one key lies
+        #     outside every file of fact3; the lower join, peeking at its
+        #     outer before it builds the grouped sibling, would take the
+        #     pruned scan for an empty table.  The probe owes its first row
+        #     and reads again without the bound.
+        guarded = ("SELECT f.v, g.m FROM (fact3 f JOIN (SELECT k, max(k) AS m FROM dim2 GROUP BY k) g "
+                   "ON f.k = g.k) JOIN dim_throw d ON f.k = d.k")
+        fixed = serial + "SET join_collapse_limit = 1; SET enable_hashagg = off; "
+        assert sql(db, fixed + off + guarded) == sql(db, fixed + guarded) == ""
+        guarded_plan = json.loads(sql(db, fixed + ex + guarded))[0]["Plan"]
+        node = one(guarded_plan, MANAGED, "fact3")
+        assert node.get("Iceberg files skipped by join") == 12, node
+        assert node.get("Iceberg retried empty bound probe") is True, node
+        assert node.get("Iceberg completed join bound") is False, node
+        assert any(n["Node Type"] == "Aggregate" and n["Actual Loops"] == 1
+
+                   for n in pruning.iter_plans(guarded_plan)), guarded_plan
+
+
+        # 11. More tasks than one window of the task step (128): a serial
+        #     scan that finds no kept task in a window asks again, and opens
+        #     nothing that the bounds drop, on either face.  The build holds
+        #     keys 200 and 250 of three hundred single-key files: the first
+        #     window is passed completely, and the task after it is dropped
+        #     too.  At the tables' own size the planner makes the wide table
+        #     the probe; the row scale the other cases use would make it the
+        #     build instead (a hash of a few scaled rows fits in work_mem).
+        #     A serial hash join may pull the probe's first
+        #     row before its build ends.  That pull cannot use the join's
+        #     own bound, so the file it opens (part-000) is read unpruned.
+        #     The managed face prunes by range: 249 files
+        #     lie outside [200, 250], and with file 0 opened early 248 are
+        #     skipped.  The foreign face admits the two-key build as a set and
+        #     skips every file but the two that hold a key: 297.
+        wide_opened = {}
+        wide_skipped = {"managed": (248, 249), "foreign": (297, 298)}
+        wide_settings = (preload + "SET lakehouse.stats_source=dynamic; "
+                         "SET enable_nestloop = off; SET enable_mergejoin = off; "
+                         "SET max_parallel_workers_per_gather = 0; ")
+        for label, node_type, relation, wide in (
+                ("managed", MANAGED, "fact_wide",
+                 "SELECT count(*), sum(f.v) FROM fact_wide f JOIN dim_wide d ON f.k = d.k"),
+                ("foreign", FOREIGN, "f_fact_wide",
+                 "SELECT count(*), sum(f.v) FROM f_fact_wide f JOIN f_dim_wide d ON f.k = d.k")):
+            want_wide = sql(db, wide_settings + off + wide)
+            assert want_wide == "4|9002", (label, want_wide)
+            calls.clear()
+            assert sql(db, wide_settings + wide) == want_wide, label
+            opened = sorted(set(int(m.group(1)) for (mth, path) in calls if mth == "GET"
+                                for m in [re.search(r"/fact_wide/part-(\d+)\.parquet$", path)] if m))
+            assert opened == [f for f in opened if f == 0 or 200 <= f <= 250], (
+                label, "a task the bounds drop was opened", opened[:6])
+            assert 128 not in opened, (label, "the task after an empty window was opened without a decision",
+                                       opened[:6])
+            wide_node = one(json.loads(sql(db, wide_settings + ex + wide))[0]["Plan"], node_type, relation)
+            assert wide_node.get("Iceberg completed join bound") is True, (label, wide_node)
+            assert wide_node.get("Iceberg files skipped by join") in wide_skipped[label], (label, wide_node)
+            wide_opened[label] = len(opened)
+
+        print(json.dumps({
+            "case": "managed-join-pruning",
+            "parallel_fact_gets_off": gets_off,
+            "parallel_fact_gets_on": gets_on,
+            "parallel_files_skipped": one(par_plan, MANAGED, "fact").get("Iceberg files skipped by join"),
+            "union_files_skipped": one(union_plan, MANAGED, "fact2").get("Iceberg files skipped by join"),
+            "serial_files_skipped": serial_skipped,
+            "rescan_files_skipped": rescan_skipped,
+            "empty_probe_retried": True,
+            "wide_files_opened": wide_opened,
+
+            "all_checks_passed": True,
+        }), flush=True)
+
+
+if __name__ == "__main__":
+    db = f"mjp_{os.getpid()}"
+    sql("postgres", f"CREATE DATABASE {db} TEMPLATE template0 ENCODING 'UTF8' LOCALE 'C'")
+    try:
+        with TemporaryDirectory() as directory:
+            exercise(db, Path(directory))
+    finally:
+        sql("postgres", f"DROP DATABASE IF EXISTS {db} WITH (FORCE)")
