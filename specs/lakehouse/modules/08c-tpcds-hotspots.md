@@ -545,6 +545,12 @@ estimate to 3,971 and 5,303 in two sequences. The actual count stayed
 at 4,830,296. Check date coverage separately from ticket and item
 distinct counts at the anti join before changing planner policy.
 
+On the [shared SF10 pins](fixtures/sf10-gap/q82-distinct.md), refreshing
+the store ticket and item counts on both sides changed the dynamic
+store group estimate from 3,017 to 39,064. The actual count was
+4,830,296. The upstream sales and date join estimate stayed fixed
+within each statistics source. Check filtered date coverage next.
+
 
 The [scoped ANALYZE controls](fixtures/sf10-gap/pinned-plan-controls.md)
 reduced q15 and held-out q35 spill and elapsed time. Median GETs rose on

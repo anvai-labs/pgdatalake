@@ -417,6 +417,74 @@ class NativeResultAuditTest(unittest.TestCase):
             self.assertEqual(stats["ss_ticket_number"]["distinct"],
                              114740 if label.startswith("1/") else 119804)
 
+    def test_q82_distinct_refresh(self):
+        gap = HOTSPOTS.parent / "sf10-gap"
+        with zipfile.ZipFile(gap / "q82-distinct.zip") as archive:
+            run = json.loads(archive.read("receipt.json"))
+            controls = json.loads(archive.read("controls.json"))
+        for field in ("binary", "pins", "inputs", "settings", "sql_sha256"):
+            self.assertEqual(controls[field], run[field])
+        self.assertEqual(run["sql_sha256"], sql_hash(82))
+        pins = read_json(HOTSPOTS / "managed-projection-screen-sf10.json")["pins"]
+        self.assertEqual(len(run["pins"]), 7)
+        for table, pair in run["pins"].items():
+            self.assertEqual(pair, [pins[table]["uuid"], pins[table]["pin"]])
+
+        self.assertEqual(run["settings"]["lakehouse.group_estimates"], "off")
+        self.assertEqual(controls["counts"]["dates"]["rows"], 5443210)
+        self.assertEqual(controls["counts"]["anti"]["rows"], 4900844)
+        self.assertEqual(run["store_groups"]["rows"], 4830296)
+        self.assertEqual(run["counts"]["store_sales"]["rows"], [28800991, 2400000, 102000])
+        self.assertEqual(run["counts"]["store_returns"]["rows"], [2875432, 1696264, 102000])
+        stages = run["stages"]
+        self.assertEqual(stages["sample"]["stats"]["store_sales.ss_ticket_number"][0], 138781)
+        previous = stages["sample"]["stats"]
+        for name, table, column, estimate in (
+            ("sales_ticket", "store_sales", "ss_ticket_number", 2428490),
+            ("both_tickets", "store_returns", "sr_ticket_number", 1710252),
+            ("sales_item", "store_sales", "ss_item_sk", 102068),
+            ("both_items", "store_returns", "sr_item_sk", 102068),
+        ):
+            refresh = run["refresh"][name]
+            self.assertEqual(refresh["table"], table)
+            row, = refresh["rows"]
+            self.assertEqual(row["column_name"], column)
+            self.assertEqual(str(row["snapshot_id"]), run["pins"][table][1])
+            self.assertEqual(row["files_read"], run["inputs"][table]["total-data-files"])
+            self.assertEqual(row["live_rows"], run["counts"][table]["rows"][0])
+            self.assertFalse(row["exact"])
+            self.assertEqual(row["distinct_estimate"], estimate)
+            key = table + "." + column
+            current = stages[name]["stats"]
+            self.assertEqual(current, {**previous, key: [estimate, *previous[key][1:]]})
+            previous = current
+
+        def walk(node):
+            yield node
+            for child in node["Plans"]:
+                yield from walk(child)
+
+        # Parallel right anti join, then the non-partial store aggregate.
+        for name, dynamic, recorded in (
+            ("sample", (1257, 3017), (1258, 3019)),
+            ("sales_ticket", (43335, 104003), (43527, 104465)),
+            ("both_tickets", (17172, 41213), (17650, 42360)),
+            ("sales_item", (24300, 58319), (24721, 59330)),
+            ("both_items", (16277, 39064), (16765, 40235)),
+        ):
+            for source, date_rows, expected in (("dynamic", 56636, dynamic),
+                                                ("recorded", 56683, recorded)):
+                nodes = list(walk(stages[name]["plans"][source]["plan"]))
+                date, = (n for n in nodes if "store_sales.ss_sold_date_sk" in n.get("Hash Cond", ""))
+                anti, = (n for n in nodes if "store_returns.sr_ticket_number" in n.get("Hash Cond", ""))
+                store, = (n for n in nodes if n["Node Type"] == "Aggregate"
+                          and n["Partial Mode"] != "Partial"
+                          and "store_sales.ss_item_sk" in n["Group Key"])
+                self.assertTrue(date["Parallel Aware"] and anti["Parallel Aware"])
+                self.assertEqual(date["Plan Rows"], date_rows)
+                self.assertEqual(anti["Join Type"], "Right Anti")
+                self.assertEqual((anti["Plan Rows"], store["Plan Rows"]), expected)
+
     def test_lakekeeper_results(self):
         for scale, query, expected in (("sf1", 22, []), ("sf10", 35, [(Decimal("241680.96"),)])):
             receipt = read_json(AUDIT / f"{scale}-lakekeeper-q{query}.json")
