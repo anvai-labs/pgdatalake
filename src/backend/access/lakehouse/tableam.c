@@ -89,6 +89,7 @@
 #include "lakehouse_tid.h"
 #include "managed_credentials.h"
 #include "read_planning.h"
+#include "scan_helper_admission.h"
 
 /*
  * Only the extension-owned, permanent heap tables can supply capture policy
@@ -7199,6 +7200,7 @@ _PG_init(void)
 
 	/* spec 19 §6.5 (family E): planner relsize GUCs */
 	lakehouse_fdw_plan_guc_init();
+	lakehouse_scan_helper_guc_init();
 
 	/* spec 19 §6.5 (stats tiering): ANALYZE sampling budget */
 	lakehouse_analyze_guc_init();

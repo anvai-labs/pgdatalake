@@ -91,6 +91,20 @@ lakehouse_read_cost(double rows, BlockNumber pages)
 	return cost;
 }
 
+/* Both process workers and CPU helpers count the leader and leave one CPU free. */
+int
+lakehouse_scan_participant_limit(void)
+{
+	int			participants;
+
+	if (max_parallel_workers_per_gather == 0 || lakehouse_scan_parallelism == 1)
+		return 1;
+	participants = pg_datalake_available_parallelism() - 1;
+	if (lakehouse_scan_parallelism > 0)
+		participants = Min(participants, lakehouse_scan_parallelism);
+	return Max(1, participants);
+}
+
 /*
  * Compute the limit once per partial scan candidate. A PostgreSQL setting
  * supplied by an operator keeps its worker-count semantics, even when
@@ -103,16 +117,10 @@ lakehouse_scan_worker_limit(void)
 	int			participants;
 	int			workers;
 
-	if (max_parallel_workers_per_gather == 0 || lakehouse_scan_parallelism == 1)
+	participants = lakehouse_scan_participant_limit();
+	if (participants == 1)
 		return 0;
-
 	explicit_pg = find_option("max_parallel_workers_per_gather", false, false, ERROR)->source != PGC_S_DEFAULT;
-
-	/* Reserve one CPU for the OS and one participant for the leader. */
-	participants = pg_datalake_available_parallelism() - 1;
-	participants = Max(1, participants);
-	if (lakehouse_scan_parallelism > 0)
-		participants = Min(participants, lakehouse_scan_parallelism);
 	workers = Min(participants - 1, max_parallel_workers);
 	if (explicit_pg)
 		workers = Min(workers, max_parallel_workers_per_gather);
