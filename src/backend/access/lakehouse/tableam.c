@@ -90,6 +90,7 @@
 #include "lakehouse_tid.h"
 #include "managed_credentials.h"
 #include "read_planning.h"
+#include "type_matrix.h"
 #include "scan_helper_admission.h"
 
 /*

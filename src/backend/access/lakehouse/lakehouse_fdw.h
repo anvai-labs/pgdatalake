@@ -151,8 +151,6 @@ typedef struct LakehouseExecState
 } LakehouseExecState;
 
 extern bool lakehouse_scan_projection_exact(LakehouseExecState *scan, TupleDesc desc);
-extern bool lakehouse_session_projection_exact(ScanSession *session, TupleDesc desc,
-											   const int *attnos, int count);
 extern void lakehouse_join_bound_init(void);
 extern void lakehouse_join_bound_new_scan(LakehouseJoinFilter *filter,
 										  ForeignScanState *node);
