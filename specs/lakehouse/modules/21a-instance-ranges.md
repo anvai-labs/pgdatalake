@@ -471,12 +471,17 @@ configured directories. The rules are the owner's (2026-12-15).
   size with a binary unit or a percentage of the mount; an entry without
   one takes the whole volume. `none` disables the tier while shared memory
   caching stays on. A relative path, a duplicate, a third field and a
-  directory inside the data directory (symbolic links in its ancestors
-  followed) are rejected by the setting's check hook, which reads the same
-  grammar as the owner. Configured paths resolve existing ancestors before
-  comparison. When the automatic directory would be inside the data
-  directory, the server still starts with shared memory caching and logs that
-  the disk tier is off. The setting is superuser-set when the module is
+  directory at or below the data directory are rejected by the setting's
+  check hook, which uses the owner's parser. At each parse, resolve the
+  longest existing prefix of each path, including the data directory.
+  Follow ancestor links and apply `..` in filesystem order. Preserve
+  missing names for comparison and duplicate detection. Reject a path
+  if `..` follows a missing component, an ancestor cannot resolve or
+  the cache directory itself is a link. The owner still checks the final
+  component at adoption and creates only that component.
+  If the automatic path fails these checks, startup continues with
+  shared memory caching and a warning that the disk tier is off.
+  The setting is superuser-set when the module is
   preloaded and applies in the worker on
   reload: `ALTER SYSTEM` and `pg_reload_conf()` add or remove a volume
   without a restart. Without a preload it is fixed at load, like the
@@ -906,6 +911,12 @@ eager delete files are admitted before they open. A manifest-only count
 takes no read-window credit. Workers may join an existing owner.
 
 ## Superseded
+
+2026-12-20 · The parser previously left a final cache link to adoption
+and fell back to the original path when the parent could not resolve.
+That missed aliases above missing names. Check the existing prefix and
+refuse final links and ambiguous paths during parsing so the setting
+and owner agree before adoption.
 
 2026-12-17 · Decision evidence asked for p50/p95/p99 without qualification. RULES §10 caps per-arm timing samples at three, which report median and range; percentiles apply to the concurrent-session distributions.
 
