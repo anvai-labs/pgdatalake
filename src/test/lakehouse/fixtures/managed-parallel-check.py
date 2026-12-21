@@ -29,14 +29,12 @@ immutable task list).  Observable contract:
     ExecutorRun hook opens it just before a run that uses workers, so the
     statement launches them and the leader alone reads that table; a staged
     row still keeps it serial, a cursor keeps the first-demand open, and so
-    does a row-limited portal until the run that reaches the scan (1c8); the
-    open takes the load-table answer its planning received and admits as
-    the role core checked; a managed read in an init plan or a sub plan
-    keeps the statement serial (a sub plan may run inside the parallel
-    section, or never); and core permits no write of this transaction
-    between the open and the first fetch (another session's commit in
-    between, or a function mislabelled PARALLEL SAFE, is outside that
-    guarantee);
+    does a row-limited portal until the run reaches that serial scan (1c8);
+    in the fixture the serial arm adds no catalog load above planning and
+    signs its data requests as the role core checked. A managed read in an
+    init plan or sub plan keeps the statement serial. Separately, a volatile
+    function prevents the fixture's statement from planning workers, and
+    core rejects the INSERT in its non-volatile function;
   * appendrel members (a UNION ALL arm) are confined like every other managed
     relation: core's Parallel Append over partial SeqScans is never planned;
   * the parallel-aware scan admits with the role core checked — the leader
@@ -371,11 +369,17 @@ def exercise(db, directory):
         def small_loads():
             return sum(1 for (m, p) in calls if m == "GET" and p == small_route)
 
+        def assert_mixed_plan(plan):
+            assert "Gather" in plan, plan
+            assert any(re.search(r"Parallel Custom Scan \(LakehouseManagedScan\) on events\b", line)
+                       for line in plan.splitlines()), plan
+            assert any(re.search(r"(?<!Parallel )Custom Scan \(LakehouseManagedScan\) on eventssmall\b", line)
+                       for line in plan.splitlines()), plan
+
         non_aware_serial = sql(db, SERIAL + non_aware)
         assert non_aware_serial == str(total * 100), non_aware_serial
         non_aware_plan = sql(db, realistic + non_aware.replace("SELECT count(*)", "EXPLAIN (COSTS OFF) SELECT count(*)"))
-        assert "Gather" in non_aware_plan and "Parallel" not in " ".join(
-            l for l in non_aware_plan.splitlines() if "eventssmall" in l), non_aware_plan
+        assert_mixed_plan(non_aware_plan)
         #     First, what still keeps such a statement out of parallel mode: a
         #     PLAIN managed scan beside the parallel one.  A full-width read of
         #     the small table is the access method's own Seq Scan, which
@@ -396,8 +400,7 @@ def exercise(db, directory):
         launched = re.search(r"Workers Launched: (\d+)", non_aware_analyzed)
         assert launched and int(launched.group(1)) >= 1, non_aware_analyzed
         assert small_loads() - before == planned, \
-            ("the scan the run hook opens takes its planning's load-table answer",
-             small_loads() - before, planned)
+            ("the serial arm adds no catalog load above planning", small_loads() - before, planned)
         assert sql(db, realistic + non_aware) == non_aware_serial
         receipt["serial_custom_scan_beside_parallel"] = {
             "workers_launched": int(launched.group(1)), "extra_loads_for_the_serial_scan": 0}
@@ -413,11 +416,12 @@ def exercise(db, directory):
         for staged, extra in ((into_serial, 2 * 40000), (into_parallel, 300)):
             want = str(total * 100 + extra)
             for settings in (SERIAL, realistic):
-                assert sql(db, settings + "BEGIN; " + staged + beside + "; ROLLBACK;") == want, (staged, settings)
-            analyzed = sql(db, realistic + "BEGIN; " + staged + beside.replace(
-                "SELECT count(*)", "EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF) SELECT count(*)") +
-                "; ROLLBACK;")
-            assert "Workers Launched: 0" in analyzed, (staged, analyzed)
+                assert sql(db, settings + nested + "BEGIN; " + staged + beside + "; ROLLBACK;") == want, \
+                    (staged, settings)
+            staged_plan = sql(db, realistic + nested + "BEGIN; " + staged +
+                              "EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF) " + beside + "; ROLLBACK;")
+            assert_mixed_plan(staged_plan)
+            assert "Workers Launched: 0" in staged_plan, (staged, staged_plan)
 
         # 1c2a. A cursor of the same shape is fetched in rounds: core executes
         #      it locally, the serial scan opens at its first fetch as before,
@@ -426,17 +430,16 @@ def exercise(db, directory):
                      "; FETCH 100 FROM c; FETCH ALL FROM c; CLOSE c; COMMIT;")
         assert [l for l in cursor.splitlines() if l.strip().isdigit()] == [str(total * 100)], cursor
 
-        # 1c2b. A LIMIT 0 costs the plan's one load of the table, whether its
-        #      statement plans parallelism or not: the open the run hook
-        #      makes before a parallel run, which nothing then reads, takes
-        #      the answer the planning received and adds no request.
+        # 1c2b. Compare the serial table's catalog GET count with the same
+        #      LIMIT 0 query's planning baseline, with and without a Gather.
         limit0 = "SELECT * FROM (" + beside + ") q LIMIT 0"
         assert "Gather" in sql(db, realistic + nested + "EXPLAIN (COSTS OFF) " + limit0)
         for settings in (realistic, SERIAL):
+            baseline = planning_loads(settings + nested, limit0, (small_route,))
             before = small_loads()
             sql(db, settings + nested + limit0)
-            assert small_loads() - before == planning_loads(settings + nested, beside, (small_route,)), \
-                ("a LIMIT 0 costs the plan's one load", settings, small_loads() - before)
+            assert small_loads() - before == baseline, \
+                ("LIMIT 0 must not add a serial-table catalog load", settings, small_loads() - before, baseline)
 
         # 1c2b (no-movement control). Unlike LIMIT 0, EXPLAIN ANALYZE of
         #      CTAS WITH NO DATA passes count zero with NoMovementScanDirection.
@@ -448,16 +451,14 @@ def exercise(db, directory):
         before = small_loads()
         no_data = sql(db, no_data_settings +
                       "EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF) " + no_data_query)
-        assert "Gather" in no_data and "Custom Scan (LakehouseManagedScan) on eventssmall" in no_data, no_data
-        assert "Parallel Custom Scan (LakehouseManagedScan) on eventssmall" not in no_data, no_data
+        assert_mixed_plan(no_data)
         assert small_loads() - before == planned_no_data, (
             "no-movement run must not open the serial arm", no_data)
         receipt["serial_custom_scan_beside_parallel"]["no_movement_does_not_open_serial_scan"] = True
 
-        # 1c2c. Core permits no write of this transaction between that open
-        #      and a first fetch: a function it does not know to be parallel
-        #      safe makes the statement serial (nothing is opened early then),
-        #      and a write from a function that is not volatile is refused.
+        # 1c2c. This volatile function prevents a parallel plan. Separately,
+        #      a STABLE SQL function may not INSERT regardless of whether its
+        #      caller runs in parallel; this does not test the parallel guard.
         sql(db, """
             CREATE FUNCTION reads_only() RETURNS integer LANGUAGE sql VOLATILE AS $$ SELECT 987654321; $$;
             CREATE FUNCTION writes_anyway() RETURNS integer LANGUAGE sql STABLE PARALLEL SAFE AS $$
@@ -472,7 +473,7 @@ def exercise(db, directory):
         assert small_loads() - before == planning_loads(realistic + nested, shaped, (small_route,)), \
             ("a statement with a volatile function is serial: nothing opens early",
              small_loads() - before)
-        # (sql()'s error check expects a message that goes on past a colon.)
+        # sql()'s error check expects a message that goes on past a colon.
         refused = subprocess.run(PSQL + ["-d", db], input=shaped.replace("reads_only()", "writes_anyway()"),
                                  capture_output=True, text=True, timeout=35, env=os.environ)
         assert refused.returncode and "ERROR:  0A000: INSERT is not allowed in a non-volatile function" \
