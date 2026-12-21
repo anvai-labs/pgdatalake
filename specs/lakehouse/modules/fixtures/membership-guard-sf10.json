@@ -30,8 +30,9 @@
         {
           "arm": "grouped",
           "warmup": true,
+          "wall_s": 78.445963,
           "status": "matched",
-          "wall_s": 8.302601,
+          "lists": 0,
           "gets": 386,
           "heads": 0,
           "response_bytes": 82001146
@@ -41,13 +42,19 @@
           "warmup": true,
           "status": "timeout",
           "sqlstate": "57014",
-          "wall_s": 120.020726
+          "wall_s": 120.008516,
+          "responses_before_error": {
+            "gets": 50,
+            "heads": 0,
+            "response_bytes": 50
+          }
         },
         {
           "arm": "grouped",
           "warmup": false,
+          "wall_s": 3.38421,
           "status": "matched",
-          "wall_s": 3.943113,
+          "lists": 0,
           "gets": 50,
           "heads": 0,
           "response_bytes": 50
@@ -55,8 +62,9 @@
         {
           "arm": "grouped",
           "warmup": false,
+          "wall_s": 3.445425,
           "status": "matched",
-          "wall_s": 3.524559,
+          "lists": 0,
           "gets": 50,
           "heads": 0,
           "response_bytes": 50
@@ -64,17 +72,9 @@
         {
           "arm": "grouped",
           "warmup": false,
+          "wall_s": 3.406274,
           "status": "matched",
-          "wall_s": 3.591148,
-          "gets": 50,
-          "heads": 0,
-          "response_bytes": 50
-        },
-        {
-          "arm": "grouped",
-          "warmup": false,
-          "status": "matched",
-          "wall_s": 3.520547,
+          "lists": 0,
           "gets": 50,
           "heads": 0,
           "response_bytes": 50
@@ -157,8 +157,43 @@
           "one_time_filters": [],
           "producer_rows": [
             600000.0
-          ]
+          ],
+          "status": "matched"
         }
+      },
+      "estimates_for_retired_arms": {
+        "guard": [
+          {
+            "node": "Nested Loop",
+            "kind": "Inner",
+            "estimated_rows": 1
+          },
+          {
+            "node": "Nested Loop",
+            "kind": "Inner",
+            "estimated_rows": 1
+          },
+          {
+            "node": "Hash Join",
+            "kind": "Semi",
+            "estimated_rows": 17
+          },
+          {
+            "node": "Hash Join",
+            "kind": "Inner",
+            "estimated_rows": 29
+          },
+          {
+            "node": "Hash Join",
+            "kind": "Inner",
+            "estimated_rows": 6009
+          },
+          {
+            "node": "Hash Join",
+            "kind": "Inner",
+            "estimated_rows": 343261
+          }
+        ]
       }
     },
     "empty_control": {
@@ -173,8 +208,9 @@
         {
           "arm": "grouped",
           "warmup": true,
+          "wall_s": 0.772363,
           "status": "matched",
-          "wall_s": 0.764245,
+          "lists": 0,
           "gets": 48,
           "heads": 0,
           "response_bytes": 48
@@ -182,8 +218,9 @@
         {
           "arm": "guard",
           "warmup": true,
+          "wall_s": 0.727446,
           "status": "matched",
-          "wall_s": 0.695153,
+          "lists": 0,
           "gets": 45,
           "heads": 0,
           "response_bytes": 45
@@ -191,8 +228,9 @@
         {
           "arm": "grouped",
           "warmup": false,
+          "wall_s": 0.753648,
           "status": "matched",
-          "wall_s": 0.740717,
+          "lists": 0,
           "gets": 48,
           "heads": 0,
           "response_bytes": 48
@@ -200,8 +238,9 @@
         {
           "arm": "guard",
           "warmup": false,
+          "wall_s": 0.705906,
           "status": "matched",
-          "wall_s": 1.726427,
+          "lists": 0,
           "gets": 45,
           "heads": 0,
           "response_bytes": 45
@@ -209,8 +248,9 @@
         {
           "arm": "guard",
           "warmup": false,
+          "wall_s": 0.674823,
           "status": "matched",
-          "wall_s": 0.677173,
+          "lists": 0,
           "gets": 45,
           "heads": 0,
           "response_bytes": 45
@@ -218,26 +258,9 @@
         {
           "arm": "grouped",
           "warmup": false,
+          "wall_s": 0.751602,
           "status": "matched",
-          "wall_s": 1.78067,
-          "gets": 48,
-          "heads": 0,
-          "response_bytes": 48
-        },
-        {
-          "arm": "guard",
-          "warmup": false,
-          "status": "matched",
-          "wall_s": 0.710792,
-          "gets": 45,
-          "heads": 0,
-          "response_bytes": 45
-        },
-        {
-          "arm": "grouped",
-          "warmup": false,
-          "status": "matched",
-          "wall_s": 1.752816,
+          "lists": 0,
           "gets": 48,
           "heads": 0,
           "response_bytes": 48
@@ -245,8 +268,9 @@
         {
           "arm": "grouped",
           "warmup": false,
+          "wall_s": 0.768211,
           "status": "matched",
-          "wall_s": 0.787963,
+          "lists": 0,
           "gets": 48,
           "heads": 0,
           "response_bytes": 48
@@ -254,8 +278,9 @@
         {
           "arm": "guard",
           "warmup": false,
+          "wall_s": 0.691285,
           "status": "matched",
-          "wall_s": 1.704676,
+          "lists": 0,
           "gets": 45,
           "heads": 0,
           "response_bytes": 45
@@ -338,7 +363,8 @@
           "one_time_filters": [],
           "producer_rows": [
             0.0
-          ]
+          ],
+          "status": "matched"
         },
         "guard": {
           "foreign_scans": [
@@ -418,9 +444,11 @@
           ],
           "producer_rows": [
             0.0
-          ]
+          ],
+          "status": "matched"
         }
-      }
+      },
+      "estimates_for_retired_arms": {}
     }
   }
 }

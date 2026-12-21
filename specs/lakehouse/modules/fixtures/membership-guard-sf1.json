@@ -30,8 +30,9 @@
         {
           "arm": "grouped",
           "warmup": true,
+          "wall_s": 1.187296,
           "status": "matched",
-          "wall_s": 1.187557,
+          "lists": 0,
           "gets": 111,
           "heads": 0,
           "response_bytes": 8674379
@@ -39,8 +40,9 @@
         {
           "arm": "guard",
           "warmup": true,
+          "wall_s": 3.357307,
           "status": "matched",
-          "wall_s": 3.3441,
+          "lists": 0,
           "gets": 22,
           "heads": 0,
           "response_bytes": 22
@@ -48,8 +50,9 @@
         {
           "arm": "grouped",
           "warmup": false,
+          "wall_s": 0.476647,
           "status": "matched",
-          "wall_s": 0.489384,
+          "lists": 0,
           "gets": 22,
           "heads": 0,
           "response_bytes": 22
@@ -57,8 +60,9 @@
         {
           "arm": "guard",
           "warmup": false,
+          "wall_s": 3.324483,
           "status": "matched",
-          "wall_s": 3.347113,
+          "lists": 0,
           "gets": 22,
           "heads": 0,
           "response_bytes": 22
@@ -66,8 +70,9 @@
         {
           "arm": "guard",
           "warmup": false,
+          "wall_s": 3.310561,
           "status": "matched",
-          "wall_s": 3.447782,
+          "lists": 0,
           "gets": 22,
           "heads": 0,
           "response_bytes": 22
@@ -75,17 +80,9 @@
         {
           "arm": "grouped",
           "warmup": false,
+          "wall_s": 0.524333,
           "status": "matched",
-          "wall_s": 0.494454,
-          "gets": 22,
-          "heads": 0,
-          "response_bytes": 22
-        },
-        {
-          "arm": "guard",
-          "warmup": false,
-          "status": "matched",
-          "wall_s": 3.399743,
+          "lists": 0,
           "gets": 22,
           "heads": 0,
           "response_bytes": 22
@@ -93,17 +90,9 @@
         {
           "arm": "grouped",
           "warmup": false,
+          "wall_s": 0.498072,
           "status": "matched",
-          "wall_s": 0.493726,
-          "gets": 22,
-          "heads": 0,
-          "response_bytes": 22
-        },
-        {
-          "arm": "grouped",
-          "warmup": false,
-          "status": "matched",
-          "wall_s": 0.504954,
+          "lists": 0,
           "gets": 22,
           "heads": 0,
           "response_bytes": 22
@@ -111,8 +100,9 @@
         {
           "arm": "guard",
           "warmup": false,
+          "wall_s": 3.346076,
           "status": "matched",
-          "wall_s": 3.390638,
+          "lists": 0,
           "gets": 22,
           "heads": 0,
           "response_bytes": 22
@@ -195,7 +185,8 @@
           "one_time_filters": [],
           "producer_rows": [
             60000.0
-          ]
+          ],
+          "status": "matched"
         },
         "guard": {
           "foreign_scans": [
@@ -275,9 +266,11 @@
           ],
           "producer_rows": [
             60000.0
-          ]
+          ],
+          "status": "matched"
         }
-      }
+      },
+      "estimates_for_retired_arms": {}
     },
     "empty_control": {
       "expected_rows": 1,
@@ -291,8 +284,9 @@
         {
           "arm": "grouped",
           "warmup": true,
+          "wall_s": 0.275639,
           "status": "matched",
-          "wall_s": 0.284127,
+          "lists": 0,
           "gets": 21,
           "heads": 0,
           "response_bytes": 21
@@ -300,8 +294,9 @@
         {
           "arm": "guard",
           "warmup": true,
+          "wall_s": 0.256707,
           "status": "matched",
-          "wall_s": 0.221849,
+          "lists": 0,
           "gets": 18,
           "heads": 0,
           "response_bytes": 18
@@ -309,8 +304,9 @@
         {
           "arm": "grouped",
           "warmup": false,
+          "wall_s": 0.268563,
           "status": "matched",
-          "wall_s": 1.299754,
+          "lists": 0,
           "gets": 21,
           "heads": 0,
           "response_bytes": 21
@@ -318,8 +314,9 @@
         {
           "arm": "guard",
           "warmup": false,
+          "wall_s": 0.239995,
           "status": "matched",
-          "wall_s": 0.222927,
+          "lists": 0,
           "gets": 18,
           "heads": 0,
           "response_bytes": 18
@@ -327,8 +324,9 @@
         {
           "arm": "guard",
           "warmup": false,
+          "wall_s": 0.242824,
           "status": "matched",
-          "wall_s": 0.237764,
+          "lists": 0,
           "gets": 18,
           "heads": 0,
           "response_bytes": 18
@@ -336,26 +334,9 @@
         {
           "arm": "grouped",
           "warmup": false,
+          "wall_s": 1.295705,
           "status": "matched",
-          "wall_s": 0.266865,
-          "gets": 21,
-          "heads": 0,
-          "response_bytes": 21
-        },
-        {
-          "arm": "guard",
-          "warmup": false,
-          "status": "matched",
-          "wall_s": 0.241287,
-          "gets": 18,
-          "heads": 0,
-          "response_bytes": 18
-        },
-        {
-          "arm": "grouped",
-          "warmup": false,
-          "status": "matched",
-          "wall_s": 1.281049,
+          "lists": 0,
           "gets": 21,
           "heads": 0,
           "response_bytes": 21
@@ -363,8 +344,9 @@
         {
           "arm": "grouped",
           "warmup": false,
+          "wall_s": 0.272543,
           "status": "matched",
-          "wall_s": 0.269315,
+          "lists": 0,
           "gets": 21,
           "heads": 0,
           "response_bytes": 21
@@ -372,8 +354,9 @@
         {
           "arm": "guard",
           "warmup": false,
+          "wall_s": 0.241304,
           "status": "matched",
-          "wall_s": 0.241612,
+          "lists": 0,
           "gets": 18,
           "heads": 0,
           "response_bytes": 18
@@ -456,7 +439,8 @@
           "one_time_filters": [],
           "producer_rows": [
             0.0
-          ]
+          ],
+          "status": "matched"
         },
         "guard": {
           "foreign_scans": [
@@ -536,9 +520,11 @@
           ],
           "producer_rows": [
             0.0
-          ]
+          ],
+          "status": "matched"
         }
-      }
+      },
+      "estimates_for_retired_arms": {}
     }
   }
 }

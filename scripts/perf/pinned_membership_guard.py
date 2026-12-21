@@ -51,44 +51,77 @@ def plan_evidence(cur, statement):
             "producer_rows": [n["Actual Rows"] for n in nodes if n.get("Subplan Name") == "CTE ws_wh"]}
 
 
+def failure(exc):
+    timeout = isinstance(exc, psycopg2.errors.QueryCanceled) and (
+        exc.diag.message_primary == "canceling statement due to statement timeout")
+    return dict(status="timeout" if timeout else "error", sqlstate=exc.pgcode)
+
+
 def collect(cur, requests, statements, expected, types, empty):
-    samples = []
-    timed_out = set()
-    for index, arm in enumerate(("grouped", "guard", "grouped", "guard", "guard", "grouped",
+    samples, plans, retired = [], {}, set()
+    # Warm each arm, then three timed pairs, alternating which arm runs first.
+    for index, arm in enumerate(("grouped", "guard", "grouped", "guard",
                                  "guard", "grouped", "grouped", "guard")):
-        if arm in timed_out:
+        if arm in retired:
             continue
         mark = len(requests)
         start = monotonic()
+        sample = dict(arm=arm, warmup=index < 2)
+        samples.append(sample)
         try:
             cur.execute(statements[arm])
             rows = cur.fetchall()
-        except psycopg2.errors.QueryCanceled as exc:
-            if exc.diag.message_primary != "canceling statement due to statement timeout":
-                raise
-            samples.append(dict(arm=arm, warmup=index < 2, status="timeout", sqlstate=exc.pgcode,
-                                wall_s=round(monotonic() - start, 6)))
-            timed_out.add(arm)
+        except psycopg2.Error as exc:
+            sample.update(failure(exc), wall_s=round(monotonic() - start, 6),
+                          responses_before_error=rig.scale.io_totals(requests[mark:]))
+            retired.add(arm)
             continue
-        elapsed = monotonic() - start
-        assert result_digest(rows) == expected and [c.type_code for c in cur.description] == types
+        sample["wall_s"] = round(monotonic() - start, 6)
         observed = requests[mark:]
-        rig.scale.capture(observed)
-        assert all(not urlsplit(r[2]).query for r in observed), "unexpected object listing or query"
-        samples.append(dict(arm=arm, warmup=index < 2, status="matched", wall_s=round(elapsed, 6),
-                            **rig.scale.io_totals(observed)))
-    plans = {arm: plan_evidence(cur, query) for arm, query in statements.items() if arm not in timed_out}
-    assert all(len(p["producer_rows"]) == 1 and (p["producer_rows"][0] == 0) == empty for p in plans.values())
-    if "guard" in plans:
-        assert plans["guard"]["one_time_filters"]
-        if empty:
-            assert all(s["loops"] == 0 for s in plans["guard"]["foreign_scans"] if s["alias"] != "web_sales")
-    assert "grouped" in plans
+        actual = result_digest(rows)
+        actual_types = [c.type_code for c in cur.description]
+        if actual != expected or actual_types != types:
+            sample.update(status="result_mismatch", actual_rows=actual[0],
+                          actual_digest=actual[1], actual_type_oids=actual_types)
+        else:
+            sample["status"] = "matched"
+        if observed and all(r[1] in ("GET", "HEAD") and r[4] in (200, 206) and r[5]
+                            and not urlsplit(r[2]).query for r in observed):
+            sample.update(lists=0, **rig.scale.io_totals(observed))
+        else:
+            sample["io_status"] = "incomplete"
+        if sample["status"] != "matched" or "io_status" in sample:
+            retired.add(arm)
+
+    estimates = {}
+    for arm, statement in statements.items():
+        try:
+            if arm in retired:
+                cur.execute("EXPLAIN (FORMAT JSON) " + statement)
+                nodes = rig.ranked.nodes(cur.fetchone()[0][0]["Plan"])
+                estimates[arm] = [dict(node=n["Node Type"], kind=n["Join Type"],
+                                       estimated_rows=n["Plan Rows"]) for n in nodes if "Join Type" in n]
+                continue
+            plan = plan_evidence(cur, statement)
+            plans[arm] = plan
+            producer = plan["producer_rows"]
+            valid = len(producer) == 1 and (producer[0] == 0) == empty
+            if arm == "guard":
+                valid = valid and bool(plan["one_time_filters"])
+                if empty:
+                    outer = [s for s in plan["foreign_scans"] if s["alias"] != "web_sales"]
+                    valid = valid and bool(outer) and all(s["loops"] == 0 for s in outer)
+            plan["status"] = "matched" if valid else "unexpected_plan"
+        except psycopg2.Error as exc:
+            if arm in retired:
+                estimates[arm] = failure(exc)
+            else:
+                plans[arm] = failure(exc)
     return dict(expected_rows=expected[0], expected_digest=expected[1], expected_type_oids=types,
-                samples=samples, plans=plans)
+                samples=samples, plans=plans, estimates_for_retired_arms=estimates)
 
 
-def run(bindir, scale):
+def run(bindir, scale, output=None):
     reference = json.loads(REFERENCE.read_text())
     pins = reference["scales"][scale]["pins"]
     original = (ROOT / reference["query"]).read_text().strip()
@@ -132,6 +165,10 @@ def run(bindir, scale):
             expected = result_digest([(0, None, None)]) if empty else (ref["rows"], ref["digest"])
             receipt["cases"]["empty_control" if empty else "q99"] = collect(
                 cur, requests, statements, expected, ref["type_oids"], empty)
+            if output is not None:
+                temporary = output.with_suffix(".tmp")
+                temporary.write_text(json.dumps(receipt, indent=2) + "\n")
+                temporary.replace(output)
         return receipt
 
 
@@ -143,4 +180,8 @@ if __name__ == "__main__":
     args = parser.parse_args()
     if not __debug__:
         parser.error("requires Python assertions")
-    args.output.write_text(json.dumps(run(args.bindir.resolve(), args.scale), indent=2) + "\n")
+    result = run(args.bindir.resolve(), args.scale, args.output)
+    for case in result["cases"].values():
+        if (any(s["status"] != "matched" or "io_status" in s for s in case["samples"])
+                or any(p["status"] != "matched" for p in case["plans"].values())):
+            raise SystemExit("Incomplete qualification; inspect the saved receipt")

@@ -1261,30 +1261,41 @@ qualification through Lakekeeper and Garage. Each scale used one backend,
 fresh foreign tables, dynamic statistics, a 256 MB backend cache and 4 MB
 `work_mem`. A dedicated HTTP observer counted signed object requests and
 response bytes, including validation reads. Catalog traffic, compute and
-cloud charges were outside its scope. After one warmup per arm, four timed pairs
-placed each arm first twice. A 120-second statement timeout retired
-that arm for the case. Separate EXPLAIN ANALYZE runs for completed arms
+cloud charges were outside its scope. After one warmup per arm, three
+timed pairs placed the grouped arm first, then the guarded arm, then the
+grouped arm. A 120-second statement timeout retired that arm for the case. The timeout entry counts completed object responses
+visible at cancellation. Outstanding or failed requests are unmeasured.
+Separate EXPLAIN ANALYZE runs for completed arms
 recorded foreign scan loops, join rows and temporary blocks. The elapsed
 times include execution and fetching the result.
 
-| Scale and producer | Grouped median | With guard | Object GETs, grouped → guard |
+| Scale and producer | Grouped median (min–max), s | With guard (min–max), s | Object GETs, grouped → guard |
 |---|---:|---:|---:|
-| SF1 q99 | 0.494 s | 3.395 s | 22 → 22 |
-| SF10 q99 | 3.558 s | warmup timed out at 120 s | 50 → unmeasured |
-| SF1 empty control | 0.775 s | 0.240 s | 21 → 18 |
-| SF10 empty control | 1.270 s | 1.208 s | 48 → 45 |
+| SF1 q99 | 0.498 (0.477–0.524) | 3.324 (3.311–3.346) | 22 → 22 |
+| SF10 q99 | 3.406 (3.384–3.445) | warmup timed out at 120 s | 50 → 50 observed before cancellation |
+| SF1 empty control | 0.273 (0.269–1.296) | 0.241 (0.240–0.243) | 21 → 18 |
+| SF10 empty control | 0.754 (0.752–0.768) | 0.691 (0.675–0.706) | 48 → 45 |
 
-Every completed timed arm issued one-byte GETs and zero HEADs through
-the observer. All completed results matched the expected digest and
-PostgreSQL types. The timed-out arm has no result, completed request
-count or latency median. The unguarded SF1 empty timings spanned
-0.267–1.300 s, and the SF10 empty timing ranges overlapped. Three fewer
-GETs per empty execution reproduced at both scales.
+In every completed timed sample the signed object response bytes equaled
+the GET count. The observer saw zero HEADs or LISTs in those samples.
+All completed results matched the expected digest and PostgreSQL types.
+The timed-out warmup has neither a result nor a latency median. Latency
+on the empty controls is sensitive to run-to-run variation. Three fewer
+GETs per empty execution reproduced at both scales. At the repository’s
+[frozen S3 Standard GET rate](../../scripts/perf/aws-cost.md#price-snapshot-and-assumptions),
+three fewer GETs would save $1.20 per million such empty executions. This
+models only the observed successful object GETs. The local rig has no
+cloud allocation, billed launch interval, measured storage residency, or
+network tariff. Catalog requests, retries and full request attempts across
+setup, warmup, cancellation, profiles and teardown have incomplete coverage.
+Neither Spot nor On-Demand total cost or cost per correct result is known.
 
 At SF1 the ordinary producer returned 60,000 keys. Its guarded plan
 had an inner nested loop returning 240,000 rows. Both arms wrote 2,299
 temporary blocks and read the same object bytes. The SF10 grouped plan
-returned 600,000 producer keys. On empty inputs the guarded plan checked
+returned 600,000 producer keys. After the timeout, planning-only EXPLAIN
+estimated one row from each of two inner nested loops in the guarded plan.
+Their actual cardinalities on SF10 are unknown. On empty inputs the guarded plan checked
 the built set and skipped every outer foreign scan at both scales.
 
 Keep the general SQL guard out of the automatic rewrite. A next candidate
