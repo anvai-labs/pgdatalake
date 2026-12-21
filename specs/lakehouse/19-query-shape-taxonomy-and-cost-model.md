@@ -1247,6 +1247,76 @@ requests and execution results. Client elapsed time includes connection and
 session setup for each command. No cloud launch, storage, network or
 billed request costs were observed.
 
+**Checking for an empty membership set before the outer scan.** The
+[scale replay](../../scripts/perf/pinned_membership_guard.py) holds the grouped
+producer, both positive membership consumers and the final aggregate fixed.
+One arm adds an uncorrelated `EXISTS` on the shared set to the outer WHERE.
+The ordinary q99 producer returns keys. An empty control restricts its
+input to one warehouse before applying `count(DISTINCT warehouse) > 1`.
+Both plans must still compute the aggregate. Its result on empty input is
+one row containing `(0, NULL, NULL)`.
+
+The stock PostgreSQL 19 FDW read the ten table pins from the earlier q99
+qualification through Lakekeeper and Garage. The running containers on the
+rig’s configured catalog and storage ports were inspected for this replay.
+The observed digests matched the [reference fixture](modules/fixtures/pinned-q99-membership.json)
+for Lakekeeper `quay.io/lakekeeper/catalog@sha256:2512eb398e30289b42259d9d24971a109619bd762ecb21b22c1d667d9e4bf0ed`
+and Garage `dxflrs/garage@sha256:fdb8272fcbe643eef830ee17874d5d4ed623a86501f1acbac8012583113b1c26`.
+Each scale used one backend, fresh foreign tables, dynamic statistics,
+a 256 MB backend cache and 4 MB `work_mem`. A dedicated HTTP observer counted signed object requests and
+response bytes, including validation reads. Catalog traffic, compute and
+cloud charges were outside its scope. After one warmup per arm, three
+timed pairs placed the grouped arm first, then the guarded arm, then the
+grouped arm. A 120-second statement timeout retired that arm for the case.
+Incomplete traces retain response counts and bytes
+by operation, HTTP status and signing status, including responses visible
+at cancellation. Attempts without an observed response are unmeasured.
+Separate EXPLAIN ANALYZE runs for completed arms
+recorded foreign scan loops, join rows and temporary blocks. The elapsed
+times include execution and fetching the result.
+
+| Scale and producer | Grouped median (min–max), s | With guard (min–max), s | Object GETs, grouped → guard |
+|---|---:|---:|---:|
+| SF1 q99 | 0.514 (0.501–0.527) | 4.392 (3.434–4.613) | 22 → 22 |
+| SF10 q99 | 3.418 (3.376–3.426) | warmup timed out at 120 s | 50 → 50 observed before cancellation |
+| SF1 empty control | 0.260 (0.260–1.302) | 0.255 (0.215–1.254) | 21 → 18 |
+| SF10 empty control | 0.738 (0.728–0.745) | 0.677 (0.671–0.690) | 48 → 45 |
+
+In every completed timed sample the signed object response bytes equaled
+the GET count. The observer saw zero HEADs or LISTs in those samples.
+All completed results matched the expected digest and PostgreSQL types.
+The timed-out warmup has neither a result nor a latency median. Latency
+on the empty controls is sensitive to run-to-run variation. Three fewer
+GETs per empty execution reproduced at both scales. At the repository’s
+[frozen S3 Standard GET rate](../../scripts/perf/aws-cost.md#price-snapshot-and-assumptions),
+three fewer GETs would save $1.20 per million such empty executions. This
+models only the observed successful object GETs. The local rig has no
+cloud allocation, billed launch interval, measured storage residency, or
+network tariff. Catalog requests, retries and full request attempts across
+setup, warmup, cancellation, profiles and teardown have incomplete coverage.
+Neither Spot nor On-Demand total cost or cost per correct result is known.
+
+At SF1 the ordinary producer returned 60,000 keys. Its guarded plan
+had an inner nested loop returning 240,000 rows. Both arms wrote 2,299
+temporary blocks and read the same object bytes. The SF10 grouped plan
+returned 600,000 producer keys. After the timeout, planning-only EXPLAIN
+estimated one row from each of two inner nested loops in the guarded plan.
+Their actual cardinalities on SF10 are unknown. On empty inputs the guarded plan checked
+the built set and skipped every outer foreign scan at both scales.
+
+Keep the general SQL guard out of the automatic rewrite. A next candidate
+is to check exact emptiness when the executor already builds the membership
+set before its probe. Qualify that path against the same nonempty inputs
+and require that it preserve their join order and latency. A zero estimate
+alone cannot skip an outer scan.
+
+The [SF1 receipt](modules/fixtures/membership-guard-sf1.json) and
+[SF10 receipt](modules/fixtures/membership-guard-sf10.json) record every
+sample and the separate profiles. The stock module was built at
+`b1e667abe7a` and the runner was synchronized to `109a31399c4`. The reader
+sources, fixture dependencies, q99 SQL and reference pins were identical
+across the two revisions.
+
 Let S count retained keys, P count successes and D be the refreshed key
 distinct estimate. Use P for an exact domain, including D = S = P = 0. For a truncated domain
 use D × (P + 0.5) / (S + 1), adding a half observation per outcome to
