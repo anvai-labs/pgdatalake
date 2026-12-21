@@ -221,6 +221,22 @@ INSERT INTO shadow_fact SELECT i % 2, 'x' FROM generate_series(1, 100) AS i;
 ANALYZE shadow_fact;
 SELECT lakehouse.shadow_integer_join_rows('shadow_fact', 'k', ARRAY[1, 1, NULL]::bigint[]) = 100
        AS duplicate_pairs;
+-- Complete frequencies distinguish an absent key from a sample gap.
+DO $$
+BEGIN
+  IF lakehouse.shadow_integer_join_sample(
+      '{"fact_rows":100,"complete_counts":[[4,30],[7,60],[null,10]],
+        "build_keys":[4,4,9,null]}') IS DISTINCT FROM 60::float8 OR
+     lakehouse.shadow_integer_join_sample(
+      '{"fact_rows":100,"complete_counts":[[4,30],[7,60],[null,10]],
+        "build_keys":[9]}') IS DISTINCT FROM 0::float8 OR
+     lakehouse.shadow_integer_join_sample(
+      '{"fact_rows":100,"complete_counts":[[4,30]],"build_keys":[9]}') IS NOT NULL
+  THEN
+    RAISE EXCEPTION 'wrong complete-frequency join estimate';
+  END IF;
+END
+$$;
 CREATE ROLE shadow_stats_reader;
 GRANT USAGE ON SCHEMA lakehouse TO shadow_stats_reader;
 GRANT SELECT (label) ON shadow_fact TO shadow_stats_reader;

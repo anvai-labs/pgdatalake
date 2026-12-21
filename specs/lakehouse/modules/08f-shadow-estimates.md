@@ -25,6 +25,75 @@ Acquiring build keys can read remote objects. During qualification, acquire each
 
 The Rust estimator accounts for frequent keys explicitly and distributes the remaining mass across equal-depth histogram bins. Within each bin it assumes a uniform density among integer positions after removing common keys. Sparse keys and skew across files can violate that assumption. The SQL path limits the domain to 4,096 entries, including duplicates and NULLs. The estimator returns SQL NULL when it lacks support, including an unrepresented key outside the histogram or a sample whose mass is already accounted for. A missing sample differs from a measured empty build. The JSON adapter bounds its input to 1 MiB. Array acquisition, SQL construction and parsing are diagnostic costs. Rust callers with the `host-integration` feature can use the same typed inputs directly. [Integer estimator](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/join_estimate.rs)
 
+### Complete fact frequencies for a filtered integer join
+
+When a calendar spans many years and sales cover only a few, the
+fraction of calendar rows selected can be a poor estimate of the
+fraction of sales selected. Use a complete frequency table for the
+fact key where available. Count each occurrence of a filtered build
+key at its actual fact frequency. A missing key contributes zero only
+under the completeness assumption.
+
+```sql
+SELECT lakehouse.shadow_integer_join_sample(
+    '{"fact_rows":100,"complete_counts":[[4,30],[7,60],[null,10]],
+      "build_keys":[4,4,9,null]}');
+-- 60 pairs
+```
+
+The caller supplies an independent integer row total and at most
+10,001 distinct key and positive count pairs. Include the NULL group
+when present. The total and counts must fit unsigned 64 bits. Supply
+all filtered build keys, at most 4,096 including duplicates and NULLs.
+Empty arrays are valid for empty inputs. The Rust type
+`IntegerJoinCounts` sums in u128 before conversion to SQL float8,
+which can round large results. Duplicate fact groups, a total mismatch
+or an exceeded bound yield no estimate. The diagnostic now rejects
+unknown JSON fields in either format to prevent mixing complete counts
+with sample evidence. The catalog wrapper still uses sample statistics.
+
+Collect both inputs outside planning. Match the authorized query scope,
+table UUIDs, pins, schema and field IDs, filters, deletes and visibility.
+The function reads only its arguments. Matching totals cannot detect
+stale keys, swapped counts or an incomplete build. Never substitute a
+sample or treat this result as proof for pruning. A complete refresh can
+require reading the entire key column. Measure refresh work and reuse
+before considering a planner change.
+
+#### SF10 check
+
+On the [saved sales inputs](fixtures/sf10-gap/date-coverage.md), all
+42 results matched the recorded SQL joins, including three zeros.
+This checks arithmetic on those snapshots. The annual and monthly
+predicates overlap. This is neither a holdout nor a runtime comparison.
+
+To replay with psycopg2 and the rebuilt extension installed in the
+connected database, run from the repository root.
+
+```python
+import json
+import zipfile
+import psycopg2
+
+gap = "specs/lakehouse/modules/fixtures/sf10-gap"
+with zipfile.ZipFile(gap + "/date-coverage.zip") as archive:
+    data = json.loads(archive.read("receipt.json"))
+with psycopg2.connect("") as db, db.cursor() as cur:
+    for table, fact in data["facts"].items():
+        for year, month in [(1995, 0)] + [(1998, i) for i in range(13)]:
+            keys = [k for k, y, m in data["dates"]["rows"]
+                    if year == y and month in (0, m)]
+            rows = data["inputs"][table]["total-records"]
+            payload = dict(fact_rows=rows,
+                           complete_counts=fact["counts"]["rows"],
+                           build_keys=keys)
+            cur.execute("select lakehouse.shadow_integer_join_sample(%s)",
+                        (json.dumps(payload),))
+            actual = sum(n for y, m, n in fact["joined"]["rows"]
+                         if year == y and month in (0, m))
+            assert cur.fetchone()[0] == actual, (table, year, month)
+```
+
 ### Repeated histogram bounds
 
 PostgreSQL [collects integer histogram bounds](../../../src/backend/commands/analyze.c)

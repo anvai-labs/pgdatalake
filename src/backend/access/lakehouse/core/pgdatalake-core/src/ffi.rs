@@ -73,7 +73,8 @@ unsafe fn shadow_input<T: serde::de::DeserializeOwned>(input: *const c_char) -> 
 #[no_mangle]
 pub unsafe extern "C" fn pg_datalake_shadow_integer_join(input: *const c_char) -> f64 {
     std::panic::catch_unwind(|| {
-        unsafe { shadow_input::<crate::join_estimate::IntegerJoinSample>(input) }?.estimated_pairs()
+        unsafe { shadow_input::<crate::join_estimate::IntegerJoinEvidence>(input) }?
+            .estimated_pairs()
     })
     .ok()
     .flatten()
