@@ -527,6 +527,11 @@ below are unchanged.
 [The two plugs](../22-managed-vs-fdw-shapes.md#the-join-filter-one-module-two-plugs-2026-12-20).
 [Event scope and training features](../19-query-shape-taxonomy-and-cost-model.md#reader-event-and-training-columns)
 
+2026-12-21 · The managed face takes the filter: both ends of an eligible
+join may be managed `CustomScan`s, and the faces may be mixed. That face
+prunes by range only and declines every table that is not a plain base read.
+[The managed plug](../22-managed-vs-fdw-shapes.md#follow-up-slices-2026-12-04).
+
 - **Admission.** Require SELECT with no modifying CTE, row marks or role
   dependency. Both ends are lakehouse scans, enrolled or unscoped,
   without row security or `checkAsUser`. The build can use an external or
