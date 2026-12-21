@@ -1,4 +1,4 @@
-"""Opt-in grouped membership on pinned Iceberg data with position deletes."""
+"""Cost-selected grouped membership on pinned Iceberg data with position deletes."""
 import argparse
 from importlib import import_module
 from pathlib import Path
@@ -68,7 +68,8 @@ def check(sql, endpoint, ddl, calls):
         assert ("Filter: (count(DISTINCT" in plan) == applied, plan
         return plan
 
-    assert sql("SHOW lakehouse.grouped_membership") == "off"
+    off = settings + "SET lakehouse.grouped_membership=off; "
+    assert sql("SHOW lakehouse.grouped_membership") == "auto"
     expect(query, False, settings)
     assert sql(settings + query) == "2|18.00|18.00"
     expect(query, True)
@@ -78,10 +79,9 @@ def check(sql, endpoint, ddl, calls):
 
     # Hold the statement and row count fixed while changing the planner's
     # evidence. No recorded statistics yet. The manifest has integer bounds.
-    auto = settings + "SET lakehouse.grouped_membership=auto; "
-    dynamic = auto + "SET lakehouse.stats_source=dynamic; "
+    dynamic = settings + "SET lakehouse.stats_source=dynamic; "
     start = len(calls)
-    expect(membership(), False, auto)
+    expect(membership(), False, settings)
     assert calls[start:] == [], calls[start:]
     expect(membership(), False, dynamic + "SET lakehouse.grouped_membership=off; ")
     baseline = calls[start:]
@@ -94,18 +94,18 @@ def check(sql, endpoint, ddl, calls):
     # One hot key dominates the join despite the high global distinct count.
     expect(membership("hot_key"), False, dynamic)
     sql("ANALYZE remote.signals")
-    expect(membership("hot_key"), True, auto)
+    expect(membership("hot_key"), True, settings)
     expect(membership("hot_key"), True, dynamic)
-    expect(membership(), True, auto)
-    expect(membership("serial_id"), False, auto)
-    expect(membership(value="fixed_id"), False, auto)
-    expect(membership(), False, auto + "SET enable_sort=off; ")
-    expect(membership("batch"), True, auto)
-    expect(membership("batch"), False, auto + "SET cpu_tuple_cost=0; ")
+    expect(membership(), True, settings)
+    expect(membership("serial_id"), False, settings)
+    expect(membership(value="fixed_id"), False, settings)
+    expect(membership(), False, settings + "SET enable_sort=off; ")
+    expect(membership("batch"), True, settings)
+    expect(membership("batch"), False, settings + "SET cpu_tuple_cost=0; ")
     for stmt, result in [(membership(), "3996"), (membership("serial_id"), "0"),
                          (membership("hot_key"), "300"),
                          (membership(value="fixed_id"), "0")]:
-        assert sql(settings + stmt) == sql(auto + stmt) == sql(on + stmt) == result
+        assert sql(off + stmt) == sql(settings + stmt) == sql(on + stmt) == result
 
     # No query identifiers, names or literal matching in the optimizer.
     expect(query.replace("ws_wh", "other_name").replace("wh1", "x"), True)
@@ -164,7 +164,7 @@ def check(sql, endpoint, ddl, calls):
     assert ["Filter: (count(DISTINCT" in plan for plan in plans] == [True, False, True], plans
     # Only a table grant admits the early cost estimate. The same query
     # remains executable with grants on just the referenced columns.
-    reader = auto + "SET ROLE membership_reader; "
+    reader = settings + "SET ROLE membership_reader; "
     expect(membership(), True, reader)
     assert sql(reader + membership()) == "3996"
     sql("REVOKE SELECT ON remote.signals FROM membership_reader; "
@@ -177,6 +177,7 @@ def check(sql, endpoint, ddl, calls):
     expect(query.replace("web_sales ws1,web_sales ws2", "local_sales ws1,local_sales ws2"), False)
     sql("ALTER FOREIGN TABLE remote.web_sales OPTIONS (DROP snapshot_id)")
     expect(query, False)
+    expect(query, False, dynamic)
     print("grouped membership matched the oracle and declined unsafe consumers and unpinned scans")
 
 

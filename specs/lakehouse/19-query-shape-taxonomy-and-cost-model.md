@@ -982,7 +982,7 @@ fixture size. [Fixture](../../src/test/lakehouse/fixtures/cte-stats-check.py)
 
 ### Entry 4. Positive membership in a self-join
 
-**Experimental, off by default on both hosts.** A self-join on a repeated
+**Cost-selected by default on the fork and loaded stock FDW.** A self-join on a repeated
 key can expand a scan into millions of pairs that every consumer reduces
 back to a set of keys. In the SF10 q99 observation, 7.2 million inputs
 produced 74.79 million pairs for 600,000 qualifying keys. The matcher
@@ -1072,8 +1072,8 @@ key/value dependence, stale recorded statistics, deletes and partial consumption
 **Execution and verification.** PostgreSQL plans the selected SQL tree.
 The existing scan, file tiles, delete handling, sort and aggregate paths
 supply the physical work. This decision needs no new scheduler, reader
-kernel, background collection or extension SQL upgrade. Keep the feature
-opt-in pending broader workload and concurrency tests. The
+kernel, background collection or extension SQL upgrade. Automatic selection requires the admission and cost checks above.
+Use `off` for a control and `force` for diagnostics. The
 [shared fixture](../../src/test/lakehouse/fixtures/grouped-membership-check.py)
 checks both hosts, mixed widths, NULLs, duplicates, deletes, role changes,
 request counts, absent statistics, a hot key and plan reversals. Future producers
@@ -1101,12 +1101,24 @@ attempts per timed execution.
 The rig used Lakekeeper for the catalog and Garage for S3-compatible storage.
 Conditional validation probes reached Garage in every timed arm.
 At SF10 the two grouped timing ranges overlapped. Keep the existing
-grouped producer for this geometry. Before widening `auto` by default,
-test its choice on sparse and skewed keys under concurrent reads, and
-compare total request counts and spill at a fixed memory budget.
+grouped producer for this geometry. The sparse and skewed controls below measure selection under concurrent
+reads, including object requests and spill at a fixed memory budget.
 These timings cover explicit pins and a serial reader. Total object-store
 cost and the effect of an access lease require separate measurements.
 [Execution receipt, plan evidence and result identities](modules/fixtures/pinned-q99-membership.json).
+
+**Default qualification on the fork.** In the release build, explicitly pinned
+SF10 q99 took 27.821 s with the pair plan and 2.747 s with automatic grouping
+(medians of three with the same one-row result). Across one warmup and three
+timed runs per arm, logical range reads rose from 267 to 299. Each read
+delivered one byte. The gain was in elapsed time. Under the reference price
+profile the entire two-arm pass modeled $0.02069 Spot or $0.05848 On-Demand.
+Billable GET, HEAD and LIST attempts remain unmeasured.
+On the 103 analyzed, catalog-current SF10 statements, EXPLAIN plans with costs
+omitted agreed between off and auto for all 103 in each statistics mode.
+The default considers only the pinned membership shape above. It leaves
+paired-statistics collection and the experimental empty-set guard separate.
+[Fork samples, snapshot IDs and cost scope](modules/fixtures/sf10-membership-default.json).
 
 #### Sparse and skewed keys under concurrent reads
 
@@ -1162,7 +1174,8 @@ and 26 GETs respectively. Every timed batch issued one REST catalog GET
 per reader and zero object HEADs or LISTs. These object counts include
 metadata, data and delete files.
 
-Keep automatic group selection opt-in. Row count and key bounds alone
+Automatic selection retains the pair plan when evidence is insufficient.
+Row count and key bounds alone
 cannot distinguish the sparse and hot keys. The [paired planning check](#paired-group-estimates)
 below tests existing pin-bound statistics and accounts separately for
 collection, planning and execution.

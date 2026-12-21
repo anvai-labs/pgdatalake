@@ -141,12 +141,12 @@ def check(sql, endpoint, calls, identity):
 
     def decision(source, expected, role=""):
         before = len(calls)
-        plan = sql(f"SET lakehouse.stats_source={source}; SET lakehouse.grouped_membership=auto; "
+        plan = sql(f"SET lakehouse.stats_source={source}; "
                    f"{role} EXPLAIN (COSTS OFF, VERBOSE) {query}")
         assert len(calls) == before, calls[before:]
         assert ("Filter: (count(DISTINCT" in plan) == expected, plan
 
-    assert sql("SHOW lakehouse.grouped_membership") == "off"
+    assert sql("SHOW lakehouse.grouped_membership") == "auto"
     decision("dynamic", False)
     for budget in (64, 1, 64):
         start = len(calls)

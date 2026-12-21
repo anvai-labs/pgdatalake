@@ -1,0 +1,114 @@
+{
+  "source_sha": "b3d2d1b529f3f16fab22d67656dec9d650597074",
+  "package_sha256": "f8ea05cb63ee797f7bafc3ca2ac7ff76dc5bfbe8ae5f53712e4adbce03302915",
+  "engine": "release fork, PostgreSQL 20devel, SF10",
+  "query": "scripts/perf/tpcds/queries99/query99.sql",
+  "stats_source": "dynamic",
+  "conditions": "Fresh foreign attachments with explicit pins, 2 workers per gather allowed, JIT off, uncontrolled caches. Three timed runs per arm. Logical server storage counts include the warmup; separate EXPLAIN ANALYZE excluded.",
+  "pins": {
+    "web_sales": "9170420233320273276",
+    "web_returns": "8898703620189360826",
+    "customer_address": "2302188698582503303",
+    "web_site": "5470357211137517483",
+    "date_dim": "4331476042592330844"
+  },
+  "arms": {
+    "off": {
+      "status": "ok",
+      "sql_sha256": "3f896ac79a4a08da5183e908a8d9ca4ee8f92d1959e8cb45654af19e8471daac",
+      "samples": [
+        {
+          "wall_s": 27.862,
+          "rows": 1,
+          "digest": "af8068cbbadf3163e3bee702803a62a6e3135e9774bd391d5f388fe57cb899ff"
+        },
+        {
+          "wall_s": 27.821,
+          "rows": 1,
+          "digest": "af8068cbbadf3163e3bee702803a62a6e3135e9774bd391d5f388fe57cb899ff"
+        },
+        {
+          "wall_s": 27.364,
+          "rows": 1,
+          "digest": "af8068cbbadf3163e3bee702803a62a6e3135e9774bd391d5f388fe57cb899ff"
+        }
+      ],
+      "p50": 27.821,
+      "warmups": 1,
+      "executions": 4,
+      "logical_storage": {
+        "head_gets": 0,
+        "whole_gets": 0,
+        "whole_bytes": 0,
+        "range_gets": 267,
+        "range_bytes": 267,
+        "stream_gets": 0,
+        "stream_bytes": 0
+      }
+    },
+    "auto": {
+      "status": "ok",
+      "sql_sha256": "3f896ac79a4a08da5183e908a8d9ca4ee8f92d1959e8cb45654af19e8471daac",
+      "samples": [
+        {
+          "wall_s": 2.721,
+          "rows": 1,
+          "digest": "af8068cbbadf3163e3bee702803a62a6e3135e9774bd391d5f388fe57cb899ff"
+        },
+        {
+          "wall_s": 2.797,
+          "rows": 1,
+          "digest": "af8068cbbadf3163e3bee702803a62a6e3135e9774bd391d5f388fe57cb899ff"
+        },
+        {
+          "wall_s": 2.747,
+          "rows": 1,
+          "digest": "af8068cbbadf3163e3bee702803a62a6e3135e9774bd391d5f388fe57cb899ff"
+        }
+      ],
+      "p50": 2.747,
+      "warmups": 1,
+      "executions": 4,
+      "logical_storage": {
+        "head_gets": 0,
+        "whole_gets": 0,
+        "whole_bytes": 0,
+        "range_gets": 299,
+        "range_bytes": 299,
+        "stream_gets": 0,
+        "stream_bytes": 0
+      }
+    }
+  },
+  "full_pass_cost": {
+    "shape_basis": "reference_only",
+    "measured_ns": 156757495827,
+    "billed_seconds": 157,
+    "spot": {
+      "compute_usd": 0.020235555555555555,
+      "unallocated_usd": 2.328756258775095e-06,
+      "subtotal_usd": 0.020689017283950617
+    },
+    "on_demand": {
+      "compute_usd": 0.0580272,
+      "unallocated_usd": 6.644835919525407e-06,
+      "subtotal_usd": 0.05848066172839506
+    },
+    "s3_requests_usd": 0.0002984,
+    "missing_request_counts": [
+      "get",
+      "head",
+      "list"
+    ]
+  },
+  "catalog_current_plan_comparison": {
+    "dynamic": {
+      "explain_pairs": 103,
+      "changed": 0
+    },
+    "recorded": {
+      "explain_pairs": 103,
+      "changed": 0
+    }
+  }
+}

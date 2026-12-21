@@ -375,14 +375,15 @@ hosts) enables collection on explicit two-column distinct refreshes
 and use in new plans for grouped distinct counts. Column order matters.
 See [setup, scope and caveats](08-maintenance.md#42-estimate-groups-with-multiple-values).
 
-**`lakehouse.grouped_membership`** (`PGC_USERSET`, default `off` on both
-hosts) controls an experimental rewrite of a repeated self-join CTE used
+**`lakehouse.grouped_membership`** (`PGC_USERSET`, default `auto` on both
+hosts) controls a cost-based rewrite of a repeated self-join CTE used
 only in positive integer key membership tests on pinned lakehouse foreign
 tables. On stock PG19, have an administrator
 [preload the module or run `LOAD 'anvai_lake_fdw'` in the session](../../src/backend/access/lakehouse/stock/README.md#opt-in-cte-pivot)
 before planning. Setting the variable alone cannot install the hook.
-Try `SET LOCAL lakehouse.grouped_membership = auto` in a transaction
-before planning. Automatic selection estimates the cost of emitting pairs
+Use `SET LOCAL lakehouse.grouped_membership = off` before planning
+to compare the original pair join. A catalog-current attachment keeps the original
+producer. The self-join requires a positive table snapshot pin. Automatic selection estimates the cost of emitting pairs
 versus grouping once. It needs table SELECT and usable row and distinct
 counts from the configured statistics source. `force` skips the cost
 comparison for controlled experiments. All semantic and execution

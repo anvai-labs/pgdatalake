@@ -31,7 +31,7 @@ enum
 };
 
 bool		lakehouse_group_estimates = false;
-static int	grouped_membership_mode = MEMBERSHIP_OFF;
+static int	grouped_membership_mode = MEMBERSHIP_AUTO;
 static const struct config_enum_entry membership_options[] = {
 	{"off", MEMBERSHIP_OFF, false},
 	{"auto", MEMBERSHIP_AUTO, false},
@@ -97,7 +97,7 @@ lakehouse_cte_pivot_guc_init(void)
 	DefineCustomEnumVariable("lakehouse.grouped_membership",
 							 "Group integer self-joins used only for positive key membership on pinned Iceberg tables.",
 							 "Auto compares estimated CTE work. Force skips costing for diagnostics.",
-							 &grouped_membership_mode, MEMBERSHIP_OFF, membership_options, PGC_USERSET, 0,
+							 &grouped_membership_mode, MEMBERSHIP_AUTO, membership_options, PGC_USERSET, 0,
 							 NULL, NULL, NULL);
 	DefineCustomBoolVariable("lakehouse.cte_pivot",
 							 "Fold per-reference discriminator quals of a multiply-referenced CTE into conditional aggregation (spec 19 §5 entry 3).",
