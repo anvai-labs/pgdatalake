@@ -258,8 +258,9 @@ PREFIX_COST_WRITE = re.compile(
     r"\s*(?:->|\.)\s*(startup_cost|total_cost)\b")
 QUALIFIER_WORD = r"(?:const|volatile|restrict|_Atomic)\b"
 TYPE_QUALIFIER = rf"(?:{QUALIFIER_WORD}\s*)*"
-READ_COST_TYPE = r"\b(?:struct\s+)?LakehouseReadCost\b"
-READ_COST_TYPE_RE = re.compile(READ_COST_TYPE)
+READ_COST_NAME = 'LakehouseReadCost'
+READ_COST_TYPE = rf"\b(?:struct\s+)?{READ_COST_NAME}\b"
+READ_COST_TOKEN = re.compile(rf"\b{READ_COST_NAME}\b")
 # C11 Annex D.1 (WG14 N1570), BMP identifier continuation ranges. D.2
 # restricts only initial characters, not a character bordering a type name.
 C11_IDENTIFIER_BMP = (
@@ -543,9 +544,8 @@ def whole_identifier_span(code, start, end, continues=identifier_continues):
 
 def read_cost_type_is_whole(code, match):
     """A type-bearing match can include qualifiers, names and initializers."""
-    name = 'LakehouseReadCost'
-    start = code.index(name, match.start(), match.end())
-    return whole_identifier_span(code, start, start + len(name), c11_identifier_continues)
+    start = code.index(READ_COST_NAME, match.start(), match.end())
+    return whole_identifier_span(code, start, start + len(READ_COST_NAME), c11_identifier_continues)
 
 
 def core_name_tokens(code, patterns):
@@ -852,7 +852,7 @@ def check_macros(name, code, problems, model_names, setters=True):
         macro_name, parameters, body = declaration.groups()
         where = f"{name}:{line}"
         if any(whole_identifier_span(body, token.start(), token.end(), c11_identifier_continues)
-               for token in READ_COST_TYPE_RE.finditer(body)):
+               for token in READ_COST_TOKEN.finditer(body)):
             problems.append(f"{where}: a macro names the LakehouseReadCost type; spell the model type directly")
         if macro_name in model_names:
             problems.append(f"{where}: a macro is named like the model's {macro_name}; a use "

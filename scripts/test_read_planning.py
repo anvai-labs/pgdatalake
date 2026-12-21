@@ -1816,10 +1816,15 @@ spool(double rows)
         self.assert_flagged('builds a LakehouseReadCost by hand', "probe: writes value ('value =')")
 
     def test_macro_type_boundary_uses_c_continuations(self):
-        self.append('managed_scan.c', '\n#define LOOKALIKE q\u20ddLakehouseReadCost\n')
-        self.assertEqual(self.problems(), [])
-        self.append('managed_scan.c', '\n#define MODEL_TYPE_ALIAS LakehouseReadCost\n')
-        self.assert_flagged('a macro names the LakehouseReadCost type')
+        for face, source in (('managed_scan.c', MANAGED), ('fdw_plan.c', FDW)):
+            self.write(face, source + '\n#define LOOKALIKE q\u20ddLakehouseReadCost\n')
+            self.assertEqual(self.problems(), [])
+            for replacement in ('struct LakehouseReadCost', 'q\u20ddstruct LakehouseReadCost'):
+                with self.subTest(face=face, replacement=replacement):
+                    self.write(face, source + f'\n#define MODEL_TYPE_ALIAS(q\u20ddstruct) {replacement}\n')
+                    self.assert_flagged('a macro names the LakehouseReadCost type')
+                    self.write(face, source)
+            self.write(face, source)
 
     def test_model_cost_lookalike_does_not_prove_a_price_source(self):
         for type_name in ('q\u0301LakehouseReadCost', 'q\u20ddLakehouseReadCost'):
