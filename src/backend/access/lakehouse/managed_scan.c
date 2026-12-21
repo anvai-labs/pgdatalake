@@ -1261,12 +1261,13 @@ lakehouse_managed_exec_run(QueryDesc *queryDesc, ScanDirection direction,
 	 * standard_ExecutorRun enters parallel mode only for the complete
 	 * execution of a plan it has not executed before: a run asked to stop
 	 * early (a cursor's FETCH, a portal resumed by Execute with a row limit)
-	 * or a second run of the same plan is executed locally.  Only the first
-	 * kind has anything to settle here.
+	 * or a second run of the same plan is executed locally.  A no-movement
+	 * run (e.g. EXPLAIN ANALYZE on CREATE TABLE AS WITH NO DATA) does not
+	 * execute the plan at all, so it must not open serial scans.
 	 */
 	if (pstmt == NULL || !pstmt->parallelModeNeeded ||
 		queryDesc->planstate == NULL || queryDesc->already_executed ||
-		count != 0)
+		direction == NoMovementScanDirection || count != 0)
 	{
 		if (prev_exec_run_hook)
 			prev_exec_run_hook(queryDesc, direction, count);

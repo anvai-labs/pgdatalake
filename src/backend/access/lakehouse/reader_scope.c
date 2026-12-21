@@ -168,12 +168,10 @@ set_scope_running(uint64 id, bool running)
  * Call `open(argument)` with the statement's scope running, for work that
  * must happen before ExecutorRun marks it so. The managed face opens its
  * serial managed scans there, just before a run enters parallel mode
- * (managed_scan.c): a scan opened while its statement runs is the
- * statement's own, takes the load-table answer the statement's planning
- * received (spec 23 §4) and shares what the statement observed. Called from
- * before this file's run hook, the scope is left not running, as that hook
- * will find it; called from inside it, the scope is running already and
- * stays so.
+ * (managed_scan.c): a scan opened while its statement runs can share a
+ * matching, usable observation, including one from planning (spec 23 §4).
+ * Before this file's run hook, the scope is left not running, as that hook
+ * will find it; inside it, the scope is running already and stays so.
  */
 void
 lakehouse_reader_scope_as_running(void *query_desc, void (*open) (void *), void *argument)

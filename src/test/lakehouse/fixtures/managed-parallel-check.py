@@ -192,13 +192,19 @@ def suspended_portal_values(db, sql_text, rows_per_execute, max_executes,
                 return values, "error:" + fields.get(b"C", "unknown")
 
 
-    drain()                                     # parameter status, ReadyForQuery
+    def require_phase(phase, expected=None):
+        got, end = drain()
+        if got or end != expected:
+            sock.close()
+            raise AssertionError((phase, end, expected))
+
+    require_phase("startup")
     sock.sendall(msg(b"Q", cstr("BEGIN")))
-    drain()
+    require_phase("BEGIN", "complete")
     sock.sendall(msg(b"P", cstr("") + cstr(sql_text) + struct.pack("!h", 0)) +
                  msg(b"B", cstr("p") + cstr("") + struct.pack("!h", 0) * 3) +
                  msg(b"S", b""))
-    drain()
+    require_phase("Parse/Bind")
     if before_first_execute is not None:
         before_first_execute()
     values, ends = [], []
@@ -217,7 +223,7 @@ def suspended_portal_values(db, sql_text, rows_per_execute, max_executes,
         raise AssertionError("portal never completed")
     if not ends[-1].startswith("error:"):
         sock.sendall(msg(b"Q", cstr("COMMIT")))
-        drain()
+        require_phase("COMMIT", "complete")
     sock.close()
     return values, ends
 
@@ -337,9 +343,8 @@ def exercise(db, directory):
         #     for the events twin: the run hook opens the serial scan right
         #     before the run enters parallel mode, so none of it begins inside
         #     it.  The leader alone reads the small table, the answer is the
-        #     serial one, and the table is loaded once in the statement: the
-        #     open takes the load-table answer the planning received (spec 23
-        #     §4), as the parallel twin's open does.
+        #     serial one, and the serial arm adds no catalog load beyond its
+        #     planning count in this fixture (spec 23 §4).
         (directory / "small").mkdir()
         analyze.materialize(directory / "small", f"s3://warehouse/{db}small", uuid4(), 1, 300)
         for extra in (directory / "small").iterdir():
@@ -433,6 +438,22 @@ def exercise(db, directory):
             assert small_loads() - before == planning_loads(settings + nested, beside, (small_route,)), \
                 ("a LIMIT 0 costs the plan's one load", settings, small_loads() - before)
 
+        # 1c2b (no-movement control). Unlike LIMIT 0, EXPLAIN ANALYZE of
+        #      CTAS WITH NO DATA passes count zero with NoMovementScanDirection.
+        #      Disable reuse so an open cannot hide behind planning's load.
+        #      The parallel-aware arm may still open at ExecutorStart.
+        no_data_settings = realistic + nested + "SET lakehouse.reuse_scope = off; "
+        no_data_query = "CREATE TEMP TABLE par_no_data AS " + beside + " WITH NO DATA"
+        planned_no_data = planning_loads(no_data_settings, no_data_query, (small_route,))
+        before = small_loads()
+        no_data = sql(db, no_data_settings +
+                      "EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF) " + no_data_query)
+        assert "Gather" in no_data and "Custom Scan (LakehouseManagedScan) on eventssmall" in no_data, no_data
+        assert "Parallel Custom Scan (LakehouseManagedScan) on eventssmall" not in no_data, no_data
+        assert small_loads() - before == planned_no_data, (
+            "no-movement run must not open the serial arm", no_data)
+        receipt["serial_custom_scan_beside_parallel"]["no_movement_does_not_open_serial_scan"] = True
+
         # 1c2c. Core permits no write of this transaction between that open
         #      and a first fetch: a function it does not know to be parallel
         #      safe makes the statement serial (nothing is opened early then),
@@ -458,7 +479,7 @@ def exercise(db, directory):
             in refused.stderr, refused.stderr
         receipt["serial_custom_scan_beside_parallel"].update({
             "staged_row_into_either_table_keeps_statement_serial": True, "cursor_exact": True,
-            "one_load_per_table_in_the_statement": True,
+            "no_additional_catalog_load_for_serial_table": True,
             "volatile_function_makes_the_statement_serial": True})
 
         # 1c3. The scan the run hook opens admits with the role core checked,
@@ -673,7 +694,7 @@ def exercise(db, directory):
 
         # 1c7. A row-limited portal over that plan executes locally, one
         #      Execute at a time. The unattached arm is never evaluated;
-        #      fetching a thousand rows in hundred-row Executes is exact.
+        #      check total cardinality and suspension/completion behavior.
         portal_options = (PORTAL_PARALLEL_OPTIONS +
                           " -c enable_hashjoin=off -c enable_mergejoin=off")
         portal_rows = ("SELECT coalesce(a.score, 0) FROM events a JOIN eventssmall s "

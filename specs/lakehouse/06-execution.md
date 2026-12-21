@@ -302,7 +302,8 @@ statement's scope running, so an enabled scope can reuse a matching,
 usable observation from planning or an earlier read (spec 23 §4). It
 can reload if reuse is disabled or no usable observation is available. A run
 core executes locally keeps the demand open for non-parallel-aware scans.
-See the
+A no-movement run, such as `EXPLAIN ANALYZE` of `CREATE TABLE AS … WITH NO
+DATA`, does not open a serial scan through this hook. See the
 [reader contract](modules/02-iceberg-reader.md#fdw-scan-ownership).
 
 ### Lakehouse scan budget · 2026-12-13
