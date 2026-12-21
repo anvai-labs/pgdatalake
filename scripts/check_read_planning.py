@@ -1016,7 +1016,9 @@ def check_model_values(name, code, found, problems, *, header=False):
 def check_face(name, code, problems, model_names):
     check_name_shapes(name, code, problems)
     check_macros(name, code, problems, model_names)
-    unprojected = code
+    # For receiver lookbehind, a directive is a boundary, not whitespace
+    # or source tokens. Keep offsets aligned with the statement projection.
+    selector_source = DIRECTIVE.sub(lambda m: '#' * len(m.group()), code)
     code = without_macros(code)			# statements are judged without the macros
     for offset, kind, token in named_cost_tokens(code):
         problems.append(f"{name}:{line_of(code, offset)}: {kind} {token}; read costs "
@@ -1103,7 +1105,7 @@ def check_face(name, code, problems, model_names):
         for write in inputs.finditer(code):
             # A namesake member is not the relation parameter. A selector
             # separated from it by a directive may be conditionally absent.
-            if follows_member_selector(unprojected, write.start()):
+            if follows_member_selector(selector_source, write.start()):
                 continue
             # A postfix increment cannot be followed directly by another
             # identifier or a grouped lvalue. The prefix arm admits only these.

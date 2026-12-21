@@ -539,6 +539,18 @@ spool(double rows)
                     '#if MEMBER\n\tbox.\n#endif\n\trel->rows++;\n}\n')
         self.assert_flagged('writes rel->rows, an input')
 
+    def test_selector_at_end_of_directive_is_not_a_member_token(self):
+        for selector in ('->', '.'):
+            for statement, field in (('rel->rows++;', 'rows'), ('++rel->tuples;', 'tuples')):
+                with self.subTest(selector=selector, statement=statement):
+                    original = '\t' + statement + '\n' + MADE
+                    directive = f'#define UNUSED_SELECTOR {selector}\n'
+                    self.write('managed_scan.c', MANAGED.replace(MADE, '\n' + original))
+                    control = self.problems()  # Preserve the diagnostic line numbers below.
+                    self.assertTrue(any(f'writes rel->{field}, an input' in p for p in control))
+                    self.write('managed_scan.c', MANAGED.replace(MADE, directive + original))
+                    self.assertEqual(self.problems(), control)
+
     def test_decrement_before_comparison_is_not_a_member_selector(self):
         helper = '\nvoid\nprobe(RelOptInfo *rel, long n)\n{\n\t(void) (%s);\n}\n'
         for expression in ('n-->rel->rows++', 'n--> rel->rows++', 'n-- > rel->rows++'):
