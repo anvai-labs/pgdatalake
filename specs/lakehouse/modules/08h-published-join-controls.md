@@ -578,3 +578,10 @@ and join every lane before releasing the reservation. Distinguish a measured
 pipe payload from path arguments, file reads, resident memory and network.
 Synthetic checks use no external catalog or database and establish no
 throughput, cloud or release claim.
+
+Failure accounting amendment (2026-12-20). Measure age from entry including
+the first grant check. Initialize the response buffer before spawning. Observe
+cancellation through child exit even after pipe EOF. Preserve an uncertain
+drain across partial lane submission and keep the full attempt charged.
+An interrupted scratch close retains disk credit. Charge partial scratch
+writes even when the frame cannot be published.

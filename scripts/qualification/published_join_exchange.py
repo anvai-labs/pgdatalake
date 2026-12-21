@@ -104,7 +104,7 @@ class Frames:
         if self.file is not None:
             try:
                 self._scratch_files.close()
-            except OSError as exc:
+            except BaseException as exc:
                 if isinstance(error, WorkerDrainFailure):
                     return
                 raise ScratchCleanupFailure from exc
@@ -123,10 +123,12 @@ class Frames:
             elif self.written + size <= self.scratch:
                 if self.file is None:
                     self.file = self._scratch_files.enter_context(_scratch_file())
-                if self.file.write(frame) != size:
+                offset = self.written
+                sent = self.file.write(frame)
+                self.written += sent or 0
+                if sent != size:
                     raise OSError("short scratch write")
-                self._index[ordinal] = self.written, size
-                self.written += size
+                self._index[ordinal] = offset, size
             else:
                 raise Refused("frame credits exhausted")
 
@@ -155,9 +157,19 @@ def transfer(binary, file, req, *, timeout=15, started=None, meter=None, cancel=
     """One bounded control write. Read through EOF even for a full frame."""
     limit = 76 + _GROUP.size * _REQUEST.unpack(req)[-1]
     deadline = monotonic() + timeout
-    proc = Popen([binary, file.path], stdin=PIPE, stdout=PIPE, stderr=DEVNULL, bufsize=0)
+
+    def interval():
+        remaining = deadline - monotonic()
+        if cancel is not None and cancel.is_set():
+            raise CancelledError
+        if remaining <= 0:
+            raise TimeoutError("worker deadline")
+        return min(remaining, 0.05)
+
     data = bytearray()
     sent = 0
+    drained = False
+    proc = Popen([binary, file.path], stdin=PIPE, stdout=PIPE, stderr=DEVNULL, bufsize=0)
     try:
         if started:
             started(proc)
@@ -168,12 +180,7 @@ def transfer(binary, file, req, *, timeout=15, started=None, meter=None, cancel=
         with DefaultSelector() as selector:
             selector.register(proc.stdout, EVENT_READ)
             while True:
-                remaining = deadline - monotonic()
-                if cancel is not None and cancel.is_set():
-                    raise CancelledError
-                if remaining <= 0:
-                    raise TimeoutError("worker deadline")
-                if not selector.select(min(remaining, 0.05)):
+                if not selector.select(interval()):
                     continue
                 piece = read(proc.stdout.fileno(), min(65536, limit + 1 - len(data)))
                 if not piece:
@@ -181,7 +188,13 @@ def transfer(binary, file, req, *, timeout=15, started=None, meter=None, cancel=
                 data.extend(piece)
                 if len(data) > limit:
                     raise ValueError("oversized reply")
-        if proc.wait(timeout=max(0, deadline - monotonic())):
+        while True:
+            try:
+                status = proc.wait(timeout=interval())
+                break
+            except TimeoutExpired:
+                continue
+        if status:
             raise RuntimeError("summary worker failed")
         return bytes(data)
     finally:
@@ -189,13 +202,16 @@ def transfer(binary, file, req, *, timeout=15, started=None, meter=None, cancel=
             if proc.poll() is None:
                 proc.kill()
                 proc.wait(timeout=5)
-        except (OSError, TimeoutExpired) as exc:
-            raise WorkerDrainFailure from exc
+            drained = True
         finally:
-            proc.stdin.close()
-            proc.stdout.close()
-            if meter:
-                meter(sent, len(data))
+            try:
+                proc.stdin.close()
+                proc.stdout.close()
+                if meter:
+                    meter(sent, len(data))
+            finally:
+                if not drained:
+                    raise WorkerDrainFailure("unconfirmed child exit")
 
 
 @contextmanager
@@ -220,6 +236,7 @@ def exchange(
     )
     lock = Lock()
     cancelled = Event()
+    uncertain = Event()
 
     def meter(sent, received):
         with lock:
@@ -237,22 +254,32 @@ def exchange(
                     store.put(req, transport(binary, file, req, meter=meter, cancel=cancelled))
                     with lock:
                         metrics["accepted"] += 1
-            except BaseException:
+            except BaseException as exc:
+                if isinstance(exc, WorkerDrainFailure):
+                    uncertain.set()
                 cancelled.set()
                 raise
 
         try:
-            with ThreadPoolExecutor(len(lanes)) as pool:
+            pool = ThreadPoolExecutor(len(lanes))
+            try:
                 jobs = [pool.submit(run, lane) for lane in lanes]
                 wait(jobs)
-                for job in jobs:
-                    if isinstance(job.exception(), WorkerDrainFailure):
-                        job.result()
                 for job in jobs:
                     if not isinstance(job.exception(), CancelledError):
                         job.result()
                 for job in jobs:
                     job.result()
+            finally:
+                cancelled.set()
+                try:
+                    pool.shutdown(wait=True, cancel_futures=True)
+                except BaseException as exc:
+                    raise WorkerDrainFailure("unconfirmed lane exit") from exc
+                # A submit failure can lose a future for an already running
+                # lane. Drain evidence must survive that failure.
+                if uncertain.is_set():
+                    raise WorkerDrainFailure("unconfirmed worker exit")
             return store.fold(requests, case.keys)
         finally:
             metrics.update(resident=store.used, spill_written=store.written, spill_read=store.read)

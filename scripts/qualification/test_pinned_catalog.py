@@ -150,3 +150,13 @@ class CatalogTests(TestCase):
             finally:
                 release.set()
             self.assertTrue(all(job.result() == b"inventory" for job in jobs))
+
+    def test_authorization_time_counts_toward_age(self):
+        def grant(pin):
+            self.now += 1_000_000_000 if self.now == 0 else 0
+            return True
+
+        cache = PinnedCatalog(lambda pin: b"inventory", grant, enabled=True, clock=lambda: self.now)
+        cache.lookup(self.pin)
+        cache.lookup(self.pin)
+        self.assertEqual(cache.stats()["calls"], 2)

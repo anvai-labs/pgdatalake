@@ -65,6 +65,7 @@ class PinnedCatalog:
             raise PermissionError("pin refused")
 
     def lookup(self, pin):
+        started = self._clock()
         while True:
             self._check(pin)
             with self._lock:
@@ -106,8 +107,8 @@ class PinnedCatalog:
             with self._lock:
                 if epoch != self._epoch:
                     raise PermissionError("catalog invalidated")
-                if not entry and self._ttl and self._clock() < now + self._ttl:
-                    self._entries[pin] = now + self._ttl, data
+                if not entry and self._ttl and self._clock() < started + self._ttl:
+                    self._entries[pin] = started + self._ttl, data
                     if len(self._entries) > 16:
                         self._entries.popitem(last=False)
             return data
