@@ -1,5 +1,8 @@
 # Anvai Lake I/O transition
 
+**2026-12-21 · Proposed [Parquet fetch planning](02h-parquet-fetch-planning.md).**
+Keep physical read selection and optional retention in Anvai Lake I/O.
+
 **2026-12-14 · Decision for implementation.** Keep one public source in
 pgdatalake during qualification. Deliver a pinned Reader first. Keep
 PostgreSQL and embedded deployments independently usable. Changing the

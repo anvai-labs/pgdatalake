@@ -1,5 +1,8 @@
 # Preference-driven Parquet read windows
 
+**2026-12-21 · Proposed [Parquet fetch planning](02h-parquet-fetch-planning.md).**
+The shared selector generates legal page, column, group and file alternatives.
+
 ## PostgreSQL default and measurement evidence
 
 PostgreSQL packages built from `lakehouse-dev` default to `lakehouse.read_window_growth=budgeted`. The earlier tagged reader prerelease predates that change. The Rust reader grows eligible windows after the consumer requests another physical batch. It limits retained growth-window payloads to 4 MiB per open file. `ReadWindowGrowth::default()` in the shared pgdatalake reader owns the inherited policy and is `Budgeted` at this revision. Direct Rust requests, recorded runs, Python calls that omit the option or pass `None`, and PostgreSQL boot and RESET values all use it. Work on a preference-driven selector builds on this policy. [PostgreSQL setting](../../../src/backend/access/lakehouse/fdw_plan.c) · [Embedded request](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/published_reader.rs)
