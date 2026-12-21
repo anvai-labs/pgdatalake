@@ -15,7 +15,7 @@
     "max_parallel_workers_per_gather": 0,
     "statement_timeout": "120s"
   },
-  "method": "Fresh private foreign relations with explicit snapshot_id on all five inputs. No local ANALYZE. Capture EXPLAIN (FORMAT JSON) for all four arms. Warm off, auto, grouped in that order. Time three cyclic permutations (off/auto/grouped, auto/grouped/off, grouped/off/auto). Wall time includes fetchall. Compare duplicate-sensitive result digest and row count with the archived original and check result type OIDs across arms.",
+  "method": "Install with CREATE EXTENSION lakehouse and explicitly LOAD the measured anvai_lake_fdw module in each backend before planning any statement under test. Fresh private foreign relations with explicit snapshot_id on all five inputs. No local ANALYZE. Capture EXPLAIN (FORMAT JSON) for all four arms. Warm off, auto, grouped in that order. Time three cyclic permutations (off/auto/grouped, auto/grouped/off, grouped/off/auto). Wall time includes fetchall. Compare duplicate-sensitive result digest and row count with the archived original and check result type OIDs across arms.",
   "arms": {
     "off": "Original SQL, grouped_membership=off",
     "auto": "Original SQL, grouped_membership=auto",
@@ -416,5 +416,12 @@
         }
       ]
     }
+  },
+  "sql_sha256_normalization": "Read the source query as UTF-8 text, strip leading and trailing whitespace with Python str.strip(), then hash the UTF-8 encoding.",
+  "fixture": {
+    "evidence": "Local PostgreSQL runtime with networked self-hosted Lakekeeper and Garage",
+    "catalog_image": "quay.io/lakekeeper/catalog@sha256:2512eb398e30289b42259d9d24971a109619bd762ecb21b22c1d667d9e4bf0ed",
+    "storage_image": "dxflrs/garage@sha256:fdb8272fcbe643eef830ee17874d5d4ed623a86501f1acbac8012583113b1c26",
+    "storage_tag": "v1.1.0"
   }
 }
