@@ -267,20 +267,33 @@ owns policy resolution, group validation, encoding, rolling, the private
 spool and Iceberg metrics. Two entry points feed the same encoder.
 
 * PostgreSQL adapts typed cells to complete groups. `GroupWriter` checks
-  their limits before accepting them. Failure invalidates the writer.
+  their limits before accepting them. A successful ownership flush keeps
+  the previous file estimate. Discarding an aborted owner clears it.
+  Failure invalidates the writer.
 * [emit_batches](../../../src/backend/access/lakehouse/core/anvai-io-writer/src/stream.rs)
   pulls a fallible stream of flat Arrow batches. The host supplies a frozen
   output schema, including field IDs, and performs casts and assignments.
   Reject missing, nonpositive or repeated IDs and schema drift, even on an
-  empty batch. A valid empty stream emits no file. Process contiguous slices
-  in order. Continue a partial group across input batches so transport
-  batch size does not determine group cuts. Parquet still encodes values.
+  empty batch. A valid empty stream emits no file. Check decimal values
+  against the declared precision on both entry points before Parquet can
+  narrow the physical type.
+
+Present a complete group to Parquet in one call. The encoder makes page
+and dictionary decisions at write boundaries. Sending partial batches
+through separately can change encoded sizes and thus rollover. Forward
+an aligned group as a slice. For fragmented groups append column spans
+to bounded Arrow builders so old source batches can be released on the
+next pull. This costs a copy for those fragments. Parquet still encodes
+values.
 
 The sink charges logical bytes using the row adapter's slot sizes and
-enforces the same 128 MiB single-row admission limit. It keeps one current
-input batch, an encoder and one open spool per lane. A slice can retain its
+enforces the same 128 MiB single-row admission limit. For variable-width
+nulls also cover the actual offset span copied by Arrow if it exceeds the
+null allowance. Each lane keeps one current input batch, at most one
+group in assembly, an encoder and one open spool. A slice can retain its
 whole backing allocation. Host admission must cover that allocation,
-encoder scratch, metrics, spool space and any retained or queued outputs.
+builder capacities, encoder scratch, metrics, spool space and any
+retained or queued outputs.
 The group limit alone does not bound resident memory.
 
 Deliver each closed spool at offset zero with rows, encoded length and

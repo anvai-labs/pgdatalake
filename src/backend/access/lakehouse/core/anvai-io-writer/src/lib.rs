@@ -3,6 +3,7 @@
 //! SQL, upload, runtime or reader dependency. Output files are provisional.
 #![forbid(unsafe_code)]
 
+mod assemble;
 mod metrics;
 mod policy;
 mod stream;
@@ -128,6 +129,15 @@ impl GroupWriter {
             return Err("Arrow batch does not match frozen target schema".into());
         }
         for (field, col) in self.schema.fields().iter().zip(batch.columns()) {
+            // Arrow's precision annotation alone does not check values.
+            // Parquet can narrow a small decimal to a physical INT32.
+            if let DataType::Decimal128(precision, _) = field.data_type() {
+                col.as_any()
+                    .downcast_ref::<arrow::array::Decimal128Array>()
+                    .ok_or("invalid decimal array")?
+                    .validate_decimal_precision(*precision)
+                    .map_err(|_| "decimal exceeds target precision")?;
+            }
             if !field.is_nullable() && col.null_count() != 0 {
                 return Err("missing required value".into());
             }
@@ -231,15 +241,23 @@ impl GroupWriter {
         })
     }
 
-    /// Close the nonempty tail, if present.
-    pub fn finish(mut self) -> Result<Option<Encoded>, String> {
+    /// End a file at a successful ownership boundary. Keep this session's
+    /// size estimate. Discard the writer entirely on rollback.
+    pub fn flush_file(&mut self) -> Result<Option<Encoded>, String> {
         if self.failed {
             return Err("writer already failed".into());
         }
-        if self.open.is_some() {
-            self.close().map(Some)
-        } else {
-            Ok(None)
+        if self.open.is_none() {
+            return Ok(None);
         }
+        self.failed = true;
+        let file = self.close()?;
+        self.failed = false;
+        Ok(Some(file))
+    }
+
+    /// Close the nonempty tail, if present.
+    pub fn finish(mut self) -> Result<Option<Encoded>, String> {
+        self.flush_file()
     }
 }

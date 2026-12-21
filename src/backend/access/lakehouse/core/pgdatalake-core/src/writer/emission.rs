@@ -83,11 +83,12 @@ impl Emission {
     pub(crate) fn finish(&mut self) -> Result<Option<Encoded>, String> {
         if self.batch.num_rows() > 0 {
             if let Some(file) = self.group()? {
-                self.encoder = None;
                 return Ok(Some(file));
             }
         }
-        self.encoder.take().map_or(Ok(None), GroupWriter::finish)
+        self.encoder
+            .as_mut()
+            .map_or(Ok(None), GroupWriter::flush_file)
     }
 }
 
@@ -247,5 +248,30 @@ mod tests {
             }
         }
         assert_eq!(next, 4096);
+    }
+
+    #[test]
+    fn ownership_flush_keeps_file_learning_until_abort() {
+        let mut writer = Emission::new(vec![WriteColumn {
+            name: "value".into(),
+            ty: IcebergType::Binary,
+            field_id: Some(1),
+        }])
+        .unwrap();
+        writer.policy = WritePolicy::resolve(
+            r#"{"parquet_row_group_rows":1,"parquet_compression":"uncompressed"}"#,
+            &BTreeMap::new(),
+        )
+        .unwrap();
+        writer.policy.set_target(4096);
+        let row = [CellValue::Bytes(vec![77; 2100])];
+        assert!(writer
+            .push(&[CellValue::Bytes(vec![55; 5900])])
+            .unwrap()
+            .is_some());
+        assert!(writer.finish().unwrap().is_none());
+        assert!(writer.push(&row).unwrap().is_some());
+        writer.discard().unwrap();
+        assert!(writer.push(&row).unwrap().is_none());
     }
 }

@@ -171,3 +171,85 @@ fn legacy_metrics_reject_reused_ids_even_across_types() {
     .is_err());
     assert!(ColumnStats::from_batch(&dup).is_err());
 }
+
+#[test]
+fn transport_batches_must_not_change_page_geometry() {
+    let n = 65_000;
+    let schema = source(1).schema();
+    let batch = RecordBatch::try_new(
+        schema.clone(),
+        vec![
+            Arc::new(Int64Array::from_iter_values(0..n as i64)),
+            Arc::new(StringArray::from_iter(
+                (0..n).map(|i| (i % 7 != 0).then(|| format!("{i:0130}"))),
+            )),
+        ],
+    )
+    .unwrap();
+    let policy = WritePolicy::resolve("{}", &BTreeMap::new()).unwrap();
+    let mut writer = GroupWriter::new(schema.clone(), policy).unwrap();
+    assert!(writer.push_group(&batch).unwrap().is_none());
+    let expected = writer.finish().unwrap().unwrap();
+    for step in [1517, 10_000, n] {
+        let input = (0..n)
+            .step_by(step)
+            .map(|i| Ok(batch.slice(i, (n - i).min(step))));
+        let mut sizes = Vec::new();
+        emit_batches(schema.clone(), policy, input, |file| {
+            sizes.push(file.bytes);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(sizes, [expected.bytes]);
+    }
+}
+
+fn single_column(array: impl arrow::array::Array + 'static) -> RecordBatch {
+    let field = Field::new("v", array.data_type().clone(), true).with_metadata(
+        std::collections::HashMap::from([("PARQUET:field_id".to_string(), "1".to_string())]),
+    );
+    RecordBatch::try_new(Arc::new(Schema::new(vec![field])), vec![Arc::new(array)]).unwrap()
+}
+
+#[test]
+fn reject_decimal_overflow_before_parquet_can_narrow_it() {
+    use arrow::array::Decimal128Array;
+    let policy = WritePolicy::resolve("{}", &BTreeMap::new()).unwrap();
+    let decimal = |v| {
+        single_column(
+            Decimal128Array::from(vec![None, Some(v)])
+                .with_precision_and_scale(6, 0)
+                .unwrap(),
+        )
+    };
+    let batch = decimal(4_294_967_297_i128);
+    let mut writer = GroupWriter::new(batch.schema(), policy).unwrap();
+    assert!(writer.push_group(&batch).is_err());
+    assert!(emit_batches(batch.schema(), policy, [Ok(batch)], |_| panic!()).is_err());
+    let valid = decimal(-999_999);
+    assert_eq!(
+        emit_batches(valid.schema(), policy, [Ok(valid)], |_| Ok(())).unwrap(),
+        2
+    );
+}
+
+#[test]
+fn charge_bytes_hidden_by_null_validity_before_group_assembly() {
+    use arrow::buffer::{NullBuffer, OffsetBuffer};
+    let array = StringArray::new(
+        OffsetBuffer::new(vec![0, 1500, 1501].into()),
+        vec![b'x'; 1501].into(),
+        Some(NullBuffer::from(vec![false, true])),
+    );
+    let batch = single_column(array);
+    let policy =
+        WritePolicy::resolve(r#"{"parquet_row_group_size":1024}"#, &BTreeMap::new()).unwrap();
+    let mut writer = GroupWriter::new(batch.schema(), policy).unwrap();
+    assert!(writer.push_group(&batch).is_err());
+    emit_batches(batch.schema(), policy, [Ok(batch)], |file| {
+        let reader = ParquetRecordBatchReaderBuilder::try_new(file.spool).unwrap();
+        assert_eq!(reader.metadata().num_row_groups(), 2);
+        Ok(())
+    })
+    .unwrap();
+}

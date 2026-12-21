@@ -1,5 +1,6 @@
-//! Push contiguous Arrow slices into one row group across input batch
-//! boundaries. Only the caller's current batch and one spool are live here.
+//! Preserve group boundaries across transport batches. Keep one partial
+//! group, the current input batch and one open file per lane.
+use super::assemble::Fragments;
 use super::{Encoded, GroupWriter, WritePolicy};
 use arrow::array::{Array, BinaryArray, StringArray};
 use arrow::datatypes::{DataType, SchemaRef};
@@ -13,7 +14,7 @@ struct Widths<'a> {
 }
 
 impl<'a> Widths<'a> {
-    fn new(batch: &'a RecordBatch) -> Self {
+    fn new(batch: &'a RecordBatch) -> Result<Self, String> {
         let mut fixed = batch.num_columns(); // validity allowance
         let mut variable = Vec::new();
         for array in batch.columns() {
@@ -22,7 +23,7 @@ impl<'a> Widths<'a> {
                     array
                         .as_any()
                         .downcast_ref::<StringArray>()
-                        .expect("Utf8")
+                        .ok_or("invalid Utf8 array")?
                         .value_offsets(),
                     array.as_ref(),
                 )),
@@ -30,7 +31,7 @@ impl<'a> Widths<'a> {
                     array
                         .as_any()
                         .downcast_ref::<BinaryArray>()
-                        .expect("Binary")
+                        .ok_or("invalid Binary array")?
                         .value_offsets(),
                     array.as_ref(),
                 )),
@@ -39,17 +40,19 @@ impl<'a> Widths<'a> {
                 _ => fixed += 8,
             }
         }
-        Self { fixed, variable }
+        Ok(Self { fixed, variable })
     }
 
     fn row(&self, index: usize) -> usize {
         self.variable
             .iter()
             .fold(self.fixed, |sum, (offsets, col)| {
+                // append_array copies the full offset span, even under a null.
+                let bytes = 4 + (offsets[index + 1] - offsets[index]) as usize;
                 sum.saturating_add(if col.is_null(index) {
-                    8
+                    bytes.max(8)
                 } else {
-                    4 + (offsets[index + 1] - offsets[index]) as usize
+                    bytes
                 })
             })
     }
@@ -110,6 +113,7 @@ pub fn emit_batches(
 ) -> Result<u64, String> {
     let mut writer = GroupWriter::new(schema, policy)?;
     let mut group = Group::default();
+    let mut fragments = Fragments::default();
     let mut rows = 0u64;
     for batch in input {
         let batch = batch?;
@@ -117,17 +121,27 @@ pub fn emit_batches(
         rows = rows
             .checked_add(batch.num_rows() as u64)
             .ok_or("stream row count overflow")?;
-        let widths = Widths::new(&batch);
+        let widths = Widths::new(&batch)?;
         let mut start = 0;
         while start < batch.num_rows() {
+            let continued = group.rows != 0;
             let end = group.take(&widths, start, batch.num_rows(), policy)?;
-            if end > start {
-                writer.write(&batch.slice(start, end - start))?;
-            }
-            if end < batch.num_rows()
+            let full = end < batch.num_rows()
                 || group.rows == policy.group_rows
-                || group.bytes >= policy.group_bytes
-            {
+                || group.bytes >= policy.group_bytes;
+            let slice = batch.slice(start, end - start);
+            if !continued && full {
+                // Aligned group. No assembly or copy is necessary.
+                writer.write(&slice)?;
+            } else {
+                if end > start {
+                    fragments.append(&slice)?;
+                }
+                if full {
+                    writer.write(&fragments.finish(batch.schema())?)?;
+                }
+            }
+            if full {
                 if let Some(file) = writer.flush(group.rows)? {
                     receive(file)?;
                 }
@@ -137,6 +151,7 @@ pub fn emit_batches(
         }
     }
     if group.rows > 0 {
+        writer.write(&fragments.finish(writer.schema.clone())?)?;
         if let Some(file) = writer.flush(group.rows)? {
             receive(file)?;
         }
@@ -148,7 +163,7 @@ pub fn emit_batches(
 }
 
 pub(super) fn validate_group(batch: &RecordBatch, policy: WritePolicy) -> Result<(), String> {
-    let widths = Widths::new(batch);
+    let widths = Widths::new(batch)?;
     let count = Group::default().take(&widths, 0, batch.num_rows(), policy)?;
     if count == 0 || count != batch.num_rows() {
         return Err("invalid pre-sized group length".into());
