@@ -335,6 +335,54 @@ pub unsafe extern "C" fn pg_datalake_scan_helpers_open(
     )
 }
 
+/// Cumulative observations for one helper scan. Files count plan ordinals.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PgDatalakeScanHelperStats {
+    pub files_skipped: u64,
+    pub files_opened: u64,
+    pub row_groups_total: u64,
+    pub row_groups_pruned: u64,
+}
+
+/// Snapshot a live handle on its creating thread without advancing the
+/// scan or invalidating a borrowed batch. Only a successful EOF makes
+/// counts final. A false result clears non-null output and must never be
+/// interpreted as an empty scan or evidence for retry.
+///
+/// # Safety
+/// A non-null output must be writable and disjoint from scan storage.
+#[no_mangle]
+pub unsafe extern "C" fn pg_datalake_scan_helpers_stats(
+    id: u64,
+    out: *mut PgDatalakeScanHelperStats,
+) -> bool {
+    if out.is_null() {
+        return false;
+    }
+    let observed = catch_unwind(|| {
+        SCANS.try_with(|table| {
+            let scans = table.try_borrow().ok()?;
+            let scan = scans.get(&id)?;
+            if scan.failure.is_some() {
+                return None;
+            }
+            scan.pool.pruning_stats()
+        })
+    });
+    let Ok(Ok(Some(stats))) = observed else {
+        out.write(PgDatalakeScanHelperStats::default());
+        return false;
+    };
+    out.write(PgDatalakeScanHelperStats {
+        files_skipped: stats.files_skipped,
+        files_opened: stats.files_opened,
+        row_groups_total: stats.groups.considered,
+        row_groups_pruned: stats.groups.pruned,
+    });
+    true
+}
+
 /// Stop and join on the creating thread. Returns 0 on stop, 1 for an
 /// absent handle (including a repeated stop), or 2 on error.
 ///

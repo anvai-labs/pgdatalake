@@ -1592,6 +1592,38 @@ join before replacing a hint or rescanning, and prove those host
 decisions with helper observations. SQL helpers and real budgeted plans
 stay disabled.
 
+### Per-scan pruning observations (S4n)
+
+An empty scan alone cannot tell PostgreSQL whether a join hint could
+have hidden the first probe row. The [pool](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/scan_helpers/pool.rs)
+keeps four cumulative counts for one pass under its existing queue lock.
+
+* Count files skipped only as the caller advances past excluded task
+  indexes. Looking ahead, repeating a permit request and stopping early
+  leave the unvisited suffix uncounted.
+* Count a successful cursor open once at acknowledgement. Include the
+  Reader's total and pruned row groups at that point, even if the file
+  never emits a batch. File counts refer to original task indexes and
+  are bounded by the inventory length. If a group sum overflows, the
+  snapshot becomes unavailable for the rest of the pass.
+
+On the creating thread, [`pg_datalake_scan_helpers_stats`](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/ffi/scan_helpers.rs)
+copies the counters without advancing the scan or invalidating its
+borrowed batch. A live snapshot can include authorized opens ahead of
+the current batch. Only successful EOF makes it final. A null output,
+unknown handle, busy registry, failure, cancellation or unavailable
+snapshot returns false and clears any supplied output. Never infer an
+empty scan from that result.
+
+The [serial comparison](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/read_task_tests/scan_helpers.rs)
+distinguishes a skipped file, a pruned group and rows removed by
+deletes at identical empty EOF. The [ABI tests](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/ffi/scan_helpers_tests.rs)
+also cover partial grants, independent handles and a fresh pass after
+stop and rewind. A future PostgreSQL consumer must take the final
+snapshot before stop, apply the counts once and leave first-slot retry
+to [the join filter](../../../src/backend/access/lakehouse/join_filter.c).
+This adds no SQL routing or worker-plan fields.
+
 ### Decision evidence
 
 Independently verify row bags or ordered results and SQL types. Include

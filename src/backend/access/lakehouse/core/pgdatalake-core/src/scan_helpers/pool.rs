@@ -6,6 +6,7 @@ use crate::memory::{
     front,
     read::{BufferPermit, ReadBudget},
 };
+use crate::published_reader::RowGroupStats;
 use crate::storage::ReadCancellation;
 use std::collections::{HashSet, VecDeque};
 use std::panic::{catch_unwind, AssertUnwindSafe};
@@ -82,7 +83,26 @@ struct Lane {
     done: bool,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct PruningStats {
+    pub(crate) files_skipped: u64,
+    pub(crate) files_opened: u64,
+    pub(crate) groups: RowGroupStats,
+}
+
+impl PruningStats {
+    fn opened(mut self, groups: RowGroupStats) -> Option<Self> {
+        self.files_opened += 1;
+        self.groups.considered = self.groups.considered.checked_add(groups.considered)?;
+        self.groups.pruned = self.groups.pruned.checked_add(groups.pruned)?;
+        Some(self)
+    }
+}
+
 struct State {
+    // File counts are bounded by the original inventory length. A group
+    // count overflow invalidates observation without changing scan results.
+    pruning: Option<PruningStats>,
     ready: bool,
     // Only this contiguous range is authorized. The caller advances it
     // after draining every lane in the previous wave. Gaps are excluded.
@@ -182,7 +202,7 @@ impl Shared {
         index: usize,
         width: usize,
         files: usize,
-        run: &impl Fn(u64, bool, &dyn Fn(), Sink<'_>) -> Result<(), UnitError>,
+        run: &impl Fn(u64, bool, &dyn Fn(RowGroupStats), Sink<'_>) -> Result<(), UnitError>,
     ) -> Result<(), UnitError> {
         let mut file = index;
         while file < files {
@@ -200,8 +220,10 @@ impl Shared {
             }
             let continued = state.continued;
             drop(state);
-            let opened = || {
-                self.lock().opening -= 1;
+            let opened = |groups| {
+                let mut state = self.lock();
+                state.pruning = state.pruning.and_then(|stats| stats.opened(groups));
+                state.opening -= 1;
                 self.changed.notify_all();
             };
             run(file as u64, continued, &opened, &mut |batch| {
@@ -274,7 +296,10 @@ impl ScanPool {
         token: ReadCancellation,
         limits: Limits,
         plan: Option<Arc<HelperPlan>>,
-        run: impl Fn(u64, bool, &dyn Fn(), Sink<'_>) -> Result<(), UnitError> + Send + Sync + 'static,
+        run: impl Fn(u64, bool, &dyn Fn(RowGroupStats), Sink<'_>) -> Result<(), UnitError>
+            + Send
+            + Sync
+            + 'static,
         mut start: impl FnMut(Worker) -> std::io::Result<JoinHandle<()>>,
     ) -> Result<Self, UnitError> {
         token.check()?;
@@ -314,6 +339,7 @@ impl ScanPool {
         };
         let shared = Arc::new(Shared {
             state: Mutex::new(State {
+                pruning: Some(PruningStats::default()),
                 ready: false,
                 open: if plan.is_some() { 0..0 } else { 0..files },
                 opening: 0,
@@ -413,6 +439,13 @@ impl ScanPool {
                         return Err(self.fail(UnitError::Cancelled));
                     }
                 }
+                // Count only ordinals passed by the caller. A wave can
+                // encounter the same gap repeatedly before a partial grant.
+                if self.next_file != start {
+                    if let Some(stats) = &mut self.shared.lock().pruning {
+                        stats.files_skipped += (self.next_file - start) as u64;
+                    }
+                }
                 if self.next_file == self.files {
                     // No grant will wake the lanes waiting on this tail.
                     self.shared.lock().open = self.files..self.files;
@@ -493,6 +526,14 @@ impl ScanPool {
         self.plan
             .as_ref()
             .map_or(&[], |plan| plan.projection.as_slice())
+    }
+
+    pub(crate) fn pruning_stats(&self) -> Option<PruningStats> {
+        let state = self.shared.lock();
+        if state.failure.is_some() || self.shared.token.is_cancelled() {
+            return None;
+        }
+        state.pruning
     }
 
     pub(crate) fn caller_limit(&self) -> Option<usize> {

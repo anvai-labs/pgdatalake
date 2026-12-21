@@ -955,3 +955,106 @@ fn join_skip_keeps_physical_ordinals_across_lane_widths() {
         .iter()
         .all(|name| *name != LATER && !name.starts_with("skip")));
 }
+
+/// One group with an equality delete on the label "erase". Only prefix
+/// has file bounds. A score hint can exclude the same rows only at open.
+pub(crate) fn pruning_fixture(label: &'static str) -> (PreparedReadPlan, impl Fn() -> usize) {
+    let mut objects = fixture_objects(Some(7));
+    let first = parquet(vec![
+        (
+            "prefix",
+            Some(17),
+            Arc::new(Int64Array::from(vec![10, 11, 12])),
+        ),
+        (
+            "score",
+            Some(7),
+            Arc::new(Int64Array::from(vec![20, 21, 22])),
+        ),
+        (
+            "label",
+            Some(11),
+            Arc::new(StringArray::from(vec![label; 3])),
+        ),
+    ]);
+    let mut entries = crate::manifest::parse_manifest(&objects["data.avro"]).unwrap();
+    let file = &mut entries[0].data_file;
+    file.file_size_in_bytes = i64::try_from(first.len()).unwrap();
+    file.lower_bounds.insert(17, 10_i64.to_le_bytes().to_vec());
+    file.upper_bounds.insert(17, 12_i64.to_le_bytes().to_vec());
+    objects.insert(FIRST, first);
+    replace_data_manifest(&mut objects, &entries[..1]);
+    let fixture = SignedFixture::new(objects, ProviderResponse::Available);
+    (fixture.plan(None).prepare_managed().unwrap(), move || {
+        fixture.requests().len()
+    })
+}
+
+#[test]
+fn helper_pruning_distinguishes_three_empty_scans() {
+    use crate::scan_helpers::{Limits, ScanPool};
+    let (read, requests) = pruning_fixture("erase");
+    for (field, expected) in [
+        (Some("prefix"), (1, 0, 0, 0)),
+        (Some("score"), (0, 1, 1, 1)),
+        (None, (0, 1, 1, 0)),
+    ] {
+        let hint = field.map(|field| ScanPredicate::Eq {
+            field: field.into(),
+            value: json!(100),
+        });
+        let options = ReadTaskOptions {
+            join_predicate: hint.as_ref(),
+            ..Default::default()
+        };
+        let serial = if read.join_keeps_task(0, hint.as_ref()) {
+            let mut rows = read.open_task(0, &["score"], options).unwrap();
+            assert!(rows.next_batch().unwrap().is_none());
+            (
+                0,
+                1,
+                rows.row_groups_total as u64,
+                rows.row_groups_pruned as u64,
+            )
+        } else {
+            (1, 0, 0, 0)
+        };
+        assert_eq!(serial, expected);
+        let plan = HelperPlan::new(
+            &read,
+            vec!["score".into()],
+            options,
+            ReadCancellation::default(),
+        )
+        .unwrap();
+        let mut pool = ScanPool::start(
+            plan,
+            Limits {
+                workers: 2,
+                batches: 2,
+                bytes: BYTE_BUDGET,
+                caller_bytes: 0,
+                execution_bytes: 0,
+            },
+        )
+        .unwrap();
+        let before = requests();
+        for _ in 0..2 {
+            assert!(pool.next().unwrap().is_none());
+            let stats = pool.pruning_stats().unwrap();
+            assert_eq!(
+                (
+                    stats.files_skipped,
+                    stats.files_opened,
+                    stats.groups.considered,
+                    stats.groups.pruned
+                ),
+                serial,
+                "missing evidence at empty EOF for {field:?}"
+            );
+        }
+        if field == Some("prefix") {
+            assert_eq!(requests(), before, "excluded file requested");
+        }
+    }
+}
