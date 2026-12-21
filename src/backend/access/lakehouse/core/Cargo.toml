@@ -12,6 +12,9 @@ license = "PostgreSQL"
 #   cargo clippy --workspace --all-targets -- -D warnings
 # (the [workspace.lints] block below raises pedantic; do NOT pass -W clippy::pedantic
 # on the command line — it would override the justified allows below)
+[workspace.lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(pgdatalake_backend_fixture)'] }
+
 [workspace.lints.clippy]
 pedantic = { level = "warn", priority = -1 }
 # Style-noise lints that fight this codebase's conventions; each needs a

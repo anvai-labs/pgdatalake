@@ -1,5 +1,10 @@
 //! One explicitly enrolled, exact-pin Iceberg read over REST and S3.
 
+// Only the disposable backend probe opts into the test admission below.
+// Keep optimized release artifacts with debug assertions off ineligible.
+#[cfg(all(pgdatalake_backend_fixture, not(debug_assertions)))]
+compile_error!("the backend fixture requires debug assertions");
+
 use std::{
     collections::{BTreeMap, BTreeSet},
     fmt,
@@ -399,7 +404,7 @@ pub(crate) struct BoundReadObservation {
 
 pub(crate) struct BoundSnapshotPlan {
     // Replay is an admission property even when no data cache is configured.
-    #[cfg(all(test, feature = "host-integration"))]
+    #[cfg(all(any(test, pgdatalake_backend_fixture), feature = "host-integration"))]
     recorded: bool,
     format_version: FormatVersion,
     plan: ScanPlan,
@@ -562,7 +567,7 @@ impl BoundSnapshotPlan {
                 "managed v3 reads require Puffin deletion vectors for delete files",
             ));
         }
-        #[cfg(test)]
+        #[cfg(any(test, pgdatalake_backend_fixture))]
         if !self.recorded {
             let mut read = self.prepare()?;
             read.direct_managed = true;
@@ -1130,7 +1135,7 @@ impl BoundReadObservation {
         let schema = schema.clone();
         let format_version = md.format_version;
         Ok(BoundSnapshotPlan {
-            #[cfg(all(test, feature = "host-integration"))]
+            #[cfg(all(any(test, pgdatalake_backend_fixture), feature = "host-integration"))]
             recorded: recorded.is_some(),
             format_version,
             plan,

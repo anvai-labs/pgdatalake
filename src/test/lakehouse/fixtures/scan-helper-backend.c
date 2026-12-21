@@ -1,0 +1,163 @@
+/* Disposable test module. Preload only in the fixture's private server. */
+#include "postgres.h"
+
+#include <stdatomic.h>
+#include <sys/syscall.h>
+#include <unistd.h>
+
+#include "fmgr.h"
+#include "miscadmin.h"
+#include "utils/guc.h"
+#include "utils/memutils.h"
+#include "lakehouse.h"
+#include "read_planning.h"
+#include "scan_helper_admission.h"
+
+PG_MODULE_MAGIC;
+
+void
+_PG_init(void)
+{
+	DefineCustomIntVariable("lakehouse.scan_parallelism",
+							"Fixture participant cap.", NULL,
+							&lakehouse_scan_parallelism, 4, 0, 1025,
+							PGC_USERSET, 0, NULL, NULL, NULL);
+	lakehouse_scan_helper_guc_init();
+	lakehouse_file_open_guc_init();
+}
+
+/* Isolate the CPU count on small CI runners. The pool and DSM are real. */
+int32_t
+__wrap_pg_datalake_available_parallelism(void)
+{
+	return 8;
+}
+
+/* Observe the real exit drain while the host still owns the permits. */
+extern bool __real_pg_datalake_scan_helpers_stop_all(void);
+
+bool
+__wrap_pg_datalake_scan_helpers_stop_all(void)
+{
+	bool		joined = __real_pg_datalake_scan_helpers_stop_all();
+
+	if (joined)
+	{
+		elog(LOG, "fixture drained helpers for %d", MyProcPid);
+		for (int i = 0; i < 1000 && access("hold_join", F_OK) == 0; i++)
+			pg_usleep(10000L);
+	}
+	return joined;
+}
+
+/*
+ * Keep evidence across cancellation and rollback. Only the leader can
+ * report a violation, including one during an expected error.
+ */
+static atomic_bool wrong_thread;
+
+static bool
+probe_interrupted(void)
+{
+	if (syscall(SYS_gettid) != getpid())
+	{
+		atomic_store(&wrong_thread, true);
+		return true;
+	}
+	return lakehouse_read_interrupted();
+}
+
+static void
+begin_probe(LakehouseHelperGrant *grant, int port)
+{
+	PgDatalakeManagedReadRequest request = {0};
+	ManagedReadObservation *observation;
+	ScanSession *session;
+	char		err[512] = {0};
+	char	   *endpoint;
+
+	if (port <= 0 || port > 65535)
+		elog(ERROR, "invalid fixture port");
+	endpoint = psprintf("http://127.0.0.1:%d", port);
+	request.binding.expected_table_uuid = "12d81351-dcd3-4306-b360-d67581816c02";
+	request.binding.storage_root = "s3://warehouse/probe";
+	request.binding.catalog_prefix = "enrolled";
+	request.binding.s3_region = "us-east-1";
+	request.catalog_endpoint = endpoint;
+	request.namespace_ = "probe";
+	request.table = "events";
+	request.s3_endpoint = endpoint;
+	request.s3_access_key = "fixture";
+	request.s3_secret_key = "fixture";
+	request.authority_id[0] = 1;
+	request.incarnation_id[0] = 2;
+	request.anchor_snapshot_id = 501;
+	observation = pg_datalake_managed_read_observe(&request, NULL, err, sizeof(err));
+	if (!observation)
+		elog(ERROR, "fixture observation: %s", err);
+	session = pg_datalake_managed_read_plan_cut(&observation, 501, NULL, NULL,
+												NULL, NULL, err, sizeof(err));
+	if (!session)
+		elog(ERROR, "fixture cut: %s", err);
+	grant->handle = pg_datalake_scan_helpers_begin(session, "[\"score\"]",
+												   grant->count, grant->count, 8 * 1024 * 1024,
+												   probe_interrupted, err, sizeof(err));
+	pg_datalake_scan_free(session);
+	if (!grant->handle)
+		elog(ERROR, "fixture begin: %s", err);
+}
+
+/* Modes: 0 drain, 1 pause in a cursor, 2 hold until exit, 3 retry an error. */
+PG_FUNCTION_INFO_V1(probe_pool);
+Datum
+probe_pool(PG_FUNCTION_ARGS)
+{
+	int			mode = PG_GETARG_INT32(1);
+	MemoryContext owner = mode == 2 ? TopMemoryContext : fcinfo->flinfo->fn_mcxt;
+	LakehouseHelperGrant *grant = fcinfo->flinfo->fn_extra;
+	LakehouseFileOpen cursor = {.requested = 2};
+	PgDatalakeRowBatch batch;
+	uint64		file;
+	int64		rows = 0;
+	char		err[512] = {0};
+
+	if (atomic_load(&wrong_thread))
+		elog(ERROR, "fixture interrupt probe ran on a worker");
+	if (grant == NULL)
+	{
+		grant = MemoryContextAllocZero(owner, sizeof(*grant));
+		if (!lakehouse_scan_helpers_acquire(grant, owner, 6, LAKEHOUSE_HELPER_SERIAL))
+			PG_RETURN_INT64(0);
+		begin_probe(grant, PG_GETARG_INT32(0));
+		fcinfo->flinfo->fn_extra = grant;
+	}
+	for (;;)
+	{
+		int			status;
+
+		status = lakehouse_next_helper_batch(grant->handle, &cursor, &file,
+											 &batch, err, sizeof(err));
+		if (status == 1)
+			break;
+		if (status == 2 && mode == 3)
+		{
+			char		retry[512] = {0};
+
+			if (err[0] == '\0' ||
+				lakehouse_next_helper_batch(grant->handle, &cursor, &file, &batch,
+											retry, sizeof(retry)) != 2 ||
+				strcmp(err, retry) != 0)
+				elog(ERROR, "fixture pull lost the original failure");
+			elog(ERROR, "fixture repeated the same storage error");
+		}
+		if (status != 0)
+			elog(ERROR, "fixture pull: %s", err);
+		rows += batch.live_count;
+		if (mode == 1 || mode == 2)
+			PG_RETURN_INT64(grant->count);
+	}
+	if (!lakehouse_scan_helpers_release(grant))
+		elog(ERROR, "fixture failed to stop");
+	fcinfo->flinfo->fn_extra = NULL;
+	PG_RETURN_INT64(rows);
+}
