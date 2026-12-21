@@ -327,24 +327,59 @@ class Face:
                     return cursor.underlying_typedef_type.get_canonical().get_declaration().canonical
         return None
 
-    def address_operand(self, cursor, unary_kind):
-        operand = self.unwrap(next(iter(cursor.get_children()), None))
-        while operand is not None:
-            if (operand.kind == self.kind.UNARY_OPERATOR
+    def choose_expr_values(self, cursor):
+        """Clang exposes GNU choose expressions without a distinct cursor kind."""
+        if cursor.kind != self.kind.UNEXPOSED_EXPR:
+            return ()
+        children = list(cursor.get_children())
+        if len(children) != 3 or not all(child.kind.is_expression() for child in children):
+            return ()
+        tokens = (token.spelling for token in cursor.get_tokens() if token.kind != self.ci.TokenKind.COMMENT)
+        if next(tokens, None) != '__builtin_choose_expr' or next(tokens, None) != '(':
+            return ()
+        depth = 1
+        for token in tokens:
+            if token == '(':
+                depth += 1
+            elif token == ')':
+                depth -= 1
+                if depth == 0:
+                    return children[1:] if next(tokens, None) is None else ()
+        return ()
+
+    def address_operands(self, cursor, unary_kind):
+        """Yield possible addressed lvalues; leave unproved wrappers opaque."""
+        pending = [next(iter(cursor.get_children()), None)]
+        while pending:
+            operand = self.unwrap(pending.pop())
+            if (operand is not None and operand.kind == self.kind.UNARY_OPERATOR
                     and unary_kind(operand) in (UNARY_REAL, UNARY_EXTENSION)):
                 # In a valid address expression __real__ preserves the
                 # underlying lvalue (the model's Cost is a real scalar).
-                operand = self.unwrap(next(iter(operand.get_children()), None))
-            elif operand.kind == self.kind.GENERIC_SELECTION_EXPR:
+                pending.append(next(iter(operand.get_children()), None))
+                continue
+            if operand is not None and operand.kind == self.kind.GENERIC_SELECTION_EXPR:
                 children = list(operand.get_children())
                 # libclang exposes associations, not the selected index. A
                 # valid expression with only one association must select it.
-                if len(children) != 2 or not children[1].kind.is_expression():
-                    break
-                operand = self.unwrap(children[1])
-            else:
-                break
-        return operand
+                if len(children) == 2 and children[1].kind.is_expression():
+                    pending.append(children[1])
+                    continue
+            if operand is not None and (choices := self.choose_expr_values(operand)):
+                pending.extend(choices)
+                continue
+            yield operand
+
+    def model_address_name(self, operand, model_record):
+        variable = self.referenced_variable(operand)
+        if variable is not None and variable.type.get_canonical().get_declaration().canonical == model_record:
+            return f"{variable.spelling}, a {COST_TYPE}"
+        if operand is not None and operand.kind == self.kind.MEMBER_REF_EXPR:
+            field = operand.referenced
+            record = field.semantic_parent if field is not None else None
+            if record is not None and record.canonical == model_record:
+                return f"member {field.spelling} of a {COST_TYPE}"
+        return None
 
     def check_model_addresses(self):
         model_record = self.model_cost_record()
@@ -355,17 +390,12 @@ class Face:
             if (cursor.kind != self.kind.UNARY_OPERATOR or not self.in_face(cursor)
                     or unary_kind(cursor) != UNARY_ADDRESS_OF):
                 continue
-            operand = self.address_operand(cursor, unary_kind)
-            variable = self.referenced_variable(operand)
-            if variable is not None and variable.type.get_canonical().get_declaration().canonical == model_record:
-                self.problems.append(f"{self.where(cursor)}: takes the address of "
-                                     f"{variable.spelling}, a {COST_TYPE} [ast]")
-            elif operand is not None and operand.kind == self.kind.MEMBER_REF_EXPR:
-                field = operand.referenced
-                record = field.semantic_parent if field is not None else None
-                if record is not None and record.canonical == model_record:
-                    self.problems.append(f"{self.where(cursor)}: takes the address of member "
-                                         f"{field.spelling} of a {COST_TYPE} [ast]")
+            names = {self.model_address_name(operand, model_record)
+                     for operand in self.address_operands(cursor, unary_kind)}
+            if names and None not in names:
+                # A choice is a violation only when every exposed arm is one.
+                name = names.pop() if len(names) == 1 else f"a {COST_TYPE} value or member"
+                self.problems.append(f"{self.where(cursor)}: takes the address of {name} [ast]")
 
     def check_writes(self, function):
         for target, op, value, cursor in self.writes(function):

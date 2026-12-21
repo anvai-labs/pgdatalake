@@ -243,6 +243,7 @@ class ReadPlanningAstTest(unittest.TestCase):
                                    ('total_cost', '&pointer->total_cost'),
                                    ('total_cost', '&FIELD(cost)'),
                                    ('total_cost', '&__real__ cost.total_cost'),
+                                   ('total_cost', '&__builtin_choose_expr(1, cost.total_cost, cost.total_cost)'),
                                    ('startup_cost', '&_Generic(0, int: cost.startup_cost)')):
                 with self.subTest(face=face, address=address):
                     tail = ('\n#include "address.h"\nextern void tweak(Cost *);\n'
@@ -263,7 +264,8 @@ class ReadPlanningAstTest(unittest.TestCase):
                 'void\nprobe(struct Other *other)\n{\n'
                 ' struct LakehouseReadCost { Cost total_cost; } local;\n'
                 ' inspect(&other->total_cost);\n inspect(&local.total_cost);\n'
-                ' inspect(&__real__ other->total_cost);\n}\n')
+                ' inspect(&__real__ other->total_cost);\n'
+                ' inspect(&__builtin_choose_expr(1, other->total_cost, local.total_cost));\n}\n')
         for face, source in (('managed_scan.c', MANAGED), ('fdw_plan.c', FDW)):
             with self.subTest(face=face):
                 self.assertEqual(self.check(face, source + tail), [])
@@ -290,11 +292,14 @@ class ReadPlanningAstTest(unittest.TestCase):
                 self.assert_flagged(self.check(face, source + tail),
                                     'takes the address of member total_cost of a LakehouseReadCost')
 
-    def test_address_of_unselected_generic_member_stays_clean(self):
-        tail = ('\nstruct Other { Cost total_cost; };\nextern void tweak(Cost *);\n'
-                'void\nprobe(LakehouseReadCost value, struct Other *other)\n'
-                '{ tweak(&_Generic(0, float: value.total_cost, default: other->total_cost)); }\n')
-        self.assertEqual(self.check('managed_scan.c', MANAGED + tail), [])
+    def test_address_of_unselected_model_member_stays_clean(self):
+        for expression in ('_Generic(0, float: value.total_cost, default: other->total_cost)',
+                           '__builtin_choose_expr(0, value.total_cost, other->total_cost)'):
+            with self.subTest(expression=expression):
+                tail = ('\nstruct Other { Cost total_cost; };\nextern void tweak(Cost *);\n'
+                        'void\nprobe(LakehouseReadCost value, struct Other *other)\n'
+                        f'{{ tweak(&{expression}); }}\n')
+                self.assertEqual(self.check('managed_scan.c', MANAGED + tail), [])
 
     def test_faithful_spellings_stay_clean(self):
         # Spellings the lexical guard trades against: real calls through
