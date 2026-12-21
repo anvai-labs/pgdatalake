@@ -22,10 +22,12 @@ from publication_fixture import HDR, PSQL, SEG, sql
 
 
 @contextmanager
-def origins(objects, route=None, pointer=None, headers=None):
+def origins(objects, route=None, pointer=None, headers=None, *, responses=None):
     """Fake catalog + object store. `calls` records (method, path); with
     `headers` (a list) every request also appends (method, path,
-    Authorization) so a fixture can see which storage credential signed it."""
+    Authorization) so a fixture can see which storage credential signed it.
+    An optional responses list captures (method, path, payload bytes) for
+    accepted requests, including a zero-length payload for HEAD."""
     calls = []
 
     class Origin(BaseHTTPRequestHandler):
@@ -64,6 +66,8 @@ def origins(objects, route=None, pointer=None, headers=None):
             self.send_header("ETag", '"fixture"')
             self.send_header("Last-Modified", "Wed, 01 Jan 2025 00:00:00 GMT")
             self.send_header("Content-Length", str(len(data)))
+            if responses is not None:
+                responses.append((self.command, self.path, len(data) if self.command == "GET" else 0))
             self.end_headers()
             if self.command == "GET":
                 self.wfile.write(data)
