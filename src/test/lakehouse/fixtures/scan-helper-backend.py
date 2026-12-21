@@ -17,6 +17,13 @@ probe = import_module("scan-helper-admission")
 analyze = import_module("managed-analyze-check")
 
 
+# Mirror HOST_SIGNALS in the Rust scan helper startup tests. PostgreSQL
+# installs a floating-point exception handler even in a private server.
+HOST_SIGNALS = (signal.SIGHUP, signal.SIGINT, signal.SIGQUIT, signal.SIGTERM,
+                signal.SIGALRM, signal.SIGUSR1, signal.SIGUSR2, signal.SIGCHLD,
+                signal.SIGPIPE, signal.SIGFPE)
+
+
 def tasks(pid):
     out = {}
     for path in Path(f"/proc/{pid}/task").iterdir():
@@ -80,8 +87,7 @@ def check(bindir, module, *, production):
                 assert active.pop(pid) == initial[pid], active
                 assert len(active) == n, active
                 for _, mask in active.values():
-                    for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGQUIT, signal.SIGHUP,
-                                signal.SIGUSR1, signal.SIGUSR2, signal.SIGALRM, signal.SIGCHLD):
+                    for sig in HOST_SIGNALS:
                         assert mask & (1 << (sig - 1)), (mask, sig)
                 return set(active)
 
