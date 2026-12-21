@@ -4084,6 +4084,7 @@ impl ParquetRows {
                         view.decimal_scale = i32::from(*scale);
                         view.i64s = i64s.into();
                     } else {
+                        drop(i64s);
                         view.kind = BatchKind::Rendered;
                         view.rendered = (0..nrows)
                             .map(|r| {
@@ -4156,7 +4157,7 @@ impl ParquetRows {
                         .as_any()
                         .downcast_ref::<arrow::array::StringArray>()
                         .expect("utf8");
-                    view.rendered.reserve(nrows);
+                    view.rendered.reserve_exact(nrows);
                     for r in 0..nrows {
                         let s = if view.nulls[r] != 0 { "" } else { a.value(r) };
                         if s.contains('\0') {
@@ -4184,7 +4185,7 @@ impl ParquetRows {
                         .as_any()
                         .downcast_ref::<arrow::array::LargeStringArray>()
                         .expect("large utf8");
-                    view.rendered.reserve(nrows);
+                    view.rendered.reserve_exact(nrows);
                     for r in 0..nrows {
                         let s = if view.nulls[r] != 0 { "" } else { a.value(r) };
                         if s.contains('\0') {
@@ -4634,26 +4635,28 @@ fn cell_from_arrow(col: &dyn arrow::array::Array, row: usize) -> CellValue {
     }
 }
 
+/// Exact UTF-8 length, including sign, leading zero and decimal point.
+pub(crate) fn decimal128_len(v: i128, scale: i8) -> usize {
+    let digits = v.unsigned_abs().checked_ilog10().unwrap_or(0) as usize + 1;
+    let scale = scale.max(0) as usize;
+    digits.max(scale + 1) + usize::from(scale > 0) + usize::from(v < 0)
+}
+
 /// Canonical decimal TEXT from an unscaled i128 and scale (trailing scale
 /// digits always shown: 12345/2 -> "123.45", -500/2 -> "-5.00").
 pub(crate) fn format_decimal128(v: i128, scale: i8) -> String {
-    let neg = v < 0;
-    let mut digits = v.unsigned_abs().to_string();
+    use std::fmt::Write;
+    let mut result = String::with_capacity(decimal128_len(v, scale));
     let scale = scale.max(0) as usize;
-    let body = if scale == 0 {
-        digits
-    } else {
-        while digits.len() <= scale {
-            digits.insert(0, '0');
-        }
-        let split = digits.len() - scale;
-        format!("{}.{}", &digits[..split], &digits[split..])
-    };
-    if neg {
-        format!("-{body}")
-    } else {
-        body
+    let width = scale + 1;
+    if v < 0 {
+        result.push('-');
     }
+    write!(result, "{:0width$}", v.unsigned_abs()).expect("writing to String");
+    if scale > 0 {
+        result.insert(result.len() - scale, '.');
+    }
+    result
 }
 
 /// `HH:MM:SS.<f-width>` from a time value in microseconds.
@@ -6799,6 +6802,23 @@ mod tests {
             }
         }
         assert_eq!(seen, vec!["a", "b", "d", "e"]);
+    }
+
+    #[test]
+    fn decimal_rendering_uses_one_exact_allocation_even_at_extremes() {
+        for (v, scale, expected) in [
+            (0, 2, "0.00"),
+            (-1, 5, "-0.00001"),
+            (12345, 2, "123.45"),
+            (-500, 2, "-5.00"),
+            (7, -1, "7"),
+            (i128::MIN, 0, "-170141183460469231731687303715884105728"),
+            (i128::MAX, 38, "1.70141183460469231731687303715884105727"),
+        ] {
+            let text = super::format_decimal128(v, scale);
+            assert_eq!(text, expected);
+            assert_eq!(text.capacity(), expected.len());
+        }
     }
 
     /// TDD anchor (M1 slice 21, conformance gate): decimal128 columns

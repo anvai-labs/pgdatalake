@@ -468,6 +468,7 @@ fn pool_delivers_every_signed_file_in_order_and_can_stop_after_one_batch() {
         workers: 2,
         batches: 2,
         bytes: BYTE_BUDGET,
+        caller_bytes: 0,
         execution_bytes: 0,
     };
     let mut pool = ScanPool::start(plan, limits).unwrap();
@@ -529,6 +530,7 @@ fn pool_cancels_a_held_get_before_the_response() {
             workers: 2,
             batches: 2,
             bytes: BYTE_BUDGET,
+            caller_bytes: 0,
             execution_bytes: 0,
         },
     )
@@ -575,6 +577,7 @@ fn opens_follow_demand_and_partial_grants_without_reusing_a_permit() {
             workers: 3,
             batches: 3,
             bytes: BYTE_BUDGET,
+            caller_bytes: 0,
             execution_bytes: 0,
         },
     )
@@ -632,6 +635,7 @@ fn a_held_open_keeps_its_grant_until_the_caller_cancels_and_joins() {
             workers: 2,
             batches: 2,
             bytes: BYTE_BUDGET,
+            caller_bytes: 0,
             execution_bytes: 0,
         },
     )
@@ -675,6 +679,7 @@ fn a_filtered_file_does_not_enable_speculative_opens() {
             workers: 3,
             batches: 3,
             bytes: BYTE_BUDGET,
+            caller_bytes: 0,
             execution_bytes: 0,
         },
     )

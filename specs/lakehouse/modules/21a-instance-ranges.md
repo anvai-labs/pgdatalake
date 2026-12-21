@@ -1384,10 +1384,8 @@ for the real reader. Neither SQL reader starts a helper.
 
 The [output tests](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/reuse/helper_output_tests.rs)
 exercise these lifetimes and the one-byte-short limits. This covers the
-transferred payload only. The original decoder allocations, plan copy,
-temporary and metadata allocations and additional conversion storage on
-the caller still need their own bounds. Measure the extra copy before
-drawing performance conclusions.
+transferred payload only. S4i below accounts separately for the caller's
+column views. Measure the extra copy before drawing performance conclusions.
 
 ### Sharing retained Arrow storage with the Reader (S4f)
 
@@ -1443,9 +1441,42 @@ before launch take no grant.
 The [Linux fixtures](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/reuse/helper_output_tests.rs)
 check funding at spawn, competing debits, cancellation on a full queue,
 partial startup and final release across pools. Keep real budgeted plans
-and SQL helpers disabled. Plan, decoder, temporary and conversion storage
-still need separate bounds. Public Reader output stays under
+and SQL helpers disabled. Public Reader output stays under
 `ReaderAdmission`.
+
+### Caller column views in funded pools (S4i)
+
+Before starting a funded pool, set aside part of its execution grant for
+one borrowed PostgreSQL batch view. Refuse a caller share larger than the
+grant before contacting the owner. Producers cannot spend this share,
+even when a later file fills its queue before the head file finishes.
+A zero-column view needs no additional bytes for column storage.
+
+The [PostgreSQL adapter](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/ffi/column_budget.rs)
+checks the full view before building any column. Count each occurrence of
+a projected field and all physical rows, including rows absent from the
+live index. Check each allocation size and the sum for overflow.
+
+* Include the Rust and C column descriptor vectors, null flags, expanded
+  booleans, widened values and timestamp conversions. Count binary spans
+  while borrowing their bytes. Already funded Arrow backing and the live
+  index keep their existing charge.
+* Include string descriptors, spans and copied UTF-8 or rendered decimal
+  bytes. A decimal column switches to text if any non-null value cannot
+  fit the narrow representation. Release the speculative integer vector
+  before allocating the larger representation.
+* Refuse a shortfall or a renderer without a bound. The
+  [caller](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/ffi/scan_helpers.rs)
+  frees vector capacity and invalidates prior pointers on the next pull
+  or stop. On failure, return no batch, join workers and keep the error
+  terminal. Reuse the reserved share across successful pulls.
+
+These bounds cover the requested capacities of column vectors and string
+contents in the scripted path. Allocator overhead, error messages, the
+plan copy, metadata, worker conversion, decoder scratch, other temporary
+storage and PostgreSQL slot conversion remain outside this calculation.
+The worker still checks conversion before its row filter. Keep both SQL
+faces and real budgeted helper plans ineligible pending the remaining gates.
 
 ### Decision evidence
 

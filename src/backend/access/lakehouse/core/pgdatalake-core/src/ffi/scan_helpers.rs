@@ -55,12 +55,13 @@ thread_local! {
 }
 
 struct Scan {
-    pool: ScanPool,
     probe: Option<ReadInterruptProbe>,
     projection: Vec<String>,
-    output: Option<OutputBatch>,
-    view: Vec<BatchColumnView>,
+    // Field drop order also applies to stop, stop-all and registry teardown.
     columns: Vec<PgDatalakeBatchColumn>,
+    view: Vec<BatchColumnView>,
+    output: Option<OutputBatch>,
+    pool: ScanPool,
     failure: Option<String>,
 }
 
@@ -93,8 +94,15 @@ impl Scan {
     }
 
     fn invalidate(&mut self) {
-        self.columns.clear();
-        self.view.clear();
+        if self.pool.caller_limit().is_some() {
+            // Clearing the vectors would retain their capacity into the
+            // next pull, possibly beyond the lifetime of the pool grant.
+            self.columns = Vec::new();
+            self.view = Vec::new();
+        } else {
+            self.columns.clear();
+            self.view.clear();
+        }
         self.output = None;
     }
 
@@ -112,6 +120,10 @@ impl Scan {
         };
         let output = self.output.insert(batch);
         let arrays = &output.data;
+        if let Some(limit) = self.pool.caller_limit() {
+            super::column_budget::admit(arrays, limit)?;
+            self.columns = Vec::with_capacity(arrays.num_columns());
+        }
         self.view = ParquetRows::batch_columns(arrays, 0..arrays.num_columns(), &self.projection)
             .map_err(|e| e.to_string())?;
         Ok(Pull::Batch((
@@ -136,8 +148,8 @@ impl Scan {
         let result = catch_unwind(AssertUnwindSafe(|| operation(self)))
             .unwrap_or_else(|panic| Err(panic_message(&panic)));
         if let Err(error) = &result {
-            self.pool.stop();
             self.invalidate();
+            self.pool.stop();
             self.failure = Some(error.clone());
         }
         result
@@ -178,6 +190,7 @@ pub unsafe extern "C" fn pg_datalake_scan_helpers_begin(
     let result = catch_unwind(AssertUnwindSafe(|| -> Result<u64, String> {
         let session = session.as_ref().ok_or("NULL scan session")?;
         let limits = Limits {
+            caller_bytes: 0,
             execution_bytes: 0,
             workers: workers as usize,
             batches: batches as usize,
@@ -372,4 +385,22 @@ pub(super) fn register_output_test(pool: ScanPool) -> u64 {
         Ok(id)
     })
     .unwrap()
+}
+
+#[cfg(all(test, target_os = "linux"))]
+pub(super) fn check_caller_storage(id: u64, live: bool) {
+    SCANS.with(|table| {
+        let scans = table.borrow();
+        let scan = &scans[&id];
+        if live {
+            assert_eq!(scan.columns.capacity(), scan.columns.len());
+            assert_eq!(scan.view.capacity(), scan.view.len());
+            assert!(scan.output.is_some());
+        } else {
+            assert_eq!(scan.columns.capacity(), 0);
+            assert_eq!(scan.view.capacity(), 0);
+            assert!(scan.output.is_none());
+            assert!(scan.pool.caller_limit().is_none());
+        }
+    });
 }
