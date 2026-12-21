@@ -295,6 +295,29 @@ def exercise(ready, directory, stream_host=None):
         assert read_verified(strict) == expected_probes
         grant.revoke()
         assert read_verified(leased) == expected_probes
+        active = leased.with_validation_grant(ValidationGrant(300))
+        assert read_verified(active) == expected_probes
+        assert read_verified(active) == []
+        delivered = []
+        try:
+            scan_glue(lease_host, lease_run,
+                      **dict(options, storage_endpoint=origin, reader_cache=active),
+                      validator_sidecar=sidecar, authorize=lambda: None if delivered else 1,
+                      on_batch=delivered.append)
+        except PermissionError:
+            assert len(delivered) == 1
+        else:
+            raise AssertionError("expected live authorization to refuse")
+        assert read_verified(active) == expected_probes
+        assert read_verified(active) == expected_probes
+
+        study = ReaderCache(memory_bytes=1 << 20, validation_age_shadow=True).with_validation_grant(
+            ValidationGrant(300))
+        assert read_verified(study)
+        for _ in range(2):
+            assert read_verified(study) == expected_probes
+        stats = study.validation_age_stats()
+        assert (stats["probes"], stats["hits_configured"]) == (4, 2), stats
         cases.append("host_validation_max_age")
 
         observed_read(default)

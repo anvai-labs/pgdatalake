@@ -79,6 +79,10 @@ impl ReaderCache {
         }
     }
 
+    pub(crate) fn validation_grant(&self) -> Option<&super::ValidationGrant> {
+        self.validation_grant.as_ref()
+    }
+
     /// Override the revalidation interval without extending the host grant.
     #[must_use]
     pub fn with_validation_max_age(&self, age: super::ValidationMaxAge) -> Self {

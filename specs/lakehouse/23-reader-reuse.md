@@ -1373,7 +1373,9 @@ Rust host attach one `ValidationAgeShadow` to a `ReaderCache` view with
 `with_validation_age_shadow`; reuse the view across openings in one
 authorization domain and read its `stats()`. Python exposes the same study through
 `ReaderCache(..., validation_age_shadow=True).validation_age_stats()`. A new owner or study starts
-without observations.
+without observations. When a view also carries a serving grant, the shadow
+study takes precedence. It sends every ordinary validation probe. Compare
+with a separate serving view to measure realized request savings.
 
 Version 1 covers attempted provider validation probes on retained Parquet
 data. The two independent windows start at the beginning of each successful
@@ -1421,7 +1423,9 @@ Only a catalog-bound recorded S3 Parquet data read with an independently
 supplied per-file validator can use this view. The key binds its route,
 enrollment, credentials, table, snapshot, schema, object, length and expected
 validator. A different grant starts with an empty set of confirmations.
-A failed read retires the permission to skip checks. Missing bytes still
+A refused live authorization, including a changed generation, retires the grant
+across its views. A failed bound data read or an abandoned conditional check
+also retires it. Missing bytes still
 come from the conditional origin. Neither data nor access grants are put in
 telemetry. Metadata, deletes, and the catalog's current-head policy retain
 their own checks.

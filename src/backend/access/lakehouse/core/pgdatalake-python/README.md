@@ -163,14 +163,16 @@ Each open repeats the Glue lookup, checks the manifest witness and loads deletes
 For a single-authority workload study, construct the cache with
 `validation_age_shadow=True` and difference `cache.validation_age_stats()`
 around scans. The `hits_300s` and `hits_600s` fields count successful probes
-that would fall inside each fixed window. Every real validation still runs.
+that would fall inside each fixed window. A view with the shadow study enabled
+issues every ordinary validation probe, even with a serving grant attached.
 A cache created with the default returns `None` for this diagnostic.
 
 For recorded S3 data with a trusted per-file validator map, a host can
 pass a cache view scoped to an expiring grant. Issue a separate grant after
 authorizing each principal and grant generation. Forward early revocations
 to `grant.revoke()`. Supply the grant's **remaining** lifetime at issuance.
-The stream's live authorization callback still runs.
+The stream's live authorization callback still runs. A denial or changed
+generation retires the grant across views.
 
 ```python
 from pgdatalake_embedded import ReaderCache, ValidationGrant

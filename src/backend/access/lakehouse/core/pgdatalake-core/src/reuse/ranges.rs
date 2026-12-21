@@ -969,7 +969,10 @@ impl Lease {
         // This shortcut never pins a handle. Check grant and time again after
         // fetching the retained span; a miss goes through ordinary admission.
         if let (Some(grant), Some(tag)) = (&self.validation_grant, &self.required) {
-            if self.pin.get().is_none() && grant.permits(self.max_age, &self.id, self.len, tag) {
+            if self.shadow.is_none()
+                && self.pin.get().is_none()
+                && grant.permits(self.max_age, &self.id, self.len, tag)
+            {
                 if let Some(hit) = self.cached(tag, start, size, || {
                     grant.permits(self.max_age, &self.id, self.len, tag)
                 }) {
