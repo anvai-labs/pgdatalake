@@ -1,5 +1,5 @@
 /*
- * Instance-wide admission for synchronous Iceberg data-file opens. All optional
+ * Instance-wide admission for Iceberg data-file opens. All optional
  * footer futures end before the Rust opener returns. A paused portal holds
  * no server permits. Encoded footers retained by a cursor have a separate
  * process-local byte bound in the reader.
@@ -44,7 +44,7 @@ static PgDatalakeOriginStats flushed_origin;
 static DeliveryCounters flushed_delivery;
 static uint32 wait_event;
 
-/* A backend enters admission only around one synchronous open at a time. */
+/* One synchronous call per backend, including a helper open wave. */
 static int	held;
 static bool queued;
 
@@ -361,6 +361,51 @@ lakehouse_open_admitted_file(ScanSession *session, uint64 task, const char *proj
 }
 
 #ifndef LAKEHOUSE_STOCK_FDW
+/*
+ * A negative pull asks the backend to admit file opens. The Rust grant
+ * call waits only for the opens, never for a full result queue to drain.
+ * No permit stays with the cursor between pulls. The caller owns the
+ * helper grant and its reset callback throughout.
+ */
+int
+lakehouse_next_helper_batch(uint64 handle, LakehouseFileOpen *cursor,
+							uint64 *file, PgDatalakeRowBatch *batch,
+							char *errbuf, size_t errlen)
+{
+	for (;;)
+	{
+		int			status;
+		int			request;
+
+		CHECK_FOR_INTERRUPTS();
+		status = pg_datalake_scan_helpers_next_batch(handle, file, batch, errbuf, errlen);
+		if (status >= 0)
+		{
+			if (status == 2)
+				CHECK_FOR_INTERRUPTS();
+			return status;
+		}
+		if (status < -((int) PG_DATALAKE_FILE_OPEN_MAX))
+			elog(ERROR, "invalid scan helper open request %d", status);
+		request = Min(-status, Max(1, cursor->requested));
+		attach_admission();
+		PG_TRY();
+		{
+			acquire_admission(request, cursor);
+			CHECK_FOR_INTERRUPTS();
+			status = pg_datalake_scan_helpers_open(handle, held, errbuf, errlen);
+		}
+		PG_FINALLY();
+		{
+			release_admission();
+		}
+		PG_END_TRY();
+		CHECK_FOR_INTERRUPTS();
+		if (status != 0)
+			return status;
+	}
+}
+
 /* COW reads the original file under its write-session credentials at commit. */
 RowsHandle *
 lakehouse_open_rewrite_file(WriteSession *session, const char *path, const char *projection,

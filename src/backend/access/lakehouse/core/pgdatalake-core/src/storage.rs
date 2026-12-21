@@ -286,16 +286,52 @@ pub(crate) type ReadInterruptProbe = extern "C" fn() -> bool;
 
 /// Per-open cooperative cancellation for blocking native readers.
 #[derive(Clone, Default, Debug)]
-pub struct ReadCancellation(std::sync::Arc<std::sync::atomic::AtomicBool>);
+pub struct ReadCancellation {
+    cancelled: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    #[cfg(feature = "host-integration")]
+    requests: Option<std::sync::Arc<tokio::sync::Semaphore>>,
+}
 
 impl ReadCancellation {
+    /// Pools created by one backend share a single request limit even
+    /// across portals. Do not change it underneath an existing pool.
+    #[cfg(feature = "host-integration")]
+    pub(crate) fn for_helpers(limit: usize) -> Option<Self> {
+        use std::sync::{Arc, Weak};
+        use tokio::sync::Semaphore;
+        thread_local! {
+            static ACTIVE: std::cell::RefCell<(usize, Weak<Semaphore>)> = std::cell::RefCell::default();
+        }
+        if !(1..=crate::parquet::PG_DATALAKE_RANGE_PREFETCH_MAX).contains(&limit) {
+            return None;
+        }
+        ACTIVE.with_borrow_mut(|(capacity, current)| {
+            let requests = if let Some(live) = current.upgrade() {
+                if *capacity != limit {
+                    return None;
+                }
+                live
+            } else {
+                let budget = Arc::new(Semaphore::new(limit));
+                *current = Arc::downgrade(&budget);
+                *capacity = limit;
+                budget
+            };
+            Some(Self {
+                requests: Some(requests),
+                ..Self::default()
+            })
+        })
+    }
+
     pub fn cancel(&self) {
-        self.0.store(true, std::sync::atomic::Ordering::Release);
+        self.cancelled
+            .store(true, std::sync::atomic::Ordering::Release);
     }
 
     #[must_use]
     pub fn is_cancelled(&self) -> bool {
-        self.0.load(std::sync::atomic::Ordering::Acquire)
+        self.cancelled.load(std::sync::atomic::Ordering::Acquire)
     }
 
     pub(crate) fn check(&self) -> Result<(), StorageError> {
@@ -836,6 +872,27 @@ impl StorageIo {
         runtime().block_on(wait_for_read(self.read_interrupt.as_ref(), request))?
     }
 
+    /// Hold through body consumption, including conditional validation.
+    /// Ordinary readers have no semaphore. The enclosing read future
+    /// polls cancellation while queued and while the request is in flight.
+    #[cfg(feature = "host-integration")]
+    async fn helper_request(
+        &self,
+    ) -> Result<Option<tokio::sync::SemaphorePermit<'_>>, StorageError> {
+        let Some(token) = self.native_cancellation() else {
+            return Ok(None);
+        };
+        let Some(budget) = &token.requests else {
+            return Ok(None);
+        };
+        let permit = budget
+            .acquire()
+            .await
+            .map_err(|_| StorageError::ReadInterrupted)?;
+        token.check()?;
+        Ok(Some(permit))
+    }
+
     fn full_path(key: &str) -> object_store::path::Path {
         object_store::path::Path::from(key)
     }
@@ -920,6 +977,8 @@ impl StorageIo {
         if let Some(stop) = self.read_interrupt() {
             stop.check()?;
         }
+        #[cfg(feature = "host-integration")]
+        let _request = self.helper_request().await?;
         let path = Self::full_path(key);
         let mut opts = GetOptions {
             if_match: if_match.map(str::to_string),
@@ -989,6 +1048,8 @@ impl StorageIo {
         e_tag: &str,
     ) -> Result<Validation, StorageError> {
         use object_store::{GetOptions, GetRange};
+        #[cfg(feature = "host-integration")]
+        let _request = self.helper_request().await?;
         let path = Self::full_path(key);
         let opts = GetOptions {
             range: Some(GetRange::Bounded(0..1)),
@@ -1031,6 +1092,8 @@ impl StorageIo {
 
     pub(crate) async fn stat_len_async(&self, key: &str) -> Result<u64, StorageError> {
         use object_store::ObjectStoreExt;
+        #[cfg(feature = "host-integration")]
+        let _request = self.helper_request().await?;
         let path = Self::full_path(key);
         let _timer = Timer::new(|p| &mut p.head_ns);
         let meta = self
@@ -1128,6 +1191,8 @@ impl StorageIo {
         proof: Option<SingleResponse>,
     ) -> Result<(Vec<u8>, ObjectMetadata), StorageError> {
         use object_store::{GetOptions, GetRange};
+        #[cfg(feature = "host-integration")]
+        let _request = self.helper_request().await?;
         let path = Self::full_path(key);
         let mut opts = GetOptions {
             range: Some(GetRange::Bounded(offset..offset.saturating_add(len))),
@@ -1500,6 +1565,49 @@ mod tests {
     }
 
     use super::*;
+
+    #[cfg(feature = "host-integration")]
+    #[test]
+    fn scan_helpers_limit_each_provider_operation() {
+        use futures_util::FutureExt;
+        assert!(ReadCancellation::for_helpers(0).is_none());
+        assert!(
+            ReadCancellation::for_helpers(crate::parquet::PG_DATALAKE_RANGE_PREFETCH_MAX + 1)
+                .is_none()
+        );
+        let io = StorageIo::test_handle(Box::new(object_store::memory::InMemory::new()), "helper")
+            .with_cancellation(ReadCancellation::for_helpers(1).unwrap());
+        // The empty in-memory store answers immediately with a miss.
+        // Only the shared request permit should put these futures to sleep.
+        let pending = |blocked| {
+            assert_eq!(
+                io.whole_async("file", None, None, None)
+                    .now_or_never()
+                    .is_none(),
+                blocked
+            );
+            assert_eq!(io.stat_len_async("file").now_or_never().is_none(), blocked);
+            assert_eq!(
+                io.validate_async("file", "tag").now_or_never().is_none(),
+                blocked
+            );
+            assert_eq!(
+                io.get_range_with_meta_async("file", 0, 1)
+                    .now_or_never()
+                    .is_none(),
+                blocked
+            );
+        };
+        let held = io
+            .helper_request()
+            .now_or_never()
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        pending(true);
+        drop(held);
+        pending(false);
+    }
 
     #[test]
     fn raw_storage_handles_remain_off_until_a_host_selects_policy() {

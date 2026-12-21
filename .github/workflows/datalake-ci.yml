@@ -267,9 +267,10 @@ jobs:
           fixture=src/test/lakehouse/fixtures
           pg_bin="$PWD/build/tmp_install/usr/local/pgsql/bin"
           export LD_LIBRARY_PATH="$("$pg_bin/pg_config" --libdir)${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
-          cc -std=gnu17 -O2 -Werror=implicit-function-declaration -shared -fPIC \
+          cc -std=gnu17 -O2 -ffunction-sections -fvisibility=hidden -Wl,--gc-sections -shared -fPIC \
+            -Werror=implicit-function-declaration \
             -I"$lake" -I"build/$lake" -I"$("$pg_bin/pg_config" --includedir-server)" \
-            "$fixture/scan-helper-admission.c" "$lake/scan_helper_admission.c" "$lake/read_planning.c" \
+            "$fixture/scan-helper-admission.c" "$lake/scan_helper_admission.c" "$lake/read_planning.c" "$lake/reader_admission.c" \
             -o "$RUNNER_TEMP/probe_helpers.so"
           python3 "$fixture/scan-helper-admission.py" --bindir "$pg_bin" --module "$RUNNER_TEMP/probe_helpers.so"
 

@@ -4,7 +4,7 @@ use super::{
     batch_for_c, panic_message, set_err, PgDatalakeBatchColumn, PgDatalakeRowBatch, ScanSession,
 };
 use crate::parquet::{BatchView, ParquetRows};
-use crate::scan_helpers::{HelperPlan, Limits, ScanPool, UnitError};
+use crate::scan_helpers::{HelperPlan, Limits, Pull, ScanPool, UnitError};
 use crate::storage::{ReadCancellation, ReadInterruptProbe};
 use arrow::record_batch::RecordBatch;
 use std::cell::RefCell;
@@ -69,6 +69,7 @@ fn describe(error: UnitError) -> String {
         UnitError::Cancelled => "scan helper cancelled".into(),
         UnitError::Task(e) => e.to_string(),
         UnitError::Panicked => "scan helper panicked".into(),
+        UnitError::InvalidGrant => "invalid scan helper open grant".into(),
         UnitError::InvalidLimits => "invalid scan helper limits".into(),
         UnitError::Start(kind) => format!("scan helper start: {kind}"),
         UnitError::ByteOverflow => "scan helper byte overflow".into(),
@@ -85,15 +86,17 @@ impl Scan {
         self.arrays = None;
     }
 
-    fn pull(&mut self) -> Result<Option<(u64, PgDatalakeRowBatch)>, String> {
+    fn pull(&mut self) -> Result<Pull<(u64, PgDatalakeRowBatch)>, String> {
         self.invalidate();
         let probe = self.probe;
-        let Some(batch) = self
+        let batch = match self
             .pool
             .next_interruptible(|| probe.is_some_and(|f| f()))
             .map_err(describe)?
-        else {
-            return Ok(None);
+        {
+            Pull::Open(n) => return Ok(Pull::Open(n)),
+            Pull::End => return Ok(Pull::End),
+            Pull::Batch(batch) => batch,
         };
         let arrays = self.arrays.insert(batch.data);
         let cols = ParquetRows::batch_columns(arrays, 0..arrays.num_columns(), &self.projection)
@@ -104,14 +107,20 @@ impl Scan {
             start_abs: batch.start_abs,
             cols,
         });
-        Ok(Some((batch.file, batch_for_c(view, &mut self.columns))))
+        Ok(Pull::Batch((
+            batch.file,
+            batch_for_c(view, &mut self.columns),
+        )))
     }
 
-    fn next(&mut self) -> Result<Option<(u64, PgDatalakeRowBatch)>, String> {
+    fn run<T>(
+        &mut self,
+        operation: impl FnOnce(&mut Self) -> Result<T, String>,
+    ) -> Result<T, String> {
         if let Some(error) = &self.failure {
             return Err(error.clone());
         }
-        let result = catch_unwind(AssertUnwindSafe(|| self.pull()))
+        let result = catch_unwind(AssertUnwindSafe(|| operation(self)))
             .unwrap_or_else(|panic| Err(panic_message(&panic)));
         if let Err(error) = &result {
             self.pool.stop();
@@ -174,7 +183,8 @@ pub unsafe extern "C" fn pg_datalake_scan_helpers_begin(
             &session.read,
             &fields,
             session.read_options(None, session.join_hint.as_ref()),
-            ReadCancellation::default(),
+            ReadCancellation::for_helpers(session.range_prefetch_concurrency)
+                .ok_or("incompatible helper request limit")?,
         )
         .ok_or("scan helper admission refused")?;
         let id = NEXT
@@ -205,7 +215,10 @@ pub unsafe extern "C" fn pg_datalake_scan_helpers_begin(
 }
 
 /// Pull one nonempty batch on the creating thread. Returns 0 for a batch,
-/// 1 for EOF and 2 for an error. File index and batch are valid only on 0.
+/// 1 for EOF and 2 for an error. A negative result requests up to its
+/// absolute value of file opens. Call `pg_datalake_scan_helpers_open` under
+/// the host grant, release the grant, then retry this pull.
+/// File index and batch are valid only on 0.
 /// The returned pointers expire on the next pull or stop.
 ///
 /// # Safety
@@ -229,14 +242,16 @@ pub unsafe extern "C" fn pg_datalake_scan_helpers_next_batch(
             scans
                 .get_mut(&id)
                 .ok_or("invalid scan helper handle")?
-                .next()
+                .run(Scan::pull)
         })?;
-        if let Some((index, batch)) = batch {
-            *file = index;
-            *out = batch;
-            Ok(0)
-        } else {
-            Ok(1)
+        match batch {
+            Pull::Batch((index, batch)) => {
+                *file = index;
+                *out = batch;
+                Ok(0)
+            }
+            Pull::Open(n) => Ok(-(n as i32)),
+            Pull::End => Ok(1),
         }
     }))
     .unwrap_or_else(|panic| Err(panic_message(&panic)));
@@ -244,6 +259,43 @@ pub unsafe extern "C" fn pg_datalake_scan_helpers_next_batch(
         set_err(err_buf, err_len, &message);
         2
     })
+}
+
+/// Grant one pending wave on the owner thread. The host must hold
+/// between one and the requested number of file-open permits throughout
+/// this call. Returns 0 after all opens finish or 2 on error.
+///
+/// # Safety
+/// Error storage is null or writable for `err_len` bytes.
+#[no_mangle]
+pub unsafe extern "C" fn pg_datalake_scan_helpers_open(
+    id: u64,
+    grant: u32,
+    err_buf: *mut c_char,
+    err_len: usize,
+) -> i32 {
+    let result = catch_unwind(AssertUnwindSafe(|| {
+        registry(|scans| {
+            let scan = scans.get_mut(&id).ok_or("invalid scan helper handle")?;
+            if !scan.pool.accepts(grant) {
+                return Err(describe(UnitError::InvalidGrant));
+            }
+            scan.run(|scan| {
+                let probe = scan.probe;
+                scan.pool
+                    .open(grant, || probe.is_some_and(|f| f()))
+                    .map_err(describe)
+            })
+        })
+    }))
+    .unwrap_or_else(|panic| Err(panic_message(&panic)));
+    result.map_or_else(
+        |message| {
+            set_err(err_buf, err_len, &message);
+            2
+        },
+        |()| 0,
+    )
 }
 
 /// Stop and join on the creating thread. Returns 0 on stop, 1 for an
@@ -290,4 +342,18 @@ pub extern "C" fn pg_datalake_scan_helpers_stop_all() -> bool {
         .is_ok()
     })
     .unwrap_or(false)
+}
+
+// Simulate an abandoned active open for the last-resort exit test only.
+#[cfg(test)]
+pub(super) fn abandon_open(id: u64) {
+    SCANS.with(|table| {
+        table
+            .borrow_mut()
+            .get_mut(&id)
+            .unwrap()
+            .pool
+            .dispatch(1)
+            .unwrap();
+    });
 }

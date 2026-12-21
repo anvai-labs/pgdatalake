@@ -1,5 +1,6 @@
 """Two sessions, overlapping portals and a blocked exit with real PG admission."""
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, contextmanager
 from pathlib import Path
 import subprocess
@@ -18,7 +19,7 @@ def cluster(bindir, module):
                         "--no-locale", "-E", "UTF8"], check=True, stdout=subprocess.DEVNULL)
         with (data / "postgresql.conf").open("a") as conf:
             conf.write(f"\nlisten_addresses=''\nunix_socket_directories='{tmp}'\n"
-                       f"shared_preload_libraries='{module}'\nlakehouse.scan_helper_server_limit=5\n")
+                       f"shared_preload_libraries='{module}'\nlakehouse.scan_helper_server_limit=5\nlakehouse.file_open_server_limit=2\n")
         ctl = [bindir / "pg_ctl", "-D", data, "-w"]
         subprocess.run(ctl + ["-l", log, "start"], check=True, stdout=subprocess.DEVNULL)
         try:
@@ -51,6 +52,37 @@ def wait_until(condition):
         sleep(0.01)
 
 
+def check_opens(params, a, b, pid, log):
+    expect(a, 1, "SELECT probe_opens(1)")
+    for cur in (a, b):
+        cur.execute("SET lakehouse.file_open_concurrency = 3")
+    a.execute("DECLARE wave CURSOR FOR SELECT probe_opens(1) FROM generate_series(1,2)")
+    expect(a, 2, "FETCH 1 FROM wave")
+    expect(b, 2, "SELECT probe_opens(1)")
+    a.execute("CLOSE wave")
+    expect(a, -2, "SELECT probe_opens(3)")
+    expect(b, 2, "SELECT probe_opens(1)")
+
+    with closing(psycopg2.connect(**params)) as monitor, monitor.cursor() as m, \
+            ThreadPoolExecutor(max_workers=2) as threads:
+        monitor.autocommit = True
+        pending = threads.submit(value, a, "SELECT probe_opens(2)")
+        wait_until(lambda: f"fixture holding 2 opens for {pid}" in log.read_text())
+        serial_pid = b.connection.get_backend_pid()
+        serial = threads.submit(value, b, "SELECT probe_opens(0)")
+        wait_until(lambda: value(m, "SELECT count(*) FROM pg_stat_activity "
+                                 f"WHERE pid={serial_pid} "
+                                 "AND wait_event='LakehouseFileOpen'") == 1)
+        expect(m, True, f"SELECT pg_cancel_backend({pid})")
+        try:
+            pending.result(timeout=5)
+            raise AssertionError("open did not observe cancellation")
+        except psycopg2.errors.QueryCanceled:
+            a.connection.rollback()
+        assert serial.result(timeout=5) == 1
+        expect(b, 2, "SELECT probe_opens(1)")
+
+
 def check(bindir, module):
     with cluster(bindir, module) as (params, hold, log), \
             closing(psycopg2.connect(**params)) as first, first.cursor() as a, \
@@ -61,7 +93,10 @@ def check(bindir, module):
                   "AS %s, 'probe_release' LANGUAGE C", (str(module),))
         a.execute("CREATE FUNCTION probe_workers() RETURNS int "
                   "AS %s, 'probe_workers' LANGUAGE C", (str(module),))
+        a.execute("CREATE FUNCTION probe_opens(int) RETURNS int "
+                  "AS %s, 'probe_opens' LANGUAGE C STRICT", (str(module),))
         first.commit()
+        check_opens(params, a, b, first.get_backend_pid(), log)
         expect(a, "(5,16,postmaster)", "SELECT ROW(setting, boot_val, context)::text "
                "FROM pg_settings WHERE name='lakehouse.scan_helper_server_limit'")
         expect(a, 0)

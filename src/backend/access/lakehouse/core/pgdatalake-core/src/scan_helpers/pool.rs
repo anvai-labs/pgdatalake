@@ -61,6 +61,12 @@ pub(crate) struct Limits {
     pub(crate) bytes: usize,
 }
 
+pub(crate) enum Pull<T> {
+    Open(u32),
+    Batch(T),
+    End,
+}
+
 #[derive(Default)]
 struct Lane {
     queue: VecDeque<(FileBatch, usize)>,
@@ -70,6 +76,11 @@ struct Lane {
 
 struct State {
     ready: bool,
+    // Only the caller advances this exclusive file boundary. The next
+    // wave begins after every lane in the previous wave has drained.
+    open_end: usize,
+    opening: usize,
+    continued: bool,
     lanes: Vec<Lane>,
     failure: Option<UnitError>,
     blocked: usize,
@@ -167,17 +178,24 @@ impl Shared {
         index: usize,
         width: usize,
         files: usize,
-        run: &impl Fn(u64, Sink<'_>) -> Result<(), UnitError>,
+        run: &impl Fn(u64, bool, &dyn Fn(), Sink<'_>) -> Result<(), UnitError>,
     ) -> Result<(), UnitError> {
         for file in (index..files).step_by(width) {
             let mut state = self.lock();
-            while !state.ready || state.lanes[index].done {
+            while !state.ready || state.lanes[index].done || file >= state.open_end {
                 self.token.check()?;
                 state = self.wait(state);
             }
             self.token.check()?;
+            let continued = state.continued;
             drop(state);
-            run(file as u64, &mut |batch| self.send(index, batch))?;
+            let opened = || {
+                self.lock().opening -= 1;
+                self.changed.notify_all();
+            };
+            run(file as u64, continued, &opened, &mut |batch| {
+                self.send(index, batch)
+            })?;
             self.lock().lanes[index].done = true;
             self.changed.notify_all();
         }
@@ -195,6 +213,10 @@ fn spawn(worker: Worker) -> std::io::Result<JoinHandle<()>> {
 pub(crate) struct ScanPool {
     shared: Arc<Shared>,
     handles: Vec<JoinHandle<()>>,
+    plan: Option<Arc<HelperPlan>>,
+    tile_end: usize,
+    requested: u32,
+    visible: bool,
     next_file: usize,
     files: usize,
 }
@@ -202,20 +224,42 @@ pub(crate) struct ScanPool {
 impl ScanPool {
     /// Start on first demand. No helper opens a file until all threads start.
     pub(crate) fn start(plan: HelperPlan, limits: Limits) -> Result<Self, UnitError> {
-        Self::launch(
+        let plan = Arc::new(plan);
+        Self::launch_inner(
             plan.file_count(),
             plan.token().clone(),
             limits,
-            move |file, emit| plan.run_file(file, emit),
+            Some(plan.clone()),
+            move |file, continued, opened, emit| plan.run_admitted(file, continued, opened, emit),
             spawn,
         )
     }
 
+    // Queue-only tests run scripted producers without any storage opens.
+    #[cfg(test)]
     fn launch(
         files: usize,
         token: ReadCancellation,
         limits: Limits,
         run: impl Fn(u64, Sink<'_>) -> Result<(), UnitError> + Send + Sync + 'static,
+        start: impl FnMut(Worker) -> std::io::Result<JoinHandle<()>>,
+    ) -> Result<Self, UnitError> {
+        Self::launch_inner(
+            files,
+            token,
+            limits,
+            None,
+            move |file, _, _, emit| run(file, emit),
+            start,
+        )
+    }
+
+    fn launch_inner(
+        files: usize,
+        token: ReadCancellation,
+        limits: Limits,
+        plan: Option<Arc<HelperPlan>>,
+        run: impl Fn(u64, bool, &dyn Fn(), Sink<'_>) -> Result<(), UnitError> + Send + Sync + 'static,
         mut start: impl FnMut(Worker) -> std::io::Result<JoinHandle<()>>,
     ) -> Result<Self, UnitError> {
         token.check()?;
@@ -231,6 +275,9 @@ impl ScanPool {
         let shared = Arc::new(Shared {
             state: Mutex::new(State {
                 ready: false,
+                open_end: if plan.is_some() { 0 } else { files },
+                opening: 0,
+                continued: false,
                 lanes: (0..width).map(|_| Lane::default()).collect(),
                 failure: None,
                 blocked: 0,
@@ -243,6 +290,10 @@ impl ScanPool {
         let mut pool = Self {
             shared,
             handles: Vec::with_capacity(width),
+            plan,
+            tile_end: 0,
+            requested: 0,
+            visible: false,
             next_file: 0,
             files,
         };
@@ -277,30 +328,105 @@ impl ScanPool {
     /// producer is waiting on a full lane. Subsequent pulls return EOF.
     #[cfg(test)]
     pub(crate) fn next(&mut self) -> Result<Option<FileBatch>, UnitError> {
-        self.next_interruptible(|| false)
+        loop {
+            match self.next_interruptible(|| false)? {
+                Pull::Open(n) => self.open(n, || false)?,
+                Pull::Batch(batch) => return Ok(Some(batch)),
+                Pull::End => return Ok(None),
+            }
+        }
+    }
+
+    fn fail(&mut self, error: UnitError) -> UnitError {
+        self.stop();
+        self.shared.lock().failure.take().unwrap_or(error)
     }
 
     pub(crate) fn next_interruptible(
         &mut self,
         mut interrupted: impl FnMut() -> bool,
-    ) -> Result<Option<FileBatch>, UnitError> {
+    ) -> Result<Pull<FileBatch>, UnitError> {
         if self.handles.is_empty() {
-            return Ok(None);
+            return Ok(Pull::End);
         }
         while self.next_file < self.files {
+            if self.next_file == self.shared.lock().open_end {
+                if interrupted() || self.shared.token.is_cancelled() {
+                    return Err(self.fail(UnitError::Cancelled));
+                }
+                let end = self
+                    .plan
+                    .as_ref()
+                    .expect("admitted plan")
+                    .wave_end(self.next_file, &mut self.tile_end);
+                // First visible file on demand. A later wave may use at
+                // most one file per free lane in this inventory tile.
+                self.requested = if self.visible {
+                    (end - self.next_file)
+                        .min(self.handles.len())
+                        .min(crate::read_parallel::PG_DATALAKE_FILE_OPEN_MAX)
+                        as u32
+                } else {
+                    1
+                };
+                return Ok(Pull::Open(self.requested));
+            }
             let index = self.next_file % self.handles.len();
             match self.shared.receive(index, &mut interrupted) {
-                Ok(Some(batch)) => return Ok(Some(batch)),
-                Ok(None) => self.next_file += 1,
-                Err(error) => {
-                    self.stop();
-                    return Err(self.shared.lock().failure.take().unwrap_or(error));
+                Ok(Some(batch)) => {
+                    self.visible = true;
+                    return Ok(Pull::Batch(batch));
                 }
+                Ok(None) => self.next_file += 1,
+                Err(error) => return Err(self.fail(error)),
             }
         }
         self.join();
-        // Thread teardown can still panic after publication of the final EOF.
-        self.shared.lock().failure.take().map_or(Ok(None), Err)
+        self.shared.lock().failure.take().map_or(Ok(Pull::End), Err)
+    }
+
+    pub(crate) fn accepts(&self, grant: u32) -> bool {
+        grant != 0 && grant <= self.requested && !self.handles.is_empty()
+    }
+
+    pub(crate) fn dispatch(&mut self, grant: u32) -> Result<(), UnitError> {
+        if !self.accepts(grant) {
+            return Err(UnitError::InvalidGrant);
+        }
+        self.requested = 0;
+        let mut state = self.shared.lock();
+        state.continued = self.visible;
+        state.opening = grant as usize;
+        state.open_end += grant as usize;
+        self.shared.changed.notify_all();
+        Ok(())
+    }
+
+    /// The backend holds its DSM grant for this call only. Never return
+    /// while a worker can still be inside an authorized open.
+    pub(crate) fn open(
+        &mut self,
+        grant: u32,
+        mut interrupted: impl FnMut() -> bool,
+    ) -> Result<(), UnitError> {
+        if interrupted() {
+            return Err(self.fail(UnitError::Cancelled));
+        }
+        self.dispatch(grant)?;
+        loop {
+            let state = self.shared.lock();
+            if self.shared.token.is_cancelled() {
+                drop(state);
+                return Err(self.fail(UnitError::Cancelled));
+            }
+            if state.opening == 0 {
+                return Ok(());
+            }
+            drop(self.shared.wait(state));
+            if interrupted() {
+                return Err(self.fail(UnitError::Cancelled));
+            }
+        }
     }
 
     fn join(&mut self) {

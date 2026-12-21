@@ -1,7 +1,7 @@
 //! Thread experiment in module 21a. Only Rust tests start helpers.
 
 mod pool;
-pub(crate) use pool::{Limits, ScanPool};
+pub(crate) use pool::{Limits, Pull, ScanPool};
 mod unit;
 pub(crate) use unit::{FileBatch, HelperPlan, UnitError};
 
@@ -166,4 +166,37 @@ fn the_inputs_a_helper_needs_can_move_to_another_thread() {
     is_send::<crate::parquet::RowDeletes>();
     is_sync::<crate::scan::ScanPlan>();
     is_sync::<crate::read_binding::PreparedReadPlan>();
+}
+
+#[test]
+fn helper_requests_share_one_budget_and_cancel_without_a_response() {
+    let (io, server) = origin();
+    let first = ReadCancellation::for_helpers(1).unwrap();
+    let second = ReadCancellation::for_helpers(1).unwrap();
+    assert!(ReadCancellation::for_helpers(2).is_none());
+    let slow = io.clone().with_cancellation(first.clone());
+    let holding = std::thread::spawn(move || slow.get_bytes("table/held"));
+    let pending = receive(&server, "/table/held");
+    let waiter = io.clone().with_cancellation(second.clone());
+    let (send, done) = mpsc::channel();
+    let waiting = std::thread::spawn(move || send.send(waiter.get_bytes("table/queued")).unwrap());
+    assert!(server
+        .recv_timeout(Duration::from_millis(150))
+        .unwrap()
+        .is_none());
+    second.cancel();
+    assert!(matches!(
+        done.recv_timeout(TIMEOUT).unwrap(),
+        Err(StorageError::ReadInterrupted)
+    ));
+    assert!(server.try_recv().unwrap().is_none());
+    waiting.join().unwrap();
+    reply(pending, "release");
+    assert_eq!(holding.join().unwrap().unwrap(), b"release");
+    let next = io.with_cancellation(first.clone());
+    let after = std::thread::spawn(move || next.get_bytes("table/after"));
+    reply(receive(&server, "/table/after"), "ok");
+    assert_eq!(after.join().unwrap().unwrap(), b"ok");
+    drop((first, second));
+    assert!(ReadCancellation::for_helpers(2).is_some());
 }
