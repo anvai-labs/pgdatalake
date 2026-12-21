@@ -711,3 +711,103 @@ declined projections wider than eight physical leaves and fell back to the
 splitting the same 4 MiB per-open-file retained budget across 9–64 leaves
 (448 KiB down to the 64 KiB growth-probe floor, aligned to 8 KiB multiples);
 only projections wider than 64 leaves are now declined.
+
+## Which control wins (2026-12-21)
+
+Use the [seven physical preferences](#physical-read-preferences-2026-12-21)
+and [portable group selection](06f-portable-planning.md#continued-group-planning-2026-12-21)
+for [adaptive planning](02h-parquet-fetch-planning.md#control-precedence-and-the-first-implementation-2026-12-21).
+The names below omit the PostgreSQL `lakehouse.` prefix. PostgreSQL
+owns permissions and SQL semantics. Anvai Lake I/O owns the decision at
+open and delivery. Keep the existing override order within a preference.
+Across preferences apply intersecting constraints before comparing costs.
+
+```text
+        caller intent and host limits
+                       |
+      authorize, pin, map physical leaves
+                       |
+          prove exclusions or keep rows     <- predicate evidence
+                       |
+          observe actual demand             <- first pull / continued
+                       |
+      +----------------+----------------+
+      |                |                |
+  exact / funded   bounded unions   growing windows
+      |                |                |
+      +----------------+----------------+
+                       |
+        schedule within granted limits      <- width, byte credits
+                       |
+          validate and deliver              <- current grant
+                       |
+             optional reuse                 <- cache policy
+```
+
+### Independent controls
+
+| Question | Controls and defaults | Intersection |
+|---|---|---|
+| Which rows can disappear? | `rowgroup_pruning` on, `join_key_pruning` on for eligible builds. Rust typed filters and Python `integer_pruning` supply evidence. | [02g](02g-predicate-evidence.md) keeps unknowns, delete inputs, original positions and exact residual evaluation. Optional Bloom evidence has no separate switch. A completed build can contribute runtime evidence. An incomplete build cannot. |
+| How far ahead? | `read_window_growth` defaults to budgeted. Off disables growth. On permits narrow growth at open. Auto promotes on continuation. Budgeted also splits the allowance across wider projections. Bulk allows earlier eligible work. | Ordinary growth uses up to four 1 MiB slots. Budgeted and bulk can divide 4 MiB among up to 64 leaves. No ordinary growth past the qualified width. A queued file or another worker does not prove consumption. |
+| How many rows? | `decode_batch_rows` defaults to 1,024 and accepts up to 131,072. | Byte and schema caps still apply. A short first group must not force an early boundary. More rows grant no extra I/O. |
+| Which spans may join? | `read_coalescing` enables touching runs. `parquet_range_gap_bytes` independently permits up to 65,536 bytes per gap on continued groups. `parquet_whole_group_threshold_bps` independently permits a whole span above the threshold. | Zero gap still allows touching if enabled. Exact threshold equality declines. A value of 10,000 disables whole-group expansion. The 64 KiB cumulative extra and 1 MiB group limits both apply. |
+| How many concurrent requests? | `range_prefetch_concurrency` is 1 to 16 per open file for continued groups, touching runs and window prefetch. `parallel_small_ranges` defaults off. | The separate small-batch opt-in can overlap at most four windows for a single selected group of at most 1,024 rows and 64 KiB projected bytes. It requires matching decoder demand and can combine touching chunks even when ordinary coalescing is off. |
+| What can be retained? | `cache_enabled`, `cache_max_bytes`, `cross_execution_cache`, `disk_cache_max_bytes`, `instance_cache`, `instance_cache_memory`, `instance_cache_dirs` | Handle-local, private reusable and [instance](21a-instance-ranges.md) budgets are separate. A hit never grants access. Retention does not expand the scan horizon. |
+| Can a call be avoided? | `skip_file_head` on, `reuse_metadata` auto, `manifest_validation_concurrency` one, `range_validation_prefix` off, `validation_max_age` 300 seconds | [23](../23-reader-reuse.md) governs trusted sizes and validation. The age applies only with a qualifying grant. Zero requires independent validation. `validation_age_shadow` observes. `reuse_scope` and `reuse_max_bytes` bound separate metadata reuse. |
+| Which catalog information persists? | `cache_catalog_config` and `catalog_config_ttl` govern REST configuration. `transport_pool` concerns connections. | Neither a cached configuration nor an open connection proves table freshness. A pinned direct inventory needs no name lookup. Keep table and inventory validation separate. |
+| How much work may run? | `scan_parallelism`, `scan_helpers`, `scan_helper_server_limit`, `file_open_concurrency` and `file_open_server_limit` govern participants, helpers and opens. `memory_budget`, `memory_total` and `memory_execution_reserve` govern tracked memory. | File-open width defaults to one, instance open limit to four. A per-file width is no global allocation. An attached read budget excludes ordinary speculative paths and may fund a single charged window. Growth mode Budgeted alone does not attach that ledger. |
+
+PostgreSQL's `grouped_membership`, `cte_predicate_pushdown`, planner
+statistics and estimates affect the plan or evidence offered to the
+reader. Keep those decisions in the host. Do not infer permission for
+physical I/O from a plan estimate. `read_profile` measures paths. It must
+never determine the number of futures in flight.
+
+### Conflict checks
+
+* **Off plus a positive gap.** Growth stops. A later demanded group can
+  still merge under its independent gap policy. To disable optional range
+  expansion and overlap together, use Off, coalescing false, small ranges
+  false, gap zero, threshold 10,000 and width one. Keep pruning enabled
+  when testing delivery. This leaves ordinary decoder and validation
+  traffic intact. Registered PostgreSQL gap and threshold changes require
+  the applicable administrator privileges.
+* **Bulk plus missing cancellation.** Resolve growth to Off, overlap and
+  coalescing to false, width to one and continued-group expansion to
+  disabled. The decode target survives. No caller can override admission
+  through a later bulk hint.
+* **Many disjoint windows plus width two.** The continued-group queue
+  admits at most two at once. A metric category shared with a first
+  batch cannot widen it. Preserve order and cancellation. Width one is
+  serial on these paths. The explicitly enabled small first batch has
+  its own bound.
+* **Narrow predicate plus a dense file.** Prove surviving groups first.
+  The current continued-group path declines a predicate or deletes.
+  Preserve the ordinary eligible reader. Quoting its hypothetical
+  replacement cannot issue a GET. Digest-only standalone input still
+  needs whole-object verification.
+* **Cached data plus a changed grant.** Validate before reuse. An
+  unexpired catalog configuration or a hot file cannot restore a
+  revoked grant. A new version needs its own verified coverage.
+
+### Caller parity and evidence
+
+The two Rust builders accept all seven physical fields. The PostgreSQL
+adapter snapshots them once per prepared scan. The Python host exposes
+growth and decode rows, integer pruning, admission and cache options.
+ProximaDB's pinned adapter can pass growth and decode rows, a scan filter,
+admission and reusable state. Neither wrapper gets a copy of the range
+algorithm. Qualify additional settings by forwarding typed partial
+preferences and testing omission, explicit false and zero at the pinned
+dependency. Never imply a new library revision is running in an older
+binary. Keep observation of logical quotes separate from actual signed
+origin requests and validated reuse.
+
+The [Parquet page index](https://parquet.apache.org/docs/file-format/pageindex/)
+separates page statistics from offsets. [Arrow's range example](https://arrow.apache.org/blog/2022/12/26/querying-parquet-with-millisecond-latency/)
+illustrates selective decoding. [Polars' cloud read study](https://pola.rs/posts/fast-object-store-reads/)
+motivates measuring delivered throughput and bytes in flight under
+backpressure. [LayoutBench](https://arxiv.org/abs/2607.28880) supplies
+a contrasting multimedia workload. Use these as test design inputs.
+They establish no transferable cutover, window width or speedup.

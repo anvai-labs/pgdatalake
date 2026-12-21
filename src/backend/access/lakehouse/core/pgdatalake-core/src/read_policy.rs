@@ -94,11 +94,11 @@ pub struct ReadPolicy {
 impl ReadPolicy {
     #[must_use]
     pub fn group_gap_bytes(self) -> u64 {
-        self.group.gap
+        self.group.gap()
     }
 
     #[must_use]
     pub fn whole_group_threshold_bps(self) -> u64 {
-        self.group.coverage
+        self.group.coverage()
     }
 }

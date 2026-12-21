@@ -68,6 +68,12 @@ Include the first unmet stop condition when handing off a blocked package.
 
 ## Within-scan range prefetch
 
+**2026-12-21.** The [control precedence](02e-read-window-policy.md#which-control-wins-2026-12-21)
+applies at dispatch. Earlier code let a shared profiling label admit
+every coalesced window together on a continued group when width exceeded
+one. Bound those requests by the resolved width. Preserve the separately
+admitted small first batch and its independent maximum of four windows.
+
 The shared Rust Parquet reader can overlap bounded range-window GETs inside a
 single open file once continuation is observed (`lakehouse.range_prefetch_concurrency` (the gap-closure program previously called this `range_prefetch_depth`; the shipped name is authoritative),
 `PGC_USERSET`, range `1..=16`, PostgreSQL default `4`, embedded Rust default `1`; embedded callers configure the same

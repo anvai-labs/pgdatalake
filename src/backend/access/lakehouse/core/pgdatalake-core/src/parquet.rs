@@ -111,7 +111,7 @@ pub(crate) use group_ranges::PG_DATALAKE_GROUP_PREFETCH_OFF as GROUP_PREFETCH_OF
 const PARQUET_READ_AHEAD: u64 = 8 * 1024;
 const PARQUET_GROWTH_PROBE: u64 = 64 * 1024;
 const PARQUET_FINISH_TAIL: u64 = 256 * 1024;
-const PARQUET_WINDOW_CAP: u64 = 1024 * 1024;
+const PARQUET_WINDOW_CAP: u64 = anvai_io_plan::parquet::groups::WINDOW_BYTES;
 const PARQUET_WINDOW_SLOTS: usize = 4;
 const PARQUET_WIDE_WINDOW_SLOTS: usize = PARQUET_WINDOW_SLOTS * 2;
 const _: () =
@@ -473,6 +473,27 @@ enum PrefetchTarget {
     },
 }
 
+/// Scheduling is independent of the profiling category. Only the
+/// separately admitted small batch may overlap its entire request set.
+#[derive(Clone, Copy)]
+enum RangeBatch {
+    Small,
+    ContinuedGroup,
+    Touching,
+    Window,
+}
+
+impl RangeBatch {
+    fn schedule(self, width: usize) -> (ParquetRangePath, usize) {
+        let width = width.clamp(1, PG_DATALAKE_RANGE_PREFETCH_MAX);
+        match self {
+            Self::Small => (ParquetRangePath::Coalesced, coalescing::MAX_PARALLEL_RANGES),
+            Self::ContinuedGroup | Self::Touching => (ParquetRangePath::Coalesced, width),
+            Self::Window => (ParquetRangePath::Window, width),
+        }
+    }
+}
+
 struct PrefetchItem {
     range: Range<u64>,
     target: PrefetchTarget,
@@ -750,7 +771,7 @@ impl RangedReader {
         let mut fetched = match missing.as_slice() {
             [] => Vec::new(),
             [one] => vec![self.fetch(one.clone(), path)?],
-            many => self.fetch_ranges_concurrent(many, path)?,
+            many => self.fetch_ranges_concurrent(many, RangeBatch::Small)?,
         }
         .into_iter();
         Ok(ranges
@@ -767,31 +788,17 @@ impl RangedReader {
             .collect())
     }
 
-    pub(super) fn fetch_ranges_concurrent(
+    fn fetch_ranges_concurrent(
         &self,
         ranges: &[Range<u64>],
-        path: ParquetRangePath,
+        batch: RangeBatch,
     ) -> Result<Vec<Vec<u8>>, StorageError> {
         use futures_util::stream::{self, StreamExt};
 
         if let Some(error) = self.ahead.storage_failure.get() {
             return Err(error.clone());
         }
-        // The Coalesced path predates range_prefetch_concurrency and always
-        // overlapped its whole batch (try_join_all); keep that wire behavior
-        // at the shipped defaults so concurrency=1 stays off-equivalent in
-        // timing for first-batch multi-window reads. parallel_small_ranges
-        // widens nothing further here — it remains the coalescer admission
-        // flag; the Window path below is the only one the GUC gates.
-        let concurrency = self
-            .io
-            .range_prefetch_concurrency
-            .clamp(1, PG_DATALAKE_RANGE_PREFETCH_MAX)
-            .max(if matches!(path, ParquetRangePath::Coalesced) {
-                ranges.len().max(1)
-            } else {
-                1
-            });
+        let (path, concurrency) = batch.schedule(self.io.range_prefetch_concurrency);
         self.io
             .read(async {
                 let mut stream = stream::iter(ranges.iter().cloned())
@@ -1121,7 +1128,7 @@ impl RangedReader {
                 );
                 drop(windows);
                 let ranges: Vec<Range<u64>> = wave.iter().map(|item| item.range.clone()).collect();
-                let fetched = self.fetch_ranges_concurrent(&ranges, ParquetRangePath::Window)?;
+                let fetched = self.fetch_ranges_concurrent(&ranges, RangeBatch::Window)?;
                 let mut fetched_iter = fetched.into_iter();
                 let demanded_bytes = Bytes::from(
                     fetched_iter
@@ -1281,7 +1288,7 @@ impl RangedReader {
         drop(windows);
 
         let ranges: Vec<Range<u64>> = wave.iter().map(|item| item.range.clone()).collect();
-        let fetched = self.fetch_ranges_concurrent(&ranges, ParquetRangePath::Window)?;
+        let fetched = self.fetch_ranges_concurrent(&ranges, RangeBatch::Window)?;
         let mut fetched_iter = fetched.into_iter();
         let suffix = fetched_iter
             .next()
@@ -1353,7 +1360,7 @@ impl RangedReader {
                         }
                     }
                 }
-                let fetched = self.fetch_ranges_concurrent(&ranges, ParquetRangePath::Coalesced)?;
+                let fetched = self.fetch_ranges_concurrent(&ranges, RangeBatch::Touching)?;
                 for (target, data) in targets.into_iter().zip(fetched) {
                     target.complete(data);
                 }
@@ -7726,7 +7733,7 @@ mod pos_delete_applicability_tests {
         ranges: std::sync::Arc<std::sync::Mutex<Vec<std::ops::Range<usize>>>>,
         fail_next: std::sync::Arc<std::sync::atomic::AtomicBool>,
         deny_next_head: Arc<std::sync::atomic::AtomicBool>,
-        next_held_range: Arc<Mutex<Option<HeldRange>>>,
+        held_ranges: Arc<Mutex<VecDeque<HeldRange>>>,
         io: StorageIo,
     }
 
@@ -7739,12 +7746,12 @@ mod pos_delete_applicability_tests {
             let ranges = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
             let fail_next = Arc::new(AtomicBool::new(false));
             let deny_next_head = Arc::new(AtomicBool::new(false));
-            let next_held_range = Arc::new(Mutex::new(None::<HeldRange>));
+            let held_ranges = Arc::new(Mutex::new(VecDeque::<HeldRange>::new()));
             let listener = server.clone();
             let requests = ranges.clone();
             let fail = fail_next.clone();
             let deny_head = deny_next_head.clone();
-            let held = next_held_range.clone();
+            let held = held_ranges.clone();
             let worker = std::thread::spawn(move || {
                 let mut held_responses = Vec::new();
                 let etag = tiny_http::Header::from_bytes("ETag", "\"fixture\"").unwrap();
@@ -7780,7 +7787,7 @@ mod pos_delete_applicability_tests {
                         let end = end.parse::<usize>().unwrap() + 1;
                         requests.lock().unwrap().push(start..end);
                         assert!(start < end && end <= payload.len());
-                        let hold = held.lock().unwrap().take();
+                        let hold = held.lock().unwrap().pop_front();
                         if let Some(hold) = hold {
                             assert!(end - start > 1);
                             let mut connection = req.into_writer();
@@ -7856,7 +7863,7 @@ mod pos_delete_applicability_tests {
                 ranges,
                 fail_next,
                 deny_next_head,
-                next_held_range,
+                held_ranges,
                 io,
             }
         }
@@ -7870,7 +7877,7 @@ mod pos_delete_applicability_tests {
             started: Arc<std::sync::atomic::AtomicBool>,
         ) -> std::sync::mpsc::Sender<()> {
             let (release, held) = std::sync::mpsc::channel();
-            *self.next_held_range.lock().unwrap() = Some(HeldRange {
+            self.held_ranges.lock().unwrap().push_back(HeldRange {
                 started,
                 release: held,
                 complete: false,
@@ -7883,7 +7890,7 @@ mod pos_delete_applicability_tests {
             started: Arc<std::sync::atomic::AtomicBool>,
         ) -> std::sync::mpsc::Sender<()> {
             let (release, held) = std::sync::mpsc::channel();
-            *self.next_held_range.lock().unwrap() = Some(HeldRange {
+            self.held_ranges.lock().unwrap().push_back(HeldRange {
                 started,
                 release: held,
                 complete: true,
@@ -11169,6 +11176,17 @@ mod pos_delete_applicability_tests {
 
     #[test]
     fn range_prefetch_overlaps_continued_group_ranges() {
+        // Two separated chunks cannot be combined. Exercise ordinary growth.
+        check_group_overlap(false);
+    }
+
+    #[test]
+    fn continued_group_respects_configured_width() {
+        // Four chunks become three windows. Exercise continued group delivery.
+        check_group_overlap(true);
+    }
+
+    fn check_group_overlap(merge: bool) {
         use arrow::array::{ArrayRef, Int64Array, StringArray};
         use arrow::record_batch::RecordBatch;
         use parquet::arrow::ArrowWriter;
@@ -11177,8 +11195,7 @@ mod pos_delete_applicability_tests {
         use std::sync::atomic::{AtomicBool, Ordering};
         use std::time::{Duration, Instant};
 
-        // 2 row groups of 1024 rows each; large unprojected gap column (> 64 KiB)
-        // forces group_ranges::start_group to produce 2 disjoint windows in group 1.
+        // Gaps exceed 64 KiB. Only adjacent projected leaves can combine.
         let rows_n = 2048usize;
         let ids: ArrayRef = Arc::new(Int64Array::from_iter_values(0..rows_n as i64));
         let gap: ArrayRef = Arc::new(StringArray::from_iter_values(
@@ -11187,8 +11204,17 @@ mod pos_delete_applicability_tests {
         let scores: ArrayRef = Arc::new(Int64Array::from_iter_values(
             (0..rows_n as i64).map(|i| i * 3),
         ));
-        let batch =
-            RecordBatch::try_from_iter([("id", ids), ("gap", gap), ("score", scores)]).unwrap();
+        let mut columns = vec![
+            ("id", ids.clone()),
+            ("gap", gap.clone()),
+            ("score", scores.clone()),
+        ];
+        let mut projection = vec!["id", "score"];
+        if merge {
+            columns.extend([("next", ids), ("gap2", gap), ("last", scores)]);
+            projection.extend(["next", "last"]);
+        }
+        let batch = RecordBatch::try_from_iter(columns).unwrap();
         let props = WriterProperties::builder()
             .set_compression(Compression::UNCOMPRESSED)
             .set_dictionary_enabled(false)
@@ -11206,12 +11232,12 @@ mod pos_delete_applicability_tests {
             .with_read_window_growth(ReadWindowGrowth::Budgeted);
         io.read_coalescing = true;
         io.group_read_policy = GroupReadPolicy::from_settings(16_384, GROUP_PREFETCH_OFF);
-        io.range_prefetch_concurrency = 4;
+        io.range_prefetch_concurrency = if merge { 2 } else { 4 };
 
         let mut rows = ParquetRows::open_internal(
             &io,
             "data",
-            &["id", "score"],
+            &projection,
             RowDeletes::default(),
             None,
             cache,
@@ -11226,16 +11252,23 @@ mod pos_delete_applicability_tests {
         let prefix = fixture.ranges().len();
         let held = Arc::new(AtomicBool::new(false));
         let release = fixture.hold_next_range_and_complete(held.clone());
+        // Arrival order can differ from submission order. Block both slots
+        // so neither can legitimately admit a third request during the probe.
+        let second = merge.then(|| fixture.hold_next_range_and_complete(held.clone()));
         let overlap = std::thread::scope(|scope| {
             let observer = scope.spawn(|| {
                 let deadline = Instant::now() + Duration::from_millis(800);
-                while (!held.load(Ordering::Acquire) || fixture.ranges().len() < prefix + 2)
+                let probe = if merge { 3 } else { 2 };
+                while (!held.load(Ordering::Acquire) || fixture.ranges().len() < prefix + probe)
                     && Instant::now() < deadline
                 {
                     std::thread::sleep(Duration::from_millis(5));
                 }
                 let count = fixture.ranges().len() - prefix;
                 let _ = release.send(());
+                if let Some(sender) = second {
+                    let _ = sender.send(());
+                }
                 count
             });
             let b1 = rows.next_batch().unwrap().unwrap();
@@ -11244,10 +11277,18 @@ mod pos_delete_applicability_tests {
                 let r = (b1.start_abs + u64::from(idx)) as i64;
                 assert_eq!(b1.cols[0].i64s[idx as usize], r);
                 assert_eq!(b1.cols[1].i64s[idx as usize], r * 3);
+                if merge {
+                    assert_eq!(b1.cols[2].i64s[idx as usize], r);
+                    assert_eq!(b1.cols[3].i64s[idx as usize], r * 3);
+                }
             }
             assert!(rows.next_batch().unwrap().is_none());
             observer.join().unwrap()
         });
+        if merge {
+            assert_eq!(fixture.ranges().len() - prefix, 3);
+            assert_eq!(overlap, 2, "continued group exceeded configured width");
+        }
         assert!(
             overlap >= 2,
             "expected >=2 concurrent windows on continued row group, observed {overlap}"
