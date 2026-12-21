@@ -440,6 +440,14 @@ data. Integer division removed 322 extra DuckDB rows on q37 and four
 on q77. Keep the original cohort and the pinned rerun requirement.
 This local check used PostgreSQL heaps.
 
+The [equal-count audit](fixtures/sf10-gap/equal-counts.md) compared
+the other 29 pairs on regenerated SF10 inputs. Four matched by value
+in order. Another 15 matched after converting decimals to binary64.
+In the remaining ten, each unequal position differed by at most two
+binary64 steps after conversion. DuckDB did not reproduce its archived
+digest for q9 or q31. Keep the typed digest gate and check those two
+on pinned inputs before attributing their historical differences.
+
 ### P1 · cost the repeated inner in PostgreSQL
 
 q15 contributes 183.093 s to the 605.770 s matched PG subset. Its

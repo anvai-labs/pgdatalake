@@ -1,14 +1,18 @@
 """Verify the published TPC-DS result audit against the original execution records."""
 
 from collections import Counter
+import csv
 from decimal import Decimal
 import hashlib
 import json
+import math
 from pathlib import Path
 import unittest
 import zipfile
 
+from duckdb_tpcds import normalize, query_record
 from pinned_receipt import result_digest
+from tpcds_sweep import query_texts
 
 
 REPO = Path(__file__).resolve().parents[2]
@@ -92,6 +96,93 @@ class NativeResultAuditTest(unittest.TestCase):
                              sum(v.get("whole", 0) + v.get("range", 0) for v in wire))
             self.assertEqual(origin["whole_bytes"] + origin["range_bytes"] + origin["stream_bytes"],
                              sum(v.get("bytes", 0) for v in wire))
+
+    def test_sf10_equal_counts(self):
+        gap = HOTSPOTS.parent / "sf10-gap"
+        with (gap / "cohorts.csv").open() as source:
+            cohort = {int(r["q"]): r for r in csv.DictReader(source)
+                      if r["pg_status"] == r["duck_status"] == "ok"
+                      and r["pg_rows"] == r["duck_rows"]
+                      and r["pg_digest"] != r["duck_digest"]}
+        self.assertEqual(len(cohort), 29)
+        queries = query_texts(REPO / "scripts/perf/tpcds/queries99", cohort)
+        self.assertEqual(queries.keys(), cohort.keys())
+
+        def decode(value):
+            if isinstance(value, dict):
+                self.assertEqual(list(value), ["numeric"])
+                return Decimal(value["numeric"])
+            self.assertIn(type(value), (int, float, str, type(None)))
+            return value
+
+        with (gap / "equal-counts.csv").open() as source:
+            report = list(csv.DictReader(source))
+        self.assertEqual([int(r["q"]) for r in report], sorted(cohort))
+        with zipfile.ZipFile(gap / "equal-counts.zip") as archive:
+            inputs = json.loads(archive.read("inputs.json"))
+            self.assertEqual(inputs["scale_factor"], 10)
+            self.assertEqual(len(inputs["inputs"]), 19)
+            ddl = REPO / "scripts/perf/tpcds/ddl.sql"
+            self.assertEqual(inputs["ddl_sha256"], hashlib.sha256(ddl.read_bytes()).hexdigest())
+            for summary in report:
+                n = int(summary["q"])
+                _, sql = query_record(n, queries[n], 4, None)
+                expected = {"q": str(n)}
+                results = []
+                types = []
+                for engine in ("pg", "duck"):
+                    record = json.loads(archive.read(f"{n}-{engine}.json"))
+                    self.assertEqual((record["query"], record["engine"]), (n, engine))
+                    types.append(record["types"])
+                    if engine == "pg" and n in (14, 38):
+                        self.assertEqual(record["initial_attempt"], {
+                            "enable_nestloop": "on", "status": "statement_timeout",
+                            "timeout_ms": 300000})
+                        self.assertEqual(record["enable_nestloop"], "off")
+                    key = "sql_sha256" if engine == "pg" else "executed_sql_sha256"
+                    self.assertEqual(record["sql_sha256"], sql[key])
+                    rows = [tuple(map(decode, row)) for row in record["rows"]]
+                    self.assertTrue(all(len(row) == len(record["types"]) for row in rows))
+                    count, digest = result_digest(rows)
+                    self.assertEqual(digest, record["digest"])
+                    expected[f"{engine}_rows"] = str(count)
+                    match = (str(count) == cohort[n][f"{engine}_rows"]
+                             and digest == cohort[n][f"{engine}_digest"])
+                    expected[f"{engine}_archive"] = str(int(match))
+                    results.append(rows)
+                self.check_numeric_differences(n, results, types)
+                for mode in ("exact", "float"):
+                    left, right = results
+                    if mode == "float":
+                        left, right = ([tuple(map(normalize, row)) for row in rows]
+                                       for rows in results)
+                    pg, duck = Counter(left), Counter(right)
+                    expected[f"{mode}_pg_only"] = str(sum((pg - duck).values()))
+                    expected[f"{mode}_duck_only"] = str(sum((duck - pg).values()))
+                    expected[f"{mode}_sequence"] = str(int(left == right))
+                self.assertEqual(summary, expected, f"q{n}")
+
+    def check_numeric_differences(self, n, results, types):
+        pg, duck = results
+        self.assertEqual(len(pg), len(duck))
+        self.assertEqual(len(types[0]), len(types[1]))
+        max_steps = 0
+        for left, right in zip(pg, duck):
+            for i, (x, y) in enumerate(zip(left, right)):
+                if x == y:
+                    continue
+                self.assertEqual((types[0][i], types[1][i]), (1700, "DOUBLE"))
+                self.assertIsInstance(x, Decimal)
+                self.assertIsInstance(y, float)
+                rounded = float(x)
+                if rounded != y:
+                    neighbor = math.nextafter(rounded, y)
+                    self.assertEqual(math.nextafter(neighbor, y), y, f"q{n}")
+                    max_steps = max(max_steps, 1 if neighbor == y else 2)
+        if n in (34, 62):
+            self.assertEqual(max_steps, 2)
+        else:
+            self.assertLessEqual(max_steps, 1)
 
     def test_lakekeeper_results(self):
         for scale, query, expected in (("sf1", 22, []), ("sf10", 35, [(Decimal("241680.96"),)])):
