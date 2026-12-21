@@ -184,6 +184,77 @@ class NativeResultAuditTest(unittest.TestCase):
         else:
             self.assertLessEqual(max_steps, 1)
 
+    def test_sf10_duckdb_stability(self):
+        gap = HOTSPOTS.parent / "sf10-gap"
+        with (gap / "cohorts.csv").open() as source:
+            cohort = {int(r["q"]): r for r in csv.DictReader(source)
+                      if r["duck_status"] == "RESULT_MISMATCH"}
+        self.assertEqual(set(cohort), {42, 43, 69})
+        queries = query_texts(REPO / "scripts/perf/tpcds/queries99", cohort)
+        self.assertEqual(queries.keys(), cohort.keys())
+
+        def checked_rows(record):
+            rows = [tuple(Decimal(x["numeric"]) if isinstance(x, dict) else x
+                          for x in row) for row in record["rows"]]
+            self.assertEqual(result_digest(rows), (len(rows), record["digest"]))
+            return rows
+
+        with zipfile.ZipFile(gap / "stability.zip") as archive:
+            inputs = json.loads(archive.read("inputs.json"))
+            self.assertEqual((inputs["scale_factor"], inputs["threads"]), (10, 4))
+            for n, sql in queries.items():
+                runs = json.loads(archive.read(f"{n}.json"))
+                self.assertEqual(len(runs), 5)
+                self.assertEqual([r["sql"] for r in runs[:3]], [sql] * 3)
+                rows = [checked_rows(r) for r in runs]
+                self.assertEqual({len(r) for r in rows}, {int(cohort[n]["duck_rows"])})
+                for i, order in enumerate(("asc", "desc"), 3):
+                    if n == 69:
+                        extra = f", sc.ss_store_sk {order}, sc.ss_item_sk {order} limit 100"
+                        control = sql.replace("limit 100", extra)
+                    else:
+                        control = sql.replace("stddev_samp(inv_quantity_on_hand)",
+                                              "stddev_samp(inv_quantity_on_hand "
+                                              f"order by inv_date_sk {order})")
+                    self.assertNotEqual(control, sql)
+                    self.assertEqual(runs[i]["sql"], control)
+                if n == 69:
+                    prefix = json.loads(archive.read("prefix.json"))
+                    extended = runs[3]["sql"].replace(" limit 100", "").replace(
+                        "i_brand", "i_brand, sc.ss_store_sk, sc.ss_item_sk")
+                    self.assertEqual(prefix["sql"], extended)
+                    self.check_limit_tie(checked_rows(prefix), rows)
+                    self.assertEqual(runs[0]["digest"], cohort[n]["duck_digest"])
+                else:
+                    self.assertNotIn(cohort[n]["duck_digest"], [r["digest"] for r in runs])
+                    self.check_cov_columns(n, rows)
+
+    def check_cov_columns(self, n, rows):
+        self.assertEqual(len({r[:2] for r in rows[0]}), len(rows[0]))
+        for result in rows:
+            for a, b in zip(rows[0], result):
+                self.assertEqual(a[:4] + a[5:9], b[:4] + b[5:9])
+                self.assertEqual(len(b), 10)
+        expected = {42: [455, 341, 481, 573], 43: [8, 20, 16, 32]}
+        for (i, j), count in zip(((0, 1), (0, 2), (1, 2), (3, 4)), expected[n]):
+            pairs = list(zip(rows[i], rows[j]))
+            self.assertEqual(sum(a != b for a, b in pairs), count)
+            for a, b in pairs:
+                for k in (4, 9):
+                    x, y = a[k], b[k]
+                    self.assertEqual(math.nextafter(math.nextafter(x, y), y), y)
+
+    def check_limit_tie(self, prefix, rows):
+        self.assertEqual(len(prefix), 102)
+        self.assertLess(prefix[98][:2], prefix[99][:2])
+        self.assertEqual(prefix[99][:2], prefix[100][:2])
+        self.assertLess(prefix[100][:2], prefix[101][:2])
+        self.assertEqual([r[6:] for r in prefix[99:101]], [(52, 13153), (82, 13153)])
+        self.assertEqual([r[2] for r in prefix[99:101]], [Decimal("0.98"), Decimal("6.98")])
+        before = Counter(r[:6] for r in prefix[:99])
+        for result, index in zip(rows, (100, 99, 99, 99, 100)):
+            self.assertEqual(Counter(result), before + Counter([prefix[index][:6]]))
+
     def test_lakekeeper_results(self):
         for scale, query, expected in (("sf1", 22, []), ("sf10", 35, [(Decimal("241680.96"),)])):
             receipt = read_json(AUDIT / f"{scale}-lakekeeper-q{query}.json")
