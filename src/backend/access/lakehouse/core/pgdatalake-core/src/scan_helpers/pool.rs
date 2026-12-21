@@ -2,6 +2,7 @@
 //! and then every width-th file. Its lane cannot be reused until the
 //! consumer has drained the previous file, including its end marker.
 use super::{FileBatch, HelperPlan, OutputBatch, UnitError};
+use crate::memory::{front, read::ReadBudget};
 use crate::storage::ReadCancellation;
 use std::collections::{HashSet, VecDeque};
 use std::panic::{catch_unwind, AssertUnwindSafe};
@@ -59,6 +60,8 @@ pub(crate) struct Limits {
     pub(crate) workers: usize,
     pub(crate) batches: usize,
     pub(crate) bytes: usize,
+    /// Separate from queue capacity. Zero means no budgeted execution.
+    pub(crate) execution_bytes: u64,
 }
 
 pub(crate) enum Pull<T> {
@@ -120,7 +123,7 @@ impl Shared {
 
     fn send(&self, index: usize, batch: FileBatch) -> Result<(), UnitError> {
         self.token.check()?;
-        // Admission can contact the owner. Keep it outside the queue lock.
+        // Debit and copy before waiting for a queue slot.
         let (batch, bytes) = batch.transfer(self.max_bytes)?;
         let full = |lane: &Lane| {
             lane.queue.len() >= self.max_batches || bytes > self.max_bytes - lane.bytes
@@ -209,6 +212,8 @@ fn spawn(worker: Worker) -> std::io::Result<JoinHandle<()>> {
 pub(crate) struct ScanPool {
     shared: Arc<Shared>,
     handles: Vec<JoinHandle<()>>,
+    // Keep the enclosing grant at least through join, even on partial startup.
+    credit: Option<Arc<ReadBudget>>,
     plan: Option<Arc<HelperPlan>>,
     tile_end: usize,
     requested: u32,
@@ -268,6 +273,14 @@ impl ScanPool {
             .min(limits.workers)
             .min(limits.batches)
             .min(limits.bytes);
+        let credit = if width != 0 && front::enabled() {
+            if limits.execution_bytes == 0 || plan.is_some() || front::on_helper() {
+                return Err(UnitError::InvalidLimits);
+            }
+            Some(ReadBudget::reserve(limits.execution_bytes)?)
+        } else {
+            None
+        };
         let shared = Arc::new(Shared {
             state: Mutex::new(State {
                 ready: false,
@@ -286,6 +299,7 @@ impl ScanPool {
         let mut pool = Self {
             shared,
             handles: Vec::with_capacity(width),
+            credit,
             plan,
             tile_end: 0,
             requested: 0,
@@ -294,14 +308,13 @@ impl ScanPool {
             files,
         };
         let run = Arc::new(run);
-        let budget = crate::reuse::ranges::instance::HelperBudget::capture();
         for index in 0..width {
-            let budget = budget.clone();
+            let credit = pool.credit.clone();
             let shared = pool.shared.clone();
             let run = run.clone();
             let worker = move || {
                 let result = catch_unwind(AssertUnwindSafe(|| {
-                    budget.install();
+                    front::install_helper(credit);
                     shared.work(index, width, files, run.as_ref())
                 }));
                 if let Err(error) = result.unwrap_or(Err(UnitError::Panicked)) {
@@ -434,6 +447,7 @@ impl ScanPool {
                 self.shared.fail(UnitError::Panicked);
             }
         }
+        self.credit = None;
     }
 
     pub(crate) fn cancel(&self) {

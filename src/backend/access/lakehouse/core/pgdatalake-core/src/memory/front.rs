@@ -14,10 +14,18 @@
 //! owner, until one completes it.
 
 #[cfg(feature = "host-integration")]
+use super::read::{ReadBudget, WindowDebit};
+#[cfg(feature = "host-integration")]
 use crate::reuse::ranges::instance::{ledger, owner_client, Budget, Client, GrantClass, Ledger};
+#[cfg(feature = "host-integration")]
+use std::sync::Arc;
 
 #[cfg(feature = "host-integration")]
 thread_local! {
+    // A worker runs one pool for its entire lifetime. Even an unbudgeted
+    // worker has no authority to contact the PostgreSQL owner.
+    static ON_HELPER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static HELPER: std::cell::OnceCell<Arc<ReadBudget>> = const { std::cell::OnceCell::new() };
     static STATE: std::cell::Cell<State> = const { std::cell::Cell::new(State::Unknown) };
     /// The server's word that the budget is on, kept apart from the owner's
     /// address: an enabled budget with no owner declines retention, it does
@@ -25,10 +33,28 @@ thread_local! {
     static ENABLED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
+#[cfg(feature = "host-integration")]
+pub(crate) fn on_helper() -> bool {
+    ON_HELPER.get()
+}
+
+#[cfg(feature = "host-integration")]
+pub(crate) fn install_helper(credit: Option<Arc<ReadBudget>>) {
+    crate::reuse::ranges::instance::permit(false);
+    assert!(!ON_HELPER.replace(true));
+    ENABLED.set(credit.is_some());
+    if let Some(credit) = credit {
+        HELPER.with(|slot| assert!(slot.set(credit).is_ok()));
+    }
+}
+
 /// Record whether this server runs the tracked budget.
 #[cfg(feature = "host-integration")]
 pub(crate) fn set_enabled(enabled: bool) {
-    ENABLED.with(|known| known.set(enabled));
+    if on_helper() {
+        return;
+    }
+    ENABLED.set(enabled);
     STATE.with(|known| known.set(State::Unknown));
 }
 
@@ -171,32 +197,45 @@ impl Drop for ReleaseOnDrop {
 
 /// A permit for an exact number of execution bytes.
 #[derive(Debug)]
-pub(crate) struct ExecutionPermit {
-    _grant: Option<ReleaseOnDrop>,
+pub(crate) enum ExecutionPermit {
+    Free,
+    #[cfg(feature = "host-integration")]
+    Owner {
+        _grant: ReleaseOnDrop,
+    },
+    #[cfg(feature = "host-integration")]
+    Local {
+        _debit: WindowDebit,
+    },
 }
 
 impl ExecutionPermit {
     #[cfg_attr(not(feature = "host-integration"), allow(clippy::unnecessary_wraps))]
     pub(crate) fn take(bytes: u64) -> Result<Self, crate::storage::StorageError> {
         #[cfg(feature = "host-integration")]
-        {
-            let grant = if enabled() && bytes != 0 {
-                let id = reserve(GrantClass::Execution, bytes).ok_or_else(|| {
-                    crate::storage::StorageError::MemoryBudgetExhausted(format!(
-                        "{bytes} bytes for a Parquet buffer"
-                    ))
-                })?;
-                Some(ReleaseOnDrop::new(id))
-            } else {
-                None
+        if bytes != 0 && enabled() {
+            let refused = || {
+                crate::storage::StorageError::MemoryBudgetExhausted(format!(
+                    "{bytes} bytes for a Parquet buffer"
+                ))
             };
-            Ok(Self { _grant: grant })
+            if on_helper() {
+                let local = HELPER
+                    .try_with(|slot| slot.get()?.debit(bytes))
+                    .ok()
+                    .flatten();
+                return Ok(Self::Local {
+                    _debit: local.ok_or_else(refused)?,
+                });
+            }
+            let id = reserve(GrantClass::Execution, bytes).ok_or_else(refused)?;
+            return Ok(Self::Owner {
+                _grant: ReleaseOnDrop::new(id),
+            });
         }
         #[cfg(not(feature = "host-integration"))]
-        {
-            let _ = bytes;
-            Ok(Self { _grant: None })
-        }
+        let _ = bytes;
+        Ok(Self::Free)
     }
 }
 

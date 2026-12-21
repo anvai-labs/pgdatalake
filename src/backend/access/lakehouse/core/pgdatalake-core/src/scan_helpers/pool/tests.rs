@@ -18,6 +18,7 @@ fn batch(file: u64, start_abs: u64) -> FileBatch {
 
 fn limits(workers: usize) -> Limits {
     Limits {
+        execution_bytes: 0,
         workers,
         batches: workers,
         bytes: workers * batch(0, 0).charge().unwrap(),
@@ -128,6 +129,7 @@ fn count_and_byte_limits_each_block_and_shutdown_joins_full_queues() {
             6,
             ReadCancellation::default(),
             Limits {
+                execution_bytes: 0,
                 workers: 2,
                 batches,
                 bytes,

@@ -11,6 +11,7 @@ use std::sync::{
     Arc,
 };
 
+#[derive(Debug)]
 pub(crate) struct ReadBudget {
     available: AtomicU64,
     _permit: ExecutionPermit,
@@ -39,27 +40,36 @@ impl ReadBudget {
         if let Some(interrupt) = interrupt {
             interrupt.check()?;
         }
-        let permit = ExecutionPermit::take(MINIMUM_WINDOW)?;
-        Ok(Some(Arc::new(Self {
-            available: AtomicU64::new(MINIMUM_WINDOW),
-            _permit: permit,
-        })))
+        Self::reserve(MINIMUM_WINDOW).map(Some)
+    }
+
+    /// One enclosing reservation funds all outstanding local debits.
+    pub(crate) fn reserve(bytes: u64) -> Result<Arc<Self>, StorageError> {
+        Ok(Arc::new(Self {
+            available: AtomicU64::new(bytes),
+            _permit: ExecutionPermit::take(bytes)?,
+        }))
     }
 
     /// Optional assembly must fit its destination inside the existing
     /// window. Never ask the owner for credit just to keep a prefix alive.
     pub(crate) fn claim_local(self: &Arc<Self>, bytes: u64) -> Option<BufferPermit> {
+        Some(BufferPermit {
+            _debit: Some(self.debit(bytes)?),
+            _extra: None,
+        })
+    }
+
+    /// All or nothing. The counter publishes no data other than availability.
+    pub(super) fn debit(self: &Arc<Self>, bytes: u64) -> Option<WindowDebit> {
         self.available
             .try_update(Ordering::Relaxed, Ordering::Relaxed, |free| {
                 free.checked_sub(bytes)
             })
             .ok()?;
-        Some(BufferPermit {
-            _debit: Some(WindowDebit {
-                budget: Arc::clone(self),
-                bytes,
-            }),
-            _extra: None,
+        Some(WindowDebit {
+            budget: Arc::clone(self),
+            bytes,
         })
     }
 
@@ -108,7 +118,8 @@ impl BufferPermit {
     }
 }
 
-struct WindowDebit {
+#[derive(Debug)]
+pub(crate) struct WindowDebit {
     budget: Arc<ReadBudget>,
     bytes: u64,
 }

@@ -15,7 +15,7 @@ fn owner(limit: u64) -> Server {
     server
 }
 
-fn pool(batch: RecordBatch) -> ScanPool {
+fn pool(batch: RecordBatch, execution_bytes: u64) -> ScanPool {
     ScanPool::launch(
         1,
         ReadCancellation::default(),
@@ -23,6 +23,7 @@ fn pool(batch: RecordBatch) -> ScanPool {
             workers: 1,
             batches: 1,
             bytes: MIB as usize,
+            execution_bytes,
         },
         move |file, emit| {
             emit(FileBatch {
@@ -40,7 +41,7 @@ fn pool(batch: RecordBatch) -> ScanPool {
 #[test]
 fn scan_helpers_fund_the_last_independent_buffer_after_join() {
     let server = owner(MIB);
-    let mut pool = pool(one());
+    let mut pool = pool(one(), 28);
     let out = pool.next().unwrap().unwrap();
     let tail = out.data.column(0).to_data().buffers()[0].slice(8);
     drop(out);
@@ -48,7 +49,15 @@ fn scan_helpers_fund_the_last_independent_buffer_after_join() {
     drop(pool);
     flush_all();
     assert_eq!(server.memory()["execution_bytes"], 28);
-    std::thread::spawn(move || drop(tail)).join().unwrap();
+    // The final reference dies on another pool's worker. Neither its
+    // own grant nor the earlier one can be settled by that worker.
+    let last = std::sync::Mutex::new(Some(tail));
+    let mut other = super::helper(1, move || {
+        drop(last.lock().unwrap().take());
+        flush_all();
+    });
+    assert!(other.next().unwrap().is_none());
+    assert_eq!(server.memory()["execution_bytes"], 29);
     flush_all();
     assert_eq!(server.memory()["records"], 0);
 }
@@ -56,7 +65,7 @@ fn scan_helpers_fund_the_last_independent_buffer_after_join() {
 #[test]
 fn scan_helpers_keep_indices_alive_without_projected_columns() {
     let server = owner(4);
-    let mut pool = pool(one().project(&[]).unwrap());
+    let mut pool = pool(one().project(&[]).unwrap(), 4);
     let out = pool.next().unwrap().unwrap();
     assert_eq!(out.data.num_rows(), 3);
     let indices = out.live_idx;
@@ -81,7 +90,7 @@ fn scan_helpers_reject_transfer_one_byte_short() {
     use crate::scan_helpers::UnitError;
     use crate::storage::StorageError;
     let server = owner(27);
-    let mut pool = pool(one());
+    let mut pool = pool(one(), 27);
     assert!(matches!(
         pool.next(),
         Err(UnitError::Task(TaskOpenError::Storage(
@@ -89,6 +98,7 @@ fn scan_helpers_reject_transfer_one_byte_short() {
         )))
     ));
     flush_all();
+    assert_eq!(server.memory()["refused"], 0);
     assert_eq!(server.memory()["records"], 0);
 }
 
@@ -98,15 +108,15 @@ fn scan_helpers_fund_projected_slices_and_their_independent_validity() {
     let a = Int64Array::from(vec![Some(7), Some(8), None, Some(10)]).slice(1, 2);
     let values = Arc::new(a) as ArrayRef;
     let source = RecordBatch::try_from_iter([("a", values.clone()), ("b", values)]).unwrap();
-    let mut pool = pool(source.clone());
+    let src = source.column(0).nulls().unwrap();
+    let expected = 4 + 2 * 8 + src.buffer().len();
+    let mut pool = pool(source.clone(), expected as u64);
     let out = pool.next().unwrap().unwrap();
     assert_eq!(out.data, source);
     assert!(Arc::ptr_eq(out.data.column(0), out.data.column(1)));
     let validity = out.data.column(0).nulls().unwrap().clone();
-    let src = source.column(0).nulls().unwrap();
     assert_ne!(src.buffer().data_ptr(), validity.buffer().data_ptr());
     assert_eq!(validity.offset(), src.offset());
-    let expected = 4 + 2 * 8 + src.buffer().len();
     drop(out);
     pool.stop();
     flush_all();
@@ -132,7 +142,7 @@ fn scan_helpers_do_not_pin_foreign_allocations_with_an_output_slice() {
     let owner = Arc::downgrade(&large);
     let data = Buffer::from(bytes::Bytes::from_owner(External(large)));
     let values = Arc::new(UInt8Array::new(ScalarBuffer::new(data, 500, 3), None)) as ArrayRef;
-    let mut pool = pool(RecordBatch::try_from_iter([("a", values)]).unwrap());
+    let mut pool = pool(RecordBatch::try_from_iter([("a", values)]).unwrap(), 7);
     let out = pool.next().unwrap().unwrap();
     pool.stop();
     drop(pool);
@@ -160,6 +170,7 @@ fn scan_helpers_fund_blocked_output_and_return_credit_on_stop() {
             workers: 1,
             batches: 1,
             bytes: 28,
+            execution_bytes: 56,
         },
         move |file, emit| {
             for start_abs in [0, 3] {
@@ -177,6 +188,12 @@ fn scan_helpers_fund_blocked_output_and_return_credit_on_stop() {
     .unwrap();
     pool.wait_for_blocked(1);
     assert_eq!(server.memory()["execution_bytes"], 56);
+    assert_eq!(server.memory()["records"], 1);
+    pool.cancel();
+    assert!(matches!(
+        pool.next(),
+        Err(crate::scan_helpers::UnitError::Cancelled)
+    ));
     pool.stop();
     flush_all();
     assert_eq!(server.memory()["records"], 0);
@@ -213,7 +230,7 @@ fn scan_helpers_caller_borrows_until_next_pull_or_stop() {
         ] {
             check_funded_output(
                 batch.num_columns() as u64,
-                pool(batch),
+                pool(batch, bytes),
                 |live| {
                     flush_all();
                     assert_eq!(
@@ -233,7 +250,7 @@ fn scan_helpers_conversion_error_releases_output_before_stop() {
     let server = owner(MIB);
     let text = Arc::new(StringArray::from(vec!["bad\0text"])) as ArrayRef;
     let batch = RecordBatch::try_from_iter([("bad", text)]).unwrap();
-    crate::ffi::scan_helpers_tests::check_failed_output(pool(batch), || {
+    crate::ffi::scan_helpers_tests::check_failed_output(pool(batch, MIB), || {
         flush_all();
         assert_eq!(server.memory()["records"], 0);
     });
@@ -251,7 +268,7 @@ fn scan_helpers_decline_nested_output_before_queueing() {
         StructArray::new_empty_fields(3, None),
     ] {
         let col = Arc::new(array) as ArrayRef;
-        let mut pool = pool(RecordBatch::try_from_iter([("nested", col)]).unwrap());
+        let mut pool = pool(RecordBatch::try_from_iter([("nested", col)]).unwrap(), MIB);
         assert!(matches!(
             pool.next(),
             Err(UnitError::Task(TaskOpenError::Storage(
@@ -275,6 +292,7 @@ fn scan_helpers_fund_spare_index_capacity_and_reject_a_small_lane_first() {
                 workers: 1,
                 batches: 1,
                 bytes,
+                execution_bytes: 64,
             },
             move |file, emit| {
                 let mut live_idx = Vec::with_capacity(16);
@@ -294,6 +312,9 @@ fn scan_helpers_fund_spare_index_capacity_and_reject_a_small_lane_first() {
     let output = exact.next().unwrap().unwrap();
     assert_eq!(output.live_idx, [1]);
     assert_eq!(server.memory()["execution_bytes"], 64);
+    assert!(exact.next().unwrap().is_none());
+    drop(output);
+    flush_all();
     let mut short = start(63);
     assert!(matches!(
         short.next(),
@@ -303,7 +324,6 @@ fn scan_helpers_fund_spare_index_capacity_and_reject_a_small_lane_first() {
         })
     ));
     assert_eq!(server.memory()["refused"], 0);
-    drop(output);
     flush_all();
     assert_eq!(server.memory()["records"], 0);
 }
@@ -330,7 +350,7 @@ fn scan_helpers_copy_sliced_boolean_and_variable_width_buffers() {
         ),
     ])
     .unwrap();
-    let mut pool = pool(columns.clone());
+    let mut pool = pool(columns.clone(), MIB);
     let out = pool.next().unwrap().unwrap();
     assert_eq!(out.data, columns);
     let offsets = out.data.column(1).to_data().buffers()[0].clone();
@@ -340,5 +360,186 @@ fn scan_helpers_copy_sliced_boolean_and_variable_width_buffers() {
     assert_eq!(server.memory()["records"], 1);
     drop(offsets);
     flush_all();
+    assert_eq!(server.memory()["records"], 0);
+}
+
+#[test]
+fn scan_helpers_use_one_backend_grant_before_spawn_and_never_call_the_owner() {
+    use crate::memory::front::{acquire, Credit, ExecutionPermit};
+    let server = owner(128);
+    let client = server.client();
+    let mut pool = ScanPool::launch(
+        1,
+        ReadCancellation::default(),
+        Limits {
+            workers: 1,
+            batches: 1,
+            bytes: 64,
+            execution_bytes: 64,
+        },
+        move |_, _| {
+            assert!(super::super::owner_client().is_none());
+            assert!(client.register().is_none());
+            assert!(client.reserve(super::GrantClass::Execution, 1).is_none());
+            assert!(client.release(0).is_none());
+            assert_eq!(acquire(1), Credit::Refused);
+            set_enabled(false);
+            let part = ExecutionPermit::take(40).unwrap();
+            assert!(ExecutionPermit::take(25).is_err());
+            let rest = ExecutionPermit::take(24).unwrap();
+            assert!(ExecutionPermit::take(u64::MAX).is_err());
+            drop(part);
+            let reused = ExecutionPermit::take(40).unwrap();
+            assert!(ExecutionPermit::take(1).is_err());
+            drop((rest, reused));
+            flush_all();
+            Ok(())
+        },
+        |worker| {
+            assert_eq!(server.memory()["execution_bytes"], 64, "before spawn");
+            std::thread::Builder::new().spawn(worker)
+        },
+    )
+    .unwrap();
+    assert!(pool.next().unwrap().is_none());
+    assert_eq!(server.memory()["records"], 1);
+    assert_eq!(server.memory()["refused"], 0);
+    flush_all();
+    assert_eq!(server.memory()["records"], 0);
+}
+
+#[test]
+fn scan_helpers_reject_an_unfunded_pool_before_startup() {
+    use crate::read_binding::TaskOpenError;
+    use crate::scan_helpers::UnitError;
+    use crate::storage::StorageError;
+    let server = owner(63);
+    let result = ScanPool::launch(
+        1,
+        ReadCancellation::default(),
+        Limits {
+            workers: 1,
+            batches: 1,
+            bytes: 64,
+            execution_bytes: 64,
+        },
+        |_, _| panic!("unfunded work"),
+        |_| panic!("spawned without funding"),
+    );
+    assert!(matches!(
+        result,
+        Err(UnitError::Task(TaskOpenError::Storage(
+            StorageError::MemoryBudgetExhausted(_)
+        )))
+    ));
+    assert_eq!(server.memory()["records"], 0);
+}
+
+#[test]
+fn scan_helpers_cannot_double_spend_one_pool_reservation() {
+    use crate::memory::front::ExecutionPermit;
+    let server = owner(128);
+    let (send, recv) = std::sync::mpsc::channel();
+    let mut pool = ScanPool::launch(
+        2,
+        ReadCancellation::default(),
+        Limits {
+            workers: 2,
+            batches: 2,
+            bytes: 128,
+            execution_bytes: 64,
+        },
+        move |_, _| {
+            // Hold any successful debit until both workers have finished.
+            send.send(ExecutionPermit::take(33).ok()).unwrap();
+            Ok(())
+        },
+        |worker| std::thread::Builder::new().spawn(worker),
+    )
+    .unwrap();
+    assert!(pool.next().unwrap().is_none());
+    let results = [recv.try_recv().unwrap(), recv.try_recv().unwrap()];
+    assert_eq!(results.iter().flatten().count(), 1);
+    flush_all();
+    assert_eq!(server.memory()["execution_bytes"], 64);
+    assert_eq!(server.memory()["refused"], 0);
+    drop(results);
+    flush_all();
+    assert_eq!(server.memory()["records"], 0);
+}
+
+#[test]
+fn scan_helpers_skip_unused_credit_and_unwind_partial_startup() {
+    use crate::scan_helpers::UnitError;
+    let server = owner(64);
+    let limits = Limits {
+        workers: 2,
+        batches: 2,
+        bytes: 64,
+        execution_bytes: 64,
+    };
+    let no_start = |files, token, limits| {
+        ScanPool::launch(
+            files,
+            token,
+            limits,
+            |_, _| panic!("unexpected work"),
+            |_| panic!("unexpected spawn"),
+        )
+    };
+    let cancelled = ReadCancellation::default();
+    cancelled.cancel();
+    assert!(matches!(
+        no_start(2, cancelled, limits),
+        Err(UnitError::Cancelled)
+    ));
+    assert!(matches!(
+        no_start(
+            2,
+            ReadCancellation::default(),
+            Limits {
+                execution_bytes: 0,
+                ..limits
+            }
+        ),
+        Err(UnitError::InvalidLimits)
+    ));
+    let mut empty = no_start(0, ReadCancellation::default(), limits).unwrap();
+    assert!(empty.next().unwrap().is_none());
+    assert_eq!(server.memory()["records"], 0);
+    let mut starts = 0;
+    let result = ScanPool::launch(
+        2,
+        ReadCancellation::default(),
+        limits,
+        |_, _| panic!("early dispatch"),
+        |worker| {
+            starts += 1;
+            if starts == 2 {
+                return Err(std::io::Error::other("second worker"));
+            }
+            std::thread::Builder::new().spawn(worker)
+        },
+    );
+    assert!(matches!(result, Err(UnitError::Start(_))));
+    assert_eq!(starts, 2);
+    assert_eq!(server.memory()["execution_bytes"], 64);
+    flush_all();
+    assert_eq!(server.memory()["records"], 0);
+}
+
+#[test]
+fn scan_helpers_keep_owner_transport_off_even_without_budgeting() {
+    let server = owner(64);
+    set_enabled(false);
+    let client = server.client();
+    assert!(client.register().is_some());
+    let mut pool = super::helper(0, move || {
+        assert!(!crate::memory::front::enabled());
+        assert!(client.register().is_none());
+        assert!(client.reserve(super::GrantClass::Execution, 1).is_none());
+        assert!(client.release(0).is_none());
+    });
+    assert!(pool.next().unwrap().is_none());
     assert_eq!(server.memory()["records"], 0);
 }

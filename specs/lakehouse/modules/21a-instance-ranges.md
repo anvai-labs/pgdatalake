@@ -1327,17 +1327,15 @@ and managed row and TID parity remain prerequisites for SQL use.
 ### Memory credit across helper lifetimes (S4d)
 
 The [ledger client](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/reuse/instance.rs)
-shares a release queue and one reservation record between the backend
-thread and all its scan pools. Before worker code runs, install a snapshot
-of the budget enable flag and the owner's address. Keep the address
-refresh callback on the backend thread. A missing owner with an enabled
-budget refuses credit. Each worker registers independently. The snapshot
-grants no instance cache access.
+keeps one release queue and one reservation record per backend. The
+backend alone registers, discovers or refreshes the owner address, sends
+reservations and settles receipts. A missing owner with an enabled budget
+refuses credit. S4h below replaces the earlier worker address snapshot.
 
 * Serialize new reservations, recovery and receipt delivery within this
-  backend. Record the key, class and byte count before sending. If a
-  worker loses a reply and exits, the next caller must resolve the same
-  request before assigning a new key. Release a recovered grant that no
+  backend. Record the key, class and byte count before sending. If the
+  backend loses a reply, the next caller must resolve the same request
+  before assigning a new key. Release a recovered grant that no
   allocation used. If that release fails, queue it without re-entering
   recovery, even at the normal batch threshold.
 * A [funded buffer](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/memory/front.rs)
@@ -1359,7 +1357,7 @@ are all covered through final release.
 ### Helper output credit through the last consumer (S4e)
 
 A [budgeted transfer](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/scan_helpers/output.rs)
-uses one execution grant per nonempty batch. This is exercised with
+debits the pool once per nonempty batch. This is exercised with
 scripted tasks and the Linux owner. Budgeted plans remain ineligible
 for the real reader. Neither SQL reader starts a helper.
 
@@ -1376,11 +1374,11 @@ for the real reader. Neither SQL reader starts a helper.
   and row counts. Reject nested or child-bearing arrays on this path.
   With the budget off the original queue accounting and shared arrays
   still apply.
-* Attach the same grant to each copied buffer and the live indices.
+* Attach the same debit to each copied buffer and the live indices.
   A producer blocked on a full lane already owns credit. Dequeuing
   returns queue space. Execution credit lasts through the last independent
   buffer or slice, including after stop or join. A zero-column result
-  carries its grant through the indices alone. The ABI retains the output
+  carries its debit through the indices alone. The ABI retains the output
   behind borrowed pointers until the next pull or stop. A failed conversion
   invalidates it before reporting the error.
 
@@ -1411,16 +1409,43 @@ registration, queue limits and the PostgreSQL ledger outside this operation.
   charge each copy, even when different arrays overlap. Move the existing
   live indices and fund their full capacity through the last slice.
   The [helper adapter](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/scan_helpers/output.rs)
-  checks the lane limit before requesting the experimental execution grant.
+  checks the lane limit before debiting the pool.
   Leave the unbudgeted queue on its existing path.
 
 Run the [ownership tests](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/retained_batch/ownership_tests.rs)
 also without host integration. The Linux owner tests still exercise the
-scripted PostgreSQL adapter. The [06h threading contract](06h-lake-io-frame.md#decision)
-requires backend-issued credit and local worker allocation before
-production use. The experiment still contacts the owner on workers.
-Keep budgeted plans and SQL helpers disabled. Plan, decoder, temporary
-and conversion storage still need separate bounds.
+scripted PostgreSQL adapter.
+
+### Backend-issued execution credit (S4h)
+
+The [06h threading contract](06h-lake-io-frame.md#decision) applies to
+the [private pool](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/scan_helpers/pool.rs).
+With the budget enabled, a nonempty scripted pool needs an explicit
+execution byte limit independent of its queue limit. The backend reserves
+that entire amount once before starting any worker. Refuse a zero limit
+or an unfunded request before dispatch. Empty pools and requests cancelled
+before launch take no grant.
+
+* Install only local execution credit on a funded worker. All workers,
+  including unbudgeted workers, lack access to owner transport and
+  address refresh even through a captured client. Do not give a helper
+  the backend's instance cache or permission to spend retention credit.
+* Use the [read window counter](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/memory/read.rs)
+  for atomic debits shared by all workers in the pool. Refuse a shortfall
+  immediately without publishing output or requesting more from the
+  owner. Dropping a debit makes its bytes reusable in that pool.
+* Keep the entire grant through join and the last outstanding debit,
+  whichever comes later. A single retained slice can therefore keep the
+  entire pool charged. Cancellation and partial startup join every started
+  worker. The final drop only queues a receipt for the backend, even on
+  another pool's worker. The backend handles retry and owner replacement.
+
+The [Linux fixtures](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/reuse/helper_output_tests.rs)
+check funding at spawn, competing debits, cancellation on a full queue,
+partial startup and final release across pools. Keep real budgeted plans
+and SQL helpers disabled. Plan, decoder, temporary and conversion storage
+still need separate bounds. Public Reader output stays under
+`ReaderAdmission`.
 
 ### Decision evidence
 
