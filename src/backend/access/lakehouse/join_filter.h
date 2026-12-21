@@ -72,7 +72,9 @@ typedef struct LakehouseJoinBuild LakehouseJoinBuild;	/* one join's build,
 /* What a face answers for its own scans. */
 typedef struct LakehouseJoinFilterFace
 {
-	const char *name;
+	const char *name;			/* named in the message the module writes when
+								 * it has no room for the face */
+
 
 	/* Is this plan state a scan of the face? */
 	bool		(*owns) (PlanState *node);

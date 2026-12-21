@@ -980,7 +980,8 @@ lakehouse_join_filter_register(const LakehouseJoinFilterFace *face)
 {
 	int			i;
 
-	Assert(face != NULL && face->owns != NULL && face->may_take_part != NULL &&
+	Assert(face != NULL && face->name != NULL &&
+		   face->owns != NULL && face->may_take_part != NULL &&
 		   face->filter_of != NULL && face->relation_of != NULL &&
 		   face->scanrelid_of != NULL && face->columns_native != NULL &&
 		   face->projection_exact != NULL && face->session_of != NULL &&
@@ -989,7 +990,12 @@ lakehouse_join_filter_register(const LakehouseJoinFilterFace *face)
 		if (join_faces[i].filter_of == face->filter_of)
 			return;				/* registered already */
 	if (n_join_faces >= LAKEHOUSE_JOIN_FACES_MAX)
-		return;					/* no room: that face's scans stay unpruned */
+	{
+		/* Its scans stay unpruned: say so, rather than degrade in silence. */
+		elog(WARNING, "lakehouse: the %s face is not registered with the runtime "
+			 "join filter: no room for another face", face->name);
+		return;
+	}
 	join_faces[n_join_faces++] = *face;
 }
 

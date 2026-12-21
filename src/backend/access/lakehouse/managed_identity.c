@@ -163,9 +163,9 @@ lakehouse_refuse_two_identities(Oid relid)
 }
 
 /*
- * ExecutorStart hook (chained after telemetry and the join filter): after
- * core has run ExecCheckPermissions, snapshot the per-RTE checked role for
- * this execution.
+ * ExecutorStart hook (chained after telemetry, the join filter and the reader
+ * scope): after core has run ExecCheckPermissions, snapshot the per-RTE
+ * checked role for this execution.
  * Lives on es_query_cxt so it is released with the estate and cannot outlive
  * the portals that reference the relations.
  */

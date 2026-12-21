@@ -4,11 +4,15 @@
  *		The foreign face's plug for the runtime join filter (join_filter.c,
  *		module 02d, "Physical tile selection").
  *
- * The filter itself, its eligibility rules and the reasons its pruning
- * cannot change a result live once, in join_filter.c, for both table faces.
- * This file answers, for a ForeignScanState of this face, what that module
- * asks a face: which of its scans take part, and how to reach a scan's
- * filter, relation, session and shared block.
+ * The filter itself, the statement and join tests that admit it, and the
+ * reasons its pruning cannot change a result live once, in join_filter.c, for
+ * both table faces.  This file answers, for a ForeignScanState of this face,
+ * the nine questions that module asks a face: which of its scans take part
+ * (owns, may_take_part), where a scan's filter, relation and range-table
+ * index are (filter_of, relation_of, scanrelid_of), whether its projected
+ * columns are of built-in types (columns_native, each asked of the module)
+ * and convert losslessly (projection_exact, the proof fdw_stats.c makes), and
+ * which session and shared block the filter narrows (session_of, shared_of).
  *
  *-------------------------------------------------------------------------
  */
