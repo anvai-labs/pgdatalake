@@ -1152,11 +1152,16 @@ and pin selection still run at execution.
 An integer predicate is independent of the ability to read fewer columns.
 When no pruning hint is available, allow projection for a single managed
 relation in a read-only query block, including a set-operation input. A
-residual such as `IS NULL` still runs in PostgreSQL. Keep joins, parameterized
-filters (including one-time filters), sublinks, whole rows, system columns,
-volatile filters and full-width reads on their existing paths. The planner
-flag still gates new paths. An already prepared projection must recheck the
-cut and descriptor each time.
+residual such as `IS NULL` still runs in PostgreSQL. An independent base scan
+in a read-only inner join can use the same path, including joins to a heap,
+another managed alias or a foreign table. Each alias supplies its own required
+fields. For this extension the block must have multiple base relations, no
+remaining outer, semi or anti join, lateral input, row lock, row security,
+sublink, or parameterized or volatile WHERE or JOIN condition. Check the
+preprocessed join tree once per planner root, including equalities
+absorbed into equivalence classes. Whole rows, system columns and full-width
+reads retain their existing paths. The planner flag gates new paths. A prepared
+projection rechecks the cut and descriptor each time.
 
 The TableAM delays building the candidate's slot map until the exact pin is
 selected. Narrowing requires a delete-free inventory, no local tombstone or
@@ -1192,13 +1197,17 @@ applied. Turning off row-group pruning after preparing a plan disables the
 predicate hint. Projection of an admitted cut can still be valid on its own.
 [Serving costs and scale qualification](08f-shadow-estimates.md#managed-cut-projection)
 [Loopback SQL checks](../../../src/test/lakehouse/fixtures/managed-projection-check.py)
-The multi-relation projection fallback has paired SF1 and SF10 measurements
-for two sales tables at fixed row-group coverage. Qualify unparameterized
-inner joins on the identical joined SQL before widening this gate.
-[Projection controls](fixtures/sf10-gap/pinned-plan-controls.md#managed-join-projection)
+The [paired join receipts](fixtures/sf10-gap/managed-join-qualification.md)
+compare identical joined SQL at SF1 and SF10. PostgreSQL supplies attribute
+dependencies. The reusable reader still owns physical field binding and
+selection of Parquet ranges.
 
 
 ## Superseded
+
+2026-12-20. Projection without a pruning hint previously required one
+range-table entry. The inner-join qualification above extends this admission
+after [fixed-coverage controls](fixtures/sf10-gap/pinned-plan-controls.md#managed-join-projection).
 
 2026-12-17. "A ledger rewound under its identity" named a crash restart
 under `synchronous_commit = off` as a third way to lose a stretch of

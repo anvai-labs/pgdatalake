@@ -26,6 +26,7 @@
 #include "nodes/makefuncs.h"
 #include "nodes/nodeFuncs.h"
 #include "optimizer/cost.h"
+#include "optimizer/extendplan.h"
 #include "optimizer/optimizer.h"
 #include "optimizer/pathnode.h"
 #include "optimizer/paths.h"
@@ -184,6 +185,49 @@ projection_has_parameterized_filter(RelOptInfo *rel)
 	return false;
 }
 
+/*
+ * Without a pruning hint, a bound scan can still narrow an independent
+ * input of an inner join.  At path construction join_info_list contains
+ * the remaining outer, semi and anti joins.  A non-singleton rtable alone
+ * is not proof of a join (for example, a flattened append parent).
+ */
+static bool
+cut_projection_without_predicate(PlannerInfo *root, RelOptInfo *rel)
+{
+	static int	extension_id = -1;
+	bool	   *eligible;
+
+	if (root->parse->hasSubLinks || projection_has_parameterized_filter(rel))
+		return false;
+	if (list_length(root->parse->rtable) == 1)
+		return true;
+
+	if (bms_membership(root->all_baserels) != BMS_MULTIPLE ||
+		root->join_info_list != NIL || root->hasLateralRTEs ||
+		root->rowMarks != NIL || root->parse->hasRowSecurity ||
+		!bms_is_empty(rel->lateral_relids))
+		return false;
+
+	/*
+	 * An equality can live in an equivalence class instead of joininfo. Check
+	 * the preprocessed block's quals once, including one-time quals. The
+	 * answer and its lifetime belong to this particular planner root.
+	 */
+	if (extension_id < 0)
+		extension_id = GetPlannerExtensionId("lakehouse_cut_projection");
+	eligible = GetPlannerInfoExtensionState(root, extension_id);
+	if (eligible == NULL)
+	{
+		Node	   *tree = (Node *) root->parse->jointree;
+
+		eligible = MemoryContextAlloc(root->planner_cxt, sizeof(*eligible));
+		*eligible = !projection_has_parameter(tree, NULL) &&
+			!contain_volatile_functions(tree);
+		SetPlannerInfoExtensionState(root, extension_id, eligible);
+	}
+	return *eligible;
+}
+
 static void
 lakehouse_managed_set_rel_pathlist(PlannerInfo *root,
 								   RelOptInfo *rel,
@@ -338,15 +382,11 @@ lakehouse_managed_set_rel_pathlist(PlannerInfo *root,
 	projection_attrs = lakehouse_projection_attrs(used_attrs);
 
 	/*
-	 * A single-relation SELECT can project a certified cut without a pruning
-	 * hint. Keep its residual quals and let the executor check the
-	 * descriptor, overlay and tombstones again on each execution.
+	 * A projection-only path keeps its residual quals. The executor checks
+	 * the descriptor, overlay and tombstones again on each execution.
 	 */
 	if (bound && (list_length(projection_attrs) >= n_visible ||
-				  (pred_json == NULL &&
-				   (list_length(root->parse->rtable) != 1 ||
-					root->parse->hasSubLinks ||
-					projection_has_parameterized_filter(rel)))))
+				  (pred_json == NULL && !cut_projection_without_predicate(root, rel))))
 	{
 		list_free(projection_attrs);
 		projection_attrs = NIL;

@@ -511,13 +511,13 @@ join shape separately from managed projection and pruning. q82 needs its
 own instrumented plan.
 [Pinned q15 execution and scope](fixtures/sf10-gap/q15-current.md)
 
-On the current experiment build, scoped ANALYZE reduced q15 and held-out
-q35 spill and elapsed time. Median GETs increased on q15 and fell on q35.
-Track maintenance and execution costs separately. Compare worker counts on
-the sampled q15 pin before changing path costs. Independently, both managed
-sales facts lost their narrow projection on a non-filtering join at SF1 and
-SF10. Qualify the joined path against the same SQL before changing the
-projection gate. [Controls and measured tradeoffs](fixtures/sf10-gap/pinned-plan-controls.md)
+The [scoped ANALYZE controls](fixtures/sf10-gap/pinned-plan-controls.md)
+reduced q15 and held-out q35 spill and elapsed time. Median GETs rose on
+q15 and fell on q35. The subsequent worker rotation measured 962, 1,926
+and 2,165 median GETs on analyzed q15 at zero, one and two workers per Gather. On the managed face independent
+inner joins now apply the certified projection at fixed row-group coverage.
+Track the original q15 separately from the two-column controls.
+[Paired qualification and worker measurements](fixtures/sf10-gap/managed-join-qualification.md)
 
 ### P2 · qualify the shipped path across hosts
 

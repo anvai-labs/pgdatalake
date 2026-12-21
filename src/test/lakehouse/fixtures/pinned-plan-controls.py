@@ -4,6 +4,8 @@ import argparse
 import csv
 import json
 import os
+import re
+from collections import defaultdict
 from contextlib import ExitStack, closing
 from hashlib import sha256
 from importlib import import_module
@@ -149,7 +151,48 @@ def attach_stats_control(admin, owner, role, namespace, bindings):
     )
 
 
-def statistics(db, admin, owner, role, requests, roots, census, pairs):
+def parquet_ranges(requests, roots):
+    """Count repeated Parquet byte offsets across the entire statement, per object."""
+    files = defaultdict(lambda: defaultdict(list))
+    one_byte = defaultdict(int)
+    for _, method, url, byte_range, status, signed, size in requests:
+        path = runtime.origin_path(url)
+        if method != "GET" or not path.endswith(".parquet"):
+            continue
+        (table,) = [name for name, root in roots.items() if path.startswith(root)]
+        assert signed and size > 0
+        if status == 206:
+            match = re.fullmatch(r"bytes=(\d+)-(\d*)", byte_range)
+            assert match, byte_range
+            start = int(match[1])
+            assert not match[2] or start + size - 1 <= int(match[2])
+        else:
+            assert status == 200
+            start = 0
+        files[table][path].append((start, start + size))
+        one_byte[table] += size == 1
+    totals = {}
+    for table, objects in files.items():
+        delivered = unique = 0
+        for intervals in objects.values():
+            end = 0
+            for start, stop in sorted(intervals):
+                delivered += stop - start
+                unique += max(0, stop - max(end, start))
+                end = max(end, stop)
+        totals[table] = {
+            "objects": len(objects),
+            "delivered_bytes": delivered,
+            "unique_bytes": unique,
+            "repeated_bytes": delivered - unique,
+            "one_byte_gets": one_byte[table],
+        }
+    return totals
+
+
+def statistics(
+    db, admin, owner, role, requests, roots, census, pairs, *, worker_control=False
+):
     admin.execute("SET lakehouse.analyze_budget_mb=64")
     admin.execute("SET statement_timeout='300s'")
     admin.execute(sql.SQL("SET ROLE {}").format(sql.Identifier(owner)))
@@ -191,7 +234,8 @@ def statistics(db, admin, owner, role, requests, roots, census, pairs):
     results = {}
     with (ranked.archive.parent / "sf10-gap/cohorts.csv").open() as src:
         oracle = {int(row["q"]): row for row in csv.DictReader(src)}
-    for q, tables in SCANS.items():
+    for q in (15,) if worker_control else SCANS:
+        tables = SCANS[q]
         statement = (ranked.suite / f"queries99/query{q}.sql").read_text()
         assert (
             sha256(statement.encode()).hexdigest()
@@ -205,9 +249,13 @@ def statistics(db, admin, owner, role, requests, roots, census, pairs):
         )
         runs = []
         for i in range(pairs):
-            for schema in (
-                ("source", "sampled") if i % 2 == 0 else ("sampled", "source")
-            ):
+            if worker_control:
+                arms = [("sampled", (i + offset) % 3) for offset in range(3)]
+            else:
+                arms = [("source", 2), ("sampled", 2)]
+                if i % 2:
+                    arms.reverse()
+            for schema, workers in arms:
                 r = capture(
                     db,
                     admin,
@@ -219,8 +267,17 @@ def statistics(db, admin, owner, role, requests, roots, census, pairs):
                     tables,
                     "fdw",
                     schema,
-                    2,
+                    workers,
                 )
+                if worker_control:
+                    r["parquet_ranges"] = parquet_ranges(tuple(requests), roots)
+                    for table, metrics in r["parquet_ranges"].items():
+                        assert (
+                            metrics["delivered_bytes"]
+                            == r["observed_io"]["tables"][table]["parquet"][
+                                "response_bytes"
+                            ]
+                        )
                 runs.append({"schema": schema, **r})
             if any(r["status"] != "matched" for r in runs):
                 break
@@ -242,7 +299,7 @@ def run(args):
     census = json.loads(
         (ranked.archive / f"managed-projection-screen-{args.scale}.json").read_text()
     )
-    tables = q15.TABLES if args.experiment == "statistics" else FACTS
+    tables = q15.TABLES if args.experiment != "projection" else FACTS
     data = {n: runtime.metadata(namespace, n, {}) for n in tables}
     pins = {
         n: {"uuid": md["table-uuid"], "pin": str(pin)}
@@ -258,7 +315,7 @@ def run(args):
     role, owner = db + "_reader", db + "_maintenance"
     catalog = os.getenv("LH_CATALOG", "http://127.0.0.1:8181/catalog").rstrip("/")
     with ExitStack() as stack:
-        if args.experiment == "statistics":
+        if args.experiment != "projection":
             scale.sql("postgres", "CREATE ROLE " + owner)
             stack.callback(scale.sql, "postgres", "DROP ROLE " + owner)
         admin, server = stack.enter_context(
@@ -290,7 +347,15 @@ def run(args):
         else:
             attach_stats_control(admin, owner, role, namespace, data)
             results = statistics(
-                db, admin, owner, role, requests, roots, census, args.pairs
+                db,
+                admin,
+                owner,
+                role,
+                requests,
+                roots,
+                census,
+                args.pairs,
+                worker_control=args.experiment == "workers",
             )
     return {
         "experiment": args.experiment,
@@ -305,14 +370,14 @@ def run(args):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
-        "--experiment", choices=("statistics", "projection"), required=True
+        "--experiment", choices=("statistics", "projection", "workers"), required=True
     )
     parser.add_argument("--scale", choices=("sf1", "sf10"), required=True)
     parser.add_argument("--pairs", type=int, choices=(1, 2, 3), default=3)
     parser.add_argument("--module-sha256", required=True)
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
-    if not __debug__ or (args.experiment == "statistics" and args.scale != "sf10"):
+    if not __debug__ or (args.experiment != "projection" and args.scale != "sf10"):
         parser.error(
             "assertions required; ranked statistics receipts use the SF10 oracle"
         )

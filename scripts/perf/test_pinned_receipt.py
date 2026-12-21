@@ -1094,5 +1094,98 @@ class PinnedPlanControlArchive(unittest.TestCase):
                                  (int(oracle[q]["pg_rows"]), oracle[q]["pg_digest"]))
 
 
+class ManagedJoinQualification(unittest.TestCase):
+    fixtures = Path(__file__).resolve().parents[2] / "specs/lakehouse/modules/fixtures"
+
+    def setUp(self):
+        with ZipFile(self.fixtures / "sf10-gap/managed-join-qualification.zip") as archive:
+            self.receipts = {Path(name).stem: json.loads(archive.read(name)) for name in archive.namelist()}
+
+    def check_matched(self, before, after):
+        for arm in (before, after):
+            self.assertEqual(arm["status"], "matched")
+        for key in ("rows", "type_oids", "sha256", "sql_sha256"):
+            self.assertEqual(before[key], after[key], key)
+
+    @staticmethod
+    def fact_scans(node, table):
+        if node.get("Relation Name") == table:
+            yield node
+        for child in node.get("Plans", []):
+            yield from ManagedJoinQualification.fact_scans(child, table)
+
+    def test_identical_inner_join_with_fixed_controls(self):
+        for scale in ("sf1", "sf10"):
+            old, new = (self.receipts[f"{build}-{scale}"] for build in ("base", "after"))
+            census = json.loads((self.fixtures / "tpcds-hotspots" /
+                                 f"managed-projection-screen-{scale}.json").read_text())
+            self.assertNotEqual(old["module_sha256"], new["module_sha256"])
+            self.assertEqual(old["pins"], new["pins"])
+            self.assertEqual(set(old["pins"]), {"store_sales", "catalog_sales"})
+            for table, pin in old["pins"].items():
+                self.assertEqual(pin, {key: census["pins"][table][key] for key in ("pin", "uuid")})
+                before, after = old["results"][table], new["results"][table]
+                for name in ("reference", "single", "join"):
+                    self.check_matched(before[name], after[name])
+                    if name != "join":
+                        self.assertEqual(before[name]["observed_io"], after[name]["observed_io"])
+                a, b = before["join"], after["join"]
+                self.assertEqual(a["settings"], b["settings"])
+                coverage_before, coverage_after = (
+                    arm["reader_events"][0]["coverage"]["managed_published"] for arm in (a, b)
+                )
+                self.assertEqual(coverage_before, coverage_after)
+                self.assertGreater(coverage_after["row_groups_examined"], 0)
+                self.assertEqual(coverage_after["row_groups_pruned"], 0)
+                for key in ("rows", "type_oids", "sha256"):
+                    self.assertEqual(b[key], after["reference"][key])
+                fact_a, = self.fact_scans(a["explain"]["Plan"], table)
+                fact_b, = self.fact_scans(b["explain"]["Plan"], table)
+                self.assertEqual(fact_a["Node Type"], "Seq Scan")
+                self.assertEqual(fact_b["Lakehouse Cut Projection Candidate Columns"], 2)
+                self.assertEqual(fact_b["Lakehouse Cut Projected Columns Applied"], 2)
+                self.assertEqual(fact_a["Actual Loops"], fact_b["Actual Loops"])
+                self.assertEqual(fact_a["Actual Rows"], fact_b["Actual Rows"])
+                self.assertEqual(b["observed_io"], after["single"]["observed_io"])
+                for metric in ("gets", "response_bytes"):
+                    self.assertLess(b["observed_io"]["statement"][metric],
+                                    a["observed_io"]["statement"][metric])
+
+    def test_original_q15_and_sampled_worker_rotation(self):
+        before, after = (self.receipts[f"{build}-q15"] for build in ("base", "after"))
+        self.check_matched(before, after)
+        census = json.loads((self.fixtures / "tpcds-hotspots/managed-projection-screen-sf10.json").read_text())
+        self.assertEqual(after["sql_sha256"], census["queries"]["15"]["sql_sha256"])
+        with (self.fixtures / "sf10-gap/cohorts.csv").open() as stream:
+            oracle, = [row for row in csv.DictReader(stream) if row["q"] == "15"]
+        self.assertEqual((after["rows"], after["sha256"]), (int(oracle["pg_rows"]), oracle["pg_digest"]))
+        for name, record in (("base", before), ("after", after)):
+            for scale in ("sf1", "sf10"):
+                self.assertEqual(record["module_sha256"], self.receipts[f"{name}-{scale}"]["module_sha256"])
+        for table, pin in after["pins"].items():
+            self.assertEqual(pin, {k: census["pins"][table][k] for k in ("uuid", "pin")})
+        self.assertEqual(before["pins"], after["pins"])
+        self.assertEqual(before["settings"], after["settings"])
+        study = self.receipts["workers"]
+        self.assertEqual(study["module_sha256"], after["module_sha256"])
+        self.assertEqual(study["pins"], after["pins"])
+        runs = study["results"]["runs"]["15"]
+        self.assertEqual([int(r["settings"]["max_parallel_workers_per_gather"]) for r in runs],
+                         [0, 1, 2, 1, 2, 0, 2, 0, 1])
+        common = dict(runs[0]["settings"])
+        for run in runs:
+            self.check_matched(after, run)
+            expected = dict(common, max_parallel_workers_per_gather=run["settings"]["max_parallel_workers_per_gather"])
+            self.assertEqual(run["settings"], expected)
+            self.assertEqual(run["schema"], "sampled")
+            self.assertEqual(set(run["parquet_ranges"]), set(study["pins"]))
+            for table, metrics in run["parquet_ranges"].items():
+                self.assertEqual(metrics["delivered_bytes"],
+                                 run["observed_io"]["tables"][table]["parquet"]["response_bytes"])
+                self.assertEqual(metrics["delivered_bytes"], metrics["unique_bytes"] + metrics["repeated_bytes"])
+                self.assertGreater(metrics["unique_bytes"], 0)
+                self.assertGreaterEqual(metrics["repeated_bytes"], 0)
+
+
 if __name__ == "__main__":
     unittest.main()

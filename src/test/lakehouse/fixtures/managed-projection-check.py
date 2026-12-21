@@ -70,13 +70,26 @@ EXTRA = ("extra", "long", pa.int64(), [11, 12, 13])
 
 
 @contextmanager
-def enrolled(**options):
+def enrolled(*, foreign_peer=False, **options):
     with fixture([ID, PAD, EXTRA], **options) as (db, role, origin, md, _, calls):
         sql(db, "CREATE EXTENSION lakehouse")
         binding = {"catalog_endpoint": origin, "object_endpoint": origin, "catalog_prefix": "enrolled",
                    "storage_root": md["location"], "table_uuid": md["table-uuid"]}
         reader.enroll_managed_reader(db, role, binding, "id bigint, pad integer, extra bigint",
                                     0, 0, analyze.HEAD)
+        if foreign_peer:
+            sql(db, f"""
+                CREATE SERVER peer FOREIGN DATA WRAPPER lakehouse_fdw OPTIONS (
+                    endpoint '{origin}', catalog_prefix 'enrolled', warehouse 'smoke',
+                    s3_endpoint '{origin}', s3_region 'us-east-1',
+                    storage_root '{md["location"]}', expected_table_uuid '{md["table-uuid"]}');
+                CREATE USER MAPPING FOR {role} SERVER peer OPTIONS (
+                    s3_access_key 'lakehouse-test', s3_secret_key 'lakehouse-test-password');
+                CREATE FOREIGN TABLE published(id bigint, pad integer, extra bigint)
+                    SERVER peer OPTIONS (table '{db}.events', snapshot_id '{analyze.HEAD}');
+                GRANT USAGE ON FOREIGN SERVER peer TO {role};
+                GRANT SELECT ON published TO {role};
+            """)
         with import_module("scoped-read-check").login(db, sql(db, "SELECT current_user")) as run:
             run("SET lakehouse.stats_source=recorded")
             run("SET lakehouse.rowgroup_pruning=on")
@@ -125,7 +138,7 @@ def projection_only():
         run("PREPARE allowed(boolean) AS SELECT id FROM managed WHERE $1")
         for query in ("SELECT * FROM managed", "SELECT m FROM managed m",
                       "SELECT ctid FROM managed", "SELECT id FROM managed WHERE random() > 0",
-                      "SELECT a.id FROM managed a JOIN managed b ON a.id=b.id",
+                      "SELECT a.id FROM managed a LEFT JOIN managed b ON a.id=b.id",
                       "EXECUTE by_id(1)", "EXECUTE allowed(true)"):
             assert all(p["Node Type"] == "Seq Scan" for p in scans(run, query, execute=False)), query
         assert run("EXECUTE allowed(false)") == []
@@ -145,6 +158,41 @@ def projection_only():
         assert not any(path.endswith(".parquet") for _, path in calls), calls
         run("ROLLBACK")
         print("passed projection without a pruning candidate and refusal checks", flush=True)
+
+
+def inner_join_projection():
+    with enrolled(foreign_peer=True) as (db, _, run, calls):
+        run("SET max_parallel_workers_per_gather=0")
+        self_join = "SELECT a.extra FROM managed a JOIN managed b ON a.id=b.id ORDER BY a.extra"
+        mixed = self_join.replace("JOIN managed b", "JOIN published b")
+        expected = ["11", "11", "12", "12", "13"]
+        for query, widths in ((self_join, {"a": 2, "b": 1}), (mixed, {"a": 2})):
+            run("SET lakehouse.rowgroup_pruning=off")
+            assert run(query) == expected
+            run("SET lakehouse.rowgroup_pruning=on")
+            calls.clear()
+            planned = scans(run, query, execute=False)
+            assert not calls
+            assert {n["Alias"]: n.get("Lakehouse Cut Projection Candidate Columns") for n in planned} == widths
+            assert run(query) == expected
+            assert {n["Alias"]: n["Lakehouse Cut Projected Columns Applied"] for n in scans(run, query)} == widths
+
+        run("SET plan_cache_mode=force_generic_plan")
+        # A generic parameter can be absorbed into an equivalence class.
+        run("PREPARE shifted(bigint) AS SELECT a.extra FROM managed a "
+            "JOIN managed b ON a.id = b.id + $1")
+        for query in ("EXECUTE shifted(1)",
+                      "SELECT a.id FROM managed a JOIN managed b ON a.id=b.id AND random()<0.5",
+                      "SELECT a.id FROM managed a FULL JOIN managed b ON a.id=b.id"):
+            assert all(n["Node Type"] == "Seq Scan" for n in scans(run, query, execute=False)), query
+        run("PREPARE mixed_cut AS " + mixed)
+        assert run("EXECUTE mixed_cut") == expected
+        sql(db, "INSERT INTO managed VALUES (1,NULL,14)")
+        assert run("EXECUTE mixed_cut") == expected + ["14", "14"]
+        scan, = scans(run, "EXECUTE mixed_cut")
+        assert scan["Lakehouse Cut Projection Candidate Columns"] == 2, scan
+        assert scan["Lakehouse Cut Projected Columns Applied"] == 0, scan
+        print("passed pure inner join, mixed cut and prepared overlay projection", flush=True)
 
 
 def bounds(lo, hi, field=1):
@@ -334,6 +382,7 @@ if __name__ == "__main__":
     args = parser.parse_args()
     v3_conversion()
     projection_only()
+    inner_join_projection()
     v2_coverage()
     domain("smallint", "int", pa.int32(), 40000, ("22003", "40000", "smallint"))
     domain("varchar(4)", "string", pa.string(), "toolong", ("22001", "too long"))
