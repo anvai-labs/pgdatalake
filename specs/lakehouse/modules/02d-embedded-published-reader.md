@@ -388,6 +388,10 @@ visible bags. The managed overlay still requires its independent MVCC proof.
 
 ### File tiles for host scheduling
 
+[06l](06l-scan-controls.md) describes how to refine work inside each
+file without changing issued task intervals or exposing page scheduling
+to a controller. Finer distributed assignment remains proposed.
+
 `PublishedTable::prepare` admits one exact snapshot and projection and loads
 its delete state once. `PublishedReadPlan::tiles` enumerates one disjoint
 covering of its data tasks in inventory order. Each `PublishedReadTile`

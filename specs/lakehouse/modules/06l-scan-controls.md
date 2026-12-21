@@ -1,0 +1,264 @@
+# One read policy across disjoint scan tiles
+
+**2026-12-21 · Design target.** Controllers describe intent and grant
+resources. Anvai Lake I/O chooses local physical work. The host schedules
+the result. A change in transfer strategy must leave ownership of visible
+rows unchanged. This document adds no runtime flag, wire type or service.
+
+The [current file tile](02d-embedded-published-reader.md#file-tiles-for-host-scheduling)
+is the unit a prepared published plan can hand to a host. The
+[portable planner](06f-portable-planning.md) already groups files by
+ordinal. Within a file, today's reader makes local range decisions.
+Treat the finer levels below as internal planning domains. Dispatch to
+another worker below a file boundary is a future capability.
+
+## Where to make each decision
+
+```text
+ PostgreSQL leader       Python job       ProximaDB        scheduler
+    SQL scope            local options     adapter          grants
+         +-------------------+----------------+----------------+
+                             |
+                preferences + proofs + ceilings
+                             v
+ Anvai Lake I/O   prepare one authorized, pinned inventory
+                             |
+               +-------------+-------------+
+               |                           |
+         file tile [0,2)             file tile [2,3)
+           /         \                      |
+         F0           F1                    F2
+      [0,3)         [0,1)           groups [0,4)
+    group ids         |               /        \
+                      |             [0,2)     [2,4)
+                      |              keep      prove empty
+                      v
+           demanded logical rows and physical leaves
+                      |
+             +--------+---------+
+             |                  |
+       decode demand      validated coverage
+             +--------+---------+
+                      |
+          missing intervals + eligible alternatives
+                      |
+         reserve -> fetch -> verify -> Arrow output
+                      |
+         host applies residuals and owns publication
+```
+
+Each interval is half-open in its parent's coordinate system. F0 group
+zero and F1 group zero are different work. A file ordinal identifies an
+occurrence in the frozen inventory, even if two entries refer to identical
+bytes. Never deduplicate result rows by object key, value or cache block.
+
+| Level | Irreversible choice for this assignment | Local freedom that remains |
+|---|---|---|
+| Admission | Identity, inventory order, field mapping, visible cut, deletes, proof domain | Recheck live authority at use. Refusal stops the affected operation. |
+| File tile | A contiguous run of admitted task ordinals, using one recorded grouping policy | Place unopened tiles using estimates or affinity. Neither can reorder the inventory or change an issued boundary. |
+| File and row group | File occurrence, original group and file-global row positions | Prune only with [sound evidence](02g-predicate-evidence.md). Skip empty work with explicit coverage. Retain unknowns. |
+| Page and column | Physical dependencies for the surviving row domain | Align by source rows. Include dictionary, levels, predicates and hidden delete inputs. Without sufficient row and offset evidence keep the required chunks. |
+| Byte delivery | Exact authorized object version and permitted byte domain | Subtract verified hits and coordinate pending fills. Compare legal windows under [02h](02h-parquet-fetch-planning.md). Schedule within live credits. |
+| Output | Visible row multiplicity, output order where promised and residual obligations | Batch differently under the same retention budget. Apply a global limit, reduction or commit only at its declared owner. |
+
+## Keep row ownership and byte reuse separate
+
+Partition the parent's assigned domain exactly once. A completed parent
+accounts for every assigned ordinal as either successfully processed or
+excluded by a valid proof. Check disjointness and the union against the
+expected set. Counts alone cannot detect a duplicate replacing a missing
+unit. A cancelled cursor has a consumed prefix and an incomplete remainder.
+Never mark that remainder empty or advance a restart checkpoint past it.
+
+Physical spans may overlap. Two consumers can require the same footer,
+dictionary, index or page across a boundary. Normalize overlapping demand
+within one compatible object, generation and authority domain. Let one
+producer fetch a compatible missing span and give consumers bounded
+leases. An in-flight fill can fail. A waiter must recheck its own grant and
+the completed version before reading. Incompatible domains acquire their
+own bytes even when that duplicates traffic. [21a](21a-instance-ranges.md)
+owns sharing and eviction. A hit changes I/O, never the assignment.
+
+For example, two row domains require bytes `[100,180)` and `[160,240)`.
+With verified coverage `[140,200)`, their missing intervals are
+`[100,140)` and `[200,240)`. A single larger GET re-fetches 60 bytes.
+Charge them even though the reader already owns those bytes. If two
+requests can run together, merging may save a request and no waiting
+time. A footer shared by both contributes once to physical traffic and
+remains a dependency of both. Sum physical attempts at the producer,
+logical demand at the consumers and elapsed time at the parent.
+
+A complete-object digest alone cannot prove a partial response. Keep
+[standalone publications](09c-parquet-resolution.md) on their qualified
+verification path. Iceberg resolves snapshots and deletes before the
+common physical planner. A future log format must resolve removals and
+deletion vectors before supplying the same evidence. A managed overlay
+stays with PostgreSQL. Never reinterpret an inaccessible table as plain
+files or turn a cache hit into authority.
+
+## Expose intent through a single controller contract
+
+Preserve the [06e ownership and override order](06e-lake-io-transition.md#control-ownership-across-hosts).
+Keep separate typed inputs with distinct lifetimes. Do not serialize a
+host's entire configuration into a tile or add a flag per hierarchy level.
+
+| Input | Controller supplies | Anvai Lake I/O owns |
+|---|---|---|
+| Preferences | Sparse fields from profile, server, session and request, with origin for diagnostics | Resolve overrides once. Derive dependent defaults after overlay. Use the [seven existing fields](02e-read-window-policy.md#physical-read-preferences-2026-12-21). |
+| Constraints | Maximum permitted actions, bytes, opens, requests, deadline, cancellation and a live grant handle | Intersect ceilings. A child can narrow them. Deny when required semantics cannot be honored. |
+| Evidence | Typed legal predicate, projection, pin, completed join evidence and any required residual | Validate applicability and freshness. Derive the physical leaves, candidate ranges and safe fallback. |
+| Resources | Host admission, owner handles, runtime and cancellation ports | Reserve before work. Account for actual lifetimes and return the unused share. |
+| Observations | Optional sink and deployment costs | Emit requested, effective, admitted and performed work separately, with decision reasons. |
+
+```text
+ library defaults -> caller profile -> server -> session -> request
+                                     sparse values, last present wins
+                                                     |
+                                           resolve derived defaults
+                                                     |
+          hard ceilings + capabilities + live grant -+
+                                                     v
+                    immutable scan settings and limits
+                                                     |
+               local evidence + shared credits ------+
+                                                     v
+                   legal action or explicit refusal
+```
+
+An omitted field inherits. Preserve explicit false and zero with each
+field's own meaning. PostgreSQL already applies role privileges and
+transaction rollback. Forward its resolved snapshot. A server default
+may be overridden. A mandatory cap cannot. Do not infer a cap from an
+ordinary preference. Validate malformed external inputs at the existing
+adapter boundary. Preserve each existing ABI's fallback for legacy values.
+
+### Resolve combinations without more switches
+
+* **Growth** sets the permitted lookahead horizon. Off leaves ordinary
+  decode demand intact. Auto and Budgeted require actual continuation
+  for promotion. Bulk changes only eligible early work. A sibling pulling
+  a second batch does not prove this consumer will continue.
+* **Coalescing** chooses the shape of admitted bytes. Touching, positive
+  gaps, dense groups and bounded first-batch overlap have different
+  eligibility rules. Preserve explicit gap and threshold behavior. A
+  request for no optional expansion must suppress all widening actions
+  jointly. A host that cannot express that constraint on its pinned
+  version must decline it. Do not silently implement it as growth Off.
+* **Pruning** needs one-sided proof, independently of fetch policy.
+  Late join evidence may exclude still-unconsumed work only when legal
+  for that operation. Record skipped ordinals in place. Do not renumber
+  a tile, change the inventory digest, retract output or cancel a fill
+  another consumer needs.
+* **Concurrency** schedules the remaining work. Distinguish worker,
+  file-open, range and byte limits. A profile category or observed
+  bandwidth cannot enlarge any of them. A mandatory one-request ceiling
+  also constrains small first batches, even when their overlap preference
+  is enabled. If a provider cannot enforce the ceiling, decline before
+  dispatch. A preferred width of one alone is not such a ceiling.
+* **Validation and retention** have independent clocks. Keep catalog
+  configuration age, object validation age and retained bytes separate.
+  Retaining a file does not renew permission or attest to a newer version.
+
+### Worked resolution
+
+Consider one controller profile with touching reads enabled, a 16 KiB
+gap, a preferred width of four and ordinary Budgeted growth. The session
+sets gap zero. The request asks for Bulk. A hard limit allows two requests
+and one remains available. The effective preferences keep touching reads,
+disable positive gaps, allow eligible early growth and request width four.
+The hard bound is two. Dispatch at most one now. A second tile cannot
+use the same permit. If the early action lacks credit, continue with
+funded demand or decline. A later permit release changes availability
+without editing the session or dividing the inventory again.
+
+Report this as one explanation at the controller boundary. Show the
+source of each requested value, the resolved settings, the binding
+constraint, the chosen action and actual counters. Aggregate reason
+counts per scan. Limit detailed samples and omit paths, keys, grant
+material and predicate values. Keep owner metrics separate from per-scan
+measurements. Never use a cache key, host alias or query number as a
+policy selector.
+
+### Controller mappings and compatibility
+
+| Controller | Existing seam | Target exposure and verification |
+|---|---|---|
+| Fork and stock PostgreSQL | GUC snapshot, scan ABI and host admission | Both packages translate once. Parallel workers consume the same settings with their own authorized handles. Test SET LOCAL rollback and zero-worker fallback. Keep the managed cut separate. |
+| Rust and embedded Python | Prepared plan or recorded run, optional owner and cancellation | Use Rust partial preferences. Add optional keyword fields only where a binding lacks them. Test omission, explicit false, zero, early close and a retained Arrow batch. No daemon required. |
+| ProximaDB | Pinned adapter, typed filter, native or DataFusion consumer | Bind the same partial preferences at query open. Forward residuals and resource grants. Test the exact dependency revision before promoting it. Never duplicate byte scoring in either engine. |
+| Hosted or distributed controller | Host assignment and live authority ports | Negotiate semantics and limits at admission. Keep credentials, private cache keys and process-local pointers outside tickets. Verify the same scan locally before remote qualification. |
+
+Use a versioned capability description for new controls. It declares
+the semantic revision, supported fields, units, legal ranges, defaults,
+scope and whether a field is advisory or mandatory. Bind the effective
+policy revision and deterministic grouping inputs to the host's verified
+assignment context. Existing pins without that contract keep their
+existing behavior. Never silently drop an explicit unsupported mandatory
+limit. Return an unsupported preference to the caller before dispatch
+unless the caller allowed downgrade. Surface any accepted downgrade.
+This is a proposed extension to [06a](06a-release-contract.md), with
+no change to deployed ABI layouts or existing ScanUnit tags.
+
+## Bound the whole tree
+
+Allocate independent pools for request slots, in-flight bytes, retained
+Arrow buffers, resident cache, spill and execution reserve. For each pool,
+outstanding child reservations plus parent-owned work must fit its grant.
+Carve child shares from the parent, without charging the allocation twice.
+Follow [06h F5](06h-lake-io-frame.md#foundational-items) for unavoidable
+double accounting across allocator boundaries. Child sums include work
+still draining after cancellation. Track cache owner capacity separately
+from per-scan lease and copy costs. A worker count is never a multiplier
+for the scan budget.
+
+Example with six range permits and two files requesting four each.
+Admit four plus two, or three plus three. A 2 MiB in-flight cap still
+admits at most two simultaneous 1 MiB responses. Reserve against actual
+response and decoder bounds before dispatch. Keep the drain reserve
+available. When a grant shrinks stop new work, retire excess speculative
+work and drain or fail under the existing contract. Never wait while
+holding a credit needed by the only task that can make progress.
+
+Split unopened work only before the assignment is frozen. Under skew,
+place expensive independent tiles early when ordering permits. Reuse
+idle permits within the same parent. Preserve ordered delivery with a
+bounded reorder buffer or fall back to serial. A single large file stays
+a singleton today. Before distributing its groups prove independent
+decoder starts, absolute delete positions, boundary correctness, bounded
+duplicate metadata and a supported ticket revision. Never split by
+arbitrary byte offsets.
+
+[06h F2](06h-lake-io-frame.md#foundational-items) and
+[01k](01k-execution-decision.md#one-attempt-and-one-resource-budget)
+own distributed assignment and retry. Only the authorizing host mints
+a ticket. Check grant, epoch, ordinal, proof and trusted inventory before
+data I/O. A restartable private aggregate discards an incomplete attempt,
+fences old replies and starts from its committed assignment under a fresh
+epoch. An exposed stream cannot replay its prefix transparently. Keep
+[writer publication](06k-arrow-table-writes.md) and its durable winner
+separate from reader completion.
+
+## Delivery gates
+
+1. **Replay geometry first.** Compare exact and expanded compressed ranges
+   over identical projections and known offsets. Record rejection reasons.
+   Assert no extra provider requests from observation. Include a wide
+   intervening payload, touching columns and an oversized file.
+2. **Qualify the controller contract.** Replay the same intent and evidence
+   across hosts at equivalent revisions and grants. Require equal effective
+   settings and admitted alternatives. Exercise incompatible pins, missing
+   cancellation, disabled expansion, a new grant and tighter session limits.
+3. **Stress disjointness.** Use empty, unknown and oversized files, repeated
+   object identities, duplicate keys, hidden equality columns, position
+   deletes, overlapping pages and a late filter. Check the multiset against
+   independent visible Arrow rows. Reject overlapping or missing assignments
+   even when cardinality matches.
+4. **Stress backpressure and replay.** Hold an Arrow batch, block a range,
+   cancel a sibling, evict coverage and fail after partial private output.
+   Require progress or explicit refusal, no leaked credits, no stale reply
+   and one accepted contribution per ordinal. Repeat with zero spill.
+5. **Promote only from matched evidence.** Keep serial, unweighted and
+   skew-aware arms on the same pin, layout and resource budget. Compare
+   first batch, total elapsed, physical attempts, useful and extra bytes,
+   spill, peak credits, recovery and [cost](08b-io-cost.md). Separate cold,
+   warm and mixed demand. Local replay cannot qualify multiple machines.
