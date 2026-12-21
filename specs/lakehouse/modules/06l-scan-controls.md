@@ -283,6 +283,11 @@ byte waiter may hold a slot. No issued request waits for a further
 permit to collect its own body. Keep both until body consumption,
 error or cancellation drops the local future. Recheck cancellation
 after waiting. Reject a larger declared response before collecting it.
+For funded HTTP ranges, compare Content-Length with the Content-Range
+span and the reservation at the transport boundary on every attempt,
+including conditional validation and resumed reads. A contradictory
+length must free capacity even when the server never sends the body.
+A conditional 304 has no body to charge beyond its probe reservation.
 The gate bounds requested bytes in active local range operations.
 Provider retries, an already transmitted request after cancellation,
 network buffers, whole objects, HEAD, catalog traffic, retained windows,

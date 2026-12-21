@@ -28,7 +28,7 @@ pub(crate) use request_meter::{begin_request_capture, end_request_capture};
 pub use request_meter::{RequestOutcomes, S3RequestMeter, S3RequestMetrics};
 #[cfg(feature = "host-integration")]
 pub(crate) use transport::set_enabled as set_read_transport_pool_enabled;
-use transport::{ProofConnector, ReadTransport, ScopedS3Connector, SingleResponse};
+use transport::{FundedRange, ProofConnector, ReadTransport, ScopedS3Connector, SingleResponse};
 
 /// Errors surfaced to the C glue; `NotFound` is distinct (doc 03 §5).
 #[derive(Clone, Debug)]
@@ -1123,11 +1123,14 @@ impl StorageIo {
         let _request = self.helper_request().await?;
         let range_permit = self.range_permit(1).await?;
         let path = Self::full_path(key);
-        let opts = GetOptions {
+        let mut opts = GetOptions {
             range: Some(GetRange::Bounded(0..1)),
             if_none_match: Some(e_tag.to_string()),
             ..Default::default()
         };
+        if range_permit.is_some() {
+            opts.extensions.insert(FundedRange(1));
+        }
         let response = {
             let _timer = Timer::new(|p| &mut p.range_headers_ns);
             match self.store.get_opts(&path, opts).await {
@@ -1291,6 +1294,9 @@ impl StorageIo {
             if_match: if_match.map(str::to_owned),
             ..Default::default()
         };
+        if range_permit.is_some() {
+            opts.extensions.insert(FundedRange(len));
+        }
         if let Some(permit) = &proof {
             opts.extensions.insert(permit.clone());
         }

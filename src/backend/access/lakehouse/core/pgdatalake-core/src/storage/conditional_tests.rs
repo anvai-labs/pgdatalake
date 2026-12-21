@@ -136,10 +136,8 @@ fn scoped_conditional_range_classifies_wire_outcomes() {
 fn malformed_range_bodies_never_fill_the_block_cache() {
     let server = Server::http("127.0.0.1:0").unwrap();
     let io = open_bound_fixture(format!("http://{}", server.server_addr()));
-    let owner = crate::published_reader::RangeAdmission::new(1, 1).unwrap();
-    let io = io.with_cancellation(super::ReadCancellation::default().with_range_admission(&owner));
     let responder = std::thread::spawn(move || {
-        for body in ["abcdefgh", "", "a"] {
+        for body in ["abcdefgh", "", "abcdefgh", "", "a"] {
             let request = server
                 .recv_timeout(Duration::from_secs(4))
                 .unwrap()
@@ -167,13 +165,21 @@ fn malformed_range_bodies_never_fill_the_block_cache() {
             matches!(&result, Err(super::StorageError::Decode(reason)) if reason.contains(message)),
             "{result:?}"
         );
+        assert_eq!(cache.stats().3, 0);
+    }
+    // Funded reads must reject the same bad lengths at the headers.
+    let owner = crate::published_reader::RangeAdmission::new(1, 1).unwrap();
+    let io = io.with_cancellation(super::ReadCancellation::default().with_range_admission(&owner));
+    let read = || cache.get_range(&io, "", "table/data.parquet", 0, 1);
+    for _ in 0..2 {
+        assert!(read().is_err());
         assert_eq!(owner.stats().active_requests, 0);
         assert_eq!(owner.stats().active_bytes, 0);
         assert_eq!(cache.stats().3, 0);
     }
     assert_eq!(read().unwrap(), b"a");
     assert_eq!(read().unwrap(), b"a");
-    assert_eq!(cache.stats(), (1, 3, 1, 1, 1));
+    assert_eq!(cache.stats(), (1, 5, 1, 1, 1));
     assert_eq!(owner.stats().admitted, 3);
     assert_eq!(owner.stats().active_bytes, 0);
     responder.join().unwrap();
@@ -348,6 +354,65 @@ fn exact_parquet_body_requires_a_whole_response() {
             matches!(result, Err(super::StorageError::Precondition(_))),
             "{result:?}"
         );
+    }
+}
+
+#[test]
+fn range_parent_rejects_oversized_headers_before_body_and_releases_sibling() {
+    use crate::published_reader::RangeAdmission;
+    use std::io::Write;
+
+    for validate in [false, true] {
+        let server = Server::http("127.0.0.1:0").unwrap();
+        let owner = RangeAdmission::new(1, 1).unwrap();
+        let io = open_bound_fixture(format!("http://{}", server.server_addr()))
+            .with_cancellation(super::ReadCancellation::default().with_range_admission(&owner));
+        let responder = std::thread::spawn(move || {
+            let next = || {
+                server
+                    .recv_timeout(Duration::from_secs(5))
+                    .unwrap()
+                    .unwrap()
+            };
+            let mut stalled = next().into_writer();
+            stalled
+                .write_all(
+                    b"HTTP/1.1 206 Partial Content\r\n\
+                Content-Range: bytes 0-0/8\r\nContent-Length: 8\r\n\
+                ETag: \"current\"\r\nLast-Modified: Sat, 21 Nov 2026 14:00:00 GMT\r\n\
+                Connection: close\r\n\r\n",
+                )
+                .unwrap();
+            stalled.flush().unwrap();
+            // No body or EOF before the sibling gets the only permit.
+            next()
+                .respond(range_response(206, Some("bytes 1-1/8"), "b"))
+                .unwrap();
+            next().respond(range_response(304, None, "")).unwrap();
+            drop(stalled);
+        });
+        runtime().block_on(async {
+            tokio::time::timeout(Duration::from_secs(4), async {
+                let key = "table/data.parquet";
+                if validate {
+                    assert!(io.validate_async(key, "\"old\"").await.is_err());
+                } else {
+                    assert!(io.get_range_async(key, 0, 1).await.is_err());
+                }
+                assert_eq!(owner.stats().active_requests, 0);
+                assert_eq!(owner.stats().active_bytes, 0);
+                assert_eq!(io.get_range_async(key, 1, 1).await.unwrap(), b"b");
+                assert!(matches!(
+                    io.validate_async(key, "\"old\"").await,
+                    Ok(super::Validation::NotModified)
+                ));
+            })
+            .await
+            .expect("must release the grant without reading the stalled body");
+        });
+        responder.join().unwrap();
+        assert_eq!(owner.stats().admitted, 3);
+        assert_eq!(owner.stats().active_requests, 0);
     }
 }
 
