@@ -35,10 +35,10 @@
  *	before reaching the PHJ_BUILD_HASH_INNER barrier (nodeHash.c), and pulls
  *	the probe only after it, so no participant installs before every merge is
  *	visible.  A serial hash join may pull one probe row before it builds
- *	(nodeHashjoin.c, HJ_BUILD_HASHTABLE); that pull precedes every hint and
- *	reads unpruned, and so does the file it opened.  When a serial probe sits
- *	under an intermediate hash join, preserve_first_slot retries unpruned if
- *	pruning hides every row so a sibling build is never skipped on a false EOF.
+ *	(nodeHashjoin.c, HJ_BUILD_HASHTABLE); that pull cannot use that join's
+ *	own bound yet, but may use an upper join's sealed bound.  Under an
+ *	intermediate hash join, preserve_first_slot retries unpruned if pruning
+ *	hides every row, so a sibling build is never skipped on a false EOF.
  *	A rescan ends pruning for the pass.  A serial scan is never pruned again:
  *	a rebuilt build may hold other keys.  A parallel scan re-arms only when
  *	the face's DSM re-initialization advances dsm_epoch and resets the shared
