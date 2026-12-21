@@ -39,6 +39,9 @@ pub mod puffin;
 mod read_binding;
 pub mod read_estimate;
 mod read_parallel;
+mod read_policy;
+#[cfg(test)]
+mod read_policy_tests;
 pub mod read_pricing;
 mod read_profile;
 #[cfg(all(test, feature = "host-integration"))]

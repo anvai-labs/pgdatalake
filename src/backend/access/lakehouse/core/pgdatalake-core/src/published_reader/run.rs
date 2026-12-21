@@ -2,8 +2,8 @@
 mod sidecar;
 
 use super::{
-    ReadCancellation, ReadWindowGrowth, ReaderAdmission, RetainedBatch, VisibleBatchStream,
-    VisibleReadError,
+    ReadCancellation, ReadPolicy, ReadPreferences, ReadWindowGrowth, ReaderAdmission,
+    RetainedBatch, VisibleBatchStream, VisibleReadError,
 };
 use crate::catalog::run_input::{RunInput, RunRecord, RunRequest, SnapshotPin};
 use crate::read_binding::BoundReadObservation;
@@ -133,8 +133,7 @@ pub struct RunReadOptions {
     limits: RunReadLimits,
     hints: Vec<super::IntegerPredicate>,
     expected_schema: Option<super::SchemaRef>,
-    decode_batch_rows: super::DecodeBatchRows,
-    growth: ReadWindowGrowth,
+    preferences: ReadPreferences,
     admission: Option<ReaderAdmission>,
     reader_cache: Option<ReaderCache>,
     required_validators: Option<S3DataValidatorLimits>,
@@ -217,10 +216,23 @@ impl S3DataValidators {
 }
 
 impl RunReadOptions {
+    /// Overlay only the specified preferences for this read.
+    #[must_use]
+    pub fn with_read_preferences(mut self, values: ReadPreferences) -> Self {
+        self.preferences = self.preferences.with_overrides(values);
+        self
+    }
+
+    /// Per-file settings for this interruptible read, before demand and admission checks.
+    #[must_use]
+    pub fn read_policy(&self) -> ReadPolicy {
+        self.preferences.resolve(true)
+    }
+
     /// Configure this open only. Existing retention and grant checks still apply.
     #[must_use]
     pub fn with_decode_batch_rows(mut self, rows: super::DecodeBatchRows) -> Self {
-        self.decode_batch_rows = rows;
+        self.preferences.decode_batch_rows = Some(rows);
         self
     }
 
@@ -270,7 +282,7 @@ impl RunReadOptions {
     /// Set the per-attempt IO policy without changing enrollment or evidence.
     #[must_use]
     pub fn with_read_window_growth(mut self, growth: ReadWindowGrowth) -> Self {
-        self.growth = growth;
+        self.preferences.window_growth = Some(growth);
         self
     }
 
@@ -291,8 +303,7 @@ impl RunReadLimits {
             limits: self,
             hints,
             expected_schema: None,
-            decode_batch_rows: super::DecodeBatchRows::default(),
-            growth: ReadWindowGrowth::default(),
+            preferences: ReadPreferences::default(),
             admission: None,
             reader_cache: None,
             required_validators: None,
@@ -429,8 +440,7 @@ pub(super) fn open_recorded<'a>(
         limits,
         hints,
         expected_schema,
-        decode_batch_rows,
-        growth,
+        preferences,
         admission,
         reader_cache,
         required_validators,
@@ -525,7 +535,7 @@ pub(super) fn open_recorded<'a>(
         limits.max_outstanding_batches,
         limits.max_retained_bytes,
         &io_token,
-        growth,
+        preferences,
         Some(super::pruning::Coverage::Filter(&hints)),
     )?;
     if let Some(expected) = expected_schema {
@@ -551,7 +561,6 @@ pub(super) fn open_recorded<'a>(
             })?
             .attach(&owner);
     }
-    let prepared = prepared.with_decode_batch_rows(decode_batch_rows);
     let filter = prepared.filter_pruning_stats();
     let scan = prepared.open_all(io_token)?;
     check()?;
@@ -636,7 +645,10 @@ mod window_tests {
         };
         assert_eq!(ReadWindowGrowth::default(), ReadWindowGrowth::Budgeted);
         assert_eq!(direct.read_window_growth, ReadWindowGrowth::default());
-        assert_eq!(recorded().growth, direct.read_window_growth);
+        assert_eq!(
+            recorded().read_policy().window_growth,
+            direct.read_window_growth
+        );
         for policy in [
             ReadWindowGrowth::Off,
             ReadWindowGrowth::On,
@@ -644,8 +656,17 @@ mod window_tests {
             ReadWindowGrowth::Budgeted,
             ReadWindowGrowth::Bulk,
         ] {
-            assert_eq!(recorded().with_read_window_growth(policy).growth, policy);
-            assert_eq!(recorded().growth, direct.read_window_growth);
+            assert_eq!(
+                recorded()
+                    .with_read_window_growth(policy)
+                    .read_policy()
+                    .window_growth,
+                policy
+            );
+            assert_eq!(
+                recorded().read_policy().window_growth,
+                direct.read_window_growth
+            );
         }
     }
 }

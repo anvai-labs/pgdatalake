@@ -95,8 +95,7 @@ impl Default for DecodeBatchRows {
 mod membership;
 mod row_positions;
 pub(crate) use group_ranges::GroupReadPolicy;
-#[cfg(any(test, feature = "host-integration"))]
-pub(crate) use group_ranges::GROUP_PREFETCH_OFF;
+pub(crate) use group_ranges::PG_DATALAKE_GROUP_PREFETCH_OFF as GROUP_PREFETCH_OFF;
 
 // A stream fetches one window at a time. It never speculates past the
 // projected column chunk. Exact page-body reads reuse any overlapping bytes

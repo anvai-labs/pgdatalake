@@ -280,7 +280,7 @@ static int	lakehouse_plan_rows_mode = PLAN_ROWS_DEFAULT;
 bool		lakehouse_cache_enabled = true;
 static int	cache_max_kb = 256 * 1024;
 static bool lakehouse_transport_pool = false;
-bool		lakehouse_read_coalescing = true;
+bool		lakehouse_read_coalescing = PG_DATALAKE_COALESCING_DEFAULT;
 bool		lakehouse_skip_file_head = true;
 static int	manifest_validation_concurrency = 1;
 static int	lakehouse_reuse_metadata = PG_DATALAKE_REUSE_METADATA_AUTO;
@@ -289,8 +289,8 @@ static int	lakehouse_reuse_metadata = PG_DATALAKE_REUSE_METADATA_AUTO;
 static bool lakehouse_cache_catalog_config;
 static int	lakehouse_catalog_config_ttl;
 static int	lakehouse_reuse_max_bytes = PG_DATALAKE_REUSE_MAX_BYTES_DEFAULT;
-bool		lakehouse_parallel_small_ranges = false;
-int			lakehouse_range_prefetch_concurrency = 4;
+bool		lakehouse_parallel_small_ranges = PG_DATALAKE_PARALLEL_RANGES_DEFAULT;
+int			lakehouse_range_prefetch_concurrency = PG_DATALAKE_RANGE_PREFETCH_DEFAULT;
 static int	lakehouse_decode_batch_rows = PG_DATALAKE_BATCH_ROWS_DEFAULT;
 int			lakehouse_read_window_growth;
 bool		lakehouse_read_profile_enabled = false;
@@ -332,10 +332,8 @@ assign_read_coalescing(bool enabled, void *extra)
 	pg_datalake_core_read_coalescing_set_enabled(enabled);
 }
 
-#define LAKEHOUSE_PARQUET_RANGE_GAP_DEFAULT (16 * 1024)
-
-static int	parquet_range_gap_bytes = LAKEHOUSE_PARQUET_RANGE_GAP_DEFAULT;
-static int	parquet_whole_group_threshold_bps = 10000;
+static int	parquet_range_gap_bytes = PG_DATALAKE_GROUP_GAP_DEFAULT;
+static int	parquet_whole_group_threshold_bps = PG_DATALAKE_GROUP_PREFETCH_OFF;
 
 static void
 assign_parquet_range_gap(int bytes, void *extra)
@@ -500,7 +498,7 @@ lakehouse_fdw_plan_guc_init(void)
 							 "Overlap bounded small Parquet ranges requested for one batch.",
 							 NULL,
 							 &lakehouse_parallel_small_ranges,
-							 false,
+							 PG_DATALAKE_PARALLEL_RANGES_DEFAULT,
 							 PGC_USERSET, 0,
 							 NULL, assign_parallel_small_ranges, NULL);
 	DefineCustomIntVariable("lakehouse.scan_parallelism",
@@ -512,14 +510,14 @@ lakehouse_fdw_plan_guc_init(void)
 							"Maximum concurrent bounded Parquet range-window requests per open file after continuation.",
 							NULL,
 							&lakehouse_range_prefetch_concurrency,
-							4, 1, PG_DATALAKE_RANGE_PREFETCH_MAX,
+							PG_DATALAKE_RANGE_PREFETCH_DEFAULT, 1, PG_DATALAKE_RANGE_PREFETCH_MAX,
 							PGC_USERSET, 0,
 							NULL, assign_range_prefetch_concurrency, NULL);
 	DefineCustomBoolVariable("lakehouse.read_coalescing",
 							 "Coalesce adjacent Parquet ranges for eligible FDW batches.",
 							 NULL,
 							 &lakehouse_read_coalescing,
-							 true,
+							 PG_DATALAKE_COALESCING_DEFAULT,
 							 PGC_USERSET, 0,
 							 NULL, assign_read_coalescing, NULL);
 	DefineCustomBoolVariable("lakehouse.skip_file_head",
@@ -532,11 +530,12 @@ lakehouse_fdw_plan_guc_init(void)
 	DefineCustomIntVariable("lakehouse.parquet_range_gap_bytes",
 							"Maximum extra bytes between demanded Parquet ranges in a continued row group.",
 							NULL, &parquet_range_gap_bytes,
-							LAKEHOUSE_PARQUET_RANGE_GAP_DEFAULT, 0, 64 * 1024,
+							PG_DATALAKE_GROUP_GAP_DEFAULT, 0, PG_DATALAKE_GROUP_GAP_MAX,
 							PGC_SUSET, 0, NULL, assign_parquet_range_gap, NULL);
 	DefineCustomIntVariable("lakehouse.parquet_whole_group_threshold_bps",
 							"Allow whole row-group reads above this compressed-byte coverage in basis points.",
-							NULL, &parquet_whole_group_threshold_bps, 10000, 0, 10000,
+							NULL, &parquet_whole_group_threshold_bps,
+							PG_DATALAKE_GROUP_PREFETCH_OFF, 0, PG_DATALAKE_GROUP_PREFETCH_OFF,
 							PGC_SUSET, 0, NULL, assign_parquet_whole_group_threshold, NULL);
 	DefineCustomIntVariable("lakehouse.manifest_validation_concurrency",
 							"Maximum simultaneous retained manifest checks per interruptible auto_prefix scan.",

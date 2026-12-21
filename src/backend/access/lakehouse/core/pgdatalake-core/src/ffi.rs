@@ -37,12 +37,13 @@ pub use publication_material::{
     PgDatalakeCredentialBytes, PgDatalakePublicationCredentialMaterial,
 };
 
-use crate::parquet::{GroupReadPolicy, ReadWindowGrowth, GROUP_PREFETCH_OFF};
+use crate::parquet::{DecodeBatchRows, ReadWindowGrowth, GROUP_PREFETCH_OFF};
 pub use crate::read_binding::PgDatalakeReadStatus;
 use crate::read_binding::{PreparedReadPlan, ReadBinding, ReadError, ReadTaskOptions};
 pub use crate::read_estimate::FullPassEstimate;
 use crate::read_parallel::FileOpenQueue;
 pub use crate::read_parallel::{FileOpenStats, PG_DATALAKE_FILE_OPEN_MAX};
+use crate::read_policy::ReadPreferences;
 use crate::read_tile::{tile_from, ReadTileLimits};
 use crate::session::{CatalogClient, S3ClientOptions};
 pub use crate::stats_head::PgDatalakeStatsHead;
@@ -131,7 +132,14 @@ fn version_cstr() -> &'static CStr {
 /// `stat_bounds::compose_column_stat`.
 pub type ColumnStat = crate::stat_bounds::ComposedColumnStat;
 
-static READ_GROUP_GAP: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(16 * 1024);
+// PostgreSQL compatibility profile shared with GUC boot and RESET.
+pub const PG_DATALAKE_GROUP_GAP_DEFAULT: i32 = 16 * 1024;
+pub const PG_DATALAKE_RANGE_PREFETCH_DEFAULT: i32 = 4;
+pub const PG_DATALAKE_COALESCING_DEFAULT: bool = true;
+pub const PG_DATALAKE_PARALLEL_RANGES_DEFAULT: bool = false;
+
+static READ_GROUP_GAP: std::sync::atomic::AtomicI32 =
+    std::sync::atomic::AtomicI32::new(PG_DATALAKE_GROUP_GAP_DEFAULT);
 static READ_GROUP_THRESHOLD: std::sync::atomic::AtomicI32 =
     std::sync::atomic::AtomicI32::new(GROUP_PREFETCH_OFF);
 
@@ -145,9 +153,11 @@ pub extern "C" fn pg_datalake_core_group_threshold_set(bps: i32) {
     READ_GROUP_THRESHOLD.store(bps, std::sync::atomic::Ordering::Relaxed);
 }
 
-static READ_COALESCING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+static READ_COALESCING: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(PG_DATALAKE_COALESCING_DEFAULT);
 static PARALLEL_SMALL_RANGES: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
+    std::sync::atomic::AtomicBool::new(PG_DATALAKE_PARALLEL_RANGES_DEFAULT);
+// Stay serial before registration. The GUC assign hook supplies the PG width.
 static RANGE_PREFETCH_CONCURRENCY: std::sync::atomic::AtomicUsize =
     std::sync::atomic::AtomicUsize::new(1);
 static DECODE_BATCH_ROWS: std::sync::atomic::AtomicI32 =
@@ -200,10 +210,7 @@ pub extern "C" fn pg_datalake_core_parallel_small_ranges_set_enabled(enabled: bo
 
 #[no_mangle]
 pub extern "C" fn pg_datalake_core_range_prefetch_concurrency_set(concurrency: i32) {
-    let clamped = usize::try_from(concurrency)
-        .unwrap_or(1)
-        .clamp(1, crate::parquet::PG_DATALAKE_RANGE_PREFETCH_MAX);
-    RANGE_PREFETCH_CONCURRENCY.store(clamped, std::sync::atomic::Ordering::Relaxed);
+    RANGE_PREFETCH_CONCURRENCY.store(usize::try_from(concurrency).unwrap_or(1), Ordering::Relaxed);
 }
 
 #[no_mangle]
@@ -224,19 +231,30 @@ pub extern "C" fn pg_datalake_core_read_window_growth_set_mode(code: i32) {
     READ_WINDOW_GROWTH.store(code, std::sync::atomic::Ordering::Relaxed);
 }
 
+// PostgreSQL has already applied server, session and transaction scope.
+// Capture once on the backend thread, including for helper tasks.
+fn scan_preferences() -> ReadPreferences {
+    ReadPreferences {
+        window_growth: Some(read_window_growth_mode(
+            READ_WINDOW_GROWTH.load(Ordering::Relaxed),
+        )),
+        decode_batch_rows: DecodeBatchRows::new(DECODE_BATCH_ROWS.load(Ordering::Relaxed) as usize),
+        coalescing: Some(READ_COALESCING.load(Ordering::Relaxed)),
+        parallel_small_ranges: Some(PARALLEL_SMALL_RANGES.load(Ordering::Relaxed)),
+        range_prefetch_concurrency: Some(RANGE_PREFETCH_CONCURRENCY.load(Ordering::Relaxed)),
+        group_gap_bytes: Some(READ_GROUP_GAP.load(Ordering::Relaxed)),
+        whole_group_threshold_bps: Some(READ_GROUP_THRESHOLD.load(Ordering::Relaxed)),
+    }
+}
+
 pub struct ScanSession {
-    decode_batch_rows: crate::parquet::DecodeBatchRows,
+    preferences: ReadPreferences,
     read: PreparedReadPlan,
     file_open: FileOpenQueue,
     completed_visible_file: Arc<AtomicBool>,
     tile_end: usize,
     join_hint: Option<crate::scan::ScanPredicate>,
     join_build: crate::published_reader::IntegerBuildDomain,
-    read_coalescing: bool,
-    group_read_policy: GroupReadPolicy,
-    parallel_small_ranges: bool,
-    range_prefetch_concurrency: usize,
-    read_window_growth: ReadWindowGrowth,
     file_paths: Vec<CString>,
     field_ids: Vec<i64>,
     field_names: Vec<CString>,
@@ -252,13 +270,8 @@ impl ScanSession {
         ReadTaskOptions {
             interrupt: read_interrupt,
             cancellation: None,
-            coalescing: self.read_coalescing,
+            preferences: self.preferences,
             continued_file: self.completed_visible_file.load(Ordering::Relaxed),
-            group_read_policy: self.group_read_policy,
-            parallel_small_ranges: self.parallel_small_ranges,
-            range_prefetch_concurrency: self.range_prefetch_concurrency,
-            decode_batch_rows: self.decode_batch_rows,
-            window_growth: self.read_window_growth,
             join_predicate,
         }
     }
@@ -298,22 +311,7 @@ impl ScanSession {
             tile_end: 0,
             join_hint: None,
             join_build: crate::published_reader::IntegerBuildDomain::default(),
-            group_read_policy: GroupReadPolicy::from_settings(
-                READ_GROUP_GAP.load(std::sync::atomic::Ordering::Relaxed),
-                READ_GROUP_THRESHOLD.load(std::sync::atomic::Ordering::Relaxed),
-            ),
-            read_coalescing: READ_COALESCING.load(std::sync::atomic::Ordering::Relaxed),
-            parallel_small_ranges: PARALLEL_SMALL_RANGES.load(std::sync::atomic::Ordering::Relaxed),
-            range_prefetch_concurrency: RANGE_PREFETCH_CONCURRENCY
-                .load(std::sync::atomic::Ordering::Relaxed)
-                .clamp(1, crate::parquet::PG_DATALAKE_RANGE_PREFETCH_MAX),
-            decode_batch_rows: crate::parquet::DecodeBatchRows::new(
-                DECODE_BATCH_ROWS.load(std::sync::atomic::Ordering::Relaxed) as usize,
-            )
-            .unwrap_or_default(),
-            read_window_growth: read_window_growth_mode(
-                READ_WINDOW_GROWTH.load(std::sync::atomic::Ordering::Relaxed),
-            ),
+            preferences: scan_preferences(),
             file_paths: plan
                 .tasks
                 .iter()

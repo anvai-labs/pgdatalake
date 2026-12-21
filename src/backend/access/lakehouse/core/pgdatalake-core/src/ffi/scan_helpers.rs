@@ -196,8 +196,10 @@ pub unsafe extern "C" fn pg_datalake_scan_helpers_begin(
             &session.read,
             &fields,
             session.read_options(None, session.join_hint.as_ref()),
-            ReadCancellation::for_helpers(session.range_prefetch_concurrency)
-                .ok_or("incompatible helper request limit")?,
+            ReadCancellation::for_helpers(
+                session.preferences.resolve(true).range_prefetch_concurrency,
+            )
+            .ok_or("incompatible helper request limit")?,
         )
         .ok_or("scan helper admission refused")?;
         let id = NEXT

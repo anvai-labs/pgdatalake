@@ -430,5 +430,6 @@ Migrate one family at a time with omitted, explicit override, bypass and
 hard-limit controls in the consuming host. Keep existing public names.
 Do not add a second parser for host variables in I/O. SQL join planning,
 PostgreSQL worker lifecycle and publisher scheduling remain host concerns.
-This change implements catalog retention. The remaining rows describe
-ownership for subsequent migrations, not a claim of existing API parity.
+Catalog retention and the [seven physical read preferences](02e-read-window-policy.md#physical-read-preferences-2026-12-21)
+now follow this model. Hosts expose different subsets of the settings.
+The other rows guide subsequent migrations.

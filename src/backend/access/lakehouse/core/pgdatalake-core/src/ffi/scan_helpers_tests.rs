@@ -418,11 +418,11 @@ fn exit_cleanup_stops_all_local_scans_and_invalidates_handles() {
     let mut err = Error::default();
     // This test needs a second request while the first remains held.
     let mut session = ScanSession::from_read_plan(ready);
-    session.range_prefetch_concurrency = 2;
+    session.preferences.range_prefetch_concurrency = Some(2);
     let fast = err.begin(&session, c"[\"score\"]", None);
     assert_ne!(fast, 0);
     let mut other = ScanSession::from_read_plan(blocked);
-    other.range_prefetch_concurrency = 2;
+    other.preferences.range_prefetch_concurrency = Some(2);
     let slow = err.begin(&other, c"[]", None);
     assert_ne!(slow, 0);
     assert!(matches!(err.pull(slow), Err(-1)));

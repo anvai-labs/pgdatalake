@@ -3676,11 +3676,62 @@ fn vector_open_requires_an_admitted_puffin_task_before_io() {
 }
 
 #[test]
+fn read_policy_matches_across_direct_and_recorded_builders() {
+    use crate::published_reader::run::{RunReadLimits, RunReadOptions};
+    use crate::published_reader::{DecodeBatchRows, ReadPreferences};
+
+    let fixture = SignedFixture::ordinary();
+    let direct = fixture
+        .published_table()
+        .prepare(
+            &["ns"],
+            "events",
+            fixture_credentials(),
+            VisibleScanRequest::new(PIN, &[7], 1, BYTE_BUDGET),
+        )
+        .unwrap();
+    let recorded = RunReadOptions::from(RunReadLimits {
+        max_outstanding_batches: 1,
+        max_retained_bytes: BYTE_BUDGET,
+        cancellation: ReadCancellation::default(),
+    });
+    let prefs = ReadPreferences {
+        window_growth: Some(ReadWindowGrowth::Bulk),
+        range_prefetch_concurrency: Some(99),
+        group_gap_bytes: Some(4096),
+        whole_group_threshold_bps: Some(3000),
+        ..Default::default()
+    };
+    let rows = DecodeBatchRows::new(8192).unwrap();
+    let plan = direct
+        .clone()
+        .with_read_preferences(prefs)
+        .with_group_reads(0, 3000)
+        .with_decode_batch_rows(rows);
+    let run = recorded
+        .with_read_preferences(prefs)
+        .with_decode_batch_rows(rows)
+        .with_read_preferences(ReadPreferences {
+            group_gap_bytes: Some(0),
+            ..Default::default()
+        });
+    let policy = plan.read_policy();
+    assert_eq!(run.read_policy(), policy);
+    assert_eq!(policy.group_gap_bytes(), 0);
+    assert_eq!(policy.decode_batch_rows, rows);
+    assert_eq!(policy.range_prefetch_concurrency, 16);
+    assert!(policy.coalescing);
+    assert!(!direct.read_policy().coalescing);
+    assert_eq!(direct.read_policy().range_prefetch_concurrency, 1);
+}
+
+#[test]
 fn read_task_default_keeps_speculative_io_off() {
     let options = ReadTaskOptions::default();
-    assert_eq!(options.window_growth, ReadWindowGrowth::Off);
+    let policy = options.preferences.resolve(true);
+    assert_eq!(policy.window_growth, ReadWindowGrowth::Off);
     assert_eq!(
-        options.decode_batch_rows,
+        policy.decode_batch_rows,
         crate::parquet::DecodeBatchRows::default()
     );
 }
