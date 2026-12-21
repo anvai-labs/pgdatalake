@@ -4,6 +4,27 @@ use crate::storage::ReadCancellation;
 use std::mem::MaybeUninit;
 use std::ptr;
 
+fn stats(id: u64) -> Option<(u64, u64, u64, u64)> {
+    let mut out = PgDatalakeScanHelperStats {
+        files_skipped: 1,
+        files_opened: 2,
+        row_groups_total: 3,
+        row_groups_pruned: 4,
+    };
+    // SAFETY: out is independent writable storage for the call.
+    if unsafe { pg_datalake_scan_helpers_stats(id, &raw mut out) } {
+        Some((
+            out.files_skipped,
+            out.files_opened,
+            out.row_groups_total,
+            out.row_groups_pruned,
+        ))
+    } else {
+        assert_eq!(out, PgDatalakeScanHelperStats::default());
+        None
+    }
+}
+
 #[derive(Default)]
 struct Error([c_char; 32]);
 
@@ -93,6 +114,7 @@ fn null_bad_foreign_and_stale_handles_never_alias_or_double_free() {
     }
     assert!(err.text().contains("session"));
     for invalid in [0, u64::MAX] {
+        assert_eq!(stats(invalid), None);
         assert!(matches!(err.next(invalid), Err(2)));
         assert_eq!(err.stop(invalid), 1);
     }
@@ -105,12 +127,14 @@ fn null_bad_foreign_and_stale_handles_never_alias_or_double_free() {
     let first = err.begin(&session, c"[]", None);
     assert_ne!(first, 0, "{}", err.text());
     std::thread::spawn(move || {
+        assert_eq!(stats(first), None);
         let mut other = Error::default();
         assert!(matches!(other.next(first), Err(2)));
         assert_eq!(other.stop(first), 1);
     })
     .join()
     .unwrap();
+    assert!(!unsafe { pg_datalake_scan_helpers_stats(first, ptr::null_mut()) });
     let (_, batch) = err.next(first).unwrap();
     assert_eq!((batch.n_cols, batch.live_count), (0, 2));
     assert_eq!(err.stop(first), 0);
@@ -118,6 +142,7 @@ fn null_bad_foreign_and_stale_handles_never_alias_or_double_free() {
     let second = err.begin(&session, c"[]", None);
     assert_ne!(second, 0);
     assert_ne!(second, first);
+    assert_eq!(stats(first), None);
     assert!(matches!(err.next(first), Err(2)));
     assert_eq!(err.stop(first), 1);
     assert!(err.next(second).is_ok());
@@ -224,6 +249,7 @@ fn main_thread_probe_cancels_a_held_read_and_the_error_sticks() {
     assert!(message.contains("cancel"), "{message}");
     assert!(matches!(err.next(id), Err(2)));
     assert_eq!(message, err.text());
+    assert_eq!(stats(id), None);
     assert_eq!(err.stop(id), 0);
     assert!(!FOREIGN.load(Ordering::Relaxed));
     assert_eq!(err.begin(&session, c"[]", Some(probe)), 0);
@@ -389,6 +415,7 @@ fn refused_begins_preserve_the_session_and_capacity_errors_are_terminal() {
     assert!(message.contains("batch needs"));
     assert!(matches!(err.next(id), Err(2)));
     assert_eq!(message, err.text());
+    assert_eq!(stats(id), None);
     assert_eq!(err.stop(id), 0);
     let mut serial = session
         .read
@@ -547,21 +574,23 @@ fn exit_cleanup_stops_all_local_scans_and_invalidates_handles() {
 #[test]
 fn exit_cleanup_declines_a_busy_registry() {
     thread_local! {
-        static PULLING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+        static PULLING: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
         static REFUSED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     }
     extern "C" fn probe() -> bool {
-        if PULLING.get() {
-            REFUSED.set(!pg_datalake_scan_helpers_stop_all());
+        if PULLING.get() != 0 {
+            let mut out = PgDatalakeScanHelperStats::default();
+            let valid = unsafe { pg_datalake_scan_helpers_stats(PULLING.get(), &raw mut out) };
+            REFUSED.set(!valid && !pg_datalake_scan_helpers_stop_all());
         }
         false
     }
     let (ready, _server) = ffi_fixture(false, None);
     let mut err = Error::default();
     let id = err.begin(&ScanSession::from_read_plan(ready), c"[]", Some(probe));
-    PULLING.set(true);
+    PULLING.set(id);
     assert!(err.next(id).is_ok());
-    PULLING.set(false);
+    PULLING.set(0);
     assert!(REFUSED.get());
     assert_eq!(err.stop(id), 0);
 }
@@ -631,6 +660,7 @@ pub(crate) fn check_failed_output(pool: crate::scan_helpers::ScanPool, check: im
     let mut err = Error::default();
     assert!(matches!(err.pull(id), Err(2)));
     assert!(err.text().contains("column"), "{}", err.text());
+    assert_eq!(stats(id), None);
     scan_helpers::check_caller_storage(id, false);
     check();
     assert!(matches!(err.pull(id), Err(2)));
@@ -732,9 +762,11 @@ fn join_skip_matches_serial_ordinals_and_spends_only_kept_grants() {
     drop(session);
     assert_eq!(requests(), [] as [&str; 0]);
     let mut files = Vec::new();
-    for (ask, grant) in [(1, 1), (2, 1), (2, 2), (1, 1)] {
+    assert_eq!(stats(id), Some((0, 0, 0, 0)));
+    for (ask, grant, skipped, opened) in [(1, 1, 1, 0), (2, 1, 3, 1), (2, 2, 3, 2), (1, 1, 4, 4)] {
         for _ in 0..2 {
             assert!(matches!(err.pull(id), Err(n) if n == -ask));
+            assert_eq!(stats(id), Some((skipped, opened, opened, 0)));
         }
         assert_eq!(
             err.open(id, grant),
@@ -742,8 +774,11 @@ fn join_skip_matches_serial_ordinals_and_spends_only_kept_grants() {
             "opened excluded file: {}",
             err.text()
         );
+        let total = opened + u64::from(grant);
+        assert_eq!(stats(id), Some((skipped, total, total, 0)));
         for _ in 0..grant {
             let (file, batch) = err.pull(id).unwrap();
+            assert_eq!(stats(id), Some((skipped, total, total, 0)));
             files.push(file);
             assert_eq!((batch.start_abs, batch.n_cols, batch.rows), (0, 2, 3));
             // SAFETY: inspect the borrowed columns and positions before the next pull.
@@ -756,7 +791,10 @@ fn join_skip_matches_serial_ordinals_and_spends_only_kept_grants() {
             }
         }
     }
-    assert!(matches!(err.pull(id), Err(1)));
+    for _ in 0..2 {
+        assert!(matches!(err.pull(id), Err(1)));
+        assert_eq!(stats(id), Some((5, 5, 5, 0)));
+    }
     assert_eq!(err.stop(id), 0);
     assert_eq!(files, serial);
     let reads = requests();
@@ -764,4 +802,62 @@ fn join_skip_matches_serial_ordinals_and_spends_only_kept_grants() {
     assert!(reads
         .iter()
         .all(|name| *name != "later.parquet" && !name.starts_with("skip")));
+}
+
+#[test]
+fn pruning_is_per_handle_and_excludes_untouched_files() {
+    let (read, requests) = crate::read_task_tests::scan_helpers::join_gap_fixture();
+    let mut session = ScanSession::from_read_plan(read);
+    let mut err = Error::default();
+    let denied = err.begin(&session, c"[]", None);
+    unsafe {
+        assert!(pg_datalake_join_add_range(
+            &raw mut session,
+            c"prefix".as_ptr(),
+            10,
+            12,
+            false
+        ));
+    }
+    let early = err.begin(&session, c"[]", None);
+    assert!(matches!(err.pull(early), Err(-1)));
+    assert_eq!(stats(early), Some((1, 0, 0, 0)));
+    assert_eq!(stats(denied), Some((0, 0, 0, 0)));
+    assert_eq!(requests(), [] as [&str; 0]);
+    assert!(matches!(err.next(denied), Err(2)));
+    assert!(requests().contains(&"later.parquet"));
+    assert_eq!(stats(denied), None);
+    assert_eq!(err.stop(denied), 0);
+    assert_eq!(stats(early), Some((1, 0, 0, 0)));
+    assert_eq!(err.stop(early), 0);
+    assert_eq!(stats(early), None);
+}
+
+#[test]
+fn empty_pruned_pass_and_rewound_pass_have_independent_counts() {
+    let (read, _server) = crate::read_task_tests::scan_helpers::pruning_fixture("keep");
+    let mut session = ScanSession::from_read_plan(read);
+    let mut err = Error::default();
+    unsafe {
+        assert!(pg_datalake_join_add_range(
+            &raw mut session,
+            c"score".as_ptr(),
+            100,
+            100,
+            false
+        ));
+    }
+    let first = err.begin(&session, c"[\"score\"]", None);
+    assert!(matches!(err.next(first), Err(1)));
+    assert_eq!(stats(first), Some((0, 1, 1, 1)));
+    assert_eq!(err.stop(first), 0);
+    unsafe {
+        pg_datalake_scan_file_open_rewind(&raw mut session);
+    }
+    let second = err.begin(&session, c"[\"score\"]", None);
+    assert_eq!(stats(second), Some((0, 0, 0, 0)));
+    let (file, batch) = err.next(second).unwrap();
+    assert_eq!((file, batch.live_count), (0, 3));
+    assert_eq!(stats(second), Some((0, 1, 1, 0)));
+    assert_eq!(err.stop(second), 0);
 }

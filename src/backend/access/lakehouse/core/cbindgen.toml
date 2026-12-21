@@ -195,6 +195,7 @@ include = [
     "pg_datalake_scan_helpers_begin",
     "pg_datalake_scan_helpers_next_batch",
     "pg_datalake_scan_helpers_open",
+    "pg_datalake_scan_helpers_stats",
     "pg_datalake_scan_helpers_stop",
     "pg_datalake_scan_helpers_stop_all",
     "pg_datalake_rows_batch_next",

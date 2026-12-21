@@ -570,3 +570,13 @@ fn signals_are_restored_on_partial_start_failure_and_unwind() {
         }
     });
 }
+
+#[test]
+fn group_overflow_invalidates_observation() {
+    let groups = RowGroupStats {
+        considered: u64::MAX,
+        pruned: 1,
+    };
+    let stats = PruningStats::default().opened(groups).unwrap();
+    assert!(stats.opened(groups).is_none());
+}

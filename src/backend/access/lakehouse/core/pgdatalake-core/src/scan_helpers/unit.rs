@@ -1,6 +1,7 @@
 //! One file per call, with a private cursor. The pool owns scheduling,
 //! backpressure and joining. No thread is started by this module.
 
+use crate::published_reader::RowGroupStats;
 use crate::read_binding::{PreparedReadPlan, ReadTaskOptions, TaskOpenError};
 use crate::scan::ScanPredicate;
 use crate::storage::{ReadCancellation, StorageError};
@@ -114,14 +115,14 @@ impl HelperPlan {
         file: u64,
         emit: impl FnMut(FileBatch) -> Result<(), UnitError>,
     ) -> Result<(), UnitError> {
-        self.run_admitted(file, false, || {}, emit)
+        self.run_admitted(file, false, |_| {}, emit)
     }
 
     pub(super) fn run_admitted(
         &self,
         file: u64,
         continued: bool,
-        opened: impl FnOnce(),
+        opened: impl FnOnce(RowGroupStats),
         mut emit: impl FnMut(FileBatch) -> Result<(), UnitError>,
     ) -> Result<(), UnitError> {
         // The cursor is local to the unwind boundary and is never resumed.
@@ -135,7 +136,10 @@ impl HelperPlan {
                 ..self.options
             };
             let mut rows = self.read.open_task(file, &projection, options)?;
-            opened();
+            opened(RowGroupStats {
+                considered: rows.row_groups_total as u64,
+                pruned: rows.row_groups_pruned as u64,
+            });
             loop {
                 self.token.check()?;
                 let batch = rows.next_file_batch(file)?;
