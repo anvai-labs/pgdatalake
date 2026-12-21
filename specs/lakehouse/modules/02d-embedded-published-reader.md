@@ -848,6 +848,12 @@ decoder scratch, in-flight I/O, host copies and operator spill separately.
 Cache disk and memory stay with the cache owner. Sharing admission confers
 no authority to share cached data.
 
+The [shared Arrow ownership code](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/retained_batch/payload.rs)
+also serves [private indexed transport](21a-instance-ranges.md#sharing-retained-arrow-storage-with-the-reader-s4f).
+Only compact live rows enter the public stream. Its reservation still
+checks the local and optional shared limits together. Each data or
+validity buffer holds the same reservation through independent slices.
+
 ### Composing the reader with an external execution engine
 
 At downstream revision `8c6790165d02269f8b27ece9096f57fdffaefbc3`, ProximaDB already has a pinned Iceberg reader and a DataFusion adapter exposing schema, split count, and a stream over an assigned range of file indices. Its downstream lock resolves Arrow and Parquet 60.2.0 and DataFusion 56.0.0. This reader locks Arrow and Parquet 60.1.0. A direct Rust batch handoff requires the host build to resolve one compatible Arrow type identity and pass a retained-batch integration test. A separately qualified Arrow C Stream bridge can also carry batches. [Downstream lockfile](https://github.com/anvai-labs/proximaDB/blob/8c6790165d02269f8b27ece9096f57fdffaefbc3/Cargo.lock) · [Pinned provider](https://github.com/anvai-labs/proximaDB/blob/8c6790165d02269f8b27ece9096f57fdffaefbc3/src/datafusion/engine_adapters/pinned_iceberg.rs) · [Physical reader](https://github.com/anvai-labs/proximaDB/blob/8c6790165d02269f8b27ece9096f57fdffaefbc3/crates/storage/proximadb-iceberg-engine/src/pinned_reader.rs)
