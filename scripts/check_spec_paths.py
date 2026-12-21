@@ -97,9 +97,9 @@ DESTINATION = re.compile(TARGET)
 LINK = re.compile(r"\]\([ \t]*" + TARGET + TITLE + r"[ \t]*\)")
 # The definition of a reference-style link, read from its label: a line holds one at the
 # start of a block, past any indentation and block-quote and list markers. A label starting
-# "^" is a footnote.
+# "^" followed by at least one more character is a footnote.
 # A label of only spaces and tabs is paragraph text, even before a colon.
-LABEL = r"\[(?!\^)(?![ \t]*\])[^\]]+\]"
+LABEL = r"\[(?!\^[^\]])(?![ \t]*\])[^\]]+\]"
 DEFINITION = re.compile(LABEL + r":[ \t]*" + REFERENCE_TARGET + TITLE + r"[ \t]*$")
 # The start of a definition, its label and target: what stands past it when the definition
 # is not complete on the line, as when its title runs on to the next.
@@ -641,6 +641,7 @@ def paragraphs(blocks):
             if paragraph:
                 found.append(paragraph)
             paragraph, state, table = [], None, False
+            defined = False              # a title must be on the very next line
             after_code = bool(code) and not past
             if line is None:
                 return found
@@ -678,10 +679,15 @@ def paragraphs(blocks):
             # A split label can make the next definition look like a paragraph
             # continuation. Refuse at its opener, before reading any spans.
             first = definition_body(paragraph[0].text)
-            if first.startswith("[") and not any(m[0] == "]" for m in BRACKET.finditer(first)):
-                raise CannotRun(cannot_read("a reference label may run over two lines; "
-                                            "write the definition on one line")
-                                .format(number=paragraph[0].number))
+            if first.startswith("["):
+                close = next((m for item in paragraph for m in BRACKET.finditer(item.text)
+                              if m[0] == "]"), None)
+                if close is None:
+                    close = next((m for m in BRACKET.finditer(text) if m[0] == "]"), None)
+                    if close and text.startswith(":", close.end()):
+                        raise CannotRun(cannot_read("a reference label may run over two lines; "
+                                                    "write the definition on one line")
+                                        .format(number=paragraph[0].number))
         if table and not leaves_table(text, open_items[-1] if open_items else None, quoted):
             found.extend([cell] for cell in cells_of(line))   # each cell of a row stands alone
             open_items = still_open(open_items, text)
@@ -699,6 +705,10 @@ def paragraphs(blocks):
             continue
         begins = begins_block(blocks, position, state or fresh, bool(paragraph))
         body = definition_body(text)
+        if DEFINITION_LABEL.match(body) and re.search(r"[\x00-\x08\x0b-\x1f\x7f]", body):
+            # cmark-gfm and markdown-it disagree on whether DEL ends a bare target.
+            raise CannotRun(cannot_read("a control character in a possible reference definition; "
+                                        "remove the control character").format(number=line.number))
         if FOOTNOTE.match(body):
             # GitHub ends a paragraph with the line wherever it stands: where a block starts,
             # after a paragraph line, on a lazy line of a list item, under a quote marker. Read
@@ -1172,7 +1182,13 @@ def prose(text):
             raise CannotRun(f"line {line.number}: {problem}")
         open_tag = any(end > len(line.text)
                        for _, end in tags(line.text, spans.get(line.number, ())))
-        yield line.number, kept, "text", spans.get(line.number, ())
+        # Recheck a possible definition when the preceding line could itself
+        # have defined a reference. A missed block boundary must not suppress
+        # the next target. A plain paragraph continuation defines nothing.
+        previous = blocks[position - 1].text if position else ""
+        continuation = (line.number not in starts and not alone
+                        and previous[:1].isalpha() and "]:" not in previous)
+        yield line.number, kept, "continuation" if continuation else "text", spans.get(line.number, ())
 
 
 def target_of(match):
@@ -1191,9 +1207,7 @@ def citations(lines):
             continue  # code: its brackets are not links
         text = blank_spans(line, spans)
         targets = [target_of(match) for match in LINK.finditer(text)]
-        # Only a block start can define a reference. The same spelling in a
-        # paragraph continuation is ordinary text, even at column zero.
-        defined = DEFINITION.match(text) if kind == "definition" else None
+        defined = DEFINITION.match(text) if kind != "continuation" else None
         if defined:
             targets.append(target_of(defined))
         for target in targets:

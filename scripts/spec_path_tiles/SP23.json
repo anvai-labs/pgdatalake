@@ -49,6 +49,48 @@
       ],
       "known": [],
       "desired": "line 1: a reference label may run over two lines; write the definition on one line"
+    },
+    "caret": {
+      "reason": "A lone caret is a reference label and must not hide the next definition",
+      "status": "promoted",
+      "edits": [
+        {
+          "probe": "[^]: #ok\n[r]: gone.md\n\n[y][r]",
+          "control": "[^]: #ok\n[r]: #ok\n\n[y][r]"
+        }
+      ],
+      "known": [],
+      "desired": [
+        [
+          2,
+          "link",
+          "gone.md"
+        ]
+      ]
+    },
+    "control_character": {
+      "reason": "Renderers disagree about a definition with DEL before a second definition",
+      "status": "promoted",
+      "edits": [
+        {
+          "probe": "[a]: #ok\u007f\n[r]: gone.md\n\n[y][r]",
+          "control": "[a]: #ok\n[r]: #ok\n\n[y][r]"
+        }
+      ],
+      "known": [],
+      "desired": "line 1: a control character in a possible reference definition; remove the control character"
+    },
+    "closed": {
+      "reason": "An unrelated colon after a closed bracket is ordinary prose",
+      "status": "promoted",
+      "edits": [
+        {
+          "probe": "[0,\n1] is closed.\nUse a[1]: yes.",
+          "control": "[0, 1] is closed.\nUse a[1]: yes."
+        }
+      ],
+      "known": "line 1: a reference label may run over two lines; write the definition on one line",
+      "desired": []
     }
   }
 }

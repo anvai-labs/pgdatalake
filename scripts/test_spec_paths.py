@@ -551,6 +551,14 @@ class SpecPathsTest(unittest.TestCase):
                     self.assertEqual(self.problems(result),
                                      [f"{OTHER}:5: link to gone.md\\, which is not in the tree"])
 
+    def test_a_blank_line_separates_a_title_from_a_reference(self):
+        # cmark-gfm and markdown-it show a separate paragraph after the blank.
+        for title in ('"Just a title."', "(An aside.)"):
+            result = self.other("[r]: gone.md\n\n" + title)
+            self.assertEqual(self.problems(result),
+                             [f"{OTHER}:5: link to gone.md, which is not in the tree"])
+        self.assertEqual(self.other("[^]: gone.md\n\n[y][^]").returncode, 1)
+
     def test_whitespace_is_not_a_reference_label(self):
         # GitHub GFM shows this as a paragraph (SP25). The note retires its link.
         for label in (" ", "  ", "\t"):
@@ -1001,7 +1009,7 @@ class SpecPathsTest(unittest.TestCase):
                 ('<i title="\n*(Superseded 2026-12-17: x)"> [l](gone.md)', 6, 'follows a line of its paragraph that ends inside an HTML tag'),
                 ('[l][r]\n>  [r]:\n gone.md', 6, 'names a reference without its target'),
                 ('`<x` <i title="*(Superseded 2026-12-17: y"> word [l](gone.md) `', 5, "a superseded note's marker inside an HTML tag"),
-                ('[r]: gone.md\n\n"Just a title."', 7, 'the title of a link reference definition on the line after it'),
+                ('[r]: gone.md\n"Just a title."', 6, 'the title of a link reference definition on the line after it'),
         ):
             with self.subTest(body=body):
                 self.setUp()

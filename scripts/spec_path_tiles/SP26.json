@@ -20,6 +20,18 @@
         false,
         false
       ]
+    },
+    "aside": {
+      "reason": "A blank line separates a parenthetical paragraph from a reference",
+      "status": "promoted",
+      "edits": [
+        {
+          "probe": "[a]: #ok\\\n\n(An aside.)\n\n[y][a]",
+          "control": "[a]: #ok\\\n\nAn aside.\n\n[y][a]"
+        }
+      ],
+      "known": "line 3: the title of a link reference definition on the line after it; write the definition on one line",
+      "desired": []
     }
   }
 }

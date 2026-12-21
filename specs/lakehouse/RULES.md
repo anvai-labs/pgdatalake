@@ -460,9 +460,12 @@ way, so that it never passes text GitHub shows differently:
   The check also refuses a definition title on the next line or
   a title that opens on the definition line and does not close there.
   A definition is read wherever a block starts, past list or block-quote
-  markers too. A definition cannot interrupt a paragraph. A label
-  made up of spaces and tabs alone starts no
-  definition. A backslash at the end of a bare reference destination
+  markers too. A blank line separates a definition from a new paragraph.
+  A definition cannot interrupt prose. After a possible definition the
+  check still tests the next target if the block boundary is uncertain.
+  Remove control characters other than tabs from definitions. A lone caret
+  is an ordinary label. Spaces and tabs alone start no definition.
+  A backslash at the end of a bare reference destination
   is literal, including before the whitespace that introduces a title.
   A target may hold a `>` or a `<` after its first
   character, as in CommonMark; a bare one may not begin with `<`, and GitHub
