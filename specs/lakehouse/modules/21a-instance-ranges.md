@@ -1194,6 +1194,37 @@ conversion, reconcile the continued-file flag and per-task join pruning,
 and preserve the SQL fallback for cell text. These entry points alone
 do not provide a backend exit hook or file-open permits.
 
+### Unix thread startup and exit cleanup (S4a)
+
+On Unix the [pool](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/scan_helpers/pool.rs)
+blocks signals on the creating thread around each spawn. A worker
+inherits that mask before it runs any Rust code. The mask uses
+`sigfillset` and `pthread_sigmask`, subject to the platform's unmaskable
+and thread-library signals. Restore the creator's saved mask after
+each spawn, including a failed spawn or unwind. A mask setup or
+restoration error fails startup. The pool records each new thread
+before restoration so even a restoration failure takes the partial
+startup cancellation and join path. No file opens during startup.
+
+The host ABI adds `pg_datalake_scan_helpers_stop_all` for use by the
+backend main thread outside any other scan helper call. Cancel and
+wake all pools in that thread's registry before joining them. On
+success all its handles and borrowed batches are invalid. Repeating
+the call on an empty registry succeeds. A busy or unavailable registry
+or a caught panic returns false. This function leaves other threads'
+registries alone. Continue using the single-handle stop for normal
+scan cleanup.
+
+The [startup tests](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/scan_helpers/pool/tests.rs)
+inspect selected signals before creation and in each worker, then
+check the creator's mixed mask on success, failure and unwind.
+[Exit tests](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/ffi/scan_helpers_tests.rs)
+use two simultaneous scans, one with an outstanding GET. They check
+that both pools are gone before the origin responds. Production
+admission remains closed. PostgreSQL signal delivery, fork boundaries,
+registration of an exit callback and the remaining resource and SQL
+gates still need backend tests.
+
 ### Decision evidence
 
 Independently verify row bags or ordered results and SQL types. Include

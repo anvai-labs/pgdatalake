@@ -259,8 +259,14 @@ impl ScanPool {
                 }
             };
             // On partial startup the local pool's Drop joins the earlier threads.
-            let handle = start(Box::new(worker)).map_err(|e| UnitError::Start(e.kind()))?;
-            pool.handles.push(handle);
+            let spawn_one = || {
+                pool.handles.push(start(Box::new(worker))?);
+                Ok(())
+            };
+            #[cfg(unix)]
+            crate::ffi::with_helper_signals(spawn_one).map_err(|e| UnitError::Start(e.kind()))?;
+            #[cfg(not(unix))]
+            spawn_one().map_err(|e: std::io::Error| UnitError::Start(e.kind()))?;
         }
         pool.shared.lock().ready = true;
         pool.shared.changed.notify_all();
@@ -305,16 +311,18 @@ impl ScanPool {
         }
     }
 
+    pub(crate) fn cancel(&self) {
+        let _state = self.shared.lock();
+        self.shared.token.cancel();
+        self.shared.changed.notify_all();
+    }
+
     pub(crate) fn stop(&mut self) {
         if self.handles.is_empty() {
             return;
         }
         self.next_file = self.files;
-        {
-            let _state = self.shared.lock();
-            self.shared.token.cancel();
-            self.shared.changed.notify_all();
-        }
+        self.cancel();
         self.join();
         self.shared.lock().lanes.clear();
     }
@@ -323,5 +331,13 @@ impl ScanPool {
 impl Drop for ScanPool {
     fn drop(&mut self) {
         self.stop();
+    }
+}
+
+#[cfg(test)]
+impl ScanPool {
+    pub(crate) fn release_probe(&self) -> impl Fn() -> bool + 'static {
+        let shared = Arc::downgrade(&self.shared);
+        move || shared.upgrade().is_none()
     }
 }

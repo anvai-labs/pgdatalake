@@ -332,3 +332,119 @@ fn shared_batch_builder_preserves_scaled_and_rendered_values() {
         );
     }
 }
+
+#[cfg(unix)]
+pub(crate) const HOST_SIGNALS: &[i32] = &[
+    libc::SIGHUP,
+    libc::SIGINT,
+    libc::SIGQUIT,
+    libc::SIGTERM,
+    libc::SIGALRM,
+    libc::SIGUSR1,
+    libc::SIGUSR2,
+    libc::SIGCHLD,
+    libc::SIGPIPE,
+    libc::SIGFPE,
+];
+
+#[cfg(unix)]
+pub(crate) fn blocked_signals() -> Vec<i32> {
+    let mut set = MaybeUninit::uninit();
+    // SAFETY: a null input queries this thread's mask. Only inspect a
+    // successfully populated sigset_t and use valid signal numbers.
+    unsafe {
+        assert_eq!(
+            libc::pthread_sigmask(libc::SIG_SETMASK, ptr::null(), set.as_mut_ptr()),
+            0
+        );
+        HOST_SIGNALS
+            .iter()
+            .copied()
+            .filter(|&sig| libc::sigismember(set.as_ptr(), sig) == 1)
+            .collect()
+    }
+}
+
+#[cfg(unix)]
+pub(crate) fn with_mixed_mask(test: impl FnOnce(Vec<i32>) + Send + 'static) {
+    // Change only a disposable thread. In particular PostgreSQL can
+    // already have SIGUSR1 blocked when it enters Rust.
+    std::thread::spawn(move || {
+        let mut mask = MaybeUninit::uninit();
+        // SAFETY: initialize the set before adding a valid signal and
+        // installing it on this thread. No old mask is requested.
+        unsafe {
+            assert_eq!(libc::sigemptyset(mask.as_mut_ptr()), 0);
+            assert_eq!(libc::sigaddset(mask.as_mut_ptr(), libc::SIGUSR1), 0);
+            assert_eq!(
+                libc::pthread_sigmask(libc::SIG_SETMASK, mask.as_ptr(), ptr::null_mut()),
+                0
+            );
+        }
+        let original = blocked_signals();
+        assert_eq!(original, [libc::SIGUSR1]);
+        test(original);
+    })
+    .join()
+    .unwrap();
+}
+
+#[test]
+fn exit_cleanup_stops_all_local_scans_and_invalidates_handles() {
+    let (release, held) = std::sync::mpsc::channel();
+    let waiting = ReadCancellation::default();
+    let (blocked, _slow) = ffi_fixture(false, Some((waiting.clone(), held)));
+    let (ready, _fast) = ffi_fixture(false, None);
+    let mut err = Error::default();
+    let session = ScanSession::from_read_plan(ready);
+    let fast = err.begin(&session, c"[\"score\"]", None);
+    assert_ne!(fast, 0);
+    let slow = err.begin(&ScanSession::from_read_plan(blocked), c"[]", None);
+    assert_ne!(slow, 0);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while !waiting.is_cancelled() {
+        assert!(std::time::Instant::now() < deadline, "no held read");
+        std::thread::yield_now();
+    }
+    std::thread::spawn(|| assert!(pg_datalake_scan_helpers_stop_all()))
+        .join()
+        .unwrap();
+    let gone = [slow, fast].map(scan_helpers::release_probe);
+    assert!(err.next(fast).is_ok());
+    assert!(pg_datalake_scan_helpers_stop_all());
+    assert!(
+        gone.iter().all(|released| released()),
+        "pool still live at return"
+    );
+    release.send(()).unwrap();
+    assert!(pg_datalake_scan_helpers_stop_all());
+    for stale in [slow, fast] {
+        assert_eq!(err.stop(stale), 1);
+        assert!(matches!(err.next(stale), Err(2)));
+    }
+    let fresh = err.begin(&session, c"[]", None);
+    assert!(err.next(fresh).is_ok());
+    assert_eq!(err.stop(fresh), 0);
+}
+
+#[test]
+fn exit_cleanup_declines_a_busy_registry() {
+    thread_local! {
+        static PULLING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+        static REFUSED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+    extern "C" fn probe() -> bool {
+        if PULLING.get() {
+            REFUSED.set(!pg_datalake_scan_helpers_stop_all());
+        }
+        false
+    }
+    let (ready, _server) = ffi_fixture(false, None);
+    let mut err = Error::default();
+    let id = err.begin(&ScanSession::from_read_plan(ready), c"[]", Some(probe));
+    PULLING.set(true);
+    assert!(err.next(id).is_ok());
+    PULLING.set(false);
+    assert!(REFUSED.get());
+    assert_eq!(err.stop(id), 0);
+}

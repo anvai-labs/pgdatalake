@@ -26,7 +26,7 @@ mod managed_read_tests;
 #[cfg(test)]
 mod physical_row_tests;
 #[cfg(test)]
-mod scan_helpers_tests;
+pub(crate) mod scan_helpers_tests;
 #[cfg(test)]
 mod stat_tests;
 pub use managed_read::*;
