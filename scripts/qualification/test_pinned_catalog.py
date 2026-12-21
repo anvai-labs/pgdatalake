@@ -28,8 +28,36 @@ class CatalogTests(TestCase):
             lambda p: b"inventory", lambda p: self.grant, clock=lambda: self.now, **options
         )
 
+    def test_default_is_ten_seconds_without_sliding_or_grant_reuse(self):
+        cache = self.cache()
+        cache.lookup(self.pin)
+        self.now = 9_999_999_999
+        self.grant = False
+        with self.assertRaises(PermissionError):
+            cache.lookup(self.pin)
+        self.grant = True
+        cache.lookup(self.pin)
+        self.assertEqual(cache.stats()["calls"], 1)
+        self.now += 1
+        cache.lookup(self.pin)
+        self.assertEqual(cache.stats()["calls"], 2)
+
+    def test_provider_calls_for_two_second_polling(self):
+        for config, calls in (
+            ({"enabled": False}, 11),
+            ({"ttl_ms": 1000}, 11),
+            ({}, 3),
+            ({"ttl_ms": 60000}, 1),
+        ):
+            with self.subTest(config=config):
+                cache = self.cache(**config)
+                for second in range(0, 21, 2):
+                    self.now = second * 10**9
+                    cache.lookup(self.pin)
+                self.assertEqual(cache.stats()["calls"], calls)
+
     def test_bypass_expiry_and_scope(self):
-        for config in ({}, {"enabled": True, "ttl_ms": 0}):
+        for config in ({"enabled": False}, {"ttl_ms": 0}):
             cache = self.cache(**config)
             cache.lookup(self.pin)
             cache.lookup(self.pin)
@@ -60,7 +88,11 @@ class CatalogTests(TestCase):
     def test_failed_refresh(self):
         results = iter([b"inventory", None, b"changed", b"inventory"])
         cache = PinnedCatalog(
-            lambda p: next(results), lambda p: True, enabled=True, clock=lambda: self.now
+            lambda p: next(results),
+            lambda p: True,
+            enabled=True,
+            ttl_ms=1000,
+            clock=lambda: self.now,
         )
         cache.lookup(self.pin)
         self.now += 10**9
@@ -120,7 +152,9 @@ class CatalogTests(TestCase):
             self.now += 10**9
             return b"inventory"
 
-        cache = PinnedCatalog(slow, lambda p: True, enabled=True, clock=lambda: self.now)
+        cache = PinnedCatalog(
+            slow, lambda p: True, enabled=True, ttl_ms=1000, clock=lambda: self.now
+        )
         cache.lookup(self.pin)
         cache.lookup(self.pin)
         self.assertEqual(cache.stats()["calls"], 2)
@@ -156,7 +190,9 @@ class CatalogTests(TestCase):
             self.now += 1_000_000_000 if self.now == 0 else 0
             return True
 
-        cache = PinnedCatalog(lambda pin: b"inventory", grant, enabled=True, clock=lambda: self.now)
+        cache = PinnedCatalog(
+            lambda pin: b"inventory", grant, enabled=True, ttl_ms=1000, clock=lambda: self.now
+        )
         cache.lookup(self.pin)
         cache.lookup(self.pin)
         self.assertEqual(cache.stats()["calls"], 2)

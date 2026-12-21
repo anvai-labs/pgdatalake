@@ -6,6 +6,9 @@ from hashlib import sha256
 from threading import Event, Lock
 from time import monotonic_ns
 
+DEFAULT_ENABLED = True
+DEFAULT_TTL_MS = 10_000
+
 
 @dataclass(frozen=True)
 class Pin:
@@ -39,7 +42,15 @@ class Pin:
 class PinnedCatalog:
     """One non-recursive provider. Authorization is never cached."""
 
-    def __init__(self, fetch, authorize, *, enabled=False, ttl_ms=1000, clock=monotonic_ns):
+    def __init__(
+        self,
+        fetch,
+        authorize,
+        *,
+        enabled=DEFAULT_ENABLED,
+        ttl_ms=DEFAULT_TTL_MS,
+        clock=monotonic_ns,
+    ):
         if type(enabled) is not bool or type(ttl_ms) is not int or ttl_ms < 0:
             raise ValueError("invalid catalog cache policy")
         self._fetch, self._authorize, self._clock = fetch, authorize, clock
