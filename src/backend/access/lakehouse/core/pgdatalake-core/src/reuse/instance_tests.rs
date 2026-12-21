@@ -138,7 +138,7 @@ fn a_client_registers_reserves_and_releases_under_its_own_generation() {
 }
 
 #[test]
-fn scan_helpers_charge_equal_buffers_separately_under_one_backend() {
+fn independent_ledger_clients_charge_equal_buffers_separately_under_one_backend() {
     use crate::memory::front::{flush_all, set_enabled, ExecutionPermit};
 
     let table = Table::new();
@@ -727,12 +727,13 @@ fn retained_projection_credit_follows_the_decoder_slice_and_protects_execution()
 }
 
 // Run one scripted task through the same startup and join as a scan.
-fn helper(run: impl Fn() + Send + Sync + 'static) -> crate::scan_helpers::ScanPool {
+fn helper(bytes: u64, run: impl Fn() + Send + Sync + 'static) -> crate::scan_helpers::ScanPool {
     use crate::scan_helpers::{Limits as QueueLimits, ScanPool};
     ScanPool::launch(
         1,
         crate::storage::ReadCancellation::default(),
         QueueLimits {
+            execution_bytes: bytes,
             workers: 1,
             batches: 1,
             bytes: 1,
@@ -758,8 +759,9 @@ fn scan_helpers_return_final_slice_credit_after_worker_exit() {
     let (send, slices) = std::sync::mpsc::channel();
     let open = || {
         let send = send.clone();
-        helper(move || {
+        helper(MINIMUM_WINDOW, move || {
             let budget = ReadBudget::start(None).unwrap().expect("worker budget");
+            assert!(budget.claim(MINIMUM_WINDOW + 1).is_err());
             let data =
                 budget
                     .claim(MINIMUM_WINDOW)
@@ -793,24 +795,30 @@ fn scan_helpers_return_final_slice_credit_after_worker_exit() {
 }
 
 #[test]
-fn scan_helpers_refuse_unfunded_work_without_inheriting_a_refresh_callback() {
+fn scan_helpers_refuse_unfunded_work_without_calling_a_refresh_callback() {
     use crate::memory::front::{acquire, Credit, ExecutionPermit};
     static CALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
     extern "C" fn refresh(_: *mut u8, _: usize) -> usize {
         CALLS.fetch_add(1, Ordering::Relaxed);
         0
     }
-    // Install the host callback on this thread only.
+    let table = Table::new();
+    let server = Server::start(1, 1, 0, table.bytes(), &table);
+    super::set_owner(Some(&server.path));
     crate::ffi::set_test_memory_refresh(refresh);
     crate::memory::front::set_enabled(true);
-    let mut pool = helper(|| {
-        assert!(ExecutionPermit::take(1).is_err());
+    let mut pool = helper(1, || {
+        crate::ffi::set_test_memory_refresh(refresh);
+        assert!(super::owner_client().is_none());
+        assert!(ExecutionPermit::take(2).is_err());
         assert_eq!(acquire(1), Credit::Refused);
         assert!(!super::PERMITTED.get());
         assert!(super::current_client().is_none());
     });
     assert!(pool.next().unwrap().is_none());
     assert_eq!(CALLS.load(Ordering::Relaxed), 0);
+    crate::memory::front::flush_all();
+    super::set_owner(None);
     assert!(ExecutionPermit::take(1).is_err());
     assert_eq!(CALLS.load(Ordering::Relaxed), 1);
 }
@@ -863,14 +871,11 @@ fn scan_helpers_resolve_a_lost_grant_before_a_sibling_takes_the_last_byte() {
     super::set_owner(Some(&server.path));
     set_enabled(true);
     one_reserve(&server, true, |client| {
-        let mut pool = helper(move || {
-            assert!(client.reserve(GrantClass::Execution, MIB).is_none());
-        });
-        assert!(pool.next().unwrap().is_none());
+        assert!(client.reserve(GrantClass::Execution, MIB).is_none());
     });
     assert_eq!(server.memory()["execution_bytes"], MIB);
     assert!(has_pending_releases(), "backend must notice a lost grant");
-    let mut sibling = helper(|| {
+    let mut sibling = helper(MIB, || {
         drop(ExecutionPermit::take(MIB).expect("resolve before reserving"));
     });
     assert!(sibling.next().unwrap().is_none());
@@ -904,15 +909,15 @@ fn scan_helpers_queue_the_sixteenth_release_without_recursive_resolution() {
     }
     let replay = one_reserve(&server, false, |client| {
         let (sent, done) = std::sync::mpsc::channel();
-        let mut pool = helper(move || {
+        let ledger = super::ledger();
+        let caller = std::thread::spawn(move || {
+            super::LEDGER.set(ledger);
             client.flush_all();
             sent.send(()).unwrap();
         });
-        let Ok(()) = done.recv_timeout(Duration::from_secs(5)) else {
-            std::mem::forget(pool); // Joining a deadlocked worker would stall the suite.
-            panic!("reservation replay stalled");
-        };
-        assert!(pool.next().unwrap().is_none());
+        done.recv_timeout(Duration::from_secs(5))
+            .expect("reservation replay stalled");
+        caller.join().unwrap();
     });
     assert_eq!(first, replay);
     assert!(has_pending_releases());
@@ -938,18 +943,21 @@ fn scan_helpers_keep_a_release_visible_until_the_owner_acknowledges() {
     let socket = UnixListener::bind(&path).unwrap();
     let (tx, rx) = std::sync::mpsc::channel();
     let listener = std::thread::spawn(move || tx.send(socket.accept().unwrap().0).unwrap());
-    let mut retiring = helper(move || {
+    let ledger = super::ledger();
+    let retiring = std::thread::spawn(move || {
+        super::LEDGER.set(ledger);
         super::set_owner(path.to_str());
         flush_all();
     });
     let stream = rx.recv_timeout(Duration::from_secs(5)).unwrap();
     let visible = has_pending_releases();
-    let mut sibling = helper(|| {
-        drop(ExecutionPermit::take(MIB).expect("retry the earlier release first"));
-    });
     drop(stream);
     listener.join().unwrap();
-    assert!(retiring.next().unwrap().is_none());
+    retiring.join().unwrap();
+    let mut sibling = helper(MIB, || {
+        drop(ExecutionPermit::take(MIB).expect("retry the earlier release first"));
+    });
+
     assert!(visible, "the retiring pool hid the unacknowledged release");
     assert!(sibling.next().unwrap().is_none());
     flush_all();

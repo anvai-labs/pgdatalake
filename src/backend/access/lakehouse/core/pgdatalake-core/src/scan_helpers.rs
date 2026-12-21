@@ -106,10 +106,8 @@ fn a_helper_thread_read_stops_when_the_token_flips() {
 
 #[test]
 fn the_memory_front_is_thread_local() {
-    // R2. The budget's on-switch is thread-local: a helper begins with
-    // it off and with no owner address, so a pool must give each helper
-    // both, or its allocations go unbudgeted and its retention is
-    // declined.
+    // A fresh thread starts unbudgeted. The pool must install local
+    // execution credit before work and leave owner access on the backend.
     crate::memory::front::set_enabled(true);
     let helper = std::thread::spawn(move || {
         let before = crate::memory::front::enabled();

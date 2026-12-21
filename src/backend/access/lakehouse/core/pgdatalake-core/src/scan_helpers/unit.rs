@@ -61,7 +61,7 @@ impl HelperPlan {
         options: ReadTaskOptions<'_>,
         token: ReadCancellation,
     ) -> Option<Self> {
-        // No host budget handoff yet. Never silently drop an existing token.
+        // Plan and decoder memory still lack bounds. Preserve existing tokens.
         if crate::memory::front::enabled() || options.cancellation.is_some() {
             return None;
         }

@@ -178,6 +178,7 @@ pub unsafe extern "C" fn pg_datalake_scan_helpers_begin(
     let result = catch_unwind(AssertUnwindSafe(|| -> Result<u64, String> {
         let session = session.as_ref().ok_or("NULL scan session")?;
         let limits = Limits {
+            execution_bytes: 0,
             workers: workers as usize,
             batches: batches as usize,
             bytes: usize::try_from(bytes).map_err(|_| "scan helper byte limit out of range")?,

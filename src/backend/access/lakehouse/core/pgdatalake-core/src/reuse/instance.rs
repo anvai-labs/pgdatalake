@@ -29,6 +29,9 @@ pub(crate) fn set_owner(path: Option<&str>) {
 
 /// A client for the budget: the owner this backend last knew.
 pub(crate) fn owner_client() -> Option<Client> {
+    if crate::memory::front::on_helper() {
+        return None;
+    }
     let path = OWNER.with_borrow(Clone::clone).or_else(refresh_owner)?;
     Some(Client {
         path: Some(path),
@@ -232,32 +235,6 @@ pub(crate) fn ledger() -> Arc<Ledger> {
     LEDGER.with_borrow(Arc::clone)
 }
 
-/// Only the backend may refresh the socket through PostgreSQL. A fresh
-/// worker gets an address snapshot and no authority to use the cache.
-#[derive(Clone)]
-pub(crate) struct HelperBudget {
-    enabled: bool,
-    owner: Option<Arc<str>>,
-    ledger: Arc<Ledger>,
-}
-
-impl HelperBudget {
-    pub(crate) fn capture() -> Self {
-        Self {
-            enabled: crate::memory::front::enabled(),
-            owner: OWNER.with_borrow(Clone::clone),
-            ledger: ledger(),
-        }
-    }
-
-    pub(crate) fn install(self) {
-        permit(false);
-        OWNER.set(self.owner);
-        LEDGER.set(self.ledger);
-        crate::memory::front::set_enabled(self.enabled);
-    }
-}
-
 thread_local! {
     static LEDGER: RefCell<Arc<Ledger>> = RefCell::default();
     /// The owner's epoch as this backend last observed it. Zero before the
@@ -431,6 +408,9 @@ impl Client {
 
     /// Fund a new allocation after resolving any earlier abandoned request.
     pub(crate) fn reserve(&self, class: GrantClass, bytes: u64) -> Option<Grant> {
+        if crate::memory::front::on_helper() {
+            return None;
+        }
         let ledger = ledger();
         let mut slot = ledger.reservation();
         // A dead cursor may hold the last available record or last bytes.
@@ -458,6 +438,9 @@ impl Client {
     }
 
     pub(crate) fn flush_all(&self) {
+        if crate::memory::front::on_helper() {
+            return;
+        }
         let ledger = ledger();
         let mut slot = ledger.reservation();
         self.resolve_locked(&mut slot);
@@ -550,6 +533,11 @@ impl Client {
     }
 
     fn exchange(&self, request: &Request, body: &[u8]) -> Option<Vec<u8>> {
+        // A client captured in a plan must not grant a helper socket access,
+        // including registration, release and address refresh on failure.
+        if crate::memory::front::on_helper() {
+            return None;
+        }
         // The ledger is not the reuse policy: settlement must flow even
         // where reuse is not permitted.
         let ledger = matches!(
