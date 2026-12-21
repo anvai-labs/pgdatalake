@@ -10,6 +10,7 @@ import uuid
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
+from publication_inventory import enrolled_metadata, observe, snapshot_ids
 from publication_fixture import AUTH, HDR, MEM, OP, OTHER, PSQL, SEG, TABLE, bound, claim, sql
 
 
@@ -128,8 +129,9 @@ def live_legacy(db):
     trino(f"CREATE SCHEMA iceberg.{ns}")
     try:
         trino(f"CREATE TABLE {table} (id bigint) WITH (format_version=2)")
-        snapshot_query = f'SELECT snapshot_id FROM iceberg.{ns}."events$snapshots"'
-        initial = set(trino(snapshot_query).splitlines())
+        route, _, metadata = enrolled_metadata(ns)
+        remote = metadata["table-uuid"]
+        initial = snapshot_ids(metadata, remote)
         sql(db, f"""
             CREATE SERVER pub_live FOREIGN DATA WRAPPER lakehouse_fdw
               OPTIONS (endpoint 'http://localhost:8181/catalog', warehouse 'smoke',
@@ -156,10 +158,10 @@ def live_legacy(db):
         assert sql(db, "SELECT lakehouse.publish_staged('mixed')") == "0"
         assert sql(db, f"SELECT count(*) FROM {SEG} WHERE seg_id=27 AND NOT published") == "1"
         assert trino(f"SELECT id FROM {table} ORDER BY id") == "42"
-        after = set(trino(snapshot_query).splitlines())
         reported = sql(db, f"SELECT published_snapshot_id FROM {SEG} "
                        "WHERE relid='mixed'::regclass AND published")
-        assert after - initial == {reported} and initial <= after, (initial, after, reported)
+        after = observe(route, remote, int(reported))
+        assert int(reported) not in initial and after == initial | {int(reported)}
         print("legacy: staged=2 published=1 bound_pending=1 stale=40001 Trino=[42] new_snapshots=1")
     finally:
         trino(f"DROP TABLE IF EXISTS {table}; DROP SCHEMA iceberg.{ns}")

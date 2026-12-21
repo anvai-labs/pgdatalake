@@ -343,6 +343,19 @@ Provider tests check wrong target, wrong purpose and expiry before I/O, and conf
 
 The [joined fixture](../../../src/test/lakehouse/fixtures/bound-publication-restart.py) now covers both barriers with its test adapter. In the first case a procedure in the disposable database calls the original authorization procedure and terminates its own backend after the nested COMMIT. The caller loses the PostgreSQL connection before the outer CALL can acknowledge success. Qualification independently reads the source and intent WAL commit records, compares the retained request bytes before and after immediate restart, and checks the current catalog head and Trino rows. Preparation may already have created files. The zero count measures catalog commit POSTs.
 
+**2026-12-21. Publication verification.** The claim and restart fixtures
+read the snapshot set directly from Iceberg REST table metadata (§8.5 of
+[RULES](../RULES.md)). Capture the actual starting set, including any
+snapshot created for an empty table. Reuse its route and table UUID. After
+each publication or recovery barrier, reload the table outside the fault
+proxy and check the UUID, exact head and complete set of integer snapshot
+IDs. Reject a failed reload or duplicate IDs. An earlier metadata response
+must never stand in for a new observation. Keep Trino's independent row
+reads at the old and proposed pins, and its legacy append read. This
+changes the verification client only. Worker requests, fault boundaries
+and ledger assertions are unchanged.
+
+
 A scheduler with a lookup-only wake calls `reconcile_publication(ledger, operation, lookup)`. Its lookup callback receives the original claim and retained request. An unsent operation returns `None` without ownership acquisition or remote I/O. A completed operation returns its local receipt. A reserved operation takes a generation, rechecks the same immutable attempt, and can finalize only on matching acceptance. Only a separately admitted send job uses `drive_publication` to prepare. Both entry points reject an observed reservation that changes or disappears during ownership transfer. Real credential resolution and the native scheduler must reproduce both fault barriers before their receipts can enable the managed overlay. Publisher wake cadence, promoted-primary recovery and external visibility deadlines keep their own gates.
 
 ### A lost tail on a bound table

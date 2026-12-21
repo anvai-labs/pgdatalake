@@ -3,7 +3,6 @@
 import argparse
 from concurrent.futures import ThreadPoolExecutor
 import hashlib
-import http.client
 import json
 import os
 import subprocess
@@ -13,6 +12,7 @@ import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
+from publication_inventory import catalog_request, enrolled_metadata, observe, snapshot_ids
 from publication_fixture import HDR, MEM, SEG, claim, sql
 
 
@@ -21,27 +21,6 @@ def trino(statement):
         ["docker", "exec", os.getenv("TRINO_CONTAINER", "pgdatalake-trino-1"),
          "trino", "--output-format", "TSV", "--execute", statement],
         text=True, timeout=90).strip()
-
-
-def catalog_request(method, path, body=b"", headers=None):
-    upstream = http.client.HTTPConnection("127.0.0.1", 8181, timeout=15)
-    try:
-        upstream.request(method, path, body, headers or {})
-        reply = upstream.getresponse()
-        return reply.status, reply.read()
-    finally:
-        upstream.close()
-
-
-def enrolled_metadata(namespace):
-    status, body = catalog_request("GET", "/catalog/v1/config?warehouse=smoke")
-    assert status == 200, (status, body)
-    config = json.loads(body)
-    prefix = (config["defaults"] | config["overrides"])["prefix"]
-    route = f"/catalog/v1/{prefix}/namespaces/{namespace}/tables/events"
-    status, body = catalog_request("GET", route)
-    assert status == 200, (status, body)
-    return route, body, json.loads(body)["metadata"]
 
 
 def approved_target(namespace, endpoint, prefix, authority, table, root, binding, incarnation):
@@ -144,9 +123,8 @@ def run(db, namespace, data, worker, reply_loss, capture_adapter, admitted_trans
     route, old_reply, metadata = enrolled_metadata(namespace)
     parent = int(metadata["current-snapshot-id"])
     authority, remote, operation = str(uuid.uuid4()), metadata["table-uuid"], str(uuid.uuid4())
-    snaps = f'SELECT snapshot_id FROM iceberg.{namespace}."events$snapshots"'
-    initial_snapshots = set(trino(snaps).splitlines())
-    assert str(parent) in initial_snapshots
+    initial_snapshots = snapshot_ids(metadata, remote)
+    assert parent in initial_snapshots
 
     binding, incarnation = str(uuid.uuid4()), str(uuid.uuid4())
     role = f"{db}_writer"
@@ -454,9 +432,7 @@ def run(db, namespace, data, worker, reply_loss, capture_adapter, admitted_trans
                 sql(db, managed_claim(next_operation, late), error="40001")
                 assert not posts and set(requests) == {route}
                 assert catalog_auth[restart_requests:] == [("GET", "Bearer fixture-lookup")] * 3
-                assert set(trino(snaps).splitlines()) == initial_snapshots
-                _, _, head = enrolled_metadata(namespace)
-                assert head["current-snapshot-id"] == parent
+                assert observe(route, remote, parent) == initial_snapshots
                 rows = trino(f"SELECT id FROM {table} FOR VERSION AS OF {parent} ORDER BY id")
                 assert rows == "10"
                 print(json.dumps({
@@ -522,7 +498,7 @@ def run(db, namespace, data, worker, reply_loss, capture_adapter, admitted_trans
                                f"WHERE operation_id='{next_operation}'") == "0"
             else:
                 assert claim_member(next_operation, late), "late row was not claimable"
-            assert set(trino(snaps).splitlines()) == initial_snapshots | {str(proposed_snapshot)}
+            assert observe(route, remote, proposed_snapshot) == initial_snapshots | {proposed_snapshot}
             assert trino(f"SELECT id FROM {table} FOR VERSION AS OF {parent} ORDER BY id") == "10"
             assert trino(f"SELECT id FROM {table} FOR VERSION AS OF {proposed_snapshot} ORDER BY id") == "10\n20"
             if admitted_transport:
@@ -555,7 +531,7 @@ def run(db, namespace, data, worker, reply_loss, capture_adapter, admitted_trans
                                f"WHERE operation_id='{operation}'") == str(proposed_snapshot)
                 assert sql(db, f"SELECT published_snapshot_id FROM {SEG} "
                                f"WHERE seg_id={first}") == str(proposed_snapshot)
-                assert set(trino(snaps).splitlines()) == initial_snapshots | {str(proposed_snapshot)}
+                assert observe(route, remote, proposed_snapshot) == initial_snapshots | {proposed_snapshot}
                 # The reference ledger honours a recorded hold (04b, stage 2).
                 # The tail took the late member's claim with it, so claim the
                 # member again. With a hold recorded on that claim, the worker
