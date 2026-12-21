@@ -242,6 +242,7 @@ class ReadPlanningAstTest(unittest.TestCase):
                                    ('startup_cost', 'ADDRESS(cost.startup_cost)'),
                                    ('total_cost', '&pointer->total_cost'),
                                    ('total_cost', '&FIELD(cost)'),
+                                   ('total_cost', '&__real__ cost.total_cost'),
                                    ('startup_cost', '&_Generic(0, int: cost.startup_cost)')):
                 with self.subTest(face=face, address=address):
                     tail = ('\n#include "address.h"\nextern void tweak(Cost *);\n'
@@ -261,7 +262,8 @@ class ReadPlanningAstTest(unittest.TestCase):
         tail = ('\nstruct Other { Cost total_cost; };\nextern void inspect(Cost *);\n'
                 'void\nprobe(struct Other *other)\n{\n'
                 ' struct LakehouseReadCost { Cost total_cost; } local;\n'
-                ' inspect(&other->total_cost);\n inspect(&local.total_cost);\n}\n')
+                ' inspect(&other->total_cost);\n inspect(&local.total_cost);\n'
+                ' inspect(&__real__ other->total_cost);\n}\n')
         for face, source in (('managed_scan.c', MANAGED), ('fdw_plan.c', FDW)):
             with self.subTest(face=face):
                 self.assertEqual(self.check(face, source + tail), [])

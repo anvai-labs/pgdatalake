@@ -57,6 +57,7 @@ MODEL_HEADER = "read_planning.h"
 COST_TYPE = "LakehouseReadCost"
 # CXUnaryOperatorKind in clang-c/Index.h (libclang 18.1.1).
 UNARY_ADDRESS_OF = 5
+UNARY_REAL = 11
 UNARY_EXTENSION = 13
 FOREIGN_PATH = "create_foreignscan_path"
 # Flags of GCC's command line that clang's parser rejects or need not see.
@@ -329,7 +330,10 @@ class Face:
     def address_operand(self, cursor, unary_kind):
         operand = self.unwrap(next(iter(cursor.get_children()), None))
         while operand is not None:
-            if operand.kind == self.kind.UNARY_OPERATOR and unary_kind(operand) == UNARY_EXTENSION:
+            if (operand.kind == self.kind.UNARY_OPERATOR
+                    and unary_kind(operand) in (UNARY_REAL, UNARY_EXTENSION)):
+                # In a valid address expression __real__ preserves the
+                # underlying lvalue (the model's Cost is a real scalar).
                 operand = self.unwrap(next(iter(operand.get_children()), None))
             elif operand.kind == self.kind.GENERIC_SELECTION_EXPR:
                 children = list(operand.get_children())
