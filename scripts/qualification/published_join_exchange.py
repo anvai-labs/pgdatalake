@@ -16,10 +16,25 @@ import published_join as join
 from published_join_admission import MIB, Budget, Refused, checked
 from published_join_resources import ScratchCleanupFailure, WorkerDrainFailure
 
+__all__ = [
+    "MIB",
+    "Budget",
+    "FrameCapacity",
+    "Refused",
+    "admitted",
+    "exchange",
+    "records",
+    "transfer",
+]
+
 _REQUEST = Struct(">4s32s32sIQQI")
 _HEADER = Struct(">4s32sI")
 _GROUP = Struct(">qqq16s")
 _NONE = 2**64 - 1
+
+
+class FrameCapacity(RuntimeError):
+    """An admitted attempt ran out of retention credit. Reconcile its epoch."""
 
 
 def request(binding, ordinal, file, limit):
@@ -130,7 +145,7 @@ class Frames:
                     raise OSError("short scratch write")
                 self._index[ordinal] = offset, size
             else:
-                raise Refused("frame credits exhausted")
+                raise FrameCapacity("frame credits exhausted")
 
     def fold(self, requests, keys):
         if set(self._index) != set(range(len(requests))):

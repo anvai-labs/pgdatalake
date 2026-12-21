@@ -49,6 +49,7 @@ class ExchangeTests(TestCase):
             list(ex.records(ex.request(b"b" * 32, 0, self.case.files[0], 3), self.good))
 
     def test_credits_and_recheck_scratch(self):
+        self.assertFalse(issubclass(ex.FrameCapacity, ex.Refused))
         for resident, scratch in [(len(self.good), 0), (0, len(self.good))]:
             with ex.Frames(resident, scratch) as store:
                 with self.assertRaises(ValueError):
@@ -64,7 +65,7 @@ class ExchangeTests(TestCase):
                     store.file.write(b"x")
                     with self.assertRaises(ValueError):
                         store.fold((self.req,), self.case.keys)
-        with ex.Frames(0, len(self.good) - 1) as store, self.assertRaises(ex.Refused):
+        with ex.Frames(0, len(self.good) - 1) as store, self.assertRaises(ex.FrameCapacity):
             store.put(self.req, self.good)
 
     def test_no_launch_on_refusal_and_failures_release(self):

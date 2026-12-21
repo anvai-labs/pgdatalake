@@ -592,3 +592,8 @@ releasing the barrier. A constructor failure may occur after child creation.
 Without a confirmed exit quarantine the full reservation for the remaining
 measurement. Do not run fallible final metrics on this path. The supervisor
 must abandon the trial and reconcile any outstanding processes separately.
+
+Admission and retry (2026-12-20). Refused means no reservation or work.
+FrameCapacity means a started attempt lacked frame or scratch credit.
+Drain it and reconcile its ledger epoch before retrying. Retrying the old
+claim as if admission failed must not succeed.
