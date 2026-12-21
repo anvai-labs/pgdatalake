@@ -1154,6 +1154,8 @@ def check_face(name, code, problems, model_names):
     for match in re.finditer(rf"\b{MODEL}\s*\(", code):
         if match.start() and ('A' + code[match.start() - 1]).isidentifier():
             continue
+        if follows_member_selector(selector_source, match.start()):
+            continue  # A selected callback is not the shared model function.
         args = call_arguments(code, match.start())
         line = line_of(code, match.start())
         rows = re.fullmatch(r"(\w+)->rows", args[0]) if args else None

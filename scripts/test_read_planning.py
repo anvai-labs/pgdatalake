@@ -235,6 +235,29 @@ class ReadPlanningGuardTest(unittest.TestCase):
                 built + "\tcpath = make_path(root, rel, cost);\n"))
             self.assert_flagged("builds a LakehouseReadCost by hand")
 
+    def test_member_callback_named_like_the_model_is_not_a_model_call(self):
+        helper = ('\nstruct Hooks { int (*lakehouse_read_cost)(int); };\nvoid\n'
+                  'probe(struct Hooks hooks, struct Hooks *ref)\n{\n %s\n}\n')
+        for face, source in (('managed_scan.c', MANAGED), ('fdw_plan.c', FDW)):
+            for call in ('hooks.lakehouse_read_cost(1);', 'hooks. lakehouse_read_cost(1);',
+                         'ref->\n lakehouse_read_cost(1);'):
+                with self.subTest(face=face, call=call):
+                    self.write(face, source + helper % call)
+                    problems = self.problems()
+                    self.write(face, source)
+                    self.assertEqual(problems, [])
+
+    def test_only_a_proven_member_selector_can_exclude_model_argument_checks(self):
+        helper = ('\nstruct Hooks { LakehouseReadCost (*lakehouse_read_cost)(double, double); };\n'
+                  'void\nprobe(RelOptInfo *rel, struct Hooks hooks, int n)\n{\n %s\n}\n')
+        call = 'lakehouse_read_cost(rel->rows + 1, rel->pages)'
+        for expr in (f'(void) {call};', f'(void) (n-->{call}.total_cost);',
+                     f'(void)\n#if MEMBER\n hooks.\n#endif\n {call};',
+                     f'#define UNUSED_SELECTOR ->\n (void) {call};'):
+            with self.subTest(expr=expr):
+                self.write('managed_scan.c', MANAGED + helper % expr)
+                self.assert_flagged('not a relation\'s own x->rows and x->pages')
+
     def test_the_model_prices_a_relations_own_rows_and_pages(self):
         for call in ("lakehouse_read_cost(rel->rows * 0.9, rel->pages)",
                      "lakehouse_read_cost(rel->rows, rel->pages / 2)",

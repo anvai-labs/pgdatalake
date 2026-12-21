@@ -5,7 +5,7 @@
   "cases": {
     "member": {
       "reason": "A fixture member shares the pricing function name without invoking it.",
-      "status": "deferred",
+      "status": "promoted",
       "edits": [
         {
           "file": "managed_scan.c",
