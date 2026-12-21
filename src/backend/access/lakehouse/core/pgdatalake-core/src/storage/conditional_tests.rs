@@ -311,3 +311,36 @@ fn exact_parquet_body_fits_one_resident_file() {
     // Allow half a file of headroom for runtime overhead, never a second file.
     assert!(growth < 48 * 1024);
 }
+
+#[test]
+fn exact_parquet_body_requires_a_whole_response() {
+    let server = Server::http("127.0.0.1:0").unwrap();
+    let io = open_bound_fixture(format!("http://{}", server.server_addr()));
+    let responder = std::thread::spawn(move || {
+        for (status, range) in [
+            (200, None),
+            (206, Some("bytes 0-7/9")),
+            (200, Some("bytes 0-7/9")),
+        ] {
+            let req = server
+                .recv_timeout(Duration::from_secs(4))
+                .unwrap()
+                .unwrap();
+            assert_eq!(req.method(), &Method::Get);
+            assert!(!req.headers().iter().any(|h| h.field.equiv("range")));
+            req.respond(range_response(status, range, "abcdefgh"))
+                .unwrap();
+        }
+    });
+    let read = || io.get_parquet_bytes_exact("table/data.parquet", 8, None);
+    assert_eq!(read().unwrap(), b"abcdefgh");
+    let partial = read();
+    let contradictory = read();
+    responder.join().unwrap();
+    for result in [partial, contradictory] {
+        assert!(
+            matches!(result, Err(super::StorageError::Precondition(_))),
+            "{result:?}"
+        );
+    }
+}

@@ -377,3 +377,9 @@ delivery. Cancellation ends the wait on the caller's thread. Return one
 interruption and then EOF. Opening the manifest precedes the scan and
 retains its own deadline. Local synchronous reads and CPU work observe
 cancellation at cooperative boundaries.
+
+For an exact remote Parquet body, require a single whole HTTP response
+(200 without Content-Range) through the existing transport proof. A 206
+can return the original digest and length as a prefix of a larger object.
+Reject it before decoding, without an extra HEAD. A local file has no
+HTTP envelope and still requires its full length and the pinned bytes.

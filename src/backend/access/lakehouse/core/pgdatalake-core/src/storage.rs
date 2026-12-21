@@ -1016,6 +1016,11 @@ impl StorageIo {
             ..Default::default()
         };
         let checked = proof.is_some();
+        // For exact Parquet a 206 can disguise a valid prefix as a whole
+        // file. Require the same HTTP proof as a recorded manifest, with
+        // a local exception only for a real file payload.
+        let exact_parquet = expected.is_some() && !checked;
+        let proof = proof.or_else(|| exact_parquet.then(SingleResponse::default));
         if let Some(permit) = &proof {
             opts.extensions.insert(permit.clone());
         }
@@ -1025,12 +1030,14 @@ impl StorageIo {
         )
         .await
         .map_err(StorageError::from_provider_read)?;
-        if proof.is_some_and(|permit| !permit.observed())
-            || ((checked || expected.is_some()) && response.range != (0..response.meta.size))
+        let local_file =
+            exact_parquet && matches!(&response.payload, object_store::GetResultPayload::File(..));
+        if (!local_file && proof.as_ref().is_some_and(|permit| !permit.observed()))
+            || (proof.is_some() && response.range != (0..response.meta.size))
             || expected.is_some_and(|n| response.meta.size != n)
         {
             return Err(StorageError::Precondition(
-                "incomplete whole metadata response".into(),
+                "incomplete whole object response".into(),
             ));
         }
         let meta = ObjectMetadata {
