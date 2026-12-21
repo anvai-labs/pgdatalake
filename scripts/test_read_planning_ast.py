@@ -153,6 +153,37 @@ class ReadPlanningAstTest(unittest.TestCase):
         self.assertEqual(self.check("managed_scan.c", MANAGED), [])
         self.assertEqual(self.check("fdw_plan.c", FDW), [])
 
+    def test_write_operator_supplied_by_an_include_or_macro(self):
+        helper = '\nvoid\nprobe(Path *p, LakehouseReadCost cost)\n{\n%s\n}\n'
+        for face, source in (('managed_scan.c', MANAGED), ('fdw_plan.c', FDW)):
+            cases = (
+                ('p->total_cost\n#include "op.h"\n42;', '=', 'sets total_cost from a value'),
+                ('p->total_cost\n#include "op.h"\n1;', '+=', "changes total_cost with '+='"),
+                ('#define SET_COST =\n p->total_cost SET_COST 42;', '', 'sets total_cost from a value'),
+                ('#define INCREMENT(x) ++(x)\n INCREMENT(p->total_cost);', '', "changes total_cost with '++'"),
+            )
+            for statement, operator, fragment in cases:
+                with self.subTest(face=face, statement=statement):
+                    self.assert_flagged(self.check(face, source + helper % statement, {'op.h': operator + '\n'}),
+                                        fragment)
+            with self.subTest(face=face, correct_model_assignment=True):
+                statement = 'p->total_cost\n#include "op.h"\ncost.total_cost;'
+                self.assertEqual(self.check(face, source + helper % statement, {'op.h': '=\n'}), [])
+            with self.subTest(face=face, read_only_comparison=True):
+                statement = '(void)(p->total_cost\n#include "op.h"\n42);'
+                self.assertEqual(self.check(face, source + helper % statement, {'op.h': '>\n'}), [])
+                statement = '#define COMPARE >\n (void)(p->total_cost COMPARE 42);'
+                self.assertEqual(self.check(face, source + helper % statement), [])
+
+    def test_ast_compound_operators_keep_their_diagnostic_spellings(self):
+        operators = ('*=', '/=', '%=', '+=', '-=', '<<=', '>>=', '&=', '^=', '|=')
+        writes = ''.join(f' p->total_cost {operator} 1;\n' for operator in operators)
+        helper = '\nstruct ProbeCost { int total_cost; };\nvoid\nprobe(struct ProbeCost *p)\n{\n' + writes + '}\n'
+        problems = self.check('managed_scan.c', MANAGED + helper)
+        self.assertEqual(len(problems), len(operators))
+        for operator in operators:
+            self.assert_flagged(problems, f"changes total_cost with '{operator}'")
+
     def test_direct_rule_violations(self):
         cases = {
             PRICE_WRITE: ("\t\tpath->total_cost = 42;\n", "sets total_cost from a value"),

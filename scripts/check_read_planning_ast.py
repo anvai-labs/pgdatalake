@@ -40,7 +40,6 @@ import argparse
 from ctypes import c_uint
 import json
 import os
-import re
 from pathlib import Path
 import shlex
 import shutil
@@ -59,11 +58,12 @@ COST_TYPE = "LakehouseReadCost"
 UNARY_ADDRESS_OF = 5
 UNARY_REAL = 11
 UNARY_EXTENSION = 13
+UNARY_WRITE_OPS = {1: "++", 2: "--", 3: "++", 4: "--"}
+# CXBinaryOperatorKind in the same header: Assign, then the compound writes.
+BINARY_ASSIGN = 22
+COMPOUND_WRITE_OPS = dict(enumerate(("*=", "/=", "%=", "+=", "-=", "<<=", ">>=", "&=", "^=", "|="), 23))
 FOREIGN_PATH = "create_foreignscan_path"
 # Flags of GCC's command line that clang's parser rejects or need not see.
-# An assignment operator after optional blanks, comments and splices.
-# Matched on bytes: clang's offsets count bytes, not characters.
-OPERATOR = re.compile(rb"(?:\s|\\\n|/\*.*?\*/|//[^\n]*\n)*(<<=|>>=|[-+*/%&|^]=|=(?!=))", re.S)
 DROP_FLAGS = {"-c", "-MD", "-fpch-deps"}
 DROP_WITH_VALUE = {"-o", "-MF", "-MQ", "-MT"}
 
@@ -83,10 +83,12 @@ def bindings():
         return None, f"libclang not loadable ({error})"
     try:
         unary = cindex.conf.lib.clang_getCursorUnaryOperatorKind
+        binary = cindex.conf.lib.clang_getCursorBinaryOperatorKind
     except AttributeError:
-        return None, "libclang lacks the unary operator API (use the pinned libclang)"
-    unary.argtypes = [cindex.Cursor]
-    unary.restype = c_uint
+        return None, "libclang lacks the cursor operator API (use the pinned libclang)"
+    for operator in (unary, binary):
+        operator.argtypes = [cindex.Cursor]
+        operator.restype = c_uint
     return cindex, None
 
 
@@ -166,56 +168,29 @@ class Face:
         declaration = type_.get_canonical().get_declaration()
         return declaration.spelling == COST_TYPE and self.declared_in_model(declaration)
 
-    def operator(self, cursor):
-        """The operator token of an assignment or increment, or None when the
-        expression comes from a macro body and its tokens are not at hand."""
-        children = list(cursor.get_children())
-        tokens = list(cursor.get_tokens())
-        if cursor.kind == self.kind.UNARY_OPERATOR:
-            spellings = [token.spelling for token in tokens]
-            for candidate in ("++", "--"):
-                if spellings[:1] == [candidate] or spellings[-1:] == [candidate]:
-                    return candidate
-            return None
-        if not children:
-            return None
-        # Read the operator from the face's text right after the target; an
-        # include or a macro may supply the value, but not the operator here.
-        end = children[0].extent.end
-        if end.file is None or self.real(end.file.name) != self.path:
-            return None
-        found = OPERATOR.match(self.source(), end.offset)
-        return found.group(1).decode() if found else ""
-
-    def source(self):
-        if not hasattr(self, "_source"):
-            self._source = Path(self.path).read_bytes()
-        return self._source
-
     def writes(self, root):
-        """(target, operator, value, cursor) for each assignment or increment
-        under `root`; value is None for increments and compound operators."""
+        """Yield (target, operator, value, cursor), using the parsed operator
+        even when an include fragment or macro supplied its spelling."""
+        unary = self.ci.conf.lib.clang_getCursorUnaryOperatorKind
+        binary = self.ci.conf.lib.clang_getCursorBinaryOperatorKind
         for cursor in root.walk_preorder():
-            if not self.in_face(cursor):
+            kind = cursor.kind
+            if kind not in (self.kind.BINARY_OPERATOR, self.kind.COMPOUND_ASSIGNMENT_OPERATOR,
+                            self.kind.UNARY_OPERATOR) or not self.in_face(cursor):
                 continue
-            children = list(cursor.get_children())
-            if cursor.kind == self.kind.BINARY_OPERATOR and len(children) == 2:
-                op = self.operator(cursor)
-                # None: the operator came from a macro body, so judge any cost
-                # member it touches; "": not an assignment.
-                if op == "=" or (op is None and self.mentions_cost_field(children[0])):
-                    yield children[0], op or "a macro's write", children[1], cursor
-            elif cursor.kind == self.kind.COMPOUND_ASSIGNMENT_OPERATOR and children:
-                yield children[0], self.operator(cursor) or "compound", None, cursor
-            elif cursor.kind == self.kind.UNARY_OPERATOR and children:
-                op = self.operator(cursor)
-                if op in ("++", "--"):
-                    yield children[0], op, None, cursor
-
-    def mentions_cost_field(self, cursor):
-        target = self.unwrap(cursor)
-        return target is not None and target.kind == self.kind.MEMBER_REF_EXPR and \
-            target.spelling in COST_FIELDS
+            if kind == self.kind.BINARY_OPERATOR:
+                if binary(cursor) != BINARY_ASSIGN:
+                    continue
+                children = list(cursor.get_children())
+                if len(children) == 2:
+                    yield children[0], "=", children[1], cursor
+            else:
+                op = (UNARY_WRITE_OPS.get(unary(cursor)) if kind == self.kind.UNARY_OPERATOR
+                      else COMPOUND_WRITE_OPS.get(binary(cursor), "compound"))
+                if op:
+                    target = next(iter(cursor.get_children()), None)
+                    if target is not None:
+                        yield target, op, None, cursor
 
     def member(self, cursor):
         """(field name, record name, base expression) of a member access."""
