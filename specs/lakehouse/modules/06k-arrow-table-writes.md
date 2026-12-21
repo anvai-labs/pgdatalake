@@ -95,6 +95,28 @@ quota. No thread calls into PostgreSQL outside its backend main thread.
 Cancellation stops admission, joins producers and sinks, aborts uncommitted
 uploads when safe and releases every credit.
 
+## Durability follows the target
+
+For a table whose authoritative state is the Iceberg snapshot, write
+Parquet objects directly, then manifests, a manifest list and table
+metadata through the authorized publisher. The conditional catalog
+transition is the durability and visibility boundary for the operation.
+Do not replay result rows through a database WAL, a local staging table
+or a client. A compact durable operation record may still be needed
+to identify retries and reconcile lost replies. The catalog and host
+can log their own metadata. This design makes no zero-WAL claim for
+those services.
+
+Choose the route by target authority and transaction obligations before
+scanning. SQL spelling or a Parquet layout is insufficient. A managed
+table with an authoritative local delta, row history, indexes or staged
+cut keeps its existing transaction and recovery path. Reject a direct
+export when those obligations cannot be satisfied. Do not dual-write
+the same rows to independent authorities. Test that direct operations
+submit zero row mutations and still recover after acknowledgement loss,
+and that the same SELECT into a WAL-required table keeps its durability
+contract.
+
 ## One visibility decision
 
 | Action | Frozen condition | Success |
