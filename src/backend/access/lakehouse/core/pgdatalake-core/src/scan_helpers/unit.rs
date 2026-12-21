@@ -1,4 +1,4 @@
-//! One file per call, with a private cursor. The pool will own scheduling,
+//! One file per call, with a private cursor. The pool owns scheduling,
 //! backpressure and joining. No thread is started by this module.
 
 use crate::read_binding::{PreparedReadPlan, ReadTaskOptions, TaskOpenError};
@@ -22,6 +22,10 @@ pub(crate) enum UnitError {
     Cancelled,
     Task(TaskOpenError),
     Panicked,
+    InvalidLimits,
+    Start(std::io::ErrorKind),
+    ByteOverflow,
+    BatchTooLarge { bytes: usize, limit: usize },
 }
 
 impl From<TaskOpenError> for UnitError {
@@ -72,6 +76,14 @@ impl HelperPlan {
             },
             token,
         })
+    }
+
+    pub(super) fn file_count(&self) -> usize {
+        self.read.plan().tasks.len()
+    }
+
+    pub(super) fn token(&self) -> &ReadCancellation {
+        &self.token
     }
 
     pub(crate) fn run_file(

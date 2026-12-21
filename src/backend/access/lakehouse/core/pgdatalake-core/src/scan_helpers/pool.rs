@@ -1,0 +1,310 @@
+//! One scan owns the threads and the receiving end. Worker i owns file i
+//! and then every width-th file. Its lane cannot be reused until the
+//! consumer has drained the previous file, including its end marker.
+use super::{FileBatch, HelperPlan, UnitError};
+use crate::storage::ReadCancellation;
+use std::collections::{HashSet, VecDeque};
+use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::thread::{self, JoinHandle};
+use std::time::Duration;
+
+mod tests;
+
+impl FileBatch {
+    /// Charge retained buffers, including the backing of a sliced array.
+    /// Repeated projections of the same array share one charge.
+    fn charge(&self) -> Result<usize, UnitError> {
+        let mut seen = HashSet::new();
+        let mut bytes = self
+            .live_idx
+            .capacity()
+            .checked_mul(size_of::<u32>())
+            .ok_or(UnitError::ByteOverflow)?;
+        let mut columns = HashSet::new();
+        for column in self.data.columns() {
+            if !columns.insert(Arc::as_ptr(column).cast::<()>()) {
+                continue;
+            }
+            // Arrow's to_data() can omit a retained validity bitmap when
+            // the slice has no nulls. Ask the live array for its bitmap.
+            // For children use Arrow's recursive live-array accounting,
+            // even if siblings conservatively charge a shared buffer twice.
+            let data = column.to_data();
+            if !data.child_data().is_empty() {
+                bytes = bytes
+                    .checked_add(column.get_buffer_memory_size())
+                    .ok_or(UnitError::ByteOverflow)?;
+                continue;
+            }
+            let validity = column.nulls().map(arrow::buffer::NullBuffer::buffer);
+            for buffer in data.buffers().iter().chain(validity) {
+                let extent = buffer
+                    .ptr_offset()
+                    .checked_add(buffer.len())
+                    .ok_or(UnitError::ByteOverflow)?;
+                let capacity = buffer.capacity().max(extent);
+                if seen.insert((buffer.data_ptr(), capacity)) {
+                    bytes = bytes.checked_add(capacity).ok_or(UnitError::ByteOverflow)?;
+                }
+            }
+        }
+        Ok(bytes)
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct Limits {
+    pub(crate) workers: usize,
+    pub(crate) batches: usize,
+    pub(crate) bytes: usize,
+}
+
+#[derive(Default)]
+struct Lane {
+    queue: VecDeque<(FileBatch, usize)>,
+    bytes: usize,
+    done: bool,
+}
+
+struct State {
+    ready: bool,
+    lanes: Vec<Lane>,
+    failure: Option<UnitError>,
+    blocked: usize,
+}
+
+struct Shared {
+    state: Mutex<State>,
+    changed: Condvar,
+    token: ReadCancellation,
+    max_batches: usize,
+    max_bytes: usize,
+}
+
+impl Shared {
+    fn lock(&self) -> MutexGuard<'_, State> {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    // A caller may cancel the storage token directly, without a notification.
+    fn wait<'a>(&self, state: MutexGuard<'a, State>) -> MutexGuard<'a, State> {
+        self.changed
+            .wait_timeout(state, Duration::from_millis(10))
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .0
+    }
+
+    fn fail(&self, error: UnitError) {
+        let mut state = self.lock();
+        if !self.token.is_cancelled() {
+            state.failure = Some(error);
+            self.token.cancel();
+        }
+        self.changed.notify_all();
+    }
+
+    fn send(&self, index: usize, batch: FileBatch) -> Result<(), UnitError> {
+        let bytes = batch.charge()?;
+        if bytes > self.max_bytes {
+            return Err(UnitError::BatchTooLarge {
+                bytes,
+                limit: self.max_bytes,
+            });
+        }
+        let full = |lane: &Lane| {
+            lane.queue.len() >= self.max_batches || bytes > self.max_bytes - lane.bytes
+        };
+        let mut state = self.lock();
+        if full(&state.lanes[index]) {
+            state.blocked += 1;
+            self.changed.notify_all();
+            while !self.token.is_cancelled() && full(&state.lanes[index]) {
+                state = self.wait(state);
+            }
+            state.blocked -= 1;
+        }
+        self.token.check()?;
+        let lane = &mut state.lanes[index];
+        lane.bytes += bytes;
+        lane.queue.push_back((batch, bytes));
+        self.changed.notify_all();
+        Ok(())
+    }
+
+    fn receive(&self, index: usize) -> Result<Option<FileBatch>, UnitError> {
+        let mut state = self.lock();
+        loop {
+            self.token.check()?;
+            let lane = &mut state.lanes[index];
+            if let Some((batch, bytes)) = lane.queue.pop_front() {
+                lane.bytes -= bytes;
+                self.changed.notify_all();
+                return Ok(Some(batch));
+            }
+            if lane.done {
+                lane.done = false;
+                self.changed.notify_all();
+                return Ok(None);
+            }
+            state = self.wait(state);
+        }
+    }
+
+    fn work(
+        &self,
+        index: usize,
+        width: usize,
+        files: usize,
+        run: &impl Fn(u64, Sink<'_>) -> Result<(), UnitError>,
+    ) -> Result<(), UnitError> {
+        for file in (index..files).step_by(width) {
+            let mut state = self.lock();
+            while !state.ready || state.lanes[index].done {
+                self.token.check()?;
+                state = self.wait(state);
+            }
+            self.token.check()?;
+            drop(state);
+            run(file as u64, &mut |batch| self.send(index, batch))?;
+            self.lock().lanes[index].done = true;
+            self.changed.notify_all();
+        }
+        Ok(())
+    }
+}
+
+type Sink<'a> = &'a mut dyn FnMut(FileBatch) -> Result<(), UnitError>;
+type Worker = Box<dyn FnOnce() + Send>;
+
+fn spawn(worker: Worker) -> std::io::Result<JoinHandle<()>> {
+    thread::Builder::new().spawn(worker)
+}
+
+pub(crate) struct ScanPool {
+    shared: Arc<Shared>,
+    handles: Vec<JoinHandle<()>>,
+    next_file: usize,
+    files: usize,
+}
+
+impl ScanPool {
+    /// Start on first demand. No helper opens a file until all threads start.
+    pub(crate) fn start(plan: HelperPlan, limits: Limits) -> Result<Self, UnitError> {
+        Self::launch(
+            plan.file_count(),
+            plan.token().clone(),
+            limits,
+            move |file, emit| plan.run_file(file, emit),
+            spawn,
+        )
+    }
+
+    fn launch(
+        files: usize,
+        token: ReadCancellation,
+        limits: Limits,
+        run: impl Fn(u64, Sink<'_>) -> Result<(), UnitError> + Send + Sync + 'static,
+        mut start: impl FnMut(Worker) -> std::io::Result<JoinHandle<()>>,
+    ) -> Result<Self, UnitError> {
+        token.check()?;
+        if limits.workers == 0 || limits.batches == 0 || limits.bytes == 0 {
+            return Err(UnitError::InvalidLimits);
+        }
+        // Reserve both slots and bytes for the head even when later files
+        // finish first. Round down so the sum never exceeds the scan limit.
+        let width = files
+            .min(limits.workers)
+            .min(limits.batches)
+            .min(limits.bytes);
+        let shared = Arc::new(Shared {
+            state: Mutex::new(State {
+                ready: false,
+                lanes: (0..width).map(|_| Lane::default()).collect(),
+                failure: None,
+                blocked: 0,
+            }),
+            changed: Condvar::new(),
+            token,
+            max_batches: limits.batches / width.max(1),
+            max_bytes: limits.bytes / width.max(1),
+        });
+        let mut pool = Self {
+            shared,
+            handles: Vec::with_capacity(width),
+            next_file: 0,
+            files,
+        };
+        let run = Arc::new(run);
+        for index in 0..width {
+            let shared = pool.shared.clone();
+            let run = run.clone();
+            let worker = move || {
+                let result = catch_unwind(AssertUnwindSafe(|| {
+                    shared.work(index, width, files, run.as_ref())
+                }));
+                if let Err(error) = result.unwrap_or(Err(UnitError::Panicked)) {
+                    shared.fail(error);
+                }
+            };
+            // On partial startup the local pool's Drop joins the earlier threads.
+            let handle = start(Box::new(worker)).map_err(|e| UnitError::Start(e.kind()))?;
+            pool.handles.push(handle);
+        }
+        pool.shared.lock().ready = true;
+        pool.shared.changed.notify_all();
+        Ok(pool)
+    }
+
+    /// Failure is terminal. Join before reporting it, even if another
+    /// producer is waiting on a full lane. Subsequent pulls return EOF.
+    pub(crate) fn next(&mut self) -> Result<Option<FileBatch>, UnitError> {
+        if self.handles.is_empty() {
+            return Ok(None);
+        }
+        while self.next_file < self.files {
+            let index = self.next_file % self.handles.len();
+            match self.shared.receive(index) {
+                Ok(Some(batch)) => return Ok(Some(batch)),
+                Ok(None) => self.next_file += 1,
+                Err(error) => {
+                    self.stop();
+                    return Err(self.shared.lock().failure.take().unwrap_or(error));
+                }
+            }
+        }
+        self.join();
+        // Thread teardown can still panic after publication of the final EOF.
+        self.shared.lock().failure.take().map_or(Ok(None), Err)
+    }
+
+    fn join(&mut self) {
+        for handle in self.handles.drain(..) {
+            if handle.join().is_err() {
+                self.shared.fail(UnitError::Panicked);
+            }
+        }
+    }
+
+    pub(crate) fn stop(&mut self) {
+        if self.handles.is_empty() {
+            return;
+        }
+        self.next_file = self.files;
+        {
+            let _state = self.shared.lock();
+            self.shared.token.cancel();
+            self.shared.changed.notify_all();
+        }
+        self.join();
+        self.shared.lock().lanes.clear();
+    }
+}
+
+impl Drop for ScanPool {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
