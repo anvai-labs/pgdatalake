@@ -355,3 +355,11 @@ recover those annotations from a file's embedded Arrow schema.
 Stop permanently on cancellation, denied access, replacement or schema
 drift. The host owns in-flight callback cancellation and retained batches.
 An empty set issues no load. No listing or table fallback is permitted.
+
+### Pinned manifest input · 2026-12-21
+
+Read a [v1 direct manifest](06e-lake-io-transition.md) only under a
+host-supplied generation, independent pin and limits. Bind the expected
+root before loading any member. Validate the complete ordered inventory
+before decoding data. Part names are derived locally. A manifest cannot
+request another storage route or an arbitrary object name.

@@ -35,11 +35,14 @@ use crate::storage::{StorageError, StorageIo};
 
 mod coalescing;
 mod direct;
+pub mod publication;
 pub use anvai_io_plan::direct::{DirectFilePin, DirectInventory, DirectLimits, DirectPart};
 pub use direct::{DirectParquet, DirectSetReader};
 #[cfg(test)]
 mod direct_tests;
 mod group_ranges;
+#[cfg(all(test, feature = "host-integration"))]
+mod publication_tests;
 
 /// Bound the pull size, independently of compressed range windows and cache entries.
 /// Keep the floor at the small-group coalescer's existing first-pull contract.

@@ -58,19 +58,32 @@ impl StorageIo {
     /// The caller supplies an exclusively owned, complete regular file. The
     /// file position on entry is immaterial. Consume the handle on every exit.
     pub(crate) fn put_file_new(&self, key: &str, file: File) -> Result<(), StorageError> {
+        self.put_file_new_digest(key, file).map(|_| ())
+    }
+
+    /// Return the digest of the exclusively owned upload on acknowledgment.
+    pub(crate) fn put_file_new_digest(
+        &self,
+        key: &str,
+        file: File,
+    ) -> Result<[u8; 32], StorageError> {
         let path = Self::full_path(key);
         let chunks = FileChunks::new(file).map_err(|e| spool_error(&e))?;
-        match self.file_sink.as_deref() {
+        let digest = match self.file_sink.as_deref() {
             Some(FileSink::Local(local)) => put_local(local, &path, chunks, self.read_interrupt()),
             Some(FileSink::S3(store)) => {
                 let mut chunks = chunks;
                 let digest = chunks.digest(self.read_interrupt())?;
-                self.read(put_s3(store, &path, chunks, digest))
+                self.read(put_s3(store, &path, chunks, digest))?;
+                Ok(digest)
             }
             None => Err(StorageError::Config(
                 "this storage handle cannot create files from a spool".into(),
             )),
-        }
+        }?;
+        let mut bytes = [0; 32];
+        bytes.copy_from_slice(digest.as_ref());
+        Ok(bytes)
     }
 }
 
@@ -141,7 +154,8 @@ fn put_local(
     path: &Path,
     chunks: FileChunks,
     interrupt: Option<&super::ReadInterrupt>,
-) -> Result<(), StorageError> {
+) -> Result<Digest, StorageError> {
+    let mut digest = Context::new(&SHA256);
     let destination = local.path_to_filesystem(path)?;
     let parent = destination
         .parent()
@@ -154,9 +168,9 @@ fn put_local(
         if let Some(probe) = interrupt {
             probe.check()?;
         }
-        staged
-            .write_all(&chunk.map_err(|e| spool_error(&e))?)
-            .map_err(|e| spool_error(&e))?;
+        let chunk = chunk.map_err(|e| spool_error(&e))?;
+        digest.update(&chunk);
+        staged.write_all(&chunk).map_err(|e| spool_error(&e))?;
     }
     if let Some(probe) = interrupt {
         probe.check()?;
@@ -168,7 +182,7 @@ fn put_local(
             spool_error(&error.error)
         }
     })?;
-    Ok(())
+    Ok(digest.finish())
 }
 
 async fn put_s3(
