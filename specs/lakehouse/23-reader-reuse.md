@@ -2079,3 +2079,17 @@ now see `ScalarBuffer` for these value arrays. The C view layout is unchanged.
 Validity mapping, widening and unsupported conversions still require work.
 PostgreSQL consumes projected values as Datums in tuple slots. Embedded
 visible batches keep their own compaction and admission accounting.
+
+## REST configuration lifetime (2026-12-20)
+
+Keep the existing USERSET lakehouse.cache_catalog_config switch. Extend
+the existing Rust configuration owner with lakehouse.catalog_config_ttl
+(USERSET, milliseconds, 0 through 600000, default 600000). The earlier
+ten-minute limit remains the ceiling. A server default, session SET and
+transaction SET LOCAL follow PostgreSQL precedence. A changed lifetime
+clears the backend's retained answers, including on rollback or RESET.
+Zero bypasses cross-statement config reuse. A positive lifetime cannot
+turn the Boolean switch on. Statement sharing is still governed by
+lakehouse.reuse_scope. Neither setting skips a new statement's table
+lookup. See [23a](modules/23a-published-inventory.md) for the separate
+published inventory owner and the ten-second qualification policy.

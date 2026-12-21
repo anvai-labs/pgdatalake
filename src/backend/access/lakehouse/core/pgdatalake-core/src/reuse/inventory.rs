@@ -11,17 +11,73 @@ use std::{
     collections::BTreeMap,
     io::{self, Write},
     sync::{Arc, Mutex, MutexGuard},
+    time::{Duration, Instant},
 };
 
 mod cold;
 
 type Key = [u8; 32];
 
+/// Host-selected immutable inventory settings. Zero lifetime or capacity
+/// bypasses reuse. No lifetime exempts an object from fresh validation.
+#[derive(Clone, Copy, Debug, serde::Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct InventoryPolicy {
+    pub enabled: bool,
+    pub ttl_ms: u64,
+    pub max_bytes: u64,
+}
+
+impl Default for InventoryPolicy {
+    fn default() -> Self {
+        static DEFAULTS: std::sync::LazyLock<InventoryPolicy> = std::sync::LazyLock::new(|| {
+            serde_json::from_str(include_str!("inventory_defaults.json"))
+                .expect("bundled inventory policy")
+        });
+        *DEFAULTS
+    }
+}
+
+impl InventoryPolicy {
+    /// Apply one layer of preferences. Omitted fields inherit. Apply a
+    /// mandatory ceiling only after merging all preference layers.
+    #[must_use]
+    pub fn with_overrides(
+        self,
+        enabled: Option<bool>,
+        ttl_ms: Option<u64>,
+        max_bytes: Option<u64>,
+    ) -> Self {
+        Self {
+            enabled: enabled.unwrap_or(self.enabled),
+            ttl_ms: ttl_ms.unwrap_or(self.ttl_ms),
+            max_bytes: max_bytes.unwrap_or(self.max_bytes),
+        }
+    }
+
+    /// More restrictive settings at any layer win. A caller cannot
+    /// re-enable a disabled parent or enlarge its retention budget.
+    #[must_use]
+    pub fn constrained_by(self, ceiling: Self) -> Self {
+        Self {
+            enabled: self.enabled && ceiling.enabled,
+            ttl_ms: self.ttl_ms.min(ceiling.ttl_ms),
+            max_bytes: self.max_bytes.min(ceiling.max_bytes),
+        }
+    }
+
+    #[must_use]
+    pub fn active(self) -> bool {
+        self.enabled && self.max_bytes > 0 && self.ttl_ms > 0
+    }
+}
+
 /// One independent, in-process budget for published Iceberg inventories.
 /// Share only within a host authorization domain. Clones share capacity.
 #[derive(Clone)]
 pub struct InventoryCache {
     capacity: u64,
+    lifetime: Option<Duration>,
     concurrency: usize,
     cold: Option<Arc<cold::Pool>>,
     probe: ValidationProbe,
@@ -48,6 +104,7 @@ struct Index {
 }
 
 struct Entry {
+    born: Instant,
     proofs: Box<[Proof]>,
     plan: Box<[u8]>,
     charge: u64,
@@ -61,6 +118,15 @@ struct Proof {
 }
 
 impl InventoryCache {
+    /// Create one budget per authorized domain. Clones share this owner.
+    #[must_use]
+    pub fn from_policy(policy: InventoryPolicy, probe: ValidationProbe) -> Self {
+        let capacity = if policy.active() { policy.max_bytes } else { 0 };
+        let mut owner = Self::new_with_probe(capacity, probe);
+        owner.lifetime = Some(Duration::from_millis(policy.ttl_ms));
+        owner
+    }
+
     /// Maximum retained payload bytes including the validator records.
     /// Zero bypasses inventory reuse. Temporary scan work and map nodes are
     /// outside the payload budget.
@@ -75,6 +141,7 @@ impl InventoryCache {
     pub fn new_with_probe(capacity: u64, probe: ValidationProbe) -> Self {
         Self {
             capacity,
+            lifetime: None,
             concurrency: 1,
             cold: None,
             probe,
@@ -112,7 +179,8 @@ impl InventoryCache {
         self.lock().stats
     }
 
-    pub(crate) fn enabled(&self) -> bool {
+    #[must_use]
+    pub fn enabled(&self) -> bool {
         self.capacity > 0
     }
 
@@ -134,6 +202,7 @@ impl InventoryCache {
         hash.update(&schema.to_be_bytes());
         let key = hash.finish().as_ref().try_into().unwrap();
         Some(Attempt {
+            started: Instant::now(),
             owner: self.clone(),
             key,
             pending: OnceCell::new(),
@@ -195,12 +264,30 @@ enum Pending {
 /// Private to one recorded read. Never hold a shared lock while consulting
 /// the catalog, the provider or the host.
 pub(crate) struct Attempt {
+    started: Instant,
     owner: InventoryCache,
     key: Key,
     pending: OnceCell<Pending>,
 }
 
 impl Attempt {
+    fn expired(&self, entry: &Entry, now: Instant) -> bool {
+        self.owner
+            .lifetime
+            .is_some_and(|ttl| now.saturating_duration_since(entry.born) >= ttl)
+    }
+
+    fn candidate_at(&self, clock: impl FnOnce() -> Instant) -> Option<Arc<Entry>> {
+        let mut index = self.owner.lock();
+        let (_, entry) = index.entries.get(&self.key)?;
+        if self.expired(entry, clock()) {
+            index.remove(&self.key);
+            index.stats.evictions = index.stats.evictions.saturating_add(1);
+            return None;
+        }
+        Some(entry.clone())
+    }
+
     pub(crate) fn cold_window(&self) -> Option<cold::Window<'_>> {
         self.owner.cold.as_ref().map(cold::Window::new)
     }
@@ -213,13 +300,7 @@ impl Attempt {
         driver: &StorageIo,
         mut open: impl FnMut(&str) -> Result<(StorageIo, String), StorageError>,
     ) -> Result<Option<ScanPlan>, StorageError> {
-        let candidate = self
-            .owner
-            .lock()
-            .entries
-            .get(&self.key)
-            .map(|(_, e)| e.clone());
-        let Some(entry) = candidate else {
+        let Some(entry) = self.candidate_at(Instant::now) else {
             return Ok(None);
         };
         let checked = (|| {
@@ -270,7 +351,11 @@ impl Attempt {
     // Called only after verification, fresh delete preparation, expected
     // schema, cancellation and the last grant check before stream delivery.
     pub(crate) fn commit(self) {
-        let Some(pending) = self.pending.into_inner() else {
+        self.commit_at(Instant::now);
+    }
+
+    fn commit_at(mut self, clock: impl FnOnce() -> Instant) {
+        let Some(pending) = self.pending.take() else {
             return;
         };
         let mut index = self.owner.lock();
@@ -284,7 +369,7 @@ impl Attempt {
             Pending::Fill(entry) => {
                 // A concurrent verified winner cannot be overwritten by an
                 // earlier, slower open. All entries require fresh validation.
-                if !index.entries.contains_key(&self.key) {
+                if !self.expired(&entry, clock()) && !index.entries.contains_key(&self.key) {
                     index.store(self.key, entry, self.owner.capacity);
                     index.stats.fills = index.stats.fills.saturating_add(1);
                 }
@@ -383,6 +468,7 @@ impl Collection<'_> {
             return;
         }
         let entry = Entry {
+            born: self.attempt.started,
             proofs: self.proofs.into_boxed_slice(),
             plan: payload.bytes.into_boxed_slice(),
             charge: self.attempt.owner.capacity - payload.left,
@@ -413,6 +499,83 @@ impl Write for Bounded {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pinned_owner_policy_is_fixed_and_does_not_renew_or_admit_late_fills() {
+        use std::time::{Duration, Instant};
+        let policy = InventoryPolicy::default();
+        assert_eq!(
+            policy,
+            InventoryPolicy {
+                enabled: true,
+                max_bytes: 32 << 20,
+                ttl_ms: 10_000
+            }
+        );
+        let caller = policy.with_overrides(Some(false), Some(45_000), None);
+        let session = caller.with_overrides(Some(true), None, Some(256));
+        assert_eq!(session.ttl_ms, 45_000);
+        assert!(session.active());
+        assert_eq!(session.constrained_by(policy).ttl_ms, 10_000);
+        assert!(!session.constrained_by(caller).active());
+        assert_eq!(session.constrained_by(policy).max_bytes, 256);
+        let tighter = InventoryPolicy {
+            enabled: false,
+            ttl_ms: 123,
+            max_bytes: 1024,
+        };
+        assert_eq!(policy.constrained_by(tighter), tighter);
+        assert_eq!(tighter.constrained_by(policy), tighter);
+        for disabled in [
+            InventoryPolicy {
+                enabled: false,
+                ..policy
+            },
+            InventoryPolicy {
+                ttl_ms: 0,
+                ..policy
+            },
+            InventoryPolicy {
+                max_bytes: 0,
+                ..policy
+            },
+        ] {
+            let owner = InventoryCache::from_policy(disabled, ValidationProbe::default());
+            assert!(!owner.enabled());
+            assert!(owner.attempt([1; 32], [2; 32], [3; 32], 5).is_none());
+        }
+        let cache = InventoryCache::from_policy(
+            InventoryPolicy {
+                ttl_ms: 25,
+                ..policy
+            },
+            ValidationProbe::default(),
+        );
+        let start = || cache.attempt([1; 32], [2; 32], [3; 32], 5).unwrap();
+        let now = Instant::now();
+        let before = now + Duration::from_millis(24);
+        let end = now + Duration::from_millis(25);
+        let entry = Arc::new(Entry {
+            born: now,
+            plan: Box::new([]),
+            proofs: Box::new([]),
+            charge: 100,
+        });
+        let fill = start();
+        assert!(fill.pending.set(Pending::Fill(entry.clone())).is_ok());
+        fill.commit_at(|| before);
+        let hit = start();
+        assert!(hit.candidate_at(|| before).is_some());
+        assert!(hit.pending.set(Pending::Hit(entry.clone())).is_ok());
+        hit.commit_at(|| before);
+        assert!(start().candidate_at(|| end).is_none());
+        assert_eq!(cache.stats().bytes, 0);
+        let slow = start();
+        assert!(slow.pending.set(Pending::Fill(entry)).is_ok());
+        slow.commit_at(|| end);
+        assert_eq!(cache.stats().fills, 1);
+        assert_eq!(cache.stats().entries, 0);
+    }
 
     // The SDK can resume a truncated response and report only the first
     // response's object metadata. A proof must never combine these bodies.
@@ -507,6 +670,7 @@ mod tests {
         let key = waiting.key;
         let entry = || {
             Arc::new(Entry {
+                born: Instant::now(),
                 plan: Box::new([]),
                 proofs: Box::new([]),
                 charge: 100,
@@ -576,6 +740,7 @@ mod tests {
         cache.lock().store(
             attempt.key,
             Arc::new(Entry {
+                born: Instant::now(),
                 proofs,
                 plan: Box::new([]),
                 charge: 128,

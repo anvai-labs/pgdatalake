@@ -259,3 +259,58 @@ small, separate objects could overlap, but a malformed first child
 could incur three additional GETs. Retain serial defaults and meter
 all speculative attempts. Publication layout remains the lever for
 reducing the number of objects opened.
+
+## Shared controls and ownership (2026-12-20)
+
+Anvai Lake I/O owns the policy for newly enrolled inventory owners. Hosts
+choose whether to supply one and keep the owner within a single authorization
+domain. Create one per policy and budget, clone for concurrent scans and
+replace it on reconfiguration. A caller may bypass an owner on a scan.
+The owner never reads command lines, process variables or PostgreSQL GUCs.
+
+| Layer | Existing control | Effective scope |
+|---|---|---|
+| PostgreSQL REST routing | lakehouse.cache_catalog_config, lakehouse.catalog_config_ttl | Backend configuration response only, on and at most 600 seconds |
+| PostgreSQL statement and planning | lakehouse.reuse_scope | off or statement, default statement |
+| PostgreSQL metadata objects | lakehouse.reuse_metadata, lakehouse.reuse_max_bytes | auto by default, 64 MiB per backend. Always revalidate retained objects |
+| Validated inventory | InventoryCache, with_inventory_cache | One host owner for pre-pruning tasks. Explicit opt-in |
+| Published ranges | ReaderCache, with_reader_cache | Data ranges only, independent memory, disk and probe policy |
+| Qualification descriptor | PinnedCatalog, --catalog-cache, --ttl-ms | A private digest-pinned descriptor. Current grant on every lookup |
+
+No extra environment variable or umbrella SQL switch. In particular, the
+adapter's with_catalog_cache refers to data ranges. The REST config response
+may change independently of an Iceberg snapshot. Changing the ten-minute
+route ceiling to ten seconds would repeatedly fetch an unrelated object.
+
+**Policy.** The [defaults](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/reuse/inventory_defaults.json)
+apply to the new Rust policy, the embedded Python inventory owner and the
+qualification controls. For an enrolled owner use 10 seconds, 32 MiB of
+retained task and proof payload. Disabled, zero bytes or zero TTL bypasses
+the owner. Shorten the lifetime or reduce capacity at owner construction.
+Never change another scan's policy through a shared mutable switch.
+The qualification descriptor retains its tighter 16 by 64 KiB cap.
+Existing explicit capacity constructors keep their validated LRU semantics
+without an additional time limit.
+
+Use monotonic time from inventory attempt creation. Reject expired candidates
+at lookup, discard late fills and never renew birth time on a hit. Expiration
+is lazy. The byte bound holds even if no request revisits an expired entry.
+A lookup admitted before expiry still has to validate every manifest.
+Expiry controls eligibility for the next lookup. It grants no permission
+and suppresses no provider check on the validated Iceberg path. Unknown
+or mutable pointers, grants, credentials, projections and delete state
+cannot be served by a timer.
+
+Embedded Python supplies an optional InventoryCache to scan_glue. Glue
+GetTable still runs for each opening under the current grant. A local
+directory has no verified catalog identity and cannot opt in. Keep legacy
+range validation and statement controls independent. No new capability
+is implied for live catalog heads or unbound tables.
+
+Start with `InventoryPolicy::default()`. Apply `with_overrides` once per
+preference layer, from the caller profile through the per-call settings.
+Use `constrained_by` last for mandatory ceilings. For example a caller may
+prefer 30 seconds and a session may request 60 seconds. With an explicit
+15-second ceiling the owner receives 15 seconds. With no ceiling it
+receives 60 seconds. A disabled ceiling always wins. The 10-second
+default is a preference. Replace a changed owner instead of mutating it.

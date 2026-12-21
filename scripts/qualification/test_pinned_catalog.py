@@ -42,6 +42,17 @@ class CatalogTests(TestCase):
         cache.lookup(self.pin)
         self.assertEqual(cache.stats()["calls"], 2)
 
+    def test_controller_uses_the_same_bypass_rule_as_lookup(self):
+        from pinned_catalog import CatalogPolicy
+
+        caller = CatalogPolicy(enabled=False, ttl_ms=30000)
+        session = replace(caller, enabled=True)
+        self.assertTrue(session.active)
+        self.assertFalse(caller.active)
+        self.assertFalse(replace(session, ttl_ms=0).active)
+        with self.assertRaises(ValueError):
+            replace(session, ttl_ms=2**64)
+
     def test_provider_calls_for_two_second_polling(self):
         for config, calls in (
             ({"enabled": False}, 11),

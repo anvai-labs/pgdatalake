@@ -203,6 +203,17 @@ def read(root, published_root, pointer):
             scan(lambda: 7, batches.append, **limits)
         return json.loads(worker.call_args.args[0])
 
+    caller = package.InventoryPolicy(enabled=False, ttl_ms=30000)
+    server = package.InventoryPolicy(max_bytes=1024, ttl_ms=15000)
+    session = caller.with_overrides(enabled=True)
+    assert (session.enabled, session.ttl_ms, session.max_bytes) == (True, 30000, 32 << 20)
+    assert not package.InventoryCache(defaults=caller).enabled
+    assert package.InventoryCache(defaults=caller, enabled=True).enabled
+    assert not package.InventoryCache(defaults=session, ceiling=caller).enabled
+    owner = package.InventoryCache(defaults=session, ttl_ms=60000, ceiling=server)
+    assert (owner.policy.ttl_ms, owner.policy.max_bytes) == (15000, 1024)
+    assert not package.InventoryCache(max_bytes=0).enabled
+
     inherited = binding()
     assert "read_window_growth" not in inherited
     assert "read_window_growth" not in binding(read_window_growth=None)

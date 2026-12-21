@@ -209,6 +209,98 @@ impl ReaderCache {
     }
 }
 
+/// Portable preferences, independent of any reader or authorization.
+#[pyclass(frozen)]
+struct InventoryPolicy(pgdatalake_core::InventoryPolicy);
+
+#[pymethods]
+impl InventoryPolicy {
+    #[new]
+    #[pyo3(signature = (*, enabled=None, ttl_ms=None, max_bytes=None))]
+    fn new(enabled: Option<bool>, ttl_ms: Option<u64>, max_bytes: Option<u64>) -> Self {
+        Self(pgdatalake_core::InventoryPolicy::default().with_overrides(enabled, ttl_ms, max_bytes))
+    }
+
+    #[pyo3(signature = (*, enabled=None, ttl_ms=None, max_bytes=None))]
+    fn with_overrides(
+        &self,
+        enabled: Option<bool>,
+        ttl_ms: Option<u64>,
+        max_bytes: Option<u64>,
+    ) -> Self {
+        Self(self.0.with_overrides(enabled, ttl_ms, max_bytes))
+    }
+
+    #[getter]
+    fn enabled(&self) -> bool {
+        self.0.enabled
+    }
+
+    #[getter]
+    fn ttl_ms(&self) -> u64 {
+        self.0.ttl_ms
+    }
+
+    #[getter]
+    fn max_bytes(&self) -> u64 {
+        self.0.max_bytes
+    }
+}
+
+/// Host-owned inventory. Omitted options inherit the native policy.
+#[pyclass(frozen)]
+struct InventoryCache(
+    pgdatalake_core::InventoryCache,
+    pgdatalake_core::InventoryPolicy,
+);
+
+#[pymethods]
+impl InventoryCache {
+    #[new]
+    #[pyo3(signature = (*, defaults=None, enabled=None, ttl_ms=None, max_bytes=None, ceiling=None))]
+    fn new(
+        defaults: Option<&InventoryPolicy>,
+        enabled: Option<bool>,
+        ttl_ms: Option<u64>,
+        max_bytes: Option<u64>,
+        ceiling: Option<&InventoryPolicy>,
+    ) -> Self {
+        let mut policy = defaults
+            .map_or_default(|p| p.0)
+            .with_overrides(enabled, ttl_ms, max_bytes);
+        if let Some(limit) = ceiling {
+            policy = policy.constrained_by(limit.0);
+        }
+        Self(
+            pgdatalake_core::InventoryCache::from_policy(
+                policy,
+                pgdatalake_core::ValidationProbe::default(),
+            ),
+            policy,
+        )
+    }
+
+    #[getter]
+    fn policy(&self) -> InventoryPolicy {
+        InventoryPolicy(self.1)
+    }
+
+    #[getter]
+    fn enabled(&self) -> bool {
+        self.0.enabled()
+    }
+
+    #[getter]
+    fn hits(&self) -> u64 {
+        self.0.stats().hits
+    }
+
+    #[getter]
+    fn fills(&self) -> u64 {
+        self.0.stats().fills
+    }
+}
+
 /// Process-local capacity shared across recorded scans.
 #[pyclass(frozen)]
 struct ReaderAdmission(CoreAdmission);
@@ -255,6 +347,7 @@ impl Cancellation {
 type Controls<'py> = (
     Option<PyRef<'py, ReaderAdmission>>,
     Option<PyRef<'py, Cancellation>>,
+    Option<PyRef<'py, InventoryCache>>,
 );
 
 #[pyclass(frozen)]
@@ -262,6 +355,7 @@ struct Worker {
     admission: Option<CoreAdmission>,
     cancellation: ReadCancellation,
     reader_cache: Option<pgdatalake_core::ReaderCache>,
+    inventory_cache: Option<pgdatalake_core::InventoryCache>,
     host: Host,
     request: RunRequest,
     record: RunRecord,
@@ -367,10 +461,11 @@ impl Worker {
         reader_cache: Option<&ReaderCache>,
         controls: Option<Controls<'_>>,
     ) -> PyResult<Self> {
-        let (admission, cancellation) = controls.unwrap_or_default();
+        let (admission, cancellation, inventory_cache) = controls.unwrap_or_default();
         Ok(Self {
             admission: admission.map(|owner| owner.0.clone()),
             cancellation: cancellation.map_or_default(|token| token.0.clone()),
+            inventory_cache: inventory_cache.map(|owner| owner.0.clone()),
             reader_cache: reader_cache.map(|cache| cache.0.clone()),
             host: serde_json::from_str(config).map_err(|e| PyValueError::new_err(e.to_string()))?,
             request: RunRequest::decode(request)
@@ -427,6 +522,9 @@ impl Worker {
                 options = options.with_data_validators(proof);
             }
             let (access_key_id, secret_access_key) = credentials;
+            if let Some(cache) = &self.inventory_cache {
+                options = options.with_inventory_cache(cache);
+            }
             if let Some(cache) = &self.reader_cache {
                 options = options.with_reader_cache(cache);
             }
@@ -489,6 +587,8 @@ fn native(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<ReaderAdmission>()?;
     module.add_class::<Cancellation>()?;
     module.add_class::<ReaderCache>()?;
+    module.add_class::<InventoryPolicy>()?;
+    module.add_class::<InventoryCache>()?;
     module.add_class::<Worker>()
 }
 

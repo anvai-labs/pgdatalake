@@ -613,3 +613,13 @@ Admission and retry (2026-12-20). Refused means no reservation or work.
 FrameCapacity means a started attempt lacked frame or scratch credit.
 Drain it and reconcile its ledger epoch before retrying. Retrying the old
 claim as if admission failed must not succeed.
+
+### Policy ownership (2026-12-20)
+
+The qualification import now forwards to the [I/O descriptor
+owner](../../../src/backend/access/lakehouse/core/anvai_io/pinned_catalog.py).
+It takes its enable and lifetime defaults from [23a](23a-published-inventory.md#shared-controls-and-ownership-2026-12-20).
+The controller maps flags to `CatalogPolicy` and reports `active`.
+Zero and disabled both bypass. The 16-entry limit applies only to this
+digest-verified descriptor. A live Glue or REST pointer cannot use this
+lookup to skip an authority check.
