@@ -542,7 +542,7 @@ class SpecPathsTest(unittest.TestCase):
     def test_literal_backslash_at_end_of_reference_destination(self):
         # GitHub GFM renders the bare trailing backslash as %5C (SP23).
         for prefix in ("", "> ", "- "):
-            for suffix in ("", "  ", ' "title"'):
+            for suffix in ("", "  ", ' "title"', '\t"title"'):
                 with self.subTest(prefix=prefix, suffix=suffix):
                     self.setUp()
                     result = self.other(prefix + "[r]: gone.md\\" + suffix + "\n\n[y][r]")
@@ -560,15 +560,14 @@ class SpecPathsTest(unittest.TestCase):
         self.assertEqual(self.other("[ ]: x\n[y](gone.md)").returncode, 1)
         self.assertEqual(self.other("[ r ]: gone.md\n[y][r]").returncode, 1)
 
-    def test_backslash_before_whitespace_in_a_link(self):
-        # GitHub GFM keeps the backslash before a title separator.
-        for space in (" ", "\t"):
-            for form in ('[r]: gone.md\\%s"title"\n[y][r]', '[y](gone.md\\%s"title")'):
-                with self.subTest(space=space, form=form):
-                    self.setUp()
-                    result = self.other(form % space)
-                    self.assertEqual(self.problems(result),
-                                     [f"{OTHER}:5: link to gone.md\\, which is not in the tree"])
+    def test_an_inactive_link_cannot_consume_another_links_title(self):
+        # cmark-gfm and markdown-it both show the link inside the apparent title.
+        for prefix in (r'[x\]', r'\[x]', '[outer [inner](#ok)]'):
+            with self.subTest(prefix=prefix):
+                self.setUp()
+                result = self.other(prefix + r'(#\ "[link](gone.md)")')
+                self.assertEqual(self.problems(result),
+                                 [f"{OTHER}:5: link to gone.md, which is not in the tree"])
 
     def test_a_link_target_may_hold_balanced_parentheses(self):
         # CommonMark balances the parentheses of a target, nested up to 32 deep.

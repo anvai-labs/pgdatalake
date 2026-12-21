@@ -460,8 +460,8 @@ way, so that it never passes text GitHub shows differently:
   a title that opens on the definition line and does not close there.
   A definition is read wherever a block starts, past list or block-quote
   markers too. A label made up of spaces and tabs alone starts no
-  definition. A backslash at the end of a bare destination is literal,
-  including before the whitespace that introduces a title.
+  definition. A backslash at the end of a bare reference destination
+  is literal, including before the whitespace that introduces a title.
   A target may hold a `>` or a `<` after its first
   character, as in CommonMark; a bare one may not begin with `<`, and GitHub
   reads no link there. A definition whose label holds a bracket, a backslash

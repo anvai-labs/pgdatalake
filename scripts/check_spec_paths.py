@@ -65,7 +65,7 @@ ESCAPE = re.compile(r"\\([!-/:-@\[-`{-~])")
 TITLE = r"""(?:[ \t]+(?:"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|\((?:[^()\\]|\\.)*\)))?"""
 
 
-def destination(depth=32):
+def destination(depth=32, *, reference=False):
     """A link's destination without angle brackets, as in CommonMark: a run of characters
     without whitespace or control characters, in which parentheses balance, nested up to
     `depth`. A `>` or a `<` after the first character is part of the destination.
@@ -75,8 +75,9 @@ def destination(depth=32):
     # first character, which may not be `<`, and once for the rest. As markdown-it reads it,
     # a bare destination ends at a space, at a control character or at 0x7f, and not at a
     # `>` or a `<` after the first character. At the end of a destination, a backslash
-    # is literal. Do not consume the whitespace that may introduce a title.
-    backslash = r"\\(?:[^ \t]|(?=[ \t]|$))"
+    # in a reference is literal. Preserve the older inline grammar here. Otherwise
+    # a stray ]( can consume a live link as the title of a nonexistent outer one.
+    backslash = r"\\(?:[^ \t]|(?=[ \t]|$))" if reference else r"\\[^\x20]"
     one = r"[^\x00-\x20\x7f()\\]|" + backslash
     level = one
     for _ in range(depth):
@@ -89,6 +90,7 @@ def destination(depth=32):
 # In angle brackets a backslash escapes the character after it, so an escaped `>` or `<` does
 # not end the target; anything else may stand in it but a line ending.
 TARGET = r"""(?:<((?:[^<>\n\\]|\\.)*)>|(""" + destination() + r"""))"""
+REFERENCE_TARGET = r"""(?:<((?:[^<>\n\\]|\\.)*)>|(""" + destination(reference=True) + r"""))"""
 # A target on its own, to tell where a link's target ends when the whole link is not on the line.
 DESTINATION = re.compile(TARGET)
 # A relative link's target, after "](".
@@ -98,10 +100,10 @@ LINK = re.compile(r"\]\([ \t]*" + TARGET + TITLE + r"[ \t]*\)")
 # "^" is a footnote.
 # A label of only spaces and tabs is paragraph text, even before a colon.
 LABEL = r"\[(?!\^)(?![ \t]*\])[^\]]+\]"
-DEFINITION = re.compile(LABEL + r":[ \t]*" + TARGET + TITLE + r"[ \t]*$")
+DEFINITION = re.compile(LABEL + r":[ \t]*" + REFERENCE_TARGET + TITLE + r"[ \t]*$")
 # The start of a definition, its label and target: what stands past it when the definition
 # is not complete on the line, as when its title runs on to the next.
-DEFINITION_START = re.compile(LABEL + r":[ \t]*" + TARGET)
+DEFINITION_START = re.compile(LABEL + r":[ \t]*" + REFERENCE_TARGET)
 # A definition whose target is on the next line, and the "(" that opens an
 # inline link: neither can be read one line at a time when its link runs on.
 DEFINITION_OPEN = re.compile(LABEL + r":[ \t]*$")
