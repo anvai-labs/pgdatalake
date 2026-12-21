@@ -247,7 +247,10 @@ One host may give several prepared plans, their file tiles and recorded
 runs the same `RangeAdmission`. Bind it before issuing the assignments.
 The range owner contains capacity and counters only. Tile opens still
 take independent cancellation tokens, even when scans share one
-storage handle. A cache hit needs no range reservation. A miss or
+storage handle. Clones of a scan or statement authority share one
+immutable handle template. Clone the handle for an individual open
+before attaching an interrupt or range owner. Reusing a template
+never expands the admitted scope. A cache hit needs no range reservation. A miss or
 validation that reaches the storage range boundary takes a reservation
 irrespective of window mode, width, cache tier or file count.
 

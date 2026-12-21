@@ -1072,22 +1072,23 @@ impl BoundReadObservation {
         #[cfg(not(feature = "host-integration"))]
         let share = true;
         let authority = if matches!(self.root.backend, ReadBackend::S3 { .. }) && share {
+            // Each recorded host open is a new grant and must validate
+            // its own data pins, even inside an active SQL statement.
+            #[cfg(feature = "host-integration")]
+            let handle = if recorded.is_some() {
+                self.root.open_handle(&snapshot.manifest_list, &self.s3)?
+            } else {
+                self.root.scan_handle(
+                    &snapshot.manifest_list,
+                    md.table_uuid,
+                    snapshot.snapshot_id,
+                    &self.s3,
+                )?
+            };
+            #[cfg(not(feature = "host-integration"))]
+            let handle = self.root.open_handle(&snapshot.manifest_list, &self.s3)?;
             crate::reuse::authority::ReadAuthority::Scan {
-                // Each recorded host open is a new grant and must validate
-                // its own data pins, even inside an active SQL statement.
-                #[cfg(feature = "host-integration")]
-                handle: if recorded.is_some() {
-                    self.root.open_handle(&snapshot.manifest_list, &self.s3)?
-                } else {
-                    self.root.scan_handle(
-                        &snapshot.manifest_list,
-                        md.table_uuid,
-                        snapshot.snapshot_id,
-                        &self.s3,
-                    )?
-                },
-                #[cfg(not(feature = "host-integration"))]
-                handle: self.root.open_handle(&snapshot.manifest_list, &self.s3)?,
+                handle: handle.into(),
             }
         } else {
             crate::reuse::authority::ReadAuthority::PerOpen
@@ -2600,8 +2601,17 @@ mod tests {
         let manifest = format!("{ROOT}/metadata/manifest.avro");
         let mut root = ScopedReadRoot::parse_s3(ROOT.into()).unwrap();
         let authority = ReadAuthority::Scan {
-            handle: root.open_handle(&manifest, &s3).unwrap(),
+            handle: root.open_handle(&manifest, &s3).unwrap().into(),
         };
+        // Copying an assignment shares the template. Its root and
+        // interrupt checks still run on each open.
+        let sibling = authority.clone();
+        let (ReadAuthority::Scan { handle }, ReadAuthority::Scan { handle: other }) =
+            (&authority, &sibling)
+        else {
+            panic!("expected scan authority");
+        };
+        assert!(std::sync::Arc::ptr_eq(handle, other));
         let before = crate::storage::test_remote_opens();
         assert!(matches!(
             authority.open(

@@ -152,7 +152,7 @@ impl TableObservation {
             return self.plan(selector, predicate);
         }
         let driver = ReadAuthority::Shared {
-            handle: handle.clone().with_read_interrupt(interrupt),
+            handle: Arc::new(handle.as_ref().clone().with_read_interrupt(interrupt)),
             bucket: bucket.clone(),
         };
         crate::scan::plan_observed(&self.metadata, selector, Some(&self.s3), predicate, &driver)
@@ -538,6 +538,9 @@ pub(crate) fn storage_handle(
     Ok((
         handle.clone(),
         key,
-        ReadAuthority::Shared { handle, bucket },
+        ReadAuthority::Shared {
+            handle: Arc::new(handle),
+            bucket,
+        },
     ))
 }

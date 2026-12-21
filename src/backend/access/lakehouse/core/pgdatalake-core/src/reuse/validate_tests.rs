@@ -1386,8 +1386,10 @@ mod manifest_window {
                 panic!("expected a shared handle");
             };
             *handle = handle
+                .as_ref()
                 .clone()
-                .with_cancellation(ReadCancellation::default());
+                .with_cancellation(ReadCancellation::default())
+                .into();
             store::begin_copied_capture();
             let tasks =
                 crate::scan::plan_observed(obs.metadata(), None, Some(obs.s3()), None, &authority)
@@ -1417,7 +1419,7 @@ mod manifest_window {
         let ReadAuthority::Shared { handle, .. } = &mut authority else {
             panic!("expected a shared handle")
         };
-        *handle = handle.clone().with_cancellation(token);
+        *handle = handle.as_ref().clone().with_cancellation(token).into();
         let scan =
             || crate::scan::plan_observed(obs.metadata(), None, Some(obs.s3()), None, &authority);
         let result = scan()?;

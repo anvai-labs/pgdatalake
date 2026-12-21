@@ -6,6 +6,10 @@ use crate::scan::{open_read_object, open_read_object_through};
 use crate::storage::{parse_location, Location};
 use crate::storage::{S3Options, StorageError, StorageIo};
 
+use std::sync::Arc;
+
+/// Cloning a plan shares the handle template. Always clone the inner
+/// handle before attaching a per-open interrupt or admission owner.
 #[derive(Clone)]
 pub(crate) enum ReadAuthority {
     /// Every object opens a handle of its own, so the provider decides on
@@ -15,11 +19,14 @@ pub(crate) enum ReadAuthority {
     /// provider already admitted. A key or range not yet read through that
     /// handle is still a cache miss and still reaches the provider (R1).
     #[cfg(feature = "host-integration")]
-    Shared { handle: StorageIo, bucket: String },
+    Shared {
+        handle: Arc<StorageIo>,
+        bucket: String,
+    },
     /// A bound scan's one handle (spec 23 §4): every object of the scan is
     /// read through a clone, after the scan's root and admission checked the
     /// open. The handle carries no interrupt; each open attaches its own.
-    Scan { handle: StorageIo },
+    Scan { handle: Arc<StorageIo> },
 }
 
 impl ReadAuthority {
@@ -31,7 +38,7 @@ impl ReadAuthority {
             return false;
         };
         matches!((&handle.scope_guard, &io.scope_guard),
-            (Some(a), Some(b)) if std::sync::Arc::ptr_eq(a,b))
+            (Some(a), Some(b)) if Arc::ptr_eq(a,b))
     }
 
     /// Open `uri` for reading. Returns the handle and the key to read from it.
@@ -51,7 +58,7 @@ impl ReadAuthority {
                 Some(_) => open_read_object(uri, s3, root),
                 None => match parse_location(uri)? {
                     Location::S3 { bucket: seen, key } if seen == *bucket => {
-                        Ok((handle.clone(), key))
+                        Ok((handle.as_ref().clone(), key))
                     }
                     _ => open_read_object(uri, s3, None),
                 },
