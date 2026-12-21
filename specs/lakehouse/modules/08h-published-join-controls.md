@@ -472,6 +472,12 @@ The host discards the first reply and reclaims the worker's scratch.
 
 ## Superseded
 
+2026-12-20 · “Enable explicitly with PinnedCatalog(enabled=True, ttl_ms=1000)
+for trusted immutable descriptors. Default off, zero TTL disables.”
+The initial control made direct reads the baseline. Explicit bypass still
+provides that baseline. Repeated requests for the same verified inventory
+can safely reuse the descriptor across short gaps with fresh grant checks.
+
 2026-12-17 · The commands ran 15 join rounds, 10 pressure rounds and 5 batch rounds. The join report printed p50/p95/p99 and now prints the median and range. RULES §10 caps a run at three timed samples per arm, and both runners now default to three; the recorded transcripts keep their counts.
 
 2026-12-15 · “Each engine must show some Parquet traffic even on refusal.”
@@ -507,17 +513,27 @@ A changed grant, changed pin or expired entry requires a fresh decision.
 Live heads, grants, credentials, failures and negative lookups are ineligible.
 A cache cannot prove multi-table consistency.
 
-Enable explicitly with PinnedCatalog(enabled=True, ttl_ms=1000) for trusted
-immutable descriptors. Default off, zero TTL disables. Off always calls the
-provider. Limit the instance to 16 descriptors of 64 KiB each and 16 fills,
+**Default (2026-12-20).** The local qualification host enables
+`PinnedCatalog` for immutable descriptors with a 10,000 ms TTL.
+Set `enabled=False` or `ttl_ms=0` to call the provider on every authorized
+lookup. Use bypass to observe provider availability or measure direct calls.
+Limit the instance to 16 descriptors of 64 KiB each and 16 fills,
 coalesce concurrent eligible misses per key, time from request start using
 a monotonic clock, and fence all outstanding fills on invalidation. A slow
 fill cannot extend its lifetime. Evict least recently used. Count provider
 calls, hits and waits separately. A second request after revocation must
 fail even inside the TTL. A retry after an origin error must contact origin.
-One second is an experimental reuse window for immediate retries, never
-permission to serve an old head. Leave SQL reuse_metadata and block
-caching independent. No Glue, REST or other live catalog is opted in.
+Ten seconds covers retries spaced seconds apart and bounds the interval
+before a subsequent request must check the provider again. Hits never
+renew that window. This is a starting policy for pinned qualification
+inventory. It cannot establish availability of the provider on a cache hit.
+The [clock-controlled test](../../../scripts/qualification/test_pinned_catalog.py)
+polls at two-second intervals from zero through twenty seconds. Direct
+lookup and a one-second TTL each issue eleven calls. Ten seconds issues
+three and sixty seconds issues one. This illustrates the availability
+tradeoff without predicting network latency.
+SQL reuse_metadata and block caching stay independent.
+No Glue, REST or other live catalog is opted in.
 
 **Exchange.** Compare serial, alternating files and largest row count first
 to the least loaded lane on the same files. Preserve a whole file per task,
