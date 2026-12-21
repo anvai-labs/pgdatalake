@@ -1,0 +1,426 @@
+{
+  "scale": "sf10",
+  "postgres": "19.0",
+  "module_sha256": "676f375fb9c6f1671f61ca912e1c26a3fc9be47039024f3ef002a3b0b19291ed",
+  "query_sha256": "3f896ac79a4a08da5183e908a8d9ca4ee8f92d1959e8cb45654af19e8471daac",
+  "pins": {
+    "web_sales": "9170420233320273276",
+    "web_returns": "8898703620189360826",
+    "customer_address": "2302188698582503303",
+    "web_site": "5470357211137517483",
+    "date_dim": "4331476042592330844"
+  },
+  "table_uuids": {
+    "web_sales": "01a1f6c8-d60c-734c-9781-300bd536aecd",
+    "web_returns": "01a1f6c8-d3d5-77a9-890a-d65219671b60",
+    "customer_address": "01a1f6c8-ad5c-749b-b3ec-353dfb341fa5",
+    "web_site": "01a1f6c8-e0b6-7089-83ca-3116911eb1ad",
+    "date_dim": "01a1f6c8-af13-74a9-bc5a-96fb7846dd60"
+  },
+  "cases": {
+    "q99": {
+      "expected_rows": 1,
+      "expected_digest": "af8068cbbadf3163e3bee702803a62a6e3135e9774bd391d5f388fe57cb899ff",
+      "expected_type_oids": [
+        20,
+        1700,
+        1700
+      ],
+      "samples": [
+        {
+          "arm": "grouped",
+          "warmup": true,
+          "status": "matched",
+          "wall_s": 8.302601,
+          "gets": 386,
+          "heads": 0,
+          "response_bytes": 82001146
+        },
+        {
+          "arm": "guard",
+          "warmup": true,
+          "status": "timeout",
+          "sqlstate": "57014",
+          "wall_s": 120.020726
+        },
+        {
+          "arm": "grouped",
+          "warmup": false,
+          "status": "matched",
+          "wall_s": 3.943113,
+          "gets": 50,
+          "heads": 0,
+          "response_bytes": 50
+        },
+        {
+          "arm": "grouped",
+          "warmup": false,
+          "status": "matched",
+          "wall_s": 3.524559,
+          "gets": 50,
+          "heads": 0,
+          "response_bytes": 50
+        },
+        {
+          "arm": "grouped",
+          "warmup": false,
+          "status": "matched",
+          "wall_s": 3.591148,
+          "gets": 50,
+          "heads": 0,
+          "response_bytes": 50
+        },
+        {
+          "arm": "grouped",
+          "warmup": false,
+          "status": "matched",
+          "wall_s": 3.520547,
+          "gets": 50,
+          "heads": 0,
+          "response_bytes": 50
+        }
+      ],
+      "plans": {
+        "grouped": {
+          "foreign_scans": [
+            {
+              "alias": "web_sales",
+              "loops": 1,
+              "rows_per_loop": 7197566.0
+            },
+            {
+              "alias": "ws1",
+              "loops": 1,
+              "rows_per_loop": 7197566.0
+            },
+            {
+              "alias": "date_dim",
+              "loops": 1,
+              "rows_per_loop": 61.0
+            },
+            {
+              "alias": "customer_address",
+              "loops": 1,
+              "rows_per_loop": 10685.0
+            },
+            {
+              "alias": "web_site",
+              "loops": 1,
+              "rows_per_loop": 8.0
+            },
+            {
+              "alias": "web_returns",
+              "loops": 1,
+              "rows_per_loop": 719217.0
+            }
+          ],
+          "joins": [
+            {
+              "node": "Merge Join",
+              "kind": "Semi",
+              "loops": 1,
+              "rows_per_loop": 681.0
+            },
+            {
+              "node": "Hash Join",
+              "kind": "Semi",
+              "loops": 1,
+              "rows_per_loop": 681.0
+            },
+            {
+              "node": "Nested Loop",
+              "kind": "Inner",
+              "loops": 1,
+              "rows_per_loop": 938.0
+            },
+            {
+              "node": "Hash Join",
+              "kind": "Inner",
+              "loops": 1,
+              "rows_per_loop": 6776.0
+            },
+            {
+              "node": "Hash Join",
+              "kind": "Inner",
+              "loops": 1,
+              "rows_per_loop": 160481.0
+            },
+            {
+              "node": "Hash Join",
+              "kind": "Inner",
+              "loops": 1,
+              "rows_per_loop": 719217.0
+            }
+          ],
+          "temp_blocks_read": 53528,
+          "temp_blocks_written": 53630,
+          "one_time_filters": [],
+          "producer_rows": [
+            600000.0
+          ]
+        }
+      }
+    },
+    "empty_control": {
+      "expected_rows": 1,
+      "expected_digest": "dedb343a42523fb8625417252905cabbb99bc7f773d141ab9a0e5b33a62a481e",
+      "expected_type_oids": [
+        20,
+        1700,
+        1700
+      ],
+      "samples": [
+        {
+          "arm": "grouped",
+          "warmup": true,
+          "status": "matched",
+          "wall_s": 0.764245,
+          "gets": 48,
+          "heads": 0,
+          "response_bytes": 48
+        },
+        {
+          "arm": "guard",
+          "warmup": true,
+          "status": "matched",
+          "wall_s": 0.695153,
+          "gets": 45,
+          "heads": 0,
+          "response_bytes": 45
+        },
+        {
+          "arm": "grouped",
+          "warmup": false,
+          "status": "matched",
+          "wall_s": 0.740717,
+          "gets": 48,
+          "heads": 0,
+          "response_bytes": 48
+        },
+        {
+          "arm": "guard",
+          "warmup": false,
+          "status": "matched",
+          "wall_s": 1.726427,
+          "gets": 45,
+          "heads": 0,
+          "response_bytes": 45
+        },
+        {
+          "arm": "guard",
+          "warmup": false,
+          "status": "matched",
+          "wall_s": 0.677173,
+          "gets": 45,
+          "heads": 0,
+          "response_bytes": 45
+        },
+        {
+          "arm": "grouped",
+          "warmup": false,
+          "status": "matched",
+          "wall_s": 1.78067,
+          "gets": 48,
+          "heads": 0,
+          "response_bytes": 48
+        },
+        {
+          "arm": "guard",
+          "warmup": false,
+          "status": "matched",
+          "wall_s": 0.710792,
+          "gets": 45,
+          "heads": 0,
+          "response_bytes": 45
+        },
+        {
+          "arm": "grouped",
+          "warmup": false,
+          "status": "matched",
+          "wall_s": 1.752816,
+          "gets": 48,
+          "heads": 0,
+          "response_bytes": 48
+        },
+        {
+          "arm": "grouped",
+          "warmup": false,
+          "status": "matched",
+          "wall_s": 0.787963,
+          "gets": 48,
+          "heads": 0,
+          "response_bytes": 48
+        },
+        {
+          "arm": "guard",
+          "warmup": false,
+          "status": "matched",
+          "wall_s": 1.704676,
+          "gets": 45,
+          "heads": 0,
+          "response_bytes": 45
+        }
+      ],
+      "plans": {
+        "grouped": {
+          "foreign_scans": [
+            {
+              "alias": "web_sales",
+              "loops": 1,
+              "rows_per_loop": 720556.0
+            },
+            {
+              "alias": "ws1",
+              "loops": 1,
+              "rows_per_loop": 5250.0
+            },
+            {
+              "alias": "date_dim",
+              "loops": 1,
+              "rows_per_loop": 61.0
+            },
+            {
+              "alias": "customer_address",
+              "loops": 1,
+              "rows_per_loop": 10685.0
+            },
+            {
+              "alias": "web_returns",
+              "loops": 1,
+              "rows_per_loop": 1.0
+            },
+            {
+              "alias": "web_site",
+              "loops": 0,
+              "rows_per_loop": 0
+            }
+          ],
+          "joins": [
+            {
+              "node": "Merge Join",
+              "kind": "Semi",
+              "loops": 1,
+              "rows_per_loop": 0.0
+            },
+            {
+              "node": "Nested Loop",
+              "kind": "Inner",
+              "loops": 1,
+              "rows_per_loop": 0.0
+            },
+            {
+              "node": "Hash Join",
+              "kind": "Semi",
+              "loops": 1,
+              "rows_per_loop": 0.0
+            },
+            {
+              "node": "Hash Join",
+              "kind": "Inner",
+              "loops": 1,
+              "rows_per_loop": 1.0
+            },
+            {
+              "node": "Hash Join",
+              "kind": "Inner",
+              "loops": 1,
+              "rows_per_loop": 111.0
+            },
+            {
+              "node": "Hash Join",
+              "kind": "Inner",
+              "loops": 1,
+              "rows_per_loop": 0.0
+            }
+          ],
+          "temp_blocks_read": 2293,
+          "temp_blocks_written": 2303,
+          "one_time_filters": [],
+          "producer_rows": [
+            0.0
+          ]
+        },
+        "guard": {
+          "foreign_scans": [
+            {
+              "alias": "web_sales",
+              "loops": 1,
+              "rows_per_loop": 720556.0
+            },
+            {
+              "alias": "web_site",
+              "loops": 0,
+              "rows_per_loop": 0
+            },
+            {
+              "alias": "ws1",
+              "loops": 0,
+              "rows_per_loop": 0
+            },
+            {
+              "alias": "date_dim",
+              "loops": 0,
+              "rows_per_loop": 0
+            },
+            {
+              "alias": "customer_address",
+              "loops": 0,
+              "rows_per_loop": 0
+            },
+            {
+              "alias": "web_returns",
+              "loops": 0,
+              "rows_per_loop": 0
+            }
+          ],
+          "joins": [
+            {
+              "node": "Nested Loop",
+              "kind": "Inner",
+              "loops": 0,
+              "rows_per_loop": 0
+            },
+            {
+              "node": "Nested Loop",
+              "kind": "Inner",
+              "loops": 0,
+              "rows_per_loop": 0
+            },
+            {
+              "node": "Hash Join",
+              "kind": "Semi",
+              "loops": 0,
+              "rows_per_loop": 0
+            },
+            {
+              "node": "Hash Join",
+              "kind": "Inner",
+              "loops": 0,
+              "rows_per_loop": 0
+            },
+            {
+              "node": "Hash Join",
+              "kind": "Inner",
+              "loops": 0,
+              "rows_per_loop": 0
+            },
+            {
+              "node": "Hash Join",
+              "kind": "Inner",
+              "loops": 0,
+              "rows_per_loop": 0
+            }
+          ],
+          "temp_blocks_read": 2293,
+          "temp_blocks_written": 2303,
+          "one_time_filters": [
+            "(InitPlan exists_1).col1"
+          ],
+          "producer_rows": [
+            0.0
+          ]
+        }
+      }
+    }
+  }
+}

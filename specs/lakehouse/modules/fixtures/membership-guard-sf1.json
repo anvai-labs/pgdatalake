@@ -1,0 +1,544 @@
+{
+  "scale": "sf1",
+  "postgres": "19.0",
+  "module_sha256": "676f375fb9c6f1671f61ca912e1c26a3fc9be47039024f3ef002a3b0b19291ed",
+  "query_sha256": "3f896ac79a4a08da5183e908a8d9ca4ee8f92d1959e8cb45654af19e8471daac",
+  "pins": {
+    "web_sales": "7346893877444957780",
+    "web_returns": "4557700234123965001",
+    "customer_address": "5169322683372603122",
+    "web_site": "7387484638645448771",
+    "date_dim": "242371473853207646"
+  },
+  "table_uuids": {
+    "web_sales": "01a20b45-6b7e-732d-9c32-ade51f01e5f0",
+    "web_returns": "01a20b45-6abe-730e-8948-633aceffae89",
+    "customer_address": "01a20b45-5f40-75ff-b779-d0884f552b95",
+    "web_site": "01a20b45-6d4c-7500-b2e7-46e7c6e16e60",
+    "date_dim": "01a20b45-60c0-7247-9613-d66f4cfc22fd"
+  },
+  "cases": {
+    "q99": {
+      "expected_rows": 1,
+      "expected_digest": "d11c72b53e83200b74af06be8b5798edce8f00ec9a0073ab73b29925e69c10d5",
+      "expected_type_oids": [
+        20,
+        1700,
+        1700
+      ],
+      "samples": [
+        {
+          "arm": "grouped",
+          "warmup": true,
+          "status": "matched",
+          "wall_s": 1.187557,
+          "gets": 111,
+          "heads": 0,
+          "response_bytes": 8674379
+        },
+        {
+          "arm": "guard",
+          "warmup": true,
+          "status": "matched",
+          "wall_s": 3.3441,
+          "gets": 22,
+          "heads": 0,
+          "response_bytes": 22
+        },
+        {
+          "arm": "grouped",
+          "warmup": false,
+          "status": "matched",
+          "wall_s": 0.489384,
+          "gets": 22,
+          "heads": 0,
+          "response_bytes": 22
+        },
+        {
+          "arm": "guard",
+          "warmup": false,
+          "status": "matched",
+          "wall_s": 3.347113,
+          "gets": 22,
+          "heads": 0,
+          "response_bytes": 22
+        },
+        {
+          "arm": "guard",
+          "warmup": false,
+          "status": "matched",
+          "wall_s": 3.447782,
+          "gets": 22,
+          "heads": 0,
+          "response_bytes": 22
+        },
+        {
+          "arm": "grouped",
+          "warmup": false,
+          "status": "matched",
+          "wall_s": 0.494454,
+          "gets": 22,
+          "heads": 0,
+          "response_bytes": 22
+        },
+        {
+          "arm": "guard",
+          "warmup": false,
+          "status": "matched",
+          "wall_s": 3.399743,
+          "gets": 22,
+          "heads": 0,
+          "response_bytes": 22
+        },
+        {
+          "arm": "grouped",
+          "warmup": false,
+          "status": "matched",
+          "wall_s": 0.493726,
+          "gets": 22,
+          "heads": 0,
+          "response_bytes": 22
+        },
+        {
+          "arm": "grouped",
+          "warmup": false,
+          "status": "matched",
+          "wall_s": 0.504954,
+          "gets": 22,
+          "heads": 0,
+          "response_bytes": 22
+        },
+        {
+          "arm": "guard",
+          "warmup": false,
+          "status": "matched",
+          "wall_s": 3.390638,
+          "gets": 22,
+          "heads": 0,
+          "response_bytes": 22
+        }
+      ],
+      "plans": {
+        "grouped": {
+          "foreign_scans": [
+            {
+              "alias": "web_sales",
+              "loops": 1,
+              "rows_per_loop": 719384.0
+            },
+            {
+              "alias": "ws1",
+              "loops": 1,
+              "rows_per_loop": 719384.0
+            },
+            {
+              "alias": "customer_address",
+              "loops": 1,
+              "rows_per_loop": 2156.0
+            },
+            {
+              "alias": "web_site",
+              "loops": 1,
+              "rows_per_loop": 4.0
+            },
+            {
+              "alias": "web_returns",
+              "loops": 1,
+              "rows_per_loop": 71654.0
+            },
+            {
+              "alias": "date_dim",
+              "loops": 1,
+              "rows_per_loop": 61.0
+            }
+          ],
+          "joins": [
+            {
+              "node": "Nested Loop",
+              "kind": "Inner",
+              "loops": 1,
+              "rows_per_loop": 76.0
+            },
+            {
+              "node": "Merge Join",
+              "kind": "Semi",
+              "loops": 1,
+              "rows_per_loop": 2868.0
+            },
+            {
+              "node": "Hash Join",
+              "kind": "Semi",
+              "loops": 1,
+              "rows_per_loop": 2868.0
+            },
+            {
+              "node": "Hash Join",
+              "kind": "Inner",
+              "loops": 1,
+              "rows_per_loop": 3951.0
+            },
+            {
+              "node": "Hash Join",
+              "kind": "Inner",
+              "loops": 1,
+              "rows_per_loop": 32129.0
+            },
+            {
+              "node": "Hash Join",
+              "kind": "Inner",
+              "loops": 1,
+              "rows_per_loop": 71654.0
+            }
+          ],
+          "temp_blocks_read": 2289,
+          "temp_blocks_written": 2299,
+          "one_time_filters": [],
+          "producer_rows": [
+            60000.0
+          ]
+        },
+        "guard": {
+          "foreign_scans": [
+            {
+              "alias": "web_sales",
+              "loops": 1,
+              "rows_per_loop": 719384.0
+            },
+            {
+              "alias": "web_site",
+              "loops": 1,
+              "rows_per_loop": 4.0
+            },
+            {
+              "alias": "ws1",
+              "loops": 1,
+              "rows_per_loop": 719384.0
+            },
+            {
+              "alias": "date_dim",
+              "loops": 1,
+              "rows_per_loop": 61.0
+            },
+            {
+              "alias": "customer_address",
+              "loops": 1,
+              "rows_per_loop": 2156.0
+            },
+            {
+              "alias": "web_returns",
+              "loops": 1,
+              "rows_per_loop": 71654.0
+            }
+          ],
+          "joins": [
+            {
+              "node": "Nested Loop",
+              "kind": "Inner",
+              "loops": 1,
+              "rows_per_loop": 76.0
+            },
+            {
+              "node": "Nested Loop",
+              "kind": "Inner",
+              "loops": 1,
+              "rows_per_loop": 240000.0
+            },
+            {
+              "node": "Hash Join",
+              "kind": "Semi",
+              "loops": 1,
+              "rows_per_loop": 562.0
+            },
+            {
+              "node": "Hash Join",
+              "kind": "Inner",
+              "loops": 1,
+              "rows_per_loop": 792.0
+            },
+            {
+              "node": "Hash Join",
+              "kind": "Inner",
+              "loops": 1,
+              "rows_per_loop": 16503.0
+            },
+            {
+              "node": "Hash Join",
+              "kind": "Inner",
+              "loops": 1,
+              "rows_per_loop": 71654.0
+            }
+          ],
+          "temp_blocks_read": 2289,
+          "temp_blocks_written": 2299,
+          "one_time_filters": [
+            "(InitPlan exists_1).col1"
+          ],
+          "producer_rows": [
+            60000.0
+          ]
+        }
+      }
+    },
+    "empty_control": {
+      "expected_rows": 1,
+      "expected_digest": "dedb343a42523fb8625417252905cabbb99bc7f773d141ab9a0e5b33a62a481e",
+      "expected_type_oids": [
+        20,
+        1700,
+        1700
+      ],
+      "samples": [
+        {
+          "arm": "grouped",
+          "warmup": true,
+          "status": "matched",
+          "wall_s": 0.284127,
+          "gets": 21,
+          "heads": 0,
+          "response_bytes": 21
+        },
+        {
+          "arm": "guard",
+          "warmup": true,
+          "status": "matched",
+          "wall_s": 0.221849,
+          "gets": 18,
+          "heads": 0,
+          "response_bytes": 18
+        },
+        {
+          "arm": "grouped",
+          "warmup": false,
+          "status": "matched",
+          "wall_s": 1.299754,
+          "gets": 21,
+          "heads": 0,
+          "response_bytes": 21
+        },
+        {
+          "arm": "guard",
+          "warmup": false,
+          "status": "matched",
+          "wall_s": 0.222927,
+          "gets": 18,
+          "heads": 0,
+          "response_bytes": 18
+        },
+        {
+          "arm": "guard",
+          "warmup": false,
+          "status": "matched",
+          "wall_s": 0.237764,
+          "gets": 18,
+          "heads": 0,
+          "response_bytes": 18
+        },
+        {
+          "arm": "grouped",
+          "warmup": false,
+          "status": "matched",
+          "wall_s": 0.266865,
+          "gets": 21,
+          "heads": 0,
+          "response_bytes": 21
+        },
+        {
+          "arm": "guard",
+          "warmup": false,
+          "status": "matched",
+          "wall_s": 0.241287,
+          "gets": 18,
+          "heads": 0,
+          "response_bytes": 18
+        },
+        {
+          "arm": "grouped",
+          "warmup": false,
+          "status": "matched",
+          "wall_s": 1.281049,
+          "gets": 21,
+          "heads": 0,
+          "response_bytes": 21
+        },
+        {
+          "arm": "grouped",
+          "warmup": false,
+          "status": "matched",
+          "wall_s": 0.269315,
+          "gets": 21,
+          "heads": 0,
+          "response_bytes": 21
+        },
+        {
+          "arm": "guard",
+          "warmup": false,
+          "status": "matched",
+          "wall_s": 0.241612,
+          "gets": 18,
+          "heads": 0,
+          "response_bytes": 18
+        }
+      ],
+      "plans": {
+        "grouped": {
+          "foreign_scans": [
+            {
+              "alias": "web_sales",
+              "loops": 1,
+              "rows_per_loop": 143646.0
+            },
+            {
+              "alias": "ws1",
+              "loops": 1,
+              "rows_per_loop": 283.0
+            },
+            {
+              "alias": "customer_address",
+              "loops": 1,
+              "rows_per_loop": 2156.0
+            },
+            {
+              "alias": "web_site",
+              "loops": 1,
+              "rows_per_loop": 4.0
+            },
+            {
+              "alias": "web_returns",
+              "loops": 1,
+              "rows_per_loop": 1.0
+            },
+            {
+              "alias": "date_dim",
+              "loops": 0,
+              "rows_per_loop": 0
+            }
+          ],
+          "joins": [
+            {
+              "node": "Nested Loop",
+              "kind": "Inner",
+              "loops": 1,
+              "rows_per_loop": 0.0
+            },
+            {
+              "node": "Merge Join",
+              "kind": "Semi",
+              "loops": 1,
+              "rows_per_loop": 0.0
+            },
+            {
+              "node": "Hash Join",
+              "kind": "Semi",
+              "loops": 1,
+              "rows_per_loop": 0.0
+            },
+            {
+              "node": "Hash Join",
+              "kind": "Inner",
+              "loops": 1,
+              "rows_per_loop": 1.0
+            },
+            {
+              "node": "Hash Join",
+              "kind": "Inner",
+              "loops": 1,
+              "rows_per_loop": 5.0
+            },
+            {
+              "node": "Hash Join",
+              "kind": "Inner",
+              "loops": 1,
+              "rows_per_loop": 0.0
+            }
+          ],
+          "temp_blocks_read": 458,
+          "temp_blocks_written": 459,
+          "one_time_filters": [],
+          "producer_rows": [
+            0.0
+          ]
+        },
+        "guard": {
+          "foreign_scans": [
+            {
+              "alias": "web_sales",
+              "loops": 1,
+              "rows_per_loop": 143646.0
+            },
+            {
+              "alias": "web_site",
+              "loops": 0,
+              "rows_per_loop": 0
+            },
+            {
+              "alias": "ws1",
+              "loops": 0,
+              "rows_per_loop": 0
+            },
+            {
+              "alias": "date_dim",
+              "loops": 0,
+              "rows_per_loop": 0
+            },
+            {
+              "alias": "customer_address",
+              "loops": 0,
+              "rows_per_loop": 0
+            },
+            {
+              "alias": "web_returns",
+              "loops": 0,
+              "rows_per_loop": 0
+            }
+          ],
+          "joins": [
+            {
+              "node": "Nested Loop",
+              "kind": "Inner",
+              "loops": 0,
+              "rows_per_loop": 0
+            },
+            {
+              "node": "Nested Loop",
+              "kind": "Inner",
+              "loops": 0,
+              "rows_per_loop": 0
+            },
+            {
+              "node": "Hash Join",
+              "kind": "Semi",
+              "loops": 0,
+              "rows_per_loop": 0
+            },
+            {
+              "node": "Hash Join",
+              "kind": "Inner",
+              "loops": 0,
+              "rows_per_loop": 0
+            },
+            {
+              "node": "Hash Join",
+              "kind": "Inner",
+              "loops": 0,
+              "rows_per_loop": 0
+            },
+            {
+              "node": "Hash Join",
+              "kind": "Inner",
+              "loops": 0,
+              "rows_per_loop": 0
+            }
+          ],
+          "temp_blocks_read": 458,
+          "temp_blocks_written": 459,
+          "one_time_filters": [
+            "(InitPlan exists_1).col1"
+          ],
+          "producer_rows": [
+            0.0
+          ]
+        }
+      }
+    }
+  }
+}
