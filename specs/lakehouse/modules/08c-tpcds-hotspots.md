@@ -499,10 +499,17 @@ fires on either side's estimated `rows > 100` or on the largest lakehouse row
 estimate behind a subquery or append member; a direct bare input keeps the
 threshold on its estimated rows. Rule 1 and Rule 2 therefore apply to
 unmaterialized lakehouse subqueries and append parents on both fork and stock
-PG19 (`fdw-nestloop-guard-check.py`, cases `4b`–`4aa`). The repeated inner loops
-are demonstrated on that fixture; that the SF10 `q15` and `q82` statements
-rescan an inner the same way remains a hypothesis pending the instrumented
-plans this section asks for.
+PG19 (`fdw-nestloop-guard-check.py`, cases `4b`–`4aa`). The heap control demonstrates repeated inner loops. On the pinned SF10
+q15 scoped FDW run, all three aggregates and all 24 foreign scan nodes
+executed once. Four distinct scans of `store_sales` each returned 28,800,991
+rows against an estimate of 1,000. The root recorded 3,429,538 temp blocks
+written. Test authorized local estimates and spill costs before extending
+the nested-loop guard. On the managed cut two seven-row materialized date
+inputs each ran 27,690,393 times. Disabling nested loops diagnostically
+removed both replays at identical per-table object traffic. Cost that
+join shape separately from managed projection and pruning. q82 needs its
+own instrumented plan.
+[Pinned q15 execution and scope](fixtures/sf10-gap/q15-current.md)
 
 ### P2 · qualify the shipped path across hosts
 
