@@ -18,7 +18,7 @@ For each face (the guard's ENTRY_POINTS) it fails when:
     local that only `lakehouse_read_cost(...)` ever assigns;
   - a LakehouseReadCost is declared at file scope, initialized or assigned
     from anything but `lakehouse_read_cost(...)`, written through a member,
-    or has its address taken;
+    or exposed by taking the address of the value or one of its members;
   - rows, pages or tuples of a RelOptInfo is written, or a whole Path or
     RelOptInfo is assigned;
   - lakehouse_read_cost is called with anything but `x->rows` and `x->pages`
@@ -37,6 +37,7 @@ skipped and exits 0, unless --require is given.
 """
 
 import argparse
+from ctypes import c_uint
 import json
 import os
 import re
@@ -54,6 +55,8 @@ INPUT_FIELDS = ("rows", "pages", "tuples")
 WHOLE_RECORDS = ("Path", "RelOptInfo")
 MODEL_HEADER = "read_planning.h"
 COST_TYPE = "LakehouseReadCost"
+# CXUnaryOperator_AddrOf in clang-c/Index.h (libclang 18.1.1).
+UNARY_ADDRESS_OF = 5
 FOREIGN_PATH = "create_foreignscan_path"
 # Flags of GCC's command line that clang's parser rejects or need not see.
 # An assignment operator after optional blanks, comments and splices.
@@ -76,6 +79,12 @@ def bindings():
         cindex.Index.create()
     except Exception as error:  # the bindings load libclang lazily
         return None, f"libclang not loadable ({error})"
+    try:
+        unary = cindex.conf.lib.clang_getCursorUnaryOperatorKind
+    except AttributeError:
+        return None, "libclang lacks the unary operator API (use the pinned libclang)"
+    unary.argtypes = [cindex.Cursor]
+    unary.restype = c_uint
     return cindex, None
 
 
@@ -291,14 +300,23 @@ class Face:
             if init and not self.is_model_call(init[-1]):
                 self.problems.append(f"{self.where(value)}: initializes {value.spelling} from "
                                      f"something other than {MODEL}(...) [ast]")
+        unary_kind = self.ci.conf.lib.clang_getCursorUnaryOperatorKind
         for function in found.values():
             for cursor in function.walk_preorder():
-                if cursor.kind == self.kind.UNARY_OPERATOR and self.in_face(cursor):
-                    tokens = [token.spelling for token in cursor.get_tokens()]
-                    operand = self.referenced_variable(next(iter(cursor.get_children()), None))
-                    if tokens[:1] == ["&"] and operand is not None and self.is_cost_type(operand.type):
-                        self.problems.append(f"{self.where(cursor)}: takes the address of "
-                                             f"{operand.spelling}, a {COST_TYPE} [ast]")
+                if (cursor.kind != self.kind.UNARY_OPERATOR or not self.in_face(cursor)
+                        or unary_kind(cursor) != UNARY_ADDRESS_OF):
+                    continue
+                operand = self.unwrap(next(iter(cursor.get_children()), None))
+                variable = self.referenced_variable(operand)
+                if variable is not None and self.is_cost_type(variable.type):
+                    self.problems.append(f"{self.where(cursor)}: takes the address of "
+                                         f"{variable.spelling}, a {COST_TYPE} [ast]")
+                elif operand is not None and operand.kind == self.kind.MEMBER_REF_EXPR:
+                    field = operand.referenced
+                    record = field.semantic_parent if field is not None else None
+                    if record is not None and self.is_cost_type(record.type):
+                        self.problems.append(f"{self.where(cursor)}: takes the address of member "
+                                             f"{field.spelling} of a {COST_TYPE} [ast]")
             for target, op, value, cursor in self.writes(function):
                 variable = self.referenced_variable(target)
                 if variable is not None and self.is_cost_type(variable.type):

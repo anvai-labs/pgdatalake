@@ -234,6 +234,33 @@ class ReadPlanningAstTest(unittest.TestCase):
             with self.subTest(tile=tile):
                 self.assert_flagged(self.check("managed_scan.c", text, extra), fragment)
 
+    def test_model_cost_members_cannot_escape_by_address(self):
+        for face, source in (('managed_scan.c', MANAGED), ('fdw_plan.c', FDW)):
+            for field, address in (('total_cost', '&((cost).total_cost)'),
+                                   ('startup_cost', 'ADDRESS(cost.startup_cost)'),
+                                   ('total_cost', '&pointer->total_cost')):
+                with self.subTest(face=face, address=address):
+                    tail = ('\n#include "address.h"\nextern void tweak(Cost *);\n'
+                            'typedef LakehouseReadCost Price;\nvoid\nprobe(Price cost, Price *pointer)\n'
+                            f'{{\n tweak({address});\n}}\n')
+                    problems = self.check(face, source + tail, {'address.h': '#define ADDRESS(x) (&(x))\n'})
+                    self.assert_flagged(problems, f'takes the address of member {field} of a LakehouseReadCost')
+
+    def test_whole_model_cost_address_still_fails(self):
+        tail = ('\n#define ADDRESS(x) (&(x))\nextern void tweak(LakehouseReadCost *);\n'
+                'void\nprobe(LakehouseReadCost cost)\n{ tweak(ADDRESS(cost)); }\n')
+        self.assert_flagged(self.check('managed_scan.c', MANAGED + tail),
+                            'takes the address of cost, a LakehouseReadCost')
+
+    def test_address_of_unrelated_cost_fields_stays_clean(self):
+        tail = ('\nstruct Other { Cost total_cost; };\nextern void inspect(Cost *);\n'
+                'void\nprobe(struct Other *other)\n{\n'
+                ' struct LakehouseReadCost { Cost total_cost; } local;\n'
+                ' inspect(&other->total_cost);\n inspect(&local.total_cost);\n}\n')
+        for face, source in (('managed_scan.c', MANAGED), ('fdw_plan.c', FDW)):
+            with self.subTest(face=face):
+                self.assertEqual(self.check(face, source + tail), [])
+
     def test_faithful_spellings_stay_clean(self):
         # Spellings the lexical guard trades against: real calls through
         # wrappers, grouping and typedef shadows must pass here.
