@@ -448,6 +448,13 @@ binary64 steps after conversion. DuckDB did not reproduce its archived
 digest for q9 or q31. Keep the typed digest gate and check those two
 on pinned inputs before attributing their historical differences.
 
+The [DuckDB stability control](fixtures/sf10-gap/stability.md) found
+variation only in the coefficient columns for q42 and q43 across
+three original runs per query on regenerated SF10 data. For q69 two
+rows tied at the limit and either could fill the last slot. Capture
+every sample's rows on pinned inputs before attributing the historical
+failures. Keep these three outside the timed comparison.
+
 ### P1 · cost the repeated inner in PostgreSQL
 
 q15 contributes 183.093 s to the 605.770 s matched PG subset. Its
