@@ -9,6 +9,7 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
+#[cfg(test)]
 mod tests;
 
 impl FileBatch {
@@ -134,9 +135,17 @@ impl Shared {
         Ok(())
     }
 
-    fn receive(&self, index: usize) -> Result<Option<FileBatch>, UnitError> {
-        let mut state = self.lock();
+    fn receive(
+        &self,
+        index: usize,
+        interrupted: &mut impl FnMut() -> bool,
+    ) -> Result<Option<FileBatch>, UnitError> {
         loop {
+            // Only the caller polls the host. Never run a callback under the queue lock.
+            if interrupted() {
+                return Err(UnitError::Cancelled);
+            }
+            let mut state = self.lock();
             self.token.check()?;
             let lane = &mut state.lanes[index];
             if let Some((batch, bytes)) = lane.queue.pop_front() {
@@ -149,7 +158,7 @@ impl Shared {
                 self.changed.notify_all();
                 return Ok(None);
             }
-            state = self.wait(state);
+            drop(self.wait(state));
         }
     }
 
@@ -260,13 +269,21 @@ impl ScanPool {
 
     /// Failure is terminal. Join before reporting it, even if another
     /// producer is waiting on a full lane. Subsequent pulls return EOF.
+    #[cfg(test)]
     pub(crate) fn next(&mut self) -> Result<Option<FileBatch>, UnitError> {
+        self.next_interruptible(|| false)
+    }
+
+    pub(crate) fn next_interruptible(
+        &mut self,
+        mut interrupted: impl FnMut() -> bool,
+    ) -> Result<Option<FileBatch>, UnitError> {
         if self.handles.is_empty() {
             return Ok(None);
         }
         while self.next_file < self.files {
             let index = self.next_file % self.handles.len();
-            match self.shared.receive(index) {
+            match self.shared.receive(index, &mut interrupted) {
                 Ok(Some(batch)) => return Ok(Some(batch)),
                 Ok(None) => self.next_file += 1,
                 Err(error) => {

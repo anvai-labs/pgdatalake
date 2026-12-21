@@ -1,0 +1,235 @@
+//! Main-thread handles for module 21a. Only test admissions qualify until
+//! the backend's signal, resource and exit gates have been proved.
+use super::{
+    batch_for_c, panic_message, set_err, PgDatalakeBatchColumn, PgDatalakeRowBatch, ScanSession,
+};
+use crate::parquet::{BatchView, ParquetRows};
+use crate::scan_helpers::{HelperPlan, Limits, ScanPool, UnitError};
+use crate::storage::{ReadCancellation, ReadInterruptProbe};
+use arrow::record_batch::RecordBatch;
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::ffi::{c_char, CStr};
+use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+// Never use a caller-supplied integer as a pointer. IDs are unique across
+// threads, but the table and all borrowed SQL views belong to one thread.
+static NEXT: AtomicU64 = AtomicU64::new(1);
+thread_local! {
+    static SCANS: RefCell<HashMap<u64, Scan>> = RefCell::default();
+}
+
+struct Scan {
+    pool: ScanPool,
+    probe: Option<ReadInterruptProbe>,
+    projection: Vec<String>,
+    arrays: Option<RecordBatch>,
+    view: Option<BatchView>,
+    columns: Vec<PgDatalakeBatchColumn>,
+    failure: Option<String>,
+}
+
+fn describe(error: UnitError) -> String {
+    match error {
+        UnitError::Cancelled => "scan helper cancelled".into(),
+        UnitError::Task(e) => e.to_string(),
+        UnitError::Panicked => "scan helper panicked".into(),
+        UnitError::InvalidLimits => "invalid scan helper limits".into(),
+        UnitError::Start(kind) => format!("scan helper start: {kind}"),
+        UnitError::ByteOverflow => "scan helper byte overflow".into(),
+        UnitError::BatchTooLarge { bytes, limit } => {
+            format!("scan helper batch needs {bytes} bytes, limit {limit}")
+        }
+    }
+}
+
+impl Scan {
+    fn invalidate(&mut self) {
+        self.columns.clear();
+        self.view = None;
+        self.arrays = None;
+    }
+
+    fn pull(&mut self) -> Result<Option<(u64, PgDatalakeRowBatch)>, String> {
+        self.invalidate();
+        let probe = self.probe;
+        let Some(batch) = self
+            .pool
+            .next_interruptible(|| probe.is_some_and(|f| f()))
+            .map_err(describe)?
+        else {
+            return Ok(None);
+        };
+        let arrays = self.arrays.insert(batch.data);
+        let cols = ParquetRows::batch_columns(arrays, 0..arrays.num_columns(), &self.projection)
+            .map_err(|e| e.to_string())?;
+        let view = self.view.insert(BatchView {
+            rows: arrays.num_rows(),
+            live_idx: batch.live_idx,
+            start_abs: batch.start_abs,
+            cols,
+        });
+        Ok(Some((batch.file, batch_for_c(view, &mut self.columns))))
+    }
+
+    fn next(&mut self) -> Result<Option<(u64, PgDatalakeRowBatch)>, String> {
+        if let Some(error) = &self.failure {
+            return Err(error.clone());
+        }
+        let result = catch_unwind(AssertUnwindSafe(|| self.pull()))
+            .unwrap_or_else(|panic| Err(panic_message(&panic)));
+        if let Err(error) = &result {
+            self.pool.stop();
+            self.invalidate();
+            self.failure = Some(error.clone());
+        }
+        result
+    }
+}
+
+fn registry<T>(op: impl FnOnce(&mut HashMap<u64, Scan>) -> Result<T, String>) -> Result<T, String> {
+    SCANS
+        .try_with(|table| {
+            let mut scans = table
+                .try_borrow_mut()
+                .map_err(|_| "reentrant scan helper call")?;
+            op(&mut scans)
+        })
+        .map_err(|_| "scan helper table unavailable")?
+}
+
+/// Begin on first demand. Returns a nonzero thread-local handle or zero on
+/// refusal or error. The original session remains owned by its caller.
+/// Production admissions remain disabled pending the host safety gates.
+///
+/// # Safety
+/// A non-null session must be live during this call. Projection is null or
+/// a terminated UTF-8 JSON array. The optional probe must remain callable on
+/// this thread until stop and must never raise an error or unwind. Error
+/// storage is null or writable for `err_len` bytes and disjoint from inputs.
+#[no_mangle]
+pub unsafe extern "C" fn pg_datalake_scan_helpers_begin(
+    session: *const ScanSession,
+    projection: *const c_char,
+    workers: u32,
+    batches: u32,
+    bytes: u64,
+    probe: Option<extern "C" fn() -> bool>,
+    err_buf: *mut c_char,
+    err_len: usize,
+) -> u64 {
+    let result = catch_unwind(AssertUnwindSafe(|| -> Result<u64, String> {
+        let session = session.as_ref().ok_or("NULL scan session")?;
+        let limits = Limits {
+            workers: workers as usize,
+            batches: batches as usize,
+            bytes: usize::try_from(bytes).map_err(|_| "scan helper byte limit out of range")?,
+        };
+        if probe.is_some_and(|f| f()) {
+            return Err(describe(UnitError::Cancelled));
+        }
+        let names: Vec<String> = if projection.is_null() {
+            Vec::new()
+        } else {
+            serde_json::from_slice(CStr::from_ptr(projection).to_bytes())
+                .map_err(|_| "invalid scan helper projection")?
+        };
+        let fields: Vec<_> = names.iter().map(String::as_str).collect();
+        let plan = HelperPlan::new(
+            &session.read,
+            &fields,
+            session.read_options(None, session.join_hint.as_ref()),
+            ReadCancellation::default(),
+        )
+        .ok_or("scan helper admission refused")?;
+        let id = NEXT
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
+            .map_err(|_| "scan helper handles exhausted")?;
+        registry(|scans| {
+            let pool = ScanPool::start(plan, limits).map_err(describe)?;
+            scans.insert(
+                id,
+                Scan {
+                    pool,
+                    probe,
+                    projection: names,
+                    arrays: None,
+                    view: None,
+                    columns: Vec::new(),
+                    failure: None,
+                },
+            );
+            Ok(id)
+        })
+    }))
+    .unwrap_or_else(|panic| Err(panic_message(&panic)));
+    result.unwrap_or_else(|message| {
+        set_err(err_buf, err_len, &message);
+        0
+    })
+}
+
+/// Pull one nonempty batch on the creating thread. Returns 0 for a batch,
+/// 1 for EOF and 2 for an error. File index and batch are valid only on 0.
+/// The returned pointers expire on the next pull or stop.
+///
+/// # Safety
+/// Non-null outputs must be writable and disjoint from each other, previous
+/// results and the optional writable error buffer of length `err_len`.
+#[no_mangle]
+pub unsafe extern "C" fn pg_datalake_scan_helpers_next_batch(
+    id: u64,
+    file: *mut u64,
+    out: *mut PgDatalakeRowBatch,
+    err_buf: *mut c_char,
+    err_len: usize,
+) -> i32 {
+    let result = catch_unwind(AssertUnwindSafe(|| -> Result<i32, String> {
+        if file.is_null() || out.is_null() {
+            return Err("NULL scan helper output".into());
+        }
+        *file = u64::MAX;
+        *out = PgDatalakeRowBatch::default();
+        let batch = registry(|scans| {
+            scans
+                .get_mut(&id)
+                .ok_or("invalid scan helper handle")?
+                .next()
+        })?;
+        if let Some((index, batch)) = batch {
+            *file = index;
+            *out = batch;
+            Ok(0)
+        } else {
+            Ok(1)
+        }
+    }))
+    .unwrap_or_else(|panic| Err(panic_message(&panic)));
+    result.unwrap_or_else(|message| {
+        set_err(err_buf, err_len, &message);
+        2
+    })
+}
+
+/// Stop and join on the creating thread. Returns 0 on stop, 1 for an
+/// absent handle (including a repeated stop), or 2 on error.
+///
+/// # Safety
+/// Error storage is null or writable for `err_len` bytes.
+#[no_mangle]
+pub unsafe extern "C" fn pg_datalake_scan_helpers_stop(
+    id: u64,
+    err_buf: *mut c_char,
+    err_len: usize,
+) -> i32 {
+    let result = catch_unwind(AssertUnwindSafe(|| {
+        let removed = registry(|scans| Ok(scans.remove(&id)))?;
+        Ok(i32::from(removed.is_none()))
+    }))
+    .unwrap_or_else(|panic| Err(panic_message(&panic)));
+    result.unwrap_or_else(|message| {
+        set_err(err_buf, err_len, &message);
+        2
+    })
+}

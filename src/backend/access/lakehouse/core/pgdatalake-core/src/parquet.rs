@@ -3943,12 +3943,6 @@ impl ParquetRows {
     /// via `live_idx`; the C consumer never sees dead rows.
     /// An error terminates the cursor and is returned on subsequent advances.
     pub fn next_batch(&mut self) -> Result<Option<BatchView>, StorageError> {
-        use arrow::array::Array as _;
-        use arrow::array::{
-            TimestampMicrosecondArray, TimestampMillisecondArray, TimestampNanosecondArray,
-            TimestampSecondArray,
-        };
-        use arrow::datatypes::DataType as DT;
         loop {
             if !self.advance_batch()? {
                 return Ok(None);
@@ -3962,284 +3956,12 @@ impl ParquetRows {
                 continue;
             }
             let batch = self.current.as_ref().expect("just set");
-            let mut cols = Vec::with_capacity(self.projection_len);
-            let nrows = self.num_rows_in_current;
-            for c in 0..self.projection_len {
-                let arr_idx = self.column_indices[c];
-                let col = batch.column(arr_idx);
-                let nulls = if col.null_count() == 0 {
-                    vec![0u8; nrows]
-                } else {
-                    (0..nrows).map(|r| u8::from(col.is_null(r))).collect()
-                };
-                let mut view = BatchColumnView {
-                    kind: BatchKind::Rendered,
-                    decimal_scale: 0,
-                    bools: Vec::new(),
-                    i64s: arrow::buffer::ScalarBuffer::from(Vec::new()),
-                    f64s: arrow::buffer::ScalarBuffer::from(Vec::new()),
-                    spans: Vec::new(),
-                    rendered: Vec::new(),
-                    nulls,
-                };
-                match col.data_type() {
-                    DT::Boolean => {
-                        view.kind = BatchKind::Bool;
-                        let a = col
-                            .as_any()
-                            .downcast_ref::<arrow::array::BooleanArray>()
-                            .expect("boolean array");
-                        view.bools = (0..nrows).map(|r| u8::from(a.value(r))).collect();
-                    }
-                    DT::Int32 => {
-                        view.kind = BatchKind::Int64;
-                        let a = col
-                            .as_any()
-                            .downcast_ref::<arrow::array::Int32Array>()
-                            .expect("int32 array");
-                        view.i64s = a.values().iter().map(|&v| i64::from(v)).collect();
-                    }
-                    DT::Int64 => {
-                        view.kind = BatchKind::Int64;
-                        let a = col
-                            .as_any()
-                            .downcast_ref::<arrow::array::Int64Array>()
-                            .expect("int64 array");
-                        view.i64s = a.values().clone();
-                    }
-                    DT::Date64 => {
-                        view.kind = BatchKind::Int64;
-                        let a = col
-                            .as_any()
-                            .downcast_ref::<arrow::array::Date64Array>()
-                            .expect("date64 array");
-                        view.i64s = a.values().clone();
-                    }
-                    DT::Float32 => {
-                        view.kind = BatchKind::Float64;
-                        let a = col
-                            .as_any()
-                            .downcast_ref::<arrow::array::Float32Array>()
-                            .expect("float32 array");
-                        view.f64s = a.values().iter().map(|&v| f64::from(v)).collect();
-                    }
-                    DT::Float64 => {
-                        view.kind = BatchKind::Float64;
-                        let a = col
-                            .as_any()
-                            .downcast_ref::<arrow::array::Float64Array>()
-                            .expect("float64 array");
-                        view.f64s = a.values().clone();
-                    }
-                    DT::Decimal128(_, scale) if *scale >= 0 => {
-                        let a = col
-                            .as_any()
-                            .downcast_ref::<arrow::array::Decimal128Array>()
-                            .expect("decimal128 array");
-                        let vals = a.values();
-                        let mut i64s = Vec::with_capacity(nrows);
-                        let mut all_fit = true;
-                        for (r, &v) in vals.iter().enumerate() {
-                            if view.nulls[r] != 0 {
-                                i64s.push(0);
-                            } else if let Ok(v64) = i64::try_from(v) {
-                                i64s.push(v64);
-                            } else {
-                                all_fit = false;
-                                break;
-                            }
-                        }
-                        if all_fit {
-                            view.kind = BatchKind::Decimal64;
-                            view.decimal_scale = i32::from(*scale);
-                            view.i64s = i64s.into();
-                        } else {
-                            view.kind = BatchKind::Rendered;
-                            view.rendered = (0..nrows)
-                                .map(|r| {
-                                    if view.nulls[r] != 0 {
-                                        String::new()
-                                    } else {
-                                        format_decimal128(vals[r], *scale)
-                                    }
-                                })
-                                .collect();
-                            view.spans = view
-                                .rendered
-                                .iter()
-                                .map(|s| BatchSpan {
-                                    ptr: s.as_ptr(),
-                                    len: s.len() as u64,
-                                })
-                                .collect();
-                        }
-                    }
-                    DT::Timestamp(unit, _) => {
-                        view.kind = BatchKind::TimestampUs;
-                        // exactly cell_from_arrow's per-unit rules (doc 05 §4);
-                        // temporal arrays are their own primitive types
-                        {
-                            let scaled: Vec<i64> = match unit {
-                                arrow::datatypes::TimeUnit::Second => {
-                                    let a = col
-                                        .as_any()
-                                        .downcast_ref::<TimestampSecondArray>()
-                                        .expect("timestamp array");
-                                    a.values().iter().map(|&v| v * 1_000_000).collect()
-                                }
-                                arrow::datatypes::TimeUnit::Millisecond => {
-                                    let a = col
-                                        .as_any()
-                                        .downcast_ref::<TimestampMillisecondArray>()
-                                        .expect("timestamp array");
-                                    a.values().iter().map(|&v| v * 1_000).collect()
-                                }
-                                arrow::datatypes::TimeUnit::Microsecond => {
-                                    let a = col
-                                        .as_any()
-                                        .downcast_ref::<TimestampMicrosecondArray>()
-                                        .expect("timestamp array");
-                                    a.values().to_vec()
-                                }
-                                arrow::datatypes::TimeUnit::Nanosecond => {
-                                    let a = col
-                                        .as_any()
-                                        .downcast_ref::<TimestampNanosecondArray>()
-                                        .expect("timestamp array");
-                                    a.values().iter().map(|&v| v / 1_000).collect()
-                                }
-                            };
-                            view.i64s = scaled.into();
-                        }
-                    }
-                    DT::Date32 => {
-                        view.kind = BatchKind::Date32;
-                        let a = col
-                            .as_any()
-                            .downcast_ref::<arrow::array::Date32Array>()
-                            .expect("date32 array");
-                        view.i64s = a.values().iter().map(|&v| i64::from(v)).collect();
-                    }
-                    DT::Utf8 => {
-                        view.kind = BatchKind::Text;
-                        let a = col
-                            .as_any()
-                            .downcast_ref::<arrow::array::StringArray>()
-                            .expect("utf8");
-                        view.rendered.reserve(nrows);
-                        for r in 0..nrows {
-                            let s = if view.nulls[r] != 0 { "" } else { a.value(r) };
-                            if s.contains('\0') {
-                                let error = StorageError::Decode(format!(
-                                    "column {:?} value contains an interior NUL byte and \
-                                     cannot be returned as text",
-                                    self.column_names.get(c).cloned().unwrap_or_default()
-                                ));
-                                return Err(self.stop_after_error(error));
-                            }
-                            view.rendered.push(s.to_string());
-                        }
-                        view.spans = view
-                            .rendered
-                            .iter()
-                            .map(|s| BatchSpan {
-                                ptr: s.as_ptr(),
-                                len: s.len() as u64,
-                            })
-                            .collect();
-                    }
-                    DT::LargeUtf8 => {
-                        view.kind = BatchKind::Text;
-                        let a = col
-                            .as_any()
-                            .downcast_ref::<arrow::array::LargeStringArray>()
-                            .expect("large utf8");
-                        view.rendered.reserve(nrows);
-                        for r in 0..nrows {
-                            let s = if view.nulls[r] != 0 { "" } else { a.value(r) };
-                            if s.contains('\0') {
-                                let error = StorageError::Decode(format!(
-                                    "column {:?} value contains an interior NUL byte and \
-                                     cannot be returned as text",
-                                    self.column_names.get(c).cloned().unwrap_or_default()
-                                ));
-                                return Err(self.stop_after_error(error));
-                            }
-                            view.rendered.push(s.to_string());
-                        }
-                        view.spans = view
-                            .rendered
-                            .iter()
-                            .map(|s| BatchSpan {
-                                ptr: s.as_ptr(),
-                                len: s.len() as u64,
-                            })
-                            .collect();
-                    }
-                    DT::Binary => {
-                        view.kind = BatchKind::Bytes;
-                        let a = col
-                            .as_any()
-                            .downcast_ref::<arrow::array::BinaryArray>()
-                            .expect("binary");
-                        view.spans = (0..nrows)
-                            .map(|r| {
-                                let b: &[u8] = if view.nulls[r] != 0 { &[] } else { a.value(r) };
-                                BatchSpan {
-                                    ptr: b.as_ptr(),
-                                    len: b.len() as u64,
-                                }
-                            })
-                            .collect();
-                    }
-                    DT::LargeBinary => {
-                        view.kind = BatchKind::Bytes;
-                        let a = col
-                            .as_any()
-                            .downcast_ref::<arrow::array::LargeBinaryArray>()
-                            .expect("large binary");
-                        view.spans = (0..nrows)
-                            .map(|r| {
-                                let b: &[u8] = if view.nulls[r] != 0 { &[] } else { a.value(r) };
-                                BatchSpan {
-                                    ptr: b.as_ptr(),
-                                    len: b.len() as u64,
-                                }
-                            })
-                            .collect();
-                    }
-                    // date/time/decimal/uuid/fixed-binary: the same
-                    // cell_from_arrow rendering as the per-row path, once
-                    // per batch instead of once per row
-                    _ => {
-                        view.kind = BatchKind::Rendered;
-                        for r in 0..self.num_rows_in_current {
-                            let s = match cell_from_arrow(col, r) {
-                                CellValue::Str(s) => s,
-                                CellValue::Null => String::new(),
-                                other => {
-                                    let error = StorageError::Decode(format!(
-                                        "batch render: unexpected cell {:?} for column {:?}",
-                                        other,
-                                        self.column_names.get(c).cloned().unwrap_or_default()
-                                    ));
-                                    return Err(self.stop_after_error(error));
-                                }
-                            };
-                            view.rendered.push(s);
-                        }
-                        view.spans = view
-                            .rendered
-                            .iter()
-                            .map(|s| BatchSpan {
-                                ptr: s.as_ptr(),
-                                len: s.len() as u64,
-                            })
-                            .collect();
-                    }
-                }
-                cols.push(view);
-            }
+            let cols = Self::batch_columns(
+                batch,
+                self.column_indices[..self.projection_len].iter().copied(),
+                &self.column_names,
+            )
+            .map_err(|error| self.stop_after_error(error))?;
             return Ok(Some(BatchView {
                 rows: self.num_rows_in_current,
                 // 2b: row-level predicate filter applied AFTER deletes —
@@ -4259,9 +3981,302 @@ impl ParquetRows {
         }
     }
 
+    /// Both readers borrow binary spans from the supplied Arrow arrays.
+    /// Their callers retain those arrays until the next pull or close.
+    pub(crate) fn batch_columns(
+        batch: &arrow::record_batch::RecordBatch,
+        indices: impl ExactSizeIterator<Item = usize>,
+        names: &[String],
+    ) -> Result<Vec<BatchColumnView>, StorageError> {
+        use arrow::array::Array as _;
+        use arrow::array::{
+            TimestampMicrosecondArray, TimestampMillisecondArray, TimestampNanosecondArray,
+            TimestampSecondArray,
+        };
+        use arrow::datatypes::DataType as DT;
+        let mut cols = Vec::with_capacity(indices.len());
+        let nrows = batch.num_rows();
+        for (c, arr_idx) in indices.enumerate() {
+            let col = batch.column(arr_idx);
+            let nulls = if col.null_count() == 0 {
+                vec![0u8; nrows]
+            } else {
+                (0..nrows).map(|r| u8::from(col.is_null(r))).collect()
+            };
+            let mut view = BatchColumnView {
+                kind: BatchKind::Rendered,
+                decimal_scale: 0,
+                bools: Vec::new(),
+                i64s: arrow::buffer::ScalarBuffer::from(Vec::new()),
+                f64s: arrow::buffer::ScalarBuffer::from(Vec::new()),
+                spans: Vec::new(),
+                rendered: Vec::new(),
+                nulls,
+            };
+            match col.data_type() {
+                DT::Boolean => {
+                    view.kind = BatchKind::Bool;
+                    let a = col
+                        .as_any()
+                        .downcast_ref::<arrow::array::BooleanArray>()
+                        .expect("boolean array");
+                    view.bools = (0..nrows).map(|r| u8::from(a.value(r))).collect();
+                }
+                DT::Int32 => {
+                    view.kind = BatchKind::Int64;
+                    let a = col
+                        .as_any()
+                        .downcast_ref::<arrow::array::Int32Array>()
+                        .expect("int32 array");
+                    view.i64s = a.values().iter().map(|&v| i64::from(v)).collect();
+                }
+                DT::Int64 => {
+                    view.kind = BatchKind::Int64;
+                    let a = col
+                        .as_any()
+                        .downcast_ref::<arrow::array::Int64Array>()
+                        .expect("int64 array");
+                    view.i64s = a.values().clone();
+                }
+                DT::Date64 => {
+                    view.kind = BatchKind::Int64;
+                    let a = col
+                        .as_any()
+                        .downcast_ref::<arrow::array::Date64Array>()
+                        .expect("date64 array");
+                    view.i64s = a.values().clone();
+                }
+                DT::Float32 => {
+                    view.kind = BatchKind::Float64;
+                    let a = col
+                        .as_any()
+                        .downcast_ref::<arrow::array::Float32Array>()
+                        .expect("float32 array");
+                    view.f64s = a.values().iter().map(|&v| f64::from(v)).collect();
+                }
+                DT::Float64 => {
+                    view.kind = BatchKind::Float64;
+                    let a = col
+                        .as_any()
+                        .downcast_ref::<arrow::array::Float64Array>()
+                        .expect("float64 array");
+                    view.f64s = a.values().clone();
+                }
+                DT::Decimal128(_, scale) if *scale >= 0 => {
+                    let a = col
+                        .as_any()
+                        .downcast_ref::<arrow::array::Decimal128Array>()
+                        .expect("decimal128 array");
+                    let vals = a.values();
+                    let mut i64s = Vec::with_capacity(nrows);
+                    let mut all_fit = true;
+                    for (r, &v) in vals.iter().enumerate() {
+                        if view.nulls[r] != 0 {
+                            i64s.push(0);
+                        } else if let Ok(v64) = i64::try_from(v) {
+                            i64s.push(v64);
+                        } else {
+                            all_fit = false;
+                            break;
+                        }
+                    }
+                    if all_fit {
+                        view.kind = BatchKind::Decimal64;
+                        view.decimal_scale = i32::from(*scale);
+                        view.i64s = i64s.into();
+                    } else {
+                        view.kind = BatchKind::Rendered;
+                        view.rendered = (0..nrows)
+                            .map(|r| {
+                                if view.nulls[r] != 0 {
+                                    String::new()
+                                } else {
+                                    format_decimal128(vals[r], *scale)
+                                }
+                            })
+                            .collect();
+                        view.spans = view
+                            .rendered
+                            .iter()
+                            .map(|s| BatchSpan {
+                                ptr: s.as_ptr(),
+                                len: s.len() as u64,
+                            })
+                            .collect();
+                    }
+                }
+                DT::Timestamp(unit, _) => {
+                    view.kind = BatchKind::TimestampUs;
+                    // exactly cell_from_arrow's per-unit rules (doc 05 §4);
+                    // temporal arrays are their own primitive types
+                    {
+                        let scaled: Vec<i64> = match unit {
+                            arrow::datatypes::TimeUnit::Second => {
+                                let a = col
+                                    .as_any()
+                                    .downcast_ref::<TimestampSecondArray>()
+                                    .expect("timestamp array");
+                                a.values().iter().map(|&v| v * 1_000_000).collect()
+                            }
+                            arrow::datatypes::TimeUnit::Millisecond => {
+                                let a = col
+                                    .as_any()
+                                    .downcast_ref::<TimestampMillisecondArray>()
+                                    .expect("timestamp array");
+                                a.values().iter().map(|&v| v * 1_000).collect()
+                            }
+                            arrow::datatypes::TimeUnit::Microsecond => {
+                                let a = col
+                                    .as_any()
+                                    .downcast_ref::<TimestampMicrosecondArray>()
+                                    .expect("timestamp array");
+                                a.values().to_vec()
+                            }
+                            arrow::datatypes::TimeUnit::Nanosecond => {
+                                let a = col
+                                    .as_any()
+                                    .downcast_ref::<TimestampNanosecondArray>()
+                                    .expect("timestamp array");
+                                a.values().iter().map(|&v| v / 1_000).collect()
+                            }
+                        };
+                        view.i64s = scaled.into();
+                    }
+                }
+                DT::Date32 => {
+                    view.kind = BatchKind::Date32;
+                    let a = col
+                        .as_any()
+                        .downcast_ref::<arrow::array::Date32Array>()
+                        .expect("date32 array");
+                    view.i64s = a.values().iter().map(|&v| i64::from(v)).collect();
+                }
+                DT::Utf8 => {
+                    view.kind = BatchKind::Text;
+                    let a = col
+                        .as_any()
+                        .downcast_ref::<arrow::array::StringArray>()
+                        .expect("utf8");
+                    view.rendered.reserve(nrows);
+                    for r in 0..nrows {
+                        let s = if view.nulls[r] != 0 { "" } else { a.value(r) };
+                        if s.contains('\0') {
+                            let error = StorageError::Decode(format!(
+                                "column {:?} value contains an interior NUL byte and \
+                                     cannot be returned as text",
+                                names.get(c).cloned().unwrap_or_default()
+                            ));
+                            return Err(error);
+                        }
+                        view.rendered.push(s.to_string());
+                    }
+                    view.spans = view
+                        .rendered
+                        .iter()
+                        .map(|s| BatchSpan {
+                            ptr: s.as_ptr(),
+                            len: s.len() as u64,
+                        })
+                        .collect();
+                }
+                DT::LargeUtf8 => {
+                    view.kind = BatchKind::Text;
+                    let a = col
+                        .as_any()
+                        .downcast_ref::<arrow::array::LargeStringArray>()
+                        .expect("large utf8");
+                    view.rendered.reserve(nrows);
+                    for r in 0..nrows {
+                        let s = if view.nulls[r] != 0 { "" } else { a.value(r) };
+                        if s.contains('\0') {
+                            let error = StorageError::Decode(format!(
+                                "column {:?} value contains an interior NUL byte and \
+                                     cannot be returned as text",
+                                names.get(c).cloned().unwrap_or_default()
+                            ));
+                            return Err(error);
+                        }
+                        view.rendered.push(s.to_string());
+                    }
+                    view.spans = view
+                        .rendered
+                        .iter()
+                        .map(|s| BatchSpan {
+                            ptr: s.as_ptr(),
+                            len: s.len() as u64,
+                        })
+                        .collect();
+                }
+                DT::Binary => {
+                    view.kind = BatchKind::Bytes;
+                    let a = col
+                        .as_any()
+                        .downcast_ref::<arrow::array::BinaryArray>()
+                        .expect("binary");
+                    view.spans = (0..nrows)
+                        .map(|r| {
+                            let b: &[u8] = if view.nulls[r] != 0 { &[] } else { a.value(r) };
+                            BatchSpan {
+                                ptr: b.as_ptr(),
+                                len: b.len() as u64,
+                            }
+                        })
+                        .collect();
+                }
+                DT::LargeBinary => {
+                    view.kind = BatchKind::Bytes;
+                    let a = col
+                        .as_any()
+                        .downcast_ref::<arrow::array::LargeBinaryArray>()
+                        .expect("large binary");
+                    view.spans = (0..nrows)
+                        .map(|r| {
+                            let b: &[u8] = if view.nulls[r] != 0 { &[] } else { a.value(r) };
+                            BatchSpan {
+                                ptr: b.as_ptr(),
+                                len: b.len() as u64,
+                            }
+                        })
+                        .collect();
+                }
+                // date/time/decimal/uuid/fixed-binary: the same
+                // cell_from_arrow rendering as the per-row path, once
+                // per batch instead of once per row
+                _ => {
+                    view.kind = BatchKind::Rendered;
+                    for r in 0..nrows {
+                        let s = match cell_from_arrow(col, r) {
+                            CellValue::Str(s) => s,
+                            CellValue::Null => String::new(),
+                            other => {
+                                let error = StorageError::Decode(format!(
+                                    "batch render: unexpected cell {:?} for column {:?}",
+                                    other,
+                                    names.get(c).cloned().unwrap_or_default()
+                                ));
+                                return Err(error);
+                            }
+                        };
+                        view.rendered.push(s);
+                    }
+                    view.spans = view
+                        .rendered
+                        .iter()
+                        .map(|s| BatchSpan {
+                            ptr: s.as_ptr(),
+                            len: s.len() as u64,
+                        })
+                        .collect();
+                }
+            }
+            cols.push(view);
+        }
+        Ok(cols)
+    }
+
     /// Keep the SQL cursor's deletion, predicate and conversion checks, but
     /// send only owned projected arrays. Private equality keys stay here.
-    #[cfg(all(test, feature = "host-integration"))]
+    #[cfg(feature = "host-integration")]
     pub(crate) fn next_file_batch(
         &mut self,
         file: u64,
