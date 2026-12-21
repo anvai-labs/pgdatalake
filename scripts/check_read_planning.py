@@ -504,11 +504,22 @@ def writes_to(variable):
 
 def whole_identifier(code, match):
     """Regex word boundaries split identifiers at combining marks and GNU '$'."""
+    return whole_identifier_span(code, match.start(), match.end())
+
+
+def whole_identifier_span(code, start, end):
     def continues(char):
         return char == '$' or ('A' + char).isidentifier()
 
-    return not ((match.start() and continues(code[match.start() - 1]))
-                or (match.end() < len(code) and continues(code[match.end()])))
+    return not ((start and continues(code[start - 1]))
+                or (end < len(code) and continues(code[end])))
+
+
+def read_cost_type_is_whole(code, match):
+    """A type-bearing match can include qualifiers, names and initializers."""
+    name = 'LakehouseReadCost'
+    start = code.index(name, match.start(), match.end())
+    return whole_identifier_span(code, start, start + len(name))
 
 
 def core_name_tokens(code, patterns):
@@ -901,10 +912,13 @@ def declared_model_values(code, found, offset):
     for _, end, params, body_start, body in found.values():
         if body_start <= offset < end:
             body = without_decl_attributes(body, preserve_offsets=True)
-            scopes = [set(local_declarators(READ_COST_DECL, without_decl_attributes(params), ''))]
+            scopes = [set(local_declarators(READ_COST_DECL, without_decl_attributes(params), '',
+                                            type_is_whole=read_cost_type_is_whole))]
             cursor = 0
             while token := MODEL_SCOPE.search(body, cursor, offset - body_start):
                 cursor = token.end()
+                if token.group(1) and not read_cost_type_is_whole(body, token):
+                    continue
                 if token.group() not in ('{', '}'):
                     expires = loop_binding_end(body, token.start())
                     if expires is not None and expires <= offset - body_start:
@@ -944,6 +958,8 @@ def check_model_values(name, code, found, problems, *, header=False):
                          rf"({TYPE_QUALIFIER}{READ_COST_TYPE}\s*{TYPE_QUALIFIER})\)")
     if wrapped.search(code):
         def unwrap(match):
+            if not read_cost_type_is_whole(code, match):
+                return match.group()
             prefix = code[match.start():match.start(1)]
             return re.sub(r"[^\n]", " ", prefix) + match.group(1) + " "
         code = keep_cuts(wrapped.sub(unwrap, code), code)
@@ -953,6 +969,8 @@ def check_model_values(name, code, found, problems, *, header=False):
                   for body in AGGREGATE_BODY.finditer(initializers)]
     # A pointer first in a declaration does not make later declarators pointers.
     for pointer in re.finditer(rf"{READ_COST_TYPE}\s*{TYPE_QUALIFIER}(?:\(\s*)*\*", initializers):
+        if not read_cost_type_is_whole(initializers, pointer):
+            continue
         boundary = max(initializers.rfind(char, 0, pointer.start()) for char in ';{}')
         prefix = initializers[boundary + 1:pointer.start()]
         if prefix.count('(') > prefix.count(')'):
@@ -964,7 +982,7 @@ def check_model_values(name, code, found, problems, *, header=False):
             problems.append(f"{name}:{line_of(code, pointer.start())}: declares more than one "
                             "LakehouseReadCost in one declaration; declare each on its own")
     for match in READ_COST_DECL.finditer(initializers):
-        if match.start() and ('A' + initializers[match.start() - 1]).isidentifier():
+        if not read_cost_type_is_whole(initializers, match):
             continue
         statement = code[max(code.rfind(char, 0, match.start()) for char in ";{}") + 1:match.start()]
         if any(start <= match.start() < end for start, end in aggregates):
@@ -994,14 +1012,16 @@ def check_model_values(name, code, found, problems, *, header=False):
         if len(split_top_level(code[match.start():end if end >= 0 else len(code)], ",")) > 1:
             problems.append(f"{name}:{line_of(code, match.start())}: declares more than one "
                             f"LakehouseReadCost in one declaration; declare each on its own")
-    for match in list(BAD_INIT.finditer(initializers)) + list(COMPOUND_LITERAL.finditer(code)):
+    hand_built = (match for text, pattern in ((initializers, BAD_INIT), (code, COMPOUND_LITERAL))
+                  for match in pattern.finditer(text) if read_cost_type_is_whole(text, match))
+    for match in hand_built:
         problems.append(f"{name}:{line_of(code, match.start())}: builds a "
                         f"LakehouseReadCost by hand; only {MODEL} (read_planning.c) "
                         f"makes one")
     for function, (_, _, params, _, body) in found.items():
         params = without_decl_attributes(params, preserve_offsets=True)
         body = without_decl_attributes(body, preserve_offsets=True)
-        for variable in local_declarators(READ_COST_DECL, params, body):
+        for variable in local_declarators(READ_COST_DECL, params, body, type_is_whole=read_cost_type_is_whole):
             for write in writes_to(variable).finditer(params + body):
                 op = 1 if write.group(1) else 2
                 if write.group(op) and follows_call_or_control(params + body, write.start(op)):
@@ -1241,11 +1261,13 @@ def inside_parameter_list(body, offset):
     return prefix.count('(') > prefix.count(')')
 
 
-def local_declarators(pattern, params, body):
+def local_declarators(pattern, params, body, *, type_is_whole=None):
     """Function parameters and local declarations, excluding prototype arguments."""
     names = set()
     for text in (params, body):
         for declaration in pattern.finditer(text):
+            if type_is_whole is not None and not type_is_whole(text, declaration):
+                continue
             if not inside_parameter_list(text, declaration.start()):
                 names.add(declaration.group(1) if pattern.groups == 1 else declaration.groups())
     return sorted(names)

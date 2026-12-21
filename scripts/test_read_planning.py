@@ -1801,6 +1801,25 @@ spool(double rows)
                 "\t(void) lakehouse_read_cost(rel->rows, rel->pages);"))
             self.assert_flagged("builds a LakehouseReadCost by hand")
 
+    def test_model_cost_type_spelling_inside_an_identifier_is_not_a_type(self):
+        for face, source in (('managed_scan.c', MANAGED), ('fdw_plan.c', FDW)):
+            for type_name in ('q\u0301LakehouseReadCost', 'q$LakehouseReadCost'):
+                with self.subTest(face=face, type_name=type_name):
+                    self.write(face, source + f'\ntypedef int {type_name};\nvoid\nprobe(void)\n'
+                               f'{{\n {type_name} value = {{0}};\n}}\n')
+                    self.assertEqual(self.problems(), [])
+                    self.write(face, source)
+        self.append('managed_scan.c', '\nvoid\nprobe(void)\n{\n LakehouseReadCost value = {0};\n}\n')
+        self.assert_flagged('builds a LakehouseReadCost by hand', "probe: writes value ('value =')")
+
+    def test_model_cost_lookalike_does_not_prove_a_price_source(self):
+        for params, declaration in ((', q\u0301LakehouseReadCost value', ''),
+                                    ('', ' q\u0301LakehouseReadCost value = {0};\n')):
+            with self.subTest(parameter=bool(params)):
+                self.write('managed_scan.c', MANAGED + '\ntypedef struct { double total_cost; } q\u0301LakehouseReadCost;\n'
+                           f'void\nprobe(Path *p{params})\n{{\n{declaration} p->total_cost = value.total_cost;\n}}\n')
+                self.assert_flagged('value is no LakehouseReadCost this function takes from the model')
+
     def test_combining_characters_remain_in_macro_and_declaration_names(self):
         name = "model_q\u0301_hook"
         self.append(guard.SHARED[1], f"extern int {name};\n")
