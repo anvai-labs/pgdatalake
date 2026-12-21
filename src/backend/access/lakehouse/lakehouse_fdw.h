@@ -157,6 +157,12 @@ extern void lakehouse_join_bound_init(void);
 extern void lakehouse_join_bound_new_scan(LakehouseJoinFilter *filter,
 										  ForeignScanState *node);
 extern void lakehouse_join_guard_init(void);
+typedef struct LakehouseJoinCounts LakehouseJoinCounts;
+extern void lakehouse_join_counts_init(void);
+extern LakehouseJoinCounts *lakehouse_counts_start(Relation rel, int ncols);
+extern bool lakehouse_counts_bind(LakehouseJoinCounts *counts, ScanSession *session, Form_pg_attribute key, Form_pg_attribute filter);
+extern void lakehouse_counts_add(LakehouseJoinCounts *counts, const PgDatalakeRowBatch *batch);
+extern void lakehouse_counts_finish(LakehouseJoinCounts *counts, int64 live);
 
 extern bool lakehouse_trivial_count_shape(Query *parse);
 #ifndef LAKEHOUSE_STOCK_FDW

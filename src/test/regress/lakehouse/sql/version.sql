@@ -221,6 +221,13 @@ INSERT INTO shadow_fact SELECT i % 2, 'x' FROM generate_series(1, 100) AS i;
 ANALYZE shadow_fact;
 SELECT lakehouse.shadow_integer_join_rows('shadow_fact', 'k', ARRAY[1, 1, NULL]::bigint[]) = 100
        AS duplicate_pairs;
+DO $$
+BEGIN
+  IF current_setting('lakehouse.join_count_estimates') <> 'off' THEN
+    RAISE EXCEPTION 'join count estimates must be opt-in';
+  END IF;
+END
+$$;
 -- Complete frequencies distinguish an absent key from a sample gap.
 DO $$
 BEGIN

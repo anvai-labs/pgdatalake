@@ -1417,6 +1417,7 @@ lakehouse_join_guard_init(void)
 	if (join_guard_installed)
 		return;
 	join_guard_installed = true;
+	lakehouse_join_counts_init();
 
 	DefineCustomBoolVariable("lakehouse.nestloop_guard",
 							 "Avoid unmaterialized Nested Loop rescans over remote lakehouse inner inputs when safer join strategies exist.",

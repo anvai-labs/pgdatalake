@@ -118,6 +118,88 @@ def check_edges(sql, endpoint, identity):
                         'signed|502|2|32768|24576|3|t'], rows
 
 
+def check_join_counts(sql, calls):
+    # Distinct pins. The filtered dimension spans many more keys than
+    # the fact. Both have deletes and dimension keys can repeat.
+    sql("""CREATE FOREIGN TABLE sale_keys (sensor integer, bucket bigint)
+             SERVER scoped OPTIONS (table 'sampling.events', snapshot_id '501');
+           CREATE FOREIGN TABLE calendar_keys (at_limit integer, block_id bigint, changing bigint)
+             SERVER edge_srv OPTIONS (table 'sampling.edges', snapshot_id '502');
+           ANALYZE sale_keys; ANALYZE calendar_keys;
+           GRANT SELECT ON sale_keys, calendar_keys TO reader;
+           GRANT USAGE ON FOREIGN SERVER edge_srv TO reader""")
+    assert sql("SHOW lakehouse.join_count_estimates") == "off"
+    setup = """BEGIN;
+        SET LOCAL max_parallel_workers_per_gather=0;
+        SET LOCAL lakehouse.stats_source=recorded;
+        SET LOCAL lakehouse.join_key_pruning=off;
+        SET LOCAL lakehouse.join_count_estimates=on;
+        SELECT * FROM lakehouse.refresh_distinct('sale_keys', ARRAY['sensor'], 64);
+        SELECT * FROM lakehouse.refresh_distinct('calendar_keys', ARRAY['at_limit','block_id'], 8);
+    """
+    query = "SELECT f.sensor FROM sale_keys f JOIN calendar_keys d ON f.sensor=d.at_limit WHERE d.block_id=0"
+    actual = int(sql(f"SELECT count(*) FROM ({query}) s"))
+    # The deleted extra copy of key zero would add tens of thousands.
+    assert actual == 2 * sum(i % 7 <= 3 for i in range(20000, 360000)), actual
+
+    def plans(prefix, queries):
+        text = sql(prefix + "".join(
+            "SELECT 'plan-start'; EXPLAIN (FORMAT JSON) " + q + ";" for q in queries))
+        return [json.loads(part)[0]["Plan"]["Plan Rows"] for part in text.split("plan-start\n")[1:]]
+
+    control = [query + " AND f.sensor=1", query.replace(" JOIN ", " LEFT JOIN ").replace(
+        " WHERE d.block_id=0", " AND d.block_id=0"), query.replace("block_id", "changing")]
+    native = plans(setup + "SET LOCAL lakehouse.join_count_estimates=off;", [query, *control])
+    assert native[0] != actual, (native, actual)
+    start = len(calls)
+    plans(setup, [])
+    refresh = len(calls) - start
+    start = len(calls)
+    checked = plans(setup, [query, query.replace("block_id=0", "block_id=100"), *control])
+    assert checked == [actual, 1, *native[1:]], (checked, native, actual)
+    assert refresh > 0 and len(calls) - start == refresh
+    opposite = ("SELECT f.sensor FROM calendar_keys d JOIN sale_keys f "
+                "ON d.at_limit=f.sensor WHERE 0=d.block_id")
+    assert plans(setup, [opposite]) == [actual]
+    assert plans(setup + "SAVEPOINT nested;", [query]) == native[:1]
+    assert plans(setup + "SET LOCAL ROLE reader;", [query]) == native[:1]
+    assert plans(setup + "ALTER SERVER edge_srv OPTIONS (SET warehouse 'changed');",
+                 [query]) == native[:1]
+    # Replacing a synopsis with an over-budget one must forget the old keys.
+    for replacement in ["'sale_keys', ARRAY['bucket']",  # 34,000 distinct
+                        "'sale_keys', ARRAY['sensor','bucket']"]:  # 340,000 rows
+        assert plans(setup + f"SELECT * FROM lakehouse.refresh_distinct({replacement}, 64);",
+                     [query]) == native[:1]
+    # More than 4,096 matching rows on the dimension even though the
+    # dimension itself fits. Compare with the same refreshed statistics.
+    wide = setup.replace("'block_id'", "'changing'")
+    assert plans(wide, [control[2]]) == plans(
+        wide + "SET LOCAL lakehouse.join_count_estimates=off;", [control[2]])
+    for mode in ["force_generic_plan", "force_custom_plan"]:
+        prepared = (f"SET LOCAL plan_cache_mode={mode}; PREPARE measured(bigint) AS "
+                    + query.replace("block_id=0", "block_id=$1") + ";")
+        assert plans(setup + prepared, ["EXECUTE measured(0)"]) == plans(
+            setup + "SET LOCAL lakehouse.join_count_estimates=off;" + prepared, ["EXECUTE measured(0)"])
+    # A role-dependent plan disables runtime join pruning. With pruning
+    # enabled retain native sizing even after collecting the two summaries.
+    pruning = setup + "SET LOCAL lakehouse.join_key_pruning=on;"
+    clustered = pruning.replace("'sale_keys', ARRAY['sensor']", "'edges', ARRAY['block_id']")
+    clustered_query = query.replace("sale_keys", "edges").replace("sensor", "block_id")
+    for enabled in ("off", "on"):
+        text = sql(clustered + f"SET LOCAL lakehouse.join_count_estimates={enabled};"
+                   "SELECT 'plan-start'; EXPLAIN (ANALYZE, TIMING OFF, FORMAT JSON) " + clustered_query)
+        plan = json.loads(text.split("plan-start\n")[1])[0]["Plan"]
+        assert plan["Node Type"] == "Hash Join" and plan["Actual Rows"] == 64, enabled
+        probe = plan["Plans"][0]
+        assert probe.get("Iceberg completed join bound") and probe["Actual Rows"] < 32768, enabled
+    assert plans(pruning, [query]) == native[:1]
+    for end in ["COMMIT", "ROLLBACK"]:
+        second = setup.split("SELECT *", 1)[0]
+        assert plans(setup + end + ";" + second, [query]) == native[:1]
+    assert plans(setup + "ALTER FOREIGN TABLE calendar_keys OPTIONS (SET snapshot_id '503');",
+                 [query]) == native[:1]
+
+
 def pair_plan(sql, table, key, value, settings, messages=None):
     if messages is None:
         messages = []
@@ -550,6 +632,7 @@ if __name__ == '__main__':
         with sampling.origins(objects) as (endpoint, calls), sampling.cluster(args.bindir, args.module, 4) as sql:
             check(sql, endpoint, identity, calls, objects)
             check_edges(sql, endpoint, other)
+            check_join_counts(sql, calls)
             check_groups(sql, calls, other, objects)
             check_pairs(sql, calls)
             check_sparse(sql, endpoint, sketch, calls)

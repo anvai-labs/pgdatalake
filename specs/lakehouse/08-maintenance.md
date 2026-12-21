@@ -340,6 +340,64 @@ to scope a trial.
   an exact domain still display as one estimated row in PostgreSQL.
   See [the estimator and limitations](19-query-shape-taxonomy-and-cost-model.md#paired-group-estimates).
 
+### 4.3 Join counts
+
+Experimental on the fork and stock PG19. The default is off. In an
+isolated superuser session use two distinct foreign tables prepared as
+in §4.1. Both need statistics, an expected table UUID, a positive pin
+and a dedicated user mapping. Budget each full refresh separately.
+
+```sql
+BEGIN;
+SET LOCAL lakehouse.stats_source = recorded;
+SET LOCAL max_parallel_workers_per_gather = 0;
+SET LOCAL lakehouse.join_key_pruning = off;
+SET LOCAL lakehouse.join_count_estimates = on;
+SELECT * FROM lakehouse.refresh_distinct(
+    'sales', ARRAY['date_id'], 5120);
+SELECT * FROM lakehouse.refresh_distinct(
+    'calendar', ARRAY['date_id','year_no'], 64);
+EXPLAIN SELECT s.date_id FROM sales s JOIN calendar d
+    ON s.date_id = d.date_id WHERE d.year_no = 1998;
+SET LOCAL lakehouse.join_count_estimates = off;
+EXPLAIN SELECT s.date_id FROM sales s JOIN calendar d
+    ON s.date_id = d.date_id WHERE d.year_no = 1998;
+ROLLBACK;
+```
+
+Disable runtime join-key pruning in both arms. The role dependency
+protecting cached estimates excludes a plan from this pruning. With
+pruning enabled the experiment leaves native sizing in place. Changing
+the setting cannot restore pruning to an already cached role-dependent
+plan. Compare fresh plans in an isolated session.
+
+Both plans see the same refreshed distinct estimates. ROLLBACK also
+undoes those catalog writes. Use short transactions and fresh plans.
+Keep the setting on through collection and the first plan. A one-column
+refresh supplies fact frequencies. A two-column refresh supplies the
+dimension key and its filter column, in that order. A new eligible
+refresh replaces that side. Overrunning a limit discards the summary.
+The exact flag from §4.1 still describes only the distinct estimate.
+
+- At most 10,001 fact groups including NULL, 100,000 dimension rows
+  with both values present and 4,096 matching non-NULL build keys with
+  duplicates. The dimension buffer reserves about 1.6 MB. Refresh also
+  needs a bounded fact hash. Planning scans the dimension buffer and
+  parses bounded local JSON. The collector and estimator issue
+  no remote requests. Dynamic statistics
+  can still make their own requests.
+- Use a direct two-table inner join with one built-in integer equality,
+  no fact restriction and one dimension equality to an integer literal.
+  Keep the same superuser and bindings. No savepoints during collection
+  or estimation. Changed pins, explicit time travel, hidden permission
+  contexts, unsupported clauses and missing evidence keep native sizing.
+  Catalog invalidation can discard both summaries conservatively, even
+  on unrelated DDL.
+- Only the local evidence expires with the transaction. PostgreSQL may
+  reuse a cached plan after settings change or a transaction ends. The
+  plan stores estimates and depends on the role. It holds no pointer to
+  the summaries. Do not use cached plans to compare settings.
+
 ## 5. Table health surface
 
 See [owner inventory](modules/08-file-inventory.md) for the grants, caller

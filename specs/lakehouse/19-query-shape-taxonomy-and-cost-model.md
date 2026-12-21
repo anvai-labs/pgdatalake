@@ -1657,6 +1657,33 @@ Keep sample gaps separate from evidence of an empty join.
 
 [sf10-date-check]: modules/fixtures/sf10-gap/date-coverage.md
 
+**Opt-in transaction experiment.** The
+[complete count control](08-maintenance.md#43-join-counts)
+uses the [integer estimator](modules/08f-shadow-estimates.md) with live
+rows from full projected scans. The refresh checks a pinned UUID and
+snapshot, resolves projected names to positive field IDs and streams
+through deletes to EOF. The relation locks and catalog invalidations
+bound reuse of the attribute mappings. No raw counts enter shared
+statistics through this control.
+
+Require `lakehouse.join_key_pruning` off at planning because the role
+guard for the new estimate precludes runtime join-key pruning. For a
+supported top-level join, `joinrel_setup_hook` replaces only the
+join relation row estimate before path enumeration. Sum the fact
+frequency of each selected non-NULL dimension key with multiplicity.
+PostgreSQL rounds the result and floors an empty join at one row.
+Normal costing and executor checks remain in force. The estimate
+provides no proof for pruning or query rewrites.
+
+The [fixture](../../src/test/lakehouse/fixtures/fdw-distinct-check.py)
+uses seven fact keys and a much larger dimension. Its selected keys
+give 388,574 pairs after deletes. It checks both join orientations,
+missing keys, unsupported predicates, parameterized filters, changed
+bindings, transaction boundaries and overflow. This exercises one
+edge. Keep the experiment off by default pending held-out comparisons,
+refresh and planning costs, and mixed-load qualification. The SF10
+date control above did not test the planner hook.
+
 The q4 profile (2026-11-26, both hardware profiles) exposed family E at its
 root: every un-ANALYZEd foreign table planned as core's rows=1000 default
 (costsize.c set_foreign_size_estimates), so the six-way `year_total` CTE
@@ -1818,6 +1845,11 @@ remains SeaweedFS until the compose-swap slice lands.
 - No per-query online learning: the loop is batch retrain from telemetry, receipt-gated.
 
 ## Superseded
+
+2026-12-21 · §6.5 previously confined the date check to offline
+analysis. The failed catalog sample and the complete count replay
+justify a separate opt-in path for full, pinned evidence. Sample
+statistics still have no such override.
 
 2026-12-17 · The stock PG19 package shipped `lakehouse.agg_pullup` off
 (opt-in since #141). It is now on by default, as in the fork, because
