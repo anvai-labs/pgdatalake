@@ -1512,8 +1512,9 @@ schema, projection, predicates and root state. SQL helpers stay disabled.
 ### Owning projection names once (S4k)
 
 The [PostgreSQL interface](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/ffi/scan_helpers.rs)
-parses the projection during begin. The input C string may be released
-when begin returns. Move the vector and its decoded strings into the
+parses the projection after the budget check. The input C string may
+be released when begin returns. Move the vector and its decoded strings
+into the
 [helper plan](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/scan_helpers/unit.rs).
 The pool retains this plan through the last caller conversion, even if
 the session has closed and the workers have joined. Borrow the names
@@ -1531,6 +1532,30 @@ and string capacities. Each file open still builds a list of borrowed
 names. A funded path must check bounds before parsing or allocating
 and account for these lifetimes separately. Real budgeted plans remain
 ineligible and SQL helpers stay disabled.
+
+### Refusing unsupported budgets before projection work (S4l)
+
+The [helper plan](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/scan_helpers/unit.rs)
+owns the budget eligibility check. Direct Rust construction enforces it.
+The [host interface](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/ffi/scan_helpers.rs)
+also checks before preparing inputs. Begin checks the session, converts
+the byte limit and polls cancellation first. If the tracked budget is
+enabled, return zero and report `scan helper admission refused` before
+reading the projection, obtaining a request semaphore or starting a pool.
+This takes precedence over malformed JSON and a conflicting request limit.
+Do not contact the memory owner or open storage for that refusal.
+
+With the budget off, malformed JSON still reports
+`invalid scan helper projection`. A valid projection can still encounter
+an incompatible request limit. The
+[admission test](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/ffi/scan_helpers_tests.rs)
+traces decoder, token and pool setup, checks signed storage requests
+and, on Linux, checks owner lookup with no cached address. The same
+session can start and pull after the budget is disabled in the fixture.
+
+This guard leaves scripted funding tests, the serial ABI and published
+Reader admission unchanged. Real budgeted plans still require bounds
+before their first allocation. SQL helpers stay disabled.
 
 ### Decision evidence
 

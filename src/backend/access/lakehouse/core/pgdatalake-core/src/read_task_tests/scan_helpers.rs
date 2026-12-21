@@ -550,7 +550,7 @@ fn pool_cancels_a_held_get_before_the_response() {
 pub(crate) fn ffi_fixture(
     wide: bool,
     held: Option<(ReadCancellation, mpsc::Receiver<()>)>,
-) -> (PreparedReadPlan, impl Drop) {
+) -> (PreparedReadPlan, impl Fn() -> usize) {
     let fixture = if let Some((cancellation, release)) = held {
         SignedFixture::new(
             fixture_objects(Some(7)),
@@ -565,7 +565,9 @@ pub(crate) fn ffi_fixture(
     } else {
         SignedFixture::ordinary()
     };
-    (fixture.plan(None).prepare_managed().unwrap(), fixture)
+    (fixture.plan(None).prepare_managed().unwrap(), move || {
+        fixture.requests().len()
+    })
 }
 
 #[test]
