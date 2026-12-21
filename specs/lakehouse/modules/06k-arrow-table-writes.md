@@ -125,6 +125,24 @@ contract.
 | INSERT SELECT | Target UUID, compatible schema/spec and expected branch head | Add exactly this operation's files once. |
 | INSERT OVERWRITE | Explicit full-table scope and exact target pin, with a complete removal set | Replace that set plus applicable deletes in one snapshot. Initially refuse partition overwrite and targets with deletes. |
 
+The unit is one statement and **one destination**. For CTAS joining two
+tables, freeze both input pins before any worker starts and reuse them on
+retry. Repeat references to the same binding share a pin. Explicitly
+different time-travel bindings stay distinct. Publish the destination once
+regardless of source count, output files or worker count. No source commit.
+Independent input pins do not establish a global read timestamp. Refuse
+a required common snapshot without a shared read fence. Multi-target
+atomic publication needs a catalog transaction covering every target and
+is outside this route.
+
+Small VALUES inserts normally use the host's current-state lane where
+one exists. Size thresholds can guide packing and cost within permitted
+routes. A one-row CTAS still needs atomic target creation. A large
+transactional insert still needs the target's durability guarantees.
+Test one, two and a hundred input rows plus a multi-source CTAS, with
+zero source commits and one destination publication for each nonempty
+direct operation.
+
 Keep [07](../07-transactions.md) and [15](../15-staged-writes-and-caching.md)
 as the host boundaries. An unpublished managed cut cannot be bypassed.
 Do not translate overwrite to a visible delete followed by append. Reject
