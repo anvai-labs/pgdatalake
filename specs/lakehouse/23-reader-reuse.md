@@ -1386,9 +1386,10 @@ requests and handle-local hits are outside the denominator.
 `probes` and `failures` are real observations. `hits_300s` and `hits_600s`
 count successful probes that each hypothetical window would skip.
 `conflicts_300s` and `conflicts_600s` count in-window attempts for which the provider
-reported denial or object absence. `inconclusive` counts other failed attempts,
-including cancellation before dispatch, transport errors and precondition
-errors (the storage API also uses these for incomplete response proof).
+reported denial, object absence or a refused condition (HTTP 412), or a
+complete response proved a different length or strong validator.
+`inconclusive` counts other failed attempts, including cancellation before
+dispatch, transport errors and incomplete response proof.
 They earn no hit or conflict credit. Every failure discards both anchors. Overlapping samples
 that cannot use the preceding completed observation clear both windows and
 increment `overlaps`. The observer drops its history when a new key would

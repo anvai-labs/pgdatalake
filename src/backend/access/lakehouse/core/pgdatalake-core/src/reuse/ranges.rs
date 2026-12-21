@@ -798,11 +798,16 @@ impl Lease {
             .and_then(validation_age::WeakShadow::upgrade);
         let started = observer.as_ref().map(|_| std::time::Instant::now());
         let result = io
-            .validate_prefix(key, self.probe_bytes, &tag)
+            .checked_range_evidence(key, 0, self.probe_bytes, &tag)
             .await
             .and_then(|reply| {
-                if self.check(&reply, self.probe_bytes)? != &*tag {
-                    return Err(mismatch());
+                let changed_size =
+                    reply.0.len() as u64 == self.probe_bytes && reply.1.size != self.len;
+                if changed_size || self.check(&reply, self.probe_bytes)? != &*tag {
+                    return Err(crate::storage::RangeFailure {
+                        error: mismatch(),
+                        generation_conflict: true,
+                    });
                 }
                 Ok(())
             });
@@ -816,6 +821,7 @@ impl Lease {
                 validation_age::ProbeOutcome::classify(&result),
             );
         }
+        let result = result.map_err(|failure| failure.error);
         match &result {
             Ok(()) => {
                 crate::storage::delivery_record(|d| d.validated_objects += 1);

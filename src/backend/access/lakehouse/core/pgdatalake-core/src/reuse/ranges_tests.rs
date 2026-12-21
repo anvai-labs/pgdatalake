@@ -1186,3 +1186,36 @@ fn validation_age_shadow_observes_without_serving() {
     );
     set_shadow(None);
 }
+
+#[test]
+#[cfg(feature = "host-integration")]
+fn validation_age_distinguishes_origin_evidence_from_incomplete_proof() {
+    for (answer, conflict) in [
+        (Answer::Status(412), 1),
+        (Answer::Status(404), 1),
+        (
+            Answer::Tag(Some(r#""00000000000000000000000000000000""#)),
+            1,
+        ),
+        (Answer::Partial("bytes 0-0/999999", vec![1]), 1),
+        (Answer::Tag(None), 0),
+        (Answer::SignedRange, 0),
+    ] {
+        let origin = source();
+        let shadow = ValidationAgeShadow::default();
+        set_shadow(Some(shadow.clone()));
+        let read = || open(&origin, "a", 42).get_range(KEY, 0, 8);
+        read().unwrap();
+        read().unwrap();
+        origin.script(DATA, answer);
+        assert!(read().is_err());
+        let stats = shadow.stats();
+        assert_eq!((stats.probes, stats.failures), (2, 1));
+        assert_eq!(
+            (stats.conflicts_300s, stats.conflicts_600s),
+            (conflict, conflict)
+        );
+        assert_eq!(stats.inconclusive, 1 - conflict);
+        set_shadow(None);
+    }
+}

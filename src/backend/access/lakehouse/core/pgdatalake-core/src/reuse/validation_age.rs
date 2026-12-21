@@ -4,7 +4,7 @@ use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
 /// Counts for one observer. A hit is a successful probe inside a modeled
-/// window. A conflict is a confirmed provider refusal inside that window.
+/// window. A conflict is a confirmed refusal or generation change inside that window.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ValidationAgeStats {
@@ -22,17 +22,25 @@ pub struct ValidationAgeStats {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum ProbeOutcome {
     Verified,
-    Refused,
+    Conflict,
     Inconclusive,
 }
 
 impl ProbeOutcome {
-    pub(super) fn classify(result: &Result<(), super::StorageError>) -> Self {
+    pub(super) fn classify(result: &Result<(), crate::storage::RangeFailure>) -> Self {
         use super::StorageError;
         match result {
             Ok(()) => Self::Verified,
-            Err(StorageError::ReadDenied(_) | StorageError::NotFound(_)) => Self::Refused,
-            // Precondition also represents missing or malformed response proof.
+            Err(failure)
+                if failure.generation_conflict
+                    || matches!(
+                        failure.error,
+                        StorageError::ReadDenied(_) | StorageError::NotFound(_)
+                    ) =>
+            {
+                Self::Conflict
+            }
+            // Local proof failures and pre-dispatch errors are inconclusive.
             Err(_) => Self::Inconclusive,
         }
     }
@@ -131,7 +139,7 @@ impl ValidationAgeShadow {
             if valid {
                 if verified {
                     *hits += 1;
-                } else if outcome == ProbeOutcome::Refused {
+                } else if outcome == ProbeOutcome::Conflict {
                     *conflicts += 1;
                 }
             }

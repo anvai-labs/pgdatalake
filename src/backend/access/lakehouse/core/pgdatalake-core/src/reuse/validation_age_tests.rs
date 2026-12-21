@@ -1,13 +1,13 @@
 use super::*;
-use ProbeOutcome::{Refused, Verified};
+use ProbeOutcome::{Conflict, Verified};
 
 #[test]
 fn age_windows_are_independent_fixed_and_generation_scoped() {
     let shadow = ValidationAgeShadow::default();
     let base = Instant::now();
-    let check = |sec, ok, tag: &str| {
+    let check = |sec, outcome, tag: &str| {
         let at = base + Duration::from_secs(sec);
-        shadow.observe([1; 32], 32, &Arc::from(tag), at, at, ok);
+        shadow.observe([1; 32], 32, &Arc::from(tag), at, at, outcome);
     };
     check(0, Verified, "a");
     check(299, Verified, "a");
@@ -16,7 +16,7 @@ fn age_windows_are_independent_fixed_and_generation_scoped() {
     check(600, Verified, "a");
     let stats = shadow.stats();
     assert_eq!((stats.hits_300s, stats.hits_600s), (2, 3));
-    check(601, Refused, "a");
+    check(601, Conflict, "a");
     check(602, Verified, "a");
     check(603, Verified, "b");
     let stats = shadow.stats();
@@ -57,7 +57,7 @@ fn inconclusive_attempts_clear_windows_without_a_provider_conflict() {
         let shadow = ValidationAgeShadow::default();
         let at = Instant::now();
         let tag = Arc::from("a");
-        for result in [Ok(()), Err(error), Ok(())] {
+        for result in [Ok(()), Err(error.into()), Ok(())] {
             shadow.observe([1; 32], 32, &tag, at, at, ProbeOutcome::classify(&result));
         }
         assert_eq!(
