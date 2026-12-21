@@ -193,6 +193,28 @@ class ReadPlanningGuardTest(unittest.TestCase):
             self.write("managed_scan.c", MANAGED.replace(PLAIN_WRITE, PLAIN_WRITE + write))
             self.assert_flagged(f"managed_scan.c:14: {fragment}")
 
+    def test_selecting_a_model_member_does_not_assign_its_cost_value(self):
+        for face, source in (('managed_scan.c', MANAGED), ('fdw_plan.c', FDW)):
+            for initializer in (True, False):
+                for callee in ('lakehouse_read_cost', '(lakehouse_read_cost)'):
+                    with self.subTest(face=face, initializer=initializer, callee=callee):
+                        head = '\nvoid\nprobe(RelOptInfo *rel, LakehouseReadCost received)\n{\n'
+                        lhs = ' LakehouseReadCost price' if initializer else ' LakehouseReadCost price;\n price'
+                        call = f'{callee}(rel->rows, rel->pages)'
+                        self.write(face, source + head + lhs + f' = {call};\n}}\n')
+                        self.assertEqual(self.problems(), [])
+                        self.write(face, source + head + lhs + f' = {call}.total_cost ? received : received;\n}}\n')
+                        problems = self.problems()
+                        self.write(face, source)
+                        self.assertTrue(any("probe: writes price ('price =')" in p for p in problems), problems)
+                        self.assertEqual(any('builds a LakehouseReadCost by hand' in p for p in problems), initializer)
+
+    def test_conditional_member_selector_does_not_reclassify_model_value(self):
+        self.append('managed_scan.c', '\nvoid\nprobe(RelOptInfo *rel, LakehouseReadCost received)\n{\n'
+                    ' LakehouseReadCost price = lakehouse_read_cost(rel->rows, rel->pages)\n'
+                    '#if 0\n .total_cost ? received : received\n#endif\n;\n}\n')
+        self.assertEqual(self.problems(), [])
+
     def test_a_value_of_the_model_type_is_made_only_by_the_model(self):
         for change in ("\tcost = own_discount(cost);\n",
                        "\tcost.total_cost *= 0.9;\n",

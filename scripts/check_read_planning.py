@@ -281,10 +281,11 @@ MODEL_SCOPE = re.compile(READ_COST_DECLARATOR + rf'|(?P<record>{AGGREGATE_BODY.p
 SHAPE_DECL = re.compile(rf"\bLakehousePartialShape\b\s*{TYPE_QUALIFIER}(?:\(\s*)*(\**)[\s(]*{TYPE_QUALIFIER}(\w+)")
 PARTIAL_COST = "lakehouse_read_cost_partial"
 PARTIAL_SHAPE = "lakehouse_read_partial_shape"
-BAD_INIT = re.compile(READ_COST_DECLARATOR + r"(?:\s*\[[^\]]*\])*\s*=(?!=)(?!\s*" + MODEL + r"\s*\()")
+COST_INITIALIZER = re.compile(READ_COST_DECLARATOR + r"(?:\s*\[[^\]]*\])*\s*=(?!=)")
 COMPOUND_LITERAL = re.compile(
     rf"\(\s*{TYPE_QUALIFIER}{READ_COST_TYPE}\s*{TYPE_QUALIFIER}(?:\[[^\]]*\]\s*)*\)\s*\{{")
 MODEL_CALL = re.compile(r"\s*" + MODEL + r"\s*\(")
+RESULT_MEMBER = re.compile(r"\s*\.")
 # A directive starts with `#`, its digraph `%:` or its trigraph `??=`.
 DIRECTIVE_MARK = r"(?:#|%:|\?\?=)"
 DIRECTIVE_START = r"^[^\S\n]*(?P<mark>" + DIRECTIVE_MARK + r")[^\S\n]*"
@@ -976,7 +977,23 @@ def declared_model_values(code, found, offset):
     return set()
 
 
-def check_model_values(name, code, found, problems, *, header=False):
+def model_cost_at(code, offset, source, source_base=0):
+    """Recognize a call prefix, unless its cost result is projected to a field."""
+    call = MODEL_CALL.match(code, offset)
+    if not call:
+        return False
+    if source is None:
+        return True
+    close = matching(code, call.end() - 1, '(', ')')
+    member = RESULT_MEMBER.match(code, close)
+    if not member:
+        return True
+    # Across directives the projected call or selector might come from a
+    # different branch. Keep the old result and let the AST decide.
+    return DIRECTIVE.search(source, source_base + offset, source_base + member.end()) is not None
+
+
+def check_model_values(name, code, found, problems, *, source, header=False):
     """A LakehouseReadCost is made only by the model, one per declaration, inside
     a function, and never changed."""
     # An explicit typeof(type) is the same type, not an inferred expression.
@@ -1039,21 +1056,28 @@ def check_model_values(name, code, found, problems, *, header=False):
         if len(split_top_level(code[match.start():end if end >= 0 else len(code)], ",")) > 1:
             problems.append(f"{name}:{line_of(code, match.start())}: declares more than one "
                             f"LakehouseReadCost in one declaration; declare each on its own")
-    hand_built = (match for text, pattern in ((initializers, BAD_INIT), (code, COMPOUND_LITERAL))
-                  for match in pattern.finditer(text) if read_cost_type_is_whole(text, match))
-    for match in hand_built:
-        problems.append(f"{name}:{line_of(code, match.start())}: builds a "
-                        f"LakehouseReadCost by hand; only {MODEL} (read_planning.c) "
-                        f"makes one")
-    for function, (_, _, params, _, body) in found.items():
+    for text, pattern in ((initializers, COST_INITIALIZER), (code, COMPOUND_LITERAL)):
+        for match in pattern.finditer(text):
+            if not read_cost_type_is_whole(text, match):
+                continue
+            if pattern is COST_INITIALIZER and model_cost_at(text, match.end(), source):
+                continue
+            problems.append(f"{name}:{line_of(code, match.start())}: builds a "
+                            f"LakehouseReadCost by hand; only {MODEL} (read_planning.c) "
+                            f"makes one")
+    for function, (_, _, params, body_start, body) in found.items():
         params = without_decl_attributes(params, preserve_offsets=True)
         body = without_decl_attributes(body, preserve_offsets=True)
+        combined = params + body
         for variable in local_declarators(READ_COST_DECL, params, body, type_is_whole=read_cost_type_is_whole):
-            for write in writes_to(variable).finditer(params + body):
+            for write in writes_to(variable).finditer(combined):
                 op = 1 if write.group(1) else 2
-                if write.group(op) and follows_call_or_control(params + body, write.start(op)):
+                if write.group(op) and follows_call_or_control(combined, write.start(op)):
                     continue
-                made = write.group(1) == "=" and MODEL_CALL.match(params + body, write.end())
+                # Parameter text and body are not contiguous in the source.
+                body_source = source if write.end() >= len(params) else None
+                made = write.group(1) == "=" and model_cost_at(
+                    combined, write.end(), body_source, body_start - len(params))
                 if not made:
                     problems.append(
                         f"{function}: writes {variable} ('{' '.join(write.group(0).split())}'), and "
@@ -1065,6 +1089,7 @@ def check_face(name, code, problems, model_names):
     check_macros(name, code, problems, model_names)
     # For receiver lookbehind, a directive is a boundary, not whitespace
     # or source tokens. Keep offsets aligned with the statement projection.
+    unprojected = code
     selector_source = DIRECTIVE.sub(lambda m: '#' * len(m.group()), code)
     code = without_macros(code)			# statements are judged without the macros
     for offset, kind, token in named_cost_tokens(code):
@@ -1124,7 +1149,7 @@ def check_face(name, code, problems, model_names):
         problems.append(f"{name}:{line_of(code, offset)}: passes the cost member's name "
                         f"{member} as an argument; a path cost is set from the model's cost")
 
-    check_model_values(name, code, found, problems)
+    check_model_values(name, code, found, problems, source=unprojected)
 
     for match in re.finditer(rf"\b{MODEL}\s*\(", code):
         if match.start() and ('A' + code[match.start() - 1]).isidentifier():
@@ -1370,7 +1395,8 @@ def check_other(name, code, problems, registered, model_names):
     check_name_shapes(name, code, problems)
     check_macros(name, code, problems, model_names, setters=False)
     found = functions(code)
-    check_model_values(name, without_macros(code), functions(without_macros(code)), problems)
+    statements = without_macros(code)
+    check_model_values(name, statements, functions(statements), problems, source=code)
     rest = code
     for function, (start, end, _, body_start, body) in found.items():
         tokens = sorted(pricing_tokens(body) + argument_tokens(body))
@@ -1417,7 +1443,7 @@ def check_header(name, code, problems, model_names):
                                       + argument_tokens(statements)):
         problems.append(f"{name}:{line_of(code, offset)}: {kind} {token}; a "
                         f"header must not carry a scan cost (use read_planning.c)")
-    check_model_values(name, statements, functions(statements), problems, header=True)
+    check_model_values(name, statements, functions(statements), problems, source=code, header=True)
 
 
 def tag_pattern(text):
