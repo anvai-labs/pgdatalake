@@ -955,3 +955,6 @@ fn scan_helpers_keep_a_release_visible_until_the_owner_acknowledges() {
     flush_all();
     assert_eq!(server.memory()["records"], 0);
 }
+
+#[path = "helper_output_tests.rs"]
+mod helper_output_tests;

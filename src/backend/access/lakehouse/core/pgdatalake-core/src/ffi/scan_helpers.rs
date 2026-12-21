@@ -1,12 +1,12 @@
 //! Main-thread handles for module 21a. Only test admissions qualify until
 //! the backend's signal, resource and exit gates have been proved.
 use super::{
-    batch_for_c, panic_message, set_err, PgDatalakeBatchColumn, PgDatalakeRowBatch, ScanSession,
+    batch_parts_for_c, panic_message, set_err, PgDatalakeBatchColumn, PgDatalakeRowBatch,
+    ScanSession,
 };
-use crate::parquet::{BatchView, ParquetRows};
-use crate::scan_helpers::{HelperPlan, Limits, Pull, ScanPool, UnitError};
+use crate::parquet::{BatchColumnView, ParquetRows};
+use crate::scan_helpers::{HelperPlan, Limits, OutputBatch, Pull, ScanPool, UnitError};
 use crate::storage::{ReadCancellation, ReadInterruptProbe};
-use arrow::record_batch::RecordBatch;
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::ffi::{c_char, CStr};
@@ -58,8 +58,8 @@ struct Scan {
     pool: ScanPool,
     probe: Option<ReadInterruptProbe>,
     projection: Vec<String>,
-    arrays: Option<RecordBatch>,
-    view: Option<BatchView>,
+    output: Option<OutputBatch>,
+    view: Vec<BatchColumnView>,
     columns: Vec<PgDatalakeBatchColumn>,
     failure: Option<String>,
 }
@@ -80,10 +80,22 @@ fn describe(error: UnitError) -> String {
 }
 
 impl Scan {
+    fn new(pool: ScanPool, probe: Option<ReadInterruptProbe>, projection: Vec<String>) -> Self {
+        Self {
+            pool,
+            probe,
+            projection,
+            output: None,
+            view: Vec::new(),
+            columns: Vec::new(),
+            failure: None,
+        }
+    }
+
     fn invalidate(&mut self) {
         self.columns.clear();
-        self.view = None;
-        self.arrays = None;
+        self.view.clear();
+        self.output = None;
     }
 
     fn pull(&mut self) -> Result<Pull<(u64, PgDatalakeRowBatch)>, String> {
@@ -98,18 +110,19 @@ impl Scan {
             Pull::End => return Ok(Pull::End),
             Pull::Batch(batch) => batch,
         };
-        let arrays = self.arrays.insert(batch.data);
-        let cols = ParquetRows::batch_columns(arrays, 0..arrays.num_columns(), &self.projection)
+        let output = self.output.insert(batch);
+        let arrays = &output.data;
+        self.view = ParquetRows::batch_columns(arrays, 0..arrays.num_columns(), &self.projection)
             .map_err(|e| e.to_string())?;
-        let view = self.view.insert(BatchView {
-            rows: arrays.num_rows(),
-            live_idx: batch.live_idx,
-            start_abs: batch.start_abs,
-            cols,
-        });
         Ok(Pull::Batch((
-            batch.file,
-            batch_for_c(view, &mut self.columns),
+            output.file,
+            batch_parts_for_c(
+                arrays.num_rows(),
+                output.start_abs,
+                &output.live_idx,
+                &self.view,
+                &mut self.columns,
+            ),
         )))
     }
 
@@ -192,18 +205,7 @@ pub unsafe extern "C" fn pg_datalake_scan_helpers_begin(
             .map_err(|_| "scan helper handles exhausted")?;
         registry(|scans| {
             let pool = ScanPool::start(plan, limits).map_err(describe)?;
-            scans.insert(
-                id,
-                Scan {
-                    pool,
-                    probe,
-                    projection: names,
-                    arrays: None,
-                    view: None,
-                    columns: Vec::new(),
-                    failure: None,
-                },
-            );
+            scans.insert(id, Scan::new(pool, probe, names));
             Ok(id)
         })
     }))
@@ -356,4 +358,15 @@ pub(super) fn abandon_open(id: u64) {
             .dispatch(1)
             .unwrap();
     });
+}
+
+// Scripted pool tests can reach the caller without enabling budgeted scans.
+#[cfg(all(test, target_os = "linux"))]
+pub(super) fn register_output_test(pool: ScanPool) -> u64 {
+    let id = NEXT.fetch_add(1, Ordering::Relaxed);
+    registry(|scans| {
+        scans.insert(id, Scan::new(pool, None, Vec::new()));
+        Ok(id)
+    })
+    .unwrap()
 }

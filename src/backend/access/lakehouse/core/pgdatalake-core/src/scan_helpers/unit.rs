@@ -10,10 +10,10 @@ use std::panic::{catch_unwind, AssertUnwindSafe};
 /// Preserve physical row numbers. Only `live_idx` is eligible for delivery.
 /// These arrays own their buffers, including binary values. No `BatchSpan`
 /// or other view into the cursor crosses the thread boundary.
-pub(crate) struct FileBatch {
+pub(crate) struct FileBatch<I = Vec<u32>> {
     pub(crate) file: u64,
     pub(crate) start_abs: u64,
-    pub(crate) live_idx: Vec<u32>,
+    pub(crate) live_idx: I,
     pub(crate) data: RecordBatch,
 }
 

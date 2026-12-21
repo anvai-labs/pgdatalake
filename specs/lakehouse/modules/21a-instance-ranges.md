@@ -1136,10 +1136,11 @@ advances by the width only after the consumer has drained that file.
 The consumer visits files in inventory order, including empty files.
 Completion and failure signals take no queue space.
 
-Charge the capacity of the live index vector and the Arrow buffers,
-including validity buffers and child arrays. A slice with no nulls can
-still retain the original bitmap. Read it from the live array. Repeated
-projections of one array share one charge. For flat columns count each
+Without the host budget, charge the capacity of the live index vector
+and the Arrow buffers, including validity buffers and child arrays.
+A slice with no nulls can still retain the original bitmap. Read it
+from the live array. Repeated projections of one array share one charge.
+For flat columns count each
 backing pointer and capacity pair once per batch, using at least the end
 offset of the slice. For nested columns use Arrow's recursive live buffer
 size, which can count shared child buffers more than once. Check the
@@ -1354,6 +1355,41 @@ allocations that already use the budget interface. Ordinary managed and
 foreign scans still start no helpers. Keep budgeted read plans ineligible
 until the plan copy, decoder scratch, queued batches and retained results
 are all covered through final release.
+
+### Helper output credit through the last consumer (S4e)
+
+A [budgeted transfer](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/scan_helpers/output.rs)
+uses one execution grant per nonempty batch. This is exercised with
+scripted tasks and the Linux owner. Budgeted plans remain ineligible
+for the real reader. Neither SQL reader starts a helper.
+
+* Before copying or waiting for queue space, check the lane byte limit
+  and acquire credit outside the queue lock. Include the full capacity
+  of the existing live-index vector and the lengths of the flat buffers
+  to copy, including offsets, value storage and any copied validity map.
+  Use checked arithmetic. If either limit is too low, fail the scan
+  before publishing that batch.
+* Make aligned copies of these buffers so the output cannot retain an
+  external allocation whose size Arrow cannot report. Repeated projections
+  of the same array share one copy. Distinct arrays can require separate
+  copies even when their input buffers overlap. Preserve slice offsets
+  and row counts. Reject nested or child-bearing arrays on this path.
+  With the budget off the original queue accounting and shared arrays
+  still apply.
+* Attach the same grant to each copied buffer and the live indices.
+  A producer blocked on a full lane already owns credit. Dequeuing
+  returns queue space. Execution credit lasts through the last independent
+  buffer or slice, including after stop or join. A zero-column result
+  carries its grant through the indices alone. The ABI retains the output
+  behind borrowed pointers until the next pull or stop. A failed conversion
+  invalidates it before reporting the error.
+
+The [output tests](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/reuse/helper_output_tests.rs)
+exercise these lifetimes and the one-byte-short limits. This covers the
+transferred payload only. The original decoder allocations, plan copy,
+temporary and metadata allocations and additional conversion storage on
+the caller still need their own bounds. Measure the extra copy before
+drawing performance conclusions.
 
 ### Decision evidence
 
