@@ -89,6 +89,27 @@ whose permits remain independent of file-open scheduling. This change
 leaves SQL helper activation, budgeted plan eligibility and recorded
 benchmark pins unchanged.
 
+### Resolver regression matrix
+
+The [reader policy tests](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/read_policy_tests.rs)
+run in the workspace and standalone Reader builds. Run
+`cargo test -p pgdatalake-core --no-default-features --lib read_policy_matrix`
+from the Rust workspace to reproduce the 16,200 combinations in the
+[review of #475](https://github.com/anvai-labs/pgdatalake/pull/475#pullrequestreview-6436031555).
+
+| Input | Cases |
+|---|---|
+| Window override | Off, On, Auto, Budgeted, Bulk |
+| Coalescing and parallel small ranges, independently | Inherit, false, true |
+| Range width | 0, 1, 2, 16, 17, maximum `usize` |
+| Gap in bytes | −1, 0, 1, 65,536, 65,537 |
+| Coverage in basis points | −1, 0, 1, 9,999, 10,000, 10,001 |
+| Interrupt path | Available, unavailable |
+
+The matrix overrides a Bulk profile and inherits its 8,192-row target.
+It checks requested and effective values. Separate tests exercise omitted
+window growth, schema limits and physical requests.
+
 ## Shared default and caller overrides (2026-12-17)
 
 `ReadWindowGrowth::DEFAULT` is the sole host-facing policy default. It is
