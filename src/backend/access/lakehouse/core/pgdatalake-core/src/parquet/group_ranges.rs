@@ -11,52 +11,19 @@ use parquet::arrow::ProjectionMask;
 use parquet::file::metadata::ParquetMetaData;
 use parquet::DecodeResult;
 
-use super::{BatchReader, RangedReader, StorageError, PARQUET_WINDOW_CAP};
+use super::{BatchReader, RangeBatch, RangedReader, StorageError};
 use crate::read_profile::ParquetRangePath;
 
-const MAX_EXTRA_BYTES: u64 = 64 * 1024;
+pub(crate) use anvai_io_plan::parquet::groups::GroupPolicy as GroupReadPolicy;
+use anvai_io_plan::parquet::groups::{MAX_GAP, OFF};
+
+// Literal constants keep cbindgen's public C header stable.
 pub const PG_DATALAKE_GROUP_GAP_MAX: i32 = 64 * 1024;
 pub const PG_DATALAKE_GROUP_PREFETCH_OFF: i32 = 10_000;
-use self::PG_DATALAKE_GROUP_PREFETCH_OFF as GROUP_PREFETCH_OFF;
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) struct GroupReadPolicy {
-    pub(crate) gap: u64,
-    pub(crate) coverage: u64,
-}
-
-impl Default for GroupReadPolicy {
-    fn default() -> Self {
-        Self {
-            gap: 0,
-            coverage: GROUP_PREFETCH_OFF as u64,
-        }
-    }
-}
-
-impl GroupReadPolicy {
-    pub(crate) fn from_settings(gap: i32, coverage: i32) -> Self {
-        Self {
-            gap: u64::try_from(gap)
-                .ok()
-                .filter(|v| *v <= PG_DATALAKE_GROUP_GAP_MAX as u64)
-                .unwrap_or(0),
-            coverage: u64::try_from(coverage)
-                .ok()
-                .filter(|v| *v <= GROUP_PREFETCH_OFF as u64)
-                .unwrap_or(GROUP_PREFETCH_OFF as u64),
-        }
-    }
-
-    pub(super) fn enabled(self, zero_gap: bool) -> bool {
-        zero_gap || self.gap != 0 || self.coverage < GROUP_PREFETCH_OFF as u64
-    }
-
-    fn whole_group(self, required: u64, span: u64) -> bool {
-        u128::from(required) * GROUP_PREFETCH_OFF as u128
-            > u128::from(span) * u128::from(self.coverage)
-    }
-}
+const _: () = {
+    assert!(PG_DATALAKE_GROUP_GAP_MAX as u64 == MAX_GAP);
+    assert!(PG_DATALAKE_GROUP_PREFETCH_OFF as u64 == OFF);
+};
 
 struct GroupRead {
     required: Vec<Range<u64>>,
@@ -68,7 +35,7 @@ fn group_plan(
     projection: &ProjectionMask,
     footer_start: u64,
     policy: GroupReadPolicy,
-    allow_unions: bool,
+    zero_gap: bool,
 ) -> Option<Vec<Option<GroupRead>>> {
     // The ordinary reader can cross row groups to fill its first batch.
     // Retain that first-pull behavior when it cannot fit in group zero.
@@ -111,64 +78,21 @@ fn group_plan(
             .into_iter()
             .filter_map(|(range, keep)| keep.then_some(range))
             .collect();
-        let bytes: u64 = required.iter().map(|r| r.end - r.start).sum();
-        let span = start..end;
-        if index == 0 || required.len() < 2 || bytes > PARQUET_WINDOW_CAP {
+        if index == 0 {
             plans.push(None);
             continue;
         }
-        let windows = select_windows(&required, &span, policy, allow_unions);
         plans.push(
-            (!windows.is_empty() && windows.len() < required.len())
-                .then_some(GroupRead { required, windows }),
+            policy
+                .plan(&required, start..end, footer_start, zero_gap)
+                .filter(|plan| plan.windows.len() < plan.demand.ranges)
+                .map(|plan| GroupRead {
+                    required,
+                    windows: plan.windows,
+                }),
         );
     }
     plans.iter().any(Option::is_some).then_some(plans)
-}
-
-fn select_windows(
-    required: &[Range<u64>],
-    span: &Range<u64>,
-    policy: GroupReadPolicy,
-    allow_unions: bool,
-) -> Vec<Range<u64>> {
-    let windows = if allow_unions {
-        merge_windows(required, policy.gap)
-    } else {
-        required.to_vec()
-    };
-    let useful = required.iter().map(|r| r.end - r.start).sum::<u64>();
-    let span_bytes = span.end - span.start;
-    if windows.len() > 1
-        && policy.whole_group(useful, span_bytes)
-        && span_bytes <= PARQUET_WINDOW_CAP
-        && span_bytes - useful <= MAX_EXTRA_BYTES
-    {
-        return vec![span.clone()];
-    }
-    windows
-}
-
-fn merge_windows(required: &[Range<u64>], gap_limit: u64) -> Vec<Range<u64>> {
-    let mut windows: Vec<Range<u64>> = Vec::new();
-    let mut total = required.iter().map(|r| r.end - r.start).sum::<u64>();
-    let mut extra = 0;
-    for range in required {
-        if let Some(last) = windows.last_mut() {
-            let gap = range.start - last.end;
-            if gap <= gap_limit
-                && extra + gap <= MAX_EXTRA_BYTES
-                && total + gap <= PARQUET_WINDOW_CAP
-            {
-                last.end = range.end;
-                extra += gap;
-                total += gap;
-                continue;
-            }
-        }
-        windows.push(range.clone());
-    }
-    windows
 }
 
 pub(super) fn continued_groups(
@@ -188,7 +112,7 @@ pub(super) fn continued_groups(
         &projection,
         *reader.ahead.footer_start.get()?,
         policy,
-        reader.io.read_coalescing || policy.gap != 0,
+        reader.io.read_coalescing,
     )?;
     let reader = reader.clone();
     Some(Box::new(plans.into_iter().enumerate().flat_map(
@@ -249,7 +173,7 @@ fn start_group(
     let mut parts = Vec::with_capacity(due.len());
     let mut ranges = due.iter().peekable();
     let fetched = if reader.io.range_prefetch_concurrency > 1 && plan.windows.len() > 1 {
-        reader.fetch_ranges_concurrent(&plan.windows, ParquetRangePath::Coalesced)?
+        reader.fetch_ranges_concurrent(&plan.windows, RangeBatch::ContinuedGroup)?
     } else {
         let mut out = Vec::with_capacity(plan.windows.len());
         for window in &plan.windows {
@@ -313,45 +237,5 @@ mod tests {
         let data_end = candidate[1].as_ref().unwrap().required.last().unwrap().end;
         assert!(data_end <= footer);
         assert!(group_plan(metadata, &projection, data_end - 1, policy, true).is_none());
-    }
-
-    #[test]
-    fn exact_threshold_and_independent_gap_limits() {
-        let rule = GroupReadPolicy::from_settings(16_384, 9_500);
-        assert!(!rule.whole_group(9_500, 10_000));
-        assert!(rule.whole_group(9_501, 10_000));
-        assert!(!GroupReadPolicy::default().whole_group(10_000, 10_000));
-
-        // 92% coverage and a 24 KiB interior gap. The remaining gap
-        // is after the last requested column.
-        let required = [0..240_000, 264_576..484_576];
-        let span = 0..500_000;
-        assert_eq!(select_windows(&required, &span, rule, true), required);
-        assert_eq!(
-            select_windows(
-                &required,
-                &span,
-                GroupReadPolicy::from_settings(16_384, 9_000),
-                true
-            ),
-            vec![span.clone()],
-        );
-        for threshold in [9_000, 9_500] {
-            assert_eq!(
-                select_windows(
-                    &required,
-                    &span,
-                    GroupReadPolicy::from_settings(32_768, threshold),
-                    true
-                ),
-                vec![0..484_576],
-            );
-        }
-        assert_eq!(
-            merge_windows(&[0..10, 16_394..16_404], 16_384),
-            vec![0..16_404]
-        );
-        let just_over = [0..10, 16_395..16_405];
-        assert_eq!(merge_windows(&just_over, 16_384), just_over);
     }
 }

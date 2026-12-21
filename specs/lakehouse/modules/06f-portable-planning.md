@@ -278,3 +278,24 @@ ZIP](reader-conformance.md#verify-and-run) or the full pinned Git source.
 Preserve sibling paths and lock the actual consumer graph. Reconsider
 registry publication only at the 06a release gate. Moving the planner
 back into a second copy of the core would undermine the shared policy.
+
+## Continued group planning (2026-12-21)
+
+Extend the earlier touching-run extraction with the same ownership
+boundary for [continued groups](../../../src/backend/access/lakehouse/core/anvai-io-plan/src/parquet/groups.rs).
+After footer checks, the reader supplies the group's physical span,
+ordered required leaves, footer start and resolved settings. The planner
+rejects malformed geometry, reports exact and merged logical range counts
+and bytes, explains whole-group selection or refusal and returns one
+window vector. The [reader](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/parquet/group_ranges.rs)
+retains the metadata and first-pull gates, verifies decoder demand,
+applies scheduling limits and handles cancellation. No new ABI, provider
+requests, tuning flag or downstream dependency pin is needed to compute
+a quote. An accepted plan can change request overlap only within the
+[delivery contract](02c-parquet-range-delivery.md#within-scan-range-prefetch).
+
+[Geometry checks](../../../src/backend/access/lakehouse/core/anvai-io-plan/tests/groups.rs)
+exercise strict coverage, exact limits, invalid geometry and extreme
+offsets. The loopback test `continued_group_respects_configured_width`
+checks the actual three-window path. A pair of disjoint leaves alone
+would not qualify because it saves no requests.

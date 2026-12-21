@@ -179,3 +179,40 @@ Never rewrite a layout from an individual read decision.
    mixed-tenant passes. Retain failures and report aggregate time, first
    batch, tail latency, peak resources and cost. Hold out different data
    distributions and network profiles before promoting any default.
+
+## Control precedence and the first implementation (2026-12-21)
+
+One decision per layer. Hosts pass preferences and evidence. Anvai Lake I/O
+resolves the settings and retains the final refusal at delivery. A metric
+label describes the work after selection. It never sets concurrency.
+
+```text
+  predicates + deletes + projection  -> required physical inputs
+                  |                      unknown evidence keeps data
+  interrupt path + memory admission  -> permitted reader paths
+                  |
+  continuation + effective growth    -> permitted lookahead
+                  |
+  validated spans + group policy     -> exact / merged / whole quotes
+                  |
+  decoder demand + overlap class     -> bounded requests -> validation
+                  |
+  independent retention admission    -> optional reuse
+```
+
+For a continued group the portable planner compares exact demand, the
+configured gap union and the whole span in compressed bytes. It reports
+logical counts and sizes before cache lookup or retries. Keep the existing
+selection order. A single union wins over redundant expansion. Otherwise
+the whole group needs strict coverage and both byte caps. No improvement
+in range count leaves the ordinary reader in charge. Preserve the first
+group and require actual decoder agreement before delivery.
+
+Continued group windows, touching runs and growing windows share the
+resolved per-file prefetch width. An explicitly admitted small first batch
+keeps its separate overlap bound. A blocked first request may hold a
+slot and must never let an entire group bypass the width. Test four
+projected leaves in two groups, with two adjacent leaves and two gaps
+larger than the allowance. At width two, hold both responses of the first wave to avoid relying
+on arrival order. Verify the second overlaps, the third waits and all
+rows survive. The portable quote grants no authority and does no I/O.

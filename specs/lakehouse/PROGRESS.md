@@ -1,5 +1,15 @@
 # Lakehouse progress and release gates
 
+## Continued Parquet group controls
+
+2026-12-21 · [06f](modules/06f-portable-planning.md#continued-group-planning-2026-12-21)
+compares compressed spans inside Anvai Lake I/O. The reader applies
+[02e](modules/02e-read-window-policy.md#which-control-wins-2026-12-21)
+at dispatch. The [loopback fixture](../../src/backend/access/lakehouse/core/pgdatalake-core/src/parquet.rs)
+checks that continued reads respect the configured width even when
+several coalesced ranges are ready. No adaptive default or caller pin
+change.
+
 ## Immutable Parquet publications
 
 2026-12-21 · The [06e](modules/06e-lake-io-transition.md) Rust host
