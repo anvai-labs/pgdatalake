@@ -30,7 +30,7 @@
         {
           "arm": "grouped",
           "warmup": true,
-          "wall_s": 78.445963,
+          "wall_s": 57.041161,
           "status": "matched",
           "lists": 0,
           "gets": 386,
@@ -42,17 +42,21 @@
           "warmup": true,
           "status": "timeout",
           "sqlstate": "57014",
-          "wall_s": 120.008516,
-          "responses_before_error": {
-            "gets": 50,
-            "heads": 0,
-            "response_bytes": 50
-          }
+          "wall_s": 120.000831,
+          "responses_before_error": [
+            {
+              "operation": "GET",
+              "http_status": 206,
+              "signed": true,
+              "count": 50,
+              "response_bytes": 50
+            }
+          ]
         },
         {
           "arm": "grouped",
           "warmup": false,
-          "wall_s": 3.38421,
+          "wall_s": 3.418145,
           "status": "matched",
           "lists": 0,
           "gets": 50,
@@ -62,7 +66,7 @@
         {
           "arm": "grouped",
           "warmup": false,
-          "wall_s": 3.445425,
+          "wall_s": 3.426484,
           "status": "matched",
           "lists": 0,
           "gets": 50,
@@ -72,7 +76,7 @@
         {
           "arm": "grouped",
           "warmup": false,
-          "wall_s": 3.406274,
+          "wall_s": 3.375849,
           "status": "matched",
           "lists": 0,
           "gets": 50,
@@ -208,7 +212,7 @@
         {
           "arm": "grouped",
           "warmup": true,
-          "wall_s": 0.772363,
+          "wall_s": 0.72407,
           "status": "matched",
           "lists": 0,
           "gets": 48,
@@ -218,7 +222,7 @@
         {
           "arm": "guard",
           "warmup": true,
-          "wall_s": 0.727446,
+          "wall_s": 0.692783,
           "status": "matched",
           "lists": 0,
           "gets": 45,
@@ -228,7 +232,7 @@
         {
           "arm": "grouped",
           "warmup": false,
-          "wall_s": 0.753648,
+          "wall_s": 0.737607,
           "status": "matched",
           "lists": 0,
           "gets": 48,
@@ -238,7 +242,7 @@
         {
           "arm": "guard",
           "warmup": false,
-          "wall_s": 0.705906,
+          "wall_s": 0.689623,
           "status": "matched",
           "lists": 0,
           "gets": 45,
@@ -248,7 +252,7 @@
         {
           "arm": "guard",
           "warmup": false,
-          "wall_s": 0.674823,
+          "wall_s": 0.670637,
           "status": "matched",
           "lists": 0,
           "gets": 45,
@@ -258,7 +262,7 @@
         {
           "arm": "grouped",
           "warmup": false,
-          "wall_s": 0.751602,
+          "wall_s": 0.745184,
           "status": "matched",
           "lists": 0,
           "gets": 48,
@@ -268,7 +272,7 @@
         {
           "arm": "grouped",
           "warmup": false,
-          "wall_s": 0.768211,
+          "wall_s": 0.727511,
           "status": "matched",
           "lists": 0,
           "gets": 48,
@@ -278,7 +282,7 @@
         {
           "arm": "guard",
           "warmup": false,
-          "wall_s": 0.691285,
+          "wall_s": 0.676776,
           "status": "matched",
           "lists": 0,
           "gets": 45,
@@ -450,5 +454,9 @@
       },
       "estimates_for_retired_arms": {}
     }
+  },
+  "fixture_images": {
+    "catalog_image": "quay.io/lakekeeper/catalog@sha256:2512eb398e30289b42259d9d24971a109619bd762ecb21b22c1d667d9e4bf0ed",
+    "storage_image": "dxflrs/garage@sha256:fdb8272fcbe643eef830ee17874d5d4ed623a86501f1acbac8012583113b1c26"
   }
 }

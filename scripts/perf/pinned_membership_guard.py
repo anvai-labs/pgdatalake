@@ -4,6 +4,7 @@ Point LH_CATALOG, LH_S3 (HTTP), LH_S3_ACCESS_KEY and LH_S3_SECRET_KEY at the
 test rig. Run each scale serially with the matching stock PG19 installation.
 """
 import argparse
+from collections import Counter
 from contextlib import ExitStack, closing
 from hashlib import sha256
 from importlib import import_module
@@ -12,7 +13,7 @@ import os
 from pathlib import Path
 import sys
 from time import monotonic
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, urlsplit
 
 import psycopg2
 from psycopg2 import sql
@@ -57,6 +58,28 @@ def failure(exc):
     return dict(status="timeout" if timeout else "error", sqlstate=exc.pgcode)
 
 
+def response_coverage(observed):
+    """Keep every response category, including retries, without recording addresses or keys."""
+    counts, sizes = Counter(), Counter()
+    for _, method, path, _, status, signed, size in observed:
+        url = urlsplit(path)
+        obj = "/" in url.path.strip("/")
+        if method == "GET" and not obj:
+            parameters = parse_qs(url.query, keep_blank_values=True)
+            listing = {"list-type", "prefix", "delimiter", "encoding-type", "marker",
+                       "max-keys", "continuation-token", "start-after", "fetch-owner"}
+            operation = "LIST" if parameters.keys() <= listing else "other GET"
+        elif obj and not url.query:
+            operation = method
+        else:
+            operation = "other " + method
+        category = operation, status, signed
+        counts[category] += 1
+        sizes[category] += size
+    return [dict(operation=op, http_status=status, signed=signed, count=counts[op, status, signed],
+                 response_bytes=sizes[op, status, signed]) for op, status, signed in sorted(counts)]
+
+
 def collect(cur, requests, statements, expected, types, empty):
     samples, plans, retired = [], {}, set()
     # Warm each arm, then three timed pairs, alternating which arm runs first.
@@ -73,7 +96,7 @@ def collect(cur, requests, statements, expected, types, empty):
             rows = cur.fetchall()
         except psycopg2.Error as exc:
             sample.update(failure(exc), wall_s=round(monotonic() - start, 6),
-                          responses_before_error=rig.scale.io_totals(requests[mark:]))
+                          responses_before_error=response_coverage(requests[mark:]))
             retired.add(arm)
             continue
         sample["wall_s"] = round(monotonic() - start, 6)
@@ -85,11 +108,12 @@ def collect(cur, requests, statements, expected, types, empty):
                           actual_digest=actual[1], actual_type_oids=actual_types)
         else:
             sample["status"] = "matched"
-        if observed and all(r[1] in ("GET", "HEAD") and r[4] in (200, 206) and r[5]
-                            and not urlsplit(r[2]).query for r in observed):
+        coverage = response_coverage(observed)
+        if coverage and all(r["operation"] in ("GET", "HEAD") and r["http_status"] in (200, 206)
+                            and r["signed"] for r in coverage):
             sample.update(lists=0, **rig.scale.io_totals(observed))
         else:
-            sample["io_status"] = "incomplete"
+            sample.update(io_status="incomplete", observed_responses=coverage)
         if sample["status"] != "matched" or "io_status" in sample:
             retired.add(arm)
 
@@ -121,7 +145,7 @@ def collect(cur, requests, statements, expected, types, empty):
                 samples=samples, plans=plans, estimates_for_retired_arms=estimates)
 
 
-def run(bindir, scale, output=None):
+def run(bindir, scale, output=None, fixture_images=None):
     reference = json.loads(REFERENCE.read_text())
     pins = reference["scales"][scale]["pins"]
     original = (ROOT / reference["query"]).read_text().strip()
@@ -159,6 +183,8 @@ def run(bindir, scale, output=None):
         cur.execute("SHOW server_version")
         receipt = dict(scale=scale, postgres=cur.fetchone()[0], module_sha256=sha256(module.read_bytes()).hexdigest(),
                        query_sha256=reference["sql_sha256"], pins=pins, table_uuids=uuids, cases={})
+        if fixture_images is not None:
+            receipt["fixture_images"] = {name: fixture_images[name] for name in ("catalog_image", "storage_image")}
         ref = reference["scales"][scale]["result"]
         for empty in (False, True):
             statements = queries(original, empty)
@@ -177,10 +203,13 @@ if __name__ == "__main__":
     parser.add_argument("--bindir", type=Path, required=True)
     parser.add_argument("--scale", choices=rig.scale.SOURCES, required=True)
     parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--fixture-images", type=Path,
+                        help="operator-verified JSON with catalog_image and storage_image digests")
     args = parser.parse_args()
     if not __debug__:
         parser.error("requires Python assertions")
-    result = run(args.bindir.resolve(), args.scale, args.output)
+    images = json.loads(args.fixture_images.read_text()) if args.fixture_images else None
+    result = run(args.bindir.resolve(), args.scale, args.output, images)
     for case in result["cases"].values():
         if (any(s["status"] != "matched" or "io_status" in s for s in case["samples"])
                 or any(p["status"] != "matched" for p in case["plans"].values())):

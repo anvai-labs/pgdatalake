@@ -1257,24 +1257,30 @@ Both plans must still compute the aggregate. Its result on empty input is
 one row containing `(0, NULL, NULL)`.
 
 The stock PostgreSQL 19 FDW read the ten table pins from the earlier q99
-qualification through Lakekeeper and Garage. Each scale used one backend,
-fresh foreign tables, dynamic statistics, a 256 MB backend cache and 4 MB
-`work_mem`. A dedicated HTTP observer counted signed object requests and
+qualification through Lakekeeper and Garage. The running containers on the
+rig’s configured catalog and storage ports were inspected for this replay.
+The observed digests matched the [reference fixture](modules/fixtures/pinned-q99-membership.json)
+for Lakekeeper `quay.io/lakekeeper/catalog@sha256:2512eb398e30289b42259d9d24971a109619bd762ecb21b22c1d667d9e4bf0ed`
+and Garage `dxflrs/garage@sha256:fdb8272fcbe643eef830ee17874d5d4ed623a86501f1acbac8012583113b1c26`.
+Each scale used one backend, fresh foreign tables, dynamic statistics,
+a 256 MB backend cache and 4 MB `work_mem`. A dedicated HTTP observer counted signed object requests and
 response bytes, including validation reads. Catalog traffic, compute and
 cloud charges were outside its scope. After one warmup per arm, three
 timed pairs placed the grouped arm first, then the guarded arm, then the
-grouped arm. A 120-second statement timeout retired that arm for the case. The timeout entry counts completed object responses
-visible at cancellation. Outstanding or failed requests are unmeasured.
+grouped arm. A 120-second statement timeout retired that arm for the case.
+Incomplete traces retain response counts and bytes
+by operation, HTTP status and signing status, including responses visible
+at cancellation. Attempts without an observed response are unmeasured.
 Separate EXPLAIN ANALYZE runs for completed arms
 recorded foreign scan loops, join rows and temporary blocks. The elapsed
 times include execution and fetching the result.
 
 | Scale and producer | Grouped median (min–max), s | With guard (min–max), s | Object GETs, grouped → guard |
 |---|---:|---:|---:|
-| SF1 q99 | 0.498 (0.477–0.524) | 3.324 (3.311–3.346) | 22 → 22 |
-| SF10 q99 | 3.406 (3.384–3.445) | warmup timed out at 120 s | 50 → 50 observed before cancellation |
-| SF1 empty control | 0.273 (0.269–1.296) | 0.241 (0.240–0.243) | 21 → 18 |
-| SF10 empty control | 0.754 (0.752–0.768) | 0.691 (0.675–0.706) | 48 → 45 |
+| SF1 q99 | 0.514 (0.501–0.527) | 4.392 (3.434–4.613) | 22 → 22 |
+| SF10 q99 | 3.418 (3.376–3.426) | warmup timed out at 120 s | 50 → 50 observed before cancellation |
+| SF1 empty control | 0.260 (0.260–1.302) | 0.255 (0.215–1.254) | 21 → 18 |
+| SF10 empty control | 0.738 (0.728–0.745) | 0.677 (0.671–0.690) | 48 → 45 |
 
 In every completed timed sample the signed object response bytes equaled
 the GET count. The observer saw zero HEADs or LISTs in those samples.
@@ -1307,7 +1313,7 @@ alone cannot skip an outer scan.
 The [SF1 receipt](modules/fixtures/membership-guard-sf1.json) and
 [SF10 receipt](modules/fixtures/membership-guard-sf10.json) record every
 sample and the separate profiles. The stock module was built at
-`b1e667abe7a`; the runner was synchronized to `109a31399c4`. The reader
+`b1e667abe7a` and the runner was synchronized to `109a31399c4`. The reader
 sources, fixture dependencies, q99 SQL and reference pins were identical
 across the two revisions.
 

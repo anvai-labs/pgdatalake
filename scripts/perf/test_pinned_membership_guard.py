@@ -16,17 +16,21 @@ class StatementTimeout(psycopg2.errors.QueryCanceled):
 class Cursor:
     description = [SimpleNamespace(type_code=20)]
 
-    def __init__(self, requests, *, timeout_arm=None, wrong_arm=None):
+    def __init__(self, requests, *, timeout_arm=None, wrong_arm=None, retry_arm=None):
         self.requests = requests
         self.timeout_arm = timeout_arm
         self.wrong_arm = wrong_arm
+        self.retry_arm = retry_arm
 
     def execute(self, statement):
         self.statement = statement
+        if statement == self.retry_arm:
+            self.requests.append((None, "GET", "/bucket/object", None, 503, True, 12))
+            self.requests.append((None, "GET", "/bucket/object", None, 206, True, 1))
         if statement == self.timeout_arm:
             raise StatementTimeout()
         if not statement.startswith("EXPLAIN"):
-            self.requests.append((None, "GET", "/object", None, 206, True, 1))
+            self.requests.append((None, "GET", "/bucket/object", None, 206, True, 1))
 
     def fetchall(self):
         return [(2 if self.statement == self.wrong_arm else 1,)]
@@ -57,3 +61,23 @@ class GuardReceipt(unittest.TestCase):
         self.assertEqual(failed["actual_digest"], bench.result_digest([(2,)])[1])
         self.assertEqual(failed["gets"], 1)
         self.assertEqual(case["plans"]["grouped"]["status"], "matched")
+
+    def test_failed_response_and_retry_are_preserved_on_match_and_timeout(self):
+        for timeout in (None, "grouped"):
+            with self.subTest(timeout=timeout), patch.object(bench, "plan_evidence", return_value={
+                    "producer_rows": [3], "one_time_filters": ["test"]}):
+                case = self.collect(Cursor([], timeout_arm=timeout, retry_arm="grouped"))
+                entry = case["samples"][0]
+                entries = entry["responses_before_error" if timeout else "observed_responses"]
+                self.assertEqual([(r["operation"], r["http_status"], r["count"], r["response_bytes"])
+                                  for r in entries], [("GET", 206, 1 if timeout else 2, 1 if timeout else 2),
+                                                      ("GET", 503, 1, 12)])
+                self.assertEqual(entry["status"], "timeout" if timeout else "matched")
+                if not timeout:
+                    self.assertEqual(entry["io_status"], "incomplete")
+
+    def test_object_response_classes(self):
+        paths = ("/bucket", "/bucket/?list-type=2", "/bucket?location", "/bucket/key")
+        observed = [(None, "GET", path, None, 200, True, 3) for path in paths]
+        self.assertEqual([(r["operation"], r["count"]) for r in bench.response_coverage(observed)],
+                         [("GET", 1), ("LIST", 2), ("other GET", 1)])

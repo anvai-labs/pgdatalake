@@ -30,7 +30,7 @@
         {
           "arm": "grouped",
           "warmup": true,
-          "wall_s": 1.187296,
+          "wall_s": 2.247875,
           "status": "matched",
           "lists": 0,
           "gets": 111,
@@ -40,7 +40,7 @@
         {
           "arm": "guard",
           "warmup": true,
-          "wall_s": 3.357307,
+          "wall_s": 3.353618,
           "status": "matched",
           "lists": 0,
           "gets": 22,
@@ -50,7 +50,7 @@
         {
           "arm": "grouped",
           "warmup": false,
-          "wall_s": 0.476647,
+          "wall_s": 0.526806,
           "status": "matched",
           "lists": 0,
           "gets": 22,
@@ -60,7 +60,7 @@
         {
           "arm": "guard",
           "warmup": false,
-          "wall_s": 3.324483,
+          "wall_s": 4.392364,
           "status": "matched",
           "lists": 0,
           "gets": 22,
@@ -70,7 +70,7 @@
         {
           "arm": "guard",
           "warmup": false,
-          "wall_s": 3.310561,
+          "wall_s": 3.434019,
           "status": "matched",
           "lists": 0,
           "gets": 22,
@@ -80,7 +80,7 @@
         {
           "arm": "grouped",
           "warmup": false,
-          "wall_s": 0.524333,
+          "wall_s": 0.501311,
           "status": "matched",
           "lists": 0,
           "gets": 22,
@@ -90,7 +90,7 @@
         {
           "arm": "grouped",
           "warmup": false,
-          "wall_s": 0.498072,
+          "wall_s": 0.513973,
           "status": "matched",
           "lists": 0,
           "gets": 22,
@@ -100,7 +100,7 @@
         {
           "arm": "guard",
           "warmup": false,
-          "wall_s": 3.346076,
+          "wall_s": 4.613286,
           "status": "matched",
           "lists": 0,
           "gets": 22,
@@ -284,7 +284,7 @@
         {
           "arm": "grouped",
           "warmup": true,
-          "wall_s": 0.275639,
+          "wall_s": 0.265249,
           "status": "matched",
           "lists": 0,
           "gets": 21,
@@ -294,7 +294,7 @@
         {
           "arm": "guard",
           "warmup": true,
-          "wall_s": 0.256707,
+          "wall_s": 0.236132,
           "status": "matched",
           "lists": 0,
           "gets": 18,
@@ -304,7 +304,7 @@
         {
           "arm": "grouped",
           "warmup": false,
-          "wall_s": 0.268563,
+          "wall_s": 1.302169,
           "status": "matched",
           "lists": 0,
           "gets": 21,
@@ -314,7 +314,7 @@
         {
           "arm": "guard",
           "warmup": false,
-          "wall_s": 0.239995,
+          "wall_s": 0.254582,
           "status": "matched",
           "lists": 0,
           "gets": 18,
@@ -324,7 +324,7 @@
         {
           "arm": "guard",
           "warmup": false,
-          "wall_s": 0.242824,
+          "wall_s": 0.214827,
           "status": "matched",
           "lists": 0,
           "gets": 18,
@@ -334,7 +334,7 @@
         {
           "arm": "grouped",
           "warmup": false,
-          "wall_s": 1.295705,
+          "wall_s": 0.260373,
           "status": "matched",
           "lists": 0,
           "gets": 21,
@@ -344,7 +344,7 @@
         {
           "arm": "grouped",
           "warmup": false,
-          "wall_s": 0.272543,
+          "wall_s": 0.259837,
           "status": "matched",
           "lists": 0,
           "gets": 21,
@@ -354,7 +354,7 @@
         {
           "arm": "guard",
           "warmup": false,
-          "wall_s": 0.241304,
+          "wall_s": 1.254488,
           "status": "matched",
           "lists": 0,
           "gets": 18,
@@ -526,5 +526,9 @@
       },
       "estimates_for_retired_arms": {}
     }
+  },
+  "fixture_images": {
+    "catalog_image": "quay.io/lakekeeper/catalog@sha256:2512eb398e30289b42259d9d24971a109619bd762ecb21b22c1d667d9e4bf0ed",
+    "storage_image": "dxflrs/garage@sha256:fdb8272fcbe643eef830ee17874d5d4ed623a86501f1acbac8012583113b1c26"
   }
 }
