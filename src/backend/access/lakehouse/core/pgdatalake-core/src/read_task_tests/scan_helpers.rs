@@ -553,3 +553,130 @@ pub(crate) fn ffi_fixture(
     };
     (fixture.plan(None).prepare_managed().unwrap(), fixture)
 }
+
+#[test]
+fn opens_follow_demand_and_partial_grants_without_reusing_a_permit() {
+    use crate::scan_helpers::{Limits, Pull, ScanPool};
+    let fixture = SignedFixture::new(lookahead_objects(), ProviderResponse::Available);
+    let plan = unit(
+        &fixture,
+        &["score"],
+        ReadTaskOptions::default(),
+        ReadCancellation::for_helpers(1).unwrap(),
+    );
+    let mut pool = ScanPool::start(
+        plan,
+        Limits {
+            workers: 3,
+            batches: 3,
+            bytes: BYTE_BUDGET,
+        },
+    )
+    .unwrap();
+    let observe = || {
+        fixture
+            .requests()
+            .into_iter()
+            .filter(|r| matches!(r.name, FIRST | LATER | LOOKAHEAD | LAST))
+            .map(|r| r.name)
+            .collect::<std::collections::BTreeSet<_>>()
+    };
+    let pull = |pool: &mut ScanPool| pool.next_interruptible(|| false).unwrap();
+    assert!(matches!(pull(&mut pool), Pull::Open(1)));
+    assert!(observe().is_empty());
+    pool.open(1, || false).unwrap();
+    assert_eq!(observe(), [FIRST].into());
+    assert!(matches!(pull(&mut pool), Pull::Batch(b) if b.file == 0));
+    assert!(matches!(pull(&mut pool), Pull::Open(3)));
+    assert_eq!(observe(), [FIRST].into());
+    pool.open(2, || false).unwrap();
+    assert_eq!(observe(), [FIRST, LATER, LOOKAHEAD].into());
+    for file in [1, 2] {
+        assert!(matches!(pull(&mut pool), Pull::Batch(b) if b.file == file));
+    }
+    assert!(matches!(pull(&mut pool), Pull::Open(1)));
+    assert_eq!(observe(), [FIRST, LATER, LOOKAHEAD].into());
+    pool.open(1, || false).unwrap();
+    assert!(matches!(pull(&mut pool), Pull::Batch(b) if b.file == 3));
+    assert!(matches!(pull(&mut pool), Pull::End));
+}
+
+#[test]
+fn a_held_open_keeps_its_grant_until_the_caller_cancels_and_joins() {
+    use crate::scan_helpers::{Limits, Pull, ScanPool};
+    let started = ReadCancellation::default();
+    let (release, held) = mpsc::channel();
+    let fixture = SignedFixture::new(
+        lookahead_objects(),
+        ProviderResponse::Held {
+            object: LOOKAHEAD,
+            cancellation: started.clone(),
+            release: Some(held),
+        },
+    );
+    let plan = unit(
+        &fixture,
+        &["score"],
+        ReadTaskOptions::default(),
+        ReadCancellation::default(),
+    );
+    let mut pool = ScanPool::start(
+        plan,
+        Limits {
+            workers: 2,
+            batches: 2,
+            bytes: BYTE_BUDGET,
+        },
+    )
+    .unwrap();
+    assert_eq!(pool.next().unwrap().unwrap().file, 0);
+    assert!(matches!(
+        pool.next_interruptible(|| false),
+        Ok(Pull::Open(2))
+    ));
+    let mut polls = 0;
+    let result = pool.open(2, || {
+        polls += 1;
+        started.is_cancelled()
+    });
+    release.send(()).unwrap();
+    assert!(started.is_cancelled() && polls >= 2);
+    assert!(matches!(result, Err(UnitError::Cancelled)));
+    assert!(pool.next().unwrap().is_none());
+}
+
+#[test]
+fn a_filtered_file_does_not_enable_speculative_opens() {
+    use crate::scan_helpers::{Limits, Pull, ScanPool};
+    let fixture = SignedFixture::new(lookahead_objects(), ProviderResponse::Available);
+    let predicate = ScanPredicate::Eq {
+        field: "score".into(),
+        value: json!(9999),
+    };
+    let plan = unit(
+        &fixture,
+        &["score"],
+        ReadTaskOptions {
+            join_predicate: Some(&predicate),
+            ..Default::default()
+        },
+        ReadCancellation::for_helpers(1).unwrap(),
+    );
+    let mut pool = ScanPool::start(
+        plan,
+        Limits {
+            workers: 3,
+            batches: 3,
+            bytes: BYTE_BUDGET,
+        },
+    )
+    .unwrap();
+    for _ in 0..4 {
+        assert!(matches!(
+            pool.next_interruptible(|| false),
+            Ok(Pull::Open(1))
+        ));
+        pool.open(1, || false).unwrap();
+    }
+    assert!(matches!(pool.next_interruptible(|| false), Ok(Pull::End)));
+}

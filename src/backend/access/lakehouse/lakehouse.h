@@ -97,6 +97,9 @@ extern RowsHandle *lakehouse_open_admitted_file(ScanSession *session, uint64 tas
 												const char *projection, LakehouseFileOpen *cursor,
 												char *errbuf, size_t errlen);
 #ifndef LAKEHOUSE_STOCK_FDW
+extern int	lakehouse_next_helper_batch(uint64 handle, LakehouseFileOpen *cursor,
+										uint64 *file, PgDatalakeRowBatch *batch,
+										char *errbuf, size_t errlen);
 extern RowsHandle *lakehouse_open_rewrite_file(WriteSession *session, const char *path,
 											   const char *projection, char *errbuf, size_t errlen);
 #endif

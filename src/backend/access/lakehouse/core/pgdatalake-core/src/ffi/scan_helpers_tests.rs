@@ -32,7 +32,24 @@ impl Error {
         }
     }
 
+    fn open(&mut self, id: u64, grant: u32) -> i32 {
+        unsafe { pg_datalake_scan_helpers_open(id, grant, self.0.as_mut_ptr(), self.0.len()) }
+    }
+
     fn next(&mut self, id: u64) -> Result<(u64, PgDatalakeRowBatch), i32> {
+        loop {
+            match self.pull(id) {
+                Err(n) if n < 0 => {
+                    if self.open(id, n.unsigned_abs()) != 0 {
+                        return Err(2);
+                    }
+                }
+                other => return other,
+            }
+        }
+    }
+
+    fn pull(&mut self, id: u64) -> Result<(u64, PgDatalakeRowBatch), i32> {
         let mut out = MaybeUninit::uninit();
         let mut file = u64::MAX;
         unsafe {
@@ -269,11 +286,14 @@ fn refused_begins_preserve_the_session_and_capacity_errors_are_terminal() {
                 err.0.as_mut_ptr(),
                 err.0.len()
             ),
-            2
+            -1
         );
     }
     assert_eq!((file, output.rows), (u64::MAX, 0));
     assert!(output.cols.is_null() && output.live_idx.is_null());
+    if err.open(id, 1) == 0 {
+        assert!(matches!(err.pull(id), Err(2)));
+    }
     let message = err.text().to_owned();
     assert!(message.contains("batch needs"));
     assert!(matches!(err.next(id), Err(2)));
@@ -396,11 +416,17 @@ fn exit_cleanup_stops_all_local_scans_and_invalidates_handles() {
     let (blocked, _slow) = ffi_fixture(false, Some((waiting.clone(), held)));
     let (ready, _fast) = ffi_fixture(false, None);
     let mut err = Error::default();
-    let session = ScanSession::from_read_plan(ready);
+    // This test needs a second request while the first remains held.
+    let mut session = ScanSession::from_read_plan(ready);
+    session.range_prefetch_concurrency = 2;
     let fast = err.begin(&session, c"[\"score\"]", None);
     assert_ne!(fast, 0);
-    let slow = err.begin(&ScanSession::from_read_plan(blocked), c"[]", None);
+    let mut other = ScanSession::from_read_plan(blocked);
+    other.range_prefetch_concurrency = 2;
+    let slow = err.begin(&other, c"[]", None);
     assert_ne!(slow, 0);
+    assert!(matches!(err.pull(slow), Err(-1)));
+    scan_helpers::abandon_open(slow);
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
     while !waiting.is_cancelled() {
         assert!(std::time::Instant::now() < deadline, "no held read");
@@ -446,5 +472,27 @@ fn exit_cleanup_declines_a_busy_registry() {
     assert!(err.next(id).is_ok());
     PULLING.set(false);
     assert!(REFUSED.get());
+    assert_eq!(err.stop(id), 0);
+}
+
+#[test]
+fn a_file_requires_an_open_grant_before_delivery() {
+    let (read, _server) = ffi_fixture(false, None);
+    let session = ScanSession::from_read_plan(read);
+    let mut err = Error::default();
+    let id = err.begin(&session, c"[\"score\"]", None);
+    assert_ne!(id, 0);
+    assert_eq!(err.open(id, 1), 2);
+    assert!(
+        matches!(err.pull(id), Err(-1)),
+        "first pull must ask for one open"
+    );
+    assert!(matches!(err.pull(id), Err(-1)));
+    assert_eq!(err.open(id, 0), 2);
+    assert_eq!(err.open(id, 2), 2);
+    assert_eq!(err.open(id, 1), 0);
+    assert_eq!(err.open(id, 1), 2);
+    assert_eq!(err.pull(id).unwrap().0, 0);
+    assert!(matches!(err.pull(id), Err(-1)));
     assert_eq!(err.stop(id), 0);
 }

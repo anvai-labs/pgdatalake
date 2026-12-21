@@ -1158,7 +1158,7 @@ foreign function interface remain separate gates.
 ### Scan helper C interface (S3)
 
 The [host ABI](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/ffi/scan_helpers.rs)
-exports three new names. Only direct managed preparation in a Rust test
+exports the helper operations. Only direct managed preparation in a Rust test
 sets the admission flag. In production a valid session still declines
 helper execution and both SQL readers keep their existing pull loops.
 Neither replay nor a worker import inherits that flag.
@@ -1172,8 +1172,9 @@ Neither replay nor a worker import inherits that flag.
   root probe on the copy. The probe passed to begin must stay callable
   through stop and must never raise an error or unwind.
 * `pg_datalake_scan_helpers_next_batch` returns 0 for a nonempty result,
-  1 for EOF and 2 for an error. Only success supplies a file index and a
-  `PgDatalakeRowBatch`. The caller thread polls its probe outside the
+  1 for EOF and 2 for an error. S4c adds a negative return for an open
+  request. Only a batch supplies a file index and a `PgDatalakeRowBatch`.
+  The caller thread polls its probe outside the
   queue lock, including between timed waits. It retains the Arrow data
   and builds the same column views as the serial cursor. Pointers expire
   on the next pull or stop. A terminal read or conversion error joins
@@ -1266,9 +1267,52 @@ loads the production admission and planning code with a [test module](../../../s
 that supplies the CPU count and simulates Rust pool stops. It covers
 a launched Gather, overlapping cursors, a statement timeout, stop
 failure and retry, and termination while the final join is held.
-This tests PostgreSQL permit ownership. Real helper signal delivery,
-fork safety, file-open and memory admission, planner selection and
-managed row and TID equivalence remain prerequisites for activation.
+This tests PostgreSQL permit ownership.
+
+### File opens and outstanding helper requests (S4c)
+
+The [backend pull loop](../../../src/backend/access/lakehouse/reader_admission.c)
+is available to the fork. Production SQL still starts no helpers. The
+backend owns the CPU grant for the scan. It acquires file-open permits
+only when the pool asks and releases them before returning a batch.
+
+* A negative pull result `-N` leaves both outputs invalid. The owner
+  requests at most N permits under the cursor's file-open setting. The
+  same DSM counter, waiter precedence and interruptible wait serve
+  synchronous and helper opens. Pass the actual grant to
+  `pg_datalake_scan_helpers_open`. It accepts one through N exactly
+  once per request. Invalid grants return 2 without authorizing work.
+  Repeating a pull before a grant repeats the request.
+* Until a nonempty batch has been delivered, request one file at a time.
+  Empty or filtered files do not enable speculation. Drain a wave in
+  inventory order before requesting the next. After visible output,
+  request at most one file per worker and at most 32 files, stopping at
+  the current tile or a format change. Only a drained earlier wave
+  can advance the continued-file policy.
+* Each worker reports completion after opening its private cursor and
+  before publishing batches. The owner waits for all granted opens,
+  polling its interrupt probe outside the queue lock. A full result
+  queue cannot delay that worker's open acknowledgement. Success returns
+  0. A failed or cancelled open stops and joins the pool before returning
+  2. Release the permits in the backend's cleanup block on either path.
+  On success retry the pull. No file-open permits cover a paused portal.
+
+The [storage layer](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/storage.rs)
+also caps concurrent helper I/O independently of CPU and file admission.
+Pools begun through the host ABI on one backend thread share the captured
+`lakehouse.range_prefetch_concurrency` limit. A different limit is refused
+while any pool retains the old one. Each helper HEAD, whole GET, range
+GET or conditional validation takes one permit through body consumption.
+The bound applies to client futures. Cancellation can drop a queued or
+active request before the origin replies. Ordinary readers retain their
+existing policy.
+
+The signed tests exercise partial grants, filtered files and a held
+open. The backend fixture uses simulated Rust calls with the real
+admission code to test suspension, errors and cancellation while a
+synchronous reader waits. End-to-end signal and fork tests with live
+pools, memory and cache authority, task pruning, planner eligibility
+and managed row and TID parity remain prerequisites for SQL use.
 
 ### Decision evidence
 

@@ -23,6 +23,7 @@ pub(crate) enum UnitError {
     Task(TaskOpenError),
     Panicked,
     InvalidLimits,
+    InvalidGrant,
     Start(std::io::ErrorKind),
     ByteOverflow,
     BatchTooLarge { bytes: usize, limit: usize },
@@ -86,9 +87,31 @@ impl HelperPlan {
         &self.token
     }
 
+    pub(super) fn wave_end(&self, first: usize, tile_end: &mut usize) -> usize {
+        use crate::read_tile::{tile_from, ReadTileLimits};
+        if first >= *tile_end {
+            *tile_end = tile_from(&self.read.plan().tasks, first, ReadTileLimits::default())
+                .map_or(first + 1, |tile| tile.tasks.end);
+        }
+        (first + 1..*tile_end)
+            .find(|&next| !self.read.same_file_format(first, next))
+            .unwrap_or(*tile_end)
+    }
+
+    #[cfg(test)]
     pub(crate) fn run_file(
         &self,
         file: u64,
+        emit: impl FnMut(FileBatch) -> Result<(), UnitError>,
+    ) -> Result<(), UnitError> {
+        self.run_admitted(file, false, || {}, emit)
+    }
+
+    pub(super) fn run_admitted(
+        &self,
+        file: u64,
+        continued: bool,
+        opened: impl FnOnce(),
         mut emit: impl FnMut(FileBatch) -> Result<(), UnitError>,
     ) -> Result<(), UnitError> {
         // The cursor is local to the unwind boundary and is never resumed.
@@ -97,10 +120,12 @@ impl HelperPlan {
             let projection: Vec<_> = self.projection.iter().map(String::as_str).collect();
             let options = ReadTaskOptions {
                 cancellation: Some(&self.token),
+                continued_file: continued || self.options.continued_file,
                 join_predicate: self.join.as_ref(),
                 ..self.options
             };
             let mut rows = self.read.open_task(file, &projection, options)?;
+            opened();
             loop {
                 self.token.check()?;
                 let batch = rows.next_file_batch(file)?;
