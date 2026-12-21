@@ -518,7 +518,7 @@ The stock and fork PostgreSQL adapters observe existing inner and semi hash
 builds. The administrator switch `lakehouse.join_key_pruning` defaults to
 `on`. Either that switch or `lakehouse.rowgroup_pruning` set to `off`
 disables attachment. The adapter does no extra scan to produce keys.
-Managed base-plus-overlay cuts still require a separate proof.
+Managed base-plus-overlay cuts still require a separate proof; until they have one, a managed scan takes part only as a plain base read.
 
 2026-12-20 · The filter moved to `join_filter.c`, one module for both table
 faces; `join_bound.c` is now the foreign face's plug and answers for its own
@@ -527,8 +527,13 @@ below are unchanged.
 [The two plugs](../22-managed-vs-fdw-shapes.md#the-join-filter-one-module-two-plugs-2026-12-20).
 [Event scope and training features](../19-query-shape-taxonomy-and-cost-model.md#reader-event-and-training-columns)
 
+2026-12-21 · The managed face takes the filter: both ends of an eligible
+join may be managed `CustomScan`s, and the faces may be mixed. That face
+prunes by range only and declines every table that is not a plain base read.
+[The managed plug](../22-managed-vs-fdw-shapes.md#follow-up-slices-2026-12-04).
+
 - **Admission.** Require SELECT with no modifying CTE, row marks or role
-  dependency. Both ends are lakehouse foreign scans, enrolled or unscoped,
+  dependency. Both ends are lakehouse scans, enrolled or unscoped,
   without row security or `checkAsUser`. The build can use an external or
   InitPlan parameter. Only a Gather's generated rescan dependency is allowed
   on a parallel probe. Require native probe input types, plain column or
@@ -542,7 +547,11 @@ below are unchanged.
   participant records non-NULL key extrema after build qualifications.
   Combine independent completed predicates by intersection. A file or row group
   is skipped only on proof of disjointness. An empty or all-NULL build
-  contributes no range. Keys never go into a provider request.
+  contributes no range. The managed probe also checks all projected columns
+  against the already-open Iceberg schema before installing a range. If the
+  projection can raise a conversion error, the probe retains ordinary
+  coverage. The foreign probe uses its existing projection proof for set
+  coverage. Keys never go into a provider request.
 - **Parallel.** The leader publishes each slot's probe attribute, build node,
   build attribute, type and date interpretation in the probe's DSM. Workers
   verify agreement before participating. Disagreement disables narrowing.
@@ -559,7 +568,10 @@ below are unchanged.
   without local qualifiers. An empty probe can suppress a sibling build.
   If pruning excluded files or groups and no visible tuple reached the
   executor, retry the same pinned scan once without the hint, including its
-  deletes. Count excluded work on the first pass separately from savings.
+  deletes. A managed cursor checks for a transaction-local overlay when
+  reading, including writes between `DECLARE` and `FETCH`. A row discarded
+  by a tombstone does not count as a visible tuple. Count excluded work on
+  the first pass separately from savings.
 - **Measurement.** EXPLAIN ANALYZE reports `Iceberg completed join bound`,
   `Iceberg observed join keys`, `Iceberg files skipped by join` and
   `Iceberg retried empty bound probe`. The last two counters describe
