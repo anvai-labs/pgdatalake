@@ -54,6 +54,10 @@ def shown(text):
     for token in MD.parse(MARKER.sub('\ue000', text)):
         if token.type.endswith('_open'):
             parent = token
+        if not section and token.type in ('fence', 'code_block'):
+            for path in TEXT.findall(token.content):
+                if path.startswith('src/'):
+                    yield 'path', path.rstrip('.').rstrip('/')
         if token.type != 'inline':
             continue
         if parent.type == 'heading_open':
@@ -74,10 +78,11 @@ def shown(text):
                     yield 'link', path
             elif child.type == 'link_close':
                 depth -= 1
-            elif child.type == 'text':
+            elif child.type in ('text', 'code_inline'):
                 for part in TEXT.findall(child.content):
                     if part == '\ue000':
-                        if not depth and parent.type in ('paragraph_open', 'td_open', 'th_open'):
+                        if (child.type == 'text' and not depth
+                                and parent.type in ('paragraph_open', 'td_open', 'th_open')):
                             retired = True
                     elif part == ')*':
                         retired = False

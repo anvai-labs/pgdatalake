@@ -6,7 +6,7 @@ import re
 
 def document(lines, context=('', '')):
     before, prefix = context
-    return '# T\n\n' + before + '\n'.join(prefix + line for line in lines) + '\n'
+    return '# T\n\n' + before + '\n'.join(prefix + line.replace('\n', '\n' + prefix) for line in lines) + '\n'
 
 
 def brackets():
@@ -33,7 +33,7 @@ def tables():
             "| src/gone/p.c"]
     # (lines before the table, a prefix on each of its lines): at the top level, after a paragraph line
     # that opens a code span, inside a list item, and under a block-quote marker.
-    CONTEXTS = [("", ""), ("word `\n", ""), ("- item\n", "  "), ("> ", "> ")]
+    CONTEXTS = [("", ""), ("word `\n", ""), ("- item\n", "  "), ("", "> ")]
     for ctx, head, sep, one, two in product(CONTEXTS, HEADERS, DELIMITERS, ROWS, ROWS + [None]):
         yield document([head, sep, one] + ([] if two is None else [two]), ctx)
 
@@ -44,7 +44,7 @@ def definitions():
     TARGETS = [": x", ": x `", ": <x y> 't'", ": `t`", ": x`", ":", "", " : x"]
     NEXT = ["`x [y](gone.md) `", "[y](gone.md) `", "`M``(t)'![i](gone4.md)![\nword[x](gone.md)\\]``a``word",
             "[y](gone.md)", "` [y](gone.md) ` z `", "x ` [y](gone.md) `", "`x\n[y](gone.md) `", ""]
-    CONTEXTS = [("", ""), ("word\n", ""), ("- item\n", "  "), ("> ", "> ")]
+    CONTEXTS = [("", ""), ("word\n", ""), ("- item\n", "  "), ("", "> ")]
     for ctx, label, target, one, two in product(CONTEXTS, LABELS, TARGETS, NEXT, NEXT + [None]):
         first = '[' + label + ']' + target
         yield document([first, one] + ([] if two is None else [two]), ctx)
@@ -154,7 +154,7 @@ def soup(rng, count):
 
 def links(rng, count):
     ALPHA = list("abc.go-()<>\\\"' `") + ["\\(", "\\)", "\\\\", "\\>", '\\"', "\\'", "((", "))", "<", ">"]
-    TITLES = ["", ' "t"', " 't'", " (t)", ' "t \\"x"', " 't \\'x"', ' "t > x"', " (t (x))', ' "t\\\\"x"']
+    TITLES = ['', ' "t"', " 't'", ' (t)', ' "t \\"x"', " 't \\'x'", ' "t > x"', ' (t (x))', ' "t\\\\"x"']
 
 
     def target():

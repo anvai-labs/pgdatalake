@@ -56,8 +56,8 @@ cannot prove agreement on arbitrary Markdown.
    Compare rendered facts separately from repository policy. Walk inline
    children in order for the development judge. Keep backticks inside
    notes during parsing. The judge checks sets of targets and synthetic
-   paths in inline text. It cannot certify multiplicity, offsets, fenced
-   examples or unused definitions. Frozen results check exact ordered
+   paths in text and code. It cannot certify multiplicity, offsets
+   or unused definitions. Frozen results check exact ordered
    citations or the complete refusal for each probe.
 3. **D3. Make small fixtures the CI gate.** The local tile unit suite took
    0.231 seconds at enrollment, including a 0.2 CPU-second guard for the
@@ -104,6 +104,7 @@ a minimized reproducer with a passing control.
 ```sh
 python3 -m venv .venv
 .venv/bin/pip install --require-hashes --only-binary=:all: -r scripts/requirements-spec-path-dev.txt
+.venv/bin/python -B scripts/spec_path_oracle_tests.py
 .venv/bin/python -B scripts/check_spec_path_tiles.py --oracle
 .venv/bin/python -B scripts/check_spec_path_tiles.py --generate soup --seed 449 --limit 50
 .venv/bin/python -B scripts/check_spec_path_tiles.py --generate tables --limit 50

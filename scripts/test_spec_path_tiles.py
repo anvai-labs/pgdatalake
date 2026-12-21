@@ -19,6 +19,17 @@ class TileTest(unittest.TestCase):
             with self.subTest(case=key):
                 tiles.check_case(case)
 
+    def test_quoted_context(self):
+        for factory in (docs.tables, docs.definitions):
+            quoted = next(text for text in factory() if text.startswith('# T\n\n> '))
+            self.assertTrue(all(line.startswith('> ') and not line.startswith('> > ')
+                                for line in quoted.splitlines()[2:]), quoted)
+
+    def test_link_titles_are_distinct(self):
+        documents = ''.join(docs.links(random.Random(449), 100))
+        for title in (' "t > x"', ' (t (x))', r" 't \'x'"):
+            self.assertIn(title + ')', documents)
+
     def test_generators(self):
         for factory in docs.MATRICES:
             self.assertIsInstance(next(factory()), str)
