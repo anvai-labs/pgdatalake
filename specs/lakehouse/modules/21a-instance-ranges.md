@@ -1669,8 +1669,11 @@ serial statement for helper admission.
 
 At [managed scan initialization](../../../src/backend/access/lakehouse/managed_scan.c)
 classify the original statement and node together, before the executor
-run hook can clear `parallelModeNeeded`. Keep the answer on the execution
-state across pulls and rescans. Never edit a cached plan for this check.
+run hook can suppress workers. Keep the answer on the execution
+state across pulls and rescans. For a local run, clear `parallelModeNeeded`
+only on a shallow copy of the statement header in the query context.
+Restore the `QueryDesc` pointer even on error. The executor state and
+recursive executions of the same cached plan retain the original flag.
 Capture alone opens no file and reserves no helpers. A future SQL
 caller must pass that saved decision at first demand.
 
@@ -1685,7 +1688,7 @@ remains disabled.
 The [admission fixture](../../../src/test/lakehouse/fixtures/scan-helper-admission.c)
 masks the statement flag after classification and checks the actual
 permit count. The [managed SQL fixture](../../../src/test/lakehouse/fixtures/managed-parallel-check.py)
-exercises mixed plans, staged rows with zero workers, cached execution,
+exercises mixed plans, staged rows with zero workers, recursive generic plans,
 LIMIT 0 and suspended portals with helpers requested.
 
 ### Decision evidence

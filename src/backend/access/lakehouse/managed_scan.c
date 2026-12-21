@@ -1348,8 +1348,7 @@ lakehouse_managed_open_scan(LakehouseManagedScanState *state, EState *estate)
  *
  * A statement that may not runs WITHOUT parallelism for this execution: core
  * executes the plan's local copy in the leader alone, exactly as it does for
- * a resumed portal.  The cached plan itself is untouched (the flag is
- * restored after the run).
+ * a resumed portal.  Only the running QueryDesc sees the override.
  *
  * A statement that may has every serial managed CustomScan of its main plan
  * opened first (lakehouse_managed_open_serial_scans): its begin does the
@@ -1533,7 +1532,6 @@ lakehouse_managed_exec_run(QueryDesc *queryDesc, ScanDirection direction,
 {
 	PlannedStmt *pstmt = queryDesc->plannedstmt;
 	LakehouseManagedRunOpen run_open;
-	bool		saved;
 
 	/*
 	 * standard_ExecutorRun enters parallel mode only for the complete
@@ -1556,13 +1554,19 @@ lakehouse_managed_exec_run(QueryDesc *queryDesc, ScanDirection direction,
 
 	if (lakehouse_managed_plan_needs_serial(queryDesc->planstate, NULL))
 	{
+		PlannedStmt *local;
+
 		/*
-		 * standard_ExecutorRun reads parallelModeNeeded once, before it
-		 * enters parallel mode; cleared for this run, the Gather launches no
-		 * workers and the leader executes the plan alone.
+		 * standard_ExecutorRun checks the QueryDesc before entering parallel
+		 * mode.  A nested EXECUTE can reuse the same cached statement during
+		 * this run, so even a temporary edit of the original would hide its
+		 * parallel flag.  Copy just the header for this query and leave the
+		 * executor state's original plan and the shared plan tree alone.
 		 */
-		saved = pstmt->parallelModeNeeded;
-		pstmt->parallelModeNeeded = false;
+		local = MemoryContextAlloc(queryDesc->estate->es_query_cxt, sizeof(*local));
+		*local = *pstmt;
+		local->parallelModeNeeded = false;
+		queryDesc->plannedstmt = local;
 		PG_TRY();
 		{
 			if (prev_exec_run_hook)
@@ -1572,7 +1576,7 @@ lakehouse_managed_exec_run(QueryDesc *queryDesc, ScanDirection direction,
 		}
 		PG_FINALLY();
 		{
-			pstmt->parallelModeNeeded = saved;
+			queryDesc->plannedstmt = pstmt;
 		}
 		PG_END_TRY();
 		return;

@@ -435,6 +435,41 @@ def exercise(db, directory):
             assert_mixed_plan(staged_plan)
             assert "Workers Launched: 0" in staged_plan, (staged, staged_plan)
 
+        # Re-enter the same generic plan while a staged row keeps the
+        # outer execution local. The serial sibling must still see Gather's
+        # original statement flag, even during the outer run hook.
+        recursive = sql(db, realistic + nested + helper_on + f"""
+            SET plan_cache_mode = force_generic_plan;
+            BEGIN;
+            CREATE FUNCTION explain_nested(reenter boolean) RETURNS text
+            LANGUAGE plpgsql PARALLEL RESTRICTED AS $body$
+            DECLARE
+                line record;
+                result text := '';
+            BEGIN
+                IF reenter THEN
+                    FOR line IN EXECUTE '{verbose}EXECUTE mixed(false)' LOOP
+                        result := result || chr(10) || line."QUERY PLAN";
+                    END LOOP;
+                END IF;
+                RETURN result;
+            END;
+            $body$;
+            PREPARE mixed(boolean) AS
+                SELECT count(*), explain_nested($1)
+                FROM events a JOIN eventssmall s ON a.label = s.label;
+            {into_serial}
+            {verbose}EXECUTE mixed(false);
+            EXECUTE mixed(true);
+            SELECT generic_plans, custom_plans FROM pg_prepared_statements WHERE name = 'mixed';
+            ROLLBACK;
+        """)
+        assert recursive.endswith("3|0"), recursive
+        assert recursive.count("Workers Planned: 2") == 2, recursive
+        assert recursive.count("Workers Launched: 0") == 2, recursive
+        assert recursive.count(helper_field + ": parallel") == 4, recursive
+        receipt["nested_generic_plan_preserves_parallel_class"] = True
+
         # 1c2a. SQL DECLARE does not request a parallel plan. Check the cursor
         #      returns the same count, not when it opens the scan (see 1c8).
         cursor = sql(db, realistic + "BEGIN; DECLARE c NO SCROLL CURSOR FOR " + beside +
