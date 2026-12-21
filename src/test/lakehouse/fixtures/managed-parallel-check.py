@@ -613,15 +613,28 @@ def exercise(db, directory):
         # 1c6. A managed read that execution never evaluates: a SubPlan in a
         #      CASE branch that is not taken.  Opening it early would load a
         #      table the statement never reads, or fail on a table it never
-        #      touches; a managed read in an init plan or a sub plan therefore
-        #      keeps the statement out of parallel mode, and its scan opens at
-        #      its first fetch or not at all.  First an unattached managed
-        #      table, whose open fails: the statement answers all the same.
+        #      touches. A managed read in an init plan or a sub plan keeps
+        #      the statement out of parallel mode; these non-parallel-aware
+        #      scans open on demand. The unattached arm would fail on open.
         sql(db, """
             CREATE TABLE hollow (score bigint) USING lakehouse WITH (write_mode='cow');
             CREATE TABLE eventssmall2 (score bigint, label text) USING lakehouse WITH (write_mode='cow');
         """)
-        sql(db, f"SELECT lakehouse.attach_table('eventssmall2', '{db}.events', 'catalog')")
+        # Give the attached arm its own identity and route. Reusing the
+        # scanned events table could mask an unexpected open of this arm.
+        untaken = directory / "untaken"
+        untaken.mkdir()
+        untaken_prefix = f"/warehouse/{db}untaken"
+        untaken_location = f"s3://warehouse/{db}untaken"
+        analyze.materialize(untaken, untaken_location, uuid4(), 1, 300)
+        for extra in untaken.iterdir():
+            objects[f"{untaken_prefix}/{extra.name}"] = extra.read_bytes()
+        untaken_route = f"/v1/enrolled/namespaces/{db}/tables/eventssmall2"
+        objects[untaken_route] = json.dumps({
+            "metadata-location": f"{untaken_location}/metadata.json",
+            "metadata": json.loads((untaken / "metadata.json").read_bytes()),
+        }).encode()
+        sql(db, f"SELECT lakehouse.attach_table('eventssmall2', '{db}.eventssmall2', 'catalog')")
         never = ("SELECT count(*) FROM events a JOIN eventssmall s ON a.label = s.label "
                  "WHERE s.label = 'g0' AND (CASE WHEN s.score < 0 THEN "
                  "(SELECT max(h2.score) FROM hollow h2 WHERE h2.score < s.score) ELSE 0 END) = 0")
@@ -647,18 +660,20 @@ def exercise(db, directory):
                            "EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF) " + never_attached)
         assert "Workers Launched: 0" in att_analyzed, att_analyzed[-900:]
         assert "never executed" in att_analyzed, att_analyzed[-900:]
-        att_loads = [p for (m, p) in calls[n_before:] if m == "GET" and p == route]
-        assert len(att_loads) == 1, ("only the scanned table loads; the never-evaluated one "
-                                     "does not", att_loads)
+        att_loads = [p for m, p in calls[n_before:] if m == "GET" and p in (route, untaken_route)]
+        assert att_loads == [route], ("the never-evaluated arm must not load its table", att_loads)
         assert sql(db, recorded_settings + never_attached) == \
             sql(db, SERIAL + nested + never_attached)
+        # Control: a read that reaches the arm's table is visible on its route.
+        n_before = len(calls)
+        sql(db, recorded_settings + "SELECT max(score) FROM eventssmall2")
+        assert ("GET", untaken_route) in calls[n_before:], "the control must load the arm's table"
         receipt["serial_custom_scan_beside_parallel"][
             "never_evaluated_managed_read_keeps_statement_serial"] = True
 
         # 1c7. A row-limited portal over that plan executes locally, one
-        #      Execute at a time: nothing opens before its run, and the
-        #      never-evaluated table is never opened.  Fetching a thousand
-        #      rows in hundred-row Executes is exact.
+        #      Execute at a time. The unattached arm is never evaluated;
+        #      fetching a thousand rows in hundred-row Executes is exact.
         portal_options = (PORTAL_PARALLEL_OPTIONS +
                           " -c enable_hashjoin=off -c enable_mergejoin=off")
         portal_rows = ("SELECT coalesce(a.score, 0) FROM events a JOIN eventssmall s "
@@ -678,14 +693,12 @@ def exercise(db, directory):
             "row_limited_portal_over_never_evaluated_read"] = True
 
         # 1c8. When a row-limited portal opens its serial scan.  A run core
-        #      executes locally keeps the first-demand open, so a portal that
-        #      waits between its Execute messages opens nothing until the run
-        #      that reaches the scan.  The plan holds a parallel part under a
-        #      Limit and the serial managed CustomScan of eventssmall as the
-        #      other arm; under recorded statistics, where planning loads no
-        #      table, that arm's load-table request is the open.  The first
-        #      Execute takes its three rows from the Limit arm and opens
-        #      nothing; the resumed run opens the scan at its first demand.
+        #      executes locally leaves the serial arm unopened until demand.
+        #      The plan holds a parallel part under a Limit and the serial
+        #      managed CustomScan of eventssmall as the other arm. Under
+        #      recorded statistics that arm's load-table request marks its
+        #      open. The first Execute takes three rows from the Limit arm;
+        #      the resumed run opens the serial arm when it reaches it.
         arm_route = f"/v1/enrolled/namespaces/{db}/tables/eventssmall"
         arm_options = PORTAL_PARALLEL_OPTIONS + " -c lakehouse.stats_source=recorded"
         arm_mark = [0]
@@ -711,13 +724,11 @@ def exercise(db, directory):
             db, union_rows, (3, 0), 3, options=arm_options, before_first_execute=mark_arm,
             after_execute=loads_so_far(arm_loads))
         assert arm_ends == ["suspended", "complete"], arm_ends
-        assert arm_loads == [0, 1], ("the first Execute reaches no row of the serial arm and "
-                                     "opens nothing; the resumed run opens the scan at its "
-                                     "first demand", arm_loads)
+        assert arm_loads == [0, 1], ("only the resumed Execute opens the serial arm", arm_loads)
         assert [int(v) for v in sql(db, SERIAL + "SET lakehouse.stats_source = 'recorded'; "
                              + union_rows).split()] == arm_values
-        #      A resumed run that fails before it reaches the serial arm opens
-        #      nothing either: the fourth row of the Limit arm divides by zero.
+        #      If the resumed run fails before reaching the serial arm, that
+        #      arm stays unopened: the fourth row of the Limit arm divides by zero.
         failing_rows = ("(SELECT a.score / (row_number() OVER () - 4) FROM events a "
                         "WHERE a.label = 'g0' LIMIT 4) UNION ALL (SELECT s.score FROM eventssmall s)")
         failing_plan = sql(db, "SET lakehouse.stats_source = 'recorded'; " + PARALLEL +
@@ -730,7 +741,8 @@ def exercise(db, directory):
             after_execute=loads_so_far(fail_loads))
         assert fail_ends == ["suspended", "error:22012"], (fail_ends, failing_plan)
         assert len(fail_values) == 3 and fail_loads == [0, 0], (
-            "a resumed run that fails before the serial arm opens nothing", fail_loads, failing_plan)
+            "a resumed run that fails before reaching the serial arm leaves it unopened",
+            fail_loads, failing_plan)
         receipt["serial_custom_scan_beside_parallel"][
             "row_limited_portal_opens_its_serial_scan_at_its_first_demand"] = True
 

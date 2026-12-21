@@ -91,12 +91,12 @@ static Plan *lakehouse_managed_plan_custom_path(PlannerInfo *root,
 static Node *lakehouse_managed_create_scan_state(CustomScan *cscan);
 
 /*
- * Open the leader's read of this node's table.  The begin reads the capture
- * binding and the attach ledger through SPI under the latest snapshot, which
- * core forbids once the executor has entered parallel mode: so it runs at
- * executor start (a parallel-aware plan) or just before a run that will use
- * workers (a serial scan in such a statement, lakehouse_managed_exec_run),
- * and no scan begins inside a parallel section.
+ * Open the leader's read of this node's table.  Begin reads the capture
+ * binding under the latest snapshot and the attach ledger under a copy of
+ * the active snapshot when present.  The capture policy read is refused
+ * inside a parallel section, so a scan that might need it there opens at
+ * executor start (parallel-aware) or before the run (serial main-plan
+ * scan).  Otherwise the serial scan opens on demand.
  */
 static void lakehouse_managed_open_scan(LakehouseManagedScanState *state, EState *estate);
 static void lakehouse_managed_refuse_leader_state(Relation rel);
@@ -1081,9 +1081,9 @@ lakehouse_managed_open_scan(LakehouseManagedScanState *state, EState *estate)
  * a cursor does not open such a scan before its first fetch, and a LIMIT 0
  * in a local run need not open it at all.  The parallel-aware leader's scan
  * has been open since executor start (BeginCustomScan).  Made with the
- * statement's scope running, the early open can reuse a matching load-table
- * answer from planning (spec 23 §4), avoiding another request.  If reuse
- * is disabled or there is no matching observation, the open loads the table.
+ * statement's scope running, the early open can reuse a matching usable
+ * load-table answer from planning (spec 23 §4) or an earlier read.  Without
+ * one, including when reuse is disabled, the open loads the table.
  *
  * Between that open and a first fetch core permits no write of this
  * transaction: an operation that enters parallel mode is read-only in the

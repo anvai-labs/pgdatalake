@@ -9,12 +9,13 @@ by this change alone. The code was corrected after the measurement, as its
 first two reviews named: the walks of the `ExecutorRun` hook continue under
 a managed node; the early open's assertion covers only what all its callers
 keep; and a managed read in an init plan or a sub plan keeps the statement
-out of parallel mode. Neither plan below holds an init plan or a sub plan,
-nor an early-open error in an untaken branch, and an assertion has no
-effect in a release build, so both plans read the same on the corrected
-code. [Shared read planning](read-planning-faces.md) had made the two
-faces' plans equal. This receipt measures what the change does to the two
-queries whose plans still ran without workers on the managed face.
+out of parallel mode. The recorded q30 shape has no such plan. The
+recorded managed q68 shape has a `CTE cross_sales` init plan with managed
+scans; the corrected hook keeps that shape serial. **The q68 worker and
+timing results below are historical, not gains established for the
+corrected code. Neither query was remeasured after the corrections.**
+[Shared read planning](read-planning-faces.md) had made the faces' plans
+equal; the receipt records what the earlier measured build changed.
 
 ## Method
 
@@ -70,8 +71,9 @@ q68 it did not move, 6.099 s and 6.125 s.
 
 Planning made 5 load-table requests to the catalog on q30 and 13 on q68
 (`plan_catalog_load_table_gets`), and 15 and 31 GETs to the object store in
-all (`plan_object_gets`), the same on both faces in both passes: the early
-open costs no request of its own.
+all (`plan_object_gets`), the same on both faces in both passes. The historical
+execution counters show no additional catalog load with early open. The
+planning totals do not isolate any object requests made at open.
 
 ## What remains
 

@@ -298,9 +298,9 @@ never evaluated. A non-parallel-aware scan in one opens on demand or not at
 all; a parallel-aware managed `CustomScan` still opens at executor start.
 In a parallel run the hook opens serial managed `CustomScan` nodes of the
 main plan whether or not execution reaches them. It does so with the
-statement's scope running, so an enabled scope with a matching planning
-observation can avoid another load-table request (spec 23 §4). Without
-that observation or with reuse disabled, this open loads the table. A run
+statement's scope running, so an enabled scope can reuse a matching,
+usable observation from planning or an earlier read (spec 23 §4). It
+can reload if reuse is disabled or no usable observation is available. A run
 core executes locally keeps the demand open for non-parallel-aware scans.
 See the
 [reader contract](modules/02-iceberg-reader.md#fdw-scan-ownership).
