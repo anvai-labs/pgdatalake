@@ -329,6 +329,94 @@ class NativeResultAuditTest(unittest.TestCase):
             "gets": 4255 if dynamic else 5724, "heads": 0,
             "response_bytes": 468572261 if dynamic else 604483166})
 
+    def test_sf10_q82_statistics(self):
+        gap = HOTSPOTS.parent / "sf10-gap"
+        with zipfile.ZipFile(gap / "q82-runtime.zip") as baseline:
+            expected = json.loads(baseline.read("dynamic.json"))["sha256"]
+
+        def read(name):
+            return json.loads(archive.read(name + ".json"))
+
+        with zipfile.ZipFile(gap / "q82-statistics.zip") as archive:
+            keys, domain = read("keys"), read("domain")
+            self.assertEqual(keys["store_sales"]["rows"], [[2400000, 102000, 495848]])
+            self.assertEqual(domain["date_dim"]["rows"], [[73049, 73049, 365]])
+            self.assertEqual(domain["store_sales"]["rows"],
+                             [[28800991, 27504814, 1823, 1823, 363, 5443210]])
+            self.assertEqual(read("1/setup"), read("2/setup"))
+            setup = read("2/setup")
+            self.assertEqual(setup["analyze_budget"], "64")
+            tables = set(setup["inputs"])
+            self.assertEqual(len(tables), 7)
+            for table, info in setup["inputs"].items():
+                self.assertEqual(info["snapshot_id"], setup["pins"][table]["pin"])
+            for attempt in ("1/", "2/"):
+                for table in tables:
+                    maintenance = read(attempt + "analyze-" + table)
+                    self.assertEqual(set(maintenance["io"]["tables"]), {table})
+                    summary, = maintenance["summary"]
+                    self.assertIn("sampled 30000 rows", summary)
+                for arm in ("fresh", "date", "all", "recorded"):
+                    run = read(attempt + arm)
+                    if attempt == "1/" and arm == "recorded":
+                        self.assertEqual(run["status"], "incomplete")
+                        self.assertNotIn("result", run)
+                        continue
+                    self.assertEqual(run["status"], "captured")
+                    self.assertEqual(run["sql_sha256"], sql_hash(82))
+                    self.assertEqual(run["arm"], arm)
+                    source = "recorded" if arm == "recorded" else "dynamic"
+                    self.assertEqual(run["settings"]["lakehouse.stats_source"], source)
+                    rows = [tuple(Decimal(x["numeric"]) if isinstance(x, dict) else x
+                                  for x in row) for row in run["result"]]
+                    self.assertEqual(result_digest(rows), (100, expected))
+                    self.assertEqual((run["rows"], run["sha256"]), (100, expected))
+                    inventory = run["inventory"]
+                    analyzed = {t for t, stats in inventory.items() if stats["columns"]}
+                    wanted = {"fresh": set(), "date": {"date_dim"}}.get(arm, tables)
+                    self.assertEqual(analyzed, wanted)
+                    if arm == "recorded":
+                        self.assertEqual(inventory, read(attempt + "all")["inventory"])
+                    self.check_store_estimates(run, attempt + arm)
+
+    def check_store_estimates(self, run, label):
+        def walk(node):
+            yield node
+            for child in node.get("Plans", []):
+                yield from walk(child)
+
+        nodes = list(walk(run["explain"]["Plan"]))
+        store, = (n for n in nodes if n["Node Type"] == "Aggregate"
+                  and n["Partial Mode"] != "Partial"
+                  and "store_sales.ss_item_sk" in n["Group Key"])
+        date_join, = (n for n in nodes if "store_sales.ss_sold_date_sk" in n.get("Hash Cond", ""))
+        anti, = (n for n in nodes if "store_returns.sr_ticket_number" in n.get("Hash Cond", ""))
+        self.assertEqual(store["Actual Rows"], 4830296)
+        self.assertEqual(store["Actual Loops"], 1)
+        self.assertEqual(run["observed_io"]["statement"], {
+            "gets": 4254, "heads": 0,
+            "response_bytes": 468869518 if label == "2/recorded" else 468092937})
+        expected = {
+            "1/fresh": (56950, 17185, 41244),
+            "1/date": (56950, 17185, 41244),
+            "1/all": (56950, 1655, 3971),
+            "2/fresh": (56950, 17185, 41244),
+            "2/date": (57263, 17280, 41472),
+            "2/all": (57263, 2210, 5303),
+            "2/recorded": (57300, 2211, 5306),
+        }
+        self.assertEqual(tuple(n["Plan Rows"] for n in (date_join, anti, store)),
+                         expected[label], label)
+        for node, kind, rows in ((date_join, "Inner", 1814403.33),
+                                 (anti, "Right Anti", 1633614.67)):
+            self.assertEqual(node["Join Type"], kind)
+            self.assertEqual((node["Actual Rows"], node["Actual Loops"]), (rows, 3))
+        if label.endswith(("/all", "/recorded")):
+            stats = run["inventory"]["store_sales"]["columns"]
+            self.assertEqual(stats["ss_sold_date_sk"]["distinct"], 1823)
+            self.assertEqual(stats["ss_ticket_number"]["distinct"],
+                             114740 if label.startswith("1/") else 119804)
+
     def test_lakekeeper_results(self):
         for scale, query, expected in (("sf1", 22, []), ("sf10", 35, [(Decimal("241680.96"),)])):
             receipt = read_json(AUDIT / f"{scale}-lakekeeper-q{query}.json")

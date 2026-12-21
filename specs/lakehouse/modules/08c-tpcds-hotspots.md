@@ -538,6 +538,13 @@ store aggregate produced 4,830,296 rows against an estimate of 41,244.
 Check date join and group estimates with local statistics before
 changing planner policy. The historical timeout remains unexplained.
 
+The [staged q82 comparison](fixtures/sf10-gap/q82-statistics.md)
+found little change after analyzing the date dimension alone. Adding
+statistics on all six fact tables reduced the dynamic store group
+estimate to 3,971 and 5,303 in two sequences. The actual count stayed
+at 4,830,296. Check date coverage separately from ticket and item
+distinct counts at the anti join before changing planner policy.
+
 
 The [scoped ANALYZE controls](fixtures/sf10-gap/pinned-plan-controls.md)
 reduced q15 and held-out q35 spill and elapsed time. Median GETs rose on
