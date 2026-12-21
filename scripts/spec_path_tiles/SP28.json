@@ -1,0 +1,61 @@
+{
+  "title": "Source offsets and boundaries",
+  "severity": "Medium",
+  "issue": 449,
+  "cases": {
+    "shell": {
+      "reason": "A shell variable is not a rooted path",
+      "status": "promoted",
+      "edits": [
+        {
+          "probe": "$core/Cargo.toml",
+          "control": "$root/Cargo.toml"
+        }
+      ],
+      "known": [
+        [
+          1,
+          "path",
+          "core/Cargo.toml"
+        ]
+      ],
+      "desired": []
+    },
+    "note": {
+      "reason": "Blanking a note preserves the following code span",
+      "status": "promoted",
+      "edits": [
+        {
+          "probe": "*(Superseded 2026-12-17: x)* `[l](gone.md)`",
+          "control": "`[l](gone.md)`"
+        }
+      ],
+      "known": [
+        [
+          1,
+          "link",
+          "gone.md"
+        ]
+      ],
+      "desired": []
+    },
+    "cell": {
+      "reason": "The second cell cannot mask the first cell",
+      "status": "promoted",
+      "edits": [
+        {
+          "probe": "a | b\n---|---\n[l](gone.md) | `some long text`",
+          "control": "a | b\n---|---\n[l](#ok) | `some long text`"
+        }
+      ],
+      "known": [],
+      "desired": [
+        [
+          3,
+          "link",
+          "gone.md"
+        ]
+      ]
+    }
+  }
+}

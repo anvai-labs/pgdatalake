@@ -1,0 +1,103 @@
+{
+  "title": "References and note markers",
+  "severity": "Medium",
+  "issue": 449,
+  "cases": {
+    "definition_in_a_superseded_section": {
+      "reason": "definition in a superseded section",
+      "status": "promoted",
+      "edits": [
+        {
+          "probe": "# T\n\n## Superseded\n\n[r]: gone.md\n\n## Current\n\nSee [the plan][r].\n",
+          "control": "# T\n\n## Superseded\n\n[r]: #ok\n\n## Current\n\nSee [the plan][r].\n"
+        }
+      ],
+      "known": [
+        [5, "link", "gone.md"]
+      ],
+      "desired": [
+        [5, "link", "gone.md"]
+      ]
+    },
+    "definition_after_a_superseded_heading": {
+      "reason": "definition after a superseded heading",
+      "status": "promoted",
+      "edits": [
+        {
+          "probe": "# T\n\nSee [the plan][r].\n\n## 9. Superseded · 2026-12-13\n\n[r]: gone.md\n",
+          "control": "# T\n\nSee [the plan][r].\n\n## 9. Superseded · 2026-12-13\n\n[r]: #ok\n"
+        }
+      ],
+      "known": [
+        [7, "link", "gone.md"]
+      ],
+      "desired": [
+        [7, "link", "gone.md"]
+      ]
+    },
+    "definition_like_line_in_a_superseded_paragraph": {
+      "reason": "definition-like line in a superseded paragraph",
+      "status": "promoted",
+      "edits": [
+        {
+          "probe": "# T\n\n## Superseded\n\ntext\n[r]: gone.md\n\n## Current\n\nSee [x][r].\n",
+          "control": "# T\n\n## Superseded\n\ntext\n[r]: #ok\n\n## Current\n\nSee [x][r].\n"
+        }
+      ],
+      "known": [],
+      "desired": []
+    },
+    "note_marker_in_an_attribute": {
+      "reason": "note marker in an attribute",
+      "status": "promoted",
+      "edits": [
+        {
+          "probe": "# T\n\n<img alt=\"*(Superseded 2026-12-01: x\"> and [c](gone.md)\n",
+          "control": "<b>text</b> [x](#ok)"
+        }
+      ],
+      "known": "line 3: a superseded note's marker inside an HTML tag, where this check cannot say whether GitHub shows it; take the marker out of the tag",
+      "desired": "line 3: a superseded note's marker inside an HTML tag, where this check cannot say whether GitHub shows it; take the marker out of the tag"
+    },
+    "note_marker_in_an_attribute_then_a_path": {
+      "reason": "note marker in an attribute, then a path",
+      "status": "promoted",
+      "edits": [
+        {
+          "probe": "# T\n\n<span title=\"*(Superseded 2026-12-01: x\">t</span> then src/gone/x.c\n",
+          "control": "<b>text</b> [x](#ok)"
+        }
+      ],
+      "known": "line 3: a superseded note's marker inside an HTML tag, where this check cannot say whether GitHub shows it; take the marker out of the tag",
+      "desired": "line 3: a superseded note's marker inside an HTML tag, where this check cannot say whether GitHub shows it; take the marker out of the tag"
+    },
+    "note_marker_after_a_tag": {
+      "reason": "note marker after a tag",
+      "status": "promoted",
+      "edits": [
+        {
+          "probe": "# T\n\n<b>x</b> *(Superseded 2026-12-01: x)* and [c](gone.md)\n",
+          "control": "# T\n\n<b>x</b> *(Superseded 2026-12-01: x)* and [c](#ok)\n"
+        }
+      ],
+      "known": [
+        [3, "link", "gone.md"]
+      ],
+      "desired": [
+        [3, "link", "gone.md"]
+      ]
+    },
+    "note_marker_in_a_link_title": {
+      "reason": "note marker in a link title",
+      "status": "promoted",
+      "edits": [
+        {
+          "probe": "# T\n\n[a](b.md \"*(Superseded 2026-12-01: x\") and [c](gone.md)\n",
+          "control": "<b>text</b> [x](#ok)"
+        }
+      ],
+      "known": "line 3: opens a link it does not close; write a link's brackets, target and title on one line",
+      "desired": "line 3: opens a link it does not close; write a link's brackets, target and title on one line"
+    }
+  }
+}

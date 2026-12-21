@@ -1,0 +1,59 @@
+{
+  "title": "Tabs in quotes",
+  "severity": "Medium",
+  "issue": 449,
+  "cases": {
+    "tab_after_marker_new_quote": {
+      "reason": "tab after marker, new quote",
+      "status": "promoted",
+      "edits": [
+        {
+          "probe": "# T\n\n> \tcode `\n> [x](gone.md) `\n",
+          "control": "> text `a\n> [x](gone.md) b`"
+        }
+      ],
+      "known": "line 3: a tab in the indentation of a list item's line, or after a list or block-quote marker; write spaces",
+      "desired": "line 3: a tab in the indentation of a list item's line, or after a list or block-quote marker; write spaces"
+    },
+    "tab_after_marker_later": {
+      "reason": "tab after marker, later",
+      "status": "promoted",
+      "edits": [
+        {
+          "probe": "# T\n\n>\n> \tcode `\n> [x](gone.md) `\n",
+          "control": "> text `a\n> [x](gone.md) b`"
+        }
+      ],
+      "known": "line 4: a tab in the indentation of a list item's line, or after a list or block-quote marker; write spaces",
+      "desired": "line 4: a tab in the indentation of a list item's line, or after a list or block-quote marker; write spaces"
+    },
+    "tab_after_marker_paragraph_open": {
+      "reason": "tab after marker, paragraph open",
+      "status": "promoted",
+      "edits": [
+        {
+          "probe": "# T\n\n> a `\n> \tb` [x](gone.md)\n",
+          "control": "> text `a\n> [x](gone.md) b`"
+        }
+      ],
+      "known": "line 4: a tab in the indentation of a list item's line, or after a list or block-quote marker; write spaces",
+      "desired": "line 4: a tab in the indentation of a list item's line, or after a list or block-quote marker; write spaces"
+    },
+    "spaces_after_marker": {
+      "reason": "spaces after marker",
+      "status": "promoted",
+      "edits": [
+        {
+          "probe": "# T\n\n>     code `\n> [x](gone.md) `\n",
+          "control": "# T\n\n>     code `\n> [x](#ok) `\n"
+        }
+      ],
+      "known": [
+        [4, "link", "gone.md"]
+      ],
+      "desired": [
+        [4, "link", "gone.md"]
+      ]
+    }
+  }
+}

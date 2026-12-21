@@ -1,0 +1,25 @@
+{
+  "title": "Definition title policy",
+  "severity": "Low",
+  "issue": 449,
+  "cases": {
+    "title": {
+      "reason": "Section 7 must cover an unclosed title on the definition line",
+      "status": "deferred",
+      "edits": [
+        {
+          "probe": "[r]: gone.md \"unclosed",
+          "control": "[r]: #ok \"closed\"",
+          "rule": "a title that opens on the definition line and does not close there"
+        }
+      ],
+      "known": "line 1: missing from section 7",
+      "desired": "line 1: the title of a link reference definition runs over two lines; write the definition on one line",
+      "github": [
+        [],
+        false,
+        false
+      ]
+    }
+  }
+}

@@ -1,0 +1,61 @@
+{
+  "title": "Nested items",
+  "severity": "Medium",
+  "issue": 449,
+  "cases": {
+    "nested_item_code_first_line": {
+      "reason": "nested item, code first line",
+      "status": "promoted",
+      "edits": [
+        {
+          "probe": "# T\n\n*       - item\n  -      - item\n        `a [x](gone.md) b`\n      [y](gone2.md) b`\n",
+          "control": "# T\n\n*       - item\n  -      - item\n        `a [x](#ok) b`\n      [y](#ok) b`\n"
+        }
+      ],
+      "known": [
+        [5, "link", "gone.md"],
+        [6, "link", "gone2.md"]
+      ],
+      "desired": [
+        [5, "link", "gone.md"],
+        [6, "link", "gone2.md"]
+      ]
+    },
+    "nested_item_then_text": {
+      "reason": "nested item, then text",
+      "status": "promoted",
+      "edits": [
+        {
+          "probe": "# T\n\n* a\n  1)      - item\n  -      - item\n         [x](gone.md) b`\n      [y](gone2.md) b`\n    text `a\n",
+          "control": "# T\n\n* a\n  1)      - item\n  -      - item\n         [x](#ok) b`\n      [y](#ok) b`\n    text `a\n"
+        }
+      ],
+      "known": [
+        [6, "link", "gone.md"],
+        [7, "link", "gone2.md"]
+      ],
+      "desired": [
+        [6, "link", "gone.md"],
+        [7, "link", "gone2.md"]
+      ]
+    },
+    "nested_item_note_in_code": {
+      "reason": "nested item, note in code",
+      "status": "promoted",
+      "edits": [
+        {
+          "probe": "# T\n\n-      - item\n  -     - x\n         *(Superseded 2026-12-01: x src/gone/x.c\n       word [x](gone.md) `\n",
+          "control": "# T\n\n-      - item\n  -     - x\n         *(Superseded 2026-12-01: x local\n       word [x](#ok) `\n"
+        }
+      ],
+      "known": [
+        [5, "path", "src/gone/x.c"],
+        [6, "link", "gone.md"]
+      ],
+      "desired": [
+        [5, "path", "src/gone/x.c"],
+        [6, "link", "gone.md"]
+      ]
+    }
+  }
+}

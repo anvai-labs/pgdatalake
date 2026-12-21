@@ -1,0 +1,49 @@
+{
+  "title": "Single and lazy tables",
+  "severity": "Medium",
+  "issue": 449,
+  "cases": {
+    "lazytable": {
+      "reason": "A lazy header stays in the list paragraph",
+      "status": "promoted",
+      "edits": [
+        {
+          "probe": "- *(Superseded 2026-12-01: x\na|b\n---|---\n[x](gone.md)|z",
+          "control": "- a|b\n---|---\n[x](#ok)|z"
+        }
+      ],
+      "known": [],
+      "desired": [],
+      "github": [
+        [
+          "gone.md"
+        ],
+        false,
+        false
+      ]
+    },
+    "table": {
+      "reason": "One column ends a span at the row",
+      "status": "promoted",
+      "edits": [
+        {
+          "probe": "a|\n---|\n`|\n[x](gone.md) `|",
+          "control": "a|\n---|\n`[x](gone.md)`|"
+        }
+      ],
+      "known": [
+        [4, "link", "gone.md"]
+      ],
+      "desired": [
+        [4, "link", "gone.md"]
+      ],
+      "github": [
+        [
+          "gone.md"
+        ],
+        true,
+        false
+      ]
+    }
+  }
+}

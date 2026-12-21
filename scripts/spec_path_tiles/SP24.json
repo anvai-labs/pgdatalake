@@ -1,0 +1,30 @@
+{
+  "title": "Unmatched brackets",
+  "severity": "Medium",
+  "issue": 449,
+  "cases": {
+    "stray": {
+      "reason": "A stray target opener must not swallow an inner link",
+      "status": "deferred",
+      "edits": [
+        {
+          "probe": "word ]([a](gone.md))",
+          "control": "word ([a](#ok))"
+        }
+      ],
+      "known": [
+        [1, "link", "[a](gone.md)"]
+      ],
+      "desired": [
+        [1, "link", "gone.md"]
+      ],
+      "github": [
+        [
+          "gone.md"
+        ],
+        false,
+        false
+      ]
+    }
+  }
+}
