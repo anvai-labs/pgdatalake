@@ -45,7 +45,7 @@ class GlueTable:
 def scan_glue(enrollment, run, *, table, published_root, storage_endpoint, region, access_key_id,
               secret_access_key, authorize, on_batch, max_batches=16, max_bytes=64 * 1024 * 1024,
               read_window_growth=None, reader_cache=None, inventory_cache=None, validator_sidecar=None,
-              admission=None, cancellation=None, integer_pruning=(), observe=False, decode_batch_rows=None):
+              admission=None, cancellation=None, integer_pruning=(), observe=False, decode_batch_rows=None, read_preferences=None):
     """Resolve the table once under the current grant and stream its recorded pin.
 
     The host supplies a Glue client, scoped static S3 credentials and the approved
@@ -58,7 +58,8 @@ def scan_glue(enrollment, run, *, table, published_root, storage_endpoint, regio
     recover run.validator_sha256 from the independent trusted winner.
     Apply the full filter in the host even when offering integer_pruning hints.
     observe=True returns Reader coverage counters only after successful EOF.
-    decode_batch_rows requests a physical pull size. None uses the reader default.
+    read_preferences supplies optional physical hints. Explicit decode_batch_rows
+    and read_window_growth override individual hints. None inherits.
     Omit read_window_growth or pass None to inherit the reader policy. Use "off" to disable growth.
     Use read_window_growth="bulk" only when you expect to consume the full input.
     """
@@ -79,7 +80,8 @@ def scan_glue(enrollment, run, *, table, published_root, storage_endpoint, regio
     worker = _worker(enrollment, run, published_root, authorize, on_batch, max_batches, max_bytes,
                      read_window_growth, reader_cache, native_catalog=identity, inventory_cache=inventory_cache,
                      admission=admission, cancellation=cancellation,
-                     integer_pruning=integer_pruning, observe=observe, decode_batch_rows=decode_batch_rows)
+                     integer_pruning=integer_pruning, observe=observe, decode_batch_rows=decode_batch_rows,
+                     read_preferences=read_preferences)
     report = worker.scan_s3(storage_endpoint, region, (access_key_id, secret_access_key),
                             lambda: table.metadata_uri(published_root), evidence)
     return json.loads(report) if observe else None

@@ -13,6 +13,32 @@ from ._native import ValidationGrant as ValidationGrant
 from ._native import ReleasePin as ReleasePin
 
 
+def read_capabilities():
+    """Return the installed reader's supported scan hints, units and defaults."""
+    return json.loads(_native.read_capabilities())
+
+
+@dataclass(frozen=True)
+class ReadPreferences:
+    """Sparse scan hints. None inherits. Reader admission still limits I/O."""
+    window_growth: str | None = None
+    decode_batch_rows: int | None = None
+    coalescing: bool | None = None
+    parallel_small_ranges: bool | None = None
+    range_prefetch_concurrency: int | None = None
+    group_gap_bytes: int | None = None
+    whole_group_threshold_bps: int | None = None
+
+    def _wire(self):
+        return dict(version=1, **{k: v for k, v in asdict(self).items() if v is not None})
+
+    def resolved(self):
+        """Preview effective hints on an interruptible file without opening it."""
+        values = json.loads(_native.read_preference_preview(json.dumps(self._wire())))
+        del values["version"]
+        return values
+
+
 def _check_field_id(field_id):
     if type(field_id) is not int or not 0 < field_id < 2**31:
         raise ValueError("expected a positive Iceberg field ID")
@@ -114,7 +140,7 @@ class RecordedRun:
 def scan_local(enrollment, run, *, directory, published_root, metadata_uri, metadata_sha256,
                authorize, on_batch, max_batches=16, max_bytes=64 * 1024 * 1024,
                read_window_growth=None, admission=None, cancellation=None,
-               integer_pruning=(), observe=False, decode_batch_rows=None):
+               integer_pruning=(), observe=False, decode_batch_rows=None, read_preferences=None):
     """Deliver owned PyArrow batches. authorize() returns the current generation or None.
 
     Both callbacks run synchronously on the calling thread. Raising from either
@@ -122,7 +148,8 @@ def scan_local(enrollment, run, *, directory, published_root, metadata_uri, meta
     The host selects the directory and metadata digest under a direct read grant.
     Apply the full filter in the host even when offering integer_pruning hints.
     observe=True returns Reader coverage counters only after successful EOF.
-    decode_batch_rows requests a physical pull size. None uses the reader default.
+    read_preferences supplies optional physical hints. Explicit decode_batch_rows
+    and read_window_growth override individual hints. None inherits.
     Omit read_window_growth or pass None to inherit the reader policy. Use "off" to disable growth.
     Use read_window_growth="bulk" only when you expect to consume the full input.
     """
@@ -130,14 +157,15 @@ def scan_local(enrollment, run, *, directory, published_root, metadata_uri, meta
         raise ValueError("S3 validator evidence requires an S3 route")
     worker = _worker(enrollment, run, published_root, authorize, on_batch, max_batches, max_bytes,
                      read_window_growth, admission=admission, cancellation=cancellation,
-                     integer_pruning=integer_pruning, observe=observe, decode_batch_rows=decode_batch_rows)
+                     integer_pruning=integer_pruning, observe=observe, decode_batch_rows=decode_batch_rows,
+                     read_preferences=read_preferences)
     report = worker.scan_local(directory, metadata_uri, metadata_sha256)
     return json.loads(report) if observe else None
 
 
 def _worker(enrollment, run, published_root, authorize, on_batch, max_batches, max_bytes,
             read_window_growth, reader_cache=None, native_catalog=None, *,
-            inventory_cache=None, admission=None, cancellation=None, integer_pruning=(), observe=False, decode_batch_rows=None):
+            inventory_cache=None, admission=None, cancellation=None, integer_pruning=(), observe=False, decode_batch_rows=None, read_preferences=None):
     if (type(integer_pruning) not in (list, tuple) or len(integer_pruning) > 64
             or any(type(term) not in (IntegerComparison, IntegerIn) for term in integer_pruning)):
         raise ValueError("expected a list or tuple of at most 64 IntegerComparison or IntegerIn terms")
@@ -145,6 +173,10 @@ def _worker(enrollment, run, published_root, authorize, on_batch, max_batches, m
                   integer_pruning=[asdict(term) for term in integer_pruning], run_id=run.run_id, alias=run.alias,
                   published_root=published_root, max_batches=max_batches, max_bytes=max_bytes,
                   native_catalog=native_catalog)
+    if read_preferences is not None:
+        if type(read_preferences) is not ReadPreferences:
+            raise TypeError("expected ReadPreferences")
+        config["read_preferences"] = read_preferences._wire()
     if read_window_growth is not None:
         config["read_window_growth"] = read_window_growth
     if decode_batch_rows is not None:

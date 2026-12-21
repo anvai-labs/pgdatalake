@@ -41,6 +41,7 @@ pub mod publication_worker;
 pub mod published_reader;
 pub mod puffin;
 mod read_binding;
+mod read_controls;
 pub mod read_estimate;
 mod read_parallel;
 mod read_policy;

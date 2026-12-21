@@ -226,6 +226,26 @@ def check_decode_batches(vector, host, source, kind, witness, scan, **route):
     assert sizes([7, 11], decode_batch_rows=2048) == [1024, 1024, 3]
     assert sizes([7]) == sizes([7], decode_batch_rows=1024) == [1024, 1024, 3]
 
+    from pgdatalake_embedded import ReadPreferences, read_capabilities
+    profile = ReadPreferences(window_growth="bulk", decode_batch_rows=2048, coalescing=False,
+                              parallel_small_ranges=True, range_prefetch_concurrency=3,
+                              group_gap_bytes=0, whole_group_threshold_bps=9500)
+    assert read_capabilities()["version"] == 1
+    assert profile.resolved() == dict(window_growth="bulk", decode_batch_rows=2048, coalescing=False,
+                                      parallel_small_ranges=True, range_prefetch_concurrency=3,
+                                      group_gap_bytes=0, whole_group_threshold_bps=9500)
+    assert ReadPreferences(window_growth="bulk").resolved()["coalescing"] is True
+    assert sizes([7], read_preferences=profile) == [2048, 3]
+    assert sizes([7], read_preferences=profile, decode_batch_rows=1024,
+                 read_window_growth="off") == [1024, 1024, 3]
+    for invalid in (dict(group_gap_bytes=65537), dict(range_prefetch_concurrency=0),
+                    dict(parallel_small_ranges=1), dict(whole_group_threshold_bps=-1),
+                    dict(window_growth="unknown"), dict(decode_batch_rows=True)):
+        with TestCase().assertRaises(ValueError):
+            sizes([7], unexpected, read_preferences=ReadPreferences(**invalid))
+    with TestCase().assertRaises(TypeError):
+        sizes([7], unexpected, read_preferences={})
+
 
 def check_recorded_coverage(scan, generation, full):
     """Use identical predicates and residuals on the installed local and Glue routes."""

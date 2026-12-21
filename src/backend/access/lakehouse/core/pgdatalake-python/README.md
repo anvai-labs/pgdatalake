@@ -59,6 +59,31 @@ admission policy is separate.
 
 The directory grant covers an immutable Iceberg graph. The host obtains its metadata SHA-256 from the publisher before the job. A generation callback returns the currently authorized integer or `None`. Each pull checks the grant. A callback exception stops delivery. The worker owns its sink policy if a later pull fails after a successful batch.
 
+## Share a scan profile
+
+Use the same optional `read_preferences` keyword on `scan_local` and
+`scan_glue`. Inspect the installed reader before choosing overrides.
+
+```python
+from pgdatalake_embedded import ReadPreferences, read_capabilities
+
+caps = read_capabilities()
+print(caps["fields"], caps["defaults"])
+hints = ReadPreferences(window_growth="bulk", coalescing=False,
+                        range_prefetch_concurrency=2, group_gap_bytes=0)
+print(hints.resolved())
+# scan_local(..., read_preferences=hints, decode_batch_rows=2048)
+# scan_glue(..., read_preferences=hints, decode_batch_rows=2048)
+```
+
+Omit a field or use `None` to inherit. Explicit zero and false survive.
+The existing explicit `read_window_growth` and `decode_batch_rows`
+keywords take precedence over the corresponding profile fields. The
+reader validates the profile before applying overrides. Preview assumes
+interruptible reads. It does no I/O. A width of two applies to eligible
+prefetch within one file. Separate small-range and host admission limits
+still apply.
+
 ## Measuring candidate rows
 
 Both `scan_local` and `scan_glue` accept up to 64 conditions as a list

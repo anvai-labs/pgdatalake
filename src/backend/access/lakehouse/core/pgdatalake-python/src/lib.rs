@@ -17,8 +17,8 @@ use pgdatalake_core::{
         },
         s3_run::S3PublishedTable,
         DecodeBatchRows, IntegerComparison, IntegerCondition, IntegerPredicate, IntegerSet,
-        ReadCancellation, ReadWindowGrowth, ReaderAdmission as CoreAdmission, RetainedBatch,
-        StorageCredentials, VisibleReadError,
+        ReadCancellation, ReadPreferences, ReadProfileV1, ReadWindowGrowth,
+        ReaderAdmission as CoreAdmission, RetainedBatch, StorageCredentials, VisibleReadError,
     },
     storage::StorageError,
 };
@@ -111,17 +111,38 @@ struct Host {
     max_batches: usize,
     max_bytes: usize,
     #[serde(default)]
-    read_window_growth: ReadWindowGrowth,
+    read_preferences: ReadProfileV1,
+    #[serde(default, deserialize_with = "explicit_growth")]
+    read_window_growth: Option<ReadWindowGrowth>,
     #[serde(default, deserialize_with = "decode_batch_rows")]
-    decode_batch_rows: DecodeBatchRows,
+    decode_batch_rows: Option<DecodeBatchRows>,
+}
+
+impl Host {
+    fn preferences(&self) -> ReadPreferences {
+        self.read_preferences
+            .preferences()
+            .with_overrides(ReadPreferences {
+                window_growth: self.read_window_growth,
+                decode_batch_rows: self.decode_batch_rows,
+                ..Default::default()
+            })
+    }
+}
+
+fn explicit_growth<'de, D: serde::Deserializer<'de>>(
+    input: D,
+) -> Result<Option<ReadWindowGrowth>, D::Error> {
+    ReadWindowGrowth::deserialize(input).map(Some)
 }
 
 fn decode_batch_rows<'de, D: serde::Deserializer<'de>>(
     input: D,
-) -> Result<DecodeBatchRows, D::Error> {
+) -> Result<Option<DecodeBatchRows>, D::Error> {
     let rows = usize::deserialize(input)
         .map_err(|_| serde::de::Error::custom("expected an integer for decode_batch_rows"))?;
     DecodeBatchRows::new(rows)
+        .map(Some)
         .ok_or_else(|| serde::de::Error::custom("decode_batch_rows outside the reader limits"))
 }
 
@@ -459,8 +480,7 @@ impl Worker {
                 .map(PruningTerm::predicate)
                 .collect(),
         )
-        .with_read_window_growth(self.host.read_window_growth)
-        .with_decode_batch_rows(self.host.decode_batch_rows);
+        .with_read_preferences(self.host.preferences());
         if let Some(owner) = &self.admission {
             options = options.with_admission(owner);
         }
@@ -652,8 +672,23 @@ fn check_glue_selection(
         .map_err(|e| scan_error(&e))
 }
 
+#[pyfunction]
+fn read_capabilities() -> String {
+    ReadProfileV1::capabilities().to_string()
+}
+
+#[pyfunction]
+fn read_preference_preview(settings: &str) -> PyResult<String> {
+    let intent: ReadProfileV1 =
+        serde_json::from_str(settings).map_err(|e| PyValueError::new_err(e.to_string()))?;
+    serde_json::to_string(&intent.resolved(true))
+        .map_err(|e| PyRuntimeError::new_err(e.to_string()))
+}
+
 #[pymodule(name = "_native")]
 fn native(module: &Bound<'_, PyModule>) -> PyResult<()> {
+    module.add_function(wrap_pyfunction!(read_capabilities, module)?)?;
+    module.add_function(wrap_pyfunction!(read_preference_preview, module)?)?;
     module.add_function(wrap_pyfunction!(check_glue_selection, module)?)?;
     module.add_function(wrap_pyfunction!(validator_wire_limit, module)?)?;
     module.add_class::<release::ReleasePin>()?;
@@ -682,9 +717,20 @@ mod tests {
             "max_batches": 16, "max_bytes": 65536
         });
         let host: Host = serde_json::from_value(wire.clone()).unwrap();
-        assert_eq!(host.read_window_growth, ReadWindowGrowth::default());
-        assert_eq!(host.read_window_growth, ReadWindowGrowth::Budgeted);
-        assert_eq!(host.decode_batch_rows, DecodeBatchRows::default());
+        assert_eq!(
+            host.preferences().resolve(true).window_growth,
+            ReadWindowGrowth::default()
+        );
+        assert_eq!(
+            host.preferences().resolve(true).window_growth,
+            ReadWindowGrowth::Budgeted
+        );
+        assert_eq!(
+            host.preferences().resolve(true).decode_batch_rows,
+            DecodeBatchRows::default()
+        );
+        assert_eq!(host.preferences(), ReadPreferences::default());
+        wire["read_preferences"] = serde_json::json!({"version":1,"window_growth":"bulk","parallel_small_ranges":true,"group_gap_bytes":0,"range_prefetch_concurrency":3,"whole_group_threshold_bps":9525,"coalescing":false,"decode_batch_rows":4096});
         for (name, policy) in [
             ("off", ReadWindowGrowth::Off),
             ("on", ReadWindowGrowth::On),
@@ -694,7 +740,14 @@ mod tests {
         ] {
             wire["read_window_growth"] = serde_json::json!(name);
             let host: Host = serde_json::from_value(wire.clone()).unwrap();
-            assert_eq!(host.read_window_growth, policy);
+            assert_eq!(host.preferences().resolve(true).window_growth, policy);
+            let p = host.preferences();
+            assert_eq!(p.parallel_small_ranges, Some(true));
+            assert_eq!(p.group_gap_bytes, Some(0));
+            assert_eq!(p.range_prefetch_concurrency, Some(3));
+            assert_eq!(p.whole_group_threshold_bps, Some(9525));
+            assert_eq!(p.coalescing, Some(false));
+            assert_eq!(p.decode_batch_rows, DecodeBatchRows::new(4096));
         }
         wire["read_window_growth"] = serde_json::json!(null);
         assert!(serde_json::from_value::<Host>(wire).is_err());

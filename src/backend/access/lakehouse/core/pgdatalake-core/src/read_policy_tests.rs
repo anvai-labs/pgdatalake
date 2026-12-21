@@ -210,3 +210,81 @@ fn check_read_policy(profile: ReadPreferences, call: ReadPreferences, interrupti
         "{call:?}, interruptible={interruptible}"
     );
 }
+
+#[test]
+fn controller_profiles_are_checked_sparse_and_versioned() {
+    use crate::published_reader::ReadProfileV1;
+    let empty = ReadPreferences::default();
+    let profile = ReadProfileV1::try_from(empty).unwrap();
+    assert_eq!(
+        serde_json::to_value(profile).unwrap(),
+        serde_json::json!({"version":1})
+    );
+    let profile: ReadProfileV1 = serde_json::from_str(
+        r#"{"version":1,"window_growth":"bulk","group_gap_bytes":0,"coalescing":false}"#,
+    )
+    .unwrap();
+    let intent = profile.preferences();
+    assert_eq!(intent.group_gap_bytes, Some(0));
+    assert_eq!(intent.coalescing, Some(false));
+    assert_eq!(intent.range_prefetch_concurrency, None);
+    assert!(!intent.resolve(true).coalescing);
+    assert_eq!(intent.resolve(false).window_growth, ReadWindowGrowth::Off);
+    for invalid in [
+        r#"[1,"off",1024,false,true,1,0,0]"#,
+        "{}",
+        r#"{"version":2}"#,
+        r#"{"version":1,"max_requests":1}"#,
+        r#"{"version":1,"group_gap_bytes":-1}"#,
+        r#"{"version":1,"group_gap_bytes":65537}"#,
+        r#"{"version":1,"range_prefetch_concurrency":17}"#,
+        r#"{"version":1,"range_prefetch_concurrency":0}"#,
+        r#"{"version":1,"whole_group_threshold_bps":10001}"#,
+        r#"{"version":1,"decode_batch_rows":1023}"#,
+        r#"{"version":1,"coalescing":null}"#,
+        r#"{"version":1,"coalescing":true,"coalescing":false}"#,
+        r#"{"version":1,"parallel_small_ranges":1}"#,
+        r#"{"version":1,"decode_batch_rows":1.5}"#,
+    ] {
+        assert!(
+            serde_json::from_str::<ReadProfileV1>(invalid).is_err(),
+            "{invalid}"
+        );
+    }
+    assert!(ReadProfileV1::try_from(ReadPreferences {
+        range_prefetch_concurrency: Some(0),
+        ..empty
+    })
+    .is_err());
+}
+
+#[test]
+fn controller_capabilities_match_the_resolver_and_worker_snapshot() {
+    use crate::published_reader::ReadProfileV1;
+    let defaults = ReadProfileV1::default();
+    assert!(defaults.complete().is_err());
+    let snapshot = defaults.resolved(true);
+    let caps = ReadProfileV1::capabilities();
+    assert_eq!(caps["defaults"], serde_json::to_value(snapshot).unwrap());
+    assert_eq!(caps["fields"].as_object().unwrap().len(), 7);
+    let all = snapshot.complete().unwrap();
+    assert_eq!(
+        all.resolve(true).decode_batch_rows,
+        DecodeBatchRows::default()
+    );
+    assert_eq!(all.resolve(false).window_growth, ReadWindowGrowth::Off);
+    for field in caps["fields"].as_object().unwrap().keys() {
+        let mut value = caps["defaults"].clone();
+        assert!(value.as_object_mut().unwrap().remove(field).is_some());
+        assert!(serde_json::from_value::<ReadProfileV1>(value)
+            .unwrap()
+            .complete()
+            .is_err());
+    }
+    for invalid in [
+        r#"{"version":1,"window_growth":{"bulk":null}}"#,
+        r#"{"version":1,"decode_batch_rows":131073}"#,
+    ] {
+        assert!(serde_json::from_str::<ReadProfileV1>(invalid).is_err());
+    }
+}

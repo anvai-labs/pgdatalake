@@ -685,6 +685,12 @@ executable arms at both scales. These runs hold the historical
 
 ## Superseded
 
+2026-12-21 · The Python host originally exposed growth and decode rows,
+integer pruning, admission and cache options. It now accepts the other
+five physical preferences as well. PostgreSQL workers formerly sampled
+their process defaults on import. Transferring the complete leader
+snapshot prevents drift when the host and worker defaults differ.
+
 2026-12-17 · Host-facing embedded Rust and Python requests moved their
 inherited default from `Off` to `ReadWindowGrowth::DEFAULT` (`Budgeted`) to
 align direct, recorded, local Python, Glue, stock/fork PostgreSQL and the
@@ -794,8 +800,10 @@ never determine the number of futures in flight.
 ### Caller parity and evidence
 
 The two Rust builders accept all seven physical fields. The PostgreSQL
-adapter snapshots them once per prepared scan. The Python host exposes
-growth and decode rows, integer pruning, admission and cache options.
+adapter snapshots them once per prepared scan and passes all seven
+to parallel workers. The local and Glue Python hosts expose the
+[checked profile](06l-scan-controls.md#first-boundary--physical-preferences-v1)
+alongside integer pruning, admission and cache options.
 ProximaDB's pinned adapter can pass growth and decode rows, a scan filter,
 admission and reusable state. Neither wrapper gets a copy of the range
 algorithm. Qualify additional settings by forwarding typed partial

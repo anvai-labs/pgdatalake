@@ -30,6 +30,7 @@ use crate::read_binding::{checked_endpoint, PgDatalakeReadStatus};
 use crate::read_binding::{
     PreparedReadPlan, ReadBinding, ReadError, ReadTaskOptions, TaskOpenError,
 };
+pub use crate::read_controls::ReadProfileV1;
 use crate::read_parallel::FileOpenQueue;
 pub use crate::read_parallel::FileOpenStats;
 pub use crate::read_policy::{ReadPolicy, ReadPreferences};

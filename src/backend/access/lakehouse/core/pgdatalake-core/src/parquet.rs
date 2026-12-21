@@ -164,7 +164,7 @@ impl WindowBudget {
 }
 
 /// Controls growth of bounded Parquet read windows for a projected file scan.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ReadWindowGrowth {
     Off,

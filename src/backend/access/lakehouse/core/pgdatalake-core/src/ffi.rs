@@ -41,6 +41,7 @@ pub use publication_material::{
 use crate::parquet::{DecodeBatchRows, ReadWindowGrowth, GROUP_PREFETCH_OFF};
 pub use crate::read_binding::PgDatalakeReadStatus;
 use crate::read_binding::{PreparedReadPlan, ReadBinding, ReadError, ReadTaskOptions};
+use crate::read_controls::ReadProfileV1;
 pub use crate::read_estimate::FullPassEstimate;
 use crate::read_parallel::FileOpenQueue;
 pub use crate::read_parallel::{FileOpenStats, PG_DATALAKE_FILE_OPEN_MAX};
@@ -282,6 +283,10 @@ impl ScanSession {
     }
 
     fn from_read_plan(read: PreparedReadPlan) -> Self {
+        Self::with_preferences(read, scan_preferences())
+    }
+
+    fn with_preferences(read: PreparedReadPlan, preferences: ReadPreferences) -> Self {
         let plan = read.plan();
         let schema = read.schema();
         // One entry per schema field, composed over the planned data files.
@@ -310,7 +315,7 @@ impl ScanSession {
             tile_end: 0,
             join_hint: None,
             join_build: crate::published_reader::IntegerBuildDomain::default(),
-            preferences: scan_preferences(),
+            preferences,
             file_paths: plan
                 .tasks
                 .iter()
@@ -427,6 +432,14 @@ fn plan_panic_msg(panic: &(dyn std::any::Any + Send)) -> String {
     }
 }
 
+// Internal DSM envelope, never a persistent or cross-version plan.
+#[derive(serde::Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
+struct WorkerScanPlan {
+    read: crate::read_binding::PlanExport,
+    preferences: ReadProfileV1,
+}
+
 /// Export the planned read of a live scan session as a JSON document for
 /// parallel workers (spec 02-iceberg-reader: workers consume the leader's
 /// authorized immutable task list).  Contains the task inventory, delete
@@ -448,7 +461,11 @@ pub unsafe extern "C" fn pg_datalake_scan_export_plan(
             .as_ref()
             .ok_or_else(|| "NULL scan session".to_string())
             .and_then(|s| {
-                serde_json::to_string(&s.read.to_export()).map_err(|e| format!("plan export: {e}"))
+                serde_json::to_string(&WorkerScanPlan {
+                    read: s.read.to_export(),
+                    preferences: ReadProfileV1::snapshot(s.preferences, true),
+                })
+                .map_err(|e| format!("plan export: {e}"))
             })
     }));
     let json: Result<CString, String> = result
@@ -465,10 +482,10 @@ pub unsafe extern "C" fn pg_datalake_scan_export_plan(
 
 /// Build a scan session from a leader's exported plan WITHOUT any catalog
 /// request: the worker opens exactly the tasks the leader planned, under the
-/// leader's delete membership.  Read options (coalescing, window growth, small
-/// range parallelism) come from the worker's own defaults, as they do for any
-/// session.  Object-store credentials are not part of the plan (an export
-/// lives in shared memory): the caller supplies this process's own through
+/// leader's delete membership.  Workers keep the leader's preferences
+/// and recheck interruption support on open.  Object-store credentials are
+/// not part of the plan (an export lives in shared memory):
+/// the caller supplies this process's own through
 /// `s3_access_key` / `s3_secret_key` (NULL or empty = none).
 ///
 /// # Safety
@@ -486,7 +503,7 @@ pub unsafe extern "C" fn pg_datalake_scan_import_plan(
 ) -> *mut ScanSession {
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let json = borrow_string(plan_json);
-        let export: crate::read_binding::PlanExport =
+        let export: WorkerScanPlan =
             serde_json::from_str(&json).map_err(|e| format!("plan import: {e}"))?;
         let key = || -> Option<String> {
             let k = unsafe { borrow_string(s3_access_key) };
@@ -496,8 +513,9 @@ pub unsafe extern "C" fn pg_datalake_scan_import_plan(
             let k = unsafe { borrow_string(s3_secret_key) };
             (!k.is_empty()).then_some(k)
         };
-        let read = PreparedReadPlan::from_worker_export(export, key(), secret())?;
-        Ok(ScanSession::from_read_plan(read))
+        let preferences = export.preferences.complete()?;
+        let read = PreparedReadPlan::from_worker_export(export.read, key(), secret())?;
+        Ok(ScanSession::with_preferences(read, preferences))
     }));
     crate::memory::front::flush_all();
     match result.unwrap_or_else(|panic| Err(plan_panic_msg(panic.as_ref()))) {
@@ -5428,6 +5446,45 @@ mod tests {
         for missing in ["k", "V", "missing"] {
             assert_eq!(projected_types(&schema, &["v", missing]), None);
         }
+    }
+
+    #[test]
+    fn worker_import_keeps_the_leader_physical_preferences() {
+        let (read, requests) = crate::read_task_tests::scan_helpers::ffi_fixture(false, None);
+        let initial = requests();
+        let mut leader = ScanSession::from_read_plan(read);
+        leader.preferences = ReadPreferences {
+            window_growth: Some(ReadWindowGrowth::Bulk),
+            decode_batch_rows: DecodeBatchRows::new(8192),
+            coalescing: Some(false),
+            parallel_small_ranges: Some(true),
+            range_prefetch_concurrency: Some(3),
+            group_gap_bytes: Some(0),
+            whole_group_threshold_bps: Some(9300),
+        };
+        let mut error = [0; 256];
+        // SAFETY: live session and error buffer. The export remains valid until
+        // import returns. Worker credentials are intentionally absent.
+        let worker = unsafe {
+            let json =
+                pg_datalake_scan_export_plan(&raw mut leader, error.as_mut_ptr(), error.len());
+            assert!(!json.is_null());
+            let imported = pg_datalake_scan_import_plan(
+                json,
+                std::ptr::null(),
+                std::ptr::null(),
+                error.as_mut_ptr(),
+                error.len(),
+            );
+            pg_datalake_import_result_free(json);
+            assert!(!imported.is_null());
+            let preferences = (*imported).preferences;
+            pg_datalake_scan_free(imported);
+            preferences
+        };
+        assert_eq!(requests(), initial);
+        assert_eq!(worker, leader.preferences);
+        assert_eq!(worker.resolve(false).window_growth, ReadWindowGrowth::Off);
     }
 
     #[test]
