@@ -1619,10 +1619,46 @@ The [serial comparison](../../../src/backend/access/lakehouse/core/pgdatalake-co
 distinguishes a skipped file, a pruned group and rows removed by
 deletes at identical empty EOF. The [ABI tests](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/ffi/scan_helpers_tests.rs)
 also cover partial grants, independent handles and a fresh pass after
-stop and rewind. A future PostgreSQL consumer must take the final
+stop and rewind. The PostgreSQL consumer must take the final
 snapshot before stop, apply the counts once and leave first-slot retry
 to [the join filter](../../../src/backend/access/lakehouse/join_filter.c).
 This adds no SQL routing or worker-plan fields.
+
+### Finishing a helper pass in PostgreSQL (S4o)
+
+The fork's [pass descriptor](../../../src/backend/access/lakehouse/scan_helper_admission.h)
+binds the handle returned by begin to the live scan session, its optional
+join filter and the counters the caller maintains. Keep the original
+handle even if a later pass reuses the grant. Supply distinct counter
+destinations that live through finish. The FDW tracks opened files,
+groups examined and pruned, and its empty-probe retry flag. The managed
+scan with a join filter needs only the pruned group count.
+
+After a successful helper EOF, call [finish](../../../src/backend/access/lakehouse/scan_helper_admission.c)
+once. A stale or repeated completion raises an error before it touches
+another grant. Copy the snapshot while the handle is live, then stop and
+join before changing any scan state. A failed stop keeps the grant for
+cleanup. Check interrupts before applying the snapshot. Missing counters
+or overflow fail the scan without adding partial totals. On early close,
+read failure or rescan, use release alone. Never use a partial snapshot
+as evidence for a retry.
+
+The [join filter](../../../src/backend/access/lakehouse/join_filter.c)
+still decides whether the probe owes a first slot and needs another pass.
+Use its skipped-file count and the current pass's pruned groups. On retry,
+set the FDW marker if supplied and rewind the session. The caller must
+restart at task zero with a fresh handle before considering EOF or any
+managed staged rows. The caller owns first-slot state, including the
+distinction between a delivered slot and a batch hidden by tombstones.
+
+The [backend fixture](../../../src/test/lakehouse/fixtures/scan-helper-admission.c)
+uses the production join decision and admission code with scripted Rust
+calls. It checks both sets of counters, file and group exclusions, empty
+input after deletes, an already delivered slot, stale completion, failed
+stop and overflow. [Two sessions](../../../src/test/lakehouse/fixtures/scan-helper-admission.py)
+exercise cancellation at the final snapshot and independent grants.
+The SQL scans still use their existing paths. End-to-end helper rescans,
+managed overlays and per-file telemetry remain gates before activation.
 
 ### Decision evidence
 

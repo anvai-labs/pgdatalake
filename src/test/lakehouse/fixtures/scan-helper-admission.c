@@ -11,6 +11,7 @@
 #include "utils/guc.h"
 #include "utils/memutils.h"
 
+#include "join_filter.h"
 #include "lakehouse.h"
 #include "read_planning.h"
 #include "scan_helper_admission.h"
@@ -21,6 +22,9 @@ static int	cpus;
 static bool refuse_stop;
 static bool fail_join;
 static int	stops;
+static int	snapshots;
+static int	rewinds;
+static PgDatalakeScanHelperStats counters;
 
 void
 _PG_init(void)
@@ -46,7 +50,7 @@ pg_datalake_available_parallelism(void)
 int32_t
 pg_datalake_scan_helpers_stop(uint64_t id, char *err, uintptr_t len)
 {
-	if (refuse_stop || id != 42)
+	if (refuse_stop || id < 41 || id > 44)
 		return 2;
 	stops++;
 	return 0;
@@ -82,7 +86,7 @@ probe_helpers(PG_FUNCTION_ARGS)
 		grant = MemoryContextAllocZero(owner, sizeof(*grant));
 		fcinfo->flinfo->fn_extra = grant;
 		if (lakehouse_scan_helpers_acquire(grant, owner, PG_GETARG_INT32(0), PG_GETARG_BOOL(1)) > 0)
-			grant->handle = 42;
+			grant->handle = 41;
 	}
 	PG_RETURN_INT32(grant->count);
 }
@@ -133,6 +137,8 @@ int32_t
 pg_datalake_scan_helpers_next_batch(uint64_t id, uint64_t *file, PgDatalakeRowBatch *out,
 									char *err, uintptr_t len)
 {
+	if (id >= 42 && id <= 44)
+		return 1;
 	return opened ? 0 : -4;
 }
 
@@ -194,4 +200,219 @@ probe_opens(PG_FUNCTION_ARGS)
 	if (cursor.peak_grant != opened)
 		elog(ERROR, "incorrect grant accounting");
 	PG_RETURN_INT32(status == 0 ? opened : -status);
+}
+
+/*
+ * Supply a final batch status and per-handle observations. The backend
+ * owns the grant, counters and first-slot decision throughout.
+ */
+static bool refuse_stats;
+static int	stops_at_snapshot;
+
+bool
+pg_datalake_scan_helpers_stats(uint64_t id, PgDatalakeScanHelperStats *out)
+{
+	snapshots++;
+	stops_at_snapshot = stops;
+	if (id == 43)
+	{
+		elog(LOG, "fixture awaiting EOF cancellation for %d", MyProcPid);
+		for (int i = 0; i < 1000 && !lakehouse_read_interrupted(); i++)
+			pg_usleep(10000L);
+	}
+	*out = counters;
+	return !refuse_stats && id >= 42 && id <= 44;
+}
+
+void
+pg_datalake_scan_file_open_rewind(ScanSession *session)
+{
+	LakehouseHelperGrant *grant = (LakehouseHelperGrant *) session;
+
+	if (lakehouse_read_interrupted())
+		elog(ERROR, "cancelled helper pass rewound");
+	if (grant->handle != 0 || grant->count != 0 || stops != stops_at_snapshot + 1)
+		elog(ERROR, "rewound before stopping scan helpers");
+	rewinds++;
+}
+
+/* The error cases inspect cleanup and the untouched scan after ERROR. */
+static void
+expect_finish_error(LakehouseHelperGrant *grant, const LakehouseHelperPass *pass,
+					const char *message)
+{
+	MemoryContext owner = CurrentMemoryContext;
+
+	PG_TRY();
+	{
+		(void) lakehouse_scan_helpers_finish(grant, pass);
+		elog(ERROR, "expected %s", message);
+	}
+	PG_CATCH();
+	{
+		ErrorData  *error;
+
+		MemoryContextSwitchTo(owner);
+		error = CopyErrorData();
+		FlushErrorState();
+		if (strcmp(error->message, message) != 0)
+			ReThrowError(error);
+		FreeErrorData(error);
+	}
+	PG_END_TRY();
+}
+
+static void
+start_pass(LakehouseHelperGrant *grant, MemoryContext owner, uint64 handle)
+{
+	if (lakehouse_scan_helpers_acquire(grant, owner, 1, false) != 1)
+		elog(ERROR, "missing helper grant");
+	grant->handle = handle;
+}
+
+static void
+check_finish(MemoryContext owner, uint64 handle, bool managed, bool active, bool first,
+			 PgDatalakeScanHelperStats stats, bool retry)
+{
+	LakehouseHelperGrant *grant = MemoryContextAllocZero(owner, sizeof(*grant));
+	LakehouseJoinFilter filter = {.join_bound_active = active, .preserve_first_slot = first};
+	LakehouseFileOpen cursor = {0};
+	PgDatalakeRowBatch batch;
+	uint64		file;
+	uint64		opened_count = 7;
+	uint64		considered = 11;
+	uint64		pruned = 3;
+	bool		marker = false;
+	LakehouseHelperPass pass = {
+		.handle = handle,
+		.session = (ScanSession *) grant,
+		.join = &filter,
+		.files_opened = managed ? NULL : &opened_count,
+		.groups_considered = managed ? NULL : &considered,
+		.groups_pruned = &pruned,
+		.empty_probe_retried = managed ? NULL : &marker
+	};
+	int			before = stops;
+
+	start_pass(grant, owner, pass.handle);
+	counters = stats;
+	snapshots = rewinds = 0;
+	if (lakehouse_next_helper_batch(pass.handle, &cursor, &file, &batch, NULL, 0) != 1)
+		elog(ERROR, "expected helper EOF");
+	if (lakehouse_scan_helpers_finish(grant, &pass) != retry ||
+		filter.join_retried_unpruned != retry || filter.join_retired != retry ||
+		filter.join_bound_active != (active && !retry) ||
+		filter.preserve_first_slot != (first && !retry) ||
+		marker != (!managed && retry) ||
+		filter.join_files_skipped != stats.files_skipped ||
+		opened_count != 7 + (managed ? 0 : stats.files_opened) ||
+		considered != 11 + (managed ? 0 : stats.row_groups_total) ||
+		pruned != 3 + stats.row_groups_pruned ||
+		snapshots != 1 || stops_at_snapshot != before || stops != before + 1 ||
+		rewinds != (retry ? 1 : 0) || grant->count || grant->handle)
+		elog(ERROR, "incorrect helper EOF accounting or retry");
+
+	expect_finish_error(grant, &pass, "stale lakehouse scan helper pass");
+	if (snapshots != 1 || stops != before + 1 ||
+		filter.join_files_skipped != stats.files_skipped ||
+		pruned != 3 + stats.row_groups_pruned)
+		elog(ERROR, "repeated helper EOF changed the scan");
+
+	/* A genuinely empty second pass must leave a managed overlay eligible. */
+	if (retry)
+	{
+		pass.handle = 44;
+		start_pass(grant, owner, pass.handle);
+		counters = (PgDatalakeScanHelperStats)
+		{
+			.files_opened = 1, .row_groups_total = 2
+		};
+		if (lakehouse_next_helper_batch(pass.handle, &cursor, &file, &batch, NULL, 0) != 1 ||
+			lakehouse_scan_helpers_finish(grant, &pass) ||
+			!filter.join_retired || !filter.join_retried_unpruned || marker != !managed ||
+			filter.join_files_skipped != stats.files_skipped ||
+			opened_count != 7 + (managed ? 0 : stats.files_opened + 1) ||
+			considered != 11 + (managed ? 0 : stats.row_groups_total + 2) ||
+			pruned != 3 + stats.row_groups_pruned ||
+			snapshots != 2 || stops != before + 2 || rewinds != 1 || grant->count)
+			elog(ERROR, "helper retry reused the first pass");
+	}
+}
+
+static void
+check_finish_errors(MemoryContext owner)
+{
+	LakehouseHelperGrant *grant = MemoryContextAllocZero(owner, sizeof(*grant));
+	LakehouseJoinFilter filter = {.join_bound_active = true, .preserve_first_slot = true};
+	uint64		opened_count = 0;
+	uint64		considered = 0;
+	uint64		pruned = PG_UINT64_MAX;
+	LakehouseHelperPass pass = {
+		.handle = 42,
+		.session = (ScanSession *) grant,
+		.join = &filter,
+		.files_opened = &opened_count,
+		.groups_considered = &considered,
+		.groups_pruned = &pruned
+	};
+	int			before = stops;
+
+	counters = (PgDatalakeScanHelperStats)
+	{
+		1, 1, 1, 1
+	};
+	snapshots = rewinds = 0;
+	start_pass(grant, owner, pass.handle);
+	refuse_stop = true;
+	expect_finish_error(grant, &pass, "could not stop lakehouse scan helpers");
+	refuse_stop = false;
+	if (grant->count != 1 || grant->handle != 42 || !grant->owner ||
+		!lakehouse_scan_helpers_release(grant))
+		elog(ERROR, "failed helper stop lost its grant");
+
+	start_pass(grant, owner, 43);
+	expect_finish_error(grant, &pass, "stale lakehouse scan helper pass");
+	if (grant->count != 1 || grant->handle != 43 || snapshots != 1 ||
+		!lakehouse_scan_helpers_release(grant))
+		elog(ERROR, "old helper EOF retired a new grant");
+
+	start_pass(grant, owner, pass.handle);
+	refuse_stats = true;
+	expect_finish_error(grant, &pass, "missing final lakehouse scan helper counters");
+	refuse_stats = false;
+	start_pass(grant, owner, pass.handle);
+	expect_finish_error(grant, &pass, "lakehouse: scan helper counter overflow");
+	if (filter.join_files_skipped || filter.join_retired || !filter.join_bound_active ||
+		!filter.preserve_first_slot || opened_count || considered || pruned != PG_UINT64_MAX ||
+		snapshots != 3 || rewinds || stops != before + 4 || grant->count)
+		elog(ERROR, "failed helper EOF changed the scan");
+}
+
+PG_FUNCTION_INFO_V1(probe_finish);
+Datum
+probe_finish(PG_FUNCTION_ARGS)
+{
+	MemoryContext owner = fcinfo->flinfo->fn_mcxt;
+	PgDatalakeScanHelperStats skipped = {.files_skipped = 2};
+	PgDatalakeScanHelperStats excluded = {.files_opened = 1, .row_groups_total = 2, .row_groups_pruned = 2};
+	PgDatalakeScanHelperStats deleted = {.files_opened = 1, .row_groups_total = 2};
+	PgDatalakeScanHelperStats visible = {1, 2, 3, 1};
+
+	if (PG_GETARG_BOOL(0))
+	{
+		check_finish(owner, 43, false, true, true, skipped, true);
+		elog(ERROR, "expected cancellation at EOF");
+	}
+	for (int i = 0; i < 2; i++)
+	{
+		bool		managed = i == 1;
+
+		check_finish(owner, 42, managed, true, true, skipped, true);
+		check_finish(owner, 42, managed, true, true, excluded, true);
+		check_finish(owner, 42, managed, true, true, deleted, false);
+		check_finish(owner, 42, managed, true, false, visible, false);
+		check_finish(owner, 42, managed, false, true, excluded, false);
+	}
+	check_finish_errors(owner);
+	PG_RETURN_BOOL(true);
 }
