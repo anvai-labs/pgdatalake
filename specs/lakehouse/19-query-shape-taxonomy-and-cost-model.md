@@ -1213,8 +1213,10 @@ the comparisons, unequal pairs and qualifying keys. Every paired count
 matched on this small domain. All 21 planning-only EXPLAINs made zero
 catalog and object requests, including separate dynamic and recorded
 controls. Replacing the pair on the same key discarded the old pair.
-Changing the pin suppressed the stored evidence; restoring the original
-pin made it eligible again. This control inspected plans only.
+Appending one row made the previously single-valued hot key qualify on
+snapshot 502. Planning at that pin discarded the pair collected on 501.
+Execution returned 669 on the child and zero after restoring the parent,
+matching both oracle counts. The parent plan again used its stored pair.
 
 Collection and execution have separate costs. `ANALYZE` used 26 object
 GETs and two catalog GETs. Each subsequent pair refresh used 12 object

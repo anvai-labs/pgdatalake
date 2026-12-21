@@ -8,9 +8,54 @@ import re
 from tempfile import TemporaryDirectory
 from time import monotonic_ns
 
+from avro.datafile import DataFileReader
+from avro.io import DatumReader
 import duckdb
 
 from grouped_membership_matrix import CASES, SETTINGS, fixture, request_counts, signals_objects
+
+from embedded_reader_fixture import MANIFEST_LIST_SCHEMA, materialize, write_avro
+
+
+def publish_append(objects, route, directory, row):
+    """Publish a child snapshot while retaining the parent's data and delete manifests."""
+    response = json.loads(objects[route])
+    metadata = response["metadata"]
+    parent, = metadata["snapshots"]
+    fields = metadata["schemas"][-1]["fields"]
+    location = metadata["location"]
+    sequence = metadata["last-sequence-number"] + 1
+    timestamp = metadata["last-updated-ms"] + 1
+    stage = directory / "append"
+    materialize({
+        "table": dict(table_uuid=metadata["table-uuid"], snapshot_id="502", schema_id=parent["schema-id"],
+                      ref="main", format_version=2, partition_spec=[]),
+        "schema": fields,
+        "data_files": [dict(id="append.parquet", physical_fields=fields, rows=[row], data_sequence_number=sequence)],
+        "position_deletes": [], "equality_deletes": [],
+    }, stage, location + "/append")
+    manifests = []
+    for path in (directory / "metadata/snap-501.avro", stage / "metadata/snap-502.avro"):
+        with DataFileReader(path.open("rb"), DatumReader()) as reader:
+            manifests.extend(reader)
+    child_list = directory / "metadata/snap-502.avro"
+    write_avro(child_list, MANIFEST_LIST_SCHEMA, {
+        "snapshot-id": "502", "parent-snapshot-id": "501", "sequence-number": str(sequence), "format-version": "2",
+    }, manifests)
+    child = {"snapshot-id": 502, "parent-snapshot-id": 501, "sequence-number": sequence,
+             "timestamp-ms": timestamp, "schema-id": parent["schema-id"], "summary": {"operation": "append"},
+             "manifest-list": location + "/metadata/snap-502.avro"}
+    metadata["snapshots"].append(child)
+    metadata["snapshot-log"].append({"timestamp-ms": timestamp, "snapshot-id": 502})
+    metadata["metadata-log"] = [{"timestamp-ms": metadata["last-updated-ms"], "metadata-file": response["metadata-location"]}]
+    metadata.update({"last-sequence-number": sequence, "current-snapshot-id": 502, "last-updated-ms": timestamp})
+    metadata["refs"]["main"]["snapshot-id"] = 502
+    prefix = "/" + location.removeprefix("s3://")
+    for path in (stage / "data/append.parquet", stage / "metadata/data.avro", child_list):
+        objects[f"{prefix}/{path.relative_to(directory)}"] = path.read_bytes()
+    response["metadata-location"] = location + "/metadata/v2.metadata.json"
+    objects[prefix + "/metadata/v2.metadata.json"] = json.dumps(metadata).encode()
+    objects[route] = json.dumps(response).encode()
 
 
 def run(bindir, module):
@@ -111,11 +156,23 @@ def run(bindir, module):
                             yield from scans(child)
                     profile["scans"] = list(scans(json.loads(plan)[0]["Plan"]))
         assert explain("replaced_pair", "hot_mixed")["pair_counts"] is None
+        appended = (8192, 8192, 0, 0, 6)
+        publish_append(objects, route, Path(tmp) / "signals", appended)
+        oracle.execute("INSERT INTO signals VALUES (?, ?, ?, ?, ?)", appended)
+        statement = fixture.membership(*CASES["hot_single"][:2])
+        child_result, = oracle.execute(statement).fetchone()
+        assert child_result == 669
         sql("ALTER FOREIGN TABLE remote.signals OPTIONS (SET snapshot_id '502')")
         assert explain("different_pin", "hot_single")["pair_counts"] is None
+        result, child = observed("execute_child_pin", "hot_single", statement)
+        assert int(result) == child_result
+        child.update(snapshot_id=502, result=int(result), oracle_result=child_result)
         sql("ALTER FOREIGN TABLE remote.signals OPTIONS (SET snapshot_id '501')")
         assert explain("restored_pin", "hot_single")["pair_counts"] == [
             truth["hot_single"]["comparisons"], truth["hot_single"]["unequal"]]
+        result, parent = observed("execute_restored_pin", "hot_single", statement)
+        assert int(result) == truth["hot_single"]["result"]
+        parent.update(snapshot_id=501, result=int(result), oracle_result=truth["hot_single"]["result"])
         return dict(postgres=sql("SHOW server_version"), extension=sql("SELECT extversion FROM pg_extension WHERE extname='lakehouse'"),
                     module_sha256=hashlib.sha256(module.read_bytes()).hexdigest(), truth=truth, phases=records)
 

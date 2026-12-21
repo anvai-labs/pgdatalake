@@ -28,7 +28,7 @@
       "geometry": "sparse",
       "stats_source": "dynamic",
       "group_estimates": true,
-      "client_elapsed_ms": 14.309,
+      "client_elapsed_ms": 6.4,
       "requests": {
         "object_get": 0,
         "object_head": 0,
@@ -45,7 +45,7 @@
       "geometry": "hot_mixed",
       "stats_source": "dynamic",
       "group_estimates": true,
-      "client_elapsed_ms": 8.649,
+      "client_elapsed_ms": 6.416,
       "requests": {
         "object_get": 0,
         "object_head": 0,
@@ -62,7 +62,7 @@
       "geometry": "hot_single",
       "stats_source": "dynamic",
       "group_estimates": true,
-      "client_elapsed_ms": 7.196,
+      "client_elapsed_ms": 6.727,
       "requests": {
         "object_get": 0,
         "object_head": 0,
@@ -79,7 +79,7 @@
       "geometry": "hot_mixed",
       "stats_source": "dynamic",
       "group_estimates": true,
-      "client_elapsed_ms": 6.444,
+      "client_elapsed_ms": 5.707,
       "requests": {
         "object_get": 0,
         "object_head": 0,
@@ -94,7 +94,7 @@
       "geometry": null,
       "stats_source": "dynamic",
       "group_estimates": true,
-      "client_elapsed_ms": 803.305,
+      "client_elapsed_ms": 29.968,
       "requests": {
         "object_get": 26,
         "object_head": 0,
@@ -108,7 +108,7 @@
       "geometry": "sparse",
       "stats_source": "dynamic",
       "group_estimates": true,
-      "client_elapsed_ms": 7.751,
+      "client_elapsed_ms": 6.536,
       "requests": {
         "object_get": 0,
         "object_head": 0,
@@ -128,7 +128,7 @@
       "geometry": "hot_mixed",
       "stats_source": "dynamic",
       "group_estimates": true,
-      "client_elapsed_ms": 7.135,
+      "client_elapsed_ms": 5.682,
       "requests": {
         "object_get": 0,
         "object_head": 0,
@@ -148,7 +148,7 @@
       "geometry": "hot_single",
       "stats_source": "dynamic",
       "group_estimates": true,
-      "client_elapsed_ms": 7.679,
+      "client_elapsed_ms": 5.631,
       "requests": {
         "object_get": 0,
         "object_head": 0,
@@ -168,7 +168,7 @@
       "geometry": "sparse",
       "stats_source": "dynamic",
       "group_estimates": true,
-      "client_elapsed_ms": 1808.739,
+      "client_elapsed_ms": 22.618,
       "requests": {
         "object_get": 12,
         "object_head": 0,
@@ -182,7 +182,7 @@
       "geometry": "sparse",
       "stats_source": "dynamic",
       "group_estimates": false,
-      "client_elapsed_ms": 7.345,
+      "client_elapsed_ms": 5.748,
       "requests": {
         "object_get": 0,
         "object_head": 0,
@@ -202,7 +202,7 @@
       "geometry": "sparse",
       "stats_source": "dynamic",
       "group_estimates": true,
-      "client_elapsed_ms": 8.311,
+      "client_elapsed_ms": 5.388,
       "requests": {
         "object_get": 0,
         "object_head": 0,
@@ -225,7 +225,7 @@
       "geometry": "sparse",
       "stats_source": "recorded",
       "group_estimates": false,
-      "client_elapsed_ms": 6.684,
+      "client_elapsed_ms": 5.384,
       "requests": {
         "object_get": 0,
         "object_head": 0,
@@ -245,7 +245,7 @@
       "geometry": "sparse",
       "stats_source": "recorded",
       "group_estimates": true,
-      "client_elapsed_ms": 6.31,
+      "client_elapsed_ms": 4.962,
       "requests": {
         "object_get": 0,
         "object_head": 0,
@@ -268,7 +268,7 @@
       "geometry": "sparse",
       "stats_source": "dynamic",
       "group_estimates": false,
-      "client_elapsed_ms": 28.611,
+      "client_elapsed_ms": 21.727,
       "requests": {
         "object_get": 20,
         "object_head": 0,
@@ -283,7 +283,7 @@
       "geometry": "sparse",
       "stats_source": "dynamic",
       "group_estimates": true,
-      "client_elapsed_ms": 23.067,
+      "client_elapsed_ms": 20.383,
       "requests": {
         "object_get": 18,
         "object_head": 0,
@@ -298,7 +298,7 @@
       "geometry": "hot_mixed",
       "stats_source": "dynamic",
       "group_estimates": true,
-      "client_elapsed_ms": 23.039,
+      "client_elapsed_ms": 23.307,
       "requests": {
         "object_get": 12,
         "object_head": 0,
@@ -312,7 +312,7 @@
       "geometry": "hot_mixed",
       "stats_source": "dynamic",
       "group_estimates": false,
-      "client_elapsed_ms": 6.993,
+      "client_elapsed_ms": 5.891,
       "requests": {
         "object_get": 0,
         "object_head": 0,
@@ -332,7 +332,7 @@
       "geometry": "hot_mixed",
       "stats_source": "dynamic",
       "group_estimates": true,
-      "client_elapsed_ms": 6.665,
+      "client_elapsed_ms": 5.538,
       "requests": {
         "object_get": 0,
         "object_head": 0,
@@ -355,7 +355,7 @@
       "geometry": "hot_mixed",
       "stats_source": "recorded",
       "group_estimates": false,
-      "client_elapsed_ms": 6.841,
+      "client_elapsed_ms": 6.136,
       "requests": {
         "object_get": 0,
         "object_head": 0,
@@ -375,7 +375,7 @@
       "geometry": "hot_mixed",
       "stats_source": "recorded",
       "group_estimates": true,
-      "client_elapsed_ms": 6.483,
+      "client_elapsed_ms": 5.617,
       "requests": {
         "object_get": 0,
         "object_head": 0,
@@ -398,7 +398,7 @@
       "geometry": "hot_mixed",
       "stats_source": "dynamic",
       "group_estimates": false,
-      "client_elapsed_ms": 24.625,
+      "client_elapsed_ms": 19.715,
       "requests": {
         "object_get": 18,
         "object_head": 0,
@@ -413,7 +413,7 @@
       "geometry": "hot_mixed",
       "stats_source": "dynamic",
       "group_estimates": true,
-      "client_elapsed_ms": 23.03,
+      "client_elapsed_ms": 19.838,
       "requests": {
         "object_get": 18,
         "object_head": 0,
@@ -428,7 +428,7 @@
       "geometry": "hot_single",
       "stats_source": "dynamic",
       "group_estimates": true,
-      "client_elapsed_ms": 21.797,
+      "client_elapsed_ms": 21.773,
       "requests": {
         "object_get": 12,
         "object_head": 0,
@@ -442,7 +442,7 @@
       "geometry": "hot_single",
       "stats_source": "dynamic",
       "group_estimates": false,
-      "client_elapsed_ms": 6.621,
+      "client_elapsed_ms": 5.231,
       "requests": {
         "object_get": 0,
         "object_head": 0,
@@ -462,7 +462,7 @@
       "geometry": "hot_single",
       "stats_source": "dynamic",
       "group_estimates": true,
-      "client_elapsed_ms": 6.609,
+      "client_elapsed_ms": 4.724,
       "requests": {
         "object_get": 0,
         "object_head": 0,
@@ -485,7 +485,7 @@
       "geometry": "hot_single",
       "stats_source": "recorded",
       "group_estimates": false,
-      "client_elapsed_ms": 6.638,
+      "client_elapsed_ms": 4.84,
       "requests": {
         "object_get": 0,
         "object_head": 0,
@@ -505,7 +505,7 @@
       "geometry": "hot_single",
       "stats_source": "recorded",
       "group_estimates": true,
-      "client_elapsed_ms": 6.791,
+      "client_elapsed_ms": 4.948,
       "requests": {
         "object_get": 0,
         "object_head": 0,
@@ -528,7 +528,7 @@
       "geometry": "hot_single",
       "stats_source": "dynamic",
       "group_estimates": false,
-      "client_elapsed_ms": 21.689,
+      "client_elapsed_ms": 17.499,
       "requests": {
         "object_get": 14,
         "object_head": 0,
@@ -543,7 +543,7 @@
       "geometry": "hot_single",
       "stats_source": "dynamic",
       "group_estimates": false,
-      "client_elapsed_ms": 20.955,
+      "client_elapsed_ms": 19.224,
       "requests": {
         "object_get": 14,
         "object_head": 0,
@@ -583,7 +583,7 @@
       "geometry": "hot_single",
       "stats_source": "dynamic",
       "group_estimates": true,
-      "client_elapsed_ms": 23.616,
+      "client_elapsed_ms": 20.948,
       "requests": {
         "object_get": 18,
         "object_head": 0,
@@ -598,7 +598,7 @@
       "geometry": "hot_single",
       "stats_source": "dynamic",
       "group_estimates": true,
-      "client_elapsed_ms": 22.884,
+      "client_elapsed_ms": 22.266,
       "requests": {
         "object_get": 18,
         "object_head": 0,
@@ -638,7 +638,7 @@
       "geometry": "hot_mixed",
       "stats_source": "dynamic",
       "group_estimates": true,
-      "client_elapsed_ms": 6.847,
+      "client_elapsed_ms": 6.094,
       "requests": {
         "object_get": 0,
         "object_head": 0,
@@ -658,7 +658,7 @@
       "geometry": "hot_single",
       "stats_source": "dynamic",
       "group_estimates": true,
-      "client_elapsed_ms": 5.807,
+      "client_elapsed_ms": 6.843,
       "requests": {
         "object_get": 0,
         "object_head": 0,
@@ -674,11 +674,28 @@
       "shape": "grouped"
     },
     {
+      "phase": "execute_child_pin",
+      "geometry": "hot_single",
+      "stats_source": "dynamic",
+      "group_estimates": true,
+      "client_elapsed_ms": 24.667,
+      "requests": {
+        "object_get": 24,
+        "object_head": 0,
+        "object_list": 0,
+        "catalog_get": 2,
+        "object_body_bytes": 102558
+      },
+      "snapshot_id": 502,
+      "result": 669,
+      "oracle_result": 669
+    },
+    {
       "phase": "restored_pin",
       "geometry": "hot_single",
       "stats_source": "dynamic",
       "group_estimates": true,
-      "client_elapsed_ms": 6.779,
+      "client_elapsed_ms": 5.946,
       "requests": {
         "object_get": 0,
         "object_head": 0,
@@ -695,6 +712,23 @@
         0
       ],
       "shape": "grouped"
+    },
+    {
+      "phase": "execute_restored_pin",
+      "geometry": "hot_single",
+      "stats_source": "dynamic",
+      "group_estimates": true,
+      "client_elapsed_ms": 21.143,
+      "requests": {
+        "object_get": 18,
+        "object_head": 0,
+        "object_list": 0,
+        "catalog_get": 2,
+        "object_body_bytes": 99945
+      },
+      "snapshot_id": 501,
+      "result": 0,
+      "oracle_result": 0
     }
   ]
 }
