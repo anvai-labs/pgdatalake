@@ -45,6 +45,7 @@
 #include "lakehouse_fdw.h"
 #include "lakehouse_tableam.h"
 #include "read_planning.h"
+#include "scan_helper_admission.h"
 
 static set_rel_pathlist_hook_type prev_set_rel_pathlist_hook = NULL;
 static bool lakehouse_managed_scan_registered = false;
@@ -89,6 +90,7 @@ typedef struct LakehouseManagedScanState
 
 	/* parallel execution (spec 22 follow-up Slice 2) */
 
+	LakehouseHelperPlan helper_plan;
 	LakehouseManagedShared *shared; /* DSM state, once the plan is parallel */
 	char	   *plan_json;		/* leader: its exported plan */
 
@@ -938,6 +940,12 @@ lakehouse_managed_begin_custom_scan(CustomScanState *node,
 	LakehouseManagedScanState *state = (LakehouseManagedScanState *) node;
 	CustomScan *cscan = (CustomScan *) node->ss.ps.plan;
 
+	/*
+	 * The run hook can suppress worker launch for the entire statement,
+	 * including this scan's serial siblings. Keep the original decision on
+	 * the executor state, never on the cached plan.
+	 */
+	state->helper_plan = lakehouse_scan_helper_plan(estate->es_plannedstmt, &cscan->scan.plan);
 	state->pred_json = strVal(linitial(cscan->custom_private));
 	state->projection_attrs = (List *) lsecond(cscan->custom_private);
 	state->cut_candidate = boolVal(lthird(cscan->custom_private));
@@ -1067,6 +1075,13 @@ lakehouse_managed_explain_custom_scan(CustomScanState *node,
 	uint64		files_pruned = 0;
 	int			projected = 0;
 
+	if (es->analyze && es->verbose)
+	{
+		const char *plan = lakehouse_scan_helper_plan_name(state->helper_plan);
+
+		if (plan)
+			ExplainPropertyText("Lakehouse Helper Plan", plan, es);
+	}
 	if (state->pred_json != NULL && state->pred_json[0] != '\0')
 		ExplainPropertyText(state->cut_candidate
 							? "Lakehouse Cut Pruning Candidate" : "Lakehouse Pushdown",

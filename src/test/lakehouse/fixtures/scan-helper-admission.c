@@ -83,12 +83,38 @@ probe_helpers(PG_FUNCTION_ARGS)
 
 	if (grant == NULL)
 	{
+		LakehouseHelperPlan plan = PG_GETARG_BOOL(1) ?
+			LAKEHOUSE_HELPER_PARALLEL : LAKEHOUSE_HELPER_SERIAL;
+
 		grant = MemoryContextAllocZero(owner, sizeof(*grant));
 		fcinfo->flinfo->fn_extra = grant;
-		if (lakehouse_scan_helpers_acquire(grant, owner, PG_GETARG_INT32(0), PG_GETARG_BOOL(1)) > 0)
+		if (lakehouse_scan_helpers_acquire(grant, owner, PG_GETARG_INT32(0), plan) > 0)
 			grant->handle = 41;
 	}
 	PG_RETURN_INT32(grant->count);
+}
+
+/* A managed serial sibling runs locally when a Gather cannot launch. */
+PG_FUNCTION_INFO_V1(probe_plan);
+Datum
+probe_plan(PG_FUNCTION_ARGS)
+{
+	MemoryContext owner = fcinfo->flinfo->fn_mcxt;
+	LakehouseHelperGrant *grant = MemoryContextAllocZero(owner, sizeof(*grant));
+	PlannedStmt stmt = {.parallelModeNeeded = PG_GETARG_BOOL(0)};
+	Plan		node = {.parallel_aware = PG_GETARG_BOOL(1)};
+	LakehouseHelperPlan plan = lakehouse_scan_helper_plan(&stmt, &node);
+	int			count;
+
+	/* Simulate the managed ExecutorRun hook forcing this run local. */
+	stmt.parallelModeNeeded = false;
+	if (lakehouse_scan_helpers_acquire(grant, owner, 1, lakehouse_scan_helper_plan(NULL, &node)) ||
+		lakehouse_scan_helpers_acquire(grant, owner, 1, lakehouse_scan_helper_plan(&stmt, NULL)))
+		elog(ERROR, "unknown helper plan admitted");
+	count = lakehouse_scan_helpers_acquire(grant, owner, 1, plan);
+	if (!lakehouse_scan_helpers_release(grant))
+		elog(ERROR, "could not release test grant");
+	PG_RETURN_INT32(count);
 }
 
 PG_FUNCTION_INFO_V1(probe_release);
@@ -101,20 +127,20 @@ probe_release(PG_FUNCTION_ARGS)
 	int			before = stops;
 	bool		released;
 
-	if (lakehouse_scan_helpers_acquire(grant, owner, 3, false) != 3)
+	if (lakehouse_scan_helpers_acquire(grant, owner, 3, LAKEHOUSE_HELPER_SERIAL) != 3)
 		PG_RETURN_BOOL(false);
 	grant->handle = 42;
 	refuse_stop = true;
 	released = lakehouse_scan_helpers_release(grant);
 	refuse_stop = false;
 	if (released || grant->count != 3 || grant->handle != 42 ||
-		lakehouse_scan_helpers_acquire(other, owner, 1, false) != 0)
+		lakehouse_scan_helpers_acquire(other, owner, 1, LAKEHOUSE_HELPER_SERIAL) != 0)
 		PG_RETURN_BOOL(false);
 
 	PG_RETURN_BOOL(lakehouse_scan_helpers_release(grant) &&
 				   lakehouse_scan_helpers_release(grant) &&
 				   stops == before + 1 && grant->count == 0 && grant->handle == 0 &&
-				   lakehouse_scan_helpers_acquire(grant, owner, 3, false) == 3 &&
+				   lakehouse_scan_helpers_acquire(grant, owner, 3, LAKEHOUSE_HELPER_SERIAL) == 3 &&
 				   lakehouse_scan_helpers_release(grant));
 }
 
@@ -265,7 +291,7 @@ expect_finish_error(LakehouseHelperGrant *grant, const LakehouseHelperPass *pass
 static void
 start_pass(LakehouseHelperGrant *grant, MemoryContext owner, uint64 handle)
 {
-	if (lakehouse_scan_helpers_acquire(grant, owner, 1, false) != 1)
+	if (lakehouse_scan_helpers_acquire(grant, owner, 1, LAKEHOUSE_HELPER_SERIAL) != 1)
 		elog(ERROR, "missing helper grant");
 	grant->handle = handle;
 }

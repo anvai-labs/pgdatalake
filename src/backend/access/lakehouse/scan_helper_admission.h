@@ -3,8 +3,23 @@
 #define LAKEHOUSE_SCAN_HELPER_ADMISSION_H
 
 #include "postgres.h"
+#include "nodes/plannodes.h"
 
 #include "join_filter.h"
+
+/*
+ * Capture at executor start, before a local run can mask parallel mode.
+ * Only an explicitly serial plan can request permits.
+ */
+typedef enum LakehouseHelperPlan
+{
+	LAKEHOUSE_HELPER_UNKNOWN,
+	LAKEHOUSE_HELPER_PARALLEL,
+	LAKEHOUSE_HELPER_SERIAL
+} LakehouseHelperPlan;
+
+extern LakehouseHelperPlan lakehouse_scan_helper_plan(const PlannedStmt *stmt, const Plan *node);
+extern const char *lakehouse_scan_helper_plan_name(LakehouseHelperPlan plan);
 
 /*
  * Zero-initialize in the scan's context. Never copy a live grant. On a
@@ -39,7 +54,7 @@ typedef struct LakehouseHelperPass
 extern void lakehouse_scan_helper_guc_init(void);
 extern int	lakehouse_scan_helpers_acquire(LakehouseHelperGrant *grant,
 										   MemoryContext owner, uint64 files,
-										   bool parallel_plan);
+										   LakehouseHelperPlan plan);
 extern bool lakehouse_scan_helpers_release(LakehouseHelperGrant *grant);
 
 /* Only after successful EOF. True requests another pass from task zero. */

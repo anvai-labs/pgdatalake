@@ -98,19 +98,43 @@ reset_helpers(void *arg)
 	(void) lakehouse_scan_helpers_release(grant);
 }
 
-/*
- * Try once, taking fewer helpers if necessary. The caller supplies the
- * executor's parallel-plan decision even when a Gather launched no workers.
- */
+LakehouseHelperPlan
+lakehouse_scan_helper_plan(const PlannedStmt *stmt, const Plan *node)
+{
+	if (stmt == NULL || node == NULL)
+		return LAKEHOUSE_HELPER_UNKNOWN;
+	if (stmt->parallelModeNeeded || node->parallel_aware)
+		return LAKEHOUSE_HELPER_PARALLEL;
+	return LAKEHOUSE_HELPER_SERIAL;
+}
+
+/* Report the original plan classification, never a promise of admission. */
+const char *
+lakehouse_scan_helper_plan_name(LakehouseHelperPlan plan)
+{
+	if (requested == 0)
+		return NULL;
+	switch (plan)
+	{
+		case LAKEHOUSE_HELPER_SERIAL:
+			return "serial";
+		case LAKEHOUSE_HELPER_PARALLEL:
+			return "parallel";
+		default:
+			return "unknown";
+	}
+}
+
+/* Try once at first demand, taking fewer helpers if necessary. */
 int
 lakehouse_scan_helpers_acquire(LakehouseHelperGrant *grant, MemoryContext owner,
-							   uint64 files, bool parallel_plan)
+							   uint64 files, LakehouseHelperPlan plan)
 {
 	int			participants;
 	int			want;
 
 	if (requested == 0 || files == 0 || grant->count != 0 ||
-		parallel_plan || IsParallelWorker() || IsInParallelMode() ||
+		plan != LAKEHOUSE_HELPER_SERIAL || IsParallelWorker() || IsInParallelMode() ||
 		exiting || proc_exit_inprogress || shmem_exit_inprogress)
 		return 0;
 
