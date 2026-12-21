@@ -1,5 +1,7 @@
 //! Thread experiment in module 21a. Only Rust tests start helpers.
 
+mod output;
+pub(crate) use output::OutputBatch;
 mod pool;
 pub(crate) use pool::{Limits, Pull, ScanPool};
 mod unit;

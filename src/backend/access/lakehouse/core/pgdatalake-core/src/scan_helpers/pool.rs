@@ -1,7 +1,7 @@
 //! One scan owns the threads and the receiving end. Worker i owns file i
 //! and then every width-th file. Its lane cannot be reused until the
 //! consumer has drained the previous file, including its end marker.
-use super::{FileBatch, HelperPlan, UnitError};
+use super::{FileBatch, HelperPlan, OutputBatch, UnitError};
 use crate::storage::ReadCancellation;
 use std::collections::{HashSet, VecDeque};
 use std::panic::{catch_unwind, AssertUnwindSafe};
@@ -15,7 +15,7 @@ mod tests;
 impl FileBatch {
     /// Charge retained buffers, including the backing of a sliced array.
     /// Repeated projections of the same array share one charge.
-    fn charge(&self) -> Result<usize, UnitError> {
+    pub(super) fn charge(&self) -> Result<usize, UnitError> {
         let mut seen = HashSet::new();
         let mut bytes = self
             .live_idx
@@ -69,7 +69,7 @@ pub(crate) enum Pull<T> {
 
 #[derive(Default)]
 struct Lane {
-    queue: VecDeque<(FileBatch, usize)>,
+    queue: VecDeque<(OutputBatch, usize)>,
     bytes: usize,
     done: bool,
 }
@@ -119,13 +119,9 @@ impl Shared {
     }
 
     fn send(&self, index: usize, batch: FileBatch) -> Result<(), UnitError> {
-        let bytes = batch.charge()?;
-        if bytes > self.max_bytes {
-            return Err(UnitError::BatchTooLarge {
-                bytes,
-                limit: self.max_bytes,
-            });
-        }
+        self.token.check()?;
+        // Admission can contact the owner. Keep it outside the queue lock.
+        let (batch, bytes) = batch.transfer(self.max_bytes)?;
         let full = |lane: &Lane| {
             lane.queue.len() >= self.max_batches || bytes > self.max_bytes - lane.bytes
         };
@@ -150,7 +146,7 @@ impl Shared {
         &self,
         index: usize,
         interrupted: &mut impl FnMut() -> bool,
-    ) -> Result<Option<FileBatch>, UnitError> {
+    ) -> Result<Option<OutputBatch>, UnitError> {
         loop {
             // Only the caller polls the host. Never run a callback under the queue lock.
             if interrupted() {
@@ -330,7 +326,7 @@ impl ScanPool {
     /// Failure is terminal. Join before reporting it, even if another
     /// producer is waiting on a full lane. Subsequent pulls return EOF.
     #[cfg(test)]
-    pub(crate) fn next(&mut self) -> Result<Option<FileBatch>, UnitError> {
+    pub(crate) fn next(&mut self) -> Result<Option<OutputBatch>, UnitError> {
         loop {
             match self.next_interruptible(|| false)? {
                 Pull::Open(n) => self.open(n, || false)?,
@@ -348,7 +344,7 @@ impl ScanPool {
     pub(crate) fn next_interruptible(
         &mut self,
         mut interrupted: impl FnMut() -> bool,
-    ) -> Result<Pull<FileBatch>, UnitError> {
+    ) -> Result<Pull<OutputBatch>, UnitError> {
         if self.handles.is_empty() {
             return Ok(Pull::End);
         }

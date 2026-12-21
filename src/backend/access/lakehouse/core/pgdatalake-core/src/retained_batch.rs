@@ -366,18 +366,21 @@ fn retain_array(
     Ok(make_array(retained))
 }
 
-struct BufferOwner {
+struct BufferOwner<T> {
     buffer: Buffer,
-    _reservation: Arc<Reservation>,
+    _reservation: Arc<T>,
 }
 
-impl AsRef<[u8]> for BufferOwner {
+impl<T> AsRef<[u8]> for BufferOwner<T> {
     fn as_ref(&self) -> &[u8] {
         self.buffer.as_slice()
     }
 }
 
-fn retain_buffer(buffer: Buffer, reservation: &Arc<Reservation>) -> Buffer {
+pub(crate) fn retain_buffer<T: Send + Sync + 'static>(
+    buffer: Buffer,
+    reservation: &Arc<T>,
+) -> Buffer {
     // The owner follows Arrow's shared allocation through any shallow clone or
     // slice. Each buffer shares the whole batch reservation to bound retained
     // batches even when callers keep just one buffer from each.

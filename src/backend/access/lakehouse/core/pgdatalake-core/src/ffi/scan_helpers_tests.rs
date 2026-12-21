@@ -496,3 +496,50 @@ fn a_file_requires_an_open_grant_before_delivery() {
     assert!(matches!(err.pull(id), Err(-1)));
     assert_eq!(err.stop(id), 0);
 }
+
+#[cfg(target_os = "linux")]
+pub(crate) fn check_funded_output(
+    expected_columns: u64,
+    pool: crate::scan_helpers::ScanPool,
+    check: impl Fn(bool),
+    stop: bool,
+) {
+    let id = scan_helpers::register_output_test(pool);
+    let mut err = Error::default();
+    let (file, batch) = err.pull(id).unwrap();
+    assert_eq!((file, batch.start_abs, batch.live_count), (0, 17, 1));
+    assert_eq!(batch.n_cols, expected_columns);
+    check(true);
+    // SAFETY: the handle is live and has not been advanced.
+    unsafe {
+        assert_eq!(*batch.live_idx, 0);
+        if batch.n_cols > 0 {
+            assert_eq!(batch.n_cols, 3);
+            let cols = std::slice::from_raw_parts(batch.cols, 3);
+            assert_eq!(*cols[0].values.cast::<i64>(), 123_000);
+            assert_eq!(*cols[1].values.cast::<i64>(), 789);
+            let span = &*cols[2].spans;
+            assert_eq!(
+                std::slice::from_raw_parts(span.ptr, span.len as usize),
+                b"a\0b"
+            );
+        }
+    }
+    if !stop {
+        assert!(matches!(err.pull(id), Err(1)));
+        check(false);
+    }
+    assert_eq!(err.stop(id), 0);
+    check(false);
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn check_failed_output(pool: crate::scan_helpers::ScanPool, check: impl Fn()) {
+    let id = scan_helpers::register_output_test(pool);
+    let mut err = Error::default();
+    assert!(matches!(err.pull(id), Err(2)));
+    assert!(err.text().contains("column"), "{}", err.text());
+    check();
+    assert!(matches!(err.pull(id), Err(2)));
+    assert_eq!(err.stop(id), 0);
+}

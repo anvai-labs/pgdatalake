@@ -1896,8 +1896,24 @@ fn batch_for_c(
     view: &crate::parquet::BatchView,
     columns: &mut Vec<PgDatalakeBatchColumn>,
 ) -> PgDatalakeRowBatch {
-    columns.reserve(view.cols.len());
-    for c in &view.cols {
+    batch_parts_for_c(
+        view.rows,
+        view.start_abs,
+        &view.live_idx,
+        &view.cols,
+        columns,
+    )
+}
+
+fn batch_parts_for_c(
+    rows: usize,
+    start_abs: u64,
+    live_idx: &[u32],
+    cols: &[crate::parquet::BatchColumnView],
+    columns: &mut Vec<PgDatalakeBatchColumn>,
+) -> PgDatalakeRowBatch {
+    columns.reserve(cols.len());
+    for c in cols {
         let (values, spans) = match c.kind {
             crate::parquet::BatchKind::Bool => (
                 c.bools.as_ptr().cast::<std::ffi::c_void>(),
@@ -1923,11 +1939,11 @@ fn batch_for_c(
         });
     }
     PgDatalakeRowBatch {
-        rows: view.rows as u64,
-        live_count: view.live_idx.len() as u64,
-        live_idx: view.live_idx.as_ptr(),
-        start_abs: view.start_abs,
-        n_cols: view.cols.len() as u64,
+        rows: rows as u64,
+        live_count: live_idx.len() as u64,
+        live_idx: live_idx.as_ptr(),
+        start_abs,
+        n_cols: cols.len() as u64,
         cols: columns.as_ptr(),
     }
 }

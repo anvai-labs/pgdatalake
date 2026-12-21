@@ -327,7 +327,7 @@ fn charge_counts_backing_capacity_nulls_and_indices_once_per_batch() {
 }
 
 impl ScanPool {
-    fn wait_for_blocked(&self, count: usize) {
+    pub(crate) fn wait_for_blocked(&self, count: usize) {
         let (state, _) = self
             .shared
             .changed
