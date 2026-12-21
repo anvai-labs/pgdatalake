@@ -77,6 +77,18 @@ head merges cleanly with an identical delta. A new head needs fresh CI.
 Use manual dispatch for the full suite before opening a PR when necessary.
 The scheduled drift report never advances the baseline.
 
+Include both sides of the C and Rust interface in the Rust inputs.
+Select C sources and headers under `src/backend/access/lakehouse` and
+`src/test/lakehouse`, including test doubles. Also select the backend
+directory's `meson.build`, `rust_build.py` and the stock `Makefile` and
+`SHARED_SOURCES`. A change to a C caller can alter how it passes a
+buffer or retains a handle while the Rust signatures stay the same.
+
+Run the native suites as well. They compile against the generated
+header and exercise the linked extension. Rust tests alone cannot
+validate the caller. Keep the instrumented run for changes to the
+ABI, buffers or handle lifetime.
+
 The separate `macos-core` job follows the Linux `rust-checks` selection
 for Rust inputs, workflow changes and manual runs. It runs the locked
 release tests for `pgdatalake-core` with the pinned toolchain and default
@@ -425,6 +437,10 @@ staging >5% of pipeline, or the columnar-batch staging refactor
 stays `#[ignore]`d for explicit re-runs.
 
 ## Superseded
+
+2026-12-21 · §1a formerly let changes confined to Lakehouse C callers
+skip both Rust jobs. Include those paths and their build inputs so the
+core suites run alongside the cross-language integration checks.
 
 2026-12-17 · Step 5 asked for at least five comparable warm repetitions. RULES §10 now caps a benchmark or qualification run at three timed samples per arm; receipts recorded earlier keep their counts.
 
