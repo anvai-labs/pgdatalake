@@ -61,10 +61,33 @@ baseline for the next pinned comparison. Record the effective window
 policy and actual scan loops on each table face. Among the 68 archived
 SF10 pairs with matching row counts and digests, q15 has the largest
 elapsed-time gap against four-thread DuckDB (183.093 s versus 11.463 s).
-Check the inner aggregate's loops and its input in an instrumented
-q15 plan on the current build. The local heap control reproduced a repeated
-aggregate, while the measured q31 improvement came from fetching fewer
-columns on each of six scans. Each observation tests a different cause.
+
+**SF10 plan follow-up · #459**
+
+The archive numbers SQL files. Its q15 is `query15.sql`, the statement
+called q14b in the [q14 receipt](modules/fixtures/q14-reexplain-sf10.json).
+Use the [pinned plans](modules/fixtures/sf10-gap/q15-current.md) for this
+comparison. All four full plans recorded budgeted read-window growth.
+
+The heap control's repeated aggregate did not recur in the scoped FDW
+or managed repeat. Each of their three aggregates ran once. In each
+plan one aggregate consumed 29,386,982 rows from an Append. The other
+two took 209,205 and 211,696 rows from hash joins on the scoped FDW
+and from sorts on the managed cut.
+
+- All 24 scoped foreign scans ran once. Test whether authorized local
+  statistics improve the sales estimates and reduce temporary writes
+  with the same role, pins and resources.
+- The catalog FDW reported one loop on ten foreign scans, two on one
+  and three on thirteen. Account for parallel participation. All 24
+  reported zero Iceberg rescans.
+- All 16 managed sequential scans and eight custom scans ran once.
+  Two materialized date inputs each served 27,690,393 iterations.
+  Cost those replays separately from projection and pruning. Disabling
+  nested loops was a diagnostic control.
+
+The measured q31 improvement came from fetching fewer columns on each
+of six scans. Each observation tests a different cause.
 [Planning receipts](modules/fixtures/read-planning-faces.md) · [Window policy](modules/02e-read-window-policy.md) · [SF10 controls](modules/fixtures/sf10-gap/diagnostics.md) · [q31 receipts](modules/08c-tpcds-hotspots.md#original-q31-on-stable-v2-managed-cuts)
 
 In parallel, the Rust tests now cover a single-file helper (#454) and
