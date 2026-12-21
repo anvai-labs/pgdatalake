@@ -5,7 +5,7 @@
   "cases": {
     "title": {
       "reason": "Section 7 must cover an unclosed title on the definition line",
-      "status": "deferred",
+      "status": "promoted",
       "edits": [
         {
           "probe": "[r]: gone.md \"unclosed",

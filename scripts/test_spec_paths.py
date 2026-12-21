@@ -539,6 +539,37 @@ class SpecPathsTest(unittest.TestCase):
                 self.setUp()
                 self.assertEqual(self.other(body).returncode, 0, body)
 
+    def test_literal_backslash_at_end_of_reference_destination(self):
+        # GitHub GFM renders the bare trailing backslash as %5C (SP23).
+        for prefix in ("", "> ", "- "):
+            for suffix in ("", "  ", ' "title"'):
+                with self.subTest(prefix=prefix, suffix=suffix):
+                    self.setUp()
+                    result = self.other(prefix + "[r]: gone.md\\" + suffix + "\n\n[y][r]")
+                    self.assertEqual(result.returncode, 1, result.stderr)
+                    self.assertEqual(self.problems(result),
+                                     [f"{OTHER}:5: link to gone.md\\, which is not in the tree"])
+
+    def test_whitespace_is_not_a_reference_label(self):
+        # GitHub GFM shows this as a paragraph (SP25). The note retires its link.
+        for label in (" ", "  ", "\t"):
+            with self.subTest(label=label):
+                self.setUp()
+                result = self.other(f"[{label}]: x\n*(Superseded 2026-12-01: [a](gone.md))*")
+                self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.other("[ ]: x\n[y](gone.md)").returncode, 1)
+        self.assertEqual(self.other("[ r ]: gone.md\n[y][r]").returncode, 1)
+
+    def test_backslash_before_whitespace_in_a_link(self):
+        # GitHub GFM keeps the backslash before a title separator.
+        for space in (" ", "\t"):
+            for form in ('[r]: gone.md\\%s"title"\n[y][r]', '[y](gone.md\\%s"title")'):
+                with self.subTest(space=space, form=form):
+                    self.setUp()
+                    result = self.other(form % space)
+                    self.assertEqual(self.problems(result),
+                                     [f"{OTHER}:5: link to gone.md\\, which is not in the tree"])
+
     def test_a_link_target_may_hold_balanced_parentheses(self):
         # CommonMark balances the parentheses of a target, nested up to 32 deep.
         # Round 2 of the review found that one pair was read and a nested one

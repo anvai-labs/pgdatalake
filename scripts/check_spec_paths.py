@@ -67,20 +67,21 @@ TITLE = r"""(?:[ \t]+(?:"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|\((?:[^()\\]|\\.)*\)
 
 def destination(depth=32):
     """A link's destination without angle brackets, as in CommonMark: a run of characters
-    without whitespace, control characters or bare backslashes, in which a backslash escapes
-    the character after it and parentheses balance, nested up to `depth`. A `>` or a `<` after
-    the first character is part of it; the first character may not be `<`."""
+    without whitespace or control characters, in which parentheses balance, nested up to
+    `depth`. A `>` or a `<` after the first character is part of the destination.
+    The first character may not be `<`."""
     # Each level is one character, an escape, or a parenthesized run of the level below it,
     # so the pattern grows by one level per step. The level is embedded twice: once for the
     # first character, which may not be `<`, and once for the rest. As markdown-it reads it,
     # a bare destination ends at a space, at a control character or at 0x7f, and not at a
-    # `>` or a `<` after the first character; a backslash escapes the next character unless
-    # that is a space.
-    one = r"[^\x00-\x20\x7f()\\]|\\[^\x20]"
+    # `>` or a `<` after the first character. At the end of a destination, a backslash
+    # is literal. Do not consume the whitespace that may introduce a title.
+    backslash = r"\\(?:[^ \t]|(?=[ \t]|$))"
+    one = r"[^\x00-\x20\x7f()\\]|" + backslash
     level = one
     for _ in range(depth):
         level = one + r"|\((?:" + level + r")*\)"
-    first = r"[^\x00-\x20\x7f()<\\]|\\[^\x20]" + r"|\((?:" + level + r")*\)"
+    first = r"[^\x00-\x20\x7f()<\\]|" + backslash + r"|\((?:" + level + r")*\)"
     return r"(?:" + first + r")(?:" + level + r")*"
 
 
@@ -95,15 +96,17 @@ LINK = re.compile(r"\]\([ \t]*" + TARGET + TITLE + r"[ \t]*\)")
 # The definition of a reference-style link, read from its label: a line holds one at the
 # start of a block, past any indentation and block-quote and list markers. A label starting
 # "^" is a footnote.
-DEFINITION = re.compile(r"\[(?!\^)[^\]]+\]:[ \t]*" + TARGET + TITLE + r"[ \t]*$")
+# A label of only spaces and tabs is paragraph text, even before a colon.
+LABEL = r"\[(?!\^)(?![ \t]*\])[^\]]+\]"
+DEFINITION = re.compile(LABEL + r":[ \t]*" + TARGET + TITLE + r"[ \t]*$")
 # The start of a definition, its label and target: what stands past it when the definition
 # is not complete on the line, as when its title runs on to the next.
-DEFINITION_START = re.compile(r"\[(?!\^)[^\]]+\]:[ \t]*" + TARGET)
+DEFINITION_START = re.compile(LABEL + r":[ \t]*" + TARGET)
 # A definition whose target is on the next line, and the "(" that opens an
 # inline link: neither can be read one line at a time when its link runs on.
-DEFINITION_OPEN = re.compile(r"\[(?!\^)[^\]]+\]:[ \t]*$")
+DEFINITION_OPEN = re.compile(LABEL + r":[ \t]*$")
 # A label and its colon, as this check reads a label: up to the first "]".
-DEFINITION_LABEL = re.compile(r"\[(?!\^)[^\]]+\](?=:)")
+DEFINITION_LABEL = re.compile(LABEL + r"(?=:)")
 # A footnote definition: a label that begins with "^". GitHub ends a paragraph with such a line
 # wherever it stands and shows its text in a footnote; markdown-it-py reads a link reference
 # definition where a block starts, and text after a paragraph line.

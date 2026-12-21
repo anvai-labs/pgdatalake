@@ -5,7 +5,7 @@
   "cases": {
     "empty": {
       "reason": "A whitespace label starts no reference",
-      "status": "deferred",
+      "status": "promoted",
       "edits": [
         {
           "probe": "[ ]: x\n*(Superseded 2026-12-01: [a](gone.md))*",

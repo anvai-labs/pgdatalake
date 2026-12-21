@@ -5,7 +5,7 @@
   "cases": {
     "backslash": {
       "reason": "A final backslash is literal in a bare destination",
-      "status": "deferred",
+      "status": "promoted",
       "edits": [
         {
           "probe": "[r]: gone.md\\\n[y][r]",
