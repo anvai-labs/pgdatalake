@@ -1,7 +1,8 @@
 //! Observation only: every provider check runs, including checks inside either window.
+use super::ValidationMaxAge;
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, Weak};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 /// Counts for one observer. A hit is a successful probe inside a modeled
 /// window. A conflict is a confirmed refusal or generation change inside that window.
@@ -97,6 +98,9 @@ impl Drop for ProbeObservation {
 
 #[derive(Default)]
 struct Study {
+    policy: ValidationMaxAge,
+    selected_hits: u64,
+    selected_conflicts: u64,
     entries: BTreeMap<[u8; 32], Entry>,
     stats: ValidationAgeStats,
 }
@@ -105,10 +109,29 @@ struct Entry {
     tag: Arc<str>,
     len: u64,
     end: Instant,
-    anchors: [Option<Instant>; 2],
+    anchors: [Option<Instant>; 3],
 }
 
 impl ValidationAgeShadow {
+    /// Include one host-selected window alongside the two fixed reference windows.
+    #[must_use]
+    pub fn with_max_age(policy: ValidationMaxAge) -> Self {
+        Self(Arc::new(Mutex::new(Study {
+            policy,
+            ..Study::default()
+        })))
+    }
+
+    /// Observed hits and conflicts for the selected window.
+    #[must_use]
+    pub fn selected_stats(&self) -> (u64, u64) {
+        let state = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        (state.selected_hits, state.selected_conflicts)
+    }
+
     pub(super) fn downgrade(&self) -> WeakShadow {
         WeakShadow(Arc::downgrade(&self.0))
     }
@@ -135,7 +158,13 @@ impl ValidationAgeShadow {
             .0
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let Study { entries, stats } = &mut *study;
+        let Study {
+            entries,
+            stats,
+            policy,
+            selected_hits,
+            selected_conflicts,
+        } = &mut *study;
         stats.probes += 1;
         let verified = outcome == ProbeOutcome::Verified;
         stats.failures += u64::from(!verified);
@@ -144,7 +173,7 @@ impl ValidationAgeShadow {
         // no savings credit and discard both anchors until a serial success.
         if let Some(entry) = entries.get_mut(&id).filter(|entry| start < entry.end) {
             entry.end = entry.end.max(end);
-            entry.anchors = [None; 2];
+            entry.anchors = [None; 3];
             stats.overlaps += 1;
             return;
         }
@@ -156,23 +185,25 @@ impl ValidationAgeShadow {
             tag: tag.clone(),
             len,
             end,
-            anchors: [None; 2],
+            anchors: [None; 3],
         });
         if entry.len != len || entry.tag != *tag {
             entry.len = len;
             entry.tag = tag.clone();
-            entry.anchors = [None; 2];
+            entry.anchors = [None; 3];
         }
         entry.end = end;
         for (i, (seconds, hits, conflicts)) in [
             (300, &mut stats.hits_300s, &mut stats.conflicts_300s),
             (600, &mut stats.hits_600s, &mut stats.conflicts_600s),
+            (policy.seconds(), selected_hits, selected_conflicts),
         ]
         .into_iter()
         .enumerate()
         {
-            let valid = entry.anchors[i]
-                .is_some_and(|anchor| start.duration_since(anchor) < Duration::from_secs(seconds));
+            let valid = entry.anchors[i].is_some_and(|anchor| {
+                ValidationMaxAge::resolve(None, Some(seconds)).contains(anchor, start)
+            });
             if valid {
                 if verified {
                     *hits += 1;

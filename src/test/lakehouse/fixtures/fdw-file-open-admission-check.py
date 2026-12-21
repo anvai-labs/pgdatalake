@@ -116,7 +116,7 @@ def check_validation_age(sql, catalog, objects, data_paths, pin, expected):
         cold, first, repeat, reset, disabled = map(json.loads, lines[1:6:2] + lines[-2:])
         assert cold["probes"] == 0 and first["probes"] == len(data_paths), (cold, first)
         assert first["hits_300s"] == first["hits_600s"] == 0, first
-        assert repeat["hits_300s"] == repeat["hits_600s"] == first["probes"], repeat
+        assert repeat["hits_configured"] == repeat["hits_300s"] == repeat["hits_600s"] == first["probes"], repeat
         assert repeat["probes"] == 2 * first["probes"] == len(conditional), (repeat, conditional)
         assert set(conditional) == data_paths and repeat["failures"] == 0, repeat
         assert reset == cold and disabled == {}, (reset, disabled)
@@ -208,6 +208,11 @@ def check(args, directory):
             GRANT USAGE ON SCHEMA lakehouse TO batch;
         """)
         check_validation_age(sql, catalog, objects, data_paths, vector["table"]["snapshot_id"], expected)
+        age_setting = "SELECT setting FROM pg_settings WHERE name='lakehouse.validation_max_age';"
+        assert sql(age_setting + "SET lakehouse.validation_max_age='10min';" + age_setting +
+                   "BEGIN; SET LOCAL lakehouse.validation_max_age=0;" + age_setting +
+                   "COMMIT;" + age_setting + "RESET lakehouse.validation_max_age;" + age_setting,
+                   user="batch").splitlines() == ["300","600","0","600","300"]
         assert sql("SHOW lakehouse.validation_age_shadow") == "off"
         assert sql("SHOW lakehouse.validation_age_stats") == "{}"
         sql("SET lakehouse.validation_age_shadow=on", user="batch", error="42501")

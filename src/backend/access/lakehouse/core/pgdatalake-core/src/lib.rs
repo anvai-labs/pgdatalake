@@ -19,7 +19,8 @@ pub mod memory;
 pub use reuse::inventory::{InventoryCache, InventoryPolicy, InventoryStats};
 pub use reuse::ranges::{
     RangeWaitMeter, RangeWaitStats, ReaderCache, ValidationAgeShadow, ValidationAgeStats,
-    ValidationProbe,
+    ValidationGrant, ValidationMaxAge, ValidationProbe,
+    PG_DATALAKE_VALIDATION_MAX_AGE_DEFAULT_SECONDS,
 };
 pub mod catalog;
 pub mod ffi;

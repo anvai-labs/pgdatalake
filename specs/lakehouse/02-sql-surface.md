@@ -602,6 +602,17 @@ All GUCs are `PGC_SUSET`-or-lower with per-role overrides; storage credentials a
 | `lakehouse.agg_pullup` | On in the fork and in the stock PG19 package (stock default since 2026-12-17). Off restores the per-row SubPlan for A/B receipts. The aggregate pullup rewrites only this extension's foreign tables and, in the fork, its managed tables, and declines scans that may expand to inheritance children (a CTE body qualifies when it reads at least one of those tables and no other handler's foreign table, inheritance or partition parent, reference to another CTE, or function in FROM; local tables may join it); the same switch gates the count-existence rule, which in the fork also accepts managed tables. The extension library must be loaded before planning. The planner applies only validated shapes. [Rewrite registry](19-query-shape-taxonomy-and-cost-model.md#joined-input-extension-to-entry-1) |
 | `lakehouse.parallel_small_ranges` | Off in both builds. The FDW samples the setting at scan open. It selects bounded range overlap inside the shared Rust reader. [Range delivery](modules/02c-parquet-range-delivery.md#bounded-range-overlap) |
 
+### Validation max age
+
+`lakehouse.validation_max_age` is a user-settable duration in seconds.
+The shared reader supplies the 300-second default. For example,
+`SET LOCAL lakehouse.validation_max_age = '60s'` scopes a preference to
+a transaction and `RESET` restores the inherited value. Zero requests fresh
+validation. On ordinary PostgreSQL attachments, the age controls the
+configured window in the validation-age study. A new handle continues to
+check with the provider. With the study enabled, changing the age starts a
+new study. [Lease admission and host overrides](23-reader-reuse.md#host-validation-max-age).
+
 ## 6. Metadata views (`pg_lakehouse` schema)
 
 | View | Source | Notes |

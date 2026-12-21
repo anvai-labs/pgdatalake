@@ -47,7 +47,8 @@ ETag alone provides no cryptographic proof of content or publisher.
 3. Bind a private lease to each opened task, even with no owner, disabled
    retention or a full admission table. Refuse an unavailable declared
    length or scope. Keep validated ranges in a distinct namespace.
-   A matching warm candidate still needs the live conditional probe.
+   A matching warm candidate uses a live conditional probe unless its host
+   supplies the [bounded validation grant](#host-validation-max-age).
    A cold read goes straight to the demanded range with `If-Match`, even
    if another opener fills it meanwhile. Check each provider miss for one
    unambiguous 206, exact span, total length, body length and expected tag.
@@ -1399,8 +1400,48 @@ exceed 4,096 entries and increments `capacity_resets`. No keys, credentials
 or validators leave the observer. Hits are a counterfactual request count;
 query latency and charged dollars require separate measurements.
 
-**Serving decision.** Prefer a fixed 300-second maximum for a future
-qualified lease. Keep provider validation for current profiles. An Iceberg
+### Host validation max age
+
+The shared reader defines a **300-second fallback**. A host can set its own
+default, and an invocation can override that default. Zero requires a fresh
+provider check at each independent opening. The interval is non-sliding.
+Only a successful conditional body GET that verifies the expected strong
+validator and object length starts a new interval, anchored at dispatch.
+A cache hit and a catalog refresh leave it unchanged. At the boundary the
+proof is expired. A host grant's own expiry always caps reuse.
+
+A trusted Rust host gives the current caller a view with
+`ReaderCache::with_validation_grant` after authorizing the principal and
+enrollment. Use a new `ValidationGrant` for each principal and grant generation,
+set its deadline from the remaining authorized lifetime and deliver revocations
+through `revoke()`. The host must be authoritative for access over this
+interval or explicitly accept the corresponding revocation lag. Keep validating
+the caller through the recorded stream's authorization callback.
+Only a catalog-bound recorded S3 Parquet data read with an independently
+supplied per-file validator can use this view. The key binds its route,
+enrollment, credentials, table, snapshot, schema, object, length and expected
+validator. A different grant starts with an empty set of confirmations.
+A failed read retires the permission to skip checks. Missing bytes still
+come from the conditional origin. Neither data nor access grants are put in
+telemetry. Metadata, deletes, and the catalog's current-head policy retain
+their own checks.
+
+Rust and ProximaDB hosts can select `ValidationMaxAge::resolve(host, invocation)`.
+Embedded Python accepts `ReaderCache(..., validation_max_age=seconds)`,
+`cache.with_validation_max_age(seconds)`, and
+`cache.with_validation_grant(grant)`. The two view constructors share the byte
+budget. PostgreSQL exposes `lakehouse.validation_max_age` with ordinary
+system, role, session and transaction-local settings. Its default comes from
+the same core constant. The ordinary FDW and managed adapters have no
+host-issued data access lease. On them the setting selects the additional
+`hits_configured` and `conflicts_configured` window in the optional study;
+provider checks still run. A numeric preference alone never authorizes
+cross-statement data reuse.
+
+[Core policy and grant](../../src/backend/access/lakehouse/core/pgdatalake-core/src/reuse/validation_lease.rs) ·
+[SQL setting](02-sql-surface.md#validation-max-age)
+
+**Admission.** An Iceberg
 snapshot identifies its files; an enforced immutable namespace or trusted
 version binding establishes their identity across opens. Neither establishes
 that the next caller still has body-read access. Before omitting any probe,
@@ -1408,8 +1449,7 @@ require an explicit host grant for this object and principal, a grant
 generation and expiry, and either revocation delivery or a deployment policy
 that accepts the specified authorization lag. Bound reuse by the earlier of
 grant expiry and the fixed maximum age. A changed grant, scope, object or
-pin requires fresh admission. A zero identity-check frequency on immutable
-data must never disable the access check. Use 600 seconds only where the
+pin requires fresh admission. Use 600 seconds only where the
 grant contract allows it and observed revisit intervals justify it. Continue
 resolving the current catalog pointer under its own policy. The shadow
 counters never authorize a read.
@@ -1426,7 +1466,7 @@ reuse S1's assembled scan inventory as though it were S2's.
 On the current automatic S3 path, the first observation of qualified manifest
 bytes fetches the body. A later independent opening can still send a one-byte
 GET for that body. `reuse_metadata = off` turns off cross-statement metadata
-reuse and can fetch the full body again. A future fixed access lease would
+reuse and can fetch the full body again. A future manifest access lease would
 bound how long a successful access check may be reused. The Parquet shadow
 does not change any manifest request. The [append fixture](../../src/test/lakehouse/fixtures/reader-reuse-smoke.py)
 exercises a catalog commit that carries one manifest forward and adds another.
