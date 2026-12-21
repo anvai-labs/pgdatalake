@@ -48,7 +48,7 @@
   },
   "attach": "scripts/perf/tpcds/ddl.sql for the five tables: one server, endpoint and s3_endpoint on the server, credentials on the user mapping. ANALYZE of all five on each server before its measurements."
  },
- "method": "Per server, arm and query: EXPLAIN (FORMAT JSON, SUMMARY), then one EXPLAIN (ANALYZE, TIMING OFF) with statement_timeout 900 s; arms applied with SET LOCAL. 'nested_loops' lists every Nested Loop with its outer and inner nodes and their estimated rows; 'foreign_scans_a_rescan_rereads' names the foreign scans reached from the inner side without passing a Materialize, Memoize, Hash or Sort node or entering an InitPlan or SubPlan, which are the scans a rescan of the inner side executes again. That rule holds for loops without parameters, where a Sort under the inner side is set up to rewind, a Hash is single-batch and a hashed aggregate does not rerun its input; every nested loop in this receipt joins by a Join Filter without parameters, and none reaches a multi-batch Hash or a hashed aggregate. 'shape' shows each node with its role in its parent and its aggregate strategy, without costs. 'rows_returned' counts the LIMIT 100 result; results were not compared between builds. One sample per cell, run in this order on each server: defaults q14a, q14b, guard_off q14a, q14b, recorded_stats q14a, q14b (so the recorded_stats samples followed two 900 s cancellations); the query14 pairs below ran next on be3e89117b (ending 08:37:55 \u22120600, about half a minute after the last recorded_stats cell), then the 7a3a6ca31fd cells (08:45 to 09:15), then the query15 pairs (ending 09:38:30). The pairs repeat the defaults and recorded_stats cells of both queries.",
+ "method": "Per server, arm and query: EXPLAIN (FORMAT JSON, SUMMARY), then one EXPLAIN (ANALYZE, TIMING OFF) with statement_timeout 900 s; arms applied with SET LOCAL. 'nested_loops' lists every Nested Loop with its outer and inner nodes and their estimated rows; 'foreign_scans_a_rescan_rereads' names the foreign scans reached from the inner side without passing a Materialize, Memoize, Hash or Sort node or entering an InitPlan or SubPlan, which are the scans a rescan of the inner side executes again. That rule holds for loops without parameters, where a Sort under the inner side is set up to rewind, a Hash is single-batch and a hashed aggregate does not rerun its input; every nested loop in this receipt joins by a Join Filter without parameters, and none reaches a multi-batch Hash or a hashed aggregate. 'shape' shows each node with its role in its parent and its aggregate strategy, without costs. 'rows_returned' counts the LIMIT 100 result; results were not compared between builds. One sample per cell, run in this order on each server: defaults q14a, q14b, guard_off q14a, q14b, recorded_stats q14a, q14b (so the recorded_stats samples followed two 900 s cancellations); the query14 pairs below ran next on be3e89117b (from about 08:35:57 to 08:37:55 \u22120600), then the 7a3a6ca31fd cells (08:45 to 09:15), then the query15 pairs (ending 09:38:30). The pairs repeat the defaults and recorded_stats cells of both queries.",
  "builds": [
   {
    "build": "be3e89117b (lakehouse-dev, 2026-12-17) with one line changed: rustix declared for cfg(unix) in pgdatalake-core/Cargo.toml so the core builds on macOS (the Cargo.toml line of open PR #407)",
@@ -937,7 +937,35 @@
       ]
      }
     }
-   ]
+   ],
+   "artifact_under_test": {
+    "source_sha": "be3e89117be4cc7ec5198bc9d075e41ccd0622be",
+    "source_change": "The rustix dependency change described in build.",
+    "extension_version": "1.48",
+    "package_sha256": null
+   },
+   "defaults_input_rows": {
+    "scope": "Rows from the completed defaults arm for inputs corresponding to the guard_off joins. Both guard_off runs timed out. These counts do not measure work completed before cancellation.",
+    "query14": {
+     "gather_rows": {
+      "store": 878106,
+      "catalog": 464249,
+      "web": 230717
+     },
+     "item_cross_items_rows": 92954
+    },
+    "query15": {
+     "top_join_aggregate_rows_unordered": [
+      6565,
+      856
+     ],
+     "gather_rows": {
+      "this-year": 210171,
+      "last-year": 212626
+     },
+     "item_cross_items_rows": 92954
+    }
+   }
   },
   {
    "build": "7a3a6ca31fd (2026-12-04, the build \u00a711 item 5 names; contains #157, neither #281 nor #323)",
@@ -1255,7 +1283,13 @@
       "outcome": "statement_timeout at 900 s"
      }
     }
-   ]
+   ],
+   "artifact_under_test": {
+    "source_sha": "7a3a6ca31fd46acc22bc2cb6b5659773b5234170",
+    "source_change": "No change reported.",
+    "extension_version": "1.29",
+    "package_sha256": null
+   }
   }
  ],
  "pairs_at_be3e89117b_defaults_vs_recorded_stats": {
@@ -1336,5 +1370,9 @@
     "rows": 100
    }
   ]
+ },
+ "review_source": {
+  "url": "https://github.com/anvai-labs/pgdatalake/pull/408#pullrequestreview-6395338274",
+  "scope": "The reviewer reported the defaults input rows from EXPLAIN ANALYZE, the installed extension versions and the approximate query14 pair interval. The original libraries are unavailable and the review gives no package digests. A null package_sha256 means unknown."
  }
 }

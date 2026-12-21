@@ -625,3 +625,22 @@ and q15 first completed in about 97 s and 93 s in an attempt §12 places at
 if those completions are real neither #157 nor the guard explains them. This
 receipt tests neither that build nor that rig. Items 2 and 6 of §11 are
 still not recorded.
+
+**SF10 q14 evidence supplement · 2026-12-20**
+
+The final review of #408 recorded the input counts from the completed
+defaults arm on the modified `be3e89117b` build. The receipt cites that
+review under `review_source`. For the joins that became nested loops
+with the guard off, the corresponding Gather nodes returned 878,106
+store, 464,249 catalog and 230,717 web rows in q14a. In q14b they
+returned 210,171 rows for this year and 212,626 for last year.
+The `item` and `cross_items` join returned 92,954 rows against an
+estimate of 27 for the materialized input with the guard off. The two
+aggregates feeding q14b's top join returned 6,565 and 856 rows against
+estimates of one each.
+
+These counts show the scale of the inputs that the estimates missed.
+Both guard-off statements timed out, so the counts cannot tell us how
+many join filter evaluations ran before cancellation. The review gives
+extension versions 1.48 and 1.29 for the modified and older builds,
+respectively. The original library hashes remain unknown.
