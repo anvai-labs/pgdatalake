@@ -12,7 +12,66 @@ const MAX_STATS: usize = 10_001;
 /// A bounded diagnostic for small build domains, including their duplicates.
 pub const MAX_BUILD_KEYS: usize = 4096;
 
+/// Supply one frequency per distinct fact key, including a NULL bucket
+/// when present. The host must certify both inputs for the same query
+/// scope. Equality with an independent row total checks accounting only.
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct IntegerJoinCounts {
+    pub fact_rows: u64,
+    pub complete_counts: Vec<(Option<i64>, u64)>,
+    pub build_keys: Vec<Option<i64>>,
+}
+
+impl IntegerJoinCounts {
+    /// Count strict equality pairs before rounding to the host's float8.
+    #[must_use]
+    pub fn pairs(&self) -> Option<u128> {
+        if self.complete_counts.len() > MAX_STATS || self.build_keys.len() > MAX_BUILD_KEYS {
+            return None;
+        }
+        let mut frequencies = BTreeMap::new();
+        let mut total = 0_u64;
+        for &(key, count) in &self.complete_counts {
+            if count == 0 || frequencies.insert(key, count).is_some() {
+                return None;
+            }
+            total = total.checked_add(count)?;
+        }
+        if total != self.fact_rows {
+            return None;
+        }
+        // At most MAX_BUILD_KEYS copies of a u64 count fit in u128.
+        Some(
+            self.build_keys
+                .iter()
+                .flatten()
+                .filter_map(|key| frequencies.get(&Some(*key)))
+                .map(|&count| u128::from(count))
+                .sum(),
+        )
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+pub(crate) enum IntegerJoinEvidence {
+    Counts(IntegerJoinCounts),
+    Sample(IntegerJoinSample),
+}
+
+impl IntegerJoinEvidence {
+    #[allow(clippy::cast_precision_loss)] // The diagnostic SQL result is float8.
+    pub(crate) fn estimated_pairs(&self) -> Option<f64> {
+        match self {
+            Self::Counts(counts) => counts.pairs().map(|pairs| pairs as f64),
+            Self::Sample(sample) => sample.estimated_pairs(),
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct IntegerJoinSample {
     pub fact_rows: f64,
     pub null_fraction: f64,
@@ -110,6 +169,46 @@ impl IntegerJoinSample {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn complete_counts_validate_mass_and_multiplicity() {
+        let mut counts = IntegerJoinCounts {
+            fact_rows: u64::MAX,
+            complete_counts: vec![(Some(i64::MIN), u64::MAX)],
+            build_keys: vec![Some(i64::MIN); MAX_BUILD_KEYS],
+        };
+        assert_eq!(
+            counts.pairs(),
+            Some(u128::from(u64::MAX) * MAX_BUILD_KEYS as u128)
+        );
+        counts.build_keys.push(None);
+        assert_eq!(counts.pairs(), None);
+        counts.build_keys.clear();
+        counts.complete_counts.push((None, 1));
+        assert_eq!(counts.pairs(), None);
+        counts.fact_rows = 2;
+        for key in [Some(1), None] {
+            counts.complete_counts = vec![(key, 1), (key, 1)];
+            assert_eq!(counts.pairs(), None);
+        }
+        counts.complete_counts = vec![(Some(1), 2), (None, 0)];
+        assert_eq!(counts.pairs(), None);
+        counts.complete_counts = (0..=MAX_STATS)
+            .map(|k| (Some(i64::try_from(k).unwrap()), 1))
+            .collect();
+        counts.fact_rows = counts.complete_counts.len() as u64;
+        assert_eq!(counts.pairs(), None);
+        counts.complete_counts.clear();
+        counts.fact_rows = 0;
+        assert_eq!(counts.pairs(), Some(0));
+    }
+
+    #[test]
+    fn mixed_evidence_cannot_fall_back_to_a_sample() {
+        let mixed = r#"{"fact_rows":10,"complete_counts":[],"build_keys":[1],
+            "null_fraction":0,"common_keys":[1],"common_frequencies":[1],"histogram":[]}"#;
+        assert!(serde_json::from_str::<IntegerJoinEvidence>(mixed).is_err());
+    }
 
     fn sample(keys: &[Option<i64>]) -> IntegerJoinSample {
         IntegerJoinSample {
