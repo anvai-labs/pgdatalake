@@ -1108,6 +1108,75 @@ These timings cover explicit pins and a serial reader. Total object-store
 cost and the effect of an access lease require separate measurements.
 [Execution receipt, plan evidence and result identities](modules/fixtures/pinned-q99-membership.json).
 
+#### Sparse and skewed keys under concurrent reads
+
+On the same 8,192 live rows, one integer column had a single duplicated key
+and another had 768 rows sharing one key. Both columns spanned 0–8191.
+For the hot key, one discriminator cycled over seven values and a second
+assigned the same value to every row of that key. The two discriminators
+had identical value histograms over the table. The outer count was 2 for
+the sparse key, 668 for the mixed hot key and 0 for the single-value hot
+key. Every reader matched its independent DuckDB result.
+Each Iceberg v2 scan used snapshot 501 and applied a position delete.
+
+The stock PostgreSQL 19.0 FDW was preloaded on a disposable server. It used
+dynamic planning statistics, 4 MB `work_mem` per operation, hash memory
+multiplier 2, and zero parallel workers per gather. One or two independent
+backends executed the same query. Each arm received one warmup, followed
+by three cyclic timed batches. Times below are median (min–max) batch wall
+milliseconds, from the first client starting to the last returning its rows.
+All timed two-reader intervals overlapped. The spill column reports batch
+temporary-file bytes with `auto`, from isolated database counter deltas.
+
+| Key | Local stats | Readers | Off | Auto | Force | Auto plan | Auto spill (bytes) |
+|---|---|---:|---:|---:|---:|---|---:|
+| sparse | fresh | 1 | 14.2 (13.8–14.4) | 14.9 (14.4–15.8) | 13.8 (13.6–14.7) | pairs | 0 |
+| sparse | fresh | 2 | 22.5 (20.5–23.1) | 21.2 (21.2–24.4) | 21.4 (20.9–21.6) | pairs | 0 |
+| sparse | analyzed | 1 | 14.6 (14.6–14.8) | 14.1 (13.6–14.2) | 14.1 (12.5–14.5) | pairs | 0 |
+| sparse | analyzed | 2 | 20.7 (19.6–21.0) | 20.5 (19.6–21.3) | 18.9 (18.8–19.9) | pairs | 0 |
+| hot mixed | fresh | 1 | 170.8 (167.4–182.5) | 164.8 (162.5–172.4) | 15.0 (14.6–15.2) | pairs | 31,485,796 |
+| hot mixed | fresh | 2 | 183.3 (172.6–190.9) | 180.2 (174.6–186.4) | 23.3 (19.9–23.8) | pairs | 62,971,592 |
+| hot mixed | analyzed | 1 | 221.7 (214.0–221.9) | 14.0 (13.7–14.5) | 13.7 (13.2–14.1) | grouped | 0 |
+| hot mixed | analyzed | 2 | 232.1 (227.1–234.4) | 20.6 (20.5–20.8) | 18.9 (18.1–20.8) | grouped | 0 |
+| hot single | fresh | 1 | 27.9 (27.1–28.6) | 27.9 (27.7–30.1) | 11.3 (10.7–11.5) | pairs | 0 |
+| hot single | fresh | 2 | 33.4 (31.6–35.2) | 33.0 (32.6–33.4) | 15.7 (14.7–17.3) | pairs | 0 |
+| hot single | analyzed | 1 | 32.5 (32.5–32.6) | 11.4 (11.1–11.8) | 10.7 (10.5–12.4) | grouped | 0 |
+| hot single | analyzed | 2 | 36.5 (35.8–36.8) | 15.1 (14.2–15.4) | 15.2 (15.0–15.4) | grouped | 0 |
+
+On a fresh table, `auto` kept the pair join for all three geometries.
+With two readers on the mixed hot key, forcing grouping reduced median
+batch time from 180.2 to 23.3 ms and eliminated 62,971,592 bytes of spill.
+After `ANALYZE`, `auto` selected grouping on both hot-key queries.
+The single-value hot key produced no unequal pairs; even the original
+join spilled zero bytes. The sparse-key timing ranges do not establish
+a general crossover.
+
+For the mixed hot key, two pair-plan readers issued 36 object GETs and
+6 HEADs and received 204,318 object payload bytes. Two grouped readers
+issued 34 GETs and 4 HEADs and received 202,948 bytes. With the single-value
+control those counts were 28 GETs and 4 HEADs versus 26 GETs and 2 HEADs.
+All timed batches made one REST catalog GET per reader and zero object
+LISTs. These object counts include metadata, data and delete files.
+
+Keep automatic group selection opt-in. Row count and key bounds alone
+cannot distinguish the sparse and hot keys. Before adding a fresh-table
+fallback, test whether existing pin-matched key frequencies or paired
+statistics can estimate repeated comparisons and emitted unequal pairs
+separately. Charge any new planning read in the same execution ledger.
+
+The [runner](../../scripts/perf/grouped_membership_matrix.py) uses the
+repository’s local REST and object fixture at base commit `b3065271134`
+with the response meter added alongside this receipt. The stock module
+SHA-256 was `2ef2e33090802ffba762bca537fa575107ddbff0ea8fd7390822acca959a796b`.
+DuckDB 1.4.4 supplied the result oracle; PyArrow 20.0.0 and Avro 1.10.2
+wrote the fixture. Run the script with the stock installation’s `--bindir`,
+installed FDW `--module`, and a CSV `--output`. The
+[batch receipt](modules/fixtures/grouped-membership-contention.csv) records
+warmups, results, plans, elapsed times, client overlap, spill and requests.
+Object bytes count accepted response payloads. Cloud compute, storage,
+network and request charges are unpriced for this local process and fixture.
+
+
 ### Paired group estimates
 
 The number of distinct keys and the frequency of each value do not
