@@ -16,7 +16,7 @@ use parquet::arrow::ArrowWriter;
 use parquet::file::properties::WriterProperties;
 pub use policy::{inventory_target, WritePolicy};
 use std::fs::File;
-pub use stream::emit_batches;
+pub use stream::{emit_batches, emit_parquet};
 #[cfg(test)]
 mod tests;
 
@@ -50,6 +50,19 @@ struct OpenFile {
     stats: ColumnStats,
 }
 
+/// Provisional standalone file, without a table commit or manifest claim.
+pub struct ParquetFile {
+    pub spool: File,
+    pub rows: usize,
+    pub bytes: usize,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Target {
+    Iceberg,
+    Direct,
+}
+
 /// A closed provisional data file. The spool is ready to read from offset zero.
 pub struct Encoded {
     pub spool: File,
@@ -70,6 +83,7 @@ fn field_id(field: &arrow::datatypes::Field) -> Option<i64> {
 /// A host that already forms row groups may drive the same file encoder
 /// directly. The target schema must be bound before opening the stream.
 pub struct GroupWriter {
+    target: Target,
     schema: SchemaRef,
     policy: WritePolicy,
     previous: Option<(usize, usize)>,
@@ -79,18 +93,26 @@ pub struct GroupWriter {
 
 impl GroupWriter {
     pub fn new(schema: SchemaRef, policy: WritePolicy) -> Result<Self, String> {
+        Self::for_target(schema, policy, Target::Iceberg)
+    }
+
+    fn for_target(schema: SchemaRef, policy: WritePolicy, target: Target) -> Result<Self, String> {
         let mut ids = std::collections::BTreeSet::new();
         let mut names = std::collections::BTreeSet::new();
         let fields = schema.fields();
         if fields.is_empty() || fields.len() > 32768 {
             return Err("invalid Parquet column count".into());
         }
+        let require_ids = target == Target::Iceberg
+            || fields
+                .iter()
+                .any(|f| f.metadata().contains_key("PARQUET:field_id"));
         for field in fields {
-            if !field_id(field).is_some_and(|id| ids.insert(id))
-                || field.name().is_empty()
-                || !names.insert(field.name())
-            {
-                return Err("expected unique column names and positive Iceberg field IDs".into());
+            if field.name().is_empty() || !names.insert(field.name()) {
+                return Err("expected nonempty unique column names".into());
+            }
+            if require_ids && !field_id(field).is_some_and(|id| ids.insert(id)) {
+                return Err("expected unique positive field IDs on every column".into());
             }
             match field.data_type() {
                 DataType::Boolean
@@ -111,6 +133,7 @@ impl GroupWriter {
             }
         }
         Ok(Self {
+            target,
             schema,
             policy,
             previous: None,
@@ -185,7 +208,9 @@ impl GroupWriter {
         let f = self.open.as_mut().expect("opened above");
         f.writer.write(batch).map_err(|e| e.to_string())?;
         f.rows += batch.num_rows();
-        f.stats.observe(batch);
+        if self.target == Target::Iceberg {
+            f.stats.observe(batch);
+        }
         Ok(())
     }
 
@@ -216,10 +241,12 @@ impl GroupWriter {
         let mut f = self.open.take().expect("close a nonempty file");
         let payload = f.writer.bytes_written();
         let footer = f.writer.finish().map_err(|e| e.to_string())?;
-        for group in footer.row_groups() {
-            for (col, meta) in self.schema.fields().iter().zip(group.columns()) {
-                if let Some(id) = field_id(col) {
-                    *f.stats.column_sizes.entry(id).or_default() += meta.compressed_size();
+        if self.target == Target::Iceberg {
+            for group in footer.row_groups() {
+                for (col, meta) in self.schema.fields().iter().zip(group.columns()) {
+                    if let Some(id) = field_id(col) {
+                        *f.stats.column_sizes.entry(id).or_default() += meta.compressed_size();
+                    }
                 }
             }
         }

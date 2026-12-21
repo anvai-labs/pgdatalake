@@ -301,3 +301,16 @@ metrics. A synchronous receiver can stop the stream before another pull.
 An input, encoding or receiver error invalidates the entire attempt,
 including previously delivered files. The host tracks these objects for
 reconciliation. A spool proves neither upload nor authority to commit.
+
+## Direct Parquet output · 2026-12-21
+
+The explicit direct sink accepts flat Arrow schemas without field IDs.
+If supplied, require complete unique positive IDs and preserve them.
+Do not infer a table or invent IDs. Keep the existing Iceberg entry
+points strict, even on empty input. Reuse schema checks, group
+assembly, page geometry, compression, rollover and backpressure.
+A direct consumer receives a rewound file, length and row count.
+Only the table path needs Iceberg metric maps. A successful empty
+stream emits no files. Failure invalidates every provisional file.
+Publication and table visibility follow the [06e](06e-lake-io-transition.md)
+adapter contract.
