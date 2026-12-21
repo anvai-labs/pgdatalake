@@ -1648,6 +1648,15 @@ experiment changes no paths, rewrite eligibility or pruning decisions.
 Any planner integration requires validation before costing paths and
 must add no synchronous origin reads.
 
+The [SF10 date control][sf10-date-check] reproduced all 84 serial
+join estimates using the filtered date count from the plan and the
+full calendar size. An offline histogram reduced median Q-error for
+1998 but estimated zero for every catalog sales month. Verify that
+statistics cover the requested dates before considering this method.
+Keep sample gaps separate from evidence of an empty join.
+
+[sf10-date-check]: modules/fixtures/sf10-gap/date-coverage.md
+
 The q4 profile (2026-11-26, both hardware profiles) exposed family E at its
 root: every un-ANALYZEd foreign table planned as core's rows=1000 default
 (costsize.c set_foreign_size_estimates), so the six-way `year_total` CTE

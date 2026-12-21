@@ -549,7 +549,11 @@ On the [shared SF10 pins](fixtures/sf10-gap/q82-distinct.md), refreshing
 the store ticket and item counts on both sides changed the dynamic
 store group estimate from 3,017 to 39,064. The actual count was
 4,830,296. The upstream sales and date join estimate stayed fixed
-within each statistics source. Check filtered date coverage next.
+within each statistics source. The [date coverage control][date-join]
+found a large gap in sampled catalog sale dates. Check file coverage
+before using a sample to estimate overlap.
+
+[date-join]: fixtures/sf10-gap/date-coverage.md
 
 
 The [scoped ANALYZE controls](fixtures/sf10-gap/pinned-plan-controls.md)

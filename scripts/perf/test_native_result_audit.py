@@ -7,6 +7,7 @@ import hashlib
 import json
 import math
 from pathlib import Path
+from statistics import median
 import unittest
 import zipfile
 
@@ -484,6 +485,106 @@ class NativeResultAuditTest(unittest.TestCase):
                 self.assertEqual(date["Plan Rows"], date_rows)
                 self.assertEqual(anti["Join Type"], "Right Anti")
                 self.assertEqual((anti["Plan Rows"], store["Plan Rows"]), expected)
+
+    def test_date_coverage(self):
+        gap = HOTSPOTS.parent / "sf10-gap"
+        with zipfile.ZipFile(gap / "date-coverage.zip") as archive:
+            data = json.loads(archive.read("receipt.json"))
+        self.assertEqual(data["sql_sha256"], sql_hash(82))
+        self.assertEqual(data["settings"]["max_parallel_workers_per_gather"], "0")
+        pins = read_json(HOTSPOTS / "managed-projection-screen-sf10.json")["pins"]
+        for table, pair in data["pins"].items():
+            self.assertEqual(pair, [pins[table]["uuid"], pins[table]["pin"]])
+        self.assertEqual(data["calendar"]["rows"][:2], [73049, 73049])
+        self.assertEqual(set(data["facts"]), {"store_sales", "catalog_sales", "web_sales"})
+        self.assertEqual(set(data["pins"]), set(data["facts"]) | {"date_dim"})
+        self.assertEqual(data["inputs"].keys(), data["pins"].keys())
+        self.assertEqual(data["inputs"]["date_dim"]["fields"], {
+            "d_date_sk": [1, "long"], "d_year": [7, "long"], "d_moy": [9, "long"]})
+        for table, meta in data["inputs"].items():
+            self.assertEqual(meta["deletes"], 0)
+            self.assertEqual(meta["schema_id"], pins[table]["schema_id"])
+
+        dates = data["dates"]["rows"]
+        self.assertEqual(len(dates), len({k for k, _, _ in dates}))
+        periods = [(1995, 0), *[(1998, m) for m in range(13)]]
+        expected = []
+        for table in ("store_sales", "web_sales", "catalog_sales"):
+            fact = data["facts"][table]
+            key = fact["key"]
+            self.assertEqual(data["inputs"][table]["fields"], {key: [1, "long"]})
+            counts = dict(fact["counts"]["rows"])
+            self.assertEqual(sum(counts.values()), data["inputs"][table]["total-records"])
+            stats = fact["statistics"]
+            histogram = self.date_frequencies(stats)
+            nonnull = {"dynamic": sum(n for k, n in counts.items() if k is not None),
+                       "recorded": stats["tuples"] * (1 - stats["null"])}
+            if table == "catalog_sales":
+                self.assertEqual(stats["nd"], 105)
+                self.assertEqual(len(counts.keys() - {None}), 1835)
+                self.assertEqual(min(stats["mcv"] + stats["bounds"]), 2451400)
+            for year, month in periods:
+                period = f"{year}-{month:02}"
+                selected = {k for k, y, m in dates if y == year and (not month or m == month)}
+                self.assertEqual(selected, set(range(min(selected), max(selected) + 1)))
+                actual = sum(counts.get(k, 0) for k in selected)
+                joined = sum(n for y, m, n in fact["joined"]["rows"]
+                             if y == year and (not month or m == month))
+                self.assertEqual(actual, joined)
+                estimates = []
+                for mode in ("dynamic", "recorded"):
+                    record = fact["plans"][mode][period]
+                    predicate = f"d_year={year}" + (f" AND d_moy={month}" if month else "")
+                    self.assertEqual(record["sql"], f"SELECT {key} FROM {table} JOIN date_dim "
+                                     f"ON {key}=d_date_sk WHERE {predicate}")
+                    plan = record["plan"]
+                    self.assertEqual(plan["Join Type"], "Inner")
+                    self.assertFalse(plan["Parallel Aware"])
+                    calendar = plan["Plans"][1]["Plans"][0]
+                    self.assertEqual(calendar["Relation Name"], "date_dim")
+                    estimate = nonnull[mode] * calendar["Plan Rows"] / 73049
+                    self.assertEqual(plan["Plan Rows"], round(estimate))
+                    estimates.append(plan["Plan Rows"])
+                mass = math.fsum(histogram[k] for k in selected)
+                predicted = round(mass * fact["statistics"]["tuples"])
+                if table == "catalog_sales" and year == 1998:
+                    self.assertGreater(actual, 0)
+                    self.assertEqual(predicted, 0)
+                expected.append([table, period, len(selected), len(selected.intersection(counts)),
+                                 actual, *estimates, predicted])
+        with (gap / "date-coverage.csv").open() as source:
+            reader = csv.reader(source)
+            self.assertEqual(next(reader), ["table", "period", "dates", "active", "actual",
+                                            "dynamic", "recorded", "histogram"])
+            self.assertEqual(list(reader), [list(map(str, row)) for row in expected])
+
+        controls = [r for r in expected if r[1] == "1995-00"]
+        self.assertEqual([(r[4], r[7]) for r in controls], [(0, 0)] * 3)
+        for yearly, summary in (
+            (True, [(39.61, 39.82), (39.57, 39.85), (1.02, math.inf)]),
+            (False, [(23.97, 80.05), (23.97, 80.05), (1.09, math.inf)]),
+        ):
+            cases = [r for r in expected if r[1].startswith("1998")
+                     and r[1].endswith("-00") == yearly]
+            self.assertTrue(all(r[4] > 0 for r in cases))
+            for column, pair in enumerate(summary, 5):
+                errors = [max(r[4] / r[column], r[column] / r[4]) if r[column] else math.inf
+                          for r in cases]
+                self.assertEqual((round(median(errors), 2), round(max(errors), 2)), pair)
+
+    def date_frequencies(self, stats):
+        common = dict(zip(stats["mcv"] or [], stats["freq"] or []))
+        bounds = stats["bounds"]
+        per_bin = (1 - stats["null"] - sum(common.values())) / (len(bounds) - 1)
+        weights = Counter(common)
+        self.assertLessEqual(bounds[-1] - bounds[0], 73049)
+        for low, high in zip(bounds, bounds[1:]):
+            keys = set(range(low, high + 1)) - common.keys()
+            self.assertTrue(keys)
+            for key in keys:
+                weights[key] += per_bin / len(keys)
+        self.assertAlmostEqual(sum(weights.values()) + stats["null"], 1)
+        return weights
 
     def test_lakekeeper_results(self):
         for scale, query, expected in (("sf1", 22, []), ("sf10", 35, [(Decimal("241680.96"),)])):
