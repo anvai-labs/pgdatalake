@@ -35,7 +35,7 @@ scan_local(host, run, directory=directory_granted_to_worker,
            on_batch=consume_arrow_batch)
 ```
 
-Both `scan_local` and `scan_glue` accept `decode_batch_rows` as a keyword.
+Both `scan_local` and `scan_glue` take `decode_batch_rows` inside `ReadPreferences`.
 Omit it or use `None` for the shared default of 1,024 rows. The Rust reader
 accepts integers from 1,024 through 131,072. Try `decode_batch_rows=65536`
 on a full scan of narrow primitive columns to reduce Python callbacks.
@@ -45,7 +45,7 @@ variable-width, nested or missing fields. Expect smaller batches at file
 tails and after filtering. Retained-byte limits still apply. Measure S3
 requests separately because larger pulls can increase range traffic.
 
-Both functions also accept `read_window_growth`. Omit it or pass `None` to inherit the
+Set `window_growth` on the same profile. Omit it or pass `None` to inherit the
 shared reader default, currently `budgeted`. Pass `off`, `on`, `auto`,
 `budgeted` or `bulk` to override one call. The policy is independent of
 `decode_batch_rows`: the first controls bounded Parquet range growth, while
@@ -58,6 +58,32 @@ file, so size host memory for both budgets. The PostgreSQL memory-budget
 admission policy is separate.
 
 The directory grant covers an immutable Iceberg graph. The host obtains its metadata SHA-256 from the publisher before the job. A generation callback returns the currently authorized integer or `None`. Each pull checks the grant. A callback exception stops delivery. The worker owns its sink policy if a later pull fails after a successful batch.
+
+## Share a scan profile
+
+Use the same optional `read_preferences` keyword on `scan_local` and
+`scan_glue`. Inspect the installed reader before choosing overrides.
+
+```python
+from pgdatalake_embedded import ReadPreferences, read_capabilities
+
+caps = read_capabilities()
+print(caps["fields"], caps["defaults"])
+hints = ReadPreferences(window_growth="bulk", coalescing=False,
+                        range_prefetch_concurrency=2, group_gap_bytes=0,
+                        decode_batch_rows=2048)
+print(hints.resolved())
+# scan_local(..., read_preferences=hints)
+# scan_glue(..., read_preferences=hints)
+```
+
+Omit a field or use `None` to inherit. Explicit zero and false survive.
+Use `read_preferences` for all seven hints. The pre-release standalone
+keywords `read_window_growth` and `decode_batch_rows` have been removed.
+Preview assumes
+interruptible reads. It does no I/O. A width of two applies to eligible
+prefetch within one file. Separate small-range and host admission limits
+still apply.
 
 ## Measuring candidate rows
 

@@ -3,7 +3,9 @@
 **2026-12-21 · Design target.** Controllers describe intent and grant
 resources. Anvai Lake I/O chooses local physical work. The host schedules
 the result. A change in transfer strategy must leave ownership of visible
-rows unchanged. This document adds no runtime flag, wire type or service.
+rows unchanged. The [v1 profile](#first-boundary--physical-preferences-v1)
+implements the preference handoff. The parent scheduling rules below
+remain a design target.
 
 The [current file tile](02d-embedded-published-reader.md#file-tiles-for-host-scheduling)
 is the unit a prepared published plan can hand to a host. The
@@ -184,7 +186,7 @@ policy selector.
 | Controller | Existing seam | Target exposure and verification |
 |---|---|---|
 | Fork and stock PostgreSQL | GUC snapshot, scan ABI and host admission | Both packages translate once. Parallel workers consume the same settings with their own authorized handles. Test SET LOCAL rollback and zero-worker fallback. Keep the managed cut separate. |
-| Rust and embedded Python | Prepared plan or recorded run, optional owner and cancellation | Use Rust partial preferences. Add optional keyword fields only where a binding lacks them. Test omission, explicit false, zero, early close and a retained Arrow batch. No daemon required. |
+| Rust and embedded Python | Prepared plan or recorded run, optional owner and cancellation | Use Rust partial preferences. Expose one optional profile. Test omission, explicit false, zero, early close and a retained Arrow batch. No daemon required. |
 | ProximaDB | Pinned adapter, typed filter, native or DataFusion consumer | Bind the same partial preferences at query open. Forward residuals and resource grants. Test the exact dependency revision before promoting it. Never duplicate byte scoring in either engine. |
 | Hosted or distributed controller | Host assignment and live authority ports | Negotiate semantics and limits at admission. Keep credentials, private cache keys and process-local pointers outside tickets. Verify the same scan locally before remote qualification. |
 
@@ -262,3 +264,74 @@ separate from reader completion.
    first batch, total elapsed, physical attempts, useful and extra bytes,
    spill, peak credits, recovery and [cost](08b-io-cost.md). Separate cold,
    warm and mixed demand. Local replay cannot qualify multiple machines.
+
+## First boundary · physical preferences v1
+
+2026-12-21 · The first implementation carries preferences only. Keep mandatory
+limits, grants, cancellation, predicate evidence, storage identity and
+cache ownership out of the record. No field implies a right to read.
+Anvai Lake I/O validates a versioned sparse record and resolves it
+through the existing [preference order](02e-read-window-policy.md#physical-read-preferences-2026-12-21).
+Reject unknown revisions, fields, duplicate keys, invalid types and
+out-of-range values on this new boundary. Retain the existing fallback
+behavior of direct Rust builders and the C ABI.
+
+Use the Rust field names. A record has integer `version` 1 and optional
+`window_growth`, `decode_batch_rows`, `coalescing`,
+`parallel_small_ranges`, `range_prefetch_concurrency`, `group_gap_bytes`
+and `whole_group_threshold_bps`. Omit absent preferences. Preserve
+explicit false, zero and Off. A controller can inspect supported values
+and preview effective settings for an interruptible file. Preview
+never performs I/O or promises delivery.
+
+```text
+Rust builder       Python local / Glue        PostgreSQL GUCs
+     |                sparse v1               |
+     +-----------------------+-----------------------+
+                             |
+               ReadPreferences.resolve(true)
+                             |
+             worker snapshot (complete v1 in DSM)
+                             |
+          file open rechecks actual interrupt support
+                             |
+         demand + evidence + admission -> range plan
+```
+
+Only PostgreSQL uses the DSM step. Rust and Python pass intent
+directly to file open. For example, an inherited coalescing choice
+follows the final growth mode. Explicit false wins even with bulk.
+A worker with no interruption path uses Off and serial reads for that
+file. The next worker still receives the original choices.
+
+`ReadProfileV1::capabilities()` describes the installed Rust reader.
+`defaults` is a complete versioned snapshot for interruptible reads.
+`fields` names the supported hints with their enum choices or numeric
+bounds and units. Scope and advisory status apply to all entries.
+A v1 input must be an object with named fields. Null, positional
+arrays and an unknown hard limit fail before dispatch. There is no
+downgrade negotiation in v1.
+
+* **PostgreSQL.** A same-build leader carries the scan's resolved
+  preferences with its immutable assignment. Import must validate the
+  complete record before opening storage. Re-evaluate interruptibility
+  on each worker. Do not transport a cache entry or grant. Keep both
+  PostgreSQL packages on the same export and import functions.
+* **Python.** Local and Glue scans accept a sparse `ReadPreferences`
+  object per call. Use one keyword, `read_preferences`. None inherits.
+  Remove the standalone growth and decode keywords. Pass intent through
+  the same Rust parser before authorization or provider access.
+* **Other Rust hosts.** Keep the existing typed builder. New bindings
+  can consume the checked record without reimplementing defaults.
+  A downstream executable must update its pin before claiming support.
+
+The versioned record does not implement distributed delegation of
+ceilings, create a persistent wire format for plans or alter a file
+tile's identity. These remain separate qualification gates.
+
+## Superseded
+
+2026-12-21 · The design-only statement “This document adds no runtime
+flag, wire type or service” preceded the v1 preference record. The
+handoff now needs a checked revision so a worker can reject incomplete
+assignments. No daemon or additional PostgreSQL setting is required.

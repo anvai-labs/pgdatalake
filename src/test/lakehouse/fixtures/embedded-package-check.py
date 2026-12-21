@@ -237,19 +237,20 @@ def read(root, published_root, pointer):
     assert not package.InventoryCache(max_bytes=0).enabled
 
     inherited = binding()
-    assert "read_window_growth" not in inherited
-    assert "read_window_growth" not in binding(read_window_growth=None)
+    assert "read_preferences" not in inherited
+    assert "read_preferences" not in binding(read_preferences=None)
     for mode in ("off", "on", "auto", "budgeted", "bulk"):
-        assert binding(read_window_growth=mode)["read_window_growth"] == mode
+        assert binding(read_preferences=package.ReadPreferences(window_growth=mode))["read_preferences"] == {
+            "version": 1, "window_growth": mode}
 
     assert scan(lambda: 7, batches.append) is None
     receipt = exact_score_receipt(run, batches)
     for mode in ("off", "on", "auto", "budgeted", "bulk"):
         full = []
-        scan(lambda: 7, full.append, read_window_growth=mode)
+        scan(lambda: 7, full.append, read_preferences=package.ReadPreferences(window_growth=mode))
         assert exact_score_receipt(run, full) == receipt
     try:
-        scan(lambda: 7, full.append, read_window_growth="unknown")
+        scan(lambda: 7, full.append, read_preferences=package.ReadPreferences(window_growth="unknown"))
     except ValueError:
         pass
     else:

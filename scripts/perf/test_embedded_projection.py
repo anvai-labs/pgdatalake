@@ -20,11 +20,10 @@ class ProjectionTests(unittest.TestCase):
                 demo.embedded(pin, 7, sink=lambda stream: stream(None), decode_batch_rows=target)
                 reader.scan_local.assert_called_once()
                 options = reader.scan_local.call_args.kwargs
-                self.assertEqual(options.get("read_window_growth"), "off")
-                if target is None:
-                    self.assertNotIn("decode_batch_rows", options)
-                else:
-                    self.assertEqual(options["decode_batch_rows"], target)
+                reader.ReadPreferences.assert_called_once_with(window_growth="off", decode_batch_rows=target)
+                self.assertIs(options["read_preferences"], reader.ReadPreferences.return_value)
+                self.assertNotIn("decode_batch_rows", options)
+                self.assertNotIn("read_window_growth", options)
 
     def test_pin_requires_exact_bytes_and_current_identity(self):
         with tempfile.TemporaryDirectory() as tmp:
