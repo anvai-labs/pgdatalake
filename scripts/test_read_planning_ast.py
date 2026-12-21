@@ -301,6 +301,29 @@ class ReadPlanningAstTest(unittest.TestCase):
                         f'{{ tweak(&{expression}); }}\n')
                 self.assertEqual(self.check('managed_scan.c', MANAGED + tail), [])
 
+    def test_compound_literals_cannot_supply_model_costs(self):
+        for face, source, rel in (('managed_scan.c', MANAGED, 'rel'), ('fdw_plan.c', FDW, 'baserel')):
+            args = f', {rel}, cost, &shape)'
+            self.assertIn(args, source)
+            for prelude, expression in (
+                    ('', '(LakehouseReadCost){0, 1}'),
+                    ('#define COST_LITERAL(type) ((type){0, 1})\n', 'COST_LITERAL(LakehouseReadCost)'),
+                    ('', '((Alias){ .total_cost = 1 })'),
+                    ('struct LakehouseReadCost;\n', '(LakehouseReadCost){0, 1}')):
+                with self.subTest(face=face, prelude=prelude, expression=expression):
+                    mutated = source.replace('#include "read_planning.h"', '#include "read_planning.h"\n'
+                                             'typedef LakehouseReadCost Alias;').replace(
+                        args, f', {rel}, {expression}, &shape)')
+                    self.assert_flagged(self.check(face, prelude + mutated),
+                                        'constructs a LakehouseReadCost compound literal [ast]')
+
+    def test_unrelated_compound_literal_is_not_a_model_cost(self):
+        tail = ('\nvoid\nprobe(void)\n{\n struct LakehouseReadCost { Cost total_cost; };\n'
+                ' (void) (struct LakehouseReadCost){0};\n}\n')
+        for face, source in (('managed_scan.c', MANAGED), ('fdw_plan.c', FDW)):
+            with self.subTest(face=face):
+                self.assertEqual(self.check(face, source + tail), [])
+
     def test_faithful_spellings_stay_clean(self):
         # Spellings the lexical guard trades against: real calls through
         # wrappers, grouping and typedef shadows must pass here.
