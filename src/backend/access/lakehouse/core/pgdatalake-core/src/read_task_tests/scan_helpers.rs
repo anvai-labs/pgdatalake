@@ -693,3 +693,30 @@ fn a_filtered_file_does_not_enable_speculative_opens() {
     }
     assert!(matches!(pool.next_interruptible(|| false), Ok(Pull::End)));
 }
+
+#[test]
+fn helper_snapshots_keep_both_delete_kinds_after_session_exit_and_cancel_independently() {
+    let mut objects = fixture_objects(Some(7));
+    add_position_delete(&mut objects, 1);
+    let fixture = SignedFixture::new(objects, ProviderResponse::Available);
+    let read = fixture.plan(None).prepare_managed().unwrap();
+    let cancelled = ReadCancellation::default();
+    let options = ReadTaskOptions::default();
+    let first = HelperPlan::new(&read, &["score"], options, cancelled.clone()).unwrap();
+    let second = HelperPlan::new(&read, &["score"], options, ReadCancellation::default()).unwrap();
+    cancelled.cancel();
+    let mut serial = read.open_task(0, &["score"], options).unwrap();
+    let reference = serial.next_batch().unwrap().unwrap();
+    assert_eq!(reference.live_idx, [2]);
+    drop(serial);
+    drop(read);
+    assert!(matches!(
+        first.run_file(0, |_| panic!("cancelled scan emitted rows")),
+        Err(UnitError::Cancelled)
+    ));
+    drop(first);
+    let batches = collect(second, 0);
+    assert_eq!(batches.len(), 1);
+    assert_eq!(batches[0].live_idx, reference.live_idx);
+    assert_eq!(batches[0].start_abs, reference.start_abs);
+}

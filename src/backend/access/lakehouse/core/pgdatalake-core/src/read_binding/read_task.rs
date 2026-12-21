@@ -17,6 +17,8 @@ use crate::scan::{load_row_deletes_with_root, ScanPlan, ScanPredicate};
 use crate::storage::ReadInterruptProbe;
 use crate::storage::{ReadCancellation, S3Options, StorageError, StorageIo};
 use std::collections::BTreeMap;
+#[cfg(feature = "host-integration")]
+use std::sync::Arc;
 
 struct TaskScope {
     /// Only the recorded-run reader sets this. Never exported to SQL workers.
@@ -35,6 +37,13 @@ struct TaskScope {
     dropped: IcebergFields,
 }
 
+/// One admission determines both the file indexes and their delete membership.
+/// Keep the root, credentials and cancellation state outside the shared data.
+struct ReadInventory {
+    plan: ScanPlan,
+    deletes: LoadedDeletes,
+}
+
 /// The file inventory and delete membership for one authorized scan.
 /// Task indexes refer only to this plan; each open has its own decoder and windows.
 pub(crate) struct PreparedReadPlan {
@@ -43,13 +52,17 @@ pub(crate) struct PreparedReadPlan {
     // Never export eligibility to workers.
     #[cfg(feature = "host-integration")]
     pub(super) direct_managed: bool,
-    plan: ScanPlan,
+    // A helper needs its own root. Standalone tiles already share the entire
+    // prepared plan and need no extra allocation for the inventory.
+    #[cfg(feature = "host-integration")]
+    inventory: Arc<ReadInventory>,
+    #[cfg(not(feature = "host-integration"))]
+    inventory: ReadInventory,
     schema: Schema,
     scope: Option<TaskScope>,
     s3: S3Options,
     predicate: Option<ScanPredicate>,
     guarded_row_groups: Option<ScanPredicate>,
-    deletes: LoadedDeletes,
     /// What the plan's files open under: a handle per object, the statement's
     /// handle for a legacy scan planned inside a scope, or the bound scan's
     /// own handle (spec 23 §4).
@@ -187,13 +200,13 @@ impl PreparedReadPlan {
         {
             return None;
         }
-        // One owned copy per pool keeps the session available for serial
-        // fallback and task identity. Workers share the copy.
+        // Keep the caller available for serial fallback. The two roots can
+        // be interrupted independently while indexing the same files.
         let mut root = scope.root.clone();
         root.interrupt = Some(ReadInterrupt::Token(token.clone()));
         Some(Self {
             direct_managed: false,
-            plan: self.plan.clone(),
+            inventory: Arc::clone(&self.inventory),
             schema: self.schema.clone(),
             scope: Some(TaskScope {
                 recorded_cache: None,
@@ -206,7 +219,6 @@ impl PreparedReadPlan {
             s3: self.s3.clone(),
             predicate: self.predicate.clone(),
             guarded_row_groups: self.guarded_row_groups.clone(),
-            deletes: self.deletes.clone(),
             authority: self.authority.clone(),
             skip_file_head: self.skip_file_head,
             static_data_grant: false,
@@ -273,7 +285,7 @@ impl PreparedReadPlan {
         };
         self.static_data_grant
             && self.skip_file_head
-            && self.plan.tasks.iter().any(|task| {
+            && self.plan().tasks.iter().any(|task| {
                 let file = &task.entry.data_file;
                 file.file_size_in_bytes >= 8
                     && file.file_format.eq_ignore_ascii_case("parquet")
@@ -296,7 +308,7 @@ impl PreparedReadPlan {
     /// own with `set_s3_credentials`.
     pub(crate) fn to_export(&self) -> PlanExport {
         PlanExport {
-            plan: self.plan.clone(),
+            plan: self.plan().clone(),
             schema: self.schema.clone(),
             s3: self.s3.clone(),
             predicate: self.predicate.clone(),
@@ -311,7 +323,7 @@ impl PreparedReadPlan {
                 .scope
                 .as_ref()
                 .map_or_else(Default::default, |s| s.dropped.clone()),
-            deletes: self.deletes.clone(),
+            deletes: self.inventory.deletes.clone(),
             skip_file_head: self.skip_file_head,
             worker_bucket: match &self.authority {
                 ReadAuthority::Shared { bucket, .. } if self.static_data_grant => {
@@ -369,8 +381,8 @@ impl PreparedReadPlan {
         {
             return None;
         }
-        let first = &self.plan.tasks.first()?.entry.data_file.file_path;
-        if !self.plan.tasks.iter().all(|task| {
+        let first = &self.plan().tasks.first()?.entry.data_file.file_path;
+        if !self.plan().tasks.iter().all(|task| {
             matches!(parse_location(&task.entry.data_file.file_path),
                 Ok(Location::S3 { bucket: seen, key }) if seen == bucket && !key.is_empty())
         }) {
@@ -412,13 +424,15 @@ impl PreparedReadPlan {
             .validate_task_readers(scope.is_some())
             .map_err(|e| e.1)?;
         Ok(Self {
-            plan: e.plan,
+            inventory: Arc::new(ReadInventory {
+                plan: e.plan,
+                deletes: e.deletes,
+            }),
             schema: e.schema,
             scope,
             s3: e.s3,
             predicate: e.predicate,
             guarded_row_groups: e.guarded_row_groups,
-            deletes: e.deletes,
             authority: ReadAuthority::PerOpen,
             static_data_grant: false,
             #[cfg(feature = "host-integration")]
@@ -451,14 +465,16 @@ impl PreparedReadPlan {
             &authority,
             skip_file_head,
         )?;
+        let inventory = ReadInventory { plan, deletes };
+        #[cfg(feature = "host-integration")]
+        let inventory = Arc::new(inventory);
         Ok(Self {
-            plan,
+            inventory,
             schema,
             scope,
             s3,
             predicate,
             guarded_row_groups: None,
-            deletes,
             #[cfg(feature = "host-integration")]
             static_data_grant: false,
             #[cfg(feature = "host-integration")]
@@ -501,14 +517,14 @@ impl PreparedReadPlan {
             .ok_or_else(|| {
                 StorageError::Config("join bound requires a matching Iceberg long field".into())
             })?;
-        let before = self.plan.tasks.len();
+        let before = self.plan().tasks.len();
         if let Some(hint) = domain.pruning_predicate(&field.name) {
             self.restrict_coverage(hint, cancellation)?;
         }
         Ok(crate::published_reader::JoinPruningStats {
             build_non_null_keys: domain.keys,
             files_considered: before,
-            files_selected: self.plan.tasks.len(),
+            files_selected: self.plan().tasks.len(),
         })
     }
 
@@ -518,26 +534,34 @@ impl PreparedReadPlan {
         hint: ScanPredicate,
         cancellation: &ReadCancellation,
     ) -> Result<(), StorageError> {
-        let before = self.plan.tasks.len();
+        // Never renumber another active plan's tasks or clone the inventory
+        // on a late filter. Coverage is decided before issuing tiles.
+        #[cfg(feature = "host-integration")]
+        let inventory = Arc::get_mut(&mut self.inventory)
+            .ok_or_else(|| StorageError::Config("cannot prune a shared read inventory".into()))?;
+        #[cfg(not(feature = "host-integration"))]
+        let inventory = &mut self.inventory;
+        let plan = &mut inventory.plan;
+        let before = plan.tasks.len();
         let mut selected = 0;
         let mut rows: i64 = 0;
         for index in 0..before {
             if index % 128 == 0 {
                 cancellation.check()?;
             }
-            let file = &self.plan.tasks[index].entry.data_file;
-            if self.plan.may_match(index, &self.schema, &hint) {
+            let file = &plan.tasks[index].entry.data_file;
+            if plan.may_match(index, &self.schema, &hint) {
                 rows = rows.checked_add(file.record_count).ok_or_else(|| {
                     StorageError::Config("selected file row count overflow".into())
                 })?;
-                self.plan.tasks.swap(selected, index);
+                plan.tasks.swap(selected, index);
                 selected += 1;
             }
         }
-        self.plan.tasks.truncate(selected);
-        self.plan.data_files = selected;
-        self.plan.total_rows = rows;
-        self.plan.files_after_pruning -= before - self.plan.data_files;
+        plan.tasks.truncate(selected);
+        plan.data_files = selected;
+        plan.total_rows = rows;
+        plan.files_after_pruning -= before - plan.data_files;
         self.predicate = Some(match self.predicate.take() {
             Some(existing) => ScanPredicate::And(vec![existing, hint]),
             None => hint,
@@ -546,15 +570,15 @@ impl PreparedReadPlan {
     }
 
     pub(crate) fn plan(&self) -> &ScanPlan {
-        &self.plan
+        &self.inventory.plan
     }
 
     pub(crate) fn same_file_format(&self, first: usize, next: usize) -> bool {
-        self.plan.tasks[first]
+        self.plan().tasks[first]
             .entry
             .data_file
             .file_format
-            .eq_ignore_ascii_case(&self.plan.tasks[next].entry.data_file.file_format)
+            .eq_ignore_ascii_case(&self.plan().tasks[next].entry.data_file.file_format)
     }
 
     #[cfg(feature = "host-integration")]
@@ -574,7 +598,7 @@ impl PreparedReadPlan {
         let Some(scope) = &mut self.scope else {
             return false;
         };
-        if !self.plan.delete_tasks.is_empty() || !scope.absent.is_empty() {
+        if !self.inventory.plan.delete_tasks.is_empty() || !scope.absent.is_empty() {
             return false;
         }
         match scope.field_mode {
@@ -588,7 +612,7 @@ impl PreparedReadPlan {
 
     #[cfg(feature = "host-integration")]
     pub(crate) fn manifest_count_safe(&self) -> bool {
-        self.plan.delete_tasks.is_empty()
+        self.plan().delete_tasks.is_empty()
             && self
                 .scope
                 .as_ref()
@@ -599,15 +623,17 @@ impl PreparedReadPlan {
     pub(crate) fn v3_position_is_live(&self, task_index: u64, position: u64) -> bool {
         let Some(task) = usize::try_from(task_index)
             .ok()
-            .and_then(|index| self.plan.tasks.get(index))
+            .and_then(|index| self.plan().tasks.get(index))
         else {
             return false;
         };
         let file = &task.entry.data_file;
         u64::try_from(file.record_count).is_ok_and(|rows| position < rows)
-            && self
-                .deletes
-                .v3_position_is_live(&file.file_path, task.sequence_number, position)
+            && self.inventory.deletes.v3_position_is_live(
+                &file.file_path,
+                task.sequence_number,
+                position,
+            )
     }
 
     #[cfg(feature = "host-integration")]
@@ -627,9 +653,10 @@ impl PreparedReadPlan {
         options: ReadTaskOptions<'_>,
         lookahead: Option<(&mut FileOpenQueue, usize)>,
     ) -> Result<ParquetRows, TaskOpenError> {
+        let plan = self.plan();
         let invalid = || TaskOpenError::IndexOutOfRange(task_index);
         let index = usize::try_from(task_index).map_err(|_| invalid())?;
-        let task = self.plan.tasks.get(index).ok_or_else(invalid)?;
+        let task = plan.tasks.get(index).ok_or_else(invalid)?;
         let file = &task.entry.data_file;
         let scope = self.scope.as_ref();
         if let Some(token) = options.cancellation {
@@ -648,9 +675,11 @@ impl PreparedReadPlan {
                 .into());
             }
         }
-        let deletes =
-            self.deletes
-                .for_task(&file.file_path, task.sequence_number, task.partitioned)?;
+        let deletes = self.inventory.deletes.for_task(
+            &file.file_path,
+            task.sequence_number,
+            task.partitioned,
+        )?;
 
         let fields = scope.map(|scope| ScopedFields {
             fields: &scope.fields,
@@ -666,7 +695,7 @@ impl PreparedReadPlan {
             (base, hint) => base.as_ref().or(hint),
         };
         let open = |index: usize| {
-            let file = &self.plan.tasks[index].entry.data_file;
+            let file = &plan.tasks[index].entry.data_file;
             let root = scope.map(|scope| &scope.root);
             let (io, key) = self.authority.open(&file.file_path, Some(&self.s3), root)?;
             let io = configure_io(self.declare_len(file, interrupt_io(io, options))?, options);
@@ -700,7 +729,7 @@ impl PreparedReadPlan {
                     // the first task with a different physical encoding.
                     let same_format = |next| self.same_file_format(index, next);
                     if let Some(mut footer) =
-                        queue.take(index, end.min(self.plan.tasks.len()), same_format, open)?
+                        queue.take(index, end.min(plan.tasks.len()), same_format, open)?
                     {
                         footer.io = configure_io(footer.io, options);
                         return Ok(ParquetRows::open_with_footer(
@@ -715,11 +744,7 @@ impl PreparedReadPlan {
                             &mut io,
                             &self.s3,
                             &key,
-                            (
-                                self.plan.table_uuid,
-                                self.plan.snapshot_id,
-                                self.plan.schema_id,
-                            ),
+                            (plan.table_uuid, plan.snapshot_id, plan.schema_id),
                             data,
                             &file.file_path,
                         )?;
@@ -730,9 +755,9 @@ impl PreparedReadPlan {
                             &mut io,
                             &self.s3,
                             &key,
-                            self.plan.table_uuid,
-                            self.plan.snapshot_id,
-                            self.plan.schema_id,
+                            plan.table_uuid,
+                            plan.snapshot_id,
+                            plan.schema_id,
                             self.instance.clone(),
                         )?;
                     }
@@ -1019,13 +1044,12 @@ mod v3_position_tests {
             .deletion_vectors
             .insert(VECTORED.into(), (1, std::sync::Arc::new([1].into())));
         PreparedReadPlan {
-            plan,
+            inventory: Arc::new(ReadInventory { plan, deletes }),
             schema,
             scope: None,
             s3: S3Options::default(),
             predicate: None,
             guarded_row_groups: None,
-            deletes,
             authority: ReadAuthority::PerOpen,
             static_data_grant: false,
             #[cfg(all(test, feature = "host-integration"))]
@@ -1051,9 +1075,39 @@ mod v3_position_tests {
         prepared
     }
 
+    #[test]
+    fn helper_snapshots_share_inventory_and_delete_membership_only_with_their_admission() {
+        let mut original = scoped_plan(AbsentFields::default());
+        original.direct_managed = true;
+        let other = scoped_plan(AbsentFields::default());
+        let lifetime = Arc::downgrade(&original.inventory);
+        let first = original.helper_read(&ReadCancellation::default()).unwrap();
+        let second = original.helper_read(&ReadCancellation::default()).unwrap();
+        for helper in [&first, &second] {
+            assert!(Arc::ptr_eq(&original.inventory, &helper.inventory));
+            assert!(!Arc::ptr_eq(&other.inventory, &helper.inventory));
+            assert!(helper.helper_read(&ReadCancellation::default()).is_none());
+        }
+        let wire = serde_json::to_vec(&original.to_export()).unwrap();
+        let imported =
+            PreparedReadPlan::from_export(serde_json::from_slice(&wire).unwrap()).unwrap();
+        assert_eq!(imported.plan(), original.plan());
+        assert!(!Arc::ptr_eq(&imported.inventory, &original.inventory));
+        assert!(imported.helper_read(&ReadCancellation::default()).is_none());
+        drop(original);
+        assert!(!first.v3_position_is_live(1, 1));
+        drop(first);
+        assert!(second.v3_position_is_live(1, 2));
+        assert!(!second.v3_position_is_live(1, 1));
+        drop(second);
+        assert!(lifetime.upgrade().is_none());
+        assert!(!imported.v3_position_is_live(1, 1));
+        assert!(imported.v3_position_is_live(1, 2));
+    }
+
     fn worker_range_leader() -> PreparedReadPlan {
         let mut leader = plan();
-        leader.deletes = LoadedDeletes::default();
+        Arc::get_mut(&mut leader.inventory).unwrap().deletes = LoadedDeletes::default();
         leader.s3 = S3Options {
             endpoint: Some("http://127.0.0.1:9000".into()),
             access_key_id: Some("leader-key".into()),
@@ -1490,7 +1544,7 @@ mod v3_position_tests {
         let plan = plan();
         assert!(!plan.v3_position_is_live(1, 1));
         let mut later = plan;
-        later.plan.tasks[1].sequence_number = 2;
+        Arc::get_mut(&mut later.inventory).unwrap().plan.tasks[1].sequence_number = 2;
         assert!(later.v3_position_is_live(1, 1));
     }
 
@@ -1508,19 +1562,27 @@ mod v3_position_tests {
     #[test]
     fn other_delete_profiles_prove_nothing() {
         let mut unscoped = plan();
-        unscoped.deletes.scoped_v3 = false;
+        Arc::get_mut(&mut unscoped.inventory)
+            .unwrap()
+            .deletes
+            .scoped_v3 = false;
         assert!(!unscoped.v3_position_is_live(1, 0));
         assert!(!unscoped.v3_position_is_live(0, 0));
 
         let mut positioned = plan();
-        positioned.deletes.positions_by_file.insert(
-            "s3://warehouse/ns/events/data/c.parquet".into(),
-            [(1, [0u64].into_iter().collect())].into_iter().collect(),
-        );
+        Arc::get_mut(&mut positioned.inventory)
+            .unwrap()
+            .deletes
+            .positions_by_file
+            .insert(
+                "s3://warehouse/ns/events/data/c.parquet".into(),
+                [(1, [0u64].into_iter().collect())].into_iter().collect(),
+            );
         assert!(!positioned.v3_position_is_live(1, 0));
 
         let mut equalized = plan();
-        equalized
+        Arc::get_mut(&mut equalized.inventory)
+            .unwrap()
             .deletes
             .equality
             .push(crate::parquet::EqDeleteMatch {
