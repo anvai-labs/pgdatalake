@@ -538,3 +538,44 @@ Protocol references are the [Iceberg specification](https://iceberg.apache.org/s
 and the Delta transaction log's [checkpoints](https://github.com/delta-io/delta/blob/master/PROTOCOL.md#checkpoints),
 [column mapping](https://github.com/delta-io/delta/blob/master/PROTOCOL.md#column-mapping)
 and [deletion vectors](https://github.com/delta-io/delta/blob/master/PROTOCOL.md#deletion-vectors).
+
+### Standalone Parquet datasets and logical export · 2026-12-21
+
+The embedded Rust contract adds an ordered, immutable inventory to the
+single-file operations. It covers one generation of a flat dataset. The
+host binds the expected physical Arrow schema, inventory and destination
+to the same trusted generation. Keep storage authority out of the plan.
+
+```text
+Iceberg snapshot -> map fields, apply deletes and policy -> visible Arrow
+                                                               |
+direct batches --------------------------------------------> Writer
+                                                               |
+                                              provisional objects + pins
+                                                               |
+                                host validates, publishes manifest last
+                                                               |
+                 pin one manifest -> authorize each object -> Reader
+```
+
+* A conversion is a logical scan, even when planning reports no delete
+  files. Feed the final projected batches to [05d](05d-parquet-emission.md).
+  Never enumerate a table directory or relabel a table task as a direct
+  grant. Unsupported deletes, an expired grant or a late source failure
+  aborts the export. A future Delta source must first prove its own
+  visibility under the same rule.
+* Bound membership and each resident file before transfer. An empty set
+  has a schema and zero rows. Bind each nonempty part by unique host
+  object identity, length, SHA-256 and positive row count. Equal content
+  under distinct identities may represent repeated rows. The host must
+  canonicalize identities, cap manifest parsing and check object scope.
+* [02f](02f-file-reader-dispatch.md) opens members in manifest order.
+  A replacement after eviction fails on the next open. A newly published
+  generation cannot redirect an existing stream. A late error invalidates
+  the result even if the consumer has already seen a prefix.
+* The first slice returns an in-memory inventory. Storage adapters own
+  create-only object writes, durable acknowledgments, conditional manifest
+  publication, ambiguous-outcome recovery and collection of abandoned
+  objects. Qualify those operations separately before exposing remote SQL
+  or Python CTAS. Whole-file input remains a host admission decision.
+  No change to the Iceberg table commit path or the reader-only profile.

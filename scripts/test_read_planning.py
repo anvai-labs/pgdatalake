@@ -1801,6 +1801,40 @@ spool(double rows)
                 "\t(void) lakehouse_read_cost(rel->rows, rel->pages);"))
             self.assert_flagged("builds a LakehouseReadCost by hand")
 
+    def test_model_cost_type_spelling_inside_an_identifier_is_not_a_type(self):
+        for face, source in (('managed_scan.c', MANAGED), ('fdw_plan.c', FDW)):
+            for type_name in ('q\u0301LakehouseReadCost', 'q$LakehouseReadCost',
+                              'q\u20ddLakehouseReadCost', 'q\u00a8LakehouseReadCost',
+                              'q\U0001f600LakehouseReadCost'):
+                with self.subTest(face=face, type_name=type_name):
+                    self.write(face, source + f'\ntypedef int {type_name};\nvoid\nprobe(void)\n'
+                               f'{{\n {type_name} value = {{0}};\n}}\n')
+                    problems = self.problems()
+                    self.write(face, source)
+                    self.assertEqual(problems, [])
+        self.append('managed_scan.c', '\nvoid\nprobe(void)\n{\n LakehouseReadCost value = {0};\n}\n')
+        self.assert_flagged('builds a LakehouseReadCost by hand', "probe: writes value ('value =')")
+
+    def test_macro_type_boundary_uses_c_continuations(self):
+        for face, source in (('managed_scan.c', MANAGED), ('fdw_plan.c', FDW)):
+            self.write(face, source + '\n#define LOOKALIKE q\u20ddLakehouseReadCost\n')
+            self.assertEqual(self.problems(), [])
+            for replacement in ('struct LakehouseReadCost', 'q\u20ddstruct LakehouseReadCost'):
+                with self.subTest(face=face, replacement=replacement):
+                    self.write(face, source + f'\n#define MODEL_TYPE_ALIAS(q\u20ddstruct) {replacement}\n')
+                    self.assert_flagged('a macro names the LakehouseReadCost type')
+                    self.write(face, source)
+            self.write(face, source)
+
+    def test_model_cost_lookalike_does_not_prove_a_price_source(self):
+        for type_name in ('q\u0301LakehouseReadCost', 'q\u20ddLakehouseReadCost'):
+            for params, declaration in ((f', {type_name} value', ''),
+                                        ('', f' {type_name} value = {{0}};\n')):
+                with self.subTest(parameter=bool(params), type_name=type_name):
+                    self.write('managed_scan.c', MANAGED + f'\ntypedef struct {{ double total_cost; }} {type_name};\n'
+                               f'void\nprobe(Path *p{params})\n{{\n{declaration} p->total_cost = value.total_cost;\n}}\n')
+                    self.assert_flagged('value is no LakehouseReadCost this function takes from the model')
+
     def test_combining_characters_remain_in_macro_and_declaration_names(self):
         name = "model_q\u0301_hook"
         self.append(guard.SHARED[1], f"extern int {name};\n")

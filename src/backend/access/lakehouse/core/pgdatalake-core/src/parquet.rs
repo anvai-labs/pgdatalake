@@ -35,7 +35,8 @@ use crate::storage::{StorageError, StorageIo};
 
 mod coalescing;
 mod direct;
-pub use direct::{DirectFilePin, DirectParquet};
+pub use anvai_io_plan::direct::{DirectFilePin, DirectInventory, DirectLimits, DirectPart};
+pub use direct::{DirectParquet, DirectSetReader};
 #[cfg(test)]
 mod direct_tests;
 mod group_ranges;

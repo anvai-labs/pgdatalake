@@ -1,5 +1,18 @@
 # Lakehouse progress and release gates
 
+## Standalone Parquet datasets
+
+2026-12-21 · The embedded [06e](modules/06e-lake-io-transition.md)
+set contract binds an ordered inventory to physical files. The
+[writer tests](../../src/backend/access/lakehouse/core/anvai-io-writer/src/tests.rs)
+refuse incomplete transfers and late input errors. The
+[reader tests](../../src/backend/access/lakehouse/core/pgdatalake-core/src/parquet/direct_tests.rs)
+exercise replacement, denied access, generation changes and an export
+of visible batches after position deletes. The detached
+[PyArrow fixture](../../src/test/lakehouse/fixtures/direct-parquet-check.py)
+checks tagged and untagged readback. This is local correctness evidence.
+Durable publication, remote qualification and SQL integration remain open.
+
 ## Direct Parquet in Anvai Lake I/O
 
 2026-12-21 · [06e](modules/06e-lake-io-transition.md) separates file
