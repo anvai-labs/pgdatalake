@@ -1107,18 +1107,23 @@ These timings cover explicit pins and a serial reader. Total object-store
 cost and the effect of an access lease require separate measurements.
 [Execution receipt, plan evidence and result identities](modules/fixtures/pinned-q99-membership.json).
 
-**Default qualification on the fork.** In the release build, explicitly pinned
-SF10 q99 took 27.821 s (27.364–27.862) with the pair plan and 2.747 s
-(2.721–2.797) with automatic grouping. These are medians and min–max ranges
-of three, with the same one-row result. Across one warmup and three
-timed runs per arm, logical range reads rose from 267 to 299. Each read
-delivered one byte. The gain was in elapsed time. Under the reference price
-profile the entire two-arm pass modeled $0.02069 Spot or $0.05848 On-Demand.
-Billable GET, HEAD and LIST attempts remain unmeasured.
-On the 103 analyzed, catalog-current SF10 statements, EXPLAIN plans with costs
-omitted agreed between off and auto for all 103 in each statistics mode.
-The default considers only the pinned membership shape above. It leaves
-paired-statistics collection and the experimental empty-set guard separate.
+**Default qualification on the fork.** With two warmed sessions on the same
+release build, explicitly pinned SF10 q99 took 32.043 s (30.549–33.234) with the
+pair plan and 2.806 s (2.740–3.133) with automatic grouping. These are medians
+and min–max ranges of three timed pairs. OFF ran first in pairs one and
+three. AUTO ran first in pair two. All six executions matched the archived
+one-row result. Across the three timed executions per arm, logical range
+reads totaled 201 with OFF and 226 with AUTO. Each range delivered one
+byte. The reference price model covers the 147 billed seconds of the paired
+pass, from setup of the temporary attachments through their removal,
+including warmups. It gives $0.01934 Spot or $0.05472 On-Demand for
+this interval. Rig startup and shutdown, billed GET, HEAD and LIST
+attempts, and the complete deployment cost remain unmeasured.
+In a separate check on the 103 analyzed, catalog-current SF10 statements,
+EXPLAIN plans with costs omitted agreed between off and auto for all 103
+in each statistics mode. The default considers only the pinned membership
+shape above. Paired-statistics collection and the experimental empty-set
+guard are separate.
 [Fork samples, snapshot IDs and cost scope](modules/fixtures/sf10-membership-default.json).
 
 #### Sparse and skewed keys under concurrent reads
