@@ -151,31 +151,38 @@ class ExchangeTests(TestCase):
                 store.put(self.req, self.good)
             self.assertEqual(store.written, 11)
 
-    def test_partial_lane_launch_does_not_hide_failed_drain(self):
-        from threading import Event, Thread
-        from unittest.mock import patch
+    def test_partial_lane_launch_does_not_start_a_child(self):
+        from threading import Thread
+        from unittest.mock import Mock, patch
 
-        started, release = Event(), Event()
+        launched = []
         launch = Thread.start
 
         def race(thread):
-            if started.is_set():
-                release.set()
+            if launched:
                 raise RuntimeError("second lane unavailable")
+            launched.append(thread)
             launch(thread)
-            self.assertTrue(started.wait(3))
-
-        def fail(*args, **kwargs):
-            started.set()
-            release.wait(3)
-            raise ex.WorkerDrainFailure
 
         budget = ex.Budget(1024 * ex.MIB, 0, 4096, 1)
+        transport = Mock()
         with (
-            self.assertRaises(ex.WorkerDrainFailure),
+            self.assertRaisesRegex(RuntimeError, "second lane"),
             ex.admitted(budget, "weighted", 0, 4096),
             patch.object(Thread, "start", race),
         ):
+            ex.exchange(
+                self.case, b"a" * 32, "weighted", "worker", 0, 4096, {}, transport=transport
+            )
+        self.assertEqual(budget.usage(), (0, 0, 0))
+        transport.assert_not_called()
+
+    def test_uncertain_drain_retains_all_credits(self):
+        def fail(*args, **kwargs):
+            raise ex.WorkerDrainFailure
+
+        budget = ex.Budget(1024 * ex.MIB, 0, 4096, 1)
+        with self.assertRaises(ex.WorkerDrainFailure), ex.admitted(budget, "weighted", 0, 4096):
             ex.exchange(self.case, b"a" * 32, "weighted", "worker", 0, 4096, {}, transport=fail)
         self.assertEqual(budget.usage(), (896 * ex.MIB, 4096, 1))
 
@@ -197,3 +204,45 @@ class ExchangeTests(TestCase):
                 started=lambda child: timer.start(),
                 cancel=cancel,
             )
+
+    def test_interrupted_lane_start_cannot_launch_work(self):
+        from threading import Event, Thread
+        from unittest.mock import patch
+
+        started = Event()
+        launch = Thread.start
+
+        def interrupt(thread):
+            launch(thread)
+            started.wait(0.1)
+            raise KeyboardInterrupt
+
+        def transport(*args, **kwargs):
+            started.set()
+            return self.good
+
+        with self.assertRaises(KeyboardInterrupt), patch.object(Thread, "start", interrupt):
+            ex.exchange(
+                self.case, b"a" * 32, "weighted", "worker", 0, 4096, {}, transport=transport
+            )
+        self.assertFalse(started.is_set())
+
+    def test_uncertain_launch_and_failing_meter_cannot_release_credits(self):
+        from unittest.mock import patch
+
+        class FailingMeter(dict):
+            def update(self, **values):
+                if "spill_read" in values:
+                    raise MemoryError
+                super().update(**values)
+
+        for metrics in ({}, FailingMeter()):
+            budget = ex.Budget(1024 * ex.MIB, 0, 4096, 1)
+            with (
+                self.subTest(meter=type(metrics)),
+                self.assertRaises(ex.WorkerDrainFailure),
+                ex.admitted(budget, "serial", 0, 4096),
+                patch.object(ex, "Popen", side_effect=MemoryError),
+            ):
+                ex.exchange(self.case, b"a" * 32, "serial", "worker", 0, 4096, metrics)
+            self.assertEqual(budget.usage(), (640 * ex.MIB, 4096, 1))

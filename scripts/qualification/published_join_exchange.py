@@ -169,7 +169,11 @@ def transfer(binary, file, req, *, timeout=15, started=None, meter=None, cancel=
     data = bytearray()
     sent = 0
     drained = False
-    proc = Popen([binary, file.path], stdin=PIPE, stdout=PIPE, stderr=DEVNULL, bufsize=0)
+    try:
+        proc = Popen([binary, file.path], stdin=PIPE, stdout=PIPE, stderr=DEVNULL, bufsize=0)
+    except BaseException as exc:
+        # The OS child may already exist before Popen returns its handle.
+        raise WorkerDrainFailure("cannot establish child launch state") from exc
     try:
         if started:
             started(proc)
@@ -237,6 +241,7 @@ def exchange(
     lock = Lock()
     cancelled = Event()
     uncertain = Event()
+    ready = Event()
 
     def meter(sent, received):
         with lock:
@@ -247,6 +252,10 @@ def exchange(
 
         def run(lane):
             try:
+                # Thread.start can be interrupted after native thread creation
+                # but before the executor owns that thread. Do no work until
+                # every submission has returned to the coordinator.
+                ready.wait()
                 for file in lane:
                     if cancelled.is_set():
                         return
@@ -264,6 +273,7 @@ def exchange(
             pool = ThreadPoolExecutor(len(lanes))
             try:
                 jobs = [pool.submit(run, lane) for lane in lanes]
+                ready.set()
                 wait(jobs)
                 for job in jobs:
                     if not isinstance(job.exception(), CancelledError):
@@ -272,14 +282,21 @@ def exchange(
                     job.result()
             finally:
                 cancelled.set()
+                ready.set()
                 try:
                     pool.shutdown(wait=True, cancel_futures=True)
                 except BaseException as exc:
                     raise WorkerDrainFailure("unconfirmed lane exit") from exc
-                # A submit failure can lose a future for an already running
-                # lane. Drain evidence must survive that failure.
+                # Preserve an uncertain drain even if another lane failed first.
                 if uncertain.is_set():
                     raise WorkerDrainFailure("unconfirmed worker exit")
             return store.fold(requests, case.keys)
+        except WorkerDrainFailure:
+            uncertain.set()
+            raise
         finally:
-            metrics.update(resident=store.used, spill_written=store.written, spill_read=store.read)
+            # Diagnostic failures must never hide a quarantined reservation.
+            if not uncertain.is_set():
+                metrics.update(
+                    resident=store.used, spill_written=store.written, spill_read=store.read
+                )

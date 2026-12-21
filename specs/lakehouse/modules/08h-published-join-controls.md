@@ -585,3 +585,10 @@ cancellation through child exit even after pipe EOF. Preserve an uncertain
 drain across partial lane submission and keep the full attempt charged.
 An interrupted scratch close retains disk credit. Charge partial scratch
 writes even when the frame cannot be published.
+
+Launch barrier (2026-12-20). Require every lane submission to return
+before any lane can open a child. On interrupted submission, cancel before
+releasing the barrier. A constructor failure may occur after child creation.
+Without a confirmed exit quarantine the full reservation for the remaining
+measurement. Do not run fallible final metrics on this path. The supervisor
+must abandon the trial and reconcile any outstanding processes separately.
