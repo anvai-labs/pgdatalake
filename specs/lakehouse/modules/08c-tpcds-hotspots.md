@@ -528,9 +528,16 @@ written. Test authorized local estimates and spill costs before extending
 the nested-loop guard. On the managed cut two seven-row materialized date
 inputs each ran 27,690,393 times. Disabling nested loops diagnostically
 removed both replays at identical per-table object traffic. Cost that
-join shape separately from managed projection and pruning. q82 needs its
-own instrumented plan.
+join shape separately from managed projection and pruning.
 [Pinned q15 execution and scope](fixtures/sf10-gap/q15-current.md)
+
+The [q82 plans](fixtures/sf10-gap/q82-current.md) on regenerated SF10
+pins completed with both dynamic and recorded statistics. Neither used
+nested loops. Both returned the same PostgreSQL digest. The dynamic
+store aggregate produced 4,830,296 rows against an estimate of 41,244.
+Check date join and group estimates with local statistics before
+changing planner policy. The historical timeout remains unexplained.
+
 
 The [scoped ANALYZE controls](fixtures/sf10-gap/pinned-plan-controls.md)
 reduced q15 and held-out q35 spill and elapsed time. Median GETs rose on
