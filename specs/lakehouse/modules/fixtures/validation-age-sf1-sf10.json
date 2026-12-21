@@ -1,0 +1,112 @@
+{
+  "backend": "isolated PostgreSQL 19 stock FDW",
+  "observation": "serial per backend, fixed monotonic windows, all provider reads enabled",
+  "samples": [
+    {
+      "scale": "sf1",
+      "start_s": 0.0,
+      "wall_s": 0.372,
+      "rows": 1,
+      "digest": "d508700b8d1c0a4ef24b101a30b79ed773eb0b17b6a104c177bc94a296de8129",
+      "counters": {
+        "probes": 4,
+        "failures": 0,
+        "hits_300s": 0,
+        "hits_600s": 0,
+        "conflicts_300s": 0,
+        "conflicts_600s": 0,
+        "overlaps": 0,
+        "capacity_resets": 0
+      }
+    },
+    {
+      "scale": "sf10",
+      "start_s": 0.373,
+      "wall_s": 2.073,
+      "rows": 1,
+      "digest": "c21f6fe740f04316fa170b66f787182aa8a53e900a4a85fb0d310a4cfbf8ff51",
+      "counters": {
+        "probes": 28,
+        "failures": 0,
+        "hits_300s": 0,
+        "hits_600s": 0,
+        "conflicts_300s": 0,
+        "conflicts_600s": 0,
+        "overlaps": 0,
+        "capacity_resets": 0
+      }
+    },
+    {
+      "scale": "sf1",
+      "start_s": 2.446,
+      "wall_s": 0.39,
+      "rows": 1,
+      "digest": "d508700b8d1c0a4ef24b101a30b79ed773eb0b17b6a104c177bc94a296de8129",
+      "counters": {
+        "probes": 4,
+        "failures": 0,
+        "hits_300s": 4,
+        "hits_600s": 4,
+        "conflicts_300s": 0,
+        "conflicts_600s": 0,
+        "overlaps": 0,
+        "capacity_resets": 0
+      }
+    },
+    {
+      "scale": "sf10",
+      "start_s": 2.837,
+      "wall_s": 2.052,
+      "rows": 1,
+      "digest": "c21f6fe740f04316fa170b66f787182aa8a53e900a4a85fb0d310a4cfbf8ff51",
+      "counters": {
+        "probes": 28,
+        "failures": 0,
+        "hits_300s": 28,
+        "hits_600s": 28,
+        "conflicts_300s": 0,
+        "conflicts_600s": 0,
+        "overlaps": 0,
+        "capacity_resets": 0
+      }
+    },
+    {
+      "scale": "sf1",
+      "start_s": 310.001,
+      "wall_s": 0.382,
+      "rows": 1,
+      "digest": "d508700b8d1c0a4ef24b101a30b79ed773eb0b17b6a104c177bc94a296de8129",
+      "counters": {
+        "probes": 4,
+        "failures": 0,
+        "hits_300s": 0,
+        "hits_600s": 4,
+        "conflicts_300s": 0,
+        "conflicts_600s": 0,
+        "overlaps": 0,
+        "capacity_resets": 0
+      }
+    },
+    {
+      "scale": "sf10",
+      "start_s": 310.384,
+      "wall_s": 2.107,
+      "rows": 1,
+      "digest": "c21f6fe740f04316fa170b66f787182aa8a53e900a4a85fb0d310a4cfbf8ff51",
+      "counters": {
+        "probes": 28,
+        "failures": 0,
+        "hits_300s": 0,
+        "hits_600s": 28,
+        "conflicts_300s": 0,
+        "conflicts_600s": 0,
+        "overlaps": 0,
+        "capacity_resets": 0
+      }
+    }
+  ],
+  "module_sha256": "16b2e98049ad0efa694068919da0af400c4e9eabf7b489c0e010efeb59cc209a",
+  "sql": "SELECT count(*), sum(ws_ext_ship_cost) FROM web_sales JOIN date_dim ON ws_ship_date_sk=d_date_sk WHERE d_year=2001",
+  "scope": "Development measurement on the initial shadow build before the observer-lifetime cleanup. Single backend per scale, one effective principal, warm private range cache. The fixture used the SF1 and SF10 Lakekeeper/Garage tables. No authorization lease was granted.",
+  "procedure": "Read-only reference on the source FDW. On the isolated stock FDW, warm the query, enable the observer, run two queries per scale, then revisit at 310 seconds from the first observed run. Check each result digest against its source. No AWS charges or avoided wall time measured."
+}

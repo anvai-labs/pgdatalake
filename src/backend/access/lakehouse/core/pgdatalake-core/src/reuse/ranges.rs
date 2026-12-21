@@ -27,8 +27,23 @@ mod flights;
 #[path = "owner.rs"]
 mod owner;
 pub use owner::ReaderCache;
+#[path = "validation_age.rs"]
+mod validation_age;
 #[path = "wait_meter.rs"]
 mod wait_meter;
+pub use validation_age::{ValidationAgeShadow, ValidationAgeStats};
+#[cfg(feature = "host-integration")]
+thread_local! {
+    static SHADOW: std::cell::RefCell<Option<ValidationAgeShadow>> = const { std::cell::RefCell::new(None) };
+}
+#[cfg(feature = "host-integration")]
+pub(crate) fn set_shadow(observer: Option<ValidationAgeShadow>) {
+    SHADOW.set(observer);
+}
+#[cfg(feature = "host-integration")]
+pub(crate) fn shadow_stats() -> Option<ValidationAgeStats> {
+    SHADOW.with_borrow(|observer| observer.as_ref().map(ValidationAgeShadow::stats))
+}
 pub use wait_meter::{RangeWaitMeter, RangeWaitStats};
 
 /// Body access proof for a retained Parquet range or published inventory.
@@ -495,6 +510,7 @@ pub(crate) struct RecordedData {
 
 pub(crate) struct Lease {
     coalesce: bool,
+    shadow: Option<validation_age::WeakShadow>,
     meter: Option<RangeWaitMeter>,
     required: Option<Arc<str>>,
     private_backend: bool,
@@ -527,6 +543,7 @@ pub(crate) fn bind(
         (table, snapshot, schema),
         STORE.with(Clone::clone),
         Binding {
+            shadow: SHADOW.with_borrow(Clone::clone),
             meter: None,
             partition: instance.as_ref().map_or(RangeDomain::Unscoped, |c| {
                 RangeDomain::Postgres(c.partition)
@@ -547,6 +564,7 @@ enum Backend {
 }
 
 struct Binding<'a> {
+    shadow: Option<ValidationAgeShadow>,
     meter: Option<RangeWaitMeter>,
     partition: RangeDomain,
     backend: Backend,
@@ -574,6 +592,7 @@ pub(crate) fn bind_embedded(
         identity,
         data.owner.pool.clone(),
         Binding {
+            shadow: data.owner.shadow.clone(),
             meter: data.owner.meter.clone(),
             partition: if required.is_some() {
                 RangeDomain::Verified(data.domain)
@@ -641,6 +660,7 @@ fn bind_in(
     binding: Binding<'_>,
 ) -> Result<(), StorageError> {
     let Binding {
+        shadow,
         meter,
         partition,
         backend,
@@ -703,6 +723,7 @@ fn bind_in(
         let disk = locked(&pool).disk.clone();
         Arc::new(Lease {
             coalesce,
+            shadow: shadow.as_ref().map(ValidationAgeShadow::downgrade),
             meter,
             required: required.map(Arc::from),
             private_backend,
@@ -771,6 +792,11 @@ impl Lease {
     ) -> Result<Arc<str>, StorageError> {
         store::record(store::Event::Probe);
         crate::storage::delivery_record(|d| d.validation_probes += 1);
+        let observer = self
+            .shadow
+            .as_ref()
+            .and_then(validation_age::WeakShadow::upgrade);
+        let started = observer.as_ref().map(|_| std::time::Instant::now());
         let result = io
             .validate_prefix(key, self.probe_bytes, &tag)
             .await
@@ -778,10 +804,20 @@ impl Lease {
                 if self.check(&reply, self.probe_bytes)? != &*tag {
                     return Err(mismatch());
                 }
-                Ok(tag)
+                Ok(())
             });
+        if let (Some(shadow), Some(start)) = (&observer, started) {
+            shadow.observe(
+                self.id,
+                self.len,
+                &tag,
+                start,
+                std::time::Instant::now(),
+                result.is_ok(),
+            );
+        }
         match &result {
-            Ok(_) => {
+            Ok(()) => {
                 crate::storage::delivery_record(|d| d.validated_objects += 1);
                 store::record(store::Event::Reuse);
             }
@@ -789,7 +825,7 @@ impl Lease {
             Err(StorageError::ReadInterrupted) => (),
             Err(_) => store::record(store::Event::Discard),
         }
-        result
+        result.map(|()| tag)
     }
 
     fn may_reuse(&self) -> bool {

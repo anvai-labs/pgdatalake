@@ -1161,3 +1161,28 @@ fn a_spill_retry_cannot_replace_a_file_with_partial_credit() {
     assert_eq!(dead, [7]);
     assert_eq!(owner.memory_stats().charged, 0);
 }
+
+#[test]
+#[cfg(feature = "host-integration")]
+fn validation_age_shadow_observes_without_serving() {
+    let origin = source();
+    let shadow = ValidationAgeShadow::default();
+    set_shadow(Some(shadow.clone()));
+    let read = || open(&origin, "a", 42).get_range(KEY, 0, 8);
+    let original = read().unwrap();
+    let mark = origin.mark();
+    assert_eq!(read().unwrap(), original);
+    assert_eq!(read().unwrap(), original);
+    assert_eq!(origin.since(mark).len(), 2);
+    let stats = shadow.stats();
+    assert_eq!((stats.probes, stats.hits_300s, stats.hits_600s), (2, 1, 1));
+    origin.script(DATA, Answer::Status(403));
+    assert!(read().is_err());
+    assert_eq!(origin.since(mark).last().unwrap().status, 403);
+    let stats = shadow.stats();
+    assert_eq!(
+        (stats.failures, stats.conflicts_300s, stats.conflicts_600s),
+        (1, 1, 1)
+    );
+    set_shadow(None);
+}

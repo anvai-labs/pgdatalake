@@ -156,6 +156,11 @@ def check(args, directory):
             GRANT USAGE ON FOREIGN SERVER enrolled TO batch;
             GRANT USAGE ON SCHEMA lakehouse TO batch;
         """)
+        assert sql("SHOW lakehouse.validation_age_shadow") == "off"
+        assert sql("SHOW lakehouse.validation_age_stats") == "{}"
+        sql("SET lakehouse.validation_age_shadow=on", user="batch", error="42501")
+        study = json.loads(sql("SET lakehouse.validation_age_shadow=on; SHOW lakehouse.validation_age_stats"))
+        assert study["version"] == 1 and all(n == 0 for k, n in study.items() if k != "version")
         sql("SET lakehouse.file_open_server_limit=128", user="batch", error="55P02")
         assert sql("SHOW lakehouse.file_open_concurrency; BEGIN; SET LOCAL lakehouse.file_open_concurrency=1;"
                    "SHOW lakehouse.file_open_concurrency; COMMIT; SHOW lakehouse.file_open_concurrency;",

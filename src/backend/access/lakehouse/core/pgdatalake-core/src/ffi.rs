@@ -3851,6 +3851,29 @@ pub extern "C" fn pg_datalake_instance_stop() {
     crate::reuse::ranges::instance::local::stop();
 }
 
+/// Start or end a backend-local diagnostic. An old handle keeps its detached observer.
+#[no_mangle]
+pub extern "C" fn pg_datalake_validation_age_enable(enabled: bool) {
+    crate::reuse::ranges::set_shadow(enabled.then(crate::ValidationAgeShadow::default));
+}
+
+/// Copy aggregate counters for the current observer.
+/// # Safety
+/// A non-null output must point to a writable `ValidationAgeStats`.
+#[no_mangle]
+pub unsafe extern "C" fn pg_datalake_validation_age_stats(
+    out: *mut crate::ValidationAgeStats,
+) -> bool {
+    let Some(out) = (unsafe { out.as_mut() }) else {
+        return false;
+    };
+    let Some(stats) = crate::reuse::ranges::shadow_stats() else {
+        return false;
+    };
+    *out = stats;
+    true
+}
+
 /// Data-object probes only. An existing lease retains its original policy.
 #[no_mangle]
 pub extern "C" fn pg_datalake_core_data_cache_prefix_probe(enabled: bool) {

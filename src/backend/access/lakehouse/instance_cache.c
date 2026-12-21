@@ -90,6 +90,8 @@ init_memory_table(void *ptr, void *arg)
 
 static bool instance_cache = true;
 static bool range_validation_prefix;
+static bool validation_age_shadow;
+static char *validation_age_stats;
 static int	instance_memory_kb = INSTANCE_MEMORY_KB;
 static char *instance_cache_dirs;
 static int	data_cache_kb = PRIVATE_MEMORY_KB;
@@ -103,6 +105,28 @@ static void
 assign_instance_cache(bool enabled, void *extra)
 {
 	pg_datalake_instance_permit(enabled && disk_cache_kb > 0 && data_cache_kb > 0);
+}
+
+static void
+assign_validation_age_shadow(bool enabled, void *extra)
+{
+	pg_datalake_validation_age_enable(enabled);
+}
+
+static const char *
+show_validation_age_stats(void)
+{
+	ValidationAgeStats s;
+
+	if (!pg_datalake_validation_age_stats(&s))
+		return "{}";
+	return psprintf("{\"version\":1,\"probes\":" UINT64_FORMAT
+					",\"failures\":" UINT64_FORMAT ",\"hits_300s\":" UINT64_FORMAT
+					",\"hits_600s\":" UINT64_FORMAT ",\"conflicts_300s\":" UINT64_FORMAT
+					",\"conflicts_600s\":" UINT64_FORMAT ",\"overlaps\":" UINT64_FORMAT
+					",\"capacity_resets\":" UINT64_FORMAT "}",
+					s.probes, s.failures, s.hits_300s, s.hits_600s,
+					s.conflicts_300s, s.conflicts_600s, s.overlaps, s.capacity_resets);
 }
 
 static void
@@ -196,6 +220,16 @@ lakehouse_instance_cache_guc_init(void)
 							"Zero purges private entries and bypasses all validated range retention for this backend.",
 							&data_cache_kb, PRIVATE_MEMORY_KB, 0, PRIVATE_MAX_CACHE_KB,
 							PGC_SUSET, GUC_UNIT_KB, NULL, assign_data_cache, NULL);
+	DefineCustomBoolVariable("lakehouse.validation_age_shadow",
+							 "Observe fixed 300- and 600-second Parquet validation windows in this backend.",
+							 "All provider checks still run. Assigning the setting starts or ends a study.",
+							 &validation_age_shadow, false, PGC_SUSET, GUC_NOT_IN_SAMPLE,
+							 NULL, assign_validation_age_shadow, NULL);
+	DefineCustomStringVariable("lakehouse.validation_age_stats",
+							   "Backend-local counters for the active validation age study.",
+							   NULL, &validation_age_stats, "", PGC_INTERNAL,
+							   GUC_NOT_IN_SAMPLE | GUC_DISALLOW_IN_FILE | GUC_SUPERUSER_ONLY,
+							   NULL, NULL, show_validation_age_stats);
 	DefineCustomBoolVariable("lakehouse.range_validation_prefix",
 							 "Use a 2 KiB conditional range to validate cached Parquet data on larger objects.",
 							 "For connections with high latency on tiny responses. Short objects retain the one-byte probe.",
