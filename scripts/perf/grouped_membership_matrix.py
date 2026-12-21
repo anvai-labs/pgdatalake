@@ -26,15 +26,16 @@ CASES = {
 }
 DATA = """
     CREATE TABLE signals AS SELECT i::integer AS serial_id,
-        (CASE WHEN i=1023 THEN 1024 ELSE i END)::integer AS sparse_key,
+        (CASE WHEN i=511 THEN 512 ELSE i END)::integer AS sparse_key,
         (CASE WHEN i<768 THEN 0 ELSE i END)::integer AS hot_key,
         (i % 7)::bigint AS source_id,
         (ntile(7) OVER (ORDER BY i) - 1)::bigint AS clustered_source_id FROM range(8192) t(i)
+    ORDER BY i <> 512, i
 """
 SETTINGS = """
     SET search_path=remote; SET lakehouse.stats_source=dynamic;
     SET max_parallel_workers_per_gather=0; SET jit=off; SET work_mem='4MB';
-    SET hash_mem_multiplier=2; SET lakehouse.instance_cache=off;
+    SET hash_mem_multiplier=2; SET lakehouse.instance_cache=off; SET lakehouse.skip_file_head=on;
     SET lakehouse.cross_execution_cache='16MB'; SET statement_timeout='60s'
 """
 
@@ -130,6 +131,8 @@ def run(bindir, module, output):
         metrics = {name: [dict(key=i, value=v.to_bytes(w, "little", signed=True))
                           for i, (v, w) in enumerate(zip(values, (4, 4, 4, 8, 8)), 1)]
                    for name, values in bounds.items()}
+        # The materializer adds a second copy of the first row, then position-deletes it.
+        assert oracle.execute("SELECT serial_id FROM signals LIMIT 1").fetchone() == (512,)
         objects, ddl = fixture.stock.iceberg("membership", oracle, Path(tmp), ["signals"], {"signals": metrics})
         responses = []
         endpoint, calls = stack.enter_context(fixture.stock.origins(objects, responses=responses))
@@ -148,6 +151,14 @@ def run(bindir, module, output):
         readers = [cursor(), cursor()]
         for cur in readers:
             cur.execute(SETTINGS)
+        readers[0].execute("SELECT count(*) FROM signals WHERE serial_id=512")
+        assert readers[0].fetchone() == (1,)
+        oracle.execute("BEGIN")
+        oracle.execute("INSERT INTO signals SELECT * FROM signals WHERE serial_id=512")
+        for geometry, (key, value, expected) in CASES.items():
+            physical = expected if geometry == "hot_single" else expected + 1
+            assert oracle.execute(fixture.membership(key, value)).fetchone() == (physical,)
+        oracle.execute("ROLLBACK")
         for key, value, expected in CASES.values():
             assert oracle.execute(fixture.membership(key, value)).fetchall() == [(expected,)]
         def histogram(column):

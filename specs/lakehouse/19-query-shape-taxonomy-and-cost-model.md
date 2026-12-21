@@ -1117,11 +1117,15 @@ assigned the same value to every row of that key. The two discriminators
 had identical value histograms over the table. The outer count was 2 for
 the sparse key, 668 for the mixed hot key and 0 for the single-value hot
 key. Every reader matched its independent DuckDB result.
-Each Iceberg v2 scan used snapshot 501 and applied a position delete.
+The pinned Iceberg v2 fixture at snapshot 501 position-deleted a duplicate
+of row 512. A preflight read saw one copy. With the extra copy present,
+the sparse and mixed reference counts increased to 3 and 669.
 
 The stock PostgreSQL 19.0 FDW was preloaded on a disposable server. It used
 dynamic planning statistics, 4 MB `work_mem` per operation, hash memory
-multiplier 2, and zero parallel workers per gather. One or two independent
+multiplier 2, and zero parallel workers per gather. Reader sessions set
+`lakehouse.skip_file_head=on` to use the normal manifest-length file open
+and `lakehouse.instance_cache=off` with a 16 MB private range cache. One or two independent
 backends executed the same query. Each arm received one warmup, followed
 by three cyclic timed batches. Times below are median (min–max) batch wall
 milliseconds, from the first client starting to the last returning its rows.
@@ -1130,33 +1134,33 @@ temporary-file bytes with `auto`, from isolated database counter deltas.
 
 | Key | Local stats | Readers | Off | Auto | Force | Auto plan | Auto spill (bytes) |
 |---|---|---:|---:|---:|---:|---|---:|
-| sparse | fresh | 1 | 14.2 (13.8–14.4) | 14.9 (14.4–15.8) | 13.8 (13.6–14.7) | pairs | 0 |
-| sparse | fresh | 2 | 22.5 (20.5–23.1) | 21.2 (21.2–24.4) | 21.4 (20.9–21.6) | pairs | 0 |
-| sparse | analyzed | 1 | 14.6 (14.6–14.8) | 14.1 (13.6–14.2) | 14.1 (12.5–14.5) | pairs | 0 |
-| sparse | analyzed | 2 | 20.7 (19.6–21.0) | 20.5 (19.6–21.3) | 18.9 (18.8–19.9) | pairs | 0 |
-| hot mixed | fresh | 1 | 170.8 (167.4–182.5) | 164.8 (162.5–172.4) | 15.0 (14.6–15.2) | pairs | 31,485,796 |
-| hot mixed | fresh | 2 | 183.3 (172.6–190.9) | 180.2 (174.6–186.4) | 23.3 (19.9–23.8) | pairs | 62,971,592 |
-| hot mixed | analyzed | 1 | 221.7 (214.0–221.9) | 14.0 (13.7–14.5) | 13.7 (13.2–14.1) | grouped | 0 |
-| hot mixed | analyzed | 2 | 232.1 (227.1–234.4) | 20.6 (20.5–20.8) | 18.9 (18.1–20.8) | grouped | 0 |
-| hot single | fresh | 1 | 27.9 (27.1–28.6) | 27.9 (27.7–30.1) | 11.3 (10.7–11.5) | pairs | 0 |
-| hot single | fresh | 2 | 33.4 (31.6–35.2) | 33.0 (32.6–33.4) | 15.7 (14.7–17.3) | pairs | 0 |
-| hot single | analyzed | 1 | 32.5 (32.5–32.6) | 11.4 (11.1–11.8) | 10.7 (10.5–12.4) | grouped | 0 |
-| hot single | analyzed | 2 | 36.5 (35.8–36.8) | 15.1 (14.2–15.4) | 15.2 (15.0–15.4) | grouped | 0 |
+| sparse | fresh | 1 | 13.1 (13.0–13.6) | 12.6 (12.4–13.0) | 12.2 (12.1–12.3) | pairs | 0 |
+| sparse | fresh | 2 | 18.0 (17.7–18.7) | 18.4 (17.2–19.0) | 18.4 (17.9–20.1) | pairs | 0 |
+| sparse | analyzed | 1 | 15.0 (14.4–15.8) | 14.9 (13.9–15.1) | 13.5 (13.2–14.4) | pairs | 0 |
+| sparse | analyzed | 2 | 21.6 (20.8–21.8) | 21.0 (20.8–23.3) | 21.7 (21.0–22.8) | pairs | 0 |
+| hot mixed | fresh | 1 | 161.8 (161.4–172.9) | 167.4 (167.1–176.5) | 14.2 (12.4–14.2) | pairs | 31,485,796 |
+| hot mixed | fresh | 2 | 173.6 (169.9–175.2) | 172.4 (167.5–178.2) | 20.4 (19.4–20.4) | pairs | 62,971,592 |
+| hot mixed | analyzed | 1 | 230.4 (228.9–241.8) | 15.7 (14.4–18.7) | 14.5 (13.9–14.8) | grouped | 0 |
+| hot mixed | analyzed | 2 | 344.4 (312.9–426.2) | 40.5 (36.3–45.6) | 43.1 (36.3–74.3) | grouped | 0 |
+| hot single | fresh | 1 | 28.8 (27.9–30.2) | 29.3 (28.8–29.4) | 11.8 (11.7–12.7) | pairs | 0 |
+| hot single | fresh | 2 | 33.4 (31.1–35.0) | 33.9 (31.7–34.2) | 15.9 (15.4–17.1) | pairs | 0 |
+| hot single | analyzed | 1 | 70.6 (39.9–85.0) | 19.1 (12.2–25.1) | 12.5 (10.7–31.7) | grouped | 0 |
+| hot single | analyzed | 2 | 37.9 (35.7–58.5) | 17.3 (16.6–23.1) | 16.4 (16.3–22.2) | grouped | 0 |
 
 On a fresh table, `auto` kept the pair join for all three geometries.
 With two readers on the mixed hot key, forcing grouping reduced median
-batch time from 180.2 to 23.3 ms and eliminated 62,971,592 bytes of spill.
+batch time from 172.4 to 20.4 ms and eliminated 62,971,592 bytes of spill.
 After `ANALYZE`, `auto` selected grouping on both hot-key queries.
 The single-value hot key produced no unequal pairs; even the original
 join spilled zero bytes. The sparse-key timing ranges do not establish
 a general crossover.
 
-For the mixed hot key, two pair-plan readers issued 36 object GETs and
-6 HEADs and received 204,318 object payload bytes. Two grouped readers
-issued 34 GETs and 4 HEADs and received 202,948 bytes. With the single-value
-control those counts were 28 GETs and 4 HEADs versus 26 GETs and 2 HEADs.
-All timed batches made one REST catalog GET per reader and zero object
-LISTs. These object counts include metadata, data and delete files.
+For the mixed hot key, two pair-plan readers issued 36 object GETs
+and received 204,318 object payload bytes. Two grouped readers issued
+34 GETs and received 202,948 bytes. The single-value control used 28
+and 26 GETs respectively. Every timed batch issued one REST catalog GET
+per reader and zero object HEADs or LISTs. These object counts include
+metadata, data and delete files.
 
 Keep automatic group selection opt-in. Row count and key bounds alone
 cannot distinguish the sparse and hot keys. Before adding a fresh-table
@@ -1175,7 +1179,6 @@ installed FDW `--module`, and a CSV `--output`. The
 warmups, results, plans, elapsed times, client overlap, spill and requests.
 Object bytes count accepted response payloads. Cloud compute, storage,
 network and request charges are unpriced for this local process and fixture.
-
 
 ### Paired group estimates
 
