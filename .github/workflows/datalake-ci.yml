@@ -124,6 +124,30 @@ jobs:
           if [[ "$EVENT" == workflow_dispatch ]]; then selected=true; fi
           echo "integration=$selected" >> "$GITHUB_OUTPUT"
 
+  macos-core:
+    needs: changes
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      needs.changes.outputs.rust == 'true' ||
+      needs.changes.outputs.workflow == 'true'
+    runs-on: macos-15
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install pinned Rust toolchain
+        run: rustup toolchain install "$RUST_PIN" --profile minimal
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest@0.9.137
+      - name: Test the core with host integration
+        working-directory: src/backend/access/lakehouse/core
+        # Release fixture threads after each test. Nextest omits doctests.
+        run: |
+          cargo +"$RUST_PIN" nextest run --locked --release -p pgdatalake-core --test-threads 2
+          cargo +"$RUST_PIN" test --locked --release -p pgdatalake-core --doc
+
   rust-checks:
     needs: changes
     if: >-

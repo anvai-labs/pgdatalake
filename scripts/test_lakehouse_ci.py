@@ -26,6 +26,22 @@ def run(step, **env):
 
 
 class Qualification(unittest.TestCase):
+    def test_macos_core(self):
+        job = JOBS["macos-core"]
+        self.assertEqual(job["needs"], "changes")
+        self.assertEqual(job["if"], JOBS["rust-checks"]["if"])
+        self.assertTrue(job["runs-on"].startswith("macos-"))
+        install = next(step for step in job["steps"]
+                       if step.get("uses") == "taiki-e/install-action@v2")
+        self.assertTrue(install["with"]["tool"].startswith("cargo-nextest@"))
+        test = next(step for step in job["steps"] if "nextest run" in step.get("run", ""))
+        self.assertLess(job["steps"].index(install), job["steps"].index(test))
+        self.assertEqual(test["working-directory"], "src/backend/access/lakehouse/core")
+        self.assertEqual(test["run"].splitlines(), [
+            'cargo +"$RUST_PIN" nextest run --locked --release -p pgdatalake-core --test-threads 2',
+            'cargo +"$RUST_PIN" test --locked --release -p pgdatalake-core --doc',
+        ])
+
     def test_selection(self):
         changes = JOBS["changes"]
         plan = next(step for step in changes["steps"] if step.get("id") == "plan")

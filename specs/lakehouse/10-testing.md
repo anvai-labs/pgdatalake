@@ -59,6 +59,7 @@ The `docs-sentinel` job runs `python3 src/test/lakehouse/test_contract_vectors.p
 push to any branch  -> contract-smoke (source list, sync tests and contract vectors)
 PR to either tier   -> sentinel
                     -> changes -> rust-checks
+                               -> macos-core
                                -> aws-storage-contract -+
                                -> fork-tests -----------+-> build-and-test
                                -> stock-tests ----------+
@@ -75,6 +76,18 @@ reuse the green checks and CLEAN review under
 head merges cleanly with an identical delta. A new head needs fresh CI.
 Use manual dispatch for the full suite before opening a PR when necessary.
 The scheduled drift report never advances the baseline.
+
+The separate `macos-core` job follows the Linux `rust-checks` selection
+for Rust inputs, workflow changes and manual runs. It runs the locked
+release tests for `pgdatalake-core` with the pinned toolchain and default
+features on macOS. Keeping host integration enabled exercises Unix code
+whose dependencies can be missing outside Linux, as in #407. Nextest runs
+each test in its own process with at most two tests at once. This
+releases fixture threads between tests after thread creation failed on
+hosted macOS. Each local store fixture must opt in within its own
+process. Run doctests separately with Cargo.
+The four required checks stay unchanged. Linux retains Clippy and the
+standalone Reader checks.
 
 **Parallel qualification (2026-12-14).** One decision selects both integration
 jobs for Rust and native changes, including live Reader vectors, CTE

@@ -1907,6 +1907,7 @@ mod tests {
     /// network, doc 10 §1).
     #[test]
     fn fetches_and_parses_metadata_from_local_store() {
+        test_allow_local_stores();
         let dir = tempfile::tempdir().unwrap();
         let md_path = dir.path().join("metadata");
         std::fs::create_dir_all(&md_path).unwrap();
@@ -1942,6 +1943,7 @@ mod tests {
         use flate2::write::GzEncoder;
         use std::io::Write as _;
 
+        test_allow_local_stores();
         let dir = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(dir.path()).unwrap();
         let io = StorageIo::open(
@@ -2110,6 +2112,7 @@ mod tests {
     /// (doc 03 §5 failure semantics; callers surface per-kind errors).
     #[test]
     fn missing_object_is_not_found() {
+        test_allow_local_stores();
         let dir = tempfile::tempdir().unwrap();
         let loc = parse_location(&format!("file://{}", dir.path().display())).unwrap();
         let io = StorageIo::open(&loc, None).expect("open store");
