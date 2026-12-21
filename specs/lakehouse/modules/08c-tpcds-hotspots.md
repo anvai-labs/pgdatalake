@@ -434,6 +434,12 @@ matched workload, cost and concurrency gates -> 21a thread experiment
    reproduces. Ship a planner change separately from a Reader change so
    each can be reverted and qualified independently.
 
+The [SF10 division control](fixtures/sf10-gap/household-division.md)
+reproduced both archived engine digests for q37 and q77 on regenerated
+data. Integer division removed 322 extra DuckDB rows on q37 and four
+on q77. Keep the original cohort and the pinned rerun requirement.
+This local check used PostgreSQL heaps.
+
 ### P1 · cost the repeated inner in PostgreSQL
 
 q15 contributes 183.093 s to the 605.770 s matched PG subset. Its
