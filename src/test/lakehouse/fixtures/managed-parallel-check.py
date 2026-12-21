@@ -712,54 +712,52 @@ def exercise(db, directory):
         # 1c8. When a row-limited portal opens its serial scan.  A run core
         #      executes locally leaves the serial arm unopened until demand.
         #      The plan holds a parallel part under a Limit and the serial
-        #      managed CustomScan of eventssmall as the other arm. Under
-        #      recorded statistics that arm's load-table request marks its
-        #      open. The first Execute takes three rows from the Limit arm;
-        #      the resumed run opens the serial arm when it reaches it.
-        arm_route = f"/v1/enrolled/namespaces/{db}/tables/eventssmall"
-        arm_options = PORTAL_PARALLEL_OPTIONS + " -c lakehouse.stats_source=recorded"
-        arm_mark = [0]
+        #      managed CustomScan of eventssmall as the other arm. Pin that
+        #      arm as non-parallel-aware. With recorded stats and reuse off,
+        #      a catalog GET marks the serial arm's open. Observe Bind as
+        #      well as each Execute so an open before the first Execute is
+        #      not hidden by resetting the counter.
+        sql(db, "ALTER TABLE eventssmall SET (parallel_workers = 0)")
+        arm_options = (PORTAL_PARALLEL_OPTIONS + " -c min_parallel_index_scan_size=0"
+                       " -c lakehouse.stats_source=recorded -c lakehouse.reuse_scope=off")
+        arm_settings = "SET lakehouse.stats_source = 'recorded'; SET lakehouse.reuse_scope = off; " + PARALLEL
         union_rows = ("(SELECT a.score FROM events a WHERE a.label = 'g0' LIMIT 5) "
                       "UNION ALL (SELECT s.score FROM eventssmall s)")
-        union_plan = sql(db, "SET lakehouse.stats_source = 'recorded'; " + PARALLEL +
-                         "EXPLAIN (COSTS OFF) " + union_rows)
-        assert "Gather" in union_plan and "Limit" in union_plan \
-            and "LakehouseManagedScan" in union_plan, union_plan
+        union_plan = sql(db, arm_settings + "EXPLAIN (COSTS OFF) " + union_rows)
+        assert "Limit" in union_plan, union_plan
+        assert_mixed_plan(union_plan)
 
-        def mark_arm():
-            arm_mark[0] = len(calls)
+        def observe_serial_loads(query):
+            before_bind = small_loads()
+            loads_per_phase = []
 
-        def loads_so_far(sink):
-            # An after-Execute hook: the serial arm's loads since the mark.
-            def after(index, end):
-                sink.append(sum(1 for (m, p) in calls[arm_mark[0]:]
-                                if m == "GET" and p == arm_route))
-            return after
+            def record_loads():
+                loads_per_phase.append(small_loads() - before_bind)
 
-        arm_loads = []
-        arm_values, arm_ends = suspended_portal_values(
-            db, union_rows, (3, 0), 3, options=arm_options, before_first_execute=mark_arm,
-            after_execute=loads_so_far(arm_loads))
+            values, ends = suspended_portal_values(
+                db, query, (3, 0), 3, options=arm_options, before_first_execute=record_loads,
+                after_execute=lambda _index, _end: record_loads())
+            return values, ends, loads_per_phase
+
+        arm_values, arm_ends, arm_loads = observe_serial_loads(union_rows)
         assert arm_ends == ["suspended", "complete"], arm_ends
-        assert arm_loads == [0, 1], ("only the resumed Execute opens the serial arm", arm_loads)
+        assert arm_loads == [0, 0, 1], ("only the resumed Execute opens the serial arm", arm_loads)
         assert [int(v) for v in sql(db, SERIAL + "SET lakehouse.stats_source = 'recorded'; "
                              + union_rows).split()] == arm_values
         #      If the resumed run fails before reaching the serial arm, that
         #      arm stays unopened: the fourth row of the Limit arm divides by zero.
         failing_rows = ("(SELECT a.score / (row_number() OVER () - 4) FROM events a "
                         "WHERE a.label = 'g0' LIMIT 4) UNION ALL (SELECT s.score FROM eventssmall s)")
-        failing_plan = sql(db, "SET lakehouse.stats_source = 'recorded'; " + PARALLEL +
-                           "EXPLAIN (COSTS OFF) " + failing_rows)
-        assert "Gather" in failing_plan and "LakehouseManagedScan" in failing_plan, failing_plan
+        failing_plan = sql(db, arm_settings + "EXPLAIN (COSTS OFF) " + failing_rows)
+        assert "Limit" in failing_plan, failing_plan
+        assert_mixed_plan(failing_plan)
         sql(db, SERIAL + failing_rows, error="22012")
-        fail_loads = []
-        fail_values, fail_ends = suspended_portal_values(
-            db, failing_rows, (3, 0), 3, options=arm_options, before_first_execute=mark_arm,
-            after_execute=loads_so_far(fail_loads))
+        fail_values, fail_ends, fail_loads = observe_serial_loads(failing_rows)
         assert fail_ends == ["suspended", "error:22012"], (fail_ends, failing_plan)
-        assert len(fail_values) == 3 and fail_loads == [0, 0], (
+        assert len(fail_values) == 3 and fail_loads == [0, 0, 0], (
             "a resumed run that fails before reaching the serial arm leaves it unopened",
             fail_loads, failing_plan)
+        sql(db, "ALTER TABLE eventssmall RESET (parallel_workers)")
         receipt["serial_custom_scan_beside_parallel"][
             "row_limited_portal_opens_its_serial_scan_at_its_first_demand"] = True
 
