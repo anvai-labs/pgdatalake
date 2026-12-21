@@ -27,6 +27,11 @@ impl SingleResponse {
     }
 }
 
+/// Local request extension, copied by the SDK on range resumes. Carries
+/// only the charged byte count, never the reservation or access authority.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct FundedRange(pub(super) u64);
+
 #[derive(Debug)]
 pub(super) struct ProofConnector<C>(pub(super) C);
 
@@ -59,7 +64,11 @@ fn range_length(value: &str) -> Option<u64> {
     last.checked_sub(first)?.checked_add(1)
 }
 
-fn validate_range(response: &HttpResponse, proof: bool) -> Result<(), HttpError> {
+fn validate_range(
+    response: &HttpResponse,
+    proof: bool,
+    funded: Option<FundedRange>,
+) -> Result<(), HttpError> {
     let headers = response.headers();
     let length = headers
         .get("content-range")
@@ -69,14 +78,15 @@ fn validate_range(response: &HttpResponse, proof: bool) -> Result<(), HttpError>
         .get("content-length")
         .and_then(|v| v.to_str().ok())
         .and_then(decimal);
-    // On ordinary reads collect_range_body diagnoses short and long
-    // bodies separately as StorageError::Decode. Preserve those errors.
-    // Proofs additionally demand a matching declared size up front.
+    // Unfunded ordinary reads retain collect_range_body's distinct short
+    // and long body diagnostics. After these headers the SDK exposes
+    // only the range span, so check the declared body size here.
     if headers.get_all("content-range").iter().count() != 1
         || headers.get_all("content-length").iter().count() != 1
         || length.is_none()
         || declared.is_none()
-        || (proof && length != declared)
+        || ((proof || funded.is_some()) && length != declared)
+        || funded.is_some_and(|limit| declared.is_some_and(|bytes| bytes > limit.0))
     {
         return Err(HttpError::new(
             HttpErrorKind::Decode,
@@ -90,6 +100,7 @@ fn validate_range(response: &HttpResponse, proof: bool) -> Result<(), HttpError>
 impl HttpService for ProofService {
     async fn call(&self, request: HttpRequest) -> Result<HttpResponse, HttpError> {
         let proof = request.extensions().get::<SingleResponse>().cloned();
+        let funded = request.extensions().get::<FundedRange>().copied();
         // A 503 before a body is available may still be retried. Once the
         // body has started, never send a second request to splice a tail.
         if proof.as_ref().is_some_and(SingleResponse::observed) {
@@ -102,7 +113,19 @@ impl HttpService for ProofService {
         let response = self.0.execute(request).await?;
         let status = response.status().as_u16();
         if status == 206 {
-            validate_range(&response, proof.is_some())?;
+            validate_range(&response, proof.is_some(), funded)?;
+        } else if funded.is_some() {
+            if !response.status().is_success() {
+                // The SDK collects error text even for a one-byte probe.
+                // Preserve status and headers for retries and classification,
+                // but never poll an unfunded diagnostic body.
+                return Ok(response.map(|_| Vec::new().into()));
+            }
+            // A resumed body may bypass the SDK's initial status check.
+            return Err(HttpError::new(
+                HttpErrorKind::Decode,
+                std::io::Error::other("expected a partial object response"),
+            ));
         }
         let Some(proof) = proof else {
             return Ok(response);

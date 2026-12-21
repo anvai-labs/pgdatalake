@@ -12,6 +12,7 @@ use object_store::PutPayload;
 
 use crate::catalog::metadata::TableMetadata;
 use crate::parquet::{GroupReadPolicy, ReadWindowGrowth};
+use crate::range_admission::{RangeAdmission, RangePermit};
 use crate::read_profile::{measure, Timer};
 
 #[cfg(feature = "host-integration")]
@@ -27,7 +28,7 @@ pub(crate) use request_meter::{begin_request_capture, end_request_capture};
 pub use request_meter::{RequestOutcomes, S3RequestMeter, S3RequestMetrics};
 #[cfg(feature = "host-integration")]
 pub(crate) use transport::set_enabled as set_read_transport_pool_enabled;
-use transport::{ProofConnector, ReadTransport, ScopedS3Connector, SingleResponse};
+use transport::{FundedRange, ProofConnector, ReadTransport, ScopedS3Connector, SingleResponse};
 
 /// Errors surfaced to the C glue; `NotFound` is distinct (doc 03 §5).
 #[derive(Clone, Debug)]
@@ -313,12 +314,20 @@ pub(crate) type ReadInterruptProbe = extern "C" fn() -> bool;
 /// Per-open cooperative cancellation for blocking native readers.
 #[derive(Clone, Default, Debug)]
 pub struct ReadCancellation {
+    ranges: Option<RangeAdmission>,
     cancelled: std::sync::Arc<std::sync::atomic::AtomicBool>,
     #[cfg(feature = "host-integration")]
     requests: Option<std::sync::Arc<tokio::sync::Semaphore>>,
 }
 
 impl ReadCancellation {
+    // Attach only to this open. Previously cloned cancellation tokens
+    // continue to signal the same flag without acquiring this capacity.
+    pub(crate) fn with_range_admission(mut self, owner: &RangeAdmission) -> Self {
+        self.ranges = Some(owner.clone());
+        self
+    }
+
     /// Pools created by one backend share a single request limit even
     /// across portals. Do not change it underneath an existing pool.
     #[cfg(feature = "host-integration")]
@@ -898,6 +907,26 @@ impl StorageIo {
         runtime().block_on(wait_for_read(self.read_interrupt.as_ref(), request))?
     }
 
+    /// Static upper bound on one range, independent of transient availability.
+    pub(crate) fn range_ceiling(&self) -> u64 {
+        self.native_cancellation()
+            .and_then(|token| token.ranges.as_ref())
+            .map_or(u64::MAX, RangeAdmission::max_bytes)
+    }
+
+    async fn range_permit(&self, len: u64) -> Result<Option<RangePermit<'_>>, StorageError> {
+        let Some(token) = self.native_cancellation() else {
+            return Ok(None);
+        };
+        let Some(owner) = &token.ranges else {
+            return Ok(None);
+        };
+        token.check()?;
+        let permit = owner.acquire(len).await?;
+        token.check()?;
+        Ok(Some(permit))
+    }
+
     /// Hold through body consumption, including conditional validation.
     /// Ordinary readers have no semaphore. The enclosing read future
     /// polls cancellation while queued and while the request is in flight.
@@ -1092,12 +1121,16 @@ impl StorageIo {
         use object_store::{GetOptions, GetRange};
         #[cfg(feature = "host-integration")]
         let _request = self.helper_request().await?;
+        let range_permit = self.range_permit(1).await?;
         let path = Self::full_path(key);
-        let opts = GetOptions {
+        let mut opts = GetOptions {
             range: Some(GetRange::Bounded(0..1)),
             if_none_match: Some(e_tag.to_string()),
             ..Default::default()
         };
+        if range_permit.is_some() {
+            opts.extensions.insert(FundedRange(1));
+        }
         let response = {
             let _timer = Timer::new(|p| &mut p.range_headers_ns);
             match self.store.get_opts(&path, opts).await {
@@ -1108,6 +1141,11 @@ impl StorageIo {
                 other => other.map_err(StorageError::from_provider_read)?,
             }
         };
+        if range_permit.is_some() && response.range.end.saturating_sub(response.range.start) > 1 {
+            return Err(StorageError::Decode(
+                "validation exceeds its funded size".into(),
+            ));
+        }
         let meta = ObjectMetadata {
             size: response.meta.size,
             e_tag: response.meta.e_tag.clone(),
@@ -1249,12 +1287,16 @@ impl StorageIo {
         use object_store::{GetOptions, GetRange};
         #[cfg(feature = "host-integration")]
         let _request = self.helper_request().await?;
+        let range_permit = self.range_permit(len).await?;
         let path = Self::full_path(key);
         let mut opts = GetOptions {
             range: Some(GetRange::Bounded(offset..offset.saturating_add(len))),
             if_match: if_match.map(str::to_owned),
             ..Default::default()
         };
+        if range_permit.is_some() {
+            opts.extensions.insert(FundedRange(len));
+        }
         if let Some(permit) = &proof {
             opts.extensions.insert(permit.clone());
         }
@@ -1274,7 +1316,7 @@ impl StorageIo {
         {
             return Err(StorageError::Precondition("unexpected data range".into()).into());
         }
-        if crate::memory::front::enabled()
+        if (range_permit.is_some() || crate::memory::front::enabled())
             && response.range.end.saturating_sub(response.range.start) > len
         {
             return Err(StorageError::Decode("object range exceeds its funded size".into()).into());

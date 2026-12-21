@@ -249,6 +249,17 @@ def check_decode_batches(vector, host, source, kind, witness, scan, **route):
         with TestCase().assertRaises(TypeError):
             sizes([7], unexpected, read_preferences=profile, **old)
 
+    from pgdatalake_embedded import ReaderAdmission
+    for limits in ({"max_range_requests": 2}, {"max_range_bytes": 1024},
+                   {"max_range_requests": True, "max_range_bytes": 2},
+                   {"max_range_requests": 0, "max_range_bytes": 1}):
+        with TestCase().assertRaises(ValueError):
+            ReaderAdmission(1, 4, 1 << 20, **limits)
+    owner = ReaderAdmission(1, 4, 1 << 20, max_range_requests=1, max_range_bytes=1 << 20)
+    assert sizes([7], admission=owner, read_preferences=profile) == [2048, 3]
+    assert owner.range_requests_admitted > 0 and owner.peak_range_requests == 1
+    assert 0 < owner.peak_range_bytes <= 1 << 20 and owner.active_streams == 0
+
 
 def check_recorded_coverage(scan, generation, full):
     """Use identical predicates and residuals on the installed local and Glue routes."""

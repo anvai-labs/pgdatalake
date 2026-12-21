@@ -26,6 +26,7 @@ use arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use crate::catalog::metadata::{FormatVersion, IcebergType, Schema as IcebergSchema};
 use crate::parquet::ParquetRows;
 pub use crate::parquet::{DecodeBatchRows, ReadWindowGrowth};
+pub use crate::range_admission::{RangeAdmission, RangeStats};
 use crate::read_binding::{checked_endpoint, PgDatalakeReadStatus};
 use crate::read_binding::{
     PreparedReadPlan, ReadBinding, ReadError, ReadTaskOptions, TaskOpenError,
@@ -490,6 +491,7 @@ pub(crate) enum CoverageStats {
 /// Re-admit the table when starting a new query or when the grant changes.
 #[derive(Clone)]
 pub struct PublishedReadPlan {
+    ranges: Option<RangeAdmission>,
     plan: Arc<PreparedReadPlan>,
     format_version: FormatVersion,
     schema: SchemaRef,
@@ -500,6 +502,14 @@ pub struct PublishedReadPlan {
 }
 
 impl PublishedReadPlan {
+    /// Share a process-local range ceiling across this plan and its future
+    /// file tiles. The host supplies the same owner to other participating plans.
+    #[must_use]
+    pub fn with_range_admission(mut self, owner: &RangeAdmission) -> Self {
+        self.ranges = Some(owner.clone());
+        self
+    }
+
     /// Overlay only the specified preferences for this read.
     #[must_use]
     pub fn with_read_preferences(mut self, values: ReadPreferences) -> Self {
@@ -530,6 +540,7 @@ impl PublishedReadPlan {
     ) -> Self {
         Self {
             plan: Arc::new(plan),
+            ranges: None,
             format_version,
             schema,
             budget: Arc::new(budget),
@@ -629,6 +640,10 @@ impl PublishedReadPlan {
     ) -> Result<VisibleBatchStream, VisibleReadError> {
         require_blocking_thread()?;
         cancellation.check()?;
+        let cancellation = match &self.ranges {
+            Some(owner) => cancellation.with_range_admission(owner),
+            None => cancellation,
+        };
         Ok(VisibleBatchStream::new(self, tasks, cancellation))
     }
 }

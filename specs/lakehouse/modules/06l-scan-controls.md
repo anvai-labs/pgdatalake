@@ -4,8 +4,9 @@
 resources. Anvai Lake I/O chooses local physical work. The host schedules
 the result. A change in transfer strategy must leave ownership of visible
 rows unchanged. The [v1 profile](#first-boundary--physical-preferences-v1)
-implements the preference handoff. The parent scheduling rules below
-remain a design target.
+implements the preference handoff. [Process-local range admission](#process-local-range-admission-2026-12-21)
+bounds active requests and requested bytes across participating tiles.
+Distributed grants remain a design target.
 
 The [current file tile](02d-embedded-published-reader.md#file-tiles-for-host-scheduling)
 is the unit a prepared published plan can hand to a host. The
@@ -239,6 +240,81 @@ fences old replies and starts from its committed assignment under a fresh
 epoch. An exposed stream cannot replay its prefix transparently. Keep
 [writer publication](06k-arrow-table-writes.md) and its durable winner
 separate from reader completion.
+
+## Process-local range admission (2026-12-21)
+
+One host may give several prepared plans, their file tiles and recorded
+runs the same `RangeAdmission`. Bind it before issuing the assignments.
+The range owner contains capacity and counters only. Tile opens still
+take independent cancellation tokens, even when scans share one
+storage handle. Clones of a scan or statement authority share one
+immutable handle template. Clone the handle for an individual open
+before attaching an interrupt or range owner. Reusing a template
+never expands the admitted scope. A cache hit needs no range reservation. A miss or
+validation that reaches the storage range boundary takes a reservation
+irrespective of window mode, width, cache tier or file count.
+
+```text
+          owner (2 operations, 8 bytes)
+           /                       \
+    tile A, fetch 5            tile B, fetch 4
+    holds 1 and 5              holds slot, waiting for 4
+           |                       |
+        finish                  acquires 4 bytes
+           +--------+--------------+
+                    |
+        provider attempts metered separately
+```
+
+Charge the requested compressed length, including any gap, before
+issuing a range. A conditional one-byte check costs one byte. Require a
+positive slot and byte limit within the semaphore representation.
+Clip optional footer tails and ordinary window growth to the same
+static limit. When a touching run or small batch cannot fit, keep
+smaller legal reads. For a continued Parquet group, constrain each
+union and whole-group candidate by the static parent byte ceiling. Preserve
+smaller viable unions. Momentary changes in free capacity must leave
+range geometry unchanged.
+The final gate still checks every physical range. An individual range
+larger than the entire allowance must fail before dispatch. A caller with a
+smaller budget can choose smaller windows before starting a new scan.
+Do not replay an exposed prefix. This
+slice defers splitting a single fetch.
+
+All requests acquire a slot then bytes, in the same order. A queued
+byte waiter may hold a slot. No issued request waits for a further
+permit to collect its own body. Keep both until body consumption,
+error or cancellation drops the local future. Recheck cancellation
+after waiting. Reject a larger declared response before collecting it.
+For funded HTTP ranges, compare Content-Length with the Content-Range
+span and the reservation at the transport boundary on every attempt,
+including conditional validation and resumed reads. A contradictory
+length must free capacity even when the server never sends the body.
+A conditional 304 has no body to charge beyond its probe reservation.
+For unsuccessful funded requests, retain the status and headers for
+retry and failure classification. Discard error bodies before the SDK
+can collect them as diagnostic text. A denial, failed precondition or
+missing object must release its reservation even if no body arrives.
+The gate bounds requested bytes in active local range operations.
+Provider retries, an already transmitted request after cancellation,
+network buffers, whole objects, HEAD, catalog traffic, retained windows,
+decoders and Arrow output have separate accounting. Never equate an
+admission with an HTTP attempt or a cache hit.
+
+Use this gate for data ranges after preparing an embedded published
+plan. Rust can attach it directly or through `ReaderAdmission`.
+Local and Glue Python runs use the same optional pair on their
+`ReaderAdmission`. Omitting both retains existing behavior. Supplying
+one alone is invalid. Keep PostgreSQL's existing helper and server
+admission, standalone full-object verification, and distributed grants
+separate. A local counter cannot enforce a cross-process ceiling.
+
+The [signed loopback test](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/parquet.rs)
+`range_parent_constrains_bulk_runs_before_issuing_demand` fixes the
+file, projection and row group and varies the allowance. It checks
+every returned value and the longest request. [Provider failures](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/storage/conditional_tests.rs)
+cover cancellation, malformed bodies and cache hits. [Disjoint file tiles](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/read_task_tests.rs)
+share the same grant while retaining duplicate keys, deletes and NULLs.
 
 ## Delivery gates
 

@@ -367,7 +367,7 @@ pub(crate) const FOOTER_PREFETCH_MIN_FILE_LEN: u64 = 128 * 1024;
 ///
 /// When `prefetch_tail` is true and `declared_len` is at least
 /// `FOOTER_PREFETCH_MIN_FILE_LEN`, the initial range fetches
-/// `FOOTER_PREFETCH_BYTES` from the end of the file so ordinary footers land in
+/// up to `FOOTER_PREFETCH_BYTES` within the range grant so ordinary footers land in
 /// one GET; oversized metadata fetches only the missing prefix with zero
 /// duplicate bytes.
 ///
@@ -398,6 +398,8 @@ pub(crate) async fn read_footer(
         prefetch_tail && declared_len.is_some_and(|len| len >= FOOTER_PREFETCH_MIN_FILE_LEN);
     let tail_len = if use_prefetch {
         FOOTER_PREFETCH_BYTES
+            .min(io.range_ceiling())
+            .max(FOOTER_SIZE as u64)
     } else {
         FOOTER_SIZE as u64
     };
@@ -869,6 +871,26 @@ mod tests {
         // Exactly ONE cache miss (1 GET) and ZERO HEADs.
         assert_eq!(cache.counters(), (0, 1));
         assert_eq!(heads.load(Ordering::Relaxed), 0);
+
+        // A smaller parent still permits a usable suffix.
+        let owner = crate::published_reader::RangeAdmission::new(1, 4096).unwrap();
+        let bounded = io.clone().with_cancellation(
+            crate::published_reader::ReadCancellation::default().with_range_admission(&owner),
+        );
+        let tail = bounded
+            .read(read_footer(
+                &bounded,
+                "large.parquet",
+                Some(large_bytes.len() as u64),
+                None,
+                FooterFetch::Direct,
+                true,
+            ))
+            .unwrap()
+            .unwrap();
+        assert_eq!(rows_of(&tail), rows as i64);
+        assert_eq!(owner.stats().peak_bytes, 4096);
+        assert_eq!(owner.stats().admitted, 1);
 
         // 2. Small object (< 128 KiB): stays on exact 2-GET footer path even
         //    when prefetch_tail is true (no data-page over-read).

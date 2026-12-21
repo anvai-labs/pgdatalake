@@ -24,6 +24,7 @@ pub fn plan_touching(
     footer_start: u64,
     slots: usize,
     bytes_per_slot: u64,
+    max_range_bytes: u64,
 ) -> Option<TouchingPlan> {
     if !(1..=MAX_SLOTS).contains(&slots) || chunks.len() > slots {
         return None;
@@ -49,7 +50,10 @@ pub fn plan_touching(
         let mut count = 1;
         for next in &chunks[i + 1..] {
             let reserve = (unpaired - count - 1) as u64 * UNPAIRED_WINDOW_MIN;
-            let available = remaining.saturating_sub(reserve).min(MAX_RUN_BYTES);
+            let available = remaining
+                .saturating_sub(reserve)
+                .min(MAX_RUN_BYTES)
+                .min(max_range_bytes);
             if next.start != end || next.end - first.start > available {
                 break;
             }

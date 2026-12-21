@@ -490,8 +490,8 @@ pub unsafe extern "C" fn pg_datalake_scan_export_plan(
 /// `s3_access_key` / `s3_secret_key` (NULL or empty = none).
 ///
 /// # Safety
-/// `plan_json` must be a valid NUL-terminated C string produced by
-/// `pg_datalake_scan_export_plan`; the key arguments are NULL or valid
+/// `plan_json` must be a valid NUL-terminated C string. The parser
+/// checks the same-build export format. Key arguments are NULL or valid
 /// NUL-terminated C strings; the returned session is freed exactly once with
 /// `pg_datalake_scan_free`.
 #[no_mangle]
@@ -5446,6 +5446,55 @@ mod tests {
         );
         for missing in ["k", "V", "missing"] {
             assert_eq!(projected_types(&schema, &["v", missing]), None);
+        }
+    }
+
+    #[test]
+    fn worker_import_rejects_bare_and_partial_plans_before_io() {
+        let (read, requests) = crate::read_task_tests::scan_helpers::ffi_fixture(false, None);
+        let initial = requests();
+        let mut leader = ScanSession::from_read_plan(read);
+        let mut error = [0; 256];
+        // SAFETY: live leader, writable buffer, and a single free after copying.
+        let record: serde_json::Value = unsafe {
+            let json =
+                pg_datalake_scan_export_plan(&raw mut leader, error.as_mut_ptr(), error.len());
+            assert!(!json.is_null());
+            let copy = borrow_string(json);
+            pg_datalake_import_result_free(json);
+            serde_json::from_str(&copy).unwrap()
+        };
+        let fields = record["preferences"].as_object().unwrap();
+        assert_eq!(fields.len(), 8);
+        let partial = fields.keys().map(|field| {
+            let mut changed = record.clone();
+            changed["preferences"]
+                .as_object_mut()
+                .unwrap()
+                .remove(field);
+            changed
+        });
+        for candidate in std::iter::once(record["read"].clone()).chain(partial) {
+            let wire = CString::new(serde_json::to_vec(&candidate).unwrap()).unwrap();
+            error.fill(0);
+            // SAFETY: valid live C string, absent credentials and writable
+            // diagnostics. A successful import must be freed even on failure.
+            let imported = unsafe {
+                pg_datalake_scan_import_plan(
+                    wire.as_ptr(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    error.as_mut_ptr(),
+                    error.len(),
+                )
+            };
+            if !imported.is_null() {
+                // SAFETY: the unexpected live session is exclusively owned.
+                unsafe { pg_datalake_scan_free(imported) };
+                panic!("incomplete worker plan accepted");
+            }
+            assert_ne!(error[0], 0);
+            assert_eq!(requests(), initial);
         }
     }
 

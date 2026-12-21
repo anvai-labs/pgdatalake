@@ -1,12 +1,21 @@
 # Lakehouse progress and release gates
 
+## Range admission under one process owner
+
+2026-12-21 · [06l](modules/06l-scan-controls.md#process-local-range-admission-2026-12-21)
+limits concurrent ranges and requested bytes across participating file
+tiles and recorded local or Glue streams. [Portable group tests](../../src/backend/access/lakehouse/core/anvai-io-plan/tests/groups.rs)
+exercise partial merging at a smaller ceiling. The [installed wheel fixture](../../src/test/lakehouse/fixtures/embedded_reader_fixture.py)
+checks admission and Arrow equivalence. The limits are optional and local
+to one process. Provider attempts and resident bytes remain separate.
+
 ## Shared scan preferences
 
 2026-12-21 · [06l](modules/06l-scan-controls.md) carries seven physical
 hints through a checked Rust record. The [worker regression](../../src/backend/access/lakehouse/core/pgdatalake-core/src/ffi.rs)
 compares the imported settings and provider count. The [wheel fixture](../../src/test/lakehouse/fixtures/embedded_reader_fixture.py)
 checks matching Arrow output, explicit hints and refusal before
-authorization on local and emulated Glue routes. Parent limits and
+authorization on local and emulated Glue routes. Distributed grants and
 downstream dependency pins remain separate work.
 
 ## Continued Parquet group controls

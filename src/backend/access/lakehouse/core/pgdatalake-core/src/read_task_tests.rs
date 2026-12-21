@@ -3735,3 +3735,63 @@ fn read_task_default_keeps_speculative_io_off() {
         crate::parquet::DecodeBatchRows::default()
     );
 }
+
+#[test]
+fn range_parent_follows_file_tiles_and_rejects_oversize_before_dispatch() {
+    use crate::published_reader::RangeAdmission;
+    for (slots, bytes) in [(0, 1), (1, 0), (usize::MAX, 1), (1, usize::MAX)] {
+        assert!(RangeAdmission::new(slots, bytes).is_none());
+    }
+    let fixture = SignedFixture::new(fixture_objects(Some(7)), ProviderResponse::Available);
+    let plan = fixture
+        .published_table()
+        .prepare(
+            &["ns"],
+            "events",
+            fixture_credentials(),
+            VisibleScanRequest::new(PIN, &[7], 2, BYTE_BUDGET),
+        )
+        .unwrap();
+    let limits = ReadTileLimits {
+        max_files: NonZeroUsize::MIN,
+        ..ReadTileLimits::default()
+    };
+    let tiny = RangeAdmission::new(1, 1).unwrap();
+    let before = fixture.requests().len();
+    for tile in plan.clone().with_range_admission(&tiny).tiles(limits) {
+        let mut stream = tile.open(ReadCancellation::default()).unwrap();
+        assert!(stream.next_batch().is_err());
+    }
+    assert_eq!(fixture.requests().len(), before);
+    assert_eq!(tiny.stats().admitted, 0);
+    let parent = RangeAdmission::new(1, 1 << 20).unwrap();
+    let plan = plan.with_range_admission(&parent);
+    let mut workers = vec![];
+    for tile in plan.tiles(limits) {
+        workers.push(std::thread::spawn(move || {
+            let mut stream = tile.open(ReadCancellation::default()).unwrap();
+            let result = stream.next_batch().unwrap().unwrap();
+            assert!(stream.next_batch().unwrap().is_none());
+            long_column(result.record_batch(), 0)
+                .iter()
+                .collect::<Vec<_>>()
+        }));
+    }
+    let values: Vec<_> = workers
+        .into_iter()
+        .flat_map(|w| w.join().unwrap())
+        .collect();
+    assert_eq!(values, [Some(20), Some(20), Some(99), Some(20), None]);
+    let s = parent.stats();
+    assert_eq!(s.active_requests, 0);
+    assert_eq!(s.active_bytes, 0);
+    assert_eq!(s.peak_requests, 1);
+    assert!(s.peak_bytes > 0 && s.peak_bytes <= 1 << 20);
+    assert_eq!(
+        s.admitted,
+        fixture.requests()[before..]
+            .iter()
+            .filter(|r| r.range.is_some())
+            .count() as u64
+    );
+}

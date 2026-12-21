@@ -168,6 +168,32 @@ Inspect `pool.active_streams`, `pool.retained_batches` and `pool.retained_bytes`
 individually. Keeping an Arrow slice can keep a whole batch charged after
 return. The cap excludes decoding, cache storage and host copies.
 
+### Bound active range reads
+
+Share one owner among concurrent jobs in a process. Supply both
+range limits or omit both. Omission leaves range scheduling unchanged.
+
+```python
+pool = ReaderAdmission(max_streams=4, max_batches=32, max_bytes=256 << 20,
+                       max_range_requests=4, max_range_bytes=8 << 20)
+# Pass admission=pool to each scan_local or scan_glue call.
+print(pool.range_requests_admitted, pool.peak_range_requests, pool.peak_range_bytes)
+```
+
+These illustrative limits allow four simultaneous range operations
+and 8 MiB of combined requested bodies. Both limits must be positive.
+Bytes must fit one weighted permit (at most 4 GiB minus one byte on
+64-bit hosts). A single mandatory miss above the byte cap fails.
+Allow space for the largest required page, dictionary and metadata
+request. Tight caps can increase GETs by breaking up optional windows.
+
+The three counters cover admitted data range operations, including
+errors, after preparing a plan. They return `None` without an owner
+range limit. A cache hit takes no permit. Validation may issue its own
+request. Use provider metrics for actual attempts, including retries.
+Catalog reads, whole objects, stored output and decoder memory have
+separate limits.
+
 ## Glue and S3 on the official AWS Emulator
 
 `GlueTable(client, catalog_id, database, name).describe()` returns the regional Glue definition. `scan_glue` accepts an exact catalog assignment with a `manifest_list_sha256` witness, the enrolled S3 root and endpoint, and explicit signing credentials. Glue selects the metadata pointer. The reader confines object access to that root and verifies UUID, schema, pin and manifest witness. The current direct profile covers external Iceberg tables with whole-table access and explicit S3 access-key/secret credentials. Session credentials, Lake Formation grants and hosted IAM require separate qualification.

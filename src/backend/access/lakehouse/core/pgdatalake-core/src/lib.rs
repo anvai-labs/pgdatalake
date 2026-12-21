@@ -40,6 +40,7 @@ pub mod publication_transport;
 pub mod publication_worker;
 pub mod published_reader;
 pub mod puffin;
+mod range_admission;
 mod read_binding;
 mod read_controls;
 pub mod read_estimate;

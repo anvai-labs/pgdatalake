@@ -21,6 +21,29 @@ The producer publishes a candidate artifact by digest and a provenance attestati
 
 **Independent red test** Try the stock package on clean released PG with only read capabilities, and a consumer requesting `managed_append`. Expect stock SQL install and published reads to pass and that capability negotiation to fail before startup. Substitute a wrong digest, architecture, PG major or unknown required contract version; emit no traffic or catalog mutation. A consumer can keep serving its previous compatible digest while capability negotiation fails. Test install N, N→N+1 upgrade, logical dump/restore and a mixed-version refusal. Binary rollback after a ledger upgrade is permitted only if the old build can read every live attempt and receipt. Otherwise quiesce, roll forward or restore/reconcile under fencing. Preserve unresolved attempts and payloads across upgrades. Include actual stock and fork receipts before labelling either deliverable supported.
 
+## Pre-release migration for scan preferences (2026-12-21)
+
+Upgrade the [06l reader](06l-scan-controls.md) and its controller as a unit.
+
+* Python local and Glue scans take one `read_preferences` argument.
+  Replace the old standalone growth and decode keywords with
+  `read_preferences=ReadPreferences(window_growth="bulk", decode_batch_rows=8192)`
+  when those are the desired values. Omission inherits. The wheel,
+  native library, comparison harness and caller must agree. Install a
+  distinct version and record its digest if an earlier wheel was
+  distributed. Never overwrite a distributed wheel under its old name.
+* The PostgreSQL worker payload now contains `read` and a complete v1
+  `preferences` record. The C function signatures are unchanged.
+  Quiesce existing work, deploy the matching producer and consumer
+  together and restart before comparing builds. Never replay a saved
+  payload across builds. The [import regression](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/ffi.rs)
+  checks rejection before any worker provider request. This applies
+  to fork and stock packages.
+* Leave pinned downstream binaries on their qualified capabilities
+  until they have independently tested a pin update. For SQL comparisons
+  record the loaded library digest, effective settings, source pin, cache
+  state, participant counts and result digest for each arm.
+
 ## Anvai Lake I/O distribution boundary
 
 2026-12-13

@@ -299,3 +299,16 @@ exercise strict coverage, exact limits, invalid geometry and extreme
 offsets. The loopback test `continued_group_respects_configured_width`
 checks the actual three-window path. A pair of disjoint leaves alone
 would not qualify because it saves no requests.
+
+### Per-request ceilings (2026-12-21)
+
+The [range grant](06l-scan-controls.md#process-local-range-admission-2026-12-21)
+provides a static bound on each window. The pre-release
+`plan_touching` function takes that bound explicitly. Supply
+`u64::MAX` if the caller has no additional ceiling. The existing
+per-run and combined slot caps still apply. For continued groups,
+`GroupPolicy::bounded_by` intersects successive bounds and retains
+legal partial merges. An individual leaf over the bound declines
+group prefetch and returns to the ordinary decoder. The storage
+gate decides whether each actual miss fits. No provider call is
+needed to compute either plan.

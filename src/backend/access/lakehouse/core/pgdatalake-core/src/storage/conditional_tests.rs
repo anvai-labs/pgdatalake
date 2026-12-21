@@ -137,7 +137,7 @@ fn malformed_range_bodies_never_fill_the_block_cache() {
     let server = Server::http("127.0.0.1:0").unwrap();
     let io = open_bound_fixture(format!("http://{}", server.server_addr()));
     let responder = std::thread::spawn(move || {
-        for body in ["abcdefgh", "", "a"] {
+        for body in ["abcdefgh", "", "abcdefgh", "", "a"] {
             let request = server
                 .recv_timeout(Duration::from_secs(4))
                 .unwrap()
@@ -167,9 +167,21 @@ fn malformed_range_bodies_never_fill_the_block_cache() {
         );
         assert_eq!(cache.stats().3, 0);
     }
+    // Funded reads must reject the same bad lengths at the headers.
+    let owner = crate::published_reader::RangeAdmission::new(1, 1).unwrap();
+    let io = io.with_cancellation(super::ReadCancellation::default().with_range_admission(&owner));
+    let read = || cache.get_range(&io, "", "table/data.parquet", 0, 1);
+    for _ in 0..2 {
+        assert!(read().is_err());
+        assert_eq!(owner.stats().active_requests, 0);
+        assert_eq!(owner.stats().active_bytes, 0);
+        assert_eq!(cache.stats().3, 0);
+    }
     assert_eq!(read().unwrap(), b"a");
     assert_eq!(read().unwrap(), b"a");
-    assert_eq!(cache.stats(), (1, 3, 1, 1, 1));
+    assert_eq!(cache.stats(), (1, 5, 1, 1, 1));
+    assert_eq!(owner.stats().admitted, 3);
+    assert_eq!(owner.stats().active_bytes, 0);
     responder.join().unwrap();
 }
 
@@ -343,4 +355,179 @@ fn exact_parquet_body_requires_a_whole_response() {
             "{result:?}"
         );
     }
+}
+
+#[test]
+fn range_parent_rejects_oversized_headers_before_body_and_releases_sibling() {
+    use crate::published_reader::RangeAdmission;
+    use std::io::Write;
+
+    use super::StorageError;
+
+    for (status, validate) in [
+        (206, false),
+        (206, true),
+        (403, false),
+        (412, false),
+        (404, true),
+    ] {
+        let server = Server::http("127.0.0.1:0").unwrap();
+        let owner = RangeAdmission::new(1, 1).unwrap();
+        let io = open_bound_fixture(format!("http://{}", server.server_addr()))
+            .with_cancellation(super::ReadCancellation::default().with_range_admission(&owner));
+        let responder = std::thread::spawn(move || {
+            let next = || {
+                server
+                    .recv_timeout(Duration::from_secs(5))
+                    .unwrap()
+                    .unwrap()
+            };
+            let mut stalled = next().into_writer();
+            write!(
+                stalled,
+                "HTTP/1.1 {status} Response\r\nContent-Length: 8\r\nConnection: close\r\n"
+            )
+            .unwrap();
+            if status == 206 {
+                stalled
+                    .write_all(
+                        b"Content-Range: bytes 0-0/8\r\n\
+                    ETag: \"current\"\r\nLast-Modified: Sat, 21 Nov 2026 14:00:00 GMT\r\n",
+                    )
+                    .unwrap();
+            }
+            stalled.write_all(b"\r\n").unwrap();
+            stalled.flush().unwrap();
+            // No body or EOF before the sibling gets the only permit.
+            // The SDK still retries a transient status within that admission.
+            if status == 403 {
+                next().respond(range_response(503, None, "busy")).unwrap();
+            }
+            next()
+                .respond(range_response(206, Some("bytes 1-1/8"), "b"))
+                .unwrap();
+            next().respond(range_response(304, None, "")).unwrap();
+            drop(stalled);
+        });
+        runtime().block_on(async {
+            tokio::time::timeout(Duration::from_secs(4), async {
+                let key = "table/data.parquet";
+                let error = if validate {
+                    io.validate_async(key, "\"old\"").await.map(|_| ())
+                } else if status == 412 {
+                    io.checked_range(key, 0, 1, "\"old\"").await.map(|_| ())
+                } else {
+                    io.get_range_async(key, 0, 1).await.map(|_| ())
+                }
+                .unwrap_err();
+                assert!(
+                    matches!(
+                        (status, &error),
+                        (206, StorageError::Http(_))
+                            | (403, StorageError::ReadDenied(_))
+                            | (412, StorageError::Precondition(_))
+                            | (404, StorageError::NotFound(_))
+                    ),
+                    "{status} {error:?}"
+                );
+                assert_eq!(owner.stats().active_requests, 0);
+                assert_eq!(owner.stats().active_bytes, 0);
+                assert_eq!(io.get_range_async(key, 1, 1).await.unwrap(), b"b");
+                assert!(matches!(
+                    io.validate_async(key, "\"old\"").await,
+                    Ok(super::Validation::NotModified)
+                ));
+            })
+            .await
+            .expect("must release the grant without reading the stalled body");
+        });
+        responder.join().unwrap();
+        assert_eq!(owner.stats().admitted, 3);
+        assert_eq!(owner.stats().active_requests, 0);
+    }
+}
+
+#[test]
+fn range_parent_holds_slots_and_bytes_to_body_and_releases_on_cancel() {
+    use super::{ReadCancellation, StorageError};
+    use crate::published_reader::RangeAdmission;
+    use futures_util::FutureExt;
+    for (slots, bytes) in [(1, 16), (3, 4)] {
+        let server = Server::http("127.0.0.1:0").unwrap();
+        let owner = RangeAdmission::new(slots, bytes).unwrap();
+        let handle = open_bound_fixture(format!("http://{}", server.server_addr()));
+        let token = ReadCancellation::default();
+        let first = handle
+            .clone()
+            .with_cancellation(token.clone().with_range_admission(&owner));
+        let second =
+            handle.with_cancellation(ReadCancellation::default().with_range_admission(&owner));
+        let held = std::thread::spawn(move || first.get_range("table/data.parquet", 0, 4));
+        let request = server
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            (owner.stats().active_requests, owner.stats().active_bytes),
+            (1, 4)
+        );
+        // Exercise both request paths against the held provider without sleeps.
+        runtime().block_on(async {
+            assert!(second
+                .get_range_async("table/data.parquet", 4, 4)
+                .now_or_never()
+                .is_none());
+            assert!(second
+                .validate_async("table/data.parquet", "\"old\"")
+                .now_or_never()
+                .is_none());
+        });
+        assert_eq!(owner.stats().admitted, 1);
+        token.cancel();
+        assert!(matches!(
+            held.join().unwrap(),
+            Err(StorageError::ReadInterrupted)
+        ));
+        assert_eq!(
+            (owner.stats().active_requests, owner.stats().active_bytes),
+            (0, 0)
+        );
+        drop(request);
+        let responder = std::thread::spawn(move || {
+            let next = server
+                .recv_timeout(Duration::from_secs(5))
+                .unwrap()
+                .unwrap();
+            next.respond(range_response(206, Some("bytes 4-7/16"), "wxyz"))
+                .unwrap();
+        });
+        assert_eq!(
+            second.get_range("table/data.parquet", 4, 4).unwrap(),
+            b"wxyz"
+        );
+        responder.join().unwrap();
+        let stats = owner.stats();
+        assert_eq!(
+            (stats.admitted, stats.peak_requests, stats.peak_bytes),
+            (2, 1, 4)
+        );
+        assert_eq!((stats.active_requests, stats.active_bytes), (0, 0));
+    }
+}
+
+#[test]
+fn range_parent_preserves_usable_concurrency_and_drops_partial_reservations() {
+    use crate::published_reader::RangeAdmission;
+    use futures_util::FutureExt;
+    let owner = RangeAdmission::new(2, 8).unwrap();
+    let first = owner.acquire(5).now_or_never().unwrap().unwrap();
+    // The second operation has a slot and waits for a fourth byte. Dropping
+    // it must immediately let a smaller sibling consume the remaining three.
+    assert!(owner.acquire(4).now_or_never().is_none());
+    let other = owner.acquire(3).now_or_never().unwrap().unwrap();
+    let stats = owner.stats();
+    assert_eq!((stats.peak_requests, stats.peak_bytes), (2, 8));
+    drop((first, other));
+    assert!(owner.acquire(8).now_or_never().unwrap().is_ok());
+    assert_eq!(owner.stats().active_bytes, 0);
 }
