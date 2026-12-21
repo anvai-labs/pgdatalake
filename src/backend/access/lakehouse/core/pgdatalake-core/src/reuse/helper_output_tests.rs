@@ -16,6 +16,10 @@ fn owner(limit: u64) -> Server {
 }
 
 fn pool(batch: RecordBatch, execution_bytes: u64) -> ScanPool {
+    with_caller(batch, execution_bytes, 0)
+}
+
+fn with_caller(batch: RecordBatch, execution_bytes: u64, caller_bytes: usize) -> ScanPool {
     ScanPool::launch(
         1,
         ReadCancellation::default(),
@@ -24,6 +28,7 @@ fn pool(batch: RecordBatch, execution_bytes: u64) -> ScanPool {
             batches: 1,
             bytes: MIB as usize,
             execution_bytes,
+            caller_bytes,
         },
         move |file, emit| {
             emit(FileBatch {
@@ -170,6 +175,7 @@ fn scan_helpers_fund_blocked_output_and_return_credit_on_stop() {
             workers: 1,
             batches: 1,
             bytes: 28,
+            caller_bytes: 0,
             execution_bytes: 56,
         },
         move |file, emit| {
@@ -228,9 +234,15 @@ fn scan_helpers_caller_borrows_until_next_pull_or_stop() {
             (columns.clone(), 8 + 16 + 8 + 3 + 4),
             (columns.project(&[]).unwrap(), 4),
         ] {
+            let caller = if batch.num_columns() == 0 {
+                0
+            } else {
+                3 * (descriptors() + 1) + 16 + size_of::<crate::parquet::BatchSpan>()
+            };
+            let bytes = bytes + caller as u64;
             check_funded_output(
                 batch.num_columns() as u64,
-                pool(batch, bytes),
+                with_caller(batch, bytes, caller),
                 |live| {
                     flush_all();
                     assert_eq!(
@@ -249,8 +261,12 @@ fn scan_helpers_conversion_error_releases_output_before_stop() {
     use arrow::array::StringArray;
     let server = owner(MIB);
     let text = Arc::new(StringArray::from(vec!["bad\0text"])) as ArrayRef;
-    let batch = RecordBatch::try_from_iter([("bad", text)]).unwrap();
-    crate::ffi::scan_helpers_tests::check_failed_output(pool(batch, MIB), || {
+    let batch = RecordBatch::try_from_iter([
+        ("first", Arc::new(Int64Array::from(vec![1])) as ArrayRef),
+        ("bad", text),
+    ])
+    .unwrap();
+    crate::ffi::scan_helpers_tests::check_failed_output(with_caller(batch, MIB, 4096), || {
         flush_all();
         assert_eq!(server.memory()["records"], 0);
     });
@@ -292,6 +308,7 @@ fn scan_helpers_fund_spare_index_capacity_and_reject_a_small_lane_first() {
                 workers: 1,
                 batches: 1,
                 bytes,
+                caller_bytes: 0,
                 execution_bytes: 64,
             },
             move |file, emit| {
@@ -375,6 +392,7 @@ fn scan_helpers_use_one_backend_grant_before_spawn_and_never_call_the_owner() {
             workers: 1,
             batches: 1,
             bytes: 64,
+            caller_bytes: 0,
             execution_bytes: 64,
         },
         move |_, _| {
@@ -421,6 +439,7 @@ fn scan_helpers_reject_an_unfunded_pool_before_startup() {
             workers: 1,
             batches: 1,
             bytes: 64,
+            caller_bytes: 0,
             execution_bytes: 64,
         },
         |_, _| panic!("unfunded work"),
@@ -447,6 +466,7 @@ fn scan_helpers_cannot_double_spend_one_pool_reservation() {
             workers: 2,
             batches: 2,
             bytes: 128,
+            caller_bytes: 0,
             execution_bytes: 64,
         },
         move |_, _| {
@@ -476,6 +496,7 @@ fn scan_helpers_skip_unused_credit_and_unwind_partial_startup() {
         workers: 2,
         batches: 2,
         bytes: 64,
+        caller_bytes: 0,
         execution_bytes: 64,
     };
     let no_start = |files, token, limits| {
@@ -498,6 +519,7 @@ fn scan_helpers_skip_unused_credit_and_unwind_partial_startup() {
             2,
             ReadCancellation::default(),
             Limits {
+                caller_bytes: 0,
                 execution_bytes: 0,
                 ..limits
             }
@@ -541,5 +563,146 @@ fn scan_helpers_keep_owner_transport_off_even_without_budgeting() {
         assert!(client.release(0).is_none());
     });
     assert!(pool.next().unwrap().is_none());
+    assert_eq!(server.memory()["records"], 0);
+}
+
+fn descriptors() -> usize {
+    size_of::<crate::parquet::BatchColumnView>() + size_of::<crate::ffi::PgDatalakeBatchColumn>()
+}
+
+#[test]
+fn scan_helpers_charge_each_view_and_every_physical_row_before_conversion() {
+    use crate::ffi::scan_helpers_tests::check_view_limit;
+    let server = owner(MIB);
+    let batch = one().project(&[0, 0]).unwrap();
+    // Both occurrences borrow the same three i64s. Each needs descriptors
+    // and three null flags even though the live list contains only one row.
+    let exact = 2 * (descriptors() + 3);
+    for limit in [exact, exact - 1] {
+        let pool = with_caller(batch.clone(), 28 + limit as u64, limit);
+        check_view_limit(pool, usize::from(limit == exact), limit < exact);
+        flush_all();
+        assert_eq!(server.memory()["records"], 0);
+    }
+}
+
+#[test]
+fn scan_helpers_invalidate_previous_view_when_the_next_conversion_is_short() {
+    use crate::ffi::scan_helpers_tests::check_view_limit;
+    let server = owner(MIB);
+    for short in [false, true] {
+        let limit = 2 * (descriptors() + 3) - usize::from(short);
+        let pool = ScanPool::launch(
+            1,
+            ReadCancellation::default(),
+            Limits {
+                workers: 1,
+                batches: 1,
+                bytes: 28,
+                caller_bytes: limit,
+                execution_bytes: 56 + limit as u64,
+            },
+            |file, emit| {
+                for count in [1, 2] {
+                    emit(FileBatch {
+                        file,
+                        start_abs: 0,
+                        live_idx: vec![0],
+                        data: one().project(&vec![0; count]).unwrap(),
+                    })?;
+                }
+                Ok(())
+            },
+            |worker| std::thread::Builder::new().spawn(worker),
+        )
+        .unwrap();
+        pool.wait_for_blocked(1);
+        check_view_limit(pool, if short { 1 } else { 2 }, short);
+        flush_all();
+        assert_eq!(server.memory()["records"], 0);
+    }
+}
+
+#[test]
+fn scan_helpers_protect_the_caller_share_even_before_the_first_pull() {
+    use crate::memory::front::ExecutionPermit;
+    use crate::scan_helpers::UnitError;
+    let server = owner(MIB);
+    let limits = Limits {
+        workers: 1,
+        batches: 1,
+        bytes: 28,
+        caller_bytes: 35,
+        execution_bytes: 64,
+    };
+    let mut pool = ScanPool::launch(
+        1,
+        ReadCancellation::default(),
+        limits,
+        |_, _| {
+            assert!(ExecutionPermit::take(30).is_err());
+            drop(ExecutionPermit::take(29).unwrap());
+            Ok(())
+        },
+        |worker| std::thread::Builder::new().spawn(worker),
+    )
+    .unwrap();
+    assert_eq!(pool.caller_limit(), Some(35));
+    assert!(pool.next().unwrap().is_none());
+    assert_eq!(pool.caller_limit(), None);
+    flush_all();
+    assert!(matches!(
+        ScanPool::launch(
+            1,
+            ReadCancellation::default(),
+            Limits {
+                caller_bytes: 65,
+                ..limits
+            },
+            |_, _| panic!("unexpected work"),
+            |_| panic!("unexpected spawn")
+        ),
+        Err(UnitError::InvalidLimits)
+    ));
+    assert_eq!(server.memory()["records"], 0);
+    assert_eq!(server.memory()["refused"], 0);
+}
+
+#[test]
+fn scan_helpers_cancel_with_a_live_view_and_a_full_queue() {
+    let server = owner(MIB);
+    let limit = descriptors() + 3;
+    let token = ReadCancellation::default();
+    let (queued, full) = std::sync::mpsc::channel();
+    let pool = ScanPool::launch(
+        1,
+        token.clone(),
+        Limits {
+            workers: 1,
+            batches: 1,
+            bytes: 28,
+            caller_bytes: limit,
+            execution_bytes: 84 + limit as u64,
+        },
+        move |file, emit| {
+            for start_abs in [0, 3, 6] {
+                emit(FileBatch {
+                    file,
+                    start_abs,
+                    live_idx: vec![0],
+                    data: one(),
+                })?;
+                if start_abs == 3 {
+                    queued.send(()).unwrap();
+                }
+            }
+            Ok(())
+        },
+        |worker| std::thread::Builder::new().spawn(worker),
+    )
+    .unwrap();
+    pool.wait_for_blocked(1);
+    crate::ffi::scan_helpers_tests::cancel_live_view(pool, &token, &full);
+    flush_all();
     assert_eq!(server.memory()["records"], 0);
 }

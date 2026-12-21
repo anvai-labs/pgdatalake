@@ -2,7 +2,10 @@
 //! and then every width-th file. Its lane cannot be reused until the
 //! consumer has drained the previous file, including its end marker.
 use super::{FileBatch, HelperPlan, OutputBatch, UnitError};
-use crate::memory::{front, read::ReadBudget};
+use crate::memory::{
+    front,
+    read::{BufferPermit, ReadBudget},
+};
 use crate::storage::ReadCancellation;
 use std::collections::{HashSet, VecDeque};
 use std::panic::{catch_unwind, AssertUnwindSafe};
@@ -62,6 +65,8 @@ pub(crate) struct Limits {
     pub(crate) bytes: usize,
     /// Separate from queue capacity. Zero means no budgeted execution.
     pub(crate) execution_bytes: u64,
+    /// Part of `execution_bytes` reserved for one caller view before dispatch.
+    pub(crate) caller_bytes: usize,
 }
 
 pub(crate) enum Pull<T> {
@@ -214,6 +219,7 @@ pub(crate) struct ScanPool {
     handles: Vec<JoinHandle<()>>,
     // Keep the enclosing grant at least through join, even on partial startup.
     credit: Option<Arc<ReadBudget>>,
+    caller: Option<(usize, BufferPermit)>,
     plan: Option<Arc<HelperPlan>>,
     tile_end: usize,
     requested: u32,
@@ -273,11 +279,28 @@ impl ScanPool {
             .min(limits.workers)
             .min(limits.batches)
             .min(limits.bytes);
+        let caller_bytes =
+            u64::try_from(limits.caller_bytes).map_err(|_| UnitError::ByteOverflow)?;
+        if caller_bytes > limits.execution_bytes {
+            return Err(UnitError::InvalidLimits);
+        }
         let credit = if width != 0 && front::enabled() {
             if limits.execution_bytes == 0 || plan.is_some() || front::on_helper() {
                 return Err(UnitError::InvalidLimits);
             }
             Some(ReadBudget::reserve(limits.execution_bytes)?)
+        } else {
+            None
+        };
+        // A queued or blocked producer cannot spend the caller's share.
+        // Only one borrowed view can be live for a given scan.
+        let caller = if let Some(budget) = &credit {
+            Some((
+                limits.caller_bytes,
+                budget
+                    .claim_local(caller_bytes)
+                    .ok_or(UnitError::InvalidLimits)?,
+            ))
         } else {
             None
         };
@@ -300,6 +323,7 @@ impl ScanPool {
             shared,
             handles: Vec::with_capacity(width),
             credit,
+            caller,
             plan,
             tile_end: 0,
             requested: 0,
@@ -441,12 +465,17 @@ impl ScanPool {
         }
     }
 
+    pub(crate) fn caller_limit(&self) -> Option<usize> {
+        self.caller.as_ref().map(|(bytes, _)| *bytes)
+    }
+
     fn join(&mut self) {
         for handle in self.handles.drain(..) {
             if handle.join().is_err() {
                 self.shared.fail(UnitError::Panicked);
             }
         }
+        self.caller = None;
         self.credit = None;
     }
 
