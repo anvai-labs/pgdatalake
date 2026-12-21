@@ -27,7 +27,7 @@
     },
     "condition": {
       "reason": "A fixture uses the model result as a condition rather than the assigned value.",
-      "status": "deferred",
+      "status": "promoted",
       "edits": [
         {
           "file": "managed_scan.c",
