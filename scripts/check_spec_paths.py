@@ -23,8 +23,8 @@ starts an HTML block other than a comment, a setext heading, a carriage
 return, a block quote that does not stand at column 0 on a line of its own,
 or a heading, fence, comment, HTML block or block quote that is indented or
 follows a marker. Nor one that this check cannot read as it stands: a
-heading, fence, HTML block or comment starting inside a list item, a tab in a
-list item's indentation, a run of hyphens or of equals signs after a
+heading, fence, HTML block or comment starting inside a list item, a tab past
+a list or block-quote marker, a run of hyphens or of equals signs after a
 paragraph line inside a container, an item or a quote whose first line holds
 a block, a link that runs over two lines, the title of a link reference
 definition on the line after it, a comment inside a paragraph, a backtick
@@ -57,35 +57,71 @@ SKIP = (SPECS + "retro/", SPECS + "handoffs/", SPECS + "upstream/", SPECS + "HAN
 # "/" before it makes it relative to something else, as in "./src/lib.rs".
 TOKEN = re.compile(r"(?<![A-Za-z0-9_./$-])((?:\.github|\.githooks|src|core|scripts|specs|contrib|doc|config)"
                    r"/[A-Za-z0-9_./-]+)")
-# A link title is in double or single quotes or in parentheses.
-TITLE = r"""(?:\s+(?:"[^"]*"|'[^']*'|\([^)]*\)))?"""
-# A link target: in angle brackets, or a run without whitespace, angle brackets
-# or bare parentheses, in which a backslash escapes and one pair of balanced
-# parentheses is allowed.
-TARGET = r"""(?:<([^<>\x00-\x1f]*)>|((?:[^\s()<>\\\x00-\x1f\x7f]|\\.|\([^\s()\\]*\))+))"""
+# A backslash before an ASCII punctuation character, which escapes it.
+ESCAPE = re.compile(r"\\([!-/:-@\[-`{-~])")
+# A link title is in double or single quotes or in parentheses. Inside it a backslash
+# escapes the next character. A parenthesized title holds no parenthesis, as markdown-it
+# reads it: it ends at the first ")" and an unescaped "(" in it makes the link no link.
+TITLE = r"""(?:[ \t]+(?:"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|\((?:[^()\\]|\\.)*\)))?"""
+
+
+def destination(depth=32):
+    """A link's destination without angle brackets, as in CommonMark: a run of characters
+    without whitespace, control characters or bare backslashes, in which a backslash escapes
+    the character after it and parentheses balance, nested up to `depth`. A `>` or a `<` after
+    the first character is part of it; the first character may not be `<`."""
+    # Each level is one character, an escape, or a parenthesized run of the level below it,
+    # so the pattern grows by one level per step. The level is embedded twice: once for the
+    # first character, which may not be `<`, and once for the rest. As markdown-it reads it,
+    # a bare destination ends at a space, at a control character or at 0x7f, and not at a
+    # `>` or a `<` after the first character; a backslash escapes the next character unless
+    # that is a space.
+    one = r"[^\x00-\x20\x7f()\\]|\\[^\x20]"
+    level = one
+    for _ in range(depth):
+        level = one + r"|\((?:" + level + r")*\)"
+    first = r"[^\x00-\x20\x7f()<\\]|\\[^\x20]" + r"|\((?:" + level + r")*\)"
+    return r"(?:" + first + r")(?:" + level + r")*"
+
+
+# A link target: in angle brackets, or a destination as `destination` reads one.
+# In angle brackets a backslash escapes the character after it, so an escaped `>` or `<` does
+# not end the target; anything else may stand in it but a line ending.
+TARGET = r"""(?:<((?:[^<>\n\\]|\\.)*)>|(""" + destination() + r"""))"""
+# A target on its own, to tell where a link's target ends when the whole link is not on the line.
+DESTINATION = re.compile(TARGET)
 # A relative link's target, after "](".
-LINK = re.compile(r"\]\(\s*" + TARGET + TITLE + r"\s*\)")
+LINK = re.compile(r"\]\([ \t]*" + TARGET + TITLE + r"[ \t]*\)")
 # The definition of a reference-style link, read from its label: a line holds one at the
 # start of a block, past any indentation and block-quote and list markers. A label starting
 # "^" is a footnote.
-DEFINITION = re.compile(r"\[(?!\^)[^\]]+\]:\s*" + TARGET + TITLE + r"\s*$")
+DEFINITION = re.compile(r"\[(?!\^)[^\]]+\]:[ \t]*" + TARGET + TITLE + r"[ \t]*$")
+# The start of a definition, its label and target: what stands past it when the definition
+# is not complete on the line, as when its title runs on to the next.
+DEFINITION_START = re.compile(r"\[(?!\^)[^\]]+\]:[ \t]*" + TARGET)
 # A definition whose target is on the next line, and the "(" that opens an
 # inline link: neither can be read one line at a time when its link runs on.
 DEFINITION_OPEN = re.compile(r"\[(?!\^)[^\]]+\]:[ \t]*$")
+# A label and its colon, as this check reads a label: up to the first "]".
+DEFINITION_LABEL = re.compile(r"\[(?!\^)[^\]]+\](?=:)")
+# A footnote definition: a label that begins with "^". GitHub ends a paragraph with such a line
+# wherever it stands and shows its text in a footnote; markdown-it-py reads a link reference
+# definition where a block starts, and text after a paragraph line.
+FOOTNOTE = re.compile(r"\[\^[^\]]+\]:")
 # What may stand before a definition: indentation, block-quote markers and list markers.
 LEAD = re.compile(r"(?:[ \t]+|(?:>[ \t]?)+|(?:[-+*]|[0-9]{1,9}[.)])[ \t]+)*")
 # A definition's title on the line after it, which GitHub shows no more than the definition.
 TITLE_LINE = re.compile(r"^[ \t]*(?:\"[^\"\n]*\"|'[^'\n]*'|\([^()\n]*\))[ \t]*$")
-OPEN_LINK = re.compile(r"(?<!\\)\]\(")   # a backslash makes the bracket literal
 # A backtick string: one or more backticks, neither preceded nor followed by one.
 BACKTICKS = re.compile(r"(?<!`)(`+)(?!`)")
 # A bracket, or an escaped character, which is no bracket.
 BRACKET = re.compile(r"\\.|[\[\]]")
 # An escaped character and an unescaped pipe, which separates a table's cells.
 PIPE = re.compile(r"\\.|\|")
-# A tag, a processing instruction, a declaration or an autolink that holds a backtick:
-# GitHub reads the backtick as part of it. A comment is not one: its line is refused elsewhere.
-TAGGED = re.compile(r"<(?!!-)[A-Za-z/!?][^<>]*`[^<>]*>")
+# The start of an HTML tag, a processing instruction, a declaration or an autolink.
+# One that holds a backtick has it as part of the tag: GitHub does not read that
+# backtick as a code span's. A comment is not one: its line is refused elsewhere.
+TAG_START = re.compile(r"</?[A-Za-z]|<[!?]")
 SCHEME = re.compile(r"[a-z][a-z0-9+.-]*:", re.IGNORECASE)
 # The conventions of RULES §7: a superseded section's heading begins with
 # "Superseded" after an optional section number, and a superseded note opens
@@ -195,6 +231,8 @@ BARE_ITEM = re.compile(r"^( {0,3})((?:[-+*]|[0-9]{1,9}[.)]))[ \t]*$")
 INDENTED = re.compile(r"^ {1,3}[^ ]")
 # A line's indentation, its list markers and the whitespace after each: up to the content.
 PREFIX = re.compile(r"(?:[-+*]|[0-9]{1,9}[.)])?(?:[ \t]+(?:[-+*]|[0-9]{1,9}[.)])?)*")
+# A block-quote marker, then a tab among the whitespace that follows it.
+QUOTE_TAB = re.compile(r"^ {0,3}(?:[ \t]|>[ \t]?)*>[ \t]*\t")
 
 
 def definition_body(text):
@@ -202,25 +240,57 @@ def definition_body(text):
     return text[LEAD.match(text).end():]
 
 
+def definition_label_mixed(body):
+    """Why the label of a line shaped like a link reference definition is not plain text, or
+    None when it is plain or the line is not shaped like one. This check reads a label up to the
+    first "]"; markdown-it reads it with its inline rules, in which a backslash escapes, brackets
+    nest and a backtick string opens a code span. A label with any of the three in it may be a
+    definition for one of them and paragraph text for the other, and a paragraph that ends there
+    for one runs on for the other, so that the code spans of its lines pair otherwise."""
+    if body is None or body[:1] != "[" or body[1:2] == "^":
+        return None
+    plain = DEFINITION_LABEL.match(body)
+    depth, at = 1, 1                       # the label as markdown-it's bracket count ends it
+    while at < len(body) and depth:
+        if body[at] == "\\":
+            at += 2
+            continue
+        depth += (body[at] == "[") - (body[at] == "]")
+        at += 1
+    nested = at if depth == 0 and body[at:at + 1] == ":" else 0
+    if plain is None and not nested:
+        return None                        # shaped like no definition in either reading
+    label = body[1:max(plain.end() - 1 if plain else 0, nested - 1)]
+    if "`" in label or "[" in label or "\\" in label:
+        return ("a link reference definition whose label holds a bracket, a backslash or a "
+                "backtick, which GitHub and this check may not read as a definition alike; "
+                "write plain text in the label")
+    return None
+
+
 def tabbed(text):
-    """Whether a tab stands in a line's indentation or after one of its list markers."""
-    return "\t" in PREFIX.match(text).group(0)
+    """Whether a tab stands in a line's indentation, after one of its list markers, or
+    after a block-quote marker. This check counts a tab as four columns; past a quote
+    marker GitHub counts it from the marker's own column, which the check does not track."""
+    return "\t" in PREFIX.match(text).group(0) or QUOTE_TAB.match(text) is not None
 
 
 def item_of(text):
-    """Return what a line gives when it is a list item's first line, else None: the indentation
-    of the innermost item's content, and the rest of the line past the last marker.
+    """Return what a line gives when it is a list item's first line, else None: the content
+    indentation of every item it opens, outermost first, and the rest of the line past
+    the last marker.
 
-    Markers on one line nest: "- - x" begins an item inside an item. With five
-    or more spaces after a marker the rest of the line is code, and the item's
-    content is indented by one space past the marker. A first line that holds
-    nothing after its marker gives the same indentation. A thematic break,
+    Markers on one line nest: "- - x" opens an item inside an item, and gives both
+    content indentations. With five or more spaces after a marker the rest of the
+    line is code, and the item's content is indented by one space past the marker:
+    no item opens in that code, so "-     - x" opens one item. A first line that
+    holds nothing after its marker gives the same indentation. A thematic break,
     such as "- ---", is no list item: CommonMark reads it as the break.
     """
     content = markdown_blocks.unindented(text)
     if content is None or markdown_blocks.thematic(content):
         return None
-    rest, depth = text, 0
+    rest, levels = text, ()
     while True:
         found = ITEM_START.match(rest) or BARE_ITEM.match(rest)
         if not found:
@@ -230,8 +300,11 @@ def item_of(text):
         if not rest.strip(" \t"):
             rest = ""
             spaces = 1                   # nothing follows the marker: one column is its content's
-        depth += len(found.group(1)) + len(found.group(2)) + (1 if spaces - 1 >= 4 else spaces)
-    return (depth, rest) if depth else None
+        levels += ((levels[-1] if levels else 0) + len(found.group(1)) + len(found.group(2))
+                   + (1 if spaces - 1 >= 4 else spaces),)
+        if spaces - 1 >= 4:
+            break                        # the rest of the line is code: no item opens in it
+    return (levels, rest) if levels else None
 
 
 def only_marker(text):
@@ -241,11 +314,13 @@ def only_marker(text):
 
 
 def table_starts(header, delimiter):
-    """Whether two lines' contents begin a table: a header row, then a delimiter row
-    of at least two cells, with as many cells as the header."""
+    """Whether two lines' contents begin a table: a header row with a pipe, then a
+    delimiter row with as many cells as the header, one cell included. A header row
+    without a pipe is no table, whatever the next line holds: markdown-it-py asks for
+    the pipe, and "---" after it is then a setext heading."""
     return (header is not None and delimiter is not None
             and markdown_blocks.delimiter_row(delimiter) and not markdown_blocks.blank(header)
-            and cells_in(header) == cells_in(delimiter) > 1)
+            and "|" in header and cells_in(header) == cells_in(delimiter))
 
 
 def within(text, item):
@@ -283,9 +358,10 @@ def lazy_indented(blocks, index, shift, unsure, quoted=False):
     block quote a nested quote reads the same line as ending the paragraph when
     it begins a block, whatever its indentation, so such a line is refused.
     Where the container's indentation is not known, an indented line is
-    refused as well.
+    refused as well. A tab takes the four columns it takes for indentation(),
+    so the line is cut by columns and not by characters.
     """
-    text = blocks[index].text
+    text = blocks[index].text.expandtabs(4)
     number = blocks[index].number
     if not shift:
         if unsure:
@@ -306,12 +382,9 @@ def lazy_indented(blocks, index, shift, unsure, quoted=False):
 def quote_begins(blocks, index):
     """A block quote begins on the line. What stands past its markers is read inside it:
     a thematic break is a block of its own and a line that holds nothing opens no
-    paragraph, so the line begins none. Indented code there, and a list item,
-    which this check reads only outside quotes, are refused."""
+    paragraph, so the line begins none. Indented code there is a line of code. A list
+    item, which this check reads only outside quotes, is refused."""
     content = content_of(blocks[index].text)
-    if content is None:
-        raise CannotRun(cannot_read("a block quote begins with indented code; write a word after "
-                                    "its marker").format(number=blocks[index].number))
     if markdown_blocks.list_item(content) or markdown_blocks.bare_marker(content):
         raise CannotRun(cannot_read("a block quote begins with a list item; write its text after "
                                     "the quote marker").format(number=blocks[index].number))
@@ -355,9 +428,11 @@ def begins_block(blocks, index, state, open_):
     begins a block inside its list item and under its quote markers, where the
     line is read. On a lazy line, which lies outside them, a list item begins
     a block unless it lies four columns or more past the item that holds its
-    list, where GitHub takes it as text that continues the paragraph. Where
-    the answer would depend on an indentation that is not known, the line is
-    refused.
+    list, where GitHub takes it as text that continues the paragraph. A list
+    item there that is code where the line lies, four columns or more past
+    the item that holds the line or from column 0, is code: GitHub has ended
+    the paragraph there. Where the answer would depend on an indentation
+    that is not known, the line is refused.
     """
     text = blocks[index].text
     quoted, item, unsure = state[:3]
@@ -387,13 +462,17 @@ def begins_block(blocks, index, state, open_):
         lazy = indentation(text) < item       # outside the item: a lazy line for it
         line = within(text, item)
     content = content_of(line)
-    if content is None and lazy:
+    if lazy and indentation(text) >= 4:
+        # Indented four columns or more, read where the lazy line lies. A space and then a
+        # tab take four columns too, which markdown_blocks, asked for spaces alone, does not see.
         bare = markdown_blocks.unindented(text.lstrip(" \t"))
         if bare is not None and markdown_blocks.thematic(bare):
             return lazy_indented(blocks, index, item, False)   # a break wins over a list item
         if bare is not None and markdown_blocks.list_item(bare):
             if indentation(text) - holds >= 4:
                 return False              # four past the item its list lies in: it continues the paragraph
+            if indentation(text) - (held[-1] if held else 0) >= 4:
+                return CODE               # code inside the item that holds it, or at top level: no item
             return item_begins(blocks, index, bare)
         return lazy_indented(blocks, index, item, False)
     if content is None:                   # indented four inside the item: it continues the paragraph
@@ -487,7 +566,8 @@ def place(text, state, after_code):
     first = item_of(within(text, item)) if item is not None else item_of(text)
     width = len(markdown_blocks.quote_prefix(text))
     if first is not None:
-        stack = held + ((item or 0) + first[0],)
+        # Every item the line opens goes on the stack, outermost first.
+        stack = held + tuple((item or 0) + level for level in first[0])
         return quoted, stack[-1], False, width, stack
     unsure = item is None and (bool(INDENTED.match(text)) or after_code)
     return quoted, item, unsure, width, held
@@ -495,10 +575,13 @@ def place(text, state, after_code):
 
 def still_open(open_items, text):
     """The list items a line that stands alone leaves open, outermost first: those it lies
-    in, and the one it begins."""
+    in, and the one it begins. An item the line begins inside another is measured inside
+    that item, as place() measures it: item_of counts from the line's first column, which
+    is the outer item's content, not column 0 of the file."""
     held = tuple(indent for indent in open_items if indent <= indentation(text))
-    first = item_of(text)
-    return held + ((held[-1] if held else 0) + first[0],) if first is not None else held
+    first = item_of(within(text, held[-1])) if held else item_of(text)
+    return held + tuple((held[-1] if held else 0) + level for level in first[0]) \
+        if first is not None else held
 
 
 def paragraphs(blocks):
@@ -521,7 +604,7 @@ def paragraphs(blocks):
     line as its text. The list item a line lies in is known from the lines
     before it, across blank lines and lines of code, and ends at a line
     outside it. Where it is not known, the shapes that would depend on it are
-    refused; so are a tab in the indentation of a list item's line, and a
+    refused; so are a tab past a list or block-quote marker, and a
     heading, code fence, HTML block or comment inside a list item.
     """
     open_items = ()                       # content indentation of each list item the next line may lie in
@@ -535,7 +618,6 @@ def paragraphs(blocks):
         fresh = (0, open_items[-1] if open_items else None, False, 0, open_items)
         held = state if state is not None else fresh
         markers = markdown_blocks.quote_markers(text)
-        lazy = (bool(held[0]) and not markers) if held[1] is None else indentation(text) < held[1]
         # The width of the block-quote markers a line leaves out before a quoted paragraph.
         # Indented four past a quote marker is code where no paragraph is open, or where a
         # deeper quote begins. An open paragraph takes any other indented line as its text.
@@ -547,7 +629,10 @@ def paragraphs(blocks):
         indented = indentation(text) - (held_by or 0)
         code = line is not None and line.kind == "text" and (
             past or indented >= 4 and not paragraph)
-        if line is None or line.kind != "text" or markdown_blocks.blank(text) or code:
+        # A blank line, and a line that holds nothing past its block-quote markers: both end a
+        # paragraph in GitHub, however wide the second one's indentation is.
+        quiet = markdown_blocks.blank(text) or markdown_blocks.quote_blank(text)
+        if line is None or line.kind != "text" or quiet or code:
             if paragraph:
                 found.append(paragraph)
             paragraph, state, table = [], None, False
@@ -556,11 +641,15 @@ def paragraphs(blocks):
                 return found
             if line.kind != "text":
                 open_items = ()            # a block at column 0 ends any list
-            elif markdown_blocks.blank(text):
+            elif quiet:
                 if empty:
                     open_items = ()        # an item that holds nothing yet ends at a blank line
             else:
                 open_items = still_open(open_items, text)
+                if past and only_marker(text):
+                    empty = True            # a marker, then spaces only: an item that holds nothing yet
+            if markdown_blocks.quote_markers(text):
+                open_items = ()            # a quote line lies outside every item: the list has ended
             continue                        # a blank line, another block, or a line of code
         lead = markdown_blocks.after_quotes(text) if markdown_blocks.quote_markers(text) else text
         if defined and lead is not None and lead.lstrip(" \t")[:1] in "\"'(" and (
@@ -571,11 +660,15 @@ def paragraphs(blocks):
                                         "it; write the definition on one line")
                             .format(number=line.number))
         defined, empty = False, False
-        if tabbed(text) and (held_by is not None or ITEM_START.match(text)):
+        if markdown_blocks.quote_markers(text):
+            open_items = ()                # a quote line lies outside every item: the list has ended
+        if tabbed(text) and (held_by is not None or ITEM_START.match(text)
+                            or QUOTE_TAB.match(text)):
             # An item's content is found by counting columns, a tab as four: a line that
             # holds one would be cut in the wrong place.
             raise CannotRun(cannot_read("a tab in the indentation of a list item's line, or "
-                                        "after its marker; write spaces").format(number=line.number))
+                                        "after a list or block-quote marker; write spaces")
+                            .format(number=line.number))
         if table and not leaves_table(text, open_items[-1] if open_items else None, quoted):
             found.extend([cell] for cell in cells_of(line))   # each cell of a row stands alone
             open_items = still_open(open_items, text)
@@ -592,10 +685,22 @@ def paragraphs(blocks):
             found.append([line])
             continue
         begins = begins_block(blocks, position, state or fresh, bool(paragraph))
+        body = definition_body(text)
+        if FOOTNOTE.match(body):
+            # GitHub ends a paragraph with the line wherever it stands: where a block starts,
+            # after a paragraph line, on a lazy line of a list item, under a quote marker. Read
+            # as text of one paragraph, the backtick strings of the lines around it paired across
+            # it, and a live link of the note went unreported.
+            raise CannotRun(cannot_read(
+                "a footnote definition, with which GitHub ends a paragraph wherever the line "
+                "stands; this check cannot read the note; write it in the text")
+                .format(number=line.number))
         if not paragraph or begins:
             # Where a block starts, a link reference definition is read from its label,
             # past the markers of a list item or a block quote; GitHub shows nothing of it.
-            body = definition_body(text)
+            mixed = definition_label_mixed(body)
+            if mixed is not None:
+                raise CannotRun(cannot_read(mixed).format(number=line.number))
             if DEFINITION_OPEN.match(body):
                 raise CannotRun(cannot_read("names a reference without its target; write a "
                                             "definition on one line").format(number=line.number))
@@ -606,6 +711,17 @@ def paragraphs(blocks):
                 paragraph, table, state, after_code, defined = [], False, None, False, True
                 open_items = still_open(open_items, text)
                 continue
+            start = DEFINITION_START.match(body)
+            if start is not None:
+                # A definition whose title opens on the line and does not close there: it runs
+                # on to the next lines, which GitHub shows nowhere, so the line is refused.
+                rest = re.match(r"[ \t]+", body[start.end():])
+                if rest is not None:
+                    at = start.end() + rest.end()
+                    if at < len(body) and body[at] in "\"'(" and title_spans(body, at):
+                        raise CannotRun(cannot_read("the title of a link reference definition "
+                                                    "runs over two lines; write the definition on "
+                                                    "one line").format(number=line.number))
         if begins:
             if paragraph:
                 found.append(paragraph)
@@ -640,12 +756,15 @@ def bracket_depth(text):
 
 
 def inline(blocks):
-    """Return (spans, opened, starts, cells, definitions) for the text lines of a Markdown text.
+    """Return (spans, opened, starts, cells, definitions, ahead) for the text lines of a Markdown
+    text.
 
     spans maps a line number to the (start, end) offsets of the line that lie
-    inside code spans. A code span opens with a backtick string that no backslash
-    precedes and closes with the next backtick string of the same length,
-    escaped or not, over the lines of one paragraph, as GitHub pairs them: an opener that finds no closer is literal
+    inside code spans. A code span opens with a backtick string and closes with
+    the next backtick string of the same length, over the lines of one
+    paragraph, as GitHub pairs them. One backslash before a string escapes its
+    first backtick only: a string of one backtick then opens nothing and still
+    closes a span, and a longer one opens a span one backtick shorter: an opener that finds no closer is literal
     and marks the paragraph scanned, and a later opener whose length the scan
     cache last saw at or before it is literal too, so a span opened after an
     unmatched string is not paired across a shorter string the cache has
@@ -656,8 +775,13 @@ def inline(blocks):
     before it continues into it. cells maps the number of a table row's line to
     the offsets at which its cells begin. definitions maps the number of a link
     reference definition's line to what it holds past its indentation and markers.
+    ahead maps the number of a line that holds a "[", then a code span, then a
+    backtick string that pairs with none to why its line is refused: GitHub reads a
+    bracket's link text ahead of the text after it, and may leave that span unformed
+    where this pass forms it. prose() refuses the line when it reaches it, after a
+    refusal of the line's own.
     """
-    spans, opened, starts, cells, definitions = {}, {}, set(), {}, {}
+    spans, opened, starts, cells, definitions, ahead = {}, {}, set(), {}, {}, {}
     for paragraph in paragraphs(blocks):
         if isinstance(paragraph, Definition):
             starts.add(paragraph.number)
@@ -668,15 +792,27 @@ def inline(blocks):
             cells.setdefault(paragraph[0].number, []).append(paragraph[0].at)
         # A cell starts part-way along its line: its offsets are counted from there.
         at = [getattr(item, "at", 0) for item in paragraph]
-        # A backtick preceded by one backslash opens no span, but closes one: GitHub finds
-        # a closer in the raw text, backslash and all.
-        runs = [(number, found.start(), len(found.group(1)), found.end(), not escaped(item.text, found.start()))
-                for number, item in enumerate(paragraph) for found in BACKTICKS.finditer(item.text)]
+        # Each run: its line, start, length, end, whether it can open a span and whether it
+        # can close one. A run preceded by one backslash closes a span as it stands: GitHub
+        # finds a closer in the raw text, backslash and all. As an opener, the backslash and
+        # one backtick are an escape, and the rest of the run, if any, opens with one backtick
+        # fewer, at the next column.
+        runs = []
+        for number, item in enumerate(paragraph):
+            for found in BACKTICKS.finditer(item.text):
+                start, length = found.start(), len(found.group(1))
+                if escaped(item.text, start):
+                    runs.append((number, start, length, found.end(), False, True))
+                    if length > 1:
+                        runs.append((number, start + 1, length - 1, found.end(), True, False))
+                else:
+                    runs.append((number, start, length, found.end(), True, True))
         # GitHub's pairing (markdown-it rules_inline/backticks.py): a cache of the
         # last position seen of each length, and a flag once a scan reached the end.
         # Positions are run indices, which keep the order the comparison needs.
         here = {}                              # a line of the paragraph: its code spans
         cache, scanned, pending = {}, False, 0
+        openers, stray = [], None              # the runs that open spans; the first with no closer
         while pending < len(runs):
             length = runs[pending][2]
             if not runs[pending][4] or scanned and cache.get(length, 0) <= pending:
@@ -684,20 +820,47 @@ def inline(blocks):
                 continue
             closed = None
             for k in range(pending + 1, len(runs)):
+                if not runs[k][5]:
+                    continue                  # the rest of an escaped run: no closer sees it
                 if runs[k][2] == length:
                     closed = k
                     break
                 cache[runs[k][2]] = k         # a different length: an upper limit for its closer
             if closed is None:
                 scanned = True                # scanned to the end, no closer of this length
+                if stray is None:
+                    stray = pending
                 pending += 1
                 continue
+            openers.append(pending)
             first, last = runs[pending], runs[closed]
             for k in range(first[0], last[0] + 1):
                 here.setdefault(k, []).append(
                     (first[1] if k == first[0] else 0,
                      last[3] if k == last[0] else len(paragraph[k].text)))
-            pending = closed + 1
+            # Past the closer. An escaped run that closed the span was read whole: the
+            # entry for what is left of it after the escape belongs to no further opener.
+            pending = closed + (2 if not runs[closed][4] and runs[closed][2] > 1 else 1)
+        if stray is not None and openers:
+            # GitHub reads a bracket's link text ahead of the text after it, and a backtick string
+            # with no closer in that look-ahead marks the paragraph scanned from the bracket on. A
+            # code span this check opens between the two, GitHub may leave unformed, and what the
+            # span blanks here it shows there. A bracket inside a code span is code in both. The
+            # line is kept, not raised: a superseded section reads none of it, and a later
+            # paragraph's must not be lost behind it.
+            for k, item in enumerate(paragraph):
+                bracket = item.text.find("[")
+                while bracket >= 0:
+                    if not escaped(item.text, bracket) and not inside(here.get(k, []), bracket):
+                        before = sum((run[0], run[1]) < (k, bracket) for run in runs)
+                        if any(before <= first < stray for first in openers):
+                            ahead[item.number] = (
+                                "holds a \"[\", then a code span, then a backtick string that "
+                                "pairs with none; GitHub reads a bracket's link text ahead of "
+                                "the code spans after it and may leave that span unformed, "
+                                "where this check would form it; take the stray backtick out "
+                                "or escape it")
+                    bracket = item.text.find("[", bracket + 1)
         depth = 0
         for k, item in enumerate(paragraph):
             own = here.get(k, [])
@@ -707,7 +870,7 @@ def inline(blocks):
     # A line in no paragraph stands alone: nothing before it continues into it.
     in_paragraph = set(opened)
     starts.update(line.number for line in blocks if line.kind == "text" and line.number not in in_paragraph)
-    return spans, opened, starts, cells, definitions
+    return spans, opened, starts, cells, definitions, ahead
 
 
 def inside(spans, offset):
@@ -726,38 +889,165 @@ def blank_spans(text, spans):
     return text
 
 
-def unreadable_inline(text):
+def unreadable_inline(text, spans):
     """Why a line of paragraph text cannot be read as it stands, or None: it holds an
-    HTML comment, which GitHub ends at its closer wherever it starts, or a backtick
-    inside an HTML tag or an autolink, where GitHub reads it as part of the tag and
-    not as a code span's. A line that stands alone is read as code and is not examined."""
+    HTML comment, which GitHub ends at its closer wherever it starts; a backtick inside an
+    HTML tag or an autolink, where GitHub reads it as part of the tag and not as a code
+    span's; a backtick inside the target or the title of a link or image, where GitHub reads
+    it as part of the link and this check would pair it as a code span's; a code span inside
+    the parentheses of a link or image; or a backtick after the "(" of a link or image that
+    is not whole on the line, which GitHub may read as part of a link that runs on over the
+    line's end. A line that stands alone is read as code and is not examined."""
     if "<!--" in text:
         return "holds an HTML comment inside a paragraph; write comments on lines of their own"
-    if TAGGED.search(text):
-        return ("holds a backtick inside an HTML tag or an autolink, where GitHub reads it "
-                "as part of the tag; take it out")
+    for start, end in tags(text, spans):
+        if "`" in text[start:end]:
+            return ("holds a backtick inside an HTML tag or an autolink, where GitHub reads "
+                    "it as part of the tag; take it out")
+    for opened in open_links(text):
+        link = LINK.match(text, opened)
+        if link is not None and "`" in link.group(0)[2:]:
+            return ("holds a backtick inside the target or title of a link or image, where "
+                    "GitHub reads it as part of the link; take it out")
+    # With the code spans blanked, a link may match across one, the spaces standing in for the
+    # code making a target or title. GitHub reads no link across a code span: refuse the line.
+    for link in LINK.finditer(blank_spans(text, spans)):
+        if any(start < link.end() and link.start() < end for start, end in spans):
+            return ("holds a code span inside a link, where this check cannot say what GitHub "
+                    "reads; write the code span outside the link")
+    # A link that is not whole on the line may run on over its end in GitHub, a title over two
+    # lines, which then reads a backtick after its "(" as part of the link. This check would
+    # pair that backtick with one on a later line, and the span would blank the lines between,
+    # the link among them. Refuse the line, whatever stands after the "(". A "(" inside a code
+    # span is code, as GitHub reads it: no link opens there.
+    for opened in open_links(text):
+        if (not inside(spans, opened) and LINK.match(text, opened) is None
+                and "`" in text[opened + 2:]):
+            return ("holds a backtick after the \"(\" of a link that does not close on the line, "
+                    "where GitHub may read it as part of the link; write the link on one line "
+                    "or take the backtick out")
     return None
+
+
+def angle_end(text, start):
+    """The index of the `>` that closes the target that starts at `<`, a backslash escaping
+    the character after it; None when the line has none."""
+    offset = start + 1
+    while offset < len(text):
+        if text[offset] == "\\":
+            offset += 2
+        elif text[offset] == ">":
+            return offset
+        else:
+            offset += 1
+    return None
+
+
+def title_spans(text, start):
+    """Whether a title that opens at `start` of a line runs on past it. A `"` or `'` title
+    closes at the next unescaped quote of its kind, a `(` title at the next unescaped `)`,
+    where an unescaped `(` makes it no title at all; a backslash escapes the next character.
+    True when the closer is not on the line and nothing makes it no title."""
+    closer = ")" if text[start] == "(" else text[start]
+    offset = start + 1
+    while offset < len(text):
+        char = text[offset]
+        if char == "\\":
+            offset += 2
+            continue
+        if char == closer:
+            return False                   # closes on the line
+        if text[start] == "(" and char == "(":
+            return False                   # an unescaped `(` in it: no title, no link
+        offset += 1
+    return True
+
+
+def open_links(text):
+    """The offsets of the `](` of a line that may open an inline link: a `]` escaped by an
+    odd number of backslashes is literal, and one escaped by an even number is not."""
+    at = text.find("](")
+    while at >= 0:
+        if not escaped(text, at):
+            yield at
+        at = text.find("](", at + 1)
 
 
 def broken_link(text):
     """Why the links of a line cannot be read, or None.
 
-    An inline link whose ")" is not on the line runs on over the next lines.
-    A reference whose target is on the next line is refused where its block
-    starts, in paragraphs().
+    An inline link whose ")" is not on the line runs on over the next lines, and so does a
+    link whose title opens on the line and does not close there, however the parentheses
+    after it balance. A reference whose target is on the next line is refused where its
+    block starts, in paragraphs().
     """
-    for opened in OPEN_LINK.finditer(text):
-        depth, offset = 1, opened.end()
+    for opened in open_links(text):
+        if LINK.match(text, opened):
+            continue                       # a whole link on the line: its parentheses are its own
+        depth, offset = 1, opened + 2
+        start = offset
+        while start < len(text) and text[start] in " \t":
+            start += 1
+        angle = start if start < len(text) and text[start] == "<" else -1
         while depth and offset < len(text):
             if text[offset] == "\\":
                 offset += 2
                 continue
+            if offset == angle:
+                # A target in angle brackets at the start of the destination: GitHub reads to
+                # its `>`, whatever stands between, so its parentheses are not the link's own.
+                closed = angle_end(text, offset)
+                if closed is not None:
+                    offset = closed + 1
+                    continue
             depth += (text[offset] == "(") - (text[offset] == ")")
             offset += 1
         if depth:
             return ("opens a link it does not close; write a link's brackets, target and "
                     "title on one line")
+        # The parentheses balance, yet no whole link stands here. A title that opens
+        # after the target and does not close on the line runs on to the next line.
+        target = DESTINATION.match(text, start)
+        if target is not None:
+            rest = re.match(r"[ \t]+", text[target.end():])
+            if rest is not None:
+                title = target.end() + rest.end()
+                if title < len(text) and text[title] in "\"'(" and title_spans(text, title):
+                    return ("opens a link it does not close; write a link's brackets, "
+                            "target and title on one line")
     return None
+
+
+def tags(text, spans):
+    """Yield (start, end) for each HTML tag or autolink of a line: the offset of its
+    `<` and of the character after its `>`. A quoted attribute value does not end the
+    tag at its `>`. A tag that starts inside a code span is not one: GitHub pairs the
+    span's backticks before it reads a tag there, and a tag that holds a span's
+    opening backtick starts before it, outside the span. A tag that does not close on
+    the line runs to the line's end: prose() refuses the next line of the paragraph
+    when it holds a backtick or a note's marker, since the tag may close after either."""
+    pos = 0
+    while True:
+        start = text.find("<", pos)
+        if start < 0:
+            return
+        if inside(spans, start) or not TAG_START.match(text, start):
+            pos = start + 1
+            continue
+        pos, quote = start + 1, ""
+        while pos < len(text) and (quote or text[pos] != ">"):
+            if not quote and text[pos] in "\"'":
+                quote = text[pos]
+            elif quote and text[pos] == quote:
+                quote = ""
+            pos += 1
+        yield start, pos + 1
+
+
+def in_tag(text, at, spans):
+    """Whether offset `at` of a line lies inside an HTML tag that starts before it: between
+    the tag's `<` and its `>`."""
+    return any(start < at < end for start, end in tags(text, spans))
 
 
 def opens_note(line, offset, spans, opened):
@@ -788,15 +1078,16 @@ def prose(text):
     Code is a text line in no paragraph: indented four columns past the list
     item it lies in, or four past a quote marker. A fenced code block's lines
     are yielded, since the commands in them cite files, but they open no
-    section and no note. The spans are the (start, end) offsets of the line
-    that lie inside code spans.
+    section and no note. A line of a paragraph that follows one ending inside
+    an HTML tag is refused when it holds a backtick or a note's marker. The
+    spans are the (start, end) offsets of the line that lie inside code spans.
     """
     blocks = markdown_blocks.lines(text)
     refused = markdown_blocks.unsupported(blocks)
     if refused is not None:
         raise CannotRun(f"line {refused.number}: {markdown_blocks.refusal(refused)}")
-    spans, opened, starts, cells, definitions = inline(blocks)
-    section, note = None, False
+    spans, opened, starts, cells, definitions, ahead = inline(blocks)
+    section, note, open_tag = None, False, False
     for position, line in enumerate(blocks):
         # A text line in no paragraph stands alone, as code or a block of its own: it is
         # read whole, and no note opens in it.
@@ -804,13 +1095,19 @@ def prose(text):
         # A note lasts no longer than its paragraph: it ends at a blank line and at the
         # start of a paragraph or of a block. The other kinds of line never reach a note.
         if line.number in starts:
-            note = False
+            note, open_tag = False, False
         if line.kind == "heading":
             if section is not None and line.level <= section:
                 section = None
             if section is None and SUPERSEDED_HEADING.match(line.heading):
                 section = line.level
-        if section is not None or line.kind == "comment":
+        if section is not None:
+            # A superseded section still defines references for the whole document: a
+            # definition in it is read, and nothing else of it.
+            if line.number in definitions:
+                yield line.number, definitions[line.number], False, ()
+            continue
+        if line.kind == "comment":
             continue
         if line.number in definitions:
             # A link reference definition: GitHub shows nothing of it. Only its target
@@ -824,6 +1121,12 @@ def prose(text):
             yield line.number, line.text, True, ()
             continue
         kept, rest, at = line.text if alone else "", line.text, 0
+        if open_tag and ("`" in line.text or "*(Superseded" in line.text):
+            # The tag may close on this line before the backtick or the marker, or after
+            # them: the check reads a line at a time and cannot say which.
+            raise CannotRun(f"line {line.number}: follows a line of its paragraph that ends "
+                            "inside an HTML tag, and holds a backtick or a note's marker; "
+                            "write the tag on one line")
         while rest and not alone:
             if note:
                 end = rest.find(")*")
@@ -838,16 +1141,32 @@ def prose(text):
                 continue
             start = next((found for found in NOTE.finditer(rest)
                           if opens_note(line, at + found.start(), spans, opened)), None)
+            if start is not None and in_tag(line.text, at + start.start(),
+                                            spans.get(line.number, ())):
+                raise CannotRun(f"line {line.number}: a superseded note's marker inside an HTML "
+                                "tag, where this check cannot say whether GitHub shows it; take "
+                                "the marker out of the tag")
             if start is None:
                 kept, rest = kept + rest, ""
             else:
                 kept = kept + rest[:start.start()] + " " * (start.end() - start.start())
                 at, rest, note = at + start.end(), rest[start.end():], True
-        problem = (None if alone else unreadable_inline(kept)) or broken_link(
+        problem = (None if alone else unreadable_inline(kept, spans.get(line.number, ()))) or broken_link(
             blank_spans(kept, spans.get(line.number, ())))
+        if problem is None and line.number in ahead:     # a bracket's look-ahead, after its own
+            problem = ahead[line.number]
         if problem is not None:
             raise CannotRun(f"line {line.number}: {problem}")
+        open_tag = any(end > len(line.text)
+                       for _, end in tags(line.text, spans.get(line.number, ())))
         yield line.number, kept, False, spans.get(line.number, ())
+
+
+def target_of(match):
+    """A link's target as GitHub reads it: in angle brackets, even when empty, or else
+    without them; a backslash before ASCII punctuation is an escape and goes."""
+    target = match.group(1) if match.group(1) is not None else match.group(2)
+    return ESCAPE.sub(r"\1", target)
 
 
 def citations(lines):
@@ -858,10 +1177,10 @@ def citations(lines):
         if fenced:
             continue  # code: its brackets are not links
         text = blank_spans(line, spans)
-        targets = [match.group(1) or match.group(2) for match in LINK.finditer(text)]
+        targets = [target_of(match) for match in LINK.finditer(text)]
         defined = DEFINITION.match(text)
         if defined:
-            targets.append(defined.group(1) or defined.group(2))
+            targets.append(target_of(defined))
         for target in targets:
             if SCHEME.match(target):
                 continue  # another site
