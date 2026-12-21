@@ -867,7 +867,8 @@ lakehouse_join_filter_pull(LakehouseJoinFilter *filter, TupleDesc desc)
 			lo = (int64) pg_atomic_read_u64(&slots[k->slot].lo);
 			hi = (int64) pg_atomic_read_u64(&slots[k->slot].hi);
 			/* Never offer a prefix, or one participant's subset of a build. */
-			complete_set = k->values && keys == k->keys &&
+			complete_set = filter->face->projection_exact != NULL &&
+				k->values && keys == k->keys &&
 				keys <= PG_DATALAKE_INTEGER_SET_MAX && lo < hi;
 
 			/*
@@ -875,13 +876,19 @@ lakehouse_join_filter_pull(LakehouseJoinFilter *filter, TupleDesc desc)
 			 * expose. Check once on demand. Only a serial probe can offer a
 			 * set and its first rescan permanently retires pruning.
 			 */
-			if (complete_set && !filter->join_projection_checked)
+			if ((complete_set || filter->face->range_projection_exact != NULL) &&
+				!filter->join_projection_checked)
 			{
 				filter->join_projection_exact =
+					filter->face->range_projection_exact != NULL ?
+					filter->face->range_projection_exact(filter->node) :
 					filter->face->projection_exact(filter->node, desc);
 				filter->join_projection_checked = true;
 				filter->join_projection_checks++;
 			}
+			if (filter->face->range_projection_exact != NULL &&
+				!filter->join_projection_exact)
+				continue;
 			if (complete_set && filter->join_projection_exact)
 				installed = pg_datalake_join_add_keys(session, k->probe_column,
 													  k->values, keys);
@@ -1052,7 +1059,7 @@ lakehouse_join_filter_register(const LakehouseJoinFilterFace *face)
 		   face->owns != NULL && face->may_take_part != NULL &&
 		   face->filter_of != NULL && face->relation_of != NULL &&
 		   face->scanrelid_of != NULL && face->columns_native != NULL &&
-		   face->projection_exact != NULL && face->session_of != NULL &&
+		   face->session_of != NULL &&
 		   face->shared_of != NULL);
 	for (i = 0; i < n_join_faces; i++)
 		if (join_faces[i].filter_of == face->filter_of)

@@ -33,6 +33,7 @@
 #include "optimizer/planmain.h"
 #include "optimizer/prep.h"
 #include "optimizer/restrictinfo.h"
+#include "parser/parse_relation.h"
 #include "parser/parsetree.h"
 #include "port/atomics.h"
 #include "storage/shm_toc.h"
@@ -78,6 +79,7 @@ typedef struct LakehouseManagedScanState
 	TableScanDesc scan;
 	bool		explain_only;
 	bool		cut_candidate;
+	bool		uses_checked_role;
 
 	/*
 	 * The runtime join filter (join_filter.c): this scan is the build of an
@@ -721,6 +723,29 @@ lakehouse_managed_confine_parallel(RelOptInfo *rel)
 	rel->pathlist = kept;
 }
 
+/*
+ * An inheritance member can use its parent's permission entry. Resolve it
+ * while planning so the leader and workers see the same admission decision.
+ */
+static bool
+managed_uses_checked_role(PlannerInfo *root, Index rti)
+{
+	RangeTblEntry *rte = planner_rt_fetch(rti, root);
+
+	while (rte->perminfoindex == 0 && root->append_rel_array != NULL)
+	{
+		AppendRelInfo *appinfo = root->append_rel_array[rti];
+
+		if (appinfo == NULL)
+			break;
+		rti = appinfo->parent_relid;
+		rte = planner_rt_fetch(rti, root);
+	}
+
+	return rte->perminfoindex != 0 &&
+		OidIsValid(getRTEPermissionInfo(root->parse->rteperminfos, rte)->checkAsUser);
+}
+
 static Plan *
 lakehouse_managed_plan_custom_path(PlannerInfo *root,
 								   RelOptInfo *rel,
@@ -738,7 +763,8 @@ lakehouse_managed_plan_custom_path(PlannerInfo *root,
 	cscan->flags = best_path->flags;
 	cscan->custom_plans = custom_plans;
 	cscan->custom_exprs = NIL;
-	cscan->custom_private = list_copy(best_path->custom_private);
+	cscan->custom_private = lappend(list_copy(best_path->custom_private),
+								   makeBoolean(managed_uses_checked_role(root, rel->relid)));
 	if (lsecond(cscan->custom_private) != NIL)
 	{
 		Bitmapset  *used = NULL;
@@ -789,8 +815,8 @@ managed_owns(PlanState *node)
 
 /*
  * A managed scan that may take part reads a plain base of its table: never
- * one under row security, whose policy a hidden row would not evaluate, and
- * never one with state only the leader can see.  It asks
+ * one under row security or an alternate permission role, and never one
+ * with state only the leader can see.  It asks
  * lakehouse_table_needs_serial_read, the ExecutorRun hook's rule: rows this
  * transaction staged, tombstones, a truncate intent, a staged-mode read and
  * a capture-bound cut.  The plug takes that rule whole, by design.  Whether
@@ -806,6 +832,7 @@ managed_may_take_part(PlanState *node)
 
 	return rel != NULL &&
 		!rel->rd_rel->relrowsecurity &&
+		!state->uses_checked_role &&
 		state->join.build_hook == NULL &&
 		!lakehouse_table_needs_serial_read(RelationGetRelid(rel));
 }
@@ -850,16 +877,14 @@ managed_columns_native(PlanState *node)
 }
 
 /*
- * Whether every projected column converts losslessly is the admission of a
- * complete serial integer build, whose set coverage skips gaps a range would
- * read: a gap can hold a conversion error the range would have raised.  The
- * foreign face proves it against its open probe (fdw_stats.c).  This face
- * has no such proof, so it never offers a set and prunes by range only.
+ * A range could hide a conversion error. Prove the open managed projection
+ * before installing a range. This face does not offer sets.
  */
 static bool
-managed_projection_exact(PlanState *node, TupleDesc desc)
+managed_range_projection_exact(PlanState *node)
 {
-	return false;
+	return lakehouse_scan_range_projection_exact(
+		((LakehouseManagedScanState *) node)->scan);
 }
 
 /* The session of the open scan; NULL before the open. */
@@ -885,7 +910,7 @@ static const LakehouseJoinFilterFace managed_join_face = {
 	.relation_of = managed_relation_of,
 	.scanrelid_of = managed_scanrelid_of,
 	.columns_native = managed_columns_native,
-	.projection_exact = managed_projection_exact,
+	.range_projection_exact = managed_range_projection_exact,
 	.session_of = managed_session_of,
 	.shared_of = managed_shared_of,
 };
@@ -915,6 +940,7 @@ lakehouse_managed_begin_custom_scan(CustomScanState *node,
 	state->pred_json = strVal(linitial(cscan->custom_private));
 	state->projection_attrs = (List *) lsecond(cscan->custom_private);
 	state->cut_candidate = boolVal(lthird(cscan->custom_private));
+	state->uses_checked_role = boolVal(lfourth(cscan->custom_private));
 	state->scan = NULL;
 	state->explain_only = (eflags & EXEC_FLAG_EXPLAIN_ONLY) != 0;
 	state->shared = NULL;

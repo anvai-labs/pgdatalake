@@ -110,6 +110,9 @@ typedef struct LakehouseJoinFilterFace
 	 */
 	bool		(*projection_exact) (PlanState *node, TupleDesc desc);
 
+	/* Optional proof required before this face can install a range. */
+	bool		(*range_projection_exact) (PlanState *node);
+
 	/* The scan session the completed hints narrow. */
 	ScanSession *(*session_of) (PlanState *node);
 
@@ -135,8 +138,7 @@ struct LakehouseJoinFilter
 	int			n_join_filters;
 	bool		join_bound_done;	/* all join_deps already checked for this
 									 * pass */
-	bool		join_projection_checked;	/* serial set admission, once per
-											 * probe */
+	bool		join_projection_checked;	/* once per probe */
 	bool		join_projection_exact;
 	uint64		join_projection_checks;
 	bool		join_retired;	/* rescanned without fresh DSM: never pruned

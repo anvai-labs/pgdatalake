@@ -547,7 +547,11 @@ prunes by range only and declines every table that is not a plain base read.
   participant records non-NULL key extrema after build qualifications.
   Combine independent completed predicates by intersection. A file or row group
   is skipped only on proof of disjointness. An empty or all-NULL build
-  contributes no range. Keys never go into a provider request.
+  contributes no range. The managed probe also checks all projected columns
+  against the already-open Iceberg schema before installing a range. If the
+  projection can raise a conversion error, the probe retains ordinary
+  coverage. The foreign probe uses its existing projection proof for set
+  coverage. Keys never go into a provider request.
 - **Parallel.** The leader publishes each slot's probe attribute, build node,
   build attribute, type and date interpretation in the probe's DSM. Workers
   verify agreement before participating. Disagreement disables narrowing.

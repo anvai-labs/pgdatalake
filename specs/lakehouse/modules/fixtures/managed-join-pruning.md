@@ -6,7 +6,8 @@ The same SF10 rig twice: a release build of `lakehouse-dev` `2a96565800d2`
 serial managed scan beside a parallel one (#447) and of the one join filter
 with a plug per face (#451), and a release build of this change's code on it
 (after; commit `bcace6664279`, the branch's first commit). The two commits
-differ by this change alone.
+differ by the first implementation alone. These measurements predate the
+review fixes for managed conversion errors and owner-rights views.
 
 [Shared read planning](read-planning-faces.md) had made the faces' plans
 equal and recorded q22 at 3.2–3.3×: the foreign scan of `inventory` skipped
@@ -60,17 +61,18 @@ The driver's logical reads from the object store fell with the files: 812 GETs o
 
 - **q22 at 1.07×, read with the load and the plan in mind.** In the
   second pass the managed arm ran with the higher load average, 2.06 against 1.81. Its three samples (0.845–0.891 s) all lie above the foreign arm's median, and the two ranges overlap by 7 ms. Part of the ratio may be the host's. In the captured EXPLAIN ANALYZE of that pass the `inventory` scan takes 205 ms per process on the managed face against 186 ms on the foreign face, four processes each and the same rows; the `item` build takes 60 against 27 ms (its scan 15 against 7 ms), and the sort above the joins 551 against 467 ms. The `item` build's gap is in the first pass too (59 against 27 ms), so this change did not add it. The causes are not established, and these numbers do not measure them.
-- **Range only.** The managed face has no proof that every projected column
-  converts losslessly, so it never offers the integer set: a file inside the
-  build's key range is read even when it holds no key. On q22 the build holds
-  6,535 keys across its range, and both faces skip the same 132 files. A build of few keys would show the difference, as the fixture does with three hundred single-key files.
-- **What the plug does not reach.** A serial plan that reads every column
-  of a managed table keeps the access method's own sequential scan. A
-  parallel-aware join that runs without its workers prunes nothing on either
-  face, and a statement with a managed read in an init plan runs that way
-  (follow-up 6). A table with rows this transaction staged or deleted, a
-  truncate intent, a capture-bound cut or a staged-mode read does not take
-  part.
+- **Range only.** The measured build used managed ranges. The reviewed
+  implementation proves that the open probe's projected columns convert
+  losslessly before installing a range. A file inside the range is read even
+  when it holds no key, as the fixture shows with three hundred single-key
+  files.
+- **Other scan paths.** A serial plan that reads every column of a managed
+  table uses the access method's own sequential scan. A parallel-aware join
+  without DSM keeps ordinary coverage on both faces, including the fixture's
+  managed InitPlan. With DSM and zero workers launched, the leader can
+  complete the shared build and prune. Reads through an owner-rights view,
+  rows this transaction staged or deleted, truncate intents, capture-bound
+  cuts and staged-mode reads are outside managed filter admission.
 
 ## Cost
 

@@ -18,12 +18,12 @@ Pins (the numbers are those of the comments in exercise()):
       prune, and the leader's EXPLAIN shows their totals.
   1c. Three participants each read one delayed build file: only the merged
       range keeps all nine files of the probe.
-  2.  A serial hash join over INT4, both cross-width integer equalities and
-      DATE keys: pruned by range.  The managed face has no proof that every
-      projected column converts losslessly, so it offers no integer set: a
+  2.  A serial hash join over INT4 and both cross-width integer equalities
+      prunes by range. A DATE projection keeps ordinary coverage because
+      its conversion is not total. The managed face offers no integer set: a
       file inside the range that holds neither key is read, where the
-      foreign face skips it.  Two hash clauses from one build both apply,
-      and turning static row-group pruning off opts out.
+      foreign face skips it. A second hash clause projecting DATE also
+      declines, and turning static row-group pruning off opts out.
   2b. A managed twin whose column order differs from its file's: the read
       and the bounds both go by column name, so it is pruned as the twin in
       the file's order is.
@@ -43,6 +43,8 @@ Pins (the numbers are those of the comments in exercise()):
       user-defined type (8d).  The same with or without the decline, since
       its scan installs no base: a truncate intent (8a).  No CustomScan at
       all: the staged write mode, on either side (8b).
+  8e. Owner-rights views decline on either input. A narrowing integer
+      conversion preserves errors with either file or row-group bounds (8f).
   9.  A serial plan that reads every column of a managed table uses the
       access method's own sequential scan, which carries no filter: not
       pruned.
@@ -277,7 +279,7 @@ def exercise(db, directory):
         assert node.get("Iceberg completed join bound") is True, node
         assert node.get("Iceberg files skipped by join") == 3, node
 
-        # 2. Serial Hash Join: INT4, both cross-width integer equalities, DATE.
+        # 2. Serial Hash Join: integer ranges and an unproved DATE projection.
         #    A range keeps every file it overlaps: 9 of the 12 bounded files
         #    of fact lie outside it, and file 3, inside it and holding
         #    neither key, is read.  A serial hash join may pull the probe's
@@ -308,21 +310,25 @@ def exercise(db, directory):
                 assert ("GET", f"/warehouse/{db}/fact/part-03.parquet") in calls, (
                     label, "a range keeps the file inside it")
             node = one(json.loads(sql(db, serial + on + ex + q))[0]["Plan"], MANAGED, "fact")
+            if label == "serial_date":
+                assert node.get("Iceberg completed join bound") is False, (label, node)
+                assert node.get("Iceberg files skipped by join") == 0, (label, node)
+                continue
             assert node.get("Iceberg completed join bound") is True, (label, node)
             assert node.get("Iceberg files skipped by join") in (8, 9), (label, node)
             if label == "serial_int4":
                 serial_skipped = node["Iceberg files skipped by join"]
 
 
-        # Two hash clauses from one build: both hints apply.
+        # A DATE projection also blocks the integer bound of a two-key join.
         multi = ("SELECT count(*), sum(f.amt) FROM fact f JOIN dim_date d "
                  "ON f.d_date_sk = d.d_date_sk AND f.sale_date = d.d_date "
                  "WHERE d.d_month IN (1,2)")
         for label, gucs in (("serial", serial), ("parallel", parallel)):
             assert sql(db, gucs + off + multi) == sql(db, gucs + multi) == "2|1554003", label
             node = one(json.loads(sql(db, gucs + ex + multi))[0]["Plan"], MANAGED, "fact")
-            assert node.get("Iceberg completed join bound") is True, (label, node)
-            assert node.get("Iceberg observed join keys") == 4, (label, node)
+            assert node.get("Iceberg completed join bound") is False, (label, node)
+            assert node.get("Iceberg files skipped by join") == 0, (label, node)
         # Turning off static row-group pruning opts out of runtime narrowing.
         node = one(json.loads(sql(db, parallel + "SET lakehouse.rowgroup_pruning = off; "
                               + ex + q_par))[0]["Plan"], MANAGED, "fact")
@@ -505,6 +511,38 @@ def exercise(db, directory):
         declined("user-defined column type",
                  q_par.replace("fact f", "fact_dom f").replace("sum(f.amt)", "sum(f.amt::int)"),
                  probe=("fact_dom",))
+
+        # 8e. An ordinary view supplies a checkAsUser on its base RTE.
+        sql(db, "CREATE VIEW fact_view AS SELECT * FROM fact; "
+                "CREATE VIEW dim_date_view AS SELECT * FROM dim_date;")
+        for label, query in (
+            ("owner-rights view as probe", q_par.replace("FROM fact f", "FROM fact_view f")),
+            ("owner-rights view as build", q_par.replace("JOIN dim_date d", "JOIN dim_date_view d")),
+        ):
+            declined(label, query)
+            assert sql(db, parallel + on + query) == want_par, label
+            plan = json.loads(sql(db, parallel + on + ex + query))[0]["Plan"]
+            parallel_shapes(plan, label)
+            assert pruned(plan) == [], (label, plan)
+
+        # 8f. A valid Iceberg int overflows the managed smallint projection.
+        # The second table omits the bad file's bounds, so the same error
+        # must also survive when only row-group pruning could hide the row.
+        for source in ("conversions", "conversions_rg"):
+            managed = f"managed_{source}"
+            sql(db, f"CREATE TABLE {managed} (d_date_sk int, amt smallint, pad text) "
+                    f"USING lakehouse WITH (write_mode='cow'); "
+                    f"SELECT lakehouse.attach_table('{managed}', '{db}.{source}', 'catalog');")
+            join = (f" FROM {managed} f JOIN dim_date d ON f.d_date_sk = d.d_date_sk "
+                    "WHERE d.d_month = 2")
+            for mode in (off, on):
+                sql(db, serial + mode + "SELECT sum(f.amt)" + join, error="22003")
+            # The same data can prune when the failing column is unprojected.
+            count = "SELECT count(*)" + join
+            assert sql(db, serial + off + count) == sql(db, serial + on + count) == "3"
+            node = one(json.loads(sql(db, serial + on + ex + count))[0]["Plan"],
+                       MANAGED, managed)
+            assert node.get("Iceberg completed join bound") is True, node
 
         # Each decline is gone and the same plan is pruned again.
         assert pruned(json.loads(sql(db, serial + ex + q_par))[0]["Plan"]) == ["managed:fact"]
