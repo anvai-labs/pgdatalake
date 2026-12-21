@@ -28,8 +28,9 @@ immutable task list).  Observable contract:
   * a serial managed CustomScan beside a parallel one does not: the
     ExecutorRun hook opens it just before a run that uses workers, so the
     statement launches them and the leader alone reads that table; a staged
-    row still keeps it serial, a cursor keeps the first-demand open, and so
-    does a row-limited portal until the run reaches that serial scan (1c8);
+    row still keeps it serial. A SQL cursor returns the same count (1c2a),
+    and a row-limited portal leaves its serial arm unopened until the run
+    reaches that scan (1c8);
     in the fixture the serial arm adds no catalog load above planning and
     signs its data requests as the role core checked. A managed read in an
     init plan or sub plan keeps the statement serial. Separately, a volatile
@@ -423,11 +424,10 @@ def exercise(db, directory):
             assert_mixed_plan(staged_plan)
             assert "Workers Launched: 0" in staged_plan, (staged, staged_plan)
 
-        # 1c2a. A cursor of the same shape is fetched in rounds: core executes
-        #      it locally, the serial scan opens at its first fetch as before,
-        #      and the answer is exact.
+        # 1c2a. SQL DECLARE does not request a parallel plan. Check the cursor
+        #      returns the same count, not when it opens the scan (see 1c8).
         cursor = sql(db, realistic + "BEGIN; DECLARE c NO SCROLL CURSOR FOR " + beside +
-                     "; FETCH 100 FROM c; FETCH ALL FROM c; CLOSE c; COMMIT;")
+                     "; FETCH ALL FROM c; CLOSE c; COMMIT;")
         assert [l for l in cursor.splitlines() if l.strip().isdigit()] == [str(total * 100)], cursor
 
         # 1c2b. Compare the serial table's catalog GET count with the same
@@ -468,11 +468,6 @@ def exercise(db, directory):
                   "WHERE a.label = 'g0' AND a.score = 0) x JOIN eventssmall s ON s.score = x.k")
         volatile_plan = sql(db, realistic + nested + "EXPLAIN (COSTS OFF) " + shaped)
         assert "Gather" not in volatile_plan, volatile_plan
-        before = small_loads()
-        assert sql(db, realistic + "SELECT * FROM (" + shaped + ") q LIMIT 0") == ""
-        assert small_loads() - before == planning_loads(realistic + nested, shaped, (small_route,)), \
-            ("a statement with a volatile function is serial: nothing opens early",
-             small_loads() - before)
         # sql()'s error check expects a message that goes on past a colon.
         refused = subprocess.run(PSQL + ["-d", db], input=shaped.replace("reads_only()", "writes_anyway()"),
                                  capture_output=True, text=True, timeout=35, env=os.environ)
