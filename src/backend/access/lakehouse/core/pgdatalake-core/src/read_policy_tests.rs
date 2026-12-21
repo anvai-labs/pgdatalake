@@ -104,3 +104,109 @@ fn read_policy_limits_apply_after_overrides() {
         assert_eq!(blocked.decode_batch_rows.get(), 4096);
     }
 }
+
+// The independent review of #475 exercised this Cartesian product. Keep
+// expected limits literal so a change to a reader constant needs review.
+#[test]
+fn read_policy_matrix() {
+    use ReadWindowGrowth::{Auto, Budgeted, Bulk, Off, On};
+
+    let profile = ReadPreferences {
+        window_growth: Some(Bulk),
+        decode_batch_rows: DecodeBatchRows::new(8192),
+        ..Default::default()
+    };
+    let mut cases = std::collections::HashSet::new();
+    for growth in [Off, On, Auto, Budgeted, Bulk] {
+        for coal in [None, Some(true), Some(false)] {
+            for parallel in [None, Some(false), Some(true)] {
+                for (width, gap, threshold) in range_settings() {
+                    let call = ReadPreferences {
+                        window_growth: Some(growth),
+                        coalescing: coal,
+                        parallel_small_ranges: parallel,
+                        range_prefetch_concurrency: Some(width),
+                        group_gap_bytes: Some(gap),
+                        whole_group_threshold_bps: Some(threshold),
+                        ..Default::default()
+                    };
+                    for interruptible in [true, false] {
+                        let key = (
+                            std::mem::discriminant(&call.window_growth.unwrap()),
+                            call.coalescing,
+                            call.parallel_small_ranges,
+                            call.range_prefetch_concurrency,
+                            call.group_gap_bytes,
+                            call.whole_group_threshold_bps,
+                            interruptible,
+                        );
+                        assert!(
+                            cases.insert(key),
+                            "duplicate {call:?}, interruptible={interruptible}"
+                        );
+                        check_read_policy(profile, call, interruptible);
+                    }
+                }
+            }
+        }
+    }
+    assert_eq!(cases.len(), 16_200);
+}
+
+fn range_settings() -> impl Iterator<Item = (usize, i32, i32)> {
+    [0, 1, 2, 16, 17, usize::MAX].into_iter().flat_map(|width| {
+        [-1, 0, 1, 65_536, 65_537].into_iter().flat_map(move |gap| {
+            [-1, 0, 1, 9999, 10_000, 10_001]
+                .into_iter()
+                .map(move |threshold| (width, gap, threshold))
+        })
+    })
+}
+
+fn check_read_policy(profile: ReadPreferences, call: ReadPreferences, interruptible: bool) {
+    use ReadWindowGrowth::{Bulk, Off};
+    let policy = profile.with_overrides(call).resolve(interruptible);
+    let expected_request = ReadPreferences {
+        decode_batch_rows: profile.decode_batch_rows,
+        ..call
+    };
+    assert_eq!(policy.requested, expected_request);
+    assert_eq!(policy.interruptible, interruptible);
+    assert_eq!(policy.decode_batch_rows.get(), 8192);
+
+    let expected = if interruptible {
+        let growth = call.window_growth.unwrap();
+        let gap = call.group_gap_bytes.unwrap();
+        let threshold = call.whole_group_threshold_bps.unwrap();
+        (
+            growth,
+            call.coalescing.unwrap_or(growth == Bulk),
+            call.parallel_small_ranges.unwrap_or(false),
+            call.range_prefetch_concurrency.unwrap().clamp(1, 16),
+            if (0..=65_536).contains(&gap) {
+                gap as u64
+            } else {
+                0
+            },
+            if (0..=10_000).contains(&threshold) {
+                threshold as u64
+            } else {
+                10_000
+            },
+        )
+    } else {
+        (Off, false, false, 1, 0, 10_000)
+    };
+    assert_eq!(
+        (
+            policy.window_growth,
+            policy.coalescing,
+            policy.parallel_small_ranges,
+            policy.range_prefetch_concurrency,
+            policy.group_gap_bytes(),
+            policy.whole_group_threshold_bps(),
+        ),
+        expected,
+        "{call:?}, interruptible={interruptible}"
+    );
+}
