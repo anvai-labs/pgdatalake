@@ -959,3 +959,12 @@ record of its work stream.
 - **Milestone completion.** Follow the [TDD and smoke protocol](10-testing.md#milestone-tdd-and-smoke-receipts) and record PASS, FAIL, or NOT RUN against each named gate.
 
 Historical slice notes and receipts are in the [handoff](HANDOFF.md) and [takeover notes](HANDOFF-TAKEOVER.md). Dates, commit IDs, limitations and raw measurements belong with the receipt.
+
+### 2026-12-20 · bounded file summary qualification
+
+[08h](modules/08h-published-join-controls.md#reproduce-the-local-controls)
+adds local controls for immutable inventory reuse and private FJQ1 pipes.
+[Lookup tests](../../scripts/qualification/test_pinned_catalog.py) exercise
+revocation, TTL, contention and bypass. [Exchange tests](../../scripts/qualification/test_published_join_exchange.py)
+exercise malformed replies, replay, cleanup, timeouts and separate credits.
+These are local correctness checks only. Hosted placement remains open.

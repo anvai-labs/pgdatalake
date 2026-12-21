@@ -483,3 +483,98 @@ full cycles still require traffic on both independent engines.
 The connection option alone did not enforce this. The December 14
 pressure result of 39/40 shared maintained cycles remains a historical
 observation. Use the corrected repeat above for budget decisions.
+
+## 01f step C · one local exchange (2026-12-20)
+
+Qualification contract under [01k](01k-execution-decision.md). A trusted
+host enrolls one immutable inventory and independent SQL answer. This is
+a decision experiment, with no new database defaults or hosted transport.
+
+    current grant -> pinned inventory -> one ledger claim
+                         |                  |
+                         +---- assign ------+--> 1 or 2 local lanes
+                                                  | checked FJS1
+    reauthorize <- one verified winner <- fold <- bounded RAM / scratch
+
+**Lookup policy.** Pin the catalog authority, tenant and reader, policy
+generation, table identity, immutable snapshot, operation and inventory
+SHA-256. Hash the ordered files including physical delete positions and
+content digests, projection contract and dimension bag. Exclude credentials,
+answers and placement. The host supplies current authorization independently
+on entry and before returning bytes, including after waiting. Each new
+attempt resolves once before fan-out. Never let workers resolve the head.
+A changed grant, changed pin or expired entry requires a fresh decision.
+Live heads, grants, credentials, failures and negative lookups are ineligible.
+A cache cannot prove multi-table consistency.
+
+Enable explicitly with PinnedCatalog(enabled=True, ttl_ms=1000) for trusted
+immutable descriptors. Default off, zero TTL disables. Off always calls the
+provider. Limit the instance to 16 descriptors of 64 KiB each and 16 fills,
+coalesce concurrent eligible misses per key, time from request start using
+a monotonic clock, and fence all outstanding fills on invalidation. A slow
+fill cannot extend its lifetime. Evict least recently used. Count provider
+calls, hits and waits separately. A second request after revocation must
+fail even inside the TTL. A retry after an origin error must contact origin.
+One second is an experimental reuse window for immediate retries, never
+permission to serve an old head. Leave SQL reuse_metadata and block
+caching independent. No Glue, REST or other live catalog is opted in.
+
+**Exchange.** Compare serial, alternating files and largest row count first
+to the least loaded lane on the same files. Preserve a whole file per task,
+including nulls, duplicate dimension keys and the one physical deletion.
+Eight files at most, 65,536 rows and 8 MiB input per file. One child per
+task. A 92-byte big-endian FJQ1 request binds the attempt (32 bytes), file
+SHA-256, u32 ordinal, u64 physical rows, u64 deletion (all ones for absent)
+and u32 group cap. FJR1 returns request SHA-256, u32 length, sorted FJS1
+and SHA-256 over the preceding frame. Require successful exit and exact
+EOF. Reject damage, wrong request, missing or repeated ordinal, impossible
+counts or sums and excess groups. Hashing detects mixups on private pipes.
+It provides no remote authentication.
+
+Reserve coordinator and lane working memory before launch, separate from
+resident frame and scratch credits. Bound transport before reading. Spill
+whole frames to private temporary storage when resident credit runs out,
+check them again on read, refuse on scratch exhaustion. Charge until
+children drain and scratch closes. Admission is a reservation for trusted
+fixtures, not kernel RSS enforcement. After a partial failure discard all
+frames and require a new epoch. Compare the sole folded result with SQLite
+over the generator rows before committing. On lost acknowledgement reread
+the winner. Report local pipe bytes, scratch traffic, elapsed time including
+recovery, and row imbalance separately from cloud or network costs.
+
+**Rationale.** [Exoshuffle](https://arxiv.org/abs/2203.05072) motivates
+separating placement and transfer. A hot key can still occur in every file,
+so row balance alone cannot predict traffic or speed. [Write-ahead lineage
+research](https://arxiv.org/abs/2403.08062) motivates distinguishing durable
+decisions from intermediate state. For one small output, whole-job replay
+avoids a second per-file recovery journal. [Application caching research](https://arxiv.org/abs/2011.00242)
+motivates explicit invalidation and bounded freshness. Measure calls saved
+separately from repeated lookup waits. Do not project local results onto
+multi-host execution.
+
+### Reproduce the local controls
+
+Run with the Python dependencies above on Linux.
+
+```sh
+cd scripts/qualification
+python3 -m unittest test_pinned_catalog test_published_join_exchange
+python3 -m unittest discover -p 'test_published_join*.py'
+```
+
+[pinned_catalog.py](../../../scripts/qualification/pinned_catalog.py)
+admits up to 16 waiting callers, each waiting at most 15 seconds per
+fill. The host bounds direct fetch time. The enabled mode never grants
+authority to reuse file bytes. The provider reads one immutable descriptor
+and the worker independently verifies the exact Parquet content.
+[published_join_exchange.py](../../../scripts/qualification/published_join_exchange.py)
+requires the host to hold admitted() through verification and delivery.
+Reserve 384 MiB for the host, 256 MiB per active lane including process
+startup, then resident frame credit. A Linux fork can inherit the host's
+high water before exec. The trial host has 928 MiB total including 16 MiB
+kept for drain, 16 KiB for retained frames, and a separate 8 MiB for spill.
+After failure stop intake and signal the other lane, enforce child deadlines
+and join every lane before releasing the reservation. Distinguish a measured
+pipe payload from path arguments, file reads, resident memory and network.
+Synthetic checks use no external catalog or database and establish no
+throughput, cloud or release claim.

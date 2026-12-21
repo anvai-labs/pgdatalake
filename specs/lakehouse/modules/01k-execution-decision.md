@@ -289,3 +289,9 @@ keeps counting once as the rule for hosts that reserve a copy before
 dropping the Reader batch, and allows otherwise a double charge that the
 host's Admission port reports. The over-count is conservative: it can
 refuse work that would fit, never admit too much.
+
+### 2026-12-20 · local step C
+
+[08h](08h-published-join-controls.md) owns the bounded FJQ1/FJR1 experiment.
+One ledger winner covers all files. A cache hit has no authority to issue
+a ticket, advance a snapshot or deliver a winner. Remote placement stays open.
