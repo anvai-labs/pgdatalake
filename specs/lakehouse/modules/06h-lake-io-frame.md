@@ -373,3 +373,10 @@ the host's Admission port reports. The matching 01k change is in
 
 Amendments to 06g, 01k, 06a and 06e are recorded in their own Superseded
 sections.
+
+## F9 table actions · 2026-12-21
+
+[06k](06k-arrow-table-writes.md) specifies the server-side terminal sink,
+bounded file emission and the visibility tests for CTAS, append and full
+overwrite. This extends the proposed F9 contract. Existing owners of
+transaction, publication and recovery remain unchanged.

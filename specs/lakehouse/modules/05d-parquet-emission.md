@@ -253,3 +253,9 @@ For both added and rewritten data manifests, record schema, schema-id,
 the empty partition-spec array, partition-spec-id, format-version 2 and
 content data. A rewritten manifest retains its own spec ID. Standalone
 encoders for fixtures lacking a table definition do not synthesize one.
+
+## Arrow input · 2026-12-21
+
+The proposed [06k sink](06k-arrow-table-writes.md) consumes batches under
+the same emission policy. Parallel lanes share the operation's byte and
+file limits. Only the host can commit the resulting file set.
