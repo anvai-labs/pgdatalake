@@ -341,3 +341,14 @@ offsets in another file can coincide with valid bytes in this object.
 Neither applying those offsets locally nor opening the referenced path
 is safe. A metadata summary needs a separate metadata role and grants
 for its data members. An absent or empty path names no other object.
+
+### Standalone set reads · 2026-12-21
+
+Use the [06e inventory](06e-lake-io-transition.md) and a fixed expected
+physical schema. Validate projection before loading. Open one resident
+file at a time through a host callback that checks the current grant even
+on a cache hit. Check its pin, full field list (including unselected
+columns) and footer count before delivery. Check decoded counts as well.
+Stop permanently on cancellation, denied access, replacement or schema
+drift. The host owns in-flight callback cancellation and retained batches.
+An empty set issues no load. No listing or table fallback is permitted.
