@@ -1069,7 +1069,7 @@ def opens_note(line, offset, spans, opened):
 
 
 def prose(text):
-    """Yield (1-based line number, text, fenced, code spans) for the text a reader takes
+    """Yield (1-based line number, text, kind, code spans) for the text a reader takes
     as current.
 
     Left out: a superseded section, from its heading to the next heading of the
@@ -1110,20 +1110,20 @@ def prose(text):
             # A superseded section still defines references for the whole document: a
             # definition in it is read, and nothing else of it.
             if line.number in definitions:
-                yield line.number, definitions[line.number], False, ()
+                yield line.number, definitions[line.number], "definition", ()
             continue
         if line.kind == "comment":
             continue
         if line.number in definitions:
             # A link reference definition: GitHub shows nothing of it. Only its target
             # is read, from its label, for the link it defines.
-            yield line.number, definitions[line.number], False, ()
+            yield line.number, definitions[line.number], "definition", ()
             continue
         if line.kind == "heading":
-            yield line.number, line.text, False, ()
+            yield line.number, line.text, "heading", ()
             continue
         if line.kind == "fence":
-            yield line.number, line.text, True, ()
+            yield line.number, line.text, "fence", ()
             continue
         kept, rest, at = line.text if alone else "", line.text, 0
         if open_tag and ("`" in line.text or "*(Superseded" in line.text):
@@ -1164,7 +1164,7 @@ def prose(text):
             raise CannotRun(f"line {line.number}: {problem}")
         open_tag = any(end > len(line.text)
                        for _, end in tags(line.text, spans.get(line.number, ())))
-        yield line.number, kept, False, spans.get(line.number, ())
+        yield line.number, kept, "text", spans.get(line.number, ())
 
 
 def target_of(match):
@@ -1176,14 +1176,16 @@ def target_of(match):
 
 def citations(lines):
     """Yield (line number, kind, citation) for every rooted path and relative link."""
-    for number, line, fenced, spans in lines:
+    for number, line, kind, spans in lines:
         for match in TOKEN.finditer(line):
             yield number, "path", match.group(1).rstrip(".").rstrip("/")
-        if fenced:
+        if kind == "fence":
             continue  # code: its brackets are not links
         text = blank_spans(line, spans)
         targets = [target_of(match) for match in LINK.finditer(text)]
-        defined = DEFINITION.match(text)
+        # Only a block start can define a reference. The same spelling in a
+        # paragraph continuation is ordinary text, even at column zero.
+        defined = DEFINITION.match(text) if kind == "definition" else None
         if defined:
             targets.append(target_of(defined))
         for target in targets:

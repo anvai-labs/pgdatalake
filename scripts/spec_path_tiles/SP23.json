@@ -23,6 +23,20 @@
         false,
         false
       ]
+    },
+    "continuation": {
+      "reason": "A reference cannot interrupt paragraph text even when its destination ends in a backslash",
+      "status": "promoted",
+      "edits": [
+        {
+          "probe": "Paragraph.\n\n[r]: gone.md\\\n[y][r]",
+          "control": "Paragraph.\n[r]: gone.md\\\n[y][r]"
+        }
+      ],
+      "known": [],
+      "desired": [
+        [3, "link", "gone.md\\"]
+      ]
     }
   }
 }

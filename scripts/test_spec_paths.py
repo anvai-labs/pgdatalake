@@ -58,6 +58,7 @@ An angled link: [the directory](<../../src/backend/access/lakehouse>).
 A query and an escape: [q](../../scripts/tool.py?raw=1), [e](../../scripts/t%6Fol.py).
 Code, not links: `handlers[kind](ctx)` and `[INFO]: done`.
 By reference: see [the fixture] and [the goals][goals].
+
 [the fixture]: ../../src/test/lakehouse/fixtures/check.py
 [goals]: #goals "Goals"
 [^1] a footnote reference, not a link target.
@@ -453,8 +454,8 @@ class SpecPathsTest(unittest.TestCase):
         import check_spec_paths
         note = "*(Superseded 2026-12-17: n)*"
         original = "before " + note + " after `x`"
-        number, kept, fenced, spans = next(check_spec_paths.prose(original + "\n"))
-        self.assertEqual((number, fenced), (1, False))
+        number, kept, kind, spans = next(check_spec_paths.prose(original + "\n"))
+        self.assertEqual((number, kind), (1, "text"))
         self.assertEqual(spans, [(original.index("`"), original.rindex("`") + 1)])
         self.assertEqual(kept, "before " + " " * len(note) + " after `x`")
 
