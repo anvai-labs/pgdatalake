@@ -468,7 +468,7 @@ impl BoundSnapshotPlan {
         max_batches: usize,
         max_bytes: usize,
         cancellation: &ReadCancellation,
-        growth: crate::parquet::ReadWindowGrowth,
+        preferences: crate::read_policy::ReadPreferences,
         coverage: Option<crate::published_reader::pruning::Coverage<'_>>,
     ) -> Result<crate::published_reader::PublishedReadPlan, crate::published_reader::VisibleReadError>
     {
@@ -516,7 +516,7 @@ impl BoundSnapshotPlan {
             format_version,
             schema,
             crate::retained_batch::RetainedBatchBudget::new(max_batches, max_bytes),
-            growth,
+            preferences,
             coverage,
         ))
     }
@@ -538,7 +538,10 @@ impl BoundSnapshotPlan {
             max_batches,
             max_bytes,
             &cancellation,
-            growth,
+            crate::read_policy::ReadPreferences {
+                window_growth: Some(growth),
+                ..Default::default()
+            },
             None,
         )?
         .open_all(cancellation)

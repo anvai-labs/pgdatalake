@@ -6,8 +6,8 @@ use super::{BoundSnapshotPlan, ScopedReadRoot, TaskOpenError};
 use crate::catalog::metadata::Schema;
 use crate::manifest::{DataContent, DataFile};
 use crate::parquet::{
-    Absence, AbsentFields, CellValue, GroupReadPolicy, GuardedRowGroups, IcebergFields,
-    LoadedDeletes, ParquetRows, ReadWindowGrowth, SchemaColumn, ScopedFieldMode, ScopedFields,
+    Absence, AbsentFields, CellValue, GuardedRowGroups, IcebergFields, LoadedDeletes, ParquetRows,
+    ReadWindowGrowth, SchemaColumn, ScopedFieldMode, ScopedFields,
 };
 use crate::read_parallel::{skip_file_head, FileOpenQueue};
 use crate::reuse::authority::ReadAuthority;
@@ -106,13 +106,8 @@ pub(crate) struct ReadTaskOptions<'a> {
     #[cfg(feature = "host-integration")]
     pub(crate) interrupt: Option<ReadInterruptProbe>,
     pub(crate) cancellation: Option<&'a ReadCancellation>,
-    pub(crate) coalescing: bool,
+    pub(crate) preferences: crate::read_policy::ReadPreferences,
     pub(crate) continued_file: bool,
-    pub(crate) group_read_policy: GroupReadPolicy,
-    pub(crate) parallel_small_ranges: bool,
-    pub(crate) range_prefetch_concurrency: usize,
-    pub(crate) decode_batch_rows: crate::parquet::DecodeBatchRows,
-    pub(crate) window_growth: ReadWindowGrowth,
     pub(crate) join_predicate: Option<&'a ScanPredicate>,
 }
 
@@ -122,13 +117,12 @@ impl Default for ReadTaskOptions<'_> {
             #[cfg(feature = "host-integration")]
             interrupt: None,
             cancellation: None,
-            coalescing: false,
+            // Internal/raw tasks never inherit the published window default.
+            preferences: crate::read_policy::ReadPreferences {
+                window_growth: Some(ReadWindowGrowth::Off),
+                ..Default::default()
+            },
             continued_file: false,
-            group_read_policy: GroupReadPolicy::default(),
-            parallel_small_ranges: false,
-            range_prefetch_concurrency: 0,
-            decode_batch_rows: crate::parquet::DecodeBatchRows::default(),
-            window_growth: ReadWindowGrowth::Off,
             join_predicate: None,
         }
     }
@@ -901,28 +895,55 @@ fn interrupt_io(io: StorageIo, options: ReadTaskOptions<'_>) -> StorageIo {
 
 fn configure_io(mut io: StorageIo, options: ReadTaskOptions<'_>) -> StorageIo {
     let interruptible = io.read_interrupt().is_some();
-    io.decode_batch_rows = options.decode_batch_rows;
-    io = io.with_read_window_growth(if interruptible {
-        options.window_growth
-    } else {
-        ReadWindowGrowth::Off
-    });
-    io.read_coalescing = interruptible && options.coalescing;
+    let policy = options.preferences.resolve(interruptible);
+    io.decode_batch_rows = policy.decode_batch_rows;
+    io = io.with_read_window_growth(policy.window_growth);
+    io.read_coalescing = policy.coalescing;
     io.continued_file = interruptible && options.continued_file;
-    io.group_read_policy = if interruptible {
-        options.group_read_policy
-    } else {
-        GroupReadPolicy::default()
-    };
-    io.parallel_small_ranges = interruptible && options.parallel_small_ranges;
-    io.range_prefetch_concurrency = if interruptible {
-        options
-            .range_prefetch_concurrency
-            .clamp(1, crate::parquet::PG_DATALAKE_RANGE_PREFETCH_MAX)
-    } else {
-        1
-    };
+    io.group_read_policy = policy.group;
+    io.parallel_small_ranges = policy.parallel_small_ranges;
+    io.range_prefetch_concurrency = policy.range_prefetch_concurrency;
     io
+}
+
+#[test]
+fn read_policy_uses_the_file_interrupt_and_live_demand() {
+    let token = ReadCancellation::default();
+    let preferences = crate::read_policy::ReadPreferences {
+        window_growth: Some(ReadWindowGrowth::Bulk),
+        decode_batch_rows: crate::parquet::DecodeBatchRows::new(4096),
+        group_gap_bytes: Some(1024),
+        whole_group_threshold_bps: Some(4500),
+        range_prefetch_concurrency: Some(99),
+        parallel_small_ranges: Some(true),
+        ..Default::default()
+    };
+    for (cancellation, continued_file) in
+        [(None, true), (Some(&token), false), (Some(&token), true)]
+    {
+        let options = ReadTaskOptions {
+            cancellation,
+            preferences,
+            continued_file,
+            ..Default::default()
+        };
+        let io = StorageIo::test_handle(
+            Box::new(object_store::memory::InMemory::new()),
+            "read-policy",
+        );
+        let io = configure_io(interrupt_io(io, options), options);
+        let expected = preferences.resolve(cancellation.is_some());
+        assert_eq!(io.continued_file, cancellation.is_some() && continued_file);
+        assert_eq!(io.read_window_growth, expected.window_growth);
+        assert_eq!(io.decode_batch_rows, expected.decode_batch_rows);
+        assert_eq!(io.read_coalescing, expected.coalescing);
+        assert_eq!(io.group_read_policy, expected.group);
+        assert_eq!(io.parallel_small_ranges, expected.parallel_small_ranges);
+        assert_eq!(
+            io.range_prefetch_concurrency,
+            expected.range_prefetch_concurrency
+        );
+    }
 }
 
 #[cfg(all(test, feature = "host-integration"))]

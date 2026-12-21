@@ -24,14 +24,15 @@ use arrow::array::Int64Array;
 use arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 
 use crate::catalog::metadata::{FormatVersion, IcebergType, Schema as IcebergSchema};
+use crate::parquet::ParquetRows;
 pub use crate::parquet::{DecodeBatchRows, ReadWindowGrowth};
-use crate::parquet::{GroupReadPolicy, ParquetRows};
 use crate::read_binding::{checked_endpoint, PgDatalakeReadStatus};
 use crate::read_binding::{
     PreparedReadPlan, ReadBinding, ReadError, ReadTaskOptions, TaskOpenError,
 };
 use crate::read_parallel::FileOpenQueue;
 pub use crate::read_parallel::FileOpenStats;
+pub use crate::read_policy::{ReadPolicy, ReadPreferences};
 pub use crate::read_tile::{ReadTileCoverage, ReadTileLimits};
 use crate::retained_batch::RetainedBatchBudget;
 pub use crate::retained_batch::{
@@ -341,7 +342,10 @@ impl PublishedTable {
             request.max_outstanding_batches,
             request.max_retained_bytes,
             &token,
-            request.read_window_growth,
+            ReadPreferences {
+                window_growth: Some(request.read_window_growth),
+                ..Default::default()
+            },
             Some(pruning::Coverage::Join(probe_field_id, &domain)),
         )
     }
@@ -385,7 +389,10 @@ impl PublishedTable {
                 request.max_outstanding_batches,
                 request.max_retained_bytes,
                 &token,
-                request.read_window_growth,
+                ReadPreferences {
+                    window_growth: Some(request.read_window_growth),
+                    ..Default::default()
+                },
                 Some(pruning::Coverage::Filter(hints)),
             )
     }
@@ -486,18 +493,29 @@ pub struct PublishedReadPlan {
     format_version: FormatVersion,
     schema: SchemaRef,
     budget: Arc<RetainedBatchBudget>,
-    growth: ReadWindowGrowth,
+    preferences: ReadPreferences,
     file_open_concurrency: usize,
-    decode_batch_rows: DecodeBatchRows,
-    group_read_policy: GroupReadPolicy,
     coverage: CoverageStats,
 }
 
 impl PublishedReadPlan {
+    /// Overlay only the specified preferences for this read.
+    #[must_use]
+    pub fn with_read_preferences(mut self, values: ReadPreferences) -> Self {
+        self.preferences = self.preferences.with_overrides(values);
+        self
+    }
+
+    /// Per-file settings for this interruptible read, before demand and admission checks.
+    #[must_use]
+    pub fn read_policy(&self) -> ReadPolicy {
+        self.preferences.resolve(true)
+    }
+
     /// Select the physical batch target before splitting a plan into scan tiles.
     #[must_use]
     pub fn with_decode_batch_rows(mut self, rows: DecodeBatchRows) -> Self {
-        self.decode_batch_rows = rows;
+        self.preferences.decode_batch_rows = Some(rows);
         self
     }
 
@@ -506,7 +524,7 @@ impl PublishedReadPlan {
         format_version: FormatVersion,
         schema: SchemaRef,
         budget: RetainedBatchBudget,
-        growth: ReadWindowGrowth,
+        preferences: ReadPreferences,
         coverage: CoverageStats,
     ) -> Self {
         Self {
@@ -514,10 +532,8 @@ impl PublishedReadPlan {
             format_version,
             schema,
             budget: Arc::new(budget),
-            growth,
+            preferences,
             file_open_concurrency: 1,
-            decode_batch_rows: DecodeBatchRows::default(),
-            group_read_policy: GroupReadPolicy::default(),
             coverage,
         }
     }
@@ -578,7 +594,8 @@ impl PublishedReadPlan {
     /// Configure continued row-group reads for all streams opened from this plan.
     #[must_use]
     pub fn with_group_reads(mut self, gap_bytes: i32, threshold_bps: i32) -> Self {
-        self.group_read_policy = GroupReadPolicy::from_settings(gap_bytes, threshold_bps);
+        self.preferences.group_gap_bytes = Some(gap_bytes);
+        self.preferences.whole_group_threshold_bps = Some(threshold_bps);
         self
     }
 
@@ -740,11 +757,7 @@ mod transport_tests {
 struct Scan {
     plan: Arc<PreparedReadPlan>,
     tasks: Range<usize>,
-    growth: ReadWindowGrowth,
-    parallel_small_ranges: bool,
-    range_prefetch_concurrency: usize,
-    decode_batch_rows: DecodeBatchRows,
-    group_read_policy: GroupReadPolicy,
+    preferences: ReadPreferences,
     opened_task: bool,
     // Consulted only at the next open, which requires EOF of the current
     // file. An empty file can enable lookahead but never proves consumption.
@@ -790,11 +803,7 @@ impl VisibleBatchStream {
                 plan: read.plan,
                 tasks,
                 file: None,
-                growth: read.growth,
-                parallel_small_ranges: false,
-                range_prefetch_concurrency: 1,
-                decode_batch_rows: read.decode_batch_rows,
-                group_read_policy: read.group_read_policy,
+                preferences: read.preferences,
                 opened_task: false,
                 delivered_batch: false,
             }),
@@ -811,7 +820,7 @@ impl VisibleBatchStream {
     #[must_use]
     pub fn with_parallel_small_ranges(mut self, enabled: bool) -> Self {
         if let Some(scan) = &mut self.scan {
-            scan.parallel_small_ranges = enabled;
+            scan.preferences.parallel_small_ranges = Some(enabled);
         }
         self
     }
@@ -821,8 +830,7 @@ impl VisibleBatchStream {
     #[must_use]
     pub fn with_range_prefetch_concurrency(mut self, concurrency: usize) -> Self {
         if let Some(scan) = &mut self.scan {
-            scan.range_prefetch_concurrency =
-                concurrency.clamp(1, crate::parquet::PG_DATALAKE_RANGE_PREFETCH_MAX);
+            scan.preferences.range_prefetch_concurrency = Some(concurrency);
         }
         self
     }
@@ -929,13 +937,8 @@ impl VisibleBatchStream {
                     &names,
                     ReadTaskOptions {
                         cancellation: Some(token),
-                        window_growth: scan.growth,
+                        preferences: scan.preferences,
                         continued_file: scan.delivered_batch,
-                        coalescing: scan.growth == ReadWindowGrowth::Bulk,
-                        parallel_small_ranges: scan.parallel_small_ranges,
-                        range_prefetch_concurrency: scan.range_prefetch_concurrency,
-                        decode_batch_rows: scan.decode_batch_rows,
-                        group_read_policy: scan.group_read_policy,
                         ..Default::default()
                     },
                     scan.opened_task

@@ -31,6 +31,64 @@ The signed runs give independent checks on the policy's mechanism and results.
 - The signed six-field aggregate reduced range GETs from 1,267 to 279 on SF1 and 12,530 to 2,555 on SF10. Within each scale the two completed arms had identical typed digests and examined the same row groups. Each scale's `LIMIT 1` pair also matched on requests and bytes. [Signed first-pull and full-drain pairs](fixtures/tpcds-join-cardinality/budgeted-window-qualification.json)
 - SF10 q7 completed under budgeted with native parity. SF10 q28 matched native on a separate budgeted retry after the first attempt returned `08000` before any object request. Both extended AUTO runs reached the 240-second cap. Use the observed prefix for cost through cancellation and leave AUTO's completion cost unknown. The ranked trials used the earlier 5–8-leaf budgeted policy. The 9–64-leaf extension, concurrent service and other hosts have separate qualification scopes. [SF10 q7](fixtures/tpcds-join-cardinality/ranked-read-window-screen.zip) · [SF10 q28](fixtures/tpcds-join-cardinality/read-window-rollout-diagnostic.zip)
 
+## Physical read preferences (2026-12-21)
+
+[Anvai Lake I/O](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/read_policy.rs)
+resolves the same seven preferences for a prepared PostgreSQL scan, a
+direct Rust plan and a recorded run, including Python local and Glue reads.
+These are per-file settings. They grant neither memory nor permission to
+open files.
+
+```text
+PostgreSQL GUC snapshot       Direct plan       Recorded run / Python
+         |                         |                     |
+         +-------------------------+---------------------+
+                                   |
+                        ReadPreferences (intent)
+                                   |
+          actual interrupt path -> resolve at each file open
+                                   |
+                 ReadPolicy -> footer and data readers
+                                   |
+       demand, projection, admission and outstanding request limits
+```
+
+| Setting | Reader default | PostgreSQL after registration |
+|---|---|---|
+| Window growth | Budgeted | Inherit |
+| Decode target | 1,024 rows | Inherit |
+| Coalesce touching ranges | Bulk mode only | On |
+| Parallel small ranges | Off | Off |
+| Range prefetch width per file | 1 | 4 |
+| Continued group gap | 0 bytes | 16 KiB |
+| Whole group threshold | 10,000 basis points (disabled) | Inherit |
+
+Apply [the shared override order](06e-lake-io-transition.md#control-ownership-across-hosts)
+with `ReadPreferences::with_overrides`. Omitted fields inherit. Resolve
+implicit coalescing from the final window mode. Explicit false, zero and
+`Off` override an earlier preference. The last builder for a field wins.
+`PublishedReadPlan` and `RunReadOptions` accept `with_read_preferences`
+and expose `read_policy()` for an interruptible open. The request in this
+preview reflects the typed input, including values already supplied by
+a constructor or host. Stream setters still apply to subsequent tasks.
+
+Compare requested and effective fields to explain a limit. Width clamps
+to 1–16. A gap outside 0–65,536 bytes falls back to zero. A threshold
+outside 0–10,000 disables whole-group reads. Without an interrupt path,
+`interruptible` is false. Growth, coalescing, overlap and group expansion
+are disabled and width is one. The decode target survives, subject to
+the existing schema and byte limits. Actual work still depends on demand,
+including whether the scan has delivered a batch. Lookahead alone never
+establishes that fact.
+
+PostgreSQL resolves GUC permissions, scope and rollback before taking a
+scan snapshot. The adapter supplies its compatibility defaults to both
+packages through the generated header. Helper tasks share that snapshot.
+The per-file width also bounds the existing shared helper request pool,
+whose permits remain independent of file-open scheduling. This change
+leaves SQL helper activation, budgeted plan eligibility and recorded
+benchmark pins unchanged.
+
 ## Shared default and caller overrides (2026-12-17)
 
 `ReadWindowGrowth::DEFAULT` is the sole host-facing policy default. It is

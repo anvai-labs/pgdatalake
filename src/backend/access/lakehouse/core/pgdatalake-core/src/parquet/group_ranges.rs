@@ -15,10 +15,11 @@ use super::{BatchReader, RangedReader, StorageError, PARQUET_WINDOW_CAP};
 use crate::read_profile::ParquetRangePath;
 
 const MAX_EXTRA_BYTES: u64 = 64 * 1024;
-pub(crate) const MAX_GROUP_GAP: i32 = 64 * 1024;
-pub(crate) const GROUP_PREFETCH_OFF: i32 = 10_000;
+pub const PG_DATALAKE_GROUP_GAP_MAX: i32 = 64 * 1024;
+pub const PG_DATALAKE_GROUP_PREFETCH_OFF: i32 = 10_000;
+use self::PG_DATALAKE_GROUP_PREFETCH_OFF as GROUP_PREFETCH_OFF;
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct GroupReadPolicy {
     pub(crate) gap: u64,
     pub(crate) coverage: u64,
@@ -38,7 +39,7 @@ impl GroupReadPolicy {
         Self {
             gap: u64::try_from(gap)
                 .ok()
-                .filter(|v| *v <= MAX_GROUP_GAP as u64)
+                .filter(|v| *v <= PG_DATALAKE_GROUP_GAP_MAX as u64)
                 .unwrap_or(0),
             coverage: u64::try_from(coverage)
                 .ok()

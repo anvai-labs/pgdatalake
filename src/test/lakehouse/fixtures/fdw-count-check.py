@@ -332,6 +332,30 @@ def checked_parquet_ranges(requests):
     return coverage, count, byte_count, sorted(whole)
 
 
+def check_read_profile(db):
+    # Run on both the stock package and the fork. Each pair is boot, override.
+    settings = {
+        "read_window_growth": ("budgeted", "off"),
+        "decode_batch_rows": ("1024", "8192"),
+        "read_coalescing": ("on", "off"),
+        "parallel_small_ranges": ("off", "on"),
+        "range_prefetch_concurrency": ("4", "16"),
+        "parquet_range_gap_bytes": ("16384", "0"),
+        "parquet_whole_group_threshold_bps": ("10000", "0"),
+    }
+    show = [f"SHOW lakehouse.{name}" for name in settings]
+    boot, override = zip(*settings.values())
+    statements = ["DO $$ BEGIN PERFORM lakehouse.version(); END $$", *show, "BEGIN"]
+    statements.extend(f"SET LOCAL lakehouse.{name} = '{value}'" for name, (_, value) in settings.items())
+    statements.extend([*show, "ROLLBACK", *show])
+    statements.extend(f"SET lakehouse.{name} = '{value}'" for name, (_, value) in settings.items())
+    statements.extend(show)
+    statements.extend(f"RESET lakehouse.{name}" for name in settings)
+    statements.extend(show)
+    actual = sql(db, ";\n".join(statements) + ";").splitlines()
+    assert actual == [*boot, *override, *boot, *override, *boot], actual
+
+
 def check_window_growth_setting(db):
     setting = "lakehouse.read_window_growth"
     gap = "lakehouse.parquet_range_gap_bytes"
@@ -974,6 +998,7 @@ def main():
     sql("postgres", f"CREATE DATABASE {db}")
     try:
         sql(db, "CREATE EXTENSION lakehouse")
+        check_read_profile(db)
         check_window_growth_setting(db)
         extension_version = sql(db, "SELECT extversion FROM pg_extension WHERE extname='lakehouse'")
         assert extension_version == ("0.5" if fork else "0.1-fdw")

@@ -69,7 +69,10 @@ fn one_file_preserves_serial_positions_filters_and_projected_values() {
         };
         let options = ReadTaskOptions {
             join_predicate: Some(&predicate),
-            window_growth: ReadWindowGrowth::Budgeted,
+            preferences: crate::read_policy::ReadPreferences {
+                window_growth: Some(ReadWindowGrowth::Budgeted),
+                ..Default::default()
+            },
             ..Default::default()
         };
         let read = fixture.plan(None).prepare_managed().unwrap();
