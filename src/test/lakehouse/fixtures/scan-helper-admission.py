@@ -82,6 +82,16 @@ def check_opens(params, a, b, pid, log):
         assert serial.result(timeout=5) == 1
         expect(b, 2, "SELECT probe_opens(1)")
 
+        a.execute("SET LOCAL lakehouse.scan_helpers = 1")
+        pending = threads.submit(value, a, "SELECT probe_finish(true)")
+        wait_until(lambda: f"fixture awaiting EOF cancellation for {pid}" in log.read_text())
+        expect(m, True, f"SELECT pg_cancel_backend({pid})")
+        try:
+            pending.result(timeout=5)
+            raise AssertionError("cancelled helper EOF returned normally")
+        except psycopg2.errors.QueryCanceled:
+            a.connection.rollback()
+
 
 def check(bindir, module):
     with cluster(bindir, module) as (params, hold, log), \
@@ -95,6 +105,8 @@ def check(bindir, module):
                   "AS %s, 'probe_workers' LANGUAGE C", (str(module),))
         a.execute("CREATE FUNCTION probe_opens(int) RETURNS int "
                   "AS %s, 'probe_opens' LANGUAGE C STRICT", (str(module),))
+        a.execute("CREATE FUNCTION probe_finish(boolean) RETURNS boolean "
+                  "AS %s, 'probe_finish' LANGUAGE C STRICT", (str(module),))
         first.commit()
         check_opens(params, a, b, first.get_backend_pid(), log)
         expect(a, "(5,16,postmaster)", "SELECT ROW(setting, boot_val, context)::text "
@@ -111,6 +123,11 @@ def check(bindir, module):
         expect(a, 0, "SELECT probe_helpers(0, false, false)")
         expect(a, 0, "SELECT probe_helpers(10, true, false)")
         expect(a, True, "SELECT probe_release()")
+        acquire(a, "independent", 2, 2)
+        expect(a, True, "SELECT probe_finish(false)")
+        expect(a, 1)
+        a.execute("CLOSE independent")
+        expect(a, 3)
         a.execute("SET lakehouse.scan_helpers = 1")
         expect(a, 1)
         a.execute("SET lakehouse.scan_helpers = 10; SET lakehouse.scan_parallelism = 1")

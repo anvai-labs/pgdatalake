@@ -7,6 +7,7 @@
 
 #include "access/parallel.h"
 #include "access/xact.h"
+#include "common/int.h"
 #include "miscadmin.h"
 #include "storage/dsm_registry.h"
 #include "storage/ipc.h"
@@ -169,5 +170,68 @@ lakehouse_scan_helpers_release(LakehouseHelperGrant *grant)
 	grant->owner = NULL;
 	grant->count = 0;
 	grant->handle = 0;
+	return true;
+}
+
+/* Stage each sum before publishing any of them. */
+static uint64
+helper_total(const uint64 *total, uint64 delta)
+{
+	uint64		result = 0;
+
+	if (total && pg_add_u64_overflow(*total, delta, &result))
+		ereport(ERROR,
+				(errcode(ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE),
+				 errmsg("lakehouse: scan helper counter overflow")));
+	return result;
+}
+
+/*
+ * Only the backend consumes the last snapshot. Stop before changing the
+ * scan or rewinding the session. On a failed stop the grant still owns
+ * its cleanup callback. An error or early close takes release alone.
+ */
+bool
+lakehouse_scan_helpers_finish(LakehouseHelperGrant *grant,
+							  const LakehouseHelperPass *pass)
+{
+	LakehouseJoinFilter *join = pass->join;
+	PgDatalakeScanHelperStats stats;
+	bool		observed;
+	uint64		skipped;
+	uint64		opened;
+	uint64		considered;
+	uint64		pruned;
+
+	Assert(pass->session != NULL);
+	if (pass->handle == 0 || grant->handle != pass->handle || grant->count == 0)
+		elog(ERROR, "stale lakehouse scan helper pass");
+
+	observed = pg_datalake_scan_helpers_stats(pass->handle, &stats);
+	if (!lakehouse_scan_helpers_release(grant))
+		elog(ERROR, "could not stop lakehouse scan helpers");
+	CHECK_FOR_INTERRUPTS();
+	if (!observed)
+		elog(ERROR, "missing final lakehouse scan helper counters");
+
+	skipped = helper_total(join ? &join->join_files_skipped : NULL, stats.files_skipped);
+	opened = helper_total(pass->files_opened, stats.files_opened);
+	considered = helper_total(pass->groups_considered, stats.row_groups_total);
+	pruned = helper_total(pass->groups_pruned, stats.row_groups_pruned);
+	if (join)
+		join->join_files_skipped = skipped;
+	if (pass->files_opened)
+		*pass->files_opened = opened;
+	if (pass->groups_considered)
+		*pass->groups_considered = considered;
+	if (pass->groups_pruned)
+		*pass->groups_pruned = pruned;
+
+	if (!lakehouse_join_filter_retry_unpruned(join, stats.row_groups_pruned != 0))
+		return false;
+
+	if (pass->empty_probe_retried)
+		*pass->empty_probe_retried = true;
+	pg_datalake_scan_file_open_rewind(pass->session);
 	return true;
 }

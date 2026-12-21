@@ -4,6 +4,8 @@
 
 #include "postgres.h"
 
+#include "join_filter.h"
+
 /*
  * Zero-initialize in the scan's context. Never copy a live grant. On a
  * successful begin store its handle immediately, before checking interrupts.
@@ -17,10 +19,31 @@ typedef struct LakehouseHelperGrant
 	uint64		handle;
 } LakehouseHelperGrant;
 
+/*
+ * Bind one pass to the handle returned at begin, even if its grant is
+ * later reused. Each face supplies its own counters, leaving unused ones
+ * NULL. The session must be live and the counter destinations distinct
+ * and valid through finish. No borrowed batch may survive the final pull.
+ */
+typedef struct LakehouseHelperPass
+{
+	uint64		handle;
+	ScanSession *session;
+	LakehouseJoinFilter *join;
+	uint64	   *files_opened;
+	uint64	   *groups_considered;
+	uint64	   *groups_pruned;
+	bool	   *empty_probe_retried;
+} LakehouseHelperPass;
+
 extern void lakehouse_scan_helper_guc_init(void);
 extern int	lakehouse_scan_helpers_acquire(LakehouseHelperGrant *grant,
 										   MemoryContext owner, uint64 files,
 										   bool parallel_plan);
 extern bool lakehouse_scan_helpers_release(LakehouseHelperGrant *grant);
+
+/* Only after successful EOF. True requests another pass from task zero. */
+extern bool lakehouse_scan_helpers_finish(LakehouseHelperGrant *grant,
+										  const LakehouseHelperPass *pass);
 
 #endif
