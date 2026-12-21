@@ -1,5 +1,15 @@
 # Lakehouse progress and release gates
 
+## Immutable Parquet publications
+
+2026-12-21 · The [06e](modules/06e-lake-io-transition.md) Rust host
+stages immutable spools, then publishes a pinned generation manifest.
+The embedded Reader can reopen the schema and inventory without a
+catalog. [Local storage fixtures](../../src/backend/access/lakehouse/core/pgdatalake-core/src/parquet/publication_tests.rs)
+check replay, incompatible attempts, ambiguous outcomes, field IDs,
+authority and replacement. The host retains responsibility for durable
+intent, generation selection and cleanup. No SQL or Python surface change.
+
 ## Standalone Parquet datasets
 
 2026-12-21 · The embedded [06e](modules/06e-lake-io-transition.md)

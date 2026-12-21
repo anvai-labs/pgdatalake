@@ -6,7 +6,7 @@
 mod assemble;
 mod direct;
 pub use anvai_io_plan::direct::{DirectFilePin, DirectInventory, DirectLimits, DirectPart};
-pub use direct::emit_parquet_set;
+pub use direct::{emit_parquet_set, emit_parquet_spools};
 mod metrics;
 mod policy;
 mod stream;

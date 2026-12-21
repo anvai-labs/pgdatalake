@@ -355,3 +355,31 @@ recover those annotations from a file's embedded Arrow schema.
 Stop permanently on cancellation, denied access, replacement or schema
 drift. The host owns in-flight callback cancellation and retained batches.
 An empty set issues no load. No listing or table fallback is permitted.
+
+### Pinned manifest input · 2026-12-21
+
+Read a [v1 direct manifest](06e-lake-io-transition.md) only under a
+host-supplied generation, independent pin and limits. Bind the expected
+root before loading any member. Validate the complete ordered inventory
+before decoding data. Part names are derived locally. A manifest cannot
+request another storage route or an arbitrary object name.
+
+For an admitted whole Parquet file, reserve one exact input buffer after
+the response length matches the grant. Read local bytes into it directly
+or append checked network chunks. Refuse truncation and excess before
+decode. This applies with and without the PostgreSQL memory ledger.
+Charge transport chunks, decoder scratch and batches separately. Never
+reserve a provider-selected length solely because it appears in a header.
+
+A published scan must observe both the original handle's interrupt and
+its own cancellation while awaiting the provider, including during body
+delivery. Cancellation ends the wait on the caller's thread. Return one
+interruption and then EOF. Opening the manifest precedes the scan and
+retains its own deadline. Local synchronous reads and CPU work observe
+cancellation at cooperative boundaries.
+
+For an exact remote Parquet body, require a single whole HTTP response
+(200 without Content-Range) through the existing transport proof. A 206
+can return the original digest and length as a prefix of a larger object.
+Reject it before decoding, without an extra HEAD. A local file has no
+HTTP envelope and still requires its full length and the pinned bytes.

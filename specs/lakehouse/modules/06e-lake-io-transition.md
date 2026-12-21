@@ -579,3 +579,50 @@ direct batches --------------------------------------------> Writer
   objects. Qualify those operations separately before exposing remote SQL
   or Python CTAS. Whole-file input remains a host admission decision.
   No change to the Iceberg table commit path or the reader-only profile.
+
+### Immutable Parquet publication v1 · 2026-12-21
+
+An embedded host may publish one dataset generation at a fresh,
+authorized object prefix. The storage handle, grant, prefix, random UUID
+and eventual manifest pin form one attachment. Never obtain credentials,
+endpoints, paths or permission from the manifest. Require atomic
+create-if-absent and immutable retention of all members. Replacing a
+mutable "latest" pointer, collecting orphans, coordinating several
+tables and powering SQL CTAS are separate host decisions.
+
+```text
+visible Arrow -> seal spool -> create part -> repeat to clean EOF
+                                                |
+                          stage manifest and give its pin to the host
+                                                |
+                         host journals intent before conditional create
+                                                |
+                          acknowledged or exact replay -> publish pin
+                          different bytes              -> conflict
+                          insufficient evidence        -> unknown
+```
+
+* The manifest is the sole membership record. The host reserves a unique
+  generation before staging. Under the prefix and UUID, derive each
+  part name from its ordinal. Write `manifest.json` last. A failed stream
+  can strand unreferenced objects. Never list them to reconstruct a set.
+  Keep the old generation readable even if the new attempt fails.
+* Return the exact manifest pin before commit so the host can reconcile
+  after restart. On a lost reply or conflict, compare the stored manifest
+  with the prepared bytes. Only identical bytes prove success. Preserve
+  an ambiguous outcome when the read cannot establish identity. Never
+  overwrite, retry as a new publication or infer absence from a timeout.
+* Authenticate length and SHA-256 against the external pin before decoding
+  a manifest. Limit v1 to 4 MiB of JSON. Bind version, prefix, generation,
+  physical columns, schema annotations, per-part lengths, digests and rows.
+  Restrict the first physical profile to published Arrow Boolean, Int32,
+  Int64, Date32, Utf8 and Decimal128. Accept bare fields or complete
+  positive canonical field IDs. Refuse unsupported metadata and types
+  before storing data. Only host-approved public schema metadata belongs
+  in the manifest. The host retains snapshot provenance separately.
+* A read-only build can verify the manifest and stream its ordered
+  inventory through [02f](02f-file-reader-dispatch.md). It gains no
+  write authority. The caller must authorize each load under the same
+  storage scope. Reject a changed object even if its length is unchanged.
+  Keep [05d](05d-parquet-emission.md) rollover, spool quotas and codecs.
+  No per-row upload, second object-store client or file-sized upload buffer.

@@ -324,3 +324,12 @@ canonical object identity from each successful write. Return the ordered
 [06e inventory](06e-lake-io-transition.md) only after clean source EOF
 and all acknowledgments. Short reads, limits, duplicate identities and
 late errors yield no inventory. No second encoder or table commit.
+
+### Native spool sink · 2026-12-21
+
+For [direct publication](06e-lake-io-transition.md), a trusted native
+sink may take exclusive ownership of a completed spool and return the
+digest used for its immutable upload. Keep one ordered set builder for
+this sink and the sequential reader callback. Reuse the existing
+create-only storage path and S3 payload digest. No change to Iceberg
+metrics, authorization, publication markers or commit behavior.

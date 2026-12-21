@@ -27,26 +27,44 @@ pub fn emit_parquet_set(
     limits: DirectLimits,
     mut store: impl FnMut(usize, u64, &mut dyn Read) -> Result<String, String>,
 ) -> Result<DirectInventory, String> {
+    emit_parquet_spools(schema, policy, input, limits, |index, file| {
+        let length = file.bytes as u64;
+        let mut upload = Upload {
+            input: file.spool.take(length),
+            digest: digest::Context::new(&digest::SHA256),
+        };
+        let object = store(index, length, &mut upload)?;
+        if upload.input.limit() != 0 {
+            return Err("incomplete direct upload".into());
+        }
+        let mut sha256 = [0; 32];
+        sha256.copy_from_slice(upload.digest.finish().as_ref());
+        Ok((object, sha256))
+    })
+}
+
+/// Native immutable storage sinks may take the spool and return the digest
+/// they already compute when signing the complete payload. An acknowledgment
+/// must bind the exact file supplied. Never derive this pin from a later GET.
+pub fn emit_parquet_spools(
+    schema: SchemaRef,
+    policy: WritePolicy,
+    input: impl IntoIterator<Item = Result<RecordBatch, String>>,
+    limits: DirectLimits,
+    mut store: impl FnMut(usize, super::ParquetFile) -> Result<(String, [u8; 32]), String>,
+) -> Result<DirectInventory, String> {
     let mut parts = Vec::new();
     let rows = emit_parquet(schema, policy, input, |file| {
         let length = file.bytes as u64;
         if parts.len() >= limits.max_files || length > limits.max_file_bytes {
             return Err("direct output exceeds inventory limits".into());
         }
-        let mut upload = Upload {
-            input: file.spool.take(length),
-            digest: digest::Context::new(&digest::SHA256),
-        };
-        let object = store(parts.len(), length, &mut upload)?;
-        if upload.input.limit() != 0 {
-            return Err("incomplete direct upload".into());
-        }
-        let mut sha256 = [0; 32];
-        sha256.copy_from_slice(upload.digest.finish().as_ref());
+        let count = file.rows as u64;
+        let (object, sha256) = store(parts.len(), file)?;
         parts.push(DirectPart {
             object,
             pin: DirectFilePin { length, sha256 },
-            rows: file.rows as u64,
+            rows: count,
         });
         Ok(())
     })?;
