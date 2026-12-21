@@ -1,5 +1,14 @@
 # Lakehouse progress and release gates
 
+## Portable projection sizing
+
+2026-12-21 · [06f](modules/06f-portable-planning.md#projection-sizing-before-reader-extraction-2026-12-21)
+moves decoded row targets and compressed window limits into the portable
+planner. The [projection tests](../../src/backend/access/lakehouse/core/anvai-io-plan/tests/projection.rs)
+check width bounds and static range ceilings. The [paired decoder test](../../src/backend/access/lakehouse/core/pgdatalake-core/src/parquet/direct_tests.rs)
+compares resident and ranged batches on identical bytes. No host scheduling,
+release selection or default changes.
+
 ## Range admission under one process owner
 
 2026-12-21 · [06l](modules/06l-scan-controls.md#process-local-range-admission-2026-12-21)
