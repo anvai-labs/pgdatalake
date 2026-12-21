@@ -573,6 +573,12 @@ impl PreparedReadPlan {
         &self.inventory.plan
     }
 
+    /// Evaluate a late join hint without changing physical task indexes.
+    #[cfg(feature = "host-integration")]
+    pub(crate) fn join_keeps_task(&self, index: usize, hint: Option<&ScanPredicate>) -> bool {
+        hint.is_none_or(|hint| self.plan().may_match(index, self.schema(), hint))
+    }
+
     pub(crate) fn same_file_format(&self, first: usize, next: usize) -> bool {
         self.plan().tasks[first]
             .entry

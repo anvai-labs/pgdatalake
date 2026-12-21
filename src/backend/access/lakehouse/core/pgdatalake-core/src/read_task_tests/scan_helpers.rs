@@ -781,3 +781,177 @@ fn helper_projection_keeps_the_original_name_storage_through_join() {
         .map(|name| name.as_ptr())
         .eq(strings));
 }
+
+/// The inventory mixes files with prefix 20..22 (excluded)
+/// and 10..12 (kept). One kept file has no metrics. Refuse range reads on
+/// the first excluded file so a late decision cannot silently pass.
+pub(crate) fn join_gap_fixture() -> (PreparedReadPlan, impl Fn() -> Vec<&'static str>) {
+    let mut objects = fixture_objects(Some(7));
+    add_position_delete(&mut objects, 1);
+    let source = crate::manifest::parse_manifest(&objects["data.avro"]).unwrap();
+    let mut entries = Vec::new();
+    for (index, name) in [
+        LATER,
+        FIRST,
+        "skip2.parquet",
+        "skip3.parquet",
+        "keep4.parquet",
+        "keep5.parquet",
+        "keep6.parquet",
+        "skip7.parquet",
+        "keep8.parquet",
+        "skip9.parquet",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let skip = name == LATER || name.starts_with("skip");
+        let mut entry = source[usize::from(skip)].clone();
+        let file = &mut entry.data_file;
+        file.file_path = format!("{ROOT}/{name}");
+        if index != 5 {
+            let lo: i64 = if skip { 20 } else { 10 };
+            file.lower_bounds.insert(17, lo.to_le_bytes().to_vec());
+            file.upper_bounds
+                .insert(17, (lo + 2).to_le_bytes().to_vec());
+        }
+        objects.insert(name, objects[if skip { LATER } else { FIRST }].clone());
+        entries.push(entry);
+    }
+    replace_data_manifest(&mut objects, &entries);
+    let fixture = SignedFixture::new(objects, ProviderResponse::DenyRange(LATER));
+    let read = fixture.plan(None).prepare_managed().unwrap();
+    let before = fixture.requests().len();
+    (read, move || {
+        fixture
+            .requests()
+            .into_iter()
+            .skip(before)
+            .map(|r| r.name)
+            .collect()
+    })
+}
+
+fn replace_data_manifest(objects: &mut BTreeMap<&'static str, Vec<u8>>, entries: &[ManifestEntry]) {
+    let bytes = build_manifest_bytes_entries(entries).unwrap();
+    let mut list = crate::manifest::parse_manifest_list(&objects["list.avro"]).unwrap();
+    list[0].manifest_length = i64::try_from(bytes.len()).unwrap();
+    list[0].added_files_count = Some(entries.len().try_into().unwrap());
+    list[0].added_rows_count = Some(3 * i64::try_from(entries.len()).unwrap());
+    objects.insert("data.avro", bytes);
+    objects.insert("list.avro", build_manifest_list_bytes(&list).unwrap());
+}
+
+#[test]
+fn join_skip_polls_long_gaps_and_joins_without_an_open() {
+    use crate::scan_helpers::{Limits, Pull, ScanPool};
+    let mut objects = fixture_objects(Some(7));
+    let mut entry = crate::manifest::parse_manifest(&objects["data.avro"])
+        .unwrap()
+        .remove(0);
+    entry
+        .data_file
+        .lower_bounds
+        .insert(17, 10_i64.to_le_bytes().to_vec());
+    entry
+        .data_file
+        .upper_bounds
+        .insert(17, 12_i64.to_le_bytes().to_vec());
+    let entries = (0..257)
+        .map(|n| {
+            let mut file = entry.clone();
+            file.data_file.file_path = format!("{ROOT}/excluded{n}.parquet");
+            file
+        })
+        .collect::<Vec<_>>();
+    replace_data_manifest(&mut objects, &entries);
+    let fixture = SignedFixture::new(objects, ProviderResponse::Available);
+    let read = fixture.plan(None).prepare_managed().unwrap();
+    let before = fixture.requests();
+    let hint = ScanPredicate::Eq {
+        field: "prefix".into(),
+        value: json!(100),
+    };
+    // Poll before scanning and after each 128-task window, including the short tail.
+    for cancel_at in [None, Some(2), Some(4)] {
+        let plan = HelperPlan::new(
+            &read,
+            vec![],
+            ReadTaskOptions {
+                join_predicate: Some(&hint),
+                ..Default::default()
+            },
+            ReadCancellation::default(),
+        )
+        .unwrap();
+        let mut pool = ScanPool::start(
+            plan,
+            Limits {
+                workers: 3,
+                batches: 3,
+                bytes: BYTE_BUDGET,
+                caller_bytes: 0,
+                execution_bytes: 0,
+            },
+        )
+        .unwrap();
+        let mut polls = 0;
+        let result = pool.next_interruptible(|| {
+            polls += 1;
+            cancel_at == Some(polls)
+        });
+        if cancel_at.is_some() {
+            assert!(matches!(result, Err(UnitError::Cancelled)));
+        } else {
+            assert!(
+                matches!(result, Ok(Pull::End)),
+                "requested an excluded file"
+            );
+            assert_eq!(polls, 4);
+        }
+        assert!(!pool.accepts(1));
+        assert!(matches!(pool.next_interruptible(|| false), Ok(Pull::End)));
+    }
+    assert_eq!(fixture.requests(), before);
+}
+
+#[test]
+fn join_skip_keeps_physical_ordinals_across_lane_widths() {
+    use crate::scan_helpers::{Limits, ScanPool};
+    let (read, requests) = join_gap_fixture();
+    let hint = ScanPredicate::Eq {
+        field: "prefix".into(),
+        value: json!(12),
+    };
+    for workers in [1, 3, 4, 10] {
+        let plan = HelperPlan::new(
+            &read,
+            vec!["prefix".into()],
+            ReadTaskOptions {
+                join_predicate: Some(&hint),
+                ..Default::default()
+            },
+            ReadCancellation::default(),
+        )
+        .unwrap();
+        let mut pool = ScanPool::start(
+            plan,
+            Limits {
+                workers,
+                batches: workers,
+                bytes: BYTE_BUDGET,
+                caller_bytes: 0,
+                execution_bytes: 0,
+            },
+        )
+        .unwrap();
+        let mut files = Vec::new();
+        while let Some(batch) = pool.next().unwrap() {
+            files.push(batch.file);
+        }
+        assert_eq!(files, [1, 4, 5, 6, 8], "workers={workers}");
+    }
+    assert!(requests()
+        .iter()
+        .all(|name| *name != LATER && !name.starts_with("skip")));
+}

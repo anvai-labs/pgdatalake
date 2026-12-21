@@ -84,9 +84,9 @@ struct Lane {
 
 struct State {
     ready: bool,
-    // Only the caller advances this exclusive file boundary. The next
-    // wave begins after every lane in the previous wave has drained.
-    open_end: usize,
+    // Only this contiguous range is authorized. The caller advances it
+    // after draining every lane in the previous wave. Gaps are excluded.
+    open: std::ops::Range<usize>,
     opening: usize,
     continued: bool,
     lanes: Vec<Lane>,
@@ -184,13 +184,20 @@ impl Shared {
         files: usize,
         run: &impl Fn(u64, bool, &dyn Fn(), Sink<'_>) -> Result<(), UnitError>,
     ) -> Result<(), UnitError> {
-        for file in (index..files).step_by(width) {
+        let mut file = index;
+        while file < files {
             let mut state = self.lock();
-            while !state.ready || state.lanes[index].done || file >= state.open_end {
+            while !state.ready || state.lanes[index].done || file >= state.open.end {
                 self.token.check()?;
                 state = self.wait(state);
             }
             self.token.check()?;
+            if file < state.open.start {
+                // Jump directly to this lane's first possible ordinal, even
+                // if the caller has already advanced through several gaps.
+                file += (state.open.start - file).div_ceil(width) * width;
+                continue;
+            }
             let continued = state.continued;
             drop(state);
             let opened = || {
@@ -201,6 +208,7 @@ impl Shared {
                 self.send(index, batch)
             })?;
             self.lock().lanes[index].done = true;
+            file += width;
             self.changed.notify_all();
         }
         Ok(())
@@ -307,7 +315,7 @@ impl ScanPool {
         let shared = Arc::new(Shared {
             state: Mutex::new(State {
                 ready: false,
-                open_end: if plan.is_some() { 0 } else { files },
+                open: if plan.is_some() { 0..0 } else { 0..files },
                 opening: 0,
                 continued: false,
                 lanes: (0..width).map(|_| Lane::default()).collect(),
@@ -386,25 +394,40 @@ impl ScanPool {
             return Ok(Pull::End);
         }
         while self.next_file < self.files {
-            if self.next_file == self.shared.lock().open_end {
+            if self.next_file >= self.shared.lock().open.end {
                 if interrupted() || self.shared.token.is_cancelled() {
                     return Err(self.fail(UnitError::Cancelled));
                 }
-                let end = self
-                    .plan
-                    .as_ref()
-                    .expect("admitted plan")
-                    .wave_end(self.next_file, &mut self.tile_end);
-                // First visible file on demand. A later wave may use at
-                // most one file per free lane in this inventory tile.
-                self.requested = if self.visible {
-                    (end - self.next_file)
-                        .min(self.handles.len())
+                if self.requested != 0 {
+                    return Ok(Pull::Open(self.requested));
+                }
+                let plan = self.plan.as_ref().expect("admitted plan");
+                let start = self.next_file;
+                while self.next_file < self.files && !plan.keeps_task(self.next_file) {
+                    self.next_file += 1;
+                    // Match the serial host's interrupt interval without
+                    // holding the queue lock or spending an open permit.
+                    let window_done = self.next_file == self.files
+                        || (self.next_file - start).is_multiple_of(128);
+                    if window_done && (interrupted() || self.shared.token.is_cancelled()) {
+                        return Err(self.fail(UnitError::Cancelled));
+                    }
+                }
+                if self.next_file == self.files {
+                    // No grant will wake the lanes waiting on this tail.
+                    self.shared.lock().open = self.files..self.files;
+                    self.shared.changed.notify_all();
+                    break;
+                }
+                let limit = if self.visible {
+                    self.handles
+                        .len()
                         .min(crate::read_parallel::PG_DATALAKE_FILE_OPEN_MAX)
-                        as u32
                 } else {
                     1
                 };
+                let end = plan.wave_end(self.next_file, &mut self.tile_end, limit);
+                self.requested = (end - self.next_file) as u32;
                 return Ok(Pull::Open(self.requested));
             }
             let index = self.next_file % self.handles.len();
@@ -433,7 +456,7 @@ impl ScanPool {
         let mut state = self.shared.lock();
         state.continued = self.visible;
         state.opening = grant as usize;
-        state.open_end += grant as usize;
+        state.open = self.next_file..self.next_file + grant as usize;
         self.shared.changed.notify_all();
         Ok(())
     }
