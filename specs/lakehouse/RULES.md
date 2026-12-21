@@ -456,7 +456,8 @@ way, so that it never passes text GitHub shows differently:
 - a list item whose first line holds a thematic break, nothing but markers or
   the start of a block, and a block quote whose first line holds a list item;
 - a link that runs over two lines: write its brackets, target and title on one
-  line. The check also refuses a definition title on the next line or
+  line. This includes reference labels split across lines.
+  The check also refuses a definition title on the next line or
   a title that opens on the definition line and does not close there.
   A definition is read wherever a block starts, past list or block-quote
   markers too. A definition cannot interrupt a paragraph. A label

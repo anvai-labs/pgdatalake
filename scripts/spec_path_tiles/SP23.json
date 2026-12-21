@@ -37,6 +37,18 @@
       "desired": [
         [3, "link", "gone.md\\"]
       ]
+    },
+    "split_label": {
+      "reason": "A multiline label can hide a following live definition from the block reader",
+      "status": "promoted",
+      "edits": [
+        {
+          "probe": "[a\nb]: #ok\n[r]: gone.md\n\n[y][r]",
+          "control": "[a b]: #ok\n[r]: #ok\n\n[y][r]"
+        }
+      ],
+      "known": [],
+      "desired": "line 1: a reference label may run over two lines; write the definition on one line"
     }
   }
 }

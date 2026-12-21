@@ -674,6 +674,14 @@ def paragraphs(blocks):
             raise CannotRun(cannot_read("a tab in the indentation of a list item's line, or "
                                         "after a list or block-quote marker; write spaces")
                             .format(number=line.number))
+        if paragraph and "]:" in text:
+            # A split label can make the next definition look like a paragraph
+            # continuation. Refuse at its opener, before reading any spans.
+            first = definition_body(paragraph[0].text)
+            if first.startswith("[") and not any(m[0] == "]" for m in BRACKET.finditer(first)):
+                raise CannotRun(cannot_read("a reference label may run over two lines; "
+                                            "write the definition on one line")
+                                .format(number=paragraph[0].number))
         if table and not leaves_table(text, open_items[-1] if open_items else None, quoted):
             found.extend([cell] for cell in cells_of(line))   # each cell of a row stands alone
             open_items = still_open(open_items, text)
