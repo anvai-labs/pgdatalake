@@ -1163,10 +1163,9 @@ per reader and zero object HEADs or LISTs. These object counts include
 metadata, data and delete files.
 
 Keep automatic group selection opt-in. Row count and key bounds alone
-cannot distinguish the sparse and hot keys. Before adding a fresh-table
-fallback, test whether existing pin-matched key frequencies or paired
-statistics can estimate repeated comparisons and emitted unequal pairs
-separately. Charge any new planning read in the same execution ledger.
+cannot distinguish the sparse and hot keys. The [paired planning check](#paired-group-estimates)
+below tests existing pin-bound statistics and accounts separately for
+collection, planning and execution.
 
 The [runner](../../scripts/perf/grouped_membership_matrix.py) uses the
 repository’s local REST and object fixture at base commit `b3065271134`
@@ -1193,6 +1192,60 @@ overflow but still counts as a success for group survival. All-NULL values
 contribute no success. The rank cutoff only falls, so a key present at EOF
 has been tracked since its first occurrence. Repeated rows and repeated
 files containing the same key give it no extra votes.
+
+**Pin-bound planning and request accounting.** A stock PostgreSQL 19.0
+experiment reused the 8,192 live rows above, with a UUID-scoped foreign
+server and an explicit table pin. Each command ran in a new backend with
+the FDW preloaded. A newly created relation had no paired evidence.
+Calling `refresh_distinct` before `ANALYZE` returned SQLSTATE 55000
+without contacting either origin. After `ANALYZE`, a two-column refresh
+provided the following inputs to the existing `auto` dispatcher.
+
+| Geometry | Equal-key comparisons | Unequal pairs, marginal / paired | Qualifying keys, marginal / paired | Plan, marginal / paired |
+|---|---:|---:|---:|---|
+| Sparse | 8,194 | 2 / 2 | 8,191 / 1 | pairs / grouped |
+| Hot, mixed values | 597,248 | 504,905 / 505,562 | 7,425 / 1 | grouped / grouped |
+| Hot, single value | 597,248 | 504,905 / 0 | 7,425 / 0 | grouped / grouped |
+
+The marginal and paired arms used the same refreshed columns, with
+`group_estimates` off and on respectively. DuckDB independently counted
+the comparisons, unequal pairs and qualifying keys. Every paired count
+matched on this small domain. All 21 planning-only EXPLAINs made zero
+catalog and object requests, including separate dynamic and recorded
+controls. Replacing the pair on the same key discarded the old pair.
+Appending one row made the previously single-valued hot key qualify on
+snapshot 502. Planning at that pin discarded the pair collected on 501.
+Execution returned 669 on the child and zero after restoring the parent,
+matching both oracle counts. The parent plan again used its stored pair.
+
+Collection and execution have separate costs. `ANALYZE` used 26 object
+GETs and two catalog GETs. Each subsequent pair refresh used 12 object
+GETs plus one catalog GET. With dynamic statistics, one matched execution
+per arm used the following object GET counts and response payloads.
+
+| Geometry | GETs, marginal / paired | Bytes, marginal / paired | Result count in both arms |
+|---|---:|---:|---:|
+| Sparse | 20 / 18 | 111,345 / 108,222 | 2 |
+| Hot, mixed values | 18 / 18 | 103,912 / 103,912 | 668 |
+| Hot, single value | 14 / 18 | 54,651 / 100,841 | 0 |
+
+For the single-value case, separate EXPLAIN ANALYZE runs showed that
+both plans scanned all producer rows. The marginal plan never opened
+the outer `signals` scan. The paired plan opened it and returned one
+row from that scan. Both queries returned the correct count of zero.
+An estimate of zero cannot authorize skipping the exact predicate.
+Keep paired refresh explicit and budgeted. Before promoting it, qualify
+a plan that checks the built membership set before opening an expensive
+outer scan, with nonempty controls and total request costs. There is no
+automatic fresh-table bootstrap from these measurements.
+
+The [replay](../../scripts/perf/grouped_membership_pair_evidence.py) uses
+the local HTTP and Iceberg fixtures at commit `a2b5c419f28`, DuckDB
+1.4.4, PyArrow 20.0.0 and Avro 1.10.2. The [phase receipt](modules/fixtures/grouped-membership-paired-planning.json)
+identifies the stock module, oracle counts, EXPLAIN inputs, observed
+requests and execution results. Client elapsed time includes connection and
+session setup for each command. No cloud launch, storage, network or
+billed request costs were observed.
 
 Let S count retained keys, P count successes and D be the refreshed key
 distinct estimate. Use P for an exact domain, including D = S = P = 0. For a truncated domain

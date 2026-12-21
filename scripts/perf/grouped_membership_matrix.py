@@ -123,17 +123,21 @@ def measure(pool, readers, monitor, calls, responses, geometry, statistics, expe
                                  temp_files=new_files-files, temp_bytes=new_size-size, **requests))
 
 
+def signals_objects(oracle, directory):
+    oracle.execute(DATA)
+    bounds = {"lower_bounds": (0, 0, 0, 0, 0), "upper_bounds": (8191, 8191, 8191, 6, 6)}
+    metrics = {name: [dict(key=i, value=v.to_bytes(w, "little", signed=True))
+                      for i, (v, w) in enumerate(zip(values, (4, 4, 4, 8, 8)), 1)]
+               for name, values in bounds.items()}
+    # The materializer adds a second copy of the first row, then position-deletes it.
+    assert oracle.execute("SELECT serial_id FROM signals LIMIT 1").fetchone() == (512,)
+    return fixture.stock.iceberg("membership", oracle, directory, ["signals"], {"signals": metrics})
+
+
 def run(bindir, module, output):
     with TemporaryDirectory() as tmp, ExitStack() as stack:
         oracle = stack.enter_context(duckdb.connect())
-        oracle.execute(DATA)
-        bounds = {"lower_bounds": (0, 0, 0, 0, 0), "upper_bounds": (8191, 8191, 8191, 6, 6)}
-        metrics = {name: [dict(key=i, value=v.to_bytes(w, "little", signed=True))
-                          for i, (v, w) in enumerate(zip(values, (4, 4, 4, 8, 8)), 1)]
-                   for name, values in bounds.items()}
-        # The materializer adds a second copy of the first row, then position-deletes it.
-        assert oracle.execute("SELECT serial_id FROM signals LIMIT 1").fetchone() == (512,)
-        objects, ddl = fixture.stock.iceberg("membership", oracle, Path(tmp), ["signals"], {"signals": metrics})
+        objects, ddl = signals_objects(oracle, Path(tmp))
         responses = []
         endpoint, calls = stack.enter_context(fixture.stock.origins(objects, responses=responses))
         sql = stack.enter_context(fixture.admission.cluster(bindir, module, 4))
