@@ -1,5 +1,9 @@
 # Catalog sources and adapter qualification
 
+**2026-12-21 · Proposed extension.** [Plain Parquet resolution](09c-parquet-resolution.md)
+separates a named dataset from an already pinned file set. The existing
+Iceberg reader retains responsibility for snapshots and deletes.
+
 **Qualification · 2026-12-13.** Record the [kit digest](reader-conformance.md)
 per host, provider version, auth route, storage API and operation. An emulator
 or stub result stays scoped to that cell. No cache service is required.
