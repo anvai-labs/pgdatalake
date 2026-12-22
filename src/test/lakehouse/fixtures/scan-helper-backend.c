@@ -67,12 +67,14 @@ probe_interrupted(void)
 	return lakehouse_read_interrupted();
 }
 
-static void
-begin_probe(LakehouseHelperGrant *grant, int port)
+static int
+begin_probe(LakehouseHelperGrant *grant, MemoryContext owner, int port, uint32 batches)
 {
 	PgDatalakeManagedReadRequest request = {0};
 	ManagedReadObservation *observation;
 	ScanSession *session;
+	LakehouseHelperRequest start = {0};
+	int			workers;
 	char		err[512] = {0};
 	char	   *endpoint;
 
@@ -99,15 +101,27 @@ begin_probe(LakehouseHelperGrant *grant, int port)
 												NULL, NULL, err, sizeof(err));
 	if (!session)
 		elog(ERROR, "fixture cut: %s", err);
-	grant->handle = pg_datalake_scan_helpers_begin(session, "[\"score\"]",
-												   grant->count, grant->count, 8 * 1024 * 1024,
-												   probe_interrupted, err, sizeof(err));
-	pg_datalake_scan_free(session);
-	if (!grant->handle)
+	start.session = session;
+	start.plan = LAKEHOUSE_HELPER_SERIAL;
+	start.projection = "[\"score\"]";
+	start.batches = batches;
+	start.bytes = 8 * 1024 * 1024;
+	start.interrupted = probe_interrupted;
+	PG_TRY();
+	{
+		workers = lakehouse_scan_helpers_start(grant, owner, &start, err, sizeof(err));
+	}
+	PG_FINALLY();
+	{
+		pg_datalake_scan_free(session);
+	}
+	PG_END_TRY();
+	if (workers < 0)
 		elog(ERROR, "fixture begin: %s", err);
+	return workers;
 }
 
-/* Modes: 0 drain, 1 pause in a cursor, 2 hold until exit, 3 retry an error. */
+/* Modes: 0 drain, 1 pause with two slots, 2 hold until exit, 3 retry, 4 pause with three slots. */
 PG_FUNCTION_INFO_V1(probe_pool);
 Datum
 probe_pool(PG_FUNCTION_ARGS)
@@ -126,9 +140,8 @@ probe_pool(PG_FUNCTION_ARGS)
 	if (grant == NULL)
 	{
 		grant = MemoryContextAllocZero(owner, sizeof(*grant));
-		if (!lakehouse_scan_helpers_acquire(grant, owner, 6, LAKEHOUSE_HELPER_SERIAL))
+		if (begin_probe(grant, owner, PG_GETARG_INT32(0), mode == 1 ? 2 : 3) == 0)
 			PG_RETURN_INT64(0);
-		begin_probe(grant, PG_GETARG_INT32(0));
 		fcinfo->flinfo->fn_extra = grant;
 	}
 	for (;;)
@@ -153,7 +166,7 @@ probe_pool(PG_FUNCTION_ARGS)
 		if (status != 0)
 			elog(ERROR, "fixture pull: %s", err);
 		rows += batch.live_count;
-		if (mode == 1 || mode == 2)
+		if (mode == 1 || mode == 2 || mode == 4)
 			PG_RETURN_INT64(grant->count);
 	}
 	if (!lakehouse_scan_helpers_release(grant))

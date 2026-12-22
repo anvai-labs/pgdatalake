@@ -99,6 +99,8 @@ def check(bindir, module):
             closing(psycopg2.connect(**params)) as second, second.cursor() as b:
         a.execute("CREATE FUNCTION probe_helpers(int, boolean, boolean) RETURNS int "
                   "AS %s, 'probe_helpers' LANGUAGE C STRICT PARALLEL SAFE", (str(module),))
+        a.execute("CREATE FUNCTION probe_start() RETURNS boolean "
+                  "AS %s, 'probe_start' LANGUAGE C", (str(module),))
         a.execute("CREATE FUNCTION probe_release() RETURNS boolean "
                   "AS %s, 'probe_release' LANGUAGE C", (str(module),))
         a.execute("CREATE FUNCTION probe_workers() RETURNS int "
@@ -128,6 +130,7 @@ def check(bindir, module):
         expect(a, 0, "SELECT probe_plan(false, true)")
         expect(a, 0, "SELECT probe_plan(true, true)")
         expect(a, 1, "SELECT probe_plan(false, false)")
+        expect(a, True, "SELECT probe_start()")
         expect(a, True, "SELECT probe_release()")
         acquire(a, "independent", 2, 2)
         expect(a, True, "SELECT probe_finish(false)")

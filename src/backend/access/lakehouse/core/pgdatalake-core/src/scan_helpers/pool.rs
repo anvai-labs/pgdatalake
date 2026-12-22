@@ -70,6 +70,14 @@ pub(crate) struct Limits {
     pub(crate) caller_bytes: usize,
 }
 
+impl Limits {
+    /// Every live worker needs its own lane, including at least one
+    /// batch slot and one byte. Actual batches must still fit that lane.
+    pub(crate) fn capacity(files: usize, batches: usize, bytes: usize) -> usize {
+        files.min(batches).min(bytes)
+    }
+}
+
 pub(crate) enum Pull<T> {
     Open(u32),
     Batch(T),
@@ -308,10 +316,7 @@ impl ScanPool {
         }
         // Reserve both slots and bytes for the head even when later files
         // finish first. Round down so the sum never exceeds the scan limit.
-        let width = files
-            .min(limits.workers)
-            .min(limits.batches)
-            .min(limits.bytes);
+        let width = Limits::capacity(files, limits.batches, limits.bytes).min(limits.workers);
         let caller_bytes =
             u64::try_from(limits.caller_bytes).map_err(|_| UnitError::ByteOverflow)?;
         if caller_bytes > limits.execution_bytes {

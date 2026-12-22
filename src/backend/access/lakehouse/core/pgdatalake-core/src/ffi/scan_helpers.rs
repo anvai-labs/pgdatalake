@@ -176,6 +176,18 @@ fn registry<T>(op: impl FnOnce(&mut HashMap<u64, Scan>) -> Result<T, String>) ->
         .map_err(|_| "scan helper table unavailable")?
 }
 
+/// Maximum useful CPU permits for this inventory and queue, before
+/// host limits. Zero also declines inputs the native reader cannot
+/// represent. This reserves no resources and does not authorize a scan.
+#[no_mangle]
+pub extern "C" fn pg_datalake_scan_helpers_capacity(files: u64, batches: u32, bytes: u64) -> u32 {
+    let (Ok(files), Ok(bytes)) = (usize::try_from(files), usize::try_from(bytes)) else {
+        return 0;
+    };
+    // The batch count bounds the result by construction.
+    Limits::capacity(files, batches as usize, bytes) as u32
+}
+
 /// Begin on first demand. Returns a nonzero thread-local handle or zero on
 /// refusal or error. The original session remains owned by its caller.
 /// Production admissions remain disabled pending the host safety gates.

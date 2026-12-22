@@ -51,9 +51,30 @@ typedef struct LakehouseHelperPass
 	bool	   *empty_probe_retried;
 } LakehouseHelperPass;
 
+/*
+ * First-demand parameters for one pass. The session stays with its
+ * caller. The interrupt probe must stay valid through stop and must
+ * never throw or call back into Rust.
+ */
+typedef struct LakehouseHelperRequest
+{
+	ScanSession *session;
+	LakehouseHelperPlan plan;
+	const char *projection;
+	uint32		batches;
+	uint64		bytes;
+	bool		(*interrupted) (void);
+} LakehouseHelperRequest;
+
+/* Positive worker count, zero for no grant, -1 for a failed Rust begin. */
+extern int	lakehouse_scan_helpers_start(LakehouseHelperGrant *grant,
+										 MemoryContext owner,
+										 const LakehouseHelperRequest *request,
+										 char *errbuf, size_t errlen);
+
 extern void lakehouse_scan_helper_guc_init(void);
 extern int	lakehouse_scan_helpers_acquire(LakehouseHelperGrant *grant,
-										   MemoryContext owner, uint64 files,
+										   MemoryContext owner, uint64 capacity,
 										   LakehouseHelperPlan plan);
 extern bool lakehouse_scan_helpers_release(LakehouseHelperGrant *grant);
 
