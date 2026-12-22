@@ -6,11 +6,15 @@
 #
 # Every credential here is a demo value for a throwaway stack. Do not point
 # this file at a real store or catalog.
+#
+# The third-party images are pinned by digest; the comment beside each names
+# the tag it was taken from. Override one with its QUICKSTART_*_IMAGE variable.
 name: anvai-lake-quickstart
 
 services:
   s3:
-    image: ${QUICKSTART_S3_IMAGE:-chrislusf/seaweedfs:latest}
+    # chrislusf/seaweedfs:latest
+    image: ${QUICKSTART_S3_IMAGE:-chrislusf/seaweedfs@sha256:4b42c212543a0acd4c0e675215ecdcaf62a186ef98def76c7e12701871222d15}
     command: >-
       server -dir /data -ip 0.0.0.0
       -s3 -s3.port 9000 -s3.config /etc/seaweedfs/s3.config
@@ -18,27 +22,17 @@ services:
       - s3-data:/data
       - ./s3.config.json:/etc/seaweedfs/s3.config:ro
     healthcheck:
-      test: ["CMD", "curl", "-sf", "http://127.0.0.1:9333/cluster/status"]
+      # The S3 port must answer, not only the master: after a restart on
+      # kept volumes the master reports status while S3 requests still hang.
+      # Any HTTP answer counts, a refusal of the anonymous request included.
+      test: ["CMD", "curl", "-s", "-o", "/dev/null", "--max-time", "3", "http://127.0.0.1:9000/"]
       interval: 2s
       timeout: 5s
       retries: 30
 
-  s3-setup:
-    image: ${QUICKSTART_RCLONE_IMAGE:-rclone/rclone:latest}
-    depends_on:
-      s3:
-        condition: service_healthy
-    environment:
-      RCLONE_CONFIG_S3_TYPE: s3
-      RCLONE_CONFIG_S3_PROVIDER: Other
-      RCLONE_CONFIG_S3_ACCESS_KEY_ID: quickstart
-      RCLONE_CONFIG_S3_SECRET_ACCESS_KEY: quickstart-password
-      RCLONE_CONFIG_S3_ENDPOINT: http://s3:9000
-      RCLONE_CONFIG_S3_NO_CHECK_BUCKET: "true"
-    command: mkdir s3:warehouse
-
   lakekeeper-db:
-    image: ${QUICKSTART_CATALOG_DB_IMAGE:-postgres:16-alpine}
+    # postgres:16-alpine
+    image: ${QUICKSTART_CATALOG_DB_IMAGE:-postgres@sha256:1d5b02d3a9941fbd52437db4107f8c52d6297dac553ca1e5c299ebb3756b4857}
     environment:
       POSTGRES_USER: lakekeeper
       POSTGRES_PASSWORD: lakekeeper-password
@@ -52,7 +46,8 @@ services:
       retries: 30
 
   lakekeeper-migrate:
-    image: ${QUICKSTART_LAKEKEEPER_IMAGE:-quay.io/lakekeeper/catalog:latest-main}
+    # quay.io/lakekeeper/catalog:latest-main
+    image: ${QUICKSTART_LAKEKEEPER_IMAGE:-quay.io/lakekeeper/catalog@sha256:ecb24b8390cc42700ecc0068a424ac27ead626ab821c3a885860efa297ce9991}
     command: migrate
     environment: &lakekeeper-env
       LAKEKEEPER__PG_DATABASE_URL_READ: postgresql://lakekeeper:lakekeeper-password@lakekeeper-db:5432/catalog
@@ -62,7 +57,7 @@ services:
         condition: service_healthy
 
   lakekeeper:
-    image: ${QUICKSTART_LAKEKEEPER_IMAGE:-quay.io/lakekeeper/catalog:latest-main}
+    image: ${QUICKSTART_LAKEKEEPER_IMAGE:-quay.io/lakekeeper/catalog@sha256:ecb24b8390cc42700ecc0068a424ac27ead626ab821c3a885860efa297ce9991}
     command: serve
     environment: *lakekeeper-env
     depends_on:
@@ -70,12 +65,13 @@ services:
         condition: service_completed_successfully
 
   catalog-setup:
-    image: ${QUICKSTART_CURL_IMAGE:-curlimages/curl:latest}
+    # curlimages/curl:latest
+    image: ${QUICKSTART_CURL_IMAGE:-curlimages/curl@sha256:3fb7e13e5d179a845c97d78204f3f1064d1907037f26a3ebf91710571151fd93}
     depends_on:
       lakekeeper:
         condition: service_started
-      s3-setup:
-        condition: service_completed_successfully
+      s3:
+        condition: service_healthy
     volumes:
       - ./catalog-setup.sh:/catalog-setup.sh:ro
     entrypoint: ["sh", "/catalog-setup.sh"]
@@ -96,7 +92,9 @@ services:
       - pg-data:/var/lib/postgresql
       - ./quickstart.sql:/docker-entrypoint-initdb.d/10-lakehouse.sql:ro
     healthcheck:
-      test: ["CMD-SHELL", "psql -U postgres -Atc 'SELECT count(*) FROM pg_foreign_table' | grep -qx 1"]
+      # Over TCP: the socket also answers during the entrypoint's init
+      # phase, before the published port does.
+      test: ["CMD-SHELL", "PGPASSWORD=quickstart-password psql -h 127.0.0.1 -U postgres -Atc 'SELECT count(*) FROM pg_foreign_table' | grep -qx 1"]
       interval: 2s
       timeout: 5s
       retries: 60

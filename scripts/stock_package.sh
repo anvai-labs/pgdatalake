@@ -3,11 +3,14 @@
 #
 #   stock_package.sh smoke
 #       Against the running quickstart stack: append through the foreign
-#       table, read the rows back, and check that the commit reached the
-#       catalog as one Iceberg snapshot.
+#       table, read the rows back, and check in the catalog that the append
+#       is one new Iceberg snapshot that added exactly those rows.
 #   stock_package.sh collect <new directory> <version label>
-#       Write the release artifacts: the installed files as a tarball rooted
-#       at /, the source archive of the committed HEAD, and SHA256SUMS.
+#       Write the package artifacts: the installed files as a tarball to
+#       unpack at /, the source archive of the committed HEAD, and SHA256SUMS.
+#   stock_package.sh verify <directory collect wrote>
+#       Unpack the tarball over a plain PostgreSQL image, as the README
+#       tells a user to, and create the extension there.
 #
 # Run from the repository root.
 set -eu
@@ -19,48 +22,103 @@ sql() {
     $COMPOSE exec -T postgres psql -U postgres -v ON_ERROR_STOP=1 -Atq -c "$1"
 }
 
+# The table's snapshots as the catalog reports them, one "id added" line
+# each (the writer records no running total in the summary). The catalog, not PostgreSQL, is the witness.
+snapshots() {
+    $COMPOSE run --rm -T --no-deps --entrypoint sh catalog-setup -c '
+        set -e
+        prefix=$(curl -sf "http://lakekeeper:8181/catalog/v1/config?warehouse=demo" |
+                 tr -d " \n" | sed -n "s/.*\"prefix\":\"\([^\"]*\)\".*/\1/p")
+        curl -sf "http://lakekeeper:8181/catalog/v1/$prefix/namespaces/demo/tables/events"' |
+    python3 -c '
+import json, sys
+for s in json.load(sys.stdin)["metadata"].get("snapshots", []):
+    print(s["snapshot-id"], s.get("summary", {}).get("added-records", "?"))'
+}
+
+work=
+container=
+cleanup() {
+    [ -z "$container" ] || docker rm -f "$container" >/dev/null 2>&1 || true
+    [ -z "$work" ] || rm -rf "$work"
+}
+trap cleanup EXIT
+
 case "${1:-}" in
 smoke)
     [ "$(sql "SELECT extversion FROM pg_extension WHERE extname = 'lakehouse'")" = "0.1-fdw" ] \
         || { echo "FAIL: the lakehouse extension is not installed at 0.1-fdw" >&2; exit 1; }
     before=$(sql "SELECT count(*) FROM events")
+    snaps_before=$(snapshots)
     sql "INSERT INTO events SELECT g, now() FROM generate_series(1, 1000) g"
     after=$(sql "SELECT count(*) FROM events")
     [ "$after" = "$((before + 1000))" ] \
         || { echo "FAIL: expected $((before + 1000)) rows after the append, read $after" >&2; exit 1; }
-    [ "$(sql "SELECT sum(id) FROM events WHERE id <= 10")" -ge 55 ] \
+    # every run appends ids 1..1000, so the ids up to 10 sum to 55 per run
+    [ "$(sql "SELECT sum(id) FROM events WHERE id <= 10")" = "$((55 * after / 1000))" ] \
         || { echo "FAIL: the filtered sum is wrong" >&2; exit 1; }
-    # the catalog, not PostgreSQL, is the witness that a snapshot exists
-    snapshots=$($COMPOSE run --rm -T --no-deps --entrypoint sh catalog-setup -c '
-        prefix=$(curl -sf "http://lakekeeper:8181/catalog/v1/config?warehouse=demo" | sed -n "s/.*\"prefix\":\"\([^\"]*\)\".*/\1/p")
-        curl -sf "http://lakekeeper:8181/catalog/v1/$prefix/namespaces/demo/tables/events" | grep -o "\"snapshot-id\":[0-9]*" | sort -u | wc -l')
-    [ "$snapshots" -ge 1 ] \
-        || { echo "FAIL: the catalog shows no snapshot for demo.events" >&2; exit 1; }
-    echo "quickstart smoke: $after rows through PostgreSQL, $snapshots snapshot id(s) in the catalog OK"
+    snaps_after=$(snapshots)
+    new=$(printf '%s\n' "$snaps_after" | grep -vxF -e "$snaps_before" || true)
+    [ "$(printf '%s\n' "$snaps_after" | grep -c .)" = "$(($(printf '%s\n' "$snaps_before" | grep -c . || true) + 1))" ] \
+        && [ "$(printf '%s\n' "$new" | grep -c .)" = 1 ] \
+        || { echo "FAIL: the append is not exactly one new snapshot in the catalog" >&2; exit 1; }
+    set -- $new
+    [ "$2" = 1000 ] \
+        || { echo "FAIL: the new snapshot records $2 added rows, expected 1000" >&2; exit 1; }
+    echo "quickstart smoke: $after rows through PostgreSQL; the catalog shows one new snapshot with 1000 added rows OK"
     ;;
 collect)
     out=${2:?collect needs a new directory}
     label=${3:?collect needs a version label}
     mkdir "$out"
+    work=$(mktemp -d)
     docker build -q -f "$DOCKER_DIR/Dockerfile" --target build -t anvai-lake:build . >/dev/null
-    id=$(docker create anvai-lake:build)
-    trap 'docker rm -f "$id" >/dev/null' EXIT
-    stage=$(mktemp -d)
-    docker cp "$id:/out/." "$stage/"
-    [ -n "$(find "$stage" -name anvai_lake_fdw.so)" ] && [ -n "$(find "$stage" -name lakehouse.control)" ] \
+    container=$(docker create anvai-lake:build)
+    mkdir "$work/stage"
+    docker cp "$container:/out/." "$work/stage/"
+    [ -n "$(find "$work/stage" -name anvai_lake_fdw.so)" ] && [ -n "$(find "$work/stage" -name lakehouse.control)" ] \
         || { echo "FAIL: the build stage did not install the module and its control file" >&2; exit 1; }
     arch=$(docker inspect --format '{{.Architecture}}' anvai-lake:build)
-    tar -C "$stage" --sort=name --owner=0 --group=0 --numeric-owner \
-        -czf "$out/anvai-lake-fdw-$label-pg19-debian-$arch.tar.gz" .
-    rm -rf "$stage"
-    candidate=$(mktemp -d)/candidate
-    python3 scripts/reader_conformance.py build "$candidate" >/dev/null
-    cp "$candidate/pgdatalake-pg19-fdw-source-v1.zip" "$out/anvai-lake-fdw-$label-source.zip"
+    os=$(docker run --rm --entrypoint sh anvai-lake:build -c '. /etc/os-release; echo "$ID$VERSION_ID"')
+    tarball="$out/anvai-lake-fdw-$label-pg19-$os-$arch.tar.gz"
+    # The top-level entries, never "." itself: unpacked at /, an entry for
+    # the archive root would set the mode and owner of /.
+    (cd "$work/stage" && tar --sort=name --owner=0 --group=0 --numeric-owner \
+        --mtime="@$(git log -1 --format=%ct)" -cf - -- *) | gzip -n > "$tarball"
+    if tar -tzf "$tarball" | grep -qxE '\.?/?'; then
+        echo "FAIL: the tarball has an entry for its root" >&2; exit 1
+    fi
+    python3 scripts/reader_conformance.py build "$work/candidate" >/dev/null
+    cp "$work/candidate/pgdatalake-pg19-fdw-source-v1.zip" "$out/anvai-lake-fdw-$label-source.zip"
     (cd "$out" && sha256sum -- * > SHA256SUMS)
     ls -l "$out"
     ;;
+verify)
+    out=${2:?verify needs the directory collect wrote}
+    (cd "$out" && sha256sum -c SHA256SUMS >/dev/null)
+    tarball=$(ls "$out"/anvai-lake-fdw-*.tar.gz)
+    base=$(sed -n 's/^ARG PG_IMAGE=//p' "$DOCKER_DIR/Dockerfile")
+    container=$(docker run -d -e POSTGRES_PASSWORD=verify-password "$base")
+    docker cp "$tarball" "$container:/tmp/package.tar.gz"
+    mode=$(docker exec "$container" stat -c %a /)
+    docker exec "$container" tar -C / -xzf /tmp/package.tar.gz
+    [ "$(docker exec "$container" stat -c %a /)" = "$mode" ] \
+        || { echo "FAIL: unpacking the tarball changed the mode of /" >&2; exit 1; }
+    i=0
+    until docker exec "$container" env PGPASSWORD=verify-password psql -h 127.0.0.1 -U postgres -Atqc 'SELECT 1' >/dev/null 2>&1; do
+        i=$((i + 1))
+        [ "$i" -le 60 ] || { echo "FAIL: the plain PostgreSQL container did not start" >&2; exit 1; }
+        sleep 1
+    done
+    version=$(docker exec "$container" psql -U postgres -v ON_ERROR_STOP=1 -Atqc \
+        "CREATE EXTENSION lakehouse; SELECT extversion FROM pg_extension WHERE extname = 'lakehouse'")
+    [ "$version" = "0.1-fdw" ] \
+        || { echo "FAIL: the unpacked package installed extension version '$version'" >&2; exit 1; }
+    docker exec "$container" psql -U postgres -v ON_ERROR_STOP=1 -Atqc "SELECT lakehouse.version()" >/dev/null
+    echo "package verify: unpacked over $base as a user would, / unchanged, extension 0.1-fdw created OK"
+    ;;
 *)
-    echo "usage: $0 smoke | collect <new directory> <version label>" >&2
+    echo "usage: $0 smoke | collect <new directory> <version label> | verify <directory>" >&2
     exit 2
     ;;
 esac

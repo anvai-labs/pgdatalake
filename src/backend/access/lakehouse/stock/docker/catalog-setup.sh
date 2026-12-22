@@ -17,6 +17,10 @@ curl -s -o /dev/null -X POST "$LK/management/v1/bootstrap" \
     -H 'Content-Type: application/json' \
     -d '{"accept-terms-of-use": true}' || true
 
+# The catalog probes the store when it creates a warehouse and answers 412
+# while the store is still starting: try again for a while.
+i=0
+while :; do
 code=$(curl -s -o /tmp/warehouse.json -w '%{http_code}' -X POST "$LK/management/v1/warehouse" \
     -H 'Content-Type: application/json' \
     -d '{"warehouse-name": "demo",
@@ -26,6 +30,10 @@ code=$(curl -s -o /tmp/warehouse.json -w '%{http_code}' -X POST "$LK/management/
          "storage-credential": {"type": "s3", "credential-type": "access-key",
                                 "aws-access-key-id": "quickstart",
                                 "aws-secret-access-key": "quickstart-password"}}')
+    i=$((i + 1))
+    if [ "$code" != 412 ] || [ "$i" -ge 30 ]; then break; fi
+    sleep 2
+done
 case "$code" in
     200|201|409) ;;
     *) if grep -qE 'already exists|StorageProfileOverlap' /tmp/warehouse.json; then :; else
@@ -44,8 +52,7 @@ code=$(curl -s -o /tmp/table.json -w '%{http_code}' -X POST "$LK/catalog/v1/$pre
          "schema": {"type": "struct", "fields": [
              {"id": 1, "name": "id", "required": false, "type": "long"},
              {"id": 2, "name": "at", "required": false, "type": "timestamptz"}]},
-         "properties": {"format-version": "2"},
-         "write": {"order": {"order-id": 0, "fields": []}}}')
+         "properties": {"format-version": "2"}}')
 case "$code" in
     200|409) echo "catalog-setup: warehouse demo and table demo.events are ready" ;;
     *) cat /tmp/table.json >&2; echo "catalog-setup: table creation failed (HTTP $code)" >&2; exit 1 ;;

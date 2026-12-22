@@ -20,18 +20,19 @@ SELECT count(*), min(at) FROM events;
 
 Each transaction that inserts commits one Iceberg snapshot. PostgreSQL listens on `127.0.0.1:55432`; set `QUICKSTART_PGPORT` to use another port. If the port is taken, `up` fails at the `postgres` service: choose a free port and run `up` again with `--force-recreate`. Every credential in that stack is a demo value: use it for a trial on one machine, never against a real store or catalog. `docker compose -f … down --volumes` removes it.
 
-## Release artifacts
+## Package artifacts
 
-A tag `stock-v<version>` runs [the package workflow](../../../../../.github/workflows/stock-package.yml), which first runs the quickstart above and then publishes:
+`scripts/stock_package.sh collect <new directory> <label>` writes what a release would carry, and [the package workflow](../../../../../.github/workflows/stock-package.yml) builds and checks the same on pull requests that touch the package or its sources:
 
 | Artifact | Content |
 |---|---|
-| `anvai-lake-fdw-<tag>-pg19-debian-<arch>.tar.gz` | The installed files (module, control file, SQL scripts), rooted at `/`, as built against the PostgreSQL 19 packages of the official image. Unpack with `tar -C / -xzf` on a Debian PostgreSQL 19 from the PostgreSQL apt repository. |
-| `anvai-lake-fdw-<tag>-source.zip` | The committed sources this package builds from. |
+| `anvai-lake-fdw-<label>-pg19-debian13-amd64.tar.gz` | The installed files (module, control file, SQL scripts, bitcode), as built against the PostgreSQL 19 packages of the official image on Debian 13. The module needs that release's C library: it does not load on Debian 12. Unpack with `tar -C / -xzf` on a Debian 13 PostgreSQL 19 from the PostgreSQL apt repository. |
+| `anvai-lake-fdw-<label>-source.zip` | The committed sources this package builds from. |
 | `SHA256SUMS` | Checksums of both. |
-| Image `anvai-lake:<version>-pg19` in the repository's container registry | The quickstart image, rebuilt from the tagged commit. |
 
-Each artifact and the image carry a build provenance attestation: `gh attestation verify <file> -R <owner>/<repository>`. No release has been cut by this workflow yet.
+`scripts/stock_package.sh verify <directory>` unpacks the tarball over a plain `postgres:19` container that way and creates the extension.
+
+Nothing is published yet: no release, no image in a registry. The module links its Rust dependencies statically, and neither the image nor the tarball carries their licence notices yet, so these artifacts are for testing a build, not for redistribution. Publishing waits for those notices and for a release rule in [RULES](../../../../../specs/lakehouse/RULES.md).
 
 ## Build from source
 

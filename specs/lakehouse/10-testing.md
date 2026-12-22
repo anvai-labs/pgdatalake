@@ -64,6 +64,8 @@ PR to either tier   -> sentinel
                                -> fork-tests -----------+-> build-and-test
                                -> stock-tests ----------+
 manual datalake-ci  -> all qualification jobs and their required checks
+PR touching lakehouse sources or the package
+                    -> stock-package quickstart (not a required check)
 daily on main       -> read-only PostgreSQL drift and conflict report
 ```
 
@@ -76,6 +78,12 @@ reuse the green checks and CLEAN review under
 head merges cleanly with an identical delta. A new head needs fresh CI.
 Use manual dispatch for the full suite before opening a PR when necessary.
 The scheduled drift report never advances the baseline.
+
+The `stock-package` workflow builds the stock package image with the
+image's own toolchain, runs the container quickstart, restarts it on its
+kept volumes, and installs the collected tarball on a plain PostgreSQL
+image. It publishes nothing and its third-party images are pinned by
+digest in the compose file.
 
 Include both sides of the C and Rust interface in the Rust inputs.
 Select C sources and headers under `src/backend/access/lakehouse` and
