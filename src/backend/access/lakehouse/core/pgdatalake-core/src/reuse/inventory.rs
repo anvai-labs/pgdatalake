@@ -2,10 +2,10 @@
 //! and validation evidence only. Each new grant reopens every contributor.
 //! See specs/lakehouse/modules/23a-published-inventory.md.
 
-use crate::scan::ScanPlan;
 use crate::storage::{ObjectMetadata, StorageError, StorageIo};
 use crate::{catalog::digest::sha256, ValidationProbe};
 use ring::digest::{Context, SHA256};
+use serde::{de::DeserializeOwned, Serialize};
 use std::{
     cell::OnceCell,
     collections::BTreeMap,
@@ -295,11 +295,12 @@ impl Attempt {
     /// The caller has admitted the exact metadata, pin and schema, and
     /// verified the list bytes against the witness in the cache domain.
     /// Reopen each retained path under this caller's authority in list order.
-    pub(crate) fn lookup(
+    /// `P` is the planner's own type, the same one it passed to `stage`.
+    pub(crate) fn lookup<P: DeserializeOwned>(
         &self,
         driver: &StorageIo,
         mut open: impl FnMut(&str) -> Result<(StorageIo, String), StorageError>,
-    ) -> Result<Option<ScanPlan>, StorageError> {
+    ) -> Result<Option<P>, StorageError> {
         let Some(entry) = self.candidate_at(Instant::now) else {
             return Ok(None);
         };
@@ -447,7 +448,7 @@ impl Collection<'_> {
         Some(())
     }
 
-    pub(crate) fn stage(self, plan: &ScanPlan) {
+    pub(crate) fn stage<P: Serialize + DeserializeOwned + PartialEq>(self, plan: &P) {
         if self.remaining == 0 {
             return;
         }
@@ -460,11 +461,7 @@ impl Collection<'_> {
         }
         // Round-trip includes every data and delete task, statistics,
         // partition binding and v3 scope. Ineligible representations bypass.
-        if serde_json::from_slice::<ScanPlan>(&payload.bytes)
-            .as_ref()
-            .ok()
-            != Some(plan)
-        {
+        if serde_json::from_slice::<P>(&payload.bytes).as_ref().ok() != Some(plan) {
             return;
         }
         let entry = Entry {
@@ -700,6 +697,60 @@ mod tests {
         assert_eq!(cache.stats().invalidations, 1);
     }
 
+    /// Equality after decoding decides, not whether decoding succeeded.
+    #[test]
+    fn a_plan_is_staged_only_when_its_stored_form_reads_back_equal() {
+        #[derive(PartialEq, Debug, Default, serde::Serialize, serde::Deserialize)]
+        struct Plan {
+            files: Vec<String>,
+            #[serde(skip)]
+            local: bool,
+        }
+        let cache = InventoryCache::new(4096);
+        let start = || cache.attempt([1; 32], [2; 32], [3; 32], 5).unwrap();
+        let io = StorageIo::open_bound_s3(
+            &crate::storage::Location::S3 {
+                bucket: "fixture".into(),
+                key: "list".into(),
+            },
+            &crate::storage::S3Options {
+                endpoint: Some("http://127.0.0.1:9".into()),
+                region: Some("us-east-1".into()),
+                access_key_id: Some("fixture".into()),
+                secret_access_key: Some("fixture".into()),
+                path_style: true,
+            },
+        )
+        .unwrap();
+        let mut plan = Plan {
+            files: vec!["a".into(), "b".into()],
+            local: true,
+        };
+        let lossy = start();
+        lossy.collect().stage(&plan);
+        assert!(lossy.pending.get().is_none());
+        lossy.commit();
+        assert_eq!(cache.stats().entries, 0);
+
+        plan.local = false;
+        let kept = start();
+        kept.collect().stage(&plan);
+        kept.commit();
+        let warm = start();
+        let found = warm.lookup::<Plan>(&io, |path| panic!("no child to open: {path}"));
+        assert_eq!(found.unwrap(), Some(plan));
+        warm.commit();
+        assert_eq!((cache.stats().fills, cache.stats().hits), (1, 1));
+
+        // Bytes of another shape are a failed proof, and the entry goes.
+        assert!(matches!(
+            start().lookup::<u64>(&io, |_| unreachable!()),
+            Err(StorageError::Precondition(_))
+        ));
+        assert_eq!(cache.stats().entries, 0);
+        assert_eq!(cache.stats().invalidations, 1);
+    }
+
     #[test]
     #[cfg(feature = "host-integration")]
     fn cancelling_held_parallel_probes_releases_the_meter_and_candidate() {
@@ -766,7 +817,7 @@ mod tests {
                 .unwrap()
                 .is_none());
         });
-        let result = attempt.lookup(&io, |path| {
+        let result = attempt.lookup::<serde_json::Value>(&io, |path| {
             Ok((
                 io.clone(),
                 path.strip_prefix("s3://fixture/").unwrap().to_string(),
