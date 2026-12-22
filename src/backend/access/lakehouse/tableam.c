@@ -2561,7 +2561,7 @@ lakehouse_scan_common_setup(LakehouseTableScanDesc scan, Relation rel,
 
 	scan->file_open.requested = lakehouse_file_open_concurrency;
 	scan->source.file_open = &scan->file_open;
-	scan->source.opened = lakehouse_telemetry_managed_file_open;
+	scan->source.observe = lakehouse_telemetry_managed_file_open;
 	/* A candidate on a bound scan needs the selected pin before slot setup. */
 	if (!scan->capture_bound || scan->projection_bms == NULL)
 		lakehouse_scan_setup_columns(scan, tupdesc);

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""A managed scan read by CPU helpers equals the serial one (module 06m).
+"""A scan of either face read by CPU helpers equals the serial one (module 06m).
 
 `lakehouse.scan_helpers` lets one backend decode a scan's files on helper
 threads. Every case first proves that helpers started, or why they did not,
@@ -11,6 +11,7 @@ and then compares with the same statement at 0:
   * a missing and a damaged object raise the same error, a cancelled
     statement leaves no permit behind, and a portal closed early ends its
     helpers;
+  * the foreign scan's row group counts, which its helpers report;
   * each scan that must stay in its own process names the reason in EXPLAIN.
 
 Run with PG* and psql pointing to a disposable fork cluster that preloads the
@@ -153,7 +154,7 @@ def wait(condition, what):
         time.sleep(0.05)
 
 
-def check_parity(db, calls):
+def check_parity(db, calls, foreign):
     """The same rows and requests, whoever decodes them."""
     def requests(prefix, query):
         n = len(calls)
@@ -166,6 +167,8 @@ def check_parity(db, calls):
         "deleted rows": "SELECT count(*), sum(score) FROM events WHERE score < 12000",
         "nulls": "SELECT score FROM events WHERE label IS NULL",
         "no row": "SELECT score FROM events WHERE score < 0",
+        # Every file is opened, and its own statistics then hide all it holds.
+        "no row group": "SELECT score FROM events WHERE pad > 0",
         "aggregate": "SELECT count(score), sum(score), sum(price), max(at) FROM events",
     }
     for name, query in cases.items():
@@ -178,7 +181,13 @@ def check_parity(db, calls):
         assert reason == (None if planned else "no planned files"), (name, plan)
         assert helped == serial, (name, len(helped), len(serial))
         assert fetched == origin, (name, fetched - origin, origin - fetched)
-        assert serial or name == "no row", name
+        assert serial or name.startswith("no row"), name
+        if name == "no row group" and foreign:
+            assert int(re.search(r"row groups pruned: (\d+)", plan)[1]) == FILES * ROWS // GROUP, plan
+        if foreign:
+            counts = [re.findall(r"row groups (?:examined|pruned): \d+", text) for text in
+                      (plan, sql(db, SERIAL + ANALYZED + query))]
+            assert counts[0] == counts[1] and len(counts[0]) == 2, (name, counts)
     # Off is off: EXPLAIN does not change.
     assert "Lakehouse Helpers" not in sql(db, SERIAL + ANALYZED + ALL)
     return sorted(cases)
@@ -195,6 +204,22 @@ def check_telemetry(db):
                               "FROM lakehouse.query_stats"))
     assert events[0] == events[1], events
     assert json.loads(events[1])["file_opens"] == 3, events
+
+
+def check_recorded_files(db, directory):
+    """Telemetry records the files the helpers opened, with their sizes."""
+    size = sum((directory / f"f{f}.parquet").stat().st_size for f in range(FILES))
+    # The second statement gets no batch: its files count when the pass ends.
+    for where in ("", " WHERE pad > 0"):
+        recorded = []
+        for prefix in (SERIAL, SERIAL + ON):
+            sql(db, "TRUNCATE lakehouse.query_stats")
+            sql(db, prefix + "SET lakehouse.telemetry = on; SELECT sum(score) FROM events" + where)
+            recorded.append(json.loads(sql(db, "SELECT reader_event->'scans'->0->'files' FROM "
+                                               "lakehouse.query_stats WHERE foreign_scans > 0")))
+        assert recorded[0] == recorded[1], (where, recorded)
+        assert recorded[1]["opened"] == FILES, (where, recorded)
+        assert recorded[1]["opened_manifest_bytes"] == size, (where, recorded, size)
 
 
 def check_passes(db):
@@ -299,7 +324,21 @@ def check_joins(db):
     return skips
 
 
-def check_declines(db):
+def check_managed_declines(db, declined, seen):
+    """Rows only this transaction or this backend can see."""
+    declined("BEGIN; DELETE FROM plain WHERE score = 7; ", "uncommitted changes")
+    declined("BEGIN; INSERT INTO plain VALUES (-5, 'new'); ", "uncommitted changes", "insert")
+    # A staged table has a plain scan. Only a cached plan can meet one here,
+    # when the session's mode decides for a table that names none.
+    cached = ("SET lakehouse.write_mode = cow; SET plan_cache_mode = force_generic_plan; PREPARE q AS SELECT count(score), "
+              "sum(score) FROM loose; EXECUTE q; SET lakehouse.write_mode = staged; ")
+    plan = sql(db, SERIAL + ON + cached + ANALYZED + "EXECUTE q")
+    assert helpers(plan)[1:] == (0, "staged table"), plan
+    assert sql(db, SERIAL + ON + cached + "EXECUTE q") == sql(db, SERIAL + cached + "EXECUTE q")
+    seen["staged table"] = True
+
+
+def check_declines(db, foreign):
     """A scan that must stay in its process says why and reads the same."""
     seen = {}
 
@@ -314,16 +353,8 @@ def check_declines(db):
 
     declined("SET lakehouse.scan_parallelism = 1; ", "parallelism limit")
     declined("SET max_parallel_workers_per_gather = 0; ", "parallelism limit", "no workers")
-    declined("BEGIN; DELETE FROM plain WHERE score = 7; ", "uncommitted changes")
-    declined("BEGIN; INSERT INTO plain VALUES (-5, 'new'); ", "uncommitted changes", "insert")
-    # A staged table has a plain scan. Only a cached plan can meet one here,
-    # when the session's mode decides for a table that names none.
-    cached = ("SET lakehouse.write_mode = cow; SET plan_cache_mode = force_generic_plan; PREPARE q AS SELECT count(score), "
-              "sum(score) FROM loose; EXECUTE q; SET lakehouse.write_mode = staged; ")
-    plan = sql(db, SERIAL + ON + cached + ANALYZED + "EXECUTE q")
-    assert helpers(plan)[1:] == (0, "staged table"), plan
-    assert sql(db, SERIAL + ON + cached + "EXECUTE q") == sql(db, SERIAL + cached + "EXECUTE q")
-    seen["staged table"] = True
+    if not foreign:
+        check_managed_declines(db, declined, seen)
     # Helpers share one request limit for the backend. An open portal keeps it.
     if GRANTED > 1:
         with session(db) as run:
@@ -349,6 +380,12 @@ def check_declines(db):
     plan = sql(db, SERIAL + ON + parallel + ANALYZED + query)
     if "Gather" in plan:
         assert helpers(plan)[1:] == (0, "parallel plan"), plan
+        # A scan outside the Gather belongs to the same parallel statement.
+        beside = ("SELECT count(score) FROM events UNION ALL "
+                  "SELECT count(score) FROM plain WHERE score <> -pg_backend_pid()")
+        plan = sql(db, SERIAL + ON + parallel + ANALYZED + beside)
+        assert plan.count("Gather") == 1 and plan.count("Helpers Requested") == 2, plan
+        assert all(helpers(plan, n)[1:] == (0, "parallel plan") for n in (0, 1)), plan
         seen["parallel plan"] = True
     return sorted(seen)
 
@@ -422,7 +459,7 @@ def damage(path):
     return bytes(data)
 
 
-def exercise(db, directory):
+def exercise(db, directory, foreign):
     global GRANTED
     GRANTED = min(GRANTED, int(sql(db, "SHOW lakehouse.scan_helper_server_limit")))
     assert GRANTED > 0, "helpers need three CPUs"
@@ -455,12 +492,13 @@ def exercise(db, directory):
         "metadata": json.loads((directory / "metadata.json").read_bytes())}).encode()
     with analyze.origins(objects) as (endpoint, calls):
         columns = ", ".join(f"{c[0]} {c[3]}" for c in COLUMNS)
-        sql(db, f"""
-            CREATE EXTENSION lakehouse;
-            CREATE SERVER catalog FOREIGN DATA WRAPPER lakehouse_fdw OPTIONS
-                (endpoint '{endpoint}', warehouse 'smoke', s3_endpoint '{endpoint}');
-            CREATE USER MAPPING FOR CURRENT_USER SERVER catalog OPTIONS
-                (s3_access_key 'fixture', s3_secret_key 'fixture-secret');
+        tables = f"""
+            CREATE FOREIGN TABLE events ({columns}) SERVER catalog OPTIONS (table '{db}.events');
+            CREATE FOREIGN TABLE plain (score bigint, label text) SERVER catalog
+                OPTIONS (table '{db}.plain');
+            CREATE FOREIGN TABLE far (score bigint, label text) SERVER catalog
+                OPTIONS (table '{db}.far');
+        """ if foreign else f"""
             CREATE TABLE events ({columns}) USING lakehouse WITH (write_mode='cow');
             SELECT lakehouse.attach_table('events', '{db}.events', 'catalog');
             CREATE TABLE plain (score bigint, label text) USING lakehouse WITH (write_mode='cow');
@@ -469,8 +507,17 @@ def exercise(db, directory):
             SELECT lakehouse.attach_table('far', '{db}.far', 'catalog');
             CREATE TABLE loose (score bigint, label text) USING lakehouse;
             SELECT lakehouse.attach_table('loose', '{db}.plain', 'catalog');
+        """
+        sql(db, f"""
+            CREATE EXTENSION lakehouse;
+            CREATE SERVER catalog FOREIGN DATA WRAPPER lakehouse_fdw OPTIONS
+                (endpoint '{endpoint}', warehouse 'smoke', s3_endpoint '{endpoint}');
+            CREATE USER MAPPING FOR CURRENT_USER SERVER catalog OPTIONS
+                (s3_access_key 'fixture', s3_secret_key 'fixture-secret');
+            {tables}
         """)
-        receipt = {"case": "scan-helper-parity", "files": FILES, "rows": live}
+        receipt = {"case": "scan-helper-parity", "face": "foreign" if foreign else "managed",
+                   "files": FILES, "rows": live}
         assert sql(db, SERIAL + "SELECT count(score) FROM events") == str(live)
         if sql(db, "SHOW lakehouse.memory_budget") == "on":
             query = "SELECT count(score), sum(score) FROM events"
@@ -479,11 +526,14 @@ def exercise(db, directory):
             assert sql(db, SERIAL + ON + query) == sql(db, SERIAL + query)
             print(json.dumps(receipt | {"declined": ["memory budget"]}))
             return
-        receipt["equal_to_serial"] = check_parity(db, calls)
-        check_telemetry(db)
+        receipt["equal_to_serial"] = check_parity(db, calls, foreign)
+        if foreign:
+            check_recorded_files(db, directory)
+        else:
+            check_telemetry(db)
         assert check_passes(db) == live
         receipt["join_files_skipped"] = check_joins(db)
-        receipt["declined"] = check_declines(db)
+        receipt["declined"] = check_declines(db, foreign)
         receipt["bad_file_sqlstates"] = check_failures(
             db, objects, damage(directory / "f5.parquet"))
         receipt["server_limit_checked"] = check_server_limit(db)
@@ -491,10 +541,11 @@ def exercise(db, directory):
 
 
 if __name__ == "__main__":
-    db = f"helper_{os.getpid()}"
-    sql("postgres", f"CREATE DATABASE {db} TEMPLATE template0 ENCODING 'UTF8' LOCALE 'C'")
-    try:
-        with TemporaryDirectory() as directory:
-            exercise(db, Path(directory))
-    finally:
-        sql("postgres", f"DROP DATABASE IF EXISTS {db} WITH (FORCE)")
+    for foreign in (False, True):
+        db = f"helper_{os.getpid()}_{'foreign' if foreign else 'managed'}"
+        sql("postgres", f"CREATE DATABASE {db} TEMPLATE template0 ENCODING 'UTF8' LOCALE 'C'")
+        try:
+            with TemporaryDirectory() as directory:
+                exercise(db, Path(directory), foreign)
+        finally:
+            sql("postgres", f"DROP DATABASE IF EXISTS {db} WITH (FORCE)")

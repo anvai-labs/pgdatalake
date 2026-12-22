@@ -89,12 +89,15 @@ pub(crate) enum Pull<T> {
 pub(crate) struct PruningStats {
     pub(crate) files_skipped: u64,
     pub(crate) files_opened: u64,
+    /// Their sizes in the manifests, for the host's own accounting.
+    pub(crate) bytes_opened: u64,
     pub(crate) groups: RowGroupStats,
 }
 
 impl PruningStats {
-    fn opened(mut self, groups: RowGroupStats) -> Option<Self> {
+    fn opened(mut self, groups: RowGroupStats, bytes: u64) -> Option<Self> {
         self.files_opened += 1;
+        self.bytes_opened = self.bytes_opened.checked_add(bytes)?;
         self.groups.considered = self.groups.considered.checked_add(groups.considered)?;
         self.groups.pruned = self.groups.pruned.checked_add(groups.pruned)?;
         Some(self)
@@ -224,7 +227,7 @@ impl Shared {
     fn work(
         &self,
         index: usize,
-        run: &impl Fn(u64, bool, &dyn Fn(RowGroupStats), Sink<'_>) -> Result<(), UnitError>,
+        run: &impl Fn(u64, bool, &dyn Fn(RowGroupStats, u64), Sink<'_>) -> Result<(), UnitError>,
     ) -> Result<(), UnitError> {
         loop {
             let mut state = self.lock();
@@ -244,10 +247,10 @@ impl Shared {
             let continued = state.continued;
             drop(state);
             let was_opened = std::cell::Cell::new(false);
-            let opened = |groups| {
+            let opened = |groups, bytes| {
                 was_opened.set(true);
                 let mut state = self.lock();
-                state.pruning = state.pruning.and_then(|stats| stats.opened(groups));
+                state.pruning = state.pruning.and_then(|stats| stats.opened(groups, bytes));
                 state.opening -= 1;
                 self.changed.notify_all();
             };
@@ -329,7 +332,7 @@ impl ScanPool {
         token: ReadCancellation,
         limits: Limits,
         plan: Option<Arc<HelperPlan>>,
-        run: impl Fn(u64, bool, &dyn Fn(RowGroupStats), Sink<'_>) -> Result<(), UnitError>
+        run: impl Fn(u64, bool, &dyn Fn(RowGroupStats, u64), Sink<'_>) -> Result<(), UnitError>
             + Send
             + Sync
             + 'static,

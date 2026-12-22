@@ -93,11 +93,14 @@ next_task(LakehouseBatchSource *source)
 
 		/*
 		 * A probe that still owes its first row reads again without the
-		 * bounds: pruning must not pass for an empty table.
+		 * bounds: pruning must not pass for an empty table. A participant
+		 * cannot: the shared counter has no task left to give it.
 		 */
-		if (!lakehouse_join_filter_retry_unpruned(source->join,
-												  source->groups_pruned != 0))
+		if (source->claim != NULL ||
+			!lakehouse_join_filter_retry_unpruned(source->join,
+												  source->opens.groups_pruned != 0))
 			return false;
+		source->retried = true;
 		lakehouse_batch_source_rewind(source);
 		CHECK_FOR_INTERRUPTS();
 	}
@@ -124,11 +127,23 @@ lakehouse_batch_source_read_failed(uint64 task, const char *err)
 					err[0] != '\0' ? err : "unknown error")));
 }
 
+void
+lakehouse_batch_source_add_opens(LakehouseBatchSource *source,
+								 const LakehouseBatchOpens *added)
+{
+	source->opens.files += added->files;
+	source->opens.bytes += added->bytes;
+	source->opens.groups += added->groups;
+	source->opens.groups_pruned += added->groups_pruned;
+	if (source->observe != NULL)
+		source->observe(added);
+}
+
 static void
 open_task(LakehouseBatchSource *source)
 {
 	char		errbuf[1024] = {0};
-	uint64		pruned;
+	LakehouseBatchOpens opened = {.files = 1};
 
 	source->file = pg_datalake_scan_task_file(source->session, source->task);
 	source->rows = lakehouse_open_admitted_file(source->session, source->task,
@@ -137,10 +152,10 @@ open_task(LakehouseBatchSource *source)
 	CHECK_FOR_INTERRUPTS();
 	if (source->rows == NULL)
 		lakehouse_batch_source_open_failed(source, source->task, errbuf);
-	pruned = pg_datalake_rows_row_groups_pruned(source->rows);
-	if (source->opened != NULL)
-		source->opened(1, pg_datalake_rows_row_groups_total(source->rows), pruned);
-	source->groups_pruned += pruned;
+	opened.bytes = Max(pg_datalake_scan_task_size(source->session, source->task), 0);
+	opened.groups = pg_datalake_rows_row_groups_total(source->rows);
+	opened.groups_pruned = pg_datalake_rows_row_groups_pruned(source->rows);
+	lakehouse_batch_source_add_opens(source, &opened);
 }
 
 /*
@@ -182,6 +197,7 @@ next_provided(LakehouseBatchSource *source)
 				source->pass = LAKEHOUSE_PASS_NEW;
 				source->task = 0;
 				source->file = NULL;
+				source->retried = true;
 				break;
 		}
 	}

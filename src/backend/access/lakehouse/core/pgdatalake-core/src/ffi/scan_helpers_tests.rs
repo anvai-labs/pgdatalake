@@ -8,6 +8,7 @@ fn stats(id: u64) -> Option<(u64, u64, u64, u64)> {
     let mut out = PgDatalakeScanHelperStats {
         files_skipped: 1,
         files_opened: 2,
+        bytes_opened: 5,
         row_groups_total: 3,
         row_groups_pruned: 4,
     };

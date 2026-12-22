@@ -39,6 +39,15 @@ typedef struct LakehouseBatchProvider
 	void		(*stop) (LakehouseBatchSource *source);
 } LakehouseBatchProvider;
 
+/* Files a scan opened and the row groups in them. */
+typedef struct LakehouseBatchOpens
+{
+	uint64		files;
+	uint64		bytes;			/* file sizes in the table's manifests */
+	uint64		groups;
+	uint64		groups_pruned;	/* hidden by their statistics */
+} LakehouseBatchOpens;
+
 /* Who reads the current pass. */
 typedef enum LakehouseBatchPass
 {
@@ -63,8 +72,8 @@ struct LakehouseBatchSource
 	 */
 	uint64		(*claim) (void *claim_state);
 	void	   *claim_state;
-	/* Optional observer of opened files and their row groups. */
-	void		(*opened) (uint64 files, uint64 groups, uint64 pruned);
+	/* Optional observer of each addition to "opens". */
+	void		(*observe) (const LakehouseBatchOpens *added);
 
 	const LakehouseBatchProvider *provider; /* NULL: read in this process */
 	void	   *provider_state;
@@ -84,8 +93,9 @@ struct LakehouseBatchSource
 	PgDatalakeRowBatch batch;
 	bool		valid;
 
-	/* Row groups that statistics hid in the files opened so far. */
-	uint64		groups_pruned;
+	/* Totals over every pass. A rewind or a new session keeps them. */
+	LakehouseBatchOpens opens;
+	bool		retried;		/* a pass began again without the join bounds */
 };
 
 /* Read this session from its first task. No file may be open. */
@@ -93,6 +103,10 @@ extern void lakehouse_batch_source_bind(LakehouseBatchSource *source, ScanSessio
 
 /* The next batch with live rows, or false once no task is left. */
 extern bool lakehouse_batch_source_next(LakehouseBatchSource *source);
+
+/* Count files that were opened. For providers. */
+extern void lakehouse_batch_source_add_opens(LakehouseBatchSource *source,
+											 const LakehouseBatchOpens *added);
 
 /* A live cell of the current batch as text, valid until the next call. */
 extern const char *lakehouse_batch_source_cell_text(LakehouseBatchSource *source,

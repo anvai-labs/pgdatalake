@@ -477,6 +477,8 @@ pub unsafe extern "C" fn pg_datalake_scan_helpers_open(
 pub struct PgDatalakeScanHelperStats {
     pub files_skipped: u64,
     pub files_opened: u64,
+    /// Manifest sizes of those files.
+    pub bytes_opened: u64,
     pub row_groups_total: u64,
     pub row_groups_pruned: u64,
 }
@@ -513,6 +515,7 @@ pub unsafe extern "C" fn pg_datalake_scan_helpers_stats(
     out.write(PgDatalakeScanHelperStats {
         files_skipped: stats.files_skipped,
         files_opened: stats.files_opened,
+        bytes_opened: stats.bytes_opened,
         row_groups_total: stats.groups.considered,
         row_groups_pruned: stats.groups.pruned,
     });

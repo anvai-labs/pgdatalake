@@ -12,7 +12,8 @@ threads. The question is whether that beats PostgreSQL's parallel workers
 at the same CPU and memory, the first of
 [06j's measurements](06j-elastic-warehouse-execution.md#measurements-that-settle-the-open-choices).
 `lakehouse.scan_helpers` is 0 by default, so no scan uses helpers unless a
-session asks. Asked, an ordinary managed scan does. Foreign scans do not yet.
+session asks. Asked, an ordinary managed scan and a foreign scan both do. The
+stock extension has no helpers.
 
 | Part | State |
 |---|---|
@@ -21,7 +22,8 @@ session asks. Asked, an ordinary managed scan does. Foreign scans do not yet.
 | Credit for allocations under `lakehouse.memory_budget` (S4d to S4y and the slices after it) | On `lakehouse-dev`, tested. Budgeted scans still refuse helpers |
 | Shared queue and unordered delivery (S2, revised 2026-12-22) | On `lakehouse-dev`, tested |
 | [Managed scans](#managed-scans-on-helpers--2026-12-22) | Behind `lakehouse.scan_helpers`, off by default |
-| Foreign scans, then live counters, then reads through the instance cache | Not started |
+| [Foreign scans](#foreign-scans-on-helpers--2026-12-22) | Behind the same setting, in the fork only |
+| Live counters, then reads through the instance cache | Not started |
 | Comparison at SF10 | Not started |
 
 Three rules for the SQL integration, decided 2026-12-22:
@@ -108,6 +110,32 @@ every reason above except `capture-bound table` and `bound read`.
 The [parallel fixture](../../../src/test/lakehouse/fixtures/managed-parallel-check.py)
 holds a cursor open over uncommitted updates, across rescans and savepoint
 rollbacks. Helpers decline until the last update is rolled back, then start.
+
+## Foreign scans on helpers · 2026-12-22
+
+A serial foreign scan reads through the same source and asks the same
+provider. What the section above says about results, errors, late bounds,
+limits and `EXPLAIN` holds here too. These points differ:
+
+* Its reasons to decline are the shared ones. A foreign table has no staged
+  or uncommitted rows of its own.
+* An upper COUNT that must read rows opens its own session and stays in the
+  backend.
+* `EXPLAIN` and telemetry read the source's totals: files, their manifest
+  bytes, row groups and a pass that began again. The helpers report into the
+  same totals. For a statement that reads to its end the numbers equal a
+  serial scan's. One that stops early can count more, because its helpers had
+  opened files ahead.
+* The stock extension compiles the source without the provider. The setting
+  does not exist there.
+
+In a parallel plan each participant claims tasks from the shared counter. It
+never begins again without its bounds, because the counter has no task left
+to give it. The join filter asks for a second pass only of a serial probe,
+and the source refuses one to a participant as well.
+
+The [parity fixture](../../../src/test/lakehouse/fixtures/scan-helper-parity-check.py)
+runs its cases over a managed and a foreign table of the same files.
 
 ## Experiment · backend threads and PostgreSQL workers · 2026-12-13
 
@@ -212,8 +240,9 @@ the same snapshot and semantics are supported. Report unsupported cells.
 
 This section and the S1 to S4 sections below record each slice as it landed,
 most of them before any SQL scan could start a helper. What a scan does now is
-in [Managed scans on helpers](#managed-scans-on-helpers--2026-12-22), which
-wins where an older sentence differs. With `lakehouse.memory_budget` on no
+in [Managed scans on helpers](#managed-scans-on-helpers--2026-12-22) and
+[Foreign scans on helpers](#foreign-scans-on-helpers--2026-12-22), which win
+where an older sentence differs. With `lakehouse.memory_budget` on no
 scan starts a helper, so the funding rules below still wait for a caller.
 
 The [reader tests](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/scan_helpers.rs)
@@ -255,7 +284,7 @@ the helper. The receiving thread builds its own SQL views from them.
 Admission replaces the root's host probe before any helper open and
 removes the task probe. The same Rust token covers the root, storage I/O
 and the checks around each pull. An
-[ordinary managed scan](#managed-scans-on-helpers--2026-12-22) has no such
+ordinary managed or foreign scan has no such
 root: each file open attaches the token. It qualifies through its own read
 authority. A read with a root qualifies only through direct managed
 preparation, which only tests request. Recorded replay is identified at
@@ -333,8 +362,9 @@ admission and the foreign function interface.
 
 The [host ABI](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/ffi/scan_helpers.rs)
 exports the helper operations. A Rust test sets the direct admission flag.
-[An ordinary managed scan](#managed-scans-on-helpers--2026-12-22)
-is admitted without it, by its own unscoped read authority. Neither replay
+An ordinary [managed](#managed-scans-on-helpers--2026-12-22) or
+[foreign](#foreign-scans-on-helpers--2026-12-22) scan is admitted without it,
+by its own unscoped read authority. Neither replay
 nor a worker import inherits the flag.
 
 * `pg_datalake_scan_helpers_begin` takes a live session, projection names
@@ -374,7 +404,7 @@ cover a probe interrupting a held GET, stream errors, ownership after
 session drop, file positions, nulls, duplicates, empty projections,
 binary spans, timestamp and decimal conversion, stale handles and
 repeated stops. These entry points alone do not provide a backend exit hook
-or file-open permits. S4a and S4c add them.
+or file-open permits. S4b and S4c add them.
 
 ### Unix thread startup and exit cleanup (S4a)
 
@@ -407,8 +437,9 @@ below cover PostgreSQL signal delivery, fork boundaries and the exit callback.
 
 ### PostgreSQL helper admission (S4b)
 
-The fork registers two settings. [An ordinary managed scan](#managed-scans-on-helpers--2026-12-22)
-and the backend fixtures request permits. Foreign scans do not.
+The fork registers two settings. An
+[ordinary managed scan](#managed-scans-on-helpers--2026-12-22), a [foreign scan](#foreign-scans-on-helpers--2026-12-22) and the backend
+fixtures request permits.
 
 | Setting | Scope | Default | Range |
 |---|---|---|---|
@@ -451,7 +482,7 @@ This tests PostgreSQL permit ownership.
 ### File opens and outstanding helper requests (S4c)
 
 The [backend pull loop](../../../src/backend/access/lakehouse/reader_admission.c)
-is available to the fork. The managed scan and the fixtures use it. The
+is available to the fork. Both scans and the fixtures use it. The
 backend owns the CPU grant for the scan. It acquires file-open permits
 only when the pool asks and releases them before returning a batch.
 
@@ -813,9 +844,9 @@ another grant. Copy the snapshot while the handle is live, then stop and
 join before changing any scan state. A failed stop keeps the grant for
 cleanup. Check interrupts before applying the snapshot. Missing counters
 or overflow fail the scan without adding partial totals. On early close,
-read failure or rescan, use release alone. The managed scan first adds what a
-live snapshot shows of files opened and skipped, and tells finish what it
-has added. Never use a partial snapshot as evidence for a retry.
+read failure or rescan, use release alone. A SQL scan first adds what a
+live snapshot shows of files opened and skipped. It tells finish which skipped
+files it has added, and keeps its own total of opened ones. Never use a partial snapshot as evidence for a retry.
 
 The [join filter](../../../src/backend/access/lakehouse/join_filter.c)
 still decides whether the probe owes a first slot and needs another pass.
@@ -848,8 +879,9 @@ state across pulls and rescans. For a local run, clear `parallelModeNeeded`
 only on a shallow copy of the statement header in the query context.
 Restore the `QueryDesc` pointer even on error. The executor state and
 recursive executions of the same cached plan retain the original flag.
-Capture alone opens no file and reserves no helpers. The managed scan passes
-that saved decision at first demand.
+Capture alone opens no file and reserves no helpers. The scan passes that
+saved decision at first demand. A foreign scan makes the same decision when it
+begins.
 
 The [permit check](../../../src/backend/access/lakehouse/scan_helper_admission.c)
 accepts only an explicitly serial classification. A missing statement or
@@ -1037,9 +1069,10 @@ A statement handle belongs to an unbound scan. Reject an inconsistent
 combination with a bound root before it can fall back to a new open.
 
 This check granted no new eligibility. The [managed scan](#managed-scans-on-helpers--2026-12-22)
-later qualified by its own rule. Worker imports, recorded reads and the FDW
-remain ineligible. An instance cache client still prevents helper setup, as
-do a static grant and an existing cancellation token on a bound root.
+and the [foreign scan](#foreign-scans-on-helpers--2026-12-22) later qualified
+by their own rule. Worker imports and recorded reads remain ineligible. An
+instance cache client still prevents helper setup, as do a static grant and an
+existing cancellation token on a bound root.
 
 ### Check grants on resume and fund per-file projection references (S4u)
 
@@ -1075,7 +1108,7 @@ before reporting a successful open. Empty projections need no debit.
 The tests distinguish exact funding from one byte short, including
 duplicates, overflow and cancellation.
 
-The fixture supplies simulated authority. An ordinary managed scan was
+The fixture supplies simulated authority. A SQL scan was
 authorized before it began, as in a serial read. No funded real plan becomes
 eligible here. Retained cursor names and
 indices, plan and parser storage, decoded input and decoder scratch still
@@ -1099,7 +1132,7 @@ the grant and cleanup callback without resetting either scan state.
 On a successful stop check interrupts, rescan the optional parent join
 filter, then rewind the retained session's file-open state. Before first
 demand there may be no session to rewind. A partial snapshot counts only the
-files opened and skipped so far. It never decides the next pass.
+files opened, their row groups and the files skipped so far. It never decides the next pass.
 The caller resets its own slot and task position. New demand requires
 another authorization check and a fresh grant before any file opens.
 
@@ -1121,15 +1154,14 @@ active binding or clearing the session hint. On refusal, raise an error
 with the binding and old handle intact for cleanup. The live fixture
 observes zero clears on refusal, then one clear on the correct session
 after the old grant is gone. A second, suspended portal keeps its own
-workers and cursor. The managed scan supplies this callback too.
+workers and cursor. Both SQL scans supply this callback too.
 The probe owner still decides when it is safe to rewind. This check
 does not authorize restarting after visible output or cover shared
 parallel hash state.
 
-These checks exercise a private helper pass. In SQL the
-[managed scan](#managed-scans-on-helpers--2026-12-22) owns the session, slot
-and task state, and retires every affected probe when a shared join build
-changes.
+These checks exercise a private helper pass. In SQL each
+scan owns its session, slot and task state, and retires every affected probe
+when a shared join build changes.
 
 ### Keep projection credit through cursor drop (S4v)
 

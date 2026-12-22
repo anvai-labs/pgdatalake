@@ -582,8 +582,12 @@ fn group_overflow_invalidates_observation() {
         considered: u64::MAX,
         pruned: 1,
     };
-    let stats = PruningStats::default().opened(groups).unwrap();
-    assert!(stats.opened(groups).is_none());
+    let stats = PruningStats::default().opened(groups, 0).unwrap();
+    assert!(stats.opened(groups, 0).is_none());
+    let stats = PruningStats::default()
+        .opened(RowGroupStats::default(), u64::MAX)
+        .unwrap();
+    assert!(stats.opened(RowGroupStats::default(), 1).is_none());
 }
 
 #[test]
@@ -827,7 +831,7 @@ fn permitted(
             // A file continues a scan once a row is out. Before that the
             // files run one at a time, so no other can emit in between.
             assert_eq!(continued, row_out.load(Ordering::SeqCst));
-            opened(RowGroupStats::default());
+            opened(RowGroupStats::default(), 0);
             run(file, &mut |batch| {
                 row_out.store(true, Ordering::SeqCst);
                 emit(batch)

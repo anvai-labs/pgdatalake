@@ -172,6 +172,12 @@ pg_datalake_rows_close(RowsHandle *rows)
 	note("close%d ", (int) rows->task);
 }
 
+int64_t
+pg_datalake_scan_task_size(struct ScanSession *session, uint64_t idx)
+{
+	return 100;
+}
+
 uint64_t
 pg_datalake_rows_row_groups_pruned(RowsHandle *rows)
 {
@@ -302,9 +308,10 @@ static const LakehouseBatchProvider provider = {
 static LakehouseFileOpen file_open;
 
 static void
-observe(uint64 files, uint64 groups, uint64 pruned)
+observe(const LakehouseBatchOpens *added)
 {
-	assert(files == 1 && pruned == groups_hidden && groups == pruned + 1);
+	assert(added->files == 1 && added->bytes == 100);
+	assert(added->groups_pruned == groups_hidden && added->groups == groups_hidden + 1);
 	for (int i = 0; i < TASKS; i++)
 		if (readers[i].open)
 			note("seen%d ", i);
@@ -321,7 +328,7 @@ static LakehouseBatchSource
 start(void)
 {
 	LakehouseBatchSource source = {
-		.projection = "[\"v\"]", .file_open = &file_open, .opened = observe
+		.projection = "[\"v\"]", .file_open = &file_open, .observe = observe
 	};
 
 	calls[0] = '\0';
@@ -406,22 +413,32 @@ main(void)
 	drain(&source);
 	expect("open1 seen1 1:0 close1 open3 seen3 3:0 close3 ");
 	assert(next_claim == TASKS + 1);
+	/* It never asks to read again: the counter has nothing left for it. */
+	source = start();
+	source.claim = claim;
+	source.claim_state = &next_claim;
+	dropped = 0xf;
+	retries = 1;
+	drain(&source);
+	expect("");
+	assert(retries == 1 && !source.retried && next_claim == TASKS + 1);
 
 	/* A probe that got no row reads the whole table again, once. */
 	source = start();
 	dropped = 0xf;
 	retries = 1;
 	drain(&source);
-	assert(!saw_pruned);
+	assert(!saw_pruned && source.retried && source.opens.files == TASKS);
 	expect("rewind open0 seen0 0:0 close0 open1 seen1 1:0 close1 open2 seen2 2:0 close2 "
 		   "open3 seen3 3:0 close3 ");
 	/* Hidden row groups count as pruning too, and a rewind keeps the count. */
 	source = start();
 	groups_hidden = 2;
 	drain(&source);
-	assert(saw_pruned && source.groups_pruned == 8);
+	assert(saw_pruned && source.opens.groups_pruned == 8 && !source.retried);
+	assert(source.opens.files == TASKS && source.opens.bytes == 100 * TASKS);
 	lakehouse_batch_source_rewind(&source);
-	assert(source.groups_pruned == 8);
+	assert(source.opens.groups_pruned == 8);
 
 	/* An open failure names the task and file and leaves nothing open. */
 	source = start();

@@ -242,7 +242,7 @@ in that directory is authoritative. In outline:
   plugs") describes their plugs into the join filter.
 - `batch_source.c` decides which file a scan reads next, opens it and returns
   its batches, and it reports open and read failures. It names no face. The
-  managed scan reads through it. The foreign scan still has its own loop.
+  managed and the foreign scan both read through it.
   `helper_source.c` is an optional provider behind it that decodes on CPU
   helper threads. The scan above does not know which one served a batch.
 - `agg_pullup.c`, `count_exists.c`, `reader_quals.c`, `cte_pivot.c`,

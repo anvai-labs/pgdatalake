@@ -135,14 +135,14 @@ impl HelperPlan {
         file: u64,
         emit: impl FnMut(FileBatch) -> Result<(), UnitError>,
     ) -> Result<(), UnitError> {
-        self.run_admitted(file, false, |_| {}, emit)
+        self.run_admitted(file, false, |_, _| {}, emit)
     }
 
     pub(super) fn run_admitted(
         &self,
         file: u64,
         continued: bool,
-        opened: impl FnOnce(RowGroupStats),
+        opened: impl FnOnce(RowGroupStats, u64),
         mut emit: impl FnMut(FileBatch) -> Result<(), UnitError>,
     ) -> Result<(), UnitError> {
         // The cursor is local to the unwind boundary and is never resumed.
@@ -163,10 +163,11 @@ impl HelperPlan {
                 projection.extend(self.projection.iter().map(String::as_str));
                 self.read.open_task(file, &projection, options)?
             };
-            opened(RowGroupStats {
+            let groups = RowGroupStats {
                 considered: rows.row_groups_total as u64,
                 pruned: rows.row_groups_pruned as u64,
-            });
+            };
+            opened(groups, self.read.task_bytes(file));
             loop {
                 self.token.check()?;
                 let batch = rows.next_file_batch(file)?;
@@ -270,7 +271,7 @@ mod tests {
             let failed = plan.run_admitted(
                 0,
                 false,
-                |_| {
+                |_, _| {
                     available = Some(credit.free());
                     panic!("abort after open");
                 },
@@ -285,7 +286,7 @@ mod tests {
                 plan.run_admitted(
                     0,
                     false,
-                    |_| {
+                    |_, _| {
                         opened = Some(credit.free());
                         plan.token().cancel();
                     },
