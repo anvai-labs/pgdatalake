@@ -1,0 +1,43 @@
+/*
+ * helper_source.h — read a batch source's files on CPU helper threads.
+ *
+ * The provider behind lakehouse.scan_helpers. It decides at the first demand
+ * of a pass whether helpers may read it, pulls their batches on the backend's
+ * thread, and ends them on every exit. A scan it declines is read by its own
+ * process, and "declined" says why.
+ */
+#ifndef LAKEHOUSE_HELPER_SOURCE_H
+#define LAKEHOUSE_HELPER_SOURCE_H
+
+#include "batch_source.h"
+#include "scan_helper_admission.h"
+
+/* Zero-initialize in memory that lives as long as "owner". */
+typedef struct LakehouseHelperSource
+{
+	LakehouseHelperPlan plan;
+	MemoryContext owner;		/* the scan's context: its reset stops them */
+
+	/* The face's own reason to refuse this pass, or NULL. */
+	const char *(*refuse) (void *refuse_state);
+	void	   *refuse_state;
+
+	LakehouseHelperGrant grant;
+	LakehouseHelperPass running;
+	bool		bounds_final;	/* the pass has every join bound it can get */
+	uint64		files_opened;	/* of the running pass */
+	uint64		groups_considered;
+	uint64		groups_pruned;
+	PgDatalakeScanHelperStats reported; /* of it, to the source's observer */
+
+	/* For EXPLAIN. */
+	int			requested;		/* by the latest pass */
+	int			started;		/* the most any pass had */
+	const char *declined;		/* why the latest pass had none, or NULL */
+} LakehouseHelperSource;
+
+/* Let helpers read this source when the setting asks for them. */
+extern void lakehouse_helper_source_attach(LakehouseBatchSource *source,
+										   LakehouseHelperSource *helpers);
+
+#endif							/* LAKEHOUSE_HELPER_SOURCE_H */

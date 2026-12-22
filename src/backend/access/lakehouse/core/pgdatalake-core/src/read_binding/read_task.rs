@@ -47,8 +47,8 @@ struct ReadInventory {
 /// The file inventory and delete membership for one authorized scan.
 /// Task indexes refer only to this plan; each open has its own decoder and windows.
 pub(crate) struct PreparedReadPlan {
-    // Only direct managed admission in tests sets this. Keep production
-    // admission closed until the backend safety gates in 21a are met.
+    // Only tests set this, to admit a bound read. An ordinary managed scan
+    // is admitted by `helper_refusal` without it (module 06m).
     // Never export eligibility to workers.
     #[cfg(feature = "host-integration")]
     pub(super) direct_managed: bool,
@@ -185,53 +185,70 @@ impl PreparedReadPlan {
         Ok(prepared)
     }
 
+    /// Why helpers may not decode this read, or `None` when they may.
     /// Check the original admission before any host input preparation.
-    /// A statement handle belongs to an unbound scan. Pairing it with
-    /// a bound root would silently switch to independent object opens.
+    ///
+    /// An ordinary read opens each file on its own or through a clone of the
+    /// statement's handle, and a helper does the same. Its reads would skip
+    /// the instance cache, so a read that this cache serves keeps to its own
+    /// process. A bound root stays refused outside the fixtures, and a
+    /// statement handle under one would silently switch to independent
+    /// object opens.
     #[cfg(feature = "host-integration")]
-    pub(crate) fn permits_helpers(&self) -> bool {
-        self.direct_managed
-            && !self.static_data_grant
-            && self.instance.is_none()
-            && matches!(
-                self.authority,
-                ReadAuthority::PerOpen | ReadAuthority::Scan { .. }
-            )
-            && self.scope.as_ref().is_some_and(|scope| {
-                scope.recorded_cache.is_none()
+    pub(crate) fn helper_refusal(&self) -> Option<&'static std::ffi::CStr> {
+        // Without an address the client only names a catalog partition.
+        if self
+            .instance
+            .as_ref()
+            .is_some_and(crate::reuse::ranges::Client::available)
+        {
+            return Some(c"instance cache");
+        }
+        let permitted = match &self.scope {
+            None => !matches!(self.authority, ReadAuthority::Scan { .. }),
+            Some(scope) => {
+                self.direct_managed
+                    && !self.static_data_grant
+                    && !matches!(self.authority, ReadAuthority::Shared { .. })
+                    && scope.recorded_cache.is_none()
                     && !matches!(
                         scope.root.interrupt,
                         Some(crate::storage::ReadInterrupt::Token(_))
                     )
-            })
+            }
+        };
+        (!permitted).then_some(c"bound read")
     }
 
-    /// The root checks for interrupts before the task can attach its token.
-    /// Replace the admission probe here, while still on the admitting thread.
+    /// A bound root checks for interrupts before the task can attach its
+    /// token. Replace the admission probe here, while still on the admitting
+    /// thread. An ordinary read has no root: each open attaches the token.
     #[cfg(feature = "host-integration")]
     pub(crate) fn helper_read(&self, token: &ReadCancellation) -> Option<Self> {
         use crate::storage::ReadInterrupt;
 
-        if !self.permits_helpers() {
+        if self.helper_refusal().is_some() {
             return None;
         }
-        let scope = self.scope.as_ref()?;
         // Keep the caller available for serial fallback. The two roots can
         // be interrupted independently while indexing the same files.
-        let mut root = scope.root.clone();
-        root.interrupt = Some(ReadInterrupt::Token(token.clone()));
-        Some(Self {
-            direct_managed: false,
-            inventory: Arc::clone(&self.inventory),
-            schema: self.schema.clone(),
-            scope: Some(TaskScope {
+        let scope = self.scope.as_ref().map(|scope| {
+            let mut root = scope.root.clone();
+            root.interrupt = Some(ReadInterrupt::Token(token.clone()));
+            TaskScope {
                 recorded_cache: None,
                 root,
                 field_mode: scope.field_mode,
                 fields: scope.fields.clone(),
                 absent: scope.absent.clone(),
                 dropped: scope.dropped.clone(),
-            }),
+            }
+        });
+        Some(Self {
+            direct_managed: false,
+            inventory: Arc::clone(&self.inventory),
+            schema: self.schema.clone(),
+            scope,
             s3: self.s3.clone(),
             predicate: self.predicate.clone(),
             guarded_row_groups: self.guarded_row_groups.clone(),
@@ -1141,6 +1158,70 @@ mod v3_position_tests {
             .unwrap()
             .2;
         leader.with_static_data_grant(true)
+    }
+
+    #[test]
+    fn an_ordinary_read_lends_helpers_its_statement_handle_but_no_cache() {
+        use crate::storage::test_remote_opens;
+        let mut read = worker_range_leader();
+        // The client a scan captures when the instance cache is on.
+        crate::reuse::ranges::instance::attach_catalog(
+            Some("helper-test".into()),
+            [1, 2, 3, 4],
+            [b"route"; 4],
+        );
+        read.set_instance();
+        crate::reuse::ranges::instance::attach_catalog(None, [0; 4], [b""; 4]);
+        assert_eq!(read.helper_refusal(), Some(c"instance cache"));
+        assert!(read.helper_read(&ReadCancellation::default()).is_none());
+        // Switched off, the capture still names the catalog but no server.
+        crate::reuse::ranges::instance::attach_catalog(None, [1, 2, 3, 4], [b"route"; 4]);
+        read.set_instance();
+        crate::reuse::ranges::instance::attach_catalog(None, [0; 4], [b""; 4]);
+        assert!(read.instance.is_some());
+        assert_eq!(read.helper_refusal(), None);
+
+        let token = ReadCancellation::default();
+        let helper = read.helper_read(&token).unwrap();
+        assert!(Arc::ptr_eq(&read.inventory, &helper.inventory));
+        // Without the grant the open binds no range cache of the thread.
+        assert!(!helper.static_data_grant && helper.instance.is_none());
+        std::thread::spawn(move || {
+            let before = test_remote_opens();
+            let (io, _) = helper
+                .authority
+                .open(PLAIN, Some(&helper.s3), None)
+                .unwrap();
+            assert!(read.authority.owns_statement_handle(&io));
+            assert_eq!(test_remote_opens(), before);
+            // The caller's handle keeps its own interrupt, which is none.
+            assert!(io.read_interrupt().is_none());
+            token.cancel();
+            let options = ReadTaskOptions {
+                cancellation: Some(&token),
+                ..Default::default()
+            };
+            assert!(matches!(
+                interrupt_io(io, options).read_interrupt().unwrap().check(),
+                Err(StorageError::ReadInterrupted)
+            ));
+        })
+        .join()
+        .unwrap();
+    }
+
+    #[test]
+    fn helpers_refuse_a_bound_read_and_a_scan_handle_without_its_root() {
+        assert_eq!(plan().helper_refusal(), None, "an open per object");
+        let bound = scoped_plan(AbsentFields::default());
+        assert_eq!(bound.helper_refusal(), Some(c"bound read"));
+        let mut rootless = worker_range_leader();
+        let ReadAuthority::Shared { handle, .. } = rootless.authority else {
+            panic!("no statement handle");
+        };
+        rootless.authority = ReadAuthority::Scan { handle };
+        rootless.instance = None;
+        assert_eq!(rootless.helper_refusal(), Some(c"bound read"));
     }
 
     #[test]

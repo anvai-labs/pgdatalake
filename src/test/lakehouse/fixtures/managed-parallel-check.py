@@ -282,6 +282,62 @@ def check_cursor_identity(db, headers):
         run("ROLLBACK")
 
 
+def check_cursor_overlay(db, calls, route, total):
+    """A matched pair of updates changes neither COUNT nor SUM."""
+    last = total - 1
+    # The correlated LIMIT forces each FETCH to rescan the same managed
+    # descriptor. Check the changed keys themselves, including both files.
+    query = f"""
+        SELECT k, s.* FROM (VALUES (1), (2)) v(k) CROSS JOIN LATERAL (
+            SELECT count(*), sum(score),
+                   array_agg(score ORDER BY score)
+                       FILTER (WHERE score IN (-1, 0, 1, {last}, {total}))
+            FROM events LIMIT v.k
+        ) s"""
+    login = import_module("scoped-read-check").login
+    with login(db, os.environ["PGUSER"]) as run:
+        run("BEGIN")
+        # Zero workers would refuse helpers too. Price workers out instead.
+        run("SET LOCAL parallel_setup_cost = 1e12; SET LOCAL lakehouse.scan_helpers = 2; "
+            "SET LOCAL lakehouse.instance_cache = off; "
+            "SET LOCAL lakehouse.stats_source = recorded; "
+            "SET LOCAL lakehouse.reuse_scope = off; SET LOCAL lakehouse.cross_execution_cache = 0")
+        run("SAVEPOINT outer_write")
+        run("UPDATE events SET score = -1 WHERE score = 0")
+        run("SAVEPOINT inner_write")
+        run(f"UPDATE events SET score = {total} WHERE score = {last}")
+        for changed, keys, adjustment in (
+                ("both", f"{{-1,1,{total}}}", 0),
+                ("outer", f"{{-1,1,{last}}}", -1),
+                ("none", f"{{0,1,{last}}}", 0)):
+            plan = run("EXPLAIN (COSTS OFF) " + query)
+            assert sum("LakehouseManagedScan" in line for line in plan) == 1, plan
+            plan = "\n".join(run("EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF) " + query))
+            if changed == "none":
+                assert "Lakehouse Helpers Started: 2" in plan, plan
+            else:
+                assert "Lakehouse Helpers Started: 0" in plan, plan
+                assert "Lakehouse Helpers Declined: uncommitted changes" in plan, plan
+            before = len(calls)
+            run("DECLARE c NO SCROLL CURSOR FOR " + query)
+            assert len(calls) == before, "cursor opened before first demand"
+            for k in (1, 2):
+                before = len(calls)
+                rows = run("FETCH 1 FROM c")
+                expected = f"{k}|{total}|{total * last // 2 + adjustment}|{keys}"
+                assert rows == [expected], (changed, k, rows, expected)
+                requests = calls[before:]
+                assert any(m == "GET" and p.endswith(".parquet") for m, p in requests), requests
+                assert requests.count(("GET", route)) == (k == 1), requests
+            assert not run("FETCH ALL FROM c")
+            run("CLOSE c")
+            if changed == "both":
+                run("ROLLBACK TO inner_write")
+            elif changed == "outer":
+                run("ROLLBACK TO outer_write")
+        run("ROLLBACK")
+
+
 def exercise(db, directory):
     table_uuid = uuid4()
     location = f"s3://warehouse/{db}"
@@ -319,6 +375,8 @@ def exercise(db, directory):
 
         check_cursor_identity(db, auth_headers)
         receipt["cursor_checked_role_across_rescan"] = True
+        check_cursor_overlay(db, calls, route, total)
+        receipt["cursor_overlay_across_rescan_and_rollback"] = True
 
         from scan_parallelism import check_budget
         if not check_budget(db, SCAN, serial):

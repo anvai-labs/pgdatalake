@@ -121,6 +121,15 @@ struct State {
     // the free space keeps its turn against later narrow ones.
     turns: VecDeque<usize>,
     failure: Option<UnitError>,
+    // Set with the failure when one file caused it.
+    failed: Option<FailedFile>,
+}
+
+/// The file a pool stopped at, and whether it had been opened.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct FailedFile {
+    pub(crate) file: u64,
+    pub(crate) opened: bool,
 }
 
 struct Shared {
@@ -155,10 +164,11 @@ impl Shared {
             .0
     }
 
-    fn fail(&self, error: UnitError) {
+    fn fail(&self, error: UnitError, failed: Option<FailedFile>) {
         let mut state = self.lock();
         if !self.token.is_cancelled() {
             state.failure = Some(error);
+            state.failed = failed;
             self.token.cancel();
         }
         self.changed.notify_all();
@@ -233,15 +243,25 @@ impl Shared {
             state.running += 1;
             let continued = state.continued;
             drop(state);
+            let was_opened = std::cell::Cell::new(false);
             let opened = |groups| {
+                was_opened.set(true);
                 let mut state = self.lock();
                 state.pruning = state.pruning.and_then(|stats| stats.opened(groups));
                 state.opening -= 1;
                 self.changed.notify_all();
             };
-            run(file as u64, continued, &opened, &mut |batch| {
+            let result = run(file as u64, continued, &opened, &mut |batch| {
                 self.send(index, batch)
-            })?;
+            });
+            if let Err(error) = result {
+                let failed = FailedFile {
+                    file: file as u64,
+                    opened: was_opened.get(),
+                };
+                self.fail(error, Some(failed));
+                return Err(UnitError::Cancelled);
+            }
             self.lock().running -= 1;
             self.changed.notify_all();
         }
@@ -362,6 +382,7 @@ impl ScanPool {
                 bytes: 0,
                 turns: VecDeque::new(),
                 failure: None,
+                failed: None,
             }),
             changed: Condvar::new(),
             token,
@@ -392,7 +413,7 @@ impl ScanPool {
                     shared.work(index, run.as_ref())
                 }));
                 if let Err(error) = result.unwrap_or(Err(UnitError::Panicked)) {
-                    shared.fail(error);
+                    shared.fail(error, None);
                 }
             };
             // On partial startup the local pool's Drop joins the earlier threads.
@@ -426,6 +447,18 @@ impl ScanPool {
     fn fail(&mut self, error: UnitError) -> UnitError {
         self.stop();
         self.shared.lock().failure.take().unwrap_or(error)
+    }
+
+    /// Apply the caller's present join bounds to the files not opened yet.
+    pub(crate) fn narrow(&self, join: Option<&crate::scan::ScanPredicate>) {
+        if let Some(plan) = &self.plan {
+            plan.narrow(join);
+        }
+    }
+
+    /// The file whose failure ended the pool, if one did.
+    pub(crate) fn failed_file(&self) -> Option<FailedFile> {
+        self.shared.lock().failed
     }
 
     /// How many files may be in progress at once.
@@ -611,7 +644,7 @@ impl ScanPool {
     fn join(&mut self) {
         for handle in self.handles.drain(..) {
             if handle.join().is_err() {
-                self.shared.fail(UnitError::Panicked);
+                self.shared.fail(UnitError::Panicked, None);
             }
         }
         self.caller = None;

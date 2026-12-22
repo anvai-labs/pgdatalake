@@ -2232,6 +2232,7 @@ typedef struct LakehouseTableScanDescData
 	ScanSession *session;
 	/* Which file is read, its handle and the current batch. */
 	LakehouseBatchSource source;
+	LakehouseHelperSource helpers;	/* attached for a CustomScan only */
 	LakehouseFileOpen file_open;
 	MemoryContextCallback cleanup;
 	dlist_node	origin_node;
@@ -2983,6 +2984,49 @@ lakehouse_scan_set_claim(TableScanDesc bscan, pg_atomic_uint32 *claim_next)
 
 	source->claim = claim_next != NULL ? claim_shared_task : NULL;
 	source->claim_state = claim_next;
+}
+
+/*
+ * Rows that only this backend knows keep the scan in it: the rule of a
+ * parallel scan, asked again at every pass because a cursor can meet rows
+ * written after it opened.
+ */
+static const char *
+refuse_helpers(void *arg)
+{
+	LakehouseTableScanDesc scan = arg;
+
+	if (scan->capture_bound)
+		return "capture-bound table";
+	if (scan->staged_lazy)
+		return "staged table";
+	if (!lakehouse_scan_parallel_capable(&scan->rs_base))
+		return "uncommitted changes";
+	return NULL;
+}
+
+void
+lakehouse_scan_offer_helpers(TableScanDesc bscan, LakehouseHelperPlan plan)
+{
+	LakehouseTableScanDesc scan = (LakehouseTableScanDesc) bscan;
+
+	scan->helpers.plan = plan;
+	scan->helpers.owner = GetMemoryChunkContext(scan);
+	scan->helpers.refuse = refuse_helpers;
+	scan->helpers.refuse_state = scan;
+	lakehouse_helper_source_attach(&scan->source, &scan->helpers);
+}
+
+void
+lakehouse_scan_stop_helpers(TableScanDesc bscan)
+{
+	lakehouse_batch_source_stop_provider(&((LakehouseTableScanDesc) bscan)->source);
+}
+
+const LakehouseHelperSource *
+lakehouse_scan_helper_source(TableScanDesc bscan)
+{
+	return &((LakehouseTableScanDesc) bscan)->helpers;
 }
 
 void

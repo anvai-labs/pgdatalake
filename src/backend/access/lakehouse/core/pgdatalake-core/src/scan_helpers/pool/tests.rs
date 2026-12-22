@@ -215,6 +215,12 @@ fn a_later_failure_or_panic_interrupts_a_full_earlier_queue() {
         }
         assert!(pool.handles.is_empty());
         assert!(pool.next().unwrap().is_none());
+        // A panic of the worker itself names no file.
+        let failed = (!panic).then_some(super::FailedFile {
+            file: 1,
+            opened: false,
+        });
+        assert_eq!(pool.failed_file(), failed);
     }
 }
 

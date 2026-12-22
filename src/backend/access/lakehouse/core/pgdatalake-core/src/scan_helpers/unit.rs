@@ -8,6 +8,7 @@ use crate::scan::ScanPredicate;
 use crate::storage::{ReadCancellation, StorageError};
 use arrow::record_batch::RecordBatch;
 use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::sync::{Arc, Mutex};
 
 /// Preserve physical row numbers. Only `live_idx` is eligible for delivery.
 /// These arrays own their buffers, including binary values. No `BatchSpan`
@@ -53,7 +54,9 @@ pub(crate) struct HelperPlan {
     read: PreparedReadPlan,
     pub(super) projection: Vec<String>,
     options: ReadTaskOptions<'static>,
-    join: Option<ScanPredicate>,
+    // A hash join can take its first probe row before it has built the side
+    // that bounds the rest. Files opened later read under the later bounds.
+    join: Mutex<Option<Arc<ScanPredicate>>>,
     token: ReadCancellation,
 }
 
@@ -87,7 +90,7 @@ impl HelperPlan {
         Some(Self {
             read: read.helper_read(&token)?,
             projection,
-            join: options.join_predicate.cloned(),
+            join: Mutex::new(options.join_predicate.cloned().map(Arc::new)),
             options: ReadTaskOptions {
                 interrupt: None,
                 cancellation: None,
@@ -107,7 +110,23 @@ impl HelperPlan {
     }
 
     pub(super) fn keeps_task(&self, index: usize) -> bool {
-        self.read.join_keeps_task(index, self.join.as_ref())
+        self.read.join_keeps_task(index, self.join().as_deref())
+    }
+
+    fn join(&self) -> Option<Arc<ScanPredicate>> {
+        self.join
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Bound the files that are not open yet. One already open is read in
+    /// full, as the serial reader does.
+    pub(super) fn narrow(&self, join: Option<&ScanPredicate>) {
+        *self
+            .join
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = join.cloned().map(Arc::new);
     }
 
     #[cfg(test)]
@@ -129,10 +148,11 @@ impl HelperPlan {
         // The cursor is local to the unwind boundary and is never resumed.
         catch_unwind(AssertUnwindSafe(|| {
             self.token.check()?;
+            let join = self.join();
             let options = ReadTaskOptions {
                 cancellation: Some(&self.token),
                 continued_file: continued || self.options.continued_file,
-                join_predicate: self.join.as_ref(),
+                join_predicate: join.as_deref(),
                 ..self.options
             };
             let mut rows = {

@@ -243,6 +243,8 @@ in that directory is authoritative. In outline:
 - `batch_source.c` decides which file a scan reads next, opens it and returns
   its batches, and it reports open and read failures. It names no face. The
   managed scan reads through it. The foreign scan still has its own loop.
+  `helper_source.c` is an optional provider behind it that decodes on CPU
+  helper threads. The scan above does not know which one served a batch.
 - `agg_pullup.c`, `count_exists.c`, `reader_quals.c`, `cte_pivot.c`,
   `grouped_membership.c` and `planner_rewrites.c` are the planner rewrites.
 

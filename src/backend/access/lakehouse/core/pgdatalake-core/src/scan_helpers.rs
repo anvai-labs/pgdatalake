@@ -1,4 +1,4 @@
-//! Thread experiment in module 21a. Only Rust tests start helpers.
+//! Bounded decoder threads for one scan (module 06m).
 
 mod output;
 pub(crate) use output::OutputBatch;
