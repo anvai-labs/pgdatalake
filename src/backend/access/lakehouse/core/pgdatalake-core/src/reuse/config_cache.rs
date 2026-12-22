@@ -147,6 +147,7 @@ mod tests {
         counted, table_objects, Answer, Origin, DEFAULT_KEY, DEFAULT_ROUTE, DEFAULT_WAREHOUSE,
         METADATA,
     };
+    use crate::storage::StorageError;
 
     fn catalog(config: u64, load_table: u64) -> RequestCounters {
         RequestCounters {
@@ -340,6 +341,33 @@ mod tests {
         }
     }
 
+    // CatalogClient::load wraps the REST error in StorageError::Config.
+    // Compare the complete missing-table answer, including its route.
+    fn reports_missing_table(error: &StorageError, endpoint: &str) -> bool {
+        let expected = crate::catalog::rest::RestError::NotFound(format!(
+            "GET {endpoint}{DEFAULT_ROUTE} -> {}",
+            reqwest::StatusCode::NOT_FOUND
+        ))
+        .to_string();
+        matches!(error, StorageError::Config(message) if message == &expected)
+    }
+
+    #[test]
+    fn status_digits_in_the_authority_do_not_change_the_load_error() {
+        // Replay the port collision without reserving a particular listener.
+        let endpoint = "http://127.0.0.1:41503";
+        let load = StorageError::Config(format!(
+            "REST catalog object not found: GET {endpoint}{DEFAULT_ROUTE} -> 404 Not Found"
+        ));
+        assert!(reports_missing_table(&load, endpoint), "{load}");
+
+        let endpoint = "http://127.0.0.1:41404";
+        let config = StorageError::Config(format!(
+            "REST catalog HTTP error: GET {endpoint}/v1/config?warehouse=*** -> 503 Service Unavailable"
+        ));
+        assert!(!reports_missing_table(&config, endpoint), "{config}");
+    }
+
     /// A missing route whose second config request fails reports the
     /// catalog's first answer, the missing table, not the config failure.
     #[test]
@@ -353,6 +381,7 @@ mod tests {
         scope::leave(1);
         origin.drop_route(DEFAULT_ROUTE);
         origin.script("/v1/config", Answer::Status(503));
+        let mark = origin.mark();
         scope::enter(2);
         let error = origin
             .client_in(DEFAULT_WAREHOUSE, DEFAULT_KEY, "", "secret-a")
@@ -362,12 +391,16 @@ mod tests {
         scope::leave(2);
 
         assert_eq!(first, catalog(1, 1));
-        let error = error.to_string();
-        assert!(
-            error.contains("404") || error.to_lowercase().contains("not found"),
-            "{error}"
+        let served = origin.since(mark);
+        let responses: Vec<_> = served
+            .iter()
+            .map(|r| (r.method.as_str(), r.path.as_str(), r.status))
+            .collect();
+        assert_eq!(
+            responses,
+            [("GET", DEFAULT_ROUTE, 404), ("GET", "/v1/config", 503)]
         );
-        assert!(!error.contains("503"), "{error}");
+        assert!(reports_missing_table(&error, &origin.endpoint), "{error}");
     }
 
     /// The config belongs to one catalog and bearer token: another token
