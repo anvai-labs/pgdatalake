@@ -219,7 +219,8 @@ impl ScanUnit {
 
 /// Before dispatch, the minting host proves that `units` cover each of the
 /// `tasks` it planned exactly once, and that they describe one scan. Audience
-/// and expiry may differ. An empty inventory has no units.
+/// and expiry may differ. An empty inventory has no units. This sees one scan:
+/// a host whose statement has several keeps partition IDs distinct across them.
 pub fn check_coverage(tasks: u64, units: &[ScanUnit]) -> Result<(), ScanUnitRefusal> {
     if let Some(ScanUnit(first)) = units.first() {
         if !units.iter().all(|ScanUnit(unit)| same_scan(first, unit)) {
