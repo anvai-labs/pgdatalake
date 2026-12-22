@@ -245,7 +245,12 @@ Frozen above, or on these tracks:
 - the [BI marketplace](modules/09a-bi-marketplace.md).
 
 Pull requests open on these tracks on 2026-12-22 land under their own gates,
-and measurements already owed are taken. A frozen track restarts only when
+and measurements already owed are taken. So does the first wave of the Reader
+crate plan the owner approved that day, which is the
+[Group 5 preparation of 06h](modules/06h-lake-io-frame.md#group-5-preparation-ports-and-module-order-2026-12-22):
+its pull requests land whether they were open yet or not, the last of them
+a documentation change that records where the plan restarts, and nothing
+else of that plan starts. A frozen track restarts only when
 the owner names it; the R2 gate passing is the occasion to ask.
 
 [Scan helpers](modules/06m-scan-helpers.md) are not frozen: what has landed
@@ -255,8 +260,9 @@ further helper work comes after R2.
 The paragraphs above this section that direct those tracks, and the sentence
 above that "work can proceed concurrently once its prerequisites hold",
 describe what each track does when it runs. From 2026-12-22 the trains and
-this list decide whether it runs. A track that this document directs and that
-neither a train nor this list names starts only when the owner names it.
+this list decide whether it runs. A track that this document directs, that
+neither a train nor this list names and that this section places nowhere
+else starts only when the owner names it.
 
 ### The bounded performance gate
 

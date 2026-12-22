@@ -1,6 +1,6 @@
 # Anvai Lake I/O layering, Arrow contract and partition transforms
 
-*(2026-12-22: no new work starts on this track until the owner names it, and the R2 release train passing its gate is the occasion to ask. Pull requests open on that date land under their own gates. [Frozen tracks](../12-roadmap.md#frozen-tracks))*
+*(2026-12-22: no new work starts on this track until the owner names it, and the R2 release train passing its gate is the occasion to ask. Pull requests open on that date, and the first wave of the Reader crate plan approved that day, land under their own gates. [Frozen tracks](../12-roadmap.md#frozen-tracks))*
 
 **2026-12-17 · Proposed decision.** Keep Anvai Lake I/O a governed table
 I/O kernel, not a query engine. Add an optional **Frame** layer above the
