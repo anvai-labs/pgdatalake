@@ -694,8 +694,11 @@ cached bytes.
 * **Evict** asks a consumer to give back bytes it does not need. The
   consumer answers with the bytes it released, which may be zero. Nobody
   waits for it. Eviction names no class and reserves nothing, and a
-  reservation never starts one by itself. A consumer must not wait and
-  must not evict again.
+  reservation never starts one by itself. A host may evict before it
+  answers a reservation, through a weak handle to the admission it funds.
+  A consumer must not wait and must not evict again. It must not reserve
+  either if the host evicts, and nobody reserves while holding a lock that
+  a consumer takes.
 
 Until a host funds them, `Execution` and `Retention` refuse every request
 for more than zero bytes. Nothing in the Reader reserves these two classes

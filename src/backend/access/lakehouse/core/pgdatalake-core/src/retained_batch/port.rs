@@ -1,7 +1,9 @@
 //! The admission port: credits by resource class, and eviction.
 //!
 //! Host and consumer code runs only while no lock of the admission is held,
-//! so it may reserve, release or evict in turn.
+//! so calling back into it cannot deadlock on the admission itself. The
+//! limits on such calls stand at [`ReaderAdmission::with_credit_funding`]
+//! and [`ReaderAdmission::add_consumer`].
 use super::{reserve, Grant, HostFunding, ReaderAdmission, RetentionLimit, VisibleBatchStats};
 use std::fmt;
 use std::num::NonZeroUsize;
@@ -180,8 +182,10 @@ impl ReaderAdmission {
     /// funding its constructor chose, and `try_reserve` never sees it.
     ///
     /// The rules of [`ReaderAdmission::funded`] apply to `try_reserve`. It
-    /// may call [`ReaderAdmission::evict`] before it answers. Bind before
-    /// cloning the owner.
+    /// may call [`ReaderAdmission::evict`] before it answers, through a weak
+    /// handle such as [`Arc::new_cyclic`] gives: the admission owns
+    /// `try_reserve`, so a strong one would keep both alive for good. Bind
+    /// before cloning the owner. An earlier clone stays without funds.
     #[must_use]
     pub fn with_credit_funding<G: HostGrant>(
         mut self,
@@ -193,8 +197,10 @@ impl ReaderAdmission {
             (CreditClass::Retention, &mut self.retention),
         ] {
             let ask = try_reserve.clone();
-            // The host decides. The limit only keeps the sum in range.
-            limit.max_bytes = usize::MAX;
+            // The host decides. The limit only keeps the sum in range. An
+            // earlier clone must not see charges above its own limit, so the
+            // counter is new as well.
+            *limit = RetentionLimit::new(usize::MAX, usize::MAX);
             limit.funding = Some(HostFunding(Arc::new(move |bytes| {
                 ask(class, bytes).map(|grant| Box::new(grant) as Grant)
             })));
@@ -212,7 +218,8 @@ impl ReaderAdmission {
 
     /// Reserve before allocating. Answers at once and never evicts by itself.
     /// An `Output` credit also takes one of the owner's batch slots. A request
-    /// for zero bytes does not reach the host.
+    /// for zero bytes does not reach the host. The host may evict, so hold no
+    /// lock that a consumer takes.
     pub fn reserve(&self, class: CreditClass, bytes: usize) -> Result<Credit, CreditUnavailable> {
         reserve(class, self.limit(class), None, bytes)
             .map_err(|_| CreditUnavailable { class, bytes })
@@ -227,7 +234,9 @@ impl ReaderAdmission {
     /// Let [`ReaderAdmission::evict`] ask `consumer` for as long as it lives.
     /// `evict` gets the bytes still wanted and answers with the bytes this
     /// call released, which may be zero or more than asked. It must not wait
-    /// or call `evict` again. Several threads may ask at once.
+    /// or call `evict` again. With a host that evicts while it is asked it
+    /// must not reserve either, or the two call each other without end.
+    /// Several threads may ask at once.
     pub fn add_consumer<C: Send + Sync + 'static>(
         &self,
         consumer: &Arc<C>,

@@ -787,17 +787,15 @@ fn two_threads_can_ask_at_once() {
 #[test]
 fn a_host_may_evict_while_it_is_asked() {
     let envelope = Envelope::new(10);
-    let slot = Arc::new(OnceLock::<ReaderAdmission>::new());
-    let owner = ReaderAdmission::new(0, 0, 0).with_credit_funding({
-        let (slot, envelope) = (slot.clone(), envelope.clone());
-        move |_, bytes| {
+    let owner = Arc::new_cyclic(|admission: &Weak<ReaderAdmission>| {
+        let (admission, envelope) = (admission.clone(), envelope.clone());
+        ReaderAdmission::new(0, 0, 0).with_credit_funding(move |_, bytes| {
             envelope.take(bytes, true).or_else(|| {
-                slot.get()?.evict(bytes.get());
+                admission.upgrade()?.evict(bytes.get());
                 envelope.take(bytes, true)
             })
-        }
+        })
     });
-    assert!(slot.set(owner.clone()).is_ok());
     let cache = Cache::with(&owner, &[4, 6]);
     let credit = owner.reserve(Execution, 5).unwrap();
     assert_eq!(cache.asked(), [5]);
@@ -806,6 +804,45 @@ fn a_host_may_evict_while_it_is_asked() {
     drop((credit, cache));
     assert_idle(&owner);
     envelope.assert_settled();
+    // The host's way back to the admission does not keep either alive.
+    drop(owner);
+    assert_eq!(Arc::strong_count(&envelope), 1);
+}
+
+/// A copy made before binding stays without funds, whatever the bound owner
+/// holds.
+#[test]
+fn a_copy_made_before_binding_admits_nothing() {
+    let envelope = Envelope::new(20);
+    let plain = ReaderAdmission::new(0, 1, 5);
+    let host = envelope.clone();
+    let bound = plain
+        .clone()
+        .with_credit_funding(move |_, bytes| host.take(bytes, true));
+    for class in [Execution, Retention] {
+        let held = bound.reserve(class, 10).unwrap();
+        let refused = CreditUnavailable { class, bytes: 5 };
+        assert_eq!(plain.reserve(class, 5).unwrap_err(), refused);
+        assert_eq!(bound.reserved_bytes(class), 10);
+        drop(held);
+    }
+    assert_eq!(envelope.asked.load(SeqCst), 2);
+    // Output was there before and stays shared.
+    let output = plain.reserve(Output, 5).unwrap();
+    assert!(bound.reserve(Output, 0).is_err());
+    drop(output);
+    assert_idle(&bound);
+    envelope.assert_settled();
+}
+
+#[test]
+fn the_peak_outlives_the_charge_that_set_it() {
+    let owner = ReaderAdmission::new(0, 1, 10);
+    drop(owner.reserve(Output, 8).unwrap());
+    let small = owner.reserve(Output, 2).unwrap();
+    assert_eq!(owner.peak_retained_bytes(), 8);
+    drop(small);
+    assert_eq!(owner.peak_retained_bytes(), 8);
 }
 
 #[test]
