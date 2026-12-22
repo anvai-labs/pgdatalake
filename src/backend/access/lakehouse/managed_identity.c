@@ -34,13 +34,13 @@
 typedef struct LakehouseCheckedRole
 {
 	Oid			relid;
-	Oid			role;			/* InvalidOid = core checked as the session
-								 * user (security_invoker or direct) */
+	Oid			role;			/* raw checkAsUser, InvalidOid for invoker */
 } LakehouseCheckedRole;
 
 typedef struct LakehouseIdentityFrame
 {
 	EState	   *estate;			/* the execution this frame describes */
+	Oid			invoker;		/* GetUserId() at ExecutorStart */
 	LakehouseCheckedRole *roles;
 	int			nroles;
 	MemoryContextCallback cleanup;
@@ -176,6 +176,7 @@ lakehouse_identity_exec_start(QueryDesc *queryDesc, int eflags)
 {
 	PlannedStmt *pstmt = queryDesc->plannedstmt;
 	PlannedStmt *saved_starting = starting_pstmt;
+	Oid			invoker = GetUserId();
 
 	starting_pstmt = pstmt;
 	PG_TRY();
@@ -224,6 +225,7 @@ lakehouse_identity_exec_start(QueryDesc *queryDesc, int eflags)
 		}
 		else if (frame->roles != NULL)
 			pfree(frame->roles);
+		frame->invoker = invoker;
 		frame->roles = (LakehouseCheckedRole *) palloc0(n * sizeof(LakehouseCheckedRole));
 		frame->nroles = 0;
 
@@ -305,7 +307,15 @@ lakehouse_checked_role_for_rel(Oid relid)
 		checked = frame->roles[i].role;
 		seen = true;
 	}
-	return seen ? checked : InvalidOid;
+
+	/*
+	 * Compare raw checkAsUser values first. Direct and security_invoker reads
+	 * use the role core checked at DECLARE even if SET ROLE precedes the
+	 * first FETCH. The mapping itself is still resolved on demand.
+	 */
+	if (seen && !OidIsValid(checked))
+		return frame->invoker;
+	return checked;
 }
 
 /*
