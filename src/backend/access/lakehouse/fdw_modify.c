@@ -452,8 +452,10 @@ lakehouse_fdw_write_subxact_callback(SubXactEvent event, SubTransactionId mySubi
 			 * Module 05c: the rows are in the writer, one owner per file; the
 			 * aborted subtree's files leave the session as orphans and its
 			 * buffer is dropped. No ERROR may be raised from an abort
-			 * callback: a failure (only a buffer that cannot be re-created)
-			 * is reported and left to the commit.
+			 * callback: a failure (a buffer that cannot be re-created, or a
+			 * contained panic) is only reported here.  The session then
+			 * refuses every push and flush, and so the commit, until a
+			 * rollback that covers those rows discards them.
 			 */
 			if (entry->ws != NULL)
 			{

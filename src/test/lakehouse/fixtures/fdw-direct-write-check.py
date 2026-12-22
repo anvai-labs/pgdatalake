@@ -326,7 +326,7 @@ def b12_parent_upload(c):
         \set ON_ERROR_STOP on
         ROLLBACK TO s;
         COMMIT;
-    """, "08000", "earlier file flush failed")
+    """, "08000", "earlier file flush or discard failed")
     assert "fail_data_once" not in c.origin["hooks"]
     assert not c.snapshot_posts("eventsb")
     assert committed_rows(c.db, "ev_b") == before

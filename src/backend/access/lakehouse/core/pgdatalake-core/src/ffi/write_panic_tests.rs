@@ -4,7 +4,7 @@
 
 use super::tests::open_session_for_session_tests;
 use super::*;
-use crate::test_fault::{arm, fired};
+use crate::test_fault::{arm, arm_error, fired};
 
 const FIELDS: &str = r#"{"id": 1, "name": "id", "required": false, "type": "long"}"#;
 const COLUMNS: &str = r#"[{"name": "id", "type": "long"}]"#;
@@ -30,8 +30,13 @@ impl Reply {
 
 /// Arm `point`, call the export, and require its message to name the panic.
 fn faulted<T>(point: &'static str, call: impl FnOnce(*mut c_char, usize) -> T) -> T {
-    let mut reply = Reply::new();
     arm(point);
+    reached(point, call)
+}
+
+/// Call the export and require it to report the fault already armed.
+fn reached<T>(point: &'static str, call: impl FnOnce(*mut c_char, usize) -> T) -> T {
+    let mut reply = Reply::new();
     let result = call(reply.ptr(), reply.0.len());
     assert!(fired(), "{point}: the export never reached the fault");
     let text = reply.text();
@@ -40,12 +45,20 @@ fn faulted<T>(point: &'static str, call: impl FnOnce(*mut c_char, usize) -> T) -
 }
 
 fn push(ws: *mut WriteSession, subid: u32) {
+    try_push(ws, subid).unwrap();
+}
+
+fn try_push(ws: *mut WriteSession, subid: u32) -> Result<(), String> {
     let mut reply = Reply::new();
     let row = CString::new(format!("[{subid}]")).unwrap();
     // SAFETY: a live handle, a terminated row and a writable buffer.
     let pushed =
         unsafe { pg_datalake_write_push_sub(ws, row.as_ptr(), subid, reply.ptr(), reply.0.len()) };
-    assert!(pushed, "{}", reply.text());
+    if pushed {
+        Ok(())
+    } else {
+        Err(reply.text())
+    }
 }
 
 fn discard(ws: *mut WriteSession, from: u32) -> i64 {
@@ -156,27 +169,37 @@ fn reading_the_catalog_for_a_publication_reports_a_panic() {
 }
 
 /// The caller only warns about a failed discard, because an abort callback
-/// may not raise. The session itself must then refuse to publish.
+/// may not raise. The session itself must then refuse to publish, whether the
+/// discard panicked or returned an error.
 #[test]
 fn a_failed_discard_never_publishes_the_aborted_rows() {
-    let dir = tempfile::tempdir().unwrap();
-    let ws = open_session_for_session_tests(dir.path(), FIELDS, COLUMNS);
-    push(ws, 1);
-    push(ws, 2);
+    const POINT: &str = "discard buffer";
+    for arm_fault in [arm, arm_error] {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = open_session_for_session_tests(dir.path(), FIELDS, COLUMNS);
+        push(ws, 1);
+        push(ws, 2);
 
-    let discarded = faulted("discard buffer", |err, len| unsafe {
-        pg_datalake_write_discard_from(ws, 2, err, len)
-    });
-    assert_eq!(discarded, -1);
-    let refusal = flush(ws).expect_err("the aborted row was flushed for the next commit");
-    assert!(refusal.contains("roll back its owner"), "{refusal}");
+        arm_fault(POINT);
+        let discarded = reached(POINT, |err, len| unsafe {
+            pg_datalake_write_discard_from(ws, 2, err, len)
+        });
+        assert_eq!(discarded, -1);
+        // A younger rollback does not cover the aborted row.
+        assert_eq!(discard(ws, 3), 0);
+        for refused in [try_push(ws, 1), try_push(ws, 2), flush(ws)] {
+            let text = refused.expect_err("the aborted row could reach the next commit");
+            assert!(text.contains("flush or discard failed"), "{text}");
+        }
 
-    // Rolling back the owner again succeeds and leaves only the parent's row.
-    assert_eq!(discard(ws, 2), 1);
-    flush(ws).unwrap();
-    // SAFETY: a live handle, freed once.
-    unsafe {
-        assert_eq!(pg_datalake_write_pending_rows(ws), 1);
-        pg_datalake_write_free(ws);
+        // A rollback that covers it leaves only the parent's row.
+        assert_eq!(discard(ws, 2), 1);
+        push(ws, 1);
+        flush(ws).unwrap();
+        // SAFETY: a live handle, freed once.
+        unsafe {
+            assert_eq!(pg_datalake_write_pending_rows(ws), 2);
+            pg_datalake_write_free(ws);
+        }
     }
 }

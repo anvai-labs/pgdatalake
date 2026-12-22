@@ -2512,8 +2512,10 @@ pub struct WriteSession {
     /// The subtransaction id of the rows currently in the buffer (0 = none
     /// or untracked); a file never mixes ids.
     buffer_subid: u32,
-    /// A child can trigger a destructive flush of its parent's last group.
-    /// Keep that owner's liability until the owner itself rolls back.
+    /// Rows whose flush or discard failed, so the buffer can neither be
+    /// published nor trusted to be empty. A child can trigger a destructive
+    /// flush of its parent's last group. Keep the owner's liability until a
+    /// rollback that covers the owner discards the buffer.
     failed_flush_rows: Option<usize>,
     repair: Option<rewrite::Prepared>,
     file_seq: usize,
@@ -2805,9 +2807,7 @@ unsafe fn push_cells(
     err_len: usize,
 ) -> bool {
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        if ws.failed_flush_rows.is_some() {
-            return Err("earlier file flush failed, roll back its owner".into());
-        }
+        refuse_unsettled(ws)?;
         if id != ws.buffer_subid {
             flush_writer_buffer(ws)?;
             ws.buffer_subid = id;
@@ -4567,10 +4567,20 @@ pub unsafe extern "C" fn pg_datalake_write_set_target_file_size(
     true
 }
 
-fn flush_writer_buffer(ws: &mut WriteSession) -> Result<(), String> {
+/// Refuse to add to or publish a buffer whose last flush or discard failed.
+fn refuse_unsettled(ws: &WriteSession) -> Result<(), String> {
     if ws.failed_flush_rows.is_some() {
-        return Err("earlier file flush failed, roll back its owner".into());
+        return Err(
+            "earlier file flush or discard failed, roll back a savepoint \
+             that encloses its rows or the transaction"
+                .into(),
+        );
     }
+    Ok(())
+}
+
+fn flush_writer_buffer(ws: &mut WriteSession) -> Result<(), String> {
+    refuse_unsettled(ws)?;
     let rows = ws.writer.num_rows();
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         if let Some(file) = ws.writer.finish()? {
