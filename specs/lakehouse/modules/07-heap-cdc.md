@@ -36,7 +36,7 @@ source transaction, and from there it is a staged append.
 | Where it can run | Only where this extension, with managed tables, is installed in the source database | Against any PostgreSQL that offers logical decoding, a hosted service included |
 | Moving parts per mirror | A change table and its Iceberg table, a sequence, a row trigger and a truncate trigger | A replication slot, a decoding worker and a stored position (replication origins can hold it when the worker writes into the same database) |
 | How a change reaches the ledger exactly once | It is written by the source transaction itself | The worker stores its confirmed position in the same local transaction as the rows it writes, and advances the slot only afterwards |
-| Order it can give | Per key | Commit order, with transaction boundaries |
+| Order it can give | Per key across transactions; within a transaction, the last state of each key | Commit order, with transaction boundaries |
 | What an idle or failed consumer costs | Unpublished segments in a heap table on the primary, unbounded until a bound is built | Retained WAL on the primary, unbounded unless `max_slot_wal_keep_size` or `idle_replication_slot_timeout` is set, and then at the price of an invalidated slot |
 | Server settings | None | Logical decoding enabled. PostgreSQL 17 and 18 need `wal_level = logical` and a restart; the PostgreSQL this fork tracks raises the effective level with the first logical slot |
 | Cost on the source | In every writing transaction: the change row with every column of the new image, its JSON encoding and one ledger row at pre-commit, and a lookup of the change table's identity on the first row | Close to none in the writing transaction; unchanged large values need not be decoded |
@@ -81,7 +81,8 @@ Enrollment refuses, before any trigger exists:
 - a column whose type the managed type mapping does not admit
   (`lakehouse_rowcodec.c`), which today leaves out `jsonb`, arrays, enums,
   `interval`, network types, domains and a `numeric` without precision;
-- anything but a plain table: no partitions, no inheritance.
+- anything but a plain table with the heap access method: no partitions,
+  no inheritance. The argument below is about heap tuple identifiers.
 
 ### What the stream promises
 
@@ -92,11 +93,18 @@ Enrollment refuses, before any trigger exists:
   are ordered by `_ordinal`. Rows of one transaction (one `_xid`) are not
   ordered: `_version` and `_replaces` say which of them is the last.
 - **Transaction identity.** Rows of one transaction share `_xid`.
+- **A transaction's rows appear together.** All change rows of one source
+  transaction for one mirror become visible in one Iceberg snapshot. The
+  consumer's rule needs it: a reader that saw part of a transaction would
+  take a replaced version for the last one. It holds in the tree today (one
+  ledger row per transaction and table, whole segments per snapshot), and
+  the bound on staging and the capture path for ordinary writers, both
+  below, must keep it.
 - **Not promised: one order across keys.** Ordinals are drawn before commit,
   so a transaction with a smaller ordinal can commit, and be published, after
   one with a larger.
 
-The argument for per-key order, which the first slice must test and which no
+The argument for the last state of a key, which the first slice must test and which no
 run supports yet:
 
 - *Across transactions.* Two transactions that write one key are serialized
@@ -105,7 +113,8 @@ run supports yet:
   needs the index to make an inserter wait, which a deferrable primary key
   does not: its uniqueness check does not wait and is redone at commit.
   Hence the refusal above, and the trigger checks on each firing that the
-  table's primary key is still the one enrolled.
+  table's primary key is still the one enrolled and that its access method
+  is still heap.
 - *Within a transaction.* No number the trigger can read is the time of a
   write. Firing order fails when another AFTER ROW trigger or a foreign-key
   action modifies a row again before the mirror's trigger has fired for the
@@ -123,11 +132,17 @@ run supports yet:
   transaction wrote while the table keeps its storage: a version written by
   a transaction that is still running is not pruned, and rows of a
   rolled-back subtransaction are not in the stream. A `TRUNCATE` gives the
-  table new storage, and its `t` row removes the rows written before it. A
-  rewrite (`CLUSTER`, a rewriting `ALTER TABLE`) keeps the rows and moves
-  them, so the trigger remembers the table's storage at its first firing in
-  a transaction, the truncate trigger resets that, and a firing that finds
-  other storage fails the statement.
+  table new storage or empties it in place, and either way its `t` row
+  removes the rows written before it. A rewrite (`CLUSTER`, a rewriting
+  `ALTER TABLE`) keeps the rows and moves them. So the trigger remembers
+  the table's storage at its first firing in a transaction, and a firing
+  that finds other storage fails the statement. The truncate trigger makes
+  it forget, so that the next firing remembers anew; it recognises a
+  truncate by firing, not by a change of storage. What is remembered is
+  kept per subtransaction and goes back to its earlier value when a
+  subtransaction rolls back, as the staged rows do. `ALTER TABLE … SET
+  TABLESPACE` changes the storage and keeps the identifiers; the check
+  fails a write after it all the same, which is safe.
 
 The trigger function is one C function of the extension.
 
@@ -204,6 +219,8 @@ would let its old change rows outrank the new `r` rows.
 - **A bulk write over what one transaction can stage.** A staged write
   holds its rows in memory until pre-commit, so a source statement that
   changes more rows than that fails. The first slice measures the limit.
+- **A write after a rewrite in one transaction.** The statement fails, as
+  under the argument for the last state of a key.
 - **Two-phase commit.** A transaction that holds managed writes cannot be
   prepared (`tableam.c`), so after enrollment no transaction that writes the
   source can be.
@@ -254,7 +271,9 @@ recommendation; until then the brief stands as written.
      that updates two rows while a trigger updates the second; a BEFORE
      INSERT trigger that deletes the key's old row; a write, a `TRUNCATE`
      and a write in one transaction; a write after a rewrite in one
-     transaction;
+     transaction; a truncate and a write in a savepoint that rolls back,
+     then a write; a truncate in a savepoint that rolls back, then a
+     rewrite and a delete; a reader that never sees part of a transaction;
    - enrollment with concurrent writers before and after each step, and a
      `TRUNCATE` between and after the steps;
    - a writer that is not a superuser and does not own the change table;
