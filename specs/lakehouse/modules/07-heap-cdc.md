@@ -48,8 +48,10 @@ new long-lived component (no slot, no worker, no position to keep), so it is
 the smallest thing that can be qualified. It serves only a source that runs
 this extension. A source on a hosted service is served by decoding or not at
 all, and that, with the write cost above, is what would make decoding the
-next step. The event format below is the contract either source writes, so
-the change table, the publisher and a consumer do not change with the source.
+next step. The event format below is meant as the contract either source
+writes: its columns are defined by what a consumer needs, and a decoding
+source, which sees a transaction's changes in order, can number versions
+itself.
 
 ### The change table
 
@@ -59,9 +61,13 @@ One change table per enrollment, with the source's columns plus these:
 |---|---|---|
 | `_op` | `text` | `r` a row read by the initial copy, `c` insert, `u` update, `d` delete, `t` truncate, `e` the end of the initial copy |
 | `_ordinal` | `bigint` | A value from the mirror's sequence, drawn when the trigger fires. The sequence has `CACHE 1`. Every `r` row has ordinal 0, below the sequence's first value |
-| `_command` | `integer` | The command, within the source transaction, that wrote the row version: the creating command of the new version for `c` and `u`, the deleting command for `d` |
-| `_xid` | `bigint` | The source transaction |
-| `_changed_at` | `timestamptz` | The source transaction's start time |
+| `_version` | `bigint` | For `c` and `u`: an identifier of the row version written, unique among the versions the transaction wrote to this table. The trigger derives it from the version's tuple identifier. Null otherwise |
+| `_replaces` | `bigint` | For `u` and `d`: the identifier, formed the same way, of the row version replaced or deleted. Null otherwise |
+| `_xid` | `bigint` | The source's top-level transaction |
+| `_changed_at` | `timestamptz` | A time of the source transaction; the trigger writes its start time |
+
+An `e` row draws its ordinal from the sequence, and an `e` or `t` row has
+nulls in the source's columns. The change table declares no constraints.
 
 An update writes the new row and a delete writes the old row. An update that
 changes the key is written as a delete of the old key and an insert of the
@@ -82,9 +88,9 @@ Enrollment refuses, before any trigger exists:
 - **Every committed change once, and no uncommitted change.** The change row
   is part of the source transaction, and publication does not duplicate a
   segment after a lost reply.
-- **Per-key order.** For one key, rows of different transactions are ordered
-  by `_ordinal`; rows of one transaction (one `_xid`) are ordered by
-  `_command`, then by `_ordinal`.
+- **The last state of a key.** For one key, rows of different transactions
+  are ordered by `_ordinal`. Rows of one transaction (one `_xid`) are not
+  ordered: `_version` and `_replaces` say which of them is the last.
 - **Transaction identity.** Rows of one transaction share `_xid`.
 - **Not promised: one order across keys.** Ordinals are drawn before commit,
   so a transaction with a smaller ordinal can commit, and be published, after
@@ -100,26 +106,40 @@ run supports yet:
   does not: its uniqueness check does not wait and is redone at commit.
   Hence the refusal above, and the trigger checks on each firing that the
   table's primary key is still the one enrolled.
-- *Within a transaction.* Firing order is not version order: another AFTER
-  ROW trigger, or a foreign-key action on the same table, can modify a row
-  again before the mirror's trigger has fired for the first change, and its
-  nested change is then recorded first. The command that wrote a version
-  does follow version order, because one command writes a row at most once
-  and a nested statement runs as a later command. So `_command` orders the
-  rows, and `_ordinal` breaks a tie within one command (a delete and an
-  insert of one key by a statement with data-modifying subqueries), where
-  firing order is execution order.
+- *Within a transaction.* No number the trigger can read is the time of a
+  write. Firing order fails when another AFTER ROW trigger or a foreign-key
+  action modifies a row again before the mirror's trigger has fired for the
+  first change. The writing command's id fails when a statement nested in a
+  command, from a BEFORE trigger or a volatile function, deletes a key that
+  the outer command then inserts: the nested statement has the larger id
+  and writes first. So the stream does not order these rows. It records,
+  for each change, the version written and the version replaced. A
+  non-deferrable primary key allows at most one live version of a key, and
+  every version the transaction ended is named by some row's `_replaces`,
+  so at most one `c` or `u` row of the transaction for that key has a
+  `_version` that no row of the transaction replaces. That row is the key's
+  state after the transaction; if there is none, the key is absent.
+- *Version identifiers.* A tuple identifier is unique among the versions a
+  transaction wrote while the table keeps its storage: a version written by
+  a transaction that is still running is not pruned, and rows of a
+  rolled-back subtransaction are not in the stream. A `TRUNCATE` gives the
+  table new storage, and its `t` row removes the rows written before it. A
+  rewrite (`CLUSTER`, a rewriting `ALTER TABLE`) keeps the rows and moves
+  them, so the trigger remembers the table's storage at its first firing in
+  a transaction, the truncate trigger resets that, and a firing that finds
+  other storage fails the statement.
 
-Reading `_command` needs the row's header, so the trigger function is one C
-function of the extension, not generated PL/pgSQL.
+The trigger function is one C function of the extension.
 
 A current-state view applies the rule under
 [Enrollment and the initial copy](#enrollment-and-the-initial-copy), with `d`
 read as absence. That view is a consumer's query in the first slice. A
 maintained current-state table needs mutations, which are train R4, so what
 train R3's "mirrored into an Iceberg table" means with this design is a
-change log plus that query. The log grows until snapshot expiry and
-compaction, which train R2 provides for managed tables, are applied to it.
+change log plus that query. The log grows without bound in train R3:
+snapshot expiry and binpack compaction reduce its metadata and file count
+and keep every row, and dropping superseded change rows is a delete, which
+is train R4.
 
 ### Who writes the change row
 
@@ -148,15 +168,19 @@ have ordinary writers; it is listed as a prerequisite below.
 3. Copy the table in key-range batches, each in its own transaction that
    takes its lock on the source before its snapshot, as `r` rows with
    ordinal 0. A batch is bounded so that one transaction's staged rows stay
-   within the staging limit.
+   within the limit the first slice measures; the tree has no setting for
+   it today.
 4. Write one `e` row. Until a consumer sees it, the mirror is incomplete.
 
 The consumer's rule:
 
-> The state of a key is its last change row (`c`, `u` or `d`) in per-key
-> order if it has one, and otherwise its `r` row. A `t` row removes every
-> row with a smaller ordinal. Before the `e` row, absence of a key means
-> nothing.
+> First, a `t` row removes every `r`, `c`, `u` and `d` row with a smaller
+> ordinal. Then, for a key with change rows (`c`, `u` or `d`), take the
+> transaction that holds the key's largest ordinal: the key's state is that
+> transaction's `c` or `u` row for the key whose `_version` is no row's
+> `_replaces` in that transaction, and absence if there is none. A key with
+> no change row has the state of its `r` row. Before the `e` row, absence
+> of a key means nothing.
 
 A change committed after step 2 is in the stream as its own row and may also
 be reflected in a batch; the rule prefers the change row, which holds the
@@ -177,6 +201,9 @@ would let its old change rows outrank the new `r` rows.
   non-finite `numeric`, infinite dates and timestamps, and a row over the
   staged row limit. The trigger checks the row when it fires, so the source
   statement fails, not the commit.
+- **A bulk write over what one transaction can stage.** A staged write
+  holds its rows in memory until pre-commit, so a source statement that
+  changes more rows than that fails. The first slice measures the limit.
 - **Two-phase commit.** A transaction that holds managed writes cannot be
   prepared (`tableam.c`), so after enrollment no transaction that writes the
   source can be.
@@ -185,7 +212,7 @@ would let its old change rows outrank the new `r` rows.
   issue their ordinals again. The mirror must be enrolled again after an
   unclean failover.
 - **Rows written while the trigger is disabled, and large objects.**
-- **`lakehouse.migrate_table` and decoding from the commit journal**, which
+- **`lakehouse.migrate_table` and the logical-replication decision**, which
   the roadmap also places in train R3. This proposal covers neither.
 
 ### Where this departs from the brief above
@@ -197,8 +224,10 @@ recommendation; until then the brief stands as written.
 |---|---|
 | "The candidate can proceed independently of the fork or TableAM"; "Choose the runtime and repository only after the first pilot evidence" | Needs managed tables in the source database, in this repository |
 | Item 1: keep "schema version"; "Define what the checkpoint protects across restarts and failover" | No schema version column, because a mirror has one schema; no checkpoint, because nothing is consumed from a position; failover as above |
-| Item 2: "Keep transaction boundaries and order per source stream" | Transaction identity and per-key order only |
+| Item 2: "Keep transaction boundaries and order per source stream" | Transaction identity and the last state of each key only |
+| Item 3: "Do not compete with PostgreSQL heap DML for correctness or redefine source transaction acknowledgment" | A source statement or commit fails for the mirror's reasons: a schema change, a refused value, a prepare, a bulk write over the staging limit, a rewrite after a write |
 | Test package: a slot's consistent point, reconnect | Not applicable without a slot; the other cases stay, schema changes included |
+| Test package: "Compare with customer CDC and a qualified alternative"; "Launch this lane after pilot demand and source-correctness evidence" | The first slice compares with no mirror only, and starts when the prerequisites hold |
 | The [module index](README.md) calls this a candidate connector and its checkpoint store | A trigger and a table |
 
 ### Prerequisites
@@ -219,10 +248,13 @@ recommendation; until then the brief stands as written.
    - the cases of the test package above that need no slot: abort, duplicate
      delivery after a publisher restart, a schema change on the source, and
      each enrollment refusal;
-   - per-key order: two sessions on one key at each isolation level; a
-     second AFTER ROW trigger that modifies the row again; a
+   - the last state of a key: two sessions on one key at each isolation
+     level; a second AFTER ROW trigger that modifies the row again; a
      self-referencing foreign key with a cascading action; one statement
-     that updates two rows while a trigger updates the second;
+     that updates two rows while a trigger updates the second; a BEFORE
+     INSERT trigger that deletes the key's old row; a write, a `TRUNCATE`
+     and a write in one transaction; a write after a rewrite in one
+     transaction;
    - enrollment with concurrent writers before and after each step, and a
      `TRUNCATE` between and after the steps;
    - a writer that is not a superuser and does not own the change table;
