@@ -1042,3 +1042,89 @@ fn one_file_is_open_until_a_row_is_out() {
     }
     assert!(matches!(pool.next_interruptible(|| false), Ok(Pull::Batch(b)) if b.file == 2));
 }
+
+#[test]
+fn the_pool_counts_what_each_worker_queued_and_what_waited() {
+    // Two workers fill a queue of two; file 0 gives three batches, file 1 one.
+    let (release, held) = mpsc::channel();
+    let held = Mutex::new(held);
+    let mut pool = ScanPool::launch(
+        2,
+        ReadCancellation::default(),
+        Limits {
+            batches: 2,
+            ..limits(2)
+        },
+        move |file, emit| {
+            if file == 1 {
+                held.lock().unwrap().recv_timeout(TIMEOUT).unwrap();
+                return emit(batch(1, 0));
+            }
+            (0..3).try_for_each(|start| emit(batch(0, start)))
+        },
+        spawn,
+    )
+    .unwrap();
+    pool.wait_for_blocked(1);
+    let before = pool.work();
+    assert_eq!(before.peak_batches, 2);
+    assert_eq!(before.batches.iter().sum::<u64>(), 2);
+    let bytes = pool.shared.lock().bytes;
+    assert_eq!(before.peak_bytes, bytes);
+    assert_eq!((before.empty, before.open, before.join), Default::default());
+    // The blocked worker has waited at least this long when it gets room.
+    let held_for = Duration::from_millis(20);
+    thread::sleep(held_for);
+    assert!(pool.work().full >= held_for, "a wait in progress counts");
+    for _ in 0..3 {
+        assert_eq!(pool.next().unwrap().unwrap().file, 0);
+    }
+    let blocked = pool.work();
+    assert!(blocked.full >= held_for, "{blocked:?}");
+    // Now the caller waits: the other worker holds its only batch back.
+    let waker = thread::spawn(move || {
+        thread::sleep(held_for);
+        release.send(()).unwrap();
+    });
+    let since = Instant::now();
+    assert_eq!(pool.next().unwrap().unwrap().file, 1);
+    waker.join().unwrap();
+    assert!(pool.next().unwrap().is_none());
+    let whole = since.elapsed();
+    let after = pool.work();
+    assert_eq!(sorted(after.batches.clone()), [1, 3]);
+    assert_eq!((after.peak_batches, after.peak_bytes), (2, bytes));
+    assert_eq!(after.full, blocked.full);
+    assert!(after.empty >= held_for / 2, "{after:?}");
+    assert!(after.empty <= blocked.empty + whole, "{after:?}");
+    assert!(after.join > Duration::ZERO);
+    // Reading it changes nothing, and an ended pool keeps it.
+    assert_eq!(pool.work(), after);
+}
+
+#[test]
+fn a_stopped_pool_keeps_the_wait_of_its_blocked_worker() {
+    let mut pool = ScanPool::launch(
+        1,
+        ReadCancellation::default(),
+        Limits {
+            batches: 1,
+            ..limits(1)
+        },
+        |file, emit| (0..3).try_for_each(|start| emit(batch(file, start))),
+        spawn,
+    )
+    .unwrap();
+    pool.wait_for_blocked(1);
+    let held_for = Duration::from_millis(20);
+    thread::sleep(held_for);
+    let open = pool.work();
+    pool.stop();
+    let ended = pool.work();
+    assert!(open.full >= held_for, "{open:?}");
+    assert!(ended.full >= open.full, "{ended:?}");
+    assert_eq!(ended.batches, [1]);
+    // Nobody waits any more.
+    thread::sleep(Duration::from_millis(2));
+    assert_eq!(pool.work(), ended);
+}

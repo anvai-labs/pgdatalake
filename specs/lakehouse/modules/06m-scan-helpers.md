@@ -23,7 +23,8 @@ stock extension has no helpers.
 | Shared queue and unordered delivery (S2, revised 2026-12-22) | On `lakehouse-dev`, tested |
 | [Managed scans](#managed-scans-on-helpers--2026-12-22) | Behind `lakehouse.scan_helpers`, off by default |
 | [Foreign scans](#foreign-scans-on-helpers--2026-12-22) | Behind the same setting, in the fork only |
-| Live counters, then reads through the instance cache | Not started |
+| [What the helpers did](#what-the-helpers-did--2026-12-22), in `EXPLAIN` | Counted for every helped scan |
+| Reads through the instance cache | Not started |
 | Comparison at SF10 | Not started |
 
 Three rules for the SQL integration, decided 2026-12-22:
@@ -123,7 +124,7 @@ limits and `EXPLAIN` holds here too. These points differ:
   backend.
 * `EXPLAIN` and telemetry read the source's totals: files, their manifest
   bytes, row groups and a pass that began again. The helpers report into the
-  same totals. For a statement that reads to its end the numbers equal a
+  same totals. For a scan that reads to its end the numbers equal a
   serial scan's. One that stops early can count more, because its helpers had
   opened files ahead.
 * The stock extension compiles the source without the provider. The setting
@@ -136,6 +137,41 @@ and the source refuses one to a participant as well.
 
 The [parity fixture](../../../src/test/lakehouse/fixtures/scan-helper-parity-check.py)
 runs its cases over a managed and a foreign table of the same files.
+
+## What the helpers did · 2026-12-22
+
+A comparison with parallel workers needs more than a run time. It must show
+that the helpers ran, whether they shared the work, and what waited. The pool
+counts this for every scan. `EXPLAIN (ANALYZE)` prints it once a helper has
+started, summed over the scan's passes:
+
+| Line | Meaning |
+|---|---|
+| `Lakehouse Helper Batches` | Batches each helper put into the queue, idle helpers included. Uneven counts show skew |
+| `Lakehouse Helper Queue Peak Batches`, `Peak Bytes` | The most that waited in the queue, each at its own moment. A batch a helper holds, or the backend reads, is outside it |
+| `Lakehouse Helper Queue Full Time` | Helpers waiting for room, summed over them. High: the backend is the slower side |
+| `Lakehouse Helper Batch Wait Time` | The backend waiting for a batch. High: decoding or storage is the slower side |
+| `Lakehouse Helper Open Wait Time` | The backend waiting for file-open permits and for the files to open |
+| `Lakehouse Helper Stop Time` | The backend waiting for the helpers to end, at the end of the files or before it |
+
+* `TIMING OFF` leaves out the times and keeps the counts. With
+  `auto_explain.log_analyze` on and `auto_explain.log_timing` off, a timed run
+  leaves its own evidence without a clock call per row.
+* Under a `LIMIT` the scan is still open when the plan is printed. Its counts
+  and times are then those of the moment, and its stop time is missing.
+* A helper blocked behind a full queue counts up to the moment of reading,
+  also when the scan ends early and it never sends.
+* `Batches` is a list. JSON, XML and YAML print its members as strings, as
+  PostgreSQL does for every list.
+* The queue holds up to two batches and 8 MiB for each helper the scan can
+  get. One batch of any size passes an empty queue.
+* The counters never steer a scan. They say nothing about memory outside the
+  queue, or about how long a cancel takes to arrive.
+
+The [queue test](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/scan_helpers/pool/tests.rs)
+scripts who waits and checks each number. The
+[parity fixture](../../../src/test/lakehouse/fixtures/scan-helper-parity-check.py)
+checks the lines over whole, repeated and early-ending passes.
 
 ## Experiment · backend threads and PostgreSQL workers · 2026-12-13
 

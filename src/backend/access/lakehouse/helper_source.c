@@ -5,6 +5,7 @@
 #include "postgres.h"
 
 #include "miscadmin.h"
+#include "portability/instr_time.h"
 
 #include "helper_source.h"
 #include "read_planning.h"
@@ -82,6 +83,7 @@ helper_start(LakehouseBatchSource *source)
 	}
 
 	helpers->started = Max(helpers->started, workers);
+	helpers->pass_workers = workers;
 	helpers->bounds_final = false;
 	helpers->files_opened = 0;
 	helpers->bytes_opened = 0;
@@ -96,6 +98,7 @@ helper_start(LakehouseBatchSource *source)
 	helpers->running.bytes_opened = &helpers->bytes_opened;
 	helpers->running.groups_considered = &helpers->groups_considered;
 	helpers->running.groups_pruned = &helpers->groups_pruned;
+	helpers->running.permit_ns = &helpers->work.open_ns;
 	return true;
 }
 
@@ -155,6 +158,50 @@ report_running(LakehouseBatchSource *source)
 	helpers->running.files_skipped = now.files_skipped;
 }
 
+/*
+ * Add the running pass to "work", which has room for "started" helpers. Once
+ * only for each pass, while its handle still answers.
+ */
+static void
+add_work(const LakehouseHelperSource *helpers, LakehouseHelperWork *work)
+{
+	PgDatalakeScanHelperWork now;
+	uint64	   *batches;
+
+	if (helpers->grant.handle == 0)
+		return;
+	batches = palloc0_array(uint64, helpers->pass_workers);
+	if (pg_datalake_scan_helpers_work(helpers->grant.handle, &now, batches,
+									  helpers->pass_workers))
+	{
+		for (int i = 0; i < helpers->pass_workers; i++)
+			work->batches[i] += batches[i];
+		work->workers = Max(work->workers, helpers->pass_workers);
+		work->peak_batches = Max(work->peak_batches, now.peak_batches);
+		work->peak_bytes = Max(work->peak_bytes, now.peak_bytes);
+		work->full_ns += now.full_ns;
+		work->empty_ns += now.empty_ns;
+		work->open_ns += now.open_ns;
+		work->stop_ns += now.join_ns;
+	}
+	pfree(batches);
+}
+
+/* The pass ends: keep what its helpers did. */
+static void
+keep_work(LakehouseHelperSource *helpers)
+{
+	LakehouseHelperWork *work = &helpers->work;
+
+	if (work->batches == NULL)
+		work->batches = MemoryContextAllocZero(helpers->owner,
+											   helpers->started * sizeof(uint64));
+	else if (work->workers < helpers->started)
+		work->batches = repalloc0_array(work->batches, uint64, work->workers,
+										helpers->started);
+	add_work(helpers, work);
+}
+
 static LakehouseBatchPull
 helper_next(LakehouseBatchSource *source)
 {
@@ -194,6 +241,7 @@ helper_next(LakehouseBatchSource *source)
 	if (status != 1)
 		helper_failed(source, errbuf);
 
+	keep_work(helpers);
 	again = lakehouse_scan_helpers_finish(&helpers->grant, &helpers->running);
 	final.files_opened = helpers->files_opened;
 	final.bytes_opened = helpers->bytes_opened;
@@ -227,10 +275,22 @@ static void
 helper_stop(LakehouseBatchSource *source)
 {
 	LakehouseHelperSource *helpers = source->provider_state;
+	instr_time	start;
+	instr_time	end;
 
+	if (helpers->grant.handle == 0)
+	{
+		(void) lakehouse_scan_helpers_release(&helpers->grant);
+		return;
+	}
 	report_running(source);
+	keep_work(helpers);
+	INSTR_TIME_SET_CURRENT(start);
 	/* On a failed stop the grant keeps its permits and its own cleanup. */
 	(void) lakehouse_scan_helpers_release(&helpers->grant);
+	INSTR_TIME_SET_CURRENT(end);
+	INSTR_TIME_SUBTRACT(end, start);
+	helpers->work.stop_ns += INSTR_TIME_GET_NANOSEC(end);
 }
 
 static const LakehouseBatchProvider helper_provider = {
@@ -249,6 +309,45 @@ lakehouse_helper_source_attach(LakehouseBatchSource *source,
 	source->provider_state = helpers;
 }
 
+static void
+explain_time(const char *label, uint64 ns, ExplainState *es)
+{
+	ExplainPropertyFloat(label, "ms", ns / 1000000.0, 3, es);
+}
+
+void
+lakehouse_helper_source_work(const LakehouseHelperSource *helpers, LakehouseHelperWork *result)
+{
+	LakehouseHelperWork work = helpers->work;
+
+	work.batches = palloc0_array(uint64, helpers->started);
+	for (int i = 0; i < helpers->work.workers; i++)
+		work.batches[i] = helpers->work.batches[i];
+	add_work(helpers, &work);
+	*result = work;
+}
+
+static void
+explain_work(const LakehouseHelperSource *helpers, ExplainState *es)
+{
+	LakehouseHelperWork work;
+	List	   *batches = NIL;
+
+	lakehouse_helper_source_work(helpers, &work);
+	for (int i = 0; i < work.workers; i++)
+		batches = lappend(batches, psprintf(UINT64_FORMAT, work.batches[i]));
+
+	ExplainPropertyList("Lakehouse Helper Batches", batches, es);
+	ExplainPropertyUInteger("Lakehouse Helper Queue Peak Batches", NULL, work.peak_batches, es);
+	ExplainPropertyUInteger("Lakehouse Helper Queue Peak Bytes", NULL, work.peak_bytes, es);
+	if (!es->timing)
+		return;
+	explain_time("Lakehouse Helper Queue Full Time", work.full_ns, es);
+	explain_time("Lakehouse Helper Batch Wait Time", work.empty_ns, es);
+	explain_time("Lakehouse Helper Open Wait Time", work.open_ns, es);
+	explain_time("Lakehouse Helper Stop Time", work.stop_ns, es);
+}
+
 void
 lakehouse_helper_source_explain(const LakehouseHelperSource *helpers, ExplainState *es)
 {
@@ -258,4 +357,6 @@ lakehouse_helper_source_explain(const LakehouseHelperSource *helpers, ExplainSta
 	ExplainPropertyInteger("Lakehouse Helpers Started", NULL, helpers->started, es);
 	if (helpers->declined != NULL)
 		ExplainPropertyText("Lakehouse Helpers Declined", helpers->declined, es);
+	if (helpers->started > 0)
+		explain_work(helpers, es);
 }

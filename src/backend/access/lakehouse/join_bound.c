@@ -11,7 +11,7 @@
  * (owns, may_take_part), where a scan's filter, relation and range-table
  * index are (filter_of, relation_of, scanrelid_of), whether its projected
  * columns are of built-in types (columns_native, each asked of the module)
- * and convert losslessly (projection_exact, the proof the type matrix makes),,
+ * and convert losslessly (projection_exact, the proof the type matrix makes),
  * which session and shared block the filter narrows (session_of, shared_of),
  * and how a scan stops reading under bounds that are withdrawn
  * (stop_bound_probe).

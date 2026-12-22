@@ -13,7 +13,7 @@ use std::collections::{HashSet, VecDeque};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 #[cfg(test)]
 mod tests;
@@ -104,7 +104,26 @@ impl PruningStats {
     }
 }
 
+/// What the pool did, for a measurement. It never steers the scan.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct PoolWork {
+    /// Batches each worker put into the queue, idle workers included.
+    pub(crate) batches: Vec<u64>,
+    /// The most that waited in the queue at once. The two can be of
+    /// different moments.
+    pub(crate) peak_batches: usize,
+    pub(crate) peak_bytes: usize,
+    /// Workers waiting for room in the queue, summed over them.
+    pub(crate) full: Duration,
+    /// The caller waiting for a batch, and for files to open.
+    pub(crate) empty: Duration,
+    pub(crate) open: Duration,
+    /// The caller waiting for the workers to end.
+    pub(crate) join: Duration,
+}
+
 struct State {
+    work: PoolWork,
     // File counts are bounded by the original inventory length. A group
     // count overflow invalidates observation without changing scan results.
     pruning: Option<PruningStats>,
@@ -120,9 +139,10 @@ struct State {
     continued: bool,
     queue: VecDeque<(OutputBatch, usize)>,
     bytes: usize,
-    // Blocked workers send in the order they arrived. A batch wider than
-    // the free space keeps its turn against later narrow ones.
-    turns: VecDeque<usize>,
+    // Blocked workers, and since when. They send in the order they arrived.
+    // A batch wider than the free space keeps its turn against later narrow
+    // ones.
+    turns: VecDeque<(usize, Instant)>,
     failure: Option<UnitError>,
     // Set with the failure when one file caused it.
     failed: Option<FailedFile>,
@@ -183,18 +203,23 @@ impl Shared {
         let (batch, bytes) = batch.transfer(self.max_bytes)?;
         let mut state = self.lock();
         if !state.turns.is_empty() || state.full(bytes, self) {
-            state.turns.push_back(index);
+            let since = Instant::now();
+            state.turns.push_back((index, since));
             self.changed.notify_all();
             while !self.token.is_cancelled()
-                && (state.turns.front() != Some(&index) || state.full(bytes, self))
+                && (state.turns.front() != Some(&(index, since)) || state.full(bytes, self))
             {
                 state = self.wait(state);
             }
-            state.turns.retain(|&turn| turn != index);
+            state.turns.retain(|&(turn, _)| turn != index);
+            state.work.full += since.elapsed();
         }
         self.token.check()?;
         state.bytes += bytes;
         state.queue.push_back((batch, bytes));
+        state.work.batches[index] += 1;
+        state.work.peak_batches = state.work.peak_batches.max(state.queue.len());
+        state.work.peak_bytes = state.work.peak_bytes.max(state.bytes);
         self.changed.notify_all();
         Ok(())
     }
@@ -220,7 +245,8 @@ impl Shared {
             if idle(&state) {
                 return Ok(None);
             }
-            drop(self.wait(state));
+            let since = Instant::now();
+            self.wait(state).work.empty += since.elapsed();
         }
     }
 
@@ -370,6 +396,10 @@ impl ScanPool {
         };
         let shared = Arc::new(Shared {
             state: Mutex::new(State {
+                work: PoolWork {
+                    batches: vec![0; width],
+                    ..PoolWork::default()
+                },
                 pruning: Some(PruningStats::default()),
                 ready: false,
                 open: if plan.is_some() {
@@ -609,13 +639,15 @@ impl ScanPool {
             return Err(self.fail(UnitError::Cancelled));
         }
         self.dispatch(grant)?;
+        let since = Instant::now();
         loop {
-            let state = self.shared.lock();
+            let mut state = self.shared.lock();
             if self.shared.token.is_cancelled() {
                 drop(state);
                 return Err(self.fail(UnitError::Cancelled));
             }
             if state.opening == 0 {
+                state.work.open += since.elapsed();
                 return Ok(());
             }
             drop(self.shared.wait(state));
@@ -640,16 +672,31 @@ impl ScanPool {
         state.pruning
     }
 
+    /// Waits still in progress count up to now: a scan that ends early
+    /// leaves its workers blocked.
+    pub(crate) fn work(&self) -> PoolWork {
+        let state = self.shared.lock();
+        let mut work = state.work.clone();
+        work.full += state
+            .turns
+            .iter()
+            .map(|(_, since)| since.elapsed())
+            .sum::<Duration>();
+        work
+    }
+
     pub(crate) fn caller_limit(&self) -> Option<usize> {
         self.caller.as_ref().map(|(bytes, _)| *bytes)
     }
 
     fn join(&mut self) {
+        let since = Instant::now();
         for handle in self.handles.drain(..) {
             if handle.join().is_err() {
                 self.shared.fail(UnitError::Panicked, None);
             }
         }
+        self.shared.lock().work.join += since.elapsed();
         self.caller = None;
         self.credit = None;
     }

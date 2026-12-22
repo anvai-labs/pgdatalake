@@ -56,6 +56,7 @@ typedef struct LakehouseHelperPass
 	uint64	   *groups_considered;
 	uint64	   *groups_pruned;
 	bool	   *empty_probe_retried;
+	uint64	   *permit_ns;		/* waiting for file-open permits */
 } LakehouseHelperPass;
 
 /*

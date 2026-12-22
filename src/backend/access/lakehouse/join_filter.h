@@ -196,9 +196,9 @@ extern void lakehouse_join_filter_dsm_shutdown(LakehouseJoinFilter *filter);
 
 /*
  * The task step of a scan loop.  The batch source (batch_source.c) walks a
- * scan's tasks for either face and asks these at the three points where the filter has a say; the decision
- * and the skipped-task count live here, once.  A scan without a filter (NULL)
- * keeps every task.
+ * scan's tasks for either face and asks these at the three points where the
+ * filter has a say; the decision and the skipped-task count live here, once.
+ * A scan without a filter (NULL) keeps every task.
  */
 
 /* May a parallel scan read the task it just claimed? */

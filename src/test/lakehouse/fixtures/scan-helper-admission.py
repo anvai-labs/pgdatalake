@@ -87,6 +87,24 @@ def check_opens(params, a, b, pid, log):
         assert serial.result(timeout=5) == 1
         expect(b, 2, "SELECT probe_opens(1)")
 
+        # A helped scan queues for the same permits, and counts the wait.
+        held = log.read_text().count("fixture holding 2 opens for")
+        a.execute("SET lakehouse.scan_helpers = 3")
+        pending = threads.submit(value, a, "SELECT probe_opens(2)")
+        wait_until(lambda: log.read_text().count("fixture holding 2 opens for") > held)
+        helped = threads.submit(value, b, "SELECT probe_opens(1)")
+        wait_until(lambda: value(m, "SELECT count(*) FROM pg_stat_activity "
+                                 f"WHERE pid={serial_pid} "
+                                 "AND wait_event='LakehouseFileOpen'") == 1)
+        sleep(0.1)
+        expect(m, True, f"SELECT pg_cancel_backend({pid})")
+        try:
+            pending.result(timeout=5)
+            raise AssertionError("open did not observe cancellation")
+        except psycopg2.errors.QueryCanceled:
+            a.connection.rollback()
+        assert helped.result(timeout=5) == 2
+
         a.execute("SET LOCAL lakehouse.scan_helpers = 1")
         pending = threads.submit(value, a, "SELECT probe_finish(true)")
         wait_until(lambda: f"fixture awaiting EOF cancellation for {pid}" in log.read_text())

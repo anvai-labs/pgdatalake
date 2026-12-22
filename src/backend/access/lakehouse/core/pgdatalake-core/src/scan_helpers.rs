@@ -3,7 +3,7 @@
 mod output;
 pub(crate) use output::OutputBatch;
 mod pool;
-pub(crate) use pool::{Limits, Pull, ScanPool};
+pub(crate) use pool::{Limits, PoolWork, Pull, ScanPool};
 mod unit;
 pub(crate) use unit::{FileBatch, HelperPlan, UnitError};
 

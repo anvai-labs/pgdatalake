@@ -7,6 +7,7 @@
 #include "postgres.h"
 
 #include "miscadmin.h"
+#include "portability/instr_time.h"
 #include "storage/condition_variable.h"
 #include "storage/dsm_registry.h"
 #include "storage/ipc.h"
@@ -371,14 +372,16 @@ lakehouse_open_admitted_file(ScanSession *session, uint64 task, const char *proj
  * helper grant and its reset callback throughout.
  */
 static int
-next_helper_batch(const LakehouseHelperGrant *grant, LakehouseFileOpen *cursor,
-				  uint64 *file, PgDatalakeRowBatch *batch,
+next_helper_batch(const LakehouseHelperGrant *grant, const LakehouseHelperPass *pass,
+				  LakehouseFileOpen *cursor, uint64 *file, PgDatalakeRowBatch *batch,
 				  char *errbuf, size_t errlen)
 {
 	for (;;)
 	{
 		int			status;
 		int			request;
+		instr_time	start;
+		instr_time	end;
 
 		CHECK_FOR_INTERRUPTS();
 		lakehouse_check_helper_authority(grant);
@@ -402,7 +405,12 @@ next_helper_batch(const LakehouseHelperGrant *grant, LakehouseFileOpen *cursor,
 		attach_admission();
 		PG_TRY();
 		{
+			INSTR_TIME_SET_CURRENT(start);
 			acquire_admission(request, cursor);
+			INSTR_TIME_SET_CURRENT(end);
+			INSTR_TIME_SUBTRACT(end, start);
+			if (pass->permit_ns)
+				*pass->permit_ns += INSTR_TIME_GET_NANOSEC(end);
 			CHECK_FOR_INTERRUPTS();
 			lakehouse_check_helper_authority(grant);
 			status = pg_datalake_scan_helpers_open(grant->handle, held, errbuf, errlen);
@@ -435,7 +443,7 @@ lakehouse_next_helper_batch(LakehouseHelperGrant *grant, const LakehouseHelperPa
 	lakehouse_check_helper_pass(grant, pass, false);
 	PG_TRY();
 	{
-		status = next_helper_batch(grant, cursor, &index, &result, errbuf, errlen);
+		status = next_helper_batch(grant, pass, cursor, &index, &result, errbuf, errlen);
 	}
 	PG_CATCH();
 	{
