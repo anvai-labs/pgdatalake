@@ -12,6 +12,7 @@ pub use pruning::{IntegerComparison, IntegerCondition, IntegerPredicate, Integer
 pub mod local_run;
 pub mod run;
 pub mod s3_run;
+pub mod workers;
 
 use std::{
     collections::{BTreeMap, HashMap},
