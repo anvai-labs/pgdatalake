@@ -84,6 +84,7 @@ helper_start(LakehouseBatchSource *source)
 	helpers->started = Max(helpers->started, workers);
 	helpers->bounds_final = false;
 	helpers->files_opened = 0;
+	helpers->bytes_opened = 0;
 	helpers->groups_considered = 0;
 	helpers->groups_pruned = 0;
 	memset(&helpers->reported, 0, sizeof(helpers->reported));
@@ -92,6 +93,7 @@ helper_start(LakehouseBatchSource *source)
 	helpers->running.join = source->join;
 	helpers->running.files_skipped = 0;
 	helpers->running.files_opened = &helpers->files_opened;
+	helpers->running.bytes_opened = &helpers->bytes_opened;
 	helpers->running.groups_considered = &helpers->groups_considered;
 	helpers->running.groups_pruned = &helpers->groups_pruned;
 	return true;
@@ -117,20 +119,24 @@ helper_failed(LakehouseBatchSource *source, const char *err)
 }
 
 /*
- * Tell the observer what the helpers opened since the last time, so that it
- * is charged to the call that is running.
+ * Count what the helpers opened since the last time, so that an observer
+ * charges it to the call that is running.
  */
 static void
 report_opens(LakehouseBatchSource *source, const PgDatalakeScanHelperStats *now)
 {
 	PgDatalakeScanHelperStats *before =
 		&((LakehouseHelperSource *) source->provider_state)->reported;
+	LakehouseBatchOpens added = {0};
 
-	if (source->opened != NULL && now->files_opened != before->files_opened)
-		source->opened(now->files_opened - before->files_opened,
-					   now->row_groups_total - before->row_groups_total,
-					   now->row_groups_pruned - before->row_groups_pruned);
+	if (now->files_opened == before->files_opened)
+		return;
+	added.files = now->files_opened - before->files_opened;
+	added.bytes = now->bytes_opened - before->bytes_opened;
+	added.groups = now->row_groups_total - before->row_groups_total;
+	added.groups_pruned = now->row_groups_pruned - before->row_groups_pruned;
 	*before = *now;
+	lakehouse_batch_source_add_opens(source, &added);
 }
 
 static void
@@ -189,8 +195,8 @@ helper_next(LakehouseBatchSource *source)
 		helper_failed(source, errbuf);
 
 	again = lakehouse_scan_helpers_finish(&helpers->grant, &helpers->running);
-	source->groups_pruned += helpers->groups_pruned;
 	final.files_opened = helpers->files_opened;
+	final.bytes_opened = helpers->bytes_opened;
 	final.row_groups_total = helpers->groups_considered;
 	final.row_groups_pruned = helpers->groups_pruned;
 	report_opens(source, &final);
@@ -241,4 +247,15 @@ lakehouse_helper_source_attach(LakehouseBatchSource *source,
 	Assert(source->pass == LAKEHOUSE_PASS_NEW);
 	source->provider = &helper_provider;
 	source->provider_state = helpers;
+}
+
+void
+lakehouse_helper_source_explain(const LakehouseHelperSource *helpers, ExplainState *es)
+{
+	if (helpers->requested == 0)
+		return;
+	ExplainPropertyInteger("Lakehouse Helpers Requested", NULL, helpers->requested, es);
+	ExplainPropertyInteger("Lakehouse Helpers Started", NULL, helpers->started, es);
+	if (helpers->declined != NULL)
+		ExplainPropertyText("Lakehouse Helpers Declined", helpers->declined, es);
 }

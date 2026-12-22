@@ -687,6 +687,7 @@ check_finish(MemoryContext owner, uint64 handle, bool managed, bool active, bool
 	PgDatalakeRowBatch batch;
 	uint64		file;
 	uint64		opened_count = 7;
+	uint64		opened_bytes = 5;
 	uint64		considered = 11;
 	uint64		pruned = 3;
 	bool		marker = false;
@@ -695,6 +696,7 @@ check_finish(MemoryContext owner, uint64 handle, bool managed, bool active, bool
 		.session = (ScanSession *) grant,
 		.join = &filter,
 		.files_opened = managed ? NULL : &opened_count,
+		.bytes_opened = managed ? NULL : &opened_bytes,
 		.groups_considered = managed ? NULL : &considered,
 		.groups_pruned = &pruned,
 		.empty_probe_retried = managed ? NULL : &marker
@@ -713,6 +715,7 @@ check_finish(MemoryContext owner, uint64 handle, bool managed, bool active, bool
 		marker != (!managed && retry) ||
 		filter.join_files_skipped != stats.files_skipped ||
 		opened_count != 7 + (managed ? 0 : stats.files_opened) ||
+		opened_bytes != 5 + (managed ? 0 : stats.bytes_opened) ||
 		considered != 11 + (managed ? 0 : stats.row_groups_total) ||
 		pruned != 3 + stats.row_groups_pruned ||
 		snapshots != 1 || stops_at_snapshot != before || stops != before + 1 ||
@@ -752,6 +755,7 @@ check_finish_errors(MemoryContext owner)
 	LakehouseHelperGrant *grant = MemoryContextAllocZero(owner, sizeof(*grant));
 	LakehouseJoinFilter filter = {.join_bound_active = true, .preserve_first_slot = true};
 	uint64		opened_count = 0;
+	uint64		opened_bytes = 0;
 	uint64		considered = 0;
 	uint64		pruned = PG_UINT64_MAX;
 	LakehouseHelperPass pass = {
@@ -759,6 +763,7 @@ check_finish_errors(MemoryContext owner)
 		.session = (ScanSession *) grant,
 		.join = &filter,
 		.files_opened = &opened_count,
+		.bytes_opened = &opened_bytes,
 		.groups_considered = &considered,
 		.groups_pruned = &pruned
 	};
@@ -766,7 +771,8 @@ check_finish_errors(MemoryContext owner)
 
 	counters = (PgDatalakeScanHelperStats)
 	{
-		1, 1, 1, 1
+		.files_skipped = 1, .files_opened = 1, .bytes_opened = 1,
+		.row_groups_total = 1, .row_groups_pruned = 1
 	};
 	snapshots = rewinds = 0;
 	start_pass(grant, owner, pass.handle);
@@ -790,7 +796,7 @@ check_finish_errors(MemoryContext owner)
 	start_pass(grant, owner, pass.handle);
 	expect_pass_error(grant, &pass, false, "lakehouse: scan helper counter overflow");
 	if (filter.join_files_skipped || filter.join_retired || !filter.join_bound_active ||
-		!filter.preserve_first_slot || opened_count || considered || pruned != PG_UINT64_MAX ||
+		!filter.preserve_first_slot || opened_count || opened_bytes || considered || pruned != PG_UINT64_MAX ||
 		snapshots != 3 || rewinds || stops != before + 4 || grant->count)
 		elog(ERROR, "failed helper EOF changed the scan");
 }
@@ -803,7 +809,10 @@ probe_finish(PG_FUNCTION_ARGS)
 	PgDatalakeScanHelperStats skipped = {.files_skipped = 2};
 	PgDatalakeScanHelperStats excluded = {.files_opened = 1, .row_groups_total = 2, .row_groups_pruned = 2};
 	PgDatalakeScanHelperStats deleted = {.files_opened = 1, .row_groups_total = 2};
-	PgDatalakeScanHelperStats visible = {1, 2, 3, 1};
+	PgDatalakeScanHelperStats visible = {
+		.files_skipped = 1, .files_opened = 2, .bytes_opened = 4,
+		.row_groups_total = 3, .row_groups_pruned = 1
+	};
 
 	if (PG_GETARG_BOOL(0))
 	{

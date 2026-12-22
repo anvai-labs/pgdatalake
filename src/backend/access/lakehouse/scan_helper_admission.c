@@ -331,6 +331,7 @@ lakehouse_scan_helpers_finish(LakehouseHelperGrant *grant,
 	bool		observed;
 	uint64		skipped;
 	uint64		opened;
+	uint64		bytes;
 	uint64		considered;
 	uint64		pruned;
 
@@ -346,12 +347,15 @@ lakehouse_scan_helpers_finish(LakehouseHelperGrant *grant,
 	skipped = helper_total(join ? &join->join_files_skipped : NULL,
 						   stats.files_skipped - pass->files_skipped);
 	opened = helper_total(pass->files_opened, stats.files_opened);
+	bytes = helper_total(pass->bytes_opened, stats.bytes_opened);
 	considered = helper_total(pass->groups_considered, stats.row_groups_total);
 	pruned = helper_total(pass->groups_pruned, stats.row_groups_pruned);
 	if (join)
 		join->join_files_skipped = skipped;
 	if (pass->files_opened)
 		*pass->files_opened = opened;
+	if (pass->bytes_opened)
+		*pass->bytes_opened = bytes;
 	if (pass->groups_considered)
 		*pass->groups_considered = considered;
 	if (pass->groups_pruned)

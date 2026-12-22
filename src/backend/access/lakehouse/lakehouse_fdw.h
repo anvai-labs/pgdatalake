@@ -18,6 +18,7 @@
 #include "join_filter.h"
 #include "reader_quals.h"
 #include "batch_fill.h"
+#include "batch_source.h"
 #include "lib/stringinfo.h"
 
 extern void lakehouse_writer_guc_init(void);
@@ -83,12 +84,10 @@ typedef struct LakehouseExecState
 										 * restriction */
 	bool		parallel;		/* running as a parallel worker (slice 17) */
 	ScanSession *session;
-	RowsHandle *rows;
+	LakehouseBatchSource source;	/* its files and batches */
+	struct LakehouseHelperSource *helpers;	/* NULL: this process reads */
 	PgDatalakeCacheStats cache_at_begin;	/* block-cache counters at Begin */
 	LakehouseSlotProfile slot_profile;
-	uint64		groups_considered;
-	uint64		groups_pruned;
-	uint64		files_opened;
 	uint64		rescan_calls;
 	int			projected_fields;
 	int			window_mode;
@@ -97,14 +96,10 @@ typedef struct LakehouseExecState
 	bool		join_pruning_enabled;
 	bool		rowgroup_pruning_enabled;
 	bool		read_coalescing;
-	uint64		opened_manifest_bytes;
-	bool		empty_probe_retried;
 
 	/* The runtime join filter (join_filter.c), this scan's own. */
 	LakehouseJoinFilter join;
-	uint64		current_task;
 	LakehouseFileOpen file_open;
-	uint64		task_count;
 	char	   *projection_csv; /* visible attribute names, comma-joined */
 
 	/*
@@ -128,12 +123,9 @@ typedef struct LakehouseExecState
 	int		   *proj_attnos;	/* compact list of projected attribute indices */
 
 	/*
-	 * M3-R1 typed batch cursor: one arrow batch at a time, Datums built
-	 * directly (batch_fill.c); the per-row renderer is gone from this path.
-	 * rows_next is no longer called here.
+	 * The next live row of the source's batch. Datums are built directly from
+	 * its columns (batch_fill.c).
 	 */
-	PgDatalakeRowBatch batch;
-	bool		batch_valid;
 	uint64		batch_cursor;
 	LakehouseBatchMap *maps;	/* per visible attribute */
 	MemoryContext row_cxt;		/* per-row varlena arena for virtual slots */

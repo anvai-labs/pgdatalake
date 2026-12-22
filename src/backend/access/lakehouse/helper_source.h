@@ -9,6 +9,9 @@
 #ifndef LAKEHOUSE_HELPER_SOURCE_H
 #define LAKEHOUSE_HELPER_SOURCE_H
 
+#include "commands/explain_format.h"
+#include "commands/explain_state.h"
+
 #include "batch_source.h"
 #include "scan_helper_admission.h"
 
@@ -26,6 +29,7 @@ typedef struct LakehouseHelperSource
 	LakehouseHelperPass running;
 	bool		bounds_final;	/* the pass has every join bound it can get */
 	uint64		files_opened;	/* of the running pass */
+	uint64		bytes_opened;
 	uint64		groups_considered;
 	uint64		groups_pruned;
 	PgDatalakeScanHelperStats reported; /* of it, to the source's observer */
@@ -39,5 +43,9 @@ typedef struct LakehouseHelperSource
 /* Let helpers read this source when the setting asks for them. */
 extern void lakehouse_helper_source_attach(LakehouseBatchSource *source,
 										   LakehouseHelperSource *helpers);
+
+/* What the latest pass asked for and had, once the setting is above zero. */
+extern void lakehouse_helper_source_explain(const LakehouseHelperSource *helpers,
+											ExplainState *es);
 
 #endif							/* LAKEHOUSE_HELPER_SOURCE_H */

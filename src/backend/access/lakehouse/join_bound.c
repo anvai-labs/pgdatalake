@@ -7,12 +7,14 @@
  * The filter itself, the statement and join tests that admit it, and the
  * reasons its pruning cannot change a result live once, in join_filter.c, for
  * both table faces.  This file answers, for a ForeignScanState of this face,
- * the nine questions that module asks a face: which of its scans take part
+ * the ten questions that module asks a face: which of its scans take part
  * (owns, may_take_part), where a scan's filter, relation and range-table
  * index are (filter_of, relation_of, scanrelid_of), whether its projected
  * columns are of built-in types (columns_native, each asked of the module)
- * and convert losslessly (projection_exact, the proof the type matrix makes), and
- * which session and shared block the filter narrows (session_of, shared_of).
+ * and convert losslessly (projection_exact, the proof the type matrix makes),,
+ * which session and shared block the filter narrows (session_of, shared_of),
+ * and how a scan stops reading under bounds that are withdrawn
+ * (stop_bound_probe).
  *
  *-------------------------------------------------------------------------
  */
@@ -86,6 +88,17 @@ foreign_shared_of(PlanState *node)
 	return scan->shared == NULL ? NULL : &scan->shared->join;
 }
 
+/* A sibling's build starts over: a provider still reads under its old bounds. */
+static bool
+foreign_stop_bound_probe(PlanState *node)
+{
+	LakehouseExecState *state = ((ForeignScanState *) node)->fdw_state;
+
+	if (state != NULL)
+		lakehouse_batch_source_stop_provider(&state->source);
+	return true;
+}
+
 /*
  * The probe's own restriction: every column this scan projects is of a type
  * the filter converts without a user-defined function.  The module holds the
@@ -127,6 +140,7 @@ static const LakehouseJoinFilterFace foreign_join_face = {
 	.projection_exact = foreign_projection_exact,
 	.session_of = foreign_session_of,
 	.shared_of = foreign_shared_of,
+	.stop_bound_probe = foreign_stop_bound_probe,
 };
 
 /*

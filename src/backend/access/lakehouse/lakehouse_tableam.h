@@ -160,8 +160,8 @@ lakehouse_commit_errcode(LakehouseWriteEntry *entry)
 extern Oid	lakehouse_am_oid(void);
 extern void install_lakehouse_count_exec(void);
 struct RowsHandle;
-extern void lakehouse_telemetry_managed_file_open(uint64 files, uint64 groups,
-												  uint64 pruned);
+struct LakehouseBatchOpens;
+extern void lakehouse_telemetry_managed_file_open(const struct LakehouseBatchOpens *added);
 extern void install_lakehouse_telemetry(void);
 extern Oid	lakehouse_stats_destination_owner(Oid oid, const char *name, Oid extid);
 extern MemoryContext lakehouse_executor_context(void);

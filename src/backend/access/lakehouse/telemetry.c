@@ -202,13 +202,13 @@ static ManagedGroupCoverage managed_lifetime;
 static unsigned int managed_capture_depth;
 
 void
-lakehouse_telemetry_managed_file_open(uint64 files, uint64 groups, uint64 pruned)
+lakehouse_telemetry_managed_file_open(const LakehouseBatchOpens *added)
 {
 	if (managed_capture_depth == 0)
 		return;
-	managed_lifetime.file_opens += files;
-	managed_lifetime.groups += groups;
-	managed_lifetime.pruned += pruned;
+	managed_lifetime.file_opens += added->files;
+	managed_lifetime.groups += added->groups;
+	managed_lifetime.pruned += added->groups_pruned;
 }
 
 /*
@@ -530,8 +530,8 @@ count_foreign_scan_walker(PlanState *node, void *context)
 					!(scan = fs->fdw_state) || !scan->session || scan->count_exec)
 					break;
 				g->our_scans++;
-				g->groups += scan->groups_considered;
-				g->pruned += scan->groups_pruned;
+				g->groups += scan->source.opens.groups;
+				g->pruned += scan->source.opens.groups_pruned;
 				if (g->our_scans <= 32)
 				{
 					char		bound[192] = "null";
@@ -559,7 +559,7 @@ count_foreign_scan_walker(PlanState *node, void *context)
 								 "{\"complete\":%s,\"active\":%s,\"before_first_pull\":%s,\"empty_probe_retried\":%s,\"observed_nonnull_keys\":" UINT64_FORMAT "}",
 								 scan->join.build_completed ? "true" : "false", scan->join.join_bound_active ? "true" : "false",
 								 !scan->join.build_completed ? "null" : scan->join.bound_before_probe ? "true" : "false",
-								 scan->empty_probe_retried ? "true" : "false", scan->join.observed_build_keys);
+								 scan->source.retried ? "true" : "false", scan->join.observed_build_keys);
 					if (g->scans.len)
 						appendStringInfoChar(&g->scans, ',');
 					appendStringInfo(&g->scans,
@@ -587,8 +587,8 @@ count_foreign_scan_walker(PlanState *node, void *context)
 									 scan->window_mode == PG_DATALAKE_WINDOW_ON ? "on" : "off",
 									 scan->parallel_ranges ? "true" : "false", scan->cache_enabled ? "true" : "false",
 									 scan->join_pruning_enabled ? "true" : "false", scan->rowgroup_pruning_enabled ? "true" : "false",
-									 scan->read_coalescing ? "true" : "false", scan->opened_manifest_bytes, scan->task_count, scan->files_opened, scan->join.join_files_skipped,
-									 scan->groups_considered, scan->groups_pruned,
+									 scan->read_coalescing ? "true" : "false", scan->source.opens.bytes, scan->source.tasks, scan->source.opens.files, scan->join.join_files_skipped,
+									 scan->source.opens.groups, scan->source.opens.groups_pruned,
 									 scan->file_open.requested, scan->file_open.peak_grant, scan->file_open.waits,
 									 bound);
 				}

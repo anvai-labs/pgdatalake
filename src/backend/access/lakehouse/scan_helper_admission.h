@@ -52,6 +52,7 @@ typedef struct LakehouseHelperPass
 	LakehouseJoinFilter *join;
 	uint64		files_skipped;	/* of this pass, already added to "join" */
 	uint64	   *files_opened;
+	uint64	   *bytes_opened;
 	uint64	   *groups_considered;
 	uint64	   *groups_pruned;
 	bool	   *empty_probe_retried;

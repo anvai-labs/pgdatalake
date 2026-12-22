@@ -295,23 +295,23 @@ lakehouse_capture_batch(LakehouseExecState *state)
 
 	if (c->overflow)
 		return;
-	if (state->rescan_calls || state->batch.n_cols != state->projected_fields ||
-		state->batch.live_count > (uint64) (PG_INT64_MAX - c->live))
+	if (state->rescan_calls || state->source.batch.n_cols != state->projected_fields ||
+		state->source.batch.live_count > (uint64) (PG_INT64_MAX - c->live))
 	{
 		c->overflow = true;
 		return;
 	}
 	for (int i = 0; i < state->projected_fields; i++)
 	{
-		if (state->batch.cols[i].kind != LAKE_BATCH_INT64 ||
+		if (state->source.batch.cols[i].kind != LAKE_BATCH_INT64 ||
 			state->maps[state->proj_attnos[i]].target == LAKE_FAST_NONE)
 		{
 			c->overflow = true;
 			return;
 		}
 	}
-	c->live += state->batch.live_count;
-	lakehouse_counts_add(c, &state->batch);
+	c->live += state->source.batch.live_count;
+	lakehouse_counts_add(c, &state->source.batch);
 }
 
 static bool
@@ -329,7 +329,7 @@ lakehouse_capture_end(LakehouseExecState *state)
 	state->capture = NULL;
 	pending = NULL;
 	if (!state->capture_eof || state->shared || state->rescan_calls ||
-		state->files_opened != state->task_count || state->groups_pruned ||
+		state->source.opens.files != state->source.tasks || state->source.opens.groups_pruned ||
 		!capture || !counts_allowed() || c->role != GetUserId() ||
 		!counts_complete(c))
 		return;

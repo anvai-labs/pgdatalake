@@ -1097,20 +1097,7 @@ lakehouse_managed_explain_custom_scan(CustomScanState *node,
 			ExplainPropertyText("Lakehouse Helper Plan", plan, es);
 	}
 	if (es->analyze && state->scan != NULL)
-	{
-		const LakehouseHelperSource *helpers = lakehouse_scan_helper_source(state->scan);
-
-		if (helpers->requested > 0)
-		{
-			ExplainPropertyInteger("Lakehouse Helpers Requested", NULL,
-								   helpers->requested, es);
-			ExplainPropertyInteger("Lakehouse Helpers Started", NULL,
-								   helpers->started, es);
-			if (helpers->declined != NULL)
-				ExplainPropertyText("Lakehouse Helpers Declined",
-									helpers->declined, es);
-		}
-	}
+		lakehouse_helper_source_explain(lakehouse_scan_helper_source(state->scan), es);
 	if (state->pred_json != NULL && state->pred_json[0] != '\0')
 		ExplainPropertyText(state->cut_candidate
 							? "Lakehouse Cut Pruning Candidate" : "Lakehouse Pushdown",

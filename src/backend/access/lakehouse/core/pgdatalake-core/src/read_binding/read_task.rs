@@ -185,6 +185,16 @@ impl PreparedReadPlan {
         Ok(prepared)
     }
 
+    /// A task's file size in the manifest, 0 when it has none.
+    #[cfg(feature = "host-integration")]
+    pub(crate) fn task_bytes(&self, task: u64) -> u64 {
+        self.plan()
+            .tasks
+            .get(task as usize)
+            .and_then(|task| u64::try_from(task.entry.data_file.file_size_in_bytes).ok())
+            .unwrap_or(0)
+    }
+
     /// Why helpers may not decode this read, or `None` when they may.
     /// Check the original admission before any host input preparation.
     ///
