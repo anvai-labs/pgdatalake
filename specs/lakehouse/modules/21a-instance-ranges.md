@@ -1725,6 +1725,38 @@ forks with suspended scans, ongoing authorization, memory admission and
 SQL result parity need their own evidence. Managed and foreign scans
 still start no CPU helpers.
 
+### Queue width and first demand (S4r)
+
+Before requesting CPU permits, bound useful concurrency by the actual
+task count and the queue. A lane needs at least one batch slot and one
+byte. The [Rust capacity function](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/ffi/scan_helpers.rs)
+uses the same rule as [pool startup](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/scan_helpers/pool.rs).
+This upper bound reserves nothing. Each real batch must still fit its
+lane. No new PostgreSQL setting or Reader default is required.
+
+The [host startup routine](../../../src/backend/access/lakehouse/scan_helper_admission.c)
+takes a live session and a single set of queue limits. PostgreSQL caps
+the Reader's capacity by the requested CPUs, available participants and
+DSM permits. Zero means no grant. A positive return is the number of
+workers granted and the grant already owns the new handle. If Rust
+returns no handle, unregister cleanup and return the permits immediately.
+Report that failed begin separately from an unavailable grant. The
+caller retains the session and decides how to handle the diagnostic.
+
+* The [scripted host](../../../src/test/lakehouse/fixtures/scan-helper-admission.c)
+  verifies startup arguments, failed begin, reuse and duplicate start.
+  The [live probe](../../../src/test/lakehouse/fixtures/scan-helper-backend.py)
+  requests three workers with two queue slots and leaves one permit
+  for the second cursor. It also exercises a three-slot queue with
+  two and three permits available.
+* The [signed helper tests](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/read_task_tests/scan_helpers.rs)
+  supply a [range parent](06l-scan-controls.md#process-local-range-admission-2026-12-21)
+  independently of the host request limit. Refuse an oversized range
+  before dispatch. Cancelling one pool while a response is held must
+  release both kinds of capacity and leave the sibling scan usable.
+  This does not select an SQL range budget or authorize production
+  helper scans.
+
 ### Decision evidence
 
 Independently verify row bags or ordered results and SQL types. Include

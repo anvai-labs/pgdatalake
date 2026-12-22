@@ -115,6 +115,9 @@ def check(bindir, module, *, production):
             assert cur.rowcount == 1
             verify(0)
             print("EOF and COPY passed")
+            # A has two queue slots. Even with three requested workers
+            # it must leave one CPU permit free for B.
+            cur.execute("SET LOCAL lakehouse.scan_helpers = 3")
             for name, n in (("a", 2), ("b", 1)):
                 cur.execute(f"DECLARE {name} NO SCROLL CURSOR FOR " + pool(1) +
                             " FROM generate_series(1,2)")
@@ -186,7 +189,7 @@ def check(bindir, module, *, production):
             try:
                 probe.wait_until(lambda: f"fixture drained helpers for {other_pid}" in log.read_text())
                 probe.wait_until(lambda: list(tasks(other_pid)) == [other_pid])
-                cur.execute("DECLARE c NO SCROLL CURSOR FOR " + pool(1) + " FROM generate_series(1,2)")
+                cur.execute("DECLARE c NO SCROLL CURSOR FOR " + pool(4) + " FROM generate_series(1,2)")
                 probe.expect(cur, 2, "FETCH 1 FROM c")
                 verify(2)
                 cur.execute("CLOSE c")
@@ -194,7 +197,7 @@ def check(bindir, module, *, production):
             finally:
                 hold.unlink()
             probe.wait_until(lambda: not Path(f"/proc/{other_pid}").exists())
-            cur.execute("DECLARE d NO SCROLL CURSOR FOR " + pool(1) + " FROM generate_series(1,2)")
+            cur.execute("DECLARE d NO SCROLL CURSOR FOR " + pool(4) + " FROM generate_series(1,2)")
             probe.expect(cur, 3, "FETCH 1 FROM d")
             verify(3)
             cur.execute("CLOSE d")

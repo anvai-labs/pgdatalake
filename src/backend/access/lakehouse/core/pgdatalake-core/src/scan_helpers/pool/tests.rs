@@ -580,3 +580,39 @@ fn group_overflow_invalidates_observation() {
     let stats = PruningStats::default().opened(groups).unwrap();
     assert!(stats.opened(groups).is_none());
 }
+
+#[test]
+fn host_capacity_tracks_the_number_of_started_helpers() {
+    use crate::ffi::pg_datalake_scan_helpers_capacity;
+
+    // The host can grant fewer permits than the preflight ceiling. It
+    // must never hold more permits than the pool can use.
+    for (files, requested, batches, bytes, expected) in [
+        (6, 3, 2, 1 << 20, 2),
+        (6, 3, 3, 2, 2),
+        (1, 3, 3, 3, 1),
+        (6, 1, 3, 3, 1),
+        (0, 3, 3, 3, 0),
+    ] {
+        let grant = requested.min(pg_datalake_scan_helpers_capacity(files, batches, bytes));
+        let pool = ScanPool::launch(
+            files as usize,
+            ReadCancellation::default(),
+            Limits {
+                // A zero grant skips launch in the host. Observe the actual
+                // empty inventory behavior using a positive requested count.
+                workers: requested as usize,
+                batches: batches as usize,
+                bytes: bytes as usize,
+                ..limits(1)
+            },
+            |_, _| Ok(()),
+            spawn,
+        )
+        .unwrap();
+        assert_eq!(grant as usize, pool.handles.len(), "host over-reserved");
+        assert_eq!(grant, expected);
+    }
+    assert_eq!(pg_datalake_scan_helpers_capacity(6, 0, 1), 0);
+    assert_eq!(pg_datalake_scan_helpers_capacity(6, 1, 0), 0);
+}

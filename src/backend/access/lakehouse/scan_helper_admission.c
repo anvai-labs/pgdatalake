@@ -128,12 +128,12 @@ lakehouse_scan_helper_plan_name(LakehouseHelperPlan plan)
 /* Try once at first demand, taking fewer helpers if necessary. */
 int
 lakehouse_scan_helpers_acquire(LakehouseHelperGrant *grant, MemoryContext owner,
-							   uint64 files, LakehouseHelperPlan plan)
+							   uint64 capacity, LakehouseHelperPlan plan)
 {
 	int			participants;
 	int			want;
 
-	if (requested == 0 || files == 0 || grant->count != 0 ||
+	if (requested == 0 || capacity == 0 || grant->count != 0 ||
 		plan != LAKEHOUSE_HELPER_SERIAL || IsParallelWorker() || IsInParallelMode() ||
 		exiting || proc_exit_inprogress || shmem_exit_inprogress)
 		return 0;
@@ -142,8 +142,8 @@ lakehouse_scan_helpers_acquire(LakehouseHelperGrant *grant, MemoryContext owner,
 	if (participants <= 1 || held >= participants - 1)
 		return 0;
 	want = Min(requested, participants - 1 - held);
-	if (files < (uint64) want)
-		want = (int) files;
+	if (capacity < (uint64) want)
+		want = (int) capacity;
 
 	if (admission == NULL)
 	{
@@ -195,6 +195,42 @@ lakehouse_scan_helpers_release(LakehouseHelperGrant *grant)
 	grant->count = 0;
 	grant->handle = 0;
 	return true;
+}
+
+/*
+ * Use the same inventory and queue for preflight and startup. The
+ * Reader owns lane geometry. PostgreSQL can further constrain the
+ * resulting width by host policy or the remaining server permits.
+ */
+int
+lakehouse_scan_helpers_start(LakehouseHelperGrant *grant, MemoryContext owner,
+							 const LakehouseHelperRequest *request, char *errbuf,
+							 size_t errlen)
+{
+	uint32		capacity;
+	int			workers;
+
+	if (requested == 0 || request->plan != LAKEHOUSE_HELPER_SERIAL ||
+		request->session == NULL || grant->count != 0)
+		return 0;
+
+	capacity = pg_datalake_scan_helpers_capacity(pg_datalake_scan_task_count(request->session),
+												 request->batches, request->bytes);
+	workers = lakehouse_scan_helpers_acquire(grant, owner, capacity, request->plan);
+	if (workers == 0)
+		return 0;
+
+	/* Record the handle before any interrupt check or PostgreSQL call. */
+	grant->handle = pg_datalake_scan_helpers_begin(request->session, request->projection,
+												   workers, request->batches, request->bytes,
+												   request->interrupted, errbuf, errlen);
+	if (grant->handle == 0)
+	{
+		/* No pool exists. Unregister cleanup and return the grant now. */
+		(void) lakehouse_scan_helpers_release(grant);
+		return -1;
+	}
+	return workers;
 }
 
 /* Stage each sum before publishing any of them. */

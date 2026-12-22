@@ -1058,3 +1058,79 @@ fn helper_pruning_distinguishes_three_empty_scans() {
         }
     }
 }
+
+#[test]
+fn helper_range_grants_survive_cancellation_of_a_sibling_pool() {
+    use crate::published_reader::RangeAdmission;
+    use crate::scan_helpers::{Limits, ScanPool};
+
+    let limits = Limits {
+        workers: 2,
+        batches: 2,
+        bytes: BYTE_BUDGET,
+        caller_bytes: 0,
+        execution_bytes: 0,
+    };
+    let owner = RangeAdmission::new(1, BYTE_BUDGET).unwrap();
+    let token = |parent: &RangeAdmission| {
+        ReadCancellation::for_helpers(1)
+            .unwrap()
+            .with_range_admission(parent)
+    };
+    let start = |fixture: &SignedFixture, cancel| {
+        ScanPool::start(
+            unit(fixture, &["score"], ReadTaskOptions::default(), cancel),
+            limits,
+        )
+        .unwrap()
+    };
+    // A partial range budget cannot fund the first mandatory read.
+    let fixture = SignedFixture::ordinary();
+    let tiny = RangeAdmission::new(1, 1).unwrap();
+    let mut refused = start(&fixture, token(&tiny));
+    let before = fixture.requests().len();
+    assert!(matches!(refused.next(), Err(UnitError::Task(_))));
+    assert_eq!(fixture.requests().len(), before);
+    assert_eq!(tiny.stats().admitted, 0);
+    drop(refused);
+
+    // Use separate cancellation flags but the same request slot and range
+    // owner. The first pool stops with a reply still held by the provider.
+    let peer = token(&owner);
+    let mut sibling = start(&fixture, peer.clone());
+    let cancel = token(&owner);
+    let (release, held) = mpsc::channel();
+    let slow = SignedFixture::new(
+        fixture_objects(Some(7)),
+        ProviderResponse::Held {
+            object: FIRST,
+            cancellation: cancel.clone(),
+            release: Some(held),
+        },
+    );
+    let mut pool = start(&slow, cancel);
+    let result = pool.next();
+    release.send(()).unwrap();
+    assert!(matches!(result, Err(UnitError::Cancelled)));
+    let stopped = owner.stats();
+    assert!(stopped.admitted > 0);
+    assert_eq!((stopped.active_requests, stopped.active_bytes), (0, 0));
+    assert!(!peer.is_cancelled());
+
+    let before = fixture.requests().len();
+    let mut visible = 0;
+    while let Some(batch) = sibling.next().unwrap() {
+        visible += batch.live_idx.len();
+    }
+    assert_eq!(visible, 5);
+    let after = owner.stats();
+    let reads = fixture.requests()[before..]
+        .iter()
+        .filter(|r| r.range.is_some())
+        .count();
+    assert!(reads > 0);
+    assert_eq!(after.admitted - stopped.admitted, reads as u64);
+    assert_eq!((after.active_requests, after.active_bytes), (0, 0));
+    assert_eq!(after.peak_requests, 1);
+    assert!(after.peak_bytes > 0 && after.peak_bytes <= BYTE_BUDGET);
+}

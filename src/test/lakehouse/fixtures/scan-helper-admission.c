@@ -117,6 +117,86 @@ probe_plan(PG_FUNCTION_ARGS)
 	PG_RETURN_INT32(count);
 }
 
+/* The Rust side supplies a capacity of two for the scripted request. */
+static int	begins;
+static bool reject_begin;
+static ScanSession *expected_session;
+
+uint64_t
+pg_datalake_scan_task_count(ScanSession *session)
+{
+	if (session != expected_session)
+		elog(ERROR, "unexpected helper session");
+	return 6;
+}
+
+uint32_t
+pg_datalake_scan_helpers_capacity(uint64_t files, uint32_t batches, uint64_t bytes)
+{
+	if (files != 6 || batches != 2 || bytes != 65536)
+		elog(ERROR, "incorrect helper preflight inputs");
+	return 2;
+}
+
+uint64_t
+pg_datalake_scan_helpers_begin(const ScanSession *session, const char *projection,
+							   uint32_t workers, uint32_t batches, uint64_t bytes,
+							   bool (*probe) (void), char *err, uintptr_t len)
+{
+	if (session != expected_session || !projection || strcmp(projection, "[]") != 0 ||
+		workers != 2 || batches != 2 || bytes != 65536 || probe != lakehouse_read_interrupted)
+		elog(ERROR, "incorrect helper startup inputs");
+	begins++;
+	if (reject_begin)
+	{
+		strlcpy(err, "fixture refusal", len);
+		return 0;
+	}
+	return 41;
+}
+
+PG_FUNCTION_INFO_V1(probe_start);
+Datum
+probe_start(PG_FUNCTION_ARGS)
+{
+	MemoryContext owner = fcinfo->flinfo->fn_mcxt;
+	LakehouseHelperGrant *grant = MemoryContextAllocZero(owner, sizeof(*grant));
+	LakehouseHelperGrant *other = MemoryContextAllocZero(owner, sizeof(*other));
+	LakehouseHelperRequest request = {
+		.session = (ScanSession *) grant,
+		.projection = "[]",
+		.batches = 2,
+		.bytes = 65536,
+		.interrupted = lakehouse_read_interrupted
+	};
+	int			before = begins;
+	int			result;
+	char		err[64] = {0};
+
+	expected_session = request.session;
+	if (lakehouse_scan_helpers_start(grant, owner, &request, err, sizeof(err)) != 0 ||
+		begins != before)
+		PG_RETURN_BOOL(false);
+	request.plan = LAKEHOUSE_HELPER_SERIAL;
+	reject_begin = true;
+	result = lakehouse_scan_helpers_start(grant, owner, &request, err, sizeof(err));
+	reject_begin = false;
+	if (result != -1 || strcmp(err, "fixture refusal") != 0 ||
+		grant->count || grant->handle || grant->owner ||
+		lakehouse_scan_helpers_acquire(other, owner, 3, request.plan) != 3 ||
+		!lakehouse_scan_helpers_release(other))
+		PG_RETURN_BOOL(false);
+	if (lakehouse_scan_helpers_start(grant, owner, &request, err, sizeof(err)) != 2 ||
+		grant->handle != 41 || grant->count != 2 ||
+		lakehouse_scan_helpers_start(grant, owner, &request, err, sizeof(err)) != 0 ||
+		begins != before + 2 ||
+		lakehouse_scan_helpers_acquire(other, owner, 3, request.plan) != 1)
+		PG_RETURN_BOOL(false);
+	expected_session = NULL;
+	PG_RETURN_BOOL(lakehouse_scan_helpers_release(other) &&
+				   lakehouse_scan_helpers_release(grant));
+}
+
 PG_FUNCTION_INFO_V1(probe_release);
 Datum
 probe_release(PG_FUNCTION_ARGS)
