@@ -41,7 +41,7 @@ source transaction, and from there it is a staged append.
 | Server settings | None | Logical decoding enabled. PostgreSQL 17 and 18 need `wal_level = logical` and a restart; the PostgreSQL this fork tracks raises the effective level with the first logical slot |
 | Cost on the source | In every writing transaction: the change row with every column of the new image, its JSON encoding and one ledger row at pre-commit, and a lookup of the change table's identity on the first row | Close to none in the writing transaction; unchanged large values need not be decoded |
 | A schema change on the source | Fails source writes until the mirror is rebuilt | Arrives in the stream and never blocks the source |
-| Changes it cannot see | Rows written while the trigger is disabled | None, for a table in the publication |
+| Changes it cannot see | Rows written, or a table truncated, while a trigger is disabled | None, for a table in the publication |
 
 The outbox is recommended first for one reason: after train R2 it needs no
 new long-lived component (no slot, no worker, no position to keep), so it is
@@ -77,7 +77,7 @@ columns, not with the type's equality.
 Enrollment refuses, before any trigger exists:
 
 - a table without a primary key, and a primary key that is `DEFERRABLE` (see
-  the order argument below);
+  *Across transactions* below);
 - a column whose type the managed type mapping does not admit
   (`lakehouse_rowcodec.c`), which today leaves out `jsonb`, arrays, enums,
   `interval`, network types, domains and a `numeric` without precision;
@@ -160,9 +160,9 @@ is train R4.
 
 The trigger function inserts as the change table's owner, the way a
 foreign-key trigger acts as the referenced table's owner. A writer of the
-source then needs no privilege on the change table and no user mapping. The
-trigger is created `ENABLE ALWAYS`, so it also fires for rows applied by a
-logical-replication subscription.
+source then needs no privilege on the change table and no user mapping. Both
+triggers are created `ENABLE ALWAYS`, so they also fire for rows applied, and
+for a truncate applied, by a logical-replication subscription.
 
 This does not work in the tree today. A legacy staged write inserts its
 ledger row at pre-commit as the session user, and the ledger grants nothing
@@ -228,7 +228,8 @@ would let its old change rows outrank the new `r` rows.
   commits, rows already published have no source row and the sequence can
   issue their ordinals again. The mirror must be enrolled again after an
   unclean failover.
-- **Rows written while the trigger is disabled, and large objects.**
+- **Rows written, or a table truncated, while a trigger is disabled, and
+  large objects.**
 - **`lakehouse.migrate_table` and the logical-replication decision**, which
   the roadmap also places in train R3. This proposal covers neither.
 
@@ -273,7 +274,8 @@ recommendation; until then the brief stands as written.
      and a write in one transaction; a write after a rewrite in one
      transaction; a truncate and a write in a savepoint that rolls back,
      then a write; a truncate in a savepoint that rolls back, then a
-     rewrite and a delete; a reader that never sees part of a transaction;
+     rewrite and a delete; a reader that never sees part of a transaction; a
+     truncate applied by a subscription on the source;
    - enrollment with concurrent writers before and after each step, and a
      `TRUNCATE` between and after the steps;
    - a writer that is not a superuser and does not own the change table;
