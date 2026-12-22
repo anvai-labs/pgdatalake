@@ -40,6 +40,7 @@ use crate::read_parallel::FileOpenQueue;
 pub use crate::read_parallel::FileOpenStats;
 pub use crate::read_policy::{ReadPolicy, ReadPreferences};
 pub use crate::read_tile::{ReadTileCoverage, ReadTileLimits};
+pub use crate::retained_batch::port::{Credit, CreditClass, CreditUnavailable, HostGrant};
 use crate::retained_batch::RetainedBatchBudget;
 pub use crate::retained_batch::{
     ReaderAdmission, RetainedBatch, RetainedBatchError, VisibleBatchStats,
