@@ -56,8 +56,11 @@ def check_opens(params, a, b, pid, log):
     for cur in (a, b):
         cur.execute("SET LOCAL lakehouse.scan_helpers = 1")
     expect(a, 1, "SELECT probe_opens(1)")
+    # Three helpers open together up to the server limit of two, at the
+    # default file_open_concurrency of one: that setting widens one reader.
+    expect(a, "1", "SELECT current_setting('lakehouse.file_open_concurrency')")
     for cur in (a, b):
-        cur.execute("SET lakehouse.file_open_concurrency = 3")
+        cur.execute("SET lakehouse.scan_helpers = 3")
     a.execute("DECLARE wave CURSOR FOR SELECT probe_opens(1) FROM generate_series(1,2)")
     expect(a, 2, "FETCH 1 FROM wave")
     expect(b, 2, "SELECT probe_opens(1)")

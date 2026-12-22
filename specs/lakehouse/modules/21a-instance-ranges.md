@@ -912,6 +912,18 @@ takes no read-window credit. Workers may join an existing owner.
 
 ## Superseded
 
+2026-12-22 · The helper pool (S2) gave each worker a private share of the
+queue and delivered files in inventory order. S4c opened the next files
+only after the caller had drained all the files of the previous request, at
+most `lakehouse.file_open_concurrency` (default 1) at a time. The rule
+came from the wish to match a serial scan row for row. It made helpers
+nearly serial: a worker ahead of the caller fills its share and stops, so a
+file of many more batches than the queue holds is decoded while nobody else
+works, and at the default setting one file was open at a time. The
+comparison this experiment exists for would have measured the queue rule
+rather than threads against processes. A batch wider than its share also
+failed a scan that succeeds serially. Delivery is now unordered.
+
 2026-12-20 · The parser previously left a final cache link to adoption
 and fell back to the original path when the parent could not resolve.
 That missed aliases above missing names. Check the existing prefix and
@@ -1117,24 +1129,29 @@ origin replies. A sink can stop delivery, a denied read returns a task
 error and an unwinding panic returns a distinct failure. These checks do
 not cover pool scheduling, blocking queues, host admission or SQL execution.
 
-### Ordered Rust helper pool (S2)
+### Rust helper pool (S2)
 
 The [pool](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/scan_helpers/pool.rs)
-runs only in host-integration tests. Start it on first demand with one
-admitted S1 plan, a fresh cancellation token and positive limits on
-workers, queued batches and queued payload bytes. No file opens until
-all threads have started. An empty inventory starts no threads. Partial
-startup cancels and joins the threads that did start.
+starts on first demand with one admitted S1 plan, a fresh cancellation
+token and positive limits on workers, queued batches and queued payload
+bytes. No file opens until all threads have started. An empty inventory
+starts no threads. Partial startup cancels and joins the threads that did
+start.
 
-Each active worker has a private FIFO for one file. The width is the
-minimum of the file count and all three limits. Divide both queue limits
-equally among these workers and round down. A batch too large for its
-share fails the scan even when other shares are idle. A later file can
-fill only its own share, so the next file always has space to make
-progress as the caller drains it. Worker *i* starts at file *i* and
-advances by the width only after the consumer has drained that file.
-The consumer visits files in inventory order, including empty files.
-Completion and failure signals take no queue space.
+**Batches arrive in no file order.** All workers feed one queue. An idle
+worker takes the next file the caller has authorized, whether or not the
+files before it are finished. The batches of one file keep their order.
+Each batch names its file and its first position, so a row's synthetic TID
+does not depend on when it arrives. An ordinary scan promises no order,
+and PostgreSQL's own parallel scans keep none.
+
+The width is the minimum of the file count and all three limits. The queue
+limits cover the scan as a whole. A worker that finds the queue full waits,
+and waiting workers send in the order they arrived, so a wide batch keeps
+its turn against later narrow ones. The byte limit bounds what waits beside
+other batches: without a budget a batch of any width passes an empty queue,
+because a serial scan would hold it too. A funded scan still refuses a
+batch wider than the queue. Completion and failure take no queue space.
 
 Without the host budget, charge the capacity of the live index vector
 and the Arrow buffers, including validity buffers and child arrays.
@@ -1158,7 +1175,8 @@ reporting failure or EOF. A terminal failure is returned once. Further
 pulls return EOF and repeated stops are harmless.
 
 The [queue tests](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/scan_helpers/pool/tests.rs)
-force out-of-order completion, fill each bound separately, recycle
+hold one file while the others are delivered, make a wide batch wait behind
+narrow ones, fill each bound separately, recycle
 capacity, and exercise cancellation, failed startup, worker errors and
 panic during execution or teardown. Signed reads also exercise early
 stop and cancellation with a GET outstanding. These are Rust tests.
@@ -1297,19 +1315,20 @@ backend owns the CPU grant for the scan. It acquires file-open permits
 only when the pool asks and releases them before returning a batch.
 
 * A negative pull result `-N` leaves both outputs invalid. The owner
-  requests at most N permits under the cursor's file-open setting. The
-  same DSM counter, waiter precedence and interruptible wait serve
-  synchronous and helper opens. Pass the actual grant to
+  requests at most N permits, and at most one per granted helper.
+  `lakehouse.file_open_concurrency` widens a single reader and does not
+  limit helpers. The same DSM counter, waiter precedence and interruptible
+  wait serve synchronous and helper opens. Pass the actual grant to
   `pg_datalake_scan_helpers_open`. It accepts one through N exactly
-  once per request. Invalid grants return 2 without authorizing work.
+  once per request, and a partial grant leaves the other files for the
+  next request. Invalid grants return 2 without authorizing work.
   Repeating a pull before a grant repeats the request.
-* Until a nonempty batch has been delivered, request one eligible file
-  at a time.
-  Empty or filtered files do not enable speculation. Drain a wave in
-  inventory order before requesting the next. After visible output,
-  request at most one file per worker and at most 32 files, stopping at
-  the current tile or a format change. Only a drained earlier wave
-  can advance the continued-file policy.
+* Until a nonempty batch has been delivered, one worker reads one file.
+  Empty or filtered files do not enable speculation. After visible output,
+  request one file for each idle worker, and at most 32 files at a time. The caller
+  waits while files open, so ask only when the queue is empty or at least
+  half the workers are idle. Files excluded by the join bounds are never
+  requested.
 * Each worker reports completion after opening its private cursor and
   before publishing batches. The owner waits for all granted opens,
   polling its interrupt probe outside the queue lock. A full result
@@ -1373,7 +1392,7 @@ index reservation toward the total. This is exercised with
 scripted tasks and the Linux owner. Budgeted plans remain ineligible
 for the real reader. Neither SQL reader starts a helper.
 
-* Before copying or waiting for queue space, check the lane byte limit
+* Before copying or waiting for queue space, check the queue byte limit
   and acquire credit outside the queue lock. Include the full capacity
   of the existing live-index vector and the lengths of the flat buffers
   to copy, including offsets, value storage and any copied validity map.
@@ -1387,7 +1406,7 @@ for the real reader. Neither SQL reader starts a helper.
   With the budget off the original queue accounting and shared arrays
   still apply.
 * Attach the same debit to each copied buffer and the live indices.
-  A producer blocked on a full lane already owns credit. Dequeuing
+  A producer blocked on a full queue already owns credit. Dequeuing
   returns queue space. Execution credit lasts through the last independent
   buffer or slice, including after stop or join. A zero-column result
   carries its debit through the indices alone. The ABI retains the output
@@ -1419,7 +1438,7 @@ registration, queue limits and the PostgreSQL ledger outside this operation.
   charge each copy, even when different arrays overlap. Move the existing
   live indices and fund their full capacity through the last slice.
   The [helper adapter](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/scan_helpers/output.rs)
-  checks the lane limit before debiting the pool.
+  checks the queue limit before debiting the pool.
   Leave the unbudgeted queue on its existing path.
 
 Run the [ownership tests](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/retained_batch/ownership_tests.rs)
@@ -1461,7 +1480,7 @@ and SQL helpers disabled. Public Reader output stays under
 Before starting a funded pool, set aside part of its execution grant for
 one borrowed PostgreSQL batch view. Refuse a caller share larger than the
 grant before contacting the owner. Producers cannot spend this share,
-even when a later file fills its queue before the head file finishes.
+even when batches of other files fill the queue first.
 A zero-column view needs no additional bytes for column storage.
 
 The [PostgreSQL adapter](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/ffi/column_budget.rs)
@@ -1583,12 +1602,13 @@ and row offsets still refer to the original scan.
   of an excluded tail, outside the queue lock. A skipped task consumes
   no permit, sends no storage request and cannot enable speculation.
 * Each [pool](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/scan_helpers/pool.rs)
-  requests one eligible file until visible output. Later requests end
-  at the first exclusion, tile boundary, format change or concurrency
-  limit. Repeated pulls preserve the request. Dispatch publishes only the
-  contiguous range actually granted. A worker advances over gaps to its
-  next original file index. After a skipped tail, wake the waiting
-  workers with an empty range and join without another grant.
+  requests one eligible file until visible output. Later requests name one
+  eligible file for each idle worker and pass over excluded files between
+  them. Tiles and file formats do not end a request. Repeated pulls
+  preserve the request. A grant authorizes the first files of the request.
+  The rest stay chosen for the next one. Workers keep the original file
+  indexes. Once no file is left to choose or grant, including after an
+  excluded tail, the waiting workers end without another grant.
 * The [signed fixtures](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/read_task_tests/scan_helpers.rs)
   exercise idle workers, cancellation and an entirely excluded inventory.
   The [ABI test](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/ffi/scan_helpers_tests.rs)
@@ -1608,9 +1628,10 @@ An empty scan alone cannot tell PostgreSQL whether a join hint could
 have hidden the first probe row. The [pool](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/scan_helpers/pool.rs)
 keeps four cumulative counts for one pass under its existing queue lock.
 
-* Count files skipped only as the caller advances past excluded task
-  indexes. Looking ahead, repeating a permit request and stopping early
-  leave the unvisited suffix uncounted.
+* Count an excluded file once, when the caller passes it while choosing
+  files for idle workers. That can be before the files ahead of it are
+  read. Repeating a permit request counts nothing again, and stopping
+  early leaves the unvisited suffix uncounted.
 * Count a successful cursor open once at acknowledgement. Include the
   Reader's total and pruned row groups at that point, even if the file
   never emits a batch. File counts refer to original task indexes and
@@ -1734,7 +1755,7 @@ For the private row-identity check, pin two 2,051-row files once. Apply
 v2 position deletes that leave five rows per file, including physical
 positions 2,047 and 2,048. Save each serial
 [synthetic TID](../../../src/backend/access/lakehouse/lakehouse_tid.h),
-rewind the same session and compare the ordered helper TIDs. Require a
+rewind the same session and match the helper rows to it by TID. Require a
 sparse selection in a later batch. Use the batch-local live index for the
 score column and add the batch start for the file position. The stored
 score must equal the decoded file number times 2,051 plus the decoded
@@ -1781,11 +1802,10 @@ evidence. Managed and foreign scans still start no CPU helpers.
 ### Queue width and first demand (S4r)
 
 Before requesting CPU permits, bound useful concurrency by the actual
-task count and the queue. A lane needs at least one batch slot and one
+task count and the queue. A worker needs at least one batch slot and one
 byte. The [Rust capacity function](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/ffi/scan_helpers.rs)
 uses the same rule as [pool startup](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/scan_helpers/pool.rs).
-This upper bound reserves nothing. Each real batch must still fit its
-lane. No new PostgreSQL setting or Reader default is required.
+This upper bound reserves nothing. No new PostgreSQL setting or Reader default is required.
 
 The [host startup routine](../../../src/backend/access/lakehouse/scan_helper_admission.c)
 takes a live session and a single set of queue limits. PostgreSQL caps

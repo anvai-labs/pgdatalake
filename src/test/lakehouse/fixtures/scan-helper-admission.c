@@ -336,14 +336,20 @@ pg_datalake_rows_open_tiled(ScanSession *session, uint64_t task, const char *pro
 }
 
 static void
-start_pass(LakehouseHelperGrant *grant, MemoryContext owner, uint64 handle)
+start_workers(LakehouseHelperGrant *grant, MemoryContext owner, uint64 handle, int workers)
 {
-	if (lakehouse_scan_helpers_acquire(grant, owner, 1, LAKEHOUSE_HELPER_SERIAL) != 1)
+	if (lakehouse_scan_helpers_acquire(grant, owner, workers, LAKEHOUSE_HELPER_SERIAL) < 1)
 		elog(ERROR, "missing helper grant");
 	grant->handle = handle;
 	grant->session = expected_session ? expected_session : (ScanSession *) grant;
 	grant->authorized = probe_authorized;
 	grant->authorization = &revoked;
+}
+
+static void
+start_pass(LakehouseHelperGrant *grant, MemoryContext owner, uint64 handle)
+{
+	start_workers(grant, owner, handle, 1);
 }
 
 PG_FUNCTION_INFO_V1(probe_opens);
@@ -366,7 +372,8 @@ probe_opens(PG_FUNCTION_ARGS)
 		PG_RETURN_INT32(opened);
 	}
 	grant = MemoryContextAllocZero(owner, sizeof(*grant));
-	start_pass(grant, owner, pass.handle);
+	/* The scripted pool asks for four files. The three helpers decide. */
+	start_workers(grant, owner, pass.handle, 3);
 	open_mode = mode;
 	status = lakehouse_next_helper_batch(grant, &pass, &cursor, &file, &batch, NULL, 0);
 	if (!lakehouse_scan_helpers_release(grant))

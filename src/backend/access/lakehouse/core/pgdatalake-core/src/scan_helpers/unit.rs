@@ -110,18 +110,6 @@ impl HelperPlan {
         self.read.join_keeps_task(index, self.join.as_ref())
     }
 
-    pub(super) fn wave_end(&self, first: usize, tile_end: &mut usize, limit: usize) -> usize {
-        use crate::read_tile::{tile_from, ReadTileLimits};
-        if first >= *tile_end {
-            *tile_end = tile_from(&self.read.plan().tasks, first, ReadTileLimits::default())
-                .map_or(first + 1, |tile| tile.tasks.end);
-        }
-        let end = (*tile_end).min(first + limit);
-        (first + 1..end)
-            .find(|&next| !self.read.same_file_format(first, next) || !self.keeps_task(next))
-            .unwrap_or(end)
-    }
-
     #[cfg(test)]
     pub(crate) fn run_file(
         &self,

@@ -67,8 +67,8 @@ impl FileBatch {
             })?;
             (output.batch, output.live_idx, output.bytes)
         } else {
+            // Without a budget the queue admits a wide batch once it is empty.
             let bytes = self.charge()?;
-            check_limit(bytes, limit)?;
             (self.data, self.live_idx.into(), bytes)
         };
         Ok((

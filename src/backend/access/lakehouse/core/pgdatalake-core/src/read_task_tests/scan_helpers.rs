@@ -462,7 +462,7 @@ fn uncached_replay_and_worker_import_cannot_enter_the_helper() {
 }
 
 #[test]
-fn pool_delivers_every_signed_file_in_order_and_can_stop_after_one_batch() {
+fn pool_delivers_every_signed_file_once_and_can_stop_after_one_batch() {
     use crate::scan_helpers::{Limits, ScanPool};
     let fixture = SignedFixture::new(lookahead_objects(), ProviderResponse::Available);
     let plan = unit(
@@ -490,6 +490,7 @@ fn pool_delivers_every_signed_file_in_order_and_can_stop_after_one_batch() {
         }
         files.push(b.file);
     }
+    files.sort_unstable();
     assert_eq!(files, [0, 1, 2, 3]);
 
     let wide = wide_file();
@@ -605,18 +606,26 @@ fn opens_follow_demand_and_partial_grants_without_reusing_a_permit() {
     pool.open(1, || false).unwrap();
     assert_eq!(observe(), [FIRST].into());
     assert!(matches!(pull(&mut pool), Pull::Batch(b) if b.file == 0));
-    assert!(matches!(pull(&mut pool), Pull::Open(3)));
+    // The first worker may still be at the end of its file.
+    let Pull::Open(ask) = pull(&mut pool) else {
+        panic!("the idle workers asked for no file")
+    };
+    assert!((2..=3).contains(&ask), "asked for {ask}");
+    assert!(matches!(pull(&mut pool), Pull::Open(again) if again == ask));
     assert_eq!(observe(), [FIRST].into());
-    pool.open(2, || false).unwrap();
-    assert_eq!(observe(), [FIRST, LATER, LOOKAHEAD].into());
-    for file in [1, 2] {
-        assert!(matches!(pull(&mut pool), Pull::Batch(b) if b.file == file));
-    }
-    assert!(matches!(pull(&mut pool), Pull::Open(1)));
-    assert_eq!(observe(), [FIRST, LATER, LOOKAHEAD].into());
     pool.open(1, || false).unwrap();
-    assert!(matches!(pull(&mut pool), Pull::Batch(b) if b.file == 3));
-    assert!(matches!(pull(&mut pool), Pull::End));
+    assert_eq!(observe(), [FIRST, LATER].into());
+    let mut files = Vec::new();
+    loop {
+        match pull(&mut pool) {
+            Pull::Open(ask) => pool.open(ask, || false).unwrap(),
+            Pull::Batch(b) => files.push(b.file),
+            Pull::End => break,
+        }
+    }
+    files.sort_unstable();
+    assert_eq!(files, [1, 2, 3]);
+    assert_eq!(observe(), [FIRST, LATER, LOOKAHEAD, LAST].into());
 }
 
 #[test]
@@ -650,15 +659,19 @@ fn a_held_open_keeps_its_grant_until_the_caller_cancels_and_joins() {
     )
     .unwrap();
     assert_eq!(pool.next().unwrap().unwrap().file, 0);
-    assert!(matches!(
-        pool.next_interruptible(|| false),
-        Ok(Pull::Open(2))
-    ));
+    // The held file is the third. A worker may ask for the second alone.
     let mut polls = 0;
-    let result = pool.open(2, || {
-        polls += 1;
-        started.is_cancelled()
-    });
+    let result = loop {
+        if let Pull::Open(ask) = pool.next_interruptible(|| false).unwrap() {
+            let result = pool.open(ask, || {
+                polls += 1;
+                started.is_cancelled()
+            });
+            if result.is_err() {
+                break result;
+            }
+        }
+    };
     release.send(()).unwrap();
     assert!(started.is_cancelled() && polls >= 2);
     assert!(matches!(result, Err(UnitError::Cancelled)));
@@ -872,7 +885,8 @@ fn join_skip_polls_long_gaps_and_joins_without_an_open() {
         field: "prefix".into(),
         value: json!(100),
     };
-    // Poll before scanning and after each 128-task window, including the short tail.
+    // Poll before scanning, after each 128-task window, including the short
+    // tail, and before waiting for a batch.
     for cancel_at in [None, Some(2), Some(4)] {
         let plan = HelperPlan::new(
             &read,
@@ -907,7 +921,7 @@ fn join_skip_polls_long_gaps_and_joins_without_an_open() {
                 matches!(result, Ok(Pull::End)),
                 "requested an excluded file"
             );
-            assert_eq!(polls, 4);
+            assert_eq!(polls, 5);
         }
         assert!(!pool.accepts(1));
         assert!(matches!(pool.next_interruptible(|| false), Ok(Pull::End)));
@@ -916,7 +930,7 @@ fn join_skip_polls_long_gaps_and_joins_without_an_open() {
 }
 
 #[test]
-fn join_skip_keeps_physical_ordinals_across_lane_widths() {
+fn join_skip_keeps_physical_ordinals_at_every_width() {
     use crate::scan_helpers::{Limits, ScanPool};
     let (read, requests) = join_gap_fixture();
     let hint = ScanPredicate::Eq {
@@ -949,6 +963,7 @@ fn join_skip_keeps_physical_ordinals_across_lane_widths() {
         while let Some(batch) = pool.next().unwrap() {
             files.push(batch.file);
         }
+        files.sort_unstable();
         assert_eq!(files, [1, 4, 5, 6, 8], "workers={workers}");
     }
     assert!(requests()
@@ -1133,4 +1148,15 @@ fn helper_range_grants_survive_cancellation_of_a_sibling_pool() {
     assert_eq!((after.active_requests, after.active_bytes), (0, 0));
     assert_eq!(after.peak_requests, 1);
     assert!(after.peak_bytes > 0 && after.peak_bytes <= BYTE_BUDGET);
+}
+
+/// Four files, for scripted reads under a real plan.
+pub(crate) fn four_file_plan() -> HelperPlan {
+    let fixture = SignedFixture::new(lookahead_objects(), ProviderResponse::Available);
+    unit(
+        &fixture,
+        &["score"],
+        ReadTaskOptions::default(),
+        ReadCancellation::default(),
+    )
 }
