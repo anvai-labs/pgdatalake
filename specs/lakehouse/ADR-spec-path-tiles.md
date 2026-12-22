@@ -1,10 +1,62 @@
-# Decision record · Spec path fixtures · 2026-12-21
+# Decision record · Spec path check
+
+## Decision · 2026-12-22
+
+Check every link target in the text, shown by GitHub or not. Do not read
+Markdown to decide which links count. The fixture tiles and their ratchet
+are retired; their documents remain as test cases.
+
+### Reason
+
+The check answers one question: does each path a spec cites exist? Until now
+it first modelled what GitHub shows, to skip what is not a link. Any error in
+that model could hide a dead link, and each review of
+[#434](https://github.com/anvai-labs/pgdatalake/pull/434),
+[#449](https://github.com/anvai-labs/pgdatalake/pull/449) and
+[#520](https://github.com/anvai-labs/pgdatalake/pull/520) found another.
+
+A Markdown target can only follow a closing bracket and then `(` or a colon.
+Checking the target after each of them covers every live link, whatever
+paragraph, list, table or code span it stands in. A mistake can only report
+or refuse too much, which the author sees.
+
+### Evidence
+
+- On the 134 specs checked at `0799ccfe2c0`, both readers give the same 2,562
+  citations. One line of RULES section 7 needed rewording.
+- [The cases file](../../scripts/spec_path_cases.json) holds the documents of
+  the tiles and of #520 that have a live relative link, with the targets that
+  cmark-gfm or GitHub shows. The previous reader misses at least one in 32 of
+  them. The scan reports or refuses all of them.
+- Judged by cmark-gfm on 60,000 random documents rich in definitions, the
+  scan missed no live relative link; the previous reader missed one or more in
+  1,140. It refused 34,132 of them, the previous reader 15,799. Over 14 other
+  generators of 3,000 documents each, every miss was in superseded text.
+- The check is 244 lines instead of 1,207.
+
+### Trade-offs
+
+1. Inline code that looks like a link is reported or refused. Put it in a
+   fenced block or reword it.
+2. Targets are plain: no angle brackets, parentheses, spaces or backslashes.
+3. What is superseded is defined on the source text, not on the rendered
+   page. A note must close before its text ends. This exemption and fenced
+   code, for links, are the only text left out. Headings and fences still
+   come from the shared block reader, which refuses what it cannot tell.
+4. Change the check again only for a dead link that passes silently outside
+   superseded text. If the fix needs a model of Markdown, reconsider this
+   decision first.
+
+## Superseded · 2026-12-22
+
+The decision of 2026-12-21, replaced for the reason above. The files and
+commands it names were removed with it.
 
 Use paired Markdown fixtures and a one-way ratchet. Keep the production
 reader for this slice. The cost of changing it must be justified by a
 specific case. A new spelling with the right result needs only a JSON case.
 
-## Evidence at enrollment
+### Evidence at enrollment
 
 The [#449 review](https://github.com/anvai-labs/pgdatalake/pull/449)
 took seven rounds plus a focused replay review. The handoff estimates
@@ -44,7 +96,7 @@ SP24 reported a different, nonexistent target. SP25 reported an extra
 definition. SP26 and SP27 track wording and quote cost. A finite corpus
 cannot prove agreement on arbitrary Markdown.
 
-## Decisions and trade-offs
+### Decisions and trade-offs
 
 1. **D1. Keep the source reader and its refusal contract.** A renderer
    loses unused definitions (SP22-unused) and the positions of some
@@ -75,7 +127,7 @@ cannot prove agreement on arbitrary Markdown.
    with owner approval for a CI dependency. Promote one family at a
    time. No production parser migration is scheduled.
 
-## Reproduction
+### Reproduction
 
 Run from the checkout. The ordinary suite uses only the standard library.
 Use one worker on a shared host. The optional jobs flag distributes
