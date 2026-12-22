@@ -188,6 +188,8 @@ names the GUC.
    left to the commit. The buffer can still hold the aborted rows, so from
    then on the session refuses every push and flush, and the commit fails.
    A later discard of the same owner that succeeds clears the refusal.
+   A failed switch (item 5) returns the entry to staged mode, so the abort
+   callback retries the discard for staged entries as well.
    *(2026-12-22: before this the refusal was missing, and the commit could
    have published the aborted rows.)*
 4. **A streamed entry's commit count is the writer's pending rows**, and

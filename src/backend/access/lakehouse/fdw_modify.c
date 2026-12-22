@@ -410,6 +410,28 @@ lakehouse_fdw_write_xact_callback(XactEvent event, void *arg)
 }
 
 /*
+ * Drop the rows the writer holds for subtransactions from "from" on (module
+ * 05c).  Their uploaded files become orphans.  Every caller is handling an
+ * abort, so a failure (a buffer that cannot be re-created, or a contained
+ * panic) is only reported here.  The session then refuses every push and
+ * flush, and so the commit, until a later call that covers those rows
+ * succeeds.
+ */
+static bool
+lakehouse_fdw_discard_from(LakehouseFdwWriteEntry *entry, SubTransactionId from)
+{
+	char		errbuf[1024];
+
+	errbuf[0] = '\0';
+	if (entry->ws == NULL ||
+		pg_datalake_write_discard_from(entry->ws, from, errbuf, sizeof(errbuf)) >= 0)
+		return true;
+	elog(WARNING, "lakehouse: could not discard the rolled-back rows of foreign table \"%s\": %s",
+		 entry->relname, errbuf);
+	return false;
+}
+
+/*
  * Rows staged inside an aborted subtransaction tree are dropped with it:
  * a savepoint-rolled-back INSERT never reaches the committed snapshot (the
  * managed path's rule, tableam.c lakehouse_subxact_callback).
@@ -451,31 +473,26 @@ lakehouse_fdw_write_subxact_callback(SubXactEvent event, SubTransactionId mySubi
 			/*
 			 * Module 05c: the rows are in the writer, one owner per file; the
 			 * aborted subtree's files leave the session as orphans and its
-			 * buffer is dropped. No ERROR may be raised from an abort
-			 * callback: a failure (a buffer that cannot be re-created, or a
-			 * contained panic) is only reported here.  The session then
-			 * refuses every push and flush, and so the commit, until a
-			 * rollback that covers those rows discards them.
+			 * buffer is dropped.
 			 */
-			if (entry->ws != NULL)
+			if (lakehouse_fdw_discard_from(entry, mySubid) &&
+				entry->ws != NULL &&
+				pg_datalake_write_pending_rows(entry->ws) == 0)
 			{
-				char		errbuf[1024];
-
-				errbuf[0] = '\0';
-				if (pg_datalake_write_discard_from(entry->ws, mySubid, errbuf,
-												   sizeof(errbuf)) < 0)
-					elog(WARNING, "lakehouse: could not discard the rows of foreign table \"%s\" for an aborted subtransaction: %s",
-						 entry->relname, errbuf);
-				else if (pg_datalake_write_pending_rows(entry->ws) == 0)
-				{
-					/* No parent rows own the possibly rolled-back policy. */
-					pg_datalake_write_free(entry->ws);
-					entry->ws = NULL;
-				}
+				/* No parent rows own the possibly rolled-back policy. */
+				pg_datalake_write_free(entry->ws);
+				entry->ws = NULL;
 			}
 
 			continue;
 		}
+
+		/*
+		 * A staged entry's writer holds nothing, unless a failed switch could
+		 * not discard what it had pushed.  Those rows are all still staged,
+		 * so retry for every owner.
+		 */
+		(void) lakehouse_fdw_discard_from(entry, TopSubTransactionId);
 		for (i = 0; i < entry->nrows; i++)
 		{
 			if (entry->subids[i] >= mySubid)
@@ -1049,13 +1066,8 @@ lakehouse_fdw_switch_to_streamed(LakehouseFdwWriteEntry *entry)
 	}
 	PG_CATCH();
 	{
-		char		errbuf[1024];
-
 		/* back to staged: nothing of this switch stays in the writer */
-		errbuf[0] = '\0';
-		if (pg_datalake_write_discard_from(entry->ws, 1, errbuf, sizeof(errbuf)) < 0)
-			elog(WARNING, "lakehouse: could not drop the rows of a failed switch for foreign table \"%s\": %s",
-				 entry->relname, errbuf);
+		(void) lakehouse_fdw_discard_from(entry, TopSubTransactionId);
 		entry->streamed = false;
 		MemoryContextSwitchTo(old);
 		PG_RE_THROW();
