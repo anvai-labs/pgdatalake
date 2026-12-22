@@ -1,5 +1,12 @@
 # Lakehouse progress and release gates
 
+## Finite stages on Reader workers
+
+2026-12-22 · [06h F6 finite work](modules/06h-lake-io-frame.md#f6-finite-work-in-a-rust-host-2026-12-21)
+has one shared adapter over `ctrlstep-graph` 0.0.3, tested in both build
+profiles. It replaces an external fixture that CI did not run. ProximaDB
+adoption, use on storage reads and performance qualification remain open.
+
 ## Recorded Reader worker admission
 
 2026-12-21 · The [06h F6 worker port](modules/06h-lake-io-frame.md#f6-worker-admission-and-progress-2026-12-21)

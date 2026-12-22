@@ -691,37 +691,49 @@ Commercial integrations can add policy above the same public contracts.
 
 ## F6 finite work in a Rust host (2026-12-21)
 
-A Rust host can use [ctrlstep-graph 0.0.3](https://crates.io/crates/ctrlstep-graph/0.0.3)
-with the public [worker port](#f6-worker-admission-and-progress-2026-12-21).
-Pin `ctrlstep-graph = "=0.0.3"` in the consumer. The Reader and PostgreSQL
-keep their existing dependency graphs. No workflow service participates.
+A Rust host can run a finite stage on the public
+[worker port](#f6-worker-admission-and-progress-2026-12-21) with
+`published_reader::finite::run_finite`. It is the one adapter between
+that port and [ctrlstep-graph 0.0.3](https://crates.io/crates/ctrlstep-graph/0.0.3).
+Hosts share it instead of each writing the dispatch, cancel and coverage
+rules again. No workflow service participates.
 
-1. Compile completion dependencies with `Graph`. Give each attempt its
-   own frontier and one shared `Morsels` cursor over a finite, approved
-   sequence. For example, process independent chunks of values the host
-   already owns after a checked read. A claim confers no read authority.
-   Keep recorded streams, grants, delete positions and retention charges
-   under the existing Reader contracts. A parked stream still requires a
-   worker for its entire lifetime.
-2. Reserve the group on the host's existing `ReaderWorkers` before
-   taking work. Refuse a shortfall without claiming. Limit concurrent
-   claims to the admitted width. The host sets grain, checks each result
-   and finishes its claim. `Busy` can mean the final ranges are in flight.
-3. Only the host advances the frontier. Require successful job outcomes,
-   a drained cursor and validated results covering the approved domain
-   exactly once. Even a drained cursor cannot certify delivery. Release
-   successors once, after all prerequisites pass.
-4. On failure invalidate the attempt, cancel remaining work, wake waits
-   and drain the group. Dropping an unfinished claim, including during
-   panic unwinding, cancels the cursor and prevents a late sibling from
-   finishing. A cancelled job can also lose a result after finishing a
-   claim. Neither case releases a successor. Keep completion handles
-   through delivery unless deliberately cancelling. Check worker cleanup
-   separately and close the owner before joining at host shutdown.
+Amended 2026-12-22: the Reader now depends on `ctrlstep-graph`, pinned
+with `=0.0.3`. The package has no dependencies, threads or unsafe code.
+No public Reader signature names its types, so a host can pin another
+version. Pinning the same one avoids two copies.
 
-Run `python3 src/test/lakehouse/fixtures/finite-worker-check.py` from the
-repository root. The detached Rust consumer seeds its temporary lockfile
-from the core workspace and disables the Reader's default features. With
-the core dependencies and graph release cached, set `CARGO_NET_OFFLINE=true`.
-The fixture checks local dispatch and completion on in-memory inputs.
-Storage, engine adoption and performance qualification remain separate.
+1. The host compiles completion dependencies with `Graph` and gives each
+   attempt its own frontier. A stage works through a finite, approved
+   sequence, such as independent chunks of values the host already owns
+   after a checked read. A range confers no read authority. Keep recorded
+   streams, grants, delete positions and retention charges under the
+   existing Reader contracts. A parked stream still requires a worker for
+   its entire lifetime and is not finite work.
+2. The host reserves the group on its existing `ReaderWorkers` first. A
+   shortfall is refused there, before any range is taken. The reservation
+   sets the width and the host sets the grain. Workers take the next range
+   when they are free. One that finds none returns to its owner at once.
+3. The stage delivers one output per range, in input order, only after
+   every job succeeded and the accepted ranges cover the input exactly
+   once. Otherwise it delivers no output. The host bounds the bytes of the
+   outputs, checks their content and only then advances its frontier.
+4. On the first failure the stage cancels its token and its cursor, waits
+   for the remaining jobs and returns that failure. An error, a panic,
+   cancellation and incomplete coverage stay distinct. A sibling that
+   stopped because of it never replaces the cause. Nothing is retried, and
+   a new attempt needs a fresh token. The work must observe the token in
+   its own waits. Dropping the stage requests cancellation and cannot
+   wait. Close the owner before joining at host shutdown.
+
+PostgreSQL does not use the adapter. Its parallel workers are separate
+processes and share work through the cursor in shared memory, and only
+the main backend thread may choose a file for a scan helper.
+
+[Stage tests](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/published_reader/finite/tests.rs)
+cover skew, empty input, errors, panics, cancellation, close, an abandoned
+stage and inexact coverage. An
+[external host](../../../src/backend/access/lakehouse/core/pgdatalake-core/tests/finite_stage.rs)
+drives its own graph through the public API. CI runs both with and without
+the Reader's default features. They use in-memory inputs. Storage, engine
+adoption and performance qualification remain separate.

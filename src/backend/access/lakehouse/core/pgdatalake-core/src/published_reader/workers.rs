@@ -180,6 +180,12 @@ pub struct WorkerReservation {
 }
 
 impl WorkerReservation {
+    /// Workers still held, one per job that can be spawned.
+    #[must_use]
+    pub fn width(&self) -> usize {
+        self.slots.len()
+    }
+
     /// Move one owned job to one reserved worker. Pass a fresh token for
     /// each attempt and use a clone in the read and any host-side waits.
     /// Open and drop the borrowed stream within the job. Keep the returned
