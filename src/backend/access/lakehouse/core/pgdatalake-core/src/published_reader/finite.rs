@@ -49,7 +49,10 @@ type Chunk<T> = (Range<usize>, T);
 /// Pass a fresh `token` for each attempt. It is cancelled on any failure,
 /// and `work` must observe it in its own waits. A failed stage waits for
 /// its other jobs, then returns the first failure seen and no output.
-/// Dropping the future cancels the stage but cannot wait for it.
+/// Once polled, dropping the future cancels the stage but cannot wait for
+/// it. When the stage returns, no job holds `work` or its captures any more.
+/// A panic while an output or an error is being dropped can replace the
+/// failure, or reach the caller before the other jobs have stopped.
 ///
 /// A range conveys no authority to read. The host bounds the size of the
 /// outputs, which stay in memory until the stage ends, and advances its own
@@ -88,8 +91,6 @@ where
             }
         }
     }
-    // The jobs own the closure, and each drops it before it reports.
-    drop(work);
 
     let mut chunks = Vec::new();
     while let Some(outcome) = jobs.next().await {

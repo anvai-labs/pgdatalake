@@ -1,4 +1,4 @@
-use super::super::workers::tests::Host;
+use super::super::workers::tests::{Host, SlowDrop};
 use super::*;
 use std::convert::Infallible;
 use std::future::Future;
@@ -268,12 +268,15 @@ fn close_ends_a_running_stage_and_refuses_a_new_one() {
     let host = Host::new(2);
     let group = host.workers.try_reserve(2).unwrap();
     let owner = host.workers.clone();
+    // Closing before both jobs exist would refuse the second one instead.
+    let both = Barrier::new(2);
     let result = block_on(run_finite(
         group,
         2,
         grain(1),
         ReadCancellation::default(),
         move |_, token| {
+            both.wait();
             owner.close();
             until_cancelled(token);
             Ok::<_, Infallible>(())
@@ -293,6 +296,19 @@ fn close_ends_a_running_stage_and_refuses_a_new_one() {
         Err(StageError::Worker(WorkerError::Closed))
     );
     assert!(token.is_cancelled());
+}
+
+#[test]
+fn a_stage_that_was_never_polled_starts_nothing() {
+    let host = Host::new(1);
+    let group = host.workers.try_reserve(1).unwrap();
+    let token = ReadCancellation::default();
+    let none = |_: Range<usize>, _: &ReadCancellation| -> Result<(), Infallible> {
+        panic!("work before the first poll")
+    };
+    drop(run_finite(group, 1, grain(1), token.clone(), none));
+    assert_eq!(host.workers.available(), 1);
+    assert!(!token.is_cancelled(), "there was nothing to cancel");
 }
 
 #[test]
@@ -326,19 +342,26 @@ fn dropping_the_stage_cancels_it() {
 /// What the closure owns, such as a read grant, is gone with the stage.
 #[test]
 fn no_job_keeps_the_closure() {
-    for fail in [false, true] {
-        let grant = Arc::new(());
-        let held = grant.clone();
-        let result = run(2, 8, 1, &ReadCancellation::default(), move |_, _| {
-            let _ = &held;
+    let host = Host::new(2);
+    for (fail, cancel) in [(false, false), (true, false), (false, true)] {
+        host.wait_for(2);
+        let group = host.workers.try_reserve(2).unwrap();
+        let (grant, gone) = SlowDrop::new();
+        let token = ReadCancellation::default();
+        if cancel {
+            token.cancel();
+        }
+        let result = block_on(run_finite(group, 8, grain(1), token, move |_, _| {
+            let _ = &grant;
             if fail {
                 Err("refused")
             } else {
                 Ok(())
             }
-        });
-        assert_eq!(result.is_err(), fail);
-        assert_eq!(Arc::strong_count(&grant), 1);
+        }));
+        // Read it before the workers are idle again.
+        assert!(gone.load(Ordering::SeqCst), "{fail} {cancel}");
+        assert_eq!(result.is_err(), fail || cancel);
     }
 }
 

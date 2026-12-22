@@ -629,7 +629,8 @@ close -> refuse new work, signal accepted jobs -> host joins
   payload outside the lock. If its destructor panics, forget only that
   second payload to keep the serving thread usable. Process aborts and
   a second panic during active unwinding are outside this guarantee.
-* Completion uses a one-shot channel. Wakers must return promptly. Availability follows
+* Completion uses a one-shot channel. A job's captures are dropped before
+  its result is available, also when it never ran. Wakers must return promptly. Availability follows
   worker cleanup. A result is no drain barrier. Close explicitly before
   joining. Close signals pending and running work, wakes idle workers and
   leaves final joining to the host. Noncooperative code can delay join.
@@ -723,8 +724,10 @@ version. Pinning the same one avoids two copies.
    cancellation and incomplete coverage stay distinct. A sibling that
    stopped because of it never replaces the cause. Nothing is retried, and
    a new attempt needs a fresh token. The work must observe the token in
-   its own waits. Dropping the stage requests cancellation and cannot
-   wait. Close the owner before joining at host shutdown.
+   its own waits. Once started, dropping the stage requests cancellation
+   and cannot wait. A returned stage holds no job, and no job holds the
+   closure or a grant in it. Panics in destructors of outputs and errors
+   are outside this guarantee. Close the owner before joining at host shutdown.
 
 PostgreSQL does not use the adapter. Its parallel workers are separate
 processes and share work through the cursor in shared memory, and only

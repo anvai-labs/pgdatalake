@@ -190,6 +190,7 @@ impl WorkerReservation {
     /// each attempt and use a clone in the read and any host-side waits.
     /// Open and drop the borrowed stream within the job. Keep the returned
     /// completion alive until the job ends or cancellation is intended.
+    /// The job's captures are dropped before its result is available.
     pub fn spawn<T: Send + 'static>(
         &mut self,
         token: ReadCancellation,
@@ -205,6 +206,8 @@ impl WorkerReservation {
         let signal = token.clone();
         let run = move || {
             let value = if signal.is_cancelled() {
+                // As after a run, what the job owned goes before the result.
+                drop(work);
                 Err(WorkerError::Cancelled)
             } else {
                 let output = work();
