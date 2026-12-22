@@ -234,6 +234,112 @@ class ReadPlanningAstTest(unittest.TestCase):
                                       '\t__typeof__(&lakehouse_read_size) const size = lakehouse_read_size;\n'
                                       '\t(void) size(root, rel, &managed_sizer, 0);\n'), [NOCALL])
 
+    def test_builtin_memcpy_into_a_path_cost_member(self):
+        helper = '\nvoid probe(Path *path, const Cost *source) { %s; }\n'
+        copies = (
+            '__builtin_memcpy((void *)&(path->startup_cost), source, sizeof(Cost))',
+            '__builtin___memcpy_chk(&path->total_cost, source, sizeof(Cost), sizeof(Cost))',
+            'COPY_COST(path->startup_cost, source)',
+        )
+        define = '#define COPY_COST(field, src) __builtin_memcpy(&(field), (src), sizeof(field))\n'
+        for face, source in (('managed_scan.c', MANAGED), ('fdw_plan.c', FDW)):
+            for copy in copies:
+                with self.subTest(face=face, copy=copy):
+                    problems = self.check(face, source + define + helper % copy)
+                    self.assertEqual(len(problems), 1, problems)
+                    field = 'startup_cost' if 'startup_cost' in copy else 'total_cost'
+                    self.assert_flagged(problems, f'copies bytes into Path.{field} with a memcpy builtin [ast]')
+
+    def test_builtin_memcpy_with_extension_and_typeof_spelling(self):
+        for face, source in (('managed_scan.c', MANAGED), ('fdw_plan.c', FDW)):
+            for builtin, extra_arg in (('__builtin_memcpy', ''), ('__builtin___memcpy_chk', ', sizeof(*source)')):
+                for callee, dest in ((builtin, '(__typeof__((void *) 0)) &path->total_cost'),
+                                     (f'(__extension__ {builtin})', '&path->total_cost'),
+                                     (builtin, '(__extension__ &path->total_cost)')):
+                    with self.subTest(face=face, callee=callee, dest=dest):
+                        helper = ('\nvoid probe(Path *path, const Cost *source) { (void) '
+                                  f'{callee}({dest}, source, sizeof(*source){extra_arg}); }}\n')
+                        problems = self.check(face, source + helper)
+                        self.assertEqual(len(problems), 1, problems)
+                        self.assert_flagged(problems, 'copies bytes into Path.total_cost with a memcpy builtin [ast]')
+
+    def test_builtin_memcpy_in_potentially_evaluated_statement_context(self):
+        for face, source in (('managed_scan.c', MANAGED), ('fdw_plan.c', FDW)):
+            for builtin, extra_arg in (('__builtin_memcpy', ''), ('__builtin___memcpy_chk', ', sizeof(*source)')):
+                copy = f'{builtin}(&path->total_cost, source, sizeof(*source){extra_arg})'
+                real_copy = copy.replace('&path->', '&__real__ path->', 1)
+                cases = (
+                    (f'if (enabled) {{ (void) {real_copy}; }}', 1),
+                    (f'for (; enabled; --enabled) {{ {copy}; }}', 1),
+                    (f'do {{ (void) {copy}; }} while (0);', 1),
+                    (f'__attribute__((nomerge)) {{ {copy}; }}', 1),
+                    (f'if (enabled) __attribute__((nomerge)) {{ {copy}; }}', 1),
+                    (f'__attribute__((nomerge)) {copy};', 1),
+                    (f'if (enabled) __attribute__((nomerge)) {copy};', 0),
+                    (f'goto write_cost; write_cost: {copy};', 1),
+                    (f'switch (enabled) {{ case 1: {copy}; break; default: {copy}; }}', 2),
+                    (f'if (enabled) write_cost: {copy};', 0),
+                    (copy.replace('&path->total_cost', '&_Generic(0, int: path->total_cost)') + ';', 1),
+                    ('Cost other; ' + copy.replace('&path->total_cost',
+                                                   '&_Generic(0, int: other, default: path->total_cost)') + ';', 0),
+                    (f'(void) sizeof({copy});', 0),
+                    (f'(void) (__typeof__({copy})) 0;', 0),
+                    (f'(void) sizeof(({{ {copy}; 1; }}));', 0),
+                    (f'(void) _Generic(0, int: 0, default: {copy});', 0),
+                )
+                for statement, expected in cases:
+                    with self.subTest(face=face, statement=statement):
+                        helper = ('\nvoid probe(Path *path, const Cost *source, int enabled)\n'
+                                  f'{{ {statement} }}\n')
+                        problems = self.check(face, source + helper)
+                        self.assertEqual(len(problems), expected, problems)
+                        if expected:
+                            self.assert_flagged(problems, 'copies bytes into Path.total_cost with a memcpy builtin')
+
+    def test_builtin_memcpy_checks_only_nonempty_copies_to_a_proved_path_cost(self):
+        helper = ('\nvoid probe(Path *path, Cost *other, __SIZE_TYPE__ n)\n'
+                  '{\n    %s;\n}\n')
+        for statement in (
+            '__builtin_memcpy(other, &path->total_cost, sizeof(Cost))',
+            '__builtin_memcpy(&path->total_cost, other, sizeof(Cost) - sizeof(Cost))',
+            '__builtin_memcpy(&path->total_cost, other, n)',
+            'Cost *alias = &path->total_cost; __builtin_memcpy(alias, other, sizeof(Cost))',
+            'struct Path { Cost total_cost; } local; __builtin_memcpy(&local.total_cost, other, sizeof(Cost))',
+        ):
+            with self.subTest(statement=statement):
+                self.assertEqual(self.check('managed_scan.c', MANAGED + helper % statement), [])
+
+    def test_copy_builtin_checks_the_declaration_each_call_references(self):
+        for face, source in (('managed_scan.c', MANAGED), ('fdw_plan.c', FDW)):
+            for builtin, extra_arg in (('__builtin_memcpy', False), ('__builtin___memcpy_chk', True)):
+                with self.subTest(face=face, builtin=builtin):
+                    params = 'void *, const void *, __SIZE_TYPE__' + (', __SIZE_TYPE__' if extra_arg else '')
+                    args = '&path->total_cost, source, sizeof(*source)' + (', sizeof(*source)' if extra_arg else '')
+                    copy = ('\nvoid %s(Path *path, const Cost *source)\n'
+                            f'{{ (void) {builtin}({args}); }}\n')
+                    implicit = copy % 'implicit_copy'
+                    text = source + implicit + f'extern void *{builtin}({params});\n' + copy % 'explicit_copy'
+                    line = (source + implicit).count('\n')
+                    self.assertEqual(self.check(face, text),
+                                     [f'{face}:{line}: copies bytes into Path.total_cost with a memcpy builtin [ast]'])
+
+    def test_memcpy_ignores_libc_and_explicit_builtin_lookalikes(self):
+        cases = (
+            ('#include <string.h>\n', 'memcpy', 'sizeof(*source)'),
+            ('static int __builtin_memcpy(Cost *out, const Cost *in, int n) { return n; }\n',
+             '__builtin_memcpy', '8'),
+            ('static int __builtin___memcpy_chk(Cost *out, const Cost *in, int n, int max) { return n; }\n',
+             '__builtin___memcpy_chk', '8, 8'),
+            ('extern void *__builtin_memcpy(void *, const void *, __SIZE_TYPE__) __asm__("copy_nothing");\n',
+             '__builtin_memcpy', 'sizeof(*source)'),
+        )
+        for face, source in (('managed_scan.c', MANAGED), ('fdw_plan.c', FDW)):
+            for declaration, name, length in cases:
+                with self.subTest(face=face, name=name, declaration=declaration):
+                    helper = ('\nvoid probe(Path *path, const Cost *source) { (void) '
+                              f'{name}(&path->total_cost, source, {length}); }}\n')
+                    self.assertEqual(self.check(face, source + declaration + helper), [])
+
     def test_direct_rule_violations(self):
         cases = {
             PRICE_WRITE: ("\t\tpath->total_cost = 42;\n", "sets total_cost from a value"),
@@ -470,6 +576,14 @@ class RealFaceAstTest(unittest.TestCase):
             with self.subTest(fragment=fragment):
                 problems = self.parse(name, (old, new))
                 self.assertTrue(any(fragment in problem for problem in problems), (fragment, problems))
+
+    def test_real_managed_path_cost_memcpy(self):
+        replace = ('path->total_cost = cost.total_cost;',
+                   'Cost supplied = 42;\n'
+                   '\t\t\t__builtin_memcpy(&path->total_cost, &supplied, sizeof(supplied));')
+        problems = self.parse('managed_scan.c', replace)
+        self.assertEqual(len(problems), 1, problems)
+        self.assertIn('copies bytes into Path.total_cost with a memcpy builtin [ast]', problems[0])
 
     def test_real_foreign_path_costs_through_fixed_pointer(self):
         pointer = ('path = create_foreignscan_path(',

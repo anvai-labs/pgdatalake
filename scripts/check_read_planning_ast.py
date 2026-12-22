@@ -37,7 +37,7 @@ skipped and exits 0, unless --require is given.
 """
 
 import argparse
-from ctypes import c_uint
+from ctypes import c_longlong, c_uint, c_void_p
 import json
 import os
 from pathlib import Path
@@ -47,7 +47,7 @@ import subprocess
 import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from check_read_planning import ENTRY_POINTS, LAKE, MODEL  # noqa: E402
+from check_read_planning import ENTRY_POINTS, LAKE, MODEL, PARTIAL_COST  # noqa: E402
 
 COST_FIELDS = ("startup_cost", "total_cost")
 INPUT_FIELDS = ("rows", "pages", "tuples")
@@ -64,6 +64,8 @@ UNARY_WRITE_OPS = {1: "++", 2: "--", 3: "++", 4: "--"}
 BINARY_ASSIGN = 22
 COMPOUND_WRITE_OPS = dict(enumerate(("*=", "/=", "%=", "+=", "-=", "<<=", ">>=", "&=", "^=", "|="), 23))
 FOREIGN_PATH = "create_foreignscan_path"
+MEMCPY_BUILTINS = {"__builtin_memcpy": 3, "__builtin___memcpy_chk": 4}
+EVAL_INT = 1  # CXEvalResultKind in clang-c/Index.h.
 # Flags of GCC's command line that clang's parser rejects or need not see.
 DROP_FLAGS = {"-c", "-MD", "-fpch-deps"}
 DROP_WITH_VALUE = {"-o", "-MF", "-MQ", "-MT"}
@@ -97,6 +99,19 @@ def bindings():
     initializer.argtypes = [cindex.Cursor]
     initializer.restype = cindex.Cursor
     initializer.errcheck = cindex.Cursor.from_cursor_result
+    evaluation = (
+        ("clang_Cursor_Evaluate", cindex.Cursor, c_void_p),
+        ("clang_EvalResult_getKind", c_void_p, c_uint),
+        ("clang_EvalResult_getAsLongLong", c_void_p, c_longlong),
+        ("clang_EvalResult_dispose", c_void_p, None),
+    )
+    for name, argtype, restype in evaluation:
+        try:
+            function = getattr(cindex.conf.lib, name)
+        except AttributeError:
+            return None, "libclang lacks the cursor evaluation API (use the pinned libclang)"
+        function.argtypes = [argtype]
+        function.restype = restype
     return cindex, None
 
 
@@ -276,6 +291,7 @@ class Face:
         model_record = self.model_cost_record()
         self.check_model_values(found, model_record)
         self.check_model_addresses(model_record)
+        self.check_path_cost_copies()
         for function in found.values():
             self.check_writes(function)
             self.check_model_calls(function)
@@ -417,6 +433,138 @@ class Face:
                 # A choice is a violation only when every exposed arm is one.
                 name = names.pop() if len(names) == 1 else f"a {COST_TYPE} value or member"
                 self.problems.append(f"{self.where(cursor)}: takes the address of {name} [ast]")
+
+    def path_record(self):
+        """The Path record passed to the actual shared partial-cost declaration."""
+        for decl in self.tu.cursor.get_children():
+            if decl.kind != self.kind.FUNCTION_DECL or decl.spelling != PARTIAL_COST:
+                continue
+            location = decl.location.file
+            if location is None or self.real(location.name) != self.model_header:
+                continue
+            first = next(iter(decl.get_arguments()), None)
+            if first is not None:
+                pointer = first.type.get_canonical()
+                if pointer.kind == self.ci.TypeKind.POINTER:
+                    record = pointer.get_pointee().get_canonical().get_declaration()
+                    if record.kind == self.kind.STRUCT_DECL:
+                        return record.canonical
+        return None
+
+    def unwrap_extension(self, expr):
+        unary = self.ci.conf.lib.clang_getCursorUnaryOperatorKind
+        expr = self.unwrap(expr)
+        while expr is not None and expr.kind == self.kind.UNARY_OPERATOR and unary(expr) == UNARY_EXTENSION:
+            expr = self.unwrap(next(iter(expr.get_children()), None))
+        return expr
+
+    def cast_operand(self, cast):
+        # A typeof operand in the cast's type can also be an expression
+        # cursor. The actual cast operand follows the type children.
+        return next((child for child in reversed(list(cast.get_children())) if child.kind.is_expression()), None)
+
+    def standalone_calls(self):
+        """Reach expression statements via statement edges, not expression subtrees."""
+        compound, opaque = self.kind.COMPOUND_STMT, self.kind.UNEXPOSED_STMT
+        controls = {self.kind.IF_STMT, self.kind.FOR_STMT, self.kind.WHILE_STMT, self.kind.DO_STMT,
+                    self.kind.SWITCH_STMT}
+        labels = {self.kind.CASE_STMT, self.kind.DEFAULT_STMT, self.kind.LABEL_STMT}
+        bodies = controls | labels | {compound, opaque}
+        for function in self.functions():
+            pending = [(child, False) for child in function.get_children() if child.kind == compound]
+            while pending:
+                stmt, direct = pending.pop()
+                if stmt.kind == compound:
+                    pending.extend((child, True) for child in reversed(list(stmt.get_children())))
+                elif stmt.kind in controls:
+                    # Braced bodies and intervening labels/control statements
+                    # are distinct children from conditions and init expressions.
+                    pending.extend((child, False) for child in reversed(list(stmt.get_children()))
+                                   if child.kind in bodies)
+                elif stmt.kind in labels:
+                    # The labeled statement follows any case value or range.
+                    children = list(stmt.get_children())
+                    if children and (direct or children[-1].kind in bodies):
+                        pending.append((children[-1], direct))
+                elif stmt.kind == opaque:
+                    # Clang exposes attributed statements as a wrapper. Only
+                    # follow a single payload; never open expression subtrees.
+                    children = [child for child in stmt.get_children() if not child.kind.is_attribute()]
+                    if len(children) == 1:
+                        child = children[0]
+                        if child.kind in bodies or (direct and child.kind.is_expression()):
+                            pending.append((child, direct))
+                elif direct and stmt.kind.is_expression():
+                    expr = self.unwrap_extension(stmt)
+                    while expr is not None and expr.kind == self.kind.CSTYLE_CAST_EXPR:
+                        expr = self.unwrap_extension(self.cast_operand(expr))
+                    if expr is not None and expr.kind == self.kind.CALL_EXPR and self.in_face(expr):
+                        yield expr
+
+    def builtin_memcpy_calls(self):
+        """Only implicitly declared Clang builtins, not libc or user declarations."""
+        # libclang resolves references to implicit builtins but does not visit
+        # their declarations. A later prototype can share a canonical ID.
+        explicit = {cursor for cursor in self.tu.cursor.walk_preorder()
+                    if cursor.kind == self.kind.FUNCTION_DECL and cursor.spelling in MEMCPY_BUILTINS}
+        for call in self.standalone_calls():
+            decl = self.named_function(self.unwrap_extension(self.call_target(call)))
+            if (decl is None or decl.spelling not in MEMCPY_BUILTINS or decl in explicit
+                    or decl.linkage != self.ci.LinkageKind.EXTERNAL):
+                continue
+            args = list(call.get_arguments())
+            if len(args) == MEMCPY_BUILTINS[decl.spelling]:
+                yield call, args
+
+    def addressed_path_cost(self, destination, path_record):
+        address = self.unwrap_extension(destination)
+        if address is not None and address.kind == self.kind.CSTYLE_CAST_EXPR:
+            target = address.type.get_canonical()
+            if target.kind != self.ci.TypeKind.POINTER or target.get_pointee().kind != self.ci.TypeKind.VOID:
+                return None
+            address = self.unwrap_extension(self.cast_operand(address))
+        unary = self.ci.conf.lib.clang_getCursorUnaryOperatorKind
+        if address is None or address.kind != self.kind.UNARY_OPERATOR or unary(address) != UNARY_ADDRESS_OF:
+            return None
+        field = self.unwrap_extension(next(iter(address.get_children()), None))
+        real_types = (self.ci.TypeKind.FLOAT, self.ci.TypeKind.DOUBLE, self.ci.TypeKind.LONGDOUBLE)
+        while field is not None:
+            if field.kind == self.kind.UNARY_OPERATOR and unary(field) == UNARY_REAL:
+                field = self.unwrap_extension(next(iter(field.get_children()), None))
+                if field is None or field.type.get_canonical().kind not in real_types:
+                    return None  # __real__ preserves a real scalar lvalue, not a complex operand.
+            elif field.kind == self.kind.GENERIC_SELECTION_EXPR:
+                children = list(field.get_children())
+                if len(children) != 2 or not children[1].kind.is_expression():
+                    return None  # libclang does not expose the selected arm of a multi-arm generic.
+                field = self.unwrap_extension(children[1])
+            else:
+                break
+        if field is None or field.kind != self.kind.MEMBER_REF_EXPR or field.spelling not in COST_FIELDS:
+            return None
+        decl = field.referenced
+        parent = decl.semantic_parent if decl is not None else None
+        return field.spelling if parent is not None and parent.canonical == path_record else None
+
+    def nonzero_copy_size(self, size):
+        lib = self.ci.conf.lib
+        result = lib.clang_Cursor_Evaluate(size)
+        if not result:
+            return False
+        try:
+            return (lib.clang_EvalResult_getKind(result) == EVAL_INT
+                    and lib.clang_EvalResult_getAsLongLong(result) != 0)
+        finally:
+            lib.clang_EvalResult_dispose(result)
+
+    def check_path_cost_copies(self):
+        path_record = self.path_record()
+        if path_record is None:
+            return
+        for call, args in self.builtin_memcpy_calls():
+            field = self.addressed_path_cost(args[0], path_record)
+            if field and self.nonzero_copy_size(args[2]):
+                self.problems.append(f"{self.where(call)}: copies bytes into Path.{field} with a memcpy builtin [ast]")
 
     def check_writes(self, function):
         for target, op, value, cursor in self.writes(function):
