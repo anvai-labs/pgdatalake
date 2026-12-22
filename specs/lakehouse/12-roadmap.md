@@ -247,17 +247,22 @@ Frozen above, or on these tracks:
 Pull requests open on these tracks on 2026-12-22 land under their own gates,
 and measurements already owed are taken. So do the remaining pull
 requests of the first wave of the Reader crate plan the owner approved that
-day, whether they were open yet or not. That wave is a closed list: the
-ScanUnit v1 record and its checks (#578), memory admission, a tidying of the
-Parquet modules, test evidence for finite work, and a closing documentation
-change that records where the plan restarts. Everything else of the plan in
+day, whether they were open yet or not. What remains of that wave is a closed list: the
+ScanUnit v1 record and its checks (#578), memory admission (the
+[admission port](modules/06h-lake-io-frame.md#admission-port), without a
+Reader that uses it), a tidying of the Parquet, publication and managed
+visibility modules that changes no behaviour, test evidence for finite work,
+and a closing documentation change that records where the plan restarts.
+Everything else of the plan in
 [06h](modules/06h-lake-io-frame.md#group-5-preparation-ports-and-module-order-2026-12-22)
 is frozen, and in particular the lease and credit ports among its
 [internal ports](modules/06h-lake-io-frame.md#internal-ports) (`RangeLease`,
-`CreditOwner`) and the move of the files to `anvai-io-reader`, step 4 of its
-[order of work](modules/06h-lake-io-frame.md#order-of-work). This holds for
-[06e](modules/06e-lake-io-transition.md) too, whose step B those groups
-refine.
+`CreditOwner`), and steps 3 and 4 of its
+[order of work](modules/06h-lake-io-frame.md#order-of-work): a Reader that
+executes ScanUnits, hosts that use the admission port, and the move of the
+files to `anvai-io-reader`. This holds for
+[06e](modules/06e-lake-io-transition.md) too, whose step B Groups 3 to 5 of
+06h refine.
 A frozen track restarts only when
 the owner names it; the R2 gate passing is the occasion to ask.
 
