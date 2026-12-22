@@ -23,6 +23,33 @@ fn duplicate() -> ParquetRows {
 }
 
 #[test]
+fn release_batch_without_invalidating_held_projection() {
+    let ids = Arc::new(Int32Array::from(vec![11]));
+    let key = Arc::new(UInt32Array::from(vec![7]));
+    let projected = Arc::downgrade(&ids);
+    let private = Arc::downgrade(&key);
+    let batch =
+        RecordBatch::try_from_iter([("s", ids as ArrayRef), ("key", key as ArrayRef)]).unwrap();
+    let mut rows = ParquetRows::from_test_batches(std::iter::once(Ok(batch)).chain(
+        std::iter::from_fn(move || {
+            assert!(
+                private.upgrade().is_none(),
+                "private column still owned at decoder entry"
+            );
+            None
+        }),
+    ));
+    rows.column_indices.push(1);
+    let held = rows.next_file_batch(0).unwrap().unwrap();
+    assert!(rows.next_file_batch(0).unwrap().is_none());
+    drop(rows);
+    assert_eq!(held.data.num_columns(), 1);
+    assert_eq!(projected.upgrade().unwrap().value(0), 11);
+    drop(held);
+    assert!(projected.upgrade().is_none());
+}
+
+#[test]
 fn helper_views_need_credit_for_each_occurrence_before_conversion() {
     let bytes = 8 + 2 * (size_of::<BatchColumnView>() + 2 * (1 + size_of::<i64>()));
     for exact in [false, true] {
