@@ -320,6 +320,19 @@ no byte or row threshold, no age deadline and no idle quiesce. Spec 17 §4
 proposes the size and age triggers, with the deadline as
 `publish_max_delay`.)*
 
+**The loop as it runs (2026-12-22).** Each cycle takes the eligible tables
+oldest unpublished segment first, by the earliest `staged_at` of each
+table, and publishes them one at a time, each in its own transaction. A
+publish that fails is logged with the SQLSTATE and message it raised, and
+is retried at the next cycle. The worker reloads its configuration on
+SIGHUP, so a changed `lakehouse.publish_max_lag` wakes a sleeping worker
+and applies from then on. Between cycles it waits the lag, and at least one
+second: a lag of zero means that floor, not a loop without a pause. A reload
+or a shutdown ends the wait early, and after a reload the next cycle starts
+at once. The lag is at most 2147483 s, so that the wait fits the latch
+timeout in milliseconds. Pinned by
+`fixtures/publisher-reload-check.sh` against the live stack.
+
 **Scope (per-table opt-in, extension 1.30):** the worker drains only the
 tables that opted in with `WITH (auto_publish = on)`; nothing is handed to
 it by default. The discovery query still sees every relid with unpublished

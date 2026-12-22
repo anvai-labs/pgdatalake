@@ -19,6 +19,7 @@
 #include "nodes/makefuncs.h"
 #include "pgstat.h"
 #include "postmaster/bgworker.h"
+#include "postmaster/interrupt.h"
 #include "executor/spi.h"
 #include "funcapi.h"
 #include "utils/lsyscache.h"
@@ -28,6 +29,7 @@
 #include "storage/latch.h"
 #include "tcop/tcopprot.h"
 #include "utils/builtins.h"
+#include "utils/guc.h"
 #include "utils/snapmgr.h"
 
 #include "lakehouse_tableam.h"
@@ -159,9 +161,17 @@ pg_lakehouse_start_publisher(PG_FUNCTION_ARGS)
  * delta segments and run lakehouse.publish_staged() for it (the
  * emission core + ledger flip of slices P4.1/2). Each table publishes
  * in its OWN transaction so one bad table never wedges the loop; a
- * failing table (e.g. unreachable catalog) logs a WARNING and is
+ * failing table (e.g. unreachable catalog) is logged with its cause and
  * retried next cycle — never fatal to the worker.
+ *
+ * Tables are taken oldest unpublished segment first (spec 17 §4: "Prefer
+ * the oldest eligible segment across tables"), so a slow or failing table delays the newer ones only.
+ * The worker reloads its configuration on SIGHUP: publish_max_lag follows a
+ * reload without a restart. A lag of zero sleeps the floor below, never a
+ * zero timeout that would spin the loop.
  */
+#define PUBLISHER_MIN_SLEEP_S	1
+
 static volatile sig_atomic_t got_sigterm = false;
 
 static void
@@ -181,6 +191,8 @@ lakehouse_publisher_main(Datum main_arg)
 	const char *dbname = lakehouse_publish_database
 		? lakehouse_publish_database : "postgres";
 
+	/* a background worker ignores SIGHUP unless it installs a handler */
+	pqsignal(SIGHUP, SignalHandlerForConfigReload);
 	pqsignal(SIGTERM, publisher_sigterm);
 	BackgroundWorkerUnblockSignals();
 	BackgroundWorkerInitializeConnection(dbname, NULL, 0);
@@ -202,6 +214,12 @@ lakehouse_publisher_main(Datum main_arg)
 		 */
 		Oid		   *volatile relids = NULL;
 
+		if (ConfigReloadPending)
+		{
+			ConfigReloadPending = false;
+			ProcessConfigFile(PGC_SIGHUP);
+		}
+
 		/* one transaction per CYCLE: discover + publish + flip */
 		SetCurrentStatementStartTimestamp();
 		StartTransactionCommand();
@@ -209,9 +227,11 @@ lakehouse_publisher_main(Datum main_arg)
 		SPI_connect();
 		PG_TRY();
 		{
-			ret = SPI_execute(psprintf("SELECT DISTINCT relid FROM"
+			ret = SPI_execute(psprintf("SELECT relid FROM"
 									   " lakehouse.lakehouse_delta_segments"
-									   " WHERE NOT published%s",
+									   " WHERE NOT published%s"
+									   " GROUP BY relid"
+									   " ORDER BY pg_catalog.min(staged_at), relid",
 									   legacy_discovery_filter()), true, 0);
 			if (ret == SPI_OK_SELECT && SPI_processed > 0)
 			{
@@ -310,14 +330,23 @@ lakehouse_publisher_main(Datum main_arg)
 			{
 				/*
 				 * failure path: abort (ledger untouched) — the segment
-				 * retries next cycle
+				 * retries next cycle. The cause is copied out of ErrorContext
+				 * before the state is flushed, so the log line can carry it.
 				 */
+				ErrorData  *cause;
+
+				MemoryContextSwitchTo(TopMemoryContext);
+				cause = CopyErrorData();
 				FlushErrorState();
 				AbortCurrentTransaction();
 				ereport(LOG,
 						(errmsg("lakehouse publisher: publish of %u failed,"
 								" retrying next cycle",
-								(unsigned) relids[i])));
+								(unsigned) relids[i]),
+						 errdetail("The publish raised %s: %s",
+								   unpack_sql_state(cause->sqlerrcode),
+								   cause->message ? cause->message : "no message")));
+				FreeErrorData(cause);
 			}
 			PG_END_TRY();
 		}
@@ -332,7 +361,7 @@ lakehouse_publisher_main(Datum main_arg)
 sleep_cycle:
 		rc = WaitLatch(MyLatch,
 					   WL_LATCH_SET | WL_TIMEOUT | WL_POSTMASTER_DEATH,
-					   (long) lakehouse_publish_max_lag * 1000,
+					   (long) Max(lakehouse_publish_max_lag, PUBLISHER_MIN_SLEEP_S) * 1000,
 					   PG_WAIT_EXTENSION);
 		ResetLatch(MyLatch);
 		if (rc & WL_POSTMASTER_DEATH || got_sigterm)

@@ -422,6 +422,17 @@ jobs:
           pg_ctl -D "$SCOPE_PGHOST/data" -l "$SCOPE_PGHOST/server.log" -o "-k $SCOPE_PGHOST -p $PGPORT -c listen_addresses='' -c shared_preload_libraries=lakehouse -c lakehouse.publisher_enabled=on -c lakehouse.publish_max_lag=2 -c lakehouse.publish_database=postgres" -w start
           SERVER_LOG="$SCOPE_PGHOST/server.log" sh src/test/lakehouse/fixtures/publisher-scope-check.sh
           pg_ctl -D "$SCOPE_PGHOST/data" -m fast -w stop
+          # publisher reload, order, failure cause and sleep floor: its own
+          # server, started with a LONG lag that the fixture shortens by reload
+          export RELOAD_PGHOST="$RUNNER_TEMP/reload-smoke"
+          export PGHOST="$RELOAD_PGHOST" PGPORT=52600
+          mkdir -m 700 "$RELOAD_PGHOST"
+          initdb -D "$RELOAD_PGHOST/data" -A trust -U "$PGUSER" --no-locale
+          # in the file, not -c: a command-line value outranks every reload
+          echo "lakehouse.publish_max_lag = 600" >> "$RELOAD_PGHOST/data/postgresql.conf"
+          pg_ctl -D "$RELOAD_PGHOST/data" -l "$RELOAD_PGHOST/server.log" -o "-k $RELOAD_PGHOST -p $PGPORT -c listen_addresses='' -c shared_preload_libraries=lakehouse -c lakehouse.publisher_enabled=on -c lakehouse.publish_database=postgres" -w start
+          SERVER_LOG="$RELOAD_PGHOST/server.log" sh src/test/lakehouse/fixtures/publisher-reload-check.sh
+          pg_ctl -D "$RELOAD_PGHOST/data" -m fast -w stop
           # a standby session cannot register the publisher (04b, 06i's hold)
           mkdir -m 700 "$RUNNER_TEMP/standby-smoke"
           sh src/test/lakehouse/fixtures/publisher-standby-check.sh "$RUNNER_TEMP/standby-smoke" 52597
@@ -565,6 +576,7 @@ jobs:
             ${{ runner.temp }}/marker-smoke/server.log
             ${{ runner.temp }}/scoped-smoke/server.log
             ${{ runner.temp }}/scope-smoke/server.log
+            ${{ runner.temp }}/reload-smoke/server.log
           if-no-files-found: ignore
           retention-days: 7
 
