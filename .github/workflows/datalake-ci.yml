@@ -50,9 +50,16 @@ jobs:
         id: filter
         with:
           filters: |
-            # Rust core: crate sources + manifests/lock (drives fmt/clippy/
-            # test/audit AND the backend build, which links the staticlib)
+            # The Rust core and the C side of its generated interface.
             rust:
+              - 'src/backend/access/lakehouse/**/*.c'
+              - 'src/backend/access/lakehouse/**/*.h'
+              - 'src/test/lakehouse/**/*.c'
+              - 'src/test/lakehouse/**/*.h'
+              - 'src/backend/access/lakehouse/meson.build'
+              - 'src/backend/access/lakehouse/rust_build.py'
+              - 'src/backend/access/lakehouse/stock/Makefile'
+              - 'src/backend/access/lakehouse/stock/SHARED_SOURCES'
               - 'src/backend/access/lakehouse/core/**'
               - 'scripts/reader_conformance.py'
               - 'specs/lakehouse/modules/fixtures/run-*-v1*.json'

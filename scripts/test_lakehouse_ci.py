@@ -42,6 +42,20 @@ class Qualification(unittest.TestCase):
             'cargo +"$RUST_PIN" test --locked --release -p pgdatalake-core --doc',
         ])
 
+    def test_c_boundary_selects_both_rust_jobs(self):
+        changes = JOBS["changes"]
+        step = next(s for s in changes["steps"] if s.get("id") == "filter")
+        rust = yaml.safe_load(step["with"]["filters"])["rust"]
+        lake = "src/backend/access/lakehouse"
+        for tree in (lake, "src/test/lakehouse"):
+            for suffix in ("c", "h"):
+                self.assertIn(f"{tree}/**/*.{suffix}", rust)
+        for path in ("meson.build", "rust_build.py", "stock/Makefile", "stock/SHARED_SOURCES"):
+            self.assertIn(f"{lake}/{path}", rust)
+        self.assertEqual(changes["outputs"]["rust"], "${{ steps.filter.outputs.rust }}")
+        for name in ("rust-checks", "macos-core"):
+            self.assertIn("needs.changes.outputs.rust == 'true'", JOBS[name]["if"])
+
     def test_selection(self):
         changes = JOBS["changes"]
         plan = next(step for step in changes["steps"] if step.get("id") == "plan")
