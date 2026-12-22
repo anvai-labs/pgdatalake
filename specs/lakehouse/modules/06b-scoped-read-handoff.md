@@ -284,7 +284,8 @@ data ranges). A look-ahead wave reads its footers through the handle and
 never caches them, and a rewind drops the footers it kept, so its files ask
 for the probe and both footer ranges again on the later pass.
 
-The evidence is the Rust tests of `read_task_tests.rs` and `read_binding.rs`:
+The evidence is the Rust tests of `read_task_tests.rs`, `read_binding.rs`
+and `read_root.rs`:
 the signed loopback provider, which records every request, and the
 thread-local count of remote handles a test thread opens. For the test table
 (two data files, two manifests, one equality-delete file) a bound scan opens
