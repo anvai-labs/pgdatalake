@@ -189,6 +189,8 @@ stays current. The same test requires zero provider calls for wrong
 credential scope, stale ownership, expired credentials and excess members.
 This qualifies the preparation and lifetime boundary. One-shot native
 authorization and dispatch still require the two reply-loss drills below.
+*(Corrected 2026-12-22: both drills now run in CI, in
+`native-managed-dispatch-check.py`.)*
 
 ### Native prepare-only diagnostic
 
