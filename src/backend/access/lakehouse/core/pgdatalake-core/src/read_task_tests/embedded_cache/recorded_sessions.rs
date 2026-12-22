@@ -268,3 +268,89 @@ fn verified_tiny_owner_cancelled_after_first_file_keeps_peer_and_retry_live() {
         assert_eq!(pool.retained_bytes(), 0);
     }
 }
+
+#[test]
+fn funded_stream_refusal_and_cancellation_never_publish() {
+    use crate::published_reader::ReaderAdmission;
+    use std::sync::Arc;
+
+    for cancel in [false, true] {
+        let mut f = verified_fixture(false, 1 << 20);
+        let lease = Arc::new(());
+        let token = f.token.clone();
+        let weak = Arc::downgrade(&lease);
+        let owner = ReaderAdmission::funded(1, 1, BYTE_BUDGET, move |_| {
+            if cancel {
+                token.cancel();
+                weak.upgrade()
+            } else {
+                None
+            }
+        });
+        f.admission = Some(owner.clone());
+        f.with_stream(
+            f.key,
+            &f.token,
+            &S3RequestMeter::default(),
+            || grant(true),
+            |stream| {
+                for _ in 0..2 {
+                    let error = stream.next_batch().unwrap_err();
+                    if cancel {
+                        assert!(matches!(
+                            error,
+                            VisibleReadError::Storage(StorageError::ReadInterrupted)
+                        ));
+                    } else {
+                        assert!(matches!(error, VisibleReadError::Unavailable(_)));
+                        assert_eq!(owner.peak_retained_bytes(), 0);
+                    }
+                    assert!(stream.completed_observation().is_none());
+                    assert_eq!(
+                        (
+                            owner.active_streams(),
+                            owner.retained_batches(),
+                            owner.retained_bytes()
+                        ),
+                        (0, 0, 0)
+                    );
+                    assert_eq!(Arc::strong_count(&lease), 1);
+                }
+                Ok(())
+            },
+        )
+        .unwrap();
+    }
+}
+
+#[test]
+fn funded_recorded_stream_release_follows_last_buffer() {
+    use crate::published_reader::ReaderAdmission;
+    use std::sync::Arc;
+
+    let mut f = verified_fixture(true, 1 << 20);
+    let grant_state = Arc::new(());
+    let weak = Arc::downgrade(&grant_state);
+    let owner = ReaderAdmission::funded(1, 1, BYTE_BUDGET, move |_| weak.upgrade());
+    f.admission = Some(owner.clone());
+    let mut retained = None;
+    f.with_stream(
+        f.key,
+        &f.token,
+        &S3RequestMeter::default(),
+        || grant(true),
+        |stream| {
+            let batch = stream.next_batch()?.unwrap();
+            retained = Some(batch.record_batch().column(0).slice(0, 1));
+            Ok(())
+        },
+    )
+    .unwrap();
+    assert_eq!(owner.active_streams(), 0);
+    assert_eq!(owner.retained_batches(), 1);
+    assert_eq!(Arc::strong_count(&grant_state), 2);
+    drop(retained);
+    assert_eq!(Arc::strong_count(&grant_state), 1);
+    assert_eq!(owner.retained_bytes(), 0);
+    f.read().unwrap();
+}

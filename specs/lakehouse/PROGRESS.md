@@ -1,5 +1,15 @@
 # Lakehouse progress and release gates
 
+## Host funding for retained output
+
+2026-12-21 · The [F5 Rust port](modules/06h-lake-io-frame.md#f5-retained-output-funding-2026-12-21)
+lets a recorded Reader share the host's memory envelope. The
+[funding tests](../../src/backend/access/lakehouse/core/pgdatalake-core/src/retained_batch/funding_tests.rs)
+exercise a racing refusal, a retained slice and a separately funded copy.
+[Recorded streams](../../src/backend/access/lakehouse/core/pgdatalake-core/src/read_task_tests/embedded_cache/recorded_sessions.rs)
+cover refusal, cancellation and release after close. Host adoption and
+other F5 resource classes remain open.
+
 ## Portable projection sizing
 
 2026-12-21 · [06f](modules/06f-portable-planning.md#projection-sizing-before-reader-extraction-2026-12-21)

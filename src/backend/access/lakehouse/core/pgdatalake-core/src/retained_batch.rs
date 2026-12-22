@@ -16,6 +16,7 @@ use arrow::record_batch::RecordBatch;
 pub(crate) use payload::retain_indexed;
 use payload::Projection;
 use std::fmt;
+use std::num::NonZeroUsize;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -28,6 +29,7 @@ pub enum RetainedBatchError {
         retained_bytes: usize,
         requested_bytes: usize,
     },
+    HostUnavailable,
     ByteCountOverflow,
     UnsupportedType(DataType),
     InvalidArrow(String),
@@ -47,6 +49,7 @@ impl fmt::Display for RetainedBatchError {
                 "retained Arrow budget exhausted: holding {retained_batches}/{max_batches} batches \
                  and {retained_bytes}/{max_bytes} bytes, next batch needs {requested_bytes} bytes"
             ),
+            Self::HostUnavailable => formatter.write_str("host declined retained Arrow capacity"),
             Self::ByteCountOverflow => formatter.write_str("retained Arrow byte count overflow"),
             Self::UnsupportedType(data_type) => {
                 write!(formatter, "unsupported retained Arrow type {data_type}")
@@ -95,8 +98,29 @@ pub struct VisibleBatchStats {
     pub delivered_buffer_bytes: u64,
 }
 
+// Erase the host type once at the reservation boundary. Neither its
+// callback nor its release state may appear in Reader diagnostics.
+#[derive(Clone)]
+struct OutputFunding(Arc<dyn Fn(NonZeroUsize) -> Option<OutputLease> + Send + Sync>);
+
+struct OutputLease {
+    _grant: Box<dyn Send + Sync>,
+}
+
+impl fmt::Debug for OutputFunding {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("OutputFunding")
+    }
+}
+
+impl fmt::Debug for OutputLease {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("OutputLease")
+    }
+}
+
 /// Optional process-local capacity shared by recorded reads. Clones share
-/// counts only. Cache authority and cancellation stay with each caller.
+/// limits and any host funding source. Cache authority and cancellation stay with each caller.
 #[derive(Clone, Debug)]
 pub struct ReaderAdmission {
     ranges: Option<crate::range_admission::RangeAdmission>,
@@ -122,6 +146,36 @@ impl ReaderAdmission {
             }),
             output: RetentionLimit::new(max_batches, max_bytes),
         }
+    }
+
+    /// Also fund retained output from the host's memory envelope. Called
+    /// once per nonzero batch candidate with its deduplicated capacity.
+    /// Return None immediately to refuse, or an owned lease that returns
+    /// the full credit on drop. The lease must outlive the host handle
+    /// independently. It may be released immediately on a racing refusal
+    /// or on any thread dropping the last Arrow buffer. Neither operation
+    /// may panic, wait for capacity or require a backend thread.
+    #[must_use]
+    pub fn funded<G: Send + Sync + 'static>(
+        max_streams: usize,
+        max_batches: usize,
+        max_bytes: usize,
+        try_reserve: impl Fn(NonZeroUsize) -> Option<G> + Send + Sync + 'static,
+    ) -> Self {
+        let mut owner = Self::new(max_streams, max_batches, max_bytes);
+        owner.output.funding = Some(OutputFunding(Arc::new(move |bytes| {
+            try_reserve(bytes).map(|grant| OutputLease {
+                _grant: Box::new(grant),
+            })
+        })));
+        owner
+    }
+
+    /// Peak backing capacity across all plans sharing this owner since
+    /// construction. Scope the owner to one statement for a statement peak.
+    #[must_use]
+    pub fn peak_retained_bytes(&self) -> usize {
+        self.output.stats().peak_retained_bytes
     }
 
     /// Bind before cloning the owner for recorded runs.
@@ -174,6 +228,7 @@ impl Drop for StreamPermit {
 
 #[derive(Debug)]
 struct Reservation {
+    _host: Option<OutputLease>,
     usage: Arc<Mutex<VisibleBatchStats>>,
     shared: Option<Arc<Mutex<VisibleBatchStats>>>,
     bytes: usize,
@@ -191,6 +246,7 @@ impl Drop for Reservation {
 
 #[derive(Clone, Debug)]
 struct RetentionLimit {
+    funding: Option<OutputFunding>,
     max_batches: usize,
     max_bytes: usize,
     usage: Arc<Mutex<VisibleBatchStats>>,
@@ -201,6 +257,7 @@ impl RetentionLimit {
         Self {
             max_batches,
             max_bytes,
+            funding: None,
             usage: Arc::default(),
         }
     }
@@ -283,6 +340,16 @@ impl RetainedBatchBudget {
     }
 
     fn reserve(&self, bytes: usize) -> Result<Reservation, RetainedBatchError> {
+        // A lease acquired before the final checks drops after both
+        // guards on every refusal. Never invoke host code under a lock.
+        let mut host = None;
+        if let (Some(pool), Some(size)) = (&self.shared, NonZeroUsize::new(bytes)) {
+            if let Some(OutputFunding(reserve)) = &pool.funding {
+                self.local.check_limits(&self.local.stats(), bytes)?;
+                pool.check_limits(&pool.stats(), bytes)?;
+                host = Some(reserve(size).ok_or(RetainedBatchError::HostUnavailable)?);
+            }
+        }
         // Always lock private then shared. Check both before updating either,
         // including the plan's peak. A preflight slot check alone can race.
         let mut local = self
@@ -307,6 +374,7 @@ impl RetainedBatchBudget {
             usage.peak_retained_bytes = usage.peak_retained_bytes.max(usage.retained_bytes);
         }
         Ok(Reservation {
+            _host: host,
             usage: self.local.usage.clone(),
             shared: self.shared.as_ref().map(|pool| pool.usage.clone()),
             bytes,
@@ -521,3 +589,6 @@ mod tests {
 
 #[cfg(test)]
 mod ownership_tests;
+
+#[cfg(test)]
+mod funding_tests;
