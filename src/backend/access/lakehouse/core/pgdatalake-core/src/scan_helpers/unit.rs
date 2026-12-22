@@ -1,6 +1,7 @@
 //! One file per call, with a private cursor. The pool owns scheduling,
 //! backpressure and joining. No thread is started by this module.
 
+use crate::memory::front::{self, ExecutionPermit};
 use crate::published_reader::RowGroupStats;
 use crate::read_binding::{PreparedReadPlan, ReadTaskOptions, TaskOpenError};
 use crate::scan::ScanPredicate;
@@ -56,11 +57,22 @@ pub(crate) struct HelperPlan {
     token: ReadCancellation,
 }
 
+fn reserve_projection(columns: usize) -> Result<ExecutionPermit, UnitError> {
+    if !front::on_helper() || !front::enabled() {
+        return Ok(ExecutionPermit::Free);
+    }
+    let bytes = std::alloc::Layout::array::<&str>(columns)
+        .map_err(|_| UnitError::ByteOverflow)?
+        .size();
+    let bytes = u64::try_from(bytes).map_err(|_| UnitError::ByteOverflow)?;
+    Ok(ExecutionPermit::take(bytes)?)
+}
+
 impl HelperPlan {
     /// Plan and decoder memory still lack bounds. Check before preparing
     /// inputs at the host boundary and again for direct Rust callers.
     pub(crate) fn budget_allows_start() -> bool {
-        !crate::memory::front::enabled()
+        !front::enabled()
     }
 
     pub(crate) fn new(
@@ -129,14 +141,20 @@ impl HelperPlan {
         // The cursor is local to the unwind boundary and is never resumed.
         catch_unwind(AssertUnwindSafe(|| {
             self.token.check()?;
-            let projection: Vec<_> = self.projection.iter().map(String::as_str).collect();
             let options = ReadTaskOptions {
                 cancellation: Some(&self.token),
                 continued_file: continued || self.options.continued_file,
                 join_predicate: self.join.as_ref(),
                 ..self.options
             };
-            let mut rows = self.read.open_task(file, &projection, options)?;
+            let mut rows = {
+                // Only the references are new. Drop them before their debit
+                // on every exit from open, before reporting the open.
+                let _permit = reserve_projection(self.projection.len())?;
+                let mut projection = Vec::with_capacity(self.projection.len());
+                projection.extend(self.projection.iter().map(String::as_str));
+                self.read.open_task(file, &projection, options)?
+            };
             opened(RowGroupStats {
                 considered: rows.row_groups_total as u64,
                 pruned: rows.row_groups_pruned as u64,
@@ -152,5 +170,110 @@ impl HelperPlan {
             }
         }))
         .unwrap_or(Err(UnitError::Panicked))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::memory::read::ReadBudget;
+    use crate::read_task_tests::scan_helpers::ffi_fixture;
+
+    #[test]
+    fn helper_projection_requires_credit_before_task_lookup() {
+        let (read, _requests) = ffi_fixture(false, None);
+        let mut plan = HelperPlan::new(
+            &read,
+            vec!["score".into(), "score".into()],
+            ReadTaskOptions::default(),
+            ReadCancellation::default(),
+        )
+        .unwrap();
+        std::thread::spawn(move || {
+            let bytes = (2 * size_of::<&str>()) as u64;
+            let credit = ReadBudget::for_test(bytes);
+            front::install_helper(Some(credit.clone()));
+            assert!(matches!(
+                reserve_projection(usize::MAX),
+                Err(UnitError::ByteOverflow)
+            ));
+            // An invalid file distinguishes projection refusal from any
+            // later refusal by the reader.
+            let lookup = |plan: &HelperPlan| plan.run_file(u64::MAX, |_| unreachable!());
+            let held = front::ExecutionPermit::take(1).unwrap();
+            let short = lookup(&plan);
+            assert!(
+                matches!(
+                    short,
+                    Err(UnitError::Task(TaskOpenError::Storage(
+                        StorageError::MemoryBudgetExhausted(_)
+                    )))
+                ),
+                "one byte short reached task lookup: {short:?}"
+            );
+            drop(held);
+            assert!(matches!(
+                lookup(&plan),
+                Err(UnitError::Task(TaskOpenError::IndexOutOfRange(_)))
+            ));
+            assert_eq!(credit.free(), bytes);
+
+            let _all = front::ExecutionPermit::take(bytes).unwrap();
+            plan.projection.clear();
+            assert!(matches!(
+                lookup(&plan),
+                Err(UnitError::Task(TaskOpenError::IndexOutOfRange(_)))
+            ));
+        })
+        .join()
+        .unwrap();
+    }
+
+    #[test]
+    fn helper_projection_shares_credit_with_open_only() {
+        let (read, _requests) = ffi_fixture(false, None);
+        let plan = HelperPlan::new(
+            &read,
+            vec!["score".into(), "score".into()],
+            ReadTaskOptions::default(),
+            ReadCancellation::default(),
+        )
+        .unwrap();
+        std::thread::spawn(move || {
+            let bytes = (2 * size_of::<&str>()) as u64;
+            let total = front::MINIMUM_WINDOW + bytes;
+            let credit = ReadBudget::for_test(total);
+            front::install_helper(Some(credit.clone()));
+            let mut opened = None;
+            let mut run = || {
+                plan.run_admitted(
+                    0,
+                    false,
+                    |_| {
+                        opened = Some(credit.free());
+                        plan.token().cancel();
+                    },
+                    |_| unreachable!(),
+                )
+            };
+            let held = front::ExecutionPermit::take(1).unwrap();
+            let short = run();
+            assert!(
+                matches!(
+                    short,
+                    Err(UnitError::Task(TaskOpenError::Storage(
+                        StorageError::MemoryBudgetExhausted(_)
+                    )))
+                ),
+                "open must fund both the projection and the window: {short:?}"
+            );
+            drop(held);
+            assert_eq!(credit.free(), total);
+            assert!(matches!(run(), Err(UnitError::Cancelled)));
+            assert_eq!(opened, Some(bytes));
+            assert_eq!(credit.free(), total);
+        })
+        .join()
+        .unwrap();
     }
 }

@@ -194,7 +194,19 @@ lakehouse_scan_helpers_release(LakehouseHelperGrant *grant)
 	grant->owner = NULL;
 	grant->count = 0;
 	grant->handle = 0;
+	grant->authorized = NULL;
+	grant->authorization = NULL;
 	return true;
+}
+
+/* Check only from a backend frame that owns cleanup on ERROR. */
+void
+lakehouse_check_helper_authority(const LakehouseHelperGrant *grant)
+{
+	if (!grant->authorized || !grant->authorized(grant->authorization))
+		ereport(ERROR,
+				(errcode(ERRCODE_INSUFFICIENT_PRIVILEGE),
+				 errmsg("lakehouse: scan helper access denied")));
 }
 
 /*
@@ -219,6 +231,19 @@ lakehouse_scan_helpers_start(LakehouseHelperGrant *grant, MemoryContext owner,
 	workers = lakehouse_scan_helpers_acquire(grant, owner, capacity, request->plan);
 	if (workers == 0)
 		return 0;
+
+	grant->authorized = request->authorized;
+	grant->authorization = request->authorization;
+	PG_TRY();
+	{
+		lakehouse_check_helper_authority(grant);
+	}
+	PG_CATCH();
+	{
+		(void) lakehouse_scan_helpers_release(grant);
+		PG_RE_THROW();
+	}
+	PG_END_TRY();
 
 	/* Record the handle before any interrupt check or PostgreSQL call. */
 	grant->handle = pg_datalake_scan_helpers_begin(request->session, request->projection,

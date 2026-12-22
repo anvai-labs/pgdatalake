@@ -53,6 +53,8 @@ def wait_until(condition):
 
 
 def check_opens(params, a, b, pid, log):
+    for cur in (a, b):
+        cur.execute("SET LOCAL lakehouse.scan_helpers = 1")
     expect(a, 1, "SELECT probe_opens(1)")
     for cur in (a, b):
         cur.execute("SET lakehouse.file_open_concurrency = 3")
@@ -107,6 +109,8 @@ def check(bindir, module):
                   "AS %s, 'probe_workers' LANGUAGE C", (str(module),))
         a.execute("CREATE FUNCTION probe_opens(int) RETURNS int "
                   "AS %s, 'probe_opens' LANGUAGE C STRICT", (str(module),))
+        a.execute("CREATE FUNCTION probe_revoke() RETURNS boolean "
+                  "AS %s, 'probe_revoke' LANGUAGE C", (str(module),))
         a.execute("CREATE FUNCTION probe_finish(boolean) RETURNS boolean "
                   "AS %s, 'probe_finish' LANGUAGE C STRICT", (str(module),))
         a.execute("CREATE FUNCTION probe_plan(boolean, boolean) RETURNS int "
@@ -132,6 +136,8 @@ def check(bindir, module):
         expect(a, 1, "SELECT probe_plan(false, false)")
         expect(a, True, "SELECT probe_start()")
         expect(a, True, "SELECT probe_release()")
+        expect(a, True, "SELECT probe_revoke()")
+        expect(b, 2, "SELECT probe_opens(1)")
         acquire(a, "independent", 2, 2)
         expect(a, True, "SELECT probe_finish(false)")
         expect(a, 1)

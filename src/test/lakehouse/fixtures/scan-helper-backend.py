@@ -8,7 +8,7 @@ from pathlib import Path
 import signal
 import subprocess
 from tempfile import TemporaryDirectory
-from threading import Event
+from threading import Event, Timer
 from uuid import UUID
 
 import psycopg2
@@ -132,6 +132,79 @@ def check(bindir, module, *, production):
             conn.rollback()
             copy_after_join()
             print("two portals and rollback passed")
+
+            # Each portal yields one verified file per fetch, then zero
+            # on the EOF pull. Suspend it after the first file.
+            def suspend(name, mode=5):
+                cur.execute(f"DECLARE {name} NO SCROLL CURSOR FOR " + pool(mode) +
+                            " FROM generate_series(1,7)")
+                probe.expect(cur, 1, f"FETCH 1 FROM {name}")
+
+            def resume(name):
+                cur.execute(f"FETCH ALL FROM {name}")
+                remaining = cur.fetchall()
+                assert remaining == [(2,), (3,), (4,), (5,), (6,), (0,)], remaining
+                cur.execute(f"CLOSE {name}")
+
+            cur.execute("SET LOCAL lakehouse.scan_helpers = 3")
+            suspend("a")
+            first = verify(2)
+            suspend("b")
+            active = verify(3)
+            assert first < active
+
+            # The shell checks its own parent's threads and COPY payload.
+            # statement_timeout cannot break a deadlock inside fork or
+            # pclose. Stop only this disposable server if the check hangs.
+            def abort_stall():
+                print("timed out during suspended portal COPY or resumption", flush=True)
+                subprocess.run([bindir / "pg_ctl", "-D", hold.parent, "-m", "immediate",
+                                "-W", "stop"], check=True, timeout=5)
+
+            checks = " && ".join(f"test -d /proc/$PPID/task/{tid}" for tid in active)
+            watchdog = Timer(20, abort_stall)
+            watchdog.start()
+            try:
+                cur.execute(f"COPY (SELECT pg_backend_pid()) TO PROGRAM '{checks} && exec grep -qx $PPID'")
+                assert cur.rowcount == 1
+                assert verify(3) == active
+                assert not Path(f"/proc/{pid}/task/{pid}/children").read_text().strip()
+                resume("a")
+                assert verify(1) == active - first
+                resume("b")
+                verify(0)
+            finally:
+                watchdog.cancel()
+                watchdog.join()
+            conn.rollback()
+            print("COPY with two suspended portals and exact resumption passed")
+
+            # Only B loses access. After aborting its savepoint the same
+            # backend can spend its permit again while A remains suspended.
+            cur.execute("SET LOCAL lakehouse.scan_helpers = 3")
+            suspend("a")
+            first = verify(2)
+            cur.execute("SAVEPOINT allowed")
+            suspend("b", 6)
+            assert first < verify(3)
+            start = len(calls)
+            try:
+                cur.execute("FETCH 1 FROM b")
+                raise AssertionError("revoked portal resumed")
+            except psycopg2.errors.InsufficientPrivilege as exc:
+                assert exc.diag.message_primary == "lakehouse: scan helper access denied", exc
+                cur.execute("ROLLBACK TO allowed")
+            assert not calls[start:], calls[start:]
+            assert verify(2) == first
+            suspend("replacement")
+            assert first < verify(3)
+            cur.execute("CLOSE replacement")
+            assert verify(2) == first
+            resume("a")
+            verify(0)
+            conn.rollback()
+            print("revoked portal denied, permit returned and sibling resumed")
+
             objects.hold = True
             with ThreadPoolExecutor(1) as executor:
                 future = executor.submit(cur.execute, pool(0))

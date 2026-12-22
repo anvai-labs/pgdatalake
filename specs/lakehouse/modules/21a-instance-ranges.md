@@ -1827,6 +1827,46 @@ imports, recorded reads and the FDW remain ineligible. Static grants,
 instance cache clients and existing root cancellation tokens still
 prevent helper setup. The regular build continues to refuse all plans.
 
+### Check grants on resume and fund per-file projection references (S4u)
+
+The [host](../../../src/backend/access/lakehouse/scan_helper_admission.c)
+binds a backend authorization check and its scan-owned context to each
+private helper grant. Require a positive check before Rust begin, before
+each pull, after acquiring file permits immediately before dispatch, and
+before publishing a batch or EOF. Only the backend calls it, outside Rust.
+It must not open files or change admission state. The Rust interrupt
+probe remains separate and cannot throw.
+
+In the [pull loop](../../../src/backend/access/lakehouse/reader_admission.c)
+reject a stale pass before touching a replacement grant. On denial, release
+any open permits and stop the matching pool before reporting SQLSTATE
+`42501`. If stop fails, retain the charge for cleanup. Keep a returned
+storage failure intact. Never retry from the start after denial.
+[Scripted checks](../../../src/test/lakehouse/fixtures/scan-helper-admission.c)
+cover missing authority, loss on resume or during a pull, failed stop,
+storage failure and replacement. In the [Linux backend fixture](../../../src/test/lakehouse/fixtures/scan-helper-backend.py)
+revoke one suspended portal. Its next fetch must make no new request.
+After savepoint rollback, reuse its permit and finish the other portal.
+Separately run `COPY TO PROGRAM` with three helpers across two suspended
+portals. Check the parent thread IDs from the child, the IDs and signal
+masks on return, child exit and all 3,072 scores per portal through EOF.
+This covers the fixture's local fork and exec path only.
+
+A [funded helper](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/scan_helpers/unit.rs)
+reserves local execution credit for one borrowed name reference per
+projected occurrence before allocating the temporary vector. Hold this
+credit across task lookup and the overlapping read window. Drop the
+vector before returning its credit, including on error or unwind, and
+before reporting a successful open. Empty projections need no debit.
+The tests distinguish exact funding from one byte short, including
+duplicates, overflow and cancellation.
+
+The fixture supplies simulated authority. Ordinary managed scans still
+need their own role, grant and rescan checks. Neither production SQL nor
+a funded real plan becomes eligible here. Retained cursor names and
+indices, plan and parser storage, decoded input and decoder scratch still
+need bounds.
+
 ### Decision evidence
 
 Independently verify row bags or ordered results and SQL types. Include

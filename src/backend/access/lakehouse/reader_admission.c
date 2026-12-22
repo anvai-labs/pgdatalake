@@ -16,6 +16,9 @@
 #include "utils/wait_event.h"
 
 #include "lakehouse.h"
+#ifndef LAKEHOUSE_STOCK_FDW
+#include "scan_helper_admission.h"
+#endif
 
 #define DEFAULT_SERVER_FILE_OPENS 4
 
@@ -367,10 +370,10 @@ lakehouse_open_admitted_file(ScanSession *session, uint64 task, const char *proj
  * No permit stays with the cursor between pulls. The caller owns the
  * helper grant and its reset callback throughout.
  */
-int
-lakehouse_next_helper_batch(uint64 handle, LakehouseFileOpen *cursor,
-							uint64 *file, PgDatalakeRowBatch *batch,
-							char *errbuf, size_t errlen)
+static int
+next_helper_batch(const LakehouseHelperGrant *grant, LakehouseFileOpen *cursor,
+				  uint64 *file, PgDatalakeRowBatch *batch,
+				  char *errbuf, size_t errlen)
 {
 	for (;;)
 	{
@@ -378,11 +381,13 @@ lakehouse_next_helper_batch(uint64 handle, LakehouseFileOpen *cursor,
 		int			request;
 
 		CHECK_FOR_INTERRUPTS();
-		status = pg_datalake_scan_helpers_next_batch(handle, file, batch, errbuf, errlen);
+		lakehouse_check_helper_authority(grant);
+		status = pg_datalake_scan_helpers_next_batch(grant->handle, file, batch, errbuf, errlen);
 		if (status >= 0)
 		{
-			if (status == 2)
-				CHECK_FOR_INTERRUPTS();
+			CHECK_FOR_INTERRUPTS();
+			if (status == 0 || status == 1)
+				lakehouse_check_helper_authority(grant);
 			return status;
 		}
 		if (status < -((int) PG_DATALAKE_FILE_OPEN_MAX))
@@ -393,7 +398,8 @@ lakehouse_next_helper_batch(uint64 handle, LakehouseFileOpen *cursor,
 		{
 			acquire_admission(request, cursor);
 			CHECK_FOR_INTERRUPTS();
-			status = pg_datalake_scan_helpers_open(handle, held, errbuf, errlen);
+			lakehouse_check_helper_authority(grant);
+			status = pg_datalake_scan_helpers_open(grant->handle, held, errbuf, errlen);
 		}
 		PG_FINALLY();
 		{
@@ -404,6 +410,37 @@ lakehouse_next_helper_batch(uint64 handle, LakehouseFileOpen *cursor,
 		if (status != 0)
 			return status;
 	}
+}
+
+/*
+ * An old pass cannot dispatch to, or stop, a replacement pool. On ERROR
+ * the open wave has already returned its file permits. Join this pool
+ * before propagating the error. A failed stop stays charged for cleanup.
+ */
+int
+lakehouse_next_helper_batch(LakehouseHelperGrant *grant, const LakehouseHelperPass *pass,
+							LakehouseFileOpen *cursor, uint64 *file,
+							PgDatalakeRowBatch *batch, char *errbuf, size_t errlen)
+{
+	PgDatalakeRowBatch result = {0};
+	uint64		index = PG_UINT64_MAX;
+	int			status;
+
+	if (pass->handle == 0 || grant->handle != pass->handle || grant->count == 0)
+		elog(ERROR, "stale lakehouse scan helper pass");
+	PG_TRY();
+	{
+		status = next_helper_batch(grant, cursor, &index, &result, errbuf, errlen);
+	}
+	PG_CATCH();
+	{
+		(void) lakehouse_scan_helpers_release(grant);
+		PG_RE_THROW();
+	}
+	PG_END_TRY();
+	*file = index;
+	*batch = result;
+	return status;
 }
 
 /* COW reads the original file under its write-session credentials at commit. */
