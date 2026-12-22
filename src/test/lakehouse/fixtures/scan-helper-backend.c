@@ -5,12 +5,17 @@
 #include <sys/syscall.h>
 #include <unistd.h>
 
+#include "access/table.h"
+#include "catalog/pg_type_d.h"
 #include "fmgr.h"
 #include "miscadmin.h"
+#include "utils/builtins.h"
 #include "utils/guc.h"
+#include "utils/lsyscache.h"
 #include "utils/memutils.h"
 #include "batch_fill.h"
 #include "lakehouse.h"
+#include "lakehouse_slot.h"
 #include "lakehouse_tid.h"
 #include "read_planning.h"
 #include "scan_helper_admission.h"
@@ -73,11 +78,13 @@ probe_interrupted(void)
 	return !probe_leader() || lakehouse_read_interrupted();
 }
 
+#define PROBE_ROWS 10
+
 struct ProbePool
 {
 	LakehouseHelperGrant grant;
 	LakehouseHelperPass pass;
-	ItemPointerData serial[10];
+	ItemPointerData serial[PROBE_ROWS];
 	bool		allowed;
 };
 
@@ -168,7 +175,7 @@ begin_probe(struct ProbePool *pool, MemoryContext owner, int port, int mode)
 		elog(ERROR, "fixture cut: %s", err);
 	start.session = session;
 	start.plan = LAKEHOUSE_HELPER_SERIAL;
-	start.projection = "[\"score\"]";
+	start.projection = mode == 9 ? "[\"score\",\"label\"]" : "[\"score\"]";
 	start.batches = (mode == 1 || mode == 5 || mode == 6) ? 2 : 3;
 	start.bytes = 8 * 1024 * 1024;
 	start.interrupted = probe_interrupted;
@@ -216,12 +223,159 @@ begin_probe(struct ProbePool *pool, MemoryContext owner, int port, int mode)
 	return workers;
 }
 
+struct ProbeSlots
+{
+	Relation	rel;
+	TupleTableSlot *slot;
+	MemoryContext scratch;
+	HeapTuple	copies[PROBE_ROWS];
+	FmgrInfo	input;
+	Oid			param;
+	size_t		count;
+	bool		sparse_later;
+};
+
+static void
+open_probe_slots(struct ProbeSlots *slots, Oid oid)
+{
+	TupleDesc	desc;
+	Oid			input;
+
+	slots->rel = table_open(oid, AccessShareLock);
+	desc = RelationGetDescr(slots->rel);
+	if (!slots->rel->rd_islocaltemp || desc->natts != 3 ||
+		TupleDescAttr(desc, 0)->atttypid != INT8OID ||
+		TupleDescAttr(desc, 1)->atttypid != TEXTOID ||
+		TupleDescAttr(desc, 2)->atttypid != TEXTOID)
+		elog(ERROR, "expected a temporary bigint, text and text fixture table");
+	getTypeInputInfo(TupleDescAttr(desc, 2)->atttypid, &input, &slots->param);
+	fmgr_info(input, &slots->input);
+	slots->slot = MakeSingleTupleTableSlot(desc, &TTSOpsHeapTuple);
+	slots->scratch = AllocSetContextCreate(CurrentMemoryContext,
+										   "probe slot row", ALLOCSET_SMALL_SIZES);
+}
+
+/* Use local indexes for column values, file-absolute positions for TIDs. */
+static void
+copy_probe_batch(struct ProbeSlots *slots, uint64 handle, uint64 file, const PgDatalakeRowBatch *batch)
+{
+	TupleTableSlot *slot = slots->slot;
+	TupleDesc	desc = slot->tts_tupleDescriptor;
+	LakehouseBatchMap maps[3];
+
+	if (file >= 2 || batch->start_abs >= 2051 || batch->rows > 2051 - batch->start_abs ||
+		batch->n_cols != 2)
+		elog(ERROR, "unexpected sparse fixture batch");
+	for (int j = 0; j < 2; j++)
+		lakehouse_batch_map_column(TupleDescAttr(desc, j), &batch->cols[j],
+								   batch->rows, NULL, InvalidOid, &maps[j]);
+	/* Map score again as text to force the PostgreSQL input function. */
+	lakehouse_batch_map_column(TupleDescAttr(desc, 2), &batch->cols[0], batch->rows,
+							   &slots->input, slots->param, &maps[2]);
+	if (maps[0].target != LAKE_FAST_INT8 || maps[1].target != LAKE_FAST_TEXT ||
+		maps[2].target != LAKE_FAST_NONE)
+		elog(ERROR, "unexpected sparse fixture mapping");
+
+	for (uint64 i = 0; i < batch->live_count; i++)
+	{
+		uint32		lr = batch->live_idx[i];
+		MemoryContext old;
+		const char *rendered;
+		char		err[512] = {0};
+
+		if (slots->count >= lengthof(slots->copies) || lr >= batch->rows)
+			elog(ERROR, "unexpected sparse fixture row");
+		if (batch->start_abs != 0 && lr != i)
+			slots->sparse_later = true;
+
+		ExecClearTuple(slot);
+		lakehouse_encode_tid(&slot->tts_tid, file, batch->start_abs + lr);
+		old = MemoryContextSwitchTo(slots->scratch);
+		for (int j = 0; j < 2; j++)
+		{
+			const PgDatalakeBatchColumn *col = &batch->cols[j];
+
+			slot->tts_isnull[j] = col->nulls[lr] != 0;
+			if (!slot->tts_isnull[j])
+				slot->tts_values[j] = lakehouse_batch_col_datum(&maps[j], col, lr,
+																NameStr(TupleDescAttr(desc, j)->attname));
+		}
+		if (slot->tts_isnull[0])
+			elog(ERROR, "missing fixture score before text conversion");
+		rendered = pg_datalake_scan_helpers_batch_cell_text(handle, 0, lr, err, sizeof(err));
+		if (!rendered)
+			elog(ERROR, "fixture score conversion: %s", err);
+		slot->tts_isnull[2] = false;
+		slot->tts_values[2] = lakehouse_input_utf8(maps[2].in_func, rendered,
+												   maps[2].typioparam, maps[2].typmod);
+		lakehouse_store_slot(slot, slots->rel);
+		MemoryContextSwitchTo(old);
+
+		/* Neither scratch nor a later slot clear may own the retained copy. */
+		MemoryContextReset(slots->scratch);
+		slots->copies[slots->count++] = ExecCopySlotHeapTuple(slot);
+	}
+}
+
+/* Inspect copies only after EOF, release and destruction of the source slot. */
+static int64
+check_probe_slots(struct ProbeSlots *slots, struct ProbePool *pool)
+{
+	TupleDesc	desc = RelationGetDescr(slots->rel);
+	uint64		boundaries = 0;
+
+	ExecDropSingleTupleTableSlot(slots->slot);
+	MemoryContextDelete(slots->scratch);
+	if (slots->count != lengthof(pool->serial) || !slots->sparse_later)
+		elog(ERROR, "missing sparse helper fixture rows");
+
+	for (size_t i = 0; i < slots->count; i++)
+	{
+		HeapTuple	tuple = slots->copies[i];
+		ItemPointer tid = &tuple->t_self;
+		uint64		task;
+		uint64		pos;
+		int64		score;
+		Datum		value;
+		bool		isnull;
+
+		if (!ItemPointerEquals(tid, &pool->serial[i]) ||
+			!lakehouse_decode_tid(tid, &task, &pos) ||
+			tuple->t_tableOid != RelationGetRelid(slots->rel))
+			elog(ERROR, "copied helper slot lost its serial TID or table OID");
+		score = (int64) (task * 2051 + pos);
+		value = heap_getattr(tuple, 1, desc, &isnull);
+		if (isnull || DatumGetInt64(value) != score)
+			elog(ERROR, "copied helper slot disagrees with physical score");
+		value = heap_getattr(tuple, 2, desc, &isnull);
+		if (isnull != (pos == 2048) ||
+			(!isnull && strcmp(TextDatumGetCString(value), psprintf("label-" INT64_FORMAT, score)) != 0))
+			elog(ERROR, "copied helper slot lost its nullable label");
+		value = heap_getattr(tuple, 3, desc, &isnull);
+		if (isnull || strcmp(TextDatumGetCString(value), psprintf(INT64_FORMAT, score)) != 0)
+			elog(ERROR, "copied helper slot lost its fallback value");
+		if (pos == 2047 || pos == 2048)
+		{
+			if (task != boundaries / 2 || pos != 2047 + boundaries % 2 ||
+				ItemPointerGetBlockNumber(tid) != task * MaxOffsetNumber + (pos == 2048) ||
+				ItemPointerGetOffsetNumber(tid) != (pos == 2047 ? 2048 : 1))
+				elog(ERROR, "wrong synthetic TID block transition");
+			boundaries++;
+		}
+		heap_freetuple(tuple);
+	}
+	if (boundaries != 4)
+		elog(ERROR, "missing synthetic TID boundary rows");
+	table_close(slots->rel, AccessShareLock);
+	return slots->count;
+}
+
 /*
  * Modes: 0 drain, 1 pause with two slots, 2 hold until exit, 3 retry,
  * 4 pause with three slots, 5 verify one file with two slots,
  * 6 as 5 but revoke access after the first file,
  * 7 rescan after one batch, 8 deny the second begin,
- * 9 compare sparse TIDs and count rows 2047 and 2048 from both files.
+ * 9 copy sparse heap slots and check rows 2047 and 2048 from both files.
  */
 PG_FUNCTION_INFO_V1(probe_pool);
 Datum
@@ -234,10 +388,11 @@ probe_pool(PG_FUNCTION_ARGS)
 	PgDatalakeRowBatch batch;
 	uint64		file;
 	int64		rows = 0;
-	uint64		boundaries = 0;
-	bool		sparse_later = false;
+	struct ProbeSlots slots = {0};
 	char		err[512] = {0};
 
+	if (mode == 9 && (PG_NARGS() != 3 || PG_ARGISNULL(2)))
+		elog(ERROR, "expected a slot fixture relation");
 	if (atomic_load(&wrong_thread))
 		elog(ERROR, "fixture callback ran on a worker");
 	if (pool == NULL)
@@ -247,6 +402,8 @@ probe_pool(PG_FUNCTION_ARGS)
 			PG_RETURN_INT64(0);
 		fcinfo->flinfo->fn_extra = pool;
 	}
+	if (mode == 9)
+		open_probe_slots(&slots, PG_GETARG_OID(2));
 	for (;;)
 	{
 		int			status;
@@ -285,40 +442,7 @@ probe_pool(PG_FUNCTION_ARGS)
 		}
 		if (mode == 9)
 		{
-			if (file >= 2 || batch.start_abs >= 2051 || batch.rows > 2051 - batch.start_abs ||
-				batch.n_cols != 1 || batch.cols[0].kind != LAKE_BATCH_INT64)
-				elog(ERROR, "unexpected sparse fixture batch");
-			for (uint64 i = 0; i < batch.live_count; i++)
-			{
-				uint32		lr = batch.live_idx[i];
-				ItemPointerData tid;
-				uint64		task;
-				uint64		pos;
-
-				if ((uint64) rows >= lengthof(pool->serial) || lr >= batch.rows || batch.cols[0].nulls[lr])
-					elog(ERROR, "unexpected sparse fixture row");
-
-				/*
-				 * TableAM uses a local index for values and an absolute index
-				 * for TIDs.
-				 */
-				lakehouse_encode_tid(&tid, file, batch.start_abs + lr);
-				if (!ItemPointerEquals(&tid, &pool->serial[rows]) ||
-					!lakehouse_decode_tid(&tid, &task, &pos) || task != file ||
-					((const int64 *) batch.cols[0].values)[lr] != (int64) (task * 2051 + pos))
-					elog(ERROR, "helper TID disagrees with serial scan or physical score");
-				if (batch.start_abs != 0 && lr != i)
-					sparse_later = true;
-				if (pos == 2047 || pos == 2048)
-				{
-					if (task != boundaries / 2 || pos != 2047 + boundaries % 2 ||
-						ItemPointerGetBlockNumber(&tid) != task * MaxOffsetNumber + (pos == 2048) ||
-						ItemPointerGetOffsetNumber(&tid) != (pos == 2047 ? 2048 : 1))
-						elog(ERROR, "wrong synthetic TID block transition");
-					boundaries++;
-				}
-				rows++;
-			}
+			copy_probe_batch(&slots, pool->pass.handle, file, &batch);
 			continue;
 		}
 		rows += batch.live_count;
@@ -329,12 +453,6 @@ probe_pool(PG_FUNCTION_ARGS)
 		elog(ERROR, "fixture failed to stop");
 	fcinfo->flinfo->fn_extra = NULL;
 	if (mode == 9)
-	{
-		if (rows != lengthof(pool->serial))
-			elog(ERROR, "missing helper fixture rows");
-		if (!sparse_later)
-			elog(ERROR, "expected sparse rows after the first batch");
-		PG_RETURN_INT64(boundaries);
-	}
+		PG_RETURN_INT64(check_probe_slots(&slots, pool));
 	PG_RETURN_INT64(rows);
 }

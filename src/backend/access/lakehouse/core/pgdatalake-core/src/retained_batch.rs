@@ -12,6 +12,8 @@ mod payload;
 use arrow::datatypes::DataType;
 use arrow::error::ArrowError;
 use arrow::record_batch::RecordBatch;
+#[cfg(feature = "host-integration")]
+pub(crate) use payload::retain_buffer;
 #[cfg(any(test, feature = "host-integration"))]
 pub(crate) use payload::retain_indexed;
 use payload::Projection;

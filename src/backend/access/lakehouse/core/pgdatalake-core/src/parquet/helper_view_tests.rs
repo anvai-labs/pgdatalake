@@ -196,3 +196,150 @@ fn helper_live_index_requires_credit_before_zero_column_output() {
         .unwrap();
     }
 }
+
+fn numeric_defaults(private_key: bool) -> ParquetRows {
+    use super::{Absence, CellValue, EqDeleteMatch};
+    use arrow::datatypes::{DataType, Field, Schema};
+    use arrow::record_batch::RecordBatchOptions;
+
+    // Isolate augmentation from file and decoder budgets. The projection
+    // repeats a single missing name and the optional delete key stays private.
+    let batch = RecordBatch::try_new_with_options(
+        Arc::new(Schema::empty()),
+        vec![],
+        &RecordBatchOptions::new().with_row_count(Some(2)),
+    )
+    .unwrap();
+    let mut rows = ParquetRows::from_test_batches(std::iter::once(Ok(batch)));
+    rows.column_names = vec!["x".into(), "x".into()];
+    rows.column_indices = vec![0, 0];
+    rows.projection_len = 2;
+    rows.absent_as = vec![Absence::Default(DataType::Int64, CellValue::Int64(-7))];
+    let mut fields = vec![Field::new("x", DataType::Int64, true)];
+    if private_key {
+        fields.push(Field::new("key", DataType::Int32, true));
+        rows.absent_as
+            .push(Absence::Default(DataType::Int32, CellValue::Int64(8)));
+        rows.deletes.equality.push(EqDeleteMatch {
+            columns: vec!["key".into()],
+            values: vec![CellValue::Int64(8)],
+            sequence_number: 1,
+        });
+        rows.eq_col_indices.push(vec![1]);
+    }
+    rows.null_columns = fields.len();
+    rows.null_schema = Some(Arc::new(Schema::new(fields)));
+    rows
+}
+
+#[test]
+fn helper_numeric_default_follows_the_last_duplicate_slice() {
+    std::thread::spawn(|| {
+        let credit = ReadBudget::for_test(16);
+        front::install_helper(Some(credit.clone()));
+        let held = front::ExecutionPermit::take(1).unwrap();
+        let mut short = numeric_defaults(false);
+        assert!(
+            matches!(
+                short.next_batch(),
+                Err(StorageError::MemoryBudgetExhausted(_))
+            ),
+            "two Int64 defaults cannot fit in 15 bytes"
+        );
+        drop(held);
+        assert_eq!(credit.free(), 16);
+        assert!(matches!(
+            short.next_batch(),
+            Err(StorageError::MemoryBudgetExhausted(_))
+        ));
+
+        let mut rows = numeric_defaults(false);
+        let view = rows.next_batch().unwrap().unwrap();
+        assert_eq!(credit.free(), 0);
+        assert_eq!(view.cols[0].i64s.as_ptr(), view.cols[1].i64s.as_ptr());
+        let tail = view.cols[1].i64s.slice(1, 1);
+        drop(view);
+        assert!(rows.next_batch().unwrap().is_none());
+        drop(rows);
+        assert_eq!(tail.as_ref(), &[-7]);
+        assert_eq!(credit.free(), 0);
+        drop(tail);
+        assert_eq!(credit.free(), 16);
+    })
+    .join()
+    .unwrap();
+}
+
+#[test]
+fn helper_numeric_default_funds_private_delete_keys_and_refunds_partial_batches() {
+    std::thread::spawn(|| {
+        let credit = ReadBudget::for_test(24);
+        front::install_helper(Some(credit.clone()));
+        let held = front::ExecutionPermit::take(1).unwrap();
+        assert!(
+            matches!(
+                numeric_defaults(true).next_batch(),
+                Err(StorageError::MemoryBudgetExhausted(_))
+            ),
+            "the private Int32 column needs another 8 bytes before deletes"
+        );
+        assert_eq!(credit.free(), 23);
+        drop(held);
+        assert!(numeric_defaults(true).next_batch().unwrap().is_none());
+        assert_eq!(credit.free(), 24);
+    })
+    .join()
+    .unwrap();
+}
+
+#[test]
+fn helper_numeric_default_funds_float_widths_and_checks_layout() {
+    use super::{Absence, CellValue};
+    use arrow::datatypes::DataType;
+
+    std::thread::spawn(|| {
+        let credit = ReadBudget::for_test(16);
+        front::install_helper(Some(credit.clone()));
+        for (ty, bytes) in [(DataType::Float32, 8), (DataType::Float64, 16)] {
+            let default = Absence::Default(ty, CellValue::Float64(0.25));
+            assert!(matches!(
+                default.column(usize::MAX),
+                Err(StorageError::MemoryBudgetExhausted(_))
+            ));
+            assert!(default.column(0).unwrap().is_empty());
+            let array = default.column(2).unwrap();
+            assert_eq!(credit.free(), 16 - bytes);
+            assert_eq!(super::cell_from_arrow(&array, 1), CellValue::Float64(0.25));
+            assert!(array.nulls().is_none());
+            drop(array);
+            assert_eq!(credit.free(), 16);
+        }
+    })
+    .join()
+    .unwrap();
+}
+
+#[test]
+fn helper_numeric_default_outlives_the_worker() {
+    // Simultaneously fund one default, the live index, two temporary
+    // view descriptors and two null flags per view.
+    let total = (16 + 8 + 2 * (size_of::<BatchColumnView>() + 2)) as u64;
+    let credit = ReadBudget::for_test(total);
+    let local = credit.clone();
+    let slice = std::thread::spawn(move || {
+        front::install_helper(Some(local.clone()));
+        let batch = numeric_defaults(false).next_file_batch(0).unwrap().unwrap();
+        assert_eq!(local.free(), total - 24);
+        assert!(Arc::ptr_eq(batch.data.column(0), batch.data.column(1)));
+        batch.data.column(1).slice(1, 1)
+    })
+    .join()
+    .unwrap();
+    assert_eq!(credit.free(), total - 16);
+    assert_eq!(
+        super::cell_from_arrow(&slice, 0),
+        super::CellValue::Int64(-7)
+    );
+    drop(slice);
+    assert_eq!(credit.free(), total);
+}

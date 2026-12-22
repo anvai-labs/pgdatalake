@@ -244,7 +244,10 @@ mod tests {
             let retained = (2 * (size_of::<String>() + "score".len() + size_of::<usize>())) as u64;
             // File zero also indexes one unprojected equality-delete key (label).
             let key = (size_of::<Vec<usize>>() + size_of::<usize>()) as u64;
-            let total = front::MINIMUM_WINDOW + bytes + retained + key;
+            // One group index in each of the score and label iterators.
+            let copies = (2 * size_of::<usize>()) as u64;
+            let map = (2 * (size_of::<std::ops::Range<u64>>() + size_of::<usize>())) as u64;
+            let total = front::MINIMUM_WINDOW + bytes + retained + key + copies + map;
             let credit = ReadBudget::for_test(total);
             front::install_helper(Some(credit.clone()));
 

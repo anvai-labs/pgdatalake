@@ -1188,9 +1188,18 @@ Neither replay nor a worker import inherits that flag.
   The caller thread polls its probe outside the
   queue lock, including between timed waits. It retains the Arrow data
   and builds the same column views as the serial cursor. Pointers expire
-  on the next pull or stop. A terminal read or conversion error joins
-  the pool and persists through subsequent pulls. Invalid handles and
+  on the next pull, stop or terminal failure. A terminal read or conversion
+  error joins the pool and persists through subsequent pulls. Invalid handles and
   null output arguments report an error without advancing any cursor.
+* `pg_datalake_scan_helpers_batch_cell_text` uses the serial batch
+  renderer on the owning thread. Pass the projected column ordinal and
+  a physical row index from `live_idx`. Check the null flag first.
+  The returned C string belongs to the handle until its next text request,
+  pull, stop or terminal failure. A missing batch, invalid column, dead or
+  out-of-range row or SQL null returns a null pointer and a diagnostic
+  without advancing or invalidating the batch. Terminal errors persist.
+  Funded scans refuse text requests until temporary rendering storage is
+  bounded and charged. PostgreSQL type input functions stay on the backend.
 * `pg_datalake_scan_helpers_stop` removes the handle and joins any
   remaining threads. It returns 0 on removal, 1 for an absent handle
   (including a repeated stop or a different thread) and 2 on error.
@@ -1735,9 +1744,29 @@ survivors where the probe expects four boundary hits. Dropping the
 batch start or substituting a dense ordinal for the sparse index each
 failed the serial comparison in a separate negative control.
 
-TableAM slot construction, conversion fallback and pending transaction
-changes remain untested here. This qualifies the numeric loopback fixture
-only. Hostname resolution, forks with suspended scans, ongoing
+Extend the same private check to ten copied heap tuples. The original
+TID probe returned four boundary hits when the slot test expected ten
+copies. Keep the four-hit assertion and check every survivor. Project
+`score` and `label` in both passes. On the backend, use a temporary
+table's descriptor and the [batch mapper](../../../src/backend/access/lakehouse/batch_fill.c)
+for bigint and nullable text. Publish each row through the same
+[slot function](../../../src/backend/access/lakehouse/lakehouse_slot.h)
+as the TableAM. Reset the per-row context before `ExecCopySlotHeapTuple`.
+After EOF, release the helper grant, drop the slot and delete the scratch
+context. Check each copy's `t_self` against the serial TID and its
+`t_tableOid` against the temporary relation. Read the attributes with
+`heap_getattr`. Require the physical score and a matching label, with a
+null label at position 2,048 in each file.
+
+Map the same physical score into a third text attribute. Require
+real fallback selection, render the live cell on the calling thread
+and pass it through PostgreSQL's text input function. Check the
+result against the decimal score after teardown. The two-column
+probe rejected this extra attribute before fallback was added.
+The check exercises an unfunded test scan. Funded conversion,
+type errors and pending transaction changes remain untested here.
+This qualifies the numeric loopback fixture only. Hostname resolution,
+forks with suspended scans, ongoing
 authorization, memory admission and SQL result parity need their own
 evidence. Managed and foreign scans still start no CPU helpers.
 
@@ -1984,9 +2013,78 @@ checks absolute positions after deletes, and uses the pending tail
 without another decoder pull. One byte short refuses the two runs.
 Exact funding returns on EOF, early discard or terminal decode error.
 
-This covers the deque's requested storage only. The group index list,
-Arrow backing shared by slices, decoder scratch and plan storage still
-need independent bounds. Real budgeted helper plans remain ineligible.
+This covers the deque's requested storage only. Account for its overlap
+with the group index list during reader construction.
+
+### Fund numeric initial defaults on a helper
+
+When a funded helper [augments a batch](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/parquet.rs)
+with an absent field's numeric initial default, check the typed vector
+layout and reserve local execution credit before allocation. Count
+physical rows before deletes, including private equality keys. Use four
+bytes per Int32 or Float32 value and eight per Int64 or Float64 value.
+Build the aligned Arrow values directly without a temporary vector of
+optional values. Repeated projections share the same missing field.
+
+The [buffer owner](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/retained_batch/payload.rs)
+keeps the debit through the last clone or slice, including after worker
+exit. A later refusal releases earlier columns and fails the cursor.
+Detached queue copies still need their own simultaneous funding.
+
+The [helper tests](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/parquet/helper_view_tests.rs)
+require 16 bytes for two Int64 rows and another eight for a private
+Int32 delete key. Each case refuses one byte short. This covers numeric
+value storage only. Boolean, text and all-null arrays, metadata and
+decoder scratch need separate bounds. Real funded helper plans remain
+ineligible.
+
+### Fund row-group indices on a helper
+
+A funded helper uses the [synchronous Parquet reader](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/parquet.rs).
+Check the layout and reserve one index per file group before building
+the pruning list or letting Parquet build the default list. If pruning
+keeps every group, the temporary list drops before the default list
+allocates. Hold this debit through reader construction.
+
+With parquet 60.1 and no Arrow row filter, each projected physical leaf
+gets one page iterator with a copy of the kept indices. Check the product
+and debit those copies before construction while the source and S4y
+runs are live. Count repeated outputs once and include private delete
+columns. A zero-leaf projection still needs the source list. Release
+copy credit after the reader drops on EOF, error, discard or cursor
+close. Recheck this allocation pattern on Parquet upgrades or changes
+to filter or decoder selection.
+
+The cursor test prunes 18 of 20 groups, reads two distinct leaves and
+checks one byte short, exact funding, early discard and EOF. This covers
+requested index storage only. Other decoder scratch, shared Arrow
+buffers and plan storage still need independent bounds. Real budgeted
+helper plans remain ineligible.
+
+### Fund projected chunk ranges on a helper
+
+Before allocating a [chunk index](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/parquet.rs),
+a funded helper checks the footer's physical ranges, including unprojected
+columns. Count nonempty ranges and the projected subset. Already ordered,
+disjoint ranges need no sort storage. Otherwise check the layout and
+reserve a temporary entry for each nonempty physical chunk before sorting.
+As in the serial reader, external chunks, invalid offsets or overlap
+disable the index. A refused allocation fails the open.
+
+Check both output layouts and reserve one range and one group ordinal per
+projected chunk before allocating either vector. These cover every file
+group, including those later pruned. The sort reservation overlaps both
+vectors during construction. Release it after the temporary array drops.
+Hold the map reservation until the final shared read-ahead state drops
+both vectors. An empty projection needs neither vector nor sort storage.
+
+The cursor tests cover reversed groups, one byte short during construction,
+a retained map after cursor close, repeated projections and private delete
+columns. Hidden overlaps and empty chunks match the ordinary index. This
+accounts for requested vector storage only. The budgeted path disables
+touching-pair prefetch and continued groups. Their storage, footer
+metadata, Arrow buffers, other decoder scratch and plans remain outside
+this proof. Helper admission and read policies stay unchanged.
 
 ### Decision evidence
 
