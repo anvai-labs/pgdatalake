@@ -557,6 +557,7 @@ class SpecPathsTest(unittest.TestCase):
             result = self.other("[r]: gone.md\n\n" + title)
             self.assertEqual(self.problems(result),
                              [f"{OTHER}:5: link to gone.md, which is not in the tree"])
+        self.assertEqual(self.other('[r]: #ok\n"An aside." More text.').returncode, 0)
         self.assertEqual(self.other("[^]: gone.md\n\n[y][^]").returncode, 1)
 
     def test_whitespace_is_not_a_reference_label(self):

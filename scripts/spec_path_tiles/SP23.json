@@ -91,6 +91,42 @@
       ],
       "known": "line 1: a reference label may run over two lines; write the definition on one line",
       "desired": []
+    },
+    "emphasis": {
+      "reason": "A reference cannot interrupt prose with emphasis or leading spaces",
+      "status": "promoted",
+      "edits": [
+        {
+          "probe": "**Paragraph.**\n[r]: gone.md\\\n[y][r]",
+          "control": "**Paragraph.**\n[r]: #ok\n[y][r]"
+        }
+      ],
+      "known": [
+        [
+          2,
+          "link",
+          "gone.md\\"
+        ]
+      ],
+      "desired": []
+    },
+    "indent": {
+      "reason": "A reference cannot interrupt prose with emphasis or leading spaces",
+      "status": "promoted",
+      "edits": [
+        {
+          "probe": " Paragraph.\n[r]: gone.md\\\n[y][r]",
+          "control": " Paragraph.\n[r]: #ok\n[y][r]"
+        }
+      ],
+      "known": [
+        [
+          2,
+          "link",
+          "gone.md\\"
+        ]
+      ],
+      "desired": []
     }
   }
 }

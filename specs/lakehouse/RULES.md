@@ -457,16 +457,17 @@ way, so that it never passes text GitHub shows differently:
   the start of a block, and a block quote whose first line holds a list item;
 - a link that runs over two lines: write its brackets, target and title on one
   line. This includes reference labels split across lines.
-  The check also refuses a definition title on the next line or
-  a title that opens on the definition line and does not close there.
+  The check refuses a title that opens on the definition line and does
+  not close there. It also refuses a definition title on the next line,
+  even if indented or spread across several lines.
   A definition is read wherever a block starts, past list or block-quote
   markers too. A blank line separates a definition from a new paragraph.
-  A definition cannot interrupt prose. After a possible definition the
-  check still tests the next target if the block boundary is uncertain.
+  A definition cannot interrupt prose. The check conservatively tests
+  ordinary definition targets at column zero even when a block boundary
+  is uncertain. It reads a bare reference destination ending in a literal
+  backslash only where a block starts, including before a title.
   Remove control characters other than tabs from definitions. A lone caret
   is an ordinary label. Spaces and tabs alone start no definition.
-  A backslash at the end of a bare reference destination
-  is literal, including before the whitespace that introduces a title.
   A target may hold a `>` or a `<` after its first
   character, as in CommonMark; a bare one may not begin with `<`, and GitHub
   reads no link there. A definition whose label holds a bracket, a backslash

@@ -32,6 +32,30 @@
       ],
       "known": "line 3: the title of a link reference definition on the line after it; write the definition on one line",
       "desired": []
+    },
+    "multiline": {
+      "reason": "A title beginning on the following line can hide a second definition",
+      "status": "promoted",
+      "edits": [
+        {
+          "probe": "[a]: #ok\n\"Title\ncontinued\"\n[r]: gone.md\n\n[y][r]",
+          "control": "[a]: #ok \"Title continued\"\n[r]: #ok\n\n[y][r]"
+        }
+      ],
+      "known": [],
+      "desired": "line 2: the title of a link reference definition on the line after it; write the definition on one line"
+    },
+    "indented": {
+      "reason": "A title beginning on the following line can hide a second definition",
+      "status": "promoted",
+      "edits": [
+        {
+          "probe": "[a]: #ok\n    \"Title\ncontinued\"\n[r]: gone.md\n\n[y][r]",
+          "control": "[a]: #ok \"Title continued\"\n[r]: #ok\n\n[y][r]"
+        }
+      ],
+      "known": [],
+      "desired": "line 2: the title of a link reference definition on the line after it; write the definition on one line"
     }
   }
 }

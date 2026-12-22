@@ -637,6 +637,15 @@ def paragraphs(blocks):
         # A blank line, and a line that holds nothing past its block-quote markers: both end a
         # paragraph in GitHub, however wide the second one's indentation is.
         quiet = markdown_blocks.blank(text) or markdown_blocks.quote_blank(text)
+        # Check a possible adjacent title before treating indentation as code.
+        # A title can itself span lines, hiding a following definition.
+        lead = text[len(markdown_blocks.quote_prefix(text)):].lstrip(" \t")
+        if defined and lead and lead[0] in "\"'(" and (
+                TITLE_LINE.match(lead) or title_spans(lead, 0)
+                or "\\" in lead or "`" in lead or NOTE.search(lead)):
+            raise CannotRun(cannot_read("the title of a link reference definition on the line after "
+                                        "it; write the definition on one line")
+                            .format(number=line.number))
         if line is None or line.kind != "text" or quiet or code:
             if paragraph:
                 found.append(paragraph)
@@ -657,14 +666,6 @@ def paragraphs(blocks):
             if markdown_blocks.quote_markers(text):
                 open_items = ()            # a quote line lies outside every item: the list has ended
             continue                        # a blank line, another block, or a line of code
-        lead = markdown_blocks.after_quotes(text) if markdown_blocks.quote_markers(text) else text
-        if defined and lead is not None and lead.lstrip(" \t")[:1] in "\"'(" and (
-                TITLE_LINE.match(lead) or "\\" in lead or "`" in lead or NOTE.search(lead)):
-            # The title of the definition before it, past list or quote markers or with an
-            # escape, a backtick or a note marker in it: GitHub shows none of it.
-            raise CannotRun(cannot_read("the title of a link reference definition on the line after "
-                                        "it; write the definition on one line")
-                            .format(number=line.number))
         defined, empty = False, False
         if markdown_blocks.quote_markers(text):
             open_items = ()                # a quote line lies outside every item: the list has ended
@@ -1182,12 +1183,7 @@ def prose(text):
             raise CannotRun(f"line {line.number}: {problem}")
         open_tag = any(end > len(line.text)
                        for _, end in tags(line.text, spans.get(line.number, ())))
-        # Recheck a possible definition when the preceding line could itself
-        # have defined a reference. A missed block boundary must not suppress
-        # the next target. A plain paragraph continuation defines nothing.
-        previous = blocks[position - 1].text if position else ""
-        continuation = (line.number not in starts and not alone
-                        and previous[:1].isalpha() and "]:" not in previous)
+        continuation = line.number not in starts and not alone
         yield line.number, kept, "continuation" if continuation else "text", spans.get(line.number, ())
 
 
@@ -1207,8 +1203,12 @@ def citations(lines):
             continue  # code: its brackets are not links
         text = blank_spans(line, spans)
         targets = [target_of(match) for match in LINK.finditer(text)]
-        defined = DEFINITION.match(text) if kind != "continuation" else None
-        if defined:
+        defined = DEFINITION.match(text)
+        # Preserve the old column-zero check even when the block pass missed
+        # a boundary. Only extend it to a new literal trailing backslash at
+        # a block start. In a continuation this spelling is paragraph text.
+        if defined and not (kind == "continuation" and defined.group(2)
+                            and escaped(text, defined.end(2))):
             targets.append(target_of(defined))
         for target in targets:
             if SCHEME.match(target):
