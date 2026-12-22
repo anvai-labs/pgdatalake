@@ -389,8 +389,12 @@ The exact flag from §4.1 still describes only the distinct estimate.
   Keep the same superuser and bindings. No savepoints during collection
   or estimation. Changed pins, explicit time travel, hidden permission
   contexts, unsupported clauses and missing evidence keep native sizing.
-  Catalog invalidation can discard both summaries conservatively, even
-  on unrelated DDL.
+  Refresh both sides after an input relation changes. Once collected,
+  the summaries survive individual pg_class invalidations whose
+  RELOID cache hashes match neither input and are nonzero. A reset,
+  a possible match or changes in other watched caches can still
+  discard both sides, even on unrelated DDL. During collection any
+  watched invalidation still disqualifies the pending summary.
 - Only the local evidence expires with the transaction. PostgreSQL may
   reuse a cached plan after settings change or a transaction ends. The
   plan stores estimates and depends on the role. It holds no pointer to
@@ -408,6 +412,10 @@ SELECT target_bytes, file_count, small_files, small_file_ratio
 ```
 
 ## Superseded
+
+2026-12-21 · §4.3 discarded both join summaries on every pg_class
+invalidation. Unrelated relation updates could end a comparison
+early. Exclude only provable nonmatches after collection.
 
 2026-12-21 · §4.3 required disabling join-key pruning. A plan can now
 identify a cache guard added solely for join sizing, so the experiment

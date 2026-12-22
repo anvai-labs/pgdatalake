@@ -194,6 +194,13 @@ def check_join_counts(sql, calls):
         assert probe.get("Iceberg completed join bound") and probe["Actual Rows"] < 32768, enabled
         if enabled == "on":
             assert plan["Plan Rows"] == 64, plan["Plan Rows"]
+    # RELOID callbacks for unrelated pg_class updates must leave
+    # completed summaries intact. Either input must still fence the pair.
+    for rel, expected in [("edges", actual), ("sale_keys", native[0]),
+                          ("calendar_keys", native[0])]:
+        result = plans(pruning + f"ALTER FOREIGN TABLE {rel} RENAME TO renamed;"
+                       f"ALTER FOREIGN TABLE renamed RENAME TO {rel};", [query])
+        assert result == [expected], (rel, result, expected)
     sized = plans(pruning, [query])
     assert sized == [actual], (sized, actual)
     prepared = pruning + f"PREPARE sized AS {query};"
