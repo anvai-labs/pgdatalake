@@ -34,6 +34,44 @@ class JoinReuse(unittest.TestCase):
                 self.assertEqual(r["live_rows"], run["inputs"][table]["total-records"])
                 self.assertEqual(r["files_read"], run["inputs"][table]["total-data-files"])
 
+    def test_session(self):
+        with zipfile.ZipFile(GAP / "join-session.zip") as z:
+            run = json.loads(z.read("session.json"))
+        with zipfile.ZipFile(GAP / "join-reuse.zip") as z:
+            control = json.loads(z.read("groups.json"))
+        for field in ("pins", "inputs", "queries", "settings"):
+            self.assertEqual(run[field], control[field])
+        modes = ["native", "refresh", "session"]
+        self.assertEqual([case["mode"] for case in run["cases"]], modes)
+        self.assertEqual([case["mode"] for case in run["trials"]],
+                         [m for i in range(3) for m in modes[i:] + modes[:i]])
+        for case in run["cases"] + run["trials"]:
+            mode = case["mode"]
+            self.assertEqual(case["session"], "on" if mode == "session" else "off")
+            self.assertEqual(len(case["transactions"]), 5)
+            for i, tx in enumerate(case["transactions"]):
+                collect = mode == "refresh" or (mode == "session" and i == 0)
+                self.check_refresh(run, dict(tx, mode="counts" if collect else "native"))
+                if "elapsed_ns" in case:
+                    self.assertEqual(tx["digest"], digest(control["refs"][i]["rows"]))
+                    continue
+                self.assertEqual(tx["locks"], 2 if collect else 0)
+                join = tx["plan"]
+                while join["Node Type"] != "Hash Join":
+                    join, = join["Plans"]
+                self.assertEqual((join["Actual Loops"], join["Actual Rows"]),
+                                 (1, control["calendar"][i][-1]))
+                self.assertEqual(join["Plan Rows"] == join["Actual Rows"], mode != "native")
+
+        note = (GAP / "join-session.md").read_text()
+        for mode in modes:
+            trials = [r for r in run["trials"] if r["mode"] == mode]
+            refresh = span([sum(tx["refresh_ns"] for tx in r["transactions"]) / 1e6
+                            for r in trials]) if mode != "native" else "—"
+            elapsed = span([r["elapsed_ns"] / 1e6 for r in trials])
+            cpu = span([r["cpu_ticks"] * 1000 / run["hz"] for r in trials])
+            self.assertIn(f"| {mode.title()} | {refresh} | {elapsed} | {cpu} |", note)
+
     def test_reuse(self):
         with zipfile.ZipFile(GAP / "join-reuse.zip") as z:
             screen, distinct, items, groups = [

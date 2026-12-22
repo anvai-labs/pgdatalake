@@ -236,6 +236,11 @@ SELECT lakehouse.shadow_integer_join_rows('shadow_fact', 'k', ARRAY[1, 1, NULL]:
        AS duplicate_pairs;
 DO $$
 BEGIN
+  IF NOT EXISTS (SELECT FROM pg_settings
+                  WHERE name = 'lakehouse.join_count_session'
+                    AND boot_val = 'off' AND context = 'superuser') THEN
+    RAISE EXCEPTION 'session join counts must be opt-in';
+  END IF;
   IF current_setting('lakehouse.join_count_estimates') <> 'off' THEN
     RAISE EXCEPTION 'join count estimates must be opt-in';
   END IF;

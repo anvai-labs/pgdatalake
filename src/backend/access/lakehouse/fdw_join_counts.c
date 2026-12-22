@@ -1,6 +1,6 @@
 /*-------------------------------------------------------------------------
  * fdw_join_counts.c
- *    Transaction-local join sizing experiment (spec 19 section 6.5).
+ *    Backend-local join sizing experiment (spec 19 section 6.5).
  *
  * One complete integer frequency table and one small dimension, from
  * explicit full-file refreshes. Never open a scan in the planner.
@@ -12,6 +12,8 @@
 #include "access/xact.h"
 #include "catalog/pg_opfamily_d.h"
 #include "catalog/pg_type_d.h"
+#include "commands/defrem.h"
+#include "foreign/foreign.h"
 #include "miscadmin.h"
 #include "nodes/makefuncs.h"
 #include "nodes/nodeFuncs.h"
@@ -54,6 +56,9 @@ struct LakehouseJoinCounts
 	Oid			role;
 	Oid			relid;
 	uint32		relhash;
+	bool		reusable;
+	char	   *uuid;
+	char	   *pin;
 	AttrNumber	key;
 	AttrNumber	filter;
 	uint64		generation;
@@ -66,6 +71,8 @@ struct LakehouseJoinCounts
 };
 
 static bool enabled;
+static bool session_counts;
+static bool retained;
 static LakehouseJoinCounts *fact;
 static LakehouseJoinCounts *dimension;
 static uint64 collecting_generation;
@@ -104,6 +111,64 @@ forget_counts(void *ptr)
 		dimension = NULL;
 }
 
+/* Session retention must be explicitly requested on this connection. */
+static bool
+check_session_counts(bool *value, void **extra, GucSource source)
+{
+	return !*value || source == PGC_S_SESSION;
+}
+
+/* The reset callbacks clear the two slots. Never mix refresh epochs. */
+static void
+drop_retained(void)
+{
+	if (retained)
+	{
+		retained = false;
+		MemoryContextDelete(fact->context);
+		MemoryContextDelete(dimension->context);
+	}
+}
+
+static void
+assign_session_counts(bool value, void *extra)
+{
+	if (!value)
+	{
+		drop_retained();
+		if (fact)
+			fact->reusable = false;
+		if (dimension)
+			dimension->reusable = false;
+	}
+}
+
+/*
+ * Only a successful commit can move a complete pair out of transaction
+ * storage. The contexts contain copied values, never relation references
+ * or scan handles. Do no catalog lookups or allocation at commit.
+ */
+static void
+counts_xact(XactEvent event, void *arg)
+{
+	if (event == XACT_EVENT_ABORT || event == XACT_EVENT_PREPARE)
+		drop_retained();
+	if (event != XACT_EVENT_COMMIT || !session_counts || !fact || !dimension)
+		return;
+	if (!fact->reusable || !dimension->reusable || fact->relid == dimension->relid ||
+		fact->generation != generation || dimension->generation != generation)
+	{
+		drop_retained();
+		return;
+	}
+	if (!retained)
+	{
+		MemoryContextSetParent(fact->context, TopMemoryContext);
+		MemoryContextSetParent(dimension->context, TopMemoryContext);
+		retained = true;
+	}
+}
+
 static bool
 counts_allowed(void)
 {
@@ -120,12 +185,14 @@ lakehouse_counts_start(Relation rel, int ncols)
 
 	if (ncols > 2 || !counts_allowed())
 		return NULL;
+	drop_retained();
 	context = AllocSetContextCreate(CurrentMemoryContext, "lakehouse join counts", ALLOCSET_DEFAULT_SIZES);
 	old = MemoryContextSwitchTo(context);
 	c = palloc0_object(LakehouseJoinCounts);
 	c->context = context;
 	c->generation = collecting_generation;
 	c->role = GetUserId();
+	c->reusable = session_counts && c->role == GetAuthenticatedUserId();
 	c->relid = RelationGetRelid(rel);
 	c->relhash = GetSysCacheHashValue1(RELOID, ObjectIdGetDatum(c->relid));
 	if (ncols == 2)
@@ -248,7 +315,7 @@ fact_prefix(LakehouseJoinCounts *c, int64 live)
 }
 
 void
-lakehouse_counts_finish(LakehouseJoinCounts *c, int64 live)
+lakehouse_counts_finish(LakehouseJoinCounts *c, int64 live, const char *uuid, const char *pin)
 {
 	LakehouseJoinCounts **slot = c->groups ? &fact : &dimension;
 	MemoryContext old;
@@ -259,6 +326,11 @@ lakehouse_counts_finish(LakehouseJoinCounts *c, int64 live)
 		(c->groups && hash_get_num_entries(c->groups) + (c->nulls > 0) > MAX_FACT_GROUPS))
 		return;
 	c->generation = generation;
+	if (c->reusable)
+	{
+		c->uuid = MemoryContextStrdup(c->context, uuid);
+		c->pin = MemoryContextStrdup(c->context, pin);
+	}
 	if (c->groups)
 	{
 		old = MemoryContextSwitchTo(c->context);
@@ -272,6 +344,27 @@ lakehouse_counts_finish(LakehouseJoinCounts *c, int64 live)
 	c->cleanup.arg = c;
 	MemoryContextRegisterResetCallback(c->context, &c->cleanup);
 	*slot = c;
+}
+
+/*
+ * Recheck the two pins under the new query's relation locks. The
+ * invalidation counter also covers changed attributes and mappings.
+ */
+static bool
+matches_pin(LakehouseJoinCounts *c)
+{
+	ForeignTable *table = GetForeignTable(c->relid);
+	ForeignServer *server = GetForeignServer(table->serverid);
+	bool		pin = false;
+	bool		uuid = false;
+
+	foreach_node(DefElem, option, table->options)
+		if (strcmp(option->defname, "snapshot_id") == 0)
+		pin = strcmp(defGetString(option), c->pin) == 0;
+	foreach_node(DefElem, option, server->options)
+		if (strcmp(option->defname, "expected_table_uuid") == 0)
+		uuid = strcmp(defGetString(option), c->uuid) == 0;
+	return pin && uuid;
 }
 
 static bool
@@ -289,7 +382,8 @@ matches_input(PlannerInfo *root, RelOptInfo *rel, LakehouseJoinCounts *c)
 	if (rte->lakehouse_snapshot)
 		return false;
 #endif
-	return GetUserId() == c->role && c->generation == generation;
+	return GetUserId() == c->role && c->generation == generation &&
+		(!retained || matches_pin(c));
 }
 
 static bool
@@ -465,8 +559,14 @@ void
 lakehouse_join_counts_init(void)
 {
 	DefineCustomBoolVariable("lakehouse.join_count_estimates",
-							 "Size eligible integer joins before grouping using transaction-local complete frequencies.",
+							 "Size eligible integer joins before grouping using complete frequencies.",
 							 "Compatible with runtime join-key pruning. Refresh both summaries after input relation changes.", &enabled, false, PGC_SUSET, 0, NULL, NULL, NULL);
+	DefineCustomBoolVariable("lakehouse.join_count_session",
+							 "Keep a committed join count pair for later transactions in this backend.",
+							 "Set before both refreshes. Turn off to discard the pair.",
+							 &session_counts, false, PGC_SUSET, GUC_DISALLOW_IN_FILE | GUC_NOT_WHILE_SEC_REST,
+							 check_session_counts, assign_session_counts, NULL);
+	RegisterXactCallback(counts_xact, NULL);
 	CacheRegisterSyscacheCallback(ATTNUM, binding_changed, (Datum) 0);
 	CacheRegisterSyscacheCallback(RELOID, binding_changed, (Datum) 0);
 	CacheRegisterSyscacheCallback(FOREIGNTABLEREL, binding_changed, (Datum) 0);

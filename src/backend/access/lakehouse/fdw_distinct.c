@@ -718,7 +718,7 @@ pg_lakehouse_refresh_distinct(PG_FUNCTION_ARGS)
 	distinct_publish(rel, columns, ncols, opts.read_binding.expected_table_uuid, snapshot, files, live,
 					 (ReturnSetInfo *) fcinfo->resultinfo);
 	if (counts)
-		lakehouse_counts_finish(counts, live);
+		lakehouse_counts_finish(counts, live, opts.read_binding.expected_table_uuid, opts.snapshot_id);
 	relation_close(rel, NoLock);
 	PG_RETURN_NULL();
 }

@@ -1657,7 +1657,7 @@ Keep sample gaps separate from evidence of an empty join.
 
 [sf10-date-check]: modules/fixtures/sf10-gap/date-coverage.md
 
-**Opt-in transaction experiment.** The
+**Opt-in join count experiment.** The
 [complete count control](08-maintenance.md#43-join-counts)
 uses the [integer estimator](modules/08f-shadow-estimates.md) with live
 rows from full projected scans. The refresh checks a pinned UUID and
@@ -1672,6 +1672,25 @@ use a separate counter shared by the completed sides. Increment it for
 all watched events except a nonzero RELOID hash differing from every
 retained relation hash. Zero may denote a reset. A collision can cost
 an estimate but cannot establish a match for sizing.
+
+By default the two summaries belong to the top transaction. With
+`lakehouse.join_count_session` enabled at collection and commit, a
+backend may retain one complete pair from that transaction. Both
+refreshes must run as the authenticated superuser. Keep only copied
+summary data and binding information. A new eligible collection
+evicts both retained sides. Never complete a pair across transactions.
+A top-level abort, two-phase prepare or resetting retention drops
+the retained pair.
+
+Recheck the recorded table snapshot and expected server UUID from
+local catalogs under the next query's relation locks. Require the
+same effective role, unchanged invalidation generation and ordinary
+eligibility checks. Never open a scan for this lookup. Locks from
+refresh need not cross the commit. The [session test][counts-session]
+measures the remaining cost against both repeated refresh and native
+sizing. There is no cross-backend sharing.
+
+[counts-session]: modules/fixtures/sf10-gap/join-session.md
 
 For a supported top-level join, `joinrel_setup_hook` replaces only the
 join relation row estimate before path enumeration. Sum the fact
@@ -1876,6 +1895,11 @@ remains SeaweedFS until the compose-swap slice lands.
 - No per-query online learning: the loop is batch retrain from telemetry, receipt-gated.
 
 ## Superseded
+
+2026-12-21 · §6.5 limited counts to one transaction. Repeating the
+same collection incurs full scans and conflicting locks. Explicit
+retention of a committed pair now allows fresh plans on the same
+connection to reuse it after local catalog checks.
 
 2026-12-21 · §6.5 excluded RTE_GROUP. The grouped return queries
 showed that this lost eligible two-table estimates. Account for

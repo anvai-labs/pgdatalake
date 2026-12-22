@@ -162,7 +162,7 @@ extern void lakehouse_join_counts_init(void);
 extern LakehouseJoinCounts *lakehouse_counts_start(Relation rel, int ncols);
 extern bool lakehouse_counts_bind(LakehouseJoinCounts *counts, ScanSession *session, Form_pg_attribute key, Form_pg_attribute filter);
 extern void lakehouse_counts_add(LakehouseJoinCounts *counts, const PgDatalakeRowBatch *batch);
-extern void lakehouse_counts_finish(LakehouseJoinCounts *counts, int64 live);
+extern void lakehouse_counts_finish(LakehouseJoinCounts *counts, int64 live, const char *uuid, const char *pin);
 
 extern bool lakehouse_trivial_count_shape(Query *parse);
 #ifndef LAKEHOUSE_STOCK_FDW

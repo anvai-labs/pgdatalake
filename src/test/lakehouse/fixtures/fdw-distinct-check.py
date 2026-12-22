@@ -233,6 +233,39 @@ def check_join_counts(sql, calls):
     for end in ["COMMIT", "ROLLBACK"]:
         second = setup.split("SELECT *", 1)[0]
         assert plans(setup + end + ";" + second, [query]) == native[:1]
+    # Only a committed pair can cross into later explicit transactions.
+    retain = "SET lakehouse.join_count_session=on;" + setup
+    local = setup.replace("BEGIN;", "BEGIN; SET LOCAL lakehouse.join_count_session=on;")
+    assert plans(local + "COMMIT; SET lakehouse.join_count_session=on;" + second,
+                 [query]) == native[:1]
+    sql("ALTER ROLE reader SET lakehouse.join_count_session=on", error="22023")
+    committed = retain + "COMMIT;" + second
+    start = len(calls)
+    plans(committed, [])
+    collected = len(calls) - start
+    start = len(calls)
+    reused = plans(committed, [query + "; COMMIT;" + second, opposite])
+    assert reused == [actual, actual], reused
+    assert collected > 0 and len(calls) - start == collected
+    assert plans(second, [query]) == native[:1]  # separate backend
+    assert plans(committed + "COMMIT; DISCARD ALL; SET lakehouse.join_count_session=on;" +
+                 second, [query]) == native[:1]
+    inspect = "SELECT count(*) FROM pg_backend_memory_contexts WHERE name='lakehouse join counts';"
+    assert sql(committed + inspect + "RESET lakehouse.join_count_session;" +
+               inspect).splitlines()[-2:] == ["2", "0"]
+    assert plans(retain + "ROLLBACK;" + second, [query]) == native[:1]
+    assert plans(setup + "SET lakehouse.join_count_session=on; COMMIT;" + second,
+                 [query]) == native[:1]
+    for change in [
+            "SET LOCAL ROLE reader;",
+            "SET lakehouse.join_count_session=off; SET lakehouse.join_count_session=on;",
+            "ALTER FOREIGN TABLE calendar_keys OPTIONS (SET snapshot_id '503');",
+            "ALTER SERVER edge_srv OPTIONS (SET warehouse 'changed');",
+            "SELECT * FROM lakehouse.refresh_distinct('sale_keys', ARRAY['sensor'], 64);",
+            "SET LOCAL lakehouse.join_count_estimates=off;"]:
+        assert plans(committed + change, [query]) == native[:1], change
+    assert plans(committed + "ROLLBACK;" + second, [query]) == native[:1]
+
     assert plans(setup + "ALTER FOREIGN TABLE calendar_keys OPTIONS (SET snapshot_id '503');",
                  [query]) == native[:1]
 
