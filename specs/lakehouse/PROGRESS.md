@@ -1,5 +1,13 @@
 # Lakehouse progress and release gates
 
+## Contracts crate, table model and errors
+
+2026-12-22 · [06h Group 3](modules/06h-lake-io-frame.md#group-3-contracts-crate-first-part-2026-12-22)
+starts `anvai-io-contracts` with the Iceberg table model and
+`StorageError`, moved without changing their JSON or texts. A kit check
+keeps host, Arrow and I/O crates out. Predicates, `ScanUnit` and the
+Reader and Writer split remain open.
+
 ## Finite stages on Reader workers
 
 2026-12-22 · [06h F6 finite work](modules/06h-lake-io-frame.md#f6-finite-work-in-a-rust-host-2026-12-21)

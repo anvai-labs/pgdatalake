@@ -443,6 +443,29 @@ policy to the Reader.
   output and a reserved host copy. Check cancellation after funding and
   before delivery. No new caller setting or downstream pin follows.
 
+## Group 3 contracts crate, first part (2026-12-22)
+
+[anvai-io-contracts](../../../src/backend/access/lakehouse/core/anvai-io-contracts/src/lib.rs)
+holds the Iceberg table model and `StorageError`. It performs no I/O,
+forbids unsafe code and depends on `serde`, `serde_json` and `uuid` only.
+[The kit check](../../../scripts/test_reader_conformance.py) fixes that
+list and refuses Arrow, Parquet, `object_store`, Tokio, `reqwest` or the
+core anywhere below it.
+
+The move keeps SQL, the C header, metadata JSON and error texts. The old
+paths `pgdatalake_core::catalog::metadata` and
+`pgdatalake_core::storage::StorageError` stay as re-exports. Two things
+changed for Rust hosts:
+
+* `StorageError` no longer implements `From<object_store::Error>`. Storage
+  maps provider errors itself, with one mapping for reads that repeats
+  neither the object nor the provider's text when access is refused.
+* Four table model methods that were private to the core are public, since
+  the core now calls them across a crate boundary.
+
+Predicates and read policy values follow. Pins, refusals, capabilities,
+`ScanUnit` and the fixture files of Group 3 remain open.
+
 ## Group 4 scoped S3 request accounting (2026-12-21)
 
 A tile may yield many SDK calls, a cache hit may need only validation,

@@ -14,6 +14,22 @@ from zipfile import ZipFile
 import reader_conformance as kit
 
 
+def names_below(lock, root):
+    """The packages that `root` can reach in a parsed Cargo.lock, itself included."""
+    versions, edges = {}, {}
+    for package in lock["package"]:
+        versions.setdefault(package["name"], []).append(package["version"])
+        edges[package["name"], package["version"]] = package.get("dependencies", ())
+    seen, todo = set(), [root]
+    while todo:
+        name, *version = todo.pop().split()[:2]
+        for key in ((name, v) for v in version or versions[name]):
+            if key not in seen:
+                seen.add(key)
+                todo += edges[key]
+    return {name for name, _ in seen}
+
+
 class Distribution(unittest.TestCase):
     def setUp(self):
         temp = TemporaryDirectory()
@@ -66,6 +82,7 @@ class Distribution(unittest.TestCase):
         for path in ("Cargo.toml", "Cargo.lock", "pgdatalake-core/src/lib.rs",
                      "pgdatalake-python/pyproject.toml", "anvai-io-plan/Cargo.toml",
                      "anvai-io-plan/src/lib.rs", "anvai-io-writer/Cargo.toml",
+                     "anvai-io-contracts/Cargo.toml", "anvai-io-contracts/src/lib.rs",
                      "anvai-io-writer/src/stream.rs"):
             self.assertTrue((lake / "core" / path).is_file(), path)
         core = tomllib.loads((lake / "core/pgdatalake-core/Cargo.toml").read_text())
@@ -79,8 +96,31 @@ class Distribution(unittest.TestCase):
         # Keep even optional and target-specific host features out of this crate.
         for section in ("features", "dependencies", "build-dependencies", "dev-dependencies", "target"):
             self.assertNotIn(section, plan)
+        contracts = tomllib.loads((lake / "core/anvai-io-contracts/Cargo.toml").read_text())
+        self.assertIs(contracts["package"]["publish"], False)
+        # A type that needs more than this belongs above the contracts crate.
+        self.assertEqual(set(contracts["dependencies"]), {"serde", "serde_json", "uuid"})
+        for section in ("features", "build-dependencies", "dev-dependencies", "target"):
+            self.assertNotIn(section, contracts)
+        # A feature of a shared dependency can still pull one of these in.
+        lock = tomllib.loads((lake / "core/Cargo.lock").read_text())
+        below = names_below(lock, "anvai-io-contracts")
+        locked = {package["name"] for package in lock["package"]}
+        for host in ("arrow", "parquet", "object_store", "tokio", "reqwest", "pgdatalake-core"):
+            self.assertIn(host, locked)
+            self.assertNotIn(host, below)
         self.assertFalse((lake / "stock").exists())
         self.assertFalse((lake / "tableam.c").exists())
+
+    def test_every_locked_version_is_followed(self):
+        def package(name, version, *dependencies):
+            return {"name": name, "version": version, "dependencies": list(dependencies)}
+
+        # Cargo names the version only where several are locked.
+        lock = {"package": [package("top", "1", "a 1", "b"), package("a", "1", "host"),
+                            package("a", "2"), package("b", "1", "a 2"), package("host", "1")]}
+        self.assertEqual(names_below(lock, "top"), {"top", "a", "b", "host"})
+        self.assertEqual(names_below(lock, "b"), {"b", "a"})
 
     def test_missing_input_cannot_create_an_incomplete_candidate(self):
         with patch.dict(kit.INPUTS, reader=(*kit.INPUTS["reader"], "absent.py")):
@@ -98,6 +138,7 @@ class Distribution(unittest.TestCase):
         self.assertTrue((self.dest / "scripts/check_shared_sources.py").is_file())
         self.assertTrue((self.dest / kit.LAKE / "core/anvai-io-plan/src/lib.rs").is_file())
         self.assertTrue((self.dest / kit.LAKE / "core/anvai-io-writer/src/lib.rs").is_file())
+        self.assertTrue((self.dest / kit.LAKE / "core/anvai-io-contracts/src/lib.rs").is_file())
         for name in ("run-input-v1.json", "run-request-v1.json", "run-wire-cases-v1.json", "signed-release-v1.json"):
             copy = self.dest / kit.LAKE / "core/pgdatalake-core/tests/fixtures" / name
             source = subprocess.check_output(

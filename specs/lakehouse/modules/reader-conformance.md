@@ -62,9 +62,9 @@ its own dependencies and runner. No producer server or dispatch claim follows.
 
 **2026-12-16 · Workspace source is the Rust distribution unit.**
 Keep the unpacked core directory intact. The core depends on its private
-sibling anvai-io-plan. Copying pgdatalake-core alone or running cargo
-package on it loses that dependency. A pinned Git checkout can resolve
-the sibling. A registry install cannot. The kit producer still supports
+siblings anvai-io-contracts and anvai-io-plan. Copying pgdatalake-core
+alone or running cargo package on it loses them. A pinned Git checkout can
+resolve the siblings. A registry install cannot. The kit producer still supports
 Python 3.10. Run the repository distribution tests on Python 3.12.
 
 To build the combined workspace independently, use the pinned Rust toolchain

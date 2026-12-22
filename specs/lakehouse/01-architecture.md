@@ -112,7 +112,7 @@ stage_slot, tombstones, PRE_COMMIT rewrite
         SESSION["session.rs
 scan plan, commit_append
 lost-update liveness"]
-        CATALOG["catalog/metadata.rs
+        CATALOG["catalog/ and anvai-io-contracts
 REST client, v2+v3 metadata
 partition specs, snapshots"]
         PLAN["scan.rs

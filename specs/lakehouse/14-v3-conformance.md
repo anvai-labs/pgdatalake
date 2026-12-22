@@ -28,7 +28,7 @@ managed writes · **D** = deferred, gated loudly until landed ·
 
 | # | v3 feature | Tier | Status |
 |---|---|---|---|
-| 1 | Metadata model: schemas, snapshots (+`first-row-id`), refs, partition specs, sort orders, summary maps | R/W | **Parsed** — `catalog/metadata.rs` decodes `format-version: 3` and the v3 snapshot fields; unit-tested |
+| 1 | Metadata model: schemas, snapshots (+`first-row-id`), refs, partition specs, sort orders, summary maps | R/W | **Parsed** — `anvai-io-contracts/src/metadata.rs` decodes `format-version: 3` and the v3 snapshot fields; unit-tested |
 | 2 | Scoped published reads | R | The enrolled FDW and native Rust stream admit v2 and the v3 Parquet profile below. The bound TableAM also reads the single enrolled v3 anchor described below. The native append publisher requires v2. |
 | 3 | Manifest `content` routing: DATA / POSITION_DELETES / EQUALITY_DELETES applied | R | **Done** — slice 20 + 13-review #5 (v2 delete application, live-verified); **unknown numeric content values fail the manifest decode loudly; a v3 DV uses position-delete content and Puffin format** (`manifest.rs` — no silent fallback) |
 | 4 | Manifest-selected Puffin deletion vectors | R | Both ordinary and scoped v3 readers select live blobs by target URI, offset and length and verify cardinality, CRC, applicable sequence and row bounds. A removed sibling in the same object leaves live blobs intact. Only the ordinary reader admits a historical descriptor-free single-vector container, including legacy data content. The hand-built and Trino-produced fixtures provide separate evidence. [Selection rules](modules/02g-predicate-evidence.md#apply-only-the-live-deletion-vector) |

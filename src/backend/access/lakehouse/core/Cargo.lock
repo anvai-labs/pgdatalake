@@ -53,6 +53,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "anvai-io-contracts"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "uuid",
+]
+
+[[package]]
 name = "anvai-io-plan"
 version = "0.1.0"
 
@@ -1605,6 +1614,7 @@ checksum = "9b4f627cb1b25917193a259e49bdad08f671f8d9708acfd5fe0a8c1455d87220"
 name = "pgdatalake-core"
 version = "0.1.0"
 dependencies = [
+ "anvai-io-contracts",
  "anvai-io-plan",
  "anvai-io-writer",
  "apache-avro",

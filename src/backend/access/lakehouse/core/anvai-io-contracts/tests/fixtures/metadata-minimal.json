@@ -1,0 +1,46 @@
+{
+  "format-version": 2,
+  "table-uuid": "9c12d441-03fe-11ed-8122-d358e75d12eb",
+  "location": "s3://w/t",
+  "last-sequence-number": null,
+  "schemas": [
+    {
+      "type": "struct",
+      "schema-id": 0,
+      "fields": [
+        {
+          "id": 1,
+          "name": "a",
+          "required": true,
+          "type": "long",
+          "doc": null
+        }
+      ]
+    }
+  ],
+  "current-schema-id": 0,
+  "snapshots": [
+    {
+      "snapshot-id": 7,
+      "sequence-number": null,
+      "first-row-id": null,
+      "parent-snapshot-id": null,
+      "timestamp-ms": 1,
+      "manifest-list": "m",
+      "summary": {},
+      "schema-id": null
+    }
+  ],
+  "current-snapshot-id": null,
+  "properties": {},
+  "partition-specs": [],
+  "default-spec-id": 4,
+  "refs": {
+    "main": {
+      "snapshot-id": 7,
+      "type": "branch",
+      "min-snapshots-to-keep": null,
+      "max-snapshot-age-ms": null
+    }
+  }
+}

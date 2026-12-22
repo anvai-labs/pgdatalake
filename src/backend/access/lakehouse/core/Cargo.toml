@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["anvai-io-plan", "anvai-io-writer", "pgdatalake-core", "pgdatalake-python"]
+members = ["anvai-io-contracts", "anvai-io-plan", "anvai-io-writer", "pgdatalake-core", "pgdatalake-python"]
 default-members = ["pgdatalake-core"]
 
 [workspace.package]

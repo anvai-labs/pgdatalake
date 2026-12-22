@@ -156,7 +156,9 @@ fn put_local(
     interrupt: Option<&super::ReadInterrupt>,
 ) -> Result<Digest, StorageError> {
     let mut digest = Context::new(&SHA256);
-    let destination = local.path_to_filesystem(path)?;
+    let destination = local
+        .path_to_filesystem(path)
+        .map_err(super::provider_error)?;
     let parent = destination
         .parent()
         .ok_or_else(|| StorageError::Config("missing parent directory".into()))?;

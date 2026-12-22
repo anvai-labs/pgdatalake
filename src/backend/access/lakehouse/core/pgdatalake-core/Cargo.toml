@@ -20,6 +20,7 @@ name = "pgdatalake_core"
 crate-type = ["staticlib", "rlib"]
 
 [dependencies]
+anvai-io-contracts = { path = "../anvai-io-contracts" }
 anvai-io-plan = { path = "../anvai-io-plan" }
 anvai-io-writer = { path = "../anvai-io-writer", optional = true }
 tempfile = "3"
