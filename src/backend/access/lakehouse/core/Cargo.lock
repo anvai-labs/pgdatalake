@@ -1608,6 +1608,7 @@ dependencies = [
  "bytes",
  "flate2",
  "futures-util",
+ "http-body",
  "libc",
  "object_store",
  "parquet",

@@ -25,7 +25,10 @@ mod request_meter;
 mod transport;
 #[cfg(feature = "host-integration")]
 pub(crate) use request_meter::{begin_request_capture, end_request_capture};
-pub use request_meter::{RequestOutcomes, S3RequestMeter, S3RequestMetrics};
+pub use request_meter::{
+    RequestOutcomes, S3Operation, S3RequestAttempt, S3RequestMeter, S3RequestMetrics,
+    S3ResponseBytes,
+};
 #[cfg(feature = "host-integration")]
 pub(crate) use transport::set_enabled as set_read_transport_pool_enabled;
 use transport::{FundedRange, ProofConnector, ReadTransport, ScopedS3Connector, SingleResponse};

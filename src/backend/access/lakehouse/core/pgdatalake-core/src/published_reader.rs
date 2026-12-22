@@ -42,7 +42,10 @@ pub use crate::retained_batch::{
 };
 use crate::storage::S3ClientOptions;
 use crate::storage::{BoundedReadErrors, ReadInterrupt, StorageError};
-pub use crate::storage::{ReadCancellation, S3RequestMeter, S3RequestMetrics};
+pub use crate::storage::{
+    ReadCancellation, S3Operation, S3RequestAttempt, S3RequestMeter, S3RequestMetrics,
+    S3ResponseBytes,
+};
 
 /// Locally trusted binding. The host authenticates its caller and chooses the enrolled
 /// routes, root and credentials applicable to that caller.

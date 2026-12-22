@@ -1,5 +1,17 @@
 # Lakehouse progress and release gates
 
+## Scoped S3 request accounting
+
+2026-12-21 · The [06h Meter port](modules/06h-lake-io-frame.md#group-4-scoped-s3-request-accounting-2026-12-21)
+offers [08b attempt events](modules/08b-io-cost.md#scoped-s3-attempt-events-2026-12-21)
+on explicit Rust meters.
+[Service tests](../../src/backend/access/lakehouse/core/pgdatalake-core/src/storage/request_meter/tests.rs)
+cover partial bodies and queue loss.
+[Recorded streams](../../src/backend/access/lakehouse/core/pgdatalake-core/src/read_task_tests/embedded_cache/recorded_sessions.rs)
+compare events with the signed origin through reuse, retry and grant
+refusal. [Cancellation](../../src/backend/access/lakehouse/core/pgdatalake-core/src/reuse/inventory.rs)
+accounts for parallel probes. Host ledger adoption remains separate.
+
 ## Host funding for retained output
 
 2026-12-21 · The [F5 Rust port](modules/06h-lake-io-frame.md#f5-retained-output-funding-2026-12-21)

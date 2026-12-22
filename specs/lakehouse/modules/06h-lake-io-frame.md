@@ -442,3 +442,44 @@ policy to the Reader.
   after provisional funding, cross-thread release of slices, count-only
   output and a reserved host copy. Check cancellation after funding and
   before delivery. No new caller setting or downstream pin follows.
+
+## Group 4 scoped S3 request accounting (2026-12-21)
+
+A tile may yield many SDK calls, a cache hit may need only validation,
+and a retry may issue multiple HTTP requests for a single range.
+Charge at the existing scoped S3 HTTP service in
+[08b](08b-io-cost.md#scoped-s3-attempt-events-2026-12-21).
+Preserve one origin transport, one proof checker and one coalescing
+policy. Keep the host outside signed requests and response validation.
+
+```text
+  Reader -> existing scoped store -> proof checks -> HTTP service
+                    |                                      |
+             coverage and reuse               one classified attempt
+                                                   /            \\
+                                     Reader diagnostics    bounded events
+                                                                   |
+                                                       host trace and ledger
+```
+
+Bind a fresh channel to the originating host trace before dispatch.
+A clone carries that channel across threads. A pooled connection never
+owns it. Host adapters may translate complete events into their ledger's
+operation, status and byte fields. Choose a single recording source per
+route. When the host connector already records the request, use Reader
+events only to reconcile. Adding the snapshot or range operations to
+either stream would double count. Never infer an owner from the worker
+that finishes a request.
+
+This implements the scoped read side of the Meter port. The existing
+ObjectIo transport remains in charge of routing, credentials, integrity
+and cancellation. A separate transport injection API would expose
+signed messages and permit changes to the direct connection policy.
+A synchronous host callback could block or unwind during cancellation.
+Use a bounded nonblocking handoff instead. Backpressure invalidates
+the comparison, without failing the read or requesting the object again.
+
+The ProximaDB ADR-100 and ADR-102 D7 adoption gate still requires
+TD-LAKEIO-3 trace propagation, complete reconciliation including
+credential and lower-client traffic, and its own dependency promotion.
+Keep the existing host defaults, C layout and Python snapshot intact.
