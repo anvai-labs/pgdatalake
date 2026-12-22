@@ -1359,7 +1359,8 @@ are all covered through final release.
 ### Helper output credit through the last consumer (S4e)
 
 A [budgeted transfer](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/scan_helpers/output.rs)
-debits the pool once per nonempty batch. This is exercised with
+funds the batch with one shared grant. S4s below credits an existing
+index reservation toward the total. This is exercised with
 scripted tasks and the Linux owner. Budgeted plans remain ineligible
 for the real reader. Neither SQL reader starts a helper.
 
@@ -1756,6 +1757,40 @@ caller retains the session and decides how to handle the diagnostic.
   release both kinds of capacity and leave the sibling scan usable.
   This does not select an SQL range budget or authorize production
   helper scans.
+
+### Worker conversion and live row indices (S4s)
+
+A worker uses typed column views to validate values and apply the row
+filter. A caller later builds its own views to return the batch. Use
+[one Rust size calculation](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/parquet/column_budget.rs)
+for both. Only the [PostgreSQL adapter](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/ffi/column_budget.rs)
+adds C descriptors. Its reserved caller share remains separate.
+
+* Before checking deletes, reserve one index slot per physical row
+  from local execution credit. Reuse this vector for the filtered
+  result. Dropping a skipped batch returns its reservation. At
+  [transfer](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/scan_helpers/output.rs),
+  check the full queue charge and debit only the unpaid bytes. The shared
+  grant now includes both debits. Hold both until the last retained
+  array or index slice drops. Scripted inputs without prior credit
+  still pay the whole amount at transfer.
+* A funded worker debits its pool before constructing any column.
+  Charge each projected occurrence and all physical rows, including
+  deleted rows when a batch has survivors. Skip private equality keys.
+  An empty projection costs zero view bytes. An entirely deleted batch
+  skips conversion.
+* Keep the debit through conversion and filtering. Drop the views
+  before returning the credit. An unknown size, arithmetic overflow or
+  shortfall terminates the cursor before conversion. A conversion error
+  also ends the cursor and returns the credit. Neither path contacts
+  the backend owner.
+* [Scripted worker tests](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/parquet/helper_view_tests.rs)
+  exercise exact and short funding, competing debits, filters, hidden
+  columns and conversion errors. The [transfer test](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/scan_helpers/pool/tests.rs)
+  holds each kind of slice last and checks recovery on queue and
+  credit refusal. Decoder scratch, projection storage, allocator
+  overhead and error strings are outside this calculation. Real budgeted helper plans and both
+  SQL entry points remain closed to helpers.
 
 ### Decision evidence
 

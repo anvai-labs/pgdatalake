@@ -34,7 +34,11 @@ use crate::read_profile::{self, ParquetRangePath};
 use crate::storage::{StorageError, StorageIo};
 
 mod coalescing;
+#[cfg(feature = "host-integration")]
+pub(crate) mod column_budget;
 mod direct;
+#[cfg(all(test, feature = "host-integration"))]
+mod helper_view_tests;
 pub mod publication;
 pub use anvai_io_plan::direct::{DirectFilePin, DirectInventory, DirectLimits, DirectPart};
 pub use direct::{DirectParquet, DirectSetReader};
@@ -3957,6 +3961,16 @@ impl ParquetRows {
     /// via `live_idx`; the C consumer never sees dead rows.
     /// An error terminates the cursor and is returned on subsequent advances.
     pub fn next_batch(&mut self) -> Result<Option<BatchView>, StorageError> {
+        let Some((live_idx, ())) = self.next_live_indices(|_| Ok(()))? else {
+            return Ok(None);
+        };
+        self.current_view(live_idx).map(Some)
+    }
+
+    fn next_live_indices<T>(
+        &mut self,
+        reserve: impl Fn(usize) -> Result<T, StorageError>,
+    ) -> Result<Option<(Vec<u32>, T)>, StorageError> {
         loop {
             if !self.advance_batch()? {
                 return Ok(None);
@@ -3964,35 +3978,41 @@ impl ParquetRows {
             if self.num_rows_in_current == 0 {
                 continue;
             }
-            // live list: deletes + DVs applied here, once per batch
+            // The vector reserves one slot per physical row before deletes.
+            let credit =
+                reserve(self.num_rows_in_current).map_err(|error| self.stop_after_error(error))?;
             let live_idx = self.undeleted_indices();
             if live_idx.is_empty() {
                 continue;
             }
-            let batch = self.current.as_ref().expect("just set");
-            let cols = Self::batch_columns(
-                batch,
-                self.column_indices[..self.projection_len].iter().copied(),
-                &self.column_names,
-            )
-            .map_err(|error| self.stop_after_error(error))?;
-            return Ok(Some(BatchView {
-                rows: self.num_rows_in_current,
-                // 2b: row-level predicate filter applied AFTER deletes —
-                // dead rows never re-enter; dropped conjuncts keep rows
-                // (never-trust law: PG re-checks everything)
-                live_idx: match &self.row_filter {
-                    Some(rf) => {
-                        let mut li = live_idx;
-                        li.retain(|&r| rf.keeps(&cols, r as usize));
-                        li
-                    }
-                    None => live_idx,
-                },
-                start_abs: self.batch_start_abs,
-                cols,
-            }));
+            return Ok(Some((live_idx, credit)));
         }
+    }
+
+    fn current_view(&mut self, live_idx: Vec<u32>) -> Result<BatchView, StorageError> {
+        let batch = self.current.as_ref().expect("just set");
+        let cols = Self::batch_columns(
+            batch,
+            self.column_indices[..self.projection_len].iter().copied(),
+            &self.column_names,
+        )
+        .map_err(|error| self.stop_after_error(error))?;
+        Ok(BatchView {
+            rows: self.num_rows_in_current,
+            // 2b: row-level predicate filter applied AFTER deletes —
+            // dead rows never re-enter; dropped conjuncts keep rows
+            // (never-trust law: PG re-checks everything)
+            live_idx: match &self.row_filter {
+                Some(rf) => {
+                    let mut li = live_idx;
+                    li.retain(|&r| rf.keeps(&cols, r as usize));
+                    li
+                }
+                None => live_idx,
+            },
+            start_abs: self.batch_start_abs,
+            cols,
+        })
     }
 
     /// Both readers borrow binary spans from the supplied Arrow arrays.
@@ -4296,9 +4316,21 @@ impl ParquetRows {
         &mut self,
         file: u64,
     ) -> Result<Option<crate::scan_helpers::FileBatch>, StorageError> {
-        let Some(view) = self.next_batch()? else {
+        let Some((indices, index_credit)) =
+            self.next_live_indices(crate::scan_helpers::FileBatch::reserve_index)?
+        else {
             return Ok(None);
         };
+        // The temporary views include deleted rows. Fund them before
+        // conversion and release them after filtering, before projection.
+        let credit = column_budget::worker(
+            self.current.as_ref().expect("current batch"),
+            &self.column_indices[..self.projection_len],
+        )
+        .map_err(|error| self.stop_after_error(error))?;
+        let view = self.current_view(indices)?;
+        drop(view.cols);
+        drop(credit);
         let data = self
             .current
             .as_ref()
@@ -4306,6 +4338,7 @@ impl ParquetRows {
             .project(&self.column_indices[..self.projection_len])
             .map_err(|error| StorageError::Decode(error.to_string()))?;
         Ok(Some(crate::scan_helpers::FileBatch {
+            index_credit,
             file,
             start_abs: view.start_abs,
             live_idx: view.live_idx,

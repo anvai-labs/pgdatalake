@@ -5,7 +5,18 @@ use crate::retained_batch::{retain_indexed, RetainedBatchError};
 use crate::storage::StorageError;
 use arrow::buffer::ScalarBuffer;
 
-pub(crate) type OutputBatch = FileBatch<ScalarBuffer<u32>>;
+/// Once transferred, each retained buffer owns a share of the grant.
+pub(crate) struct OutputBatch {
+    pub(crate) file: u64,
+    pub(crate) start_abs: u64,
+    pub(crate) live_idx: ScalarBuffer<u32>,
+    pub(crate) data: arrow::record_batch::RecordBatch,
+}
+
+pub(crate) struct IndexCredit {
+    bytes: usize,
+    _permit: ExecutionPermit,
+}
 
 impl From<RetainedBatchError> for UnitError {
     fn from(error: RetainedBatchError) -> Self {
@@ -23,12 +34,31 @@ impl From<RetainedBatchError> for UnitError {
 }
 
 impl FileBatch {
+    pub(crate) fn reserve_index(rows: usize) -> Result<Option<IndexCredit>, StorageError> {
+        if !front::on_helper() || !front::enabled() {
+            return Ok(None);
+        }
+        let overflow = || StorageError::MemoryBudgetExhausted("helper index too large".into());
+        let bytes = std::alloc::Layout::array::<u32>(rows)
+            .map_err(|_| overflow())?
+            .size();
+        let permit = ExecutionPermit::take(u64::try_from(bytes).map_err(|_| overflow())?)?;
+        Ok(Some(IndexCredit {
+            bytes,
+            _permit: permit,
+        }))
+    }
+
     pub(super) fn transfer(self, limit: usize) -> Result<(OutputBatch, usize), UnitError> {
         let (data, live_idx, bytes) = if front::enabled() {
             let output = retain_indexed(self.data, self.live_idx, |bytes| {
                 check_limit(bytes, limit)?;
-                let bytes = u64::try_from(bytes).map_err(|_| UnitError::ByteOverflow)?;
-                ExecutionPermit::take(bytes).map_err(UnitError::from)
+                // The queue always counts the whole batch. Move the index
+                // debit into the shared grant and take only the remainder.
+                let paid = self.index_credit.as_ref().map_or(0, |c| c.bytes);
+                let extra = bytes.checked_sub(paid).ok_or(UnitError::ByteOverflow)?;
+                let extra = u64::try_from(extra).map_err(|_| UnitError::ByteOverflow)?;
+                Ok::<_, UnitError>((self.index_credit, ExecutionPermit::take(extra)?))
             })?;
             (output.batch, output.live_idx, output.bytes)
         } else {
@@ -37,7 +67,7 @@ impl FileBatch {
             (self.data, self.live_idx.into(), bytes)
         };
         Ok((
-            FileBatch {
+            OutputBatch {
                 file: self.file,
                 start_abs: self.start_abs,
                 live_idx,

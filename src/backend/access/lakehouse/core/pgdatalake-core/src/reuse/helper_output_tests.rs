@@ -32,6 +32,7 @@ fn with_caller(batch: RecordBatch, execution_bytes: u64, caller_bytes: usize) ->
         },
         move |file, emit| {
             emit(FileBatch {
+                index_credit: None,
                 file,
                 start_abs: 17,
                 live_idx: vec![0],
@@ -181,6 +182,7 @@ fn scan_helpers_fund_blocked_output_and_return_credit_on_stop() {
         move |file, emit| {
             for start_abs in [0, 3] {
                 emit(FileBatch {
+                    index_credit: None,
                     file,
                     start_abs,
                     live_idx: vec![0],
@@ -315,6 +317,7 @@ fn scan_helpers_fund_spare_index_capacity_and_reject_a_small_lane_first() {
                 let mut live_idx = Vec::with_capacity(16);
                 live_idx.push(1);
                 emit(FileBatch {
+                    index_credit: None,
                     file,
                     start_abs: 0,
                     live_idx,
@@ -605,6 +608,7 @@ fn scan_helpers_invalidate_previous_view_when_the_next_conversion_is_short() {
             |file, emit| {
                 for count in [1, 2] {
                     emit(FileBatch {
+                        index_credit: None,
                         file,
                         start_abs: 0,
                         live_idx: vec![0],
@@ -687,6 +691,7 @@ fn scan_helpers_cancel_with_a_live_view_and_a_full_queue() {
         move |file, emit| {
             for start_abs in [0, 3, 6] {
                 emit(FileBatch {
+                    index_credit: None,
                     file,
                     start_abs,
                     live_idx: vec![0],
