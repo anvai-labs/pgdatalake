@@ -2,6 +2,39 @@
 
 This source-build preview targets Linux and an unmodified PostgreSQL 19 installation with PGXS and server headers. It registers the `lakehouse` extension (version `0.1-fdw`), the `lakehouse_fdw` wrapper and `lakehouse.version()`. It uses the same Iceberg reader as the fork. Use a separate PostgreSQL installation prefix for the managed distribution, which has its own `lakehouse.control` and extension upgrade graph.
 
+## Quickstart with containers
+
+With Docker and its compose plugin, from the repository root:
+
+```sh
+docker compose -f src/backend/access/lakehouse/stock/docker/compose.yml up --build --wait
+docker compose -f src/backend/access/lakehouse/stock/docker/compose.yml exec postgres psql -U postgres
+```
+
+The first command builds [the image](docker/Dockerfile) (the official `postgres:19` image plus this extension; the Rust build takes several minutes) and starts it beside a Lakekeeper REST catalog and a SeaweedFS S3-compatible store. It leaves one empty Iceberg table, `demo.events`, attached as the foreign table `events`:
+
+```sql
+INSERT INTO events SELECT g, now() FROM generate_series(1, 1000) g;
+SELECT count(*), min(at) FROM events;
+```
+
+Each transaction that inserts commits one Iceberg snapshot. PostgreSQL listens on `127.0.0.1:55432`; set `QUICKSTART_PGPORT` to use another port. If the port is taken, `up` fails at the `postgres` service: choose a free port and run `up` again with `--force-recreate`. Every credential in that stack is a demo value: use it for a trial on one machine, never against a real store or catalog. `docker compose -f … down --volumes` removes it.
+
+## Release artifacts
+
+A tag `stock-v<version>` runs [the package workflow](../../../../../.github/workflows/stock-package.yml), which first runs the quickstart above and then publishes:
+
+| Artifact | Content |
+|---|---|
+| `anvai-lake-fdw-<tag>-pg19-debian-<arch>.tar.gz` | The installed files (module, control file, SQL scripts), rooted at `/`, as built against the PostgreSQL 19 packages of the official image. Unpack with `tar -C / -xzf` on a Debian PostgreSQL 19 from the PostgreSQL apt repository. |
+| `anvai-lake-fdw-<tag>-source.zip` | The committed sources this package builds from. |
+| `SHA256SUMS` | Checksums of both. |
+| Image `anvai-lake:<version>-pg19` in the repository's container registry | The quickstart image, rebuilt from the tagged commit. |
+
+Each artifact and the image carry a build provenance attestation: `gh attestation verify <file> -R <owner>/<repository>`. No release has been cut by this workflow yet.
+
+## Build from source
+
 From this directory, with GNU Make 4.3+, a C compiler, Python 3, rustup and cbindgen on PATH:
 
 ```sh

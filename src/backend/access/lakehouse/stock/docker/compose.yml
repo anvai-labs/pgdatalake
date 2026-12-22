@@ -1,0 +1,107 @@
+# Quickstart: stock PostgreSQL 19 with the lakehouse extension, a REST Iceberg
+# catalog (Lakekeeper) and an S3-compatible store (SeaweedFS), on one machine.
+#
+#   docker compose -f src/backend/access/lakehouse/stock/docker/compose.yml up --build --wait
+#   docker compose -f src/backend/access/lakehouse/stock/docker/compose.yml exec postgres psql -U postgres
+#
+# Every credential here is a demo value for a throwaway stack. Do not point
+# this file at a real store or catalog.
+name: anvai-lake-quickstart
+
+services:
+  s3:
+    image: ${QUICKSTART_S3_IMAGE:-chrislusf/seaweedfs:latest}
+    command: >-
+      server -dir /data -ip 0.0.0.0
+      -s3 -s3.port 9000 -s3.config /etc/seaweedfs/s3.config
+    volumes:
+      - s3-data:/data
+      - ./s3.config.json:/etc/seaweedfs/s3.config:ro
+    healthcheck:
+      test: ["CMD", "curl", "-sf", "http://127.0.0.1:9333/cluster/status"]
+      interval: 2s
+      timeout: 5s
+      retries: 30
+
+  s3-setup:
+    image: ${QUICKSTART_RCLONE_IMAGE:-rclone/rclone:latest}
+    depends_on:
+      s3:
+        condition: service_healthy
+    environment:
+      RCLONE_CONFIG_S3_TYPE: s3
+      RCLONE_CONFIG_S3_PROVIDER: Other
+      RCLONE_CONFIG_S3_ACCESS_KEY_ID: quickstart
+      RCLONE_CONFIG_S3_SECRET_ACCESS_KEY: quickstart-password
+      RCLONE_CONFIG_S3_ENDPOINT: http://s3:9000
+      RCLONE_CONFIG_S3_NO_CHECK_BUCKET: "true"
+    command: mkdir s3:warehouse
+
+  lakekeeper-db:
+    image: ${QUICKSTART_CATALOG_DB_IMAGE:-postgres:16-alpine}
+    environment:
+      POSTGRES_USER: lakekeeper
+      POSTGRES_PASSWORD: lakekeeper-password
+      POSTGRES_DB: catalog
+    volumes:
+      - lakekeeper-db-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U lakekeeper -d catalog"]
+      interval: 2s
+      timeout: 5s
+      retries: 30
+
+  lakekeeper-migrate:
+    image: ${QUICKSTART_LAKEKEEPER_IMAGE:-quay.io/lakekeeper/catalog:latest-main}
+    command: migrate
+    environment: &lakekeeper-env
+      LAKEKEEPER__PG_DATABASE_URL_READ: postgresql://lakekeeper:lakekeeper-password@lakekeeper-db:5432/catalog
+      LAKEKEEPER__PG_DATABASE_URL_WRITE: postgresql://lakekeeper:lakekeeper-password@lakekeeper-db:5432/catalog
+    depends_on:
+      lakekeeper-db:
+        condition: service_healthy
+
+  lakekeeper:
+    image: ${QUICKSTART_LAKEKEEPER_IMAGE:-quay.io/lakekeeper/catalog:latest-main}
+    command: serve
+    environment: *lakekeeper-env
+    depends_on:
+      lakekeeper-migrate:
+        condition: service_completed_successfully
+
+  catalog-setup:
+    image: ${QUICKSTART_CURL_IMAGE:-curlimages/curl:latest}
+    depends_on:
+      lakekeeper:
+        condition: service_started
+      s3-setup:
+        condition: service_completed_successfully
+    volumes:
+      - ./catalog-setup.sh:/catalog-setup.sh:ro
+    entrypoint: ["sh", "/catalog-setup.sh"]
+
+  postgres:
+    build:
+      context: ../../../../../..
+      dockerfile: src/backend/access/lakehouse/stock/docker/Dockerfile
+    image: anvai-lake:quickstart
+    depends_on:
+      catalog-setup:
+        condition: service_completed_successfully
+    environment:
+      POSTGRES_PASSWORD: quickstart-password
+    ports:
+      - "127.0.0.1:${QUICKSTART_PGPORT:-55432}:5432"
+    volumes:
+      - pg-data:/var/lib/postgresql
+      - ./quickstart.sql:/docker-entrypoint-initdb.d/10-lakehouse.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "psql -U postgres -Atc 'SELECT count(*) FROM pg_foreign_table' | grep -qx 1"]
+      interval: 2s
+      timeout: 5s
+      retries: 60
+
+volumes:
+  s3-data:
+  lakekeeper-db-data:
+  pg-data:

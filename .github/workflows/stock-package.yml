@@ -1,0 +1,123 @@
+# Stock package: image, quickstart and release artifacts.
+#
+# On a pull request that touches the packaging files, build the image and run
+# the quickstart end to end. On a tag `stock-v*`, also publish: the image to
+# GHCR and a release with the binary tarball, the source archive, checksums
+# and build provenance. See src/backend/access/lakehouse/stock/README.md.
+name: stock-package
+
+on:
+  pull_request:
+    branches: [lakehouse-dev, main]
+    paths:
+      - 'src/backend/access/lakehouse/stock/docker/**'
+      - 'src/backend/access/lakehouse/stock/Makefile'
+      - '.github/workflows/stock-package.yml'
+      - 'scripts/stock_package.sh'
+  push:
+    tags: ['stock-v*']
+  workflow_dispatch:
+
+concurrency:
+  group: stock-package-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  COMPOSE_FILE: src/backend/access/lakehouse/stock/docker/compose.yml
+
+jobs:
+  quickstart:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build the image and start the quickstart stack
+        run: docker compose up --build --wait --wait-timeout 300
+
+      - name: Append and read through the quickstart table
+        run: sh scripts/stock_package.sh smoke
+
+      - name: Collect the binary tarball and the source archive
+        run: sh scripts/stock_package.sh collect "$RUNNER_TEMP/dist" "${GITHUB_REF_NAME//\//-}"
+
+      - name: Show the stack's logs
+        if: failure()
+        run: docker compose logs --no-color --tail 200
+
+      - name: Stop the stack
+        if: always()
+        run: docker compose down --volumes
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: stock-package
+          path: ${{ runner.temp }}/dist/
+          if-no-files-found: error
+          retention-days: 7
+
+  publish:
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/stock-v')
+    needs: quickstart
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    permissions:
+      contents: write
+      packages: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: stock-package
+          path: dist
+
+      - name: Verify the checksums of the tested artifacts
+        run: cd dist && sha256sum --check SHA256SUMS
+
+      - name: Attest build provenance of the artifacts
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: |
+            dist/*.tar.gz
+            dist/*.zip
+
+      - uses: docker/login-action@af1e73f918a031802d376d3c8bbc3fe56130a9b0 # v4.4.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+
+      - name: Build and push the image
+        id: image
+        run: |
+          image="ghcr.io/${GITHUB_REPOSITORY,,}/anvai-lake"
+          version="${GITHUB_REF_NAME#stock-v}"
+          docker build -f src/backend/access/lakehouse/stock/docker/Dockerfile \
+            --label "org.opencontainers.image.revision=$GITHUB_SHA" \
+            --label "org.opencontainers.image.version=$version" \
+            -t "$image:$version-pg19" .
+          docker push "$image:$version-pg19"
+          digest=$(docker inspect --format '{{index .RepoDigests 0}}' "$image:$version-pg19")
+          echo "name=$image" >> "$GITHUB_OUTPUT"
+          echo "digest=${digest##*@}" >> "$GITHUB_OUTPUT"
+
+      - name: Attest build provenance of the image
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-name: ${{ steps.image.outputs.name }}
+          subject-digest: ${{ steps.image.outputs.digest }}
+          push-to-registry: true
+
+      - name: Create the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" dist/* --prerelease \
+            --title "Anvai Lake stock package ${GITHUB_REF_NAME#stock-v}" \
+            --notes "Stock PostgreSQL 19 package. Image: ${{ steps.image.outputs.name }}@${{ steps.image.outputs.digest }}. Verify an artifact with \`gh attestation verify <file> -R $GITHUB_REPOSITORY\`."
