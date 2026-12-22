@@ -194,6 +194,63 @@ def check_parity(db, calls, foreign):
     return sorted(cases)
 
 
+def check_caches(db, calls):
+    """Helpers read through the backend's own ranges and the shared cache."""
+    query = "SELECT count(score), sum(score), min(day) FROM events"
+
+    def data(requests):
+        return sum(n for (_, path), n in requests.items() if path.endswith(".parquet"))
+
+    def repeated(asked):
+        """The requests of a statement in a new session, first and again."""
+        seen = []
+        with session(db) as run:
+            run(f"SET lakehouse.scan_helpers = {asked}")
+            for _ in range(2):
+                n = len(calls)
+                rows = run(query)
+                seen.append((rows, Counter(calls[n:])))
+            plan = "\n".join(run(ANALYZED + query))
+            assert not asked or helpers(plan)[1:] == (GRANTED, None), plan
+        first, again = (data(requests) for _, requests in seen)
+        assert again < first, ("no range was reused", first, again)
+        return seen
+
+    # One session's repeated statement finds what its helpers kept.
+    kept = repeated(0)
+    assert repeated(HELPERS) == kept
+
+    # In a pool smaller than the table, files evict each other's ranges, so
+    # the number of requests depends on timing. The rows do not.
+    with session(db) as run:
+        run("SET lakehouse.cross_execution_cache = '64kB'")
+        run("SET lakehouse.disk_cache_max_bytes = 0")
+        for _ in range(2):
+            n = len(calls)
+            assert run(query) == kept[0][0], "rows through a small pool"
+        assert data(Counter(calls[n:])) > data(kept[1][1]), "the pool held the table"
+        plan = "\n".join(run(ANALYZED + query))
+        assert helpers(plan)[1:] == (GRANTED, None), plan
+
+    if sql(db, "SHOW lakehouse.instance_cache_memory") in ("0", "0B"):
+        return False
+
+    def first(prefix):
+        n = len(calls)
+        rows = sql(db, prefix + query)
+        return rows, Counter(calls[n:])
+
+    shared = "SET lakehouse.instance_cache = on; "
+    plain = first(SERIAL)
+    assert first(SERIAL + ON + shared) == plain, "a cold shared cache"
+    warm = first(SERIAL + shared)
+    assert warm[0] == plain[0] and data(warm[1]) < data(plain[1]), (warm, plain)
+    assert first(SERIAL + ON + shared) == warm, "a warm shared cache"
+    plan = sql(db, SERIAL + ON + shared + ANALYZED + query)
+    assert helpers(plan)[1:] == (GRANTED, None), plan
+    return True
+
+
 def check_telemetry(db):
     """The files and row groups the helpers opened are the scan's own."""
     events = []
@@ -425,11 +482,6 @@ def check_declines(db, foreign):
             run("ROLLBACK")
         seen["start failed"] = True
     query = "SELECT count(score), sum(score) FROM events"
-    if sql(db, "SHOW lakehouse.instance_cache_memory") not in ("0", "0B"):
-        plan = sql(db, SERIAL + ON + "SET lakehouse.instance_cache = on; " + ANALYZED + query)
-        if helpers(plan)[1] == 0:
-            assert helpers(plan)[2] == "instance cache", plan
-            seen["instance cache"] = True
     parallel = ("SET max_parallel_workers_per_gather = 2; SET parallel_setup_cost = 0; "
                 "SET parallel_tuple_cost = 0; SET min_parallel_table_scan_size = 0; ")
     plan = sql(db, SERIAL + ON + parallel + ANALYZED + query)
@@ -545,7 +597,7 @@ def exercise(db, directory, foreign):
     objects[f"/v1/enrolled/namespaces/{db}/tables/events"] = json.dumps({
         "metadata-location": f"{location}/metadata.json",
         "metadata": json.loads((directory / "metadata.json").read_bytes())}).encode()
-    with analyze.origins(objects) as (endpoint, calls):
+    with analyze.origins(objects, digests=True) as (endpoint, calls):
         columns = ", ".join(f"{c[0]} {c[3]}" for c in COLUMNS)
         tables = f"""
             CREATE FOREIGN TABLE events ({columns}) SERVER catalog OPTIONS (table '{db}.events');
@@ -587,6 +639,7 @@ def exercise(db, directory, foreign):
         else:
             check_telemetry(db)
         receipt["batches"] = check_work(db)
+        receipt["shared_cache"] = check_caches(db, calls)
         assert check_passes(db) == live
         receipt["join_files_skipped"] = check_joins(db)
         receipt["declined"] = check_declines(db, foreign)

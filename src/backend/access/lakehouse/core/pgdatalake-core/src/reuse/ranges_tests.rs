@@ -35,10 +35,9 @@ fn open(origin: &Origin, key: &str, snapshot: i64) -> StorageIo {
         &mut io,
         &s3,
         KEY,
-        uuid::Uuid::from_u128(1),
-        snapshot,
-        1,
+        (uuid::Uuid::from_u128(1), snapshot, 1),
         None,
+        Host::current(),
     )
     .unwrap();
     io

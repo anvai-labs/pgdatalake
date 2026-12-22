@@ -24,7 +24,7 @@ stock extension has no helpers.
 | [Managed scans](#managed-scans-on-helpers--2026-12-22) | Behind `lakehouse.scan_helpers`, off by default |
 | [Foreign scans](#foreign-scans-on-helpers--2026-12-22) | Behind the same setting, in the fork only |
 | [What the helpers did](#what-the-helpers-did--2026-12-22), in `EXPLAIN` | Counted for every helped scan |
-| Reads through the instance cache | Not started |
+| [Reads through the caches](#reading-through-the-caches--2026-12-22) | The caches of the scan's own process |
 | Comparison at SF10 | Not started |
 
 Three rules for the SQL integration, decided 2026-12-22:
@@ -37,10 +37,8 @@ Three rules for the SQL integration, decided 2026-12-22:
    belongs to the [memory budget](21a-instance-ranges.md#memory-budget--2026-12-15).
 3. A scan that cannot use helpers reads as it does today, and `EXPLAIN`
    says why. Helpers are refused to every scan of a statement planned for
-   parallel mode, to a staged or capture-bound table, to a table with rows,
-   deletes or a truncate this transaction has not committed, and, until
-   helpers read through it, to a scan the instance cache serves. That cache
-   is on by default.
+   parallel mode, to a staged or capture-bound table, and to a table with
+   rows, deletes or a truncate this transaction has not committed.
 
 ## Managed scans on helpers · 2026-12-22
 
@@ -53,7 +51,10 @@ every exit. When it declines, the backend opens the files itself. Visibility,
 tombstones, TIDs and slots stay with the scan and do not know who decoded.
 
 **What stays equal to a serial scan.** A scan read to its end returns the
-same rows and types, sends the same object requests and skips the same files.
+same rows and types and skips the same files. It sends the same object
+requests while the cache that keeps its ranges holds the scan. That is the
+shared instance cache when it is on, and else the
+[backend's private pool](#reading-through-the-caches--2026-12-22).
 Only the order of rows differs. Each batch carries its file and position, so a
 row keeps its TID. No SQL statement can read one from this scan node. The
 [backend probe](#linux-backend-lifecycle-probe-s4q) compares them. A failed
@@ -87,7 +88,6 @@ reason of the latest pass:
 | `parallelism limit` | One of the two settings above, or fewer than three CPUs |
 | `capture-bound table`, `staged table` | The scan adds rows only this backend can see |
 | `uncommitted changes` | This transaction inserted, deleted or truncated here |
-| `instance cache` | The shared cache serves this scan. Helpers cannot read through it yet |
 | `memory budget` | `lakehouse.memory_budget` is on |
 | `bound read` | The read has a storage root of its own |
 | `no planned files` | Pruning left nothing to read |
@@ -96,10 +96,6 @@ reason of the latest pass:
 
 A `SELECT` of every column without a filter is not a `LakehouseManagedScan`.
 It has neither parallel workers nor helpers.
-
-Helpers also skip the backend's private range cache, as a parallel worker
-does. A repeated statement can therefore send more requests with helpers
-than without.
 
 The [parity fixture](../../../src/test/lakehouse/fixtures/scan-helper-parity-check.py)
 proves that helpers started before it compares anything. It covers every
@@ -172,6 +168,43 @@ The [queue test](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/
 scripts who waits and checks each number. The
 [parity fixture](../../../src/test/lakehouse/fixtures/scan-helper-parity-check.py)
 checks the lines over whole, repeated and early-ending passes.
+
+## Reading through the caches · 2026-12-22
+
+A helper reads through the caches of the backend that lent it the read, and
+keeps none of its own:
+
+* **The backend's private ranges.** Preparation captures the backend's pool,
+  and each helper binds its files there. The backend keeps one budget however
+  many helpers run, and its next scan finds what they kept.
+* **The shared instance cache.** Helpers look up and publish ranges under the
+  scan's own catalog identity, with the statement's storage authority.
+* **The session's switch.** The client holds the backend's switch itself, not a
+  copy. A scan that is paused, or that helpers are reading, observes every
+  later change of `lakehouse.instance_cache` and the cache sizes.
+* **No part in the memory ledger.** A helper still sends no registration,
+  reservation or release. With `lakehouse.memory_budget` on it reaches the
+  owner not at all, and no scan starts one.
+
+A parallel worker differs in one point: it shares ranges only through the
+instance cache. With that cache off it retains none.
+
+**A cache smaller than the scan.** Helpers can then send somewhat more
+requests than a serial scan, and the number varies from run to run. In a
+private pool, files in progress at once evict each other's ranges, and a
+range that arrives while another is written to the disk tier is not kept. A
+small shared cache shows the same effect. In the review of this change a
+serial scan of 12 files sent 317 requests. Four helpers sent 329 to 340
+through a 4 MB private pool without a disk tier, and 331 to 345 through a
+4 MB shared cache. With a shared cache that held the table, the counts were
+equal. Compare arms with a cache that holds the scan.
+
+The [parity fixture](../../../src/test/lakehouse/fixtures/scan-helper-parity-check.py)
+compares the origin's requests with a serial scan's: repeated in one session,
+and against a cold and a warm shared cache. It also reads through a pool
+smaller than the table, where only the rows must be equal. The
+[owner test](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/reuse/instance_tests.rs)
+turns the switch off and on around helpers that hold an older client.
 
 ## Experiment · backend threads and PostgreSQL workers · 2026-12-13
 
@@ -327,10 +360,9 @@ preparation, which only tests request. Recorded replay is identified at
 snapshot selection, including when the caller uses no cache. Generic
 preparation, owned streams and imported worker plans never inherit
 eligibility. The runner also declines existing cancellation tokens,
-recorded caches, an available instance client, and hosts with an enabled
-memory budget. Keep these paths serial until their admission and lifetime
-requirements are met. A static cache grant refuses a read with a root. An
-ordinary read keeps its helpers, and they read without that cache.
+recorded caches, and hosts with an enabled memory budget. Keep these
+paths serial until their admission and lifetime requirements are met. A static cache grant refuses a read with a root. An
+ordinary read keeps its grant and lends it to its helpers.
 
 The [signed fixture tests](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/read_task_tests/scan_helpers.rs)
 compare the serial cursor's live positions and values, including nulls,
@@ -662,10 +694,12 @@ that entire amount once before starting any worker. Refuse a zero limit
 or an unfunded request before dispatch. Empty pools and requests cancelled
 before launch take no grant.
 
-* Install only local execution credit on a funded worker. All workers,
-  including unbudgeted workers, lack access to owner transport and
-  address refresh even through a captured client. Do not give a helper
-  the backend's instance cache or permission to spend retention credit.
+* Install only local execution credit on a funded worker. No worker,
+  funded or not, takes part in the owner's ledger or refreshes its address,
+  even through a captured client. A funded worker has no access to the
+  backend's instance cache or permission to spend retention credit. An
+  unbudgeted one [reads through that cache](#reading-through-the-caches--2026-12-22)
+  since 2026-12-22, which this rule first forbade.
 * Use the [read window counter](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/memory/read.rs)
   for atomic debits shared by all workers in the pool. Refuse a shortfall
   immediately without publishing output or requesting more from the
@@ -1106,9 +1140,9 @@ combination with a bound root before it can fall back to a new open.
 
 This check granted no new eligibility. The [managed scan](#managed-scans-on-helpers--2026-12-22)
 and the [foreign scan](#foreign-scans-on-helpers--2026-12-22) later qualified
-by their own rule. Worker imports and recorded reads remain ineligible. An
-instance cache client still prevents helper setup, as do a static grant and an
-existing cancellation token on a bound root.
+by their own rule. Worker imports and recorded reads remain ineligible. A
+static grant or an existing cancellation token on a bound root still prevents
+helper setup.
 
 ### Check grants on resume and fund per-file projection references (S4u)
 

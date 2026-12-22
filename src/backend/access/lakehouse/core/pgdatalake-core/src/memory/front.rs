@@ -22,8 +22,8 @@ use std::sync::Arc;
 
 #[cfg(feature = "host-integration")]
 thread_local! {
-    // A worker runs one pool for its entire lifetime. Even an unbudgeted
-    // worker has no authority to contact the PostgreSQL owner.
+    // A worker runs one pool for its entire lifetime. It has no part in the
+    // PostgreSQL owner's ledger, budgeted or not.
     static ON_HELPER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static HELPER: std::cell::OnceCell<Arc<ReadBudget>> = const { std::cell::OnceCell::new() };
     static STATE: std::cell::Cell<State> = const { std::cell::Cell::new(State::Unknown) };
@@ -40,7 +40,6 @@ pub(crate) fn on_helper() -> bool {
 
 #[cfg(feature = "host-integration")]
 pub(crate) fn install_helper(credit: Option<Arc<ReadBudget>>) {
-    crate::reuse::ranges::instance::permit(false);
     assert!(!ON_HELPER.replace(true));
     ENABLED.set(credit.is_some());
     if let Some(credit) = credit {

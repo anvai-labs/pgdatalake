@@ -15,7 +15,10 @@
 #include "batch_source.h"
 #include "scan_helper_admission.h"
 
-/* What the helpers of a scan did, summed over its ended passes. */
+/*
+ * What the helpers of a scan did, summed over its ended passes. "open_ns" also
+ * holds what the running pass waited for permits.
+ */
 typedef struct LakehouseHelperWork
 {
 	int			workers;		/* entries of "batches" */
