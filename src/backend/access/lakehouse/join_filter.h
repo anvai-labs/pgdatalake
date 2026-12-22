@@ -19,6 +19,9 @@
 
 #include "pg_datalake_core.h"
 
+/* PlannedStmt extension_state: one role OID, for join sizing alone. */
+#define LAKEHOUSE_JOIN_COUNTS "lakehouse_join_counts"
+
 /*
  * The smallest and largest non-NULL key of one hash clause's build, as
  * merged by every process that read build rows.  An empty slot holds

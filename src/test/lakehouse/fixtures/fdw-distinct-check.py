@@ -180,19 +180,26 @@ def check_join_counts(sql, calls):
                     + query.replace("block_id=0", "block_id=$1") + ";")
         assert plans(setup + prepared, ["EXECUTE measured(0)"]) == plans(
             setup + "SET LOCAL lakehouse.join_count_estimates=off;" + prepared, ["EXECUTE measured(0)"])
-    # A role-dependent plan disables runtime join pruning. With pruning
-    # enabled retain native sizing even after collecting the two summaries.
+    # Sizing must preserve pruning and cached plans must respect role changes.
     pruning = setup + "SET LOCAL lakehouse.join_key_pruning=on;"
     clustered = pruning.replace("'sale_keys', ARRAY['sensor']", "'edges', ARRAY['block_id']")
     clustered_query = query.replace("sale_keys", "edges").replace("sensor", "block_id")
     for enabled in ("off", "on"):
         text = sql(clustered + f"SET LOCAL lakehouse.join_count_estimates={enabled};"
-                   "SELECT 'plan-start'; EXPLAIN (ANALYZE, TIMING OFF, FORMAT JSON) " + clustered_query)
+                   f"PREPARE clustered AS {clustered_query};"
+                   "SELECT 'plan-start'; EXPLAIN (ANALYZE, TIMING OFF, FORMAT JSON) EXECUTE clustered")
         plan = json.loads(text.split("plan-start\n")[1])[0]["Plan"]
         assert plan["Node Type"] == "Hash Join" and plan["Actual Rows"] == 64, enabled
         probe = plan["Plans"][0]
         assert probe.get("Iceberg completed join bound") and probe["Actual Rows"] < 32768, enabled
-    assert plans(pruning, [query]) == native[:1]
+        if enabled == "on":
+            assert plan["Plan Rows"] == 64, plan["Plan Rows"]
+    sized = plans(pruning, [query])
+    assert sized == [actual], (sized, actual)
+    prepared = pruning + f"PREPARE sized AS {query};"
+    assert plans(prepared, ["EXECUTE sized", "EXECUTE sized"]) == [actual, actual]
+    assert plans(prepared, ["EXECUTE sized; SET LOCAL ROLE reader", "EXECUTE sized"]) == [
+        actual, native[0]]
     for end in ["COMMIT", "ROLLBACK"]:
         second = setup.split("SELECT *", 1)[0]
         assert plans(setup + end + ";" + second, [query]) == native[:1]

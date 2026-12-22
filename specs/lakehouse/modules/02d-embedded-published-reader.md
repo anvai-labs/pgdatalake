@@ -538,7 +538,9 @@ prunes by range only and declines every table that is not a plain base read.
 [The managed plug](../22-managed-vs-fdw-shapes.md#follow-up-slices-2026-12-04).
 
 - **Admission.** Require SELECT with no modifying CTE, row marks or role
-  dependency. Both ends are lakehouse scans, enrolled or unscoped,
+  dependency, except for the join count cache guard alone (spec 19
+  §6.5). Require its plan marker and the same superuser for this
+  exception. Both ends are lakehouse scans, enrolled or unscoped,
   without row security or `checkAsUser`. The build can use an external or
   InitPlan parameter. Only a Gather's generated rescan dependency is allowed
   on a parallel probe. Require native probe input types, plain column or
@@ -1195,6 +1197,10 @@ validator policy, Arrow leases and cache scope unchanged. A caller that
 requires retry equivalence must bind the exact predicate to its job.
 
 ## Superseded
+
+2026-12-21 · Runtime join pruning rejected all role-dependent plans.
+The join count guard protects cached estimates without changing row
+visibility. Its marker permits a narrow exception at execution.
 
 2026-12-21 · The 2026-12-16 API took an optional keyword
 `decode_batch_rows` per scan. Before release, move this choice inside
