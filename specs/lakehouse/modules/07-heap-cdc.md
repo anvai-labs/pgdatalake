@@ -17,127 +17,219 @@
 
 ## Design proposal (2026-12-22)
 
-*(Design only. No code exists for this module, and under the
-[release trains](../12-roadmap.md#release-trains) none starts before train R2
-passes its gate; this is the design that train R3 asks for. This section chooses the source mechanism that item 1 above
-leaves open, and says what the first slice must prove.)*
+*(Status: proposed, awaiting the owner's confirmation. No code exists for
+this module, and under the [release trains](../12-roadmap.md#release-trains)
+none starts before train R2 passes its gate. This section does not set the
+gate of train R3. It recommends a source mechanism for item 1 above, lists
+where it departs from the brief above, and says what a first slice must
+prove. Statements about the mirror are design; none has been run.)*
 
-### The choice: a trigger outbox into a staged managed table
+### The recommendation: a trigger outbox into a staged managed table
 
-A mirrored heap table gets row triggers. Each trigger inserts one change row
-into a **change table**: a managed table in staged write mode that the
-publisher already drains. The change commits or rolls back with the source
-transaction, and from there it is an ordinary staged append.
+A mirrored heap table gets a row trigger. The trigger inserts one change row
+into a **change table**: a managed table in staged write mode that opts in to
+the publisher (`auto_publish`). The change row commits or rolls back with the
+source transaction, and from there it is a staged append.
 
-| Question | Trigger outbox (chosen) | Logical decoding |
+| Question | Trigger outbox (recommended first) | Logical decoding |
 |---|---|---|
-| New moving parts | A generated trigger function per mirrored table | A replication slot per mirror, a decoding worker, a checkpoint store |
-| How a change reaches the ledger exactly once | It is written by the source transaction itself | The worker must store its confirmed position in the same local transaction as the rows it writes, and advance the slot only afterwards |
-| What an idle or failed consumer costs | Unpublished segments, which the publication status already reports | Retained WAL, until the disk fills or the slot is dropped |
-| Server settings | None | `wal_level = logical`, which needs a restart, and slot limits |
-| Cost on the source | A second row written per changed row, in the same transaction | Close to none on the writing transaction |
-| Changes it cannot see | Writes that skip triggers: `session_replication_role = replica`, a disabled trigger | None, for a table in the publication |
+| Where it can run | Only where this extension, with managed tables, is installed in the source database | Against any PostgreSQL that offers logical decoding, a hosted service included |
+| Moving parts per mirror | A change table and its Iceberg table, a sequence, a row trigger and a truncate trigger | A replication slot, a decoding worker and a stored position (replication origins can hold it when the worker writes into the same database) |
+| How a change reaches the ledger exactly once | It is written by the source transaction itself | The worker stores its confirmed position in the same local transaction as the rows it writes, and advances the slot only afterwards |
+| Order it can give | Per key | Commit order, with transaction boundaries |
+| What an idle or failed consumer costs | Unpublished segments in a heap table on the primary, unbounded until a bound is built | Retained WAL on the primary, unbounded unless `max_slot_wal_keep_size` or `idle_replication_slot_timeout` is set, and then at the price of an invalidated slot |
+| Server settings | None | Logical decoding enabled. PostgreSQL 17 and 18 need `wal_level = logical` and a restart; the PostgreSQL this fork tracks raises the effective level with the first logical slot |
+| Cost on the source | In every writing transaction: the change row with every column of the new image, its JSON encoding and one ledger row at pre-commit, and a lookup of the change table's identity on the first row | Close to none in the writing transaction; unchanged large values need not be decoded |
+| A schema change on the source | Fails source writes until the mirror is rebuilt | Arrives in the stream and never blocks the source |
+| Changes it cannot see | Rows written while the trigger is disabled | None, for a table in the publication |
 
-The outbox is chosen because it adds no component the R2 gate has not
-already qualified, and because its failure mode is visible backlog, not
-retained WAL. Its cost is on the write path of the mirrored table. That cost
-is the number to measure first (see the first slice), and it is what would
-reverse this choice: the event format below is the contract, so a decoding
-source can replace the triggers later without changing the change table, the
-publisher or a consumer.
+The outbox is recommended first for one reason: after train R2 it needs no
+new long-lived component (no slot, no worker, no position to keep), so it is
+the smallest thing that can be qualified. It serves only a source that runs
+this extension. A source on a hosted service is served by decoding or not at
+all, and that, with the write cost above, is what would make decoding the
+next step. The event format below is the contract either source writes, so
+the change table, the publisher and a consumer do not change with the source.
 
 ### The change table
 
-One change table per mirrored table, created by the enrollment function, with
-the source's columns plus these:
+One change table per enrollment, with the source's columns plus these:
 
-| Column | Content |
-|---|---|
-| `_op` | `r` for a row read by the initial copy, `c` insert, `u` update, `d` delete, `t` truncate |
-| `_ordinal` | A value from one sequence per mirror, drawn when the trigger fires |
-| `_xid` | The source transaction, as `xid8` |
-| `_changed_at` | The source transaction's start time |
+| Column | Type | Content |
+|---|---|---|
+| `_op` | `text` | `r` a row read by the initial copy, `c` insert, `u` update, `d` delete, `t` truncate, `e` the end of the initial copy |
+| `_ordinal` | `bigint` | A value from the mirror's sequence, drawn when the trigger fires. The sequence has `CACHE 1`. Every `r` row has ordinal 0, below the sequence's first value |
+| `_command` | `integer` | The command, within the source transaction, that wrote the row version: the creating command of the new version for `c` and `u`, the deleting command for `d` |
+| `_xid` | `bigint` | The source transaction |
+| `_changed_at` | `timestamptz` | The source transaction's start time |
 
-An update writes the new row and a delete writes the old row. The source
-table must have a primary key: the key columns identify the row in both
-images, and an update that changes the key is written as a delete of the old
-key followed by an insert of the new one. A table without a primary key is
-refused at enrollment, before any change can be missed.
+An update writes the new row and a delete writes the old row. An update that
+changes the key is written as a delete of the old key and an insert of the
+new one; whether the key changed is decided on the stored bytes of the key
+columns, not with the type's equality.
+
+Enrollment refuses, before any trigger exists:
+
+- a table without a primary key, and a primary key that is `DEFERRABLE` (see
+  the order argument below);
+- a column whose type the managed type mapping does not admit
+  (`lakehouse_rowcodec.c`), which today leaves out `jsonb`, arrays, enums,
+  `interval`, network types, domains and a `numeric` without precision;
+- anything but a plain table: no partitions, no inheritance.
 
 ### What the stream promises
 
 - **Every committed change once, and no uncommitted change.** The change row
-  is part of the source transaction.
-- **Per-key order by `_ordinal`.** Two transactions that change the same key
-  are serialized by its row lock or by the primary key's index, and an AFTER
-  ROW trigger fires after that wait, so the later writer draws the larger
-  ordinal. Within one transaction the ordinal follows execution order.
+  is part of the source transaction, and publication does not duplicate a
+  segment after a lost reply.
+- **Per-key order.** For one key, rows of different transactions are ordered
+  by `_ordinal`; rows of one transaction (one `_xid`) are ordered by
+  `_command`, then by `_ordinal`.
 - **Transaction identity.** Rows of one transaction share `_xid`.
-- **Not promised: one commit order across keys.** Ordinals are drawn before
-  commit, so a transaction with a smaller ordinal can commit, and be
-  published, after one with a larger. A consumer that needs a total commit
-  order needs a different source; this is the second reason the event format
-  is kept independent of the trigger.
+- **Not promised: one order across keys.** Ordinals are drawn before commit,
+  so a transaction with a smaller ordinal can commit, and be published, after
+  one with a larger.
+
+The argument for per-key order, which the first slice must test and which no
+run supports yet:
+
+- *Across transactions.* Two transactions that write one key are serialized
+  by its row lock or by the primary key's index, and an AFTER ROW trigger
+  fires after that wait, so the later writer draws the larger ordinal. This
+  needs the index to make an inserter wait, which a deferrable primary key
+  does not: its uniqueness check does not wait and is redone at commit.
+  Hence the refusal above, and the trigger checks on each firing that the
+  table's primary key is still the one enrolled.
+- *Within a transaction.* Firing order is not version order: another AFTER
+  ROW trigger, or a foreign-key action on the same table, can modify a row
+  again before the mirror's trigger has fired for the first change, and its
+  nested change is then recorded first. The command that wrote a version
+  does follow version order, because one command writes a row at most once
+  and a nested statement runs as a later command. So `_command` orders the
+  rows, and `_ordinal` breaks a tie within one command (a delete and an
+  insert of one key by a statement with data-modifying subqueries), where
+  firing order is execution order.
+
+Reading `_command` needs the row's header, so the trigger function is one C
+function of the extension, not generated PL/pgSQL.
 
 A current-state view applies the rule under
 [Enrollment and the initial copy](#enrollment-and-the-initial-copy), with `d`
-read as absence. That projection is a consumer's query in the first slice,
-not a second table this module maintains.
+read as absence. That view is a consumer's query in the first slice. A
+maintained current-state table needs mutations, which are train R4, so what
+train R3's "mirrored into an Iceberg table" means with this design is a
+change log plus that query. The log grows until snapshot expiry and
+compaction, which train R2 provides for managed tables, are applied to it.
+
+### Who writes the change row
+
+The trigger function inserts as the change table's owner, the way a
+foreign-key trigger acts as the referenced table's owner. A writer of the
+source then needs no privilege on the change table and no user mapping. The
+trigger is created `ENABLE ALWAYS`, so it also fires for rows applied by a
+logical-replication subscription.
+
+This does not work in the tree today. A legacy staged write inserts its
+ledger row at pre-commit as the session user, and the ledger grants nothing
+to ordinary roles, so a non-superuser's staged insert fails at commit
+([spec 22](../22-managed-vs-fdw-shapes.md) records the gap). The bound
+capture path writes the ledger as its owner, but the publisher worker does
+not drain bound captures. One of the two must change before a mirror can
+have ordinary writers; it is listed as a prerequisite below.
 
 ### Enrollment and the initial copy
 
-1. In one short transaction: lock the source table against writes, create the
-   change table and the triggers, and commit. From that commit every change
-   is captured.
-2. In a second transaction with one snapshot: record that snapshot, then copy
-   the table's rows into the change table as `r` rows.
+1. Create the change table and its Iceberg table. Nothing is locked yet,
+   because this step waits on the catalog.
+2. In one short transaction with a lock timeout: lock the source table
+   against writes, create the triggers, and commit. No write is in flight
+   across this commit, because the lock waits for every transaction that has
+   written the table. From this commit every change is captured.
+3. Copy the table in key-range batches, each in its own transaction that
+   takes its lock on the source before its snapshot, as `r` rows with
+   ordinal 0. A batch is bounded so that one transaction's staged rows stay
+   within the staging limit.
+4. Write one `e` row. Until a consumer sees it, the mirror is incomplete.
 
-The copy's rows take their ordinals from a block reserved in step 1, below
-every ordinal a trigger can draw. A consumer's rule follows:
+The consumer's rule:
 
-> The state of a key is its change row (`c`, `u` or `d`) with the largest
-> ordinal if it has one, and otherwise its `r` row. A `t` row removes every
-> row with a smaller ordinal.
+> The state of a key is its last change row (`c`, `u` or `d`) in per-key
+> order if it has one, and otherwise its `r` row. A `t` row removes every
+> row with a smaller ordinal. Before the `e` row, absence of a key means
+> nothing.
 
-A change committed between the two steps is in the stream as its own row and
-is also reflected in the copy; the rule prefers the change row, which holds
-the same state or a newer one. No write is in flight across step 1, because
-the lock it takes waits for every transaction that has written the table.
+A change committed after step 2 is in the stream as its own row and may also
+be reflected in a batch; the rule prefers the change row, which holds the
+same state or a newer one. That holds whichever snapshot a batch reads, which
+is why the copy needs no single snapshot.
 
-The first slice must test this rule against concurrent writers on both sides
-of each step; it is the part of the design most likely to be wrong.
+Enrolling a table again creates a new change table. Reusing the old one
+would let its old change rows outrank the new `r` rows.
 
 ### What the mirror does not do
 
+- **Order across keys, and commit order.** Above.
 - **Schema changes.** A column added to the source is not added to the change
-  table. The trigger then fails the source statement, by design: a change
-  that cannot be recorded must not commit. Evolving a mirror waits for
-  managed schema evolution in train R4.
-- **Truncate of a parent, inheritance and partitions.** Enrollment accepts a
-  plain table only.
-- **Large objects, and writes that bypass triggers.** Stated in the
-  enrollment function's documentation and refused where they can be detected.
+  table, and the trigger then fails the source statement: a change that
+  cannot be recorded must not commit. Evolving a mirror waits for managed
+  schema evolution in train R4.
+- **Values the managed encoder refuses.** `NaN` and infinite floats,
+  non-finite `numeric`, infinite dates and timestamps, and a row over the
+  staged row limit. The trigger checks the row when it fires, so the source
+  statement fails, not the commit.
+- **Two-phase commit.** A transaction that holds managed writes cannot be
+  prepared (`tableam.c`), so after enrollment no transaction that writes the
+  source can be.
+- **Failover without loss.** After a failover to a standby that lacks some
+  commits, rows already published have no source row and the sequence can
+  issue their ordinals again. The mirror must be enrolled again after an
+  unclean failover.
+- **Rows written while the trigger is disabled, and large objects.**
+- **`lakehouse.migrate_table` and decoding from the commit journal**, which
+  the roadmap also places in train R3. This proposal covers neither.
 
-### What it needs from train R2
+### Where this departs from the brief above
 
-- Managed tables on stock PostgreSQL 19, so a mirror needs no fork.
-- An age bound on publication and a status view over the
-  [staged publisher](04-staged-publisher.md), which become the mirror's lag
-  and backlog report without new code. Neither exists yet.
-- A bound on what one transaction can stage. Today a staged write holds its
-  rows in memory until pre-commit; a statement that updates every row of a
-  large mirrored table would stage as many change rows. The first slice
-  measures this and either bounds it or documents the limit.
+These become dated notes on the sentences concerned if the owner confirms the
+recommendation; until then the brief stands as written.
 
-### First slice, when R2 has passed
+| The brief says | This proposal |
+|---|---|
+| "The candidate can proceed independently of the fork or TableAM"; "Choose the runtime and repository only after the first pilot evidence" | Needs managed tables in the source database, in this repository |
+| Item 1: keep "schema version"; "Define what the checkpoint protects across restarts and failover" | No schema version column, because a mirror has one schema; no checkpoint, because nothing is consumed from a position; failover as above |
+| Item 2: "Keep transaction boundaries and order per source stream" | Transaction identity and per-key order only |
+| Test package: a slot's consistent point, reconnect | Not applicable without a slot; the other cases stay, schema changes included |
+| The [module index](README.md) calls this a candidate connector and its checkpoint store | A trigger and a table |
 
-1. `lakehouse.mirror_table(regclass)` and its inverse, the trigger function,
-   the change table, the initial copy.
-2. Tests: the acceptance cases of the test package above that do not need a
-   slot (abort, duplicate delivery after a publisher restart, an unsupported
-   table refused before data loss), the concurrent enrollment case, and a
-   current-state query whose rows equal the source table's after a mixed
-   workload, read from the Iceberg table with PyIceberg.
-3. One measurement, at most three samples per arm: transactions per second
-   of a write workload on the source with and without the mirror. The result
-   decides whether a decoding source is built.
+### Prerequisites
+
+- Train R2 passed, with managed tables on stock PostgreSQL 19, an age bound
+  on publication and a publication status view. None of the three exists
+  today, and the R2 gate's load drill does not cover single-row transactions
+  from a trigger or writers that do not own the table.
+- A staged capture that an ordinary writer can commit, as under
+  [Who writes the change row](#who-writes-the-change-row). Not in any train
+  yet.
+
+### First slice, when the prerequisites hold
+
+1. `lakehouse.mirror_table(regclass)` and its inverse, the C trigger
+   function, the change table, the batched copy.
+2. Tests:
+   - the cases of the test package above that need no slot: abort, duplicate
+     delivery after a publisher restart, a schema change on the source, and
+     each enrollment refusal;
+   - per-key order: two sessions on one key at each isolation level; a
+     second AFTER ROW trigger that modifies the row again; a
+     self-referencing foreign key with a cascading action; one statement
+     that updates two rows while a trigger updates the second;
+   - enrollment with concurrent writers before and after each step, and a
+     `TRUNCATE` between and after the steps;
+   - a writer that is not a superuser and does not own the change table;
+   - a current-state query whose rows equal the source table's after a mixed
+     workload, read from the Iceberg table with PyIceberg.
+3. Measurements, at most three samples per arm: transactions per second of a
+   write workload on the source with and without the mirror, and the largest
+   statement one transaction can stage. The first decides whether a decoding
+   source is built next; the second sets the batch size and the documented
+   limit on a bulk write.
