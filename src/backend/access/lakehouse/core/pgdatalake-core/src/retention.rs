@@ -734,14 +734,61 @@ mod tests {
     }
 
     /// A count this repository's writer made up as zero does not refuse the
-    /// table, and a null count is not checked.
+    /// table. (The fixture's list writer stores an absent count as zero
+    /// too, so all three reach the walk as zero.)
     #[test]
-    fn counts_the_list_understates_or_omits_are_accepted() {
+    fn counts_the_list_understates_are_accepted() {
         let mut declared = manifests();
         declared[1].0.added_files_count = Some(0);
         declared[1].0.existing_files_count = Some(0);
         declared[1].0.deleted_files_count = None;
         let (metadata, objects) = assemble(&declared);
+        assert_eq!(
+            walk(&metadata, &objects).0.unwrap().objects.len(),
+            EVERY_OBJECT.len()
+        );
+    }
+
+    /// A list that holds no counts, as one in the v1 layout does, is not
+    /// checked against them.
+    #[test]
+    fn null_counts_in_the_list_are_not_checked() {
+        use apache_avro::types::{Record, Value};
+        use apache_avro::{Schema, Writer};
+
+        let declared = manifests();
+        let (metadata, mut objects) = assemble(&declared);
+        let schema = Schema::parse_str(crate::manifest::MANIFEST_LIST_SCHEMA_V2).unwrap();
+        let mut record = Record::new(&schema).unwrap();
+        record.put("manifest_path", declared[0].0.manifest_path.as_str());
+        record.put("manifest_length", declared[0].0.manifest_length);
+        record.put("partition_spec_id", declared[0].0.partition_spec_id);
+        record.put("added_snapshot_id", declared[0].0.added_snapshot_id);
+        for count in [
+            "added_files_count",
+            "existing_files_count",
+            "deleted_files_count",
+            "added_rows_count",
+            "existing_rows_count",
+            "deleted_rows_count",
+        ] {
+            record.put(count, None::<i64>);
+        }
+        record.put("partitions", None::<Value>);
+        record.put("key_metadata", None::<Value>);
+        let mut writer = Writer::new(&schema, Vec::new());
+        writer.append(record).unwrap();
+        let list = writer.into_inner().unwrap();
+        let read = crate::manifest::parse_manifest_list(&list).unwrap();
+        assert_eq!(
+            (
+                read[0].added_files_count,
+                read[0].existing_files_count,
+                read[0].deleted_files_count
+            ),
+            (None, None, None)
+        );
+        objects.insert(uri("metadata/snap-1.avro"), list);
         assert_eq!(
             walk(&metadata, &objects).0.unwrap().objects.len(),
             EVERY_OBJECT.len()
