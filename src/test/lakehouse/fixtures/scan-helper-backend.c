@@ -105,7 +105,8 @@ serial_tids(struct ProbePool *pool, ScanSession *session, const char *projection
 
 	for (uint64 file = 0; file < 2; file++)
 	{
-		RowsHandle *rows = pg_datalake_rows_open(session, file, projection, err, sizeof(err));
+		RowsHandle *rows = pg_datalake_rows_open_interruptible(session, file, projection, NULL,
+															  err, sizeof(err));
 
 		if (rows == NULL)
 			elog(ERROR, "serial fixture open: %s", err);

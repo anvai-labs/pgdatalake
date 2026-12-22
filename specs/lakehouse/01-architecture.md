@@ -69,6 +69,20 @@ module. Rationale:
   keeps `meson` integration to one custom step (`rust_build.py`), and the library
   is built by CI *before* configure, same pattern as `--with-llvm` bitcode.
 
+**The C interface is private (2026-12-22).** The exports and the generated
+header serve one caller: the C code of this extension, built in the same tree
+by the fork and by the stock package. Nothing else may rely on them.
+
+- Every export has a caller in the shipped C code and lands together with it.
+  One that loses its last caller is deleted, not kept for compatibility or for
+  tests. `scripts/test_ffi_exports.py` checks this in CI.
+- A Rust test enters through an export that the C code calls. To reach a state
+  no caller can ask for, such as a data file of a few rows, it uses the Rust
+  item behind the export. An export for tests alone would let them pass on a
+  path that never ships.
+- Other Rust hosts use the crate's Rust API. A public C API is a separate
+  release with its own contract ([06h](modules/06h-lake-io-frame.md), step 8).
+
 Alternatives considered and rejected in [11-related-work.md](11-related-work.md):
 embedding DuckDB (license/perf/fork-weight), Arrow C++ (build-system weight,
 exception-safety across `ereport`).

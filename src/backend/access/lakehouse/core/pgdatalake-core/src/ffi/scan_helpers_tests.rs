@@ -248,10 +248,11 @@ fn helper_text_follows_the_current_live_batch_without_advancing() {
         // SAFETY: the serial handle belongs to this session. Both batches
         // and all borrowed columns stay live through the comparisons.
         unsafe {
-            let rows = pg_datalake_rows_open(
+            let rows = pg_datalake_rows_open_interruptible(
                 &raw mut session,
                 file,
                 projection.as_ptr(),
+                None,
                 err.0.as_mut_ptr(),
                 err.0.len(),
             );
@@ -918,7 +919,10 @@ fn join_skip_matches_serial_ordinals_and_spends_only_kept_grants() {
     // The pool owns the admitted hint. Rewinding the caller must not change it.
     unsafe {
         pg_datalake_scan_file_open_rewind(&raw mut session);
-        assert_eq!(pg_datalake_join_next_task(&raw const session, 0), 0);
+        assert_eq!(
+            pg_datalake_join_next_task_before(&raw const session, 0, 10),
+            0
+        );
     }
     drop(session);
     assert_eq!(requests(), [] as [&str; 0]);

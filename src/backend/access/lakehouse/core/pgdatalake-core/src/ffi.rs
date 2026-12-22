@@ -261,7 +261,6 @@ pub struct ScanSession {
     completed_visible_file: Arc<AtomicBool>,
     tile_end: usize,
     join_hint: Option<crate::scan::ScanPredicate>,
-    join_build: crate::published_reader::IntegerBuildDomain,
     file_paths: Vec<CString>,
     field_ids: Vec<i64>,
     field_names: Vec<CString>,
@@ -319,7 +318,6 @@ impl ScanSession {
             completed_visible_file: Arc::default(),
             tile_end: 0,
             join_hint: None,
-            join_build: crate::published_reader::IntegerBuildDomain::default(),
             preferences,
             file_paths: plan
                 .tasks
@@ -409,7 +407,7 @@ pub unsafe extern "C" fn pg_datalake_scan_new(
     err_buf: *mut c_char,
     err_len: usize,
 ) -> *mut ScanSession {
-    pg_datalake_scan_new_bound(
+    pg_datalake_scan_new_guarded_interruptible(
         endpoint,
         warehouse,
         token,
@@ -421,6 +419,8 @@ pub unsafe extern "C" fn pg_datalake_scan_new(
         predicate_json,
         snapshot_selector_json,
         std::ptr::null(),
+        std::ptr::null(),
+        None,
         std::ptr::null_mut(),
         err_buf,
         err_len,
@@ -542,92 +542,6 @@ pub struct PgDatalakeReadBinding {
     pub s3_region: *const c_char,
 }
 
-/// Resolve a scan using an optional enrolled S3 binding.
-///
-/// # Safety
-/// String and error-buffer arguments follow [`pg_datalake_scan_new`]. If
-/// non-null, `binding` must point to a valid descriptor for this call and
-/// `status_out` must point to writable storage for one status.
-#[no_mangle]
-pub unsafe extern "C" fn pg_datalake_scan_new_bound(
-    endpoint: *const c_char,
-    warehouse: *const c_char,
-    token: *const c_char,
-    namespace: *const c_char,
-    table: *const c_char,
-    s3_endpoint: *const c_char,
-    s3_access_key: *const c_char,
-    s3_secret_key: *const c_char,
-    predicate_json: *const c_char,
-    snapshot_selector_json: *const c_char,
-    binding: *const PgDatalakeReadBinding,
-    status_out: *mut PgDatalakeReadStatus,
-    err_buf: *mut c_char,
-    err_len: usize,
-) -> *mut ScanSession {
-    pg_datalake_scan_new_bound_interruptible(
-        endpoint,
-        warehouse,
-        token,
-        namespace,
-        table,
-        s3_endpoint,
-        s3_access_key,
-        s3_secret_key,
-        predicate_json,
-        snapshot_selector_json,
-        binding,
-        None,
-        status_out,
-        err_buf,
-        err_len,
-    )
-}
-
-/// Plan a scan with an optional probe during the scoped REST LOAD.
-///
-/// # Safety
-/// Same pointer requirements as [`pg_datalake_scan_new_bound`]. The probe
-/// must run on the caller's thread and never unwind or raise a PostgreSQL
-/// error. It is used only during this call and is not retained.
-#[no_mangle]
-pub unsafe extern "C" fn pg_datalake_scan_new_bound_interruptible(
-    endpoint: *const c_char,
-    warehouse: *const c_char,
-    token: *const c_char,
-    namespace: *const c_char,
-    table: *const c_char,
-    s3_endpoint: *const c_char,
-    s3_access_key: *const c_char,
-    s3_secret_key: *const c_char,
-    predicate_json: *const c_char,
-    snapshot_selector_json: *const c_char,
-    binding: *const PgDatalakeReadBinding,
-    read_interrupt: Option<extern "C" fn() -> bool>,
-    status_out: *mut PgDatalakeReadStatus,
-    err_buf: *mut c_char,
-    err_len: usize,
-) -> *mut ScanSession {
-    pg_datalake_scan_new_guarded_interruptible(
-        endpoint,
-        warehouse,
-        token,
-        namespace,
-        table,
-        s3_endpoint,
-        s3_access_key,
-        s3_secret_key,
-        predicate_json,
-        snapshot_selector_json,
-        binding,
-        std::ptr::null(),
-        read_interrupt,
-        status_out,
-        err_buf,
-        err_len,
-    )
-}
-
 /// Select a scan predicate using the schema from the same catalog
 /// observation that will supply the scan's snapshot and tasks.
 #[repr(C)]
@@ -745,12 +659,16 @@ fn scan_predicate_from_json(json: &str) -> Result<Option<crate::scan::ScanPredic
 }
 
 /// Resolve a scan and check an optional conversion proof before planning
-/// tasks from the observed snapshot.
+/// tasks from the observed snapshot. A binding enrolls an S3 read. The probe
+/// can interrupt the scoped REST LOAD.
 ///
 /// # Safety
-/// Same pointer requirements as [`pg_datalake_scan_new_bound_interruptible`].
-/// If supplied, the guard and its strings must be live for the call, and
-/// its optional output must be writable.
+/// String and error-buffer arguments follow [`pg_datalake_scan_new`]. If
+/// non-null, `binding` must point to a valid descriptor for this call and
+/// `status_out` to writable storage for one status. If supplied, the guard
+/// and its strings must be live for the call, and its optional output must
+/// be writable. The probe must run on the caller's thread and never unwind or
+/// raise a PostgreSQL error. It is used only during this call.
 #[no_mangle]
 pub unsafe extern "C" fn pg_datalake_scan_new_guarded_interruptible(
     endpoint: *const c_char,
@@ -952,98 +870,6 @@ pub unsafe extern "C" fn pg_datalake_scan_task_count(session: *mut ScanSession) 
         Some(s) => s.read.plan().tasks.len() as u64,
         None => 0,
     }
-}
-
-/// Exclusive end of the default file tile beginning at `first_task`. Returns
-/// `first_task` when there is no tile. This examines manifest metadata only.
-///
-/// # Safety
-/// `session` must be NULL or a live handle from `pg_datalake_scan_new`.
-#[no_mangle]
-pub unsafe extern "C" fn pg_datalake_scan_tile_end(
-    session: *mut ScanSession,
-    first_task: u64,
-) -> u64 {
-    contained("scan tile end", first_task, || {
-        let Some(session) = (unsafe { session.as_ref() }) else {
-            return first_task;
-        };
-        let Ok(start) = usize::try_from(first_task) else {
-            return first_task;
-        };
-        tile_from(&session.read.plan().tasks, start, ReadTileLimits::default())
-            .map_or(first_task, |tile| tile.tasks.end as u64)
-    })
-}
-
-/// Supply a batch of non-NULL keys observed on the host's authorized build.
-///
-/// The resulting coverage proves only integer key membership. It does not
-/// evaluate host input functions. A host that uses this set coverage must
-/// prove every projected probe column converts losslessly, or install a
-/// range with [`pg_datalake_join_add_range`] instead. The PostgreSQL adapter
-/// performs that proof before using [`pg_datalake_join_add_keys`].
-///
-/// # Safety
-/// The caller owns the session and supplies `count` readable i64 values.
-#[no_mangle]
-pub unsafe extern "C" fn pg_datalake_join_build_keys(
-    session: *mut ScanSession,
-    keys: *const i64,
-    count: usize,
-) {
-    let Some(s) = session.as_mut() else { return };
-    if keys.is_null() {
-        return;
-    }
-    for &key in std::slice::from_raw_parts(keys, count) {
-        s.join_build.include(key);
-    }
-}
-
-/// Publish at successful build EOF. Only subsequent file opens use this hint.
-///
-/// The same conversion-safety contract as [`pg_datalake_join_build_keys`]
-/// applies. The host owns proof that every projected probe column converts
-/// losslessly before it relies on the set coverage.
-///
-/// # Safety
-/// The session is exclusive and the name is a valid NUL-terminated string.
-#[no_mangle]
-pub unsafe extern "C" fn pg_datalake_join_build_complete(
-    session: *mut ScanSession,
-    field: *const c_char,
-) -> bool {
-    contained("join build complete", false, || {
-        let Some(s) = session.as_mut() else {
-            return false;
-        };
-        let name = borrow_string(field);
-        if !s.read.is_scoped()
-            || !s
-                .read
-                .schema()
-                .fields
-                .iter()
-                .any(|f| f.name == name && f.r#type == crate::catalog::metadata::IcebergType::Long)
-        {
-            return false;
-        }
-        s.join_hint = s.join_build.pruning_predicate(&name);
-        s.join_hint.is_some()
-    })
-}
-
-/// Find the next eligible data task in the original pinned inventory.
-///
-/// # Safety
-/// The caller owns a live session.
-#[no_mangle]
-pub unsafe extern "C" fn pg_datalake_join_next_task(
-    session: *const ScanSession,
-    start: u64,
-) -> u64 {
-    unsafe { pg_datalake_join_next_task_before(session, start, u64::MAX) }
 }
 
 /// Return the next eligible task in [start, end), or the bounded end.
@@ -1249,7 +1075,6 @@ pub unsafe extern "C" fn pg_datalake_scan_file_open_rewind(session: *mut ScanSes
     contained("scan file open rewind", (), || {
         if let Some(session) = unsafe { session.as_mut() } {
             session.join_hint = None;
-            session.join_build = crate::published_reader::IntegerBuildDomain::default();
             session.tile_end = 0;
             // A detached old row handle cannot mark a rewound scan.
             session.completed_visible_file = Arc::default();
@@ -1566,20 +1391,6 @@ impl ScanSession {
         });
         Some(PgDatalakeColumnStats::from_stat(field, stat, record_count))
     }
-}
-
-/// Sum of the record counts of the planned data files. 0 for a NULL session.
-///
-/// # Safety
-/// `session` must be NULL or a live handle from `pg_datalake_scan_new`.
-#[no_mangle]
-pub unsafe extern "C" fn pg_datalake_scan_rows(session: *mut ScanSession) -> i64 {
-    let Some(s) = (unsafe { session.as_ref() }) else {
-        return 0;
-    };
-    s.read.plan().tasks.iter().fold(0i64, |sum, t| {
-        sum.saturating_add(t.entry.data_file.record_count)
-    })
 }
 
 /// Table-wide manifest statistics of field `idx`, written to `out`.
@@ -2124,32 +1935,15 @@ fn render_row(rows: &mut crate::parquet::ParquetRows) -> Result<(Vec<CString>, V
     Ok((vals, nulls))
 }
 
-/// Open a projected row iterator over task `task_idx` of `session`.
-/// `projection` is a JSON array of column names (empty selects zero output columns).
-/// Returns NULL + `err_buf` on failure.
+/// Open a task with a nonthrowing read probe retained by its row reader.
+/// PostgreSQL processes the pending interrupt after the native call returns.
+/// `projection` is a JSON array of column names (empty selects zero output
+/// columns). Returns NULL + `err_buf` on failure.
 ///
 /// # Safety
 /// Same pointer rules as `pg_datalake_scan_new`; `rows` returned here must be
 /// freed exactly once with `pg_datalake_rows_close`, and is invalid after the
-/// session is freed.
-#[no_mangle]
-pub unsafe extern "C" fn pg_datalake_rows_open(
-    session: *mut ScanSession,
-    task_idx: u64,
-    projection: *const c_char,
-    err_buf: *mut c_char,
-    err_len: usize,
-) -> *mut RowsHandle {
-    unsafe {
-        pg_datalake_rows_open_interruptible(session, task_idx, projection, None, err_buf, err_len)
-    }
-}
-
-/// Open a task with a nonthrowing read probe retained by its row reader.
-/// PostgreSQL processes the pending interrupt after the native call returns.
-///
-/// # Safety
-/// Same as `pg_datalake_rows_open`. If provided, the probe must stay valid
+/// session is freed. If provided, the probe must stay valid
 /// until the handle closes, run on the caller's thread and never unwind or
 /// invoke PostgreSQL error handling.
 #[no_mangle]
@@ -2281,7 +2075,7 @@ unsafe fn rows_open_impl(
 /// 1 indicates EOF, and 2 indicates a terminal error (message in `err_buf`).
 ///
 /// # Safety
-/// `rows` must be a live handle from `pg_datalake_rows_open`.
+/// `rows` must be a live handle from a `pg_datalake_rows_open_*` export.
 #[no_mangle]
 pub unsafe extern "C" fn pg_datalake_rows_next(
     rows: *mut RowsHandle,
@@ -2318,7 +2112,7 @@ pub unsafe extern "C" fn pg_datalake_rows_next(
 /// DV) are already applied via `live_idx`; the C side never sees dead rows.
 ///
 /// # Safety
-/// `rows` must be a live handle from `pg_datalake_rows_open`; `out` must
+/// `rows` must be a live handle from a `pg_datalake_rows_open_*` export; `out` must
 /// point to writable memory owned by the caller.
 #[no_mangle]
 pub unsafe extern "C" fn pg_datalake_rows_batch_next(
@@ -2440,7 +2234,7 @@ pub unsafe extern "C" fn pg_datalake_rows_batch_cell_text(
 /// Whether column `idx` of the current row is NULL.
 ///
 /// # Safety
-/// `rows` must be a live handle from `pg_datalake_rows_open`.
+/// `rows` must be a live handle from a `pg_datalake_rows_open_*` export.
 #[no_mangle]
 pub unsafe extern "C" fn pg_datalake_rows_col_null(rows: *mut RowsHandle, idx: u64) -> bool {
     match rows.as_ref() {
@@ -2452,7 +2246,7 @@ pub unsafe extern "C" fn pg_datalake_rows_col_null(rows: *mut RowsHandle, idx: u
 /// Text form of column `idx` of the current row; NULL for NULL cells.
 ///
 /// # Safety
-/// `rows` must be a live handle from `pg_datalake_rows_open`.
+/// `rows` must be a live handle from a `pg_datalake_rows_open_*` export.
 #[no_mangle]
 pub unsafe extern "C" fn pg_datalake_rows_col_text(
     rows: *mut RowsHandle,
@@ -2492,7 +2286,7 @@ pub unsafe extern "C" fn pg_datalake_scan_files_after_pruning(session: *mut Scan
 /// §6.3a / doc 06 §1 step 5). 0 when no pruning ran.
 ///
 /// # Safety
-/// `rows` must be NULL or a pointer returned by `pg_datalake_rows_open`.
+/// `rows` must be NULL or a pointer returned by a `pg_datalake_rows_open_*` export.
 #[no_mangle]
 pub unsafe extern "C" fn pg_datalake_rows_row_groups_pruned(rows: *mut RowsHandle) -> u64 {
     match rows.as_ref() {
@@ -2513,7 +2307,7 @@ pub unsafe extern "C" fn pg_datalake_rows_row_groups_total(rows: *const RowsHand
 /// Free a rows handle. NULL is a no-op.
 ///
 /// # Safety
-/// `rows` must be NULL or a pointer returned by `pg_datalake_rows_open`.
+/// `rows` must be NULL or a pointer returned by a `pg_datalake_rows_open_*` export.
 #[no_mangle]
 pub unsafe extern "C" fn pg_datalake_rows_close(rows: *mut RowsHandle) {
     contained("rows close", (), || {
@@ -2990,31 +2784,6 @@ pub unsafe extern "C" fn pg_datalake_write_pending_rows(ws: *const WriteSession)
     }
 }
 
-/// Flush the accumulated batch to a data file (C calls this at batch-size
-/// thresholds; commit flushes any remainder). Returns false + err on IO
-/// failure.
-///
-/// # Safety
-/// `ws` must be a live handle.
-#[no_mangle]
-pub unsafe extern "C" fn pg_datalake_write_flush(
-    ws: *mut WriteSession,
-    err_buf: *mut c_char,
-    err_len: usize,
-) -> bool {
-    let Some(ws) = (unsafe { ws.as_mut() }) else {
-        unsafe { set_err(err_buf, err_len, "write flush: NULL session") };
-        return false;
-    };
-    match flush_writer_buffer(ws) {
-        Ok(()) => true,
-        Err(e) => {
-            unsafe { set_err(err_buf, err_len, &format!("write flush: {e}")) };
-            false
-        }
-    }
-}
-
 /// Delta-segment payload reader (P3 core, spec 15 §3.3 D1-rev): the
 /// payload is ONE JSON document — an array of row arrays in the write
 /// path's typed row-JSON (bare numbers, quoted strings, null). Cells are
@@ -3237,24 +3006,6 @@ pub unsafe extern "C" fn pg_datalake_publish_segment_bytes(
         return false;
     }
     true
-}
-
-/// Compatibility entry point for NUL-terminated callers.
-///
-/// # Safety
-/// `ws` is live and `payload_json` is a valid C string.
-#[no_mangle]
-pub unsafe extern "C" fn pg_datalake_publish_segment(
-    ws: *mut WriteSession,
-    payload_json: *const c_char,
-    err_buf: *mut c_char,
-    err_len: usize,
-) -> bool {
-    if payload_json.is_null() {
-        return false;
-    }
-    let bytes = unsafe { CStr::from_ptr(payload_json) }.to_bytes();
-    unsafe { pg_datalake_publish_segment_bytes(ws, bytes.as_ptr(), bytes.len(), err_buf, err_len) }
 }
 
 /// Snapshot id of the LAST successful commit on this session (P4
@@ -4016,14 +3767,6 @@ pub extern "C" fn pg_datalake_instance_stop() {
     });
 }
 
-/// Start or end a backend-local diagnostic. Old handles hold weak references and cannot retain a detached observer.
-#[no_mangle]
-pub extern "C" fn pg_datalake_validation_age_enable(enabled: bool) {
-    contained("validation age enable", (), || {
-        crate::reuse::ranges::set_shadow(enabled.then(crate::ValidationAgeShadow::default));
-    });
-}
-
 /// Configure the study using the effective host preference.
 #[no_mangle]
 pub extern "C" fn pg_datalake_validation_shadow_configure(enabled: bool, seconds: u32) {
@@ -4649,29 +4392,6 @@ pub unsafe extern "C" fn pg_datalake_write_set_policy(
     }
 }
 
-/// Compatibility entry point for older callers using a byte threshold.
-///
-/// # Safety
-/// Same pointer rules as `pg_datalake_write_push`.
-#[no_mangle]
-pub unsafe extern "C" fn pg_datalake_write_set_target_file_size(
-    ws: *mut WriteSession,
-    bytes: i64,
-    err_buf: *mut c_char,
-    err_len: usize,
-) -> bool {
-    let Some(ws) = (unsafe { ws.as_mut() }) else {
-        unsafe { set_err(err_buf, err_len, "set target file size: NULL session") };
-        return false;
-    };
-    if ws.file_seq > 0 || ws.writer.num_rows() > 0 {
-        unsafe { set_err(err_buf, err_len, "cannot change policy after writing") };
-        return false;
-    }
-    ws.writer.policy.set_target(bytes);
-    true
-}
-
 /// Refuse to add to or publish a buffer whose last flush or discard failed.
 fn refuse_unsettled(ws: &WriteSession) -> Result<(), String> {
     if ws.failed_flush_rows.is_some() {
@@ -4795,7 +4515,8 @@ unsafe fn commit_internal(
             return std::ptr::null_mut();
         }
     }
-    if !unsafe { pg_datalake_write_flush(ws, err_buf, err_len) } {
+    if let Err(e) = flush_writer_buffer(ws) {
+        unsafe { set_err(err_buf, err_len, &format!("write flush: {e}")) };
         ws.last_commit_failure = PgDatalakeCommitFailure::Flush;
         return std::ptr::null_mut();
     }
@@ -4958,34 +4679,17 @@ pub unsafe extern "C" fn pg_datalake_write_commit_overwrite(
     unsafe { commit_internal(ws, &deleted, retries, err_buf, err_len) }
 }
 
-/// Open one data file BY PATH for a COW rewrite pass (slice 28): rows are
-/// re-read from the BASE snapshot's files (never the catalog's current
-/// snapshot — a concurrent writer may have moved it) using the write
-/// session's storage credentials. The path is scope-gated to the
-/// session's table root. Projection is a counted JSON array of column
-/// names, as in `pg_datalake_rows_open`.
+/// Open one data file BY PATH for a COW rewrite pass (slice 28), with a host
+/// cancellation probe: rows are re-read from the BASE snapshot's files (never
+/// the catalog's current snapshot — a concurrent writer may have moved it)
+/// using the write session's storage credentials. The path is scope-gated to
+/// the session's table root. Projection is a counted JSON array of column
+/// names, as in `pg_datalake_rows_open_interruptible`.
 ///
 /// # Safety
 /// `ws` must be a live handle; the returned handle is freed exactly once
-/// with `pg_datalake_rows_close`.
-#[no_mangle]
-pub unsafe extern "C" fn pg_datalake_rows_open_path(
-    ws: *mut WriteSession,
-    path: *const c_char,
-    projection: *const c_char,
-    err_buf: *mut c_char,
-    err_len: usize,
-) -> *mut RowsHandle {
-    unsafe {
-        pg_datalake_rows_open_path_interruptible(ws, path, projection, None, err_buf, err_len)
-    }
-}
-
-/// Open a COW input by its original path with a host cancellation probe.
-///
-/// # Safety
-/// Same contract as `pg_datalake_rows_open_path`. The probe must stay valid
-/// until the returned row handle is closed and never unwind.
+/// with `pg_datalake_rows_close`. The probe must stay valid until then and
+/// never unwind.
 #[no_mangle]
 pub unsafe extern "C" fn pg_datalake_rows_open_path_interruptible(
     ws: *mut WriteSession,
@@ -5633,6 +5337,47 @@ pub unsafe extern "C" fn pg_datalake_write_free(ws: *mut WriteSession) {
 mod tests {
     use super::*;
 
+    /// A host probe that never asks to stop.
+    pub(super) extern "C" fn keep_reading() -> bool {
+        false
+    }
+
+    /// Opens a task as the PostgreSQL scan opens its first file: through the
+    /// tiled export, with a probe and no read-ahead.
+    pub(super) fn open_as_scan(
+        session: *mut ScanSession,
+        task: u64,
+        projection: &CStr,
+        err: &mut [c_char],
+    ) -> *mut RowsHandle {
+        // SAFETY: the caller owns the live session; the buffers are borrowed.
+        unsafe {
+            pg_datalake_rows_open_tiled(
+                session,
+                task,
+                projection.as_ptr(),
+                Some(keep_reading),
+                task,
+                err.as_mut_ptr(),
+                err.len(),
+            )
+        }
+    }
+
+    fn publish_text(ws: *mut WriteSession, segment: &CStr, err: &mut [c_char]) -> bool {
+        let bytes = segment.to_bytes();
+        // SAFETY: the caller owns the live session; the buffers are borrowed.
+        unsafe {
+            pg_datalake_publish_segment_bytes(
+                ws,
+                bytes.as_ptr(),
+                bytes.len(),
+                err.as_mut_ptr(),
+                err.len(),
+            )
+        }
+    }
+
     #[test]
     fn projected_types_need_only_a_unique_schema_field() {
         let schema = serde_json::from_str(
@@ -6156,12 +5901,6 @@ mod tests {
             CStr::from_ptr(err.as_ptr()).to_string_lossy()
         });
         assert_eq!(unsafe { pg_datalake_scan_task_count(session) }, 1);
-        assert_eq!(unsafe { pg_datalake_scan_tile_end(session, 0) }, 1);
-        assert_eq!(unsafe { pg_datalake_scan_tile_end(session, 1) }, 1);
-        assert_eq!(
-            unsafe { pg_datalake_scan_tile_end(session, u64::MAX) },
-            u64::MAX
-        );
         let file = unsafe { pg_datalake_scan_task_file(session, 0) };
         assert!(!file.is_null());
         let f = unsafe { CStr::from_ptr(file) };
@@ -6180,9 +5919,7 @@ mod tests {
         // skips absolute position 1 (id=2)
         {
             let proj = CString::new(r#"["id"]"#).unwrap();
-            let rows = unsafe {
-                pg_datalake_rows_open(session, 0, proj.as_ptr(), err.as_mut_ptr(), err.len())
-            };
+            let rows = open_as_scan(session, 0, &proj, &mut err);
             assert!(!rows.is_null(), "rows_open: {:?}", unsafe {
                 CStr::from_ptr(err.as_ptr()).to_string_lossy()
             });
@@ -6397,9 +6134,7 @@ mod tests {
         );
         let mut err = [0 as c_char; 1024];
         // a target no test row reaches: only id changes flush
-        assert!(unsafe {
-            pg_datalake_write_set_target_file_size(ws, 1 << 20, err.as_mut_ptr(), err.len())
-        });
+        unsafe { &mut *ws }.writer.policy.set_target(1 << 20);
         let mut push = |subid: u32, label: &str| {
             let row = CString::new(format!(r#"[{subid},"{label}"]"#)).unwrap();
             assert!(
@@ -6469,9 +6204,7 @@ mod tests {
             )
         });
         let member = CString::new("[[1],[2]]").unwrap();
-        assert!(!unsafe {
-            pg_datalake_publish_segment(ws, member.as_ptr(), err.as_mut_ptr(), err.len())
-        });
+        assert!(!publish_text(ws, &member, &mut err));
         assert_eq!(unsafe { pg_datalake_write_pending_rows(ws) }, 0);
         unsafe { pg_datalake_write_free(ws) };
     }
@@ -6505,12 +6238,7 @@ mod tests {
                                 err.as_mut_ptr(),
                                 err.len(),
                             ),
-                            "segments" => pg_datalake_publish_segment(
-                                ws,
-                                seg.as_ptr(),
-                                err.as_mut_ptr(),
-                                err.len(),
-                            ),
+                            "segments" => publish_text(ws, &seg, &mut err),
                             _ => true,
                         }
                     },
@@ -6520,11 +6248,9 @@ mod tests {
             }
             if shape == "one-segment" {
                 let seg = CString::new(format!("[{}]", rows.join(","))).unwrap();
-                assert!(unsafe {
-                    pg_datalake_publish_segment(ws, seg.as_ptr(), err.as_mut_ptr(), err.len())
-                });
+                assert!(publish_text(ws, &seg, &mut err));
             }
-            assert!(unsafe { pg_datalake_write_flush(ws, err.as_mut_ptr(), err.len()) });
+            flush_writer_buffer(unsafe { &mut *ws }).unwrap();
             let files = &session(ws).flushed;
             assert_eq!(files.len(), 1, "{shape}");
             let file = &files[0];
@@ -6766,9 +6492,7 @@ mod tests {
         assert_eq!(unsafe { pg_datalake_scan_task_rows(session, 0) }, 2);
         {
             let proj = CString::new(r#"["id"]"#).unwrap();
-            let rows = unsafe {
-                pg_datalake_rows_open(session, 0, proj.as_ptr(), err.as_mut_ptr(), err.len())
-            };
+            let rows = open_as_scan(session, 0, &proj, &mut err);
             assert!(!rows.is_null(), "rows_open: {}", errmsg(&err));
             let mut ids = Vec::new();
             let mut next_err = [0i8; 1024];
@@ -7115,10 +6839,11 @@ mod tests {
             let path = CString::new(data_path.as_str()).unwrap();
             let proj = CString::new(r#"["id"]"#).unwrap();
             let rows = unsafe {
-                pg_datalake_rows_open_path(
+                pg_datalake_rows_open_path_interruptible(
                     ws,
                     path.as_ptr(),
                     proj.as_ptr(),
+                    Some(keep_reading),
                     err.as_mut_ptr(),
                     err.len(),
                 )
@@ -7141,10 +6866,11 @@ mod tests {
             // transport policy: OUT-OF-ROOT paths are rejected
             let evil = CString::new("file:///etc/passwd").unwrap();
             let blocked = unsafe {
-                pg_datalake_rows_open_path(
+                pg_datalake_rows_open_path_interruptible(
                     ws,
                     evil.as_ptr(),
                     proj.as_ptr(),
+                    Some(keep_reading),
                     err.as_mut_ptr(),
                     err.len(),
                 )
@@ -7546,13 +7272,7 @@ mod tests {
         );
         let mut err = [0 as c_char; 1024];
         unsafe {
-            let rows = pg_datalake_rows_open(
-                session,
-                0,
-                c"[\"id\"]".as_ptr(),
-                err.as_mut_ptr(),
-                err.len(),
-            );
+            let rows = open_as_scan(session, 0, c"[\"id\"]", &mut err);
             assert!(!rows.is_null());
             let mut batch: PgDatalakeRowBatch = std::mem::zeroed();
             assert_eq!(
@@ -7653,9 +7373,7 @@ mod tests {
 
         let proj = CString::new(r#"["b","i4","i8","f8","s","ts","bin","d32","t64"]"#).unwrap();
         let mut err = [0 as c_char; 1024];
-        let rows = unsafe {
-            pg_datalake_rows_open(session, 0, proj.as_ptr(), err.as_mut_ptr(), err.len())
-        };
+        let rows = open_as_scan(session, 0, &proj, &mut err);
         assert!(!rows.is_null(), "rows_open: {:?}", unsafe {
             CStr::from_ptr(err.as_ptr()).to_string_lossy()
         });
@@ -7782,9 +7500,7 @@ mod tests {
 
         let proj = CString::new(r#"["id"]"#).unwrap();
         let mut err = [0 as c_char; 1024];
-        let rows = unsafe {
-            pg_datalake_rows_open(session, 0, proj.as_ptr(), err.as_mut_ptr(), err.len())
-        };
+        let rows = open_as_scan(session, 0, &proj, &mut err);
         assert!(!rows.is_null(), "rows_open: {:?}", unsafe {
             CStr::from_ptr(err.as_ptr()).to_string_lossy()
         });
@@ -7868,9 +7584,7 @@ mod tests {
 
         let proj = CString::new(r#"["s"]"#).unwrap();
         let mut err = [0 as c_char; 1024];
-        let rows = unsafe {
-            pg_datalake_rows_open(session, 0, proj.as_ptr(), err.as_mut_ptr(), err.len())
-        };
+        let rows = open_as_scan(session, 0, &proj, &mut err);
         assert!(!rows.is_null(), "rows_open: {:?}", unsafe {
             CStr::from_ptr(err.as_ptr()).to_string_lossy()
         });
@@ -8172,12 +7886,9 @@ mod tests {
             )
         };
         assert!(!ws.is_null(), "write_new: {}", errmsg3(&err));
-        // 1-byte threshold: every buffered row rolls its own file
-        assert!(
-            unsafe { pg_datalake_write_set_target_file_size(ws, 1, err.as_mut_ptr(), err.len()) },
-            "set threshold: {}",
-            errmsg3(&err)
-        );
+        // 1-byte threshold: every buffered row rolls its own file. No table
+        // option can ask for it; the shipped policy starts at 32 MiB.
+        unsafe { &mut *ws }.writer.policy.set_target(1);
 
         for row in ["[1]", "[2]", "[3]", "[4]", "[5]", "[6]"] {
             let rj = CString::new(row).unwrap();
@@ -8517,7 +8228,7 @@ mod tests {
     }
 
     /// Opens and reads the fixture table's one file the way a scan does:
-    /// `pg_datalake_scan_new`, then `pg_datalake_rows_open` for the `id`
+    /// `pg_datalake_scan_new`, then `pg_datalake_rows_open_tiled` for the `id`
     /// column, closed at once.
     fn open_fixture_file(origin: &crate::reuse::test_origin::Origin) {
         let text = |value: &str| CString::new(value).unwrap();
@@ -8546,15 +8257,7 @@ mod tests {
             )
         };
         assert!(!session.is_null(), "scan_new failed");
-        let rows = unsafe {
-            crate::ffi::pg_datalake_rows_open(
-                session,
-                0,
-                projection.as_ptr(),
-                err.as_mut_ptr(),
-                err.len(),
-            )
-        };
+        let rows = open_as_scan(session, 0, &projection, &mut err);
         assert!(
             !rows.is_null(),
             "rows_open failed: {:?}",

@@ -68,13 +68,8 @@ fn discard(ws: *mut WriteSession, from: u32) -> i64 {
 }
 
 fn flush(ws: *mut WriteSession) -> Result<(), String> {
-    let mut reply = Reply::new();
-    // SAFETY: a live handle and a writable buffer.
-    if unsafe { pg_datalake_write_flush(ws, reply.ptr(), reply.0.len()) } {
-        Ok(())
-    } else {
-        Err(reply.text())
-    }
+    // SAFETY: a live handle, which no one else borrows.
+    flush_writer_buffer(unsafe { &mut *ws })
 }
 
 #[test]
