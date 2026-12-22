@@ -732,8 +732,9 @@ version. Pinning the same one avoids two copies.
    are outside this guarantee. Close the owner before joining at host shutdown.
 
 PostgreSQL does not use the adapter. Its parallel workers are separate
-processes and share work through the cursor in shared memory, and only
-the main backend thread may choose a file for a scan helper.
+processes and share work through the cursor in shared memory. A scan
+helper takes only files that the main backend thread has authorized
+([06m](06m-scan-helpers.md)).
 
 [Stage tests](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/published_reader/finite/tests.rs)
 cover skew, empty input, errors, panics, cancellation, close, an abandoned
