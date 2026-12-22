@@ -426,8 +426,7 @@ lakehouse_next_helper_batch(LakehouseHelperGrant *grant, const LakehouseHelperPa
 	uint64		index = PG_UINT64_MAX;
 	int			status;
 
-	if (pass->handle == 0 || grant->handle != pass->handle || grant->count == 0)
-		elog(ERROR, "stale lakehouse scan helper pass");
+	lakehouse_check_helper_pass(grant, pass, false);
 	PG_TRY();
 	{
 		status = next_helper_batch(grant, cursor, &index, &result, errbuf, errlen);

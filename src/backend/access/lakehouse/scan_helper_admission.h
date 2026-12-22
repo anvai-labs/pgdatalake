@@ -32,6 +32,7 @@ typedef struct LakehouseHelperGrant
 	MemoryContext owner;
 	int			count;
 	uint64		handle;
+	ScanSession *session;		/* borrowed, clear before early session free */
 	bool		(*authorized) (void *arg);
 	void	   *authorization;
 } LakehouseHelperGrant;
@@ -39,7 +40,9 @@ typedef struct LakehouseHelperGrant
 /*
  * Bind one pass to the handle returned at begin, even if its grant is
  * later reused. Each face supplies its own counters, leaving unused ones
- * NULL. The session must be live and the counter destinations distinct
+ * NULL. Pulls alone may omit the session. If freeing the session after
+ * begin, clear grant->session first and use only handle pulls and release.
+ * For finish and rescan keep the original session live and destinations distinct
  * and valid through finish. No borrowed batch may survive the final pull.
  */
 typedef struct LakehouseHelperPass
@@ -87,6 +90,9 @@ extern bool lakehouse_scan_helpers_release(LakehouseHelperGrant *grant);
 
 struct LakehouseFileOpen;
 
+extern void lakehouse_check_helper_pass(const LakehouseHelperGrant *grant,
+										const LakehouseHelperPass *pass,
+										bool retiring);
 extern void lakehouse_check_helper_authority(const LakehouseHelperGrant *grant);
 extern int	lakehouse_next_helper_batch(LakehouseHelperGrant *grant,
 										const LakehouseHelperPass *pass,

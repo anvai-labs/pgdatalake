@@ -184,9 +184,11 @@ check_denied_start(LakehouseHelperGrant *grant, MemoryContext owner,
 		FlushErrorState();
 	}
 	PG_END_TRY();
-	if (grant->count || grant->handle || grant->owner || grant->authorization)
+	if (grant->count || grant->handle || grant->session || grant->owner || grant->authorization)
 		elog(ERROR, "denied helper start retained a grant");
 }
+
+static void check_mixed_session(LakehouseHelperGrant *grant, ScanSession *other);
 
 PG_FUNCTION_INFO_V1(probe_start);
 Datum
@@ -218,7 +220,7 @@ probe_start(PG_FUNCTION_ARGS)
 	result = lakehouse_scan_helpers_start(grant, owner, &request, err, sizeof(err));
 	reject_begin = false;
 	if (result != -1 || strcmp(err, "fixture refusal") != 0 ||
-		grant->count || grant->handle || grant->owner ||
+		grant->count || grant->handle || grant->session || grant->owner ||
 		lakehouse_scan_helpers_acquire(other, owner, 3, request.plan) != 3 ||
 		!lakehouse_scan_helpers_release(other))
 		PG_RETURN_BOOL(false);
@@ -228,6 +230,7 @@ probe_start(PG_FUNCTION_ARGS)
 		begins != before + 2 ||
 		lakehouse_scan_helpers_acquire(other, owner, 3, request.plan) != 1)
 		PG_RETURN_BOOL(false);
+	check_mixed_session(grant, (ScanSession *) other);
 	expected_session = NULL;
 	PG_RETURN_BOOL(lakehouse_scan_helpers_release(other) &&
 				   lakehouse_scan_helpers_release(grant));
@@ -338,6 +341,7 @@ start_pass(LakehouseHelperGrant *grant, MemoryContext owner, uint64 handle)
 	if (lakehouse_scan_helpers_acquire(grant, owner, 1, LAKEHOUSE_HELPER_SERIAL) != 1)
 		elog(ERROR, "missing helper grant");
 	grant->handle = handle;
+	grant->session = expected_session ? expected_session : (ScanSession *) grant;
 	grant->authorized = probe_authorized;
 	grant->authorization = &revoked;
 }
@@ -500,13 +504,13 @@ probe_rescan(PG_FUNCTION_ARGS)
 	expect_pass_error(grant, &pass, true, "could not stop lakehouse scan helpers");
 	refuse_stop = false;
 	if (grant->handle != pass.handle || grant->count != 1 || grant->owner != owner ||
-		!grant->authorized || !grant->authorization || stops != before ||
+		grant->session != pass.session || !grant->authorized || !grant->authorization || stops != before ||
 		rescan_stops || rewinds || snapshots)
 		elog(ERROR, "failed helper rescan lost its grant or changed the scan");
 
 	lakehouse_scan_helpers_rescan(grant, &pass);
 	if (stops != before + 1 || rescan_stops != stops || rewinds != 1 ||
-		snapshots || filter.join_files_skipped != 3 || grant->authorized || grant->authorization)
+		snapshots || filter.join_files_skipped != 3 || grant->session || grant->authorized || grant->authorization)
 		elog(ERROR, "helper rescan did not retire exactly one pass");
 
 	/* A delayed second rescan must not retire the replacement. */
@@ -580,23 +584,18 @@ check_revocation(MemoryContext owner, uint64 handle, bool resumed)
 		elog(ERROR, "revoked helper dispatched or lost its grant");
 }
 
-/* A stale pull must leave the new pass intact. A failed pull stays failed. */
 static void
-check_replacement(MemoryContext owner)
+expect_pull_error(LakehouseHelperGrant *grant, const LakehouseHelperPass *pass,
+				  const char *message)
 {
-	LakehouseHelperGrant *grant = MemoryContextAllocZero(owner, sizeof(*grant));
-	LakehouseHelperPass pass = {.handle = 41};
 	MemoryContext previous = CurrentMemoryContext;
 	LakehouseFileOpen cursor = {0};
 	PgDatalakeRowBatch batch;
 	uint64		file;
-	int			before = stops;
 
-	start_pass(grant, owner, 44);
-	pulls = 0;
 	PG_TRY();
 	{
-		(void) lakehouse_next_helper_batch(grant, &pass, &cursor, &file, &batch, NULL, 0);
+		(void) lakehouse_next_helper_batch(grant, pass, &cursor, &file, &batch, NULL, 0);
 		elog(ERROR, "stale pull succeeded");
 	}
 	PG_CATCH();
@@ -606,11 +605,47 @@ check_replacement(MemoryContext owner)
 		MemoryContextSwitchTo(previous);
 		error = CopyErrorData();
 		FlushErrorState();
-		if (strcmp(error->message, "stale lakehouse scan helper pass") != 0)
+		if (strcmp(error->message, message) != 0)
 			ReThrowError(error);
 		FreeErrorData(error);
 	}
 	PG_END_TRY();
+}
+
+/* A live handle cannot pull or retire a different session. */
+static void
+check_mixed_session(LakehouseHelperGrant *grant, ScanSession *other)
+{
+	LakehouseHelperPass mixed = {.handle = grant->handle, .session = other};
+	const char *message = "mismatched lakehouse scan helper session";
+	int			before = stops;
+
+	pulls = snapshots = rewinds = 0;
+	expect_pass_error(grant, &mixed, true, message);
+	expect_pass_error(grant, &mixed, false, message);
+	mixed.session = NULL;
+	expect_pass_error(grant, &mixed, false, "missing lakehouse scan helper session");
+	mixed.session = other;
+	expect_pull_error(grant, &mixed, message);
+	if (grant->handle != 41 || grant->count != 2 || !grant->owner ||
+		pulls || snapshots || rewinds || stops != before)
+		elog(ERROR, "crossed sessions changed a helper pass");
+}
+
+/* A stale pull must leave the new pass intact. A failed pull stays failed. */
+static void
+check_replacement(MemoryContext owner)
+{
+	LakehouseHelperGrant *grant = MemoryContextAllocZero(owner, sizeof(*grant));
+	LakehouseHelperPass pass = {.handle = 41};
+	LakehouseFileOpen cursor = {0};
+	PgDatalakeRowBatch batch;
+	uint64		file;
+	int			before = stops;
+
+	start_pass(grant, owner, 44);
+	pulls = 0;
+	expect_pull_error(grant, &pass, "stale lakehouse scan helper pass");
 	if (pulls || grant->handle != 44 || grant->count != 1 || stops != before)
 		elog(ERROR, "stale pull disturbed a replacement grant");
 	pass.handle = 44;

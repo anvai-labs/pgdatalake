@@ -194,6 +194,7 @@ lakehouse_scan_helpers_release(LakehouseHelperGrant *grant)
 	grant->owner = NULL;
 	grant->count = 0;
 	grant->handle = 0;
+	grant->session = NULL;
 	grant->authorized = NULL;
 	grant->authorization = NULL;
 	return true;
@@ -232,6 +233,7 @@ lakehouse_scan_helpers_start(LakehouseHelperGrant *grant, MemoryContext owner,
 	if (workers == 0)
 		return 0;
 
+	grant->session = request->session;
 	grant->authorized = request->authorized;
 	grant->authorization = request->authorization;
 	PG_TRY();
@@ -258,6 +260,19 @@ lakehouse_scan_helpers_start(LakehouseHelperGrant *grant, MemoryContext owner,
 	return workers;
 }
 
+/* Check before touching the pool, the counters or the caller's session. */
+void
+lakehouse_check_helper_pass(const LakehouseHelperGrant *grant,
+							const LakehouseHelperPass *pass, bool retiring)
+{
+	if (pass->handle == 0 || grant->handle != pass->handle || grant->count == 0)
+		elog(ERROR, "stale lakehouse scan helper pass");
+	if (retiring && pass->session == NULL)
+		elog(ERROR, "missing lakehouse scan helper session");
+	if (pass->session && pass->session != grant->session)
+		elog(ERROR, "mismatched lakehouse scan helper session");
+}
+
 /*
  * The pool captured the old join hint. Join it before the parent resets
  * the filter and the cursor rewinds the same pinned session. Ignore any
@@ -267,11 +282,8 @@ void
 lakehouse_scan_helpers_rescan(LakehouseHelperGrant *grant,
 							  const LakehouseHelperPass *pass)
 {
-	if (grant->handle != pass->handle ||
-		(grant->count != 0) != (pass->handle != 0))
-		elog(ERROR, "stale lakehouse scan helper pass");
-	if (pass->handle != 0 && pass->session == NULL)
-		elog(ERROR, "missing lakehouse scan helper session");
+	if (pass->handle || grant->handle || grant->count)
+		lakehouse_check_helper_pass(grant, pass, true);
 	if (!lakehouse_scan_helpers_release(grant))
 		elog(ERROR, "could not stop lakehouse scan helpers");
 	CHECK_FOR_INTERRUPTS();
@@ -311,9 +323,7 @@ lakehouse_scan_helpers_finish(LakehouseHelperGrant *grant,
 	uint64		considered;
 	uint64		pruned;
 
-	Assert(pass->session != NULL);
-	if (pass->handle == 0 || grant->handle != pass->handle || grant->count == 0)
-		elog(ERROR, "stale lakehouse scan helper pass");
+	lakehouse_check_helper_pass(grant, pass, true);
 
 	observed = pg_datalake_scan_helpers_stats(pass->handle, &stats);
 	if (!lakehouse_scan_helpers_release(grant))

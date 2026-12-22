@@ -158,6 +158,8 @@ begin_probe(struct ProbePool *pool, MemoryContext owner, int port, int mode)
 	}
 	PG_FINALLY();
 	{
+		/* Only handle pulls and release follow this early free. */
+		pool->grant.session = NULL;
 		pg_datalake_scan_free(session);
 	}
 	PG_END_TRY();

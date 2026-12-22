@@ -1871,7 +1871,14 @@ need bounds.
 
 A [backend rescan](../../../src/backend/access/lakehouse/scan_helper_admission.c)
 uses the original pass handle. Declare a zero handle only for an idle
-scan. A live pass requires its pinned session. Discard all borrowed batch
+scan. On begin bind the grant to the original session. Reject a different
+session before pull, EOF accounting or rescan, without changing either
+scan. EOF accounting and live rescan require the original live session.
+A caller that frees the session after begin clears the grant's borrowed
+pointer first and uses only handle-based pulls and release. Successful
+release clears the binding. Failed stop keeps it for retry.
+
+Discard all borrowed batch
 pointers before calling. A stale request must leave the replacement
 grant, counters, join hint and cursor untouched. If stop fails, retain
 the grant and cleanup callback without resetting either scan state.
