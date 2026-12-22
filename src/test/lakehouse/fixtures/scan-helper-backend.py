@@ -51,6 +51,43 @@ class Objects(dict):
         return super().__getitem__(key)
 
 
+def check_tids(cur, route):
+    """Two ordered files with physical gaps on both sides of a TID block."""
+    from embedded_reader_fixture import materialize
+
+    keep = [{2, 1026, 2047, 2048, 2050}, {4, 1029, 2047, 2048, 2049}]
+    size = 2051
+    vector = {
+        "table": {"table_uuid": "12d81351-dcd3-4306-b360-d67581816c02",
+                  "snapshot_id": "501", "schema_id": 0, "ref": "main",
+                  "format_version": 2, "partition_spec": []},
+        "schema": analyze.FIELDS,
+        "data_files": [{"id": f"part-{f}.parquet", "physical_fields": analyze.FIELDS,
+                        "data_sequence_number": 1, "row_group_size": 1024,
+                        "rows": [(f * size + i, "label") for i in range(size)]}
+                       for f in range(len(keep))],
+        "position_deletes": [{"data_file": f"part-{f}.parquet", "data_sequence_number": 2,
+                              "positions": set(range(size)) - positions}
+                             for f, positions in enumerate(keep)],
+        "equality_deletes": [],
+    }
+    with TemporaryDirectory() as tmp:
+        folder = Path(tmp)
+        pointer = materialize(vector, folder, "s3://warehouse/probe")
+        # The generic fixture adds a historical schema. A managed cut has one.
+        meta = json.loads(pointer.read_text())
+        meta["schemas"] = meta["schemas"][-1:]
+        pointer.write_text(json.dumps(meta))
+        objects = {f"/warehouse/probe/{p.relative_to(folder)}": p.read_bytes()
+                   for p in folder.rglob("*") if p.is_file()}
+    with analyze.origins(objects, route, f"s3://warehouse/probe/metadata/{pointer.name}") as (url, calls):
+        port = int(url.split(":")[-1])
+        # Two boundary rows per file after comparing all ten to serial.
+        probe.expect(cur, 4, f"SELECT probe_pool({port}, 9)")
+        assert calls.count(("GET", route)) == 1, calls
+    print("sparse serial and helper TIDs crossed the 2048-row boundary in both files")
+
+
 def check(bindir, module, *, production):
     with TemporaryDirectory() as tmp:
         folder = Path(tmp)
@@ -115,6 +152,8 @@ def check(bindir, module, *, production):
             assert cur.rowcount == 1
             verify(0)
             print("EOF and COPY passed")
+            check_tids(cur, route)
+            verify(0)
             # A has two queue slots. Even with three requested workers
             # it must leave one CPU permit free for B.
             cur.execute("SET LOCAL lakehouse.scan_helpers = 3")
