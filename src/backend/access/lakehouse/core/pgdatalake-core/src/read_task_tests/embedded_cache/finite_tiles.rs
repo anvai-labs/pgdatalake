@@ -9,11 +9,13 @@ use crate::published_reader::{
     PublishedReadPlan, PublishedReadTile, RangeAdmission, RetainedBatch, RetainedBatchError,
     S3RequestMeter,
 };
+use futures_util::FutureExt;
 use std::future::Future;
 use std::io::{BufRead, BufReader, Error, ErrorKind, Write};
 use std::net::{TcpListener, TcpStream};
 use std::ops::Range;
 use std::pin::{pin, Pin};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Condvar, MutexGuard};
 use std::time::Instant;
 
@@ -371,30 +373,60 @@ fn begun(log: &Mutex<Vec<usize>>) -> Vec<usize> {
     tiles
 }
 
-/// Nothing of a stage is left: workers, retained output or active ranges.
+/// Every slot and byte can be taken again, and no more than that. The
+/// counters alone would not show a permit that never came back.
+pub(super) fn assert_ranges_returned(ranges: &RangeAdmission, slots: usize) {
+    let active = ranges.stats();
+    assert_eq!((active.active_requests, active.active_bytes), (0, 0));
+    let bytes = ranges.acquire(ranges.max_bytes()).now_or_never();
+    let _bytes = bytes.expect("range bytes or a slot were lost").unwrap();
+    let _slots: Vec<_> = (1..slots)
+        .map(|_| {
+            ranges
+                .acquire(0)
+                .now_or_never()
+                .expect("a range slot was lost")
+        })
+        .collect();
+    assert!(
+        ranges.acquire(0).now_or_never().is_none(),
+        "more than {slots}"
+    );
+}
+
+/// Nothing of a stage is left: workers, retained output or range permits.
+/// This changes the statistics of `ranges`, so read those first.
 fn assert_all_returned(
     host: &Host,
     width: usize,
     plan: &PublishedReadPlan,
     ranges: &RangeAdmission,
+    slots: usize,
 ) {
     // The adapter promises the credits with the result. Only the worker may
     // still be on its way back.
     let idle = mint(plan, 1).remove(0).open(ReadCancellation::default());
     let output = idle.unwrap().stats();
     assert_eq!((output.retained_batches, output.retained_bytes), (0, 0));
-    let active = ranges.stats();
-    assert_eq!((active.active_requests, active.active_bytes), (0, 0));
+    assert_ranges_returned(ranges, slots);
     until("the workers are idle", || host.workers.available() == width);
 }
 
-/// A new attempt over the same plan, with a fresh token, reads everything.
-fn assert_reads_again(host: &Host, width: usize, plan: &PublishedReadPlan) {
+/// A new attempt over the same plan, with a fresh token, reads everything
+/// and returns everything.
+fn assert_reads_again(
+    host: &Host,
+    width: usize,
+    plan: &PublishedReadPlan,
+    ranges: &RangeAdmission,
+    slots: usize,
+) {
     let token = ReadCancellation::default();
     let (stage, _) = stage(host, width, mint(plan, 1), &token, |_, tile, token| {
         read(tile, token).map(|batches| rows_of(&batches))
     });
     assert_eq!(sorted(block_on(stage).unwrap().concat()), visible());
+    assert_all_returned(host, width, plan, ranges, slots);
 }
 
 /// Every tile delivers the rows of its own files with the same requests as a
@@ -426,10 +458,15 @@ fn a_stage_reads_the_rows_and_sends_the_requests_of_the_serial_tiles() {
             expected.keys().cloned().collect::<Vec<_>>(),
             paths(0..FILES)
         );
+        // Sorted, so a request that was sent twice stands next to itself.
+        for (file, calls) in &expected {
+            assert!(calls.windows(2).all(|two| two[0] != two[1]), "{file}");
+        }
         assert_eq!(sorted(serial.concat()), visible());
 
         let meter = S3RequestMeter::default();
-        let plan = prepare(&origin, &meter, FILES, BYTE_BUDGET);
+        let ranges = RangeAdmission::new(8, 1 << 20).unwrap();
+        let plan = prepare(&origin, &meter, FILES, BYTE_BUDGET).with_range_admission(&ranges);
         let tiles = mint(&plan, max_files);
         let count = tiles.len();
         assert_eq!(count, FILES.div_ceil(max_files));
@@ -470,14 +507,13 @@ fn a_stage_reads_the_rows_and_sends_the_requests_of_the_serial_tiles() {
         // The meter counts what the client sent, a retry included, and the
         // origin what it received. Both saw each range of the serial read
         // once, answered, and nothing else.
-        let ranges = expected.values().map(Vec::len).sum::<usize>();
-        assert_eq!(origin.since(mark).len(), ranges, "{case}");
+        let calls = expected.values().map(Vec::len).sum::<usize>();
+        assert_eq!(origin.since(mark).len(), calls, "{case}");
         let mut answered = before;
-        answered.range_get.http_2xx += ranges as u64;
+        answered.range_get.http_2xx += calls as u64;
         assert_eq!(meter.snapshot(), answered, "{case}");
         drop(parts);
-        let unused = RangeAdmission::new(1, 1).unwrap();
-        assert_all_returned(&host, width, &plan, &unused);
+        assert_all_returned(&host, width, &plan, &ranges, 8);
     }
 }
 
@@ -510,6 +546,8 @@ fn a_tile_that_fails_ends_the_stage_and_returns_everything() {
             let token = ReadCancellation::default();
             let ready = Meeting::default();
             let failing = width - 1;
+            let injected = Arc::new(AtomicBool::new(false));
+            let panicking = injected.clone();
             let (stage, log) = stage(
                 &host,
                 width,
@@ -526,6 +564,7 @@ fn a_tile_that_fails_ends_the_stage_and_returns_everything() {
                         while let Some(batch) = stream.next_batch()? {
                             held.push(batch);
                         }
+                        panicking.store(true, Ordering::SeqCst);
                         panic!("injected with {} batches", held.len());
                     }
                     let batches = read(tile, token)?;
@@ -541,7 +580,7 @@ fn a_tile_that_fails_ends_the_stage_and_returns_everything() {
                 StageError::Work(VisibleReadError::Storage(StorageError::Decode(_))) => {
                     assert_eq!(fault, Fault::Damaged, "{case}");
                 }
-                StageError::Work(VisibleReadError::Storage(_)) => {
+                StageError::Work(VisibleReadError::Storage(StorageError::NotFound(_))) => {
                     assert_eq!(fault, Fault::Missing, "{case}");
                 }
                 StageError::Worker(WorkerError::Panicked) => {
@@ -549,15 +588,19 @@ fn a_tile_that_fails_ends_the_stage_and_returns_everything() {
                 }
                 _ => panic!("{case}"),
             }
+            // An assertion that fails in a job is a panic as well.
+            let injected = injected.load(Ordering::SeqCst);
+            assert_eq!(injected, fault == Fault::Panic, "{case}");
             assert!(token.is_cancelled());
-            assert_all_returned(&host, width, &plan, &ranges);
+            assert_all_returned(&host, width, &plan, &ranges, 8);
             assert_eq!(begun(&log), (0..width).collect::<Vec<_>>(), "{case}");
             assert_eq!(files_read(&origin, mark), paths(0..bad + 1), "{case}");
 
             // Objects are immutable, so the old plan may keep the bad bytes.
             origin.replace(&path(bad), good);
             drop(plan);
-            assert_reads_again(&host, width, &roomy(&origin));
+            let plan = roomy(&origin).with_range_admission(&ranges);
+            assert_reads_again(&host, width, &plan, &ranges, 8);
         }
     }
 }
@@ -586,8 +629,8 @@ fn a_stage_cancelled_before_it_starts_sends_nothing() {
     ));
     assert_eq!(begun(&log), [] as [usize; 0]);
     assert_eq!(origin.mark(), mark);
-    assert_all_returned(&host, 2, &plan, &ranges);
-    assert_reads_again(&host, 2, &plan);
+    assert_all_returned(&host, 2, &plan, &ranges, 8);
+    assert_reads_again(&host, 2, &plan, &ranges, 8);
 }
 
 /// Tile 0 has been read and tile 1 waits for an answer that does not come.
@@ -602,15 +645,15 @@ fn a_stage_stopped_during_a_request_ends_without_the_answer() {
         let host = Host::new(2);
         let mark = origin.mark();
         let (hold, held) = mpsc::channel();
-        origin.script(&path(1), Answer::Hold(hold));
+        origin.script(&path(1), Answer::HoldFor(LIMIT, hold));
         let (send, parked) = mpsc::channel();
         let send = Mutex::new(send);
         let read_first = Meeting::default();
         let token = ReadCancellation::default();
         let (stage, log) = stage(&host, 2, mint(&plan, 1), &token, move |at, tile, token| {
             if at == 1 {
-                // The origin holds an answer for ten seconds at most, so ask
-                // for it when nothing else is left to wait for.
+                // The client gives up after 30 seconds and asks again, so
+                // send this when nothing else is left to wait for.
                 read_first.wait(2);
                 read(tile, token)?;
                 panic!("the held tile ended");
@@ -641,7 +684,7 @@ fn a_stage_stopped_during_a_request_ends_without_the_answer() {
             ));
         }
         assert_eq!(active, 1);
-        assert_all_returned(&host, 2, &plan, &ranges);
+        assert_all_returned(&host, 2, &plan, &ranges, 8);
         let attempts = meter.snapshot().range_get;
         assert_eq!(attempts.unknown, unanswered + 1);
         assert_eq!(attempts.in_flight, 0);
@@ -650,7 +693,7 @@ fn a_stage_stopped_during_a_request_ends_without_the_answer() {
         assert_eq!(origin.mark(), sent, "a request followed the stop");
         assert_eq!(begun(&log), [0, 1]);
         assert_eq!(files_read(&origin, mark), paths(0..2));
-        assert_reads_again(&host, 2, &plan);
+        assert_reads_again(&host, 2, &plan, &ranges, 8);
     }
 }
 
@@ -690,11 +733,11 @@ fn a_stage_cancelled_between_tiles_begins_no_other() {
             error,
             Some(StageError::Worker(WorkerError::Cancelled))
         ));
-        assert_all_returned(&host, width, &plan, &ranges);
+        assert_all_returned(&host, width, &plan, &ranges, 8);
         assert_eq!(origin.mark(), sent, "a request followed the stop");
         assert_eq!(begun(&log), (0..width).collect::<Vec<_>>());
         assert_eq!(files_read(&origin, mark), paths(0..width));
-        assert_reads_again(&host, width, &plan);
+        assert_reads_again(&host, width, &plan, &ranges, 8);
     }
 }
 
@@ -709,7 +752,7 @@ fn a_stage_waits_for_range_slots_and_goes_on() {
     let mark = origin.mark();
     let (hold, held) = mpsc::channel();
     for file in 0..3 {
-        origin.script(&path(file), Answer::Hold(hold.clone()));
+        origin.script(&path(file), Answer::HoldFor(LIMIT, hold.clone()));
     }
     let taken = block_on(ranges.acquire(1)).unwrap();
     let apart = Meeting::default();
@@ -727,6 +770,7 @@ fn a_stage_waits_for_range_slots_and_goes_on() {
     // The second request goes out while the first is still open, and the
     // third when one of them has ended.
     let second = held.recv_timeout(LIMIT).unwrap();
+    assert_eq!(ranges.stats().active_requests, 2);
     let _ = first.send(());
     let third = held.recv_timeout(LIMIT).unwrap();
     let _ = second.send(());
@@ -737,7 +781,7 @@ fn a_stage_waits_for_range_slots_and_goes_on() {
     let stats = ranges.stats();
     assert_eq!(stats.peak_requests, 2);
     assert_eq!(stats.admitted as usize, 1 + origin.since(mark).len());
-    assert_all_returned(&host, 3, &plan, &ranges);
+    assert_all_returned(&host, 3, &plan, &ranges, 2);
 }
 
 /// The byte limit admits the largest range alone. Its owner may not starve,
@@ -763,7 +807,7 @@ fn a_stage_waits_for_range_bytes_and_goes_on() {
     let mark = origin.mark();
     let (hold, held) = mpsc::channel();
     for file in 0..3 {
-        origin.script(&path(file), Answer::Hold(hold.clone()));
+        origin.script(&path(file), Answer::HoldFor(LIMIT, hold.clone()));
     }
     let token = ReadCancellation::default();
     let (stage, _) = stage(&host, 3, mint(&plan, 1), &token, |_, tile, token| {
@@ -783,7 +827,7 @@ fn a_stage_waits_for_range_bytes_and_goes_on() {
     assert_eq!(stats.peak_bytes, largest);
     assert_eq!(stats.admitted as usize, origin.since(mark).len());
     assert_eq!(origin.since(mark).len(), serial.len());
-    assert_all_returned(&host, 3, &plan, &ranges);
+    assert_all_returned(&host, 3, &plan, &ranges, 8);
 }
 
 /// A limit that no wait can satisfy refuses instead of hanging.
@@ -807,7 +851,7 @@ fn a_stage_refuses_what_can_never_fit() {
     ));
     assert_eq!(origin.mark(), mark);
     assert_eq!(ranges.stats().admitted, 0);
-    assert_all_returned(&host, 2, &plan, &ranges);
+    assert_all_returned(&host, 2, &plan, &ranges, 1);
 
     // One batch slot, held by tile 0. Tile 1 is refused before it reads.
     let ranges = RangeAdmission::new(8, 1 << 20).unwrap();
@@ -840,7 +884,7 @@ fn a_stage_refuses_what_can_never_fit() {
     ));
     assert_eq!(begun(&log), [0, 1]);
     assert_eq!(files_read(&origin, mark), paths(0..1));
-    assert_all_returned(&host, 2, &plan, &ranges);
+    assert_all_returned(&host, 2, &plan, &ranges, 8);
 }
 
 /// Work that copies its rows and drops each batch needs one batch a worker,
@@ -859,7 +903,9 @@ fn a_stage_that_lets_go_of_its_batches_stays_within_the_output_limit() {
         });
         sizes.max().unwrap()
     };
-    let plan = prepare(&origin, &S3RequestMeter::default(), 3, 3 * largest);
+    let ranges = RangeAdmission::new(8, 1 << 20).unwrap();
+    let plan =
+        prepare(&origin, &S3RequestMeter::default(), 3, 3 * largest).with_range_admission(&ranges);
     let host = Host::new(3);
     let full = Meeting::default();
     let token = ReadCancellation::default();
@@ -880,6 +926,5 @@ fn a_stage_that_lets_go_of_its_batches_stays_within_the_output_limit() {
     assert!(peak > largest && peak <= 3 * largest, "{peak} {largest}");
     let rows = parts.into_iter().flat_map(|part| part.0);
     assert_eq!(sorted(rows.collect()), visible());
-    let unused = RangeAdmission::new(1, 1).unwrap();
-    assert_all_returned(&host, 3, &plan, &unused);
+    assert_all_returned(&host, 3, &plan, &ranges, 8);
 }

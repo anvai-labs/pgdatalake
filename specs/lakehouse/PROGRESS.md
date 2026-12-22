@@ -24,8 +24,13 @@ Executing units and the Reader and Writer split remain open.
 
 2026-12-22 · [06h F6 finite work](modules/06h-lake-io-frame.md#f6-finite-work-in-a-rust-host-2026-12-21)
 has one shared adapter over `ctrlstep-graph` 0.0.3, tested in both build
-profiles. It replaces an external fixture that CI did not run. ProximaDB
-adoption, use on storage reads and performance qualification remain open.
+profiles. It replaces an external fixture that CI did not run. With the
+default features, tests also run it over the
+[tiles of a pinned table](../../src/backend/access/lakehouse/core/pgdatalake-core/src/read_task_tests/embedded_cache/finite_tiles.rs)
+and over
+[recorded opens](../../src/backend/access/lakehouse/core/pgdatalake-core/src/read_task_tests/embedded_cache/recorded_sessions.rs),
+against a loopback origin. No host uses it on storage reads yet. ProximaDB
+adoption and performance qualification remain open.
 
 ## Recorded Reader worker admission
 

@@ -1021,5 +1021,6 @@ the Reader's default features. They use in-memory inputs.
 run the adapter over the tiles of one pinned table with deletes, against a
 loopback origin that records each request. They cover rows and requests
 equal to a serial read, a failed tile, cancellation and limits that are too
-small. They run with the default features only. Engine adoption and
+small. A [recorded-open test](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/read_task_tests/embedded_cache/recorded_sessions.rs)
+covers the stream limit. They run with the default features only. Engine adoption and
 performance qualification remain separate.

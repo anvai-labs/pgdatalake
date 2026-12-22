@@ -607,24 +607,27 @@ fn reserved_worker_closes_a_held_recorded_read_and_reopens() {
 
 /// Each range is one recorded open. Two streams serve four opens on two
 /// workers. With a single one the second open is refused before it sends
-/// anything, and the first gives its stream and its batch back. So do both
-/// when the work of one panics with its stream open.
+/// anything, and the first gives its stream, its batch and its range permits
+/// back. So do both when the work of one panics with its stream open.
 #[test]
 fn a_finite_stage_of_recorded_opens_keeps_the_stream_limit() {
     use crate::published_reader::{
         finite::{run_finite, StageError},
         workers::{tests::Host, WorkerError},
-        ReaderAdmission,
+        RangeAdmission, ReaderAdmission,
     };
     use crate::read_task_tests::embedded_cache::finite_tiles::{
-        block_on, one_request_per_connection, until, until_cancelled, Meeting,
+        assert_ranges_returned, block_on, one_request_per_connection, until, until_cancelled,
+        Meeting,
     };
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::Arc;
 
     let host = Host::new(2);
     for (streams, panics) in [(2, false), (1, false), (2, true)] {
         let mut f = verified_fixture(false, 1 << 20);
-        let pool = ReaderAdmission::new(streams, 2, BYTE_BUDGET);
+        let ranges = RangeAdmission::new(8, 1 << 20).unwrap();
+        let pool = ReaderAdmission::new(streams, 2, BYTE_BUDGET).with_range_admission(&ranges);
         f.admission = Some(pool.clone());
         one_request_per_connection(&mut f.origin);
         // The evidence names the endpoint, which has just changed.
@@ -634,6 +637,8 @@ fn a_finite_stage_of_recorded_opens_keeps_the_stream_limit() {
         let meters: Arc<Vec<_>> = Arc::new((0..4).map(|_| S3RequestMeter::default()).collect());
         let used = meters.clone();
         let both = Meeting::default();
+        let injected = Arc::new(AtomicBool::new(false));
+        let panicking = injected.clone();
         let token = ReadCancellation::default();
         let group = host.workers.try_reserve(2).unwrap();
         let stage = run_finite(
@@ -656,7 +661,10 @@ fn a_finite_stage_of_recorded_opens_keeps_the_stream_limit() {
                                 // Both have counted before either may close.
                                 both.wait(4);
                             }
-                            assert!(!(panics && range.start == 1), "injected");
+                            if panics && range.start == 1 {
+                                panicking.store(true, Ordering::SeqCst);
+                                panic!("injected");
+                            }
                             if streams == 1 || panics {
                                 until_cancelled(token);
                             }
@@ -672,6 +680,8 @@ fn a_finite_stage_of_recorded_opens_keeps_the_stream_limit() {
             },
         );
         let result = block_on(stage);
+        // An assertion that fails in a job is a panic as well.
+        assert_eq!(injected.load(Ordering::SeqCst), panics);
         if panics {
             assert!(matches!(
                 result,
@@ -691,6 +701,8 @@ fn a_finite_stage_of_recorded_opens_keeps_the_stream_limit() {
         }
         assert_eq!(pool.active_streams(), 0);
         assert_eq!((pool.retained_batches(), pool.retained_bytes()), (0, 0));
+        assert!(ranges.stats().admitted > 0);
+        assert_ranges_returned(&ranges, 8);
         until("the workers are idle", || host.workers.available() == 2);
     }
 }
