@@ -52,6 +52,13 @@ Use **Anvai Lake** for the product, **AnvaiOps** for the company and **pgdatalak
 
 ## 2. How much of PostgreSQL is forked?
 
+*(Amended 2026-12-22: the stock package is the primary product. Managed
+tables are to install on stock PostgreSQL 19 with identity and per-table
+options held by explicit attachment in place of table options, and the fork
+carries native syntax and the patches proposed upstream. The table below
+records the dependencies that work removes.
+[Release trains](12-roadmap.md#release-trains))*
+
 The original PR #30/#36 footprint below describes an **extension-first, source-patched PostgreSQL distribution**. At #45 the non-lakehouse production source/header delta remains 20 files and +609/−42 against the same upstream ancestor. Against the common base `207b5293b8d`, the implementation under `src/backend/access/lakehouse/` is 69 changed files and roughly 27.4k inserted lines, including dependency, build and test-fixture material. Outside it and outside `src/test/`, 20 production source/header/build files under `src/` change by **+609/−42** after excluding patch rejects. The whole diff also includes docs, workflows and related tooling. Four tracked `.rej` files are patch debris and should be removed in the branch cleanup after convergence. Count locked dependency lines and generated/fixture artifacts separately when measuring fork maintenance.
 
 | Surface | Current dependency | Packaging direction |
@@ -120,3 +127,5 @@ Store a receipt after each slice and milestone with candidate SHA, PostgreSQL ve
 ## Superseded
 
 2026-12-17 · A latency claim required p95/p99. RULES §10 caps timing runs at three samples per arm, which support no percentile; p95/p99 now apply to operational distributions only.
+
+2026-12-22 · The managed TableAM shipped only as a versioned PostgreSQL distribution, with a stock-compatible variant to prototype. The stock package is now the primary product and the managed TableAM is to install on stock PostgreSQL 19.
