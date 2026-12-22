@@ -419,9 +419,11 @@ A superseded section is one whose heading begins with `Superseded`, after an
 optional section number (`## Superseded`, `## 9. Superseded · 2026-12-13`); it
 runs to the next heading of the same or a higher level. An inline note opens
 with `*(Superseded` and its date on the same line (`*(Superseded 2026-12-17:
-…)*`) and closes with `)*`, before a blank line or a line that may start another
-block: a heading, fence, comment, list item, quote, break or table. A note does
-not open in a heading, in a fenced code block or on a line indented four columns.
+…)*`) and closes with `)*`. Each further line of a note starts with a word, a
+number, a link, inline code or punctuation that starts no other block, so a note
+ends with its paragraph; in a table it may cover the cells and rows up to `)*`.
+A note does not open in a heading, in a fenced code block or on a line indented
+four columns.
 
 A spec cites a repository path only where the path exists in the tree, and
 so must each of its relative links. This holds for the Markdown files under
@@ -436,14 +438,14 @@ Write what it can read:
 
 - spaces and tabs as the only whitespace on a line, without control characters
   or a byte order mark;
-- in a superseded section, no indented heading, and a blank line above a run of
-  hyphens or equals signs, which may otherwise be a heading's underline;
+- in a superseded section, no indented or HTML heading, and a blank line above a
+  run of hyphens or equals signs, which may otherwise be a heading's underline;
 - each link and each definition on one line, with a plain target: letters,
   digits and the punctuation of a path or URL, without spaces, parentheses,
   backslashes or angle brackets. A title stands in double quotes;
 - a link in Markdown, not as an HTML `href` or `src` attribute;
 - code that holds a bracket pair and then `(` or a colon in a fenced block;
-- no footnote definitions, setext headings, carriage returns or HTML blocks
+- no setext headings, carriage returns or HTML blocks
   other than comments, and each heading, fence, comment and block quote at
   column 0. The check refuses what it finds of these and names the line.
 

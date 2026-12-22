@@ -33,10 +33,9 @@ or refuse too much, which the author sees.
   1,140. It refused 34,132 of them, the previous reader 15,799. Over 14 other
   generators of 3,000 documents each, every miss was in superseded text.
 - On 600,000 random documents rich in superseded sections and notes, with
-  their extents taken from the rendered HTML, three reads differ. In each the
-  link lies inside the note's own marks. The first head of this change missed
-  364 in 100,000, which its review found.
-- The check is 267 lines instead of 1,257.
+  their extents taken from the rendered HTML, two reads differ. In both the
+  link is in a footnote written in a superseded section.
+- The check is 272 lines instead of 1,257.
 
 ### Trade-offs
 
@@ -44,8 +43,11 @@ or refuse too much, which the author sees.
    fenced block or reword it.
 2. Targets are plain: no angle brackets, parentheses, spaces or backslashes.
 3. What is superseded is defined on the source text, not on the rendered
-   page. Where a line may end that text and the check cannot tell, it refuses
-   the line. This exemption and fenced
+   page. Both extents close by construction, not by a list of bad shapes. A
+   further line of a note must start as no Markdown block does. Markdown has
+   three kinds of heading, and in a superseded section the check refuses a
+   line that may be one it does not read. One note in RULES moved two columns
+   left for this; it renders the same. This exemption and fenced
    code, for links, are the only text left out. Headings and fences still
    come from the shared block reader, which refuses what it cannot tell.
 4. Change the check again only for a dead link that passes silently outside

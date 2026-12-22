@@ -308,7 +308,9 @@ class SpecPathsTest(unittest.TestCase):
     def test_a_note_that_does_not_close_in_its_text_is_refused(self):
         for end in ("", "\n\nLater )*", "\n```\n)*\n```", "\n## Next )*", "\n<!-- c )* -->",
                     "\n```\nx\n```\nlater )*", "\n## Next\nlater )*",
-                    "\n> later )*", "\n- later )*", "\n  2. later )*", "\n***\nlater )*", "\n    # x )*",
+                    "\n> later )*", "\n- later )*", "\n  2. later )*", "\n2.\nlater )*",
+                    "\n***\nlater )*", "\n    # x )*", "\n    ```\nlater )*", "\n    ~~~\nlater )*",
+                    "\n    <!-- c -->\nlater )*", "\n[^1]: later.md )*",
                     "\n---|:--\nlater )*"):
             with self.subTest(end=end):
                 self.setUp()
@@ -320,16 +322,25 @@ class SpecPathsTest(unittest.TestCase):
                      "a superseded note does not close")
 
     def test_a_note_that_may_open_in_indented_code_is_refused(self):
-        for indent in ("    ", "\t", "  \t"):
-            with self.subTest(indent=indent):
+        for start in ("    ", "\t", "  \t", "-     ", ">\t", "    See "):
+            with self.subTest(start=start):
                 self.setUp()
-                self.refused(f"{indent}*(Superseded 2026-12-17: x\n[a](gone.md))*", 5,
-                             "a superseded note opens on a line indented four columns")
+                self.refused(f"{start}*(Superseded 2026-12-17: x\n[a](gone.md))*", 5,
+                             "a superseded note opens after four columns of indentation")
+
+    def test_a_note_runs_over_lines_that_continue_its_paragraph(self):
+        for line in ("old", "é", "2 a", "2.5 a", "`a`", "**a** b", "*a* b", "[a](old.md)", "(a)",
+                     "\"a\"", "/a", ".a", "— a", "“a”", "§5", "→ a", "        a"):
+            with self.subTest(line=line):
+                self.setUp()
+                result = self.other(f"*(Superseded 2026-12-17: a\n{line} src/gone/a.c\n)* src/gone/b.c")
+                self.assertEqual(self.problems(result), [self.cited("src/gone/b.c", 7)])
 
     def test_what_may_end_a_superseded_section_is_refused(self):
         for body, number in (("- item\n\n    ## Live", 9), ("- item\n\n\t## Live", 9), ("1.  a\n    - # Live", 8),
                              ("The count was\n14. It rose.\n---", 9),
-                             ("The count was\n14. It rose.\n===", 9), ("- a\n  ===", 8), ("- a\n-", 8)):
+                             ("The count was\n14. It rose.\n===", 9), ("- a\n  ===", 8), ("- a\n-", 8), ("x <h2>Live</h2>", 7),
+                             ("- a\n\n    <H1 id=x>Live</H1>", 9)):
             with self.subTest(body=body):
                 self.setUp()
                 self.refused(f"## Superseded\n\n{body}\n\n[gone](gone.md)", number, "")

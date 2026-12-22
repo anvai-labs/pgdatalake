@@ -62,13 +62,18 @@ OTHER_SITE = re.compile(r"https?://|mailto:", re.IGNORECASE)
 # Whitespace other than a space or a tab, a control character and a byte order mark, which
 # Markdown, HTML and Python do not read alike.
 UNUSUAL = re.compile(r"[^\S \t]|[\x00-\x08\x0e-\x1f\x7f\ufeff]")
-INDENTED = re.compile(r" {4}| {0,3}\t")
-# What could end exempt text where markdown_blocks reads plain text, whatever its indentation:
-# a heading, a run of "-" or "=", and in a note also a list item, a quote, a break or a table.
+# Markdown has three kinds of heading: "#", an underline of "-" or "=", and HTML. In a
+# superseded section, a line that may be one where markdown_blocks reads text is refused.
 MARKERS = r"[ \t]*(?:(?:>|[-+*]|[0-9]{1,9}[.)])[ \t]+|>)*"
-MAY_BE_HEADING = re.compile(MARKERS + r"#{1,6}(?:[ \t]|$)")
+MAY_BE_HEADING = re.compile(MARKERS + r"#{1,6}(?:[ \t]|$)|.*<h[1-6]", re.IGNORECASE)
 UNDERLINE = re.compile(r"[ \t>]*(?:-+|=+)[ \t]*$")
-MAY_START_BLOCK = re.compile(r"[ \t]*(?:>|#{1,6}(?:[ \t]|$)|(?:[-+*]|[0-9]{1,9}[.)])(?:[ \t]|$)|[-=*_:| \t]+$)")
+# The line on which a note opens may be code: four columns stand before or among its markers.
+MAY_BE_CODE = re.compile(r"[ \t>*+.)0-9-]*(?: {4}|\t)")
+# How each further line of a note starts, whatever its indentation: as no Markdown block does
+# (a heading, fence, HTML, comment, list item, quote, break, table, underline or footnote). So
+# it continues the paragraph the note is in.
+CONTINUES = re.compile(r"[ \t]*(?:[^\W\d_]|[0-9](?![0-9]*[.)](?:[ \t]|$))|`(?!``)|[*_]{1,2}[^\W_]"
+                       r"|\[(?!.*\]:)|[]()\"'/.,;$@&%\u00a7\u2013\u2014\u2018-\u201d\u2026\u2192])")
 # The conventions of RULES section 7: a superseded section's heading begins with
 # "Superseded" after an optional section number, and a superseded note opens
 # with "*(Superseded" and its date on the same line, unless a backslash escapes it.
@@ -118,20 +123,20 @@ def tracked(root):
 
 def without_notes(blocks):
     """Yield (line, its text with each superseded note blanked). A note is refused when it does
-    not close before a blank line, another kind of line or one that may start a block."""
+    not close before a line that may not continue its paragraph."""
     opened = None                          # the line on which the note being read opened
     for line in blocks:
         text, at = line.text, 0
-        if opened and (line.kind != "text" or markdown_blocks.blank(text) or MAY_START_BLOCK.match(text)):
+        if opened and not CONTINUES.match(text):
             break
         while line.kind == "text":
             if not opened:
                 note = NOTE.search(text, at)
                 if note is None:
                     break
-                if INDENTED.match(line.text):
-                    raise CannotRun(f"line {line.number}: a superseded note opens on a line indented four "
-                                    "columns, which may be code; indent the note less")
+                if MAY_BE_CODE.match(line.text):
+                    raise CannotRun(f"line {line.number}: a superseded note opens after four columns "
+                                    "of indentation, which may be code; indent the note less")
                 opened, at = line.number, note.start()
             end = text.find(")*", at)
             stop = len(text) if end < 0 else end + 2
@@ -142,7 +147,7 @@ def without_notes(blocks):
         yield line, text
     if opened:
         raise CannotRun(f"line {opened}: a superseded note does not close; end it with )* before "
-                        "a blank line or a line that may start another block")
+                        "a blank line, and start each of its lines with a word")
 
 
 def link_targets(line, text, openers):
