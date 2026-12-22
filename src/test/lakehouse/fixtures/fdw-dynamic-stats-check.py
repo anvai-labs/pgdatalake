@@ -238,6 +238,8 @@ def main():
                         SERVER p OPTIONS (table '{ns}.wide');
                     CREATE FOREIGN TABLE pdim (item_sk bigint, label varchar)
                         SERVER p OPTIONS (table '{ns}.dim');
+                    CREATE FOREIGN TABLE pgone (k bigint)
+                        SERVER p OPTIONS (table '{ns}.gone');
                     CREATE SERVER dead FOREIGN DATA WRAPPER lh OPTIONS
                         (endpoint 'http://localhost:1/catalog', warehouse 'smoke',
                          s3_endpoint '{S3}');
@@ -577,19 +579,32 @@ def main():
                         (RECORDED, join, None)):
                     logged, stderr = catalog_batch_logged(name, settings, query)
                     assert logged == expected, (settings, query, logged, stderr[-2000:])
-                # A table a level already walked is answered from the cycle's
-                # memo at the next level: the scalar subquery's level batches
-                # both tables, the outer level names neither, and planning
-                # costs what the plain join costs.
-                memo_sql = ("SELECT p.k, (SELECT count(*) FROM pwide q JOIN pdim e ON e.item_sk = q.n) "
-                            "FROM pwide p JOIN pdim ON pdim.item_sk = p.n")
-                logged, stderr = catalog_batch_logged(name, "", memo_sql)
+                # A scalar subquery over the outer join's tables: its level
+                # batches both, and planning costs what the plain join costs.
+                twice_sql = ("SELECT p.k, (SELECT count(*) FROM pwide q JOIN pdim e ON e.item_sk = q.n) "
+                             "FROM pwide p JOIN pdim ON pdim.item_sk = p.n")
+                logged, stderr = catalog_batch_logged(name, "", twice_sql)
                 assert logged == (2, 2), (logged, stderr[-2000:])
                 catalog_requests.clear()
                 object_requests.clear()
-                plan(name, DYNAMIC, memo_sql)
+                plan(name, DYNAMIC, twice_sql)
                 assert (len(catalog_requests), len(object_requests)) == two_tables, \
                     (catalog_requests, object_requests, two_tables)
+                # A table whose walk failed at one level (pgone is not in the
+                # catalog) is held by the cycle's memo: the next level does not
+                # name it again, so it sends no second batch, and planning
+                # costs exactly what it costs one lookup at a time.
+                gone_sql = ("SELECT p.k, (SELECT count(*) FROM pgone g JOIN pdim e ON e.item_sk = g.k) "
+                            "FROM pgone q JOIN pwide p ON p.n = q.k")
+                logged, stderr = catalog_batch_logged(name, "", gone_sql)
+                assert logged == (1, 2), (logged, stderr[-2000:])
+                gone_ledgers = []
+                for setting in ("SET lakehouse.catalog_concurrency = 1; ", ""):
+                    catalog_requests.clear()
+                    object_requests.clear()
+                    plan(name, DYNAMIC + setting, gone_sql)
+                    gone_ledgers.append((len(catalog_requests), len(object_requests)))
+                assert gone_ledgers[0] == gone_ledgers[1], gone_ledgers
                 # Constraint exclusion caches into the planner's structures: a
                 # level named for a batch must not leave that cache in memory
                 # the batch frees (a directly named partition, and a CHECK that
