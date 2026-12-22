@@ -10,11 +10,13 @@ use object_store::ObjectStore;
 #[cfg(feature = "host-integration")]
 use object_store::PutPayload;
 
-use crate::catalog::metadata::TableMetadata;
-use crate::parquet::{GroupReadPolicy, ReadWindowGrowth};
+use anvai_io_contracts::{metadata::TableMetadata, read_policy::ReadWindowGrowth};
+use anvai_io_plan::parquet::{groups::GroupPolicy as GroupReadPolicy, projection::DecodeBatchRows};
+
 use crate::range_admission::{RangeAdmission, RangePermit};
 use crate::read_profile::{measure, Timer};
 
+pub(crate) mod identity;
 #[cfg(feature = "host-integration")]
 mod immutable;
 #[cfg(all(test, feature = "host-integration"))]
@@ -423,7 +425,7 @@ pub struct StorageIo {
     pub(crate) group_read_policy: GroupReadPolicy,
     pub(crate) parallel_small_ranges: bool,
     pub(crate) range_prefetch_concurrency: usize,
-    pub(crate) decode_batch_rows: crate::parquet::DecodeBatchRows,
+    pub(crate) decode_batch_rows: DecodeBatchRows,
     pub(crate) read_window_growth: ReadWindowGrowth,
     /// The length the manifest declares for the object this handle opens,
     /// when the scan trusts it (spec 23 §5). A Parquet footer is then read
@@ -431,13 +433,13 @@ pub struct StorageIo {
     declared_len: Option<u64>,
     /// Kept separate from metadata admission. Only static scoped S3 can
     /// use the direct recorded-run cache after host enrollment checks.
-    pub(crate) scoped_data_authority: Option<crate::reuse::store::Authority>,
+    pub(crate) scoped_data_authority: Option<identity::Authority>,
     pub(crate) data_lease: Option<std::sync::Arc<crate::reuse::ranges::Lease>>,
     /// The principal an unbound S3 handle was opened for (spec 23 §6): what
     /// the metadata store's entries are keyed by. A bound read's handles
     /// carry none: its objects are admitted by the read's root and never
     /// reach the store. Neither do local and `http` handles.
-    authority: Option<crate::reuse::store::Authority>,
+    authority: Option<identity::Authority>,
 }
 
 /// Process-local storage-operation counters for serial diagnostics.
@@ -735,7 +737,7 @@ impl StorageIo {
         // the endpoint, region and keys it was opened with, and its bucket.
         let authority = match (loc, scoped) {
             (Location::S3 { bucket, .. }, false) => {
-                s3.map(|s3| crate::reuse::store::Authority::s3(bucket, s3))
+                s3.map(|s3| identity::Authority::s3(bucket, s3))
             }
             _ => None,
         };
@@ -751,7 +753,7 @@ impl StorageIo {
         if let (true, Location::S3 { bucket, .. }, Some(options)) =
             (scoped && static_grant, loc, s3)
         {
-            io.scoped_data_authority = Some(crate::reuse::store::Authority::s3(bucket, options));
+            io.scoped_data_authority = Some(identity::Authority::s3(bucket, options));
         }
         #[cfg(feature = "host-integration")]
         {
@@ -763,7 +765,7 @@ impl StorageIo {
     fn from_store(
         store: Box<dyn ObjectStore>,
         scope: &str,
-        authority: Option<crate::reuse::store::Authority>,
+        authority: Option<identity::Authority>,
         scope_guard: Option<std::sync::Arc<crate::cache::ScopeGuard>>,
     ) -> Self {
         Self {
@@ -778,7 +780,7 @@ impl StorageIo {
             continued_file: false,
             parallel_small_ranges: false,
             range_prefetch_concurrency: 1,
-            decode_batch_rows: crate::parquet::DecodeBatchRows::default(),
+            decode_batch_rows: DecodeBatchRows::default(),
             // Raw COW and rewrite handles have no host interrupt context.
             // Keep their speculative I/O opt-in; published requests inherit
             // the shared default at their public entry points instead.
@@ -792,7 +794,7 @@ impl StorageIo {
 
     /// The principal this handle was opened for, when it is one the metadata
     /// store keeps entries under (spec 23 §6).
-    pub(crate) fn reuse_authority(&self) -> Option<&crate::reuse::store::Authority> {
+    pub(crate) fn reuse_authority(&self) -> Option<&identity::Authority> {
         self.authority.as_ref()
     }
 
@@ -838,7 +840,7 @@ impl StorageIo {
     /// `bucket` and `s3` would carry.
     #[cfg(all(test, feature = "host-integration"))]
     pub(crate) fn test_with_authority(mut self, bucket: &str, s3: &S3Options) -> Self {
-        self.authority = Some(crate::reuse::store::Authority::s3(bucket, s3));
+        self.authority = Some(identity::Authority::s3(bucket, s3));
         self
     }
 
@@ -1728,7 +1730,7 @@ mod tests {
             continued_file: false,
             parallel_small_ranges: false,
             range_prefetch_concurrency: 1,
-            decode_batch_rows: crate::parquet::DecodeBatchRows::default(),
+            decode_batch_rows: DecodeBatchRows::default(),
             read_window_growth: ReadWindowGrowth::Off,
             declared_len: None,
             data_lease: None,
@@ -2016,11 +2018,10 @@ mod tests {
         let fetched = io
             .get_bytes("metadata/00000-x.metadata.json")
             .expect("fetch");
-        let md: crate::catalog::metadata::TableMetadata =
-            serde_json::from_slice(&fetched).expect("parse fetched metadata");
+        let md: TableMetadata = serde_json::from_slice(&fetched).expect("parse fetched metadata");
         assert_eq!(
             md.format_version,
-            crate::catalog::metadata::FormatVersion::V2
+            anvai_io_contracts::metadata::FormatVersion::V2
         );
     }
 
@@ -2054,7 +2055,7 @@ mod tests {
         let md = fetch_metadata(&io, "metadata/00000.gz.metadata.json").unwrap();
         assert_eq!(
             md.format_version,
-            crate::catalog::metadata::FormatVersion::V3
+            anvai_io_contracts::metadata::FormatVersion::V3
         );
     }
 

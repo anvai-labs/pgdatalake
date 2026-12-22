@@ -1,14 +1,14 @@
 //! Checked preferences for language bindings and same-build worker assignments.
 //! The ordinary Rust builder remains permissive. Only the controller boundary
 //! rejects requests that the reader would have to clamp or ignore.
-use anvai_io_plan::parquet::groups::{MAX_GAP, OFF};
+use anvai_io_contracts::read_policy::{ReadWindowGrowth, RANGE_PREFETCH_MAX};
+use anvai_io_plan::parquet::{
+    groups::{MAX_GAP, OFF},
+    projection::DecodeBatchRows,
+};
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{json, Value};
 
-use crate::parquet::{
-    DecodeBatchRows, ReadWindowGrowth, PG_DATALAKE_BATCH_ROWS_DEFAULT, PG_DATALAKE_BATCH_ROWS_MAX,
-    PG_DATALAKE_RANGE_PREFETCH_MAX,
-};
 use crate::read_policy::ReadPreferences;
 
 const VERSION: u8 = 1;
@@ -23,7 +23,7 @@ impl TryFrom<ReadPreferences> for ReadProfileV1 {
     type Error = &'static str;
     fn try_from(p: ReadPreferences) -> Result<Self, Self::Error> {
         if p.range_prefetch_concurrency
-            .is_some_and(|v| !(1..=PG_DATALAKE_RANGE_PREFETCH_MAX).contains(&v))
+            .is_some_and(|v| !(1..=RANGE_PREFETCH_MAX).contains(&v))
         {
             return Err("range_prefetch_concurrency outside the reader limits");
         }
@@ -84,10 +84,10 @@ impl ReadProfileV1 {
             "defaults":Self::default().resolved(true),
             "fields":{
                 "window_growth":{"values":[Off,On,Auto,Budgeted,Bulk]},
-                "decode_batch_rows":{"unit":"rows","min":PG_DATALAKE_BATCH_ROWS_DEFAULT,"max":PG_DATALAKE_BATCH_ROWS_MAX},
+                "decode_batch_rows":{"unit":"rows","min":DecodeBatchRows::MIN,"max":DecodeBatchRows::MAX},
                 "coalescing":{"values":[false,true],"inherit":"bulk"},
                 "parallel_small_ranges":{"values":[false,true]},
-                "range_prefetch_concurrency":{"unit":"requests","min":1,"max":PG_DATALAKE_RANGE_PREFETCH_MAX},
+                "range_prefetch_concurrency":{"unit":"requests","min":1,"max":RANGE_PREFETCH_MAX},
                 "group_gap_bytes":{"unit":"bytes","min":0,"max":MAX_GAP},
                 "whole_group_threshold_bps":{"unit":"basis_points","min":0,"max":OFF,"off":OFF},
             }
