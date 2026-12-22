@@ -2039,15 +2039,23 @@ Exact funding returns on EOF, early discard or terminal decode error.
 This covers the deque's requested storage only. Account for its overlap
 with the group index list during reader construction.
 
-### Fund numeric initial defaults on a helper
+### Fund initial defaults on a helper
 
 When a funded helper [augments a batch](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/parquet.rs)
-with an absent field's numeric initial default, check the typed vector
-layout and reserve local execution credit before allocation. Count
-physical rows before deletes, including private equality keys. Use four
-bytes per Int32 or Float32 value and eight per Int64 or Float64 value.
-Build the aligned Arrow values directly without a temporary vector of
-optional values. Repeated projections share the same missing field.
+with an absent field's initial default, check the buffer layouts and
+reserve local execution credit before allocation. Count physical rows
+before deletes, including private equality keys. Build the Arrow buffers
+directly without a temporary vector of optional values or a validity
+bitmap. Repeated projections share the same missing field.
+
+* Use four bytes per Int32 or Float32 value and eight per Int64 or
+  Float64 value. Preserve native alignment.
+* Pack Boolean values into one bit per row, rounding up to whole bytes.
+  Clear unused bits in the last byte.
+* For UTF-8, reserve the repeated payload in bytes plus one signed
+  32-bit offset per row and a final offset, including for empty strings.
+  Reject a payload exceeding the Arrow offset range. The offset buffer
+  and payload share a single reservation until both are released.
 
 The [buffer owner](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/retained_batch/payload.rs)
 keeps the debit through the last clone or slice, including after worker
@@ -2056,10 +2064,31 @@ Detached queue copies still need their own simultaneous funding.
 
 The [helper tests](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/parquet/helper_view_tests.rs)
 require 16 bytes for two Int64 rows and another eight for a private
-Int32 delete key. Each case refuses one byte short. This covers numeric
-value storage only. Boolean, text and all-null arrays, metadata and
-decoder scratch need separate bounds. Real funded helper plans remain
-ineligible.
+Int32 delete key. Nine Boolean rows require two bytes. Two copies of
+`été` require ten payload bytes and twelve offset bytes. Each case
+refuses one byte short.
+
+### Fund typed null columns on a helper
+
+If an absent field reads as null, reserve the complete Arrow buffer
+layout before building the column. Use the same local credit and shared
+buffer ownership as initial defaults. Each typed column needs one
+validity bit per physical row, rounded up to whole bytes. Include
+private equality keys before applying deletes.
+
+* Reserve the full fixed-width values, including decimal and UUID
+  storage. Boolean values need a second, separately rounded bitmap.
+* UTF-8 and binary arrays need one zero offset per row plus a final
+  offset, even with zero rows. Reserve four bytes per offset or eight
+  for large offsets. The payload is empty.
+
+Follow Arrow 60.1's exact-length aligned zeroed allocations. Check
+alignment and layout overflow before allocating. Two Int64 rows take
+17 bytes and two UTF-8 rows take 13. The last slice, values buffer or
+validity bitmap keeps the debit after worker exit. A funded helper
+declines layouts with unbounded child storage. Ordinary readers retain
+their existing Arrow constructor. Metadata and decoder scratch still
+need separate bounds. Real funded helper plans remain ineligible.
 
 ### Fund row-group indices on a helper
 
@@ -2108,6 +2137,70 @@ accounts for requested vector storage only. The budgeted path disables
 touching-pair prefetch and continued groups. Their storage, footer
 metadata, Arrow buffers, other decoder scratch and plans remain outside
 this proof. Helper admission and read policies stay unchanged.
+
+### Reserve the temporary Parquet read set on a helper
+
+The [projected reader](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/parquet.rs)
+borrows names from the projection and equality-delete keys while it
+resolves fields. For each distinct matched name it keeps one reference
+and one file ordinal. A root has only one logical name. The number of
+slots therefore cannot exceed either the number of roots or the total
+number of requested columns, including every private key occurrence.
+
+A funded helper takes the smaller capacity, checks both vector layouts
+and their sum, and reserves that storage before allocating either vector.
+Stop counting keys once the root count is reached. Other callers skip
+this count. The debit overlaps the window, chunk and group maps and the
+retained projection. After resolving the output and delete indices, drop
+both temporary vectors before returning their credit. Cleanup on a failed
+lookup or unwind follows the same order.
+
+One byte short prevents lookup of a private key. Exact funding reaches
+the original missing-field error and restores the full balance. Cursor
+and worker tests cover duplicate outputs, repeated private keys, partial
+resolution, cancellation and the final credit available at open.
+
+### Reuse or reserve physical projection roots on a helper
+
+The [Parquet reader](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/parquet.rs)
+needs file order for its physical projection and read order for pruning
+and mapping names to batch positions. On a funded helper, strictly
+increasing matched ordinals already supply both orders. Transfer the
+read-set vector into the physical projection under its existing debit.
+Empty and single-root lists qualify too.
+
+Otherwise reserve the byte length of the matched ordinal slice before
+copying it into a vector of that length. Sort and deduplicate the copy
+in place. Repeated names and absent fields contribute no extra entries.
+Retain both vectors through the augmented schema and final equality-key
+rank lookup. Release the physical vector before refunding its credit.
+
+The cursor test compares both orders with a repeated output and a missing
+field. The reordered case refuses one byte short. File order succeeds
+without credit for a copy. Worker and private-key tests cover an internal
+root preceding an output root.
+
+### Fund the Parquet leaf mask on a helper
+
+After checking every group for external column chunks, a funded helper
+uses the sorted physical roots directly. Selecting every root uses
+`ProjectionMask::all()` with no mask allocation. For a partial or empty
+projection, use `ProjectionMask::leaves` and test each leaf's root against
+the sorted list. This avoids a temporary root mask. Parquet 60.1 stores
+one Boolean per physical leaf, including leaves of omitted nested roots.
+Check the vector layout and reserve the full length before construction.
+
+Hold the debit through chunk planning, pruning and synchronous reader
+construction. The reader borrows the mask during build and retains no
+copy. Budgeted reads skip the coalescing and continued-group paths that
+clone the mask. Recheck these lifetimes when changing decoder selection
+or upgrading Parquet.
+
+The cursor test omits a 32-leaf struct and reads the last primitive
+leaf. One byte short refuses the open. Exact credit reads the expected
+value and refunds the mask at open. Empty projections also release the
+mask before returning. Logical schema lookup, absent-field metadata
+and plan copies still require independent bounds. Eligibility is unchanged.
 
 ### Decision evidence
 

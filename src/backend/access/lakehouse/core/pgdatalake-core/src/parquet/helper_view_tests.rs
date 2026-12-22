@@ -198,6 +198,16 @@ fn helper_live_index_requires_credit_before_zero_column_output() {
 }
 
 fn numeric_defaults(private_key: bool) -> ParquetRows {
+    projected_default(
+        super::Absence::Default(
+            arrow::datatypes::DataType::Int64,
+            super::CellValue::Int64(-7),
+        ),
+        private_key,
+    )
+}
+
+fn projected_default(default: super::Absence, private_key: bool) -> ParquetRows {
     use super::{Absence, CellValue, EqDeleteMatch};
     use arrow::datatypes::{DataType, Field, Schema};
     use arrow::record_batch::RecordBatchOptions;
@@ -214,8 +224,8 @@ fn numeric_defaults(private_key: bool) -> ParquetRows {
     rows.column_names = vec!["x".into(), "x".into()];
     rows.column_indices = vec![0, 0];
     rows.projection_len = 2;
-    rows.absent_as = vec![Absence::Default(DataType::Int64, CellValue::Int64(-7))];
-    let mut fields = vec![Field::new("x", DataType::Int64, true)];
+    let mut fields = vec![Field::new("x", default.data_type().clone(), true)];
+    rows.absent_as = vec![default];
     if private_key {
         fields.push(Field::new("key", DataType::Int32, true));
         rows.absent_as
@@ -342,4 +352,308 @@ fn helper_numeric_default_outlives_the_worker() {
     );
     drop(slice);
     assert_eq!(credit.free(), total);
+}
+
+#[test]
+fn helper_literal_boolean_bitmap_counts_partial_bytes() {
+    use super::{Absence, CellValue};
+    use arrow::array::BooleanArray;
+    use arrow::datatypes::DataType;
+
+    std::thread::spawn(|| {
+        let credit = ReadBudget::for_test(2);
+        front::install_helper(Some(credit.clone()));
+        for value in [true, false] {
+            let default = Absence::Default(DataType::Boolean, CellValue::Bool(value));
+            let held = front::ExecutionPermit::take(1).unwrap();
+            assert!(
+                matches!(
+                    default.column(9),
+                    Err(StorageError::MemoryBudgetExhausted(_))
+                ),
+                "nine Boolean values need two bytes"
+            );
+            drop(held);
+            for (rows, bytes) in [(0, 0), (1, 1), (8, 1), (9, 2), (16, 2)] {
+                let array = default.column(rows).unwrap();
+                assert_eq!(credit.free(), 2 - bytes);
+                assert!(array.nulls().is_none());
+                let flags = array.as_any().downcast_ref::<BooleanArray>().unwrap();
+                assert_eq!(flags.len(), rows);
+                assert!(flags.iter().all(|b| b == Some(value)));
+                assert_eq!(flags.values().values().len() as u64, bytes);
+                if rows == 9 {
+                    assert_eq!(
+                        flags.values().values(),
+                        if value { &[255, 1] } else { &[0, 0] }
+                    );
+                }
+            }
+            assert_eq!(credit.free(), 2);
+        }
+    })
+    .join()
+    .unwrap();
+}
+
+#[test]
+fn helper_literal_utf8_funds_offsets_and_values_through_either_last_buffer() {
+    use super::{Absence, CellValue};
+    use arrow::array::StringArray;
+    use arrow::datatypes::DataType;
+
+    std::thread::spawn(|| {
+        let credit = ReadBudget::for_test(22);
+        front::install_helper(Some(credit.clone()));
+        let text = Absence::Default(DataType::Utf8, CellValue::Str("été".into()));
+        let held = front::ExecutionPermit::take(1).unwrap();
+        assert!(
+            matches!(text.column(2), Err(StorageError::MemoryBudgetExhausted(_))),
+            "three offsets and ten UTF-8 bytes cannot fit in 21 bytes"
+        );
+        drop(held);
+        for last in 0..2 {
+            let array = text.column(2).unwrap();
+            assert!(array.nulls().is_none());
+            let strings = array.as_any().downcast_ref::<StringArray>().unwrap();
+            assert_eq!(strings.value_offsets(), &[0, 5, 10]);
+            assert_eq!(strings.value_data(), "étéété".as_bytes());
+            let buffer = array.to_data().buffers()[last].clone();
+            drop(array);
+            assert_eq!(credit.free(), 0);
+            drop(buffer);
+            assert_eq!(credit.free(), 22);
+        }
+
+        assert!(matches!(
+            text.column(i32::MAX as usize),
+            Err(StorageError::Decode(_))
+        ));
+        let empty = Absence::Default(DataType::Utf8, CellValue::Str(String::new()));
+        for rows in [usize::MAX, isize::MAX as usize / 4] {
+            assert!(matches!(
+                empty.column(rows),
+                Err(StorageError::MemoryBudgetExhausted(_))
+            ));
+        }
+        for rows in [0, 2] {
+            let array = empty.column(rows).unwrap();
+            assert_eq!(credit.free(), 22 - (rows as u64 + 1) * 4);
+            let strings = array.as_any().downcast_ref::<StringArray>().unwrap();
+            assert_eq!(strings.value_offsets(), vec![0; rows + 1]);
+            assert_eq!(strings.value_data(), b"");
+        }
+        assert_eq!(credit.free(), 22);
+    })
+    .join()
+    .unwrap();
+}
+
+#[test]
+fn helper_literal_duplicates_hold_one_default_through_a_worker_slice() {
+    use super::{Absence, BatchSpan, CellValue};
+    use arrow::datatypes::DataType;
+    for (ty, value, storage, per_value) in [
+        (DataType::Boolean, CellValue::Bool(true), 1, 1),
+        (
+            DataType::Utf8,
+            CellValue::Str("été".into()),
+            22,
+            size_of::<String>() + size_of::<BatchSpan>() + 5,
+        ),
+    ] {
+        // Both views need their own flags and conversions. The underlying
+        // two-row array and the live index are each funded just once.
+        let total = storage + 8 + 2 * (size_of::<BatchColumnView>() + 2 + 2 * per_value) as u64;
+        let credit = ReadBudget::for_test(total);
+        let local = credit.clone();
+        let default = Absence::Default(ty, value.clone());
+        let slice = std::thread::spawn(move || {
+            front::install_helper(Some(local.clone()));
+            let batch = projected_default(default, false)
+                .next_file_batch(0)
+                .unwrap()
+                .unwrap();
+            assert_eq!(local.free(), total - storage - 8);
+            assert!(Arc::ptr_eq(batch.data.column(0), batch.data.column(1)));
+            batch.data.column(1).slice(1, 1)
+        })
+        .join()
+        .unwrap();
+        assert_eq!(credit.free(), total - storage);
+        assert_eq!(super::cell_from_arrow(&slice, 0), value);
+        drop(slice);
+        assert_eq!(credit.free(), total);
+    }
+}
+
+#[test]
+fn helper_typed_null_charges_every_arrow_buffer() {
+    use super::Absence;
+    use arrow::datatypes::{DataType, TimeUnit};
+
+    // Compare against the ordinary builder, including empty offset arrays.
+    for (ty, rows, required) in [
+        (DataType::Int32, 2, 9),
+        (DataType::Int64, 2, 17),
+        (DataType::Float32, 2, 9),
+        (DataType::Float64, 2, 17),
+        (DataType::Date32, 2, 9),
+        (DataType::Time32(TimeUnit::Second), 2, 9),
+        (DataType::Time64(TimeUnit::Microsecond), 2, 17),
+        (
+            DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into())),
+            2,
+            17,
+        ),
+        (DataType::Decimal128(30, 2), 2, 33),
+        (DataType::FixedSizeBinary(16), 2, 33),
+        (DataType::Boolean, 9, 4),
+        (DataType::Utf8, 2, 13),
+        (DataType::LargeUtf8, 2, 25),
+        (DataType::Binary, 2, 13),
+        (DataType::LargeBinary, 2, 25),
+        (DataType::BinaryView, 2, 33),
+        (DataType::Utf8View, 2, 33),
+        (DataType::Int64, 0, 0),
+        (DataType::Boolean, 0, 0),
+        (DataType::Utf8, 0, 4),
+        (DataType::LargeBinary, 0, 8),
+    ] {
+        let field = Absence::Null(ty.clone());
+        let expected = field.column(rows).unwrap().to_data();
+        std::thread::spawn(move || {
+            let credit = ReadBudget::for_test(required);
+            front::install_helper(Some(credit.clone()));
+            if required != 0 {
+                let held = front::ExecutionPermit::take(1).unwrap();
+                assert!(
+                    matches!(
+                        field.column(rows),
+                        Err(StorageError::MemoryBudgetExhausted(_))
+                    ),
+                    "{ty} needs all {required} bytes, including validity and offsets"
+                );
+                drop(held);
+            }
+            for retain_validity in [true, false] {
+                let array = field.column(rows).unwrap();
+                assert_eq!(credit.free(), 0);
+                assert_eq!(array.null_count(), rows);
+                let data = array.to_data();
+                assert_eq!(data.data_type(), &ty);
+                assert_eq!(data.buffers(), expected.buffers());
+                let last = if retain_validity && rows != 0 {
+                    data.nulls().unwrap().buffer().clone()
+                } else {
+                    data.buffers()[0].clone()
+                };
+                drop(data);
+                drop(array);
+                assert_eq!(credit.free(), 0);
+                drop(last);
+                assert_eq!(credit.free(), required);
+            }
+        })
+        .join()
+        .unwrap();
+    }
+}
+
+#[test]
+fn helper_typed_null_survives_duplicate_projection_and_worker_exit() {
+    use super::Absence;
+    use arrow::datatypes::DataType;
+
+    // Two Int64 rows, one validity byte, an index and two temporary views.
+    let total = 17 + 8 + 2 * (size_of::<BatchColumnView>() + 2) as u64;
+    let credit = ReadBudget::for_test(total);
+    let local = credit.clone();
+    let slice = std::thread::spawn(move || {
+        front::install_helper(Some(local.clone()));
+        let batch = projected_default(Absence::Null(DataType::Int64), false)
+            .next_file_batch(0)
+            .unwrap()
+            .unwrap();
+        assert_eq!(local.free(), total - 25);
+        assert!(Arc::ptr_eq(batch.data.column(0), batch.data.column(1)));
+        batch.data.column(1).slice(1, 1)
+    })
+    .join()
+    .unwrap();
+    assert_eq!(credit.free(), total - 17);
+    assert!(slice.is_null(0));
+    drop(slice);
+    assert_eq!(credit.free(), total);
+}
+
+#[test]
+fn helper_typed_null_rejects_unrepresentable_layouts_before_allocation() {
+    use super::Absence;
+    use arrow::datatypes::{DataType, Field};
+
+    let nested = Absence::Null(DataType::List(Arc::new(Field::new(
+        "item",
+        DataType::Int64,
+        true,
+    ))));
+    assert_eq!(nested.column(2).unwrap().null_count(), 2);
+    std::thread::spawn(move || {
+        let credit = ReadBudget::for_test(64);
+        front::install_helper(Some(credit.clone()));
+        let invalid = DataType::Time64(arrow::datatypes::TimeUnit::Second);
+        assert!(matches!(
+            Absence::Null(invalid).column(1),
+            Err(StorageError::Decode(_))
+        ));
+        assert_eq!(Absence::Null(DataType::Null).column(2).unwrap().len(), 2);
+        for (field, rows) in [
+            (Absence::Null(DataType::Binary), usize::MAX),
+            (Absence::Null(DataType::LargeUtf8), usize::MAX / 8),
+            (Absence::Null(DataType::Int64), usize::MAX / 8),
+            (Absence::Null(DataType::Decimal128(20, 2)), usize::MAX / 8),
+            (Absence::Null(DataType::FixedSizeBinary(-1)), 1),
+            (nested, 2),
+        ] {
+            assert!(matches!(
+                field.column(rows),
+                Err(StorageError::MemoryBudgetExhausted(reason)) if reason == "invalid helper null layout"
+            ));
+        }
+        assert_eq!(credit.free(), 64);
+    })
+    .join()
+    .unwrap();
+}
+
+#[test]
+fn helper_typed_null_funds_private_equality_keys_before_deletes() {
+    use super::{Absence, CellValue};
+    use arrow::datatypes::DataType;
+    std::thread::spawn(|| {
+        let open = || {
+            let mut rows = projected_default(Absence::Null(DataType::Int64), true);
+            rows.absent_as[1] = Absence::Null(DataType::Int32);
+            rows.deletes.equality[0].values[0] = CellValue::Null;
+            rows
+        };
+        let credit = ReadBudget::for_test(17 + 9);
+        front::install_helper(Some(credit.clone()));
+        let held = front::ExecutionPermit::take(1).unwrap();
+        let mut short = open();
+        assert!(matches!(
+            short.next_batch(),
+            Err(StorageError::MemoryBudgetExhausted(_))
+        ));
+        drop(held);
+        assert_eq!(credit.free(), 26);
+        assert!(matches!(
+            short.next_batch(),
+            Err(StorageError::MemoryBudgetExhausted(_))
+        ));
+        assert!(open().next_batch().unwrap().is_none());
+        assert_eq!(credit.free(), 26);
+    })
+    .join()
+    .unwrap();
 }
