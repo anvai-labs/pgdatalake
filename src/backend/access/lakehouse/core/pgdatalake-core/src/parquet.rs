@@ -2839,10 +2839,6 @@ pub struct ParquetRows {
     row: usize,
     column_names: Vec<String>,
     column_indices: Vec<usize>,
-    // Fields drop in declaration order. A sibling can reuse these bytes
-    // only after both vectors and every name have been freed.
-    #[cfg(feature = "host-integration")]
-    _projection_credit: ExecutionPermit,
     /// width of the caller's projection (`column_indices` may exceed it —
     /// eq-delete internal columns ride beyond this mark)
     projection_len: usize,
@@ -2862,6 +2858,10 @@ pub struct ParquetRows {
     /// `deletes.equality[*].columns`); eq columns may lie outside the
     /// projection — they are read internally, never exposed.
     eq_col_indices: Vec<Vec<usize>>,
+    // Fields drop in declaration order. A sibling can reuse these bytes
+    // only after all index vectors and names have been freed.
+    #[cfg(feature = "host-integration")]
+    _projection_credit: ExecutionPermit,
     /// Columns of the projection or the equality-delete keys this file
     /// provably lacks (schema evolution, spec 05 §4): every batch gains
     /// that many columns of their own types after the file's own -- NULL,
@@ -2893,12 +2893,19 @@ struct LiveIndices<T> {
 }
 
 #[cfg(feature = "host-integration")]
-fn helper_projection_bytes(mut lengths: impl ExactSizeIterator<Item = usize>) -> Option<u64> {
+fn helper_projection_bytes(
+    mut lengths: impl ExactSizeIterator<Item = usize>,
+    mut key_widths: impl ExactSizeIterator<Item = usize>,
+) -> Option<u64> {
     use std::alloc::Layout;
     let names = Layout::array::<String>(lengths.len()).ok()?.size();
     let indices = Layout::array::<usize>(lengths.len()).ok()?.size();
     let bytes = lengths.try_fold(names.checked_add(indices)?, |total, len| {
         total.checked_add(Layout::array::<u8>(len).ok()?.size())
+    })?;
+    let keys = Layout::array::<Vec<usize>>(key_widths.len()).ok()?.size();
+    let bytes = key_widths.try_fold(bytes.checked_add(keys)?, |total, width| {
+        total.checked_add(Layout::array::<usize>(width).ok()?.size())
     })?;
     u64::try_from(bytes).ok()
 }
@@ -3608,13 +3615,16 @@ impl ParquetRows {
                     .expect("absent name")
             }
         };
-        // Declare credit first so an unwind frees both local vectors first.
+        // Declare credit first so an unwind frees all local vectors first.
         #[cfg(feature = "host-integration")]
         let projection_credit = if front::on_helper() && front::enabled() {
-            let bytes = helper_projection_bytes(projection.iter().map(|name| name.len()))
-                .ok_or_else(|| {
-                    StorageError::MemoryBudgetExhausted("helper projection too large".into())
-                })?;
+            let bytes = helper_projection_bytes(
+                projection.iter().map(|name| name.len()),
+                deletes.equality.iter().map(|key| key.columns.len()),
+            )
+            .ok_or_else(|| {
+                StorageError::MemoryBudgetExhausted("helper projection too large".into())
+            })?;
             ExecutionPermit::take(bytes)?
         } else {
             ExecutionPermit::Free
@@ -3669,11 +3679,12 @@ impl ParquetRows {
         // its initial default -- in every row, exactly as that row's value
         // reads, so the delete matches what it would match in SQL
         // (`col IS NULL` keys match a NULL, any other value none)
-        let eq_col_indices = deletes
-            .equality
-            .iter()
-            .map(|eq| eq.columns.iter().map(|c| resolve(c)).collect())
-            .collect();
+        let mut eq_col_indices = Vec::with_capacity(deletes.equality.len());
+        for eq in &deletes.equality {
+            let mut indices = Vec::with_capacity(eq.columns.len());
+            indices.extend(eq.columns.iter().map(|c| resolve(c)));
+            eq_col_indices.push(indices);
+        }
 
         let mut column_names = Vec::with_capacity(projection_len);
         column_names.extend(projection.iter().map(|name| (*name).to_owned()));
@@ -3797,6 +3808,10 @@ impl ParquetRows {
     }
 
     fn advance_batch(&mut self) -> Result<bool, StorageError> {
+        // Preserve the absolute position counters, but release this cursor's
+        // arrays before the decoder allocates the next batch. A selected
+        // tail or an owned projection keeps its own Arrow references.
+        self.current = None;
         let next = match &mut self.batches {
             BatchSource::Reading(batches) => batches.next().transpose().map(|batch| {
                 batch.map(|batch| {
@@ -3812,7 +3827,6 @@ impl ParquetRows {
         };
         let Some((start, batch)) = next.map_err(|error| self.stop_after_error(error))? else {
             self.batches = BatchSource::Exhausted;
-            self.current = None;
             return Ok(false);
         };
         let batch = if self.null_columns == 0 {
@@ -4787,6 +4801,54 @@ mod tests {
     use super::*;
 
     #[test]
+    fn release_batch_before_each_decoder_pull() {
+        // Check at entry to the decoder, including pulls hidden by deletes
+        // and the final pull that discovers EOF or cancellation.
+        for cancel in [false, true] {
+            let mut starts = [0, 2, 4].into_iter();
+            let mut previous = std::sync::Weak::<Int64Array>::new();
+            let mut rows = ParquetRows::from_test_batches(std::iter::from_fn(move || {
+                assert!(
+                    previous.upgrade().is_none(),
+                    "previous batch still owned at decoder entry"
+                );
+                let Some(start) = starts.next() else {
+                    return cancel.then_some(Err(StorageError::ReadInterrupted));
+                };
+                let ids = Arc::new(Int64Array::from(vec![start, start + 1]));
+                previous = Arc::downgrade(&ids);
+                Some(Ok(
+                    RecordBatch::try_from_iter([("s", ids as ArrayRef)]).unwrap()
+                ))
+            }));
+            rows.deletes.positions.extend([2, 3, 4]);
+            rows.row_filter = Some(RowFilterSet::compile(
+                &crate::scan::ScanPredicate::Ge {
+                    field: "s".into(),
+                    value: 2.into(),
+                },
+                &["s"],
+            ));
+            let first = rows.next_batch().unwrap().unwrap();
+            assert_eq!(first.live_idx, Vec::<u32>::new());
+            let last = rows.next_batch().unwrap().unwrap();
+            assert_eq!(last.start_abs, 4);
+            assert_eq!(last.live_idx, [1]);
+            assert_eq!(last.cols[0].i64s, [4, 5]);
+            for _ in 0..2 {
+                if cancel {
+                    assert!(matches!(
+                        rows.next_batch(),
+                        Err(StorageError::ReadInterrupted)
+                    ));
+                } else {
+                    assert!(rows.next_batch().unwrap().is_none());
+                }
+            }
+        }
+    }
+
+    #[test]
     fn visible_date_decimal_keep_exact_values_and_erase_hidden_slots() {
         use arrow::array::{Array, Date32Array, Decimal128Array};
         use arrow::buffer::NullBuffer;
@@ -5261,14 +5323,78 @@ mod tests {
 
     #[cfg(feature = "host-integration")]
     #[test]
+    fn helper_projection_funds_private_equality_indices_until_cursor_drop() {
+        std::thread::spawn(|| {
+            let dir = tempfile::tempdir().unwrap();
+            write_evolution_file(dir.path(), "test.parquet", None, None);
+            let io = evolution_io(dir.path());
+            let mut deletes = RowDeletes::default();
+            deletes.equality.push(EqDeleteMatch {
+                columns: vec!["val".into(), "id".into()],
+                values: vec![CellValue::Str("a".into()), CellValue::Int64(1)],
+                sequence_number: 1,
+            });
+            deletes.equality.push(EqDeleteMatch {
+                columns: vec!["id".into()],
+                values: vec![CellValue::Int64(3)],
+                sequence_number: 1,
+            });
+            // Empty output projection. All three index slots are private.
+            let retained = (2 * size_of::<Vec<usize>>() + 3 * size_of::<usize>()) as u64;
+            let total = front::MINIMUM_WINDOW + retained;
+            let credit = ReadBudget::for_test(total);
+            front::install_helper(Some(credit.clone()));
+            let open =
+                || ParquetRows::open_with_deletes(&io, "test.parquet", &[], deletes.clone(), None);
+            let held = front::ExecutionPermit::take(1).unwrap();
+            assert!(matches!(
+                open(),
+                Err(StorageError::MemoryBudgetExhausted(_))
+            ));
+            drop(held);
+            assert_eq!(credit.free(), total);
+
+            let mut rows = open().unwrap();
+            assert_eq!(credit.free(), 0);
+            assert_eq!(rows.eq_col_indices, [vec![1, 0], vec![0]]);
+            assert_eq!(rows.column_names(), &[] as &[String]);
+            assert!(rows.next().unwrap());
+            assert_eq!(rows.row, 1);
+            assert!(!rows.next().unwrap());
+            assert_eq!(credit.free(), front::MINIMUM_WINDOW);
+            drop(rows);
+            assert_eq!(credit.free(), total);
+        })
+        .join()
+        .unwrap();
+    }
+
+    #[cfg(feature = "host-integration")]
+    #[test]
     fn helper_projection_checks_layout_and_total_overflow() {
         assert_eq!(
-            helper_projection_bytes(std::iter::repeat_n(0, usize::MAX)),
+            helper_projection_bytes(std::iter::empty(), std::iter::repeat_n(0, usize::MAX)),
             None
         );
-        assert_eq!(helper_projection_bytes([usize::MAX].into_iter()), None);
         assert_eq!(
-            helper_projection_bytes([isize::MAX as usize; 2].into_iter()),
+            helper_projection_bytes(std::iter::empty(), [usize::MAX].into_iter()),
+            None
+        );
+        let large = isize::MAX as usize / size_of::<usize>();
+        assert_eq!(
+            helper_projection_bytes(std::iter::empty(), [large; 2].into_iter()),
+            None
+        );
+        assert_eq!(
+            helper_projection_bytes(std::iter::repeat_n(0, usize::MAX), std::iter::empty()),
+            None
+        );
+        assert_eq!(
+            helper_projection_bytes([usize::MAX].into_iter(), std::iter::empty()),
+            None
+        );
+        assert_eq!(
+            helper_projection_bytes([isize::MAX as usize; 2].into_iter(), std::iter::empty()),
             None
         );
     }

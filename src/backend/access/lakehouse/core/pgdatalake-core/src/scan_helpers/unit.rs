@@ -242,7 +242,9 @@ mod tests {
         std::thread::spawn(move || {
             let bytes = (2 * size_of::<&str>()) as u64;
             let retained = (2 * (size_of::<String>() + "score".len() + size_of::<usize>())) as u64;
-            let total = front::MINIMUM_WINDOW + bytes + retained;
+            // File zero also indexes one unprojected equality-delete key (label).
+            let key = (size_of::<Vec<usize>>() + size_of::<usize>()) as u64;
+            let total = front::MINIMUM_WINDOW + bytes + retained + key;
             let credit = ReadBudget::for_test(total);
             front::install_helper(Some(credit.clone()));
 

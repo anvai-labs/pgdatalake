@@ -1922,6 +1922,39 @@ only the two retained projection vectors on the projected helper path.
 Plan storage, missing-field and equality-delete maps, eager validation,
 decoded inputs and decoder scratch remain separate.
 
+### Reserve the equality-delete index map (S4x)
+
+On a funded helper the projected cursor reserves the outer vector of
+equality keys and one index vector per key in the same debit as S4v.
+Check each allocation layout and the total before allocating any of
+these vectors. Count each column occurrence, including private keys
+outside the output projection. Hold the debit after batch disposal
+through release of the last index vector. A cursor without equality
+keys pays no additional bytes.
+
+The [cursor test](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/parquet.rs)
+uses an empty projection and two keys of different widths. One byte
+short prevents open. Exact funding keeps the middle row, returns the
+window at EOF and refunds the map on cursor drop. This covers index
+storage only. Input delete tuples, missing fields, plan copies and
+decoder memory still require independent bounds.
+
+### Release the previous batch before decoding the next (S4x)
+
+The shared Parquet cursor drops its reference to the previous batch
+before each decoder pull, including pulls within one advance after an
+empty or fully deleted batch. Preserve the prior start and row count for
+absolute file positions. A pending slice across a pruned gap and a
+helper's queued projection retain their own references to shared Arrow
+buffers. Views borrowed from the cursor still expire on the next advance.
+
+The cursor tests check array ownership at decoder entry after filtering
+and deletes, including the final pull for EOF or cancellation. The
+[helper test](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/parquet/helper_view_tests.rs)
+holds a projected column across cursor close and checks that the private
+column has already dropped at the EOF pull. This removes one source of
+overlap. Decoded input and decoder scratch still need separate bounds.
+
 ### Decision evidence
 
 Independently verify row bags or ordered results and SQL types. Include
