@@ -474,8 +474,9 @@ way, so that it never passes text GitHub shows differently:
   is uncertain. At a block start, a final backslash in a bare reference
   destination is literal, including before a title. The check adds that
   target without breaking the paragraph. Leave a blank line before
-  another definition. If the line includes a backtick or a superseded
-  note marker, or the destination is ambiguous, encode the backslash
+  another possible definition, including a split or escaped label. If
+  the line includes a backtick or a superseded note marker, or a tab
+  makes the destination and title ambiguous, encode the backslash
   as `%5C`. Shorten labels over 999 UTF-8 bytes. Remove control characters
   other than tabs from definitions. A lone caret is an ordinary label.
   Spaces and tabs alone start no definition.

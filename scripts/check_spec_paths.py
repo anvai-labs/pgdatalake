@@ -742,10 +742,13 @@ def paragraphs(blocks, extra):
                     raise CannotRun(cannot_read(
                         "ambiguous continuation after a prefixed reference definition; "
                         "leave a blank line between definitions").format(number=line.number))
-            if after_extra:
-                raise CannotRun(cannot_read("another definition after a literal trailing backslash; "
-                                            "leave a blank line between definitions")
-                                .format(number=line.number))
+        # An escaped or split label can define a reference without matching
+        # DEFINITION_LABEL. Allow clear uses such as [y][r] after the extra
+        # target. Otherwise require a blank before a possible second label.
+        if after_extra and body.startswith("[") and not re.match(r"\[[^\\\[\]]*\](?!:)", body):
+            raise CannotRun(cannot_read("possible second definition after a literal trailing backslash; "
+                                        "leave a blank line between definitions")
+                            .format(number=line.number))
         if FOOTNOTE.match(body):
             # GitHub ends a paragraph with the line wherever it stands: where a block starts,
             # after a paragraph line, on a lazy line of a list item, under a quote marker. Read
@@ -765,8 +768,11 @@ def paragraphs(blocks, extra):
                 raise CannotRun(cannot_read("names a reference without its target; write a "
                                             "definition on one line").format(number=line.number))
             start = DEFINITION_START.match(body)
+            reference = REFERENCE.match(body)
             if DEFINITION.match(body):
-                if start is None:
+                # A tab absorbed by the older grammar can make part of an
+                # unfinished title look like the end of a destination.
+                if not reference:
                     raise CannotRun(cannot_read("ambiguous reference destination; "
                                                 "percent-encode the backslash").format(number=line.number))
                 if paragraph:
@@ -776,7 +782,6 @@ def paragraphs(blocks, extra):
                 defined = not body[start.end():].strip(" \t")  # no title on this line
                 open_items = still_open(open_items, text)
                 continue
-            reference = REFERENCE.match(body)
             if reference:
                 # This match adds an obligation only. Do not clear paragraph,
                 # consume the line or change how subsequent blocks start.

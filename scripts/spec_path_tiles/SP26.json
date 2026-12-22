@@ -68,6 +68,18 @@
       ],
       "known": "line 2: the title of a link reference definition on the line after it; write the definition on one line",
       "desired": []
+    },
+    "tab": {
+      "reason": "The old destination can consume a tab and the start of an unfinished title",
+      "status": "promoted",
+      "edits": [
+        {
+          "probe": "[a]: #ok\\\t\"Title\ncontinued\"\n [r]: gone.md\n\n[y][r]",
+          "control": "[a]: #ok\\\t\"Title continued\"\n\n[y][a]"
+        }
+      ],
+      "known": [],
+      "desired": "line 1: ambiguous reference destination; percent-encode the backslash"
     }
   }
 }

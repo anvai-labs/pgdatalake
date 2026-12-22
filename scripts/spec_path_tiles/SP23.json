@@ -289,6 +289,30 @@
       ],
       "known": [],
       "desired": "line 1: a reference label exceeds 999 UTF-8 bytes; shorten the label"
+    },
+    "following_split": {
+      "reason": "An ambiguous following label can supply a live reference",
+      "status": "promoted",
+      "edits": [
+        {
+          "probe": "[a]: #ok\\\n[other\nline]: gone.md\n\n[y][other line]",
+          "control": "[a]: #ok\\\n[y][a]"
+        }
+      ],
+      "known": [],
+      "desired": "line 2: possible second definition after a literal trailing backslash; leave a blank line between definitions"
+    },
+    "following_escaped": {
+      "reason": "An ambiguous following label can supply a live reference",
+      "status": "promoted",
+      "edits": [
+        {
+          "probe": "[a]: #ok\\\n[zz\\]]: gone.md\n\n[y][zz\\]]",
+          "control": "[a]: #ok\\\n[y][a]"
+        }
+      ],
+      "known": [],
+      "desired": "line 2: possible second definition after a literal trailing backslash; leave a blank line between definitions"
     }
   }
 }
