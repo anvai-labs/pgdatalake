@@ -1,6 +1,7 @@
-//! One scan owns the threads and the receiving end. Worker i owns file i
-//! and then every width-th file. Its lane cannot be reused until the
-//! consumer has drained the previous file, including its end marker.
+//! One scan owns the threads and the receiving end. An idle worker takes
+//! the next file the caller has authorized. All workers feed one bounded
+//! queue, so batches of different files interleave; each carries its file
+//! and position. Batches of one file keep their order.
 use super::{FileBatch, HelperPlan, OutputBatch, UnitError};
 use crate::memory::{
     front,
@@ -71,8 +72,8 @@ pub(crate) struct Limits {
 }
 
 impl Limits {
-    /// Every live worker needs its own lane, including at least one
-    /// batch slot and one byte. Actual batches must still fit that lane.
+    /// A worker is useful only with a file, a batch slot and a byte of its
+    /// own. The queue itself is shared by all of them.
     pub(crate) fn capacity(files: usize, batches: usize, bytes: usize) -> usize {
         files.min(batches).min(bytes)
     }
@@ -82,13 +83,6 @@ pub(crate) enum Pull<T> {
     Open(u32),
     Batch(T),
     End,
-}
-
-#[derive(Default)]
-struct Lane {
-    queue: VecDeque<(OutputBatch, usize)>,
-    bytes: usize,
-    done: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -112,14 +106,21 @@ struct State {
     // count overflow invalidates observation without changing scan results.
     pruning: Option<PruningStats>,
     ready: bool,
-    // Only this contiguous range is authorized. The caller advances it
-    // after draining every lane in the previous wave. Gaps are excluded.
-    open: std::ops::Range<usize>,
+    // Authorized files no worker has taken yet. The caller adds one only
+    // for a worker that is idle, so a file never waits here for long.
+    open: VecDeque<usize>,
+    // No further file will be authorized.
+    last: bool,
     opening: usize,
+    // Workers inside a file, from its claim to its last batch.
+    running: usize,
     continued: bool,
-    lanes: Vec<Lane>,
+    queue: VecDeque<(OutputBatch, usize)>,
+    bytes: usize,
+    // Blocked workers send in the order they arrived. A batch wider than
+    // the free space keeps its turn against later narrow ones.
+    turns: VecDeque<usize>,
     failure: Option<UnitError>,
-    blocked: usize,
 }
 
 struct Shared {
@@ -128,6 +129,15 @@ struct Shared {
     token: ReadCancellation,
     max_batches: usize,
     max_bytes: usize,
+}
+
+impl State {
+    /// The byte limit bounds what waits beside other batches. A batch of
+    /// any width passes an empty queue, as a serial scan would hold it.
+    fn full(&self, bytes: usize, limits: &Shared) -> bool {
+        self.queue.len() >= limits.max_batches
+            || (self.bytes != 0 && bytes > limits.max_bytes.saturating_sub(self.bytes))
+    }
 }
 
 impl Shared {
@@ -158,29 +168,28 @@ impl Shared {
         self.token.check()?;
         // Debit and copy before waiting for a queue slot.
         let (batch, bytes) = batch.transfer(self.max_bytes)?;
-        let full = |lane: &Lane| {
-            lane.queue.len() >= self.max_batches || bytes > self.max_bytes - lane.bytes
-        };
         let mut state = self.lock();
-        if full(&state.lanes[index]) {
-            state.blocked += 1;
+        if !state.turns.is_empty() || state.full(bytes, self) {
+            state.turns.push_back(index);
             self.changed.notify_all();
-            while !self.token.is_cancelled() && full(&state.lanes[index]) {
+            while !self.token.is_cancelled()
+                && (state.turns.front() != Some(&index) || state.full(bytes, self))
+            {
                 state = self.wait(state);
             }
-            state.blocked -= 1;
+            state.turns.retain(|&turn| turn != index);
         }
         self.token.check()?;
-        let lane = &mut state.lanes[index];
-        lane.bytes += bytes;
-        lane.queue.push_back((batch, bytes));
+        state.bytes += bytes;
+        state.queue.push_back((batch, bytes));
         self.changed.notify_all();
         Ok(())
     }
 
+    /// The oldest batch, or `None` once `idle` holds for the state.
     fn receive(
         &self,
-        index: usize,
+        idle: impl Fn(&State) -> bool,
         interrupted: &mut impl FnMut() -> bool,
     ) -> Result<Option<OutputBatch>, UnitError> {
         loop {
@@ -190,15 +199,12 @@ impl Shared {
             }
             let mut state = self.lock();
             self.token.check()?;
-            let lane = &mut state.lanes[index];
-            if let Some((batch, bytes)) = lane.queue.pop_front() {
-                lane.bytes -= bytes;
+            if let Some((batch, bytes)) = state.queue.pop_front() {
+                state.bytes -= bytes;
                 self.changed.notify_all();
                 return Ok(Some(batch));
             }
-            if lane.done {
-                lane.done = false;
-                self.changed.notify_all();
+            if idle(&state) {
                 return Ok(None);
             }
             drop(self.wait(state));
@@ -208,24 +214,23 @@ impl Shared {
     fn work(
         &self,
         index: usize,
-        width: usize,
-        files: usize,
         run: &impl Fn(u64, bool, &dyn Fn(RowGroupStats), Sink<'_>) -> Result<(), UnitError>,
     ) -> Result<(), UnitError> {
-        let mut file = index;
-        while file < files {
+        loop {
             let mut state = self.lock();
-            while !state.ready || state.lanes[index].done || file >= state.open.end {
+            let file = loop {
                 self.token.check()?;
+                if state.ready {
+                    if let Some(file) = state.open.pop_front() {
+                        break file;
+                    }
+                    if state.last {
+                        return Ok(());
+                    }
+                }
                 state = self.wait(state);
-            }
-            self.token.check()?;
-            if file < state.open.start {
-                // Jump directly to this lane's first possible ordinal, even
-                // if the caller has already advanced through several gaps.
-                file += (state.open.start - file).div_ceil(width) * width;
-                continue;
-            }
+            };
+            state.running += 1;
             let continued = state.continued;
             drop(state);
             let opened = |groups| {
@@ -237,11 +242,9 @@ impl Shared {
             run(file as u64, continued, &opened, &mut |batch| {
                 self.send(index, batch)
             })?;
-            self.lock().lanes[index].done = true;
-            file += width;
+            self.lock().running -= 1;
             self.changed.notify_all();
         }
-        Ok(())
     }
 }
 
@@ -259,9 +262,11 @@ pub(crate) struct ScanPool {
     credit: Option<Arc<ReadBudget>>,
     caller: Option<(usize, BufferPermit)>,
     plan: Option<Arc<HelperPlan>>,
-    tile_end: usize,
+    // Files chosen for idle workers, awaiting the host's open permits.
+    pending: VecDeque<usize>,
     requested: u32,
     visible: bool,
+    /// The first file not chosen or skipped yet.
     next_file: usize,
     files: usize,
 }
@@ -314,8 +319,6 @@ impl ScanPool {
         if limits.workers == 0 || limits.batches == 0 || limits.bytes == 0 {
             return Err(UnitError::InvalidLimits);
         }
-        // Reserve both slots and bytes for the head even when later files
-        // finish first. Round down so the sum never exceeds the scan limit.
         let width = Limits::capacity(files, limits.batches, limits.bytes).min(limits.workers);
         let caller_bytes =
             u64::try_from(limits.caller_bytes).map_err(|_| UnitError::ByteOverflow)?;
@@ -346,28 +349,36 @@ impl ScanPool {
             state: Mutex::new(State {
                 pruning: Some(PruningStats::default()),
                 ready: false,
-                open: if plan.is_some() { 0..0 } else { 0..files },
+                open: if plan.is_some() {
+                    VecDeque::new()
+                } else {
+                    (0..files).collect()
+                },
+                last: plan.is_none(),
                 opening: 0,
+                running: 0,
                 continued: false,
-                lanes: (0..width).map(|_| Lane::default()).collect(),
+                queue: VecDeque::new(),
+                bytes: 0,
+                turns: VecDeque::new(),
                 failure: None,
-                blocked: 0,
             }),
             changed: Condvar::new(),
             token,
-            max_batches: limits.batches / width.max(1),
-            max_bytes: limits.bytes / width.max(1),
+            max_batches: limits.batches,
+            max_bytes: limits.bytes,
         });
+        let plan_missing = plan.is_none();
         let mut pool = Self {
             shared,
             handles: Vec::with_capacity(width),
             credit,
             caller,
             plan,
-            tile_end: 0,
+            pending: VecDeque::new(),
             requested: 0,
             visible: false,
-            next_file: 0,
+            next_file: if plan_missing { files } else { 0 },
             files,
         };
         let run = Arc::new(run);
@@ -378,7 +389,7 @@ impl ScanPool {
             let worker = move || {
                 let result = catch_unwind(AssertUnwindSafe(|| {
                     front::install_helper(credit);
-                    shared.work(index, width, files, run.as_ref())
+                    shared.work(index, run.as_ref())
                 }));
                 if let Err(error) = result.unwrap_or(Err(UnitError::Panicked)) {
                     shared.fail(error);
@@ -400,7 +411,7 @@ impl ScanPool {
     }
 
     /// Failure is terminal. Join before reporting it, even if another
-    /// producer is waiting on a full lane. Subsequent pulls return EOF.
+    /// producer is waiting on a full queue. Subsequent pulls return EOF.
     #[cfg(test)]
     pub(crate) fn next(&mut self) -> Result<Option<OutputBatch>, UnitError> {
         loop {
@@ -417,6 +428,71 @@ impl ScanPool {
         self.shared.lock().failure.take().unwrap_or(error)
     }
 
+    /// How many files may be in progress at once.
+    fn width(&self) -> usize {
+        if self.visible {
+            self.handles.len()
+        } else {
+            1
+        }
+    }
+
+    /// Choose files for the idle workers, as many as one request may name.
+    /// Until a row has been delivered one worker reads one file, so a short
+    /// LIMIT opens no other.
+    fn choose(&mut self, interrupted: &mut impl FnMut() -> bool) -> Result<(), UnitError> {
+        let busy = {
+            let state = self.shared.lock();
+            state.running + state.open.len()
+        };
+        let width = self.width();
+        let start = self.next_file;
+        let mut skipped = 0;
+        while self.next_file < self.files
+            && self.pending.len() < crate::read_parallel::PG_DATALAKE_FILE_OPEN_MAX
+            && busy + self.pending.len() < width
+        {
+            let plan = self.plan.as_ref().expect("admitted plan");
+            if plan.keeps_task(self.next_file) {
+                self.pending.push_back(self.next_file);
+            } else {
+                skipped += 1;
+            }
+            self.next_file += 1;
+            // Match the serial host's interrupt interval without holding
+            // the queue lock or spending an open permit.
+            let window_done =
+                self.next_file == self.files || (self.next_file - start).is_multiple_of(128);
+            if window_done && (interrupted() || self.shared.token.is_cancelled()) {
+                return Err(self.fail(UnitError::Cancelled));
+            }
+        }
+        if skipped != 0 {
+            if let Some(stats) = &mut self.shared.lock().pruning {
+                stats.files_skipped += skipped;
+            }
+        }
+        self.requested = self.pending.len() as u32;
+        if self.next_file == self.files && self.pending.is_empty() {
+            self.shared.lock().last = true;
+            self.shared.changed.notify_all();
+        }
+        Ok(())
+    }
+
+    /// Permits hold the caller while the files open. Ask when the queue is
+    /// empty, or when at least half the workers are idle, so that one open
+    /// wait serves several files.
+    fn wants_files(&self) -> bool {
+        if self.next_file == self.files && self.pending.is_empty() {
+            return false;
+        }
+        let state = self.shared.lock();
+        let busy = state.running + state.open.len();
+        let width = self.width();
+        busy < width && (state.queue.is_empty() || (self.visible && busy * 2 <= width))
+    }
+
     pub(crate) fn next_interruptible(
         &mut self,
         mut interrupted: impl FnMut() -> bool,
@@ -424,57 +500,41 @@ impl ScanPool {
         if self.handles.is_empty() {
             return Ok(Pull::End);
         }
-        while self.next_file < self.files {
-            if self.next_file >= self.shared.lock().open.end {
+        loop {
+            if self.requested != 0 {
                 if interrupted() || self.shared.token.is_cancelled() {
                     return Err(self.fail(UnitError::Cancelled));
                 }
-                if self.requested != 0 {
-                    return Ok(Pull::Open(self.requested));
-                }
-                let plan = self.plan.as_ref().expect("admitted plan");
-                let start = self.next_file;
-                while self.next_file < self.files && !plan.keeps_task(self.next_file) {
-                    self.next_file += 1;
-                    // Match the serial host's interrupt interval without
-                    // holding the queue lock or spending an open permit.
-                    let window_done = self.next_file == self.files
-                        || (self.next_file - start).is_multiple_of(128);
-                    if window_done && (interrupted() || self.shared.token.is_cancelled()) {
-                        return Err(self.fail(UnitError::Cancelled));
-                    }
-                }
-                // Count only ordinals passed by the caller. A wave can
-                // encounter the same gap repeatedly before a partial grant.
-                if self.next_file != start {
-                    if let Some(stats) = &mut self.shared.lock().pruning {
-                        stats.files_skipped += (self.next_file - start) as u64;
-                    }
-                }
-                if self.next_file == self.files {
-                    // No grant will wake the lanes waiting on this tail.
-                    self.shared.lock().open = self.files..self.files;
-                    self.shared.changed.notify_all();
-                    break;
-                }
-                let limit = if self.visible {
-                    self.handles
-                        .len()
-                        .min(crate::read_parallel::PG_DATALAKE_FILE_OPEN_MAX)
-                } else {
-                    1
-                };
-                let end = plan.wave_end(self.next_file, &mut self.tile_end, limit);
-                self.requested = (end - self.next_file) as u32;
                 return Ok(Pull::Open(self.requested));
             }
-            let index = self.next_file % self.handles.len();
-            match self.shared.receive(index, &mut interrupted) {
+            if self.wants_files() {
+                if interrupted() || self.shared.token.is_cancelled() {
+                    return Err(self.fail(UnitError::Cancelled));
+                }
+                self.choose(&mut interrupted)?;
+                if self.requested != 0 {
+                    continue;
+                }
+            }
+            // An empty queue is worth leaving when a worker went idle and a
+            // file remains, or when nothing can arrive any more.
+            let more = self.next_file < self.files || !self.pending.is_empty();
+            let width = self.width();
+            let idle = |state: &State| {
+                let busy = state.running + state.open.len();
+                if more {
+                    busy < width
+                } else {
+                    busy == 0
+                }
+            };
+            match self.shared.receive(idle, &mut interrupted) {
                 Ok(Some(batch)) => {
                     self.visible = true;
                     return Ok(Pull::Batch(batch));
                 }
-                Ok(None) => self.next_file += 1,
+                Ok(None) if more => {}
+                Ok(None) => break,
                 Err(error) => return Err(self.fail(error)),
             }
         }
@@ -490,11 +550,14 @@ impl ScanPool {
         if !self.accepts(grant) {
             return Err(UnitError::InvalidGrant);
         }
+        // A partial grant keeps the rest pending for the next request.
+        let files: Vec<_> = self.pending.drain(..grant as usize).collect();
         self.requested = 0;
         let mut state = self.shared.lock();
         state.continued = self.visible;
-        state.opening = grant as usize;
-        state.open = self.next_file..self.next_file + grant as usize;
+        state.opening = files.len();
+        state.open.extend(files);
+        state.last = self.next_file == self.files && self.pending.is_empty();
         self.shared.changed.notify_all();
         Ok(())
     }
@@ -566,9 +629,13 @@ impl ScanPool {
             return;
         }
         self.next_file = self.files;
+        self.pending.clear();
+        self.requested = 0;
         self.cancel();
         self.join();
-        self.shared.lock().lanes.clear();
+        let mut state = self.shared.lock();
+        state.queue.clear();
+        state.bytes = 0;
     }
 }
 

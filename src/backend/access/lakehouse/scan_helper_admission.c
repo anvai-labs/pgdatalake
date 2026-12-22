@@ -212,7 +212,7 @@ lakehouse_check_helper_authority(const LakehouseHelperGrant *grant)
 
 /*
  * Use the same inventory and queue for preflight and startup. The
- * Reader owns lane geometry. PostgreSQL can further constrain the
+ * Reader decides how many workers can be useful. PostgreSQL can further constrain the
  * resulting width by host policy or the remaining server permits.
  */
 int

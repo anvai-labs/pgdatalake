@@ -476,7 +476,7 @@ fn budgeted_begin_refuses_before_projection_and_request_setup() {
 }
 
 #[test]
-fn refused_begins_preserve_the_session_and_capacity_errors_are_terminal() {
+fn refused_begins_preserve_the_session_and_one_batch_always_fits() {
     let (read, _server) = ffi_fixture(false, None);
     let imported = PreparedReadPlan::from_export(read.to_export()).unwrap();
     let mut err = Error::default();
@@ -541,15 +541,12 @@ fn refused_begins_preserve_the_session_and_capacity_errors_are_terminal() {
     }
     assert_eq!((file, output.rows), (u64::MAX, 0));
     assert!(output.cols.is_null() && output.live_idx.is_null());
-    if err.open(id, 1) == 0 {
-        assert!(matches!(err.pull(id), Err(2)));
-    }
-    let message = err.text().to_owned();
-    assert!(message.contains("batch needs"));
-    assert!(matches!(err.next(id), Err(2)));
-    assert_eq!(message, err.text());
-    assert_eq!(stats(id), None);
+    // Without a budget the byte limit bounds what waits beside other
+    // batches. It must not fail a row that a serial scan returns.
+    let (file, batch) = err.next(id).unwrap();
+    assert_eq!((file, batch.live_count), (0, 2));
     assert_eq!(err.stop(id), 0);
+    assert_eq!(stats(id), None);
     let mut serial = session
         .read
         .open_task(0, &["score"], ReadTaskOptions::default())
@@ -926,39 +923,45 @@ fn join_skip_matches_serial_ordinals_and_spends_only_kept_grants() {
     assert_eq!(requests(), [] as [&str; 0]);
     let mut files = Vec::new();
     assert_eq!(stats(id), Some((0, 0, 0, 0)));
-    for (ask, grant, skipped, opened) in [(1, 1, 1, 0), (2, 1, 3, 1), (2, 2, 3, 2), (1, 1, 4, 4)] {
-        for _ in 0..2 {
-            assert!(matches!(err.pull(id), Err(n) if n == -ask));
-            assert_eq!(stats(id), Some((skipped, opened, opened, 0)));
-        }
-        assert_eq!(
-            err.open(id, grant),
-            0,
-            "opened excluded file: {}",
-            err.text()
-        );
-        let total = opened + u64::from(grant);
-        assert_eq!(stats(id), Some((skipped, total, total, 0)));
-        for _ in 0..grant {
-            let (file, batch) = err.pull(id).unwrap();
-            assert_eq!(stats(id), Some((skipped, total, total, 0)));
-            files.push(file);
-            assert_eq!((batch.start_abs, batch.n_cols, batch.rows), (0, 2, 3));
-            // SAFETY: inspect the borrowed columns and positions before the next pull.
-            unsafe {
-                let live = std::slice::from_raw_parts(batch.live_idx, batch.live_count as usize);
-                assert_eq!(live, if file == 1 { &[2][..] } else { &[1, 2][..] });
-                for column in std::slice::from_raw_parts(batch.cols, 2) {
-                    assert_eq!(*column.values.cast::<i64>().add(2), 12);
+    let mut opened = 0;
+    loop {
+        match err.pull(id) {
+            Ok((file, batch)) => {
+                files.push(file);
+                assert_eq!((batch.start_abs, batch.n_cols, batch.rows), (0, 2, 3));
+                // SAFETY: inspect the borrowed columns and positions before the next pull.
+                unsafe {
+                    let live =
+                        std::slice::from_raw_parts(batch.live_idx, batch.live_count as usize);
+                    assert_eq!(live, if file == 1 { &[2][..] } else { &[1, 2][..] });
+                    for column in std::slice::from_raw_parts(batch.cols, 2) {
+                        assert_eq!(*column.values.cast::<i64>().add(2), 12);
+                    }
                 }
+            }
+            Err(ask) if ask < 0 => {
+                // One file until a row is out. Asking again changes nothing.
+                assert!(ask == -1 || !files.is_empty());
+                let before = stats(id);
+                assert!(matches!(err.pull(id), Err(again) if again == ask));
+                assert_eq!(stats(id), before);
+                assert_eq!(before.unwrap().1, opened);
+                // A partial grant opens that many kept files and no other.
+                assert_eq!(err.open(id, 1), 0, "opened excluded file: {}", err.text());
+                opened += 1;
+                assert_eq!(stats(id).unwrap().1, opened);
+            }
+            Err(end) => {
+                assert_eq!(end, 1, "{}", err.text());
+                break;
             }
         }
     }
-    for _ in 0..2 {
-        assert!(matches!(err.pull(id), Err(1)));
-        assert_eq!(stats(id), Some((5, 5, 5, 0)));
-    }
+    assert!(matches!(err.pull(id), Err(1)));
+    assert_eq!(stats(id), Some((5, 5, 5, 0)));
     assert_eq!(err.stop(id), 0);
+    // An idle worker takes the next file, so files can finish out of order.
+    files.sort_unstable();
     assert_eq!(files, serial);
     let reads = requests();
     assert!(reads.contains(&"keep5.parquet"));

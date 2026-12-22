@@ -392,7 +392,13 @@ next_helper_batch(const LakehouseHelperGrant *grant, LakehouseFileOpen *cursor,
 		}
 		if (status < -((int) PG_DATALAKE_FILE_OPEN_MAX))
 			elog(ERROR, "invalid scan helper open request %d", status);
-		request = Min(-status, Max(1, cursor->requested));
+
+		/*
+		 * The pool asks for one file per idle helper. The helpers granted to
+		 * this scan are its concurrency: file_open_concurrency widens a
+		 * single reader and must not serialize several.
+		 */
+		request = Min(-status, grant->count);
 		attach_admission();
 		PG_TRY();
 		{

@@ -53,7 +53,7 @@ class Objects(dict):
 
 
 def check_tids(cur, route, verify):
-    """Two ordered files with physical gaps on both sides of a TID block."""
+    """Two files with physical gaps on both sides of a TID block."""
     from embedded_reader_fixture import materialize
 
     keep = [{12, 1026, 2047, 2048, 2050}, {4, 1029, 2047, 2048, 2049}]
@@ -220,7 +220,10 @@ def check(bindir, module, *, production):
             def resume(name):
                 cur.execute(f"FETCH ALL FROM {name}")
                 remaining = cur.fetchall()
-                assert remaining == [(2,), (3,), (4,), (5,), (6,), (0,)], remaining
+                # The first file is read alone. Later ones arrive as they
+                # are ready, each once, and the zero marks the end.
+                assert remaining.pop() == (0,), remaining
+                assert sorted(remaining) == [(2,), (3,), (4,), (5,), (6,)], remaining
                 cur.execute(f"CLOSE {name}")
 
             cur.execute("SET LOCAL lakehouse.scan_helpers = 3")

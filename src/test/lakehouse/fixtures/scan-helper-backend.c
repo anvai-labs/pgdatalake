@@ -498,7 +498,18 @@ copy_probe_batch(struct ProbeSlots *slots, uint64 handle, uint64 file, const PgD
 	}
 }
 
-/* Inspect copies only after EOF, release and destruction of the source slot. */
+static int
+compare_copies(const void *a, const void *b)
+{
+	return ItemPointerCompare(&(*(HeapTuple const *) a)->t_self,
+							  &(*(HeapTuple const *) b)->t_self);
+}
+
+/*
+ * Inspect copies only after EOF, release and destruction of the source slot.
+ * Batches of the two files may interleave. The TID is the row's identity, so
+ * match the serial scan's rows by it.
+ */
 static int64
 check_probe_slots(struct ProbeSlots *slots, struct ProbePool *pool)
 {
@@ -509,6 +520,7 @@ check_probe_slots(struct ProbeSlots *slots, struct ProbePool *pool)
 	MemoryContextDelete(slots->scratch);
 	if (slots->count != lengthof(pool->serial) || !slots->sparse_later)
 		elog(ERROR, "missing sparse helper fixture rows");
+	qsort(slots->copies, slots->count, sizeof(HeapTuple), compare_copies);
 
 	for (size_t i = 0; i < slots->count; i++)
 	{

@@ -2,6 +2,7 @@ use super::*;
 use crate::scan_helpers::TIMEOUT;
 use arrow::array::{ArrayRef, BinaryArray, Int64Array};
 use arrow::record_batch::RecordBatch;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 
 fn batch(file: u64, start_abs: u64) -> FileBatch {
@@ -27,6 +28,11 @@ fn limits(workers: usize) -> Limits {
     }
 }
 
+fn sorted<T: Ord>(mut items: Vec<T>) -> Vec<T> {
+    items.sort_unstable();
+    items
+}
+
 fn drain(mut pool: ScanPool) -> Vec<(u64, u64)> {
     let (tx, rx) = mpsc::channel();
     let consumer = thread::spawn(move || {
@@ -44,7 +50,7 @@ fn drain(mut pool: ScanPool) -> Vec<(u64, u64)> {
 }
 
 #[test]
-fn later_files_cannot_block_the_head_or_run_beyond_the_window() {
+fn a_stalled_head_leaves_the_rest_of_the_queue_bounded_and_complete() {
     let (ready, queued) = mpsc::channel();
     let (release, gate) = mpsc::channel();
     let gate = Mutex::new(gate);
@@ -66,18 +72,20 @@ fn later_files_cannot_block_the_head_or_run_beyond_the_window() {
         spawn,
     )
     .unwrap();
-    let mut got = [
+    // Other files get ahead of the stalled one, up to the queue's limit.
+    let got = [
         queued.recv_timeout(TIMEOUT).unwrap(),
         queued.recv_timeout(TIMEOUT).unwrap(),
     ];
-    got.sort_unstable();
-    assert_eq!(got, [1, 2]);
+    assert!(got.iter().all(|&file| file != 0), "{got:?}");
+    pool.wait_for_blocked(2);
+    assert_eq!(pool.shared.lock().queue.len(), 3);
     release.send(()).unwrap();
     let expected: Vec<_> = (0..9)
         .filter(|f| *f != 4)
         .flat_map(|f| [(f, 0), (f, 1)])
         .collect();
-    assert_eq!(drain(pool), expected);
+    assert_eq!(sorted(drain(pool)), expected);
 }
 
 #[test]
@@ -119,7 +127,7 @@ fn shuffled_file_completions_preserve_coverage_even_with_empty_files() {
             send[file].send(()).unwrap();
             assert_eq!(finished.recv_timeout(TIMEOUT).unwrap(), file as u64);
         }
-        assert_eq!(drain(pool), [(0, 7), (1, 7), (3, 7)]);
+        assert_eq!(sorted(drain(pool)), [(0, 7), (1, 7), (3, 7)]);
     }
 }
 
@@ -141,12 +149,13 @@ fn count_and_byte_limits_each_block_and_shutdown_joins_full_queues() {
                 emit(batch(file, 0))?;
                 tx.send(file).unwrap();
                 emit(batch(file, 1))?;
+                emit(batch(file, 2))?;
                 panic!("queue exceeded its limit");
             },
             spawn,
         )
         .unwrap();
-        rx.recv_timeout(TIMEOUT).unwrap();
+        // One file may take every slot. Both workers must end up waiting.
         rx.recv_timeout(TIMEOUT).unwrap();
         pool.wait_for_blocked(2);
         let shared = Arc::downgrade(&pool.shared);
@@ -180,7 +189,8 @@ fn a_later_failure_or_panic_interrupts_a_full_earlier_queue() {
             move |file, emit| {
                 if file == 0 {
                     emit(batch(file, 0))?;
-                    return emit(batch(file, 1));
+                    emit(batch(file, 1))?;
+                    return emit(batch(file, 2));
                 }
                 wait.lock().unwrap().recv_timeout(TIMEOUT).unwrap();
                 assert!(!panic, "injected worker panic");
@@ -294,22 +304,6 @@ fn no_dispatch_on_invalid_limits_empty_inventory_or_partial_start() {
 }
 
 #[test]
-fn oversized_batch_fails_without_waiting_for_space() {
-    let mut cap = limits(2);
-    cap.bytes -= 1;
-    let mut pool = ScanPool::launch(
-        2,
-        ReadCancellation::default(),
-        cap,
-        |file, emit| emit(batch(file, 0)),
-        spawn,
-    )
-    .unwrap();
-    assert!(matches!(pool.next(), Err(UnitError::BatchTooLarge { bytes, limit }) if bytes > limit));
-    assert!(pool.handles.is_empty());
-}
-
-#[test]
 fn charge_counts_backing_capacity_nulls_and_indices_once_per_batch() {
     use arrow::array::Array;
     let binary = BinaryArray::from(vec![Some(&[5u8; 8192][..]), None, Some(&[7u8; 64][..])]);
@@ -337,10 +331,27 @@ impl ScanPool {
             .shared
             .changed
             .wait_timeout_while(self.shared.lock(), TIMEOUT, |s| {
-                s.blocked < count && s.failure.is_none()
+                s.turns.len() < count && s.failure.is_none()
             })
             .unwrap();
-        assert_eq!(state.blocked, count, "worker failure: {:?}", state.failure);
+        assert_eq!(
+            state.turns.len(),
+            count,
+            "worker failure: {:?}",
+            state.failure
+        );
+    }
+
+    fn wait_for_running(&self, count: usize) {
+        let (state, wait) = self
+            .shared
+            .changed
+            .wait_timeout_while(self.shared.lock(), TIMEOUT, |s| {
+                s.running + s.open.len() != count && s.failure.is_none()
+            })
+            .unwrap();
+        assert!(!wait.timed_out(), "{} files run", state.running);
+        assert!(state.failure.is_none(), "{:?}", state.failure);
     }
 
     fn wait_for_failure(&self) {
@@ -394,18 +405,20 @@ fn full_byte_share_is_reusable_after_each_pull() {
     pool.wait_for_blocked(2);
     {
         let state = pool.shared.lock();
-        assert_eq!(
-            state.lanes.iter().map(|lane| lane.bytes).sum::<usize>(),
-            cap.bytes
-        );
-        assert!(state.lanes.iter().all(|lane| lane.queue.len() == 2));
+        assert_eq!(state.bytes, cap.bytes);
+        assert_eq!(state.queue.len(), 4);
     }
+    let seen = drain(pool);
     let expected: Vec<_> = (0..4).flat_map(|f| (0..5).map(move |r| (f, r))).collect();
-    assert_eq!(drain(pool), expected);
+    // Files may interleave. The batches of one file may not.
+    for file in 0..4 {
+        assert!(seen.iter().filter(|b| b.0 == file).is_sorted());
+    }
+    assert_eq!(sorted(seen), expected);
 }
 
 #[test]
-fn a_completed_empty_file_holds_its_slot_until_consumed() {
+fn empty_files_need_no_pull_to_reach_the_end() {
     let (send, recv) = mpsc::channel();
     let mut cap = limits(2);
     cap.workers = 5;
@@ -421,23 +434,12 @@ fn a_completed_empty_file_holds_its_slot_until_consumed() {
     )
     .unwrap();
     assert_eq!(pool.handles.len(), 2);
-    {
-        let (state, _) = pool
-            .shared
-            .changed
-            .wait_timeout_while(pool.shared.lock(), TIMEOUT, |s| {
-                !s.lanes.iter().all(|lane| lane.done)
-            })
-            .unwrap();
-        assert!(state.lanes.iter().all(|lane| lane.done));
-        let mut seen: Vec<_> = recv.try_iter().collect();
-        seen.sort_unstable();
-        assert_eq!(seen, [0, 1]);
-    }
+    // Nothing waits on the caller, so no worker does either.
+    let seen: Vec<_> = (0..7)
+        .map(|_| recv.recv_timeout(TIMEOUT).unwrap())
+        .collect();
+    assert_eq!(sorted(seen), [0, 1, 2, 3, 4, 5, 6]);
     assert_eq!(drain(pool), [] as [(u64, u64); 0]);
-    let mut rest: Vec<_> = recv.iter().collect();
-    rest.sort_unstable();
-    assert_eq!(rest, [2, 3, 4, 5, 6]);
 }
 
 #[test]
@@ -490,11 +492,7 @@ fn all_valid_slices_still_retain_the_original_validity_buffer() {
             .unwrap()
         };
         assert_eq!(drain(start(bytes)), [(0, 0)]);
-        assert!(matches!(
-            start(bytes - 1).next(),
-            Err(UnitError::BatchTooLarge { bytes: required, limit })
-                if required == bytes && limit == bytes - 1
-        ));
+        assert_eq!(drain(start(bytes - 1)), [(0, 0)]);
     }
 }
 
@@ -679,4 +677,358 @@ fn helper_live_index_credit_follows_the_last_retained_buffer() {
     })
     .join()
     .unwrap();
+}
+
+/// A pull in a helper thread, so that a stalled pool fails the test
+/// instead of hanging it. Returns the pool for the next pull.
+fn pull(mut pool: ScanPool) -> (ScanPool, Option<(u64, u64)>) {
+    let (tx, rx) = mpsc::channel();
+    thread::spawn(move || {
+        let got = pool.next().unwrap().map(|b| (b.file, b.start_abs));
+        let _ = tx.send((pool, got));
+    });
+    rx.recv_timeout(TIMEOUT).expect("stalled pull")
+}
+
+#[test]
+fn a_slow_file_does_not_hold_back_the_files_after_it() {
+    // One file can hold far more batches than the queue. If the caller had
+    // to finish it first, every other helper would fill its share and stop.
+    let (release, gate) = mpsc::channel();
+    let gate = Mutex::new(gate);
+    let mut pool = ScanPool::launch(
+        6,
+        ReadCancellation::default(),
+        limits(2),
+        move |file, emit| {
+            emit(batch(file, 0))?;
+            if file == 0 {
+                gate.lock().unwrap().recv_timeout(TIMEOUT).unwrap();
+                emit(batch(file, 1))?;
+            }
+            Ok(())
+        },
+        spawn,
+    )
+    .unwrap();
+    let mut seen = Vec::new();
+    for _ in 0..6 {
+        let got;
+        (pool, got) = pull(pool);
+        seen.push(got.unwrap());
+    }
+    seen.sort_unstable();
+    assert_eq!(seen, (0..6).map(|f| (f, 0)).collect::<Vec<_>>());
+    release.send(()).unwrap();
+    assert_eq!(drain(pool), [(0, 1)]);
+}
+
+#[test]
+fn a_batch_wider_than_the_queue_passes_alone() {
+    // A serial scan holds one batch of any width. So must a helper scan:
+    // the limit bounds what waits beside other batches.
+    let mut cap = limits(2);
+    cap.bytes = 2;
+    let pool = ScanPool::launch(
+        4,
+        ReadCancellation::default(),
+        cap,
+        |file, emit| {
+            emit(batch(file, 0))?;
+            emit(batch(file, 1))
+        },
+        spawn,
+    )
+    .unwrap();
+    let mut seen = drain(pool);
+    seen.sort_unstable();
+    let expected: Vec<_> = (0..4).flat_map(|f| [(f, 0), (f, 1)]).collect();
+    assert_eq!(seen, expected);
+}
+
+#[test]
+fn a_blocked_wide_batch_goes_before_later_narrow_ones() {
+    // The queue holds four narrow batches. The wide one needs it empty. A
+    // narrow batch that arrives while the wide one waits must line up, even
+    // with room for it, or a busy helper could keep the wide one out.
+    let mut cap = limits(2);
+    cap.bytes *= 2;
+    cap.batches = 12;
+    let (queued, first) = mpsc::channel();
+    let (resume, waiting) = mpsc::channel();
+    let gates = Mutex::new((first, waiting));
+    let mut pool = ScanPool::launch(
+        2,
+        ReadCancellation::default(),
+        cap,
+        move |file, emit| {
+            if file == 0 {
+                gates.lock().unwrap().0.recv_timeout(TIMEOUT).unwrap();
+                let mut wide = batch(0, 0);
+                wide.live_idx.reserve(4096);
+                return emit(wide);
+            }
+            emit(batch(1, 0))?;
+            queued.send(()).unwrap();
+            // The wide batch is waiting by now.
+            gates.lock().unwrap().1.recv_timeout(TIMEOUT).unwrap();
+            for start in 1..20 {
+                emit(batch(1, start))?;
+            }
+            Ok(())
+        },
+        spawn,
+    )
+    .unwrap();
+    pool.wait_for_blocked(1);
+    resume.send(()).unwrap();
+    pool.wait_for_blocked(2);
+    assert_eq!(
+        pool.shared.lock().queue.len(),
+        1,
+        "a narrow batch jumped in"
+    );
+    let mut head = Vec::new();
+    for _ in 0..2 {
+        let got;
+        (pool, got) = pull(pool);
+        head.push(got.unwrap());
+    }
+    assert_eq!(head, [(1, 0), (0, 0)]);
+    let rest: Vec<_> = (1..20).map(|start| (1, start)).collect();
+    assert_eq!(drain(pool), rest);
+}
+
+/// Host permits with scripted reads: each file reports its open, then runs.
+fn permitted(
+    files: usize,
+    workers: usize,
+    run: impl Fn(u64, Sink<'_>) -> Result<(), UnitError> + Send + Sync + 'static,
+) -> ScanPool {
+    // Without a join hint the plan keeps every index, so four real tasks
+    // can stand for any number of scripted ones.
+    let plan = Arc::new(crate::read_task_tests::scan_helpers::four_file_plan());
+    let row_out = AtomicBool::new(false);
+    ScanPool::launch_inner(
+        files,
+        plan.token().clone(),
+        Limits {
+            batches: 64,
+            ..limits(workers)
+        },
+        Some(plan),
+        move |file, continued, opened, emit| {
+            // A file continues a scan once a row is out. Before that the
+            // files run one at a time, so no other can emit in between.
+            assert_eq!(continued, row_out.load(Ordering::SeqCst));
+            opened(RowGroupStats::default());
+            run(file, &mut |batch| {
+                row_out.store(true, Ordering::SeqCst);
+                emit(batch)
+            })
+        },
+        spawn,
+    )
+    .unwrap()
+}
+
+/// Pull with a bound, so a stalled scheduler fails instead of hanging.
+fn poll(pool: &mut ScanPool) -> Pull<OutputBatch> {
+    let deadline = std::time::Instant::now() + TIMEOUT;
+    pool.next_interruptible(|| std::time::Instant::now() > deadline)
+        .unwrap()
+}
+
+fn grant(pool: &mut ScanPool, files: u32) {
+    let deadline = std::time::Instant::now() + TIMEOUT;
+    pool.open(files, || std::time::Instant::now() > deadline)
+        .unwrap();
+}
+
+/// The first file's only batch, taken after its worker went idle.
+fn first_batch(pool: &mut ScanPool) {
+    assert!(matches!(poll(pool), Pull::Open(1)));
+    grant(pool, 1);
+    pool.wait_for_running(0);
+    // An idle worker and an unopened file do not justify a second open.
+    assert!(matches!(poll(pool), Pull::Batch(b) if b.file == 0));
+}
+
+#[test]
+fn an_idle_worker_gets_a_file_while_the_caller_waits_for_another() {
+    let (release_one, one) = mpsc::channel();
+    let (release_two, two) = mpsc::channel();
+    let gates = [Mutex::new(one), Mutex::new(two)];
+    let mut pool = permitted(4, 2, move |file, emit| {
+        if let 1 | 2 = file {
+            gates[file as usize - 1]
+                .lock()
+                .unwrap()
+                .recv_timeout(4 * TIMEOUT)
+                .unwrap();
+        }
+        emit(batch(file, 0))
+    });
+    // Dropped before the pool, so a failed check lets its workers end.
+    let (release_one, release_two) = (release_one, release_two);
+    first_batch(&mut pool);
+    assert!(matches!(poll(&mut pool), Pull::Open(2)));
+    grant(&mut pool, 2);
+    // Both workers read and the queue is empty. The probe runs before each
+    // wait, so its third call proves that the caller has waited.
+    let mut polls = 0;
+    let deadline = std::time::Instant::now() + TIMEOUT;
+    let got = pool
+        .next_interruptible(|| {
+            polls += 1;
+            if polls == 3 {
+                release_two.send(()).unwrap();
+            }
+            std::time::Instant::now() > deadline
+        })
+        .unwrap();
+    assert!(matches!(got, Pull::Batch(b) if b.file == 2));
+    pool.wait_for_running(1);
+    // One worker is busy, so one file is wanted, not two.
+    assert!(matches!(poll(&mut pool), Pull::Open(1)));
+    grant(&mut pool, 1);
+    assert!(matches!(poll(&mut pool), Pull::Batch(b) if b.file == 3));
+    release_one.send(()).unwrap();
+    assert_eq!(drain(pool), [(1, 0)]);
+}
+
+#[test]
+fn a_worker_that_goes_idle_wakes_a_waiting_caller() {
+    let (release_one, one) = mpsc::channel();
+    let (release_two, two) = mpsc::channel();
+    let gates = [Mutex::new(one), Mutex::new(two)];
+    let mut pool = permitted(4, 2, move |file, emit| {
+        if let 1 | 2 = file {
+            gates[file as usize - 1]
+                .lock()
+                .unwrap()
+                .recv_timeout(4 * TIMEOUT)
+                .unwrap();
+        }
+        // File 2 has no row: its end alone must wake the caller.
+        if file == 2 {
+            return Ok(());
+        }
+        emit(batch(file, 0))
+    });
+    // Dropped before the pool, so a failed check lets its workers end.
+    let (release_one, release_two) = (release_one, release_two);
+    first_batch(&mut pool);
+    assert!(matches!(poll(&mut pool), Pull::Open(2)));
+    grant(&mut pool, 2);
+    let mut polls = 0;
+    let deadline = std::time::Instant::now() + TIMEOUT;
+    let got = pool
+        .next_interruptible(|| {
+            polls += 1;
+            if polls == 3 {
+                release_two.send(()).unwrap();
+            }
+            std::time::Instant::now() > deadline
+        })
+        .unwrap();
+    assert!(matches!(got, Pull::Open(1)));
+    grant(&mut pool, 1);
+    release_one.send(()).unwrap();
+    assert_eq!(sorted(drain(pool)), [(1, 0), (3, 0)]);
+}
+
+#[test]
+fn workers_wait_for_the_files_a_partial_grant_left_out() {
+    // Files 2 and 3 finish only once both have started. A worker that left
+    // after the partial grant would keep them from ever running together.
+    let both = Arc::new((Mutex::new(0), Condvar::new()));
+    let mut pool = permitted(4, 3, move |file, emit| {
+        if file >= 2 {
+            let (started, changed) = &*both;
+            *started.lock().unwrap() += 1;
+            changed.notify_all();
+            let (_guard, wait) = changed
+                .wait_timeout_while(started.lock().unwrap(), TIMEOUT, |n| *n < 2)
+                .unwrap();
+            assert!(!wait.timed_out(), "file {file} ran alone");
+        }
+        emit(batch(file, 0))
+    });
+    first_batch(&mut pool);
+    assert!(matches!(poll(&mut pool), Pull::Open(3)));
+    grant(&mut pool, 1);
+    pool.wait_for_running(0);
+    assert!(matches!(poll(&mut pool), Pull::Open(2)));
+    grant(&mut pool, 2);
+    assert_eq!(sorted(drain(pool)), [(1, 0), (2, 0), (3, 0)]);
+}
+
+#[test]
+fn every_worker_gets_a_file_beyond_the_size_of_one_request() {
+    let (release, gate) = mpsc::channel::<()>();
+    let gate = Mutex::new(gate);
+    let mut pool = permitted(64, 40, move |file, emit| {
+        if file != 0 {
+            // Closed by the test once all the workers are busy.
+            let _ = gate.lock().unwrap().recv_timeout(TIMEOUT);
+        }
+        emit(batch(file, 0))
+    });
+    // Dropped before the pool, so a failed check lets its workers end.
+    let release = release;
+    first_batch(&mut pool);
+    assert!(matches!(poll(&mut pool), Pull::Open(32)));
+    grant(&mut pool, 32);
+    assert!(matches!(poll(&mut pool), Pull::Open(8)));
+    grant(&mut pool, 8);
+    pool.wait_for_running(40);
+    drop(release);
+    assert_eq!(drain(pool).len(), 63);
+}
+
+#[test]
+fn a_worker_that_finishes_gets_a_new_file_while_another_still_reads() {
+    let (release, gate) = mpsc::channel();
+    let gate = Mutex::new(gate);
+    let mut pool = permitted(4, 2, move |file, emit| {
+        emit(batch(file, 0))?;
+        if file == 1 {
+            gate.lock().unwrap().recv_timeout(TIMEOUT).unwrap();
+            emit(batch(file, 1))?;
+        }
+        Ok(())
+    });
+    let mut seen = Vec::new();
+    for _ in 0..4 {
+        let got;
+        (pool, got) = pull(pool);
+        seen.push(got.unwrap());
+    }
+    assert_eq!(sorted(seen), [(0, 0), (1, 0), (2, 0), (3, 0)]);
+    release.send(()).unwrap();
+    assert_eq!(drain(pool), [(1, 1)]);
+}
+
+#[test]
+fn one_file_is_open_until_a_row_is_out() {
+    let (opened, seen) = mpsc::channel();
+    let mut pool = permitted(4, 3, move |file, emit| {
+        opened.send(file).unwrap();
+        if file < 2 {
+            return Ok(());
+        }
+        emit(batch(file, 0))
+    });
+    for file in 0..3 {
+        // The empty files before the first row never raise the width.
+        assert!(matches!(
+            pool.next_interruptible(|| false),
+            Ok(Pull::Open(1))
+        ));
+        assert!(seen.try_recv().is_err());
+        pool.open(1, || false).unwrap();
+        assert_eq!(seen.recv_timeout(TIMEOUT).unwrap(), file);
+    }
+    assert!(matches!(pool.next_interruptible(|| false), Ok(Pull::Batch(b)) if b.file == 2));
 }

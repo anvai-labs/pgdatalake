@@ -375,7 +375,8 @@ pub unsafe extern "C" fn pg_datalake_scan_helpers_batch_cell_text(
     })
 }
 
-/// Grant one pending wave on the owner thread. The host must hold
+/// Let the pool open some or all of the files it asked for, on the owner
+/// thread. The host must hold
 /// between one and the requested number of file-open permits throughout
 /// this call. Returns 0 after all opens finish or 2 on error.
 ///
