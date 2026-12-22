@@ -4169,14 +4169,13 @@ pub struct PgDatalakeCatalogBatch {
     pub wall_us: u64,
 }
 
-/// Look up `count` tables of the statement being planned together, at most
+/// Look up `count` tables of the query level being planned together, at most
 /// `concurrency` at a time (spec 23 §4, "Concurrent table lookups";
-/// `lakehouse.catalog_concurrency`). Each answer stays in the planning
-/// cycle's scope for that table's statistics walk, which then makes no
-/// load-table request; the requests and their count are the walks' own.
-/// Nothing is sent outside a sharing planning cycle, for fewer than two
-/// tables, or at a concurrency of one. A table whose lookup fails is left to
-/// its walk, which reports the catalog's answer as before.
+/// `lakehouse.catalog_concurrency`). Each answer, a refusal or a 404
+/// included, stays in the planning cycle's scope for that table's statistics
+/// walk, which then makes no load-table request and treats the answer as its
+/// own request's. Nothing is sent outside a sharing planning cycle, for
+/// fewer than two tables, or at a concurrency of one.
 ///
 /// Returns false only when `read_interrupt` reported an interruption; every
 /// request has ended by then and no answer of the batch is kept. `out` may be

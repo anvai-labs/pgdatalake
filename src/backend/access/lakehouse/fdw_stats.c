@@ -66,6 +66,7 @@
 #include "nodes/pathnodes.h"
 #include "nodes/plannodes.h"
 #include "optimizer/pathnode.h"
+#include "optimizer/plancat.h"
 #include "optimizer/planner.h"
 #include "optimizer/prep.h"
 #include "parser/parsetree.h"
@@ -1519,37 +1520,41 @@ stats_batch_options(Oid relid, LakehouseOptions *opts)
 }
 
 /*
- * A query level whose one relation the count path or the managed trivial
- * count answers, so that no statistics walk sizes it (fdw_trivial_count_of,
- * managed_is_trivial_count): an aggregate over a single unqualified relation
- * with no grouping, as the planner holds the level after pulling up its
- * subqueries. A wider shape than either decline is harmless here: its
- * relation is then left to its walk, which asks for itself.
+ * Whether this planning cycle's memo already holds the table at `selector`
+ * (lakehouse_stats_get): its walk at any level is answered from it and asks
+ * the catalog for nothing.
  */
 static bool
-stats_batch_count_level(Query *query)
+stats_memo_holds(Oid relid, const char *selector)
 {
-	return query->commandType == CMD_SELECT && query->hasAggs &&
-		list_length(query->rtable) == 1 && query->jointree != NULL &&
-		list_length(query->jointree->fromlist) == 1 &&
-		query->jointree->quals == NULL && query->groupClause == NIL &&
-		query->groupingSets == NIL && query->havingQual == NULL;
+	ListCell   *lc;
+
+	foreach(lc, lakehouse_stats_memo)
+	{
+		LakehouseRelStats *known = (LakehouseRelStats *) lfirst(lc);
+
+		if (known->relid == relid &&
+			((known->selector == NULL && selector == NULL) ||
+			 (known->selector != NULL && selector != NULL &&
+			  strcmp(known->selector, selector) == 0)))
+			return true;
+	}
+	return false;
 }
 
 /*
  * The relations of one query level whose statistics walk will ask the
  * catalog, decided where the walks themselves are about to run: the level's
- * base relations of ours (after the planner pulled up its subqueries and
- * views, so a count through a pulled-up subquery is seen as the count path
- * sees it), read as the calling user. Left out, as the walks leave them: a
- * sampled relation, an inheritance parent with children, the target of an
- * INSERT (not in the join tree), the relation of a level the count path
- * answers and, once the level's relations are all built (`built`), a
- * relation the planner removed as a useless join. Called earlier, from the
- * first managed relation the planner builds, such a relation is still
- * named: it costs one load-table request no walk takes. Other levels (a
- * subquery planned on its own, a CTE) are named when they are planned; a CTE
- * nothing references is never planned, so never named.
+ * join-tree relations of ours, as the planner holds the level after pulling
+ * up its subqueries and views and folding its constants, read as the calling
+ * user. Left out, as the walks leave them: a sampled relation, an
+ * inheritance parent with children, the target of an INSERT (not in the join
+ * tree), a table this cycle's memo already holds and, once the level's
+ * relations are all built (`built`), a relation the planner removed or
+ * proves empty. A level of one relation is never batched, so the count
+ * path's single relation never is. Other levels (a subquery planned on its
+ * own, a CTE) are named when they are planned; a CTE nothing references is
+ * never planned, so never named.
  */
 static List *
 stats_batch_level_relids(PlannerInfo *root, bool built)
@@ -1559,12 +1564,13 @@ stats_batch_level_relids(PlannerInfo *root, bool built)
 	List	   *relids = NIL;
 	int			rtindex = -1;
 
-	if (stats_batch_count_level(parse) || parse->jointree == NULL)
+	if (parse->jointree == NULL)
 		return NIL;
 	based = get_relids_in_jointree((Node *) parse->jointree, false, false);
 	while ((rtindex = bms_next_member(based, rtindex)) >= 0)
 	{
 		RangeTblEntry *rte = rt_fetch(rtindex, parse->rtable);
+		const char *selector;
 
 		if (rte->rtekind != RTE_RELATION || rte->tablesample != NULL ||
 			(rte->relkind != RELKIND_FOREIGN_TABLE &&
@@ -1573,10 +1579,18 @@ stats_batch_level_relids(PlannerInfo *root, bool built)
 		/* the planner cleared the mark for a relation without children */
 		if (rte->inh)
 			continue;
-		/* a relation the planner removed (a join it proved useless) */
+
+		/*
+		 * Once the level's relations are all built: a relation the planner
+		 * removed, or one it proves empty (a restriction that cannot hold, or
+		 * constraint exclusion), which set_rel_size never sizes.
+		 */
 		if (built && root->simple_rel_array != NULL &&
 			(rtindex >= root->simple_rel_array_size ||
-			 root->simple_rel_array[rtindex] == NULL))
+			 root->simple_rel_array[rtindex] == NULL ||
+			 relation_excluded_by_constraints(root,
+											  root->simple_rel_array[rtindex],
+											  rte)))
 			continue;
 		if (rte->perminfoindex != 0)
 		{
@@ -1587,6 +1601,14 @@ stats_batch_level_relids(PlannerInfo *root, bool built)
 				perminfo->checkAsUser != GetUserId())
 				continue;
 		}
+		/* a table this cycle already looked at: its walk takes the memo */
+		selector = NULL;
+#ifndef LAKEHOUSE_STOCK_FDW
+		if (rte->relkind == RELKIND_FOREIGN_TABLE)
+			selector = rte->lakehouse_snapshot;
+#endif
+		if (stats_memo_holds(rte->relid, selector))
+			continue;
 		if (stats_relation_ours(rte->relid, rte->relkind))
 			relids = list_append_unique_oid(relids, rte->relid);
 	}

@@ -1,8 +1,9 @@
-//! One statement's table lookups made together (specs/lakehouse/23-reader-reuse.md
-//! §4, "Concurrent table lookups"): the load-table requests a planning cycle
-//! would make one after another, in flight at once.
+//! One query level's table lookups made together
+//! (specs/lakehouse/23-reader-reuse.md §4, "Concurrent table lookups"): the
+//! load-table requests its statistics walks would make one after another, in
+//! flight at once.
 //!
-//! The host names the statement's tables when its planning cycle begins. Each
+//! The host names a level's tables where its walks begin. Each
 //! lookup is the one the cycle's statistics walk would make: the same client,
 //! catalog route, bearer token, configuration and storage options, and one
 //! counted request per completed exchange. Only the waiting overlaps. The
