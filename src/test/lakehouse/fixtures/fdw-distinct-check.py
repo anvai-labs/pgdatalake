@@ -147,6 +147,42 @@ def check_join_counts(sql, calls):
             "SELECT 'plan-start'; EXPLAIN (FORMAT JSON) " + q + ";" for q in queries))
         return [json.loads(part)[0]["Plan"]["Plan Rows"] for part in text.split("plan-start\n")[1:]]
 
+    # Capture existing scans only when both actually run to exhaustion.
+    plain = setup.split("SELECT *", 1)[0]
+    capture = plain + "SET LOCAL lakehouse.join_count_capture=on;"
+    sales = "SELECT sum(sensor) FROM sale_keys;"
+    dates = "SELECT sum(block_id),sum(at_limit) FROM calendar_keys;"
+    baseline = plans(plain, [query])
+    assert baseline != [actual]
+    assert plans(plain + sales + dates, [query]) == baseline
+    for incomplete in ["SELECT sensor FROM sale_keys LIMIT 1;",
+                       "SELECT sum(sensor) FROM sale_keys WHERE sensor > 0;",
+                       "SAVEPOINT nested;" + sales + "RELEASE nested;"]:
+        assert plans(capture + dates + incomplete, [query]) == baseline
+    start = len(calls)
+    plans(plain + sales + dates, [])
+    reads = len(calls) - start
+    start = len(calls)
+    captured = plans(capture + sales + dates, [query])
+    assert captured == [actual], (captured, actual)
+    assert reads > 0 and len(calls) - start == reads
+    committed = "SET lakehouse.join_count_session=on;" + capture + dates + sales + "COMMIT;"
+    assert plans(committed + plain, [query]) == [actual]
+    partial = "DECLARE short_read CURSOR FOR SELECT sensor FROM sale_keys; FETCH 1 FROM short_read; CLOSE short_read;"
+    assert plans(committed + capture + partial, [query]) == [actual]
+    assert plans(capture + partial + sales + dates, [query]) == [actual]
+    assert plans(committed + capture + sales, [query]) == baseline
+
+    # psql's escaped semicolon keeps both reads in one simple query.
+    settings = capture.replace("BEGIN;", "").replace("SET LOCAL", "SET")
+    batch = sales.replace(";", r" \; ") + dates.replace(";", r" \; ")
+    keep = settings + "SET lakehouse.join_count_session=on;"
+    assert plans(keep + sales + dates + plain, [query]) == baseline
+    assert plans(settings + batch, [query]) == baseline
+    assert plans(keep + batch + "SELECT 1;" + plain, [query]) == [actual]
+    one_message = settings + batch + r"SELECT 'plan-start' \; EXPLAIN (FORMAT JSON) " + query
+    assert json.loads(sql(one_message).split("plan-start\n")[1])[0]["Plan"]["Plan Rows"] == actual
+
     control = [query + " AND f.sensor=1", query.replace(" JOIN ", " LEFT JOIN ").replace(
         " WHERE d.block_id=0", " AND d.block_id=0"), query.replace("block_id", "changing")]
     native = plans(setup + "SET LOCAL lakehouse.join_count_estimates=off;", [query, *control])

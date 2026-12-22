@@ -72,6 +72,48 @@ class JoinReuse(unittest.TestCase):
             cpu = span([r["cpu_ticks"] * 1000 / run["hz"] for r in trials])
             self.assertIn(f"| {mode.title()} | {refresh} | {elapsed} | {cpu} |", note)
 
+    def test_capture(self):
+        with zipfile.ZipFile(GAP / "join-capture.zip") as z:
+            run = json.loads(z.read("capture.json"))
+        with zipfile.ZipFile(GAP / "join-reuse.zip") as z:
+            control = json.loads(z.read("groups.json"))
+        for field in ("pins", "inputs", "queries"):
+            self.assertEqual(run[field], control[field])
+        self.assertEqual(run["settings"], dict(control["settings"], temp_file_limit="256MB"))
+        modes = ["native", "refresh", "capture"]
+        self.assertEqual([case["mode"] for case in run["cases"]], modes)
+        self.assertEqual([case["mode"] for case in run["trials"]],
+                         [m for i in range(3) for m in modes[i:] + modes[:i]])
+        for case in run["cases"] + run["trials"]:
+            mode = case["mode"]
+            self.assertEqual(case["session"], "off" if mode == "native" else "on")
+            self.assertEqual(case["capture"], "on" if mode == "capture" else "off")
+            self.assertEqual(case["sums"], run["cases"][0]["sums"])
+            self.check_refresh(run, dict(case, mode="counts" if mode == "refresh" else "native"))
+            self.assertEqual(len(case["transactions"]), 5)
+            if "elapsed_ns" in case:
+                self.assertLess(0, case["collection_ns"])
+                self.assertLess(case["collection_ns"], case["elapsed_ns"])
+                self.assertEqual([tx["digest"] for tx in case["transactions"]],
+                                 [digest(ref["rows"]) for ref in control["refs"]])
+                continue
+            self.assertEqual(case["locks"], 2 if mode == "refresh" else 0)
+            for tx, row in zip(case["transactions"], control["calendar"]):
+                self.assertEqual(tx["locks"], 0)
+                join = tx["plan"]
+                while join["Node Type"] != "Hash Join":
+                    join, = join["Plans"]
+                self.assertEqual((join["Actual Loops"], join["Actual Rows"]), (1, row[-1]))
+                self.assertEqual(join["Plan Rows"] == row[-1], mode != "native")
+
+        note = (GAP / "join-capture.md").read_text()
+        for mode in modes:
+            trials = [r for r in run["trials"] if r["mode"] == mode]
+            initial = span([r["collection_ns"] / 1e6 for r in trials])
+            elapsed = span([r["elapsed_ns"] / 1e6 for r in trials])
+            cpu = span([r["cpu_ticks"] * 1000 / run["hz"] for r in trials])
+            self.assertIn(f"| {mode.title()} | {initial} | {elapsed} | {cpu} |", note)
+
     def test_reuse(self):
         with zipfile.ZipFile(GAP / "join-reuse.zip") as z:
             screen, distinct, items, groups = [

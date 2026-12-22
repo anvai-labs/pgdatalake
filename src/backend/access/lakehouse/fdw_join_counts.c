@@ -3,7 +3,7 @@
  *    Backend-local join sizing experiment (spec 19 section 6.5).
  *
  * One complete integer frequency table and one small dimension, from
- * explicit full-file refreshes. Never open a scan in the planner.
+ * explicit refreshes or complete scans. Never open a scan in the planner.
  *-------------------------------------------------------------------------
  */
 #include "postgres.h"
@@ -22,6 +22,7 @@
 #include "optimizer/optimizer.h"
 #include "optimizer/pathnode.h"
 #include "parser/parse_relation.h"
+#include "utils/builtins.h"
 #include "utils/guc.h"
 #include "utils/hsearch.h"
 #include "utils/inval.h"
@@ -63,6 +64,7 @@ struct LakehouseJoinCounts
 	AttrNumber	filter;
 	uint64		generation;
 	HTAB	   *groups;
+	int64		live;
 	int64		nulls;
 	DimensionRow *rows;
 	int			used;
@@ -72,6 +74,8 @@ struct LakehouseJoinCounts
 
 static bool enabled;
 static bool session_counts;
+static bool capture;
+static LakehouseJoinCounts *pending;
 static bool retained;
 static LakehouseJoinCounts *fact;
 static LakehouseJoinCounts *dimension;
@@ -105,6 +109,8 @@ binding_changed(Datum arg, int cacheid, uint32 hashvalue)
 static void
 forget_counts(void *ptr)
 {
+	if (pending == ptr)
+		pending = NULL;
 	if (fact == ptr)
 		fact = NULL;
 	if (dimension == ptr)
@@ -136,6 +142,8 @@ assign_session_counts(bool value, void *extra)
 	if (!value)
 	{
 		drop_retained();
+		if (pending)
+			pending->reusable = false;
 		if (fact)
 			fact->reusable = false;
 		if (dimension)
@@ -175,21 +183,22 @@ counts_allowed(void)
 	return enabled && IsTransactionBlock() && !IsSubTransaction() && superuser();
 }
 
-LakehouseJoinCounts *
-lakehouse_counts_start(Relation rel, int ncols)
+static LakehouseJoinCounts *
+counts_create(Relation rel, int ncols)
 {
 	LakehouseJoinCounts *c;
 	MemoryContext context;
 	MemoryContext old;
 	HASHCTL		ctl = {0};
 
-	if (ncols > 2 || !counts_allowed())
-		return NULL;
-	drop_retained();
 	context = AllocSetContextCreate(CurrentMemoryContext, "lakehouse join counts", ALLOCSET_DEFAULT_SIZES);
 	old = MemoryContextSwitchTo(context);
 	c = palloc0_object(LakehouseJoinCounts);
 	c->context = context;
+	c->cleanup.func = forget_counts;
+	c->cleanup.arg = c;
+	MemoryContextRegisterResetCallback(c->context, &c->cleanup);
+
 	c->generation = collecting_generation;
 	c->role = GetUserId();
 	c->reusable = session_counts && c->role == GetAuthenticatedUserId();
@@ -209,6 +218,124 @@ lakehouse_counts_start(Relation rel, int ncols)
 	}
 	MemoryContextSwitchTo(old);
 	return c;
+}
+
+LakehouseJoinCounts *
+lakehouse_counts_start(Relation rel, int ncols)
+{
+	if (ncols > 2 || !counts_allowed())
+		return NULL;
+	drop_retained();
+	return counts_create(rel, ncols);
+}
+
+/* Fence option lookup as well as execution against binding changes. */
+uint64
+lakehouse_capture_generation(void)
+{
+	return collecting_generation;
+}
+
+/*
+ * One tentative summary across all cursors. Keep it under the executor
+ * until a serial scan has consumed every task. Never evict a committed
+ * pair just because a cursor opened or a partial batch was fetched.
+ */
+void
+lakehouse_capture_begin(ForeignScanState *node, LakehouseExecState *state, uint64 before)
+{
+	ForeignScan *scan = (ForeignScan *) node->ss.ps.plan;
+	PlannedStmt *stmt = node->ss.ps.state->es_plannedstmt;
+	Relation	rel = node->ss.ss_currentRelation;
+	int			n = state->projected_fields;
+	Form_pg_attribute attrs[2] = {NULL, NULL};
+	LakehouseJoinCounts *c;
+	MemoryContext old;
+	int64		snapshot;
+
+	if (!capture || pending || !counts_allowed() || GetUserId() != GetAuthenticatedUserId() ||
+		state->parallel || scan->scan.plan.parallel_aware ||
+		stmt->commandType != CMD_SELECT || list_length(stmt->rtable) != 1 ||
+		stmt->hasModifyingCTE || stmt->dependsOnRole || rel->rd_rel->relrowsecurity ||
+		OidIsValid(scan->checkAsUser) || scan->scan.plan.qual ||
+		scan->fdw_exprs || scan->fdw_recheck_quals || state->rte_selector ||
+		state->predicate_json || (scan->fdw_private && strVal(linitial(scan->fdw_private))[0]) ||
+		n < 1 || n > 2 || !state->opts.read_binding.expected_table_uuid ||
+		!state->opts.snapshot_id)
+		return;
+	snapshot = pg_datalake_scan_snapshot_id(state->session);
+	if (snapshot <= 0 || snapshot != pg_strtoint64(state->opts.snapshot_id) ||
+		!SearchSysCacheExists2(USERMAPPINGUSERSERVER, ObjectIdGetDatum(GetUserId()),
+							   ObjectIdGetDatum(GetForeignTable(RelationGetRelid(rel))->serverid)))
+		return;
+	for (int i = 0; i < n; i++)
+	{
+		Form_pg_attribute attr = TupleDescAttr(RelationGetDescr(rel), state->proj_attnos[i]);
+
+		if (attr->attgenerated || (attr->atttypid != INT2OID &&
+								   attr->atttypid != INT4OID && attr->atttypid != INT8OID))
+			return;
+		attrs[i] = attr;
+	}
+	if (before != collecting_generation)
+		return;
+	old = MemoryContextSwitchTo(node->ss.ps.state->es_query_cxt);
+	c = counts_create(rel, n);
+	MemoryContextSwitchTo(old);
+	if (lakehouse_counts_bind(c, state->session, attrs[0], attrs[1]))
+		pending = state->capture = c;
+	else
+		MemoryContextDelete(c->context);
+}
+
+void
+lakehouse_capture_batch(LakehouseExecState *state)
+{
+	LakehouseJoinCounts *c = state->capture;
+
+	if (c->overflow)
+		return;
+	if (state->rescan_calls || state->batch.n_cols != state->projected_fields ||
+		state->batch.live_count > (uint64) (PG_INT64_MAX - c->live))
+	{
+		c->overflow = true;
+		return;
+	}
+	for (int i = 0; i < state->projected_fields; i++)
+	{
+		if (state->batch.cols[i].kind != LAKE_BATCH_INT64 ||
+			state->maps[state->proj_attnos[i]].target == LAKE_FAST_NONE)
+		{
+			c->overflow = true;
+			return;
+		}
+	}
+	c->live += state->batch.live_count;
+	lakehouse_counts_add(c, &state->batch);
+}
+
+static bool
+counts_complete(LakehouseJoinCounts *c)
+{
+	return !c->overflow && c->generation == collecting_generation &&
+		(!c->groups || hash_get_num_entries(c->groups) + (c->nulls > 0) <= MAX_FACT_GROUPS);
+}
+
+void
+lakehouse_capture_end(LakehouseExecState *state)
+{
+	LakehouseJoinCounts *c = state->capture;
+
+	state->capture = NULL;
+	pending = NULL;
+	if (!state->capture_eof || state->shared || state->rescan_calls ||
+		state->files_opened != state->task_count || state->groups_pruned ||
+		!capture || !counts_allowed() || c->role != GetUserId() ||
+		!counts_complete(c))
+		return;
+	drop_retained();
+	lakehouse_counts_finish(c, c->live, state->opts.read_binding.expected_table_uuid,
+							state->opts.snapshot_id);
 }
 
 /*
@@ -251,7 +378,7 @@ lakehouse_counts_bind(LakehouseJoinCounts *c, ScanSession *session,
 	return key_id > 0 && (!filter || (filter_id > 0 && key_id != filter_id));
 }
 
-/* Called only after distinct_batch has validated both physical columns. */
+/* Both collectors validate the integer batch layout before calling. */
 void
 lakehouse_counts_add(LakehouseJoinCounts *c, const PgDatalakeRowBatch *batch)
 {
@@ -322,8 +449,7 @@ lakehouse_counts_finish(LakehouseJoinCounts *c, int64 live, const char *uuid, co
 
 	if (*slot)
 		MemoryContextDelete((*slot)->context);
-	if (c->overflow || c->generation != collecting_generation ||
-		(c->groups && hash_get_num_entries(c->groups) + (c->nulls > 0) > MAX_FACT_GROUPS))
+	if (!counts_complete(c))
 		return;
 	c->generation = generation;
 	if (c->reusable)
@@ -340,9 +466,6 @@ lakehouse_counts_finish(LakehouseJoinCounts *c, int64 live, const char *uuid, co
 		MemoryContextSwitchTo(old);
 	}
 	MemoryContextSetParent(c->context, TopTransactionContext);
-	c->cleanup.func = forget_counts;
-	c->cleanup.arg = c;
-	MemoryContextRegisterResetCallback(c->context, &c->cleanup);
 	*slot = c;
 }
 
@@ -566,6 +689,11 @@ lakehouse_join_counts_init(void)
 							 "Set before both refreshes. Turn off to discard the pair.",
 							 &session_counts, false, PGC_SUSET, GUC_DISALLOW_IN_FILE | GUC_NOT_WHILE_SEC_REST,
 							 check_session_counts, assign_session_counts, NULL);
+	DefineCustomBoolVariable("lakehouse.join_count_capture",
+							 "Collect join counts during complete serial foreign scans.",
+							 "Use one integer column for fact counts or two for a key and filter in table order.",
+							 &capture, false, PGC_SUSET, GUC_DISALLOW_IN_FILE | GUC_NOT_WHILE_SEC_REST,
+							 check_session_counts, NULL, NULL);
 	RegisterXactCallback(counts_xact, NULL);
 	CacheRegisterSyscacheCallback(ATTNUM, binding_changed, (Datum) 0);
 	CacheRegisterSyscacheCallback(RELOID, binding_changed, (Datum) 0);

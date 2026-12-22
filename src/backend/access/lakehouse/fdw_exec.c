@@ -161,6 +161,7 @@ lakehouse_BeginForeignScan(ForeignScanState *node, int eflags)
 	TupleDesc	tupdesc;
 	StringInfoData proj;
 	int			proj_col = 0;
+	uint64		before;
 
 	/* An upper COUNT scan has no base relation or input tuple. */
 	{
@@ -191,6 +192,7 @@ lakehouse_BeginForeignScan(ForeignScanState *node, int eflags)
 	if (eflags & EXEC_FLAG_EXPLAIN_ONLY)
 		return;
 
+	before = lakehouse_capture_generation();
 	tupdesc = RelationGetDescr(rel);
 
 	ExtractOptions(RelationGetRelid(rel),
@@ -353,6 +355,7 @@ lakehouse_BeginForeignScan(ForeignScanState *node, int eflags)
 	 * estimate and its initialization cannot disagree.
 	 */
 	state->plan_json = lakehouse_export_plan_json(state);
+	lakehouse_capture_begin(node, state, before);
 }
 
 /*
@@ -588,6 +591,7 @@ lakehouse_IterateForeignScan(ForeignScanState *node)
 						CHECK_FOR_INTERRUPTS();
 						continue;
 					}
+					state->capture_eof = true;
 					return ExecClearTuple(slot);
 				}
 			}
@@ -657,6 +661,8 @@ lakehouse_IterateForeignScan(ForeignScanState *node)
 											   state->typioparams[i],
 											   &state->maps[i]);
 				}
+				if (state->capture)
+					lakehouse_capture_batch(state);
 			}
 
 			{
@@ -1067,6 +1073,8 @@ lakehouse_EndForeignScan(ForeignScanState *node)
 									state->opts.namespace, state->opts.table);
 #endif
 
+	if (state->capture)
+		lakehouse_capture_end(state);
 	MemoryContextUnregisterResetCallback(GetMemoryChunkContext(state), &state->cleanup);
 	lakehouse_release_foreign_scan(state);
 	node->fdw_state = NULL;
