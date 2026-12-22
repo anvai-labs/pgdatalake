@@ -121,6 +121,14 @@ typedef struct LakehouseJoinFilterFace
 
 	/* The shared block of a parallel scan, or NULL without one. */
 	LakehouseJoinFilterShared *(*shared_of) (PlanState *node);
+
+	/*
+	 * Optional. Before a serial build rescan clears a sibling's active bound,
+	 * stop any probe pass that captured it. False aborts the rescan with the
+	 * old binding intact. Do not rewind or reset the probe filter here. Its
+	 * owner decides how to resume.
+	 */
+	bool		(*stop_bound_probe) (PlanState *node);
 } LakehouseJoinFilterFace;
 
 /*

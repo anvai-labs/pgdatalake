@@ -139,6 +139,158 @@ serial_tids(struct ProbePool *pool, ScanSession *session, const char *projection
 	pg_datalake_scan_file_open_rewind(session);
 }
 
+/*
+ * Keep the private build binding inside this test translation unit.
+ * Nothing in a SQL face gets access to the build's internal state.
+ */
+#include "join_filter.c"
+
+struct SiblingProbe
+{
+	PlanState	node;
+	LakehouseJoinFilter probe;
+	LakehouseJoinFilter build;
+	LakehouseJoinBuild hook;
+	ScanSession *session;
+	LakehouseHelperGrant *grant;
+	LakehouseHelperPass pass;
+	int			clears;
+	bool		refuse;
+};
+
+/* Observe the clear itself, before a rewind could mask its absence. */
+static struct SiblingProbe *observed_sibling;
+
+extern void __real_pg_datalake_join_clear(ScanSession *session);
+void		__wrap_pg_datalake_join_clear(ScanSession *session);
+
+void
+__wrap_pg_datalake_join_clear(ScanSession *session)
+{
+	struct SiblingProbe *s = observed_sibling;
+
+	if (s)
+	{
+		PgDatalakeScanHelperStats stats;
+
+		if (session != s->session || s->grant->handle || s->grant->count ||
+			pg_datalake_scan_helpers_stats(s->pass.handle, &stats))
+			elog(ERROR, "clearing wrong session or clearing before sibling stop");
+		s->clears++;
+	}
+	__real_pg_datalake_join_clear(session);
+}
+
+static LakehouseJoinFilterShared *
+sibling_shared(PlanState *node)
+{
+	return NULL;
+}
+
+static ScanSession *
+sibling_session(PlanState *node)
+{
+	struct SiblingProbe *s = (struct SiblingProbe *) node;
+
+	return s->session;
+}
+
+static bool
+sibling_stop(PlanState *node)
+{
+	struct SiblingProbe *s = (struct SiblingProbe *) node;
+
+	if (observed_sibling != s || s->hook.stopped || !s->probe.join_bound_active ||
+		s->probe.join_retired)
+		elog(ERROR, "probe retirement started after its binding changed");
+	lakehouse_check_helper_pass(s->grant, &s->pass, true);
+	return !s->refuse && lakehouse_scan_helpers_release(s->grant);
+}
+
+static struct SiblingProbe *
+bind_sibling(ScanSession *session, LakehouseHelperGrant *grant)
+{
+	static const LakehouseJoinFilterFace face = {
+		.shared_of = sibling_shared,
+		.session_of = sibling_session,
+		.stop_bound_probe = sibling_stop
+	};
+	struct SiblingProbe *s = palloc0(sizeof(*s));
+
+	s->grant = grant;
+	s->session = session;
+	lakehouse_join_filter_set_scan(&s->probe, &face, &s->node);
+	lakehouse_join_filter_set_scan(&s->build, &face, NULL);
+	s->build.build_hook = &s->hook;
+	s->hook.probe = &s->probe;
+	s->hook.sealed = true;
+	s->hook.nkeys = 1;
+	s->hook.keys[0].probe_column = "score";
+	s->probe.n_join_filters = 1;
+	s->probe.join_deps = list_make1(&s->hook);
+	filter_slot_init(&s->probe.local_filters[0]);
+	filter_slot_merge(&s->probe.local_filters[0], 512, 2047, 2);
+	lakehouse_join_filter_pull(&s->probe, NULL);
+	if (!s->probe.join_bound_active || !s->probe.bound_before_probe)
+		elog(ERROR, "fixture did not install a sibling range");
+	return s;
+}
+
+static void
+test_sibling_retirement(struct SiblingProbe *s, LakehouseHelperPass *partial)
+{
+	MemoryContext old = CurrentMemoryContext;
+	PgDatalakeScanHelperStats stats;
+
+	s->pass = *partial;
+
+	/* Refusal must leave the entire old pass eligible for cleanup. */
+	s->refuse = true;
+	PG_TRY();
+	{
+		lakehouse_join_filter_rescan(&s->build);
+		elog(ERROR, "unexpected sibling stop success");
+	}
+	PG_CATCH();
+	{
+		ErrorData  *error;
+
+		MemoryContextSwitchTo(old);
+		error = CopyErrorData();
+		FlushErrorState();
+		if (strcmp(error->message, "could not stop lakehouse join probe") != 0)
+			ReThrowError(error);
+		FreeErrorData(error);
+	}
+	PG_END_TRY();
+	lakehouse_check_helper_pass(s->grant, partial, true);
+	if (s->clears || !pg_datalake_scan_helpers_stats(partial->handle, &stats) ||
+		s->hook.stopped || s->probe.join_retired || !s->probe.join_bound_active)
+		elog(ERROR, "refused stop changed the sibling binding");
+	s->refuse = false;
+	lakehouse_join_filter_rescan(&s->build);
+	if (s->clears != 1 || !s->hook.stopped || !s->probe.join_retired || s->probe.join_bound_active ||
+		!s->probe.join_bound_done || s->grant->handle || s->grant->count ||
+		pg_datalake_scan_helpers_stop(partial->handle, NULL, 0) != 1)
+		elog(ERROR, "sibling pass survived its build rescan");
+}
+
+static void
+rescan_build(struct SiblingProbe *s, LakehouseHelperPass *partial)
+{
+	observed_sibling = s;
+	PG_TRY();
+	{
+		test_sibling_retirement(s, partial);
+	}
+	PG_FINALLY();
+	{
+		observed_sibling = NULL;
+	}
+	PG_END_TRY();
+	pg_datalake_scan_file_open_rewind(s->session);
+}
+
 static int
 begin_probe(struct ProbePool *pool, MemoryContext owner, int port, int mode)
 {
@@ -146,6 +298,7 @@ begin_probe(struct ProbePool *pool, MemoryContext owner, int port, int mode)
 	ManagedReadObservation *observation;
 	ScanSession *session;
 	LakehouseHelperRequest start = {0};
+	struct SiblingProbe *sibling = NULL;
 	int			workers;
 	char		err[512] = {0};
 	char	   *endpoint;
@@ -184,26 +337,38 @@ begin_probe(struct ProbePool *pool, MemoryContext owner, int port, int mode)
 	start.authorization = pool;
 	PG_TRY();
 	{
+		/* The first pass may see only files 1 through 3. */
+		if (mode == 11)
+			sibling = bind_sibling(session, &pool->grant);
+		if (mode == 10 && !pg_datalake_join_add_range(session, "score", 512, 2047, false))
+			elog(ERROR, "could not install the fixture join range");
 		if (mode == 9)
 			serial_tids(pool, session, start.projection);
 		workers = lakehouse_scan_helpers_start(&pool->grant, owner, &start, err, sizeof(err));
-		if (workers > 0 && (mode == 7 || mode == 8))
+		if (workers > 0 && (mode == 7 || mode == 8 || mode == 10 || mode == 11))
 		{
 			LakehouseHelperPass partial = {.handle = pool->grant.handle, .session = session};
 			LakehouseFileOpen cursor = {.requested = 2};
 			PgDatalakeRowBatch batch;
 			uint64		file;
 
+			if (sibling)
+				sibling->probe.probe_started = true;
 			if (lakehouse_next_helper_batch(&pool->grant, &partial, &cursor,
 											&file, &batch, err, sizeof(err)) != 0 ||
-				file != 0 || batch.live_count != 512)
+				batch.live_count != 512)
 				elog(ERROR, "expected one batch before rescan");
+			if (file != (mode == 10 || mode == 11 ? 1 : 0))
+				elog(ERROR, "unexpected first file before rescan: " UINT64_FORMAT, file);
 
 			/*
 			 * End the borrow. The next demand retains the cut but needs a new
 			 * grant.
 			 */
-			lakehouse_scan_helpers_rescan(&pool->grant, &partial);
+			if (sibling)
+				rescan_build(sibling, &partial);
+			else
+				lakehouse_scan_helpers_rescan(&pool->grant, &partial);
 			pool->allowed = mode != 8;
 			workers = lakehouse_scan_helpers_start(&pool->grant, owner, &start, err, sizeof(err));
 			if (workers <= 0 || pool->grant.handle == partial.handle)
@@ -246,13 +411,23 @@ open_probe_slots(struct ProbeSlots *slots, Oid oid)
 	if (!slots->rel->rd_islocaltemp || desc->natts != 3 ||
 		TupleDescAttr(desc, 0)->atttypid != INT8OID ||
 		TupleDescAttr(desc, 1)->atttypid != TEXTOID ||
-		TupleDescAttr(desc, 2)->atttypid != TEXTOID)
-		elog(ERROR, "expected a temporary bigint, text and text fixture table");
+		(TupleDescAttr(desc, 2)->atttypid != TEXTOID &&
+		 TupleDescAttr(desc, 2)->atttypid != VARCHAROID))
+		elog(ERROR, "expected a temporary bigint, text and text or varchar fixture table");
 	getTypeInputInfo(TupleDescAttr(desc, 2)->atttypid, &input, &slots->param);
 	fmgr_info(input, &slots->input);
 	slots->slot = MakeSingleTupleTableSlot(desc, &TTSOpsHeapTuple);
 	slots->scratch = AllocSetContextCreate(CurrentMemoryContext,
 										   "probe slot row", ALLOCSET_SMALL_SIZES);
+}
+
+/* Report how far this pass advanced without replacing the input error. */
+static void
+probe_input_context(void *arg)
+{
+	const struct ProbeSlots *slots = arg;
+
+	errcontext("fixture input after %zu heap copies", slots->count);
 }
 
 /* Use local indexes for column values, file-absolute positions for TIDs. */
@@ -281,6 +456,7 @@ copy_probe_batch(struct ProbeSlots *slots, uint64 handle, uint64 file, const PgD
 		uint32		lr = batch->live_idx[i];
 		MemoryContext old;
 		const char *rendered;
+		ErrorContextCallback context;
 		char		err[512] = {0};
 
 		if (slots->count >= lengthof(slots->copies) || lr >= batch->rows)
@@ -306,8 +482,13 @@ copy_probe_batch(struct ProbeSlots *slots, uint64 handle, uint64 file, const PgD
 		if (!rendered)
 			elog(ERROR, "fixture score conversion: %s", err);
 		slot->tts_isnull[2] = false;
+		context.callback = probe_input_context;
+		context.arg = slots;
+		context.previous = error_context_stack;
+		error_context_stack = &context;
 		slot->tts_values[2] = lakehouse_input_utf8(maps[2].in_func, rendered,
 												   maps[2].typioparam, maps[2].typmod);
+		error_context_stack = context.previous;
 		lakehouse_store_slot(slot, slots->rel);
 		MemoryContextSwitchTo(old);
 
@@ -375,7 +556,9 @@ check_probe_slots(struct ProbeSlots *slots, struct ProbePool *pool)
  * 4 pause with three slots, 5 verify one file with two slots,
  * 6 as 5 but revoke access after the first file,
  * 7 rescan after one batch, 8 deny the second begin,
- * 9 copy sparse heap slots and check rows 2047 and 2048 from both files.
+ * 9 copy sparse heap slots and check rows 2047 and 2048 from both files,
+ * 10 rescan a pass narrowed by a join range,
+ * 11 rescan its build while another portal stays suspended.
  */
 PG_FUNCTION_INFO_V1(probe_pool);
 Datum
@@ -425,7 +608,7 @@ probe_pool(PG_FUNCTION_ARGS)
 		}
 		if (status != 0)
 			elog(ERROR, "fixture pull: %s", err);
-		if (mode == 5 || mode == 6 || mode == 7)
+		if (mode == 5 || mode == 6 || mode == 7 || mode == 10 || mode == 11)
 		{
 			/* materialize() writes six files in score order. */
 			if (file >= 6 || batch.start_abs != 0 || batch.rows != 512 ||

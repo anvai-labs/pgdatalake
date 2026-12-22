@@ -1763,8 +1763,16 @@ real fallback selection, render the live cell on the calling thread
 and pass it through PostgreSQL's text input function. Check the
 result against the decimal score after teardown. The two-column
 probe rejected this extra attribute before fallback was added.
-The check exercises an unfunded test scan. Funded conversion,
-type errors and pending transaction changes remain untested here.
+The first two live scores are 12 and 1,026. Use a third attribute
+of varchar(1) and then varchar(3) to fail after zero and one heap
+copies respectively. Require the same SQLSTATE and primary message
+as PostgreSQL COPY with those values and type limits. After each
+failure roll back the savepoint, check that the helper threads have
+exited and explicitly retry with an unrestricted text column. Require
+one catalog lookup per attempt and all ten rows on the retry. This
+tests the input function and its cleanup before any result escapes
+the probe. It does not test an executor retry after a visible row.
+Funded conversion and pending transaction changes remain untested here.
 This qualifies the numeric loopback fixture only. Hostname resolution,
 forks with suspended scans, ongoing
 authorization, memory admission and SQL result parity need their own
@@ -1936,9 +1944,24 @@ The [scripted probe](../../../src/test/lakehouse/fixtures/scan-helper-admission.
 observes the order of stop, join-filter reset and rewind, including failed
 stop and late rescan of a replaced pass. The [live fixture](../../../src/test/lakehouse/fixtures/scan-helper-backend.py)
 consumes a partial pass, retains the session, and starts a new pass
-at file zero with a different handle. Check all 3,072 scores and one
-catalog table lookup across both passes. A separate case denies the
-second begin. All helpers must exit in either case.
+at file zero with a different handle. Test the initial pass both
+without a hint and with the score range 512 through 2,047 installed
+before startup. The range must shift its first batch from file zero
+to file one. Without the hint the new control saw file zero. After
+rewind check all 3,072 scores and one catalog table lookup across
+both passes, including files outside the initial range. A separate
+case denies the second begin. All helpers must exit in each case.
+
+A serial build rescan can also invalidate a bound on a sibling probe.
+If a probe face supplies a stop callback, call it before retiring the
+active binding or clearing the session hint. On refusal, raise an error
+with the binding and old handle intact for cleanup. The live fixture
+observes zero clears on refusal, then one clear on the correct session
+after the old grant is gone. A second, suspended portal keeps its own
+workers and cursor. Only the private fixture supplies this callback.
+The probe owner still decides when it is safe to rewind. This check
+does not authorize restarting after visible output or cover shared
+parallel hash state.
 
 These checks exercise a private helper pass. Ordinary SQL still needs
 executor ownership of the session, slot and task state, and retirement

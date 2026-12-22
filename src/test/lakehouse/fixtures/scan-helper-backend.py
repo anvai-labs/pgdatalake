@@ -3,6 +3,7 @@ import argparse
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from importlib import import_module
+from io import StringIO
 import json
 from pathlib import Path
 import signal
@@ -51,11 +52,11 @@ class Objects(dict):
         return super().__getitem__(key)
 
 
-def check_tids(cur, route):
+def check_tids(cur, route, verify):
     """Two ordered files with physical gaps on both sides of a TID block."""
     from embedded_reader_fixture import materialize
 
-    keep = [{2, 1026, 2047, 2048, 2050}, {4, 1029, 2047, 2048, 2049}]
+    keep = [{12, 1026, 2047, 2048, 2050}, {4, 1029, 2047, 2048, 2049}]
     size = 2051
     fields = [analyze.FIELDS[0], dict(analyze.FIELDS[1], required=False)]
     vector = {
@@ -87,6 +88,39 @@ def check_tids(cur, route):
         cur.execute("CREATE TEMP TABLE probe_slot_row(score bigint, label text, score_text text)")
         probe.expect(cur, 10, f"SELECT probe_slots({port}, 9, 'probe_slot_row')")
         assert calls.count(("GET", route)) == 1, calls
+
+        # The first two live scores are 12 and 1026. COPY uses the same
+        # PostgreSQL type input function as the backend fallback.
+        for width, copied in ((1, 0), (3, 1)):
+            cur.execute(f"CREATE TEMP TABLE probe_bad_{width}("
+                        f"score bigint, label text, score_text varchar({width}))")
+            cur.execute("SAVEPOINT reference_input")
+            try:
+                cur.copy_expert(f"COPY probe_bad_{width}(score_text) FROM STDIN",
+                                StringIO("12\n1026\n"))
+                raise AssertionError("expected COPY input error")
+            except psycopg2.errors.StringDataRightTruncation as exc:
+                expected = (exc.pgcode, exc.diag.message_primary)
+                assert f"line {copied + 1}," in exc.diag.context, exc
+            cur.execute("ROLLBACK TO SAVEPOINT reference_input")
+            cur.execute("RELEASE SAVEPOINT reference_input")
+
+            before = calls.count(("GET", route))
+            cur.execute("SAVEPOINT helper_input")
+            try:
+                cur.execute(f"SELECT probe_slots({port}, 9, 'probe_bad_{width}')")
+                raise AssertionError("expected helper input error")
+            except psycopg2.errors.StringDataRightTruncation as exc:
+                assert (exc.pgcode, exc.diag.message_primary) == expected, exc
+                assert f"fixture input after {copied} heap copies" in exc.diag.context, exc
+            cur.execute("ROLLBACK TO SAVEPOINT helper_input")
+            cur.execute("RELEASE SAVEPOINT helper_input")
+            verify(0)
+            assert calls.count(("GET", route)) == before + 1, calls
+            probe.expect(cur, 10, f"SELECT probe_slots({port}, 9, 'probe_slot_row')")
+            verify(0)
+            assert calls.count(("GET", route)) == before + 2, calls
+    print("early and late input errors matched COPY, drained and allowed an explicit retry")
     print("ten copied heap slots matched serial TIDs, table OID, nullable label and fallback score")
 
 
@@ -156,7 +190,7 @@ def check(bindir, module, *, production):
             print("EOF and COPY passed")
             cur.execute("CREATE FUNCTION probe_slots(int,int,regclass) RETURNS bigint AS %s, 'probe_pool' "
                         "LANGUAGE C STRICT PARALLEL UNSAFE", (str(module),))
-            check_tids(cur, route)
+            check_tids(cur, route, verify)
             verify(0)
             # A has two queue slots. Even with three requested workers
             # it must leave one CPU permit free for B.
@@ -250,13 +284,14 @@ def check(bindir, module, *, production):
 
             # A partially consumed pass must restart from the pinned
             # session. Rescan cannot acquire new catalog metadata.
-            start = len(calls)
-            suspend("rescanned", 7)
-            verify(2)
-            resume("rescanned")
-            verify(0)
-            assert calls[start:].count(("GET", route)) == 1, calls[start:]
-            conn.rollback()
+            for mode in (7, 10):
+                start = len(calls)
+                suspend("rescanned", mode)
+                verify(2)
+                resume("rescanned")
+                verify(0)
+                assert calls[start:].count(("GET", route)) == 1, calls[start:]
+                conn.rollback()
             try:
                 cur.execute(pool(8))
                 raise AssertionError("rescan started despite grant loss")
@@ -264,7 +299,22 @@ def check(bindir, module, *, production):
                 assert exc.diag.message_primary == "lakehouse: scan helper access denied", exc
                 conn.rollback()
             verify(0)
-            print("real partial pass rewound, reauthorized and drained at the original pin")
+            print("partial passes with and without a join range rewound at the original pin")
+
+            # A distinct build can retire a partially consumed probe.
+            # The unrelated portal must keep its threads and cursor position.
+            suspend("unrelated")
+            unrelated = verify(2)
+            start = len(calls)
+            suspend("sibling", 11)
+            assert unrelated < verify(3)
+            resume("sibling")
+            assert verify(2) == unrelated
+            assert calls[start:].count(("GET", route)) == 1, calls[start:]
+            resume("unrelated")
+            verify(0)
+            conn.rollback()
+            print("build rescan stopped its probe before clearing the range and preserved its peer")
 
             objects.hold = True
             with ThreadPoolExecutor(1) as executor:
@@ -355,9 +405,10 @@ def run(bindir, build):
             subprocess.run(["cc", "-std=gnu17", "-O2", "-ffunction-sections", "-fvisibility=hidden",
                             "-shared", "-fPIC", "-Werror=implicit-function-declaration",
                             "-Wl,--gc-sections", "-Wl,--wrap=pg_datalake_available_parallelism",
-                            "-Wl,--wrap=pg_datalake_scan_helpers_stop_all", "-I", lake, "-I", build, "-I", includes, fixture / "scan-helper-backend.c",
+                            "-Wl,--wrap=pg_datalake_scan_helpers_stop_all",
+                            "-Wl,--wrap=pg_datalake_join_clear", "-I", lake, "-I", build, "-I", includes, fixture / "scan-helper-backend.c",
                             lake / "scan_helper_admission.c", lake / "read_planning.c",
-                            lake / "reader_admission.c", lake / "join_filter.c",
+                            lake / "reader_admission.c",
                             lake / "batch_fill.c", library,
                             "-lpthread", "-ldl", "-lm", "-o", module], check=True)
 
