@@ -1016,5 +1016,10 @@ cover skew, empty input, errors, panics, cancellation, close, an abandoned
 stage and inexact coverage. An
 [external host](../../../src/backend/access/lakehouse/core/pgdatalake-core/tests/finite_stage.rs)
 drives its own graph through the public API. CI runs both with and without
-the Reader's default features. They use in-memory inputs. Storage, engine
-adoption and performance qualification remain separate.
+the Reader's default features. They use in-memory inputs.
+[Tile tests](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/read_task_tests/embedded_cache/finite_tiles.rs)
+run the adapter over the tiles of one pinned table with deletes, against a
+loopback origin that records each request. They cover rows and requests
+equal to a serial read, a failed tile, cancellation and limits that are too
+small. They run with the default features only. Engine adoption and
+performance qualification remain separate.
