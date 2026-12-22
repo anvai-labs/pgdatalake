@@ -53,6 +53,7 @@ struct LakehouseJoinCounts
 	MemoryContextCallback cleanup;
 	Oid			role;
 	Oid			relid;
+	uint32		relhash;
 	AttrNumber	key;
 	AttrNumber	filter;
 	uint64		generation;
@@ -67,6 +68,7 @@ struct LakehouseJoinCounts
 static bool enabled;
 static LakehouseJoinCounts *fact;
 static LakehouseJoinCounts *dimension;
+static uint64 collecting_generation;
 static uint64 generation;
 static joinrel_setup_hook_type previous_hook;
 static planner_shutdown_hook_type previous_shutdown;
@@ -80,6 +82,16 @@ static int	counts_id;
 static void
 binding_changed(Datum arg, int cacheid, uint32 hashvalue)
 {
+	/*
+	 * Keep the broad fence during collection. For completed counts only, a
+	 * nonzero RELOID hash can rule out both inputs. A reset (zero), collision
+	 * or any other watched cache still invalidates the pair.
+	 */
+	collecting_generation++;
+	if (cacheid == RELOID && hashvalue != 0 &&
+		(!fact || fact->relhash != hashvalue) &&
+		(!dimension || dimension->relhash != hashvalue))
+		return;
 	generation++;
 }
 
@@ -112,9 +124,10 @@ lakehouse_counts_start(Relation rel, int ncols)
 	old = MemoryContextSwitchTo(context);
 	c = palloc0_object(LakehouseJoinCounts);
 	c->context = context;
-	c->generation = generation;
+	c->generation = collecting_generation;
 	c->role = GetUserId();
 	c->relid = RelationGetRelid(rel);
+	c->relhash = GetSysCacheHashValue1(RELOID, ObjectIdGetDatum(c->relid));
 	if (ncols == 2)
 	{
 		c->rows = palloc_array(DimensionRow, MAX_DIM_ROWS);
@@ -242,9 +255,10 @@ lakehouse_counts_finish(LakehouseJoinCounts *c, int64 live)
 
 	if (*slot)
 		MemoryContextDelete((*slot)->context);
-	if (c->overflow || c->generation != generation ||
+	if (c->overflow || c->generation != collecting_generation ||
 		(c->groups && hash_get_num_entries(c->groups) + (c->nulls > 0) > MAX_FACT_GROUPS))
 		return;
+	c->generation = generation;
 	if (c->groups)
 	{
 		old = MemoryContextSwitchTo(c->context);
@@ -446,7 +460,7 @@ lakehouse_join_counts_init(void)
 {
 	DefineCustomBoolVariable("lakehouse.join_count_estimates",
 							 "Size eligible integer joins from transaction-local complete frequencies.",
-							 "Compatible with runtime join-key pruning.", &enabled, false, PGC_SUSET, 0, NULL, NULL, NULL);
+							 "Compatible with runtime join-key pruning. Refresh both summaries after input relation changes.", &enabled, false, PGC_SUSET, 0, NULL, NULL, NULL);
 	CacheRegisterSyscacheCallback(ATTNUM, binding_changed, (Datum) 0);
 	CacheRegisterSyscacheCallback(RELOID, binding_changed, (Datum) 0);
 	CacheRegisterSyscacheCallback(FOREIGNTABLEREL, binding_changed, (Datum) 0);

@@ -493,7 +493,7 @@ class NativeResultAuditTest(unittest.TestCase):
             control = json.loads(archive.read("receipt.json"))
         with zipfile.ZipFile(gap / "join-counts.zip") as archive:
             runs = {name: json.loads(archive.read(name + ".json"))
-                    for name in ("baseline", "repeat", "candidate", "quiet")}
+                    for name in ("baseline", "repeat", "candidate", "quiet", "targeted")}
         self.assertEqual(runs["baseline"]["binary"], runs["repeat"]["binary"])
         self.assertEqual(runs["candidate"]["binary"], runs["quiet"]["binary"])
         self.assertNotEqual(runs["baseline"]["binary"]["module"],
@@ -506,6 +506,8 @@ class NativeResultAuditTest(unittest.TestCase):
             years = (2001, 1998, 1995) if name == "repeat" else (1995, 1998, 2001)
             for table, channel in run["channels"].items():
                 self.assertEqual(channel["settings"]["max_parallel_workers_per_gather"], "0")
+                if name == "targeted":
+                    self.assertEqual(channel["settings"]["autovacuum"], "on")
                 if name == "quiet":
                     self.assertEqual(channel["settings"]["autovacuum"], "off")
                 fact = control["facts"][table]

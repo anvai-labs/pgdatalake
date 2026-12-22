@@ -18,7 +18,8 @@ BEGIN
   IF NOT EXISTS (SELECT FROM pg_settings
                   WHERE name = 'lakehouse.join_count_estimates'
                     AND boot_val = 'off' AND context = 'superuser'
-                    AND extra_desc LIKE '%runtime join-key pruning%') THEN
+                    AND extra_desc LIKE '%runtime join-key pruning%'
+                    AND extra_desc LIKE '%input relation changes%') THEN
     RAISE EXCEPTION 'unexpected join count experiment settings';
   END IF;
 END

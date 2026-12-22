@@ -1666,6 +1666,13 @@ through deletes to EOF. The relation locks and catalog invalidations
 bound reuse of the attribute mappings. No raw counts enter shared
 statistics through this control.
 
+At refresh start record the relation's RELOID syscache hash. During
+collection count all watched invalidations. After a successful refresh
+use a separate counter shared by the completed sides. Increment it for
+all watched events except a nonzero RELOID hash differing from every
+retained relation hash. Zero may denote a reset. A collision can cost
+an estimate but cannot establish a match for sizing.
+
 For a supported top-level join, `joinrel_setup_hook` replaces only the
 join relation row estimate before path enumeration. Sum the fact
 frequency of each selected non-NULL dimension key with multiplicity.
@@ -1854,6 +1861,10 @@ remains SeaweedFS until the compose-swap slice lands.
 - No per-query online learning: the loop is batch retrain from telemetry, receipt-gated.
 
 ## Superseded
+
+2026-12-21 · §6.5 used one invalidation counter across collection
+and reuse. An unrelated table rename discarded a completed pair.
+Keep the broad collection check and narrow RELOID handling on reuse.
 
 2026-12-21 · §6.5 required pruning off to avoid losing runtime bounds
 on role-dependent plans. Recording the source of the role dependency

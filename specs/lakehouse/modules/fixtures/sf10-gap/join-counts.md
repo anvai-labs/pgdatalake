@@ -43,10 +43,25 @@ counterparts. For catalog in 1998, pruning reduced the probe from
   run (`quiet`) of the same candidate with autovacuum off in a fresh
   cluster matched all nine counts or floors in both modes.
 
-We did not trace invalidations. The experiment can discard both
+These four runs did not trace invalidations. The experiment can discard both
 summaries on unrelated catalog activity. Order and fresh ANALYZE
 samples also matter when interpreting these runs. They cannot identify
 the cause of the miss. Keep ordinary maintenance enabled in service.
+
+## Follow-up with targeted relation invalidation
+
+The distinct fixture reproduces a fallback without relying on
+background activity. Rename an unrelated foreign table and rename it
+back after refreshing both sides. Before the change the join estimate
+dropped to 166 instead of 388,574. The fixture also renames each input
+in turn and requires the native estimate for those controls.
+
+The additional `targeted` run used the same baseline plus the cumulative
+C and header patch through the invalidation change. It followed the
+candidate order with autovacuum on. Both pruning modes matched all
+nine counts or floors with sizing enabled. Catalog 2001 estimated
+2,852,599 rows against 71,730 with sizing off. This run alone cannot
+show which invalidations occurred during the earlier runs.
 
 ## Reproduction
 
