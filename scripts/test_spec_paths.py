@@ -583,6 +583,28 @@ class SpecPathsTest(unittest.TestCase):
         self.assertEqual(self.other('[r]: #ok\n"An aside." More text.').returncode, 0)
         self.assertEqual(self.other("[^]: gone.md\n\n[y][^]").returncode, 1)
 
+    def test_special_labels_keep_the_original_paragraph_boundaries(self):
+        sys.path.insert(0, str(Path(__file__).resolve().parent))
+        import check_spec_paths as reader
+        for prefix in ("", "> ", "- "):
+            for label in (" ", "\t", "^"):
+                with self.subTest(prefix=prefix, label=label):
+                    text = f"{prefix}[{label}]: gone.md"
+                    rows = list(reader.prose(text))
+                    kinds = [kind for _, _, kind, _ in rows if kind != "extra"]
+                    self.assertEqual(kinds, ["text" if label == "^" else "definition"])
+                    want = [(1, "link", "gone.md")] if label == "^" else []
+                    self.assertEqual(list(reader.citations(rows)), want)
+                    self.setUp()
+                    self.refused(text + "`\n`[y](gone.md)`", 5,
+                                 "a backtick or note marker beside a blank or caret-only label")
+
+        # The second target must be reported once even when prose is retired.
+        for prefix in ("", "## Superseded\n\n"):
+            text = prefix + "[^]: #ok\n[r]: gone.md\n\n## Current\n\n[y][r]"
+            self.assertEqual(list(reader.citations(reader.prose(text))),
+                             [(text.count("\n", 0, text.index("[r]:")) + 1, "link", "gone.md")])
+
     def test_whitespace_is_not_a_reference_label(self):
         # GitHub GFM shows this as a paragraph (SP25). The note retires its link.
         for label in (" ", "  ", "\t"):

@@ -95,23 +95,24 @@ REFERENCE_TARGET = r"""(?:<((?:[^<>\n\\]|\\.)*)>|(""" + destination(reference=Tr
 DESTINATION = re.compile(TARGET)
 # A relative link's target, after "](".
 LINK = re.compile(r"\]\([ \t]*" + TARGET + TITLE + r"[ \t]*\)")
-# The definition of a reference-style link, read from its label: a line holds one at the
-# start of a block, past any indentation and block-quote and list markers. A label starting
-# "^" followed by at least one more character is a footnote.
-# A label of only spaces and tabs is paragraph text, even before a colon.
-LABEL = r"\[(?!\^[^\]])(?![ \t]*\])[^\]]+\]"
+# Preserve the original block grammar. At a block start it treats a
+# whitespace-only label as a definition and leaves a lone caret in prose.
+# Citation reporting corrects both without changing the paragraph split.
+LABEL = r"\[(?!\^)[^\]]+\]"
+POSSIBLE_LABEL = r"\[(?!\^[^\]])[^\]]+\]"
+BLANK_LABEL = re.compile(r"\[[ \t]+\]:")
 # Only the established destination grammar can end a paragraph. The broader
 # reference spelling can add a citation, never remove a line from that paragraph.
 DEFINITION = re.compile(LABEL + r":[ \t]*" + TARGET + TITLE + r"[ \t]*$")
-REFERENCE = re.compile(LABEL + r":[ \t]*" + REFERENCE_TARGET + TITLE + r"[ \t]*$")
+REFERENCE = re.compile(POSSIBLE_LABEL + r":[ \t]*" + REFERENCE_TARGET + TITLE + r"[ \t]*$")
 # The start of a definition, its label and target: what stands past it when the definition
 # is not complete on the line, as when its title runs on to the next.
-DEFINITION_START = re.compile(LABEL + r":[ \t]*" + REFERENCE_TARGET)
+DEFINITION_START = re.compile(POSSIBLE_LABEL + r":[ \t]*" + REFERENCE_TARGET)
 # A definition whose target is on the next line, and the "(" that opens an
 # inline link: neither can be read one line at a time when its link runs on.
-DEFINITION_OPEN = re.compile(LABEL + r":[ \t]*$")
+DEFINITION_OPEN = re.compile(POSSIBLE_LABEL + r":[ \t]*$")
 # A label and its colon, as this check reads a label: up to the first "]".
-DEFINITION_LABEL = re.compile(LABEL + r"(?=:)")
+DEFINITION_LABEL = re.compile(POSSIBLE_LABEL + r"(?=:)")
 # A footnote definition: a label that begins with "^". GitHub ends a paragraph with such a line
 # wherever it stands and shows its text in a footnote; markdown-it-py reads a link reference
 # definition where a block starts, and text after a paragraph line.
@@ -775,13 +776,6 @@ def paragraphs(blocks, extra):
                     raise CannotRun(cannot_read(
                         "ambiguous continuation after a prefixed reference definition; "
                         "leave a blank line between definitions").format(number=line.number))
-        # An escaped or split label can define a reference without matching
-        # DEFINITION_LABEL. Allow clear uses such as [y][r] after the extra
-        # target. Otherwise require a blank before a possible second label.
-        if after_extra and body.startswith("[") and not re.match(r"\[[^\\\[\]]*\](?!:)", body):
-            raise CannotRun(cannot_read("possible second definition after a literal trailing backslash; "
-                                        "leave a blank line between definitions")
-                            .format(number=line.number))
         if FOOTNOTE.match(body):
             # GitHub ends a paragraph with the line wherever it stands: where a block starts,
             # after a paragraph line, on a lazy line of a list item, under a quote marker. Read
@@ -794,6 +788,29 @@ def paragraphs(blocks, extra):
         # Leave headers in the paragraph. The delimiter row splits them
         # into cells before any backticks are paired.
         header = reference_header(blocks, position, state or fresh, after_code, body)
+        blank = BLANK_LABEL.match(body)
+        if (blank or body.startswith("[^]:")) and ("`" in body or NOTE.search(body)):
+            raise CannotRun(cannot_read("a backtick or note marker beside a blank or caret-only "
+                                        "label; use a plain label or write the example in a fence")
+                            .format(number=line.number))
+        # An escaped or split label can define a reference without matching
+        # DEFINITION_LABEL. A simple use such as [y][r] is unambiguous.
+        if (after_extra and not header and body.startswith("[")
+                and not re.match(r"\[[^\\\[\]]*\](?!:)", body)):
+            if extra[line.number - 1].endswith("\\"):
+                raise CannotRun(cannot_read("possible second definition after a literal trailing "
+                                            "backslash; leave a blank line between definitions")
+                                .format(number=line.number))
+            # A plain column-zero definition following a lone caret is
+            # still part of the same paragraph here. Keep its target even
+            # in a superseded section, without changing the span input.
+            following = REFERENCE.match(text)
+            if (not following or not DEFINITION.match(text) or blank
+                    or "`" in text or NOTE.search(text)):
+                raise CannotRun(cannot_read("possible second definition after a caret-only "
+                                            "label; leave a blank line between definitions")
+                                .format(number=line.number))
+            extra[line.number] = target_of(following)
         if begins != CODE and (not paragraph or begins) and not header:
             # Where a block starts, a link reference definition is read from its label,
             # past the markers of a list item or a block quote; GitHub shows nothing of it.
@@ -818,7 +835,7 @@ def paragraphs(blocks, extra):
                 defined = not body[start.end():].strip(" \t")  # no title on this line
                 open_items = still_open(open_items, text)
                 continue
-            if reference:
+            if reference and not blank:
                 # This match adds an obligation only. Do not clear paragraph,
                 # consume the line or change how subsequent blocks start.
                 if "`" in body or NOTE.search(body):
@@ -1298,8 +1315,10 @@ def link_path(target):
 
 def citations(lines):
     """Yield (line number, kind, citation) for every rooted path and relative link."""
+    extra_line = None
     for number, line, kind, spans in lines:
         if kind == "extra":
+            extra_line = number
             path = link_path(line)
             if path:
                 yield number, "link", path
@@ -1313,9 +1332,9 @@ def citations(lines):
         # A table row is a sequence of cells. Do not reconstruct a
         # definition by joining them in the column-zero fallback.
         defined = DEFINITION.match(text) if kind != "table" else None
-        # The column-zero fallback never included caret labels. Only
-        # collect one when the block reader actually found a definition.
-        if defined and (kind == "definition" or not text.startswith("[^]:")):
+        # A whitespace-only label never names a target. A lone caret's
+        # target is supplied separately, leaving the paragraph intact.
+        if defined and number != extra_line and not BLANK_LABEL.match(text):
             # The old bare grammar can consume a tab after a backslash.
             # For an actual definition prefer the target before a title.
             if kind == "definition":

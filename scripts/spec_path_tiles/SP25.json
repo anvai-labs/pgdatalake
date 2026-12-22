@@ -130,6 +130,44 @@
         true,
         false
       ]
+    },
+    "blank_before_table": {
+      "reason": "GitHub GFM shows a live link despite the backticks before a later table",
+      "status": "promoted",
+      "edits": [
+        {
+          "probe": "[ ]: #x`\nTitle\n|---|\n[y](gone.md)`",
+          "control": "[ ]: #x\nTitle\n|---|\n[y](#ok)"
+        }
+      ],
+      "known": [],
+      "desired": "line 1: a backtick or note marker beside a blank or caret-only label; use a plain label or write the example in a fence",
+      "github": [
+        [
+          "gone.md"
+        ],
+        true,
+        false
+      ]
+    },
+    "caret_before_table": {
+      "reason": "GitHub GFM shows a live link despite the backticks before a later table",
+      "status": "promoted",
+      "edits": [
+        {
+          "probe": "[^]: #x`\n`[y](gone.md)`\na|b\n---|---",
+          "control": "[^]: #x\n`[y](gone.md)`\na|b\n---|---"
+        }
+      ],
+      "known": [],
+      "desired": "line 1: a backtick or note marker beside a blank or caret-only label; use a plain label or write the example in a fence",
+      "github": [
+        [
+          "gone.md"
+        ],
+        true,
+        false
+      ]
     }
   }
 }

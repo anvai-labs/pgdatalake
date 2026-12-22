@@ -87,7 +87,7 @@ MUTATIONS = [
     ("a last line's span ends where it starts", 'last[3] if k == last[0] else len(paragraph[k].text)))', '0 if k == last[0] else len(paragraph[k].text)))'),
     ('an unclosed link is read', '        if depth:\n            return ("opens a link', '        if False:\n            return ("opens a link'),
     ('link parentheses not nested', 'depth += (text[offset] == "(") - (text[offset] == ")")', 'depth -= (text[offset] == ")")'),
-    ('every definition is refused', 'DEFINITION_OPEN = re.compile(LABEL + r":[ \\t]*$")', 'DEFINITION_OPEN = re.compile(LABEL + r":")'),
+    ('every definition is refused', 'DEFINITION_OPEN = re.compile(POSSIBLE_LABEL + r":[ \\t]*$")', 'DEFINITION_OPEN = re.compile(POSSIBLE_LABEL + r":")'),
     ('an escaped bracket opens a link', '        if not escaped(text, at):', '        if True:'),
     ('headings are scanned for notes', '            yield line.number, line.text, "heading", ()\n            continue\n        if line.kind == "fence":', '            yield line.number, line.text, "heading", ()\n        if line.kind == "fence":'),
     ('indented code is scanned for notes', 'while rest and not alone:', 'while rest:'),

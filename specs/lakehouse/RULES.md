@@ -479,8 +479,13 @@ way, so that it never passes text GitHub shows differently:
   the line includes a backtick or a superseded note marker, or a tab
   makes the destination and title ambiguous, encode the backslash
   as `%5C`. Shorten labels over 999 UTF-8 bytes. Remove control characters
-  other than tabs from definitions. A lone caret is an ordinary label.
-  Spaces and tabs alone start no definition. A table header takes
+  other than tabs from definitions. A lone caret names a target.
+  Spaces and tabs alone name none. The check keeps the existing paragraph
+  boundaries for these two labels and corrects the targets separately.
+  If the line contains a backtick or superseded note marker, use a plain
+  label or put the example in a code fence. After a caret-only label,
+  leave a blank line before a second definition unless it is plain text
+  at column zero. A table header takes
   precedence over a definition. Backticks in a table pair within a cell.
   A row cannot define a reference across cells. The check refuses an
   escaped pipe in a possible header, even without a valid label. In a data
@@ -489,8 +494,7 @@ way, so that it never passes text GitHub shows differently:
   whitespace, a list marker or mismatched rows make the boundary
   ambiguous. This includes blank labels and a one-column table with
   pipes only in the delimiter row or alignment colons and no pipes.
-  Leave a blank line after the definition
-  or reword the header.
+  Leave a blank line after the definition or reword the header.
   A target may hold a `>` or a `<` after its first
   character, as in CommonMark; a bare one may not begin with `<`, and GitHub
   reads no link there. A definition whose label holds a bracket, a backslash
