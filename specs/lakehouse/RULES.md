@@ -483,8 +483,9 @@ way, so that it never passes text GitHub shows differently:
   Spaces and tabs alone name none. The check keeps the existing paragraph
   boundaries for these two labels and corrects the targets separately.
   Leave a blank line between a blank label and a possible definition.
-  If an ordered item numbered other than 1 starts with a definition
-  and may continue a paragraph, leave a blank line before the list.
+  If an ordered item numbered other than 1 starts with a possible
+  definition and may continue a paragraph, leave a blank line before
+  the list. This includes escaped and split labels.
   If the line contains a backtick or superseded note marker, use a plain
   label or put the example in a code fence. After a caret-only label,
   leave a blank line before a second definition unless it is plain text

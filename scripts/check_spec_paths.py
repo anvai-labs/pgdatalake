@@ -764,6 +764,16 @@ def paragraphs(blocks, extra):
             continue
         begins = begins_block(blocks, position, state or fresh, bool(paragraph))
         body = definition_body(text)
+        # An escaped or split label need not match DEFINITION_LABEL.
+        # Only a plain closed label without a colon rules it out here.
+        possible = body.startswith("[") and not re.match(r"\[[^\\\[\]]*\](?!:)", body)
+        if (possible and paragraph and markdown_blocks.list_item(lead)
+                and not markdown_blocks.interrupting_item(lead)):
+            # GFM can end a one-column table where the paragraph
+            # reader still sees prose and ignores this list marker.
+            raise CannotRun(cannot_read(
+                "an ordered list definition may continue the paragraph; "
+                "leave a blank line before the list").format(number=line.number))
         label = DEFINITION_LABEL.match(body)
         if label:
             if len(label[0][1:-1].encode("utf-8")) > 999:
@@ -773,13 +783,6 @@ def paragraphs(blocks, extra):
                 # cmark-gfm and markdown-it disagree on whether DEL ends a bare target.
                 raise CannotRun(cannot_read("a control character in a possible reference definition; "
                                             "remove the control character").format(number=line.number))
-            if (paragraph and markdown_blocks.list_item(lead)
-                    and not markdown_blocks.interrupting_item(lead)):
-                # GFM can end a one-column table where the paragraph
-                # reader still sees prose and ignores this list marker.
-                raise CannotRun(cannot_read(
-                    "an ordered list definition may continue the paragraph; "
-                    "leave a blank line before the list").format(number=line.number))
             if adjacent and BLANK_LABEL.match(definition_body(blocks[position - 1].text)):
                 # The old block grammar splits after a blank label, but
                 # prose may continue and make the next definition literal.
@@ -809,10 +812,7 @@ def paragraphs(blocks, extra):
             raise CannotRun(cannot_read("a backtick or note marker beside a blank or caret-only "
                                         "label; use a plain label or write the example in a fence")
                             .format(number=line.number))
-        # An escaped or split label can define a reference without matching
-        # DEFINITION_LABEL. A simple use such as [y][r] is unambiguous.
-        following = (after_extra and not header and body.startswith("[")
-                     and not re.match(r"\[[^\\\[\]]*\](?!:)", body))
+        following = after_extra and not header and possible
         if following:
             if extra[line.number - 1].endswith("\\"):
                 raise CannotRun(cannot_read("possible second definition after a literal trailing "

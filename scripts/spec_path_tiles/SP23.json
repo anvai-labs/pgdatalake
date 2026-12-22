@@ -541,6 +541,30 @@
       ],
       "known": [],
       "desired": "line 3: an ordered list definition may continue the paragraph; leave a blank line before the list"
+    },
+    "ordered_escaped": {
+      "reason": "cmark-gfm renders this reference after a one-column table even when the label is not plain text on one line",
+      "status": "promoted",
+      "edits": [
+        {
+          "probe": "Title\n|---|\n2. [a\\]]: gone.md\\\n\n[y][a\\]]",
+          "control": "Title\n|---|\n\n2. [a]: #ok\\\n\n[y][a]"
+        }
+      ],
+      "known": [],
+      "desired": "line 3: an ordered list definition may continue the paragraph; leave a blank line before the list"
+    },
+    "ordered_split": {
+      "reason": "cmark-gfm renders this reference after a one-column table even when the label is not plain text on one line",
+      "status": "promoted",
+      "edits": [
+        {
+          "probe": "Title\n|---|\n2. [a\nb]: gone.md\\\n\n[y][a b]",
+          "control": "Title\n|---|\n\n2. [a]: #ok\\\n\n[y][a]"
+        }
+      ],
+      "known": [],
+      "desired": "line 3: an ordered list definition may continue the paragraph; leave a blank line before the list"
     }
   }
 }
