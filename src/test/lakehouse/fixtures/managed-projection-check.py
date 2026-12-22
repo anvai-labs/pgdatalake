@@ -129,8 +129,11 @@ def projection_only():
             plan = scans(run, query, execute=False)
             assert not calls, calls
             assert [p.get("Lakehouse Cut Projection Candidate Columns") for p in plan] == widths, plan
+            # The plan's list is a candidate: no line may name it as the columns read.
+            assert not any("Lakehouse Projection" in p for p in plan), plan
             assert run(query) == answer, query
             plan = scans(run, query)
+            assert not any("Lakehouse Projection" in p for p in plan), plan
             assert [p["Lakehouse Cut Projected Columns Applied"] for p in plan] == widths, plan
             assert not any(p["Lakehouse Cut Pruning Applied"] for p in plan), plan
         run("SET plan_cache_mode=force_generic_plan")
@@ -192,6 +195,8 @@ def inner_join_projection():
         scan, = scans(run, "EXECUTE mixed_cut")
         assert scan["Lakehouse Cut Projection Candidate Columns"] == 2, scan
         assert scan["Lakehouse Cut Projected Columns Applied"] == 0, scan
+        # The overlay row makes the scan full width: the candidate's names would be wrong.
+        assert "Lakehouse Projection" not in scan, scan
         print("passed pure inner join, mixed cut and prepared overlay projection", flush=True)
 
 
@@ -247,8 +252,9 @@ def v2_coverage():
             calls.clear()
             scan, = scans(run, statement)
             assert scan["Lakehouse Cut Pruning Applied"] is applied, scan
-            assert scan["Lakehouse Files Examined"] == len(bands), scan
-            assert scan["Lakehouse Files Pruned"] == len(bands) - len(keep), scan
+            assert scan["Iceberg files examined"] == len(bands), scan
+            # one rule for both faces: the line is printed only when something was pruned
+            assert scan.get("Iceberg files pruned", 0) == len(bands) - len(keep), scan
             actual = {path.rsplit("/", 1)[-1] for method, path in calls
                       if method == "GET" and path.endswith(".parquet")}
             assert actual == {f"band-{i}.parquet" for i in keep}, (actual, keep)
@@ -294,7 +300,7 @@ def v2_coverage():
         q = "SELECT id FROM managed WHERE id = 11"
         assert run(q) == ["11", "11"]
         scan, = scans(run, q)
-        assert scan["Lakehouse Files Pruned"] == 0, scan
+        assert "Iceberg files pruned" not in scan, scan      # printed only when something was pruned
     print("passed managed v2 bounds, signed reads, cached plans and overlay fallback", flush=True)
 
 
@@ -322,6 +328,8 @@ def domain(pg_type, ice_type, arrow_type, value, failure=None, applied=None, *, 
             assert sql(db, prefix + query + " ORDER BY id").splitlines() == ["1", "1", "2"]
             plan = json.loads(sql(db, prefix + "EXPLAIN (ANALYZE, COSTS OFF, FORMAT JSON) " + query))[0]["Plan"]
             assert plan["Lakehouse Cut Projected Columns Applied"] == applied, plan
+            # A column whose conversion must not be omitted widens the candidate.
+            assert "Lakehouse Projection" not in plan, plan
         assert any(path.endswith("rows.parquet") for _, path in calls)
         print("passed", pg_type, failure or applied, flush=True)
 

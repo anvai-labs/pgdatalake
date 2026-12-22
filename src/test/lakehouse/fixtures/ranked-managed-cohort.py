@@ -81,7 +81,7 @@ def scan_summary(plan):
                 "applied": node.get("Lakehouse Cut Projected Columns Applied"),
                 "loops": node.get("Actual Loops"),
                 "rows": node.get("Actual Rows"),
-                "tasks": node.get("Lakehouse Scan Tasks"),
+                "tasks": node.get("Iceberg scan tasks"),
             })
     return scans
 
