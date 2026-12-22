@@ -342,7 +342,7 @@ records are private.
 | ScanUnit F2 | 06h, 01k | ADR-102 D4 | reader pool consumes host-issued split tickets, never mints | coordinator consumes, never mints | Proposed |
 | Expression subset F4 | 06h, 02g, 06g | TD-LAKEIO-5 | none | none | Proposed |
 | Admission port F5 | 06h, 21a, 02d, 01k | ADR-102 D8, TD-LAKEIO-4 | byte budget per cluster, separate from throughput | executor sizing from the budget plus untracked overhead | Proposed |
-| Runtime port F6 | 06h | TD-LAKEIO-4 | none | none | Proposed |
+| Runtime port F6 | 06h | TD-LAKEIO-4 | none | none | [Recorded object I/O](#f6-recorded-object-runtime-2026-12-21), host Spawn pending |
 | Frame F3, F7, F8, F10 | 06h, 06g | TD-LAKEIO-5 | none; the PostgreSQL product runs no customer callbacks | hosted jobs a separate profile with its own receipts | Proposed |
 | Writer sink F9 | 06h, 05d, 07 | ADR-102 D2; ADR-097 D3 writer unchanged | none | none | Proposed |
 | Streaming seam | ProximaDB | ADR-102 D6, TD-LAKEIO-2 | none | none | Proposed |
@@ -483,3 +483,82 @@ The ProximaDB ADR-100 and ADR-102 D7 adoption gate still requires
 TD-LAKEIO-3 trace propagation, complete reconciliation including
 credential and lower-client traffic, and its own dependency promotion.
 Keep the existing host defaults, C layout and Python snapshot intact.
+
+## F6 recorded object runtime (2026-12-21)
+
+An async host can have a working reactor and still deadlock a pull by
+blocking the very thread that must drive it. Keep one synchronous worker
+per active pull sequence, scheduled and bounded by the host. Let the
+host choose a reusable Tokio runtime when it initializes its service.
+
+```text
+host worker outside Tokio       per-open RunReadOptions
+  authorize, resolve, decode        | with_io_runtime
+  open or pull ---------------------+
+        |                           |
+        v                           v
+  scoped StorageIo.read ----> selected Runtime.block_on
+        |                      request + cancellation timer
+        +-- finish or drop --> release credits, return on caller
+```
+
+* Build a shareable `ReaderIoRuntime` from the host's Tokio builder with
+  I/O and time enabled. Expose the runtime for other host work. Keep it
+  alive across pulls and cancellation through the final clone, then
+  initiate nonblocking shutdown even on an async thread. No Reader pool,
+  per-pull construction, ambient selection or raw handle. A handle alone
+  cannot drive a current-thread reactor and a bare runtime may lack a
+  timer. Hosts must keep clocks running and bound any blocking work.
+* Attach the selection to the open's private cancellation context.
+  External clones still signal the same cancellation flag. The Reader
+  checks for an entered runtime before recorded admission and pull and
+  again before driving object futures. Never call a host grant or resolver
+  from a spawned transport task. Preserve cancellation polling, range
+  limits, validation, per-handle authority and the single attempt meter.
+* The selection covers recorded storage reads including metadata,
+  manifests, deletes and data. Keep scoped S3 clients off the process
+  connection pool on this route. An idle socket belongs to its reactor.
+  Keep the normal transport within a scan and the existing immutable
+  cache rules across opens. The REST pointer lookup retains its private
+  runtime and explicit socket shutdown. Native resolution stays with the
+  host. No option means the existing blocking path, including PostgreSQL
+  and Python. No change to writes or any ABI.
+
+Gate with a signed held fill, cancellation and fresh retry, exact rows,
+caller-thread grants, accounting, nested entry refusal and last-owner
+drop. ProximaDB TD-LAKEIO-4 still owns scheduling decode via Spawn,
+host budgets, shutdown and integration qualification. Group 5 extraction,
+release vectors and matched cold/warm performance and cost remain open.
+
+### Scheduling after the runtime port
+
+One host can run several scans on the same executor. The host owns
+capacity and shutdown. A library-owned pool per scan or wrapper would
+multiply threads across concurrent queries. A single queue for blocking
+pulls, decode and I/O progress can deadlock if all workers wait for the
+next batch or free output credit. Use distinct budgets for active CPU
+work, in-flight ranges and retained output. A stalled consumer must
+release its CPU lane between pulls or occupy an explicitly admitted
+stream worker. Never wait for a downstream task on the last lane it needs.
+
+The next Spawn port should accept an owned, bounded Rust work item,
+return a cancellable completion or refuse before dispatch, and preserve
+the invoking grant and attempt. A host can supply a bounded executor or
+use an embedded reference implementation shared across sessions in one
+process. Keep inline serial execution for small jobs. Test saturated
+queues, competing queries, a paused consumer and cancel during shutdown
+before selecting defaults. The current option configures object I/O
+only. Hosts can build their service runtime through this factory at
+startup. Attaching an already-running arbitrary runtime remains open.
+
+| Host | Scheduling boundary for adoption |
+|---|---|
+| ProximaDB | Reuse the service reactor. Budget decode with other query operators. The current adapter's worker also waits for demand. Moving its entire receive loop to a shared CPU queue would pin a lane while idle. |
+| Embedded Python | Share process-local Rust capacity for independent reads. Keep Python callbacks on their owning path and detach during native work as in [02d](02d-embedded-published-reader.md). |
+| PostgreSQL | Each backend is a separate process. Integrate the existing scan helpers with server admission. Deduct Gather participants before granting helper CPU. Keep backend calls and interrupt probes on the backend thread. |
+
+Compare inline pulls, admitted stream workers and bounded decode jobs
+at matched CPU, memory, cache state and result digest. Count queue delay,
+active and idle workers, first batch, throughput, tail latency, retained
+bytes, cancellation drain, origin attempts and total cost. No performance
+or scheduler adoption claim follows from a working reactor alone.
