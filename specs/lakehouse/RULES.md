@@ -480,6 +480,8 @@ way, so that it never passes text GitHub shows differently:
   makes the destination and title ambiguous, encode the backslash
   as `%5C`. Shorten labels over 999 UTF-8 bytes. Remove control characters
   other than tabs from definitions. A lone caret names a target.
+  A caret prefix does not exempt an escaped bracket from the plain
+  label rule, even when the label resembles a footnote.
   Spaces and tabs alone name none. The check keeps the existing paragraph
   boundaries for these two labels and corrects the targets separately.
   Leave a blank line between a blank label and a possible definition.

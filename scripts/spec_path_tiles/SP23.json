@@ -709,6 +709,30 @@
       ],
       "known": [],
       "desired": "line 4: a possible definition may leave a list containing a table; leave a blank line before the definition"
+    },
+    "caret_escape_bare": {
+      "reason": "Both cmark-gfm and markdown-it resolve a reference with an escaped bracket after a caret",
+      "status": "promoted",
+      "edits": [
+        {
+          "probe": "[^\\]]: gone.md\n\n[y][^\\]]",
+          "control": "[^]: #ok\n\n[y][^]"
+        }
+      ],
+      "known": [],
+      "desired": "line 1: a link reference definition whose label holds a bracket, a backslash or a backtick, which GitHub and this check may not read as a definition alike; write plain text in the label"
+    },
+    "caret_escape_backslash": {
+      "reason": "Both cmark-gfm and markdown-it resolve a reference with an escaped bracket after a caret",
+      "status": "promoted",
+      "edits": [
+        {
+          "probe": "[^\\]]: gone.md\\\n\n[y][^\\]]",
+          "control": "[^]: #ok\\\n\n[y][^]"
+        }
+      ],
+      "known": [],
+      "desired": "line 1: a link reference definition whose label holds a bracket, a backslash or a backtick, which GitHub and this check may not read as a definition alike; write plain text in the label"
     }
   }
 }

@@ -261,7 +261,7 @@ def definition_label_mixed(body):
     nest and a backtick string opens a code span. A label with any of the three in it may be a
     definition for one of them and paragraph text for the other, and a paragraph that ends there
     for one runs on for the other, so that the code spans of its lines pair otherwise."""
-    if body is None or body[:1] != "[" or body[1:2] == "^":
+    if body is None or body[:1] != "[":
         return None
     plain = DEFINITION_LABEL.match(body)
     depth, at = 1, 1                       # the label as markdown-it's bracket count ends it
