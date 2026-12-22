@@ -1,12 +1,7 @@
 //! Offline admission of one independently pinned publisher revision.
-use super::{
-    canonical_uuid, decode, named_objects, nonblank, sha256, valid_witness, MetadataIdentity,
-    ReleaseManifest, ReleaseMember, RunInputError, RunRecord, RunRequest, Selection, SnapshotPin,
-};
+use super::{sha256, RunInputError, RunRecord, RunRequest, Selection};
+use anvai_io_contracts::run_input::ReleaseWire;
 use ring::signature::{UnparsedPublicKey, ED25519};
-use serde::{Deserialize, Deserializer};
-use std::collections::BTreeMap;
-use uuid::Uuid;
 
 const DOMAIN: &[u8] = b"anvai-lake-io/release/v1\0";
 const MAX_BYTES: usize = 1 << 20;
@@ -65,7 +60,7 @@ impl ReleasePin<'_> {
         UnparsedPublicKey::new(&ED25519, self.public_key)
             .verify(&message, signature)
             .map_err(|_| RunInputError::ReleaseMismatch)?;
-        let wire: Manifest = decode(manifest)?;
+        let wire = ReleaseWire::decode(manifest)?;
         let record = RunRecord::decode(record)?;
         record.verify_assignment(&request, installation, run_id)?;
         record.verify_release(&wire.validate()?)
@@ -77,79 +72,4 @@ fn bounded(raw: &[u8]) -> Result<(), RunInputError> {
         return Err(RunInputError::InvalidWire);
     }
     Ok(())
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Manifest {
-    version: u32,
-    kind: String,
-    publisher: String,
-    name: String,
-    revision: String,
-    #[serde(deserialize_with = "named_objects")]
-    members: BTreeMap<String, Member>,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Member {
-    authority: String,
-    #[serde(deserialize_with = "canonical_uuid")]
-    table_uuid: Uuid,
-    #[serde(rename = "ref")]
-    reference: String,
-    // Require the property even for the explicit null (empty snapshot) case.
-    #[serde(deserialize_with = "snapshot")]
-    snapshot_id: SnapshotPin,
-    schema_id: i32,
-    metadata_identity: MetadataIdentity,
-}
-
-fn snapshot<'de, D: Deserializer<'de>>(de: D) -> Result<SnapshotPin, D::Error> {
-    SnapshotPin::deserialize(de)
-}
-
-impl Manifest {
-    fn validate(self) -> Result<ReleaseManifest, RunInputError> {
-        if self.version != 1 {
-            return Err(RunInputError::UnsupportedVersion);
-        }
-        if self.kind != "release" || self.members.is_empty() {
-            return Err(RunInputError::InvalidWire);
-        }
-        let mut members = BTreeMap::new();
-        for (alias, item) in self.members {
-            if !nonblank(&alias)
-                || !nonblank(&item.authority)
-                || !nonblank(&item.reference)
-                || item.schema_id < 0
-                || !valid_witness(item.snapshot_id, Some(&item.metadata_identity))
-            {
-                return Err(RunInputError::InvalidWire);
-            }
-            let snapshot_id = match item.snapshot_id {
-                SnapshotPin::Empty => None,
-                SnapshotPin::Id(id) => Some(id),
-                SnapshotPin::Unspecified => return Err(RunInputError::InvalidWire),
-            };
-            members.insert(
-                alias,
-                ReleaseMember {
-                    authority: item.authority,
-                    table_uuid: item.table_uuid,
-                    reference: item.reference,
-                    snapshot_id,
-                    schema_id: item.schema_id,
-                    metadata_identity: item.metadata_identity,
-                },
-            );
-        }
-        Ok(ReleaseManifest {
-            publisher: self.publisher,
-            name: self.name,
-            revision: self.revision,
-            members,
-        })
-    }
 }

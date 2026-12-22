@@ -457,7 +457,7 @@ policy to the Reader.
 
 [anvai-io-contracts](../../../src/backend/access/lakehouse/core/anvai-io-contracts/src/lib.rs)
 holds the Iceberg table model, `StorageError`, the predicates a host may
-offer a scan and the read window mode. It performs no I/O,
+offer a scan, the read window mode and the run records. It performs no I/O,
 forbids unsafe code and depends on `serde`, `serde_json` and `uuid` only.
 [The kit check](../../../scripts/test_reader_conformance.py) fixes that
 list and refuses Arrow, Parquet, `object_store`, Tokio, `reqwest` or the
@@ -488,7 +488,19 @@ is serialized and that crate uses the standard library only. The two
 limits that the C header exports keep their literals in the core, where a
 compile-time check ties them to the values here.
 
-Pins, refusals, capabilities, `ScanUnit` and the fixture files of Group 3
+The run records are the request, the record and the release manifest of
+[01d](01d-run-input-foundation.md), with the snapshot pin, their rules and
+their refusals. This crate cannot hash. Digests and signatures stay in the
+core, which passes in what it computed. The old path
+`pgdatalake_core::catalog::run_input` stays valid. `RequestWire`,
+`RecordWire` and `ReleaseWire` are public in the contracts crate only.
+Only their `decode` can build one, so no host can hold a request or record
+that skipped the rules. `ReleaseWire::decode` checks the shape and
+`validate` the values, because the record is judged in between.
+[Tests](../../../src/backend/access/lakehouse/core/anvai-io-contracts/tests/run_input.rs)
+fix the JSON and the refusals.
+
+Refusal codes, capabilities, `ScanUnit` and the fixture files of Group 3
 remain open.
 
 ## Group 5 preparation: ports and module order (2026-12-22)
