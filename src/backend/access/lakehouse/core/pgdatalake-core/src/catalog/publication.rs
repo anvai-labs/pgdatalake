@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 
 use super::commit::{RefKind, TableRequirement, TableUpdate};
-pub(crate) use super::digest::{hex_digest, sha256};
+pub(crate) use super::digest::{hex_digest, sha256, REWRITE_KEY, REWRITE_LIST};
 use super::metadata::{Snapshot, TableMetadata};
 use super::rest::{RestCatalog, RestError};
 
@@ -11,9 +11,7 @@ pub(crate) const OPERATION_ID_KEY: &str = "pgdatalake.operation-id";
 pub(crate) const INPUT_DIGEST_KEY: &str = "pgdatalake.input-sha256";
 pub(super) const MANIFEST_LIST_DIGEST_KEY: &str = "pgdatalake.manifest-list-sha256";
 
-pub(crate) const REWRITE_LIST: &str = "pgdatalake.rewrite-manifest-list-sha256";
 pub(crate) const REWRITE_OUTPUTS: &str = "pgdatalake.rewrite-outputs-sha256";
-pub(crate) const REWRITE_KEY: &str = "pgdatalake.rewrite-id";
 
 // lakehouse.authorize_publication_send persists the exact request.
 pub(super) const MAX_STAGED_REQUEST_BYTES: usize = 64 * 1024;
@@ -82,7 +80,7 @@ impl PublicationStorage<'_> {
             ));
         }
         let read = || {
-            let (io, key) = crate::scan::open_for(location, Some(self.s3))?;
+            let (io, key) = crate::read_root::open_for(location, Some(self.s3))?;
             io.sha256_bounded(&key, self.max_bytes, self.read_timeout)
         };
         read().map_err(|err| match err {

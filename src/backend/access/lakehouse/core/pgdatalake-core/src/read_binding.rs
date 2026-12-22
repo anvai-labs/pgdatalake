@@ -7,94 +7,33 @@ compile_error!("the backend fixture requires debug assertions");
 
 use std::{
     collections::{BTreeMap, BTreeSet},
-    fmt,
     sync::Arc,
-    time::Duration,
 };
 
 use crate::catalog::metadata::{FormatVersion, IcebergType, Schema, Snapshot, TableMetadata};
 use crate::catalog::rest::{RestError, ScopedCatalogReader};
 use crate::parquet::{AbsentFields, IcebergFields, ScopedFieldMode};
 use crate::scan::{ScanPlan, ScanPredicate};
+#[cfg(feature = "host-integration")]
+use crate::storage::StorageIo;
 use crate::storage::{
-    fetch_metadata_bytes_bounded, BoundedReadErrors, Location, ReadCancellation, ReadInterrupt,
-    S3Options, S3RequestMeter, StorageError, StorageIo,
+    fetch_metadata_bytes_bounded, BoundedReadErrors, ReadCancellation, ReadInterrupt, S3Options,
+    S3RequestMeter, StorageError,
 };
 
-pub(crate) const SCOPED_METADATA_BYTES: usize = 8 * 1024 * 1024;
-pub(crate) const SCOPED_METADATA_DEADLINE: Duration = Duration::from_secs(4);
-
 mod read_task;
+#[cfg(feature = "host-integration")]
+pub(crate) use crate::read_root::valid_component;
+pub use crate::read_root::PgDatalakeReadStatus;
+pub(crate) use crate::read_root::{
+    checked_endpoint, valid_path, ReadError, ScopedReadRoot, TaskOpenError, SCOPED_METADATA_BYTES,
+    SCOPED_METADATA_DEADLINE,
+};
 #[cfg(feature = "host-integration")]
 use crate::{catalog::metadata::SnapshotSelector, storage::ReadInterruptProbe};
 #[cfg(feature = "host-integration")]
 pub(crate) use read_task::PlanExport;
 pub(crate) use read_task::{PreparedReadPlan, ReadTaskOptions};
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[repr(C)]
-#[cfg_attr(
-    not(feature = "host-integration"),
-    expect(
-        clippy::enum_variant_names,
-        reason = "Keep C status names identical in both builds. Only the host exports this enum."
-    )
-)]
-pub enum PgDatalakeReadStatus {
-    #[cfg_attr(
-        not(feature = "host-integration"),
-        expect(
-            dead_code,
-            reason = "Reserve the C success discriminant. Only host calls construct it."
-        )
-    )]
-    ReadOk,
-    ReadDenied,
-    ReadChangedBinding,
-    ReadPinUnavailable,
-    ReadUnsupported,
-    ReadUnavailable,
-    // Append new outcomes so the existing C status discriminants stay stable.
-    ReadCatalogNotFound,
-    #[cfg_attr(
-        not(feature = "host-integration"),
-        expect(dead_code, reason = "Only the host's observation path constructs it.")
-    )]
-    ReadObservationFailed,
-    ReadObjectAbsent,
-    #[cfg_attr(
-        not(feature = "host-integration"),
-        expect(
-            dead_code,
-            reason = "Reserved for a provider 412; the storage layer does not separate one yet."
-        )
-    )]
-    ReadObjectVersionMismatch,
-}
-
-#[derive(Debug)]
-pub(crate) struct ReadError(pub PgDatalakeReadStatus, pub String);
-
-impl ReadError {
-    pub(crate) fn unsupported(message: impl Into<String>) -> Self {
-        Self(PgDatalakeReadStatus::ReadUnsupported, message.into())
-    }
-}
-
-impl From<StorageError> for ReadError {
-    fn from(error: StorageError) -> Self {
-        let status = match error {
-            StorageError::ReadDenied(_) => PgDatalakeReadStatus::ReadDenied,
-            StorageError::NotFound(_) => PgDatalakeReadStatus::ReadObjectAbsent,
-            // `Precondition` also carries local integrity and transport
-            // failures, so it cannot mean a refused version proof here; it
-            // stays an unknown object state until the storage layer separates
-            // a provider 412 from the rest.
-            _ => PgDatalakeReadStatus::ReadUnavailable,
-        };
-        Self(status, error.to_string())
-    }
-}
 
 /// The metadata object is the observation itself, so its absence is an
 /// observation failure, never a lost held object. Every other outcome keeps
@@ -127,162 +66,12 @@ impl From<RestError> for ReadError {
     }
 }
 
-#[derive(Debug)]
-pub(crate) enum TaskOpenError {
-    IndexOutOfRange(u64),
-    Storage(StorageError),
-}
-
-impl fmt::Display for TaskOpenError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::IndexOutOfRange(index) => write!(f, "task {index} out of range"),
-            Self::Storage(error) => error.fmt(f),
-        }
-    }
-}
-
-impl From<StorageError> for TaskOpenError {
-    fn from(error: StorageError) -> Self {
-        Self::Storage(error)
-    }
-}
-
-pub(crate) fn valid_component(component: &str) -> bool {
-    canonical_component(component, false)
-}
-
-fn canonical_component(component: &str, allow_equals: bool) -> bool {
-    !matches!(component, "" | "." | "..")
-        && component.bytes().all(|byte| {
-            byte.is_ascii_alphanumeric()
-                || matches!(byte, b'.' | b'-' | b'_')
-                || (allow_equals && byte == b'=')
-        })
-}
-
-pub(crate) fn valid_path(path: &str) -> bool {
-    path.split('/').all(valid_component)
-}
-
-#[derive(Clone)]
-enum ReadBackend {
-    S3 {
-        bucket: String,
-        prefix: String,
-    },
-    #[cfg(target_os = "linux")]
-    Directory(Arc<std::fs::File>),
-}
-
-/// The transport is selected by the host. Catalog and plan-import paths can
-/// construct only the S3 variant. A local root requires an open directory.
-#[derive(Clone)]
-pub(crate) struct ScopedReadRoot {
-    interrupt: Option<ReadInterrupt>,
-    request_meter: Option<S3RequestMeter>,
-    uri: String,
-    backend: ReadBackend,
-}
-
+// Here and not beside the type: the statement scope is a later layer than
+// the root, and the root must not name it.
+#[cfg(feature = "host-integration")]
 impl ScopedReadRoot {
-    pub(crate) fn with_request_meter(mut self, meter: S3RequestMeter) -> Self {
-        self.request_meter = Some(meter);
-        self
-    }
-
-    /// Canonical table URI under which Iceberg objects were published.
-    pub(crate) fn uri(&self) -> &str {
-        &self.uri
-    }
-
-    pub(crate) fn parse_s3(uri: String) -> Result<Self, ReadError> {
-        let Some((bucket, prefix)) = uri.strip_prefix("s3://").and_then(|s| s.split_once('/'))
-        else {
-            return Err(ReadError::unsupported(
-                "expected a canonical s3:// table root",
-            ));
-        };
-        let valid_bucket = (3..=63).contains(&bucket.len())
-            && bucket.as_bytes()[0].is_ascii_alphanumeric()
-            && bucket.as_bytes()[bucket.len() - 1].is_ascii_alphanumeric()
-            && !bucket.contains("..")
-            && bucket.bytes().all(|byte| {
-                byte.is_ascii_lowercase() || byte.is_ascii_digit() || matches!(byte, b'-' | b'.')
-            });
-        if !valid_bucket || !valid_path(prefix) {
-            return Err(ReadError::unsupported(
-                "expected a canonical s3:// table root",
-            ));
-        }
-        Ok(Self {
-            interrupt: None,
-            request_meter: None,
-            backend: ReadBackend::S3 {
-                bucket: bucket.to_owned(),
-                prefix: format!("{prefix}/"),
-            },
-            uri,
-        })
-    }
-
-    #[cfg(target_os = "linux")]
-    pub(crate) fn local(uri: String, directory: std::fs::File) -> Result<Self, ReadError> {
-        if !uri.strip_prefix("file:///").is_some_and(valid_path)
-            || !directory.metadata().is_ok_and(|m| m.is_dir())
-        {
-            return Err(ReadError::unsupported(
-                "expected a canonical file URI and an enrolled directory handle",
-            ));
-        }
-        Ok(Self {
-            uri,
-            backend: ReadBackend::Directory(Arc::new(directory)),
-            interrupt: None,
-            request_meter: None,
-        })
-    }
-
-    fn relative_path<'a>(&self, uri: &'a str) -> Result<&'a str, StorageError> {
-        uri.strip_prefix(&self.uri)
-            .and_then(|tail| tail.strip_prefix('/'))
-            // Equality signs are literal S3 key bytes. Iceberg partition
-            // values come from manifests and are never parsed from this key.
-            .filter(|tail| tail.split('/').all(|part| canonical_component(part, true)))
-            .ok_or_else(|| {
-                StorageError::ReadDenied("object is outside the approved table root".into())
-            })
-    }
-
-    pub(crate) fn check_object(&self, uri: &str) -> Result<(), StorageError> {
-        self.relative_path(uri).map(|_| ())
-    }
-
-    /// Open `uri` through a handle of its own.
-    pub(crate) fn open(
-        &self,
-        uri: &str,
-        s3: &S3Options,
-    ) -> Result<(StorageIo, String), StorageError> {
-        self.open_through(uri, s3, None)
-    }
-
-    pub(crate) fn object_location(&self, uri: &str) -> Result<Location, StorageError> {
-        match &self.backend {
-            ReadBackend::S3 { bucket, prefix } => Ok(Location::S3 {
-                bucket: bucket.clone(),
-                key: format!("{}{}", prefix, self.relative_path(uri)?),
-            }),
-            #[cfg(target_os = "linux")]
-            ReadBackend::Directory(_) => Err(StorageError::Config(
-                "S3 transport requires an enrolled S3 root".into(),
-            )),
-        }
-    }
-
     /// A statement may reuse a bound handle after the root check. Metered
     /// roots retain independent request accounting (spec 23 §4, module 06b).
-    #[cfg(feature = "host-integration")]
     pub(crate) fn scan_handle(
         &self,
         uri: &str,
@@ -291,100 +80,21 @@ impl ScopedReadRoot {
         s3: &S3Options,
     ) -> Result<StorageIo, StorageError> {
         let open = || self.open_handle(uri, s3);
-        if self.request_meter.is_some() {
+        if self.is_metered() {
             return open();
         }
         // Only an S3 root scans through a shared handle (see `scoped`); a
         // directory root never reaches this through a plan.
-        let bucket = match &self.backend {
-            ReadBackend::S3 { bucket, .. } => bucket,
-            #[cfg(target_os = "linux")]
-            ReadBackend::Directory(_) => return open(),
+        let Some(bucket) = self.bucket() else {
+            return open();
         };
         self.check_object(uri)?;
         crate::reuse::scope::statement_handle(
-            crate::reuse::scope::bound_handle_key(table_uuid, snapshot_id, &self.uri, bucket, s3),
+            crate::reuse::scope::bound_handle_key(table_uuid, snapshot_id, self.uri(), bucket, s3),
             open,
         )?
         .map_or_else(open, Ok)
     }
-
-    /// One handle for reading the objects under this root (spec 23 §4): a
-    /// scan that shares opens it once, and every object it opens is then read
-    /// through a clone. It carries the root's request meter and no interrupt;
-    /// each open attaches its own.
-    pub(crate) fn open_handle(&self, uri: &str, s3: &S3Options) -> Result<StorageIo, StorageError> {
-        let location = self.object_location(uri)?;
-        if matches!(&self.interrupt, Some(ReadInterrupt::Token(token)) if token.io_runtime.is_some())
-        {
-            return StorageIo::open_host_s3(&location, s3, self.request_meter.as_ref());
-        }
-        match &self.request_meter {
-            Some(meter) => StorageIo::open_bound_s3_metered(&location, s3, meter),
-            None => StorageIo::open_bound_s3(&location, s3),
-        }
-    }
-
-    /// `open`, reading through a clone of `shared` when the scan has one
-    /// handle (spec 23 §4) instead of a handle of its own. Everything else
-    /// is per open: the root-scoping check, the admission check, and the
-    /// interrupt attached to the returned clone.
-    pub(crate) fn open_through(
-        &self,
-        uri: &str,
-        s3: &S3Options,
-        shared: Option<&StorageIo>,
-    ) -> Result<(StorageIo, String), StorageError> {
-        let relative = self.relative_path(uri)?;
-        if let Some(interrupt) = &self.interrupt {
-            interrupt.check()?;
-        }
-        let (io, key) = match &self.backend {
-            ReadBackend::S3 { prefix, .. } => {
-                let io = match shared {
-                    Some(handle) => handle.clone(),
-                    None => self.open_handle(uri, s3)?,
-                };
-                (io, format!("{prefix}{relative}"))
-            }
-            #[cfg(target_os = "linux")]
-            ReadBackend::Directory(directory) => {
-                crate::storage::local_file::open(directory, relative)?
-            }
-        };
-        let io = match &self.interrupt {
-            Some(ReadInterrupt::Token(token)) => io.with_cancellation(token.clone()),
-            #[cfg(feature = "host-integration")]
-            Some(ReadInterrupt::Probe(probe)) => io.with_read_interrupt(Some(*probe)),
-            None => io,
-        };
-        Ok((io, key))
-    }
-}
-
-/// Both routes come from local operator configuration. Restrict cleartext
-/// to the same-machine fixture profile. Storage endpoints are origins.
-pub(crate) fn checked_endpoint(value: &str, storage: bool) -> Result<String, ReadError> {
-    let value = value.trim_end_matches('/');
-    let parse_error = || ReadError::unsupported("invalid endpoint for the bound read profile");
-    let url = reqwest::Url::parse(value).map_err(|_| parse_error())?;
-    let loopback = match url.host_str() {
-        Some(host) => host
-            .trim_matches(['[', ']'])
-            .parse::<std::net::IpAddr>()
-            .is_ok_and(|ip| ip.is_loopback()),
-        None => false,
-    };
-    if !(url.scheme() == "https" || (url.scheme() == "http" && loopback))
-        || !url.username().is_empty()
-        || url.password().is_some()
-        || url.query().is_some()
-        || url.fragment().is_some()
-        || (storage && url.path() != "/")
-    {
-        return Err(parse_error());
-    }
-    Ok(value.to_owned())
 }
 
 #[derive(Clone)]
@@ -431,6 +141,29 @@ impl BoundSnapshotPlan {
         self.s3.endpoint.as_deref() == Some(endpoint) && self.s3.region.as_deref() == Some(region)
     }
 
+    pub(crate) fn format_version(&self) -> FormatVersion {
+        self.format_version
+    }
+
+    pub(crate) fn schema(&self) -> &Schema {
+        &self.schema
+    }
+
+    /// Whether planning already dropped files by a host predicate.
+    pub(crate) fn is_filtered(&self) -> bool {
+        self.predicate.is_some()
+    }
+
+    /// Load the deletes under the token of an owned read. The prepared plan
+    /// keeps no token: each stream brings its own.
+    pub(crate) fn prepare_owned(
+        mut self,
+        cancellation: &ReadCancellation,
+    ) -> Result<PreparedReadPlan, StorageError> {
+        self.root.interrupt = Some(ReadInterrupt::Token(cancellation.clone()));
+        PreparedReadPlan::scoped_for_owned(self)
+    }
+
     pub(crate) fn data_uris(&self) -> impl ExactSizeIterator<Item = &str> {
         self.plan
             .tasks
@@ -469,91 +202,6 @@ impl BoundSnapshotPlan {
             .open(&file.file_path, Some(&self.s3), Some(&self.root))?;
         // Maintenance still verifies the old vector's file size with HEAD.
         crate::puffin::PuffinDvReader::open(io, key, descriptor.file_size, false)
-    }
-
-    pub(crate) fn prepare_visible(
-        mut self,
-        field_ids: &[i64],
-        max_batches: usize,
-        max_bytes: usize,
-        cancellation: &ReadCancellation,
-        preferences: crate::read_policy::ReadPreferences,
-        coverage: Option<crate::published_reader::pruning::Coverage<'_>>,
-    ) -> Result<crate::published_reader::PublishedReadPlan, crate::published_reader::VisibleReadError>
-    {
-        use crate::published_reader::{
-            pruning::{bind, Coverage},
-            transport_schema, CoverageStats, FilterPruningStats, PublishedReadPlan,
-            VisibleReadError,
-        };
-        cancellation.check()?;
-        if self.predicate.is_some() || max_batches == 0 {
-            return Err(VisibleReadError::Unsupported(
-                "owned streams require an unfiltered plan and at least one batch slot".into(),
-            ));
-        }
-        let schema = transport_schema(&self.schema, field_ids)?;
-        self.root.interrupt = Some(ReadInterrupt::Token(cancellation.clone()));
-        let format_version = self.format_version;
-        let mut plan = PreparedReadPlan::scoped_for_owned(self)?;
-        let coverage = match coverage {
-            Some(Coverage::Join(field, domain)) => {
-                CoverageStats::Join(plan.restrict_integer_join(field, domain, cancellation)?)
-            }
-            Some(Coverage::Filter([])) | None => CoverageStats::None,
-            Some(Coverage::Filter(terms)) => {
-                let files_considered = plan.plan().tasks.len();
-                let hint = if terms.iter().all(|term| field_ids.contains(&term.field_id)) {
-                    bind(plan.schema(), terms)
-                } else {
-                    None
-                };
-                let bound = hint.is_some();
-                if let Some(hint) = hint {
-                    plan.restrict_coverage(hint, cancellation)?;
-                }
-                CoverageStats::Filter(FilterPruningStats {
-                    bound,
-                    files_considered,
-                    files_selected: plan.plan().tasks.len(),
-                })
-            }
-        };
-        cancellation.check()?;
-        Ok(PublishedReadPlan::new(
-            plan,
-            format_version,
-            schema,
-            crate::retained_batch::RetainedBatchBudget::new(max_batches, max_bytes),
-            preferences,
-            coverage,
-        ))
-    }
-
-    #[cfg(all(test, feature = "host-integration"))]
-    pub(crate) fn into_visible_stream(
-        self,
-        field_ids: &[i64],
-        max_batches: usize,
-        max_bytes: usize,
-        cancellation: ReadCancellation,
-        growth: crate::parquet::ReadWindowGrowth,
-    ) -> Result<
-        crate::published_reader::VisibleBatchStream,
-        crate::published_reader::VisibleReadError,
-    > {
-        self.prepare_visible(
-            field_ids,
-            max_batches,
-            max_bytes,
-            &cancellation,
-            crate::read_policy::ReadPreferences {
-                window_growth: Some(growth),
-                ..Default::default()
-            },
-            None,
-        )?
-        .open_all(cancellation)
     }
 
     #[cfg(feature = "host-integration")]
@@ -884,17 +532,6 @@ fn check_main_lineage(md: &TableMetadata, pin: i64) -> Result<(), ReadError> {
 }
 
 impl BoundReadObservation {
-    /// Preserve native cancellation when scoped storage errors cross the PostgreSQL status boundary.
-    pub(crate) fn plan_for_host(
-        self,
-        snapshot_id: i64,
-        token: &ReadCancellation,
-    ) -> Result<BoundSnapshotPlan, crate::published_reader::VisibleReadError> {
-        let plan = self.plan_snapshot(snapshot_id, None);
-        token.check()?;
-        Ok(plan?)
-    }
-
     pub(crate) fn from_catalog_pointer(
         mut root: ScopedReadRoot,
         metadata_location: &str,
@@ -914,7 +551,7 @@ impl BoundReadObservation {
             errors,
         )?;
         let metadata = parse_published_metadata(&bytes)?;
-        if metadata.table_uuid != table_uuid || metadata.location != root.uri {
+        if metadata.table_uuid != table_uuid || metadata.location != root.uri() {
             return Err(ReadError(
                 PgDatalakeReadStatus::ReadChangedBinding,
                 "catalog table UUID or location differs from the enrolled binding".into(),
@@ -988,11 +625,7 @@ impl BoundReadObservation {
         pin: i64,
         schema: i32,
     ) -> Option<crate::reuse::inventory::Attempt> {
-        let bucket = match &self.root.backend {
-            ReadBackend::S3 { bucket, .. } => bucket,
-            #[cfg(target_os = "linux")]
-            ReadBackend::Directory(_) => return None,
-        };
+        let bucket = self.root.bucket()?;
         let storage = crate::reuse::identity::bound_handle_key(
             self.metadata.table_uuid,
             pin,
@@ -1080,7 +713,7 @@ impl BoundReadObservation {
         let share = crate::reuse::scope::scan_shares();
         #[cfg(not(feature = "host-integration"))]
         let share = true;
-        let authority = if matches!(self.root.backend, ReadBackend::S3 { .. }) && share {
+        let authority = if self.root.bucket().is_some() && share {
             // Each recorded host open is a new grant and must validate
             // its own data pins, even inside an active SQL statement.
             #[cfg(feature = "host-integration")]
@@ -1325,20 +958,7 @@ fn parse_published_metadata(bytes: &[u8]) -> Result<TableMetadata, ReadError> {
 #[cfg(all(test, feature = "host-integration"))]
 mod tests {
     use super::*;
-
-    #[test]
-    fn storage_outcomes_distinguish_absent_and_version_mismatch() {
-        let absent: ReadError = StorageError::NotFound("gone".into()).into();
-        assert_eq!(absent.0, PgDatalakeReadStatus::ReadObjectAbsent);
-        // A precondition failure is not yet a version mismatch: the storage
-        // layer uses the same variant for local integrity and transport.
-        let precondition: ReadError = StorageError::Precondition("412".into()).into();
-        assert_eq!(precondition.0, PgDatalakeReadStatus::ReadUnavailable);
-        let denied: ReadError = StorageError::ReadDenied("403".into()).into();
-        assert_eq!(denied.0, PgDatalakeReadStatus::ReadDenied);
-        let unknown: ReadError = StorageError::Http("503".into()).into();
-        assert_eq!(unknown.0, PgDatalakeReadStatus::ReadUnavailable);
-    }
+    use std::time::Duration;
 
     #[test]
     fn an_observation_failure_is_not_a_lost_object() {
@@ -2373,60 +1993,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn bound_storage_paths_have_one_canonical_identity() {
-        let root = ScopedReadRoot::parse_s3("s3://bucket/catalog/orders".to_owned()).unwrap();
-        assert_eq!(
-            root.relative_path("s3://bucket/catalog/orders/metadata/abc.avro")
-                .unwrap(),
-            "metadata/abc.avro"
-        );
-        for uri in [
-            "s3://other/catalog/orders/metadata/abc.avro",
-            "s3://bucket/catalog/orders-old/abc.avro",
-            "s3://bucket/catalog/orders",
-            "s3://bucket/catalog/orders/../abc.avro",
-            "s3://bucket/catalog/orders//abc.avro",
-            "s3://bucket/catalog/orders/metadata%2fabc.avro",
-            "s3://bucket/catalog/orders/metadata/abc.avro?x=1",
-        ] {
-            assert!(matches!(
-                root.check_object(uri),
-                Err(StorageError::ReadDenied(_))
-            ));
-        }
-    }
-
-    #[test]
-    fn scoped_reads_preserve_literal_partition_directories() {
-        let root = ScopedReadRoot::parse_s3("s3://bucket/warehouse/events".into()).unwrap();
-        for relative in [
-            "data/grp=20/file.parquet",
-            "data/year=2026/month=12/file.parquet",
-            "data/label=/file.parquet",
-            "data/label=a=b/file=1.parquet",
-        ] {
-            let uri = format!("{}/{relative}", root.uri());
-            let Location::S3 { bucket, key, .. } = root.object_location(&uri).unwrap() else {
-                panic!("expected an S3 object");
-            };
-            assert_eq!(bucket, "bucket");
-            assert_eq!(key, format!("warehouse/events/{relative}"));
-        }
-        assert!(!valid_path("warehouse/grp=20"));
-        assert!(ScopedReadRoot::parse_s3("s3://bucket/warehouse/grp=20".into()).is_err());
-        for relative in [
-            "data/grp=20/",
-            "data/grp=20//file.parquet",
-            "data/grp=2%30/file.parquet",
-        ] {
-            assert!(matches!(
-                root.check_object(&format!("{}/{relative}", root.uri())),
-                Err(StorageError::ReadDenied(_))
-            ));
-        }
-    }
-
     /// Module 06b (2026-12-12): inside a statement that shares, a root's scan
     /// handle is the statement's for that table, snapshot, root and
     /// credentials. Another snapshot, other credentials, another root, a
@@ -2500,95 +2066,10 @@ mod tests {
         assert_eq!(crate::storage::test_remote_opens() - before, shared + 1);
         scope::enter(2);
         let mut metered = ScopedReadRoot::parse_s3(ROOT.into()).unwrap();
-        metered.request_meter = Some(S3RequestMeter::default());
+        metered = metered.with_request_meter(S3RequestMeter::default());
         let (a, b) = (scan_handle(&metered, 7, &s3), scan_handle(&metered, 7, &s3));
         assert_ne!(a.scope_id, b.scope_id, "a metered root opens its own");
         scope::leave(2);
-    }
-
-    /// Spec 23 §4, seam: a scan's one handle serves every in-root object
-    /// through clones that share its storage scope and carry no interrupt of
-    /// their own, while each open is still checked against the root and the
-    /// root's interrupt before it reads.
-    #[test]
-    fn a_scans_one_handle_serves_each_object_through_a_clone() {
-        const ROOT: &str = "s3://warehouse/ns/events";
-        let s3 = S3Options {
-            endpoint: Some("http://127.0.0.1:9".into()),
-            region: Some("us-east-1".into()),
-            access_key_id: Some("test".into()),
-            secret_access_key: Some("test".into()),
-            path_style: true,
-        };
-        let list = format!("{ROOT}/metadata/list.avro");
-        let manifest = format!("{ROOT}/metadata/manifest.avro");
-
-        let before = crate::storage::test_remote_opens();
-        let mut root = ScopedReadRoot::parse_s3(ROOT.into()).unwrap();
-        let handle = root.open_handle(&list, &s3).unwrap();
-        assert!(handle.read_interrupt().is_none());
-        let (list_io, list_key) = root.open_through(&list, &s3, Some(&handle)).unwrap();
-        let (manifest_io, manifest_key) = root.open_through(&manifest, &s3, Some(&handle)).unwrap();
-        assert_eq!(
-            (list_key.as_str(), manifest_key.as_str()),
-            (
-                "ns/events/metadata/list.avro",
-                "ns/events/metadata/manifest.avro"
-            )
-        );
-        assert_eq!(list_io.scope_id, handle.scope_id);
-        assert_eq!(manifest_io.scope_id, handle.scope_id);
-        assert!(list_io.read_interrupt().is_none());
-        assert!(manifest_io.read_interrupt().is_none());
-        assert_eq!(
-            crate::storage::test_remote_opens() - before,
-            1,
-            "the scan's handle, and none per object"
-        );
-
-        // Each open attaches its own token to its own clone; the scan's
-        // handle and the next open never see it.
-        let token = ReadCancellation::default();
-        let held = handle.clone().with_cancellation(token.clone());
-        token.cancel();
-        assert!(matches!(
-            held.read_interrupt(),
-            Some(ReadInterrupt::Token(_))
-        ));
-        let (sibling, _) = root.open_through(&list, &s3, Some(&handle)).unwrap();
-        assert!(sibling.read_interrupt().is_none());
-
-        // Per open: the root-scoping check, then the root's interrupt. A
-        // refused open reads nothing through the scan's handle.
-        assert!(matches!(
-            root.open_through("s3://warehouse/ns/other/file.parquet", &s3, Some(&handle)),
-            Err(StorageError::ReadDenied(_))
-        ));
-        root.interrupt = Some(ReadInterrupt::Token(token));
-        assert!(matches!(
-            root.open_through(&list, &s3, Some(&handle)),
-            Err(StorageError::ReadInterrupted)
-        ));
-        // An admitted open attaches the root's interrupt to its own clone:
-        // the clone observes the admission, the scan's handle observes it not.
-        let admission = ReadCancellation::default();
-        root.interrupt = Some(ReadInterrupt::Token(admission.clone()));
-        let admitted = root.open_through(&manifest, &s3, Some(&handle)).unwrap().0;
-        admission.cancel();
-        assert!(matches!(
-            admitted.read_interrupt().unwrap().check(),
-            Err(StorageError::ReadInterrupted)
-        ));
-        assert!(handle.read_interrupt().is_none());
-        assert_eq!(crate::storage::test_remote_opens() - before, 1);
-
-        // Without the scan's handle, every object opens one of its own.
-        root.interrupt = None;
-        let (one, _) = root.open_through(&list, &s3, None).unwrap();
-        let (two, _) = root.open_through(&manifest, &s3, None).unwrap();
-        assert_ne!(one.scope_id, two.scope_id);
-        assert_ne!(one.scope_id, handle.scope_id);
-        assert_eq!(crate::storage::test_remote_opens() - before, 3);
     }
 
     /// Spec 23 §4, seam: the route a sharing scan's plan uses,
@@ -2642,43 +2123,5 @@ mod tests {
             0,
             "a refused open opens nothing"
         );
-    }
-}
-
-#[cfg(all(test, target_os = "linux"))]
-mod local_attach_tests {
-    use super::*;
-    use std::{fs, os::unix::fs::symlink};
-
-    #[test]
-    fn directory_grant_pins_root_and_regular_files_across_path_replacement() {
-        let temp = tempfile::tempdir().unwrap();
-        let enrolled = temp.path().join("orders");
-        fs::create_dir(&enrolled).unwrap();
-        fs::write(enrolled.join("part"), b"original").unwrap();
-        let uri = "file:///warehouse/orders";
-        let root = ScopedReadRoot::local(uri.into(), fs::File::open(&enrolled).unwrap()).unwrap();
-        fs::rename(&enrolled, temp.path().join("retained")).unwrap();
-        fs::create_dir(&enrolled).unwrap();
-        fs::write(enrolled.join("part"), b"replacement").unwrap();
-        let opts = S3Options::default();
-        let (io, key) = root.open(&format!("{uri}/part"), &opts).unwrap();
-        let retained = temp.path().join("retained/part");
-        fs::remove_file(&retained).unwrap();
-        symlink(enrolled.join("part"), &retained).unwrap();
-        assert_eq!(io.get_range(&key, 0, 8).unwrap(), b"original");
-        symlink(&enrolled, temp.path().join("retained/link")).unwrap();
-        for object in [
-            format!("{uri}/part"),
-            format!("{uri}/link/part"),
-            format!("{uri}/../orders/part"),
-            format!("{uri}-other/part"),
-            "s3://warehouse/orders/part".into(),
-        ] {
-            assert!(
-                matches!(root.open(&object, &opts), Err(StorageError::ReadDenied(_))),
-                "{object}"
-            );
-        }
     }
 }

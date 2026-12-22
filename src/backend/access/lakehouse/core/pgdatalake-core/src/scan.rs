@@ -14,9 +14,12 @@ use crate::manifest::{
     DataContent, DataFile, ManifestEntry, ManifestEntryStatus, ManifestReadProfile,
 };
 use crate::parquet::{ScopedFieldMode, ScopedFields};
-use crate::read_binding::{ReadError, ScopedReadRoot};
+#[cfg(feature = "host-integration")]
+pub(crate) use crate::read_root::ensure_within_table_root;
+pub use crate::read_root::open_for;
+use crate::read_root::{check_read_object, ReadError, ScopedReadRoot};
 use crate::row_file::RowFileReader;
-use crate::storage::{parse_location, Location, S3Options, StorageError, StorageIo};
+use crate::storage::{S3Options, StorageError, StorageIo};
 use anvai_io_contracts::predicate::IntegerSet;
 pub use anvai_io_contracts::predicate::ScanPredicate;
 use std::collections::{BTreeMap, BTreeSet};
@@ -698,116 +701,6 @@ pub fn predicate_from_json(v: &serde_json::Value) -> Result<ScanPredicate, Strin
     }
 }
 
-/// Open a store for an absolute file location and return (io, key). For
-/// file:// FILE locations the local store must be rooted at the parent
-/// directory with the file name as the key; S3 locations carry the full
-/// bucket-relative key already.
-/// Open an object-store location; exposed for examples/diagnostics.
-pub fn open_for(
-    path_uri: &str,
-    s3: Option<&S3Options>,
-) -> Result<(StorageIo, String), StorageError> {
-    open_for_location(&parse_location(path_uri)?, s3, StorageIo::open)
-}
-
-fn open_for_location(
-    loc: &Location,
-    s3: Option<&S3Options>,
-    open_s3: fn(&Location, Option<&S3Options>) -> Result<StorageIo, StorageError>,
-) -> Result<(StorageIo, String), StorageError> {
-    match loc {
-        Location::S3 { key, .. } => Ok((open_s3(loc, s3)?, key.clone())),
-        Location::Local { root } => {
-            let p = std::path::Path::new(root);
-            let name = p
-                .file_name()
-                .ok_or_else(|| {
-                    StorageError::Config(format!("local path has no file name: {root}"))
-                })?
-                .to_string_lossy()
-                .into_owned();
-            let dir = p
-                .parent()
-                .ok_or_else(|| StorageError::Config(format!("local path has no parent: {root}")))?
-                .to_string_lossy()
-                .into_owned();
-            let io = StorageIo::open(&Location::Local { root: dir }, None)?;
-            Ok((io, name))
-        }
-        Location::Http { .. } => Err(StorageError::Config(
-            "http file locations are not supported yet".into(),
-        )),
-    }
-}
-
-/// 13-review #6: catalog- and manifest-supplied paths must stay inside
-/// the table's own location root. Segment-aware: the last component of
-/// the root is never treated as a bare prefix (`s3://b/a` does NOT
-/// admit `s3://b/ab`). A violation is a loud decode error — never a
-/// best-effort read from an unscoped location.
-pub(crate) fn ensure_within_table_root(
-    path_uri: &str,
-    table_location: &str,
-) -> Result<(), StorageError> {
-    let scoped = |p: &str| -> Result<(String, String, String), StorageError> {
-        match parse_location(p)? {
-            crate::storage::Location::S3 { bucket, key } => Ok(("s3".into(), bucket, key)),
-            crate::storage::Location::Local { root } => {
-                Ok(("file".into(), String::new(), root.clone()))
-            }
-            crate::storage::Location::Http { url } => Ok(("http".into(), String::new(), url)),
-        }
-    };
-    let (ps, pb, pk) = scoped(path_uri)?;
-    let (rs, rb, rk) = scoped(table_location)?;
-    let in_root =
-        ps == rs && pb == rb && (pk == rk || pk.strip_prefix(&format!("{rk}/")).is_some());
-    if !in_root {
-        return Err(StorageError::Decode(format!(
-            "path {path_uri} is outside the table location {table_location}"
-        )));
-    }
-    Ok(())
-}
-
-pub(crate) fn open_read_object(
-    uri: &str,
-    s3: Option<&S3Options>,
-    root: Option<&crate::read_binding::ScopedReadRoot>,
-) -> Result<(StorageIo, String), StorageError> {
-    open_read_object_through(uri, s3, root, None)
-}
-
-/// `open_read_object`, reading a bound object through a clone of `shared`, the
-/// scan's one handle (spec 23 §4), when the scan has one. An unbound object
-/// has no scan handle and opens as before.
-pub(crate) fn open_read_object_through(
-    uri: &str,
-    s3: Option<&S3Options>,
-    root: Option<&crate::read_binding::ScopedReadRoot>,
-    shared: Option<&StorageIo>,
-) -> Result<(StorageIo, String), StorageError> {
-    match root {
-        Some(root) => root.open_through(
-            uri,
-            s3.ok_or_else(|| StorageError::Config("bound scan has no S3 options".into()))?,
-            shared,
-        ),
-        None => open_for_location(&parse_location(uri)?, s3, StorageIo::open),
-    }
-}
-
-fn check_read_object(
-    uri: &str,
-    metadata_root: &str,
-    bound_root: Option<&crate::read_binding::ScopedReadRoot>,
-) -> Result<(), StorageError> {
-    match bound_root {
-        Some(root) => root.check_object(uri),
-        None => ensure_within_table_root(uri, metadata_root),
-    }
-}
-
 /// Plan a scan of the given table metadata. `selector = None` selects the
 /// current snapshot; a selector that resolves to nothing is a `NotFound`
 /// (doc 02 §2 pin semantics — `FOR … AS OF`, slice 19). `s3` carries
@@ -1018,7 +911,7 @@ pub(crate) fn plan_snapshot(
     // fetch.
     let list_bytes = if let Some(expected) = manifest_sha256 {
         use crate::catalog::digest::{hex_digest, sha256};
-        use crate::read_binding::{SCOPED_METADATA_BYTES, SCOPED_METADATA_DEADLINE};
+        use crate::read_root::{SCOPED_METADATA_BYTES, SCOPED_METADATA_DEADLINE};
         let bytes = list_io.get_bytes_bounded_with_errors(
             &list_key,
             SCOPED_METADATA_BYTES as u64,
@@ -1038,12 +931,10 @@ pub(crate) fn plan_snapshot(
     if matches!(scope, SnapshotScope::Replacement)
         && snapshot
             .summary
-            .contains_key(crate::catalog::publication::REWRITE_KEY)
+            .contains_key(crate::catalog::digest::REWRITE_KEY)
     {
-        use crate::catalog::publication::{hex_digest, sha256};
-        if snapshot
-            .summary
-            .get(crate::catalog::publication::REWRITE_LIST)
+        use crate::catalog::digest::{hex_digest, sha256};
+        if snapshot.summary.get(crate::catalog::digest::REWRITE_LIST)
             != Some(&hex_digest(sha256(&list_bytes)))
         {
             return Err(StorageError::Conflict(
@@ -1439,7 +1330,7 @@ pub(crate) fn load_row_deletes_with_root(
     plan: &ScanPlan,
     s3: Option<&S3Options>,
     schema: &crate::catalog::metadata::Schema,
-    read_scope: Option<(&crate::read_binding::ScopedReadRoot, ScopedFieldMode)>,
+    read_scope: Option<(&ScopedReadRoot, ScopedFieldMode)>,
     authority: &crate::reuse::authority::ReadAuthority,
     skip_file_head: bool,
 ) -> Result<crate::parquet::LoadedDeletes, StorageError> {
@@ -1880,7 +1771,8 @@ fn load_manifest_deletion_vectors(
 #[cfg(all(test, feature = "host-integration"))]
 mod scoped_v3_delete_tests {
     use super::*;
-    use crate::read_binding::PgDatalakeReadStatus;
+    use crate::read_root::PgDatalakeReadStatus;
+    use crate::storage::Location;
 
     const ROOT: &str = "s3://bucket/table";
     const DATA: &str = "s3://bucket/table/data/target.parquet";
@@ -3946,6 +3838,65 @@ mod tests {
         assert_eq!(plan.total_rows, 0);
     }
 
+    /// The summary keys are stored in tables, so their text is fixed here.
+    #[cfg(feature = "host-integration")]
+    #[test]
+    fn a_replacement_checks_the_list_digest_its_summary_recorded() {
+        use crate::catalog::digest::{hex_digest, sha256};
+        crate::storage::test_allow_local_stores();
+        let dir = tempfile::tempdir().unwrap();
+        let list = crate::snapshot_write::build_manifest_list_bytes(&[]).unwrap();
+        std::fs::write(dir.path().join("list.avro"), &list).unwrap();
+        let root = format!("file://{}", dir.path().display());
+        let plan = |summary: &[(&str, &str)], scope| {
+            let mut fields = serde_json::Map::new();
+            fields.insert("operation".into(), "overwrite".into());
+            for (key, value) in summary {
+                fields.insert((*key).into(), (*value).into());
+            }
+            let md: TableMetadata = serde_json::from_value(serde_json::json!({
+                "format-version": 2,
+                "table-uuid": "9c12d441-03fe-11ed-8122-d358e75d12eb",
+                "location": root,
+                "schemas": [{"type": "struct", "schema-id": 0, "fields": [
+                    {"id": 1, "name": "id", "required": true, "type": "long"}]}],
+                "current-schema-id": 0,
+                "current-snapshot-id": 42,
+                "snapshots": [{"snapshot-id": 42, "timestamp-ms": 1,
+                    "manifest-list": format!("{root}/list.avro"), "summary": fields}]
+            }))
+            .unwrap();
+            super::plan_snapshot(
+                &md,
+                md.snapshot(42).unwrap(),
+                md.current_schema(),
+                None,
+                None,
+                scope,
+                &crate::reuse::authority::ReadAuthority::PerOpen,
+            )
+        };
+        let recorded = hex_digest(sha256(&list));
+        let id = ("pgdatalake.rewrite-id", "7");
+        let digest = "pgdatalake.rewrite-manifest-list-sha256";
+        let other = "0".repeat(64);
+        for summary in [&[id][..], &[id, (digest, other.as_str())]] {
+            assert!(matches!(
+                plan(summary, super::SnapshotScope::Replacement),
+                Err(StorageError::Conflict(detail))
+                    if detail == "replacement manifest list differs"
+            ));
+            plan(summary, super::SnapshotScope::Ordinary).unwrap();
+        }
+        plan(
+            &[id, (digest, recorded.as_str())],
+            super::SnapshotScope::Replacement,
+        )
+        .unwrap();
+        // Another writer's commit records neither key.
+        plan(&[], super::SnapshotScope::Replacement).unwrap();
+    }
+
     /// Pinning an unknown snapshot id errors (doc 02 §2 `snapshot_id` pin).
     #[test]
     fn unknown_snapshot_pin_errors() {
@@ -5383,6 +5334,7 @@ mod eq_delete_binding_tests {
     use super::*;
     use crate::catalog::metadata::{Field, IcebergType, IcebergTypeMarker, Schema};
     use crate::parquet::CellValue;
+    use crate::storage::parse_location;
     use apache_avro::types::{Record, Value};
     use apache_avro::{Schema as AvroSchema, Writer};
     use std::collections::BTreeMap;
