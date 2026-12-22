@@ -162,7 +162,10 @@ impl From<StorageError> for VisibleReadError {
 }
 impl From<RetainedBatchError> for VisibleReadError {
     fn from(error: RetainedBatchError) -> Self {
-        Self::Resource(error)
+        match error {
+            RetainedBatchError::HostUnavailable => Self::Unavailable(error.to_string()),
+            _ => Self::Resource(error),
+        }
     }
 }
 

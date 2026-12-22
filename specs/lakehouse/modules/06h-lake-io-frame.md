@@ -392,3 +392,53 @@ Frame API. Group 5 still requires its host and conformance gates.
 [06k](06k-arrow-table-writes.md) owns table-action acceptance, including
 checks on failed attempts and pinned reads, before group 8F exposes
 Frame write operations.
+
+## F5 retained output funding (2026-12-21)
+
+A host running several recorded reads can know its remaining memory
+while each plan still sees room. Give the Rust host one optional
+`ReaderAdmission::funded` constructor. Its nonblocking reservation
+function accepts the exact nonzero backing capacity of **retained
+output** and returns an owned, thread-safe lease or refuses. The
+constructor binds funding before any clone exists. A host can adapt
+its own pool without implementing another allocator or exposing its
+policy to the Reader.
+
+```text
+  compact visible Arrow projection
+           |
+  plan and shared caps checked
+           |
+  reserve from host outside locks ---- refusal -> Unavailable
+           |
+  lock plan then owner, recheck both -- race -> unlock, drop lease
+           |
+  charge both once, attach to all buffers and wrapper
+           |
+  last reference -> release both counters, then drop host lease
+```
+
+* Preserve [02d admission](02d-embedded-published-reader.md#host-admission-for-recorded-reads--2026-12-14).
+  A known Reader limit fails with its existing resource error before
+  contacting the host. A racing local refusal must release provisional
+  credit and leave both peaks unchanged. Neither reserve nor release
+  may run under a Reader accounting lock. The host must not wait for
+  capacity, panic or call a backend API on either path. A lease owns
+  its release state even if the admission owner is gone. Any thread
+  may drop the last slice. A zero-byte batch still needs a batch slot.
+* Fund delivery only. Decoder scratch, [06l ranges](06l-scan-controls.md)
+  and private PostgreSQL helper transport have independent lifetimes.
+  Retained output never enters 21a. The exact charge cannot shrink
+  while a slice retains its backing. Shrinking speculative reservations
+  belongs to other F5 resource classes. An up-front reservation of the
+  full output ceiling would strand credit while a stream is idle.
+* Keep the ordinary constructor and existing host defaults. A host
+  needing a statement peak scopes one owner to all its statement reads.
+  The owner high-water mark includes overlapping batches across plans.
+  It bounds possible double charging of retained input. It cannot
+  measure a host's copies. A host must reserve those separately before
+  copying. A long-lived owner's peak spans its lifetime.
+* Exercise host refusal through a recorded stream, late local refusal
+  after provisional funding, cross-thread release of slices, count-only
+  output and a reserved host copy. Check cancellation after funding and
+  before delivery. No new caller setting or downstream pin follows.

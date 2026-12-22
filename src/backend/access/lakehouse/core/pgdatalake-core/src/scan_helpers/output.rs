@@ -15,7 +15,8 @@ impl From<RetainedBatchError> for UnitError {
                 StorageError::Decode("nested helper output cannot be funded".into()).into()
             }
             RetainedBatchError::InvalidArrow(message) => StorageError::Decode(message).into(),
-            other @ RetainedBatchError::LimitExceeded { .. } => {
+            other @ (RetainedBatchError::LimitExceeded { .. }
+            | RetainedBatchError::HostUnavailable) => {
                 StorageError::MemoryBudgetExhausted(other.to_string()).into()
             }
         }
