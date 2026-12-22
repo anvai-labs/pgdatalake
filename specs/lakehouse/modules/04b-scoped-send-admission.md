@@ -49,7 +49,7 @@ across process restart. HA and compatible managed reads retain distinct gates.
 
 ## Native worker integration
 
-At public #70 the [Rust driver](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/publication_worker.rs) implements `drive_publication` over `PublicationLedger` and `PublicationCatalog`. The [joined test adapter](../../../src/backend/access/lakehouse/core/pgdatalake-core/examples/bound_publication_fixture.rs) shells out to psql and supplies fixture credentials. The [native publisher](../../../src/backend/access/lakehouse/publisher.c) excludes bound segments from its legacy path. Native dispatch and a runtime credential resolver are proposed work.
+At public #70 the [Rust driver](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/publication_worker.rs) implements `drive_publication` over `PublicationLedger` and `PublicationCatalog`. The [joined test adapter](../../../src/backend/access/lakehouse/core/pgdatalake-core/examples/bound_publication_fixture.rs) shells out to psql and supplies fixture credentials. The [native publisher](../../../src/backend/access/lakehouse/publisher.c) excludes bound segments from its legacy path. Native dispatch and a runtime credential resolver were proposed work at #70. *(Corrected 2026-12-22: native dispatch has landed, and a first credential resolver with it. [Native one-shot dispatch](#native-one-shot-dispatch) runs an acquired operation in a one-shot worker, and it reads the credential from the operator-owned user mapping that a grant names: a static mapping, or a `lakehouse_publication_credentials` mapping for session credentials. Each subsection below records the gates of its own extension stage; [Native one-shot dispatch](#native-one-shot-dispatch) and the session-credential adapter after it say what has landed since. The production scheduler, and provider issuance, renewal, expiry and revocation of credentials, stay gated.)*
 
 | Parallel owner | Input and result | First failing test |
 |---|---|---|
@@ -109,6 +109,8 @@ and native polling has a separate gate. [Native barrier fixture](../../../src/te
 ### Scoped native send preparation
 
 `prepare_publication_send` is the Rust boundary for a future native dispatcher.
+*(Corrected 2026-12-22: the native dispatcher has landed and calls this
+boundary; see [Native one-shot dispatch](#native-one-shot-dispatch).)*
 Load the exact acquired job and bounded member payloads from PostgreSQL and
 release the ledger transaction before calling it. The send observation names
 the acquired operation, binding and owner generation. Compare it to the job
@@ -132,6 +134,9 @@ must recheck the current grant and generation at that same transaction boundary
 and consume the original in-memory request in the same process. Treat serialized
 bytes, the hold receipt and a restarted worker as lookup-only. The native C
 executor and its two reply-loss drills have separate gates.
+*(Corrected 2026-12-22: this paragraph's "future native dispatcher" and its
+C executor have landed, and CI runs both reply-loss drills in
+`native-managed-dispatch-check.py`. The recheck it requires stands.)*
 
 The provider test drops a prepared handle after the transport is released and
 separately cancels during the third create-only PUT. Each case observes one
@@ -184,6 +189,8 @@ stays current. The same test requires zero provider calls for wrong
 credential scope, stale ownership, expired credentials and excess members.
 This qualifies the preparation and lifetime boundary. One-shot native
 authorization and dispatch still require the two reply-loss drills below.
+*(Corrected 2026-12-22: both drills now run in CI, in
+`native-managed-dispatch-check.py`.)*
 
 ### Native prepare-only diagnostic
 

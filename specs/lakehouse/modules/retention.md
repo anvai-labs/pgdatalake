@@ -16,7 +16,7 @@ removal is deleting.
 | What a missing object raises | Path-dependent. A bound FDW scan start (`fdw.c`) raises `LD001` for an absent manifest list or manifest, and `0A000` when the metadata object is absent; an unbound FDW scan start raises `08000` for either (`fdw.c`). A managed cut raises `0A000` when the metadata object is absent at its observe step, and `55000` when it plans over an absent manifest list or manifest (`tableam.c`). `55000` comes from the selection and exact-plan steps (`tableam.c`), `08000` from FDW statistics planning (`fdw_stats.c`), `58030` from a managed scan's task open (`tableam.c`) and from an FDW scan's task open (`fdw_exec.c`), and `22000` from a row read after the task is open or from a foreign table's ANALYZE (`tableam.c`, `fdw_exec.c`, `fdw_analyze.c`). No managed step reaches `LD001`: the observe remap turns an absent metadata object into an observation failure, the exact-plan step raises `55000` over an absent manifest list or manifest, and the pending proof collapses its failures. The task-open and row-read paths still collapse a missing object; the next slice carries the status through them. The [read outcome fixture](../../../src/test/lakehouse/fixtures/read-outcome-check.py) pins each of these on a loopback origin. |
 | A profile flag for version proof | No binding-record column and no profile source. Enrollment hardcodes `s3://`. |
 | An "unleased" receipt field | Does not exist. |
-| The publication key | The legacy staged publisher takes `pg_advisory_xact_lock(relid)` (`publisher.c`). No path takes `publication_key`: the bound publisher and the FDW direct writer take no publication-key lock, and compaction is not implemented. |
+| The publication key | The legacy staged publisher takes `pg_advisory_xact_lock(relid)` (`publisher.c`). No path takes `publication_key`: the bound publisher and the FDW direct writer take no publication-key lock. Binpack compaction (`rewrite_data_files.c`, #308) takes the legacy publisher's advisory lock on a managed table and no publication key. *(Corrected 2026-12-22: this row said compaction was not implemented.)* |
 
 A managed cut selects an Iceberg pin and reads published base objects beside
 locally held overlay payloads. The overlay is protected by the ledger. The
@@ -371,6 +371,9 @@ through deletion or refuse. A one-time main-ref check is insufficient.
 
 These fences and reservations are prerequisites. The current publisher
 lock by relid and a future compaction lock by relid cannot supply them.
+*(Corrected 2026-12-22: the compaction lock is no longer future. Binpack
+takes the publisher's advisory lock by relid, and that lock still cannot
+supply them.)*
 
 ## Acceptance
 
