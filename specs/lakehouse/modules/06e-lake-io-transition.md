@@ -338,7 +338,7 @@ requiring a catalog proxy. No host connects to another host's private IPC.
    tier and payload integrity. Retire ambiguous channels on timeout.
 3. Measure short-read tails, per-client wait, exact results, CPU, validation,
    provider and service bytes, peak memory including active buffers, and
-   cancellation at equal admission. Compare the [thread arms](21a-instance-ranges.md#factor-the-comparison)
+   cancellation at equal admission. Compare the [thread arms](06m-scan-helpers.md#factor-the-comparison)
    separately. Do not multiply Gather workers by decode threads.
 4. Require measured overlap across independent processes before proposing
    a node daemon. Authenticate peers, assign domains, verify fills, enforce

@@ -361,6 +361,6 @@ widths. One nested root can cover many leaves. Keep these inputs separate.
   the wheel and the PostgreSQL settings stable.
 
 Plan classification and CPU helper permits remain in
-[21a](21a-instance-ranges.md). A projection cannot start a helper,
+[06m](06m-scan-helpers.md). A projection cannot start a helper,
 mint a grant, change a pin or turn a manifest size into a GET count.
 This step alone qualifies no release, new default or downstream pin.

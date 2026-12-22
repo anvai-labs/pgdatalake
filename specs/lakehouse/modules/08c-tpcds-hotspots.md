@@ -406,7 +406,7 @@ P0  pinned inputs + typed oracle + current build + complete plans
      +-- host admission       P4 actual launches -> P3 width and I/O
      |
      v
-matched workload, cost and concurrency gates -> 21a thread experiment
+matched workload, cost and concurrency gates -> 06m thread experiment
 ```
 
 ### P0 · rebuild the comparison first
@@ -604,7 +604,7 @@ two. Capture overlapping Gather lifetimes, requested/launched workers,
 other sessions, pool limits and leader participation on q41/q60/q79/q91.
 Reproduce under idle and constrained pools before attributing starvation.
 
-Keep [21a admission](21a-instance-ranges.md#safety-and-admission-gates).
+Keep [06m admission](06m-scan-helpers.md#safety-and-admission-gates).
 Default four includes the leader and reserves one available CPU, so four
 visible CPUs allow three participants per Gather. A plan with three
 workers does not establish a four-CPU limit. Vary participant count,

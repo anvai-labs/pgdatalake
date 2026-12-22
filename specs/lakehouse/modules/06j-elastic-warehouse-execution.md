@@ -73,7 +73,7 @@ into PostgreSQL to the backend's main thread
 ([CONTRIBUTING](https://github.com/duckdb/pg_duckdb/blob/main/CONTRIBUTING.md));
 before its [PR #1155](https://github.com/duckdb/pg_duckdb/pull/1155), its
 Postgres scans called PostgreSQL directly from worker threads.
-21a's rule, that only the backend main thread touches PostgreSQL APIs, is
+06m's rule, that only the backend main thread touches PostgreSQL APIs, is
 the boundary this module keeps.
 
 ## The engine today
@@ -116,12 +116,12 @@ gates decide it; **Deferred** means decided after a named measurement.
 | 3 | Stateless pool with a warm floor; wake and admission | Specified | 06i ports | Member classes and affinity (seams 7, 8). |
 | 4 | A memory total with refusal before the limit | Built as an opt-in prototype | 21a Memory budget, 06h F5 | Enable on holders; check against the container (seam 9). |
 | 5 | Disk tier that survives restart | Built | 21a Disk tier | Confirm on container storage (seam 10). |
-| 6 | Threads only where no PostgreSQL code runs | Specified | 21a Safety gates, 06h F6 | Refine the experiment (seam 11). |
+| 6 | Threads only where no PostgreSQL code runs | Specified | 06m Safety gates, 06h F6 | Refine the experiment (seam 11). |
 | 7 | Cache-affinity routing across readers | **Missing** | none | Routing key, ring and membership input. |
 | 8 | Cache-holding and cold reader classes | **Missing** | none | A class in the stateless pool port. |
 | 9 | Container-derived memory totals | **Missing** | 21a sizes from settings | Check totals against `memory.max`. |
 | 10 | Platform check of shared memory and local storage | **Missing** | none | Entrypoint check before the postmaster starts. |
-| 11 | Process, thread and reader-service arms | Refine | 21a Experiment | Add a per-node service arm and container metrics. |
+| 11 | Process, thread and reader-service arms | Refine | 06m Experiment | Add a per-node service arm and container metrics. |
 | 12 | Decoded-batch cache above the byte cache | Refine | 06h F5 (retained batches outside the cap) | Admit only under the ledger and on measured reuse. |
 | 13 | Shared cache tier across nodes | Deferred | none | Decide after seam 7 is measured. |
 | 14 | Exchange between executors | Gated | 01k gates, ProximaDB ADR-103 | No change. |
@@ -178,7 +178,7 @@ gates decide it; **Deferred** means decided after a named measurement.
    not.
 6. **Process boundary (seams 6, 11, 12; proposed amendment to 06h F5).**
    The executor stays in PostgreSQL processes. Rust helper threads stay
-   behind 21a's proposed admission gates, which initially allow no extra
+   behind the proposed admission gates in 06m, which initially allow no extra
    CPU helpers under Gather, and never touch PostgreSQL APIs. A
    decoded-batch cache, if built, would be admitted under the 21a ledger
    and only after a measured intra-statement reuse ratio justifies it,
@@ -204,7 +204,7 @@ backend or moves to one per-node reader service.
 
 | Question | Measurement |
 | --- | --- |
-| Does the process model cost this engine throughput? | 21a's experiment, plus a per-node reader-service arm: same Rust scan path and plans for PostgreSQL workers, one backend with helpers, and one service process per node returning Arrow batches. Record context switches, dTLB misses and `cpu.stat` `throttled_usec`. |
+| Does the process model cost this engine throughput? | [06m's experiment](06m-scan-helpers.md#factor-the-comparison), plus a per-node reader-service arm: same Rust scan path and plans for PostgreSQL workers, one backend with helpers, and one service process per node returning Arrow batches. Record context switches, dTLB misses and `cpu.stat` `throttled_usec`. |
 | What does a shared hit cost? | 200 KiB range hits through today's socket copy, through a shared mapping and from a process heap, at 1, 4 and 16 concurrent readers. |
 | Does a decoded-batch cache earn its memory? | Intra-statement reuse ratio of decoded batches in workers against leaders on the SF10 set. |
 | How far does hit rate drop on resize? | Hit rate per minute across N→N+1 and N→N−1 holders with lazy refill, including units spanning several holders. |
@@ -220,6 +220,6 @@ backend or moves to one per-node reader service.
 | Affinity routing by a projection of 21a identity | 06j | key and host routing | would key on ScanUnit objects | implements in wake and admission | would implement in its coordinator | Proposed |
 | Holder and cold reader classes | 06i on adoption | none | none | implements in the stateless pool | would implement | Proposed amendment |
 | Container-derived totals and shared-memory check, refused by the entrypoint | 06j | start-time log | own runtime | entrypoint and limits | own runtime | Proposed |
-| Executor stays in processes; helpers behind 21a gates | 21a | 21a gates | own threads | none | none | Proposed |
+| Executor stays in processes; helpers behind 06m gates | [06m](06m-scan-helpers.md) | 06m gates | own threads | none | none | Proposed |
 | Decoded-batch cache only under the ledger | 06h F5, 21a on adoption | 21a ledger | none | none | none | Proposed amendment |
 | Shared cache tier across nodes | 06j | deferred | deferred | deferred | deferred | Deferred |

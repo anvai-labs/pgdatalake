@@ -48,13 +48,13 @@ for the next reader and planner comparison. Reconcile results and rerun
 on current builds first. Prioritize q15 plan selection and verifying
 shipped runtime pruning independently of range reuse. Measure actual
 worker availability before widening scans. Keep catalog freshness and
-spill diagnosis in the host. The [thread experiment](modules/21a-instance-ranges.md#factor-the-comparison)
+spill diagnosis in the host. The [thread experiment](modules/06m-scan-helpers.md#factor-the-comparison)
 follows these controls. This work neither blocks packaging nor changes
 runtime defaults.
 
-**Reader delivery checkpoint · 2026-12-20**
+**Reader delivery checkpoint · 2026-12-22**
 
-On `lakehouse-dev` through #456, PostgreSQL's managed and foreign scans
+On `lakehouse-dev` through #556, PostgreSQL's managed and foreign scans
 share a read-planning model (#423), and public reader requests inherit
 the kernel's budgeted read-window default (#401). Use these as the
 baseline for the next pinned comparison. Record the effective window
@@ -102,18 +102,19 @@ tracks where each host supplies the fields. On scoped FDW, price
 worker choices against signed requests, repeated bytes and actual launches
 at fixed statistics. [Runtime evidence and follow-up](modules/fixtures/sf10-gap/managed-join-qualification.md)
 
-In parallel, the Rust tests now cover a single-file helper (#454) and
-an ordered pool with limits on workers, queued batches and queued bytes
-(#455). The C interface can start, drain and stop the pool (#456).
-Only direct managed preparation in tests grants admission. Before an SQL
-scan can use the pool, qualify file-open permits, charge the plan copy
-and retained buffers through their last reference, and prove backend
-cancellation and teardown.
+In parallel, the helper pool that lets one backend decode several files at
+once has landed with its C interface (#454 to #456), its PostgreSQL
+admission, cancellation and rescan (through #551), and unordered delivery
+from one shared queue (#556). No SQL scan starts a helper yet: only direct
+managed preparation in tests grants admission. The remaining order is
+managed scans, foreign scans, live counters, then reads through the
+instance cache. Budgeted scans keep refusing helpers until the plan, the
+decoder, queued batches and retained results are all covered. [Status and rules](modules/06m-scan-helpers.md#status).
 Then compare serial execution, PostgreSQL workers and helpers on the
 same pins under equal CPU and memory limits. Use observed worker launches
 and signed request counts to distinguish scheduling gains from changes
 in pruning or range selection.
-[Helper admission gates](modules/21a-instance-ranges.md#safety-and-admission-gates) · [Helper C interface](modules/21a-instance-ranges.md#scan-helper-c-interface-s3) · [Warehouse measurements](modules/06j-elastic-warehouse-execution.md#measurements-that-settle-the-open-choices)
+[Helper admission gates](modules/06m-scan-helpers.md#safety-and-admission-gates) · [Helper C interface](modules/06m-scan-helpers.md#scan-helper-c-interface-s3) · [Warehouse measurements](modules/06j-elastic-warehouse-execution.md#measurements-that-settle-the-open-choices)
 
 The [milestone status](#milestone-status) tables give each item's state. The [foundation audit](20-foundation-audit.md) records the 2026-11-27 review they were measured against.
 

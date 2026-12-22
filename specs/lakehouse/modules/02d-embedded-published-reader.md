@@ -877,7 +877,7 @@ Cache disk and memory stay with the cache owner. Sharing admission confers
 no authority to share cached data.
 
 The [shared Arrow ownership code](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/retained_batch/payload.rs)
-also serves [private indexed transport](21a-instance-ranges.md#sharing-retained-arrow-storage-with-the-reader-s4f).
+also serves [private indexed transport](06m-scan-helpers.md#sharing-retained-arrow-storage-with-the-reader-s4f).
 Only compact live rows enter the public stream. Its reservation still
 checks the local and optional shared limits together. Each data or
 validity buffer holds the same reservation through independent slices.
