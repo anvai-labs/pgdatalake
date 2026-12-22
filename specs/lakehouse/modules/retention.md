@@ -16,6 +16,7 @@ removal is deleting.
 | What a missing object raises | Path-dependent. A bound FDW scan start (`fdw.c`) raises `LD001` for an absent manifest list or manifest, and `0A000` when the metadata object is absent; an unbound FDW scan start raises `08000` for either (`fdw.c`). A managed cut raises `0A000` when the metadata object is absent at its observe step, and `55000` when it plans over an absent manifest list or manifest (`tableam.c`). `55000` comes from the selection and exact-plan steps (`tableam.c`), `08000` from FDW statistics planning (`fdw_stats.c`), `58030` from a managed scan's task open (`tableam.c`) and from an FDW scan's task open (`fdw_exec.c`), and `22000` from a row read after the task is open or from a foreign table's ANALYZE (`tableam.c`, `fdw_exec.c`, `fdw_analyze.c`). No managed step reaches `LD001`: the observe remap turns an absent metadata object into an observation failure, the exact-plan step raises `55000` over an absent manifest list or manifest, and the pending proof collapses its failures. The task-open and row-read paths still collapse a missing object; the next slice carries the status through them. The [read outcome fixture](../../../src/test/lakehouse/fixtures/read-outcome-check.py) pins each of these on a loopback origin. |
 | A profile flag for version proof | No binding-record column and no profile source. Enrollment hardcodes `s3://`. |
 | An "unleased" receipt field | Does not exist. |
+| The enumeration of what a table references | In the Rust core, read-only (`retention.rs`): the walk of step 2 under [Maintenance](#maintenance), a complete listing under the table's location, and the listed objects that nothing references. No SQL reaches it, and nothing deletes. See [Delivery order](#delivery-order). |
 | The publication key | The legacy staged publisher takes `pg_advisory_xact_lock(relid)` (`publisher.c`). No path takes `publication_key`: the bound publisher and the FDW direct writer take no publication-key lock. Binpack compaction (`rewrite_data_files.c`, #308) takes the legacy publisher's advisory lock on a managed table and no publication key. *(Corrected 2026-12-22: this row said compaction was not implemented.)* |
 
 A managed cut selects an Iceberg pin and reads published base objects beside
@@ -375,6 +376,35 @@ lock by relid and a future compaction lock by relid cannot supply them.
 takes the publisher's advisory lock by relid, and that lock still cannot
 supply them.)*
 
+## Delivery order
+
+Removal is the last step, and each step before it lands with its own tests.
+
+| Step | What lands | State |
+|---|---|---|
+| 1 | The enumeration, the listing and the candidates, in the Rust core. Read-only. | Landed with this section (2026-12-22). |
+| 2 | A read-only SQL report of orphan candidates for a table its owner names. | Not started. Needs an extension version. |
+| 3 | [The hold](#the-hold) and the two refusals on the capture-bound cut. | Not started. |
+| 4 | The publication key on every writer, the durable reservations and the maintenance fence of [Publication and orphan removal](#publication-and-orphan-removal). | Not started. |
+| 5 | Snapshot expiry: the metadata removal of step 5 under [Maintenance](#maintenance), dry run by default. | Not started. Needs step 4. |
+| 6 | Deletion of the marked objects, and an orphan sweep that deletes. | Not started. Needs steps 4 and 5. |
+
+Step 1 fixes three rules that every later step inherits.
+
+- **Complete or refused.** The walk reads every snapshot's manifest list and
+  every manifest those lists name, once each. A missing or unparseable one, a
+  path outside the table's location and a listing over its object limit each
+  refuse the whole table. No partial answer is returned.
+- **One spelling.** Objects are compared by URI. A key that the storage
+  client would re-encode (a `%`, an empty path segment, a control character)
+  can name one object in a manifest and another in a listing, so such a key
+  refuses the table instead of being compared.
+- **Keeping wins.** A manifest entry marked deleted still counts as a
+  reference, and so do the metadata files the metadata log retains and the
+  statistics files. A candidate must also be older than a cutoff the caller
+  gives. Candidates are a report: an upload that has not committed yet looks
+  the same as an orphan, which is why deletion waits for step 4.
+
 ## Acceptance
 
 **Red first.** Install a cut over at least two data files and require exactly
@@ -432,6 +462,9 @@ case and only if the expected target still matches.
 **Blocked.** Break the enumeration: delete a manifest-list object, or make
 one manifest unreadable. The removal must refuse and delete nothing. No
 enumeration exists today, so this case cannot run until it lands.
+*(2026-12-22: the enumeration exists in the core, and its unit tests remove
+and corrupt a manifest list and a manifest and require the refusal. No
+removal exists, so the case as written stays blocked.)*
 
 Require a provider outage to surface `08000`, never a retention error. Red
 today on the managed path, on the FDW task open, on a row read and on
