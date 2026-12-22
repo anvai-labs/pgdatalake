@@ -990,12 +990,6 @@ impl CatalogClient {
         }
     }
 
-    /// This client's catalog key: one endpoint, warehouse and bearer token;
-    /// `None` for a token provider, which shares nothing.
-    pub(crate) fn statement_key(&self) -> Option<[u8; 32]> {
-        self.statement_key
-    }
-
     /// The catalog configuration a walk merges, and whether it was asked for
     /// now. The statement's scopes lend the config the first scan through
     /// this catalog fetched; else the backend's memory of it serves (spec 23
@@ -1156,6 +1150,17 @@ impl CatalogClient {
         let (lt, s3) = match batched {
             Some(batched) => match batched.answer {
                 Ok(lt) => (lt, batched.s3),
+                // Another walk of this cycle has renewed the configuration
+                // since the batch asked (it followed a moved route): this
+                // walk loads under the new one, as it would have.
+                Err(_)
+                    if self
+                        .statement_key
+                        .and_then(|catalog| scope::config(&catalog))
+                        .is_some_and(|now| now != batched.config) =>
+                {
+                    self.load(namespace, table)?
+                }
                 Err(error) => {
                     self.after_failed_load(namespace, table, &error, batched.fresh_config)?
                 }

@@ -535,13 +535,17 @@ def main():
                 plan(name, DYNAMIC, "SELECT k FROM pwide")
                 one_table = (len(catalog_requests), len(object_requests))
                 assert recorded_requests == 0, recorded_requests
-                # Two counts the count path answers: planning asks nothing,
+                # Two counts the count path answers, also through a pulled-up
+                # subquery and a qual that folds away: planning asks nothing,
                 # batch or no batch.
-                catalog_requests.clear()
-                object_requests.clear()
-                plan(name, DYNAMIC, "SELECT (SELECT count(*) FROM pwide), (SELECT count(*) FROM pdim)")
-                assert (len(catalog_requests), len(object_requests)) == (0, 0), \
-                    (catalog_requests, object_requests)
+                for counts_sql in ("SELECT (SELECT count(*) FROM pwide), (SELECT count(*) FROM pdim)",
+                                   "SELECT (SELECT count(*) FROM (SELECT * FROM pwide) s), "
+                                   "(SELECT count(*) FROM pdim WHERE true)"):
+                    catalog_requests.clear()
+                    object_requests.clear()
+                    plan(name, DYNAMIC, counts_sql)
+                    assert (len(catalog_requests), len(object_requests)) == (0, 0), \
+                        (counts_sql, catalog_requests, object_requests)
                 # One fetch is one load-table and one metadata, one manifest
                 # list and twenty manifests; the configuration is asked for
                 # once per plan (spec 23 §4: the walks of one planning cycle
@@ -557,11 +561,14 @@ def main():
                 # the count path answers and a CTE nothing references are
                 # left out, as the walks leave them.
                 counts = "SELECT (SELECT count(*) FROM pwide), (SELECT count(*) FROM pdim)"
+                pulled_up = ("SELECT (SELECT count(*) FROM (SELECT * FROM pwide) s), "
+                             "(SELECT count(*) FROM pdim WHERE true)")
                 unused_cte = "WITH unused AS (SELECT * FROM kinds) " + join
                 for settings, query, expected in (
                         ("", join, (2, 2)),
                         ("", unused_cte, (2, 2)),
                         ("", counts, None),
+                        ("", pulled_up, None),
                         ("SET lakehouse.catalog_concurrency = 1; ", join, None),
                         ("", "SELECT k FROM pwide", None),
                         (RECORDED, join, None)):

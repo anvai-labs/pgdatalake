@@ -586,7 +586,7 @@ lakehouse_fdw_plan_guc_init(void)
 							PGC_USERSET, GUC_UNIT_MS, NULL, assign_catalog_config_ttl, NULL);
 	DefineCustomIntVariable("lakehouse.catalog_concurrency",
 							"Maximum table lookups one statement has in flight at once.",
-							"When a statement over several lakehouse tables is planned, their catalog lookups are sent together, this many at a time; "
+							"When a query level over several lakehouse tables is planned, their catalog lookups are sent together, this many at a time; "
 							"each table's statistics walk then takes its answer. The requests are the walks' own. One sends them one after another.",
 							&lakehouse_catalog_concurrency,
 							PG_DATALAKE_CATALOG_CONCURRENCY_DEFAULT, 1, PG_DATALAKE_CATALOG_CONCURRENCY_MAX,
@@ -775,6 +775,9 @@ lakehouse_GetForeignRelSize(PlannerInfo *root, RelOptInfo *baserel,
 {
 	bool		dynamic = lakehouse_stats_dynamic();
 
+	/* the level's tables, asked for together before its first walk */
+	if (dynamic)
+		lakehouse_stats_batch_level(root, true);
 	if (dynamic &&
 		lakehouse_read_size(root, baserel, &fdw_dynamic_sizer, &foreigntableid))
 	{

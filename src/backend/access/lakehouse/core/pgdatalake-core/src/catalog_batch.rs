@@ -8,12 +8,15 @@
 //! counted request per completed exchange. Only the waiting overlaps. The
 //! answers stay in the planning cycle's scope; each walk takes its table's
 //! answer once and asks the catalog for nothing more. A refusal or a 404 is
-//! kept too, and the walk treats it as its own request's answer: a refusal is
-//! final, and a 404 under a configuration asked for in this cycle is final,
-//! as for the first walk through a catalog. A table whose lookup was
-//! cancelled or never sent is looked up by its walk as before. When the
-//! configuration cannot be had, no batch is sent: the walks ask as before,
-//! after the one configuration request the batch made.
+//! kept too, and the walk treats it as its own request's answer, as it would
+//! have under the same configuration: a refusal is final, a 404 is final for
+//! the lookup that asked for the configuration itself and is followed as a
+//! moved route by the others. A walk that finds the configuration renewed
+//! since (another walk followed a moved route) loads afresh under the new
+//! one. A table whose lookup was cancelled or never sent is looked up by its
+//! walk as before. When the configuration cannot be had, no batch is sent:
+//! the walks ask as before, after the one configuration request the batch
+//! made.
 //!
 //! The requests run on a current-thread runtime on the calling thread, which
 //! under PostgreSQL is the backend's: the request ledger's capture and the
@@ -56,10 +59,13 @@ pub(crate) struct Report {
 }
 
 /// A lookup that will be sent: its client, the key its answer is kept under,
-/// and whether its configuration was asked for in this cycle.
+/// the configuration it is asked under, and whether this lookup asked for
+/// that configuration itself (the first one through a catalog, as the first
+/// walk would).
 struct Ready {
     client: CatalogClient,
     key: [u8; 32],
+    config: crate::catalog::types::CatalogConfig,
     s3: crate::storage::S3Options,
     fresh_config: bool,
     namespace: Vec<String>,
@@ -131,6 +137,7 @@ pub(crate) fn load_all(
             item.key,
             scope::BatchedLoad {
                 answer,
+                config: item.config.clone(),
                 s3: item.s3.clone(),
                 fresh_config: item.fresh_config,
             },
@@ -173,8 +180,6 @@ fn prepare(lookups: &[Lookup]) -> Vec<Ready> {
         return Vec::new();
     }
     let mut ready = Vec::with_capacity(chosen.len());
-    // per catalog key: whether its configuration was asked for in this cycle
-    let mut fresh = std::collections::BTreeMap::new();
     for (lookup, key) in chosen {
         let Ok(client) = CatalogClient::new(
             &lookup.endpoint,
@@ -189,13 +194,13 @@ fn prepare(lookups: &[Lookup]) -> Vec<Ready> {
         let Ok((config, asked)) = client.lent_config() else {
             return Vec::new();
         };
-        let fresh_config = *fresh.entry(client.statement_key()).or_insert(asked);
         let s3 = client.merged_storage(&config);
         ready.push(Ready {
             client,
             key,
+            config,
             s3,
-            fresh_config,
+            fresh_config: asked,
             namespace: lookup.namespace.clone(),
             table: lookup.table.clone(),
         });
@@ -339,7 +344,7 @@ mod tests {
         let config = served.iter().filter(|r| r.path == "/v1/config").count();
         let loads = served
             .iter()
-            .filter(|r| r.path.starts_with("/v1/namespaces/"))
+            .filter(|r| r.path.starts_with("/v1/") && r.path.contains("/namespaces/"))
             .count();
         (config, loads)
     }
@@ -385,40 +390,81 @@ mod tests {
         assert_eq!(batched, serial);
     }
 
-    /// A table the catalog does not know costs what it cost the walks: under
-    /// a configuration asked for in this cycle the 404 is final; under one
-    /// the backend kept, the walk asks for the configuration again and loads
-    /// once more, exactly as one after another.
+    /// A table the catalog does not know costs what it cost the walks, first
+    /// or not: the 404 is final for the lookup that asked for the
+    /// configuration itself and followed as a moved route by the others,
+    /// under a fresh configuration and under one the backend kept.
     #[test]
     fn a_missing_table_costs_what_it_cost_the_walks() {
-        let missing = || {
-            Origin::with_warehouses(
-                table_objects(),
-                ["b", "c"]
-                    .iter()
-                    .map(|table| (route(table), METADATA.to_string()))
-                    .collect(),
-                BTreeMap::new(),
-            )
-        };
-        for keep in [false, true] {
-            let run = |width| {
-                let origin = missing();
-                if keep {
-                    // the backend already holds the configuration
-                    crate::reuse::config_cache::set_enabled(true);
-                    scope::enter_plan();
-                    let _ = origin.stats_named("", "secret-a", "b");
-                    scope::leave_plan();
-                    scope::drop_plan_loads();
-                }
-                cycle(&origin, &TABLES, width, keep)
-            };
-            let serial = run(1);
-            let batched = run(8);
-            assert_eq!(serial.0, [false, true, true], "keep {keep}");
-            assert_eq!(batched, serial, "keep {keep}");
+        for missing_table in ["a", "b"] {
+            for keep in [false, true] {
+                let run = |width| {
+                    let origin = Origin::with_warehouses(
+                        table_objects(),
+                        TABLES
+                            .iter()
+                            .filter(|table| **table != missing_table)
+                            .map(|table| (route(table), METADATA.to_string()))
+                            .collect(),
+                        BTreeMap::new(),
+                    );
+                    if keep {
+                        // the backend already holds the configuration
+                        crate::reuse::config_cache::set_enabled(true);
+                        scope::enter_plan();
+                        let _ = origin.stats_named("", "secret-a", "c");
+                        scope::leave_plan();
+                        scope::drop_plan_loads();
+                    }
+                    cycle(&origin, &TABLES, width, keep)
+                };
+                let serial = run(1);
+                let batched = run(8);
+                let note = format!("missing {missing_table}, keep {keep}");
+                assert_eq!(
+                    serial.0,
+                    TABLES.map(|table| table != missing_table),
+                    "{note}"
+                );
+                assert_eq!(batched, serial, "{note}");
+            }
         }
+    }
+
+    /// A route the catalog moved since the backend kept its configuration:
+    /// every walk still succeeds. The first walk follows the moved route as
+    /// before; each further table of the catalog costs the batch's load at
+    /// the old route on top of the walks' own requests.
+    #[test]
+    fn a_moved_route_costs_one_more_load_per_further_table() {
+        let old = |table: &str| format!("/v1/p1/namespaces/analytics/tables/{table}");
+        let new = |table: &str| format!("/v1/p2/namespaces/analytics/tables/{table}");
+        let run = |width| {
+            let origin = Origin::with_warehouses(
+                table_objects(),
+                TABLES
+                    .iter()
+                    .map(|table| (old(table), METADATA.to_string()))
+                    .collect(),
+                BTreeMap::from([(DEFAULT_WAREHOUSE.to_string(), "p1".to_string())]),
+            );
+            // the backend keeps the configuration naming p1
+            crate::reuse::config_cache::set_enabled(true);
+            scope::enter_plan();
+            assert!(origin.stats_named("", "secret-a", "c").is_some());
+            scope::leave_plan();
+            scope::drop_plan_loads();
+            origin.set_prefix(DEFAULT_WAREHOUSE, Some("p2"));
+            for table in TABLES {
+                origin.drop_route(&old(table));
+                origin.point(&new(table), METADATA);
+            }
+            cycle(&origin, &TABLES, width, true)
+        };
+        let serial = run(1);
+        let batched = run(8);
+        assert_eq!(serial, (vec![true; 3], (1, 4)));
+        assert_eq!(batched, (vec![true; 3], (1, 4 + TABLES.len() - 1)));
     }
 
     /// When the configuration cannot be had, no batch is sent: the walks ask

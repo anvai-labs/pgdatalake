@@ -63,11 +63,11 @@
 #include "foreign/foreign.h"
 #include "funcapi.h"
 #include "miscadmin.h"
-#include "nodes/nodeFuncs.h"
 #include "nodes/pathnodes.h"
 #include "nodes/plannodes.h"
 #include "optimizer/pathnode.h"
 #include "optimizer/planner.h"
+#include "optimizer/prep.h"
 #include "parser/parsetree.h"
 #include "parser/parse_relation.h"
 #include "utils/acl.h"
@@ -179,6 +179,8 @@ static MemoryContext lakehouse_stats_parent_cxt = NULL; /* its parent, to return
 static List *lakehouse_stats_proofs = NIL;	/* exactness proofs of the cycle */
 static List *lakehouse_stats_memo = NIL;
 static List *lakehouse_stats_ours = NIL;	/* foreign tables confirmed ours */
+static List *lakehouse_stats_levels = NIL;	/* query levels batched (spec 23
+											 * §4) */
 static int	lakehouse_stats_depth = 0;	/* nested planning cycles */
 
 /*
@@ -1520,7 +1522,8 @@ stats_batch_options(Oid relid, LakehouseOptions *opts)
  * A query level whose one relation the count path or the managed trivial
  * count answers, so that no statistics walk sizes it (fdw_trivial_count_of,
  * managed_is_trivial_count): an aggregate over a single unqualified relation
- * with no grouping. A wider shape than either decline is harmless here: its
+ * with no grouping, as the planner holds the level after pulling up its
+ * subqueries. A wider shape than either decline is harmless here: its
  * relation is then left to its walk, which asks for itself.
  */
 static bool
@@ -1534,87 +1537,88 @@ stats_batch_count_level(Query *query)
 }
 
 /*
- * The lakehouse relations a statement reads whose statistics walk will ask
- * the catalog: base relations of ours in the statement, its subqueries, its
- * referenced CTEs and its sublinks, read as the calling user. Left out, as
- * the walks leave them: a relation read through a view as its owner, a
- * sampled relation, an inheritance parent with children, the relation of a
- * level the count path answers, and the relations of a SELECT CTE nothing
- * references, which the planner never plans.
+ * The relations of one query level whose statistics walk will ask the
+ * catalog, decided where the walks themselves are about to run: the level's
+ * base relations of ours (after the planner pulled up its subqueries and
+ * views, so a count through a pulled-up subquery is seen as the count path
+ * sees it), read as the calling user. Left out, as the walks leave them: a
+ * sampled relation, an inheritance parent with children, the target of an
+ * INSERT (not in the join tree), the relation of a level the count path
+ * answers and, once the level's relations are all built (`built`), a
+ * relation the planner removed as a useless join. Called earlier, from the
+ * first managed relation the planner builds, such a relation is still
+ * named: it costs one load-table request no walk takes. Other levels (a
+ * subquery planned on its own, a CTE) are named when they are planned; a CTE
+ * nothing references is never planned, so never named.
  */
-static bool
-stats_batch_collect(Node *node, void *context)
+static List *
+stats_batch_level_relids(PlannerInfo *root, bool built)
 {
-	List	  **relids = (List **) context;
+	Query	   *parse = root->parse;
+	Relids		based;
+	List	   *relids = NIL;
+	int			rtindex = -1;
 
-	if (node == NULL)
-		return false;
-	if (IsA(node, Query))
+	if (stats_batch_count_level(parse) || parse->jointree == NULL)
+		return NIL;
+	based = get_relids_in_jointree((Node *) parse->jointree, false, false);
+	while ((rtindex = bms_next_member(based, rtindex)) >= 0)
 	{
-		Query	   *query = (Query *) node;
-		ListCell   *lc;
+		RangeTblEntry *rte = rt_fetch(rtindex, parse->rtable);
 
-		foreach(lc, query->rtable)
+		if (rte->rtekind != RTE_RELATION || rte->tablesample != NULL ||
+			(rte->relkind != RELKIND_FOREIGN_TABLE &&
+			 rte->relkind != RELKIND_RELATION))
+			continue;
+		/* the planner cleared the mark for a relation without children */
+		if (rte->inh)
+			continue;
+		/* a relation the planner removed (a join it proved useless) */
+		if (built && root->simple_rel_array != NULL &&
+			(rtindex >= root->simple_rel_array_size ||
+			 root->simple_rel_array[rtindex] == NULL))
+			continue;
+		if (rte->perminfoindex != 0)
 		{
-			RangeTblEntry *rte = lfirst_node(RangeTblEntry, lc);
+			RTEPermissionInfo *perminfo =
+				getRTEPermissionInfo(parse->rteperminfos, rte);
 
-			if (rte->rtekind != RTE_RELATION || rte->tablesample != NULL ||
-				(rte->relkind != RELKIND_FOREIGN_TABLE &&
-				 rte->relkind != RELKIND_RELATION) ||
-				stats_batch_count_level(query))
+			if (OidIsValid(perminfo->checkAsUser) &&
+				perminfo->checkAsUser != GetUserId())
 				continue;
-
-			/*
-			 * The parser marks every relation for inheritance until the
-			 * planner finds it has no children: only a relation that has them
-			 * is left out.
-			 */
-			if (rte->inh && has_subclass(rte->relid))
-				continue;
-			if (rte->perminfoindex != 0)
-			{
-				RTEPermissionInfo *perminfo =
-					getRTEPermissionInfo(query->rteperminfos, rte);
-
-				if (OidIsValid(perminfo->checkAsUser) &&
-					perminfo->checkAsUser != GetUserId())
-					continue;
-			}
-			if (stats_relation_ours(rte->relid, rte->relkind))
-				*relids = list_append_unique_oid(*relids, rte->relid);
 		}
-		foreach(lc, query->cteList)
-		{
-			CommonTableExpr *cte = lfirst_node(CommonTableExpr, lc);
-
-			if (cte->cterefcount == 0 && IsA(cte->ctequery, Query) &&
-				((Query *) cte->ctequery)->commandType == CMD_SELECT)
-				continue;
-			if (stats_batch_collect(cte->ctequery, context))
-				return true;
-		}
-		return query_tree_walker(query, stats_batch_collect, context,
-								 QTW_IGNORE_CTE_SUBQUERIES);
+		if (stats_relation_ours(rte->relid, rte->relkind))
+			relids = list_append_unique_oid(relids, rte->relid);
 	}
-	return expression_tree_walker(node, stats_batch_collect, context);
+	return relids;
 }
 
 /*
- * Ask the catalog for the tables of the statement being planned together,
- * lakehouse.catalog_concurrency at a time, before any statistics walk: each
- * walk then takes its table's answer from the planning cycle's scope and
- * makes no load-table request (spec 23 §4). The requests are the walks' own;
- * only the waiting overlaps. A refusal or a 404 is kept for its walk too. No
- * table option is read, and nothing is sent, when the core would send no
- * batch (a planning cycle that does not share, or one under a running
- * statement), for fewer than two tables, or at a concurrency of one.
+ * Ask the catalog for the tables of the query level about to be sized
+ * together, lakehouse.catalog_concurrency at a time, before any of their
+ * statistics walks: each walk then takes its table's answer from the planning
+ * cycle's scope and makes no load-table request (spec 23 §4). Called where
+ * the walks begin, once per level and planning cycle: the first managed
+ * relation the planner builds, or the first foreign relation it sizes, when
+ * the level's relations are all built (`built`). The
+ * requests are the walks' own; only the waiting overlaps. A refusal or a 404
+ * is kept for its walk too. No table option is read, and nothing is sent,
+ * when the core would send no batch (a planning cycle that does not share,
+ * or one under a running statement), for fewer than two tables or at a
+ * concurrency of one.
  */
-static void
-stats_batch_load(Query *parse)
+void
+lakehouse_stats_batch_level(PlannerInfo *root, bool built)
 {
 	MemoryContext batchcxt;
 	MemoryContext oldcxt;
 
+	if (lakehouse_stats_ctx == NULL || !lakehouse_stats_dynamic() ||
+		list_member_ptr(lakehouse_stats_levels, root))
+		return;
+	oldcxt = MemoryContextSwitchTo(lakehouse_stats_ctx);
+	lakehouse_stats_levels = lappend(lakehouse_stats_levels, root);
+	MemoryContextSwitchTo(oldcxt);
 	if (lakehouse_catalog_concurrency < 2 || !pg_datalake_catalog_batch_open())
 		return;
 	/* The options carry credentials: they live in a context of their own. */
@@ -1624,9 +1628,8 @@ stats_batch_load(Query *parse)
 	oldcxt = MemoryContextSwitchTo(batchcxt);
 	PG_TRY();
 	{
-		List	   *relids = NIL;
+		List	   *relids = stats_batch_level_relids(root, built);
 
-		(void) stats_batch_collect((Node *) parse, &relids);
 		if (list_length(relids) >= 2)
 		{
 			PgDatalakeCatalogLookup *lookups;
@@ -1703,6 +1706,7 @@ lakehouse_stats_begin(void)
 	lakehouse_stats_memo = NIL;
 	lakehouse_stats_ours = NIL;
 	lakehouse_stats_proofs = NIL;
+	lakehouse_stats_levels = NIL;
 	MemoryContextSwitchTo(oldcxt);
 	/* counted only once the context exists: an error above leaves no depth */
 	lakehouse_stats_depth = 1;
@@ -1740,6 +1744,7 @@ lakehouse_stats_end(void)
 	lakehouse_stats_memo = NIL;
 	lakehouse_stats_ours = NIL;
 	lakehouse_stats_proofs = NIL;
+	lakehouse_stats_levels = NIL;
 	lakehouse_stats_depth = 0;
 }
 
@@ -1762,7 +1767,11 @@ lakehouse_stats_simple_rel(PlannerInfo *root, RelOptInfo *rel,
 		rte->relkind == RELKIND_RELATION &&
 		lakehouse_stats_dynamic() &&
 		stats_relation_ours(rte->relid, rte->relkind))
+	{
+		/* the level's tables, asked for together before its first walk */
+		lakehouse_stats_batch_level(root, false);
 		lakehouse_managed_rel_size(root, rel, rte);
+	}
 }
 #endif
 
@@ -1797,9 +1806,6 @@ lakehouse_stats_planner(Query *parse, const char *query_string,
 
 	PG_TRY();
 	{
-		/* the statement's tables, asked for together before any walk */
-		if (active && outermost)
-			stats_batch_load(parse);
 		if (prev_stats_planner_hook != NULL)
 			result = prev_stats_planner_hook(parse, query_string,
 											 cursorOptions, boundParams, es);

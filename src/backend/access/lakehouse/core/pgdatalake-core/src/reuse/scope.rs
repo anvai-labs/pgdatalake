@@ -103,10 +103,12 @@ struct Scope {
 
 /// One table's load-table answer from a batch (`crate::catalog_batch`), as
 /// the table's walk would have received it: the catalog's answer or its
-/// refusal, the storage options merged over the configuration, and whether
-/// that configuration was asked for in this planning cycle.
+/// refusal, the configuration it was asked under and the storage options
+/// merged over it, and whether that lookup asked for the configuration
+/// itself, as the first walk through a catalog does.
 pub(crate) struct BatchedLoad {
     pub(crate) answer: Result<LoadTableResult, RestError>,
+    pub(crate) config: CatalogConfig,
     pub(crate) s3: S3Options,
     pub(crate) fresh_config: bool,
 }
