@@ -77,6 +77,9 @@ pub(crate) struct PreparedReadPlan {
     // Capture the host's client at admission, before any asynchronous opens.
     #[cfg(feature = "host-integration")]
     instance: Option<crate::reuse::ranges::Client>,
+    /// Where a helper's read keeps ranges: with the backend that lent it.
+    #[cfg(feature = "host-integration")]
+    range_host: Option<crate::reuse::ranges::Host>,
 }
 
 /// Serializable form of a prepared read: everything a parallel worker needs
@@ -199,21 +202,12 @@ impl PreparedReadPlan {
     /// Check the original admission before any host input preparation.
     ///
     /// An ordinary read opens each file on its own or through a clone of the
-    /// statement's handle, and a helper does the same. Its reads would skip
-    /// the instance cache, so a read that this cache serves keeps to its own
-    /// process. A bound root stays refused outside the fixtures, and a
+    /// statement's handle, and a helper does the same, through the same
+    /// caches. A bound root stays refused outside the fixtures, and a
     /// statement handle under one would silently switch to independent
     /// object opens.
     #[cfg(feature = "host-integration")]
     pub(crate) fn helper_refusal(&self) -> Option<&'static std::ffi::CStr> {
-        // Without an address the client only names a catalog partition.
-        if self
-            .instance
-            .as_ref()
-            .is_some_and(crate::reuse::ranges::Client::available)
-        {
-            return Some(c"instance cache");
-        }
         let permitted = match &self.scope {
             None => !matches!(self.authority, ReadAuthority::Scan { .. }),
             Some(scope) => {
@@ -264,8 +258,11 @@ impl PreparedReadPlan {
             guarded_row_groups: self.guarded_row_groups.clone(),
             authority: self.authority.clone(),
             skip_file_head: self.skip_file_head,
-            static_data_grant: false,
-            instance: None,
+            // The caches decide by the statement's handle, which a helper
+            // clones. A bound root was refused above if it had the grant.
+            static_data_grant: self.static_data_grant,
+            instance: self.instance.clone(),
+            range_host: Some(crate::reuse::ranges::Host::current()),
         })
     }
 
@@ -481,6 +478,8 @@ impl PreparedReadPlan {
             #[cfg(feature = "host-integration")]
             direct_managed: false,
             instance: None,
+            #[cfg(feature = "host-integration")]
+            range_host: None,
             skip_file_head: e.skip_file_head,
         })
     }
@@ -524,6 +523,8 @@ impl PreparedReadPlan {
             direct_managed: false,
             #[cfg(feature = "host-integration")]
             instance: None,
+            #[cfg(feature = "host-integration")]
+            range_host: None,
             authority,
             skip_file_head,
         })
@@ -804,10 +805,11 @@ impl PreparedReadPlan {
                             &mut io,
                             &self.s3,
                             &key,
-                            plan.table_uuid,
-                            plan.snapshot_id,
-                            plan.schema_id,
+                            (plan.table_uuid, plan.snapshot_id, plan.schema_id),
                             self.instance.clone(),
+                            self.range_host
+                                .clone()
+                                .unwrap_or_else(crate::reuse::ranges::Host::current),
                         )?;
                     }
                     None => {}
@@ -1104,6 +1106,8 @@ mod v3_position_tests {
             #[cfg(all(test, feature = "host-integration"))]
             direct_managed: false,
             instance: None,
+            #[cfg(feature = "host-integration")]
+            range_host: None,
             skip_file_head: false,
         }
     }
@@ -1171,7 +1175,8 @@ mod v3_position_tests {
     }
 
     #[test]
-    fn an_ordinary_read_lends_helpers_its_statement_handle_but_no_cache() {
+    fn an_ordinary_read_lends_helpers_its_statement_handle_and_caches() {
+        use crate::reuse::ranges::Host;
         use crate::storage::test_remote_opens;
         let mut read = worker_range_leader();
         // The client a scan captures when the instance cache is on.
@@ -1182,21 +1187,21 @@ mod v3_position_tests {
         );
         read.set_instance();
         crate::reuse::ranges::instance::attach_catalog(None, [0; 4], [b""; 4]);
-        assert_eq!(read.helper_refusal(), Some(c"instance cache"));
-        assert!(read.helper_read(&ReadCancellation::default()).is_none());
-        // Switched off, the capture still names the catalog but no server.
-        crate::reuse::ranges::instance::attach_catalog(None, [1, 2, 3, 4], [b"route"; 4]);
-        read.set_instance();
-        crate::reuse::ranges::instance::attach_catalog(None, [0; 4], [b""; 4]);
-        assert!(read.instance.is_some());
         assert_eq!(read.helper_refusal(), None);
 
         let token = ReadCancellation::default();
         let helper = read.helper_read(&token).unwrap();
         assert!(Arc::ptr_eq(&read.inventory, &helper.inventory));
-        // Without the grant the open binds no range cache of the thread.
-        assert!(!helper.static_data_grant && helper.instance.is_none());
+        assert!(helper.static_data_grant);
+        assert!(helper.instance.as_ref().unwrap().available());
+        // The ranges go to the pool of the thread that lends the read.
+        let lent = helper.range_host.clone().unwrap();
+        assert!(lent.same_pool(&Host::current()));
+        // A read without the grant lends none either.
+        let plain = worker_range_leader().with_static_data_grant(false);
+        assert!(!plain.helper_read(&token).unwrap().static_data_grant);
         std::thread::spawn(move || {
+            assert!(!lent.same_pool(&Host::current()));
             let before = test_remote_opens();
             let (io, _) = helper
                 .authority

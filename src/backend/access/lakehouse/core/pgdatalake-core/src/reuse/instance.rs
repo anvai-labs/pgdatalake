@@ -3,17 +3,20 @@
 use super::{Id, ReaderCache, Tier};
 use crate::memory::admission::Class;
 use std::cell::RefCell;
-use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 
 #[derive(Clone, Debug)]
 pub(crate) struct Client {
     path: Option<Arc<str>>,
     pub(super) partition: Id,
+    /// The backend's switch, not a copy of its value: a scan that is paused,
+    /// or reads on helper threads, observes every later change.
+    permitted: Arc<AtomicBool>,
 }
 
 thread_local! {
-    static PERMITTED: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
+    static PERMITTED: Arc<AtomicBool> = Arc::new(AtomicBool::new(true));
     static CURRENT: RefCell<Option<Client>> = const { RefCell::new(None) };
     /// The owner's address for this backend's memory budget (memory plan
     /// M1): the budget belongs to the backend, not to one scan, so the
@@ -36,6 +39,7 @@ pub(crate) fn owner_client() -> Option<Client> {
     Some(Client {
         path: Some(path),
         partition: [0; 32],
+        permitted: PERMITTED.with(Clone::clone),
     })
 }
 
@@ -51,7 +55,7 @@ fn refresh_owner() -> Option<Arc<str>> {
 }
 
 pub(crate) fn permit(enabled: bool) {
-    PERMITTED.set(enabled);
+    PERMITTED.with(|on| on.store(enabled, Relaxed));
 }
 
 pub(crate) fn current_client() -> Option<Client> {
@@ -74,6 +78,7 @@ pub(crate) fn attach_catalog(path: Option<String>, ids: [u32; 4], route: [&[u8];
         Client {
             path: path.map(Into::into),
             partition: hash.finish().as_ref().try_into().unwrap(),
+            permitted: PERMITTED.with(Clone::clone),
         }
     }));
 }
@@ -533,18 +538,21 @@ impl Client {
     }
 
     fn exchange(&self, request: &Request, body: &[u8]) -> Option<Vec<u8>> {
-        // A client captured in a plan must not grant a helper socket access,
-        // including registration, release and address refresh on failure.
-        if crate::memory::front::on_helper() {
-            return None;
-        }
         // The ledger is not the reuse policy: settlement must flow even
         // where reuse is not permitted.
         let ledger = matches!(
             request.op,
             Operation::Reserve | Operation::Release | Operation::Register
         );
-        if !self.available() || (!ledger && (!PERMITTED.get() || request.size > MAX_BODY)) {
+        // A client captured in a plan gives a helper no part in the ledger:
+        // no registration, release or address refresh on failure. Under a
+        // budget it gets no reuse either, whose bytes nothing would fund.
+        if crate::memory::front::on_helper() && (ledger || crate::memory::front::enabled()) {
+            return None;
+        }
+        if !self.available()
+            || (!ledger && (!self.permitted.load(Relaxed) || request.size > MAX_BODY))
+        {
             return None;
         }
         #[cfg(target_os = "linux")]

@@ -92,6 +92,7 @@ impl Server {
         Client {
             path: Some(self.path.clone().into()),
             partition: [0; 32],
+            permitted: super::PERMITTED.with(Clone::clone),
         }
     }
 
@@ -827,7 +828,6 @@ fn scan_helpers_refuse_unfunded_work_without_calling_a_refresh_callback() {
         assert!(super::owner_client().is_none());
         assert!(ExecutionPermit::take(2).is_err());
         assert_eq!(acquire(1), Credit::Refused);
-        assert!(!super::PERMITTED.get());
         assert!(super::current_client().is_none());
     });
     assert!(pool.next().unwrap().is_none());
@@ -836,6 +836,71 @@ fn scan_helpers_refuse_unfunded_work_without_calling_a_refresh_callback() {
     super::set_owner(None);
     assert!(ExecutionPermit::take(1).is_err());
     assert_eq!(CALLS.load(Ordering::Relaxed), 1);
+}
+
+#[test]
+fn a_helper_reuses_ranges_under_the_backends_live_switch_and_no_budget() {
+    let server = Server::start(1, 0, 0, None, &Table::new());
+    // The client a scan captures, as its planning does.
+    super::attach_catalog(Some(server.path.clone()), [1; 4], [b"route"; 4]);
+    let client = super::current_client().unwrap();
+    super::attach_catalog(None, [0; 4], [b""; 4]);
+    let tag = "\"12345678901234567890123456789012\"";
+    // What one helper finds, and whether what it publishes stays. The test
+    // owner holds one entry at a time.
+    let on_helper = |id: u8| {
+        client.publish([7; 32], 8192, tag, 12, &[9u8; 1800]);
+        let lent = client.clone();
+        let (send, got) = std::sync::mpsc::channel();
+        let mut pool = helper(1, move || {
+            let hit = lent.lookup([7; 32], 8192, tag, 12, 100);
+            lent.publish([id; 32], 8192, tag, 0, &[3u8; 1024]);
+            send.send(hit.map(|(_, bytes)| bytes)).unwrap();
+        });
+        assert!(pool.next().unwrap().is_none());
+        let kept = client.lookup([id; 32], 8192, tag, 0, 1024).is_some();
+        (got.recv().unwrap(), kept)
+    };
+    assert_eq!(on_helper(1), (Some(vec![9; 100]), true));
+    // The scan captured its client before the session's change.
+    super::permit(false);
+    assert_eq!(on_helper(2), (None, false));
+    super::permit(true);
+    assert!(client.lookup([2; 32], 8192, tag, 0, 1024).is_none());
+    assert_eq!(on_helper(3), (Some(vec![9; 100]), true));
+    // A helper reaches no ledger even where it may reuse.
+    let ledger = client.clone();
+    let mut pool = helper(1, move || {
+        assert!(ledger.reserve(super::GrantClass::Execution, 1).is_none());
+        assert!(super::owner_client().is_none());
+    });
+    assert!(pool.next().unwrap().is_none());
+}
+
+#[test]
+fn a_helper_under_a_budget_reuses_nothing() {
+    // Credit is plentiful, so only the rule for helpers can refuse.
+    let table = Table::new();
+    let server = Server::start(1, 1 << 20, 0, table.bytes(), &table);
+    super::set_owner(Some(&server.path));
+    super::attach_catalog(Some(server.path.clone()), [1; 4], [b"route"; 4]);
+    let client = super::current_client().unwrap();
+    super::attach_catalog(None, [0; 4], [b""; 4]);
+    let tag = "\"12345678901234567890123456789012\"";
+    client.publish([7; 32], 8192, tag, 12, &[9u8; 1800]);
+    let kept = || client.lookup([7; 32], 8192, tag, 12, 100).is_some();
+    assert!(kept(), "the owner holds the range");
+    crate::memory::front::set_enabled(true);
+    let lent = client.clone();
+    let mut pool = helper(1, move || {
+        assert!(crate::memory::front::enabled());
+        assert!(lent.lookup([7; 32], 8192, tag, 12, 100).is_none());
+    });
+    assert!(pool.next().unwrap().is_none());
+    drop(pool);
+    assert!(kept(), "only the helper was refused");
+    crate::memory::front::flush_all();
+    crate::memory::front::set_enabled(false);
 }
 
 // Forward a single reserve to the real owner. Close the listener before
@@ -870,6 +935,7 @@ fn one_reserve(server: &Server, lose_reply: bool, run: impl FnOnce(Client)) -> u
     run(Client {
         path: Some(path.to_str().unwrap().into()),
         partition: [0; 32],
+        permitted: super::PERMITTED.with(Clone::clone),
     });
     let key = rx
         .recv_timeout(Duration::from_secs(5))

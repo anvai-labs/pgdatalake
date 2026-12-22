@@ -109,8 +109,9 @@ once has landed with its C interface (#454 to #456), its PostgreSQL
 admission, cancellation and rescan (through #551), and unordered delivery
 from one shared queue (#556). An ordinary managed scan and a foreign scan
 now use it when `lakehouse.scan_helpers` asks, which it does not by default.
-`EXPLAIN (ANALYZE)` counts what the helpers did. Reads through the instance
-cache remain. Budgeted scans keep refusing helpers until the plan, the
+`EXPLAIN (ANALYZE)` counts what the helpers did. Helpers read through
+the same caches as the scan's own process. The comparison at SF10
+remains. Budgeted scans keep refusing helpers until the plan, the
 decoder, queued batches and retained results are all covered. [Status and rules](modules/06m-scan-helpers.md#status).
 Then compare serial execution, PostgreSQL workers and helpers on the
 same pins under equal CPU and memory limits. Use observed worker launches

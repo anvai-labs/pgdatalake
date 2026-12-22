@@ -7,6 +7,7 @@ catalog service is required.
 import argparse
 from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import hashlib
 from importlib import import_module
 import json
 import os
@@ -22,12 +23,14 @@ from publication_fixture import HDR, PSQL, SEG, sql
 
 
 @contextmanager
-def origins(objects, route=None, pointer=None, headers=None, *, responses=None):
+def origins(objects, route=None, pointer=None, headers=None, *, responses=None, digests=False):
     """Fake catalog + object store. `calls` records (method, path); with
     `headers` (a list) every request also appends (method, path,
     Authorization) so a fixture can see which storage credential signed it.
     An optional responses list captures (method, path, payload bytes) for
-    accepted requests, including a zero-length payload for HEAD."""
+    accepted requests, including a zero-length payload for HEAD.
+    With `digests` each object has the tag S3 gives it, and If-Match is
+    honored: without that the reader never keeps data ranges."""
     calls = []
 
     class Origin(BaseHTTPRequestHandler):
@@ -49,6 +52,10 @@ def origins(objects, route=None, pointer=None, headers=None, *, responses=None):
             else:
                 self.send_error(404)
                 return
+            tag = f'"{hashlib.md5(data).hexdigest()}"' if digests else '"fixture"'
+            if digests and self.headers.get("If-Match", tag) != tag:
+                self.send_error(412)
+                return
             size = len(data)
             byte_range = self.headers.get("Range")
             if byte_range:
@@ -63,7 +70,7 @@ def origins(objects, route=None, pointer=None, headers=None, *, responses=None):
                 data = data[start:end]
             else:
                 self.send_response(200)
-            self.send_header("ETag", '"fixture"')
+            self.send_header("ETag", tag)
             self.send_header("Last-Modified", "Wed, 01 Jan 2025 00:00:00 GMT")
             self.send_header("Content-Length", str(len(data)))
             if responses is not None:

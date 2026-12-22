@@ -532,7 +532,36 @@ pub(crate) struct Lease {
     id: Id,
     object: Id,
     len: u64,
+    /// The first read's outcome, kept for every clone of this lease, an
+    /// error too. An interrupted first read therefore fails later ones. A
+    /// scan helper's lease cannot outlive one: `ScanPool::open` returns when
+    /// every open has ended, and an interrupt then ends the whole pool.
     pin: tokio::sync::OnceCell<Result<Option<Arc<str>>, StorageError>>,
+}
+
+/// The private ranges and diagnostics of the thread that prepared a read. A
+/// scan helper binds its files here instead of to a pool of its own, so the
+/// backend keeps one budget and one set of ranges.
+#[cfg(feature = "host-integration")]
+#[derive(Clone)]
+pub(crate) struct Host {
+    pool: Pool,
+    shadow: Option<ValidationAgeShadow>,
+}
+
+#[cfg(feature = "host-integration")]
+impl Host {
+    pub(crate) fn current() -> Self {
+        Self {
+            pool: STORE.with(Clone::clone),
+            shadow: SHADOW.with_borrow(Clone::clone),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn same_pool(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.pool, &other.pool)
+    }
 }
 
 /// Called only for a planned unbound S3 data task. Never for delete files,
@@ -542,21 +571,20 @@ pub(crate) fn bind(
     io: &mut StorageIo,
     s3: &S3Options,
     key: &str,
-    table: uuid::Uuid,
-    snapshot: i64,
-    schema: i64,
+    identity: (uuid::Uuid, i64, i64),
     instance: Option<Client>,
+    host: Host,
 ) -> Result<(), StorageError> {
     bind_in(
         io,
         s3,
         key,
-        (table, snapshot, schema),
-        STORE.with(Clone::clone),
+        identity,
+        host.pool,
         Binding {
             validation_grant: None,
             max_age: ValidationMaxAge::default(),
-            shadow: SHADOW.with_borrow(Clone::clone),
+            shadow: host.shadow,
             meter: None,
             partition: instance.as_ref().map_or(RangeDomain::Unscoped, |c| {
                 RangeDomain::Postgres(c.partition)

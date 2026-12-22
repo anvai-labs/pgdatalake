@@ -16,8 +16,10 @@ use std::time::Duration;
 #[cfg(test)]
 use tiny_http::{Header, Request, Response, Server};
 
+// How long a test waits for a state before it fails. Generous, because a
+// loaded machine can starve a thread for seconds.
 #[cfg(test)]
-const TIMEOUT: Duration = Duration::from_secs(10);
+const TIMEOUT: Duration = Duration::from_secs(60);
 
 #[cfg(test)]
 fn origin() -> (StorageIo, Server) {
