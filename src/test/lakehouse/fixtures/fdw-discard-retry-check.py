@@ -44,7 +44,7 @@ def b17_discard_retry(c, module):
     def run(first, faults, before, nan_at, after):
         """Fail one switch inside savepoint s. Return the rows it committed."""
         c.resets()
-        unused = c.sql(f"""
+        state, unused = c.sql(f"""
             SET lakehouse.direct_stage_max_size = '16kB';
             BEGIN;
             INSERT INTO ev_wide VALUES ({first}, 'outer', 1.5);
@@ -55,11 +55,15 @@ def b17_discard_retry(c, module):
             INSERT INTO ev_wide SELECT g, repeat('x', 1100),
                 CASE WHEN g = {first + 10 + nan_at} THEN 'NaN'::float8 ELSE 1.5 END
                 FROM generate_series({first + 10}, {first + 29}) g;
+            \\set state :SQLSTATE
             \\set ON_ERROR_STOP on
             {after}
             COMMIT;
-            SELECT fail_discards(0);
-        """)
+            SELECT :'state', fail_discards(0);
+        """).split("|")
+        # Below the threshold the INSERT succeeds and only COMMIT renders the
+        # NaN, so this refusal shows that a switch started and failed.
+        assert state == "0A000", (first, "the INSERT did not fail in a switch", state)
         assert unused == "0", (first, "discards that never failed", unused)
         assert len(c.snapshot_posts("events_wide")) == 1
         return c.sql(f"SELECT string_agg(score::text, ',' ORDER BY score) FROM ev_wide "
