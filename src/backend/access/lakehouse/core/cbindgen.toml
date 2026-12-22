@@ -201,6 +201,7 @@ include = [
     "pg_datalake_scan_helpers_batch_cell_text",
     "pg_datalake_scan_helpers_open",
     "pg_datalake_scan_helpers_stats",
+    "pg_datalake_scan_helpers_work",
     "pg_datalake_scan_helpers_stop",
     "pg_datalake_scan_helpers_stop_all",
     "pg_datalake_rows_batch_next",

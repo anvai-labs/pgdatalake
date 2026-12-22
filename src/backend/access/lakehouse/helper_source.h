@@ -15,6 +15,19 @@
 #include "batch_source.h"
 #include "scan_helper_admission.h"
 
+/* What the helpers of a scan did, summed over its ended passes. */
+typedef struct LakehouseHelperWork
+{
+	int			workers;		/* entries of "batches" */
+	uint64	   *batches;		/* queued by each helper, idle ones included */
+	uint64		peak_batches;	/* the most that waited in the queue */
+	uint64		peak_bytes;
+	uint64		full_ns;		/* helpers waiting for room, summed over them */
+	uint64		empty_ns;		/* the backend waiting for a batch, */
+	uint64		open_ns;		/* for files to open, permits included, */
+	uint64		stop_ns;		/* and for the helpers to end */
+} LakehouseHelperWork;
+
 /* Zero-initialize in memory that lives as long as "owner". */
 typedef struct LakehouseHelperSource
 {
@@ -27,6 +40,7 @@ typedef struct LakehouseHelperSource
 
 	LakehouseHelperGrant grant;
 	LakehouseHelperPass running;
+	int			pass_workers;	/* helpers of the running pass */
 	bool		bounds_final;	/* the pass has every join bound it can get */
 	uint64		files_opened;	/* of the running pass */
 	uint64		bytes_opened;
@@ -38,13 +52,25 @@ typedef struct LakehouseHelperSource
 	int			requested;		/* by the latest pass */
 	int			started;		/* the most any pass had */
 	const char *declined;		/* why the latest pass had none, or NULL */
+	LakehouseHelperWork work;
 } LakehouseHelperSource;
 
 /* Let helpers read this source when the setting asks for them. */
 extern void lakehouse_helper_source_attach(LakehouseBatchSource *source,
 										   LakehouseHelperSource *helpers);
 
-/* What the latest pass asked for and had, once the setting is above zero. */
+/*
+ * What the helpers of all passes did, the open one included: a LIMIT leaves
+ * its scan open until after EXPLAIN. Changes nothing. "batches" is allocated
+ * in the current memory context.
+ */
+extern void lakehouse_helper_source_work(const LakehouseHelperSource *helpers,
+										 LakehouseHelperWork *result);
+
+/*
+ * What the latest pass asked for and had, and what the helpers of all passes
+ * did, once the setting is above zero.
+ */
 extern void lakehouse_helper_source_explain(const LakehouseHelperSource *helpers,
 											ExplainState *es);
 

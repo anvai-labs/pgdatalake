@@ -12,6 +12,7 @@ and then compares with the same statement at 0:
     statement leaves no permit behind, and a portal closed early ends its
     helpers;
   * the foreign scan's row group counts, which its helpers report;
+  * EXPLAIN counts what the helpers did in every pass, ended early or not;
   * each scan that must stay in its own process names the reason in EXPLAIN.
 
 Run with PG* and psql pointing to a disposable fork cluster that preloads the
@@ -220,6 +221,60 @@ def check_recorded_files(db, directory):
         assert recorded[0] == recorded[1], (where, recorded)
         assert recorded[1]["opened"] == FILES, (where, recorded)
         assert recorded[1]["opened_manifest_bytes"] == size, (where, recorded, size)
+
+
+def work(plan):
+    """What the helpers of a plan's first helped scan did."""
+    batches, = re.findall(r"Lakehouse Helper Batches: ([\d, ]+)", plan)
+    numbers = dict(re.findall(r"Lakehouse Helper ([\w ]+): ([\d.]+)(?: ms)?$", plan, re.M))
+    return [int(n) for n in batches.split(",")], numbers
+
+
+def check_work(db):
+    """EXPLAIN reports each helper's batches, the queue and the waits."""
+    queue = 2 * GRANTED         # HELPER_QUEUE_BATCHES for each helper
+    timed = SERIAL + ON + ANALYZED.replace("TIMING OFF", "TIMING ON")
+    batches, numbers = work(sql(db, timed + ALL))
+    whole = sum(batches)
+    assert len(batches) == GRANTED and whole >= FILES, batches
+    assert 1 <= int(numbers["Queue Peak Batches"]) <= queue, numbers
+    assert int(numbers["Queue Peak Bytes"]) > 0, numbers
+    waits = {name: float(numbers[name + " Time"])
+             for name in ("Queue Full", "Batch Wait", "Open Wait", "Stop")}
+    assert waits["Open Wait"] > 0, waits
+
+    # Each pass adds to the same counts.
+    again = ("SELECT k, s.n FROM generate_series(1, 4) k CROSS JOIN LATERAL "
+             "(SELECT count(*) n FROM events WHERE score % 5 <> k) s")
+    once, _ = work(sql(db, SERIAL + ON + ANALYZED + "SELECT count(*) FROM events WHERE score % 5 <> 1"))
+    plan = sql(db, SERIAL + ON + ANALYZED + again)
+    batches, numbers = work(plan)
+    assert "loops=4" in plan and sum(batches) == 4 * sum(once), (once, plan)
+    assert not [name for name in numbers if name.endswith("Time")], numbers
+
+    # A LIMIT's scan is still open when EXPLAIN prints it. Its helpers have
+    # filled the queue at most, behind the one batch it took.
+    batches, _ = work(sql(db, SERIAL + ON + ANALYZED + ALL + " LIMIT 1"))
+    assert len(batches) == GRANTED and 1 <= sum(batches) <= queue + 1 < whole, batches
+    # Passes that end early count too: three have ended, and one is open.
+    early = ("SELECT k, s.score FROM generate_series(1, 4) k CROSS JOIN LATERAL "
+             "(SELECT score FROM events WHERE score % 5 <> k LIMIT 3) s")
+    batches, _ = work(sql(db, SERIAL + ON + ANALYZED + early))
+    assert 4 <= sum(batches) <= 4 * (queue + 1), batches
+
+    # A slow reader keeps the queue full. Each of the four passes leaves at
+    # least one helper blocked for most of its 200 ms.
+    slow = ("SELECT k, s.score FROM generate_series(1, 4) k CROSS JOIN LATERAL "
+            "(SELECT score, pg_sleep(0.005) FROM events WHERE score % 5 <> k LIMIT 40) s")
+    batches, numbers = work(sql(db, timed + slow))
+    waits = {name: float(numbers[name + " Time"])
+             for name in ("Queue Full", "Batch Wait", "Open Wait", "Stop")}
+    assert waits["Queue Full"] > 400 > waits["Batch Wait"], waits
+    assert waits["Stop"] > 0, waits     # three passes ended early
+    assert int(numbers["Queue Peak Batches"]) <= queue, numbers
+    # More than the open pass alone can have queued.
+    assert queue + 1 < sum(batches) <= 4 * (queue + 1), batches
+    return whole
 
 
 def check_passes(db):
@@ -531,6 +586,7 @@ def exercise(db, directory, foreign):
             check_recorded_files(db, directory)
         else:
             check_telemetry(db)
+        receipt["batches"] = check_work(db)
         assert check_passes(db) == live
         receipt["join_files_skipped"] = check_joins(db)
         receipt["declined"] = check_declines(db, foreign)

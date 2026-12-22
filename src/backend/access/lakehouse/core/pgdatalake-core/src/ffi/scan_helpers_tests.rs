@@ -1062,3 +1062,77 @@ fn unsupported_helper_admissions_decline_before_input_setup() {
         drop(other);
     }
 }
+
+#[test]
+fn work_is_read_from_a_live_handle_on_its_own_thread() {
+    fn work(id: u64, batches: &mut [u64]) -> Option<PgDatalakeScanHelperWork> {
+        read_work(id, batches, batches.len() as u32)
+    }
+    fn read_work(id: u64, batches: &mut [u64], len: u32) -> Option<PgDatalakeScanHelperWork> {
+        assert!(len as usize <= batches.len());
+        let mut out = PgDatalakeScanHelperWork::default();
+        // SAFETY: independent writable output of the length given.
+        unsafe { pg_datalake_scan_helpers_work(id, &raw mut out, batches.as_mut_ptr(), len) }
+            .then_some(out)
+    }
+    let (read, _server) = crate::read_task_tests::scan_helpers::join_gap_fixture();
+    let mut session = ScanSession::from_read_plan(read);
+    // SAFETY: valid session and static column name.
+    assert!(unsafe {
+        pg_datalake_join_add_range(&raw mut session, c"prefix".as_ptr(), 10, 12, false)
+    });
+    let mut err = Error::default();
+    let id = err.begin(&session, c"[\"prefix\"]", None);
+    assert_ne!(id, 0);
+    // One count more than there are helpers: the extra one stays as it was.
+    let mut batches = [7; 3];
+    assert_eq!(
+        work(id, &mut batches),
+        Some(PgDatalakeScanHelperWork::default())
+    );
+    assert_eq!(batches, [0, 0, 7]);
+    let mut got = 0;
+    loop {
+        match err.next(id) {
+            Ok(_) => got += 1,
+            Err(status) => break assert_eq!(status, 1, "{}", err.text()),
+        }
+    }
+    let done = work(id, &mut batches).unwrap();
+    assert_eq!(batches[0] + batches[1], got);
+    assert!(got > 0 && done.peak_batches >= 1 && done.peak_bytes > 0);
+    assert!(done.open_ns > 0 && done.join_ns > 0);
+    let mut first = [9; 2];
+    assert_eq!(read_work(id, &mut first, 1), Some(done));
+    assert_eq!(first, [batches[0], 9]);
+    std::thread::spawn(move || assert_eq!(work(id, &mut [0; 2]), None))
+        .join()
+        .unwrap();
+    assert_eq!(err.stop(id), 0);
+    let mut kept = [5; 2];
+    assert_eq!(work(id, &mut kept), None);
+    assert_eq!(kept, [5; 2]);
+}
+
+#[test]
+fn each_number_of_the_work_keeps_its_name() {
+    use std::time::Duration;
+    let work = crate::scan_helpers::PoolWork {
+        batches: vec![9],
+        peak_batches: 1,
+        peak_bytes: 2,
+        full: Duration::from_nanos(3),
+        empty: Duration::from_nanos(4),
+        open: Duration::from_nanos(5),
+        join: Duration::from_nanos(6),
+    };
+    let expected = PgDatalakeScanHelperWork {
+        peak_batches: 1,
+        peak_bytes: 2,
+        full_ns: 3,
+        empty_ns: 4,
+        open_ns: 5,
+        join_ns: 6,
+    };
+    assert_eq!(PgDatalakeScanHelperWork::from(&work), expected);
+}

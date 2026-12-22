@@ -359,7 +359,8 @@ probe_opens(PG_FUNCTION_ARGS)
 	int			mode = PG_GETARG_INT32(0);
 	MemoryContext owner = fcinfo->flinfo->fn_mcxt;
 	LakehouseHelperGrant *grant;
-	LakehouseHelperPass pass = {.handle = 41};
+	uint64		waited = 0;
+	LakehouseHelperPass pass = {.handle = 41, .permit_ns = &waited};
 	LakehouseFileOpen cursor = {.requested = lakehouse_file_open_concurrency};
 	uint64		file;
 	PgDatalakeRowBatch batch;
@@ -380,6 +381,9 @@ probe_opens(PG_FUNCTION_ARGS)
 		elog(ERROR, "could not stop open probe");
 	if (cursor.peak_grant != opened)
 		elog(ERROR, "incorrect grant accounting");
+	/* The caller of a queued open held its permits for 100 ms more. */
+	if (cursor.waits != 0 && waited < UINT64CONST(50) * 1000 * 1000)
+		elog(ERROR, "a wait for open permits was not counted");
 	PG_RETURN_INT32(status == 0 ? opened : -status);
 }
 

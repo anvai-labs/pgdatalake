@@ -932,9 +932,9 @@ lakehouse_join_filter_pull(LakehouseJoinFilter *filter, TupleDesc desc)
 
 /*
  * The task step of a scan loop.  The batch source walks a scan's tasks for
- * either face and opens the ones it keeps; at the three points where the filter has a say
- * it asks here, so the rule and the skipped-task count are written once.  A
- * scan without a filter keeps every task.
+ * either face and opens the ones it keeps; at the three points where the
+ * filter has a say it asks here, so the rule and the skipped-task count are
+ * written once.  A scan without a filter keeps every task.
  */
 bool
 lakehouse_join_filter_keeps_task(LakehouseJoinFilter *filter, uint64 task)

@@ -5,7 +5,7 @@ use super::{
     ScanSession,
 };
 use crate::parquet::{BatchColumnView, ParquetRows};
-use crate::scan_helpers::{HelperPlan, Limits, OutputBatch, Pull, ScanPool, UnitError};
+use crate::scan_helpers::{HelperPlan, Limits, OutputBatch, PoolWork, Pull, ScanPool, UnitError};
 use crate::storage::{ReadCancellation, ReadInterruptProbe};
 use std::borrow::Cow;
 use std::cell::RefCell;
@@ -519,6 +519,63 @@ pub unsafe extern "C" fn pg_datalake_scan_helpers_stats(
         row_groups_total: stats.groups.considered,
         row_groups_pruned: stats.groups.pruned,
     });
+    true
+}
+
+/// What a helper scan did, for a measurement. Times are nanoseconds.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PgDatalakeScanHelperWork {
+    /// The most that waited in the queue at once, each at its own moment.
+    pub peak_batches: u64,
+    pub peak_bytes: u64,
+    /// Helpers waiting for room in the queue, summed over them, up to now.
+    pub full_ns: u64,
+    /// The caller waiting for a batch, for files to open, and at the end of
+    /// the files for the helpers to finish.
+    pub empty_ns: u64,
+    pub open_ns: u64,
+    pub join_ns: u64,
+}
+
+impl From<&PoolWork> for PgDatalakeScanHelperWork {
+    fn from(work: &PoolWork) -> Self {
+        let ns = |time: std::time::Duration| u64::try_from(time.as_nanos()).unwrap_or(u64::MAX);
+        Self {
+            peak_batches: work.peak_batches as u64,
+            peak_bytes: work.peak_bytes as u64,
+            full_ns: ns(work.full),
+            empty_ns: ns(work.empty),
+            open_ns: ns(work.open),
+            join_ns: ns(work.join),
+        }
+    }
+}
+
+/// Read a live handle's work on its creating thread, at any time before
+/// stop. `batches` gets the count each helper queued, for the first `len`
+/// of them. A borrowed batch stays valid. False leaves both untouched.
+///
+/// # Safety
+/// `out` must be writable and `batches` writable for `len` counts. Both
+/// must be disjoint from scan storage.
+#[no_mangle]
+pub unsafe extern "C" fn pg_datalake_scan_helpers_work(
+    id: u64,
+    out: *mut PgDatalakeScanHelperWork,
+    batches: *mut u64,
+    len: u32,
+) -> bool {
+    let observed = catch_unwind(|| {
+        SCANS.try_with(|table| Some(table.try_borrow().ok()?.get(&id)?.pool.work()))
+    });
+    let Ok(Ok(Some(work))) = observed else {
+        return false;
+    };
+    out.write((&work).into());
+    for (index, count) in work.batches.iter().take(len as usize).enumerate() {
+        batches.add(index).write(*count);
+    }
     true
 }
 
