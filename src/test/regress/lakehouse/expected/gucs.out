@@ -80,6 +80,32 @@ SHOW lakehouse.cache_catalog_config;
  on
 (1 row)
 
+-- table lookups one statement has in flight at once (spec 23 §4); 1 asks one
+-- after another
+SHOW lakehouse.catalog_concurrency;
+ lakehouse.catalog_concurrency 
+-------------------------------
+ 8
+(1 row)
+
+SET lakehouse.catalog_concurrency = 1;
+SHOW lakehouse.catalog_concurrency;
+ lakehouse.catalog_concurrency 
+-------------------------------
+ 1
+(1 row)
+
+SET lakehouse.catalog_concurrency = 0;
+ERROR:  0 is outside the valid range for parameter "lakehouse.catalog_concurrency" (1 .. 32)
+SET lakehouse.catalog_concurrency = 33;
+ERROR:  33 is outside the valid range for parameter "lakehouse.catalog_concurrency" (1 .. 32)
+RESET lakehouse.catalog_concurrency;
+SHOW lakehouse.catalog_concurrency;
+ lakehouse.catalog_concurrency 
+-------------------------------
+ 8
+(1 row)
+
 -- the append commit's retry bound (module 05b §8): attempts after the first
 SHOW lakehouse.commit_retries;
  lakehouse.commit_retries 

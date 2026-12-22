@@ -4142,6 +4142,132 @@ pub extern "C" fn pg_datalake_core_read_scope_clear() {
     return_credit();
 }
 
+/// One table of a statement for [`pg_datalake_catalog_batch_load`], with the
+/// arguments [`pg_datalake_stats_head_new`] takes for it: catalog `endpoint`,
+/// `warehouse` and `token`; `namespace_path`, the namespace levels joined by
+/// `.`; `table`; the storage endpoint and credentials. NULL strings read as
+/// empty.
+#[repr(C)]
+pub struct PgDatalakeCatalogLookup {
+    pub endpoint: *const c_char,
+    pub warehouse: *const c_char,
+    pub token: *const c_char,
+    pub namespace_path: *const c_char,
+    pub table: *const c_char,
+    pub s3_endpoint: *const c_char,
+    pub s3_access_key: *const c_char,
+    pub s3_secret_key: *const c_char,
+}
+
+/// What [`pg_datalake_catalog_batch_load`] did: lookups sent, answers kept,
+/// and its wall time in microseconds.
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct PgDatalakeCatalogBatch {
+    pub asked: u32,
+    pub answered: u32,
+    pub wall_us: u64,
+}
+
+/// Look up `count` tables of the query level being planned together, at most
+/// `concurrency` at a time (spec 23 §4, "Concurrent table lookups";
+/// `lakehouse.catalog_concurrency`). Each answer, a refusal or a 404
+/// included, stays in the planning cycle's scope for that table's statistics
+/// walk, which then makes no load-table request and treats the answer as its
+/// own request's. Nothing is sent outside a sharing planning cycle, for
+/// fewer than two tables, or at a concurrency of one.
+///
+/// Returns false only when `read_interrupt` reported an interruption; every
+/// request has ended by then and no answer of the batch is kept. `out` may be
+/// NULL.
+///
+/// # Safety
+/// `lookups` must be NULL or valid for `count` elements whose strings are NULL
+/// or valid C strings; `out`, if not NULL, must be writable.
+#[no_mangle]
+pub unsafe extern "C" fn pg_datalake_catalog_batch_load(
+    lookups: *const PgDatalakeCatalogLookup,
+    count: usize,
+    concurrency: i32,
+    read_interrupt: Option<extern "C" fn() -> bool>,
+    out: *mut PgDatalakeCatalogBatch,
+) -> bool {
+    let (ok, report) = contained(
+        "catalog batch",
+        (true, crate::catalog_batch::Report::default()),
+        || {
+            let items: &[PgDatalakeCatalogLookup] = if lookups.is_null() || count == 0 {
+                &[]
+            } else {
+                unsafe { std::slice::from_raw_parts(lookups, count) }
+            };
+            let lookups: Vec<crate::catalog_batch::Lookup> = items
+                .iter()
+                .map(|item| {
+                    let text = |p| unsafe { borrow_string(p) };
+                    crate::catalog_batch::Lookup {
+                        endpoint: text(item.endpoint),
+                        warehouse: text(item.warehouse),
+                        token: text(item.token),
+                        // as pg_datalake_stats_head_new builds them: the walk
+                        // that takes the answer keys it by these options
+                        s3: S3ClientOptions {
+                            endpoint: Some(text(item.s3_endpoint)).filter(|s| !s.is_empty()),
+                            region: None,
+                            access_key_id: Some(text(item.s3_access_key)).filter(|s| !s.is_empty()),
+                            secret_access_key: Some(text(item.s3_secret_key))
+                                .filter(|s| !s.is_empty()),
+                            path_style: true,
+                        },
+                        namespace: text(item.namespace_path)
+                            .split('.')
+                            .map(str::to_string)
+                            .collect(),
+                        table: text(item.table),
+                    }
+                })
+                .collect();
+            let interrupt = read_interrupt.map(crate::storage::ReadInterrupt::Probe);
+            let width = usize::try_from(concurrency).unwrap_or(1);
+            match crate::catalog_batch::load_all(&lookups, width, interrupt.as_ref()) {
+                Ok(report) => (true, report),
+                Err(crate::storage::StorageError::ReadInterrupted) => {
+                    (false, crate::catalog_batch::Report::default())
+                }
+                // any other failure leaves every table to its walk
+                Err(_) => (true, crate::catalog_batch::Report::default()),
+            }
+        },
+    );
+    if let Some(out) = unsafe { out.as_mut() } {
+        *out = PgDatalakeCatalogBatch {
+            asked: u32::try_from(report.asked).unwrap_or(u32::MAX),
+            answered: u32::try_from(report.answered).unwrap_or(u32::MAX),
+            wall_us: u64::try_from(report.wall.as_micros()).unwrap_or(u64::MAX),
+        };
+    }
+    ok
+}
+
+/// Whether [`pg_datalake_catalog_batch_load`] would send a batch now: a
+/// planning cycle that shares is open and no statement is running. The host
+/// asks before it names a statement's tables, so it reads no table options
+/// and logs no batch when none would be sent.
+///
+/// # Safety
+/// No pointers; always safe.
+#[no_mangle]
+pub extern "C" fn pg_datalake_catalog_batch_open() -> bool {
+    contained("catalog batch open", false, crate::catalog_batch::open)
+}
+
+/// The ceiling of `lakehouse.catalog_concurrency`: the most table lookups one
+/// batch has in flight.
+pub const PG_DATALAKE_CATALOG_CONCURRENCY_MAX: i32 = 32;
+
+/// The default of `lakehouse.catalog_concurrency`.
+pub const PG_DATALAKE_CATALOG_CONCURRENCY_DEFAULT: i32 = 8;
+
 /// Enter the scope of the planning cycle the host begins (spec 23 §4):
 /// until `pg_datalake_core_plan_scope_leave` the table walks the planner
 /// makes, with no statement running, take the configuration response the

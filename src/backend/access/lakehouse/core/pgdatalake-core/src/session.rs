@@ -944,9 +944,60 @@ impl CatalogClient {
         table: &str,
     ) -> Result<(crate::catalog::types::LoadTableResult, S3Options), crate::storage::StorageError>
     {
-        // The statement's scopes lend the config the first scan through this
-        // catalog fetched; else the backend's memory of it serves (spec 23
-        // §4); else it is fetched, and kept when it may be.
+        let (config, asked) = self.lent_config()?;
+        match self.rest.load_table(namespace, table) {
+            Ok(lt) => Ok((lt, self.s3_client.merged(&config))),
+            Err(error) => self.after_failed_load(namespace, table, &error, asked),
+        }
+    }
+
+    /// What a walk does when the catalog refused or did not know its table:
+    /// `asked` says whether the configuration it loaded under was asked for in
+    /// this walk, or, for an answer a batch received (`crate::catalog_batch`),
+    /// in this planning cycle. Then the answer is the catalog's own; otherwise
+    /// a 404 may be a route the catalog moved, and the walk asks again.
+    pub(crate) fn after_failed_load(
+        &self,
+        namespace: &[&str],
+        table: &str,
+        error: &crate::catalog::rest::RestError,
+        asked: bool,
+    ) -> Result<(crate::catalog::types::LoadTableResult, S3Options), crate::storage::StorageError>
+    {
+        let key = self.statement_key;
+        // a refused or missing table: whatever this backend learned of the
+        // catalog is not trusted by the next statement
+        Self::forget(key);
+        // The config was lent or kept, not asked for now, and the catalog
+        // does not know the route: it may have moved the route since. Ask
+        // once more and load again; a second answer is the catalog's. A
+        // refusal, a timeout or a failing catalog is not retried: asking
+        // again would only double the wait.
+        let moved = !asked && matches!(error, crate::catalog::rest::RestError::NotFound(_));
+        if !moved {
+            return Err(crate::storage::StorageError::Config(error.to_string()));
+        }
+        let Ok(config) = self.fetch_and_keep(key) else {
+            return Err(crate::storage::StorageError::Config(error.to_string()));
+        };
+        self.share(key, &config);
+        match self.rest.load_table(namespace, table) {
+            Ok(lt) => Ok((lt, self.s3_client.merged(&config))),
+            Err(error) => {
+                Self::forget(key);
+                Err(crate::storage::StorageError::Config(error.to_string()))
+            }
+        }
+    }
+
+    /// The catalog configuration a walk merges, and whether it was asked for
+    /// now. The statement's scopes lend the config the first scan through
+    /// this catalog fetched; else the backend's memory of it serves (spec 23
+    /// §4); else it is fetched, and kept when it may be. Either way it is
+    /// lent to the walks that follow.
+    pub(crate) fn lent_config(
+        &self,
+    ) -> Result<(CatalogConfig, bool), crate::storage::StorageError> {
         let key = self.statement_key;
         let (config, asked) = match key.and_then(|catalog| scope::config(&catalog)) {
             Some(config) => (config, false),
@@ -956,34 +1007,19 @@ impl CatalogClient {
             },
         };
         self.share(key, &config);
-        match self.rest.load_table(namespace, table) {
-            Ok(lt) => Ok((lt, self.s3_client.merged(&config))),
-            Err(error) => {
-                // a refused or missing table: whatever this backend learned
-                // of the catalog is not trusted by the next statement
-                Self::forget(key);
-                // The config was lent or kept, not asked for now, and the
-                // catalog does not know the route: it may have moved the
-                // route since. Ask once more and load again; a second answer
-                // is the catalog's. A refusal, a timeout or a failing catalog
-                // is not retried: asking again would only double the wait.
-                let moved = !asked && matches!(error, crate::catalog::rest::RestError::NotFound(_));
-                if !moved {
-                    return Err(crate::storage::StorageError::Config(error.to_string()));
-                }
-                let Ok(config) = self.fetch_and_keep(key) else {
-                    return Err(crate::storage::StorageError::Config(error.to_string()));
-                };
-                self.share(key, &config);
-                match self.rest.load_table(namespace, table) {
-                    Ok(lt) => Ok((lt, self.s3_client.merged(&config))),
-                    Err(error) => {
-                        Self::forget(key);
-                        Err(crate::storage::StorageError::Config(error.to_string()))
-                    }
-                }
-            }
-        }
+        Ok((config, asked))
+    }
+
+    /// This client's catalog, for a batch of table lookups
+    /// (`crate::catalog_batch`).
+    pub(crate) fn catalog(&self) -> &RestCatalog {
+        &self.rest
+    }
+
+    /// This client's storage options merged over the catalog's `config`, as
+    /// a walk merges them.
+    pub(crate) fn merged_storage(&self, config: &CatalogConfig) -> S3Options {
+        self.s3_client.merged(config)
     }
 
     /// Lend the config, with this client, to the walks that follow in the
@@ -1064,7 +1100,7 @@ impl CatalogClient {
     /// The key an observation of `namespace.table` is kept under: one
     /// catalog and token, one set of storage credentials, and one table.
     /// None for a client that shares nothing (a token provider).
-    fn observation_key(&self, namespace: &[&str], table: &str) -> Option<[u8; 32]> {
+    pub(crate) fn observation_key(&self, namespace: &[&str], table: &str) -> Option<[u8; 32]> {
         let s3 = &self.s3_client;
         self.statement_key.map(|catalog| {
             let mut hex = String::with_capacity(2 * catalog.len());
@@ -1104,7 +1140,33 @@ impl CatalogClient {
     ) -> Result<(crate::stats_head::TableStats, bool), crate::read_binding::ReadError> {
         // Outside the executor this scope ends with the call.
         let _scope = scope::implicit();
-        let (lt, s3) = self.load(namespace, table)?;
+        // The planning cycle may hold this table's answer already: a batch
+        // asked the catalog for all of the statement's tables at once
+        // (`crate::catalog_batch`). Taken once, refusal or 404 included,
+        // which the walk then treats as its own request's answer.
+        let batched = self
+            .observation_key(namespace, table)
+            .and_then(|observed| scope::take_batched_load(&observed));
+        let (lt, s3) = match batched {
+            Some(batched) => match batched.answer {
+                Ok(lt) => (lt, batched.s3),
+                // Another walk of this cycle has renewed the configuration
+                // since the batch asked (it followed a moved route): this
+                // walk loads under the new one, as it would have.
+                Err(_)
+                    if self
+                        .statement_key
+                        .and_then(|catalog| scope::config(&catalog))
+                        .is_some_and(|now| now != batched.config) =>
+                {
+                    self.load(namespace, table)?
+                }
+                Err(error) => {
+                    self.after_failed_load(namespace, table, &error, batched.fresh_config)?
+                }
+            },
+            None => self.load(namespace, table)?,
+        };
         // The statement that runs this plan may start from this answer: the
         // pointer and the storage options. It reads the metadata itself, so
         // the answer's copy of the metadata is not kept.

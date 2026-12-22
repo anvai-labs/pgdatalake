@@ -67,6 +67,7 @@
 #include "nodes/plannodes.h"
 #include "optimizer/pathnode.h"
 #include "optimizer/planner.h"
+#include "optimizer/prep.h"
 #include "parser/parsetree.h"
 #include "parser/parse_relation.h"
 #include "utils/acl.h"
@@ -178,6 +179,8 @@ static MemoryContext lakehouse_stats_parent_cxt = NULL; /* its parent, to return
 static List *lakehouse_stats_proofs = NIL;	/* exactness proofs of the cycle */
 static List *lakehouse_stats_memo = NIL;
 static List *lakehouse_stats_ours = NIL;	/* foreign tables confirmed ours */
+static List *lakehouse_stats_levels = NIL;	/* query levels batched (spec 23
+											 * §4) */
 static int	lakehouse_stats_depth = 0;	/* nested planning cycles */
 
 /*
@@ -1460,6 +1463,251 @@ decline:
 }
 
 /* ---------------------------------------------------------------------
+ * One batch of table lookups per planning cycle (spec 23 §4)
+ * ---------------------------------------------------------------------
+ */
+
+/*
+ * The options of a relation the statistics walk would ask the catalog for,
+ * decided as lakehouse_stats_get decides: a capture-bound managed table, a
+ * relation the role may read no column of, and a bound or scoped table make
+ * no request. False for those, and for a relation whose options cannot be
+ * had for a reason the walk fails open on (no user mapping, an unreachable
+ * catalog): its walk reports that as before.
+ */
+static bool
+stats_batch_options(Oid relid, LakehouseOptions *opts)
+{
+	MemoryContext oldcxt = CurrentMemoryContext;
+#ifndef LAKEHOUSE_STOCK_FDW
+	bool		managed = get_rel_relkind(relid) == RELKIND_RELATION;
+#endif
+	volatile bool readable = true;
+
+#ifndef LAKEHOUSE_STOCK_FDW
+	if (managed && lakehouse_rel_is_capture_bound(relid))
+		return false;
+#endif
+	if (pg_class_aclcheck(relid, GetUserId(), ACL_SELECT) != ACLCHECK_OK &&
+		pg_attribute_aclcheck_all(relid, GetUserId(), ACL_SELECT,
+								  ACLMASK_ANY) != ACLCHECK_OK)
+		return false;
+	PG_TRY();
+	{
+#ifndef LAKEHOUSE_STOCK_FDW
+		if (managed)
+			readable = lakehouse_managed_stats_options(relid, opts);
+		else
+#endif
+			ExtractOptions(relid, GetUserId(), opts);
+		if (readable && lakehouse_OptionsBindOrigin(opts))
+			readable = false;
+	}
+	PG_CATCH();
+	{
+		int			sqlstate = geterrcode();
+
+		MemoryContextSwitchTo(oldcxt);
+		if (sqlstate != ERRCODE_CONNECTION_EXCEPTION &&
+			sqlstate != ERRCODE_UNDEFINED_OBJECT)
+			PG_RE_THROW();
+		FlushErrorState();
+		readable = false;
+	}
+	PG_END_TRY();
+	return readable;
+}
+
+/*
+ * Whether this planning cycle's memo already holds the table at `selector`
+ * (lakehouse_stats_get): its walk at any level is answered from it and asks
+ * the catalog for nothing.
+ */
+static bool
+stats_memo_holds(Oid relid, const char *selector)
+{
+	ListCell   *lc;
+
+	foreach(lc, lakehouse_stats_memo)
+	{
+		LakehouseRelStats *known = (LakehouseRelStats *) lfirst(lc);
+
+		if (known->relid == relid &&
+			((known->selector == NULL && selector == NULL) ||
+			 (known->selector != NULL && selector != NULL &&
+			  strcmp(known->selector, selector) == 0)))
+			return true;
+	}
+	return false;
+}
+
+/*
+ * The relations of one query level whose statistics walk will ask the
+ * catalog, decided where the walks themselves are about to run: the level's
+ * join-tree relations of ours, as the planner holds the level after pulling
+ * up its subqueries and views and folding its constants, read as the calling
+ * user. Left out, as the walks leave them: a sampled relation, an
+ * inheritance parent with children, the target of an INSERT (not in the join
+ * tree), a table this cycle's memo already holds and, once the level's
+ * relations are all built (`built`), a relation the planner removed. A
+ * relation the planner later proves empty is still named. A level of one
+ * relation is never batched, so the count
+ * path's single relation never is. Other levels (a subquery planned on its
+ * own, a CTE) are named when they are planned; a CTE nothing references is
+ * never planned, so never named.
+ */
+static List *
+stats_batch_level_relids(PlannerInfo *root, bool built)
+{
+	Query	   *parse = root->parse;
+	Relids		based;
+	List	   *relids = NIL;
+	int			rtindex = -1;
+
+	if (parse->jointree == NULL)
+		return NIL;
+	based = get_relids_in_jointree((Node *) parse->jointree, false, false);
+	while ((rtindex = bms_next_member(based, rtindex)) >= 0)
+	{
+		RangeTblEntry *rte = rt_fetch(rtindex, parse->rtable);
+		const char *selector;
+
+		if (rte->rtekind != RTE_RELATION || rte->tablesample != NULL ||
+			(rte->relkind != RELKIND_FOREIGN_TABLE &&
+			 rte->relkind != RELKIND_RELATION))
+			continue;
+		/* the planner cleared the mark for a relation without children */
+		if (rte->inh)
+			continue;
+
+		/*
+		 * Once the level's relations are all built: a relation the planner
+		 * removed. One it will prove empty is still named (deciding that here
+		 * would run constraint exclusion, which caches into the planner's
+		 * structures, inside this batch's short-lived context): it costs one
+		 * load-table request no walk takes.
+		 */
+		if (built && root->simple_rel_array != NULL &&
+			(rtindex >= root->simple_rel_array_size ||
+			 root->simple_rel_array[rtindex] == NULL))
+			continue;
+		if (rte->perminfoindex != 0)
+		{
+			RTEPermissionInfo *perminfo =
+				getRTEPermissionInfo(parse->rteperminfos, rte);
+
+			if (OidIsValid(perminfo->checkAsUser) &&
+				perminfo->checkAsUser != GetUserId())
+				continue;
+		}
+		/* a table this cycle already looked at: its walk takes the memo */
+		selector = NULL;
+#ifndef LAKEHOUSE_STOCK_FDW
+		if (rte->relkind == RELKIND_FOREIGN_TABLE)
+			selector = rte->lakehouse_snapshot;
+#endif
+		if (stats_memo_holds(rte->relid, selector))
+			continue;
+		if (stats_relation_ours(rte->relid, rte->relkind))
+			relids = list_append_unique_oid(relids, rte->relid);
+	}
+	return relids;
+}
+
+/*
+ * Ask the catalog for the tables of the query level about to be sized
+ * together, lakehouse.catalog_concurrency at a time, before any of their
+ * statistics walks: each walk then takes its table's answer from the planning
+ * cycle's scope and makes no load-table request (spec 23 §4). Called where
+ * the walks begin, once per level and planning cycle: the first managed
+ * relation the planner builds, or the first foreign relation it sizes, when
+ * the level's relations are all built (`built`). The
+ * requests are the walks' own; only the waiting overlaps. A refusal or a 404
+ * is kept for its walk too. No table option is read, and nothing is sent,
+ * when the core would send no batch (a planning cycle that does not share,
+ * or one under a running statement), for fewer than two tables or at a
+ * concurrency of one.
+ */
+void
+lakehouse_stats_batch_level(PlannerInfo *root, bool built)
+{
+	MemoryContext batchcxt;
+	MemoryContext oldcxt;
+	List	   *relids;
+
+	if (lakehouse_stats_ctx == NULL || !lakehouse_stats_dynamic() ||
+		list_member_ptr(lakehouse_stats_levels, root))
+		return;
+	oldcxt = MemoryContextSwitchTo(lakehouse_stats_ctx);
+	lakehouse_stats_levels = lappend(lakehouse_stats_levels, root);
+	MemoryContextSwitchTo(oldcxt);
+	if (lakehouse_catalog_concurrency < 2 || !pg_datalake_catalog_batch_open())
+		return;
+
+	/*
+	 * Name the tables in the planner's own context: nothing planner code
+	 * leaves behind may land in the short-lived context below.
+	 */
+	relids = stats_batch_level_relids(root, built);
+	if (list_length(relids) < 2)
+		return;
+	/* The options carry credentials: they live in a context of their own. */
+	batchcxt = AllocSetContextCreate(CurrentMemoryContext,
+									 "lakehouse catalog batch",
+									 ALLOCSET_SMALL_SIZES);
+	oldcxt = MemoryContextSwitchTo(batchcxt);
+	PG_TRY();
+	{
+		if (list_length(relids) >= 2)
+		{
+			PgDatalakeCatalogLookup *lookups;
+			PgDatalakeCatalogBatch report = {0};
+			int			count = 0;
+			ListCell   *lc;
+
+			lookups = palloc0_array(PgDatalakeCatalogLookup, list_length(relids));
+			foreach(lc, relids)
+			{
+				LakehouseOptions *opts = palloc0_object(LakehouseOptions);
+
+				if (!stats_batch_options(lfirst_oid(lc), opts))
+					continue;
+				lookups[count].endpoint = opts->endpoint;
+				lookups[count].warehouse = opts->warehouse;
+				lookups[count].token = opts->token ? opts->token : "";
+				lookups[count].namespace_path = opts->namespace;
+				lookups[count].table = opts->table;
+				lookups[count].s3_endpoint = opts->s3_endpoint;
+				lookups[count].s3_access_key = opts->s3_access_key;
+				lookups[count].s3_secret_key = opts->s3_secret_key;
+				count++;
+			}
+			if (count >= 2)
+			{
+				lakehouse_origin_stats_prepare();
+				if (!pg_datalake_catalog_batch_load(lookups, count,
+													lakehouse_catalog_concurrency,
+													lakehouse_read_interrupted,
+													&report))
+					CHECK_FOR_INTERRUPTS();
+				if (report.asked > 0)
+					ereport(DEBUG1,
+							(errmsg("lakehouse: catalog batch: %u of %u table lookups answered together in %.1f ms (%d at a time)",
+									report.answered, report.asked,
+									report.wall_us / 1000.0,
+									lakehouse_catalog_concurrency)));
+			}
+		}
+	}
+	PG_FINALLY();
+	{
+		MemoryContextSwitchTo(oldcxt);
+		MemoryContextDelete(batchcxt);
+	}
+	PG_END_TRY();
+}
+
+/* ---------------------------------------------------------------------
  * Planner hook: one memo per planning cycle
  * ---------------------------------------------------------------------
  */
@@ -1486,6 +1734,7 @@ lakehouse_stats_begin(void)
 	lakehouse_stats_memo = NIL;
 	lakehouse_stats_ours = NIL;
 	lakehouse_stats_proofs = NIL;
+	lakehouse_stats_levels = NIL;
 	MemoryContextSwitchTo(oldcxt);
 	/* counted only once the context exists: an error above leaves no depth */
 	lakehouse_stats_depth = 1;
@@ -1523,6 +1772,7 @@ lakehouse_stats_end(void)
 	lakehouse_stats_memo = NIL;
 	lakehouse_stats_ours = NIL;
 	lakehouse_stats_proofs = NIL;
+	lakehouse_stats_levels = NIL;
 	lakehouse_stats_depth = 0;
 }
 
@@ -1545,7 +1795,11 @@ lakehouse_stats_simple_rel(PlannerInfo *root, RelOptInfo *rel,
 		rte->relkind == RELKIND_RELATION &&
 		lakehouse_stats_dynamic() &&
 		stats_relation_ours(rte->relid, rte->relkind))
+	{
+		/* the level's tables, asked for together before its first walk */
+		lakehouse_stats_batch_level(root, false);
 		lakehouse_managed_rel_size(root, rel, rte);
+	}
 }
 #endif
 

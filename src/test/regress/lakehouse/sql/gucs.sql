@@ -31,6 +31,15 @@ SET lakehouse.cache_catalog_config = off;
 SHOW lakehouse.cache_catalog_config;
 RESET lakehouse.cache_catalog_config;
 SHOW lakehouse.cache_catalog_config;
+-- table lookups one statement has in flight at once (spec 23 §4); 1 asks one
+-- after another
+SHOW lakehouse.catalog_concurrency;
+SET lakehouse.catalog_concurrency = 1;
+SHOW lakehouse.catalog_concurrency;
+SET lakehouse.catalog_concurrency = 0;
+SET lakehouse.catalog_concurrency = 33;
+RESET lakehouse.catalog_concurrency;
+SHOW lakehouse.catalog_concurrency;
 -- the append commit's retry bound (module 05b §8): attempts after the first
 SHOW lakehouse.commit_retries;
 SET lakehouse.commit_retries = 0;

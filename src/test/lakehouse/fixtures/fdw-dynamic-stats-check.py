@@ -110,6 +110,18 @@ def stats_fetch_logged(db, table):
     return re.search(r"lakehouse: (dynamic )?statistics", result.stderr) is not None
 
 
+def catalog_batch_logged(db, settings, query):
+    """The DEBUG1 line of planning `query`'s catalog batch, or None."""
+    result = subprocess.run(PSQL + ["-d", db], capture_output=True, text=True, timeout=35,
+                            input=DYNAMIC + settings + "SET client_min_messages = debug1; EXPLAIN " + query)
+    assert result.returncode == 0, result.stderr
+    batches = [(int(a), int(b)) for a, b in
+               re.findall(r"lakehouse: catalog batch: (\d+) of (\d+) table lookups answered together", result.stderr)]
+    if len(batches) > 1:
+        return batches, result.stderr
+    return (batches[0] if batches else None), result.stderr
+
+
 def within(value, expected, tolerance, label):
     assert expected * (1 - tolerance) <= value <= expected * (1 + tolerance), (label, value, expected)
 
@@ -226,6 +238,8 @@ def main():
                         SERVER p OPTIONS (table '{ns}.wide');
                     CREATE FOREIGN TABLE pdim (item_sk bigint, label varchar)
                         SERVER p OPTIONS (table '{ns}.dim');
+                    CREATE FOREIGN TABLE pgone (k bigint)
+                        SERVER p OPTIONS (table '{ns}.gone');
                     CREATE SERVER dead FOREIGN DATA WRAPPER lh OPTIONS
                         (endpoint 'http://localhost:1/catalog', warehouse 'smoke',
                          s3_endpoint '{S3}');
@@ -526,6 +540,17 @@ def main():
                 plan(name, DYNAMIC, "SELECT k FROM pwide")
                 one_table = (len(catalog_requests), len(object_requests))
                 assert recorded_requests == 0, recorded_requests
+                # Two counts the count path answers, also through a pulled-up
+                # subquery and a qual that folds away: planning asks nothing,
+                # batch or no batch.
+                for counts_sql in ("SELECT (SELECT count(*) FROM pwide), (SELECT count(*) FROM pdim)",
+                                   "SELECT (SELECT count(*) FROM (SELECT * FROM pwide) s), "
+                                   "(SELECT count(*) FROM pdim WHERE true)"):
+                    catalog_requests.clear()
+                    object_requests.clear()
+                    plan(name, DYNAMIC, counts_sql)
+                    assert (len(catalog_requests), len(object_requests)) == (0, 0), \
+                        (counts_sql, catalog_requests, object_requests)
                 # One fetch is one load-table and one metadata, one manifest
                 # list and twenty manifests; the configuration is asked for
                 # once per plan (spec 23 §4: the walks of one planning cycle
@@ -534,6 +559,70 @@ def main():
                 assert one_table == (2, 22), one_table
                 assert one_table_twice == one_table, (one_table, one_table_twice)
                 assert two_tables == (3, 25), two_tables
+                # The two tables were looked up together, and only then: one
+                # table, a concurrency of 1 and the recorded source send none.
+                join = "SELECT p.k FROM pwide p JOIN pdim ON pdim.item_sk = p.n"
+                # The batch names only tables a walk would ask for: a count
+                # the count path answers and a CTE nothing references are
+                # left out, as the walks leave them.
+                counts = "SELECT (SELECT count(*) FROM pwide), (SELECT count(*) FROM pdim)"
+                pulled_up = ("SELECT (SELECT count(*) FROM (SELECT * FROM pwide) s), "
+                             "(SELECT count(*) FROM pdim WHERE true)")
+                unused_cte = "WITH unused AS (SELECT * FROM kinds) " + join
+                for settings, query, expected in (
+                        ("", join, (2, 2)),
+                        ("", unused_cte, (2, 2)),
+                        ("", counts, None),
+                        ("", pulled_up, None),
+                        ("SET lakehouse.catalog_concurrency = 1; ", join, None),
+                        ("", "SELECT k FROM pwide", None),
+                        (RECORDED, join, None)):
+                    logged, stderr = catalog_batch_logged(name, settings, query)
+                    assert logged == expected, (settings, query, logged, stderr[-2000:])
+                # A scalar subquery over the outer join's tables: its level
+                # batches both, and planning costs what the plain join costs.
+                twice_sql = ("SELECT p.k, (SELECT count(*) FROM pwide q JOIN pdim e ON e.item_sk = q.n) "
+                             "FROM pwide p JOIN pdim ON pdim.item_sk = p.n")
+                logged, stderr = catalog_batch_logged(name, "", twice_sql)
+                assert logged == (2, 2), (logged, stderr[-2000:])
+                catalog_requests.clear()
+                object_requests.clear()
+                plan(name, DYNAMIC, twice_sql)
+                assert (len(catalog_requests), len(object_requests)) == two_tables, \
+                    (catalog_requests, object_requests, two_tables)
+                # A table whose walk failed at one level (pgone is not in the
+                # catalog) is held by the cycle's memo: the next level does not
+                # name it again, so it sends no second batch, and planning
+                # costs exactly what it costs one lookup at a time.
+                gone_sql = ("SELECT p.k, (SELECT count(*) FROM pgone g JOIN pdim e ON e.item_sk = g.k) "
+                            "FROM pgone q JOIN pwide p ON p.n = q.k")
+                logged, stderr = catalog_batch_logged(name, "", gone_sql)
+                assert logged == (1, 2), (logged, stderr[-2000:])
+                gone_ledgers = []
+                for setting in ("SET lakehouse.catalog_concurrency = 1; ", ""):
+                    catalog_requests.clear()
+                    object_requests.clear()
+                    plan(name, DYNAMIC + setting, gone_sql)
+                    gone_ledgers.append((len(catalog_requests), len(object_requests)))
+                assert gone_ledgers[0] == gone_ledgers[1], gone_ledgers
+                # Constraint exclusion caches into the planner's structures: a
+                # level named for a batch must not leave that cache in memory
+                # the batch frees (a directly named partition, and a CHECK that
+                # inlines a SQL function, planned once and as a prepared plan).
+                sql(name, "CREATE TABLE ce_parent (y int) PARTITION BY RANGE (y); "
+                          "CREATE TABLE ce_p1 PARTITION OF ce_parent FOR VALUES FROM (0) TO (10); "
+                          "CREATE FUNCTION ce_pos(int) RETURNS boolean LANGUAGE sql IMMUTABLE "
+                          "AS 'SELECT $1 > 0'; "
+                          "CREATE TABLE ce_chk (y int CHECK (ce_pos(y)))")
+                for ce_sql in ("SELECT count(*) FROM pwide p JOIN pdim ON pdim.item_sk = p.n "
+                               "JOIN ce_p1 c ON c.y = p.n WHERE c.y < 5",
+                               "SELECT count(*) FROM pwide p JOIN pdim ON pdim.item_sk = p.n "
+                               "JOIN ce_chk c ON c.y = p.n WHERE c.y < 0"):
+                    out = sql(name, DYNAMIC + "SET constraint_exclusion = on; " + ce_sql + "; "
+                              "PREPARE ce_q AS " + ce_sql + "; EXECUTE ce_q; EXECUTE ce_q; "
+                              "EXECUTE ce_q; EXECUTE ce_q; EXECUTE ce_q; EXECUTE ce_q; DEALLOCATE ce_q")
+                    assert out.strip().splitlines()[-1].strip().isdigit(), out
+                sql(name, "DROP TABLE ce_parent, ce_chk; DROP FUNCTION ce_pos(int)")
                 receipt["plan_requests"] = {"recorded_two_tables": recorded_requests,
                                             "dynamic_one_table": one_table,
                                             "dynamic_one_table_twice": one_table_twice,
@@ -636,6 +725,16 @@ def main():
                         ledger(one_table, (2, 0), f"after {end}: the memory starts empty")
                         ledger(one_table, (1, 0), f"after {end}: the memory is in use")
                     receipt["memo_requests"] = {"first": [2, 22], "hit": [1, 0]}
+
+                    # Concurrent table lookups (spec 23 §4): the two-table
+                    # plans above sent their load-table requests together, at
+                    # the default of 8; one after another they are the same
+                    # requests.
+                    run("SET lakehouse.catalog_concurrency = 1")
+                    ledger(two_tables, (2, 0), "one after another: the same requests")
+                    run("RESET lakehouse.catalog_concurrency")
+                    ledger(two_tables, (2, 0), "together: the same requests")
+                    receipt["catalog_batch_requests"] = {"concurrency_1": [2, 0], "concurrency_8": [2, 0]}
 
                     # The snapshot the table is at now, twenty files in.
                     pinned = trino(f'SELECT snapshot_id FROM iceberg.{ns}."wide$history" '
