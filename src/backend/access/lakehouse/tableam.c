@@ -84,6 +84,7 @@
 #include "varatt.h"
 
 #include "batch_fill.h"
+#include "batch_source.h"
 #include "lakehouse_tableam.h"
 #include "cte_stats_hook.h"
 #include "lakehouse_fdw.h"
@@ -2229,30 +2230,18 @@ typedef struct LakehouseTableScanDescData
 	TableScanDescData rs_base;
 	LakehouseOptions opts;
 	ScanSession *session;
-	RowsHandle *rows;
+	/* Which file is read, its handle and the current batch. */
+	LakehouseBatchSource source;
 	LakehouseFileOpen file_open;
 	MemoryContextCallback cleanup;
 	dlist_node	origin_node;
-	uint64		current_task;
-	uint64		task_count;
-
-	/*
-	 * Parallel scan (spec 22 follow-up Slice 2): the DSM counter that tasks
-	 * are claimed from, or NULL for a serial scan, which reads every task in
-	 * order.  A parallel scan claims the next unclaimed task index each time
-	 * it needs a file, so every task is read by exactly one process.
-	 */
-	pg_atomic_uint32 *claim_next;
 
 	/*
 	 * The runtime join filter of the CustomScan this descriptor serves
 	 * (managed_scan.c's plug for join_filter.c), or NULL for every other scan
-	 * of this access method.  The task loop asks it at each pull and at each
-	 * task step.  row_groups_pruned counts what the opened files' statistics
-	 * hid, for the filter's emptiness rule.
+	 * of this access method. The source asks it at each task step.
 	 */
 	LakehouseJoinFilter *join;
-	uint64		row_groups_pruned;
 	char	   *projection_csv;
 	int			natts;
 	FmgrInfo   *in_funcs;
@@ -2266,18 +2255,7 @@ typedef struct LakehouseTableScanDescData
 	LakehouseWriteEntry *entry;
 	uint64		staged_pos;
 
-	/*
-	 * COW tids (slice 28): 0-based row index within the current task, and the
-	 * task's file path (session-owned CString pointer, stable) for tombstone
-	 * filtering. M3-R1: the identity is the file-absolute row index r from
-	 * the batch live list (equal to the live-row ordinal for managed tables,
-	 * which carry no delete files).
-	 */
-	uint64		row_in_task;
-	const char *cur_task_path;
-	/* M3-R1 typed batch cursor (no per-row renderer on this path) */
-	PgDatalakeRowBatch batch;
-	bool		batch_valid;
+	/* The next live row of source.batch (typed: no per-row renderer here). */
 	uint64		batch_cursor;
 	LakehouseBatchMap *maps;	/* per visible attribute */
 	LakehouseSlotProfile slot_profile;
@@ -2533,7 +2511,7 @@ lakehouse_scan_setup_columns(LakehouseTableScanDesc scan, TupleDesc tupdesc)
 	scan->typioparams = (Oid *) palloc0(tupdesc->natts * sizeof(Oid));
 	scan->slot_index = (int *) palloc0(tupdesc->natts * sizeof(int));
 	scan->maps = (LakehouseBatchMap *) palloc0(tupdesc->natts * sizeof(LakehouseBatchMap));
-	scan->batch_valid = false;
+	scan->source.valid = false;
 
 	/*
 	 * projection: visible attribute names, in attribute order — a counted
@@ -2571,7 +2549,7 @@ lakehouse_scan_setup_columns(LakehouseTableScanDesc scan, TupleDesc tupdesc)
 				scan->slot_index[i] = proj_col++;
 	}
 	scan->projection_csv = proj.data;
-
+	scan->source.projection = proj.data;
 }
 
 static void
@@ -2581,6 +2559,8 @@ lakehouse_scan_common_setup(LakehouseTableScanDesc scan, Relation rel,
 	TupleDesc	tupdesc = RelationGetDescr(rel);
 
 	scan->file_open.requested = lakehouse_file_open_concurrency;
+	scan->source.file_open = &scan->file_open;
+	scan->source.opened = lakehouse_telemetry_managed_file_open;
 	/* A candidate on a bound scan needs the selected pin before slot setup. */
 	if (!scan->capture_bound || scan->projection_bms == NULL)
 		lakehouse_scan_setup_columns(scan, tupdesc);
@@ -2593,8 +2573,6 @@ lakehouse_scan_common_setup(LakehouseTableScanDesc scan, Relation rel,
 	if (worker)
 	{
 		scan->session = NULL;
-		scan->task_count = 0;
-		scan->rows = NULL;
 		return;
 	}
 
@@ -2626,7 +2604,6 @@ lakehouse_scan_common_setup(LakehouseTableScanDesc scan, Relation rel,
 			 */
 			scan->opts.write_mode = LAKEHOUSE_WRITE_MODE_STAGED;
 			scan->session = NULL;
-			scan->task_count = 0;
 			return;
 		}
 
@@ -2634,16 +2611,13 @@ lakehouse_scan_common_setup(LakehouseTableScanDesc scan, Relation rel,
 		{
 			scan->staged_lazy = true;
 			scan->session = NULL;
-			scan->task_count = 0;
 			return;
 		}
 	}
 	scan->session = lakehouse_OpenSession(&scan->opts, rte_selector);
 	lakehouse_instance_configure(scan->session, &scan->opts);
-	scan->task_count = pg_datalake_scan_task_count(scan->session);
+	lakehouse_batch_source_bind(&scan->source, scan->session);
 	pg_datalake_scan_file_open_configure(scan->session, scan->file_open.requested);
-	scan->rows = NULL;
-	scan->current_task = 0;
 }
 
 static const TupleTableSlotOps *
@@ -2668,7 +2642,7 @@ lakehouse_scan_release(void *arg)
 		dlist_delete_thoroughly(&scan->origin_node);
 	if (scan->read_observation != NULL)
 		pg_datalake_managed_read_observation_drop(&scan->read_observation);
-	pg_datalake_rows_close(scan->rows);
+	lakehouse_batch_source_close(&scan->source);
 	pg_datalake_scan_free(scan->session);
 	for (int i = 0; i < scan->n_delta; i++)
 		pg_datalake_delta_rows_close(scan->delta_rows[i]);
@@ -2835,13 +2809,11 @@ lakehouse_scan_begin_common(Relation rel, Snapshot snapshot, int nkeys,
 	lakehouse_scan_common_setup(scan, rel, NULL, worker);
 	if (worker)
 	{
-		/* claim_next is set by lakehouse_begin_managed_worker_scan */
+		/* lakehouse_begin_managed_worker_scan sets the session and the claim */
 		scan->delta_loaded = true;
 		return (TableScanDesc) scan;
 	}
 
-	scan->row_in_task = 0;
-	scan->cur_task_path = NULL;
 	/* A bound cursor must never acquire rows staged after its admission. */
 	if (!scan->capture_bound)
 		scan->entry = lakehouse_find_write_entry(RelationGetRelid(rel));
@@ -2934,9 +2906,9 @@ lakehouse_begin_managed_worker_scan(Relation rel, Snapshot snapshot,
 				 errmsg("lakehouse: worker could not import the leader's scan plan: %s",
 						errbuf[0] ? errbuf : "unknown error")));
 	scan->session = session;
-	scan->task_count = pg_datalake_scan_task_count(session);
+	lakehouse_batch_source_bind(&scan->source, session);
 	pg_datalake_scan_file_open_configure(session, scan->file_open.requested);
-	scan->claim_next = claim_next;
+	lakehouse_scan_set_claim(base, claim_next);
 	/* The batch map/in_funcs are built lazily by the first batch. */
 	return base;
 }
@@ -2997,16 +2969,29 @@ lakehouse_scan_parallel_capable(TableScanDesc bscan)
 	return true;
 }
 
+static uint64
+claim_shared_task(void *claim_next)
+{
+	return pg_atomic_fetch_add_u32((pg_atomic_uint32 *) claim_next, 1);
+}
+
+/* Take tasks from a parallel scan's shared counter, or in order if NULL. */
 void
 lakehouse_scan_set_claim(TableScanDesc bscan, pg_atomic_uint32 *claim_next)
 {
-	((LakehouseTableScanDesc) bscan)->claim_next = claim_next;
+	LakehouseBatchSource *source = &((LakehouseTableScanDesc) bscan)->source;
+
+	source->claim = claim_next != NULL ? claim_shared_task : NULL;
+	source->claim_state = claim_next;
 }
 
 void
 lakehouse_scan_set_join_filter(TableScanDesc bscan, LakehouseJoinFilter *filter)
 {
-	((LakehouseTableScanDesc) bscan)->join = filter;
+	LakehouseTableScanDesc scan = (LakehouseTableScanDesc) bscan;
+
+	scan->join = filter;
+	scan->source.join = filter;
 }
 
 ScanSession *
@@ -3083,7 +3068,7 @@ lakehouse_managed_scan_explain_stats(TableScanDesc scan,
 		return false;
 	if (lscan->cut_installed && lscan->capture_bound)
 		*projected_out = bms_num_members(lscan->projection_bms);
-	*tasks_out = lscan->task_count;
+	*tasks_out = lscan->source.tasks;
 	if (lscan->session != NULL)
 	{
 		uint64		before = pg_datalake_scan_files_before_pruning(lscan->session);
@@ -3120,13 +3105,7 @@ lakehouse_scan_rescan(TableScanDesc bscan, ScanKey key, bool set_params,
 	 * Rewind the existing scan without resolving another Iceberg pin or
 	 * reloading the staged payloads from the ledger.
 	 */
-	pg_datalake_rows_close(scan->rows);
-	scan->rows = NULL;
-	pg_datalake_scan_file_open_rewind(scan->session);
-	scan->current_task = 0;
-	scan->row_in_task = 0;
-	scan->cur_task_path = NULL;
-	scan->batch_valid = false;
+	lakehouse_batch_source_rewind(&scan->source);
 	scan->batch_cursor = 0;
 	scan->staged_pos = 0;
 	scan->delta_pos = 0;
@@ -3154,7 +3133,7 @@ lakehouse_overlay_tid(LakehouseTableScanDesc scan, TupleTableSlot *slot)
 		 * t_self with a file row and the physical-order sort stays sane.
 		 */
 		{
-			BlockNumber base = (BlockNumber) Min((uint64) (scan->task_count + 1) * MaxOffsetNumber,
+			BlockNumber base = (BlockNumber) Min((uint64) (scan->source.tasks + 1) * MaxOffsetNumber,
 												 (uint64) MaxBlockNumber - MaxOffsetNumber);
 			uint64		n = scan->analyze_overlay_rows++;
 
@@ -3195,8 +3174,8 @@ lakehouse_scan_getnextslot(TableScanDesc bscan, ScanDirection direction,
 	 */
 	if (scan->entry != NULL && scan->entry->truncate_pending)
 	{
-		scan->task_count = 0;
-		scan->current_task = 0;
+		scan->source.tasks = 0;
+		scan->source.task = 0;
 		scan->n_delta = 0;
 		scan->delta_pos = 0;
 		scan->delta_loaded = true;
@@ -3231,38 +3210,8 @@ lakehouse_scan_getnextslot(TableScanDesc bscan, ScanDirection direction,
 
 	for (;;)
 	{
-		if (scan->rows == NULL)
+		if (!scan->source.valid || scan->batch_cursor >= scan->source.batch.live_count)
 		{
-			char		errbuf[1024];
-			const char *file;
-
-			/*
-			 * Parallel scan: claim the next task before testing for
-			 * exhaustion.  A claimed index past the last task means this
-			 * process is done; the leader resets the counter before any
-			 * process starts a new pass (rescan).  A task the join bounds
-			 * drop is claimed and not read.
-			 */
-			if (scan->claim_next != NULL)
-			{
-				scan->current_task = pg_atomic_fetch_add_u32(scan->claim_next, 1);
-				if (scan->current_task < scan->task_count &&
-					!lakehouse_join_filter_keeps_task(scan->join, scan->current_task))
-				{
-					CHECK_FOR_INTERRUPTS();
-					continue;
-				}
-			}
-
-			/*
-			 * A serial scan moves past the tasks the join bounds drop.  A
-			 * window that ended with tasks after it is not the end.
-			 */
-			else if (!lakehouse_join_filter_next_tasks(scan->join, scan->session,
-													   &scan->current_task,
-													   scan->task_count))
-				continue;
-
 			/*
 			 * own-writes overlay (doc 07 §2): after the snapshot's files
 			 * drain, yield the rows this transaction staged but has not
@@ -3270,21 +3219,7 @@ lakehouse_scan_getnextslot(TableScanDesc bscan, ScanDirection direction,
 			 * tombstone skip can drain the last task mid-loop, and the staged
 			 * rows must still be served.
 			 */
-
-			/*
-			 * A probe that still owes its first row reads again without the
-			 * bounds: pruning must not pass for an empty table.
-			 */
-			if (scan->current_task >= scan->task_count &&
-				lakehouse_join_filter_retry_unpruned(scan->join,
-													 scan->row_groups_pruned != 0))
-			{
-				pg_datalake_scan_file_open_rewind(scan->session);
-				scan->current_task = 0;
-				CHECK_FOR_INTERRUPTS();
-				continue;
-			}
-			if (scan->current_task >= scan->task_count)
+			if (!lakehouse_batch_source_next(&scan->source))
 			{
 				LakehouseWriteEntry *entry = scan->entry;
 
@@ -3383,172 +3318,105 @@ lakehouse_scan_getnextslot(TableScanDesc bscan, ScanDirection direction,
 				return false;
 			}
 
-			errbuf[0] = '\0';
-			file = pg_datalake_scan_task_file(scan->session,
-											  scan->current_task);
-			scan->rows = lakehouse_open_admitted_file(scan->session, scan->current_task, scan->projection_csv,
-													  &scan->file_open, errbuf, sizeof(errbuf));
-			CHECK_FOR_INTERRUPTS();
-			if (scan->rows == NULL)
-				ereport(ERROR,
-						(errcode(lakehouse_rows_error_sqlstate(errbuf, ERRCODE_IO_ERROR)),
-						 errmsg("lakehouse: could not open task %llu (%s): %s",
-								(unsigned long long) scan->current_task,
-								file, errbuf)));
-			lakehouse_telemetry_managed_file_open(scan->rows);
-			if (scan->join != NULL)
-				scan->row_groups_pruned += pg_datalake_rows_row_groups_pruned(scan->rows);
-			scan->row_in_task = 0;
-			scan->cur_task_path = file;
-			scan->batch_valid = false;
+			scan->batch_cursor = 0;
+			for (i = 0; i < tupdesc->natts; i++)
+			{
+				int			pcol = scan->slot_index[i];
+
+				if (pcol < 0)
+					continue;
+				lakehouse_batch_map_column(TupleDescAttr(tupdesc, i),
+										   &scan->source.batch.cols[pcol],
+										   scan->source.batch.rows,
+										   &scan->in_funcs[i],
+										   scan->typioparams[i],
+										   &scan->maps[i]);
+			}
 		}
 
-		/*
-		 * Build Datums from batches with row candidates. EOF advances the
-		 * task and ERROR aborts the scan.
-		 */
 		{
-			char		next_err[1024];
-			int			nst;
+			/*
+			 * lr: batch-LOCAL index into the typed buffers; r: file-ABSOLUTE
+			 * row index — the tombstone/TID identity (slice 28). Conflating
+			 * the two silently retargeted tombstones at the wrong rows in
+			 * every batch after the first (caught by the M3-R1 live DML
+			 * verification).
+			 */
+			uint32		lr = scan->source.batch.live_idx[scan->batch_cursor];
+			uint64		r = scan->source.batch.start_abs + lr;
 
-			if (!scan->batch_valid || scan->batch_cursor >= scan->batch.live_count)
+			if (scan->v3_has_tombstone && scan->source.task == scan->v3_tombstone_task &&
+				r == scan->v3_tombstone_position)
 			{
-				next_err[0] = '\0';
-				nst = lakehouse_next_nonempty_batch(scan->rows, &scan->batch,
-													next_err, sizeof(next_err));
-				if (nst == 2)
-					ereport(ERROR,
-							(errcode(lakehouse_rows_error_sqlstate(next_err, ERRCODE_DATA_EXCEPTION)),
-							 errmsg("lakehouse: row read failed in task %llu: %s",
-									(unsigned long long) scan->current_task,
-									next_err[0] != '\0' ? next_err : "unknown error")));
-				if (nst == 1)
-				{
-					pg_datalake_rows_close(scan->rows);
-					scan->rows = NULL;
-					scan->batch_valid = false;
-
-					/*
-					 * a parallel scan takes its next index from the shared
-					 * counter at the top of the loop
-					 */
-					if (scan->claim_next == NULL)
-						scan->current_task++;
-					continue;
-				}
-				scan->batch_valid = true;
-				scan->batch_cursor = 0;
-				for (i = 0; i < tupdesc->natts; i++)
-				{
-					int			pcol = scan->slot_index[i];
-
-					if (pcol < 0)
-						continue;
-					lakehouse_batch_map_column(TupleDescAttr(tupdesc, i),
-											   &scan->batch.cols[pcol],
-											   scan->batch.rows,
-											   &scan->in_funcs[i],
-											   scan->typioparams[i],
-											   &scan->maps[i]);
-				}
+				scan->batch_cursor++;
+				continue;
 			}
 
+			/*
+			 * COW read-your-deletes: rows tombstoned earlier in THIS
+			 * transaction are filtered here, exactly like the rewrite pass
+			 * filters them at PRE-COMMIT. r is the file-absolute row index
+			 * (the tombstone/TID identity, slice 28).
+			 */
+			if (scan->entry != NULL && scan->entry->n_tomb_files > 0 &&
+				scan->source.file != NULL)
 			{
-				/*
-				 * lr: batch-LOCAL index into the typed buffers; r:
-				 * file-ABSOLUTE row index — the tombstone/TID identity
-				 * (slice 28). Conflating the two silently retargeted
-				 * tombstones at the wrong rows in every batch after the first
-				 * (caught by the M3-R1 live DML verification).
-				 */
-				uint32		lr = scan->batch.live_idx[scan->batch_cursor];
-				uint64		r = scan->batch.start_abs + lr;
+				LakehouseTombFile *tf = tomb_file_get(scan->entry,
+													  scan->source.file,
+													  false);
 
-				if (scan->v3_has_tombstone && scan->current_task == scan->v3_tombstone_task &&
-					r == scan->v3_tombstone_position)
+				if (tf != NULL && tomb_file_has_row(tf, r))
 				{
 					scan->batch_cursor++;
 					continue;
 				}
-
-				/*
-				 * COW read-your-deletes: rows tombstoned earlier in THIS
-				 * transaction are filtered here, exactly like the rewrite
-				 * pass filters them at PRE-COMMIT. r is the file-absolute row
-				 * index (the tombstone/TID identity, slice 28).
-				 */
-				if (scan->entry != NULL && scan->entry->n_tomb_files > 0 &&
-					scan->cur_task_path != NULL)
-				{
-					LakehouseTombFile *tf = tomb_file_get(scan->entry,
-														  scan->cur_task_path,
-														  false);
-
-					if (tf != NULL && tomb_file_has_row(tf, r))
-					{
-						scan->batch_cursor++;
-						continue;
-					}
-				}
-				ExecClearTuple(slot);
-
-				/*
-				 * COW tid (slice 28): (task, rowidx) — the identity
-				 * tuple_delete/tuple_update decode back into the base
-				 * snapshot's file + row position
-				 */
-				lakehouse_encode_tid(&slot->tts_tid, scan->current_task, r);
-				slot_start = lakehouse_slot_profile_start();
-				for (i = 0; i < tupdesc->natts; i++)
-				{
-					int			pcol = scan->slot_index[i];
-
-					if (pcol < 0 || scan->batch.cols[pcol].nulls[lr])
-					{
-						slot->tts_values[i] = PointerGetDatum(NULL);
-						slot->tts_isnull[i] = true;
-						continue;
-					}
-					if (scan->maps[i].target != LAKE_FAST_NONE)
-					{
-						slot->tts_values[i] =
-							lakehouse_batch_col_datum(&scan->maps[i],
-													  &scan->batch.cols[pcol], lr,
-													  TupleDescAttr(tupdesc, i)->attname.data);
-					}
-					else
-					{
-						char		cell_err[1024];
-						const char *text;
-
-						cell_err[0] = '\0';
-						text = pg_datalake_rows_batch_cell_text(scan->rows,
-																pcol, lr,
-																cell_err,
-																sizeof(cell_err));
-
-						if (text == NULL)
-							ereport(ERROR,
-									(errcode(lakehouse_rows_error_sqlstate(cell_err, ERRCODE_DATA_EXCEPTION)),
-									 errmsg("lakehouse: row read failed in task %llu: %s",
-											(unsigned long long) scan->current_task,
-											cell_err[0] != '\0' ? cell_err : "unknown error")));
-						slot->tts_values[i] =
-							lakehouse_input_utf8(&scan->in_funcs[i], text,
-												 scan->typioparams[i],
-												 TupleDescAttr(tupdesc, i)->atttypmod);
-					}
-					slot->tts_isnull[i] = false;
-				}
-				lakehouse_store_slot(slot, rel);
-				lakehouse_slot_profile_record(&scan->slot_profile, slot_start);
-				scan->batch_cursor++;
-				scan->row_in_task = r;
-				/* The batch may have contained only tombstoned rows. */
-				if (scan->join != NULL)
-					scan->join->preserve_first_slot = false;
-				return true;
 			}
+			ExecClearTuple(slot);
+
+			/*
+			 * COW tid (slice 28): (task, rowidx) — the identity
+			 * tuple_delete/tuple_update decode back into the base snapshot's
+			 * file + row position
+			 */
+			lakehouse_encode_tid(&slot->tts_tid, scan->source.task, r);
+			slot_start = lakehouse_slot_profile_start();
+			for (i = 0; i < tupdesc->natts; i++)
+			{
+				int			pcol = scan->slot_index[i];
+
+				if (pcol < 0 || scan->source.batch.cols[pcol].nulls[lr])
+				{
+					slot->tts_values[i] = PointerGetDatum(NULL);
+					slot->tts_isnull[i] = true;
+					continue;
+				}
+				if (scan->maps[i].target != LAKE_FAST_NONE)
+				{
+					slot->tts_values[i] =
+						lakehouse_batch_col_datum(&scan->maps[i],
+												  &scan->source.batch.cols[pcol], lr,
+												  TupleDescAttr(tupdesc, i)->attname.data);
+				}
+				else
+				{
+					const char *text;
+
+					text = lakehouse_batch_source_cell_text(&scan->source, pcol, lr);
+
+					slot->tts_values[i] =
+						lakehouse_input_utf8(&scan->in_funcs[i], text,
+											 scan->typioparams[i],
+											 TupleDescAttr(tupdesc, i)->atttypmod);
+				}
+				slot->tts_isnull[i] = false;
+			}
+			lakehouse_store_slot(slot, rel);
+			lakehouse_slot_profile_record(&scan->slot_profile, slot_start);
+			scan->batch_cursor++;
+			/* The batch may have contained only tombstoned rows. */
+			if (scan->join != NULL)
+				scan->join->preserve_first_slot = false;
+			return true;
 		}
 	}
 }
@@ -3861,7 +3729,6 @@ install_staged_read(LakehouseTableScanDesc scan, TupleDesc tupdesc)
 		{
 			/* nothing published: delta-only, zero catalog contact */
 			scan->session = NULL;
-			scan->task_count = 0;
 			return;
 		}
 
@@ -3884,10 +3751,8 @@ install_staged_read(LakehouseTableScanDesc scan, TupleDesc tupdesc)
 
 	scan->session = lakehouse_OpenSession(&scan->opts, NULL);
 	lakehouse_instance_configure(scan->session, &scan->opts);
-	scan->task_count = pg_datalake_scan_task_count(scan->session);
+	lakehouse_batch_source_bind(&scan->source, scan->session);
 	pg_datalake_scan_file_open_configure(scan->session, scan->file_open.requested);
-	scan->rows = NULL;
-	scan->current_task = 0;
 }
 
  /* ---------------- managed cut (03-managed-visibility) ---------------- */
@@ -4151,7 +4016,7 @@ load_managed_v3_tombstone(LakehouseTableScanDesc scan)
 			file = DatumGetByteaPP(values[4]);
 			sequence = DatumGetInt64(values[5]);
 			position = DatumGetInt64(values[6]);
-			for (uint64 task = 0; task < scan->task_count; task++)
+			for (uint64 task = 0; task < scan->source.tasks; task++)
 			{
 				PgDatalakePhysicalRow row;
 				const char *path = pg_datalake_scan_task_file(scan->session, task);
@@ -5057,11 +4922,9 @@ install_managed_cut(LakehouseTableScanDesc scan, TupleDesc tupdesc)
 				 errmsg("managed read could not plan the selected pin"),
 				 errdetail("%s", errbuf[0] != '\0' ? errbuf :
 						   "the selected snapshot failed its schema proof")));
-	scan->task_count = pg_datalake_scan_task_count(scan->session);
+	lakehouse_batch_source_bind(&scan->source, scan->session);
 	if (!scan->for_count)
 		pg_datalake_scan_file_open_configure(scan->session, scan->file_open.requested);
-	scan->rows = NULL;
-	scan->current_task = 0;
 	load_managed_v3_tombstone(scan);
 	if (scan->projection_bms != NULL)
 	{
@@ -6891,15 +6754,15 @@ lakehouse_scan_analyze_next_tuple(TableScanDesc scan, double *liverows,
 	 */
 	while (lscan->analyze_rows_to_skip > 0)
 	{
-		if (lscan->batch_valid && !lscan->v3_has_tombstone &&
+		if (lscan->source.valid && !lscan->v3_has_tombstone &&
 			(lscan->entry == NULL || lscan->entry->n_tomb_files == 0))
 		{
-			uint64		avail = lscan->batch.live_count - lscan->batch_cursor;
+			uint64		avail = lscan->source.batch.live_count - lscan->batch_cursor;
 
 			if (avail == 0)
 			{
 				/* batch exhausted: let getnextslot open the next one */
-				lscan->batch_valid = false;
+				lscan->source.valid = false;
 			}
 			else
 			{
@@ -6907,8 +6770,8 @@ lakehouse_scan_analyze_next_tuple(TableScanDesc scan, double *liverows,
 
 				lscan->batch_cursor += take;
 				lscan->analyze_rows_to_skip -= take;
-				if (lscan->batch_cursor >= lscan->batch.live_count)
-					lscan->batch_valid = false;
+				if (lscan->batch_cursor >= lscan->source.batch.live_count)
+					lscan->source.valid = false;
 				continue;
 			}
 		}
