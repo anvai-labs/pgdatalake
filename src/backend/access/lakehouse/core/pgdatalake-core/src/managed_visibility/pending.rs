@@ -8,7 +8,7 @@ use crate::{
         publication::{AuthorizedPublication, PublicationLookup},
         rest::RestError,
     },
-    publication_worker::MAX_PUBLICATION_MEMBERS,
+    publication_claim::MAX_PUBLICATION_MEMBERS,
     read_binding::{checked_endpoint, ScopedReadRoot},
     storage::S3Options,
 };

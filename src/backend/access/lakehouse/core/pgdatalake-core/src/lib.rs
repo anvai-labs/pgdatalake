@@ -36,6 +36,8 @@ pub mod manifest;
 pub mod parquet;
 mod physical_type;
 #[cfg(feature = "host-integration")]
+mod publication_claim;
+#[cfg(feature = "host-integration")]
 pub mod publication_credentials;
 #[cfg(feature = "host-integration")]
 pub mod publication_transport;
