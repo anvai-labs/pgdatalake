@@ -45,6 +45,7 @@
 #include "lakehouse_fdw.h"
 #include "lakehouse_tableam.h"
 #include "read_planning.h"
+#include "scan_report.h"
 #include "scan_helper_admission.h"
 
 static set_rel_pathlist_hook_type prev_set_rel_pathlist_hook = NULL;
@@ -1070,9 +1071,7 @@ lakehouse_managed_explain_custom_scan(CustomScanState *node,
 									  ExplainState *es)
 {
 	LakehouseManagedScanState *state = (LakehouseManagedScanState *) node;
-	uint64		tasks = 0;
-	uint64		files_examined = 0;
-	uint64		files_pruned = 0;
+	LakehouseScanReport report = {0};
 	int			projected = 0;
 
 	if (es->analyze && es->verbose)
@@ -1086,13 +1085,27 @@ lakehouse_managed_explain_custom_scan(CustomScanState *node,
 		ExplainPropertyText(state->cut_candidate
 							? "Lakehouse Cut Pruning Candidate" : "Lakehouse Pushdown",
 							state->pred_json, es);
-	if (state->projection_attrs != NIL)
-		ExplainPropertyInteger(state->cut_candidate ? "Lakehouse Cut Projection Candidate Columns" :
-							   "Lakehouse Projected Columns", NULL,
+
+	/*
+	 * A managed cut settles its projection only at the certified pin, where
+	 * it may widen the plan's list or drop it: the list is a candidate, and
+	 * its names need not be the columns read.  A cut prints its own candidate
+	 * and applied counts instead of the shared line.
+	 */
+	if (!state->cut_candidate)
+		ExplainPropertyText("Lakehouse Projection",
+							lakehouse_scan_report_projection(RelationGetDescr(node->ss.ss_currentRelation),
+															 state->projection_attrs),
+							es);
+	else if (state->projection_attrs != NIL)
+		ExplainPropertyInteger("Lakehouse Cut Projection Candidate Columns", NULL,
 							   list_length(state->projection_attrs), es);
 	if (es->analyze && state->scan != NULL)
 	{
 		bool		applied;
+		uint64		tasks = 0;
+		uint64		files_examined = 0;
+		uint64		files_pruned = 0;
 
 		applied = lakehouse_managed_scan_explain_stats(state->scan, &tasks,
 													   &files_examined, &files_pruned, &projected);
@@ -1100,23 +1113,24 @@ lakehouse_managed_explain_custom_scan(CustomScanState *node,
 			ExplainPropertyInteger("Lakehouse Cut Projected Columns Applied", NULL, projected, es);
 		if (state->cut_candidate)
 			ExplainPropertyBool("Lakehouse Cut Pruning Applied", applied, es);
-		ExplainPropertyInteger("Lakehouse Scan Tasks", NULL, (int64) tasks, es);
-		ExplainPropertyInteger("Lakehouse Files Examined", NULL,
-							   (int64) files_examined, es);
-		ExplainPropertyInteger("Lakehouse Files Pruned", NULL,
-							   (int64) files_pruned, es);
+
+		/*
+		 * The files and the tasks, then the join filter's lines: one
+		 * vocabulary, printed by the module both faces ask.
+		 */
+		report.files_examined = files_examined;
+		report.files_pruned = files_pruned;
+		report.tasks = tasks;
+		lakehouse_scan_report_explain_plan(&report, es);
 		if (state->join.join_deps != NIL)
 		{
-			ExplainPropertyUInteger("Iceberg observed join keys", NULL,
-									state->join.observed_build_keys, es);
-			ExplainPropertyBool("Iceberg completed join bound",
-								state->join.join_bound_active, es);
-			ExplainPropertyUInteger("Iceberg files skipped by join", NULL,
-									state->join.join_files_skipped, es);
-			ExplainPropertyBool("Iceberg retried empty bound probe",
-								state->join.join_retried_unpruned, es);
+			report.join = true;
+			report.join_keys_observed = state->join.observed_build_keys;
+			report.join_bound_completed = state->join.join_bound_active;
+			report.join_files_skipped = state->join.join_files_skipped;
+			report.join_empty_probe_retried = state->join.join_retried_unpruned;
+			lakehouse_scan_report_explain_join(&report, es);
 		}
-
 	}
 }
 

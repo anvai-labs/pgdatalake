@@ -25,5 +25,6 @@ reader_scope.c
 lakehouse_rowcodec.c
 fdw_modify.c
 fdw_join_guard.c
+scan_report.c
 read_planning.c
 type_matrix.c

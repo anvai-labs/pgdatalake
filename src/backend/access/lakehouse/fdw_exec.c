@@ -41,6 +41,7 @@
 #include "port/atomics.h"
 
 #include "lakehouse_fdw.h"
+#include "scan_report.h"
 
 #ifndef LAKEHOUSE_STOCK_FDW
 #include "lakehouse_tableam.h"
@@ -739,24 +740,33 @@ void
 lakehouse_ExplainForeignScan(ForeignScanState *node, ExplainState *es)
 {
 	LakehouseExecState *state = (LakehouseExecState *) node->fdw_state;
+	ForeignScan *fscan = (ForeignScan *) node->ss.ps.plan;
+	LakehouseScanReport report = {0};
 	uint64		rows = 0;
 
 	if (state == NULL)
 		return;
 	if (es->analyze && !state->count_exec)
 	{
-		ExplainPropertyUInteger("Iceberg rescan calls", NULL, state->rescan_calls, es);
-		ExplainPropertyUInteger("Iceberg row groups examined", NULL, state->groups_considered, es);
-		ExplainPropertyUInteger("Iceberg row groups pruned", NULL, state->groups_pruned, es);
+		/* The scan's own counts and the join filter's lines: one vocabulary. */
+		report.counts_rescans = true;
+		report.rescan_calls = state->rescan_calls;
+		report.counts_row_groups = true;
+		report.row_groups_examined = state->groups_considered;
+		report.row_groups_pruned = state->groups_pruned;
+		lakehouse_scan_report_explain_counts(&report, es);
 		if (state->exact_schema_changed)
 			ExplainPropertyBool("Lakehouse exact-scan schema changed", true, es);
 		if (state->join.join_deps != NIL)
 		{
-			ExplainPropertyBool("Iceberg retried empty bound probe", state->empty_probe_retried, es);
-			ExplainPropertyUInteger("Iceberg observed join keys", NULL, state->join.observed_build_keys, es);
-			ExplainPropertyBool("Iceberg completed join bound", state->join.join_bound_active, es);
-			ExplainPropertyUInteger("Iceberg sparse projection checks", NULL, state->join.join_projection_checks, es);
-			ExplainPropertyUInteger("Iceberg files skipped by join", NULL, state->join.join_files_skipped, es);
+			report.join = true;
+			report.join_keys_observed = state->join.observed_build_keys;
+			report.join_bound_completed = state->join.join_bound_active;
+			report.join_files_skipped = state->join.join_files_skipped;
+			report.join_empty_probe_retried = state->empty_probe_retried;
+			report.counts_join_projection_checks = true;
+			report.join_projection_checks = state->join.join_projection_checks;
+			lakehouse_scan_report_explain_join(&report, es);
 		}
 	}
 	if (es->analyze && state->file_open.peak_grant > 0 &&
@@ -788,18 +798,14 @@ lakehouse_ExplainForeignScan(ForeignScanState *node, ExplainState *es)
 						: state->opts.table, es);
 	ExplainPropertyText("Lakehouse endpoint", state->opts.endpoint, es);
 	{
-		uint64		before =
-			pg_datalake_scan_files_before_pruning(state->session);
+		uint64		before = pg_datalake_scan_files_before_pruning(state->session);
 		uint64		after = pg_datalake_scan_files_after_pruning(state->session);
 
-		ExplainPropertyInteger("Iceberg files examined", NULL,
-							   (int64) before, es);
-		if (after < before)
-			ExplainPropertyInteger("Iceberg files pruned", NULL,
-								   (int64) (before - after), es);
+		report.files_examined = before;
+		report.files_pruned = after < before ? before - after : 0;
+		report.tasks = state->task_count;
+		lakehouse_scan_report_explain_plan(&report, es);
 	}
-	ExplainPropertyInteger("Iceberg scan tasks", NULL,
-						   (int64) state->task_count, es);
 	if (es->analyze)
 	{
 		FileOpenStats file_open = pg_datalake_scan_file_open_stats(state->session);
@@ -836,9 +842,12 @@ lakehouse_ExplainForeignScan(ForeignScanState *node, ExplainState *es)
 							"Intervals may overlap.",
 							es);
 	}
-	ExplainPropertyText("Projection", state->projection_csv[0]
-						? state->projection_csv : "(all columns)", es);
-	ExplainPropertyText("Pushdown", "projection only; quals evaluated locally (M1)",
+	ExplainPropertyText("Lakehouse Projection",
+						lakehouse_scan_report_projection(RelationGetDescr(node->ss.ss_currentRelation),
+														 list_length(fscan->fdw_private) >= 3 ?
+														 lthird(fscan->fdw_private) : NIL),
+						es);
+	ExplainPropertyText("Lakehouse Pushdown", "projection only; quals evaluated locally (M1)",
 						es);
 }
 

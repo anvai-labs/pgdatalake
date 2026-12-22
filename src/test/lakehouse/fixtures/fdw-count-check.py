@@ -160,7 +160,7 @@ def check_aggregate_projection(db, pin):
     plan = json.loads(sql(db, f"EXPLAIN (ANALYZE, TIMING OFF, FORMAT JSON) {query}"))[0]["Plan"]
     scan = plan["Plans"][0]
     assert scan["Node Type"] == "Foreign Scan" and scan["Actual Rows"] == 3, scan
-    assert json.loads(scan["Projection"]) == ["id"], scan
+    assert json.loads(scan["Lakehouse Projection"].rsplit(" (", 1)[0]) == ["id"], scan
     rows = sql(db, f"""
         {query};
         SELECT sum(id) FROM wide_rows WHERE seq IN (2, 4);

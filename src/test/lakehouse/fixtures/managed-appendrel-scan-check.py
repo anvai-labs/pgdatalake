@@ -135,15 +135,15 @@ def main():
             scans = member_scans(text)
             assert scans == {"m_web": MANAGED, "m_cat": MANAGED}, text
             assert "Append" in text and "Subquery Scan" not in text, text
-            assert text.count("Lakehouse Projected Columns") == 2, text
+            assert text.count("Lakehouse Projection:") == 2, text
             assert text.count("Lakehouse Pushdown") == 2, text
             got = sorted(sql(name, m_union).split())
             assert got == sorted(sql(name, f_union).split()), "UNION ALL rows"
             assert len(got) == 500, len(got)
             analyzed = sql(name, "SET max_parallel_workers_per_gather = 0; "
                                  "EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF) " + m_union)
-            files = [int(x) for x in re.findall(r"Lakehouse Scan Tasks: (\d+)", analyzed)]
-            pruned = [int(x) for x in re.findall(r"Lakehouse Files Pruned: (\d+)", analyzed)]
+            files = [int(x) for x in re.findall(r"Iceberg scan tasks: (\d+)", analyzed)]
+            pruned = [int(x) for x in re.findall(r"Iceberg files pruned: (\d+)", analyzed)]
             assert files == [1, 1] and pruned == [3, 3], analyzed
 
             # Parallel settings still give no member a parallel-aware path.

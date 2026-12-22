@@ -2,7 +2,7 @@ import json
 import unittest
 import uuid
 from datetime import UTC, datetime, timedelta
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 import q35_emit as e
 
@@ -260,6 +260,20 @@ class HostComparison(unittest.TestCase):
             with self.subTest(change=change), self.assertRaises(ValueError):
                 compare.compare(log, bad, dict(deepcopy(bad), host="dataserver3"))
 
+        # A plan recorded after both faces took one EXPLAIN report names the
+        # projection line `Lakehouse Projection` (the names, then the count);
+        # one recorded before it keeps `Projection`.  Both are read.
+        renamed = deepcopy(lan)
+        for pairs in renamed["pairs"].values():
+            for arm in pairs["arms"].values():
+                for phase in ("plan", "analyzed"):
+                    for recorded in arm[phase]["scans"]:
+                        if "Projection" in recorded:
+                            recorded["Lakehouse Projection"] = (
+                                f'{recorded["Projection"]} ({len(json.loads(recorded["Projection"]))} columns)')
+                            del recorded["Projection"]
+        compare.compare(log, renamed, dict(deepcopy(renamed), host="dataserver3"))
+
         reordered = list(reversed(lan["pairs"]["wide"]["arms"]["few"]["plan"]["scans"]))
         for path, value in [
             (("layouts", "wide_few", "group_rows"), [e.q.ROWS]),
@@ -314,3 +328,25 @@ class HostComparison(unittest.TestCase):
         remote["pairs"]["narrow"]["arms"]["few"]["samples"][2]["sha256"] = "f" * 64
         with self.assertRaises(ValueError):
             compare.compare(log, lan, remote)
+
+
+class LayoutReader(unittest.TestCase):
+    def test_projection_is_read_under_either_name_and_only_a_trailing_count_is_cut(self):
+        import q35_layouts as layouts
+
+        names = ["d_date (x", "d_year"]
+        base = {"table": "date_dim", "Iceberg scan tasks": 1, "Iceberg files examined": 1,
+                "Iceberg row groups examined": 1, "Iceberg row groups pruned": 0,
+                "Iceberg rescan calls": 0, "Actual Loops": 1,
+                "Actual Rows": layouts.DIMENSION_ROWS["date_dim"]}
+        # The pinned columns of the table are replaced for this check only.
+        with patch.dict(layouts.pinned.TPCDS_PULLUP_COLUMNS, {"date_dim": tuple(names)}):
+            for key, value in (("Projection", json.dumps(names)),
+                               ("Lakehouse Projection", f"{json.dumps(names)} (2 columns)")):
+                with self.subTest(key=key):
+                    layouts.check_scans({"scans": [dict(base, **{key: value})]}, 1, 1)
+            # A name that is not pinned is still refused, under either name.
+            other = json.dumps(["d_date (x", "d_other"])
+            for key, value in (("Projection", other), ("Lakehouse Projection", f"{other} (2 columns)")):
+                with self.subTest(key=key, refused=True), self.assertRaises(ValueError):
+                    layouts.check_scans({"scans": [dict(base, **{key: value})]}, 1, 1)

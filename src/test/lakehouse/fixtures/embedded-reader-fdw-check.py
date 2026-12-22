@@ -697,7 +697,7 @@ def check_cut_pruning(db, role, template, requests, pin):
         return scan
 
     scan = candidate(sql(db, role + explain + query))
-    assert scan["Lakehouse Cut Pruning Applied"] and scan["Lakehouse Files Pruned"] == len(excluded), scan
+    assert scan["Lakehouse Cut Pruning Applied"] and scan["Iceberg files pruned"] == len(excluded), scan
     # A delete-bearing cut admits the predicate and keeps a full-width reader.
     last_column = "SELECT grp FROM {} WHERE grp BETWEEN 20 AND 30 ORDER BY grp"
     narrow = candidate(sql(db, role + explain + last_column.format("managed")))
@@ -730,7 +730,7 @@ def check_cut_pruning(db, role, template, requests, pin):
         run("EXECUTE fixed")
         run("SET lakehouse.rowgroup_pruning=off")
         scan = candidate("\n".join(run(explain + "EXECUTE fixed")))
-        assert not scan["Lakehouse Cut Pruning Applied"] and scan["Lakehouse Files Pruned"] == 0, scan
+        assert not scan["Lakehouse Cut Pruning Applied"] and "Iceberg files pruned" not in scan, scan
         assert run("EXECUTE fixed") == ["3", "3", "4", "5", "6", "7"]
         run("SET lakehouse.rowgroup_pruning=on")
         run("PREPARE param(bigint) AS SELECT id FROM managed WHERE grp=$1 ORDER BY id")

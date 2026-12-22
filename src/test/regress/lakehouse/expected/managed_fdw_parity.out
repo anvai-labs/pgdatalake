@@ -378,7 +378,7 @@ SELECT * FROM parity_cow WHERE id = 1;
  Custom Scan (LakehouseManagedScan) on parity_cow  (cost=0.00..10.12 rows=5 width=44)
    Filter: (id = 1)
    Lakehouse Pushdown: {"and":[{"op":"eq","field":"id","value":1}]}
-   Lakehouse Projected Columns: 3
+   Lakehouse Projection: ["id","grp","val"] (3 columns)
 (4 rows)
 
 EXPLAIN (COSTS OFF)
@@ -388,7 +388,7 @@ SELECT id FROM parity_cow WHERE id > 5;
  Custom Scan (LakehouseManagedScan) on parity_cow
    Filter: (id > 5)
    Lakehouse Pushdown: {"and":[{"op":"gt","field":"id","value":5}]}
-   Lakehouse Projected Columns: 1
+   Lakehouse Projection: ["id"] (1 column)
 (4 rows)
 
 -- Staged tables: no session, so no CustomScan (no false pushdown line).

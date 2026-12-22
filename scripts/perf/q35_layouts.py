@@ -196,7 +196,8 @@ def plan_summary(plans, analyze):
             and (not analyze or all(n.get("Actual Loops") == 1 for n in scans)), "unexpected Q35 plan")
     pinned.check_q35_pullup(plan["Plan"], "on")
     fields = ("Iceberg scan tasks", "Iceberg files examined", "Iceberg row groups examined",
-              "Iceberg row groups pruned", "Iceberg rescan calls", "Projection", "Actual Rows", "Actual Loops")
+              "Iceberg row groups pruned", "Iceberg rescan calls", "Projection", "Lakehouse Projection",
+              "Actual Rows", "Actual Loops")
     result = {"tree": plan_tree(plan["Plan"]),
               "scans": [{"table": n["Relation Name"], "alias": n["Alias"], **{k: n[k] for k in fields if k in n}}
                         for n in scans]}
@@ -299,7 +300,11 @@ def check_scans(plan, files, groups):
                 and scan["Iceberg scan tasks"] <= scan["Iceberg row groups examined"]
                 and scan["Iceberg row groups pruned"] < scan["Iceberg row groups examined"],
                 "missing, empty or repeated scan")
-        projection = json.loads(scan.get("Projection", "null"))
+        # "Projection" in a plan recorded before the one report, "Lakehouse Projection"
+        # (the names, then " (N columns)") in one recorded after it.  Only that trailing
+        # count is cut: a column name may hold " (" too.
+        projection = json.loads(re.sub(r" \(\d+ columns?\)$", "",
+                                       scan.get("Projection", scan.get("Lakehouse Projection", "null"))))
         require(isinstance(projection, list)
                 and sorted(projection) == sorted(pinned.TPCDS_PULLUP_COLUMNS[scan["table"]]),
                 "unexpected projection")
