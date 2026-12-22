@@ -1721,10 +1721,25 @@ interrupt probe. Require the following observations.
   backend's main thread and at most two permits for its peer. The peer
   can take three again after exit.
 
-This qualifies the numeric loopback fixture only. Hostname resolution,
-forks with suspended scans, ongoing authorization, memory admission and
-SQL result parity need their own evidence. Managed and foreign scans
-still start no CPU helpers.
+For the private row-identity check, pin two 2,051-row files once. Apply
+v2 position deletes that leave five rows per file, including physical
+positions 2,047 and 2,048. Save each serial
+[synthetic TID](../../../src/backend/access/lakehouse/lakehouse_tid.h),
+rewind the same session and compare the ordered helper TIDs. Require a
+sparse selection in a later batch. Use the batch-local live index for the
+score column and add the batch start for the file position. The stored
+score must equal the decoded file number times 2,051 plus the decoded
+position. In each file the boundary pair must occupy offsets 2,048 and
+1 on successive blocks. The initial count-only control returned ten
+survivors where the probe expects four boundary hits. Dropping the
+batch start or substituting a dense ordinal for the sparse index each
+failed the serial comparison in a separate negative control.
+
+TableAM slot construction, conversion fallback and pending transaction
+changes remain untested here. This qualifies the numeric loopback fixture
+only. Hostname resolution, forks with suspended scans, ongoing
+authorization, memory admission and SQL result parity need their own
+evidence. Managed and foreign scans still start no CPU helpers.
 
 ### Queue width and first demand (S4r)
 
@@ -1954,6 +1969,24 @@ and deletes, including the final pull for EOF or cancellation. The
 holds a projected column across cursor close and checks that the private
 column has already dropped at the EOF pull. This removes one source of
 overlap. Decoded input and decoder scratch still need separate bounds.
+
+### Fund selected row runs on a helper (S4y)
+
+When row-group pruning builds the [file position map](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/parquet/row_positions.rs),
+a funded helper counts adjacent nonempty selected ranges as one run.
+Validate the file and group row counts, check the layout of the run
+deque and debit local execution credit before allocating it. Empty
+selections cost zero. Other readers keep a single pass over the groups.
+
+Keep the debit until the deque drops, including when the last run has
+been popped. The cursor test splits one physical batch across a gap,
+checks absolute positions after deletes, and uses the pending tail
+without another decoder pull. One byte short refuses the two runs.
+Exact funding returns on EOF, early discard or terminal decode error.
+
+This covers the deque's requested storage only. The group index list,
+Arrow backing shared by slices, decoder scratch and plan storage still
+need independent bounds. Real budgeted helper plans remain ineligible.
 
 ### Decision evidence
 
