@@ -23,11 +23,15 @@
 # The lag goes in postgresql.conf, NOT on the command line: a -c setting
 # outranks the configuration files, so no reload could change it.
 #   echo "lakehouse.publish_max_lag = 600" >> "$PGDATA/postgresql.conf"
+#   echo "lakehouse.publish_max_delay = 300" >> "$PGDATA/postgresql.conf"
+# (the worker sleeps the shorter of the two, and with the long delay no
+# staged table is due before the reload; the reload lowers the delay to 5 s
+# with the lag, so the tables are due soon after it)
 #   pg_ctl ... -l "$SERVER_LOG" -o "-c shared_preload_libraries=lakehouse \
 #                    -c lakehouse.publisher_enabled=on \
 #                    -c lakehouse.publish_database=$PGDATABASE"
-# The fixture changes lakehouse.publish_max_lag with ALTER SYSTEM and resets
-# it before it exits, pass or fail. Re-runnable: cleans up first.
+# The fixture changes lakehouse.publish_max_lag and lakehouse.publish_max_delay
+# with ALTER SYSTEM and resets them before it exits, pass or fail. Re-runnable: cleans up first.
 set -eu
 
 PGHOST=${PGHOST:-localhost}
@@ -108,10 +112,12 @@ psql_val() {
 }
 set_lag() {
     psql_run -q -c "ALTER SYSTEM SET lakehouse.publish_max_lag = $1"
+    psql_run -q -c "ALTER SYSTEM SET lakehouse.publish_max_delay = 5"
     psql_run -q -c "SELECT pg_reload_conf()" >/dev/null
 }
 reset_lag() {
     psql_run -q -c "ALTER SYSTEM RESET lakehouse.publish_max_lag" || true
+    psql_run -q -c "ALTER SYSTEM RESET lakehouse.publish_max_delay" || true
     psql_run -q -c "SELECT pg_reload_conf()" >/dev/null || true
 }
 CAUSE_FILE=$(mktemp)
@@ -127,6 +133,8 @@ psql_run -q -c "CREATE EXTENSION IF NOT EXISTS lakehouse"
 reset_lag
 LAG=$(psql_val "SHOW lakehouse.publish_max_lag")
 [ "$LAG" = "10min" ] || { echo "FAIL: the server must start with lakehouse.publish_max_lag=600, it shows $LAG"; exit 1; }
+[ "$(psql_val "SHOW lakehouse.publish_max_delay")" = "5min" ] \
+    || { echo "FAIL: the server must start with lakehouse.publish_max_delay=300"; exit 1; }
 [ "$(psql_val "SELECT source FROM pg_settings WHERE name = 'lakehouse.publish_max_lag'")" = "configuration file" ] \
     || { echo "FAIL: lakehouse.publish_max_lag must come from postgresql.conf, a command-line value cannot be reloaded"; exit 1; }
 

@@ -419,7 +419,7 @@ jobs:
           export PGHOST="$SCOPE_PGHOST" PGPORT=52596
           mkdir -m 700 "$SCOPE_PGHOST"
           initdb -D "$SCOPE_PGHOST/data" -A trust -U "$PGUSER" --no-locale
-          pg_ctl -D "$SCOPE_PGHOST/data" -l "$SCOPE_PGHOST/server.log" -o "-k $SCOPE_PGHOST -p $PGPORT -c listen_addresses='' -c shared_preload_libraries=lakehouse -c lakehouse.publisher_enabled=on -c lakehouse.publish_max_lag=2 -c lakehouse.publish_database=postgres" -w start
+          pg_ctl -D "$SCOPE_PGHOST/data" -l "$SCOPE_PGHOST/server.log" -o "-k $SCOPE_PGHOST -p $PGPORT -c listen_addresses='' -c shared_preload_libraries=lakehouse -c lakehouse.publisher_enabled=on -c lakehouse.publish_max_lag=2 -c lakehouse.publish_max_delay=5 -c lakehouse.publish_database=postgres" -w start
           SERVER_LOG="$SCOPE_PGHOST/server.log" sh src/test/lakehouse/fixtures/publisher-scope-check.sh
           pg_ctl -D "$SCOPE_PGHOST/data" -m fast -w stop
           # publisher reload, order, failure cause and sleep floor: its own
@@ -430,9 +430,19 @@ jobs:
           initdb -D "$RELOAD_PGHOST/data" -A trust -U "$PGUSER" --no-locale
           # in the file, not -c: a command-line value outranks every reload
           echo "lakehouse.publish_max_lag = 600" >> "$RELOAD_PGHOST/data/postgresql.conf"
+          echo "lakehouse.publish_max_delay = 300" >> "$RELOAD_PGHOST/data/postgresql.conf"
           pg_ctl -D "$RELOAD_PGHOST/data" -l "$RELOAD_PGHOST/server.log" -o "-k $RELOAD_PGHOST -p $PGPORT -c listen_addresses='' -c shared_preload_libraries=lakehouse -c lakehouse.publisher_enabled=on -c lakehouse.publish_database=postgres" -w start
           SERVER_LOG="$RELOAD_PGHOST/server.log" sh src/test/lakehouse/fixtures/publisher-reload-check.sh
           pg_ctl -D "$RELOAD_PGHOST/data" -m fast -w stop
+          # publication scheduler (module 04c): age rule, size rule, manual publish
+          export DEADLINE_PGHOST="$RUNNER_TEMP/deadline-smoke"
+          export PGHOST="$DEADLINE_PGHOST" PGPORT=52601
+          mkdir -m 700 "$DEADLINE_PGHOST"
+          initdb -D "$DEADLINE_PGHOST/data" -A trust -U "$PGUSER" --no-locale
+          printf '%s\n' "lakehouse.publish_max_lag = 30" "lakehouse.publish_max_delay = 5" >> "$DEADLINE_PGHOST/data/postgresql.conf"
+          pg_ctl -D "$DEADLINE_PGHOST/data" -l "$DEADLINE_PGHOST/server.log" -o "-k $DEADLINE_PGHOST -p $PGPORT -c listen_addresses='' -c shared_preload_libraries=lakehouse -c lakehouse.publisher_enabled=on -c lakehouse.publish_database=postgres" -w start
+          sh src/test/lakehouse/fixtures/publisher-deadline-check.sh
+          pg_ctl -D "$DEADLINE_PGHOST/data" -m fast -w stop
           # a standby session cannot register the publisher (04b, 06i's hold)
           mkdir -m 700 "$RUNNER_TEMP/standby-smoke"
           sh src/test/lakehouse/fixtures/publisher-standby-check.sh "$RUNNER_TEMP/standby-smoke" 52597
@@ -577,6 +587,7 @@ jobs:
             ${{ runner.temp }}/scoped-smoke/server.log
             ${{ runner.temp }}/scope-smoke/server.log
             ${{ runner.temp }}/reload-smoke/server.log
+            ${{ runner.temp }}/deadline-smoke/server.log
           if-no-files-found: ignore
           retention-days: 7
 

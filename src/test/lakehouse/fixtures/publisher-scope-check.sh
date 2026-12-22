@@ -34,6 +34,7 @@
 #   pg_ctl ... -o "-c shared_preload_libraries=lakehouse \
 #                    -c lakehouse.publisher_enabled=on \
 #                    -c lakehouse.publish_max_lag=2 \
+#                    -c lakehouse.publish_max_delay=5 \
 #                    -c lakehouse.publish_database=$PGDATABASE"
 # The extension is created here (the server may be a fresh cluster).
 # Optional: SERVER_LOG=<postmaster log> also asserts the orphan never produced

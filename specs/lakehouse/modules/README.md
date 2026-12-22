@@ -31,6 +31,7 @@ discoverability): [catalog definition and admission](01a-catalog-contract.md) (0
 [client receipts](03a-client-receipts.md) (03),
 [scoped send admission](04b-scoped-send-admission.md) (04),
 [publisher recovery](04a-publisher-recovery.md) (04),
+[publication scheduler](04c-publication-scheduler.md) (04),
 [FDW direct writes — opt-in append band](05b-fdw-direct-writes.md) (05/06),
 [FDW bounded staging — implemented](05c-fdw-bounded-staging.md) (05/07),
 [Anvai Lake I/O transition and switch gates](06e-lake-io-transition.md) (01/02/06/08),
