@@ -119,7 +119,7 @@ flowchart TB
   end
   subgraph K["Contracts and ports"]
     CT["pins, ScanUnit, receipts, refusals, capabilities, expression subset"]
-    PT["Authority, Admission, Cancel, ObjectIo, Spawn, Isolate, Meter"]
+    PT["Authority, Admission, Cancel, ObjectIo, Spawn, Meter; Isolate for the Frame"]
   end
   PG --> CAPI --> R
   CAPI --> CP
@@ -245,9 +245,9 @@ Letters there remain valid.
 | 1 | This spec, 00, 06a, 06e, 06g and 01k amendments, the embedded benchmark specification ([06f](06f-portable-planning.md#embedded-demonstration-contract)), and ProximaDB ADR proposals below | None | Reviewed decisions for F1, F2, F5 |
 | 2 | Baselines before refactoring: Python against DuckDB ([06f](06f-portable-planning.md#embedded-demonstration-contract)), the PostgreSQL SF10 rig, the ProximaDB native path. Record build size and compile time of the Reader profile. | None | Retained samples and build hashes, with [RULES §10.1](../RULES.md#101-benchmark-cost-reporting-2026-12-15) cost receipts |
 | 3 | Contracts crate: pins, refusals, capabilities, ScanUnit, expression subset. Fixture files for every vector below. `anvai-io-plan` already exists. | 1 | A dependency-graph check forbids host, Arrow-major or I/O dependencies |
-| 4 | Ports: Admission (generalizing `ReaderAdmission`, with the 21a ledger as one implementation, per decision 3), Authority, Cancel, ObjectIo, Spawn, Isolate, Meter | 1, 3 | Each host implements the ports it uses and passes the F5 and F6 vectors |
-| 5 | Reader and Writer crates, Writer separated from commit preparation, compatibility re-exports in pgdatalake-core | 3, 4 | Separate locked graphs per host, 02d oracle on each, and the F2 acceptance vectors below |
-| 6 | Frame crate F3, F4, F7, F8, F10, `run_partition`, Python Frame | 5 | The F3, F4, F7, F8, F10 and Coverage acceptance vectors below; the 06h F9 vector gates Frame `write` in 8F |
+| 4 | Ports: Admission (generalizing `ReaderAdmission`, with the 21a ledger as one implementation, per decision 3), Authority, Cancel, ObjectIo, Spawn, Meter | 1, 3 | Embedded Rust and PostgreSQL implement the ports they use and pass the F5 and F6 vectors. ProximaDB follows in its own pull requests. |
+| 5 | Reader and Writer crates, Writer separated from commit preparation, compatibility re-exports in pgdatalake-core | 3, 4 | Separate locked graphs and the 02d oracle for embedded Rust and PostgreSQL, and the F2 acceptance vectors below in embedded Rust |
+| 6 | Frame crate F3, F4, F7, F8, F10, the `Isolate` port, `run_partition`, Python Frame | 5 | The F3, F4, F7, F8, F10 and Coverage acceptance vectors below; the 06h F9 vector gates Frame `write` in 8F |
 | 7 | Reader performance comparison before and after extraction, kept as a CI ratchet | 2, 5 | No regression beyond noise on matched inputs, with RULES §10.1 cost receipts |
 | 8 | Reader release: versioned artifacts, Arrow-major matrix, C ABI with the Arrow C Stream export and import, the Python binding's `__arrow_c_stream__`, and qualification of every Reader consumer ([06a](06a-release-contract.md)). The Writer follows its own 06e track. | 7 | Reader release gate: the F1 vector through the released C ABI and Python binding (C Stream), and the F2, F5 and F6 vectors rerun on the released artifacts |
 | 8F | Frame release line: its own artifacts, receipts and qualification (06a). `write` and the F9 sink ship only once the Writer has its own release receipts ([06a](06a-release-contract.md), [06e](06e-lake-io-transition.md)) and the 06h F9 vector passes on the Writer's released artifacts; until then the Frame declines `write`. | 6, 8; the Writer track for `write` | Frame release gate |
@@ -258,7 +258,8 @@ Letters there remain valid.
 The vectors below are specifications today. Group 3 turns them into
 fixture files. Run each in Python, embedded Rust, the ProximaDB adapter and,
 for the items PostgreSQL uses (F2, F4, F5, F6, F9), the PostgreSQL host,
-on the same pinned input with deletes. Two oracles apply. PyIceberg plus
+on the same pinned input with deletes. Groups 4 and 5 need only the hosts
+their exits name. Two oracles apply. PyIceberg plus
 Arrow judges data. A recording sink, an append-only, durably flushed log
 of attempt ID, partition ID, idempotency key and outcome, judges action
 semantics.
@@ -338,10 +339,10 @@ records are private.
 | --- | --- | --- | --- | --- | --- |
 | Reader is a native reader, not an engine | 06h | ADR-102 D1 | positioning quotes the claim | no engine claim; hosted transform wording gated on hosted vectors | Proposed |
 | Crate layers and host ports | 06h, 06e | ADR-102 D2 | none until a hosted profile | commercial crates depend on OSS crates only | Proposed |
-| Arrow contract F1 | 06h | ADR-102 D3, TD-LAKEIO-2 | per-image receipt; no Rust-type crossing between majors | records the pinned revision with each image | Proposed |
-| ScanUnit F2 | 06h, 01k | ADR-102 D4 | reader pool consumes host-issued split tickets, never mints | coordinator consumes, never mints | Proposed |
+| Arrow contract F1 | 06h | ADR-102 D3, TD-LAKEIO-2 | per-image receipt; no Rust-type crossing between majors | records the pinned revision with each image | [Accepted 2026-12-22](#group-5-preparation-ports-and-module-order-2026-12-22) |
+| ScanUnit F2 | 06h, 01k | ADR-102 D4 | reader pool consumes host-issued split tickets, never mints | coordinator consumes, never mints | [Accepted 2026-12-22](#group-5-preparation-ports-and-module-order-2026-12-22) |
 | Expression subset F4 | 06h, 02g, 06g | TD-LAKEIO-5 | none | none | Proposed |
-| Admission port F5 | 06h, 21a, 02d, 01k | ADR-102 D8, TD-LAKEIO-4 | byte budget per cluster, separate from throughput | executor sizing from the budget plus untracked overhead | Proposed |
+| Admission port F5 | 06h, 21a, 02d, 01k | ADR-102 D8, TD-LAKEIO-4 | byte budget per cluster, separate from throughput | executor sizing from the budget plus untracked overhead | [Accepted 2026-12-22](#group-5-preparation-ports-and-module-order-2026-12-22) |
 | Runtime port F6 | 06h | TD-LAKEIO-4 | none | none | [Recorded object I/O](#f6-recorded-object-runtime-2026-12-21), [worker admission](#f6-worker-admission-and-progress-2026-12-21), host adoption pending |
 | Frame F3, F7, F8, F10 | 06h, 06g | TD-LAKEIO-5 | none; the PostgreSQL product runs no customer callbacks | hosted jobs a separate profile with its own receipts | Proposed |
 | Writer sink F9 | 06h, 05d, 07 | ADR-102 D2; ADR-097 D3 writer unchanged | none | none | Proposed |
@@ -373,6 +374,15 @@ counting once holds only after a reserved copy and a full drop of the
 Reader batch. F5 now allows otherwise a conservative double charge that
 the host's Admission port reports. The matching 01k change is in
 [its Superseded section](01k-execution-decision.md#superseded).
+
+**2026-12-22 · Three gates before the Reader crate.** Group 4 included
+`Isolate`, which only the Frame uses. It is now in Group 6. Group 5 asked
+every host for its ports, a locked graph and the 02d oracle before the
+crate could land. Embedded Rust and PostgreSQL now suffice, because
+ProximaDB pins a revision and qualifies it in its own repository. Group 5
+also asked every host for the F2 vectors. Embedded Rust runs them first,
+because PostgreSQL workers read the leader's plan export and execute no
+ScanUnit yet. The Reader release in Group 8 still needs all of them.
 
 Amendments to 06g, 01k, 06a and 06e are recorded in their own Superseded
 sections.
@@ -480,6 +490,187 @@ compile-time check ties them to the values here.
 
 Pins, refusals, capabilities, `ScanUnit` and the fixture files of Group 3
 remain open.
+
+## Group 5 preparation: ports and module order (2026-12-22)
+
+F1, F2 and F5 are accepted as written above. This section fixes the shapes
+that Groups 3 to 5 implement, so that the Reader can leave
+`pgdatalake-core` as the crate `anvai-io-reader`.
+
+Three gates change:
+
+* `Isolate` serves the Frame only. It moves from Group 4 to Group 6.
+* The Reader crate may land once the ports pass their vectors in embedded
+  Rust and in PostgreSQL. ProximaDB adopts them in its own pull requests
+  and keeps its own receipts.
+* PostgreSQL parallel workers keep reading the leader's plan export. The
+  first ScanUnit executor is the embedded Rust Reader. The PostgreSQL part
+  of the F2 vector stays open until its workers consume ScanUnits, and it
+  still blocks the Reader release in Group 8.
+
+### Module order
+
+A module may use the ones before it. Nothing points back.
+
+```text
+contracts, plan -> memory -> storage -> cache -> read root -> catalog
+  -> reuse -> parquet -> scan -> read binding -> published reader
+  -> host: ffi, session, scan helpers, statistics head, managed tables,
+     publication, writers
+```
+
+The read root is the checked way to open one object: its path rules,
+limits and errors, for a bound table and for a plain location. It knows no
+catalog and no scan plan. These upward references need no port, because
+code moves instead:
+
+* The catalog request meter moves from `reuse` to `catalog`.
+* Planning a retained table observation moves from `reuse` to `scan`.
+* The published inventory stores any serializable plan and names no type
+  of `scan`.
+* Admission of a published plan moves from the read binding to the
+  published reader.
+* `open_for` moves from `scan` to the read root. Reusing a statement's
+  open handle for a bound root stays in the read binding, above `reuse`.
+* The memory report that reads `cache` and `reuse` moves to the host.
+* Clearing the private ranges together with the block cache moves above
+  both, into `reuse`. The public path `cache::clear` stays in
+  `pgdatalake_core`.
+* The scan helpers build their own file batch. Parquet returns the parts
+  and calls a reservation step they pass in, which funds the row index
+  before it is filled.
+
+Host code in `reuse` and `memory` moves with the Reader and keeps its
+`host-integration` gate where it has one. The feature stays on by default
+in `pgdatalake-core`.
+
+### Internal ports
+
+These replace upward references. They are private to the Reader, and none
+of them is a public extension point.
+
+| Port | Owner | Contract |
+| --- | --- | --- |
+| `RangeLease` | storage | Answers whether a handle must read for itself, states the object's length and reads one range. It is `Send` and `Sync`: several threads may read through one lease, and the read future is `Send`. Dropping a pending read cancels it and lets a waiting reader take over. The host's live reuse switch is read at each exchange with the instance cache, never once when the lease is bound. |
+| `HandleScope` | storage | Ends with the last clone of a handle. In this order it removes the handle's entries from each cache, returns their credit with no cache lock held, flushes, and only then drops its leases. |
+| `ScopedEntries` | storage | One cache's part of that: forget a scope's entries and return the credit that funded them. |
+| `CreditOwner` | memory | Registers with the ledger owner, reserves credit and flushes releases. A process registers one constructor. The owner's address, its epoch, the pending releases and the budget switch belong to the backend thread. A helper thread never reaches the owner. |
+| Published address | reuse | A slot on the backend thread holds the host function that returns the current ledger owner. The host fills it when it attaches. |
+| Marker store | memory | The host passes the atomic store that commits a memory table. A host build without one does not compile. It never falls back to a plain write. |
+
+Credit returns to the ledger that granted it, whichever thread drops the
+last reference. No credit can be stranded on a helper today, because
+helpers do not start while the memory budget is on. A handle that a helper
+opens for itself also ends there, but nothing funded its entries. A test
+must pin which thread ends the statement's own handle before helpers and
+the budget may run together.
+
+Whether a helper may exchange data with the instance cache is a question
+of reuse and not of credit. The instance client decides it and
+`CreditOwner` does not.
+
+### ScanUnit v1
+
+The record lives in the contracts crate, which has no clock, digest or
+key. It follows the run input and signed release records
+([01d](01d-run-input-foundation.md)): strict JSON, and a tag over the
+exact bytes that were sent. Nobody re-encodes a unit in order to check it.
+
+A unit travels as two values, its JSON bytes and its tag. The tag covers
+the ASCII label `anvai-lake-io/scan-unit/v1`, one zero byte, and then those
+JSON bytes. The minting host chooses the tag algorithm. The JSON object has
+these members. All of them are required, and only `predicate` may be null.
+
+| Member | Type | Meaning |
+| --- | --- | --- |
+| `version` | number | 1 |
+| `audience` | string | The enrollment that may execute the unit |
+| `statement` | string | Statement or job ID |
+| `epoch` | decimal string | Attempt of that statement |
+| `partition` | decimal string | Stable partition ID within the statement |
+| `input` | object | One complete `RunInput`: table, snapshot, schema, metadata witness, grant generation, and `field_ids` as the projection in output order, which may be empty |
+| `predicate` | string or null | SHA-256 of the exact predicate evidence bytes, in lowercase hex |
+| `inventory` | string | SHA-256 of the ordered inventory, in lowercase hex |
+| `tasks` | decimal string | Number of tasks in that inventory |
+| `max_files`, `target_file_bytes` | decimal strings | The tile limits |
+| `start`, `end` | decimal strings | Half-open task interval |
+| `expires_at_ms` | decimal string | Expiry in Unix milliseconds |
+
+Decimal strings are canonical unsigned 64-bit integers. Unknown, duplicate
+and missing members refuse. So do a zero `max_files` and an interval that
+is empty, reversed or past `tasks`.
+
+The inventory digest covers the ASCII label
+`anvai-lake-io/scan-inventory/v1`, one zero byte, and then these values:
+
+1. The 16 bytes of the table UUID, the snapshot ID and the schema ID
+2. The number of data tasks, and for each in plan order its path, manifest
+   size and effective sequence number
+3. The number of delete files, and for each in plan order its path,
+   manifest size, effective sequence number, content offset and content
+   length
+
+A path is its UTF-8 byte length followed by its bytes. Every number is 8
+bytes, two's complement, most significant first. An absent offset, length
+or size is -1. The delete files are the plan's own list, taken from
+manifests. The digest does not say which rows or files they affect, since
+some of that is known only after they are read.
+
+Predicate evidence travels beside the unit, not inside it. An executor
+makes these checks in order, before it requests any data or delete file:
+
+1. The Authority port accepts the tag over the received bytes.
+2. The bytes decode as version 1, and `audience` is this executor.
+3. The Authority port confirms that `epoch` is the current attempt of
+   `statement`, that the unit has not expired and that the grant is live.
+   The host owns the clock, so an executor never compares the expiry with
+   its own.
+4. The evidence it received matches `predicate`, and none came when that
+   is null. Projection and evidence bind to the pinned schema.
+5. It holds an inventory it trusts: one exported by the same host, or one
+   it derives from `input` and the checked evidence. That inventory's
+   table, snapshot, schema and metadata witness equal those in `input`,
+   and its digest and task count equal those in the unit.
+6. `start` and `end` lie on the tile boundaries that the limits give for
+   that inventory.
+
+Before dispatch, the minting host refuses a set of units unless its
+intervals cover every task exactly once ([01k](01k-execution-decision.md)).
+Row order and the retry policy stay with the host.
+
+### Admission port
+
+The port extends `ReaderAdmission`. `new` and `funded` keep their meaning.
+A credit has one of three classes: `Output` for retained batches,
+`Execution` for buffers of a running read, and `Retention` for optional
+cached bytes.
+
+* **Reserve** names a class and a number of bytes. It answers at once,
+  with a credit or with a refusal that leaves nothing allocated.
+* **Shrink** offers back part of a credit once the exact size is known. It
+  never grows one, and it answers with the bytes returned, which may be
+  zero. PostgreSQL's ledger releases whole grants only, so a credit held
+  there keeps its full charge until release. That can refuse work that
+  would fit, and never admits too much.
+* **Release** happens once, when the last owner of the credit is dropped,
+  on any thread. For a batch that is the last of its buffers.
+* **Evict** asks a consumer to give back bytes it does not need. The
+  consumer answers with the bytes it released, which may be zero. Nobody
+  waits for it.
+
+`Output` stays in `ReaderAdmission`. In PostgreSQL the other two go to the
+[21a](21a-instance-ranges.md) ledger through `CreditOwner`. A helper thread
+spends credit that the backend thread reserved before it started.
+
+### Order of work
+
+1. Values and the read root move down, pins move to the contracts crate,
+   and the F1, F2, F5 and F6 vectors become fixture files.
+2. The internal ports replace the remaining upward references.
+3. The embedded Reader executes ScanUnits, and both hosts use the
+   admission port.
+4. The files move to `anvai-io-reader`. `pgdatalake_core` keeps the old
+   paths as re-exports. SQL and the C header do not change.
 
 ## Group 4 scoped S3 request accounting (2026-12-21)
 

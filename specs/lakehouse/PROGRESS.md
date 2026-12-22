@@ -1,5 +1,12 @@
 # Lakehouse progress and release gates
 
+## Reader crate, accepted design
+
+2026-12-22 · The F1, F2 and F5 designs are accepted.
+[06h Group 5 preparation](modules/06h-lake-io-frame.md#group-5-preparation-ports-and-module-order-2026-12-22)
+fixes the module order, the internal ports, the ScanUnit record and the
+admission port that lead to a separate Reader crate. This is design only.
+
 ## Contracts crate, first types
 
 2026-12-22 · [06h Group 3](modules/06h-lake-io-frame.md#group-3-contracts-crate-first-part-2026-12-22)
