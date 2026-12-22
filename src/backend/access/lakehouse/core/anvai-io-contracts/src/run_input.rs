@@ -312,31 +312,56 @@ fn decode<T: DeserializeOwned>(raw: &[u8]) -> Result<T, RunInputError> {
     Ok(parsed)
 }
 
-/// What a host asks for. `decode` applies every rule; a plain deserialize
-/// checks only the shape. The digest of the bytes is the host's to compute.
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct RequestWire {
-    version: u32,
-    #[serde(deserialize_with = "object")]
-    selection: Selection,
-    #[serde(deserialize_with = "named_objects")]
-    inputs: BTreeMap<String, RunInput>,
+/// The JSON before its rules are checked. These stay private, so that nobody
+/// can hold a request or record that skipped the rules. They bear the public
+/// names because `Debug` prints them.
+mod shape {
+    use super::{named_objects, object, BTreeMap, RunInput, Selection};
+    use serde::{Deserialize, Serialize};
+
+    #[derive(Debug, Deserialize)]
+    #[serde(deny_unknown_fields)]
+    pub(super) struct RequestWire {
+        pub version: u32,
+        #[serde(deserialize_with = "object")]
+        pub selection: Selection,
+        #[serde(deserialize_with = "named_objects")]
+        pub inputs: BTreeMap<String, RunInput>,
+    }
+
+    #[derive(Debug, Deserialize, Serialize)]
+    #[serde(deny_unknown_fields)]
+    pub(super) struct RecordWire {
+        pub version: u32,
+        pub installation: String,
+        pub run_id: String,
+        pub intent_sha256: String,
+        #[serde(deserialize_with = "object")]
+        pub selection: Selection,
+        #[serde(deserialize_with = "named_objects")]
+        pub inputs: BTreeMap<String, RunInput>,
+    }
 }
 
-/// The resolved identities of one run. `decode` applies every rule; a plain
-/// deserialize checks only the shape.
-#[derive(Debug, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-pub struct RecordWire {
-    version: u32,
-    installation: String,
-    run_id: String,
-    intent_sha256: String,
-    #[serde(deserialize_with = "object")]
-    selection: Selection,
-    #[serde(deserialize_with = "named_objects")]
-    inputs: BTreeMap<String, RunInput>,
+/// What a host asks for. Only `decode` builds one. The digest of the bytes is
+/// the host's to compute.
+pub struct RequestWire(shape::RequestWire);
+
+/// The resolved identities of one run. Only `decode` builds one.
+#[derive(Serialize)]
+#[serde(transparent)]
+pub struct RecordWire(shape::RecordWire);
+
+impl fmt::Debug for RequestWire {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
+impl fmt::Debug for RecordWire {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.0.fmt(f)
+    }
 }
 
 fn validate(
@@ -374,23 +399,23 @@ fn validate(
 
 impl RequestWire {
     pub fn decode(raw: &[u8]) -> Result<Self, RunInputError> {
-        let wire: Self = decode(raw)?;
+        let wire: shape::RequestWire = decode(raw)?;
         validate(wire.version, &wire.selection, &wire.inputs, false)?;
-        Ok(wire)
+        Ok(Self(wire))
     }
     #[must_use]
     pub fn selection(&self) -> &Selection {
-        &self.selection
+        &self.0.selection
     }
     #[must_use]
     pub fn inputs(&self) -> &BTreeMap<String, RunInput> {
-        &self.inputs
+        &self.0.inputs
     }
 }
 
 impl RecordWire {
     pub fn decode(raw: &[u8]) -> Result<Self, RunInputError> {
-        let wire: Self = decode(raw)?;
+        let wire: shape::RecordWire = decode(raw)?;
         validate(wire.version, &wire.selection, &wire.inputs, true)?;
         if !(nonblank(&wire.installation)
             && nonblank(&wire.run_id)
@@ -398,15 +423,15 @@ impl RecordWire {
         {
             return Err(RunInputError::InvalidWire);
         }
-        Ok(wire)
+        Ok(Self(wire))
     }
     #[must_use]
     pub fn selection(&self) -> &Selection {
-        &self.selection
+        &self.0.selection
     }
     #[must_use]
     pub fn inputs(&self) -> &BTreeMap<String, RunInput> {
-        &self.inputs
+        &self.0.inputs
     }
 
     /// Check every requested alias against one immutable publisher revision.
@@ -446,7 +471,9 @@ impl RecordWire {
     }
 
     /// Compare this record with what the supervisor holds. `intent_sha256` is
-    /// the digest the host computed over the exact bytes of `request`.
+    /// the SHA-256 of the exact request bytes, as 64 lowercase hex digits. The
+    /// caller computes it from those bytes and never takes it from the record
+    /// under test, because that would turn the check off.
     pub fn verify_assignment(
         &self,
         request: &RequestWire,
@@ -454,10 +481,10 @@ impl RecordWire {
         installation: &str,
         run_id: &str,
     ) -> Result<(), RunInputError> {
-        if self.installation != installation || self.run_id != run_id {
+        if self.0.installation != installation || self.0.run_id != run_id {
             return Err(RunInputError::RunKeyMismatch);
         }
-        if self.intent_sha256 != intent_sha256 {
+        if self.0.intent_sha256 != intent_sha256 {
             return Err(RunInputError::IntentMismatch);
         }
         let selector_matches = match (request.selection(), self.selection()) {

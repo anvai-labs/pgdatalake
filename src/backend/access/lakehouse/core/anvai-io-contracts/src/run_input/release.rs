@@ -24,11 +24,13 @@ pub struct ReleaseMember {
     pub metadata_identity: MetadataIdentity,
 }
 
-/// The manifest as published. `decode` checks its shape and `validate` its
-/// values, so a host can judge the record in between.
+/// The manifest as published. Only `decode` builds one, and it checks the shape.
+/// `validate` checks the values, so a host can judge the record in between.
+pub struct ReleaseWire(Shape);
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct ReleaseWire {
+struct Shape {
     version: u32,
     kind: String,
     publisher: String,
@@ -59,18 +61,19 @@ fn snapshot<'de, D: Deserializer<'de>>(de: D) -> Result<SnapshotPin, D::Error> {
 
 impl ReleaseWire {
     pub fn decode(raw: &[u8]) -> Result<Self, RunInputError> {
-        decode(raw)
+        decode(raw).map(Self)
     }
 
     pub fn validate(self) -> Result<ReleaseManifest, RunInputError> {
-        if self.version != 1 {
+        let Self(wire) = self;
+        if wire.version != 1 {
             return Err(RunInputError::UnsupportedVersion);
         }
-        if self.kind != "release" || self.members.is_empty() {
+        if wire.kind != "release" || wire.members.is_empty() {
             return Err(RunInputError::InvalidWire);
         }
         let mut members = BTreeMap::new();
-        for (alias, item) in self.members {
+        for (alias, item) in wire.members {
             if !nonblank(&alias)
                 || !nonblank(&item.authority)
                 || !nonblank(&item.reference)
@@ -97,9 +100,9 @@ impl ReleaseWire {
             );
         }
         Ok(ReleaseManifest {
-            publisher: self.publisher,
-            name: self.name,
-            revision: self.revision,
+            publisher: wire.publisher,
+            name: wire.name,
+            revision: wire.revision,
             members,
         })
     }

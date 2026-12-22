@@ -1,6 +1,6 @@
 [package]
 name = "anvai-io-contracts"
-description = "Table model, predicates, read modes and errors shared by the Anvai Lake I/O crates"
+description = "Table model, predicates, read modes, run records and errors shared by the Anvai Lake I/O crates"
 publish = false
 version.workspace = true
 edition.workspace = true

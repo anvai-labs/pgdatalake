@@ -384,6 +384,9 @@ fn a_request_names_only_what_its_selection_leaves_to_it() {
             "{selection} {input}"
         );
     }
+    // An absent witness and an explicit null are different values.
+    let null = edit(&named, &witness(), r#","metadata_identity":null"#);
+    assert_eq!(request(&request_text(exact, &null)), invalid);
     for kind in ["manifest_list_sha256", "provider_revision"] {
         let other = edit(&fixed(&named), r#""sha256""#, &format!("\"{kind}\""));
         assert_eq!(request(&request_text(exact, &other)), invalid, "{kind}");
@@ -402,6 +405,73 @@ fn a_request_names_only_what_its_selection_leaves_to_it() {
         assert_eq!(said, invalid, "{to}");
         assert_eq!(record(&record_text(&selection, INPUT)).map(drop), invalid);
     }
+}
+
+/// Compare the record with the request, given the digest the record expects.
+fn assigned(wanted: &str, chosen: &str) -> Result<(), RunInputError> {
+    let request = RequestWire::decode(wanted.as_bytes()).unwrap();
+    RecordWire::decode(chosen.as_bytes())
+        .unwrap()
+        .verify_assignment(&request, HASH, "tenant-a", "nightly-17")
+}
+
+#[test]
+fn a_requested_empty_table_never_matches_a_snapshot() {
+    let exact = r#"{"kind":"exact"}"#;
+    let empty = |input: &str| edit(input, r#""9007199254740993""#, "null");
+    let wanted = request_text(exact, &empty(&without(INPUT, &[SCHEMA])));
+    assigned(&wanted, &record_text(exact, &empty(INPUT))).unwrap();
+    assert_eq!(
+        assigned(&wanted, &record_text(exact, INPUT)),
+        Err(RunInputError::SelectionMismatch)
+    );
+}
+
+#[test]
+fn a_release_without_a_revision_still_names_its_publisher() {
+    let open = without(INPUT, &[PIN, SCHEMA, &witness()]);
+    let moving = edit(RELEASE, r#","revision":"r""#, "");
+    let wanted = request_text(&moving, &open);
+    assigned(&wanted, &record_text(RELEASE, INPUT)).unwrap();
+    for (from, to) in [
+        (r#""publisher":"p""#, r#""publisher":"other""#),
+        (r#""name":"n""#, r#""name":"weekly""#),
+    ] {
+        let other = edit(RELEASE, from, to);
+        assert_eq!(
+            assigned(&wanted, &record_text(&other, INPUT)),
+            Err(RunInputError::SelectionMismatch),
+            "{to}"
+        );
+    }
+}
+
+/// Only `decode` may build a wire, because a derived reader skips the rules.
+/// If one of them gains `Deserialize`, both impls apply and this file no
+/// longer compiles.
+#[test]
+fn no_wire_can_be_read_around_its_rules() {
+    trait NotRead<Marker> {
+        fn check() {}
+    }
+    struct Readable;
+    impl<T> NotRead<()> for T {}
+    impl<T: DeserializeOwned> NotRead<Readable> for T {}
+
+    <RequestWire as NotRead<_>>::check();
+    <RecordWire as NotRead<_>>::check();
+    <ReleaseWire as NotRead<_>>::check();
+}
+
+/// The private shape must not show in what a host logs.
+#[test]
+fn debug_prints_a_wire_as_one_struct() {
+    let exact = r#"{"kind":"exact"}"#;
+    let wanted = request_text(exact, &without(INPUT, &[SCHEMA]));
+    let wanted = RequestWire::decode(wanted.as_bytes()).unwrap();
+    assert!(format!("{wanted:?}").starts_with("RequestWire { version: 1, selection: Exact"));
+    let chosen = RecordWire::decode(record_text(exact, INPUT).as_bytes()).unwrap();
+    assert!(format!("{chosen:?}").starts_with("RecordWire { version: 1, installation:"));
 }
 
 #[test]

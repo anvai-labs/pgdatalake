@@ -11,9 +11,9 @@ admission port that lead to a separate Reader crate. This is design only.
 
 2026-12-22 · [06h Group 3](modules/06h-lake-io-frame.md#group-3-contracts-crate-first-part-2026-12-22)
 starts `anvai-io-contracts` with the Iceberg table model, `StorageError`,
-the scan predicates and the read window mode, moved without changing
-their JSON or texts. A kit check keeps host, Arrow and I/O crates out.
-`ScanUnit` and the Reader and Writer split remain open.
+the scan predicates, the read window mode and the run records, moved
+without changing their JSON or texts. A kit check keeps host, Arrow and
+I/O crates out. `ScanUnit` and the Reader and Writer split remain open.
 
 ## Finite stages on Reader workers
 
