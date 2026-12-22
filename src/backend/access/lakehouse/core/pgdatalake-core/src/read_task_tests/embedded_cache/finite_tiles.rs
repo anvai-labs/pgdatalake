@@ -20,6 +20,8 @@ use std::sync::{Condvar, MutexGuard};
 use std::time::Instant;
 
 /// Generous, because the machine may be heavily loaded. Reaching it fails.
+/// A request held for longer than the client's own 30 seconds is sent again,
+/// so stalls that add up to that much fail a test that counts requests.
 pub(super) const LIMIT: Duration = Duration::from_secs(60);
 
 const FILES: usize = 7;

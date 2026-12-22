@@ -9,7 +9,9 @@ admission port that lead to a separate Reader crate. The
 [admission port](modules/06h-lake-io-frame.md#admission-port) exists for
 Rust hosts, though the Reader reserves only retained output through it.
 The ScanUnit record exists as well, and nothing executes a unit yet. The
-rest is design only.
+first modules have moved into the new order. The work stopped there on the
+owner's decision, and 06h records
+[where to resume](modules/06h-lake-io-frame.md#where-the-work-stopped-2026-12-22).
 
 ## Contracts crate, first types
 
