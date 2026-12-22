@@ -397,10 +397,45 @@ The exact flag from §4.1 still describes only the distinct estimate.
   a possible match or changes in other watched caches can still
   discard both sides, even on unrelated DDL. During collection any
   watched invalidation still disqualifies the pending summary.
-- Only the local evidence expires with the transaction. PostgreSQL may
+- By default evidence expires with the transaction. PostgreSQL may
   reuse a cached plan after settings change or a transaction ends. The
   plan stores estimates and depends on the role. It holds no pointer to
   the summaries. Do not use cached plans to compare settings.
+
+#### Optional reuse on one connection
+
+Use a dedicated superuser connection. Before BEGIN in §4.3 run
+
+```sql
+SET lakehouse.join_count_session = on;
+```
+
+Collect both sides as the authenticated user with sizing on. To keep
+the pair, COMMIT instead of rolling back. This also commits the
+refreshed marginal statistics. Later explicit transactions can use
+the pair with `SET LOCAL lakehouse.join_count_estimates = on` and
+the same role, tables and pins. No refresh call is required. A fresh
+query takes ordinary relation locks. The previous transaction's
+refresh locks have been released.
+
+This setting defaults off. Enable it with session SET, outside a
+transaction pool. SET LOCAL alone cannot keep the pair after commit.
+A new eligible collection discards the retained pair before scanning.
+Refresh both inputs together to replace it. A top-level rollback or
+PREPARE TRANSACTION drops retained counts. Disabling sizing alone
+keeps them available. To release them and clear cached plans use
+
+```sql
+RESET lakehouse.join_count_session;
+DISCARD PLANS;
+```
+
+Session retention keeps raw keys and frequencies in one backend until
+discarded or disconnected. Do not hand the backend to another client
+with that state. A catalog invalidation can force native sizing before
+the next refresh. See [the five transactions][session-counts].
+
+[session-counts]: modules/fixtures/sf10-gap/join-session.md
 
 ## 5. Table health surface
 
@@ -414,6 +449,10 @@ SELECT target_bytes, file_count, small_files, small_file_ratio
 ```
 
 ## Superseded
+
+2026-12-21 · §4.3 ended every summary at transaction end. To avoid
+repeated full scans and refresh locks on the same pins, a second
+opt-in permits one backend to keep a committed pair.
 
 2026-12-21 · The join count experiment declined ordinary grouping
 because it treated PostgreSQL's grouping entry as an extra input.
