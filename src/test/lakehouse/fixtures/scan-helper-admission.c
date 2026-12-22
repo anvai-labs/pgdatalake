@@ -184,9 +184,11 @@ check_denied_start(LakehouseHelperGrant *grant, MemoryContext owner,
 		FlushErrorState();
 	}
 	PG_END_TRY();
-	if (grant->count || grant->handle || grant->owner || grant->authorization)
+	if (grant->count || grant->handle || grant->session || grant->owner || grant->authorization)
 		elog(ERROR, "denied helper start retained a grant");
 }
+
+static void check_mixed_session(LakehouseHelperGrant *grant, ScanSession *other);
 
 PG_FUNCTION_INFO_V1(probe_start);
 Datum
@@ -218,7 +220,7 @@ probe_start(PG_FUNCTION_ARGS)
 	result = lakehouse_scan_helpers_start(grant, owner, &request, err, sizeof(err));
 	reject_begin = false;
 	if (result != -1 || strcmp(err, "fixture refusal") != 0 ||
-		grant->count || grant->handle || grant->owner ||
+		grant->count || grant->handle || grant->session || grant->owner ||
 		lakehouse_scan_helpers_acquire(other, owner, 3, request.plan) != 3 ||
 		!lakehouse_scan_helpers_release(other))
 		PG_RETURN_BOOL(false);
@@ -228,6 +230,7 @@ probe_start(PG_FUNCTION_ARGS)
 		begins != before + 2 ||
 		lakehouse_scan_helpers_acquire(other, owner, 3, request.plan) != 1)
 		PG_RETURN_BOOL(false);
+	check_mixed_session(grant, (ScanSession *) other);
 	expected_session = NULL;
 	PG_RETURN_BOOL(lakehouse_scan_helpers_release(other) &&
 				   lakehouse_scan_helpers_release(grant));
@@ -338,6 +341,7 @@ start_pass(LakehouseHelperGrant *grant, MemoryContext owner, uint64 handle)
 	if (lakehouse_scan_helpers_acquire(grant, owner, 1, LAKEHOUSE_HELPER_SERIAL) != 1)
 		elog(ERROR, "missing helper grant");
 	grant->handle = handle;
+	grant->session = expected_session ? expected_session : (ScanSession *) grant;
 	grant->authorized = probe_authorized;
 	grant->authorization = &revoked;
 }
@@ -378,6 +382,26 @@ probe_opens(PG_FUNCTION_ARGS)
  */
 static bool refuse_stats;
 static int	stops_at_snapshot;
+static int	rescan_stops;
+static bool expect_join;
+
+/* A serial face observes entry to the real join rescan. */
+static LakehouseJoinFilterShared *
+rescan_shared(PlanState *node)
+{
+	LakehouseHelperGrant *grant = (LakehouseHelperGrant *) node;
+
+	if (grant->handle || grant->count || grant->owner || rewinds)
+		elog(ERROR, "join rescan preceded helper shutdown or followed rewind");
+	rescan_stops = stops;
+	return NULL;
+}
+
+void
+pg_datalake_join_clear(ScanSession *session)
+{
+	elog(ERROR, "unexpected join build during helper rescan");
+}
 
 bool
 pg_datalake_scan_helpers_stats(uint64_t id, PgDatalakeScanHelperStats *out)
@@ -401,21 +425,29 @@ pg_datalake_scan_file_open_rewind(ScanSession *session)
 
 	if (lakehouse_read_interrupted())
 		elog(ERROR, "cancelled helper pass rewound");
-	if (grant->handle != 0 || grant->count != 0 || stops != stops_at_snapshot + 1)
+	if (expected_session)
+	{
+		if (session != expected_session || (expect_join && rescan_stops != stops))
+			elog(ERROR, "helper rescan lost its session or skipped the join rescan");
+	}
+	else if (grant->handle != 0 || grant->count != 0 || stops != stops_at_snapshot + 1)
 		elog(ERROR, "rewound before stopping scan helpers");
 	rewinds++;
 }
 
 /* The error cases inspect cleanup and the untouched scan after ERROR. */
 static void
-expect_finish_error(LakehouseHelperGrant *grant, const LakehouseHelperPass *pass,
-					const char *message)
+expect_pass_error(LakehouseHelperGrant *grant, const LakehouseHelperPass *pass, bool rescan,
+				  const char *message)
 {
 	MemoryContext owner = CurrentMemoryContext;
 
 	PG_TRY();
 	{
-		(void) lakehouse_scan_helpers_finish(grant, pass);
+		if (rescan)
+			lakehouse_scan_helpers_rescan(grant, pass);
+		else
+			(void) lakehouse_scan_helpers_finish(grant, pass);
 		elog(ERROR, "expected %s", message);
 	}
 	PG_CATCH();
@@ -430,6 +462,85 @@ expect_finish_error(LakehouseHelperGrant *grant, const LakehouseHelperPass *pass
 		FreeErrorData(error);
 	}
 	PG_END_TRY();
+}
+
+/* Rescan a partially consumed pass. No EOF or partial counters. */
+PG_FUNCTION_INFO_V1(probe_rescan);
+Datum
+probe_rescan(PG_FUNCTION_ARGS)
+{
+	static const LakehouseJoinFilterFace face = {.shared_of = rescan_shared};
+	MemoryContext owner = fcinfo->flinfo->fn_mcxt;
+	LakehouseHelperGrant *grant = MemoryContextAllocZero(owner, sizeof(*grant));
+	LakehouseJoinFilter filter = {.join_files_skipped = 3};
+	LakehouseHelperPass pass = {.join = &filter};
+	LakehouseFileOpen cursor = {.requested = 1};
+	PgDatalakeRowBatch batch;
+	uint64		file;
+	int			before = stops;
+
+	lakehouse_join_filter_set_scan(&filter, &face, (PlanState *) grant);
+
+	/* Before first demand only the parent has state to reset. */
+	snapshots = rewinds = 0;
+	rescan_stops = -1;
+	lakehouse_scan_helpers_rescan(grant, &pass);
+	if (rescan_stops != before || stops != before || rewinds || snapshots || grant->owner)
+		elog(ERROR, "undemanded rescan touched a session or missed the join");
+
+	pass.handle = 41;
+	pass.session = (ScanSession *) &filter;
+	expected_session = pass.session;
+	expect_join = true;
+	start_pass(grant, owner, pass.handle);
+	opened = open_mode = rescan_stops = 0;
+	if (lakehouse_next_helper_batch(grant, &pass, &cursor, &file, &batch, NULL, 0) != 0)
+		elog(ERROR, "missing partial helper batch");
+
+	pass.session = NULL;
+	expect_pass_error(grant, &pass, true, "missing lakehouse scan helper session");
+	pass.session = expected_session;
+	refuse_stop = true;
+	expect_pass_error(grant, &pass, true, "could not stop lakehouse scan helpers");
+	refuse_stop = false;
+	if (grant->handle != pass.handle || grant->count != 1 || grant->owner != owner ||
+		grant->session != pass.session || !grant->authorized || !grant->authorization || stops != before ||
+		rescan_stops || rewinds || snapshots)
+		elog(ERROR, "failed helper rescan lost its grant or changed the scan");
+
+	lakehouse_scan_helpers_rescan(grant, &pass);
+	if (stops != before + 1 || rescan_stops != stops || rewinds != 1 ||
+		snapshots || filter.join_files_skipped != 3 || grant->session || grant->authorized || grant->authorization)
+		elog(ERROR, "helper rescan did not retire exactly one pass");
+
+	/* A delayed second rescan must not retire the replacement. */
+	start_pass(grant, owner, 44);
+	rescan_stops = rewinds = 0;
+	expect_pass_error(grant, &pass, true, "stale lakehouse scan helper pass");
+	if (grant->handle != 44 || grant->count != 1 || stops != before + 1 ||
+		rescan_stops || rewinds || snapshots)
+		elog(ERROR, "old helper rescan disturbed the replacement");
+	pass.handle = 0;
+	expect_pass_error(grant, &pass, true, "stale lakehouse scan helper pass");
+	if (grant->handle != 44 || grant->count != 1 ||
+		!lakehouse_scan_helpers_release(grant))
+		elog(ERROR, "idle rescan disturbed the replacement");
+
+	/* A grant in startup has no handle yet, but is not idle. */
+	if (lakehouse_scan_helpers_acquire(grant, owner, 1, LAKEHOUSE_HELPER_SERIAL) != 1)
+		elog(ERROR, "missing helper grant");
+	expect_pass_error(grant, &pass, true, "stale lakehouse scan helper pass");
+	if (grant->count != 1 || !lakehouse_scan_helpers_release(grant))
+		elog(ERROR, "rescan lost a starting grant");
+
+	/* After EOF a pinned session may remain without an active grant. */
+	pass.join = NULL;
+	expect_join = false;
+	lakehouse_scan_helpers_rescan(grant, &pass);
+	if (stops != before + 2 || rescan_stops || rewinds != 1 || snapshots)
+		elog(ERROR, "idle helper rescan lost its pinned session");
+	expected_session = NULL;
+	PG_RETURN_BOOL(true);
 }
 
 /* Simulate grant loss on resume or while waiting for an open or result. */
@@ -473,23 +584,18 @@ check_revocation(MemoryContext owner, uint64 handle, bool resumed)
 		elog(ERROR, "revoked helper dispatched or lost its grant");
 }
 
-/* A stale pull must leave the new pass intact. A failed pull stays failed. */
 static void
-check_replacement(MemoryContext owner)
+expect_pull_error(LakehouseHelperGrant *grant, const LakehouseHelperPass *pass,
+				  const char *message)
 {
-	LakehouseHelperGrant *grant = MemoryContextAllocZero(owner, sizeof(*grant));
-	LakehouseHelperPass pass = {.handle = 41};
 	MemoryContext previous = CurrentMemoryContext;
 	LakehouseFileOpen cursor = {0};
 	PgDatalakeRowBatch batch;
 	uint64		file;
-	int			before = stops;
 
-	start_pass(grant, owner, 44);
-	pulls = 0;
 	PG_TRY();
 	{
-		(void) lakehouse_next_helper_batch(grant, &pass, &cursor, &file, &batch, NULL, 0);
+		(void) lakehouse_next_helper_batch(grant, pass, &cursor, &file, &batch, NULL, 0);
 		elog(ERROR, "stale pull succeeded");
 	}
 	PG_CATCH();
@@ -499,11 +605,47 @@ check_replacement(MemoryContext owner)
 		MemoryContextSwitchTo(previous);
 		error = CopyErrorData();
 		FlushErrorState();
-		if (strcmp(error->message, "stale lakehouse scan helper pass") != 0)
+		if (strcmp(error->message, message) != 0)
 			ReThrowError(error);
 		FreeErrorData(error);
 	}
 	PG_END_TRY();
+}
+
+/* A live handle cannot pull or retire a different session. */
+static void
+check_mixed_session(LakehouseHelperGrant *grant, ScanSession *other)
+{
+	LakehouseHelperPass mixed = {.handle = grant->handle, .session = other};
+	const char *message = "mismatched lakehouse scan helper session";
+	int			before = stops;
+
+	pulls = snapshots = rewinds = 0;
+	expect_pass_error(grant, &mixed, true, message);
+	expect_pass_error(grant, &mixed, false, message);
+	mixed.session = NULL;
+	expect_pass_error(grant, &mixed, false, "missing lakehouse scan helper session");
+	mixed.session = other;
+	expect_pull_error(grant, &mixed, message);
+	if (grant->handle != 41 || grant->count != 2 || !grant->owner ||
+		pulls || snapshots || rewinds || stops != before)
+		elog(ERROR, "crossed sessions changed a helper pass");
+}
+
+/* A stale pull must leave the new pass intact. A failed pull stays failed. */
+static void
+check_replacement(MemoryContext owner)
+{
+	LakehouseHelperGrant *grant = MemoryContextAllocZero(owner, sizeof(*grant));
+	LakehouseHelperPass pass = {.handle = 41};
+	LakehouseFileOpen cursor = {0};
+	PgDatalakeRowBatch batch;
+	uint64		file;
+	int			before = stops;
+
+	start_pass(grant, owner, 44);
+	pulls = 0;
+	expect_pull_error(grant, &pass, "stale lakehouse scan helper pass");
 	if (pulls || grant->handle != 44 || grant->count != 1 || stops != before)
 		elog(ERROR, "stale pull disturbed a replacement grant");
 	pass.handle = 44;
@@ -570,7 +712,7 @@ check_finish(MemoryContext owner, uint64 handle, bool managed, bool active, bool
 		rewinds != (retry ? 1 : 0) || grant->count || grant->handle)
 		elog(ERROR, "incorrect helper EOF accounting or retry");
 
-	expect_finish_error(grant, &pass, "stale lakehouse scan helper pass");
+	expect_pass_error(grant, &pass, false, "stale lakehouse scan helper pass");
 	if (snapshots != 1 || stops != before + 1 ||
 		filter.join_files_skipped != stats.files_skipped ||
 		pruned != 3 + stats.row_groups_pruned)
@@ -622,24 +764,24 @@ check_finish_errors(MemoryContext owner)
 	snapshots = rewinds = 0;
 	start_pass(grant, owner, pass.handle);
 	refuse_stop = true;
-	expect_finish_error(grant, &pass, "could not stop lakehouse scan helpers");
+	expect_pass_error(grant, &pass, false, "could not stop lakehouse scan helpers");
 	refuse_stop = false;
 	if (grant->count != 1 || grant->handle != 42 || !grant->owner ||
 		!lakehouse_scan_helpers_release(grant))
 		elog(ERROR, "failed helper stop lost its grant");
 
 	start_pass(grant, owner, 43);
-	expect_finish_error(grant, &pass, "stale lakehouse scan helper pass");
+	expect_pass_error(grant, &pass, false, "stale lakehouse scan helper pass");
 	if (grant->count != 1 || grant->handle != 43 || snapshots != 1 ||
 		!lakehouse_scan_helpers_release(grant))
 		elog(ERROR, "old helper EOF retired a new grant");
 
 	start_pass(grant, owner, pass.handle);
 	refuse_stats = true;
-	expect_finish_error(grant, &pass, "missing final lakehouse scan helper counters");
+	expect_pass_error(grant, &pass, false, "missing final lakehouse scan helper counters");
 	refuse_stats = false;
 	start_pass(grant, owner, pass.handle);
-	expect_finish_error(grant, &pass, "lakehouse: scan helper counter overflow");
+	expect_pass_error(grant, &pass, false, "lakehouse: scan helper counter overflow");
 	if (filter.join_files_skipped || filter.join_retired || !filter.join_bound_active ||
 		!filter.preserve_first_slot || opened_count || considered || pruned != PG_UINT64_MAX ||
 		snapshots != 3 || rewinds || stops != before + 4 || grant->count)

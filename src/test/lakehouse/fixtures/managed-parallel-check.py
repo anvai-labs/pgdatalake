@@ -228,6 +228,60 @@ def suspended_portal_values(db, sql_text, rows_per_execute, max_executes,
 
 
 
+def check_cursor_identity(db, headers):
+    """DECLARE checks permissions. The first FETCH chooses the mapping for that role."""
+    login = import_module("scoped-read-check").login
+    with login(db, os.environ["PGUSER"]) as run:
+        run("BEGIN")
+        run(SERIAL + "SET LOCAL lakehouse.stats_source = recorded; "
+            "SET LOCAL lakehouse.reuse_scope = off; SET LOCAL lakehouse.cross_execution_cache = 0")
+        run("CREATE ROLE par_peer NOLOGIN")
+        run("CREATE USER MAPPING FOR par_peer SERVER catalog OPTIONS "
+            "(s3_access_key 'peer', s3_secret_key 'fixture-secret')")
+        run("CREATE VIEW par_definer AS SELECT score FROM events")
+        run("CREATE VIEW par_invoker WITH (security_invoker = true) AS SELECT score FROM events")
+        run("GRANT USAGE ON SCHEMA public TO par_peer")
+        run("GRANT SELECT ON events, par_definer, par_invoker TO par_peer")
+        run("CREATE TABLE par_parent (score bigint, label text)")
+        run("ALTER TABLE events INHERIT par_parent")
+        run("CREATE VIEW par_parent_definer AS SELECT score FROM par_parent")
+        run("GRANT SELECT ON par_parent, par_parent_definer TO par_peer")
+
+        # The correlated LIMIT makes each FETCH read a separate pass.
+        peer, owner = "SET LOCAL ROLE par_peer", "RESET ROLE"
+        for relation, declared, first, key in (
+                ("par_definer", peer, peer, "fixture"),
+                ("events", peer, owner, "peer"),
+                ("events", owner, peer, "fixture"),
+                ("par_invoker", peer, owner, "peer"),
+                ("par_parent", peer, owner, "peer"),
+                ("par_parent", owner, peer, "fixture"),
+                ("par_parent_definer", peer, peer, "fixture")):
+            query = (f"SELECT k, score FROM (VALUES (1), (2)) v(k) CROSS JOIN LATERAL "
+                     f"(SELECT score FROM {relation} WHERE score = v.k LIMIT 1) s")
+            run(declared)
+            before = len(headers)
+            run("DECLARE c NO SCROLL CURSOR FOR " + query)
+            assert len(headers) == before, "serial cursor opened before first demand"
+            for k, role in enumerate((first, owner if first == peer else peer), 1):
+                run(role)
+                before = len(headers)
+                assert run("FETCH 1 FROM c") == [f"{k}|{k}"]
+                requests = headers[before:]
+                data = [auth for method, path, auth in requests
+                        if method == "GET" and path.partition("?")[0].endswith(".parquet")]
+                assert data and all(auth and f"Credential={key}/" in auth for auth in data), (
+                    relation, declared, role, k, "unexpected mapping for Parquet GET")
+                assert sum(path.endswith("/tables/events") for _, path, _ in requests) == (k == 1)
+            run("CLOSE c")
+
+        # Compare the raw permission entries even when both resolve to
+        # the current user. The table callback cannot distinguish the arms.
+        run(owner)
+        run("SELECT score FROM events UNION ALL SELECT score FROM par_parent_definer", "0A000")
+        run("ROLLBACK")
+
+
 def exercise(db, directory):
     table_uuid = uuid4()
     location = f"s3://warehouse/{db}"
@@ -262,6 +316,9 @@ def exercise(db, directory):
         assert serial.split("|")[0] == str(total), serial
         serial_pushed = sql(db, SERIAL + PUSHED)
         assert serial_pushed.split("|")[0] == str(per_label), serial_pushed
+
+        check_cursor_identity(db, auth_headers)
+        receipt["cursor_checked_role_across_rescan"] = True
 
         from scan_parallelism import check_budget
         if not check_budget(db, SCAN, serial):

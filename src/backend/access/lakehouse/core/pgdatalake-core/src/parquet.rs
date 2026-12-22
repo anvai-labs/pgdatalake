@@ -28,6 +28,8 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use crate::cache::BlockCache;
 use crate::catalog::metadata::IcebergType;
+#[cfg(feature = "host-integration")]
+use crate::memory::front::{self, ExecutionPermit};
 use crate::memory::read::{BufferPermit, ReadBudget};
 use crate::read_parallel::{read_footer, FooterFetch};
 use crate::read_profile::{self, ParquetRangePath};
@@ -2837,6 +2839,10 @@ pub struct ParquetRows {
     row: usize,
     column_names: Vec<String>,
     column_indices: Vec<usize>,
+    // Fields drop in declaration order. A sibling can reuse these bytes
+    // only after both vectors and every name have been freed.
+    #[cfg(feature = "host-integration")]
+    _projection_credit: ExecutionPermit,
     /// width of the caller's projection (`column_indices` may exceed it —
     /// eq-delete internal columns ride beyond this mark)
     projection_len: usize,
@@ -2886,6 +2892,17 @@ struct LiveIndices<T> {
     credit: T,
 }
 
+#[cfg(feature = "host-integration")]
+fn helper_projection_bytes(mut lengths: impl ExactSizeIterator<Item = usize>) -> Option<u64> {
+    use std::alloc::Layout;
+    let names = Layout::array::<String>(lengths.len()).ok()?.size();
+    let indices = Layout::array::<usize>(lengths.len()).ok()?.size();
+    let bytes = lengths.try_fold(names.checked_add(indices)?, |total, len| {
+        total.checked_add(Layout::array::<u8>(len).ok()?.size())
+    })?;
+    u64::try_from(bytes).ok()
+}
+
 impl ParquetRows {
     #[cfg(test)]
     pub(crate) fn from_test_batches(
@@ -2897,6 +2914,8 @@ impl ParquetRows {
             row: 0,
             column_names: vec!["s".to_owned()],
             column_indices: vec![0],
+            #[cfg(feature = "host-integration")]
+            _projection_credit: ExecutionPermit::Free,
             projection_len: 1,
             row_groups_pruned: 0,
             row_groups_total: 0,
@@ -3589,8 +3608,20 @@ impl ParquetRows {
                     .expect("absent name")
             }
         };
+        // Declare credit first so an unwind frees both local vectors first.
+        #[cfg(feature = "host-integration")]
+        let projection_credit = if front::on_helper() && front::enabled() {
+            let bytes = helper_projection_bytes(projection.iter().map(|name| name.len()))
+                .ok_or_else(|| {
+                    StorageError::MemoryBudgetExhausted("helper projection too large".into())
+                })?;
+            ExecutionPermit::take(bytes)?
+        } else {
+            ExecutionPermit::Free
+        };
         // projected column c -> its position in the masked batch
-        let column_indices: Vec<usize> = projection.iter().map(|name| resolve(name)).collect();
+        let mut column_indices = Vec::with_capacity(projection_len);
+        column_indices.extend(projection.iter().map(|name| resolve(name)));
         // what each absent column carries: NULL of its type, or the
         // schema's initial default for the rows of files written before it
         let absent_as: Vec<Absence> = if null_columns > 0 {
@@ -3644,10 +3675,8 @@ impl ParquetRows {
             .map(|eq| eq.columns.iter().map(|c| resolve(c)).collect())
             .collect();
 
-        let column_names = projection
-            .iter()
-            .map(std::string::ToString::to_string)
-            .collect();
+        let mut column_names = Vec::with_capacity(projection_len);
+        column_names.extend(projection.iter().map(|name| (*name).to_owned()));
         Ok(Self {
             num_rows_in_current: 0,
             batches: match selected_rows {
@@ -3658,6 +3687,8 @@ impl ParquetRows {
             row: 0,
             column_names,
             column_indices,
+            #[cfg(feature = "host-integration")]
+            _projection_credit: projection_credit,
             projection_len,
             batch_start_abs: 0,
             deletes,
@@ -3731,6 +3762,8 @@ impl ParquetRows {
             column_names: names,
             projection_len: indices.len(),
             column_indices: indices,
+            #[cfg(feature = "host-integration")]
+            _projection_credit: ExecutionPermit::Free,
             row_groups_pruned: 0,
             row_groups_total: 0,
             row_filter: None,
@@ -5224,6 +5257,59 @@ mod tests {
         let mut writer = parquet::arrow::ArrowWriter::try_new(file, batch.schema(), None).unwrap();
         writer.write(&batch).unwrap();
         writer.close().unwrap();
+    }
+
+    #[cfg(feature = "host-integration")]
+    #[test]
+    fn helper_projection_checks_layout_and_total_overflow() {
+        assert_eq!(
+            helper_projection_bytes(std::iter::repeat_n(0, usize::MAX)),
+            None
+        );
+        assert_eq!(helper_projection_bytes([usize::MAX].into_iter()), None);
+        assert_eq!(
+            helper_projection_bytes([isize::MAX as usize; 2].into_iter()),
+            None
+        );
+    }
+
+    #[cfg(feature = "host-integration")]
+    #[test]
+    fn helper_projection_retains_duplicate_utf8_until_cursor_drop() {
+        std::thread::spawn(|| {
+            let dir = tempfile::tempdir().unwrap();
+            write_evolution_file(dir.path(), "test.parquet", None, Some(("été", None)));
+            let io = evolution_io(dir.path());
+            let retained = (2 * (size_of::<String>() + 5 + size_of::<usize>())) as u64;
+            let total = front::MINIMUM_WINDOW + retained;
+            let credit = ReadBudget::for_test(total);
+            front::install_helper(Some(credit.clone()));
+            let open = |names: &[&str]| ParquetRows::open(&io, "test.parquet", names);
+            let names = ["été", "été"];
+            let held = front::ExecutionPermit::take(1).unwrap();
+            assert!(matches!(
+                open(&names),
+                Err(StorageError::MemoryBudgetExhausted(_))
+            ));
+            drop(held);
+            assert_eq!(credit.free(), total);
+
+            let mut rows = open(&names).unwrap();
+            assert_eq!(credit.free(), 0);
+            rows.discard_batches();
+            assert_eq!(rows.column_names(), names);
+            assert_eq!(rows.column_indices, [0, 0]);
+            assert_eq!(credit.free(), front::MINIMUM_WINDOW);
+            // The empty cursor can spend the window but no projection bytes.
+            let empty = open(&[]).unwrap();
+            assert_eq!(credit.free(), 0);
+            drop(rows);
+            assert_eq!(credit.free(), retained);
+            drop(empty);
+            assert_eq!(credit.free(), total);
+        })
+        .join()
+        .unwrap();
     }
 
     /// `extra` through the two edge files of the ID gate: a field ID of 0

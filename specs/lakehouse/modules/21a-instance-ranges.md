@@ -1867,6 +1867,61 @@ a funded real plan becomes eligible here. Retained cursor names and
 indices, plan and parser storage, decoded input and decoder scratch still
 need bounds.
 
+### Retire a private helper pass before rescan (S4v)
+
+A [backend rescan](../../../src/backend/access/lakehouse/scan_helper_admission.c)
+uses the original pass handle. Declare a zero handle only for an idle
+scan. On begin bind the grant to the original session. Reject a different
+session before pull, EOF accounting or rescan, without changing either
+scan. EOF accounting and live rescan require the original live session.
+A caller that frees the session after begin clears the grant's borrowed
+pointer first and uses only handle-based pulls and release. Successful
+release clears the binding. Failed stop keeps it for retry.
+
+Discard all borrowed batch
+pointers before calling. A stale request must leave the replacement
+grant, counters, join hint and cursor untouched. If stop fails, retain
+the grant and cleanup callback without resetting either scan state.
+On a successful stop check interrupts, rescan the optional parent join
+filter, then rewind the retained session's file-open state. Before first
+demand there may be no session to rewind. Ignore partial helper statistics.
+The caller resets its own slot and task position. New demand requires
+another authorization check and a fresh grant before any file opens.
+
+The [scripted probe](../../../src/test/lakehouse/fixtures/scan-helper-admission.c)
+observes the order of stop, join-filter reset and rewind, including failed
+stop and late rescan of a replaced pass. The [live fixture](../../../src/test/lakehouse/fixtures/scan-helper-backend.py)
+consumes a partial pass, retains the session, and starts a new pass
+at file zero with a different handle. Check all 3,072 scores and one
+catalog table lookup across both passes. A separate case denies the
+second begin. All helpers must exit in either case.
+
+These checks exercise a private helper pass. Ordinary SQL still needs
+executor ownership of the session, slot and task state, and retirement
+of all affected probes when a shared join build changes. Neither the
+TableAM nor the FDW starts a pool here.
+
+### Keep projection credit through cursor drop (S4v)
+
+The [projected Parquet cursor](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/parquet.rs)
+owns a vector of names, a vector of column indices and the UTF-8 bytes
+of each copied name. On a funded helper, check both vector layouts and
+the sum of all payload sizes before allocating either vector. Charge
+each occurrence, including duplicates. An empty projection costs zero.
+Hold local execution credit until both vectors drop, even if the cursor
+discards the batches earlier. On error or unwind, free the storage before
+returning its credit.
+
+The [worker test](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/scan_helpers/unit.rs)
+overlaps this debit with the S4u references and the minimum read window.
+One byte short prevents the opened callback. At exact funding the callback
+can reuse only the temporary references. Cancellation and a callback panic
+restore all credit. Cursor tests cover a duplicated multibyte name, an
+overlapping empty cursor, early batch disposal and overflow. This covers
+only the two retained projection vectors on the projected helper path.
+Plan storage, missing-field and equality-delete maps, eager validation,
+decoded inputs and decoder scratch remain separate.
+
 ### Decision evidence
 
 Independently verify row bags or ordered results and SQL types. Include
