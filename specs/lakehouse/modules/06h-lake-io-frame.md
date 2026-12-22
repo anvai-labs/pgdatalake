@@ -455,7 +455,7 @@ core anywhere below it.
 
 The move keeps SQL, the C header, metadata JSON and error texts. The old
 paths `pgdatalake_core::catalog::metadata` and
-`pgdatalake_core::storage::StorageError` stay as re-exports. Two things
+`pgdatalake_core::storage::StorageError` stay as re-exports. Three things
 changed for Rust hosts:
 
 * `StorageError` no longer implements `From<object_store::Error>`. Storage
@@ -463,10 +463,15 @@ changed for Rust hosts:
   neither the object nor the provider's text when access is refused.
 * Four table model methods that were private to the core are public, since
   the core now calls them across a crate boundary.
+* For the same reason `IntegerSet::{from_json, overlaps, values}` and
+  `ReadWindowGrowth::{DEFAULT, prefetch_footer, promote_at_open}` are
+  public, also through the old core paths. `bind` and
+  `IntegerBuildDomain` are public in the contracts crate only.
 
 The predicates are `ScanPredicate`, the signed integer conditions a host
-binds by field ID and the bounded summary of a join build. Their JSON
-travels to parallel workers, so [tests](../../../src/backend/access/lakehouse/core/anvai-io-contracts/tests/predicate.rs)
+binds by field ID and the bounded summary of a join build, which keeps at
+most 64 keys. The JSON of `ScanPredicate` travels to parallel workers, so
+[tests](../../../src/backend/access/lakehouse/core/anvai-io-contracts/tests/predicate.rs)
 fix it. `scan` no longer needs `published_reader` for its own predicate
 type. `ReadWindowGrowth` sits here and not in `anvai-io-plan`, because it
 is serialized and that crate uses the standard library only. The two

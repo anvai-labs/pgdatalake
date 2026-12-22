@@ -1,5 +1,4 @@
-//! Predicates travel to parallel workers and into inventory keys as JSON,
-//! so their shape is contract, like the rules that decide what they mean.
+//! Predicates travel to parallel workers as JSON, so their shape is contract, like the rules that decide what they mean.
 use anvai_io_contracts::metadata::Schema;
 use anvai_io_contracts::predicate::{
     bind, IntegerBuildDomain, IntegerComparison, IntegerCondition, IntegerPredicate, IntegerSet,

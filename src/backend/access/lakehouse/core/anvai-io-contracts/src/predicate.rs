@@ -184,6 +184,8 @@ impl IntegerBuildDomain {
         ]))))
     }
 
+    /// Runs once per build key, so it must not grow past the cap.
+    #[inline]
     pub fn include(&mut self, key: i64) {
         self.bounds = Some(
             self.bounds
@@ -254,4 +256,24 @@ pub fn bind(schema: &Schema, terms: &[IntegerPredicate]) -> Option<ScanPredicate
     Some(ScanPredicate::PruningOnly(Box::new(ScanPredicate::And(
         parts,
     ))))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{IntegerBuildDomain, INTEGER_SET_MAX};
+
+    /// A build may have any number of rows; the summary may not grow with it.
+    #[test]
+    fn a_build_domain_keeps_no_more_keys_than_a_set_may_hold() {
+        let mut domain = IntegerBuildDomain::default();
+        for (seen, key) in (1..).zip(0..1000) {
+            domain.include(key);
+            assert_eq!(domain.keys, seen);
+            assert_eq!(
+                domain.retained.len(),
+                INTEGER_SET_MAX.min(domain.keys as usize)
+            );
+        }
+        assert_eq!(domain.bounds, Some((0, 999)));
+    }
 }
