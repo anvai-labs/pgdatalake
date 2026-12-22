@@ -150,6 +150,7 @@ and §7. External tables have no read-your-writes, streamed or not.
 | B7 | Owner boundaries | With each surviving run inside both the encoded target and the column-chunk cap, this fixture yields one file per run. Larger runs may produce multiple files. |
 | B8 | mutation checks | Removing discard or per-id cuts breaks B3–B5. Tagging finalized rows breaks B6. Restoring JSON sizing breaks B9. |
 | B9 | identical encoded rollover | 100000 compressible one-kilobyte rows at 32 MiB produce one file of identical length on both sides of the admission switch. |
+| B17 | a discard that fails after a failed switch | the rollback retries it for every owner: the surviving rows commit once, also when the first retry fails and an enclosing rollback follows. [fdw-discard-retry-check.py](../../../src/test/lakehouse/fixtures/fdw-discard-retry-check.py) injects the failure in a relinked copy of the module. |
 
 The fixture is [fdw-direct-write-check.py](../../../src/test/lakehouse/fixtures/fdw-direct-write-check.py)'s
 commit-capturing origin with pyarrow as the independent row oracle; B3 and

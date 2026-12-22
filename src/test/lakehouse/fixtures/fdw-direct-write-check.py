@@ -1728,7 +1728,8 @@ def b16_policy_rollback(c, stock):
     c.report(case="b16-policy-rollback", paths=cases)
 
 
-def exercise(db, directory, stock, latin=False):
+def exercise(db, directory, stock, latin=False, only=None):
+    """Run every case, or `only` this one, against a fresh origin."""
     ns_uuid = {"cow_repeat": uuid4(), "repair_binary": uuid4(), "repair": uuid4(), "events": uuid4(), "eventsb": uuid4(), "events_dates": uuid4(),
                "events_nan": uuid4(), "events_wide": uuid4()}
     ns_uuid["restored"] = uuid4()
@@ -1806,6 +1807,8 @@ def exercise(db, directory, stock, latin=False):
         """)
         assert c.sql("SELECT count(*) FROM ev_old") == str(BASE_ROWS)
         assert c.sql("SELECT count(*) FROM ev_b") == "0"
+        if only:
+            return only(c)
         if latin:
             return encoded_rows(c, stock)
         c.b_head = None
@@ -1846,13 +1849,13 @@ def main():
         run_database(stock, encoding)
 
 
-def run_database(stock, encoding):
+def run_database(stock, encoding, only=None):
     db = "fdww_" + uuid4().hex[:10]
     sql("postgres", f"CREATE DATABASE {db} TEMPLATE template0 ENCODING '{encoding}' LOCALE 'C'")
     try:
         sql(db, "CREATE EXTENSION lakehouse")
         with TemporaryDirectory() as directory:
-            exercise(db, Path(directory), stock, encoding == "LATIN1")
+            exercise(db, Path(directory), stock, encoding == "LATIN1", only)
     finally:
         sql("postgres", f"DROP DATABASE IF EXISTS {db} WITH (FORCE)")
 
