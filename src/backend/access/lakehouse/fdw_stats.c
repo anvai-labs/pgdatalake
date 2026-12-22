@@ -1517,14 +1517,30 @@ stats_batch_options(Oid relid, LakehouseOptions *opts)
 }
 
 /*
+ * A query level whose one relation the count path or the managed trivial
+ * count answers, so that no statistics walk sizes it (fdw_trivial_count_of,
+ * managed_is_trivial_count): an aggregate over a single unqualified relation
+ * with no grouping. A wider shape than either decline is harmless here: its
+ * relation is then left to its walk, which asks for itself.
+ */
+static bool
+stats_batch_count_level(Query *query)
+{
+	return query->commandType == CMD_SELECT && query->hasAggs &&
+		list_length(query->rtable) == 1 && query->jointree != NULL &&
+		list_length(query->jointree->fromlist) == 1 &&
+		query->jointree->quals == NULL && query->groupClause == NIL &&
+		query->groupingSets == NIL && query->havingQual == NULL;
+}
+
+/*
  * The lakehouse relations a statement reads whose statistics walk will ask
  * the catalog: base relations of ours in the statement, its subqueries, its
- * CTEs and its sublinks, read as the calling user. A relation read through a
- * view as its owner and a sampled relation are walked by no statistics head,
- * as lakehouse_GetForeignRelSize and lakehouse_managed_rel_size decline them.
- * The parser marks every relation for inheritance until the planner finds it
- * has no children, so that mark decides nothing here: a parent with children
- * costs at most one lookup no walk takes.
+ * referenced CTEs and its sublinks, read as the calling user. Left out, as
+ * the walks leave them: a relation read through a view as its owner, a
+ * sampled relation, an inheritance parent with children, the relation of a
+ * level the count path answers, and the relations of a SELECT CTE nothing
+ * references, which the planner never plans.
  */
 static bool
 stats_batch_collect(Node *node, void *context)
@@ -1544,7 +1560,16 @@ stats_batch_collect(Node *node, void *context)
 
 			if (rte->rtekind != RTE_RELATION || rte->tablesample != NULL ||
 				(rte->relkind != RELKIND_FOREIGN_TABLE &&
-				 rte->relkind != RELKIND_RELATION))
+				 rte->relkind != RELKIND_RELATION) ||
+				stats_batch_count_level(query))
+				continue;
+
+			/*
+			 * The parser marks every relation for inheritance until the
+			 * planner finds it has no children: only a relation that has them
+			 * is left out.
+			 */
+			if (rte->inh && has_subclass(rte->relid))
 				continue;
 			if (rte->perminfoindex != 0)
 			{
@@ -1558,7 +1583,18 @@ stats_batch_collect(Node *node, void *context)
 			if (stats_relation_ours(rte->relid, rte->relkind))
 				*relids = list_append_unique_oid(*relids, rte->relid);
 		}
-		return query_tree_walker(query, stats_batch_collect, context, 0);
+		foreach(lc, query->cteList)
+		{
+			CommonTableExpr *cte = lfirst_node(CommonTableExpr, lc);
+
+			if (cte->cterefcount == 0 && IsA(cte->ctequery, Query) &&
+				((Query *) cte->ctequery)->commandType == CMD_SELECT)
+				continue;
+			if (stats_batch_collect(cte->ctequery, context))
+				return true;
+		}
+		return query_tree_walker(query, stats_batch_collect, context,
+								 QTW_IGNORE_CTE_SUBQUERIES);
 	}
 	return expression_tree_walker(node, stats_batch_collect, context);
 }
@@ -1568,9 +1604,10 @@ stats_batch_collect(Node *node, void *context)
  * lakehouse.catalog_concurrency at a time, before any statistics walk: each
  * walk then takes its table's answer from the planning cycle's scope and
  * makes no load-table request (spec 23 §4). The requests are the walks' own;
- * only the waiting overlaps. A table whose lookup is not answered is asked
- * for by its walk, which reports the catalog's answer as before. Nothing is
- * sent for fewer than two tables or at a concurrency of one.
+ * only the waiting overlaps. A refusal or a 404 is kept for its walk too. No
+ * table option is read, and nothing is sent, when the core would send no
+ * batch (a planning cycle that does not share, or one under a running
+ * statement), for fewer than two tables, or at a concurrency of one.
  */
 static void
 stats_batch_load(Query *parse)
@@ -1578,7 +1615,7 @@ stats_batch_load(Query *parse)
 	MemoryContext batchcxt;
 	MemoryContext oldcxt;
 
-	if (lakehouse_catalog_concurrency < 2)
+	if (lakehouse_catalog_concurrency < 2 || !pg_datalake_catalog_batch_open())
 		return;
 	/* The options carry credentials: they live in a context of their own. */
 	batchcxt = AllocSetContextCreate(CurrentMemoryContext,
@@ -1622,11 +1659,12 @@ stats_batch_load(Query *parse)
 													lakehouse_read_interrupted,
 													&report))
 					CHECK_FOR_INTERRUPTS();
-				ereport(DEBUG1,
-						(errmsg("lakehouse: catalog batch: %u of %u table lookups answered together in %.1f ms (%d at a time)",
-								report.answered, report.asked,
-								report.wall_us / 1000.0,
-								lakehouse_catalog_concurrency)));
+				if (report.asked > 0)
+					ereport(DEBUG1,
+							(errmsg("lakehouse: catalog batch: %u of %u table lookups answered together in %.1f ms (%d at a time)",
+									report.answered, report.asked,
+									report.wall_us / 1000.0,
+									lakehouse_catalog_concurrency)));
 			}
 		}
 	}

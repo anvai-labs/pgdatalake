@@ -28,7 +28,7 @@ use std::sync::Arc;
 use uuid::Uuid;
 
 use crate::catalog::metadata::{Schema, SnapshotSelector, TableMetadata};
-use crate::catalog::rest::RestCatalog;
+use crate::catalog::rest::{RestCatalog, RestError};
 use crate::catalog::types::{CatalogConfig, LoadTableResult};
 use crate::reuse::authority::ReadAuthority;
 use crate::scan::{open_for, ScanPlan, ScanPredicate};
@@ -98,7 +98,17 @@ struct Scope {
     /// In a planning cycle only: the load-table answers a batch received
     /// for tables no walk has reached yet (`crate::catalog_batch`). A walk
     /// takes its table's answer once, instead of asking the catalog.
-    batched: BTreeMap<[u8; 32], (LoadTableResult, S3Options)>,
+    batched: BTreeMap<[u8; 32], BatchedLoad>,
+}
+
+/// One table's load-table answer from a batch (`crate::catalog_batch`), as
+/// the table's walk would have received it: the catalog's answer or its
+/// refusal, the storage options merged over the configuration, and whether
+/// that configuration was asked for in this planning cycle.
+pub(crate) struct BatchedLoad {
+    pub(crate) answer: Result<LoadTableResult, RestError>,
+    pub(crate) s3: S3Options,
+    pub(crate) fresh_config: bool,
 }
 
 /// What the first scan through a catalog learned from it.
@@ -384,16 +394,16 @@ pub(crate) fn batch_open() -> bool {
     !in_a_statement() && plan_open()
 }
 
-/// Keep one answer a batch of table lookups received, under the table's
+/// Keep one answer a batch of table lookups received, refusal included, under the table's
 /// observation key, for the walk of this planning cycle that reaches it.
 /// Outside a sharing planning cycle nothing is kept.
-pub(crate) fn remember_batched_load(key: [u8; 32], answer: LoadTableResult, s3: S3Options) {
+pub(crate) fn remember_batched_load(key: [u8; 32], load: BatchedLoad) {
     if !batch_open() {
         return;
     }
     with_plan(|scope| {
         if scope.batched.len() < CAPACITY {
-            scope.batched.insert(key, (answer, s3));
+            scope.batched.insert(key, load);
         }
     });
 }
@@ -407,7 +417,7 @@ pub(crate) fn planned_or_batched(key: &[u8; 32]) -> bool {
 }
 
 /// Take the batched answer for the table under `key`, once.
-pub(crate) fn take_batched_load(key: &[u8; 32]) -> Option<(LoadTableResult, S3Options)> {
+pub(crate) fn take_batched_load(key: &[u8; 32]) -> Option<BatchedLoad> {
     if !batch_open() {
         return None;
     }

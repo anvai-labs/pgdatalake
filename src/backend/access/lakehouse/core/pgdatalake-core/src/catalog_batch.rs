@@ -7,9 +7,13 @@
 //! catalog route, bearer token, configuration and storage options, and one
 //! counted request per completed exchange. Only the waiting overlaps. The
 //! answers stay in the planning cycle's scope; each walk takes its table's
-//! answer once and asks the catalog for nothing more. A table whose lookup
-//! failed, was cancelled or was never sent is looked up by its walk as before,
-//! so the walk reports the catalog's answer exactly as it did.
+//! answer once and asks the catalog for nothing more. A refusal or a 404 is
+//! kept too, and the walk treats it as its own request's answer: a refusal is
+//! final, and a 404 under a configuration asked for in this cycle is final,
+//! as for the first walk through a catalog. A table whose lookup was
+//! cancelled or never sent is looked up by its walk as before. When the
+//! configuration cannot be had, no batch is sent: the walks ask as before,
+//! after the one configuration request the batch made.
 //!
 //! The requests run on a current-thread runtime on the calling thread, which
 //! under PostgreSQL is the backend's: the request ledger's capture and the
@@ -45,19 +49,27 @@ pub(crate) struct Lookup {
 pub(crate) struct Report {
     /// Lookups sent.
     pub(crate) asked: usize,
-    /// Answers kept for the cycle's walks.
+    /// Lookups the catalog answered (refusals are kept for their walks too).
     pub(crate) answered: usize,
     /// The batch's wall time, configuration included.
     pub(crate) wall: Duration,
 }
 
-/// A lookup that will be sent: its client and the key its answer is kept under.
+/// A lookup that will be sent: its client, the key its answer is kept under,
+/// and whether its configuration was asked for in this cycle.
 struct Ready {
     client: CatalogClient,
     key: [u8; 32],
     s3: crate::storage::S3Options,
+    fresh_config: bool,
     namespace: Vec<String>,
     table: String,
+}
+
+/// Whether a batch would be sent now: a sharing planning cycle is open and
+/// no statement is running. The host asks before naming its tables.
+pub(crate) fn open() -> bool {
+    scope::batch_open()
 }
 
 /// Look up `lookups` together, at most `concurrency` at a time, and keep each
@@ -114,10 +126,15 @@ pub(crate) fn load_all(
     let answers = runtime.block_on(wait_for_read(interrupt, wave))?;
     let mut answered = 0;
     for (item, answer) in answers {
-        if let Ok(answer) = answer {
-            scope::remember_batched_load(item.key, answer, item.s3.clone());
-            answered += 1;
-        }
+        answered += usize::from(answer.is_ok());
+        scope::remember_batched_load(
+            item.key,
+            scope::BatchedLoad {
+                answer,
+                s3: item.s3.clone(),
+                fresh_config: item.fresh_config,
+            },
+        );
     }
     Ok(Report {
         asked: ready.len(),
@@ -156,6 +173,8 @@ fn prepare(lookups: &[Lookup]) -> Vec<Ready> {
         return Vec::new();
     }
     let mut ready = Vec::with_capacity(chosen.len());
+    // per catalog key: whether its configuration was asked for in this cycle
+    let mut fresh = std::collections::BTreeMap::new();
     for (lookup, key) in chosen {
         let Ok(client) = CatalogClient::new(
             &lookup.endpoint,
@@ -165,14 +184,18 @@ fn prepare(lookups: &[Lookup]) -> Vec<Ready> {
         ) else {
             continue;
         };
-        let Ok((config, _)) = client.lent_config() else {
-            continue;
+        // A configuration that cannot be had would be asked for again by
+        // every walk: send no batch, so the walks pay what they paid before.
+        let Ok((config, asked)) = client.lent_config() else {
+            return Vec::new();
         };
+        let fresh_config = *fresh.entry(client.statement_key()).or_insert(asked);
         let s3 = client.merged_storage(&config);
         ready.push(Ready {
             client,
             key,
             s3,
+            fresh_config,
             namespace: lookup.namespace.clone(),
             table: lookup.table.clone(),
         });
@@ -310,35 +333,119 @@ mod tests {
         assert_eq!(releaser.join().unwrap(), TABLES.len());
     }
 
-    /// A table the catalog refuses in the batch is asked for again by its
-    /// walk, which fails with the catalog's answer as it did before; the
-    /// other tables' answers serve their walks.
+    /// Catalog requests the origin served since `mark`: (config, load-table).
+    fn catalog_since(origin: &Origin, mark: usize) -> (usize, usize) {
+        let served = origin.since(mark);
+        let config = served.iter().filter(|r| r.path == "/v1/config").count();
+        let loads = served
+            .iter()
+            .filter(|r| r.path.starts_with("/v1/namespaces/"))
+            .count();
+        (config, loads)
+    }
+
+    /// One planning cycle over `tables` at `width`, its walks run in order:
+    /// whether each walk succeeded, and the catalog requests of the cycle.
+    fn cycle(
+        origin: &Origin,
+        tables: &[&str],
+        width: usize,
+        keep_config: bool,
+    ) -> (Vec<bool>, (usize, usize)) {
+        scope::set_mode(ReuseScope::Statement);
+        crate::reuse::config_cache::set_enabled(keep_config);
+        scope::enter_plan();
+        let mark = origin.mark();
+        let lookups: Vec<Lookup> = tables.iter().map(|table| lookup(origin, table)).collect();
+        let _ = load_all(&lookups, width, None);
+        let walked = tables
+            .iter()
+            .map(|table| origin.stats_named("", "secret-a", table).is_some())
+            .collect();
+        let requests = catalog_since(origin, mark);
+        scope::leave_plan();
+        scope::drop_plan_loads();
+        crate::reuse::config_cache::set_enabled(false);
+        (walked, requests)
+    }
+
+    /// A table the catalog refuses in the batch is not asked for again: its
+    /// walk fails with the batch's answer, as it would have with its own, and
+    /// the other tables' answers serve their walks.
     #[test]
-    fn a_failed_lookup_is_left_to_its_walk() {
+    fn a_refused_lookup_is_the_walks_answer() {
+        let refused = || {
+            let origin = origin();
+            origin.fail(&route("b"), 503);
+            origin
+        };
+        let serial = cycle(&refused(), &TABLES, 1, false);
+        let batched = cycle(&refused(), &TABLES, 8, false);
+        assert_eq!(serial, (vec![true, false, true], (1, 3)));
+        assert_eq!(batched, serial);
+    }
+
+    /// A table the catalog does not know costs what it cost the walks: under
+    /// a configuration asked for in this cycle the 404 is final; under one
+    /// the backend kept, the walk asks for the configuration again and loads
+    /// once more, exactly as one after another.
+    #[test]
+    fn a_missing_table_costs_what_it_cost_the_walks() {
+        let missing = || {
+            Origin::with_warehouses(
+                table_objects(),
+                ["b", "c"]
+                    .iter()
+                    .map(|table| (route(table), METADATA.to_string()))
+                    .collect(),
+                BTreeMap::new(),
+            )
+        };
+        for keep in [false, true] {
+            let run = |width| {
+                let origin = missing();
+                if keep {
+                    // the backend already holds the configuration
+                    crate::reuse::config_cache::set_enabled(true);
+                    scope::enter_plan();
+                    let _ = origin.stats_named("", "secret-a", "b");
+                    scope::leave_plan();
+                    scope::drop_plan_loads();
+                }
+                cycle(&origin, &TABLES, width, keep)
+            };
+            let serial = run(1);
+            let batched = run(8);
+            assert_eq!(serial.0, [false, true, true], "keep {keep}");
+            assert_eq!(batched, serial, "keep {keep}");
+        }
+    }
+
+    /// When the configuration cannot be had, no batch is sent: the walks ask
+    /// as before, after the batch's one configuration request.
+    #[test]
+    fn a_failing_configuration_sends_no_batch() {
         let origin = origin();
-        origin.fail(&route("b"), 503);
+        for _ in 0..=TABLES.len() {
+            origin.script("/v1/config", Answer::Status(503));
+        }
         scope::set_mode(ReuseScope::Statement);
         crate::reuse::config_cache::set_enabled(false);
         scope::enter_plan();
-        let report = load_all(&lookups(&origin), 8, None).unwrap();
         let mark = origin.mark();
-        let a = origin.stats_named("", "secret-a", "a");
-        let b = origin.stats_named("", "secret-a", "b");
-        let c = origin.stats_named("", "secret-a", "c");
+        let report = load_all(&lookups(&origin), 8, None).unwrap();
+        let batch = catalog_since(&origin, mark);
+        let walked: Vec<bool> = TABLES
+            .iter()
+            .map(|table| origin.stats_named("", "secret-a", table).is_some())
+            .collect();
+        let all = catalog_since(&origin, mark);
         scope::leave_plan();
         scope::drop_plan_loads();
-        assert_eq!((report.asked, report.answered), (3, 2));
-        assert_eq!((a, c), (Some(catalog(0, 0)), Some(catalog(0, 0))));
-        assert_eq!(b, None);
-        // the walks' catalog requests (walk a also reads the metadata the
-        // statistics memo does not hold yet)
-        let walked: Vec<_> = origin
-            .since(mark)
-            .iter()
-            .filter(|served| served.path.starts_with("/v1/"))
-            .map(|served| (served.path.clone(), served.status))
-            .collect();
-        assert_eq!(walked, [(route("b"), 503)]);
+        assert_eq!((report.asked, report.answered), (0, 0));
+        assert_eq!(batch, (1, 0));
+        assert_eq!(walked, [false; 3]);
+        assert_eq!(all, (1 + TABLES.len(), 0));
     }
 
     /// Outside a planning cycle, at a width of one, or for one table,

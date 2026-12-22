@@ -4250,6 +4250,18 @@ pub unsafe extern "C" fn pg_datalake_catalog_batch_load(
     ok
 }
 
+/// Whether [`pg_datalake_catalog_batch_load`] would send a batch now: a
+/// planning cycle that shares is open and no statement is running. The host
+/// asks before it names a statement's tables, so it reads no table options
+/// and logs no batch when none would be sent.
+///
+/// # Safety
+/// No pointers; always safe.
+#[no_mangle]
+pub extern "C" fn pg_datalake_catalog_batch_open() -> bool {
+    contained("catalog batch open", false, crate::catalog_batch::open)
+}
+
 /// The ceiling of `lakehouse.catalog_concurrency`: the most table lookups one
 /// batch has in flight.
 pub const PG_DATALAKE_CATALOG_CONCURRENCY_MAX: i32 = 32;

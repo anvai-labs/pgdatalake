@@ -663,34 +663,51 @@ five tables waited about 140 ms in planning for answers that do not depend
 on each other.
 
 **What changes.** When the outermost planning cycle begins, the host names
-the lakehouse tables the statement reads (`fdw_stats.c`,
-`stats_batch_load`): base relations of ours in the statement, its
-subqueries, its CTEs and its sublinks, read as the calling user. It decides
-which of them a walk would ask the catalog for exactly as the walk decides:
-a capture-bound managed table, a relation the role may read no column of,
-and a bound or scoped table are left out, and so is a relation whose
-options the walk fails open on. With two or more left, the core sends their
-load-table requests together, at most `lakehouse.catalog_concurrency`
-(`USERSET`, 1 to 32, default 8) at a time (`catalog_batch.rs`). The
-configuration comes first, from the scope, the backend's memory or one
-request, as a walk takes it. Each answer stays in the planning cycle's scope
-under the table's observation key; the table's walk takes it once and sends
-no load-table request. An answer no walk takes ends with the cycle.
+the lakehouse tables whose statistics walk will ask the catalog
+(`fdw_stats.c`, `stats_batch_load`): base relations of ours in the
+statement, its subqueries, its referenced CTEs and its sublinks, read as the
+calling user. It leaves out what the walks leave out: a relation read
+through a view as its owner, a sampled relation, an inheritance parent with
+children, the one relation of a level the count path answers (an aggregate
+over a single unqualified relation with no grouping, a shape wider than the
+count path's own declines, whose extra cases are simply asked for by their
+walks), and a SELECT CTE nothing references, which the planner never plans.
+It then admits each table as the walk admits it: a capture-bound managed
+table, a relation the role may read no column of, a bound or scoped table
+and a relation whose options the walk fails open on are left to their walks.
+With two or more left, the core sends their load-table requests together,
+at most `lakehouse.catalog_concurrency` (`USERSET`, 1 to 32, default 8) at
+a time (`catalog_batch.rs`). The configuration comes first, from the scope,
+the backend's memory or one request, as a walk takes it. Each answer, a
+refusal or a 404 included, stays in the planning cycle's scope under the
+table's observation key; the table's walk takes it once and sends no
+load-table request. An answer no walk takes ends with the cycle. The host
+asks the core first whether a batch would be sent: in a planning cycle that
+does not share, or one a running statement opened, it reads no table
+options and sends nothing.
 
 **What does not change.** The requests are the walks' own: the same route,
 prefix, bearer token, configuration and storage options, and one counted
 request per completed exchange in the request ledger. Only the waiting
-overlaps. A table whose lookup fails, or that the batch does not send, is
-looked up by its walk as before, which reports the catalog's answer as it
-did: a failed batched lookup costs that table one more request. The requests
-run on a current-thread runtime on the backend's own thread, so the
-ledger's per-thread capture and the read profile see them, and the host's
-interrupt probe drops the whole wave: every request has ended before control
-returns to PostgreSQL, and no answer of an interrupted batch is kept. With
+overlaps. A walk treats a batched refusal or 404 as its own request's
+answer: a refusal is final, and so is a 404 under a configuration asked for
+in this planning cycle, as for the first walk through a catalog; a 404 under
+a configuration the backend kept is followed as a moved route, with one more
+configuration and one more load-table request, as before. So a statement
+costs what its walks cost one after another. Two exceptions: when the
+configuration cannot be had, the batch's one configuration request is sent
+in addition and no batch follows; and a table the statement names that no
+walk reaches (a relation the planner removes, such as a join it proves
+unnecessary) costs the batch's load-table request. The requests run on a
+current-thread runtime on the backend's own thread, so the ledger's
+per-thread capture and the read profile see them, and the host's interrupt
+probe drops the whole wave: every request has ended before control returns
+to PostgreSQL, and no answer of an interrupted batch is kept; the
+configuration request before the wave waits as a walk's does. With
 `lakehouse.reuse_scope = off`, outside a planning cycle, for one table or at
-a concurrency of 1 nothing is sent together. DEBUG1 reports each batch:
-`lakehouse: catalog batch: N of M table lookups answered together in X ms
-(C at a time)`.
+a concurrency of 1 nothing is sent together. DEBUG1 reports each batch that
+sent a request: `lakehouse: catalog batch: N of M table lookups answered
+together in X ms (C at a time)`.
 
 What remains serial: the metadata and manifests a walk reads when the
 backend's statistics memo does not hold its table, and the executor's own
