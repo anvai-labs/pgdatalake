@@ -1680,6 +1680,16 @@ PostgreSQL rounds the result and floors an empty join at one row.
 Normal costing and executor checks remain in force. The estimate
 provides no proof for pruning or query rewrites.
 
+Allow the planner's grouping entry in addition to the existing range
+table limit for ordinary GROUP BY. Require a group clause and no
+remaining grouping sets for that entry. Keep the two base relations,
+restriction checks and exact join conditions unchanged. Only estimate
+the join below grouping. A pushed-down HAVING clause must pass the
+same checks as other restrictions. The [five-query study][reuse-counts]
+found fewer temporary writes but higher backend CPU on two workloads.
+
+[reuse-counts]: modules/fixtures/sf10-gap/join-reuse.md
+
 Record the sizing role in private planner state. At planner shutdown,
 after chaining any prior shutdown hook, mark the plan role dependent
 for cache reuse. Only if both the planner and statement still lack a
@@ -1866,6 +1876,10 @@ remains SeaweedFS until the compose-swap slice lands.
 - No per-query online learning: the loop is batch retrain from telemetry, receipt-gated.
 
 ## Superseded
+
+2026-12-21 · §6.5 excluded RTE_GROUP. The grouped return queries
+showed that this lost eligible two-table estimates. Account for
+ordinary grouping separately from the join inputs.
 
 2026-12-21 · §6.5 used one invalidation counter across collection
 and reuse. An unrelated table rename discarded a completed pair.
