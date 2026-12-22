@@ -85,6 +85,7 @@
 #include "utils/typcache.h"
 
 #include "lakehouse_fdw.h"
+#include "type_matrix.h"
 #ifndef LAKEHOUSE_STOCK_FDW
 #include "access/tableam.h"
 #include "lakehouse_tableam.h"
@@ -1648,89 +1649,6 @@ lakehouse_stats_rel_rows(Oid relid, const char *selector, int64 *rows_out)
 	return true;
 }
 
-/* ---------------------------------------------------------------------
- * Conversion totality of one attribute over its Iceberg field
- * ---------------------------------------------------------------------
- */
-
-/*
- * Does the attribute receive every value of its field without a conversion
- * error or rounding?  Decided from the field's type in the table schema
- * (doc 05): the PostgreSQL type the type matrix assigns, or a lossless
- * widening of it, reads every value.  A narrower declaration (a numeric(p,s)
- * below the decimal's precision or at another scale, an integer below a
- * long), a date or timestamp (the Iceberg ranges exceed PostgreSQL's), a
- * bounded varchar or bpchar, and a type outside the matrix (nanosecond
- * timestamps, uuid, fixed, binary, nested types) convert without error only
- * for the values that happen to fit.
- *
- * A declared numeric(p',s') rescales every value to s'.  At a larger scale
- * the digits grow by s' - s, so precision alone does not bound the result
- * (decimal(5,0) 99999 overflows numeric(5,2)); at a smaller scale the value
- * is rounded.  Only the field's own scale with at least its precision
- * receives every value unchanged.
- */
-static bool
-stat_conversion_exact(Form_pg_attribute attr, int32 type_code, uint32 precision, uint32 scale)
-{
-	int32		typmod = attr->atttypmod;
-
-	switch (type_code)
-	{
-		case PG_DATALAKE_STAT_TYPE_INT:
-			return attr->atttypid == INT4OID || attr->atttypid == INT8OID;
-		case PG_DATALAKE_STAT_TYPE_LONG:
-			return attr->atttypid == INT8OID;
-		case PG_DATALAKE_STAT_TYPE_FLOAT:
-			return attr->atttypid == FLOAT4OID || attr->atttypid == FLOAT8OID;
-		case PG_DATALAKE_STAT_TYPE_DOUBLE:
-			return attr->atttypid == FLOAT8OID;
-		case PG_DATALAKE_STAT_TYPE_TIME:
-			return attr->atttypid == TIMEOID &&
-				(typmod < 0 || typmod == MAX_TIME_PRECISION);
-		case PG_DATALAKE_STAT_TYPE_BOOLEAN:
-			return attr->atttypid == BOOLOID;
-		case PG_DATALAKE_STAT_TYPE_STRING:
-			/* Iceberg strings can contain NUL, which PostgreSQL rejects. */
-			return false;
-		case PG_DATALAKE_STAT_TYPE_DECIMAL:
-			if (attr->atttypid != NUMERICOID)
-				return false;
-			if (typmod < 0)
-				return true;	/* numeric holds every decimal(38,s) */
-			typmod -= VARHDRSZ;
-			return ((typmod >> 16) & 0xffff) >= (int32) precision &&
-				(typmod & 0xffff) == (int32) scale;
-		default:
-			return false;
-	}
-}
-
-/*
- * Prove conversions against the already-open probe, even with recorded
- * statistics or a cached plan. No catalog or file opens. A native input
- * function can still raise an error, including on a non-key attribute.
- */
-bool
-lakehouse_session_projection_exact(ScanSession *session, TupleDesc desc,
-								   const int *attnos, int count)
-{
-	PgDatalakeProjectedType *columns;
-	bool		exact;
-
-	if (count == 0)
-		return false;
-	columns = palloc0_array(PgDatalakeProjectedType, count);
-	for (int p = 0; p < count; p++)
-		columns[p].name = NameStr(TupleDescAttr(desc, attnos[p])->attname);
-	exact = pg_datalake_scan_projection_types(session, columns, count);
-	for (int p = 0; exact && p < count; p++)
-		exact = stat_conversion_exact(TupleDescAttr(desc, attnos[p]),
-									  columns[p].type_code, columns[p].precision, columns[p].scale);
-	pfree(columns);
-	return exact;
-}
-
 bool
 lakehouse_scan_projection_exact(LakehouseExecState *scan, TupleDesc desc)
 {
@@ -1945,7 +1863,7 @@ lakehouse_stats_columns_exact(Query *query, RangeTblEntry *rte,
 				 */
 				if (!st->matched || st->ambiguous ||
 					strpbrk(NameStr(attr->attname), ";:") != NULL ||
-					!stat_conversion_exact(attr, st->stat.type_code, st->stat.precision, st->stat.scale))
+					!lakehouse_type_matrix_exact(attr, st->stat.type_code, st->stat.precision, st->stat.scale))
 					exact = false;
 			}
 		}

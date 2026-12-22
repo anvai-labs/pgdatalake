@@ -482,7 +482,7 @@ sample, extra build scan, plan change or event capture.
 | PostgreSQL parallel hash or finite date keys | Existing merged range |
 
 For the PostgreSQL set path, require a unique field match and
-[lossless conversion](../../../src/backend/access/lakehouse/fdw_stats.c)
+[lossless conversion](../../../src/backend/access/lakehouse/type_matrix.c)
 for **every projected probe column** in the open scan's Iceberg schema.
 Check once per serial probe, on demand, when a completed integer build
 has at least two distinct keys and fits the cap. Resolve each projected name
