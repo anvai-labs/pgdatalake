@@ -14,6 +14,22 @@ from zipfile import ZipFile
 import reader_conformance as kit
 
 
+def names_below(lock, root):
+    """The packages that `root` can reach in a parsed Cargo.lock, itself included."""
+    versions, edges = {}, {}
+    for package in lock["package"]:
+        versions.setdefault(package["name"], []).append(package["version"])
+        edges[package["name"], package["version"]] = package.get("dependencies", ())
+    seen, todo = set(), [root]
+    while todo:
+        name, *version = todo.pop().split()[:2]
+        for key in ((name, v) for v in version or versions[name]):
+            if key not in seen:
+                seen.add(key)
+                todo += edges[key]
+    return {name for name, _ in seen}
+
+
 class Distribution(unittest.TestCase):
     def setUp(self):
         temp = TemporaryDirectory()
@@ -88,18 +104,23 @@ class Distribution(unittest.TestCase):
             self.assertNotIn(section, contracts)
         # A feature of a shared dependency can still pull one of these in.
         lock = tomllib.loads((lake / "core/Cargo.lock").read_text())
-        edges = {p["name"]: [d.split()[0] for d in p.get("dependencies", ())] for p in lock["package"]}
-        below, todo = set(), ["anvai-io-contracts"]
-        while todo:
-            name = todo.pop()
-            if name not in below:
-                below.add(name)
-                todo += edges[name]
+        below = names_below(lock, "anvai-io-contracts")
+        locked = {package["name"] for package in lock["package"]}
         for host in ("arrow", "parquet", "object_store", "tokio", "reqwest", "pgdatalake-core"):
-            self.assertIn(host, edges)
+            self.assertIn(host, locked)
             self.assertNotIn(host, below)
         self.assertFalse((lake / "stock").exists())
         self.assertFalse((lake / "tableam.c").exists())
+
+    def test_every_locked_version_is_followed(self):
+        def package(name, version, *dependencies):
+            return {"name": name, "version": version, "dependencies": list(dependencies)}
+
+        # Cargo names the version only where several are locked.
+        lock = {"package": [package("top", "1", "a 1", "b"), package("a", "1", "host"),
+                            package("a", "2"), package("b", "1", "a 2"), package("host", "1")]}
+        self.assertEqual(names_below(lock, "top"), {"top", "a", "b", "host"})
+        self.assertEqual(names_below(lock, "b"), {"b", "a"})
 
     def test_missing_input_cannot_create_an_incomplete_candidate(self):
         with patch.dict(kit.INPUTS, reader=(*kit.INPUTS["reader"], "absent.py")):

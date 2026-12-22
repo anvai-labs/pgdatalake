@@ -28,3 +28,76 @@ fn absent_members_get_the_same_defaults() {
         "refs":{"main":{"snapshot-id":7,"type":"branch"}}}"#;
     assert_eq!(rewrite(bare), MINIMAL);
 }
+
+/// A table on `main` whose snapshots are `(id, sequence number)`.
+fn table(head: Option<i64>, snapshots: &[(i64, Option<i64>)]) -> TableMetadata {
+    let mut table: TableMetadata = serde_json::from_str(MINIMAL).unwrap();
+    let like = table.snapshots.remove(0);
+    table.snapshots = snapshots
+        .iter()
+        .map(|&(snapshot_id, sequence_number)| {
+            let mut snapshot = like.clone();
+            snapshot.snapshot_id = snapshot_id;
+            snapshot.sequence_number = sequence_number;
+            snapshot
+        })
+        .collect();
+    table.current_snapshot_id = head;
+    match head {
+        Some(id) => table.refs.get_mut("main").unwrap().snapshot_id = id,
+        None => table.refs.clear(),
+    }
+    table
+}
+
+#[test]
+fn only_an_empty_table_can_name_minus_one_as_its_head() {
+    assert_eq!(table(None, &[]).scan_head(), None);
+    assert_eq!(table(Some(-1), &[]).scan_head(), None);
+    assert_eq!(table(Some(-1), &[(7, None)]).scan_head(), Some(-1));
+    assert_eq!(table(Some(7), &[(7, None)]).scan_head(), Some(7));
+}
+
+#[test]
+fn a_write_needs_one_resolved_head() {
+    let unresolved = Err("unresolved Iceberg write head");
+    assert_eq!(table(None, &[]).write_head(), Ok(None));
+    assert_eq!(
+        table(Some(7), &[(5, None), (7, None)]).write_head(),
+        Ok(Some(7))
+    );
+    assert_eq!(
+        table(Some(7), &[(7, None), (7, None)]).write_head(),
+        Err("duplicate snapshot ID in write history")
+    );
+    // History without a head, a head that is absent and one no writer uses.
+    assert_eq!(table(None, &[(7, None)]).write_head(), unresolved);
+    assert_eq!(table(Some(8), &[(7, None)]).write_head(), unresolved);
+    assert_eq!(table(Some(0), &[(0, None)]).write_head(), unresolved);
+    // `main` must be a branch at the same snapshot.
+    let mut other = table(Some(7), &[(5, None), (7, None)]);
+    other.refs.get_mut("main").unwrap().snapshot_id = 5;
+    assert_eq!(other.write_head(), unresolved);
+    let mut tag = table(Some(7), &[(7, None)]);
+    tag.refs.get_mut("main").unwrap().kind = "tag".into();
+    assert_eq!(tag.write_head(), unresolved);
+    tag.refs.clear();
+    assert_eq!(tag.write_head(), Ok(Some(7)));
+}
+
+#[test]
+fn a_replacement_needs_unique_sequence_numbers() {
+    let valid = |last, sequences: &[Option<i64>]| {
+        let snapshots: Vec<_> = (1..).zip(sequences.iter().copied()).collect();
+        let mut table = table(None, &snapshots);
+        table.last_sequence_number = last;
+        table.replacement_sequences_valid()
+    };
+    assert!(valid(Some(2), &[Some(1), Some(2)]));
+    // Snapshots from before version 2 share zero.
+    assert!(valid(Some(2), &[None, Some(0), Some(2)]));
+    assert!(!valid(None, &[Some(1)]));
+    assert!(!valid(Some(2), &[Some(1), Some(1)]));
+    assert!(!valid(Some(2), &[Some(3)]));
+    assert!(!valid(Some(2), &[Some(-1)]));
+}
