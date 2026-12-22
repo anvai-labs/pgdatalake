@@ -74,7 +74,7 @@ handlers[kind](ctx)
 
 ## Superseded
 
-Was `src/gone/in-a-section.c`, and so was [that](gone/section.md).
+Was `src/gone/in-a-section.c`, and so was `src/gone/section.md`.
 
 ### Still superseded, at a lower level
 
@@ -307,48 +307,33 @@ class SpecPathsTest(unittest.TestCase):
 
     def test_a_note_that_does_not_close_in_its_text_is_refused(self):
         for end in ("", "\n\nLater )*", "\n```\n)*\n```", "\n## Next )*", "\n<!-- c )* -->",
-                    "\n```\nx\n```\nlater )*", "\n## Next\nlater )*",
-                    "\n> later )*", "\n- later )*", "\n  2. later )*", "\n2.\nlater )*",
-                    "\n***\nlater )*", "\n    # x )*", "\n    ```\nlater )*", "\n    ~~~\nlater )*",
-                    "\n    <!-- c -->\nlater )*", "\n[^1]: later.md )*",
-                    "\n---|:--\nlater )*"):
+                    "\n```\nx\n```\nlater )*", "\n## Next\nlater )*"):
             with self.subTest(end=end):
                 self.setUp()
                 self.refused("*(Superseded 2026-12-17: open, `src/gone/x.c`" + end, 5,
                              "a superseded note does not close")
 
-    def test_a_note_in_a_quote_ends_at_its_blank_line(self):
-        self.refused("> *(Superseded 2026-12-17: old\n>\n> [gone](gone.md)\n>\n> end)*", 5,
-                     "a superseded note does not close")
-
-    def test_a_note_that_may_open_in_indented_code_is_refused(self):
-        for start in ("    ", "\t", "  \t", "-     ", ">\t", "    See "):
-            with self.subTest(start=start):
+    def test_a_note_is_what_stands_between_its_marks(self):
+        for body in ("- item\n- src/gone/a.c", "> src/gone/a.c", "a | b\n---|---\nsrc/gone/a.c | b"):
+            with self.subTest(body=body):
                 self.setUp()
-                self.refused(f"{start}*(Superseded 2026-12-17: x\n[a](gone.md))*", 5,
-                             "a superseded note opens after four columns of indentation")
-
-    def test_a_note_runs_over_lines_that_continue_its_paragraph(self):
-        for line in ("old", "é", "2 a", "2.5 a", "`a`", "**a** b", "*a* b", "[a](old.md)", "(a)",
-                     "\"a\"", "/a", ".a", "— a", "“a”", "§5", "→ a", "        a"):
-            with self.subTest(line=line):
-                self.setUp()
-                result = self.other(f"*(Superseded 2026-12-17: a\n{line} src/gone/a.c\n)* src/gone/b.c")
-                self.assertEqual(self.problems(result), [self.cited("src/gone/b.c", 7)])
+                result = self.other(f"*(Superseded 2026-12-17: a\n{body}\n)* src/gone/b.c")
+                self.assertEqual(self.problems(result),
+                                 [self.cited("src/gone/b.c", 7 + body.count("\n"))])
 
     def test_what_may_end_a_superseded_section_is_refused(self):
         for body, number in (("- item\n\n    ## Live", 9), ("- item\n\n\t## Live", 9), ("1.  a\n    - # Live", 8),
                              ("The count was\n14. It rose.\n---", 9),
-                             ("The count was\n14. It rose.\n===", 9), ("- a\n  ===", 8), ("- a\n-", 8), ("x <h2>Live</h2>", 7),
+                             ("The count was\n14. It rose.\n===", 9), ("- a\n-", 8), ("x <h2>Live</h2>", 7),
                              ("- a\n\n    <H1 id=x>Live</H1>", 9)):
             with self.subTest(body=body):
                 self.setUp()
-                self.refused(f"## Superseded\n\n{body}\n\n[gone](gone.md)", number, "")
-        self.assertEqual(self.other("## Superseded\n\nold\n\n---\n\n[gone](gone.md)").returncode, 0)
+                self.refused(f"## Superseded\n\n{body}\n\nsrc/gone/x.c", number, "may be a heading")
+        self.assertEqual(self.other("## Superseded\n\nold\n\n---\n\nsrc/gone/x.c").returncode, 0)
 
     def test_a_higher_heading_ends_a_superseded_section(self):
-        result = self.other("## Old\n\n### Superseded\n\n[a](old.md)\n\n## Live\n\n[a](gone.md)")
-        self.assertEqual(self.problems(result), [f"{OTHER}:13: link to gone.md, which is not in the tree"])
+        result = self.other("## Old\n\n### Superseded\n\nsrc/gone/a.c\n\n## Live\n\nsrc/gone/b.c")
+        self.assertEqual(self.problems(result), [self.cited("src/gone/b.c", 13)])
 
     def test_unusual_whitespace_is_refused(self):
         for char in "\ufeff\x0c\x0b\x00\x1f\x7f\x85\xa0\u2028":
@@ -372,14 +357,16 @@ class SpecPathsTest(unittest.TestCase):
         self.assertEqual(self.problems(result),
                          [self.cited("src/gone/b.c"), self.cited("src/gone/e.c", 6)])
 
-    def test_a_definition_in_superseded_text_is_checked(self):
-        # It defines its label for the whole document. A link there is exempt.
-        for body, number in (("## Superseded\n\n[x](old.md)\n\n[r]: gone.md", 9),
-                             ('[r *(Superseded 2026-12-17: x]: gone.md ")*"', 5)):
+    def test_a_link_in_superseded_text_is_checked(self):
+        for body in ("## Superseded\n\n[x](gone.md)", "## Superseded\n\n[r]: gone.md",
+                     "*(Superseded 2026-12-17: src/gone/x.c\n\\\n[x](gone.md))*"):
             with self.subTest(body=body):
                 self.setUp()
                 self.assertEqual(self.problems(self.other(body)),
-                                 [f"{OTHER}:{number}: link to gone.md, which is not in the tree"])
+                                 [f"{OTHER}:7: link to gone.md, which is not in the tree"])
+        self.setUp()
+        self.refused("## Superseded\n\n[x](<gone.md>)", 7, "no plain target")
+        self.refused('## Superseded\n\nx <a href="gone.md">x</a>', 7, "an HTML href or src")
 
     def test_a_comment_is_read(self):
         self.fails_on(f"After the comment `{HERE}` is read.", "src/gone/after-a-comment.c")

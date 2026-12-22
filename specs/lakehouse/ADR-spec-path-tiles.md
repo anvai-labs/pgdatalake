@@ -2,7 +2,7 @@
 
 ## Decision · 2026-12-22
 
-Check every link target in the text, shown by GitHub or not. Do not read
+Check every link target in the text, shown by GitHub or not, superseded or not. Do not read
 Markdown to decide which links count. The fixture tiles and their ratchet
 are retired; their documents remain as test cases.
 
@@ -22,36 +22,33 @@ or refuse too much, which the author sees.
 
 ### Evidence
 
-- On the 134 specs checked at `0799ccfe2c0`, both readers give the same 2,575
-  citations. One line of RULES section 7 needed rewording.
+- On the 134 specs checked at `0799ccfe2c0`, the scan finds each of the 2,575
+  citations the previous reader finds, and the links in superseded text. One line of RULES section 7 needed rewording.
 - [The cases file](../../scripts/spec_path_cases.json) holds the documents of
   the tiles and of #520 that have a live relative link, with the targets that
-  cmark-gfm or GitHub shows. The previous reader misses at least one in 32 of
-  them. The scan reports or refuses all of them.
+  cmark-gfm or GitHub shows. The previous reader misses at least one in 34 of
+  those 148. The scan reports or refuses all of them, and 12 that the reviews
+  of this change added.
 - Judged by cmark-gfm on 60,000 random documents rich in definitions, the
   scan missed no live relative link; the previous reader missed one or more in
   1,140. It refused 34,132 of them, the previous reader 15,799. Over 14 other
-  generators of 3,000 documents each, every miss was in superseded text.
-- On 600,000 random documents rich in superseded sections and notes, with
-  their extents taken from the rendered HTML, two reads differ. In both the
-  link is in a footnote written in a superseded section.
-- The check is 272 lines instead of 1,257.
+  generators of 3,000 documents each and 600,000 documents rich in superseded
+  sections and notes, it missed none.
+- The check is 255 lines instead of 1,257.
 
 ### Trade-offs
 
 1. Inline code that looks like a link is reported or refused. Put it in a
    fenced block or reword it.
 2. Targets are plain: no angle brackets, parentheses, spaces or backslashes.
-3. What is superseded is defined on the source text, not on the rendered
-   page. Both extents close by construction, not by a list of bad shapes. A
-   further line of a note must start as no Markdown block does. Markdown has
-   three kinds of heading, and in a superseded section the check refuses a
-   line that may be one it does not read. One note in RULES moved two columns
-   left for this; it renders the same. This exemption and fenced
-   code, for links, are the only text left out. Headings and fences still
-   come from the shared block reader, which refuses what it cannot tell.
-4. Change the check again only for a dead link that passes silently outside
-   superseded text. If the fix needs a model of Markdown, reconsider this
+3. Superseded text is exempt for the former paths it names, never for its
+   links: 13 mentions on the reviewed tree need the first, and no link the
+   second. Exempting links let every doubt about where a note or a section
+   ends hide a dead one, as three review rounds of this change showed. What
+   is superseded is defined on the source text. In a superseded section the
+   check refuses a line that may be a heading it does not read.
+4. Change the check again only for a dead link, or a dead path outside
+   superseded text, that passes silently. If the fix needs a model of Markdown, reconsider this
    decision first.
 
 ## Superseded · 2026-12-22
@@ -169,7 +166,7 @@ python3 -m venv .venv
 .venv/bin/python -B scripts/check_spec_path_tiles.py --generate tables --limit 50
 ```
 
-The [generators](../../scripts/spec_path_documents.py) include 14 seeded
+The generators in `scripts/spec_path_documents.py` include 14 seeded
 families. The seven matrices enumerate 2,467,302 bracket inputs (including
 the original duplicate final separators), 34,560 tables, 50,688 definition
 inputs, 33,000 list items, 6,144 lazy lines, 2,592 pipe placements and

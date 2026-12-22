@@ -2,22 +2,21 @@
 
 Reads every Markdown file under specs/lakehouse except the session records
 (retro/, handoffs/, HANDOFF-*.md) and the upstream proposals and patches
-(upstream/). Outside text marked superseded, two kinds of citation must
-resolve to a tracked file or directory:
+(upstream/). Two kinds of citation must resolve to a tracked file or directory:
 
-* a repository-rooted path (src/..., scripts/..., specs/..., .github/...);
-* a relative link's target. Its anchor is not checked.
+* a relative link's target, everywhere. Its anchor is not checked;
+* a repository-rooted path (src/..., scripts/..., specs/..., .github/...),
+  outside text marked superseded, which may name former paths.
 
 The check does not work out which links GitHub shows. A Markdown link or
 definition has its target right after "](" or "]:", so the target after each
-of them is checked, in a code span or a comment too: a superset of the live
-links, which no rule about paragraphs, lists or code spans can shrink. A
+of them is checked, in a code span, a comment or superseded text too: a
+superset of the live links, which no rule about blocks or spans can shrink. A
 target that is not plain, and an HTML href or src attribute, is refused. Only
 fenced code is left out, and only for links.
 
 What is superseded is defined on the source text (RULES section 7): a section
-under a "Superseded" heading, and a note from "*(Superseded <date>" to ")*". A
-definition holds for the whole document, so its target is checked there too.
+under a "Superseded" heading, and a note from "*(Superseded <date>" to ")*".
 
 A citation that names a planned path, a former name, another repository's
 tree, or that is not a path, is an exception. EXCEPTIONS lists each with its
@@ -67,13 +66,6 @@ UNUSUAL = re.compile(r"[^\S \t]|[\x00-\x08\x0e-\x1f\x7f\ufeff]")
 MARKERS = r"[ \t]*(?:(?:>|[-+*]|[0-9]{1,9}[.)])[ \t]+|>)*"
 MAY_BE_HEADING = re.compile(MARKERS + r"#{1,6}(?:[ \t]|$)|.*<h[1-6]", re.IGNORECASE)
 UNDERLINE = re.compile(r"[ \t>]*(?:-+|=+)[ \t]*$")
-# The line on which a note opens may be code: four columns stand before or among its markers.
-MAY_BE_CODE = re.compile(r"[ \t>*+.)0-9-]*(?: {4}|\t)")
-# How each further line of a note starts, whatever its indentation: as no Markdown block does
-# (a heading, fence, HTML, comment, list item, quote, break, table, underline or footnote). So
-# it continues the paragraph the note is in.
-CONTINUES = re.compile(r"[ \t]*(?:[^\W\d_]|[0-9](?![0-9]*[.)](?:[ \t]|$))|`(?!``)|[*_]{1,2}[^\W_]"
-                       r"|\[(?!.*\]:)|[]()\"'/.,;$@&%\u00a7\u2013\u2014\u2018-\u201d\u2026\u2192])")
 # The conventions of RULES section 7: a superseded section's heading begins with
 # "Superseded" after an optional section number, and a superseded note opens
 # with "*(Superseded" and its date on the same line, unless a backslash escapes it.
@@ -122,21 +114,18 @@ def tracked(root):
 
 
 def without_notes(blocks):
-    """Yield (line, its text with each superseded note blanked). A note is refused when it does
-    not close before a line that may not continue its paragraph."""
+    """Yield (line, its text with each superseded note blanked). A note is what stands between
+    its marks. It is refused when a blank line, a heading, a fence or a comment comes first."""
     opened = None                          # the line on which the note being read opened
     for line in blocks:
         text, at = line.text, 0
-        if opened and not CONTINUES.match(text):
+        if opened and (line.kind != "text" or markdown_blocks.blank(text)):
             break
         while line.kind == "text":
             if not opened:
                 note = NOTE.search(text, at)
                 if note is None:
                     break
-                if MAY_BE_CODE.match(line.text):
-                    raise CannotRun(f"line {line.number}: a superseded note opens after four columns "
-                                    "of indentation, which may be code; indent the note less")
                 opened, at = line.number, note.start()
             end = text.find(")*", at)
             stop = len(text) if end < 0 else end + 2
@@ -147,15 +136,13 @@ def without_notes(blocks):
         yield line, text
     if opened:
         raise CannotRun(f"line {opened}: a superseded note does not close; end it with )* before "
-                        "a blank line, and start each of its lines with a word")
+                        "a blank line, a heading, a fence or a comment")
 
 
-def link_targets(line, text, openers):
-    """Yield the relative path after each of `openers` on a line; refuse a target it cannot read."""
-    for found in OPENER.finditer(text):
-        if found.group() not in openers:
-            continue
-        target = TARGET[found.group()].match(text, found.end())
+def link_targets(line):
+    """Yield the relative path after each opener on a line; refuse a target it cannot read."""
+    for found in OPENER.finditer(line.text):
+        target = TARGET[found.group()].match(line.text, found.end())
         if target is None:
             raise CannotRun(f'line {line.number}: no plain target after "{found.group()}"; write a link as '
                             '[text](target) or [text](target "title") and a definition as [label]: target, '
@@ -194,14 +181,10 @@ def citations(text):
                 yield line.number, "path", match.group(1).rstrip(".").rstrip("/")
         if line.kind == "fence":
             continue                       # code: its brackets are not links
-        # A definition holds for the whole document, in superseded text too.
-        for path in link_targets(line, line.text, ("]:",)):
+        if HTML_LINK.search(line.text):
+            raise CannotRun(f"line {line.number}: an HTML href or src; write a Markdown link")
+        for path in link_targets(line):
             yield line.number, "link", path
-        if section is None:
-            for path in link_targets(line, current, ("](",)):
-                yield line.number, "link", path
-            if HTML_LINK.search(current):
-                raise CannotRun(f"line {line.number}: an HTML href or src; write a Markdown link")
 
 
 def exception_for(citation):

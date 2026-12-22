@@ -419,14 +419,14 @@ A superseded section is one whose heading begins with `Superseded`, after an
 optional section number (`## Superseded`, `## 9. Superseded · 2026-12-13`); it
 runs to the next heading of the same or a higher level. An inline note opens
 with `*(Superseded` and its date on the same line (`*(Superseded 2026-12-17:
-…)*`) and closes with `)*`. Each further line of a note starts with a word, a
-number, a link, inline code or punctuation that starts no other block, so a note
-ends with its paragraph; in a table it may cover the cells and rows up to `)*`.
-A note does not open in a heading, in a fenced code block or on a line indented
-four columns.
+…)*`) and closes with `)*`, before the next blank line, heading, code fence or
+HTML comment. All that stands between its marks is the note, whatever Markdown
+makes of it. A note does not open in a heading or a fenced code block.
 
-A spec cites a repository path only where the path exists in the tree, and
-so must each of its relative links. This holds for the Markdown files under
+A spec cites a repository path only where the path exists in the tree, or in
+superseded text, which may name a former one. Each relative link must resolve
+everywhere, in superseded text too: when its target goes, keep the name and
+drop the link. This holds for the Markdown files under
 `specs/lakehouse/` except the session records (`retro/`, `handoffs/`,
 `HANDOFF-*.md`) and the upstream proposals and patches (`upstream/`), which
 describe their own moment or another repository.
@@ -449,8 +449,7 @@ Write what it can read:
   other than comments, and each heading, fence, comment and block quote at
   column 0. The check refuses what it finds of these and names the line.
 
-Text in an HTML comment is checked too. In superseded text a definition's
-target is checked, since it holds for the whole document; nothing else is.
+Text in an HTML comment is checked too.
 
 The check lists the few exceptions, each with its reason: a planned path, a
 former name, a path in another repository, or a name that is not a path.
@@ -496,7 +495,7 @@ every tagged release.
    - upstream regress suite via `meson test --suite setup && meson test
      --suite regress` (must stay 100% green — a fork that breaks upstream
      behavior fails the smoke test even if iceberg tests pass).
-   *(Superseded 2026-11-19: originally this step ran autoconf `make check`;
+     *(Superseded 2026-11-19: originally this step ran autoconf `make check`;
      the autoconf and meson builds cannot coexist in one source tree — meson
      setup errors on configure-generated files — and meson is the primary
      build system. The upstream `parallel_schedule` suite runs unchanged
