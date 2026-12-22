@@ -1,4 +1,4 @@
-# Stock package: image, quickstart and release artifacts.
+# Stock package: image, quickstart and package artifacts.
 #
 # On a pull request that touches the package or its sources: build the image
 # with the image's own toolchain, run the quickstart end to end, restart it on
@@ -61,10 +61,3 @@ jobs:
       - name: Stop the stack
         if: always()
         run: docker compose down --volumes
-
-      - uses: actions/upload-artifact@v4
-        with:
-          name: stock-package
-          path: ${{ runner.temp }}/dist/
-          if-no-files-found: error
-          retention-days: 7

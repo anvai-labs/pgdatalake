@@ -4,7 +4,7 @@ This source-build preview targets Linux and an unmodified PostgreSQL 19 installa
 
 ## Quickstart with containers
 
-With Docker and its compose plugin, from the repository root:
+With Docker and its compose plugin on an amd64 machine, from the repository root:
 
 ```sh
 docker compose -f src/backend/access/lakehouse/stock/docker/compose.yml up --build --wait

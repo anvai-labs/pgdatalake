@@ -81,11 +81,18 @@ collect)
     arch=$(docker inspect --format '{{.Architecture}}' anvai-lake:build)
     os=$(docker run --rm --entrypoint sh anvai-lake:build -c '. /etc/os-release; echo "$ID$VERSION_ID"')
     tarball="$out/anvai-lake-fdw-$label-pg19-$os-$arch.tar.gz"
+    committed=$(git log -1 --format=%ct)
+    [ -n "$committed" ] || { echo "FAIL: no commit time to date the tarball with" >&2; exit 1; }
     # The top-level entries, never "." itself: unpacked at /, an entry for
-    # the archive root would set the mode and owner of /.
+    # the archive root would set the mode and owner of /. Each command on
+    # its own, so that a failing one stops the script.
     (cd "$work/stage" && tar --sort=name --owner=0 --group=0 --numeric-owner \
-        --mtime="@$(git log -1 --format=%ct)" -cf - -- *) | gzip -n > "$tarball"
-    if tar -tzf "$tarball" | grep -qxE '\.?/?'; then
+        --mtime="@$committed" -cf "$work/package.tar" -- *)
+    gzip -n "$work/package.tar"
+    mv "$work/package.tar.gz" "$tarball"
+    tar -tzf "$tarball" > "$work/members"
+    [ -s "$work/members" ] || { echo "FAIL: the tarball is empty" >&2; exit 1; }
+    if grep -qxE '\.?/?' "$work/members"; then
         echo "FAIL: the tarball has an entry for its root" >&2; exit 1
     fi
     python3 scripts/reader_conformance.py build "$work/candidate" >/dev/null
@@ -101,9 +108,15 @@ verify)
     container=$(docker run -d -e POSTGRES_PASSWORD=verify-password "$base")
     docker cp "$tarball" "$container:/tmp/package.tar.gz"
     mode=$(docker exec "$container" stat -c %a /)
-    docker exec "$container" tar -C / -xzf /tmp/package.tar.gz
+    work=$(mktemp -d)
+    docker exec "$container" tar -C / -xzf /tmp/package.tar.gz 2> "$work/tar.err"
+    [ ! -s "$work/tar.err" ] \
+        || { cat "$work/tar.err" >&2; echo "FAIL: unpacking the tarball printed diagnostics" >&2; exit 1; }
     [ "$(docker exec "$container" stat -c %a /)" = "$mode" ] \
         || { echo "FAIL: unpacking the tarball changed the mode of /" >&2; exit 1; }
+    control=$(docker exec "$container" sh -c 'find /usr/share/postgresql -name lakehouse.control')
+    [ "$(docker exec "$container" stat -c %Y "$control")" = "$(git log -1 --format=%ct)" ] \
+        || { echo "FAIL: the unpacked files are not dated with the commit" >&2; exit 1; }
     i=0
     until docker exec "$container" env PGPASSWORD=verify-password psql -h 127.0.0.1 -U postgres -Atqc 'SELECT 1' >/dev/null 2>&1; do
         i=$((i + 1))

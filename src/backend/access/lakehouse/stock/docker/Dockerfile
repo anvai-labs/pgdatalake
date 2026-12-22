@@ -21,7 +21,9 @@ RUN apt-get update \
         "postgresql-server-dev-${PG_MAJOR}" \
  && rm -rf /var/lib/apt/lists/*
 ENV RUSTUP_HOME=/opt/rustup CARGO_HOME=/opt/cargo PATH=/opt/cargo/bin:$PATH
-RUN [ "$(dpkg --print-architecture)" = amd64 ] \
+RUN if [ "$(dpkg --print-architecture)" != amd64 ]; then \
+        echo "this image builds on amd64 only (found $(dpkg --print-architecture))" >&2; exit 1; \
+    fi \
  && curl --proto '=https' --tlsv1.2 -sSfo /tmp/rustup-init \
       "https://static.rust-lang.org/rustup/archive/${RUSTUP_VERSION}/x86_64-unknown-linux-gnu/rustup-init" \
  && echo "${RUSTUP_SHA256}  /tmp/rustup-init" | sha256sum -c - \

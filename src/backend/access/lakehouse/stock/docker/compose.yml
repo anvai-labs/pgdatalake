@@ -22,10 +22,9 @@ services:
       - s3-data:/data
       - ./s3.config.json:/etc/seaweedfs/s3.config:ro
     healthcheck:
-      # The S3 port must answer, not only the master: after a restart on
-      # kept volumes the master reports status while S3 requests still hang.
-      # Any HTTP answer counts, a refusal of the anonymous request included.
-      test: ["CMD", "curl", "-s", "-o", "/dev/null", "--max-time", "3", "http://127.0.0.1:9000/"]
+      # Healthy once the master can place a write. After a restart on kept
+      # volumes it reports status, and S3 answers reads, well before that.
+      test: ["CMD", "curl", "-sf", "-o", "/dev/null", "--max-time", "3", "http://127.0.0.1:9333/dir/assign"]
       interval: 2s
       timeout: 5s
       retries: 30
@@ -46,8 +45,9 @@ services:
       retries: 30
 
   lakekeeper-migrate:
-    # quay.io/lakekeeper/catalog:latest-main
-    image: ${QUICKSTART_LAKEKEEPER_IMAGE:-quay.io/lakekeeper/catalog@sha256:ecb24b8390cc42700ecc0068a424ac27ead626ab821c3a885860efa297ce9991}
+    # quay.io/lakekeeper/catalog:v0.15.3 (amd64). A release tag: the
+    # registry expires main-branch builds after a few weeks.
+    image: ${QUICKSTART_LAKEKEEPER_IMAGE:-quay.io/lakekeeper/catalog@sha256:89f2cdf50c6f3640f725d62d746c9b799790e50c8c8198bbb8a53b247411c77b}
     command: migrate
     environment: &lakekeeper-env
       LAKEKEEPER__PG_DATABASE_URL_READ: postgresql://lakekeeper:lakekeeper-password@lakekeeper-db:5432/catalog
@@ -57,7 +57,7 @@ services:
         condition: service_healthy
 
   lakekeeper:
-    image: ${QUICKSTART_LAKEKEEPER_IMAGE:-quay.io/lakekeeper/catalog@sha256:ecb24b8390cc42700ecc0068a424ac27ead626ab821c3a885860efa297ce9991}
+    image: ${QUICKSTART_LAKEKEEPER_IMAGE:-quay.io/lakekeeper/catalog@sha256:89f2cdf50c6f3640f725d62d746c9b799790e50c8c8198bbb8a53b247411c77b}
     command: serve
     environment: *lakekeeper-env
     depends_on:
