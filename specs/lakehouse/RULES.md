@@ -419,79 +419,44 @@ A superseded section is one whose heading begins with `Superseded`, after an
 optional section number (`## Superseded`, `## 9. Superseded · 2026-12-13`); it
 runs to the next heading of the same or a higher level. An inline note opens
 with `*(Superseded` and its date on the same line (`*(Superseded 2026-12-17:
-…)*`) and closes with `)*`; a blank line, a heading, a code fence or an HTML
-comment also ends it. A note opens in paragraph text only: not in a heading, in
-indented code, inside a code span or inside the brackets of a link.
+…)*`) and closes with `)*`, before the next blank line, heading, code fence or
+HTML comment. All that stands between its marks is the note, whatever Markdown
+makes of it. A note does not open in a heading or a fenced code block.
 
-A spec cites a repository path only where the path exists in the tree, and
-so must each of its relative links. This holds for the Markdown files under
+A spec cites a repository path only where the path exists in the tree, or in
+superseded text, which may name a former one. Each relative link must resolve
+everywhere, in superseded text too: when its target goes, keep the name and
+drop the link. This holds for the Markdown files under
 `specs/lakehouse/` except the session records (`retro/`, `handoffs/`,
 `HANDOFF-*.md`) and the upstream proposals and patches (`upstream/`), which
 describe their own moment or another repository.
 
-The check reads Markdown line by line and refuses what it cannot read that
-way, so that it never passes text GitHub shows differently:
+The check does not work out which links GitHub shows. It checks the target
+after every closing bracket that a `(` or a colon follows, wherever it stands
+outside fenced code, so no Markdown rule can hide a dead link from it.
+Write what it can read:
 
-- a line that starts an HTML block other than a comment, and a line of text in
-  which a comment starts, inside a list item as well; a backtick inside an
-  HTML tag, an autolink, or the target or the title of a link or image, or
-  after the `(` of a link that does not close on its line, in paragraph text;
-  a code span inside a link; a `[`, a code span and then a backtick string
-  that pairs with none, in one paragraph; a superseded
-  note's marker inside an HTML tag; a line with a backtick or such a marker
-  after a line of its paragraph that ends inside an HTML tag. Other inline
-  HTML is not examined;
-- a setext heading's underline (use ATX headings), a run of hyphens or of
-  equals signs after a paragraph line inside a list item or a block quote,
-  which GitHub reads as one, an indented or block-quoted line of only `=`
-  after a paragraph line, and a carriage return;
-- a heading, code fence, HTML block or comment that starts inside a list item
-  or a block quote, indented by one to three columns, or after a list or
-  block-quote marker, and a block quote that is indented, follows a list
-  or block-quote marker, or holds a list item. Lists and block quotes hold paragraph text
-  only: each heading, fence, comment and block quote starts at column 0, on a
-  line of its own;
-- a tab in the indentation of a list item's text, or after a list or
-  block-quote marker;
-- a list item whose first line holds a thematic break, nothing but markers or
-  the start of a block, and a block quote whose first line holds a list item;
-- a link that runs over two lines: write its brackets, target and title on one
-  line. So is the title of a link reference definition that stands on the line
-  after it. A definition is read wherever a block starts, past list or
-  block-quote markers too. A target may hold a `>` or a `<` after its first
-  character, as in CommonMark; a bare one may not begin with `<`, and GitHub
-  reads no link there. A definition whose label holds a bracket, a backslash
-  or a backtick is refused, since GitHub and the check may not agree whether
-  the line is one, and so is a footnote definition (`[^1]: text`), wherever
-  the line stands: GitHub ends a paragraph with it, and the stand-in does
-  not read it so;
-- a line whose reading would depend on the indentation of a list item the
-  check does not track, such as an ordered item numbered other than 1, or a
-  line indented four columns, after a paragraph line, and a line indented
-  four columns or more that begins a block after a paragraph line under a
-  block quote. The message names the line: write it at column 0, or leave a
-  blank line before it.
+- spaces and tabs as the only whitespace on a line, without control characters
+  or a byte order mark;
+- in a superseded section, no indented or HTML heading, and a blank line above a
+  run of hyphens or equals signs, which may otherwise be a heading's underline;
+- each link and each definition on one line, with a plain target: letters,
+  digits and the punctuation of a path or URL, without spaces, parentheses,
+  backslashes or angle brackets. A title stands in double quotes;
+- a link in Markdown, not as an HTML `href` or `src` attribute;
+- code that holds a bracket pair and then `(` or a colon in a fenced block;
+- no setext headings, carriage returns or HTML blocks
+  other than comments, and each heading, fence, comment and block quote at
+  column 0. The check refuses what it finds of these and names the line.
 
-A superseded note lasts no longer than its paragraph. A link reference
-definition in a superseded section still defines its link, and its target is
-checked.
+Text in an HTML comment is checked too.
 
 The check lists the few exceptions, each with its reason: a planned path, a
 former name, a path in another repository, or a name that is not a path.
 Outside them, a former path appears only in text marked superseded.
 `docs-sentinel` checks this with
-[`scripts/check_spec_paths.py`](../../scripts/check_spec_paths.py).
-
-### Spec path fixtures
-
-The [fixture tiles](../../scripts/spec_path_tiles/) freeze the exact ordered
-citations or line refusal of each probe and require an empty result for its
-control. Only the initial registry may enroll deferred cases. A deferred
-case must reproduce its known result until its fix promotes it in place.
-A new case starts promoted. PR CI compares the full registry with the
-merge commit's first parent. Existing cases may only change status from
-deferred to promoted. Fixtures never exempt a real citation. See the
-[decision and replay commands](ADR-spec-path-tiles.md).
+[`scripts/check_spec_paths.py`](../../scripts/check_spec_paths.py); the
+[decision record](ADR-spec-path-tiles.md) says why it reads no Markdown.
 
 ## 8. TDD discipline (mandatory, every feature/bugfix — no exceptions)
 

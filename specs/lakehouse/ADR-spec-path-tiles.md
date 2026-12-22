@@ -1,10 +1,66 @@
-# Decision record · Spec path fixtures · 2026-12-21
+# Decision record · Spec path check
+
+## Decision · 2026-12-22
+
+Check every link target in the text, shown by GitHub or not, superseded or not. Do not read
+Markdown to decide which links count. The fixture tiles and their ratchet
+are retired; their documents remain as test cases.
+
+### Reason
+
+The check answers one question: does each path a spec cites exist? Until now
+it first modelled what GitHub shows, to skip what is not a link. Any error in
+that model could hide a dead link, and each review of
+[#434](https://github.com/anvai-labs/pgdatalake/pull/434),
+[#449](https://github.com/anvai-labs/pgdatalake/pull/449) and
+[#520](https://github.com/anvai-labs/pgdatalake/pull/520) found another.
+
+A Markdown target can only follow a closing bracket and then `(` or a colon.
+Checking the target after each of them covers every live link, whatever
+paragraph, list, table or code span it stands in. A mistake can only report
+or refuse too much, which the author sees.
+
+### Evidence
+
+- On the 134 specs checked at `0799ccfe2c0`, the scan finds each of the 2,575
+  citations the previous reader finds, and the links in superseded text. One line of RULES section 7 needed rewording.
+- [The cases file](../../scripts/spec_path_cases.json) holds the documents of
+  the tiles and of #520 that have a live relative link, with the targets that
+  cmark-gfm or GitHub shows. The previous reader misses at least one in 34 of
+  those 148. The scan reports or refuses all of them, and 12 that the reviews
+  of this change added.
+- Judged by cmark-gfm on 60,000 random documents rich in definitions, the
+  scan missed no live relative link; the previous reader missed one or more in
+  1,140. It refused 34,132 of them, the previous reader 15,799. Over 14 other
+  generators of 3,000 documents each and 600,000 documents rich in superseded
+  sections and notes, it missed none.
+- The check is 255 lines instead of 1,257.
+
+### Trade-offs
+
+1. Inline code that looks like a link is reported or refused. Put it in a
+   fenced block or reword it.
+2. Targets are plain: no angle brackets, parentheses, spaces or backslashes.
+3. Superseded text is exempt for the former paths it names, never for its
+   links: 14 mentions need the first, ten of them in this record, and no link
+   the second. Exempting links let every doubt about where a note or a section
+   ends hide a dead one, as three review rounds of this change showed. What
+   is superseded is defined on the source text. In a superseded section the
+   check refuses a line that may be a heading it does not read.
+4. Change the check again only for a dead link, or a dead path outside
+   superseded text, that passes silently. If the fix needs a model of Markdown, reconsider this
+   decision first.
+
+## Superseded · 2026-12-22
+
+The decision of 2026-12-21, replaced for the reason above. The files and
+commands it names were removed with it.
 
 Use paired Markdown fixtures and a one-way ratchet. Keep the production
 reader for this slice. The cost of changing it must be justified by a
 specific case. A new spelling with the right result needs only a JSON case.
 
-## Evidence at enrollment
+### Evidence at enrollment
 
 The [#449 review](https://github.com/anvai-labs/pgdatalake/pull/449)
 took seven rounds plus a focused replay review. The handoff estimates
@@ -44,7 +100,7 @@ SP24 reported a different, nonexistent target. SP25 reported an extra
 definition. SP26 and SP27 track wording and quote cost. A finite corpus
 cannot prove agreement on arbitrary Markdown.
 
-## Decisions and trade-offs
+### Decisions and trade-offs
 
 1. **D1. Keep the source reader and its refusal contract.** A renderer
    loses unused definitions (SP22-unused) and the positions of some
@@ -75,7 +131,7 @@ cannot prove agreement on arbitrary Markdown.
    with owner approval for a CI dependency. Promote one family at a
    time. No production parser migration is scheduled.
 
-## Reproduction
+### Reproduction
 
 Run from the checkout. The ordinary suite uses only the standard library.
 Use one worker on a shared host. The optional jobs flag distributes
@@ -110,7 +166,7 @@ python3 -m venv .venv
 .venv/bin/python -B scripts/check_spec_path_tiles.py --generate tables --limit 50
 ```
 
-The [generators](../../scripts/spec_path_documents.py) include 14 seeded
+The generators in `scripts/spec_path_documents.py` include 14 seeded
 families. The seven matrices enumerate 2,467,302 bracket inputs (including
 the original duplicate final separators), 34,560 tables, 50,688 definition
 inputs, 33,000 list items, 6,144 lazy lines, 2,592 pipe placements and
