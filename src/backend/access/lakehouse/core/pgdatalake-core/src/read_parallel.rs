@@ -215,9 +215,12 @@ impl FileOpenQueue {
     }
 
     pub(crate) fn reset(&mut self) {
-        self.stats.lookahead_discarded += self.ahead.len() as u64;
-        self.ahead.clear();
+        let ended = std::mem::take(&mut self.ahead);
+        self.stats.lookahead_discarded += ended.len() as u64;
         self.next_wave_start = 0;
+        // A footer can hold the last clone of its handle, whose end does
+        // real work: let it go only once the queue is empty.
+        drop(ended);
     }
 
     pub(crate) fn take(
@@ -519,6 +522,39 @@ mod tests {
             .unwrap();
         assert!(footer.is_none());
         assert_eq!(queue.stats().lookahead_started, 0);
+    }
+
+    /// The footers read ahead can hold the last clone of their handles. A
+    /// panic as one ends must not leave the old position for the next scan.
+    #[cfg(feature = "host-integration")]
+    #[test]
+    fn a_panic_while_rewinding_leaves_an_empty_lookahead() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut queue = FileOpenQueue::new(3);
+        FOOTER_SLOTS.fetch_add(1, Relaxed);
+        queue.next_wave_start = 2;
+        queue.ahead.push_back((
+            1,
+            PreparedFooter {
+                io: StorageIo::test_remote_handle(
+                    Box::new(LocalFileSystem::new_with_prefix(dir.path()).unwrap()),
+                    "remote:test-rewind-panic",
+                ),
+                key: "data.parquet".into(),
+                footer: ParquetFooter {
+                    file_len: 0,
+                    prefix: Bytes::new(),
+                    bytes: Bytes::new(),
+                },
+                slot: FooterSlot,
+            },
+        ));
+        crate::test_fault::arm("read handle end");
+        let ended = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| queue.reset()));
+        assert!(ended.is_err() && crate::test_fault::fired());
+        assert!(queue.ahead.is_empty());
+        assert_eq!(queue.next_wave_start, 0);
+        assert_eq!(queue.stats().lookahead_discarded, 1);
     }
 
     /// A `file://` store that counts its HEADs. In `object_store` 0.14 a

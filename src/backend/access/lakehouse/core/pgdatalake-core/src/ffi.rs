@@ -522,7 +522,7 @@ pub unsafe extern "C" fn pg_datalake_scan_import_plan(
         let read = PreparedReadPlan::from_worker_export(export.read, key(), secret())?;
         Ok(ScanSession::with_preferences(read, preferences))
     }));
-    crate::memory::front::flush_all();
+    return_credit();
     match result.unwrap_or_else(|panic| Err(plan_panic_msg(panic.as_ref()))) {
         Ok(session) => Box::into_raw(Box::new(session)),
         Err(e) => {
@@ -909,7 +909,7 @@ unsafe fn return_read_handle<T>(
     err_buf: *mut c_char,
     err_len: usize,
 ) -> *mut T {
-    crate::memory::front::flush_all();
+    return_credit();
     match result {
         Ok(s) => {
             if !status_out.is_null() {
@@ -937,9 +937,9 @@ pub unsafe extern "C" fn pg_datalake_scan_free(session: *mut ScanSession) {
     contained("scan free", (), || {
         if !session.is_null() {
             drop(unsafe { Box::from_raw(session) });
-            crate::memory::front::flush_all();
         }
     });
+    return_credit();
 }
 
 /// Number of planned tasks (ADDED + EXISTING data/delete files).
@@ -1201,9 +1201,11 @@ pub unsafe extern "C" fn pg_datalake_scan_file_open_configure(
     session: *mut ScanSession,
     width: u32,
 ) {
-    if let Some(session) = unsafe { session.as_mut() } {
-        session.file_open = FileOpenQueue::new(width as usize);
-    }
+    contained("scan file open configure", (), || {
+        if let Some(session) = unsafe { session.as_mut() } {
+            session.file_open = FileOpenQueue::new(width as usize);
+        }
+    });
 }
 
 /// Number of data-file opens this cursor can issue on this pull. A cached
@@ -1244,14 +1246,17 @@ pub unsafe extern "C" fn pg_datalake_scan_file_open_request(
 /// `session` must be NULL or an exclusively owned live scan session.
 #[no_mangle]
 pub unsafe extern "C" fn pg_datalake_scan_file_open_rewind(session: *mut ScanSession) {
-    if let Some(session) = unsafe { session.as_mut() } {
-        session.join_hint = None;
-        session.join_build = crate::published_reader::IntegerBuildDomain::default();
-        session.tile_end = 0;
-        session.file_open.reset();
-        // A detached old row handle cannot mark a rewound scan.
-        session.completed_visible_file = Arc::default();
-    }
+    contained("scan file open rewind", (), || {
+        if let Some(session) = unsafe { session.as_mut() } {
+            session.join_hint = None;
+            session.join_build = crate::published_reader::IntegerBuildDomain::default();
+            session.tile_end = 0;
+            // A detached old row handle cannot mark a rewound scan.
+            session.completed_visible_file = Arc::default();
+            // Last: it ends the handles read ahead.
+            session.file_open.reset();
+        }
+    });
 }
 
 /// Return this scan's file-open observations, or zeroes for a NULL session.
@@ -2039,6 +2044,13 @@ fn panic_message(panic: &Box<dyn std::any::Any + Send>) -> String {
     }
 }
 
+/// Send the credit that ended handles left behind. An export calls this after
+/// its own work, whose outcome a panic here must not replace. What was not
+/// sent stays pending for the next call.
+fn return_credit() {
+    contained("return read credit", (), crate::memory::front::flush_all);
+}
+
 /// Run an export's body and turn a panic into its own error (RULES §4): the
 /// message goes to `err_buf` and the caller gets `refused`, the value the
 /// export already returns for a failure. For a body that changes the session,
@@ -2507,9 +2519,9 @@ pub unsafe extern "C" fn pg_datalake_rows_close(rows: *mut RowsHandle) {
     contained("rows close", (), || {
         if !rows.is_null() {
             drop(Box::from_raw(rows));
-            crate::memory::front::flush_all();
         }
     });
+    return_credit();
 }
 
 /// Classification of the latest commit error for PostgreSQL callers.
@@ -4375,10 +4387,8 @@ pub extern "C" fn pg_datalake_core_read_scope_leave(statement: u64) -> bool {
             crate::reuse::scope::leave(statement);
         });
     }
-    contained("return read credit", false, || {
-        crate::memory::front::flush_all();
-        crate::memory::front::has_pending_releases()
-    })
+    return_credit();
+    crate::memory::front::has_pending_releases()
 }
 
 /// Leave every scope: the host's transaction aborted.
@@ -4388,7 +4398,7 @@ pub extern "C" fn pg_datalake_core_read_scope_leave(statement: u64) -> bool {
 #[no_mangle]
 pub extern "C" fn pg_datalake_core_read_scope_clear() {
     contained("read scope clear", (), crate::reuse::scope::clear);
-    contained("return read credit", (), crate::memory::front::flush_all);
+    return_credit();
 }
 
 /// Enter the scope of the planning cycle the host begins (spec 23 §4):
@@ -4519,8 +4529,8 @@ pub extern "C" fn pg_datalake_core_reuse_metadata_set_mode(code: i32) {
 pub extern "C" fn pg_datalake_core_reuse_max_bytes_set(bytes: i32) {
     contained("metadata store size", (), || {
         crate::reuse::store::global().set_max_bytes(u64::try_from(bytes).unwrap_or(0));
-        crate::memory::front::flush_all();
     });
+    return_credit();
 }
 
 /// Toggle phase timing on this backend thread.

@@ -8,7 +8,11 @@ use super::*;
 use crate::test_fault::{arm, fired};
 use std::ptr::{null, null_mut};
 
-fn refuses<T: PartialEq + std::fmt::Debug>(what: &'static str, expected: &T, call: impl Fn() -> T) {
+fn refuses<T: PartialEq + std::fmt::Debug>(
+    what: &'static str,
+    expected: &T,
+    mut call: impl FnMut() -> T,
+) {
     arm(what);
     assert_eq!(call(), *expected, "{what}");
     assert!(fired(), "{what}: the export has no panic guard");
@@ -23,6 +27,12 @@ fn freeing_a_handle_contains_a_panic() {
             pg_datalake_stats_head_free(null_mut());
         });
         refuses("rows close", &(), || pg_datalake_rows_close(null_mut()));
+        refuses("scan file open configure", &(), || {
+            pg_datalake_scan_file_open_configure(null_mut(), 1);
+        });
+        refuses("scan file open rewind", &(), || {
+            pg_datalake_scan_file_open_rewind(null_mut());
+        });
         refuses("write free", &(), || pg_datalake_write_free(null_mut()));
         refuses("managed read observation drop", &(), || {
             managed_read::pg_datalake_managed_read_observation_drop(null_mut());
@@ -57,7 +67,8 @@ fn pruning_keeps_every_task_after_a_panic() {
     }
 }
 
-/// The caller raises an error on each of these.
+/// The caller raises an error for a row it cannot prove, and leaves out the
+/// statistics of a column it cannot read.
 #[test]
 fn row_identity_is_refused_after_a_panic() {
     // SAFETY: a NULL session.
@@ -125,12 +136,6 @@ fn read_scopes_contain_a_panic_and_still_return_credit() {
     refuses("read scope clear", &(), || {
         pg_datalake_core_read_scope_clear();
     });
-    refuses("return read credit", &false, || {
-        pg_datalake_core_read_scope_leave(0)
-    });
-    refuses("return read credit", &(), || {
-        pg_datalake_core_read_scope_clear();
-    });
     refuses("plan scope enter", &(), || {
         pg_datalake_core_plan_scope_enter();
     });
@@ -143,6 +148,55 @@ fn read_scopes_contain_a_panic_and_still_return_credit() {
     refuses("plan loads drop", &(), || {
         pg_datalake_core_plan_loads_drop();
     });
+}
+
+/// Many exports return credit after their own work. A panic there must not
+/// replace the outcome they already have, a rewrite commit's above all.
+#[test]
+fn returning_credit_never_replaces_an_outcome() {
+    const POINT: &str = "return read credit";
+    let bad = CString::new("not a plan").unwrap();
+    let mut result = [0 as c_char; 2048];
+    let mut status = PgDatalakeReadStatus::ReadOk;
+    // SAFETY: NULL handles, terminated strings and writable buffers.
+    unsafe {
+        refuses(POINT, &(), || pg_datalake_scan_free(null_mut()));
+        refuses(POINT, &(), || pg_datalake_rows_close(null_mut()));
+        refuses(POINT, &true, || {
+            pg_datalake_scan_import_plan(bad.as_ptr(), null(), null(), null_mut(), 0).is_null()
+        });
+        let mut read = null_mut::<ScanSession>();
+        refuses(POINT, &true, || {
+            read = return_read_handle(
+                Err(ReadError::unsupported("refused")),
+                &raw mut status,
+                null_mut(),
+                0,
+            );
+            read.is_null()
+        });
+        assert!(!matches!(status, PgDatalakeReadStatus::ReadOk));
+        let (buf, len) = (result.as_mut_ptr(), result.len());
+        let mut code = 0;
+        refuses(POINT, &true, || {
+            code = rewrite::pg_datalake_rewrite_commit(null_mut(), buf, len, null_mut(), 0);
+            code != 0
+        });
+    }
+    refuses(POINT, &(), || pg_datalake_core_read_scope_clear());
+    refuses(POINT, &(), || pg_datalake_core_reuse_max_bytes_set(1 << 20));
+}
+
+/// The caller looks for a successor owner while a release is pending, so a
+/// failed attempt to send it must not read as "nothing left".
+#[test]
+fn a_failed_credit_return_is_still_pending() {
+    crate::memory::front::set_enabled(true);
+    crate::memory::front::release(5);
+    refuses("return read credit", &true, || {
+        pg_datalake_core_read_scope_leave(0)
+    });
+    crate::memory::front::set_enabled(false);
 }
 
 /// Settings apply from a GUC assign hook, which must not raise.
