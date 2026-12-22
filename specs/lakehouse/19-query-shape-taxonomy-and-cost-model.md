@@ -1676,9 +1676,10 @@ an estimate but cannot establish a match for sizing.
 By default the two summaries belong to the top transaction. With
 `lakehouse.join_count_session` enabled at collection and commit, a
 backend may retain one complete pair from that transaction. Both
-refreshes must run as the authenticated superuser. Keep only copied
-summary data and binding information. A new eligible collection
-evicts both retained sides. Never complete a pair across transactions.
+collections must run as the authenticated superuser. Keep only copied
+summary data and binding information. Starting an eligible refresh or
+accepting a scan summary evicts both retained sides. Never complete a
+pair across transactions.
 A top-level abort, two-phase prepare or resetting retention drops
 the retained pair.
 
@@ -1691,6 +1692,18 @@ measures the remaining cost against both repeated refresh and native
 sizing. There is no cross-backend sharing.
 
 [counts-session]: modules/fixtures/sf10-gap/join-session.md
+
+With `lakehouse.join_count_capture` explicitly on, allow one tentative
+summary per backend in executor storage. As for refresh, accept
+explicit and implicit transaction blocks. Check the caller, mapping,
+UUID, snapshot and physical field IDs. Require a single range table
+entry, no scan quals or pushed predicate and direct integer batch
+mapping. Count live indices after deletes. Fence option lookup through
+scan end against watched invalidations. Require serial EOF, all tasks
+opened, no row groups pruned and no rescans. Apply the same size limits
+as refresh. Only then transfer the summary to transaction storage.
+Do not add planner reads or require a second scan. See the
+[SF10 comparison](modules/fixtures/sf10-gap/join-capture.md).
 
 For a supported top-level join, `joinrel_setup_hook` replaces only the
 join relation row estimate before path enumeration. Sum the fact
@@ -1895,6 +1908,10 @@ remains SeaweedFS until the compose-swap slice lands.
 - No per-query online learning: the loop is batch retrain from telemetry, receipt-gated.
 
 ## Superseded
+
+2026-12-22 · §6.5 collected counts only through explicit refresh.
+A full serial scan can supply the same live keys without repeating
+the read. Sampling and partial scans cannot prove completeness.
 
 2026-12-21 · §6.5 limited counts to one transaction. Repeating the
 same collection incurs full scans and conflicting locks. Explicit

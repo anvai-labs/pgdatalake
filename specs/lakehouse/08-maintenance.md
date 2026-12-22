@@ -420,7 +420,7 @@ refresh locks have been released.
 
 This setting defaults off. Enable it with session SET, outside a
 transaction pool. SET LOCAL alone cannot keep the pair after commit.
-A new eligible collection discards the retained pair before scanning.
+A new eligible refresh discards the retained pair before scanning.
 Refresh both inputs together to replace it. A top-level rollback or
 PREPARE TRANSACTION drops retained counts. Disabling sizing alone
 keeps them available. To release them and clear cached plans use
@@ -437,6 +437,45 @@ the next refresh. See [the five transactions][session-counts].
 
 [session-counts]: modules/fixtures/sf10-gap/join-session.md
 
+#### Optional collection during existing scans
+
+When the workload already reads the keys, try the following in
+place of the two refresh calls in §4.3. Use the authenticated
+superuser and a dedicated connection. Keep the other settings.
+Enable session reuse before BEGIN if later transactions need the pair.
+
+```sql
+SET LOCAL lakehouse.join_count_capture = on;
+SELECT sum(date_id) FROM sales;
+SELECT sum(date_id), sum(year_no) FROM calendar;
+SET LOCAL lakehouse.join_count_capture = off;
+```
+
+Capture defaults off and requires join sizing and a transaction
+block. Use explicit BEGIN for clarity. PostgreSQL also groups
+multiple statements sent in one simple query into an implicit
+block. With session settings enabled, such a batch can collect
+and replace counts, and a complete pair can survive its commit
+with retention on. Separate single-statement autocommits cannot
+collect. Limit capture to the intended reads.
+
+One projected integer
+column supplies fact frequencies. Two supply the dimension key and
+filter in table order, regardless of SELECT order. Use a direct
+unfiltered serial scan of one pinned foreign table per statement.
+The executor must exhaust the scan and end it without a rescan.
+An early LIMIT can leave even the first batch incomplete. Avoid
+parallel plans, cursors, savepoints, role changes and time travel.
+
+Capture counts live rows in existing batches. It neither refreshes
+marginal statistics nor takes the refresh lock. It adds CPU and
+can hold one extra bounded summary while a scan is open. A successful
+capture replaces that side locally or discards a previously committed
+pair before installing the new side. A partial or over-budget scan
+cannot supply a new summary. Previous counts may still be available.
+Turning capture off leaves completed summaries in place. See the
+[local comparison](modules/fixtures/sf10-gap/join-capture.md).
+
 ## 5. Table health surface
 
 See [owner inventory](modules/08-file-inventory.md) for the grants, caller
@@ -449,6 +488,10 @@ SELECT target_bytes, file_count, small_files, small_file_ratio
 ```
 
 ## Superseded
+
+2026-12-22 · §4.3 required explicit refresh for both summaries.
+To avoid rereading the same columns, an opt-in now accepts a
+complete serial scan of an eligible projection.
 
 2026-12-21 · §4.3 ended every summary at transaction end. To avoid
 repeated full scans and refresh locks on the same pins, a second

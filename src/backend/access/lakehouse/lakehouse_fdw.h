@@ -66,6 +66,8 @@ typedef struct LakehouseShared
 /* per-executor-node state */
 typedef struct LakehouseJoinBuild LakehouseJoinBuild;
 
+typedef struct LakehouseJoinCounts LakehouseJoinCounts;
+
 typedef struct LakehouseExecState
 {
 	MemoryContextCallback cleanup;
@@ -136,6 +138,9 @@ typedef struct LakehouseExecState
 	LakehouseBatchMap *maps;	/* per visible attribute */
 	MemoryContext row_cxt;		/* per-row varlena arena for virtual slots */
 
+	LakehouseJoinCounts *capture;
+	bool		capture_eof;
+
 	/*
 	 * Execution-time COUNT (spec 16 successor): one-row upper scan whose
 	 * answer is resolved on first demand. Sum manifest counts for a proved
@@ -155,7 +160,11 @@ extern void lakehouse_join_bound_init(void);
 extern void lakehouse_join_bound_new_scan(LakehouseJoinFilter *filter,
 										  ForeignScanState *node);
 extern void lakehouse_join_guard_init(void);
-typedef struct LakehouseJoinCounts LakehouseJoinCounts;
+
+extern uint64 lakehouse_capture_generation(void);
+extern void lakehouse_capture_begin(ForeignScanState *node, LakehouseExecState *state, uint64 before);
+extern void lakehouse_capture_batch(LakehouseExecState *state);
+extern void lakehouse_capture_end(LakehouseExecState *state);
 extern void lakehouse_join_counts_init(void);
 extern LakehouseJoinCounts *lakehouse_counts_start(Relation rel, int ncols);
 extern bool lakehouse_counts_bind(LakehouseJoinCounts *counts, ScanSession *session, Form_pg_attribute key, Form_pg_attribute filter);
