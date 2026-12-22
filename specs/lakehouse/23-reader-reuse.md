@@ -671,9 +671,10 @@ pulling up subqueries and views and folding constants, read as the calling
 user. It leaves out what the walks leave out: a sampled relation, an
 inheritance parent with children, the target of an INSERT, a table the
 planning cycle's statistics memo already holds and, when the level is named
-from its first foreign relation, a relation the planner removed or proves
-empty (a restriction that cannot hold, constraint exclusion). A level of one
-relation is never batched. A subquery or CTE the planner plans on its own is
+from its first foreign relation, a relation the planner removed. A relation
+the planner later proves empty is still named: deciding that up front would
+run constraint exclusion, which caches into the planner's own structures.
+A level of one relation is never batched. A subquery or CTE the planner plans on its own is
 named when it is planned; a CTE nothing references is never planned, so
 never named. It then admits each table as the walk admits it: a
 capture-bound managed table, a relation the role may read no column of, a
@@ -700,18 +701,19 @@ more configuration and one more load-table request, as before; a walk that
 finds the configuration renewed since (another walk followed a moved route)
 loads afresh under the new one. No walk's outcome changes.
 
-When every named table is found, as in normal operation, the statement sends
-exactly the walks' requests. When a lookup fails, or a named table is not
-walked after all, a batch can cost more, never more than one load-table
+When every named table is found and walked, as in normal operation, the
+statement sends exactly the walks' requests. When a lookup fails, or a named
+table is not walked after all, a batch can cost more, never more than one load-table
 request per table it named and one configuration request per catalog and
 level. The cases known: a configuration that cannot be had (the batch's one
 configuration request, then no batch); a route the catalog moved since the
 backend kept its configuration (the batched load at the old route of each
 further table); a missing table when the batch's order of first lookup
 differs from the walks' (the planner walks managed tables first, in join
-order; one configuration and one load-table request more or fewer); and a
-relation named from a level's first managed relation that the planner later
-removes or proves empty (its batched load).
+order; one configuration and one load-table request more or fewer); a
+relation the planner proves empty (its batched load); and a relation named
+from a level's first managed relation that the planner later removes (its
+batched load).
 
 The requests run on a current-thread runtime on the backend's own thread, so
 the ledger's per-thread capture and the read profile see them, and the

@@ -66,7 +66,6 @@
 #include "nodes/pathnodes.h"
 #include "nodes/plannodes.h"
 #include "optimizer/pathnode.h"
-#include "optimizer/plancat.h"
 #include "optimizer/planner.h"
 #include "optimizer/prep.h"
 #include "parser/parsetree.h"
@@ -1550,8 +1549,9 @@ stats_memo_holds(Oid relid, const char *selector)
  * user. Left out, as the walks leave them: a sampled relation, an
  * inheritance parent with children, the target of an INSERT (not in the join
  * tree), a table this cycle's memo already holds and, once the level's
- * relations are all built (`built`), a relation the planner removed or
- * proves empty. A level of one relation is never batched, so the count
+ * relations are all built (`built`), a relation the planner removed. A
+ * relation the planner later proves empty is still named. A level of one
+ * relation is never batched, so the count
  * path's single relation never is. Other levels (a subquery planned on its
  * own, a CTE) are named when they are planned; a CTE nothing references is
  * never planned, so never named.
@@ -1582,15 +1582,14 @@ stats_batch_level_relids(PlannerInfo *root, bool built)
 
 		/*
 		 * Once the level's relations are all built: a relation the planner
-		 * removed, or one it proves empty (a restriction that cannot hold, or
-		 * constraint exclusion), which set_rel_size never sizes.
+		 * removed. One it will prove empty is still named (deciding that here
+		 * would run constraint exclusion, which caches into the planner's
+		 * structures, inside this batch's short-lived context): it costs one
+		 * load-table request no walk takes.
 		 */
 		if (built && root->simple_rel_array != NULL &&
 			(rtindex >= root->simple_rel_array_size ||
-			 root->simple_rel_array[rtindex] == NULL ||
-			 relation_excluded_by_constraints(root,
-											  root->simple_rel_array[rtindex],
-											  rte)))
+			 root->simple_rel_array[rtindex] == NULL))
 			continue;
 		if (rte->perminfoindex != 0)
 		{
@@ -1634,6 +1633,7 @@ lakehouse_stats_batch_level(PlannerInfo *root, bool built)
 {
 	MemoryContext batchcxt;
 	MemoryContext oldcxt;
+	List	   *relids;
 
 	if (lakehouse_stats_ctx == NULL || !lakehouse_stats_dynamic() ||
 		list_member_ptr(lakehouse_stats_levels, root))
@@ -1643,6 +1643,14 @@ lakehouse_stats_batch_level(PlannerInfo *root, bool built)
 	MemoryContextSwitchTo(oldcxt);
 	if (lakehouse_catalog_concurrency < 2 || !pg_datalake_catalog_batch_open())
 		return;
+
+	/*
+	 * Name the tables in the planner's own context: nothing planner code
+	 * leaves behind may land in the short-lived context below.
+	 */
+	relids = stats_batch_level_relids(root, built);
+	if (list_length(relids) < 2)
+		return;
 	/* The options carry credentials: they live in a context of their own. */
 	batchcxt = AllocSetContextCreate(CurrentMemoryContext,
 									 "lakehouse catalog batch",
@@ -1650,8 +1658,6 @@ lakehouse_stats_batch_level(PlannerInfo *root, bool built)
 	oldcxt = MemoryContextSwitchTo(batchcxt);
 	PG_TRY();
 	{
-		List	   *relids = stats_batch_level_relids(root, built);
-
 		if (list_length(relids) >= 2)
 		{
 			PgDatalakeCatalogLookup *lookups;

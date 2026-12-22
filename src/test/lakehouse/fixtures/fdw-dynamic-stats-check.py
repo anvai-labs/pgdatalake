@@ -115,8 +115,11 @@ def catalog_batch_logged(db, settings, query):
     result = subprocess.run(PSQL + ["-d", db], capture_output=True, text=True, timeout=35,
                             input=DYNAMIC + settings + "SET client_min_messages = debug1; EXPLAIN " + query)
     assert result.returncode == 0, result.stderr
-    match = re.search(r"lakehouse: catalog batch: (\d+) of (\d+) table lookups answered together", result.stderr)
-    return (int(match.group(1)), int(match.group(2))) if match else None, result.stderr
+    batches = [(int(a), int(b)) for a, b in
+               re.findall(r"lakehouse: catalog batch: (\d+) of (\d+) table lookups answered together", result.stderr)]
+    if len(batches) > 1:
+        return batches, result.stderr
+    return (batches[0] if batches else None), result.stderr
 
 
 def within(value, expected, tolerance, label):
@@ -574,6 +577,37 @@ def main():
                         (RECORDED, join, None)):
                     logged, stderr = catalog_batch_logged(name, settings, query)
                     assert logged == expected, (settings, query, logged, stderr[-2000:])
+                # A table a level already walked is answered from the cycle's
+                # memo at the next level: the scalar subquery's level batches
+                # both tables, the outer level names neither, and planning
+                # costs what the plain join costs.
+                memo_sql = ("SELECT p.k, (SELECT count(*) FROM pwide q JOIN pdim e ON e.item_sk = q.n) "
+                            "FROM pwide p JOIN pdim ON pdim.item_sk = p.n")
+                logged, stderr = catalog_batch_logged(name, "", memo_sql)
+                assert logged == (2, 2), (logged, stderr[-2000:])
+                catalog_requests.clear()
+                object_requests.clear()
+                plan(name, DYNAMIC, memo_sql)
+                assert (len(catalog_requests), len(object_requests)) == two_tables, \
+                    (catalog_requests, object_requests, two_tables)
+                # Constraint exclusion caches into the planner's structures: a
+                # level named for a batch must not leave that cache in memory
+                # the batch frees (a directly named partition, and a CHECK that
+                # inlines a SQL function, planned once and as a prepared plan).
+                sql(name, "CREATE TABLE ce_parent (y int) PARTITION BY RANGE (y); "
+                          "CREATE TABLE ce_p1 PARTITION OF ce_parent FOR VALUES FROM (0) TO (10); "
+                          "CREATE FUNCTION ce_pos(int) RETURNS boolean LANGUAGE sql IMMUTABLE "
+                          "AS 'SELECT $1 > 0'; "
+                          "CREATE TABLE ce_chk (y int CHECK (ce_pos(y)))")
+                for ce_sql in ("SELECT count(*) FROM pwide p JOIN pdim ON pdim.item_sk = p.n "
+                               "JOIN ce_p1 c ON c.y = p.n WHERE c.y < 5",
+                               "SELECT count(*) FROM pwide p JOIN pdim ON pdim.item_sk = p.n "
+                               "JOIN ce_chk c ON c.y = p.n WHERE c.y < 0"):
+                    out = sql(name, DYNAMIC + "SET constraint_exclusion = on; " + ce_sql + "; "
+                              "PREPARE ce_q AS " + ce_sql + "; EXECUTE ce_q; EXECUTE ce_q; "
+                              "EXECUTE ce_q; EXECUTE ce_q; EXECUTE ce_q; EXECUTE ce_q; DEALLOCATE ce_q")
+                    assert out.strip().splitlines()[-1].strip().isdigit(), out
+                sql(name, "DROP TABLE ce_parent, ce_chk; DROP FUNCTION ce_pos(int)")
                 receipt["plan_requests"] = {"recorded_two_tables": recorded_requests,
                                             "dynamic_one_table": one_table,
                                             "dynamic_one_table_twice": one_table_twice,
