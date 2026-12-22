@@ -266,7 +266,19 @@ fn controller_capabilities_match_the_resolver_and_worker_snapshot() {
     let snapshot = defaults.resolved(true);
     let caps = ReadProfileV1::capabilities();
     assert_eq!(caps["defaults"], serde_json::to_value(snapshot).unwrap());
-    assert_eq!(caps["fields"].as_object().unwrap().len(), 7);
+    // Literal limits: controllers parse this text, whatever names the core uses.
+    assert_eq!(
+        caps["fields"].to_string(),
+        concat!(
+            r#"{"coalescing":{"inherit":"bulk","values":[false,true]},"#,
+            r#""decode_batch_rows":{"max":131072,"min":1024,"unit":"rows"},"#,
+            r#""group_gap_bytes":{"max":65536,"min":0,"unit":"bytes"},"#,
+            r#""parallel_small_ranges":{"values":[false,true]},"#,
+            r#""range_prefetch_concurrency":{"max":16,"min":1,"unit":"requests"},"#,
+            r#""whole_group_threshold_bps":{"max":10000,"min":0,"off":10000,"unit":"basis_points"},"#,
+            r#""window_growth":{"values":["off","on","auto","budgeted","bulk"]}}"#,
+        )
+    );
     let all = snapshot.complete().unwrap();
     assert_eq!(
         all.resolve(true).decode_batch_rows,
