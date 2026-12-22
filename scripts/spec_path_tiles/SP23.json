@@ -565,6 +565,78 @@
       ],
       "known": [],
       "desired": "line 3: an ordered list definition may continue the paragraph; leave a blank line before the list"
+    },
+    "after_table_quote": {
+      "reason": "A possible definition can leave a list or quote after an unrecognized table delimiter, even after data rows",
+      "status": "promoted",
+      "edits": [
+        {
+          "probe": "> Title\n> |---|\n[r]: gone.md\\\n\n[y][r]",
+          "control": "> Title\n> |---|\n\n[r]: #ok\\\n\n[y][r]"
+        }
+      ],
+      "known": [],
+      "desired": "line 3: a possible definition follows an ambiguous table delimiter; leave a blank line before the definition"
+    },
+    "after_table_list_rows": {
+      "reason": "A possible definition can leave a list or quote after an unrecognized table delimiter, even after data rows",
+      "status": "promoted",
+      "edits": [
+        {
+          "probe": "- Title\n  |---|\n  row\n[r]: gone.md\\\n\n[y][r]",
+          "control": "- Title\n  |---|\n  row\n\n[r]: #ok\\\n\n[y][r]"
+        }
+      ],
+      "known": [],
+      "desired": "line 4: a possible definition follows an ambiguous table delimiter; leave a blank line before the definition"
+    },
+    "after_table_caret": {
+      "reason": "A possible definition can leave a list or quote after an unrecognized table delimiter, even after data rows",
+      "status": "promoted",
+      "edits": [
+        {
+          "probe": "> Title\n> :---:\n[^]: gone.md\n\n[y][^]",
+          "control": "> Title\n> :---:\n\n[r]: #ok\n\n[y][r]"
+        }
+      ],
+      "known": [],
+      "desired": "line 3: a possible definition follows an ambiguous table delimiter; leave a blank line before the definition"
+    },
+    "after_table_wide": {
+      "reason": "A possible definition can leave a list or quote after an unrecognized table delimiter, even after data rows",
+      "status": "promoted",
+      "edits": [
+        {
+          "probe": "> A|\u00a0\n> ---|---\n[r]: gone.md\\\n\n[y][r]",
+          "control": "> A|\u00a0\n> ---|---\n\n[r]: #ok\\\n\n[y][r]"
+        }
+      ],
+      "known": [],
+      "desired": "line 3: a possible definition follows an ambiguous table delimiter; leave a blank line before the definition"
+    },
+    "after_table_escaped": {
+      "reason": "A possible definition can leave a list or quote after an unrecognized table delimiter, even after data rows",
+      "status": "promoted",
+      "edits": [
+        {
+          "probe": "- Title\n  |---|\n  one\n  two\n[a\\]]: gone.md\\\n\n[y][a\\]]",
+          "control": "- Title\n  |---|\n  one\n  two\n\n[r]: #ok\\\n\n[y][r]"
+        }
+      ],
+      "known": [],
+      "desired": "line 5: a possible definition follows an ambiguous table delimiter; leave a blank line before the definition"
+    },
+    "after_table_split": {
+      "reason": "A possible definition can leave a list or quote after an unrecognized table delimiter, even after data rows",
+      "status": "promoted",
+      "edits": [
+        {
+          "probe": "> Title\n> |---|\n> row\n[a\nb]: gone.md\\\n\n[y][a b]",
+          "control": "> Title\n> |---|\n> row\n\n[r]: #ok\\\n\n[y][r]"
+        }
+      ],
+      "known": [],
+      "desired": "line 4: a possible definition follows an ambiguous table delimiter; leave a blank line before the definition"
     }
   }
 }

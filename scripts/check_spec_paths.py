@@ -658,6 +658,7 @@ def paragraphs(blocks, extra):
     open_items = ()                       # content indentation of each list item the next line may lie in
     found = []                            # the paragraphs
     paragraph, state, table, quoted, after_code = [], None, False, 0, False
+    delimiter_line = 0                 # latest possible delimiter treated as prose
     defined = False                      # the preceding definition still allows a title
     empty = False                        # the block before was a list item that holds nothing yet
     for position in range(len(blocks) + 1):
@@ -774,6 +775,12 @@ def paragraphs(blocks, extra):
             raise CannotRun(cannot_read(
                 "an ordered list definition may continue the paragraph; "
                 "leave a blank line before the list").format(number=line.number))
+        if possible and paragraph and paragraph[0].number <= delimiter_line:
+            # GFM may have ended a table inside a list or quote. The
+            # apparent continuation can define a link, even after data rows.
+            raise CannotRun(cannot_read(
+                "a possible definition follows an ambiguous table delimiter; "
+                "leave a blank line before the definition").format(number=line.number))
         label = DEFINITION_LABEL.match(body)
         if label:
             if len(label[0][1:-1].encode("utf-8")) > 999:
@@ -881,6 +888,8 @@ def paragraphs(blocks, extra):
             continue                        # a heading, a fence, a comment, a break or code holds no text
         if not paragraph:
             state = place(text, state or fresh, after_code)
+        if markdown_blocks.delimiter_row(lead):
+            delimiter_line = line.number
         paragraph.append(line)
         after_code = False
         open_items = state[4]
