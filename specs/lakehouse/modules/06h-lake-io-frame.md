@@ -446,7 +446,8 @@ policy to the Reader.
 ## Group 3 contracts crate, first part (2026-12-22)
 
 [anvai-io-contracts](../../../src/backend/access/lakehouse/core/anvai-io-contracts/src/lib.rs)
-holds the Iceberg table model and `StorageError`. It performs no I/O,
+holds the Iceberg table model, `StorageError`, the predicates a host may
+offer a scan and the read window mode. It performs no I/O,
 forbids unsafe code and depends on `serde`, `serde_json` and `uuid` only.
 [The kit check](../../../scripts/test_reader_conformance.py) fixes that
 list and refuses Arrow, Parquet, `object_store`, Tokio, `reqwest` or the
@@ -463,8 +464,17 @@ changed for Rust hosts:
 * Four table model methods that were private to the core are public, since
   the core now calls them across a crate boundary.
 
-Predicates and read policy values follow. Pins, refusals, capabilities,
-`ScanUnit` and the fixture files of Group 3 remain open.
+The predicates are `ScanPredicate`, the signed integer conditions a host
+binds by field ID and the bounded summary of a join build. Their JSON
+travels to parallel workers, so [tests](../../../src/backend/access/lakehouse/core/anvai-io-contracts/tests/predicate.rs)
+fix it. `scan` no longer needs `published_reader` for its own predicate
+type. `ReadWindowGrowth` sits here and not in `anvai-io-plan`, because it
+is serialized and that crate uses the standard library only. The two
+limits that the C header exports keep their literals in the core, where a
+compile-time check ties them to the values here.
+
+Pins, refusals, capabilities, `ScanUnit` and the fixture files of Group 3
+remain open.
 
 ## Group 4 scoped S3 request accounting (2026-12-21)
 

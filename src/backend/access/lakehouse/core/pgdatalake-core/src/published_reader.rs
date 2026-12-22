@@ -7,6 +7,7 @@ pub mod catalog_run;
 mod join_build;
 pub(crate) mod pruning;
 pub use join_build::{IntegerBuildEvent, PartitionedIntegerBuild};
+pub(crate) use pruning::IntegerBuildDomain;
 pub use pruning::{IntegerComparison, IntegerCondition, IntegerPredicate, IntegerSet};
 pub mod finite;
 #[cfg(target_os = "linux")]
@@ -405,68 +406,6 @@ impl PublishedTable {
                 },
                 Some(pruning::Coverage::Filter(hints)),
             )
-    }
-}
-
-/// Constant-space summary. Only a host that reached successful build EOF may
-/// install it. NULLs do not match a strict equality.
-#[derive(Default)]
-pub(crate) struct IntegerBuildDomain {
-    pub(crate) bounds: Option<(i64, i64)>,
-    pub(crate) keys: u64,
-    // A prefix is never a membership proof. Keep counting after the cap.
-    retained: Vec<i64>,
-}
-
-impl IntegerBuildDomain {
-    #[cfg(any(test, feature = "host-integration"))]
-    pub(crate) fn range(lo: i64, hi: i64) -> Self {
-        Self {
-            bounds: Some((lo, hi)),
-            ..Self::default()
-        }
-    }
-
-    // Membership improves on the range only when a key is missing.
-    // Compare distances without overflowing at either signed extreme.
-    fn sparse_keys(&self, span: u64) -> Option<IntegerSet> {
-        if span <= 1 || self.keys != self.retained.len() as u64 {
-            return None;
-        }
-        let keys = IntegerSet::try_from(self.retained.clone()).ok()?;
-        (span >= keys.values().len() as u64).then_some(keys)
-    }
-
-    pub(crate) fn pruning_predicate(&self, name: &str) -> Option<crate::scan::ScanPredicate> {
-        use crate::scan::ScanPredicate::{And, Ge, IntegerIn, Le, PruningOnly};
-        let (lo, hi) = self.bounds?;
-        if let Some(keys) = self.sparse_keys(lo.abs_diff(hi)) {
-            return Some(IntegerIn {
-                field: name.to_owned(),
-                keys,
-            });
-        }
-        Some(PruningOnly(Box::new(And(vec![
-            Ge {
-                field: name.to_owned(),
-                value: lo.into(),
-            },
-            Le {
-                field: name.to_owned(),
-                value: hi.into(),
-            },
-        ]))))
-    }
-
-    pub(crate) fn include(&mut self, key: i64) {
-        self.bounds = Some(
-            self.bounds
-                .map_or((key, key), |(lo, hi)| (lo.min(key), hi.max(key))),
-        );
-        if self.keys < pruning::PG_DATALAKE_INTEGER_SET_MAX as u64 {
-            self.retained.push(key);
-        }
-        self.keys = self.keys.saturating_add(1);
     }
 }
 

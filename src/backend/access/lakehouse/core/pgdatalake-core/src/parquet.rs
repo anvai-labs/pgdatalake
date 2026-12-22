@@ -78,7 +78,11 @@ pub(crate) use group_ranges::PG_DATALAKE_GROUP_PREFETCH_OFF as GROUP_PREFETCH_OF
 // projected column chunk. Exact page-body reads reuse any overlapping bytes
 // and fetch just the missing prefix or suffix.
 const PARQUET_FINISH_TAIL: u64 = 256 * 1024;
+// The C header needs the literal here: cbindgen reads this crate alone.
 pub const PG_DATALAKE_RANGE_PREFETCH_MAX: usize = 16;
+const _: () =
+    assert!(PG_DATALAKE_RANGE_PREFETCH_MAX == anvai_io_contracts::read_policy::RANGE_PREFETCH_MAX);
+pub use anvai_io_contracts::read_policy::ReadWindowGrowth;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct WindowBudget {
@@ -107,47 +111,6 @@ impl WindowBudget {
             bytes_per_slot: layout.bytes_per_slot,
             fill_on_continued_miss: false,
         })
-    }
-}
-
-/// Controls growth of bounded Parquet read windows for a projected file scan.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
-#[serde(rename_all = "lowercase")]
-pub enum ReadWindowGrowth {
-    Off,
-    On,
-    /// Start with ordinary windows and allow growth on a later physical batch pull.
-    Auto,
-    /// Like Auto, splitting the retained window budget for wider projections.
-    Budgeted,
-    /// Expect full consumption. Allow a bounded suffix and eligible single-group
-    /// windows on file one, even if the consumer subsequently stops early.
-    Bulk,
-}
-
-impl Default for ReadWindowGrowth {
-    fn default() -> Self {
-        Self::DEFAULT
-    }
-}
-
-impl ReadWindowGrowth {
-    /// One default for host-facing scans. Explicit Off and fail-closed paths stay Off.
-    pub(crate) const DEFAULT: Self = Self::Budgeted;
-
-    /// Footer IO precedes knowledge of the row groups. Both queued and
-    /// synchronous opens must make the same choice for a given task.
-    pub(crate) fn prefetch_footer(self, continued: bool) -> bool {
-        self == Self::Bulk || (continued && self != Self::Off)
-    }
-
-    fn promote_at_open(self, continued: bool, eligible: bool) -> bool {
-        match self {
-            Self::Off => false,
-            Self::On => true,
-            Self::Auto | Self::Budgeted => continued,
-            Self::Bulk => continued || eligible,
-        }
     }
 }
 
