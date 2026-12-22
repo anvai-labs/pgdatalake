@@ -21,6 +21,8 @@ mod immutable;
 mod immutable_tests;
 #[cfg(target_os = "linux")]
 pub(crate) mod local_file;
+mod reader_runtime;
+pub use reader_runtime::ReaderIoRuntime;
 mod request_meter;
 mod transport;
 #[cfg(feature = "host-integration")]
@@ -317,6 +319,7 @@ pub(crate) type ReadInterruptProbe = extern "C" fn() -> bool;
 /// Per-open cooperative cancellation for blocking native readers.
 #[derive(Clone, Default, Debug)]
 pub struct ReadCancellation {
+    pub(crate) io_runtime: Option<ReaderIoRuntime>,
     ranges: Option<RangeAdmission>,
     cancelled: std::sync::Arc<std::sync::atomic::AtomicBool>,
     #[cfg(feature = "host-integration")]
@@ -638,6 +641,16 @@ impl StorageIo {
         Self::open_inner(loc, s3, false, None, false, None)
     }
 
+    /// Idle connections on the process reactor cannot follow a host
+    /// runtime across opens. Keep this client local to the scoped handle.
+    pub(crate) fn open_host_s3(
+        loc: &Location,
+        s3: &S3Options,
+        meter: Option<&S3RequestMeter>,
+    ) -> Result<Self, StorageError> {
+        Self::open_bound(loc, s3, None, false, meter)
+    }
+
     pub(crate) fn open_bound_s3(loc: &Location, s3: &S3Options) -> Result<Self, StorageError> {
         Self::open_bound(loc, s3, None, transport::enabled(), None)
     }
@@ -907,7 +920,19 @@ impl StorageIo {
         &self,
         request: impl Future<Output = Result<T, StorageError>>,
     ) -> Result<T, StorageError> {
-        runtime().block_on(wait_for_read(self.read_interrupt.as_ref(), request))?
+        if tokio::runtime::Handle::try_current().is_ok() {
+            return Err(StorageError::Config(
+                "blocking object read inside an entered runtime".into(),
+            ));
+        }
+        let driver = match self
+            .native_cancellation()
+            .and_then(|t| t.io_runtime.as_ref())
+        {
+            Some(host) => host.runtime(),
+            None => runtime(),
+        };
+        driver.block_on(wait_for_read(self.read_interrupt.as_ref(), request))?
     }
 
     /// Static upper bound on one range, independent of transient availability.

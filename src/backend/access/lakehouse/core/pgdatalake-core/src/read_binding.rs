@@ -315,6 +315,10 @@ impl ScopedReadRoot {
     /// each open attaches its own.
     pub(crate) fn open_handle(&self, uri: &str, s3: &S3Options) -> Result<StorageIo, StorageError> {
         let location = self.object_location(uri)?;
+        if matches!(&self.interrupt, Some(ReadInterrupt::Token(token)) if token.io_runtime.is_some())
+        {
+            return StorageIo::open_host_s3(&location, s3, self.request_meter.as_ref());
+        }
         match &self.request_meter {
             Some(meter) => StorageIo::open_bound_s3_metered(&location, s3, meter),
             None => StorageIo::open_bound_s3(&location, s3),

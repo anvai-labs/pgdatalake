@@ -1,5 +1,14 @@
 # Lakehouse progress and release gates
 
+## Recorded Reader object runtime
+
+2026-12-21 · The [F6 Rust runtime option](modules/06h-lake-io-frame.md#f6-recorded-object-runtime-2026-12-21)
+lets a host share one reactor across recorded opens.
+[Recorded stream tests](../../src/backend/access/lakehouse/core/pgdatalake-core/src/read_task_tests/embedded_cache/recorded_sessions.rs)
+drive a current-thread runtime, refuse nested grants and pulls, cancel
+a held range and reopen with the same admission owner. Decode scheduling,
+downstream adoption and matched performance qualification remain open.
+
 ## Scoped S3 request accounting
 
 2026-12-21 · The [06h Meter port](modules/06h-lake-io-frame.md#group-4-scoped-s3-request-accounting-2026-12-21)

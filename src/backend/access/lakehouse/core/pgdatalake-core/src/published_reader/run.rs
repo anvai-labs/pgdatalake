@@ -216,6 +216,14 @@ impl S3DataValidators {
 }
 
 impl RunReadOptions {
+    /// Select the object runtime only for this open. Grant checks, catalog
+    /// resolution and decoding remain synchronous on the host worker.
+    #[must_use]
+    pub fn with_io_runtime(mut self, host: &super::ReaderIoRuntime) -> Self {
+        self.limits.cancellation.io_runtime = Some(host.clone());
+        self
+    }
+
     /// Overlay only the specified preferences for this read.
     #[must_use]
     pub fn with_read_preferences(mut self, values: ReadPreferences) -> Self {
@@ -436,6 +444,7 @@ pub(super) fn open_recorded<'a>(
     ) -> Result<BoundReadObservation, VisibleReadError>,
     catalog: Option<CatalogReplay<'_>>,
 ) -> Result<RunStream<'a>, VisibleReadError> {
+    super::require_blocking_thread()?;
     let RunReadOptions {
         limits,
         hints,
@@ -626,6 +635,7 @@ impl RunStream<'_> {
             return self.error.clone().map_or(Ok(None), Err);
         };
         let result = (|| {
+            super::require_blocking_thread()?;
             (self.check)()?;
             let batch = stream.next_batch()?;
             (self.check)()?;

@@ -420,3 +420,135 @@ fn attempt_events_reconcile_with_signed_origin_after_reuse_retry_and_refusal() {
         assert!(!meter.attempts_lost());
     }
 }
+
+#[test]
+fn host_runtime_drives_recorded_objects_and_keeps_grants_on_the_worker() {
+    use crate::published_reader::ReaderIoRuntime;
+    for rest in [false, true] {
+        let mut f = verified_fixture(rest, 1 << 20);
+        let host =
+            ReaderIoRuntime::build(&mut tokio::runtime::Builder::new_current_thread()).unwrap();
+        f.runtime = Some(host.clone());
+        let worker = std::thread::current().id();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let marker = host
+            .runtime()
+            .spawn(async move { tx.send(std::thread::current().id()).unwrap() });
+        let (cold_rows, cold) = f
+            .read_guarded(|| {
+                assert_eq!(worker, std::thread::current().id());
+                assert!(tokio::runtime::Handle::try_current().is_err());
+                grant(true)
+            })
+            .unwrap();
+        assert_eq!(rx.try_recv().unwrap(), worker);
+        assert!(marker.is_finished());
+        assert_eq!(cold_rows, [11, 12, 20, 21, 22]);
+        let before = f.origin.mark();
+        assert!(matches!(
+            f.read_guarded(|| grant(false)),
+            Err(VisibleReadError::PermissionDenied(_))
+        ));
+        assert_eq!(before, f.origin.mark());
+        f.runtime = None;
+        let (warm_rows, warm) = f.read().unwrap();
+        assert_eq!(cold_rows, warm_rows);
+        assert!(warm.len() < cold.len());
+    }
+}
+
+#[test]
+fn host_runtime_cancel_during_fill_releases_capacity_before_origin_replies() {
+    use crate::published_reader::{RangeAdmission, ReaderIoRuntime};
+    use std::time::Duration;
+    let mut f = verified_fixture(false, 1 << 20);
+    let ranges = RangeAdmission::new(2, 1 << 20).unwrap();
+    let pool = f.admission.take().unwrap().with_range_admission(&ranges);
+    f.admission = Some(pool.clone());
+    let host = ReaderIoRuntime::build(&mut tokio::runtime::Builder::new_current_thread()).unwrap();
+    f.runtime = Some(host.clone());
+    let (tx, rx) = std::sync::mpsc::channel();
+    f.origin.script(FIRST_PATH, Answer::Hold(tx));
+    let token = f.token.clone();
+    let release = std::thread::scope(|scope| {
+        let held = scope.spawn(|| f.read());
+        let release = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(ranges.stats().active_bytes > 0);
+        assert_eq!(pool.active_streams(), 1);
+        token.cancel();
+        assert!(matches!(
+            held.join().unwrap(),
+            Err(VisibleReadError::Storage(StorageError::ReadInterrupted))
+        ));
+        release
+    });
+    assert_eq!(pool.active_streams(), 0);
+    assert_eq!(pool.retained_bytes(), 0);
+    assert_eq!(ranges.stats().active_requests, 0);
+    assert_eq!(ranges.stats().active_bytes, 0);
+    release.send(()).unwrap();
+    f.token = ReadCancellation::default();
+    assert_eq!(f.read().unwrap().0, [11, 12, 20, 21, 22]);
+}
+
+#[test]
+fn host_runtime_refuses_nested_admission_and_last_drop_is_safe() {
+    use crate::published_reader::ReaderIoRuntime;
+    let outer = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    for rest in [false, true] {
+        let mut f = verified_fixture(rest, 1 << 20);
+        f.runtime = Some(
+            ReaderIoRuntime::build(&mut tokio::runtime::Builder::new_current_thread()).unwrap(),
+        );
+        let before = f.origin.mark();
+        outer.block_on(async {
+            assert!(matches!(
+                f.read_guarded(|| panic!("nested grant")),
+                Err(VisibleReadError::Unsupported(_))
+            ));
+            assert_eq!(before, f.origin.mark());
+            drop(f.runtime.take());
+        });
+    }
+}
+
+#[test]
+fn host_runtime_nested_pull_refuses_before_grant_and_closes_stream() {
+    use crate::published_reader::ReaderIoRuntime;
+    let mut f = verified_fixture(false, 1 << 20);
+    let host = ReaderIoRuntime::build(&mut tokio::runtime::Builder::new_current_thread()).unwrap();
+    f.runtime = Some(host.clone());
+    f.with_stream(
+        f.key,
+        &f.token,
+        &S3RequestMeter::default(),
+        || {
+            assert!(
+                tokio::runtime::Handle::try_current().is_err(),
+                "nested grant"
+            );
+            grant(true)
+        },
+        |stream| {
+            let before = f.origin.mark();
+            host.runtime().block_on(async {
+                assert!(matches!(
+                    stream.next_batch(),
+                    Err(VisibleReadError::Unsupported(_))
+                ));
+            });
+            assert!(matches!(
+                stream.next_batch(),
+                Err(VisibleReadError::Unsupported(_))
+            ));
+            assert!(stream.completed_observation().is_none());
+            assert_eq!(f.origin.mark(), before);
+            assert_eq!(f.admission.as_ref().unwrap().active_streams(), 0);
+            Ok(())
+        },
+    )
+    .unwrap();
+}

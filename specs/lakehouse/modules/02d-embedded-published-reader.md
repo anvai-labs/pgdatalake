@@ -305,6 +305,9 @@ snapshot with zero tasks yields an empty stream. An absent snapshot ID
 returns the pin-unavailable error. A fresh open resolves the binding again. Execute
 blocking opens and pulls on a dedicated synchronous worker outside an entered
 Tokio runtime. Scheduling and multi-tenant admission belong to the host.
+Recorded Rust opens may select the [F6 object runtime](06h-lake-io-frame.md#f6-recorded-object-runtime-2026-12-21)
+with `RunReadOptions::with_io_runtime`. Keep that same worker contract
+when a host supplies the reactor.
 
 * **Schema and visibility.** `schema()` is available before the first data-file
   read and on an empty pin. Provide the complete ordered transport projection.
