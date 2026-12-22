@@ -141,9 +141,14 @@ struct StatisticsFile {
 }
 
 /// Refuse a manifest that is not what its list entry declares: another
-/// length, or other counts of entries by status. An Avro container cut at a
-/// block boundary still parses, so a short body would otherwise read as a
-/// manifest with fewer files.
+/// length, or fewer entries of a status than the list counts. An Avro
+/// container cut at a block boundary still parses, so a short body would
+/// otherwise read as a manifest with fewer files.
+///
+/// More entries than declared are accepted: this repository's writer
+/// stores a count it does not know as zero when an append carries a
+/// manifest forward, and a zero it made up cannot be told from a true one.
+/// The length it carries is exact, so a cut body is still refused.
 fn check_declared(
     entry: &ManifestListEntry,
     bytes: usize,
@@ -171,7 +176,7 @@ fn check_declared(
         (entry.existing_files_count, existing, "existing files"),
         (entry.deleted_files_count, deleted, "deleted files"),
     ] {
-        if declared.is_some_and(|count| count != found) {
+        if declared.is_some_and(|count| found < count) {
             return Err(differs(what));
         }
     }
@@ -337,17 +342,24 @@ fn list_under(
             last_modified_ms,
         });
     }
-    // In key order a directory marker comes just before the first key under
-    // it. It names no file of the table, and the same spelling could be an
-    // object, so it is never reported.
-    let marker = |at: usize| {
-        objects.get(at + 1).is_some_and(|next: &TableObject| {
-            next.uri.starts_with(&format!("{}/", objects[at].uri))
+    // A directory marker names no file of the table, and the same spelling
+    // could be an object, so a key with keys under it is never reported.
+    // The listing dropped the marker's delimiter, so a sibling such as
+    // `data-old` can sort between `data` and `data/…`: look the first key
+    // under it up instead of reading the next one.
+    objects.sort_by(|a, b| a.uri.cmp(&b.uri));
+    let has_keys_under: Vec<bool> = objects
+        .iter()
+        .map(|object| {
+            let under = format!("{}/", object.uri);
+            let first = objects.partition_point(|other| other.uri < under);
+            objects
+                .get(first)
+                .is_some_and(|other| other.uri.starts_with(&under))
         })
-    };
-    let keep: Vec<bool> = (0..objects.len()).map(|at| !marker(at)).collect();
-    let mut keep = keep.into_iter();
-    objects.retain(|_| keep.next().unwrap_or(true));
+        .collect();
+    let mut has_keys_under = has_keys_under.into_iter();
+    objects.retain(|_| !has_keys_under.next().unwrap_or(false));
     Ok(objects)
 }
 
@@ -721,6 +733,87 @@ mod tests {
         }
     }
 
+    /// A count this repository's writer made up as zero does not refuse the
+    /// table, and a null count is not checked.
+    #[test]
+    fn counts_the_list_understates_or_omits_are_accepted() {
+        let mut declared = manifests();
+        declared[1].0.added_files_count = Some(0);
+        declared[1].0.existing_files_count = Some(0);
+        declared[1].0.deleted_files_count = None;
+        let (metadata, objects) = assemble(&declared);
+        assert_eq!(
+            walk(&metadata, &objects).0.unwrap().objects.len(),
+            EVERY_OBJECT.len()
+        );
+    }
+
+    /// Iceberg Java writes added entries without a snapshot id; the entry
+    /// inherits it from the manifest list. The walk must read such a
+    /// manifest as a scan does, with the list entry.
+    #[test]
+    fn an_entry_that_inherits_its_snapshot_id_is_walked() {
+        use apache_avro::types::{Record, Value};
+        use apache_avro::{Schema, Writer};
+
+        let nullable = crate::manifest::MANIFEST_ENTRY_SCHEMA_V2.replace(
+            r#"{"name": "snapshot_id", "type": "long", "default": -1}"#,
+            r#"{"name": "snapshot_id", "type": ["null", "long"], "default": null}"#,
+        );
+        assert_ne!(nullable, crate::manifest::MANIFEST_ENTRY_SCHEMA_V2);
+        let schema = Schema::parse_str(&nullable).unwrap();
+        let null = || Value::Union(0, Box::new(Value::Null));
+        let mut record = Record::new(&schema).unwrap();
+        record.put("status", Value::Int(1));
+        record.put("snapshot_id", null());
+        record.put("sequence_number", null());
+        record.put("file_sequence_number", null());
+        let mut file = vec![
+            ("content".to_string(), Value::Int(0)),
+            (
+                "file_path".to_string(),
+                Value::String(uri("data/inherited.parquet")),
+            ),
+            ("file_format".to_string(), Value::String("parquet".into())),
+            (
+                "partition".to_string(),
+                Value::Union(1, Box::new(Value::Record(vec![]))),
+            ),
+            ("record_count".to_string(), Value::Long(1)),
+            ("file_size_in_bytes".to_string(), Value::Long(64)),
+        ];
+        for optional in [
+            "column_sizes",
+            "value_counts",
+            "null_value_counts",
+            "nan_value_counts",
+            "lower_bounds",
+            "upper_bounds",
+            "key_metadata",
+            "split_offsets",
+            "equality_ids",
+            "sort_order_id",
+        ] {
+            file.push((optional.to_string(), null()));
+        }
+        record.put("data_file", Value::Record(file));
+        let mut writer = Writer::new(&schema, Vec::new());
+        writer.append(record).unwrap();
+        let bytes = writer.into_inner().unwrap();
+        // without the list entry there is nothing to inherit from
+        assert!(crate::manifest::parse_manifest(&bytes).is_err());
+
+        let mut declared = manifests();
+        declared[1].1 = bytes;
+        declared[1].0.manifest_length = declared[1].1.len() as i64;
+        declared[1].0.added_files_count = Some(1);
+        declared[1].0.existing_files_count = Some(0);
+        declared[1].0.deleted_files_count = Some(0);
+        let (metadata, objects) = assemble(&declared);
+        let reachable = walk(&metadata, &objects).0.unwrap();
+        assert!(reachable.objects.contains(&uri("data/inherited.parquet")));
+    }
+
     #[test]
     fn a_path_outside_the_location_refuses_the_table() {
         // a sibling table whose name extends this one's is outside it
@@ -944,13 +1037,40 @@ mod tests {
     fn a_listing_never_reports_markers_or_keys_with_two_spellings() {
         // "w/t/data" beside "w/t/data/a.parquet" is a directory marker (the
         // listing drops its trailing delimiter); so is "w/t" itself
-        let io = seeded(&["w/t", "w/t/data", "w/t/data/a.parquet", "w/t/datax"]);
-        let uris: Vec<_> = list_under(&io, ROOT, 10)
-            .unwrap()
-            .into_iter()
-            .map(|o| o.uri)
-            .collect();
-        assert_eq!(uris, [uri("data/a.parquet"), uri("datax")]);
+        let listed = |keys: &[&str]| -> Vec<String> {
+            list_under(&seeded(keys), ROOT, 10)
+                .unwrap()
+                .into_iter()
+                .map(|o| o.uri)
+                .collect()
+        };
+        assert_eq!(
+            listed(&["w/t", "w/t/data", "w/t/data/a.parquet", "w/t/datax"]),
+            [uri("data/a.parquet"), uri("datax")]
+        );
+        // a sibling whose next byte sorts below the delimiter comes between
+        // a marker and the keys under it
+        assert_eq!(
+            listed(&["w/t/data", "w/t/data-old/x.parquet", "w/t/data/a.parquet"]),
+            [uri("data-old/x.parquet"), uri("data/a.parquet")]
+        );
+        assert_eq!(
+            listed(&[
+                "w/t/data/c=a",
+                "w/t/data/c=a-1",
+                "w/t/data/c=a-1/f.parquet",
+                "w/t/data/c=a/f.parquet"
+            ]),
+            [uri("data/c=a-1/f.parquet"), uri("data/c=a/f.parquet")]
+        );
+        assert_eq!(
+            listed(&[
+                "w/t/metadata",
+                "w/t/metadata.json",
+                "w/t/metadata/v1.metadata.json"
+            ]),
+            [uri("metadata.json"), uri("metadata/v1.metadata.json")]
+        );
         // the store keeps this key with its "%" escaped, which a manifest
         // would spell another way
         let io = seeded(&["w/t/data/a%20b.parquet"]);

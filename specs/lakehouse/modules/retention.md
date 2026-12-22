@@ -393,10 +393,13 @@ Step 1 fixes three rules that every later step inherits.
 
 - **Complete or refused.** The walk reads every snapshot's manifest list and
   every manifest those lists name, once each, as a scan reads them. A missing
-  or unparseable one, a manifest that is not the length or does not hold the
-  counts of added, existing and deleted files that its list declares, a path
+  or unparseable one, a manifest that is not the length its list declares or
+  holds fewer added, existing or deleted files than its list counts, a path
   outside the table's location, and a walk or a listing over its limits each
-  refuse the whole table. No partial answer is returned. Table metadata
+  refuse the whole table. No partial answer is returned. More files than counted
+  are accepted, because an append by this product writes a count it does not
+  know as zero for a manifest it carries forward; that writer defect is not
+  fixed here. Table metadata
   declares no length for a manifest list, so whoever fetches one for the walk
   must refuse a body shorter than the object.
 - **One spelling.** Objects are compared by URI. A key that the storage
