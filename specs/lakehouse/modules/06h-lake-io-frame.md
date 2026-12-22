@@ -521,7 +521,7 @@ contracts, plan -> memory -> storage -> cache -> read root -> catalog
 
 The read root is the checked way to open one object: its path rules,
 limits and errors, for a bound table and for a plain location. It knows no
-catalog and no scan plan. Five upward references need no port, because
+catalog and no scan plan. These upward references need no port, because
 code moves instead:
 
 * The catalog request meter moves from `reuse` to `catalog`.
@@ -530,7 +530,15 @@ code moves instead:
   of `scan`.
 * Admission of a published plan moves from the read binding to the
   published reader.
-* `open_for` moves from `scan` to the read root.
+* `open_for` moves from `scan` to the read root. Reusing a statement's
+  open handle for a bound root stays in the read binding, above `reuse`.
+* The memory report that reads `cache` and `reuse` moves to the host.
+* Clearing the private ranges together with the block cache moves above
+  both, into `reuse`. The public path `cache::clear` stays in
+  `pgdatalake_core`.
+* The scan helpers build their own file batch. Parquet returns the parts
+  and calls a reservation step they pass in, which funds the row index
+  before it is filled.
 
 Host code in `reuse` and `memory` moves with the Reader and keeps its
 `host-integration` gate where it has one. The feature stays on by default
@@ -547,6 +555,7 @@ of them is a public extension point.
 | `HandleScope` | storage | Ends with the last clone of a handle. In this order it removes the handle's entries from each cache, returns their credit with no cache lock held, flushes, and only then drops its leases. |
 | `ScopedEntries` | storage | One cache's part of that: forget a scope's entries and return the credit that funded them. |
 | `CreditOwner` | memory | Registers with the ledger owner, reserves credit and flushes releases. A process registers one constructor. The owner's address, its epoch, the pending releases and the budget switch belong to the backend thread. A helper thread never reaches the owner. |
+| Published address | reuse | A slot on the backend thread holds the host function that returns the current ledger owner. The host fills it when it attaches. |
 | Marker store | memory | The host passes the atomic store that commits a memory table. A host build without one does not compile. It never falls back to a plain write. |
 
 Credit returns to the ledger that granted it, whichever thread drops the
@@ -588,29 +597,40 @@ these members. All of them are required, and only `predicate` may be null.
 | `expires_at_ms` | decimal string | Expiry in Unix milliseconds |
 
 Decimal strings are canonical unsigned 64-bit integers. Unknown, duplicate
-and missing members refuse, as does an interval that is empty, reversed or
-past `tasks`.
+and missing members refuse. So do a zero `max_files` and an interval that
+is empty, reversed or past `tasks`.
 
 The inventory digest covers the ASCII label
-`anvai-lake-io/scan-inventory/v1`, one zero byte, and then every task in
-plan order: data object path, its manifest size, the number of deletes that
-the plan applies to it, and for each delete in plan order its path, content
-offset and content length. A path is its UTF-8 byte length followed by its
-bytes. Every number is 8 bytes, most significant first. An absent offset,
-length or size is zero.
+`anvai-lake-io/scan-inventory/v1`, one zero byte, and then these values:
+
+1. The 16 bytes of the table UUID, the snapshot ID and the schema ID
+2. The number of data tasks, and for each in plan order its path, manifest
+   size and effective sequence number
+3. The number of delete files, and for each in plan order its path,
+   manifest size, effective sequence number, content offset and content
+   length
+
+A path is its UTF-8 byte length followed by its bytes. Every number is 8
+bytes, two's complement, most significant first. An absent offset, length
+or size is -1. The delete files are the plan's own list, taken from
+manifests. The digest does not say which rows or files they affect, since
+some of that is known only after they are read.
 
 Predicate evidence travels beside the unit, not inside it. An executor
-makes these checks in order, before any data-object request:
+makes these checks in order, before it requests any data or delete file:
 
 1. The Authority port accepts the tag over the received bytes.
 2. The bytes decode as version 1, and `audience` is this executor.
-3. The Authority port confirms that the unit has not expired and that the
-   grant is live. The host owns the clock, so an executor never compares
-   the expiry with its own.
+3. The Authority port confirms that `epoch` is the current attempt of
+   `statement`, that the unit has not expired and that the grant is live.
+   The host owns the clock, so an executor never compares the expiry with
+   its own.
 4. The evidence it received matches `predicate`, and none came when that
    is null. Projection and evidence bind to the pinned schema.
-5. The digest and task count match an inventory it trusts: one exported by
-   the same host, or one it derives from `input` and the checked evidence.
+5. It holds an inventory it trusts: one exported by the same host, or one
+   it derives from `input` and the checked evidence. That inventory's
+   table, snapshot, schema and metadata witness equal those in `input`,
+   and its digest and task count equal those in the unit.
 6. `start` and `end` lie on the tile boundaries that the limits give for
    that inventory.
 
